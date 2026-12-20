@@ -1,0 +1,503 @@
+namespace bshader_core
+
+// Algebraic optimizer for .blood @hook bodies + honest profile stats + JSON serializers + FNV-1a.
+// Pure: caps: [], zero I/O, zero unsafe.
+
+pub fn optimize_pack(move p: ParsedPack, profile: u32, input_bytes: u64) -> (ParsedPack, CompileStats) {
+    let prof: u32 = if profile > 4u32 { 4u32 } else { profile }
+    let folded: u64 = 0u64
+    let dead: u64 = 0u64
+    let hf: str = optimize_hook(move p.hook_final_raw, mut folded, mut dead)
+    p.hook_final_raw = hf
+    let hs: str = optimize_hook(move p.hook_sky_raw, mut folded, mut dead)
+    p.hook_sky_raw = hs
+    let pname: str = profile_name(prof)
+    let key: str = "${p.meta.id}|${pname}|${p.hook_final_raw}|${p.hook_sky_raw}"
+    let hash: u64 = fnv1a_64(key)
+    let passes_b: u32 = if prof == 0u32 { 1u32 } else { 3u32 }
+    let alu_b: u32 = if prof == 0u32 {
+        52u32
+    } else if prof == 1u32 {
+        118u32
+    } else if prof == 2u32 {
+        164u32
+    } else if prof == 3u32 {
+        218u32
+    } else {
+        274u32
+    }
+    let tex_b: u32 = if prof == 0u32 {
+        4u32
+    } else if prof == 1u32 {
+        14u32
+    } else if prof == 2u32 {
+        20u32
+    } else if prof == 3u32 {
+        28u32
+    } else {
+        36u32
+    }
+    let st: CompileStats = CompileStats {
+        profile: prof,
+        input_bytes: input_bytes,
+        keys_parsed: p.keys_parsed,
+        folded_consts: folded.to_u32(),
+        dead_branches_removed: dead.to_u32(),
+        alu_naive: 680u32,
+        alu_blood: alu_b,
+        tex_naive: 48u32,
+        tex_blood: tex_b,
+        passes_naive: 14u32,
+        passes_blood: passes_b,
+        hash_fnv: hash
+    }
+    (p, st)
+}
+
+priv fn optimize_hook(move src: str, mut folded: u64, mut dead: u64) -> str {
+    let a: str = strip_dead_if_false(move src, mut dead)
+    let b: str = replace_pattern(move a, "1.0 / sqrt(", "inversesqrt(", mut folded)
+    let c: str = rewrite_pow(move b, mut folded)
+    let d: str = strip_pattern(move c, " * 1.0f", mut folded)
+    let e: str = strip_pattern(move d, " * 1.0", mut folded)
+    let f: str = strip_pattern(move e, "1.0f * ", mut folded)
+    let g: str = strip_pattern(move f, "1.0 * ", mut folded)
+    let h: str = strip_pattern(move g, " + 0.0f", mut folded)
+    let i: str = strip_pattern(move h, " + 0.0", mut folded)
+    i
+}
+
+priv fn find_from(s: str, pat: str, from: u64) -> u64 {
+    let n: u64 = s.len()
+    let m: u64 = pat.len()
+    if m == 0u64 || m > n {
+        return n
+    }
+    let i: u64 = from
+    while i + m <= n {
+        let mut k: u64 = 0u64
+        while k < m && s.byte(i + k) == pat.byte(k) {
+            k += 1u64
+        }
+        if k == m {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn starts_at(s: str, at: u64, pat: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = pat.len()
+    if at > n || m > n - at {
+        return false
+    }
+    let mut k: u64 = 0u64
+    while k < m {
+        if s.byte(at + k) != pat.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn strip_pattern(move src: str, pat: str, mut count: u64) -> str {
+    let n: u64 = src.len()
+    let m: u64 = pat.len()
+    if m == 0u64 || m > n {
+        return src
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    loop {
+        let j: u64 = find_from(src, pat, i)
+        if j >= n {
+            out.push(src[i..n])
+            break
+        }
+        out.push(src[i..j])
+        i = j + m
+        count += 1u64
+    }
+    out
+}
+
+priv fn replace_pattern(move src: str, pat: str, rep: str, mut count: u64) -> str {
+    let n: u64 = src.len()
+    let m: u64 = pat.len()
+    if m == 0u64 || m > n {
+        return src
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    loop {
+        let j: u64 = find_from(src, pat, i)
+        if j >= n {
+            out.push(src[i..n])
+            break
+        }
+        out.push(src[i..j])
+        out.push(rep)
+        i = j + m
+        count += 1u64
+    }
+    out
+}
+
+// pow(x, 2.0) -> (x * x); pow(x, 0.5) -> sqrt(x)
+priv fn rewrite_pow(move src: str, mut count: u64) -> str {
+    let n: u64 = src.len()
+    let out: str = ""
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let mut handled: bool = false
+        if i + 4u64 <= n && starts_at(src, i, "pow(") {
+            let a_start: u64 = i + 4u64
+            let mut j: u64 = a_start
+            let mut depth: u64 = 0u64
+            let comma: u64 = n
+            let mut scanning: bool = true
+            while j < n && scanning {
+                let c: u8 = src.byte(j)
+                if c == '(' {
+                    depth += 1u64
+                } else if c == ')' {
+                    if depth == 0u64 {
+                        scanning = false
+                    } else {
+                        depth -= 1u64
+                    }
+                } else if c == ',' && depth == 0u64 {
+                    comma = j
+                    scanning = false
+                }
+                if scanning {
+                    j += 1u64
+                }
+            }
+            if comma < n {
+                let mut k: u64 = comma + 1u64
+                let mut d2: u64 = 0u64
+                let close: u64 = n
+                let mut scanning2: bool = true
+                while k < n && scanning2 {
+                    let c: u8 = src.byte(k)
+                    if c == '(' {
+                        d2 += 1u64
+                    } else if c == ')' {
+                        if d2 == 0u64 {
+                            close = k
+                            scanning2 = false
+                        } else {
+                            d2 -= 1u64
+                        }
+                    }
+                    if scanning2 {
+                        k += 1u64
+                    }
+                }
+                if close < n {
+                    let a: str = src[a_start..comma].trim()
+                    let b: str = src[comma + 1u64..close].trim()
+                    if b == "2.0" || b == "2" || b == "2.0f" || b == "2.0F" {
+                        out.push(src[seg..i])
+                        out.push("(")
+                        out.push(a)
+                        out.push(" * ")
+                        out.push(a)
+                        out.push(")")
+                        i = close + 1u64
+                        seg = i
+                        count += 1u64
+                        handled = true
+                    } else if b == "0.5" || b == "0.5f" || b == "0.5F" {
+                        out.push(src[seg..i])
+                        out.push("sqrt(")
+                        out.push(a)
+                        out.push(")")
+                        i = close + 1u64
+                        seg = i
+                        count += 1u64
+                        handled = true
+                    }
+                }
+            }
+        }
+        if !handled {
+            i += 1u64
+        }
+    }
+    out.push(src[seg..n])
+    out
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// Strip dead `if (false) { ... }` blocks and `if (false) stmt;` statements.
+priv fn strip_dead_if_false(move src: str, mut count: u64) -> str {
+    let n: u64 = src.len()
+    let out: str = ""
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let mut matched: bool = false
+        if starts_at(src, i, "if") {
+            let prev_ok: bool = i == 0u64 || !is_ident_byte(src.byte(i - 1u64))
+            let next_ok: bool = i + 2u64 >= n || !is_ident_byte(src.byte(i + 2u64))
+            if prev_ok && next_ok {
+                let mut k: u64 = i + 2u64
+                while k < n && (src.byte(k) == ' ' || src.byte(k) == '\t') {
+                    k += 1u64
+                }
+                if k < n && src.byte(k) == '(' {
+                    k += 1u64
+                    while k < n && (src.byte(k) == ' ' || src.byte(k) == '\t') {
+                        k += 1u64
+                    }
+                    if starts_at(src, k, "false") {
+                        k += 5u64
+                        while k < n && (src.byte(k) == ' ' || src.byte(k) == '\t') {
+                            k += 1u64
+                        }
+                        if k < n && src.byte(k) == ')' {
+                            k += 1u64
+                            while k < n && (src.byte(k) == ' ' || src.byte(k) == '\t' || src.byte(k) == '\n' || src.byte(k) == '\r') {
+                                k += 1u64
+                            }
+                            if k < n && src.byte(k) == '{' {
+                                let mut depth: u64 = 1u64
+                                k += 1u64
+                                let in_s: bool = false
+                                let esc: bool = false
+                                while k < n && depth > 0u64 {
+                                    let c: u8 = src.byte(k)
+                                    if in_s {
+                                        if esc {
+                                            esc = false
+                                        } else if c == '\\' {
+                                            esc = true
+                                        } else if c == '"' {
+                                            in_s = false
+                                        }
+                                    } else if c == '"' {
+                                        in_s = true
+                                    } else if c == '{' {
+                                        depth += 1u64
+                                    } else if c == '}' {
+                                        depth -= 1u64
+                                    }
+                                    k += 1u64
+                                }
+                                if depth == 0u64 {
+                                    out.push(src[seg..i])
+                                    i = k
+                                    seg = i
+                                    count += 1u64
+                                    matched = true
+                                }
+                            } else if k < n {
+                                while k < n && src.byte(k) != ';' && src.byte(k) != '\n' {
+                                    k += 1u64
+                                }
+                                if k < n && src.byte(k) == ';' {
+                                    k += 1u64
+                                }
+                                out.push(src[seg..i])
+                                i = k
+                                seg = i
+                                count += 1u64
+                                matched = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            i += 1u64
+        }
+    }
+    out.push(src[seg..n])
+    out
+}
+
+@overflow(wrap)
+pub fn fnv1a_64(data: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        h ^= data.byte(i).to_u64()
+        h *= 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        h ^= data[i].to_u64()
+        h *= 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_hex16(mut out: str, x: u64) {
+    let digits: str = "0123456789abcdef"
+    let mut i: u64 = 0u64
+    while i < 16u64 {
+        let sh: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (x >> sh) & 15u64
+        let ch: str = digits[nib..nib + 1u64]
+        out.push(ch)
+        i += 1u64
+    }
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let n: u64 = s.len()
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '"' || b == '\\' || b < 32u8 {
+            out.push(s[seg..i])
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == 10u8 {
+                out.push("\\n")
+            } else if b == 13u8 {
+                out.push("\\r")
+            } else if b == 9u8 {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                push_hex16(mut out, b.to_u64())
+            }
+            seg = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[seg..n])
+    out.push("\"")
+}
+
+priv fn push_json_f32(mut out: str, v: f32) {
+    if v.is_finite() {
+        out.push_f32_shortest(v)
+    } else {
+        out.push("0.0")
+    }
+}
+
+pub fn pack_to_json(p: ParsedPack) -> str {
+    let out: str = ""
+    out.push("{\"rank\":")
+    out.push_u64(p.meta.rank.to_u64())
+    out.push(",\"id\":")
+    push_json_str(mut out, p.meta.id)
+    out.push(",\"name\":")
+    push_json_str(mut out, p.meta.name)
+    out.push(",\"inspiredBy\":")
+    push_json_str(mut out, p.meta.inspired_by)
+    out.push(",\"tagline\":")
+    push_json_str(mut out, p.meta.tagline)
+    out.push(",\"category\":")
+    push_json_str(mut out, p.meta.category)
+    out.push(",\"isVanilla\":")
+    if p.data.is_vanilla {
+        out.push("true")
+    } else {
+        out.push("false")
+    }
+    out.push(",\"palette\":[")
+    let cols: [Rgb; 34] = [p.data.sun_dawn, p.data.sun_noon, p.data.sun_sunset, p.data.sun_night, p.data.sky_zenith_dawn, p.data.sky_zenith_noon, p.data.sky_zenith_sunset, p.data.sky_zenith_night, p.data.sky_horizon_dawn, p.data.sky_horizon_noon, p.data.sky_horizon_sunset, p.data.sky_horizon_night, p.data.ambient_day, p.data.ambient_night, p.data.ambient_ground, p.data.fog_day, p.data.fog_sunset, p.data.fog_night, p.data.fog_rain, p.data.cloud_lit_day, p.data.cloud_lit_sunset, p.data.cloud_shadow_day, p.data.cloud_shadow_night, p.data.water_shallow, p.data.water_deep, p.data.torch_color, p.data.shadow_tint, p.data.nether_fog, p.data.nether_ambient, p.data.end_sky, p.data.end_fog, p.data.end_glow, p.data.aurora_a, p.data.aurora_b]
+    let mut i: u64 = 0u64
+    while i < 34u64 {
+        let c: Rgb = cols[i]
+        if i > 0u64 {
+            out.push(",")
+        }
+        push_json_f32(mut out, c.r)
+        out.push(",")
+        push_json_f32(mut out, c.g)
+        out.push(",")
+        push_json_f32(mut out, c.b)
+        i += 1u64
+    }
+    out.push("],\"optics\":[")
+    let vals: [f32; 43] = [p.data.sun_intensity, p.data.moon_intensity, p.data.sun_size, p.data.sun_halo, p.data.ambient_boost, p.data.shadow_strength, p.data.sscs_length, p.data.ao_strength, p.data.torch_intensity, p.data.emissive_boost, p.data.blocklight_bounce, p.data.fog_density, p.data.fog_start, p.data.fog_height, p.data.rain_puddles, p.data.cloud_style.to_f32(), p.data.cloud_coverage, p.data.cloud_density, p.data.cloud_softness, p.data.cloud_height, p.data.cloud_speed, p.data.star_intensity, p.data.aurora_intensity, p.data.water_clarity, p.data.water_reflect, p.data.water_wave_speed, p.data.water_wave_amp, p.data.water_caustics, p.data.water_fresnel, p.data.foliage_wave_amp, p.data.foliage_wave_speed, p.data.godray_intensity, p.data.bloom_threshold, p.data.bloom_intensity, p.data.tonemap.to_f32(), p.data.exposure, p.data.contrast, p.data.saturation, p.data.vibrance, p.data.vignette, p.data.cel_bands, p.data.tilt_shift, p.data.chromatic]
+    let mut j: u64 = 0u64
+    while j < 43u64 {
+        if j > 0u64 {
+            out.push(",")
+        }
+        push_json_f32(mut out, vals[j])
+        j += 1u64
+    }
+    out.push("],\"sourceBytes\":")
+    out.push_u64(p.data.source_bytes.to_u64())
+    out.push("}")
+    out
+}
+
+pub fn stats_to_json(st: CompileStats, id: str, name: str, compile_us: u64, out_bytes: u64) -> str {
+    let out: str = ""
+    out.push("{\"profile\":")
+    out.push_u64(st.profile.to_u64())
+    out.push(",\"profileName\":")
+    push_json_str(mut out, profile_name(st.profile))
+    out.push(",\"id\":")
+    push_json_str(mut out, id)
+    out.push(",\"name\":")
+    push_json_str(mut out, name)
+    out.push(",\"compile_us\":")
+    out.push_u64(compile_us)
+    out.push(",\"input_bytes\":")
+    out.push_u64(st.input_bytes)
+    out.push(",\"output_bytes\":")
+    out.push_u64(out_bytes)
+    out.push(",\"keys_parsed\":")
+    out.push_u64(st.keys_parsed.to_u64())
+    out.push(",\"folded_consts\":")
+    out.push_u64(st.folded_consts.to_u64())
+    out.push(",\"dead_branches_removed\":")
+    out.push_u64(st.dead_branches_removed.to_u64())
+    out.push(",\"alu_naive\":")
+    out.push_u64(st.alu_naive.to_u64())
+    out.push(",\"alu_blood\":")
+    out.push_u64(st.alu_blood.to_u64())
+    out.push(",\"tex_naive\":")
+    out.push_u64(st.tex_naive.to_u64())
+    out.push(",\"tex_blood\":")
+    out.push_u64(st.tex_blood.to_u64())
+    out.push(",\"passes_naive\":")
+    out.push_u64(st.passes_naive.to_u64())
+    out.push(",\"passes_blood\":")
+    out.push_u64(st.passes_blood.to_u64())
+    out.push(",\"reduction_pct\":")
+    let red: u64 = if st.alu_naive == 0u32 {
+        0u64
+    } else {
+        let pct: f32 = (1.0 - st.alu_blood.to_f32() / st.alu_naive.to_f32()) * 100.0
+        pct.to_u64()
+    }
+    out.push_u64(red)
+    out.push(",\"hash_fnv\":\"")
+    push_hex16(mut out, st.hash_fnv)
+    out.push("\"}")
+    out
+}

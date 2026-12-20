@@ -1,0 +1,72 @@
+namespace bshader_core
+
+// Self-contained PNG encoder (straight-alpha RGBA8) using stored (uncompressed)
+// DEFLATE blocks. Depends only on std. No unsafe, no FFI.
+//   signature: 89 50 4E 47 0D 0A 1A 0A
+//   IHDR: 8-bit RGBA (color type 6), zlib 0x78 0x01, stored blocks <= 65535 bytes,
+//   big-endian Adler-32, filter byte 0 per scanline, IEEE CRC-32 per chunk.
+
+priv fn png_chunk(mut o: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    o.push_u32_be(data.len().to_u32())
+    o.push_bytes(kind)
+    o.push_bytes(data)
+    let c: u32 = std.hash.crc32_from(std.hash.crc32_from(0u32, kind), data)
+    o.push_u32_be(c)
+}
+
+priv fn png_zlib_stored(src: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(src.len() + 64)
+    o.push_byte(0x78u8)
+    o.push_byte(0x01u8)
+    let i: u64 = 0
+    let n: u64 = src.len()
+    loop {
+        let rem: u64 = n - i
+        let take: u64 = if rem > 65535u64 { 65535u64 } else { rem }
+        let last: bool = i + take >= n
+        o.push_byte(if last { 1u8 } else { 0u8 })
+        let tl: u16 = take.to_u16()
+        o.push_u16_le(tl)
+        o.push_u16_le(~tl)
+        if take > 0 { o.push_bytes(src[i..i + take]) }
+        i += take
+        if last { break }
+    }
+    o.push_u32_be(std.compress.deflate.adler32(src))
+    o.into_vec()
+}
+
+/// Encode straight-alpha RGBA8 pixels (w * h * 4 bytes, row-major) as a PNG file.
+/// Missing input bytes are zero-filled; for full images pass rgba.len() == w * h * 4.
+pub fn encode_rgba_png(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    let row_bytes: u64 = wu * 4
+    let raw_cap: u64 = hu * (row_bytes + 1)
+    let avail: u64 = rgba.len()
+    let raw = std.bytes.Bytes.with_capacity(raw_cap)
+    for y in 0..hu {
+        raw.push_byte(0u8)
+        let at: u64 = y * row_bytes
+        if at + row_bytes <= avail {
+            raw.push_bytes(rgba[at..at + row_bytes])
+        } else {
+            for x in 0..row_bytes {
+                let v: u8 = if at + x < avail { rgba[at + x] } else { 0u8 }
+                raw.push_byte(v)
+            }
+        }
+    }
+    let hdr = std.bytes.Bytes.with_capacity(13)
+    hdr.push_u32_be(w)
+    hdr.push_u32_be(h)
+    hdr.push_bytes(b"\x08\x06\x00\x00\x00")
+    let extra: u64 = (raw_cap / 65535 + 2) * 5
+    let o = std.bytes.Bytes.with_capacity(raw_cap + extra + 128)
+    o.push_bytes([0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    png_chunk(mut o, b"IHDR", hdr.view_of())
+    let z: Vec<u8> = png_zlib_stored(raw.view_of())
+    png_chunk(mut o, b"IDAT", z.view_of())
+    png_chunk(mut o, b"IEND", [])
+    o.into_vec()
+}

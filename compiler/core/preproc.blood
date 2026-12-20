@@ -1,0 +1,1304 @@
+namespace bshader_core
+
+// Native Blood 0.0.13 GLSL/C preprocessor (replaces Iris's Java jcpp).
+// Pure: caps: [], zero I/O, zero unsafe. Depends only on std.
+//
+// Pipeline: line-continuation splicing -> comment stripping (strings skipped,
+// DRAWBUFFERS/RENDERTARGETS comments preserved and extracted) -> line-based
+// directive pass with a nesting conditional stack, include resolver (max
+// depth 16, cycle-safe, leading-/ and relative paths) and object-like macro
+// table -> bounded macro expansion (max 4 passes) on active non-directive
+// lines -> extraction of shadow constants from the active output.
+//
+// Defaults when a directive is absent: version "#version 410 core",
+// drawbuffers "0", shadowMapResolution 1024, shadowDistance 128.0,
+// shadowHardwareFiltering false.
+
+pub struct PreprocResult {
+    pub source: str
+    pub version_line: str
+    pub drawbuffers: str
+    pub shadow_res: i32
+    pub shadow_dist: f32
+    pub shadow_hw: bool
+    pub defines_count: u32
+    pub includes_resolved: u32
+}
+
+priv struct PpMacro {
+    body: str
+    is_fn: bool
+}
+
+@derive(Copy)
+priv struct PpCondFrame {
+    parent_active: bool
+    active: bool
+    any_taken: bool
+    seen_else: bool
+}
+
+priv struct PpState {
+    macros: Map<str, PpMacro>
+    conds: Vec<PpCondFrame>
+    stack: Vec<str>
+    out: str
+    active: bool
+    version_line: str
+    has_version: bool
+    drawbuffers: str
+    includes_resolved: u32
+}
+
+priv fn pp_new_state() -> PpState {
+    let macros: Map<str, PpMacro> = Map.new()
+    let conds: Vec<PpCondFrame> = Vec.new()
+    let stack: Vec<str> = Vec.new()
+    PpState {
+        macros: macros,
+        conds: conds,
+        stack: stack,
+        out: "",
+        active: true,
+        version_line: "",
+        has_version: false,
+        drawbuffers: "",
+        includes_resolved: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn preprocess_glsl(src: str, extra_defines: [(str, str)], files: [(str, str)]) -> PreprocResult {
+    let st: PpState = pp_new_state()
+    for i in 0..extra_defines.len() {
+        let name: str = extra_defines[i].0.trim()
+        let value: str = extra_defines[i].1.trim()
+        if name.len() > 0 {
+            st.macros.insert(name, PpMacro { body: value, is_fn: false })
+        }
+    }
+    let spliced: str = pp_splice_lines(src)
+    let cleaned: str = pp_strip_comments(spliced, mut st)
+    pp_preprocess_text(mut st, cleaned, "", files, 0)
+
+    let version_line: str = if st.has_version { st.version_line.clone() } else { "#version 410 core" }
+    let drawbuffers: str = if st.drawbuffers.len() > 0 { st.drawbuffers.clone() } else { "0" }
+    let shadow_res: i32 = pp_extract_shadow_res(st.out)
+    let shadow_dist: f32 = pp_extract_shadow_dist(st.out)
+    let shadow_hw: bool = pp_extract_shadow_hw(st.out)
+    let defines_count: u32 = st.macros.len().to_u32()
+    let includes_resolved: u32 = st.includes_resolved
+
+    let source: str = std.text.with_capacity(st.out.len() + version_line.len() + 1)
+    source.push(version_line)
+    source.push("\n")
+    source.push(st.out)
+    PreprocResult {
+        source: source,
+        version_line: version_line,
+        drawbuffers: drawbuffers,
+        shadow_res: shadow_res,
+        shadow_dist: shadow_dist,
+        shadow_hw: shadow_hw,
+        defines_count: defines_count,
+        includes_resolved: includes_resolved,
+    }
+}
+
+pub fn extract_directives_json(r: PreprocResult) -> str {
+    let out: str = std.text.with_capacity(256)
+    out.push("{\"version_line\":\"")
+    out.push(pp_json_escape(r.version_line))
+    out.push("\",\"drawbuffers\":\"")
+    out.push(pp_json_escape(r.drawbuffers))
+    out.push("\",\"shadow_res\":")
+    out.push_i64(r.shadow_res.to_i64())
+    out.push(",\"shadow_dist\":")
+    out.push_f32_shortest(r.shadow_dist)
+    out.push(",\"shadow_hw\":")
+    out.push(if r.shadow_hw { "true" } else { "false" })
+    out.push(",\"defines_count\":")
+    out.push_u64(r.defines_count.to_u64())
+    out.push(",\"includes_resolved\":")
+    out.push_u64(r.includes_resolved.to_u64())
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Character helpers
+// ---------------------------------------------------------------------------
+
+priv fn pp_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0bu8 || c == 0x0cu8
+}
+
+priv fn pp_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn pp_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn pp_is_ident_char(c: u8) -> bool {
+    pp_is_ident_start(c) || pp_is_digit(c)
+}
+
+priv fn pp_hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_i64()
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a').to_i64() + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A').to_i64() + 10
+    }
+    -1
+}
+
+priv fn pp_first_ident(s: str) -> str {
+    let n: u64 = s.len()
+    let i: u64 = pp_skip_ws_at(s, 0)
+    let start: u64 = i
+    if i < n && pp_is_ident_start(s.byte(i)) {
+        i += 1
+        while i < n && pp_is_ident_char(s.byte(i)) {
+            i += 1
+        }
+        return s[start..i]
+    }
+    ""
+}
+
+priv fn pp_skip_ws_at(s: str, pos: u64) -> u64 {
+    let i: u64 = pos
+    let n: u64 = s.len()
+    while i < n && pp_is_space(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Line splicing
+// ---------------------------------------------------------------------------
+
+priv fn pp_splice_lines(src: str) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n)
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '\\' {
+            if i + 1 < n && src.byte(i + 1) == '\n' {
+                out.push(src[seg..i])
+                i += 2
+                seg = i
+                continue
+            }
+            if i + 2 < n && src.byte(i + 1) == '\r' && src.byte(i + 2) == '\n' {
+                out.push(src[seg..i])
+                i += 3
+                seg = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(src[seg..n])
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Comment stripping + DRAWBUFFERS / RENDERTARGETS extraction
+// ---------------------------------------------------------------------------
+
+priv fn pp_render_target_value(content: str) -> Option<str> {
+    let t: str = content.trim()
+    let prefix_len: u64 = 0
+    if t.starts_with("DRAWBUFFERS:") {
+        prefix_len = 12
+    } else if t.starts_with("RENDERTARGETS:") {
+        prefix_len = 14
+    } else {
+        return .None
+    }
+    let v: str = t[prefix_len..].trim()
+    .Some(v)
+}
+
+priv fn pp_strip_comments(src: str, mut st: PpState) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n)
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '/' && i + 1 < n {
+            let d: u8 = src.byte(i + 1)
+            if d == '/' {
+                out.push(src[seg..i])
+                i += 2
+                while i < n && src.byte(i) != '\n' {
+                    i += 1
+                }
+                seg = i
+                continue
+            }
+            if d == '*' {
+                out.push(src[seg..i])
+                let j: u64 = i + 2
+                let closed: bool = false
+                while j + 1 < n {
+                    if src.byte(j) == '*' && src.byte(j + 1) == '/' {
+                        closed = true
+                        break
+                    }
+                    j += 1
+                }
+                let content: str = if closed { src[i + 2..j] } else { src[i + 2..n] }
+                let end: u64 = if closed { j + 2 } else { n }
+                let rt: Option<str> = pp_render_target_value(content)
+                if rt is .Some(v) {
+                    st.drawbuffers = v
+                    out.push(src[i..end])
+                } else {
+                    out.push(" ")
+                    let k: u64 = 0
+                    while k < content.len() {
+                        if content.byte(k) == '\n' {
+                            out.push("\n")
+                        }
+                        k += 1
+                    }
+                }
+                i = end
+                seg = i
+                continue
+            }
+        }
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < n {
+                let ch: u8 = src.byte(i)
+                if ch == '\\' {
+                    i += 2
+                    if i > n {
+                        i = n
+                    }
+                    continue
+                }
+                i += 1
+                if ch == c {
+                    break
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    out.push(src[seg..n])
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Line-based directive pass
+// ---------------------------------------------------------------------------
+
+priv fn pp_preprocess_text(mut st: PpState, text: str, file: str, files: [(str, str)], depth: u32) {
+    let n: u64 = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let s0: u64 = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line: str = text[s0..pos]
+        if pos < n {
+            pos += 1
+        }
+        pp_process_line(mut st, line, file, files, depth)
+    }
+}
+
+priv fn pp_process_line(mut st: PpState, line: str, file: str, files: [(str, str)], depth: u32) {
+    let t: str = line.trim()
+    if t.len() == 0 {
+        return
+    }
+    if t.byte(0) == '#' {
+        pp_process_directive(mut st, t, file, files, depth)
+    } else if st.active {
+        let ex: str = pp_expand_line(line.trim_end(), st.macros)
+        st.out.push(ex)
+        st.out.push("\n")
+    }
+}
+
+priv fn pp_push_cond(mut st: PpState, cond: bool) {
+    pp_push_cond_with(mut st, st.active, cond)
+}
+
+priv fn pp_push_cond_with(mut st: PpState, parent: bool, cond: bool) {
+    let act: bool = parent && cond
+    let taken: bool = if parent { cond } else { true }
+    st.conds.push(PpCondFrame {
+        parent_active: parent,
+        active: act,
+        any_taken: taken,
+        seen_else: false,
+    })
+    st.active = act
+}
+
+priv fn pp_process_directive(mut st: PpState, t: str, file: str, files: [(str, str)], depth: u32) {
+    let n: u64 = t.len()
+    let i: u64 = 1
+    while i < n && pp_is_space(t.byte(i)) {
+        i += 1
+    }
+    let ks: u64 = i
+    while i < n && pp_is_ident_char(t.byte(i)) {
+        i += 1
+    }
+    let kw: str = t[ks..i]
+    let rest: str = t[i..].trim()
+
+    if kw == "ifdef" || kw == "ifndef" {
+        let name: str = pp_first_ident(rest)
+        let is_def: bool = pp_macro_defined(st.macros, name)
+        let cond: bool = if kw == "ifdef" { is_def } else { !is_def }
+        pp_push_cond(mut st, cond)
+    } else if kw == "if" {
+        let parent: bool = st.active
+        let cond: bool = if parent { pp_eval_if_expr(rest, st.macros) != 0 } else { false }
+        pp_push_cond_with(mut st, parent, cond)
+    } else if kw == "elif" {
+        if st.conds.len() > 0 {
+            let f: PpCondFrame = match st.conds.try_pop() {
+                .Some(v) => v,
+                .None => PpCondFrame { parent_active: false, active: false, any_taken: true, seen_else: true },
+            }
+            if !f.seen_else && f.parent_active && !f.any_taken {
+                let cond: bool = pp_eval_if_expr(rest, st.macros) != 0
+                f.active = cond
+                if cond {
+                    f.any_taken = true
+                }
+            } else {
+                f.active = false
+            }
+            st.active = f.active
+            st.conds.push(f)
+        }
+    } else if kw == "else" {
+        if st.conds.len() > 0 {
+            let f: PpCondFrame = match st.conds.try_pop() {
+                .Some(v) => v,
+                .None => PpCondFrame { parent_active: false, active: false, any_taken: true, seen_else: true },
+            }
+            f.seen_else = true
+            f.active = f.parent_active && !f.any_taken
+            f.any_taken = true
+            st.active = f.active
+            st.conds.push(f)
+        }
+    } else if kw == "endif" {
+        if st.conds.len() > 0 {
+            let f: PpCondFrame = match st.conds.try_pop() {
+                .Some(v) => v,
+                .None => PpCondFrame { parent_active: true, active: true, any_taken: true, seen_else: true },
+            }
+            st.active = f.parent_active
+        }
+    } else if kw == "define" {
+        if st.active {
+            let rn: u64 = rest.len()
+            if rn > 0 && pp_is_ident_start(rest.byte(0)) {
+                let a: u64 = 1
+                while a < rn && pp_is_ident_char(rest.byte(a)) {
+                    a += 1
+                }
+                let name: str = rest[0..a].clone()
+                let is_fn: bool = a < rn && rest.byte(a) == '('
+                let body: str = rest[a..].trim().clone()
+                st.macros.insert(name, PpMacro { body: body, is_fn: is_fn })
+            }
+        }
+    } else if kw == "undef" {
+        if st.active {
+            let name: str = pp_first_ident(rest)
+            if name.len() > 0 {
+                let _gone: Option<PpMacro> = st.macros.remove(name)
+            }
+        }
+    } else if kw == "include" {
+        if st.active {
+            let inc: str = pp_include_path(rest)
+            if inc.len() > 0 && depth < 16 {
+                let found: Option<(str, str)> = pp_resolve_include(inc, file, files)
+                if found is .Some(pair) {
+                    let key: str = pair.0.clone()
+                    let content: str = pair.1.clone()
+                    if !st.stack.contains(key) {
+                        st.stack.push(key.clone())
+                        st.includes_resolved += 1
+                        let spliced: str = pp_splice_lines(content)
+                        let cleaned: str = pp_strip_comments(spliced, mut st)
+                        pp_preprocess_text(mut st, cleaned, key, files, depth + 1)
+                        let _popped: Option<str> = st.stack.try_pop()
+                    }
+                }
+            }
+        }
+    } else if kw == "version" {
+        if st.active && depth == 0 && !st.has_version {
+            st.version_line = t.clone()
+            st.has_version = true
+        }
+    } else {
+        if st.active {
+            st.out.push(t)
+            st.out.push("\n")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Includes
+// ---------------------------------------------------------------------------
+
+priv fn pp_include_path(rest: str) -> str {
+    let t: str = rest.trim()
+    let n: u64 = t.len()
+    if n < 2 {
+        return ""
+    }
+    let open: u8 = t.byte(0)
+    let close: u8 = if open == '"' { '"' } else if open == '<' { '>' } else { return "" }
+    let i: u64 = 1
+    while i < n {
+        if t.byte(i) == close {
+            return t[1..i].trim()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn pp_dir_of(path: str) -> str {
+    let idx: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            idx = i
+            found = true
+        }
+        i += 1
+    }
+    if found {
+        return path[0..idx]
+    }
+    ""
+}
+
+priv fn pp_normalize_path(p: str) -> str {
+    let parts: Vec<str> = p.split("/")
+    let segs: Vec<str> = []
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part.len() == 0 || part == "." {
+            // skip empty and current-directory segments
+        } else if part == ".." {
+            if segs.len() > 0 {
+                let _up: Option<str> = segs.try_pop()
+            }
+        } else {
+            segs.push(part)
+        }
+    }
+    let out: str = ""
+    for j in 0..segs.len() {
+        if out.len() > 0 {
+            out.push("/")
+        }
+        out.push(segs[j])
+    }
+    out
+}
+
+priv fn pp_resolve_include(raw: str, current_file: str, files: [(str, str)]) -> Option<(str, str)> {
+    let p: str = raw.trim()
+    let stripped: str = if p.starts_with("/") { p[1..].clone() } else { p.clone() }
+    let cands: Vec<str> = []
+    let d: str = pp_dir_of(current_file)
+    if d.len() > 0 {
+        cands.push(pp_normalize_path("${d}/${stripped}"))
+        cands.push("${d}/${stripped}")
+    }
+    cands.push(pp_normalize_path(stripped))
+    if p.starts_with("/") {
+        cands.push(p.clone())
+        cands.push(stripped.clone())
+        cands.push(pp_normalize_path(stripped))
+    } else {
+        cands.push(p.clone())
+        cands.push("/${stripped}")
+        cands.push(pp_normalize_path("/${stripped}"))
+    }
+    for ci in 0..cands.len() {
+        let c: str = cands[ci].clone()
+        for fi in 0..files.len() {
+            if files[fi].0 == c {
+                return .Some((files[fi].0.clone(), files[fi].1.clone()))
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Macro expansion (object-like, bounded to 4 passes)
+// ---------------------------------------------------------------------------
+
+priv fn pp_macro_defined(macros: Map<str, PpMacro>, name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    macros.contains_str(name)
+}
+
+priv fn pp_expand_line(line: str, macros: Map<str, PpMacro>) -> str {
+    let cur: str = line.clone()
+    for _ in 0..4u64 {
+        let next: str = pp_expand_once(cur, macros)
+        if next == cur {
+            return cur
+        }
+        cur = next
+    }
+    cur
+}
+
+priv fn pp_expand_once(src: str, macros: Map<str, PpMacro>) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n)
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < n {
+                let ch: u8 = src.byte(i)
+                if ch == '\\' {
+                    i += 2
+                    if i > n {
+                        i = n
+                    }
+                    continue
+                }
+                i += 1
+                if ch == c {
+                    break
+                }
+            }
+            continue
+        }
+        if pp_is_ident_start(c) {
+            let s0: u64 = i
+            i += 1
+            while i < n && pp_is_ident_char(src.byte(i)) {
+                i += 1
+            }
+            let name: str = src[s0..i]
+            let m: Option<PpMacro> = macros.lookup_str(name)
+            if m is .Some(mac) {
+                if !mac.is_fn && !(mac.body.trim() == name) {
+                    out.push(src[seg..s0])
+                    out.push(mac.body)
+                    seg = i
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    out.push(src[seg..n])
+    out
+}
+
+// ---------------------------------------------------------------------------
+// #if expression evaluation
+// ---------------------------------------------------------------------------
+
+priv fn pp_expand_for_if(src: str, macros: Map<str, PpMacro>, depth: u32) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n)
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        let c: u8 = src.byte(i)
+        if pp_is_digit(c) {
+            i += 1
+            while i < n && (pp_is_ident_char(src.byte(i)) || src.byte(i) == '.') {
+                i += 1
+            }
+            continue
+        }
+        if pp_is_ident_start(c) {
+            let s0: u64 = i
+            i += 1
+            while i < n && pp_is_ident_char(src.byte(i)) {
+                i += 1
+            }
+            let name: str = src[s0..i]
+            if name == "defined" {
+                let j: u64 = pp_skip_ws_at(src, i)
+                if j < n && src.byte(j) == '(' {
+                    j += 1
+                    while j < n && src.byte(j) != ')' {
+                        j += 1
+                    }
+                    if j < n {
+                        j += 1
+                    }
+                } else {
+                    while j < n && pp_is_ident_char(src.byte(j)) {
+                        j += 1
+                    }
+                }
+                i = j
+                continue
+            }
+            let m: Option<PpMacro> = macros.lookup_str(name)
+            if m is .Some(mac) {
+                if !mac.is_fn && depth < 8 && mac.body.len() > 0 && !(mac.body.trim() == name) {
+                    out.push(src[seg..s0])
+                    let rep: str = pp_expand_for_if(mac.body, macros, depth + 1)
+                    out.push(rep)
+                    seg = i
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    out.push(src[seg..n])
+    out
+}
+
+priv fn pp_eval_if_expr(expr: str, macros: Map<str, PpMacro>) -> i64 {
+    let ex: str = pp_expand_for_if(expr, macros, 0)
+    let p: PpExprParser = PpExprParser { s: ex, pos: 0 }
+    p.pp_parse_or(macros)
+}
+
+priv struct PpExprParser {
+    s: str
+    pos: u64
+}
+
+priv fn pp_div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0
+    }
+    if a == std.i64.MIN && b == -1 {
+        return std.i64.MIN
+    }
+    a / b
+}
+
+priv fn pp_rem(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0
+    }
+    if a == std.i64.MIN && b == -1 {
+        return 0
+    }
+    a % b
+}
+
+priv fn pp_neg(a: i64) -> i64 {
+    if a == std.i64.MIN {
+        return std.i64.MIN
+    }
+    -a
+}
+
+priv fn pp_shl(a: i64, b: i64) -> i64 {
+    if b < 0 || b >= 64 {
+        return 0
+    }
+    a << b
+}
+
+priv fn pp_shr(a: i64, b: i64) -> i64 {
+    if b < 0 || b >= 64 {
+        return 0
+    }
+    a >> b
+}
+
+priv fn PpExprParser.pp_skip_ws(mut p: PpExprParser) {
+    p.pos = pp_skip_ws_at(p.s, p.pos)
+}
+
+priv fn PpExprParser.pp_peek2(p: PpExprParser, a: u8, b: u8) -> bool {
+    let k: u64 = pp_skip_ws_at(p.s, p.pos)
+    if k + 1 < p.s.len() && p.s.byte(k) == a && p.s.byte(k + 1) == b {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn PpExprParser.pp_parse_or(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_and(macros)
+    loop {
+        if p.pp_peek2('|', '|') {
+            p.pp_skip_ws()
+            p.pos += 2
+            let b: i64 = p.pp_parse_and(macros)
+            if acc != 0 || b != 0 {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_and(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_bitor(macros)
+    loop {
+        if p.pp_peek2('&', '&') {
+            p.pp_skip_ws()
+            p.pos += 2
+            let b: i64 = p.pp_parse_bitor(macros)
+            if acc != 0 && b != 0 {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_bitor(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_bitxor(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        let n: u64 = p.s.len()
+        if k < n && p.s.byte(k) == '|' && !(k + 1 < n && p.s.byte(k + 1) == '|') {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_bitxor(macros)
+            acc = acc | b
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_bitxor(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_bitand(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        if k < p.s.len() && p.s.byte(k) == '^' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_bitand(macros)
+            acc = acc ^ b
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_bitand(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_eq(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        let n: u64 = p.s.len()
+        if k < n && p.s.byte(k) == '&' && !(k + 1 < n && p.s.byte(k + 1) == '&') {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_eq(macros)
+            acc = acc & b
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_eq(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_rel(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        let n: u64 = p.s.len()
+        if k + 1 < n && p.s.byte(k) == '=' && p.s.byte(k + 1) == '=' {
+            p.pos = k + 2
+            let b: i64 = p.pp_parse_rel(macros)
+            if acc == b {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else if k + 1 < n && p.s.byte(k) == '!' && p.s.byte(k + 1) == '=' {
+            p.pos = k + 2
+            let b: i64 = p.pp_parse_rel(macros)
+            if acc != b {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_rel(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_shift(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        let n: u64 = p.s.len()
+        if k >= n {
+            break
+        }
+        let c: u8 = p.s.byte(k)
+        let c2: u8 = if k + 1 < n { p.s.byte(k + 1) } else { 0u8 }
+        if c == '<' && c2 == '=' {
+            p.pos = k + 2
+            let b: i64 = p.pp_parse_shift(macros)
+            if acc <= b {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else if c == '>' && c2 == '=' {
+            p.pos = k + 2
+            let b: i64 = p.pp_parse_shift(macros)
+            if acc >= b {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else if c == '<' && c2 != '<' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_shift(macros)
+            if acc < b {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else if c == '>' && c2 != '>' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_shift(macros)
+            if acc > b {
+                acc = 1
+            } else {
+                acc = 0
+            }
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_shift(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_add(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        let n: u64 = p.s.len()
+        if k + 1 >= n {
+            break
+        }
+        let c: u8 = p.s.byte(k)
+        let c2: u8 = p.s.byte(k + 1)
+        if c == '<' && c2 == '<' {
+            p.pos = k + 2
+            let b: i64 = p.pp_parse_add(macros)
+            acc = pp_shl(acc, b)
+        } else if c == '>' && c2 == '>' {
+            p.pos = k + 2
+            let b: i64 = p.pp_parse_add(macros)
+            acc = pp_shr(acc, b)
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_add(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_mul(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        let n: u64 = p.s.len()
+        if k >= n {
+            break
+        }
+        let c: u8 = p.s.byte(k)
+        if c == '+' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_mul(macros)
+            acc = acc.wrapping_add(b)
+        } else if c == '-' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_mul(macros)
+            acc = acc.wrapping_sub(b)
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_mul(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    let acc: i64 = p.pp_parse_unary(macros)
+    loop {
+        let k: u64 = pp_skip_ws_at(p.s, p.pos)
+        let n: u64 = p.s.len()
+        if k >= n {
+            break
+        }
+        let c: u8 = p.s.byte(k)
+        if c == '*' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_unary(macros)
+            acc = acc.wrapping_mul(b)
+        } else if c == '/' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_unary(macros)
+            acc = pp_div(acc, b)
+        } else if c == '%' {
+            p.pos = k + 1
+            let b: i64 = p.pp_parse_unary(macros)
+            acc = pp_rem(acc, b)
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_unary(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    p.pp_skip_ws()
+    let n: u64 = p.s.len()
+    if p.pos >= n {
+        return 0
+    }
+    let c: u8 = p.s.byte(p.pos)
+    if c == '!' {
+        p.pos += 1
+        let v: i64 = p.pp_parse_unary(macros)
+        if v == 0 {
+            return 1
+        }
+        return 0
+    }
+    if c == '-' {
+        p.pos += 1
+        let v: i64 = p.pp_parse_unary(macros)
+        return pp_neg(v)
+    }
+    if c == '+' {
+        p.pos += 1
+        return p.pp_parse_unary(macros)
+    }
+    if c == '~' {
+        p.pos += 1
+        let v: i64 = p.pp_parse_unary(macros)
+        return ~v
+    }
+    p.pp_parse_primary(macros)
+}
+
+priv fn PpExprParser.pp_read_number(mut p: PpExprParser) -> i64 {
+    let n: u64 = p.s.len()
+    let acc: i64 = 0
+    if p.s.byte(p.pos) == '0' && p.pos + 1 < n && (p.s.byte(p.pos + 1) == 'x' || p.s.byte(p.pos + 1) == 'X') {
+        p.pos += 2
+        while p.pos < n && pp_hex_val(p.s.byte(p.pos)) >= 0 {
+            acc = acc.wrapping_mul(16).wrapping_add(pp_hex_val(p.s.byte(p.pos)))
+            p.pos += 1
+        }
+    } else {
+        while p.pos < n && pp_is_digit(p.s.byte(p.pos)) {
+            acc = acc.wrapping_mul(10).wrapping_add((p.s.byte(p.pos) - '0').to_i64())
+            p.pos += 1
+        }
+    }
+    while p.pos < n && pp_is_ident_char(p.s.byte(p.pos)) {
+        p.pos += 1
+    }
+    acc
+}
+
+priv fn PpExprParser.pp_parse_primary(mut p: PpExprParser, macros: Map<str, PpMacro>) -> i64 {
+    p.pp_skip_ws()
+    let n: u64 = p.s.len()
+    if p.pos >= n {
+        return 0
+    }
+    let c: u8 = p.s.byte(p.pos)
+    if c == '(' {
+        p.pos += 1
+        let v: i64 = p.pp_parse_or(macros)
+        p.pp_skip_ws()
+        if p.pos < n && p.s.byte(p.pos) == ')' {
+            p.pos += 1
+        }
+        return v
+    }
+    if pp_is_digit(c) {
+        return p.pp_read_number()
+    }
+    if c == '\'' {
+        p.pos += 1
+        if p.pos < n {
+            let ch: u8 = p.s.byte(p.pos)
+            p.pos += 1
+            if p.pos < n && p.s.byte(p.pos) == '\'' {
+                p.pos += 1
+            }
+            return ch.to_i64()
+        }
+        return 0
+    }
+    if pp_is_ident_start(c) {
+        let s0: u64 = p.pos
+        p.pos += 1
+        while p.pos < n && pp_is_ident_char(p.s.byte(p.pos)) {
+            p.pos += 1
+        }
+        let name: str = p.s[s0..p.pos]
+        if name == "defined" {
+            p.pp_skip_ws()
+            let paren: bool = false
+            if p.pos < n && p.s.byte(p.pos) == '(' {
+                paren = true
+                p.pos += 1
+            }
+            p.pp_skip_ws()
+            let ns: u64 = p.pos
+            while p.pos < n && pp_is_ident_char(p.s.byte(p.pos)) {
+                p.pos += 1
+            }
+            let dname: str = p.s[ns..p.pos]
+            let is_def: bool = pp_macro_defined(macros, dname)
+            p.pp_skip_ws()
+            if paren && p.pos < n && p.s.byte(p.pos) == ')' {
+                p.pos += 1
+            }
+            if is_def {
+                return 1
+            }
+            return 0
+        }
+        return 0
+    }
+    p.pos += 1
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Shadow constant extraction from the active preprocessed source
+// ---------------------------------------------------------------------------
+
+priv fn pp_find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let m: u64 = needle.len()
+    if m == 0 || from > n || m > n - from {
+        return .None
+    }
+    let last: u64 = n - m
+    let i: u64 = from
+    while i <= last {
+        let ok: bool = true
+        let j: u64 = 0
+        while j < m {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pp_find_const_assign(src: str, name: str) -> Option<u64> {
+    let out: Option<u64> = .None
+    let from: u64 = 0
+    let searching: bool = true
+    while searching {
+        let f: Option<u64> = pp_find_sub(src, name, from)
+        if f is .Some(i) {
+            from = i + name.len()
+            let before_ok: bool = i == 0 || !pp_is_ident_char(src.byte(i - 1))
+            let after: u64 = i + name.len()
+            let after_ok: bool = after >= src.len() || !pp_is_ident_char(src.byte(after))
+            if before_ok && after_ok {
+                let j: u64 = pp_skip_ws_at(src, after)
+                if j < src.len() && src.byte(j) == '=' {
+                    out = .Some(pp_skip_ws_at(src, j + 1))
+                    searching = false
+                }
+            }
+        } else {
+            searching = false
+        }
+    }
+    out
+}
+
+priv fn pp_parse_int_at(s: str, pos: u64) -> i32 {
+    let n: u64 = s.len()
+    let i: u64 = pp_skip_ws_at(s, pos)
+    let neg: bool = false
+    if i < n && s.byte(i) == '-' {
+        neg = true
+        i += 1
+    }
+    let acc: i64 = 0
+    if i + 1 < n && s.byte(i) == '0' && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X') {
+        i += 2
+        while i < n && pp_hex_val(s.byte(i)) >= 0 {
+            acc = acc.wrapping_mul(16).wrapping_add(pp_hex_val(s.byte(i)))
+            i += 1
+        }
+    } else {
+        while i < n && pp_is_digit(s.byte(i)) {
+            acc = acc.wrapping_mul(10).wrapping_add((s.byte(i) - '0').to_i64())
+            i += 1
+        }
+    }
+    let v: i64 = if neg { pp_neg(acc) } else { acc }
+    v.to_i32()
+}
+
+priv fn pp_number_token(s: str, pos: u64) -> str {
+    let n: u64 = s.len()
+    let i: u64 = pp_skip_ws_at(s, pos)
+    let start: u64 = i
+    while i < n {
+        let c: u8 = s.byte(i)
+        let ok: bool = pp_is_digit(c) || c == '.' || c == '+' || c == '-' || c == 'e' || c == 'E' || c == 'x' || c == 'X' || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            break
+        }
+        i += 1
+    }
+    let tok: str = s[start..i].clone()
+    if tok.len() > 1 && (tok.byte(tok.len() - 1) == 'f' || tok.byte(tok.len() - 1) == 'F') {
+        // strip float suffix if it is not a hex digit of a hex literal
+        if !tok.starts_with("0x") && !tok.starts_with("0X") {
+            return tok[0..tok.len() - 1].clone()
+        }
+    }
+    tok
+}
+
+priv fn pp_extract_shadow_res(src: str) -> i32 {
+    let pos: Option<u64> = pp_find_const_assign(src, "shadowMapResolution")
+    if pos is .Some(p) {
+        return pp_parse_int_at(src, p)
+    }
+    1024
+}
+
+priv fn pp_extract_shadow_dist(src: str) -> f32 {
+    let pos: Option<u64> = pp_find_const_assign(src, "shadowDistance")
+    if pos is .Some(p) {
+        let tok: str = pp_number_token(src, p)
+        if tok.len() > 0 {
+            let v: f32 = std.num.parse_f32(tok) ?? 128.0
+            return v
+        }
+    }
+    128.0
+}
+
+priv fn pp_starts_with_at(s: str, pos: u64, lit: str) -> bool {
+    if pos > s.len() || lit.len() > s.len() - pos {
+        return false
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pp_extract_shadow_hw(src: str) -> bool {
+    let pos: Option<u64> = pp_find_const_assign(src, "shadowHardwareFiltering")
+    if pos is .Some(p) {
+        if pp_starts_with_at(src, p, "true") {
+            return true
+        }
+        if pp_starts_with_at(src, p, "false") {
+            return false
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// JSON helper
+// ---------------------------------------------------------------------------
+
+priv fn pp_json_escape(s: str) -> str {
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n + 8)
+    let i: u64 = 0
+    let seg: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == '"' || c == '\\' || c < 0x20u8 {
+            out.push(s[seg..i])
+            if c == '"' {
+                out.push("\\\"")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                out.push_hex_u64(c.to_u64(), 2)
+            }
+            seg = i + 1
+        }
+        i += 1
+    }
+    out.push(s[seg..n])
+    out
+}

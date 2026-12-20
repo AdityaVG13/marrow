@@ -1,0 +1,258 @@
+namespace bshader_core
+
+// C ABI helpers + thin @export wrappers matching NativeBloodBridge.java.
+// Pure: caps: [], FFI symbols "bshader_*".
+
+pub fn ffi_version() -> u32 {
+    1u32
+}
+
+pub fn ffi_hash_fnv(src: [u8]) -> u64 {
+    fnv1a_bytes(src)
+}
+
+pub fn ffi_pack_binary(src: [u8], mut out: [u8]) -> i64 {
+    let src_str: str = std.text.from_utf8_lossy(src)
+    let parsed: ParsedPack = try { parse_pack(src_str)? } catch { ParseErr { .. } => return 0i64 }
+    let blob: [u8; 640] = [0u8; 640]
+    let n: u64 = pack_data_to_bytes_meta(parsed.data, parsed.meta.id, parsed.meta.name, mut blob)
+    if n == 0u64 {
+        return 0i64
+    }
+    let limit: u64 = if out.len < n { out.len } else { n }
+    let mut i: u64 = 0u64
+    while i < limit {
+        out[i] = blob[i]
+        i += 1u64
+    }
+    n.to_i64()
+}
+
+pub fn ffi_compile_stats(src: [u8], profile: u32, mut out: [u8]) -> i64 {
+    let src_str: str = std.text.from_utf8_lossy(src)
+    let parsed: ParsedPack = try { parse_pack(src_str)? } catch { ParseErr { .. } => return 0i64 }
+    let (opt, st) = optimize_pack(move parsed, profile, src.len())
+    let json: str = stats_to_json(st, opt.meta.id, opt.meta.name, 0u64, 0u64)
+    let n: u64 = json.len()
+    let limit: u64 = if out.len < n { out.len } else { n }
+    let mut i: u64 = 0u64
+    while i < limit {
+        out[i] = json.byte(i)
+        i += 1u64
+    }
+    n.to_i64()
+}
+
+pub fn ffi_eval_frame(blob: [u8], world_time01: f32, rain: f32, dim: i32, knobs: [u8], mut out: [u8]) -> i64 {
+    let d: PackData = pack_data_from_bytes(blob)
+    let tmp: [u8; 320] = [0u8; 320]
+    eval_frame_bytes(d, world_time01, rain, dim, knobs, mut tmp)
+    let limit: u64 = if out.len < 320u64 { out.len } else { 320u64 }
+    let mut i: u64 = 0u64
+    while i < limit {
+        out[i] = tmp[i]
+        i += 1u64
+    }
+    320i64
+}
+
+@export("bshader_version")
+pub fn c_version() -> u32 {
+    ffi_version()
+}
+
+@export("bshader_hash_fnv")
+pub fn c_hash_fnv(src: [u8]) -> u64 {
+    ffi_hash_fnv(src)
+}
+
+@export("bshader_pack_binary")
+pub fn c_pack_binary(src: [u8], mut out: [u8]) -> i64 {
+    ffi_pack_binary(src, mut out)
+}
+
+@export("bshader_compile_stats")
+pub fn c_compile_stats(src: [u8], profile: u32, mut out: [u8]) -> i64 {
+    ffi_compile_stats(src, profile, mut out)
+}
+
+@export("bshader_eval_frame")
+pub fn c_eval_frame(blob: [u8], world_time01: f32, rain: f32, dim: i32, knobs: [u8], mut out: [u8]) -> i64 {
+    ffi_eval_frame(blob, world_time01, rain, dim, knobs, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Bloodstream v2 C ABI helpers (shader-loader-brain modules)
+// All @export wrappers call plain pub fn helpers; never export directly.
+// ---------------------------------------------------------------------------
+
+pub fn ffi_v2_version() -> u32 {
+    2u32
+}
+
+pub fn ffi_classify_block(name: [u8]) -> u32 {
+    let nm: str = std.text.from_utf8_lossy(name)
+    classify_block_name(nm)
+}
+
+priv fn ffi_copy_out(src: [u8], mut out: [u8]) -> u64 {
+    let n: u64 = src.len()
+    let limit: u64 = if out.len < n { out.len } else { n }
+    let mut i: u64 = 0u64
+    while i < limit {
+        out[i] = src[i]
+        i += 1u64
+    }
+    n
+}
+
+priv fn ffi_copy_str(s: str, mut out: [u8]) -> u64 {
+    let n: u64 = s.len()
+    let limit: u64 = if out.len < n { out.len } else { n }
+    let mut i: u64 = 0u64
+    while i < limit {
+        out[i] = s.byte(i)
+        i += 1u64
+    }
+    n
+}
+
+pub fn ffi_plan_frame(profile: u32, w: u32, h: u32, dim: i32, shadow_strength: f32, is_vanilla: u32, mut out: [u8]) -> i64 {
+    let p: FramePlan = plan_frame(profile, w, h, dim, shadow_strength, is_vanilla != 0u32)
+    let tmp: [u8; 64] = [0u8; 64]
+    let _n: u64 = write_plan_le(p, mut tmp)
+    let copied: u64 = ffi_copy_out(tmp, mut out)
+    let _ = copied
+    64i64
+}
+
+pub fn ffi_eval_shadow_mats(sun_x: f32, sun_y: f32, sun_z: f32, sun_path_rot: f32, shadow_dist: f32, shadow_res: f32, cam_x: f64, cam_y: f64, cam_z: f64, mut out: [u8]) -> i64 {
+    let sun: V3 = v3(sun_x, sun_y, sun_z)
+    let (mv, proj, mat, inv) = build_shadow_matrices(sun, sun_path_rot, shadow_dist, shadow_res, cam_x, cam_y, cam_z)
+    let tmp: [u8; 256] = [0u8; 256]
+    m4_write_le(mv, mut tmp, 0u64)
+    m4_write_le(proj, mut tmp, 64u64)
+    m4_write_le(mat, mut tmp, 128u64)
+    m4_write_le(inv, mut tmp, 192u64)
+    let copied: u64 = ffi_copy_out(tmp, mut out)
+    let _ = copied
+    256i64
+}
+
+pub fn ffi_preprocess_glsl(src: [u8], mut out: [u8]) -> i64 {
+    let src_str: str = std.text.from_utf8_lossy(src)
+    let defs: [(str, str)] = []
+    let files: [(str, str)] = []
+    let r: PreprocResult = preprocess_glsl(src_str, defs, files)
+    let n: u64 = ffi_copy_str(r.source, mut out)
+    n.to_i64()
+}
+
+pub fn ffi_patch_glsl(src: [u8], is_vertex: u32, is_sodium: u32, mut out: [u8]) -> i64 {
+    let src_str: str = std.text.from_utf8_lossy(src)
+    let defs: [(str, str)] = []
+    let files: [(str, str)] = []
+    let r: PreprocResult = preprocess_glsl(src_str, defs, files)
+    let (patched, _st) = patch_glsl_to_core(r.source, is_vertex != 0u32, is_sodium != 0u32, r.drawbuffers)
+    let n: u64 = ffi_copy_str(patched, mut out)
+    n.to_i64()
+}
+
+pub fn ffi_parse_props(src: [u8], mut out: [u8]) -> i64 {
+    let src_str: str = std.text.from_utf8_lossy(src)
+    let p: ShaderProps = parse_shaders_properties(src_str)
+    let json: str = props_to_json(p)
+    let n: u64 = ffi_copy_str(json, mut out)
+    n.to_i64()
+}
+
+@export("bshader_v2_version")
+pub fn c_v2_version() -> u32 {
+    ffi_v2_version()
+}
+
+@export("bshader_classify_block")
+pub fn c_classify_block(name: [u8]) -> u32 {
+    ffi_classify_block(name)
+}
+
+@export("bshader_plan_frame")
+pub fn c_plan_frame(profile: u32, w: u32, h: u32, dim: i32, shadow_strength: f32, is_vanilla: u32, mut out: [u8]) -> i64 {
+    ffi_plan_frame(profile, w, h, dim, shadow_strength, is_vanilla, mut out)
+}
+
+@export("bshader_eval_shadow_mats")
+pub fn c_eval_shadow_mats(sun_x: f32, sun_y: f32, sun_z: f32, sun_path_rot: f32, shadow_dist: f32, shadow_res: f32, cam_x: f64, cam_y: f64, cam_z: f64, mut out: [u8]) -> i64 {
+    ffi_eval_shadow_mats(sun_x, sun_y, sun_z, sun_path_rot, shadow_dist, shadow_res, cam_x, cam_y, cam_z, mut out)
+}
+
+@export("bshader_preprocess_glsl")
+pub fn c_preprocess_glsl(src: [u8], mut out: [u8]) -> i64 {
+    ffi_preprocess_glsl(src, mut out)
+}
+
+@export("bshader_patch_glsl")
+pub fn c_patch_glsl(src: [u8], is_vertex: u32, is_sodium: u32, mut out: [u8]) -> i64 {
+    ffi_patch_glsl(src, is_vertex, is_sodium, mut out)
+}
+
+@export("bshader_parse_props")
+pub fn c_parse_props(src: [u8], mut out: [u8]) -> i64 {
+    ffi_parse_props(src, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Forward pipeline + compatibility guard C ABI exports
+// ---------------------------------------------------------------------------
+
+pub fn ffi_ease_transition(elapsed_sec: f32, duration_sec: f32, mode: u32) -> f32 {
+    ease_transition(elapsed_sec, duration_sec, mode)
+}
+
+pub fn ffi_should_refresh_shadow(mode: u32, shadow_valid: u32, chunk_dirty: u32, frame_idx: u32, last_frame: u32, dim: i32, eye_sky_light: u32, cam_y: f64, shadow_res: u32, cached_res: u32, dx: f64, dy: f64, dz: f64, d_sun: f32) -> u32 {
+    should_refresh_shadow(mode, shadow_valid, chunk_dirty, frame_idx, last_frame, dim, eye_sky_light, cam_y, shadow_res, cached_res, dx, dy, dz, d_sun)
+}
+
+pub fn ffi_eval_world_locked_shadow(cached_mat: [u8], dx: f32, dy: f32, dz: f32, mut out: [u8]) -> u64 {
+    eval_world_locked_shadow(cached_mat, dx, dy, dz, mut out)
+}
+
+pub fn ffi_emit_forward_shader(kind: u32, mut out: [u8]) -> i64 {
+    let text: str = emit_forward_shader(kind)
+    let n: u64 = ffi_copy_str(text, mut out)
+    n.to_i64()
+}
+
+pub fn ffi_synth_varyings(vsh: [u8], fsh: [u8], mut out: [u8]) -> i64 {
+    let vsh_str: str = std.text.from_utf8_lossy(vsh)
+    let fsh_str: str = std.text.from_utf8_lossy(fsh)
+    let (nvsh, n) = synth_missing_varyings(vsh_str, fsh_str)
+    let _ = n
+    let len: u64 = ffi_copy_str(nvsh, mut out)
+    len.to_i64()
+}
+
+@export("bshader_ease_transition")
+pub fn c_ease_transition(elapsed_sec: f32, duration_sec: f32, mode: u32) -> f32 {
+    ffi_ease_transition(elapsed_sec, duration_sec, mode)
+}
+
+@export("bshader_should_refresh_shadow")
+pub fn c_should_refresh_shadow(mode: u32, shadow_valid: u32, chunk_dirty: u32, frame_idx: u32, last_frame: u32, dim: i32, eye_sky_light: u32, cam_y: f64, shadow_res: u32, cached_res: u32, dx: f64, dy: f64, dz: f64, d_sun: f32) -> u32 {
+    ffi_should_refresh_shadow(mode, shadow_valid, chunk_dirty, frame_idx, last_frame, dim, eye_sky_light, cam_y, shadow_res, cached_res, dx, dy, dz, d_sun)
+}
+
+@export("bshader_eval_world_locked_shadow")
+pub fn c_eval_world_locked_shadow(cached_mat: [u8], dx: f32, dy: f32, dz: f32, mut out: [u8]) -> u64 {
+    ffi_eval_world_locked_shadow(cached_mat, dx, dy, dz, mut out)
+}
+
+@export("bshader_emit_forward_shader")
+pub fn c_emit_forward_shader(kind: u32, mut out: [u8]) -> i64 {
+    ffi_emit_forward_shader(kind, mut out)
+}
+
+@export("bshader_synth_varyings")
+pub fn c_synth_varyings(vsh: [u8], fsh: [u8], mut out: [u8]) -> i64 {
+    ffi_synth_varyings(vsh, fsh, mut out)
+}

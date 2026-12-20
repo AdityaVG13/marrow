@@ -1,0 +1,359 @@
+namespace bshader_core
+
+// Self-contained float, color, tonemap, grade-LUT, noise-LUT and little-endian slice
+// helpers. Depends only on std. No unsafe, no FFI.
+
+pub fn clamp01(x: f32) -> f32 {
+    if !(x > 0.0) {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x >= lo) {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+pub fn smoothstepf(e0: f32, e1: f32, x: f32) -> f32 {
+    if e0 == e1 {
+        return if x < e0 { 0.0 } else { 1.0 }
+    }
+    let t: f32 = clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn srgb_to_lin(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f32.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn lin_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+    }
+}
+
+pub fn f32_to_u8(x: f32) -> u8 {
+    std.f32.floor(clamp01(x) * 255.0 + 0.5).to_u8()
+}
+
+priv fn lut_fract(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+priv fn lut_pos(x: f32) -> f32 {
+    // NaN and negatives become 0; huge finite values are capped so curves never overflow.
+    if !(x > 0.0) {
+        0.0
+    } else if x > 1000000.0 {
+        1000000.0
+    } else {
+        x
+    }
+}
+
+priv fn lut_max3(a: f32, b: f32, c: f32) -> f32 {
+    let m: f32 = if a > b { a } else { b }
+    if c > m { c } else { m }
+}
+
+priv fn lut_min3(a: f32, b: f32, c: f32) -> f32 {
+    let m: f32 = if a < b { a } else { b }
+    if c < m { c } else { m }
+}
+
+// --- Tonemap curves (single channel, input >= 0) ---
+
+priv fn lut_aces(x: f32) -> f32 {
+    // Narkowicz ACES fitted curve.
+    let v: f32 = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)
+    clamp01(v)
+}
+
+priv fn lut_filmic(x: f32) -> f32 {
+    let v: f32 = (x * (6.2 * x + 0.5)) / (x * (6.2 * x + 1.7) + 0.06)
+    clamp01(v)
+}
+
+priv fn lut_hable_curve(x: f32) -> f32 {
+    let a: f32 = 0.15
+    let b: f32 = 0.50
+    let c: f32 = 0.10
+    let d: f32 = 0.20
+    let e: f32 = 0.02
+    let f: f32 = 0.30
+    ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f
+}
+
+priv fn lut_hable(x: f32) -> f32 {
+    // Uncharted 2 Hable curve normalized against white point 11.2.
+    clamp01(lut_hable_curve(x) / lut_hable_curve(11.2))
+}
+
+priv fn lut_agx_contrast_poly(x: f32) -> f32 {
+    let x2: f32 = x * x
+    let x4: f32 = x2 * x2
+    let x6: f32 = x4 * x2
+    15.5 * x6 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
+}
+
+priv fn lut_agx(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    // Minimal AgX: inset matrix -> log2 encoding -> contrast sigmoid -> outset matrix.
+    let ir: f32 = 0.8424791 * r + 0.0784336 * g + 0.0792237 * b
+    let ig: f32 = 0.0423282 * r + 0.8784686 * g + 0.0791661 * b
+    let ib: f32 = 0.0423757 * r + 0.0784336 * g + 0.8791430 * b
+    let min_ev: f32 = -12.47393
+    let max_ev: f32 = 4.026069
+    let span: f32 = max_ev - min_ev
+    let er: f32 = clampf(std.f32.log2(if ir > 1.0e-10 { ir } else { 1.0e-10 }), min_ev, max_ev)
+    let eg: f32 = clampf(std.f32.log2(if ig > 1.0e-10 { ig } else { 1.0e-10 }), min_ev, max_ev)
+    let eb: f32 = clampf(std.f32.log2(if ib > 1.0e-10 { ib } else { 1.0e-10 }), min_ev, max_ev)
+    let mr: f32 = lut_agx_contrast_poly((er - min_ev) / span)
+    let mg: f32 = lut_agx_contrast_poly((eg - min_ev) / span)
+    let mb: f32 = lut_agx_contrast_poly((eb - min_ev) / span)
+    let orr: f32 = 1.1968790 * mr - 0.0980209 * mg - 0.0990297 * mb
+    let org: f32 = -0.0528969 * mr + 1.1519031 * mg - 0.0989612 * mb
+    let orb: f32 = -0.0529716 * mr - 0.0980435 * mg + 1.1510737 * mb
+    (clamp01(orr), clamp01(org), clamp01(orb))
+}
+
+/// Tonemap linear RGB. mode: 0=vanilla clamp, 1=Reinhard, 2=ACES (Narkowicz),
+/// 3=AgX minimal, 4=Filmic, 5=Uncharted 2 Hable. Unknown modes clamp.
+pub fn tonemap_rgb(mode: u32, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    if mode == 0 {
+        return (clamp01(r), clamp01(g), clamp01(b))
+    }
+    let rr: f32 = lut_pos(r)
+    let gg: f32 = lut_pos(g)
+    let bb: f32 = lut_pos(b)
+    if mode == 1 {
+        return (rr / (1.0 + rr), gg / (1.0 + gg), bb / (1.0 + bb))
+    }
+    if mode == 2 {
+        return (lut_aces(rr), lut_aces(gg), lut_aces(bb))
+    }
+    if mode == 3 {
+        return lut_agx(rr, gg, bb)
+    }
+    if mode == 4 {
+        return (lut_filmic(rr), lut_filmic(gg), lut_filmic(bb))
+    }
+    if mode == 5 {
+        return (lut_hable(rr), lut_hable(gg), lut_hable(bb))
+    }
+    (clamp01(r), clamp01(g), clamp01(b))
+}
+
+/// Grade display-referred RGB: exposure -> tonemap -> contrast (pivot 0.5) ->
+/// saturation (Rec.709 luma) -> vibrance -> clamp01. With mode == 0, exposure == 1,
+/// contrast == 1, saturation == 1 and vibrance == 0 this is the exact identity.
+pub fn grade_rgb(mode: u32, exposure: f32, contrast: f32, saturation: f32, vibrance: f32, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    if mode == 0 && exposure == 1.0 && contrast == 1.0 && saturation == 1.0 && vibrance == 0.0 {
+        return (r, g, b)
+    }
+    let (tr, tg, tb) = tonemap_rgb(mode, r * exposure, g * exposure, b * exposure)
+    let mut cr: f32 = tr
+    let mut cg: f32 = tg
+    let mut cb: f32 = tb
+    if contrast != 1.0 {
+        cr = (cr - 0.5) * contrast + 0.5
+        cg = (cg - 0.5) * contrast + 0.5
+        cb = (cb - 0.5) * contrast + 0.5
+    }
+    if saturation != 1.0 {
+        let l: f32 = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+        cr = l + (cr - l) * saturation
+        cg = l + (cg - l) * saturation
+        cb = l + (cb - l) * saturation
+    }
+    if vibrance != 0.0 {
+        let l: f32 = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+        let hi: f32 = lut_max3(cr, cg, cb)
+        let lo: f32 = lut_min3(cr, cg, cb)
+        let amt: f32 = clamp01(hi - lo)
+        let k: f32 = 1.0 + vibrance * (1.0 - amt)
+        cr = l + (cr - l) * k
+        cg = l + (cg - l) * k
+        cb = l + (cb - l) * k
+    }
+    (clamp01(cr), clamp01(cg), clamp01(cb))
+}
+
+/// Append the 256 x 16 RGBA8 grade LUT (16384 bytes) to dst.
+/// Pixel (x, y): x = b * 16 + r, y = g; inputs are r/15, g/15, b/15.
+pub fn append_grade_slice_rgba(mut dst: Vec<u8>, mode: u32, exposure: f32, contrast: f32, saturation: f32, vibrance: f32) {
+    dst.reserve(16384u64)
+    for yi in 0..16u64 {
+        let g: f32 = yi.to_f32() / 15.0
+        for xi in 0..256u64 {
+            let ri: u32 = (xi % 16u64).to_u32()
+            let bi: u32 = (xi / 16u64).to_u32()
+            let r: f32 = ri.to_f32() / 15.0
+            let b: f32 = bi.to_f32() / 15.0
+            let (or_, og, ob) = grade_rgb(mode, exposure, contrast, saturation, vibrance, r, g, b)
+            dst.push(f32_to_u8(or_))
+            dst.push(f32_to_u8(og))
+            dst.push(f32_to_u8(ob))
+            dst.push(255u8)
+        }
+    }
+}
+
+// --- Tileable noise LUT (integer PCG3D) ---
+
+@overflow(wrap)
+priv fn noise_pcg3d(x: u32, y: u32, z: u32) -> (u32, u32, u32) {
+    let vx: u32 = x * 1664525u32 + 1013904223u32
+    let vy: u32 = y * 1664525u32 + 1013904223u32
+    let vz: u32 = z * 1664525u32 + 1013904223u32
+    let ax: u32 = vx + vy * vz
+    let ay: u32 = vy + vz * ax
+    let az: u32 = vz + ax * ay
+    let bx: u32 = ax ^ (ax >> 16u32)
+    let by: u32 = ay ^ (ay >> 16u32)
+    let bz: u32 = az ^ (az >> 16u32)
+    let cx: u32 = bx + by * bz
+    let cy: u32 = by + bz * cx
+    let cz: u32 = bz + cx * cy
+    (cx, cy, cz)
+}
+
+priv fn noise_u01(v: u32) -> f32 {
+    (v >> 8u32).to_f32() * (1.0 / 16777216.0)
+}
+
+priv fn noise_hash_f(x: u32, y: u32, seed: u32) -> f32 {
+    let (a, _, _) = noise_pcg3d(x, y, seed)
+    noise_u01(a)
+}
+
+priv fn noise_value_layer(px: u64, py: u64, size: u64, period: u32, seed: u32) -> f32 {
+    let sc: f32 = period.to_f32() / size.to_f32()
+    let fx: f32 = (px.to_f32() + 0.5) * sc
+    let fy: f32 = (py.to_f32() + 0.5) * sc
+    let ix0: u64 = std.f32.floor(fx).to_u64()
+    let iy0: u64 = std.f32.floor(fy).to_u64()
+    let tx: f32 = fx - ix0.to_f32()
+    let ty: f32 = fy - iy0.to_f32()
+    let ux: f32 = tx * tx * tx * (tx * (tx * 6.0 - 15.0) + 10.0)
+    let uy: f32 = ty * ty * ty * (ty * (ty * 6.0 - 15.0) + 10.0)
+    let p: u64 = period.to_u64()
+    let x0: u32 = (ix0 % p).to_u32()
+    let y0: u32 = (iy0 % p).to_u32()
+    let x1: u32 = ((ix0 + 1u64) % p).to_u32()
+    let y1: u32 = ((iy0 + 1u64) % p).to_u32()
+    let v00: f32 = noise_hash_f(x0, y0, seed)
+    let v10: f32 = noise_hash_f(x1, y0, seed)
+    let v01: f32 = noise_hash_f(x0, y1, seed)
+    let v11: f32 = noise_hash_f(x1, y1, seed)
+    let a: f32 = v00 + (v10 - v00) * ux
+    let b: f32 = v01 + (v11 - v01) * ux
+    clamp01(a + (b - a) * uy)
+}
+
+priv fn noise_fbm3(px: u64, py: u64, size: u64, seed: u32) -> f32 {
+    let n1: f32 = noise_value_layer(px, py, size, 4u32, seed + 11u32)
+    let n2: f32 = noise_value_layer(px, py, size, 8u32, seed + 23u32)
+    let n3: f32 = noise_value_layer(px, py, size, 16u32, seed + 37u32)
+    clamp01((n1 * 4.0 + n2 * 2.0 + n3) * (1.0 / 7.0))
+}
+
+priv fn noise_worley(px: u64, py: u64, size: u64, period: u32, seed: u32) -> f32 {
+    let sc: f32 = period.to_f32() / size.to_f32()
+    let fx: f32 = (px.to_f32() + 0.5) * sc
+    let fy: f32 = (py.to_f32() + 0.5) * sc
+    let cx: i64 = std.f32.floor(fx).to_i64()
+    let cy: i64 = std.f32.floor(fy).to_i64()
+    let p: i64 = period.to_i64()
+    let mut best: f32 = 1.0e9
+    for oy in 0..3u64 {
+        let dyi: i64 = oy.to_i64() - 1i64
+        for ox in 0..3u64 {
+            let dxi: i64 = ox.to_i64() - 1i64
+            let gx: i64 = cx + dxi
+            let gy: i64 = cy + dyi
+            let wx: i64 = ((gx % p) + p) % p
+            let wy: i64 = ((gy % p) + p) % p
+            let (hx, hy, _) = noise_pcg3d(wx.to_u32(), wy.to_u32(), seed)
+            let jx: f32 = noise_u01(hx)
+            let jy: f32 = noise_u01(hy)
+            let dx: f32 = gx.to_f32() + jx - fx
+            let dy: f32 = gy.to_f32() + jy - fy
+            let d2: f32 = dx * dx + dy * dy
+            if d2 < best { best = d2 }
+        }
+    }
+    clamp01(std.f32.sqrt(best))
+}
+
+priv fn noise_ign(px: u64, py: u64, seed: u32) -> f32 {
+    let fx: f32 = px.to_f32() + 0.5
+    let fy: f32 = py.to_f32() + 0.5
+    let a: f32 = lut_fract(0.06711056 * fx + 0.00583715 * fy)
+    let v: f32 = lut_fract(52.9829189 * a)
+    let (h, _, _) = noise_pcg3d(px.to_u32(), py.to_u32(), seed)
+    let j: f32 = (noise_u01(h) - 0.5) * (1.0 / 128.0)
+    clamp01(v + j)
+}
+
+/// Generate a size x size tileable RGBA8 noise texture (size * size * 4 bytes).
+/// R = value noise (period 16), G = 3-octave smooth fBM (periods 4/8/16),
+/// B = tileable Worley/Voronoi distance (period 8), A = IGN blue-ish dither.
+pub fn gen_noise_lut_rgba(size: u32) -> Vec<u8> {
+    let sz: u64 = size.to_u64()
+    let cap: u64 = sz * sz * 4u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    if size == 0 {
+        return out
+    }
+    let seed: u32 = 0x9e3779b9u32
+    for y in 0..sz {
+        for x in 0..sz {
+            let r: f32 = noise_value_layer(x, y, sz, 16u32, 7u32)
+            let g: f32 = noise_fbm3(x, y, sz, seed)
+            let b: f32 = noise_worley(x, y, sz, 8u32, 19u32)
+            let a: f32 = noise_ign(x, y, seed)
+            out.push(f32_to_u8(r))
+            out.push(f32_to_u8(g))
+            out.push(f32_to_u8(b))
+            out.push(f32_to_u8(a))
+        }
+    }
+    out
+}
+
+// --- Little-endian slice accessors (trap bounds_check when out of range) ---
+
+pub fn put_u32_le_slice(mut out: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut out, at, v)
+}
+
+pub fn get_u32_le_slice(buf: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(buf, at)
+}
+
+pub fn put_f32_le_slice(mut out: [u8], at: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut out, at, v.to_bits())
+}
+
+pub fn get_f32_le_slice(buf: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(buf, at))
+}

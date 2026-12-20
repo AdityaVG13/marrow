@@ -1,0 +1,898 @@
+namespace bshader_v2
+
+// Native Blood 0.0.13 GLSL compatibility patcher: legacy Iris/OptiFine GLSL (1.20/130/140/150/330
+// compatibility) -> OpenGL 4.1 Core (or GLSL 3.30 Core for Sodium), zero unsafe, caps: [], std only.
+//
+// The rewrite is a single-pass lexical token translator (identifier-boundary safe) followed by a
+// small algebraic strength-reduction pass and automatic declaration injection immediately after
+// the #version line.
+
+/// Counters reported by patch_glsl_to_core.
+/// - replacements: token rewrites (legacy qualifiers, built-ins, texture calls, sampler alias) plus
+///   algebraic cleanup removals ('* 1.0', '+ 0.0').
+/// - pow_folded: pow(x, 2.0) and pow(x, 0.5) rewrites.
+/// - invsqrt_folded: '1.0 / sqrt(' -> 'inversesqrt(' rewrites.
+/// - outputs_bound: fragment output declarations emitted (layout(location = N) out vec4 bs_OutN;).
+@derive(Copy, Eq, Show)
+pub struct PatchStats {
+    pub replacements: u32
+    pub pow_folded: u32
+    pub invsqrt_folded: u32
+    pub outputs_bound: u32
+}
+
+priv struct State {
+    replacements: u64
+    pow_folded: u64
+    invsqrt_folded: u64
+    need_pos: bool
+    need_color: bool
+    need_normal: bool
+    need_uv0: bool
+    need_uv2: bool
+    need_mv: bool
+    need_proj: bool
+    need_normal_mat: bool
+    need_mv_inv: bool
+    need_proj_inv: bool
+    need_lightmap: bool
+    need_fog: bool
+    need_shadow2d: bool
+    need_shadow2dlod: bool
+    wants_all_outputs: bool
+    out_mask: u32
+}
+
+priv fn new_state() -> State {
+    State {
+        replacements: 0u64,
+        pow_folded: 0u64,
+        invsqrt_folded: 0u64,
+        need_pos: false,
+        need_color: false,
+        need_normal: false,
+        need_uv0: false,
+        need_uv2: false,
+        need_mv: false,
+        need_proj: false,
+        need_normal_mat: false,
+        need_mv_inv: false,
+        need_proj_inv: false,
+        need_lightmap: false,
+        need_fog: false,
+        need_shadow2d: false,
+        need_shadow2dlod: false,
+        wants_all_outputs: false,
+        out_mask: 0u32
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn skip_ws(s: str, at: u64, n: u64) -> u64 {
+    let k: u64 = at
+    while k < n && is_ws(s.byte(k)) {
+        k += 1u64
+    }
+    k
+}
+
+priv fn starts_at(s: str, at: u64, lit: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = lit.len()
+    if at > n || m > n - at {
+        return false
+    }
+    let mut k: u64 = 0u64
+    while k < m {
+        if s.byte(at + k) != lit.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn tok_is(s: str, start: u64, end: u64, lit: str) -> bool {
+    if end - start != lit.len() {
+        return false
+    }
+    let mut k: u64 = 0u64
+    while k < lit.len() {
+        if s.byte(start + k) != lit.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn out_ident(d: u32) -> str {
+    match d {
+        0u32 => "bs_Out0",
+        1u32 => "bs_Out1",
+        2u32 => "bs_Out2",
+        3u32 => "bs_Out3",
+        4u32 => "bs_Out4",
+        5u32 => "bs_Out5",
+        6u32 => "bs_Out6",
+        _ => "bs_Out7",
+    }
+}
+
+// Translate every legacy identifier/qualifier in one left-to-right pass. Comments and macros are
+// scanned as plain tokens; GLSL has no string literals, so no string state is needed.
+priv fn rewrite_tokens(src: str, mut st: State, is_vertex: bool) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n + n / 8u64 + 32u64)
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = src.byte(i)
+        if is_ident_start(c) {
+            let mut j: u64 = i + 1u64
+            while j < n && is_ident_cont(src.byte(j)) {
+                j += 1u64
+            }
+            let mut ni: u64 = j
+            let mut rep: str = ""
+            let mut hit: bool = false
+            if tok_is(src, i, j, "attribute") {
+                if is_vertex {
+                    rep = "in"
+                    hit = true
+                }
+            } else if tok_is(src, i, j, "varying") {
+                rep = if is_vertex { "out" } else { "in" }
+                hit = true
+            } else if tok_is(src, i, j, "gl_Vertex") {
+                rep = "bs_Position"
+                st.need_pos = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_Color") {
+                rep = "bs_Color"
+                st.need_color = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_Normal") {
+                rep = "bs_Normal"
+                st.need_normal = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_MultiTexCoord0") {
+                rep = "bs_UV0"
+                st.need_uv0 = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_MultiTexCoord1") {
+                rep = "bs_UV2"
+                st.need_uv2 = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_MultiTexCoord2") {
+                rep = "bs_UV2"
+                st.need_uv2 = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_ModelViewProjectionMatrix") {
+                rep = "(bs_ProjMat * bs_ModelViewMat)"
+                st.need_proj = true
+                st.need_mv = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_ModelViewMatrixInverse") {
+                rep = "bs_ModelViewMatInv"
+                st.need_mv_inv = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_ProjectionMatrixInverse") {
+                rep = "bs_ProjMatInv"
+                st.need_proj_inv = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_ModelViewMatrix") {
+                rep = "bs_ModelViewMat"
+                st.need_mv = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_ProjectionMatrix") {
+                rep = "bs_ProjMat"
+                st.need_proj = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_NormalMatrix") {
+                rep = "bs_NormalMat"
+                st.need_normal_mat = true
+                hit = true
+            } else if tok_is(src, i, j, "gl_TextureMatrix") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '[' {
+                    let k1: u64 = skip_ws(src, k0 + 1u64, n)
+                    if k1 < n && src.byte(k1) >= '0' && src.byte(k1) <= '9' {
+                        let k2: u64 = skip_ws(src, k1 + 1u64, n)
+                        if k2 < n && src.byte(k2) == ']' {
+                            let d: u8 = src.byte(k1) - '0'
+                            if d == 0u8 {
+                                rep = "mat4(1.0)"
+                                ni = k2 + 1u64
+                                hit = true
+                            } else if d == 1u8 {
+                                rep = "bs_LightmapMat"
+                                st.need_lightmap = true
+                                ni = k2 + 1u64
+                                hit = true
+                            }
+                        }
+                    }
+                }
+            } else if tok_is(src, i, j, "gl_FragColor") {
+                rep = "bs_Out0"
+                st.out_mask = st.out_mask | 1u32
+                hit = true
+            } else if tok_is(src, i, j, "gl_FragData") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '[' {
+                    let k1: u64 = skip_ws(src, k0 + 1u64, n)
+                    if k1 < n && src.byte(k1) >= '0' && src.byte(k1) <= '7' {
+                        let k2: u64 = skip_ws(src, k1 + 1u64, n)
+                        if k2 < n && src.byte(k2) == ']' {
+                            let d: u32 = (src.byte(k1) - '0').to_u32()
+                            rep = out_ident(d)
+                            ni = k2 + 1u64
+                            st.out_mask = st.out_mask | (1u32 << d)
+                            hit = true
+                        } else {
+                            st.wants_all_outputs = true
+                        }
+                    } else {
+                        st.wants_all_outputs = true
+                    }
+                } else {
+                    st.wants_all_outputs = true
+                }
+            } else if tok_is(src, i, j, "gl_FogFragCoord") {
+                rep = "bs_FogCoord"
+                st.need_fog = true
+                hit = true
+            } else if tok_is(src, i, j, "ftransform") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '(' {
+                    let k1: u64 = skip_ws(src, k0 + 1u64, n)
+                    if k1 < n && src.byte(k1) == ')' {
+                        rep = "(bs_ProjMat * bs_ModelViewMat * bs_Position)"
+                        ni = k1 + 1u64
+                        st.need_pos = true
+                        st.need_mv = true
+                        st.need_proj = true
+                        hit = true
+                    }
+                }
+            } else if tok_is(src, i, j, "texture2DLod") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '(' {
+                    rep = "textureLod"
+                    hit = true
+                }
+            } else if tok_is(src, i, j, "texture2DGradARB") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '(' {
+                    rep = "textureGrad"
+                    hit = true
+                }
+            } else if tok_is(src, i, j, "texture2D") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '(' {
+                    rep = "texture"
+                    hit = true
+                }
+            } else if tok_is(src, i, j, "shadow2DLod") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '(' {
+                    rep = "bs_shadow2DLod"
+                    st.need_shadow2dlod = true
+                    hit = true
+                }
+            } else if tok_is(src, i, j, "shadow2D") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 < n && src.byte(k0) == '(' {
+                    rep = "bs_shadow2D"
+                    st.need_shadow2d = true
+                    hit = true
+                }
+            } else if tok_is(src, i, j, "texture") {
+                let k0: u64 = skip_ws(src, j, n)
+                if k0 >= n || src.byte(k0) != '(' {
+                    rep = "gtexture"
+                    hit = true
+                }
+            } else if tok_is(src, i, j, "gcolor") {
+                rep = "gtexture"
+                hit = true
+            }
+            if hit {
+                out.push(src[seg..i])
+                out.push(rep)
+                seg = ni
+                i = ni
+                st.replacements += 1u64
+            } else {
+                i = j
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(src[seg..n])
+    out
+}
+
+// Returns the end offset of a "1.0"/"0.0" decimal literal (optional f/F suffix) at 'at', or 0 when
+// there is no match or the literal runs into a longer number/identifier.
+priv fn match_dec_at(s: str, at: u64, n: u64, want_one: bool) -> u64 {
+    if at + 3u64 > n {
+        return 0u64
+    }
+    let first: u8 = if want_one { '1' } else { '0' }
+    if s.byte(at) != first || s.byte(at + 1u64) != '.' || s.byte(at + 2u64) != '0' {
+        return 0u64
+    }
+    let mut q: u64 = at + 3u64
+    if q < n && (s.byte(q) == 'f' || s.byte(q) == 'F') {
+        q += 1u64
+    }
+    if q < n {
+        let b: u8 = s.byte(q)
+        if is_ident_cont(b) || b == '.' {
+            return 0u64
+        }
+    }
+    q
+}
+
+priv fn prev_boundary(s: str, at: u64) -> bool {
+    if at == 0u64 {
+        return true
+    }
+    let b: u8 = s.byte(at - 1u64)
+    !(is_ident_cont(b) || b == '.')
+}
+
+priv fn operand_start(b: u8) -> bool {
+    is_ident_start(b) || b == '(' || b == '-' || b == '+' || b == '!' || b == '~' || (b >= '0' && b <= '9') || b == '.'
+}
+
+// True when the token starting at 'at' begins a fresh term (after a delimiter, not after an
+// operator or another operand), so a leading identity ('1.0 * x' / '0.0 + x') can be dropped.
+priv fn term_start_ok(s: str, at: u64) -> bool {
+    let mut w: u64 = at
+    while w > 0u64 && is_ws(s.byte(w - 1u64)) {
+        w -= 1u64
+    }
+    if w == 0u64 {
+        return true
+    }
+    let b: u8 = s.byte(w - 1u64)
+    b == '(' || b == ',' || b == '=' || b == ';' || b == '{' || b == '[' || b == '?' || b == ':' || b == '!' || b == '~'
+}
+
+// Cleanup '* 1.0', '1.0 *', '+ 0.0', '0.0 +' (with optional f/F suffix). Respects operator
+// precedence: 'x + 0.0 * y', 'x / 1.0 * y', and 'x - 0.0 + y' are left untouched.
+priv fn strip_identities(src: str, mut st: State) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n)
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = src.byte(i)
+        let mut matched: bool = false
+        if c == '*' || c == '+' {
+            // Suffix form: <operand> <op> <1.0|0.0>
+            let mut w: u64 = i
+            while w > 0u64 && is_ws(src.byte(w - 1u64)) {
+                w -= 1u64
+            }
+            if w > 0u64 {
+                let before: u8 = src.byte(w - 1u64)
+                if is_ident_cont(before) || before == ')' || before == ']' {
+                    let k: u64 = skip_ws(src, i + 1u64, n)
+                    let num_end: u64 = match_dec_at(src, k, n, c == '*')
+                    let mut ok: bool = num_end > 0u64
+                    if ok && c == '+' {
+                        let after: u64 = skip_ws(src, num_end, n)
+                        if after < n {
+                            let ab: u8 = src.byte(after)
+                            if ab == '*' || ab == '/' || ab == '%' {
+                                ok = false
+                            }
+                        }
+                    }
+                    if ok {
+                        out.push(src[seg..w])
+                        seg = num_end
+                        i = num_end
+                        st.replacements += 1u64
+                        matched = true
+                    }
+                }
+            }
+        } else if c == '1' || c == '0' {
+            // Prefix form: <1.0|0.0> <op> <operand>
+            if prev_boundary(src, i) && term_start_ok(src, i) {
+                let num_end: u64 = match_dec_at(src, i, n, c == '1')
+                if num_end > 0u64 {
+                    let k: u64 = skip_ws(src, num_end, n)
+                    let op: u8 = if c == '1' { '*' } else { '+' }
+                    if k < n && src.byte(k) == op {
+                        let k2: u64 = skip_ws(src, k + 1u64, n)
+                        if k2 < n && operand_start(src.byte(k2)) {
+                            out.push(src[seg..i])
+                            seg = k2
+                            i = k2
+                            st.replacements += 1u64
+                            matched = true
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            i += 1u64
+        }
+    }
+    out.push(src[seg..n])
+    out
+}
+
+// '1.0 / sqrt(x)' -> 'inversesqrt(x)' (whitespace tolerant, boundary safe).
+priv fn fold_invsqrt(src: str, mut st: State) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n)
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let mut matched: bool = false
+        if src.byte(i) == '1' && prev_boundary(src, i) {
+            let num_end: u64 = match_dec_at(src, i, n, true)
+            if num_end > 0u64 {
+                let k: u64 = skip_ws(src, num_end, n)
+                if k < n && src.byte(k) == '/' {
+                    let s0: u64 = skip_ws(src, k + 1u64, n)
+                    if starts_at(src, s0, "sqrt") {
+                        let p0: u64 = skip_ws(src, s0 + 4u64, n)
+                        if p0 < n && src.byte(p0) == '(' {
+                            out.push(src[seg..i])
+                            out.push("inversesqrt(")
+                            seg = p0 + 1u64
+                            i = p0 + 1u64
+                            st.invsqrt_folded += 1u64
+                            matched = true
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            i += 1u64
+        }
+    }
+    out.push(src[seg..n])
+    out
+}
+
+// 'pow(x, 2.0)' -> '((x)*(x))'; 'pow(x, 0.5)' -> 'sqrt(max((x), 0.0))'.
+priv fn fold_pow(src: str, mut st: State) -> str {
+    let n: u64 = src.len()
+    let out: str = std.text.with_capacity(n)
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let mut matched: bool = false
+        if src.byte(i) == 'p' && prev_boundary(src, i) && starts_at(src, i, "pow") {
+            let tok_end: u64 = i + 3u64
+            let mut skip_tok: bool = false
+            if tok_end < n && is_ident_cont(src.byte(tok_end)) {
+                skip_tok = true
+            }
+            if !skip_tok {
+                let open: u64 = skip_ws(src, tok_end, n)
+                if open < n && src.byte(open) == '(' {
+                    let mut j: u64 = open + 1u64
+                    let mut depth: u64 = 0u64
+                    let mut comma: u64 = n
+                    let mut close: u64 = n
+                    while j < n && close == n {
+                        let b: u8 = src.byte(j)
+                        if b == '(' {
+                            depth += 1u64
+                        } else if b == ')' {
+                            if depth == 0u64 {
+                                close = j
+                            } else {
+                                depth -= 1u64
+                            }
+                        } else if b == ',' && depth == 0u64 && comma == n {
+                            comma = j
+                        }
+                        j += 1u64
+                    }
+                    if comma < n && close < n && comma < close {
+                        let a_raw: str = src[open + 1u64..comma]
+                        let b_raw: str = src[comma + 1u64..close]
+                        let aa: str = a_raw.trim()
+                        let bb: str = b_raw.trim()
+                        let is_sq: bool = bb == "2.0" || bb == "2.0f" || bb == "2.0F" || bb == "2" || bb == "2."
+                        let is_half: bool = bb == "0.5" || bb == "0.5f" || bb == "0.5F"
+                        if is_sq {
+                            out.push(src[seg..i])
+                            out.push("((")
+                            out.push(aa)
+                            out.push(")*(")
+                            out.push(aa)
+                            out.push("))")
+                            seg = close + 1u64
+                            i = close + 1u64
+                            st.pow_folded += 1u64
+                            matched = true
+                        } else if is_half {
+                            out.push(src[seg..i])
+                            out.push("sqrt(max((")
+                            out.push(aa)
+                            out.push("), 0.0))")
+                            seg = close + 1u64
+                            i = close + 1u64
+                            st.pow_folded += 1u64
+                            matched = true
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            i += 1u64
+        }
+    }
+    out.push(src[seg..n])
+    out
+}
+
+// Finds the #version line (first line whose trimmed start is "#version" + boundary).
+// Returns (line_start, next_line_start, found).
+priv fn find_version_line(src: str) -> (u64, u64, bool) {
+    let n: u64 = src.len()
+    let mut pos: u64 = 0u64
+    while pos < n {
+        let mut le: u64 = pos
+        while le < n && src.byte(le) != '\n' {
+            le += 1u64
+        }
+        let next: u64 = if le < n { le + 1u64 } else { n }
+        let mut t: u64 = pos
+        while t < le && is_ws(src.byte(t)) {
+            t += 1u64
+        }
+        if t + 8u64 <= le && starts_at(src, t, "#version") {
+            let after_ok: bool = t + 8u64 == le || is_ws(src.byte(t + 8u64))
+            if after_ok {
+                return (pos, next, true)
+            }
+        }
+        pos = next
+    }
+    (0u64, 0u64, false)
+}
+
+priv fn parse_drawbuffer_mask(s: str) -> u32 {
+    let n: u64 = s.len()
+    let mut mask: u32 = 0u32
+    let mut i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= '0' && b <= '7' {
+            let d: u32 = (b - '0').to_u32()
+            mask = mask | (1u32 << d)
+        }
+        i += 1u64
+    }
+    mask
+}
+
+// Builds only the declarations referenced by the rewritten shader, in a stable order.
+priv fn build_decls(st: State, is_vertex: bool) -> (str, u32) {
+    let d: str = std.text.with_capacity(512u64)
+    if st.need_pos {
+        d.push("in vec4 bs_Position;\n")
+    }
+    if st.need_color {
+        d.push("in vec4 bs_Color;\n")
+    }
+    if st.need_normal {
+        d.push("in vec3 bs_Normal;\n")
+    }
+    if st.need_uv0 {
+        d.push("in vec4 bs_UV0;\n")
+    }
+    if st.need_uv2 {
+        d.push("in vec4 bs_UV2;\n")
+    }
+    if st.need_mv {
+        d.push("uniform mat4 bs_ModelViewMat;\n")
+    }
+    if st.need_proj {
+        d.push("uniform mat4 bs_ProjMat;\n")
+    }
+    if st.need_normal_mat {
+        d.push("uniform mat3 bs_NormalMat;\n")
+    }
+    if st.need_mv_inv {
+        d.push("uniform mat4 bs_ModelViewMatInv;\n")
+    }
+    if st.need_proj_inv {
+        d.push("uniform mat4 bs_ProjMatInv;\n")
+    }
+    if st.need_lightmap {
+        d.push("uniform mat4 bs_LightmapMat;\n")
+    }
+    if st.need_fog {
+        if is_vertex {
+            d.push("out float bs_FogCoord;\n")
+        } else {
+            d.push("in float bs_FogCoord;\n")
+        }
+    }
+    let mut bound: u64 = 0u64
+    for k in 0..8u64 {
+        let bit: u32 = 1u32 << k.to_u32()
+        if (st.out_mask & bit) != 0u32 {
+            d.push("layout(location = ")
+            d.push_u64(k)
+            d.push(") out vec4 bs_Out")
+            d.push_u64(k)
+            d.push(";\n")
+            bound += 1u64
+        }
+    }
+    if st.need_shadow2d {
+        d.push("vec4 bs_shadow2D(sampler2DShadow s, vec3 c){ return vec4(texture(s, c)); }\n")
+    }
+    if st.need_shadow2dlod {
+        d.push("vec4 bs_shadow2DLod(sampler2DShadow s, vec3 c, float lod){ return vec4(textureLod(s, c, lod)); }\n")
+    }
+    (d, bound.to_u32())
+}
+
+/// Patch legacy GLSL source to OpenGL 4.1 Core (or GLSL 3.30 Core for Sodium).
+/// Normalizes #version, rewrites legacy qualifiers/built-ins/texture functions, binds fragment
+/// outputs to bs_OutN, injects only referenced declarations right after #version, folds pow and
+/// 1.0/sqrt and strips trivial * 1.0 and + 0.0 identities.
+pub fn patch_glsl_to_core(src: str, is_vertex: bool, is_sodium: bool, drawbuffers: str) -> (str, PatchStats) {
+    let target: str = if is_sodium { "#version 330 core" } else { "#version 410 core" }
+    let (line_start, next_start, found) = find_version_line(src)
+    let n: u64 = src.len()
+    let prefix_in: str = if found { src[0..line_start] } else { "" }
+    let suffix_in: str = if found { src[next_start..n] } else { src }
+
+    let mut st: State = new_state()
+    let prefix_out: str = rewrite_tokens(prefix_in, mut st, is_vertex)
+    let body1: str = rewrite_tokens(suffix_in, mut st, is_vertex)
+    let body2: str = strip_identities(body1, mut st)
+    let body3: str = fold_invsqrt(body2, mut st)
+    let body4: str = fold_pow(body3, mut st)
+
+    if st.wants_all_outputs {
+        let dm: u32 = parse_drawbuffer_mask(drawbuffers)
+        if dm == 0u32 {
+            st.out_mask = st.out_mask | 1u32
+        } else {
+            st.out_mask = st.out_mask | dm
+        }
+    }
+    let (decls, outputs_bound) = build_decls(st, is_vertex)
+
+    let cap: u64 = prefix_out.len() + target.len() + decls.len() + body4.len() + 4u64
+    let out: str = std.text.with_capacity(cap)
+    if prefix_out.len() > 0u64 {
+        out.push(prefix_out)
+        if prefix_out.byte(prefix_out.len() - 1u64) != '\n' {
+            out.push("\n")
+        }
+    }
+    out.push(target)
+    out.push("\n")
+    out.push(decls)
+    out.push(body4)
+
+    let stats: PatchStats = PatchStats {
+        replacements: st.replacements.to_u32(),
+        pow_folded: st.pow_folded.to_u32(),
+        invsqrt_folded: st.invsqrt_folded.to_u32(),
+        outputs_bound: outputs_bound
+    }
+    (out, stats)
+}
+
+test "normalizes version and legacy vertex qualifiers" {
+    let src: str = "#version 120\nattribute vec4 pos;\nvarying vec2 uv;\nvoid main() {\n    gl_Position = ftransform();\n    uv = gl_MultiTexCoord0.xy;\n    gl_FogFragCoord = 1.0;\n}\n"
+    let (out, st) = patch_glsl_to_core(src, true, false, "")
+    assert out.starts_with("#version 410 core\n")
+    assert !out.contains("#version 120")
+    assert out.contains("in vec4 pos;\n")
+    assert out.contains("out vec2 uv;\n")
+    assert out.contains("in vec4 bs_Position;\n")
+    assert out.contains("uniform mat4 bs_ModelViewMat;\n")
+    assert out.contains("uniform mat4 bs_ProjMat;\n")
+    assert out.contains("in vec4 bs_UV0;\n")
+    assert out.contains("out float bs_FogCoord;\n")
+    assert out.contains("gl_Position = (bs_ProjMat * bs_ModelViewMat * bs_Position);")
+    assert out.contains("uv = bs_UV0.xy;")
+    assert st.replacements == 5u32
+}
+
+test "sodium target uses glsl 330 core" {
+    let src: str = "#version 150\nattribute vec4 vaPosition;\nvoid main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n"
+    let (out, st) = patch_glsl_to_core(src, true, true, "")
+    assert out.starts_with("#version 330 core\n")
+    assert out.contains("in vec4 bs_Position;\n")
+    assert out.contains("uniform mat4 bs_ModelViewMat;\n")
+    assert out.contains("uniform mat4 bs_ProjMat;\n")
+    assert out.contains("gl_Position = (bs_ProjMat * bs_ModelViewMat) * bs_Position;")
+    assert st.outputs_bound == 0u32
+}
+
+test "missing version is inserted and fragment builtins are mapped" {
+    let src: str = "varying vec2 uv;\nvoid main() { gl_FragColor = vec4(1.0); }\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.starts_with("#version 410 core\n")
+    assert out.contains("in vec2 uv;\n")
+    assert out.contains("layout(location = 0) out vec4 bs_Out0;\n")
+    assert out.contains("bs_Out0 = vec4(1.0);")
+    assert st.outputs_bound == 1u32
+}
+
+test "fragment varying becomes in and gl_FragData binds outputs" {
+    let src: str = "#version 120\nvarying vec4 col;\nvarying vec2 uv;\nuniform sampler2D shadow;\nvoid main() {\n    gl_FragData[0] = col;\n    gl_FragData[2] = vec4(texture(shadow, uv).r);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "02")
+    assert out.contains("in vec4 col;\n")
+    assert out.contains("in vec2 uv;\n")
+    assert out.contains("layout(location = 0) out vec4 bs_Out0;\n")
+    assert out.contains("layout(location = 2) out vec4 bs_Out2;\n")
+    assert !out.contains("bs_Out1")
+    assert out.contains("bs_Out0 = col;")
+    assert out.contains("bs_Out2 = vec4(texture(shadow, uv).r);")
+    assert st.outputs_bound == 2u32
+}
+
+test "identifier boundaries stay intact" {
+    let src: str = "#version 120\nfloat my_gl_Vertex = 1.0;\nfloat gl_Vertex2 = 2.0;\nfloat my_gl_FragColor = 3.0;\nfloat gl_NormalMatrixX = 4.0;\nfloat my_texture2D = 5.0;\nvoid main() {\n    float gl_Vertex = my_gl_Vertex + gl_Vertex2;\n    gl_FragColor = vec4(gl_Vertex + my_gl_FragColor + gl_NormalMatrixX + my_texture2D);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("float my_gl_Vertex = 1.0;")
+    assert out.contains("float gl_Vertex2 = 2.0;")
+    assert out.contains("float my_gl_FragColor = 3.0;")
+    assert out.contains("float gl_NormalMatrixX = 4.0;")
+    assert out.contains("float my_texture2D = 5.0;")
+    assert out.contains("float bs_Position = my_gl_Vertex + gl_Vertex2;")
+    assert out.contains("bs_Out0 = vec4(bs_Position + my_gl_FragColor + gl_NormalMatrixX + my_texture2D);")
+    assert out.contains("in vec4 bs_Position;\n")
+    assert !out.contains("bs_Color")
+    assert st.outputs_bound == 1u32
+}
+
+test "matrices and texture matrix mapping" {
+    let src: str = "#version 120\nuniform mat4 m;\nvoid main() {\n    vec4 a = gl_Vertex;\n    vec4 b = gl_ModelViewMatrix * a;\n    vec4 c = gl_ProjectionMatrix * b;\n    vec4 d = gl_ModelViewProjectionMatrix * a;\n    vec3 n = gl_NormalMatrix * gl_Normal;\n    vec4 e = gl_ModelViewMatrixInverse * c;\n    vec4 f = gl_ProjectionMatrixInverse * d;\n    vec4 g = gl_TextureMatrix[0] * a;\n    vec4 h = gl_TextureMatrix[1] * a;\n    gl_FragData[7] = e + f + g + h + vec4(n, 1.0);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("in vec4 bs_Position;\n")
+    assert out.contains("in vec3 bs_Normal;\n")
+    assert out.contains("uniform mat4 bs_ModelViewMat;\n")
+    assert out.contains("uniform mat4 bs_ProjMat;\n")
+    assert out.contains("uniform mat3 bs_NormalMat;\n")
+    assert out.contains("uniform mat4 bs_ModelViewMatInv;\n")
+    assert out.contains("uniform mat4 bs_ProjMatInv;\n")
+    assert out.contains("uniform mat4 bs_LightmapMat;\n")
+    assert out.contains("layout(location = 7) out vec4 bs_Out7;\n")
+    assert out.contains("vec3 n = bs_NormalMat * bs_Normal;")
+    assert out.contains("vec4 d = (bs_ProjMat * bs_ModelViewMat) * a;")
+    assert out.contains("vec4 g = mat4(1.0) * a;")
+    assert out.contains("vec4 h = bs_LightmapMat * a;")
+    assert out.contains("bs_Out7 = e + f + g + h + vec4(n, 1.0);")
+    assert st.outputs_bound == 1u32
+}
+
+test "texture sampler name clash is renamed to gtexture" {
+    let src: str = "#version 120\nuniform sampler2D texture;\nvarying vec2 uv;\nvoid main() {\n    vec4 c = texture2D(texture, uv);\n    gl_FragColor = texture2D(texture, uv + texture.zw) * c;\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("uniform sampler2D gtexture;\n")
+    assert !out.contains("uniform sampler2D texture;")
+    assert out.contains("vec4 c = texture(gtexture, uv);")
+    assert out.contains("bs_Out0 = texture(gtexture, uv + gtexture.zw) * c;")
+    assert !out.contains("gtexture(")
+    assert st.outputs_bound == 1u32
+}
+
+test "modern texture calls and gtexture sampler stay untouched" {
+    let src: str = "#version 410 core\nuniform sampler2D gtexture;\nin vec2 uv;\nlayout(location = 0) out vec4 color;\nvoid main() { color = texture(gtexture, uv) * textureLod(gtexture, uv, 0.0); }\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("color = texture(gtexture, uv) * textureLod(gtexture, uv, 0.0);")
+    assert !out.contains("ggtexture")
+    assert st.replacements == 0u32
+    assert st.outputs_bound == 0u32
+}
+
+test "shadow2D helpers and texture lod variants" {
+    let src: str = "#version 120\nuniform sampler2DShadow shadowmap;\nvarying vec4 sc;\nvoid main() {\n    float a = shadow2D(shadowmap, sc.xyz).r;\n    float b = shadow2DLod(shadowmap, sc.xyz, 1.0).r;\n    vec4 c = texture2DLod(shadowmap, sc, 1.0);\n    vec4 d = texture2DGradARB(shadowmap, sc.xy, vec2(0.01), vec2(0.01));\n    gl_FragColor = vec4(a, b, c.r, d.r);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("float a = bs_shadow2D(shadowmap, sc.xyz).r;")
+    assert out.contains("float b = bs_shadow2DLod(shadowmap, sc.xyz, 1.0).r;")
+    assert out.contains("vec4 c = textureLod(shadowmap, sc, 1.0);")
+    assert out.contains("vec4 d = textureGrad(shadowmap, sc.xy, vec2(0.01), vec2(0.01));")
+    assert out.contains("vec4 bs_shadow2D(sampler2DShadow s, vec3 c){ return vec4(texture(s, c)); }\n")
+    assert out.contains("vec4 bs_shadow2DLod(sampler2DShadow s, vec3 c, float lod){ return vec4(textureLod(s, c, lod)); }\n")
+    assert st.outputs_bound == 1u32
+}
+
+test "algebraic folds and identity cleanup" {
+    let src: str = "#version 120\nvoid main() {\n    float a = pow(x, 2.0);\n    float b = pow(y, 0.5);\n    float c = 1.0 / sqrt(z);\n    float d = q * 1.0 + 0.0;\n    float e = 1.0 * w + 0.0f;\n    float f = pow(x, 3.0) * 1.05 + 0.01;\n    gl_FragColor = vec4(a, b, c, d + e + f);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("float a = ((x)*(x));")
+    assert out.contains("float b = sqrt(max((y), 0.0));")
+    assert out.contains("float c = inversesqrt(z);")
+    assert out.contains("float d = q;")
+    assert out.contains("float e = w;")
+    assert out.contains("float f = pow(x, 3.0) * 1.05 + 0.01;")
+    assert st.pow_folded == 2u32
+    assert st.invsqrt_folded == 1u32
+    assert st.replacements == 5u32
+}
+
+test "identity cleanup respects precedence" {
+    let src: str = "#version 120\nvoid main() {\n    float a = x / 1.0 * y;\n    float b = x / 0.0 + y;\n    float c = x + 0.0 * y;\n    float d = x * 0.0 + y;\n    float e = x - 0.0 + y;\n    float f = x + 0.0 / y;\n    float g = 1.0 * x;\n    float h = x * 1.0;\n    float i = x + 0.0;\n    float j = 0.0 + x;\n    gl_FragColor = vec4(a + b + c + d + e + f + g + h + i + j);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("float a = x / 1.0 * y;")
+    assert out.contains("float b = x / 0.0 + y;")
+    assert out.contains("float c = x + 0.0 * y;")
+    assert out.contains("float d = x * 0.0 + y;")
+    assert out.contains("float e = x - 0.0 + y;")
+    assert out.contains("float f = x + 0.0 / y;")
+    assert out.contains("float g = x;")
+    assert out.contains("float h = x;")
+    assert out.contains("float i = x;")
+    assert out.contains("float j = x;")
+    assert st.replacements == 5u32
+}
+
+test "whitespace tolerant forms and boundaries for folds" {
+    let src: str = "#version 120\nvoid main() {\n    float a = pow( foo(1.0, 2.0) , 2.0f );\n    float b = pow(bar, 0.5F);\n    float c = 1.0/sqrt(baz);\n    float d = gl_FragColor.a;\n    gl_FragColor = vec4(a, b, c, d);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "")
+    assert out.contains("float a = ((foo(1.0, 2.0))*(foo(1.0, 2.0)));")
+    assert out.contains("float b = sqrt(max((bar), 0.0));")
+    assert out.contains("float c = inversesqrt(baz);")
+    assert st.pow_folded == 2u32
+    assert st.invsqrt_folded == 1u32
+}
+
+test "all eight fragment outputs bind in order" {
+    let src: str = "#version 120\nvoid main() {\n    gl_FragData[0] = vec4(0.0);\n    gl_FragData[1] = vec4(1.0);\n    gl_FragData[2] = vec4(2.0);\n    gl_FragData[3] = vec4(3.0);\n    gl_FragData[4] = vec4(4.0);\n    gl_FragData[5] = vec4(5.0);\n    gl_FragData[6] = vec4(6.0);\n    gl_FragData[7] = vec4(7.0);\n}\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "01234567")
+    for k in 0u64..8u64 {
+        let mut decl: str = "layout(location = "
+        decl.push_u64(k)
+        decl.push(") out vec4 bs_Out")
+        decl.push_u64(k)
+        decl.push(";\n")
+        assert out.contains(decl)
+        let mut id: str = "bs_Out"
+        id.push_u64(k)
+        id.push(" = vec4(")
+        id.push_u64(k)
+        id.push(".0);")
+        assert out.contains(id)
+    }
+    assert st.outputs_bound == 8u32
+}
+
+test "dynamic fragdata binds drawbuffer set" {
+    let src: str = "#version 120\nuniform int target;\nvoid main() { gl_FragData[target] = vec4(1.0); }\n"
+    let (out, st) = patch_glsl_to_core(src, false, false, "026")
+    assert out.contains("layout(location = 0) out vec4 bs_Out0;\n")
+    assert out.contains("layout(location = 2) out vec4 bs_Out2;\n")
+    assert out.contains("layout(location = 6) out vec4 bs_Out6;\n")
+    assert st.outputs_bound == 3u32
+}

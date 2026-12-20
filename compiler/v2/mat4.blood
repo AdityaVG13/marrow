@@ -1,0 +1,811 @@
+namespace bshader_v2
+
+// Bloodstream v2 — 3-vector, 4x4 matrix and shadow-frustum math.
+// Pure Blood: depends only on std, caps: [], no unsafe, no FFI, no allocation.
+//
+// M4 is column-major (OpenGL / JOML memory order): field m{k} is
+// element (row = k % 4, col = k / 4), so translation is (m12, m13, m14).
+// Multiplying matrices as m4_mul(a, b) applies b first, then a.
+
+@derive(Copy, Eq, Show)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct M4 {
+    pub m0: f32 = 0.0
+    pub m1: f32 = 0.0
+    pub m2: f32 = 0.0
+    pub m3: f32 = 0.0
+    pub m4: f32 = 0.0
+    pub m5: f32 = 0.0
+    pub m6: f32 = 0.0
+    pub m7: f32 = 0.0
+    pub m8: f32 = 0.0
+    pub m9: f32 = 0.0
+    pub m10: f32 = 0.0
+    pub m11: f32 = 0.0
+    pub m12: f32 = 0.0
+    pub m13: f32 = 0.0
+    pub m14: f32 = 0.0
+    pub m15: f32 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// V3
+// ---------------------------------------------------------------------------
+
+pub fn v3(x: f32, y: f32, z: f32) -> V3 {
+    V3 { x: x, y: y, z: z }
+}
+
+pub fn v3_add(a: V3, b: V3) -> V3 {
+    V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn v3_sub(a: V3, b: V3) -> V3 {
+    V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn v3_scale(a: V3, s: f32) -> V3 {
+    V3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn v3_dot(a: V3, b: V3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v3_cross(a: V3, b: V3) -> V3 {
+    V3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn v3_len(a: V3) -> f32 {
+    std.f32.sqrt(v3_dot(a, a))
+}
+
+// Returns the zero vector for a zero, subnormal or non-finite length.
+pub fn v3_norm(a: V3) -> V3 {
+    let l: f32 = v3_len(a)
+    if l > 1.0e-20 && std.f32.is_finite(l) {
+        v3_scale(a, 1.0 / l)
+    } else {
+        v3(0.0, 0.0, 0.0)
+    }
+}
+
+pub fn v3_lerp(a: V3, b: V3, t: f32) -> V3 {
+    V3 {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 construction, conversion and basic algebra
+// ---------------------------------------------------------------------------
+
+pub fn m4_from_array(a: [f32; 16]) -> M4 {
+    M4 {
+        m0: a[0], m1: a[1], m2: a[2], m3: a[3]
+        m4: a[4], m5: a[5], m6: a[6], m7: a[7]
+        m8: a[8], m9: a[9], m10: a[10], m11: a[11]
+        m12: a[12], m13: a[13], m14: a[14], m15: a[15]
+    }
+}
+
+pub fn m4_to_array(m: M4) -> [f32; 16] {
+    [
+        m.m0, m.m1, m.m2, m.m3
+        m.m4, m.m5, m.m6, m.m7
+        m.m8, m.m9, m.m10, m.m11
+        m.m12, m.m13, m.m14, m.m15
+    ]
+}
+
+pub fn m4_ident() -> M4 {
+    M4 { m0: 1.0, m5: 1.0, m10: 1.0, m15: 1.0 }
+}
+
+// Standard matrix product: result = a * b (b is applied to a vector first).
+pub fn m4_mul(a: M4, b: M4) -> M4 {
+    let x: [f32; 16] = m4_to_array(a)
+    let y: [f32; 16] = m4_to_array(b)
+    let o: [f32; 16] = [0.0f32; 16]
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let s: f32 = 0.0
+            for k in 0..4u64 {
+                s += x[k * 4u64 + r] * y[c * 4u64 + k]
+            }
+            o[c * 4u64 + r] = s
+        }
+    }
+    m4_from_array(o)
+}
+
+pub fn m4_transpose(m: M4) -> M4 {
+    M4 {
+        m0: m.m0, m1: m.m4, m2: m.m8, m3: m.m12
+        m4: m.m1, m5: m.m5, m6: m.m9, m7: m.m13
+        m8: m.m2, m9: m.m6, m10: m.m10, m11: m.m14
+        m12: m.m3, m13: m.m7, m14: m.m11, m15: m.m15
+    }
+}
+
+// Full Gauss-Jordan 4x4 inverse with partial pivoting.
+// Returns the identity when the matrix is singular or non-finite at f32 precision.
+pub fn m4_invert(m: M4) -> M4 {
+    let src: [f32; 16] = m4_to_array(m)
+    let mut scale: f32 = 0.0
+    for i in 0..16u64 {
+        let v: f32 = std.f32.abs(src[i])
+        if v > scale {
+            scale = v
+        }
+    }
+    if !(scale > 0.0) || !std.f32.is_finite(scale) {
+        return m4_ident()
+    }
+    let eps: f32 = scale * 1.0e-6
+    // Row r occupies a[r*8 .. r*8+8]: columns 0..4 are A, columns 4..8 are I.
+    let mut a: [f32; 32] = [0.0f32; 32]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            a[r * 8u64 + c] = src[c * 4u64 + r]
+        }
+        a[r * 8u64 + 4u64 + r] = 1.0
+    }
+    for col in 0..4u64 {
+        let piv: u64 = col
+        let best: f32 = std.f32.abs(a[col * 8u64 + col])
+        for r in col + 1u64..4u64 {
+            let v: f32 = std.f32.abs(a[r * 8u64 + col])
+            if v > best {
+                best = v
+                piv = r
+            }
+        }
+        if !(best > eps) {
+            return m4_ident()
+        }
+        if piv != col {
+            for c in 0..8u64 {
+                let t: f32 = a[col * 8u64 + c]
+                a[col * 8u64 + c] = a[piv * 8u64 + c]
+                a[piv * 8u64 + c] = t
+            }
+        }
+        let inv_d: f32 = 1.0 / a[col * 8u64 + col]
+        for c in 0..8u64 {
+            a[col * 8u64 + c] *= inv_d
+        }
+        for r in 0..4u64 {
+            if r != col {
+                let f: f32 = a[r * 8u64 + col]
+                if f != 0.0 {
+                    for c in 0..8u64 {
+                        a[r * 8u64 + c] -= f * a[col * 8u64 + c]
+                    }
+                }
+            }
+        }
+    }
+    let o: [f32; 16] = [0.0f32; 16]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            o[c * 4u64 + r] = a[r * 8u64 + 4u64 + c]
+        }
+    }
+    m4_from_array(o)
+}
+
+// ---------------------------------------------------------------------------
+// Projections, view and rotation matrices
+// ---------------------------------------------------------------------------
+
+// OpenGL / JOML right-handed orthographic projection (z maps to [-1, 1]).
+// Degenerate or non-finite bounds return the identity.
+pub fn m4_ortho(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> M4 {
+    let rl: f32 = r - l
+    let tb: f32 = t - b
+    let fnv: f32 = f - n
+    if rl == 0.0 || tb == 0.0 || fnv == 0.0 {
+        return m4_ident()
+    }
+    if !std.f32.is_finite(rl) || !std.f32.is_finite(tb) || !std.f32.is_finite(fnv) {
+        return m4_ident()
+    }
+    M4 {
+        m0: 2.0 / rl
+        m5: 2.0 / tb
+        m10: -2.0 / fnv
+        m12: -(r + l) / rl
+        m13: -(t + b) / tb
+        m14: -(f + n) / fnv
+        m15: 1.0
+    }
+}
+
+// Right-handed view matrix (same convention as JOML / glm::lookAt).
+// A degenerate eye == center returns the identity; a degenerate up vector
+// falls back to +Y (or +Z when the forward axis is near vertical).
+pub fn m4_look_at(eye: V3, center: V3, up: V3) -> M4 {
+    let fwd: V3 = v3_norm(v3_sub(center, eye))
+    if v3_dot(fwd, fwd) < 0.5 {
+        return m4_ident()
+    }
+    let mut side: V3 = v3_cross(fwd, up)
+    if v3_dot(side, side) < 1.0e-12 {
+        let alt: V3 = if std.f32.abs(fwd.y) < 0.9 {
+            v3(0.0, 1.0, 0.0)
+        } else {
+            v3(0.0, 0.0, 1.0)
+        }
+        side = v3_cross(fwd, alt)
+    }
+    let s: V3 = v3_norm(side)
+    let u: V3 = v3_cross(s, fwd)
+    M4 {
+        m0: s.x, m1: u.x, m2: -fwd.x
+        m4: s.y, m5: u.y, m6: -fwd.y
+        m8: s.z, m9: u.z, m10: -fwd.z
+        m12: -v3_dot(s, eye), m13: -v3_dot(u, eye), m14: v3_dot(fwd, eye)
+        m15: 1.0
+    }
+}
+
+pub fn m4_rotate_x(angle_rad: f32) -> M4 {
+    let c: f32 = std.f32.cos(angle_rad)
+    let s: f32 = std.f32.sin(angle_rad)
+    M4 { m0: 1.0, m5: c, m6: s, m9: -s, m10: c, m15: 1.0 }
+}
+
+pub fn m4_rotate_y(angle_rad: f32) -> M4 {
+    let c: f32 = std.f32.cos(angle_rad)
+    let s: f32 = std.f32.sin(angle_rad)
+    M4 { m0: c, m2: -s, m5: 1.0, m8: s, m10: c, m15: 1.0 }
+}
+
+pub fn m4_rotate_z(angle_rad: f32) -> M4 {
+    let c: f32 = std.f32.cos(angle_rad)
+    let s: f32 = std.f32.sin(angle_rad)
+    M4 { m0: c, m1: s, m4: -s, m5: c, m10: 1.0, m15: 1.0 }
+}
+
+// Transforms a point (implicit w = 1) and returns the full clip-space
+// (x, y, z, w) tuple. Divide xyz by w for NDC when w != 1.
+pub fn m4_transform_pt(m: M4, p: V3) -> (f32, f32, f32, f32) {
+    let x: f32 = m.m0 * p.x + m.m4 * p.y + m.m8 * p.z + m.m12
+    let y: f32 = m.m1 * p.x + m.m5 * p.y + m.m9 * p.z + m.m13
+    let z: f32 = m.m2 * p.x + m.m6 * p.y + m.m10 * p.z + m.m14
+    let w: f32 = m.m3 * p.x + m.m7 * p.y + m.m11 * p.z + m.m15
+    (x, y, z, w)
+}
+
+// Transforms a direction (implicit w = 0), ignoring translation.
+pub fn m4_transform_vec(m: M4, v: V3) -> V3 {
+    let x: f32 = m.m0 * v.x + m.m4 * v.y + m.m8 * v.z
+    let y: f32 = m.m1 * v.x + m.m5 * v.y + m.m9 * v.z
+    let z: f32 = m.m2 * v.x + m.m6 * v.y + m.m10 * v.z
+    v3(x, y, z)
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian column-major serialization (matches glUniformMatrix4fv and
+// the raw bytes of a std140 mat4 in BloodUbo)
+// ---------------------------------------------------------------------------
+
+// Writes m.m0..m.m15 as 16 little-endian f32 values at out[off..off+64].
+// Requires off + 64 <= out.len(); Blood's bounds check guards any violation.
+pub fn m4_write_le(m: M4, mut out: [u8], off: u64) {
+    let a: [f32; 16] = m4_to_array(m)
+    for i in 0..16u64 {
+        let bits: u32 = a[i].to_bits()
+        let base: u64 = off + i * 4u64
+        out[base] = (bits & 0xffu32).to_u8()
+        out[base + 1u64] = ((bits >> 8u32) & 0xffu32).to_u8()
+        out[base + 2u64] = ((bits >> 16u32) & 0xffu32).to_u8()
+        out[base + 3u64] = ((bits >> 24u32) & 0xffu32).to_u8()
+    }
+}
+
+// Reads 16 little-endian f32 values from buf[off..off+64] as M4.
+// Requires off + 64 <= buf.len(); Blood's bounds check guards any violation.
+pub fn m4_read_le(buf: [u8], off: u64) -> M4 {
+    let a: [f32; 16] = [0.0f32; 16]
+    for i in 0..16u64 {
+        let base: u64 = off + i * 4u64
+        let bits: u32 = buf[base].to_u32()
+            | (buf[base + 1u64].to_u32() << 8u32)
+            | (buf[base + 2u64].to_u32() << 16u32)
+            | (buf[base + 3u64].to_u32() << 24u32)
+        a[i] = std.f32.from_bits(bits)
+    }
+    m4_from_array(a)
+}
+
+// ---------------------------------------------------------------------------
+// Shadow frustum with exact world-space texel snapping
+// ---------------------------------------------------------------------------
+//
+// Contract (see docs/specs/BLOODSTREAM_V2_UBO.md):
+//   shadowModelView  = rotation-only world-rel-camera -> shadow view
+//   shadowProjection = texel-snapped orthographic projection
+//   shadowMatrix     = shadowProjection * shadowModelView
+//   shadowMatrixInv  = inverse(shadowMatrix)
+//
+// Shadow view basis: +Z points toward the light (sun_dir). The roll-free basis
+// is the shortest-arc rotation taking +Z to sun_dir, then rolled by
+// sun_path_rot_deg about the light axis (matches the Iris/OptiFine convention
+// where sunPathRotation rotates the shadow view around the light direction).
+//
+// With D = shadow_dist and res = shadow_res, one shadow texel spans
+// texel = 2*D/res world units. The ortho window [-D, D]^2 is shifted by
+// (-dx, -dy) where dx = R.cam - round(R.cam / texel) * texel (computed in f64
+// from the absolute camera position). Therefore a fixed world point p projects to
+//
+//   clip.xy = (R.p - round(R.cam / texel) * texel) / D
+//
+// which depends only on the world-locked texel grid, never on sub-texel camera
+// motion: walking the camera cannot make shadows shimmer.
+//
+// Depth: clip.z = -(B.rel)/D (near = -D, far = +D), so depth grows with distance
+// from the light, exactly matching LEQUAL shadow-map comparison and the
+// clip.z *= 0.25 compression in the v2 shaders.
+
+pub fn build_shadow_matrices(
+    sun_dir: V3,
+    sun_path_rot_deg: f32,
+    shadow_dist: f32,
+    shadow_res: f32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> (M4, M4, M4, M4) {
+    // 1. Normalize the light direction in f64; fall back to +Y when degenerate.
+    let lx: f64 = sun_dir.x.to_f64()
+    let ly: f64 = sun_dir.y.to_f64()
+    let lz: f64 = sun_dir.z.to_f64()
+    let l2: f64 = lx * lx + ly * ly + lz * lz
+    if !(l2 > 1.0e-30) || !std.f64.is_finite(l2) {
+        lx = 0.0
+        ly = 1.0
+        lz = 0.0
+    } else {
+        let inv_l: f64 = 1.0 / std.f64.sqrt(l2)
+        lx *= inv_l
+        ly *= inv_l
+        lz *= inv_l
+    }
+    // 2. Roll-free orthonormal basis (R, U, B) with B = L and R x U = B:
+    //    the shortest-arc rotation taking +Z to L (Rodrigues closed form).
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    let rz: f64 = 0.0
+    let ux: f64 = 0.0
+    let uy: f64 = 0.0
+    let uz: f64 = 0.0
+    if 1.0 + lz > 1.0e-6 {
+        let inv_w: f64 = 1.0 / (1.0 + lz)
+        rx = lz + ly * ly * inv_w
+        ry = -lx * ly * inv_w
+        rz = -lx
+        ux = -lx * ly * inv_w
+        uy = lz + lx * lx * inv_w
+        uz = -ly
+    } else {
+        // L is (almost) straight down: R = +X, U = -Y, B = -Z.
+        rx = 1.0
+        ux = 0.0
+        uy = -1.0
+    }
+    // 3. Roll the basis around the light axis by sun_path_rot_deg.
+    let roll: f64 = sun_path_rot_deg.to_f64() * (std.f64.PI / 180.0)
+    let cr: f64 = std.f64.cos(roll)
+    let sr: f64 = std.f64.sin(roll)
+    let r0x: f64 = rx * cr + ux * sr
+    let r0y: f64 = ry * cr + uy * sr
+    let r0z: f64 = rz * cr + uz * sr
+    let u0x: f64 = -rx * sr + ux * cr
+    let u0y: f64 = -ry * sr + uy * cr
+    let u0z: f64 = -rz * sr + uz * cr
+    // Publish the basis as f32; snapping below uses exactly these f32 rows.
+    let bx: f32 = lx.to_f32()
+    let by: f32 = ly.to_f32()
+    let bz: f32 = lz.to_f32()
+    let r_x: f32 = r0x.to_f32()
+    let r_y: f32 = r0y.to_f32()
+    let r_z: f32 = r0z.to_f32()
+    let u_x: f32 = u0x.to_f32()
+    let u_y: f32 = u0y.to_f32()
+    let u_z: f32 = u0z.to_f32()
+    let shadow_mv: M4 = M4 {
+        m0: r_x, m1: u_x, m2: bx
+        m4: r_y, m5: u_y, m6: by
+        m8: r_z, m9: u_z, m10: bz
+        m15: 1.0
+    }
+    // 4. Snap the ortho window origin to the absolute world texel grid in f64.
+    let d64: f64 = if shadow_dist > 0.0 && std.f32.is_finite(shadow_dist) {
+        shadow_dist.to_f64()
+    } else {
+        1.0
+    }
+    let res64: f64 = if shadow_res >= 1.0 && std.f32.is_finite(shadow_res) {
+        shadow_res.to_f64()
+    } else {
+        1.0
+    }
+    let texel: f64 = (2.0 * d64) / res64
+    let sx: f64 = r_x.to_f64() * cam_x + r_y.to_f64() * cam_y + r_z.to_f64() * cam_z
+    let sy: f64 = u_x.to_f64() * cam_x + u_y.to_f64() * cam_y + u_z.to_f64() * cam_z
+    let dx: f32 = (sx - std.f64.round(sx / texel) * texel).to_f32()
+    let dy: f32 = (sy - std.f64.round(sy / texel) * texel).to_f32()
+    let d32: f32 = d64.to_f32()
+    let shadow_proj: M4 = m4_ortho(-d32 - dx, d32 - dx, -d32 - dy, d32 - dy, -d32, d32)
+    let shadow_mat: M4 = m4_mul(shadow_proj, shadow_mv)
+    let shadow_mat_inv: M4 = m4_invert(shadow_mat)
+    (shadow_mv, shadow_proj, shadow_mat, shadow_mat_inv)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "checks V3 operations" {
+    let a = v3(1.0, 2.0, 3.0)
+    let b = v3(4.0, -5.0, 6.0)
+    let s = v3_add(a, b)
+    assert s.x == 5.0 && s.y == -3.0 && s.z == 9.0
+    let d = v3_sub(a, b)
+    assert d.x == -3.0 && d.y == 7.0 && d.z == -3.0
+    let k = v3_scale(a, 2.5)
+    assert k.x == 2.5 && k.y == 5.0 && k.z == 7.5
+    assert v3_dot(a, b) == 12.0
+    let c = v3_cross(v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0))
+    assert c.x == 0.0 && c.y == 0.0 && c.z == 1.0
+    assert v3_len(v3(3.0, 4.0, 12.0)) == 13.0
+    let n = v3_norm(v3(0.0, 3.0, 4.0))
+    assert std.f32.abs(n.x) < 1.0e-6
+    assert std.f32.abs(n.y - 0.6) < 1.0e-6
+    assert std.f32.abs(n.z - 0.8) < 1.0e-6
+    let z = v3_norm(v3(0.0, 0.0, 0.0))
+    assert z.x == 0.0 && z.y == 0.0 && z.z == 0.0
+    let l = v3_lerp(v3(0.0, 0.0, 0.0), v3(4.0, 8.0, -12.0), 0.25)
+    assert l.x == 1.0 && l.y == 2.0 && l.z == -3.0
+}
+
+test "checks M4 identity, layout and product" {
+    let i = m4_ident()
+    let m = M4 {
+        m0: 2.0, m1: 0.5, m2: -1.0, m3: 0.25
+        m4: 0.0, m5: 3.0, m6: 0.75, m7: -0.5
+        m8: 1.5, m9: -2.0, m10: 4.0, m11: 0.125
+        m12: 10.0, m13: 20.0, m14: 30.0, m15: 1.0
+    }
+    assert m4_mul(i, m) == m
+    assert m4_mul(m, i) == m
+    let p = m4_transform_pt(m, v3(1.0, 2.0, 3.0))
+    assert p.0 == 16.5 && p.1 == 20.5 && p.2 == 42.5 && p.3 == 0.625
+    // Translation sits in column 3: m12, m13, m14 (OpenGL/JOML order).
+    let t = M4 { m0: 1.0, m5: 1.0, m10: 1.0, m12: 5.0, m13: -2.0, m14: 0.5, m15: 1.0 }
+    let q = m4_transform_pt(t, v3(1.0, 2.0, 3.0))
+    assert q.0 == 6.0 && q.1 == 0.0 && q.2 == 3.5 && q.3 == 1.0
+    let tv = m4_transform_vec(t, v3(1.0, 2.0, 3.0))
+    assert tv.x == 1.0 && tv.y == 2.0 && tv.z == 3.0
+    // Order matters: rotate_x(90deg) * rotate_y(90deg) != rotate_y(90deg) * rotate_x(90deg).
+    let half_pi: f32 = 1.5707964
+    let rx = m4_rotate_x(half_pi)
+    let ry = m4_rotate_y(half_pi)
+    let a = m4_transform_pt(m4_mul(rx, ry), v3(0.0, 0.0, 1.0))
+    let b = m4_transform_pt(m4_mul(ry, rx), v3(0.0, 0.0, 1.0))
+    // rotate_x(90) * rotate_y(90) sends +Z to +X; the reverse order sends +Z to -Y.
+    assert std.f32.abs(a.0 - 1.0) < 1.0e-5 && std.f32.abs(a.1) < 1.0e-5 && std.f32.abs(a.2) < 1.0e-5
+    assert std.f32.abs(b.0) < 1.0e-5 && std.f32.abs(b.1 + 1.0) < 1.0e-5 && std.f32.abs(b.2) < 1.0e-5
+    assert m4_transpose(m4_transpose(m)) == m
+}
+
+test "checks M4 inverse and singular fallback" {
+    let i = m4_ident()
+    assert m4_invert(i) == i
+    // Duplicate (proportional) columns: singular.
+    let singular_a = M4 { m0: 1.0, m1: 3.0, m4: 2.0, m5: 6.0, m10: 1.0, m15: 1.0 }
+    assert m4_invert(singular_a) == i
+    // Zero column: singular.
+    let singular_b = M4 { m0: 1.0, m5: 1.0, m15: 1.0 }
+    assert m4_invert(singular_b) == i
+    // Zero matrix: singular.
+    assert m4_invert(M4 { m0: 0.0 }) == i
+    // General affine matrix: ortho * look_at * rotations.
+    let m = m4_mul(
+        m4_mul(
+            m4_ortho(-2.0, 6.0, -3.0, 5.0, 0.25, 64.0),
+            m4_look_at(v3(3.0, 4.0, 5.0), v3(-1.0, 0.5, 2.0), v3(0.0, 1.0, 0.0)),
+        ),
+        m4_mul(m4_rotate_x(0.3), m4_mul(m4_rotate_y(-1.1), m4_rotate_z(2.0))),
+    )
+    let mi = m4_invert(m)
+    let left = m4_to_array(m4_mul(m, mi))
+    let right = m4_to_array(m4_mul(mi, m))
+    for k in 0..16u64 {
+        let want: f32 = if k == 0u64 || k == 5u64 || k == 10u64 || k == 15u64 { 1.0 } else { 0.0 }
+        assert std.f32.abs(left[k] - want) < 1.0e-4
+        assert std.f32.abs(right[k] - want) < 1.0e-4
+    }
+    // Inverse of a product is the reversed product of inverses.
+    let prod = m4_mul(m4_rotate_x(0.3), m4_rotate_y(-1.1))
+    let inv_direct = m4_to_array(m4_invert(prod))
+    let inv_factor = m4_to_array(m4_mul(m4_invert(m4_rotate_y(-1.1)), m4_invert(m4_rotate_x(0.3))))
+    for k in 0..16u64 {
+        assert std.f32.abs(inv_direct[k] - inv_factor[k]) < 1.0e-5
+    }
+}
+
+test "checks ortho projection and ortho * inv = I" {
+    let o = m4_ortho(-2.0, 6.0, -4.0, 8.0, 1.0, 11.0)
+    let pr = m4_transform_pt(o, v3(6.0, 8.0, -1.0))
+    assert std.f32.abs(pr.0 - 1.0) < 1.0e-6 && std.f32.abs(pr.1 - 1.0) < 1.0e-6
+    assert std.f32.abs(pr.2 + 1.0) < 1.0e-6 && pr.3 == 1.0
+    let pl = m4_transform_pt(o, v3(-2.0, -4.0, -11.0))
+    assert std.f32.abs(pl.0 + 1.0) < 1.0e-6 && std.f32.abs(pl.1 + 1.0) < 1.0e-6
+    assert std.f32.abs(pl.2 - 1.0) < 1.0e-6 && pl.3 == 1.0
+    let pm = m4_transform_pt(o, v3(2.0, 2.0, -6.0))
+    assert std.f32.abs(pm.0) < 1.0e-6 && std.f32.abs(pm.1) < 1.0e-6
+    assert std.f32.abs(pm.2) < 1.0e-6 && pm.3 == 1.0
+    let oi = m4_invert(o)
+    let left = m4_to_array(m4_mul(o, oi))
+    let right = m4_to_array(m4_mul(oi, o))
+    for k in 0..16u64 {
+        let want: f32 = if k == 0u64 || k == 5u64 || k == 10u64 || k == 15u64 { 1.0 } else { 0.0 }
+        assert std.f32.abs(left[k] - want) < 1.0e-5
+        assert std.f32.abs(right[k] - want) < 1.0e-5
+    }
+    // Degenerate bounds fall back to the identity.
+    assert m4_ortho(1.0, 1.0, -1.0, 1.0, 0.0, 1.0) == m4_ident()
+    assert m4_ortho(-1.0, 1.0, 2.0, 2.0, 0.0, 1.0) == m4_ident()
+    assert m4_ortho(-1.0, 1.0, -1.0, 1.0, 2.0, 2.0) == m4_ident()
+}
+
+test "checks look_at orthonormal and view mapping" {
+    let eye = v3(3.0, 4.0, 5.0)
+    let center = v3(-1.0, 0.5, 2.0)
+    let v = m4_look_at(eye, center, v3(0.0, 1.0, 0.0))
+    let c0 = v3(v.m0, v.m1, v.m2)
+    let c1 = v3(v.m4, v.m5, v.m6)
+    let c2 = v3(v.m8, v.m9, v.m10)
+    assert std.f32.abs(v3_len(c0) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_len(c1) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_len(c2) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_dot(c0, c1)) < 1.0e-5
+    assert std.f32.abs(v3_dot(c0, c2)) < 1.0e-5
+    assert std.f32.abs(v3_dot(c1, c2)) < 1.0e-5
+    assert std.f32.abs(v3_dot(v3_cross(c0, c1), c2) - 1.0) < 1.0e-5
+    assert v.m3 == 0.0 && v.m7 == 0.0 && v.m11 == 0.0 && v.m15 == 1.0
+    let e = m4_transform_pt(v, eye)
+    assert std.f32.abs(e.0) < 1.0e-4 && std.f32.abs(e.1) < 1.0e-4 && std.f32.abs(e.2) < 1.0e-4 && e.3 == 1.0
+    let dist: f32 = v3_len(v3_sub(center, eye))
+    let c = m4_transform_pt(v, center)
+    assert std.f32.abs(c.0) < 1.0e-4 && std.f32.abs(c.1) < 1.0e-4 && std.f32.abs(c.2 + dist) < 1.0e-4 && c.3 == 1.0
+    let up_clip = m4_transform_pt(v, v3_add(center, v3(0.0, 1.0, 0.0)))
+    assert up_clip.1 > 0.0
+    // The view inverse has transpose rotation (upper-left 3x3) and translation = eye.
+    let vi = m4_to_array(m4_invert(v))
+    let vt = m4_to_array(m4_transpose(v))
+    assert std.f32.abs(vi[0] - vt[0]) < 1.0e-5 && std.f32.abs(vi[1] - vt[1]) < 1.0e-5
+    assert std.f32.abs(vi[2] - vt[2]) < 1.0e-5 && std.f32.abs(vi[4] - vt[4]) < 1.0e-5
+    assert std.f32.abs(vi[5] - vt[5]) < 1.0e-5 && std.f32.abs(vi[6] - vt[6]) < 1.0e-5
+    assert std.f32.abs(vi[8] - vt[8]) < 1.0e-5 && std.f32.abs(vi[9] - vt[9]) < 1.0e-5
+    assert std.f32.abs(vi[10] - vt[10]) < 1.0e-5
+    assert std.f32.abs(vi[12] - eye.x) < 1.0e-5 && std.f32.abs(vi[13] - eye.y) < 1.0e-5
+    assert std.f32.abs(vi[14] - eye.z) < 1.0e-5 && std.f32.abs(vi[15] - 1.0) < 1.0e-6
+    let prod = m4_to_array(m4_mul(v, m4_invert(v)))
+    for k in 0..16u64 {
+        let want: f32 = if k == 0u64 || k == 5u64 || k == 10u64 || k == 15u64 { 1.0 } else { 0.0 }
+        assert std.f32.abs(prod[k] - want) < 1.0e-5
+    }
+    // Degenerate inputs still yield a rigid transform.
+    assert m4_look_at(v3(1.0, 2.0, 3.0), v3(1.0, 2.0, 3.0), v3(0.0, 1.0, 0.0)) == m4_ident()
+    let deg = m4_look_at(v3(0.0, 10.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0))
+    let d0 = v3(deg.m0, deg.m1, deg.m2)
+    let d1 = v3(deg.m4, deg.m5, deg.m6)
+    let d2 = v3(deg.m8, deg.m9, deg.m10)
+    assert std.f32.abs(v3_len(d0) - 1.0) < 1.0e-5 && std.f32.abs(v3_len(d1) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_len(d2) - 1.0) < 1.0e-5 && std.f32.abs(v3_dot(d0, d1)) < 1.0e-5
+    let dc = m4_transform_pt(deg, v3(0.0, 0.0, 0.0))
+    assert std.f32.abs(dc.0) < 1.0e-4 && std.f32.abs(dc.1) < 1.0e-4 && std.f32.abs(dc.2 + 10.0) < 1.0e-4
+}
+
+test "checks rotations" {
+    let a: f32 = 0.7
+    let c: f32 = std.f32.cos(a)
+    let s: f32 = std.f32.sin(a)
+    let rx = m4_rotate_x(a)
+    let ry = m4_rotate_y(a)
+    let rz = m4_rotate_z(a)
+    let px = m4_transform_pt(rx, v3(0.0, 1.0, 0.0))
+    assert std.f32.abs(px.0) < 1.0e-6 && std.f32.abs(px.1 - c) < 1.0e-6 && std.f32.abs(px.2 - s) < 1.0e-6
+    let py = m4_transform_pt(ry, v3(0.0, 0.0, 1.0))
+    assert std.f32.abs(py.0 - s) < 1.0e-6 && std.f32.abs(py.1) < 1.0e-6 && std.f32.abs(py.2 - c) < 1.0e-6
+    let pz = m4_transform_pt(rz, v3(1.0, 0.0, 0.0))
+    assert std.f32.abs(pz.0 - c) < 1.0e-6 && std.f32.abs(pz.1 - s) < 1.0e-6 && std.f32.abs(pz.2) < 1.0e-6
+    let x0 = v3(rx.m0, rx.m1, rx.m2)
+    let x1 = v3(rx.m4, rx.m5, rx.m6)
+    let x2 = v3(rx.m8, rx.m9, rx.m10)
+    assert std.f32.abs(v3_dot(v3_cross(x0, x1), x2) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_dot(x0, x1)) < 1.0e-5 && std.f32.abs(v3_dot(x1, x2)) < 1.0e-5
+    let y0 = v3(ry.m0, ry.m1, ry.m2)
+    let y1 = v3(ry.m4, ry.m5, ry.m6)
+    let y2 = v3(ry.m8, ry.m9, ry.m10)
+    assert std.f32.abs(v3_dot(v3_cross(y0, y1), y2) - 1.0) < 1.0e-5
+    let z0 = v3(rz.m0, rz.m1, rz.m2)
+    let z1 = v3(rz.m4, rz.m5, rz.m6)
+    let z2 = v3(rz.m8, rz.m9, rz.m10)
+    assert std.f32.abs(v3_dot(v3_cross(z0, z1), z2) - 1.0) < 1.0e-5
+    let id = m4_ident()
+    let ri = m4_invert(rz)
+    let p = m4_to_array(m4_mul(rz, ri))
+    for k in 0..16u64 {
+        let want: f32 = if k == 0u64 || k == 5u64 || k == 10u64 || k == 15u64 { 1.0 } else { 0.0 }
+        assert std.f32.abs(p[k] - want) < 1.0e-5
+    }
+    assert m4_invert(id) == id
+}
+
+test "checks little-endian matrix serialization" {
+    let m = M4 { m0: 1.0, m5: 2.0, m10: -3.5, m12: 0.5, m14: 7.0, m15: 1.0 }
+    let buf: [u8; 80] = [0xAAu8; 80]
+    m4_write_le(m, mut buf, 5)
+    // Sentinel bytes outside [5, 69) stay untouched.
+    assert buf[0] == 0xAA && buf[4] == 0xAA && buf[69] == 0xAA && buf[79] == 0xAA
+    // m0 = 1.0f32 = 0x3F800000 -> LE bytes 00 00 80 3F at off + 0.
+    assert buf[5] == 0x00 && buf[6] == 0x00 && buf[7] == 0x80 && buf[8] == 0x3F
+    // m1 = 0.0 at off + 4.
+    assert buf[9] == 0x00 && buf[10] == 0x00 && buf[11] == 0x00 && buf[12] == 0x00
+    // m5 = 2.0f32 = 0x40000000 at off + 20.
+    assert buf[25] == 0x00 && buf[26] == 0x00 && buf[27] == 0x00 && buf[28] == 0x40
+    // m12 = 0.5f32 = 0x3F000000 at off + 48 (column 3, translation x).
+    assert buf[53] == 0x00 && buf[54] == 0x00 && buf[55] == 0x00 && buf[56] == 0x3F
+    // m14 = 7.0f32 = 0x40E00000 at off + 56 (column 3, translation z).
+    assert buf[61] == 0x00 && buf[62] == 0x00 && buf[63] == 0xE0 && buf[64] == 0x40
+    // m15 = 1.0f32 at off + 60.
+    assert buf[65] == 0x00 && buf[66] == 0x00 && buf[67] == 0x80 && buf[68] == 0x3F
+    let back = m4_read_le(buf, 5)
+    assert back == m
+    // Round-trip a non-trivial matrix bit-exactly.
+    let r = m4_mul(
+        m4_ortho(-160.0, 160.0, -160.0, 160.0, -160.0, 160.0),
+        m4_look_at(v3(3.0, 4.0, 5.0), v3(-1.0, 0.5, 2.0), v3(0.0, 1.0, 0.0)),
+    )
+    let buf2: [u8; 64] = [0u8; 64]
+    m4_write_le(r, mut buf2, 0)
+    assert m4_read_le(buf2, 0) == r
+}
+
+test "checks shadow matrices, snapping and determinism" {
+    let sun = v3(0.35, 0.8, 0.48)
+    let dist: f32 = 160.0
+    let res: f32 = 1024.0
+    let cam_x: f64 = 12345.25
+    let cam_y: f64 = 70.5
+    let cam_z: f64 = -9876.75
+    let (mv, proj, mat, inv) = build_shadow_matrices(sun, 30.0, dist, res, cam_x, cam_y, cam_z)
+    // 1. Deterministic: identical inputs give bit-identical matrices.
+    let (mv2, proj2, mat2, inv2) = build_shadow_matrices(sun, 30.0, dist, res, cam_x, cam_y, cam_z)
+    assert mv == mv2 && proj == proj2 && mat == mat2 && inv == inv2
+    // 2. shadowMatrix = shadowProjection * shadowModelView.
+    assert mat == m4_mul(proj, mv)
+    // 3. Inverse round-trips.
+    let left = m4_to_array(m4_mul(mat, inv))
+    let right = m4_to_array(m4_mul(inv, mat))
+    for k in 0..16u64 {
+        let want: f32 = if k == 0u64 || k == 5u64 || k == 10u64 || k == 15u64 { 1.0 } else { 0.0 }
+        assert std.f32.abs(left[k] - want) < 5.0e-4
+        assert std.f32.abs(right[k] - want) < 5.0e-4
+    }
+    // 4. shadowModelView is a rotation: zero translation, orthonormal right-handed axes.
+    assert mv.m3 == 0.0 && mv.m7 == 0.0 && mv.m11 == 0.0
+    assert mv.m12 == 0.0 && mv.m13 == 0.0 && mv.m14 == 0.0 && mv.m15 == 1.0
+    let c0 = v3(mv.m0, mv.m1, mv.m2)
+    let c1 = v3(mv.m4, mv.m5, mv.m6)
+    let c2 = v3(mv.m8, mv.m9, mv.m10)
+    assert std.f32.abs(v3_len(c0) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_len(c1) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_len(c2) - 1.0) < 1.0e-5
+    assert std.f32.abs(v3_dot(c0, c1)) < 1.0e-5
+    assert std.f32.abs(v3_dot(c0, c2)) < 1.0e-5
+    assert std.f32.abs(v3_dot(c1, c2)) < 1.0e-5
+    assert std.f32.abs(v3_dot(v3_cross(c0, c1), c2) - 1.0) < 1.0e-5
+    // 5. The light direction (unit) maps to view +Z.
+    let unit_sun = v3_norm(sun)
+    let b = m4_transform_vec(mv, unit_sun)
+    assert std.f32.abs(b.x) < 1.0e-5 && std.f32.abs(b.y) < 1.0e-5 && std.f32.abs(b.z - 1.0) < 1.0e-5
+    // 6. Depth grows away from the light: toward-sun point is negative clip.z.
+    let pt = m4_transform_pt(mat, v3_scale(unit_sun, 8.0))
+    let pa = m4_transform_pt(mat, v3_scale(unit_sun, -8.0))
+    assert pt.2 < 0.0 && pa.2 > 0.0
+    assert std.f32.abs(pt.2 + pa.2) < 1.0e-5
+    // 7. Exact world-grid snapping: residual within half a texel and snapped origin on grid.
+    let texel: f64 = (2.0 * dist.to_f64()) / res.to_f64()
+    let r_x: f64 = mv.m0.to_f64()
+    let r_y: f64 = mv.m4.to_f64()
+    let r_z: f64 = mv.m8.to_f64()
+    let u_x: f64 = mv.m1.to_f64()
+    let u_y: f64 = mv.m5.to_f64()
+    let u_z: f64 = mv.m9.to_f64()
+    let sx: f64 = r_x * cam_x + r_y * cam_y + r_z * cam_z
+    let sy: f64 = u_x * cam_x + u_y * cam_y + u_z * cam_z
+    let dx64: f64 = proj.m12.to_f64() * dist.to_f64()
+    let dy64: f64 = proj.m13.to_f64() * dist.to_f64()
+    assert std.f64.abs(dx64) <= texel * 0.5 + 1.0e-4
+    assert std.f64.abs(dy64) <= texel * 0.5 + 1.0e-4
+    let qx: f64 = (sx - dx64) / texel
+    let qy: f64 = (sy - dy64) / texel
+    assert std.f64.abs(qx - std.f64.round(qx)) < 1.0e-3
+    assert std.f64.abs(qy - std.f64.round(qy)) < 1.0e-3
+    // 8. Sub-texel camera motion keeps world-space texel coordinates (mod integer texels).
+    let world = v3(12346.0, 71.0, -9875.0)
+    let rel0 = v3_sub(world, v3(cam_x.to_f32(), cam_y.to_f32(), cam_z.to_f32()))
+    let clip0 = m4_transform_pt(mat, rel0)
+    assert clip0.3 == 1.0
+    let u0: f32 = (clip0.0 * 0.5 + 0.5) * res
+    let v0: f32 = (clip0.1 * 0.5 + 0.5) * res
+    let offs: [f64; 5] = [0.01, 0.137, 3.5, -21.75, 48.0]
+    for j in 0..5u64 {
+        let cx: f64 = cam_x + offs[j]
+        let cy: f64 = cam_y - offs[j] * 0.37
+        let cz: f64 = cam_z + offs[j] * 0.61
+        let moved = build_shadow_matrices(sun, 30.0, dist, res, cx, cy, cz)
+        let rel = v3_sub(world, v3(cx.to_f32(), cy.to_f32(), cz.to_f32()))
+        let cc = m4_transform_pt(moved.2, rel)
+        let uu: f32 = (cc.0 * 0.5 + 0.5) * res
+        let vv: f32 = (cc.1 * 0.5 + 0.5) * res
+        assert std.f32.abs((uu - u0) - std.f32.round(uu - u0)) < 0.03
+        assert std.f32.abs((vv - v0) - std.f32.round(vv - v0)) < 0.03
+    }
+    // 9. Moving the camera by exactly one texel along R leaves shadowProjection unchanged.
+    let moved_r = build_shadow_matrices(
+        sun, 30.0, dist, res,
+        cam_x + r_x * texel, cam_y + r_y * texel, cam_z + r_z * texel,
+    )
+    assert std.f32.abs(moved_r.1.m12 - proj.m12) < 1.0e-5
+    assert std.f32.abs(moved_r.1.m13 - proj.m13) < 1.0e-5
+    assert std.f32.abs(moved_r.1.m0 - proj.m0) < 1.0e-6
+    let moved_u = build_shadow_matrices(
+        sun, 30.0, dist, res,
+        cam_x + u_x * texel, cam_y + u_y * texel, cam_z + u_z * texel,
+    )
+    assert std.f32.abs(moved_u.1.m12 - proj.m12) < 1.0e-5
+    assert std.f32.abs(moved_u.1.m13 - proj.m13) < 1.0e-5
+    // 10. shadowMatrixInverse maps clip coordinates back to world-rel-camera.
+    let pr = v3(12.5, 3.25, -7.75)
+    let cl = m4_transform_pt(mat, pr)
+    let bk = m4_transform_pt(inv, v3(cl.0, cl.1, cl.2))
+    assert std.f32.abs(bk.0 - pr.x) < 1.0e-2
+    assert std.f32.abs(bk.1 - pr.y) < 1.0e-2
+    assert std.f32.abs(bk.2 - pr.z) < 1.0e-2
+    assert std.f32.abs(bk.3 - 1.0) < 1.0e-4
+    // 11. Noon golden: sun straight up, no path rotation, camera at origin.
+    let noon = build_shadow_matrices(v3(0.0, 1.0, 0.0), 0.0, dist, res, 0.0, 0.0, 0.0)
+    assert noon.0.m0 == 1.0 && noon.0.m6 == 1.0 && noon.0.m9 == -1.0
+    assert noon.0.m5 == 0.0 && noon.0.m10 == 0.0 && noon.0.m15 == 1.0
+    assert std.f32.abs(noon.1.m0 - 0.00625) < 1.0e-7
+    assert std.f32.abs(noon.1.m10 + 0.00625) < 1.0e-7
+    let noon_clip = m4_transform_pt(noon.2, v3(1.0, 2.0, 3.0))
+    assert std.f32.abs(noon_clip.0 - 0.00625) < 1.0e-7
+    assert std.f32.abs(noon_clip.1 + 0.01875) < 1.0e-7
+    assert std.f32.abs(noon_clip.2 + 0.0125) < 1.0e-7
+    // 12. Degenerate inputs stay finite.
+    let deg = build_shadow_matrices(v3(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let dp = m4_transform_pt(deg.2, v3(1.0, 2.0, 3.0))
+    assert std.f32.is_finite(dp.0) && std.f32.is_finite(dp.1)
+    assert std.f32.is_finite(dp.2) && std.f32.is_finite(dp.3)
+    assert std.f64.is_finite(deg.2.m12.to_f64()) && std.f64.is_finite(deg.2.m13.to_f64())
+}

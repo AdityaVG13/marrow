@@ -1,0 +1,167 @@
+namespace bshader_core
+
+// Bloodstream v2 CPU-side uniform-buffer helpers moved into pure Blood:
+// transition easing, shadow-cache dirty policy, and world-locked cached shadow matrix.
+
+priv fn ub_abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn ub_abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+/// Transition easing: mode 0 (instant) snaps to 1.0 immediately; every other
+/// mode uses smooth cubic-out: 1 - (1 - t)^3.
+pub fn ease_transition(elapsed_sec: f32, duration_sec: f32, mode: u32) -> f32 {
+    if mode == 0u32 {
+        return 1.0f32
+    }
+    if duration_sec <= 0.0f32 {
+        return 1.0f32
+    }
+    let mut t: f32 = elapsed_sec / duration_sec
+    if t < 0.0f32 {
+        t = 0.0f32
+    }
+    if t > 1.0f32 {
+        t = 1.0f32
+    }
+    let inv: f32 = 1.0f32 - t
+    1.0f32 - inv * inv * inv
+}
+
+/// Shadow-cache dirty policy.
+/// Returns 2 to skip shadow rendering (Nether/End or underground),
+/// 1 to re-render the shadow map, and 0 to reuse the cached map.
+/// mode: 0 = static cache, 1 = realtime every frame, >= 2 = refresh every N frames.
+pub fn should_refresh_shadow(
+    mode: u32,
+    shadow_valid: u32,
+    chunk_dirty: u32,
+    frame_idx: u32,
+    last_frame: u32,
+    dim: i32,
+    eye_sky_light: u32,
+    cam_y: f64,
+    shadow_res: u32,
+    cached_res: u32,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    d_sun: f32
+) -> u32 {
+    if dim != 0i32 {
+        return 2u32
+    }
+    if eye_sky_light == 0u32 && cam_y < 0.0f64 {
+        return 2u32
+    }
+    if shadow_res == 0u32 {
+        return 0u32
+    }
+    if shadow_valid == 0u32 {
+        return 1u32
+    }
+    if shadow_res != cached_res {
+        return 1u32
+    }
+    if chunk_dirty != 0u32 {
+        return 1u32
+    }
+    if frame_idx == last_frame {
+        return 0u32
+    }
+    if frame_idx < last_frame {
+        return 1u32
+    }
+    // Re-render when the camera crosses a 4-block world-locked cell.
+    if ub_abs_f64(dx) >= 4.0f64 || ub_abs_f64(dy) >= 4.0f64 || ub_abs_f64(dz) >= 4.0f64 {
+        return 1u32
+    }
+    // Re-render when the sun/moon direction shifts noticeably.
+    if ub_abs_f32(d_sun) > 0.002f32 {
+        return 1u32
+    }
+    if mode == 1u32 {
+        return 1u32
+    }
+    if mode >= 2u32 {
+        let since: u32 = frame_idx - last_frame
+        if since >= mode {
+            return 1u32
+        }
+    }
+    0u32
+}
+
+priv fn ub_put_f32_le(mut out: [u8], at: u64, v: f32) {
+    let bits: u32 = v.to_bits()
+    out[at] = (bits & 0xffu32).to_u8()
+    out[at + 1u64] = ((bits >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((bits >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((bits >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Computes M_cached * T(dx, dy, dz) into 64 little-endian bytes (column-major
+/// std140 mat4 layout). Cached shadows stay locked to the world while walking.
+/// Returns 64 on success, 0 when either buffer is shorter than 64 bytes.
+pub fn eval_world_locked_shadow(cached_mat: [u8], dx: f32, dy: f32, dz: f32, mut out: [u8]) -> u64 {
+    if cached_mat.len() < 64u64 || out.len() < 64u64 {
+        return 0u64
+    }
+    let a: [f32; 16] = [0.0f32; 16]
+    for i in 0..16u64 {
+        let base: u64 = i * 4u64
+        let bits: u32 = cached_mat[base].to_u32()
+            | (cached_mat[base + 1u64].to_u32() << 8u32)
+            | (cached_mat[base + 2u64].to_u32() << 16u32)
+            | (cached_mat[base + 3u64].to_u32() << 24u32)
+        a[i] = std.f32.from_bits(bits)
+    }
+    let res: [f32; 16] = [0.0f32; 16]
+    for i in 0..16u64 {
+        res[i] = a[i]
+    }
+    for r in 0..4u64 {
+        res[12u64 + r] = a[r] * dx + a[4u64 + r] * dy + a[8u64 + r] * dz + a[12u64 + r]
+    }
+    for i in 0..16u64 {
+        ub_put_f32_le(mut out, i * 4u64, res[i])
+    }
+    64u64
+}
+
+test "ease transition instant and cubic out" {
+    assert ease_transition(0.0f32, 1.0f32, 0u32) == 1.0f32
+    assert ease_transition(0.0f32, 1.0f32, 3u32) == 0.0f32
+    assert ease_transition(0.5f32, 1.0f32, 3u32) == 0.875f32
+    assert ease_transition(2.0f32, 1.0f32, 3u32) == 1.0f32
+    assert ease_transition(0.5f32, 0.0f32, 3u32) == 1.0f32
+}
+
+test "shadow refresh policy" {
+    assert should_refresh_shadow(1u32, 1u32, 0u32, 10u32, 9u32, -1i32, 15u32, 64.0f64, 1024u32, 1024u32, 0.0f64, 0.0f64, 0.0f64, 0.0f32) == 2u32
+    assert should_refresh_shadow(1u32, 1u32, 0u32, 10u32, 9u32, 0i32, 0u32, -5.0f64, 1024u32, 1024u32, 0.0f64, 0.0f64, 0.0f64, 0.0f32) == 2u32
+    assert should_refresh_shadow(0u32, 1u32, 0u32, 10u32, 9u32, 0i32, 15u32, 70.0f64, 1024u32, 1024u32, 0.0f64, 0.0f64, 0.0f64, 0.0f32) == 0u32
+    assert should_refresh_shadow(0u32, 1u32, 1u32, 10u32, 9u32, 0i32, 15u32, 70.0f64, 1024u32, 1024u32, 0.0f64, 0.0f64, 0.0f64, 0.0f32) == 1u32
+    assert should_refresh_shadow(0u32, 1u32, 0u32, 10u32, 9u32, 0i32, 15u32, 70.0f64, 1024u32, 1024u32, 5.0f64, 0.0f64, 0.0f64, 0.0f32) == 1u32
+    assert should_refresh_shadow(1u32, 1u32, 0u32, 10u32, 9u32, 0i32, 15u32, 70.0f64, 1024u32, 1024u32, 0.0f64, 0.0f64, 0.0f64, 0.0f32) == 1u32
+    assert should_refresh_shadow(4u32, 1u32, 0u32, 6u32, 3u32, 0i32, 15u32, 70.0f64, 1024u32, 1024u32, 0.0f64, 0.0f64, 0.0f64, 0.0f32) == 0u32
+    assert should_refresh_shadow(4u32, 1u32, 0u32, 7u32, 3u32, 0i32, 15u32, 70.0f64, 1024u32, 1024u32, 0.0f64, 0.0f64, 0.0f64, 0.0f32) == 1u32
+}
+
+test "world locked shadow multiplies translation column" {
+    let src: [u8; 64] = [0u8; 64]
+    // Identity matrix: col0=(1,0,0,0), col1=(0,1,0,0), col2=(0,0,1,0), col3=(0,0,0,1)
+    ub_put_f32_le(mut src, 0u64, 1.0f32)
+    ub_put_f32_le(mut src, 20u64, 1.0f32)
+    ub_put_f32_le(mut src, 40u64, 1.0f32)
+    ub_put_f32_le(mut src, 60u64, 1.0f32)
+    let dst: [u8; 64] = [0u8; 64]
+    let n: u64 = eval_world_locked_shadow(src, 3.0f32, 4.0f32, 5.0f32, mut dst)
+    assert n == 64u64
+    let m: M4 = m4_read_le(dst, 0u64)
+    assert m.m12 == 3.0f32 && m.m13 == 4.0f32 && m.m14 == 5.0f32 && m.m15 == 1.0f32
+    assert m.m0 == 1.0f32 && m.m5 == 1.0f32 && m.m10 == 1.0f32
+}
