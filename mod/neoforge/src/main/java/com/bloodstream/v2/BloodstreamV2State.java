@@ -10,7 +10,7 @@ import org.joml.Matrix4f;
  * the active predicate that makes the whole v2 path a 0-cost no-op when OFF/vanilla-peek.
  */
 public final class BloodstreamV2State {
-    public enum Phase { IDLE, SHADOW, GBUFFER, WATER, FULLSCREEN, FORWARD_OPAQUE, FORWARD_WATER }
+    public enum Phase { IDLE, SHADOW, GBUFFER, WATER, FULLSCREEN, FORWARD_OPAQUE, FORWARD_WATER, V3_OPAQUE, V3_WATER }
 
     public static volatile Phase phase = Phase.IDLE;
     public static volatile boolean v2Installed = false;
@@ -62,18 +62,33 @@ public final class BloodstreamV2State {
     /** True when the next frame needs the full transition/split/vanilla-bypass shader programs. */
     public static boolean isTransitionOrSplit() {
         BloodState s = BloodState.get();
-        return s.transitionProgress() < 0.999f || s.splitScreen() || s.vanillaPeek();
+        return s.transitionProgress() < 0.999f || s.splitScreen() || s.vanillaPeek() || s.activePackIndex() == 0;
+    }
+
+    private static String rendererMode() {
+        return RENDERER_MODE == null ? "auto" : RENDERER_MODE.trim().toLowerCase(java.util.Locale.ROOT);
     }
 
     /**
-     * Single-Pass Forward+ (Apple M4 TBDR): flash (0), pulse (1), artery (2) by default.
-     * -Dbloodstream.renderer=forward|deferred|auto (default auto) overrides the profile decision.
+     * Forward+ renderer selection via -Dbloodstream.renderer=v3|forward|deferred|auto.
+     * Default "auto" uses forward for flash (0) and v3 HDR Forward+ for pulse..overdrive (1..4).
      */
     public static boolean isForwardMode() {
-        String m = RENDERER_MODE == null ? "auto" : RENDERER_MODE.trim().toLowerCase(java.util.Locale.ROOT);
-        if (m.equals("forward")) return true;
+        String m = rendererMode();
         if (m.equals("deferred")) return false;
-        return BloodState.get().profile() <= 2;
+        if (m.equals("forward") || m.equals("v3")) return true;
+        return true;
+    }
+
+    /**
+     * Bloodstream v3 HDR Forward+ (4-level bloom, 0.5x 3D clouds, 2048/4096 cached shadows).
+     * True when forward mode is active and profile >= 1 (or -Dbloodstream.renderer=v3 is explicit).
+     */
+    public static boolean isV3HdrMode() {
+        String m = rendererMode();
+        if (m.equals("deferred") || m.equals("forward")) return false;
+        if (m.equals("v3")) return true;
+        return isForwardMode() && BloodState.get().profile() >= 1;
     }
 
     public static void markShadowDirty() {

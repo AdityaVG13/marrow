@@ -919,7 +919,8 @@ public final class BloodstreamBenchDriver {
         jo.addProperty("step", s.file);
         String pipelineTag = s.kind == 1
                 ? ((BloodstreamV2State.v2Installed && !BloodstreamV2State.bypassed)
-                        ? (BloodstreamV2State.isForwardMode() ? "v2-forward+" : "v2-deferred")
+                        ? (BloodstreamV2State.isV3HdrMode() ? "v3-hdr-forward+"
+                                : (BloodstreamV2State.isForwardMode() ? "v2-forward+" : "v2-deferred"))
                         : "v1-post")
                 : (s.kind == 0 ? "vanilla" : "iris");
         jo.addProperty("pipeline", pipelineTag);

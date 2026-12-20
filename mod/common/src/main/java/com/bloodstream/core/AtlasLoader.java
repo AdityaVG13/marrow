@@ -136,6 +136,9 @@ public final class AtlasLoader {
                 e.isVanilla = vanillaEl.getAsBoolean();
             }
             if (rank == 0) e.isVanilla = true;
+            if (e.isVanilla && rank != 0) {
+                System.arraycopy(PackEntry.vanillaV3(), 0, e.v3, 0, PackEntry.V3_FLOATS);
+            }
             e.sourceBytes = Math.max(0, intOf(firstPresent(item, "source_bytes", "sourceBytes", "bytes", "size"), 0));
 
             JsonElement palEl = firstPresent(item, "palette", "colors", "pal");
@@ -161,6 +164,15 @@ public final class AtlasLoader {
                     if (v != null) flat.add(key, v);
                 }
                 if (flat.size() > 0) parseOptics(flat, e.optics);
+            }
+
+            JsonElement v3El = item.get("v3");
+            if (v3El != null && v3El.isJsonArray()) {
+                JsonArray arr = v3El.getAsJsonArray();
+                int n = Math.min(arr.size(), PackEntry.V3_FLOATS);
+                for (int i = 0; i < n; i++) {
+                    e.v3[i] = finite(floatOf(arr.get(i), e.v3[i]));
+                }
             }
 
             out[rank] = e;

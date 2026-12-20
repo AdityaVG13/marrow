@@ -28,7 +28,6 @@ static NSInteger gWarnings = 0;
 
 #pragma mark - Basic helpers
 
-static inline id N(id v) { return v ?: [NSNull null]; }
 static inline BOOL isNum(id v) { return v && [v isKindOfClass:[NSNumber class]]; }
 static inline CGFloat num(id v, CGFloat def) { return isNum(v) ? [v doubleValue] : def; }
 static inline BOOL flag(id v) { return isNum(v) ? [v boolValue] : (v == (id)kCFBooleanTrue); }

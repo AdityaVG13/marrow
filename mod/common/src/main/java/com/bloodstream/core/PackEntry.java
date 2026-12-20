@@ -35,6 +35,7 @@ public final class PackEntry {
     public static final int PALETTE_COLORS = 34;
     public static final int PALETTE_FLOATS = 102;
     public static final int OPTICS_FLOATS = 43;
+    public static final int V3_FLOATS = 20;
     public static final int BLOB_MAGIC = 0x42535431; // 'B','S','T','1' little-endian
     public static final int FLAG_VANILLA = 1;
     public static final int FLAG_CUSTOM = 2;
@@ -163,6 +164,43 @@ public final class PackEntry {
             "off", "blocky", "wispy", "cumulus", "layered"
     };
 
+    /** v3 visual-signature scalar names, in canonical JSON {@code v3[0..19]} order (not part of the 640-byte BST1 blob). */
+    public static final String[] V3_KEYS = {
+            "sun_path_rot", "sun_shape", "sun_hdr", "sun_bloom",
+            "cloud_thickness", "cloud_brightness", "cloud_shadow", "cloud_scale",
+            "water_roughness", "water_spec_hdr", "water_darkness", "water_wave_scale",
+            "haze_strength", "shadow_contrast", "leaf_sss", "lens_flare",
+            "sky_horizon_pow", "cloud_v3_style", "fog_haze_warmth", "water_fresnel_min"
+    };
+
+    public static final int V3_SUN_PATH_ROT = 0;
+    public static final int V3_SUN_SHAPE = 1;
+    public static final int V3_SUN_HDR = 2;
+    public static final int V3_SUN_BLOOM = 3;
+    public static final int V3_CLOUD_THICKNESS = 4;
+    public static final int V3_CLOUD_BRIGHTNESS = 5;
+    public static final int V3_CLOUD_SHADOW = 6;
+    public static final int V3_CLOUD_SCALE = 7;
+    public static final int V3_WATER_ROUGHNESS = 8;
+    public static final int V3_WATER_SPEC_HDR = 9;
+    public static final int V3_WATER_DARKNESS = 10;
+    public static final int V3_WATER_WAVE_SCALE = 11;
+    public static final int V3_HAZE_STRENGTH = 12;
+    public static final int V3_SHADOW_CONTRAST = 13;
+    public static final int V3_LEAF_SSS = 14;
+    public static final int V3_LENS_FLARE = 15;
+    public static final int V3_SKY_HORIZON_POW = 16;
+    public static final int V3_CLOUD_V3_STYLE = 17;
+    public static final int V3_FOG_HAZE_WARMTH = 18;
+    public static final int V3_WATER_FRESNEL_MIN = 19;
+
+    public static final String[] SUN_SHAPE_NAMES = {
+            "round", "square", "soft_halo"
+    };
+    public static final String[] CLOUD_V3_STYLE_NAMES = {
+            "off", "voxel_3d", "puffy_bsl", "wispy_unbound", "cumulus_bliss", "storm_spooky", "pillow_classic"
+    };
+
     public int rank;
     public String id;
     public String name;
@@ -172,6 +210,7 @@ public final class PackEntry {
     public boolean isVanilla;
     public final float[] palette = new float[PALETTE_FLOATS];
     public final float[] optics = new float[OPTICS_FLOATS];
+    public final float[] v3 = defaultV3();
     public int sourceBytes;
 
     public PackEntry(int rank, String id, String name) {
@@ -184,6 +223,9 @@ public final class PackEntry {
         this.isVanilla = this.rank == 0;
         System.arraycopy(defaultPalette(), 0, this.palette, 0, PALETTE_FLOATS);
         System.arraycopy(defaultOptics(), 0, this.optics, 0, OPTICS_FLOATS);
+        if (this.isVanilla) {
+            System.arraycopy(vanillaV3(), 0, this.v3, 0, V3_FLOATS);
+        }
         this.sourceBytes = 0;
     }
 
@@ -246,6 +288,32 @@ public final class PackEntry {
         return Math.max(0, Math.min(5, Math.round(optics[OPT_TONEMAP])));
     }
 
+    public float v3(int index) {
+        if (index < 0 || index >= V3_FLOATS) return 0f;
+        return v3[index];
+    }
+
+    public float sunPathRot() { return v3[V3_SUN_PATH_ROT]; }
+    public int sunShape() { return Math.max(0, Math.min(2, Math.round(v3[V3_SUN_SHAPE]))); }
+    public float sunHdr() { return v3[V3_SUN_HDR]; }
+    public float sunBloom() { return v3[V3_SUN_BLOOM]; }
+    public float cloudThickness() { return v3[V3_CLOUD_THICKNESS]; }
+    public float cloudBrightness() { return v3[V3_CLOUD_BRIGHTNESS]; }
+    public float cloudShadow() { return v3[V3_CLOUD_SHADOW]; }
+    public float cloudScale() { return v3[V3_CLOUD_SCALE]; }
+    public float waterRoughness() { return v3[V3_WATER_ROUGHNESS]; }
+    public float waterSpecHdr() { return v3[V3_WATER_SPEC_HDR]; }
+    public float waterDarkness() { return v3[V3_WATER_DARKNESS]; }
+    public float waterWaveScale() { return v3[V3_WATER_WAVE_SCALE]; }
+    public float hazeStrength() { return v3[V3_HAZE_STRENGTH]; }
+    public float shadowContrast() { return v3[V3_SHADOW_CONTRAST]; }
+    public float leafSss() { return v3[V3_LEAF_SSS]; }
+    public float lensFlare() { return v3[V3_LENS_FLARE]; }
+    public float skyHorizonPow() { return v3[V3_SKY_HORIZON_POW]; }
+    public int cloudV3Style() { return Math.max(0, Math.min(6, Math.round(v3[V3_CLOUD_V3_STYLE]))); }
+    public float fogHazeWarmth() { return v3[V3_FOG_HAZE_WARMTH]; }
+    public float waterFresnelMin() { return v3[V3_WATER_FRESNEL_MIN]; }
+
     /** Exact 640-byte BST1 little-endian binary blob. */
     public byte[] toBinaryBlob() {
         ByteBuffer bb = ByteBuffer.allocate(BLOB_BYTES).order(ByteOrder.LITTLE_ENDIAN);
@@ -293,6 +361,9 @@ public final class PackEntry {
         if (storedCrc != (int) crc.getValue()) throw new IllegalArgumentException("BST1 CRC mismatch");
         PackEntry e = new PackEntry(rank, "slot-" + rank, "Slot " + rank);
         e.isVanilla = (flags & FLAG_VANILLA) != 0;
+        if (e.isVanilla) {
+            System.arraycopy(vanillaV3(), 0, e.v3, 0, V3_FLOATS);
+        }
         e.sourceBytes = srcBytes;
         for (int i = 0; i < PALETTE_FLOATS; i++) e.palette[i] = bb.getFloat(HEADER_BYTES + i * 4);
         for (int i = 0; i < OPTICS_FLOATS; i++) e.optics[i] = bb.getFloat(OPTICS_OFFSET + i * 4);
@@ -326,6 +397,7 @@ public final class PackEntry {
         e.sourceBytes = sourceBytes;
         System.arraycopy(palette, 0, e.palette, 0, PALETTE_FLOATS);
         System.arraycopy(optics, 0, e.optics, 0, OPTICS_FLOATS);
+        System.arraycopy(v3, 0, e.v3, 0, V3_FLOATS);
         return e;
     }
 
@@ -416,6 +488,43 @@ public final class PackEntry {
         o[OPT_TILT_SHIFT] = 0.0f;
         o[OPT_CHROMATIC] = 0.0f;
         return o;
+    }
+
+    /** Deterministic default v3 visual-signature scalars (order = V3_KEYS). */
+    public static float[] defaultV3() {
+        return new float[]{
+                -30.0f, // sun_path_rot
+                1.0f,   // sun_shape (square)
+                18.0f,  // sun_hdr
+                0.85f,  // sun_bloom
+                1.0f,   // cloud_thickness
+                1.15f,  // cloud_brightness
+                0.55f,  // cloud_shadow
+                1.0f,   // cloud_scale
+                0.09f,  // water_roughness
+                26.0f,  // water_spec_hdr
+                0.45f,  // water_darkness
+                1.0f,   // water_wave_scale
+                0.65f,  // haze_strength
+                1.0f,   // shadow_contrast
+                0.65f,  // leaf_sss
+                0.20f,  // lens_flare
+                2.8f,   // sky_horizon_pow
+                2.0f,   // cloud_v3_style (puffy_bsl)
+                0.55f,  // fog_haze_warmth
+                0.06f   // water_fresnel_min
+        };
+    }
+
+    /** Vanilla v3 visual-signature defaults (passthrough-aligned). */
+    public static float[] vanillaV3() {
+        float[] v = defaultV3();
+        v[V3_SUN_PATH_ROT] = 0.0f;
+        v[V3_SUN_SHAPE] = 1.0f;
+        v[V3_HAZE_STRENGTH] = 0.0f;
+        v[V3_LENS_FLARE] = 0.0f;
+        v[V3_CLOUD_V3_STYLE] = 0.0f;
+        return v;
     }
 
     private static void set(float[] p, int colorIdx, float r, float g, float b) {

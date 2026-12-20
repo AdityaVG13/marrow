@@ -2,18 +2,20 @@
 """make_handover_video.py — builds the broadcast-quality 3440x1440 (21:9) Bloodstream handover film.
 
 Pipeline
-  1. Normalise the ElevenLabs 'Charlie' voiceover: atempo=1.18 + loudnorm I=-16:TP=-1.5:LRA=11 -> AAC 192k.
-  2. Read real benchmark data (bench/combined-30.json + bench/final-diffs/*.json) and compose a JSON
-     slide spec for tools/render_slides (Objective-C / CoreGraphics 3440x1440 compositor).
+  1. Normalise the ElevenLabs voiceover: silenceremove (>0.30s below -35dB) + atempo=1.22
+     + loudnorm I=-16:TP=-1.5:LRA=11 -> AAC 192k (voice-long-norm.m4a).
+  2. Read real Bloodstream v3 HDR benchmark data (bench/combined-30.json, v3-final-rd12/32 summaries,
+     bench/v3-final-diffs/*.json, dist/*) and compose a JSON slide spec for tools/render_slides.
   3. Render every 3440x1440 PNG slide from 100% real captured 2560x1664 Minecraft screenshots.
   4. Concatenate slides with the ffmpeg concat demuxer, 30 fps H.264 yuv420p CRF 19, fades 0.4s / 0.8s,
      mux the normalised voiceover with -c:a copy, exact length = audio duration + 1.0 s.
-  5. Verify with ffprobe, extract 5 keyframes and print the final report.
+  5. Verify with ffprobe, extract 6 keyframes and print the final report.
 
 Usage
   python3 scripts/make_handover_video.py                 # full build (audio + slides + encode)
+  python3 scripts/make_handover_video.py --bs-dir bench/v3-final-rd12-pulse --rd32-dir bench/v3-final-rd32-pulse
   python3 scripts/make_handover_video.py --no-encode     # audio + slides only
-  python3 scripts/make_handover_video.py --only 14_arch  # render + encode a single-slide test? (audio+slides filtered)
+  python3 scripts/make_handover_video.py --only 14_arch  # render matching slides only (test mode)
   python3 scripts/make_handover_video.py --encode-only   # re-use already rendered slides
 """
 
@@ -23,7 +25,9 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -31,16 +35,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "bench"
+DIST = ROOT / "dist"
 HANDOVER = BENCH / "handover"
-SLIDES_DIR = HANDOVER / "slides"
+SLIDES_DIR = HANDOVER / "slides-v3"
 KEYFRAMES_DIR = HANDOVER / "keyframes"
-SPEC_PATH = HANDOVER / "slides_spec.json"
-CONCAT_PATH = HANDOVER / "concat.txt"
+SPEC_PATH = HANDOVER / "slides_spec_v3.json"
+CONCAT_PATH = HANDOVER / "concat_v3.txt"
 PLAN_PATH = HANDOVER / "video_plan.json"
 REPORT_PATH = HANDOVER / "video_report.json"
 
-VOICE_MP3 = HANDOVER / "voiceover.mp3"
-VOICE_NORM = HANDOVER / "voiceover-norm.m4a"
+VOICE_MP3 = HANDOVER / "voice-long.mp3"
+VOICE_NORM = HANDOVER / "voice-long-norm.m4a"
 OUT_MP4 = HANDOVER / "bloodstream-handover-3440x1440.mp4"
 RENDERER = ROOT / "tools" / "render_slides"
 RENDERER_SRC = ROOT / "tools" / "render_slides.m"
@@ -90,23 +95,218 @@ SHORT_NAMES = {
 }
 
 IRIS_REASON = {
-    4: "17 samplers", 5: "GL44 / NPE", 8: "load error", 15: "GLSL 430", 18: "GLSL 430",
-    23: "load error", 24: "load error", 26: "load error", 28: "load error", 30: "load error",
+    4: "17 samplers", 5: "GL4.4 / NPE", 8: "ClosedFileSys", 15: "GLSL 430", 18: "GLSL 430",
+    23: "ClosedFileSys", 24: "ClosedFileSys", 26: "ClosedFileSys", 28: "ClosedFileSys", 30: "ClosedFileSys",
     12: "SIGSEGV", 14: "SIGSEGV", 22: "SIGSEGV", 27: "SIGSEGV", 29: "SIGSEGV",
 }
+IRIS_OK_PACKS = [r for r in combined if r["iris_status"] == "OK"]
 IRIS_FAIL_PACKS = [r for r in combined if r["iris_status"] == "FAIL"]
 IRIS_CRASH_PACKS = [r for r in combined if r["iris_status"] == "CRASH"]
+IRIS_GL41_FAILS = [r for r in IRIS_FAIL_PACKS if "ClosedFileSystem" not in r.get("iris_error", "")]
+IRIS_CFS_FAILS = [r for r in IRIS_FAIL_PACKS if "ClosedFileSystem" in r.get("iris_error", "")]
 
 # ---------------------------------------------------------------- paths
+DEFAULT_V3_BS_DIR = BENCH / "v3-final-rd12-pulse"
+DEFAULT_V3_COOL_DIR = BENCH / "v3-smoke5"
+DEFAULT_V3_RD32_DIR = BENCH / "v3-final-rd32-pulse"
+DEFAULT_V3_RD12_FLASH_DIR = BENCH / "v3-final-rd12-flash"
+DEFAULT_V3_RD32_FLASH_DIR = BENCH / "v3-final-rd32-flash"
+DEFAULT_V3_SHOW_DIR = BENCH / "v3-final-showcase"
+DEFAULT_V3_DIFFS_DIR = BENCH / "v3-final-diffs"
+FALLBACK_BS_DIR = BENCH / "final-bs-rd12-pulse"
+FALLBACK_RD32_DIR = BENCH / "final-bs-rd32-pulse"
+LOADER_JARS = {
+    "neoforge": "bloodstream-neoforge-1.0.0.jar",
+    "fabric": "bloodstream-fabric-1.0.0.jar",
+    "forge": "bloodstream-forge-1.0.0.jar",
+}
+PACK_ZIP_NAME = "bloodstream-shaders-30.zip"
+
 P = {
     "iris_shots": BENCH / "iris-full30" / "shots",
-    "bs_pulse": BENCH / "final-bs-rd12-pulse" / "shots",
-    "cool": BENCH / "fwd-smoke2" / "shots",
+    "bs_base": DEFAULT_V3_BS_DIR,
+    "bs_pulse": DEFAULT_V3_BS_DIR / "shots",
+    "cool": DEFAULT_V3_COOL_DIR / "shots",
     "rd32_iris": BENCH / "iris-rd32" / "shots",
-    "rd32_bs": BENCH / "final-bs-rd32-pulse" / "shots",
-    "show": BENCH / "final-showcase" / "shots",
-    "diffs": BENCH / "final-diffs",
+    "rd32_base": DEFAULT_V3_RD32_DIR,
+    "rd32_bs": DEFAULT_V3_RD32_DIR / "shots",
+    "show": DEFAULT_V3_SHOW_DIR / "shots",
+    "diffs": DEFAULT_V3_DIFFS_DIR,
 }
+
+# Raw unrounded per-run lookups (populated dynamically in load_extra_metrics)
+RAW_RD12_PULSE: dict[int, dict] = {}
+RAW_RD12_FLASH: dict[int, dict] = {}
+RAW_RD32_PULSE: dict[int, dict] = {}
+RAW_RD32_FLASH: dict[int, dict] = {}
+RAW_IRIS_RD32: dict[int, dict] = {}
+RAW_VDIFF: dict[int, dict] = {}
+RAW_SMOKE5: dict[int, dict] = {}
+
+
+def _resolve_cli_dir(raw: str | Path) -> Path:
+    p = Path(raw).expanduser()
+    if not p.is_absolute() and not p.exists() and (ROOT / p).exists():
+        return ROOT / p
+    return p
+
+
+def _resolve_shots_dir(base: Path) -> Path:
+    shots = base / "shots"
+    return shots if shots.is_dir() else base
+
+
+def _load_summary_by_rank(summary_path: Path) -> dict[int, dict]:
+    if not summary_path.is_file():
+        return {}
+    data = json.loads(summary_path.read_text())
+    rows = data if isinstance(data, list) else data.get("results", [])
+    out: dict[int, dict] = {}
+    for r in rows:
+        lbl = r.get("label", "")
+        m = re.match(r"^(?:bs|iris)_(\d+)_", lbl)
+        if m:
+            out[int(m.group(1))] = r
+    return out
+
+
+def _load_vdiffs(diffs_dir: Path) -> dict[int, dict]:
+    out: dict[int, dict] = {}
+    if not diffs_dir.is_dir():
+        return out
+    for f in sorted(diffs_dir.glob("vdiff_*.json")):
+        m = re.match(r"^vdiff_(\d+)_", f.name)
+        if m:
+            out[int(m.group(1))] = json.loads(f.read_text())
+    return out
+
+
+def load_extra_metrics() -> None:
+    global RAW_RD12_PULSE, RAW_RD12_FLASH, RAW_RD32_PULSE, RAW_RD32_FLASH
+    global RAW_IRIS_RD32, RAW_VDIFF, RAW_SMOKE5
+    RAW_RD12_PULSE = _load_summary_by_rank(P["bs_base"] / "summary.json")
+    RAW_RD12_FLASH = _load_summary_by_rank(DEFAULT_V3_RD12_FLASH_DIR / "summary.json")
+    RAW_RD32_PULSE = _load_summary_by_rank(P["rd32_base"] / "summary.json")
+    RAW_RD32_FLASH = _load_summary_by_rank(DEFAULT_V3_RD32_FLASH_DIR / "summary.json")
+    RAW_IRIS_RD32 = _load_summary_by_rank(BENCH / "iris-rd32" / "iris-all-summary.json")
+    RAW_SMOKE5 = _load_summary_by_rank(DEFAULT_V3_COOL_DIR / "summary.json")
+    RAW_VDIFF = _load_vdiffs(P["diffs"])
+
+
+def _default_bs_dir() -> Path:
+    return DEFAULT_V3_BS_DIR if DEFAULT_V3_BS_DIR.is_dir() else FALLBACK_BS_DIR
+
+
+def _default_rd32_dir() -> Path:
+    if DEFAULT_V3_RD32_DIR.is_dir():
+        return DEFAULT_V3_RD32_DIR
+    if FALLBACK_RD32_DIR.is_dir():
+        return FALLBACK_RD32_DIR
+    return FALLBACK_BS_DIR
+
+
+def configure_paths(bs_dir: str | Path | None = None, rd32_dir: str | Path | None = None,
+                    cool_dir: str | Path | None = None) -> None:
+    bs_base = _resolve_cli_dir(bs_dir) if bs_dir is not None else _default_bs_dir()
+    rd32_base = _resolve_cli_dir(rd32_dir) if rd32_dir is not None else _default_rd32_dir()
+    cool_base = _resolve_cli_dir(cool_dir) if cool_dir is not None else DEFAULT_V3_COOL_DIR
+    P["bs_base"] = bs_base.parent if bs_base.name == "shots" else bs_base
+    P["bs_pulse"] = _resolve_shots_dir(bs_base)
+    P["rd32_base"] = rd32_base.parent if rd32_base.name == "shots" else rd32_base
+    P["rd32_bs"] = _resolve_shots_dir(rd32_base)
+    P["cool"] = _resolve_shots_dir(cool_base) if cool_base.is_dir() else P["bs_pulse"]
+    P["show"] = _resolve_shots_dir(DEFAULT_V3_SHOW_DIR) if DEFAULT_V3_SHOW_DIR.is_dir() else (BENCH / "final-showcase" / "shots")
+    P["diffs"] = DEFAULT_V3_DIFFS_DIR if DEFAULT_V3_DIFFS_DIR.is_dir() else (BENCH / "final-diffs")
+    load_extra_metrics()
+
+
+def cool_shot(filename: str) -> Path:
+    cand = P["cool"] / filename
+    return cand if cand.is_file() else (P["bs_pulse"] / filename)
+
+
+def bs_avg(rank: int) -> float:
+    return float(RAW_RD12_PULSE[rank]["avgFps"]) if rank in RAW_RD12_PULSE else float(BY_RANK[rank]["bs_pulse_avg_fps"])
+
+
+def bs_med(rank: int) -> float:
+    return float(RAW_RD12_PULSE[rank]["medianFps"]) if rank in RAW_RD12_PULSE else float(BY_RANK[rank]["bs_pulse_med_fps"])
+
+
+def bs_cool(rank: int) -> float | None:
+    if rank in RAW_SMOKE5:
+        return float(RAW_SMOKE5[rank]["avgFps"])
+    v = BY_RANK[rank].get("bs_cool_fps")
+    return float(v) if v is not None else None
+
+
+def bs_mae(rank: int) -> float | None:
+    if rank in RAW_VDIFF:
+        return float(RAW_VDIFF[rank]["mae"])
+    v = BY_RANK[rank].get("mae")
+    return float(v) if v is not None else None
+
+
+def jar_size_bytes(loader: str) -> int:
+    path = DIST / LOADER_JARS[loader]
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing built {loader} JAR: {path}")
+    return path.stat().st_size
+
+
+def jar_size_mib(loader: str) -> float:
+    return jar_size_bytes(loader) / (1024.0 * 1024.0)
+
+
+def pack_zip_bytes() -> int:
+    path = DIST / PACK_ZIP_NAME
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing built pack zip: {path}")
+    return path.stat().st_size
+
+
+def agg_stats() -> dict:
+    avgs = [bs_avg(int(r["rank"])) for r in combined]
+    meds = [bs_med(int(r["rank"])) for r in combined]
+    iris_fps = [float(r["iris_fps"]) for r in IRIS_OK_PACKS]
+    iris_load = [float(r["iris_load_ms"]) for r in IRIS_OK_PACKS]
+    swaps = [float(r["bs_swap_ms"]) for r in combined]
+    maes = [bs_mae(int(r["rank"])) for r in IRIS_OK_PACKS if bs_mae(int(r["rank"])) is not None]
+    ssims = [float(r["ssim"]) for r in IRIS_OK_PACKS if r.get("ssim") is not None]
+    reds = [float(RAW_VDIFF[int(r["rank"])]["maeReductionPct"]) if int(r["rank"]) in RAW_VDIFF else float(r["mae_reduction_pct"])
+            for r in IRIS_OK_PACKS if r.get("mae_reduction_pct") is not None]
+    reds_no_vaa = [float(RAW_VDIFF[int(r["rank"])]["maeReductionPct"]) if int(r["rank"]) in RAW_VDIFF else float(r["mae_reduction_pct"])
+                   for r in IRIS_OK_PACKS if r.get("mae_reduction_pct") is not None and int(r["rank"]) != 20]
+    cools = [bs_cool(int(r["rank"])) for r in combined if bs_cool(int(r["rank"])) is not None]
+    flagship = [RAW_VDIFF[rk] for rk in sorted(RAW_VDIFF) if rk not in (20, 21)]
+    flagship_zero = sum(1 for d in flagship if not d.get("flags"))
+    f12_avgs = [float(v["avgFps"]) for rk, v in RAW_RD12_FLASH.items() if rk > 0]
+    f12_meds = [float(v["medianFps"]) for rk, v in RAW_RD12_FLASH.items() if rk > 0]
+    return {
+        "bs_avg_mean": statistics.mean(avgs),
+        "bs_med_mean": statistics.mean(meds),
+        "bs_cool_min": min(cools) if cools else 85.0,
+        "bs_cool_max": max(cools) if cools else 110.5,
+        "iris_avg_mean": statistics.mean(iris_fps),
+        "iris_avg_med": statistics.median(iris_fps),
+        "iris_load_mean": statistics.mean(iris_load),
+        "bs_swap_med": statistics.median(swaps),
+        "mae_mean": statistics.mean(maes),
+        "ssim_mean": statistics.mean(ssims),
+        "red_mean": statistics.mean(reds),
+        "red_no_vaa": statistics.mean(reds_no_vaa),
+        "flagship_zero": flagship_zero,
+        "flagship_total": len(flagship) if flagship else 13,
+        "orig_zip_mb": sum(float(r["zip_mb"]) for r in combined),
+        "blood_kb_sum": sum(float(r["blood_kb"]) for r in combined),
+        "flash_avg_min": min(f12_avgs) if f12_avgs else 99.0,
+        "flash_avg_max": max(f12_avgs) if f12_avgs else 137.0,
+        "flash_med_min": min(f12_meds) if f12_meds else 132.0,
+        "flash_med_max": max(f12_meds) if f12_meds else 165.0,
+    }
+
+
+configure_paths()
 
 def s_(p: Path) -> str:
     return str(p.resolve())
@@ -323,13 +523,23 @@ def fmt_zip(mb):
 
 # ================================================================ CH 1 — BLUF HERO
 def build_hero():
+    st = agg_stats()
+    r1 = BY_RANK[1]
+    c1_cool = bs_cool(1) or 109.7
+    c1_avg = bs_avg(1)
+    c1_med = bs_med(1)
+    zb = pack_zip_bytes()
+    z_kib = zb / 1024.0
+    z_ratio = (st["orig_zip_mb"] * 1e6) / zb
+    swap_ratio_m = (st["iris_load_mean"] / st["bs_swap_med"]) / 1e6
+
     sl = Slide("01_hero.png", "#07060B")
     sl.add(
         img(P["iris_shots"] / "iris_01_complementary-reimagined.png", 0, 0, 1720, 1440, focus=(0.5, 0.5)),
-        img(P["cool"] / "bs_01_complementary-reimagined_pulse.png", 1720, 0, 1720, 1440, focus=(0.5, 0.5)),
+        img(cool_shot("bs_01_complementary-reimagined_pulse.png"), 1720, 0, 1720, 1440, focus=(0.5, 0.5)),
     )
     top_scrim(sl)
-    bottom_scrim(sl, 860, "#05050AF2")
+    bottom_scrim(sl, 790, "#05050AF2")
     divider(sl)
     # chapter chip (top centre)
     sl.add(pill("tc", 1720, 42, s="HANDOVER FILM  ·  CH 1 · BLUF", size=24, weight="heavy", tracking=2.4,
@@ -341,65 +551,76 @@ def build_hero():
                 lines=[
                     {"s": "LEFT · IRIS 1.8.12 (DEFAULT)", "size": 33, "weight": "heavy", "tracking": 1.2, "color": TEXT},
                     {"runs": [
-                        RN("20.6 FPS", font=FONT_MONO, size=26, weight="bold", color=AMBER),
+                        RN(f"{r1['iris_fps']:.1f} FPS", font=FONT_MONO, size=26, weight="bold", color=AMBER),
                         RN("  ·  ", font=FONT_MONO, size=24, weight="medium", color=DIM),
-                        RN("5,779 ms load", font=FONT_MONO, size=26, weight="medium", color="#FFFFFFB8"),
+                        RN(f"{r1['iris_load_ms']:,.0f} ms load", font=FONT_MONO, size=26, weight="medium", color="#FFFFFFB8"),
                     ], "size": 26, "weight": "medium"},
                 ]))
     # top-right Bloodstream pill
     sl.add(pill("tr", W - 48, 40, icon="dot", iconColor=CRIMSON, iconSize=24, iconGap=16, padX=32, padY=17, lineGap=4,
                 fill="#09090FF0", border="#FFFFFF2E", shadow=SHADOW_PILL,
                 lines=[
-                    {"s": "RIGHT · BLOODSTREAM (BLOOD 0.0.13)", "size": 33, "weight": "heavy", "tracking": 1.2, "color": TEXT},
+                    {"s": "RIGHT · BLOODSTREAM v3 (HDR FORWARD+)", "size": 33, "weight": "heavy", "tracking": 1.2, "color": TEXT},
                     {"runs": [
-                        RN("152.3 FPS cool", font=FONT_MONO, size=26, weight="bold", color=EMER),
+                        RN(f"{c1_cool:.1f} cool / {c1_avg:.1f} sust.", font=FONT_MONO, size=25, weight="bold", color=EMER),
                         RN("  ·  ", font=FONT_MONO, size=24, weight="medium", color=DIM),
-                        RN("0.006 ms swap", font=FONT_MONO, size=26, weight="medium", color="#FFFFFFB8"),
-                    ], "size": 26, "weight": "medium"},
+                        RN(f"{c1_med:.1f} med", font=FONT_MONO, size=25, weight="medium", color="#FFFFFFD0"),
+                        RN("  ·  ", font=FONT_MONO, size=24, weight="medium", color=DIM),
+                        RN(f"{r1['bs_swap_ms']:.3f} ms swap", font=FONT_MONO, size=25, weight="medium", color="#FFFFFFB8"),
+                    ], "size": 25, "weight": "medium"},
                 ]))
-    # BLUF card
-    cx, cy, cw, ch = 170, 990, 3100, 410
+    # BLUF card (lifted 110 px above bottom edge to clear playback controls)
+    cx, cy, cw, ch = 170, 920, 3100, 410
     sl.add(rect(cx, cy, cw, ch, radius=44, fill="#07070DF5", stroke="#FFFFFF26", sw=1.5,
                 shadow={"blur": 70, "dx": 0, "dy": 26, "color": "#000000C8"}))
     sl.add(rect(cx + 2, cy + 2, cw - 4, 90, radius=[42, 42, 0, 0], gradient=grad([(0, "#FFFFFF12"), (1, "#FFFFFF00")], "v")))
     sl.add(txt(cx + 56, cy + 34, 900, 100, s="BLOODSTREAM", size=92, weight="black", tracking=-2.5, valign="center",
                gradient=grad([(0, "#FFFFFF"), (1, "#FFD3DD")], "v")))
-    sl.add(pill("tl", cx + 834, cy + 58, s="STANDALONE · ZERO IRIS", size=29, weight="heavy", tracking=1.6,
+    sl.add(pill("tl", cx + 834, cy + 58, s="v3 HDR FORWARD+ · ZERO IRIS", size=28, weight="heavy", tracking=1.6,
                 color=TEXT, padX=30, padY=15, bgGradient=grad([(0, "#D81B47"), (1, "#FF375F")], "h"),
                 border="#FFFFFF33", shadow={"blur": 26, "dx": 0, "dy": 8, "color": "#E11D4880"}))
     sl.add(txt(cx + 56, cy + 144, 2950, 40,
-               s="Minecraft 1.21.1 Shader Mod Loader & Compiler in Blood 0.0.13  ·  Apple M4 MacBook Air (2560×1664 Retina)",
-               size=29, weight="medium", color="#FFFFFFB8", valign="center"))
+               s=f"Minecraft 1.21.1 Shader Mod Loader & Compiler in Blood 0.0.13  ·  Apple M4 MacBook Air (2560×1664 Retina)  ·  Mean MAE {st['mae_mean']:.2f} · SSIM {st['ssim_mean']:.4f}",
+               size=28, weight="medium", color="#FFFFFFB8", valign="center"))
     items = [
         {"w": 732, "h": 158, "radius": 26, "fill": "#FFFFFF0F", "border": "#FFFFFF17", "strokeWidth": 1.5,
-         "padX": 32, "align": "left", "lineGap": 4,
+         "padX": 30, "align": "left", "lineGap": 4,
          "lines": [{"runs": [RN("30 / 30", size=58, weight="heavy", color=TEXT)]},
-                   {"runs": [RN("vs Iris ", size=25, weight="medium", color=MUTED), RN("15/30", size=25, weight="bold", color=AMBER)]}]},
+                   {"runs": [RN("vs Iris ", size=23, weight="medium", color=MUTED),
+                             RN("15/30", size=23, weight="bold", color=AMBER),
+                             RN(f" ({len(IRIS_GL41_FAILS)} GL4.1 · {len(IRIS_CFS_FAILS)} CFS · {len(IRIS_CRASH_PACKS)} crash)", size=22, weight="medium", color=MUTED)]}]},
         {"w": 732, "h": 158, "radius": 26, "fill": "#FFFFFF0F", "border": "#FFFFFF17", "strokeWidth": 1.5,
-         "padX": 32, "align": "left", "lineGap": 4,
-         "lines": [{"runs": [RN("152 ", size=58, weight="heavy", color=TEXT), RN("FPS", size=40, weight="heavy", color=EMER)]},
-                   {"runs": [RN("cool · 105.5 mean vs 33.3", size=25, weight="medium", color=MUTED)]}]},
+         "padX": 30, "align": "left", "lineGap": 4,
+         "lines": [{"runs": [RN(f"{c1_cool:.1f} ", size=58, weight="heavy", color=TEXT), RN("FPS", size=38, weight="heavy", color=EMER)]},
+                   {"runs": [RN(f"cool · {st['bs_avg_mean']:.1f} avg / ~{st['bs_med_mean']:.0f} med sust. (Iris {st['iris_avg_mean']:.1f})", size=22, weight="medium", color=MUTED)]}]},
         {"w": 732, "h": 158, "radius": 26, "fill": "#FFFFFF0F", "border": "#FFFFFF17", "strokeWidth": 1.5,
-         "padX": 32, "align": "left", "lineGap": 4,
-         "lines": [{"runs": [RN("0.002 ", size=58, weight="heavy", color=TEXT), RN("ms", size=32, weight="heavy", color=EMER)]},
-                   {"runs": [RN("swap vs 2,962 ms · ", size=25, weight="medium", color=MUTED), RN("1.48M×", size=25, weight="bold", color=EMER)]}]},
+         "padX": 30, "align": "left", "lineGap": 4,
+         "lines": [{"runs": [RN(f"{st['bs_swap_med']:.3f} ", size=58, weight="heavy", color=TEXT), RN("ms", size=32, weight="heavy", color=EMER)]},
+                   {"runs": [RN(f"swap vs {st['iris_load_mean']:,.0f} ms · ", size=23, weight="medium", color=MUTED), RN(f"{swap_ratio_m:.2f}M×", size=23, weight="bold", color=EMER)]}]},
         {"w": 732, "h": 158, "radius": 26, "fill": "#FFFFFF0F", "border": "#FFFFFF17", "strokeWidth": 1.5,
-         "padX": 32, "align": "left", "lineGap": 4,
-         "lines": [{"runs": [RN("108 ", size=58, weight="heavy", color=TEXT), RN("KB", size=40, weight="heavy", color=SKY)]},
-                   {"runs": [RN("30 packs vs 112.8 MB", size=25, weight="medium", color=MUTED)]}]},
+         "padX": 30, "align": "left", "lineGap": 4,
+         "lines": [{"runs": [RN(f"{z_kib:.1f} ", size=58, weight="heavy", color=TEXT), RN("KiB", size=38, weight="heavy", color=SKY)]},
+                   {"runs": [RN(f"30-pack zip vs {st['orig_zip_mb']:.1f} MB · ", size=23, weight="medium", color=MUTED), RN(f"{z_ratio:,.0f}×", size=23, weight="bold", color=SKY)]}]},
     ]
     sl.add(flow(cx + 56, cy + 200, 2990, 158, items, gap=22, align="left"))
     return sl
 
 
 def build_hero_vanilla():
+    r1 = BY_RANK[1]
+    c1_cool = bs_cool(1) or 109.7
+    c1_avg = bs_avg(1)
+    c1_med = bs_med(1)
+    c1_flash_avg = float(RAW_RD12_FLASH[1]["avgFps"]) if 1 in RAW_RD12_FLASH else 116.1
+    c1_flash_med = float(RAW_RD12_FLASH[1]["medianFps"]) if 1 in RAW_RD12_FLASH else 147.2
+    sp_cool = c1_cool / float(r1["iris_fps"])
     sl = Slide("02_hero_vanilla.png", "#07060B")
     sl.add(
         img(P["iris_shots"] / "vanilla.png", 0, 0, 1720, 1440, focus=(0.5, 0.5)),
-        img(P["cool"] / "bs_01_complementary-reimagined_pulse.png", 1720, 0, 1720, 1440, focus=(0.5, 0.5)),
+        img(cool_shot("bs_01_complementary-reimagined_pulse.png"), 1720, 0, 1720, 1440, focus=(0.5, 0.5)),
     )
     top_scrim(sl)
-    bottom_scrim(sl, 860, "#05050AF2")
+    bottom_scrim(sl, 795, "#05050AF2")
     divider(sl)
     sl.add(pill("tc", 1720, 42, s="HANDOVER FILM  ·  CH 1 · BLUF", size=24, weight="heavy", tracking=2.4,
                 color="#FFFFFFCC", icon="dot", iconColor=CRIMSON, iconSize=18, iconGap=12, padX=26, padY=14,
@@ -417,34 +638,36 @@ def build_hero_vanilla():
     sl.add(pill("tr", W - 48, 40, icon="dot", iconColor=CRIMSON, iconSize=24, iconGap=16, padX=32, padY=17, lineGap=4,
                 fill="#09090FF0", border="#FFFFFF2E", shadow=SHADOW_PILL,
                 lines=[
-                    {"s": "RIGHT · BLOODSTREAM PULSE", "size": 33, "weight": "heavy", "tracking": 1.2, "color": TEXT},
+                    {"s": "RIGHT · BLOODSTREAM v3 PULSE", "size": 33, "weight": "heavy", "tracking": 1.2, "color": TEXT},
                     {"runs": [
                         RN("REAL SHADOWS", font=FONT_MONO, size=25, weight="medium", color="#FFFFFFB8"),
                         RN("  ·  ", font=FONT_MONO, size=24, weight="medium", color=DIM),
-                        RN("152.3 FPS", font=FONT_MONO, size=26, weight="bold", color=EMER),
-                    ], "size": 26, "weight": "medium"},
+                        RN(f"{c1_cool:.1f} cool / {c1_avg:.1f} sust.", font=FONT_MONO, size=25, weight="bold", color=EMER),
+                    ], "size": 25, "weight": "medium"},
                 ]))
-    # Bottom banner
-    cx, cy, cw, ch = 520, 1030, 2400, 300
+    # Bottom banner (lifted 165 px above playback controls)
+    cx, cy, cw, ch = 460, 975, 2520, 300
     sl.add(rect(cx, cy, cw, ch, radius=44, fill="#07070DF5", stroke="#FFFFFF26", sw=1.5,
                 shadow={"blur": 70, "dx": 0, "dy": 26, "color": "#000000C8"}))
     sl.add(rect(cx + 2, cy + 2, cw - 4, 80, radius=[42, 42, 0, 0], gradient=grad([(0, "#FFFFFF12"), (1, "#FFFFFF00")], "v")))
-    sl.add(txt(cx + 60, cy + 42, cw - 120, 92, align="center", valign="center", weight="black", size=68, tracking=-1.2,
-               runs=[RN("FASTER THAN VANILLA", color="#FFFFFF"), RN("  —  WITH SHADERS ON", color=ROSE)],
+    sl.add(txt(cx + 60, cy + 40, cw - 120, 92, align="center", valign="center", weight="black", size=66, tracking=-1.2,
+               runs=[RN("FULL HDR SHADERS", color="#FFFFFF"), RN(f"  —  AT {sp_cool:.1f}× IRIS SPEED", color=ROSE)],
                ))
-    sl.add(txt(cx + 60, cy + 142, cw - 120, 44, align="center", valign="center", size=31, weight="medium",
-               runs=[RN("152.3 FPS", font=FONT_MONO, weight="bold", color=EMER),
-                     RN(" cool run  vs  ", color=MUTED),
+    sl.add(txt(cx + 60, cy + 140, cw - 120, 44, align="center", valign="center", size=28, weight="medium",
+               runs=[RN(f"{c1_cool:.1f} cool / {c1_avg:.1f} sust. ({c1_med:.1f} med)", font=FONT_MONO, weight="bold", color=EMER),
+                     RN(" Pulse  ·  ", color=MUTED),
+                     RN(f"{c1_flash_avg:.1f} / {c1_flash_med:.1f} med", font=FONT_MONO, weight="bold", color=SKY),
+                     RN(" Flash  vs  ", color=MUTED),
                      RN("137.5 FPS", font=FONT_MONO, weight="bold", color="#E2E8F0"),
-                     RN(" Vanilla + Sodium (shaders off)   ·   +10.8% faster", color=MUTED)]))
-    sl.add(flow(cx + 60, cy + 208, cw - 120, 58, [
+                     RN(" Vanilla", color=MUTED)]))
+    sl.add(flow(cx + 60, cy + 206, cw - 120, 58, [
         pill("cl", 0, 0, s="REAL SHADOWS", size=23, weight="heavy", tracking=2.0, color="#FFFFFFE6", padX=24, padY=12,
              fill="#FF375F26", border="#FF375F66", shadow=None, icon="dot", iconColor=CRIMSON, iconSize=18, iconGap=12),
-        pill("cl", 0, 0, s="WAVING FOLIAGE", size=23, weight="heavy", tracking=2.0, color="#FFFFFFE6", padX=24, padY=12,
+        pill("cl", 0, 0, s="MAE 15.0 (+67.2% vs VANILLA)", size=23, weight="heavy", tracking=2.0, color="#FFFFFFE6", padX=24, padY=12,
              fill="#34D3991F", border="#34D39959", shadow=None, icon="dot", iconColor=EMER, iconSize=18, iconGap=12),
-        pill("cl", 0, 0, s="CLEAR WATER & UNDERWATER KELP", size=23, weight="heavy", tracking=2.0, color="#FFFFFFE6",
+        pill("cl", 0, 0, s="SSIM 0.8331 · 0 FLAGS", size=23, weight="heavy", tracking=2.0, color="#FFFFFFE6",
              padX=24, padY=12, fill="#38BDF81F", border="#38BDF859", shadow=None, icon="dot", iconColor=SKY, iconSize=18, iconGap=12),
-        pill("cl", 0, 0, s="SAME 2560×1664 RETINA · 12 CHUNKS", size=23, weight="heavy", tracking=2.0, color="#FFFFFFCC",
+        pill("cl", 0, 0, s="2560×1664 RETINA · 12 CHUNKS", size=23, weight="heavy", tracking=2.0, color="#FFFFFFCC",
              padX=24, padY=12, fill="#FFFFFF0F", border="#FFFFFF26", shadow=None),
     ], gap=14, align="center"))
     return sl
@@ -452,7 +675,8 @@ def build_hero_vanilla():
 
 # ================================================================ CH 2 / CH 5(19) — A/B SPLIT
 def split_ab(name, badge_lines, left_img, right_img, left_caption, left_runs, right_caption, right_runs,
-             speedup=None, speedup_w=238, top_left_pill=None, extra_badge=None, right_focus=(0.5, 0.5),
+             speedup=None, speedup_label="FASTER", speedup_w=238, speedup_colors=("#047857", "#34D399"),
+             top_left_pill=None, extra_badge=None, right_focus=(0.5, 0.5),
              left_focus=(0.5, 0.5), bg="#07060B"):
     sl = Slide(name, bg)
     sl.add(
@@ -460,17 +684,18 @@ def split_ab(name, badge_lines, left_img, right_img, left_caption, left_runs, ri
         img(right_img, 1720, 0, 1720, 1440, focus=right_focus),
     )
     top_scrim(sl, 224)
-    bottom_scrim(sl, 990, "#030308F5")
+    bottom_scrim(sl, 885, "#030308F5")
     divider(sl)
     title_badge(sl, badge_lines)
     if top_left_pill:
         sl.add(top_left_pill)
-    sl.add(caption_metrics_pill("bl", 44, H - 40, left_caption, left_runs, icon="dot", iconColor=IRIS_BLUE))
+    bottom_y = H - 145  # lifted +105 px so player controls never cover metrics
+    sl.add(caption_metrics_pill("bl", 44, bottom_y, left_caption, left_runs, icon="dot", iconColor=IRIS_BLUE))
     items = []
     if speedup:
-        items.append(speedup_block(speedup, w=speedup_w))
-    items.append(caption_metrics_pill("cl", 0, 0, right_caption, right_runs))
-    sl.add(flow(1660, H - 40 - 116, 1736, 116, items, gap=14, align="right"))
+        items.append(speedup_block(speedup, label=speedup_label, w=speedup_w, c1=speedup_colors[0], c2=speedup_colors[1]))
+    items.append(caption_metrics_pill("cl", 0, 0, right_caption, right_runs, padX=28))
+    sl.add(flow(1600, bottom_y - 116, 1796, 116, items, gap=14, align="right"))
     return sl
 
 
@@ -482,122 +707,143 @@ def lbl_badge(runs_top, runs_below=None, icon=None, iconColor=CRIMSON):
 
 
 def build_ch2():
+    def r_(rank):
+        return BY_RANK[rank], bs_avg(rank), bs_med(rank), bs_cool(rank), bs_mae(rank) or 0.0
+
+    def mk_extra(parts):
+        runs = []
+        for k, v in parts:
+            runs.append(RN(f" · {k} ", font=FONT_MONO, size=21, weight="medium", color="#FFFFFFB0"))
+            runs.append(RN(v, font=FONT_MONO, size=22, weight="bold", color=TEXT))
+        return runs
+
     out = []
-    ab = [
-        # name, rank, short title, iris shot, bs shot, iris fps, iris load, bs runs, speedup
-        ("03_ab_01_comp.png", 1, P["iris_shots"] / "iris_01_complementary-reimagined.png",
-         P["cool"] / "bs_01_complementary-reimagined_pulse.png",
-         "20.6 FPS", "5,779 ms load",
-         [RN("152.3 FPS cool", font=FONT_MONO, size=28, weight="bold", color=EMER),
-          RN(" (79.1 sust.)", font=FONT_MONO, size=24, weight="medium", color="#FFFFFF8F"),
-          RN("  ·  0.006 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.8154", font=FONT_MONO, size=25, weight="bold", color=TEXT),
-          RN("  ·  MAE ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("15.8", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "7.4×"),
-        ("04_ab_02_unbound.png", 2, P["iris_shots"] / "iris_02_complementary-unbound.png",
-         P["bs_pulse"] / "bs_02_complementary-unbound_pulse.png",
-         "19.7 FPS", "4,240 ms load",
-         [RN("72.0 avg / 87.6 med", font=FONT_MONO, size=27, weight="bold", color=EMER),
-          RN("  ·  0.001 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.8286", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "3.7×"),
-        ("05_ab_03_bsl.png", 3, P["iris_shots"] / "iris_03_bsl-shaders.png",
-         P["cool"] / "bs_03_bsl-shaders_pulse.png",
-         "22.3 FPS", "1,123 ms load",
-         [RN("124.7 FPS cool", font=FONT_MONO, size=28, weight="bold", color=EMER),
-          RN(" (74.1 sust.)", font=FONT_MONO, size=24, weight="medium", color="#FFFFFF8F"),
-          RN("  ·  0.001 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.7908", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "5.6×"),
-        ("06_ab_19_spook.png", 19, P["iris_shots"] / "iris_19_spooklementary.png",
-         P["bs_pulse"] / "bs_19_spooklementary_pulse.png",
-         "16.8 FPS", "5,283 ms load",
-         [RN("112.8 avg / 135.2 med", font=FONT_MONO, size=27, weight="bold", color=EMER),
-          RN("  ·  0.002 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.7308", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "6.7×"),
-        ("07_ab_25_bslclassic.png", 25, P["iris_shots"] / "iris_25_bsl-shaders-classic.png",
-         P["bs_pulse"] / "bs_25_bsl-shaders-classic_pulse.png",
-         "18.1 FPS", "2,932 ms load",
-         [RN("105.0 avg / 130.7 med", font=FONT_MONO, size=27, weight="bold", color=EMER),
-          RN("  ·  0.002 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.7948", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "5.8×"),
-        ("08_ab_06_bliss.png", 6, P["iris_shots"] / "iris_06_bliss-shader.png",
-         P["bs_pulse"] / "bs_06_bliss-shader_pulse.png",
-         "17.5 FPS", "3,388 ms load",
-         [RN("93.8 avg / 109.2 med", font=FONT_MONO, size=27, weight="bold", color=EMER),
-          RN("  ·  0.001 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.6617", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "5.4×"),
-        ("09_ab_10_sdv.png", 10, P["iris_shots"] / "iris_10_super-duper-vanilla.png",
-         P["bs_pulse"] / "bs_10_super-duper-vanilla_pulse.png",
-         "41.0 FPS", "1,767 ms load",
-         [RN("104.4 avg / 119.2 med", font=FONT_MONO, size=27, weight="bold", color=EMER),
-          RN("  ·  0.002 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.7533", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "2.5×"),
-        ("10_ab_16_hysteria.png", 16, P["iris_shots"] / "iris_16_hysteria-shaders.png",
-         P["bs_pulse"] / "bs_16_hysteria-shaders_pulse.png",
-         "21.2 FPS", "4,362 ms load",
-         [RN("95.8 avg / 122.5 med", font=FONT_MONO, size=27, weight="bold", color=EMER),
-          RN("  ·  0.002 ms swap  ·  SSIM ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
-          RN("0.7642", font=FONT_MONO, size=25, weight="bold", color=TEXT)],
-         "4.5×"),
+    # (filename, rank, use_cool, extra_kv, sp_override)
+    specs = [
+        ("03_ab_01_comp.png", 1, True),
+        ("04_ab_02_unbound.png", 2, False),
+        ("05_ab_03_bsl.png", 3, True),
+        ("06_ab_19_spook.png", 19, False),
+        ("07_ab_25_bslclassic.png", 25, False),
+        ("08_ab_06_bliss.png", 6, False),
+        ("08b_ab_09_mellow.png", 9, False),
+        ("09_ab_10_sdv.png", 10, False),
+        ("10_ab_16_hysteria.png", 16, False),
     ]
-    for name, rank, li, ri, ifps, iload, bs_runs, sp in ab:
+    for name, rank, use_cool in specs:
+        rec, avg, med, cool, mae = r_(rank)
+        slug = rec["slug"]
+        ifps = float(rec["iris_fps"])
+        iload = float(rec["iris_load_ms"])
+        ssim = float(rec["ssim"])
+        red = float(rec["mae_reduction_pct"])
+        li = P["iris_shots"] / f"iris_{rank:02d}_{slug}.png"
+        ri = cool_shot(f"bs_{rank:02d}_{slug}_pulse.png") if use_cool else (P["bs_pulse"] / f"bs_{rank:02d}_{slug}_pulse.png")
+        sp_sust = avg / ifps
+        sp_cols = ("#047857", "#34D399")
+        sp_w = 248
+
+        if rank == 1 and cool is not None:
+            sp_txt = f"{cool / ifps:.1f}×"
+            sp_lbl = f"COOL · {sp_sust:.1f}× SUST"
+            sp_w = 290
+            bs_runs = [
+                RN(f"{cool:.1f} cool / {avg:.1f} sust.", font=FONT_MONO, size=23, weight="bold", color=EMER),
+                RN(f" · {med:.1f} med", font=FONT_MONO, size=21, weight="medium", color="#FFFFFFD0"),
+                *mk_extra([("MAE", f"{mae:.1f}"), ("SSIM", f"{ssim:.4f}"), ("vs van.", f"+{red:.1f}%")]),
+            ]
+        elif rank == 3 and cool is not None:
+            sp_txt = f"{cool / ifps:.1f}×"
+            sp_lbl = f"COOL · {sp_sust:.1f}× SUST"
+            sp_w = 290
+            bs_runs = [
+                RN(f"{cool:.1f} cool / {avg:.1f} sust.", font=FONT_MONO, size=22, weight="bold", color=EMER),
+                *mk_extra([("MAE", f"{mae:.1f}"), ("SSIM", f"{ssim:.4f}"), ("vs van.", f"+{red:.1f}%")]),
+                RN(" · 0 flags", font=FONT_MONO, size=21, weight="bold", color=EMER),
+            ]
+        elif rank == 25:
+            sp_txt, sp_lbl = f"{sp_sust:.1f}×", "FASTER"
+            bs_runs = [
+                RN(f"{avg:.1f} avg / {med:.1f} med", font=FONT_MONO, size=23, weight="bold", color=EMER),
+                *mk_extra([("SSIM", f"{ssim:.4f}"), ("MAE", f"{mae:.1f}"), ("sunDist", f"{rec['sun_dist']:.3f}")]),
+            ]
+        elif rank == 9:
+            sp_txt, sp_lbl = f"{sp_sust:.1f}×", "VS IRIS"
+            sp_cols = ("#B45309", "#F59E0B")
+            bs_runs = [
+                RN(f"{avg:.1f} avg / {med:.1f} med", font=FONT_MONO, size=23, weight="bold", color=AMBER),
+                *mk_extra([("SSIM", f"{ssim:.4f}"), ("MAE", f"{mae:.1f}"), ("vs van.", f"+{red:.1f}%")]),
+            ]
+        elif rank == 10:
+            sp_txt, sp_lbl = f"{sp_sust:.1f}×", "FASTER"
+            bs_runs = [
+                RN(f"{avg:.1f} avg / {med:.1f} med", font=FONT_MONO, size=23, weight="bold", color=EMER),
+                *mk_extra([("MAE", f"{mae:.1f}"), ("SSIM", f"{ssim:.4f}"), ("vs van.", f"+{red:.1f}%")]),
+            ]
+        else:
+            sp_txt, sp_lbl = f"{sp_sust:.1f}×", "FASTER"
+            bs_runs = [
+                RN(f"{avg:.1f} avg / {med:.1f} med", font=FONT_MONO, size=23, weight="bold", color=EMER),
+                *mk_extra([("SSIM", f"{ssim:.4f}"), ("MAE", f"{mae:.1f}"), ("vs van.", f"+{red:.1f}%")]),
+            ]
+
         short = SHORT_NAMES[rank]
         badge = lbl_badge([
             RN(f"#{rank:02d}", font=FONT_MONO, weight="bold", color=HOT, size=34),
             RN(f"  {short}", weight="heavy", color=TEXT, size=36),
             RN("   ·   12 Chunks   ·   2560×1664 Retina", weight="semibold", color="#FFFFFF9E", size=29),
         ])
-        left_runs = [RN(ifps, font=FONT_MONO, size=31, weight="bold", color=AMBER),
+        left_runs = [RN(f"{ifps:.1f} FPS", font=FONT_MONO, size=31, weight="bold", color=AMBER if rank != 9 else EMER),
                      RN("  ·  ", font=FONT_MONO, size=25, weight="medium", color=DIM),
-                     RN(iload, font=FONT_MONO, size=26, weight="medium", color="#FFFFFFC4")]
+                     RN(f"{iload:,.0f} ms load", font=FONT_MONO, size=26, weight="medium", color="#FFFFFFC4")]
         sl = split_ab(name, badge, li, ri,
                       f"LEFT · IRIS 1.8.12 · #{rank:02d} ORIGINAL PACK", left_runs,
-                      "RIGHT · BLOODSTREAM · FORWARD+ PULSE", bs_runs, speedup=sp)
+                      "RIGHT · BLOODSTREAM v3 · HDR FORWARD+ PULSE", bs_runs,
+                      speedup=sp_txt, speedup_label=sp_lbl, speedup_w=sp_w, speedup_colors=sp_cols)
         out.append(sl)
     return out
 
 
 # ================================================================ CH 3 — 32-CHUNK RENDER DISTANCE
 def build_ch3():
+    van_p = float(RAW_RD32_PULSE[0]["avgFps"]) if 0 in RAW_RD32_PULSE else 113.0
+    van_f = float(RAW_RD32_FLASH[0]["avgFps"]) if 0 in RAW_RD32_FLASH else 143.6
     out = []
-    rd = [
-        ("11_rd32_comp.png", 1, P["rd32_iris"] / "iris_01_complementary-reimagined.png",
-         P["rd32_bs"] / "bs_01_complementary-reimagined_pulse.png",
-         "22.2 FPS", "7,895 ms load",
-         [RN("87.9 FPS", font=FONT_MONO, size=29, weight="bold", color=EMER),
-          RN("  ·  ", font=FONT_MONO, size=25, weight="medium", color=DIM),
-          RN("−0.1 FPS vs Vanilla 88.0!", size=27, weight="bold", color=SKY),
-          RN("  ·  real shadows", size=25, weight="medium", color=MUTED)],
-         "4.0×", 226),
-        ("12_rd32_makeup.png", 7, P["rd32_iris"] / "iris_07_makeup-ultra-fast-shaders.png",
-         P["rd32_bs"] / "bs_07_makeup-ultra-fast-shaders_pulse.png",
-         "30.0 FPS", "1,920 ms load",
-         [RN("87.6 FPS", font=FONT_MONO, size=29, weight="bold", color=EMER),
-          RN("  ·  ", font=FONT_MONO, size=25, weight="medium", color=DIM),
-          RN("−0.4 FPS vs Vanilla!", size=27, weight="bold", color=SKY),
-          RN("  ·  real shadows", size=25, weight="medium", color=MUTED)],
-         "2.9×", 226),
-        ("13_rd32_bsl.png", 3, P["rd32_iris"] / "iris_03_bsl-shaders.png",
-         P["rd32_bs"] / "bs_03_bsl-shaders_pulse.png",
-         "22.7 FPS", "3,075 ms load",
-         [RN("77.2 FPS", font=FONT_MONO, size=29, weight="bold", color=EMER),
-          RN("  ·  ", font=FONT_MONO, size=25, weight="medium", color=DIM),
-          RN("3.4× faster than Iris", size=27, weight="bold", color=EMER),
-          RN("  ·  at 32 chunks", size=25, weight="medium", color=MUTED)],
-         "3.4×", 226),
+    entries = [
+        ("11_rd32_comp.png", 1, "complementary-reimagined", 22.2, 7895, 62.4, 100.8),
+        ("12_rd32_makeup.png", 7, "makeup-ultra-fast-shaders", 30.0, 1920, 49.0, None),
+        ("13_rd32_bsl.png", 3, "bsl-shaders", 22.7, 3075, 51.2, 81.5),
     ]
-    for name, rank, li, ri, ifps, iload, bs_runs, sp, spw in rd:
+    for name, rank, slug, ifps_d, iload_d, p_d, f_d in entries:
+        ifps = float(RAW_IRIS_RD32[rank]["avgFps"]) if rank in RAW_IRIS_RD32 else ifps_d
+        iload = float(RAW_IRIS_RD32[rank]["irisLoadMs"]) if rank in RAW_IRIS_RD32 else iload_d
+        pfps = float(RAW_RD32_PULSE[rank]["avgFps"]) if rank in RAW_RD32_PULSE else p_d
+        phit = float(RAW_RD32_PULSE[rank]["shadowCacheHitPct"]) if rank in RAW_RD32_PULSE else 99.1
+        ffps = float(RAW_RD32_FLASH[rank]["avgFps"]) if rank in RAW_RD32_FLASH else f_d
+        sp_p = pfps / ifps
+        if ffps is not None:
+            sp_f = ffps / ifps
+            bs_runs = [
+                RN(f"{pfps:.1f} pulse", font=FONT_MONO, size=27, weight="bold", color=EMER),
+                RN(" / ", font=FONT_MONO, size=24, weight="medium", color=DIM),
+                RN(f"{ffps:.1f} flash", font=FONT_MONO, size=27, weight="bold", color=SKY),
+                RN(f"  ·  {sp_p:.1f}× / {sp_f:.1f}× vs Iris  ·  {phit:.1f}% shadow hit", font=FONT_MONO, size=22, weight="medium", color="#FFFFFFC4"),
+            ]
+            sp_txt, sp_lbl, sp_w = f"{sp_p:.1f}×", f"PULSE · {sp_f:.1f}× FLASH", 312
+            rcap = "RIGHT · BLOODSTREAM v3 · 32 CHUNKS (PULSE / FLASH)"
+        else:
+            bs_runs = [
+                RN(f"{pfps:.1f} pulse", font=FONT_MONO, size=27, weight="bold", color=EMER),
+                RN(f"  ·  {sp_p:.1f}× vs Iris  ·  {phit:.1f}% shadow hit  ·  real shadows", font=FONT_MONO, size=22, weight="medium", color="#FFFFFFC4"),
+            ]
+            sp_txt, sp_lbl, sp_w = f"{sp_p:.1f}×", "PULSE", 226
+            rcap = "RIGHT · BLOODSTREAM v3 · 32 CHUNKS (PULSE)"
+
         short = SHORT_NAMES[rank]
         badge = [
             {"runs": [RN("32-CHUNK RENDER DISTANCE", weight="heavy", color=TEXT, size=36, tracking=0.6),
                       RN("   ·   ", weight="heavy", color=DIM, size=34),
-                      RN("ZERO-COST SHADERS", weight="heavy", color=EMER, size=36, tracking=0.6)],
+                      RN("PULSE & FLASH", weight="heavy", color=EMER, size=36, tracking=0.6)],
              "size": 36, "weight": "heavy"},
             {"runs": [RN(f"#{rank:02d} {short}", weight="bold", color=TEXT, size=28),
                       RN("   ·   32 Chunks   ·   2560×1664 Retina", weight="semibold", color=MUTED, size=26)],
@@ -607,15 +853,16 @@ def build_ch3():
                        fill="#09090FEB", border="#FFFFFF2A", shadow=SHADOW_PILL, runs=[
                            RN("VANILLA + SODIUM · SHADERS OFF", size=23, weight="heavy", tracking=1.8, color="#FFFFFFD0"),
                            RN("   ·   ", size=22, weight="bold", color=DIM),
-                           RN("88.0 FPS", font=FONT_MONO, size=25, weight="bold", color="#E2E8F0"),
+                           RN(f"{van_p:.1f}–{van_f:.1f} FPS", font=FONT_MONO, size=25, weight="bold", color="#E2E8F0"),
                            RN(" at 32 chunks", size=23, weight="semibold", color=MUTED),
                        ])
-        left_runs = [RN(ifps, font=FONT_MONO, size=31, weight="bold", color=AMBER),
+        left_runs = [RN(f"{ifps:.1f} FPS", font=FONT_MONO, size=31, weight="bold", color=AMBER),
                      RN("  ·  ", font=FONT_MONO, size=25, weight="medium", color=DIM),
-                     RN(iload, font=FONT_MONO, size=26, weight="medium", color="#FFFFFFC4")]
-        sl = split_ab(name, badge, li, ri,
+                     RN(f"{iload:,.0f} ms load", font=FONT_MONO, size=26, weight="medium", color="#FFFFFFC4")]
+        sl = split_ab(name, badge, P["rd32_iris"] / f"iris_{rank:02d}_{slug}.png",
+                      P["rd32_bs"] / f"bs_{rank:02d}_{slug}_pulse.png",
                       f"LEFT · IRIS 1.8.12 · #{rank:02d} · 32 CHUNKS", left_runs,
-                      "RIGHT · BLOODSTREAM PULSE · 32 CHUNKS", bs_runs, speedup=sp, speedup_w=spw,
+                      rcap, bs_runs, speedup=sp_txt, speedup_label=sp_lbl, speedup_w=sp_w,
                       top_left_pill=tl_pill)
         out.append(sl)
     return out
@@ -637,7 +884,7 @@ def build_arch():
              fill="#34D3991A", border="#34D39955", shadow=None, icon="dot", iconColor=EMER, iconSize=18, iconGap=12),
         pill("cl", 0, 0, s="Apple M4 · 2560×1664 Retina", size=25, weight="bold", color="#FFFFFFD0", padX=26, padY=15,
              fill="#FFFFFF0F", border="#FFFFFF1F", shadow=None),
-        pill("cl", 0, 0, s="Bloodstream Forward+ · Blood 0.0.13", size=25, weight="bold", color="#FFFFFFD0", padX=26,
+        pill("cl", 0, 0, s="Bloodstream v3 HDR Forward+ · Blood 0.0.13", size=24, weight="bold", color="#FFFFFFD0", padX=24,
              padY=15, fill="#FF375F1F", border="#FF375F55", shadow=None),
     ], gap=12, align="right"))
 
@@ -648,85 +895,102 @@ def build_arch():
     sl.add(txt(ax + 40, ay + 28, 1100, 46, s="Per-Frame GPU Pass Cost", size=37, weight="heavy", tracking=-0.4, valign="center"))
     sl.add(txt(ax + aw - 600, ay + 30, 560, 42, s="profileSync · lower = better", font=FONT_MONO, size=23, weight="medium",
                color=DIM, align="right", valign="center"))
-    sl.add(txt(ax + 40, ay + 78, 1300, 34, s="Iris 1.8.12 deferred pipeline vs. Bloodstream single-pass Forward+ (2560×1664)",
+    sl.add(txt(ax + 40, ay + 78, aw - 80, 34,
+               s="Bloodstream v2 Deferred vs. v3 HDR Forward+ (real profileSync pass timings)",
                size=24, weight="medium", color=MUTED, valign="center"))
 
-    colL, colW = ax + 40, 344
-    trkX, trkW = ax + 396, 1036
-    valX, valW = trkX + trkW + 18, aw - (trkW + 18) - 40 - 18
+    colL, colW = ax + 40, 470
+    valW = 204
+    trkX = colL + colW + 18
+    trkW = (ax + aw - 40 - valW - 18) - trkX
+    valX = trkX + trkW + 18
     max_ms = 47.43
 
-    def bar_row(y, l1, l2, ms, ratio, color_runs, c1, c2, ghost=False):
-        sl.add(txt(colL, y - 12, colW, 34, s=l1, size=27, weight="heavy", tracking=0.6, color=TEXT, valign="center"))
-        sl.add(txt(colL, y + 22, colW, 28, s=l2, size=21, weight="medium", color=MUTED, valign="center"))
-        bh = 46
+    def bar_row(y, l1, l2, ratio, color_runs, c1, c2, ghost=False):
+        sl.add(txt(colL, y - 10, colW, 32, s=l1, size=24, weight="heavy", tracking=0.3, color=TEXT, valign="center"))
+        sl.add(txt(colL, y + 22, colW, 26, s=l2, size=20, weight="medium", color=MUTED, valign="center"))
+        bh = 44
         sl.add(rect(trkX, y, trkW, bh, radius=bh / 2, fill="#FFFFFF0A"))
         if ghost:
             sl.add(rect(trkX, y, trkW, bh, radius=bh / 2, fill="#FFFFFF05", stroke="#FFFFFF1F", sw=1.5))
         bw = max(24, trkW * ratio)
         sl.add(rect(trkX, y, bw, bh, radius=bh / 2, gradient=grad([(0, c1), (1, c2)], "h"),
                     shadow={"blur": 22, "dx": 0, "dy": 6, "color": c1 + "66"}))
-        sl.add(txt(valX, y, valW, bh, runs=color_runs, size=34, weight="bold", font=FONT_MONO, align="left", valign="center"))
+        sl.add(txt(valX, y, valW, bh, runs=color_runs, size=31, weight="bold", font=FONT_MONO, align="left", valign="center"))
 
-    # Row 1: Deferred 47.43 ms
-    bar_row(ay + 158, "IRIS · DEFERRED", "8 full-frame GPU passes", 47.43, 1.0,
-            [RN("47.43 ", color=HOT), RN("ms", size=25, color="#FFFFFF8F")], "#D81B47", "#FB7185")
-    # Row 2: Forward+ deleted 31.23 ms
-    bar_row(ay + 244, "DELETED IN FORWARD+", "6 full-res passes → 0.00 ms", 31.23, 31.23 / max_ms,
-            [RN("−31.23 ", color=AMBER), RN("ms", size=25, color="#FFFFFF8F")], "#F59E0B", "#FBBF24", ghost=True)
+    # Row 1: Bloodstream v2 Deferred 47.43 ms
+    bar_row(ay + 144, "BLOODSTREAM v2 DEFERRED", "8 full-frame GPU passes", 1.0,
+            [RN("47.43 ", color=HOT), RN("ms", size=23, color="#FFFFFF8F")], "#D81B47", "#FB7185")
+    # Row 2: Bloodstream v3 HDR Forward+ 22.13 ms
+    bar_row(ay + 218, "BLOODSTREAM v3 HDR FORWARD+", "R11F HDR · single-pass terrain", 22.13 / max_ms,
+            [RN("22.13 ", color=EMER), RN("ms", size=23, color="#FFFFFF8F")], "#059669", "#34D399")
 
-    # Pass chips
-    passes = [("deferred", "22.49"), ("gbuf", "6.83"), ("water", "3.39"), ("composite", "2.44"),
-              ("depthCopy", "1.68"), ("final", "1.68"), ("hdrCopy", "1.59"), ("bloom", "1.35")]
+    # Real v3 profileSync pass chips (2 compact wrapped rows)
+    passes = [
+        ("shadow", "0.00 [was 2.36]", EMER),
+        ("clouds", "1.24", TEXT),
+        ("gbuf", "11.64 [was 13.46, −13.5%]", SKY),
+        ("sky_full", "1.50", TEXT),
+        ("water", "2.42", TEXT),
+        ("bloom", "0.73", TEXT),
+        ("final", "2.05", TEXT),
+        ("depthCopy/hdrCopy/composite", "0.00", EMER),
+    ]
     chips = []
-    for nm, v in passes:
-        chips.append(pill("cl", 0, 0, runs=[RN(nm + " ", font=FONT_MONO, size=20, weight="medium", color="#FFFFFFB0"),
-                                            RN(v, font=FONT_MONO, size=20, weight="bold", color=TEXT)],
-                          padX=15, padY=9, fill="#FFFFFF0C", border="#FFFFFF17", sw=1.2, shadow=None))
-    sl.add(flow(ax + 40, ay + 322, aw - 80, 40, chips, gap=8, align="left"))
-    sl.add(flow(ax + 40, ay + 388, aw - 80, 52, [
-        pill("cl", 0, 0, s="6 full-resolution passes eliminated · 0.00 ms", size=24, weight="bold", color=EMER,
-             padX=24, padY=12, fill="#34D39917", border="#34D3994D", shadow=None, icon="dot", iconColor=EMER, iconSize=18, iconGap=12),
-        pill("cl", 0, 0, s="~110 MB VRAM saved", size=24, weight="bold", color=SKY, padX=24, padY=12,
-             fill="#38BDF817", border="#38BDF84D", shadow=None, icon="dot", iconColor=SKY, iconSize=18, iconGap=12),
-        pill("cl", 0, 0, s="Forward+ = 31.23 ms/frame deleted", size=24, weight="bold", color=AMBER, padX=24, padY=12,
-             fill="#FBBF2417", border="#FBBF244D", shadow=None, icon="dot", iconColor=AMBER, iconSize=18, iconGap=12),
+    for nm, v, vc in passes:
+        chips.append(pill("cl", 0, 0, runs=[RN(nm + " ", font=FONT_MONO, size=19, weight="medium", color="#FFFFFFB0"),
+                                            RN(v, font=FONT_MONO, size=19, weight="bold", color=vc)],
+                          padX=14, padY=8, fill="#FFFFFF0C", border="#FFFFFF17", sw=1.2, shadow=None))
+    sl.add(flow(ax + 40, ay + 292, aw - 80, 88, chips, gap=8, rowGap=8, align="left", wrap=True))
+    sl.add(flow(ax + 40, ay + 406, aw - 80, 50, [
+        pill("cl", 0, 0, s="−25.30 ms vs v2 (−53.3%)", size=23, weight="bold", color=EMER,
+             padX=22, padY=11, fill="#34D39917", border="#34D3994D", shadow=None, icon="dot", iconColor=EMER, iconSize=17, iconGap=11),
+        pill("cl", 0, 0, s="shadow 2.36 → 0.00 ms on hit", size=23, weight="bold", color=SKY, padX=22, padY=11,
+             fill="#38BDF817", border="#38BDF84D", shadow=None, icon="dot", iconColor=SKY, iconSize=17, iconGap=11),
+        pill("cl", 0, 0, s="3 full-res passes → 0.00 ms", size=23, weight="bold", color=AMBER, padX=22, padY=11,
+             fill="#FBBF2417", border="#FBBF244D", shadow=None, icon="dot", iconColor=AMBER, iconSize=17, iconGap=11),
     ], gap=10, align="left"))
 
-    # ---- Chart B: shadow cache A/B
+    # ---- Chart B: shadow cache A/B (honest: v3 pass savings + v2 non-throttled A/B)
     bx, by, bw_, bh_ = 1752, 184, 1596, 500
     sl.add(rect(bx, by, bw_, bh_, radius=34, fill=CARD, stroke=CARD_LINE, sw=1.5, shadow=SHADOW_CARD))
     sl.add(rect(bx + 2, by + 2, bw_ - 4, 76, radius=[32, 32, 0, 0], gradient=grad([(0, "#FFFFFF0E"), (1, "#FFFFFF00")], "v")))
-    sl.add(txt(bx + 40, by + 28, 1100, 46, s="Shadow Cache A/B", size=37, weight="heavy", tracking=-0.4, valign="center"))
-    sl.add(txt(bx + bw_ - 500, by + 30, 460, 42, s="Median FPS · higher is better", font=FONT_MONO, size=23, weight="medium",
+    sl.add(txt(bx + 40, by + 28, 1100, 46, s="Shadow Cache", size=37, weight="heavy", tracking=-0.4, valign="center"))
+    sl.add(txt(bx + bw_ - 540, by + 30, 500, 42, s="v2 non-throttled A/B + v3 hit cost", font=FONT_MONO, size=22, weight="medium",
                color=DIM, align="right", valign="center"))
-    sl.add(txt(bx + 40, by + 78, 1400, 34, s="#1 Complementary Reimagined · 12 chunks · dirty-driven shadow atlas (rd=12)",
-               size=24, weight="medium", color=MUTED, valign="center"))
+    sl.add(txt(bx + 40, by + 78, 1500, 34, s="v2 non-throttled A/B (#01 Comp, rd=12, median FPS)  ·  higher is better",
+               size=23, weight="medium", color=MUTED, valign="center"))
 
     rows = [
-        ("Off — redraw every frame", 73.7, [RN("73.7 ", color="#E2E8F0"), RN("FPS", size=24, color="#FFFFFF7A")],
+        ("Off — redraw every frame", 73.7, [RN("73.7 ", color="#E2E8F0"), RN("FPS", size=23, color="#FFFFFF7A")],
          "13.57 ms/frame  ·  0% cache hit", None, "#64748B", "#94A3B8"),
-        ("4-Frame Cache", 113.2, [RN("113.2 ", color="#C7D2FE"), RN("FPS", size=24, color="#FFFFFF7A")],
+        ("4-Frame Cache", 113.2, [RN("113.2 ", color="#C7D2FE"), RN("FPS", size=23, color="#FFFFFF7A")],
          "8.83 ms/frame  ·  74.4% cache hit", None, "#6366F1", "#818CF8"),
-        ("Smart Dirty Cache", 118.0, [RN("118.0 ", color=EMER), RN("FPS", size=24, color="#FFFFFF7A")],
+        ("Smart Dirty Cache", 118.0, [RN("118.0 ", color=EMER), RN("FPS", size=23, color="#FFFFFF7A")],
          "8.47 ms/frame  ·  98.1% cache hit",
-         [RN("+60.1% FPS", font=FONT_MONO, size=27, weight="bold", color=EMER),
-          RN("  ·  ", font=FONT_MONO, size=24, weight="medium", color=DIM),
-          RN("−5.10 ms", font=FONT_MONO, size=27, weight="bold", color=EMER)], "#059669", "#34D399"),
+         [RN("+60.1% FPS", font=FONT_MONO, size=25, weight="bold", color=EMER),
+          RN("  ·  ", font=FONT_MONO, size=22, weight="medium", color=DIM),
+          RN("−5.10 ms", font=FONT_MONO, size=25, weight="bold", color=EMER)], "#059669", "#34D399"),
     ]
-    ry = by + 126
+    ry = by + 118
     for label, fps, vrun, sub, chip_runs, c1, c2 in rows:
-        sl.add(txt(bx + 40, ry, 420, 34, s=label, size=27, weight="heavy", tracking=0.4, color=TEXT, valign="center"))
+        sl.add(txt(bx + 40, ry, 420, 32, s=label, size=26, weight="heavy", tracking=0.3, color=TEXT, valign="center"))
         if chip_runs:
-            sl.add(txt(bx + 400, ry, 540, 34, runs=chip_runs, size=27, weight="bold", font=FONT_MONO, align="left", valign="center"))
-        sl.add(txt(bx + bw_ - 400, ry, 360, 34, runs=vrun, size=32, weight="bold", font=FONT_MONO, align="right", valign="center"))
+            sl.add(txt(bx + 390, ry, 540, 32, runs=chip_runs, size=25, weight="bold", font=FONT_MONO, align="left", valign="center"))
+        sl.add(txt(bx + bw_ - 400, ry, 360, 32, runs=vrun, size=31, weight="bold", font=FONT_MONO, align="right", valign="center"))
         trackX, trackW = bx + 40, bw_ - 80
-        sl.add(rect(trackX, ry + 40, trackW, 34, radius=17, fill="#FFFFFF0A"))
+        sl.add(rect(trackX, ry + 36, trackW, 30, radius=15, fill="#FFFFFF0A"))
         fw = max(24, trackW * fps / 118.0)
-        sl.add(rect(trackX, ry + 40, fw, 34, radius=17, gradient=grad([(0, c1), (1, c2)], "h"),
-                    shadow={"blur": 18, "dx": 0, "dy": 5, "color": c1 + "66"}))
-        sl.add(txt(trackX + 4, ry + 80, 1200, 28, s=sub, font=FONT_MONO, size=21, weight="medium", color="#FFFFFF8F", valign="center"))
-        ry += 116
+        sl.add(rect(trackX, ry + 36, fw, 30, radius=15, gradient=grad([(0, c1), (1, c2)], "h"),
+                    shadow={"blur": 16, "dx": 0, "dy": 4, "color": c1 + "66"}))
+        sl.add(txt(trackX + 4, ry + 72, 1200, 26, s=sub, font=FONT_MONO, size=20, weight="medium", color="#FFFFFF8F", valign="center"))
+        ry += 104
+    sl.add(rect(bx + 40, by + 432, bw_ - 80, 44, radius=14, fill="#34D39914", stroke="#34D39945", sw=1.3))
+    sl.add(txt(bx + 62, by + 432, bw_ - 124, 44,
+               runs=[RN("v3 profileSync: ", font=FONT_MONO, size=21, weight="bold", color=EMER),
+                     RN("2.36 → 0.00 ms per-frame shadow pass on hit  ·  ", font=FONT_MONO, size=21, weight="semibold", color=TEXT),
+                     RN("97–99% hit at rd=32", font=FONT_MONO, size=21, weight="bold", color=SKY)],
+               valign="center"))
 
     # ---- Chart C: 4 key architectural cuts
     sl.add(txt(96, 706, 1800, 46, s="4 Key Architectural Cuts", size=37, weight="heavy", tracking=-0.4, valign="center"))
@@ -749,11 +1013,11 @@ def build_arch():
          "99.9999% swap cut", [(0, "#6D28D9"), (1, "#A78BFA")],
          "Iris stalls 2,962 ms to reload a pack. Bloodstream swaps bindings in place with zero reload.",
          0.002 / 2962.0, "2,962 ms reload", "0.002 ms", 54),
-        ("04", "30-PACK COMPILE", EMER,
-         [RN("~89 s", color=TEXT), RN("  →  ", color="#FFFFFF66"), RN("40 ms", color=EMER)], None,
-         "Blood 0.0.13 · 2,225× faster", [(0, "#047857"), (1, "#34D399")],
-         "All 30 packs compile into one atlas in 40 ms · 0 / 2,976 bit mismatches in the compiler suite.",
-         0.040 / 89.0, "~89 s compile", "40 ms", 62),
+        ("04", "32-SLOT ATLAS COMPILE", EMER,
+         [RN("~89 s", color=TEXT), RN("  →  ", color="#FFFFFF66"), RN("22 ms", color=EMER)], None,
+         "19 bshader_* native exports", [(0, "#047857"), (1, "#34D399")],
+         "All 30 packs compile into a 32-slot atlas in 22 ms · 0 / 2,976 bit mismatches in the compiler suite.",
+         0.022 / 89.0, "~89 s compile", "22 ms", 62),
     ]
     cwC, gapC, cx0, cy0, chC = 796, 24, 92, 782, 558
     for i, (idx, cat, accent, head_runs, head2, chip_txt, chip_grad, desc, ratio, bl, al, hsize) in enumerate(cards):
@@ -781,35 +1045,53 @@ def build_arch():
                    color=accent, align="right", valign="center"))
 
     sl.add(txt(92, 1364, 3256, 34,
-               s="All figures measured on Apple M4 MacBook Air · 2560×1664 Retina · Bloodstream Forward+ (Pulse profile) · 12 chunks unless noted",
+               s="All figures measured on Apple M4 MacBook Air · 2560×1664 Retina · Bloodstream v3 HDR Forward+ (Pulse profile) · 12 chunks unless noted",
                size=22, weight="medium", color="#FFFFFF66", align="center", valign="center"))
     return sl
 
 
-def build_triptych():
-    sl = Slide("15_pixel_diff_triptych.png", "#06060C")
+def build_triptych(filename="15_pixel_diff_triptych.png", rank=1):
+    st = agg_stats()
+    rec = BY_RANK[rank]
+    slug = rec["slug"]
+    short = SHORT_NAMES[rank]
+    vd = RAW_VDIFF[rank]
+    ssim = float(vd["ssim"])
+    mae = float(vd["mae"])
+    vmae = float(vd["vanillaMae"])
+    red = float(vd["maeReductionPct"])
+    sky_mae = float(vd["sky_upper"]["mae"])
+    wat_mae = float(vd["water_sun"]["mae"])
+    ter_test = float(vd["terrain"]["test"]["luma"])
+    ter_ref = float(vd["terrain"]["ref"]["luma"])
+    sun_d = float(vd["sun"]["sunDist"])
+    nflags = len(vd.get("flags", []))
+
+    sl = Slide(filename, "#06060C")
     sl.add(radial(-300, -400, 1700, 1100, [(0, "#FF2D5526"), (1, "#FF2D5500")]))
     sl.add(radial(1900, -400, 1800, 1000, [(0, "#38BDF81C"), (1, "#38BDF800")]))
-    kicker(sl, 74, 34, "CH 4 · PIXEL-DIFF PROOF · SAME CAMERA · SAME SEED · SAME TIME OF DAY")
-    sl.add(txt(74, 64, 2200, 76, runs=[
-        RN("#01 Complementary Reimagined", size=58, weight="black", tracking=-1.5, color=TEXT),
+    kicker(sl, 74, 34, "CH 4 · VISUAL-DIFF PROOF · SAME CAMERA · SAME SEED · SAME TIME OF DAY")
+    sl.add(txt(74, 64, 2100, 76, runs=[
+        RN(f"#{rank:02d} {short}", size=58, weight="black", tracking=-1.5, color=TEXT),
         RN("  —  Pixel-Verified", size=58, weight="black", tracking=-1.5, color=HOT),
     ], valign="center"))
-    sl.add(flow(2200, 70, 1166, 68, [
-        pill("cl", 0, 0, s="SSIM 0.8154", size=28, weight="heavy", font=FONT_MONO, color=EMER, padX=26, padY=15,
-             fill="#34D3991A", border="#34D39955", shadow=None, icon="dot", iconColor=EMER, iconSize=18, iconGap=12),
-        pill("cl", 0, 0, s="12 Chunks · 2560×1664 Retina", size=25, weight="bold", color="#FFFFFFD0", padX=24, padY=15,
-             fill="#FFFFFF0F", border="#FFFFFF1F", shadow=None),
-        pill("cl", 0, 0, s="3× Error Map", size=25, weight="bold", color=AMBER, padX=24, padY=15,
+    sl.add(flow(1880, 70, 1486, 68, [
+        pill("cl", 0, 0, s=f"SSIM {ssim:.4f}", size=26, weight="heavy", font=FONT_MONO, color=EMER, padX=24, padY=14,
+             fill="#34D3991A", border="#34D39955", shadow=None, icon="dot", iconColor=EMER, iconSize=17, iconGap=11),
+        pill("cl", 0, 0, s=f"MAE {mae:.1f} (+{red:.1f}%)", size=25, weight="heavy", font=FONT_MONO, color=SKY, padX=24, padY=14,
+             fill="#38BDF81A", border="#38BDF855", shadow=None),
+        pill("cl", 0, 0, s=f"{nflags} FLAGS", size=24, weight="heavy", font=FONT_MONO, color=EMER if nflags == 0 else AMBER, padX=22, padY=14,
+             fill="#34D3991A" if nflags == 0 else "#FBBF241A", border="#34D39955" if nflags == 0 else "#FBBF2455", shadow=None),
+        pill("cl", 0, 0, s="3× Error Map", size=24, weight="bold", color=AMBER, padX=22, padY=14,
              fill="#FBBF241A", border="#FBBF2455", shadow=None),
-    ], gap=12, align="right"))
+    ], gap=10, align="right"))
 
-    py, pw, ph, gap = 204, 1100, 920, 40
+    py, pw, ph, gap = 200, 1100, 910, 40
     xs = [30, 30 + pw + gap, 30 + 2 * (pw + gap)]
     panels = [
-        (P["iris_shots"] / "iris_01_complementary-reimagined.png", "A", "IRIS 1.8.12 · REFERENCE", IRIS_BLUE, "ORIGINAL MODRINTH PACK"),
-        (P["cool"] / "bs_01_complementary-reimagined_pulse.png", "B", "BLOODSTREAM · FORWARD+ (PULSE)", CRIMSON, "OUR BLOOD REWRITE"),
-        (P["diffs"] / "heat_01_complementary-reimagined.png", "C", "3× ABS ERROR HEATMAP · IRIS vs BLOODSTREAM", AMBER, "LOWER = CLOSER"),
+        (P["iris_shots"] / f"iris_{rank:02d}_{slug}.png", "A", "IRIS 1.8.12 · REFERENCE", IRIS_BLUE, "ORIGINAL MODRINTH PACK"),
+        (P["bs_pulse"] / f"bs_{rank:02d}_{slug}_pulse.png", "B", "BLOODSTREAM v3 · HDR FORWARD+", CRIMSON, "EXACT DIFFED CAPTURE"),
+        (P["diffs"] / f"heat_{rank:02d}_{slug}.png", "C", "3× ABS ERROR HEATMAP · IRIS vs BS v3", AMBER, "LOWER = CLOSER"),
     ]
     for x, (path, letter, cap, col, tag) in zip(xs, panels):
         sl.add(img(path, x, py, pw, ph, focus=(0.5, 0.5), radius=30, border="#FFFFFF26", bw=1.5,
@@ -822,21 +1104,21 @@ def build_triptych():
                     fill="#FFFFFFE6", border="#FFFFFF00", shadow={"blur": 18, "dx": 0, "dy": 6, "color": "#00000080"}, radius=14))
         sl.add(pill("tr", x + pw - 28, py + 28, s=tag, size=21, weight="heavy", tracking=1.8, color="#FFFFFFE0", padX=20, padY=10,
                     fill="#09090FD9", border="#FFFFFF2E", sw=1.2, shadow=None))
-        sl.add(pill("bl", x + 28, py + ph - 28, s=cap, size=27, weight="heavy", tracking=1.0, color=TEXT, padX=26, padY=14,
-                    fill="#09090FF0", border="#FFFFFF2E", icon="dot", iconColor=col, iconSize=18, iconGap=12))
+        sl.add(pill("bl", x + 28, py + ph - 28, s=cap, size=25, weight="heavy", tracking=0.9, color=TEXT, padX=24, padY=13,
+                    fill="#09090FF0", border="#FFFFFF2E", icon="dot", iconColor=col, iconSize=17, iconGap=11))
 
-    # Metrics bar
-    mx, my, mw, mh = 30, 1160, 3380, 212
+    # Metrics bar (7 dynamic cells)
+    mx, my, mw, mh = 30, 1146, 3380, 212
     sl.add(rect(mx, my, mw, mh, radius=34, fill=CARD, stroke=CARD_LINE, sw=1.5, shadow=SHADOW_CARD))
     sl.add(rect(mx + 2, my + 2, mw - 4, 70, radius=[32, 32, 0, 0], gradient=grad([(0, "#FFFFFF0E"), (1, "#FFFFFF00")], "v")))
     cells = [
-        ("OVERALL SSIM", [RN("0.8154", color=EMER)], "Iris reference vs Bloodstream Forward+"),
-        ("SKY SSIM", [RN("0.9017", color=TEXT)], "Upper sky region · structural similarity"),
-        ("WATER SSIM", [RN("0.8146", color=TEXT)], "Mid water region · structural similarity"),
-        ("MEAN ABS ERROR", [RN("15.8", color=TEXT), RN(" / 255", size=27, color="#FFFFFF8F")], "MAE per channel · lower is closer"),
-        ("TERRAIN LUMA", [RN("105.6", color=TEXT), RN(" vs ", size=28, color="#FFFFFF73"), RN("100.6", size=40, color="#FFFFFFC4")], "Bloodstream vs Iris"),
-        ("BLACK CLIP", [RN("0.00%", color=TEXT)], "No crushed blacks in either frame"),
-        ("MEAN SSIM · 15 PACKS", [RN("0.7578", color=EMER)], "Across all 15 Iris-working packs"),
+        ("OVERALL SSIM", [RN(f"{ssim:.4f}", color=EMER)], "Iris 1.8.12 vs Bloodstream v3"),
+        ("MEAN ABS ERROR", [RN(f"{mae:.1f}", color=TEXT), RN(" / 255", size=27, color="#FFFFFF8F")], "MAE per channel · lower = closer"),
+        ("MAE vs VANILLA", [RN(f"+{red:.1f}%", color=EMER)], f"{vmae:.1f} → {mae:.1f} MAE reduction"),
+        ("SKY / WATER MAE", [RN(f"{sky_mae:.1f}", color=TEXT), RN(" / ", size=28, color="#FFFFFF66"), RN(f"{wat_mae:.1f}", color=TEXT)], "Upper sky · sunlit water"),
+        ("TERRAIN LUMA", [RN(f"{ter_test:.1f}", color=TEXT), RN(" vs ", size=27, color="#FFFFFF73"), RN(f"{ter_ref:.1f}", size=38, color="#FFFFFFC4")], "Bloodstream v3 vs Iris"),
+        ("SUN POS DIST", [RN(f"{sun_d:.3f}", color=SKY)], f"Normalized · {nflags} visual flags"),
+        ("15-PACK MEAN", [RN(f"{st['ssim_mean']:.4f}", color=EMER)], f"MAE {st['mae_mean']:.2f} · +{st['red_mean']:.1f}% (+{st['red_no_vaa']:.1f}% no VAA)"),
     ]
     n = len(cells)
     cw = mw / n
@@ -845,9 +1127,10 @@ def build_triptych():
         if i > 0:
             sl.add(line(x, my + 46, x, my + mh - 46, "#FFFFFF14", 1.5))
         sl.add(txt(x + 14, my + 28, cw - 28, 28, s=lab, size=21, weight="heavy", tracking=1.8, color="#FFFFFF7A", align="center", valign="center"))
-        sl.add(txt(x + 10, my + 62, cw - 20, 72, runs=vrun, size=50, weight="black", tracking=-1.0, font=FONT_SANS, align="center", valign="center"))
-        sl.add(txt(x + 12, my + 142, cw - 24, 32, s=sub, size=22, weight="medium", color="#FFFFFF8F", align="center", valign="center"))
-    sl.add(txt(30, 1388, 3380, 30, s="Pixel diff computed on the exact 2560×1664 captures · same camera, seed, time of day and render distance",
+        sl.add(txt(x + 10, my + 62, cw - 20, 72, runs=vrun, size=48, weight="black", tracking=-1.0, font=FONT_SANS, align="center", valign="center"))
+        sl.add(txt(x + 12, my + 142, cw - 24, 32, s=sub, size=21, weight="medium", color="#FFFFFF8F", align="center", valign="center"))
+    sl.add(txt(30, 1378, 3380, 30,
+               s=f"visual_diff on exact 2560×1664 captures  ·  {st['flagship_zero']}/{st['flagship_total']} flagship packs zero flags  ·  same camera, seed, time of day & render distance",
                font=FONT_MONO, size=20, weight="medium", color="#FFFFFF5C", align="center", valign="center"))
     return sl
 
@@ -915,7 +1198,7 @@ def terminal_slide(name, kicker_text, title_runs, meta_pill, status_pill, term_t
     # ---- Bottom strip
     sx, sy, sw_, sh_ = 96, 1214, 3248, 180
     sl.add(rect(sx, sy, sw_, sh_, radius=30, fill="#0C0C15EB", stroke=CARD_LINE, sw=1.5, shadow=SHADOW_CARD))
-    sl.add(txt(sx + 36, sy + 24, 2400, 34, s=strip_label, size=23, weight="heavy", tracking=2.0, color=strip_accent, valign="center"))
+    sl.add(txt(sx + 36, sy + 24, sw_ - 72, 34, s=strip_label, size=22, weight="heavy", tracking=1.6, color=strip_accent, valign="center"))
     chips = []
     for idx, (rank, label) in enumerate(strip_chips):
         cur = idx == -1
@@ -957,13 +1240,13 @@ def build_ch5():
         "iris-1.8.12 — latest.log · macOS OpenGL 4.1 · Apple M4",
         lines, "FAILED TO LOAD", "#FF6B6B", "#FF375F1A", "#FF375F66",
         "ERROR: Implementation limit of 16 active fragment shader samplers exceeded (uses 17)",
-        P["cool"] / "bs_04_photon-shader_pulse.png", (0.5, 0.5),
-        "BLOODSTREAM · FORWARD+ PULSE",
-        [RN("129.9 FPS cool", font=FONT_MONO, size=29, weight="bold", color=EMER),
-         RN("  ·  0.001 ms swap  ·  ", font=FONT_MONO, size=25, weight="medium", color="#FFFFFFB8"),
-         RN("0 ERRORS", weight="heavy", color=EMER, size=27)],
-        "0 ERRORS", "ALL 10 PACKS IRIS FAILED TO LOAD ON macOS",
-        fail_chips, AMBER, "BLOODSTREAM RUNS 10 / 10 CLEAN"))
+        cool_shot("bs_04_photon-shader_pulse.png"), (0.5, 0.5),
+        "BLOODSTREAM v3 · HDR FORWARD+ PULSE",
+        [RN(f"{bs_cool(4):.1f} cool / {bs_avg(4):.1f} sust.", font=FONT_MONO, size=27, weight="bold", color=EMER),
+         RN(f"  ·  {bs_med(4):.1f} med  ·  ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
+         RN("0 ERRORS", weight="heavy", color=EMER, size=26)],
+        "0 ERRORS", "10 IRIS FAILS: 4 GL 4.1 (#04, #05, #15, #18)  +  6 RELOAD ClosedFileSystemException (#08, #23, #24, #26, #28, #30)",
+        fail_chips, AMBER, "BLOODSTREAM: 10 / 10 CLEAN"))
 
     # 17 — Solas
     lines = [
@@ -985,13 +1268,13 @@ def build_ch5():
         "iris-1.8.12 — latest.log · macOS OpenGL 4.1 · Apple M4",
         lines, "FAILED TO LOAD", "#FF6B6B", "#FF375F1A", "#FF375F66",
         "NullPointerException: GL44C.glClearTexImage (macOS caps at OpenGL 4.1)",
-        P["cool"] / "bs_05_solas-shader_pulse.png", (0.5, 0.5),
-        "BLOODSTREAM · FORWARD+ PULSE",
-        [RN("124.3 FPS cool", font=FONT_MONO, size=29, weight="bold", color=EMER),
-         RN("  ·  0.001 ms swap  ·  ", font=FONT_MONO, size=25, weight="medium", color="#FFFFFFB8"),
-         RN("0 ERRORS", weight="heavy", color=EMER, size=27)],
-        "0 ERRORS", "ALL 10 PACKS IRIS FAILED TO LOAD ON macOS",
-        fail_chips, AMBER, "BLOODSTREAM RUNS 10 / 10 CLEAN"))
+        cool_shot("bs_05_solas-shader_pulse.png"), (0.5, 0.5),
+        "BLOODSTREAM v3 · HDR FORWARD+ PULSE",
+        [RN(f"{bs_cool(5):.1f} cool / {bs_avg(5):.1f} sust.", font=FONT_MONO, size=27, weight="bold", color=EMER),
+         RN(f"  ·  {bs_med(5):.1f} med  ·  ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
+         RN("0 ERRORS", weight="heavy", color=EMER, size=26)],
+        "0 ERRORS", "10 IRIS FAILS: 4 GL 4.1 (#04, #05, #15, #18)  +  6 RELOAD ClosedFileSystemException (#08, #23, #24, #26, #28, #30)",
+        fail_chips, AMBER, "BLOODSTREAM: 10 / 10 CLEAN"))
 
     # 18 — Bloop crash
     lines = [
@@ -1014,15 +1297,19 @@ def build_ch5():
         "hs_err_pid90224.log — native JVM crash · macOS OpenGL driver",
         lines, "JVM CRASH · SIGSEGV (0xb)", "#FF6B6B", "#FF375F1A", "#FF375F66",
         "SIGSEGV (0xb) at libGLProgrammability.dylib + 0x80954 · glpLLVMGetFunctionGlobalVariableUse",
-        P["cool"] / "bs_27_bloop-shaders_pulse.png", (0.5, 0.5),
-        "BLOODSTREAM · FORWARD+ PULSE",
-        [RN("142.0 FPS cool", font=FONT_MONO, size=29, weight="bold", color=EMER),
-         RN("  ·  0.001 ms swap  ·  ", font=FONT_MONO, size=25, weight="medium", color="#FFFFFFB8"),
-         RN("ZERO CRASH", weight="heavy", color=EMER, size=27)],
-        "ZERO CRASH", "ALL 5 PACKS THAT CRASHED THE JVM WITH A NATIVE SIGSEGV",
+        cool_shot("bs_27_bloop-shaders_pulse.png"), (0.5, 0.5),
+        "BLOODSTREAM v3 · HDR FORWARD+ PULSE",
+        [RN(f"{bs_cool(27):.1f} cool / {bs_avg(27):.1f} sust.", font=FONT_MONO, size=27, weight="bold", color=EMER),
+         RN(f"  ·  {bs_med(27):.1f} med  ·  ", font=FONT_MONO, size=24, weight="medium", color="#FFFFFFB8"),
+         RN("ZERO CRASH", weight="heavy", color=EMER, size=26)],
+        "ZERO CRASH", "ALL 5 PACKS THAT CRASHED THE JVM WITH A NATIVE SIGSEGV (libGLProgrammability.dylib)",
         crash_chips, "#FF6B6B", "BLOODSTREAM: 5 / 5 · ZERO CRASH"))
 
-    # 19 — Insanity side-by-side (Iris runs it — Bloodstream runs it 4.7x faster)
+    # 19 — Insanity side-by-side (faithful horror look, 1.9x Pulse / 4.3x Flash)
+    r11 = BY_RANK[11]
+    i11_fps = float(r11["iris_fps"])
+    b11_avg, b11_med = bs_avg(11), bs_med(11)
+    f11_avg = float(RAW_RD12_FLASH[11]["avgFps"]) if 11 in RAW_RD12_FLASH else 136.6
     badge = lbl_badge([
         RN("#11", font=FONT_MONO, weight="bold", color=HOT, size=34),
         RN("  Insanity Shader", weight="heavy", color=TEXT, size=36),
@@ -1030,25 +1317,23 @@ def build_ch5():
     ])
     sl = split_ab(
         "19_better_insanity.png", badge,
-        P["iris_shots"] / "iris_11_insanity-shader.png", P["cool"] / "bs_11_insanity-shader_pulse.png",
+        P["iris_shots"] / "iris_11_insanity-shader.png", cool_shot("bs_11_insanity-shader_pulse.png"),
         "LEFT · IRIS 1.8.12 · #11", [
-            RN("31.6 FPS", font=FONT_MONO, size=31, weight="bold", color=AMBER),
-            RN("  ·  2,777 ms load  ·  ", font=FONT_MONO, size=25, weight="medium", color="#FFFFFF8F"),
-            RN("flat black water", size=27, weight="bold", color="#FCD34D"),
+            RN(f"{i11_fps:.1f} FPS", font=FONT_MONO, size=31, weight="bold", color=AMBER),
+            RN(f"  ·  {r11['iris_load_ms']:,.0f} ms load", font=FONT_MONO, size=25, weight="medium", color="#FFFFFFC4"),
         ],
-        "RIGHT · BLOODSTREAM · FORWARD+ PULSE", [
-            RN("146.8 FPS cool", font=FONT_MONO, size=28, weight="bold", color=EMER),
-            RN(" (117.0 sust.)", font=FONT_MONO, size=24, weight="medium", color="#FFFFFF8F"),
-            RN("  ·  ", font=FONT_MONO, size=24, weight="medium", color=DIM),
-            RN("crisp shadows & water", size=27, weight="bold", color=TEXT),
-        ], speedup="4.7×", speedup_w=226)
+        "RIGHT · BLOODSTREAM v3 · HDR FORWARD+ PULSE", [
+            RN(f"{b11_avg:.1f} avg / {b11_med:.1f} med", font=FONT_MONO, size=24, weight="bold", color=EMER),
+            RN(f" · {f11_avg:.1f} Flash", font=FONT_MONO, size=23, weight="bold", color=SKY),
+            RN(f" · SSIM {r11['ssim']:.4f} · +{r11['mae_reduction_pct']:.1f}% · 0 flags", font=FONT_MONO, size=21, weight="medium", color="#FFFFFFC4"),
+        ], speedup=f"{b11_avg / i11_fps:.1f}×", speedup_label=f"PULSE · {f11_avg / i11_fps:.1f}× FLASH", speedup_w=308)
     out.append(sl)
     return out
 
 
 # ================================================================ CH 6 — UX SHOWCASE
 DRAWER_FOOTNOTE = ("*Instantaneous HUD FPS dips during consecutive 2560×1664 PNG readback captures; "
-                   "measured gameplay FPS is 105–161 FPS.")
+                   "measured gameplay is 85–110.5 FPS cool / 61.0 avg (~67 med) sustained (99–137 Flash).")
 
 def showcase(name, img_path, top_runs, kicker_text, side_title, side_body, chips, cards, footnote=None,
              top_icon_color=CRIMSON, backdrop_img=None, kicker_color=HOT):
@@ -1094,10 +1379,10 @@ def showcase(name, img_path, top_runs, kicker_text, side_title, side_body, chips
         sl.add(txt(rx + 48, cy + 78, rw - 80, 90, s=desc, size=23.5, weight="medium", color="#FFFFFFAD", wrap=True, lineGap=5, lineHeight=31))
         cy += ch + 16
     if footnote:
-        sl.add(rect(rx, 986, rw, 148, radius=22, fill="#FFFFFF08", stroke="#FFFFFF14", sw=1.2))
-        sl.add(txt(rx + 24, 1004, rw - 48, 116, s=footnote, size=21, weight="medium", color="#FFFFFF8A", wrap=True, lineGap=5, lineHeight=28))
+        sl.add(rect(rx, 986, rw, 180, radius=22, fill="#FFFFFF08", stroke="#FFFFFF14", sw=1.2))
+        sl.add(txt(rx + 24, 1004, rw - 48, 144, s=footnote, size=20.5, weight="medium", color="#FFFFFF8A", wrap=True, lineGap=4, lineHeight=27))
 
-    sl.add(txt(lx, 1370, 1000, 30, s="REAL CAPTURE · 2560×1664 RETINA · MINECRAFT 1.21.1 · BLOODSTREAM 0.0.13",
+    sl.add(txt(lx, 1370, 1000, 30, s="REAL CAPTURE · 2560×1664 RETINA · MINECRAFT 1.21.1 · BLOODSTREAM v3",
                font=FONT_MONO, size=19, weight="medium", color="#FFFFFF55", valign="center"))
     return sl
 
@@ -1140,9 +1425,9 @@ def build_wave_frames():
             pill("cl", 0, 0, s="AUTO ON SWAP", size=22, weight="heavy", tracking=1.6, color="#FFFFFFCC", padX=20, padY=12,
                  fill="#FFFFFF0F", border="#FFFFFF26", sw=1.3, shadow=None, radius=14),
         ], gap=10, rowGap=10, align="left", wrap=True))
-        sl.add(rect(lx, 980, lw, 154, radius=22, fill="#FFFFFF08", stroke="#FFFFFF14", sw=1.2))
-        sl.add(txt(lx + 24, 998, lw - 48, 122, s=DRAWER_FOOTNOTE, size=21, weight="medium", color="#FFFFFF8A", wrap=True,
-                   lineGap=5, lineHeight=28))
+        sl.add(rect(lx, 980, lw, 180, radius=22, fill="#FFFFFF08", stroke="#FFFFFF14", sw=1.2))
+        sl.add(txt(lx + 24, 998, lw - 48, 144, s=DRAWER_FOOTNOTE, size=20.5, weight="medium", color="#FFFFFF8A", wrap=True,
+                   lineGap=4, lineHeight=27))
 
         # right column: live progress card
         rx, rw = 2880, 510
@@ -1168,7 +1453,7 @@ def build_wave_frames():
 
         cy = 674
         for t_, d_, acc in [("Source: Vanilla", "Plain Minecraft 1.21.1 world — no shader pack.", SLATE),
-                            ("Target: Complementary", "Bloodstream Forward+ Pulse — the swap happens inside one transition.", CRIMSON)]:
+                            ("Target: Complementary", "Bloodstream v3 HDR Forward+ Pulse — swap runs inside one transition.", CRIMSON)]:
             sl.add(rect(rx, cy, rw, 122, radius=24, fill="#0B0B14E0", stroke="#FFFFFF1A", sw=1.5,
                         shadow={"blur": 30, "dx": 0, "dy": 12, "color": "#0000008C"}))
             sl.add(rect(rx + 26, cy + 28, 6, 34, radius=3, fill=acc))
@@ -1219,73 +1504,107 @@ def build_ch6():
         [RN("LIVE", size=27, weight="heavy", tracking=2.2, color=HOT),
          RN("   Press B  ·  Bench Tab  ·  Native Blood Badge  ·  Live JSON Dump", size=32, weight="bold", color="#FFFFFFE6")],
         "CH 6 · IN-GAME UX · 04", "Native\nBench Tab",
-        "Built-in profiler with the Blood native badge: 15.5 µs eval, 97% shadow cache hit and live JSON export.",
-        ["15.5 µs EVAL", "97% CACHE HIT", "BLOOD NATIVE", "LIVE JSON"],
+        "Built-in profiler with the Blood native badge: 26.4 µs CPU eval, live shadow cache hit and JSON export.",
+        ["26.4 µs EVAL", "85–99% CACHE HIT", "BLOOD NATIVE", "LIVE JSON"],
         [("Blood Native", "Native Blood library active — badge shown live in the tab.", EMER),
-         ("15.5 µs Eval", "Real-time expression evaluation with 97% shadow cache hit.", AMBER),
+         ("26.4 µs Eval", "Real-time CPU evaluation; 85% live hit (97–99% at rd=32).", AMBER),
          ("Live JSON Dump", "Copy raw profiler JSON straight from the drawer.", SKY)],
+        footnote=DRAWER_FOOTNOTE))
+    out.append(showcase(
+        "24a_split_vanilla_comp.png", P["show"] / "split_vanilla_vs_comp.png",
+        [RN("LIVE", size=27, weight="heavy", tracking=2.2, color=HOT),
+         RN("   Press V  ·  Live Split-Screen  ·  Vanilla Blue Sky | Complementary v3", size=32, weight="bold", color="#FFFFFFE6")],
+        "CH 6 · IN-GAME UX · 05", "Press V:\nVanilla Split",
+        "True vanilla-blue sky and terrain on the left, Bloodstream v3 Complementary HDR Forward+ on the right.",
+        ["PRESS V", "1 FRAME", "VANILLA | COMP", "TRUE BLUE SKY"],
+        [("Left: Vanilla", "Untouched vanilla blue sky, crisp foliage and default lighting.", SKY),
+         ("Right: Comp v3", "Reimagined blocky clouds, atmospheric haze and real shadows.", CRIMSON),
+         ("One frame", "Both sides rendered live with a glowing split divider.", EMER)],
         footnote=DRAWER_FOOTNOTE))
     out.append(showcase(
         "24_split_solas_insanity.png", P["show"] / "split_solas_vs_insanity.png",
         [RN("LIVE", size=27, weight="heavy", tracking=2.2, color=HOT),
          RN("   Press V  ·  Live Split-Screen Comparator  ·  Solas | Insanity in 1 Frame", size=32, weight="bold", color="#FFFFFFE6")],
-        "CH 6 · IN-GAME UX · 05", "Press V:\nSplit-Screen",
-        "Two shaders in one frame — Solas on the left, Insanity on the right — split by a live draggable line.",
+        "CH 6 · IN-GAME UX · 06", "Press V:\nDual-Pack",
+        "Two shader packs in one frame — Solas on the left, Insanity on the right — split by a live divider.",
         ["PRESS V", "1 FRAME", "SOLAS | INSANITY", "LIVE SPLIT"],
-        [("Left: Solas", "Rose-gold atmosphere with soft clouds and godrays.", CRIMSON),
-         ("Right: Insanity", "Dark horror look with crisp shadows and water.", SKY),
-         ("One frame", "Both render pipelines composed side by side, live.", EMER)]))
+        [("Left: Solas", "Rose-gold atmosphere with soft clouds and warm haze.", CRIMSON),
+         ("Right: Insanity", "Dark horror look with diamond sun and moody abyss water.", SKY),
+         ("One frame", "Both packs composed side by side with 0.0 ms swap.", EMER)],
+        footnote=DRAWER_FOOTNOTE))
     out.extend(build_wave_frames())
+    out.append(showcase(
+        "24b_trans_pulse.png", P["show"] / "trans_pulse_35.png",
+        [RN("TRANSITION", size=27, weight="heavy", tracking=2.2, color=HOT),
+         RN("   Pulse Wave  ·  3D Depth Shockwave  ·  Vanilla → Complementary", size=32, weight="bold", color="#FFFFFFE6")],
+        "CH 6 · ENGINE TRANSITION · 01 / 06", "Pulse\nWave",
+        "A 3D depth-aware shockwave expands through the world, leaving Complementary HDR inside and vanilla outside.",
+        ["3D DEPTH WAVE", "CRIMSON RIM", "AUTO ON SWAP"],
+        [("Transition 1 of 6", "Plays automatically on every shader swap.", CRIMSON),
+         ("Depth-aware ring", "Hugs trees and terrain as the wave sweeps outward.", ROSE),
+         ("0.0 ms swap", "No reload stall — the shader swap runs inside the pulse.", EMER)],
+        footnote=DRAWER_FOOTNOTE))
     out.append(showcase(
         "25_trans_artery.png", P["show"] / "trans_artery_50.png",
         [RN("TRANSITION", size=27, weight="heavy", tracking=2.2, color=HOT),
-         RN("   Artery Wipe  ·  Organic Liquid Curtain  ·  64 FPS", size=32, weight="bold", color="#FFFFFFE6")],
+         RN("   Artery Wipe  ·  Organic Liquid Curtain  ·  62 FPS", size=32, weight="bold", color="#FFFFFFE6")],
         "CH 6 · ENGINE TRANSITION · 02 / 06", "Artery\nWipe",
-        "An organic liquid curtain sweeps the screen with a noise-warped glowing edge — 64 FPS at full 2560×1664.",
-        ["ORGANIC CURTAIN", "64 FPS", "AUTO ON SWAP"],
-        [("Transition 2 of 6", "Plays automatically on every shader swap.", CRIMSON),
+        "An organic liquid curtain sweeps the screen with a noise-warped glowing edge — 62 FPS at 2560×1664.",
+        ["ORGANIC CURTAIN", "62 FPS", "AUTO ON SWAP"],
+        [("Transition 2 of 6", "Plays automatically on every shader swap (Vanilla → BSL).", CRIMSON),
          ("Noise-warped edge", "Liquid crimson curtain with an incandescent rim.", ORANGE),
-         ("64 FPS", "Measured while capturing the transition at 2560×1664.", EMER)]))
+         ("62 FPS live", "Measured in-frame while capturing at full 2560×1664.", EMER)]))
     out.append(showcase(
         "26_trans_iris.png", P["show"] / "trans_iris_50.png",
         [RN("TRANSITION", size=27, weight="heavy", tracking=2.2, color=HOT),
-         RN("   Iris Portal  ·  Radial Lens Aperture  ·  70 FPS", size=32, weight="bold", color="#FFFFFFE6")],
+         RN("   Iris Portal  ·  Radial Lens Aperture  ·  50 FPS", size=32, weight="bold", color="#FFFFFFE6")],
         "CH 6 · ENGINE TRANSITION · 03 / 06", "Iris\nPortal",
-        "A radial lens aperture opens from the centre of the screen to the corners — 70 FPS at full 2560×1664.",
-        ["RADIAL APERTURE", "70 FPS", "AUTO ON SWAP"],
-        [("Transition 3 of 6", "Plays automatically on every shader swap.", CRIMSON),
-         ("Radial lens aperture", "Opens from the centre of the screen to the corners.", VIOLET),
-         ("70 FPS", "Measured while capturing the transition at 2560×1664.", EMER)]))
+        "A radial lens aperture opens from the centre of the screen — Vanilla → Photon at 50 FPS during capture.",
+        ["RADIAL APERTURE", "50 FPS", "AUTO ON SWAP"],
+        [("Transition 3 of 6", "Plays automatically on every shader swap (Vanilla → Photon).", CRIMSON),
+         ("Radial lens aperture", "Opens from the centre with a glowing crimson ring.", VIOLET),
+         ("50 FPS live", "Measured in-frame while capturing at full 2560×1664.", EMER)]))
     out.append(showcase(
         "27_trans_dissolve.png", P["show"] / "trans_dissolve_50.png",
         [RN("TRANSITION", size=27, weight="heavy", tracking=2.2, color=HOT),
-         RN("   Dissolve  ·  Worley / fBM Morph  ·  90 FPS", size=32, weight="bold", color="#FFFFFFE6")],
+         RN("   Dissolve  ·  Worley / fBM Dual-Pack Morph  ·  33 FPS*", size=32, weight="bold", color="#FFFFFFE6")],
         "CH 6 · ENGINE TRANSITION · 04 / 06", "Dissolve",
-        "Worley and fBM noise threshold morph with an incandescent hot edge band — 90 FPS at full 2560×1664.",
-        ["WORLEY / fBM", "90 FPS", "AUTO ON SWAP"],
+        "Worley and fBM noise threshold morph with an incandescent edge band — Complementary → Insanity.",
+        ["WORLEY / fBM", "DUAL-PACK", "AUTO ON SWAP"],
         [("Transition 4 of 6", "Plays automatically on every shader swap.", CRIMSON),
-         ("Worley / fBM morph", "Noise threshold morph with a hot edge band.", AMBER),
-         ("90 FPS", "Measured while capturing the transition at 2560×1664.", EMER)]))
+         ("Worley / fBM morph", "Noise threshold morph with a hot crimson edge band.", AMBER),
+         ("33 FPS* capture", "Dual-pack transition captured at full 2560×1664 Retina.", EMER)],
+        footnote=DRAWER_FOOTNOTE))
     out.append(showcase(
         "28_night_photon.png", P["show"] / "night_photon.png",
         [RN("SHOWCASE", size=27, weight="heavy", tracking=2.2, color=TEAL),
-         RN("   Photon  ·  Midnight Aurora Borealis & Glowing Village", size=32, weight="bold", color="#FFFFFFE6")],
+         RN("   Photon  ·  Midnight Aurora Borealis & Starry Night", size=32, weight="bold", color="#FFFFFFE6")],
         "CH 6 · SHADER SHOWCASE · NIGHT", "Midnight\nAurora",
-        "Photon runs natively on Bloodstream: aurora borealis overhead, a lit village and clear water below.",
+        "Photon runs natively on Bloodstream v3: emerald aurora borealis overhead, crisp moonlight shadows below.",
         ["PHOTON", "AURORA BOREALIS", "NIGHT SKY"],
         [("Photon Shaders", "#04 on Modrinth — Iris failed to load this pack on macOS.", AMBER),
-         ("Aurora Borealis", "Animated night-sky bands and a glowing horizon.", TEAL),
-         ("Glowing Village", "Torch-lit houses and water reflections at midnight.", ORANGE)], top_icon_color=TEAL, kicker_color=TEAL))
+         ("Aurora Borealis", "Layered night-sky bands and stars above drifting clouds.", TEAL),
+         ("Moonlit Terrain", "Crisp directional shadows and distant warm village glow.", ORANGE)], top_icon_color=TEAL, kicker_color=TEAL))
     out.append(showcase(
         "29_sunset_solas.png", P["show"] / "sunset_solas.png",
         [RN("SHOWCASE", size=27, weight="heavy", tracking=2.2, color=ROSE),
          RN("   Solas  ·  Rose-Gold Sunset", size=32, weight="bold", color="#FFFFFFE6")],
         "CH 6 · SHADER SHOWCASE · SUNSET", "Rose-Gold\nSunset",
-        "Solas renders a rose-gold sunset with soft clouds and warm haze — a pack Iris cannot load on macOS.",
+        "Solas renders a vivid rose-gold sunset with soft clouds and warm haze — a pack Iris cannot load on macOS.",
         ["SOLAS", "ROSE-GOLD SUNSET", "#05 MODRINTH"],
         [("Solas Shader", "#05 on Modrinth — Iris hits a GL44 NullPointerException.", AMBER),
-         ("Rose-gold sky", "Warm sunset palette with layered soft clouds.", ROSE),
+         ("Rose-gold sky", "Warm sunset palette with layered soft clouds and round sun.", ROSE),
          ("Haze & light", "Atmospheric scattering across the whole horizon.", AMBER)], top_icon_color=ROSE, kicker_color=ROSE))
+    out.append(showcase(
+        "29b_noon_comp.png", P["show"] / "noon_comp.png",
+        [RN("SHOWCASE", size=27, weight="heavy", tracking=2.2, color=SKY),
+         RN("   Complementary Reimagined  ·  Bright Noon HDR", size=32, weight="bold", color="#FFFFFFE6")],
+        "CH 6 · SHADER SHOWCASE · NOON", "Bright Noon\nHDR",
+        "Complementary Reimagined at midday: azure sky, crisp blocky clouds, soft atmospheric haze and shadows.",
+        ["COMPLEMENTARY", "NOON SKY", "HDR FORWARD+"],
+        [("MAE 15.0 · SSIM 0.8331", "+67.2% MAE reduction vs vanilla with zero visual flags.", EMER),
+         ("Blocky Clouds", "Iconic Reimagined cloud silhouettes over bright blue sky.", SKY),
+         ("109.7 FPS cool", "74.7 avg / 88.5 med sustained · 5.3× / 3.6× vs Iris.", AMBER)], top_icon_color=SKY, kicker_color=SKY))
     return out
 
 
@@ -1298,36 +1617,37 @@ def build_tour_frames():
         rec = BY_RANK[rank]
         slug = rec["slug"]
         shot = P["bs_pulse"] / f"bs_{rank:02d}_{slug}_pulse.png"
-        fps = rec["bs_pulse_avg_fps"]
+        fps = bs_avg(rank)
+        med = bs_med(rank)
         name = f"tour_{i + 1:02d}.png"
         sl = Slide(name, "#06060B")
         sl.add(img(shot, 0, 0, W, H, focus=(0.5, 0.52)))
         top_scrim(sl, 230, "#000000E0")
-        sl.add(rect(0, 1210, W, 230, gradient=grad([(0, "#03030800"), (0.6, "#030308B8"), (1, "#030308F0")], "v")))
+        sl.add(rect(0, 1080, W, 360, gradient=grad([(0, "#03030800"), (0.55, "#030308B8"), (1, "#030308F0")], "v")))
         sl.add(pill("tc", 1720, 34, runs=[
             RN("INSTANT 0.002 ms SWAP", size=33, weight="black", tracking=1.0, color=TEXT),
             RN("   ·   All 30 Modrinth Top-30 Shaders   ·   ", size=31, weight="semibold", color="#FFFFFFB8"),
             RN(f"#{rank:02d} {SHORT_NAMES[rank]}", size=33, weight="black", color=TEXT),
             RN("   ·   ", size=31, weight="bold", color="#FFFFFF66"),
-            RN(f"{fps:.0f} FPS", font=FONT_MONO, size=33, weight="bold", color=EMER),
+            RN(f"{fps:.1f} / {med:.1f} FPS", font=FONT_MONO, size=31, weight="bold", color=EMER),
         ], size=33, weight="bold", padX=40, padY=20, fill="#09090FF5", border="#FFFFFF33", icon="dot", iconColor=CRIMSON,
             iconSize=24, iconGap=16, shadow=SHADOW_PILL))
-        # bottom-left info pill
-        sl.add(pill("bl", 44, H - 36, runs=[
+        # bottom-left info pill (lifted +105 px to clear playback controls)
+        sl.add(pill("bl", 44, H - 145, runs=[
             RN(f"RANK #{rank:02d} / 30", font=FONT_MONO, size=24, weight="bold", color="#FFFFFFE6"),
-            RN("   ·   Bloodstream Pulse · 12 Chunks · 2560×1664 Retina · sustained sweep avg FPS", size=24, weight="semibold", color="#FFFFFFA6"),
+            RN("   ·   Bloodstream v3 Pulse · 12 Chunks · 2560×1664 Retina · sustained avg / med FPS", size=24, weight="semibold", color="#FFFFFFA6"),
         ], padX=28, padY=14, fill="#09090FEB", border="#FFFFFF2E", shadow=SHADOW_PILL))
-        # bottom-right progress
-        bx, by, bw_ = 2846, 1366, 550
+        # bottom-right progress (lifted to match)
+        bx, by, bw_ = 2846, 1261, 550
         sl.add(txt(bx, by - 42, bw_, 30, runs=[RN("INSTANT SWAP TOUR", size=21, weight="heavy", tracking=2.0, color="#FFFFFF80")],
                    valign="center"))
         sl.add(txt(bx, by - 42, bw_, 30, runs=[RN(f"{i + 1:02d} / {n}", font=FONT_MONO, size=24, weight="bold", color=TEXT)],
                    align="right", valign="center"))
         sl.add(rect(bx, by, bw_, 12, radius=6, fill="#FFFFFF2E"))
         sl.add(rect(bx, by, bw_ * (i + 1) / n, 12, radius=6, gradient=grad([(0, "#E11D48"), (1, "#FB7185")], "h")))
-        # side rank block (left-middle) for dynamism
-        sl.add(rect(44, 1118, 330, 96, radius=24, fill="#09090FEB", stroke="#FFFFFF2E", sw=1.5, shadow=SHADOW_PILL))
-        sl.add(txt(74, 1130, 290, 72, runs=[RN(f"#{rank:02d}", font=FONT_MONO, size=50, weight="black", color=HOT),
+        # side rank block (lifted above bottom pill)
+        sl.add(rect(44, 1098, 330, 96, radius=24, fill="#09090FEB", stroke="#FFFFFF2E", sw=1.5, shadow=SHADOW_PILL))
+        sl.add(txt(74, 1110, 290, 72, runs=[RN(f"#{rank:02d}", font=FONT_MONO, size=50, weight="black", color=HOT),
                                             RN("  / 30", font=FONT_MONO, size=26, weight="bold", color="#FFFFFF66")], valign="center"))
         slides.append(sl)
     return slides
@@ -1335,23 +1655,26 @@ def build_tour_frames():
 
 # ================================================================ CH 7 — TABLE & OUTRO
 def build_table():
+    st_agg = agg_stats()
     sl = Slide("30_table_30.png", "#06060C")
     sl.add(radial(-300, -420, 1900, 1100, [(0, "#FF2D5526"), (1, "#FF2D5500")]))
     sl.add(radial(1900, -420, 1900, 1000, [(0, "#6366F124"), (1, "#6366F100")]))
-    kicker(sl, 64, 26, "CH 7 · FULL RANKED RESULTS · MODRINTH TOP 30 · REAL MEASURED DATA", size=23)
-    sl.add(txt(64, 52, 1800, 72, runs=[RN("All 30 Shaders", size=58, weight="black", tracking=-1.5, color=TEXT),
-                                       RN("  —  Iris vs Bloodstream", size=58, weight="black", tracking=-1.5, color=HOT)],
+    kicker(sl, 64, 26, "CH 7 · FULL RANKED RESULTS · MODRINTH TOP 30 · BLOODSTREAM v3 HDR FORWARD+", size=23)
+    sl.add(txt(64, 52, 1400, 72, runs=[RN("All 30 Shaders", size=56, weight="black", tracking=-1.5, color=TEXT),
+                                       RN("  —  Iris vs BS v3", size=56, weight="black", tracking=-1.5, color=HOT)],
                valign="center"))
-    sl.add(flow(1700, 56, 1676, 68, [
-        pill("cl", 0, 0, runs=[RN("Iris OK ", size=24, weight="bold", color="#FFFFFFD9"), RN("15", font=FONT_MONO, size=25, weight="bold", color=EMER)],
-             padX=22, padY=14, fill="#34D39917", border="#34D3994D", shadow=None, icon="dot", iconColor=EMER, iconSize=17, iconGap=11),
-        pill("cl", 0, 0, runs=[RN("Iris FAIL ", size=24, weight="bold", color="#FFFFFFD9"), RN("10", font=FONT_MONO, size=25, weight="bold", color=AMBER)],
-             padX=22, padY=14, fill="#FBBF2417", border="#FBBF244D", shadow=None, icon="dot", iconColor=AMBER, iconSize=17, iconGap=11),
-        pill("cl", 0, 0, runs=[RN("Iris CRASH ", size=24, weight="bold", color="#FFFFFFD9"), RN("5", font=FONT_MONO, size=25, weight="bold", color="#FF6B6B")],
-             padX=22, padY=14, fill="#FF375F17", border="#FF375F4D", shadow=None, icon="dot", iconColor="#FF6B6B", iconSize=17, iconGap=11),
-        pill("cl", 0, 0, runs=[RN("Bloodstream ", size=24, weight="bold", color="#FFFFFFD9"), RN("30 / 30 OK", font=FONT_MONO, size=25, weight="bold", color=EMER)],
-             padX=22, padY=14, fill="#34D3991F", border="#34D39966", shadow=None, icon="badge", iconColor=EMER, iconGlyph="✓",
-             iconGlyphColor="#052E1F", iconSize=22, iconGap=10),
+    sl.add(flow(1260, 56, 2116, 68, [
+        pill("cl", 0, 0, runs=[RN("OK ", size=23, weight="bold", color="#FFFFFFD9"), RN(str(len(IRIS_OK_PACKS)), font=FONT_MONO, size=24, weight="bold", color=EMER)],
+             padX=20, padY=13, fill="#34D39917", border="#34D3994D", shadow=None, icon="dot", iconColor=EMER, iconSize=16, iconGap=10),
+        pill("cl", 0, 0, runs=[RN("GL 4.1 FAIL ", size=23, weight="bold", color="#FFFFFFD9"), RN(str(len(IRIS_GL41_FAILS)), font=FONT_MONO, size=24, weight="bold", color=AMBER)],
+             padX=20, padY=13, fill="#FBBF2417", border="#FBBF244D", shadow=None, icon="dot", iconColor=AMBER, iconSize=16, iconGap=10),
+        pill("cl", 0, 0, runs=[RN("Reload CFS ", size=23, weight="bold", color="#FFFFFFD9"), RN(str(len(IRIS_CFS_FAILS)), font=FONT_MONO, size=24, weight="bold", color=ORANGE)],
+             padX=20, padY=13, fill="#FB923C17", border="#FB923C4D", shadow=None, icon="dot", iconColor=ORANGE, iconSize=16, iconGap=10),
+        pill("cl", 0, 0, runs=[RN("SIGSEGV ", size=23, weight="bold", color="#FFFFFFD9"), RN(str(len(IRIS_CRASH_PACKS)), font=FONT_MONO, size=24, weight="bold", color="#FF6B6B")],
+             padX=20, padY=13, fill="#FF375F17", border="#FF375F4D", shadow=None, icon="dot", iconColor="#FF6B6B", iconSize=16, iconGap=10),
+        pill("cl", 0, 0, runs=[RN("BS v3 ", size=23, weight="bold", color="#FFFFFFD9"), RN("30 / 30 OK", font=FONT_MONO, size=24, weight="bold", color=EMER)],
+             padX=20, padY=13, fill="#34D3991F", border="#34D39966", shadow=None, icon="badge", iconColor=EMER, iconGlyph="✓",
+             iconGlyphColor="#052E1F", iconSize=21, iconGap=9),
     ], gap=10, align="right"))
 
     colW, gap = 1642, 28
@@ -1362,8 +1685,8 @@ def build_table():
     rowH = 70
     headers = [
         ("RANK", 22, 62, "left"),
-        ("PACK", 86, 436, "left"),
-        ("IRIS 1.8.12", 528, 260, "left"),
+        ("PACK", 86, 446, "left"),
+        ("IRIS 1.8.12", 548, 240, "left"),
         ("BLOODSTREAM AVG / MED", 800, 266, "left"),
         ("SPEEDUP", 1178, 102, "right"),
         ("SSIM", 1288, 98, "right"),
@@ -1388,7 +1711,10 @@ def build_table():
         x0 = xs[col]
         y = rowY0 + row * rowStep
         st = rec["iris_status"]
-        fg, bg_, bd, _ = status_style[st]
+        if st == "FAIL" and "ClosedFileSystem" in rec.get("iris_error", ""):
+            fg, bg_, bd = ORANGE, "#FB923C1F", "#FB923C4D"
+        else:
+            fg, bg_, bd, _ = status_style[st]
         sl.add(rect(x0, y, colW, rowH, radius=16, fill="#FFFFFF08" if row % 2 == 0 else "#FFFFFF03", stroke="#FFFFFF0D", sw=1.2))
         sl.add(rect(x0 + 8, y + 18, 5, rowH - 36, radius=2.5, fill=fg, alpha=0.85))
         # rank
@@ -1396,14 +1722,14 @@ def build_table():
         sl.add(txt(x0 + 24, y, 60, rowH, s=f"#{rk:02d}", font=FONT_MONO, size=25, weight="bold",
                    color=rank_colors.get(rk, "#FFFFFF73"), valign="center"))
         # pack name
-        sl.add(txt(x0 + 88, y, 436, rowH, s=rec["title"], size=24.5, weight="semibold", color="#FFFFFFF0", valign="center", truncate=True))
+        sl.add(txt(x0 + 88, y, 444, rowH, s=rec["title"], size=24, weight="semibold", color="#FFFFFFF0", valign="center", truncate=True))
         # iris cell
-        ix = x0 + 530
+        ix = x0 + 550
         if st == "OK":
             chipw = 58
             sl.add(rect(ix, y + 20, chipw, 30, radius=10, fill=bg_, stroke=bd, sw=1.2))
             sl.add(txt(ix, y + 20, chipw, 30, s="OK", font=FONT_MONO, size=19, weight="bold", color=fg, align="center", valign="center"))
-            sl.add(txt(ix + chipw + 12, y, 190, rowH, runs=[RN(f"{rec['iris_fps']:.1f}", font=FONT_MONO, size=26, weight="bold", color=TEXT),
+            sl.add(txt(ix + chipw + 12, y, 174, rowH, runs=[RN(f"{rec['iris_fps']:.1f}", font=FONT_MONO, size=26, weight="bold", color=TEXT),
                                                              RN(" FPS", font=FONT_MONO, size=20, weight="medium", color="#FFFFFF73")],
                        valign="center"))
         else:
@@ -1411,16 +1737,18 @@ def build_table():
             chipw = 74 if st == "FAIL" else 88
             sl.add(rect(ix, y + 20, chipw, 30, radius=10, fill=bg_, stroke=bd, sw=1.2))
             sl.add(txt(ix, y + 20, chipw, 30, s=lab, font=FONT_MONO, size=19, weight="bold", color=fg, align="center", valign="center"))
-            sl.add(txt(ix + chipw + 10, y, 160, rowH, s=IRIS_REASON[rk], font=FONT_MONO, size=20, weight="medium", color="#FFFFFF8A", valign="center"))
+            sl.add(txt(ix + chipw + 10, y, 160, rowH, s=IRIS_REASON[rk], font=FONT_MONO, size=17.0, weight="medium", color="#FFFFFF8A", valign="center", truncate=True))
         # bs avg / med
         bx = x0 + 802
-        sl.add(txt(bx, y, 258, rowH, runs=[RN(f"{rec['bs_pulse_avg_fps']:.1f}", font=FONT_MONO, size=25, weight="bold", color=TEXT),
+        sl.add(txt(bx, y, 258, rowH, runs=[RN(f"{bs_avg(rk):.1f}", font=FONT_MONO, size=25, weight="bold", color=TEXT),
                                             RN(" / ", font=FONT_MONO, size=21, weight="medium", color="#FFFFFF59"),
-                                            RN(f"{rec['bs_pulse_med_fps']:.1f}", font=FONT_MONO, size=23, weight="medium", color="#FFFFFF9E")],
+                                            RN(f"{bs_med(rk):.1f}", font=FONT_MONO, size=23, weight="medium", color="#FFFFFF9E")],
                    valign="center"))
         # speedup
         if st == "OK" and rec.get("speedup_vs_iris"):
-            sl.add(txt(x0 + 1178 - 104, y, 104, rowH, s=f"{rec['speedup_vs_iris']:.1f}×", font=FONT_MONO, size=25, weight="bold", color=EMER, align="right", valign="center"))
+            sp_val = bs_avg(rk) / float(rec["iris_fps"])
+            sp_col = EMER if sp_val >= 1.0 else AMBER
+            sl.add(txt(x0 + 1178 - 104, y, 104, rowH, s=f"{sp_val:.1f}×", font=FONT_MONO, size=25, weight="bold", color=sp_col, align="right", valign="center"))
         else:
             sl.add(txt(x0 + 1178 - 104, y, 104, rowH, s="—", font=FONT_MONO, size=24, weight="medium", color="#FFFFFF45", align="right", valign="center"))
         # ssim
@@ -1437,11 +1765,14 @@ def build_table():
 
     fy = rowY0 + 15 * rowStep + 8
     sl.add(txt(64, fy, 3312, 30,
-               s="Avg / Med = sustained 30-pack sweep · Bloodstream Pulse · 12 chunks · 2560×1664 Retina   ·   Speedup = sweep mean FPS ÷ Iris FPS   ·   SSIM vs Iris 1.8.12 (15 Iris-working packs)   ·   Size: original Modrinth zip → compiled .blood atlas",
-               size=21, weight="medium", color="#FFFFFF6B", align="center", valign="center"))
+               s=(f"30-pack mean: {st_agg['bs_avg_mean']:.1f} avg / ~{st_agg['bs_med_mean']:.0f} med FPS sust. "
+                  f"(cool {st_agg['bs_cool_min']:.0f}–{st_agg['bs_cool_max']:.1f} · Flash {st_agg['flash_avg_min']:.0f}–{st_agg['flash_avg_max']:.0f} avg / {st_agg['flash_med_min']:.0f}–{st_agg['flash_med_max']:.0f} med)  ·  "
+                  f"Iris OK (15): {st_agg['iris_avg_mean']:.1f} avg / {st_agg['iris_avg_med']:.1f} med  ·  "
+                  f"Mean MAE {st_agg['mae_mean']:.2f} · SSIM {st_agg['ssim_mean']:.4f} · +{st_agg['red_mean']:.1f}% (+{st_agg['red_no_vaa']:.1f}% excl. VanillAA)"),
+               size=20, weight="semibold", color="#FFFFFF80", align="center", valign="center"))
     sl.add(txt(64, fy + 34, 3312, 28,
-               s="Iris FPS is shown only when the pack loaded (OK). FAIL / CRASH rows show the real Iris failure cause; Bloodstream runs all 30.",
-               size=21, weight="medium", color="#FFFFFF59", align="center", valign="center"))
+               s="Iris 15 OK · 4 GL 4.1 FAIL (#04, #05, #15, #18) · 6 reload ClosedFileSystemException (#08, #23, #24, #26, #28, #30) · 5 SIGSEGV CRASH.  Size: original Modrinth zip → .blood file.",
+               size=20, weight="medium", color="#FFFFFF5C", align="center", valign="center"))
     return sl
 
 
@@ -1455,21 +1786,33 @@ def build_outro():
     sl.add(txt(170, 104, 3100, 186, s="BLOODSTREAM", size=178, weight="black", tracking=-4.0, align="center", valign="center",
                gradient=grad([(0, "#FFFFFF"), (0.6, "#FFE4EA"), (1, "#FF9DB2")], "v"),
                shadow={"blur": 60, "dx": 0, "dy": 18, "color": "#FF2D5555"}))
-    sl.add(txt(420, 300, 2600, 46, s="Standalone Minecraft 1.21.1 Shader Mod Loader & Compiler  ·  Blood 0.0.13",
+    sl.add(txt(420, 300, 2600, 46, s="Standalone Minecraft 1.21.1 Shader Mod Loader & Compiler  ·  v3 HDR Forward+  ·  Blood 0.0.13",
                size=33, weight="medium", color="#FFFFFFB3", align="center", valign="center"))
 
+    st = agg_stats()
+    zb = pack_zip_bytes()
+    z_kib = zb / 1024.0
+    z_ratio = (st["orig_zip_mb"] * 1e6) / zb
+    nf_mib = jar_size_mib("neoforge")
+    fb_mib = jar_size_mib("fabric")
+    fg_mib = jar_size_mib("forge")
+
     cards = [
-        ("PACK FOOTPRINT", [RN("108 ", color=TEXT), RN("KB", color=EMER, size=62)], 96,
-         "all 30 packs", "vs 112.8 MB original zips", "1,040× SMALLER", [(0, "#047857"), (1, "#34D399")], "#FFFFFF",
-         "All 30 compiled Bloodstream packs vs the 30 original Modrinth zips (over 10,000 GLSL files)."),
-        ("SELF-CONTAINED JAR", [RN("1.7 ", color=TEXT), RN("MB", color=AMBER, size=62)], 96,
-         "mod JAR", "vs 80.1 MB unpacked", "47× SMALLER", [(0, "#B45309"), (1, "#FBBF24")], "#0B0B12",
-         "One mod JAR with the native Blood library inside — 47× smaller than the unpacked Iris footprint."),
-        ("BLOOD 0.0.13 COMPILER", [RN("40 ", color=TEXT), RN("ms", color=ROSE, size=62)], 96,
-         "30-pack compile · 218.6 ns/frame", "bit-exact evaluation", "0 / 2,976 BIT MISMATCHES", [(0, "#9F1239"), (1, "#FF375F")], "#FFFFFF",
-         "Compiles all 30 packs into one atlas in 40 ms; the compiler suite passes 0 / 2,976 bit mismatches."),
+        ("PACK FOOTPRINT", [RN(f"{z_kib:.1f} ", color=TEXT), RN("KiB", color=EMER, size=60)], 94,
+         "30-pack zip bundle", f"vs {st['orig_zip_mb']:.1f} MB original zips", f"{z_ratio:,.0f}× SMALLER",
+         [(0, "#047857"), (1, "#34D399")], "#FFFFFF",
+         f"All 30 compiled packs ({z_kib:.1f} KiB zip, {st['blood_kb_sum']:.1f} KB raw .blood) vs {st['orig_zip_mb']:.1f} MB of Modrinth zips."),
+        ("SELF-CONTAINED JAR", [RN(f"{nf_mib:.2f} ", color=TEXT), RN("MiB", color=AMBER, size=60)], 94,
+         "NeoForge mod JAR", f"Fabric {fb_mib:.2f} MiB · Forge {fg_mib:.2f} MiB", "3 LOADERS · ZERO IRIS",
+         [(0, "#B45309"), (1, "#FBBF24")], "#0B0B12",
+         f"NeoForge {nf_mib:.2f} MiB · Fabric {fb_mib:.2f} MiB · Forge {fg_mib:.2f} MiB — self-contained with the native Blood library inside."),
+        ("BLOOD 0.0.13 COMPILER", [RN("22 ", color=TEXT), RN("ms", color=ROSE, size=60)], 94,
+         "32-slot atlas compile", "19 bshader_* native exports", "0 / 2,976 BIT MISMATCHES",
+         [(0, "#9F1239"), (1, "#FF375F")], "#FFFFFF",
+         "Compiles all 30 packs into a 32-slot atlas in 22 ms · 19 bshader_* exports · 0 / 2,976 bit mismatches."),
         ("MULTI-LOADER", [RN("Multi-", color=TEXT), RN("Loader", color=SKY)], 84,
-         "one Blood shader core", "NeoForge · Fabric/Quilt · Forge · Paper", "WINDOWS RTX READY", [(0, "#0369A1"), (1, "#38BDF8")], "#FFFFFF",
+         "one v3 HDR Forward+ core", "NeoForge · Fabric/Quilt · Forge · Paper", "WINDOWS RTX READY",
+         [(0, "#0369A1"), (1, "#38BDF8")], "#FFFFFF",
          "NeoForge, Fabric/Quilt, Forge and the Paper companion plugin — Windows build script ready for RTX rigs."),
     ]
     cx0, cy0, cw, gap, ch = 96, 384, 794, 24, 498
@@ -1480,20 +1823,22 @@ def build_outro():
         sl.add(txt(x + 46, cy0 + 34, cw - 92, 34, s=kick, size=24, weight="heavy", tracking=2.4, color=HOT, valign="center"))
         sl.add(txt(x + 46, cy0 + 78, cw - 92, 116, runs=vrun, size=vsize, weight="black", tracking=-2.0, valign="center"))
         sl.add(txt(x + 46, cy0 + 196, cw - 92, 36, s=sub, size=28, weight="bold", color="#FFFFFFD9", valign="center"))
-        sl.add(txt(x + 46, cy0 + 232, cw - 92, 32, s=sub2, size=23, weight="medium", color=MUTED, valign="center"))
-        sl.add(pill("tl", x + 46, cy0 + 278, s=chip_txt, size=27, weight="heavy", tracking=0.8, color=chip_fg, padX=26, padY=13,
+        sl.add(txt(x + 46, cy0 + 232, cw - 92, 32, s=sub2, size=22.5, weight="medium", color=MUTED, valign="center"))
+        sl.add(pill("tl", x + 46, cy0 + 278, s=chip_txt, size=26, weight="heavy", tracking=0.8, color=chip_fg, padX=24, padY=13,
                     bgGradient=grad(cgrad, "diag"), border="#FFFFFF33", sw=1.5,
                     shadow={"blur": 24, "dx": 0, "dy": 8, "color": "#00000073"}))
-        sl.add(txt(x + 46, cy0 + 356, cw - 92, 112, s=desc, size=25, weight="medium", color="#FFFFFFAD", wrap=True, lineGap=5, lineHeight=34))
+        sl.add(txt(x + 46, cy0 + 356, cw - 92, 112, s=desc, size=24.5, weight="medium", color="#FFFFFFAD", wrap=True, lineGap=5, lineHeight=33))
 
     # Scoreline strip
-    sx, sy, sw_, sh_ = 96, 934, 3248, 184
+    sx, sy, sw_, sh_ = 96, 930, 3248, 184
     sl.add(rect(sx, sy, sw_, sh_, radius=36, fill="#0B0B15E6", stroke="#FFFFFF1C", sw=1.5, shadow=SHADOW_CARD))
     cells = [
         ("BLOODSTREAM PACKS RUN", [RN("30 / 30", color=EMER)], "every Modrinth top-30 pack loads & renders"),
-        ("IRIS PACKS RUN ON macOS", [RN("15 / 30", color=AMBER)], "10 FAIL to compile · 5 CRASH the JVM"),
-        ("SUSTAINED MEAN FPS", [RN("105.5", color=TEXT), RN(" vs ", size=30, color="#FFFFFF66"), RN("33.3", size=40, color="#FFFFFFA6")], "30-pack sweep · Bloodstream vs the 15 Iris-working packs"),
-        ("MEAN SSIM · 15 PACKS", [RN("0.7578", color=EMER)], "pixel similarity against Iris 1.8.12 output"),
+        ("IRIS PACKS ON macOS", [RN("15 / 30", color=AMBER)], f"{len(IRIS_GL41_FAILS)} GL 4.1 · {len(IRIS_CFS_FAILS)} reload CFS · {len(IRIS_CRASH_PACKS)} SIGSEGV crash"),
+        ("SUSTAINED MEAN FPS", [RN(f"{st['bs_avg_mean']:.1f}", color=TEXT), RN(" vs ", size=28, color="#FFFFFF66"), RN(f"{st['iris_avg_mean']:.1f}", size=38, color="#FFFFFFA6")],
+         f"~{st['bs_med_mean']:.0f} med · cool {st['bs_cool_min']:.0f}–{st['bs_cool_max']:.1f} · Flash {st['flash_avg_min']:.0f}–{st['flash_avg_max']:.0f}"),
+        ("MEAN DIFF · 15 PACKS", [RN(f"MAE {st['mae_mean']:.2f}", color=EMER)],
+         f"SSIM {st['ssim_mean']:.4f} · +{st['red_mean']:.1f}% (+{st['red_no_vaa']:.1f}% no VAA) · {st['flagship_zero']}/{st['flagship_total']} 0-flag"),
     ]
     cwid = sw_ / 4
     for i, (lab, vrun, sub) in enumerate(cells):
@@ -1501,13 +1846,13 @@ def build_outro():
         if i > 0:
             sl.add(line(x, sy + 42, x, sy + sh_ - 42, "#FFFFFF14", 1.5))
         sl.add(txt(x + 16, sy + 28, cwid - 32, 28, s=lab, size=21, weight="heavy", tracking=1.8, color="#FFFFFF7A", align="center", valign="center"))
-        sl.add(txt(x + 12, sy + 62, cwid - 24, 66, runs=vrun, size=52, weight="black", tracking=-1.0, align="center", valign="center"))
-        sl.add(txt(x + 16, sy + 134, cwid - 32, 30, s=sub, size=22, weight="medium", color="#FFFFFF8A", align="center", valign="center"))
+        sl.add(txt(x + 12, sy + 62, cwid - 24, 66, runs=vrun, size=50, weight="black", tracking=-1.0, align="center", valign="center"))
+        sl.add(txt(x + 12, sy + 134, cwid - 24, 30, s=sub, size=20.5, weight="medium", color="#FFFFFF8A", align="center", valign="center"))
 
-    sl.add(txt(170, 1300, 3100, 38,
-               s="Mean SSIM 0.7578 across 15 Iris-working packs  ·  30/30 Bloodstream OK  ·  Apple M4 MacBook Air 2560×1664 Retina",
-               size=26, weight="semibold", color="#FFFFFF8A", align="center", valign="center"))
-    sl.add(txt(170, 1356, 3100, 30, s="BLOODSTREAM  ·  STANDALONE  ·  ZERO IRIS  ·  MINECRAFT 1.21.1", size=22, weight="heavy",
+    sl.add(txt(170, 1218, 3100, 38,
+               s=f"Mean MAE {st['mae_mean']:.2f} · SSIM {st['ssim_mean']:.4f} across 15 Iris-OK packs  ·  {st['flagship_zero']}/{st['flagship_total']} flagship zero flags  ·  Apple M4 MacBook Air 2560×1664 Retina",
+               size=25, weight="semibold", color="#FFFFFF8A", align="center", valign="center"))
+    sl.add(txt(170, 1272, 3100, 30, s="BLOODSTREAM v3  ·  HDR FORWARD+  ·  STANDALONE  ·  ZERO IRIS  ·  MINECRAFT 1.21.1", size=22, weight="heavy",
                tracking=3.2, color=HOT, align="center", valign="center"))
     return sl
 
@@ -1516,27 +1861,56 @@ def build_outro():
 # (key, nominal seconds).  Keys: slide filename, "@wave" (30 frames x2 @12fps), "@tour" (24 frames x0.25s)
 PLAN = [
     ("01_hero.png", 12.0), ("02_hero_vanilla.png", 10.0),
-    # CH 2 — 8 side-by-side A/B slides
-    ("03_ab_01_comp.png", 5.5), ("04_ab_02_unbound.png", 5.5), ("05_ab_03_bsl.png", 5.5), ("06_ab_19_spook.png", 5.5),
-    ("07_ab_25_bslclassic.png", 5.5), ("08_ab_06_bliss.png", 5.5), ("09_ab_10_sdv.png", 5.5), ("10_ab_16_hysteria.png", 5.5),
+    # CH 2 — 9 side-by-side A/B slides (incl. honest #09 Mellow)
+    ("03_ab_01_comp.png", 6.0), ("04_ab_02_unbound.png", 5.5), ("05_ab_03_bsl.png", 6.0), ("06_ab_19_spook.png", 5.0),
+    ("07_ab_25_bslclassic.png", 5.0), ("08_ab_06_bliss.png", 5.0), ("08b_ab_09_mellow.png", 5.5),
+    ("09_ab_10_sdv.png", 5.0), ("10_ab_16_hysteria.png", 5.0),
     # CH 3 — 32-chunk render distance
-    ("11_rd32_comp.png", 7.0), ("12_rd32_makeup.png", 6.5), ("13_rd32_bsl.png", 6.5),
-    # CH 4 — architecture + pixel diff
-    ("14_arch_bars.png", 14.0), ("15_pixel_diff_triptych.png", 14.0),
+    ("11_rd32_comp.png", 7.5), ("12_rd32_makeup.png", 6.5), ("13_rd32_bsl.png", 6.5),
+    # CH 4 — architecture + pixel diff triptychs (#01 Comp + #03 BSL)
+    ("14_arch_bars.png", 15.0), ("15_pixel_diff_triptych.png", 10.0), ("15b_pixel_diff_bsl.png", 10.0),
     # CH 5 — macOS compatibility
-    ("16_fail_photon.png", 7.0), ("17_fail_solas.png", 7.0), ("18_crash_bloop.png", 7.0), ("19_better_insanity.png", 7.0),
+    ("16_fail_photon.png", 7.5), ("17_fail_solas.png", 7.0), ("18_crash_bloop.png", 7.5), ("19_better_insanity.png", 7.0),
     # CH 6 — UX showcase
-    ("20_drawer_packs.png", 3.5), ("21_drawer_knobs.png", 3.5), ("22_drawer_fx.png", 3.5), ("23_drawer_bench.png", 3.0),
-    ("24_split_solas_insanity.png", 3.0),
-    ("@wave", 5.0),
-    ("25_trans_artery.png", 2.0), ("26_trans_iris.png", 2.0), ("27_trans_dissolve.png", 2.0),
-    ("28_night_photon.png", 2.0), ("29_sunset_solas.png", 1.5),
+    ("20_drawer_packs.png", 3.5), ("21_drawer_knobs.png", 3.5), ("22_drawer_fx.png", 3.5), ("23_drawer_bench.png", 3.5),
+    ("24a_split_vanilla_comp.png", 3.0), ("24_split_solas_insanity.png", 3.0),
+    ("@wave", 5.5),
+    ("24b_trans_pulse.png", 2.0), ("25_trans_artery.png", 2.0), ("26_trans_iris.png", 2.0), ("27_trans_dissolve.png", 2.0),
+    ("28_night_photon.png", 2.5), ("29_sunset_solas.png", 2.0), ("29b_noon_comp.png", 2.0),
     ("@tour", 6.0),
     # CH 7 — table + outro
-    ("30_table_30.png", 13.0), ("31_outro.png", 10.0),
+    ("30_table_30.png", 15.0), ("31_outro.png", 12.0),
 ]
-KEYFRAMES = [("kf_01_hero.png", 5.0), ("kf_02_ab.png", 25.0), ("kf_03_arch.png", 92.0),
-             ("kf_04_drawer.png", 148.0), ("kf_05_table.png", 185.0)]
+KEYFRAME_TARGETS = [
+    ("kf_v3_01_hero.png", "01_hero.png"),
+    ("kf_v3_02_bsl.png", "05_ab_03_bsl.png"),
+    ("kf_v3_03_arch.png", "14_arch_bars.png"),
+    ("kf_v3_04_triptych.png", "15_pixel_diff_triptych.png"),
+    ("kf_v3_05_table.png", "30_table_30.png"),
+    ("kf_v3_06_outro.png", "31_outro.png"),
+]
+
+
+def resolve_keyframes(timeline, total):
+    starts = {}
+    durs = {}
+    cur = 0
+    for png, n, _, _ in timeline:
+        if png not in starts:
+            starts[png] = cur / FPS
+            durs[png] = n / FPS
+        else:
+            durs[png] += n / FPS
+        cur += n
+    out = []
+    for kf_name, slide_png in KEYFRAME_TARGETS:
+        if slide_png in starts:
+            t = starts[slide_png] + durs[slide_png] * 0.5
+        else:
+            t = 5.0
+        t = min(max(t, FADE_IN + 0.5), max(0.5, total - FADE_OUT - 1.5))
+        out.append((kf_name, round(t, 2)))
+    return out
 
 
 # ================================================================ BUILD SLIDES
@@ -1547,7 +1921,8 @@ def build_all_slides():
     slides.extend(build_ch2())
     slides.extend(build_ch3())
     slides.append(build_arch())
-    slides.append(build_triptych())
+    slides.append(build_triptych("15_pixel_diff_triptych.png", 1))
+    slides.append(build_triptych("15b_pixel_diff_bsl.png", 3))
     slides.extend(build_ch5())
     slides.extend(build_ch6())
     slides.extend(build_tour_frames())
@@ -1622,8 +1997,15 @@ def probe_duration(path):
 
 def ensure_audio():
     HANDOVER.mkdir(parents=True, exist_ok=True)
+    if not VOICE_MP3.exists() and VOICE_NORM.exists():
+        d = probe_duration(VOICE_NORM)
+        print(f"[audio] reusing existing {VOICE_NORM.name}: {d:.4f} s ({VOICE_MP3.name} not present)")
+        return d
+    af = ("silenceremove=start_periods=1:start_duration=0.05:start_threshold=-35dB:"
+          "stop_periods=-1:stop_duration=0.30:stop_threshold=-35dB:stop_silence=0.15,"
+          "atempo=1.22,loudnorm=I=-16:TP=-1.5:LRA=11")
     run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(VOICE_MP3),
-         "-af", "atempo=1.18,loudnorm=I=-16:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k", str(VOICE_NORM)])
+         "-af", af, "-c:a", "aac", "-b:a", "192k", str(VOICE_NORM)])
     d = probe_duration(VOICE_NORM)
     print(f"[audio] {VOICE_NORM.name}: {d:.4f} s")
     return d
@@ -1639,12 +2021,20 @@ def ensure_renderer():
 # ================================================================ MAIN
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--bs-dir", default=None,
+                    help="Bloodstream rd12 dir (or shots/ subdir); defaults to bench/v3-final-rd12-pulse")
+    ap.add_argument("--rd32-dir", default=None,
+                    help="Bloodstream rd32 dir (or shots/ subdir); defaults to bench/v3-final-rd32-pulse")
+    ap.add_argument("--cool-dir", default=None,
+                    help="Bloodstream cool-run hero shots dir; defaults to bench/v3-smoke5/shots")
     ap.add_argument("--no-encode", action="store_true")
     ap.add_argument("--encode-only", action="store_true")
     ap.add_argument("--only", default=None, help="render only slides whose filename contains this substring (test mode)")
     ap.add_argument("--crf", type=int, default=19)
     ap.add_argument("--preset", default="fast")
     args = ap.parse_args()
+    configure_paths(args.bs_dir, args.rd32_dir, args.cool_dir)
+    print(f"[paths] bs_pulse={P['bs_pulse']}  cool={P['cool']}  rd32_bs={P['rd32_bs']}  show={P['show']}  diffs={P['diffs']}  slides={SLIDES_DIR}")
 
     t_start = time.time()
     HANDOVER.mkdir(parents=True, exist_ok=True)
@@ -1685,12 +2075,13 @@ def main():
         else:
             run([str(RENDERER), str(SPEC_PATH)])
 
-        # verify all planned PNGs exist
-        needed = sorted({png for png, _, _, _ in timeline})
-        absent = [n for n in needed if not (SLIDES_DIR / n).exists()]
-        if absent:
-            print(f"[ERROR] {len(absent)} slide PNGs missing: {absent[:8]}")
-            sys.exit(1)
+        # verify all planned PNGs exist (skip full check when rendering a --only subset)
+        if not args.only:
+            needed = sorted({png for png, _, _, _ in timeline})
+            absent = [n for n in needed if not (SLIDES_DIR / n).exists()]
+            if absent:
+                print(f"[ERROR] {len(absent)} slide PNGs missing: {absent[:8]}")
+                sys.exit(1)
     else:
         slides = None
 
@@ -1725,7 +2116,7 @@ def main():
     vstream = next(s for s in info["streams"] if s["codec_type"] == "video")
     astream = next(s for s in info["streams"] if s["codec_type"] == "audio")
     kf_out = []
-    for name, t in KEYFRAMES:
+    for name, t in resolve_keyframes(timeline, total):
         out = KEYFRAMES_DIR / name
         run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{t}", "-i", str(OUT_MP4), "-frames:v", "1", str(out)])
         kf_out.append({"name": name, "t": t, "path": s_(out)})

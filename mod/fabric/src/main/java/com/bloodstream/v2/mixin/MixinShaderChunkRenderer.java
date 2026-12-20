@@ -70,8 +70,9 @@ public abstract class MixinShaderChunkRenderer {
         GlStateManager._enableDepthTest();
         GlStateManager._depthFunc(GL11.GL_LEQUAL);
         GlStateManager._depthMask(true);
-        if (BloodstreamV2State.phase == BloodstreamV2State.Phase.FORWARD_WATER) {
-            // Single-pass forward water alpha-blends straight over mainFbo.
+        if (BloodstreamV2State.phase == BloodstreamV2State.Phase.FORWARD_WATER
+                || BloodstreamV2State.phase == BloodstreamV2State.Phase.V3_WATER) {
+            // Single-pass forward / v3 HDR water alpha-blends straight over mainFbo / hdrDepthFbo.
             GlStateManager._enableBlend();
             GlStateManager._blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
                     GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
@@ -113,6 +114,14 @@ public abstract class MixinShaderChunkRenderer {
         BloodstreamV2State.Phase phase = BloodstreamV2State.phase;
         if (phase == BloodstreamV2State.Phase.SHADOW) return set.shadow;
         boolean useTrans = BloodstreamV2State.isTransitionOrSplit();
+        if (phase == BloodstreamV2State.Phase.V3_OPAQUE) {
+            GlProgram<ChunkShaderInterface> p = useTrans ? set.v3Opaque : (set.v3OpaqueFast != null ? set.v3OpaqueFast : set.v3Opaque);
+            if (p != null) return p;
+        }
+        if (phase == BloodstreamV2State.Phase.V3_WATER) {
+            GlProgram<ChunkShaderInterface> p = useTrans ? set.v3Water : (set.v3WaterFast != null ? set.v3WaterFast : set.v3Water);
+            if (p != null) return p;
+        }
         if (phase == BloodstreamV2State.Phase.FORWARD_OPAQUE) return useTrans ? set.fwdOpaqueTrans : set.fwdOpaqueFast;
         if (phase == BloodstreamV2State.Phase.FORWARD_WATER) return useTrans ? set.fwdWaterTrans : set.fwdWaterFast;
         if (phase == BloodstreamV2State.Phase.GBUFFER) return set.gbuffer;
@@ -137,7 +146,60 @@ public abstract class MixinShaderChunkRenderer {
                 "sodium_water_fast.vsh", "sodium_water_fast.fsh", 8, 9, KIND_FWD_WATER, options);
         GlProgram<ChunkShaderInterface> fwdWaterTrans = bloodstream$buildForward("bloodstream:fwd_water_trans",
                 "sodium_water_forward.vsh", "sodium_water_forward.fsh", 2, 3, KIND_FWD_WATER, options);
-        return new BloodProgramSet(gbuffer, shadow, water, fwdOpaqueFast, fwdOpaqueTrans, fwdWaterFast, fwdWaterTrans);
+        GlProgram<ChunkShaderInterface> v3Opaque = bloodstream$buildV3("bloodstream:v3_opaque",
+                "sodium_fwd_hdr.vsh", "sodium_fwd_hdr.fsh", options);
+        GlProgram<ChunkShaderInterface> v3OpaqueFast = bloodstream$buildV3("bloodstream:v3_opaque_fast",
+                "sodium_fwd_hdr.vsh", "sodium_fwd_hdr_fast.fsh", options);
+        GlProgram<ChunkShaderInterface> v3Water = bloodstream$buildV3("bloodstream:v3_water",
+                "sodium_water_hdr.vsh", "sodium_water_hdr.fsh", options);
+        GlProgram<ChunkShaderInterface> v3WaterFast = bloodstream$buildV3("bloodstream:v3_water_fast",
+                "sodium_water_hdr.vsh", "sodium_water_hdr_fast.fsh", options);
+        return new BloodProgramSet(gbuffer, shadow, water, fwdOpaqueFast, fwdOpaqueTrans, fwdWaterFast, fwdWaterTrans,
+                v3Opaque, v3OpaqueFast, v3Water, v3WaterFast);
+    }
+
+    @Unique
+    private static String bloodstream$readV3Source(String file) {
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.gameDirectory != null) {
+                Path p = mc.gameDirectory.toPath().resolve("bloodstream-atlas").resolve("shaders-v3").resolve(file);
+                if (Files.isRegularFile(p)) return Files.readString(p, StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        String resource = "/assets/bloodstream/shaders-v3/" + file;
+        try (InputStream in = BloodstreamV2State.class.getResourceAsStream(resource)) {
+            if (in != null) return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            // missing
+        }
+        throw new RuntimeException("Bloodstream v3 shader not found: " + file);
+    }
+
+    @Unique
+    private static GlProgram<ChunkShaderInterface> bloodstream$buildV3(String name, String vshFile, String fshFile,
+                                                                       ChunkShaderOptions options) {
+        ResourceLocation vshId = ResourceLocation.fromNamespaceAndPath("bloodstream", vshFile);
+        ResourceLocation fshId = ResourceLocation.fromNamespaceAndPath("bloodstream", fshFile);
+        ShaderConstants constants = ShaderConstants.builder().build();
+        GlShader vsh = new GlShader(ShaderType.VERTEX, vshId, ShaderParser.parseShader(bloodstream$readV3Source(vshFile), constants));
+        GlShader fsh = new GlShader(ShaderType.FRAGMENT, fshId, ShaderParser.parseShader(bloodstream$readV3Source(fshFile), constants));
+        try {
+            return GlProgram.builder(ResourceLocation.fromNamespaceAndPath("bloodstream", name.substring(name.indexOf(':') + 1)))
+                    .attachShader(vsh)
+                    .attachShader(fsh)
+                    .bindAttribute("a_Position", 0)
+                    .bindAttribute("a_Color", 1)
+                    .bindAttribute("a_TexCoord", 2)
+                    .bindAttribute("a_LightAndData", 3)
+                    .bindFragmentData("fragColor", 0)
+                    .link(ctx -> new BloodChunkShaderInterface(ctx, options, false, true));
+        } finally {
+            vsh.delete();
+            fsh.delete();
+        }
     }
 
     @Unique

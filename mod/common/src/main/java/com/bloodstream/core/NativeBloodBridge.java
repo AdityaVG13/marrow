@@ -101,10 +101,11 @@ public final class NativeBloodBridge implements AutoCloseable {
                 b.initFromPath(found.toAbsolutePath().toString());
                 return b;
             }
-            // Classpath fallback: /natives/<libname>
-            String resource = "/natives/" + primaryLibName();
-            byte[] bytes = readResource(resource);
-            if (bytes == null) bytes = readResource("/" + primaryLibName());
+            // Classpath fallback: /natives/<plat>/<libname> then /natives/<libname>
+            String libName = primaryLibName();
+            byte[] bytes = readResource("/natives/" + platformTag() + "/" + libName);
+            if (bytes == null) bytes = readResource("/natives/" + libName);
+            if (bytes == null) bytes = readResource("/" + libName);
             if (bytes != null) {
                 String suffix = primaryLibName().endsWith(".dll") ? ".dll" : (primaryLibName().endsWith(".dylib") ? ".dylib" : ".so");
                 Path tmp = Files.createTempFile("bloodstream-native-", suffix);
@@ -149,6 +150,13 @@ public final class NativeBloodBridge implements AutoCloseable {
     public String lastCliOutput() { return lastCliOutput; }
     public int lastCliExitCode() { return lastCliExitCode; }
     public float lastCompileMs() { return lastCompileMs; }
+
+    private static String platformTag() {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        if (os.contains("mac") || os.contains("darwin")) return "macos-arm64";
+        if (os.contains("win")) return "windows-x64";
+        return "linux-x64";
+    }
 
     private static String primaryLibName() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
