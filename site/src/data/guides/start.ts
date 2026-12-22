@@ -11,7 +11,7 @@ export const START_GUIDES: DocPage[] = [
     blocks: [
       {
         type: "p",
-        text: "Marrow is a standalone mod loader that attaches directly to unmodified vanilla Minecraft `1.21.1` and `26.1.2`, no other mod loader, Gradle wrapper, or mapping cache required. Standalone `1.7.10` is planned (`BLK-009`). You only need Git, Java 25, and the Blood compiler (`0.0.12` or `0.0.13`).",
+        text: "Marrow attaches straight to vanilla Minecraft `1.21.1` and `26.1.2`. It needs no other mod loader, Gradle wrapper, or mapping cache. Standalone `1.7.10` is planned (`BLK-009`). You only need Git, Java 25, and Blood (`0.0.12` or `0.0.13`).",
       },
       { type: "h2", id: "install-cli", text: "1. Install the CLI" },
       {
@@ -55,7 +55,7 @@ blood build cli.main -o ~/.local/bin/marrow --opt=2`,
       { type: "h2", id: "attach", text: "3. Attach to standalone vanilla Minecraft" },
       {
         type: "p",
-        text: "Point `marrow install --prism` at a vanilla PrismLauncher instance for `1.21.1` or `26.1.2`. Marrow never modifies your existing game JARs, profiles, or saves, pass `--dry-run` first if you want to preview the generated patch.",
+        text: "Point `marrow install --prism` at a vanilla PrismLauncher instance for `1.21.1` or `26.1.2`. Marrow leaves your game JARs, profiles, and saves untouched. Pass `--dry-run` to preview the patch first.",
       },
       {
         type: "code",
@@ -228,7 +228,7 @@ Package {
       { type: "h2", id: "test", text: "3. Test in memory (< 10 ms)" },
       {
         type: "p",
-        text: "`marrow.SimHost` implements `Host`, `Ui`, `Gpu`, and `Sim` in plain memory, no JVM or graphics window needed. Every `marrow.Ui` call appends a node to `st.tree`, so your test checks real widget output directly.",
+        text: "`marrow.SimHost` implements `Host`, `Ui`, `Gpu`, and `Sim` in memory, with no JVM or window needed. Each `marrow.Ui` call appends a node to `st.tree`, so tests inspect real widget output.",
       },
       {
         type: "code",
@@ -290,11 +290,11 @@ marrow inspect pack.clot`,
     title: "Live reload on save",
     short: "Live reload on save",
     readTime: "3 min",
-    summary: "Edit code, press save, and see changes in ~292 ms without closing Minecraft, with automatic quarantine if a mod crashes.",
+    summary: "Edit code, press save, and see changes in ~292 ms without closing Minecraft. Crashing mods are quarantined automatically.",
     blocks: [
       {
         type: "p",
-        text: "Restarting Minecraft just to nudge a color or move a panel 4 pixels wastes hours. `marrow dev` watches your mod folder, recompiles only the mod you touched into a small shared library, and swaps it into the live client while your world keeps running.",
+        text: "Restarting Minecraft to tweak a color or move a panel wastes time. `marrow dev` watches your mod folder, rebuilds only the changed mod, and swaps it live while your world stays open.",
       },
       { type: "h2", id: "run-dev", text: "1. Start the watcher" },
       {

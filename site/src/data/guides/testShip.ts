@@ -7,7 +7,7 @@ export const TEST_SHIP_GUIDES: DocPage[] = [
     title: "Resources & canonical units",
     short: "Resources & units",
     readTime: "3 min",
-    summary: "Store items, fluids, chemicals, energy, and heat in one 16-byte stack using exact i64 base units, zero lossy conversions.",
+    summary: "Store items, fluids, chemicals, energy, and heat in one 16-byte stack using exact i64 base units and zero lossy conversions.",
     blocks: [
       {
         type: "p",
@@ -102,7 +102,7 @@ pub fn format_summary() -> (str, str, str) {
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "Headless control, PNG diffing, and MCP work today; the in-game block/entity proxy and live video recorder are landing in Wave 6, tracked in `BLK-004`.",
+        text: "Headless control, PNG diffing, and MCP work today. The in-game block/entity proxy and live video recorder land in Wave 6 (`BLK-004`).",
       },
       {
         type: "p",
@@ -136,7 +136,7 @@ pub fn format_summary() -> (str, str, str) {
           ["trace -o <file.json>", "Exports a Perfetto-compatible timing trace for profiling."],
         ],
       },
-      { type: "h2", id: "recording", text: "Realtime vs, fixed-step video" },
+      { type: "h2", id: "recording", text: "Realtime vs. fixed-step video" },
       {
         type: "p",
         text: "`marrow/video` manages a zero-stall PBO ring (`PboRing`) and deterministic frame pacer (`RecordPacer`). Pick the pacing mode and container that fit your task:",
@@ -193,7 +193,7 @@ marrow diff-png before.png after.png --out-diff diff.png --json`,
     blocks: [
       {
         type: "p",
-        text: "Every shareable unit in Marrow uses the same declarative `marrow.blood` manifest, tagged with one of four package kinds (`manifest.PkgKind`). You never distribute precompiled binaries, packs ship as auditable source-only `.marrow` archives and compile locally into one fused `.clot` image.",
+        text: "Every shareable package uses one `marrow.blood` manifest tagged with a `manifest.PkgKind`. Packs never ship precompiled binaries. They ship as source-only `.marrow` archives and compile locally into one `.clot` image.",
       },
       { type: "h2", id: "kinds", text: "Four package kinds" },
       {
@@ -252,7 +252,7 @@ marrow diff-png before.png after.png --out-diff diff.png --json`,
       { type: "h2", id: "firewall", text: "Non-transitive capability firewall" },
       {
         type: "p",
-        text: "Capabilities never leak across dependency edges. If a helper library asks for `.Fs`, `.NetRaw`, or `.Process`, a downstream mod cannot silently inherit or approve it, only the user's root `.Pack` manifest can grant privileged host capabilities via `allow_caps`, and a nested `Pack` inside a dependency list is rejected.",
+        text: "Capabilities never leak across dependencies. If a library asks for `.Fs`, `.NetRaw`, or `.Process`, a downstream mod cannot silently inherit or approve it. Only the user's root `.Pack` can grant privileged caps via `allow_caps`. Nested `Pack` entries are rejected.",
       },
       { type: "h2", id: "archives", text: "Source-only .marrow archives" },
       {

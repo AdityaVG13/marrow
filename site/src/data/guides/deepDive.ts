@@ -16,7 +16,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
       { type: "h2", id: "host", text: "Thin standalone Java host" },
       {
         type: "p",
-        text: "Marrow attaches straight to unmodified vanilla Minecraft using a single canonical Java 25 path backed by `Arena.global()`, zero other loaders, zero runtime fallback shims, `1,039` lines of host code, and a `38.8 KiB` agent JAR. Your compiled Blood mod never references a Minecraft class name directly.",
+        text: "Marrow attaches straight to vanilla Minecraft through one Java 25 path backed by `Arena.global()`. It uses zero other loaders, zero fallback shims, `1,039` lines of host code, and a `38.8 KiB` agent JAR. Compiled Blood mods never name a Minecraft class directly.",
       },
       {
         type: "table",
@@ -82,7 +82,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
         type: "list",
         items: [
           "Every Marrow package obeys `Tier(dep) < Tier(pkg)` across Tiers `0..6` (verified by `marrow check`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies.",
-          "Custom machines, cables, and chests are declared `BLK_TICKLESS`, zero Java `BlockEntity` objects ticking on the JVM heap. All simulation ticks run in flat Structure-of-Arrays (SoA) and Compressed Sparse Row (CSR) buffers inside Blood.",
+          "Custom machines, cables, and chests use `BLK_TICKLESS`, so zero Java `BlockEntity` objects tick on the JVM heap. Simulation runs in flat SoA and CSR arrays inside Blood.",
           "On Windows x64, a 10,000-node flat-array tick ran in **28.8 µs** (`0 B` allocated, 7,500 edges) compared with OpenJDK 25 `HashMap<Long, BlockEntity>` at **393.3 µs** (`246.2 KB/tick`, 10,256 edges; direct-ref OOP **166.4 µs**).",
         ],
       },

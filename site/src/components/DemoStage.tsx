@@ -31,7 +31,7 @@ function PendingSlot({
   command?: string;
 }) {
   return (
-    <div className={`demo-pending ${compact ? "is-compact" : ""}`} role="img" aria-label={`${label}, pending standalone capture`}>
+    <div className={`demo-pending ${compact ? "is-compact" : ""}`} role="img" aria-label={`${label}: pending standalone capture`}>
       <span className="demo-pending-icon">
         {kind === "video" ? <IconFilm size={compact ? 16 : 18} /> : <IconCamera size={compact ? 16 : 18} />}
       </span>
