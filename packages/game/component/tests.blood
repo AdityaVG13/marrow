@@ -1170,3 +1170,136 @@ test "intern table iter_ids_sorted and collect_live_ids cover empty sparse evict
     assert tbl.iter_ids_sorted().len() == 0u64
     assert zero_alloc_collect_live_ids(tbl, mut scratch) == 0u64
 }
+test "component_legacy_lore_overflow_falls_back_and_enchant_edges" {
+    // 1024 lore lines of 1020 ASCII bytes fit in NBT (2-byte u16 length prefix, <= MAX_PATCH_BYTES)
+    // but overflow canonical lore payload (4-byte u32 length prefix, > MAX_PAYLOAD_BYTES).
+    let line_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1020u64)
+    let li: u64 = 0u64
+    while li < 1020u64 {
+        line_bytes.push_byte(97u8)
+        li += 1u64
+    }
+    let line_str: str = try { line_bytes.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let disp: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let lore_list: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    let ci: u32 = 0u32
+    while ci < MAX_LORE_LINES {
+        let sn: u32 = nbt.NbtDoc.new_string(mut doc, line_str)
+        assert nbt.NbtDoc.list_push(mut doc, lore_list, sn)
+        ci += 1u32
+    }
+    assert nbt.NbtDoc.put_child(mut doc, disp, "Lore", lore_list)
+    assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+    let raw_nbt: Vec<u8> = nbt.encode_nbt(doc)
+    assert raw_nbt.len() <= MAX_PATCH_BYTES
+
+    let .Some(patch) = from_legacy_1710(0i32, raw_nbt.view_of()) else { assert false; return }
+    assert !patch.has_key(KEY_LORE)
+    let .Some(custom_pl) = patch.get_payload(KEY_CUSTOM_DATA) else { assert false; return }
+    assert custom_pl.len() > 0u64
+
+    // Enchantment payload codec: empty, 256 max, 257 rejected, empty/oversized named ID rejected,
+    // canonical sort order, truncation at every byte, trailing byte, invalid UTF-8, unknown kind.
+    let empty_ench: [EnchantmentEntry; 0] = []
+    let enc_empty: Vec<u8> = encode_enchantments_payload(empty_ench)
+    assert enc_empty.len() == 4u64
+    let .Some(dec_empty) = decode_enchantments_payload(enc_empty.view_of()) else { assert false; return }
+    assert dec_empty.len() == 0u64
+
+    let bad_named: [EnchantmentEntry; 1] = [EnchantmentEntry { id: .Named(""), level: 1i32 }]
+    assert encode_enchantments_payload(bad_named).len() == 0u64
+
+    let many_ok: Vec<EnchantmentEntry> = Vec.with_capacity<EnchantmentEntry>(257u64)
+    let ei: u32 = 0u32
+    while ei < MAX_ENCHANTMENTS {
+        many_ok.push(EnchantmentEntry { id: .Numeric(255i32 - ei.to_i32()), level: 1i32 })
+        ei += 1u32
+    }
+    let enc_256: Vec<u8> = encode_enchantments_payload(many_ok.view_of())
+    assert enc_256.len() == 4u64 + 256u64 * 9u64
+    let .Some(dec_256) = decode_enchantments_payload(enc_256.view_of()) else { assert false; return }
+    assert dec_256.len() == 256u64
+    assert dec_256[0u64].id == .Numeric(0i32) && dec_256[255u64].id == .Numeric(255i32)
+
+    many_ok.push(EnchantmentEntry { id: .Numeric(999i32), level: 1i32 })
+    assert encode_enchantments_payload(many_ok.view_of()).len() == 0u64
+
+    let mixed: [EnchantmentEntry; 3] = [
+        EnchantmentEntry { id: .Named("minecraft:unbreaking"), level: 3i32 },
+        EnchantmentEntry { id: .Numeric(-5i32), level: 2i32 },
+        EnchantmentEntry { id: .Named("minecraft:mending"), level: 1i32 },
+    ]
+    let enc_mix: Vec<u8> = encode_enchantments_payload(mixed)
+    assert enc_mix.len() > 4u64
+    let t: u64 = 0u64
+    while t < enc_mix.len() {
+        assert decode_enchantments_payload(enc_mix.view_of()[0u64..t]) is .None
+        t += 1u64
+    }
+    let trailing: Vec<u8> = Vec.with_capacity<u8>(enc_mix.len() + 1u64)
+    let ti: u64 = 0u64
+    while ti < enc_mix.len() {
+        trailing.push(enc_mix[ti])
+        ti += 1u64
+    }
+    trailing.push(0u8)
+    assert decode_enchantments_payload(trailing.view_of()) is .None
+    let bad_kind: Vec<u8> = Vec.with_capacity<u8>(enc_mix.len())
+    let bi: u64 = 0u64
+    while bi < enc_mix.len() {
+        bad_kind.push(enc_mix[bi])
+        bi += 1u64
+    }
+    bad_kind[4u64] = 99u8
+    assert decode_enchantments_payload(bad_kind.view_of()) is .None
+    // Invalid UTF-8 in named enchantment ID (entry 1 starts at 4 + 9 = 13, bytes after kind/level/len at 20).
+    let bad_utf8: Vec<u8> = Vec.with_capacity<u8>(enc_mix.len())
+    let ui: u64 = 0u64
+    while ui < enc_mix.len() {
+        bad_utf8.push(enc_mix[ui])
+        ui += 1u64
+    }
+    bad_utf8[20u64] = 0xFFu8
+    assert decode_enchantments_payload(bad_utf8.view_of()) is .None
+}
+
+test "component_intern_capacity_clamp_sentinels_and_refcount_saturation" {
+    let huge: ComponentInternTable = ComponentInternTable.with_limits(std.u64.MAX, std.u64.MAX)
+    assert huge.max_entries() == 0xFFFF_FFFEu64
+    assert huge.max_bytes() == std.u64.MAX
+
+    let p: ComponentPatch = ComponentPatch.new()
+    p.set(.Damage, encode_i32_payload(7i32).view_of())
+    let raw: Vec<u8> = encode_patch(p)
+    let p2: ComponentPatch = ComponentPatch.new()
+    p2.set(.Damage, encode_i32_payload(8i32).view_of())
+    let raw2: Vec<u8> = encode_patch(p2)
+
+    assert !huge.insert_with_id(META_ID_EMPTY, raw.view_of())
+    assert !huge.insert_with_id(0xFFFF_FFFFu32, raw.view_of())
+    assert !huge.insert_with_id(10u32, empty_patch_bytes().view_of())
+    assert !huge.release(0xFFFF_FFFFu32)
+    assert !huge.retain(0xFFFF_FFFFu32)
+
+    assert huge.insert_with_id(10u32, raw.view_of())
+    // Re-insert same pair increments refcount; conflicting ID or bytes fails without mutating.
+    assert huge.insert_with_id(10u32, raw.view_of())
+    assert huge.refcount(10u32) == 2u32
+    assert !huge.insert_with_id(10u32, raw2.view_of())
+    assert !huge.insert_with_id(11u32, raw.view_of())
+    assert huge.refcount(10u32) == 2u32
+
+    // Saturate refcount at u32::MAX: retain/intern/insert stay pinned and release does not underflow.
+    let .Some(slot) = find_id_entry(huge, 10u32) else { assert false; return }
+    huge.entry_ref[slot] = 0xFFFF_FFFFu32
+    assert huge.retain(10u32)
+    assert huge.refcount(10u32) == 0xFFFF_FFFFu32
+    assert huge.intern_canonical(raw.view_of()) == .Some(10u32)
+    assert huge.refcount(10u32) == 0xFFFF_FFFFu32
+    assert huge.insert_with_id(10u32, raw.view_of())
+    assert huge.refcount(10u32) == 0xFFFF_FFFFu32
+    assert huge.release(10u32)
+    assert huge.contains(10u32) && huge.refcount(10u32) == 0xFFFF_FFFFu32
+}

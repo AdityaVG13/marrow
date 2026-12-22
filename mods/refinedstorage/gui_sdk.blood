@@ -191,6 +191,10 @@ pub enum RsGuiSdkActionKind {
     CloseOverlay,
     /// Dropped a JEI ghost drag payload into a filter slot (`slot` = index, `key` = payload key).
     GhostDrop,
+    /// Clicked a crafting or pattern recipe arrow to open the JEI recipe category.
+    OpenJeiCategory,
+    /// Requested closing the active top-level screen.
+    CloseScreen,
 }
 
 /// Compact `Copy` action emitted by `rs_gui_sdk_render` (`<= 64` bytes).
@@ -394,6 +398,10 @@ pub struct RsGuiSdkUiState {
     pub last_screen_id: u32
     /// `true` when the last frame requested a JEI `[+]` recipe transfer.
     pub jei_transfer_pending: bool
+    /// Pending JEI recipe category identifier to publish via `marrow.Save.cfg_set("jei.open_category", ...)`.
+    pub pending_jei_category: str
+    /// `true` when the last frame requested closing the active top-level screen.
+    pub pending_close_screen: bool
     /// Scratch buffer for modified search text detected during `rs_gui_sdk_render`.
     pub pending_search_query: str
     /// `true` when `pending_search_query` should overwrite `st.grid.query` on apply.
@@ -482,6 +490,8 @@ pub fn RsGuiSdkUiState.new() -> RsGuiSdkUiState {
         last_emitted_slots: 0u32
         last_screen_id: 0u32
         jei_transfer_pending: false
+        pending_jei_category: ""
+        pending_close_screen: false
         pending_search_query: ""
         pending_search_dirty: false
         pending_detector_text: ""
@@ -1842,7 +1852,9 @@ priv fn rgs_render_grid_screen(
         if kit_vanilla.mc_button_sdk(th, "craft_jei_plus", "+", true, marrow.rect(mat_x + 56.0f32, mat_y + 42.0f32, 12.0f32, 12.0f32)) {
             rgs_set_action(mut act, RsGuiSdkActionKind.JeiTransfer, 0i32, 0u64, 0i64, 0u8, 0u8)
         }
-        kit_vanilla.mc_progress_arrow_sdk("craft_arrow", 1.0f32, mat_x + 70.0f32, mat_y + 19.0f32)
+        if kit_vanilla.mc_progress_arrow_clickable_sdk("craft_arrow", 1.0f32, mat_x + 70.0f32, mat_y + 19.0f32) {
+            rgs_set_action(mut act, RsGuiSdkActionKind.OpenJeiCategory, 0i32, 0u64, 0i64, 0u8, 0u8)
+        }
         let out_iv: marrow.ItemView = rgs_session_slot_view(st, 45u16, false)
         let (osa, _): (marrow.SlotAction, u64) = rgs_slot(dark, "craft_out", out_iv, marrow.rect(mat_x + 98.0f32, mat_y + 14.0f32, 26.0f32, 26.0f32), false, mut ui_st)
         let ocode: u8 = rgs_encode_slot_action(osa)
@@ -1925,7 +1937,9 @@ priv fn rgs_render_grid_screen(
                 }
                 ci += 1u16
             }
-            kit_vanilla.mc_progress_arrow_sdk("pattern_arrow", 1.0f32, px + 70.0f32, body_y + 18.0f32)
+            if kit_vanilla.mc_progress_arrow_clickable_sdk("pattern_arrow", 1.0f32, px + 70.0f32, body_y + 18.0f32) {
+                rgs_set_action(mut act, RsGuiSdkActionKind.OpenJeiCategory, 1i32, 0u64, 0i64, cur_tab, 0u8)
+            }
             let out_iv: marrow.ItemView = rgs_session_slot_view(st, RS_PG_SLOT_OUT_BASE, true)
             let (osa, _): (marrow.SlotAction, u64) = rgs_slot(dark, "pattern_out", out_iv, marrow.rect(px + 98.0f32, body_y + 14.0f32, 26.0f32, 26.0f32), true, mut ui_st)
             let ocode: u8 = rgs_encode_slot_action(osa)
@@ -3516,13 +3530,14 @@ pub fn rs_gui_sdk_sync_grid_from_storage(mut st: RsLiveState) {
     }
 }
 
-/// Returns the effective active screen ID (including overlays `22..=26`, or `0` when closed).
+/// Returns the effective active screen ID (distinguishing Grid `1`, CraftingGrid `2`,
+/// PatternGrid `3`, device screens, and overlays `22..=26`, or `0` when closed).
 pub fn rs_gui_sdk_active_screen_id(st: RsLiveState, ui_st: RsGuiSdkUiState) -> u16 {
     let ov_id: u16 = rs_gui_sdk_overlay_screen_id(ui_st.overlay)
     if ov_id != 0u16 {
         return ov_id
     }
-    rs_active_screen_id(st)
+    rs_active_screen_full_id(st).to_u16()
 }
 
 /// Renders whichever Refined Storage screen or overlay is currently active onto `marrow.UiV2`.
@@ -3531,6 +3546,8 @@ pub fn rs_gui_sdk_active_screen_id(st: RsLiveState, ui_st: RsGuiSdkUiState) -> u
 /// Returns a compact `@derive(Copy, Eq)` `RsGuiSdkAction` (`<= 64` bytes).
 pub fn rs_gui_sdk_render(st: RsLiveState, mut ui_st: RsGuiSdkUiState) -> RsGuiSdkAction needs { marrow.UiV2 } {
     ui_st.last_emitted_slots = 0u32
+    ui_st.pending_jei_category = ""
+    ui_st.pending_close_screen = false
     ui_st.pending_search_dirty = false
     ui_st.pending_detector_dirty = false
     ui_st.pending_crafter_dirty = false
@@ -3795,11 +3812,22 @@ pub fn rs_gui_sdk_apply_action(
             if st.active_screen == RsActiveScreen.Grid && act.slot >= 0i32 && act.slot < 36i32 {
                 let ok: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Grid), st.screen_rev, RS_GRID_PLAYER_SLOT_BASE + act.slot.to_u16(), act.sub == 5u8)
                 changed || ok
+            } else if st.active_screen == RsActiveScreen.Drive && act.slot >= 0i32 && act.slot < 36i32 {
+                let ok: bool = rs_drive_click_player_slot(mut st, act.slot.to_u64(), act.sub == 5u8)
+                changed || ok
             } else {
                 changed
             }
         },
         .ContainerSlotClick => {
+            if st.active_screen == RsActiveScreen.Drive && act.slot >= 36i32 && act.slot < 44i32 {
+                let ok: bool = rs_drive_click_disk_slot(mut st, (act.slot - 36i32).to_u64(), act.sub == 5u8)
+                return changed || ok
+            }
+            if st.active_screen == RsActiveScreen.Grid && st.grid_kind == RsGridKind.Crafting && act.slot == 45i32 {
+                let crafted: u32 = rs_crafting_grid_take_output(mut st, act.sub == 5u8)
+                return changed || crafted > 0u32
+            }
             if rgs_decode_storage_slot_action(act.sub) is .Some((sa, param)) {
                 if st.active_core_binding.is_some() {
                     let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
@@ -3826,17 +3854,8 @@ pub fn rs_gui_sdk_apply_action(
             changed
         },
         .CraftClear => {
-            if st.active_core_binding.is_some() {
-                let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
-                if b_opt is .Some(b) {
-                    let ci: u16 = 0u16
-                    while ci < 9u16 {
-                        let _: bool = storage.ContainerSession.set_slot(mut b.session, 36u16 + ci, storage.SlotStack.empty())
-                        ci += 1u16
-                    }
-                    st.active_core_binding = .Some(move b)
-                    return true
-                }
+            if rs_clear_active_grid(mut st) {
+                return true
             }
             changed
         },
@@ -3935,6 +3954,9 @@ pub fn rs_gui_sdk_apply_action(
         },
         .PreviewCancel => {
             ui_st.overlay = RsGuiSdkOverlay.None
+            if st.active_screen == RsActiveScreen.None {
+                ui_st.pending_close_screen = true
+            }
             true
         },
         .MonitorSelectTask => {
@@ -4350,11 +4372,30 @@ pub fn rs_gui_sdk_apply_action(
         },
         .CloseOverlay => {
             ui_st.overlay = RsGuiSdkOverlay.None
+            if st.active_screen == RsActiveScreen.None {
+                ui_st.pending_close_screen = true
+            }
             true
         },
         .GhostDrop => {
             let ok: bool = rgs_apply_ghost_drop(mut st, mut ui_st, act.slot, act.key)
             changed || ok
+        },
+        .OpenJeiCategory => {
+            ui_st.pending_jei_category = "minecraft:crafting"
+            true
+        },
+        .CloseScreen => {
+            if ui_st.overlay != RsGuiSdkOverlay.None {
+                ui_st.overlay = RsGuiSdkOverlay.None
+                if st.active_screen == RsActiveScreen.None {
+                    ui_st.pending_close_screen = true
+                }
+            } else {
+                let _: u32 = RsLiveState.close_screen(mut st)
+                ui_st.pending_close_screen = true
+            }
+            true
         },
     }
 }

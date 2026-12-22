@@ -34,7 +34,7 @@ pub const RECORD_MAX_CRF: u32 = 45u32
 pub const RECORD_DEFAULT_CRF: u32 = 28u32
 
 /// Default maximum encoded output file size in bytes (25 MiB).
-pub const RECORD_DEFAULT_MAX_BYTES: u64 = 26_214_400u64
+pub const RECORD_DEFAULT_MAX_BYTES: u64 = video.DEFAULT_MAX_VIDEO_BYTES
 
 /// Maximum number of timeline steps accepted in one recording scenario.
 pub const RECORD_MAX_STEPS: u64 = 1024u64
@@ -74,8 +74,12 @@ priv const RECORD_MAX_PITCH: f64 = 90.0f64
 priv const RECORD_MAX_WORLD_COORD: f64 = 30_000_000.0f64
 priv const RECORD_I32_MIN_I64: i64 = -2_147_483_648i64
 priv const RECORD_I32_MAX_I64: i64 = 2_147_483_647i64
+priv const RECORD_MAX_ORBIT_RADIUS: f64 = 10_000.0f64
+priv const RECORD_DEG_TO_RAD: f64 = 0.017453292519943295f64
+priv const RECORD_AUDIO_OPUS_KBPS: u64 = 96u64
+priv const RECORD_MIN_VIDEO_KBPS: u32 = 64u32
 
-priv const RECORD_USAGE: str = "usage: marrow record --scenario <script.json> [--out <video.webm>] [--control <control.json> | --gamedir <dir>] [--audio <temp.wav>] [--fps <1..=60>] [--crf <15..=45>] [--max-bytes <u64>] [--contact-sheet <sheet.png>] [--keep-frames] [--validate | --dry-run] [--json]"
+priv const RECORD_USAGE: str = "usage: marrow record --scenario <script.json> [--out <video.webm>] [--control <control.json> | --gamedir <dir>] [--audio <temp.wav> | --audio-wav <temp.wav>] [--fps <1..=60>] [--crf <15..=45>] [--max-bytes <u64>] [--crop <x,y,w,h> | --zoom-pct <100..=800>] [--contact-sheet <sheet.png>] [--keep-frames] [--validate | --dry-run] [--json] [--help]"
 
 // ---------------------------------------------------------------------------
 // Data model
@@ -99,6 +103,10 @@ pub struct RecordOptions {
     pub crf_override: Option<u32>
     /// Maximum permitted encoded `.webm` output size in bytes.
     pub max_bytes: u64
+    /// Optional explicit crop rectangle `(x, y, width, height)` in source pixels.
+    pub crop: Option<video.CropRect>
+    /// Centered zoom percentage (`100..=800`, where `100` is uncropped and `150` is 1.5x zoom).
+    pub zoom_pct: u32
     /// Optional PNG path for a horizontal tiled keyframe contact sheet.
     pub contact_sheet: str
     /// When `true`, retain the temporary `frame_000001.png` capture folder.
@@ -128,6 +136,8 @@ pub enum RecordStepKind {
     Cmd
     /// Interpolate camera yaw, pitch, and optional position across `N` frames.
     CameraSweep
+    /// Orbit the camera smoothly around a 3D center point across `N` frames.
+    Orbit
 }
 
 /// Interpolation curve applied to `camera_sweep` progress `t` in `[0, 1]`.
@@ -241,6 +251,38 @@ pub struct RecordStep {
     pub wait_frame: bool
     /// Sweep parameters (populated when `kind == RecordStepKind.CameraSweep`).
     pub sweep: RecordSweep
+    /// Circular orbit parameters (populated when `kind == RecordStepKind.Orbit`).
+    pub orbit: RecordOrbit
+}
+
+/// Configuration for one circular `orbit` camera step around a 3D center point.
+pub struct RecordOrbit {
+    /// Orbit center world X coordinate.
+    pub center_x: f64
+    /// Orbit center world Y coordinate.
+    pub center_y: f64
+    /// Orbit center world Z coordinate.
+    pub center_z: f64
+    /// Distance from the orbit center to the camera in blocks (`> 0`).
+    pub radius: f64
+    /// Starting gaze yaw in degrees.
+    pub from_yaw: f64
+    /// Ending gaze yaw in degrees.
+    pub to_yaw: f64
+    /// Starting gaze pitch in degrees (`-90..=90`).
+    pub from_pitch: f64
+    /// Ending gaze pitch in degrees (`-90..=90`).
+    pub to_pitch: f64
+    /// Interpolation curve (`EaseInOut` or `Linear`).
+    pub easing: RecordEasing
+    /// Whether `dim` should be emitted on `teleport` actions.
+    pub has_dim: bool
+    /// Target dimension ID for `teleport` actions.
+    pub dim: i32
+    /// Whether to capture a PNG frame at each interpolated pose.
+    pub capture: bool
+    /// Whether to call `POST /wait {"frames":1}` after each pose update before capturing.
+    pub wait_frame: bool
 }
 
 /// Parsed declarative recording scenario document.
@@ -329,6 +371,24 @@ priv fn rec_empty_sweep() -> RecordSweep {
     }
 }
 
+priv fn rec_empty_orbit() -> RecordOrbit {
+    RecordOrbit {
+        center_x: 0.0f64,
+        center_y: 0.0f64,
+        center_z: 0.0f64,
+        radius: 0.0f64,
+        from_yaw: 0.0f64,
+        to_yaw: 0.0f64,
+        from_pitch: 0.0f64,
+        to_pitch: 0.0f64,
+        easing: .EaseInOut,
+        has_dim: false,
+        dim: 0i32,
+        capture: true,
+        wait_frame: true,
+    }
+}
+
 priv fn rec_empty_endpoint() -> RecordSweepEndpoint {
     RecordSweepEndpoint {
         has_yaw: false,
@@ -358,6 +418,7 @@ priv fn rec_make_step(kind: RecordStepKind, label: str) -> RecordStep {
         min_frame: 0u64,
         wait_frame: true,
         sweep: rec_empty_sweep(),
+        orbit: rec_empty_orbit(),
     }
 }
 
@@ -1078,7 +1139,357 @@ priv fn rec_parse_step(obj: std.json.Cursor, ctx: str) -> Result<RecordStep, str
         return rec_parse_camera_sweep(obj, timeout_ms, ctx)
     }
 
+    if kind_str == "orbit" {
+        return rec_parse_orbit(obj, timeout_ms, ctx)
+    }
+
     .Err("${ctx}: unsupported step type '${kind_str}'")
+}
+
+priv fn rec_parse_easing(obj: std.json.Cursor, ctx: str) -> Result<RecordEasing, str> {
+    match e2e_opt_str_field(obj, "easing", ctx) {
+        .Ok(.Some(es)) => {
+            if es == "ease_in_out" || es == "ease-in-out" || es == "smoothstep" {
+                .Ok(.EaseInOut)
+            } else if es == "linear" {
+                .Ok(.Linear)
+            } else {
+                .Err("${ctx}.easing: expected 'ease_in_out' or 'linear' (got '${es}')")
+            }
+        },
+        .Ok(.None) => .Ok(.EaseInOut),
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
+
+priv fn rec_opt_f64_alias(
+    obj: std.json.Cursor,
+    k1: str,
+    k2: str,
+    lo: f64,
+    hi: f64,
+    ctx: str,
+) -> Result<Option<f64>, str> {
+    match e2e_opt_f64_range(obj, k1, lo, hi, ctx) {
+        .Ok(.Some(v)) => .Ok(.Some(v)),
+        .Ok(.None) => e2e_opt_f64_range(obj, k2, lo, hi, ctx),
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
+
+priv fn rec_parse_orbit(
+    obj: std.json.Cursor,
+    timeout_ms: u64,
+    ctx: str,
+) -> Result<RecordStep, str> {
+    let center_opt: Option<(f64, f64, f64)> = match rec_parse_opt_vec3(obj, "center", ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let radius_opt: Option<f64> = match e2e_opt_f64_range(obj, "radius", 0.0001f64, RECORD_MAX_ORBIT_RADIUS, ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let has_center: bool = center_opt is .Some(_)
+    let has_radius: bool = radius_opt is .Some(_)
+    if !has_center && !has_radius {
+        return rec_parse_camera_sweep(obj, timeout_ms, ctx)
+    }
+    if !has_center || !has_radius {
+        return .Err("${ctx}: circular orbit requires both 'center' and 'radius'")
+    }
+    let (frames, dur_ms) = match rec_parse_frame_count_or_duration(obj, ctx) {
+        .Ok(pair) => pair,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let shot_path: str = match rec_parse_shot_path(obj, ctx) {
+        .Ok(sp) => move sp,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let fy_opt: Option<f64> = match rec_opt_f64_alias(obj, "from_yaw", "start_yaw", RECORD_MIN_YAW, RECORD_MAX_YAW, ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let ty_opt: Option<f64> = match rec_opt_f64_alias(obj, "to_yaw", "end_yaw", RECORD_MIN_YAW, RECORD_MAX_YAW, ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let fp_opt: Option<f64> = match rec_opt_f64_alias(obj, "from_pitch", "start_pitch", RECORD_MIN_PITCH, RECORD_MAX_PITCH, ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let tp_opt: Option<f64> = match rec_opt_f64_alias(obj, "to_pitch", "end_pitch", RECORD_MIN_PITCH, RECORD_MAX_PITCH, ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let const_pitch: Option<f64> = match e2e_opt_f64_range(obj, "pitch", RECORD_MIN_PITCH, RECORD_MAX_PITCH, ctx) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let from_yaw: f64 = match fy_opt {
+        .Some(v) => v,
+        .None => return .Err("${ctx}: orbit requires 'from_yaw' (or 'start_yaw')"),
+    }
+    let to_yaw: f64 = match ty_opt {
+        .Some(v) => v,
+        .None => return .Err("${ctx}: orbit requires 'to_yaw' (or 'end_yaw')"),
+    }
+    let from_pitch: f64 = match fp_opt {
+        .Some(v) => v,
+        .None => match const_pitch {
+            .Some(cp) => cp,
+            .None => 0.0f64,
+        },
+    }
+    let to_pitch: f64 = match tp_opt {
+        .Some(v) => v,
+        .None => match const_pitch {
+            .Some(cp) => cp,
+            .None => from_pitch,
+        },
+    }
+    if (fp_opt is .Some(_)) != (tp_opt is .Some(_)) {
+        return .Err("${ctx}: orbit pitch sweep requires both 'from_pitch' and 'to_pitch' (or constant 'pitch')")
+    }
+    let easing: RecordEasing = match rec_parse_easing(obj, ctx) {
+        .Ok(e) => e,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let has_dim: bool = false
+    let dim: i32 = 0i32
+    match rec_opt_i32_field(obj, "dim", ctx) {
+        .Ok(.Some(d)) => { has_dim = true; dim = d },
+        .Ok(.None) => (),
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let capture: bool = match e2e_opt_bool_field(obj, "capture", ctx) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let wait_frame: bool = match e2e_opt_bool_field(obj, "wait_frame", ctx) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let (cx, cy, cz) = match center_opt { .Some(pt) => pt, .None => (0.0f64, 0.0f64, 0.0f64) }
+    let radius: f64 = match radius_opt { .Some(r) => r, .None => 1.0f64 }
+    let step: RecordStep = rec_make_step(.Orbit, "orbit")
+    step.shot_path = move shot_path
+    step.frames = frames
+    step.duration_ms = dur_ms
+    step.timeout_ms = timeout_ms
+    step.orbit = RecordOrbit {
+        center_x: cx,
+        center_y: cy,
+        center_z: cz,
+        radius: radius,
+        from_yaw: from_yaw,
+        to_yaw: to_yaw,
+        from_pitch: from_pitch,
+        to_pitch: to_pitch,
+        easing: easing,
+        has_dim: has_dim,
+        dim: dim,
+        capture: capture,
+        wait_frame: wait_frame,
+    }
+    .Ok(move step)
+}
+
+priv fn rec_make_kf_step(
+    kind_str: str,
+    seg_idx: u64,
+    shot_path: str,
+    frames: u64,
+    duration_ms: u64,
+    timeout_ms: u64,
+    easing: RecordEasing,
+    a: RecordSweepEndpoint,
+    b: RecordSweepEndpoint,
+    has_dim: bool,
+    dim: i32,
+    capture: bool,
+    wait_frame: bool,
+) -> RecordStep {
+    let mode: RecordSweepMode = if a.has_pos { .Teleport } else { .Look }
+    let step: RecordStep = rec_make_step(.CameraSweep, "${kind_str} [${seg_idx}]")
+    step.shot_path = shot_path.clone()
+    step.frames = frames
+    step.duration_ms = duration_ms
+    step.timeout_ms = timeout_ms
+    step.sweep = RecordSweep {
+        mode: mode,
+        easing: easing,
+        has_yaw: a.has_yaw,
+        from_yaw: a.yaw,
+        to_yaw: b.yaw,
+        has_pitch: a.has_pitch,
+        from_pitch: a.pitch,
+        to_pitch: b.pitch,
+        has_pos: a.has_pos,
+        from_x: a.x,
+        from_y: a.y,
+        from_z: a.z,
+        to_x: b.x,
+        to_y: b.y,
+        to_z: b.z,
+        has_dim: has_dim,
+        dim: dim,
+        capture: capture,
+        wait_frame: wait_frame,
+    }
+    step
+}
+
+priv fn rec_parse_keyframes_into(
+    obj: std.json.Cursor,
+    kind_str: str,
+    timeout_ms: u64,
+    ctx: str,
+    mut steps: Vec<RecordStep>,
+) -> Result<(), str> {
+    let kf_cur_opt: Option<std.json.Cursor> = try {
+        obj.opt_field("keyframes")?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading 'keyframes'"),
+    }
+    let .Some(kf_cur) = kf_cur_opt else {
+        return .Err("${ctx}: missing 'keyframes' array")
+    }
+    let kk: std.json.Kind = try { kf_cur.kind()? } catch { std.json.Bad { .. } => return .Err("${ctx}.keyframes: malformed value") }
+    if kk != .Array {
+        return .Err("${ctx}.keyframes: must be an array")
+    }
+    let eps: Vec<RecordSweepEndpoint> = Vec.new<RecordSweepEndpoint>()
+    let seg_frames: Vec<u64> = Vec.new<u64>()
+    let seg_durs: Vec<u64> = Vec.new<u64>()
+    let has_per_kf_timing: bool = false
+    let it: std.json.Cursor = kf_cur
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("${ctx}.keyframes: malformed element") }
+        let .Some(el) = eo else { break }
+        if eps.len() >= RECORD_MAX_STEPS {
+            return .Err("${ctx}.keyframes: exceeds limit of ${RECORD_MAX_STEPS}")
+        }
+        let kctx: str = "${ctx}.keyframes[${eps.len()}]"
+        let ep: RecordSweepEndpoint = match rec_parse_sweep_endpoint(el, kctx) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        if !ep.has_yaw && !ep.has_pitch && !ep.has_pos {
+            return .Err("${kctx}: keyframe requires at least one of yaw, pitch, or pos")
+        }
+        if kind_str == "look" && ep.has_pos {
+            return .Err("${kctx}: 'look' keyframes cannot include position")
+        }
+        if eps.len() > 0u64 {
+            let first: RecordSweepEndpoint = eps[0u64]
+            if ep.has_yaw != first.has_yaw || ep.has_pitch != first.has_pitch || ep.has_pos != first.has_pos {
+                return .Err("${kctx}: all keyframes must provide the same channels (yaw/pitch/pos)")
+            }
+        }
+        let kf_f: Option<u64> = match e2e_opt_u64_field(el, "frames", kctx) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        let kf_d: Option<u64> = match e2e_opt_u64_field(el, "duration_ms", kctx) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        if kf_f is .Some(_) && kf_d is .Some(_) {
+            return .Err("${kctx}: specify either 'frames' or 'duration_ms', not both")
+        }
+        if kf_f is .Some(_) || kf_d is .Some(_) {
+            has_per_kf_timing = true
+        }
+        eps.push(ep)
+        seg_frames.push(match kf_f { .Some(v) => v, .None => 0u64 })
+        seg_durs.push(match kf_d { .Some(v) => v, .None => 0u64 })
+    }
+    if eps.len() < 2u64 {
+        return .Err("${ctx}.keyframes: requires at least 2 keyframes")
+    }
+    let segs: u64 = eps.len() - 1u64
+    let parent_f: u64 = 0u64
+    let parent_d: u64 = 0u64
+    if !has_per_kf_timing {
+        let (pf, pd) = match rec_parse_frame_count_or_duration(obj, ctx) {
+            .Ok(pair) => pair,
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        if pf > 0u64 && pf < segs {
+            return .Err("${ctx}.frames: must be at least ${segs} for ${eps.len()} keyframes")
+        }
+        parent_f = pf
+        parent_d = pd
+    } else {
+        let hf: bool = match rec_has_field(obj, "frames", ctx) { .Ok(b) => b, .Err(m) => return .Err(m.clone()) }
+        let hd: bool = match rec_has_field(obj, "duration_ms", ctx) { .Ok(b) => b, .Err(m) => return .Err(m.clone()) }
+        if hf || hd {
+            return .Err("${ctx}: do not mix top-level frames/duration_ms with per-keyframe timing")
+        }
+    }
+    let shot_path: str = match rec_parse_shot_path(obj, ctx) {
+        .Ok(sp) => move sp,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let easing: RecordEasing = match rec_parse_easing(obj, ctx) {
+        .Ok(e) => e,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let has_dim: bool = false
+    let dim: i32 = 0i32
+    match rec_opt_i32_field(obj, "dim", ctx) {
+        .Ok(.Some(d)) => { has_dim = true; dim = d },
+        .Ok(.None) => (),
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let capture: bool = match e2e_opt_bool_field(obj, "capture", ctx) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let wait_frame: bool = match e2e_opt_bool_field(obj, "wait_frame", ctx) {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let s: u64 = 0u64
+    while s < segs {
+        if steps.len() >= RECORD_MAX_STEPS {
+            return .Err("scenario.steps: exceeds limit of ${RECORD_MAX_STEPS} steps")
+        }
+        let a: RecordSweepEndpoint = eps[s]
+        let b: RecordSweepEndpoint = eps[s + 1u64]
+        let sf: u64 = 0u64
+        let sd: u64 = 0u64
+        if has_per_kf_timing {
+            sf = seg_frames[s + 1u64]
+            sd = seg_durs[s + 1u64]
+            if sf == 0u64 && sd == 0u64 {
+                return .Err("${ctx}.keyframes[${s + 1u64}]: requires positive 'frames' or 'duration_ms'")
+            }
+            if sf > RECORD_MAX_FRAMES {
+                return .Err("${ctx}.keyframes[${s + 1u64}].frames: exceeds ${RECORD_MAX_FRAMES}")
+            }
+            if sd > RECORD_MAX_DURATION_MS {
+                return .Err("${ctx}.keyframes[${s + 1u64}].duration_ms: exceeds ${RECORD_MAX_DURATION_MS}")
+            }
+        } else if parent_f > 0u64 {
+            let base: u64 = parent_f / segs
+            let rem: u64 = parent_f % segs
+            sf = base + (if s < rem { 1u64 } else { 0u64 })
+        } else {
+            let base_d: u64 = parent_d / segs
+            let rem_d: u64 = parent_d % segs
+            let part_d: u64 = base_d + (if s < rem_d { 1u64 } else { 0u64 })
+            sd = if part_d == 0u64 { 1u64 } else { part_d }
+        }
+        steps.push(rec_make_kf_step(kind_str, s, shot_path, sf, sd, timeout_ms, easing, a, b, has_dim, dim, capture, wait_frame))
+        s += 1u64
+    }
+    .Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,6 +1508,9 @@ pub fn parse_record_args(args: [str]) -> Result<RecordOptions, str> {
     let fps_override: Option<u32> = .None
     let crf_override: Option<u32> = .None
     let max_bytes: u64 = RECORD_DEFAULT_MAX_BYTES
+    let crop: Option<video.CropRect> = .None
+    let zoom_pct: u32 = video.MIN_ZOOM_PCT
+    let has_zoom_flag: bool = false
     let contact_sheet: str = ""
     let keep_frames: bool = false
     let dry_run: bool = false
@@ -1150,14 +1564,14 @@ pub fn parse_record_args(args: [str]) -> Result<RecordOptions, str> {
             if !is_safe_cli_dir_path(game_dir) {
                 return .Err("invalid ${a} path: ${game_dir}")
             }
-        } else if a == "--audio" {
+        } else if a == "--audio" || a == "--audio-wav" {
             if i + 1u64 >= args.len() {
-                return .Err("missing value for --audio")
+                return .Err("missing value for ${a}")
             }
             i += 1u64
             audio_path = args[i].clone()
             if !is_safe_ffmpeg_path(audio_path) {
-                return .Err("invalid --audio path: ${audio_path}")
+                return .Err("invalid ${a} path: ${audio_path}")
             }
         } else if a == "--fps" {
             if i + 1u64 >= args.len() {
@@ -1201,6 +1615,31 @@ pub fn parse_record_args(args: [str]) -> Result<RecordOptions, str> {
                 return .Err("--max-bytes must be greater than 0")
             }
             max_bytes = parsed_mb
+        } else if a == "--crop" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --crop")
+            }
+            i += 1u64
+            let raw_crop: str = args[i].clone()
+            match video.parse_crop_rect(raw_crop) {
+                .Some(rect) => { crop = .Some(rect) },
+                .None => return .Err("invalid --crop value '${raw_crop}' (expected x,y,w,h with positive dimensions)"),
+            }
+        } else if a == "--zoom-pct" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --zoom-pct")
+            }
+            i += 1u64
+            let raw_zp: str = args[i].clone()
+            let parsed_zp: u32 = match parse_u32_dec_opt(raw_zp) {
+                .Some(v) => v,
+                .None => return .Err("invalid --zoom-pct value: ${raw_zp}"),
+            }
+            if parsed_zp < video.MIN_ZOOM_PCT || parsed_zp > video.MAX_ZOOM_PCT {
+                return .Err("--zoom-pct must be in ${video.MIN_ZOOM_PCT}..=${video.MAX_ZOOM_PCT}")
+            }
+            zoom_pct = parsed_zp
+            has_zoom_flag = true
         } else if a == "--contact-sheet" {
             if i + 1u64 >= args.len() {
                 return .Err("missing value for --contact-sheet")
@@ -1226,6 +1665,9 @@ pub fn parse_record_args(args: [str]) -> Result<RecordOptions, str> {
         if control_path.len() > 0u64 && game_dir.len() > 0u64 {
             return .Err("pass either --control or --gamedir, not both")
         }
+        if crop is .Some(_) && has_zoom_flag {
+            return .Err("pass either --crop or --zoom-pct, not both")
+        }
     }
 
     .Ok(RecordOptions {
@@ -1237,12 +1679,50 @@ pub fn parse_record_args(args: [str]) -> Result<RecordOptions, str> {
         fps_override: fps_override,
         crf_override: crf_override,
         max_bytes: max_bytes,
+        crop: crop,
+        zoom_pct: zoom_pct,
         contact_sheet: move contact_sheet,
         keep_frames: keep_frames,
         dry_run: dry_run,
         as_json: as_json,
         show_help: show_help,
     })
+}
+
+priv fn rec_parse_step_into(
+    el: std.json.Cursor,
+    sctx: str,
+    mut steps: Vec<RecordStep>,
+) -> Result<(), str> {
+    let is_obj: bool = try { el.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    let has_kf: bool = if is_obj {
+        match rec_has_field(el, "keyframes", sctx) { .Ok(b) => b, .Err(_) => false }
+    } else {
+        false
+    }
+    if has_kf {
+        let ks: str = match e2e_opt_str_field(el, "type", sctx) {
+            .Ok(.Some(s)) => s.clone(),
+            .Ok(.None) => match e2e_opt_str_field(el, "op", sctx) {
+                .Ok(.Some(s2)) => s2.clone(),
+                _ => "",
+            },
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        if ks == "look" || ks == "orbit" || ks == "camera_sweep" {
+            let tmo: u64 = match e2e_parse_opt_timeout(el, sctx) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg.clone()),
+            }
+            return rec_parse_keyframes_into(el, ks, tmo, sctx, mut steps)
+        }
+    }
+    let parsed: RecordStep = match rec_parse_step(el, sctx) {
+        .Ok(st) => move st,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    steps.push(move parsed)
+    .Ok(())
 }
 
 /// Parses and validates a single recording scenario JSON document.
@@ -1313,11 +1793,10 @@ pub fn parse_record_scenario_json(src: str) -> Result<RecordScenario, str> {
         if steps.len() >= RECORD_MAX_STEPS {
             return .Err("scenario.steps: exceeds limit of ${RECORD_MAX_STEPS} steps")
         }
-        let parsed: RecordStep = match rec_parse_step(el, "scenario.steps[${steps.len()}]") {
-            .Ok(st) => move st,
+        match rec_parse_step_into(el, "scenario.steps[${steps.len()}]", mut steps) {
+            .Ok(_) => (),
             .Err(msg) => return .Err(msg.clone()),
         }
-        steps.push(move parsed)
     }
     if steps.len() == 0u64 {
         return .Err("scenario.steps: must contain at least one step")
@@ -1449,6 +1928,100 @@ pub fn build_sweep_act_json(sweep: RecordSweep, pose: RecordPose) -> str {
     w.finish()
 }
 
+/// Evaluates a circular `orbit` step at frame index `frame_idx` within `total_frames`,
+/// placing the camera on the sphere of radius `orbit.radius` around `center` facing inward
+/// with interpolated `(yaw, pitch)` (matching Minecraft's yaw/pitch convention).
+pub fn interpolate_orbit_pose(
+    orbit: RecordOrbit,
+    frame_idx: u64,
+    total_frames: u64,
+) -> RecordPose {
+    let t: f64 = if total_frames <= 1u64 || frame_idx + 1u64 >= total_frames {
+        1.0f64
+    } else if frame_idx == 0u64 {
+        0.0f64
+    } else {
+        frame_idx.to_f64() / (total_frames - 1u64).to_f64()
+    }
+    let u: f64 = match orbit.easing {
+        .EaseInOut => record_ease_in_out(t),
+        .Linear => std.num.clamp<f64>(t, 0.0f64, 1.0f64),
+    }
+    let yaw: f64 = rec_lerp_exact(orbit.from_yaw, orbit.to_yaw, u)
+    let pitch: f64 = rec_lerp_exact(orbit.from_pitch, orbit.to_pitch, u)
+    let yr: f64 = yaw * RECORD_DEG_TO_RAD
+    let pr: f64 = pitch * RECORD_DEG_TO_RAD
+    let cp: f64 = std.f64.cos(pr)
+    RecordPose {
+        has_yaw: true,
+        yaw: yaw,
+        has_pitch: true,
+        pitch: pitch,
+        has_pos: true,
+        x: orbit.center_x + orbit.radius * std.f64.sin(yr) * cp,
+        y: orbit.center_y + orbit.radius * std.f64.sin(pr),
+        z: orbit.center_z - orbit.radius * std.f64.cos(yr) * cp,
+    }
+}
+
+/// Serializes one interpolated `orbit` pose into a `POST /act` `teleport` JSON payload.
+pub fn build_orbit_act_json(orbit: RecordOrbit, pose: RecordPose) -> str {
+    let sw: RecordSweep = rec_empty_sweep()
+    sw.mode = .Teleport
+    sw.has_yaw = true
+    sw.has_pitch = true
+    sw.has_pos = true
+    sw.has_dim = orbit.has_dim
+    sw.dim = orbit.dim
+    build_sweep_act_json(sw, pose)
+}
+
+/// Computes a higher VP9 CRF (lower bitrate) for a single retry encode when the first pass
+/// exceeds `max_bytes`. Returns `.None` when the file already fits or `current_crf` is
+/// already at `RECORD_MAX_CRF`.
+pub fn record_retry_crf(current_crf: u32, actual_bytes: u64, max_bytes: u64) -> Option<u32> {
+    if max_bytes == 0u64 || actual_bytes <= max_bytes || current_crf >= RECORD_MAX_CRF {
+        return .None
+    }
+    let half: u64 = max_bytes / 2u64
+    let bump: u32 = if half > std.u64.MAX - max_bytes || actual_bytes <= max_bytes + half {
+        6u32
+    } else if max_bytes > std.u64.MAX / 3u64 || actual_bytes <= max_bytes * 3u64 {
+        10u32
+    } else {
+        14u32
+    }
+    let next_crf: u32 = current_crf + bump
+    let clamped: u32 = if next_crf > RECORD_MAX_CRF { RECORD_MAX_CRF } else { next_crf }
+    if clamped > current_crf {
+        .Some(clamped)
+    } else {
+        .None
+    }
+}
+
+/// Computes a conservative target video bitrate in kbps (using 85% of the byte budget
+/// minus the 96 kbps Opus audio track when `has_audio` is `true`) for an oversize retry pass.
+/// Returns `0` when `frames == 0` or `fps == 0`.
+pub fn record_target_video_kbps(max_bytes: u64, frames: u64, fps: u32, has_audio: bool) -> u32 {
+    if max_bytes == 0u64 || frames == 0u64 || fps == 0u32 {
+        return 0u32
+    }
+    let dur_ms: u64 = rec_duration_ms(frames, fps)
+    let safe_ms: u64 = if dur_ms == 0u64 { 1u64 } else { dur_ms }
+    let budget_bits: u64 = (max_bytes / 100u64) * 85u64 * 8u64 + ((max_bytes % 100u64) * 85u64 * 8u64) / 100u64
+    let total_kbps: u64 = budget_bits / safe_ms
+    let audio_kbps: u64 = if has_audio { RECORD_AUDIO_OPUS_KBPS } else { 0u64 }
+    let vid_kbps: u64 = if total_kbps > audio_kbps { total_kbps - audio_kbps } else { 0u64 }
+    if vid_kbps < RECORD_MIN_VIDEO_KBPS.to_u64() {
+        RECORD_MIN_VIDEO_KBPS
+    } else if vid_kbps > 4_000_000u64 {
+        4_000_000u32
+    } else {
+        vid_kbps.to_u32()
+    }
+}
+
 /// Formats a 1-based sequential frame filename (`frame_000001.png`, ...).
 pub fn format_frame_filename(index_1based: u64) -> str {
     let digits: str = fmt_u64(index_1based)
@@ -1476,6 +2049,21 @@ pub fn build_ffmpeg_args(
     audio_path: str,
     out_path: str,
 ) -> Result<Vec<str>, str> {
+    build_ffmpeg_args_with_options(frames_dir, fps, crf, audio_path, out_path, .None, 0u32)
+}
+
+/// Builds the `ffmpeg` argument array like `build_ffmpeg_args`, with an optional
+/// `video.CropRect` (padded to even dimensions for `yuv420p` when odd) and an optional
+/// constrained-quality target video bitrate `max_video_kbps` (`0` = constant quality `-b:v 0`).
+pub fn build_ffmpeg_args_with_options(
+    frames_dir: str,
+    fps: u32,
+    crf: u32,
+    audio_path: str,
+    out_path: str,
+    crop_opt: Option<video.CropRect>,
+    max_video_kbps: u32,
+) -> Result<Vec<str>, str> {
     if !is_safe_cli_dir_path(frames_dir) || rec_contains_byte(frames_dir, '%') {
         return .Err("unsafe frames directory path: ${frames_dir}")
     }
@@ -1493,7 +2081,7 @@ pub fn build_ffmpeg_args(
         return .Err("crf ${crf} out of range ${RECORD_MIN_CRF}..=${RECORD_MAX_CRF}")
     }
     let pattern: str = pjoin(frames_dir, "frame_%06d.png")
-    let args: Vec<str> = Vec.with_capacity<str>(28u64)
+    let args: Vec<str> = Vec.with_capacity<str>(32u64)
     args.push("-hide_banner")
     args.push("-loglevel")
     args.push("error")
@@ -1506,10 +2094,27 @@ pub fn build_ffmpeg_args(
         args.push("-i")
         args.push(audio_path.clone())
     }
+    if crop_opt is .Some(crop) {
+        if !video.validate_crop_in_frame(crop, video.MAX_DIM, video.MAX_DIM) {
+            return .Err("invalid crop rectangle")
+        }
+        let cf: str = video.format_crop_filter(crop)
+        let odd: bool = ((crop.width & 1u32) != 0u32) || ((crop.height & 1u32) != 0u32)
+        args.push("-vf")
+        if odd {
+            args.push("${cf},pad=ceil(iw/2)*2:ceil(ih/2)*2")
+        } else {
+            args.push(move cf)
+        }
+    }
     args.push("-c:v")
     args.push("libvpx-vp9")
     args.push("-b:v")
-    args.push("0")
+    if max_video_kbps > 0u32 {
+        args.push("${max_video_kbps}k")
+    } else {
+        args.push("0")
+    }
     args.push("-crf")
     args.push(fmt_u64(crf.to_u64()))
     args.push("-pix_fmt")
@@ -1533,21 +2138,10 @@ pub fn build_ffmpeg_args(
     .Ok(move args)
 }
 
-/// Builds the `ffmpeg` argument array (excluding the binary name) to render an
-/// evenly-spaced horizontal tiled keyframe preview PNG (`Nx1`, 480 px per tile).
-pub fn build_contact_sheet_args(
-    frames_dir: str,
-    total_frames: u64,
-    sheet_path: str,
-) -> Result<Vec<str>, str> {
+/// Returns `(cols, step)` for a horizontal keyframe contact sheet of `total_frames` frames.
+pub fn contact_sheet_layout(total_frames: u64) -> (u64, u64) {
     if total_frames == 0u64 {
-        return .Err("cannot build contact sheet from 0 frames")
-    }
-    if !is_safe_cli_dir_path(frames_dir) || rec_contains_byte(frames_dir, '%') {
-        return .Err("unsafe frames directory path: ${frames_dir}")
-    }
-    if !is_safe_ffmpeg_path(sheet_path) || rec_contains_byte(sheet_path, '%') {
-        return .Err("unsafe contact sheet path: ${sheet_path}")
+        return (0u64, 1u64)
     }
     let cols: u64 = if total_frames >= RECORD_CONTACT_SHEET_MAX_COLS {
         RECORD_CONTACT_SHEET_MAX_COLS
@@ -1560,7 +2154,48 @@ pub fn build_contact_sheet_args(
         let s: u64 = (total_frames - 1u64) / (cols - 1u64)
         if s == 0u64 { 1u64 } else { s }
     }
-    let vf: str = "select='not(mod(n,${step}))',scale=${RECORD_CONTACT_SHEET_TILE_WIDTH}:-1,tile=${cols}x1"
+    (cols, step)
+}
+
+/// Builds the `ffmpeg` argument array (excluding the binary name) to render an
+/// evenly-spaced horizontal tiled keyframe preview PNG (`Nx1`, 480 px per tile,
+/// 1px dark border padding and margin).
+pub fn build_contact_sheet_args(
+    frames_dir: str,
+    total_frames: u64,
+    sheet_path: str,
+) -> Result<Vec<str>, str> {
+    build_contact_sheet_args_with_crop(frames_dir, total_frames, sheet_path, .None)
+}
+
+/// Builds the `ffmpeg` argument array like `build_contact_sheet_args`, optionally
+/// applying `crop_opt` before scaling each tile.
+pub fn build_contact_sheet_args_with_crop(
+    frames_dir: str,
+    total_frames: u64,
+    sheet_path: str,
+    crop_opt: Option<video.CropRect>,
+) -> Result<Vec<str>, str> {
+    if total_frames == 0u64 {
+        return .Err("cannot build contact sheet from 0 frames")
+    }
+    if !is_safe_cli_dir_path(frames_dir) || rec_contains_byte(frames_dir, '%') {
+        return .Err("unsafe frames directory path: ${frames_dir}")
+    }
+    if !is_safe_ffmpeg_path(sheet_path) || rec_contains_byte(sheet_path, '%') {
+        return .Err("unsafe contact sheet path: ${sheet_path}")
+    }
+    let (cols, step) = contact_sheet_layout(total_frames)
+    let crop_prefix: str = match crop_opt {
+        .Some(crop) => {
+            if !video.validate_crop_in_frame(crop, video.MAX_DIM, video.MAX_DIM) {
+                return .Err("invalid crop rectangle")
+            }
+            "${video.format_crop_filter(crop)},"
+        },
+        .None => "",
+    }
+    let vf: str = "select='not(mod(n,${step}))',${crop_prefix}scale=${RECORD_CONTACT_SHEET_TILE_WIDTH}:-1,tile=${cols}x1:padding=1:margin=1:color=0x111111"
     let pattern: str = pjoin(frames_dir, "frame_%06d.png")
     let args: Vec<str> = Vec.with_capacity<str>(12u64)
     args.push("-hide_banner")
@@ -1577,6 +2212,171 @@ pub fn build_contact_sheet_args(
     args.push("1")
     args.push(sheet_path.clone())
     .Ok(move args)
+}
+
+priv fn rec_glyph_3x5(ch: u8) -> u16 {
+    if ch == '#' { return 0b101_111_101_111_101u16 }
+    if ch == '0' { return 0b111_101_101_101_111u16 }
+    if ch == '1' { return 0b010_110_010_010_111u16 }
+    if ch == '2' { return 0b111_001_111_100_111u16 }
+    if ch == '3' { return 0b111_001_111_001_111u16 }
+    if ch == '4' { return 0b101_101_111_001_001u16 }
+    if ch == '5' { return 0b111_100_111_001_111u16 }
+    if ch == '6' { return 0b111_100_111_101_111u16 }
+    if ch == '7' { return 0b111_001_001_001_001u16 }
+    if ch == '8' { return 0b111_101_111_101_111u16 }
+    if ch == '9' { return 0b111_101_111_001_111u16 }
+    0u16
+}
+
+priv fn rec_set_px(mut rgba: [u8], width: u64, height: u64, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) {
+    if x >= width || y >= height {
+        return
+    }
+    let off: u64 = (y * width + x) * 4u64
+    if off + 4u64 > rgba.len() {
+        return
+    }
+    rgba[off] = r
+    rgba[off + 1u64] = g
+    rgba[off + 2u64] = b
+    rgba[off + 3u64] = a
+}
+
+priv fn rec_fill_rect(
+    mut rgba: [u8],
+    width: u64,
+    height: u64,
+    x0: u64,
+    y0: u64,
+    rw: u64,
+    rh: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let dy: u64 = 0u64
+    while dy < rh {
+        let dx: u64 = 0u64
+        while dx < rw {
+            rec_set_px(mut rgba, width, height, x0 + dx, y0 + dy, r, g, b, a)
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+}
+
+/// Stamps crisp 1px dark tile borders (`#111111`) and top-left pixel-art frame-index
+/// captions (`#0`, `#1`, ...) onto a `cols x 1` RGBA8 contact sheet produced with
+/// `padding=1:margin=1`. Uses a self-contained 3x5 bitmap font with zero system font
+/// or fontconfig dependency.
+pub fn annotate_contact_sheet_rgba(
+    mut rgba: [u8],
+    width: u32,
+    height: u32,
+    cols: u64,
+    step: u64,
+) {
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    if cols == 0u64 || w < cols + 2u64 || h < 3u64 || rgba.len() < w * h * 4u64 {
+        return
+    }
+    let tile_w: u64 = (w - (cols + 1u64)) / cols
+    let tile_h: u64 = h - 2u64
+    let eff_step: u64 = if step == 0u64 { 1u64 } else { step }
+
+    // Draw crisp 1px dark outer top/bottom borders.
+    let x: u64 = 0u64
+    while x < w {
+        rec_set_px(mut rgba, w, h, x, 0u64, 0x11u8, 0x11u8, 0x11u8, 0xFFu8)
+        rec_set_px(mut rgba, w, h, x, h - 1u64, 0x11u8, 0x11u8, 0x11u8, 0xFFu8)
+        x += 1u64
+    }
+    // Draw crisp 1px dark vertical borders around and between each tile.
+    let c: u64 = 0u64
+    while c <= cols {
+        let bx: u64 = if c == cols { w - 1u64 } else { c * (tile_w + 1u64) }
+        let y: u64 = 0u64
+        while y < h {
+            rec_set_px(mut rgba, w, h, bx, y, 0x11u8, 0x11u8, 0x11u8, 0xFFu8)
+            y += 1u64
+        }
+        c += 1u64
+    }
+
+    let scale: u64 = if tile_w >= 120u64 && tile_h >= 40u64 { 2u64 } else { 1u64 }
+    let pad: u64 = scale + 1u64
+    let k: u64 = 0u64
+    while k < cols {
+        let tx: u64 = 1u64 + k * (tile_w + 1u64)
+        let ty: u64 = 1u64
+        let label: str = "#${k * eff_step}"
+        let lb: [u8] = label
+        let text_w: u64 = if lb.len() == 0u64 { 0u64 } else { lb.len() * (4u64 * scale) - scale }
+        let text_h: u64 = 5u64 * scale
+        let box_w: u64 = text_w + pad * 2u64 + 2u64
+        let box_h: u64 = text_h + pad * 2u64 + 2u64
+        if box_w + 2u64 <= tile_w && box_h + 2u64 <= tile_h {
+            let ox: u64 = tx + 2u64
+            let oy: u64 = ty + 2u64
+            rec_fill_rect(mut rgba, w, h, ox, oy, box_w, box_h, 0x0Au8, 0x0Au8, 0x0Eu8, 0xFFu8)
+            rec_fill_rect(mut rgba, w, h, ox + 1u64, oy + 1u64, box_w - 2u64, box_h - 2u64, 0x18u8, 0x18u8, 0x1Eu8, 0xFFu8)
+            let gi: u64 = 0u64
+            while gi < lb.len() {
+                let bits: u16 = rec_glyph_3x5(lb[gi])
+                let gx0: u64 = ox + 1u64 + pad + gi * (4u64 * scale)
+                let gy0: u64 = oy + 1u64 + pad
+                let row: u64 = 0u64
+                while row < 5u64 {
+                    let col: u64 = 0u64
+                    while col < 3u64 {
+                        let bit_idx: u16 = (14u64 - (row * 3u64 + col)).to_u16()
+                        if ((bits >> bit_idx) & 1u16) != 0u16 {
+                            rec_fill_rect(
+                                mut rgba,
+                                w,
+                                h,
+                                gx0 + col * scale,
+                                gy0 + row * scale,
+                                scale,
+                                scale,
+                                0xF5u8,
+                                0xF5u8,
+                                0xF5u8,
+                                0xFFu8,
+                            )
+                        }
+                        col += 1u64
+                    }
+                    row += 1u64
+                }
+                gi += 1u64
+            }
+        }
+        k += 1u64
+    }
+}
+
+priv fn rec_annotate_contact_sheet_file(sheet_path: str, total_frames: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = fs_read_bytes(sheet_path)
+    let .Some(raw) = raw_opt else {
+        return .Err("cannot read contact sheet '${sheet_path}'")
+    }
+    let img: image.RgbaImage = try {
+        image.decode_png_rgba8(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("failed to decode contact sheet PNG '${sheet_path}'"),
+    }
+    let (cols, step) = contact_sheet_layout(total_frames)
+    let px: Vec<u8> = move img.pixels
+    annotate_contact_sheet_rgba(mut px.view_of_mut(), img.width, img.height, cols, step)
+    let out_png: Vec<u8> = image.encode_png_rgba8(img.width, img.height, px.view_of(), false)
+    if !fs_write_bytes(sheet_path, out_png.view_of()) {
+        return .Err("failed to write annotated contact sheet '${sheet_path}'")
+    }
+    .Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,6 +2628,35 @@ priv fn rec_exec_step(
             }
             .Ok(())
         },
+        .Orbit => {
+            let count: u64 = match resolve_step_frame_count(step, fps) {
+                .Ok(n) => n,
+                .Err(msg) => return .Err(move msg),
+            }
+            let k: u64 = 0u64
+            while k < count {
+                let pose: RecordPose = interpolate_orbit_pose(step.orbit, k, count)
+                let payload: str = build_orbit_act_json(step.orbit, pose)
+                match rec_post_json(ctrl, "/act", payload, timeout_ms) {
+                    .Ok(_) => (),
+                    .Err(msg) => return .Err("orbit frame ${k + 1u64}/${count}: ${msg}"),
+                }
+                if step.orbit.wait_frame {
+                    match rec_wait_one_frame(ctrl) {
+                        .Ok(_) => (),
+                        .Err(msg) => return .Err("orbit frame ${k + 1u64}/${count}: ${msg}"),
+                    }
+                }
+                if step.orbit.capture {
+                    match rec_capture_one_frame(ctrl, step.shot_path, timeout_ms, frames_dir, mut st) {
+                        .Ok(_) => (),
+                        .Err(msg) => return .Err("orbit frame ${k + 1u64}/${count}: ${msg}"),
+                    }
+                }
+                k += 1u64
+            }
+            .Ok(())
+        },
     }
 }
 
@@ -1836,7 +2665,10 @@ priv fn rec_count_planned_frames(sc: RecordScenario, fps: u32) -> Result<u64, st
     let i: u64 = 0u64
     while i < sc.steps.len() {
         let k: RecordStepKind = sc.steps[i].kind
-        if k == .Capture || (k == .CameraSweep && sc.steps[i].sweep.capture) {
+        if k == .Capture
+            || (k == .CameraSweep && sc.steps[i].sweep.capture)
+            || (k == .Orbit && sc.steps[i].orbit.capture)
+        {
             let n: u64 = match resolve_step_frame_count(sc.steps[i], fps) {
                 .Ok(v) => v,
                 .Err(msg) => return .Err("scenario.steps[${i}]: ${msg}"),
@@ -1845,7 +2677,7 @@ priv fn rec_count_planned_frames(sc: RecordScenario, fps: u32) -> Result<u64, st
                 return .Err("scenario total planned frames exceed limit of ${RECORD_MAX_FRAMES}")
             }
             total += n
-        } else if k == .CameraSweep {
+        } else if k == .CameraSweep || k == .Orbit {
             let _ = match resolve_step_frame_count(sc.steps[i], fps) {
                 .Ok(v) => v,
                 .Err(msg) => return .Err("scenario.steps[${i}]: ${msg}"),
@@ -2044,6 +2876,12 @@ pub fn cmd_record(args: [str]) -> i32 needs {
     let has_audio: bool = opts.audio_path.len() > 0u64
 
     if opts.dry_run {
+        if opts.crop is .Some(rect) && sc.width is .Some(sw) && sc.height is .Some(sh) {
+            if !video.validate_crop_in_frame(rect, sw, sh) {
+                rec_emit_error(opts.as_json, "--crop exceeds declared scenario dimensions ${sw}x${sh}")
+                return 2i32
+            }
+        }
         let rep: RecordReport = RecordReport {
             ok: true,
             dry_run: true,
@@ -2116,7 +2954,33 @@ pub fn cmd_record(args: [str]) -> i32 needs {
         return 1i32
     }
 
-    let ffmpeg_argv: Vec<str> = match build_ffmpeg_args(frames_dir, eff_fps, eff_crf, opts.audio_path, opts.out_path) {
+    let eff_crop: Option<video.CropRect> = match opts.crop {
+        .Some(rect) => {
+            if !video.validate_crop_in_frame(rect, st.first_width, st.first_height) {
+                rec_emit_error(opts.as_json, "--crop exceeds captured frame dimensions ${st.first_width}x${st.first_height}")
+                return 1i32
+            }
+            .Some(rect)
+        },
+        .None => if opts.zoom_pct > video.MIN_ZOOM_PCT {
+            match video.centered_zoom_crop(st.first_width, st.first_height, opts.zoom_pct) {
+                .Some(rect) => .Some(rect),
+                .None => {
+                    rec_emit_error(opts.as_json, "invalid --zoom-pct ${opts.zoom_pct} for frame ${st.first_width}x${st.first_height}")
+                    return 1i32
+                },
+            }
+        } else {
+            .None
+        },
+    }
+
+    let final_crf: u32 = eff_crf
+    let first_argv_res: Result<Vec<str>, str> = match eff_crop {
+        .None => build_ffmpeg_args(frames_dir, eff_fps, eff_crf, opts.audio_path, opts.out_path),
+        .Some(rect) => build_ffmpeg_args_with_options(frames_dir, eff_fps, eff_crf, opts.audio_path, opts.out_path, .Some(rect), 0u32),
+    }
+    let ffmpeg_argv: Vec<str> = match first_argv_res {
         .Ok(av) => move av,
         .Err(msg) => {
             rec_emit_error(opts.as_json, msg)
@@ -2138,12 +3002,46 @@ pub fn cmd_record(args: [str]) -> i32 needs {
         return 1i32
     }
     if out_bytes > opts.max_bytes {
-        rec_emit_error(opts.as_json, "output '${opts.out_path}' is ${out_bytes} bytes, exceeding --max-bytes limit of ${opts.max_bytes}")
-        return 1i32
+        let first_bytes: u64 = out_bytes
+        let retry_crf: u32 = match record_retry_crf(eff_crf, out_bytes, opts.max_bytes) {
+            .Some(nc) => nc,
+            .None => eff_crf,
+        }
+        let target_kbps: u32 = record_target_video_kbps(opts.max_bytes, st.frames, eff_fps, has_audio)
+        if retry_crf > eff_crf || target_kbps > 0u32 {
+            let retry_argv: Vec<str> = match build_ffmpeg_args_with_options(frames_dir, eff_fps, retry_crf, opts.audio_path, opts.out_path, eff_crop, target_kbps) {
+                .Ok(av) => move av,
+                .Err(msg) => {
+                    rec_emit_error(opts.as_json, msg)
+                    return 1i32
+                },
+            }
+            match cap_exec_ffmpeg_argv(ffmpeg_bin, retry_argv, opts.out_path) {
+                .Ok(_) => (),
+                .Err(msg) => {
+                    rec_emit_error(opts.as_json, "oversize retry (crf ${retry_crf}): ${msg}")
+                    return 1i32
+                },
+            }
+            final_crf = retry_crf
+            out_bytes = fs_file_size(opts.out_path)
+            if out_bytes == 0u64 {
+                rec_emit_error(opts.as_json, "ffmpeg produced empty output file '${opts.out_path}' on retry")
+                return 1i32
+            }
+        }
+        if out_bytes > opts.max_bytes {
+            rec_emit_error(opts.as_json, "output '${opts.out_path}' is ${out_bytes} bytes after retry at crf ${final_crf} (first pass ${first_bytes} bytes), exceeding --max-bytes limit of ${opts.max_bytes}")
+            return 1i32
+        }
     }
 
     if opts.contact_sheet.len() > 0u64 {
-        let sheet_argv: Vec<str> = match build_contact_sheet_args(frames_dir, st.frames, opts.contact_sheet) {
+        let sheet_argv_res: Result<Vec<str>, str> = match eff_crop {
+            .None => build_contact_sheet_args(frames_dir, st.frames, opts.contact_sheet),
+            .Some(rect) => build_contact_sheet_args_with_crop(frames_dir, st.frames, opts.contact_sheet, .Some(rect)),
+        }
+        let sheet_argv: Vec<str> = match sheet_argv_res {
             .Ok(av) => move av,
             .Err(msg) => {
                 rec_emit_error(opts.as_json, msg)
@@ -2161,6 +3059,13 @@ pub fn cmd_record(args: [str]) -> i32 needs {
             rec_emit_error(opts.as_json, "ffmpeg produced empty contact sheet '${opts.contact_sheet}'")
             return 1i32
         }
+        match rec_annotate_contact_sheet_file(opts.contact_sheet, st.frames) {
+            .Ok(_) => (),
+            .Err(msg) => {
+                rec_emit_error(opts.as_json, "contact sheet: ${msg}")
+                return 1i32
+            },
+        }
     }
 
     let avg_ms: f64 = (st.total_capture_ns.to_f64() / st.frames.to_f64()) / 1_000_000.0f64
@@ -2174,7 +3079,7 @@ pub fn cmd_record(args: [str]) -> i32 needs {
         frames: st.frames,
         unique_frames: st.unique_frames,
         fps: eff_fps,
-        crf: eff_crf,
+        crf: final_crf,
         duration_ms: rec_duration_ms(st.frames, eff_fps),
         avg_capture_ms: avg_ms,
         contact_sheet: opts.contact_sheet.clone(),
@@ -2544,11 +3449,11 @@ test "cli_record_ffmpeg_and_contact_sheet_args" {
     assert build_ffmpeg_args("tmp/frames", 30u32, 14u32, "", "out/clip.webm") is .Err
     assert build_ffmpeg_args("tmp/frames", 30u32, 46u32, "", "out/clip.webm") is .Err
 
-    // Contact sheet arguments and step spacing.
+    // Contact sheet arguments, 1px dark border padding/margin, and step spacing.
     match build_contact_sheet_args("tmp/frames", 10u64, "out/sheet.png") {
         .Ok(av) => {
             assert rec_test_vec_has_pair(av, "-i", "tmp/frames/frame_%06d.png")
-            assert rec_test_vec_has_pair(av, "-vf", "select='not(mod(n,3))',scale=480:-1,tile=4x1")
+            assert rec_test_vec_has_pair(av, "-vf", "select='not(mod(n,3))',scale=480:-1,tile=4x1:padding=1:margin=1:color=0x111111")
             assert rec_test_vec_has_pair(av, "-frames:v", "1")
             assert rec_test_vec_has_pair(av, "-update", "1")
             assert av[av.len() - 1u64] == "out/sheet.png"
@@ -2556,11 +3461,11 @@ test "cli_record_ffmpeg_and_contact_sheet_args" {
         .Err(_) => assert false,
     }
     match build_contact_sheet_args("tmp/frames", 3u64, "out/sheet3.png") {
-        .Ok(av) => assert rec_test_vec_has_pair(av, "-vf", "select='not(mod(n,1))',scale=480:-1,tile=3x1"),
+        .Ok(av) => assert rec_test_vec_has_pair(av, "-vf", "select='not(mod(n,1))',scale=480:-1,tile=3x1:padding=1:margin=1:color=0x111111"),
         .Err(_) => assert false,
     }
     match build_contact_sheet_args("tmp/frames", 1u64, "out/sheet1.png") {
-        .Ok(av) => assert rec_test_vec_has_pair(av, "-vf", "select='not(mod(n,1))',scale=480:-1,tile=1x1"),
+        .Ok(av) => assert rec_test_vec_has_pair(av, "-vf", "select='not(mod(n,1))',scale=480:-1,tile=1x1:padding=1:margin=1:color=0x111111"),
         .Err(_) => assert false,
     }
     assert build_contact_sheet_args("tmp/frames", 0u64, "out/sheet.png") is .Err
@@ -2704,8 +3609,164 @@ test "cli_record_entry_validate_and_strict_wiring" {
             assert cmd_record(["record", "--scenario", ok_path.clone(), "--out", out_path.clone(), "--control", missing_ctl, "--json"]) == 1i32
             let _ = e2e_test_take(cap)
 
-            assert cmd_record(["record", "--scenario", ok_path, "--out", out_path, "--control", ctl_path, "--audio", missing_wav, "--json"]) == 1i32
+            assert cmd_record(["record", "--scenario", ok_path.clone(), "--out", out_path.clone(), "--control", ctl_path.clone(), "--audio", missing_wav.clone(), "--json"]) == 1i32
+            assert e2e_test_take(cap).contains("audio file not found")
+
+            assert cmd_record(["record", "--scenario", ok_path, "--out", out_path, "--control", ctl_path, "--audio-wav", missing_wav, "--json"]) == 1i32
             assert e2e_test_take(cap).contains("audio file not found")
         }
     }
+}
+
+test "cli_record_crop_zoom_audio_wav_max_bytes_orbit_and_contact_sheet" {
+    // 1. --zoom-pct, --crop, and --audio-wav argument parsing & conflict checks.
+    match parse_record_args([
+        "record",
+        "--scenario", "a.json",
+        "--out", "out.webm",
+        "--audio-wav", "tmp/sfx.wav",
+        "--zoom-pct", "150",
+    ]) {
+        .Ok(o) => {
+            assert o.audio_path == "tmp/sfx.wav"
+            assert o.zoom_pct == 150u32
+            assert o.crop is .None
+        },
+        .Err(_) => assert false,
+    }
+    match parse_record_args([
+        "record",
+        "--scenario", "a.json",
+        "--validate",
+        "--crop", "214,120,852,480",
+    ]) {
+        .Ok(o) => {
+            assert o.crop == .Some(video.CropRect { x: 214u32, y: 120u32, width: 852u32, height: 480u32 })
+            assert o.zoom_pct == 100u32
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--crop", "0,0,100,100", "--zoom-pct", "150"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--crop", "0,0,100,100", "--zoom-pct", "100"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--zoom-pct", "99"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--zoom-pct", "801"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--zoom-pct", "abc"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--zoom-pct"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--crop", "0,0,0,100"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--crop", "1,2,3"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--crop", "-1,0,10,10"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--crop"]) is .Err
+    assert parse_record_args(["--scenario", "a.json", "--validate", "--audio-wav", "http://evil/a.wav"]) is .Err
+
+    // 2. Centered zoom-pct 150 math and build_ffmpeg_args_with_options.
+    let z150: Option<video.CropRect> = video.centered_zoom_crop(1280u32, 720u32, 150u32)
+    assert z150 == .Some(video.CropRect { x: 214u32, y: 120u32, width: 852u32, height: 480u32 })
+    match build_ffmpeg_args_with_options("tmp/frames", 30u32, 28u32, "tmp/a.wav", "out/c.webm", z150, 0u32) {
+        .Ok(av) => {
+            assert rec_test_vec_has_pair(av, "-vf", "crop=852:480:214:120")
+            assert rec_test_vec_has_pair(av, "-b:v", "0")
+            assert rec_test_vec_has_pair(av, "-c:a", "libopus")
+            assert rec_test_vec_has_pair(av, "-b:a", "96k")
+        },
+        .Err(_) => assert false,
+    }
+    // Odd crop dimensions append even-pad filter; max_video_kbps switches -b:v.
+    let odd_crop: Option<video.CropRect> = .Some(video.CropRect { x: 1u32, y: 2u32, width: 101u32, height: 50u32 })
+    match build_ffmpeg_args_with_options("tmp/frames", 30u32, 34u32, "", "out/c.webm", odd_crop, 1200u32) {
+        .Ok(av) => {
+            assert rec_test_vec_has_pair(av, "-vf", "crop=101:50:1:2,pad=ceil(iw/2)*2:ceil(ih/2)*2")
+            assert rec_test_vec_has_pair(av, "-b:v", "1200k")
+            assert rec_test_vec_has_pair(av, "-crf", "34")
+        },
+        .Err(_) => assert false,
+    }
+
+    // 3. --max-bytes retry CRF & target bitrate calculation (overflow-safe).
+    assert RECORD_DEFAULT_MAX_BYTES == 26_214_400u64
+    assert record_retry_crf(28u32, 26_214_400u64, 26_214_400u64) is .None
+    assert record_retry_crf(28u32, 30_000_000u64, 26_214_400u64) == .Some(34u32)
+    assert record_retry_crf(28u32, 60_000_000u64, 26_214_400u64) == .Some(38u32)
+    assert record_retry_crf(28u32, 120_000_000u64, 26_214_400u64) == .Some(42u32)
+    assert record_retry_crf(40u32, 120_000_000u64, 26_214_400u64) == .Some(45u32)
+    assert record_retry_crf(45u32, 120_000_000u64, 26_214_400u64) is .None
+    assert record_retry_crf(28u32, std.u64.MAX, std.u64.MAX - 1u64) == .Some(34u32)
+    assert record_target_video_kbps(26_214_400u64, 300u64, 30u32, false) == 17_825u32
+    assert record_target_video_kbps(26_214_400u64, 300u64, 30u32, true) == 17_729u32
+    assert record_target_video_kbps(100u64, 300u64, 30u32, true) == 64u32
+    assert record_target_video_kbps(0u64, 300u64, 30u32, false) == 0u32
+
+    // 4. Circular orbit and keyframed look scenario parsing & interpolation.
+    let orbit_json: str = """
+        {
+          "fps": 30,
+          "steps": [
+            {"type": "orbit", "center": [0.0, 64.0, 0.0], "radius": 10.0, "from_yaw": 0.0, "to_yaw": 90.0, "pitch": 0.0, "easing": "linear", "frames": 11, "dim": 0},
+            {"type": "orbit", "from_yaw": -30.0, "to_yaw": 30.0, "from_pitch": 10.0, "to_pitch": 20.0, "easing": "ease_in_out", "frames": 5},
+            {"type": "look", "easing": "ease_in_out", "frames": 10, "keyframes": [{"yaw": 0.0, "pitch": 5.0}, {"yaw": 45.0, "pitch": 15.0}, {"yaw": 90.0, "pitch": 10.0}]}
+          ]
+        }
+        """
+    match parse_record_scenario_json(orbit_json) {
+        .Ok(sc) => {
+            // 1 circular orbit + 1 angular orbit + 2 expanded keyframe segments = 4 steps.
+            assert sc.steps.len() == 4u64
+            assert sc.steps[0u64].kind == .Orbit
+            assert sc.steps[1u64].kind == .CameraSweep
+            assert sc.steps[2u64].kind == .CameraSweep && sc.steps[2u64].frames == 5u64
+            assert sc.steps[3u64].kind == .CameraSweep && sc.steps[3u64].frames == 5u64
+            assert rec_count_planned_frames(sc, 30u32) == .Ok(26u64)
+
+            let p0: RecordPose = interpolate_orbit_pose(sc.steps[0u64].orbit, 0u64, 11u64)
+            let p5: RecordPose = interpolate_orbit_pose(sc.steps[0u64].orbit, 5u64, 11u64)
+            let p10: RecordPose = interpolate_orbit_pose(sc.steps[0u64].orbit, 10u64, 11u64)
+            assert std.f64.abs(p0.x - 0.0f64) < 0.001f64 && std.f64.abs(p0.z - (-10.0f64)) < 0.001f64
+            assert std.f64.abs(p10.x - 10.0f64) < 0.001f64 && std.f64.abs(p10.z - 0.0f64) < 0.001f64
+            let r5: f64 = std.f64.sqrt(p5.x * p5.x + p5.z * p5.z)
+            assert std.f64.abs(r5 - 10.0f64) < 0.001f64
+            assert std.f64.abs(p5.yaw - 45.0f64) < 0.001f64
+            let act_js: str = build_orbit_act_json(sc.steps[0u64].orbit, p0)
+            assert e2e_is_valid_json_object(act_js) && act_js.contains("\"type\":\"teleport\"")
+        },
+        .Err(_) => assert false,
+    }
+    // Reject invalid orbit / keyframe payloads.
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"orbit\",\"center\":[0,0,0],\"from_yaw\":0,\"to_yaw\":90,\"frames\":5}]}") is .Err
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"orbit\",\"center\":[0,0,0],\"radius\":0,\"from_yaw\":0,\"to_yaw\":90,\"frames\":5}]}") is .Err
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"look\",\"frames\":5,\"keyframes\":[{\"yaw\":0}]}]}") is .Err
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"look\",\"frames\":1,\"keyframes\":[{\"yaw\":0},{\"yaw\":10},{\"yaw\":20}]}]}") is .Err
+    assert parse_record_scenario_json("{\"steps\":[{\"type\":\"look\",\"frames\":5,\"keyframes\":[{\"pos\":[0,0,0]},{\"pos\":[1,0,0]}]}]}") is .Err
+
+    // 5. Contact sheet with crop filter and crisp 1px dark border + #0/#1 caption pixels.
+    match build_contact_sheet_args_with_crop("tmp/frames", 4u64, "out/sheet.png", z150) {
+        .Ok(av) => assert rec_test_vec_has_pair(av, "-vf", "select='not(mod(n,1))',crop=852:480:214:120,scale=480:-1,tile=4x1:padding=1:margin=1:color=0x111111"),
+        .Err(_) => assert false,
+    }
+    // 2 tiles of 32x16 with padding=1, margin=1 -> width = 1 + 32 + 1 + 32 + 1 = 67, height = 18.
+    let sw: u32 = 67u32
+    let sh: u32 = 18u32
+    let sheet_px: Vec<u8> = e2e_test_solid_rgba(sw, sh, 80u8, 120u8, 200u8, 255u8)
+    annotate_contact_sheet_rgba(mut sheet_px.view_of_mut(), sw, sh, 2u64, 1u64)
+    // Check 1px dark border at (0,0), middle divider (33,9), bottom-right (66,17).
+    assert sheet_px[0u64] == 0x11u8 && sheet_px[1u64] == 0x11u8 && sheet_px[2u64] == 0x11u8
+    let mid_off: u64 = (9u64 * 67u64 + 33u64) * 4u64
+    assert sheet_px[mid_off] == 0x11u8 && sheet_px[mid_off + 1u64] == 0x11u8 && sheet_px[mid_off + 2u64] == 0x11u8
+    let end_off: u64 = (17u64 * 67u64 + 66u64) * 4u64
+    assert sheet_px[end_off] == 0x11u8
+    // Count crisp white caption glyph pixels inside tile 0 (#0) and tile 1 (#1); #0 has more lit pixels than #1.
+    let lit0: u64 = 0u64
+    let lit1: u64 = 0u64
+    let yy: u64 = 1u64
+    while yy < 17u64 {
+        let xx: u64 = 1u64
+        while xx < 33u64 {
+            let o0: u64 = (yy * 67u64 + xx) * 4u64
+            if sheet_px[o0] == 0xF5u8 && sheet_px[o0 + 1u64] == 0xF5u8 { lit0 += 1u64 }
+            let o1: u64 = (yy * 67u64 + (xx + 33u64)) * 4u64
+            if sheet_px[o1] == 0xF5u8 && sheet_px[o1 + 1u64] == 0xF5u8 { lit1 += 1u64 }
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+    assert lit0 == 24u64
+    assert lit1 == 20u64
 }

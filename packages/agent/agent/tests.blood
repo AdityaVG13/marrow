@@ -2052,3 +2052,172 @@ test "W7-LIVE-PROOF: POST /act accepts coordinate click and mouse_move and rejec
     }
     assert srv.pending_mouse.is_empty()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_idle_with_ring_counters(mut srv: AgentServer) -> bool {
+    set_ring_counters(mut srv, 0u64, 0u64)
+    is_server_idle(srv)
+}
+
+test "W8: all 19 scenario POST /act types, world queue cap, push_event ring wrap, and GET /state snapshot merge" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41299u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. All 19 scenario action types with exact live-slice shapes -> 200 OK.
+    let acts: [str; 19] = [
+        "{\"type\":\"cmd\",\"text\":\"/time set 6000\"}",
+        "{\"type\":\"give\",\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":1001,\"snbt\":\"[minecraft:damage=1234]\"}",
+        "{\"type\":\"select_hotbar\",\"slot\":8}",
+        "{\"type\":\"teleport\",\"pos\":[0.5,64,0.3],\"yaw\":0,\"pitch\":26.98,\"dim\":0}",
+        "{\"type\":\"look\",\"yaw\":14,\"pitch\":18}",
+        "{\"type\":\"place\",\"pos\":[1,63,3],\"face\":\"up\",\"hit_uv\":[0.5,0.5],\"sneak\":false,\"hotbar_slot\":0}",
+        "{\"type\":\"dig\",\"pos\":[0,64,4],\"face\":\"west\",\"expected_ticks\":4,\"timeout_ticks\":40}",
+        "{\"type\":\"interact\",\"pos\":[2,64,2],\"face\":\"north\",\"hit_uv\":[0.5,0.5],\"sneak\":false}",
+        "{\"type\":\"use_item\",\"hold_ticks\":2}",
+        "{\"type\":\"click\",\"id\":\"mod:enderio/conduit_tab_item\"}",
+        "{\"type\":\"click_slot\",\"region\":\"player\",\"index\":27,\"button\":0,\"shift\":true,\"action\":\"quick_move\"}",
+        "{\"type\":\"key\",\"key\":\"Escape\",\"action\":\"tap\"}",
+        "{\"type\":\"text\",\"id\":\"mod:jei/jei.search\",\"value\":\"iron\"}",
+        "{\"type\":\"type_text\",\"text\":\"marrow_ring_probe\"}",
+        "{\"type\":\"fill_blocks\",\"min\":[-16,63,-16],\"max\":[20,63,20],\"id\":\"minecraft:grass_block\"}",
+        "{\"type\":\"spawn_entity\",\"id\":\"minecraft:cow\",\"pos\":[6.5,64,2.5],\"yaw\":180,\"dim\":0,\"snbt\":\"{NoAI:1b}\"}",
+        "{\"type\":\"save_world\",\"flush\":true}",
+        "{\"type\":\"mouse_move\",\"x\":320.0,\"y\":180.0}",
+        "{\"type\":\"quit\"}",
+    ]
+    let ai: u64 = 0u64
+    while ai < acts.len() {
+        let (st, _b) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, acts[ai])
+        assert st == 200u16
+        ai += 1u64
+    }
+    assert !is_server_idle(srv)
+    assert srv.quit_requested
+    assert take_pending_cmds(mut srv).len() == 1u64
+    assert take_pending_keys(mut srv).len() == 2u64
+    assert take_pending_mouse(mut srv).len() == 1u64
+    assert take_pending_world_actions(mut srv).len() == 8u64
+    bot.cancel_all(mut srv.bot_ctrl)
+    assert is_server_idle(srv)
+
+    // Invalid action payloads -> 400 (including control byte in type_text id).
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"unknown_verb\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"type_text\",\"id\":\"a\\nb\",\"text\":\"hi\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"teleport\",\"pos\":[1,NaN,3]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"text\",\"value\":\"no_id\"}").0 == 400u16
+
+    // Bounded pending_world_actions queue returns 503 queue_full at MAX_PENDING_WORLD_ACTIONS.
+    let srv_q: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41298u32)
+    let qi: u64 = 0u64
+    while qi < MAX_PENDING_WORLD_ACTIONS {
+        srv_q.pending_world_actions.push(.SaveWorld { flush: false })
+        qi += 1u64
+    }
+    let (sq, bq) = send_pure(mut srv_q, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"save_world\",\"flush\":true}")
+    assert sq == 503u16 && bq == "{\"error\":\"queue_full\"}"
+    assert take_pending_world_actions(mut srv_q).len() == MAX_PENDING_WORLD_ACTIONS
+
+    // 2. GET /events?since= auth (401/403), interleaved push_event + bot event, and 256 wraparound.
+    let srv_e: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41297u32)
+    let r_noauth: Vec<u8> = make_req("GET", "/events?since=0", srv_e.port, "", "", "")
+    assert split_resp(dispatch_http_pure(mut srv_e, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, r_noauth.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 401u16
+    let r_orig: Vec<u8> = make_req("GET", "/events?since=0", srv_e.port, TEST_TOKEN, "Origin: https://evil.invalid\r\n", "")
+    assert split_resp(dispatch_http_pure(mut srv_e, mut frame, mut ui_ctx, gpu_ctx, 2i32, 0u64, r_orig.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 403u16
+
+    let s1: u64 = bot.push_event(mut srv_e.bot_ctrl, 1u64, bot.EV_CHAT, "hi")
+    let s2: u64 = push_event(mut srv_e, "block_update", "{\"pos\":[4,64,2],\"block\":\"minecraft:stone\"}")
+    let s3: u64 = push_event(mut srv_e, "note", "plain not json")
+    let s4: u64 = bot.push_event(mut srv_e.bot_ctrl, 2u64, bot.EV_PICKUP, "minecraft:iron_ingot")
+    assert s1 == 1u64 && s2 == 2u64 && s3 == 3u64 && s4 == 4u64
+    let (se, be) = send_pure(mut srv_e, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=0", 0u64, "")
+    assert se == 200u16
+    let ev_merge_ok: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(be)
+        let arr: std.json.Cursor = c.field("events")?
+        c.field("next_seq")?.as_u64()? == 4u64
+            && arr.index(0u64)?.field("seq")?.as_u64()? == 1u64
+            && arr.index(0u64)?.field("kind")?.as_str()? == "chat"
+            && arr.index(1u64)?.field("seq")?.as_u64()? == 2u64
+            && arr.index(1u64)?.field("kind")?.as_str()? == "block_update"
+            && arr.index(1u64)?.field("data")?.field("block")?.as_str()? == "minecraft:stone"
+            && arr.index(2u64)?.field("seq")?.as_u64()? == 3u64
+            && arr.index(2u64)?.field("kind")?.as_str()? == "note"
+            && arr.index(2u64)?.field("data")?.as_str()? == "plain not json"
+            && arr.index(3u64)?.field("seq")?.as_u64()? == 4u64
+            && arr.index(3u64)?.field("kind")?.as_str()? == "item_pickup"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ev_merge_ok
+
+    // Ring wraparound at MAX_EVENTS (256): push 300 custom events -> retains seq 45..=300.
+    let srv_w: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41296u32)
+    let wi: u64 = 0u64
+    while wi < 300u64 {
+        let _seq: u64 = push_event(mut srv_w, "tick", "{\"n\":${wi}}")
+        wi += 1u64
+    }
+    assert srv_w.custom_events.len() == MAX_EVENTS
+    let (sw_st, sw_body) = send_pure(mut srv_w, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=0", 0u64, "")
+    assert sw_st == 200u16
+    let wrap_ok: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(sw_body)
+        let arr: std.json.Cursor = c.field("events")?
+        c.field("next_seq")?.as_u64()? == 300u64
+            && arr.index(0u64)?.field("seq")?.as_u64()? == 45u64
+            && arr.index(255u64)?.field("seq")?.as_u64()? == 300u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert wrap_ok
+    assert send_pure(mut srv_w, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=300", 0u64, "").1 == "{\"next_seq\":300,\"events\":[]}"
+
+    // 3. GET /state optional snapshot merge, validation, collision checks, and 64 KiB cap.
+    let srv_s: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41295u32)
+    let (sb0, base_state) = send_pure(mut srv_s, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 0u64, "")
+    assert sb0 == 200u16
+    assert !base_state.contains("ring_counters") && !base_state.contains("persistence") && !base_state.contains("blocks")
+
+    set_ring_counters(mut srv_s, 3u64, 0u64)
+    assert set_persistence_json(mut srv_s, "{\"rs.network_online\":true}")
+    assert set_world_probe_json(mut srv_s, "{\"blocks\":[{\"pos\":[0,64,2],\"block\":\"minecraft:stone\"}],\"fluids\":[]}")
+    assert set_extra_state_json(mut srv_s, "{\"custom_flag\":42}")
+
+    // Reject reserved core keys, collisions, non-objects, disallowed world-probe keys, and > 64 KiB.
+    assert !set_extra_state_json(mut srv_s, "{\"protocol\":99}")
+    assert !set_extra_state_json(mut srv_s, "{\"dropped_commands\":0}")
+    assert !set_extra_state_json(mut srv_s, "{\"ring_counters\":{}}")
+    assert !set_extra_state_json(mut srv_s, "{\"persistence\":{}}")
+    assert !set_extra_state_json(mut srv_s, "{\"blocks\":[]}")
+    assert !set_extra_state_json(mut srv_s, "not-json")
+    assert !set_extra_state_json(mut srv_s, "[]")
+    assert !set_persistence_json(mut srv_s, "[]")
+    assert !set_world_probe_json(mut srv_s, "{\"not_a_probe\":[]}")
+    let huge: str = repeat_ascii('a', MAX_EXTRA_STATE_BYTES)
+    assert !set_extra_state_json(mut srv_s, "{\"k\":\"${huge}\"}")
+
+    let (ss, bs) = send_pure(mut srv_s, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 0u64, "")
+    assert ss == 200u16
+    let state_ok: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(bs)
+        c.field("dropped_commands")?.as_u64()? == 3u64
+            && c.field("ring_counters")?.field("dropped_commands")?.as_u64()? == 3u64
+            && c.field("ring_counters")?.field("ring_corruption")?.as_u64()? == 0u64
+            && c.field("persistence")?.field("rs.network_online")?.as_bool()?
+            && c.field("blocks")?.index(0u64)?.field("block")?.as_str()? == "minecraft:stone"
+            && c.field("custom_flag")?.as_u64()? == 42u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert state_ok
+
+    // Clear restores byte-identical baseline (after restoring dropped_commands to 0).
+    clear_extra_state(mut srv_s)
+    srv_s.dropped_commands = 0u64
+    assert send_pure(mut srv_s, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 0u64, "").1 == base_state
+
+    // 4. Zero-heap-alloc hot idle poll check + set_ring_counters.
+    assert hot_idle_with_ring_counters(mut srv_s)
+}

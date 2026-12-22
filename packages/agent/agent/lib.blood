@@ -59,8 +59,35 @@ pub const MOUSE_ACTION_MOVE: u8 = 2u8
 /// Maximum number of queued `POST /config` updates retained in `pending_configs`.
 pub const MAX_PENDING_CONFIGS: u64 = 256u64
 
+/// Maximum number of queued world-mutation actions retained in `pending_world_actions`.
+pub const MAX_PENDING_WORLD_ACTIONS: u64 = 1024u64
+
+/// Maximum number of custom structured events retained in `AgentServer.custom_events`.
+pub const MAX_EVENTS: u64 = 256u64
+
+/// Maximum combined UTF-8 byte length allowed for optional `GET /state` diagnostic JSON snapshots.
+pub const MAX_EXTRA_STATE_BYTES: u64 = 65536u64
+
 /// Maximum UTF-8 byte length allowed for a `POST /config` key or value.
 pub const MAX_CONFIG_STR_BYTES: u64 = 256u64
+
+/// Maximum UTF-8 byte length retained for a custom event kind string.
+priv const MAX_EVENT_KIND_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length retained for a custom event JSON payload.
+priv const MAX_CUSTOM_EVENT_PAYLOAD_BYTES: u64 = 4096u64
+
+priv const STATE_BIT_RING: u16 = 1u16
+priv const STATE_BIT_PERSIST: u16 = 2u16
+priv const STATE_BIT_BLOCKS: u16 = 4u16
+priv const STATE_BIT_INVENTORIES: u16 = 8u16
+priv const STATE_BIT_CONDUITS: u16 = 16u16
+priv const STATE_BIT_CAPBANKS: u16 = 32u16
+priv const STATE_BIT_ENTITIES: u16 = 64u16
+priv const STATE_BIT_MULTIBLOCKS: u16 = 128u16
+priv const STATE_BIT_FLUIDS: u16 = 256u16
+priv const STATE_BIT_PATTERNS: u16 = 512u16
+priv const STATE_BITS_WORLD: u16 = 1020u16
 
 /// Maximum UTF-8 byte length written for any single escaped log string.
 priv const MAX_LOG_STR_BYTES: u64 = 1024u64
@@ -122,6 +149,16 @@ pub struct LogEntry {
     pub msg: str
     /// Optional trap diagnostic message captured from a guarded mod call.
     pub trap_msg: str
+}
+
+/// Single custom structured event stored inside `AgentServer.custom_events`.
+pub struct AgentEvent {
+    /// Monotonically increasing sequence number shared with `bot_ctrl.next_seq`.
+    pub seq: u64
+    /// Event kind label (for example `"block_update"`, `"process_exit"`, or `"multiblock_unformed"`).
+    pub kind: str
+    /// JSON payload text (encoded raw when valid complete JSON, else escaped as a JSON string).
+    pub payload_json: str
 }
 
 /// Per-slot sliding-window trap tracker implementing the 3-in-60 quarantine rule.
@@ -311,12 +348,28 @@ pub struct AgentServer {
     pub draw_calls: u32
     /// Count of dropped command-ring entries reported by `dispatch_http_pure` and `POST /wait`.
     pub dropped_commands: u64
+    /// Bounded circular ring buffer of custom structured events pushed via `push_event`.
+    pub custom_events: Vec<AgentEvent>
+    /// When `true`, `GET /state` includes a `ring_counters` object alongside `dropped_commands`.
+    pub has_ring_counters: bool
+    /// Count of ring corruption events recorded via `set_ring_counters`.
+    pub ring_corruption: u64
     /// Index of the oldest entry in `logs` once `logs.len() == MAX_LOGS`.
     priv log_head: u64
+    /// Index of the oldest entry in `custom_events` once `custom_events.len() == MAX_EVENTS`.
+    priv custom_event_head: u64
     /// Number of entries in `waits` with `active == true` (fast zero-alloc idle check).
     priv active_wait_count: u32
     /// Scratch 4-byte buffer receiving the little-endian client slot ID from `msys_ipc_poll_req`.
     priv cid_buf: [u8; 4]
+    /// Validated inner JSON object members (without outer braces) merged into `GET /state`.
+    priv extra_state_body: str
+    /// Validated JSON object emitted under `"persistence"` in `GET /state` (empty when unset).
+    priv persistence_json: str
+    /// Validated inner JSON object members for world-probe fields merged into `GET /state`.
+    priv world_probe_body: str
+    /// Bitmask of well-known optional keys currently owned by `extra_state_body`.
+    priv extra_state_mask: u16
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,9 +1300,17 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         splash_done: false,
         draw_calls: 0u32,
         dropped_commands: 0u64,
+        custom_events: Vec.new<AgentEvent>(),
+        has_ring_counters: false,
+        ring_corruption: 0u64,
         log_head: 0u64,
+        custom_event_head: 0u64,
         active_wait_count: 0u32,
         cid_buf: [0u8; 4],
+        extra_state_body: "",
+        persistence_json: "",
+        world_probe_body: "",
+        extra_state_mask: 0u16,
     }
 }
 
@@ -1403,6 +1464,282 @@ pub fn record_log(mut srv: AgentServer, level: u8, mod_id: str, msg: str, trap_m
         srv.logs[srv.log_head] = move entry
         srv.log_head = (srv.log_head + 1u64) % MAX_LOGS
     }
+}
+
+priv fn copy_slice_to_str(s: [u8]) -> str {
+    if s.len() == 0u64 {
+        return ""
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    finish_utf8(b)
+}
+
+priv fn clamp_utf8_str(s: str, max_len: u64) -> str {
+    let raw: [u8] = s
+    let lim: u64 = prim.utf8_clamp_boundary(raw, max_len)
+    if lim == 0u64 {
+        return ""
+    }
+    copy_slice_to_str(raw[0u64..lim])
+}
+
+/// Appends a custom structured event to the bounded `MAX_EVENTS` (256) ring buffer on `srv`
+/// and returns its assigned sequence number (shared monotonically with `srv.bot_ctrl.next_seq`).
+///
+/// `kind` is clamped at a UTF-8 boundary to 128 bytes and `payload_json` to 4096 bytes.
+/// When `payload_json` is a valid complete JSON value it is emitted raw under `"data"` in
+/// `GET /events`; otherwise it is emitted as an escaped JSON string.
+pub fn push_event(mut srv: AgentServer, kind: str, payload_json: str) -> u64 {
+    let seq: u64 = if srv.bot_ctrl.next_seq == 0u64 { 1u64 } else { srv.bot_ctrl.next_seq }
+    srv.bot_ctrl.next_seq = if seq < std.u64.MAX { seq + 1u64 } else { std.u64.MAX }
+    let entry: AgentEvent = AgentEvent {
+        seq: seq,
+        kind: clamp_utf8_str(kind, MAX_EVENT_KIND_BYTES),
+        payload_json: clamp_utf8_str(payload_json, MAX_CUSTOM_EVENT_PAYLOAD_BYTES),
+    }
+    if srv.custom_events.len() < MAX_EVENTS {
+        srv.custom_events.push(move entry)
+    } else {
+        srv.custom_events[srv.custom_event_head] = move entry
+        srv.custom_event_head = (srv.custom_event_head + 1u64) % MAX_EVENTS
+    }
+    seq
+}
+
+priv fn is_ascii_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn trim_json_ws_slice(raw: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && is_ascii_json_ws(raw[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_json_ws(raw[hi - 1u64]) {
+        hi -= 1u64
+    }
+    raw[lo..hi]
+}
+
+priv fn json_value_is_complete(body: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(body) {
+        return false
+    }
+    let start: u64 = prim.json_skip_ws(body, 0u64)
+    if start >= body.len() {
+        return false
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        let raw_val: [u8] = c.raw()?
+        prim.json_skip_ws(body, start + raw_val.len()) == body.len()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn extract_json_object_inner(raw: [u8]) -> Option<[u8]> {
+    if !json_object_is_complete(raw) {
+        return .None
+    }
+    let trimmed: [u8] = trim_json_ws_slice(raw)
+    if trimmed.len() < 2u64 || trimmed[0u64] != '{' || trimmed[trimmed.len() - 1u64] != '}' {
+        return .None
+    }
+    .Some(trim_json_ws_slice(trimmed[1u64..(trimmed.len() - 1u64)]))
+}
+
+priv fn is_reserved_state_key(key: str) -> bool {
+    key == "protocol"
+        || key == "mc_version"
+        || key == "mc_code"
+        || key == "frame"
+        || key == "dt"
+        || key == "fps"
+        || key == "gpu_ms"
+        || key == "boot_us"
+        || key == "clot_mmap_us"
+        || key == "mod_count"
+        || key == "trap_count"
+        || key == "quarantined_count"
+        || key == "clock_mode"
+        || key == "viewport"
+        || key == "pos"
+        || key == "angles"
+        || key == "dim"
+        || key == "world_time"
+        || key == "active_pack"
+        || key == "quit_requested"
+        || key == "splash_done"
+        || key == "active_job_id"
+        || key == "recording"
+        || key == "tracing"
+        || key == "in_world"
+        || key == "abi_schema_hash"
+        || key == "dropped_commands"
+}
+
+priv fn optional_state_key_bit(key: str) -> u16 {
+    if key == "ring_counters" { return STATE_BIT_RING }
+    if key == "persistence" { return STATE_BIT_PERSIST }
+    if key == "blocks" { return STATE_BIT_BLOCKS }
+    if key == "inventories" { return STATE_BIT_INVENTORIES }
+    if key == "conduits" { return STATE_BIT_CONDUITS }
+    if key == "capbanks" { return STATE_BIT_CAPBANKS }
+    if key == "entities" { return STATE_BIT_ENTITIES }
+    if key == "multiblocks" { return STATE_BIT_MULTIBLOCKS }
+    if key == "fluids" { return STATE_BIT_FLUIDS }
+    if key == "patterns" { return STATE_BIT_PATTERNS }
+    0u16
+}
+
+priv fn scan_state_obj_mask(raw: [u8], world_only: bool) -> Option<u16> {
+    let it: std.json.Cursor = std.json.Cursor.new(raw)
+    let mask: u16 = 0u16
+    let done: bool = false
+    while !done {
+        let fo: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = fo else {
+            done = true
+            continue
+        }
+        let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+        if is_reserved_state_key(k) {
+            return .None
+        }
+        let bit: u16 = optional_state_key_bit(k)
+        if world_only && (bit & STATE_BITS_WORLD) == 0u16 {
+            return .None
+        }
+        if bit != 0u16 {
+            if (mask & bit) != 0u16 {
+                return .None
+            }
+            mask = mask | bit
+        }
+    }
+    .Some(mask)
+}
+
+/// Records inline ring counters emitted under `"ring_counters"` (and `"dropped_commands"`)
+/// in `GET /state`. Performs zero heap allocations.
+pub fn set_ring_counters(mut srv: AgentServer, dropped_commands: u64, ring_corruption: u64) {
+    srv.dropped_commands = dropped_commands
+    srv.ring_corruption = ring_corruption
+    srv.has_ring_counters = true
+}
+
+/// Sets the optional `"persistence"` JSON object emitted in `GET /state`.
+/// Passing an empty or whitespace-only string clears it without allocating.
+/// Returns `false` (leaving existing state unchanged) on invalid JSON, non-object input,
+/// collision with `extra_state_json`, or combined snapshot size exceeding `MAX_EXTRA_STATE_BYTES`.
+pub fn set_persistence_json(mut srv: AgentServer, json_obj: str) -> bool {
+    let raw: [u8] = json_obj
+    let trimmed: [u8] = trim_json_ws_slice(raw)
+    if trimmed.len() == 0u64 {
+        srv.persistence_json = ""
+        return true
+    }
+    if (srv.extra_state_mask & STATE_BIT_PERSIST) != 0u16 {
+        return false
+    }
+    let other: u64 = srv.extra_state_body.len() + srv.world_probe_body.len()
+    if trimmed.len() > MAX_EXTRA_STATE_BYTES || other > MAX_EXTRA_STATE_BYTES - trimmed.len() {
+        return false
+    }
+    if !json_object_is_complete(trimmed) {
+        return false
+    }
+    srv.persistence_json = copy_slice_to_str(trimmed)
+    true
+}
+
+/// Sets optional world-probe snapshot fields (`blocks`, `inventories`, `conduits`,
+/// `capbanks`, `entities`, `multiblocks`, `fluids`, `patterns`) merged into `GET /state`.
+/// Passing an empty string or `"{}"` clears it without allocating.
+/// Returns `false` (leaving existing state unchanged) on invalid JSON, disallowed or duplicate
+/// keys, collision with `extra_state_json`, or size exceeding `MAX_EXTRA_STATE_BYTES`.
+pub fn set_world_probe_json(mut srv: AgentServer, json_obj: str) -> bool {
+    let raw: [u8] = json_obj
+    let trimmed: [u8] = trim_json_ws_slice(raw)
+    if trimmed.len() == 0u64 {
+        srv.world_probe_body = ""
+        return true
+    }
+    let .Some(inner) = extract_json_object_inner(trimmed) else {
+        return false
+    }
+    if inner.len() == 0u64 {
+        srv.world_probe_body = ""
+        return true
+    }
+    let other: u64 = srv.extra_state_body.len() + srv.persistence_json.len()
+    if inner.len() > MAX_EXTRA_STATE_BYTES || other > MAX_EXTRA_STATE_BYTES - inner.len() {
+        return false
+    }
+    let .Some(mask) = scan_state_obj_mask(trimmed, true) else {
+        return false
+    }
+    if (srv.extra_state_mask & mask) != 0u16 {
+        return false
+    }
+    srv.world_probe_body = copy_slice_to_str(inner)
+    true
+}
+
+/// Sets an optional JSON object whose top-level fields are merged into `GET /state`.
+/// Passing an empty string or `"{}"` clears it without allocating.
+/// Returns `false` (leaving existing state unchanged) on invalid JSON, reserved core keys,
+/// duplicate well-known keys, collision with active typed snapshot setters, or combined
+/// snapshot size exceeding `MAX_EXTRA_STATE_BYTES` (64 KiB).
+pub fn set_extra_state_json(mut srv: AgentServer, json_obj: str) -> bool {
+    let raw: [u8] = json_obj
+    let trimmed: [u8] = trim_json_ws_slice(raw)
+    if trimmed.len() == 0u64 {
+        srv.extra_state_body = ""
+        srv.extra_state_mask = 0u16
+        return true
+    }
+    let .Some(inner) = extract_json_object_inner(trimmed) else {
+        return false
+    }
+    if inner.len() == 0u64 {
+        srv.extra_state_body = ""
+        srv.extra_state_mask = 0u16
+        return true
+    }
+    let other: u64 = srv.persistence_json.len() + srv.world_probe_body.len()
+    if inner.len() > MAX_EXTRA_STATE_BYTES || other > MAX_EXTRA_STATE_BYTES - inner.len() {
+        return false
+    }
+    let .Some(mask) = scan_state_obj_mask(trimmed, false) else {
+        return false
+    }
+    if srv.has_ring_counters && (mask & STATE_BIT_RING) != 0u16 {
+        return false
+    }
+    if srv.persistence_json.len() > 0u64 && (mask & STATE_BIT_PERSIST) != 0u16 {
+        return false
+    }
+    if srv.world_probe_body.len() > 0u64 && (mask & STATE_BITS_WORLD) != 0u16 {
+        return false
+    }
+    srv.extra_state_body = copy_slice_to_str(inner)
+    srv.extra_state_mask = mask
+    true
+}
+
+/// Clears all optional `GET /state` diagnostic snapshot fields and resets `has_ring_counters`.
+/// Performs zero heap allocations.
+pub fn clear_extra_state(mut srv: AgentServer) {
+    srv.has_ring_counters = false
+    srv.ring_corruption = 0u64
+    srv.extra_state_body = ""
+    srv.persistence_json = ""
+    srv.world_probe_body = ""
+    srv.extra_state_mask = 0u16
 }
 
 /// Records a mod trap on `slot` at `frame_idx` without logging. Returns `true` when `slot`
@@ -2299,7 +2636,9 @@ priv fn encode_state_json(
     let world_time: i64 = wire.get_i64_le(frame.bytes, wire.HF_WORLD_TIME_TICKS)
     let active_pack: u32 = effective_active_pack(srv, frame)
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let extra_cap: u64 = srv.extra_state_body.len() + srv.persistence_json.len() + srv.world_probe_body.len()
+        + (if srv.has_ring_counters { 80u64 } else { 0u64 })
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + extra_cap)
     out.push_str("{\"protocol\":")
     push_dec_u64(mut out, PROTOCOL_VERSION.to_u64())
     out.push_str(",\"mc_version\":")
@@ -2363,9 +2702,28 @@ priv fn encode_state_json(
     out.push_str(",\"abi_schema_hash\":\"")
     out.push_str(wire.format_abi_hash_hex(wire.ABI_SCHEMA_HASH))
     out.push_byte('"')
-    if include_dropped {
+    if include_dropped || srv.has_ring_counters {
         out.push_str(",\"dropped_commands\":")
         push_dec_u64(mut out, srv.dropped_commands)
+    }
+    if srv.has_ring_counters && (srv.extra_state_mask & STATE_BIT_RING) == 0u16 {
+        out.push_str(",\"ring_counters\":{\"dropped_commands\":")
+        push_dec_u64(mut out, srv.dropped_commands)
+        out.push_str(",\"ring_corruption\":")
+        push_dec_u64(mut out, srv.ring_corruption)
+        out.push_byte('}')
+    }
+    if srv.persistence_json.len() > 0u64 {
+        out.push_str(",\"persistence\":")
+        out.push_str(srv.persistence_json)
+    }
+    if srv.world_probe_body.len() > 0u64 {
+        out.push_byte(',')
+        out.push_str(srv.world_probe_body)
+    }
+    if srv.extra_state_body.len() > 0u64 {
+        out.push_byte(',')
+        out.push_str(srv.extra_state_body)
     }
     out.push_byte('}')
     finish_utf8(out)

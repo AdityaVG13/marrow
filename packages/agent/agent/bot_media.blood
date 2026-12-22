@@ -194,6 +194,22 @@ priv fn ok_resp() -> std.bytes.Bytes {
     build_json_response(200u16, "{\"ok\":true}")
 }
 
+priv fn push_world_action(mut srv: AgentServer, move act: WorldAction) -> std.bytes.Bytes {
+    if srv.pending_world_actions.len() >= MAX_PENDING_WORLD_ACTIONS {
+        return build_json_response(503u16, "{\"error\":\"queue_full\"}")
+    }
+    srv.pending_world_actions.push(move act)
+    ok_resp()
+}
+
+priv fn push_world_action_job0(mut srv: AgentServer, move act: WorldAction) -> std.bytes.Bytes {
+    if srv.pending_world_actions.len() >= MAX_PENDING_WORLD_ACTIONS {
+        return build_json_response(503u16, "{\"error\":\"queue_full\"}")
+    }
+    srv.pending_world_actions.push(move act)
+    build_json_response(200u16, "{\"ok\":true,\"job_id\":0}")
+}
+
 priv fn job_enqueued_resp(job_id: u32) -> std.bytes.Bytes {
     if job_id == 0u32 {
         return build_json_response(503u16, "{\"error\":\"job_queue_full\"}")
@@ -650,8 +666,7 @@ priv fn dispatch_attack_act(mut srv: AgentServer, c: std.json.Cursor) -> std.byt
         return job_enqueued_resp(bot.enqueue_attack(mut srv.bot_ctrl, tx, ty, tz, hold))
     }
     if c.opt_u64("entity_id")? is .Some(eid) {
-        srv.pending_world_actions.push(.AttackEntity { entity_id: eid })
-        return build_json_response(200u16, "{\"ok\":true,\"job_id\":0}")
+        return push_world_action_job0(mut srv, .AttackEntity { entity_id: eid })
     }
     fail bad_json(c.offset())
 }
@@ -688,7 +703,7 @@ priv fn dispatch_fill_blocks_act(mut srv: AgentServer, c: std.json.Cursor) -> st
         fail bad_json(c.offset())
     }
     let state_meta: u16 = parse_u16_or(c, "state_meta", 0u16)?
-    srv.pending_world_actions.push(.FillBlocks {
+    push_world_action(mut srv, .FillBlocks {
         min_x: min_x,
         min_y: min_y,
         min_z: min_z,
@@ -698,7 +713,6 @@ priv fn dispatch_fill_blocks_act(mut srv: AgentServer, c: std.json.Cursor) -> st
         block_id: move block_id,
         state_meta: state_meta,
     })
-    ok_resp()
 }
 
 priv fn dispatch_world_act(
@@ -712,8 +726,7 @@ priv fn dispatch_world_act(
         let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
         let yaw: f32 = finite_f32_or(c, "yaw", 0.0f64)?
         let pitch: f32 = finite_f32_or(c, "pitch", 0.0f64)?
-        srv.pending_world_actions.push(.Teleport { x: x, y: y, z: z, yaw: yaw, pitch: pitch, dim: dim })
-        return ok_resp()
+        return push_world_action(mut srv, .Teleport { x: x, y: y, z: z, yaw: yaw, pitch: pitch, dim: dim })
     }
     if kind == "give" {
         let item_id: str = parse_nonempty_str_pair(c, "id", "item")?
@@ -724,14 +737,13 @@ priv fn dispatch_world_act(
         let aux_val: u64 = c.u64_or("aux_val", 0u64)?
         let snbt: str = c.str_or("snbt", "")?
         if snbt.len() > MAX_ACT_TEXT_BYTES || has_ctrl_byte(snbt) { fail bad_json(c.offset()) }
-        srv.pending_world_actions.push(.Give {
+        return push_world_action(mut srv, .Give {
             item_id: move item_id,
             count: count,
             meta_id: meta_id,
             aux_val: aux_val,
             snbt: move snbt,
         })
-        return ok_resp()
     }
     if kind == "spawn_entity" {
         let entity_id: str = parse_nonempty_str_pair(c, "id", "entity")?
@@ -742,7 +754,7 @@ priv fn dispatch_world_act(
         let meta_id: u32 = parse_u32_or(c, "meta_id", 0u32)?
         let snbt: str = c.str_or("snbt", "")?
         if snbt.len() > MAX_ACT_TEXT_BYTES || has_ctrl_byte(snbt) { fail bad_json(c.offset()) }
-        srv.pending_world_actions.push(.SpawnEntity {
+        return push_world_action(mut srv, .SpawnEntity {
             entity_id: move entity_id,
             x: x,
             y: y,
@@ -752,7 +764,6 @@ priv fn dispatch_world_act(
             meta_id: meta_id,
             snbt: move snbt,
         })
-        return ok_resp()
     }
     if kind == "fill_blocks" {
         return dispatch_fill_blocks_act(mut srv, c)?
@@ -769,38 +780,33 @@ priv fn dispatch_world_act(
         }
         let (x, y, z) = parse_pos_i32(c)?
         let include_air: bool = c.bool_or("include_air", false)?
-        srv.pending_world_actions.push(.LoadSchematic {
+        return push_world_action(mut srv, .LoadSchematic {
             path: move path,
             x: x,
             y: y,
             z: z,
             include_air: include_air,
         })
-        return ok_resp()
     }
     if kind == "load_chunk" {
         let cx: i32 = match opt_i32_field(c, "cx")? { .Some(v) => v, .None => req_i32_field(c, "x")? }
         let cz: i32 = match opt_i32_field(c, "cz")? { .Some(v) => v, .None => req_i32_field(c, "z")? }
         let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
         let ticket: bool = c.bool_or("ticket", true)?
-        srv.pending_world_actions.push(.LoadChunk { cx: cx, cz: cz, dim: dim, ticket: ticket })
-        return ok_resp()
+        return push_world_action(mut srv, .LoadChunk { cx: cx, cz: cz, dim: dim, ticket: ticket })
     }
     if kind == "unload_chunk" {
         let cx: i32 = match opt_i32_field(c, "cx")? { .Some(v) => v, .None => req_i32_field(c, "x")? }
         let cz: i32 = match opt_i32_field(c, "cz")? { .Some(v) => v, .None => req_i32_field(c, "z")? }
         let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
-        srv.pending_world_actions.push(.UnloadChunk { cx: cx, cz: cz, dim: dim })
-        return ok_resp()
+        return push_world_action(mut srv, .UnloadChunk { cx: cx, cz: cz, dim: dim })
     }
     if kind == "save_world" {
         let flush: bool = c.bool_or("flush", true)?
-        srv.pending_world_actions.push(.SaveWorld { flush: flush })
-        return ok_resp()
+        return push_world_action(mut srv, .SaveWorld { flush: flush })
     }
     if kind == "reload_world" {
-        srv.pending_world_actions.push(.ReloadWorld)
-        return ok_resp()
+        return push_world_action(mut srv, .ReloadWorld)
     }
     if kind == "set_time" {
         let ticks: i64 = match c.opt_i64("ticks")? {
@@ -808,8 +814,7 @@ priv fn dispatch_world_act(
             .None => c.field("time")?.as_i64()?,
         }
         let lock: bool = c.bool_or("lock", false)?
-        srv.pending_world_actions.push(.SetTime { ticks: ticks, lock: lock })
-        return ok_resp()
+        return push_world_action(mut srv, .SetTime { ticks: ticks, lock: lock })
     }
     if kind == "set_weather" {
         let wkind: str = parse_nonempty_str_pair(c, "kind", "weather")?
@@ -818,8 +823,7 @@ priv fn dispatch_world_act(
         }
         let ticks: u32 = parse_u32_or(c, "ticks", 0u32)?
         if ticks > MAX_WEATHER_TICKS { fail bad_json(c.offset()) }
-        srv.pending_world_actions.push(.SetWeather { kind: move wkind, ticks: ticks })
-        return ok_resp()
+        return push_world_action(mut srv, .SetWeather { kind: move wkind, ticks: ticks })
     }
     if kind == "chat" {
         let text: str = parse_nonempty_str_pair(c, "text", "message")?
@@ -827,8 +831,7 @@ priv fn dispatch_world_act(
         if raw.len() == 0u64 || raw.len() > MAX_ACT_TEXT_BYTES || raw[0u64] == '/' || has_ctrl_byte(text) {
             fail bad_json(c.offset())
         }
-        srv.pending_world_actions.push(.Chat { text: move text })
-        return ok_resp()
+        return push_world_action(mut srv, .Chat { text: move text })
     }
     if kind == "click_slot" {
         let screen_id: u16 = parse_u16_or(c, "screen_id", 0u16)?
@@ -847,7 +850,7 @@ priv fn dispatch_world_act(
         if action.len() == 0u64 || action.len() > MAX_SLOT_STR_BYTES || has_ctrl_byte(action) {
             fail bad_json(c.offset())
         }
-        srv.pending_world_actions.push(.ClickSlot {
+        return push_world_action(mut srv, .ClickSlot {
             screen_id: screen_id,
             rev: rev,
             slot_region: move slot_region,
@@ -856,13 +859,11 @@ priv fn dispatch_world_act(
             shift: shift,
             action: move action,
         })
-        return ok_resp()
     }
     if kind == "select_hotbar" {
         let slot_u64: u64 = c.field("slot")?.as_u64()?
         if slot_u64 > 8u64 { fail bad_json(c.offset()) }
-        srv.pending_world_actions.push(.SelectHotbar { slot: slot_u64.to_u8() })
-        return ok_resp()
+        return push_world_action(mut srv, .SelectHotbar { slot: slot_u64.to_u8() })
     }
     if kind == "type_text" {
         let text: str = match c.opt_str("text")? {
@@ -871,14 +872,13 @@ priv fn dispatch_world_act(
         }
         if text.len() > MAX_ACT_TEXT_BYTES || has_nul_byte(text) { fail bad_json(c.offset()) }
         if c.opt_str("id")? is .Some(nid) {
-            if nid.len() > MAX_ACT_ID_BYTES { fail bad_json(c.offset()) }
+            if nid.len() > MAX_ACT_ID_BYTES || has_ctrl_byte(nid) { fail bad_json(c.offset()) }
             if nid.len() > 0u64 {
                 ui.inject_text(mut ui_ctx, nid, text)
                 return ok_resp()
             }
         }
-        srv.pending_world_actions.push(.TypeText { text: move text })
-        return ok_resp()
+        return push_world_action(mut srv, .TypeText { text: move text })
     }
     if kind == "set_pack" {
         let idx: u64 = c.field("index")?.as_u64()?
@@ -942,6 +942,36 @@ priv fn handle_bot_media_action(
 /// `since` is an exclusive watermark passed straight to `bot.events_since`, and
 /// `next_seq` reports the highest sequence number issued so far (`0` when empty),
 /// so passing `next_seq` back to `?since=` neither duplicates nor drops events.
+priv fn push_bot_event_json(mut out: std.bytes.Bytes, ev: bot.BotEvent) {
+    out.push_str("{\"seq\":")
+    push_dec_u64(mut out, ev.seq)
+    out.push_str(",\"tick\":")
+    push_dec_u64(mut out, ev.tick)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, bot_event_kind_name(ev.kind), 32u64)
+    out.push_str(",\"kind_id\":")
+    push_dec_u64(mut out, ev.kind.to_u64())
+    out.push_str(",\"data\":")
+    push_json_str(mut out, ev.data, MAX_EVENT_DATA_BYTES)
+    out.push_byte('}')
+}
+
+priv fn push_custom_event_json(mut out: std.bytes.Bytes, ev: AgentEvent) {
+    out.push_str("{\"seq\":")
+    push_dec_u64(mut out, ev.seq)
+    out.push_str(",\"tick\":0,\"kind\":")
+    push_json_str(mut out, ev.kind, MAX_EVENT_KIND_BYTES)
+    out.push_str(",\"data\":")
+    let raw: [u8] = ev.payload_json
+    let trimmed: [u8] = trim_json_ws_slice(raw)
+    if trimmed.len() > 0u64 && trimmed.len() <= MAX_CUSTOM_EVENT_PAYLOAD_BYTES && json_value_is_complete(trimmed) {
+        out.push_bytes(trimmed)
+    } else {
+        push_json_str(mut out, ev.payload_json, MAX_CUSTOM_EVENT_PAYLOAD_BYTES)
+    }
+    out.push_byte('}')
+}
+
 priv fn encode_events_json(srv: AgentServer, since: u64) -> str {
     let evs: Vec<bot.BotEvent> = Vec.new<bot.BotEvent>()
     bot.events_since(srv.bot_ctrl, since, mut evs)
@@ -950,28 +980,59 @@ priv fn encode_events_json(srv: AgentServer, since: u64) -> str {
     } else {
         0u64
     }
-    let n: u64 = evs.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + n * 72u64)
+    let nb: u64 = evs.len()
+    let custom_total: u64 = srv.custom_events.len()
+    if custom_total == 0u64 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + nb * 72u64)
+        out.push_str("{\"next_seq\":")
+        push_dec_u64(mut out, cursor_seq)
+        out.push_str(",\"events\":[")
+        let i: u64 = 0u64
+        while i < nb {
+            if i > 0u64 {
+                out.push_byte(',')
+            }
+            push_bot_event_json(mut out, evs[i])
+            i += 1u64
+        }
+        out.push_str("]}")
+        return finish_utf8(out)
+    }
+    let cevs: Vec<u64> = Vec.new<u64>()
+    let start: u64 = if custom_total < MAX_EVENTS { 0u64 } else { srv.custom_event_head }
+    let ci: u64 = 0u64
+    while ci < custom_total {
+        let idx: u64 = (start + ci) % custom_total
+        if srv.custom_events[idx].seq > since {
+            cevs.push(idx)
+        }
+        ci += 1u64
+    }
+    let nc: u64 = cevs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + (nb + nc) * 96u64)
     out.push_str("{\"next_seq\":")
     push_dec_u64(mut out, cursor_seq)
     out.push_str(",\"events\":[")
-    let i: u64 = 0u64
-    while i < n {
-        if i > 0u64 {
+    let bi: u64 = 0u64
+    let cj: u64 = 0u64
+    let emitted: u64 = 0u64
+    while bi < nb || cj < nc {
+        if emitted > 0u64 {
             out.push_byte(',')
         }
-        out.push_str("{\"seq\":")
-        push_dec_u64(mut out, evs[i].seq)
-        out.push_str(",\"tick\":")
-        push_dec_u64(mut out, evs[i].tick)
-        out.push_str(",\"kind\":")
-        push_json_str(mut out, bot_event_kind_name(evs[i].kind), 32u64)
-        out.push_str(",\"kind_id\":")
-        push_dec_u64(mut out, evs[i].kind.to_u64())
-        out.push_str(",\"data\":")
-        push_json_str(mut out, evs[i].data, MAX_EVENT_DATA_BYTES)
-        out.push_byte('}')
-        i += 1u64
+        let take_bot: bool = if bi < nb && cj < nc {
+            evs[bi].seq <= srv.custom_events[cevs[cj]].seq
+        } else {
+            bi < nb
+        }
+        if take_bot {
+            push_bot_event_json(mut out, evs[bi])
+            bi += 1u64
+        } else {
+            push_custom_event_json(mut out, srv.custom_events[cevs[cj]])
+            cj += 1u64
+        }
+        emitted += 1u64
     }
     out.push_str("]}")
     finish_utf8(out)

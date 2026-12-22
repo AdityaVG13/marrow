@@ -510,3 +510,130 @@ test "inv_bridge carried cursor swatch fallback deduplicates missing icon and sn
     assert wire.get_u16_le(raw2, 20u64) == ib_test_norm_uv(128u32, 2048u32)
     assert wire.get_u16_le(raw2, 22u64) == ib_test_norm_uv(64u32, 2048u32)
 }
+
+test "inv_bridge v2 PlayerInvSync parity, meta_id integrity, bounds, and empty normalization" {
+    assert RT_INV_V2_CMD_SET_SLOT_BYTES == 28u64
+    assert RT_INV_V2_CMD_SET_CARRIED_BYTES == 24u64
+    assert RT_INV_V2_CMD_DROP_ITEM_BYTES == 24u64
+
+    // Upper 32-bit padding in meta_hash is masked when converting to MCP1 u32 meta_id.
+    let high_meta: u32 = 0x8000_0042u32
+    let raw_slot: RtInvSlot = RtInvSlot {
+        item_key: IB_TEST_KEY_IRON,
+        amount: 64i32,
+        max_stack: 0i32,
+        meta_hash: 0xDEAD_BEEF_0000_0000u64 | high_meta.to_u64(),
+    }
+    let ms: world_mirror.MirrorStack = rt_inv_slot_to_mirror(raw_slot)
+    assert ms.item_hash == IB_TEST_KEY_IRON && ms.count == 64i32 && ms.max_stack == 64i32 && ms.meta_id == high_meta
+    let back: RtInvSlot = rt_inv_slot_from_mirror(ms)
+    assert back.item_key == IB_TEST_KEY_IRON && back.amount == 64i32 && back.max_stack == 64i32 && back.meta_hash == high_meta.to_u64()
+
+    // Empty MirrorStack (item_hash == 0 or count <= 0) collapses to zeroed empty slot and clears meta_id.
+    assert world_mirror.mirror_stack_is_empty(rt_inv_slot_to_mirror(RtInvSlot {
+        item_key: 0u64, amount: 12i32, max_stack: 64i32, meta_hash: 0x1234u64,
+    }))
+    assert world_mirror.mirror_stack_is_empty(rt_inv_slot_to_mirror(RtInvSlot {
+        item_key: IB_TEST_KEY_GOLD, amount: IB_TEST_I32_MIN, max_stack: 64i32, meta_hash: 0x1234u64,
+    }))
+    assert rt_inv_slot_from_mirror(world_mirror.mirror_stack_empty()) == rt_inv_slot_empty()
+
+    // rt_inv_apply_to_player_mirror rejects player_entity_id == 0 and preserves all 42 slots + carried.
+    let st: RtInvState = RtInvState.new()
+    st.last_gen = 4u32
+    st.slots[0u64] = RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 10i32, max_stack: 64i32, meta_hash: 11u64 }
+    st.slots[35u64] = RtInvSlot { item_key: IB_TEST_KEY_GOLD, amount: 2i32, max_stack: 16i32, meta_hash: high_meta.to_u64() }
+    st.slots[40u64] = RtInvSlot { item_key: IB_TEST_KEY_DIAMOND, amount: 1i32, max_stack: 1i32, meta_hash: 0xFFFF_FFFFu64 }
+    st.carried = RtInvSlot { item_key: IB_TEST_KEY_IRON, amount: 7i32, max_stack: 64i32, meta_hash: 0x55AA_0000_0000_0077u64 }
+    let pm: world_mirror.PlayerMirror = world_mirror.PlayerMirror.new()
+    assert !rt_inv_apply_to_player_mirror(st, 0u64, mut pm)
+    let pid: u64 = 0x0000_0003_0000_0099u64
+    assert rt_inv_apply_to_player_mirror(st, pid, mut pm)
+    let .Some(s35) = world_mirror.get_player_slot(pm, pid, 35u8) else { assert false; return }
+    assert s35.item_hash == IB_TEST_KEY_GOLD && s35.count == 2i32 && s35.meta_id == high_meta
+    let .Some(s40) = world_mirror.get_player_slot(pm, pid, 40u8) else { assert false; return }
+    assert s40.item_hash == IB_TEST_KEY_DIAMOND && s40.count == 1i32 && s40.meta_id == 0xFFFF_FFFFu32
+    let .Some(sc_ms) = world_mirror.get_player_carried(pm, pid) else { assert false; return }
+    assert sc_ms.item_hash == IB_TEST_KEY_IRON && sc_ms.count == 7i32 && sc_ms.meta_id == 0x77u32
+
+    provide { sys.SysC, RtC } {
+        let i32_max: i32 = 2147483647i32
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(4096u64))
+        assert sc != 0u64
+        defer RtC.mrt_free(sc)
+        assert dual_ring_init(sc, 4096u64)
+
+        // Reject null ring, player_entity_id == 0, out-of-range slots, and invalid drops without writing.
+        assert !rt_inv_push_set_slot_v2(0u64, pid, 0i32, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_set_slot_v2(sc, 0u64, 0i32, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_set_slot_v2(sc, pid, -1i32, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_set_slot_v2(sc, pid, 41i32, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_set_slot_v2(sc, pid, IB_TEST_I32_MIN, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_set_slot_v2(sc, pid, i32_max, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_set_carried_v2(0u64, pid, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_set_carried_v2(sc, 0u64, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_drop_item_v2(0u64, pid, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_drop_item_v2(sc, 0u64, 1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_drop_item_v2(sc, pid, 0i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_drop_item_v2(sc, pid, -1i32, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_drop_item_v2(sc, pid, IB_TEST_I32_MIN, IB_TEST_KEY_IRON, 1u32)
+        assert !rt_inv_push_drop_item_v2(sc, pid, 5i32, 0u64, 1u32)
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        // Valid high-bit meta_id, i32::MAX amount, and empty-stack normalization (negative amount / zero hash).
+        assert rt_inv_push_set_slot_v2(sc, pid, 35i32, i32_max, IB_TEST_KEY_IRON, high_meta)
+        assert rt_inv_push_set_slot_v2(sc, pid, 0i32, IB_TEST_I32_MIN, IB_TEST_KEY_IRON, 99u32)
+        assert rt_inv_push_set_slot_v2(sc, pid, 40i32, 9i32, 0u64, 99u32)
+        assert rt_inv_push_set_carried_v2(sc, pid, IB_TEST_I32_MIN, IB_TEST_KEY_GOLD, 88u32)
+        assert rt_inv_push_set_carried_v2(sc, pid, 4i32, 0u64, 88u32)
+        assert rt_inv_push_drop_item_v2(sc, pid, i32_max, IB_TEST_KEY_DIAMOND, 0xFFFF_FFFFu32)
+
+        let out: [u8; 64] = [0u8; 64]
+        let .Some((op0, f0, n0)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_SET_PLAYER_SLOT && f0 == 0u16 && n0 == 28u32
+        assert wire.get_i32_le(out, 0u64) == 35i32
+        assert wire.get_i32_le(out, 4u64) == i32_max
+        assert wire.get_u64_le(out, 8u64) == IB_TEST_KEY_IRON
+        assert wire.get_u64_le(out, 16u64) == pid
+        assert wire.get_u32_le(out, 24u64) == high_meta
+
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_SET_PLAYER_SLOT && n1 == 28u32
+        assert wire.get_i32_le(out, 0u64) == 0i32 && wire.get_i32_le(out, 4u64) == 0i32
+        assert wire.get_u64_le(out, 8u64) == 0u64 && wire.get_u32_le(out, 24u64) == 0u32
+
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op2 == wire.CMD_SET_PLAYER_SLOT && n2 == 28u32
+        assert wire.get_i32_le(out, 0u64) == 40i32 && wire.get_i32_le(out, 4u64) == 0i32
+        assert wire.get_u64_le(out, 8u64) == 0u64 && wire.get_u32_le(out, 24u64) == 0u32
+
+        let .Some((op3, _f3, n3)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op3 == wire.CMD_SET_CARRIED && n3 == 24u32
+        assert wire.get_i32_le(out, 0u64) == 0i32 && wire.get_u32_le(out, 4u64) == 0u32
+        assert wire.get_u64_le(out, 8u64) == 0u64 && wire.get_u64_le(out, 16u64) == pid
+
+        let .Some((op4, _f4, n4)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op4 == wire.CMD_SET_CARRIED && n4 == 24u32
+        assert wire.get_i32_le(out, 0u64) == 0i32 && wire.get_u32_le(out, 4u64) == 0u32
+        assert wire.get_u64_le(out, 8u64) == 0u64 && wire.get_u64_le(out, 16u64) == pid
+
+        let .Some((op5, _f5, n5)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op5 == wire.CMD_DROP_ITEM && n5 == 24u32
+        assert wire.get_i32_le(out, 0u64) == i32_max && wire.get_u32_le(out, 4u64) == 0xFFFF_FFFFu32
+        assert wire.get_u64_le(out, 8u64) == IB_TEST_KEY_DIAMOND && wire.get_u64_le(out, 16u64) == pid
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+
+        // Legacy v1 pushers also normalize item_hash == 0 with positive amount to (0, 0) and reject i32 extremes.
+        let v1_ring: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        assert v1_ring != 0u64
+        defer RtC.mrt_free(v1_ring)
+        assert !rt_inv_push_set_slot(v1_ring, IB_TEST_I32_MIN, 1i32, IB_TEST_KEY_IRON)
+        assert !rt_inv_push_set_slot(v1_ring, i32_max, 1i32, IB_TEST_KEY_IRON)
+        assert rt_inv_push_set_slot(v1_ring, 2i32, 15i32, 0u64)
+        assert rt_inv_push_set_carried(v1_ring, 15i32, 0u64)
+        let .Some((vo0, _vf0, vp0)) = ib_test_pop_cmd(v1_ring) else { assert false; return }
+        assert vo0 == wire.CMD_SET_PLAYER_SLOT && wire.get_i32_le(vp0.view_of(), 4u64) == 0i32 && wire.get_u64_le(vp0.view_of(), 8u64) == 0u64
+        let .Some((vo1, _vf1, vp1)) = ib_test_pop_cmd(v1_ring) else { assert false; return }
+        assert vo1 == wire.CMD_SET_CARRIED && wire.get_i32_le(vp1.view_of(), 0u64) == 0i32 && wire.get_u64_le(vp1.view_of(), 4u64) == 0u64
+    }
+}

@@ -185,6 +185,150 @@ priv fn prefix_file_proto(path: str) -> str {
     finish_utf8(out)
 }
 
+/// Axis-aligned integer crop rectangle in top-down source frame coordinates.
+@derive(Copy, Eq)
+pub struct CropRect {
+    /// Left edge offset in pixels.
+    pub x: u32
+    /// Top edge offset in pixels.
+    pub y: u32
+    /// Cropped width in pixels (`> 0`).
+    pub width: u32
+    /// Cropped height in pixels (`> 0`).
+    pub height: u32
+}
+
+priv fn ff_parse_u32_slice(seg: [u8]) -> Option<u32> {
+    if seg.len() == 0u64 || seg.len() > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b: u8 = seg[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 4294967295u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parses a strict `"x,y,w,h"` decimal crop rectangle with non-zero dimensions
+/// bounded by `MAX_DIM` (no whitespace, signs, or extra commas).
+pub fn parse_crop_rect(raw: str) -> Option<CropRect> {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let parts: [u32; 4] = [0u32; 4]
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || b[i] == ',' {
+            if count >= 4u64 {
+                return .None
+            }
+            let .Some(val) = ff_parse_u32_slice(b[start..i]) else {
+                return .None
+            }
+            parts[count] = val
+            count += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if count != 4u64 {
+        return .None
+    }
+    let crop: CropRect = CropRect {
+        x: parts[0u64],
+        y: parts[1u64],
+        width: parts[2u64],
+        height: parts[3u64],
+    }
+    if !validate_crop_in_frame(crop, MAX_DIM, MAX_DIM) {
+        return .None
+    }
+    .Some(crop)
+}
+
+/// Returns `true` when `crop` has non-zero dimensions and fits completely inside
+/// a `src_w x src_h` frame (overflow-safe).
+pub fn validate_crop_in_frame(crop: CropRect, src_w: u32, src_h: u32) -> bool {
+    if crop.width == 0u32 || crop.height == 0u32 || src_w == 0u32 || src_h == 0u32 {
+        return false
+    }
+    if src_w > MAX_DIM || src_h > MAX_DIM {
+        return false
+    }
+    let x_end: u64 = crop.x.to_u64() + crop.width.to_u64()
+    let y_end: u64 = crop.y.to_u64() + crop.height.to_u64()
+    x_end <= src_w.to_u64() && y_end <= src_h.to_u64()
+}
+
+/// Computes a centered crop rectangle for `src_w x src_h` zoomed to `zoom_pct` percent
+/// (`MIN_ZOOM_PCT..=MAX_ZOOM_PCT`, where `100` is full frame and `150` is 1.5x zoom).
+/// Snaps output width and height down to even pixels when `src >= 2` so `yuv420p`
+/// encoding requires no 1-pixel pad border.
+pub fn centered_zoom_crop(src_w: u32, src_h: u32, zoom_pct: u32) -> Option<CropRect> {
+    if src_w == 0u32 || src_h == 0u32 || src_w > MAX_DIM || src_h > MAX_DIM {
+        return .None
+    }
+    if zoom_pct < MIN_ZOOM_PCT || zoom_pct > MAX_ZOOM_PCT {
+        return .None
+    }
+    let z: u64 = zoom_pct.to_u64()
+    let cw: u64 = (src_w.to_u64() * 100u64) / z
+    let ch: u64 = (src_h.to_u64() * 100u64) / z
+    if src_w >= 2u32 {
+        cw = cw & 0xFFFFFFFFFFFFFFFEu64
+        if cw < 2u64 {
+            cw = 2u64
+        }
+    } else if cw == 0u64 {
+        cw = 1u64
+    }
+    if src_h >= 2u32 {
+        ch = ch & 0xFFFFFFFFFFFFFFFEu64
+        if ch < 2u64 {
+            ch = 2u64
+        }
+    } else if ch == 0u64 {
+        ch = 1u64
+    }
+    if cw > src_w.to_u64() { cw = src_w.to_u64() }
+    if ch > src_h.to_u64() { ch = src_h.to_u64() }
+    let cx: u64 = (src_w.to_u64() - cw) / 2u64
+    let cy: u64 = (src_h.to_u64() - ch) / 2u64
+    .Some(CropRect {
+        x: cx.to_u32(),
+        y: cy.to_u32(),
+        width: cw.to_u32(),
+        height: ch.to_u32(),
+    })
+}
+
+/// Formats `crop` as an `ffmpeg` `crop=w:h:x:y` video filter expression.
+pub fn format_crop_filter(crop: CropRect) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("crop=")
+    push_dec_u64(mut out, crop.width.to_u64())
+    out.push_byte(':')
+    push_dec_u64(mut out, crop.height.to_u64())
+    out.push_byte(':')
+    push_dec_u64(mut out, crop.x.to_u64())
+    out.push_byte(':')
+    push_dec_u64(mut out, crop.y.to_u64())
+    finish_utf8(out)
+}
+
 priv fn clamp_u8(v: u8, lo: u8, hi: u8) -> u8 {
     if v < lo {
         lo
@@ -245,6 +389,23 @@ pub fn build_ffmpeg_argv_with_audio(
     use_nvenc: bool,
     use_videotoolbox: bool,
 ) -> Vec<str> {
+    build_ffmpeg_argv_with_crop(cfg, out_path, audio_path, .None, use_nvenc, use_videotoolbox)
+}
+
+/// Builds the `ffmpeg` CLI argument vector like `build_ffmpeg_argv_with_audio`, plus
+/// an optional top-down `CropRect` applied after `vflip` (when `cfg.flip_y` is `true`)
+/// and before even-dimension padding for `yuv420p` codecs.
+///
+/// Returns an empty `Vec<str>` when `crop_opt` falls outside `cfg.width x cfg.height`
+/// or any condition rejected by `build_ffmpeg_argv_with_audio` holds.
+pub fn build_ffmpeg_argv_with_crop(
+    cfg: RecordConfig,
+    out_path: str,
+    audio_path: str,
+    crop_opt: Option<CropRect>,
+    use_nvenc: bool,
+    use_videotoolbox: bool,
+) -> Vec<str> {
     if !is_safe_out_path(out_path) {
         return []
     }
@@ -254,6 +415,15 @@ pub fn build_ffmpeg_argv_with_audio(
     }
     if checked_frame_pixels(cfg.width, cfg.height, MAX_FRAME_PIXELS) is .None {
         return []
+    }
+    let eff_w: u32 = cfg.width
+    let eff_h: u32 = cfg.height
+    if crop_opt is .Some(crop) {
+        if !validate_crop_in_frame(crop, cfg.width, cfg.height) {
+            return []
+        }
+        eff_w = crop.width
+        eff_h = crop.height
     }
     if cfg.fps == 0u32 || cfg.fps > MAX_FPS {
         return []
@@ -296,16 +466,29 @@ pub fn build_ffmpeg_argv_with_audio(
         args.push(prefix_file_proto(audio_path))
     }
     let needs_even_pad: bool = (cfg.codec == RecordCodec.Mp4H264 || cfg.codec == RecordCodec.WebmVp9)
-        && (((cfg.width & 1u32) != 0u32) || ((cfg.height & 1u32) != 0u32))
-    if cfg.flip_y && needs_even_pad {
+        && (((eff_w & 1u32) != 0u32) || ((eff_h & 1u32) != 0u32))
+    if cfg.flip_y || crop_opt is .Some(_) || needs_even_pad {
+        let vf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let has_prev: bool = false
+        if cfg.flip_y {
+            vf.push_str("vflip")
+            has_prev = true
+        }
+        if crop_opt is .Some(crop) {
+            if has_prev {
+                vf.push_byte(',')
+            }
+            vf.push_str(format_crop_filter(crop))
+            has_prev = true
+        }
+        if needs_even_pad {
+            if has_prev {
+                vf.push_byte(',')
+            }
+            vf.push_str("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+        }
         args.push("-vf")
-        args.push("vflip,pad=ceil(iw/2)*2:ceil(ih/2)*2")
-    } else if cfg.flip_y {
-        args.push("-vf")
-        args.push("vflip")
-    } else if needs_even_pad {
-        args.push("-vf")
-        args.push("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+        args.push(finish_utf8(vf))
     }
     if !has_audio {
         args.push("-an")

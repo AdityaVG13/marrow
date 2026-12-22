@@ -1227,3 +1227,65 @@ test "video audit odd dimensions empty finalize single frame draining and patch 
     assert sp.skipped_intervals == std.u64.MAX
     assert sp.emitted_frames == std.u64.MAX
 }
+
+test "crop rect parsing centered zoom 150 math and ffmpeg argv with crop" {
+    assert DEFAULT_MAX_VIDEO_BYTES == 26_214_400u64
+    assert parse_crop_rect("10,20,300,200") == .Some(CropRect { x: 10u32, y: 20u32, width: 300u32, height: 200u32 })
+    assert parse_crop_rect("") is .None
+    assert parse_crop_rect("1,2,3") is .None
+    assert parse_crop_rect("1,2,3,4,5") is .None
+    assert parse_crop_rect("0,0,0,10") is .None
+    assert parse_crop_rect("0,0,10,0") is .None
+    assert parse_crop_rect("-1,0,10,10") is .None
+    assert parse_crop_rect("1, 2, 3, 4") is .None
+    assert parse_crop_rect("16380,0,10,10") is .None
+
+    // Centered zoom-pct math.
+    assert centered_zoom_crop(1280u32, 720u32, 100u32) == .Some(CropRect { x: 0u32, y: 0u32, width: 1280u32, height: 720u32 })
+    assert centered_zoom_crop(1280u32, 720u32, 150u32) == .Some(CropRect { x: 214u32, y: 120u32, width: 852u32, height: 480u32 })
+    assert centered_zoom_crop(1920u32, 1080u32, 150u32) == .Some(CropRect { x: 320u32, y: 180u32, width: 1280u32, height: 720u32 })
+    assert centered_zoom_crop(1280u32, 720u32, 200u32) == .Some(CropRect { x: 320u32, y: 180u32, width: 640u32, height: 360u32 })
+    assert centered_zoom_crop(1u32, 1u32, 150u32) == .Some(CropRect { x: 0u32, y: 0u32, width: 1u32, height: 1u32 })
+    assert centered_zoom_crop(1280u32, 720u32, 99u32) is .None
+    assert centered_zoom_crop(1280u32, 720u32, 801u32) is .None
+    assert centered_zoom_crop(0u32, 720u32, 150u32) is .None
+
+    let c150: CropRect = CropRect { x: 214u32, y: 120u32, width: 852u32, height: 480u32 }
+    assert validate_crop_in_frame(c150, 1280u32, 720u32)
+    assert !validate_crop_in_frame(c150, 800u32, 720u32)
+    assert format_crop_filter(c150) == "crop=852:480:214:120"
+
+    let cfg: RecordConfig = RecordConfig.default(1280u32, 720u32)
+    cfg.codec = RecordCodec.WebmVp9
+    cfg.flip_y = true
+    let av: Vec<str> = build_ffmpeg_argv_with_crop(cfg, "out/card.webm", "tmp/sfx.wav", .Some(c150), false, false)
+    assert av.len() > 0u64
+    let found_vf: bool = false
+    let found_opus: bool = false
+    let i: u64 = 0u64
+    while i + 1u64 < av.len() {
+        if av[i] == "-vf" && av[i + 1u64] == "vflip,crop=852:480:214:120" {
+            found_vf = true
+        }
+        if av[i] == "-c:a" && av[i + 1u64] == "libopus" {
+            found_opus = true
+        }
+        i += 1u64
+    }
+    assert found_vf && found_opus
+
+    // Odd crop adds even pad for yuv420p; out-of-bounds crop returns empty argv.
+    cfg.flip_y = false
+    let odd: CropRect = CropRect { x: 0u32, y: 0u32, width: 33u32, height: 32u32 }
+    let av_odd: Vec<str> = build_ffmpeg_argv_with_crop(cfg, "out/odd.webm", "", .Some(odd), false, false)
+    let found_pad: bool = false
+    let j: u64 = 0u64
+    while j + 1u64 < av_odd.len() {
+        if av_odd[j] == "-vf" && av_odd[j + 1u64] == "crop=33:32:0:0,pad=ceil(iw/2)*2:ceil(ih/2)*2" {
+            found_pad = true
+        }
+        j += 1u64
+    }
+    assert found_pad
+    assert build_ffmpeg_argv_with_crop(cfg, "out/bad.webm", "", .Some(CropRect { x: 1000u32, y: 0u32, width: 400u32, height: 100u32 }), false, false).is_empty()
+}

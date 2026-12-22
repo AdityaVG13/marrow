@@ -424,3 +424,46 @@ test "emit_tube_6way_px keeps overhanging hub-facing quad when arm_radius > cent
     assert b2.emit_quad([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], uv, 0u8, 0u8) == 1u32
     assert std.bytes.eq(b1.verts.view_of(), b2.verts.view_of())
 }
+@budget(max_heap_allocs: 0)
+priv fn vt_zero_alloc_push_and_rw(mut b: Vertex32Builder, mut scratch: [u8], v: Vertex32) -> bool {
+    b.clear()
+    let .Some(_) = b.push_vertex32(v) else { return false }
+    if !write_vertex32_le(mut scratch, 0u64, v) {
+        return false
+    }
+    read_vertex32_le(scratch, 0u64) is .Some(_)
+}
+
+test "vertex32 push_vertex32 and helpers produce zero NaN or Inf outputs" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let pinf: f32 = 1.0f32 / 0.0f32
+    let ninf: f32 = -1.0f32 / 0.0f32
+    let bad_v: Vertex32 = Vertex32 {
+        pos: [nan, pinf, ninf],
+        oct_norm_tan: [0i16, 32767i16, 32767i16, 0i16],
+        uv: [0u16, 65535u16],
+        joints: [1u8, 2u8, 0u8, 0u8],
+        weights: [255u8, 0u8, 0u8, 0u8],
+    }
+    let b: Vertex32Builder = Vertex32Builder.with_capacity(4u64, 6u64)
+    let .Some(idx) = b.push_vertex32(bad_v) else { assert false; return }
+    assert idx == 0u32
+    let .Some(read_back) = read_vertex32_le(b.verts.view_of(), 0u64) else { assert false; return }
+    assert std.f32.is_finite(read_back.pos[0]) && read_back.pos[0] == 0.0f32
+    assert std.f32.is_finite(read_back.pos[1]) && read_back.pos[1] == 0.0f32
+    assert std.f32.is_finite(read_back.pos[2]) && read_back.pos[2] == 0.0f32
+
+    // push_vertex, oct_encode_snorm16, and oct_decode_snorm16 reject NaN/Inf cleanly.
+    assert b.push_vertex([pinf, nan, ninf], [nan, pinf, 0.0f32], [ninf, 0.0f32, nan], nan, pinf, 3u8, 4u8) is .Some(1u32)
+    let .Some(rb1) = read_vertex32_le(b.verts.view_of(), VERTEX32_BYTES) else { assert false; return }
+    assert std.f32.is_finite(rb1.pos[0]) && std.f32.is_finite(rb1.pos[1]) && std.f32.is_finite(rb1.pos[2])
+    assert rb1.uv[0] == 0u16 && rb1.uv[1] == 65535u16
+    assert oct_encode_snorm16(nan, 0.0f32, 0.0f32) == (0i16, 32767i16)
+    assert oct_encode_snorm16(pinf, ninf, 1.0f32) == (0i16, 32767i16)
+    let dmin: (f32, f32, f32) = oct_decode_snorm16(-32768i16, -32768i16)
+    assert std.f32.is_finite(dmin.0) && std.f32.is_finite(dmin.1) && std.f32.is_finite(dmin.2)
+
+    // Pre-sized push_vertex32 + write/read perform zero heap allocations.
+    let scratch: [u8; 32] = [0u8; 32]
+    assert vt_zero_alloc_push_and_rw(mut b, mut scratch, bad_v)
+}

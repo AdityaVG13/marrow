@@ -873,3 +873,297 @@ test "encode_screen_sync_c2s leaves writer untouched when schema field_count exc
     assert err == SyncErr.SchemaMismatch
     assert w.bit_len() == 0u64
 }
+@budget(max_heap_allocs: 0)
+priv fn sst_budget_jei_v2_and_ghost(
+    mut w: BitWriter,
+    v2_pkt: JeiTransferC2sV2,
+    v1_pkt: JeiTransferC2s,
+    res_pkt: JeiTransferResultS2c,
+    ghost_pkt: GhostSetC2s,
+    bad_v2: [u8],
+    bad_res: [u8],
+    bad_ghost: [u8],
+    trunc_v2: [u8],
+) -> bool {
+    w.clear()
+    encode_jei_transfer_c2s_v2(v2_pkt, mut w)
+    if w.byte_len() != JEI_TRANSFER_V2_C2S_BYTES {
+        return false
+    }
+    let rv2: BitReader = BitReader.new(w.flush_view())
+    let .Ok(dv2) = try { decode_jei_transfer_c2s_v2(mut rv2)? } else { return false }
+    if dv2 != v2_pkt || !rv2.is_eof() {
+        return false
+    }
+    let rc2: BitReader = BitReader.new(w.flush_view())
+    let .Ok(dc2) = try { decode_jei_transfer_c2s_compat(mut rc2)? } else { return false }
+    if dc2 != v2_pkt {
+        return false
+    }
+
+    w.clear()
+    encode_jei_transfer_c2s(v1_pkt, mut w)
+    let rc1: BitReader = BitReader.new(w.flush_view())
+    let .Ok(dc1) = try { decode_jei_transfer_c2s_compat(mut rc1)? } else { return false }
+    if dc1 != JeiTransferC2s.to_v2(v1_pkt) {
+        return false
+    }
+
+    w.clear()
+    encode_jei_transfer_result_s2c(res_pkt, mut w)
+    if w.byte_len() != JEI_TRANSFER_RESULT_S2C_BYTES {
+        return false
+    }
+    let rr: BitReader = BitReader.new(w.flush_view())
+    let .Ok(dr) = try { decode_jei_transfer_result_s2c(mut rr)? } else { return false }
+    if dr != res_pkt || !rr.is_eof() {
+        return false
+    }
+
+    w.clear()
+    if !(try { encode_ghost_set_c2s(ghost_pkt, mut w)?; true } is .Ok(true)) {
+        return false
+    }
+    let rg: BitReader = BitReader.new(w.flush_view())
+    let .Ok(dg) = try { decode_ghost_set_c2s(mut rg)? } else { return false }
+    if dg != ghost_pkt || !rg.is_eof() {
+        return false
+    }
+
+    // Malformed / truncated decodes must fail without allocating or advancing cursor.
+    let rbv2: BitReader = BitReader.new(bad_v2)
+    if !(try { decode_jei_transfer_c2s_v2(mut rbv2)? } is .Err(NetError.BadMagic)) || rbv2.bit_pos() != 0u64 {
+        return false
+    }
+    let rbr: BitReader = BitReader.new(bad_res)
+    if !(try { decode_jei_transfer_result_s2c(mut rbr)? } is .Err(NetError.BadMagic)) || rbr.bit_pos() != 0u64 {
+        return false
+    }
+    let rbg: BitReader = BitReader.new(bad_ghost)
+    if !(try { decode_ghost_set_c2s(mut rbg)? } is .Err(NetError.Overflow)) || rbg.bit_pos() != 0u64 {
+        return false
+    }
+    let rtv2: BitReader = BitReader.new(trunc_v2)
+    if !(try { decode_jei_transfer_c2s_v2(mut rtv2)? } is .Err(NetError.Eof)) || rtv2.bit_pos() != 0u64 {
+        return false
+    }
+    true
+}
+
+test "jei_transfer_v2_result_and_ghost_codecs_exact_sizes_malformed_and_zero_alloc" {
+    assert PKT_JEI_TRANSFER_RESULT_S2C == 10u8
+    assert PKT_JEI_TRANSFER_V2_C2S == 11u8
+    assert JEI_TRANSFER_V2_C2S_BYTES == 30u64
+    assert JEI_TRANSFER_RESULT_S2C_BYTES == 48u64
+
+    // TransferMode and JeiTransferStatus tag exhaustiveness.
+    let modes: [TransferMode; 4] = [.CraftOne, .CraftStack, .CraftAll, .FillGhostPattern]
+    let mi: u8 = 0u8
+    while mi < 4u8 {
+        assert TransferMode.to_u8(modes[mi.to_u64()]) == mi
+        assert TransferMode.from_u8(mi) == .Some(modes[mi.to_u64()])
+        mi += 1u8
+    }
+    assert TransferMode.from_u8(4u8) is .None && TransferMode.from_u8(255u8) is .None
+    assert !TransferMode.is_max(.CraftOne) && TransferMode.is_max(.CraftStack)
+    assert TransferMode.is_max(.CraftAll) && !TransferMode.is_max(.FillGhostPattern)
+
+    let statuses: [JeiTransferStatus; 10] = [
+        .Ok, .NoChange, .OutOfReach, .StaleRevision, .InvalidRequest,
+        .InvalidTarget, .InventoryFull, .MissingIngredients, .TooLargeForGrid, .PartialGhost,
+    ]
+    let si: u8 = 0u8
+    while si < 10u8 {
+        assert JeiTransferStatus.to_u8(statuses[si.to_u64()]) == si
+        assert JeiTransferStatus.from_u8(si) == .Some(statuses[si.to_u64()])
+        assert JeiTransferStatus.is_ok(statuses[si.to_u64()]) == (si == 0u8)
+        si += 1u8
+    }
+    assert JeiTransferStatus.from_u8(10u8) is .None && JeiTransferStatus.from_u8(255u8) is .None
+
+    // v1 <-> v2 projection checks.
+    let v1_pkt: JeiTransferC2s = JeiTransferC2s {
+        player_entity_id: 0x0102_0304_0506_0708u64,
+        screen_id: 77u32,
+        screen_rev: 12u32,
+        recipe_id: 4096u32,
+        max_transfer: true,
+    }
+    let promoted: JeiTransferC2sV2 = JeiTransferC2s.to_v2(v1_pkt)
+    assert promoted.mode == .CraftStack && promoted.category_hash == 0u64 && !promoted.allow_partial_ghost
+    assert JeiTransferC2sV2.to_v1(promoted) == v1_pkt
+
+    let w: BitWriter = BitWriter.with_capacity(256u64)
+    // Round-trip all bit offsets 0..=7 for V2, Result, and GhostSet plus trailing-byte isolation.
+    let off: u8 = 0u8
+    while off <= 7u8 {
+        w.clear()
+        if off > 0u8 {
+            w.write_bits(0x3Du64, off)?
+        }
+        let v2: JeiTransferC2sV2 = JeiTransferC2sV2 {
+            player_entity_id: 0x1122_3344_5566_7788u64 ^ off.to_u64(),
+            screen_id: 100u32 + off.to_u32(),
+            screen_rev: 200u32,
+            recipe_id: 999_000u32 + off.to_u32(),
+            category_hash: 0xDEAD_BEEF_CAFE_BABEu64,
+            mode: modes[(off & 3u8).to_u64()],
+            allow_partial_ghost: (off & 1u8) != 0u8,
+        }
+        let rp: JeiTransferResultS2c = JeiTransferResultS2c {
+            player_entity_id: 0x8877_6655_4433_2211u64 ^ off.to_u64(),
+            screen_id: 100u32 + off.to_u32(),
+            screen_rev: 201u32,
+            recipe_id: 999_000u32 + off.to_u32(),
+            status: statuses[off.to_u64()],
+            mode: modes[(off & 3u8).to_u64()],
+            changed: (off & 2u8) != 0u8,
+            craft_count: 64u32,
+            dirty_count: 9u32,
+            missing_mask: 0x8000_0001_0002_0001u64,
+            ghost_mask: 0x0000_0000_0000_0015u64,
+            missing_count: 4u8,
+        }
+        let start_bits: u64 = w.bit_len()
+        encode_jei_transfer_c2s_v2(v2, mut w)
+        assert w.bit_len() - start_bits == JEI_TRANSFER_V2_C2S_BYTES * 8u64
+        encode_jei_transfer_result_s2c(rp, mut w)
+        assert w.bit_len() - start_bits == (JEI_TRANSFER_V2_C2S_BYTES + JEI_TRANSFER_RESULT_S2C_BYTES) * 8u64
+        let trailer: [u8; 2] = [0xAAu8, 0x55u8]
+        w.write_bytes(trailer)
+
+        let r: BitReader = BitReader.new(w.flush_view())
+        if off > 0u8 {
+            let _: u64 = r.read_bits(off)?
+        }
+        assert decode_jei_transfer_c2s_compat(mut r)? == v2
+        assert decode_jei_transfer_result_s2c(mut r)? == rp
+        assert r.remaining_bytes() == 2u64
+        off += 1u8
+    }
+
+    // Build canonical aligned V2 (30 B), Result (48 B), and GhostSet (35 B) wire buffers.
+    let v2_pkt: JeiTransferC2sV2 = JeiTransferC2sV2 {
+        player_entity_id: 42u64,
+        screen_id: 3u32,
+        screen_rev: 9u32,
+        recipe_id: 55u32,
+        category_hash: 0x1234_5678_9ABC_DEF0u64,
+        mode: .FillGhostPattern,
+        allow_partial_ghost: true,
+    }
+    let res_pkt: JeiTransferResultS2c = JeiTransferResultS2c {
+        player_entity_id: 42u64,
+        screen_id: 3u32,
+        screen_rev: 10u32,
+        recipe_id: 55u32,
+        status: .PartialGhost,
+        mode: .CraftAll,
+        changed: true,
+        craft_count: 0u32,
+        dirty_count: 3u32,
+        missing_mask: 0xFFFF_FFFF_FFFF_FFFFu64,
+        ghost_mask: 0x0000_0000_FFFF_0000u64,
+        missing_count: 66u8,
+    }
+    let ghost_pkt: GhostSetC2s = GhostSetC2s {
+        player_entity_id: 42u64,
+        screen_id: 3u32,
+        screen_rev: 10u32,
+        slot_id: 5u16,
+        item_hash: 0xFEED_FACEu64,
+        count: 16i32,
+        meta_id: 0x8000_0001u32,
+    }
+
+    w.clear()
+    encode_jei_transfer_c2s_v2(v2_pkt, mut w)
+    let v2_raw: [u8; 30] = [0u8; 30]
+    let _: u64 = std.slice.copy_bytes(mut v2_raw, w.flush_view())
+
+    w.clear()
+    encode_jei_transfer_result_s2c(res_pkt, mut w)
+    let res_raw: [u8; 48] = [0u8; 48]
+    let _: u64 = std.slice.copy_bytes(mut res_raw, w.flush_view())
+
+    w.clear()
+    encode_ghost_set_c2s(ghost_pkt, mut w)?
+    assert w.byte_len() == 35u64
+    let ghost_raw: [u8; 35] = [0u8; 35]
+    let _: u64 = std.slice.copy_bytes(mut ghost_raw, w.flush_view())
+
+    // Every truncated length must fail with Eof without advancing BitReader.
+    let tv: u64 = 0u64
+    while tv < JEI_TRANSFER_V2_C2S_BYTES {
+        let rt: BitReader = BitReader.new(v2_raw[0u64..tv])
+        assert try { decode_jei_transfer_c2s_v2(mut rt)? } is .Err(NetError.Eof)
+        assert rt.bit_pos() == 0u64
+        tv += 1u64
+    }
+    let tr: u64 = 0u64
+    while tr < JEI_TRANSFER_RESULT_S2C_BYTES {
+        let rt: BitReader = BitReader.new(res_raw[0u64..tr])
+        assert try { decode_jei_transfer_result_s2c(mut rt)? } is .Err(NetError.Eof)
+        assert rt.bit_pos() == 0u64
+        tr += 1u64
+    }
+    let tg: u64 = 0u64
+    while tg < 35u64 {
+        let rt: BitReader = BitReader.new(ghost_raw[0u64..tg])
+        assert try { decode_ghost_set_c2s(mut rt)? } is .Err(NetError.Eof)
+        assert rt.bit_pos() == 0u64
+        tg += 1u64
+    }
+
+    // Reserved flag bits (0x08..0x80) and invalid status (10..=255) and bad opcode are rejected atomically.
+    let bit: u8 = 3u8
+    while bit < 8u8 {
+        let bad_v2_flag: [u8; 30] = v2_raw
+        bad_v2_flag[29u64] = bad_v2_flag[29u64] | (1u8 << bit)
+        let rb: BitReader = BitReader.new(bad_v2_flag)
+        assert try { decode_jei_transfer_c2s_v2(mut rb)? } is .Err(NetError.BadMagic)
+        assert rb.bit_pos() == 0u64
+
+        let bad_res_flag: [u8; 48] = res_raw
+        bad_res_flag[22u64] = bad_res_flag[22u64] | (1u8 << bit)
+        let rbr: BitReader = BitReader.new(bad_res_flag)
+        assert try { decode_jei_transfer_result_s2c(mut rbr)? } is .Err(NetError.BadMagic)
+        assert rbr.bit_pos() == 0u64
+        bit += 1u8
+    }
+    let bad_status: [u8; 48] = res_raw
+    bad_status[21u64] = JEI_TRANSFER_STATUS_MAX + 1u8
+    let rbs: BitReader = BitReader.new(bad_status)
+    assert try { decode_jei_transfer_result_s2c(mut rbs)? } is .Err(NetError.BadMagic)
+    assert rbs.bit_pos() == 0u64
+    bad_status[21u64] = 255u8
+    let rbs2: BitReader = BitReader.new(bad_status)
+    assert try { decode_jei_transfer_result_s2c(mut rbs2)? } is .Err(NetError.BadMagic)
+    assert rbs2.bit_pos() == 0u64
+
+    let bad_op: [u8; 30] = v2_raw
+    bad_op[0u64] = PKT_SCREEN_CLOSE
+    let rbo: BitReader = BitReader.new(bad_op)
+    assert try { decode_jei_transfer_c2s_compat(mut rbo)? } is .Err(NetError.BadMagic)
+    assert rbo.bit_pos() == 0u64
+
+    // Negative GhostSetC2s count fails on encode (writer untouched) and decode (reader untouched).
+    let neg_ghost: GhostSetC2s = GhostSetC2s { count: -1i32, ..ghost_pkt }
+    w.clear()
+    assert try { encode_ghost_set_c2s(neg_ghost, mut w)?; true } is .Err(NetError.Overflow)
+    assert w.bit_len() == 0u64
+    let bad_ghost_raw: [u8; 35] = ghost_raw
+    wire.put_u32_le(mut bad_ghost_raw, 27u64, 0xFFFF_FFFFu32)
+
+    assert sst_budget_jei_v2_and_ghost(
+        mut w,
+        v2_pkt,
+        v1_pkt,
+        res_pkt,
+        ghost_pkt,
+        bad_op,
+        bad_status,
+        bad_ghost_raw,
+        v2_raw[0u64..29u64],
+    )
+}

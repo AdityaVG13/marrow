@@ -579,6 +579,50 @@ pub struct ArenaWritePlan {
     pub files: Vec<ArenaFile>,
 }
 
+priv fn fw_is_safe_rel_path(p: [u8]) -> bool {
+    let n: u64 = p.len()
+    if n == 0u64 || !std.bytes.is_valid_utf8(p) {
+        return false
+    }
+    let first: u8 = p[0u64]
+    let last: u8 = p[n - 1u64]
+    if first == '/' || first == '\\' || last == '/' || last == '\\' {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || p[i] == '/' || p[i] == '\\' {
+            if i == seg_start {
+                return false
+            }
+            if is_dot_or_dotdot(p[seg_start..i]) {
+                return false
+            }
+            seg_start = i + 1u64
+        } else {
+            let c: u8 = p[i]
+            if c < 0x20u8 || c == 0x7Fu8 || c == ':' {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fw_has_unsafe_rel_path(existing_rel_paths: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < existing_rel_paths.len() {
+        let p: [u8] = existing_rel_paths[i]
+        if !fw_is_safe_rel_path(p) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn fw_rel_path_eq(a: [u8], b: [u8]) -> bool {
     let n: u64 = a.len()
     if n != b.len() {
@@ -589,6 +633,31 @@ priv fn fw_rel_path_eq(a: [u8], b: [u8]) -> bool {
         let ca: u8 = if a[i] == '\\' { '/' } else { a[i] }
         let cb: u8 = if b[i] == '\\' { '/' } else { b[i] }
         if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fw_is_split_minecraft_dat(p: [u8]) -> bool {
+    let prefix: [u8] = "data/minecraft/"
+    let suffix: [u8] = ".dat"
+    let pn: u64 = prefix.len()
+    let sn: u64 = suffix.len()
+    if p.len() <= pn + sn {
+        return false
+    }
+    if !fw_rel_path_eq(p[0u64..pn], prefix) {
+        return false
+    }
+    let tail_start: u64 = p.len() - sn
+    if !bytes_eq(p[tail_start..p.len()], suffix) {
+        return false
+    }
+    let i: u64 = pn
+    while i < tail_start {
+        if p[i] == '/' || p[i] == '\\' {
             return false
         }
         i += 1u64
@@ -623,11 +692,7 @@ priv fn fw_world_has_conflict(cfg: ArenaConfig, existing_rel_paths: [str]) -> bo
         let i: u64 = 0u64
         while i < existing_rel_paths.len() {
             let p: [u8] = existing_rel_paths[i]
-            if fw_rel_path_eq(p, "data/minecraft/world_gen_settings.dat")
-                || fw_rel_path_eq(p, "data/minecraft/game_rules.dat")
-                || fw_rel_path_eq(p, "data/minecraft/weather.dat")
-                || fw_rel_path_eq(p, "data/minecraft/world_clocks.dat")
-            {
+            if fw_is_split_minecraft_dat(p) {
                 return true
             }
             i += 1u64
@@ -640,15 +705,18 @@ priv fn fw_world_has_conflict(cfg: ArenaConfig, existing_rel_paths: [str]) -> bo
 /// never overwriting an existing world unless `overwrite` is `true`.
 ///
 /// Returns `skipped = true` with an empty `files` vector (and zero NBT encoding)
-/// when `overwrite` is `false` and `existing_rel_paths` contains a world marker
-/// (`level.dat`, `level.dat_old`, `session.lock`) or any generated output path.
+/// when any entry in `existing_rel_paths` is empty, absolute, contains `:` or ASCII
+/// control bytes, or contains `.` / `..` / empty path segments (even when `overwrite`
+/// is `true`), or when `overwrite` is `false` and `existing_rel_paths` contains a world
+/// marker (`level.dat`, `level.dat_old`, `session.lock`) or a `26.1.x+` split
+/// `data/minecraft/*.dat` file.
 pub fn plan_arena_world_files_with_rules(
     cfg: ArenaConfig,
     extra: ArenaRuleOptions,
     existing_rel_paths: [str],
     overwrite: bool,
 ) -> ArenaWritePlan {
-    if !overwrite && fw_world_has_conflict(cfg, existing_rel_paths) {
+    if fw_has_unsafe_rel_path(existing_rel_paths) || (!overwrite && fw_world_has_conflict(cfg, existing_rel_paths)) {
         return ArenaWritePlan {
             skipped: true,
             files: Vec.new<ArenaFile>(),

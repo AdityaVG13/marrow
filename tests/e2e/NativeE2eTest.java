@@ -1088,18 +1088,18 @@ public final class NativeE2eTest {
 
     private static Check crossCheckHostAbi() {
         try {
-            Class<?> cls = Class.forName("com.marrow.host.HostAbi");
+            Class<?> cls = Class.forName("com.marrow.hostcore.HostAbi");
             req(cls.getField("MAGIC").getInt(null) == MAGIC, "MAGIC mismatch");
             req(cls.getField("ABI_VERSION").getInt(null) == ABI_VERSION, "ABI_VERSION mismatch");
             req(cls.getField("HOST_FRAME_BYTES").getLong(null) == HOST_FRAME_BYTES, "HOST_FRAME_BYTES mismatch");
-            req(cls.getField("OFF_ACTIVE_HOOKS_MASK").getLong(null) == OFF_ACTIVE_HOOKS_MASK,
-                "OFF_ACTIVE_HOOKS_MASK mismatch");
-            req(cls.getField("OFF_EVENT_RING_ADDR").getLong(null) == OFF_EVENT_RING_ADDR, "OFF_EVENT_RING_ADDR mismatch");
-            req(cls.getField("OFF_CMD_RING_ADDR").getLong(null) == OFF_CMD_RING_ADDR, "OFF_CMD_RING_ADDR mismatch");
-            req(cls.getField("OFF_PACKET_ARENA_ADDR").getLong(null) == OFF_PACKET_ARENA_ADDR, "OFF_PACKET_ARENA_ADDR mismatch");
+            req(cls.getField("HF_ACTIVE_HOOKS_MASK").getLong(null) == OFF_ACTIVE_HOOKS_MASK,
+                "HF_ACTIVE_HOOKS_MASK mismatch");
+            req(cls.getField("HF_EVENT_RING_ADDR").getLong(null) == OFF_EVENT_RING_ADDR, "HF_EVENT_RING_ADDR mismatch");
+            req(cls.getField("HF_CMD_RING_ADDR").getLong(null) == OFF_CMD_RING_ADDR, "HF_CMD_RING_ADDR mismatch");
+            req(cls.getField("HF_PACKET_ARENA_ADDR").getLong(null) == OFF_PACKET_ARENA_ADDR, "HF_PACKET_ARENA_ADDR mismatch");
             req(cls.getField("HF_OUT_FOG_RGBA").getLong(null) == HF_OUT_FOG_RGBA, "HF_OUT_FOG_RGBA mismatch");
-            req(cls.getField("OFF_STATUS_LEN").getLong(null) == OFF_STATUS_LEN, "OFF_STATUS_LEN mismatch");
-            req(cls.getField("OFF_QUARANTINED_COUNT").getLong(null) == OFF_QUARANTINED_COUNT, "OFF_QUARANTINED_COUNT mismatch");
+            req(cls.getField("HF_STATUS_LEN").getLong(null) == OFF_STATUS_LEN, "HF_STATUS_LEN mismatch");
+            req(cls.getField("HF_QUARANTINED_COUNT").getLong(null) == OFF_QUARANTINED_COUNT, "HF_QUARANTINED_COUNT mismatch");
             req(cls.getField("OUT_UNGRAB_CURSOR").getInt(null) == OUT_UNGRAB_CURSOR, "OUT_UNGRAB_CURSOR mismatch");
             req(cls.getField("OUT_QUIT").getInt(null) == OUT_QUIT, "OUT_QUIT mismatch");
             req(cls.getField("OUT_SET_ANGLES").getInt(null) == OUT_SET_ANGLES, "OUT_SET_ANGLES mismatch");
@@ -1110,9 +1110,9 @@ public final class NativeE2eTest {
             req(cls.getField("QUERY_MODEL_QUADS").getLong(null) == QUERY_MODEL_QUADS, "QUERY_MODEL_QUADS mismatch");
             req(cls.getField("HOOK_WORLD_RENDER_INSTANCED").getLong(null) == HOOK_WORLD_RENDER_INSTANCED,
                 "HOOK_WORLD_RENDER_INSTANCED mismatch");
-            return new Check("host_abi_parity", "pass", 0, "matched com.marrow.host.HostAbi constants");
+            return new Check("host_abi_parity", "pass", 0, "matched com.marrow.hostcore.HostAbi constants");
         } catch (ClassNotFoundException e) {
-            return new Check("host_abi_parity", "skipped", 0, "marrow-agent.jar not on classpath");
+            return new Check("host_abi_parity", "skipped", 0, "marrow-agent-core.jar not on classpath");
         } catch (Throwable t) {
             return new Check("host_abi_parity", "fail", 0, String.valueOf(t));
         }

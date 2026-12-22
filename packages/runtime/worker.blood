@@ -18,6 +18,9 @@ pub const MAX_WORKER_THREADS: u32 = 16u32
 /// Default bounded FIFO task-ring capacity for `RuntimeWorkerPool`.
 pub const DEFAULT_WORKER_QUEUE_CAP: u32 = 1024u32
 
+// Matches `MSYS_WP_MAX_QUEUE_CAP` in `packages/engine/sys/c/worker_pool.h`.
+priv const MAX_WORKER_QUEUE_CAP: u32 = 65536u32
+
 /// Config key controlling the `RuntimeWorkerPool` thread count (`1..=16`, default `4`).
 pub const CFG_VESSEL_WORKER_THREADS: str = "vessel.worker_threads"
 
@@ -77,7 +80,8 @@ pub fn RuntimeWorkerPool.empty() -> RuntimeWorkerPool {
 /// (`handle == 0`) if OS thread or queue creation fails.
 pub fn RuntimeWorkerPool.create(thread_count: u32, queue_cap: u32) -> RuntimeWorkerPool needs { sys.SysC } {
     let threads: u32 = worker_pool_clamp_threads(thread_count)
-    let cap: u32 = if queue_cap == 0u32 { DEFAULT_WORKER_QUEUE_CAP } else { queue_cap }
+    let raw_cap: u32 = if queue_cap == 0u32 { DEFAULT_WORKER_QUEUE_CAP } else { queue_cap }
+    let cap: u32 = if raw_cap > MAX_WORKER_QUEUE_CAP { MAX_WORKER_QUEUE_CAP } else { raw_cap }
     let h: u64 = sys.SysC.msys_wp_create(threads, cap)
     if h == 0u64 {
         return RuntimeWorkerPool.empty()
@@ -136,9 +140,8 @@ pub fn RuntimeWorkerPool.destroy(mut pool: RuntimeWorkerPool, drain_first: bool)
     pool.handle = 0u64
     pool.thread_count = 0u32
     pool.queue_cap = 0u32
-    if drain_first {
-        let _d: i32 = sys.SysC.msys_wp_drain(h)
-    }
+    // msys_wp_destroy marks stopping = 1 under lock before draining/joining so
+    // re-submitting tasks cannot livelock shutdown (unlike a separate drain first).
     sys.SysC.msys_wp_destroy(h, if drain_first { 1i32 } else { 0i32 })
 }
 
@@ -205,6 +208,6 @@ pub fn worker_pool_shutdown() needs { sys.SysC, RtC } {
         return
     }
     RtC.mrt_slot_set(SLOT_WORKER_POOL, 0u64)
-    let _d: i32 = sys.SysC.msys_wp_drain(h)
+    // msys_wp_destroy sets stopping = 1 under lock before draining already-queued tasks and joining.
     sys.SysC.msys_wp_destroy(h, 1i32)
 }
