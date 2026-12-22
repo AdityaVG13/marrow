@@ -936,8 +936,8 @@ marrow drive logs --since 0`,
   {
     slug: "first-worldgen",
     group: "Build one thing",
-    title: "Your first biome & ore",
-    short: "Your first biome & ore",
+    title: "Biomes & ores",
+    short: "Biomes & ores",
     readTime: "4 min",
     summary: "Generate an Emberite ore vein and biome height curve using Xoroshiro128pp, PerlinNoise, and DensityGraph, verify BLAKE3 determinism, and snapshot a cross-section.",
     blocks: [

@@ -15,8 +15,8 @@ export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
   {
     slug: "first-multiblock",
     group: "Systems" as DocPage["group"],
-    title: "Your first multiblock",
-    short: "Your first multiblock",
+    title: "Multiblocks",
+    short: "Multiblocks",
     readTime: "5 min",
     summary:
       "Turn hollow framed Ember Bricks into a 3x3x3 to 18x18x18 Ember Kiln with MultiblockSolver, report exact (x, y, z) errors, and compare broken vs. formed frames headlessly.",
@@ -310,8 +310,8 @@ marrow drive shot --stage final -o kiln-formed.png`,
   {
     slug: "first-redstone",
     group: "Systems" as DocPage["group"],
-    title: "Your first redstone block",
-    short: "Your first redstone block",
+    title: "Redstone",
+    short: "Redstone",
     readTime: "4 min",
     summary:
       "Emit and read cycle-safe 16-channel signals with graph.RedstoneNet, prove a closed loop terminates with zero allocations, toggle a lever headlessly, and compare frames.",
@@ -513,7 +513,7 @@ marrow drive shot --stage final -o redstone-on.png`,
   {
     slug: "first-keybind-config",
     group: "Systems" as DocPage["group"],
-    title: "Your first keybind and config",
+    title: "Keybinds & config",
     short: "Keybinds & config",
     readTime: "5 min",
     summary:
@@ -783,7 +783,7 @@ marrow drive shot --stage ui -o config-after.png`,
   {
     slug: "first-advancement",
     group: "Systems" as DocPage["group"],
-    title: "Your first advancement and quest",
+    title: "Advancements & quests",
     short: "Advancements & quests",
     readTime: "4 min",
     summary:
@@ -999,7 +999,7 @@ marrow drive shot --stage ui -o first-spark-toast.png`,
   {
     slug: "first-save-data",
     group: "Systems" as DocPage["group"],
-    title: "Your first saved world data",
+    title: "Saved world data",
     short: "Saved world data",
     readTime: "5 min",
     summary:
@@ -1280,7 +1280,7 @@ marrow drive shot --stage final -o save-after.png`,
   {
     slug: "first-multiplayer-sync",
     group: "Systems" as DocPage["group"],
-    title: "Your first multiplayer sync",
+    title: "Multiplayer sync",
     short: "Multiplayer sync",
     readTime: "5 min",
     summary:

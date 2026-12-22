@@ -17,8 +17,8 @@ export const WORLD_EXTRA_GUIDES: DocPage[] = [
   {
     slug: "first-structure",
     group: WORLD_GROUP,
-    title: "Your first structure",
-    short: "Your first structure",
+    title: "Structures",
+    short: "Structures",
     readTime: "6 min",
     summary: "Load a ruined Ember Shrine from .schem or .nbt with marrow/schematic and marrow/worldgen, fit terrain, add a loot chest, rotate 90 degrees, and compare aerial shots at seed 0x6D6172726F77.",
     blocks: [
@@ -360,8 +360,8 @@ marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png`,
   {
     slug: "first-dimension",
     group: WORLD_GROUP,
-    title: "Your first dimension and portal",
-    short: "Dimension & portal",
+    title: "Dimensions & portals",
+    short: "Dimensions & portals",
     readTime: "6 min",
     summary: "Define the Cinder Wastes floating-isles dimension with custom sky and fog colors, match and link a portal with marrow/portal, record the transition, and compare fog tints.",
     blocks: [
@@ -678,8 +678,8 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
   {
     slug: "first-animation",
     group: WORLD_GROUP,
-    title: "Your first animation",
-    short: "Your first animation",
+    title: "Animations",
+    short: "Animations",
     readTime: "5 min",
     summary: "Build a spinning rune ring and bobbing wing rig with marrow/anim Bedrock JSON and a marrow/expr Molang expression, record a fixed-step loop, double the speed, and compare.",
     blocks: [
@@ -995,8 +995,8 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
   {
     slug: "first-effects",
     group: WORLD_GROUP,
-    title: "Your first particle and sound",
-    short: "Particle & sound",
+    title: "Particles & sound",
+    short: "Particles & sound",
     readTime: "6 min",
     summary: "Emit a glowing marrow/particle burst and synthesize a metallic clang and seamless looping ambient hum with marrow/audio using zero external audio files, then tweak color and pitch.",
     blocks: [

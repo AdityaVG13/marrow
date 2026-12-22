@@ -39,10 +39,17 @@ function pick(group: DocGroup, slugs: string[]): DocPage[] {
 }
 
 export const DOC_PAGES: DocPage[] = [
-  ...pick("Start", ["quickstart", "first-mod", "hot-reload"]),
-  ...pick("Content", [
+  ...pick("Start", ["quickstart", "hot-reload"]),
+  ...pick("Tutorials", [
+    "first-mod",
     "first-block",
     "first-weapon",
+    "first-entity",
+    "first-machine",
+    "first-ui",
+    "first-command",
+  ]),
+  ...pick("Content", [
     "first-tool-armor",
     "first-fluid-gas",
     "first-enchant-effect",
@@ -52,17 +59,13 @@ export const DOC_PAGES: DocPage[] = [
     "first-worldgen",
     "first-structure",
     "first-dimension",
-    "first-entity",
     "first-animation",
     "first-effects",
   ]),
   ...pick("Systems", [
-    "first-machine",
     "first-multiblock",
     "first-redstone",
-    "first-ui",
     "first-keybind-config",
-    "first-command",
     "first-advancement",
     "first-save-data",
     "first-multiplayer-sync",

@@ -17,7 +17,7 @@ export const CONTENT_EXTRA_GUIDES: DocPage[] = [
   {
     slug: "first-tool-armor",
     group: CONTENT_GROUP,
-    title: "Your first tool and armor",
+    title: "Tools & armor",
     short: "Tools & armor",
     readTime: "6 min",
     summary:
@@ -408,7 +408,7 @@ marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-dif
   {
     slug: "first-fluid-gas",
     group: CONTENT_GROUP,
-    title: "Your first fluid and gas",
+    title: "Fluids & gas",
     short: "Fluids & gas",
     readTime: "5 min",
     summary:
@@ -729,7 +729,7 @@ marrow diff-png tank-orange.png tank-cyan.png --out-diff tank-diff.png`,
   {
     slug: "first-enchant-effect",
     group: CONTENT_GROUP,
-    title: "Your first enchantment and status effect",
+    title: "Enchants & effects",
     short: "Enchants & effects",
     readTime: "6 min",
     summary:
@@ -1021,7 +1021,7 @@ marrow diff-png scorch-amp0.png scorch-amp2.png --out-diff scorch-diff.png`,
   {
     slug: "first-recipe-loot",
     group: CONTENT_GROUP,
-    title: "Your first recipe and loot table",
+    title: "Recipes & loot",
     short: "Recipes & loot",
     readTime: "6 min",
     summary:
