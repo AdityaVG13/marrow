@@ -47,6 +47,7 @@ public final class HostSelfTest {
             testGeneratedProxiesAndNewHooks();
             testRealDllFfmCriticalFalse();
             testHostBlockAudit(tmp);
+            testMcAssetStreaming(tmp);
             System.out.println("[HostSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
             try (var s = Files.walk(tmp)) {
@@ -2569,6 +2570,168 @@ public final class HostSelfTest {
         });
         check(badTr.transform(null, null, "net/minecraft/client/renderer/chunk/SectionCompiler", null, null, badSc) == null, "ClassFile.verify rejects invalid transform");
         check(!Files.exists(badCache), "rejected transform not written to class-cache");
+    }
+
+    private static int mockCaptureCfg(List<String[]> out, int ret, long flags, MemorySegment k, long kl, MemorySegment v, long vl) {
+        String ks = kl == 0L ? "" : new String(k.asSlice(0, kl).toArray(JAVA_BYTE), java.nio.charset.StandardCharsets.UTF_8);
+        String vs = vl == 0L ? "" : new String(v.asSlice(0, vl).toArray(JAVA_BYTE), java.nio.charset.StandardCharsets.UTF_8);
+        out.add(new String[] { Long.toString(flags), ks, vs });
+        return ret;
+    }
+
+    private static NativeRuntime mockCfgRuntime(Path tmp, List<String[]> out, int ret) throws Throwable {
+        NativeRuntime rt = mockClotRuntime(tmp, new byte[0]);
+        var mh = java.lang.invoke.MethodHandles.insertArguments(
+            java.lang.invoke.MethodHandles.lookup().findStatic(HostSelfTest.class, "mockCaptureCfg",
+                java.lang.invoke.MethodType.methodType(int.class, List.class, int.class, long.class, MemorySegment.class, long.class, MemorySegment.class, long.class)),
+            0, out, ret);
+        var f = NativeRuntime.class.getDeclaredField("fnSetCfg"); f.setAccessible(true); f.set(rt, mh);
+        return rt;
+    }
+
+    private static void checkJarMethod(JarFile jf, String label, String cls, String name, String desc) throws IOException {
+        JarEntry je = jf.getJarEntry(cls + ".class");
+        check(je != null, label + " contains " + cls);
+        if (je == null) return;
+        var cm = ClassFile.of().parse(jf.getInputStream(je).readAllBytes());
+        boolean found = cm.methods().stream().anyMatch(m -> m.methodName().stringValue().equals(name) && m.methodType().stringValue().equals(desc));
+        check(found, label + " " + cls + "." + name + desc);
+    }
+
+    private static void checkJarFont(JarFile jf, String label, String file) throws IOException {
+        JarEntry je = jf.getJarEntry("assets/minecraft/textures/font/" + file);
+        check(je != null, label + " contains font " + file);
+        if (je == null) return;
+        byte[] b = jf.getInputStream(je).readAllBytes();
+        check(b.length >= 8 && b.length <= 262144, label + " font " + file + " size=" + b.length);
+        check("89504e470d0a1a0a".equals(HexFormat.of().formatHex(b, 0, 8)), label + " font " + file + " PNG signature");
+    }
+
+    private static void testMcAssetStreaming(Path tmp) throws Throwable {
+        // 1. Real PrismLauncher 26.1.2 and 1.21.1 JAR descriptors (read-only if installed)
+        Path j26 = Path.of("C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\libraries\\com\\mojang\\minecraft\\26.1.2\\minecraft-26.1.2-client.jar");
+        if (Files.isRegularFile(j26)) try (JarFile jf = new JarFile(j26.toFile())) {
+            checkJarMethod(jf, "26.1.2", "net/minecraft/client/Minecraft", "getResourceManager", "()Lnet/minecraft/server/packs/resources/ResourceManager;");
+            checkJarMethod(jf, "26.1.2", "net/minecraft/resources/Identifier", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;");
+            checkJarMethod(jf, "26.1.2", "net/minecraft/server/packs/resources/ResourceProvider", "getResource", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;");
+            checkJarMethod(jf, "26.1.2", "net/minecraft/server/packs/resources/ReloadableResourceManager", "getResource", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;");
+            checkJarMethod(jf, "26.1.2", "net/minecraft/server/packs/resources/Resource", "open", "()Ljava/io/InputStream;");
+            checkJarFont(jf, "26.1.2", "ascii.png");
+            checkJarFont(jf, "26.1.2", "nonlatin_european.png");
+        }
+        Path j121 = Path.of("C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\libraries\\com\\mojang\\minecraft\\1.21.1\\minecraft-1.21.1-client.jar");
+        if (Files.isRegularFile(j121)) try (JarFile jf = new JarFile(j121.toFile())) {
+            checkJarMethod(jf, "1.21.1", "fgo", "ab", "()Laue;");
+            checkJarMethod(jf, "1.21.1", "akr", "a", "(Ljava/lang/String;Ljava/lang/String;)Lakr;");
+            checkJarMethod(jf, "1.21.1", "auh", "getResource", "(Lakr;)Ljava/util/Optional;");
+            checkJarMethod(jf, "1.21.1", "aub", "getResource", "(Lakr;)Ljava/util/Optional;");
+            checkJarMethod(jf, "1.21.1", "auc", "d", "()Ljava/io/InputStream;");
+            checkJarMethod(jf, "1.21.1", "atr", "loadPacks", "(Ljava/util/function/Consumer;)V");
+            checkJarFont(jf, "1.21.1", "ascii.png");
+            checkJarFont(jf, "1.21.1", "nonlatin_european.png");
+        }
+
+        // 2. Classloader fallback + real .jar path + HexFormat + missing file + -2 tolerance + mcAssetsSent guard
+        byte[] fakeAscii = { (byte) 0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x7F, (byte) 0xFF };
+        Path jarDir = tmp.resolve("mc-asset-jar-src"), fakeJar = tmp.resolve("fake-client.jar");
+        try (var ignored = compileStubs(jarDir, Map.of("net/minecraft/client/Minecraft.java",
+            "package net.minecraft.client; public class Minecraft { public Object getResourceManager() { throw new RuntimeException(\"boom\"); } }"))) {}
+        try (var jos = new JarOutputStream(Files.newOutputStream(fakeJar))) {
+            jos.putNextEntry(new JarEntry("net/minecraft/client/Minecraft.class"));
+            jos.write(Files.readAllBytes(jarDir.resolve("net/minecraft/client/Minecraft.class")));
+            jos.putNextEntry(new JarEntry("assets/minecraft/textures/font/ascii.png"));
+            jos.write(fakeAscii);
+        }
+        List<String[]> seen = new ArrayList<>();
+        NativeRuntime rtJar = mockCfgRuntime(tmp, seen, -2);
+        try (var ucl = new java.net.URLClassLoader(new java.net.URL[] { fakeJar.toUri().toURL() }, HostSelfTest.class.getClassLoader())) {
+            Object mc = ucl.loadClass("net.minecraft.client.Minecraft").getConstructor().newInstance();
+            AdapterRegistry ar = new AdapterRegistry(rtJar);
+            ar.onInit(mc, MC_26_1_2);
+            eq(seen.size(), 2, "jar fallback sends ascii + jar path, skips missing nonlatin");
+            check("0".equals(seen.get(0)[0]) && "ui.mc_font_ascii_hex".equals(seen.get(0)[1]), "ascii config key");
+            check(HexFormat.of().formatHex(fakeAscii).equals(seen.get(0)[2]), "ascii hex exact match");
+            check("0".equals(seen.get(1)[0]) && "ui.mc_jar_path".equals(seen.get(1)[1]), "jar path config key");
+            check(fakeJar.toAbsolutePath().toString().equals(seen.get(1)[2]), "jar path exact match");
+            ar.onInit(mc, MC_26_1_2);
+            ar.onTick(mc, MC_26_1_2);
+            eq(seen.size(), 2, "mcAssetsSent prevents duplicate sends on repeat init/tick");
+            check(ar.readMcFont("does_not_exist.png") == null, "missing font returns null cleanly");
+            // Unbound runtime skips cleanly
+            NativeRuntime unbound = new NativeRuntime(tmp, tmp, null, null, false, true);
+            AdapterRegistry arUn = new AdapterRegistry(unbound);
+            arUn.onInit(mc, MC_26_1_2);
+            check(true, "unbound runtime onInit skips asset send cleanly");
+        }
+
+        // 3. 26.1.2 ResourceManager + size cap (262144 ok, 262145 & 0 rejected) + VirtualPack.loadPacks hot reload
+        Map<String, String> s26 = new LinkedHashMap<>();
+        s26.put("net/minecraft/resources/Identifier.java", "package net.minecraft.resources; public record Identifier(String ns, String p) { public static Identifier fromNamespaceAndPath(String n, String p) { return new Identifier(n, p); } }");
+        s26.put("net/minecraft/server/packs/resources/Resource.java", "package net.minecraft.server.packs.resources; import java.io.*; public class Resource { private final byte[] b; public Resource(byte[] b) { this.b = b; } public InputStream open() { return new ByteArrayInputStream(b); } }");
+        s26.put("net/minecraft/server/packs/resources/ResourceManager.java", "package net.minecraft.server.packs.resources; import java.util.*; import net.minecraft.resources.Identifier; public class ResourceManager { public final Map<String, byte[]> m = new HashMap<>(); public Optional<Resource> getResource(Identifier id) { byte[] b = m.get(id.ns() + \":\" + id.p()); return b == null ? Optional.empty() : Optional.of(new Resource(b)); } }");
+        s26.put("net/minecraft/client/Minecraft.java", "package net.minecraft.client; import net.minecraft.server.packs.resources.ResourceManager; public class Minecraft { public final ResourceManager rm = new ResourceManager(); public ResourceManager getResourceManager() { return rm; } }");
+        s26.put("net/minecraft/server/packs/PackType.java", "package net.minecraft.server.packs; public enum PackType { CLIENT_RESOURCES, SERVER_DATA }");
+        s26.put("net/minecraft/server/packs/repository/RepositorySource.java", "package net.minecraft.server.packs.repository; import java.util.function.Consumer; public interface RepositorySource { void loadPacks(Consumer<Object> c); }");
+        s26.put("net/minecraft/server/packs/repository/TypedSrc.java", "package net.minecraft.server.packs.repository; import java.util.function.Consumer; import net.minecraft.server.packs.PackType; public class TypedSrc implements RepositorySource { final PackType t; public TypedSrc(PackType t) { this.t = t; } public void loadPacks(Consumer<Object> c) {} }");
+        try (var cl = compileStubs(tmp.resolve("mc-asset-26"), s26)) {
+            Object mc = cl.loadClass("net.minecraft.client.Minecraft").getConstructor().newInstance();
+            Object rm = mc.getClass().getField("rm").get(mc);
+            @SuppressWarnings("unchecked") Map<String, byte[]> map = (Map<String, byte[]>) rm.getClass().getField("m").get(rm);
+            byte[] a1 = { 1, 2, 3 }, nl1 = { 4, 5 }, a2 = { 0x0A, 0x0B, 0x0C, 0x0D };
+            byte[] exact = new byte[262144]; exact[0] = 0x11; exact[262143] = 0x22;
+            map.put("minecraft:textures/font/ascii.png", a1);
+            map.put("minecraft:textures/font/nonlatin_european.png", nl1);
+            map.put("minecraft:textures/font/exact.png", exact);
+            map.put("minecraft:textures/font/huge.png", new byte[262145]);
+            map.put("minecraft:textures/font/empty.png", new byte[0]);
+            List<String[]> c26 = new ArrayList<>();
+            AdapterRegistry ar = new AdapterRegistry(mockCfgRuntime(tmp, c26, 0));
+            ar.onInit(mc, MC_26_1_2);
+            eq(c26.size(), 2, "26.1.2 dir code source skips ui.mc_jar_path");
+            check("010203".equals(c26.get(0)[2]), "26.1.2 RM ascii hex");
+            check("0405".equals(c26.get(1)[2]), "26.1.2 RM nonlatin hex");
+            check(Arrays.equals(ar.readMcFont("exact.png"), exact), "262144 byte cap accepted");
+            check(ar.readMcFont("huge.png") == null, "262145 byte font rejected");
+            check(ar.readMcFont("empty.png") == null, "0 byte font rejected");
+            // Swap font, ensure SERVER_DATA loadPacks does not re-send, CLIENT_RESOURCES loadPacks does on next tick
+            map.put("minecraft:textures/font/ascii.png", a2);
+            ar.onTick(mc, MC_26_1_2);
+            eq(c26.size(), 2, "no resend before loadPacks");
+            Class<?> cPt = cl.loadClass("net.minecraft.server.packs.PackType"), cSrc = cl.loadClass("net.minecraft.server.packs.repository.RepositorySource"), cTs = cl.loadClass("net.minecraft.server.packs.repository.TypedSrc");
+            Object[] srvArr = (Object[]) java.lang.reflect.Array.newInstance(cSrc, 1);
+            srvArr[0] = cTs.getConstructor(cPt).newInstance(cPt.getField("SERVER_DATA").get(null));
+            cSrc.getMethod("loadPacks", java.util.function.Consumer.class).invoke(ar.vpack.wrapSources(srvArr, false)[1], (java.util.function.Consumer<Object>) o -> {});
+            ar.onTick(mc, MC_26_1_2);
+            eq(c26.size(), 2, "SERVER_DATA loadPacks does not trigger font resend");
+            Object[] cliArr = (Object[]) java.lang.reflect.Array.newInstance(cSrc, 1);
+            cliArr[0] = cTs.getConstructor(cPt).newInstance(cPt.getField("CLIENT_RESOURCES").get(null));
+            cSrc.getMethod("loadPacks", java.util.function.Consumer.class).invoke(ar.vpack.wrapSources(cliArr, false)[1], (java.util.function.Consumer<Object>) o -> {});
+            ar.onTick(mc, MC_26_1_2);
+            eq(c26.size(), 4, "CLIENT_RESOURCES loadPacks re-sends fonts on next tick");
+            check("0a0b0c0d".equals(c26.get(2)[2]), "hot-reloaded ascii hex matches new pack");
+        }
+
+        // 4. 1.21.1 obfuscated ResourceManager (fgo.ab -> getResource(akr.a) -> auc.d) + classloader fallback
+        Map<String, String> s121 = new LinkedHashMap<>();
+        s121.put("akr.java", "public record akr(String ns, String p) { public static akr a(String n, String p) { return new akr(n, p); } }");
+        s121.put("auc.java", "import java.io.*; public class auc { final byte[] b; public auc(byte[] b) { this.b = b; } public InputStream d() { return new ByteArrayInputStream(b); } }");
+        s121.put("aue.java", "import java.util.*; public class aue { public byte[] ascii; public Optional<auc> getResource(akr id) { return (ascii != null && \"minecraft\".equals(id.ns()) && \"textures/font/ascii.png\".equals(id.p())) ? Optional.of(new auc(ascii)) : Optional.empty(); } }");
+        s121.put("fgo.java", "public class fgo { public final aue rm = new aue(); public aue ab() { return rm; } }");
+        Path d121 = tmp.resolve("mc-asset-121");
+        try (var cl = compileStubs(d121, s121)) {
+            byte[] b121 = { (byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE }, fbNl = { 0x33, 0x44 };
+            Files.createDirectories(d121.resolve("assets/minecraft/textures/font"));
+            Files.write(d121.resolve("assets/minecraft/textures/font/nonlatin_european.png"), fbNl);
+            Object fgo = cl.loadClass("fgo").getConstructor().newInstance();
+            Object rm = fgo.getClass().getField("rm").get(fgo);
+            rm.getClass().getField("ascii").set(rm, b121);
+            List<String[]> c121 = new ArrayList<>();
+            AdapterRegistry ar = new AdapterRegistry(mockCfgRuntime(tmp, c121, 0));
+            ar.onInit(fgo, MC_1_21_1);
+            eq(c121.size(), 2, "1.21.1 sends RM ascii + classloader fallback nonlatin");
+            check("cafebabe".equals(c121.get(0)[2]), "1.21.1 fgo.ab/akr.a/getResource/auc.d ascii hex");
+            check("3344".equals(c121.get(1)[2]), "1.21.1 fallback nonlatin hex");
+        }
     }
 
     private static boolean keyDown(Object opt, String field) throws Throwable {

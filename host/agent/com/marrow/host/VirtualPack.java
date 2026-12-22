@@ -13,7 +13,7 @@ public final class VirtualPack {
     private static final byte[] DEFAULT_META = "{\"pack\":{\"description\":\"Marrow\",\"pack_format\":34}}".getBytes(StandardCharsets.UTF_8);
     private record Index(String[] keys, Set<String> clientNs, Set<String> serverNs) {}
     private final LongFunction<byte[]> assetLookup; private final Supplier<byte[]> listLookup; private final Supplier<Set<String>> extraNs;
-    private volatile Index index;
+    private volatile Index index; public volatile Runnable onReload;
 
     public VirtualPack(NativeRuntime rt, Supplier<Set<String>> extraNs) {
         this(h -> rt.queryBytes(QUERY_ASSET_BYTES, h), () -> rt.queryBytes(QUERY_ASSET_LIST, 0L), extraNs);
@@ -86,10 +86,10 @@ public final class VirtualPack {
         try {
             Class<?> srcIf = sources.getClass().getComponentType(); ClassLoader cl = srcIf.getClassLoader();
             Class<?> ptCls = Class.forName(is121 ? "ass" : "net.minecraft.server.packs.PackType", false, cl);
-            Object det = detectPackType(sources, ptCls), pt = det != null ? det : ptCls.getField(is121 ? "a" : "CLIENT_RESOURCES").get(null);
+            Object cli = ptCls.getField(is121 ? "a" : "CLIENT_RESOURCES").get(null), det = detectPackType(sources, ptCls), pt = det != null ? det : cli;
             Object proxy = Proxy.newProxyInstance(cl, new Class<?>[] { srcIf }, (p, m, a) -> {
                 if ("loadPacks".equals(m.getName()) && a != null && a.length == 1 && a[0] instanceof Consumer<?> c) {
-                    synchronized (this) { index = null; } Object pk = buildPack(cl, is121, pt); if (pk != null) accept(c, pk); return null;
+                    synchronized (this) { index = null; } if (pt == cli && onReload != null) onReload.run(); Object pk = buildPack(cl, is121, pt); if (pk != null) accept(c, pk); return null;
                 }
                 return objMethod(p, m, a);
             });

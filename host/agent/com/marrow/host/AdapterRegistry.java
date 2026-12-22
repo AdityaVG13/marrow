@@ -6,6 +6,7 @@ import java.lang.constant.*;
 import java.lang.foreign.*;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
+import java.util.*;
 import static com.marrow.host.HostAbi.*;
 import static java.lang.constant.ConstantDescs.*;
 
@@ -23,6 +24,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private Object mc, cursorScreen, resConsume, resFail, invMat;
     private ClassLoader loader;
     private boolean is121, handlesReady, glfwReady, splashDone, fboGlChecked, virtualInputActive, prevBotAtk, prevBotUse;
+    private volatile boolean mcAssetsSent;
     private long winHandle, frameIdx, lastFrameNs, lastWorldFrame;
 
     private Method mGetRt, mGetWin, mWinHandle, mWinW, mWinH, mWinSW, mWinSH, mWinScale;
@@ -37,7 +39,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     public AdapterRegistry(NativeRuntime rt) {
         this.rt = rt; this.server = new HostServer(rt);
         this.content = new ContentBridge(rt);
-        this.vpack = new VirtualPack(rt, () -> content.pack().namespaces());
+        this.vpack = new VirtualPack(rt, () -> content.pack().namespaces()); this.vpack.onReload = () -> mcAssetsSent = false;
     }
 
     @Override public int onHook(long hookBit) { return applyOut(rt.dispatch(hookBit)); }
@@ -70,13 +72,13 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         rt.frame.set(INT_LE, OFF_DEPTH_IS_RBO, 0);
         if (rt.agent) disablePauseOnLostFocus();
         extractTarget();
-        rt.init(lookupGlfwProcLoader());
+        if (!mcAssetsSent) sendMcAssets(); rt.init(lookupGlfwProcLoader());
         lastFrameNs = System.nanoTime();
     }
 
     @Override
     public void onTick(Object mcInst, int tag) {
-        if (mc == null) onInit(mcInst, tag);
+        if (mc == null) onInit(mcInst, tag); else if (!mcAssetsSent) sendMcAssets();
         if (rt.agent) disablePauseOnLostFocus();
         if (!rt.isInitialized()) return;
         rt.frame.set(LONG_LE, OFF_WALL_TIME_NS, System.nanoTime() - rt.startNs);
@@ -194,6 +196,26 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
             return code == 0 ? resConsume : resFail;
         } catch (Throwable ignored) { return null; }
     }
+    void sendMcAssets() {
+        if (mc == null || !rt.isBound()) return; mcAssetsSent = true;
+        try { byte[] a = readMcFont("ascii.png"); if (a != null) rt.setConfig(0L, "ui.mc_font_ascii_hex", HexFormat.of().formatHex(a)); } catch (Throwable ignored) {}
+        try { byte[] n = readMcFont("nonlatin_european.png"); if (n != null) rt.setConfig(0L, "ui.mc_font_nonlatin_hex", HexFormat.of().formatHex(n)); } catch (Throwable ignored) {}
+        try {
+            var cs = mc.getClass().getProtectionDomain().getCodeSource(); var u = cs != null ? cs.getLocation() : null;
+            if (u != null) { var p = java.nio.file.Path.of(u.toURI()).toAbsolutePath(); if (p.toString().endsWith(".jar") && java.nio.file.Files.isRegularFile(p)) rt.setConfig(0L, "ui.mc_jar_path", p.toString()); }
+        } catch (Throwable ignored) {}
+    }
+    byte[] readMcFont(String name) {
+        try {
+            Object rm = call0(mc, is121 ? "ab" : "getResourceManager");
+            Class<?> idC = rm == null ? null : Class.forName(is121 ? "akr" : "net.minecraft.resources.Identifier", false, loader != null ? loader : ClassLoader.getSystemClassLoader());
+            Method gr = idC == null ? null : rm.getClass().getMethod("getResource", idC);
+            Object id = gr == null ? null : idC.getMethod(is121 ? "a" : "fromNamespaceAndPath", String.class, String.class).invoke(null, "minecraft", "textures/font/" + name);
+            if (id != null) { gr.setAccessible(true); if (gr.invoke(rm, id) instanceof Optional<?> o && o.isPresent()) { byte[] b = readCapped(call0(o.get(), is121 ? "d" : "open")); if (b != null) return b; } }
+        } catch (Throwable ignored) {}
+        try { return readCapped(mc.getClass().getResourceAsStream("/assets/minecraft/textures/font/" + name)); } catch (Throwable ignored) { return null; }
+    }
+    private static byte[] readCapped(Object o) throws Exception { if (!(o instanceof java.io.InputStream in)) return null; try (in) { byte[] b = in.readNBytes(262145); return b.length > 0 && b.length <= 262144 ? b : null; } }
     private static Object call0(Object o, String n) throws Throwable { Method m = o != null ? findMethod(o.getClass(), n) : null; return m != null ? m.invoke(o) : null; }
     private static int dimId(Object lvl, boolean v121) { if (lvl == null) return 0; try { Object rk = call0(lvl, v121 ? "af" : "dimension"); Object id = rk != null ? call0(rk, v121 ? "a" : "identifier") : null; return encodeDimId(id != null ? id.toString() : null); } catch (Throwable ignored) { return 0; } }
 
