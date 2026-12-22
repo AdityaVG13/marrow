@@ -522,15 +522,34 @@ test "eiat_gui_ghost_slot_guards_and_jei_eof_and_hud_hidden_and_gpu_release" {
         _ => { assert false; return },
     }
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| -> () {
-        let _ = s.config.insert("hud.hidden", "1")
         s.viewport_w = 800i32
         s.viewport_h = 600i32
     })
     assert hv2_place(sim2, 22i32, 64i32, 0i32, "enderio:alloy_smelter")
     assert hv2_interact(sim2, 22i32, 64i32, 0i32, "", FACE_UP, 0u32)
+    let truthy_vals: [str; 5] = ["1", "true", "TRUE", "  On  ", "YeS"]
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        let tv: str = truthy_vals[ti]
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| -> () {
+            let _ = s.config.insert("hud.hidden", tv.clone())
+        })
+        let (_, _): (f32, f32) = provide { marrow.SimHostV2(sim2) } { on_hud_2d() }
+        let hidden_nodes: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim2, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
+        assert hidden_nodes == 0u64
+        ti += 1u64
+    }
+    assert !ehk_cfg_is_truthy("")
+    assert !ehk_cfg_is_truthy("0")
+    assert !ehk_cfg_is_truthy("false")
+    assert !ehk_cfg_is_truthy("off")
+    assert !ehk_cfg_is_truthy("maybe")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| -> () {
+        let _ = s.config.insert("hud.hidden", "false")
+    })
     let (_, _): (f32, f32) = provide { marrow.SimHostV2(sim2) } { on_hud_2d() }
-    let hidden_nodes: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim2, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
-    assert hidden_nodes == 0u64
+    let shown_nodes: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim2, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
+    assert shown_nodes > 0u64
     provide { marrow.SimHostV2(sim2) } { on_shutdown() }
 
     // 8. apply_eio_c2s SubAll near I64_MAX conserves XP; Staff blink rejects huge range; HAS LOS returns false on NaN.
@@ -542,4 +561,187 @@ test "eiat_gui_ghost_slot_guards_and_jei_eof_and_hud_hidden_and_gpu_release" {
     let rev: u32 = 1u32
     let .Ok(out_xp) = try apply_eio_c2s(mut st_xp, .XpObeliskTransfer { screen_rev: 1u32, dim: 0i32, pos: graph.pack_pos(0i32, 64i32, 0i32), op: .SubAll }, snd, mut rev) else { assert false; return }
     assert out_xp.xp_moved == 10i64 && st_xp.world.machines.xp_points[ob_i] == 90i64 && st_xp.player_xp_points == resource.I64_MAX
+}
+
+test "eiat_missing_world_load_drains_gpu_handles_and_fe_survives_break_place" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { marrow.SimHostV2(sim) } { on_init() }
+    assert hv2_place(sim, 10i32, 64i32, 0i32, "enderio:alloy_smelter")
+
+    // 1. Active and pending GPU mesh handles survive missing-blob on_world_load and drain on next render.
+    let v32: [u8; 32] = [0u8; 32]
+    let idx3: [u32; 3] = [0u32, 1u32, 2u32]
+    let m_pending: u32 = provide { marrow.SimHostV2(sim) } {
+        marrow.GpuV2.mesh_upload_v32(0xAAA1u64, v32, idx3, 0u32)
+    }
+    let m_active: u32 = provide { marrow.SimHostV2(sim) } {
+        marrow.GpuV2.mesh_upload_v32(0xAAA2u64, v32, idx3, 0u32)
+    }
+    assert m_pending != 0u32 && m_active != 0u32
+    let h_box: u64 = hv2_read_box_handle(sim)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            erw_push_pending_unregister(mut bv.render_cache.pending_unregister, m_pending)
+            let _ = bv.render_cache.mesh_handles.insert(0xAAA2u64, m_active)
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.clear()
+    })
+    assert provide { marrow.SimHostV2(sim) } { !on_world_load() }
+    let snap1: EioLiveSnapshot = provide { marrow.SimHostV2(sim) } { eio_live_state_snapshot() }
+    assert snap1.present && !snap1.has_world
+    assert provide { marrow.SimHostV2(sim) } { !on_world_load() }
+    let up_before: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.mesh_uploads.len() })
+    assert up_before == 2u64
+    let drawn: u32 = provide { marrow.SimHostV2(sim) } { on_world_render_instanced() }
+    assert drawn == 0u32
+    let up_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.mesh_uploads.len() })
+    assert up_after == 0u64
+    assert provide { marrow.SimHostV2(sim) } { !on_world_load() }
+    let snap2: EioLiveSnapshot = provide { marrow.SimHostV2(sim) } { eio_live_state_snapshot() }
+    assert !snap2.present
+
+    // 2. Capacitor bank FE share survives on_block_break -> on_block_place and clamps over-cap metadata.
+    assert hv2_place(sim, 30i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    let h_cb: u64 = hv2_read_box_handle(sim)
+    let over_meta: u32 = 0u32
+    match std.hot.try_box_claim<EhkLiveBox>(h_cb) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 30i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+                assert false
+                return
+            }
+            bv.live.state.world.banks.clusters[cidx].energy = 1_000i64
+            over_meta = ehk_intern_energy_meta(mut bv.live.host.components, bank_tier_cap(.Basic) + 9_999i64) ?? 0u32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+        },
+        _ => { assert false; return },
+    }
+    assert over_meta != 0u32
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+    })
+    assert hv2_break(sim, 30i32, 64i32, 0i32)
+    let (cb_drop_n, cb_meta): (u64, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32)>(sim, |mut s: marrow.SimState| -> (u64, u32) {
+        if s.dropped_items.len() == 0u64 {
+            return (0u64, 0u32)
+        }
+        (s.dropped_items.len(), resource.key_meta_hash(s.dropped_items[0u64].stack.key))
+    })
+    assert cb_drop_n == 1u64 && cb_meta != 0u32
+    let h_cb_blk: u64 = content.id_hash_full("enderio:basic_capacitor_bank")
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_PLACE, 0i32, 31i32, 64i32, 0i32, FACE_UP, HV2_PID, h_cb_blk, 0u64, cb_meta, 0u32))
+    assert provide { marrow.SimHostV2(sim) } { on_block_place() }
+    // Placing on an already occupied block fails without overwriting or crediting FE.
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_PLACE, 0i32, 31i32, 64i32, 0i32, FACE_UP, HV2_PID, h_cb_blk, 0u64, cb_meta, 0u32))
+    assert provide { marrow.SimHostV2(sim) } { !on_block_place() }
+    // Over-cap FE metadata clamps to bank_tier_cap(.Basic).
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_PLACE, 0i32, 35i32, 64i32, 0i32, FACE_UP, HV2_PID, h_cb_blk, 0u64, over_meta, 0u32))
+    assert provide { marrow.SimHostV2(sim) } { on_block_place() }
+    match std.hot.try_box_claim<EhkLiveBox>(h_cb) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(c1) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 31i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+                assert false
+                return
+            }
+            let .Some(c2) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 35i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+                assert false
+                return
+            }
+            assert bv.live.state.world.banks.clusters[c1].energy == 1_000i64
+            assert bv.live.state.world.banks.clusters[c2].energy == bank_tier_cap(.Basic)
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 3. Sneak-wrenched machine FE survives on_block_place; capacitor drop stays untagged; 0-FE break emits meta_id == 0.
+    assert hv2_place(sim, 40i32, 64i32, 0i32, "enderio:alloy_smelter")
+    match std.hot.try_box_claim<EhkLiveBox>(h_cb) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(mi) = eio_machine_index_at(bv.live.state, 0i32, 40i32, 64i32, 0i32) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+                assert false
+                return
+            }
+            MachinePool.set_capacitor(mut bv.live.state.world.machines, mi, CapacitorSlot.from_kind(.Basic))
+            assert MachinePool.insert_energy(mut bv.live.state.world.machines, mi, 2_500i64, false) == 2_500i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+    })
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_ITEM, 0i32, 40i32, 64i32, 0i32, FACE_UP, HV2_PID, 0u64, content.id_hash_full("enderio:yeta_wrench"), 0u32, 1u32))
+    assert provide { marrow.SimHostV2(sim) } { on_item_action() == DS_ACTION_SUCCESS }
+    let (m_drop_n, m_meta, cap_meta): (u64, u32, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32, u32)>(sim, |mut s: marrow.SimState| -> (u64, u32, u32) {
+        if s.dropped_items.len() < 2u64 {
+            return (s.dropped_items.len(), 0u32, 0u32)
+        }
+        (
+            s.dropped_items.len(),
+            resource.key_meta_hash(s.dropped_items[0u64].stack.key),
+            resource.key_meta_hash(s.dropped_items[1u64].stack.key),
+        )
+    })
+    assert m_drop_n == 2u64 && m_meta != 0u32 && cap_meta == 0u32
+    let h_as: u64 = content.id_hash_full("enderio:alloy_smelter")
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_PLACE, 0i32, 41i32, 64i32, 0i32, FACE_UP, HV2_PID, h_as, 0u64, m_meta, 0u32))
+    assert provide { marrow.SimHostV2(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_PLACE, 0i32, 41i32, 64i32, 0i32, FACE_UP, HV2_PID, h_as, 0u64, m_meta, 0u32))
+    assert provide { marrow.SimHostV2(sim) } { !on_block_place() }
+    match std.hot.try_box_claim<EhkLiveBox>(h_cb) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(mi) = eio_machine_index_at(bv.live.state, 0i32, 41i32, 64i32, 0i32) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+                assert false
+                return
+            }
+            assert bv.live.state.world.machines.energy[mi] == 2_500i64
+            MachinePool.set_capacitor(mut bv.live.state.world.machines, mi, CapacitorSlot.from_kind(.Basic))
+            assert bv.live.state.world.machines.energy[mi] == 2_500i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+        },
+        _ => { assert false; return },
+    }
+    // Non-energy machine (FluidTank) ignores energy metadata on placement.
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_PLACE, 0i32, 42i32, 64i32, 0i32, FACE_UP, HV2_PID, content.id_hash_full("enderio:fluid_tank"), 0u64, over_meta, 0u32))
+    assert provide { marrow.SimHostV2(sim) } { on_block_place() }
+    match std.hot.try_box_claim<EhkLiveBox>(h_cb) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(fi) = eio_machine_index_at(bv.live.state, 0i32, 42i32, 64i32, 0i32) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+                assert false
+                return
+            }
+            assert bv.live.state.world.machines.energy[fi] == 0i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_cb, move bv)
+        },
+        _ => { assert false; return },
+    }
+    assert hv2_place(sim, 45i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+    })
+    assert hv2_break(sim, 45i32, 64i32, 0i32)
+    let zero_meta: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+        resource.key_meta_hash(s.dropped_items[0u64].stack.key)
+    })
+    assert zero_meta == 0u32
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    provide { marrow.SimHostV2(sim) } { on_shutdown() }
 }

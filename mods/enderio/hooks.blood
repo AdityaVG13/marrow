@@ -4704,6 +4704,129 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
     }
 }
 
+priv const EHK_HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+priv const EHK_ENERGY_PATCH_KEY: str = "enderio:energy"
+
+priv fn ehk_eq_ascii_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ca: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ehk_cfg_is_truthy(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    let trimmed: str = raw.trim()
+    if trimmed == "1" {
+        return true
+    }
+    let b: [u8] = trimmed
+    ehk_eq_ascii_icase(b, "true") || ehk_eq_ascii_icase(b, "on") || ehk_eq_ascii_icase(b, "yes")
+}
+
+priv fn ehk_render_cache_has_handles(cache: EioRenderCache) -> bool {
+    let pi: u64 = 0u64
+    while pi < cache.pending_unregister.len() {
+        if cache.pending_unregister[pi] != 0u32 {
+            return true
+        }
+        pi += 1u64
+    }
+    let vals: [u32] = cache.mesh_handles.values_view()
+    let vi: u64 = 0u64
+    while vi < vals.len() {
+        if vals[vi] != 0u32 {
+            return true
+        }
+        vi += 1u64
+    }
+    false
+}
+
+priv fn ehk_capbank_tier_for_hash(block_hash: u64) -> Option<BankTier> {
+    if block_hash == content.id_hash_full("enderio:basic_capacitor_bank")
+        || block_hash == content.id_hash_full("enderio:capacitor_bank")
+    {
+        .Some(.Basic)
+    } else if block_hash == content.id_hash_full("enderio:advanced_capacitor_bank") {
+        .Some(.Activated)
+    } else if block_hash == content.id_hash_full("enderio:vibrant_capacitor_bank") {
+        .Some(.Vibrant)
+    } else {
+        .None
+    }
+}
+
+priv fn ehk_intern_energy_meta(
+    mut table: component.ComponentInternTable,
+    energy_fe: i64,
+) -> Option<u32> {
+    let clamped_fe: i64 = if energy_fe > 0i64 { energy_fe } else { 0i64 }
+    let fe_buf: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut fe_buf, 0u64, clamped_fe)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, EHK_ENERGY_PATCH_KEY, fe_buf)
+    match component.encode_patch_checked(patch) {
+        .Some(raw_p) => eio_intern_mcp1_patch(mut table, raw_p.view_of()),
+        .None => .None,
+    }
+}
+
+priv fn ehk_decode_energy_meta(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> i64 {
+    if meta_id == component.META_ID_EMPTY {
+        return 0i64
+    }
+    let .Some(patch) = component.ComponentInternTable.lookup_patch(table, meta_id) else {
+        return 0i64
+    }
+    let .Some(payload) = component.ComponentPatch.get_payload(patch, EHK_ENERGY_PATCH_KEY) else {
+        return 0i64
+    }
+    match component.decode_energy_i64(payload) {
+        .Some(fe) => if fe > 0i64 { fe } else { 0i64 },
+        .None => 0i64,
+    }
+}
+
+priv fn ehk_restore_machine_energy(mut pool: MachinePool, midx: u64, restored_fe: i64) {
+    if midx >= pool.kind.len() || restored_fe <= 0i64 {
+        return
+    }
+    let cur_cap: i64 = pool.energy_cap[midx]
+    if cur_cap > 0i64 {
+        let _: i64 = MachinePool.insert_energy(mut pool, midx, restored_fe, false)
+        return
+    }
+    let base_cap: i64 = pool.base_energy_cap[midx]
+    if base_cap <= 0i64 {
+        return
+    }
+    // Capacitor-using machines start with energy_cap == 0 until a capacitor is inserted
+    // (the capacitor drops separately on sneak-wrench); match MachinePool.set_capacitor
+    // by preserving stored FE up to the maximum loot-capacitor buffer until re-equipped.
+    let max_fac: f32 = Scalable.factor(Scalable.quadratic(1.0f32), CAP_LEVEL_LOOT_MAX)
+    let max_cap: i64 = scale_cap_i64(base_cap, max_fac)
+    if max_cap <= 0i64 {
+        return
+    }
+    let clamped: i64 = if restored_fe > max_cap { max_cap } else { restored_fe }
+    pool.energy[midx] = clamped
+}
+
 /// Canonical 0-argument entrypoint for `HOOK_HUD_2D`.
 /// Renders the active Ender IO screen (all 26 core/extended screens plus `StoneworksFactory`)
 /// directly via `marrow.UiV2`, applies returned `EioGuiSdkAction` updates, writes both
@@ -4712,7 +4835,7 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
 pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let (vp_w, vp_h): (f32, f32) = marrow.UiV2.viewport()
-    if marrow.Core.cfg_get_str("hud.hidden", "0") == "1" {
+    if ehk_cfg_is_truthy(marrow.Core.cfg_get_str(EHK_HUD_HIDDEN_CFG_KEY, "0")) {
         return (vp_w, vp_h)
     }
     let .Some(sess) = ehk_read_active_session() else {
@@ -5067,9 +5190,10 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
 /// Ender IO blocks, conduits, `enderio:creative_power`, and `enderio:stoneworks_factory`.
 pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let .Some((ev, _)) = ehk_find_block_event(EIO_BLOCK_OP_PLACE) else {
+    let .Some((ev, from_live)) = ehk_find_block_event(EIO_BLOCK_OP_PLACE) else {
         return false
     }
+    let place_meta_id: u32 = if from_live { marrow.Core.event_context().meta_id } else { 0u32 }
     match ehk_acquire_live_box() {
         .Busy => false,
         .Missing => false,
@@ -5078,6 +5202,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
             defer ehk_release_live_box(handle, persisted, move box_val)
             ehk_ensure_world_hydrated(mut box_val)
             let bhash: u64 = ev.block_hash
+            let restored_fe: i64 = ehk_decode_energy_meta(box_val.live.host.components, place_meta_id)
             let ok: bool = false
             let dp: world_pool.DimPos = world_pool.DimPos.new(ev.dim, ev.x, ev.y, ev.z)
             if bhash == content.id_hash_full(CREATIVE_POWER_BLOCK_ID)
@@ -5098,7 +5223,21 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                     }
                 }
             } else {
-                ok = EioLiveState.place_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z, bhash)
+                if ehk_capbank_tier_for_hash(bhash) is .Some(cb_tier) && restored_fe > 0i64 {
+                    let cap_fe: i64 = bank_tier_cap(cb_tier)
+                    let init_fe: i64 = if restored_fe > cap_fe { cap_fe } else { restored_fe }
+                    if eio_place_capacitor_bank_at(mut box_val.live.state, ev.dim, ev.x, ev.y, ev.z, cb_tier, init_fe) is .Some(_) {
+                        box_val.live.dirty = true
+                        ok = true
+                    }
+                } else {
+                    ok = EioLiveState.place_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z, bhash)
+                    if ok && restored_fe > 0i64 {
+                        if eio_machine_index_at(box_val.live.state, ev.dim, ev.x, ev.y, ev.z) is .Some(midx) {
+                            ehk_restore_machine_energy(mut box_val.live.state.world.machines, midx, restored_fe)
+                        }
+                    }
+                }
                 if ok && bhash == content.id_hash_full("enderio:impulse_hopper") {
                     if ehk_find_hopper_index_at(box_val.live.state, ev.dim, ev.x, ev.y, ev.z) is .Some(hidx) {
                         ImpulseHopper.set_pos(mut box_val.live.state.obelisks.hoppers[hidx], ev.dim, ev.x, ev.y, ev.z)
@@ -5218,6 +5357,23 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                 broke = true
             }
             let extra_drops: Vec<(u64, i32)> = ehk_portbus_reclaim_and_unregister_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+            if eio_break_capacitor_bank_at(mut box_val.live.state, ev.dim, ev.x, ev.y, ev.z) is .Some((cb_key, cb_cnt, dropped_fe)) {
+                let cb_meta: u32 = if dropped_fe > 0i64 {
+                    ehk_intern_energy_meta(mut box_val.live.host.components, dropped_fe) ?? 0u32
+                } else {
+                    0u32
+                }
+                if cb_meta != 0u32 {
+                    box_val.last_item_meta = cb_meta
+                }
+                let cb_drop_k: u64 = if cb_meta != 0u32 {
+                    resource.key_with_meta(resource.key_from_bits(cb_key), cb_meta).bits
+                } else {
+                    cb_key
+                }
+                ehk_drop_stack(ev.dim, ev.x, ev.y, ev.z, cb_drop_k, cb_cnt.to_i64())
+                broke = true
+            }
             let (drops, evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
             let di: u64 = 0u64
             while di < drops.len() {
@@ -5397,9 +5553,11 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.S
 pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.DataV2 } {
     let _tick: u64 = marrow.Core.tick()
     ehk_clear_active_session()
+    let had_gpu_handles: bool = false
     match ehk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
             let old_box: EhkLiveBox = move slot
+            had_gpu_handles = ehk_render_cache_has_handles(old_box.render_cache)
             let _: bool = ehk_portbus_reclaim_all(mut old_box, true)
             let _: bool = ehk_stoneworks_reclaim_all(mut old_box)
             ehk_unregister_extras_ports(old_box)
@@ -5413,7 +5571,11 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
     let next_live: EioLiveState = EioLiveState.new()
     let extras: EioWorldExtras = EioWorldExtras.new()
     if !ehk_load_world_blob_full(mut next_live, mut extras) {
-        reset_eio_live_state()
+        if had_gpu_handles {
+            let _: u64 = ehk_replace_live_box(move next_live, false)
+        } else {
+            reset_eio_live_state()
+        }
         return false
     }
     let _gen: u64 = ehk_replace_live_box(move next_live, true)
@@ -5611,15 +5773,7 @@ priv fn ehk_handle_live_item_action(ev: marrow.EventContext) -> u16 needs { marr
                                 .Some(cur_m) => box_val.live.state.world.machines.energy[cur_m],
                                 .None => 0i64,
                             }
-                            let fe_buf: [u8; 8] = [0u8; 8]
-                            wire.put_i64_le(mut fe_buf, 0u64, stored_fe)
-                            let patch: component.ComponentPatch = component.ComponentPatch.new()
-                            component.ComponentPatch.set_key(mut patch, "enderio:energy", fe_buf)
-                            let interned: Option<u32> = match component.encode_patch_checked(patch) {
-                                .Some(raw_p) => eio_intern_mcp1_patch(mut box_val.live.host.components, raw_p.view_of()),
-                                .None => .None,
-                            }
-                            let mid: u32 = match interned {
+                            let mid: u32 = match ehk_intern_energy_meta(mut box_val.live.host.components, stored_fe) {
                                 .Some(ok_mid) => ok_mid,
                                 .None => {
                                     if stored_fe > 0i64 {
