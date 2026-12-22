@@ -49,7 +49,7 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head">
             <h2 className="sec-title">In game.</h2>
-            <p className="sec-sub">Real captures from Minecraft 1.21.1 on an RTX 5070 Ti.</p>
+            <p className="sec-sub">Temporary placeholder captures from the archived pre-Marrow prototype. Every image and video will be replaced with live standalone Marrow captures before release.</p>
           </div>
 
           <div className="gallery-grid">
@@ -123,7 +123,7 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head">
             <h2 className="sec-title">Measured on real hardware.</h2>
-            <p className="sec-sub">Every number below comes from a real run, with caveats included.</p>
+            <p className="sec-sub">Native CLI rows are measured directly on Marrow. FPS and startup rows are baseline placeholders pending full standalone Marrow re-runs.</p>
           </div>
           <BenchPanel />
         </div>
