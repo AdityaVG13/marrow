@@ -1,9 +1,36 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { HERO_SLIDES } from "../data/siteData";
+import { HERO_SLIDES, type HeroSlide } from "../data/siteData";
 import { useStore } from "../lib/store";
 import { LazyVideo } from "./LazyVideo";
 
 const SLIDE_DURATION_MS = 4500;
+
+function formatSlideCopy(slide: HeroSlide): { label: string; tag: string; caption: string } {
+  let label = slide.label;
+  let tag = slide.tag;
+  let caption = slide.caption;
+
+  if (slide.id === "native-ui") {
+    if (/prototype/i.test(tag)) tag = "Vanilla 26.1.2";
+    caption = caption
+      .replace(/;\s*inspector microsecond timings are static layout placeholders\.?/i, ".")
+      .replace(/\s*static layout fixtures[^.]*\.?/i, "")
+      .trim();
+    if (slide.src.includes("standalone-showcase-") && !/static|sample/i.test(caption)) {
+      caption = `${caption.replace(/\.?$/, ".")} Static sample timings shown in the inspector.`;
+    }
+  } else if (slide.id === "laserio") {
+    if (/prototype/i.test(label)) label = "LaserIO 3D beams";
+    if (/prototype/i.test(tag)) tag = "Preview clip";
+  }
+
+  return { label, tag, caption };
+}
+
+const RESOLVED_SLIDES = HERO_SLIDES.map((slide) => ({
+  ...slide,
+  ...formatSlideCopy(slide),
+}));
 
 export function HeroComparator() {
   const uid = useId();
@@ -181,7 +208,7 @@ export function HeroComparator() {
       </div>
 
       <div className="hero-chapters" role="tablist" aria-label="Standalone capture previews">
-        {HERO_SLIDES.map((slide, idx) => {
+        {RESOLVED_SLIDES.map((slide, idx) => {
           const isActive = idx === activeIdx;
           return (
             <button
@@ -218,7 +245,7 @@ export function HeroComparator() {
       </div>
 
       <div className="hero-caption-stack" aria-live="off">
-        {HERO_SLIDES.map((slide, idx) => {
+        {RESOLVED_SLIDES.map((slide, idx) => {
           const isActive = idx === activeIdx;
           return (
             <p

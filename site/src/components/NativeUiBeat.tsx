@@ -12,16 +12,16 @@ const DARK_SLATE_PANE: SplitMedia = {
 
 const UI_PILLARS = [
   {
-    title: "Mojangles + Unicode",
-    body: "Reads Minecraft's default.json bitmap providers alongside Unifont glyph pages with crisp 1 px drop shadows.",
+    title: "Mojangles + Unifont UTF-8",
+    body: "Reads Minecraft's default.json bitmap providers alongside the Unifont UTF-8 atlas with integer-snapped 1 px drop shadows.",
   },
   {
-    title: "One HUD draw call",
-    body: "Batches panels, recessed slot wells, and fused tabs with 0 px integer-snapped bevels locked to Minecraft's GUI scale.",
+    title: "UiInstance48 (48 B quads)",
+    body: "Packs inline per-instance scissor bounds and texture-array layers into 48 B records, lifting the 32-slot clip cap for batched 9-slice panels and fused tabs.",
   },
   {
-    title: "JSON theme skins + HudFbo",
-    body: "Swaps Light stone and Dark slate palettes from JSON and composites the entire UI cleanly over vanilla through HudFbo.",
+    title: "ItemIconAtlas (1024x1024x8)",
+    body: "Caches item, block, and fluid tiles in a 1024x1024x8 GL_TEXTURE_2D_ARRAY LRU atlas (2,048 64x64 slots, GL_NEAREST) with JSON Light stone and Dark slate palettes.",
   },
 ] as const;
 
@@ -41,9 +41,9 @@ export function NativeUiBeat() {
       />
 
       <p className="hero-caption">
-        Drag to compare pixel-locked Light stone (<span className="mono">#C6C6C6</span>) and Dark slate (
-        <span className="mono">#282B33</span>) on standalone vanilla 26.1.2. Inspector timings in this capture are
-        static layout fixtures; live profiler hooks and keyboard editing build in parallel.
+        Drag to compare integer-snapped Light stone (<span className="mono">#C6C6C6</span>) and Dark slate (
+        <span className="mono">#282B33</span>) on standalone vanilla 26.1.2. Static sample timings shown in the
+        inspector drawer.
       </p>
 
       <ul className="ui-pillars" aria-label="Native Minecraft UI primitives">

@@ -18,7 +18,7 @@ pub const MTAG_HEADER_BYTES: u64 = 48u64
 /// Fixed record byte size of one `TagDef` entry (`16` bytes).
 pub const MTAG_DEF_BYTES: u64 = 16u64
 
-/// Number of supported tag registry kinds (`0..=4`).
+/// Number of standard tag registry kinds (`0..=4`).
 pub const MTAG_KIND_COUNT: u64 = 5u64
 
 /// Header flag indicating derived `1.7.10` `OreDictionary` alias tags are present.
@@ -26,6 +26,14 @@ pub const MTAG_FLAG_OREDICT: u32 = 1u32 << 0u32
 
 /// Header flag indicating at least one optional (`required: false`) entry was compiled.
 pub const MTAG_FLAG_OPTIONAL: u32 = 1u32 << 1u32
+
+/// Header flag indicating custom-registry tag definitions are appended after the 5
+/// standard kinds at `[kind_offs[5]..custom_end]`, with `custom_end` stored at header
+/// byte offset `44`.
+pub const MTAG_FLAG_CUSTOM: u32 = 1u32 << 2u32
+
+priv const MTAG_KIND_CUSTOM_CODE: u8 = 5u8
+priv const MTAG_CUSTOM_HASH_SEED: u64 = 0x4D544147u64
 
 /// Registry namespace separating Minecraft tag tables.
 @derive(Copy, Eq)
@@ -40,9 +48,12 @@ pub enum TagRegistryKind {
     EntityType,
     /// Biome tags (`data/<ns>/tags/worldgen/biome/`, `biome/`, or `biomes/`).
     Biome,
+    /// Custom or non-standard registry tags keyed by canonical `xxh64(registry_id, 0)`
+    /// (for example `id_hash("minecraft:damage_type")` or a mod registry ID hash).
+    Custom(u64),
 }
 
-/// Converts a `TagRegistryKind` to its compact wire code (`0..=4`).
+/// Converts a `TagRegistryKind` to its compact wire code (`0..=4` standard, `5` custom).
 pub fn tag_kind_code(kind: TagRegistryKind) -> u8 {
     match kind {
         .Block => 0u8,
@@ -50,10 +61,11 @@ pub fn tag_kind_code(kind: TagRegistryKind) -> u8 {
         .Fluid => 2u8,
         .EntityType => 3u8,
         .Biome => 4u8,
+        .Custom(_) => MTAG_KIND_CUSTOM_CODE,
     }
 }
 
-/// Converts a wire code (`0..=4`) back into a `TagRegistryKind`.
+/// Converts a wire code (`0..=4` standard, `5` custom placeholder) back into a `TagRegistryKind`.
 pub fn tag_kind_from_code(code: u8) -> Option<TagRegistryKind> {
     match code {
         0u8 => .Some(.Block),
@@ -61,12 +73,186 @@ pub fn tag_kind_from_code(code: u8) -> Option<TagRegistryKind> {
         2u8 => .Some(.Fluid),
         3u8 => .Some(.EntityType),
         4u8 => .Some(.Biome),
+        5u8 => .Some(.Custom(0u64)),
         _ => .None,
     }
 }
 
-/// Parses a data-pack tag file path (for example `data/c/tags/item/ingots/iron.json`
-/// or `data/c/tags/items/ingots/iron.json`) into its `(TagRegistryKind, "ns:path")`.
+/// Builds a `TagRegistryKind.Custom` from a registry identifier, normalizing bare names
+/// with the default `minecraft:` namespace.
+pub fn custom_tag_registry_kind(registry_id: str) -> TagRegistryKind {
+    .Custom(dp_hash_norm_id(registry_id))
+}
+
+priv fn tg_kind_registry_hash(kind: TagRegistryKind) -> u64 {
+    match kind {
+        .Custom(h) => h,
+        .Block => 0u64,
+        .Item => 0u64,
+        .Fluid => 0u64,
+        .EntityType => 0u64,
+        .Biome => 0u64,
+    }
+}
+
+priv fn tg_custom_tag_hash(reg_hash: u64, tag_hash: u64) -> u64 {
+    let key: [u8; 16] = [
+        (reg_hash & 0xFFu64).to_u8(),
+        ((reg_hash >> 8u64) & 0xFFu64).to_u8(),
+        ((reg_hash >> 16u64) & 0xFFu64).to_u8(),
+        ((reg_hash >> 24u64) & 0xFFu64).to_u8(),
+        ((reg_hash >> 32u64) & 0xFFu64).to_u8(),
+        ((reg_hash >> 40u64) & 0xFFu64).to_u8(),
+        ((reg_hash >> 48u64) & 0xFFu64).to_u8(),
+        ((reg_hash >> 56u64) & 0xFFu64).to_u8(),
+        (tag_hash & 0xFFu64).to_u8(),
+        ((tag_hash >> 8u64) & 0xFFu64).to_u8(),
+        ((tag_hash >> 16u64) & 0xFFu64).to_u8(),
+        ((tag_hash >> 24u64) & 0xFFu64).to_u8(),
+        ((tag_hash >> 32u64) & 0xFFu64).to_u8(),
+        ((tag_hash >> 40u64) & 0xFFu64).to_u8(),
+        ((tag_hash >> 48u64) & 0xFFu64).to_u8(),
+        ((tag_hash >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    std.hash.xxh64(key[0u64..16u64], MTAG_CUSTOM_HASH_SEED)
+}
+
+priv fn tg_is_valid_segment(seg: [u8]) -> bool {
+    let n: u64 = seg.len()
+    if n == 0u64 {
+        return false
+    }
+    if (n == 1u64 && seg[0u64] == '.') || (n == 2u64 && seg[0u64] == '.' && seg[1u64] == '.') {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = seg[i]
+        if c == '/' || c == ':' || c == '\\' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tg_is_valid_subpath(rest: [u8]) -> bool {
+    let n: u64 = rest.len()
+    if n == 0u64 {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || rest[i] == '/' {
+            if !tg_is_valid_segment(rest[start..i]) {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tg_is_vanilla_1seg_registry(seg: [u8]) -> bool {
+    std.bytes.eq(seg, "attribute")
+        || std.bytes.eq(seg, "banner_pattern")
+        || std.bytes.eq(seg, "block_entity_type")
+        || std.bytes.eq(seg, "cat_variant")
+        || std.bytes.eq(seg, "chat_type")
+        || std.bytes.eq(seg, "chicken_variant")
+        || std.bytes.eq(seg, "chunk_status")
+        || std.bytes.eq(seg, "cow_variant")
+        || std.bytes.eq(seg, "creative_mode_tab")
+        || std.bytes.eq(seg, "custom_stat")
+        || std.bytes.eq(seg, "damage_type")
+        || std.bytes.eq(seg, "data_component_type")
+        || std.bytes.eq(seg, "decorated_pot_pattern")
+        || std.bytes.eq(seg, "dialog")
+        || std.bytes.eq(seg, "dimension")
+        || std.bytes.eq(seg, "dimension_type")
+        || std.bytes.eq(seg, "enchantment")
+        || std.bytes.eq(seg, "enchantment_provider")
+        || std.bytes.eq(seg, "frog_variant")
+        || std.bytes.eq(seg, "game_event")
+        || std.bytes.eq(seg, "instrument")
+        || std.bytes.eq(seg, "jukebox_song")
+        || std.bytes.eq(seg, "map_decoration_type")
+        || std.bytes.eq(seg, "memory_module_type")
+        || std.bytes.eq(seg, "menu")
+        || std.bytes.eq(seg, "mob_effect")
+        || std.bytes.eq(seg, "painting_variant")
+        || std.bytes.eq(seg, "particle_type")
+        || std.bytes.eq(seg, "pig_variant")
+        || std.bytes.eq(seg, "point_of_interest_type")
+        || std.bytes.eq(seg, "potion")
+        || std.bytes.eq(seg, "recipe_serializer")
+        || std.bytes.eq(seg, "recipe_type")
+        || std.bytes.eq(seg, "schedule")
+        || std.bytes.eq(seg, "sensor_type")
+        || std.bytes.eq(seg, "sound_event")
+        || std.bytes.eq(seg, "stat_type")
+        || std.bytes.eq(seg, "timeline")
+        || std.bytes.eq(seg, "trim_material")
+        || std.bytes.eq(seg, "trim_pattern")
+        || std.bytes.eq(seg, "villager_profession")
+        || std.bytes.eq(seg, "villager_trade")
+        || std.bytes.eq(seg, "villager_type")
+        || std.bytes.eq(seg, "wolf_sound_variant")
+        || std.bytes.eq(seg, "wolf_variant")
+}
+
+priv fn tg_hash_prefixed_reg(prefix: [u8], sep: u8, seg: [u8]) -> u64 {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 1u64 + seg.len())
+    out.push_bytes(prefix)
+    out.push_byte(sep)
+    out.push_bytes(seg)
+    std.hash.xxh64(out.view_of(), 0u64)
+}
+
+priv fn tg_parse_custom_sub(sub: [u8]) -> Option<(TagRegistryKind, u64)> {
+    let s1: u64 = match dp_find_byte_from(sub, 0u64, '/') {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let seg0: [u8] = sub[0u64..s1]
+    if !tg_is_valid_segment(seg0) {
+        return .None
+    }
+    let after1: u64 = s1 + 1u64
+    if after1 >= sub.len() {
+        return .None
+    }
+    if std.bytes.eq(seg0, "worldgen") {
+        let s2: u64 = match dp_find_byte_from(sub, after1, '/') {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let seg1: [u8] = sub[after1..s2]
+        if !tg_is_valid_segment(seg1) {
+            return .None
+        }
+        let reg_h: u64 = tg_hash_prefixed_reg("minecraft:worldgen", '/', seg1)
+        return .Some((.Custom(reg_h), s2 + 1u64))
+    }
+    if !tg_is_vanilla_1seg_registry(seg0) {
+        if dp_find_byte_from(sub, after1, '/') is .Some(s2) {
+            let seg1: [u8] = sub[after1..s2]
+            if !tg_is_valid_segment(seg1) {
+                return .None
+            }
+            let reg_h: u64 = tg_hash_prefixed_reg(seg0, ':', seg1)
+            return .Some((.Custom(reg_h), s2 + 1u64))
+        }
+    }
+    .Some((.Custom(dp_hash_norm_id(seg0)), after1))
+}
+
+/// Parses a data-pack tag file path (for example `data/c/tags/item/ingots/iron.json`,
+/// `data/c/tags/items/ingots/iron.json`, or custom-registry paths such as
+/// `data/<ns>/tags/<reg_ns>/<reg>/<tag>.json` and `data/<ns>/tags/damage_type/<tag>.json`)
+/// into its `(TagRegistryKind, "ns:path")`.
 pub fn parse_tag_path(path: str) -> Option<(TagRegistryKind, str)> {
     let raw: [u8] = path
     let n: u64 = raw.len()
@@ -119,13 +305,19 @@ pub fn parse_tag_path(path: str) -> Option<(TagRegistryKind, str)> {
     } else if std.bytes.starts_with(sub, "biomes/") {
         (.Biome, 7u64)
     } else {
-        return .None
+        match tg_parse_custom_sub(sub) {
+            .Some(pair) => pair,
+            .None => return .None,
+        }
     }
     if skip >= sub.len() {
         return .None
     }
     let rest: [u8] = sub[skip..sub.len()]
     if rest[0u64] == '/' || rest[rest.len() - 1u64] == '/' {
+        return .None
+    }
+    if (kind is .Custom(_)) && !tg_is_valid_subpath(rest) {
         return .None
     }
     .Some((kind, dp_make_ns_id(ns, rest)))
@@ -328,6 +520,7 @@ priv struct TgValRaw {
 
 priv struct TgBatch {
     pub kind_code: u8,
+    pub registry_hash: u64,
     pub tag_hash: u64,
     pub tag_id: str,
     pub is_replace: bool,
@@ -347,7 +540,7 @@ priv struct TgDefRec {
 ///
 /// Supports `replace`, `#nested:tag` references with cycle-safe iterative resolution,
 /// optional `{"id":"...","required":false}` entries, optional known-entry filtering,
-/// and `1.7.10` `OreDictionary` alias derivation.
+/// custom tag registries, and `1.7.10` `OreDictionary` alias derivation.
 pub struct TagCompiler {
     priv batches: Vec<TgBatch>,
     priv vals: Vec<TgValRaw>,
@@ -357,6 +550,7 @@ pub struct TagCompiler {
     priv known_fluid: Vec<u64>,
     priv known_entity: Vec<u64>,
     priv known_biome: Vec<u64>,
+    priv known_custom: Vec<DpPair64>,
 }
 
 /// Creates an empty `TagCompiler` with `OreDictionary` alias derivation enabled.
@@ -370,6 +564,7 @@ pub fn TagCompiler.new() -> TagCompiler {
         known_fluid: Vec.new<u64>(),
         known_entity: Vec.new<u64>(),
         known_biome: Vec.new<u64>(),
+        known_custom: Vec.new<DpPair64>(),
     }
 }
 
@@ -397,6 +592,7 @@ pub fn TagCompiler.add_known_entry(mut c: TagCompiler, kind: TagRegistryKind, en
         .Fluid => c.known_fluid.push(entry_hash),
         .EntityType => c.known_entity.push(entry_hash),
         .Biome => c.known_biome.push(entry_hash),
+        .Custom(reg_hash) => c.known_custom.push(DpPair64 { k: reg_hash, v: entry_hash }),
     }
 }
 
@@ -416,6 +612,7 @@ pub fn TagCompiler.add_member(
     })
     c.batches.push(TgBatch {
         kind_code: tag_kind_code(kind),
+        registry_hash: tg_kind_registry_hash(kind),
         tag_hash: id_hash(tag_id),
         tag_id: tag_id.clone(),
         is_replace: false,
@@ -447,6 +644,7 @@ pub fn TagCompiler.add_subtag(
     })
     c.batches.push(TgBatch {
         kind_code: tag_kind_code(kind),
+        registry_hash: tg_kind_registry_hash(kind),
         tag_hash: id_hash(tag_id),
         tag_id: tag_id.clone(),
         is_replace: false,
@@ -643,6 +841,7 @@ priv fn tg_add_json_inner(
     let vals_len: u64 = c.vals.len() - vals_start
     c.batches.push(TgBatch {
         kind_code: tag_kind_code(kind),
+        registry_hash: tg_kind_registry_hash(kind),
         tag_hash: id_hash(tag_id),
         tag_id: tag_id.clone(),
         is_replace: is_replace,
@@ -701,8 +900,38 @@ pub fn TagCompiler.add_file(
     }
 }
 
+priv fn tg_batch_matches(b: TgBatch, kind_code: u8, registry_hash: u64) -> bool {
+    b.kind_code == kind_code && (kind_code != MTAG_KIND_CUSTOM_CODE || b.registry_hash == registry_hash)
+}
+
+priv fn tg_sort_defs(mut defs: Vec<TgDefRec>) {
+    let n: u64 = defs.len()
+    if n <= 1u64 {
+        return
+    }
+    let s = defs.view_of_mut()
+    std.slice.sort_by(mut s, |a: TgDefRec, b: TgDefRec| -> Ordering {
+        if a.tag_hash < b.tag_hash {
+            Ordering.Less
+        } else if a.tag_hash > b.tag_hash {
+            Ordering.Greater
+        } else if a.member_off < b.member_off {
+            Ordering.Less
+        } else if a.member_off > b.member_off {
+            Ordering.Greater
+        } else if a.member_len < b.member_len {
+            Ordering.Less
+        } else if a.member_len > b.member_len {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+}
+
 priv fn tg_compile_kind(
     kind_code: u8,
+    registry_hash: u64,
     batches: Vec<TgBatch>,
     vals: [TgValRaw],
     known_sorted: [u64],
@@ -721,7 +950,7 @@ priv fn tg_compile_kind(
     let bi: u64 = 0u64
     while bi < bn {
         if batches.get_view(bi) is .Some(b) {
-            if b.kind_code == kind_code {
+            if tg_batch_matches(b, kind_code, registry_hash) {
                 ids.push(b.tag_hash)
                 if allow_oredict {
                     if derive_oredict_alias(b.tag_id) is .Some(alias) {
@@ -748,7 +977,7 @@ priv fn tg_compile_kind(
     bi = 0u64
     while bi < bn {
         if batches.get_view(bi) is .Some(b) {
-            if b.kind_code == kind_code && b.is_replace {
+            if tg_batch_matches(b, kind_code, registry_hash) && b.is_replace {
                 if dp_bsearch_u64(ids.view_of(), b.tag_hash) is .Some(slot) {
                     last_replace[slot] = bi + 1u64
                 }
@@ -763,7 +992,7 @@ priv fn tg_compile_kind(
     bi = 0u64
     while bi < bn {
         if batches.get_view(bi) is .Some(b) {
-            if b.kind_code == kind_code {
+            if tg_batch_matches(b, kind_code, registry_hash) {
                 if dp_bsearch_u64(ids.view_of(), b.tag_hash) is .Some(slot) {
                     if bi + 1u64 >= last_replace[slot] {
                         let v_start: u64 = b.vals_off.to_u64()
@@ -907,8 +1136,13 @@ priv fn tg_compile_kind(
             out_members.push(acc[mi])
             mi += 1u64
         }
+        let stored_hash: u64 = if kind_code == MTAG_KIND_CUSTOM_CODE {
+            tg_custom_tag_hash(registry_hash, ids[t])
+        } else {
+            ids[t]
+        }
         out_defs.push(TgDefRec {
-            tag_hash: ids[t],
+            tag_hash: stored_hash,
             member_off: m_off,
             member_len: m_len,
         })
@@ -918,12 +1152,16 @@ priv fn tg_compile_kind(
 }
 
 /// Compiles all accumulated tags into a flat, deterministic `MTAG` v1 CSR binary table.
+///
+/// When no custom-registry tags are present, the emitted bytes match the original
+/// 5-standard-kind `MTAG` v1 layout exactly (header offset `44` stays `0`).
 pub fn TagCompiler.finish(move c: TagCompiler, mut warnings: Vec<str>) -> Vec<u8> {
     dp_sort_dedup_u64(mut c.known_block)
     dp_sort_dedup_u64(mut c.known_item)
     dp_sort_dedup_u64(mut c.known_fluid)
     dp_sort_dedup_u64(mut c.known_entity)
     dp_sort_dedup_u64(mut c.known_biome)
+    dp_sort_pairs_64(mut c.known_custom)
 
     let all_defs: Vec<TgDefRec> = Vec.new<TgDefRec>()
     let all_members: Vec<u64> = Vec.new<u64>()
@@ -932,21 +1170,86 @@ pub fn TagCompiler.finish(move c: TagCompiler, mut warnings: Vec<str>) -> Vec<u8
 
     let v_view: [TgValRaw] = c.vals.view_of()
 
-    let r0: (bool, bool) = tg_compile_kind(0u8, c.batches, v_view, c.known_block.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    let r0: (bool, bool) = tg_compile_kind(0u8, 0u64, c.batches, v_view, c.known_block.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
     kind_offs[1u64] = all_defs.len().to_u32()
-    let r1: (bool, bool) = tg_compile_kind(1u8, c.batches, v_view, c.known_item.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    let r1: (bool, bool) = tg_compile_kind(1u8, 0u64, c.batches, v_view, c.known_item.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
     kind_offs[2u64] = all_defs.len().to_u32()
-    let r2: (bool, bool) = tg_compile_kind(2u8, c.batches, v_view, c.known_fluid.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    let r2: (bool, bool) = tg_compile_kind(2u8, 0u64, c.batches, v_view, c.known_fluid.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
     kind_offs[3u64] = all_defs.len().to_u32()
-    let r3: (bool, bool) = tg_compile_kind(3u8, c.batches, v_view, c.known_entity.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    let r3: (bool, bool) = tg_compile_kind(3u8, 0u64, c.batches, v_view, c.known_entity.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
     kind_offs[4u64] = all_defs.len().to_u32()
-    let r4: (bool, bool) = tg_compile_kind(4u8, c.batches, v_view, c.known_biome.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
+    let r4: (bool, bool) = tg_compile_kind(4u8, 0u64, c.batches, v_view, c.known_biome.view_of(), c.include_oredict, mut all_defs, mut all_members, mut warnings)
     kind_offs[5u64] = all_defs.len().to_u32()
+
+    let has_opt_custom: bool = false
+    let custom_end: u32 = 0u32
+    let custom_regs: Vec<u64> = Vec.new<u64>()
+    let bi: u64 = 0u64
+    while bi < c.batches.len() {
+        if c.batches.get_view(bi) is .Some(b) {
+            if b.kind_code == MTAG_KIND_CUSTOM_CODE {
+                custom_regs.push(b.registry_hash)
+            }
+        }
+        bi += 1u64
+    }
+    if custom_regs.len() > 0u64 {
+        dp_sort_dedup_u64(mut custom_regs)
+        let custom_defs: Vec<TgDefRec> = Vec.new<TgDefRec>()
+        let known_scratch: Vec<u64> = Vec.new<u64>()
+        let ri: u64 = 0u64
+        while ri < custom_regs.len() {
+            let rh: u64 = custom_regs[ri]
+            known_scratch.clear()
+            let kci: u64 = 0u64
+            while kci < c.known_custom.len() {
+                if c.known_custom[kci].k == rh {
+                    known_scratch.push(c.known_custom[kci].v)
+                }
+                kci += 1u64
+            }
+            dp_sort_dedup_u64(mut known_scratch)
+            let rc: (bool, bool) = tg_compile_kind(
+                MTAG_KIND_CUSTOM_CODE,
+                rh,
+                c.batches,
+                v_view,
+                known_scratch.view_of(),
+                false,
+                mut custom_defs,
+                mut all_members,
+                mut warnings,
+            )
+            if rc.1 {
+                has_opt_custom = true
+            }
+            ri += 1u64
+        }
+        if custom_defs.len() > 0u64 {
+            tg_sort_defs(mut custom_defs)
+            let ci: u64 = 0u64
+            let has_prev: bool = false
+            let prev_h: u64 = 0u64
+            while ci < custom_defs.len() {
+                let d: TgDefRec = custom_defs[ci]
+                if !has_prev || d.tag_hash != prev_h {
+                    all_defs.push(d)
+                    prev_h = d.tag_hash
+                    has_prev = true
+                }
+                ci += 1u64
+            }
+            if all_defs.len().to_u32() > kind_offs[5u64] {
+                flags = flags | MTAG_FLAG_CUSTOM
+                custom_end = all_defs.len().to_u32()
+            }
+        }
+    }
 
     if r0.0 || r1.0 || r2.0 || r3.0 || r4.0 {
         flags = flags | MTAG_FLAG_OREDICT
     }
-    if r0.1 || r1.1 || r2.1 || r3.1 || r4.1 {
+    if r0.1 || r1.1 || r2.1 || r3.1 || r4.1 || has_opt_custom {
         flags = flags | MTAG_FLAG_OPTIONAL
     }
 
@@ -964,7 +1267,7 @@ pub fn TagCompiler.finish(move c: TagCompiler, mut warnings: Vec<str>) -> Vec<u8
         ki += 1u64
     }
     out.push_u32_le(flags)
-    out.push_u32_le(0u32)
+    out.push_u32_le(custom_end)
 
     let di: u64 = 0u64
     while di < tag_n {
@@ -1024,9 +1327,26 @@ priv fn tg_find_def_range(
     let tag_n: u64 = hdr.0
     let mem_n: u64 = hdr.1
     let mem_base: u64 = hdr.2
-    let k: u64 = tag_kind_code(kind).to_u64()
-    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64()
-    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
+    let (start, end, needle): (u64, u64, u64) = match kind {
+        .Custom(reg_hash) => {
+            if (std.bytes.load_u32_le(raw, 40u64) & MTAG_FLAG_CUSTOM) == 0u32 {
+                return .None
+            }
+            (
+                std.bytes.load_u32_le(raw, 36u64).to_u64(),
+                std.bytes.load_u32_le(raw, 44u64).to_u64(),
+                tg_custom_tag_hash(reg_hash, tag_hash),
+            )
+        },
+        _ => {
+            let k: u64 = tag_kind_code(kind).to_u64()
+            (
+                std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64(),
+                std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64(),
+                tag_hash,
+            )
+        },
+    }
     if start > end || end > tag_n {
         return .None
     }
@@ -1036,9 +1356,9 @@ priv fn tg_find_def_range(
         let mid: u64 = lo + ((hi - lo) >> 1u64)
         let off: u64 = MTAG_HEADER_BYTES + mid * MTAG_DEF_BYTES
         let h: u64 = std.bytes.load_u64_le(raw, off)
-        if h < tag_hash {
+        if h < needle {
             lo = mid + 1u64
-        } else if h > tag_hash {
+        } else if h > needle {
             hi = mid
         } else {
             let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
@@ -1135,7 +1455,8 @@ pub fn tag_members_into(
     m_len.to_u32()
 }
 
-/// Returns the total number of tags across all 5 registry kinds in `raw`, or `0` if invalid.
+/// Returns the total number of tags across all registry kinds (including custom) in `raw`,
+/// or `0` if invalid.
 pub fn mtag_tag_count(raw: [u8]) -> u32 {
     match tg_validate_header(raw) {
         .Some(hdr) => hdr.0.to_u32(),
@@ -1144,14 +1465,31 @@ pub fn mtag_tag_count(raw: [u8]) -> u32 {
 }
 
 /// Returns the number of tags for `kind` in `raw`, or `0` if invalid.
+///
+/// For `TagRegistryKind.Custom(_)`, returns the total count across all custom registries.
 pub fn mtag_kind_tag_count(raw: [u8], kind: TagRegistryKind) -> u32 {
     let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
         .Some(v) => v,
         .None => return 0u32,
     }
-    let k: u64 = tag_kind_code(kind).to_u64()
-    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64()
-    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
+    let (start, end): (u64, u64) = match kind {
+        .Custom(_) => {
+            if (std.bytes.load_u32_le(raw, 40u64) & MTAG_FLAG_CUSTOM) == 0u32 {
+                return 0u32
+            }
+            (
+                std.bytes.load_u32_le(raw, 36u64).to_u64(),
+                std.bytes.load_u32_le(raw, 44u64).to_u64(),
+            )
+        },
+        _ => {
+            let k: u64 = tag_kind_code(kind).to_u64()
+            (
+                std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64(),
+                std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64(),
+            )
+        },
+    }
     if start > end || end > hdr.0 {
         return 0u32
     }
@@ -1174,6 +1512,36 @@ pub fn mtag_flags(raw: [u8]) -> u32 {
     std.bytes.load_u32_le(raw, 40u64)
 }
 
+priv fn tg_verify_def_range(raw: [u8], start: u64, end: u64, mem_n: u64, mem_base: u64) -> bool {
+    let prev_th: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let off: u64 = MTAG_HEADER_BYTES + i * MTAG_DEF_BYTES
+        let th: u64 = std.bytes.load_u64_le(raw, off)
+        if i > start && th <= prev_th {
+            return false
+        }
+        prev_th = th
+        let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        if m_off > mem_n || m_len > mem_n - m_off {
+            return false
+        }
+        let prev_m: u64 = 0u64
+        let j: u64 = 0u64
+        while j < m_len {
+            let mv: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + j) * 8u64)
+            if j > 0u64 && mv <= prev_m {
+                return false
+            }
+            prev_m = mv
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
 /// Validates an entire `MTAG` v1 CSR buffer with zero heap allocations.
 pub fn verify_mtag(raw: [u8]) -> bool {
     let hdr: (u64, u64, u64) = match tg_validate_header(raw) {
@@ -1193,34 +1561,19 @@ pub fn verify_mtag(raw: [u8]) -> bool {
         if next_ko < prev_ko || next_ko > tag_n {
             return false
         }
-        let prev_th: u64 = 0u64
-        let i: u64 = prev_ko
-        while i < next_ko {
-            let off: u64 = MTAG_HEADER_BYTES + i * MTAG_DEF_BYTES
-            let th: u64 = std.bytes.load_u64_le(raw, off)
-            if i > prev_ko && th <= prev_th {
-                return false
-            }
-            prev_th = th
-            let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
-            let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
-            if m_off > mem_n || m_len > mem_n - m_off {
-                return false
-            }
-            let prev_m: u64 = 0u64
-            let j: u64 = 0u64
-            while j < m_len {
-                let mv: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + j) * 8u64)
-                if j > 0u64 && mv <= prev_m {
-                    return false
-                }
-                prev_m = mv
-                j += 1u64
-            }
-            i += 1u64
+        if !tg_verify_def_range(raw, prev_ko, next_ko, mem_n, mem_base) {
+            return false
         }
         prev_ko = next_ko
         k += 1u64
     }
-    prev_ko == tag_n
+    let flags: u32 = std.bytes.load_u32_le(raw, 40u64)
+    let custom_end: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+    if (flags & MTAG_FLAG_CUSTOM) == 0u32 {
+        return prev_ko == tag_n && custom_end == 0u64
+    }
+    if custom_end <= prev_ko || custom_end != tag_n {
+        return false
+    }
+    tg_verify_def_range(raw, prev_ko, custom_end, mem_n, mem_base)
 }

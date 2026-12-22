@@ -1,0 +1,1156 @@
+namespace world_mirror
+
+// Canonical cross-mod transfer directory (`PortBus`) for Items, Fluids,
+// Energy (FE), and Chemicals keyed by `(dim, x, y, z, face, domain)` and
+// owned by `owner_mod_slot: u16`.
+//
+// Enables independent Tier-6 `.bmod` modules (such as LaserIO, Ender IO, RS2,
+// and Mekanism) plus vanilla hoppers (via `CMD_PORT_MIRROR_SYNC`) to exchange
+// resources with zero cross-mod compile-time dependencies, strict domain and
+// `meta_id` isolation, atomic simulate-before-commit transfers, clean
+// `unregister_mod` hot-reload eviction, and zero-allocation steady-state hot
+// paths (`@budget(max_heap_allocs: 0)`).
+
+/// `PortSlotDesc.kind`: chemical tank slot (gas, slurry, pigment, or infuse type).
+pub const PORT_KIND_CHEMICAL: u8 = 3u8
+
+/// `PortDesc.kind_mask` bit for `PORT_KIND_CHEMICAL`.
+pub const PORT_MASK_CHEMICAL: u8 = 1u8 << 3u8
+
+/// Default initial endpoint capacity for `PortBus.new()` (`128`).
+pub const DEFAULT_PORT_BUS_CAP: u64 = DEFAULT_PORT_CAP
+
+/// Maximum number of distinct `(dim, x, y, z, face, domain)` endpoints in one `PortBus` (`262,144`).
+pub const MAX_PORT_BUS_ENDPOINTS: u64 = MAX_PORTS * 4u64
+
+/// Mask of `PortSlotDesc.flags` bits honored by `PortBus` (`PORT_SLOT_FILTERED | PORT_SLOT_LOCKED`).
+priv const PB_ALLOWED_FLAGS: u32 = PORT_SLOT_FILTERED | PORT_SLOT_LOCKED
+
+/// Internal bit stored in `PortEndpointRecord.flags` while the key is queued in `dirty_keys`.
+priv const PB_FLAG_DIRTY: u32 = 1u32 << 31u32
+
+/// Minimum pre-allocated endpoint count for `PortBus.with_capacity`.
+priv const PB_MIN_CAP: u64 = 4u64
+
+/// Minimum `i32` coordinate (`-2,147,483,648`).
+priv const PB_I32_MIN: i32 = -2147483647i32 - 1i32
+
+/// Maximum `i32` coordinate (`2,147,483,647`).
+priv const PB_I32_MAX: i32 = 2147483647i32
+
+// ---------------------------------------------------------------------------
+// Domain, access, endpoint key, and coordinate helpers
+// ---------------------------------------------------------------------------
+
+/// Canonical cross-mod resource transfer domain for a `PortBus` endpoint.
+@repr(u8)
+@derive(Copy, Eq)
+pub enum PortDomain {
+    /// Discrete item stacks (`PORT_KIND_ITEM`, discriminant `0`).
+    Item,
+    /// Fluids measured in canonical units (`PORT_KIND_FLUID`, discriminant `1`).
+    Fluid,
+    /// Electrical or mechanical energy in FE (`PORT_KIND_ENERGY`, discriminant `2`).
+    Energy,
+    /// Chemicals such as gases, slurries, pigments, or infuse types (`PORT_KIND_CHEMICAL`, discriminant `3`).
+    Chemical,
+}
+
+/// Converts `domain` to its canonical wire discriminant (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn PortDomain.to_u8(domain: PortDomain) -> u8 {
+    match domain {
+        .Item => PORT_KIND_ITEM,
+        .Fluid => PORT_KIND_FLUID,
+        .Energy => PORT_KIND_ENERGY,
+        .Chemical => PORT_KIND_CHEMICAL,
+    }
+}
+
+/// Converts a raw discriminant (`0..=3`) into `PortDomain`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn PortDomain.from_u8(raw: u8) -> Option<PortDomain> {
+    if raw == PORT_KIND_ITEM {
+        .Some(PortDomain.Item)
+    } else if raw == PORT_KIND_FLUID {
+        .Some(PortDomain.Fluid)
+    } else if raw == PORT_KIND_ENERGY {
+        .Some(PortDomain.Energy)
+    } else if raw == PORT_KIND_CHEMICAL {
+        .Some(PortDomain.Chemical)
+    } else {
+        .None
+    }
+}
+
+/// Returns the single-bit `PORT_MASK_*` flag corresponding to `domain`.
+@budget(max_heap_allocs: 0)
+pub fn PortDomain.mask(domain: PortDomain) -> u8 {
+    1u8 << PortDomain.to_u8(domain)
+}
+
+/// Transfer direction policy controlling external insertion and extraction on a `PortBus` endpoint.
+@repr(u8)
+@derive(Copy, Eq)
+pub enum PortAccess {
+    /// Neither insertion nor extraction is permitted (`PORT_DIR_NONE`, `0`).
+    None,
+    /// External callers may insert into this endpoint (`PORT_DIR_INSERT`, `1`).
+    Insert,
+    /// External callers may extract from this endpoint (`PORT_DIR_EXTRACT`, `2`).
+    Extract,
+    /// External callers may both insert and extract (`PORT_DIR_BOTH`, `3`).
+    Both,
+}
+
+/// Converts `access` to its canonical `PORT_DIR_*` bitmask (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn PortAccess.to_u8(access: PortAccess) -> u8 {
+    match access {
+        .None => PORT_DIR_NONE,
+        .Insert => PORT_DIR_INSERT,
+        .Extract => PORT_DIR_EXTRACT,
+        .Both => PORT_DIR_BOTH,
+    }
+}
+
+/// Converts a raw `PORT_DIR_*` bitmask (`0..=3`) into `PortAccess`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn PortAccess.from_u8(raw: u8) -> Option<PortAccess> {
+    if raw == PORT_DIR_NONE {
+        .Some(PortAccess.None)
+    } else if raw == PORT_DIR_INSERT {
+        .Some(PortAccess.Insert)
+    } else if raw == PORT_DIR_EXTRACT {
+        .Some(PortAccess.Extract)
+    } else if raw == PORT_DIR_BOTH {
+        .Some(PortAccess.Both)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `access` permits external insertion (`Insert` or `Both`).
+@budget(max_heap_allocs: 0)
+pub fn PortAccess.allows_insert(access: PortAccess) -> bool {
+    (PortAccess.to_u8(access) & PORT_DIR_INSERT) != 0u8
+}
+
+/// Returns `true` when `access` permits external extraction (`Extract` or `Both`).
+@budget(max_heap_allocs: 0)
+pub fn PortAccess.allows_extract(access: PortAccess) -> bool {
+    (PortAccess.to_u8(access) & PORT_DIR_EXTRACT) != 0u8
+}
+
+/// Unique lookup key for one sided cross-mod endpoint registered in `PortBus`.
+///
+/// Keying on `(dim, x, y, z, face, domain)` allows a single block face to expose
+/// independent Item, Fluid, Energy, and Chemical endpoints while preserving strict
+/// domain isolation across transfers.
+@derive(Copy, Eq)
+pub struct PortEndpointKey {
+    /// Dimension identifier (`DIM_OVERWORLD`, `DIM_NETHER`, `DIM_END`, or custom).
+    pub dim: i32
+    /// Block X coordinate (east is positive).
+    pub x: i32
+    /// Block Y coordinate (up is positive).
+    pub y: i32
+    /// Block Z coordinate (south is positive).
+    pub z: i32
+    /// Exposed face (`FACE_DOWN..FACE_EAST`, or `FACE_NONE` for un-sided endpoints).
+    pub face: u8
+    /// Resource transfer domain (`Item`, `Fluid`, `Energy`, or `Chemical`).
+    pub domain: PortDomain
+}
+
+/// Constructs a `PortEndpointKey`.
+@budget(max_heap_allocs: 0)
+pub fn PortEndpointKey.new(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: PortDomain,
+) -> PortEndpointKey {
+    PortEndpointKey {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        face: face,
+        domain: domain,
+    }
+}
+
+/// Returns the deterministic 64-bit hash for `key`, extending `world_mirror`'s
+/// `SplitMix64` coordinate hash with the endpoint's `PortDomain` discriminant.
+@budget(max_heap_allocs: 0)
+pub fn PortEndpointKey.hash(key: PortEndpointKey) -> u64 {
+    let base: u64 = wm_hash5(key.dim, key.x, key.y, key.z, key.face)
+    std.rand.splitmix_mix(PortDomain.to_u8(key.domain).to_u64() ^ base)
+}
+
+/// Packs `(x, y, z)` into the canonical Minecraft 26/26/12 signed `BlockPos` bit
+/// layout (`x` in `63..38`, `z` in `37..12`, `y` in `11..0`), matching
+/// `prim.BlockPos.pack_u64` and `WorldEventGate.packBlockPos` for `wire.CMD_PORT_MIRROR_SYNC`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn pack_port_pos64(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = x.to_i64().to_u64() & 0x3FF_FFFFu64
+    let uz: u64 = z.to_i64().to_u64() & 0x3FF_FFFFu64
+    let uy: u64 = y.to_i64().to_u64() & 0xFFFu64
+    (ux << 38u64) | (uz << 12u64) | uy
+}
+
+/// Packs `key`'s `(x, y, z)` coordinate using `pack_port_pos64`.
+@budget(max_heap_allocs: 0)
+pub fn PortEndpointKey.pack_pos64(key: PortEndpointKey) -> u64 {
+    pack_port_pos64(key.x, key.y, key.z)
+}
+
+/// Returns the opposite canonical cube face (`Down <-> Up`, `North <-> South`,
+/// `West <-> East`), or `FACE_NONE` when `face >= FACE_COUNT`.
+@budget(max_heap_allocs: 0)
+pub fn opposite_face(face: u8) -> u8 {
+    if face < FACE_COUNT {
+        face ^ 1u8
+    } else {
+        FACE_NONE
+    }
+}
+
+priv fn pb_step_i32_checked(v: i32, delta: i32) -> Option<i32> {
+    if delta > 0i32 && v > PB_I32_MAX - delta {
+        return .None
+    }
+    if delta < 0i32 && v < PB_I32_MIN - delta {
+        return .None
+    }
+    .Some(v + delta)
+}
+
+priv fn pb_sat_step_i32(v: i32, delta: i32) -> i32 {
+    if delta > 0i32 && v > PB_I32_MAX - delta {
+        PB_I32_MAX
+    } else if delta < 0i32 && v < PB_I32_MIN - delta {
+        PB_I32_MIN
+    } else {
+        v + delta
+    }
+}
+
+priv fn pb_face_dx(face: u8) -> i32 {
+    if face == FACE_WEST {
+        -1i32
+    } else if face == FACE_EAST {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn pb_face_dy(face: u8) -> i32 {
+    if face == FACE_DOWN {
+        -1i32
+    } else if face == FACE_UP {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn pb_face_dz(face: u8) -> i32 {
+    if face == FACE_NORTH {
+        -1i32
+    } else if face == FACE_SOUTH {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn pb_neighbor_pos_checked(dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<(i32, i32, i32, i32)> {
+    if face >= FACE_COUNT {
+        return .None
+    }
+    let .Some(nx) = pb_step_i32_checked(x, pb_face_dx(face)) else {
+        return .None
+    }
+    let .Some(ny) = pb_step_i32_checked(y, pb_face_dy(face)) else {
+        return .None
+    }
+    let .Some(nz) = pb_step_i32_checked(z, pb_face_dz(face)) else {
+        return .None
+    }
+    .Some((dim, nx, ny, nz))
+}
+
+/// Returns `(dim, nx, ny, nz)` shifted by one block along canonical `face`
+/// (`FACE_DOWN..FACE_EAST`), saturating at `i32` limits to match `prim.BlockPos.offset`.
+///
+/// Returns `(dim, x, y, z)` unchanged when `face >= FACE_COUNT` (including `FACE_NONE`).
+@budget(max_heap_allocs: 0)
+pub fn neighbor_pos(dim: i32, x: i32, y: i32, z: i32, face: u8) -> (i32, i32, i32, i32) {
+    if face >= FACE_COUNT {
+        return (dim, x, y, z)
+    }
+    (
+        dim,
+        pb_sat_step_i32(x, pb_face_dx(face)),
+        pb_sat_step_i32(y, pb_face_dy(face)),
+        pb_sat_step_i32(z, pb_face_dz(face)),
+    )
+}
+
+/// Returns the opposing endpoint key on the adjacent block reached by stepping
+/// along `key.face`, or `.None` when `key.face >= FACE_COUNT` or the step overflows `i32`.
+@budget(max_heap_allocs: 0)
+pub fn PortEndpointKey.neighbor(key: PortEndpointKey) -> Option<PortEndpointKey> {
+    let .Some(np) = pb_neighbor_pos_checked(key.dim, key.x, key.y, key.z, key.face) else {
+        return .None
+    }
+    .Some(PortEndpointKey.new(np.0, np.1, np.2, np.3, opposite_face(key.face), key.domain))
+}
+
+// ---------------------------------------------------------------------------
+// Read-only endpoint view
+// ---------------------------------------------------------------------------
+
+/// Read-only by-value snapshot of one registered `PortBus` endpoint.
+///
+/// Exposed by queries so callers inspect neighbor capabilities and stored counts
+/// without ever gaining direct access to internal `PortBus` buffers.
+@derive(Copy, Eq)
+pub struct PortEndpointView {
+    /// Endpoint lookup key `(dim, x, y, z, face, domain)`.
+    pub key: PortEndpointKey
+    /// Owning mod slot identifier registered for this endpoint.
+    pub owner_mod_slot: u16
+    /// Transfer direction policy (`None`, `Insert`, `Extract`, or `Both`).
+    pub access: PortAccess
+    /// Slot flag bitmask (`PORT_SLOT_FILTERED`, `PORT_SLOT_LOCKED`).
+    pub flags: u32
+    /// Interned component metadata ID currently stored (or filtered when empty), or `0`.
+    pub meta_id: u32
+    /// Canonical resource hash currently stored (or filtered when empty), or `0`.
+    pub resource_hash: u64
+    /// Current stored quantity (`0 <= amount <= capacity`).
+    pub amount: i64
+    /// Maximum storable capacity (`>= 0`).
+    pub capacity: i64
+    /// Monotonic non-zero revision counter incremented on every state mutation.
+    pub generation: u64
+}
+
+/// Converts `view` into a `PortSlotDesc` at `slot_index` ready for `encode_port_mirror_sync`
+/// (`wire.CMD_PORT_MIRROR_SYNC`).
+@budget(max_heap_allocs: 0)
+pub fn PortEndpointView.to_slot_desc(view: PortEndpointView, slot_index: u16) -> PortSlotDesc {
+    let gen32: u32 = (view.generation & 0xFFFF_FFFFu64).to_u32()
+    PortSlotDesc {
+        slot_index: slot_index,
+        kind: PortDomain.to_u8(view.key.domain),
+        access: PortAccess.to_u8(view.access),
+        flags: view.flags,
+        resource_hash: view.resource_hash,
+        amount: view.amount,
+        capacity: view.capacity,
+        meta_id: view.meta_id,
+        generation: if view.generation != 0u64 && gen32 == 0u32 { 1u32 } else { gen32 },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal storage records and helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pb_next_gen(cur: u64) -> u64 {
+    let n: u64 = cur + 1u64
+    if n == 0u64 { 1u64 } else { n }
+}
+
+priv fn pb_empty_key() -> PortEndpointKey {
+    PortEndpointKey.new(0i32, 0i32, 0i32, 0i32, FACE_DOWN, PortDomain.Item)
+}
+
+@derive(Copy, Eq)
+priv struct PortEndpointRecord {
+    /// Lookup key `(dim, x, y, z, face, domain)`.
+    pub key: PortEndpointKey
+    /// Owning mod slot identifier.
+    pub owner_mod_slot: u16
+    /// Transfer direction policy.
+    pub access: PortAccess
+    /// Public flags (`PB_ALLOWED_FLAGS`) plus internal `PB_FLAG_DIRTY` bit.
+    pub flags: u32
+    /// Interned component metadata ID currently stored (or filtered when empty), or `0`.
+    pub meta_id: u32
+    /// Canonical resource hash currently stored (or filtered when empty), or `0`.
+    pub resource_hash: u64
+    /// Current stored amount (`0 <= amount <= capacity`).
+    pub amount: i64
+    /// Maximum storable capacity (`>= 0`).
+    pub capacity: i64
+    /// Monotonic non-zero revision counter.
+    pub generation: u64
+}
+
+priv fn pb_empty_record() -> PortEndpointRecord {
+    PortEndpointRecord {
+        key: pb_empty_key(),
+        owner_mod_slot: 0u16,
+        access: PortAccess.None,
+        flags: 0u32,
+        meta_id: 0u32,
+        resource_hash: 0u64,
+        amount: 0i64,
+        capacity: 0i64,
+        generation: 0u64,
+    }
+}
+
+priv fn pb_record_to_view(r: PortEndpointRecord) -> PortEndpointView {
+    PortEndpointView {
+        key: r.key,
+        owner_mod_slot: r.owner_mod_slot,
+        access: r.access,
+        flags: r.flags & PB_ALLOWED_FLAGS,
+        meta_id: r.meta_id,
+        resource_hash: r.resource_hash,
+        amount: r.amount,
+        capacity: r.capacity,
+        generation: r.generation,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PortBusIndexSlot {
+    /// Lookup key stored in this bucket when `occupied != 0`.
+    pub key: PortEndpointKey
+    /// Occupancy flag (`0` empty, `1` occupied).
+    pub occupied: u8
+    /// Dense index inside `PortBus.endpoints[0..count]`.
+    pub dense_idx: u32
+}
+
+priv fn pb_empty_index_slot() -> PortBusIndexSlot {
+    PortBusIndexSlot {
+        key: pb_empty_key(),
+        occupied: 0u8,
+        dense_idx: 0u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PortBus (open-addressed directory, backward-shift delete, dirty ring)
+// ---------------------------------------------------------------------------
+
+/// Canonical cross-mod transfer directory mapping `(dim, x, y, z, face, domain)`
+/// endpoints and `owner_mod_slot` ownership to bounded, domain-isolated buffers.
+///
+/// Uses dense `endpoints`, an open-addressed hash table kept at load factor `<= 0.5`
+/// with tombstone-free backward-shift deletion, and a deduplicated power-of-two dirty
+/// ring buffer feeding `wire.CMD_PORT_MIRROR_SYNC` updates to `HostCoreRuntime`.
+/// All lookups, transfers, removals, and dirty drains run with zero heap allocations.
+pub struct PortBus {
+    /// Dense live endpoint records in indices `0..count`.
+    priv endpoints: Vec<PortEndpointRecord>
+    /// Number of active registered endpoints.
+    priv count: u64
+    /// Open-addressed `PortEndpointKey -> dense_idx` table (power-of-two length).
+    priv index: Vec<PortBusIndexSlot>
+    /// Bitmask `index.len() - 1`.
+    priv index_mask: u64
+    /// Power-of-two FIFO ring buffer of endpoint keys awaiting `CMD_PORT_MIRROR_SYNC`.
+    priv dirty_keys: Vec<PortEndpointKey>
+    /// Bitmask `dirty_keys.len() - 1`.
+    priv dirty_mask: u64
+    /// Read cursor inside `dirty_keys`.
+    priv dirty_head: u64
+    /// Number of queued entries currently held in `dirty_keys`.
+    priv dirty_len: u64
+    /// Set to `true` if a dirty notification arrived while `dirty_keys` was full.
+    priv dirty_overflowed: bool
+    /// Monotonic global generation counter (never `0` once incremented).
+    priv next_gen: u64
+}
+
+/// Creates an empty `PortBus` with default initial capacity (`DEFAULT_PORT_BUS_CAP`).
+pub fn PortBus.new() -> PortBus {
+    PortBus.with_capacity(DEFAULT_PORT_BUS_CAP)
+}
+
+/// Creates an empty `PortBus` pre-sized for at least `min_ports` endpoints without
+/// rehashing (clamped to `4..=MAX_PORT_BUS_ENDPOINTS`).
+pub fn PortBus.with_capacity(min_ports: u64) -> PortBus {
+    let pc: u64 = wm_clamp_u64(min_ports, PB_MIN_CAP, MAX_PORT_BUS_ENDPOINTS)
+    let ic: u64 = wm_next_pow2(pc * 2u64, PB_MIN_CAP * 2u64, MAX_PORT_BUS_ENDPOINTS * 2u64)
+    PortBus {
+        endpoints: Vec.filled<PortEndpointRecord>(pc, pb_empty_record()),
+        count: 0u64,
+        index: Vec.filled<PortBusIndexSlot>(ic, pb_empty_index_slot()),
+        index_mask: ic - 1u64,
+        dirty_keys: Vec.filled<PortEndpointKey>(ic, pb_empty_key()),
+        dirty_mask: ic - 1u64,
+        dirty_head: 0u64,
+        dirty_len: 0u64,
+        dirty_overflowed: false,
+        next_gen: 0u64,
+    }
+}
+
+/// Returns the number of active registered endpoints in `bus`.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.len(bus: PortBus) -> u64 {
+    bus.count
+}
+
+/// Returns the number of queued dirty endpoint entries currently pending in `bus`.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.dirty_len(bus: PortBus) -> u64 {
+    bus.dirty_len
+}
+
+/// Returns `true` if `bus`'s dirty ring dropped a notification because it filled
+/// between drains, signaling that the host should perform a full port-mirror resync.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.dirty_overflow(bus: PortBus) -> bool {
+    bus.dirty_overflowed
+}
+
+/// Returns the current `dirty_overflow` flag and resets it to `false`.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.take_dirty_overflow(mut bus: PortBus) -> bool {
+    let was: bool = bus.dirty_overflowed
+    bus.dirty_overflowed = false
+    was
+}
+
+priv fn pb_find_index(bus: PortBus, key: PortEndpointKey) -> Option<u64> {
+    let cap: u64 = bus.index.len()
+    let mask: u64 = bus.index_mask
+    let idx: u64 = PortEndpointKey.hash(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let slot: PortBusIndexSlot = bus.index[idx]
+        if slot.occupied == 0u8 {
+            return .None
+        }
+        if slot.key == key {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn pb_rehash_index(mut bus: PortBus, new_cap: u64) {
+    let new_mask: u64 = new_cap - 1u64
+    let next: Vec<PortBusIndexSlot> = Vec.filled<PortBusIndexSlot>(new_cap, pb_empty_index_slot())
+    let old_cap: u64 = bus.index.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        let slot: PortBusIndexSlot = bus.index[i]
+        if slot.occupied != 0u8 {
+            let idx: u64 = PortEndpointKey.hash(slot.key) & new_mask
+            while next[idx].occupied != 0u8 {
+                idx = (idx + 1u64) & new_mask
+            }
+            next[idx] = slot
+        }
+        i += 1u64
+    }
+    bus.index = move next
+    bus.index_mask = new_mask
+}
+
+priv fn pb_grow_dirty_ring(mut bus: PortBus, new_cap: u64) {
+    let next: Vec<PortEndpointKey> = Vec.filled<PortEndpointKey>(new_cap, pb_empty_key())
+    let i: u64 = 0u64
+    while i < bus.dirty_len {
+        let src: u64 = (bus.dirty_head + i) & bus.dirty_mask
+        next[i] = bus.dirty_keys[src]
+        i += 1u64
+    }
+    bus.dirty_keys = move next
+    bus.dirty_mask = new_cap - 1u64
+    bus.dirty_head = 0u64
+}
+
+priv fn pb_ensure_endpoint_cap(mut bus: PortBus) {
+    if bus.count >= bus.endpoints.len() {
+        let doubled: u64 = bus.endpoints.len() * 2u64
+        let new_cap: u64 = wm_clamp_u64(doubled, PB_MIN_CAP, MAX_PORT_BUS_ENDPOINTS)
+        let add: u64 = new_cap - bus.endpoints.len()
+        bus.endpoints.reserve(add)
+        let k: u64 = 0u64
+        while k < add {
+            bus.endpoints.push(pb_empty_record())
+            k += 1u64
+        }
+    }
+    if (bus.count + 1u64) * 2u64 > bus.index.len() {
+        let new_ic: u64 = wm_next_pow2(bus.index.len() * 2u64, PB_MIN_CAP * 2u64, MAX_PORT_BUS_ENDPOINTS * 2u64)
+        pb_rehash_index(mut bus, new_ic)
+    }
+    let want_dirty: u64 = bus.endpoints.len() * 2u64
+    if want_dirty > bus.dirty_keys.len() {
+        let new_dc: u64 = wm_next_pow2(want_dirty, PB_MIN_CAP * 2u64, MAX_PORT_BUS_ENDPOINTS * 2u64)
+        pb_grow_dirty_ring(mut bus, new_dc)
+    }
+}
+
+priv fn pb_remove_index_at(mut bus: PortBus, hole: u64) {
+    let cap: u64 = bus.index.len()
+    let mask: u64 = bus.index_mask
+    let cur: u64 = hole
+    let next: u64 = (cur + 1u64) & mask
+    while bus.index[next].occupied != 0u8 {
+        let slot: PortBusIndexSlot = bus.index[next]
+        let home: u64 = PortEndpointKey.hash(slot.key) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) < wm_cyclic_dist(next, home, cap, mask) {
+            bus.index[cur] = slot
+            cur = next
+        }
+        next = (next + 1u64) & mask
+    }
+    bus.index[cur] = pb_empty_index_slot()
+}
+
+priv fn pb_push_dirty_key(mut bus: PortBus, key: PortEndpointKey) -> bool {
+    if bus.dirty_len >= bus.dirty_keys.len() {
+        bus.dirty_overflowed = true
+        return false
+    }
+    let tail: u64 = (bus.dirty_head + bus.dirty_len) & bus.dirty_mask
+    bus.dirty_keys[tail] = key
+    bus.dirty_len += 1u64
+    true
+}
+
+priv fn pb_mark_dirty_live(mut bus: PortBus, du: u64) {
+    if (bus.endpoints[du].flags & PB_FLAG_DIRTY) != 0u32 {
+        return
+    }
+    if pb_push_dirty_key(mut bus, bus.endpoints[du].key) {
+        bus.endpoints[du].flags = bus.endpoints[du].flags | PB_FLAG_DIRTY
+    }
+}
+
+priv fn pb_mark_dirty_removed(mut bus: PortBus, key: PortEndpointKey, was_dirty: bool) {
+    if was_dirty {
+        return
+    }
+    let _queued: bool = pb_push_dirty_key(mut bus, key)
+}
+
+priv fn pb_remove_dense(mut bus: PortBus, du: u64) {
+    let victim: PortEndpointRecord = bus.endpoints[du]
+    let was_dirty: bool = (victim.flags & PB_FLAG_DIRTY) != 0u32
+    if pb_find_index(bus, victim.key) is .Some(ii) {
+        pb_remove_index_at(mut bus, ii)
+    }
+    bus.count -= 1u64
+    let last_u: u64 = bus.count
+    if du != last_u {
+        let moved: PortEndpointRecord = bus.endpoints[last_u]
+        bus.endpoints[du] = moved
+        if pb_find_index(bus, moved.key) is .Some(mii) {
+            bus.index[mii].dense_idx = du.to_u32()
+        }
+    }
+    bus.endpoints[last_u] = pb_empty_record()
+    pb_mark_dirty_removed(mut bus, victim.key, was_dirty)
+}
+
+priv fn pb_can_insert_amount(
+    r: PortEndpointRecord,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) -> i64 {
+    if amount <= 0i64 || resource_hash == 0u64 {
+        return 0i64
+    }
+    if !PortAccess.allows_insert(r.access) || (r.flags & PORT_SLOT_LOCKED) != 0u32 {
+        return 0i64
+    }
+    if r.capacity <= 0i64 || r.amount >= r.capacity {
+        return 0i64
+    }
+    if r.amount > 0i64 {
+        if r.resource_hash != resource_hash || r.meta_id != meta_id {
+            return 0i64
+        }
+    } else if (r.flags & PORT_SLOT_FILTERED) != 0u32 && r.resource_hash != 0u64 {
+        if r.resource_hash != resource_hash || r.meta_id != meta_id {
+            return 0i64
+        }
+    }
+    let space: i64 = r.capacity - r.amount
+    if amount < space { amount } else { space }
+}
+
+priv fn pb_can_extract_amount(
+    r: PortEndpointRecord,
+    resource_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+) -> i64 {
+    if max_amount <= 0i64 || resource_hash == 0u64 {
+        return 0i64
+    }
+    if !PortAccess.allows_extract(r.access) || (r.flags & PORT_SLOT_LOCKED) != 0u32 {
+        return 0i64
+    }
+    if r.amount <= 0i64 || r.resource_hash != resource_hash || r.meta_id != meta_id {
+        return 0i64
+    }
+    if max_amount < r.amount { max_amount } else { r.amount }
+}
+
+priv fn pb_commit_insert(
+    mut bus: PortBus,
+    du: u64,
+    resource_hash: u64,
+    meta_id: u32,
+    accepted: i64,
+    gen: u64,
+) {
+    if bus.endpoints[du].amount == 0i64 {
+        bus.endpoints[du].resource_hash = resource_hash
+        bus.endpoints[du].meta_id = meta_id
+    }
+    bus.endpoints[du].amount += accepted
+    bus.endpoints[du].generation = gen
+    pb_mark_dirty_live(mut bus, du)
+}
+
+priv fn pb_commit_extract(mut bus: PortBus, du: u64, taken: i64, gen: u64) {
+    bus.endpoints[du].amount -= taken
+    if bus.endpoints[du].amount == 0i64 && (bus.endpoints[du].flags & PORT_SLOT_FILTERED) == 0u32 {
+        bus.endpoints[du].resource_hash = 0u64
+        bus.endpoints[du].meta_id = 0u32
+    }
+    bus.endpoints[du].generation = gen
+    pb_mark_dirty_live(mut bus, du)
+}
+
+// ---------------------------------------------------------------------------
+// Public PortBus operations
+// ---------------------------------------------------------------------------
+
+/// Registers a new endpoint at `key` owned by `owner_mod_slot`, or updates an
+/// existing endpoint in place when it is already owned by the same `owner_mod_slot`.
+///
+/// Rejects invalid `key.face` (outside `0..6` and `!= FACE_NONE`), negative `amount`
+/// or `capacity`, `amount > capacity`, `amount > 0` with `resource_hash == 0`,
+/// ownership collisions with a different `owner_mod_slot`, or capacity exhaustion
+/// past `MAX_PORT_BUS_ENDPOINTS`. Failed calls never modify `bus` or increment
+/// its generation counter.
+///
+/// When `amount == 0` and `PORT_SLOT_FILTERED` is unset, `resource_hash` and
+/// `meta_id` are normalized to `0`.
+pub fn PortBus.register_port(
+    mut bus: PortBus,
+    key: PortEndpointKey,
+    owner_mod_slot: u16,
+    access: PortAccess,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    capacity: i64,
+    flags: u32,
+) -> bool {
+    if !port_valid_side(key.face) {
+        return false
+    }
+    if amount < 0i64 || capacity < 0i64 || amount > capacity {
+        return false
+    }
+    if amount > 0i64 && resource_hash == 0u64 {
+        return false
+    }
+    let clean_flags: u32 = flags & PB_ALLOWED_FLAGS
+    let keep_identity: bool = amount > 0i64 || (clean_flags & PORT_SLOT_FILTERED) != 0u32
+    let clean_hash: u64 = if keep_identity { resource_hash } else { 0u64 }
+    let clean_meta: u32 = if keep_identity { meta_id } else { 0u32 }
+
+    if pb_find_index(bus, key) is .Some(ii) {
+        let du: u64 = bus.index[ii].dense_idx.to_u64()
+        if bus.endpoints[du].owner_mod_slot != owner_mod_slot {
+            return false
+        }
+        bus.next_gen = pb_next_gen(bus.next_gen)
+        let gen: u64 = bus.next_gen
+        let prev_dirty: u32 = bus.endpoints[du].flags & PB_FLAG_DIRTY
+        bus.endpoints[du].access = access
+        bus.endpoints[du].flags = clean_flags | prev_dirty
+        bus.endpoints[du].meta_id = clean_meta
+        bus.endpoints[du].resource_hash = clean_hash
+        bus.endpoints[du].amount = amount
+        bus.endpoints[du].capacity = capacity
+        bus.endpoints[du].generation = gen
+        pb_mark_dirty_live(mut bus, du)
+        return true
+    }
+
+    if bus.count >= MAX_PORT_BUS_ENDPOINTS {
+        return false
+    }
+    pb_ensure_endpoint_cap(mut bus)
+
+    bus.next_gen = pb_next_gen(bus.next_gen)
+    let gen: u64 = bus.next_gen
+    let du: u64 = bus.count
+    bus.count += 1u64
+    bus.endpoints[du] = PortEndpointRecord {
+        key: key,
+        owner_mod_slot: owner_mod_slot,
+        access: access,
+        flags: clean_flags,
+        meta_id: clean_meta,
+        resource_hash: clean_hash,
+        amount: amount,
+        capacity: capacity,
+        generation: gen,
+    }
+    let mask: u64 = bus.index_mask
+    let idx: u64 = PortEndpointKey.hash(key) & mask
+    while bus.index[idx].occupied != 0u8 {
+        idx = (idx + 1u64) & mask
+    }
+    bus.index[idx] = PortBusIndexSlot {
+        key: key,
+        occupied: 1u8,
+        dense_idx: du.to_u32(),
+    }
+    pb_mark_dirty_live(mut bus, du)
+    true
+}
+
+/// Unregisters the endpoint at `key` and queues `key` for dirty-endpoint sync
+/// (so the host can remove it with `PORT_SYNC_FLAG_REMOVE`). Returns `true` if removed.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.unregister_port(mut bus: PortBus, key: PortEndpointKey) -> bool {
+    let .Some(ii) = pb_find_index(bus, key) else {
+        return false
+    }
+    pb_remove_dense(mut bus, bus.index[ii].dense_idx.to_u64())
+    true
+}
+
+/// Evicts every endpoint owned by `owner_mod_slot` across all dimensions and domains
+/// for clean mod unload or hot reload, queueing each removed key for dirty sync.
+/// Returns the number of endpoints removed.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.unregister_mod(mut bus: PortBus, owner_mod_slot: u16) -> u64 {
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bus.count {
+        if bus.endpoints[i].owner_mod_slot == owner_mod_slot {
+            pb_remove_dense(mut bus, i)
+            removed += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Returns a read-only `PortEndpointView` for `key`, or `.None` if absent.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.get_port(bus: PortBus, key: PortEndpointKey) -> Option<PortEndpointView> {
+    if !port_valid_side(key.face) {
+        return .None
+    }
+    let .Some(ii) = pb_find_index(bus, key) else {
+        return .None
+    }
+    .Some(pb_record_to_view(bus.endpoints[bus.index[ii].dense_idx.to_u64()]))
+}
+
+/// Queries the adjacent block reached from `(dim, x, y, z)` along `face` for a
+/// matching `domain` endpoint, returning a by-value `PortEndpointView` without
+/// exposing internal buffers.
+///
+/// Checks the neighbor's `opposite_face(face)` first; if no sided endpoint is
+/// registered there, falls back to the neighbor's un-sided `FACE_NONE` endpoint.
+/// Returns `.None` when `face >= FACE_COUNT` or the neighbor coordinate overflows `i32`.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.query_neighbor_ports(
+    bus: PortBus,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: PortDomain,
+) -> Option<PortEndpointView> {
+    let .Some(np) = pb_neighbor_pos_checked(dim, x, y, z, face) else {
+        return .None
+    }
+    let sided_key: PortEndpointKey = PortEndpointKey.new(np.0, np.1, np.2, np.3, opposite_face(face), domain)
+    if pb_find_index(bus, sided_key) is .Some(ii) {
+        return .Some(pb_record_to_view(bus.endpoints[bus.index[ii].dense_idx.to_u64()]))
+    }
+    let unsided_key: PortEndpointKey = PortEndpointKey.new(np.0, np.1, np.2, np.3, FACE_NONE, domain)
+    if pb_find_index(bus, unsided_key) is .Some(ui) {
+        return .Some(pb_record_to_view(bus.endpoints[bus.index[ui].dense_idx.to_u64()]))
+    }
+    .None
+}
+
+/// Attempts to insert up to `amount` units of `(resource_hash, meta_id)` into `key`.
+///
+/// Enforces `PortAccess.Insert`/`Both`, `PORT_SLOT_LOCKED`, `capacity`, exact
+/// `key.domain` match, and exact `(resource_hash, meta_id)` stacking. Returns the
+/// accepted quantity (`0` when rejected or full). When `simulate` is `true`, leaves
+/// endpoint state, `generation`, and dirty tracking completely untouched.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.insert(
+    mut bus: PortBus,
+    key: PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || resource_hash == 0u64 || !port_valid_side(key.face) {
+        return 0i64
+    }
+    let .Some(ii) = pb_find_index(bus, key) else {
+        return 0i64
+    }
+    let du: u64 = bus.index[ii].dense_idx.to_u64()
+    let accepted: i64 = pb_can_insert_amount(bus.endpoints[du], resource_hash, meta_id, amount)
+    if accepted <= 0i64 || simulate {
+        return accepted
+    }
+    bus.next_gen = pb_next_gen(bus.next_gen)
+    pb_commit_insert(mut bus, du, resource_hash, meta_id, accepted, bus.next_gen)
+    accepted
+}
+
+/// Attempts to extract up to `max_amount` units of `(resource_hash, meta_id)` from `key`.
+///
+/// Enforces `PortAccess.Extract`/`Both`, `PORT_SLOT_LOCKED`, exact `key.domain` match,
+/// and exact `(resource_hash, meta_id)` equality. Returns the extracted quantity (`0`
+/// when rejected or empty). When `simulate` is `true`, leaves endpoint state,
+/// `generation`, and dirty tracking completely untouched.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.extract(
+    mut bus: PortBus,
+    key: PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+    simulate: bool,
+) -> i64 {
+    if max_amount <= 0i64 || resource_hash == 0u64 || !port_valid_side(key.face) {
+        return 0i64
+    }
+    let .Some(ii) = pb_find_index(bus, key) else {
+        return 0i64
+    }
+    let du: u64 = bus.index[ii].dense_idx.to_u64()
+    let taken: i64 = pb_can_extract_amount(bus.endpoints[du], resource_hash, meta_id, max_amount)
+    if taken <= 0i64 || simulate {
+        return taken
+    }
+    bus.next_gen = pb_next_gen(bus.next_gen)
+    pb_commit_extract(mut bus, du, taken, bus.next_gen)
+    taken
+}
+
+/// Atomically transfers up to `max_amount` units of `(resource_hash, meta_id)` from
+/// `src_key` to `dst_key` using simulate-before-commit across any pair of distinct
+/// endpoints (including distinct `owner_mod_slot`s).
+///
+/// Rejects `max_amount <= 0`, `resource_hash == 0`, mismatched domains, self-transfers
+/// (`src_key == dst_key`), invalid faces, or incompatible access/filters/metadata.
+/// On success, commits the exact agreed quantity to both endpoints with a single new
+/// monotonic `generation` and records both endpoints dirty for `CMD_PORT_MIRROR_SYNC`,
+/// guaranteeing zero duplication and zero voided resources.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.transfer(
+    mut bus: PortBus,
+    src_key: PortEndpointKey,
+    dst_key: PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+) -> i64 {
+    if max_amount <= 0i64 || resource_hash == 0u64 {
+        return 0i64
+    }
+    if src_key.domain != dst_key.domain || src_key == dst_key {
+        return 0i64
+    }
+    if !port_valid_side(src_key.face) || !port_valid_side(dst_key.face) {
+        return 0i64
+    }
+    let .Some(si) = pb_find_index(bus, src_key) else {
+        return 0i64
+    }
+    let .Some(di) = pb_find_index(bus, dst_key) else {
+        return 0i64
+    }
+    let sdu: u64 = bus.index[si].dense_idx.to_u64()
+    let ddu: u64 = bus.index[di].dense_idx.to_u64()
+    if sdu == ddu {
+        return 0i64
+    }
+
+    // Simulate both sides before committing either mutation.
+    let avail: i64 = pb_can_extract_amount(bus.endpoints[sdu], resource_hash, meta_id, max_amount)
+    if avail <= 0i64 {
+        return 0i64
+    }
+    let moved: i64 = pb_can_insert_amount(bus.endpoints[ddu], resource_hash, meta_id, avail)
+    if moved <= 0i64 {
+        return 0i64
+    }
+    let verify_src: i64 = pb_can_extract_amount(bus.endpoints[sdu], resource_hash, meta_id, moved)
+    if verify_src != moved {
+        return 0i64
+    }
+
+    bus.next_gen = pb_next_gen(bus.next_gen)
+    let gen: u64 = bus.next_gen
+    pb_commit_extract(mut bus, sdu, moved, gen)
+    pb_commit_insert(mut bus, ddu, resource_hash, meta_id, moved, gen)
+    moved
+}
+
+/// Drains up to `out.len()` dirty endpoint keys in FIFO order for host mirror sync
+/// (`wire.CMD_PORT_MIRROR_SYNC`), clearing the dirty bit on each drained live endpoint
+/// and returning the number of keys written.
+///
+/// For each drained key, callers look up `PortBus.get_port`: `.Some(view)` carries the
+/// latest state, while `.None` signals removal (`PORT_SYNC_FLAG_REMOVE`).
+@budget(max_heap_allocs: 0)
+pub fn PortBus.drain_dirty_endpoints(mut bus: PortBus, mut out: [PortEndpointKey]) -> u64 {
+    let wrote: u64 = 0u64
+    while wrote < out.len() && bus.dirty_len > 0u64 {
+        let k: PortEndpointKey = bus.dirty_keys[bus.dirty_head]
+        bus.dirty_head = (bus.dirty_head + 1u64) & bus.dirty_mask
+        bus.dirty_len -= 1u64
+        let emit: bool = if pb_find_index(bus, k) is .Some(ii) {
+            let du: u64 = bus.index[ii].dense_idx.to_u64()
+            if (bus.endpoints[du].flags & PB_FLAG_DIRTY) == 0u32 {
+                false
+            } else {
+                bus.endpoints[du].flags = bus.endpoints[du].flags & PB_ALLOWED_FLAGS
+                true
+            }
+        } else {
+            true
+        }
+        if emit {
+            out[wrote] = k
+            wrote += 1u64
+        }
+    }
+    wrote
+}
+
+/// Removes all registered endpoints in dimension `dim`, queueing each removed key
+/// for dirty sync, and returns the number of endpoints removed.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.clear_dimension(mut bus: PortBus, dim: i32) -> u64 {
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bus.count {
+        if bus.endpoints[i].key.dim == dim {
+            pb_remove_dense(mut bus, i)
+            removed += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Removes all registered endpoints and resets dirty-queue state while preserving
+/// allocated backing storage.
+@budget(max_heap_allocs: 0)
+pub fn PortBus.clear(mut bus: PortBus) {
+    let i: u64 = 0u64
+    while i < bus.index.len() {
+        bus.index[i] = pb_empty_index_slot()
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < bus.count {
+        bus.endpoints[j] = pb_empty_record()
+        j += 1u64
+    }
+    bus.count = 0u64
+    bus.dirty_head = 0u64
+    bus.dirty_len = 0u64
+    bus.dirty_overflowed = false
+}
+
+/// Internal invariant checker used by unit and property tests.
+priv fn pb_check_invariants(bus: PortBus) -> bool {
+    let icap: u64 = bus.index.len()
+    if icap == 0u64 || (icap & (icap - 1u64)) != 0u64 || bus.index_mask != icap - 1u64 {
+        return false
+    }
+    let dcap: u64 = bus.dirty_keys.len()
+    if dcap == 0u64 || (dcap & (dcap - 1u64)) != 0u64 || bus.dirty_mask != dcap - 1u64 {
+        return false
+    }
+    if bus.dirty_head >= dcap || bus.dirty_len > dcap {
+        return false
+    }
+    if bus.count > bus.endpoints.len() || bus.count * 2u64 > icap {
+        return false
+    }
+    let seen: u64 = 0u64
+    let dirty_live: u64 = 0u64
+    let i: u64 = 0u64
+    while i < icap {
+        let slot: PortBusIndexSlot = bus.index[i]
+        if slot.occupied != 0u8 {
+            let du: u64 = slot.dense_idx.to_u64()
+            if du >= bus.count {
+                return false
+            }
+            let r: PortEndpointRecord = bus.endpoints[du]
+            if r.key != slot.key || !port_valid_side(r.key.face) {
+                return false
+            }
+            if r.amount < 0i64 || r.capacity < 0i64 || r.amount > r.capacity {
+                return false
+            }
+            if r.amount > 0i64 && r.resource_hash == 0u64 {
+                return false
+            }
+            if r.amount == 0i64 && (r.flags & PORT_SLOT_FILTERED) == 0u32 {
+                if r.resource_hash != 0u64 || r.meta_id != 0u32 {
+                    return false
+                }
+            }
+            if r.generation == 0u64 || r.generation > bus.next_gen {
+                return false
+            }
+            let .Some(found) = pb_find_index(bus, slot.key) else {
+                return false
+            }
+            if found != i {
+                return false
+            }
+            if (r.flags & PB_FLAG_DIRTY) != 0u32 {
+                dirty_live += 1u64
+            }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    seen == bus.count && dirty_live <= bus.dirty_len
+}

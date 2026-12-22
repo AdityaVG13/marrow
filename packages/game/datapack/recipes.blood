@@ -629,8 +629,131 @@ priv fn rc_scan_route(cur: std.json.Cursor, depth: u64, in_ing: bool, loaded_mod
     }
 }
 
-/// Classifies a raw recipe JSON document for `26.1.2` routing, checking `mod_loaded`
-/// strictly against `loaded_mods` (with zero hardcoded mod identifiers).
+priv fn rc_is_tag_condition_type(ty: [u8]) -> bool {
+    std.bytes.eq(ty, "neoforge:tag_empty")
+        || std.bytes.eq(ty, "forge:tag_empty")
+        || std.bytes.eq(ty, "fabric:tags_populated")
+        || std.bytes.eq(ty, "fabric:item_tags_populated")
+}
+
+priv fn rc_cond_has_tag_empty(cur: std.json.Cursor, depth: u64) -> bool {
+    if depth >= RC_MAX_COND_DEPTH {
+        return true
+    }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return true }
+    if kind is .Array {
+        let it: std.json.Cursor = cur
+        loop {
+            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return true }
+            match el_opt {
+                .None => return false,
+                .Some(el) => {
+                    if rc_cond_has_tag_empty(el, depth + 1u64) {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    if kind is .Object {
+        let it: std.json.Cursor = cur
+        loop {
+            let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return true }
+            match f_opt {
+                .None => return false,
+                .Some(f) => {
+                    if f.key_eq("type") || f.key_eq("condition") {
+                        let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return true }
+                        if vk is .Str {
+                            let ty: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return true }
+                            if rc_is_tag_condition_type(ty) {
+                                return true
+                            }
+                        }
+                    }
+                    if rc_cond_has_tag_empty(f.value, depth + 1u64) {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    false
+}
+
+priv fn rc_cond_array_has_unknown(arr: std.json.Cursor, depth: u64) -> bool {
+    if depth >= RC_MAX_COND_DEPTH {
+        return true
+    }
+    let kind: std.json.Kind = try { arr.kind()? } catch { std.json.Bad { .. } => return true }
+    if !(kind is .Array) {
+        return true
+    }
+    let it: std.json.Cursor = arr
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return true }
+        match el_opt {
+            .None => return false,
+            .Some(el) => {
+                if rc_cond_node_has_unknown(el, depth + 1u64) {
+                    return true
+                }
+            },
+        }
+    }
+}
+
+priv fn rc_cond_node_has_unknown(cur: std.json.Cursor, depth: u64) -> bool {
+    if depth >= RC_MAX_COND_DEPTH {
+        return true
+    }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return true }
+    if !(kind is .Object) {
+        return true
+    }
+    let ty: str = match (try { cur.opt_str("type")? } catch { std.json.Bad { .. } => return true }) {
+        .Some(s) => s,
+        .None => return true,
+    }
+    let name: [u8] = match rc_strip_cond_ns(ty) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    if std.bytes.eq(name, "true") || std.bytes.eq(name, "false") || std.bytes.eq(name, "mod_loaded") {
+        return false
+    }
+    if std.bytes.eq(name, "not") {
+        return match (try { cur.opt_field("value")? } catch { std.json.Bad { .. } => return true }) {
+            .Some(vc) => rc_cond_node_has_unknown(vc, depth + 1u64),
+            .None => true,
+        }
+    }
+    if std.bytes.eq(name, "and") || std.bytes.eq(name, "or") {
+        return match (try { cur.opt_field("values")? } catch { std.json.Bad { .. } => return true }) {
+            .Some(vc) => rc_cond_array_has_unknown(vc, depth + 1u64),
+            .None => true,
+        }
+    }
+    true
+}
+
+priv fn rc_conditions_allow_vanilla(arr: std.json.Cursor, loaded_mods: [u64]) -> bool {
+    let kind: std.json.Kind = try { arr.kind()? } catch { std.json.Bad { .. } => return false }
+    if !(kind is .Array) {
+        return false
+    }
+    if rc_cond_has_tag_empty(arr, 0u64) || rc_cond_array_has_unknown(arr, 0u64) {
+        return false
+    }
+    let arr_raw: [u8] = try { arr.raw()? } catch { std.json.Bad { .. } => return false }
+    let empty_mtag: [u8; 0] = []
+    eval_conditions_json(arr_raw, loaded_mods, empty_mtag[0u64..0u64])
+}
+
+/// Classifies a raw recipe JSON document for `26.1.2` routing, inspecting
+/// `neoforge:conditions`, `forge:conditions`, and `fabric:load_conditions` strictly
+/// against `loaded_mods` via `eval_conditions_json` and routing tag-dependent,
+/// negated-unsatisfied, or unknown custom conditions to `.MoveToMarrowRecipe`.
 pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
     if !dp_is_valid_json_object(raw) { return .Malformed }
     let body: [u8] = dp_strip_utf8_bom(raw)
@@ -650,6 +773,16 @@ pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
                     let ty: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
                     has_type = true
                     if !is_vanilla_recipe_type(ty) { mv = true }
+                } else if std.bytes.eq(k, "neoforge:conditions")
+                    || std.bytes.eq(k, "forge:conditions")
+                    || std.bytes.eq(k, "fabric:load_conditions")
+                {
+                    if !rc_conditions_allow_vanilla(f.value, loaded_mods) {
+                        mv = true
+                    }
+                    let sub: RecipeRoute = rc_scan_route(f.value, 1u64, false, loaded_mods)
+                    if sub == .Malformed { return .Malformed }
+                    if sub == .MoveToMarrowRecipe { mv = true }
                 } else if std.bytes.eq(k, "result") {
                     let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Malformed }
                     if vk is .Object {
@@ -724,9 +857,14 @@ priv fn rc_strip_cond_ns(raw: [u8]) -> Option<[u8]> from { raw } {
 }
 
 priv fn rc_parse_tag_registry(raw: [u8]) -> TagRegistryKind {
+    if raw.len() == 0u64 {
+        return .Item
+    }
     let body: [u8] = if std.bytes.starts_with(raw, "minecraft:") { raw[10u64..raw.len()] } else { raw }
     if std.bytes.eq(body, "block") || std.bytes.eq(body, "blocks") {
         .Block
+    } else if std.bytes.eq(body, "item") || std.bytes.eq(body, "items") {
+        .Item
     } else if std.bytes.eq(body, "fluid") || std.bytes.eq(body, "fluids") {
         .Fluid
     } else if std.bytes.eq(body, "entity_type") || std.bytes.eq(body, "entity_types") {
@@ -734,7 +872,7 @@ priv fn rc_parse_tag_registry(raw: [u8]) -> TagRegistryKind {
     } else if std.bytes.eq(body, "worldgen/biome") || std.bytes.eq(body, "biome") || std.bytes.eq(body, "biomes") {
         .Biome
     } else {
-        .Item
+        .Custom(dp_hash_norm_id(raw))
     }
 }
 

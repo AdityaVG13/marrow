@@ -134,8 +134,21 @@ test "tags_paths_replace_cycles_optional_and_oredict" {
         },
         .None => assert false,
     }
+    match parse_tag_path("data/demo/tags/unknown/foo.json") {
+        .Some((k, id)) => {
+            assert k == custom_tag_registry_kind("unknown")
+            assert std.bytes.eq(id, "demo:foo")
+        },
+        .None => assert false,
+    }
     assert parse_tag_path("data/demo/recipe/foo.json") is .None
-    assert parse_tag_path("data/demo/tags/unknown/foo.json") is .None
+    assert parse_tag_path("data/demo/tags/foo.json") is .None
+    assert parse_tag_path("data/demo/tags/worldgen/foo.json") is .None
+    assert parse_tag_path("data/demo/tags//foo.json") is .None
+    assert parse_tag_path("data/demo/tags/damage_type/.json") is .None
+    assert parse_tag_path("data/demo/tags/damage_type//foo.json") is .None
+    assert parse_tag_path("data/demo/tags/../item/foo.json") is .None
+    assert parse_tag_path("data/demo/tags/a:b/foo.json") is .None
 
     match derive_oredict_alias("c:ingots/iron") {
         .Some(a) => assert std.bytes.eq(a, "ingotIron"),
@@ -896,6 +909,248 @@ priv fn unreachable_model() -> ModelRecord {
 
 priv fn unreachable_bs() -> BlockstateRecord {
     BlockstateRecord { block_hash: 0u64, variant_off: 0u32, variant_len: 0u32, multipart_off: 0u32, multipart_len: 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_custom_tag_has(mtag: [u8], reg_h: u64, tag_h: u64, entry_h: u64) -> bool {
+    tag_has(mtag, .Custom(reg_h), tag_h, entry_h)
+}
+
+test "custom_registry_tags_mtag_compat_and_zero_alloc" {
+    assert tag_kind_code(.Custom(0u64)) == 5u8
+    assert tag_kind_code(custom_tag_registry_kind("mekanism:chemical")) == 5u8
+    assert tag_kind_from_code(5u8) == .Some(.Custom(0u64))
+    assert tag_kind_from_code(6u8) is .None
+
+    let k_chem: TagRegistryKind = custom_tag_registry_kind("mekanism:chemical")
+    let k_dmg: TagRegistryKind = custom_tag_registry_kind("damage_type")
+    let k_comp: TagRegistryKind = custom_tag_registry_kind("minecraft:data_component_type")
+    let k_eff: TagRegistryKind = custom_tag_registry_kind("mob_effect")
+    let k_struct: TagRegistryKind = custom_tag_registry_kind("minecraft:worldgen/structure")
+    let k_ench: TagRegistryKind = custom_tag_registry_kind("enchantment")
+
+    assert k_dmg == custom_tag_registry_kind("minecraft:damage_type")
+    assert parse_tag_path("data/mekanism/tags/mekanism/chemical/bio.json") == .Some((k_chem, "mekanism:bio"))
+    assert parse_tag_path("data/c/tags/mekanism/chemical/sulfuric_acid.json") == .Some((k_chem, "c:sulfuric_acid"))
+    assert parse_tag_path("data/mekanism/tags/data_component_type/config/clearable.json") == .Some((k_comp, "mekanism:config/clearable"))
+    assert parse_tag_path("data/mekanism/tags/damage_type/is_preventable_magic.json") == .Some((k_dmg, "mekanism:is_preventable_magic"))
+    assert parse_tag_path("data/mekanism/tags/mob_effect/speed_up_blacklist.json") == .Some((k_eff, "mekanism:speed_up_blacklist"))
+    assert parse_tag_path("data/minecraft/tags/worldgen/structure/village.json") == .Some((k_struct, "minecraft:village"))
+    assert parse_tag_path("data/minecraft/tags/enchantment/exclusive_set/damage.json") == .Some((k_ench, "minecraft:exclusive_set/damage"))
+
+    // 5-standard-kind-only MTAG keeps offset 44 zeroed and MTAG_FLAG_CUSTOM clear.
+    let w_std: Vec<str> = Vec.new<str>()
+    let tc_std: TagCompiler = TagCompiler.new()
+    tc_std.set_oredict_aliases(false)
+    assert tc_std.add_json(.Item, "demo:shared", "{\"values\":[\"minecraft:iron_ingot\"]}", mut w_std)
+    let mtag_std: Vec<u8> = tc_std.finish(mut w_std)
+    assert verify_mtag(mtag_std.view_of())
+    assert t_u32_le_eq(mtag_std.view_of(), 4u64, MTAG_VERSION)
+    assert (mtag_flags(mtag_std.view_of()) & MTAG_FLAG_CUSTOM) == 0u32
+    assert t_u32_le_eq(mtag_std.view_of(), 44u64, 0u32)
+    assert mtag_kind_tag_count(mtag_std.view_of(), .Custom(0u64)) == 0u32
+    assert !tag_exists(mtag_std.view_of(), k_chem, id_hash("mekanism:bio"))
+
+    // Compile all 17 Mekanism + 5 MekGen custom-registry tag paths (2 overlap and merge).
+    let warns: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.new()
+    tc.set_oredict_aliases(false)
+    assert tc.add_file("data/demo/tags/item/shared.json", "{\"values\":[\"minecraft:iron_ingot\"]}", mut warns)
+    assert tc.add_file("data/demo/tags/damage_type/shared.json", "{\"values\":[\"demo:dmg_a\"]}", mut warns)
+    assert tc.add_file("data/demo/tags/damage_type/parent.json", "{\"values\":[\"#demo:shared\",\"demo:dmg_b\"]}", mut warns)
+    assert tc.add_file("data/demo/tags/mob_effect/shared.json", "{\"values\":[\"demo:eff_a\"]}", mut warns)
+
+    let mek_paths: [str; 17] = [
+        "data/mekanism/tags/damage_type/is_preventable_magic.json",
+        "data/mekanism/tags/damage_type/mekasuit_always_supported.json",
+        "data/mekanism/tags/data_component_type/config/clearable.json",
+        "data/mekanism/tags/mekanism/chemical/bio.json",
+        "data/mekanism/tags/mekanism/chemical/carbon.json",
+        "data/mekanism/tags/mekanism/chemical/clean.json",
+        "data/mekanism/tags/mekanism/chemical/diamond.json",
+        "data/mekanism/tags/mekanism/chemical/dirty.json",
+        "data/mekanism/tags/mekanism/chemical/fungi.json",
+        "data/mekanism/tags/mekanism/chemical/gaseous.json",
+        "data/mekanism/tags/mekanism/chemical/gold.json",
+        "data/mekanism/tags/mekanism/chemical/redstone.json",
+        "data/mekanism/tags/mekanism/chemical/refined_obsidian.json",
+        "data/mekanism/tags/mekanism/chemical/tin.json",
+        "data/mekanism/tags/mekanism/chemical/waste_barrel_decay_blacklist.json",
+        "data/mekanism/tags/mekanism/chemical/water_vapor.json",
+        "data/mekanism/tags/mob_effect/speed_up_blacklist.json",
+    ]
+    let mi: u64 = 0u64
+    while mi < 17u64 {
+        assert tc.add_file(mek_paths[mi], "{\"values\":[\"mekanism:m_${mi}\"]}", mut warns)
+        mi += 1u64
+    }
+    let mekgen_paths: [str; 5] = [
+        "data/mekanism/tags/data_component_type/config/clearable.json",
+        "data/mekanism/tags/mekanism/chemical/deuterium.json",
+        "data/mekanism/tags/mekanism/chemical/fusion_fuel.json",
+        "data/mekanism/tags/mekanism/chemical/gaseous.json",
+        "data/mekanism/tags/mekanism/chemical/tritium.json",
+    ]
+    let gi: u64 = 0u64
+    while gi < 5u64 {
+        assert tc.add_file(mekgen_paths[gi], "{\"values\":[\"mekanismgenerators:g_${gi}\"]}", mut warns)
+        gi += 1u64
+    }
+
+    // Known-entry filtering works per custom registry without affecting other registries.
+    tc.add_known_entry(k_eff, id_hash("demo:eff_a"))
+    assert tc.add_file(
+        "data/demo/tags/mob_effect/filtered.json",
+        "{\"values\":[{\"id\":\"demo:eff_a\",\"required\":false},{\"id\":\"demo:eff_missing\",\"required\":false}]}",
+        mut warns,
+    )
+
+    let mtag: Vec<u8> = tc.finish(mut warns)
+    let mv: [u8] = mtag.view_of()
+    assert warns.len() == 0u64
+    assert verify_mtag(mv)
+    assert t_u32_le_eq(mv, 0u64, MTAG_MAGIC)
+    assert t_u32_le_eq(mv, 4u64, MTAG_VERSION)
+    assert (mtag_flags(mv) & MTAG_FLAG_CUSTOM) != 0u32
+    assert mtag_kind_tag_count(mv, .Item) == 1u32
+    // 3 demo custom tags + 20 distinct Mekanism/MekGen custom tags + 1 filtered = 24.
+    assert mtag_kind_tag_count(mv, .Custom(0u64)) == 24u32
+    assert mtag_tag_count(mv) == 25u32
+
+    // Registry isolation and per-registry subtag expansion.
+    assert tag_has(mv, .Item, id_hash("demo:shared"), id_hash("minecraft:iron_ingot"))
+    assert !tag_has(mv, .Item, id_hash("demo:shared"), id_hash("demo:dmg_a"))
+    assert tag_has(mv, k_dmg, id_hash("demo:shared"), id_hash("demo:dmg_a"))
+    assert !tag_has(mv, k_dmg, id_hash("demo:shared"), id_hash("demo:eff_a"))
+    assert tag_has(mv, k_dmg, id_hash("demo:parent"), id_hash("demo:dmg_a"))
+    assert tag_has(mv, k_dmg, id_hash("demo:parent"), id_hash("demo:dmg_b"))
+    assert !tag_has(mv, k_dmg, id_hash("demo:parent"), id_hash("demo:eff_a"))
+    assert tag_has(mv, k_eff, id_hash("demo:shared"), id_hash("demo:eff_a"))
+    assert tag_has(mv, k_eff, id_hash("demo:filtered"), id_hash("demo:eff_a"))
+    assert !tag_has(mv, k_eff, id_hash("demo:filtered"), id_hash("demo:eff_missing"))
+
+    // Merged overlapping custom tags retain entries from both archives.
+    assert tag_has(mv, k_comp, id_hash("mekanism:config/clearable"), id_hash("mekanism:m_2"))
+    assert tag_has(mv, k_comp, id_hash("mekanism:config/clearable"), id_hash("mekanismgenerators:g_0"))
+    assert tag_has(mv, k_chem, id_hash("mekanism:gaseous"), id_hash("mekanism:m_9"))
+    assert tag_has(mv, k_chem, id_hash("mekanism:gaseous"), id_hash("mekanismgenerators:g_3"))
+    assert tag_has(mv, k_chem, id_hash("mekanism:deuterium"), id_hash("mekanismgenerators:g_1"))
+
+    // Zero-allocation hot probe on a custom registry tag.
+    assert t_zero_alloc_custom_tag_has(mv, id_hash("mekanism:chemical"), id_hash("mekanism:bio"), id_hash("mekanism:m_3"))
+    assert !t_zero_alloc_custom_tag_has(mv, id_hash("mekanism:chemical"), id_hash("mekanism:bio"), id_hash("mekanism:m_4"))
+
+    // `eval_conditions_json` evaluates `tag_empty` against custom registries.
+    let no_mods: Vec<u64> = Vec.new<u64>()
+    assert !eval_conditions_json("[{\"type\":\"neoforge:tag_empty\",\"registry\":\"mekanism:chemical\",\"tag\":\"mekanism:bio\"}]", no_mods.view_of(), mv)
+    assert eval_conditions_json("[{\"type\":\"neoforge:tag_empty\",\"registry\":\"mekanism:chemical\",\"tag\":\"mekanism:absent\"}]", no_mods.view_of(), mv)
+    assert !eval_conditions_json("[{\"type\":\"neoforge:tag_empty\",\"registry\":\"damage_type\",\"tag\":\"demo:shared\"}]", no_mods.view_of(), mv)
+
+    // Corrupting custom header word or clearing MTAG_FLAG_CUSTOM fails verify_mtag.
+    let bad_flag: Vec<u8> = dp_clone_vec_u8(mv)
+    bad_flag[40u64] = bad_flag[40u64] ^ 4u8
+    assert !verify_mtag(bad_flag.view_of())
+    let bad_end: Vec<u8> = dp_clone_vec_u8(mv)
+    bad_end[44u64] = bad_end[44u64] ^ 1u8
+    assert !verify_mtag(bad_end.view_of())
+
+    // End-to-end compile_pack_zip_with_options determinism with custom-registry tags.
+    let wz1: zip.ZipWriter = zip.ZipWriter.new()
+    let wz2: zip.ZipWriter = zip.ZipWriter.new()
+    try {
+        wz1.add_file("data/mekanism/tags/mekanism/chemical/bio.json", "{\"values\":[\"mekanism:bio\"]}", false)?
+        wz1.add_file("data/mekanism/tags/mob_effect/speed_up_blacklist.json", "{\"values\":[]}", false)?
+        wz2.add_file("data/mekanism/tags/mob_effect/speed_up_blacklist.json", "{\"values\":[]}", false)?
+        wz2.add_file("data/mekanism/tags/mekanism/chemical/bio.json", "{\"values\":[\"mekanism:bio\"]}", false)?
+    } catch {
+        _ => assert false,
+    }
+    let opts: CompileOptions = CompileOptions { seed_conventional: false, derive_oredict: false }
+    let zb1: Vec<u8> = wz1.finish()
+    let zb2: Vec<u8> = wz2.finish()
+    let res1: DatapackCompileResult = compile_pack_zip_with_options(zb1.view_of(), no_mods.view_of(), wire.MC_1_21_1, opts)
+    let res2: DatapackCompileResult = compile_pack_zip_with_options(zb2.view_of(), no_mods.view_of(), wire.MC_1_21_1, opts)
+    assert res1.stats.tag_files == 2u32
+    assert res1.stats.tags_compiled == 2u32
+    assert std.bytes.eq(res1.mtag.view_of(), res2.mtag.view_of())
+}
+
+test "classify_recipe_route_conditions_and_fabric_load_conditions" {
+    let loaded: [u64; 1] = [id_hash("demo")]
+    let empty: Vec<u64> = Vec.new<u64>()
+
+    // Satisfied mod_loaded, true, and empty condition arrays remain VanillaOk.
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"demo\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .VanillaOk
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:true\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        empty.view_of(),
+    ) == .VanillaOk
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:and\",\"values\":[{\"type\":\"neoforge:true\"},{\"type\":\"neoforge:mod_loaded\",\"modid\":\"demo\"}]}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .VanillaOk
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"fabric:load_conditions\":[],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        empty.view_of(),
+    ) == .VanillaOk
+
+    // Negated loaded mod, negated unloaded mod, and negated unknown condition move to Marrow.
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:mod_loaded\",\"modid\":\"demo\"}}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:mod_loaded\",\"modid\":\"other\"}}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:not\",\"value\":{\"type\":\"demo:custom_flag\"}}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+
+    // Top-level and nested tag_empty (neoforge and forge) move to Marrow even when mtag is absent.
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:and\",\"values\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"demo\"},{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/tin\"}}]}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"forge:conditions\":[{\"type\":\"forge:tag_empty\",\"tag\":\"c:ingots/tin\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+
+    // Unknown custom conditions, non-array conditions, and duplicate failing keys move to Marrow.
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"demo:mod_version_loaded\",\"modid\":\"demo\",\"version\":\"1\"}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":{\"type\":\"neoforge:true\"},\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:true\"}],\"neoforge:conditions\":[{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:mod_loaded\",\"modid\":\"demo\"}}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+
+    // Non-empty fabric:load_conditions move safely to Marrow.
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"fabric:load_conditions\":[{\"condition\":\"fabric:all_mods_loaded\",\"values\":[\"demo\"]}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+    assert classify_recipe_route(
+        "{\"type\":\"minecraft:crafting_shapeless\",\"fabric:load_conditions\":[{\"condition\":\"fabric:tags_populated\",\"values\":[\"c:ingots/tin\"]}],\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"demo:a\"}}",
+        loaded[0u64..1u64],
+    ) == .MoveToMarrowRecipe
+
+    // Malformed JSON still reports Malformed.
+    assert classify_recipe_route("{broken", loaded[0u64..1u64]) == .Malformed
 }
 
 priv fn empty_var() -> BlockstateVariant {

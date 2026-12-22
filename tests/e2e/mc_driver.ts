@@ -17,17 +17,13 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import {
-  comparePngFiles,
-  DEFAULT_DIFF_DIR,
-  DEFAULT_THRESHOLD,
-} from "./snapshot.ts";
 
 export type McVersion = "26.1.2" | "1.21.1" | "1.7.10";
 export type ScenarioStatus =
@@ -77,6 +73,7 @@ export interface DriverOptions {
   timeoutSec: number;
   dryRun: boolean;
   marrowDll: string | null;
+  marrowExe?: string | null;
   clotPath: string | null;
   agentJar: string;
   javaExe: string | null;
@@ -98,6 +95,8 @@ const TEMP_BASE = join(
   process.env.TEMP || process.env.TMP || process.env.TMPDIR || tmpdir(),
   "opencode"
 );
+export const DEFAULT_THRESHOLD = 0.015;
+export const DEFAULT_DIFF_DIR = join(TEMP_BASE, "marrow-e2e-diffs");
 
 const DEFAULT_PRISM_DIR =
   process.env.MARROW_PRISM_DIR ||
@@ -125,6 +124,138 @@ export function findJava25(prismDir = DEFAULT_PRISM_DIR, explicit?: string | nul
     if (existsSync(c)) return resolve(c);
   }
   return null;
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function findMarrowExe(explicit?: string | null): string | null {
+  const name = process.platform === "win32" ? "marrow.exe" : "marrow";
+  const direct = [
+    explicit ?? "",
+    process.env.MARROW_BIN ?? "",
+    process.env.MARROW_EXE ?? "",
+    join(REPO_ROOT, "dist", name),
+    join(REPO_ROOT, "cli", "build", name),
+    join(REPO_ROOT, "cli", name),
+    join(REPO_ROOT, "build", name),
+    join(REPO_ROOT, "target", "release", name),
+  ].filter(Boolean);
+  for (const c of direct) {
+    const resolved = resolve(c);
+    if (isRegularFile(resolved)) return resolved;
+  }
+  const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+  if (pathEnv.length > 0) {
+    const hit =
+      Bun.which(name, { PATH: pathEnv }) ??
+      (name !== "marrow" ? Bun.which("marrow", { PATH: pathEnv }) : null);
+    if (hit && isRegularFile(hit)) return resolve(hit);
+    for (const rawEntry of pathEnv.split(delimiter)) {
+      const entry = rawEntry.trim().replace(/^"(.*)"$/, "$1");
+      if (!entry) continue;
+      const candidate = join(entry, name);
+      if (isRegularFile(candidate)) return resolve(candidate);
+    }
+  }
+  const home =
+    process.platform === "win32"
+      ? process.env.USERPROFILE || process.env.HOME || homedir()
+      : process.env.HOME || homedir();
+  if (home) {
+    const localBin = join(home, ".local", "bin", name);
+    if (isRegularFile(localBin)) return resolve(localBin);
+  }
+  return null;
+}
+
+interface SnapshotDiffResult {
+  passed: boolean;
+  maePct: number;
+  rmse255: number;
+  maxChannelDelta: number;
+  diffPath: string | null;
+}
+
+function diffPngViaMarrow(
+  actualPath: string,
+  goldenPath: string,
+  opts: { threshold: number; diffOutPath: string; marrowExe?: string | null }
+): SnapshotDiffResult {
+  const marrowExe = findMarrowExe(opts.marrowExe);
+  if (!marrowExe) {
+    throw new Error(
+      "marrow CLI binary not found for diff-png (set MARROW_BIN, pass --marrow-exe, or build cli)"
+    );
+  }
+  mkdirSync(dirname(opts.diffOutPath), { recursive: true });
+  rmSync(opts.diffOutPath, { force: true });
+  const proc = Bun.spawnSync(
+    [
+      marrowExe,
+      "diff-png",
+      actualPath,
+      goldenPath,
+      "--max-mae",
+      String(opts.threshold),
+      "--diff-out",
+      opts.diffOutPath,
+      "--json",
+    ],
+    {
+      env: { ...process.env, ALSOFT_DRIVERS: "null" },
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  const stdout = Buffer.from(proc.stdout).toString("utf8").trim();
+  const stderr = Buffer.from(proc.stderr).toString("utf8").trim();
+  let parsed: Record<string, unknown> | null = null;
+  if (stdout.length > 0) {
+    try {
+      parsed = JSON.parse(stdout) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed) {
+    throw new Error(
+      `marrow diff-png returned invalid JSON (exit ${proc.exitCode}): ${stderr || stdout || "empty output"}`
+    );
+  }
+  if (parsed.dimension_mismatch === true) {
+    return {
+      passed: false,
+      maePct: 100,
+      rmse255: 255,
+      maxChannelDelta: 255,
+      diffPath: null,
+    };
+  }
+  if (proc.exitCode !== 0 && proc.exitCode !== 1) {
+    throw new Error(
+      `marrow diff-png failed (exit ${proc.exitCode}): ${String(parsed.error ?? (stderr || stdout))}`
+    );
+  }
+  const passed = parsed.passed === true;
+  let diffPath =
+    typeof parsed.diff_path === "string" && parsed.diff_path.length > 0 ? parsed.diff_path : null;
+  if (passed && existsSync(opts.diffOutPath)) {
+    rmSync(opts.diffOutPath, { force: true });
+    diffPath = null;
+  }
+  return {
+    passed,
+    maePct: Number(parsed.mae_pct ?? 0),
+    rmse255: Number(parsed.rmse ?? 0),
+    maxChannelDelta: Number(parsed.max_channel_delta ?? parsed.max_channel_diff ?? 0),
+    diffPath,
+  };
 }
 
 export function findMarrowDll(explicit?: string | null): string | null {
@@ -882,9 +1013,10 @@ async function captureKeyframe(
     };
   }
   const diffOut = join(DEFAULT_DIFF_DIR, `${ver}-${keyframe}-diff.png`);
-  const diff = comparePngFiles(actualPath, goldenPath, {
+  const diff = diffPngViaMarrow(actualPath, goldenPath, {
     threshold: opts.threshold,
     diffOutPath: diffOut,
+    marrowExe: opts.marrowExe,
   });
   return {
     version: ver,

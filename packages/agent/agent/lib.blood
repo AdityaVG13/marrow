@@ -346,6 +346,36 @@ priv fn has_nul_byte(s: str) -> bool {
     false
 }
 
+// Mirrors `runtime/bridge.blood` `has_cmd_forbidden_bytes` so `POST /act` (`type: "cmd"`)
+// rejects unsafe command strings immediately with HTTP 400 instead of queueing and dropping later.
+priv fn has_cmd_forbidden_bytes(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 32u8 || c == 127u8 || c == ';' || c == '"' || c == '\'' || c == '\\' {
+            return true
+        }
+        if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return true
+        }
+        if c == '.' && i + 1u64 < n && raw[i + 1u64] == '.' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_safe_exec_cmd(text: str) -> bool {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_ACT_TEXT_BYTES {
+        return false
+    }
+    !has_cmd_forbidden_bytes(raw)
+}
+
 priv fn has_dotdot_segment(raw: [u8]) -> bool {
     let n: u64 = raw.len()
     let seg_start: u64 = 0u64
@@ -1784,31 +1814,41 @@ priv fn json_object_is_complete(body: [u8]) -> bool {
 /// specifies an unknown action type, or fails validation.
 pub fn parse_action_json(body: str) -> Option<AgentAction> {
     let raw: [u8] = body
-    parse_action_bytes(raw)
+    match parse_action_bytes(raw) {
+        .Parsed(act) => .Some(move act),
+        .InvalidCommand => .None,
+        .NotCore => .None,
+    }
 }
 
-priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
+priv enum ActionParse {
+    Parsed(AgentAction),
+    InvalidCommand,
+    NotCore,
+}
+
+priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
     if !json_object_is_complete(raw) {
-        return .None
+        return .NotCore
     }
     let c: std.json.Cursor = std.json.Cursor.new(raw)
     let kind: str = try {
         c.field("type")?.as_str()?
     } catch {
-        std.json.Bad { .. } => return .None,
+        std.json.Bad { .. } => return .NotCore,
     }
 
     if kind == "key" {
         let has_code: Option<std.json.Cursor> = try {
             c.opt_field("code")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let code: u32 = match has_code {
             .Some(cc) => {
-                let cv: u64 = try { cc.as_u64()? } catch { std.json.Bad { .. } => return .None }
+                let cv: u64 = try { cc.as_u64()? } catch { std.json.Bad { .. } => return .NotCore }
                 if cv == 0u64 || cv >= 65536u64 {
-                    return .None
+                    return .NotCore
                 }
                 cv.to_u32()
             },
@@ -1816,10 +1856,10 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
                 let kname: str = try {
                     c.field("key")?.as_str()?
                 } catch {
-                    std.json.Bad { .. } => return .None,
+                    std.json.Bad { .. } => return .NotCore,
                 }
                 let .Some(mapped) = parse_key_name(kname) else {
-                    return .None
+                    return .NotCore
                 }
                 mapped
             },
@@ -1827,12 +1867,12 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
         let act_opt: Option<std.json.Cursor> = try {
             c.opt_field("action")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let act_code: u8 = match act_opt {
             .None => 2u8,
             .Some(ac) => {
-                let aname: str = try { ac.as_str()? } catch { std.json.Bad { .. } => return .None }
+                let aname: str = try { ac.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
                 if aname == "tap" {
                     2u8
                 } else if aname == "down" {
@@ -1840,156 +1880,156 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
                 } else if aname == "up" {
                     KEY_ACTION_UP
                 } else {
-                    return .None
+                    return .NotCore
                 }
             },
         }
-        return .Some(.Key(code, act_code))
+        return .Parsed(.Key(code, act_code))
     }
 
     if kind == "click" {
-        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
-        return .Some(.Click(move id))
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .NotCore }
+        return .Parsed(.Click(move id))
     }
 
     if kind == "slider" {
-        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
-        let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .None }
-        let .Some(vf) = f64_to_finite_f32(val) else { return .None }
-        return .Some(.Slider(move id, vf))
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .NotCore }
+        let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .NotCore }
+        let .Some(vf) = f64_to_finite_f32(val) else { return .NotCore }
+        return .Parsed(.Slider(move id, vf))
     }
 
     if kind == "text" {
-        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .NotCore }
         let val_opt: Option<std.json.Cursor> = try {
             c.opt_field("value")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let val: str = match val_opt {
-            .Some(vc) => try { vc.as_str()? } catch { std.json.Bad { .. } => return .None },
-            .None => try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None },
+            .Some(vc) => try { vc.as_str()? } catch { std.json.Bad { .. } => return .NotCore },
+            .None => try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore },
         }
-        if val.len() > MAX_ACT_TEXT_BYTES || has_nul_byte(val) { return .None }
-        return .Some(.Text(move id, move val))
+        if val.len() > MAX_ACT_TEXT_BYTES || has_nul_byte(val) { return .NotCore }
+        return .Parsed(.Text(move id, move val))
     }
 
     if kind == "toggle" {
-        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .NotCore }
         let chk_opt: Option<std.json.Cursor> = try {
             c.opt_field("checked")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let checked: Option<bool> = match chk_opt {
             .None => .None,
             .Some(cc) => {
-                let bv: bool = try { cc.as_bool()? } catch { std.json.Bad { .. } => return .None }
+                let bv: bool = try { cc.as_bool()? } catch { std.json.Bad { .. } => return .NotCore }
                 .Some(bv)
             },
         }
-        return .Some(.Toggle(move id, checked))
+        return .Parsed(.Toggle(move id, checked))
     }
 
     if kind == "pack" {
-        let idx: u64 = try { c.field("index")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
-        if idx > 2147483647u64 { return .None }
+        let idx: u64 = try { c.field("index")?.as_u64()? } catch { std.json.Bad { .. } => return .NotCore }
+        if idx > 2147483647u64 { return .NotCore }
         let inst_opt: Option<std.json.Cursor> = try {
             c.opt_field("instant")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let instant: bool = match inst_opt {
             .None => false,
-            .Some(ic) => try { ic.as_bool()? } catch { std.json.Bad { .. } => return .None },
+            .Some(ic) => try { ic.as_bool()? } catch { std.json.Bad { .. } => return .NotCore },
         }
-        return .Some(.Pack(idx.to_u32(), instant))
+        return .Parsed(.Pack(idx.to_u32(), instant))
     }
 
     if kind == "knob" {
-        let name: str = try { c.field("name")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if name.len() == 0u64 || name.len() > MAX_ACT_ID_BYTES { return .None }
-        let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .None }
-        let .Some(vf) = f64_to_finite_f32(val) else { return .None }
-        return .Some(.Knob(move name, vf))
+        let name: str = try { c.field("name")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
+        if name.len() == 0u64 || name.len() > MAX_ACT_ID_BYTES { return .NotCore }
+        let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .NotCore }
+        let .Some(vf) = f64_to_finite_f32(val) else { return .NotCore }
+        return .Parsed(.Knob(move name, vf))
     }
 
     if kind == "cmd" {
-        let text: str = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if text.len() == 0u64 || text.len() > MAX_ACT_TEXT_BYTES || has_ctrl_byte(text) { return .None }
-        return .Some(.Cmd(move text))
+        let text: str = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
+        if !is_safe_exec_cmd(text) { return .InvalidCommand }
+        return .Parsed(.Cmd(move text))
     }
 
     if kind == "clock" {
         let mode_opt: Option<std.json.Cursor> = try {
             c.opt_field("mode")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let mode: Option<ClockMode> = match mode_opt {
             .None => .None,
             .Some(mc) => {
-                let mname: str = try { mc.as_str()? } catch { std.json.Bad { .. } => return .None }
+                let mname: str = try { mc.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
                 if mname == "wall" {
                     .Some(.Wall)
                 } else if mname == "step" {
                     .Some(.Step)
                 } else {
-                    return .None
+                    return .NotCore
                 }
             },
         }
         let steps_opt: Option<std.json.Cursor> = try {
             c.opt_field("steps")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let steps: Option<u32> = match steps_opt {
             .None => .None,
             .Some(sc) => {
-                let sv: u64 = try { sc.as_u64()? } catch { std.json.Bad { .. } => return .None }
-                if sv > 1000000u64 { return .None }
+                let sv: u64 = try { sc.as_u64()? } catch { std.json.Bad { .. } => return .NotCore }
+                if sv > 1000000u64 { return .NotCore }
                 .Some(sv.to_u32())
             },
         }
         if mode is .None && steps is .None {
-            return .None
+            return .NotCore
         }
-        return .Some(.Clock(mode, steps))
+        return .Parsed(.Clock(mode, steps))
     }
 
     if kind == "mod_reload" {
-        let slot: u64 = try { c.field("slot")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
-        if slot >= MAX_SLOTS { return .None }
+        let slot: u64 = try { c.field("slot")?.as_u64()? } catch { std.json.Bad { .. } => return .NotCore }
+        if slot >= MAX_SLOTS { return .NotCore }
         let path_opt: Option<std.json.Cursor> = try {
             c.opt_field("path")?
         } catch {
-            std.json.Bad { .. } => return .None,
+            std.json.Bad { .. } => return .NotCore,
         }
         let path: str = match path_opt {
             .None => "",
-            .Some(pc) => try { pc.as_str()? } catch { std.json.Bad { .. } => return .None },
+            .Some(pc) => try { pc.as_str()? } catch { std.json.Bad { .. } => return .NotCore },
         }
-        if path.len() > 0u64 && !is_safe_dev_rel_path(path) { return .None }
-        return .Some(.ModReload(slot.to_u32(), move path))
+        if path.len() > 0u64 && !is_safe_dev_rel_path(path) { return .NotCore }
+        return .Parsed(.ModReload(slot.to_u32(), move path))
     }
 
     if kind == "mod_toggle" {
-        let slot: u64 = try { c.field("slot")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
-        if slot >= MAX_SLOTS { return .None }
-        let enabled: bool = try { c.field("enabled")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
-        return .Some(.ModToggle(slot.to_u32(), enabled))
+        let slot: u64 = try { c.field("slot")?.as_u64()? } catch { std.json.Bad { .. } => return .NotCore }
+        if slot >= MAX_SLOTS { return .NotCore }
+        let enabled: bool = try { c.field("enabled")?.as_bool()? } catch { std.json.Bad { .. } => return .NotCore }
+        return .Parsed(.ModToggle(slot.to_u32(), enabled))
     }
 
     if kind == "quit" {
-        return .Some(.Quit)
+        return .Parsed(.Quit)
     }
 
-    .None
+    .NotCore
 }
 
 /// Applies a parsed `AgentAction` to `srv`, `frame`, and `ui_ctx`.
@@ -2978,7 +3018,7 @@ priv fn dispatch_http_core(
     if eq_str_bytes("/act", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         match parse_action_bytes(body) {
-            .Some(act) => match move act {
+            .Parsed(act) => match move act {
                 .ModReload(slot, rel_path) => {
                     if rel_path.len() > 0u64 {
                         let .Some(norm_rel) = normalize_dev_rel_path(srv.game_dir, rel_path) else {
@@ -2994,7 +3034,8 @@ priv fn dispatch_http_core(
                     return .Reply(build_json_response(200u16, "{\"ok\":true}"))
                 },
             },
-            .None => return .Reply(handle_bot_media_action(mut srv, frame, mut ui_ctx, body)),
+            .InvalidCommand => return .Reply(build_json_response(400u16, "{\"error\":\"invalid_command\"}")),
+            .NotCore => return .Reply(handle_bot_media_action(mut srv, frame, mut ui_ctx, body)),
         }
     }
     if eq_str_bytes("/wait", path) {

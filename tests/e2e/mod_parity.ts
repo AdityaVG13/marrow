@@ -18,7 +18,6 @@
  * Usage:
  *   bun tests/e2e/mod_parity.ts --list [--mod <name>] [--case <id>] [--ref-dir <dir>] [--json]
  *   bun tests/e2e/mod_parity.ts --compare <ref-dir> <marrow-dir> [options]
- *   bun tests/e2e/mod_parity.ts --crop-only <in.png> <x,y,w,h> <out.png> [--json]
  *   bun tests/e2e/mod_parity.ts --check-missing <ref-dir> [--mod <name>] [--case <id>] [--strict] [--json]
  *   bun tests/e2e/mod_parity.ts --prepare-capture <game-dir> [--cases <file>] [--json]
  *   bun tests/e2e/mod_parity.ts --self-test [--json]
@@ -40,27 +39,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { deflateSync } from "node:zlib";
 import { findMarrowExe as findRepoMarrowExe } from "./prop_suite.ts";
-import {
-  compareRgba,
-  DEFAULT_AMPLIFY,
-  decodePng,
-  encodePng,
-  type RgbaImage,
-  resolveSafeReadPath,
-  resolveSafeWritePath,
-} from "./snapshot.ts";
 
 export type CropRect = [number, number, number, number];
+export interface RgbaImage {
+  width: number;
+  height: number;
+  data: Uint8Array;
+}
 export type ReferenceMode = "upstream_neoforge" | "golden";
 export type RefStatus =
   | "jar_present"
   | "missing_upstream_jar"
   | "golden_present"
   | "missing_golden";
-export type DiffEngineOption = "auto" | "marrow" | "ts";
-export type ResolvedDiffEngine = "marrow" | "ts";
+export type DiffEngineOption = "auto" | "marrow";
+export type ResolvedDiffEngine = "marrow";
 export type CaseStatus = "PASS" | "FAIL" | "MISSING_REF" | "MISSING_ACTUAL";
 export type ParityStepMethod = "GET" | "POST";
 
@@ -390,6 +386,56 @@ function canonicalizeNoDangling(target: string, label: string): string {
   }
 }
 
+function isWithinDir(candidate: string, root: string): boolean {
+  const norm = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+  const c = norm(candidate);
+  const r = norm(root);
+  if (c === r) return false;
+  const rel = relative(r, c);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function resolveSafeReadPath(rawPath: string, label: string, allowedRoot: string): string {
+  const cleaned = assertSafePathSyntax(rawPath, label);
+  const root = resolve(allowedRoot);
+  const resolved = resolve(root, cleaned);
+  if (!isWithinDir(resolved, root)) {
+    throw new Error(`Path traversal rejected in ${label}: '${rawPath}' escapes '${root}'`);
+  }
+  if (!isWithinDir(canonicalizeNoDangling(resolved, label), canonicalizeNoDangling(root, label))) {
+    throw new Error(`Symlink escape rejected in ${label}: '${rawPath}' resolves outside '${root}'`);
+  }
+  return resolved;
+}
+
+function resolveSafeWritePath(rawPath: string, label: string, allowedRoot: string): string {
+  const cleaned = assertSafePathSyntax(rawPath, label);
+  if (/[\\/]$/.test(cleaned)) {
+    throw new Error(`Invalid ${label}: output path must name a file, not a directory ('${cleaned}')`);
+  }
+  const root = resolve(allowedRoot);
+  const resolved = resolve(root, cleaned);
+  if (!isWithinDir(resolved, root)) {
+    throw new Error(`Path traversal rejected in ${label}: '${rawPath}' escapes '${root}'`);
+  }
+  try {
+    const st = lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Symlink target rejected in ${label}: '${rawPath}'`);
+    }
+    if (st.isDirectory()) {
+      throw new Error(`Invalid ${label}: output path is an existing directory ('${rawPath}')`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") throw err;
+  }
+  if (!isWithinDir(canonicalizeNoDangling(resolved, label), canonicalizeNoDangling(root, label))) {
+    throw new Error(`Symlink escape rejected in ${label}: '${rawPath}' resolves outside '${root}'`);
+  }
+  return resolved;
+}
+
 export function resolveSafeInputDir(rawDir: string, label: string): string {
   const cleaned = assertSafePathSyntax(rawDir, label);
   const resolved = resolve(process.cwd(), cleaned);
@@ -622,45 +668,6 @@ export function validateCropInBounds(width: number, height: number, crop: CropRe
     return `crop [${crop.join(",")}] exceeds image bounds ${width}x${height}`;
   }
   return null;
-}
-
-export function cropRgba(img: RgbaImage, crop: CropRect): RgbaImage {
-  const boundsErr = validateCropInBounds(img.width, img.height, crop);
-  if (boundsErr !== null) {
-    throw new Error(`Cannot crop image: ${boundsErr}`);
-  }
-  const [x, y, w, h] = crop;
-  const out = new Uint8Array(w * h * 4);
-  const srcStride = img.width * 4;
-  const dstStride = w * 4;
-  for (let row = 0; row < h; row++) {
-    const srcOff = (y + row) * srcStride + x * 4;
-    out.set(img.data.subarray(srcOff, srcOff + dstStride), row * dstStride);
-  }
-  return { width: w, height: h, data: out };
-}
-
-export function cropPngFile(
-  inPath: string,
-  crop: CropRect,
-  outPath: string,
-  opts?: { inRoot?: string; outRoot?: string }
-): { input: string; output: string; sourceWidth: number; sourceHeight: number; crop: CropRect } {
-  const safeIn = resolveSafeInputFile(inPath, "input PNG", opts?.inRoot);
-  const safeOut = resolveSafeOutputFile(outPath, "output PNG", opts?.outRoot);
-  const raw = new Uint8Array(readFileSync(safeIn));
-  const img = decodePng(raw);
-  const cropped = cropRgba(img, crop);
-  const encoded = encodePng(cropped, { filter: 0, colorType: 6, bitDepth: 8, level: 6 });
-  mkdirSync(dirname(safeOut), { recursive: true });
-  writeFileSync(safeOut, encoded);
-  return {
-    input: safeIn,
-    output: safeOut,
-    sourceWidth: img.width,
-    sourceHeight: img.height,
-    crop,
-  };
 }
 
 const ACT_TYPE_RE = /^[a-z][a-z0-9_]*$/;
@@ -1192,32 +1199,20 @@ export function findMarrowExe(explicit?: string | null): string | null {
 }
 
 function resolveDiffEngine(
-  requested: DiffEngineOption,
+  _requested: DiffEngineOption,
   explicitExe?: string | null
-): { engine: ResolvedDiffEngine; marrowExe: string | null } {
+): { engine: ResolvedDiffEngine; marrowExe: string } {
   if (explicitExe !== undefined && explicitExe !== null) {
     const safeExe = resolveSafeInputFile(explicitExe, "marrow binary");
-    if (requested === "ts") {
-      return { engine: "ts", marrowExe: null };
-    }
     return { engine: "marrow", marrowExe: safeExe };
   }
-  if (requested === "ts") {
-    return { engine: "ts", marrowExe: null };
-  }
   const found = findMarrowExe(null);
-  if (requested === "marrow") {
-    if (!found) {
-      throw new Error(
-        "Requested --engine marrow, but marrow CLI binary was not found. Set MARROW_BIN, pass --marrow-exe <path>, or use --engine auto."
-      );
-    }
-    return { engine: "marrow", marrowExe: found };
+  if (!found) {
+    throw new Error(
+      "marrow CLI binary was not found. Set MARROW_BIN, pass --marrow-exe <path>, or build cli."
+    );
   }
-  if (found) {
-    return { engine: "marrow", marrowExe: found };
-  }
-  return { engine: "ts", marrowExe: null };
+  return { engine: "marrow", marrowExe: found };
 }
 
 function findCasePng(rootDir: string, c: ParityCase, label: string): string | null {
@@ -1258,46 +1253,79 @@ function findReferencePng(refDir: string, c: ParityCase, repoRoot = REPO_ROOT): 
   return resolveGoldenPng(c, repoRoot);
 }
 
+const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function makePngChunk(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + payload.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, payload.length, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(payload, 8);
+  view.setUint32(8 + payload.length, Number(Bun.hash.crc32(out.subarray(4, 8 + payload.length))) >>> 0, false);
+  return out;
+}
+
+/** Minimal uncompressed-filter-0 RGBA8 PNG encoder used solely to synthesize self-test fixtures. */
+function encodeRgba8Png(img: RgbaImage): Uint8Array {
+  const { width, height, data } = img;
+  if (width <= 0 || height <= 0 || data.length !== width * height * 4) {
+    throw new Error(`Invalid RGBA8 fixture image: ${width}x${height} (${data.length} B)`);
+  }
+  const ihdr = new Uint8Array(13);
+  const iv = new DataView(ihdr.buffer);
+  iv.setUint32(0, width, false);
+  iv.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const stride = width * 4;
+  const raw = new Uint8Array(height * (stride + 1));
+  for (let y = 0; y < height; y++) {
+    raw[y * (stride + 1)] = 0; // filter None
+    raw.set(data.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  }
+  const idat = new Uint8Array(deflateSync(raw, { level: 1 }));
+  const cIhdr = makePngChunk("IHDR", ihdr);
+  const cIdat = makePngChunk("IDAT", idat);
+  const cIend = makePngChunk("IEND", new Uint8Array(0));
+  const out = new Uint8Array(PNG_SIGNATURE.length + cIhdr.length + cIdat.length + cIend.length);
+  let off = 0;
+  for (const part of [PNG_SIGNATURE, cIhdr, cIdat, cIend]) {
+    out.set(part, off);
+    off += part.length;
+  }
+  return out;
+}
+
 function writePngFile(img: RgbaImage, outPath: string): string {
-  const encoded = encodePng(img, { filter: 0, colorType: 6, bitDepth: 8, level: 6 });
   mkdirSync(dirname(outPath), { recursive: true });
-  writeFileSync(outPath, encoded);
+  writeFileSync(outPath, encodeRgba8Png(img));
   return outPath;
 }
 
-function diffViaTs(
-  actualImg: RgbaImage,
-  refImg: RgbaImage,
-  maxMae: number,
-  maxChangedPct: number,
-  diffOutPath: string | null,
-  alwaysDiff: boolean
-): RegionDiffResult {
-  const { diff, diffImage } = compareRgba(actualImg, refImg, {
-    threshold: maxMae,
-    amplify: DEFAULT_AMPLIFY,
+function readPngInfoViaMarrow(
+  marrowExe: string,
+  pngPath: string
+): { width: number; height: number; bitDepth: number; colorType: number; interlace: number; bytes: number } {
+  const proc = Bun.spawnSync([marrowExe, "diff-png", "--info", pngPath, "--json"], {
+    env: buildSubprocessEnv(),
+    stdout: "pipe",
+    stderr: "pipe",
   });
-  const maePassed = !diff.dimensionMismatch && diff.passed;
-  const changedPassed = !diff.dimensionMismatch && diff.changedPixelPct <= maxChangedPct;
-  const failed = !maePassed || !changedPassed;
-  let written: string | null = null;
-  if (diffOutPath !== null && (failed || (alwaysDiff && diff.changedPixels > 0))) {
-    written = writePngFile(diffImage, diffOutPath);
+  const stdout = Buffer.from(proc.stdout).toString("utf8").trim();
+  const stderr = Buffer.from(proc.stderr).toString("utf8").trim();
+  const parsed = stdout.length > 0 ? (JSON.parse(stdout) as Record<string, unknown>) : null;
+  if (proc.exitCode !== 0 || !parsed || parsed.ok !== true) {
+    throw new Error(
+      `marrow diff-png --info failed (exit ${proc.exitCode}): ${String(parsed?.error ?? (stderr || stdout))}`
+    );
   }
   return {
-    dimensionMismatch: diff.dimensionMismatch,
-    actualWidth: diff.width,
-    actualHeight: diff.height,
-    expectedWidth: diff.expectedWidth,
-    expectedHeight: diff.expectedHeight,
-    mae: diff.mae,
-    changedPixels: diff.changedPixels,
-    totalPixels: diff.totalPixels,
-    changedPct: diff.changedPixelPct,
-    maxChannelDelta: diff.maxChannelDelta,
-    maePassed,
-    changedPassed,
-    diffPath: written,
+    width: Number(parsed.width ?? 0),
+    height: Number(parsed.height ?? 0),
+    bitDepth: Number(parsed.bit_depth ?? 0),
+    colorType: Number(parsed.color_type ?? 0),
+    interlace: Number(parsed.interlace ?? 0),
+    bytes: Number(parsed.bytes ?? 0),
   };
 }
 
@@ -1530,93 +1558,48 @@ export function compareCases(opts: CompareOptions): ParityReport {
       const cropDiffCandidate = resolveSafeWritePath(`${c.id}-crop-diff.png`, "crop diff PNG", diffDir);
       const reasons: string[] = [];
 
-      let refImg: RgbaImage | null = null;
-      let actualImg: RgbaImage | null = null;
-      const loadDecoded = (): { ref: RgbaImage; actual: RgbaImage } => {
-        if (!refImg) refImg = decodePng(new Uint8Array(readFileSync(refPath)));
-        if (!actualImg) actualImg = decodePng(new Uint8Array(readFileSync(actualPath)));
-        return { ref: refImg, actual: actualImg };
-      };
-
       try {
-        let fullRes: RegionDiffResult;
-        if (engine === "marrow" && marrowExe !== null) {
-          fullRes = diffViaMarrow(
-            marrowExe,
-            actualPath,
-            refPath,
-            c.max_mae_full,
-            c.max_changed_pixel_pct,
-            fullDiffCandidate,
-            alwaysDiff
-          );
-        } else {
-          const { ref, actual } = loadDecoded();
-          fullRes = diffViaTs(
-            actual,
-            ref,
-            c.max_mae_full,
-            c.max_changed_pixel_pct,
-            fullDiffCandidate,
-            alwaysDiff
-          );
-        }
+        const fullRes = diffViaMarrow(
+          marrowExe,
+          actualPath,
+          refPath,
+          c.max_mae_full,
+          c.max_changed_pixel_pct,
+          fullDiffCandidate,
+          alwaysDiff
+        );
         recordRegionFailures("full", fullRes, c.max_mae_full, c.max_changed_pixel_pct, reasons);
         const fullPassed = !fullRes.dimensionMismatch && fullRes.maePassed && fullRes.changedPassed;
 
         let cropRes: RegionDiffResult | null = null;
         let cropPassed: boolean | null = null;
         if (c.crop !== undefined) {
-          if (engine === "marrow" && marrowExe !== null) {
-            if (fullRes.dimensionMismatch) {
-              cropPassed = false;
-              const refBoundsErr = validateCropInBounds(fullRes.expectedWidth, fullRes.expectedHeight, c.crop);
-              const actualBoundsErr = validateCropInBounds(fullRes.actualWidth, fullRes.actualHeight, c.crop);
-              if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
-              if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
-              if (refBoundsErr === null && actualBoundsErr === null) {
-                reasons.push("crop: skipped due to full-frame dimension mismatch");
-              }
-            } else {
-              const refBoundsErr = validateCropInBounds(fullRes.expectedWidth, fullRes.expectedHeight, c.crop);
-              const actualBoundsErr = validateCropInBounds(fullRes.actualWidth, fullRes.actualHeight, c.crop);
-              if (refBoundsErr !== null || actualBoundsErr !== null) {
-                cropPassed = false;
-                if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
-                if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
-              } else {
-                cropRes = diffViaMarrow(
-                  marrowExe,
-                  actualPath,
-                  refPath,
-                  c.max_mae_crop,
-                  c.max_changed_pixel_pct,
-                  cropDiffCandidate,
-                  alwaysDiff,
-                  c.crop
-                );
-                recordRegionFailures("crop", cropRes, c.max_mae_crop, c.max_changed_pixel_pct, reasons);
-                cropPassed = !cropRes.dimensionMismatch && cropRes.maePassed && cropRes.changedPassed;
-              }
+          if (fullRes.dimensionMismatch) {
+            cropPassed = false;
+            const refBoundsErr = validateCropInBounds(fullRes.expectedWidth, fullRes.expectedHeight, c.crop);
+            const actualBoundsErr = validateCropInBounds(fullRes.actualWidth, fullRes.actualHeight, c.crop);
+            if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
+            if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
+            if (refBoundsErr === null && actualBoundsErr === null) {
+              reasons.push("crop: skipped due to full-frame dimension mismatch");
             }
           } else {
-            const { ref, actual } = loadDecoded();
-            const refBoundsErr = validateCropInBounds(ref.width, ref.height, c.crop);
-            const actualBoundsErr = validateCropInBounds(actual.width, actual.height, c.crop);
+            const refBoundsErr = validateCropInBounds(fullRes.expectedWidth, fullRes.expectedHeight, c.crop);
+            const actualBoundsErr = validateCropInBounds(fullRes.actualWidth, fullRes.actualHeight, c.crop);
             if (refBoundsErr !== null || actualBoundsErr !== null) {
               cropPassed = false;
               if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
               if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
             } else {
-              const refCrop = cropRgba(ref, c.crop);
-              const actualCrop = cropRgba(actual, c.crop);
-              cropRes = diffViaTs(
-                actualCrop,
-                refCrop,
+              cropRes = diffViaMarrow(
+                marrowExe,
+                actualPath,
+                refPath,
                 c.max_mae_crop,
                 c.max_changed_pixel_pct,
                 cropDiffCandidate,
-                alwaysDiff
+                alwaysDiff,
+                c.crop
               );
               recordRegionFailures("crop", cropRes, c.max_mae_crop, c.max_changed_pixel_pct, reasons);
               cropPassed = !cropRes.dimensionMismatch && cropRes.maePassed && cropRes.changedPassed;
@@ -2211,127 +2194,16 @@ export function runSelfTest(): {
       cases: synthCases,
     };
 
-    const report = compareCases({
-      manifest: synthManifest,
-      manifestPath: join(workDir, "manifest.json"),
-      cases: synthCases,
-      refDir,
-      marrowDir: actDir,
-      outDiffsDir: diffDir,
-      strict: true,
-      engine: "ts",
-    });
-
-    const byId = new Map(report.results.map((r) => [r.id, r]));
-
-    const rId = byId.get("identical")!;
-    assert(rId.status === "PASS", "identical must PASS");
-    assert(rId.full_mae === 0 && rId.crop_mae === 0 && rId.changed_pct === 0, "identical MAE must be 0");
-    assert(rId.diff_path === null, "identical must not emit diff PNG");
+    // Minimal fixture PNG header sanity (runs even when marrow CLI is not installed)
+    const idBytes = new Uint8Array(readFileSync(join(refDir, "identical.png")));
+    assert(idBytes.length > 33 && PNG_SIGNATURE.every((b, i) => idBytes[i] === b), "fixture PNG signature mismatch");
+    const idView = new DataView(idBytes.buffer, idBytes.byteOffset, idBytes.byteLength);
+    assert(idView.getUint32(16, false) === 64 && idView.getUint32(20, false) === 64, "fixture PNG IHDR dims mismatch");
+    assert(idBytes[24] === 8 && idBytes[25] === 6, "fixture PNG must be 8-bit RGBA");
     checks += 3;
 
-    const rBelow = byId.get("px1_below")!;
     const expectedBelowMae = 5 / (32 * 32 * 4 * 255);
-    assert(rBelow.status === "PASS", `px1_below must PASS, got ${rBelow.status}: ${rBelow.failure_reasons.join("; ")}`);
-    assert(rBelow.crop_mae !== null && Math.abs(rBelow.crop_mae - expectedBelowMae) < 1e-12, "px1_below crop MAE mismatch");
-    checks += 2;
-
-    const rAbove = byId.get("px1_above")!;
     const expectedAboveMae = 5 / (2 * 2 * 4 * 255);
-    assert(rAbove.status === "FAIL", "px1_above must FAIL (crop MAE > 0.001)");
-    assert(rAbove.crop_mae !== null && Math.abs(rAbove.crop_mae - expectedAboveMae) < 1e-12, "px1_above crop MAE mismatch");
-    assert(rAbove.crop_diff_path !== null && existsSync(rAbove.crop_diff_path), "px1_above must emit crop diff PNG");
-    const aboveDiff = decodePng(new Uint8Array(readFileSync(rAbove.crop_diff_path!)));
-    assert(aboveDiff.width === 2 && aboveDiff.height === 2, "px1_above diff dimensions must be 2x2");
-    assert(aboveDiff.data[0] === 25 && aboveDiff.data[1] === 0 && aboveDiff.data[2] === 0, `expected 5x R=25, got ${aboveDiff.data[0]}`);
-    checks += 5;
-
-    const rShift = byId.get("gui_shift_5px")!;
-    assert(rShift.status === "FAIL", "gui_shift_5px must FAIL");
-    assert(rShift.crop_diff_path !== null && existsSync(rShift.crop_diff_path), "gui_shift_5px must generate 5x diff PNG");
-    const shiftDiff = decodePng(new Uint8Array(readFileSync(rShift.crop_diff_path!)));
-    assert(shiftDiff.width === 32 && shiftDiff.height === 32, "gui_shift_5px crop diff dimensions must be 32x32");
-    let nonzero = 0;
-    for (let i = 0; i < shiftDiff.width * shiftDiff.height; i++) {
-      const o = i * 4;
-      if (shiftDiff.data[o]! > 0 || shiftDiff.data[o + 1]! > 0 || shiftDiff.data[o + 2]! > 0) nonzero++;
-    }
-    assert(nonzero > 0, "gui_shift_5px diff PNG must contain amplified pixels");
-    checks += 4;
-
-    const rOutBig = byId.get("outside_big")!;
-    assert(rOutBig.crop_mae === 0 && rOutBig.crop_changed_pct === 0, "outside-crop change must produce crop_mae=0");
-    assert(rOutBig.crop_passed === true, "crop check must ignore outside-crop change");
-    assert(rOutBig.full_passed === false && rOutBig.status === "FAIL", "large outside-crop change must still fail full-frame check");
-    checks += 3;
-
-    const rOutSmall = byId.get("outside_small")!;
-    assert(rOutSmall.crop_mae === 0 && rOutSmall.crop_passed === true && rOutSmall.status === "PASS", "small outside-crop change must PASS with crop_mae=0");
-    checks++;
-
-    const rDim = byId.get("dim_mismatch")!;
-    assert(rDim.status === "FAIL" && rDim.full_mae === 1, "dim_mismatch must FAIL with full_mae=1");
-    assert(rDim.full_diff_path !== null && existsSync(rDim.full_diff_path), "dim_mismatch must emit diff PNG");
-    checks += 2;
-
-    const rOob = byId.get("crop_oob")!;
-    assert(rOob.status === "FAIL" && rOob.crop_passed === false, "crop_oob must FAIL cleanly");
-    checks++;
-
-    assert(byId.get("missing_ref")!.status === "MISSING_REF", "missing_ref status mismatch");
-    assert(byId.get("missing_actual")!.status === "MISSING_ACTUAL", "missing_actual status mismatch");
-    assert(report.summary.pass === 3 && report.summary.fail === 5 && report.summary.missing_ref === 1 && report.summary.missing_actual === 1, "summary counts mismatch");
-    assert(computeCompareExitCode(report) === 1, "exit code must be 1 when any FAIL exists");
-    checks += 4;
-
-    // Exit code checks for all-PASS and MISSING under --strict vs non-strict
-    const passOnly = compareCases({
-      manifest: synthManifest,
-      manifestPath: join(workDir, "manifest.json"),
-      cases: [mkCase("identical", {})],
-      refDir,
-      marrowDir: actDir,
-      outDiffsDir: diffDir,
-      strict: true,
-      engine: "ts",
-    });
-    assert(computeCompareExitCode(passOnly) === 0, "all-PASS must exit 0");
-
-    const missStrict = compareCases({
-      manifest: synthManifest,
-      manifestPath: join(workDir, "manifest.json"),
-      cases: [mkCase("missing_ref", {})],
-      refDir,
-      marrowDir: actDir,
-      outDiffsDir: diffDir,
-      strict: true,
-      engine: "ts",
-    });
-    assert(computeCompareExitCode(missStrict) === 2, "MISSING under --strict must exit 2");
-    const missNonStrict = { ...missStrict, strict: false };
-    assert(computeCompareExitCode(missNonStrict) === 1, "MISSING without --strict must exit non-zero (1)");
-    checks += 3;
-
-    // cropPngFile helper check
-    const croppedOut = join(workDir, "cropped.png");
-    const cropInfo = cropPngFile(join(refDir, "identical.png"), [10, 12, 8, 6], croppedOut);
-    assert(cropInfo.sourceWidth === 64 && cropInfo.sourceHeight === 64, "cropPngFile source dims mismatch");
-    const croppedDec = decodePng(new Uint8Array(readFileSync(croppedOut)));
-    assert(croppedDec.width === 8 && croppedDec.height === 6, "cropPngFile output dims mismatch");
-    const refPxOff = (12 * 64 + 10) * 4;
-    assert(
-      croppedDec.data[0] === base.data[refPxOff] &&
-        croppedDec.data[1] === base.data[refPxOff + 1] &&
-        croppedDec.data[2] === base.data[refPxOff + 2],
-      "cropPngFile origin pixel mismatch"
-    );
-    checks += 3;
-
-    // Markdown report sanity
-    const md = formatMarkdownReport(report);
-    assert(md.includes("`identical`") && md.includes("`gui_shift_5px`") && md.includes("MISSING_REF"), "markdown report missing rows");
-    assert(!md.includes("\u2014"), "markdown report must not contain em dashes");
-    checks += 2;
 
     // Path safety checks
     const expectThrow = (fn: () => void, needle: string, label: string): void => {
@@ -2354,6 +2226,14 @@ export function runSelfTest(): {
     expectThrow(() => assertSafePathSyntax("C:\\tmp\\a.png:ads", "p"), "unexpected ':'", "ADS colon");
     expectThrow(() => parseCropRect("0,0,0,10"), "positive", "zero crop width");
     expectThrow(() => parseCropRect("-1,0,10,10"), "non-negative", "negative crop x");
+    expectThrow(() => resolveSafeWritePath("../escape.png", "out", diffDir), "traversal", "write traversal");
+    expectThrow(() => resolveSafeWritePath("subdir/", "out", diffDir), "not a directory", "write trailing slash");
+    mkdirSync(diffDir, { recursive: true });
+    const existingSub = join(diffDir, "existing-dir");
+    mkdirSync(existingSub, { recursive: true });
+    expectThrow(() => resolveSafeWritePath("existing-dir", "out", diffDir), "existing directory", "write existing dir");
+    assert(resolveSafeWritePath("ok-diff.png", "out", diffDir) === resolve(diffDir, "ok-diff.png"), "valid write path mismatch");
+    checks++;
 
     // Symlink escape test (best effort on Windows without Developer Mode privilege)
     const outsideFile = join(workDir, "outside.png");
@@ -2458,63 +2338,74 @@ export function runSelfTest(): {
       expectThrow(() => loadManifest(p), needle, `manifest schema: ${label}`);
     }
 
-    // golden_path resolution in compareCases (with empty refDir, override in refDir, missing golden, non-golden)
+    // golden_path resolution (with empty refDir, override in refDir, missing golden, non-golden)
     const emptyRefDir = join(workDir, "empty-ref");
     mkdirSync(emptyRefDir, { recursive: true });
     const sampleGoldenRel = "tests/e2e/snapshots/1.21.1/title.png";
     const sampleGoldenAbs = resolve(REPO_ROOT, sampleGoldenRel);
+    const goldenMarrowExe = findMarrowExe(null);
     if (existsSync(sampleGoldenAbs)) {
       const goldenActDir = join(workDir, "golden-act");
       mkdirSync(goldenActDir, { recursive: true });
       copyFileSync(sampleGoldenAbs, join(goldenActDir, "golden_hit.png"));
       writePngFile(base, join(goldenActDir, "golden_override.png"));
       writePngFile(base, join(refDir, "golden_override.png"));
-      const goldenReport = compareCases({
-        manifest: loaded.manifest,
-        manifestPath: loaded.path,
-        cases: [
-          mkCase("golden_hit", {
-            reference_mode: "golden",
-            golden_path: sampleGoldenRel,
-            crop: [0, 0, 16, 16],
-          }),
-          mkCase("golden_missing", {
-            reference_mode: "golden",
-            golden_path: "tests/e2e/snapshots/1.21.1/does_not_exist.png",
-          }),
-          mkCase("upstream_ignores_golden", {
-            reference_mode: "upstream_neoforge",
-            golden_path: sampleGoldenRel,
-          }),
-        ],
-        refDir: emptyRefDir,
-        marrowDir: goldenActDir,
-        outDiffsDir: join(workDir, "diffs-golden"),
-        strict: true,
-        engine: "ts",
+      const goldenCases = [
+        mkCase("golden_hit", {
+          reference_mode: "golden",
+          golden_path: sampleGoldenRel,
+          crop: [0, 0, 16, 16],
+        }),
+        mkCase("golden_missing", {
+          reference_mode: "golden",
+          golden_path: "tests/e2e/snapshots/1.21.1/does_not_exist.png",
+        }),
+        mkCase("upstream_ignores_golden", {
+          reference_mode: "upstream_neoforge",
+          golden_path: sampleGoldenRel,
+        }),
+      ];
+      const overrideCase = mkCase("golden_override", {
+        reference_mode: "golden",
+        golden_path: sampleGoldenRel,
+        crop: [0, 0, 16, 16],
       });
-      const gById = new Map(goldenReport.results.map((r) => [r.id, r]));
-      assert(gById.get("golden_hit")!.status === "PASS", "golden_path must be honored during --compare");
-      assert(gById.get("golden_hit")!.ref_path === realpathSync(sampleGoldenAbs), "golden_hit ref_path mismatch");
-      assert(gById.get("golden_missing")!.status === "MISSING_REF", "missing golden_path must be MISSING_REF");
-      assert(gById.get("upstream_ignores_golden")!.status === "MISSING_REF", "upstream_neoforge must ignore golden_path");
-      const overrideReport = compareCases({
-        manifest: synthManifest,
-        manifestPath: join(workDir, "manifest.json"),
-        cases: [
-          mkCase("golden_override", {
-            reference_mode: "golden",
-            golden_path: sampleGoldenRel,
-            crop: [0, 0, 16, 16],
-          }),
-        ],
-        refDir,
-        marrowDir: goldenActDir,
-        outDiffsDir: join(workDir, "diffs-golden-ovr"),
-        strict: true,
-        engine: "ts",
-      });
-      assert(overrideReport.results[0]!.status === "PASS", "explicit refDir file must override golden_path");
+      if (goldenMarrowExe) {
+        const goldenReport = compareCases({
+          manifest: loaded.manifest,
+          manifestPath: loaded.path,
+          cases: goldenCases,
+          refDir: emptyRefDir,
+          marrowDir: goldenActDir,
+          outDiffsDir: join(workDir, "diffs-golden"),
+          strict: true,
+          engine: "marrow",
+          marrowExe: goldenMarrowExe,
+        });
+        const gById = new Map(goldenReport.results.map((r) => [r.id, r]));
+        assert(gById.get("golden_hit")!.status === "PASS", "golden_path must be honored during --compare");
+        assert(gById.get("golden_hit")!.ref_path === realpathSync(sampleGoldenAbs), "golden_hit ref_path mismatch");
+        assert(gById.get("golden_missing")!.status === "MISSING_REF", "missing golden_path must be MISSING_REF");
+        assert(gById.get("upstream_ignores_golden")!.status === "MISSING_REF", "upstream_neoforge must ignore golden_path");
+        const overrideReport = compareCases({
+          manifest: synthManifest,
+          manifestPath: join(workDir, "manifest.json"),
+          cases: [overrideCase],
+          refDir,
+          marrowDir: goldenActDir,
+          outDiffsDir: join(workDir, "diffs-golden-ovr"),
+          strict: true,
+          engine: "marrow",
+          marrowExe: goldenMarrowExe,
+        });
+        assert(overrideReport.results[0]!.status === "PASS", "explicit refDir file must override golden_path");
+      } else {
+        assert(findReferencePng(emptyRefDir, goldenCases[0]!) === realpathSync(sampleGoldenAbs), "golden_hit ref resolution mismatch");
+        assert(findReferencePng(emptyRefDir, goldenCases[1]!) === null, "missing golden_path must resolve to null");
+        assert(findReferencePng(emptyRefDir, goldenCases[2]!) === null, "upstream_neoforge must ignore golden_path");
+        assert(findReferencePng(refDir, overrideCase) === resolve(refDir, "golden_override.png"), "explicit refDir must override golden_path");
+        assert(resolveGoldenPng(overrideCase) === realpathSync(sampleGoldenAbs), "resolveGoldenPng mismatch");
+      }
       checks += 5;
     }
 
@@ -2606,9 +2497,15 @@ export function runSelfTest(): {
       }
     }
 
-    // If marrow CLI binary is present, cross-check direct --crop / --max-mae / --diff-out / --json parity across all 10 synthetic cases
+    // When marrow CLI is present, verify direct --crop / --max-mae / --diff-out / --info / --json parity across all 10 synthetic cases.
+    // On Bun-only CI jobs without a compiled marrow binary, verify missing-CLI error handling and report helpers cleanly.
     const marrowExe = findMarrowExe(null);
     if (marrowExe) {
+      const idInfo = readPngInfoViaMarrow(marrowExe, join(refDir, "identical.png"));
+      assert(idInfo.width === 64 && idInfo.height === 64, "diff-png --info identical dims mismatch");
+      assert(idInfo.bitDepth === 8 && idInfo.colorType === 6 && idInfo.interlace === 0, "diff-png --info identical format mismatch");
+      checks += 2;
+
       const cliReport = compareCases({
         manifest: synthManifest,
         manifestPath: join(workDir, "manifest.json"),
@@ -2621,24 +2518,138 @@ export function runSelfTest(): {
         marrowExe,
       });
       const cliById = new Map(cliReport.results.map((r) => [r.id, r]));
-      assert(cliById.get("identical")!.status === "PASS" && cliById.get("identical")!.crop_mae === 0, "marrow diff-png identical must PASS");
-      assert(cliById.get("px1_below")!.status === "PASS" && Math.abs(cliById.get("px1_below")!.crop_mae! - expectedBelowMae) < 1e-12, "marrow diff-png px1_below exact MAE mismatch");
-      const cliAbove = cliById.get("px1_above")!;
-      assert(cliAbove.status === "FAIL" && Math.abs(cliAbove.crop_mae! - expectedAboveMae) < 1e-12, "marrow diff-png px1_above must FAIL with exact MAE");
-      assert(cliAbove.crop_diff_path !== null && existsSync(cliAbove.crop_diff_path), "marrow diff-png px1_above must emit cropped diff PNG");
-      const cliAboveDec = decodePng(new Uint8Array(readFileSync(cliAbove.crop_diff_path!)));
-      assert(cliAboveDec.width === 2 && cliAboveDec.height === 2, "marrow diff-png px1_above crop diff must be 2x2");
-      const cliShift = cliById.get("gui_shift_5px")!;
-      assert(cliShift.status === "FAIL" && cliShift.crop_diff_path !== null && existsSync(cliShift.crop_diff_path), "marrow diff-png shift must FAIL and emit diff");
-      const cliShiftDec = decodePng(new Uint8Array(readFileSync(cliShift.crop_diff_path!)));
-      assert(cliShiftDec.width === 32 && cliShiftDec.height === 32, "marrow diff-png shift crop diff must be 32x32");
-      assert(cliById.get("outside_big")!.crop_mae === 0 && cliById.get("outside_big")!.status === "FAIL", "marrow diff-png outside_big mismatch");
-      assert(cliById.get("outside_small")!.crop_mae === 0 && cliById.get("outside_small")!.status === "PASS", "marrow diff-png outside_small mismatch");
-      assert(cliById.get("dim_mismatch")!.status === "FAIL" && cliById.get("dim_mismatch")!.full_mae === 1, "marrow diff-png dim_mismatch mismatch");
-      assert(cliById.get("crop_oob")!.status === "FAIL" && cliById.get("crop_oob")!.crop_passed === false, "marrow diff-png crop_oob must FAIL cleanly");
-      assert(cliById.get("missing_ref")!.status === "MISSING_REF" && cliById.get("missing_actual")!.status === "MISSING_ACTUAL", "marrow diff-png missing status mismatch");
+
+      const rId = cliById.get("identical")!;
+      assert(rId.status === "PASS", "identical must PASS");
+      assert(rId.full_mae === 0 && rId.crop_mae === 0 && rId.changed_pct === 0, "identical MAE must be 0");
+      assert(rId.diff_path === null && rId.full_diff_path === null && rId.crop_diff_path === null, "identical must not emit diff PNG");
+      assert(rId.engine === "marrow", "identical engine must be marrow");
+      checks += 4;
+
+      const rBelow = cliById.get("px1_below")!;
+      assert(rBelow.status === "PASS", `px1_below must PASS, got ${rBelow.status}: ${rBelow.failure_reasons.join("; ")}`);
+      assert(rBelow.crop_mae !== null && Math.abs(rBelow.crop_mae - expectedBelowMae) < 1e-12, "px1_below crop MAE mismatch");
+      assert(rBelow.crop_passed === true && rBelow.full_passed === true, "px1_below full/crop flags mismatch");
+      assert(rBelow.crop_max_channel_delta === 5, `px1_below max delta expected 5, got ${rBelow.crop_max_channel_delta}`);
+      checks += 4;
+
+      const rAbove = cliById.get("px1_above")!;
+      assert(rAbove.status === "FAIL", "px1_above must FAIL (crop MAE > 0.001)");
+      assert(rAbove.crop_mae !== null && Math.abs(rAbove.crop_mae - expectedAboveMae) < 1e-12, "px1_above crop MAE mismatch");
+      assert(rAbove.crop_passed === false && rAbove.crop_max_channel_delta === 5, "px1_above crop flag/delta mismatch");
+      assert(rAbove.crop_diff_path !== null && existsSync(rAbove.crop_diff_path), "px1_above must emit crop diff PNG");
+      const aboveInfo = readPngInfoViaMarrow(marrowExe, rAbove.crop_diff_path!);
+      assert(aboveInfo.width === 2 && aboveInfo.height === 2 && aboveInfo.colorType === 6, "px1_above diff dimensions must be 2x2 RGBA8");
+      const idAlwaysDiffPath = join(workDir, "diffs-cli", "identical-always-2x2.png");
+      const idAlways = diffViaMarrow(
+        marrowExe,
+        join(actDir, "identical.png"),
+        join(refDir, "identical.png"),
+        0.001,
+        100,
+        idAlwaysDiffPath,
+        true,
+        [16, 16, 2, 2]
+      );
+      assert(idAlways.diffPath !== null && existsSync(idAlways.diffPath), "alwaysDiff must emit 2x2 baseline diff PNG");
+      const overlayDelta = diffViaMarrow(marrowExe, rAbove.crop_diff_path!, idAlways.diffPath!, 0, 0, null, false);
+      assert(overlayDelta.changedPixels === 1 && overlayDelta.maxChannelDelta > 0, `expected 1 amplified crimson pixel in 2x2 diff, got ${overlayDelta.changedPixels}`);
+      checks += 7;
+
+      const rShift = cliById.get("gui_shift_5px")!;
+      assert(rShift.status === "FAIL", "gui_shift_5px must FAIL");
+      assert(rShift.crop_diff_path !== null && existsSync(rShift.crop_diff_path), "gui_shift_5px must emit crop diff PNG");
+      const shiftCropInfo = readPngInfoViaMarrow(marrowExe, rShift.crop_diff_path!);
+      assert(shiftCropInfo.width === 32 && shiftCropInfo.height === 32, "gui_shift_5px crop diff dimensions must be 32x32");
+      assert(rShift.crop_changed_pct !== null && rShift.crop_changed_pct > 0, "gui_shift_5px must report changed crop pixels");
+      assert(rShift.full_diff_path !== null && existsSync(rShift.full_diff_path), "gui_shift_5px must emit full diff PNG");
+      const shiftFullInfo = readPngInfoViaMarrow(marrowExe, rShift.full_diff_path!);
+      assert(shiftFullInfo.width === 64 && shiftFullInfo.height === 64, "gui_shift_5px full diff dimensions must be 64x64");
+      checks += 6;
+
+      const rOutBig = cliById.get("outside_big")!;
+      assert(rOutBig.crop_mae === 0 && rOutBig.crop_changed_pct === 0, "outside-crop change must produce crop_mae=0");
+      assert(rOutBig.crop_passed === true && rOutBig.crop_diff_path === null, "crop check must ignore outside-crop change");
+      assert(rOutBig.full_passed === false && rOutBig.status === "FAIL", "large outside-crop change must still fail full-frame check");
+      checks += 3;
+
+      const rOutSmall = cliById.get("outside_small")!;
+      assert(rOutSmall.crop_mae === 0 && rOutSmall.crop_passed === true && rOutSmall.status === "PASS", "small outside-crop change must PASS with crop_mae=0");
+      checks++;
+
+      const rDim = cliById.get("dim_mismatch")!;
+      assert(rDim.status === "FAIL" && rDim.full_mae === 1, "dim_mismatch must FAIL with full_mae=1");
+      assert(rDim.full_passed === false && rDim.crop_passed === false, "dim_mismatch flags mismatch");
+      assert(rDim.failure_reasons.some((msg) => msg.includes("dimension mismatch")), "dim_mismatch must report reason");
+      checks += 3;
+
+      const rOob = cliById.get("crop_oob")!;
+      assert(rOob.status === "FAIL" && rOob.crop_passed === false && rOob.full_passed === true, "crop_oob must FAIL cleanly on crop only");
+      checks++;
+
+      assert(cliById.get("missing_ref")!.status === "MISSING_REF", "missing_ref status mismatch");
+      assert(cliById.get("missing_actual")!.status === "MISSING_ACTUAL", "missing_actual status mismatch");
+      assert(
+        cliReport.summary.pass === 3 &&
+          cliReport.summary.fail === 5 &&
+          cliReport.summary.missing_ref === 1 &&
+          cliReport.summary.missing_actual === 1,
+        "summary counts mismatch"
+      );
+      assert(computeCompareExitCode(cliReport) === 1, "exit code must be 1 when any FAIL exists");
+      checks += 4;
+
+      const passOnly = compareCases({
+        manifest: synthManifest,
+        manifestPath: join(workDir, "manifest.json"),
+        cases: [mkCase("identical", {})],
+        refDir,
+        marrowDir: actDir,
+        outDiffsDir: join(workDir, "diffs-cli"),
+        strict: true,
+        engine: "marrow",
+        marrowExe,
+      });
+      assert(computeCompareExitCode(passOnly) === 0, "all-PASS must exit 0");
+
+      const missStrict = compareCases({
+        manifest: synthManifest,
+        manifestPath: join(workDir, "manifest.json"),
+        cases: [mkCase("missing_ref", {})],
+        refDir,
+        marrowDir: actDir,
+        outDiffsDir: join(workDir, "diffs-cli"),
+        strict: true,
+        engine: "marrow",
+        marrowExe,
+      });
+      assert(computeCompareExitCode(missStrict) === 2, "MISSING under --strict must exit 2");
+      assert(computeCompareExitCode({ ...missStrict, strict: false }) === 1, "MISSING without --strict must exit non-zero (1)");
+      checks += 3;
+
+      const md = formatMarkdownReport(cliReport);
+      assert(md.includes("`identical`") && md.includes("`gui_shift_5px`") && md.includes("MISSING_REF"), "markdown report missing rows");
+      assert(!md.includes("\u2014"), "markdown report must not contain em dashes");
+      checks += 2;
       testedMarrowCli = true;
-      checks += 12;
+    } else {
+      expectThrow(() => resolveDiffEngine("auto"), "marrow CLI binary was not found", "missing marrow CLI error");
+      const synthReport: ParityReport = {
+        version: 1,
+        generated_at: new Date().toISOString(),
+        manifest: join(workDir, "manifest.json"),
+        ref_dir: refDir,
+        marrow_dir: actDir,
+        diff_dir: diffDir,
+        engine: "marrow",
+        strict: true,
+        summary: { total: 1, pass: 0, fail: 0, missing_ref: 1, missing_actual: 0, ok: false },
+        results: [],
+      };
+      assert(computeCompareExitCode(synthReport) === 2, "strict missing must exit 2");
+      assert(computeCompareExitCode({ ...synthReport, strict: false }) === 1, "non-strict missing must exit 1");
+      assert(!formatMarkdownReport(synthReport).includes("\u2014"), "markdown report must not contain em dashes");
+      checks += 3;
     }
 
     return { ok: true, checks, manifestCases: loaded.manifest.cases.length, testedMarrowCli };
@@ -2650,8 +2661,7 @@ export function runSelfTest(): {
 const USAGE = [
   "usage:",
   "  bun tests/e2e/mod_parity.ts --list [--mod <name>] [--case <id>] [--all] [--ref-dir <dir>] [--cases <file>] [--json]",
-  "  bun tests/e2e/mod_parity.ts --compare <ref-dir> <marrow-dir> [--out-report <json>] [--out-md <md>] [--out-diffs <dir>] [--strict] [--mod <name>] [--case <id>] [--all] [--engine auto|marrow|ts] [--marrow-exe <path>] [--always-diff] [--cases <file>] [--json]",
-  "  bun tests/e2e/mod_parity.ts --crop-only <in.png> <x,y,w,h> <out.png> [--json]",
+  "  bun tests/e2e/mod_parity.ts --compare <ref-dir> <marrow-dir> [--out-report <json>] [--out-md <md>] [--out-diffs <dir>] [--strict] [--mod <name>] [--case <id>] [--all] [--engine auto|marrow] [--marrow-exe <path>] [--always-diff] [--cases <file>] [--json]",
   "  bun tests/e2e/mod_parity.ts --check-missing <ref-dir> [--mod <name>] [--case <id>] [--all] [--strict] [--cases <file>] [--json]",
   "  bun tests/e2e/mod_parity.ts --prepare-capture <game-dir> [--cases <file>] [--json]",
   "  bun tests/e2e/mod_parity.ts --self-test [--json]",
@@ -2694,7 +2704,7 @@ if (import.meta.main) {
     process.exit(0);
   }
 
-  let mode: "list" | "compare" | "crop-only" | "check-missing" | "prepare-capture" | "self-test" | null = null;
+  let mode: "list" | "compare" | "check-missing" | "prepare-capture" | "self-test" | null = null;
   const setMode = (next: NonNullable<typeof mode>) => {
     if (mode !== null) {
       cliError(asJson, `conflicting modes: --${mode} and --${next}`);
@@ -2704,9 +2714,6 @@ if (import.meta.main) {
 
   let compareRefDir: string | null = null;
   let compareMarrowDir: string | null = null;
-  let cropIn: string | null = null;
-  let cropRectRaw: string | null = null;
-  let cropOut: string | null = null;
   let checkMissingDir: string | null = null;
   let prepareCaptureDir: string | null = null;
   let listRefDir: string | null = null;
@@ -2733,10 +2740,7 @@ if (import.meta.main) {
       compareRefDir = takeValue(args, ++i, "--compare <ref-dir>", asJson);
       compareMarrowDir = takeValue(args, ++i, "--compare <marrow-dir>", asJson);
     } else if (a === "--crop-only") {
-      setMode("crop-only");
-      cropIn = takeValue(args, ++i, "--crop-only <in.png>", asJson);
-      cropRectRaw = takeValue(args, ++i, "--crop-only <x,y,w,h>", asJson);
-      cropOut = takeValue(args, ++i, "--crop-only <out.png>", asJson);
+      cliError(asJson, "--crop-only was retired with tests/e2e/snapshot.ts; pass --crop x,y,w,h directly to marrow diff-png");
     } else if (a === "--check-missing") {
       setMode("check-missing");
       checkMissingDir = takeValue(args, ++i, "--check-missing <ref-dir>", asJson);
@@ -2765,8 +2769,11 @@ if (import.meta.main) {
       alwaysDiff = true;
     } else if (a === "--engine") {
       const val = takeValue(args, ++i, "--engine", asJson);
-      if (val !== "auto" && val !== "marrow" && val !== "ts") {
-        cliError(asJson, `invalid --engine '${val}': expected auto, marrow, or ts`);
+      if (val === "ts") {
+        cliError(asJson, "--engine ts was retired with tests/e2e/snapshot.ts; use --engine auto or marrow");
+      }
+      if (val !== "auto" && val !== "marrow") {
+        cliError(asJson, `invalid --engine '${val}': expected auto or marrow`);
       }
       engine = val;
     } else if (a === "--marrow-exe" || a === "--marrow-bin") {
@@ -2779,7 +2786,7 @@ if (import.meta.main) {
   }
 
   if (mode === null) {
-    cliError(asJson, "one of --list, --compare, --crop-only, --check-missing, --prepare-capture, or --self-test is required");
+    cliError(asJson, "one of --list, --compare, --check-missing, --prepare-capture, or --self-test is required");
   }
 
   try {
@@ -2790,19 +2797,6 @@ if (import.meta.main) {
       } else {
         console.log(
           `[mod_parity] self-test PASS (${res.checks} checks, ${res.manifestCases} manifest cases, marrow_cli=${res.testedMarrowCli})`
-        );
-      }
-      process.exit(0);
-    }
-
-    if (mode === "crop-only") {
-      const rect = parseCropRect(cropRectRaw!);
-      const res = cropPngFile(cropIn!, rect, cropOut!);
-      if (asJson) {
-        console.log(JSON.stringify({ ok: true, ...res }));
-      } else {
-        console.log(
-          `[mod_parity] cropped ${res.sourceWidth}x${res.sourceHeight} [${rect.join(",")}] -> ${res.output}`
         );
       }
       process.exit(0);

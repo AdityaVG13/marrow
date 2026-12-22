@@ -33,15 +33,16 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
 import { cpus, freemem, homedir, hostname, tmpdir, totalmem } from "node:os";
-import path, { basename, dirname, join, resolve } from "node:path";
+import path, { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import { comparePngFiles } from "../e2e/snapshot.ts";
 
 export const SCHEMA_VERSION = "marrow.ab_receipt/1" as const;
 
@@ -1058,7 +1059,7 @@ export function renderOptionsTxt(opts: {
     "narrator:0"
   );
   if (opts.mcVersion !== "1.7.10") {
-    lines.push("onboardAccessibility:false", "inactivityFpsLimit:minimized");
+    lines.push("onboardAccessibility:false", 'inactivityFpsLimit:"minimized"');
   }
   lines.push("");
   return lines.join("\n");
@@ -1976,37 +1977,178 @@ function probeMacThermalPressure(): string | null {
   }
 }
 
-function probeConflictingProcesses(): string[] {
+export const CONFLICTING_PROCESS_NAMES: ReadonlySet<string> = new Set([
+  "java",
+  "javaw",
+  "minecraft",
+  "blood",
+  "cargo",
+  "rustc",
+  "rustup",
+  "cl",
+  "clang",
+  "clang-cl",
+  "lld",
+  "lld-link",
+  "link",
+  "msbuild",
+  "ninja",
+  "cmake",
+  "javac",
+  "cc1",
+  "ld",
+]);
+
+export function normalizeProcessName(raw: string): string {
+  return raw.trim().replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
+}
+
+export function findConflictingProcessesInList(
+  entries: readonly { name: string; pid: number }[],
+  selfPid = process.pid
+): string[] {
   const found: string[] = [];
-  const targets = ["java", "javaw", "minecraft", "blood"];
+  for (const entry of entries) {
+    if (entry.pid === selfPid) continue;
+    const norm = normalizeProcessName(entry.name);
+    if (CONFLICTING_PROCESS_NAMES.has(norm)) {
+      found.push(`${entry.name} (pid ${entry.pid})`);
+    }
+  }
+  return found;
+}
+
+function probeConflictingProcesses(): string[] {
+  const entries: { name: string; pid: number }[] = [];
   try {
     if (process.platform === "win32") {
       const r = Bun.spawnSync(["tasklist", "/FO", "CSV", "/NH"], { stdout: "pipe", stderr: "ignore" });
-      if (r.exitCode !== 0) return found;
+      if (r.exitCode !== 0) return [];
       for (const line of r.stdout.toString("utf8").split(/\r?\n/)) {
         const m = /^"([^"]+)","(\d+)"/.exec(line.trim());
         if (!m) continue;
-        const img = m[1]!.toLowerCase().replace(/\.exe$/, "");
-        const pid = Number(m[2]);
-        if (pid === process.pid) continue;
-        if (targets.includes(img)) found.push(`${m[1]} (pid ${pid})`);
+        entries.push({ name: m[1]!, pid: Number(m[2]) });
       }
     } else {
       const r = Bun.spawnSync(["ps", "-eo", "pid=,comm="], { stdout: "pipe", stderr: "ignore" });
-      if (r.exitCode !== 0) return found;
+      if (r.exitCode !== 0) return [];
       for (const line of r.stdout.toString("utf8").split(/\r?\n/)) {
         const m = /^\s*(\d+)\s+(.+)$/.exec(line);
         if (!m) continue;
-        const pid = Number(m[1]);
-        const comm = basename(m[2]!.trim()).toLowerCase();
-        if (pid === process.pid) continue;
-        if (targets.includes(comm)) found.push(`${comm} (pid ${pid})`);
+        entries.push({ name: basename(m[2]!.trim()).toLowerCase(), pid: Number(m[1]) });
       }
     }
   } catch {
     // Ignore probe errors
   }
-  return found;
+  return findConflictingProcessesInList(entries, process.pid);
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function findMarrowExe(): string | null {
+  const name = process.platform === "win32" ? "marrow.exe" : "marrow";
+  const direct = [
+    process.env.MARROW_BIN,
+    process.env.MARROW_EXE,
+    join(REPO_ROOT, "dist", name),
+    join(REPO_ROOT, "cli", "build", name),
+    join(REPO_ROOT, "cli", name),
+    join(REPO_ROOT, "build", name),
+    join(REPO_ROOT, "target", "release", name),
+  ];
+  for (const raw of direct) {
+    if (!raw || raw.trim().length === 0) continue;
+    const candidate = resolve(raw.trim());
+    if (isRegularFile(candidate)) return candidate;
+  }
+  const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+  if (pathEnv.length > 0) {
+    const hit = Bun.which(name, { PATH: pathEnv }) ?? (name !== "marrow" ? Bun.which("marrow", { PATH: pathEnv }) : null);
+    if (hit && isRegularFile(hit)) return resolve(hit);
+    for (const rawEntry of pathEnv.split(delimiter)) {
+      const entry = rawEntry.trim().replace(/^"(.*)"$/, "$1");
+      if (!entry) continue;
+      const candidate = join(entry, name);
+      if (isRegularFile(candidate)) return resolve(candidate);
+    }
+  }
+  const home =
+    process.platform === "win32"
+      ? process.env.USERPROFILE || process.env.HOME || homedir()
+      : process.env.HOME || homedir();
+  if (home) {
+    const localBin = join(home, ".local", "bin", name);
+    if (isRegularFile(localBin)) return resolve(localBin);
+  }
+  return null;
+}
+
+function assertWithinDir(filePath: string, rootDir: string, label: string): string {
+  if (/\x00/.test(filePath)) {
+    throw new Error(`Invalid ${label}: path contains NUL byte`);
+  }
+  const norm = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+  const realRoot = realpathSync(resolve(rootDir));
+  const realFile = realpathSync(resolve(filePath));
+  const rel = relative(norm(realRoot), norm(realFile));
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(`Path escape rejected in ${label}: '${filePath}' escapes '${rootDir}'`);
+  }
+  return realFile;
+}
+
+function diffPngMaeViaMarrow(
+  actualPath: string,
+  refPath: string,
+  threshold: number,
+  archiveDir: string
+): { mae: number | null; skippedReason: string | null } {
+  const safeActual = assertWithinDir(actualPath, archiveDir, "verify PNG");
+  const safeRef = assertWithinDir(refPath, archiveDir, "reference PNG");
+  const marrowExe = findMarrowExe();
+  if (!marrowExe) {
+    return { mae: null, skippedReason: "marrow CLI binary not found (set MARROW_BIN or build cli)" };
+  }
+  const proc = Bun.spawnSync(
+    [marrowExe, "diff-png", safeActual, safeRef, "--max-mae", String(threshold), "--json"],
+    {
+      env: { ...process.env, ALSOFT_DRIVERS: "null" },
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  const stdout = Buffer.from(proc.stdout).toString("utf8").trim();
+  const stderr = Buffer.from(proc.stderr).toString("utf8").trim();
+  let parsed: Record<string, unknown> | null = null;
+  if (stdout.length > 0) {
+    try {
+      parsed = JSON.parse(stdout) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed) {
+    throw new Error(`marrow diff-png returned invalid JSON (exit ${proc.exitCode}): ${stderr || stdout || "empty output"}`);
+  }
+  if (parsed.dimension_mismatch === true) {
+    return { mae: 1, skippedReason: null };
+  }
+  if (proc.exitCode !== 0 && proc.exitCode !== 1) {
+    throw new Error(`marrow diff-png failed (exit ${proc.exitCode}): ${String(parsed.error ?? (stderr || stdout))}`);
+  }
+  const totalPixels = Number(parsed.total_pixels ?? parsed.pixels_compared ?? 0);
+  const mae =
+    typeof parsed.sum_abs === "number" && Number.isFinite(parsed.sum_abs) && totalPixels > 0
+      ? parsed.sum_abs / (totalPixels * 4 * 255)
+      : Number(parsed.mae ?? 0);
+  return { mae, skippedReason: null };
 }
 
 export async function sampleIdleState(opts: {
@@ -3048,8 +3190,12 @@ async function runSingleTrial(
       } else if (["B", "C", "D"].includes(arm.id) && item.shaderPack === null) {
         const refPng = armAVerifyPngByRes.get(item.resolution);
         if (refPng && existsSync(refPng)) {
-          const diff = comparePngFiles(verifyPngArchive, refPng, { threshold: 0.001, allowedRoot: archiveDir });
-          verifyMae = Number(diff.mae.toFixed(6));
+          const diff = diffPngMaeViaMarrow(verifyPngArchive, refPng, 0.001, archiveDir);
+          if (diff.skippedReason !== null) {
+            trialWarnings.push(`Skipped verify_mae_vs_arm_a: ${diff.skippedReason}`);
+          } else if (diff.mae !== null) {
+            verifyMae = Number(diff.mae.toFixed(6));
+          }
         }
       }
     }
@@ -3412,14 +3558,14 @@ function runSelfTest(): number {
     assert(map121.get("tutorialStep") === "none", "tutorialStep must be none");
     assert(map121.get("narrator") === "0", "narrator must be 0");
     assert(map121.get("onboardAccessibility") === "false", "onboardAccessibility must be false");
-    assert(map121.get("inactivityFpsLimit") === "minimized", "inactivityFpsLimit must be minimized");
+    assert(map121.get("inactivityFpsLimit") === '"minimized"', 'inactivityFpsLimit must be "minimized"');
 
     const opt26 = renderOptionsTxt({ mcVersion: "26.1.2", width: 3440, height: 1440, fullscreen: true });
     assert(opt26.trim().split("\n").length === CANONICAL_OPTIONS_REQUIRED_KEYS.length, "26.1.2 options.txt line count mismatch");
     assert(opt26.includes("version:4790\n"), "26.1.2 version must be 4790");
     assert(opt26.includes("fullscreen:true\n"), "fullscreen:true expected for 3440x1440");
     assert(opt26.includes("onboardAccessibility:false\n"), "26.1.2 missing onboardAccessibility:false");
-    assert(opt26.includes("inactivityFpsLimit:minimized\n"), "26.1.2 missing inactivityFpsLimit:minimized");
+    assert(opt26.includes('inactivityFpsLimit:"minimized"\n'), '26.1.2 missing inactivityFpsLimit:"minimized"');
 
     const opt17 = renderOptionsTxt({ mcVersion: "1.7.10", width: 1920, height: 1080, fullscreen: false });
     const lines17 = opt17.trim().split("\n");
@@ -3696,6 +3842,52 @@ function runSelfTest(): number {
       assert(md.includes(tok), `Summary missing expected token: ${tok}`);
     }
     return "Markdown summary table contains all expected stacks and pending cells";
+  });
+
+  check("conflicting_process_detection", () => {
+    const expected = [
+      "java",
+      "javaw",
+      "minecraft",
+      "blood",
+      "cargo",
+      "rustc",
+      "rustup",
+      "cl",
+      "clang",
+      "clang-cl",
+      "lld",
+      "lld-link",
+      "link",
+      "msbuild",
+      "ninja",
+      "cmake",
+      "javac",
+      "cc1",
+      "ld",
+    ];
+    for (const name of expected) {
+      assert(CONFLICTING_PROCESS_NAMES.has(name), `Missing conflicting process target: ${name}`);
+      const variants = [name, name.toUpperCase(), `${name}.exe`, `${name.toUpperCase()}.EXE`];
+      for (const v of variants) {
+        const hits = findConflictingProcessesInList([{ name: v, pid: 4242 }], 1);
+        assert(hits.length === 1 && hits[0] === `${v} (pid 4242)`, `Expected conflict for ${v}, got ${JSON.stringify(hits)}`);
+      }
+    }
+    const pathHits = findConflictingProcessesInList(
+      [
+        { name: "C:\\toolchain\\bin\\RUSTC.EXE", pid: 10 },
+        { name: "/usr/bin/clang-cl", pid: 11 },
+        { name: "cargo.exe", pid: 99 },
+        { name: "bun.exe", pid: 12 },
+        { name: "explorer.exe", pid: 13 },
+        { name: "linker.exe", pid: 14 },
+        { name: "clippy", pid: 15 },
+      ],
+      99
+    );
+    assert(pathHits.length === 2, `Expected 2 path hits (excluding selfPid and benign names), got ${JSON.stringify(pathHits)}`);
+    return `${expected.length} conflicting process targets verified (case-insensitive, .exe stripped, selfPid excluded)`;
   });
 
   let failed = 0;

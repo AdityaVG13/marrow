@@ -3,26 +3,34 @@ namespace cli
 // Subcommand:
 //   marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]
 //
-// Deterministic randomized property-based test runner (SplitMix64 PRNG) over
+// Deterministic randomized property-based test runner (`prim.SplitMix64`) over
 // the pure-Blood workspace packages declared in `cli/package.blood`:
-//   - pack     (`ClotBuilder` round-trip, BLAKE3 tamper, section bounds)
-//   - manifest (parse/format round-trip across all 40 hooks `0..39`)
-//   - image    (`encode_png_rgba8` + `encode_png_rgba8_compressed` + `decode_png_rgba8`)
+//   - pack     (`ClotBuilder` round-trip, class patch lookup, BLAKE3 tamper, section bounds)
+//   - manifest (parse/format round-trip across all 45 hooks `0..44`, Kahn topo solve,
+//               lockfile/dispatch determinism, cycle/host-cap denial, tier-DAG checks)
+//   - image    (`encode_png_rgba8` + `encode_png_rgba8_compressed` + `decode_png_rgba8`,
+//               `downsample_box2x_rgba8` bounds)
 //   - video    (`MVID1` PackBits RLE round-trip and CRC-32)
 //   - launcher (`flatworld` gzip NBT determinism across seeds and versions)
 //   - zip      (round-trip and corrupt/truncated archive rejection)
+//   - wire     (host frame init, LE scalars, key bitmap, status scratch, EventRing,
+//               CmdRing, and PacketArena wraparound round-trips)
+//   - text     (`TrigramIndex` exact, case-insensitive, prefix, and miss recall)
 
 /// Default deterministic SplitMix64 seed for `marrow prop`: ASCII "marrow" (`0x6D6172726F77` = `120265299357559`).
-pub const DEFAULT_PROP_SEED: u64 = 0x6D6172726F77u64
+pub const DEFAULT_PROP_SEED: u64 = prim.CANONICAL_SEED
 
 /// Default number of randomized cases executed per property suite.
 pub const DEFAULT_PROP_CASES: u64 = 100u64
 
-/// Number of built-in property suites executed by `marrow prop`.
+/// Number of core property suites executed by `run_prop_suites`.
 pub const PROP_SUITE_COUNT: u64 = 6u64
 
+/// Total number of built-in property suites executed by `marrow prop` and `run_all_prop_suites`.
+pub const PROP_ALL_SUITE_COUNT: u64 = 8u64
+
 priv const PROP_MAX_CASES: u64 = 1_000_000u64
-priv const PROP_ALL_HOOKS_MASK: u64 = 0x0000_1FFF_FFFF_FFFFu64
+priv const PROP_ALL_HOOKS_MASK: u64 = manifest.HOOK_VALID_MASK
 priv const PROP_ALL_CAPS_MASK: u64 = manifest.CAP_ENGINE_MASK | manifest.CAP_HOST_MASK
 priv const PROP_CLOT_HEADER_DIR_BYTES: u64 = pack.HEADER_BYTES + pack.DIR_BYTES
 priv const PROP_MVID_HEADER_BYTES: u64 = video.MVID_HEADER_BYTES
@@ -85,13 +93,11 @@ pub struct PropReport {
 // SplitMix64 PRNG and byte helpers
 // ---------------------------------------------------------------------------
 
-@overflow(wrap)
 priv fn prop_splitmix_next(mut state: u64) -> u64 {
-    state = state + 0x9E37_79B9_7F4A_7C15u64
-    let z: u64 = state
-    z = (z ^ (z >> 30u32)) * 0xBF58_476D_1CE4_E5B9u64
-    z = (z ^ (z >> 27u32)) * 0x94D0_49BB_1331_11EBu64
-    z ^ (z >> 31u32)
+    let rng: prim.SplitMix64 = prim.SplitMix64.new(state)
+    let out: u64 = rng.next_u64()
+    state = rng.state
+    out
 }
 
 @overflow(wrap)
@@ -423,6 +429,7 @@ priv fn prop_pack_case(mut rng: u64, c: u64) -> Option<str> {
         if me.side != fx.mods[check_m].side
             || me.caps_mask != fx.mods[check_m].caps
             || me.hooks_mask != fx.mods[check_m].hooks
+            || (me.hooks_mask >> manifest.HOOK_COUNT.to_u64()) != 0u64
         {
             return .Some("mod_entry metadata mismatch at mod ${check_m}")
         }
@@ -462,6 +469,22 @@ priv fn prop_pack_case(mut rng: u64, c: u64) -> Option<str> {
     }
     if pack.lookup_asset(raw, "ns:definitely_absent_${c}") is .Some(_) {
         return .Some("lookup_asset returned payload for absent key")
+    }
+
+    if fx.has_patch {
+        let cls_hash: u64 = std.hash.xxh64(fx.patch_name, 0u64)
+        match pack.lookup_class_patch_hash(raw, cls_hash) {
+            .Some(pb) => {
+                if !std.bytes.eq(pb, fx.patch_bytes.view_of()) {
+                    return .Some("class patch payload mismatch")
+                }
+            },
+            .None => return .Some("missing class patch after round-trip"),
+        }
+        let absent_hash: u64 = std.hash.xxh64("net/minecraft/client/Absent_${c}", 0u64)
+        if absent_hash != cls_hash && pack.lookup_class_patch_hash(raw, absent_hash) is .Some(_) {
+            return .Some("lookup_class_patch_hash returned payload for absent class")
+        }
     }
 
     if fx.has_shader {
@@ -595,6 +618,23 @@ priv fn prop_pack_case(mut rng: u64, c: u64) -> Option<str> {
         .Ok { .. } => return .Some("invalid sect_count was accepted"),
     }
 
+    // Full-range single-bit flips (3 random offsets across header, directory, and payload).
+    let flip_buf: Vec<u8> = img1.clone()
+    let fi: u64 = 0u64
+    while fi < 3u64 {
+        let fpos: u64 = prop_rng_range(mut rng, 0u64, total)
+        let fbit: u8 = (1u64 << (prop_splitmix_next(mut rng) & 7u64)).to_u8()
+        let orig: u8 = flip_buf[fpos]
+        flip_buf[fpos] = orig ^ fbit
+        let rejected: bool = pack.verify_header(flip_buf.view_of()) is .Err
+            || pack.verify_digest(flip_buf.view_of()) is .Err
+        flip_buf[fpos] = orig
+        if !rejected {
+            return .Some("single-bit flip at offset ${fpos}/${total} was accepted")
+        }
+        fi += 1u64
+    }
+
     // Truncation at random cut in 0..total.
     let cut: u64 = prop_rng_range(mut rng, 0u64, total)
     match pack.verify_header(raw[0u64..cut]) {
@@ -610,8 +650,319 @@ priv fn prop_pack_case(mut rng: u64, c: u64) -> Option<str> {
 }
 
 // ---------------------------------------------------------------------------
-// Suite 1: `manifest` (parse/format round-trip across all 40 hooks `0..39`)
+// Suite 1: `manifest` (round-trip, topo solve, cycles, host caps, tier DAG)
 // ---------------------------------------------------------------------------
+
+priv fn prop_find_u32_pos(order: [u32], target: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < order.len() {
+        if order[i] == target {
+            return i
+        }
+        i += 1u64
+    }
+    order.len()
+}
+
+priv fn prop_fmt_padded_id(prefix: str, idx: u64) -> str {
+    if idx < 10u64 {
+        "${prefix}_00${idx}"
+    } else if idx < 100u64 {
+        "${prefix}_0${idx}"
+    } else {
+        "${prefix}_${idx}"
+    }
+}
+
+priv fn prop_make_dag_manifest(
+    id: str,
+    move deps: Vec<manifest.DepSpec>,
+    caps_mask: u64,
+    hooks_mask: u64,
+) -> Result<manifest.ModManifest, str> {
+    let spec: manifest.ModManifest = manifest.ModManifest {
+        id: id.clone(),
+        name: id.clone(),
+        version: "0.1.0",
+        side: manifest.Side.Both,
+        mc: ["1.7.10", "1.21.1", "26.1.2"],
+        caps_mask: caps_mask,
+        hooks_mask: hooks_mask,
+        deps: move deps,
+    }
+    let src: str = manifest.format_manifest(spec)
+    try {
+        let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+        .Ok(move parsed)
+    } catch {
+        e => .Err("parse_manifest failed on generated DAG manifest: ${format_manifest_err(e)}"),
+    }
+}
+
+priv fn prop_check_cycle_len(k: u64) -> Option<str> {
+    let cyc: Vec<manifest.ModManifest> = Vec.with_capacity<manifest.ModManifest>(k)
+    let i: u64 = 0u64
+    while i < k {
+        let nxt: u64 = if i + 1u64 < k { i + 1u64 } else { 0u64 }
+        let deps: Vec<manifest.DepSpec> = [manifest.DepSpec { id: prop_fmt_padded_id("cyc", nxt), req: "*" }]
+        let parsed: manifest.ModManifest = match prop_make_dag_manifest(
+            prop_fmt_padded_id("cyc", i),
+            move deps,
+            manifest.CAP_HUD,
+            manifest.HOOK_CLIENT_TICK,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => return .Some(move error),
+        }
+        cyc.push(move parsed)
+        i += 1u64
+    }
+    try {
+        let _o: Vec<u32> = manifest.solve_topo(cyc, false)?
+        .Some("solve_topo did not reject dependency cycle of length ${k}")
+    } catch {
+        manifest.ManifestError.Cycle { .. } => .None,
+        e => .Some("solve_topo returned ${format_manifest_err(e)} instead of Cycle for length ${k}"),
+    }
+}
+
+priv fn prop_check_host_cap_bit(cap_bit: u64, label: str) -> Option<str> {
+    let hm: manifest.ModManifest = match prop_make_dag_manifest(
+        "priv_mod",
+        [],
+        manifest.CAP_HUD | cap_bit,
+        manifest.HOOK_CLIENT_TICK,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => return .Some(move error),
+    }
+    if !manifest.has_host_caps(hm.caps_mask) {
+        return .Some("has_host_caps returned false for .${label}")
+    }
+    let hm_allow: manifest.ModManifest = manifest.clone_manifest(hm)
+    let deny_err: Option<str> = try {
+        let _o: Vec<u32> = manifest.solve_topo([move hm], false)?
+        .Some("solve_topo did not deny host cap .${label} without allow_host_caps")
+    } catch {
+        manifest.ManifestError.HostCapDenied { .. } => .None,
+        e => .Some("solve_topo returned ${format_manifest_err(e)} instead of HostCapDenied for .${label}"),
+    }
+    if deny_err is .Some(msg) {
+        return .Some(move msg)
+    }
+    try {
+        let ao: Vec<u32> = manifest.solve_topo([move hm_allow], true)?
+        if ao.len() == 1u64 {
+            .None
+        } else {
+            .Some("solve_topo returned wrong order length for allowed host cap .${label}")
+        }
+    } catch {
+        e => .Some("solve_topo rejected host cap .${label} with allow_host_caps: ${format_manifest_err(e)}"),
+    }
+}
+
+priv fn prop_manifest_dag_and_policy(mut rng: u64, c: u64) -> Option<str> {
+    // 1. Random DAG topological solve, permutation check, edge order, and lockfile/dispatch determinism.
+    let n: u64 = prop_rng_range(mut rng, 2u64, 16u64)
+    let mods: Vec<manifest.ModManifest> = Vec.with_capacity<manifest.ModManifest>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let deps: Vec<manifest.DepSpec> = Vec.new<manifest.DepSpec>()
+        let j: u64 = 0u64
+        while j < i {
+            if (prop_splitmix_next(mut rng) & 3u64) == 0u64 {
+                deps.push(manifest.DepSpec { id: prop_fmt_padded_id("dag", j), req: "*" })
+            }
+            j += 1u64
+        }
+        let eng_bit: u64 = prop_rng_range(mut rng, 0u64, 10u64)
+        let caps: u64 = (1u64 << eng_bit) & manifest.CAP_ENGINE_MASK
+        let hooks: u64 = if c == 0u64 && i == 0u64 {
+            PROP_ALL_HOOKS_MASK
+        } else {
+            prop_splitmix_next(mut rng) & PROP_ALL_HOOKS_MASK
+        }
+        let parsed: manifest.ModManifest = match prop_make_dag_manifest(
+            prop_fmt_padded_id("dag", i),
+            move deps,
+            caps,
+            hooks,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => return .Some(move error),
+        }
+        if parsed.hooks_mask != hooks || parsed.caps_mask != caps {
+            return .Some("DAG manifest round-trip mask mismatch at mod ${i}")
+        }
+        mods.push(move parsed)
+        i += 1u64
+    }
+
+    let order1: Vec<u32> = try {
+        manifest.solve_topo(mods, false)?
+    } catch {
+        e => return .Some("solve_topo failed on valid DAG: ${format_manifest_err(e)}"),
+    }
+    let order2: Vec<u32> = try {
+        manifest.solve_topo(mods, false)?
+    } catch {
+        e => return .Some("solve_topo failed on repeat valid DAG: ${format_manifest_err(e)}"),
+    }
+    if order1.len() != n || order2.len() != n {
+        return .Some("solve_topo order length mismatch")
+    }
+    let seen: Vec<bool> = Vec.filled<bool>(n, false)
+    let oi: u64 = 0u64
+    while oi < n {
+        if order1[oi] != order2[oi] {
+            return .Some("solve_topo is non-deterministic")
+        }
+        let slot: u64 = order1[oi].to_u64()
+        if slot >= n || seen[slot] {
+            return .Some("solve_topo output is not a valid permutation")
+        }
+        seen[slot] = true
+        oi += 1u64
+    }
+    let ord_slice: [u32] = order1.view_of()
+    let k: u64 = 0u64
+    while k < n {
+        let pk: u64 = prop_find_u32_pos(ord_slice, k.to_u32())
+        let d: u64 = 0u64
+        while d < mods[k].deps.len() {
+            let dep_id: str = mods[k].deps[d].id
+            let found: u64 = n
+            let s: u64 = 0u64
+            while s < n {
+                if mods[s].id == dep_id {
+                    found = s
+                    break
+                }
+                s += 1u64
+            }
+            if found >= n || prop_find_u32_pos(ord_slice, found.to_u32()) >= pk {
+                return .Some("solve_topo placed ${mods[k].id} before dependency ${dep_id}")
+            }
+            d += 1u64
+        }
+        k += 1u64
+    }
+
+    // Lockfile and fused dispatch determinism.
+    let lock1: str = manifest.encode_lockfile(mods, ord_slice)
+    let lock2: str = manifest.encode_lockfile(mods, ord_slice)
+    if lock1 != lock2 {
+        return .Some("encode_lockfile is non-deterministic")
+    }
+    if manifest.parse_lockfile_count(lock1).to_u64() != n {
+        return .Some("parse_lockfile_count mismatch on encoded DAG lockfile")
+    }
+    let disp1: str = manifest.emit_fused_dispatch(mods, ord_slice)
+    let disp2: str = manifest.emit_fused_dispatch(mods, ord_slice)
+    if disp1 != disp2 {
+        return .Some("emit_fused_dispatch is non-deterministic")
+    }
+
+    // 2. Cycle rejection (lengths 2..=5 on case 0, rotating afterwards).
+    if c == 0u64 {
+        let clen: u64 = 2u64
+        while clen <= 5u64 {
+            if prop_check_cycle_len(clen) is .Some(err) {
+                return .Some(move err)
+            }
+            clen += 1u64
+        }
+    } else {
+        let clen: u64 = 2u64 + (c % 5u64)
+        if prop_check_cycle_len(clen) is .Some(err) {
+            return .Some(move err)
+        }
+    }
+
+    // 3. Host capability denial (.Fs, .NetRaw, .Process) unless allow_host_caps is set.
+    if c == 0u64 {
+        if prop_check_host_cap_bit(manifest.CAP_FS, "Fs") is .Some(err) { return .Some(move err) }
+        if prop_check_host_cap_bit(manifest.CAP_NET_RAW, "NetRaw") is .Some(err) { return .Some(move err) }
+        if prop_check_host_cap_bit(manifest.CAP_PROCESS, "Process") is .Some(err) { return .Some(move err) }
+    } else {
+        let hc_idx: u64 = c % 3u64
+        if hc_idx == 0u64 {
+            if prop_check_host_cap_bit(manifest.CAP_FS, "Fs") is .Some(err) { return .Some(move err) }
+        } else if hc_idx == 1u64 {
+            if prop_check_host_cap_bit(manifest.CAP_NET_RAW, "NetRaw") is .Some(err) { return .Some(move err) }
+        } else {
+            if prop_check_host_cap_bit(manifest.CAP_PROCESS, "Process") is .Some(err) { return .Some(move err) }
+        }
+    }
+
+    // 4. Workspace tier-DAG invariant checks via `find_workspace_dag_violation`.
+    let tn: u64 = prop_rng_range(mut rng, 4u64, 10u64)
+    let t_names: Vec<str> = Vec.with_capacity<str>(tn + 2u64)
+    let t_tiers: Vec<u32> = Vec.with_capacity<u32>(tn + 2u64)
+    let t_mods: Vec<bool> = Vec.with_capacity<bool>(tn + 2u64)
+    let ti: u64 = 0u64
+    while ti < tn {
+        t_names.push("pkg_${ti}")
+        let tier: u32 = ((ti * 5u64) / tn).to_u32()
+        t_tiers.push(tier)
+        t_mods.push(false)
+        ti += 1u64
+    }
+    // Two Tier-6 mods allowed to form acyclic intra-tier edges.
+    t_names.push("mod_a")
+    t_tiers.push(6u32)
+    t_mods.push(true)
+    t_names.push("mod_b")
+    t_tiers.push(6u32)
+    t_mods.push(true)
+
+    let edges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let ei: u64 = 0u64
+    while ei < tn {
+        let ej: u64 = 0u64
+        while ej < ei {
+            if t_tiers[ej] < t_tiers[ei] && (prop_splitmix_next(mut rng) & 1u64) == 0u64 {
+                edges.push((ei.to_u32(), ej.to_u32()))
+            }
+            ej += 1u64
+        }
+        ei += 1u64
+    }
+    let ma: u32 = tn.to_u32()
+    let mb: u32 = (tn + 1u64).to_u32()
+    edges.push((mb, ma))
+    if find_workspace_dag_violation(t_names, t_tiers.view_of(), t_mods.view_of(), edges) is .Some(_) {
+        return .Some("find_workspace_dag_violation rejected valid tier DAG")
+    }
+
+    // Inject upward dependency 0 (tier 0) -> tn - 1 (tier > 0).
+    if t_tiers[tn - 1u64] > t_tiers[0u64] {
+        edges.push((0u32, (tn - 1u64).to_u32()))
+        match find_workspace_dag_violation(t_names, t_tiers.view_of(), t_mods.view_of(), edges) {
+            .Some(v) => {
+                if v.is_cycle {
+                    return .Some("find_workspace_dag_violation misclassified upward tier edge as cycle")
+                }
+            },
+            .None => return .Some("find_workspace_dag_violation accepted upward tier edge"),
+        }
+        edges.truncate(edges.len() - 1u64)
+    }
+
+    // Inject Tier-6 mod cycle ma -> mb (closing mb -> ma).
+    edges.push((ma, mb))
+    match find_workspace_dag_violation(t_names, t_tiers.view_of(), t_mods.view_of(), edges) {
+        .Some(v) => {
+            if !v.is_cycle {
+                return .Some("find_workspace_dag_violation misclassified Tier-6 mod cycle")
+            }
+        },
+        .None => return .Some("find_workspace_dag_violation accepted Tier-6 mod cycle"),
+    }
+
+    .None
+}
 
 priv fn prop_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
     if a.len() != b.len() {
@@ -679,14 +1030,14 @@ priv fn prop_manifest_roundtrip_one(m: manifest.ModManifest) -> Option<str> {
 }
 
 priv fn prop_manifest_case(mut rng: u64, c: u64) -> Option<str> {
-    // Exhaustively check all 40 hooks (0..39) individually on case 0 so even
+    // Exhaustively check all 45 hooks (0..44) individually on case 0 so even
     // small `--cases` runs cover every single hook bit.
     if c == 0u64 {
         if manifest.HOOK_COUNT != 45u32 {
-            return .Some("expected HOOK_COUNT == 40")
+            return .Some("expected HOOK_COUNT == 45")
         }
         if manifest.hook_name(45u32).len() != 0u64 {
-            return .Some("hook_name(40) should be empty")
+            return .Some("hook_name(45) should be empty")
         }
         if manifest.hook_from_name("NoSuchHook") is .Some(_) {
             return .Some("hook_from_name accepted unknown hook")
@@ -853,7 +1204,10 @@ priv fn prop_manifest_case(mut rng: u64, c: u64) -> Option<str> {
         allow_caps: allow_caps,
     }
 
-    prop_manifest_roundtrip_one(m)
+    if prop_manifest_roundtrip_one(m) is .Some(err) {
+        return .Some(move err)
+    }
+    prop_manifest_dag_and_policy(mut rng, c)
 }
 
 // ---------------------------------------------------------------------------
@@ -998,7 +1352,7 @@ priv fn prop_image_case(mut rng: u64, c: u64) -> Option<str> {
         }
     }
 
-    // Truncated PNG must be rejected.
+    // Truncated compressed and stored PNGs must be rejected.
     let cut: u64 = prop_rng_range(mut rng, 0u64, png_comp.len())
     let trunc_rejected: bool = try {
         let _ = image.decode_png_rgba8(png_comp.view_of()[0u64..cut])?
@@ -1008,6 +1362,24 @@ priv fn prop_image_case(mut rng: u64, c: u64) -> Option<str> {
     }
     if !trunc_rejected {
         return .Some("decode_png_rgba8 accepted truncated PNG (${cut}/${png_comp.len()})")
+    }
+    let cut_s: u64 = png_stored.len() / 2u64
+    let trunc_stored_rejected: bool = try {
+        let _ = image.decode_png_rgba8(png_stored.view_of()[0u64..cut_s])?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    if !trunc_stored_rejected {
+        return .Some("decode_png_rgba8 accepted truncated stored PNG (${cut_s}/${png_stored.len()})")
+    }
+
+    // Box 2x downsample output bounds.
+    let ds: image.RgbaImage = image.downsample_box2x_rgba8(w, h, raw_px)
+    let ew: u32 = if w > 1u32 { w / 2u32 } else { 1u32 }
+    let eh: u32 = if h > 1u32 { h / 2u32 } else { 1u32 }
+    if ds.width != ew || ds.height != eh || ds.pixels.len() != ew.to_u64() * eh.to_u64() * 4u64 {
+        return .Some("downsample_box2x_rgba8 bounds mismatch for ${w}x${h}")
     }
 
     .None
@@ -1577,6 +1949,316 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 6: `wire` (host frame, LE scalars, bitmap, status, rings, packet arena)
+// ---------------------------------------------------------------------------
+
+priv fn prop_wire_step(
+    mut rng: u64,
+    c: u64,
+    mut frame: std.bytes.Bytes,
+    mut ev_ring: std.bytes.Bytes,
+    mut cmd_ring: std.bytes.Bytes,
+    mut pkt_arena: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+) -> Option<str> {
+    // LE scalar round-trips in safe scratch region (0xD10..0xF10).
+    let off: u64 = 0xD10u64 + prop_rng_range(mut rng, 0u64, 512u64)
+    let v16: u16 = (prop_splitmix_next(mut rng) & 0xFFFFu64).to_u16()
+    let v32: u32 = (prop_splitmix_next(mut rng) & 0xFFFF_FFFFu64).to_u32()
+    let v64: u64 = prop_splitmix_next(mut rng)
+    let fs1: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+    wire.put_u16_le(mut fs1, off, v16)
+    if wire.get_u16_le(frame.view_of(), off) != v16 {
+        return .Some("wire u16 LE round-trip mismatch at offset ${off}")
+    }
+    let fs2: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+    wire.put_u32_le(mut fs2, off, v32)
+    if wire.get_u32_le(frame.view_of(), off) != v32 {
+        return .Some("wire u32 LE round-trip mismatch at offset ${off}")
+    }
+    let fs3: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+    wire.put_u64_le(mut fs3, off, v64)
+    if wire.get_u64_le(frame.view_of(), off) != v64 {
+        return .Some("wire u64 LE round-trip mismatch at offset ${off}")
+    }
+
+    // Key bitmap toggle isolation across 0..511.
+    let key: u32 = prop_rng_range(mut rng, 0u64, wire.KEY_COUNT.to_u64()).to_u32()
+    let down: bool = (prop_splitmix_next(mut rng) & 1u64) == 1u64
+    let fsk: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+    wire.key_bitmap_set(mut fsk, key, down)
+    if wire.key_bitmap_get(frame.view_of(), key) != down {
+        return .Some("wire key_bitmap mismatch for key ${key}")
+    }
+
+    // Status scratch write/read round-trip (up to STATUS_MAX_BYTES).
+    let slen: u64 = prop_rng_range(mut rng, 0u64, 180u64)
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen)
+    let si: u64 = 0u64
+    while si < slen {
+        sb.push_byte((32u64 + (prop_splitmix_next(mut rng) % 94u64)).to_u8())
+        si += 1u64
+    }
+    let svec: Vec<u8> = sb.into_vec()
+    let fss: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+    let written: u32 = wire.host_status_write(mut fss, svec.view_of())
+    if written.to_u64() != slen {
+        return .Some("wire host_status_write length mismatch")
+    }
+    if !std.bytes.eq(wire.host_status_read(frame.view_of()), svec.view_of()) {
+        return .Some("wire host_status_read payload mismatch")
+    }
+
+    // EventRing FIFO push/pop batch (exercises wraparound across persistent ring).
+    let batch: u64 = prop_rng_range(mut rng, 1u64, 96u64)
+    let expected_a: Vec<i32> = Vec.with_capacity<i32>(batch)
+    let bi: u64 = 0u64
+    while bi < batch {
+        let av: i32 = (prop_splitmix_next(mut rng) & 0x7FFF_FFFFu64).to_i32()
+        expected_a.push(av)
+        let ev: wire.EventRecord = wire.EventRecord {
+            kind: (1u64 + (bi % 9u64)).to_u16(),
+            mods: (bi & 7u64).to_u16(),
+            a: av,
+            b: c.to_i32(),
+            c: bi.to_u32(),
+        }
+        let ers: [u8] = ev_ring.slice_mut(0u64, wire.EVENT_RING_BYTES)
+        if !wire.event_push(mut ers, ev) {
+            return .Some("wire event_push returned false at batch index ${bi}")
+        }
+        bi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < batch {
+        let ers2: [u8] = ev_ring.slice_mut(0u64, wire.EVENT_RING_BYTES)
+        match wire.event_pop(mut ers2) {
+            .Some(got) => {
+                if got.a != expected_a[pi] || got.b != c.to_i32() || got.c != pi.to_u32() {
+                    return .Some("wire event_pop field mismatch at index ${pi}")
+                }
+            },
+            .None => return .Some("wire event_pop returned None at index ${pi}"),
+        }
+        pi += 1u64
+    }
+
+    // CmdRing framed variable-length push/pop round-trip.
+    let clen: u64 = prop_rng_range(mut rng, 0u64, 200u64)
+    let cvec: Vec<u8> = prop_rng_bytes(mut rng, clen)
+    let opcode: u16 = (1u64 + (c % 7u64)).to_u16()
+    let crs: [u8] = cmd_ring.slice_mut(0u64, wire.CMD_RING_BYTES)
+    if !wire.cmd_push(mut crs, opcode, 3u16, cvec.view_of()) {
+        return .Some("wire cmd_push returned false")
+    }
+    let crs2: [u8] = cmd_ring.slice_mut(0u64, wire.CMD_RING_BYTES)
+    let out_c: [u8] = scratch.slice_mut(0u64, 256u64)
+    match wire.cmd_pop_into(mut crs2, mut out_c) {
+        .Some(hdr) => {
+            if hdr.opcode != opcode || hdr.flags != 3u16 || hdr.payload_len.to_u64() != clen {
+                return .Some("wire cmd_pop_into header mismatch")
+            }
+            if !std.bytes.eq(scratch.view_of()[0u64..clen], cvec.view_of()) {
+                return .Some("wire cmd_pop_into payload mismatch")
+            }
+        },
+        .None => return .Some("wire cmd_pop_into returned None"),
+    }
+
+    // PacketArena c2s/s2c push/pop round-trip.
+    let half_off: u64 = if (c & 1u64) == 0u64 { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let chan: u64 = prop_splitmix_next(mut rng)
+    let sender: u32 = (prop_splitmix_next(mut rng) & 0xFFFFu64).to_u32()
+    let ph: [u8] = pkt_arena.slice_mut(half_off, half_off + wire.PACKET_HALF_BYTES)
+    if !wire.packet_push(mut ph, chan, sender, cvec.view_of()) {
+        return .Some("wire packet_push returned false")
+    }
+    let ph2: [u8] = pkt_arena.slice_mut(half_off, half_off + wire.PACKET_HALF_BYTES)
+    let out_p: [u8] = scratch.slice_mut(0u64, 256u64)
+    match wire.packet_pop_into(mut ph2, mut out_p) {
+        .Some((gc, gs, gl)) => {
+            if gc != chan || gs != sender || gl.to_u64() != clen {
+                return .Some("wire packet_pop_into header mismatch")
+            }
+            if !std.bytes.eq(scratch.view_of()[0u64..clen], cvec.view_of()) {
+                return .Some("wire packet_pop_into payload mismatch")
+            }
+        },
+        .None => return .Some("wire packet_pop_into returned None"),
+    }
+
+    .None
+}
+
+priv fn prop_run_wire_suite(root_seed: u64, cases: u64) -> PropSuiteResult {
+    let rng: u64 = prop_stream_seed(root_seed, 6u64)
+    let frame: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.HOST_FRAME_BYTES)
+    let ev_ring: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.EVENT_RING_BYTES)
+    let cmd_ring: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.CMD_RING_BYTES)
+    let pkt_arena: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.PACKET_ARENA_BYTES)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.zeroed(256u64)
+
+    let init_slice: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+    wire.host_frame_init(mut init_slice, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT)
+    if wire.get_u32_le(frame.view_of(), wire.HF_MAGIC) != wire.FRAME_MAGIC
+        || wire.get_u32_le(frame.view_of(), wire.HF_ABI_VERSION) != wire.ABI_VERSION.to_u32()
+    {
+        return PropSuiteResult {
+            name: "wire",
+            ok: false,
+            cases: cases,
+            passed: 0u64,
+            failed: cases,
+            elapsed_ms: 0.0f64,
+            first_failure_case: 0u64,
+            first_failure: "host_frame_init header magic/version mismatch",
+        }
+    }
+
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let first_case: u64 = 0u64
+    let first_msg: str = ""
+    let c: u64 = 0u64
+    while c < cases {
+        match prop_wire_step(mut rng, c, mut frame, mut ev_ring, mut cmd_ring, mut pkt_arena, mut scratch) {
+            .None => { passed += 1u64 },
+            .Some(msg) => {
+                if failed == 0u64 {
+                    first_case = c
+                    first_msg = move msg
+                }
+                failed += 1u64
+            },
+        }
+        c += 1u64
+    }
+
+    PropSuiteResult {
+        name: "wire",
+        ok: failed == 0u64,
+        cases: cases,
+        passed: passed,
+        failed: failed,
+        elapsed_ms: 0.0f64,
+        first_failure_case: first_case,
+        first_failure: move first_msg,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 7: `text` (TrigramIndex exact, case-insensitive, prefix, miss recall)
+// ---------------------------------------------------------------------------
+
+priv fn prop_text_case(mut rng: u64, _c: u64) -> Option<str> {
+    let count: u64 = prop_rng_range(mut rng, 1u64, 24u64)
+    let names: Vec<str> = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        names.push(prop_fmt_padded_id("ingot", i))
+        i += 1u64
+    }
+
+    let idx: text.TrigramIndex = text.TrigramIndex.build(names.view_of())
+    if idx.entry_count.to_u64() != count {
+        return .Some("TrigramIndex.entry_count mismatch")
+    }
+    let pick: u64 = prop_rng_range(mut rng, 0u64, count)
+    let hits: Vec<u32> = Vec.with_capacity<u32>(count)
+
+    text.search_trigrams(idx, prop_fmt_padded_id("ingot", pick), mut hits)
+    if hits.len() != 1u64 || hits[0u64].to_u64() != pick {
+        return .Some("TrigramIndex exact recall mismatch for index ${pick}")
+    }
+
+    hits.clear()
+    text.search_trigrams(idx, prop_fmt_padded_id("INGOT", pick), mut hits)
+    if hits.len() != 1u64 || hits[0u64].to_u64() != pick {
+        return .Some("TrigramIndex case-insensitive recall mismatch for index ${pick}")
+    }
+
+    hits.clear()
+    text.search_trigrams(idx, "ingot_", mut hits)
+    if hits.len() != count {
+        return .Some("TrigramIndex prefix recall mismatch (${hits.len()} != ${count})")
+    }
+
+    hits.clear()
+    text.search_trigrams(idx, "zzz_missing_999", mut hits)
+    if hits.len() != 0u64 {
+        return .Some("TrigramIndex returned hit for absent query")
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Workspace `package.blood` OS capability audit helper
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `src` (a `package.blood` file) does not declare any
+/// non-empty top-level `Package { caps: [...] }` OS capability list.
+///
+/// Nested `Dep { caps: [...] }`, `test_caps: [...]`, and line comments are ignored.
+priv fn package_has_empty_os_caps(src: str) -> bool {
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    if n >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        pos = 3u64
+    }
+    pkg_skip_trivia(src, mut pos)
+    if pkg_read_ident(src, mut pos) != "Package" {
+        return true
+    }
+    pkg_skip_trivia(src, mut pos)
+    if pos >= n || src.byte(pos) != '{' {
+        return true
+    }
+    pos += 1u64
+    while pos < n {
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n { break }
+        let c: u8 = src.byte(pos)
+        if c == '}' { break }
+        let key: str = pkg_read_ident(src, mut pos)
+        if key.len() == 0u64 {
+            pos += 1u64
+            continue
+        }
+        pkg_skip_trivia(src, mut pos)
+        if pos < n && src.byte(pos) == ':' {
+            pos += 1u64
+            pkg_skip_trivia(src, mut pos)
+            if pos >= n { break }
+            let vc: u8 = src.byte(pos)
+            if key == "caps" && vc == '[' {
+                pos += 1u64
+                pkg_skip_trivia(src, mut pos)
+                if pos >= n || src.byte(pos) != ']' {
+                    return false
+                }
+                pos += 1u64
+            } else if vc == '"' {
+                let _ = pkg_read_str(src, mut pos)
+            } else if vc == '{' {
+                pkg_skip_balanced(src, mut pos, '{', '}')
+            } else if vc == '[' {
+                pkg_skip_balanced(src, mut pos, '[', ']')
+            } else {
+                while pos < n {
+                    let tc: u8 = src.byte(pos)
+                    if tc == ',' || tc == '}' || tc == '\n' { break }
+                    pos += 1u64
+                }
+            }
+        }
+        pkg_skip_trivia(src, mut pos)
+        if pos < n && src.byte(pos) == ',' { pos += 1u64 }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Runner and formatters
 // ---------------------------------------------------------------------------
 
@@ -1586,10 +2268,15 @@ priv fn prop_suite_name(idx: u64) -> str {
     else if idx == 2u64 { "image" }
     else if idx == 3u64 { "video" }
     else if idx == 4u64 { "launcher" }
-    else { "zip" }
+    else if idx == 5u64 { "zip" }
+    else if idx == 6u64 { "wire" }
+    else { "text" }
 }
 
 priv fn prop_run_single_suite(idx: u64, root_seed: u64, cases: u64) -> PropSuiteResult {
+    if idx == 6u64 {
+        return prop_run_wire_suite(root_seed, cases)
+    }
     let rng: u64 = prop_stream_seed(root_seed, idx)
     let passed: u64 = 0u64
     let failed: u64 = 0u64
@@ -1608,8 +2295,10 @@ priv fn prop_run_single_suite(idx: u64, root_seed: u64, cases: u64) -> PropSuite
             prop_video_case(mut rng, c)
         } else if idx == 4u64 {
             prop_launcher_case(mut rng, c)
-        } else {
+        } else if idx == 5u64 {
             prop_zip_case(mut rng, c)
+        } else {
+            prop_text_case(mut rng, c)
         }
         match err_opt {
             .None => { passed += 1u64 },
@@ -1662,24 +2351,37 @@ priv fn prop_assemble_report(
     }
 }
 
-/// Runs all deterministic property suites for `seed` with `cases` iterations per suite.
-///
-/// Pure helper with zero OS service requirements (`elapsed_ms` fields remain `0.0`).
-pub fn run_prop_suites(seed: u64, cases: u64) -> PropReport {
-    let suites: Vec<PropSuiteResult> = Vec.with_capacity<PropSuiteResult>(PROP_SUITE_COUNT)
+priv fn prop_run_suite_count(seed: u64, cases: u64, count: u64) -> PropReport {
+    let suites: Vec<PropSuiteResult> = Vec.with_capacity<PropSuiteResult>(count)
     let i: u64 = 0u64
-    while i < PROP_SUITE_COUNT {
+    while i < count {
         suites.push(prop_run_single_suite(i, seed, cases))
         i += 1u64
     }
     prop_assemble_report(seed, cases, move suites, 0.0f64)
 }
 
+/// Runs the core 6 deterministic property suites (`PROP_SUITE_COUNT`) for `seed`
+/// with `cases` iterations per suite.
+///
+/// Pure helper with zero OS service requirements (`elapsed_ms` fields remain `0.0`).
+pub fn run_prop_suites(seed: u64, cases: u64) -> PropReport {
+    prop_run_suite_count(seed, cases, PROP_SUITE_COUNT)
+}
+
+/// Runs all 8 deterministic property suites (`PROP_ALL_SUITE_COUNT`, adding `wire`
+/// and `text`) for `seed` with `cases` iterations per suite.
+///
+/// Pure helper with zero OS service requirements (`elapsed_ms` fields remain `0.0`).
+priv fn run_all_prop_suites(seed: u64, cases: u64) -> PropReport {
+    prop_run_suite_count(seed, cases, PROP_ALL_SUITE_COUNT)
+}
+
 priv fn prop_run_suites_timed(seed: u64, cases: u64) -> PropReport needs { std.sys.Clock } {
     let t_all0: u64 = std.sys.Clock.now()
-    let suites: Vec<PropSuiteResult> = Vec.with_capacity<PropSuiteResult>(PROP_SUITE_COUNT)
+    let suites: Vec<PropSuiteResult> = Vec.with_capacity<PropSuiteResult>(PROP_ALL_SUITE_COUNT)
     let i: u64 = 0u64
-    while i < PROP_SUITE_COUNT {
+    while i < PROP_ALL_SUITE_COUNT {
         let t0: u64 = std.sys.Clock.now()
         let res: PropSuiteResult = prop_run_single_suite(i, seed, cases)
         let t1: u64 = std.sys.Clock.now()
@@ -1831,4 +2533,160 @@ test "cmd_prop_seed_and_arg_hardening" {
     assert parse_prop_args(["prop", "-h"]) is .Ok
     assert parse_prop_args(["prop", "--seed", "0x_1"]) is .Err
     assert parse_prop_args(["prop", "--cases", "0x10"]) is .Err
+}
+
+test "cmd_prop_all_suites_and_os_caps_helper" {
+    assert DEFAULT_PROP_SEED == prim.CANONICAL_SEED
+    assert PROP_ALL_HOOKS_MASK == manifest.HOOK_VALID_MASK
+    let r1: u64 = prop_rng_zero_alloc_check(DEFAULT_PROP_SEED)
+    let r2: u64 = prop_rng_zero_alloc_check(DEFAULT_PROP_SEED)
+    assert r1 == r2
+
+    let rep: PropReport = run_all_prop_suites(DEFAULT_PROP_SEED, 4u64)
+    assert rep.ok
+    assert rep.suites.len() == PROP_ALL_SUITE_COUNT
+    assert rep.total_cases == PROP_ALL_SUITE_COUNT * 4u64
+    assert rep.failed == 0u64
+
+    let js1: str = format_prop_json(rep)
+    let rep2: PropReport = run_all_prop_suites(DEFAULT_PROP_SEED, 4u64)
+    assert js1 == format_prop_json(rep2)
+    assert js1.contains("\"name\":\"pack\"")
+    assert js1.contains("\"name\":\"manifest\"")
+    assert js1.contains("\"name\":\"image\"")
+    assert js1.contains("\"name\":\"video\"")
+    assert js1.contains("\"name\":\"launcher\"")
+    assert js1.contains("\"name\":\"zip\"")
+    assert js1.contains("\"name\":\"wire\"")
+    assert js1.contains("\"name\":\"text\"")
+
+    let cur: std.json.Cursor = std.json.Cursor.new(js1)
+    let valid_json: bool = try {
+        let _r: [u8] = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid_json
+
+    assert package_has_empty_os_caps("Package {\n    name: \"m\"\n    caps: []\n    test_caps: [.Fs]\n    deps: [Dep { name: \"x\", caps: [.Fs] }]\n}\n")
+    assert package_has_empty_os_caps("Package {\n    name: \"m\"\n    caps: [\n        // none\n    ]\n}\n")
+    assert !package_has_empty_os_caps("Package {\n    name: \"m\"\n    caps: [.Fs]\n}\n")
+    assert !package_has_empty_os_caps("Package {\n    name: \"m\"\n    caps: [.Net, .Process]\n}\n")
+}
+
+priv struct PropTestModSpec {
+    /// Mod identifier written to `marrow.blood`.
+    pub id: str
+    /// Optional single dependency mod identifier (empty for none).
+    pub dep_id: str
+    /// Optional extra capability name beyond `Hud` (empty for none).
+    pub cap: str
+}
+
+priv fn prop_write_test_mod_dir(mod_dir: str, spec: PropTestModSpec, asset_data: [u8]) -> bool needs { std.sys.Fs } {
+    if !fs_mkdir_all(mod_dir) {
+        return false
+    }
+    let deps_src: str = if spec.dep_id.len() > 0u64 {
+        "Dep { id: \"${spec.dep_id}\", req: \"*\" }"
+    } else {
+        ""
+    }
+    let caps_src: str = if spec.cap.len() > 0u64 {
+        ".Hud, .${spec.cap}"
+    } else {
+        ".Hud"
+    }
+    let src: str = "Mod {\n    id: \"${spec.id}\"\n    name: \"${spec.id}\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]\n    caps: [${caps_src}]\n    hooks: [.ClientTick]\n    deps: [${deps_src}]\n}\n"
+    if !fs_write_text(pjoin(mod_dir, "marrow.blood"), src) {
+        return false
+    }
+    if asset_data.len() > 0u64 {
+        let adir: str = pjoin(pjoin(mod_dir, "assets"), pjoin(spec.id, "data"))
+        if !fs_mkdir_all(adir) {
+            return false
+        }
+        if !fs_write_bytes(pjoin(adir, "blob.bin"), asset_data) {
+            return false
+        }
+    }
+    true
+}
+
+test "cmd_prop_fuse_dir_determinism_and_policies" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        sys.SysC,
+    } {
+        let salt: u64 = sys.SysC.msys_pid() ^ std.sys.Clock.now() ^ DEFAULT_PROP_SEED
+        let root: str = temp_stage_dir("prop-fuse", salt)
+        assert fs_mkdir_all(root)
+
+        // 1. Valid 3-mod DAG + asset blob: deterministic fuse and bit-flip rejection.
+        let dag_dir: str = pjoin(root, "dag")
+        let blob: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        let empty: [u8; 0] = []
+        assert prop_write_test_mod_dir(pjoin(dag_dir, "mod_000"), PropTestModSpec { id: "mod_000", dep_id: "", cap: "Assets" }, blob)
+        assert prop_write_test_mod_dir(pjoin(dag_dir, "mod_001"), PropTestModSpec { id: "mod_001", dep_id: "mod_000", cap: "" }, empty)
+        assert prop_write_test_mod_dir(pjoin(dag_dir, "mod_002"), PropTestModSpec { id: "mod_002", dep_id: "mod_001", cap: "Render" }, empty)
+        let fa: FusedPackSummary = fuse_mods_from_dir(dag_dir, false)
+        let fb: FusedPackSummary = fuse_mods_from_dir(dag_dir, false)
+        assert fa.err.len() == 0u64 && fb.err.len() == 0u64
+        assert fa.mod_count == 3u64
+        assert std.bytes.eq(fa.image.view_of(), fb.image.view_of())
+        assert fa.lock_text == fb.lock_text
+        assert pack.verify_header(fa.image.view_of()) is .Ok
+        assert pack.verify_digest(fa.image.view_of()) is .Ok
+        let bad: Vec<u8> = fa.image.clone()
+        bad[16u64] = bad[16u64] ^ 1u8
+        assert pack.verify_header(bad.view_of()) is .Err || pack.verify_digest(bad.view_of()) is .Err
+        bad[16u64] = bad[16u64] ^ 1u8
+        let body_off: u64 = bad.len() - 1u64
+        bad[body_off] = bad[body_off] ^ 1u8
+        assert pack.verify_header(bad.view_of()) is .Err || pack.verify_digest(bad.view_of()) is .Err
+
+        // 2. Cycle rejection.
+        let cyc_dir: str = pjoin(root, "cyc")
+        assert prop_write_test_mod_dir(pjoin(cyc_dir, "c_0"), PropTestModSpec { id: "c_0", dep_id: "c_1", cap: "" }, empty)
+        assert prop_write_test_mod_dir(pjoin(cyc_dir, "c_1"), PropTestModSpec { id: "c_1", dep_id: "c_0", cap: "" }, empty)
+        let fc: FusedPackSummary = fuse_mods_from_dir(cyc_dir, false)
+        assert fc.err.len() > 0u64
+
+        // 3. Host capability denial (.Fs, .NetRaw, .Process) unless allow_host_caps is true.
+        let hcaps: [str; 3] = ["Fs", "NetRaw", "Process"]
+        let hi: u64 = 0u64
+        while hi < 3u64 {
+            let hdir: str = pjoin(root, "hcap_${hi}")
+            assert prop_write_test_mod_dir(pjoin(hdir, "priv_mod"), PropTestModSpec { id: "priv_mod", dep_id: "", cap: hcaps[hi].clone() }, empty)
+            let denied: FusedPackSummary = fuse_mods_from_dir(hdir, false)
+            assert denied.err.len() > 0u64
+            let allowed: FusedPackSummary = fuse_mods_from_dir(hdir, true)
+            assert allowed.err.len() == 0u64 && allowed.mod_count == 1u64
+            hi += 1u64
+        }
+
+        fs_remove_tree_quiet(root)
+
+        // 4. When invoked from the repo root, verify every mod/example declares empty OS caps.
+        match fs_read_text("workspace.blood") {
+            .Some(ws_src) => {
+                let members: Vec<str> = doc_parse_workspace_members(ws_src)
+                let mi: u64 = 0u64
+                while mi < members.len() {
+                    let m: str = members[mi].clone()
+                    if m.starts_with("mods/") || m.starts_with("examples/") {
+                        match fs_read_text(pjoin(m, "package.blood")) {
+                            .Some(psrc) => assert package_has_empty_os_caps(psrc),
+                            .None => assert false,
+                        }
+                    }
+                    mi += 1u64
+                }
+            },
+            .None => (),
+        }
+    }
 }

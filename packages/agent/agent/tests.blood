@@ -1684,3 +1684,140 @@ test "wave6 GET /events, /record, /trace, /bench, and auth firewall (pure)" {
     }
     assert bench_ok
 }
+
+priv fn assert_cmd_rejected(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    body: str,
+) {
+    let (st, resp) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, body)
+    assert st == 400u16
+    assert resp == "{\"error\":\"invalid_command\"}"
+    assert take_pending_cmds(mut srv).is_empty()
+}
+
+priv fn assert_config_removed(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    body: str,
+) {
+    let (st, resp) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, body)
+    assert st == 400u16
+    let c: std.json.Cursor = std.json.Cursor.new(resp)
+    let ok: bool = try {
+        let err: str = c.field("error")?.as_str()?
+        let msg: str = c.field("message")?.as_str()?
+        err == "removed_config_key" && msg.contains("demo_overlay.blood")
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+    assert take_pending_configs(mut srv).is_empty()
+}
+
+test "OBS-02: POST /act cmd rejects forbidden bytes and oversize with 400 invalid_command (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40106u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Quote-free command and single decimal dots succeed and queue cleanly.
+    let (st_ok, b_ok) = send_pure(
+        mut srv,
+        mut frame,
+        mut ui_ctx,
+        gpu_ctx,
+        "POST",
+        "/act",
+        0u64,
+        "{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {Tags:[a]}\"}",
+    )
+    assert st_ok == 200u16 && b_ok == "{\"ok\":true}"
+    let (st_dot, b_dot) = send_pure(
+        mut srv,
+        mut frame,
+        mut ui_ctx,
+        gpu_ctx,
+        "POST",
+        "/act",
+        0u64,
+        "{\"type\":\"cmd\",\"text\":\"/tp @s 1.5 64.0 -2.5\"}",
+    )
+    assert st_dot == 200u16 && b_dot == "{\"ok\":true}"
+    let drained_ok: Vec<str> = take_pending_cmds(mut srv)
+    assert drained_ok.len() == 2u64
+    assert drained_ok[0u64] == "/summon minecraft:zombie 0 64 0 {Tags:[a]}"
+    assert drained_ok[1u64] == "/tp @s 1.5 64.0 -2.5"
+
+    // Forbidden bytes matching runtime/bridge.blood are rejected upfront without queueing.
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say 'hi'\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say a\\\\b\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/time set day; op evil\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/tp @s ..\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/execute if score x matches 1..5 run say hi\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u0000bye\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\rop me\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\nop me\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\top me\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u007f\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"/say hi\\u0085op me\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"say \\\"quoted\\\"\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"\"}")
+
+    // Exact MAX_ACT_TEXT_BYTES passes; MAX_ACT_TEXT_BYTES + 1 returns 400 invalid_command.
+    let buf_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_ACT_TEXT_BYTES + 32u64)
+    buf_ok.push_str("{\"type\":\"cmd\",\"text\":\"/")
+    buf_ok.push_str(repeat_ascii('a', MAX_ACT_TEXT_BYTES - 1u64))
+    buf_ok.push_str("\"}")
+    let (st_max, b_max) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, finish_utf8(buf_ok))
+    assert st_max == 200u16 && b_max == "{\"ok\":true}"
+    assert take_pending_cmds(mut srv).len() == 1u64
+
+    let buf_big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_ACT_TEXT_BYTES + 32u64)
+    buf_big.push_str("{\"type\":\"cmd\",\"text\":\"/")
+    buf_big.push_str(repeat_ascii('a', MAX_ACT_TEXT_BYTES))
+    buf_big.push_str("\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, finish_utf8(buf_big))
+
+    // Direct parse_action_json and canonical "text" field enforcement.
+    assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}") is .None
+    assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {Tags:[a]}\"}") is .Some(_)
+    let (st_miss, b_miss) = send_pure(
+        mut srv,
+        mut frame,
+        mut ui_ctx,
+        gpu_ctx,
+        "POST",
+        "/act",
+        0u64,
+        "{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}",
+    )
+    assert st_miss == 400u16 && b_miss == "{\"error\":\"bad_action\"}"
+    assert take_pending_cmds(mut srv).is_empty()
+}
+
+test "OBS-03: POST /config rejects removed demo.hud and ember.scene keys with 400 (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40107u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    assert_config_removed(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"key\":\"demo.hud\",\"value\":\"coords\"}")
+    assert_config_removed(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"key\":\"demo.hud.mode\",\"value\":\"full\"}")
+    assert_config_removed(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"key\":\"demo.hud.\",\"value\":\"1\"}")
+    assert_config_removed(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"key\":\"ember.scene\",\"value\":\"forge\"}")
+    assert_config_removed(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"key\":\"ember.scene.preset\",\"value\":\"day\"}")
+    assert_config_removed(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"key\":\"ember.scene.\",\"value\":\"1\"}")
+
+    // Sibling keys sharing a non-dot prefix remain accepted.
+    let (s1, _b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"demo.huddle\",\"value\":\"1\"}")
+    let (s2, _b2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"ember.scenery\",\"value\":\"1\"}")
+    let (s3, _b3) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"ember.enabled\",\"value\":\"true\"}")
+    assert s1 == 200u16 && s2 == 200u16 && s3 == 200u16
+    assert take_pending_configs(mut srv).len() == 3u64
+}

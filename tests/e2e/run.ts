@@ -6,7 +6,7 @@
  *   - All `blood test` suites across `packages/**`, `kits/*`, `mods/*`, `examples/*`, and `cli` with an isolated `--db`
  *   - Deterministic seeded property-based suite (`prop_suite.ts`)
  *   - `host` `HostSelfTest` (unit + `-javaagent` bootstrap smoke)
- *   - Pure-Bun PNG snapshot comparator self-test (`snapshot.ts --self-test`)
+ *   - Native CLI golden snapshot validation (`marrow snapshot --json`)
  *   - Java 25 FFM native integration test (`NativeE2eTest.java`)
  *   - Parameterized real headless Minecraft E2E + keyframe snapshots (`mc_driver.ts`)
  *
@@ -25,15 +25,16 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  DEFAULT_THRESHOLD,
   DEFAULT_VERSIONS,
   findJava25,
   findMarrowDll,
+  findMarrowExe as findDriverMarrowExe,
   type McVersion,
   parseVersions,
   runMcDriver,
 } from "./mc_driver.ts";
 import { findMarrowExe, runPropSuite } from "./prop_suite.ts";
-import { DEFAULT_THRESHOLD, runSelfTest as runSnapshotSelfTest } from "./snapshot.ts";
 
 type Tier = "fast" | "full" | "unit" | "props" | "host" | "native" | "mc";
 
@@ -55,6 +56,7 @@ const REPO_ROOT = resolve(E2E_DIR, "..", "..");
 const HOST_DIR = join(REPO_ROOT, "host");
 const HOST_BUILD = join(HOST_DIR, "build");
 const REPORT_PATH = join(E2E_DIR, "report.json");
+const SNAPSHOTS_DIR = join(E2E_DIR, "snapshots");
 // Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
 const CANONICAL_SEED = 0x6d6172726f77;
 const TEMP_BASE = join(
@@ -796,33 +798,87 @@ async function main(): Promise<void> {
 
   if (want("snapshot")) {
     const t0 = performance.now();
-    try {
-      const s = runSnapshotSelfTest();
+    const snapExe = marrowExe ?? findDriverMarrowExe(marrowExeArg);
+    if (!snapExe) {
       rows.push({
         version: "core",
         scenario: "snapshot_selftest",
-        status: "pass",
-        boot_ms: null,
-        fps: null,
-        traps: 0,
-        mae_pct: s.identicalMaePct,
-        diff_path: s.diffPath,
-        elapsed_ms: Math.round(performance.now() - t0),
-        detail: `${s.checks} checks passed (identical=0.00%, 1px+20R max=${s.singlePixelMaxDelta}, 5x diff emitted)`,
-      });
-    } catch (e) {
-      rows.push({
-        version: "core",
-        scenario: "snapshot_selftest",
-        status: "fail",
+        status: requireCli ? "fail" : "pending_cli",
         boot_ms: null,
         fps: null,
         traps: null,
         mae_pct: null,
         diff_path: null,
         elapsed_ms: Math.round(performance.now() - t0),
-        detail: String(e),
+        detail: "marrow CLI binary not found (set --marrow-exe, MARROW_BIN, or build cli)",
       });
+    } else if (!existsSync(SNAPSHOTS_DIR)) {
+      rows.push({
+        version: "core",
+        scenario: "snapshot_selftest",
+        status: "pending_baseline",
+        boot_ms: null,
+        fps: null,
+        traps: null,
+        mae_pct: null,
+        diff_path: null,
+        elapsed_ms: Math.round(performance.now() - t0),
+        detail: `no golden snapshot directory at ${SNAPSHOTS_DIR}`,
+      });
+    } else {
+      try {
+        const proc = Bun.spawnSync(
+          [
+            snapExe,
+            "snapshot",
+            "--actual",
+            SNAPSHOTS_DIR,
+            "--golden",
+            SNAPSHOTS_DIR,
+            "--max-mae",
+            String(threshold),
+            "--json",
+          ],
+          { env: buildSubprocessEnv(), stdout: "pipe", stderr: "pipe" }
+        );
+        const stdout = Buffer.from(proc.stdout).toString("utf8").trim();
+        const stderr = Buffer.from(proc.stderr).toString("utf8").trim();
+        const parsed = stdout.length > 0 ? (JSON.parse(stdout) as Record<string, unknown>) : null;
+        if (!parsed) {
+          throw new Error(`marrow snapshot returned invalid JSON (exit ${proc.exitCode}): ${stderr || "empty output"}`);
+        }
+        const total = Number(parsed.total ?? 0);
+        const passed = Number(parsed.passed ?? 0);
+        const failed = Number(parsed.failed ?? 0);
+        const ok = proc.exitCode === 0 && parsed.ok === true && failed === 0;
+        rows.push({
+          version: "core",
+          scenario: "snapshot_selftest",
+          status: ok ? "pass" : "fail",
+          boot_ms: null,
+          fps: null,
+          traps: 0,
+          mae_pct: ok ? 0 : null,
+          diff_path: null,
+          elapsed_ms: Math.round(performance.now() - t0),
+          detail: ok
+            ? `marrow snapshot verified ${passed}/${total} golden PNG(s) (max_mae=${threshold})`
+            : `marrow snapshot failed (${passed}/${total} passed, ${failed} failed, exit ${proc.exitCode}): ${String(parsed.error ?? stderr)}`,
+        });
+      } catch (e) {
+        rows.push({
+          version: "core",
+          scenario: "snapshot_selftest",
+          status: "fail",
+          boot_ms: null,
+          fps: null,
+          traps: null,
+          mae_pct: null,
+          diff_path: null,
+          elapsed_ms: Math.round(performance.now() - t0),
+          detail: String(e),
+        });
+      }
     }
   }
 
@@ -850,6 +906,7 @@ async function main(): Promise<void> {
       timeoutSec: 120,
       dryRun,
       marrowDll,
+      marrowExe: marrowExe ?? findDriverMarrowExe(marrowExeArg),
       clotPath: clotArg,
       agentJar,
       javaExe,
