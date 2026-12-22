@@ -4851,3 +4851,75 @@ test "bs_has_ascii_ctrl and raw zip validation reject controls before trim" {
         assert st.active_zip_pack.is_none() && st.active_pack == 5u32
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_apply_host_zip_config(mut st: BloodstreamState, raw: str) -> bool {
+    apply_host_zip_config(mut st, raw)
+}
+
+test "apply_host_zip_config directly rejects raw ASCII control bytes before trimming" {
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let st: BloodstreamState = BloodstreamState.new()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    assert register_zip_pack(mut st, "A", "shaderpacks/a.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+    assert register_zip_pack(mut st, "B", "shaderpacks/b.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(1u32)
+
+    // Activate pack A directly without going through runtime or lib.blood sync helpers.
+    assert apply_host_zip_config(mut st, "a")
+    assert st.active_zip_pack == .Some(0u32) && st.committed_zip_pack == .Some(0u32)
+    assert st.pending_zip_pack_id.is_empty()
+    st.dirty_config = false
+    st.pending_gbuffer_sync = true
+
+    // Control-only and control-padded inputs must be rejected before trim with zero allocations,
+    // preserving the active ZIP, dirty_config, and pending_gbuffer_sync.
+    let bad: [str; 12] = [
+        "\n",
+        "\t",
+        "\r",
+        "\u{0000}",
+        "\u{000B}",
+        "\u{001F}",
+        "\u{007F}",
+        " \n ",
+        "b\n",
+        "\tb",
+        "b\u{0000}",
+        "shaderpacks/b.zip\r\n",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert !zero_alloc_apply_host_zip_config(mut st, bad[i])
+        assert st.active_zip_pack == .Some(0u32)
+        assert st.committed_zip_pack == .Some(0u32)
+        assert st.pending_zip_pack_id.is_empty()
+        assert !st.dirty_config
+        assert st.pending_gbuffer_sync
+        i += 1u64
+    }
+
+    // Also verify a pending (unregistered) ZIP selection is preserved on control-byte input.
+    assert apply_host_zip_config(mut st, "shaderpacks/pending.zip")
+    assert st.active_zip_pack.is_none() && st.committed_zip_pack.is_none()
+    assert st.pending_zip_pack_id == "shaderpacks/pending.zip"
+    st.dirty_config = false
+    i = 0u64
+    while i < bad.len() {
+        assert !zero_alloc_apply_host_zip_config(mut st, bad[i])
+        assert st.pending_zip_pack_id == "shaderpacks/pending.zip"
+        assert !st.dirty_config
+        i += 1u64
+    }
+
+    // Explicit empty string clears the pending ZIP cleanly; re-clearing is a no-op.
+    assert apply_host_zip_config(mut st, "")
+    assert st.pending_zip_pack_id.is_empty()
+    assert st.dirty_config
+    assert !apply_host_zip_config(mut st, "")
+
+    // Space-padded valid identifier without control bytes still trims and selects B.
+    assert apply_host_zip_config(mut st, "  b  ")
+    assert st.active_zip_pack == .Some(1u32) && st.committed_zip_pack == .Some(1u32)
+    assert apply_host_zip_config(mut st, "")
+    assert st.active_zip_pack.is_none() && st.committed_zip_pack.is_none()
+}

@@ -766,3 +766,379 @@ test "compile_folder_pack_with_env and compile_shaderpack_path_with_env forward 
         assert path_def.prop_conditions.get_cloned_str("mac26") == .Some(false)
     }
 }
+
+priv fn pll_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn pll_find_buffer_size(sizes: [glsl.BufferSizeSpec], buf: u8) -> Option<glsl.BufferSizeSpec> {
+    let i: u64 = 0u64
+    while i < sizes.len() {
+        if sizes[i].buffer == buf {
+            return .Some(sizes[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pll_find_pass_scale(scales: [gpu.PassScaleSpec], pass: str) -> Option<(f32, f32)> {
+    let i: u64 = 0u64
+    while i < scales.len() {
+        if scales[i].pass == pass {
+            return .Some((scales[i].scale_x, scales[i].scale_y))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pll_has_blend_off(blends: [glsl.PassBlend], pass: str, buf: i8) -> bool {
+    let i: u64 = 0u64
+    while i < blends.len() {
+        if blends[i].pass == pass && blends[i].buffer == buf && !blends[i].enabled {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pll_find_alpha_test(tests: [glsl.PassAlphaTest], pass: str) -> Option<glsl.PassAlphaTest> {
+    let i: u64 = 0u64
+    while i < tests.len() {
+        if tests[i].pass == pass {
+            return .Some(glsl.PassAlphaTest {
+                pass: tests[i].pass.clone(),
+                func: tests[i].func,
+                reference: tests[i].reference,
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pll_build_reflection_res_pack_zip() -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("profile.QUARTER = REFLECTION_RES=0.25\n")
+    props.push_str("alphaTest.gbuffers_weather=GREATER 0.0001\n")
+    props.push_str("alphaTest.composite1 = GREATER REFLECTION_RES\n")
+    props.push_str("#if defined IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE\n")
+    props.push_str("    size.buffer.colortex1 = REFLECTION_RES REFLECTION_RES\n")
+    props.push_str("    size.buffer.colortex7 = REFLECTION_RES REFLECTION_RES\n")
+    props.push_str("#endif\n")
+    props.push_str("size.buffer.colortex2 = REFLECTION_RES REFLECTION_RES\n")
+    props.push_str("scale.composite1 = REFLECTION_RES\n")
+    props.push_str("flip.composite.colortex0 = false\n")
+    props.push_str("#if IMPROVED_RAIN_DEFINE == 1 && !defined MC_OS_MAC && MC_VERSION >= 11605\n")
+    props.push_str("    blend.gbuffers_weather.colortex12=off\n")
+    props.push_str("#endif\n")
+    props.push_str("blend.gbuffers_water.colortex4=off\n")
+    props.push_str("#ifdef DISTANT_HORIZONS\n")
+    props.push_str("    blend.dh_water=SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA\n")
+    props.push_str("#endif\n")
+    pll_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()))
+
+    let common: std.bytes.Bytes = std.bytes.Bytes.new()
+    common.push_str("    #define REFLECTION_RES 0.5 //[1.0 0.5 0.25]\n")
+    common.push_str("    #define IMPROVED_RAIN_DEFINE 1 //[0 1]\n")
+    pll_add_text(mut w, "shaders/lib/common.glsl", std.text.from_utf8_lossy(common.view_of()))
+
+    let v120: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let fmt1: str = pll_block_comment("const int colortex1Format = RGB8_SNORM;")
+    let fmt7: str = pll_block_comment("const int colortex7Format = RGBA16F;")
+    let db017: str = pll_block_comment("DRAWBUFFERS:017")
+    let db2: str = pll_block_comment("DRAWBUFFERS:2")
+    pll_add_text(mut w, "shaders/composite.vsh", v120)
+    pll_add_text(mut w, "shaders/composite.fsh", "#version 120\n#include \"/lib/common.glsl\"\n${fmt1}\n${fmt7}\n${db017}\nvoid main() { gl_FragData[0] = vec4(1.0); gl_FragData[1] = vec4(0.5); gl_FragData[2] = vec4(0.25); }\n")
+    pll_add_text(mut w, "shaders/composite1.vsh", v120)
+    pll_add_text(mut w, "shaders/composite1.fsh", "#version 120\n${db2}\nvoid main() { gl_FragData[0] = vec4(0.5); }\n")
+    pll_add_text(mut w, "shaders/final.vsh", v120)
+    pll_add_text(mut w, "shaders/final.fsh", "#version 120\nvarying vec2 uv;\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nuniform sampler2D colortex7;\nvoid main() { gl_FragColor = texture2D(colortex0, uv) + texture2D(colortex1, uv) + texture2D(colortex7, uv); }\n")
+    w.finish()
+}
+
+test "compile_zip_pack resolves macro-expanded size.buffer.colortex1 and colortex7 from REFLECTION_RES" {
+    let raw: Vec<u8> = pll_build_reflection_res_pack_zip()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    // Default compile leaves IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE undefined, so guarded
+    // colortex1/colortex7 sizes stay omitted while unguarded colortex2 and scale/alphaTest expand to 0.5.
+    let cp_def: CompiledZipPack = match compile_zip_pack_with_env(
+        "RefRes",
+        "shaderpacks/RefRes.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        12101u32,
+        .Windows,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert pll_find_buffer_size(cp_def.graph.props.buffer_sizes.view_of(), 1u8).is_none()
+    assert pll_find_buffer_size(cp_def.graph.props.buffer_sizes.view_of(), 7u8).is_none()
+    if pll_find_buffer_size(cp_def.graph.props.buffer_sizes.view_of(), 2u8) is .Some(s2) {
+        assert s2.is_relative && pll_near(s2.scale_x, 0.5f32, 0.0001f32) && pll_near(s2.scale_y, 0.5f32, 0.0001f32)
+    } else {
+        assert false
+    }
+    if pll_find_pass_scale(cp_def.pass_scales.view_of(), "composite1") is .Some(ps) {
+        assert pll_near(ps.0, 0.5f32, 0.0001f32) && pll_near(ps.1, 0.5f32, 0.0001f32)
+    } else {
+        assert false
+    }
+    assert pll_has_blend_off(cp_def.graph.props.blends.view_of(), "gbuffers_weather", 12i8)
+    assert pll_has_blend_off(cp_def.graph.props.blends.view_of(), "gbuffers_water", 4i8)
+    assert !pll_has_blend_off(cp_def.graph.props.blends.view_of(), "dh_water", -1i8)
+    if pll_find_alpha_test(cp_def.graph.props.alpha_tests.view_of(), "gbuffers_weather") is .Some(atw) {
+        assert atw.func == .Greater && pll_near(atw.reference, 0.0001f32, 0.00001f32)
+    } else {
+        assert false
+    }
+    if pll_find_alpha_test(cp_def.graph.props.alpha_tests.view_of(), "composite1") is .Some(atc) {
+        assert atc.func == .Greater && pll_near(atc.reference, 0.5f32, 0.0001f32)
+    } else {
+        assert false
+    }
+    assert cp_def.graph.props.flips.len() == 1u64
+    assert cp_def.graph.props.flips[0u64].pass == "composite"
+    assert cp_def.graph.props.flips[0u64].buffer == 0u8
+    assert !cp_def.graph.props.flips[0u64].flip
+
+    // Enabling IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE expands colortex1 and colortex7 to 0.5 (640x360).
+    let ov_feat: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    ov_feat.push(glsl.OptionOverride {
+        name: "IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE",
+        action: .Enable,
+        value: "",
+    })
+    let cp_half: CompiledZipPack = match compile_zip_pack_with_env(
+        "RefRes",
+        "shaderpacks/RefRes.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        ov_feat.view_of(),
+        cfg,
+        12101u32,
+        .Windows,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    if pll_find_buffer_size(cp_half.graph.props.buffer_sizes.view_of(), 1u8) is .Some(s1) {
+        assert s1.is_relative && pll_near(s1.scale_x, 0.5f32, 0.0001f32) && pll_near(s1.scale_y, 0.5f32, 0.0001f32)
+    } else {
+        assert false
+    }
+    if pll_find_buffer_size(cp_half.graph.props.buffer_sizes.view_of(), 7u8) is .Some(s7) {
+        assert s7.is_relative && pll_near(s7.scale_x, 0.5f32, 0.0001f32) && pll_near(s7.scale_y, 0.5f32, 0.0001f32)
+    } else {
+        assert false
+    }
+    let plan: gpu.TargetAllocPlan = gpu.compute_allocation_plan(cp_half.graph, 1280u32, 720u32)
+    assert plan.widths[0u64] == 1280u32 && plan.heights[0u64] == 720u32
+    assert plan.widths[1u64] == 640u32 && plan.heights[1u64] == 360u32
+    assert plan.widths[7u64] == 640u32 && plan.heights[7u64] == 360u32
+    assert plan.formats[1u64] == glsl.FMT_RGB8_SNORM
+    assert plan.formats[7u64] == glsl.FMT_RGBA16F
+
+    // Explicit SetValue override on REFLECTION_RES updates size.buffer to 1.0 (1280x720).
+    let ov_full: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    ov_full.push(glsl.OptionOverride {
+        name: "IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE",
+        action: .Enable,
+        value: "",
+    })
+    ov_full.push(glsl.OptionOverride {
+        name: "REFLECTION_RES",
+        action: .SetValue,
+        value: "1.0",
+    })
+    let cp_full: CompiledZipPack = match compile_zip_pack(
+        "RefRes",
+        "shaderpacks/RefRes.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        ov_full.view_of(),
+        cfg,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let plan_full: gpu.TargetAllocPlan = gpu.compute_allocation_plan(cp_full.graph, 1280u32, 720u32)
+    assert plan_full.widths[1u64] == 1280u32 && plan_full.heights[1u64] == 720u32
+    assert plan_full.widths[7u64] == 1280u32 && plan_full.heights[7u64] == 720u32
+
+    // Profile override sets REFLECTION_RES=0.25 (320x180), and Mac disables the weather colortex12 blend entry.
+    let cp_qtr: CompiledZipPack = match compile_zip_pack_with_env(
+        "RefRes",
+        "shaderpacks/RefRes.zip",
+        raw.view_of(),
+        0i32,
+        "QUARTER",
+        ov_feat.view_of(),
+        cfg,
+        12101u32,
+        .Mac,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let plan_qtr: gpu.TargetAllocPlan = gpu.compute_allocation_plan(cp_qtr.graph, 1280u32, 720u32)
+    assert plan_qtr.widths[1u64] == 320u32 && plan_qtr.heights[1u64] == 180u32
+    assert plan_qtr.widths[7u64] == 320u32 && plan_qtr.heights[7u64] == 180u32
+    assert !pll_has_blend_off(cp_qtr.graph.props.blends.view_of(), "gbuffers_weather", 12i8)
+}
+
+test "optional real shaderpacks resolve REFLECTION_RES and directive guards when present" {
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let found: u32 = 0u32
+    let checked: u32 = 0u32
+
+    let cr_opt: Option<Vec<u8>> = provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        pl_read_real_pack_opt("ComplementaryReimagined_r5.9.3.zip")
+    }
+    if cr_opt is .Some(cr_bytes) {
+        found += 1u32
+        let cr_def: CompiledZipPack = match compile_zip_pack_with_env(
+            "",
+            "ComplementaryReimagined_r5.9.3.zip",
+            cr_bytes.view_of(),
+            0i32,
+            "",
+            no_ov.view_of(),
+            cfg,
+            12101u32,
+            .Windows,
+        ) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert cr_def.graph.colortex_formats[1u64] == glsl.FMT_RGB8_SNORM
+        assert cr_def.graph.colortex_formats[7u64] == glsl.FMT_RGBA16F
+        assert pll_find_buffer_size(cr_def.graph.props.buffer_sizes.view_of(), 1u8).is_none()
+        assert pll_find_buffer_size(cr_def.graph.props.buffer_sizes.view_of(), 7u8).is_none()
+        assert pll_has_blend_off(cr_def.graph.props.blends.view_of(), "gbuffers_weather", 12i8)
+        assert pll_has_blend_off(cr_def.graph.props.blends.view_of(), "gbuffers_water", 4i8)
+        if pll_find_alpha_test(cr_def.graph.props.alpha_tests.view_of(), "gbuffers_weather") is .Some(atw) {
+            assert atw.func == .Greater && pll_near(atw.reference, 0.0001f32, 0.00001f32)
+        } else {
+            assert false
+        }
+
+        let ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+        ov.push(glsl.OptionOverride {
+            name: "IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE",
+            action: .Enable,
+            value: "",
+        })
+        let cr_feat: CompiledZipPack = match compile_zip_pack_with_env(
+            "",
+            "ComplementaryReimagined_r5.9.3.zip",
+            cr_bytes.view_of(),
+            0i32,
+            "",
+            ov.view_of(),
+            cfg,
+            12101u32,
+            .Windows,
+        ) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        if pll_find_buffer_size(cr_feat.graph.props.buffer_sizes.view_of(), 1u8) is .Some(s1) {
+            assert s1.is_relative && pll_near(s1.scale_x, 0.5f32, 0.0001f32) && pll_near(s1.scale_y, 0.5f32, 0.0001f32)
+        } else {
+            assert false
+        }
+        if pll_find_buffer_size(cr_feat.graph.props.buffer_sizes.view_of(), 7u8) is .Some(s7) {
+            assert s7.is_relative && pll_near(s7.scale_x, 0.5f32, 0.0001f32) && pll_near(s7.scale_y, 0.5f32, 0.0001f32)
+        } else {
+            assert false
+        }
+        checked += 1u32
+    }
+
+    let bsl_opt: Option<Vec<u8>> = provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        pl_read_real_pack_opt("BSL_v10.1.1.zip")
+    }
+    if bsl_opt is .Some(bsl_bytes) {
+        found += 1u32
+        let bsl: CompiledZipPack = match compile_zip_pack(
+            "",
+            "BSL_v10.1.1.zip",
+            bsl_bytes.view_of(),
+            0i32,
+            "",
+            no_ov.view_of(),
+            cfg,
+        ) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert bsl.graph.props.buffer_sizes.len() == 0u64
+        if pll_find_alpha_test(bsl.graph.props.alpha_tests.view_of(), "gbuffers_water") is .Some(atb) {
+            assert atb.func == .Greater && pll_near(atb.reference, 0.001f32, 0.00001f32)
+        } else {
+            assert false
+        }
+        checked += 1u32
+    }
+
+    let mu_opt: Option<Vec<u8>> = provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        pl_read_real_pack_opt("MakeUp-UltraFast-9.6b.zip")
+    }
+    if mu_opt is .Some(mu_bytes) {
+        found += 1u32
+        let mu: CompiledZipPack = match compile_zip_pack(
+            "",
+            "MakeUp-UltraFast-9.6b.zip",
+            mu_bytes.view_of(),
+            0i32,
+            "",
+            no_ov.view_of(),
+            cfg,
+        ) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert mu.graph.props.buffer_sizes.len() == 0u64
+        assert mu.graph.props.blends.len() == 0u64
+        checked += 1u32
+    }
+
+    assert checked == found
+}
