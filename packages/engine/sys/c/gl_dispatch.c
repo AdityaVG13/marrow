@@ -81,6 +81,7 @@ _Static_assert(
 #define GL_DEPTH_WRITEMASK 0x0B72u
 #define GL_DEPTH_CLEAR_VALUE 0x0B73u
 #define GL_DEPTH_FUNC 0x0B74u
+#define GL_STENCIL_TEST 0x0B90u
 #define GL_ALPHA_TEST 0x0BC0u
 #define GL_BLEND 0x0BE2u
 #define GL_VIEWPORT 0x0BA2u
@@ -309,6 +310,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *GetFloatv)(GLenum, GLfloat *);
     void (MSYS_GLAPI *GetDoublev)(GLenum, GLdouble *);
     void (MSYS_GLAPI *GetIntegeri_v)(GLenum, GLuint, GLint *);
+    void (MSYS_GLAPI *GetFloati_v)(GLenum, GLuint, GLfloat *);
     void (MSYS_GLAPI *GetInteger64i_v)(GLenum, GLuint, GLint64 *);
     void (MSYS_GLAPI *GetBooleani_v)(GLenum, GLuint, GLboolean *);
     GLboolean (MSYS_GLAPI *IsEnabled)(GLenum);
@@ -318,6 +320,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *Enablei)(GLenum, GLuint);
     void (MSYS_GLAPI *Disablei)(GLenum, GLuint);
     void (MSYS_GLAPI *Viewport)(GLint, GLint, GLsizei, GLsizei);
+    void (MSYS_GLAPI *ViewportIndexedf)(GLuint, GLfloat, GLfloat, GLfloat, GLfloat);
     void (MSYS_GLAPI *Scissor)(GLint, GLint, GLsizei, GLsizei);
     void (MSYS_GLAPI *BlendFunc)(GLenum, GLenum);
     void (MSYS_GLAPI *BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
@@ -413,7 +416,6 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *DeleteRenderbuffers)(GLsizei, const GLuint *);
     void (MSYS_GLAPI *BindRenderbuffer)(GLenum, GLuint);
     void (MSYS_GLAPI *RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
-    GLboolean (MSYS_GLAPI *IsRenderbuffer)(GLuint);
     GLenum (MSYS_GLAPI *CheckFramebufferStatus)(GLenum);
     void (MSYS_GLAPI *DrawBuffers)(GLsizei, const GLenum *);
     void (MSYS_GLAPI *BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
@@ -456,9 +458,11 @@ typedef struct MsysGlProcs {
     int indexed_blend_eq_supported;
     int indexed_blend_func_supported;
     int indexed_scissor_supported;
+    int indexed_viewport_supported;
     int indexed_color_mask_supported;
     int mrt_fbo_created;
     int tex_unit_count;
+    int hw_tex_unit_count;
     int draw_buffer_count;
     int hw_draw_buffer_count;
     int num_binary_formats;
@@ -497,6 +501,7 @@ typedef struct MsysGlProcs {
 #define MSYS_GLS_COPY_READ_BUF (1ull << 22)
 #define MSYS_GLS_COPY_WRITE_BUF (1ull << 23)
 #define MSYS_GLS_RASTERIZER_DISCARD (1ull << 24)
+#define MSYS_GLS_STENCIL_TEST (1ull << 25)
 
 typedef struct MsysGlState {
     uint64_t saved_mask;
@@ -530,7 +535,7 @@ typedef struct MsysGlState {
     GLint program;
     GLint draw_fbo;
     GLint read_fbo;
-    GLint viewport[4];
+    GLfloat viewport[4];
     GLboolean scissor_test;
     GLboolean blend;
     GLint blend_src_rgb;
@@ -540,6 +545,7 @@ typedef struct MsysGlState {
     GLint blend_eq_rgb;
     GLint blend_eq_a;
     GLboolean depth_test;
+    GLboolean stencil_test;
     GLboolean depth_mask;
     GLint depth_func;
     GLboolean cull_face;
@@ -643,6 +649,7 @@ _Static_assert(
 #define MSYS_GLC_COPY_READ_BUF (1ull << 22)
 #define MSYS_GLC_COPY_WRITE_BUF (1ull << 23)
 #define MSYS_GLC_RASTERIZER_DISCARD (1ull << 24)
+#define MSYS_GLC_STENCIL_TEST (1ull << 25)
 
 typedef struct MsysStreamBuf {
     GLuint buf;
@@ -673,9 +680,10 @@ typedef struct MsysGlCache {
     GLuint sampler[MSYS_GL_TEX_UNITS];
     GLuint fbo;
     GLuint read_fbo;
-    GLint viewport[4];
+    GLfloat viewport[4];
     GLboolean blend_enabled;
     GLboolean depth_test;
+    GLboolean stencil_test;
     GLboolean depth_mask;
     GLenum depth_func;
     GLboolean cull_face;
@@ -942,6 +950,26 @@ static int msys_scissor_set(GLboolean on) {
     return 1;
 }
 
+static int msys_has_indexed_viewport(void) {
+    return g_gl.indexed_viewport_supported != 0 &&
+           g_gl.GetFloati_v != NULL &&
+           g_gl.ViewportIndexedf != NULL;
+}
+
+static void msys_viewport_set(GLfloat x, GLfloat y, GLfloat w, GLfloat h) {
+    if (msys_has_indexed_viewport()) {
+        g_gl.ViewportIndexedf(0u, x, y, w, h);
+    } else {
+        g_gl.Viewport((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h);
+    }
+}
+
+static int msys_tex_unit_valid(uint32_t unit) {
+    return g_gl.hw_tex_unit_count > 0 &&
+           unit < (uint32_t)g_gl.hw_tex_unit_count &&
+           unit < 1024u;
+}
+
 static int msys_has_indexed_blend(void) {
     return !g_gl.is_gles &&
            g_gl.gl_major >= 3 &&
@@ -1132,11 +1160,17 @@ static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
             break;
         }
         case MSYS_GLS_VIEWPORT: {
-            if (active && (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) != 0u) {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) != 0ull) {
                 memcpy(st->viewport, g_gl_cache.viewport, sizeof(st->viewport));
             } else {
-                GLint vp[4] = { 0, 0, 0, 0 };
-                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_VIEWPORT, vp);
+                GLfloat vp[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                if (msys_has_indexed_viewport()) {
+                    g_gl.GetFloati_v(GL_VIEWPORT, 0u, vp);
+                } else if (g_gl.GetIntegerv) {
+                    GLint vpi[4] = { 0, 0, 0, 0 };
+                    g_gl.GetIntegerv(GL_VIEWPORT, vpi);
+                    for (int i = 0; i < 4; i++) vp[i] = (GLfloat)vpi[i];
+                }
                 memcpy(st->viewport, vp, sizeof(st->viewport));
                 if (active) {
                     memcpy(g_gl_cache.viewport, vp, sizeof(g_gl_cache.viewport));
@@ -1148,6 +1182,7 @@ static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
         case MSYS_GLS_SCISSOR_TEST:
         case MSYS_GLS_BLEND:
         case MSYS_GLS_DEPTH_TEST:
+        case MSYS_GLS_STENCIL_TEST:
         case MSYS_GLS_CULL_FACE:
         case MSYS_GLS_SRGB:
         case MSYS_GLS_RASTERIZER_DISCARD: {
@@ -1165,6 +1200,11 @@ static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
                 cbit = MSYS_GLC_DEPTH_TEST;
                 cslot = &g_gl_cache.depth_test;
                 sslot = &st->depth_test;
+            } else if (sbit == MSYS_GLS_STENCIL_TEST) {
+                cap = GL_STENCIL_TEST;
+                cbit = MSYS_GLC_STENCIL_TEST;
+                cslot = &g_gl_cache.stencil_test;
+                sslot = &st->stencil_test;
             } else if (sbit == MSYS_GLS_CULL_FACE) {
                 cap = GL_CULL_FACE;
                 cbit = MSYS_GLC_CULL_FACE;
@@ -1571,7 +1611,7 @@ static void msys_cache_bind_buffer(GLenum target, GLuint buf) {
 }
 
 static void msys_cache_active_texture(uint32_t unit) {
-    if (!g_gl.ready || !g_gl.ActiveTexture) return;
+    if (!g_gl.ready || !g_gl.ActiveTexture || !msys_tex_unit_valid(unit)) return;
     int active = msys_cache_active();
     if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_ACTIVE_UNIT);
     if (active &&
@@ -1702,25 +1742,29 @@ static void msys_cache_bind_fbo(GLuint fbo) {
 }
 
 static void msys_cache_viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
-    if (!g_gl.ready || !g_gl.Viewport) return;
+    if (!g_gl.ready || (!msys_has_indexed_viewport() && !g_gl.Viewport)) return;
     int active = msys_cache_active();
     if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_VIEWPORT);
+    GLfloat fx = (GLfloat)x;
+    GLfloat fy = (GLfloat)y;
+    GLfloat fw = (GLfloat)w;
+    GLfloat fh = (GLfloat)h;
     if (active &&
-        (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) != 0u &&
-        g_gl_cache.viewport[0] == x &&
-        g_gl_cache.viewport[1] == y &&
-        g_gl_cache.viewport[2] == (GLint)w &&
-        g_gl_cache.viewport[3] == (GLint)h) {
+        (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) != 0ull &&
+        g_gl_cache.viewport[0] == fx &&
+        g_gl_cache.viewport[1] == fy &&
+        g_gl_cache.viewport[2] == fw &&
+        g_gl_cache.viewport[3] == fh) {
         g_gl_cache.calls_saved++;
         return;
     }
-    g_gl.Viewport(x, y, w, h);
+    msys_viewport_set(fx, fy, fw, fh);
     g_gl_cache.calls_issued++;
     if (active) {
-        g_gl_cache.viewport[0] = x;
-        g_gl_cache.viewport[1] = y;
-        g_gl_cache.viewport[2] = (GLint)w;
-        g_gl_cache.viewport[3] = (GLint)h;
+        g_gl_cache.viewport[0] = fx;
+        g_gl_cache.viewport[1] = fy;
+        g_gl_cache.viewport[2] = fw;
+        g_gl_cache.viewport[3] = fh;
         g_gl_cache.valid_mask |= MSYS_GLC_VIEWPORT;
     }
     msys_state_mark_dirty(MSYS_GLS_VIEWPORT);
@@ -1742,6 +1786,11 @@ static void msys_cache_set_cap(GLenum cap, GLboolean on) {
             cbit = MSYS_GLC_DEPTH_TEST;
             sbit = MSYS_GLS_DEPTH_TEST;
             slot = &g_gl_cache.depth_test;
+            break;
+        case GL_STENCIL_TEST:
+            cbit = MSYS_GLC_STENCIL_TEST;
+            sbit = MSYS_GLS_STENCIL_TEST;
+            slot = &g_gl_cache.stencil_test;
             break;
         case GL_CULL_FACE:
             cbit = MSYS_GLC_CULL_FACE;
@@ -2241,6 +2290,10 @@ static void msys_state_apply_baseline_if_pending(void) {
     if ((st->saved_mask & MSYS_GLS_DEPTH_TEST) == 0u) {
         msys_cache_set_cap(GL_DEPTH_TEST, GL_FALSE);
     }
+    if ((st->saved_mask & MSYS_GLS_STENCIL_TEST) == 0ull &&
+        g_gl.IsEnabled && g_gl.Disable) {
+        msys_cache_set_cap(GL_STENCIL_TEST, GL_FALSE);
+    }
     if ((st->saved_mask & MSYS_GLS_CULL_FACE) == 0u) {
         msys_cache_set_cap(GL_CULL_FACE, GL_FALSE);
     }
@@ -2688,6 +2741,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(GetFloatv);
     LOAD_GL(GetDoublev);
     LOAD_GL(GetIntegeri_v);
+    LOAD_GL(GetFloati_v);
     LOAD_GL(GetInteger64i_v);
     LOAD_GL(GetBooleani_v);
     LOAD_GL(IsEnabled);
@@ -2697,6 +2751,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(Enablei);
     LOAD_GL(Disablei);
     LOAD_GL(Viewport);
+    LOAD_GL(ViewportIndexedf);
     LOAD_GL(Scissor);
     LOAD_GL(BlendFunc);
     LOAD_GL(BlendFuncSeparate);
@@ -2792,7 +2847,6 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(DeleteRenderbuffers);
     LOAD_GL(BindRenderbuffer);
     LOAD_GL(RenderbufferStorage);
-    LOAD_GL(IsRenderbuffer);
     LOAD_GL(CheckFramebufferStatus);
     LOAD_GL(DrawBuffers);
     LOAD_GL(BlitFramebuffer);
@@ -2948,6 +3002,10 @@ int32_t msys_gl_init(uint64_t loader_fn) {
              next.IsEnabledi != NULL &&
              next.Enablei != NULL &&
              next.Disablei != NULL) ? 1 : 0;
+        next.indexed_viewport_supported =
+            ((has_core_41 || has_arb_vpa) &&
+             next.GetFloati_v != NULL &&
+             next.ViewportIndexedf != NULL) ? 1 : 0;
 
         // Gate glColorMaski / glGetBooleani_v on desktop GL 3.0+ so non-null stubs
         // on older contexts fall back to the global color-mask path.
@@ -2960,6 +3018,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     GLint max_units = 16;
     next.GetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_units);
     if (max_units <= 0) max_units = 13;
+    next.hw_tex_unit_count = (int)max_units;
     if (max_units > MSYS_GL_TEX_UNITS) max_units = MSYS_GL_TEX_UNITS;
     next.tex_unit_count = (int)max_units;
 
@@ -3343,14 +3402,15 @@ void msys_gl_restore_state(void) {
                 }
             }
         }
-        if ((dirty & MSYS_GLS_VIEWPORT) != 0u && g_gl.Viewport &&
-            st->viewport[2] >= 0 && st->viewport[3] >= 0) {
-            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) == 0u ||
+        if ((dirty & MSYS_GLS_VIEWPORT) != 0ull &&
+            (msys_has_indexed_viewport() || g_gl.Viewport) &&
+            st->viewport[2] >= 0.0f && st->viewport[3] >= 0.0f) {
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) == 0ull ||
                 g_gl_cache.viewport[0] != st->viewport[0] ||
                 g_gl_cache.viewport[1] != st->viewport[1] ||
                 g_gl_cache.viewport[2] != st->viewport[2] ||
                 g_gl_cache.viewport[3] != st->viewport[3]) {
-                g_gl.Viewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
+                msys_viewport_set(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
                 g_gl_cache.calls_issued++;
                 if (active) {
                     memcpy(g_gl_cache.viewport, st->viewport, sizeof(g_gl_cache.viewport));
@@ -3513,6 +3573,12 @@ void msys_gl_restore_state(void) {
         }
         if ((dirty & MSYS_GLS_DEPTH_TEST) != 0u) {
             msys_restore_cap(GL_DEPTH_TEST, MSYS_GLC_DEPTH_TEST, &g_gl_cache.depth_test, st->depth_test, active);
+        }
+        if ((dirty & MSYS_GLS_STENCIL_TEST) != 0ull) {
+            msys_restore_cap(
+                GL_STENCIL_TEST, MSYS_GLC_STENCIL_TEST,
+                &g_gl_cache.stencil_test, st->stencil_test, active
+            );
         }
         if ((dirty & MSYS_GLS_DEPTH_MASK) != 0u && g_gl.DepthMask) {
             GLboolean dm = st->depth_mask ? GL_TRUE : GL_FALSE;
@@ -4857,7 +4923,7 @@ int32_t msys_gl_copy_fbo_to_tex2d_array_layer(
 }
 
 static void msys_bind_tex_target_unit(GLenum target, uint32_t unit, uint32_t tex) {
-    if (!g_gl.ready || unit >= 1024u || !g_gl.ActiveTexture || !g_gl.BindTexture) return;
+    if (!g_gl.ready || !msys_tex_unit_valid(unit) || !g_gl.ActiveTexture || !g_gl.BindTexture) return;
     int active = msys_cache_active();
     int is_array = (target == GL_TEXTURE_2D_ARRAY);
     GLenum binding_pname = is_array ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D;
@@ -4936,7 +5002,7 @@ static void msys_bind_tex_target_unit(GLenum target, uint32_t unit, uint32_t tex
 }
 
 void msys_gl_active_texture(uint32_t unit) {
-    if (!g_gl.ready || unit >= 1024u || !g_gl.ActiveTexture) return;
+    if (!g_gl.ready || !msys_tex_unit_valid(unit) || !g_gl.ActiveTexture) return;
     msys_cache_active_texture(unit);
 }
 
@@ -4996,7 +5062,7 @@ void msys_gl_delete_sampler(uint32_t s) {
 }
 
 void msys_gl_bind_sampler_unit(uint32_t unit, uint32_t s) {
-    if (!g_gl.ready || unit >= 1024u || !g_gl.BindSampler) return;
+    if (!g_gl.ready || !msys_tex_unit_valid(unit) || !g_gl.BindSampler) return;
     if (unit < (uint32_t)MSYS_GL_TEX_UNITS) {
         int active = msys_cache_active();
         uint16_t bit = (uint16_t)(1u << unit);
@@ -5055,10 +5121,20 @@ void msys_gl_bind_sampler_unit(uint32_t unit, uint32_t s) {
     g_gl_cache.calls_issued++;
 }
 
-uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, uint32_t depth) {
+/* Creates a framebuffer attaching non-zero color0..color2 2D textures and an
+ * optional depth attachment whose type is selected explicitly by depth_is_rbo
+ * (non-zero attaches a renderbuffer; zero attaches a 2D texture) instead of
+ * probing GL's separate texture and renderbuffer namespaces. */
+uint32_t msys_gl_create_fbo_ex(
+    uint32_t color0, uint32_t color1, uint32_t color2,
+    uint32_t depth, int32_t depth_is_rbo
+) {
     if (!g_gl.ready || (color0 == 0u && color1 == 0u && color2 == 0u && depth == 0u)) return 0;
-    if (!g_gl.BindFramebuffer || !g_gl.FramebufferTexture2D ||
+    if (!g_gl.GenFramebuffers || !g_gl.BindFramebuffer || !g_gl.FramebufferTexture2D ||
         !g_gl.CheckFramebufferStatus || !g_gl.DeleteFramebuffers) {
+        return 0;
+    }
+    if (depth != 0u && depth_is_rbo != 0 && !g_gl.FramebufferRenderbuffer) {
         return 0;
     }
     GLuint fbo = 0;
@@ -5067,6 +5143,7 @@ uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, u
 
     GLint prev_fbo = 0;
     g_gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fbo);
+    msys_drain_errors();
     g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
 
     GLenum draw_bufs[3];
@@ -5087,20 +5164,27 @@ uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, u
             g_gl.DrawBuffers(1, &none);
         }
     }
-    if (depth != 0) {
-        if (g_gl.IsRenderbuffer && g_gl.FramebufferRenderbuffer && g_gl.IsRenderbuffer(depth)) {
+    if (depth != 0u) {
+        if (depth_is_rbo != 0) {
             g_gl.FramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
         } else {
             g_gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
         }
     }
-    GLenum status = g_gl.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    GLenum err = msys_gl_take_error();
+    GLenum status = (err == GL_NO_ERROR)
+        ? g_gl.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)
+        : 0u;
     g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, msys_u32_id(prev_fbo));
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
+    if (err != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE) {
         g_gl.DeleteFramebuffers(1, &fbo);
         return 0;
     }
     return fbo;
+}
+
+uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, uint32_t depth) {
+    return msys_gl_create_fbo_ex(color0, color1, color2, depth, 0);
 }
 
 void msys_gl_delete_fbo(uint32_t fbo) {
@@ -5619,6 +5703,7 @@ void msys_gl_draw_ui_instanced(
     msys_upload_stream_buffer(GL_ARRAY_BUFFER, (GLuint)vbo, instances, bytes);
 
     msys_cache_set_cap(GL_BLEND, GL_TRUE);
+    msys_cache_blend_eq_separate(GL_FUNC_ADD, GL_FUNC_ADD);
     msys_cache_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     msys_cache_bind_vao((GLuint)vao);
     msys_state_apply_baseline_if_pending();
