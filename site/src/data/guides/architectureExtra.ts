@@ -401,7 +401,7 @@ test "minimal shaderpack resolves fallback and formats" {
       },
       {
         type: "p",
-        text: "`patch.vessel_aot_patch_set()` supplies all `12` built-in Vessel targets across `1.21.1` (`wire.MC_1_21_1 = 12101`) and `26.1.2` (`wire.MC_26_1_2 = 260102`). Auxiliary flags such as `PATCH_FLAG_OPTIONAL`, `PATCH_FLAG_STATIC_TARGET`, `PATCH_FLAG_CLIENT_ONLY`, `PATCH_FLAG_SERVER_ONLY`, `PATCH_FLAG_PASS_THIS`, `PATCH_FLAG_PASS_ARGS`, and `PATCH_FLAG_RELOAD_SCOPED` are preserved verbatim in each 64-byte entry.",
+        text: "`patch.vessel_aot_patch_set()` supplies all `15` built-in Vessel targets across `1.21.1` (`wire.MC_1_21_1 = 12101`) and `26.1.2` (`wire.MC_26_1_2 = 260102`). Auxiliary flags such as `PATCH_FLAG_OPTIONAL`, `PATCH_FLAG_STATIC_TARGET`, `PATCH_FLAG_CLIENT_ONLY`, `PATCH_FLAG_SERVER_ONLY`, `PATCH_FLAG_PASS_THIS`, `PATCH_FLAG_PASS_ARGS`, and `PATCH_FLAG_RELOAD_SCOPED` are preserved verbatim in each 64-byte entry.",
       },
       {
         type: "code",
@@ -412,7 +412,7 @@ test "minimal shaderpack resolves fallback and formats" {
 import patch
 import wire
 
-/// Packs Vessel's 12 built-in AOT targets plus one optional custom hook into MCPT1 bytes.
+/// Packs Vessel's 15 built-in AOT targets plus one optional custom hook into MCPT1 bytes.
 pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
     let b: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
     let builtin: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()

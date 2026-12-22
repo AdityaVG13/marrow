@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { LazyVideo } from "./LazyVideo";
-import { StatusTag } from "./StatusTag";
 
 type EmberViewId = "construct" | "armor" | "portal";
 
@@ -113,8 +112,6 @@ export function Ember3dBeat() {
             );
           })}
         </div>
-
-        <StatusTag tone="live">Live 26.1.2</StatusTag>
       </div>
 
       <div className="stage-frame">

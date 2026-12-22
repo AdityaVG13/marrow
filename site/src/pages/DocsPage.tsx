@@ -414,13 +414,13 @@ export function DocsPage({ slug }: { slug?: string }) {
         {renderSidebarNav("docs-sidebar")}
       </aside>
 
-      <article className="docs-article">
+      <article className="docs-article" data-slug={doc.slug}>
         <div className="docs-meta">
           <span>{doc.group}</span>
           <span className="docs-meta-sep" aria-hidden="true">
             ·
           </span>
-          <span className="tnum">{doc.readTime} read</span>
+          <span className="tnum">{doc.readTime.includes("min") ? `${doc.readTime} read` : doc.readTime}</span>
         </div>
         <h1 className="docs-h1">{doc.title}</h1>
         <p className="docs-lead">{doc.summary}</p>
