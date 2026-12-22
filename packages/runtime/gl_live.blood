@@ -614,6 +614,69 @@ priv const RT_VFS_KIND_ITEM: u8 = 1u8
 priv const RT_VFS_KIND_ITEMS: u8 = 2u8
 priv const RT_VFS_KIND_BLOCK: u8 = 3u8
 priv const RT_VFS_KIND_BLOCKS: u8 = 4u8
+priv const RT_AGENT_MOUSE_QUEUE_CAP: u64 = 256u64
+priv const RT_AGENT_MOUSE_RELEASE_DIST_SQ: f32 = 4.0f32
+priv const RT_MSFU_HEX_BYTES: u64 = 1984u64
+
+priv struct RtAgentMouse {
+    pub active: bool
+    pub x: f32
+    pub y: f32
+    pub left_down: bool
+    pub right_down: bool
+    pub mid_down: bool
+    pub left_clicked: bool
+    pub right_clicked: bool
+    pub last_host_x: f32
+    pub last_host_y: f32
+    pub has_host_pos: bool
+    pub queue: Vec<agent.PendingMouse>
+    pub q_head: u64
+}
+
+priv fn RtAgentMouse.new() -> RtAgentMouse {
+    RtAgentMouse {
+        active: false,
+        x: 0.0f32,
+        y: 0.0f32,
+        left_down: false,
+        right_down: false,
+        mid_down: false,
+        left_clicked: false,
+        right_clicked: false,
+        last_host_x: 0.0f32,
+        last_host_y: 0.0f32,
+        has_host_pos: false,
+        queue: Vec.new<agent.PendingMouse>(),
+        q_head: 0u64,
+    }
+}
+
+priv fn RtAgentMouse.clear(mut m: RtAgentMouse) {
+    m.active = false
+    m.x = 0.0f32
+    m.y = 0.0f32
+    m.left_down = false
+    m.right_down = false
+    m.mid_down = false
+    m.left_clicked = false
+    m.right_clicked = false
+    m.last_host_x = 0.0f32
+    m.last_host_y = 0.0f32
+    m.has_host_pos = false
+    m.queue.clear()
+    m.q_head = 0u64
+}
+
+@derive(Copy, Eq)
+priv struct RtAgentMouseSample {
+    pub x: f32
+    pub y: f32
+    pub left_down: bool
+    pub left_clicked: bool
+    pub right_clicked: bool
+    pub buttons: u32
+}
 
 priv struct RtGlAux {
     pub icon_atlas: gpu.ItemIconAtlas
@@ -658,6 +721,16 @@ priv struct RtGlAux {
     pub batch3d_idx_scratch: Vec<u8>
     /// `true` when the runtime last published non-zero G-buffer/shadow handles into `HostFrame`.
     pub shader_frame_published: bool
+    /// Virtual cursor latch and step queue drained from `agent.take_pending_mouse` for `HOOK_HUD_2D`.
+    pub agent_mouse: RtAgentMouse
+    /// Most recent validated `MSFU` `(StdUniformFrame, dimension_id)` received via `shader.msfu_hex`.
+    pub pending_msfu: Option<(gpu.StdUniformFrame, i32)>
+    /// `xxh64(hex, 0)` digest of the last accepted `shader.msfu_hex` payload for zero-alloc dedup.
+    pub msfu_hex_xxh64: u64
+    /// Total number of changed, valid `shader.msfu_hex` packets accepted since init or reset.
+    pub msfu_apply_count: u64
+    /// Total number of identical `shader.msfu_hex` packets skipped via `xxh64` deduplication.
+    pub msfu_skip_count: u64
 }
 
 priv fn rt_gl_aux_empty_labels() -> Vec<str> {
@@ -710,6 +783,11 @@ priv fn RtGlAux.new() -> RtGlAux {
         batch3d_mesh_map: Map.new<u32, u32>(),
         batch3d_idx_scratch: Vec.new<u8>(),
         shader_frame_published: false,
+        agent_mouse: RtAgentMouse.new(),
+        pending_msfu: .None,
+        msfu_hex_xxh64: 0u64,
+        msfu_apply_count: 0u64,
+        msfu_skip_count: 0u64,
     }
 }
 
@@ -771,6 +849,11 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.batch3d_mesh_map.clear()
     aux.batch3d_idx_scratch.clear()
     aux.shader_frame_published = false
+    RtAgentMouse.clear(mut aux.agent_mouse)
+    aux.pending_msfu = .None
+    aux.msfu_hex_xxh64 = 0u64
+    aux.msfu_apply_count = 0u64
+    aux.msfu_skip_count = 0u64
 }
 
 priv fn rt_gl_aux_destroy_gpu() needs { gl_api.GlDispatch, RtC } {
@@ -1320,6 +1403,161 @@ priv fn rt_gl_aux_record_agent_key(code: u32, down: bool) needs { RtC } {
     } else {
         aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, false)
     }
+}
+
+priv fn rt_gl_aux_record_agent_mouse(events: [agent.PendingMouse]) needs { RtC } {
+    if events.len() == 0u64 {
+        return
+    }
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.agent_mouse.q_head >= aux.agent_mouse.queue.len() {
+        aux.agent_mouse.queue.clear()
+        aux.agent_mouse.q_head = 0u64
+    } else if aux.agent_mouse.q_head > 0u64 && aux.agent_mouse.q_head * 2u64 >= aux.agent_mouse.queue.len() {
+        let rem: u64 = aux.agent_mouse.queue.len() - aux.agent_mouse.q_head
+        let ci: u64 = 0u64
+        while ci < rem {
+            aux.agent_mouse.queue[ci] = aux.agent_mouse.queue[aux.agent_mouse.q_head + ci]
+            ci += 1u64
+        }
+        aux.agent_mouse.queue.truncate(rem)
+        aux.agent_mouse.q_head = 0u64
+    }
+    let i: u64 = 0u64
+    while i < events.len() {
+        let pending: u64 = aux.agent_mouse.queue.len() - aux.agent_mouse.q_head
+        if pending >= RT_AGENT_MOUSE_QUEUE_CAP {
+            break
+        }
+        aux.agent_mouse.queue.push(events[i])
+        i += 1u64
+    }
+    aux.agent_mouse.has_host_pos = false
+}
+
+priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<RtAgentMouseSample> needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return .None
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let has_queued: bool = aux.agent_mouse.q_head < aux.agent_mouse.queue.len()
+    if !aux.agent_mouse.active && !has_queued {
+        return .None
+    }
+    let hx: f32 = if std.f32.is_finite(raw_host_x) { raw_host_x } else { 0.0f32 }
+    let hy: f32 = if std.f32.is_finite(raw_host_y) { raw_host_y } else { 0.0f32 }
+    if !aux.agent_mouse.has_host_pos {
+        aux.agent_mouse.last_host_x = hx
+        aux.agent_mouse.last_host_y = hy
+        aux.agent_mouse.has_host_pos = true
+    } else {
+        let dx: f32 = hx - aux.agent_mouse.last_host_x
+        let dy: f32 = hy - aux.agent_mouse.last_host_y
+        if !std.f32.is_finite(dx)
+            || !std.f32.is_finite(dy)
+            || dx * dx + dy * dy > RT_AGENT_MOUSE_RELEASE_DIST_SQ
+        {
+            RtAgentMouse.clear(mut aux.agent_mouse)
+            return .None
+        }
+    }
+    if has_queued {
+        let ev: agent.PendingMouse = aux.agent_mouse.queue[aux.agent_mouse.q_head]
+        aux.agent_mouse.q_head += 1u64
+        if aux.agent_mouse.q_head >= aux.agent_mouse.queue.len() {
+            aux.agent_mouse.queue.clear()
+            aux.agent_mouse.q_head = 0u64
+        }
+        aux.agent_mouse.active = true
+        aux.agent_mouse.x = if std.f32.is_finite(ev.x) { ev.x } else { 0.0f32 }
+        aux.agent_mouse.y = if std.f32.is_finite(ev.y) { ev.y } else { 0.0f32 }
+        if ev.action == agent.MOUSE_ACTION_DOWN {
+            if ev.button == 0u8 {
+                if !aux.agent_mouse.left_down {
+                    aux.agent_mouse.left_clicked = true
+                }
+                aux.agent_mouse.left_down = true
+            } else if ev.button == 1u8 {
+                if !aux.agent_mouse.right_down {
+                    aux.agent_mouse.right_clicked = true
+                }
+                aux.agent_mouse.right_down = true
+            } else if ev.button == 2u8 {
+                aux.agent_mouse.mid_down = true
+            }
+        } else if ev.action == agent.MOUSE_ACTION_UP {
+            if ev.button == 0u8 {
+                aux.agent_mouse.left_down = false
+            } else if ev.button == 1u8 {
+                aux.agent_mouse.right_down = false
+            } else if ev.button == 2u8 {
+                aux.agent_mouse.mid_down = false
+            }
+        }
+    }
+    if !aux.agent_mouse.active {
+        return .None
+    }
+    let b0: u32 = if aux.agent_mouse.left_down { 1u32 } else { 0u32 }
+    let b1: u32 = if aux.agent_mouse.right_down { 2u32 } else { 0u32 }
+    let b2: u32 = if aux.agent_mouse.mid_down { 4u32 } else { 0u32 }
+    .Some(RtAgentMouseSample {
+        x: aux.agent_mouse.x,
+        y: aux.agent_mouse.y,
+        left_down: aux.agent_mouse.left_down,
+        left_clicked: aux.agent_mouse.left_clicked,
+        right_clicked: aux.agent_mouse.right_clicked,
+        buttons: b0 | b1 | b2,
+    })
+}
+
+priv fn rt_gl_aux_consume_agent_mouse_edges() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    aux.agent_mouse.left_clicked = false
+    aux.agent_mouse.right_clicked = false
+}
+
+priv fn rt_gl_aux_apply_msfu_hex(hex: [u8]) -> i32 needs { RtC } {
+    if hex.len() != RT_MSFU_HEX_BYTES {
+        return -2i32
+    }
+    let digest: u64 = std.hash.xxh64(hex, 0u64)
+    let existing: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if existing != 0u64 {
+        let aux_chk: RtGlAux = std.hot.box_take<RtGlAux>(existing)
+        let dup: bool = aux_chk.pending_msfu.is_some() && aux_chk.msfu_hex_xxh64 == digest
+        if dup {
+            aux_chk.msfu_skip_count = std.u64.saturating_add(aux_chk.msfu_skip_count, 1u64)
+            std.hot.box_put<RtGlAux>(existing, move aux_chk)
+            return 0i32
+        }
+        std.hot.box_put<RtGlAux>(existing, move aux_chk)
+    }
+    let .Some(raw) = prim.decode_hex_bytes(hex) else {
+        return -2i32
+    }
+    if raw.len() != gpu.MSFU_TOTAL_BYTES {
+        return -2i32
+    }
+    let .Some(parsed) = gpu.parse_msfu_uniforms(raw.view_of()) else {
+        return -2i32
+    }
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    aux.pending_msfu = .Some(parsed)
+    aux.msfu_hex_xxh64 = digest
+    aux.msfu_apply_count = std.u64.saturating_add(aux.msfu_apply_count, 1u64)
+    0i32
 }
 
 priv fn rt_gl_aux_apply_agent_key_mirror(

@@ -11,6 +11,7 @@ priv const MAX_INIT_KNOBS: u64 = 1024u64
 priv const I32_MAX_U32: u32 = 0x7FFF_FFFFu32
 priv const RT_SERVER_EVENT_DRAIN_LIMIT: u32 = 4096u32
 priv const RT_SHADER_STAGE_COUNT: u64 = 27u64
+priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
 
 /// Query opcode `14`: returns the packed 124-byte little-endian active Bloodstream
 /// G-buffer and shadow state snapshot (`enabled: u8`, `reserved: u8`, `shadow_res: u16`,
@@ -960,13 +961,24 @@ priv fn append_particle_batches(mut core: RuntimeCore, batches: Vec<marrow.Parti
 }
 
 priv fn bloodstream_needs_targets(bs: bloodstream.BloodstreamState) -> bool {
+    if bloodstream.has_pending_shaderpacks_scan(bs)
+        && bs.active_pack == 0u32
+        && !bs.transition.active
+        && bs.active_zip_pack.is_none()
+        && bs.pending_zip_pack_id.is_empty()
+        && !bs.pass_rt.ready
+    {
+        return false
+    }
     !bloodstream.should_skip_world_post(bs)
         || bs.active_zip_pack.is_some()
         || !bs.pending_zip_pack_id.is_empty()
 }
 
 priv fn bloodstream_world_post_active(bs: bloodstream.BloodstreamState) -> bool {
-    bloodstream_needs_targets(bs) || bs.pass_rt.ready
+    bloodstream_needs_targets(bs)
+        || bs.pass_rt.ready
+        || bloodstream.has_pending_shaderpacks_scan(bs)
 }
 priv fn write_telemetry_fields(
     mut core: RuntimeCore,
@@ -1924,6 +1936,11 @@ priv fn drain_agent_actions(
         ki += 1u64
     }
 
+    let mouse_events: Vec<agent.PendingMouse> = agent.take_pending_mouse(mut core.agent)
+    if mouse_events.len() > 0u64 {
+        rt_gl_aux_record_agent_mouse(mouse_events.view_of())
+    }
+
     let cmds: Vec<str> = agent.take_pending_cmds(mut core.agent)
     let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
     core.ring_routes = routes
@@ -2514,6 +2531,7 @@ priv fn clear_clot_slot_state(mut core: RuntimeCore, slot: u32) needs { sys.SysC
     if uh != 0u64 {
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
         ui.clear_icon_cache(mut ctx)
+        ui.clear_item_icon_uv_layers(mut ctx)
         std.hot.box_put<ui.UiContext>(uh, move ctx)
     }
     core.ui_icons_dirty = true
@@ -3563,6 +3581,7 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
     }
     let has_jar: bool = core.mc_jar_path.len() > 0u64
     ui.clear_icon_cache(mut ctx)
+    ui.clear_item_icon_uv_layers(mut ctx)
     if !has_clot && !has_jar {
         return
     }
@@ -4619,6 +4638,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             if bloodstream_needs_targets(mods.bloodstream) && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
+            // RtGlAux.pending_msfu holds the latest decoded MSFU frame; wire pr_apply_msfu_bytes here in Wave 9.
             let tm: u64 = std.sys.Clock.now()
             let gpu_ns: u64 = bloodstream.on_world_post(
                 mut mods.bloodstream,
@@ -4652,14 +4672,25 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         // POST /act click routes by semantic node id in agent, and GET /tree reports logical bounds.
         let mx: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_X)
         let my: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_Y)
-        let lmx: f32 = if std.f32.is_finite(mx) { mx / scale_f } else { 0.0f32 }
-        let lmy: f32 = if std.f32.is_finite(my) { my / scale_f } else { 0.0f32 }
         let mdown: bool = (wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS) & 1u32) != 0u32
         let mclicked: bool = core.mouse_clicked
         let mrclicked: bool = core.mouse_right_clicked
         let sy: f32 = core.scroll_y
         core.mouse_clicked = false
         core.mouse_right_clicked = false
+        let vmouse_active: bool = false
+        let vmouse_buttons: u32 = 0u32
+        if rt_gl_aux_step_agent_mouse(mx, my) is .Some(vm) {
+            vmouse_active = true
+            vmouse_buttons = vm.buttons
+            mx = vm.x
+            my = vm.y
+            mdown = vm.left_down
+            mclicked = vm.left_clicked
+            mrclicked = vm.right_clicked
+        }
+        let lmx: f32 = if std.f32.is_finite(mx) { mx / scale_f } else { 0.0f32 }
+        let lmy: f32 = if std.f32.is_finite(my) { my / scale_f } else { 0.0f32 }
         let shift_down: bool = (core.key_mods & marrow.MOD_SHIFT) != 0u8
             || bitmap_get(core.keys_down, marrow.KEY_LEFT_SHIFT)
             || bitmap_get(core.keys_down, marrow.KEY_RIGHT_SHIFT)
@@ -4678,6 +4709,13 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         std.hot.box_put<ui.UiContext>(uh, move ctx_begin)
 
         sync_bridge_from_core(mut core, false, false, frame_addr)
+        if vmouse_active {
+            let b_vm: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_vm.mouse_x = mx
+            b_vm.mouse_y = my
+            b_vm.mouse_buttons = vmouse_buttons
+            std.hot.box_put<HostBridge>(bh, move b_vm)
+        }
         if builtin_active(core, 0u32) {
             set_active_mod_id("bloodstream")
             set_ui_owner("bloodstream")
@@ -4794,6 +4832,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             gl_api.GlDispatch.restore_state()
         } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
             mvid_finalize(mut core)
+        }
+        if vmouse_active {
+            rt_gl_aux_consume_agent_mouse_edges()
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_HOOK)
         if core.agent.ready {
@@ -5938,6 +5979,9 @@ priv fn apply_config_inner(
             std.hot.box_put<HostBridge>(bh_l, move b_l)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
         }
+    } else if key == CFG_SHADER_MSFU_HEX {
+        let raw_hex: [u8] = val
+        return rt_gl_aux_apply_msfu_hex(raw_hex)
     } else if key == "fog.rgba" {
         let .Some(rgba) = parse_hex_rgba(val) else {
             return -2i32
@@ -6088,6 +6132,18 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         || (val_ptr == 0u64 && val_len > 0u64)
     {
         return -1i32
+    }
+    if key_len == 15u64 {
+        let kbuf: [u8; 15] = [0u8; 15]
+        sys.SysC.msys_mem_copy(key_ptr, mut kbuf)
+        if rt_bytes_starts_with(kbuf, 0u64, CFG_SHADER_MSFU_HEX) {
+            if val_len != RT_MSFU_HEX_BYTES {
+                return -2i32
+            }
+            let hex_buf: [u8; 1984] = [0u8; 1984]
+            sys.SysC.msys_mem_copy(val_ptr, mut hex_buf)
+            return rt_gl_aux_apply_msfu_hex(hex_buf)
+        }
     }
     let key_vec: Vec<u8> = read_abi_bytes(key_ptr, key_len)
     if !std.bytes.is_valid_utf8(key_vec.view_of()) {
