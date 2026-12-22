@@ -122,7 +122,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "place", text: "4. Place and photograph headlessly" },
       {
         type: "p",
-        text: "Start a flat world with `--seed 42`, place the pedestal at `0,64,2`, and take two shots from the same angle: noon (`time set 6000`) and midnight (`time set 18000`).",
+        text: "Start a flat world with `--seed 0x6D6172726F77`, place the pedestal at `0,64,2`, and take two shots from the same angle: noon (`time set 6000`) and midnight (`time set 18000`).",
       },
       {
         type: "code",
@@ -143,10 +143,10 @@ marrow drive shot --stage final -o pedestal-night.png`,
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Pedestal: day vs. night glow",
-          badge: "seed 42 · identical camera",
+          badge: "seed 0x6D6172726F77 · identical camera",
           command: "marrow drive place 0,64,2 --block ember:ember_pedestal && marrow drive shot -o pedestal-night.png",
           before: { label: "Daytime (6000)", note: "light_level: 12" },
           after: { label: "Midnight (18000)", note: "warm radial glow" },
@@ -170,7 +170,7 @@ marrow drive shot --stage final -o pedestal-night.png`,
       WAVE6_STATUS,
       {
         type: "p",
-        text: "**Goal:** Build the **Ember Blade** (`ember:ember_blade`) with a crimson slash burst (`0xDC1F3AFF`). Test it headlessly against a zombie and watch the clip inline. Then change **one line** to ice blue (`0x38BDF8FF`), re-run with `--seed 42`, and compare both videos side by side with the exact same zombie pose and frame count.",
+        text: "**Goal:** Build the **Ember Blade** (`ember:ember_blade`) with a crimson slash burst (`0xDC1F3AFF`). Test it headlessly against a zombie and watch the clip inline. Then change **one line** to ice blue (`0x38BDF8FF`), re-run with `--seed 0x6D6172726F77`, and compare both videos side by side with the exact same zombie pose and frame count.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -292,7 +292,7 @@ test "crit deals 1.5x and burst spawns 36 deterministic sparks" {
     assert crit > normal * 1.49f32
 
     let pool = particle.ParticlePool.new(128u32)
-    let seed: u64 = 42u64
+    let seed: u64 = 0x6D6172726F77u64
     let n = spawn_slash(mut pool, 0.0f64, 65.0f64, 3.0f64, mut seed)
     assert n == 36u32
     assert pool.col_start[0u64] == SLASH_COLOR
@@ -314,13 +314,13 @@ marrow fuse ember -o pack.clot`,
       { type: "h2", id: "record", text: "4. Spawn a zombie and record headlessly" },
       {
         type: "p",
-        text: "Launch the client headlessly with `--seed 42 --agent --headless`, give yourself the blade, spawn a zombie three blocks ahead, lock recording to `--fixed-step`, look at the zombie, and swing. Because `--fixed-step` ties the simulation clock to the video frame counter, the clip is reproducible down to the exact tick.",
+        text: "Launch the client headlessly with `--seed 0x6D6172726F77 --agent --headless`, give yourself the blade, spawn a zombie three blocks ahead, lock recording to `--fixed-step`, look at the zombie, and swing. Because `--fixed-step` ties the simulation clock to the video frame counter, the clip is reproducible down to the exact tick.",
       },
       {
         type: "code",
         lang: "shell",
         label: "test-blade.sh",
-        code: `# Launch headless client with fixed seed 42 (once per run)
+        code: `# Launch headless client with fixed seed 0x6D6172726F77 (once per run)
 marrow drive act '{"cmd":"/give @p ember:ember_blade 1"}'
 marrow drive act '{"cmd":"/summon minecraft:zombie 0 64 3"}'
 marrow drive look at 0,65,3
@@ -341,10 +341,10 @@ marrow drive record stop`,
         demo: {
           mode: "single",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Blade: crimson slash",
-          badge: "seed 42 · fixed-step · 60 fps",
+          badge: "seed 0x6D6172726F77 · fixed-step · 60 fps",
           command: "marrow drive record start slash-crimson.mp4 --fixed-step && marrow drive look at 0,65,3 && marrow drive attack && marrow drive record stop",
           caption: "Target path: site/public/media/docs/first-weapon-crimson.mp4.",
         },
@@ -352,7 +352,7 @@ marrow drive record stop`,
       { type: "h2", id: "tweak", text: "6. Change one line: crimson → ice blue" },
       {
         type: "p",
-        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save (`marrow dev` rebuilds in **~292 ms**), and re-run the exact same script with `--seed 42`:",
+        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save (`marrow dev` rebuilds in **~292 ms**), and re-run the exact same script with `--seed 0x6D6172726F77`:",
       },
       {
         type: "code",
@@ -367,7 +367,7 @@ pub const SLASH_COLOR: u32 = 0x38BDF8FFu32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Re-run the exact same sequence with --seed 42
+        code: `# Re-run the exact same sequence with --seed 0x6D6172726F77
 marrow drive record start slash-ice.mp4 --fixed-step --fps 60
 marrow drive wait --frames 8
 marrow drive attack
@@ -381,17 +381,17 @@ marrow diff-png impact-crimson.png impact-ice.png --out-diff impact-diff.png`,
       { type: "h2", id: "compare", text: "7. Compare both videos side by side" },
       {
         type: "p",
-        text: "Press **Play both**. Both runs used `--seed 42` and `--fixed-step`, so the zombie pose, knockback arc, grass pixels, and spark positions are **identical**. Only the slash color changed.",
+        text: "Press **Play both**. Both runs used `--seed 0x6D6172726F77` and `--fixed-step`, so the zombie pose, knockback arc, grass pixels, and spark positions are **identical**. Only the slash color changed.",
       },
       {
         type: "demo",
         demo: {
           mode: "compare",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Blade: crimson vs. ice blue",
-          badge: "seed 42 · fixed-step · identical frames",
+          badge: "seed 0x6D6172726F77 · fixed-step · identical frames",
           command: "marrow diff-png impact-crimson.png impact-ice.png --out-diff impact-diff.png",
           before: {
             label: "Before · Crimson",
@@ -537,10 +537,10 @@ marrow drive record stop`,
         demo: {
           mode: "compare",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Cinder Wisp: subtle vs. high bob",
-          badge: "seed 42 · fixed-step · identical path",
+          badge: "seed 0x6D6172726F77 · fixed-step · identical path",
           command: "marrow drive goto 10,64,1 && marrow drive wait --frames 90 && marrow drive record stop",
           before: { label: "Before · WISP_BOB_HEIGHT = 0.18", note: "calm hover" },
           after: { label: "After · WISP_BOB_HEIGHT = 0.42", note: "lively hover" },
@@ -670,17 +670,17 @@ marrow drive record stop`,
       { type: "h2", id: "tweak", text: "4. Tweak processing speed and compare" },
       {
         type: "p",
-        text: "Change `FORGE_DURATION_TICKS` from `200u32` (10 seconds) to `80u32` (4 seconds), save, and replay the exact same 120-frame capture with `--seed 42` to verify the progress bar and output transfer side by side.",
+        text: "Change `FORGE_DURATION_TICKS` from `200u32` (10 seconds) to `80u32` (4 seconds), save, and replay the exact same 120-frame capture with `--seed 0x6D6172726F77` to verify the progress bar and output transfer side by side.",
       },
       {
         type: "demo",
         demo: {
           mode: "compare",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Forge: 200 ticks vs. 80 ticks",
-          badge: "seed 42 · fixed-step · 120 frames",
+          badge: "seed 0x6D6172726F77 · fixed-step · 120 frames",
           command: "marrow drive inspect 0,64,2 && marrow drive record start forge-80t.mp4 --fixed-step",
           before: { label: "Before · 200 ticks", note: "10.0 s / ingot" },
           after: { label: "After · 80 ticks", note: "4.0 s / ingot" },
@@ -797,10 +797,10 @@ marrow drive shot --stage ui -o forge-ui-dark.png`,
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Forge UI: Light vs. Dark slate",
-          badge: "seed 42 · identical layout",
+          badge: "seed 0x6D6172726F77 · identical layout",
           command: "marrow drive act '{\"click\":\"ember:dark\"}' && marrow drive shot --stage ui -o forge-ui-dark.png",
           before: { label: "Light stone", note: "ThemeMode.Light" },
           after: { label: "Dark slate", note: "ThemeMode.Dark" },
@@ -917,10 +917,10 @@ marrow drive logs --since 0`,
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Live recolor via /ember color",
-          badge: "seed 42 · command dispatch",
+          badge: "seed 0x6D6172726F77 · command dispatch",
           command: "marrow drive cmd \"/ember color #38BDF8\" && marrow drive shot -o cmd-recolor.png",
           before: { label: "Before · #DC1F3A", note: "default" },
           after: { label: "After · /ember color #38BDF8", note: "applied live" },
@@ -1055,10 +1055,10 @@ marrow drive shot --stage final -o ore-slice-062.png`,
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Emberite ore cross-section: default vs. rich",
-          badge: "seed 42 · chunk (0, 0) · y = -48..24",
+          badge: "seed 0x6D6172726F77 · chunk (0, 0) · y = -48..24",
           command: "marrow drive act '{\"cmd\":\"/fill 0 -48 0 15 24 0 minecraft:air\"}' && marrow drive shot -o ore-slice.png",
           before: { label: "Before · threshold 0.62", note: "rare veins" },
           after: { label: "After · threshold 0.48", note: "rich veins" },

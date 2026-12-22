@@ -15,6 +15,10 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
 }
 
+function formatSeed(seed: number): string {
+  return seed === 0x6d6172726f77 ? "0x6D6172726F77" : String(seed);
+}
+
 function PendingSlot({
   kind,
   label,
@@ -39,7 +43,7 @@ function PendingSlot({
         {kind === "video" ? "Pending clip" : "Pending frame"}
       </span>
       {!compact && note && <span className="demo-pending-note mono">{note}</span>}
-      <span className="demo-pending-meta mono">seed {seed}</span>
+      <span className="demo-pending-meta mono">seed {formatSeed(seed)}</span>
       {!compact && command && (
         <div className="demo-pending-cmd">
           <code className="mono">{command}</code>
@@ -64,7 +68,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
 
   const badge =
     demo.badge ??
-    (demo.kind === "video" ? `seed ${demo.seed} · fixed-step · identical frames` : `seed ${demo.seed} · identical camera`);
+    (demo.kind === "video" ? `seed ${formatSeed(demo.seed)} · fixed-step · identical frames` : `seed ${formatSeed(demo.seed)} · identical camera`);
 
   useEffect(() => {
     if (!isVideo) return;
@@ -193,7 +197,7 @@ export function DemoStage({ demo }: { demo: DemoSpec }) {
   const mediaSrc = resolveSrc(demo);
   const isPending = Boolean(demo.pending || !mediaSrc);
   const label = demo.label ?? (demo.kind === "video" ? "Recorded clip" : "Captured frame");
-  const badge = demo.badge ?? `seed ${demo.seed}`;
+  const badge = demo.badge ?? `seed ${formatSeed(demo.seed)}`;
 
   return (
     <figure className="demo-stage is-single">

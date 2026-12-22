@@ -106,7 +106,7 @@ pub fn format_summary() -> (str, str, str) {
       },
       {
         type: "p",
-        text: "Every guide in these docs can be run completely headlessly without touching your mouse or keyboard. Launch Minecraft with `--agent --headless --seed 42` to start Marrow's loopback server on `127.0.0.1` and drive it from the terminal, CI, or an MCP client.",
+        text: "Every guide in these docs can be run completely headlessly without touching your mouse or keyboard. Launch Minecraft with `--agent --headless --seed 0x6D6172726F77` to start Marrow's loopback server on `127.0.0.1` and drive it from the terminal, CI, or an MCP client.",
       },
       { type: "h2", id: "security", text: "Locked to localhost" },
       {

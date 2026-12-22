@@ -1,0 +1,803 @@
+namespace importer
+
+// Deterministic additive mergers for colliding canonical upstream assets:
+// - `assets/<ns>/lang/*.json` and `*.lang` (last-write-wins via `text.LocaleBuilder`,
+//   so `generated/` overrides/extends `main/` while keeping every key from both)
+// - `data/<ns>/tags/**/*.json` (additive deduplicated `"values"` arrays honoring `"replace": true`)
+// - `data/<ns>/data_maps/**/*.json` (additive `"values"` maps/arrays honoring `"replace": true`)
+
+priv const MAX_JSON_MERGE_DEPTH: u64 = 64u64
+
+priv fn merge_mloc_into(mut dst: text.LocaleBuilder, raw: [u8]) -> u32 {
+    let nbytes: u64 = raw.len()
+    if nbytes < text.LOCALE_HEADER_BYTES {
+        return 0u32
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != text.LOCALE_MAGIC {
+        return 0u32
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != text.LOCALE_VERSION {
+        return 0u32
+    }
+    let count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let pool_len: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let table_bytes: u64 = count * MLOC_ENTRY_BYTES
+    if table_bytes > nbytes - text.LOCALE_HEADER_BYTES {
+        return 0u32
+    }
+    let pool_start: u64 = text.LOCALE_HEADER_BYTES + table_bytes
+    if pool_len > nbytes - pool_start {
+        return 0u32
+    }
+
+    let merged: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = text.LOCALE_HEADER_BYTES + i * MLOC_ENTRY_BYTES
+        let key_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let key_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        let val_off: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let val_len: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        if key_off <= pool_len
+            && key_len <= pool_len - key_off
+            && val_off <= pool_len
+            && val_len <= pool_len - val_off
+        {
+            let k_slice: [u8] = raw[pool_start + key_off..pool_start + key_off + key_len]
+            let v_slice: [u8] = raw[pool_start + val_off..pool_start + val_off + val_len]
+            match try_slice_to_str(k_slice) {
+                .Some(k_str) => {
+                    match try_slice_to_str(v_slice) {
+                        .Some(v_str) => {
+                            dst.add(k_str, v_str)
+                            merged += 1u64
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    saturating_u32(merged)
+}
+
+priv fn serialize_mloc_as_lang(raw: [u8], is_json: bool) -> Vec<u8> {
+    let nbytes: u64 = raw.len()
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<str> = Vec.new<str>()
+    if nbytes >= text.LOCALE_HEADER_BYTES
+        && std.bytes.load_u32_le(raw, 0u64) == text.LOCALE_MAGIC
+        && std.bytes.load_u32_le(raw, 4u64) == text.LOCALE_VERSION
+    {
+        let count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+        let pool_len: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+        let table_bytes: u64 = count * MLOC_ENTRY_BYTES
+        if table_bytes <= nbytes - text.LOCALE_HEADER_BYTES {
+            let pool_start: u64 = text.LOCALE_HEADER_BYTES + table_bytes
+            if pool_len <= nbytes - pool_start {
+                let i: u64 = 0u64
+                while i < count {
+                    let off: u64 = text.LOCALE_HEADER_BYTES + i * MLOC_ENTRY_BYTES
+                    let key_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+                    let key_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+                    let val_off: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+                    let val_len: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+                    if key_off <= pool_len
+                        && key_len <= pool_len - key_off
+                        && val_off <= pool_len
+                        && val_len <= pool_len - val_off
+                    {
+                        let ks: [u8] = raw[pool_start + key_off..pool_start + key_off + key_len]
+                        let vs: [u8] = raw[pool_start + val_off..pool_start + val_off + val_len]
+                        match try_slice_to_str(ks) {
+                            .Some(k_str) => {
+                                match try_slice_to_str(vs) {
+                                    .Some(v_str) => {
+                                        keys.push(move k_str)
+                                        vals.push(move v_str)
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+
+    let order: Vec<u64> = sort_str_indices(keys.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nbytes + 16u64)
+    if is_json {
+        out.push_byte('{')
+        let i: u64 = 0u64
+        while i < order.len() {
+            let idx: u64 = order[i]
+            if i > 0u64 {
+                out.push_byte(',')
+            }
+            push_json_escaped(mut out, keys[idx])
+            out.push_byte(':')
+            push_json_escaped(mut out, vals[idx])
+            i += 1u64
+        }
+        out.push_byte('}')
+    } else {
+        let i: u64 = 0u64
+        while i < order.len() {
+            let idx: u64 = order[i]
+            out.push_str(keys[idx])
+            out.push_byte('=')
+            out.push_str(vals[idx])
+            out.push_byte('\n')
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn is_valid_json_object(raw: [u8]) -> bool {
+    let body: [u8] = strip_utf8_bom(raw)
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !(kind is .Object) {
+        return false
+    }
+    try {
+        let _r: [u8] = c.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn merge_lang_files(
+    files: [Vec<u8>],
+    paths: [str],
+    is_json: bool,
+    mut warnings: Vec<str>,
+) -> (Vec<u8>, Vec<u8>) {
+    let builder: text.LocaleBuilder = text.LocaleBuilder.new()
+    let parsed_any: bool = false
+    let i: u64 = 0u64
+    while i < files.len() {
+        let raw: [u8] = files[i].view_of()
+        match try_slice_to_str(raw) {
+            .None => {
+                warnings.push(concat_two("skipped non-UTF-8 duplicate lang: ", paths[i]))
+            },
+            .Some(src) => {
+                if is_json && !is_valid_json_object(raw) {
+                    warnings.push(concat_two("skipped malformed duplicate lang: ", paths[i]))
+                } else {
+                    let part: Vec<u8> = if is_json {
+                        text.parse_mc_lang_json(src).finish()
+                    } else {
+                        text.parse_mc_lang_17(src).finish()
+                    }
+                    let _ = merge_mloc_into(mut builder, part.view_of())
+                    parsed_any = true
+                }
+            },
+        }
+        i += 1u64
+    }
+    if !parsed_any && files.len() > 0u64 {
+        return (clone_bytes_vec(files[files.len() - 1u64].view_of()), Vec.new<u8>())
+    }
+    let mloc: Vec<u8> = builder.finish()
+    let serialized: Vec<u8> = serialize_mloc_as_lang(mloc.view_of(), is_json)
+    (move serialized, move mloc)
+}
+
+priv fn trim_ascii_ws(raw: [u8]) -> [u8] from { raw } {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end
+        && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')
+    {
+        start += 1u64
+    }
+    while end > start
+        && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t' || raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n')
+    {
+        end -= 1u64
+    }
+    raw[start..end]
+}
+
+priv fn kv_find(keys: [str], hashes: [u64], key: str, h: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if hashes[i] == h && std.bytes.eq(keys[i], key) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn kv_set(mut keys: Vec<str>, mut hashes: Vec<u64>, mut vals: Vec<str>, move key: str, move val: str) {
+    let h: u64 = std.hash.xxh64(key, 0u64)
+    match kv_find(keys.view_of(), hashes.view_of(), key, h) {
+        .Some(idx) => {
+            vals[idx] = move val
+        },
+        .None => {
+            keys.push(move key)
+            hashes.push(h)
+            vals.push(move val)
+        },
+    }
+}
+
+priv fn canonicalize_json(cur: std.json.Cursor, depth: u64, mut out: std.bytes.Bytes) -> bool {
+    if depth >= MAX_JSON_MERGE_DEPTH {
+        return false
+    }
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match kind {
+        .Null => {
+            out.push_str("null")
+            true
+        },
+        .Bool => {
+            let b: bool = try {
+                cur.as_bool()?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            out.push_str(if b { "true" } else { "false" })
+            true
+        },
+        .Number => {
+            let r: [u8] = try {
+                cur.raw()?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            out.push_bytes(trim_ascii_ws(r))
+            true
+        },
+        .Str => {
+            let s: str = try {
+                cur.as_str()?
+            } catch {
+                std.json.Bad { .. } => return false,
+            }
+            push_json_escaped(mut out, s)
+            true
+        },
+        .Array => {
+            out.push_byte('[')
+            let it: std.json.Cursor = cur
+            let first: bool = true
+            loop {
+                let el_opt: Option<std.json.Cursor> = try {
+                    it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                match el_opt {
+                    .None => break,
+                    .Some(el) => {
+                        if !first {
+                            out.push_byte(',')
+                        }
+                        first = false
+                        if !canonicalize_json(el, depth + 1u64, mut out) {
+                            return false
+                        }
+                    },
+                }
+            }
+            out.push_byte(']')
+            true
+        },
+        .Object => {
+            let keys: Vec<str> = Vec.new<str>()
+            let hashes: Vec<u64> = Vec.new<u64>()
+            let vals: Vec<str> = Vec.new<str>()
+            let it: std.json.Cursor = cur
+            loop {
+                let f_opt: Option<std.json.Field> = try {
+                    it.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                match f_opt {
+                    .None => break,
+                    .Some(f) => {
+                        let k: str = try {
+                            f.key_str()?
+                        } catch {
+                            std.json.Bad { .. } => return false,
+                        }
+                        let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if !canonicalize_json(f.value, depth + 1u64, mut vb) {
+                            return false
+                        }
+                        let vs_tmp: str = bytes_to_str_lossy(vb)
+                        kv_set(mut keys, mut hashes, mut vals, move k, move vs_tmp)
+                    },
+                }
+            }
+            let order: Vec<u64> = sort_str_indices(keys.view_of())
+            out.push_byte('{')
+            let i: u64 = 0u64
+            while i < order.len() {
+                let idx: u64 = order[i]
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                push_json_escaped(mut out, keys[idx])
+                out.push_byte(':')
+                out.push_str(vals[idx])
+                i += 1u64
+            }
+            out.push_byte('}')
+            true
+        },
+    }
+}
+
+priv fn push_unique_str(mut items: Vec<str>, mut hashes: Vec<u64>, move val: str) {
+    let h: u64 = std.hash.xxh64(val, 0u64)
+    if kv_find(items.view_of(), hashes.view_of(), val, h).is_none() {
+        items.push(move val)
+        hashes.push(h)
+    }
+}
+
+priv fn collect_array_canon(cur: std.json.Cursor, depth: u64, mut items: Vec<str>, mut hashes: Vec<u64>) -> bool {
+    let it: std.json.Cursor = cur
+    loop {
+        let el_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return false,
+        }
+        match el_opt {
+            .None => return true,
+            .Some(el) => {
+                let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+                if !canonicalize_json(el, depth + 1u64, mut eb) {
+                    return false
+                }
+                let es_tmp: str = bytes_to_str_lossy(eb)
+                push_unique_str(mut items, mut hashes, move es_tmp)
+            },
+        }
+    }
+}
+
+priv fn emit_str_array_json(items: [str], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(items[i])
+        i += 1u64
+    }
+    out.push_byte(']')
+}
+
+priv fn emit_kv_object_json(keys: [str], vals: [str], mut out: std.bytes.Bytes) {
+    let order: Vec<u64> = sort_str_indices(keys)
+    out.push_byte('{')
+    let i: u64 = 0u64
+    while i < order.len() {
+        let idx: u64 = order[i]
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_json_escaped(mut out, keys[idx])
+        out.push_byte(':')
+        out.push_str(vals[idx])
+        i += 1u64
+    }
+    out.push_byte('}')
+}
+
+priv fn merge_json_value_additive(old_raw: str, new_raw: str, depth: u64) -> str {
+    if depth >= MAX_JSON_MERGE_DEPTH {
+        return new_raw.clone()
+    }
+    let oc: std.json.Cursor = std.json.Cursor.new(old_raw)
+    let nc: std.json.Cursor = std.json.Cursor.new(new_raw)
+    let ok: std.json.Kind = try {
+        oc.kind()?
+    } catch {
+        std.json.Bad { .. } => return new_raw.clone(),
+    }
+    let nk: std.json.Kind = try {
+        nc.kind()?
+    } catch {
+        std.json.Bad { .. } => return new_raw.clone(),
+    }
+
+    if (ok is .Array) && (nk is .Array) {
+        let items: Vec<str> = Vec.new<str>()
+        let hashes: Vec<u64> = Vec.new<u64>()
+        if !collect_array_canon(oc, depth, mut items, mut hashes)
+            || !collect_array_canon(nc, depth, mut items, mut hashes)
+        {
+            return new_raw.clone()
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        emit_str_array_json(items.view_of(), mut out)
+        return bytes_to_str_lossy(out)
+    }
+
+    if (ok is .Object) && (nk is .Object) {
+        let new_keys: Vec<str> = Vec.new<str>()
+        let new_hashes: Vec<u64> = Vec.new<u64>()
+        let new_vals: Vec<str> = Vec.new<str>()
+        let nit: std.json.Cursor = nc
+        let has_replace_true: bool = false
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                nit.next_field()?
+            } catch {
+                std.json.Bad { .. } => return new_raw.clone(),
+            }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    let k: str = try {
+                        f.key_str()?
+                    } catch {
+                        std.json.Bad { .. } => return new_raw.clone(),
+                    }
+                    let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if !canonicalize_json(f.value, depth + 1u64, mut vb) {
+                        return new_raw.clone()
+                    }
+                    let vs: str = bytes_to_str_lossy(vb)
+                    if std.bytes.eq(k, "replace") && std.bytes.eq(vs, "true") {
+                        has_replace_true = true
+                    }
+                    kv_set(mut new_keys, mut new_hashes, mut new_vals, move k, move vs)
+                },
+            }
+        }
+        if has_replace_true {
+            return new_raw.clone()
+        }
+
+        let keys: Vec<str> = Vec.new<str>()
+        let hashes: Vec<u64> = Vec.new<u64>()
+        let vals: Vec<str> = Vec.new<str>()
+        let oit: std.json.Cursor = oc
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                oit.next_field()?
+            } catch {
+                std.json.Bad { .. } => return new_raw.clone(),
+            }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    let k: str = try {
+                        f.key_str()?
+                    } catch {
+                        std.json.Bad { .. } => return new_raw.clone(),
+                    }
+                    let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    if !canonicalize_json(f.value, depth + 1u64, mut vb) {
+                        return new_raw.clone()
+                    }
+                    kv_set(mut keys, mut hashes, mut vals, move k, bytes_to_str_lossy(vb))
+                },
+            }
+        }
+
+        let i: u64 = 0u64
+        while i < new_keys.len() {
+            let k: str = new_keys[i].clone()
+            let h: u64 = new_hashes[i]
+            match kv_find(keys.view_of(), hashes.view_of(), k, h) {
+                .Some(idx) => {
+                    let merged_v: str = merge_json_value_additive(vals[idx], new_vals[i], depth + 1u64)
+                    vals[idx] = move merged_v
+                },
+                .None => {
+                    keys.push(move k)
+                    hashes.push(h)
+                    vals.push(new_vals[i].clone())
+                },
+            }
+            i += 1u64
+        }
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        emit_kv_object_json(keys.view_of(), vals.view_of(), mut out)
+        return bytes_to_str_lossy(out)
+    }
+
+    new_raw.clone()
+}
+
+priv fn merge_tag_or_datamap_json(
+    files: [Vec<u8>],
+    paths: [str],
+    is_data_map: bool,
+    mut warnings: Vec<str>,
+) -> Vec<u8> {
+    let arr_items: Vec<str> = Vec.new<str>()
+    let arr_hashes: Vec<u64> = Vec.new<u64>()
+    let obj_keys: Vec<str> = Vec.new<str>()
+    let obj_hashes: Vec<u64> = Vec.new<u64>()
+    let obj_vals: Vec<str> = Vec.new<str>()
+    let extra_keys: Vec<str> = Vec.new<str>()
+    let extra_hashes: Vec<u64> = Vec.new<u64>()
+    let extra_vals: Vec<str> = Vec.new<str>()
+
+    let saw_arr: bool = false
+    let saw_obj: bool = false
+    let out_replace: bool = false
+    let parsed_any: bool = false
+
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let body: [u8] = strip_utf8_bom(files[fi].view_of())
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let root_ok: bool = try {
+            root.kind()? is .Object
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !root_ok {
+            warnings.push(concat_two("skipped malformed duplicate JSON: ", paths[fi]))
+            fi += 1u64
+            continue
+        }
+
+        let file_replace: bool = false
+        let f_arr_items: Vec<str> = Vec.new<str>()
+        let f_arr_hashes: Vec<u64> = Vec.new<u64>()
+        let f_obj_keys: Vec<str> = Vec.new<str>()
+        let f_obj_hashes: Vec<u64> = Vec.new<u64>()
+        let f_obj_vals: Vec<str> = Vec.new<str>()
+        let f_extra_keys: Vec<str> = Vec.new<str>()
+        let f_extra_hashes: Vec<u64> = Vec.new<u64>()
+        let f_extra_vals: Vec<str> = Vec.new<str>()
+        let f_has_arr: bool = false
+        let f_has_obj: bool = false
+        let file_ok: bool = true
+
+        let it: std.json.Cursor = root
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                it.next_field()?
+            } catch {
+                std.json.Bad { .. } => {
+                    file_ok = false
+                    .None
+                },
+            }
+            if !file_ok {
+                break
+            }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    let k: str = try {
+                        f.key_str()?
+                    } catch {
+                        std.json.Bad { .. } => {
+                            file_ok = false
+                            ""
+                        },
+                    }
+                    if !file_ok {
+                        break
+                    }
+                    if std.bytes.eq(k, "replace") {
+                        let rb_ok: bool = try {
+                            let rk: std.json.Kind = f.value.kind()?
+                            if rk is .Bool {
+                                file_replace = f.value.as_bool()?
+                            }
+                            true
+                        } catch {
+                            std.json.Bad { .. } => false,
+                        }
+                        if !rb_ok {
+                            file_ok = false
+                            break
+                        }
+                    } else if std.bytes.eq(k, "values") {
+                        let vk_opt: Option<std.json.Kind> = try {
+                            .Some(f.value.kind()?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match vk_opt {
+                            .None => {
+                                file_ok = false
+                                break
+                            },
+                            .Some(vk) => {
+                                if vk is .Array {
+                                    if !collect_array_canon(f.value, 1u64, mut f_arr_items, mut f_arr_hashes) {
+                                        file_ok = false
+                                        break
+                                    }
+                                    f_has_arr = true
+                                } else if vk is .Object {
+                                    let vit: std.json.Cursor = f.value
+                                    loop {
+                                        let vf_opt: Option<std.json.Field> = try {
+                                            vit.next_field()?
+                                        } catch {
+                                            std.json.Bad { .. } => {
+                                                file_ok = false
+                                                .None
+                                            },
+                                        }
+                                        if !file_ok {
+                                            break
+                                        }
+                                        match vf_opt {
+                                            .None => break,
+                                            .Some(vf) => {
+                                                let ek: str = try {
+                                                    vf.key_str()?
+                                                } catch {
+                                                    std.json.Bad { .. } => {
+                                                        file_ok = false
+                                                        ""
+                                                    },
+                                                }
+                                                if !file_ok {
+                                                    break
+                                                }
+                                                let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                                if !canonicalize_json(vf.value, 2u64, mut vb) {
+                                                    file_ok = false
+                                                    break
+                                                }
+                                                let vs_tmp: str = bytes_to_str_lossy(vb)
+                                                kv_set(mut f_obj_keys, mut f_obj_hashes, mut f_obj_vals, move ek, move vs_tmp)
+                                            },
+                                        }
+                                    }
+                                    if !file_ok {
+                                        break
+                                    }
+                                    f_has_obj = true
+                                } else {
+                                    file_ok = false
+                                    break
+                                }
+                            },
+                        }
+                    } else {
+                        let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if !canonicalize_json(f.value, 1u64, mut eb) {
+                            file_ok = false
+                            break
+                        }
+                        let es_tmp: str = bytes_to_str_lossy(eb)
+                        kv_set(mut f_extra_keys, mut f_extra_hashes, mut f_extra_vals, move k, move es_tmp)
+                    }
+                },
+            }
+        }
+
+        if !file_ok {
+            warnings.push(concat_two("skipped malformed duplicate JSON: ", paths[fi]))
+            fi += 1u64
+            continue
+        }
+
+        parsed_any = true
+        if file_replace {
+            arr_items.clear()
+            arr_hashes.clear()
+            obj_keys.clear()
+            obj_hashes.clear()
+            obj_vals.clear()
+            out_replace = true
+        }
+        if f_has_arr {
+            saw_arr = true
+            let ai: u64 = 0u64
+            while ai < f_arr_items.len() {
+                let a_tmp: str = f_arr_items[ai].clone()
+                push_unique_str(mut arr_items, mut arr_hashes, move a_tmp)
+                ai += 1u64
+            }
+        }
+        if f_has_obj {
+            saw_obj = true
+            let oi: u64 = 0u64
+            while oi < f_obj_keys.len() {
+                let ek: str = f_obj_keys[oi].clone()
+                let eh: u64 = f_obj_hashes[oi]
+                match kv_find(obj_keys.view_of(), obj_hashes.view_of(), ek, eh) {
+                    .Some(idx) => {
+                        if is_data_map {
+                            let merged_ov: str = merge_json_value_additive(obj_vals[idx], f_obj_vals[oi], 0u64)
+                            obj_vals[idx] = move merged_ov
+                        } else {
+                            obj_vals[idx] = f_obj_vals[oi].clone()
+                        }
+                    },
+                    .None => {
+                        obj_keys.push(move ek)
+                        obj_hashes.push(eh)
+                        obj_vals.push(f_obj_vals[oi].clone())
+                    },
+                }
+                oi += 1u64
+            }
+        }
+        let xi: u64 = 0u64
+        while xi < f_extra_keys.len() {
+            let xk: str = f_extra_keys[xi].clone()
+            let xh: u64 = f_extra_hashes[xi]
+            match kv_find(extra_keys.view_of(), extra_hashes.view_of(), xk, xh) {
+                .Some(idx) => {
+                    let merged_xv: str = merge_json_value_additive(extra_vals[idx], f_extra_vals[xi], 0u64)
+                    extra_vals[idx] = move merged_xv
+                },
+                .None => {
+                    extra_keys.push(move xk)
+                    extra_hashes.push(xh)
+                    extra_vals.push(f_extra_vals[xi].clone())
+                },
+            }
+            xi += 1u64
+        }
+        fi += 1u64
+    }
+
+    if !parsed_any && files.len() > 0u64 {
+        return clone_bytes_vec(files[files.len() - 1u64].view_of())
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let wrote_any: bool = false
+    if out_replace {
+        out.push_str("\"replace\":true")
+        wrote_any = true
+    }
+    if wrote_any {
+        out.push_byte(',')
+    }
+    out.push_str("\"values\":")
+    if saw_obj || (is_data_map && !saw_arr) {
+        emit_kv_object_json(obj_keys.view_of(), obj_vals.view_of(), mut out)
+    } else {
+        emit_str_array_json(arr_items.view_of(), mut out)
+    }
+    let xorder: Vec<u64> = sort_str_indices(extra_keys.view_of())
+    let xi: u64 = 0u64
+    while xi < xorder.len() {
+        let idx: u64 = xorder[xi]
+        out.push_byte(',')
+        push_json_escaped(mut out, extra_keys[idx])
+        out.push_byte(':')
+        out.push_str(extra_vals[idx])
+        xi += 1u64
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}

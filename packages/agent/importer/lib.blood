@@ -1,14 +1,17 @@
 namespace importer
 
 // Pure-Blood, zero-capability (`caps: []`) upstream mod asset importer,
-// license auditor, and `.clot` image compiler for Wave 5 mods
-// (Mekanism, Ender IO, Refined Storage, and JEI).
+// license auditor, and `.clot` image compiler for audited upstream mods
+// (Mekanism, Ender IO, Refined Storage, JEI, and LaserIO).
 
 /// Format and contract version for `marrow/importer`.
 pub const IMPORTER_VERSION: u32 = 1u32
 
-/// Texture name registered in `.clot` `SECT_TEX_ATLAS` for the packed RGBA8 sprite atlas.
+/// Logical texture name for a single-page packed sprite atlas (`atlas/0`, `atlas/1`, ... when multi-page).
 pub const ATLAS_TEX_NAME: str = "atlas/main"
+
+/// Asset path registered in `.clot` `SECT_ASSET_VFS` for the DEFLATE-compressed single-page atlas PNG.
+pub const ATLAS_PNG_PATH: str = "marrow/atlas_main.png"
 
 /// Asset path registered in `.clot` `SECT_ASSET_VFS` for the packed sprite manifest JSON.
 pub const ATLAS_MANIFEST_PATH: str = "marrow/atlas_manifest.json"
@@ -16,11 +19,40 @@ pub const ATLAS_MANIFEST_PATH: str = "marrow/atlas_manifest.json"
 /// Asset path registered in `.clot` `SECT_ASSET_VFS` for the generated attribution markdown.
 pub const LICENSE_ASSET_PATH: str = "THIRD_PARTY_LICENSES.md"
 
+/// Maximum sprite width or height (pixels) eligible for packing into the main sprite atlas.
+/// Larger textures (such as standalone GUI sheets) are kept out of the atlas and stored as PNGs in `SECT_ASSET_VFS`.
+pub const ATLAS_MAX_SPRITE_DIM: u32 = 256u32
+
 /// Default pixel padding between extruded sprites in the packed RGBA8 atlas.
 pub const ATLAS_PADDING: u32 = 1u32
 
 /// Default edge-texel extrusion radius (pixels) around each sprite in the packed atlas.
 pub const ATLAS_EXTRUDE: u32 = 1u32
+
+/// Returns the logical texture name for atlas page `page_idx` out of `page_count` pages.
+/// Single-page atlases use `ATLAS_TEX_NAME` (`"atlas/main"`); multi-page atlases use `"atlas/<idx>"`.
+pub fn atlas_page_name(page_idx: u32, page_count: u32) -> str {
+    if page_count <= 1u32 && page_idx == 0u32 {
+        return ATLAS_TEX_NAME
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    out.push_str("atlas/")
+    push_u64_dec(mut out, page_idx.to_u64())
+    bytes_to_str_lossy(out)
+}
+
+/// Returns the `SECT_ASSET_VFS` PNG asset path for atlas page `page_idx` out of `page_count` pages.
+/// Single-page atlases use `ATLAS_PNG_PATH` (`"marrow/atlas_main.png"`); multi-page atlases use `"marrow/atlas_<idx>.png"`.
+pub fn atlas_page_asset_path(page_idx: u32, page_count: u32) -> str {
+    if page_count <= 1u32 && page_idx == 0u32 {
+        return ATLAS_PNG_PATH
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("marrow/atlas_")
+    push_u64_dec(mut out, page_idx.to_u64())
+    out.push_str(".png")
+    bytes_to_str_lossy(out)
+}
 
 /// Maximum uncompressed size allowed for any single extracted ZIP entry (64 MiB).
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 67_108_864u64
@@ -253,4 +285,125 @@ priv fn base_name_slice(path: [u8]) -> [u8] from { path } {
         }
     }
     path[0u64..n]
+}
+
+priv fn find_subpath_ci(hay: [u8], needle: [u8]) -> Option<u64> {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return .Some(0u64)
+    }
+    if nn > hn {
+        return .None
+    }
+    let lim: u64 = hn - nn + 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        if (i == 0u64 || hay[i - 1u64] == '/') && bytes_eq_ascii_ci(hay[i..i + nn], needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_subpath_ci(hay: [u8], needle: [u8]) -> bool {
+    find_subpath_ci(hay, needle).is_some()
+}
+
+priv fn strip_utf8_bom(raw: [u8]) -> [u8] from { raw } {
+    if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        raw[3u64..raw.len()]
+    } else {
+        raw[0u64..raw.len()]
+    }
+}
+
+priv const WARN_PATH_MAX_BYTES: u64 = 512u64
+
+priv fn sanitize_path_for_warning(raw: [u8]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let n: u64 = raw.len()
+    let cap: u64 = if n > WARN_PATH_MAX_BYTES { WARN_PATH_MAX_BYTES + 16u64 } else { n + 16u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let limit: u64 = if n > WARN_PATH_MAX_BYTES { WARN_PATH_MAX_BYTES } else { n }
+    let i: u64 = 0u64
+    while i < limit {
+        let c: u8 = raw[i]
+        if c >= 0x20u8 && c <= 0x7Eu8 {
+            out.push_byte(c)
+        } else {
+            out.push_str("\\x")
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        }
+        i += 1u64
+    }
+    if n > WARN_PATH_MAX_BYTES {
+        out.push_str("...")
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn clone_bytes_vec(raw: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        b.push_bytes(raw)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sift_down_str_idx(items: [str], mut order: Vec<u64>, start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = root
+        if bytes_cmp(items[order[swap_idx]], items[order[left]]) < 0i32 {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && bytes_cmp(items[order[swap_idx]], items[order[right]]) < 0i32 {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_str_indices(items: [str]) -> Vec<u64> {
+    let n: u64 = items.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n < 2u64 {
+        return order
+    }
+    let start: u64 = n / 2u64
+    loop {
+        start -= 1u64
+        sift_down_str_idx(items, mut order, start, n)
+        if start == 0u64 {
+            break
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: u64 = order[end]
+        order[end] = order[0u64]
+        order[0u64] = tmp
+        sift_down_str_idx(items, mut order, 0u64, end)
+        end -= 1u64
+    }
+    order
 }

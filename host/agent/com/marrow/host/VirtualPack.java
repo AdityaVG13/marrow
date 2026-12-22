@@ -83,7 +83,7 @@ public final class VirtualPack {
             Object det = detectPackType(sources, ptCls), pt = det != null ? det : ptCls.getField(is121 ? "a" : "CLIENT_RESOURCES").get(null);
             Object proxy = Proxy.newProxyInstance(cl, new Class<?>[] { srcIf }, (p, m, a) -> {
                 if ("loadPacks".equals(m.getName()) && a != null && a.length == 1 && a[0] instanceof Consumer<?> c) {
-                    Object pk = buildPack(cl, is121, pt); if (pk != null) accept(c, pk); return null;
+                    index = null; Object pk = buildPack(cl, is121, pt); if (pk != null) accept(c, pk); return null;
                 }
                 return objMethod(p, m, a);
             });
@@ -139,13 +139,13 @@ public final class VirtualPack {
                 Class<?> mc = Class.forName("atf", true, cl);
                 if (sec != mc.getField("b").get(null)) return null;
                 Object v = Class.forName("ab", true, cl).getMethod("b").invoke(null);
-                int fmt = (int) v.getClass().getMethod("a", Class.forName("ass", true, cl)).invoke(v, pt);
+                int fmt = (int) Class.forName("ae", true, cl).getMethod("a", Class.forName("ass", true, cl)).invoke(v, pt);
                 return mc.getConstructor(Class.forName("wz", true, cl), int.class, Optional.class).newInstance(title, fmt, Optional.empty());
             }
             Class<?> mc = Class.forName("net.minecraft.server.packs.metadata.pack.PackMetadataSection", true, cl);
             if (sec != mc.getField("CLIENT_TYPE").get(null) && sec != mc.getField("SERVER_TYPE").get(null) && sec != mc.getField("FALLBACK_TYPE").get(null)) return null;
             Object wv = Class.forName("net.minecraft.SharedConstants", true, cl).getMethod("getCurrentVersion").invoke(null);
-            Object pf = wv.getClass().getMethod("packVersion", Class.forName("net.minecraft.server.packs.PackType", true, cl)).invoke(wv, pt);
+            Object pf = Class.forName("net.minecraft.WorldVersion", true, cl).getMethod("packVersion", Class.forName("net.minecraft.server.packs.PackType", true, cl)).invoke(wv, pt);
             Class<?> ir = Class.forName("net.minecraft.util.InclusiveRange", true, cl);
             return mc.getConstructor(Class.forName("net.minecraft.network.chat.Component", true, cl), ir).newInstance(title, ir.getConstructor(Comparable.class, Comparable.class).newInstance(pf, pf));
         } catch (Throwable ignored) { return null; }

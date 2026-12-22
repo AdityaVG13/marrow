@@ -87,21 +87,49 @@ float linearizeDepth(float d, float nearP, float farP) {
     return (2.0 * nearP * farP) / max(farP + nearP - ndcZ * (farP - nearP), 1e-4);
 }
 
-vec3 reconstructViewDir(vec2 uv, float aspect) {
-    float projLen = abs(gbufferProjectionInverse[0][0]) + abs(gbufferProjectionInverse[1][1]);
-    vec3 viewDir;
-    if (projLen > 1e-4) {
-        vec4 clip = vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+bool hasValidPerspective() {
+    float diag = abs(gbufferProjectionInverse[0][0]) + abs(gbufferProjectionInverse[1][1]);
+    if (diag <= 1e-4) {
+        return false;
+    }
+    // Reject identity and orthographic matrices (perspective sets P[2][3] != 0 and invP[3][2] != 0).
+    bool fwdPersp = abs(gbufferProjection[2][3]) > 1e-4;
+    bool invPersp = abs(gbufferProjectionInverse[3][2]) > 0.5
+        && abs(gbufferProjectionInverse[2][3]) > 1e-6;
+    return fwdPersp || invPersp;
+}
+
+bool hasValidInvView() {
+    float c0 = length(gbufferModelViewInverse[0].xyz);
+    float c1 = length(gbufferModelViewInverse[1].xyz);
+    float c2 = length(gbufferModelViewInverse[2].xyz);
+    return (c0 + c1 + c2) > 0.5;
+}
+
+vec3 reconstructViewDir(vec2 uv, float aspect, bool validPersp, bool validInvView) {
+    if (validPersp) {
+        vec4 clip = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
         vec4 view = gbufferProjectionInverse * clip;
-        viewDir = normalize(view.xyz / max(abs(view.w), 1e-4));
-        float mvLen = abs(gbufferModelViewInverse[0][0]) + abs(gbufferModelViewInverse[1][1]) + abs(gbufferModelViewInverse[2][2]);
-        if (mvLen > 1e-4) {
-            return normalize((gbufferModelViewInverse * vec4(viewDir, 0.0)).xyz);
+        float denom = abs(view.w) > 1e-5 ? view.w : 1.0;
+        vec3 viewDir = normalize(view.xyz / denom);
+        if (validInvView) {
+            vec3 worldDir = (gbufferModelViewInverse * vec4(viewDir, 0.0)).xyz;
+            float wl = length(worldDir);
+            if (wl > 1e-4) {
+                return worldDir / wl;
+            }
         }
         return viewDir;
     }
     vec2 ndc = uv * 2.0 - 1.0;
     return normalize(vec3(ndc.x * aspect * 0.75, ndc.y * 0.75, -1.0));
+}
+
+vec3 sunDirFromTime01(float time01) {
+    float d = fract(time01 - 0.25);
+    float e = 0.5 - cos(d * 3.14159265) * 0.5;
+    float angle = ((d * 2.0 + e) / 3.0) * 6.28318531;
+    return normalize(vec3(-sin(angle), cos(angle), 0.0));
 }
 
 float hash21(vec2 p) {
@@ -160,8 +188,8 @@ float computeContactAO(vec2 uv, float centerLin, float nearP, float farP, vec2 t
 
 void main() {
     vec2 uv = clamp(vUv, vec2(0.0), vec2(1.0));
-    vec3 raw = texture(uColor, uv).rgb;
-    float depth = texture(uDepth, uv).r;
+    vec3 raw = textureLod(uColor, uv, 0.0).rgb;
+    float depth = textureLod(uDepth, uv, 0.0).r;
 
     if (ctrl.w < 0.5) {
         fragColor = vec4(finiteHdr(raw, 1.0), depth);
@@ -177,13 +205,16 @@ void main() {
     float timeSec = cameraPos.w;
     float time01 = clamp(worldState.x, 0.0, 1.0);
     float rain = clamp(worldState.y, 0.0, 1.0);
+    bool isOverworld = abs(worldState.w) < 0.5;
     float eyeWater = playerState.x;
 
-    vec3 sunDir = length(sunDirWorld.xyz) > 0.01 ? normalize(sunDirWorld.xyz) : normalize(vec3(0.35, 0.88, 0.30));
-    float sunElev = sunDirWorld.w;
-    float dayFactor = smoothstep(-0.18, 0.25, sunElev);
-    float sunsetFactor = clamp(1.0 - abs(sunElev - 0.04) * 3.6, 0.0, 1.0);
-    float nightFactor = 1.0 - smoothstep(-0.28, 0.08, sunElev);
+    vec3 sunDir = length(sunDirWorld.xyz) > 0.01 ? normalize(sunDirWorld.xyz) : sunDirFromTime01(time01);
+    float sunElev = length(sunDirWorld.xyz) > 0.01 ? sunDirWorld.w : sunDir.y;
+
+    // Peaks richly across MC sunset (11500..13000) and sunrise (23000..1000).
+    float dayFactor = smoothstep(-0.14, 0.30, sunElev);
+    float sunsetWeight = smoothstep(-0.28, 0.04, sunElev) * (1.0 - smoothstep(0.24, 0.58, sunElev));
+    float nightFactor = 1.0 - smoothstep(-0.22, 0.08, sunElev);
 
     vec3 sunCol = srgbToLinear(frame[0].rgb);
     vec3 skyZen = srgbToLinear(frame[4].rgb);
@@ -195,42 +226,91 @@ void main() {
     float godrayStrength = frame[2].z;
     float cloudDensity = frame[2].w;
     float fogDensity = frame[6].w;
+    float warmth = clamp(frame[3].x, -0.8, 0.8);
 
-    vec3 sunsetTint = vec3(1.15, 0.38, 0.14);
-    vec3 nightSky = vec3(0.012, 0.025, 0.065);
-    vec3 rainSky = vec3(0.18, 0.21, 0.25) * mix(0.25, 1.0, dayFactor);
+    bool validPersp = hasValidPerspective();
+    bool validInvView = hasValidInvView();
+    bool hasValidCamera = validPersp && validInvView;
+    vec3 viewDir = reconstructViewDir(uv, aspect, validPersp, validInvView);
+    float cosSun = dot(viewDir, sunDir);
 
-    vec3 activeZen = mix(nightSky, skyZen, dayFactor);
-    activeZen = mix(activeZen, vec3(0.10, 0.12, 0.34), sunsetFactor * 0.55);
-    activeZen = mix(activeZen, rainSky * 0.72, rain * 0.72);
+    // Detect vanilla warm horizon glow so golden-hour warmth survives even without camera matrices.
+    float vanillaWarmth = clamp((raw.r - raw.b - 0.05) * 2.4, 0.0, 1.0);
+    float sunSide = hasValidCamera
+        ? max(smoothstep(-0.30, 0.85, cosSun), vanillaWarmth * 0.55)
+        : clamp(0.30 + vanillaWarmth * 0.70, 0.0, 1.0);
+    float effSunset = max(sunsetWeight, vanillaWarmth * 0.85 * (1.0 - nightFactor * 0.7));
+    float warmStyle = clamp(0.80 + warmth * 0.90, 0.30, 1.25);
+    float sunsetGlow = effSunset * warmStyle * (1.0 - rain * 0.82);
 
-    vec3 activeHor = mix(nightSky * 1.9, fogBase, dayFactor);
-    activeHor = mix(activeHor, sunsetTint * 0.78, sunsetFactor * 0.72);
-    activeHor = mix(activeHor, rainSky, rain * 0.80);
+    float duskDim = mix(0.24, 1.0, smoothstep(-0.18, 0.14, sunElev));
+    float horDusk = mix(0.42, 1.0, smoothstep(-0.18, 0.12, sunElev));
 
-    vec3 viewDir = reconstructViewDir(uv, aspect);
+    vec3 sunsetTint = vec3(1.38, 0.52, 0.09);
+    vec3 nightSky = vec3(0.005, 0.011, 0.032);
+    vec3 rainSky = vec3(0.16, 0.18, 0.22) * mix(0.25, 0.92, dayFactor);
+
+    vec3 activeZen = mix(nightSky, skyZen * vec3(0.74, 0.80, 0.92), dayFactor);
+    vec3 sunsetZen = mix(vec3(0.028, 0.054, 0.195), vec3(0.050, 0.082, 0.255), sunSide) * duskDim;
+    activeZen = mix(activeZen, sunsetZen, effSunset * 0.76);
+    activeZen = mix(activeZen, rainSky * 0.76, rain * 0.76);
+
+    vec3 activeHor = mix(nightSky * 1.9, fogBase * vec3(0.85, 0.92, 1.02), dayFactor);
+    vec3 sunsetHor = mix(vec3(0.26, 0.13, 0.20), vec3(1.18, 0.31, 0.035), sunSide) * horDusk;
+    activeHor = mix(activeHor, sunsetHor, clamp(sunsetGlow * 0.92, 0.0, 1.0));
+    activeHor = mix(activeHor, rainSky, rain * 0.82);
+
     vec3 lin = srgbToLinear(raw);
     vec3 outHdr;
 
     bool isSky = depth >= 0.9999;
-    if (isSky) {
+    if (isSky && isOverworld) {
         float h = clamp(viewDir.y, 0.0, 1.0);
-        float horCurve = pow(1.0 - h, 2.35);
+        float horCurve = pow(1.0 - h, 2.05);
         vec3 rayleigh = mix(activeZen, activeHor, horCurve);
+        vec3 sunsetMid = mix(vec3(0.18, 0.10, 0.19), vec3(0.72, 0.22, 0.065), sunSide) * horDusk;
+        float midBand = smoothstep(0.02, 0.22, h) * (1.0 - smoothstep(0.22, 0.62, h));
+        rayleigh = mix(rayleigh, sunsetMid, midBand * clamp(sunsetGlow * 0.64, 0.0, 1.0));
 
-        float cosSun = dot(viewDir, sunDir);
-        float mieWide = pow(max(cosSun, 0.0), 6.0) * 0.42;
-        float mieTight = pow(max(cosSun, 0.0), 64.0) * 1.65;
-        float sunDisc = smoothstep(0.9975, 0.9994, cosSun) * 9.5;
-        vec3 mieCol = mix(sunCol, sunsetTint * 1.35, sunsetFactor * 0.75);
-        float sunVis = smoothstep(-0.14, 0.08, sunElev) * (1.0 - rain * 0.85);
-        vec3 mie = mieCol * (mieWide + mieTight + sunDisc) * sunVis;
+        float sunVis = smoothstep(-0.14, 0.06, sunElev) * (1.0 - rain * 0.85);
+        vec3 mieCol = mix(sunCol, sunsetTint, clamp(effSunset * 0.86, 0.0, 1.0));
+        vec3 mie = vec3(0.0);
+        if (hasValidCamera) {
+            float cs = max(cosSun, 0.0);
+            float mieWide = pow(cs, 4.5) * (0.18 + effSunset * 0.38);
+            float mieMed = pow(cs, 24.0) * (0.54 + effSunset * 0.86);
+            float mieTight = pow(cs, 140.0) * (1.85 + effSunset * 1.45);
+            mie = mieCol * (mieWide + mieMed + mieTight) * sunVis;
+        } else {
+            float warmHalo = pow(vanillaWarmth, 1.7) * (0.20 + (1.0 - h) * 0.30);
+            mie = mieCol * warmHalo * effSunset * (1.0 - rain * 0.85);
+        }
 
-        float cosMoon = dot(viewDir, -sunDir);
-        float moonHalo = pow(max(cosMoon, 0.0), 18.0) * 0.18 + smoothstep(0.9985, 0.9996, cosMoon) * 1.4;
-        vec3 moonCol = vec3(0.45, 0.62, 1.0) * moonHalo * nightFactor * (1.0 - rain * 0.85);
+        // Preserve and lift the actual vanilla sun quad into HDR headroom for crisp halo and bloom.
+        float rawMinRG = min(raw.r, raw.g);
+        float rawMin = min(rawMinRG, raw.b);
+        float rawMax = max(raw.r, max(raw.g, raw.b));
+        float sunHemi = hasValidCamera ? smoothstep(-0.2, 0.3, cosSun) : 1.0;
+        float sunGate = smoothstep(-0.18, 0.02, sunElev) * (1.0 - rain * 0.85) * sunHemi;
+        float sunCore = smoothstep(0.93, 0.99, rawMin) * sunGate;
+        float sunRim = smoothstep(0.90, 0.98, rawMinRG) * smoothstep(0.55, 0.72, raw.b) * sunGate;
+        float sunOuter = smoothstep(0.84, 0.95, raw.r) * smoothstep(0.64, 0.76, raw.g)
+            * smoothstep(0.35, 0.50, raw.b) * effSunset * (1.0 - rain * 0.85);
 
-        vec3 skyCol = mix(lin * 0.35 + rayleigh * 0.85, rayleigh, 0.58) + mie + moonCol;
+        // Preserve vanilla directional sky warmth instead of flattening it into flat haze.
+        float keepVanilla = clamp(mix(0.22, 0.30, effSunset) * (hasValidCamera ? 1.0 : 1.40), 0.0, 0.55);
+        vec3 vanillaSky = lin * mix(1.0, 1.15, effSunset);
+        vec3 skyCol = mix(rayleigh, vanillaSky, keepVanilla) + mie * 0.65;
+
+        if (nightFactor > 0.05 && rain < 0.85) {
+            float vanillaMoon = smoothstep(0.52, 0.92, rawMax) * nightFactor * (1.0 - rain * 0.85);
+            skyCol += lin * vanillaMoon * 2.4;
+            if (hasValidCamera) {
+                float cosMoon = dot(viewDir, -sunDir);
+                float moonHalo = pow(max(cosMoon, 0.0), 18.0) * 0.16;
+                skyCol += vec3(0.45, 0.62, 1.0) * moonHalo * nightFactor * (1.0 - rain * 0.85);
+            }
+        }
 
         if (nightFactor > 0.05 && viewDir.y > 0.05 && rain < 0.7) {
             vec2 starUv = floor((viewDir.xz / max(viewDir.y, 0.08)) * 110.0);
@@ -239,62 +319,81 @@ void main() {
             skyCol += vec3(0.85, 0.90, 1.0) * star * twinkle * nightFactor * (1.0 - rain) * smoothstep(0.05, 0.35, viewDir.y) * 1.15;
         }
 
+        float cloudAlpha = 0.0;
         if (fx.y > 0.5 && cloudDensity > 0.01 && viewDir.y > 0.025) {
             vec2 wind = vec2(timeSec * 0.018, timeSec * 0.007);
-            vec2 cloudUv = (viewDir.xz / (viewDir.y + 0.14)) * 1.35 + wind + cameraPos.xz * 0.00045;
+            vec2 cloudUv = (viewDir.xz / (viewDir.y + 0.14)) * 1.45 + wind + cameraPos.xz * 0.00045;
             float n = fbmClouds(cloudUv);
-            float coverage = mix(0.54, 0.36, clamp(cloudDensity * 0.75 + rain * 0.35, 0.0, 1.0));
+            float coverage = mix(0.56, 0.39, clamp(cloudDensity * 0.70 + rain * 0.35, 0.0, 1.0));
             float shape = smoothstep(coverage, coverage + 0.24, n);
             float rimSample = fbmClouds(cloudUv + sunDir.xz * 0.06);
-            float silver = clamp((n - rimSample) * 2.8 + 0.5, 0.0, 1.0);
-            float forwardScatter = pow(max(cosSun, 0.0), 8.0) * 0.85 * sunVis;
+            float silver = clamp((n - rimSample) * 3.0 + 0.48, 0.0, 1.0);
+            float edgeRim = (1.0 - shape * 0.78) * (0.25 + silver * 0.75);
+            float forwardScatter = hasValidCamera
+                ? pow(max(cosSun, 0.0), 6.5) * 1.35 * sunVis * edgeRim
+                : vanillaWarmth * 0.55 * effSunset * (1.0 - rain * 0.85) * edgeRim;
 
-            vec3 cloudLit = mix(vec3(0.09, 0.13, 0.22), sunCol * 1.25 + vec3(0.18), dayFactor);
-            cloudLit = mix(cloudLit, sunsetTint * 1.25, sunsetFactor * 0.78);
+            vec3 cloudLit = mix(vec3(0.05, 0.08, 0.14), sunCol * 1.18 + vec3(0.14), dayFactor);
+            cloudLit = mix(cloudLit, vec3(1.48, 0.58, 0.12) * horDusk, clamp(sunsetGlow * 0.92, 0.0, 1.0));
             cloudLit = mix(cloudLit, rainSky * 0.85, rain * 0.75);
-            vec3 cloudDark = mix(vec3(0.025, 0.04, 0.09), activeZen * 0.72 + vec3(0.10), dayFactor);
+
+            vec3 cloudDark = mix(vec3(0.014, 0.022, 0.052), activeZen * 0.72 + vec3(0.10), dayFactor);
+            vec3 sunsetCloudDark = mix(vec3(0.095, 0.070, 0.135), vec3(0.17, 0.078, 0.098), sunSide) * horDusk;
+            cloudDark = mix(cloudDark, sunsetCloudDark, clamp(sunsetGlow * 0.86, 0.0, 1.0));
             cloudDark = mix(cloudDark, rainSky * 0.42, rain * 0.80);
 
-            vec3 cloudCol = mix(cloudDark, cloudLit, silver) + mieCol * forwardScatter * (1.0 - shape * 0.5);
-            float horizonFade = smoothstep(0.025, 0.24, viewDir.y);
-            float alpha = clamp(shape * clamp(cloudDensity, 0.0, 2.0) * horizonFade * 0.82, 0.0, 0.90);
-            skyCol = mix(skyCol, cloudCol, alpha);
+            vec3 cloudCol = mix(cloudDark, cloudLit, silver) + mieCol * forwardScatter;
+            float horizonFade = smoothstep(0.025, 0.28, viewDir.y);
+            cloudAlpha = clamp(shape * clamp(cloudDensity, 0.0, 2.0) * horizonFade * 0.74, 0.0, 0.84);
+            cloudAlpha *= clamp(1.0 - sunCore * 0.82 - sunRim * 0.48, 0.0, 1.0);
+            skyCol = mix(skyCol, cloudCol, cloudAlpha);
         }
 
-        // Subtle day-phase sheen using time01 so smooth dusk/dawn shifts stay responsive.
-        float dawnPulse = sin(time01 * 6.2831853) * 0.015;
-        outHdr = skyCol * (1.0 + dawnPulse);
+        // Forward-scattered glow and blazing vanilla sun disk transmitted softly through wispy clouds.
+        float sunTrans = 1.0 - cloudAlpha * 0.35;
+        vec3 rimCol = mix(vec3(2.2, 1.8, 0.9), vec3(2.9, 1.45, 0.26), effSunset);
+        vec3 coreCol = mix(vec3(6.5, 6.0, 5.0), vec3(11.0, 8.2, 4.2), effSunset);
+        skyCol += (mie * 0.35 + mieCol * 0.75 * sunOuter + rimCol * sunRim + coreCol * sunCore) * sunTrans;
+
+        outHdr = skyCol;
+    } else if (isSky) {
+        // Non-overworld dimensions (Nether, End): preserve vanilla sky with subtle HDR lift.
+        float emissive = smoothstep(0.76, 0.98, max(raw.r, max(raw.g, raw.b)));
+        outHdr = lin * (1.0 + emissive * 0.45);
     } else {
         float linDepth = linearizeDepth(depth, nearP, farP);
-        float ao = computeContactAO(uv, linDepth, nearP, farP, texel);
-        float aoFactor = 1.0 - ao * clamp(aoStrength, 0.0, 2.0) * 0.48;
+        float aoFade = 1.0 - smoothstep(64.0, 140.0, linDepth);
+        float ao = computeContactAO(uv, linDepth, nearP, farP, texel) * aoFade;
+        float aoFactor = 1.0 - ao * clamp(aoStrength, 0.0, 2.0) * 0.38;
 
         float lum = luma(lin);
         vec3 keyTint = mix(vec3(0.74, 0.82, 1.0), sunCol, dayFactor);
-        keyTint = mix(keyTint, vec3(1.12, 0.82, 0.62), sunsetFactor * 0.42);
-        vec3 coolShadow = mix(vec3(1.0), vec3(0.78, 0.86, 1.06), clamp(shadowBoost, 0.0, 1.2) * 0.28);
-        vec3 lit = lin * mix(coolShadow, keyTint, smoothstep(0.08, 0.65, lum)) * aoFactor;
+        keyTint = mix(keyTint, vec3(1.18, 0.88, 0.62), clamp(sunsetGlow * 0.48, 0.0, 1.0));
+        vec3 coolShadow = mix(vec3(1.0), vec3(0.84, 0.90, 1.08), clamp(shadowBoost, 0.0, 1.2) * 0.22);
+        vec3 lit = lin * mix(coolShadow, keyTint, smoothstep(0.06, 0.58, lum)) * aoFactor;
 
         // Preserve luminous emissives (torches, lanterns, lava) in HDR headroom for bloom.
-        float emissive = smoothstep(0.72, 0.98, max(raw.r, max(raw.g, raw.b)));
-        lit += lin * emissive * 0.55;
+        float emissive = smoothstep(0.76, 0.98, max(raw.r, max(raw.g, raw.b)));
+        lit += lin * emissive * 0.50;
 
         if (eyeWater > 0.5) {
             float wFog = 1.0 - exp(-linDepth * 0.085);
             lit = mix(lit * mix(vec3(1.0), waterTint * 1.15, 0.45), waterTint * mix(0.20, 0.55, dayFactor), clamp(wFog, 0.0, 0.88));
-        } else {
-            float distNorm = clamp((linDepth - 12.0) / max(farP * 0.85, 24.0), 0.0, 1.0);
+        } else if (isOverworld) {
+            float distNorm = clamp((linDepth - 16.0) / max(farP * 0.85, 24.0), 0.0, 1.0);
             float effFog = clamp(fogDensity * (1.0 + rain * 1.45), 0.0, 3.0);
-            float fogAmt = clamp(1.0 - exp(-distNorm * distNorm * effFog * 2.1), 0.0, 0.88);
-            float sunHaze = pow(max(dot(viewDir, sunDir), 0.0), 5.0) * 0.35 * smoothstep(-0.1, 0.15, sunElev) * (1.0 - rain);
-            vec3 aerial = activeHor + mix(sunCol, sunsetTint, sunsetFactor) * sunHaze;
+            float fogAmt = clamp(1.0 - exp(-distNorm * distNorm * effFog * 1.85), 0.0, 0.78);
+            float sunHaze = hasValidCamera
+                ? pow(max(cosSun, 0.0), 5.0) * 0.35 * smoothstep(-0.10, 0.15, sunElev) * (1.0 - rain)
+                : 0.0;
+            vec3 aerial = activeHor + mix(sunCol, sunsetTint, effSunset) * sunHaze;
             lit = mix(lit, aerial, fogAmt);
         }
 
         outHdr = lit;
     }
 
-    if (fx.z > 0.5 && godrayStrength > 0.01 && sunScreen.z > 0.01 && eyeWater < 0.5) {
+    if (fx.z > 0.5 && isOverworld && hasValidCamera && godrayStrength > 0.01 && sunScreen.z > 0.01 && eyeWater < 0.5) {
         vec2 delta = (uv - sunScreen.xy) / 12.0;
         vec2 sampleUv = uv;
         float illum = 0.0;
@@ -302,13 +401,13 @@ void main() {
         for (int i = 0; i < 12; i++) {
             sampleUv -= delta;
             float inBounds = step(0.0, sampleUv.x) * step(sampleUv.x, 1.0) * step(0.0, sampleUv.y) * step(sampleUv.y, 1.0);
-            float sd = texture(uDepth, clamp(sampleUv, vec2(0.0), vec2(1.0))).r;
+            float sd = textureLod(uDepth, clamp(sampleUv, vec2(0.0), vec2(1.0)), 0.0).r;
             illum += step(0.9999, sd) * decay * inBounds;
             decay *= 0.86;
         }
-        float sunAngleFade = pow(max(dot(viewDir, sunDir), 0.0), 3.5);
-        float shaft = (illum / 12.0) * sunScreen.z * sunAngleFade * godrayStrength * (1.0 - rain * 0.85) * 0.42;
-        vec3 shaftCol = mix(sunCol, sunsetTint * 1.25, sunsetFactor * 0.7);
+        float sunAngleFade = pow(max(cosSun, 0.0), 3.2);
+        float shaft = (illum / 12.0) * sunScreen.z * sunAngleFade * godrayStrength * (1.0 - rain * 0.85) * 0.36;
+        vec3 shaftCol = mix(sunCol, sunsetTint * 1.15, clamp(effSunset * 0.80, 0.0, 1.0));
         outHdr += shaftCol * shaft;
     }
 
@@ -545,18 +644,21 @@ vec3 finiteHdr(vec3 c) {
 }
 
 vec3 tonemapACES(vec3 x) {
+    // Narkowicz fitted ACES with 0.62 pre-exposure so 0.18 mid-grey stays near 0.18 without bleaching sunsets.
+    vec3 v = x * 0.62;
     const float a = 2.51;
     const float b = 0.03;
     const float c = 2.43;
     const float d = 0.59;
     const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));
+    return clamp((v * (a * v + b)) / (v * (c * v + d) + e), vec3(0.0), vec3(1.0));
 }
 
 vec3 tonemapReinhardJodie(vec3 v) {
-    float l = luma(v);
-    vec3 tv = v / (vec3(1.0) + v);
-    return clamp(mix(v / (1.0 + l), tv, tv), vec3(0.0), vec3(1.0));
+    vec3 s = v * 1.18;
+    float l = luma(s);
+    vec3 tv = s / (vec3(1.0) + s);
+    return clamp(mix(s / (1.0 + l), tv, tv), vec3(0.0), vec3(1.0));
 }
 
 vec3 uncharted2Partial(vec3 x) {
@@ -570,8 +672,8 @@ vec3 uncharted2Partial(vec3 x) {
 }
 
 vec3 tonemapUncharted2(vec3 x) {
-    vec3 curr = uncharted2Partial(x * 1.45);
-    vec3 whiteScale = vec3(1.0) / uncharted2Partial(vec3(11.2));
+    vec3 curr = uncharted2Partial(x * 2.05);
+    vec3 whiteScale = vec3(1.0) / uncharted2Partial(vec3(9.0));
     return clamp(curr * whiteScale, vec3(0.0), vec3(1.0));
 }
 
@@ -586,12 +688,17 @@ vec3 tonemapAgX(vec3 x) {
         -0.09802088,  1.15190313, -0.09804345,
         -0.09902974, -0.09896118,  1.15107367
     );
-    vec3 v = max(agxMat * x, vec3(1e-6));
+    vec3 v = max(agxMat * (x * 0.95), vec3(1e-6));
     v = clamp((log2(v) + 12.47393) / (4.026069 + 12.47393), vec3(0.0), vec3(1.0));
     vec3 v2 = v * v;
     vec3 v4 = v2 * v2;
     vec3 e = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
-    return clamp(agxInv * clamp(e, vec3(0.0), vec3(1.0)), vec3(0.0), vec3(1.0));
+    vec3 outSrgb = clamp(agxInv * clamp(e, vec3(0.0), vec3(1.0)), vec3(0.0), vec3(1.0));
+    // Crisp punchy AgX look in AgX display space, then decode back to linear so linearToSrgb runs once.
+    outSrgb = pow(outSrgb, vec3(1.18));
+    float sl = luma(outSrgb);
+    outSrgb = clamp(mix(vec3(sl), outSrgb, 1.22), vec3(0.0), vec3(1.0));
+    return pow(outSrgb, vec3(2.2));
 }
 
 vec3 linearToSrgb(vec3 c) {
@@ -610,7 +717,7 @@ void main() {
 
     if (fx.x > 0.5 && frame[14].z > 0.0001) {
         vec3 bloom = finiteHdr(textureLod(uBloom, uv, 0.0).rgb);
-        hdr += bloom * frame[14].z * 0.45;
+        hdr += bloom * frame[14].z * 0.55;
     }
 
     float exposure = max(frame[14].x, 0.05);
@@ -621,8 +728,8 @@ void main() {
     vec3 wb = vec3(1.0 + warmth * 0.22, 1.0 + warmth * 0.03, 1.0 - warmth * 0.22);
     col = max(col * wb, vec3(0.0));
 
-    // Lift / gamma / gain grading.
-    float lift = clamp(frame[3].y, -0.15, 0.15);
+    // Lift / gamma / gain grading (scale linear lift gently so deep night stays crisp).
+    float lift = clamp(frame[3].y, -0.15, 0.15) * 0.5;
     float gammaVal = clamp(frame[3].z, 0.5, 2.0);
     float gain = clamp(frame[3].w, 0.25, 2.5);
     col = max(col * gain + vec3(lift), vec3(0.0));

@@ -40,6 +40,7 @@ public final class HostSelfTest {
             testVirtualPack();
             testContentBridgeCommandsAndEvents(tmp);
             testStorageAndVirtualPackProxies(tmp);
+            testWave8HostVerbsAndVirtualInput(tmp);
             testFastGate();
             testBytecodeTransformsAndCache(tmp);
             testGeneratedProxiesAndNewHooks();
@@ -929,7 +930,10 @@ public final class HostSelfTest {
 
     private static void testGeneratedProxiesAndNewHooks() throws Exception {
         for (boolean is121 : new boolean[] { false, true }) {
-            check(verifyWithDummyHierarchy(ContentBridge.generateProxyBlock(is121)), "MarrowProxyBlock verified " + is121);
+            byte[] pb = ContentBridge.generateProxyBlock(is121);
+            check(verifyWithDummyHierarchy(pb), "MarrowProxyBlock verified " + is121);
+            String csdName = is121 ? "a" : "createBlockStateDefinition";
+            check(ClassFile.of().parse(pb).methods().stream().anyMatch(m -> m.methodName().stringValue().equals(csdName)), "MarrowProxyBlock has " + csdName);
             check(verifyWithDummyHierarchy(ContentBridge.generateProxyItem(is121)), "MarrowProxyItem verified " + is121);
             check(verifyWithDummyHierarchy(ContentBridge.generateProxyBlockItem(is121)), "MarrowProxyBlockItem verified " + is121);
             byte[] cs = AdapterRegistry.generateCursorScreen(is121);
@@ -1068,6 +1072,13 @@ public final class HostSelfTest {
                 var errs = verifier.verify(out);
                 check(errs.isEmpty(), jar.getFileName() + " verified " + t + (errs.isEmpty() ? "" : ": " + errs.get(0)));
             }
+            boolean is121 = jar.getFileName().toString().contains("1.21.1");
+            byte[][] gens = { ContentBridge.generateProxyBlock(is121), ContentBridge.generateProxyItem(is121), ContentBridge.generateProxyBlockItem(is121), AdapterRegistry.generateCursorScreen(is121) };
+            String[] gNames = { "MarrowProxyBlock", "MarrowProxyItem", "MarrowProxyBlockItem", "MarrowCursorScreen" };
+            for (int i = 0; i < gens.length; i++) {
+                var errs = verifier.verify(gens[i]);
+                check(errs.isEmpty(), jar.getFileName() + " verified generated " + gNames[i] + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+            }
         }
     }
     private static void testRealDllFfmCriticalFalse() throws Throwable {
@@ -1079,5 +1090,475 @@ public final class HostSelfTest {
             lookup.findOrThrow(sym), FunctionDescriptor.of(JAVA_INT), Linker.Option.critical(false));
         int pid = (int) fn.invokeExact();
         eq(pid, ProcessHandle.current().pid(), lib + "!" + sym + " via critical(false)");
+    }
+
+    private static void pushCmd(NativeRuntime rt, int op, int flags, byte[] p) {
+        long w = rt.cmdRing.get(LONG_LE, RING_WRITE_OFF);
+        int len = p != null ? p.length : 0, aligned = (len + 7) & ~7;
+        if (w + 8L + aligned > CMD_DATA_BYTES) {
+            rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + w, (short) CMD_WRAP);
+            rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + w + 2L, (short) 0);
+            rt.cmdRing.set(INT_LE, RING_DATA_OFF + w + 4L, 0);
+            w = 0L;
+        }
+        long off = RING_DATA_OFF + w;
+        rt.cmdRing.set(SHORT_LE, off, (short) op);
+        rt.cmdRing.set(SHORT_LE, off + 2L, (short) flags);
+        rt.cmdRing.set(INT_LE, off + 4L, len);
+        if (len > 0) MemorySegment.copy(p, 0, rt.cmdRing, JAVA_BYTE, off + 8L, len);
+        rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, w + 8L + aligned);
+    }
+
+    private static byte[] buildBlocksMcnt(String[] ids, int[] stateBits) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] sOff = new int[ids.length], sLen = new int[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            sOff[i] = pool.size();
+            byte[] b = ids[i].getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            pool.writeBytes(b); sLen[i] = b.length;
+        }
+        int blkOff = ClotContentReader.HEADER_AND_DIR_BYTES, poolOff = blkOff + ids.length * 48;
+        byte[] pb = pool.toByteArray();
+        int total = (poolOff + pb.length + 7) & ~7;
+        var bb = java.nio.ByteBuffer.allocate(total).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ClotContentReader.MAGIC).putInt(4, ClotContentReader.VERSION).putInt(12, ClotContentReader.TABLE_COUNT);
+        bb.putLong(16, total).putInt(24, poolOff).putInt(28, pb.length);
+        for (int t = 0; t < ClotContentReader.TABLE_COUNT; t++)
+            bb.putInt(64 + t * 16 + 8, ClotContentReader.EXPECTED_STRIDES[t]);
+        bb.putInt(64, blkOff).putInt(68, ids.length);
+        for (int i = 0; i < ids.length; i++) {
+            int a = blkOff + i * 48;
+            bb.putLong(a, xxh64(ids[i])).putInt(a + 8, sOff[i]).putInt(a + 12, sLen[i]);
+            bb.putFloat(a + 16, 2.0f).putFloat(a + 20, 6.0f).putShort(a + 30, (short) stateBits[i]);
+            bb.putInt(a + 32, ClotContentReader.BLK_OPAQUE);
+        }
+        bb.position(poolOff); bb.put(pb);
+        return bb.array();
+    }
+
+    private static NativeRuntime mockClotRuntime(Path tmp, byte[] mcnt) throws Throwable {
+        NativeRuntime rt = new NativeRuntime(tmp, tmp, null, null, false, true);
+        MethodHandle mh = java.lang.invoke.MethodHandles.lookup().findStatic(
+            HostSelfTest.class, "mockQuery",
+            java.lang.invoke.MethodType.methodType(long.class, byte[].class, long.class, long.class, MemorySegment.class, long.class)
+        ).bindTo(mcnt);
+        for (String fn : new String[] { "bound", "clotLoaded", "initialized" }) {
+            var f = NativeRuntime.class.getDeclaredField(fn); f.setAccessible(true); f.setBoolean(rt, true);
+        }
+        var fq = NativeRuntime.class.getDeclaredField("fnQuery"); fq.setAccessible(true); fq.set(rt, mh);
+        return rt;
+    }
+
+    private static long mockQuery(byte[] mcnt, long kind, long arg, MemorySegment out, long outLen) {
+        if (kind != QUERY_CLOT_SECTION || arg != SECT_CONTENT_DEFS || mcnt == null) return 0L;
+        if (outLen <= 0L) return mcnt.length;
+        int n = (int) Math.min(mcnt.length, outLen);
+        MemorySegment.copy(mcnt, 0, out, JAVA_BYTE, 0L, n);
+        return n;
+    }
+
+    private static void testWave8HostVerbsAndVirtualInput(Path tmp) throws Throwable {
+        MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+        try {
+            runWave8Suite26(tmp);
+            runWave8Suite121(tmp);
+        } finally {
+            MarrowBridge.dispatcher = prevDisp;
+        }
+    }
+
+    private static void runWave8Suite26(Path tmp) throws Throwable {
+        Map<String, String> s = new LinkedHashMap<>();
+        s.put("net/minecraft/core/BlockPos.java", "package net.minecraft.core; public record BlockPos(int x, int y, int z) {}");
+        s.put("net/minecraft/core/Direction.java", "package net.minecraft.core; public enum Direction { DOWN, UP, NORTH, SOUTH, WEST, EAST; }");
+        s.put("net/minecraft/resources/Identifier.java", "package net.minecraft.resources; public record Identifier(String ns, String path) { public static Identifier parse(String s) { return tryParse(s); } public static Identifier tryParse(String s) { int i = s.indexOf(':'); return i < 0 ? new Identifier(\"minecraft\", s) : new Identifier(s.substring(0,i), s.substring(i+1)); } public static Identifier fromNamespaceAndPath(String n, String p) { return new Identifier(n, p); } public String getNamespace() { return ns; } public String getPath() { return path; } @Override public String toString() { return ns + ':' + path; } }");
+        s.put("net/minecraft/resources/ResourceKey.java", "package net.minecraft.resources; public record ResourceKey<T>(Identifier id) { public static <T> ResourceKey<T> create(ResourceKey<?> r, Identifier i) { return new ResourceKey<>(i); } public Identifier identifier() { return id; } }");
+        s.put("net/minecraft/core/registries/Registries.java", "package net.minecraft.core.registries; import net.minecraft.resources.*; public class Registries { public static final ResourceKey<Object> BLOCK = new ResourceKey<>(Identifier.parse(\"minecraft:block\")); public static final ResourceKey<Object> ITEM = new ResourceKey<>(Identifier.parse(\"minecraft:item\")); }");
+        s.put("net/minecraft/core/IdMap.java", "package net.minecraft.core; public interface IdMap<T> extends Iterable<T> { int getId(T v); T byId(int id); }");
+        s.put("net/minecraft/core/IdMapper.java", "package net.minecraft.core; import java.util.*; public class IdMapper<T> { public final List<T> list = new ArrayList<>(); public int getId(T v) { return list.indexOf(v); } public void add(T v) { list.add(v); } }");
+        s.put("net/minecraft/core/Registry.java", "package net.minecraft.core; import net.minecraft.resources.*; public interface Registry<T> extends IdMap<T> { boolean containsKey(Identifier id); T getValue(Identifier id); Identifier getKey(T v); void put(Identifier id, T v); static <V, T extends V> T register(Registry<V> r, ResourceKey<V> k, T v) { r.put(k.identifier(), v); return v; } }");
+        s.put("net/minecraft/core/SimpleReg.java", "package net.minecraft.core; import java.util.*; import net.minecraft.resources.*; public class SimpleReg<T> implements Registry<T> { public final List<T> list = new ArrayList<>(); public final Map<String, T> map = new LinkedHashMap<>(); public final Map<T, Identifier> rev = new IdentityHashMap<>(); public void put(Identifier id, T v) { map.put(id.toString(), v); rev.put(v, id); if (!list.contains(v)) list.add(v); } public boolean containsKey(Identifier id) { return map.containsKey(id.toString()); } public T getValue(Identifier id) { return map.get(id.toString()); } public Identifier getKey(T v) { return rev.get(v); } public int getId(T v) { return list.indexOf(v); } public T byId(int i) { return (i >= 0 && i < list.size()) ? list.get(i) : null; } public Iterator<T> iterator() { return list.iterator(); } }");
+        s.put("net/minecraft/world/level/block/state/properties/Property.java", "package net.minecraft.world.level.block.state.properties; import java.util.*; public class Property<T extends Comparable<T>> { public final String name; public final List<T> vals; public Property(String n, List<T> v) { name = n; vals = v; } }");
+        s.put("net/minecraft/world/level/block/state/properties/BlockStateProperties.java", "package net.minecraft.world.level.block.state.properties; import java.util.*; import net.minecraft.core.Direction; public class BlockStateProperties { public static final Property<Direction> HORIZONTAL_FACING = new Property<>(\"facing\", List.of(Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST)); public static final Property<Boolean> LIT = new Property<>(\"lit\", List.of(Boolean.TRUE, Boolean.FALSE)); }");
+        s.put("net/minecraft/world/level/block/state/StateDefinition.java", "package net.minecraft.world.level.block.state; import java.util.*; import net.minecraft.world.level.block.state.properties.Property; public class StateDefinition<O, S> { public final List<Property<?>> props; public final List<BlockState> states = new ArrayList<>(); public StateDefinition(O owner, List<Property<?>> ps) { props = ps; List<Map<Property<?>, Comparable<?>>> acc = new ArrayList<>(); acc.add(new LinkedHashMap<>()); for (Property<?> p : ps) { List<Map<Property<?>, Comparable<?>>> next = new ArrayList<>(); for (var m : acc) for (var v : p.vals) { var nm = new LinkedHashMap<>(m); nm.put(p, (Comparable<?>) v); next.add(nm); } acc = next; } for (var m : acc) states.add(new BlockState(owner, m)); } public List<BlockState> getPossibleStates() { return states; } public BlockState any() { return states.get(0); } public static class Builder<O, S> { public final List<Property<?>> added = new ArrayList<>(); public Builder<O, S> add(Property<?>... ps) { Collections.addAll(added, ps); return this; } } }");
+        s.put("net/minecraft/world/level/block/state/BlockState.java", "package net.minecraft.world.level.block.state; import java.util.*; import net.minecraft.world.level.block.state.properties.Property; public class BlockState { public final Object block; public final Map<Property<?>, Comparable<?>> vals; public BlockState(Object b, Map<Property<?>, Comparable<?>> v) { block = b; vals = v; } public BlockState setValue(Property<?> p, Comparable<?> v) { var m = new LinkedHashMap<>(vals); m.put(p, v); return new BlockState(block, m); } }");
+        s.put("net/minecraft/world/level/block/state/BlockBehaviour.java", "package net.minecraft.world.level.block.state; import java.util.function.ToIntFunction; import net.minecraft.resources.ResourceKey; public class BlockBehaviour { public static class Properties { public static Properties of() { return new Properties(); } public Properties strength(float a, float b) { return this; } public Properties lightLevel(ToIntFunction<?> f) { return this; } public Properties noOcclusion() { return this; } public Properties requiresCorrectToolForDrops() { return this; } public Properties setId(ResourceKey<?> k) { return this; } } }");
+        s.put("net/minecraft/world/WorldlyContainer.java", "package net.minecraft.world; public interface WorldlyContainer {}");
+        s.put("net/minecraft/world/WorldlyContainerHolder.java", "package net.minecraft.world; import net.minecraft.core.BlockPos; import net.minecraft.world.level.LevelAccessor; import net.minecraft.world.level.block.state.BlockState; public interface WorldlyContainerHolder { WorldlyContainer getContainer(BlockState s, LevelAccessor l, BlockPos p); }");
+        s.put("net/minecraft/world/level/LevelAccessor.java", "package net.minecraft.world.level; public interface LevelAccessor {}");
+        s.put("net/minecraft/world/level/block/Block.java", "package net.minecraft.world.level.block; import java.util.*; import net.minecraft.core.IdMapper; import net.minecraft.world.level.block.state.*; public class Block { public static final IdMapper<BlockState> BLOCK_STATE_REGISTRY = new IdMapper<>(); public static final Map<Integer, BlockState> STATES_BY_ID = new HashMap<>(); protected final StateDefinition<Block, BlockState> stateDefinition; private BlockState defaultBlockState; public final String tag; public Block(BlockBehaviour.Properties p) { this(p, \"custom\"); } public Block(BlockBehaviour.Properties p, String t) { tag = t; var b = new StateDefinition.Builder<Block, BlockState>(); createBlockStateDefinition(b); stateDefinition = new StateDefinition<>(this, b.added); defaultBlockState = stateDefinition.any(); } protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> b) {} public StateDefinition<Block, BlockState> getStateDefinition() { return stateDefinition; } protected final void registerDefaultState(BlockState s) { defaultBlockState = s; } public final BlockState defaultBlockState() { return defaultBlockState; } public static BlockState stateById(int id) { return STATES_BY_ID.get(id); } }");
+        s.put("net/minecraft/world/item/Item.java", "package net.minecraft.world.item; import net.minecraft.resources.ResourceKey; public class Item { public Item(Properties p) {} public static class Properties { public Properties() {} public Properties stacksTo(int n) { return this; } public Properties durability(int d) { return this; } public Properties fireResistant() { return this; } public Properties setId(ResourceKey<?> k) { return this; } public Properties useBlockDescriptionPrefix() { return this; } } }");
+        s.put("net/minecraft/world/item/BlockItem.java", "package net.minecraft.world.item; import net.minecraft.world.level.block.Block; public class BlockItem extends Item { public BlockItem(Block b, Properties p) { super(p); } }");
+        s.put("net/minecraft/core/particles/ParticleOptions.java", "package net.minecraft.core.particles; public interface ParticleOptions { String id(); }");
+        s.put("net/minecraft/core/particles/SimpleParticleType.java", "package net.minecraft.core.particles; public record SimpleParticleType(String id) implements ParticleOptions {}");
+        s.put("net/minecraft/core/registries/BuiltInRegistries.java", "package net.minecraft.core.registries; import net.minecraft.core.*; import net.minecraft.core.particles.*; import net.minecraft.resources.Identifier; import net.minecraft.world.item.Item; import net.minecraft.world.level.block.Block; import net.minecraft.world.level.block.state.BlockBehaviour; public class BuiltInRegistries { public static final SimpleReg<Block> BLOCK = new SimpleReg<>(); public static final SimpleReg<Item> ITEM = new SimpleReg<>(); public static final SimpleReg<ParticleOptions> PARTICLE_TYPE = new SimpleReg<>(); static { var air = new Block(BlockBehaviour.Properties.of(), \"minecraft:air\"); var stone = new Block(BlockBehaviour.Properties.of(), \"minecraft:stone\"); var node = new Block(BlockBehaviour.Properties.of(), \"laserio:laser_node\"); BLOCK.put(Identifier.parse(\"minecraft:air\"), air); BLOCK.put(Identifier.parse(\"minecraft:stone\"), stone); BLOCK.put(Identifier.parse(\"laserio:laser_node\"), node); Block.STATES_BY_ID.put(42, stone.defaultBlockState()); PARTICLE_TYPE.put(Identifier.parse(\"minecraft:flame\"), new SimpleParticleType(\"flame\")); PARTICLE_TYPE.put(Identifier.parse(\"minecraft:smoke\"), new SimpleParticleType(\"smoke\")); } }");
+        s.put("net/minecraft/commands/CommandSourceStack.java", "package net.minecraft.commands; public class CommandSourceStack { public final boolean suppressed; public CommandSourceStack(boolean s) { suppressed = s; } public CommandSourceStack withSuppressedOutput() { return new CommandSourceStack(true); } }");
+        s.put("net/minecraft/commands/Commands.java", "package net.minecraft.commands; import java.util.*; public class Commands { public final List<String> cmds = new ArrayList<>(); public final List<Boolean> sup = new ArrayList<>(); public void performPrefixedCommand(CommandSourceStack s, String c) { cmds.add(c); sup.add(s.suppressed); } }");
+        s.put("net/minecraft/server/level/ServerLevel.java", "package net.minecraft.server.level; import java.util.*; import net.minecraft.core.BlockPos; import net.minecraft.core.particles.ParticleOptions; import net.minecraft.resources.*; import net.minecraft.world.level.block.state.BlockState; public class ServerLevel { public final String dim; public final Map<BlockPos, BlockState> blocks = new LinkedHashMap<>(); public final Map<BlockPos, Integer> flags = new LinkedHashMap<>(); public final List<BlockPos> removed = new ArrayList<>(); public final List<String> particles = new ArrayList<>(); public ServerLevel(String d) { dim = d; } public ResourceKey<ServerLevel> dimension() { return new ResourceKey<>(Identifier.parse(dim)); } public boolean setBlock(BlockPos p, BlockState s, int f) { blocks.put(p, s); flags.put(p, f); return true; } public boolean removeBlock(BlockPos p, boolean m) { blocks.remove(p); removed.add(p); return true; } public int sendParticles(ParticleOptions o, double x, double y, double z, int c, double dx, double dy, double dz, double spd) { particles.add(o.id() + \":\" + c + \"@\" + (int)x); return c; } }");
+        s.put("net/minecraft/server/level/ServerPlayer.java", "package net.minecraft.server.level; import java.util.Set; public class ServerPlayer { public final int id; public ServerLevel lvl; public double x, y, z; public float yaw = 12f, pitch = -5f; public boolean lastResetCam; public ServerPlayer(int id, ServerLevel l) { this.id = id; lvl = l; } public int getId() { return id; } public ServerLevel level() { return lvl; } public float getYRot() { return yaw; } public float getXRot() { return pitch; } public boolean teleportTo(ServerLevel l, double x, double y, double z, Set<?> rel, float yw, float pt, boolean rc) { lvl = l; this.x = x; this.y = y; this.z = z; yaw = yw; pitch = pt; lastResetCam = rc; return true; } }");
+        s.put("net/minecraft/server/players/PlayerList.java", "package net.minecraft.server.players; import java.util.*; import net.minecraft.server.level.ServerPlayer; public class PlayerList { public final List<ServerPlayer> list; public PlayerList(List<ServerPlayer> l) { list = l; } public List<ServerPlayer> getPlayers() { return list; } }");
+        s.put("net/minecraft/network/chat/Component.java", "package net.minecraft.network.chat; public record Component(String text) { public static Component empty() { return new Component(\"\"); } public static Component literal(String s) { return new Component(s); } }");
+        s.put("net/minecraft/client/gui/GuiGraphicsExtractor.java", "package net.minecraft.client.gui; public class GuiGraphicsExtractor {}");
+        s.put("net/minecraft/client/gui/screens/Screen.java", "package net.minecraft.client.gui.screens; import net.minecraft.client.gui.GuiGraphicsExtractor; import net.minecraft.network.chat.Component; public class Screen { public Screen(Component c) {} public boolean isPauseScreen() { return true; } public void extractBackground(GuiGraphicsExtractor g, int a, int b, float c) { throw new AssertionError(\"bg\"); } protected void extractBlurredBackground(GuiGraphicsExtractor g) { throw new AssertionError(\"blur\"); } }");
+        s.put("net/minecraft/client/KeyMapping.java", "package net.minecraft.client; public class KeyMapping { public boolean down; public void setDown(boolean d) { down = d; } }");
+        s.put("net/minecraft/client/Options.java", "package net.minecraft.client; public class Options { public boolean pauseOnLostFocus = true; public final KeyMapping keyUp = new KeyMapping(), keyDown = new KeyMapping(), keyLeft = new KeyMapping(), keyRight = new KeyMapping(), keyJump = new KeyMapping(), keyShift = new KeyMapping(), keySprint = new KeyMapping(), keyAttack = new KeyMapping(), keyUse = new KeyMapping(); }");
+        s.put("net/minecraft/world/entity/player/Inventory.java", "package net.minecraft.world.entity.player; public class Inventory { public int selected; public void setSelectedSlot(int s) { if (s < 0 || s >= 9) throw new IllegalArgumentException(); selected = s; } }");
+        s.put("net/minecraft/world/entity/player/Abilities.java", "package net.minecraft.world.entity.player; public class Abilities { public boolean mayfly, flying; public float flySpeed = 0.05f; public void setFlyingSpeed(float f) { flySpeed = f; } }");
+        s.put("net/minecraft/client/player/LocalPlayer.java", "package net.minecraft.client.player; import net.minecraft.world.entity.player.*; public class LocalPlayer { public final Inventory inv = new Inventory(); public final Abilities ab = new Abilities(); public float yaw, pitch, headYaw; public double vx, vy, vz; public Inventory getInventory() { return inv; } public Abilities getAbilities() { return ab; } public void setYRot(float y) { yaw = y; } public void setXRot(float x) { pitch = x; } public void setYHeadRot(float h) { headYaw = h; } public void setDeltaMovement(double x, double y, double z) { vx = x; vy = y; vz = z; } }");
+        s.put("net/minecraft/client/multiplayer/ClientLevel.java", "package net.minecraft.client.multiplayer; import java.util.*; import net.minecraft.core.particles.ParticleOptions; public class ClientLevel { public final List<String> particles = new ArrayList<>(); public void addParticle(ParticleOptions o, double x, double y, double z, double vx, double vy, double vz) { particles.add(o.id() + \"@\" + (int)x); } }");
+        s.put("net/minecraft/client/multiplayer/ClientPacketListener.java", "package net.minecraft.client.multiplayer; import java.util.*; public class ClientPacketListener { public final List<String> sent = new ArrayList<>(); public void sendCommand(String c) { sent.add(c); } }");
+        s.put("net/minecraft/server/packs/PackType.java", "package net.minecraft.server.packs; public enum PackType { CLIENT_RESOURCES(\"assets\"), SERVER_DATA(\"data\"); final String d; PackType(String d) { this.d = d; } public String getDirectory() { return d; } }");
+        s.put("net/minecraft/server/packs/resources/IoSupplier.java", "package net.minecraft.server.packs.resources; import java.io.IOException; public interface IoSupplier<T> { T get() throws IOException; }");
+        s.put("net/minecraft/server/packs/PackResources.java", "package net.minecraft.server.packs; import java.io.*; import java.util.*; import java.util.function.BiConsumer; import net.minecraft.resources.Identifier; import net.minecraft.server.packs.resources.IoSupplier; public interface PackResources extends AutoCloseable { interface ResourceOutput extends BiConsumer<Identifier, IoSupplier<InputStream>> {} IoSupplier<InputStream> getRootResource(String... n); IoSupplier<InputStream> getResource(PackType t, Identifier id); void listResources(PackType t, String ns, String pfx, ResourceOutput out); Set<String> getNamespaces(PackType t); <T> T getMetadataSection(Object m); Object location(); String packId(); Optional<?> knownPackInfo(); void close(); }");
+        s.put("net/minecraft/server/packs/repository/PackSource.java", "package net.minecraft.server.packs.repository; public enum PackSource { BUILT_IN }");
+        s.put("net/minecraft/server/packs/PackLocationInfo.java", "package net.minecraft.server.packs; import java.util.Optional; import net.minecraft.network.chat.Component; import net.minecraft.server.packs.repository.PackSource; public record PackLocationInfo(String id, Component title, PackSource src, Optional<?> known) {}");
+        s.put("net/minecraft/server/packs/PackSelectionConfig.java", "package net.minecraft.server.packs; import net.minecraft.server.packs.repository.Pack; public record PackSelectionConfig(boolean required, Pack.Position pos, boolean fixed) {}");
+        s.put("net/minecraft/util/InclusiveRange.java", "package net.minecraft.util; public record InclusiveRange<T extends Comparable<T>>(T min, T max) {}");
+        s.put("net/minecraft/server/packs/metadata/pack/PackMetadataSection.java", "package net.minecraft.server.packs.metadata.pack; import net.minecraft.network.chat.Component; import net.minecraft.util.InclusiveRange; public record PackMetadataSection(Component desc, InclusiveRange<Integer> fmt) { public static final Object CLIENT_TYPE = new Object(), SERVER_TYPE = new Object(), FALLBACK_TYPE = new Object(); }");
+        s.put("net/minecraft/WorldVersion.java", "package net.minecraft; import net.minecraft.server.packs.PackType; public interface WorldVersion { Integer packVersion(PackType t); }");
+        s.put("net/minecraft/SharedConstants.java", "package net.minecraft; import net.minecraft.server.packs.PackType; public class SharedConstants { public static WorldVersion getCurrentVersion() { return t -> t == PackType.SERVER_DATA ? 71 : 55; } }");
+        s.put("net/minecraft/server/packs/repository/Pack.java", "package net.minecraft.server.packs.repository; import net.minecraft.server.packs.*; import net.minecraft.server.packs.metadata.pack.PackMetadataSection; public record Pack(PackLocationInfo loc, ResourcesSupplier sup, PackType pt, PackSelectionConfig sel) { public enum Position { TOP, BOTTOM } public interface ResourcesSupplier { PackResources openPrimary(PackLocationInfo l); } public static Pack readMetaAndCreate(PackLocationInfo l, ResourcesSupplier s, PackType pt, PackSelectionConfig sel) { PackResources pr = s.openPrimary(l); Object m = pr.getMetadataSection(pt == PackType.SERVER_DATA ? PackMetadataSection.SERVER_TYPE : PackMetadataSection.CLIENT_TYPE); return m != null ? new Pack(l, s, pt, sel) : null; } }");
+        s.put("net/minecraft/server/packs/repository/RepositorySource.java", "package net.minecraft.server.packs.repository; import java.util.function.Consumer; public interface RepositorySource { void loadPacks(Consumer<Pack> out); }");
+        s.put("test/BaseSrc.java", "package test; import java.util.function.Consumer; import net.minecraft.server.packs.PackType; import net.minecraft.server.packs.repository.*; public class BaseSrc implements RepositorySource { private final PackType packType; public BaseSrc(PackType pt) { packType = pt; } public void loadPacks(Consumer<Pack> out) {} }");
+        s.put("test/SrvSrc.java", "package test; import net.minecraft.server.packs.PackType; public class SrvSrc extends BaseSrc { public SrvSrc() { super(PackType.SERVER_DATA); } }");
+        s.put("test/FakeSrv26.java", "package test; import java.util.*; import java.util.concurrent.Executor; import net.minecraft.commands.*; import net.minecraft.server.level.*; import net.minecraft.server.players.PlayerList; public class FakeSrv26 implements Executor { public final ServerLevel ow = new ServerLevel(\"minecraft:overworld\"), nether = new ServerLevel(\"minecraft:the_nether\"); public final Commands cmds = new Commands(); public final ServerPlayer p1 = new ServerPlayer(1, ow), p2 = new ServerPlayer(7, ow); public final PlayerList plist = new PlayerList(List.of(p1, p2)); public final List<Runnable> queue = new ArrayList<>(); public boolean sameThread; public boolean isSameThread() { return sameThread; } public void execute(Runnable r) { queue.add(r); } public void drain() { var copy = new ArrayList<>(queue); queue.clear(); copy.forEach(Runnable::run); } public ServerLevel overworld() { return ow; } public Iterable<ServerLevel> getAllLevels() { return List.of(ow, nether); } public Commands getCommands() { return cmds; } public CommandSourceStack createCommandSourceStack() { return new CommandSourceStack(false); } public PlayerList getPlayerList() { return plist; } }");
+        s.put("test/FakeMc26W8.java", "package test; import net.minecraft.client.Options; import net.minecraft.client.gui.screens.Screen; import net.minecraft.client.multiplayer.*; import net.minecraft.client.player.LocalPlayer; public class FakeMc26W8 { public final Options options = new Options(); public final LocalPlayer player = new LocalPlayer(); public final ClientLevel level = new ClientLevel(); public final ClientPacketListener conn = new ClientPacketListener(); public Screen screen; public FakeSrv26 spServer; public int attacks, uses; public FakeSrv26 getSingleplayerServer() { return spServer; } public ClientPacketListener getConnection() { return conn; } public void setScreen(Screen s) { screen = s; } private boolean startAttack() { attacks++; return true; } private void startUseItem() { uses++; } }");
+
+        try (var cl = compileStubs(tmp.resolve("w8-26"), s)) {
+            byte[] mcnt = buildBlocksMcnt(new String[] { "ember:pedestal", "ember:forge" }, new int[] { 0, ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT });
+            NativeRuntime rt = mockClotRuntime(tmp, mcnt);
+            AdapterRegistry ar = new AdapterRegistry(rt);
+            MarrowBridge.dispatcher = ar;
+            Object mc = cl.loadClass("test.FakeMc26W8").getConstructor().newInstance();
+            Object srv = cl.loadClass("test.FakeSrv26").getConstructor().newInstance();
+            ar.onInit(mc, MC_26_1_2);
+            // 1. registerContent + MarrowProxyBlock createBlockStateDefinition (STATE_FACING | STATE_LIT)
+            ar.onRegisterContent(MC_26_1_2);
+            Class<?> cBlk = cl.loadClass("net.minecraft.world.level.block.Block");
+            Class<?> cBir = cl.loadClass("net.minecraft.core.registries.BuiltInRegistries");
+            Class<?> cId = cl.loadClass("net.minecraft.resources.Identifier");
+            Object blkReg = cBir.getField("BLOCK").get(null);
+            Object forge = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:forge"));
+            Object pedestal = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:pedestal"));
+            check(forge != null && pedestal != null, "26 ember:forge & pedestal registered");
+            Object forgeSd = cBlk.getMethod("getStateDefinition").invoke(forge);
+            eq(((List<?>) forgeSd.getClass().getMethod("getPossibleStates").invoke(forgeSd)).size(), 8, "26 ember:forge has 8 states (facing x lit)");
+            Object pedSd = cBlk.getMethod("getStateDefinition").invoke(pedestal);
+            eq(((List<?>) pedSd.getClass().getMethod("getPossibleStates").invoke(pedSd)).size(), 1, "26 ember:pedestal has 1 state");
+            Object forgeDef = cBlk.getMethod("defaultBlockState").invoke(forge);
+            @SuppressWarnings("unchecked") Map<Object, Object> dvals = (Map<Object, Object>) forgeDef.getClass().getField("vals").get(forgeDef);
+            Class<?> cBsp = cl.loadClass("net.minecraft.world.level.block.state.properties.BlockStateProperties");
+            check("NORTH".equals(String.valueOf(dvals.get(cBsp.getField("HORIZONTAL_FACING").get(null)))), "26 forge default facing=NORTH");
+            check(Boolean.FALSE.equals(dvals.get(cBsp.getField("LIT").get(null))), "26 forge default lit=false");
+            Object stReg = cBlk.getField("BLOCK_STATE_REGISTRY").get(null);
+            eq(((List<?>) stReg.getClass().getField("list").get(stReg)).size(), 9, "26 all 9 blockstates added to BLOCK_STATE_REGISTRY");
+
+            // 2. CMD_EXEC server-thread routing + withSuppressedOutput + remote fallback
+            ContentBridge cb = ar.content;
+            cb.handleCommand(CMD_EXEC, 0, "/summon minecraft:zombie 0 64 3".getBytes(), mc, null, false, 0L);
+            Object conn = mc.getClass().getField("conn").get(mc);
+            check(List.of("summon minecraft:zombie 0 64 3").equals(conn.getClass().getField("sent").get(conn)), "26 CMD_EXEC MP fallback");
+            mc.getClass().getField("spServer").set(mc, srv);
+            cb.handleCommand(CMD_EXEC, 0, "/give @p minecraft:diamond 4\0".getBytes(), mc, null, false, 0L);
+            eq(cb.serverQueuedCount, 1, "26 CMD_EXEC off-thread queued");
+            eq(cb.serverExecCount, 0, "26 CMD_EXEC not executed off-thread");
+            srv.getClass().getMethod("drain").invoke(srv);
+            eq(cb.serverExecCount, 1, "26 CMD_EXEC ran on server drain");
+            Object cmds = srv.getClass().getField("cmds").get(srv);
+            check(List.of("give @p minecraft:diamond 4").equals(cmds.getClass().getField("cmds").get(cmds)), "26 CMD_EXEC command text");
+            check(List.of(Boolean.TRUE).equals(cmds.getClass().getField("sup").get(cmds)), "26 CMD_EXEC withSuppressedOutput");
+            srv.getClass().getField("sameThread").setBoolean(srv, true);
+            cb.handleCommand(CMD_EXEC, 0, "time set 6000".getBytes(), mc, null, false, 0L);
+            eq(cb.serverQueuedCount, 1, "26 CMD_EXEC same-thread no queue");
+            eq(cb.serverExecCount, 2, "26 CMD_EXEC same-thread ran inline");
+
+            // 3. CMD_SET_BLOCK & CMD_BLOCK_BATCH (numeric, string ID, air, unknown, cross-dim, queued batch)
+            byte[] sbNum = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(1).putInt(64).putInt(-2).putInt(42).array();
+            cb.handleCommand(CMD_SET_BLOCK, 0, sbNum, mc, null, false, 0L);
+            byte[] sbStr = java.nio.ByteBuffer.allocate(16 + "ember:pedestal".length()).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(2).putInt(65).putInt(3).putInt(0).put("ember:pedestal".getBytes()).array();
+            cb.handleCommand(CMD_SET_BLOCK, 0, sbStr, mc, null, false, 0L);
+            byte[] sbNode = java.nio.ByteBuffer.allocate(16 + "laserio:laser_node".length()).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0).putInt(70).putInt(0).putInt(0).put("laserio:laser_node".getBytes()).array();
+            cb.handleCommand(CMD_SET_BLOCK, -1 & 0xFFFF, sbNode, mc, null, false, 0L);
+            byte[] sbUnk = java.nio.ByteBuffer.allocate(16 + "ember:nope".length()).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(1).putInt(64).putInt(-2).putInt(0).put("ember:nope".getBytes()).array();
+            cb.handleCommand(CMD_SET_BLOCK, 0, sbUnk, mc, null, false, 0L);
+            Object ow = srv.getClass().getField("ow").get(srv), nether = srv.getClass().getField("nether").get(srv);
+            @SuppressWarnings("unchecked") Map<Object, Object> owB = (Map<Object, Object>) ow.getClass().getField("blocks").get(ow);
+            @SuppressWarnings("unchecked") Map<Object, Object> nB = (Map<Object, Object>) nether.getClass().getField("blocks").get(nether);
+            eq(owB.size(), 2, "26 ow has 2 blocks (unknown did not remove)");
+            eq(nB.size(), 1, "26 nether has laserio:laser_node");
+            byte[] sbAir = java.nio.ByteBuffer.allocate(16 + 13).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(1).putInt(64).putInt(-2).putInt(99).put("minecraft:air".getBytes()).array();
+            cb.handleCommand(CMD_SET_BLOCK, 0, sbAir, mc, null, false, 0L);
+            eq(((List<?>) ow.getClass().getField("removed").get(ow)).size(), 1, "26 minecraft:air removed block");
+
+            srv.getClass().getField("sameThread").setBoolean(srv, false);
+            var batch = java.nio.ByteBuffer.allocate(8 + 3 * 16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            batch.putInt(3).putInt(1); // vis=1 -> flag 2
+            batch.putLong(packBlockPos(-12, -64, 340)).putInt(42).putShort((short) 0).putShort((short) 0);
+            batch.putLong(packBlockPos(2, 65, 3)).putInt(0).putShort((short) 0).putShort((short) 0); // remove pedestal
+            batch.putLong(packBlockPos(5, 80, -7)).putInt(1).putShort((short) 0).putShort((short) 0); // defId 1 = ember:forge
+            cb.handleCommand(CMD_BLOCK_BATCH, 0, batch.array(), mc, null, false, 0L);
+            eq(cb.serverQueuedCount, 2, "26 CMD_BLOCK_BATCH single queued task");
+            srv.getClass().getMethod("drain").invoke(srv);
+            eq(cb.lastBlockX, 5, "26 batch lastBlockX"); eq(cb.lastBlockY, 80, "26 batch lastBlockY"); eq(cb.lastBlockZ, -7, "26 batch lastBlockZ");
+            eq(owB.size(), 2, "26 batch applied 2 sets + 1 remove");
+            @SuppressWarnings("unchecked") Map<Object, Integer> owF = (Map<Object, Integer>) ow.getClass().getField("flags").get(ow);
+            check(owF.values().contains(2), "26 batch vis flag == 2");
+            // Negative batch count ignored safely
+            cb.handleCommand(CMD_BLOCK_BATCH, 0, java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(-5).putInt(0).array(), mc, null, false, 0L);
+            eq(cb.serverQueuedCount, 2, "26 negative batch count ignored");
+
+            // 4. CMD_TELEPORT 40-byte cross-dim + 24-byte legacy
+            srv.getClass().getField("sameThread").setBoolean(srv, true);
+            var tp40 = java.nio.ByteBuffer.allocate(40).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putDouble(10.5).putDouble(64.0).putDouble(-20.25).putInt(-1).putFloat(135.5f).putFloat(-120f).putInt(7);
+            cb.handleCommand(CMD_TELEPORT, 0, tp40.array(), mc, null, false, 0L);
+            Object p2 = srv.getClass().getField("p2").get(srv);
+            check(p2.getClass().getField("lvl").get(p2) == nether, "26 CMD_TELEPORT cross-dim nether");
+            check(p2.getClass().getField("yaw").getFloat(p2) == 135.5f && p2.getClass().getField("pitch").getFloat(p2) == -90f, "26 CMD_TELEPORT yaw/clamped pitch");
+            var tp24 = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN).putDouble(1.0).putDouble(2.0).putDouble(3.0);
+            cb.handleCommand(CMD_TELEPORT, 0, tp24.array(), mc, null, false, 0L);
+            Object p1 = srv.getClass().getField("p1").get(srv);
+            check(p1.getClass().getField("lvl").get(p1) == ow && p1.getClass().getField("yaw").getFloat(p1) == 12f, "26 CMD_TELEPORT 24B preserves dim/rot");
+
+            // 5. CMD_PARTICLE_BATCH (hash burst + numeric multi + client-only)
+            var pt1 = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putInt((int) xxh64("minecraft:flame")).putInt(5).putFloat(3f).putFloat(4f).putFloat(5f).putInt(0);
+            cb.handleCommand(CMD_PARTICLE_BATCH, 0, pt1.array(), mc, null, false, 0L);
+            var pt2 = java.nio.ByteBuffer.allocate(8 + 32).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putInt(1).putInt(2).putFloat(7f).putFloat(0f).putFloat(0f).putInt(0).putFloat(9f).putFloat(0f).putFloat(0f).putInt(0);
+            cb.handleCommand(CMD_PARTICLE_BATCH, 0, pt2.array(), mc, null, false, 0L);
+            check(List.of("flame:5@3", "smoke:1@7", "smoke:1@9").equals(ow.getClass().getField("particles").get(ow)), "26 CMD_PARTICLE_BATCH server");
+
+            // 6. CMD_SELECT_HOTBAR
+            Object inv = mc.getClass().getField("player").get(mc);
+            inv = inv.getClass().getField("inv").get(inv);
+            cb.handleCommand(CMD_SELECT_HOTBAR, 0, java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(5).array(), mc, null, false, 0L);
+            eq(inv.getClass().getField("selected").getInt(inv), 5, "26 hotbar slot 5");
+            cb.handleCommand(CMD_SELECT_HOTBAR, 8, new byte[0], mc, null, false, 0L);
+            eq(inv.getClass().getField("selected").getInt(inv), 8, "26 hotbar slot 8 via flags");
+            cb.handleCommand(CMD_SELECT_HOTBAR, 0, new byte[] { 9 }, mc, null, false, 0L);
+            eq(inv.getClass().getField("selected").getInt(inv), 8, "26 hotbar invalid slot 9 ignored");
+
+            // 7. CMD_OPEN_SCREEN open & close via AdapterRegistry.onTick
+            var scrOpen = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort((short) 1).putShort((short) 12).array();
+            pushCmd(rt, CMD_OPEN_SCREEN, 1, scrOpen);
+            ar.onTick(mc, MC_26_1_2);
+            Object curScr = mc.getClass().getField("screen").get(mc);
+            check(curScr != null && curScr.getClass().getName().equals("com.marrow.host.MarrowCursorScreen"), "26 CMD_OPEN_SCREEN opened MarrowCursorScreen");
+            check(Boolean.FALSE.equals(curScr.getClass().getMethod("isPauseScreen").invoke(curScr)), "26 MarrowCursorScreen non-pausing");
+            pushCmd(rt, CMD_OPEN_SCREEN, 0, java.nio.ByteBuffer.allocate(16).array());
+            ar.onTick(mc, MC_26_1_2);
+            check(mc.getClass().getField("screen").get(mc) == null, "26 CMD_OPEN_SCREEN closed MarrowCursorScreen");
+
+            // 8. OUT_SET_ANGLES & OUT_MOVEMENT_OVERRIDE (flags + key-bitmap + hotbar + attack/use edge + release)
+            Object pl = mc.getClass().getField("player").get(mc);
+            Object ab = pl.getClass().getField("ab").get(pl);
+            Object opt = mc.getClass().getField("options").get(mc);
+            rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH, 180.25f);
+            rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH + 4L, 120f);
+            rt.frame.set(INT_LE, OFF_OUT_FLAGS, OUT_SET_ANGLES);
+            ar.onTick(mc, MC_26_1_2);
+            check(pl.getClass().getField("yaw").getFloat(pl) == 180.25f && pl.getClass().getField("pitch").getFloat(pl) == 90f && pl.getClass().getField("headYaw").getFloat(pl) == 180.25f, "26 OUT_SET_ANGLES clamped");
+            rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH, Float.NaN);
+            ar.applyOut(OUT_SET_ANGLES);
+            check(pl.getClass().getField("yaw").getFloat(pl) == 180.25f, "26 OUT_SET_ANGLES ignores NaN");
+
+            rt.frame.set(INT_LE, HF_OUT_MOVE_FLAGS, MOVE_ALLOW_FLIGHT | MOVE_FLYING | MOVE_SET_THRUST | MOVE_FORWARD | MOVE_SPRINT | MOVE_ATTACK | MOVE_USE);
+            rt.frame.set(FLOAT_LE, HF_OUT_MOVE_FLY_SPEED, 0.25f);
+            rt.frame.set(FLOAT_LE, HF_OUT_MOVE_THRUST, 1.5f); rt.frame.set(FLOAT_LE, HF_OUT_MOVE_THRUST + 4L, 0.5f); rt.frame.set(FLOAT_LE, HF_OUT_MOVE_THRUST + 8L, -0.5f);
+            rt.frame.set(INT_LE, OFF_OUT_FLAGS, OUT_MOVEMENT_OVERRIDE);
+            ar.onTick(mc, MC_26_1_2);
+            check(ab.getClass().getField("mayfly").getBoolean(ab) && ab.getClass().getField("flying").getBoolean(ab) && ab.getClass().getField("flySpeed").getFloat(ab) == 0.25f, "26 abilities override");
+            check(pl.getClass().getField("vx").getDouble(pl) == 1.5 && pl.getClass().getField("vy").getDouble(pl) == 0.5 && pl.getClass().getField("vz").getDouble(pl) == -0.5, "26 thrust override");
+            check(keyDown(opt, "keyUp") && keyDown(opt, "keySprint") && keyDown(opt, "keyAttack") && keyDown(opt, "keyUse") && !keyDown(opt, "keyDown"), "26 MOVE_* keys down");
+            eq(mc.getClass().getField("attacks").getInt(mc), 1, "26 startAttack rising edge");
+            eq(mc.getClass().getField("uses").getInt(mc), 1, "26 startUseItem rising edge");
+            // Still held next tick -> no repeat startAttack/startUseItem
+            rt.frame.set(INT_LE, OFF_OUT_FLAGS, OUT_MOVEMENT_OVERRIDE);
+            ar.onTick(mc, MC_26_1_2);
+            eq(mc.getClass().getField("attacks").getInt(mc), 1, "26 startAttack no repeat while held");
+            // Key-bitmap + hotbar slot 2 (KEY_3=51) + mouse button 0
+            rt.frame.set(INT_LE, HF_OUT_MOVE_FLAGS, 0);
+            rt.frame.set(LONG_LE, OFF_KEY_BITMAP, (1L << 32) | (1L << 51));
+            rt.frame.set(LONG_LE, OFF_KEY_BITMAP + 8L, 1L << (65 - 64));
+            rt.frame.set(LONG_LE, OFF_KEY_BITMAP + (340 >>> 6) * 8L, 1L << (340 & 63));
+            rt.frame.set(INT_LE, OFF_MOUSE_BUTTONS, 0);
+            rt.frame.set(INT_LE, OFF_OUT_FLAGS, OUT_MOVEMENT_OVERRIDE);
+            ar.onTick(mc, MC_26_1_2);
+            check(!keyDown(opt, "keyUp") && keyDown(opt, "keyLeft") && keyDown(opt, "keyJump") && keyDown(opt, "keyShift") && !keyDown(opt, "keyAttack"), "26 key-bitmap applied");
+            eq(inv.getClass().getField("selected").getInt(inv), 2, "26 key-bitmap KEY_3 selects slot 2");
+            // Release on next tick without OUT_MOVEMENT_OVERRIDE
+            ar.onTick(mc, MC_26_1_2);
+            check(!ar.isVirtualInputActive() && !keyDown(opt, "keyLeft") && !keyDown(opt, "keyJump") && !keyDown(opt, "keyShift"), "26 virtual input released");
+
+            // 9. VirtualPack wrapSources for BOTH CLIENT_RESOURCES & SERVER_DATA + reload refresh
+            Set<String> dynNs = new LinkedHashSet<>(Set.of("ember"));
+            VirtualPack vp = new VirtualPack(h -> null, () -> "assets/ember/a.png\0data/ember/recipes/x.json".getBytes(), () -> dynNs);
+            Class<?> cSrc = cl.loadClass("net.minecraft.server.packs.repository.RepositorySource");
+            Object[] cliArr = (Object[]) java.lang.reflect.Array.newInstance(cSrc, 1);
+            cliArr[0] = cl.loadClass("test.BaseSrc").getConstructor(cl.loadClass("net.minecraft.server.packs.PackType"))
+                .newInstance(cl.loadClass("net.minecraft.server.packs.PackType").getField("CLIENT_RESOURCES").get(null));
+            Object[] srvArr = (Object[]) java.lang.reflect.Array.newInstance(cSrc, 1);
+            srvArr[0] = cl.loadClass("test.SrvSrc").getConstructor().newInstance();
+            Object[] wCli = vp.wrapSources(cliArr, false), wSrv = vp.wrapSources(srvArr, false);
+            List<Object> gotCli = new ArrayList<>(), gotSrv = new ArrayList<>();
+            cSrc.getMethod("loadPacks", java.util.function.Consumer.class).invoke(wCli[1], (java.util.function.Consumer<Object>) gotCli::add);
+            cSrc.getMethod("loadPacks", java.util.function.Consumer.class).invoke(wSrv[1], (java.util.function.Consumer<Object>) gotSrv::add);
+            eq(gotCli.size(), 1, "26 VirtualPack emits CLIENT_RESOURCES pack");
+            eq(gotSrv.size(), 1, "26 VirtualPack emits SERVER_DATA pack");
+            check("CLIENT_RESOURCES".equals(String.valueOf(gotCli.get(0).getClass().getMethod("pt").invoke(gotCli.get(0)))), "26 pack type CLIENT_RESOURCES");
+            check("SERVER_DATA".equals(String.valueOf(gotSrv.get(0).getClass().getMethod("pt").invoke(gotSrv.get(0)))), "26 pack type SERVER_DATA");
+            dynNs.add("laserio");
+            cSrc.getMethod("loadPacks", java.util.function.Consumer.class).invoke(wSrv[1], (java.util.function.Consumer<Object>) gotSrv::add);
+            check(vp.namespaces(true).contains("laserio") && vp.namespaces(false).contains("laserio"), "26 VirtualPack reload refreshes namespaces");
+        }
+    }
+
+    private static void runWave8Suite121(Path tmp) throws Throwable {
+        Map<String, String> s = new LinkedHashMap<>();
+        s.put("jd.java", "public record jd(int x, int y, int z) {}");
+        s.put("ji.java", "public enum ji { a, b, c, d, e, f; }");
+        s.put("akr.java", "public record akr(String ns, String path) { public static akr a(String s) { return c(s); } public static akr c(String s) { int i = s.indexOf(':'); return i < 0 ? new akr(\"minecraft\", s) : new akr(s.substring(0,i), s.substring(i+1)); } public static akr a(String n, String p) { return new akr(n, p); } public String b() { return ns; } public String a() { return path; } @Override public String toString() { return ns + ':' + path; } }");
+        s.put("akq.java", "public record akq(akr id) { public akr a() { return id; } }");
+        s.put("jr.java", "public interface jr<T> extends Iterable<T> { T a(int id); }");
+        s.put("js.java", "import java.util.*; public class js<T> { public final List<T> list = new ArrayList<>(); public int a(Object v) { return list.indexOf(v); } @SuppressWarnings(\"unchecked\") public void b(Object v) { list.add((T) v); } }");
+        s.put("jz.java", "public interface jz<T> extends jr<T> { boolean d(akr id); T a(akr id); akr b(Object v); void put(akr id, T v); static <V, T extends V> T a(jz<V> r, akr k, T v) { r.put(k, v); return v; } }");
+        s.put("SReg.java", "import java.util.*; public class SReg<T> implements jz<T> { public final List<T> list = new ArrayList<>(); public final Map<String, T> map = new LinkedHashMap<>(); public final Map<Object, akr> rev = new IdentityHashMap<>(); public void put(akr id, T v) { map.put(id.toString(), v); rev.put(v, id); if (!list.contains(v)) list.add(v); } public boolean d(akr id) { return map.containsKey(id.toString()); } public T a(akr id) { return map.get(id.toString()); } public akr b(Object v) { return rev.get(v); } public T a(int i) { return (i >= 0 && i < list.size()) ? list.get(i) : null; } public Iterator<T> iterator() { return list.iterator(); } }");
+        s.put("duf.java", "import java.util.*; public class duf<T extends Comparable<T>> { public final String name; public final List<T> vals; public duf(String n, List<T> v) { name = n; vals = v; } }");
+        s.put("dts.java", "import java.util.*; public class dts { public static final duf<ji> R = new duf<>(\"facing\", List.of(ji.c, ji.d, ji.e, ji.f)); public static final duf<Boolean> r = new duf<>(\"lit\", List.of(Boolean.TRUE, Boolean.FALSE)); }");
+        s.put("dtd.java", "import java.util.*; public class dtd<O, S> { public final List<dtc> states = new ArrayList<>(); public dtd(O o, List<duf<?>> ps) { List<Map<duf<?>, Comparable<?>>> acc = new ArrayList<>(); acc.add(new LinkedHashMap<>()); for (duf<?> p : ps) { List<Map<duf<?>, Comparable<?>>> nx = new ArrayList<>(); for (var m : acc) for (var v : p.vals) { var nm = new LinkedHashMap<>(m); nm.put(p, (Comparable<?>) v); nx.add(nm); } acc = nx; } for (var m : acc) states.add(new dtc(o, m)); } public List<dtc> a() { return states; } public static class a<O, S> { public final List<duf<?>> added = new ArrayList<>(); public a<O, S> a(duf<?>... ps) { Collections.addAll(added, ps); return this; } } }");
+        s.put("dtc.java", "import java.util.*; public class dtc { public final Object blk; public final Map<duf<?>, Comparable<?>> vals; public dtc(Object b, Map<duf<?>, Comparable<?>> v) { blk = b; vals = v; } public dtc a(duf<?> p, Comparable<?> v) { var m = new LinkedHashMap<>(vals); m.put(p, v); return new dtc(blk, m); } }");
+        s.put("dtb.java", "import java.util.function.ToIntFunction; public class dtb { public static class d { public static d a() { return new d(); } public d a(float a, float b) { return this; } public d a(ToIntFunction<?> f) { return this; } public d c() { return this; } public d m() { return this; } } }");
+        s.put("brd.java", "public interface brd {}");
+        s.put("dcx.java", "public interface dcx {}");
+        s.put("bre.java", "public interface bre { brd a(dtc s, dcx l, jd p); }");
+        s.put("dfy.java", "import java.util.*; public class dfy { public static final js<dtc> q = new js<>(); public static final Map<Integer, dtc> BY = new HashMap<>(); protected final dtd<dfy, dtc> E; private dtc d; public dfy(dtb.d p) { var b = new dtd.a<dfy, dtc>(); a(b); E = new dtd<>(this, b.added); d = E.a().get(0); } protected void a(dtd.a<dfy, dtc> b) {} public dtd<dfy, dtc> l() { return E; } protected final void k(dtc s) { d = s; } public final dtc o() { return d; } public static dtc a(int id) { return BY.get(id); } }");
+        s.put("cul.java", "public class cul { public cul(a p) {} public static class a { public a() {} public a a(int n) { return this; } public a b(int d) { return this; } public a a() { return this; } } }");
+        s.put("cso.java", "public class cso extends cul { public cso(dfy b, a p) { super(p); } }");
+        s.put("lk.java", "public interface lk { String id(); }");
+        s.put("lq.java", "public record lq(String id) implements lk {}");
+        s.put("lt.java", "public class lt { public static final SReg<dfy> e = new SReg<>(); public static final SReg<cul> g = new SReg<>(); public static final SReg<lk> i = new SReg<>(); static { var st = new dfy(dtb.d.a()); e.put(akr.c(\"minecraft:air\"), new dfy(dtb.d.a())); e.put(akr.c(\"minecraft:stone\"), st); dfy.BY.put(7, st.o()); i.put(akr.c(\"minecraft:flame\"), new lq(\"flame\")); } }");
+        s.put("et.java", "public class et { public final boolean sup; public et(boolean s) { sup = s; } public et a() { return new et(true); } }");
+        s.put("eu.java", "import java.util.*; public class eu { public final List<String> cmds = new ArrayList<>(); public final List<Boolean> sup = new ArrayList<>(); public void a(et s, String c) { cmds.add(c); sup.add(s.sup); } }");
+        s.put("aqu.java", "import java.util.*; public class aqu { public final String dim; public final Map<jd, dtc> blocks = new LinkedHashMap<>(); public final List<String> parts = new ArrayList<>(); public aqu(String d) { dim = d; } public akq af() { return new akq(akr.c(dim)); } public boolean a(jd p, dtc s, int f) { blocks.put(p, s); return true; } public boolean a(jd p, boolean m) { blocks.remove(p); return true; } public int a(lk o, double x, double y, double z, int c, double dx, double dy, double dz, double spd) { parts.add(o.id() + \":\" + c); return c; } }");
+        s.put("aqv.java", "public class aqv { public final int id; public aqu lvl; public double x, y, z; public float yaw, pitch; public aqv(int id, aqu l) { this.id = id; lvl = l; } public int an() { return id; } public aqu dO() { return lvl; } public float dE() { return yaw; } public float dG() { return pitch; } public void a(aqu l, double x, double y, double z, float yw, float pt) { lvl = l; this.x = x; this.y = y; this.z = z; yaw = yw; pitch = pt; } }");
+        s.put("aur.java", "import java.util.*; public class aur { public final List<aqv> ps; public aur(List<aqv> l) { ps = l; } public List<aqv> t() { return ps; } }");
+        s.put("wz.java", "public record wz(String s) { public static wz i() { return new wz(\"\"); } public static wz b(String s) { return new wz(s); } }");
+        s.put("fhz.java", "public class fhz {}");
+        s.put("fod.java", "public class fod { public fod(wz c) {} public boolean k() { return true; } public void b(fhz g, int a, int b, float c) {} protected void a(float f) {} }");
+        s.put("fgm.java", "public class fgm { public boolean down; public void a(boolean d) { down = d; } }");
+        s.put("fgs.java", "public class fgs { public boolean n = true; public final fgm w = new fgm(), x = new fgm(), y = new fgm(), z = new fgm(), A = new fgm(), B = new fgm(), C = new fgm(), G = new fgm(), H = new fgm(); }");
+        s.put("cmw.java", "public class cmw { public int k; }");
+        s.put("cmu.java", "public class cmu { public boolean b, c; public float f; public void a(float v) { f = v; } }");
+        s.put("geb.java", "public class geb { public final cmw inv = new cmw(); public final cmu ab = new cmu(); public float yaw, pitch, head; public double vx, vy, vz; public cmw fY() { return inv; } public cmu fZ() { return ab; } public void t(float v) { yaw = v; } public void u(float v) { pitch = v; } public void o(float v) { head = v; } public void n(double x, double y, double z) { vx = x; vy = y; vz = z; } }");
+        s.put("fzf.java", "import java.util.*; public class fzf { public final List<String> parts = new ArrayList<>(); public void a(lk o, double x, double y, double z, double vx, double vy, double vz) { parts.add(o.id()); } }");
+        s.put("fzw.java", "import java.util.*; public class fzw { public final List<String> sent = new ArrayList<>(); public void c(String s) { sent.add(s); } }");
+        s.put("ass.java", "public enum ass { a(\"assets\"), b(\"data\"); final String d; ass(String d) { this.d = d; } public String a() { return d; } }");
+        s.put("atw.java", "import java.io.IOException; public interface atw<T> { T get() throws IOException; }");
+        s.put("asq.java", "import java.io.*; import java.util.*; import java.util.function.BiConsumer; public interface asq extends AutoCloseable { interface a extends BiConsumer<akr, atw<InputStream>> {} atw<InputStream> a(String... n); atw<InputStream> a(ass t, akr id); void a(ass t, String ns, String pfx, asq.a out); Set<String> a(ass t); <T> T a(Object m); Object a(); String b(); Optional<?> c(); void close(); }");
+        s.put("atq.java", "public enum atq { b, c }");
+        s.put("asp.java", "import java.util.Optional; public record asp(String id, wz t, atq s, Optional<?> k) {}");
+        s.put("atm.java", "import java.util.*; public record atm(asp l, c s, ass pt, asr sel) { public enum b { a, b } public interface c { asq a(asp l); } public static atm a(asp l, c s, ass pt, asr sel) { return s.a(l).a(atf.b) != null ? new atm(l, s, pt, sel) : null; } }");
+        s.put("asr.java", "public record asr(boolean req, atm.b pos, boolean fix) {}");
+        s.put("atf.java", "import java.util.Optional; public record atf(wz d, int fmt, Optional<?> sup) { public static final Object b = new Object(); }");
+        s.put("ae.java", "public interface ae { int a(ass t); }");
+        s.put("ab.java", "public class ab { public static ae b() { return t -> t == ass.b ? 48 : 34; } }");
+        s.put("atr.java", "import java.util.function.Consumer; public interface atr { void loadPacks(Consumer<atm> out); }");
+        s.put("Base121.java", "import java.util.function.Consumer; public class Base121 implements atr { private final ass d; public Base121(ass t) { d = t; } public void loadPacks(Consumer<atm> o) {} }");
+        s.put("Srv121.java", "import java.util.*; import java.util.concurrent.Executor; public class Srv121 implements Executor { public final aqu ow = new aqu(\"minecraft:overworld\"), nether = new aqu(\"minecraft:the_nether\"); public final eu cmds = new eu(); public final aqv p1 = new aqv(1, ow), p2 = new aqv(9, ow); public final aur plist = new aur(List.of(p1, p2)); public final List<Runnable> q = new ArrayList<>(); public boolean same; public boolean bx() { return same; } public void execute(Runnable r) { q.add(r); } public void drain() { var c = new ArrayList<>(q); q.clear(); c.forEach(Runnable::run); } public aqu I() { return ow; } public Iterable<aqu> K() { return List.of(ow, nether); } public eu aH() { return cmds; } public et aI() { return new et(false); } public aur ah() { return plist; } }");
+        s.put("Mc121W8.java", "public class Mc121W8 { public final fgs m = new fgs(); public final geb s = new geb(); public final fzf r = new fzf(); public final fzw conn = new fzw(); public fod y; public Srv121 sp; public int atk, use; public Srv121 V() { return sp; } public fzw L() { return conn; } public void a(fod scr) { y = scr; } private boolean bl() { atk++; return true; } private void bm() { use++; } }");
+
+        try (var cl = compileStubs(tmp.resolve("w8-121"), s)) {
+            byte[] mcnt = buildBlocksMcnt(new String[] { "ember:forge" }, new int[] { ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT });
+            NativeRuntime rt = mockClotRuntime(tmp, mcnt);
+            AdapterRegistry ar = new AdapterRegistry(rt);
+            MarrowBridge.dispatcher = ar;
+            Object mc = cl.loadClass("Mc121W8").getConstructor().newInstance();
+            Object srv = cl.loadClass("Srv121").getConstructor().newInstance();
+            ar.onInit(mc, MC_1_21_1);
+            ar.onRegisterContent(MC_1_21_1);
+
+            Class<?> cBlk = cl.loadClass("dfy");
+            Object forge = cl.loadClass("lt").getField("e").get(null);
+            forge = forge.getClass().getMethod("a", cl.loadClass("akr")).invoke(forge, cl.loadClass("akr").getMethod("c", String.class).invoke(null, "ember:forge"));
+            Object sd = cBlk.getMethod("l").invoke(forge);
+            eq(((List<?>) sd.getClass().getMethod("a").invoke(sd)).size(), 8, "121 ember:forge has 8 states");
+            Object ds = cBlk.getMethod("o").invoke(forge);
+            @SuppressWarnings("unchecked") Map<Object, Object> vals = (Map<Object, Object>) ds.getClass().getField("vals").get(ds);
+            Class<?> cDts = cl.loadClass("dts");
+            check("c".equals(String.valueOf(vals.get(cDts.getField("R").get(null)))), "121 forge default facing=ji.c (NORTH)");
+            check(Boolean.FALSE.equals(vals.get(cDts.getField("r").get(null))), "121 forge default lit=false");
+            Object stReg = cBlk.getField("q").get(null);
+            eq(((List<?>) stReg.getClass().getField("list").get(stReg)).size(), 8, "121 all 8 states registered in dfy.q");
+
+            ContentBridge cb = ar.content;
+            // Client-only particle when no server
+            var pt = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putInt((int) xxh64("minecraft:flame")).putInt(3).putFloat(1f).putFloat(2f).putFloat(3f).putInt(0);
+            cb.handleCommand(CMD_PARTICLE_BATCH, 0, pt.array(), mc, null, true, 0L);
+            check(List.of("flame").equals(mc.getClass().getField("r").get(mc).getClass().getField("parts").get(mc.getClass().getField("r").get(mc))), "121 client addParticle");
+            // Remote MP CMD_EXEC
+            cb.handleCommand(CMD_EXEC, 0, "/weather clear".getBytes(), mc, null, true, 0L);
+            check(List.of("weather clear").equals(mc.getClass().getField("conn").get(mc).getClass().getField("sent").get(mc.getClass().getField("conn").get(mc))), "121 CMD_EXEC MP fallback");
+            // Integrated server CMD_EXEC queued off-thread + suppressed
+            mc.getClass().getField("sp").set(mc, srv);
+            cb.handleCommand(CMD_EXEC, 0, "/save-all flush".getBytes(), mc, null, true, 0L);
+            eq(cb.serverQueuedCount, 1, "121 CMD_EXEC queued off-thread");
+            srv.getClass().getMethod("drain").invoke(srv);
+            Object cmds = srv.getClass().getField("cmds").get(srv);
+            check(List.of("save-all flush").equals(cmds.getClass().getField("cmds").get(cmds)) && List.of(Boolean.TRUE).equals(cmds.getClass().getField("sup").get(cmds)), "121 CMD_EXEC suppressed on server");
+            srv.getClass().getField("same").setBoolean(srv, true);
+            // CMD_SET_BLOCK + CMD_TELEPORT cross-dim + CMD_SELECT_HOTBAR
+            byte[] sb = java.nio.ByteBuffer.allocate(16 + "ember:forge".length()).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(4).putInt(64).putInt(5).putInt(0).put("ember:forge".getBytes()).array();
+            cb.handleCommand(CMD_SET_BLOCK, 0, sb, mc, null, true, 0L);
+            eq(((Map<?, ?>) srv.getClass().getField("ow").get(srv).getClass().getField("blocks").get(srv.getClass().getField("ow").get(srv))).size(), 1, "121 CMD_SET_BLOCK ember:forge");
+            var tp40 = java.nio.ByteBuffer.allocate(40).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putDouble(8.0).putDouble(70.0).putDouble(-4.0).putInt(-1).putFloat(-45f).putFloat(15f).putInt(9);
+            cb.handleCommand(CMD_TELEPORT, 0, tp40.array(), mc, null, true, 0L);
+            Object p2 = srv.getClass().getField("p2").get(srv);
+            check(p2.getClass().getField("lvl").get(p2) == srv.getClass().getField("nether").get(srv) && p2.getClass().getField("yaw").getFloat(p2) == -45f, "121 CMD_TELEPORT cross-dim");
+            cb.handleCommand(CMD_SELECT_HOTBAR, 0, new byte[] { 3 }, mc, null, true, 0L);
+            Object pl = mc.getClass().getField("s").get(mc);
+            eq(pl.getClass().getField("inv").get(pl).getClass().getField("k").getInt(pl.getClass().getField("inv").get(pl)), 3, "121 hotbar slot 3 (cmw.k)");
+            // CMD_OPEN_SCREEN
+            pushCmd(rt, CMD_OPEN_SCREEN, 1, java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort((short) 0).putShort((short) 5).array());
+            ar.onTick(mc, MC_1_21_1);
+            check(mc.getClass().getField("y").get(mc) != null && Boolean.FALSE.equals(mc.getClass().getField("y").get(mc).getClass().getMethod("k").invoke(mc.getClass().getField("y").get(mc))), "121 MarrowCursorScreen opened");
+            pushCmd(rt, CMD_OPEN_SCREEN, 0, java.nio.ByteBuffer.allocate(16).array());
+            ar.onTick(mc, MC_1_21_1);
+            check(mc.getClass().getField("y").get(mc) == null, "121 MarrowCursorScreen closed");
+            // VirtualInput 1.21.1
+            rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH, 90f); rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH + 4L, -30f);
+            rt.frame.set(INT_LE, HF_OUT_MOVE_FLAGS, MOVE_ALLOW_FLIGHT | MOVE_SET_THRUST | MOVE_BACK | MOVE_RIGHT | MOVE_ATTACK | MOVE_USE | MOVE_SET_ANGLES);
+            rt.frame.set(FLOAT_LE, HF_OUT_MOVE_THRUST, 0.25f);
+            rt.frame.set(INT_LE, OFF_OUT_FLAGS, OUT_MOVEMENT_OVERRIDE);
+            ar.onTick(mc, MC_1_21_1);
+            Object opt = mc.getClass().getField("m").get(mc), ab = pl.getClass().getField("ab").get(pl);
+            check(pl.getClass().getField("yaw").getFloat(pl) == 90f && pl.getClass().getField("pitch").getFloat(pl) == -30f && pl.getClass().getField("head").getFloat(pl) == 90f, "121 angles applied");
+            check(ab.getClass().getField("c").getBoolean(ab) && pl.getClass().getField("vx").getDouble(pl) == 0.25, "121 abilities + thrust");
+            check(keyDown(opt, "y") && keyDown(opt, "z") && keyDown(opt, "H") && keyDown(opt, "G") && !keyDown(opt, "w"), "121 keys applied");
+            eq(mc.getClass().getField("atk").getInt(mc), 1, "121 fgo.bl() called");
+            eq(mc.getClass().getField("use").getInt(mc), 1, "121 fgo.bm() called");
+            ar.onTick(mc, MC_1_21_1);
+            check(!ar.isVirtualInputActive() && !keyDown(opt, "y"), "121 virtual input released");
+            // VirtualPack wrapSources CLIENT_RESOURCES (ass.a) & SERVER_DATA (ass.b)
+            VirtualPack vp = new VirtualPack(h -> null, () -> "data/ember/recipes/a.json".getBytes(), Set::of);
+            Class<?> cSrc = cl.loadClass("atr"), cAss = cl.loadClass("ass");
+            Object[] ca = (Object[]) java.lang.reflect.Array.newInstance(cSrc, 1), sa = (Object[]) java.lang.reflect.Array.newInstance(cSrc, 1);
+            ca[0] = cl.loadClass("Base121").getConstructor(cAss).newInstance(cAss.getField("a").get(null));
+            sa[0] = cl.loadClass("Base121").getConstructor(cAss).newInstance(cAss.getField("b").get(null));
+            List<Object> gc = new ArrayList<>(), gs = new ArrayList<>();
+            cSrc.getMethod("loadPacks", java.util.function.Consumer.class).invoke(vp.wrapSources(ca, true)[1], (java.util.function.Consumer<Object>) gc::add);
+            cSrc.getMethod("loadPacks", java.util.function.Consumer.class).invoke(vp.wrapSources(sa, true)[1], (java.util.function.Consumer<Object>) gs::add);
+            eq(gc.size(), 1, "121 VirtualPack CLIENT_RESOURCES");
+            eq(gs.size(), 1, "121 VirtualPack SERVER_DATA");
+            check("a".equals(String.valueOf(gc.get(0).getClass().getMethod("pt").invoke(gc.get(0)))), "121 pack type ass.a");
+            check("b".equals(String.valueOf(gs.get(0).getClass().getMethod("pt").invoke(gs.get(0)))), "121 pack type ass.b");
+        }
+    }
+
+    private static boolean keyDown(Object opt, String field) throws Throwable {
+        Object km = opt.getClass().getField(field).get(opt);
+        return km.getClass().getField("down").getBoolean(km);
     }
 }

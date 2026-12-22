@@ -41,13 +41,23 @@ pub struct ImportReport {
     pub included_recipes: u32,
     /// Number of included localization files.
     pub included_langs: u32,
+    /// Number of included tag definition assets under `data/<ns>/tags/`.
+    pub included_tags: u32,
+    /// Number of included sound assets under `assets/<ns>/sounds/` or `assets/<ns>/sounds.json`.
+    pub included_sounds: u32,
+    /// Number of included other runtime assets (such as texture metadata, loot tables, and data maps).
+    pub included_other: u32,
+    /// Total number of included unique runtime assets across all categories.
+    pub included_total: u32,
+    /// Number of PNG texture assets that failed decoding during compilation (`0` during inspection).
+    pub failed_pngs: u32,
     /// Number of entries explicitly rejected by security, deny-list, or license exclusion rules.
     pub excluded_count: u32,
     /// Number of non-asset or duplicate entries skipped (directories, docs outside policy, etc.).
     pub skipped_non_asset: u32,
-    /// Width in pixels of the compiled RGBA8 atlas (`0` during inspection or when empty).
+    /// Width in pixels of the primary compiled atlas page (`0` during inspection or when empty).
     pub atlas_w: u32,
-    /// Height in pixels of the compiled RGBA8 atlas (`0` during inspection or when empty).
+    /// Height in pixels of the primary compiled atlas page (`0` during inspection or when empty).
     pub atlas_h: u32,
     /// Total byte length of the compiled `.clot` image (`0` during inspection).
     pub clot_bytes: u64,
@@ -55,15 +65,32 @@ pub struct ImportReport {
     pub warnings: Vec<str>,
 }
 
-priv struct PlannedEntry {
+@derive(Copy, Eq)
+priv enum MergeMode {
+    Replace,
+    MergeLangJson,
+    MergeLang17,
+    MergeTagJson,
+    MergeDataMapJson,
+}
+
+priv struct RawPlanned {
     pub entry_idx: u64,
+    pub gen_rank: u8,
     pub canon: str,
     pub kind: AssetKind,
 }
 
+priv struct PlannedEntry {
+    pub entry_idx: u64,
+    pub extra_idxs: Vec<u64>,
+    pub canon: str,
+    pub kind: AssetKind,
+    pub merge_mode: MergeMode,
+}
+
 priv struct ImportPlan {
     pub entries: Vec<PlannedEntry>,
-    pub included_total: u32,
     pub report: ImportReport,
 }
 
@@ -195,16 +222,69 @@ priv fn classify_asset_kind(canon: [u8]) -> AssetKind {
     }
 }
 
+priv fn source_gen_rank(raw_name: [u8]) -> u8 {
+    match find_resource_root(raw_name) {
+        .None => 0u8,
+        .Some(info) => {
+            let prefix: [u8] = raw_name[0u64..info.0]
+            if has_segment_ci(prefix, "generated") || has_segment_ci(prefix, "generated_resources") {
+                1u8
+            } else {
+                0u8
+            }
+        },
+    }
+}
+
+priv fn merge_mode_for_canon(canon: [u8]) -> MergeMode {
+    let is_data: bool = starts_with_bytes(canon, "data/")
+    let ns_start: u64 = if is_data { 5u64 } else { 7u64 }
+    let n: u64 = canon.len()
+    let ns_end: u64 = ns_start
+    while ns_end < n && canon[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end + 1u64 >= n {
+        return .Replace
+    }
+    let rest: [u8] = canon[ns_end + 1u64..n]
+    if is_data {
+        if starts_with_bytes(rest, "tags/") && ends_with_ascii_ci(rest, ".json") {
+            .MergeTagJson
+        } else if starts_with_bytes(rest, "data_maps/") && ends_with_ascii_ci(rest, ".json") {
+            .MergeDataMapJson
+        } else {
+            .Replace
+        }
+    } else if starts_with_bytes(rest, "lang/") {
+        if ends_with_ascii_ci(rest, ".json") {
+            .MergeLangJson
+        } else if ends_with_ascii_ci(rest, ".lang") {
+            .MergeLang17
+        } else {
+            .Replace
+        }
+    } else {
+        .Replace
+    }
+}
+
 priv fn planned_cmp(
     zip_bytes: [u8],
     arch: zip.ZipArchive,
-    items: [PlannedEntry],
+    items: [RawPlanned],
     a: u64,
     b: u64,
 ) -> i32 {
     let c: i32 = bytes_cmp(items[a].canon, items[b].canon)
     if c != 0i32 {
         return c
+    }
+    if items[a].gen_rank < items[b].gen_rank {
+        return -1i32
+    }
+    if items[a].gen_rank > items[b].gen_rank {
+        return 1i32
     }
     let na: [u8] = zip.entry_name(zip_bytes, arch.entries[items[a].entry_idx])
     let nb: [u8] = zip.entry_name(zip_bytes, arch.entries[items[b].entry_idx])
@@ -224,7 +304,7 @@ priv fn planned_cmp(
 priv fn sift_down_planned(
     zip_bytes: [u8],
     arch: zip.ZipArchive,
-    items: [PlannedEntry],
+    items: [RawPlanned],
     mut order: Vec<u64>,
     start: u64,
     end: u64,
@@ -256,7 +336,7 @@ priv fn sift_down_planned(
 priv fn sort_planned_order(
     zip_bytes: [u8],
     arch: zip.ZipArchive,
-    items: [PlannedEntry],
+    items: [RawPlanned],
 ) -> Vec<u64> {
     let n: u64 = items.len()
     let order: Vec<u64> = Vec.with_capacity<u64>(n)
@@ -287,6 +367,44 @@ priv fn sort_planned_order(
     order
 }
 
+priv fn format_dup_skip_warning(canon: str, kept_raw: [u8], skipped_raw: [u8]) -> str {
+    let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(canon.len() + 96u64)
+    wb.push_str("skipped duplicate asset: ")
+    wb.push_str(canon)
+    wb.push_str(" (kept ")
+    wb.push_str(sanitize_path_for_warning(kept_raw))
+    wb.push_str(", skipped ")
+    wb.push_str(sanitize_path_for_warning(skipped_raw))
+    wb.push_byte(')')
+    bytes_to_str_lossy(wb)
+}
+
+priv fn format_dup_merge_warning(
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+    raw_planned: [RawPlanned],
+    order: [u64],
+    run_start: u64,
+    run_end: u64,
+    canon: str,
+) -> str {
+    let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(canon.len() + 96u64)
+    wb.push_str("merged duplicate asset: ")
+    wb.push_str(canon)
+    wb.push_str(" (")
+    let m: u64 = run_start
+    while m < run_end {
+        if m > run_start {
+            wb.push_str(", ")
+        }
+        let rname: [u8] = zip.entry_name(zip_bytes, arch.entries[raw_planned[order[m]].entry_idx])
+        wb.push_str(sanitize_path_for_warning(rname))
+        m += 1u64
+    }
+    wb.push_byte(')')
+    bytes_to_str_lossy(wb)
+}
+
 priv fn plan_open_archive(
     kind: UpstreamKind,
     zip_bytes: [u8],
@@ -294,7 +412,7 @@ priv fn plan_open_archive(
 ) -> ImportPlan {
     let n: u64 = arch.entries.len()
     let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
-    let raw_planned: Vec<PlannedEntry> = Vec.new<PlannedEntry>()
+    let raw_planned: Vec<RawPlanned> = Vec.new<RawPlanned>()
     let warnings: Vec<str> = Vec.new<str>()
     let excluded_count: u64 = 0u64
     let skipped_non_asset: u64 = 0u64
@@ -305,10 +423,10 @@ priv fn plan_open_archive(
         let raw_name: [u8] = zip.entry_name(zip_bytes, e)
         if e.is_symlink {
             excluded_count += 1u64
-            warnings.push("excluded symlink entry")
+            warnings.push(concat_two("excluded symlink entry: ", sanitize_path_for_warning(raw_name)))
         } else if !zip.is_safe_rel_path(raw_name) || contains_del_byte(raw_name) {
             excluded_count += 1u64
-            warnings.push("excluded unsafe path entry")
+            warnings.push(concat_two("excluded unsafe path entry: ", sanitize_path_for_warning(raw_name)))
         } else if e.is_dir {
             skipped_non_asset += 1u64
         } else if raw_name.len() <= prefix_len {
@@ -329,8 +447,10 @@ priv fn plan_open_archive(
                                 .None => skipped_non_asset += 1u64,
                                 .Some(canon) => {
                                     let ak: AssetKind = classify_asset_kind(canon)
-                                    raw_planned.push(PlannedEntry {
+                                    let gr: u8 = source_gen_rank(raw_name)
+                                    raw_planned.push(RawPlanned {
                                         entry_idx: i,
+                                        gen_rank: gr,
                                         canon: move canon,
                                         kind: ak,
                                     })
@@ -344,7 +464,7 @@ priv fn plan_open_archive(
         i += 1u64
     }
 
-    // Sort by canonical resource path (worst-case O(N log N), no hash map) and deduplicate.
+    // Sort by (canon, gen_rank, raw_name, entry_idx) in worst-case O(N log N) (no hash map).
     let order: Vec<u64> = sort_planned_order(zip_bytes, arch, raw_planned.view_of())
     let dedup: Vec<PlannedEntry> = Vec.with_capacity<PlannedEntry>(order.len())
     let included_textures: u64 = 0u64
@@ -352,44 +472,98 @@ priv fn plan_open_archive(
     let included_blockstates: u64 = 0u64
     let included_recipes: u64 = 0u64
     let included_langs: u64 = 0u64
+    let included_tags: u64 = 0u64
+    let included_sounds: u64 = 0u64
+    let included_other: u64 = 0u64
     let included_total: u64 = 0u64
 
     let k: u64 = 0u64
     while k < order.len() {
-        let cur_idx: u64 = order[k]
-        let is_dup: bool = false
-        if k > 0u64 {
-            let prev_idx: u64 = order[k - 1u64]
-            if std.bytes.eq(raw_planned[cur_idx].canon, raw_planned[prev_idx].canon) {
-                is_dup = true
+        let run_start: u64 = k
+        let first_idx: u64 = order[run_start]
+        let run_end: u64 = run_start + 1u64
+        while run_end < order.len()
+            && std.bytes.eq(raw_planned[order[run_end]].canon, raw_planned[first_idx].canon)
+        {
+            run_end += 1u64
+        }
+
+        let canon: str = raw_planned[first_idx].canon.clone()
+        let ak: AssetKind = raw_planned[first_idx].kind
+        let mode: MergeMode = merge_mode_for_canon(canon)
+        let extra_idxs: Vec<u64> = Vec.new<u64>()
+        let primary_entry_idx: u64 = raw_planned[first_idx].entry_idx
+
+        if run_end - run_start > 1u64 {
+            if mode != .Replace {
+                let m: u64 = run_start + 1u64
+                while m < run_end {
+                    extra_idxs.push(raw_planned[order[m]].entry_idx)
+                    m += 1u64
+                }
+                warnings.push(format_dup_merge_warning(
+                    zip_bytes,
+                    arch,
+                    raw_planned.view_of(),
+                    order.view_of(),
+                    run_start,
+                    run_end,
+                    canon,
+                ))
+            } else {
+                // Prefer the first entry with the highest `gen_rank` (`generated` / `generated_resources` over `main`).
+                let win_k: u64 = run_start
+                let win_rank: u8 = raw_planned[first_idx].gen_rank
+                let scan: u64 = run_start + 1u64
+                while scan < run_end {
+                    let r: u8 = raw_planned[order[scan]].gen_rank
+                    if r > win_rank {
+                        win_rank = r
+                        win_k = scan
+                    }
+                    scan += 1u64
+                }
+                primary_entry_idx = raw_planned[order[win_k]].entry_idx
+                let win_raw: [u8] = zip.entry_name(zip_bytes, arch.entries[primary_entry_idx])
+                let drop_k: u64 = run_start
+                while drop_k < run_end {
+                    if drop_k != win_k {
+                        skipped_non_asset += 1u64
+                        let lose_raw: [u8] = zip.entry_name(
+                            zip_bytes,
+                            arch.entries[raw_planned[order[drop_k]].entry_idx],
+                        )
+                        warnings.push(format_dup_skip_warning(canon, win_raw, lose_raw))
+                    }
+                    drop_k += 1u64
+                }
             }
         }
-        if is_dup {
-            skipped_non_asset += 1u64
-            warnings.push(concat_two("skipped duplicate asset: ", raw_planned[cur_idx].canon))
-        } else {
-            let ak: AssetKind = raw_planned[cur_idx].kind
-            match ak {
-                .TexturePng => included_textures += 1u64,
-                .Model => included_models += 1u64,
-                .Blockstate => included_blockstates += 1u64,
-                .Recipe => included_recipes += 1u64,
-                .Lang => included_langs += 1u64,
-                _ => (),
-            }
-            included_total += 1u64
-            dedup.push(PlannedEntry {
-                entry_idx: raw_planned[cur_idx].entry_idx,
-                canon: raw_planned[cur_idx].canon.clone(),
-                kind: ak,
-            })
+
+        match ak {
+            .TexturePng => included_textures += 1u64,
+            .Model => included_models += 1u64,
+            .Blockstate => included_blockstates += 1u64,
+            .Recipe => included_recipes += 1u64,
+            .Lang => included_langs += 1u64,
+            .Tag => included_tags += 1u64,
+            .Sound => included_sounds += 1u64,
+            .TextureMeta => included_other += 1u64,
+            .Other => included_other += 1u64,
         }
-        k += 1u64
+        included_total += 1u64
+        dedup.push(PlannedEntry {
+            entry_idx: primary_entry_idx,
+            extra_idxs: move extra_idxs,
+            canon: move canon,
+            kind: ak,
+            merge_mode: mode,
+        })
+        k = run_end
     }
 
     ImportPlan {
         entries: move dedup,
-        included_total: saturating_u32(included_total),
         report: ImportReport {
             total_entries: saturating_u32(n),
             included_textures: saturating_u32(included_textures),
@@ -397,6 +571,11 @@ priv fn plan_open_archive(
             included_blockstates: saturating_u32(included_blockstates),
             included_recipes: saturating_u32(included_recipes),
             included_langs: saturating_u32(included_langs),
+            included_tags: saturating_u32(included_tags),
+            included_sounds: saturating_u32(included_sounds),
+            included_other: saturating_u32(included_other),
+            included_total: saturating_u32(included_total),
+            failed_pngs: 0u32,
             excluded_count: saturating_u32(excluded_count),
             skipped_non_asset: saturating_u32(skipped_non_asset),
             atlas_w: 0u32,

@@ -328,7 +328,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "drive", text: "4. Verify headlessly with CLI or MCP" },
       {
         type: "p",
-        text: "Start standalone vanilla Minecraft with `--agent --headless --seed 42`. Equip both items, mine an obsidian block, spawn a zombie for one controlled hit, and save a frame.",
+        text: "Start standalone vanilla Minecraft with `--agent --headless --seed 0x6D6172726F77`. Equip both items, mine an obsidian block, spawn a zombie for one controlled hit, and save a frame.",
       },
       {
         type: "code",
@@ -361,7 +361,7 @@ marrow drive shot --stage final -o gear-shield-50.png`,
       { type: "h2", id: "tweak", text: "5. Tweak the shield ratio and compare" },
       {
         type: "p",
-        text: "Keep `marrow dev` watching your folder so edits reload in place without restarting Minecraft. Change `SHIELD_RATIO` from `0.5f32` to `0.75f32`, save, and replay the exact `--seed 42` test.",
+        text: "Keep `marrow dev` watching your folder so edits reload in place without restarting Minecraft. Change `SHIELD_RATIO` from `0.5f32` to `0.75f32`, save, and replay the exact `--seed 0x6D6172726F77` test.",
       },
       {
         type: "code",
@@ -377,7 +377,7 @@ pub const SHIELD_RATIO: f32 = 0.75f32`,
         lang: "shell",
         label: "Terminal",
         code: `marrow dev ember --game-dir ./run --slot 0
-# After saving gear.blood, re-run the same hit at --seed 42:
+# After saving gear.blood, re-run the same hit at --seed 0x6D6172726F77:
 marrow drive shot --stage final -o gear-shield-75.png
 marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-diff.png`,
       },
@@ -386,10 +386,10 @@ marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-dif
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Chestplate: 50% vs. 75% shield",
-          badge: "seed 42 · identical camera",
+          badge: "seed 0x6D6172726F77 · identical camera",
           command:
             "marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-diff.png",
           before: { label: "Before · 50% shield", note: "4.2 HP · 1,050 E used" },
@@ -638,7 +638,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "drive", text: "4. Fill, drain, and shoot headlessly" },
       {
         type: "p",
-        text: "Place a tank at `0,64,2` in a `--seed 42` world, fill it with Molten Ember, capture the screenshot, and inspect the live unit count before and after draining.",
+        text: "Place a tank at `0,64,2` in a `--seed 0x6D6172726F77` world, fill it with Molten Ember, capture the screenshot, and inspect the live unit count before and after draining.",
       },
       {
         type: "code",
@@ -671,10 +671,10 @@ marrow drive shot --stage final -o tank-orange.png`,
         demo: {
           mode: "single",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Molten Ember tank fill",
-          badge: "seed 42 · final stage",
+          badge: "seed 0x6D6172726F77 · final stage",
           command:
             "marrow drive place 0,64,2 --block ember:ember_tank && marrow drive shot --stage final -o tank-orange.png",
           caption: "Target path: site/public/media/docs/first-fluid-gas-fill.png.",
@@ -708,10 +708,10 @@ marrow diff-png tank-orange.png tank-cyan.png --out-diff tank-diff.png`,
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Molten Ember: orange vs. soul cyan",
-          badge: "seed 42 · identical camera",
+          badge: "seed 0x6D6172726F77 · identical camera",
           command:
             "marrow diff-png tank-orange.png tank-cyan.png --out-diff tank-diff.png",
           before: { label: "Before · Molten orange", note: "0xFF5A1FFF" },
@@ -733,12 +733,12 @@ marrow diff-png tank-orange.png tank-cyan.png --out-diff tank-diff.png`,
     short: "Enchants & effects",
     readTime: "6 min",
     summary:
-      "Add the Scorching enchantment and ticking Ashen Burn status effect with marrow/combat, attack a zombie at seed 42, record a fixed-step video, bump the amplifier on save, and compare side by side.",
+      "Add the Scorching enchantment and ticking Ashen Burn status effect with marrow/combat, attack a zombie at seed 0x6D6172726F77, record a fixed-step video, bump the amplifier on save, and compare side by side.",
     blocks: [
       HOST_BRIDGE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Add the **Scorching** enchantment (`ember:scorching`, levels I to III) and the ticking **Ashen Burn** status effect (`ember:ashen_burn`). Attack a zombie with an enchanted Ember Blade at `--seed 42`, record a fixed-step video, bump `BURN_AMPLIFIER` from `0` (level I) to `2` (level III) on save with `marrow dev`, and compare both clips side by side.",
+        text: "**Goal:** Add the **Scorching** enchantment (`ember:scorching`, levels I to III) and the ticking **Ashen Burn** status effect (`ember:ashen_burn`). Attack a zombie with an enchanted Ember Blade at `--seed 0x6D6172726F77`, record a fixed-step video, bump `BURN_AMPLIFIER` from `0` (level I) to `2` (level III) on save with `marrow dev`, and compare both clips side by side.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -936,7 +936,7 @@ marrow fuse ember -o pack.clot`,
       { type: "h2", id: "drive", text: "4. Attack a zombie and record headlessly" },
       {
         type: "p",
-        text: "Spawn a zombie three blocks ahead at `--seed 42`, lock the recorder with `--fixed-step --fps 60`, swing the enchanted blade, and wait 120 frames to capture the burn ticks.",
+        text: "Spawn a zombie three blocks ahead at `--seed 0x6D6172726F77`, lock the recorder with `--fixed-step --fps 60`, swing the enchanted blade, and wait 120 frames to capture the burn ticks.",
       },
       {
         type: "code",
@@ -971,7 +971,7 @@ marrow drive record stop`,
       { type: "h2", id: "tweak", text: "5. Bump the amplifier on save and compare" },
       {
         type: "p",
-        text: "With `marrow dev ember --game-dir ./run --slot 0` running, change `BURN_AMPLIFIER` from `0u8` (`1.5 HP` per pulse) to `2u8` (`4.5 HP` per pulse) and save. Replay the same `--seed 42` clip and diff the final frames.",
+        text: "With `marrow dev ember --game-dir ./run --slot 0` running, change `BURN_AMPLIFIER` from `0u8` (`1.5 HP` per pulse) to `2u8` (`4.5 HP` per pulse) and save. Replay the same `--seed 0x6D6172726F77` clip and diff the final frames.",
       },
       {
         type: "code",
@@ -999,10 +999,10 @@ marrow diff-png scorch-amp0.png scorch-amp2.png --out-diff scorch-diff.png`,
         demo: {
           mode: "compare",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ashen Burn: level I vs. level III",
-          badge: "seed 42 · fixed-step · 60 fps",
+          badge: "seed 0x6D6172726F77 · fixed-step · 60 fps",
           command:
             "marrow drive record start scorch-amp2.mp4 --fixed-step --fps 60 && marrow drive attack && marrow drive wait --frames 120 && marrow drive record stop",
           before: { label: "Before · Level I (amp 0)", note: "1.5 HP / 20 ticks" },
@@ -1355,7 +1355,7 @@ marrow drive shot --stage final -o loot-base.png`,
       { type: "h2", id: "tweak", text: "6. Add a bonus drop on save and compare" },
       {
         type: "p",
-        text: "With `marrow dev ember --game-dir ./run --slot 0` running, change `BONUS_CORE_CHANCE_BPS` from `0u16` to `2500u16` (25% chance) and save. Re-run `marrow test ember`, replay the `--seed 42` break, and diff both shots.",
+        text: "With `marrow dev ember --game-dir ./run --slot 0` running, change `BONUS_CORE_CHANCE_BPS` from `0u16` to `2500u16` (25% chance) and save. Re-run `marrow test ember`, replay the `--seed 0x6D6172726F77` break, and diff both shots.",
       },
       {
         type: "code",
@@ -1382,10 +1382,10 @@ marrow diff-png loot-base.png loot-bonus.png --out-diff loot-diff.png`,
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Emberite Ore: base vs. 25% bonus core",
-          badge: "seed 42 · identical camera",
+          badge: "seed 0x6D6172726F77 · identical camera",
           command:
             "marrow diff-png loot-base.png loot-bonus.png --out-diff loot-diff.png",
           before: { label: "Before · Base table", note: "BONUS_CORE_CHANCE_BPS = 0" },

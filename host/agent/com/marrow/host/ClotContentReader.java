@@ -10,7 +10,7 @@ public final class ClotContentReader {
     public static final int MAGIC = 0x4D434E54, VERSION = 1, TABLE_COUNT = 16, HEADER_BYTES = 64, DIR_ENTRY_BYTES = 16, HEADER_AND_DIR_BYTES = 320;
     public static final int TBL_BLOCK = 0, TBL_ITEM = 1, TBL_ENTITY = 4;
     public static final int[] EXPECTED_STRIDES = { 48, 88, 56, 48, 56, 40, 32, 32, 40, 40, 64, 48, 32, 32, 56, 32 };
-    public static final int BLK_REQUIRES_TOOL = 1, BLK_OPAQUE = 2, BLK_TICKLESS = 4, BLK_REPLACEABLE = 8, ITEM_FIREPROOF = 1, ITEM_GLINT = 2, ITEM_CAT_BLOCK = 10;
+    public static final int BLK_REQUIRES_TOOL = 1, BLK_OPAQUE = 2, BLK_TICKLESS = 4, BLK_REPLACEABLE = 8, ITEM_FIREPROOF = 1, ITEM_GLINT = 2, ITEM_CAT_BLOCK = 10, STATE_FACING = 1, STATE_LIT = 2;
 
     public record BlockEntry(int defId, long idHash, String id, float hardness, float blastRes, int lightLevel, int minToolTier, int renderLayer, int toolKindMask, int stateBits, int flags, int modelId, int lootTableId, int mapColor) {}
     public record ItemEntry(int defId, long idHash, String id, int maxStack, int durability, int rarity, int category, int flags, int blockId, int modelId, int tabId) {}

@@ -1,6 +1,6 @@
 namespace bloodstream
 
-// Bloodstream — Marrow's flagship Tier A universal shader engine mod (Minecraft
+// Bloodstream - Marrow's flagship Tier A universal shader engine mod (Minecraft
 // 1.7.10, 1.21.1, and 26.1.2) with standalone host hooks, 31
 // instant-swap built-in presets (zero shader recompilation, zero-alloc UBO
 // packing), hairline sweep transitions with 120 ms hover-dwell preview, and the
@@ -304,6 +304,44 @@ priv fn copy_mat4_if_nonzero(src: [u8], src_off: u64, mut dst: [u8], dst_off: u6
     }
 }
 
+priv fn mat3_energy(buf: [u8], off: u64) -> f32 {
+    let sum: f32 = 0.0f32
+    let col: u64 = 0u64
+    while col < 3u64 {
+        let row: u64 = 0u64
+        while row < 3u64 {
+            let v: f32 = wire.get_f32_le(buf, off + (col * 4u64 + row) * 4u64)
+            if std.f32.is_finite(v) {
+                sum += std.f32.abs(v)
+            }
+            row += 1u64
+        }
+        col += 1u64
+    }
+    sum
+}
+
+priv fn mat4_is_perspective(buf: [u8], off: u64) -> bool {
+    let p0: f32 = wire.get_f32_le(buf, off)
+    let p5: f32 = wire.get_f32_le(buf, off + 20u64)
+    let p11: f32 = wire.get_f32_le(buf, off + 44u64)
+    std.f32.is_finite(p0) && std.f32.is_finite(p5) && std.f32.is_finite(p11)
+        && std.f32.abs(p0) > 1.0e-4f32
+        && std.f32.abs(p5) > 1.0e-4f32
+        && std.f32.abs(p11) > 1.0e-4f32
+}
+
+// Matches Minecraft's DimensionType.timeOfDay celestial curve:
+// 0 ticks = sunrise (+12.4 deg East), 6000 = noon (0 rad, zenith),
+// 12000 = sunset (+12.4 deg West), 12250 = golden dusk (+8.5 deg West),
+// 12786 = horizon crossing, 18000 = midnight (pi rad, nadir).
+priv fn mc_sun_angle_rad(time01: f32) -> f32 {
+    let shifted: f32 = time01 - 0.25f32
+    let d: f32 = shifted - std.f32.floor(shifted)
+    let e: f32 = 0.5f32 - std.f32.cos(d * math.PI) * 0.5f32
+    ((d * 2.0f32 + e) / 3.0f32) * math.TAU
+}
+
 /// Populates `st.ubo_buf` (`1,792` bytes, `std140` `BloodUbo`) at exact `wire.UBO_*`
 /// offsets from `frame_bytes` (`HostFrame`) and the active `PackParams` multiplied by
 /// user knob overrides. Performs zero heap allocations.
@@ -329,11 +367,31 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     }
 
     // HostFrame orders matrices (MV, PROJ, MV_INV, PROJ_INV); BloodUbo orders (MV, MV_INV, PROJ, PROJ_INV).
+    let hf_mv_set: bool = false
+    let hf_mv_inv_set: bool = false
+    let hf_proj_set: bool = false
+    let hf_proj_inv_set: bool = false
     if flen >= wire.HF_GBUFFER_PROJ_INV + 64u64 {
+        hf_mv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV)
+        hf_mv_inv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV)
+        hf_proj_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ)
+        hf_proj_inv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV)
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV, mut st.ubo_buf, wire.UBO_GBUFFER_MV)
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV, mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ)
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+    }
+
+    // Compute inverse view and perspective matrices when the host supplied only forward matrices.
+    let has_mv: bool = mat3_energy(st.ubo_buf, wire.UBO_GBUFFER_MV) > 0.5f32
+    if has_mv && ((hf_mv_set && !hf_mv_inv_set) || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)) {
+        let mv_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
+        math.m4_write_le(math.m4_invert(mv_m), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
+    }
+    let has_proj: bool = mat4_is_perspective(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+    if has_proj && ((hf_proj_set && !hf_proj_inv_set) || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)) {
+        let proj_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        math.m4_write_le(math.m4_invert(proj_m), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
     }
 
     let fb_w: f32 = if flen >= wire.HF_FB_WIDTH + 4u64 {
@@ -390,28 +448,31 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     let night_vis: f32 = if flen >= wire.HF_NIGHT_VISION + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_NIGHT_VISION)) } else { 0.0f32 }
     let held_light: f32 = if flen >= wire.HF_HELD_LIGHT + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_HELD_LIGHT)) } else { 0.0f32 }
 
+    // Treat exact 0.0 as unset because the JVM host adapter leaves HF_SUN_ANGLE_RAD
+    // zeroed; at true noon (6000 ticks), mc_sun_angle_rad(0.25) also yields 0.0.
     let sun_angle: f32 = if flen >= wire.HF_SUN_ANGLE_RAD + 4u64 {
         let a: f32 = wire.get_f32_le(frame_bytes, wire.HF_SUN_ANGLE_RAD)
-        if std.f32.is_finite(a) { a } else { (time01 - 0.25f32) * math.TAU }
+        if std.f32.is_finite(a) && std.f32.abs(a) > 1.0e-5f32 { a } else { mc_sun_angle_rad(time01) }
     } else {
-        (time01 - 0.25f32) * math.TAU
+        mc_sun_angle_rad(time01)
     }
+    // Vanilla sun travels East (+X) -> Zenith (+Y) -> West (-X) with zero Z tilt.
     let sx_raw: f32 = -std.f32.sin(sun_angle)
     let sy_raw: f32 = std.f32.cos(sun_angle)
-    let sz_raw: f32 = 0.14f32
+    let sz_raw: f32 = 0.0f32
     let slen: f32 = std.f32.sqrt(sx_raw * sx_raw + sy_raw * sy_raw + sz_raw * sz_raw)
     let inv_slen: f32 = if slen > 1.0e-5f32 { 1.0f32 / slen } else { 1.0f32 }
     let sx: f32 = sx_raw * inv_slen
     let sy: f32 = sy_raw * inv_slen
     let sz: f32 = sz_raw * inv_slen
-    let is_day: f32 = math.smoothstep(-0.12f32, 0.12f32, sy)
+    let is_day: f32 = math.smoothstep(-0.14f32, 0.28f32, sy)
 
     // Derive near/far clip planes from gbufferProjection when valid.
     let near_p: f32 = 0.05f32
     let far_p: f32 = 384.0f32
     let p10: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 40u64)
     let p14: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 56u64)
-    if std.f32.is_finite(p10) && std.f32.is_finite(p14) && std.f32.abs(p10 - 1.0f32) > 1.0e-5f32 && std.f32.abs(p10 + 1.0f32) > 1.0e-5f32 {
+    if has_proj && std.f32.is_finite(p10) && std.f32.is_finite(p14) && std.f32.abs(p10 - 1.0f32) > 1.0e-5f32 && std.f32.abs(p10 + 1.0f32) > 1.0e-5f32 {
         let cand_n: f32 = p14 / (p10 - 1.0f32)
         let cand_f: f32 = p14 / (p10 + 1.0f32)
         if cand_n > 0.001f32 && cand_f > cand_n + 1.0f32 && cand_f < 100000.0f32 {
@@ -420,35 +481,35 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
         }
     }
 
-    // Project sun direction to screen UV for radial godray shafts.
+    // Project sun direction to screen UV for radial godray shafts only when both
+    // view and perspective matrices are valid (prevents misaligned shafts on zero/identity matrices).
     let sun_u: f32 = 0.5f32
     let sun_v: f32 = 0.7f32
     let sun_vis: f32 = 0.0f32
-    let mv0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
-    let mv5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 20u64)
-    let mv10: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 40u64)
-    let p0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-    let p5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 20u64)
-    if (std.f32.abs(mv0) + std.f32.abs(mv5) + std.f32.abs(mv10)) > 1.0e-4f32 && std.f32.abs(p0) > 1.0e-4f32 && std.f32.abs(p5) > 1.0e-4f32 {
+    if has_mv && has_proj {
+        let mv0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
         let mv1: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 4u64)
         let mv2: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 8u64)
         let mv4: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 16u64)
+        let mv5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 20u64)
         let mv6: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 24u64)
         let mv8: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 32u64)
         let mv9: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 36u64)
+        let mv10: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 40u64)
+        let p0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        let p5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 20u64)
         let vx: f32 = mv0 * sx + mv4 * sy + mv8 * sz
         let vy: f32 = mv1 * sx + mv5 * sy + mv9 * sz
         let vz: f32 = mv2 * sx + mv6 * sy + mv10 * sz
-        if vz < -0.05f32 && sy > -0.10f32 {
+        if vz < -0.05f32 && sy > -0.14f32 {
             let cw: f32 = -vz
             sun_u = ((p0 * vx) / cw) * 0.5f32 + 0.5f32
             sun_v = ((p5 * vy) / cw) * 0.5f32 + 0.5f32
-            sun_vis = math.clamp01(-vz) * math.smoothstep(-0.10f32, 0.12f32, sy)
+            let du: f32 = sun_u - 0.5f32
+            let dv: f32 = sun_v - 0.5f32
+            let edge_fade: f32 = 1.0f32 - math.smoothstep(0.65f32, 1.35f32, std.f32.sqrt(du * du + dv * dv))
+            sun_vis = math.clamp01(-vz) * math.smoothstep(-0.14f32, 0.08f32, sy) * edge_fade
         }
-    } else if sy > -0.10f32 {
-        sun_u = 0.5f32 + sx * 0.35f32
-        sun_v = 0.5f32 + sy * 0.35f32
-        sun_vis = math.smoothstep(-0.10f32, 0.15f32, sy) * 0.65f32
     }
 
     put_vec4(mut st.ubo_buf, wire.UBO_CAMERA_POS, cam_x, cam_y, cam_z, time_sec)

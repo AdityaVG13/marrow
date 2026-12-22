@@ -34,6 +34,7 @@ public final class MarrowBridge {
         default byte[] queryClotSection(long sectionId) { return null; }
         default Object[] wrapPackSources(Object[] sources, int tag) { return sources; }
         default Object getProxyContainer(int defId, Object state, Object level, Object pos) { return null; }
+        default void initBlockState(Object builder, int tag) {}
         default Object interactionResult(int code, int tag) { return null; }
     }
 
@@ -77,6 +78,7 @@ public final class MarrowBridge {
     public static byte[] queryClotSection(long sectionId) { Dispatcher d = dispatcher; if (d == null) return null; try { return d.queryClotSection(sectionId); } catch (Throwable t) { logOnce(t); return null; } }
     public static Object[] wrapPackSources(Object[] sources, int tag) { Dispatcher d = dispatcher; if (d == null) return sources; try { Object[] out = d.wrapPackSources(sources, tag); return out != null ? out : sources; } catch (Throwable t) { logOnce(t); return sources; } }
     public static Object getProxyContainer(int defId, Object state, Object level, Object pos) { Dispatcher d = dispatcher; if (d == null) return null; try { return d.getProxyContainer(defId, state, level, pos); } catch (Throwable t) { logOnce(t); return null; } }
+    public static void initBlockState(Object builder, int tag) { Dispatcher d = dispatcher; if (d != null) try { d.initBlockState(builder, tag); } catch (Throwable t) { logOnce(t); } }
     public static Object interactionResult(int code, int tag) { Dispatcher d = dispatcher; if (d == null) return null; try { return d.interactionResult(code, tag); } catch (Throwable t) { logOnce(t); return null; } }
 
     private static void logOnce(Throwable t) { if (!errorLogged) { errorLogged = true; System.err.println("[Marrow] hook error: " + t); } }

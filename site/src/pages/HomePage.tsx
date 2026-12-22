@@ -32,8 +32,8 @@ export function HomePage() {
               across 1.21.1 and 26.1.2.
             </p>
             <div className="hero-actions">
-              <Link href="/docs/quickstart" className="btn btn-primary">
-                Get started
+              <Link href="/docs/first-mod" className="btn btn-primary">
+                Your first mod
               </Link>
               <button type="button" className="btn" onClick={onWatchDemo}>
                 Watch demo

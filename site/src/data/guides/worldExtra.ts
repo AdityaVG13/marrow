@@ -20,12 +20,12 @@ export const WORLD_EXTRA_GUIDES: DocPage[] = [
     title: "Your first structure",
     short: "Your first structure",
     readTime: "6 min",
-    summary: "Load a ruined Ember Shrine from .schem or .nbt with marrow/schematic and marrow/worldgen, fit terrain, add a loot chest, rotate 90 degrees, and compare aerial shots at seed 42.",
+    summary: "Load a ruined Ember Shrine from .schem or .nbt with marrow/schematic and marrow/worldgen, fit terrain, add a loot chest, rotate 90 degrees, and compare aerial shots at seed 0x6D6172726F77.",
     blocks: [
       WAVE6_STATUS,
       {
         type: "p",
-        text: "**Goal:** Place a ruined **Ember Shrine** (`ember:ember_shrine`) from a `.schem` or `.nbt` file on top of terrain with a deterministic loot chest. Capture an aerial shot headlessly, then rotate the shrine 90 degrees and swap its lanterns to soul lanterns using `--seed 42`.",
+        text: "**Goal:** Place a ruined **Ember Shrine** (`ember:ember_shrine`) from a `.schem` or `.nbt` file on top of terrain with a deterministic loot chest. Capture an aerial shot headlessly, then rotate the shrine 90 degrees and swap its lanterns to soul lanterns using `--seed 0x6D6172726F77`.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -261,7 +261,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "capture", text: "4. Capture an aerial shot headlessly" },
       {
         type: "p",
-        text: "Launch standalone vanilla Minecraft (`1.21.1` or `26.1.2`; `1.7.10` is planned) with `--seed 42 --agent --headless`. Fly above the shrine, aim down at its center, and save `shrine-before.png` using either the CLI or `marrow mcp`.",
+        text: "Launch standalone vanilla Minecraft (`1.21.1` or `26.1.2`; `1.7.10` is planned) with `--seed 0x6D6172726F77 --agent --headless`. Fly above the shrine, aim down at its center, and save `shrine-before.png` using either the CLI or `marrow mcp`.",
       },
       {
         type: "code",
@@ -310,7 +310,7 @@ pub const SHRINE_LANTERN_ID: u32 = STATE_SOUL_LANTERN`,
         code: `# In one terminal, keep hot-reload active:
 marrow dev ember
 
-# Re-run the exact same capture at --seed 42:
+# Re-run the exact same capture at --seed 0x6D6172726F77:
 marrow drive act '{"cmd":"/place structure ember:ember_shrine 0 64 0"}'
 marrow drive goto 12,80,12
 marrow drive look at 2,66,2
@@ -321,17 +321,17 @@ marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png`,
       { type: "h2", id: "compare", text: "6. Compare both shots side by side" },
       {
         type: "p",
-        text: "Both runs share `--seed 42`, the same dusk sky, and the same camera pose. Only the shrine orientation and lantern glow change.",
+        text: "Both runs share `--seed 0x6D6172726F77`, the same dusk sky, and the same camera pose. Only the shrine orientation and lantern glow change.",
       },
       {
         type: "demo",
         demo: {
           mode: "compare",
           kind: "image",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Shrine: 0 deg lantern vs. 90 deg soul lantern",
-          badge: "seed 42 · identical camera",
+          badge: "seed 0x6D6172726F77 · identical camera",
           targetPath: "site/public/media/docs/first-structure-compare.webp",
           command: "marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png",
           before: {
@@ -346,7 +346,7 @@ marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png`,
             command: "marrow drive shot --stage final -o shrine-after.png",
             pending: true,
           },
-          caption: "Target paths: shrine-before.png and shrine-after.png from standalone vanilla Minecraft at seed 42.",
+          caption: "Target paths: shrine-before.png and shrine-after.png from standalone vanilla Minecraft at seed 0x6D6172726F77.",
         },
       },
     ],
@@ -582,7 +582,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "capture", text: "4. Ignite and step through headlessly" },
       {
         type: "p",
-        text: "Start standalone vanilla Minecraft (`1.21.1` or `26.1.2`) with `--seed 42 --agent --headless`. Build a 4x5 blackstone frame, ignite it, start a `--fixed-step` clip, and walk inside.",
+        text: "Start standalone vanilla Minecraft (`1.21.1` or `26.1.2`) with `--seed 0x6D6172726F77 --agent --headless`. Build a 4x5 blackstone frame, ignite it, start a `--fixed-step` clip, and walk inside.",
       },
       {
         type: "code",
@@ -613,7 +613,7 @@ marrow drive record stop`,
       { type: "h2", id: "tweak", text: "5. Shift the fog color on save" },
       {
         type: "p",
-        text: "Keep `marrow dev ember` running. Change `CINDER_FOG_RGBA` from rust red (`0x8F2D1AFF`) to ash violet (`0x4B1D52FF`), save, and re-run the exact same script at `--seed 42`.",
+        text: "Keep `marrow dev ember` running. Change `CINDER_FOG_RGBA` from rust red (`0x8F2D1AFF`) to ash violet (`0x4B1D52FF`), save, and re-run the exact same script at `--seed 0x6D6172726F77`.",
       },
       {
         type: "code",
@@ -639,17 +639,17 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
       { type: "h2", id: "compare", text: "6. Compare both transition clips" },
       {
         type: "p",
-        text: "Both clips share `--seed 42`, `--fixed-step`, and the exact same floating island layout. Only the Cinder Wastes fog tint changes.",
+        text: "Both clips share `--seed 0x6D6172726F77`, `--fixed-step`, and the exact same floating island layout. Only the Cinder Wastes fog tint changes.",
       },
       {
         type: "demo",
         demo: {
           mode: "compare",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Cinder Wastes portal: rust red vs. ash violet fog",
-          badge: "seed 42 · fixed-step · 60 fps",
+          badge: "seed 0x6D6172726F77 · fixed-step · 60 fps",
           targetPath: "site/public/media/docs/first-dimension-compare.mp4",
           command: "marrow drive record start portal-violet.mp4 --fixed-step --fps 60 && marrow drive goto 0,64,4 && marrow drive wait --frames 180 && marrow drive record stop",
           before: {
@@ -664,7 +664,7 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
             command: "marrow drive record start portal-violet.mp4 --fixed-step --fps 60",
             pending: true,
           },
-          caption: "Target paths: portal-rust.mp4 and portal-violet.mp4 recorded across the portal transition at seed 42.",
+          caption: "Target paths: portal-rust.mp4 and portal-violet.mp4 recorded across the portal transition at seed 0x6D6172726F77.",
         },
       },
     ],
@@ -900,7 +900,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "capture", text: "4. Record a fixed-step 2-second loop" },
       {
         type: "p",
-        text: "Spawn the relic on a flat world with `--seed 42 --agent --headless`. Record 120 frames at 60 fps with `--fixed-step` so one clip matches the exact 2.0-second cycle.",
+        text: "Spawn the relic on a flat world with `--seed 0x6D6172726F77 --agent --headless`. Record 120 frames at 60 fps with `--fixed-step` so one clip matches the exact 2.0-second cycle.",
       },
       {
         type: "code",
@@ -930,7 +930,7 @@ marrow drive record stop`,
       { type: "h2", id: "tweak", text: "5. Double the rotation speed on save" },
       {
         type: "p",
-        text: "With `marrow dev ember` running, change `RING_SPEED` from `1.0f32` to `2.0f32` and save. Re-run the exact same 120-frame capture at `--seed 42`.",
+        text: "With `marrow dev ember` running, change `RING_SPEED` from `1.0f32` to `2.0f32` and save. Re-run the exact same 120-frame capture at `--seed 0x6D6172726F77`.",
       },
       {
         type: "code",
@@ -956,17 +956,17 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
       { type: "h2", id: "compare", text: "6. Compare 1x vs. 2x side by side" },
       {
         type: "p",
-        text: "Both loops start on the exact same tick with `--seed 42`. At frame 30 (0.5 s), the 1x ring reaches 90 degrees while the 2x ring reaches 180 degrees.",
+        text: "Both loops start on the exact same tick with `--seed 0x6D6172726F77`. At frame 30 (0.5 s), the 1x ring reaches 90 degrees while the 2x ring reaches 180 degrees.",
       },
       {
         type: "demo",
         demo: {
           mode: "compare",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Relic: 1.0x vs. 2.0x rotation speed",
-          badge: "seed 42 · fixed-step · 120 frames",
+          badge: "seed 0x6D6172726F77 · fixed-step · 120 frames",
           targetPath: "site/public/media/docs/first-animation-compare.mp4",
           command: "marrow drive record start relic-2x.mp4 --fixed-step --fps 60 && marrow drive wait --frames 120 && marrow drive record stop",
           before: {
@@ -981,7 +981,7 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
             command: "marrow drive record start relic-2x.mp4 --fixed-step --fps 60",
             pending: true,
           },
-          caption: "Target paths: relic-1x.mp4 and relic-2x.mp4 recorded over one 2.0 s fixed-step loop at seed 42.",
+          caption: "Target paths: relic-1x.mp4 and relic-2x.mp4 recorded over one 2.0 s fixed-step loop at seed 0x6D6172726F77.",
         },
       },
     ],
@@ -1001,7 +1001,7 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
       WAVE6_STATUS,
       {
         type: "p",
-        text: "**Goal:** Emit a glowing additive spark burst with `marrow/particle`, plus a synthesized metallic anvil clang and a seamless looping forge hum with `marrow/audio`. You need **zero** external `.ogg` or `.wav` files. Tweak spark color and pitch on save, and compare both clips at `--seed 42`.",
+        text: "**Goal:** Emit a glowing additive spark burst with `marrow/particle`, plus a synthesized metallic anvil clang and a seamless looping forge hum with `marrow/audio`. You need **zero** external `.ogg` or `.wav` files. Tweak spark color and pitch on save, and compare both clips at `--seed 0x6D6172726F77`.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -1196,7 +1196,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "capture", text: "4. Record a fixed-step burst clip" },
       {
         type: "p",
-        text: "Launch standalone vanilla Minecraft (`1.21.1` or `26.1.2`) with `--seed 42 --agent --headless`. Place the Ember Forge, trigger the burst and clang, and record 60 fixed-step frames.",
+        text: "Launch standalone vanilla Minecraft (`1.21.1` or `26.1.2`) with `--seed 0x6D6172726F77 --agent --headless`. Place the Ember Forge, trigger the burst and clang, and record 60 fixed-step frames.",
       },
       {
         type: "code",
@@ -1228,7 +1228,7 @@ marrow drive record stop`,
       { type: "h2", id: "tweak", text: "5. Tweak spark color and pitch on save" },
       {
         type: "p",
-        text: "With `marrow dev ember` active, switch the sparks from amber to jade and raise both audio frequencies. Save and re-run at `--seed 42`.",
+        text: "With `marrow dev ember` active, switch the sparks from amber to jade and raise both audio frequencies. Save and re-run at `--seed 0x6D6172726F77`.",
       },
       {
         type: "code",
@@ -1261,17 +1261,17 @@ marrow diff-png effects-amber-f12.png effects-jade-f12.png --out-diff effects-di
       { type: "h2", id: "compare", text: "6. Compare amber vs. jade side by side" },
       {
         type: "p",
-        text: "Because both runs share `--seed 42` and `--fixed-step`, every spark follows the exact same arc. Only the burst palette and synthesized clang and hum pitches change.",
+        text: "Because both runs share `--seed 0x6D6172726F77` and `--fixed-step`, every spark follows the exact same arc. Only the burst palette and synthesized clang and hum pitches change.",
       },
       {
         type: "demo",
         demo: {
           mode: "compare",
           kind: "video",
-          seed: 42,
+          seed: 0x6D6172726F77,
           pending: true,
           label: "Ember Forge burst: amber (620 Hz) vs. jade (980 Hz)",
-          badge: "seed 42 · fixed-step · 60 fps",
+          badge: "seed 0x6D6172726F77 · fixed-step · 60 fps",
           targetPath: "site/public/media/docs/first-effects-compare.mp4",
           command: "marrow drive record start effects-jade.mp4 --fixed-step --fps 60 && marrow drive interact 0,64,2 && marrow drive wait --frames 60 && marrow drive record stop",
           before: {
@@ -1286,7 +1286,7 @@ marrow diff-png effects-amber-f12.png effects-jade-f12.png --out-diff effects-di
             command: "marrow drive record start effects-jade.mp4 --fixed-step --fps 60",
             pending: true,
           },
-          caption: "Target paths: effects-amber.mp4 and effects-jade.mp4 recorded over 60 fixed-step frames at seed 42.",
+          caption: "Target paths: effects-amber.mp4 and effects-jade.mp4 recorded over 60 fixed-step frames at seed 0x6D6172726F77.",
         },
       },
     ],

@@ -142,6 +142,11 @@ test "shaders enforce GL 3.3 Core contract and match gpu uniform names" {
     assert FSH_COMPOSITE.contains("linearizeDepth")
     assert FSH_COMPOSITE.contains("0.9999")
     assert FSH_COMPOSITE.contains("fbmClouds")
+    assert FSH_COMPOSITE.contains("sunsetWeight")
+    assert FSH_COMPOSITE.contains("hasValidPerspective")
+    assert FSH_COMPOSITE.contains("sunCore")
+    assert FSH_COMPOSITE.contains("ctrl.w < 0.5")
+    assert FSH_FINAL.contains("ctrl.w < 0.5")
 
     assert FSH_BLOOM_DOWN.contains("layout(std140) uniform BloodUbo")
     assert FSH_BLOOM_DOWN.contains("uniform sampler2D uHdr;")
@@ -514,6 +519,11 @@ test "pack_params, select_pack_logical, and pack_ubo perform zero heap allocatio
     wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 1280i32)
     wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 720i32)
     wire.put_f32_le(mut frame, wire.HF_DT_SEC, 0.016f32)
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 12250i64)
+    let mv: math.M4 = math.m4_look_at(math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(-1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 1.0f32, 0.0f32))
+    let proj: math.M4 = math.m4_perspective(70.0f32 * math.DEG_TO_RAD, 16.0f32 / 9.0f32, 0.05f32, 512.0f32)
+    math.m4_write_le(mv, mut frame, wire.HF_GBUFFER_MV)
+    math.m4_write_le(proj, mut frame, wire.HF_GBUFFER_PROJ)
     let total: f32 = zero_alloc_hot_swap_and_ubo(mut st, frame)
     assert total > 25.0f32
     assert st.active_pack == 30u32
@@ -545,4 +555,92 @@ test "on_hud_ui renders full recessed well and returns Mods content rect" {
     assert area1 is .None
     assert ui.find_node_bounds(ctx, "mod:bloodstream/probe.summary") is .Some(_)
     marrow.sim_close(move sim)
+}
+
+test "pack_ubo maps sunset world_time, ignores unset zero sun_angle, and inverts matrices" {
+    let st: BloodstreamState = BloodstreamState.new()
+    st.active_pack = 1u32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 1280i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 720i32)
+    wire.put_f32_le(mut frame, wire.HF_DT_SEC, 0.016f32)
+
+    // 1. Sunset (12250 ticks) with unset HF_SUN_ANGLE_RAD == 0.0 must derive West low sun, not noon.
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 12250i64)
+    wire.put_f32_le(mut frame, wire.HF_SUN_ANGLE_RAD, 0.0f32)
+    pack_ubo(mut st, frame)
+    let sx_set: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD)
+    let sy_set: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64)
+    let sz_set: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 8u64)
+    let elev_set: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 12u64)
+    let t01_set: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_WORLD_STATE)
+    assert near_f32(t01_set, 12250.0f32 / 24000.0f32, 0.0005f32)
+    assert sx_set < -0.95f32
+    assert sy_set > 0.10f32 && sy_set < 0.20f32
+    assert near_f32(sz_set, 0.0f32, 1.0e-5f32)
+    assert near_f32(elev_set, sy_set, 1.0e-5f32)
+    // Zero camera matrices keep sunScreen.z == 0 so godrays do not shoot from a bogus spot.
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_SCREEN + 8u64), 0.0f32, 1.0e-5f32)
+
+    // 2. Identity projection is rejected as non-perspective (sunScreen.z stays 0).
+    let ident: math.M4 = math.m4_identity()
+    math.m4_write_le(ident, mut frame, wire.HF_GBUFFER_MV)
+    math.m4_write_le(ident, mut frame, wire.HF_GBUFFER_PROJ)
+    pack_ubo(mut st, frame)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_SCREEN + 8u64), 0.0f32, 1.0e-5f32)
+
+    // 3. Forward-only MV (looking straight West) + perspective PROJ populates MV_INV, PROJ_INV, and sunScreen.
+    let mv_west: math.M4 = math.m4_look_at(math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(-1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 1.0f32, 0.0f32))
+    let proj: math.M4 = math.m4_perspective(70.0f32 * math.DEG_TO_RAD, 1280.0f32 / 720.0f32, 0.05f32, 512.0f32)
+    math.m4_write_le(mv_west, mut frame, wire.HF_GBUFFER_MV)
+    math.m4_write_le(proj, mut frame, wire.HF_GBUFFER_PROJ)
+    pack_ubo(mut st, frame)
+    let mv_inv: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
+    let proj_inv: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+    let fwd_world: math.V4 = math.m4_mul_v4(mv_inv, math.v4(0.0f32, 0.0f32, -1.0f32, 0.0f32))
+    assert near_f32(fwd_world.x, -1.0f32, 0.001f32)
+    assert near_f32(fwd_world.y, 0.0f32, 0.001f32)
+    assert near_f32(fwd_world.z, 0.0f32, 0.001f32)
+    assert std.f32.abs(proj_inv.m[14]) > 0.5f32
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_CLIP_PLANES), 0.05f32, 0.002f32)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_CLIP_PLANES + 4u64), 512.0f32, 1.0f32)
+    let sun_u: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_SCREEN)
+    let sun_v: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_SCREEN + 4u64)
+    let sun_vis: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_SCREEN + 8u64)
+    assert near_f32(sun_u, 0.5f32, 0.01f32)
+    assert sun_v > 0.55f32 && sun_v < 0.68f32
+    assert sun_vis > 0.8f32
+
+    // 4. Noon (6000), sunrise (0), nightfall (13000), midnight (18000), and dawn (23500).
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 6000i64)
+    pack_ubo(mut st, frame)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64), 1.0f32, 0.001f32)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_SCREEN + 12u64), 0.0f32, 0.001f32)
+
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 0i64)
+    pack_ubo(mut st, frame)
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD) > 0.95f32
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64) > 0.18f32
+
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 13000i64)
+    pack_ubo(mut st, frame)
+    let sy_nf: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64)
+    assert sy_nf < 0.0f32 && sy_nf > -0.15f32
+
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 18000i64)
+    pack_ubo(mut st, frame)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64), -1.0f32, 0.001f32)
+
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 23500i64)
+    pack_ubo(mut st, frame)
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD) > 0.95f32
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64) > 0.04f32
+
+    // 5. Explicit non-zero HF_SUN_ANGLE_RAD overrides time01, and pack 0 sets ctrl.w == 0.0.
+    wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 6000i64)
+    wire.put_f32_le(mut frame, wire.HF_SUN_ANGLE_RAD, math.PI)
+    st.active_pack = 0u32
+    pack_ubo(mut st, frame)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64), -1.0f32, 0.001f32)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_CTRL + 12u64), 0.0f32, 1.0e-5f32)
 }

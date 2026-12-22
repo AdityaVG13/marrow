@@ -7,6 +7,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.function.ToIntFunction;
 import static com.marrow.host.ClotContentReader.*;
 import static com.marrow.host.HostAbi.*;
@@ -25,14 +26,16 @@ public final class ContentBridge {
     private final Map<String, Object> blocksById = new ConcurrentHashMap<>(), itemsById = new ConcurrentHashMap<>();
     private final Map<Long, Voice> voices = new LinkedHashMap<>();
     private final Map<Integer, BakeReq> pendingBakes = new LinkedHashMap<>();
+    private final Map<Integer, Object> particlesByHash = new ConcurrentHashMap<>();
+    private final ThreadLocal<Integer> pendingStateBits = ThreadLocal.withInitial(() -> 0);
     private final long[] bakedMask = new long[4];
     private volatile ContentPack pack = EMPTY;
     private boolean registered, glChecked, glReady;
+    private ClassLoader particleCl;
     private int itemSheetFbo, itemSheetTex, itemSheetGen;
     public int commandsHandled, lastCmdOp, dirtyChunkCount, soundCount, bakedCount, activeScreenId;
-    public String lastExecCmd, lastChatMsg;
-    public double lastTpX, lastTpY, lastTpZ;
-    public long lastStorageMoved;
+    public int serverExecCount, serverQueuedCount, blocksSetCount, particleCount, lastParticleId, lastBlockX, lastBlockY, lastBlockZ, lastBlockId, lastTpDim, lastHotbarSlot = -1;
+    public float lastTpYaw, lastTpPitch; public String lastExecCmd, lastChatMsg, lastBlockName; public double lastTpX, lastTpY, lastTpZ; public long lastStorageMoved;
     private Method mGenTex, mBindTex, mTexParam, mTexImg, mGenFbo, mBindFbo, mFboTex, mCheckFbo;
     private Method mGetInt, mGetIntV, mIsEn, mEn, mDis, mVp, mScis, mClearCol, mClear;
 
@@ -69,6 +72,13 @@ public final class ContentBridge {
             Method mNo = bpC.getMethod(is121 ? "c" : "noOcclusion"), mRt = bpC.getMethod(is121 ? "m" : "requiresCorrectToolForDrops"), mBId = is121 ? null : bpC.getMethod("setId", rkC);
             Method mStk = ipC.getMethod(is121 ? "a" : "stacksTo", int.class), mDur = ipC.getMethod(is121 ? "b" : "durability", int.class), mFire = ipC.getMethod(is121 ? "a" : "fireResistant");
             Method mIId = is121 ? null : ipC.getMethod("setId", rkC), mUseB = is121 ? null : ipC.getMethod("useBlockDescriptionPrefix");
+            Class<?> stC = c(cl, is121, "dtc", "net.minecraft.world.level.block.state.BlockState"), sdC = c(cl, is121, "dtd", "net.minecraft.world.level.block.state.StateDefinition");
+            Class<?> propC = c(cl, is121, "duf", "net.minecraft.world.level.block.state.properties.Property"), bspC = c(cl, is121, "dts", "net.minecraft.world.level.block.state.properties.BlockStateProperties");
+            Method mGetSd = blkC.getMethod(is121 ? "l" : "getStateDefinition"), mPoss = sdC.getMethod(is121 ? "a" : "getPossibleStates");
+            Method mRegDef = blkC.getDeclaredMethod(is121 ? "k" : "registerDefaultState", stC), mSetVal = stC.getMethod(is121 ? "a" : "setValue", propC, Comparable.class);
+            mRegDef.setAccessible(true);
+            Object pFac = bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null), pLit = bspC.getField(is121 ? "r" : "LIT").get(null);
+            Object north = c(cl, is121, "ji", "net.minecraft.core.Direction").getField(is121 ? "c" : "NORTH").get(null);
             for (BlockEntry b : loaded.blocks()) {
                 if (b.id().isEmpty()) continue;
                 Object rid = mId.invoke(null, b.id()); if ((boolean) mHas.invoke(blkReg, rid)) continue;
@@ -77,8 +87,18 @@ public final class ContentBridge {
                 if ((b.flags() & BLK_OPAQUE) == 0) mNo.invoke(props);
                 if ((b.flags() & BLK_REQUIRES_TOOL) != 0) mRt.invoke(props);
                 Object key = is121 ? rid : mRk.invoke(null, rkB, rid); if (!is121) mBId.invoke(props, key);
-                Object blk = cBlk.newInstance(props, b.defId()); mReg.invoke(null, blkReg, key, blk);
-                Object st = mDefSt.invoke(blk); if ((int) mStId.invoke(stMap, st) < 0) mStAdd.invoke(stMap, st);
+                int sb = b.stateBits(); Object blk;
+                pendingStateBits.set(sb); try { blk = cBlk.newInstance(props, b.defId()); } finally { pendingStateBits.remove(); }
+                if ((sb & (STATE_FACING | STATE_LIT)) != 0) {
+                    Object ds = mDefSt.invoke(blk);
+                    if ((sb & STATE_FACING) != 0) ds = mSetVal.invoke(ds, pFac, north);
+                    if ((sb & STATE_LIT) != 0) ds = mSetVal.invoke(ds, pLit, Boolean.FALSE);
+                    mRegDef.invoke(blk, ds);
+                }
+                mReg.invoke(null, blkReg, key, blk);
+                Object sd = mGetSd.invoke(blk);
+                if (sd != null && mPoss.invoke(sd) instanceof Iterable<?> all) { for (Object st : all) if ((int) mStId.invoke(stMap, st) < 0) mStAdd.invoke(stMap, st); }
+                else { Object st = mDefSt.invoke(blk); if ((int) mStId.invoke(stMap, st) < 0) mStAdd.invoke(stMap, st); }
                 blocksByDef.put(b.defId(), blk); blocksById.put(b.id(), blk); nBlk++;
             }
             for (ItemEntry it : loaded.items()) {
@@ -97,14 +117,32 @@ public final class ContentBridge {
         rt.dispatchIfActive(HOOK_REGISTER_CONTENT);
     }
 
+    public void setPendingStateBits(int bits) { if (bits == 0) pendingStateBits.remove(); else pendingStateBits.set(bits); }
+    public void initBlockState(Object builder, boolean is121) {
+        int mask = pendingStateBits.get() & (STATE_FACING | STATE_LIT); if (builder == null || mask == 0) return;
+        try {
+            ClassLoader cl = builder.getClass().getClassLoader();
+            Class<?> propC = c(cl, is121, "duf", "net.minecraft.world.level.block.state.properties.Property"), bspC = c(cl, is121, "dts", "net.minecraft.world.level.block.state.properties.BlockStateProperties");
+            Object arr = Array.newInstance(propC, Integer.bitCount(mask)); int k = 0;
+            if ((mask & STATE_FACING) != 0) Array.set(arr, k++, bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null));
+            if ((mask & STATE_LIT) != 0) Array.set(arr, k, bspC.getField(is121 ? "r" : "LIT").get(null));
+            builder.getClass().getMethod(is121 ? "a" : "add", arr.getClass()).invoke(builder, arr);
+        } catch (Throwable t) { System.err.println("[Marrow] initBlockState failed: " + t); }
+    }
+
     public static byte[] generateProxyBlock(boolean is121) {
         ClassDesc sup = cd(is121, "dfy", "net/minecraft/world/level/block/Block"), prop = cd(is121, "dtb$d", "net/minecraft/world/level/block/state/BlockBehaviour$Properties");
         ClassDesc cont = cd(is121, "brd", "net/minecraft/world/WorldlyContainer"), self = ClassDesc.of("com.marrow.host.MarrowProxyBlock");
-        return buildProxy(self, sup, new ClassDesc[] { cd(is121, "bre", "net/minecraft/world/WorldlyContainerHolder") }, new ClassDesc[] { prop }, cb ->
+        ClassDesc bld = cd(is121, "dtd$a", "net/minecraft/world/level/block/state/StateDefinition$Builder");
+        return buildProxy(self, sup, new ClassDesc[] { cd(is121, "bre", "net/minecraft/world/WorldlyContainerHolder") }, new ClassDesc[] { prop }, cb -> {
             cb.withMethodBody(is121 ? "a" : "getContainer", MethodTypeDesc.of(cont, cd(is121, "dtc", "net/minecraft/world/level/block/state/BlockState"),
                 cd(is121, "dcx", "net/minecraft/world/level/LevelAccessor"), cd(is121, "jd", "net/minecraft/core/BlockPos")), ClassFile.ACC_PUBLIC, b ->
                 b.aload(0).getfield(self, "marrowDefId", CD_int).aload(1).aload(2).aload(3)
-                 .invokestatic(CD_BRIDGE, "getProxyContainer", MethodTypeDesc.of(CD_Object, CD_int, CD_Object, CD_Object, CD_Object)).checkcast(cont).areturn()));
+                 .invokestatic(CD_BRIDGE, "getProxyContainer", MethodTypeDesc.of(CD_Object, CD_int, CD_Object, CD_Object, CD_Object)).checkcast(cont).areturn());
+            cb.withMethodBody(is121 ? "a" : "createBlockStateDefinition", MethodTypeDesc.of(CD_void, bld), ClassFile.ACC_PROTECTED, b ->
+                b.aload(1).loadConstant(is121 ? MC_1_21_1 : MC_26_1_2)
+                 .invokestatic(CD_BRIDGE, "initBlockState", MethodTypeDesc.of(CD_void, CD_Object, CD_int)).return_());
+        });
     }
     public static byte[] generateProxyItem(boolean is121) {
         return buildProxy(ClassDesc.of("com.marrow.host.MarrowProxyItem"), cd(is121, "cul", "net/minecraft/world/item/Item"),
@@ -130,40 +168,60 @@ public final class ContentBridge {
 
     public void handleCommand(int op, int flags, byte[] p, Object mc, Object srv, boolean is121, long win) {
         commandsHandled++; lastCmdOp = op;
-        Object server = srv != null ? srv : singleplayerServer(mc, is121);
+        Object sp = singleplayerServer(mc, is121), server = sp != null ? sp : srv;
         switch (op) {
-            case CMD_SET_BLOCK -> { if (p.length >= 16) setBlock(server, is121, le32(p, 0), le32(p, 4), le32(p, 8), le32(p, 12), false); }
+            case CMD_SET_BLOCK -> {
+                if (p.length < 16) break;
+                int dim = (short) flags, x = le32(p, 0), y = le32(p, 4), z = le32(p, 8), id = le32(p, 12);
+                String bid = p.length > 16 ? trimNull(new String(p, 16, p.length - 16, StandardCharsets.UTF_8)) : null;
+                lastBlockX = x; lastBlockY = y; lastBlockZ = z; lastBlockId = id; lastBlockName = bid; blocksSetCount++;
+                runOnServer(server, is121, () -> applyBlocks(server, dim, is121, new int[] { x }, new int[] { y }, new int[] { z }, new int[] { id }, bid, false));
+            }
             case CMD_BLOCK_BATCH -> {
-                if (p.length >= 8) {
-                    int n = Math.min(le32(p, 0), (p.length - 8) / 16); boolean vis = (le32(p, 4) & 1) != 0;
-                    for (int i = 0; i < n; i++) { int o = 8 + i * 16; long pos = le64(p, o); setBlock(server, is121, unpackX(pos), unpackY(pos), unpackZ(pos), le32(p, o + 8), vis); }
-                }
+                int rawN = p.length >= 8 ? le32(p, 0) : 0, n = rawN > 0 ? Math.min(rawN, (p.length - 8) / 16) : 0;
+                if (n <= 0) break;
+                int dim = (short) flags; boolean vis = (le32(p, 4) & 1) != 0;
+                int[] xs = new int[n], ys = new int[n], zs = new int[n], ids = new int[n];
+                for (int i = 0; i < n; i++) { int o = 8 + i * 16; long bp = le64(p, o); xs[i] = unpackX(bp); ys[i] = unpackY(bp); zs[i] = unpackZ(bp); ids[i] = le32(p, o + 8); }
+                lastBlockX = xs[n - 1]; lastBlockY = ys[n - 1]; lastBlockZ = zs[n - 1]; lastBlockId = ids[n - 1]; lastBlockName = null; blocksSetCount += n;
+                runOnServer(server, is121, () -> applyBlocks(server, dim, is121, xs, ys, zs, ids, null, vis));
             }
             case CMD_CHAT -> { lastChatMsg = new String(p, StandardCharsets.UTF_8); sendClientMsg(mc, lastChatMsg, false, is121); }
             case CMD_EXEC -> {
-                String cmd = new String(p, StandardCharsets.UTF_8).trim(); if (cmd.startsWith("/")) cmd = cmd.substring(1);
-                lastExecCmd = cmd; if (!cmd.isEmpty() && !runServerCmd(server, cmd, is121)) sendClientMsg(mc, cmd, true, is121);
+                String raw = trimNull(new String(p, StandardCharsets.UTF_8)), fc = raw.startsWith("/") ? raw.substring(1) : raw;
+                lastExecCmd = fc;
+                if (!fc.isEmpty()) { if (server != null) runOnServer(server, is121, () -> runServerCmd(server, fc, is121)); else sendClientMsg(mc, fc, true, is121); }
             }
             case CMD_SOUND -> handleSound(flags, p);
             case CMD_TELEPORT -> {
-                if (p.length >= 24) {
-                    lastTpX = Double.longBitsToDouble(le64(p, 0)); lastTpY = Double.longBitsToDouble(le64(p, 8)); lastTpZ = Double.longBitsToDouble(le64(p, 16));
-                    teleport(mc, server, lastTpX, lastTpY, lastTpZ, is121);
-                }
+                if (p.length < 24) break;
+                double x = Double.longBitsToDouble(le64(p, 0)), y = Double.longBitsToDouble(le64(p, 8)), z = Double.longBitsToDouble(le64(p, 16));
+                boolean hDim = p.length >= 28, hRot = p.length >= 36;
+                int dim = hDim ? le32(p, 24) : 0, pid = p.length >= 40 ? le32(p, 36) : 0;
+                float yaw = hRot ? Float.intBitsToFloat(le32(p, 28)) : 0f, pitch = hRot ? Float.intBitsToFloat(le32(p, 32)) : 0f;
+                lastTpX = x; lastTpY = y; lastTpZ = z; lastTpDim = dim; lastTpYaw = yaw; lastTpPitch = pitch;
+                if (server != null) runOnServer(server, is121, () -> teleportServer(server, x, y, z, hDim, dim, hRot, yaw, pitch, pid, is121));
+                else sendClientMsg(mc, "tp @s " + x + " " + y + " " + z, true, is121);
             }
-            case CMD_OPEN_SCREEN -> { if (p.length >= 4) activeScreenId = le16(p, 2); }
+            case CMD_OPEN_SCREEN -> activeScreenId = p.length >= 4 ? le16(p, 2) : (flags != 0 ? 1 : 0);
+            case CMD_PARTICLE_BATCH -> {
+                if (p.length < 24) break;
+                int pid = le32(p, 0), cnt = le32(p, 4), avail = (p.length - 8) / 16, dim = (short) flags;
+                if (cnt <= 0) break;
+                lastParticleId = pid; particleCount += (avail == 1 ? cnt : Math.min(cnt, avail));
+                byte[] copy = p.clone();
+                if (server != null) runOnServer(server, is121, () -> spawnParticles(server, null, dim, pid, cnt, copy, is121));
+                else if (mc != null) spawnParticles(null, mc, dim, pid, cnt, copy, is121);
+            }
+            case CMD_SELECT_HOTBAR -> { int slot = p.length >= 4 ? le32(p, 0) : (p.length >= 1 ? (p[0] & 0xFF) : (flags & 0xFF)); if (slot >= 0 && slot <= 8) { lastHotbarSlot = slot; selectHotbar(mc, slot, is121); } }
             case CMD_DIRTY_CHUNK -> { if (p.length >= 16) { dirtyChunkCount++; markDirty(mc, le32(p, 4) >> 4, le32(p, 8) >> 4, le32(p, 12) >> 4, is121); } }
             case CMD_BAKE_ICON -> enqueueBakeIcon(p);
-            // Payload (28 B LE header + UTF-8 item id): dim:i32 @0, x/y/z:i32 @4..12,
-            // face:u8 @16, simFlags:u8 @17 (bit 0 = simulate), idLen:u16 @18, signedDelta:i64 @20, itemId @28.
             case CMD_STORAGE_TRANSFER -> {
-                if (p.length >= 28) {
-                    int dim = le32(p, 0), x = le32(p, 4), y = le32(p, 8), z = le32(p, 12), face = p[16] & 0xFF, idLen = le16(p, 18);
-                    boolean sim = ((p[17] | flags) & 1) != 0;
-                    int avail = p.length - 28, n = (idLen > 0 && idLen <= avail) ? idLen : avail;
-                    String itemId = n > 0 ? new String(p, 28, n, StandardCharsets.UTF_8) : "";
-                    lastStorageMoved = transferVanillaContainer(resolveLevel(server, dim, is121), dim, x, y, z, face, itemId, le64(p, 20), sim, is121);
-                }
+                if (p.length < 28) break;
+                int dim = le32(p, 0), x = le32(p, 4), y = le32(p, 8), z = le32(p, 12), face = p[16] & 0xFF, idLen = le16(p, 18), av = p.length - 28;
+                boolean sim = ((p[17] | flags) & 1) != 0; int n = (idLen > 0 && idLen <= av) ? idLen : av;
+                String itemId = n > 0 ? new String(p, 28, n, StandardCharsets.UTF_8) : ""; long delta = le64(p, 20);
+                runOnServer(server, is121, () -> lastStorageMoved = transferVanillaContainer(resolveLevel(server, dim, is121), dim, x, y, z, face, itemId, delta, sim, is121));
             }
             case CMD_CLIPBOARD -> {
                 if (p.length >= 4 && p[0] == 1 && win != 0L && mc != null) try {
@@ -347,35 +405,102 @@ public final class ContentBridge {
         return null;
     }
 
-    private void setBlock(Object srv, boolean is121, int x, int y, int z, int id, boolean vis) {
+    private void runOnServer(Object srv, boolean is121, Runnable task) {
         if (srv == null) return;
+        boolean same = false; try { same = Boolean.TRUE.equals(srv.getClass().getMethod(is121 ? "bx" : "isSameThread").invoke(srv)); } catch (Throwable ignored) {}
+        if (srv instanceof Executor ex && !same) { serverQueuedCount++; ex.execute(task); } else task.run();
+    }
+    private static String trimNull(String s) { int z = s.indexOf('\0'); return (z >= 0 ? s.substring(0, z) : s).trim(); }
+    private void applyBlocks(Object srv, int dim, boolean is121, int[] xs, int[] ys, int[] zs, int[] ids, String blkId, boolean vis) {
+        Object lvl = resolveLevel(srv, dim, is121); if (lvl == null) return;
         try {
-            ClassLoader cl = srv.getClass().getClassLoader(); Object lvl = srv.getClass().getMethod(is121 ? "I" : "overworld").invoke(srv);
-            if (lvl == null) return;
-            Class<?> posC = c(cl, is121, "jd", "net.minecraft.core.BlockPos"); Object pos = posC.getConstructor(int.class, int.class, int.class).newInstance(x, y, z);
-            if (id == 0) { lvl.getClass().getMethod(is121 ? "a" : "removeBlock", posC, boolean.class).invoke(lvl, pos, false); return; }
-            Class<?> blkC = c(cl, is121, "dfy", "net.minecraft.world.level.block.Block"), stC = c(cl, is121, "dtc", "net.minecraft.world.level.block.state.BlockState");
-            Object blk = blocksByDef.get(id), st = blk != null ? blkC.getMethod(is121 ? "o" : "defaultBlockState").invoke(blk) : blkC.getMethod(is121 ? "a" : "stateById", int.class).invoke(null, id);
-            if (st != null) lvl.getClass().getMethod(is121 ? "a" : "setBlock", posC, stC, int.class).invoke(lvl, pos, st, vis ? 2 : 3);
+            ClassLoader cl = lvl.getClass().getClassLoader();
+            Class<?> posC = c(cl, is121, "jd", "net.minecraft.core.BlockPos"), stC = c(cl, is121, "dtc", "net.minecraft.world.level.block.state.BlockState");
+            Constructor<?> cPos = posC.getConstructor(int.class, int.class, int.class);
+            Method mRem = lvl.getClass().getMethod(is121 ? "a" : "removeBlock", posC, boolean.class), mSet = lvl.getClass().getMethod(is121 ? "a" : "setBlock", posC, stC, int.class);
+            String norm = (blkId != null && !blkId.isEmpty()) ? (blkId.indexOf(':') < 0 ? ("minecraft:" + blkId) : blkId) : null;
+            for (int i = 0; i < xs.length; i++) {
+                Object pos = cPos.newInstance(xs[i], ys[i], zs[i]);
+                if (norm != null ? "minecraft:air".equals(norm) : ids[i] == 0) { mRem.invoke(lvl, pos, false); continue; }
+                Object st = resolveBlockState(cl, is121, ids[i], norm); if (st != null) mSet.invoke(lvl, pos, st, vis ? 2 : 3);
+            }
         } catch (Throwable ignored) {}
     }
-
+    private Object resolveBlockState(ClassLoader cl, boolean is121, int id, String norm) throws Throwable {
+        Class<?> blkC = c(cl, is121, "dfy", "net.minecraft.world.level.block.Block"); Method mDef = blkC.getMethod(is121 ? "o" : "defaultBlockState");
+        if (norm != null) {
+            Object blk = blocksById.get(norm);
+            if (blk == null) {
+                Class<?> regC = c(cl, is121, "jz", "net.minecraft.core.Registry"), idC = c(cl, is121, "akr", "net.minecraft.resources.Identifier");
+                Object reg = c(cl, is121, "lt", "net.minecraft.core.registries.BuiltInRegistries").getField(is121 ? "e" : "BLOCK").get(null);
+                Object rid = idC.getMethod(is121 ? "c" : "tryParse", String.class).invoke(null, norm);
+                if (rid != null && (boolean) regC.getMethod(is121 ? "d" : "containsKey", idC).invoke(reg, rid)) blk = regC.getMethod(is121 ? "a" : "getValue", idC).invoke(reg, rid);
+            }
+            return blk != null ? mDef.invoke(blk) : null;
+        }
+        Object blk = blocksByDef.get(id); if (blk != null) return mDef.invoke(blk);
+        Object st = null; try { st = blkC.getMethod(is121 ? "a" : "stateById", int.class).invoke(null, id); } catch (Throwable ignored) {}
+        if (st != null || id <= 0) return st;
+        Object reg = c(cl, is121, "lt", "net.minecraft.core.registries.BuiltInRegistries").getField(is121 ? "e" : "BLOCK").get(null);
+        blk = c(cl, is121, "jr", "net.minecraft.core.IdMap").getMethod(is121 ? "a" : "byId", int.class).invoke(reg, id);
+        return blk != null ? mDef.invoke(blk) : null;
+    }
+    private void spawnParticles(Object srv, Object mc, int dim, int partId, int cnt, byte[] p, boolean is121) {
+        try {
+            Object t = srv != null ? resolveLevel(srv, dim, is121) : mc.getClass().getField(is121 ? "r" : "level").get(mc); if (t == null) return;
+            ClassLoader cl = t.getClass().getClassLoader(); Class<?> poC = c(cl, is121, "lk", "net.minecraft.core.particles.ParticleOptions");
+            Object reg = c(cl, is121, "lt", "net.minecraft.core.registries.BuiltInRegistries").getField(is121 ? "i" : "PARTICLE_TYPE").get(null);
+            if (particleCl != cl && reg instanceof Iterable<?> it) {
+                particleCl = cl; particlesByHash.clear(); Method mKey = c(cl, is121, "jz", "net.minecraft.core.Registry").getMethod(is121 ? "b" : "getKey", Object.class);
+                for (Object e : it) if (poC.isInstance(e)) { Object k = mKey.invoke(reg, e); if (k != null) particlesByHash.put((int) xxh64(k.toString()), e); }
+            }
+            Object opts = particlesByHash.get(partId);
+            if (opts == null && partId >= 0) { Object r = c(cl, is121, "jr", "net.minecraft.core.IdMap").getMethod(is121 ? "a" : "byId", int.class).invoke(reg, partId); if (poC.isInstance(r)) opts = r; }
+            if (opts == null) return;
+            int av = (p.length - 8) / 16, n = av == 1 ? 1 : Math.min(cnt, av), burst = av == 1 ? Math.min(cnt, 256) : 1;
+            Method m = srv != null ? t.getClass().getMethod(is121 ? "a" : "sendParticles", poC, double.class, double.class, double.class, int.class, double.class, double.class, double.class, double.class)
+                : t.getClass().getMethod(is121 ? "a" : "addParticle", poC, double.class, double.class, double.class, double.class, double.class, double.class);
+            for (int i = 0; i < n; i++) {
+                int o = 8 + i * 16; double x = Float.intBitsToFloat(le32(p, o)), y = Float.intBitsToFloat(le32(p, o + 4)), z = Float.intBitsToFloat(le32(p, o + 8));
+                if (srv != null) m.invoke(t, opts, x, y, z, burst, 0d, 0d, 0d, 0d); else m.invoke(t, opts, x, y, z, 0d, 0d, 0d);
+            }
+        } catch (Throwable ignored) {}
+    }
+    public static boolean selectHotbar(Object mc, int slot, boolean is121) {
+        if (mc == null || slot < 0 || slot > 8) return false;
+        try {
+            Object pl = mc.getClass().getField(is121 ? "s" : "player").get(mc), inv = pl != null ? pl.getClass().getMethod(is121 ? "fY" : "getInventory").invoke(pl) : null;
+            if (inv == null) return false;
+            if (is121) inv.getClass().getField("k").setInt(inv, slot); else inv.getClass().getMethod("setSelectedSlot", int.class).invoke(inv, slot);
+            return true;
+        } catch (Throwable ignored) { return false; }
+    }
     private static void markDirty(Object mc, int sx, int sy, int sz, boolean is121) {
         if (mc != null) try { Object lr = mc.getClass().getField(is121 ? "f" : "levelRenderer").get(mc); if (lr != null) lr.getClass().getMethod(is121 ? "a" : "setSectionDirtyWithNeighbors", int.class, int.class, int.class).invoke(lr, sx, sy, sz); } catch (Throwable ignored) {}
     }
-    private static void teleport(Object mc, Object srv, double x, double y, double z, boolean is121) {
+    private static void teleportServer(Object srv, double x, double y, double z, boolean hDim, int dim, boolean hRot, float yaw, float pitch, int pid, boolean is121) {
         try {
-            if (mc != null) { Object pl = mc.getClass().getField(is121 ? "s" : "player").get(mc); if (pl != null) { pl.getClass().getMethod(is121 ? "c" : "teleportTo", double.class, double.class, double.class).invoke(pl, x, y, z); return; } }
-            if (srv != null) runServerCmd(srv, "tp @p " + x + " " + y + " " + z, is121);
+            Object plist = srv.getClass().getMethod(is121 ? "ah" : "getPlayerList").invoke(srv);
+            if (plist == null || !(plist.getClass().getMethod(is121 ? "t" : "getPlayers").invoke(plist) instanceof List<?> ps) || ps.isEmpty()) return;
+            Object sp = null;
+            if (pid != 0) for (Object pl : ps) if (pl != null && ((Number) pl.getClass().getMethod(is121 ? "an" : "getId").invoke(pl)).intValue() == pid) { sp = pl; break; }
+            if (sp == null) sp = ps.get(0); if (sp == null) return;
+            Object lvl = hDim ? resolveLevel(srv, dim, is121) : sp.getClass().getMethod(is121 ? "dO" : "level").invoke(sp);
+            Class<?> slC = c(srv.getClass().getClassLoader(), is121, "aqu", "net.minecraft.server.level.ServerLevel"); if (lvl == null || !slC.isInstance(lvl)) return;
+            float ry = hRot && Float.isFinite(yaw) ? yaw : ((Number) sp.getClass().getMethod(is121 ? "dE" : "getYRot").invoke(sp)).floatValue();
+            float rp = hRot && Float.isFinite(pitch) ? Math.max(-90f, Math.min(90f, pitch)) : ((Number) sp.getClass().getMethod(is121 ? "dG" : "getXRot").invoke(sp)).floatValue();
+            if (is121) sp.getClass().getMethod("a", slC, double.class, double.class, double.class, float.class, float.class).invoke(sp, lvl, x, y, z, ry, rp);
+            else sp.getClass().getMethod("teleportTo", slC, double.class, double.class, double.class, Set.class, float.class, float.class, boolean.class).invoke(sp, lvl, x, y, z, Set.of(), ry, rp, true);
         } catch (Throwable ignored) {}
     }
     private static Object singleplayerServer(Object mc, boolean is121) { if (mc == null) return null; try { return mc.getClass().getMethod(is121 ? "V" : "getSingleplayerServer").invoke(mc); } catch (Throwable ignored) { return null; } }
-    private static boolean runServerCmd(Object srv, String cmd, boolean is121) {
+    private boolean runServerCmd(Object srv, String cmd, boolean is121) {
         if (srv == null) return false;
         try {
-            Object cmds = srv.getClass().getMethod(is121 ? "aH" : "getCommands").invoke(srv), src = srv.getClass().getMethod(is121 ? "aI" : "createCommandSourceStack").invoke(srv);
-            cmds.getClass().getMethod(is121 ? "a" : "performPrefixedCommand", c(srv.getClass().getClassLoader(), is121, "et", "net.minecraft.commands.CommandSourceStack"), String.class).invoke(cmds, src, cmd);
-            return true;
+            Class<?> cssC = c(srv.getClass().getClassLoader(), is121, "et", "net.minecraft.commands.CommandSourceStack");
+            Object cmds = srv.getClass().getMethod(is121 ? "aH" : "getCommands").invoke(srv), src = cssC.getMethod(is121 ? "a" : "withSuppressedOutput").invoke(srv.getClass().getMethod(is121 ? "aI" : "createCommandSourceStack").invoke(srv));
+            cmds.getClass().getMethod(is121 ? "a" : "performPrefixedCommand", cssC, String.class).invoke(cmds, src, cmd);
+            serverExecCount++; return true;
         } catch (Throwable ignored) { return false; }
     }
     private static void sendClientMsg(Object mc, String text, boolean cmd, boolean is121) {

@@ -19,17 +19,20 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private final double[] mxBuf = new double[1], myBuf = new double[1];
     private final long[] prevKeys = new long[8];
     private int prevButtons, mcVer, readyFrames;
+    public int lastMoveFlags, lastBotKeys; public float lastBotYaw, lastBotPitch;
     private Object mc, cursorScreen, resConsume, resFail, invMat;
     private ClassLoader loader;
-    private boolean is121, handlesReady, glfwReady, splashDone, fboGlChecked;
+    private boolean is121, handlesReady, glfwReady, splashDone, fboGlChecked, virtualInputActive, prevBotAtk, prevBotUse;
     private long winHandle, frameIdx, lastFrameNs, lastWorldFrame;
 
     private Method mGetRt, mGetWin, mWinHandle, mWinW, mWinH, mWinSW, mWinSH, mWinScale;
-    private Method mRtColor, mRtDepth, mGlId, mWorldTime, mRain, mThunder, mSetScreen, mStop;
+    private Method mRtColor, mRtDepth, mGlId, mWorldTime, mRain, mThunder, mSetScreen, mStop, mStartAttack, mStartUse;
+    private Method mSetYRot, mSetXRot, mSetYHeadRot, mSetDelta, mGetAb, mAbFlySpd, mKeyDown;
     private Method mMatGet, mMatInv, mCamPos, mCamYaw, mCamPitch, mGetCam, mGetGameState, mTryGetDev, mDirectState, mGlFbo, mGlGetInt, mGlBindFbo;
     private Method mGlfwPos, mGlfwBtn, mGlfwKey, mGlfwGetMode, mGlfwSetMode;
-    private Field fRtFbo, fRtW, fRtH, fLevel, fOptions, fPause, fScreen, fOverlay, fGameRenderer;
+    private Field fRtFbo, fRtW, fRtH, fLevel, fPlayer, fOptions, fPause, fScreen, fOverlay, fGameRenderer, fAbMayfly, fAbFlying;
     private Field fVecX, fVecY, fVecZ, fLevelState, fCamState, fViewRot, fProjMat, fDepthFar;
+    private Field[] fBotKeys;
 
     public AdapterRegistry(NativeRuntime rt) {
         this.rt = rt; this.server = new HostServer(rt);
@@ -44,6 +47,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     @Override public void onNetC2S(Object pkt) { server.onNetC2S(pkt); }
     @Override public void onShutdown(Object mcInst) { content.stopAllVoices(); server.shutdown(); rt.shutdown(); }
     @Override public void onRegisterContent(int tag) { content.registerContent(tag == MC_1_21_1, loader); }
+    @Override public void initBlockState(Object b, int tag) { content.initBlockState(b, tag == MC_1_21_1); }
     @Override public byte[] queryAsset(long h) { return rt.queryBytes(QUERY_ASSET_BYTES, h); }
     @Override public byte[] queryClotSection(long s) { return rt.queryBytes(QUERY_CLOT_SECTION, s); }
     @Override public Object[] wrapPackSources(Object[] src, int tag) { return rt.hasClot() ? vpack.wrapSources(src, tag == MC_1_21_1) : src; }
@@ -78,9 +82,11 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         pollInput();
         rt.drainCommands((op, fl, p) -> {
             if (op == CMD_CURSOR) setCursorGrab(fl == 0);
-            else { content.handleCommand(op, fl, p, mc, server.getServer(), is121, winHandle); if (op == CMD_OPEN_SCREEN) setCursorGrab(false); }
+            else { content.handleCommand(op, fl, p, mc, server.getServer(), is121, winHandle); if (op == CMD_OPEN_SCREEN) setCursorGrab(content.activeScreenId == 0); }
         });
-        applyOut(rt.dispatchIfActive(HOOK_CLIENT_TICK));
+        int out = consumeFrameOut() | rt.dispatchIfActive(HOOK_CLIENT_TICK) | consumeFrameOut();
+        applyOut(out);
+        if (virtualInputActive && (out & OUT_MOVEMENT_OVERRIDE) == 0) releaseVirtualInput();
     }
 
     @Override
@@ -196,14 +202,15 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         if (handlesReady || mc == null) return;
         handlesReady = true; Class<?> c = mc.getClass();
         if (is121) {
-            mGetRt = findMethod(c, "h"); mGetWin = findMethod(c, "aM"); fLevel = findField(c, "r");
+            mGetRt = findMethod(c, "h"); mGetWin = findMethod(c, "aM"); fLevel = findField(c, "r"); fPlayer = findField(c, "s");
             fOptions = findField(c, "m"); fScreen = findField(c, "y"); fOverlay = findField(c, "aW");
             fGameRenderer = findField(c, "j"); mSetScreen = findMethod1(c, "a", "fod"); mStop = findMethod(c, "q");
+            mStartAttack = findDeclaredMethod(c, "bl"); mStartUse = findDeclaredMethod(c, "bm");
         } else {
-            mGetRt = findMethod(c, "getMainRenderTarget"); mGetWin = findMethod(c, "getWindow"); fLevel = findField(c, "level");
+            mGetRt = findMethod(c, "getMainRenderTarget"); mGetWin = findMethod(c, "getWindow"); fLevel = findField(c, "level"); fPlayer = findField(c, "player");
             fOptions = findField(c, "options"); fScreen = findField(c, "screen"); fOverlay = findField(c, "overlay");
             fGameRenderer = findField(c, "gameRenderer"); mSetScreen = findMethod1(c, "setScreen", "net.minecraft.client.gui.screens.Screen");
-            mStop = findMethod(c, "stop");
+            mStop = findMethod(c, "stop"); mStartAttack = findDeclaredMethod(c, "startAttack"); mStartUse = findDeclaredMethod(c, "startUseItem");
         }
         initGlfw();
     }
@@ -425,12 +432,79 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         } catch (Throwable ignored) {}
     }
 
-    private int applyOut(int flags) {
+    public boolean isVirtualInputActive() { return virtualInputActive; }
+    public int applyOut(int flags) {
         if ((flags & OUT_BAKE_ICONS) != 0) content.flushIconBakes(loader, mc, is121);
-        if ((flags & OUT_UNGRAB_CURSOR) != 0) setCursorGrab(false);
-        else if ((flags & OUT_GRAB_CURSOR) != 0) setCursorGrab(true);
+        if ((flags & OUT_UNGRAB_CURSOR) != 0) setCursorGrab(false); else if ((flags & OUT_GRAB_CURSOR) != 0) setCursorGrab(true);
+        boolean moveOvr = (flags & OUT_MOVEMENT_OVERRIDE) != 0; int mf = moveOvr ? rt.frame.get(INT_LE, HF_OUT_MOVE_FLAGS) : 0;
+        if (moveOvr) applyVirtualMovement(mf);
+        if ((flags & OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0) applyPlayerAngles(rt.frame.get(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH), rt.frame.get(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH + 4L));
         if ((flags & OUT_QUIT) != 0 && mStop != null && mc != null) try { mStop.invoke(mc); } catch (Throwable ignored) {}
         return flags;
+    }
+    private int consumeFrameOut() { int c = rt.frame.get(INT_LE, OFF_OUT_FLAGS), b = c & (OUT_MOVEMENT_OVERRIDE | OUT_SET_ANGLES); if (b != 0) rt.frame.set(INT_LE, OFF_OUT_FLAGS, c & ~b); return b; }
+    private boolean synthKey(int code) { int w = code >>> 6; return ((rt.frame.get(LONG_LE, OFF_KEY_BITMAP + w * 8L) & ~prevKeys[w]) & (1L << (code & 63))) != 0L; }
+    private void applyVirtualMovement(int mf) {
+        lastMoveFlags = mf;
+        try {
+            Object pl = getObj(fPlayer, mc);
+            if (pl != null) {
+                if (mSetYRot == null) bindPlayer(pl.getClass());
+                float fs = rt.frame.get(FLOAT_LE, HF_OUT_MOVE_FLY_SPEED);
+                if (((mf & (MOVE_ALLOW_FLIGHT | MOVE_FLYING)) != 0 || fs > 0f) && mGetAb != null) {
+                    Object ab = mGetAb.invoke(pl);
+                    if (ab != null) {
+                        if (fAbMayfly == null) { fAbMayfly = findField(ab.getClass(), is121 ? "c" : "mayfly"); fAbFlying = findField(ab.getClass(), is121 ? "b" : "flying"); mAbFlySpd = findMethodF(ab.getClass(), is121 ? "a" : "setFlyingSpeed"); }
+                        if ((mf & MOVE_ALLOW_FLIGHT) != 0 && fAbMayfly != null) fAbMayfly.setBoolean(ab, true);
+                        if ((mf & MOVE_FLYING) != 0 && fAbFlying != null) fAbFlying.setBoolean(ab, true);
+                        if (fs > 0f && Float.isFinite(fs) && mAbFlySpd != null) mAbFlySpd.invoke(ab, fs);
+                    }
+                }
+                if ((mf & MOVE_SET_THRUST) != 0 && mSetDelta != null) {
+                    float tx = rt.frame.get(FLOAT_LE, HF_OUT_MOVE_THRUST), ty = rt.frame.get(FLOAT_LE, HF_OUT_MOVE_THRUST + 4L), tz = rt.frame.get(FLOAT_LE, HF_OUT_MOVE_THRUST + 8L);
+                    if (Float.isFinite(tx) && Float.isFinite(ty) && Float.isFinite(tz)) mSetDelta.invoke(pl, (double) tx, (double) ty, (double) tz);
+                }
+            }
+            int mb = rt.frame.get(INT_LE, OFF_MOUSE_BUTTONS) & ~prevButtons;
+            int mask = (((mf & MOVE_FORWARD) != 0 || synthKey(87)) ? 1 : 0) | (((mf & MOVE_BACK) != 0 || synthKey(83)) ? 2 : 0) | (((mf & MOVE_LEFT) != 0 || synthKey(65)) ? 4 : 0) | (((mf & MOVE_RIGHT) != 0 || synthKey(68)) ? 8 : 0)
+                | (((mf & MOVE_JUMP) != 0 || synthKey(32)) ? 16 : 0) | (((mf & MOVE_SNEAK) != 0 || synthKey(340)) ? 32 : 0) | (((mf & MOVE_SPRINT) != 0 || synthKey(341)) ? 64 : 0) | (((mf & MOVE_ATTACK) != 0 || (mb & 1) != 0) ? 128 : 0) | (((mf & MOVE_USE) != 0 || (mb & 2) != 0) ? 256 : 0);
+            if (mask != 0 || virtualInputActive) { setBotKeys(mask, pl); virtualInputActive = (mask != 0); }
+            for (int s = 0; s < 9; s++) if (synthKey(49 + s)) { ContentBridge.selectHotbar(mc, s, is121); break; }
+        } catch (Throwable ignored) {}
+    }
+    private void setBotKeys(int mask, Object pl) throws Throwable {
+        lastBotKeys = mask; Object opt = getObj(fOptions, mc);
+        if (opt != null) {
+            if (fBotKeys == null) {
+                String[] ns = is121 ? new String[] { "w", "y", "x", "z", "A", "B", "C", "H", "G" } : new String[] { "keyUp", "keyDown", "keyLeft", "keyRight", "keyJump", "keyShift", "keySprint", "keyAttack", "keyUse" };
+                fBotKeys = new Field[9]; for (int i = 0; i < 9; i++) fBotKeys[i] = findField(opt.getClass(), ns[i]);
+            }
+            for (int i = 0; i < 9; i++) {
+                if (fBotKeys[i] == null) continue; Object km = fBotKeys[i].get(opt); if (km == null) continue;
+                if (mKeyDown == null) { mKeyDown = fBotKeys[i].getType().getMethod(is121 ? "a" : "setDown", boolean.class); mKeyDown.setAccessible(true); }
+                mKeyDown.invoke(km, (mask & (1 << i)) != 0);
+            }
+        }
+        boolean atk = (mask & 128) != 0, use = (mask & 256) != 0;
+        if (pl != null && getObj(fScreen, mc) == null) { if (atk && !prevBotAtk && mStartAttack != null) mStartAttack.invoke(mc); if (use && !prevBotUse && mStartUse != null) mStartUse.invoke(mc); }
+        prevBotAtk = atk; prevBotUse = use;
+    }
+    private void releaseVirtualInput() {
+        virtualInputActive = false; try { setBotKeys(0, null); } catch (Throwable ignored) {}
+        for (int i = 0; i < 8; i++) rt.frame.set(LONG_LE, OFF_KEY_BITMAP + i * 8L, prevKeys[i]);
+        rt.frame.set(INT_LE, OFF_MOUSE_BUTTONS, prevButtons);
+    }
+    private void applyPlayerAngles(float yaw, float pitch) {
+        if (!Float.isFinite(yaw) || !Float.isFinite(pitch)) return;
+        float p = Math.max(-90f, Math.min(90f, pitch)); lastBotYaw = yaw; lastBotPitch = p;
+        try {
+            Object pl = getObj(fPlayer, mc); if (pl == null) return; if (mSetYRot == null) bindPlayer(pl.getClass());
+            if (mSetYRot != null) mSetYRot.invoke(pl, yaw); if (mSetXRot != null) mSetXRot.invoke(pl, p); if (mSetYHeadRot != null) mSetYHeadRot.invoke(pl, yaw);
+        } catch (Throwable ignored) {}
+    }
+    private void bindPlayer(Class<?> pc) {
+        mSetYRot = findMethodF(pc, is121 ? "t" : "setYRot"); mSetXRot = findMethodF(pc, is121 ? "u" : "setXRot"); mSetYHeadRot = findMethodF(pc, is121 ? "o" : "setYHeadRot"); mGetAb = findMethod(pc, is121 ? "fZ" : "getAbilities");
+        try { mSetDelta = pc.getMethod(is121 ? "n" : "setDeltaMovement", double.class, double.class, double.class); mSetDelta.setAccessible(true); } catch (Throwable ignored) {}
     }
 
     private void setCursorGrab(boolean grab) {
@@ -476,6 +550,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     }
 
     private static Method findMethod(Class<?> c, String n) { try { Method m = c.getMethod(n); m.setAccessible(true); return m; } catch (Throwable ignored) { return null; } }
+    private static Method findDeclaredMethod(Class<?> c, String n) { for (Class<?> k = c; k != null; k = k.getSuperclass()) { try { Method m = k.getDeclaredMethod(n); m.setAccessible(true); return m; } catch (NoSuchMethodException ignored) {} } return null; }
     private static Method findMethodF(Class<?> c, String n) { try { Method m = c.getMethod(n, float.class); m.setAccessible(true); return m; } catch (Throwable ignored) { return null; } }
     private static Method findMethod1(Class<?> c, String n, String p) {
         for (Method m : c.getMethods()) if (m.getName().equals(n) && m.getParameterCount() == 1 && m.getParameterTypes()[0].getName().equals(p)) { m.setAccessible(true); return m; }

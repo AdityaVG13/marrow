@@ -4,6 +4,8 @@ namespace importer
 // Only strictly allowed entries are ever decompressed; forbidden entries are
 // counted and never read or written into the resulting `.clot` image.
 
+priv const ATLAS_PNG_DEFLATE_LEVEL: u8 = 4u8
+
 /// Compiled output produced by `compile_archive_to_clot`.
 pub struct ImportOutput {
     /// Complete BLAKE3-256-verified `.clot` binary image.
@@ -21,59 +23,71 @@ priv struct DecodedSprite {
     pub pixels: Vec<u8>,
 }
 
-priv fn merge_mloc_into(mut dst: text.LocaleBuilder, raw: [u8]) -> u32 {
-    let nbytes: u64 = raw.len()
-    if nbytes < text.LOCALE_HEADER_BYTES {
-        return 0u32
-    }
-    if std.bytes.load_u32_le(raw, 0u64) != text.LOCALE_MAGIC {
-        return 0u32
-    }
-    if std.bytes.load_u32_le(raw, 4u64) != text.LOCALE_VERSION {
-        return 0u32
-    }
-    let count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
-    let pool_len: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
-    let table_bytes: u64 = count * MLOC_ENTRY_BYTES
-    if table_bytes > nbytes - text.LOCALE_HEADER_BYTES {
-        return 0u32
-    }
-    let pool_start: u64 = text.LOCALE_HEADER_BYTES + table_bytes
-    if pool_len > nbytes - pool_start {
-        return 0u32
-    }
+priv struct StandaloneSprite {
+    pub canon: str,
+    pub width: u32,
+    pub height: u32,
+}
 
-    let merged: u64 = 0u64
-    let i: u64 = 0u64
-    while i < count {
-        let off: u64 = text.LOCALE_HEADER_BYTES + i * MLOC_ENTRY_BYTES
-        let key_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
-        let key_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
-        let val_off: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
-        let val_len: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
-        if key_off <= pool_len
-            && key_len <= pool_len - key_off
-            && val_off <= pool_len
-            && val_len <= pool_len - val_off
-        {
-            let k_slice: [u8] = raw[pool_start + key_off..pool_start + key_off + key_len]
-            let v_slice: [u8] = raw[pool_start + val_off..pool_start + val_off + val_len]
-            match try_slice_to_str(k_slice) {
-                .Some(k_str) => {
-                    match try_slice_to_str(v_slice) {
-                        .Some(v_str) => {
-                            dst.add(k_str, v_str)
-                            merged += 1u64
-                        },
-                        .None => (),
-                    }
-                },
-                .None => (),
+priv struct PackedPage {
+    pub packed: mesh.PackedAtlas,
+    pub padding: u32,
+    pub extrude: u32,
+}
+
+priv fn push_png_chunk(mut o: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    o.push_u32_be(data.len().to_u32())
+    o.push_bytes(kind)
+    if data.len() > 0u64 {
+        o.push_bytes(data)
+    }
+    let c: u32 = std.hash.crc32_from(std.hash.crc32_from(0u32, kind), data)
+    o.push_u32_be(c)
+}
+
+/// Encodes straight-alpha RGBA8 pixels (`w * h * 4` bytes, row-major) into a
+/// standard DEFLATE-compressed RGBA8 PNG (RFC 1950 zlib `IDAT`, IEEE CRC-32).
+pub fn encode_atlas_png_rgba8(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    let row_bytes: u64 = wu * 4u64
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hu * (row_bytes + 1u64))
+    let y: u64 = 0u64
+    while y < hu {
+        raw.push_byte(0u8)
+        let at: u64 = y * row_bytes
+        if row_bytes > 0u64 && at + row_bytes <= rgba.len() {
+            raw.push_bytes(rgba[at..at + row_bytes])
+        } else if row_bytes > 0u64 {
+            let x: u64 = 0u64
+            while x < row_bytes {
+                let v: u8 = if at + x < rgba.len() { rgba[at + x] } else { 0u8 }
+                raw.push_byte(v)
+                x += 1u64
             }
         }
-        i += 1u64
+        y += 1u64
     }
-    saturating_u32(merged)
+    let z: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), ATLAS_PNG_DEFLATE_LEVEL)
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13u64)
+    hdr.push_u32_be(w)
+    hdr.push_u32_be(h)
+    hdr.push_bytes(b"\x08\x06\x00\x00\x00")
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(z.len() + 64u64)
+    o.push_bytes([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
+    push_png_chunk(mut o, b"IHDR", hdr.view_of())
+    push_png_chunk(mut o, b"IDAT", z.view_of())
+    push_png_chunk(mut o, b"IEND", [])
+    std.bytes.Bytes.into_vec(move o)
+}
+
+/// Looks up and decodes a DEFLATE-compressed packed atlas PNG stored in `SECT_ASSET_VFS`
+/// (for example `ATLAS_PNG_PATH` or `"marrow/atlas_0.png"`).
+pub fn load_atlas_page_rgba8(clot_raw: [u8], asset_path: str) -> Option<image.RgbaImage> {
+    match pack.lookup_asset(clot_raw, asset_path) {
+        .None => .None,
+        .Some(png) => try_decode_png(png),
+    }
 }
 
 priv fn try_decode_png(data: [u8]) -> Option<image.RgbaImage> {
@@ -92,6 +106,22 @@ priv fn try_auto_pack(
 ) -> Option<mesh.PackedAtlas> {
     try {
         .Some(mesh.auto_pack(specs, padding, extrude, max_dim)?)
+    } catch {
+        e => {
+            let _ = e
+            .None
+        },
+    }
+}
+
+priv fn try_new_maxrects(
+    width: u32,
+    height: u32,
+    padding: u32,
+    extrude: u32,
+) -> Option<mesh.MaxRectsBin> {
+    try {
+        .Some(mesh.MaxRectsBin.new(width, height, padding, extrude)?)
     } catch {
         e => {
             let _ = e
@@ -119,47 +149,176 @@ priv fn try_blit_sprite(
     }
 }
 
+priv fn spec_cmp_desc(a: mesh.SpriteSpec, b: mesh.SpriteSpec) -> i32 {
+    let ma: u32 = if a.w > a.h { a.w } else { a.h }
+    let mb: u32 = if b.w > b.h { b.w } else { b.h }
+    if ma > mb {
+        return -1i32
+    }
+    if ma < mb {
+        return 1i32
+    }
+    let aa: u64 = a.w.to_u64() * a.h.to_u64()
+    let ab: u64 = b.w.to_u64() * b.h.to_u64()
+    if aa > ab {
+        return -1i32
+    }
+    if aa < ab {
+        return 1i32
+    }
+    if a.id < b.id {
+        -1i32
+    } else if a.id > b.id {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn sift_down_specs(specs: [mesh.SpriteSpec], mut order: Vec<u64>, start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = root
+        if spec_cmp_desc(specs[order[swap_idx]], specs[order[left]]) < 0i32 {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && spec_cmp_desc(specs[order[swap_idx]], specs[order[right]]) < 0i32 {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_spec_indices_desc(specs: [mesh.SpriteSpec]) -> Vec<u64> {
+    let n: u64 = specs.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n < 2u64 {
+        return order
+    }
+    let start: u64 = n / 2u64
+    loop {
+        start -= 1u64
+        sift_down_specs(specs, mut order, start, n)
+        if start == 0u64 {
+            break
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: u64 = order[end]
+        order[end] = order[0u64]
+        order[0u64] = tmp
+        sift_down_specs(specs, mut order, 0u64, end)
+        end -= 1u64
+    }
+    order
+}
+
 priv fn build_atlas_manifest_json(
     sprites: [DecodedSprite],
-    packed: mesh.PackedAtlas,
-    padding: u32,
-    extrude: u32,
+    pages: [PackedPage],
+    standalone: [StandaloneSprite],
 ) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + packed.rects.len() * 128u64)
-    out.push_str("{\"width\":")
-    push_u64_dec(mut out, packed.width.to_u64())
-    out.push_str(",\"height\":")
-    push_u64_dec(mut out, packed.height.to_u64())
-    out.push_str(",\"padding\":")
-    push_u64_dec(mut out, padding.to_u64())
-    out.push_str(",\"extrude\":")
-    push_u64_dec(mut out, extrude.to_u64())
-    out.push_str(",\"sprites\":[")
+    let page_count: u32 = saturating_u32(pages.len())
+    let first_w: u32 = if pages.len() > 0u64 { pages[0u64].packed.width } else { 0u32 }
+    let first_h: u32 = if pages.len() > 0u64 { pages[0u64].packed.height } else { 0u32 }
+    let first_pad: u32 = if pages.len() > 0u64 { pages[0u64].padding } else { 0u32 }
+    let first_ext: u32 = if pages.len() > 0u64 { pages[0u64].extrude } else { 0u32 }
+    let first_asset: str = if pages.len() > 0u64 { atlas_page_asset_path(0u32, page_count) } else { "" }
 
-    // Emit sprites in deterministic ascending sprite ID (canonical path) order.
-    let rn: u64 = packed.rects.len()
-    let id_to_rect: Vec<u64> = Vec.filled<u64>(sprites.len(), rn)
-    let ri: u64 = 0u64
-    while ri < rn {
-        let sid: u64 = packed.rects[ri].id.to_u64()
-        if sid < sprites.len() {
-            id_to_rect[sid] = ri
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        160u64 + pages.len() * 128u64 + sprites.len() * 144u64 + standalone.len() * 112u64,
+    )
+    out.push_str("{\"width\":")
+    push_u64_dec(mut out, first_w.to_u64())
+    out.push_str(",\"height\":")
+    push_u64_dec(mut out, first_h.to_u64())
+    out.push_str(",\"padding\":")
+    push_u64_dec(mut out, first_pad.to_u64())
+    out.push_str(",\"extrude\":")
+    push_u64_dec(mut out, first_ext.to_u64())
+    out.push_str(",\"encoding\":\"png-deflate\",\"asset\":")
+    push_json_escaped(mut out, first_asset)
+    out.push_str(",\"pages\":[")
+
+    let pi: u64 = 0u64
+    while pi < pages.len() {
+        if pi > 0u64 {
+            out.push_byte(',')
         }
-        ri += 1u64
+        let pidx: u32 = pi.to_u32()
+        let pname: str = atlas_page_name(pidx, page_count)
+        let passet: str = atlas_page_asset_path(pidx, page_count)
+        out.push_str("{\"index\":")
+        push_u64_dec(mut out, pi)
+        out.push_str(",\"name\":")
+        push_json_escaped(mut out, pname)
+        out.push_str(",\"asset\":")
+        push_json_escaped(mut out, passet)
+        out.push_str(",\"width\":")
+        push_u64_dec(mut out, pages[pi].packed.width.to_u64())
+        out.push_str(",\"height\":")
+        push_u64_dec(mut out, pages[pi].packed.height.to_u64())
+        out.push_str(",\"padding\":")
+        push_u64_dec(mut out, pages[pi].padding.to_u64())
+        out.push_str(",\"extrude\":")
+        push_u64_dec(mut out, pages[pi].extrude.to_u64())
+        out.push_str(",\"encoding\":\"png-deflate\"}")
+        pi += 1u64
+    }
+
+    out.push_str("],\"sprites\":[")
+
+    // Map each sprite ID to `(page_index, rect_index)` for deterministic ascending ID emission.
+    let sn: u64 = sprites.len()
+    let id_page: Vec<u64> = Vec.filled<u64>(sn, pages.len())
+    let id_rect: Vec<u64> = Vec.filled<u64>(sn, 0u64)
+    let p: u64 = 0u64
+    while p < pages.len() {
+        let ri: u64 = 0u64
+        while ri < pages[p].packed.rects.len() {
+            let sid: u64 = pages[p].packed.rects[ri].id.to_u64()
+            if sid < sn {
+                id_page[sid] = p
+                id_rect[sid] = ri
+            }
+            ri += 1u64
+        }
+        p += 1u64
     }
 
     let first: bool = true
     let sid: u64 = 0u64
-    while sid < sprites.len() {
-        let pos: u64 = id_to_rect[sid]
-        if pos < rn {
-            let r: mesh.AtlasRect = packed.rects[pos]
+    while sid < sn {
+        let pg: u64 = id_page[sid]
+        if pg < pages.len() {
+            let r: mesh.AtlasRect = pages[pg].packed.rects[id_rect[sid]]
+            let pw: u32 = pages[pg].packed.width
+            let ph: u32 = pages[pg].packed.height
             if !first {
                 out.push_byte(',')
             }
             first = false
             out.push_str("{\"id\":")
             push_u64_dec(mut out, r.id.to_u64())
+            out.push_str(",\"page\":")
+            push_u64_dec(mut out, pg)
             out.push_str(",\"path\":")
             push_json_escaped(mut out, sprites[sid].canon)
             out.push_str(",\"x\":")
@@ -171,98 +330,239 @@ priv fn build_atlas_manifest_json(
             out.push_str(",\"h\":")
             push_u64_dec(mut out, r.h.to_u64())
             out.push_str(",\"u0\":")
-            push_uv6(mut out, r.x, packed.width)
+            push_uv6(mut out, r.x, pw)
             out.push_str(",\"v0\":")
-            push_uv6(mut out, r.y, packed.height)
+            push_uv6(mut out, r.y, ph)
             out.push_str(",\"u1\":")
-            push_uv6(mut out, r.x + r.w, packed.width)
+            push_uv6(mut out, r.x + r.w, pw)
             out.push_str(",\"v1\":")
-            push_uv6(mut out, r.y + r.h, packed.height)
+            push_uv6(mut out, r.y + r.h, ph)
             out.push_byte('}')
         }
         sid += 1u64
     }
 
+    out.push_str("],\"standalone\":[")
+    let si: u64 = 0u64
+    while si < standalone.len() {
+        if si > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"path\":")
+        push_json_escaped(mut out, standalone[si].canon)
+        out.push_str(",\"width\":")
+        push_u64_dec(mut out, standalone[si].width.to_u64())
+        out.push_str(",\"height\":")
+        push_u64_dec(mut out, standalone[si].height.to_u64())
+        out.push_str(",\"asset\":")
+        push_json_escaped(mut out, standalone[si].canon)
+        out.push_byte('}')
+        si += 1u64
+    }
     out.push_str("]}")
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_sprites_multipage(
+    specs: [mesh.SpriteSpec],
+    max_atlas_dim: u32,
+    mut pages: Vec<PackedPage>,
+    mut overflow: Vec<u64>,
+) {
+    let n: u64 = specs.len()
+    if n == 0u64 {
+        return
+    }
+    if max_atlas_dim == 0u32 {
+        let i: u64 = 0u64
+        while i < n {
+            overflow.push(specs[i].id.to_u64())
+            i += 1u64
+        }
+        return
+    }
+
+    // Fast path: fit everything into one page (retrying without padding/extrude for exact-fit edges).
+    let used_padding: u32 = ATLAS_PADDING
+    let used_extrude: u32 = ATLAS_EXTRUDE
+    let single_opt: Option<mesh.PackedAtlas> = match try_auto_pack(specs, ATLAS_PADDING, ATLAS_EXTRUDE, max_atlas_dim) {
+        .Some(p) => .Some(move p),
+        .None => {
+            used_padding = 0u32
+            used_extrude = 0u32
+            try_auto_pack(specs, 0u32, 0u32, max_atlas_dim)
+        },
+    }
+    match single_opt {
+        .Some(p) => {
+            pages.push(PackedPage {
+                packed: move p,
+                padding: used_padding,
+                extrude: used_extrude,
+            })
+            return
+        },
+        .None => (),
+    }
+
+    // Multi-page packing: largest-first greedy MaxRects fill with per-page power-of-two shrink-fit.
+    let order: Vec<u64> = sort_spec_indices_desc(specs)
+    let placed: Vec<bool> = Vec.filled<bool>(n, false)
+    let remaining: u64 = n
+    let max64: u64 = max_atlas_dim.to_u64()
+    let ext2: u64 = ATLAS_EXTRUDE.to_u64() * 2u64
+
+    let oi: u64 = 0u64
+    while oi < n {
+        let sp: mesh.SpriteSpec = specs[order[oi]]
+        if sp.w.to_u64() > max64 || sp.h.to_u64() > max64 {
+            placed[oi] = true
+            remaining -= 1u64
+            overflow.push(sp.id.to_u64())
+        }
+        oi += 1u64
+    }
+
+    while remaining > 0u64 {
+        let seed_oi: u64 = 0u64
+        while seed_oi < n && placed[seed_oi] {
+            seed_oi += 1u64
+        }
+        if seed_oi >= n {
+            break
+        }
+        let seed: mesh.SpriteSpec = specs[order[seed_oi]]
+        let pad: u32 = ATLAS_PADDING
+        let ext: u32 = ATLAS_EXTRUDE
+        if seed.w.to_u64() + ext2 > max64 || seed.h.to_u64() + ext2 > max64 {
+            pad = 0u32
+            ext = 0u32
+        }
+        let bin: mesh.MaxRectsBin = match try_new_maxrects(max_atlas_dim, max_atlas_dim, pad, ext) {
+            .Some(b) => move b,
+            .None => {
+                placed[seed_oi] = true
+                remaining -= 1u64
+                overflow.push(seed.id.to_u64())
+                continue
+            },
+        }
+        let page_specs: Vec<mesh.SpriteSpec> = Vec.new<mesh.SpriteSpec>()
+        let page_rects: Vec<mesh.AtlasRect> = Vec.new<mesh.AtlasRect>()
+        let scan: u64 = seed_oi
+        while scan < n {
+            if !placed[scan] {
+                let sp: mesh.SpriteSpec = specs[order[scan]]
+                match bin.insert(sp.id, sp.w, sp.h) {
+                    .Some(r) => {
+                        placed[scan] = true
+                        remaining -= 1u64
+                        page_specs.push(sp)
+                        page_rects.push(r)
+                    },
+                    .None => (),
+                }
+            }
+            scan += 1u64
+        }
+        if page_specs.len() == 0u64 {
+            placed[seed_oi] = true
+            remaining -= 1u64
+            overflow.push(seed.id.to_u64())
+            continue
+        }
+        let shrunk: mesh.PackedAtlas = match try_auto_pack(page_specs.view_of(), pad, ext, max_atlas_dim) {
+            .Some(p) => move p,
+            .None => mesh.PackedAtlas {
+                width: max_atlas_dim,
+                height: max_atlas_dim,
+                rects: move page_rects,
+            },
+        }
+        pages.push(PackedPage {
+            packed: move shrunk,
+            padding: pad,
+            extrude: ext,
+        })
+    }
 }
 
 priv fn pack_and_attach_sprites(
     mut clot: pack.ClotBuilder,
     sprites: [DecodedSprite],
     specs: [mesh.SpriteSpec],
+    standalone: [StandaloneSprite],
     max_atlas_dim: u32,
     mut warnings: Vec<str>,
 ) -> (u32, u32) {
-    if sprites.len() == 0u64 {
-        return (0u32, 0u32)
-    }
+    let pages: Vec<PackedPage> = Vec.new<PackedPage>()
+    let overflow: Vec<u64> = Vec.new<u64>()
+    pack_sprites_multipage(specs, max_atlas_dim, mut pages, mut overflow)
 
-    let used_padding: u32 = ATLAS_PADDING
-    let used_extrude: u32 = ATLAS_EXTRUDE
-    let packed_opt: Option<mesh.PackedAtlas> = if max_atlas_dim > 0u32 {
-        match try_auto_pack(specs, ATLAS_PADDING, ATLAS_EXTRUDE, max_atlas_dim) {
-            .Some(p) => .Some(move p),
-            .None => {
-                used_padding = 0u32
-                used_extrude = 0u32
-                try_auto_pack(specs, 0u32, 0u32, max_atlas_dim)
-            },
-        }
-    } else {
-        .None
-    }
-
-    match packed_opt {
-        .Some(packed) => {
-            let aw: u32 = packed.width
-            let ah: u32 = packed.height
-            let px_bytes: u64 = aw.to_u64() * ah.to_u64() * 4u64
-            let atlas_buf: Vec<u8> = Vec.filled<u8>(px_bytes, 0u8)
-            let dst: [u8] = atlas_buf.view_of_mut()
-            let i: u64 = 0u64
-            while i < packed.rects.len() {
-                let r: mesh.AtlasRect = packed.rects[i]
-                let sid: u64 = r.id.to_u64()
-                if sid < sprites.len() {
-                    let ok: bool = try_blit_sprite(
-                        mut dst,
-                        aw,
-                        ah,
-                        sprites[sid].pixels.view_of(),
-                        r,
-                        used_extrude,
-                    )
-                    if !ok {
-                        warnings.push(concat_two("failed to blit sprite: ", sprites[sid].canon))
-                    }
-                }
-                i += 1u64
-            }
-            clot.add_tex_rgba8(ATLAS_TEX_NAME, aw, ah, atlas_buf.view_of())
-            let manifest: Vec<u8> = build_atlas_manifest_json(
-                sprites,
-                packed,
-                used_padding,
-                used_extrude,
-            )
-            clot.add_asset(ATLAS_MANIFEST_PATH, manifest.view_of())
-            (aw, ah)
-        },
-        .None => {
-            warnings.push("atlas packing overflow: stored decoded textures individually in SECT_TEX_ATLAS")
-            let i: u64 = 0u64
-            while i < sprites.len() {
-                clot.add_tex_rgba8(
-                    sprites[i].canon,
-                    sprites[i].width,
-                    sprites[i].height,
-                    sprites[i].pixels.view_of(),
+    let page_count: u32 = saturating_u32(pages.len())
+    let pi: u64 = 0u64
+    while pi < pages.len() {
+        let aw: u32 = pages[pi].packed.width
+        let ah: u32 = pages[pi].packed.height
+        let ext: u32 = pages[pi].extrude
+        let px_bytes: u64 = aw.to_u64() * ah.to_u64() * 4u64
+        let atlas_buf: Vec<u8> = Vec.filled<u8>(px_bytes, 0u8)
+        let dst: [u8] = atlas_buf.view_of_mut()
+        let ri: u64 = 0u64
+        while ri < pages[pi].packed.rects.len() {
+            let r: mesh.AtlasRect = pages[pi].packed.rects[ri]
+            let sid: u64 = r.id.to_u64()
+            if sid < sprites.len() {
+                let ok: bool = try_blit_sprite(
+                    mut dst,
+                    aw,
+                    ah,
+                    sprites[sid].pixels.view_of(),
+                    r,
+                    ext,
                 )
-                i += 1u64
+                if !ok {
+                    warnings.push(concat_two("failed to blit sprite: ", sprites[sid].canon))
+                }
             }
-            (0u32, 0u32)
-        },
+            ri += 1u64
+        }
+        let png_bytes: Vec<u8> = encode_atlas_png_rgba8(aw, ah, atlas_buf.view_of())
+        let asset_path: str = atlas_page_asset_path(pi.to_u32(), page_count)
+        clot.add_asset(asset_path, png_bytes.view_of())
+        pi += 1u64
+    }
+
+    if overflow.len() > 0u64 {
+        warnings.push("atlas packing overflow: stored decoded textures individually in SECT_TEX_ATLAS")
+        let oi: u64 = 0u64
+        while oi < overflow.len() {
+            let sid: u64 = overflow[oi]
+            if sid < sprites.len() {
+                clot.add_tex_rgba8(
+                    sprites[sid].canon,
+                    sprites[sid].width,
+                    sprites[sid].height,
+                    sprites[sid].pixels.view_of(),
+                )
+            }
+            oi += 1u64
+        }
+    }
+
+    if pages.len() > 0u64 || standalone.len() > 0u64 {
+        let manifest: Vec<u8> = build_atlas_manifest_json(
+            sprites,
+            pages.view_of(),
+            standalone,
+        )
+        clot.add_asset(ATLAS_MANIFEST_PATH, manifest.view_of())
+    }
+
+    if pages.len() > 0u64 {
+        (pages[0u64].packed.width, pages[0u64].packed.height)
+    } else {
+        (0u32, 0u32)
     }
 }
 
@@ -271,9 +571,15 @@ priv fn pack_and_attach_sprites(
 ///
 /// - Automatically strips an optional GitHub `<repo>-<sha>/` top-level wrapper directory.
 /// - Never decompresses or includes excluded entries; counts them in `report.excluded_count`.
+/// - Merges colliding `lang/*.json` / `*.lang`, `data/<ns>/tags/**/*.json`, and
+///   `data/<ns>/data_maps/**/*.json` files deterministically across source and generated trees.
+/// - Prefers `src/generated/` / `src/generated_resources/` over `src/main/` for colliding
+///   non-mergeable assets (such as `blockstates/*.json` and `models/*.json`).
 /// - Compiles allowed `en_us.json` (and `en_us.lang`) tables into `.clot` `SECT_LOCALIZATION` (`13`).
-/// - Decodes allowed `textures/**/*.png` images and packs them into an RGBA8 atlas in
-///   `SECT_TEX_ATLAS` (`7`) plus `ATLAS_MANIFEST_PATH` in `SECT_ASSET_VFS` (`4`).
+/// - Decodes allowed `textures/**/*.png` images: sprites up to `ATLAS_MAX_SPRITE_DIM` (`256x256`)
+///   are packed into one or more DEFLATE-compressed PNG atlas pages (`ATLAS_PNG_PATH` or
+///   `marrow/atlas_0.png`, `marrow/atlas_1.png`, ...) in `SECT_ASSET_VFS` (`4`) with
+///   `ATLAS_MANIFEST_PATH`; larger standalone sheets are stored directly as PNGs in `SECT_ASSET_VFS`.
 /// - Stores allowed models, blockstates, recipes, tags, sounds, metadata, and generated
 ///   `THIRD_PARTY_LICENSES.md` normalized inside `SECT_ASSET_VFS` (`4`).
 pub fn compile_archive_to_clot(
@@ -286,7 +592,6 @@ pub fn compile_archive_to_clot(
     let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
     let plan: ImportPlan = plan_open_archive(kind, zip_bytes, arch)
     let report: ImportReport = move plan.report
-    let included_total: u32 = plan.included_total
 
     let max_entry_bytes: u64 = if max_total_uncomp < DEFAULT_MAX_ENTRY_BYTES {
         max_total_uncomp
@@ -302,19 +607,39 @@ pub fn compile_archive_to_clot(
     let locale_entries_merged: u64 = 0u64
     let sprites: Vec<DecodedSprite> = Vec.new<DecodedSprite>()
     let specs: Vec<mesh.SpriteSpec> = Vec.new<mesh.SpriteSpec>()
+    let standalone: Vec<StandaloneSprite> = Vec.new<StandaloneSprite>()
 
     let i: u64 = 0u64
     while i < plan.entries.len() {
         let item_idx: u64 = plan.entries[i].entry_idx
         let canon: str = plan.entries[i].canon.clone()
         let ak: AssetKind = plan.entries[i].kind
+        let mode: MergeMode = plan.entries[i].merge_mode
+        let has_extras: bool = plan.entries[i].extra_idxs.len() > 0u64
         let e: zip.ZipEntry = arch.entries[item_idx]
         let data: Vec<u8> = zip.read_entry(zip_bytes, e, max_entry_bytes, DEFAULT_MAX_RATIO)?
 
-        match ak {
-            .TexturePng => {
-                match try_decode_png(data.view_of()) {
-                    .Some(img) => {
+        if ak == .TexturePng {
+            match try_decode_png(data.view_of()) {
+                .Some(img) => {
+                    if img.width > ATLAS_MAX_SPRITE_DIM || img.height > ATLAS_MAX_SPRITE_DIM {
+                        let px_count: u64 = img.width.to_u64() * img.height.to_u64()
+                        if data.len() > px_count * 2u64 {
+                            let reenc: Vec<u8> = encode_atlas_png_rgba8(img.width, img.height, img.pixels.view_of())
+                            if reenc.len() < data.len() {
+                                clot.add_asset(canon, reenc.view_of())
+                            } else {
+                                clot.add_asset(canon, data.view_of())
+                            }
+                        } else {
+                            clot.add_asset(canon, data.view_of())
+                        }
+                        standalone.push(StandaloneSprite {
+                            canon: move canon,
+                            width: img.width,
+                            height: img.height,
+                        })
+                    } else {
                         let sid: u32 = saturating_u32(sprites.len())
                         specs.push(mesh.SpriteSpec {
                             id: sid,
@@ -327,22 +652,50 @@ pub fn compile_archive_to_clot(
                             height: img.height,
                             pixels: move img.pixels,
                         })
-                    },
-                    .None => {
-                        if report.included_textures > 0u32 {
-                            report.included_textures -= 1u32
-                        }
-                        if included_total > 0u32 {
-                            included_total -= 1u32
-                        }
-                        report.warnings.push(concat_two("skipped malformed PNG: ", canon))
-                    },
+                    }
+                },
+                .None => {
+                    if report.included_textures > 0u32 {
+                        report.included_textures -= 1u32
+                    }
+                    if report.included_total > 0u32 {
+                        report.included_total -= 1u32
+                    }
+                    report.failed_pngs += 1u32
+                    let reason: str = image.decode_png_reason(data.view_of())
+                    report.warnings.push(concat_two(concat_two("skipped PNG: ", canon), concat_two(" (", concat_two(reason, ")"))))
+                },
+            }
+        } else if ak == .Lang {
+            let is_en_json: bool = ends_with_ascii_ci(canon, "/lang/en_us.json")
+            let is_en_17: bool = ends_with_ascii_ci(canon, "/lang/en_us.lang")
+            if has_extras && (mode == .MergeLangJson || mode == .MergeLang17) {
+                let files: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64 + plan.entries[i].extra_idxs.len())
+                let paths: Vec<str> = Vec.with_capacity<str>(1u64 + plan.entries[i].extra_idxs.len())
+                paths.push(sanitize_path_for_warning(zip.entry_name(zip_bytes, e)))
+                files.push(move data)
+                let ei: u64 = 0u64
+                while ei < plan.entries[i].extra_idxs.len() {
+                    let xe: zip.ZipEntry = arch.entries[plan.entries[i].extra_idxs[ei]]
+                    let xdata: Vec<u8> = zip.read_entry(zip_bytes, xe, max_entry_bytes, DEFAULT_MAX_RATIO)?
+                    paths.push(sanitize_path_for_warning(zip.entry_name(zip_bytes, xe)))
+                    files.push(move xdata)
+                    ei += 1u64
                 }
-            },
-            .Lang => {
+                let is_json: bool = mode == .MergeLangJson
+                let merged: (Vec<u8>, Vec<u8>) = merge_lang_files(
+                    files.view_of(),
+                    paths.view_of(),
+                    is_json,
+                    mut report.warnings,
+                )
+                clot.add_asset(canon, merged.0.view_of())
+                if is_en_json || is_en_17 {
+                    let added: u32 = merge_mloc_into(mut locale, merged.1.view_of())
+                    locale_entries_merged += added.to_u64()
+                }
+            } else {
                 clot.add_asset(canon, data.view_of())
-                let is_en_json: bool = ends_with_ascii_ci(canon, "/lang/en_us.json")
-                let is_en_17: bool = ends_with_ascii_ci(canon, "/lang/en_us.lang")
                 if is_en_json || is_en_17 {
                     match try_slice_to_str(data.view_of()) {
                         .None => report.warnings.push(concat_two("skipped non-UTF-8 lang: ", canon)),
@@ -357,10 +710,29 @@ pub fn compile_archive_to_clot(
                         },
                     }
                 }
-            },
-            _ => {
-                clot.add_asset(canon, data.view_of())
-            },
+            }
+        } else if has_extras && (mode == .MergeTagJson || mode == .MergeDataMapJson) {
+            let files: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64 + plan.entries[i].extra_idxs.len())
+            let paths: Vec<str> = Vec.with_capacity<str>(1u64 + plan.entries[i].extra_idxs.len())
+            paths.push(sanitize_path_for_warning(zip.entry_name(zip_bytes, e)))
+            files.push(move data)
+            let ei: u64 = 0u64
+            while ei < plan.entries[i].extra_idxs.len() {
+                let xe: zip.ZipEntry = arch.entries[plan.entries[i].extra_idxs[ei]]
+                let xdata: Vec<u8> = zip.read_entry(zip_bytes, xe, max_entry_bytes, DEFAULT_MAX_RATIO)?
+                paths.push(sanitize_path_for_warning(zip.entry_name(zip_bytes, xe)))
+                files.push(move xdata)
+                ei += 1u64
+            }
+            let merged_bytes: Vec<u8> = merge_tag_or_datamap_json(
+                files.view_of(),
+                paths.view_of(),
+                mode == .MergeDataMapJson,
+                mut report.warnings,
+            )
+            clot.add_asset(canon, merged_bytes.view_of())
+        } else {
+            clot.add_asset(canon, data.view_of())
         }
         i += 1u64
     }
@@ -369,6 +741,7 @@ pub fn compile_archive_to_clot(
         mut clot,
         sprites.view_of(),
         specs.view_of(),
+        standalone.view_of(),
         max_atlas_dim,
         mut report.warnings,
     )
@@ -377,7 +750,7 @@ pub fn compile_archive_to_clot(
 
     let license_md: str = render_third_party_license(
         profile,
-        included_total,
+        report.included_total,
         report.excluded_count,
     )
     clot.add_asset(LICENSE_ASSET_PATH, license_md)
