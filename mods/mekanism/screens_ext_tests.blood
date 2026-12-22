@@ -4,7 +4,7 @@ namespace mekanism
 // `storage.ContainerSession` slots & actions, `net.SyncSchema` / `SyncState` S2C+C2S round-trips,
 // `FormulaicAssemblicator` live actions, `Teleporter` / `QuantumEntangloporter`, `LogisticalSorter`,
 // `Configurator` 8 modes, `CardboardBox` `MTLV` wrap/unwrap, `GaugeDropper` 1,000 mB tank transfers,
-// `Robit` 5-tab & `Chargepad` spawning/docking, `MekaSuit` / `MekaTool` modules, `GeigerCounter` /
+// `Robit` 8-tab & `Chargepad` spawning/docking, `MekaSuit` / `MekaTool` modules, `GeigerCounter` /
 // `Dosimeter`, and 5-ore `HOOK_CHUNK_GEN` veins.
 
 priv fn set_make_mb(min_x: i32, min_y: i32, min_z: i32, sx: u32, sy: u32, sz: u32, valves: u32) -> graph.MbResult {
@@ -154,8 +154,14 @@ test "screens_ext_schemas_and_sessions_metadata" {
     assert mek_ext_robit_slot_visible(.Crafting, MSE_ROBIT_SLOT_CRAFT_OUT)
     assert !mek_ext_robit_slot_visible(.Crafting, MSE_ROBIT_SLOT_INV_START)
     assert mek_ext_robit_slot_visible(.Inventory, MSE_ROBIT_SLOT_INV_START + 26u16)
-    assert mek_ext_robit_slot_visible(.Smelting, MSE_ROBIT_SLOT_SMELT_FUEL)
+    assert mek_ext_robit_slot_visible(.Smelting, MSE_ROBIT_SLOT_SMELT_IN)
+    assert !mek_ext_robit_slot_visible(.Smelting, MSE_ROBIT_SLOT_SMELT_FUEL)
+    assert mek_ext_robit_slot_visible(.Smelting, MSE_ROBIT_SLOT_SMELT_OUT)
     assert mek_ext_robit_slot_visible(.Repair, MSE_ROBIT_SLOT_REPAIR_OUT)
+    assert mek_ext_robit_panel_slot_visible(.Security, MSE_ROBIT_SLOT_PLAYER_START)
+    assert !mek_ext_robit_panel_slot_visible(.Security, MSE_ROBIT_SLOT_SMELT_IN)
+    assert !mek_ext_robit_panel_slot_visible(.Rename, MSE_ROBIT_SLOT_CRAFT_GRID)
+    assert !mek_ext_robit_panel_slot_visible(.Skin, MSE_ROBIT_SLOT_INV_START)
 }
 
 test "screens_ext_sync_state_roundtrips" {
@@ -225,7 +231,7 @@ test "screens_ext_sync_state_roundtrips" {
         dest_x: 12i32
         dest_y: 70i32
         dest_z: -34i32
-        cost: 50_000i64
+        cost: TELEPORT_CROSS_DIM_COST
     }
     teleporter_write_sync(mut tsrv, th, 90_000i64, 1_000_000i64, tinfo, true, "Base", "Steve")
     assert set_roundtrip_s2c(ts, mut tsrv, mut tcli, true) == 12u32
@@ -244,6 +250,9 @@ test "screens_ext_sync_state_roundtrips" {
     assert set_roundtrip_s2c(rs, mut rsrv, mut rcli, true) == 11u32
     assert net.SyncState.get_str(rcli, rh.name) == "Bolt"
     assert net.SyncState.get_i64(rcli, rh.active_tab) == 3i64
+    robit_write_sync_panel(mut rsrv, rh, rob, raux, .Skin)
+    assert set_roundtrip_s2c(rs, mut rsrv, mut rcli, false) == 1u32
+    assert net.SyncState.get_i64(rcli, rh.active_tab) == 7i64
 }
 
 test "screens_ext_container_session_actions_and_mass_conservation" {
@@ -404,6 +413,21 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
         }
         ti += 1u64
     }
+    // Robit all 8 panel tabs via render_robit_panel_screen.
+    let pti: u8 = 0u8
+    while pti < ROBIT_PANEL_TAB_COUNT {
+        let .Some(ptab) = RobitPanelTab.from_u8(pti) else { assert false; return }
+        provide { marrow.SimHostV2(s) } {
+            let pa: RobitPanelScreenAction = render_robit_panel_screen(rob, raux, ptab, MEK_SECURITY_PUBLIC, MekExtRenderOpts.survival(false), mut r_sess)
+            assert pa.active_panel_tab == ptab
+        }
+        pti += 1u8
+    }
+    marrow.sim_click(s, "mse.robit.sec_cycle")
+    provide { marrow.SimHostV2(s) } {
+        let pa_sec: RobitPanelScreenAction = render_robit_panel_screen(rob, raux, .Security, MEK_SECURITY_PUBLIC, MekExtRenderOpts.survival(false), mut r_sess)
+        assert pa_sec.cycle_security_clicked
+    }
 
     let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
         set_assert_sharp_and_balanced(st)
@@ -417,6 +441,9 @@ test "screens_ext_render_all_10_screens_sharp_and_interactive" {
         assert set_has_node(st, "mse.ls.panel")
         assert set_has_node(st, "mse.ms.panel")
         assert set_has_node(st, "mse.robit.panel")
+        assert set_has_node(st, "mse.robit.tab_sec")
+        assert set_has_node(st, "mse.robit.tab_rename")
+        assert set_has_node(st, "mse.robit.tab_skin")
         true
     })
     assert ok
@@ -479,11 +506,11 @@ test "teleporter_status_freq_book_and_entangloporter" {
     assert s3.status == .NoLink
     // NeedsEnergy & Ready
     assert TeleporterRegistry.register(mut reg, TeleporterPad.new(2u64, fk, -1i32, 10i32, 64i32, 10i32, true))
-    let s4: TeleporterStatusInfo = evaluate_teleporter_status(reg, 1u64, fk, 11u64, 22u64, true, 0i32, 0i32, 64i32, 0i32, 10_000i64)
-    assert s4.status == .NeedsEnergy && s4.cost == TELEPORT_CROSS_DIM_COST
+    let s4: TeleporterStatusInfo = evaluate_teleporter_status(reg, 1u64, fk, 11u64, 22u64, true, 0i32, 0i32, 64i32, 0i32, 1_000i64)
+    assert s4.status == .NeedsEnergy && s4.cost == TELEPORT_CROSS_DIM_COST && s4.cost == TELEPORT_CROSS_DIM_PENALTY_FE
     let energy: i64 = 80_000i64
     let (st_ok, dst_opt): (TeleporterStatus, Option<TeleporterPad>) = trigger_teleporter(reg, 1u64, fk, 11u64, 22u64, true, 0i32, 0i32, 64i32, 0i32, mut energy)
-    assert st_ok == .Ready && dst_opt.is_some() && energy == 30_000i64
+    assert st_ok == .Ready && dst_opt.is_some() && energy == 76_000i64
 
     // Frequency book MTLV round-trip.
     let book: TeleporterFreqBook = TeleporterFreqBook.new()
@@ -705,6 +732,7 @@ test "robit_chargepad_spawn_dock_and_tabs" {
 
     let st: MekModState = MekModState.new()
     let pad: ChargepadState = ChargepadState.new(0i32, 3i32, 64i32, 3i32)
+    assert pad.energy_cap == CHARGEPAD_UPSTREAM_CAP_FE && pad.charge_rate == CHARGEPAD_UPSTREAM_RATE_FE
     let _: i64 = ChargepadState.insert_energy(mut pad, 10_000i64)
 
     // Cannot spawn without placed Chargepad block.
@@ -724,7 +752,7 @@ test "robit_chargepad_spawn_dock_and_tabs" {
 
     let aux: RobitAuxState = RobitAuxState.new(0i32)
     let moved: i64 = robit_dock_and_charge(mut st.robits[ridx], mut aux, mut pad)
-    assert moved == CHARGEPAD_CHARGE_RATE && st.robits[ridx].energy == 2_000i64 && pad.active
+    assert moved == 10_000i64 && st.robits[ridx].energy == 11_000i64 && pad.active
 
     // Follow & go home & pickup.
     robit_set_follow(mut st.robits[ridx], mut aux, true)
@@ -767,7 +795,7 @@ test "robit_chargepad_spawn_dock_and_tabs" {
         assert false
         return
     }
-    assert saved_e == 0i64 && !pad.has_robit && st.robits.len() == 0u64
+    assert saved_e == 9_000i64 && !pad.has_robit && st.robits.len() == 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,14 +1129,14 @@ test "cardboard_assemblicator_miner_and_configurator_guards" {
     assert st.assemblicators[0u64].energy == 7_777i64 && st.assemblicators[0u64].auto_mode
 
     assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, 2i32, 64i32, 0i32)
-    st.miners[0u64].energy = 55_000i64
+    st.miners[0u64].energy = 15_000i64
     st.miners[0u64].config.silk_touch = true
     let .Some(mn_snap) = cardboard_wrap(mut st, 0i32, 2i32, 64i32, 0i32) else {
         assert false
         return
     }
     assert cardboard_unwrap(mut st, 0i32, 2i32, 64i32, 0i32, mn_snap.view_of())
-    assert st.miners[0u64].energy == 55_000i64 && st.miners[0u64].config.silk_touch
+    assert st.miners[0u64].energy == 15_000i64 && st.miners[0u64].config.silk_touch
 
     // Wrench requires sneaking and sufficient energy.
     let cfg: ConfiguratorState = ConfiguratorState.new()
@@ -1136,7 +1164,7 @@ test "sorter_round_robin_and_robit_drop_pickup_and_fuel" {
     }
     assert f0 == 0i32 && c0 == 1u8 && f1 == 1i32 && c1 == 2u8
 
-    // Robit drop pickup + live step + solid fuel burning.
+    // Robit drop pickup + live step + FE-only smelting (ignores solid fuel).
     let rob: RobitState = RobitState.new(ai.EntityId { bits: 5u64 }, robit_pos(0.5f64, 64.125f64, 0.5f64))
     let aux: RobitAuxState = RobitAuxState.new(0i32)
     let pad: ChargepadState = ChargepadState.new(0i32, 0i32, 64i32, 0i32)
@@ -1150,5 +1178,5 @@ test "sorter_round_robin_and_robit_drop_pickup_and_fuel" {
     aux.smelt_fuel = storage.SlotStack.new(item_key(106u32).bits, 1i32, 64i32, 0u32)
     let e_before: i64 = rob.energy
     let _: bool = robit_step_furnace(mut rob, mut aux, recipes)
-    assert aux.burn_time > 0i32 && storage.SlotStack.is_empty(aux.smelt_fuel) && rob.energy == e_before
+    assert aux.burn_time == 0i32 && aux.smelt_fuel.count == 1i32 && rob.energy == e_before - ROBIT_SMELT_ENERGY_PER_TICK
 }

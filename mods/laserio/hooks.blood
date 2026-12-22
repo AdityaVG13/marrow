@@ -99,6 +99,13 @@ priv const LHK_MAX_PACKETS_PER_HOOK: u64 = 64u64
 priv const LHK_PORT_SCAN_SLOTS: u16 = 64u16
 priv const LHK_BEAM_CAP_SEGS: u64 = 256u64
 priv const LHK_PLAYER_INV_SLOTS: u16 = 36u16
+priv const LHK_EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+priv const LHK_EV_FLAG_OFFHAND: u32 = 1u32 << 1u32
+priv const LHK_EV_FLAG_COPY_NODE: u32 = 1u32 << 2u32
+priv const LHK_POS_XZ_MIN: i32 = -33_554_432i32
+priv const LHK_POS_XZ_MAX: i32 = 33_554_431i32
+priv const LHK_POS_Y_MIN: i32 = -2048i32
+priv const LHK_POS_Y_MAX: i32 = 2047i32
 
 /// Per-player pending `LaserWrench` coordinate binding stored inside `LaserLiveState`.
 @derive(Copy, Eq)
@@ -2898,34 +2905,6 @@ priv fn lhk_apply_filter_action(
     }
 }
 
-priv fn lhk_block_kind_resource(block_kind: u8) -> resource.ResourceKey {
-    if block_kind == BLK_LASER_NODE.to_u8() {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_node"), 0u32)
-    } else if block_kind == BLK_LASER_CONNECTOR.to_u8() {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector"), 0u32)
-    } else if block_kind == BLK_LASER_CONNECTOR_ADV.to_u8() {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector_advanced"), 0u32)
-    } else {
-        resource.key_empty()
-    }
-}
-
-priv fn lhk_card_kind_resource(card_kind: u8) -> resource.ResourceKey {
-    if card_kind == CARD_ITEM {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "card_item"), 0u32)
-    } else if card_kind == CARD_FLUID {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "card_fluid"), 0u32)
-    } else if card_kind == CARD_ENERGY {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "card_energy"), 0u32)
-    } else if card_kind == CARD_REDSTONE {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "card_redstone"), 0u32)
-    } else if card_kind == CARD_CHEMICAL {
-        canonical_key_to_resource(canonical_item_key(LASERIO_NS, "card_chemical"), 0u32)
-    } else {
-        resource.key_empty()
-    }
-}
-
 priv fn lhk_item_id_for_hash(item_hash: u64) -> str {
     if item_hash == 0u64 {
         return ""
@@ -3180,6 +3159,8 @@ priv fn lhk_sync_active_session_to_world(mut st: LaserLiveState) {
 }
 
 priv fn lhk_spawn_removed_drops(
+    filters: FilterPool,
+    mut meta: component.ComponentInternTable,
     dim: i32,
     x: i32,
     y: i32,
@@ -3191,30 +3172,14 @@ priv fn lhk_spawn_removed_drops(
         y: y.to_f64() + 0.5f64,
         z: z.to_f64() + 0.5f64,
     }
-    let blk_rk: resource.ResourceKey = lhk_block_kind_resource(drops.block_kind)
-    if !resource.key_is_empty(blk_rk) {
-        let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(blk_rk, 1i64))
-    }
-    let ci: u64 = 0u64
-    while ci < drops.cards.len() {
-        let c: CardConfig = drops.cards[ci]
-        let crk: resource.ResourceKey = lhk_card_kind_resource(c.kind)
-        if !resource.key_is_empty(crk) {
-            let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(crk, 1i64))
+    let stacks: Vec<storage.SlotStack> = encode_removed_node_drops(drops, filters, mut meta)
+    let i: u64 = 0u64
+    while i < stacks.len() {
+        let rstack: resource.ResourceStack = lhk_slot_stack_to_resource(stacks[i])
+        if !resource.key_is_empty(rstack.key) && rstack.amount > 0i64 {
+            let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, rstack)
         }
-        ci += 1u64
-    }
-    let total_oc: i64 = 0i64
-    let f: u64 = 0u64
-    while f < 6u64 {
-        total_oc += drops.face_overclockers[f].to_i64()
-        f += 1u64
-    }
-    if total_oc > 0i64 {
-        let oc_rk: resource.ResourceKey = canonical_key_to_resource(canonical_item_key(LASERIO_NS, "overclocker_node"), 0u32)
-        if !resource.key_is_empty(oc_rk) {
-            let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(oc_rk, total_oc))
-        }
+        i += 1u64
     }
 }
 
@@ -3665,9 +3630,382 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, mar
     }
 }
 
-/// Hook entrypoint for `HOOK_BLOCK_PLACE`: drains queued `LASER_EV_CHANNEL_BLOCK_PLACE`
-/// events (resolving missing block hashes through `WorldRead` + `DataV2`), inserts LaserIO
-/// blocks into `LaserWorld`, and marks the chunk section and `Save` dirty.
+priv fn lhk_event_pos_in_bounds(x: i32, y: i32, z: i32) -> bool {
+    x >= LHK_POS_XZ_MIN && x <= LHK_POS_XZ_MAX
+        && z >= LHK_POS_XZ_MIN && z <= LHK_POS_XZ_MAX
+        && y >= LHK_POS_Y_MIN && y <= LHK_POS_Y_MAX
+}
+
+priv fn lhk_event_player_id(ev: marrow.EventContext) -> u32 needs { marrow.WorldRead } {
+    if ev.player_id != 0u32 {
+        ev.player_id
+    } else {
+        lhk_resolve_player_id(0u32) ?? 0u32
+    }
+}
+
+priv fn lhk_event_held_item(
+    ev: marrow.EventContext,
+    pid: u32,
+    selected_hotbar: u8,
+) -> (u64, u32) needs { marrow.WorldRead } {
+    let item_hash: u64 = ev.item_hash
+    if item_hash == 0u64 {
+        return (0u64, component.META_ID_EMPTY)
+    }
+    if ev.meta_id != component.META_ID_EMPTY || pid == 0u32 {
+        return (item_hash, ev.meta_id)
+    }
+    let is_offhand: bool = ev.hand != 0u8 || (ev.flags & LHK_EV_FLAG_OFFHAND) != 0u32
+    let slot: u16 = if is_offhand {
+        LASERIO_PLAYER_OFFHAND_SLOT
+    } else if selected_hotbar < 9u8 {
+        selected_hotbar.to_u16()
+    } else {
+        0u16
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+    if !marrow.stack_handle_is_empty(sh) {
+        if laserio_item_id_from_resource_key(sh.key) is .Some(iid) {
+            if mod_item_hash(iid) == item_hash {
+                return (item_hash, resource_key_meta_id(sh.key))
+            }
+        }
+    }
+    (item_hash, component.META_ID_EMPTY)
+}
+
+priv fn lhk_hydrate_wrench_from_meta(
+    meta: component.ComponentInternTable,
+    meta_id: u32,
+    mut wr: LaserWrench,
+) {
+    if wr.has_bound || meta_id == component.META_ID_EMPTY {
+        return
+    }
+    match decode_wrench_component(meta, meta_id) {
+        .Some(opt_wp) => match opt_wp {
+            .Some(wp) => {
+                if lhk_event_pos_in_bounds(wp.x, wp.y, wp.z) {
+                    wr.has_bound = true
+                    wr.bound_dim = wp.dim
+                    wr.bound_pos = graph.pack_pos(wp.x, wp.y, wp.z)
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+}
+
+priv fn lhk_hydrate_cloner_from_meta(mut st: LaserLiveState, meta_id: u32) {
+    if meta_id == component.META_ID_EMPTY {
+        return
+    }
+    if decode_cloner_component(st.meta, meta_id) is .Some(cdata) {
+        if cdata.cloner.has_card || cdata.cloner.has_node {
+            st.cloner = move cdata.cloner
+        }
+    }
+}
+
+priv fn lhk_hydrate_holder_from_meta(mut st: LaserLiveState, meta_id: u32) {
+    if meta_id == component.META_ID_EMPTY {
+        return
+    }
+    let has_holder: bool = match st.meta.lookup_patch(meta_id) {
+        .Some(patch) => patch.has_key(COMP_KEY_HOLDER_DATA),
+        .None => false,
+    }
+    if !has_holder {
+        return
+    }
+    if decode_holder_component(mut st.meta, meta_id) is .Some(hd) {
+        st.holder = hd.holder
+        let hi: u64 = 0u64
+        while hi < CARD_HOLDER_SLOTS {
+            let smid: u32 = hd.slot_meta_ids[hi]
+            let hck: u8 = card_kind_from_item_hash(mod_item_hash(st.holder.slots[hi].item_id))
+            if hck != CARD_EMPTY && smid != component.META_ID_EMPTY {
+                if decode_card_into_pool(st.meta, smid, hck, mut st.world.filters) is .Some(hc) {
+                    st.holder_card_configs[hi] = hc
+                }
+            } else if hck == CARD_EMPTY {
+                st.holder_card_configs[hi] = CardConfig.empty()
+            }
+            hi += 1u64
+        }
+    }
+}
+
+priv fn lhk_apply_block_place(
+    mut st: LaserLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    block_state_id: u32,
+    clicked_face: u8,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.DataV2, marrow.Save } {
+    let bhash: u64 = block_hash
+    if bhash == 0u64 && block_state_id != 0u32 {
+        bhash = marrow.DataV2.canonical_hash(content.TBL_BLOCK.to_u8(), block_state_id) ?? 0u64
+    }
+    if bhash == 0u64 {
+        let state_id: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+        if state_id != 0u32 {
+            bhash = marrow.DataV2.canonical_hash(content.TBL_BLOCK.to_u8(), state_id) ?? 0u64
+        }
+    }
+    if bhash != 0u64 {
+        if st.place_block(dim, x, y, z, bhash, clicked_face).is_some() {
+            st.active_dim = dim
+            marrow.Save.mark_dirty()
+            marrow.WorldWrite.mark_section_dirty(
+                dim,
+                lhk_chunk_coord(x),
+                lhk_chunk_coord(y),
+                lhk_chunk_coord(z),
+            )
+        }
+    }
+    st.events_processed += 1u64
+}
+
+priv fn lhk_apply_block_break(
+    mut st: LaserLiveState,
+    pid: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+) needs { marrow.WorldWrite, marrow.Save } {
+    if block_hash == 0u64 || laserio_block_kind_from_hash(block_hash).is_some() {
+        if st.break_block(pid, dim, x, y, z) is .Some(drops) {
+            lhk_spawn_removed_drops(st.world.filters, mut st.meta, dim, x, y, z, drops)
+            marrow.Save.mark_dirty()
+            marrow.WorldWrite.mark_section_dirty(
+                dim,
+                lhk_chunk_coord(x),
+                lhk_chunk_coord(y),
+                lhk_chunk_coord(z),
+            )
+        }
+    }
+    st.events_processed += 1u64
+}
+
+priv fn lhk_apply_block_interact(
+    mut st: LaserLiveState,
+    pid: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    clicked_face: u8,
+    held_item_hash: u64,
+    held_meta_id: u32,
+    block_hash: u64,
+    sneaking: bool,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    if block_hash != 0u64 && laserio_block_kind_from_hash(block_hash).is_none() {
+        st.events_processed += 1u64
+        return
+    }
+    if held_item_hash == mod_item_hash(ITEM_CARD_CLONER) {
+        if !sneaking {
+            lhk_hydrate_cloner_from_meta(mut st, held_meta_id)
+        }
+        if lhk_event_pos_in_bounds(x, y, z) {
+            if LaserWorld.node_at_xyz(st.world, dim, x, y, z) is .Some(nid) {
+                let face: u8 = if clicked_face < graph.DIR_COUNT { clicked_face } else { graph.DIR_DOWN }
+                if sneaking {
+                    let _: bool = cloner_copy_from_world(mut st.cloner, st.world, nid, face, 0u64)
+                } else {
+                    let avail_oc: u8 = lhk_count_spare_card_oc(pid)
+                    let pr: CardPasteResult = cloner_paste_into_world(st.cloner, mut st.world, nid, face, 0u64, avail_oc, FILTER_NONE)
+                    if pr.ok {
+                        st.dirty = true
+                        marrow.Save.mark_dirty()
+                    }
+                }
+            }
+        }
+    } else {
+        if laserio_is_wrench_item(held_item_hash) && held_meta_id != component.META_ID_EMPTY {
+            let wr: LaserWrench = lhk_take_wrench(mut st.wrenches, pid)
+            let was_bound: bool = wr.has_bound
+            lhk_hydrate_wrench_from_meta(st.meta, held_meta_id, mut wr)
+            if !was_bound && wr.has_bound {
+                lhk_store_wrench(mut st.wrenches, pid, wr)
+            }
+        }
+        let out: LaserInteractOutcome = st.interact_block(
+            pid,
+            dim,
+            x,
+            y,
+            z,
+            clicked_face,
+            held_item_hash,
+            sneaking,
+        )
+        if out.open_node_screen {
+            st.active_dim = dim
+            st.active_player_id = pid
+            lhk_sync_session_inputs(mut st)
+            let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_NODE.to_u16(), dim, x, y, z)
+        } else if out.open_connector_screen {
+            st.active_dim = dim
+            st.active_player_id = pid
+            lhk_seed_connector_draft(mut st, out.node_id, false)
+            let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_CONNECTOR.to_u16(), dim, x, y, z)
+        }
+        if out.link_changed {
+            marrow.Save.mark_dirty()
+            marrow.WorldWrite.mark_section_dirty(
+                dim,
+                lhk_chunk_coord(x),
+                lhk_chunk_coord(y),
+                lhk_chunk_coord(z),
+            )
+            lhk_broadcast_adv_partner(mut st, out.node_id)
+        }
+    }
+    st.events_processed += 1u64
+}
+
+priv fn lhk_apply_item_action(
+    mut st: LaserLiveState,
+    pid: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    held_item_hash: u64,
+    held_meta_id: u32,
+    raw_face: u8,
+    sneaking: bool,
+    in_air: bool,
+    copy_node: bool,
+    card_slot: u8,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let face: u8 = if raw_face < graph.DIR_COUNT { raw_face } else { graph.DIR_DOWN }
+    let pos_valid: bool = lhk_event_pos_in_bounds(x, y, z)
+    let pos: u64 = if pos_valid { graph.pack_pos(x, y, z) } else { 0u64 }
+    let eff_in_air: bool = in_air || !pos_valid
+
+    if laserio_is_wrench_item(held_item_hash) {
+        let wr: LaserWrench = lhk_take_wrench(mut st.wrenches, pid)
+        lhk_hydrate_wrench_from_meta(st.meta, held_meta_id, mut wr)
+        if eff_in_air && sneaking {
+            let _: WrenchResult = wrench_bind(mut wr, st.world, dim, pos, true)
+            lhk_store_wrench(mut st.wrenches, pid, wr)
+        } else if sneaking {
+            let _: WrenchResult = wrench_bind(mut wr, st.world, dim, pos, false)
+            lhk_store_wrench(mut st.wrenches, pid, wr)
+        } else if wr.has_bound && !eff_in_air {
+            let wres: WrenchResult = wrench_link(wr, mut st.world, dim, pos)
+            if lhk_wrench_changed_link(wres) {
+                wr = LaserWrench.new()
+                st.dirty = true
+                marrow.Save.mark_dirty()
+                marrow.WorldWrite.mark_section_dirty(
+                    dim,
+                    lhk_chunk_coord(x),
+                    lhk_chunk_coord(y),
+                    lhk_chunk_coord(z),
+                )
+                if LaserWorld.node_at(st.world, dim, pos) is .Some(nid) {
+                    lhk_broadcast_adv_partner(mut st, nid)
+                }
+            }
+            lhk_store_wrench(mut st.wrenches, pid, wr)
+        } else if !eff_in_air {
+            if wrench_toggle_face_disabled(mut st.world, dim, pos, face).is_some() {
+                st.dirty = true
+                marrow.Save.mark_dirty()
+            }
+        }
+    } else if held_item_hash == mod_item_hash(ITEM_CARD_CLONER) && !eff_in_air {
+        if !sneaking {
+            lhk_hydrate_cloner_from_meta(mut st, held_meta_id)
+        }
+        if LaserWorld.node_at_xyz(st.world, dim, x, y, z) is .Some(nid) {
+            let slot_u64: u64 = if card_slot.to_u64() < SLOTS_PER_FACE { card_slot.to_u64() } else { 0u64 }
+            if sneaking && copy_node {
+                let _: bool = cloner_copy_node_from_world(mut st.cloner, st.world, nid)
+            } else if sneaking {
+                let _: bool = cloner_copy_from_world(mut st.cloner, st.world, nid, face, slot_u64)
+            } else {
+                let avail_oc: u8 = lhk_count_spare_card_oc(pid)
+                let pr: CardPasteResult = cloner_paste_into_world(
+                    st.cloner,
+                    mut st.world,
+                    nid,
+                    face,
+                    slot_u64,
+                    avail_oc,
+                    FILTER_NONE,
+                )
+                if pr.ok {
+                    st.dirty = true
+                    marrow.Save.mark_dirty()
+                    let updated: CardConfig = LaserWorld.get_card(st.world, nid, face, slot_u64)
+                    let pkt: LaserS2cPacket = .CardState(S2cCardStatePkt {
+                        node_id: nid,
+                        face: face,
+                        slot: slot_u64.to_u8(),
+                        card: updated,
+                    })
+                    lhk_send_s2c_tracking(mut st, dim, x, z, pkt)
+                }
+            }
+        }
+    } else if held_item_hash == mod_item_hash(ITEM_CARD_HOLDER) {
+        if sneaking {
+            let active: bool = CardHolder.toggle_active(mut st.holder)
+            let pkt: LaserS2cPacket = .HolderState(S2cHolderStatePkt {
+                active: active,
+                full_cached: st.holder.full_cached,
+            })
+            lhk_send_s2c_player(mut st, pid, pkt)
+        } else {
+            lhk_hydrate_holder_from_meta(mut st, held_meta_id)
+            lhk_open_holder_screen_live(mut st, pid)
+            let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_HOLDER.to_u16(), dim, x, y, z)
+        }
+    } else if card_kind_from_item_hash(held_item_hash) != CARD_EMPTY {
+        let ck: u8 = card_kind_from_item_hash(held_item_hash)
+        st.active_card_config = CardConfig.new(ck)
+        if held_meta_id != component.META_ID_EMPTY {
+            if decode_card_into_pool(st.meta, held_meta_id, ck, mut st.world.filters) is .Some(decoded_card) {
+                st.active_card_config = decoded_card
+            }
+        }
+        let _: bool = lhk_open_card_screen_live(mut st, false, NODE_NONE, face, 0u8, 1u8, pid)
+        let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_CARD.to_u16(), dim, x, y, z)
+    } else if filter_kind_from_item_hash(held_item_hash) != FILTER_NONE {
+        let fk: u8 = filter_kind_from_item_hash(held_item_hash)
+        let _: bool = lhk_open_filter_screen_live(mut st, FILTER_NONE_ID, fk, false, pid)
+        if held_meta_id != component.META_ID_EMPTY {
+            if decode_filter_component(st.meta, held_meta_id, fk) is .Some(decoded_flt) {
+                if decoded_flt.kind == fk {
+                    st.active_filter_def = move decoded_flt
+                }
+            }
+        }
+        let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_FILTER.to_u16(), dim, x, y, z)
+    }
+    st.events_processed += 1u64
+}
+
+/// Hook entrypoint for `HOOK_BLOCK_PLACE`: reads `marrow.Core.event_context()` directly
+/// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_BLOCK_PLACE` mailbox
+/// records only when `hook_id == 0`. Resolves missing block hashes via `DataV2` / `WorldRead`,
+/// inserts LaserIO blocks into `LaserWorld`, and marks the chunk section and `Save` dirty.
 pub fn on_block_place() needs {
     marrow.Core,
     marrow.WorldRead,
@@ -3682,6 +4020,20 @@ pub fn on_block_place() needs {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             let _tick: u64 = marrow.Core.tick()
+            let ev: marrow.EventContext = marrow.Core.event_context()
+            if ev.hook_id != 0u16 {
+                lhk_apply_block_place(
+                    mut st,
+                    ev.dim,
+                    ev.x,
+                    ev.y,
+                    ev.z,
+                    ev.block_hash,
+                    ev.block_state_id,
+                    ev.face,
+                )
+                return
+            }
             let ch: u64 = marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_PLACE)
             let buf: [u8; 32] = [0u8; 32]
             let processed: u64 = 0u64
@@ -3691,27 +4043,17 @@ pub fn on_block_place() needs {
                 }
                 let n: u64 = n_u32.to_u64()
                 if n >= LASER_EV_BLOCK_PLACE_BYTES && n <= buf.len() {
-                    if decode_block_place_event(buf[0u64..n]) is .Some(ev) {
-                        let bhash: u64 = ev.block_hash
-                        if bhash == 0u64 {
-                            let state_id: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
-                            if state_id != 0u32 {
-                                bhash = marrow.DataV2.canonical_hash(content.TBL_BLOCK.to_u8(), state_id) ?? 0u64
-                            }
-                        }
-                        if bhash != 0u64 {
-                            if st.place_block(ev.dim, ev.x, ev.y, ev.z, bhash, ev.clicked_face).is_some() {
-                                st.active_dim = ev.dim
-                                marrow.Save.mark_dirty()
-                                marrow.WorldWrite.mark_section_dirty(
-                                    ev.dim,
-                                    lhk_chunk_coord(ev.x),
-                                    lhk_chunk_coord(ev.y),
-                                    lhk_chunk_coord(ev.z),
-                                )
-                            }
-                        }
-                        st.events_processed += 1u64
+                    if decode_block_place_event(buf[0u64..n]) is .Some(msg) {
+                        lhk_apply_block_place(
+                            mut st,
+                            msg.dim,
+                            msg.x,
+                            msg.y,
+                            msg.z,
+                            msg.block_hash,
+                            0u32,
+                            msg.clicked_face,
+                        )
                     }
                 }
                 processed += 1u64
@@ -3720,9 +4062,11 @@ pub fn on_block_place() needs {
     }
 }
 
-/// Hook entrypoint for `HOOK_BLOCK_BREAK`: drains queued `LASER_EV_CHANNEL_BLOCK_BREAK`
-/// events, removes broken LaserIO blocks, evicts open sessions, spawns lossless item drops
-/// via `WorldWrite.drop_item`, and marks the chunk section and `Save` dirty.
+/// Hook entrypoint for `HOOK_BLOCK_BREAK`: reads `marrow.Core.event_context()` directly
+/// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_BLOCK_BREAK` mailbox
+/// records only when `hook_id == 0`. Removes broken LaserIO blocks, evicts open sessions,
+/// spawns lossless `MCP1`-encoded drops via `encode_removed_node_drops` and
+/// `WorldWrite.drop_item`, and marks the chunk section and `Save` dirty.
 pub fn on_block_break() needs {
     marrow.Core,
     marrow.WorldWrite,
@@ -3735,6 +4079,11 @@ pub fn on_block_break() needs {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             let _tick: u64 = marrow.Core.tick()
+            let ev: marrow.EventContext = marrow.Core.event_context()
+            if ev.hook_id != 0u16 {
+                lhk_apply_block_break(mut st, ev.player_id, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+                return
+            }
             let ch: u64 = marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_BREAK)
             let buf: [u8; 32] = [0u8; 32]
             let processed: u64 = 0u64
@@ -3744,19 +4093,9 @@ pub fn on_block_break() needs {
                 }
                 let n: u64 = n_u32.to_u64()
                 if n >= LASER_EV_BLOCK_BREAK_BYTES && n <= buf.len() {
-                    if decode_block_break_event(buf[0u64..n]) is .Some(ev) {
-                        let pid: u32 = if ev.player_id != 0u32 { ev.player_id } else { sender_id }
-                        if st.break_block(pid, ev.dim, ev.x, ev.y, ev.z) is .Some(drops) {
-                            lhk_spawn_removed_drops(ev.dim, ev.x, ev.y, ev.z, drops)
-                            marrow.Save.mark_dirty()
-                            marrow.WorldWrite.mark_section_dirty(
-                                ev.dim,
-                                lhk_chunk_coord(ev.x),
-                                lhk_chunk_coord(ev.y),
-                                lhk_chunk_coord(ev.z),
-                            )
-                        }
-                        st.events_processed += 1u64
+                    if decode_block_break_event(buf[0u64..n]) is .Some(msg) {
+                        let pid: u32 = if msg.player_id != 0u32 { msg.player_id } else { sender_id }
+                        lhk_apply_block_break(mut st, pid, msg.dim, msg.x, msg.y, msg.z, 0u64)
                     }
                 }
                 processed += 1u64
@@ -3765,9 +4104,10 @@ pub fn on_block_break() needs {
     }
 }
 
-/// Hook entrypoint for `HOOK_BLOCK_INTERACT`: drains queued `LASER_EV_CHANNEL_BLOCK_INTERACT`
-/// events, dispatches `LaserWrench` bind/link/unlink or opens `ContainerSession` screens
-/// via `WorldWrite.open_screen`, and broadcasts link changes via `marrow.Net`.
+/// Hook entrypoint for `HOOK_BLOCK_INTERACT`: reads `marrow.Core.event_context()` directly
+/// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_BLOCK_INTERACT` mailbox
+/// records only when `hook_id == 0`. Dispatches `LaserWrench` bind/link/unlink, `CardCloner`
+/// copy/paste, or opens node/connector screens via `WorldWrite.open_screen`.
 pub fn on_block_interact() needs {
     marrow.Core,
     marrow.WorldRead,
@@ -3781,6 +4121,26 @@ pub fn on_block_interact() needs {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             let _tick: u64 = marrow.Core.tick()
+            let ev: marrow.EventContext = marrow.Core.event_context()
+            if ev.hook_id != 0u16 {
+                let pid: u32 = lhk_event_player_id(ev)
+                let (held_hash, held_meta): (u64, u32) = lhk_event_held_item(ev, pid, st.selected_hotbar)
+                let sneaking: bool = (ev.flags & LHK_EV_FLAG_SNEAKING) != 0u32
+                lhk_apply_block_interact(
+                    mut st,
+                    pid,
+                    ev.dim,
+                    ev.x,
+                    ev.y,
+                    ev.z,
+                    ev.face,
+                    held_hash,
+                    held_meta,
+                    ev.block_hash,
+                    sneaking,
+                )
+                return
+            }
             let ch: u64 = marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_INTERACT)
             let buf: [u8; 40] = [0u8; 40]
             let processed: u64 = 0u64
@@ -3790,56 +4150,21 @@ pub fn on_block_interact() needs {
                 }
                 let n: u64 = n_u32.to_u64()
                 if n >= LASER_EV_BLOCK_INTERACT_BYTES && n <= buf.len() {
-                    if decode_block_interact_event(buf[0u64..n]) is .Some(ev) {
-                        let pid: u32 = if ev.player_id != 0u32 { ev.player_id } else { sender_id }
-                        if ev.held_item_hash == mod_item_hash(ITEM_CARD_CLONER) {
-                            if LaserWorld.node_at_xyz(st.world, ev.dim, ev.x, ev.y, ev.z) is .Some(nid) {
-                                let face: u8 = if ev.clicked_face < graph.DIR_COUNT { ev.clicked_face } else { graph.DIR_DOWN }
-                                if ev.sneaking {
-                                    let _: bool = cloner_copy_from_world(mut st.cloner, st.world, nid, face, 0u64)
-                                } else {
-                                    let avail_oc: u8 = lhk_count_spare_card_oc(pid)
-                                    let pr: CardPasteResult = cloner_paste_into_world(st.cloner, mut st.world, nid, face, 0u64, avail_oc, FILTER_NONE)
-                                    if pr.ok {
-                                        st.dirty = true
-                                        marrow.Save.mark_dirty()
-                                    }
-                                }
-                            }
-                        } else {
-                            let out: LaserInteractOutcome = st.interact_block(
-                                pid,
-                                ev.dim,
-                                ev.x,
-                                ev.y,
-                                ev.z,
-                                ev.clicked_face,
-                                ev.held_item_hash,
-                                ev.sneaking,
-                            )
-                            if out.open_node_screen {
-                                st.active_dim = ev.dim
-                                st.active_player_id = pid
-                                lhk_sync_session_inputs(mut st)
-                                let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_NODE.to_u16(), ev.dim, ev.x, ev.y, ev.z)
-                            } else if out.open_connector_screen {
-                                st.active_dim = ev.dim
-                                st.active_player_id = pid
-                                lhk_seed_connector_draft(mut st, out.node_id, false)
-                                let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_CONNECTOR.to_u16(), ev.dim, ev.x, ev.y, ev.z)
-                            }
-                            if out.link_changed {
-                                marrow.Save.mark_dirty()
-                                marrow.WorldWrite.mark_section_dirty(
-                                    ev.dim,
-                                    lhk_chunk_coord(ev.x),
-                                    lhk_chunk_coord(ev.y),
-                                    lhk_chunk_coord(ev.z),
-                                )
-                                lhk_broadcast_adv_partner(mut st, out.node_id)
-                            }
-                        }
-                        st.events_processed += 1u64
+                    if decode_block_interact_event(buf[0u64..n]) is .Some(msg) {
+                        let pid: u32 = if msg.player_id != 0u32 { msg.player_id } else { sender_id }
+                        lhk_apply_block_interact(
+                            mut st,
+                            pid,
+                            msg.dim,
+                            msg.x,
+                            msg.y,
+                            msg.z,
+                            msg.clicked_face,
+                            msg.held_item_hash,
+                            component.META_ID_EMPTY,
+                            0u64,
+                            msg.sneaking,
+                        )
                     }
                 }
                 processed += 1u64
@@ -3848,9 +4173,10 @@ pub fn on_block_interact() needs {
     }
 }
 
-/// Hook entrypoint for `HOOK_ITEM_ACTION`: drains queued `LASER_EV_CHANNEL_ITEM_ACTION`
-/// events and dispatches `LaserWrench` (bind/link/unlink/clear/face toggle),
-/// `CardCloner` (copy card, copy node, paste card), and `CardHolder` (toggle/open).
+/// Hook entrypoint for `HOOK_ITEM_ACTION`: reads `marrow.Core.event_context()` directly
+/// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_ITEM_ACTION` mailbox
+/// records only when `hook_id == 0`. Dispatches `LaserWrench`, `CardCloner`, `CardHolder`,
+/// `card_*`, and `filter_*` actions with optional `MCP1` `meta_id` hydration.
 pub fn on_item_action() needs {
     marrow.Core,
     marrow.WorldRead,
@@ -3864,6 +4190,33 @@ pub fn on_item_action() needs {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             let _tick: u64 = marrow.Core.tick()
+            let ev: marrow.EventContext = marrow.Core.event_context()
+            if ev.hook_id != 0u16 {
+                let pid: u32 = lhk_event_player_id(ev)
+                let (held_hash, held_meta): (u64, u32) = lhk_event_held_item(ev, pid, st.selected_hotbar)
+                let sneaking: bool = (ev.flags & LHK_EV_FLAG_SNEAKING) != 0u32
+                let copy_node: bool = (ev.flags & LHK_EV_FLAG_COPY_NODE) != 0u32
+                let has_node_at: bool = lhk_event_pos_in_bounds(ev.x, ev.y, ev.z)
+                    && LaserWorld.node_at_xyz(st.world, ev.dim, ev.x, ev.y, ev.z).is_some()
+                let in_air: bool = ev.face >= graph.DIR_COUNT
+                    || (!has_node_at && ev.block_hash == 0u64 && ev.block_state_id == 0u32)
+                lhk_apply_item_action(
+                    mut st,
+                    pid,
+                    ev.dim,
+                    ev.x,
+                    ev.y,
+                    ev.z,
+                    held_hash,
+                    held_meta,
+                    ev.face,
+                    sneaking,
+                    in_air,
+                    copy_node,
+                    0u8,
+                )
+                return
+            }
             let ch: u64 = marrow.channel_hash(LASER_EV_CHANNEL_ITEM_ACTION)
             let buf: [u8; 40] = [0u8; 40]
             let processed: u64 = 0u64
@@ -3873,100 +4226,26 @@ pub fn on_item_action() needs {
                 }
                 let n: u64 = n_u32.to_u64()
                 if n >= LASER_EV_ITEM_ACTION_BYTES && n <= buf.len() {
-                    if decode_item_action_event(buf[0u64..n]) is .Some(ev) {
-                        let pid: u32 = if ev.player_id != 0u32 { ev.player_id } else { sender_id }
-                        let sneaking: bool = (ev.flags & ITEM_ACT_FLAG_SNEAKING) != 0u8
-                        let in_air: bool = (ev.flags & ITEM_ACT_FLAG_IN_AIR) != 0u8
-                        let copy_node: bool = (ev.flags & ITEM_ACT_FLAG_COPY_NODE) != 0u8
-                        let face: u8 = if ev.face < graph.DIR_COUNT { ev.face } else { graph.DIR_DOWN }
-                        let pos: u64 = graph.pack_pos(ev.x, ev.y, ev.z)
-
-                        if laserio_is_wrench_item(ev.held_item_hash) {
-                            let wr: LaserWrench = lhk_take_wrench(mut st.wrenches, pid)
-                            if in_air && sneaking {
-                                let _: WrenchResult = wrench_bind(mut wr, st.world, ev.dim, pos, true)
-                                lhk_store_wrench(mut st.wrenches, pid, wr)
-                            } else if sneaking {
-                                let _: WrenchResult = wrench_bind(mut wr, st.world, ev.dim, pos, false)
-                                lhk_store_wrench(mut st.wrenches, pid, wr)
-                            } else if wr.has_bound {
-                                let wres: WrenchResult = wrench_link(wr, mut st.world, ev.dim, pos)
-                                if lhk_wrench_changed_link(wres) {
-                                    wr = LaserWrench.new()
-                                    st.dirty = true
-                                    marrow.Save.mark_dirty()
-                                    marrow.WorldWrite.mark_section_dirty(
-                                        ev.dim,
-                                        lhk_chunk_coord(ev.x),
-                                        lhk_chunk_coord(ev.y),
-                                        lhk_chunk_coord(ev.z),
-                                    )
-                                    if LaserWorld.node_at(st.world, ev.dim, pos) is .Some(nid) {
-                                        lhk_broadcast_adv_partner(mut st, nid)
-                                    }
-                                }
-                                lhk_store_wrench(mut st.wrenches, pid, wr)
-                            } else if !in_air {
-                                if wrench_toggle_face_disabled(mut st.world, ev.dim, pos, face).is_some() {
-                                    st.dirty = true
-                                    marrow.Save.mark_dirty()
-                                }
-                            }
-                        } else if ev.held_item_hash == mod_item_hash(ITEM_CARD_CLONER) && !in_air {
-                            if LaserWorld.node_at_xyz(st.world, ev.dim, ev.x, ev.y, ev.z) is .Some(nid) {
-                                let slot_u64: u64 = if ev.card_slot.to_u64() < SLOTS_PER_FACE { ev.card_slot.to_u64() } else { 0u64 }
-                                if sneaking && copy_node {
-                                    let _: bool = cloner_copy_node_from_world(mut st.cloner, st.world, nid)
-                                } else if sneaking {
-                                    let _: bool = cloner_copy_from_world(mut st.cloner, st.world, nid, face, slot_u64)
-                                } else {
-                                    let avail_oc: u8 = lhk_count_spare_card_oc(pid)
-                                    let pr: CardPasteResult = cloner_paste_into_world(
-                                        st.cloner,
-                                        mut st.world,
-                                        nid,
-                                        face,
-                                        slot_u64,
-                                        avail_oc,
-                                        FILTER_NONE,
-                                    )
-                                    if pr.ok {
-                                        st.dirty = true
-                                        marrow.Save.mark_dirty()
-                                        let updated: CardConfig = LaserWorld.get_card(st.world, nid, face, slot_u64)
-                                        let pkt: LaserS2cPacket = .CardState(S2cCardStatePkt {
-                                            node_id: nid,
-                                            face: face,
-                                            slot: slot_u64.to_u8(),
-                                            card: updated,
-                                        })
-                                        lhk_send_s2c_tracking(mut st, ev.dim, ev.x, ev.z, pkt)
-                                    }
-                                }
-                            }
-                        } else if ev.held_item_hash == mod_item_hash(ITEM_CARD_HOLDER) {
-                            if sneaking {
-                                let active: bool = CardHolder.toggle_active(mut st.holder)
-                                let pkt: LaserS2cPacket = .HolderState(S2cHolderStatePkt {
-                                    active: active,
-                                    full_cached: st.holder.full_cached,
-                                })
-                                lhk_send_s2c_player(mut st, pid, pkt)
-                            } else {
-                                lhk_open_holder_screen_live(mut st, pid)
-                                let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_HOLDER.to_u16(), ev.dim, ev.x, ev.y, ev.z)
-                            }
-                        } else if card_kind_from_item_hash(ev.held_item_hash) != CARD_EMPTY {
-                            let ck: u8 = card_kind_from_item_hash(ev.held_item_hash)
-                            st.active_card_config = CardConfig.new(ck)
-                            let _: bool = lhk_open_card_screen_live(mut st, false, NODE_NONE, face, 0u8, 1u8, pid)
-                            let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_CARD.to_u16(), ev.dim, ev.x, ev.y, ev.z)
-                        } else if filter_kind_from_item_hash(ev.held_item_hash) != FILTER_NONE {
-                            let fk: u8 = filter_kind_from_item_hash(ev.held_item_hash)
-                            let _: bool = lhk_open_filter_screen_live(mut st, FILTER_NONE_ID, fk, false, pid)
-                            let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_FILTER.to_u16(), ev.dim, ev.x, ev.y, ev.z)
-                        }
-                        st.events_processed += 1u64
+                    if decode_item_action_event(buf[0u64..n]) is .Some(msg) {
+                        let pid: u32 = if msg.player_id != 0u32 { msg.player_id } else { sender_id }
+                        let sneaking: bool = (msg.flags & ITEM_ACT_FLAG_SNEAKING) != 0u8
+                        let in_air: bool = (msg.flags & ITEM_ACT_FLAG_IN_AIR) != 0u8
+                        let copy_node: bool = (msg.flags & ITEM_ACT_FLAG_COPY_NODE) != 0u8
+                        lhk_apply_item_action(
+                            mut st,
+                            pid,
+                            msg.dim,
+                            msg.x,
+                            msg.y,
+                            msg.z,
+                            msg.held_item_hash,
+                            component.META_ID_EMPTY,
+                            msg.face,
+                            sneaking,
+                            in_air,
+                            copy_node,
+                            msg.card_slot,
+                        )
                     }
                 }
                 processed += 1u64
@@ -4069,10 +4348,11 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save } {
 }
 
 /// Hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED`: reads the host-staged camera pose
-/// (`LASERIO_SAVE_KEY_CAMERA`) or falls back to `marrow.WorldRead.player_pos()` and
-/// `marrow.WorldRead.player_dim()` when absent, checks mainhand and offhand slots for `laserio:laser_wrench`,
-/// forwards `partial_tick`, and dispatches directly to `lio_submit_world_render` in
-/// `mods/laserio/render_live.blood` using a lazily cached zero-allocation `LioRenderCache`.
+/// (`LASERIO_SAVE_KEY_CAMERA`), preferring `marrow.Core.camera_pose()` (position, `dim`,
+/// and clamped `partial_tick`) when absent, and falling back to `WorldRead.player_pos()` /
+/// `player_dim()` if the camera coordinates are non-finite. Checks mainhand and offhand
+/// slots for `laserio:laser_wrench` and dispatches directly to `lio_submit_world_render`
+/// in `mods/laserio/render_live.blood` using a lazily cached zero-allocation `LioRenderCache`.
 pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.GpuV2, marrow.Save } {
     match lhk_acquire_live_state() {
         .Busy => {}
@@ -4081,12 +4361,25 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
             defer lhk_release_live_state(handle, persisted, move st)
             let tick: u64 = marrow.Core.tick()
             if !lhk_poll_camera_blob(mut st) {
-                let ppos: marrow.Vec3d = marrow.WorldRead.player_pos()
-                if std.f64.is_finite(ppos.x) && std.f64.is_finite(ppos.y) && std.f64.is_finite(ppos.z) {
-                    st.active_dim = marrow.WorldRead.player_dim()
-                    st.cam_x = ppos.x
-                    st.cam_y = ppos.y
-                    st.cam_z = ppos.z
+                let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z) {
+                    st.active_dim = cam.dim
+                    st.cam_x = cam.x
+                    st.cam_y = cam.y
+                    st.cam_z = cam.z
+                    st.partial_tick = if std.f32.is_finite(cam.partial_tick) {
+                        math.clamp01(cam.partial_tick)
+                    } else {
+                        0.0f32
+                    }
+                } else {
+                    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos()
+                    if std.f64.is_finite(ppos.x) && std.f64.is_finite(ppos.y) && std.f64.is_finite(ppos.z) {
+                        st.active_dim = marrow.WorldRead.player_dim()
+                        st.cam_x = ppos.x
+                        st.cam_y = ppos.y
+                        st.cam_z = ppos.z
+                    }
                 }
             }
             lhk_refresh_holding_wrench(mut st)

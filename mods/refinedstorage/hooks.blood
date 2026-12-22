@@ -113,6 +113,10 @@ priv const RHK_RENDER_CAM_MAGIC: u32 = 0x314D_4352u32
 priv const RHK_ATLAS_INITIAL_BUF: u64 = 65_536u64
 priv const RHK_ATLAS_MAX_BYTES: u64 = 4_194_304u64
 priv const RHK_LIVE_BOX_TAG: u64 = 0x5253_4C49_5645_3031u64
+priv const RHK_EV_FLAG_SNEAK: u32 = 1u32
+priv const RHK_PLAYER_LIST_CAP: u64 = 256u64
+priv const RHK_PLAYER_MAIN_SLOTS: u16 = 27u16
+priv const RHK_PLAYER_HOTBAR_SLOTS: u16 = 9u16
 
 /// Returns the 13 hook callback names in ascending `wire.HOOK_*` bit order for
 /// `manifest.emit_bmod_entry_shim("refinedstorage", RS_BMOD_HOOKS_MASK, RS_BMOD_CAPS_MASK, ...)`.
@@ -494,6 +498,8 @@ priv struct RhkLiveBox {
     pub chunk_loads: u64
     /// Cumulative count of processed `on_chunk_unload` events.
     pub chunk_unloads: u64
+    /// Unique currently tracked loaded chunk coordinates `(dim, cx, cz)`.
+    pub loaded_chunks: Vec<(i32, i32, i32)>
     /// `true` once a world has been loaded, saved, or mutated into `state`.
     pub has_world: bool
     /// `true` after this box has checked `marrow.Save` for an initial persisted blob.
@@ -533,6 +539,7 @@ priv fn rhk_fresh_box(gen: u64) -> RhkLiveBox {
         last_render_stats: RsRenderStats.zero()
         chunk_loads: 0u64
         chunk_unloads: 0u64
+        loaded_chunks: Vec.new<(i32, i32, i32)>()
         has_world: false
         world_checked: false
         dirty: false
@@ -661,6 +668,7 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
                     last_render_stats: RsRenderStats.zero()
                     chunk_loads: 0u64
                     chunk_unloads: 0u64
+                    loaded_chunks: Vec.new<(i32, i32, i32)>()
                     has_world: has_world
                     world_checked: true
                     dirty: dirty
@@ -683,6 +691,7 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
         last_render_stats: RsRenderStats.zero()
         chunk_loads: 0u64
         chunk_unloads: 0u64
+        loaded_chunks: Vec.new<(i32, i32, i32)>()
         has_world: has_world
         world_checked: true
         dirty: dirty
@@ -808,6 +817,7 @@ priv fn rhk_load_world_blob(mut st: RsLiveState) -> bool needs { marrow.Save } {
         .Ok(decoded) => {
             let next: RsLiveState = move decoded
             next.handheld = rhk_load_handheld()
+            RsWorld.rebuild_network_graph(mut next.world)
             let _: bool = RsLiveState.ensure_active_binding(mut next)
             let sid: u16 = rs_active_screen_id(next)
             st = move next
@@ -910,8 +920,35 @@ pub fn rs_hooks_world_render_instanced(
     rs_submit_world_render(mut cache, st.world, st.phase2, atlas, cam)
 }
 
+priv fn rhk_place_block(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    face: u8,
+    has_face: bool,
+) -> bool needs { marrow.WorldWrite, marrow.Save } {
+    let .Some((base_id, color)) = rs_block_from_hash(block_hash) else {
+        return false
+    }
+    if !rs_handle_block_place(mut st, dim, x, y, z, base_id, color) {
+        return false
+    }
+    if has_face && face < world_pool.FACE_COUNT {
+        if RsNodePool.find_at(st.world.nodes, dim, x, y, z) is .Some(nid) {
+            let _: bool = RsNodePool.set_node_facing(mut st.world.nodes, nid, face)
+        }
+    }
+    RsWorld.rebuild_network_graph(mut st.world)
+    marrow.WorldWrite.mark_section_dirty(dim, rhk_chunk_coord(x), rhk_chunk_coord(y), rhk_chunk_coord(z))
+    marrow.Save.mark_dirty()
+    true
+}
+
 /// Places a Refined Storage block identified by canonical `xxh64` `block_hash` at `(dim, x, y, z)`,
-/// marking the chunk section and world save dirty on success.
+/// rebuilding the network graph and marking the chunk section and world save dirty on success.
 pub fn rs_hooks_block_place(
     mut st: RsLiveState,
     dim: i32,
@@ -920,20 +957,12 @@ pub fn rs_hooks_block_place(
     z: i32,
     block_hash: u64,
 ) -> bool needs { marrow.WorldWrite, marrow.Save } {
-    let .Some((base_id, color)) = rs_block_from_hash(block_hash) else {
-        return false
-    }
-    if !rs_handle_block_place(mut st, dim, x, y, z, base_id, color) {
-        return false
-    }
-    marrow.WorldWrite.mark_section_dirty(dim, rhk_chunk_coord(x), rhk_chunk_coord(y), rhk_chunk_coord(z))
-    marrow.Save.mark_dirty()
-    true
+    rhk_place_block(mut st, dim, x, y, z, block_hash, 0u8, false)
 }
 
 /// Breaks the Refined Storage block at `(dim, x, y, z)`, drops all returned items and unmounted
 /// storage disks into the world via `marrow.WorldWrite.drop_item`, evicts open screen watchers,
-/// and marks the chunk section and world save dirty on success.
+/// rebuilds the network graph, and marks the chunk section and world save dirty on success.
 pub fn rs_hooks_block_break(
     mut st: RsLiveState,
     dim: i32,
@@ -943,6 +972,7 @@ pub fn rs_hooks_block_break(
 ) -> RsBlockBreakResult needs { marrow.WorldWrite, marrow.Save } {
     let res: RsBlockBreakResult = rs_handle_block_break(mut st, dim, x, y, z)
     if res.broken {
+        RsWorld.rebuild_network_graph(mut st.world)
         let drop_pos: marrow.Vec3d = marrow.Vec3d {
             x: x.to_f64() + 0.5f64
             y: y.to_f64() + 0.5f64
@@ -1202,11 +1232,144 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Net, marrow.Save } {
     }
 }
 
+priv fn rhk_inv_to_player_slot(offset: u16) -> u16 {
+    if offset < RHK_PLAYER_MAIN_SLOTS {
+        RHK_PLAYER_HOTBAR_SLOTS + offset
+    } else if offset < RS_PLAYER_INV_SLOTS {
+        offset - RHK_PLAYER_MAIN_SLOTS
+    } else {
+        0u16
+    }
+}
+
+priv fn rhk_host_has_player(player_id: u32) -> bool needs { marrow.WorldRead } {
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let limit: u64 = if n.to_u64() < RHK_PLAYER_LIST_CAP { n.to_u64() } else { RHK_PLAYER_LIST_CAP }
+    let i: u64 = 0u64
+    while i < limit {
+        if ids[i] == player_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rhk_stack_handle_to_resource(sh: marrow.StackHandle) -> resource.ResourceStack {
+    if marrow.stack_handle_is_empty(sh) {
+        return resource.stack_empty()
+    }
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if resource.key_is_valid(sh.key) {
+        let meta: u32 = if resource.key_meta_hash(sh.key) != 0u32 {
+            resource.key_meta_hash(sh.key)
+        } else {
+            aux_meta
+        }
+        return resource.stack_new(resource.key_with_meta(sh.key, meta), sh.amount)
+    }
+    // Fold raw 64-bit canonical hashes whose top nibble exceeds KIND_COUNT so occupancy is
+    // tracked inside `resource.Inventory` without overwriting untouched host slots on push.
+    let ck: content.CanonicalKey = content.CanonicalKey { kind: content.RES_KIND_ITEM, id_hash: sh.key.bits }
+    match content.canonical_to_resource_key_bits(ck, aux_meta) {
+        .Some(bits) => resource.stack_new(resource.key_from_bits(bits), sh.amount),
+        .None => resource.stack_empty(),
+    }
+}
+
+priv fn rhk_resource_to_stack_handle(stack: resource.ResourceStack) -> marrow.StackHandle {
+    if resource.stack_is_empty(stack) {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: stack.key
+        amount: stack.amount
+        aux_val: resource.key_meta_hash(stack.key).to_u64()
+    }
+}
+
+priv fn rhk_slot_to_stack_handle(slot: storage.SlotStack) -> marrow.StackHandle {
+    if storage.SlotStack.is_empty(slot) {
+        return marrow.stack_handle_empty()
+    }
+    let raw: resource.ResourceKey = resource.key_from_bits(slot.item_hash)
+    let rk: resource.ResourceKey = if slot.meta_id != 0u32
+        && resource.key_is_valid(raw)
+        && resource.key_meta_hash(raw) == 0u32
+    {
+        resource.key_with_meta(raw, slot.meta_id)
+    } else {
+        raw
+    }
+    marrow.StackHandle {
+        key: rk
+        amount: slot.count.to_i64()
+        aux_val: slot.meta_id.to_u64()
+    }
+}
+
+priv fn rhk_get_active_carried(st: RsLiveState) -> storage.SlotStack {
+    if st.active_core_binding is .Some(b) {
+        return b.session.carried
+    }
+    if st.active_device_binding is .Some(db) {
+        return db.session.carried
+    }
+    storage.SlotStack.empty()
+}
+
+priv fn rhk_pull_player_inv(
+    player_id: u32,
+    mut inv: resource.Inventory,
+    mut snap: [resource.ResourceStack; 36],
+) needs { marrow.WorldRead } {
+    let i: u64 = 0u64
+    let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
+    while i < count {
+        let mc_slot: u16 = rhk_inv_to_player_slot(i.to_u16())
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, mc_slot)
+        resource.Inventory.set(mut inv, i, rhk_stack_handle_to_resource(sh))
+        snap[i] = resource.Inventory.get(inv, i)
+        i += 1u64
+    }
+}
+
+priv fn rhk_push_player_inv_deltas(
+    player_id: u32,
+    inv: resource.Inventory,
+    snap: [resource.ResourceStack; 36],
+) -> bool needs { marrow.WorldWrite } {
+    let pushed: bool = false
+    let i: u64 = 0u64
+    let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
+    while i < count {
+        let after: resource.ResourceStack = resource.Inventory.get(inv, i)
+        let before: resource.ResourceStack = snap[i]
+        if after.key.bits != before.key.bits || after.amount != before.amount {
+            let mc_slot: u16 = rhk_inv_to_player_slot(i.to_u16())
+            if marrow.WorldWrite.set_player_slot(player_id, mc_slot, rhk_resource_to_stack_handle(after)) {
+                pushed = true
+            }
+        }
+        i += 1u64
+    }
+    pushed
+}
+
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_HUD_2D`.
-/// Renders the active Refined Storage screen via `gui_sdk` and applies any emitted
-/// `RsGuiSdkAction` directly to the cached `RsLiveState` inside `RhkLiveBox`.
+/// Synchronizes the player's 36-slot inventory and cursor-carried stack with `marrow.WorldRead`
+/// and `marrow.WorldWrite`, renders the active Refined Storage screen via `gui_sdk`, and applies
+/// any emitted `RsGuiSdkAction` directly to the cached `RsLiveState` inside `RhkLiveBox`.
 /// Returns `true` if a screen was rendered.
-pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+pub fn on_hud_2d() -> bool needs {
+    marrow.Core,
+    marrow.UiV2,
+    marrow.Input,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.Save,
+} {
     let _tick: u64 = marrow.Core.tick()
     let _mods: u8 = marrow.Input.mods_mask()
     let cfg: str = marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "0")
@@ -1223,8 +1386,28 @@ pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.UiV2, marrow.Input, marro
             if !box_val.has_world && box_val.ui_state.overlay == RsGuiSdkOverlay.None {
                 return false
             }
+            let pid: u32 = box_val.state.local_session_player_id.to_u32()
+            let has_player: bool = rhk_host_has_player(pid)
+            let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
+            let before_carried: storage.SlotStack = storage.SlotStack.empty()
+            if has_player {
+                rhk_pull_player_inv(pid, mut box_val.state.player_inv, mut pulled_inv)
+                before_carried = rhk_get_active_carried(box_val.state)
+            }
             let res: RsActiveSdkRenderResult = rs_gui_sdk_frame(mut box_val.state, mut box_val.ui_state)
-            if res.changed || res.applied_clicks > 0u32 {
+            let synced_write: bool = false
+            if has_player {
+                if rhk_push_player_inv_deltas(pid, box_val.state.player_inv, pulled_inv) {
+                    synced_write = true
+                }
+                let after_carried: storage.SlotStack = rhk_get_active_carried(box_val.state)
+                if after_carried != before_carried {
+                    if marrow.WorldWrite.set_carried(pid, rhk_slot_to_stack_handle(after_carried)) {
+                        synced_write = true
+                    }
+                }
+            }
+            if res.changed || res.applied_clicks > 0u32 || synced_write {
                 box_val.dirty = true
                 marrow.Save.mark_dirty()
                 rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
@@ -1313,11 +1496,35 @@ priv fn rhk_read_staged_block_event(expected_op: u32) -> Option<RsBlockEvent> ne
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_PLACE`.
-/// Reads the staged `RsBlockEvent` (when present) and delegates to `rs_hooks_block_place`.
+/// Reads the live `marrow.Core.event_context()` when `hook_id != 0` (falling back to the staged
+/// `RS_SAVE_KEY_BLOCK_EVENT` blob only when `hook_id == 0`), resolves `block_hash` across all
+/// 368 registered Refined Storage 2 blocks, and rebuilds the network graph on success.
 pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_PLACE) else {
-        return false
+    let live: marrow.EventContext = marrow.Core.event_context()
+    let is_live: bool = live.hook_id != 0u16
+    let dim: i32 = 0i32
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    let z: i32 = 0i32
+    let block_hash: u64 = 0u64
+    let face: u8 = 0u8
+    if is_live {
+        dim = live.dim
+        x = live.x
+        y = live.y
+        z = live.z
+        block_hash = live.block_hash
+        face = live.face
+    } else {
+        let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_PLACE) else {
+            return false
+        }
+        dim = ev.dim
+        x = ev.x
+        y = ev.y
+        z = ev.z
+        block_hash = ev.block_hash
     }
     match rhk_acquire_live_box() {
         .Busy => false,
@@ -1326,11 +1533,12 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
             rhk_ensure_world_hydrated(mut box_val)
-            let ok: bool = rs_hooks_block_place(mut box_val.state, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+            let has_face: bool = is_live && face > 0u8 && face < world_pool.FACE_COUNT
+            let ok: bool = rhk_place_block(mut box_val.state, dim, x, y, z, block_hash, face, has_face)
             if ok {
                 box_val.has_world = true
                 box_val.dirty = true
-                rhk_sync_active_screen_cfg(box_val.state)
+                rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
             }
             ok
         }
@@ -1338,11 +1546,19 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_BREAK`.
-/// Reads the staged `RsBlockEvent` (when present) and delegates to `rs_hooks_block_break`.
+/// Reads the live `marrow.Core.event_context()` when `hook_id != 0` (falling back to the staged
+/// `RS_SAVE_KEY_BLOCK_EVENT` blob only when `hook_id == 0`), delegates to `rs_hooks_block_break`,
+/// and rebuilds the network graph on success.
 pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_BREAK) else {
-        return false
+    let live: marrow.EventContext = marrow.Core.event_context()
+    let (dim, x, y, z): (i32, i32, i32, i32) = if live.hook_id != 0u16 {
+        (live.dim, live.x, live.y, live.z)
+    } else {
+        let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_BREAK) else {
+            return false
+        }
+        (ev.dim, ev.x, ev.y, ev.z)
     }
     match rhk_acquire_live_box() {
         .Busy => false,
@@ -1351,7 +1567,7 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
             rhk_ensure_world_hydrated(mut box_val)
-            let res: RsBlockBreakResult = rs_hooks_block_break(mut box_val.state, ev.dim, ev.x, ev.y, ev.z)
+            let res: RsBlockBreakResult = rs_hooks_block_break(mut box_val.state, dim, x, y, z)
             if res.broken {
                 if box_val.ui_state.overlay == RsGuiSdkOverlay.ItemStorageBlock
                     || box_val.ui_state.overlay == RsGuiSdkOverlay.FluidStorageBlock
@@ -1371,11 +1587,61 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_INTERACT`.
-/// Reads the staged `RsBlockEvent` (when present) and delegates to `rs_hooks_block_interact`.
+/// Reads the live `marrow.Core.event_context()` when `hook_id != 0` (falling back to the staged
+/// `RS_SAVE_KEY_BLOCK_EVENT` blob only when `hook_id == 0`), checks reach against the live
+/// camera pose (or block center when unset), opens the matching screen or storage-block overlay,
+/// and notifies `marrow.WorldWrite.open_screen` so the host releases the cursor.
 pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_INTERACT) else {
-        return false
+    let live: marrow.EventContext = marrow.Core.event_context()
+    let is_live: bool = live.hook_id != 0u16
+    let dim: i32 = 0i32
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    let z: i32 = 0i32
+    let raw_pid: u64 = 0u64
+    let pdim: i32 = 0i32
+    let px: f64 = 0.0f64
+    let py: f64 = 0.0f64
+    let pz: f64 = 0.0f64
+    if is_live {
+        // Sneak-interacting while holding an item lets Minecraft place the block or use the item.
+        if (live.flags & RHK_EV_FLAG_SNEAK) != 0u32 && live.item_hash != 0u64 {
+            return false
+        }
+        let cam: marrow.CameraPose = marrow.Core.camera_pose()
+        if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+            return false
+        }
+        dim = live.dim
+        x = live.x
+        y = live.y
+        z = live.z
+        raw_pid = live.player_id.to_u64()
+        if cam != marrow.camera_pose_empty() {
+            pdim = cam.dim
+            px = cam.x
+            py = cam.y
+            pz = cam.z
+        } else {
+            pdim = dim
+            px = x.to_f64() + 0.5f64
+            py = y.to_f64() + 0.5f64
+            pz = z.to_f64() + 0.5f64
+        }
+    } else {
+        let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_INTERACT) else {
+            return false
+        }
+        dim = ev.dim
+        x = ev.x
+        y = ev.y
+        z = ev.z
+        raw_pid = ev.player_id
+        pdim = ev.player_dim
+        px = ev.px
+        py = ev.py
+        pz = ev.pz
     }
     match rhk_acquire_live_box() {
         .Busy => false,
@@ -1387,18 +1653,25 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
             if !box_val.has_world {
                 return false
             }
-            let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { box_val.state.local_session_player_id }
+            let pid: u64 = if raw_pid != 0u64 { raw_pid } else { box_val.state.local_session_player_id }
+            if is_live
+                && raw_pid != 0u64
+                && box_val.state.active_screen == RsActiveScreen.None
+                && box_val.state.session_players.len() == 0u64
+            {
+                box_val.state.local_session_player_id = pid
+            }
             let opened: Option<(RsActiveScreen, u32)> = rs_hooks_block_interact(
                 mut box_val.state,
                 pid,
-                ev.dim,
-                ev.x,
-                ev.y,
-                ev.z,
-                ev.player_dim,
-                ev.px,
-                ev.py,
-                ev.pz,
+                dim,
+                x,
+                y,
+                z,
+                pdim,
+                px,
+                py,
+                pz,
             )
             if opened.is_some() {
                 box_val.ui_state.overlay = RsGuiSdkOverlay.None
@@ -1408,18 +1681,18 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
                 return true
             }
             // Storage blocks (10 item/fluid tiers) open via `gui_sdk` overlay when within reach.
-            if ev.player_dim == ev.dim {
-                if RsNodePool.find_at(box_val.state.world.nodes, ev.dim, ev.x, ev.y, ev.z) is .Some(nid) {
+            if pdim == dim {
+                if RsNodePool.find_at(box_val.state.world.nodes, dim, x, y, z) is .Some(nid) {
                     let nu: u64 = nid.to_u64()
                     if box_val.state.world.nodes.kinds[nu] == RsNodeKind.StorageBlock {
-                        let dx: f64 = (ev.x.to_f64() + 0.5f64) - ev.px
-                        let dy: f64 = (ev.y.to_f64() + 0.5f64) - ev.py
-                        let dz: f64 = (ev.z.to_f64() + 0.5f64) - ev.pz
+                        let dx: f64 = (x.to_f64() + 0.5f64) - px
+                        let dy: f64 = (y.to_f64() + 0.5f64) - py
+                        let dz: f64 = (z.to_f64() + 0.5f64) - pz
                         if (dx * dx + dy * dy + dz * dz) <= 64.0f64 {
                             let bid: u32 = box_val.state.world.nodes.base_ids[nu]
                             RsGuiSdkUiState.open_storage_block(mut box_val.ui_state, nid, bid, 0i64)
                             let sid: u16 = rs_gui_sdk_active_screen_id(box_val.state, box_val.ui_state)
-                            let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid, ev.dim, ev.x, ev.y, ev.z)
+                            let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid, dim, x, y, z)
                             box_val.dirty = true
                             marrow.Save.mark_dirty()
                             rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
@@ -1548,14 +1821,62 @@ priv fn rhk_invalidate_chunk_render_cache(mut cache: RsRenderCache, pool: RsNode
     }
 }
 
+priv fn rhk_chunk_track_add(mut list: Vec<(i32, i32, i32)>, dim: i32, cx: i32, cz: i32) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (d, x, z): (i32, i32, i32) = list[i]
+        if d == dim && x == cx && z == cz {
+            return
+        }
+        i += 1u64
+    }
+    list.push((dim, cx, cz))
+}
+
+priv fn rhk_chunk_track_remove(mut list: Vec<(i32, i32, i32)>, dim: i32, cx: i32, cz: i32) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (d, x, z): (i32, i32, i32) = list[i]
+        if d == dim && x == cx && z == cz {
+            let last_idx: u64 = list.len() - 1u64
+            if i != last_idx {
+                list[i] = list[last_idx]
+            }
+            let _: Option<(i32, i32, i32)> = try { .Some(list.pop()?) } catch { std.NotFound { .. } => .None }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn rhk_chunk_track_has(list: Vec<(i32, i32, i32)>, dim: i32, cx: i32, cz: i32) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (d, x, z): (i32, i32, i32) = list[i]
+        if d == dim && x == cx && z == cz {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Canonical 0-argument entrypoint for `HOOK_CHUNK_LOAD`.
-/// Reads the staged 20-byte `RsChunkEvent` and invalidates stale render-cache entries in that chunk.
+/// Reads `(dim, cx, cz)` from `marrow.Core.event_context()` when `hook_id != 0` (falling back to
+/// the staged 20-byte `RsChunkEvent` when `hook_id == 0`), records the loaded chunk, and
+/// invalidates stale render-cache entries in that chunk.
 pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let .Some(ev) = rhk_read_staged_chunk_event(RS_CHUNK_OP_LOAD) else {
-        return false
+    let live: marrow.EventContext = marrow.Core.event_context()
+    let (dim, cx, cz): (i32, i32, i32) = if live.hook_id != 0u16 {
+        (live.dim, live.cx, live.cz)
+    } else {
+        let .Some(ev) = rhk_read_staged_chunk_event(RS_CHUNK_OP_LOAD) else {
+            return false
+        }
+        (ev.dim, ev.cx, ev.cz)
     }
-    let _loaded: bool = marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz)
+    let _loaded: bool = marrow.WorldRead.is_loaded(dim, cx, cz)
     match rhk_acquire_live_box() {
         .Busy => false,
         .Missing => false,
@@ -1563,21 +1884,30 @@ pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Sav
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
             rhk_ensure_world_hydrated(mut box_val)
+            rhk_chunk_track_add(mut box_val.loaded_chunks, dim, cx, cz)
             box_val.chunk_loads += 1u64
-            rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, ev.dim, ev.cx, ev.cz)
+            rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, dim, cx, cz)
             true
         }
     }
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_CHUNK_UNLOAD`.
-/// Reads the staged 20-byte `RsChunkEvent` and drops cached render entries for that chunk.
+/// Reads `(dim, cx, cz)` from `marrow.Core.event_context()` when `hook_id != 0` (falling back to
+/// the staged 20-byte `RsChunkEvent` when `hook_id == 0`), removes the chunk from tracked loaded
+/// chunks, and drops cached render entries for that chunk.
 pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let .Some(ev) = rhk_read_staged_chunk_event(RS_CHUNK_OP_UNLOAD) else {
-        return false
+    let live: marrow.EventContext = marrow.Core.event_context()
+    let (dim, cx, cz): (i32, i32, i32) = if live.hook_id != 0u16 {
+        (live.dim, live.cx, live.cz)
+    } else {
+        let .Some(ev) = rhk_read_staged_chunk_event(RS_CHUNK_OP_UNLOAD) else {
+            return false
+        }
+        (ev.dim, ev.cx, ev.cz)
     }
-    let _loaded: bool = marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz)
+    let _loaded: bool = marrow.WorldRead.is_loaded(dim, cx, cz)
     match rhk_acquire_live_box() {
         .Busy => false,
         .Missing => false,
@@ -1585,8 +1915,9 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.S
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
             rhk_ensure_world_hydrated(mut box_val)
+            rhk_chunk_track_remove(mut box_val.loaded_chunks, dim, cx, cz)
             box_val.chunk_unloads += 1u64
-            rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, ev.dim, ev.cx, ev.cz)
+            rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, dim, cx, cz)
             true
         }
     }
@@ -1619,11 +1950,12 @@ priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
 /// Lazily parses `marrow/atlas_manifest.json` via `marrow.Assets`, reads the staged
-/// `RsRenderCamera` (falling back to the cached local player pose), and submits cached
-/// instanced 3D node meshes through `rs_submit_world_render` onto `marrow.GpuV2`.
-/// Returns the number of submitted `marrow.MeshInstance` records.
+/// `RS_SAVE_KEY_RENDER_CAM` blob when present or the live `marrow.Core.camera_pose()` when
+/// absent, and submits cached instanced 3D node meshes through `rs_submit_world_render` onto
+/// `marrow.GpuV2`. Returns the number of submitted `marrow.MeshInstance` records.
 pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.Assets, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
+    let live_cam: marrow.CameraPose = marrow.Core.camera_pose()
     match rhk_acquire_live_box() {
         .Busy => 0u32,
         .Missing => 0u32,
@@ -1636,18 +1968,11 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
                 return 0u32
             }
             rhk_ensure_render_atlas(mut box_val)
-            let cam_raw: [u8; 40] = [0u8; 40]
-            let cam: RsRenderCamera = if marrow.Save.load_blob(RS_SAVE_KEY_RENDER_CAM, mut cam_raw) >= RS_RENDER_CAM_BYTES.to_i64() {
-                match rs_decode_render_camera(cam_raw) {
-                    .Some(c) => c,
-                    .None => RsRenderCamera.new(
-                        box_val.state.local_player_dim,
-                        box_val.state.local_player_x,
-                        box_val.state.local_player_y,
-                        box_val.state.local_player_z,
-                        RS_RENDER_DEFAULT_MAX_DIST,
-                    ),
-                }
+            let fallback_cam: RsRenderCamera = if std.f64.is_finite(live_cam.x)
+                && std.f64.is_finite(live_cam.y)
+                && std.f64.is_finite(live_cam.z)
+            {
+                RsRenderCamera.new(live_cam.dim, live_cam.x, live_cam.y, live_cam.z, RS_RENDER_DEFAULT_MAX_DIST)
             } else {
                 RsRenderCamera.new(
                     box_val.state.local_player_dim,
@@ -1656,6 +1981,15 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
                     box_val.state.local_player_z,
                     RS_RENDER_DEFAULT_MAX_DIST,
                 )
+            }
+            let cam_raw: [u8; 40] = [0u8; 40]
+            let cam: RsRenderCamera = if marrow.Save.load_blob(RS_SAVE_KEY_RENDER_CAM, mut cam_raw) >= RS_RENDER_CAM_BYTES.to_i64() {
+                match rs_decode_render_camera(cam_raw) {
+                    .Some(c) => c,
+                    .None => fallback_cam,
+                }
+            } else {
+                fallback_cam
             }
             let _cam_loaded: bool = marrow.WorldRead.is_loaded(
                 cam.dim,
@@ -1717,5 +2051,33 @@ pub fn rs_hooks_render_cache_frame_seq() -> u64 needs { marrow.Save } {
         }
         .Busy => 0u64,
         .Missing => 0u64,
+    }
+}
+
+/// Returns `true` when chunk `(dim, cx, cz)` is currently tracked as loaded in the active `RhkLiveBox`.
+pub fn rs_hooks_chunk_is_tracked(dim: i32, cx: i32, cz: i32) -> bool needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            let found: bool = rhk_chunk_track_has(box_val.loaded_chunks, dim, cx, cz)
+            rhk_release_live_box(handle, persisted, move box_val)
+            found
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Returns the cumulative `(chunk_loads, chunk_unloads)` counters from the active `RhkLiveBox`.
+pub fn rs_hooks_chunk_counts() -> (u64, u64) needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            let counts: (u64, u64) = (box_val.chunk_loads, box_val.chunk_unloads)
+            rhk_release_live_box(handle, persisted, move box_val)
+            counts
+        }
+        .Busy => (0u64, 0u64),
+        .Missing => (0u64, 0u64),
     }
 }

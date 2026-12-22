@@ -1987,3 +1987,68 @@ test "W6-AGENT-FIX: GET /state pure emits in_world, abi_schema_hash, dropped_com
     let (ls3, lb3) = send_pure(mut srv_log, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?since=6", 0u64, "")
     assert ls3 == 200u16 && lb3 == "{\"next_seq\":6,\"entries\":[]}"
 }
+
+test "W7-LIVE-PROOF: POST /act accepts coordinate click and mouse_move and rejects invalid inputs" {
+    let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40112u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Default coordinate click queues left-button down then up (tap) and blocks idle until drained.
+    let (st_tap, body_tap) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"x\":120,\"y\":80}")
+    assert st_tap == 200u16 && body_tap == "{\"ok\":true}"
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 10u64, "{\"idle\":true}").0 == 0u16
+    srv.waits.clear()
+    srv.active_wait_count = 0u32
+
+    let ev_tap: Vec<PendingMouse> = take_pending_mouse(mut srv)
+    assert ev_tap.len() == 2u64
+    assert ev_tap[0u64] == PendingMouse { x: 120.0f32, y: 80.0f32, button: 0u8, action: MOUSE_ACTION_DOWN }
+    assert ev_tap[1u64] == PendingMouse { x: 120.0f32, y: 80.0f32, button: 0u8, action: MOUSE_ACTION_UP }
+    assert take_pending_mouse(mut srv).is_empty()
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 20u64, "{\"idle\":true}").0 == 200u16
+
+    // Explicit button, action, fractional coordinates, boundary coordinates, and mouse_move.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"x\":0,\"y\":16384,\"button\":1,\"action\":\"down\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"x\":640.5,\"y\":360.25,\"button\":2,\"action\":\"up\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"mouse_move\",\"x\":-0.0,\"y\":512.75}").0 == 200u16
+    let ev_more: Vec<PendingMouse> = take_pending_mouse(mut srv)
+    assert ev_more.len() == 3u64
+    assert ev_more[0u64] == PendingMouse { x: 0.0f32, y: 16384.0f32, button: 1u8, action: MOUSE_ACTION_DOWN }
+    assert ev_more[1u64] == PendingMouse { x: 640.5f32, y: 360.25f32, button: 2u8, action: MOUSE_ACTION_UP }
+    assert ev_more[2u64] == PendingMouse { x: 0.0f32, y: 512.75f32, button: 0u8, action: MOUSE_ACTION_MOVE }
+    assert take_pending_mouse(mut srv).is_empty()
+
+    // Semantic id click still works and does not touch pending_mouse.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"id\":\"mod:demo/ok\"}").0 == 200u16
+    assert srv.pending_mouse.is_empty()
+
+    // Negative, out-of-range, non-finite, bad button/action, and missing id/x/y -> 400 bad_action.
+    let bad: [str; 18] = [
+        "{\"type\":\"click\"}",
+        "{\"type\":\"click\",\"x\":10}",
+        "{\"type\":\"click\",\"y\":20}",
+        "{\"type\":\"click\",\"x\":-1,\"y\":80}",
+        "{\"type\":\"click\",\"x\":120,\"y\":-0.01}",
+        "{\"type\":\"click\",\"x\":16384.5,\"y\":80}",
+        "{\"type\":\"click\",\"x\":120,\"y\":16385}",
+        "{\"type\":\"click\",\"x\":NaN,\"y\":80}",
+        "{\"type\":\"click\",\"x\":120,\"y\":Infinity}",
+        "{\"type\":\"click\",\"x\":1e40,\"y\":80}",
+        "{\"type\":\"click\",\"x\":\"120\",\"y\":80}",
+        "{\"type\":\"click\",\"id\":\"\",\"x\":120,\"y\":80}",
+        "{\"type\":\"click\",\"id\":123,\"x\":120,\"y\":80}",
+        "{\"type\":\"click\",\"x\":120,\"y\":80,\"button\":3}",
+        "{\"type\":\"click\",\"x\":120,\"y\":80,\"button\":-1}",
+        "{\"type\":\"click\",\"x\":120,\"y\":80,\"action\":\"hold\"}",
+        "{\"type\":\"mouse_move\",\"x\":10}",
+        "{\"type\":\"mouse_move\",\"x\":-5,\"y\":10}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad.len() {
+        let (st_b, body_b) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, bad[bi])
+        assert st_b == 400u16 && body_b == "{\"error\":\"bad_action\"}"
+        bi += 1u64
+    }
+    assert srv.pending_mouse.is_empty()
+}

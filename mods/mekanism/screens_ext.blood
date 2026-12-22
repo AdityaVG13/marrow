@@ -45,7 +45,7 @@ pub const MSE_KIND_SORTER: u32 = 109u32
 /// `net.ScreenOpenS2c.kind_id` for `ModificationStation` (`110`).
 pub const MSE_KIND_MOD_STATION: u32 = 110u32
 
-/// `net.ScreenOpenS2c.kind_id` for `Robit` 5-tab screen (`111`).
+/// `net.ScreenOpenS2c.kind_id` for `Robit` 8-tab screen (`111`).
 pub const MSE_KIND_ROBIT: u32 = 111u32
 
 /// Standard panel width for extended Mekanism container screens (`176 px`).
@@ -183,7 +183,7 @@ pub enum MekExtScreenKind {
     LogisticalSorter
     /// Modification Station (`176x166`).
     ModificationStation
-    /// Robit 5-tab companion screen (`176x166`).
+    /// Robit 8-tab companion screen (`176x166`).
     Robit
 }
 
@@ -751,9 +751,15 @@ pub fn mek_ext_robit_slot_visible(tab: RobitTab, slot_id: u16) -> bool {
         .Main => false,
         .Crafting => slot_id <= MSE_ROBIT_SLOT_CRAFT_OUT,
         .Inventory => slot_id >= MSE_ROBIT_SLOT_INV_START && slot_id < MSE_ROBIT_SLOT_INV_START + 27u16,
-        .Smelting => slot_id >= MSE_ROBIT_SLOT_SMELT_IN && slot_id <= MSE_ROBIT_SLOT_SMELT_OUT,
+        .Smelting => slot_id == MSE_ROBIT_SLOT_SMELT_IN || slot_id == MSE_ROBIT_SLOT_SMELT_OUT,
         .Repair => slot_id >= MSE_ROBIT_SLOT_REPAIR_LEFT && slot_id <= MSE_ROBIT_SLOT_REPAIR_OUT,
     }
+}
+
+/// Returns `true` when `slot_id` in a unified Robit `ContainerSession` is active on the 8-tab
+/// `RobitPanelTab` view (`Security`, `Rename`, and `Skin` expose only player inventory slots).
+pub fn mek_ext_robit_panel_slot_visible(tab: RobitPanelTab, slot_id: u16) -> bool {
+    mek_ext_robit_slot_visible(RobitPanelTab.to_core(tab), slot_id)
 }
 
 /// Synchronizes `a`'s 3x3 formula grid, 18 stock slots, and 6 output slots into `sess`.
@@ -1304,7 +1310,7 @@ pub struct ModStationSyncHandles {
     pub energy: net.SyncI64
     /// Station FE capacity.
     pub energy_cap: net.SyncI64
-    /// Client-writable selected module ID (`0..=22` or `0..=10`).
+    /// Client-writable selected module ID (`0..=23` or `0..=10`).
     pub selected_mod: net.SyncI64
     /// Installed unit count for selected module.
     pub installed_count: net.SyncI64
@@ -1328,14 +1334,14 @@ pub fn mod_station_sync_schema() -> (net.SyncSchema, ModStationSyncHandles) {
     (s, h)
 }
 
-/// Typed `net.SyncSchema` handles for the 5-tab `Robit` screen.
+/// Typed `net.SyncSchema` handles for the 8-tab `Robit` screen.
 @derive(Copy, Eq)
 pub struct RobitSyncHandles {
     /// Stored FE.
     pub energy: net.SyncI64
     /// Maximum FE capacity.
     pub energy_cap: net.SyncI64
-    /// Client-writable active tab (`0..=4`).
+    /// Client-writable active tab (`0..=7` for `RobitPanelTab`, `0..=4` for core `RobitTab`).
     pub active_tab: net.SyncI64
     /// Client-writable skin ID (`0..=12`).
     pub skin_id: net.SyncI64
@@ -1387,6 +1393,18 @@ pub fn robit_write_sync(mut st: net.SyncState, h: RobitSyncHandles, r: RobitStat
     let _: bool = net.SyncState.set_i64(mut st, h.burn_total, aux.burn_time_total.to_i64())
     let _: bool = net.SyncState.set_i64(mut st, h.repair_xp, aux.repair_xp_cost.to_i64())
     let _: bool = net.SyncState.set_str(mut st, h.name, aux.name)
+}
+
+/// Writes `r`, `aux`, and the full 8-tab `panel_tab` (`0..=7`) into `st`.
+pub fn robit_write_sync_panel(
+    mut st: net.SyncState,
+    h: RobitSyncHandles,
+    r: RobitState,
+    aux: RobitAuxState,
+    panel_tab: RobitPanelTab,
+) {
+    robit_write_sync(mut st, h, r, aux)
+    let _: bool = net.SyncState.set_i64(mut st, h.active_tab, RobitPanelTab.to_u8(panel_tab).to_i64())
 }
 
 /// Builds the canonical `net.SyncSchema` for any `MekExtScreenKind`.
@@ -2182,16 +2200,16 @@ pub fn render_mod_station_screen(
 }
 
 // ---------------------------------------------------------------------------
-// Screen 10: Robit 5-tab screen (176x166)
+// Screen 10: Robit 8-tab screen (176x166)
 // ---------------------------------------------------------------------------
 
 /// User action emitted by `render_robit_screen`.
 pub struct RobitScreenAction {
     /// Updated active `RobitTab`.
     pub active_tab: RobitTab
-    /// Updated custom Robit name (from `Main` tab text edit).
+    /// Updated custom Robit name (from `Main` or `Rename` tab text edit).
     pub name: str
-    /// `true` when the skin cycle button was clicked.
+    /// `true` when the skin cycle/next button was clicked.
     pub cycle_skin_clicked: bool
     /// `true` when the `Go Home` button was clicked.
     pub go_home_clicked: bool
@@ -2205,38 +2223,57 @@ pub struct RobitScreenAction {
     pub slot_changed: bool
 }
 
-/// Renders the 5-tab `Robit` screen (`176x166` + 5 right-side tabs: Main, Crafting, Inventory,
-/// Smelting, Repair) with live interactive `ContainerSession` slots.
-pub fn render_robit_screen(
+/// User action emitted by `render_robit_panel_screen` for the full 8-tab `RobitPanelTab` view.
+pub struct RobitPanelScreenAction {
+    /// Updated active 8-tab `RobitPanelTab`.
+    pub active_panel_tab: RobitPanelTab
+    /// Core `RobitScreenAction` (with `active_tab` projected via `RobitPanelTab.to_core`).
+    pub core: RobitScreenAction
+    /// `true` when the `Security` tab mode cycle button was clicked.
+    pub cycle_security_clicked: bool
+    /// `true` when the `Skin` tab previous-skin button was clicked.
+    pub prev_skin_clicked: bool
+}
+
+/// Renders the full 8-tab `Robit` screen (`176x166` + 8 right-side tabs: Main, Crafting,
+/// Inventory, Smelting [FE-only], Repair, Security, Rename, Skin) using `RobitPanelTab`.
+pub fn render_robit_panel_screen(
     r: RobitState,
     aux: RobitAuxState,
+    active_tab: RobitPanelTab,
+    security_mode: u8,
     opts: MekExtRenderOpts,
     mut sess: storage.ContainerSession,
-) -> RobitScreenAction needs { marrow.UiV2 } {
+) -> RobitPanelScreenAction needs { marrow.UiV2 } {
     let dark: bool = opts.dark
     let can_reach: bool = opts.can_reach
     let th: kit_vanilla.VanillaTheme = mse_theme(dark)
     let (ox, oy, w, h): (f32, f32, f32, f32) = mse_panel_origin(.Robit)
     kit_vanilla.container_panel_sdk(th, "mse.robit.panel", aux.name, marrow.rect(ox, oy, w, h))
 
-    // 5 right-side tabs.
-    let next_tab: RobitTab = aux.active_tab
+    // 8 right-side tabs (Main, Crafting, Inventory, Smelting, Repair, Security, Rename, Skin).
+    let next_panel_tab: RobitPanelTab = active_tab
     let tx: f32 = ox + w
-    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_main", "M", aux.active_tab is .Main, marrow.rect(tx, oy + 8.0f32, 22.0f32, 16.0f32)) { next_tab = .Main }
-    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_craft", "C", aux.active_tab is .Crafting, marrow.rect(tx, oy + 26.0f32, 22.0f32, 16.0f32)) { next_tab = .Crafting }
-    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_inv", "I", aux.active_tab is .Inventory, marrow.rect(tx, oy + 44.0f32, 22.0f32, 16.0f32)) { next_tab = .Inventory }
-    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_smelt", "S", aux.active_tab is .Smelting, marrow.rect(tx, oy + 62.0f32, 22.0f32, 16.0f32)) { next_tab = .Smelting }
-    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_repair", "R", aux.active_tab is .Repair, marrow.rect(tx, oy + 80.0f32, 22.0f32, 16.0f32)) { next_tab = .Repair }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_main", "M", active_tab is .Main, marrow.rect(tx, oy + 8.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Main }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_craft", "C", active_tab is .Crafting, marrow.rect(tx, oy + 26.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Crafting }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_inv", "I", active_tab is .Inventory, marrow.rect(tx, oy + 44.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Inventory }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_smelt", "S", active_tab is .Smelting, marrow.rect(tx, oy + 62.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Smelting }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_repair", "R", active_tab is .Repair, marrow.rect(tx, oy + 80.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Repair }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_sec", "Sc", active_tab is .Security, marrow.rect(tx, oy + 98.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Security }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_rename", "Rn", active_tab is .Rename, marrow.rect(tx, oy + 116.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Rename }
+    if kit_vanilla.mc_tab_side_sdk(th, "mse.robit.tab_skin", "Sk", active_tab is .Skin, marrow.rect(tx, oy + 134.0f32, 22.0f32, 16.0f32)) { next_panel_tab = .Skin }
 
     let next_name: str = aux.name.clone()
     let cyc_skin: bool = false
+    let prev_skin: bool = false
+    let cyc_sec: bool = false
     let go_home: bool = false
     let pickup: bool = false
     let next_follow: bool = aux.follow_enabled
     let next_drop: bool = aux.drop_pickup_enabled
     let changed: bool = false
 
-    match aux.active_tab {
+    match active_tab {
         .Main => {
             let inp: marrow.InputResult = marrow.UiV2.text_edit("mse.robit.name", aux.name, "Robit", 32u32, marrow.rect(ox + 10.0f32, oy + 18.0f32, 100.0f32, 14.0f32), 0u8)
             next_name = inp.value
@@ -2269,16 +2306,12 @@ pub fn render_robit_screen(
             }
         },
         .Smelting => {
+            // Upstream Mekanism 10.7.19 Robit smelting is FE-only (no solid-fuel slot).
             if mse_render_session_slot(th, "mse.robit.sm_in", mut sess, MSE_ROBIT_SLOT_SMELT_IN, ox, oy, 0u8, can_reach) { changed = true }
-            if mse_render_session_slot(th, "mse.robit.sm_fuel", mut sess, MSE_ROBIT_SLOT_SMELT_FUEL, ox, oy, 0u8, can_reach) { changed = true }
             if mse_render_session_slot(th, "mse.robit.sm_out", mut sess, MSE_ROBIT_SLOT_SMELT_OUT, ox, oy, 0u8, can_reach) { changed = true }
-            let flame01: f32 = if aux.burn_time_total > 0i32 {
-                mse_ratio01(aux.burn_time.to_i64(), aux.burn_time_total.to_i64())
-            } else {
-                0.0f32
-            }
-            kit_vanilla.mc_burn_flame_sdk("mse.robit.flame", flame01, ox + 58.0f32, oy + 37.0f32)
             kit_vanilla.mc_progress_arrow_sdk("mse.robit.sm_arr", mse_ratio01(r.smelting_progress.to_i64(), ROBIT_SMELT_TICKS.to_i64()), ox + 80.0f32, oy + 35.0f32)
+            kit_vanilla.mc_label_sdk(th, "mse.robit.sm_fe", mse_fmt_si_i64(r.energy, "FE"), ox + 10.0f32, oy + 62.0f32)
+            kit_vanilla.mc_energy_bar_sdk(th, "mse.robit.sm_energy", r.energy, r.energy_cap, marrow.rect(ox + 154.0f32, oy + 18.0f32, 14.0f32, 58.0f32))
         },
         .Repair => {
             if mse_render_session_slot(th, "mse.robit.rp_l", mut sess, MSE_ROBIT_SLOT_REPAIR_LEFT, ox, oy, 0u8, can_reach) { changed = true }
@@ -2287,12 +2320,26 @@ pub fn render_robit_screen(
             kit_vanilla.mc_progress_arrow_sdk("mse.robit.rp_arr", 0.0f32, ox + 102.0f32, oy + 47.0f32)
             kit_vanilla.mc_label_sdk(th, "mse.robit.rp_xp", mse_fmt_kv("XP Cost: ", mse_fmt_i64_str(aux.repair_xp_cost.to_i64())), ox + 27.0f32, oy + 68.0f32)
         },
+        .Security => {
+            kit_vanilla.mc_label_sdk(th, "mse.robit.sec_lbl", mse_fmt_kv("Security: ", mek_gui_security_mode_name(security_mode)), ox + 10.0f32, oy + 24.0f32)
+            cyc_sec = kit_vanilla.mc_button_sdk(th, "mse.robit.sec_cycle", "Cycle Mode", true, marrow.rect(ox + 10.0f32, oy + 42.0f32, 96.0f32, 16.0f32))
+        },
+        .Rename => {
+            kit_vanilla.mc_label_sdk(th, "mse.robit.rename_lbl", "Name:", ox + 10.0f32, oy + 20.0f32)
+            let inp: marrow.InputResult = marrow.UiV2.text_edit("mse.robit.rename_input", aux.name, "Robit", 32u32, marrow.rect(ox + 10.0f32, oy + 32.0f32, 136.0f32, 14.0f32), 0u8)
+            next_name = inp.value
+        },
+        .Skin => {
+            kit_vanilla.mc_label_sdk(th, "mse.robit.skin_lbl", mse_fmt_kv("Skin: ", robit_skin_name(r.skin_id)), ox + 10.0f32, oy + 24.0f32)
+            prev_skin = kit_vanilla.mc_button_sdk(th, "mse.robit.skin_prev", "<", true, marrow.rect(ox + 10.0f32, oy + 42.0f32, 24.0f32, 16.0f32))
+            cyc_skin = kit_vanilla.mc_button_sdk(th, "mse.robit.skin_next", ">", true, marrow.rect(ox + 116.0f32, oy + 42.0f32, 24.0f32, 16.0f32))
+        },
     }
 
     if mse_render_player_slots(th, "mse.robit.p.", mut sess, MSE_ROBIT_SLOT_PLAYER_START, ox, oy, can_reach) { changed = true }
 
-    RobitScreenAction {
-        active_tab: next_tab
+    let core: RobitScreenAction = RobitScreenAction {
+        active_tab: RobitPanelTab.to_core(next_panel_tab)
         name: move next_name
         cycle_skin_clicked: cyc_skin
         go_home_clicked: go_home
@@ -2301,4 +2348,21 @@ pub fn render_robit_screen(
         drop_pickup_enabled: next_drop
         slot_changed: changed
     }
+    RobitPanelScreenAction {
+        active_panel_tab: next_panel_tab
+        core: move core
+        cycle_security_clicked: cyc_sec
+        prev_skin_clicked: prev_skin
+    }
+}
+
+/// Renders the `Robit` screen using the 5-variant `RobitTab` stored in `aux.active_tab`
+/// (delegates to `render_robit_panel_screen` with all 8 right-side tabs).
+pub fn render_robit_screen(
+    r: RobitState,
+    aux: RobitAuxState,
+    opts: MekExtRenderOpts,
+    mut sess: storage.ContainerSession,
+) -> RobitScreenAction needs { marrow.UiV2 } {
+    render_robit_panel_screen(r, aux, RobitPanelTab.from_core(aux.active_tab), MEK_SECURITY_PUBLIC, opts, mut sess).core
 }

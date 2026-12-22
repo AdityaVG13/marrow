@@ -436,3 +436,129 @@ test "mc shadow color fallback glyphs and default advances" {
         a += 1u32
     }
 }
+
+priv fn atlas_slot_alpha_count_cw(pixels: [u8], sheet_w: u64, cw: u64, slot: u32) -> u64 {
+    let cc: u64 = (slot & 15u32).to_u64()
+    let cr: u64 = (slot >> 4u32).to_u64()
+    let lit: u64 = 0u64
+    let gy: u64 = 0u64
+    while gy < cw {
+        let gx: u64 = 0u64
+        while gx < cw {
+            let off: u64 = ((cr * cw + gy) * sheet_w + (cc * cw + gx)) * 4u64
+            if pixels[off + 3u64] != 0u8 {
+                lit += 1u64
+            }
+            gx += 1u64
+        }
+        gy += 1u64
+    }
+    lit
+}
+
+priv fn atlas_slot_is_all_zero(pixels: [u8], sheet_w: u64, cw: u64, slot: u32) -> bool {
+    let cc: u64 = (slot & 15u32).to_u64()
+    let cr: u64 = (slot >> 4u32).to_u64()
+    let gy: u64 = 0u64
+    while gy < cw {
+        let gx: u64 = 0u64
+        while gx < cw {
+            let off: u64 = ((cr * cw + gy) * sheet_w + (cc * cw + gx)) * 4u64
+            if pixels[off] != 0u8 || pixels[off + 1u64] != 0u8 || pixels[off + 2u64] != 0u8 || pixels[off + 3u64] != 0u8 {
+                return false
+            }
+            gx += 1u64
+        }
+        gy += 1u64
+    }
+    true
+}
+
+priv fn atlas_cell_px_off(sheet_w: u64, cw: u64, slot: u32, lx: u64, ly: u64) -> u64 {
+    let cc: u64 = (slot & 15u32).to_u64()
+    let cr: u64 = (slot >> 4u32).to_u64()
+    ((cr * cw + ly) * sheet_w + (cc * cw + lx)) * 4u64
+}
+
+test "W7-LIVE-PROOF: middot separator stamps only after ascii load and nonlatin overwrites it" {
+    // 1. Before load_mc_font_ascii, build_font_atlas_rgba8 is strictly 100% zeroed.
+    let base_atlas: Vec<u8> = build_font_atlas_rgba8()
+    assert base_atlas.len() == 128u64 * 64u64 * 4u64
+    let zi: u64 = 0u64
+    while zi < base_atlas.len() {
+        assert base_atlas[zi] == 0u8
+        zi += 1u64
+    }
+
+    // 2. Rejected blank ascii.png does not stamp slot 95 or mark mc_font_loaded.
+    let ctx: UiContext = UiContext.new()
+    let blank: Vec<u8> = make_zero_rgba(128u32, 128u32)
+    assert !load_mc_font_ascii(mut ctx, blank.view_of(), 128u32, 128u32)
+    assert !ctx.mc_font_loaded && ctx.font_pixels_pending.is_empty()
+
+    // 3. Valid 128x128 ascii.png (cw = 8) without nonlatin_european.png stamps 1x1 white dot
+    //    at local (1, 3) of GLYPH_MIDDOT (slot 95) with advance 3.0; unloaded ASCII stays zero.
+    let s128: Vec<u8> = make_zero_rgba(128u32, 128u32)
+    paint_cell_px(mut s128, 128u32, 65u32 & 15u32, 65u32 >> 4u32, 8u32, 2u32, 1u32, 255u8, 255u8, 255u8, 255u8)
+    assert load_mc_font_ascii(mut ctx, s128.view_of(), 128u32, 128u32)
+    let p128: [u8] = ctx.font_pixels_pending.view_of()
+    assert atlas_slot_alpha_count(p128, GLYPH_MIDDOT) == 1u64
+    let m_off: u64 = atlas_cell_px_off(128u64, 8u64, GLYPH_MIDDOT, 1u64, 3u64)
+    assert p128[m_off] == 255u8 && p128[m_off + 1u64] == 255u8 && p128[m_off + 2u64] == 255u8 && p128[m_off + 3u64] == 255u8
+    assert font_approx_eq(ctx.glyph_advances[GLYPH_MIDDOT.to_u64()], 3.0f32, 0.001f32)
+
+    let slot_a: u32 = 65u32 - 32u32
+    let si: u32 = 0u32
+    while si < FONT_GLYPH_COUNT {
+        if si == slot_a || si == GLYPH_MIDDOT {
+            assert atlas_slot_alpha_count(p128, si) == 1u64
+        } else {
+            assert atlas_slot_is_all_zero(p128, 128u64, 8u64, si)
+        }
+        si += 1u32
+    }
+
+    // 4. load_mc_font_nonlatin cleanly overwrites slot 95 (clearing the stamped (1, 3) dot).
+    let nl: Vec<u8> = make_zero_rgba(128u32, 72u32)
+    paint_cell_px(mut nl, 128u32, 3u32, 0u32, 8u32, 0u32, 3u32, 240u8, 230u8, 220u8, 255u8)
+    assert load_mc_font_nonlatin(mut ctx, nl.view_of(), 128u32, 72u32)
+    let p_nl: [u8] = ctx.font_pixels_pending.view_of()
+    assert atlas_slot_alpha_count(p_nl, GLYPH_MIDDOT) == 1u64
+    let nl_off: u64 = atlas_cell_px_off(128u64, 8u64, GLYPH_MIDDOT, 0u64, 3u64)
+    assert p_nl[nl_off] == 240u8 && p_nl[nl_off + 1u64] == 230u8 && p_nl[nl_off + 2u64] == 220u8 && p_nl[nl_off + 3u64] == 255u8
+    let old_off: u64 = atlas_cell_px_off(128u64, 8u64, GLYPH_MIDDOT, 1u64, 3u64)
+    assert p_nl[old_off] == 0u8 && p_nl[old_off + 1u64] == 0u8 && p_nl[old_off + 2u64] == 0u8 && p_nl[old_off + 3u64] == 0u8
+    assert font_approx_eq(ctx.glyph_advances[GLYPH_MIDDOT.to_u64()], 2.0f32, 0.001f32)
+
+    // 5. Post-upload sub-rect path (font_tex != 0, font_pixels_pending empty) also overwrites slot 95.
+    let ctx_sub: UiContext = UiContext.new()
+    assert load_mc_font_ascii(mut ctx_sub, s128.view_of(), 128u32, 128u32)
+    ctx_sub.font_tex = 1u32
+    ctx_sub.font_pixels_pending.clear()
+    assert load_mc_font_nonlatin(mut ctx_sub, nl.view_of(), 128u32, 72u32)
+    assert ctx_sub.font_pending_subs.len() == 1u64
+    let sub_px: [u8] = ctx_sub.font_pending_subs[0u64].pixels.view_of()
+    let sub_new: u64 = (3u64 * 8u64 + 0u64) * 4u64
+    let sub_old: u64 = (3u64 * 8u64 + 1u64) * 4u64
+    assert sub_px[sub_new + 3u64] == 255u8 && sub_px[sub_old + 3u64] == 0u8
+
+    // 6. HD 256x256 ascii.png (cw = 16) scales the separator dot proportionally to 2x2 at (2..4, 6..8).
+    let ctx_hd: UiContext = UiContext.new()
+    let s256: Vec<u8> = make_zero_rgba(256u32, 256u32)
+    paint_cell_px(mut s256, 256u32, 65u32 & 15u32, 65u32 >> 4u32, 16u32, 4u32, 2u32, 255u8, 255u8, 255u8, 255u8)
+    assert load_mc_font_ascii(mut ctx_hd, s256.view_of(), 256u32, 256u32)
+    let p256: [u8] = ctx_hd.font_pixels_pending.view_of()
+    assert atlas_slot_alpha_count_cw(p256, 256u64, 16u64, GLYPH_MIDDOT) == 4u64
+    let hy: u64 = 6u64
+    while hy < 8u64 {
+        let hx: u64 = 2u64
+        while hx < 4u64 {
+            let ho: u64 = atlas_cell_px_off(256u64, 16u64, GLYPH_MIDDOT, hx, hy)
+            assert p256[ho] == 255u8 && p256[ho + 1u64] == 255u8 && p256[ho + 2u64] == 255u8 && p256[ho + 3u64] == 255u8
+            hx += 1u64
+        }
+        hy += 1u64
+    }
+    assert atlas_slot_is_all_zero(p256, 256u64, 16u64, 66u32 - 32u32)
+    assert font_approx_eq(ctx_hd.glyph_advances[GLYPH_MIDDOT.to_u64()], 3.0f32, 0.001f32)
+}
