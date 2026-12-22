@@ -37,20 +37,78 @@ pub fn splitmix64_unit_f64(mut state: u64) -> f64 {
     (w >> 11u64).to_f64() * F64_INV_2POW53
 }
 
-/// Combined persistent state for all Ender IO machines and capacitor bank clusters.
+/// Spatial `WorldPool` kind tag for placed `MachinePool` rows.
+pub const EIO_SPATIAL_MACHINE: u16 = 1u16
+
+/// Spatial `WorldPool` kind tag for placed `ConduitBundle` blocks.
+pub const EIO_SPATIAL_CONDUIT: u16 = 2u16
+
+/// Spatial `WorldPool` kind tag for placed `CapacitorBankPool` member blocks.
+pub const EIO_SPATIAL_CAPBANK: u16 = 3u16
+
+/// Spatial `WorldPool` kind tag for placed standalone `Obelisk` blocks.
+pub const EIO_SPATIAL_OBELISK: u16 = 4u16
+
+/// Spatial `WorldPool` kind tag for placed `DimensionalTransceiver` blocks.
+pub const EIO_SPATIAL_TRANSCEIVER: u16 = 5u16
+
+/// Spatial `WorldPool` kind tag for placed `TravelAnchor` blocks.
+pub const EIO_SPATIAL_TRAVEL_ANCHOR: u16 = 6u16
+
+/// Combined persistent state for all Ender IO machines, capacitor bank clusters,
+/// and unified `world_pool.WorldPool` spatial occupancy + `SidePortTable`.
 pub struct EnderIoWorld {
     /// Flat SoA machine pool.
     pub machines: MachinePool
-    /// Flat capacitor bank multiblock cluster pool.
+    /// Coordinate-backed capacitor bank multiblock cluster pool.
     pub banks: CapacitorBankPool
+    /// Unified spatial index mapping every placed Ender IO block `DimPos -> WorldHandle`.
+    pub spatial: world_pool.WorldPool
+    /// Per-face port configuration table in lockstep with `spatial` dense rows.
+    pub ports: world_pool.SidePortTable
+    /// Lockstep dense column mapping `spatial` dense row -> subsystem row index.
+    pub spatial_sub_idx: Vec<u32>
 }
 
 /// Creates an empty `EnderIoWorld` with pre-reserved machine and bank capacities.
 pub fn EnderIoWorld.new(machine_cap: u64, bank_cap: u64) -> EnderIoWorld {
+    let total_cap: u64 = machine_cap + bank_cap
     EnderIoWorld {
         machines: MachinePool.new(machine_cap),
         banks: CapacitorBankPool.new(bank_cap),
+        spatial: world_pool.WorldPool.with_capacity(total_cap),
+        ports: world_pool.SidePortTable.with_capacity(total_cap),
+        spatial_sub_idx: Vec.with_capacity<u32>(total_cap),
     }
+}
+
+/// Inserts a block entry at `pos` with `kind` and subsystem index `sub_idx` into
+/// `w.spatial` / `w.ports` / `w.spatial_sub_idx`. Returns `.None` if occupied.
+pub fn EnderIoWorld.register_spatial(
+    mut w: EnderIoWorld,
+    pos: world_pool.DimPos,
+    kind: u16,
+    sub_idx: u32,
+) -> Option<(world_pool.WorldHandle, u32)> {
+    let .Some((h, d)) = world_pool.WorldPool.insert(mut w.spatial, pos, kind, 0u16) else {
+        return .None
+    }
+    world_pool.SidePortTable.on_insert(mut w.ports)
+    w.spatial_sub_idx.push(sub_idx)
+    .Some((h, d))
+}
+
+/// Removes the spatial entry occupying `pos` from `w.spatial` / `w.ports` / `w.spatial_sub_idx`.
+pub fn EnderIoWorld.unregister_spatial(
+    mut w: EnderIoWorld,
+    pos: world_pool.DimPos,
+) -> Option<world_pool.RemoveSwap> {
+    let .Some(sw) = world_pool.WorldPool.remove_at(mut w.spatial, pos) else {
+        return .None
+    }
+    world_pool.SidePortTable.on_swap_remove(mut w.ports, sw)
+    world_pool.swap_pop_u32(mut w.spatial_sub_idx, sw)
+    .Some(sw)
 }
 
 priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
@@ -474,6 +532,7 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         mp.aux_i64.push(ai_a)
         mp.aux_i64_b.push(ai_b)
         mp.filter_idx.push(fi)
+        let _ = MachinePool.sync_spatial_row(mut mp, kind, io_cfg, rs_mode, px, py, pz, dm)
         i += 1u64
     }
 
@@ -604,5 +663,23 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
     if pos != buf.len() {
         fail save.SaveError.BadHeader
     }
-    EnderIoWorld { machines: move mp, banks: move bp }
+    let w: EnderIoWorld = EnderIoWorld {
+        machines: move mp,
+        banks: move bp,
+        spatial: world_pool.WorldPool.with_capacity(mcount + bcount),
+        ports: world_pool.SidePortTable.with_capacity(mcount + bcount),
+        spatial_sub_idx: Vec.with_capacity<u32>(mcount + bcount),
+    }
+    let mi: u64 = 0u64
+    while mi < w.machines.kind.len() {
+        let dp: world_pool.DimPos = world_pool.DimPos.new(
+            w.machines.dim[mi],
+            w.machines.pos_x[mi],
+            w.machines.pos_y[mi],
+            w.machines.pos_z[mi],
+        )
+        let _ = EnderIoWorld.register_spatial(mut w, dp, EIO_SPATIAL_MACHINE, mi.to_u32())
+        mi += 1u64
+    }
+    w
 }

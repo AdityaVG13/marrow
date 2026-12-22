@@ -456,15 +456,17 @@ test "elh_block_interact_opens_exact_screens_with_atlas_dims" {
     assert r_tx.handled && r_tx.open_screen && st.active_screen == .Transceiver
     assert eio_screen_dims_for_active(st.active_screen) == (256u16, 256u16)
 
-    // 7. Travel Anchor (176x184) at (0, 64, -4) - selects anchor and reports open_screen.
+    // 7. Travel Anchor (176x184) at (0, 64, -4) - opens real EioActiveScreen.TravelAnchor.
     let r_ta: EioInteractOutcome = eio_handle_block_interact(
         mut st, dim, 0i32, 64i32, -4i32, content.id_hash_full("enderio:travel_anchor"), 0u64, FACE_UP, false,
     )
     assert r_ta.handled && r_ta.cancel_vanilla && r_ta.open_screen
     assert st.selected_block_pos == graph.pack_pos(0i32, 64i32, -4i32)
-    assert st.active_screen == .None
+    assert st.active_screen == .TravelAnchor
     assert eio_screen_id_for_block(content.id_hash_full("enderio:travel_anchor")) == .Some(EIO_SCREEN_TRAVEL_ANCHOR)
     assert eio_screen_dims_for_id(EIO_SCREEN_TRAVEL_ANCHOR) == .Some((176u16, 184u16))
+    assert eio_screen_dims_for_active(.TravelAnchor) == (176u16, 184u16)
+    assert elh_test_render_inst_count(mut st) > 0u32
     assert eio_screen_dims_for_active(.None) == (0u16, 0u16)
 
     // Sneaking while holding an item on a machine returns unhandled so vanilla can place adjacent.
@@ -526,10 +528,26 @@ test "elh_real_alloy_smelting_all_9_alloys_end_to_end" {
     )
     assert open_res.handled && open_res.open_screen && st.active_screen == .AlloySmelter
 
-    // Verify item-hash lookup bridges live Minecraft/Ender IO IDs into RecipeIndex keys.
-    assert eio_item_key_from_hash(content.id_hash_full("minecraft:iron_ingot")) == .Some(eio_item_key(ID_MC_IRON_INGOT).bits)
-    assert eio_item_key_from_hash(content.id_hash_full("enderio:silicon")) == .Some(eio_item_key(ID_ITEM_SILICON).bits)
-    assert eio_item_key_from_hash(content.id_hash_full("enderio:redstone_alloy_ingot")) == .Some(eio_item_key(ID_ITEM_REDSTONE_ALLOY_INGOT).bits)
+    // Verify item-hash lookup uses content.CanonicalKey for all vanilla, EIO, and cross-mod items.
+    assert eio_item_key_from_hash(0u64) is .None
+    let k_iron: content.CanonicalKey = content.CanonicalKey.item("minecraft", "iron_ingot")
+    let k_sil: content.CanonicalKey = content.CanonicalKey.item("enderio", "silicon")
+    let k_rs_alloy: content.CanonicalKey = content.CanonicalKey.item("enderio", "redstone_alloy_ingot")
+    let k_osm: content.CanonicalKey = content.CanonicalKey.item("mekanism", "ingot_osmium")
+    let k_neth: content.CanonicalKey = content.CanonicalKey.item("minecraft", "netherite_block")
+    assert eio_item_key_from_hash(k_iron.id_hash) == content.canonical_to_resource_key_bits(k_iron, 0u32)
+    assert eio_item_key_from_hash(k_sil.id_hash) == content.canonical_to_resource_key_bits(k_sil, 0u32)
+    assert eio_item_key_from_hash(k_rs_alloy.id_hash) == content.canonical_to_resource_key_bits(k_rs_alloy, 0u32)
+    match eio_item_key_from_hash(k_osm.id_hash) {
+        .Some(bits) => assert content.canonical_matches_resource_key(k_osm, bits),
+        .None => assert false,
+    }
+    match eio_item_key_from_hash(k_neth.id_hash) {
+        .Some(bits) => assert content.canonical_matches_resource_key(k_neth, bits),
+        .None => assert false,
+    }
+    let k_water: content.CanonicalKey = content.CanonicalKey.fluid("minecraft", "water")
+    assert eio_fluid_key_from_hash(k_water.id_hash) == content.canonical_to_resource_key_bits(k_water, 0u32)
 
     // Smelt all 9 canonical alloys via `on_server_tick` against the 53-recipe index.
     let e_before: i64 = eio_machine_insert_energy(mut st, dim, ax, ay, az, 100_000i64)
@@ -590,7 +608,7 @@ test "elh_block_break_machine_inventory_and_swap_remove_safety" {
     assert eio_machine_insert_input(mut st, dim, 2i32, 64i32, 0i32, 0u64, eio_item_key(ID_MC_COAL).bits, 5i64) == 5i64
     st.world.machines.ball[i1] = GrindingBall.flint()
 
-    // Bind an energy conduit endpoint pointing to i0 (removed) and another to i1 (moved -> 0).
+    // Bind energy conduit endpoints via generational WorldHandles to i0 (removed) and i1 (moved -> 0).
     let h_e: u64 = content.id_hash_full("enderio:energy_conduit")
     let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_e)
     let bidx: u32 = match ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(1i32, 64i32, 0i32)) {
@@ -600,12 +618,8 @@ test "elh_block_break_machine_inventory_and_swap_remove_safety" {
             0u32
         },
     }
-    assert ConduitWorld.set_endpoint_with_target(
-        mut st.conduits, bidx, endpoint_new(bidx, FACE_WEST, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 0u32,
-    )
-    assert ConduitWorld.set_endpoint_with_target(
-        mut st.conduits, bidx, endpoint_new(bidx, FACE_EAST, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 1u32,
-    )
+    assert eio_bind_conduit_energy_target(mut st, bidx, FACE_WEST, EP_MODE_IN, dim, 0i32, 64i32, 0i32)
+    assert eio_bind_conduit_energy_target(mut st, bidx, FACE_EAST, EP_MODE_IN, dim, 2i32, 64i32, 0i32)
 
     // Open Alloy Smelter screen, then break it.
     let _: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 0i32, 64i32, 0i32, 0u64, 0u64, FACE_NORTH, false)
@@ -627,21 +641,22 @@ test "elh_block_break_machine_inventory_and_swap_remove_safety" {
     let sag_in: resource.ResourceStack = MachinePool.get_input(st.world.machines, 0u64, 0u64)
     assert sag_in.key.bits == eio_item_key(ID_MC_COAL).bits && sag_in.amount == 5i64
     let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
-    let seen_west_none: bool = false
-    let seen_east_zero: bool = false
-    let ei: u64 = 0u64
-    while ei < st.conduits.endpoints.len() {
-        if st.conduits.endpoint_alive[ei] != 0u8 && st.conduits.endpoints[ei].cond_type == COND_ENERGY {
-            if st.conduits.endpoints[ei].face == FACE_WEST && st.conduits.endpoint_targets[ei] == 0xFFFF_FFFFu32 {
-                seen_west_none = true
-            }
-            if st.conduits.endpoints[ei].face == FACE_EAST && st.conduits.endpoint_targets[ei] == 0u32 {
-                seen_east_zero = true
-            }
-        }
-        ei += 1u64
-    }
-    assert seen_west_none && seen_east_zero
+    let hw: world_pool.WorldHandle = ConduitWorld.get_endpoint_target_handle(st.conduits, bidx, FACE_WEST, COND_ENERGY)
+    let he: world_pool.WorldHandle = ConduitWorld.get_endpoint_target_handle(st.conduits, bidx, FACE_EAST, COND_ENERGY)
+    assert !world_pool.WorldPool.is_alive(st.world.machines.spatial, hw)
+    assert world_pool.WorldPool.dense_of(st.world.machines.spatial, hw) is .None
+    assert world_pool.WorldPool.dense_of(st.world.machines.spatial, he) == .Some(0u32)
+    // Buffered conduit energy skips stale WEST handle and delivers to moved EAST handle (row 0).
+    let _: i64 = ConduitWorld.insert_bundle_energy(mut st.conduits, bidx, 500i64)
+    let sag_e_before: i64 = st.world.machines.energy[0u64]
+    let moved_e: i64 = ConduitWorld.tick_energy_transfers_pool(
+        mut st.conduits,
+        st.world.machines.spatial,
+        mut st.world.machines.energy.view_of_mut(),
+        st.world.machines.energy_cap.view_of(),
+    )
+    assert moved_e == 500i64
+    assert st.world.machines.energy[0u64] == sag_e_before + 500i64
 
     // Verify MachinePool saves/decodes cleanly after swap-remove.
     let blob: Vec<u8> = encode_world_blob(st.world.machines, st.world.banks, false)
@@ -663,15 +678,24 @@ test "elh_block_break_machine_inventory_and_swap_remove_safety" {
     assert elh_test_drop_count(d1.view_of(), eio_item_key(ID_BALL_FLINT).bits) == 1i64
     assert elh_test_drop_count(d1.view_of(), eio_item_key(ID_MC_COAL).bits) == 5i64
 
-    // Breaking a capacitor bank block shrinks a 2-block cluster to 1, then removes it.
-    let ci: u64 = CapacitorBankPool.add(mut st.world.banks, .Vibrant, 2u32, 20_000_000i64)
-    st.active_screen = .CapBank
-    st.selected_index = ci
-    assert eio_break_capacitor_bank_block(mut st, ci) == .Some((eio_item_key(ID_CAPBANK_VIBRANT).bits, 1i32))
-    assert st.world.banks.clusters[ci].block_count == 1u32
-    assert st.world.banks.clusters[ci].capacity == CAPBANK_VIBRANT_CAP
-    assert st.world.banks.clusters[ci].energy == 10_000_000i64
-    assert eio_break_capacitor_bank_block(mut st, ci) == .Some((eio_item_key(ID_CAPBANK_VIBRANT).bits, 1i32))
+    // Coordinate-backed capacitor bank: placing 2 adjacent blocks merges them; breaking shrinks & removes.
+    let _ = eio_place_capacitor_bank_at(mut st, dim, 30i32, 64i32, 0i32, .Vibrant, 10_000_000i64)
+    let .Some(ci) = eio_place_capacitor_bank_at(mut st, dim, 31i32, 64i32, 0i32, .Vibrant, 10_000_000i64) else {
+        assert false
+        return
+    }
+    assert st.world.banks.clusters.len() == 1u64
+    assert st.world.banks.clusters[ci].block_count == 2u32
+    assert st.world.banks.clusters[ci].energy == 20_000_000i64
+    let _ = eio_handle_block_interact(mut st, dim, 30i32, 64i32, 0i32, 0u64, 0u64, FACE_UP, false)
+    assert st.active_screen == .CapBank
+    assert eio_break_capacitor_bank_at(mut st, dim, 31i32, 64i32, 0i32) == .Some((eio_item_key(ID_CAPBANK_VIBRANT).bits, 1i32, 10_000_000i64))
+    assert st.world.banks.clusters[0u64].block_count == 1u32
+    assert st.world.banks.clusters[0u64].capacity == CAPBANK_VIBRANT_CAP
+    assert st.world.banks.clusters[0u64].energy == 10_000_000i64
+    assert st.active_screen == .CapBank
+    let d_cb: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 30i32, 64i32, 0i32)
+    assert elh_test_drop_count(d_cb.view_of(), eio_item_key(ID_CAPBANK_VIBRANT).bits) == 1i64
     assert st.world.banks.clusters.len() == 0u64
     assert st.active_screen == .None
 
@@ -827,11 +851,16 @@ test "elh_edge_cases_save_roundtrip_sag_chain_and_interact_guards" {
     let _: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 4i32, 64i32, 0i32)
     assert st.active_screen == .SagMill && st.selected_index == 0u64
 
-    // 7. Tiered capacitor bank selection picks matching cluster tier; Transceiver renders > 0, TravelAnchor renders 0.
-    let _: u64 = CapacitorBankPool.add(mut st.world.banks, .Basic, 1u32, 100_000i64)
-    let _: u64 = CapacitorBankPool.add(mut st.world.banks, .Vibrant, 1u32, 5_000_000i64)
+    // 7. Coordinate-backed capacitor bank selection resolves exact cluster at coordinate (no tier guessing).
+    let _ = eio_place_capacitor_bank_at(mut st, dim, 12i32, 64i32, 0i32, .Basic, 100_000i64)
+    let _ = eio_place_capacitor_bank_at(mut st, dim, 13i32, 64i32, 0i32, .Vibrant, 5_000_000i64)
+    assert st.world.banks.clusters.len() == 2u64
+    let cb_miss: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 50i32, 64i32, 50i32, content.id_hash_full("enderio:vibrant_capacitor_bank"), 0u64, FACE_UP, false,
+    )
+    assert cb_miss == EioInteractOutcome.none()
     let _: EioInteractOutcome = eio_handle_block_interact(
-        mut st, dim, 12i32, 64i32, 0i32, content.id_hash_full("enderio:vibrant_capacitor_bank"), 0u64, FACE_UP, false,
+        mut st, dim, 13i32, 64i32, 0i32, content.id_hash_full("enderio:vibrant_capacitor_bank"), 0u64, FACE_UP, false,
     )
     assert st.active_screen == .CapBank && st.selected_index == 1u64
     let _: EioInteractOutcome = eio_handle_block_interact(
@@ -845,5 +874,99 @@ test "elh_edge_cases_save_roundtrip_sag_chain_and_interact_guards" {
     )
     assert elh_test_render_inst_count(mut demo) > 0u32
     let _: EioInteractOutcome = eio_handle_block_interact(mut demo, dim, 0i32, 64i32, -4i32, 0u64, 0u64, FACE_UP, false)
-    assert demo.active_screen == .None && elh_test_render_inst_count(mut demo) == 0u32
+    assert demo.active_screen == .TravelAnchor && elh_test_render_inst_count(mut demo) > 0u32
+    // Breaking the open Travel Anchor closes the screen cleanly.
+    let _ = eio_handle_block_break(mut demo, dim, 0i32, 64i32, -4i32)
+    assert demo.active_screen == .None
+}
+
+test "elh_pm09_wrench_orthogonal_to_redstone_and_capbank_bfs_split" {
+    let st: EnderIoModState = eio_live_state_new()
+    let dim: i32 = ELH_TEST_DIM
+    let h_energy: u64 = content.id_hash_full("enderio:energy_conduit")
+    let h_alloy: u64 = content.id_hash_full("enderio:alloy_smelter")
+    let _ = eio_place_conduit_at(mut st, dim, 0i32, 64i32, 0i32, h_energy)
+    let _ = eio_place_machine_at(mut st, dim, 1i32, 64i32, 0i32, h_alloy, CapacitorSlot.from_kind(.Basic))
+    let .Some(bidx) = ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(0i32, 64i32, 0i32)) else {
+        assert false
+        return
+    }
+    let .Some(mh) = MachinePool.handle_at(st.world.machines, dim, 1i32, 64i32, 0i32) else {
+        assert false
+        return
+    }
+    // Configure endpoint with EP_MODE_IN and EP_RS_HIGH on channel 2.
+    let ep: FaceConduitEndpoint = endpoint_new(
+        bidx, FACE_EAST, COND_ENERGY, EP_MODE_IN, 2u8, 5i16, ep_rs_flags(EP_RS_HIGH, 4u8), 0u8, 0u32,
+    )
+    assert ConduitWorld.set_endpoint_with_handle(mut st.conduits, bidx, ep, mh)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    // Toggle wrench disabled ON: must NOT clobber redstone_mode or endpoint mode/channel.
+    assert eio_set_face_wrench_disabled(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, COND_ENERGY, true)
+    assert eio_is_face_wrench_disabled(st.conduits, bidx, FACE_EAST, COND_ENERGY)
+    match ConduitWorld.get_endpoint(st.conduits, bidx, FACE_EAST, COND_ENERGY) {
+        .Some(after_dis) => {
+            assert after_dis.mode == EP_MODE_IN
+            assert ep_rs_mode(after_dis) == EP_RS_HIGH
+            assert ep_rs_channel(after_dis) == 4u8
+            assert after_dis.channel == 2u8
+        },
+        .None => assert false,
+    }
+    let bh: world_pool.WorldHandle = ConduitWorld.bundle_handle_of(st.conduits, bidx)
+    let .Some(bd) = world_pool.WorldPool.dense_of(st.conduits.pool, bh) else {
+        assert false
+        return
+    }
+    assert world_pool.SidePortTable.is_wrench_disabled(st.conduits.type_ports[COND_ENERGY.to_u64()], bd, FACE_EAST)
+    assert world_pool.SidePortTable.get_redstone_mode(st.conduits.type_ports[COND_ENERGY.to_u64()], bd, FACE_EAST) == EP_RS_HIGH
+
+    // While wrench-disabled, energy transfer is blocked even when EP_RS_ALWAYS.
+    let ep_always: FaceConduitEndpoint = endpoint_new(bidx, FACE_EAST, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32)
+    assert ConduitWorld.set_endpoint_with_handle(mut st.conduits, bidx, ep_always, mh)
+    let _: i64 = ConduitWorld.insert_bundle_energy(mut st.conduits, bidx, 200i64)
+    assert ConduitWorld.tick_energy_transfers_pool(
+        mut st.conduits,
+        st.world.machines.spatial,
+        mut st.world.machines.energy.view_of_mut(),
+        st.world.machines.energy_cap.view_of(),
+    ) == 0i64
+
+    // Re-enabling wrench lets the buffered 200 FE flow cleanly.
+    assert eio_set_face_wrench_disabled(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, COND_ENERGY, false)
+    assert ConduitWorld.tick_energy_transfers_pool(
+        mut st.conduits,
+        st.world.machines.spatial,
+        mut st.world.machines.energy.view_of_mut(),
+        st.world.machines.energy_cap.view_of(),
+    ) == 200i64
+
+    // Restore EP_RS_LOW, toggle via eio_try_wrench_at twice, confirm redstone_mode stays EP_RS_LOW.
+    let ep_low: FaceConduitEndpoint = endpoint_new(
+        bidx, FACE_EAST, COND_ENERGY, EP_MODE_OUT, 0u8, 0i16, ep_rs_flags(EP_RS_LOW, 1u8), 0u8, 0u32,
+    )
+    assert ConduitWorld.set_endpoint_with_handle(mut st.conduits, bidx, ep_low, mh)
+    let _ = eio_try_wrench_at(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, false)
+    assert eio_is_face_wrench_disabled(st.conduits, bidx, FACE_EAST, COND_ENERGY)
+    let _ = eio_try_wrench_at(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, false)
+    assert !eio_is_face_wrench_disabled(st.conduits, bidx, FACE_EAST, COND_ENERGY)
+    assert world_pool.SidePortTable.get_redstone_mode(st.conduits.type_ports[COND_ENERGY.to_u64()], bd, FACE_EAST) == EP_RS_LOW
+
+    // 3-block line (10,64,0)-(11,64,0)-(12,64,0) with bridge merge + BFS split on center break.
+    let _ = eio_place_capacitor_bank_at(mut st, dim, 10i32, 64i32, 0i32, .Basic, 333i64)
+    let _ = eio_place_capacitor_bank_at(mut st, dim, 12i32, 64i32, 0i32, .Basic, 334i64)
+    assert st.world.banks.clusters.len() == 2u64
+    let _ = eio_place_capacitor_bank_at(mut st, dim, 11i32, 64i32, 0i32, .Basic, 334i64)
+    assert st.world.banks.clusters.len() == 1u64
+    assert st.world.banks.clusters[0u64].block_count == 3u32
+    assert st.world.banks.clusters[0u64].energy == 1001i64
+    let .Some((_, _, drop_e)) = eio_break_capacitor_bank_at(mut st, dim, 11i32, 64i32, 0i32) else {
+        assert false
+        return
+    }
+    assert st.world.banks.clusters.len() == 2u64
+    assert CapacitorBankPool.total_energy(st.world.banks) + drop_e == 1001i64
+    assert CapacitorBankPool.cluster_id_at(st.world.banks, world_pool.DimPos.new(dim, 10i32, 64i32, 0i32))
+        != CapacitorBankPool.cluster_id_at(st.world.banks, world_pool.DimPos.new(dim, 12i32, 64i32, 0i32))
 }

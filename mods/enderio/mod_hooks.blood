@@ -15,6 +15,38 @@ pub const YETA_MASK_ALL: u8 = 0xFFu8
 /// Default key code that cycles the Yeta Wrench conduit-layer display mask (`KEY_Y`).
 pub const YETA_TOGGLE_KEY: u32 = marrow.KEY_Y
 
+/// Upstream `256x256` Travel Anchor GUI background sheet (`TravelAnchorScreen.java`, `f13c8fb2`).
+pub const EIO_SHEET_TRAVEL_ANCHOR: str = "assets/enderio/textures/gui/screen/travel_anchor.png"
+
+/// Total logical width in pixels of the Travel Anchor GUI (`TravelAnchorScreen.java`, `f13c8fb2`).
+pub const TRAVEL_ANCHOR_GUI_W: f32 = 176.0f32
+
+/// Total logical height in pixels of the Travel Anchor GUI (`TravelAnchorScreen.java`, `f13c8fb2`).
+pub const TRAVEL_ANCHOR_GUI_H: f32 = 184.0f32
+
+priv const EMH_TA_EDIT_X: f32 = 25.0f32
+priv const EMH_TA_EDIT_Y: f32 = 14.0f32
+priv const EMH_TA_EDIT_W: f32 = 87.0f32
+priv const EMH_TA_EDIT_H: f32 = 18.0f32
+priv const EMH_TA_GHOST_X: f32 = 125.0f32
+priv const EMH_TA_GHOST_Y: f32 = 10.0f32
+priv const EMH_TA_VIS_X: f32 = 150.0f32
+priv const EMH_TA_VIS_Y: f32 = 10.0f32
+priv const EMH_TA_VIS_SIZE: f32 = 16.0f32
+priv const EMH_TA_INV_X: f32 = 8.0f32
+priv const EMH_TA_INV_Y: f32 = 103.0f32
+priv const EMH_TA_INV_LABEL_X: f32 = 8.0f32
+priv const EMH_TA_INV_LABEL_Y: f32 = 92.0f32
+priv const EMH_WHITE: u32 = 0xFFFFFFFFu32
+priv const EMH_HOVER_VEIL: u32 = 0xFFFFFF80u32
+priv const EMH_GHOST_HINT: u32 = 0xFFFFFF2Cu32
+priv const EMH_EYE_SCLERA: u32 = 0xD8F3ECFFu32
+priv const EMH_EYE_IRIS: u32 = 0x2A9D8FFFu32
+priv const EMH_EYE_PUPIL: u32 = 0x101418FFu32
+priv const EMH_EYE_MUTED: u32 = 0xA0A0A0FFu32
+priv const EMH_EYE_CLOSED_BG: u32 = 0x2B2D32FFu32
+priv const EMH_EYE_SLASH: u32 = 0xF17471FFu32
+
 /// Default pre-reserved machine slot capacity for `EnderIoModState.new()`.
 priv const EMH_DEFAULT_MACHINE_CAP: u64 = 16u64
 
@@ -59,6 +91,8 @@ pub enum EioActiveScreen {
     XpObelisk,
     /// Dimensional Transceiver screen (`render_transceiver_gui`).
     Transceiver,
+    /// Travel Anchor configuration screen (`render_travel_anchor_gui`, `176x184`).
+    TravelAnchor,
 }
 
 /// Unified server and client runtime state for the Ender IO mod.
@@ -211,18 +245,24 @@ pub fn EnderIoModState.with_demo() -> EnderIoModState {
         dim,
     )
 
-    // 2. Capacitor Bank cluster with pending in/out traffic for the next tick.
-    let bank_idx: u64 = CapacitorBankPool.add(mut st.world.banks, .Vibrant, 1u32, 18_000_000i64)
-    let _: i64 = CapacitorBankCluster.insert_energy(
-        mut st.world.banks.clusters[bank_idx],
-        10_000i64,
-        false,
-    )
-    let _: i64 = CapacitorBankCluster.extract_energy(
-        mut st.world.banks.clusters[bank_idx],
-        5_000i64,
-        false,
-    )
+    // 2. Coordinate-backed Capacitor Bank block at (3, 64, 0) with pending in/out traffic.
+    if CapacitorBankPool.place_at(
+        mut st.world.banks,
+        world_pool.DimPos.new(dim, 3i32, 64i32, 0i32),
+        .Vibrant,
+        18_000_000i64,
+    ) is .Some(bank_idx) {
+        let _: i64 = CapacitorBankCluster.insert_energy(
+            mut st.world.banks.clusters[bank_idx],
+            10_000i64,
+            false,
+        )
+        let _: i64 = CapacitorBankCluster.extract_energy(
+            mut st.world.banks.clusters[bank_idx],
+            5_000i64,
+            false,
+        )
+    }
 
     // 3. Two adjacent conduit bundles in chunk (0, 0) with buffered energy to equalize.
     ConduitWorld.on_chunk_loaded(mut st.conduits, dim, 0i32, 0i32, true)
@@ -285,6 +325,7 @@ pub fn EnderIoModState.with_demo() -> EnderIoModState {
     st.selected_dim = dim
     st.selected_index = 0u64
     st.player_xp_points = xp_points_for_level(15i32)
+    eio_sync_spatial(mut st)
     st
 }
 
@@ -349,8 +390,9 @@ pub fn on_server_tick(mut st: EnderIoModState) {
         mut st.conduits,
         mut st.conduit_redstone_inputs.view_of_mut(),
     )
-    let _: i64 = ConduitWorld.tick_energy_transfers(
+    let _: i64 = ConduitWorld.tick_energy_transfers_pool(
         mut st.conduits,
+        st.world.machines.spatial,
         mut st.world.machines.energy.view_of_mut(),
         st.world.machines.energy_cap.view_of(),
     )
@@ -518,25 +560,25 @@ priv fn emh_tx_tab_to_kind(tab: u8) -> TransceiverChannelKind {
     }
 }
 
-/// Finds the machine of `want` kind at `(dim, packed_pos)`, falling back to the first
-/// matching machine of that kind if none occupies the selected block.
+/// Finds the machine of `want` kind at `(dim, packed_pos)` in `O(1)` via `WorldPool`,
+/// falling back to the first matching machine of that kind only when the selected block
+/// holds no machine of `want` kind.
 priv fn emh_find_machine(pool: MachinePool, want: MachineKind, dim: i32, packed_pos: u64) -> Option<u64> {
     let (sx, sy, sz): (i32, i32, i32) = graph.unpack_pos(packed_pos)
+    if MachinePool.index_at(pool, dim, sx, sy, sz) is .Some(idx) {
+        if pool.kind[idx] == want {
+            return .Some(idx)
+        }
+    }
     let n: u64 = pool.kind.len()
     let i: u64 = 0u64
-    let first: Option<u64> = .None
     while i < n {
         if pool.kind[i] == want {
-            if first is .None {
-                first = .Some(i)
-            }
-            if pool.dim[i] == dim && pool.pos_x[i] == sx && pool.pos_y[i] == sy && pool.pos_z[i] == sz {
-                return .Some(i)
-            }
+            return .Some(i)
         }
         i += 1u64
     }
-    first
+    .None
 }
 
 /// Finds the alive conduit bundle at `(dim, packed_pos)`, falling back to the first
@@ -561,15 +603,10 @@ priv fn emh_find_bundle(w: ConduitWorld, dim: i32, packed_pos: u64) -> Option<u3
     .None
 }
 
-/// Finds the capacitor bank cluster at `selected_index`, falling back to index `0`.
-priv fn emh_find_bank(pool: CapacitorBankPool, selected_index: u64) -> Option<u64> {
-    if selected_index < pool.clusters.len() {
-        return .Some(selected_index)
-    }
-    if pool.clusters.len() > 0u64 {
-        return .Some(0u64)
-    }
-    .None
+/// Finds the capacitor bank cluster occupying exact `(dim, packed_pos)` via `WorldPool`.
+priv fn emh_find_bank(pool: CapacitorBankPool, dim: i32, packed_pos: u64) -> Option<u64> {
+    let (sx, sy, sz): (i32, i32, i32) = graph.unpack_pos(packed_pos)
+    CapacitorBankPool.cluster_index_at(pool, world_pool.DimPos.new(dim, sx, sy, sz))
 }
 
 /// Finds the transceiver node at `(dim, packed_pos)`, falling back to index `0`.
@@ -844,7 +881,7 @@ priv fn emh_render_sag_mill(mut st: EnderIoModState, mut ctx: ui.UiContext, th: 
 /// Renders the Capacitor Bank multiblock screen from `st` and writes back I/O and redstone edits.
 priv fn emh_render_capbank(mut st: EnderIoModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
     let view: CapBankGuiView = CapBankGuiView.empty()
-    let found: Option<u64> = emh_find_bank(st.world.banks, st.selected_index)
+    let found: Option<u64> = emh_find_bank(st.world.banks, st.selected_dim, st.selected_block_pos)
     match found {
         .Some(idx) => {
             let tier_io: i64 = CapacitorBankCluster.max_tier_io(st.world.banks.clusters[idx])
@@ -1079,5 +1116,354 @@ pub fn on_hud_2d(mut st: EnderIoModState, mut ctx: ui.UiContext) {
         .CapBank => emh_render_capbank(mut st, mut ctx, th),
         .XpObelisk => emh_render_xp_obelisk(mut st, mut ctx, th),
         .Transceiver => emh_render_transceiver(mut st, mut ctx, th),
+        .TravelAnchor => render_travel_anchor_screen(mut st, mut ctx),
+    }
+}
+
+/// UI state snapshot for the Travel Anchor configuration screen (`176x184`).
+pub struct TravelAnchorGuiView {
+    /// Display label edited in the anchor name box (clamped to `TRAVEL_MAX_LABEL_BYTES`).
+    pub label: str
+    /// `true` when the anchor is visible for Staff of Travelling waypoint selection.
+    pub visible: bool
+    /// Packed item key for the ghost paint block slot (`0` when unpainted).
+    pub paint_item_key: u64
+    /// Packed item keys for the 36 player inventory slots (`0..26` main, `27..35` hotbar).
+    pub inv_keys: [u64; 36]
+    /// Stack counts paired with `inv_keys`.
+    pub inv_amounts: [i64; 36]
+}
+
+/// Returns a clean default `TravelAnchorGuiView` (empty label, visible, empty slots).
+pub fn TravelAnchorGuiView.empty() -> TravelAnchorGuiView {
+    TravelAnchorGuiView {
+        label: "",
+        visible: true,
+        paint_item_key: 0u64,
+        inv_keys: [0u64; 36],
+        inv_amounts: [0i64; 36],
+    }
+}
+
+/// Per-frame interaction summary emitted by `render_travel_anchor_gui`.
+@derive(Copy, Eq)
+pub struct TravelAnchorGuiEvent {
+    /// `true` when `view.label` or `view.visible` changed on this frame.
+    pub changed: bool
+    /// `true` when `view.label` changed on this frame.
+    pub label_changed: bool
+    /// `true` when `view.visible` was toggled on this frame.
+    pub visibility_changed: bool
+    /// `true` when the ghost paint slot was left-clicked.
+    pub ghost_slot_clicked: bool
+    /// `true` when the ghost paint slot was right-clicked.
+    pub ghost_slot_right_clicked: bool
+}
+
+/// Clamps UTF-8 string `s` to at most `max_bytes` bytes without splitting a code point.
+priv fn emh_clamp_utf8(s: str, max_bytes: u64) -> str {
+    let raw: [u8] = s
+    if raw.len() <= max_bytes {
+        return s.clone()
+    }
+    let pos: u64 = max_bytes
+    while pos > 0u64 && (raw[pos] & 0xC0u8) == 0x80u8 {
+        pos -= 1u64
+    }
+    s[0u64..pos].clone()
+}
+
+/// Formats an indexed widget identifier such as `"inv_0"`.
+priv fn emh_fmt_idx(prefix: str, idx: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 8u64)
+    b.push_str(prefix)
+    b.push_u64(idx)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+/// Draws a standard `18x18` slot frame around inner `16x16` origin `(inner_x, inner_y)`,
+/// omitting the recessed frame when `baked_frame` is `true` and the slot is empty.
+priv fn emh_draw_slot(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    item_key: u64,
+    amount: i64,
+    inner_x: f32,
+    inner_y: f32,
+    baked_frame: bool,
+) -> ui.SlotEvent {
+    let fr: marrow.Rect = marrow.rect(
+        kit_vanilla.snap_px(inner_x - 1.0f32),
+        kit_vanilla.snap_px(inner_y - 1.0f32),
+        kit_vanilla.SLOT_SIZE,
+        kit_vanilla.SLOT_SIZE,
+    )
+    if baked_frame && item_key == 0u64 {
+        let hovered: bool = ui.is_hovered(ctx, fr)
+        if hovered {
+            ui.set_capture_mouse(mut ctx, true)
+            let ir: marrow.Rect = marrow.rect(fr.x + 1.0f32, fr.y + 1.0f32, 16.0f32, 16.0f32)
+            ui.rect_fill(mut ctx, ir, EMH_HOVER_VEIL, 0u8)
+        }
+        let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
+        let right_clicked: bool = hovered && ctx.mouse_right_clicked
+        let shift_clicked: bool = (clicked || right_clicked) && ctx.shift_down
+        let held: bool = hovered && ctx.mouse_down
+        eg_push_node(mut ctx, id, marrow.UiRole.Slot, "", 0.0f32, clicked, true, held, fr)
+        return ui.SlotEvent {
+            hovered: hovered,
+            clicked: clicked,
+            right_clicked: right_clicked,
+            shift_clicked: shift_clicked,
+            held: held,
+        }
+    }
+    kit_vanilla.mc_slot(mut ctx, th, id, item_key, amount, -1.0f32, 0.0f32, fr)
+}
+
+/// Draws a crisp integer-pixel eye icon centered inside a `16x16` toggle button rect `r`.
+priv fn emh_draw_visibility_eye(mut ctx: ui.UiContext, r: marrow.Rect, visible: bool) {
+    let rx: f32 = r.x
+    let ry: f32 = r.y
+    let lid: u32 = if visible { EMH_WHITE } else { EMH_EYE_MUTED }
+
+    if visible {
+        ui.rect_fill(mut ctx, marrow.rect(rx + 5.0f32, ry + 6.0f32, 6.0f32, 4.0f32), EMH_EYE_SCLERA, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(rx + 4.0f32, ry + 7.0f32, 1.0f32, 2.0f32), EMH_EYE_SCLERA, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(rx + 11.0f32, ry + 7.0f32, 1.0f32, 2.0f32), EMH_EYE_SCLERA, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(rx + 6.0f32, ry + 6.0f32, 4.0f32, 4.0f32), EMH_EYE_IRIS, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(rx + 7.0f32, ry + 7.0f32, 2.0f32, 2.0f32), EMH_EYE_PUPIL, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(rx + 7.0f32, ry + 7.0f32, 1.0f32, 1.0f32), EMH_WHITE, 0u8)
+    } else {
+        ui.rect_fill(mut ctx, marrow.rect(rx + 5.0f32, ry + 6.0f32, 6.0f32, 4.0f32), EMH_EYE_CLOSED_BG, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(rx + 4.0f32, ry + 7.0f32, 1.0f32, 2.0f32), EMH_EYE_CLOSED_BG, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(rx + 11.0f32, ry + 7.0f32, 1.0f32, 2.0f32), EMH_EYE_CLOSED_BG, 0u8)
+    }
+
+    ui.rect_fill(mut ctx, marrow.rect(rx + 5.0f32, ry + 5.0f32, 6.0f32, 1.0f32), lid, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(rx + 4.0f32, ry + 6.0f32, 1.0f32, 1.0f32), lid, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(rx + 11.0f32, ry + 6.0f32, 1.0f32, 1.0f32), lid, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(rx + 3.0f32, ry + 7.0f32, 1.0f32, 2.0f32), lid, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(rx + 12.0f32, ry + 7.0f32, 1.0f32, 2.0f32), lid, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(rx + 4.0f32, ry + 9.0f32, 1.0f32, 1.0f32), lid, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(rx + 11.0f32, ry + 9.0f32, 1.0f32, 1.0f32), lid, 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(rx + 5.0f32, ry + 10.0f32, 6.0f32, 1.0f32), lid, 0u8)
+
+    if !visible {
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let kf: f32 = k.to_f32()
+            ui.rect_fill(mut ctx, marrow.rect(rx + 4.0f32 + kf, ry + 11.0f32 - kf, 1.0f32, 1.0f32), EMH_EYE_SLASH, 0u8)
+            k += 1u64
+        }
+    }
+}
+
+/// Finds the selected `TravelAnchor` on `st` by exact `(selected_dim, selected_block_pos)`,
+/// with no fallback to index `0`.
+priv fn emh_find_travel_anchor(st: EnderIoModState) -> Option<u64> {
+    let (sx, sy, sz): (i32, i32, i32) = graph.unpack_pos(st.selected_block_pos)
+    let n: u64 = st.travel_anchors.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.travel_anchors[i].dim == st.selected_dim
+            && st.travel_anchors[i].x == sx
+            && st.travel_anchors[i].y == sy
+            && st.travel_anchors[i].z == sz
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Renders the Ender IO Travel Anchor GUI anchored at `(origin_x, origin_y)` using exact
+/// upstream `176x184` coordinates (`TravelAnchorScreen.java`, `Team-EnderIO/EnderIO`
+/// `@ f13c8fb2`, `travel_anchor.png` `256x256`).
+///
+/// Layout:
+/// - Panel background: `176x184` (`"travel_anchor_panel"`), blitted from
+///   `EIO_SHEET_TRAVEL_ANCHOR` when loaded, with `kit_vanilla.container_panel` fallback.
+/// - Name EditBox: `(25, 14, 87, 18)` (`"travel_anchor_name"`, clamped to `TRAVEL_MAX_LABEL_BYTES`).
+/// - Ghost paint slot: inner `(125, 10)`, outer `(124, 9, 18, 18)` (`"travel_anchor_ghost"`).
+/// - Visibility toggle: `(150, 10, 16, 16)` (`"travel_anchor_visibility"`).
+/// - Player inventory: inner `(8, 103)` (`"inv_0"`..`"inv_35"`), 3x9 + 4px gap + 1x9 hotbar.
+pub fn render_travel_anchor_gui(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    mut view: TravelAnchorGuiView,
+    origin_x: f32,
+    origin_y: f32,
+) -> TravelAnchorGuiEvent {
+    let ox: f32 = kit_vanilla.snap_px(origin_x)
+    let oy: f32 = kit_vanilla.snap_px(origin_y)
+    let panel_r: marrow.Rect = marrow.rect(ox, oy, TRAVEL_ANCHOR_GUI_W, TRAVEL_ANCHOR_GUI_H)
+
+    let bg_loaded: bool = ui.draw_sprite_subrect(
+        mut ctx,
+        eio_sheet_key(EIO_SHEET_TRAVEL_ANCHOR),
+        0.0f32,
+        0.0f32,
+        TRAVEL_ANCHOR_GUI_W,
+        TRAVEL_ANCHOR_GUI_H,
+        panel_r,
+        EMH_WHITE,
+    )
+    if bg_loaded {
+        if ui.is_hovered(ctx, panel_r) {
+            ui.set_capture_mouse(mut ctx, true)
+        }
+        ui.register_exclusion(mut ctx, panel_r)
+        eg_push_node(mut ctx, "travel_anchor_panel", marrow.UiRole.Panel, "Travel Anchor", 0.0f32, true, true, false, panel_r)
+    } else {
+        let before: u64 = ctx.nodes.len()
+        kit_vanilla.container_panel(mut ctx, th, "travel_anchor_panel", "", panel_r)
+        if ctx.nodes.len() > before {
+            ctx.nodes[before].label = "Travel Anchor"
+        }
+    }
+
+    let cth: kit_vanilla.VanillaTheme = eg_chrome_theme(th, bg_loaded)
+
+    // 1. Name EditBox `(25, 14, 87, 18)`.
+    let cur_label: str = emh_clamp_utf8(view.label, TRAVEL_MAX_LABEL_BYTES)
+    let name_r: marrow.Rect = marrow.rect(ox + EMH_TA_EDIT_X, oy + EMH_TA_EDIT_Y, EMH_TA_EDIT_W, EMH_TA_EDIT_H)
+    let name_before: u64 = ctx.nodes.len()
+    let raw_next: str = ui.input_placeholder(mut ctx, "travel_anchor_name", cur_label, "Name...", name_r)
+    let next_label: str = emh_clamp_utf8(raw_next, TRAVEL_MAX_LABEL_BYTES)
+    if next_label != raw_next && ctx.nodes.len() > name_before {
+        ctx.nodes[ctx.nodes.len() - 1u64].label = next_label.clone()
+    }
+    let label_changed: bool = next_label != view.label
+    if label_changed {
+        view.label = next_label.clone()
+    }
+
+    // 2. Ghost facade/paint slot at inner `(125, 10)` (outer `(124, 9, 18, 18)`).
+    let ghost_amt: i64 = if view.paint_item_key != 0u64 { 1i64 } else { 0i64 }
+    let ghost_ev: ui.SlotEvent = emh_draw_slot(
+        mut ctx,
+        cth,
+        "travel_anchor_ghost",
+        view.paint_item_key,
+        ghost_amt,
+        ox + EMH_TA_GHOST_X,
+        oy + EMH_TA_GHOST_Y,
+        bg_loaded,
+    )
+    if !bg_loaded && view.paint_item_key == 0u64 {
+        let hint_r: marrow.Rect = marrow.rect(ox + EMH_TA_GHOST_X + 2.0f32, oy + EMH_TA_GHOST_Y + 2.0f32, 12.0f32, 12.0f32)
+        ui.rect_border(mut ctx, hint_r, EMH_GHOST_HINT, 0u8, 1u8)
+    }
+    if ghost_ev.hovered {
+        let detail: str = if view.paint_item_key != 0u64 { "Painted block" } else { "Ghost facade slot" }
+        eg_slot_tooltip(mut ctx, "Paint Block", detail)
+    }
+
+    // 3. Visibility toggle button `(150, 10, 16, 16)`.
+    let vis_r: marrow.Rect = marrow.rect(ox + EMH_TA_VIS_X, oy + EMH_TA_VIS_Y, EMH_TA_VIS_SIZE, EMH_TA_VIS_SIZE)
+    let vis_before: u64 = ctx.nodes.len()
+    let vis_clicked: bool = kit_vanilla.mc_button(mut ctx, cth, "travel_anchor_visibility", "", true, vis_r)
+    let next_vis: bool = if vis_clicked { !view.visible } else { view.visible }
+    if vis_clicked {
+        view.visible = next_vis
+    }
+    if next_vis {
+        ui.rect_border(mut ctx, vis_r, cth.tokens.border_focus, 0u8, 1u8)
+    }
+    emh_draw_visibility_eye(mut ctx, vis_r, next_vis)
+    if ctx.nodes.len() > vis_before {
+        ctx.nodes[vis_before].role = marrow.UiRole.Toggle
+        ctx.nodes[vis_before].label = "Visibility"
+        ctx.nodes[vis_before].checked = next_vis
+        ctx.nodes[vis_before].value = if next_vis { 1.0f32 } else { 0.0f32 }
+    }
+    if ui.is_hovered(ctx, vis_r) {
+        eg_slot_tooltip(mut ctx, "Visibility", if next_vis { "Visible" } else { "Hidden" })
+    }
+
+    // 4. Player inventory at inner `(8, 103)` (outer `(7, 102)`).
+    if !bg_loaded {
+        let shadow: bool = (th.tokens.text_shadow & 0xFFu32) != 0u32
+        ui.draw_rich_text(
+            mut ctx,
+            "Inventory",
+            ox + EMH_TA_INV_LABEL_X,
+            oy + EMH_TA_INV_LABEL_Y,
+            1.0f32,
+            th.tokens.text_primary,
+            shadow,
+        )
+    }
+    let pitch: f32 = EIO_SLOT_PITCH_PX.to_f32()
+    let hotbar_dy: f32 = EIO_PLAYER_HOTBAR_DY.to_f32()
+    let i: u64 = 0u64
+    while i < kit_vanilla.INV_SLOT_COUNT {
+        let sx: f32 = if i < 27u64 {
+            ox + EMH_TA_INV_X + (i % 9u64).to_f32() * pitch
+        } else {
+            ox + EMH_TA_INV_X + (i - 27u64).to_f32() * pitch
+        }
+        let sy: f32 = if i < 27u64 {
+            oy + EMH_TA_INV_Y + (i / 9u64).to_f32() * pitch
+        } else {
+            oy + EMH_TA_INV_Y + hotbar_dy
+        }
+        let _: ui.SlotEvent = emh_draw_slot(
+            mut ctx,
+            cth,
+            emh_fmt_idx("inv_", i),
+            view.inv_keys[i],
+            view.inv_amounts[i],
+            sx,
+            sy,
+            bg_loaded,
+        )
+        i += 1u64
+    }
+
+    TravelAnchorGuiEvent {
+        changed: label_changed || vis_clicked,
+        label_changed: label_changed,
+        visibility_changed: vis_clicked,
+        ghost_slot_clicked: ghost_ev.clicked,
+        ghost_slot_right_clicked: ghost_ev.right_clicked,
+    }
+}
+
+/// Renders the centered `176x184` Travel Anchor configuration screen for the selected
+/// anchor on `st` (matched by exact coordinate) and writes label or visibility edits back.
+pub fn render_travel_anchor_screen(mut st: EnderIoModState, mut ctx: ui.UiContext) {
+    if ctx.owner_mod.len() == 0u64 {
+        ui.set_owner_mod(mut ctx, "enderio")
+    }
+    let th: kit_vanilla.VanillaTheme = if st.dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+    let view: TravelAnchorGuiView = TravelAnchorGuiView.empty()
+    let found: Option<u64> = emh_find_travel_anchor(st)
+    if found is .Some(idx) {
+        view.label = st.travel_anchors[idx].label.clone()
+        view.visible = st.travel_anchors[idx].visible
+    }
+
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, TRAVEL_ANCHOR_GUI_W, TRAVEL_ANCHOR_GUI_H)
+    let ev: TravelAnchorGuiEvent = render_travel_anchor_gui(mut ctx, th, mut view, ox, oy)
+
+    if found is .Some(idx) && ev.changed {
+        if ev.label_changed {
+            st.travel_anchors[idx].label = view.label.clone()
+        }
+        if ev.visibility_changed {
+            st.travel_anchors[idx].visible = view.visible
+        }
     }
 }

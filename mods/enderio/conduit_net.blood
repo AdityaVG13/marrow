@@ -26,6 +26,7 @@ priv const CN_NODE_NONE: u32 = 0xFFFF_FFFFu32
 priv const CN_SAVE_HDR_BYTES: u64 = 16u64
 priv const CN_SAVE_EP_REC_BYTES: u64 = 24u64
 priv const CN_SAVE_CHUNK_REC_BYTES: u64 = 12u64
+priv const CN_SAVE_WRENCH_REC_BYTES: u64 = 8u64
 priv const CN_MIN_ROUTE_SCRATCH: u64 = 64u64
 priv const CN_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
@@ -89,8 +90,16 @@ pub struct ConduitWorld {
     pub alive_bundles: u32,
     /// Per-bundle flat table of 8 `GridManager` node IDs (`bundle_idx * 8 + cond_type`, `CN_NODE_NONE` if absent).
     pub bundle_nodes: Vec<u32>,
-    /// Spatial index mapping `(dim, pos) -> bundle_idx` with per-chunk listing.
+    /// Spatial index mapping `(dim, pos) -> bundle_idx` for chunk-load slot listing.
     pub spatial: graph.ChunkSpatialIndex,
+    /// Generational `WorldPool` mapping `DimPos -> WorldHandle` for all alive bundles.
+    pub pool: world_pool.WorldPool,
+    /// Lockstep dense column mapping `pool` dense row -> `bundles` slab index.
+    pub pool_bidx: Vec<u32>,
+    /// Parallel handle table mapping `bundles` slab index -> live `WorldHandle` (invalid when free).
+    pub bundle_handles: Vec<world_pool.WorldHandle>,
+    /// Per-conduit-type (`0..7`) `SidePortTable` in lockstep with `pool` dense rows (wrench/redstone orthogonal).
+    pub type_ports: Vec<world_pool.SidePortTable>,
     /// Per-conduit-type (`0..7`) dynamic CSR graph manager with chunk-load masking.
     pub grids: Vec<graph.GridManager>,
     /// Per-conduit-type (`0..7`) pool of per-component 16-channel `ChannelRouter`s.
@@ -103,6 +112,8 @@ pub struct ConduitWorld {
     pub endpoints: Vec<FaceConduitEndpoint>,
     /// Parallel external target slot index (inventory / tank / energy slot) for each endpoint.
     pub endpoint_targets: Vec<u32>,
+    /// Parallel generational `WorldHandle` target for each endpoint (`WORLD_HANDLE_INVALID` when using `endpoint_targets`).
+    pub endpoint_target_handles: Vec<world_pool.WorldHandle>,
     /// Parallel liveness flag (`1` alive, `0` dead) for each endpoint.
     pub endpoint_alive: Vec<u8>,
     /// Parallel persistent round-robin cursor for each endpoint (preserved across rebuilds/reloads).
@@ -143,6 +154,8 @@ pub struct ConduitWorld {
     pub scratch_eps: Vec<FaceConduitEndpoint>,
     /// Preallocated compaction staging buffer for `endpoint_targets`.
     pub scratch_ep_targets: Vec<u32>,
+    /// Preallocated compaction staging buffer for `endpoint_target_handles`.
+    pub scratch_ep_handles: Vec<world_pool.WorldHandle>,
     /// Preallocated compaction staging buffer for `endpoint_rr_cursor`.
     pub scratch_ep_rr: Vec<u32>,
 }
@@ -231,11 +244,13 @@ pub fn ConduitWorld.new(initial_cap: u64) -> ConduitWorld {
     let chunks_hint: u64 = if initial_cap < 16u64 { 4u64 } else { initial_cap / 16u64 + 1u64 }
     let grids: Vec<graph.GridManager> = Vec.with_capacity<graph.GridManager>(8u64)
     let banks: Vec<TypeRouterBank> = Vec.with_capacity<TypeRouterBank>(8u64)
+    let type_ports: Vec<world_pool.SidePortTable> = Vec.with_capacity<world_pool.SidePortTable>(8u64)
     let t: u64 = 0u64
     while t < 8u64 {
         let gcap: u64 = if t < 4u64 { initial_cap } else { 0u64 }
         grids.push(graph.GridManager.new(gcap))
         banks.push(cn_router_bank_new())
+        type_ports.push(world_pool.SidePortTable.with_capacity(initial_cap))
         t += 1u64
     }
     ConduitWorld {
@@ -244,12 +259,17 @@ pub fn ConduitWorld.new(initial_cap: u64) -> ConduitWorld {
         alive_bundles: 0u32,
         bundle_nodes: Vec.with_capacity<u32>(initial_cap * 8u64),
         spatial: graph.ChunkSpatialIndex.new(chunks_hint),
+        pool: world_pool.WorldPool.with_capacity(initial_cap),
+        pool_bidx: Vec.with_capacity<u32>(initial_cap),
+        bundle_handles: Vec.with_capacity<world_pool.WorldHandle>(initial_cap),
+        type_ports: move type_ports,
         grids: move grids,
         router_banks: move banks,
         energy_members: cn_comp_members_new(),
         fluid_members: cn_comp_members_new(),
         endpoints: Vec.new<FaceConduitEndpoint>(),
         endpoint_targets: Vec.new<u32>(),
+        endpoint_target_handles: Vec.new<world_pool.WorldHandle>(),
         endpoint_alive: Vec.new<u8>(),
         endpoint_rr_cursor: Vec.new<u32>(),
         ep_head: Vec.with_capacity<u32>(initial_cap),
@@ -270,6 +290,7 @@ pub fn ConduitWorld.new(initial_cap: u64) -> ConduitWorld {
         scratch_cursor: Vec.new<u32>(),
         scratch_eps: Vec.new<FaceConduitEndpoint>(),
         scratch_ep_targets: Vec.new<u32>(),
+        scratch_ep_handles: Vec.new<world_pool.WorldHandle>(),
         scratch_ep_rr: Vec.new<u32>(),
     }
 }
@@ -284,14 +305,129 @@ pub fn ConduitWorld.endpoint_count(w: ConduitWorld) -> u32 {
     w.alive_endpoints
 }
 
-/// Returns the dense bundle index stored at `(dim, pos)` with zero heap allocations, or `.None`.
+/// Returns the dense bundle slab index stored at `(dim, pos)` via `world_pool.WorldPool` with zero heap allocations, or `.None`.
 pub fn ConduitWorld.bundle_index_at(w: ConduitWorld, dim: i32, pos: u64) -> Option<u32> {
-    graph.ChunkSpatialIndex.get(w.spatial, dim, pos)
+    let (x, y, z): (i32, i32, i32) = graph.unpack_pos(pos)
+    let .Some(h) = world_pool.WorldPool.get_at(w.pool, world_pool.DimPos.new(dim, x, y, z)) else {
+        return .None
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(w.pool, h) else {
+        return .None
+    }
+    let du: u64 = d.to_u64()
+    if du < w.pool_bidx.len() {
+        .Some(w.pool_bidx[du])
+    } else {
+        .None
+    }
+}
+
+/// Returns the live `WorldHandle` for bundle slab index `bidx`, or `WORLD_HANDLE_INVALID` if free/out of range.
+pub fn ConduitWorld.bundle_handle_of(w: ConduitWorld, bidx: u32) -> world_pool.WorldHandle {
+    let bu: u64 = bidx.to_u64()
+    if bu < w.bundle_handles.len() {
+        let h: world_pool.WorldHandle = w.bundle_handles[bu]
+        if world_pool.WorldPool.is_alive(w.pool, h) {
+            return h
+        }
+    }
+    world_pool.WORLD_HANDLE_INVALID
+}
+
+/// Returns the live `WorldHandle` for the bundle at `(dim, x, y, z)`, or `.None`.
+pub fn ConduitWorld.bundle_handle_at(w: ConduitWorld, dim: i32, x: i32, y: i32, z: i32) -> Option<world_pool.WorldHandle> {
+    world_pool.WorldPool.get_at(w.pool, world_pool.DimPos.new(dim, x, y, z))
+}
+
+priv fn cn_cond_type_kind_mask(cond_type: u8) -> u8 {
+    if cond_type == COND_ENERGY {
+        resource.kind_mask_bit(.Energy)
+    } else if cond_type == COND_FLUID {
+        resource.kind_mask_bit(.Fluid)
+    } else if cond_type == COND_ITEM {
+        resource.kind_mask_bit(.Item)
+    } else if cond_type == COND_REDSTONE {
+        resource.kind_mask_bit(.Redstone)
+    } else if cond_type == COND_CHEMICAL {
+        resource.kind_mask_bit(.Chemical)
+    } else if cond_type == COND_HEAT {
+        resource.kind_mask_bit(.Heat)
+    } else {
+        resource.kind_mask_all()
+    }
+}
+
+priv fn cn_ep_mode_to_port_mode(mode: u8, cond_type: u8) -> world_pool.PortMode {
+    if mode == EP_MODE_IN {
+        .Input
+    } else if mode == EP_MODE_OUT {
+        .Output
+    } else if mode == EP_MODE_BOTH {
+        if cond_type == COND_ENERGY { .Energy } else { .InputOutput }
+    } else {
+        .Disabled
+    }
+}
+
+priv fn cn_clear_type_port_row(mut w: ConduitWorld, bidx: u32, cond_type: u8) {
+    if cond_type >= COND_TYPE_COUNT {
+        return
+    }
+    let h: world_pool.WorldHandle = ConduitWorld.bundle_handle_of(w, bidx)
+    let .Some(d) = world_pool.WorldPool.dense_of(w.pool, h) else {
+        return
+    }
+    let tu: u64 = cond_type.to_u64()
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let _: bool = world_pool.SidePortTable.set_mode(mut w.type_ports[tu], d, f, 0u8, .Disabled)
+        let _: bool = world_pool.SidePortTable.set_channel(mut w.type_ports[tu], d, f, 0u8)
+        let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut w.type_ports[tu], d, f, false)
+        let _: bool = world_pool.SidePortTable.set_redstone_mode(mut w.type_ports[tu], d, f, world_pool.REDSTONE_IGNORE)
+        f += 1u8
+    }
+}
+
+/// Returns `true` when `(face, cond_type)` on bundle `bidx` is wrench-disabled in `SidePortTable`.
+pub fn ConduitWorld.is_face_wrench_disabled(w: ConduitWorld, bidx: u32, face: u8, cond_type: u8) -> bool {
+    if face >= FACE_COUNT || cond_type >= COND_TYPE_COUNT {
+        return false
+    }
+    let bu: u64 = bidx.to_u64()
+    if bu >= w.bundle_handles.len() {
+        return false
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(w.pool, w.bundle_handles[bu]) else {
+        return false
+    }
+    world_pool.SidePortTable.is_wrench_disabled(w.type_ports[cond_type.to_u64()], d, face)
+}
+
+/// Sets or clears the wrench-disabled flag on `(face, cond_type)` of bundle `bidx` inside
+/// `SidePortTable` without altering `redstone_mode`, `channel`, or `FaceConduitEndpoint`.
+pub fn ConduitWorld.set_face_wrench_disabled(
+    mut w: ConduitWorld,
+    bidx: u32,
+    face: u8,
+    cond_type: u8,
+    disabled: bool,
+) -> bool {
+    if face >= FACE_COUNT || cond_type >= COND_TYPE_COUNT {
+        return false
+    }
+    let bu: u64 = bidx.to_u64()
+    if bu >= w.bundle_handles.len() {
+        return false
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(w.pool, w.bundle_handles[bu]) else {
+        return false
+    }
+    world_pool.SidePortTable.set_wrench_disabled(mut w.type_ports[cond_type.to_u64()], d, face, disabled)
 }
 
 /// Returns a copy of the 64-byte `ConduitBundle` at `(dim, pos)` with zero heap allocations, or `.None`.
 pub fn ConduitWorld.bundle_at(w: ConduitWorld, dim: i32, pos: u64) -> Option<ConduitBundle> {
-    let .Some(idx) = graph.ChunkSpatialIndex.get(w.spatial, dim, pos) else {
+    let .Some(idx) = ConduitWorld.bundle_index_at(w, dim, pos) else {
         return .None
     }
     let iu: u64 = idx.to_u64()
@@ -435,7 +571,7 @@ pub fn ConduitWorld.total_bundle_fluid(w: ConduitWorld) -> i64 {
 }
 
 priv fn cn_alloc_bundle_slot(mut w: ConduitWorld, dim: i32, pos: u64) -> u32 {
-    let (x, _, z) = graph.unpack_pos(pos)
+    let (x, y, z) = graph.unpack_pos(pos)
     let cx: i32 = graph.block_to_chunk(x)
     let cz: i32 = graph.block_to_chunk(z)
     let loaded: bool = graph.GridManager.is_chunk_loaded(w.grids[0u64], dim, cx, cz)
@@ -456,6 +592,7 @@ priv fn cn_alloc_bundle_slot(mut w: ConduitWorld, dim: i32, pos: u64) -> u32 {
     } else {
         let fresh: u32 = w.bundles.len().to_u32()
         w.bundles.push(init)
+        w.bundle_handles.push(world_pool.WORLD_HANDLE_INVALID)
         w.ep_head.push(COND_EP_NONE)
         let k: u64 = 0u64
         while k < 8u64 {
@@ -463,6 +600,16 @@ priv fn cn_alloc_bundle_slot(mut w: ConduitWorld, dim: i32, pos: u64) -> u32 {
             k += 1u64
         }
         fresh
+    }
+    let dp: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    if world_pool.WorldPool.insert(mut w.pool, dp, 0u16, 0u16) is .Some((h, _)) {
+        w.bundle_handles[bidx.to_u64()] = h
+        w.pool_bidx.push(bidx)
+        let pt: u64 = 0u64
+        while pt < 8u64 {
+            world_pool.SidePortTable.on_insert(mut w.type_ports[pt])
+            pt += 1u64
+        }
     }
     let _: Option<u32> = graph.ChunkSpatialIndex.insert(mut w.spatial, dim, pos, bidx)
     w.alive_bundles += 1u32
@@ -498,7 +645,7 @@ pub fn ConduitWorld.add_conduit(
     }
     let bit: u8 = 1u8 << cond_type
     let tu: u64 = cond_type.to_u64()
-    let bidx: u32 = match graph.ChunkSpatialIndex.get(w.spatial, dim, pos) {
+    let bidx: u32 = match ConduitWorld.bundle_index_at(w, dim, pos) {
         .Some(existing) => existing,
         .None => cn_alloc_bundle_slot(mut w, dim, pos),
     }
@@ -582,7 +729,7 @@ pub fn ConduitWorld.remove_conduit(mut w: ConduitWorld, dim: i32, pos: u64, cond
     if cond_type >= COND_TYPE_COUNT {
         return false
     }
-    let .Some(bidx) = graph.ChunkSpatialIndex.get(w.spatial, dim, pos) else {
+    let .Some(bidx) = ConduitWorld.bundle_index_at(w, dim, pos) else {
         return false
     }
     let bu: u64 = bidx.to_u64()
@@ -615,6 +762,7 @@ pub fn ConduitWorld.remove_conduit(mut w: ConduitWorld, dim: i32, pos: u64, cond
     w.bundles[bu].conn_masks[tu] = 0u8
     w.bundles[bu].end_masks[tu] = 0u8
     cn_remove_bundle_type_endpoints(mut w, bidx, cond_type)
+    cn_clear_type_port_row(mut w, bidx, cond_type)
     w.bundles[bu].type_mask = w.bundles[bu].type_mask & (bit ^ 0xFFu8)
     bundle_set_tier(mut w.bundles[bu], cond_type, 0u8)
 
@@ -626,6 +774,16 @@ pub fn ConduitWorld.remove_conduit(mut w: ConduitWorld, dim: i32, pos: u64, cond
     }
 
     if w.bundles[bu].type_mask == 0u8 {
+        let bh: world_pool.WorldHandle = w.bundle_handles[bu]
+        if world_pool.WorldPool.remove(mut w.pool, bh) is .Some(sw) {
+            world_pool.swap_pop_u32(mut w.pool_bidx, sw)
+            let pt: u64 = 0u64
+            while pt < 8u64 {
+                world_pool.SidePortTable.on_swap_remove(mut w.type_ports[pt], sw)
+                pt += 1u64
+            }
+        }
+        w.bundle_handles[bu] = world_pool.WORLD_HANDLE_INVALID
         let _: Option<u32> = graph.ChunkSpatialIndex.remove(mut w.spatial, dim, pos)
         w.bundles[bu].flags = 0u8
         w.bundles[bu].facade_skin_id = 0u16
@@ -651,7 +809,7 @@ pub fn ConduitWorld.set_facade(
     skin_id: u16,
     flags: u8,
 ) -> bool {
-    let .Some(bidx) = graph.ChunkSpatialIndex.get(w.spatial, dim, pos) else {
+    let .Some(bidx) = ConduitWorld.bundle_index_at(w, dim, pos) else {
         return false
     }
     let bu: u64 = bidx.to_u64()
@@ -684,6 +842,7 @@ priv fn cn_set_endpoint_internal(
     bundle_idx: u32,
     ep: FaceConduitEndpoint,
     target_idx: u32,
+    target_handle: world_pool.WorldHandle,
     keep_existing_target: bool,
 ) -> bool {
     let bu: u64 = bundle_idx.to_u64()
@@ -721,12 +880,14 @@ priv fn cn_set_endpoint_internal(
             w.endpoints[su] = norm
             if !keep_existing_target {
                 w.endpoint_targets[su] = target_idx
+                w.endpoint_target_handles[su] = target_handle
             }
         }
         .None => {
             let slot: u32 = w.endpoints.len().to_u32()
             w.endpoints.push(norm)
             w.endpoint_targets.push(target_idx)
+            w.endpoint_target_handles.push(target_handle)
             w.endpoint_alive.push(1u8)
             w.endpoint_rr_cursor.push(0u32)
             w.ep_next.push(w.ep_head[bu])
@@ -734,6 +895,17 @@ priv fn cn_set_endpoint_internal(
             w.alive_endpoints += 1u32
             w.bundles[bu].endpoint_len += 1u8
             w.ep_dirty = true
+        }
+    }
+
+    // Mirror mode, channel, and redstone mode into SidePortTable without touching wrench_disabled.
+    if bu < w.bundle_handles.len() {
+        if world_pool.WorldPool.dense_of(w.pool, w.bundle_handles[bu]) is .Some(d) {
+            let pm: world_pool.PortMode = cn_ep_mode_to_port_mode(norm.mode, norm.cond_type)
+            let km: u8 = cn_cond_type_kind_mask(norm.cond_type)
+            let _: bool = world_pool.SidePortTable.set_mode(mut w.type_ports[tu], d, norm.face, km, pm)
+            let _: bool = world_pool.SidePortTable.set_channel(mut w.type_ports[tu], d, norm.face, norm.channel)
+            let _: bool = world_pool.SidePortTable.set_redstone_mode(mut w.type_ports[tu], d, norm.face, ep_rs_mode(norm))
         }
     }
 
@@ -745,9 +917,9 @@ priv fn cn_set_endpoint_internal(
 /// Installs or updates `ep` on `bundle_idx` (keyed by `(bundle_idx, ep.face, ep.cond_type)`).
 ///
 /// New endpoints default their external target index to `bundle_idx`; updates preserve any
-/// previously bound target index. Returns `false` if `bundle_idx` is invalid or lacks `ep.cond_type`.
+/// previously bound target index or handle. Returns `false` if `bundle_idx` is invalid or lacks `ep.cond_type`.
 pub fn ConduitWorld.set_endpoint(mut w: ConduitWorld, bundle_idx: u32, ep: FaceConduitEndpoint) -> bool {
-    cn_set_endpoint_internal(mut w, bundle_idx, ep, bundle_idx, true)
+    cn_set_endpoint_internal(mut w, bundle_idx, ep, bundle_idx, world_pool.WORLD_HANDLE_INVALID, true)
 }
 
 /// Installs or updates `ep` on `bundle_idx` and binds its external target slot index to `target_idx`.
@@ -757,7 +929,30 @@ pub fn ConduitWorld.set_endpoint_with_target(
     ep: FaceConduitEndpoint,
     target_idx: u32,
 ) -> bool {
-    cn_set_endpoint_internal(mut w, bundle_idx, ep, target_idx, false)
+    cn_set_endpoint_internal(mut w, bundle_idx, ep, target_idx, world_pool.WORLD_HANDLE_INVALID, false)
+}
+
+/// Installs or updates `ep` on `bundle_idx` and binds its target to a generational `WorldHandle`.
+pub fn ConduitWorld.set_endpoint_with_handle(
+    mut w: ConduitWorld,
+    bundle_idx: u32,
+    ep: FaceConduitEndpoint,
+    target_handle: world_pool.WorldHandle,
+) -> bool {
+    cn_set_endpoint_internal(mut w, bundle_idx, ep, CN_NODE_NONE, target_handle, false)
+}
+
+/// Returns the generational `WorldHandle` bound to `(bundle_idx, face, cond_type)`, or `WORLD_HANDLE_INVALID`.
+pub fn ConduitWorld.get_endpoint_target_handle(
+    w: ConduitWorld,
+    bundle_idx: u32,
+    face: u8,
+    cond_type: u8,
+) -> world_pool.WorldHandle {
+    let .Some(slot) = cn_find_endpoint_slot(w, bundle_idx, face, cond_type) else {
+        return world_pool.WORLD_HANDLE_INVALID
+    }
+    w.endpoint_target_handles[slot.to_u64()]
 }
 
 /// Updates the external target slot index for an existing endpoint at `(bundle_idx, face, cond_type)`.
@@ -876,11 +1071,13 @@ priv fn cn_compact_endpoints(mut w: ConduitWorld) {
     let zero_ep: FaceConduitEndpoint = endpoint_new(0u32, 0u8, 0u8, 0u8, 0u8, 0i16, 0u8, 0u8, 0u32)
     w.scratch_eps.clear()
     w.scratch_ep_targets.clear()
+    w.scratch_ep_handles.clear()
     w.scratch_ep_rr.clear()
     let k: u64 = 0u64
     while k < alive_total {
         w.scratch_eps.push(zero_ep)
         w.scratch_ep_targets.push(0u32)
+        w.scratch_ep_handles.push(world_pool.WORLD_HANDLE_INVALID)
         w.scratch_ep_rr.push(0u32)
         k += 1u64
     }
@@ -893,6 +1090,7 @@ priv fn cn_compact_endpoints(mut w: ConduitWorld) {
             w.scratch_cursor[bi] += 1u32
             w.scratch_eps[dst] = w.endpoints[i]
             w.scratch_ep_targets[dst] = w.endpoint_targets[i]
+            w.scratch_ep_handles[dst] = w.endpoint_target_handles[i]
             w.scratch_ep_rr[dst] = w.endpoint_rr_cursor[i]
         }
         i += 1u64
@@ -900,6 +1098,7 @@ priv fn cn_compact_endpoints(mut w: ConduitWorld) {
 
     w.endpoints.clear()
     w.endpoint_targets.clear()
+    w.endpoint_target_handles.clear()
     w.endpoint_alive.clear()
     w.endpoint_rr_cursor.clear()
     w.ep_next.clear()
@@ -907,6 +1106,7 @@ priv fn cn_compact_endpoints(mut w: ConduitWorld) {
     while k < alive_total {
         w.endpoints.push(w.scratch_eps[k])
         w.endpoint_targets.push(w.scratch_ep_targets[k])
+        w.endpoint_target_handles.push(w.scratch_ep_handles[k])
         w.endpoint_alive.push(1u8)
         w.endpoint_rr_cursor.push(w.scratch_ep_rr[k])
         w.ep_next.push(COND_EP_NONE)
@@ -1113,6 +1313,9 @@ pub fn ConduitWorld.redstone_signal_at(w: ConduitWorld, bundle_idx: u32, channel
 }
 
 priv fn cn_ep_is_enabled_now(w: ConduitWorld, ep: FaceConduitEndpoint) -> bool {
+    if ConduitWorld.is_face_wrench_disabled(w, ep.bundle_idx, ep.face, ep.cond_type) {
+        return false
+    }
     let mode: u8 = ep_rs_mode(ep)
     if mode == EP_RS_ALWAYS {
         return true
@@ -1427,6 +1630,151 @@ pub fn ConduitWorld.tick_energy_transfers(
 // ---------------------------------------------------------------------------
 // Item & Fluid Transfers (strict conservation, zero-alloc steady state)
 // ---------------------------------------------------------------------------
+
+priv fn cn_resolve_energy_target(
+    w: ConduitWorld,
+    machines: world_pool.WorldPool,
+    gi: u64,
+    ext_len: u64,
+) -> Option<u64> {
+    let h: world_pool.WorldHandle = w.endpoint_target_handles[gi]
+    if world_pool.WorldHandle.is_valid(h) {
+        match world_pool.WorldPool.dense_of(machines, h) {
+            .Some(d) => {
+                let du: u64 = d.to_u64()
+                if du < ext_len { .Some(du) } else { .None }
+            },
+            .None => .None,
+        }
+    } else {
+        let raw: u64 = w.endpoint_targets[gi].to_u64()
+        if raw < ext_len { .Some(raw) } else { .None }
+    }
+}
+
+/// Runs one energy transfer tick resolving generational `WorldHandle` endpoint targets in `O(1)`
+/// against `machines` (stale/broken targets are ignored cleanly without endpoint scans),
+/// while still supporting legacy `endpoint_targets` indices when no handle is bound.
+pub fn ConduitWorld.tick_energy_transfers_pool(
+    mut w: ConduitWorld,
+    machines: world_pool.WorldPool,
+    mut ext_energy: [i64],
+    ext_cap: [i64],
+) -> i64 {
+    if w.dirty {
+        let _: bool = ConduitWorld.rebuild_if_dirty(mut w)
+    }
+    let et: u64 = COND_ENERGY.to_u64()
+    let ext_len: u64 = if ext_energy.len() < ext_cap.len() { ext_energy.len() } else { ext_cap.len() }
+    let ne: u64 = w.endpoints.len()
+    let ei: u64 = 0u64
+    while ei < ne {
+        if w.endpoint_alive[ei] != 0u8 && w.endpoints[ei].cond_type == COND_ENERGY {
+            let r: i64 = energy_conduit_rate(bundle_get_tier(w.bundles[w.endpoints[ei].bundle_idx.to_u64()], COND_ENERGY))
+            w.scratch_ins_rem[ei] = r
+            w.scratch_ext_rem[ei] = r
+        }
+        ei += 1u64
+    }
+
+    let moved: i64 = 0i64
+    let active_c: u64 = w.router_banks[et].active_count.to_u64()
+    let c: u64 = 0u64
+    while c < active_c {
+        let elen: u64 = w.router_banks[et].comps[c].extract_locals.len()
+        let xi: u64 = 0u64
+        while xi < elen {
+            let li: u32 = w.router_banks[et].comps[c].extract_locals[xi]
+            let gi: u64 = w.router_banks[et].comps[c].global_eps[li.to_u64()].to_u64()
+            let ext_ep: FaceConduitEndpoint = w.endpoints[gi]
+            if cn_resolve_energy_target(w, machines, gi, ext_len) is .Some(src) {
+                if ext_energy[src] > 0i64 && w.scratch_ext_rem[gi] > 0i64 && cn_ep_is_enabled_now(w, ext_ep) {
+                    let prev_cursor: u32 = w.router_banks[et].comps[c].router.rr_cursor[li.to_u64()]
+                    let n_routes: u32 = cn_plan_component_routes(mut w.router_banks.view_of_mut(), et, c, li, mut w.scratch_routes.view_of_mut())
+                    let ep_moved: i64 = 0i64
+                    let ri: u64 = 0u64
+                    while ri < n_routes.to_u64() && w.scratch_ext_rem[gi] > 0i64 && ext_energy[src] > 0i64 {
+                        let ins_li: u32 = w.scratch_routes[ri]
+                        let ins_gi: u64 = w.router_banks[et].comps[c].global_eps[ins_li.to_u64()].to_u64()
+                        let ins_ep: FaceConduitEndpoint = w.endpoints[ins_gi]
+                        if cn_resolve_energy_target(w, machines, ins_gi, ext_len) is .Some(dst) {
+                            if w.scratch_ins_rem[ins_gi] > 0i64 && cn_ep_is_enabled_now(w, ins_ep) {
+                                if dst == src {
+                                    let cap_allow: i64 = if ext_energy[src] <= ext_cap[src] { ext_energy[src] } else { 0i64 }
+                                    let lim1: i64 = if w.scratch_ext_rem[gi] < w.scratch_ins_rem[ins_gi] { w.scratch_ext_rem[gi] } else { w.scratch_ins_rem[ins_gi] }
+                                    let amt: i64 = if cap_allow < lim1 { cap_allow } else { lim1 }
+                                    if amt > 0i64 {
+                                        w.scratch_ext_rem[gi] -= amt
+                                        w.scratch_ins_rem[ins_gi] -= amt
+                                        ep_moved += amt
+                                        moved += amt
+                                    }
+                                } else if ext_energy[dst] < ext_cap[dst] {
+                                    let space: i64 = ext_cap[dst] - ext_energy[dst]
+                                    let avail: i64 = ext_energy[src]
+                                    let want: i64 = if avail < space { avail } else { space }
+                                    if w.scratch_ext_rem[gi] < want { want = w.scratch_ext_rem[gi] }
+                                    if w.scratch_ins_rem[ins_gi] < want { want = w.scratch_ins_rem[ins_gi] }
+                                    if want > 0i64 {
+                                        ext_energy[src] -= want
+                                        ext_energy[dst] += want
+                                        w.scratch_ext_rem[gi] -= want
+                                        w.scratch_ins_rem[ins_gi] -= want
+                                        ep_moved += want
+                                        moved += want
+                                    }
+                                }
+                            }
+                        }
+                        ri += 1u64
+                    }
+                    if ep_moved > 0i64 {
+                        w.endpoint_rr_cursor[gi] = w.router_banks[et].comps[c].router.rr_cursor[li.to_u64()]
+                    } else {
+                        w.router_banks[et].comps[c].router.rr_cursor[li.to_u64()] = prev_cursor
+                    }
+                }
+            }
+            xi += 1u64
+        }
+        c += 1u64
+    }
+
+    cn_equalize_energy_buffers(mut w)
+
+    c = 0u64
+    while c < active_c {
+        let slen: u64 = w.router_banks[et].comps[c].router.sorted_inserts.len()
+        let si: u64 = 0u64
+        while si < slen {
+            let ins_li: u32 = w.router_banks[et].comps[c].router.sorted_inserts[si]
+            let ins_gi: u64 = w.router_banks[et].comps[c].global_eps[ins_li.to_u64()].to_u64()
+            let ins_ep: FaceConduitEndpoint = w.endpoints[ins_gi]
+            let bu: u64 = ins_ep.bundle_idx.to_u64()
+            if cn_resolve_energy_target(w, machines, ins_gi, ext_len) is .Some(dst) {
+                if w.bundles[bu].energy_buf > 0i64
+                    && w.scratch_ins_rem[ins_gi] > 0i64
+                    && ext_energy[dst] < ext_cap[dst]
+                    && cn_ep_is_enabled_now(w, ins_ep)
+                {
+                    let space: i64 = ext_cap[dst] - ext_energy[dst]
+                    let avail: i64 = w.bundles[bu].energy_buf
+                    let want: i64 = if avail < space { avail } else { space }
+                    if w.scratch_ins_rem[ins_gi] < want { want = w.scratch_ins_rem[ins_gi] }
+                    if want > 0i64 {
+                        w.bundles[bu].energy_buf -= want
+                        ext_energy[dst] += want
+                        w.scratch_ins_rem[ins_gi] -= want
+                        moved += want
+                    }
+                }
+            }
+            si += 1u64
+        }
+        c += 1u64
+    }
+    moved
+}
 
 priv fn cn_filter_accepts(filters: [resource.ResourceFilter], filter_id: u32, st: resource.ResourceStack) -> bool {
     if filter_id == 0u32 {
@@ -1793,15 +2141,39 @@ pub fn encode_conduits(w: ConduitWorld, compress: bool) -> Vec<u8> {
         ui += 1u64
     }
 
+    let wc: u32 = 0u32
+    b = 0u64
+    while b < nb {
+        if remap[b] != CN_NODE_NONE {
+            let ct: u8 = 0u8
+            while ct < COND_TYPE_COUNT {
+                let fmask: u8 = 0u8
+                let f: u8 = 0u8
+                while f < FACE_COUNT {
+                    if ConduitWorld.is_face_wrench_disabled(w, b.to_u32(), f, ct) {
+                        fmask = fmask | graph.dir_bit(f)
+                    }
+                    f += 1u8
+                }
+                if fmask != 0u8 {
+                    wc += 1u32
+                }
+                ct += 1u8
+            }
+        }
+        b += 1u64
+    }
+
     let total: u64 = CN_SAVE_HDR_BYTES
         + dense_b.to_u64() * CONDUIT_BUNDLE_BYTES
         + dense_e.to_u64() * CN_SAVE_EP_REC_BYTES
         + uc.to_u64() * CN_SAVE_CHUNK_REC_BYTES
+        + wc.to_u64() * CN_SAVE_WRENCH_REC_BYTES
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     buf.push_u32_le(dense_b)
     buf.push_u32_le(dense_e)
     buf.push_u32_le(uc)
-    buf.push_u32_le(0u32)
+    buf.push_u32_le(wc)
 
     let running_ep: u32 = 0u32
     b = 0u64
@@ -1847,6 +2219,34 @@ pub fn encode_conduits(w: ConduitWorld, compress: bool) -> Vec<u8> {
         ui += 1u64
     }
 
+    if wc > 0u32 {
+        b = 0u64
+        while b < nb {
+            if remap[b] != CN_NODE_NONE {
+                let new_bidx: u32 = remap[b]
+                let ct: u8 = 0u8
+                while ct < COND_TYPE_COUNT {
+                    let fmask: u8 = 0u8
+                    let f: u8 = 0u8
+                    while f < FACE_COUNT {
+                        if ConduitWorld.is_face_wrench_disabled(w, b.to_u32(), f, ct) {
+                            fmask = fmask | graph.dir_bit(f)
+                        }
+                        f += 1u8
+                    }
+                    if fmask != 0u8 {
+                        buf.push_u32_le(new_bidx)
+                        buf.push_byte(ct)
+                        buf.push_byte(fmask)
+                        buf.push_u16_le(0u16)
+                    }
+                    ct += 1u8
+                }
+            }
+            b += 1u64
+        }
+    }
+
     save.encode_blob(CONDUIT_SAVE_SCHEMA_HASH, CONDUIT_SAVE_VERSION, buf.view_of(), compress)
 }
 
@@ -1870,9 +2270,7 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
     let bc: u64 = std.bytes.load_u32_le(data, 0u64).to_u64()
     let ec: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
     let uc: u64 = std.bytes.load_u32_le(data, 8u64).to_u64()
-    if std.bytes.load_u32_le(data, 12u64) != 0u32 {
-        fail save.SaveError.BadHeader
-    }
+    let wc: u64 = std.bytes.load_u32_le(data, 12u64).to_u64()
 
     let rem: u64 = data.len() - CN_SAVE_HDR_BYTES
     if bc > rem / CONDUIT_BUNDLE_BYTES {
@@ -1885,7 +2283,12 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
     }
     let e_bytes: u64 = ec * CN_SAVE_EP_REC_BYTES
     rem -= e_bytes
-    if uc > rem / CN_SAVE_CHUNK_REC_BYTES || uc * CN_SAVE_CHUNK_REC_BYTES != rem {
+    if uc > rem / CN_SAVE_CHUNK_REC_BYTES {
+        fail save.SaveError.Truncated
+    }
+    let u_bytes: u64 = uc * CN_SAVE_CHUNK_REC_BYTES
+    rem -= u_bytes
+    if wc > rem / CN_SAVE_WRENCH_REC_BYTES || wc * CN_SAVE_WRENCH_REC_BYTES != rem {
         fail save.SaveError.BadHeader
     }
 
@@ -2003,6 +2406,27 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
         }
         e_off += CN_SAVE_EP_REC_BYTES
         ei += 1u64
+    }
+
+    let w_off: u64 = CN_SAVE_HDR_BYTES + b_bytes + e_bytes + u_bytes
+    let wi: u64 = 0u64
+    while wi < wc {
+        let wb: u32 = std.bytes.load_u32_le(data, w_off)
+        let wct: u8 = data[w_off + 4u64]
+        let wmask: u8 = data[w_off + 5u64]
+        let wpad: u16 = std.bytes.load_u16_le(data, w_off + 6u64)
+        if wb.to_u64() >= bc || wct >= COND_TYPE_COUNT || (wmask & 0xC0u8) != 0u8 || wpad != 0u16 {
+            fail save.SaveError.BadHeader
+        }
+        let wf: u8 = 0u8
+        while wf < FACE_COUNT {
+            if (wmask & graph.dir_bit(wf)) != 0u8 {
+                let _: bool = ConduitWorld.set_face_wrench_disabled(mut w, wb, wf, wct, true)
+            }
+            wf += 1u8
+        }
+        w_off += CN_SAVE_WRENCH_REC_BYTES
+        wi += 1u64
     }
 
     w.dirty = true

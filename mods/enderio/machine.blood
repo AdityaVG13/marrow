@@ -331,6 +331,10 @@ pub struct MachinePool {
     pub bucket_items: Vec<u64>
     /// Matching fluid `ResourceKey.bits` parallel to `bucket_items`.
     pub bucket_fluids: Vec<u64>
+    /// Generational spatial index mapping placed machine `DimPos -> WorldHandle` in lockstep with dense rows.
+    pub spatial: world_pool.WorldPool
+    /// Per-face port configuration table in lockstep with `spatial` dense rows.
+    pub ports: world_pool.SidePortTable
 }
 
 priv fn inv_append_slots(mut inv: resource.Inventory, count: u64, limit: i64) {
@@ -473,6 +477,8 @@ pub fn MachinePool.new(cap: u64) -> MachinePool {
         recipe_xp_levels: Vec.new<i32>(),
         bucket_items: Vec.new<u64>(),
         bucket_fluids: Vec.new<u64>(),
+        spatial: world_pool.WorldPool.with_capacity(cap),
+        ports: world_pool.SidePortTable.with_capacity(cap),
     }
 }
 
@@ -481,10 +487,199 @@ pub fn MachinePool.len(pool: MachinePool) -> u64 {
     pool.kind.len()
 }
 
+priv fn mp_io_to_port_mode(mode: IoMode) -> world_pool.PortMode {
+    match mode {
+        .None => .Disabled,
+        .Disabled => .Disabled,
+        .Pull => .Input,
+        .Push => .Output,
+        .PullPush => .InputOutput,
+        .Default => .InputOutput,
+    }
+}
+
+priv fn mp_rs_to_port_u8(mode: RedstoneMode) -> u8 {
+    match mode {
+        .Ignore => world_pool.REDSTONE_IGNORE,
+        .ActiveHigh => world_pool.REDSTONE_HIGH,
+        .ActiveLow => world_pool.REDSTONE_LOW,
+    }
+}
+
+@overflow(wrap)
+priv fn mp_inc_u64(v: u64) -> u64 {
+    v + 1u64
+}
+
+priv fn mp_inv_swap_pop_stride(mut inv: resource.Inventory, sw: world_pool.RemoveSwap, stride: u64) {
+    let dst_base: u64 = sw.removed_dense.to_u64() * stride
+    let src_base: u64 = sw.moved_from_dense.to_u64() * stride
+    if sw.has_moved {
+        let s: u64 = 0u64
+        while s < stride {
+            let _: bool = resource.Inventory.swap_slots(mut inv, dst_base + s, src_base + s)
+            s += 1u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < stride && inv.keys.len() > 0u64 {
+        let last_u32: u32 = (inv.keys.len() - 1u64).to_u32()
+        let pop_sw: world_pool.RemoveSwap = world_pool.RemoveSwap {
+            removed_dense: last_u32,
+            moved_from_dense: last_u32,
+            has_moved: false,
+            removed_kind: 0u16,
+        }
+        world_pool.swap_pop_u64(mut inv.keys, pop_sw)
+        world_pool.swap_pop_i64(mut inv.amounts, pop_sw)
+        world_pool.swap_pop_i64(mut inv.limits, pop_sw)
+        k += 1u64
+    }
+    let total: u64 = inv.keys.len()
+    let need_words: u64 = if total == 0u64 { 0u64 } else { (total + 63u64) >> 6u64 }
+    while inv.dirty_words.len() > need_words {
+        let last_w: u32 = (inv.dirty_words.len() - 1u64).to_u32()
+        let w_sw: world_pool.RemoveSwap = world_pool.RemoveSwap {
+            removed_dense: last_w,
+            moved_from_dense: last_w,
+            has_moved: false,
+            removed_kind: 0u16,
+        }
+        world_pool.swap_pop_u64(mut inv.dirty_words, w_sw)
+    }
+    let rem_bits: u64 = total & 63u64
+    if rem_bits != 0u64 && need_words > 0u64 {
+        let mask: u64 = (1u64 << rem_bits) - 1u64
+        inv.dirty_words[need_words - 1u64] = inv.dirty_words[need_words - 1u64] & mask
+    }
+    inv.revision = mp_inc_u64(inv.revision)
+}
+
+/// Inserts a spatial `WorldPool` entry and matching `SidePortTable` row for a machine being
+/// appended at `(dim, x, y, z)`. Returns `.None` if `(dim, x, y, z)` is already occupied.
+pub fn MachinePool.sync_spatial_row(
+    mut pool: MachinePool,
+    kind: MachineKind,
+    io_cfg: u32,
+    rs_mode: RedstoneMode,
+    x: i32,
+    y: i32,
+    z: i32,
+    dim: i32,
+) -> Option<world_pool.WorldHandle> {
+    let dp: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    let .Some((handle, dense)) = world_pool.WorldPool.insert(
+        mut pool.spatial,
+        dp,
+        machine_kind_to_u8(kind).to_u16(),
+        0u16,
+    ) else {
+        return .None
+    }
+    world_pool.SidePortTable.on_insert(mut pool.ports)
+    let rs_u8: u8 = mp_rs_to_port_u8(rs_mode)
+    let km: u8 = resource.kind_mask_all()
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let pm: world_pool.PortMode = mp_io_to_port_mode(io_config_get(io_cfg, f))
+        let _: bool = world_pool.SidePortTable.set_mode(mut pool.ports, dense, f, km, pm)
+        let _: bool = world_pool.SidePortTable.set_redstone_mode(mut pool.ports, dense, f, rs_u8)
+        f += 1u8
+    }
+    .Some(handle)
+}
+
+/// Looks up the live `WorldHandle` of the machine at `(dim, x, y, z)` in `O(1)`.
+pub fn MachinePool.handle_at(pool: MachinePool, dim: i32, x: i32, y: i32, z: i32) -> Option<world_pool.WorldHandle> {
+    world_pool.WorldPool.get_at(pool.spatial, world_pool.DimPos.new(dim, x, y, z))
+}
+
+/// Looks up the dense row index of the machine at `(dim, x, y, z)` in `O(1)`.
+pub fn MachinePool.index_at(pool: MachinePool, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let .Some(h) = MachinePool.handle_at(pool, dim, x, y, z) else {
+        return .None
+    }
+    match world_pool.WorldPool.dense_of(pool.spatial, h) {
+        .Some(d) => .Some(d.to_u64()),
+        .None => .None,
+    }
+}
+
+/// Returns the live `WorldHandle` currently occupying dense row `idx`, or `.None` if out of range.
+pub fn MachinePool.handle_of(pool: MachinePool, idx: u64) -> Option<world_pool.WorldHandle> {
+    if idx >= pool.kind.len() {
+        return .None
+    }
+    world_pool.WorldPool.handle_of_dense(pool.spatial, idx.to_u32())
+}
+
+/// Resolves a generational `WorldHandle` to its current dense row index in `O(1)`, or `.None` if stale.
+pub fn MachinePool.index_of_handle(pool: MachinePool, h: world_pool.WorldHandle) -> Option<u64> {
+    match world_pool.WorldPool.dense_of(pool.spatial, h) {
+        .Some(d) => .Some(d.to_u64()),
+        .None => .None,
+    }
+}
+
+/// Swap-removes the machine at dense row `idx` via `world_pool.WorldPool.remove` and
+/// `world_pool.swap_pop_*`, keeping `ports`, all 33 SoA columns, and strided inventories in lockstep.
+pub fn MachinePool.remove(mut pool: MachinePool, idx: u64) -> Option<world_pool.RemoveSwap> {
+    let .Some(handle) = MachinePool.handle_of(pool, idx) else {
+        return .None
+    }
+    let .Some(sw) = world_pool.WorldPool.remove(mut pool.spatial, handle) else {
+        return .None
+    }
+    world_pool.SidePortTable.on_swap_remove(mut pool.ports, sw)
+    world_pool.swap_pop<MachineKind>(mut pool.kind, sw)
+    world_pool.swap_pop<CapacitorSlot>(mut pool.cap_slot, sw)
+    world_pool.swap_pop_u32(mut pool.io_config, sw)
+    world_pool.swap_pop<RedstoneMode>(mut pool.redstone_mode, sw)
+    world_pool.swap_pop_bool(mut pool.redstone_powered, sw)
+    world_pool.swap_pop_i64(mut pool.energy, sw)
+    world_pool.swap_pop_i64(mut pool.energy_cap, sw)
+    world_pool.swap_pop_i64(mut pool.base_energy_cap, sw)
+    world_pool.swap_pop_i64(mut pool.base_max_io, sw)
+    world_pool.swap_pop_i32(mut pool.progress, sw)
+    world_pool.swap_pop_i32(mut pool.progress_max, sw)
+    world_pool.swap_pop_bool(mut pool.active, sw)
+    world_pool.swap_pop_i32(mut pool.active_recipe, sw)
+    world_pool.swap_pop_u8(mut pool.sub_mode, sw)
+    world_pool.swap_pop_u8(mut pool.range, sw)
+    world_pool.swap_pop_u8(mut pool.sky_light_override, sw)
+    world_pool.swap_pop_i32(mut pool.pos_x, sw)
+    world_pool.swap_pop_i32(mut pool.pos_y, sw)
+    world_pool.swap_pop_i32(mut pool.pos_z, sw)
+    world_pool.swap_pop_i32(mut pool.dim, sw)
+    world_pool.swap_pop<GrindingBall>(mut pool.ball, sw)
+    world_pool.swap_pop_i32(mut pool.burn_left, sw)
+    world_pool.swap_pop_i32(mut pool.burn_max, sw)
+    world_pool.swap_pop_i32(mut pool.tool_a_dur, sw)
+    world_pool.swap_pop_i32(mut pool.tool_b_dur, sw)
+    world_pool.swap_pop_u64(mut pool.fluid_key, sw)
+    world_pool.swap_pop_i64(mut pool.fluid_amount, sw)
+    world_pool.swap_pop_i64(mut pool.fluid_cap, sw)
+    world_pool.swap_pop_i64(mut pool.xp_points, sw)
+    world_pool.swap_pop_u32(mut pool.aux_u32, sw)
+    world_pool.swap_pop_i64(mut pool.aux_i64, sw)
+    world_pool.swap_pop_i64(mut pool.aux_i64_b, sw)
+    world_pool.swap_pop_i32(mut pool.filter_idx, sw)
+    mp_inv_swap_pop_stride(mut pool.in_inv, sw, MACHINE_IN_STRIDE)
+    mp_inv_swap_pop_stride(mut pool.out_inv, sw, MACHINE_OUT_STRIDE)
+    .Some(sw)
+}
+
+/// Swap-removes the machine occupying `(dim, x, y, z)`, returning its `RemoveSwap` if present.
+pub fn MachinePool.remove_at(mut pool: MachinePool, dim: i32, x: i32, y: i32, z: i32) -> Option<world_pool.RemoveSwap> {
+    let .Some(idx) = MachinePool.index_at(pool, dim, x, y, z) else {
+        return .None
+    }
+    MachinePool.remove(mut pool, idx)
+}
+
 /// Appends a machine of `kind` at `(x, y, z)` in `dim` with capacitor `cap` and returns its index.
 ///
-/// Fluid tanks default to Basic (`16,000 mB`); call `add_fluid_tank` for Pressurized (`32,000 mB`).
-/// Photovoltaic cells default to `SolarTier.Simple`; call `add_photovoltaic` to pick a tier.
+/// If a machine already occupies `(dim, x, y, z)`, returns its existing dense index without duplicating rows.
 pub fn MachinePool.add(
     mut pool: MachinePool,
     kind: MachineKind,
@@ -494,7 +689,14 @@ pub fn MachinePool.add(
     z: i32,
     dim: i32,
 ) -> u64 {
+    if MachinePool.index_at(pool, dim, x, y, z) is .Some(existing) {
+        return existing
+    }
     let idx: u64 = pool.kind.len()
+    let def_io: u32 = io_config_default()
+    let .Some(_) = MachinePool.sync_spatial_row(mut pool, kind, def_io, .Ignore, x, y, z, dim) else {
+        return idx
+    }
     let base_cap: i64 = kind_default_base_cap(kind)
     let eff_cap: i64 = if kind_uses_capacitor(kind) {
         let st: CapStats = CapacitorSlot.stats(cap)
@@ -598,6 +800,44 @@ pub fn MachinePool.set_face_io(mut pool: MachinePool, idx: u64, face: u8, mode: 
         return
     }
     pool.io_config[idx] = io_config_set(pool.io_config[idx], face, mode)
+    let _: bool = world_pool.SidePortTable.set_mode(
+        mut pool.ports,
+        idx.to_u32(),
+        face,
+        resource.kind_mask_all(),
+        mp_io_to_port_mode(mode),
+    )
+}
+
+/// Sets the redstone control mode of machine `idx` and syncs `ports.redstone_modes`
+/// without altering `wrench_disabled` flags.
+pub fn MachinePool.set_redstone_mode(mut pool: MachinePool, idx: u64, mode: RedstoneMode) {
+    if idx >= pool.kind.len() {
+        return
+    }
+    pool.redstone_mode[idx] = mode
+    let rs_u8: u8 = mp_rs_to_port_u8(mode)
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let _: bool = world_pool.SidePortTable.set_redstone_mode(mut pool.ports, idx.to_u32(), f, rs_u8)
+        f += 1u8
+    }
+}
+
+/// Sets or clears the wrench-disabled flag on `face` of machine `idx` without touching `redstone_mode`.
+pub fn MachinePool.set_face_wrench_disabled(mut pool: MachinePool, idx: u64, face: u8, disabled: bool) -> bool {
+    if idx >= pool.kind.len() {
+        return false
+    }
+    world_pool.SidePortTable.set_wrench_disabled(mut pool.ports, idx.to_u32(), face, disabled)
+}
+
+/// Returns `true` when `face` of machine `idx` is wrench-disabled.
+pub fn MachinePool.is_face_wrench_disabled(pool: MachinePool, idx: u64, face: u8) -> bool {
+    if idx >= pool.kind.len() {
+        return false
+    }
+    world_pool.SidePortTable.is_wrench_disabled(pool.ports, idx.to_u32(), face)
 }
 
 /// Sets the `AlloyMode` of an `AlloySmelter` at `idx` and resets any active recipe.

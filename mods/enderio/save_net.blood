@@ -25,6 +25,15 @@ pub const EIO_MOD_SAVE_SCHEMA_VERSION: u32 = 1u32
 /// Default maximum uncompressed payload accepted by `decode_eio_mod_save` (128 MiB).
 pub const EIO_MOD_SAVE_MAX_BYTES: u32 = 134_217_728u32
 
+/// Tagged `MTLV` v1 schema version emitted by `encode_eio_mtlv` (`2`).
+pub const EIO_MTLV_SCHEMA_VER: u16 = 2u16
+
+/// Outer `WorldSaveEnvelope` schema version emitted by `encode_eio_world_save` (`2`).
+pub const EIO_MTLV_ENVELOPE_VER: u32 = 2u32
+
+/// Canonical mod save identifier passed to `save.encode_world_save_envelope`.
+pub const EIO_WORLD_SAVE_MOD_ID: str = "enderio"
+
 /// Byte length of the inner `EIOS1` payload header (`magic[8] + version[4] + flags[4]`).
 priv const ESN_SAVE_INNER_HDR_BYTES: u64 = 16u64
 
@@ -1142,7 +1151,7 @@ pub fn decode_eio_mod_save_bounded(
     tx_view.send_channels = move tx_send
     tx_view.recv_channels = move tx_recv
 
-    EnderIoModState {
+    let st: EnderIoModState = EnderIoModState {
         world: move world,
         conduits: move conduits,
         obelisks: move obelisks,
@@ -1172,6 +1181,1485 @@ pub fn decode_eio_mod_save_bounded(
         conduit_view: ConduitGuiView.empty(),
         tx_view: move tx_view,
     }
+    eio_sync_spatial(mut st)
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Tagged `MTLV` v1 Persistence (`save.SaveWriter` / `save.SaveReader`)
+// ---------------------------------------------------------------------------
+
+// Root tags aligned with Wave 4B schema v2.
+priv const ESN_MTLV_TICK: u16 = 1u16
+priv const ESN_MTLV_MACHINES: u16 = 2u16
+priv const ESN_MTLV_CONDUITS: u16 = 3u16
+priv const ESN_MTLV_CAPBANKS: u16 = 4u16
+priv const ESN_MTLV_OBELISKS: u16 = 5u16
+priv const ESN_MTLV_TRANSCEIVERS: u16 = 7u16
+priv const ESN_MTLV_TRAVEL_ANCHORS: u16 = 8u16
+priv const ESN_MTLV_RNG: u16 = 10u16
+priv const ESN_MTLV_PLAYER_XP: u16 = 11u16
+priv const ESN_MTLV_ENV: u16 = 12u16
+priv const ESN_MTLV_YETA_MASK: u16 = 13u16
+priv const ESN_MTLV_DARK: u16 = 14u16
+priv const ESN_MTLV_SEL_DIM: u16 = 15u16
+priv const ESN_MTLV_SEL_POS: u16 = 16u16
+priv const ESN_MTLV_SEL_IDX: u16 = 17u16
+priv const ESN_MTLV_TX_VIEW: u16 = 18u16
+priv const ESN_MTLV_EXT_BINDINGS: u16 = 19u16
+priv const ESN_MTLV_TX_STATS: u16 = 20u16
+
+// Shared SidePort nested tags.
+priv const ESN_MP_FACE: u16 = 1u16
+priv const ESN_MP_MODE: u16 = 2u16
+priv const ESN_MP_KIND_MASK: u16 = 3u16
+priv const ESN_MP_CHANNEL: u16 = 4u16
+priv const ESN_MP_WRENCH_DIS: u16 = 5u16
+priv const ESN_MP_RS_MODE: u16 = 6u16
+priv const ESN_MP_COND_TYPE: u16 = 7u16
+
+// Machines section tags.
+priv const ESN_MM_ROW: u16 = 1u16
+priv const ESN_MM_IN_INV: u16 = 2u16
+priv const ESN_MM_OUT_INV: u16 = 3u16
+priv const ESN_MM_FILTER: u16 = 4u16
+priv const ESN_MM_FUEL: u16 = 5u16
+priv const ESN_MM_RECIPE_XP: u16 = 6u16
+priv const ESN_MM_BUCKET: u16 = 7u16
+
+// Conduits section tags.
+priv const ESN_MC_UNLOADED: u16 = 1u16
+priv const ESN_MC_BUNDLE: u16 = 2u16
+priv const ESN_MC_ENDPOINT: u16 = 3u16
+priv const ESN_MC_FILTER: u16 = 4u16
+
+// CapBanks section tags.
+priv const ESN_MB_NEXT_ID: u16 = 1u16
+priv const ESN_MB_CLUSTER: u16 = 2u16
+priv const ESN_MB_MEMBER: u16 = 3u16
+
+// TravelAnchors section tags.
+priv const ESN_MT_ANCHOR: u16 = 1u16
+
+priv fn esn_i64_to_i32(v: i64) -> Option<i32> {
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(v.to_i32())
+    }
+}
+
+priv fn esn_mtlv_write_side_ports(
+    mut w: save.SaveWriter,
+    tag: u16,
+    ports: world_pool.SidePortTable,
+    dense: u32,
+    cond_type: u8,
+) {
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let mode: u8 = world_pool.PortMode.to_u8(world_pool.SidePortTable.get_mode(ports, dense, f))
+        let km: u8 = world_pool.SidePortTable.get_kind_mask(ports, dense, f)
+        let ch: u8 = world_pool.SidePortTable.get_channel(ports, dense, f)
+        let wd: bool = world_pool.SidePortTable.is_wrench_disabled(ports, dense, f)
+        let rs: u8 = world_pool.SidePortTable.get_redstone_mode(ports, dense, f)
+        if mode != 0u8 || km != 0u8 || ch != 0u8 || wd || rs != world_pool.REDSTONE_IGNORE {
+            w.begin_nested(tag)
+            w.put_u8(ESN_MP_FACE, f)
+            w.put_u8(ESN_MP_COND_TYPE, cond_type)
+            if mode != 0u8 { w.put_u8(ESN_MP_MODE, mode) }
+            if km != 0u8 { w.put_u8(ESN_MP_KIND_MASK, km) }
+            if ch != 0u8 { w.put_u8(ESN_MP_CHANNEL, ch) }
+            if wd { w.put_bool(ESN_MP_WRENCH_DIS, true) }
+            if rs != world_pool.REDSTONE_IGNORE { w.put_u8(ESN_MP_RS_MODE, rs) }
+            w.end_nested()
+        }
+        f += 1u8
+    }
+}
+
+priv fn esn_mtlv_read_side_port(mut r: save.SaveReader) -> Option<(u8, u8, u8, u8, u8, bool, u8)> {
+    let face: u8 = 255u8
+    let ct: u8 = 0u8
+    let mode: u8 = 0u8
+    let km: u8 = 0u8
+    let ch: u8 = 0u8
+    let wd: bool = false
+    let rs: u8 = world_pool.REDSTONE_IGNORE
+    while r.next_field() is .Some(f) {
+        if f.tag == ESN_MP_FACE {
+            let .Some(v) = r.read_u8(f) else { return .None }
+            face = v
+        } else if f.tag == ESN_MP_COND_TYPE {
+            let .Some(v) = r.read_u8(f) else { return .None }
+            ct = v
+        } else if f.tag == ESN_MP_MODE {
+            let .Some(v) = r.read_u8(f) else { return .None }
+            mode = v
+        } else if f.tag == ESN_MP_KIND_MASK {
+            let .Some(v) = r.read_u8(f) else { return .None }
+            km = v
+        } else if f.tag == ESN_MP_CHANNEL {
+            let .Some(v) = r.read_u8(f) else { return .None }
+            ch = v & 0x0Fu8
+        } else if f.tag == ESN_MP_WRENCH_DIS {
+            let .Some(v) = r.read_bool(f) else { return .None }
+            wd = v
+        } else if f.tag == ESN_MP_RS_MODE {
+            let .Some(v) = r.read_u8(f) else { return .None }
+            rs = if v <= world_pool.REDSTONE_NEVER { v } else { world_pool.REDSTONE_IGNORE }
+        } else {
+            r.skip_field(f)
+        }
+    }
+    if face >= FACE_COUNT { .None } else { .Some((face, ct, mode, km, ch, wd, rs)) }
+}
+
+priv fn esn_mtlv_write_filter(mut w: save.SaveWriter, tag: u16, flt: resource.ResourceFilter) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_filter(mut tmp, flt)
+    w.put_bytes(tag, tmp.view_of())
+}
+
+priv fn esn_mtlv_write_machines(mut w: save.SaveWriter, mp: MachinePool) {
+    w.begin_nested(ESN_MTLV_MACHINES)
+    let n: u64 = mp.kind.len()
+    let i: u64 = 0u64
+    while i < n {
+        w.begin_nested(ESN_MM_ROW)
+        w.put_u8(1u16, machine_kind_to_u8(mp.kind[i]))
+        let cs: CapacitorSlot = mp.cap_slot[i]
+        w.put_u8(2u16, cap_kind_to_u8(cs.kind))
+        if cs.kind == .Loot {
+            w.put_f32(3u16, cs.loot_base)
+            w.put_u8(4u16, cap_key_to_u8(cs.spec_key))
+            w.put_f32(5u16, cs.loot_spec)
+        }
+        w.put_u32(6u16, mp.io_config[i])
+        w.put_u8(7u16, redstone_mode_to_u8(mp.redstone_mode[i]))
+        w.put_bool(8u16, mp.redstone_powered[i])
+        w.put_i64(9u16, mp.energy[i])
+        w.put_i64(10u16, mp.energy_cap[i])
+        w.put_i64(11u16, mp.base_energy_cap[i])
+        w.put_i64(12u16, mp.base_max_io[i])
+        w.put_i64(13u16, mp.progress[i].to_i64())
+        w.put_i64(14u16, mp.progress_max[i].to_i64())
+        w.put_bool(15u16, mp.active[i])
+        w.put_i64(16u16, mp.active_recipe[i].to_i64())
+        w.put_u8(17u16, mp.sub_mode[i])
+        w.put_u8(18u16, mp.range[i])
+        w.put_u8(19u16, mp.sky_light_override[i])
+        w.put_i64(20u16, mp.dim[i].to_i64())
+        w.put_i64(21u16, mp.pos_x[i].to_i64())
+        w.put_i64(22u16, mp.pos_y[i].to_i64())
+        w.put_i64(23u16, mp.pos_z[i].to_i64())
+        let gb: GrindingBall = mp.ball[i]
+        if gb.durability > 0i32 {
+            w.put_f32(24u16, gb.main_mul)
+            w.put_f32(25u16, gb.bonus_mul)
+            w.put_f32(26u16, gb.power_mul)
+            w.put_i64(27u16, gb.durability.to_i64())
+            w.put_i64(28u16, gb.max_durability.to_i64())
+        }
+        if mp.burn_left[i] != 0i32 { w.put_i64(29u16, mp.burn_left[i].to_i64()) }
+        if mp.burn_max[i] != 0i32 { w.put_i64(30u16, mp.burn_max[i].to_i64()) }
+        if mp.tool_a_dur[i] != 0i32 { w.put_i64(31u16, mp.tool_a_dur[i].to_i64()) }
+        if mp.tool_b_dur[i] != 0i32 { w.put_i64(32u16, mp.tool_b_dur[i].to_i64()) }
+        if mp.fluid_key[i] != 0u64 { w.put_u64(33u16, mp.fluid_key[i]) }
+        if mp.fluid_amount[i] != 0i64 { w.put_i64(34u16, mp.fluid_amount[i]) }
+        if mp.fluid_cap[i] != 0i64 { w.put_i64(35u16, mp.fluid_cap[i]) }
+        if mp.xp_points[i] != 0i64 { w.put_i64(36u16, mp.xp_points[i]) }
+        if mp.aux_u32[i] != 0u32 { w.put_u32(37u16, mp.aux_u32[i]) }
+        if mp.aux_i64[i] != 0i64 { w.put_i64(38u16, mp.aux_i64[i]) }
+        if mp.aux_i64_b[i] != 0i64 { w.put_i64(39u16, mp.aux_i64_b[i]) }
+        if mp.filter_idx[i] != NONE_INDEX { w.put_i64(40u16, mp.filter_idx[i].to_i64()) }
+        esn_mtlv_write_side_ports(mut w, 41u16, mp.ports, i.to_u32(), 0u8)
+        w.end_nested()
+        i += 1u64
+    }
+    let in_b: Vec<u8> = resource.Inventory.serialize_bin(mp.in_inv)
+    let out_b: Vec<u8> = resource.Inventory.serialize_bin(mp.out_inv)
+    w.put_bytes(ESN_MM_IN_INV, in_b.view_of())
+    w.put_bytes(ESN_MM_OUT_INV, out_b.view_of())
+    i = 0u64
+    while i < mp.filters.len() {
+        esn_mtlv_write_filter(mut w, ESN_MM_FILTER, mp.filters[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < mp.fuel_keys.len() {
+        w.begin_nested(ESN_MM_FUEL)
+        w.put_u64(1u16, mp.fuel_keys[i])
+        w.put_i64(2u16, mp.fuel_ticks[i].to_i64())
+        w.end_nested()
+        i += 1u64
+    }
+    i = 0u64
+    while i < mp.recipe_xp_ids.len() {
+        w.begin_nested(ESN_MM_RECIPE_XP)
+        w.put_u32(1u16, mp.recipe_xp_ids[i])
+        w.put_i64(2u16, mp.recipe_xp_levels[i].to_i64())
+        w.end_nested()
+        i += 1u64
+    }
+    i = 0u64
+    while i < mp.bucket_items.len() {
+        w.begin_nested(ESN_MM_BUCKET)
+        w.put_u64(1u16, mp.bucket_items[i])
+        w.put_u64(2u16, mp.bucket_fluids[i])
+        w.end_nested()
+        i += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_mtlv_decode_machine_row(mut r: save.SaveReader, mut mp: MachinePool) fails { save.SaveError } {
+    let kind: MachineKind = .AlloySmelter
+    let has_kind: bool = false
+    let ck: CapKind = .None
+    let loot_base: f32 = 1.0f32
+    let sk: CapKey = .General
+    let loot_spec: f32 = 1.0f32
+    let io_cfg: u32 = io_config_default()
+    let rs_mode: RedstoneMode = .Ignore
+    let rs_pow: bool = false
+    let energy: i64 = 0i64
+    let energy_cap: i64 = 0i64
+    let base_cap: i64 = 0i64
+    let base_io: i64 = 0i64
+    let prog: i32 = 0i32
+    let prog_max: i32 = 0i32
+    let act: bool = false
+    let act_r: i32 = NONE_INDEX
+    let sm: u8 = 0u8
+    let rng_v: u8 = VACUUM_RANGE_MAX
+    let sky_ov: u8 = SKY_LIGHT_USE_ENV
+    let dm: i32 = 0i32
+    let px: i32 = 0i32
+    let py: i32 = 0i32
+    let pz: i32 = 0i32
+    let gb_main: f32 = 0.0f32
+    let gb_bonus: f32 = 0.0f32
+    let gb_power: f32 = 0.0f32
+    let gb_dur: i32 = 0i32
+    let gb_max: i32 = 0i32
+    let bl: i32 = 0i32
+    let bm: i32 = 0i32
+    let ta: i32 = 0i32
+    let tb: i32 = 0i32
+    let fk: u64 = 0u64
+    let fa: i64 = 0i64
+    let fc: i64 = 0i64
+    let xp: i64 = 0i64
+    let au: u32 = 0u32
+    let ai_a: i64 = 0i64
+    let ai_b: i64 = 0i64
+    let fi: i32 = NONE_INDEX
+    let saved_wd: [bool; 6] = [false; 6]
+    let saved_rs_set: [bool; 6] = [false; 6]
+    let saved_rs: [u8; 6] = [world_pool.REDSTONE_IGNORE; 6]
+
+    while r.next_field() is .Some(f) {
+        let t: u16 = f.tag
+        if t == 1u16 {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            let .Some(k) = machine_kind_from_u8(v) else { fail save.SaveError.BadHeader }
+            kind = k
+            has_kind = true
+        } else if t == 2u16 {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            let .Some(k) = cap_kind_from_u8(v) else { fail save.SaveError.BadHeader }
+            ck = k
+        } else if t == 3u16 {
+            let .Some(v) = r.read_f32(f) else { fail save.SaveError.BadHeader }
+            loot_base = v
+        } else if t == 4u16 {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            let .Some(k) = cap_key_from_u8(v) else { fail save.SaveError.BadHeader }
+            sk = k
+        } else if t == 5u16 {
+            let .Some(v) = r.read_f32(f) else { fail save.SaveError.BadHeader }
+            loot_spec = v
+        } else if t == 6u16 {
+            let .Some(v) = r.read_u32(f) else { fail save.SaveError.BadHeader }
+            io_cfg = v
+        } else if t == 7u16 {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            let .Some(m) = redstone_mode_from_u8(v) else { fail save.SaveError.BadHeader }
+            rs_mode = m
+        } else if t == 8u16 {
+            let .Some(v) = r.read_bool(f) else { fail save.SaveError.BadHeader }
+            rs_pow = v
+        } else if t == 9u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            energy = if v < 0i64 { 0i64 } else { v }
+        } else if t == 10u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            energy_cap = if v < 0i64 { 0i64 } else { v }
+        } else if t == 11u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            base_cap = if v < 0i64 { 0i64 } else { v }
+        } else if t == 12u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            base_io = if v < 0i64 { 0i64 } else { v }
+        } else if t == 13u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            prog = if iv < 0i32 { 0i32 } else { iv }
+        } else if t == 14u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            prog_max = if iv < 0i32 { 0i32 } else { iv }
+        } else if t == 15u16 {
+            let .Some(v) = r.read_bool(f) else { fail save.SaveError.BadHeader }
+            act = v
+        } else if t == 16u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            act_r = iv
+        } else if t == 17u16 {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            sm = v
+        } else if t == 18u16 {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            rng_v = clamp_vacuum_range(v)
+        } else if t == 19u16 {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            sky_ov = v
+        } else if t == 20u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            dm = iv
+        } else if t == 21u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            px = iv
+        } else if t == 22u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            py = iv
+        } else if t == 23u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            pz = iv
+        } else if t == 24u16 {
+            let .Some(v) = r.read_f32(f) else { fail save.SaveError.BadHeader }
+            gb_main = v
+        } else if t == 25u16 {
+            let .Some(v) = r.read_f32(f) else { fail save.SaveError.BadHeader }
+            gb_bonus = v
+        } else if t == 26u16 {
+            let .Some(v) = r.read_f32(f) else { fail save.SaveError.BadHeader }
+            gb_power = v
+        } else if t == 27u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            gb_dur = iv
+        } else if t == 28u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            gb_max = iv
+        } else if t == 29u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            bl = if iv < 0i32 { 0i32 } else { iv }
+        } else if t == 30u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            bm = if iv < 0i32 { 0i32 } else { iv }
+        } else if t == 31u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            ta = if iv < 0i32 { 0i32 } else { iv }
+        } else if t == 32u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            tb = if iv < 0i32 { 0i32 } else { iv }
+        } else if t == 33u16 {
+            let .Some(v) = r.read_u64(f) else { fail save.SaveError.BadHeader }
+            fk = v
+        } else if t == 34u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            fa = if v < 0i64 { 0i64 } else { v }
+        } else if t == 35u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            fc = if v < 0i64 { 0i64 } else { v }
+        } else if t == 36u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            xp = if v < 0i64 { 0i64 } else { v }
+        } else if t == 37u16 {
+            let .Some(v) = r.read_u32(f) else { fail save.SaveError.BadHeader }
+            au = v
+        } else if t == 38u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            ai_a = v
+        } else if t == 39u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            ai_b = v
+        } else if t == 40u16 {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            fi = iv
+        } else if t == 41u16 {
+            let .Some(pr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            if esn_mtlv_read_side_port(mut pr) is .Some((face, _, _, _, _, wd, rs)) {
+                saved_wd[face.to_u64()] = wd
+                saved_rs_set[face.to_u64()] = true
+                saved_rs[face.to_u64()] = rs
+            } else {
+                fail save.SaveError.BadHeader
+            }
+        } else {
+            r.skip_field(f)
+        }
+    }
+    if !has_kind {
+        fail save.SaveError.BadHeader
+    }
+    let cs: CapacitorSlot = match ck {
+        .Loot => CapacitorSlot.loot(loot_base, sk, loot_spec),
+        _ => CapacitorSlot.from_kind(ck),
+    }
+    let gb: GrindingBall = if gb_dur <= 0i32 || !std.f32.is_finite(gb_main) || !std.f32.is_finite(gb_bonus) || !std.f32.is_finite(gb_power) {
+        GrindingBall.none()
+    } else {
+        GrindingBall {
+            main_mul: gb_main,
+            bonus_mul: gb_bonus,
+            power_mul: gb_power,
+            durability: gb_dur,
+            max_durability: gb_max,
+        }
+    }
+    let .Some(mh) = MachinePool.sync_spatial_row(mut mp, kind, io_cfg, rs_mode, px, py, pz, dm) else {
+        fail save.SaveError.DuplicateKey
+    }
+    if world_pool.WorldPool.dense_of(mp.spatial, mh) is .Some(d) {
+        let f: u8 = 0u8
+        while f < FACE_COUNT {
+            let fu: u64 = f.to_u64()
+            if saved_wd[fu] {
+                let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut mp.ports, d, f, true)
+            }
+            if saved_rs_set[fu] {
+                let _: bool = world_pool.SidePortTable.set_redstone_mode(mut mp.ports, d, f, saved_rs[fu])
+            }
+            f += 1u8
+        }
+    }
+    mp.kind.push(kind)
+    mp.cap_slot.push(cs)
+    mp.io_config.push(io_cfg)
+    mp.redstone_mode.push(rs_mode)
+    mp.redstone_powered.push(rs_pow)
+    mp.energy.push(energy)
+    mp.energy_cap.push(energy_cap)
+    mp.base_energy_cap.push(base_cap)
+    mp.base_max_io.push(base_io)
+    mp.progress.push(prog)
+    mp.progress_max.push(prog_max)
+    mp.active.push(act)
+    mp.active_recipe.push(act_r)
+    mp.sub_mode.push(sm)
+    mp.range.push(rng_v)
+    mp.sky_light_override.push(sky_ov)
+    mp.pos_x.push(px)
+    mp.pos_y.push(py)
+    mp.pos_z.push(pz)
+    mp.dim.push(dm)
+    mp.ball.push(gb)
+    mp.burn_left.push(bl)
+    mp.burn_max.push(bm)
+    mp.tool_a_dur.push(ta)
+    mp.tool_b_dur.push(tb)
+    mp.fluid_key.push(fk)
+    mp.fluid_amount.push(fa)
+    mp.fluid_cap.push(fc)
+    mp.xp_points.push(xp)
+    mp.aux_u32.push(au)
+    mp.aux_i64.push(ai_a)
+    mp.aux_i64_b.push(ai_b)
+    mp.filter_idx.push(fi)
+}
+
+priv fn esn_mtlv_decode_machines(mut r: save.SaveReader) -> MachinePool fails { save.SaveError } {
+    let mp: MachinePool = MachinePool.new(0u64)
+    let has_in: bool = false
+    let has_out: bool = false
+    while r.next_field() is .Some(f) {
+        if f.tag == ESN_MM_ROW {
+            let .Some(rr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            esn_mtlv_decode_machine_row(mut rr, mut mp)?
+        } else if f.tag == ESN_MM_IN_INV {
+            let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
+            let .Some(inv) = resource.Inventory.deserialize_bin(b) else { fail save.SaveError.BadHeader }
+            mp.in_inv = move inv
+            has_in = true
+        } else if f.tag == ESN_MM_OUT_INV {
+            let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
+            let .Some(inv) = resource.Inventory.deserialize_bin(b) else { fail save.SaveError.BadHeader }
+            mp.out_inv = move inv
+            has_out = true
+        } else if f.tag == ESN_MM_FILTER {
+            let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
+            let pos: u64 = 0u64
+            let flt: resource.ResourceFilter = decode_filter(b, mut pos)?
+            if pos != b.len() { fail save.SaveError.BadHeader }
+            mp.filters.push(move flt)
+        } else if f.tag == ESN_MM_FUEL {
+            let .Some(fr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let fk: u64 = 0u64
+            let ft: i32 = 0i32
+            while fr.next_field() is .Some(ff) {
+                if ff.tag == 1u16 {
+                    let .Some(v) = fr.read_u64(ff) else { fail save.SaveError.BadHeader }
+                    fk = v
+                } else if ff.tag == 2u16 {
+                    let .Some(v) = fr.read_i64(ff) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    ft = iv
+                } else {
+                    fr.skip_field(ff)
+                }
+            }
+            mp.fuel_keys.push(fk)
+            mp.fuel_ticks.push(ft)
+        } else if f.tag == ESN_MM_RECIPE_XP {
+            let .Some(xr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let rid: u32 = 0u32
+            let lv: i32 = 0i32
+            while xr.next_field() is .Some(xf) {
+                if xf.tag == 1u16 {
+                    let .Some(v) = xr.read_u32(xf) else { fail save.SaveError.BadHeader }
+                    rid = v
+                } else if xf.tag == 2u16 {
+                    let .Some(v) = xr.read_i64(xf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    lv = iv
+                } else {
+                    xr.skip_field(xf)
+                }
+            }
+            mp.recipe_xp_ids.push(rid)
+            mp.recipe_xp_levels.push(lv)
+        } else if f.tag == ESN_MM_BUCKET {
+            let .Some(br) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let bi: u64 = 0u64
+            let bf: u64 = 0u64
+            while br.next_field() is .Some(bfld) {
+                if bfld.tag == 1u16 {
+                    let .Some(v) = br.read_u64(bfld) else { fail save.SaveError.BadHeader }
+                    bi = v
+                } else if bfld.tag == 2u16 {
+                    let .Some(v) = br.read_u64(bfld) else { fail save.SaveError.BadHeader }
+                    bf = v
+                } else {
+                    br.skip_field(bfld)
+                }
+            }
+            mp.bucket_items.push(bi)
+            mp.bucket_fluids.push(bf)
+        } else {
+            r.skip_field(f)
+        }
+    }
+    let mc: u64 = mp.kind.len()
+    if !has_in {
+        mp.in_inv = resource.Inventory.new(mc * MACHINE_IN_STRIDE, MACHINE_SLOT_LIMIT)
+    } else if resource.Inventory.slot_count(mp.in_inv) != mc * MACHINE_IN_STRIDE {
+        fail save.SaveError.BadHeader
+    }
+    if !has_out {
+        mp.out_inv = resource.Inventory.new(mc * MACHINE_OUT_STRIDE, MACHINE_SLOT_LIMIT)
+    } else if resource.Inventory.slot_count(mp.out_inv) != mc * MACHINE_OUT_STRIDE {
+        fail save.SaveError.BadHeader
+    }
+    mp
+}
+
+priv fn esn_mtlv_write_conduits(mut w: save.SaveWriter, cw: ConduitWorld, machines: world_pool.WorldPool) {
+    w.begin_nested(ESN_MTLV_CONDUITS)
+    let ucap: u64 = cw.grids[0u64].unloaded_occ.len()
+    let ui: u64 = 0u64
+    while ui < ucap {
+        if cw.grids[0u64].unloaded_occ[ui] != 0u8 {
+            let (cx, cz): (i32, i32) = graph.unpack_chunk(cw.grids[0u64].unloaded_chunk[ui])
+            w.begin_nested(ESN_MC_UNLOADED)
+            w.put_i64(1u16, cw.grids[0u64].unloaded_dim[ui].to_i64())
+            w.put_i64(2u16, cx.to_i64())
+            w.put_i64(3u16, cz.to_i64())
+            w.end_nested()
+        }
+        ui += 1u64
+    }
+
+    let nb: u64 = cw.bundles.len()
+    let remap: Vec<u32> = Vec.filled<u32>(nb, 0xFFFF_FFFFu32)
+    let dense_b: u32 = 0u32
+    let b: u64 = 0u64
+    while b < nb {
+        if bundle_is_alive(cw.bundles[b]) {
+            remap[b] = dense_b
+            let rec: ConduitBundle = cw.bundles[b]
+            rec.endpoint_off = COND_EP_NONE
+            rec.endpoint_len = 0u8
+            let raw_b: [u8; 64] = encode_bundle(rec)
+            w.begin_nested(ESN_MC_BUNDLE)
+            w.put_bytes(1u16, raw_b)
+            if b < cw.bundle_handles.len() {
+                if world_pool.WorldPool.dense_of(cw.pool, cw.bundle_handles[b]) is .Some(pd) {
+                    let ct: u8 = 0u8
+                    while ct < COND_TYPE_COUNT {
+                        esn_mtlv_write_side_ports(mut w, 2u16, cw.type_ports[ct.to_u64()], pd, ct)
+                        ct += 1u8
+                    }
+                }
+            }
+            w.end_nested()
+            dense_b += 1u32
+        }
+        b += 1u64
+    }
+
+    b = 0u64
+    while b < nb {
+        if remap[b] != 0xFFFF_FFFFu32 {
+            let new_bidx: u32 = remap[b]
+            let cur: u32 = cw.ep_head[b]
+            while cur != COND_EP_NONE {
+                let cu: u64 = cur.to_u64()
+                if cw.endpoint_alive[cu] != 0u8 {
+                    let ep: FaceConduitEndpoint = cw.endpoints[cu]
+                    ep.bundle_idx = new_bidx
+                    let raw_ep: [u8; 16] = encode_endpoint(ep)
+                    w.begin_nested(ESN_MC_ENDPOINT)
+                    w.put_bytes(1u16, raw_ep)
+                    w.put_u32(2u16, cw.endpoint_targets[cu])
+                    w.put_u32(3u16, cw.endpoint_rr_cursor[cu])
+                    let th: world_pool.WorldHandle = cw.endpoint_target_handles[cu]
+                    if world_pool.WorldHandle.is_valid(th) {
+                        if world_pool.WorldPool.pos_of(machines, th) is .Some(tp) {
+                            w.put_i64(4u16, tp.dim.to_i64())
+                            w.put_i64(5u16, tp.x.to_i64())
+                            w.put_i64(6u16, tp.y.to_i64())
+                            w.put_i64(7u16, tp.z.to_i64())
+                        }
+                    }
+                    w.end_nested()
+                }
+                cur = cw.ep_next[cu]
+            }
+        }
+        b += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < cw.filters.len() {
+        esn_mtlv_write_filter(mut w, ESN_MC_FILTER, cw.filters[fi])
+        fi += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.WorldPool) -> ConduitWorld fails { save.SaveError } {
+    let cw: ConduitWorld = ConduitWorld.new(0u64)
+    let saved_port_b: Vec<u32> = Vec.new<u32>()
+    let saved_port_f: Vec<u8> = Vec.new<u8>()
+    let saved_port_ct: Vec<u8> = Vec.new<u8>()
+    let saved_port_wd: Vec<u8> = Vec.new<u8>()
+    let saved_port_rs: Vec<u8> = Vec.new<u8>()
+    let bc: u64 = 0u64
+
+    while r.next_field() is .Some(f) {
+        if f.tag == ESN_MC_UNLOADED {
+            let .Some(ur) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let dm: i32 = 0i32
+            let cx: i32 = 0i32
+            let cz: i32 = 0i32
+            while ur.next_field() is .Some(uf) {
+                if uf.tag == 1u16 {
+                    let .Some(v) = ur.read_i64(uf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    dm = iv
+                } else if uf.tag == 2u16 {
+                    let .Some(v) = ur.read_i64(uf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    cx = iv
+                } else if uf.tag == 3u16 {
+                    let .Some(v) = ur.read_i64(uf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    cz = iv
+                } else {
+                    ur.skip_field(uf)
+                }
+            }
+            ConduitWorld.on_chunk_loaded(mut cw, dm, cx, cz, false)
+        } else if f.tag == ESN_MC_BUNDLE {
+            let .Some(br) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let got_raw: bool = false
+            let rec: ConduitBundle = bundle_empty(0i32, 0u64)
+            let local_f: Vec<u8> = Vec.new<u8>()
+            let local_ct: Vec<u8> = Vec.new<u8>()
+            let local_wd: Vec<u8> = Vec.new<u8>()
+            let local_rs: Vec<u8> = Vec.new<u8>()
+            while br.next_field() is .Some(bf) {
+                if bf.tag == 1u16 {
+                    let .Some(bytes) = br.read_bytes(bf) else { fail save.SaveError.BadHeader }
+                    let .Some(dec) = decode_bundle(bytes) else { fail save.SaveError.BadHeader }
+                    rec = dec
+                    got_raw = true
+                } else if bf.tag == 2u16 {
+                    let .Some(pr) = br.read_nested(bf) else { fail save.SaveError.BadHeader }
+                    let .Some((pf, pct, _, _, _, pwd, prs)) = esn_mtlv_read_side_port(mut pr) else {
+                        fail save.SaveError.BadHeader
+                    }
+                    if pct < COND_TYPE_COUNT {
+                        local_f.push(pf)
+                        local_ct.push(pct)
+                        local_wd.push(if pwd { 1u8 } else { 0u8 })
+                        local_rs.push(prs)
+                    }
+                } else {
+                    br.skip_field(bf)
+                }
+            }
+            if !got_raw { fail save.SaveError.BadHeader }
+            if ConduitWorld.bundle_index_at(cw, rec.dim, rec.pos).is_some() {
+                fail save.SaveError.DuplicateKey
+            }
+            let slot: u32 = cn_alloc_bundle_slot(mut cw, rec.dim, rec.pos)
+            let su: u64 = slot.to_u64()
+            let loaded_bit: u8 = cw.bundles[su].flags & BUNDLE_FLAG_LOADED
+            cw.bundles[su] = rec
+            cw.bundles[su].endpoint_off = COND_EP_NONE
+            cw.bundles[su].endpoint_len = 0u8
+            cw.bundles[su].flags = (rec.flags & ((BUNDLE_FLAG_ALIVE | BUNDLE_FLAG_LOADED) ^ 0xFFu8))
+                | BUNDLE_FLAG_ALIVE
+                | loaded_bit
+            let t: u8 = 0u8
+            while t < COND_TYPE_COUNT {
+                if (rec.type_mask & (1u8 << t)) != 0u8 {
+                    let tu: u64 = t.to_u64()
+                    let nid: u32 = graph.GridManager.add_node(mut cw.grids[tu], rec.dim, rec.pos, slot)
+                    cw.bundle_nodes[su * 8u64 + tu] = nid
+                    cw.type_dirty[tu] = true
+                }
+                t += 1u8
+            }
+            let pi: u64 = 0u64
+            while pi < local_f.len() {
+                saved_port_b.push(slot)
+                saved_port_f.push(local_f[pi])
+                saved_port_ct.push(local_ct[pi])
+                saved_port_wd.push(local_wd[pi])
+                saved_port_rs.push(local_rs[pi])
+                pi += 1u64
+            }
+            bc += 1u64
+        } else if f.tag == ESN_MC_ENDPOINT {
+            let .Some(er) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let got_ep: bool = false
+            let ep: FaceConduitEndpoint = endpoint_new(0u32, 0u8, 0u8, 0u8, 0u8, 0i16, 0u8, 0u8, 0u32)
+            let tgt: u32 = 0xFFFF_FFFFu32
+            let rr: u32 = 0u32
+            let has_tp: bool = false
+            let tdim: i32 = 0i32
+            let tx: i32 = 0i32
+            let ty: i32 = 0i32
+            let tz: i32 = 0i32
+            while er.next_field() is .Some(ef) {
+                if ef.tag == 1u16 {
+                    let .Some(bytes) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(dec) = decode_endpoint(bytes) else { fail save.SaveError.BadHeader }
+                    ep = dec
+                    got_ep = true
+                } else if ef.tag == 2u16 {
+                    let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                    tgt = v
+                } else if ef.tag == 3u16 {
+                    let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                    rr = v
+                } else if ef.tag == 4u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    tdim = iv
+                    has_tp = true
+                } else if ef.tag == 5u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    tx = iv
+                } else if ef.tag == 6u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    ty = iv
+                } else if ef.tag == 7u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    tz = iv
+                } else {
+                    er.skip_field(ef)
+                }
+            }
+            if !got_ep || ep.bundle_idx.to_u64() >= bc || ep.face >= FACE_COUNT || ep.cond_type >= COND_TYPE_COUNT || ep.mode > EP_MODE_BOTH {
+                fail save.SaveError.BadHeader
+            }
+            let ok: bool = if has_tp {
+                let rebind_h: world_pool.WorldHandle = match world_pool.WorldPool.get_at(
+                    machines,
+                    world_pool.DimPos.new(tdim, tx, ty, tz),
+                ) {
+                    .Some(h) => h,
+                    .None => world_pool.WORLD_HANDLE_INVALID,
+                }
+                ConduitWorld.set_endpoint_with_handle(mut cw, ep.bundle_idx, ep, rebind_h)
+            } else {
+                ConduitWorld.set_endpoint_with_target(mut cw, ep.bundle_idx, ep, tgt)
+            }
+            if !ok { fail save.SaveError.BadHeader }
+            if cn_find_endpoint_slot(cw, ep.bundle_idx, ep.face, ep.cond_type) is .Some(eslot) {
+                cw.endpoint_rr_cursor[eslot.to_u64()] = rr
+            }
+        } else if f.tag == ESN_MC_FILTER {
+            let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
+            let pos: u64 = 0u64
+            let flt: resource.ResourceFilter = decode_filter(b, mut pos)?
+            if pos != b.len() { fail save.SaveError.BadHeader }
+            cw.filters.push(move flt)
+        } else {
+            r.skip_field(f)
+        }
+    }
+
+    // Re-link undirected bundle edges where both neighbors' saved conn_masks agree.
+    let bi: u64 = 0u64
+    while bi < bc {
+        let dim: i32 = cw.bundles[bi].dim
+        let pos: u64 = cw.bundles[bi].pos
+        let mask: u8 = cw.bundles[bi].type_mask
+        let d: u8 = 0u8
+        while d < FACE_COUNT {
+            if (d & 1u8) == 1u8 {
+                let np: u64 = graph.offset_pos(pos, d)
+                if ConduitWorld.bundle_index_at(cw, dim, np) is .Some(nb) {
+                    let nbu: u64 = nb.to_u64()
+                    let dbit: u8 = graph.dir_bit(d)
+                    let obit: u8 = graph.dir_bit(graph.dir_opposite(d))
+                    let t: u8 = 0u8
+                    while t < COND_TYPE_COUNT {
+                        let tbit: u8 = 1u8 << t
+                        let tu: u64 = t.to_u64()
+                        if (mask & tbit) != 0u8
+                            && (cw.bundles[nbu].type_mask & tbit) != 0u8
+                            && (cw.bundles[bi].conn_masks[tu] & dbit) != 0u8
+                            && (cw.bundles[nbu].conn_masks[tu] & obit) != 0u8
+                        {
+                            let a: u32 = cw.bundle_nodes[bi * 8u64 + tu]
+                            let bn: u32 = cw.bundle_nodes[nbu * 8u64 + tu]
+                            let ew: u32 = cn_edge_weight(t, bundle_get_tier(cw.bundles[bi], t))
+                            let _: bool = graph.GridManager.add_edge(mut cw.grids[tu], a, bn, ew, 0u16)
+                        }
+                        t += 1u8
+                    }
+                }
+            }
+            d += 1u8
+        }
+        bi += 1u64
+    }
+
+    // Restore orthogonal SidePortTable wrench_disabled and redstone_mode flags.
+    let pi: u64 = 0u64
+    while pi < saved_port_b.len() {
+        let sb: u32 = saved_port_b[pi]
+        let sf: u8 = saved_port_f[pi]
+        let sct: u8 = saved_port_ct[pi]
+        let swd: bool = saved_port_wd[pi] != 0u8
+        let srs: u8 = saved_port_rs[pi]
+        if swd {
+            let _: bool = ConduitWorld.set_face_wrench_disabled(mut cw, sb, sf, sct, true)
+        }
+        let sbu: u64 = sb.to_u64()
+        if sbu < cw.bundle_handles.len() {
+            if world_pool.WorldPool.dense_of(cw.pool, cw.bundle_handles[sbu]) is .Some(pd) {
+                let _: bool = world_pool.SidePortTable.set_redstone_mode(mut cw.type_ports[sct.to_u64()], pd, sf, srs)
+            }
+        }
+        pi += 1u64
+    }
+
+    cw.dirty = true
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut cw)
+    cw
+}
+
+priv fn esn_mtlv_write_capbanks(mut w: save.SaveWriter, bp: CapacitorBankPool) {
+    w.begin_nested(ESN_MTLV_CAPBANKS)
+    w.put_u32(ESN_MB_NEXT_ID, bp.next_id)
+    let i: u64 = 0u64
+    while i < bp.clusters.len() {
+        let c: CapacitorBankCluster = bp.clusters[i]
+        w.begin_nested(ESN_MB_CLUSTER)
+        w.put_u32(1u16, c.id)
+        w.put_u8(2u16, bank_tier_to_u8(c.tier))
+        w.put_u32(3u16, c.block_count)
+        w.put_i64(4u16, c.energy)
+        w.put_i64(5u16, c.max_in)
+        w.put_i64(6u16, c.max_out)
+        w.put_i64(7u16, c.tick_in)
+        w.put_i64(8u16, c.tick_out)
+        w.put_u8(9u16, c.ring_cursor)
+        w.put_u8(10u16, c.ring_filled)
+        w.put_u8(11u16, redstone_mode_to_u8(c.input_rs))
+        w.put_u8(12u16, redstone_mode_to_u8(c.output_rs))
+        w.put_u32(13u16, c.io_config)
+        let in_r: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CAPBANK_AVG_WINDOW * 8u64)
+        let out_r: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CAPBANK_AVG_WINDOW * 8u64)
+        let ri: u64 = 0u64
+        while ri < CAPBANK_AVG_WINDOW {
+            in_r.push_u64_le(c.in_ring[ri].to_u64())
+            out_r.push_u64_le(c.out_ring[ri].to_u64())
+            ri += 1u64
+        }
+        w.put_bytes(14u16, in_r.view_of())
+        w.put_bytes(15u16, out_r.view_of())
+        w.end_nested()
+        i += 1u64
+    }
+    i = 0u64
+    while i < bp.member_cluster_id.len() {
+        let dp: world_pool.DimPos = bp.spatial.dense_pos[i]
+        w.begin_nested(ESN_MB_MEMBER)
+        w.put_i64(1u16, dp.dim.to_i64())
+        w.put_i64(2u16, dp.x.to_i64())
+        w.put_i64(3u16, dp.y.to_i64())
+        w.put_i64(4u16, dp.z.to_i64())
+        w.put_u32(5u16, bp.member_cluster_id[i])
+        w.put_u8(6u16, bp.member_tier[i])
+        w.end_nested()
+        i += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_mtlv_decode_capbanks(mut r: save.SaveReader) -> CapacitorBankPool fails { save.SaveError } {
+    let bp: CapacitorBankPool = CapacitorBankPool.new(0u64)
+    while r.next_field() is .Some(f) {
+        if f.tag == ESN_MB_NEXT_ID {
+            let .Some(v) = r.read_u32(f) else { fail save.SaveError.BadHeader }
+            bp.next_id = if v == 0u32 { 1u32 } else { v }
+        } else if f.tag == ESN_MB_CLUSTER {
+            let .Some(cr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let cid: u32 = 0u32
+            let tier: BankTier = .Basic
+            let blocks: u32 = 0u32
+            let energy: i64 = 0i64
+            let max_in: i64 = 0i64
+            let max_out: i64 = 0i64
+            let tick_in: i64 = 0i64
+            let tick_out: i64 = 0i64
+            let cursor: u8 = 0u8
+            let filled: u8 = 0u8
+            let in_rs: RedstoneMode = .Ignore
+            let out_rs: RedstoneMode = .Ignore
+            let io_cfg: u32 = io_config_default()
+            let in_ring: [i64; 20] = [0i64; 20]
+            let out_ring: [i64; 20] = [0i64; 20]
+            while cr.next_field() is .Some(cf) {
+                let t: u16 = cf.tag
+                if t == 1u16 {
+                    let .Some(v) = cr.read_u32(cf) else { fail save.SaveError.BadHeader }
+                    cid = v
+                } else if t == 2u16 {
+                    let .Some(v) = cr.read_u8(cf) else { fail save.SaveError.BadHeader }
+                    let .Some(bt) = bank_tier_from_u8(v) else { fail save.SaveError.BadHeader }
+                    tier = bt
+                } else if t == 3u16 {
+                    let .Some(v) = cr.read_u32(cf) else { fail save.SaveError.BadHeader }
+                    blocks = v
+                } else if t == 4u16 {
+                    let .Some(v) = cr.read_i64(cf) else { fail save.SaveError.BadHeader }
+                    energy = v
+                } else if t == 5u16 {
+                    let .Some(v) = cr.read_i64(cf) else { fail save.SaveError.BadHeader }
+                    max_in = v
+                } else if t == 6u16 {
+                    let .Some(v) = cr.read_i64(cf) else { fail save.SaveError.BadHeader }
+                    max_out = v
+                } else if t == 7u16 {
+                    let .Some(v) = cr.read_i64(cf) else { fail save.SaveError.BadHeader }
+                    tick_in = v
+                } else if t == 8u16 {
+                    let .Some(v) = cr.read_i64(cf) else { fail save.SaveError.BadHeader }
+                    tick_out = v
+                } else if t == 9u16 {
+                    let .Some(v) = cr.read_u8(cf) else { fail save.SaveError.BadHeader }
+                    cursor = v
+                } else if t == 10u16 {
+                    let .Some(v) = cr.read_u8(cf) else { fail save.SaveError.BadHeader }
+                    filled = v
+                } else if t == 11u16 {
+                    let .Some(v) = cr.read_u8(cf) else { fail save.SaveError.BadHeader }
+                    let .Some(rm) = redstone_mode_from_u8(v) else { fail save.SaveError.BadHeader }
+                    in_rs = rm
+                } else if t == 12u16 {
+                    let .Some(v) = cr.read_u8(cf) else { fail save.SaveError.BadHeader }
+                    let .Some(rm) = redstone_mode_from_u8(v) else { fail save.SaveError.BadHeader }
+                    out_rs = rm
+                } else if t == 13u16 {
+                    let .Some(v) = cr.read_u32(cf) else { fail save.SaveError.BadHeader }
+                    io_cfg = v
+                } else if t == 14u16 {
+                    let .Some(b) = cr.read_bytes(cf) else { fail save.SaveError.BadHeader }
+                    if b.len() != CAPBANK_AVG_WINDOW * 8u64 { fail save.SaveError.BadHeader }
+                    let ri: u64 = 0u64
+                    while ri < CAPBANK_AVG_WINDOW {
+                        in_ring[ri] = wire.get_i64_le(b, ri * 8u64)
+                        ri += 1u64
+                    }
+                } else if t == 15u16 {
+                    let .Some(b) = cr.read_bytes(cf) else { fail save.SaveError.BadHeader }
+                    if b.len() != CAPBANK_AVG_WINDOW * 8u64 { fail save.SaveError.BadHeader }
+                    let ri: u64 = 0u64
+                    while ri < CAPBANK_AVG_WINDOW {
+                        out_ring[ri] = wire.get_i64_le(b, ri * 8u64)
+                        ri += 1u64
+                    }
+                } else {
+                    cr.skip_field(cf)
+                }
+            }
+            if cid == 0u32 || filled.to_u64() > CAPBANK_AVG_WINDOW || cursor.to_u64() >= CAPBANK_AVG_WINDOW {
+                fail save.SaveError.BadHeader
+            }
+            let c: CapacitorBankCluster = CapacitorBankCluster.with_energy(cid, tier, blocks, energy)
+            CapacitorBankCluster.set_limits(mut c, max_in, max_out)
+            c.tick_in = if tick_in < 0i64 { 0i64 } else if tick_in > c.max_in { c.max_in } else { tick_in }
+            c.tick_out = if tick_out < 0i64 { 0i64 } else if tick_out > c.max_out { c.max_out } else { tick_out }
+            c.ring_cursor = cursor
+            c.ring_filled = filled
+            c.in_ring = in_ring
+            c.out_ring = out_ring
+            c.input_rs = in_rs
+            c.output_rs = out_rs
+            c.io_config = io_cfg
+            CapacitorBankCluster.recompute_averages(mut c)
+            bp.clusters.push(move c)
+        } else if f.tag == ESN_MB_MEMBER {
+            let .Some(mr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let dm: i32 = 0i32
+            let mx: i32 = 0i32
+            let my: i32 = 0i32
+            let mz: i32 = 0i32
+            let cid: u32 = 0u32
+            let tier: BankTier = .Basic
+            while mr.next_field() is .Some(mf) {
+                if mf.tag == 1u16 {
+                    let .Some(v) = mr.read_i64(mf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    dm = iv
+                } else if mf.tag == 2u16 {
+                    let .Some(v) = mr.read_i64(mf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    mx = iv
+                } else if mf.tag == 3u16 {
+                    let .Some(v) = mr.read_i64(mf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    my = iv
+                } else if mf.tag == 4u16 {
+                    let .Some(v) = mr.read_i64(mf) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    mz = iv
+                } else if mf.tag == 5u16 {
+                    let .Some(v) = mr.read_u32(mf) else { fail save.SaveError.BadHeader }
+                    cid = v
+                } else if mf.tag == 6u16 {
+                    let .Some(v) = mr.read_u8(mf) else { fail save.SaveError.BadHeader }
+                    let .Some(bt) = bank_tier_from_u8(v) else { fail save.SaveError.BadHeader }
+                    tier = bt
+                } else {
+                    mr.skip_field(mf)
+                }
+            }
+            let .Some(_) = CapacitorBankPool.restore_member(mut bp, world_pool.DimPos.new(dm, mx, my, mz), cid, tier) else {
+                fail save.SaveError.DuplicateKey
+            }
+        } else {
+            r.skip_field(f)
+        }
+    }
+    CapacitorBankPool.recompute_all_roots(mut bp)
+    bp
+}
+
+priv fn esn_mtlv_write_travel_anchors(mut w: save.SaveWriter, anchors: [TravelAnchor]) {
+    w.begin_nested(ESN_MTLV_TRAVEL_ANCHORS)
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        let a: TravelAnchor = anchors[i]
+        w.begin_nested(ESN_MT_ANCHOR)
+        w.put_u32(1u16, a.id)
+        w.put_i64(2u16, a.dim.to_i64())
+        w.put_i64(3u16, a.x.to_i64())
+        w.put_i64(4u16, a.y.to_i64())
+        w.put_i64(5u16, a.z.to_i64())
+        w.put_str(6u16, a.label)
+        w.put_bool(7u16, a.visible)
+        w.put_u64(8u16, a.owner_hi)
+        w.put_u64(9u16, a.owner_lo)
+        w.put_u8(10u16, travel_access_to_u8(a.access))
+        w.end_nested()
+        i += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_mtlv_decode_travel_anchors(mut r: save.SaveReader) -> Vec<TravelAnchor> fails { save.SaveError } {
+    let out: Vec<TravelAnchor> = Vec.new<TravelAnchor>()
+    while r.next_field() is .Some(f) {
+        if f.tag == ESN_MT_ANCHOR {
+            if out.len() >= TRAVEL_MAX_ANCHORS { fail save.SaveError.TooLarge }
+            let .Some(ar) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let id: u32 = 0u32
+            let dm: i32 = 0i32
+            let ax: i32 = 0i32
+            let ay: i32 = 0i32
+            let az: i32 = 0i32
+            let label: str = ""
+            let vis: bool = true
+            let ohi: u64 = 0u64
+            let olo: u64 = 0u64
+            let acc: TravelAccess = .Public
+            while ar.next_field() is .Some(af) {
+                let t: u16 = af.tag
+                if t == 1u16 {
+                    let .Some(v) = ar.read_u32(af) else { fail save.SaveError.BadHeader }
+                    id = v
+                } else if t == 2u16 {
+                    let .Some(v) = ar.read_i64(af) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    dm = iv
+                } else if t == 3u16 {
+                    let .Some(v) = ar.read_i64(af) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    ax = iv
+                } else if t == 4u16 {
+                    let .Some(v) = ar.read_i64(af) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    ay = iv
+                } else if t == 5u16 {
+                    let .Some(v) = ar.read_i64(af) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    az = iv
+                } else if t == 6u16 {
+                    let .Some(v) = ar.read_str(af) else { fail save.SaveError.BadHeader }
+                    if v.len() > TRAVEL_MAX_LABEL_BYTES { fail save.SaveError.TooLarge }
+                    label = v
+                } else if t == 7u16 {
+                    let .Some(v) = ar.read_bool(af) else { fail save.SaveError.BadHeader }
+                    vis = v
+                } else if t == 8u16 {
+                    let .Some(v) = ar.read_u64(af) else { fail save.SaveError.BadHeader }
+                    ohi = v
+                } else if t == 9u16 {
+                    let .Some(v) = ar.read_u64(af) else { fail save.SaveError.BadHeader }
+                    olo = v
+                } else if t == 10u16 {
+                    let .Some(v) = ar.read_u8(af) else { fail save.SaveError.BadHeader }
+                    let .Some(ta) = travel_access_from_u8(v) else { fail save.SaveError.BadHeader }
+                    acc = ta
+                } else {
+                    ar.skip_field(af)
+                }
+            }
+            out.push(TravelAnchor {
+                id: id,
+                dim: dm,
+                x: ax,
+                y: ay,
+                z: az,
+                label: move label,
+                visible: vis,
+                owner_hi: ohi,
+                owner_lo: olo,
+                access: acc,
+            })
+        } else {
+            r.skip_field(f)
+        }
+    }
+    out
+}
+
+/// Encodes `st` into a forward-compatible tagged `MTLV` v1 payload (`save.SaveWriter`,
+/// schema v`EIO_MTLV_SCHEMA_VER`) covering machines, conduit bundles (with orthogonal
+/// `SidePortTable` wrench/redstone flags and generational target coordinates), capacitor bank
+/// clusters + member coordinates, obelisks, transceivers, and travel anchors.
+pub fn encode_eio_mtlv(st: EnderIoModState) -> Vec<u8> fails { save.SaveError } {
+    if st.player_xp_points < 0i64
+        || st.env.sky_light > ESN_MAX_SKY_LIGHT
+        || st.tx_view.active_tab >= EIO_GUI_TX_TAB_COUNT
+    {
+        fail save.SaveError.BadHeader
+    }
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(EIO_MTLV_SCHEMA_VER, 1024u64)
+    w.put_u64(ESN_MTLV_TICK, st.tick)
+    w.put_u64(ESN_MTLV_RNG, st.rng)
+    w.put_i64(ESN_MTLV_PLAYER_XP, st.player_xp_points)
+    w.put_u8(ESN_MTLV_YETA_MASK, st.yeta_wrench_mask)
+    w.put_bool(ESN_MTLV_DARK, st.dark)
+    w.put_i64(ESN_MTLV_SEL_DIM, st.selected_dim.to_i64())
+    w.put_u64(ESN_MTLV_SEL_POS, st.selected_block_pos)
+    w.put_u64(ESN_MTLV_SEL_IDX, st.selected_index)
+
+    w.begin_nested(ESN_MTLV_ENV)
+    w.put_u8(1u16, st.env.sky_light)
+    w.put_bool(2u16, st.env.raining)
+    w.put_bool(3u16, st.env.thundering)
+    w.put_bool(4u16, st.env.is_day)
+    w.put_u64(5u16, st.env.tick)
+    w.end_nested()
+
+    w.begin_nested(ESN_MTLV_TX_STATS)
+    w.put_i64(1u16, st.last_transceiver_stats.upkeep_burned)
+    w.put_i64(2u16, st.last_transceiver_stats.energy_sent)
+    w.put_i64(3u16, st.last_transceiver_stats.energy_received)
+    w.put_i64(4u16, st.last_transceiver_stats.energy_lost)
+    w.put_i64(5u16, st.last_transceiver_stats.items_moved)
+    w.put_i64(6u16, st.last_transceiver_stats.fluid_moved)
+    w.end_nested()
+
+    esn_mtlv_write_machines(mut w, st.world.machines)
+    esn_mtlv_write_conduits(mut w, st.conduits, st.world.machines.spatial)
+    esn_mtlv_write_capbanks(mut w, st.world.banks)
+
+    let ob_blob: Vec<u8> = encode_obelisk_state_blob(st.obelisks, false)?
+    w.put_bytes(ESN_MTLV_OBELISKS, ob_blob.view_of())
+    let tx_blob: Vec<u8> = encode_transceiver_network_blob(st.transceivers, false)?
+    w.put_bytes(ESN_MTLV_TRANSCEIVERS, tx_blob.view_of())
+
+    esn_mtlv_write_travel_anchors(mut w, st.travel_anchors.view_of())
+
+    w.begin_nested(ESN_MTLV_TX_VIEW)
+    w.put_u8(1u16, st.tx_view.active_tab)
+    w.put_bool(2u16, st.tx_view.is_private)
+    let i: u64 = 0u64
+    while i < st.tx_view.send_channels.len() {
+        w.put_str(3u16, st.tx_view.send_channels[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.tx_view.recv_channels.len() {
+        w.put_str(4u16, st.tx_view.recv_channels[i])
+        i += 1u64
+    }
+    w.end_nested()
+
+    w.begin_nested(ESN_MTLV_EXT_BINDINGS)
+    if st.conduit_redstone_inputs.len() > 0u64 {
+        w.put_bytes(1u16, st.conduit_redstone_inputs.view_of())
+    }
+    i = 0u64
+    while i < st.conduit_item_invs.len() {
+        let ib: Vec<u8> = resource.Inventory.serialize_bin(st.conduit_item_invs[i])
+        w.put_bytes(2u16, ib.view_of())
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.conduit_fluid_tanks.len() {
+        let fb: Vec<u8> = resource.Inventory.serialize_bin(st.conduit_fluid_tanks[i])
+        w.put_bytes(3u16, fb.view_of())
+        i += 1u64
+    }
+    w.end_nested()
+
+    match w.try_finish() {
+        .Some(bytes) => move bytes,
+        .None => fail save.SaveError.TooLarge,
+    }
+}
+
+/// Decodes a tagged `MTLV` v1 payload produced by `encode_eio_mtlv`, skipping unknown future tags
+/// cleanly and rebuilding `WorldPool` spatial indices and generational conduit target handles.
+pub fn decode_eio_mtlv(raw: [u8]) -> EnderIoModState fails { save.SaveError } {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        fail save.SaveError.BadMagic
+    }
+    if r.schema_ver() != EIO_MTLV_SCHEMA_VER {
+        fail save.SaveError.UnsupportedVersion
+    }
+
+    let st: EnderIoModState = EnderIoModState.new()
+    // First pass: decode machines and all non-conduit fields so conduit target handles can rebind to machines.
+    let cond_field: Option<save.SaveField> = .None
+    while r.next_field() is .Some(f) {
+        let t: u16 = f.tag
+        if t == ESN_MTLV_TICK {
+            let .Some(v) = r.read_u64(f) else { fail save.SaveError.BadHeader }
+            st.tick = v
+        } else if t == ESN_MTLV_RNG {
+            let .Some(v) = r.read_u64(f) else { fail save.SaveError.BadHeader }
+            st.rng = v
+        } else if t == ESN_MTLV_PLAYER_XP {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            if v < 0i64 { fail save.SaveError.BadHeader }
+            st.player_xp_points = v
+        } else if t == ESN_MTLV_YETA_MASK {
+            let .Some(v) = r.read_u8(f) else { fail save.SaveError.BadHeader }
+            st.yeta_wrench_mask = v
+        } else if t == ESN_MTLV_DARK {
+            let .Some(v) = r.read_bool(f) else { fail save.SaveError.BadHeader }
+            st.dark = v
+        } else if t == ESN_MTLV_SEL_DIM {
+            let .Some(v) = r.read_i64(f) else { fail save.SaveError.BadHeader }
+            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+            st.selected_dim = iv
+        } else if t == ESN_MTLV_SEL_POS {
+            let .Some(v) = r.read_u64(f) else { fail save.SaveError.BadHeader }
+            st.selected_block_pos = v
+        } else if t == ESN_MTLV_SEL_IDX {
+            let .Some(v) = r.read_u64(f) else { fail save.SaveError.BadHeader }
+            st.selected_index = v
+        } else if t == ESN_MTLV_ENV {
+            let .Some(er) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            while er.next_field() is .Some(ef) {
+                if ef.tag == 1u16 {
+                    let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
+                    if v > ESN_MAX_SKY_LIGHT { fail save.SaveError.BadHeader }
+                    st.env.sky_light = v
+                } else if ef.tag == 2u16 {
+                    let .Some(v) = er.read_bool(ef) else { fail save.SaveError.BadHeader }
+                    st.env.raining = v
+                } else if ef.tag == 3u16 {
+                    let .Some(v) = er.read_bool(ef) else { fail save.SaveError.BadHeader }
+                    st.env.thundering = v
+                } else if ef.tag == 4u16 {
+                    let .Some(v) = er.read_bool(ef) else { fail save.SaveError.BadHeader }
+                    st.env.is_day = v
+                } else if ef.tag == 5u16 {
+                    let .Some(v) = er.read_u64(ef) else { fail save.SaveError.BadHeader }
+                    st.env.tick = v
+                } else {
+                    er.skip_field(ef)
+                }
+            }
+        } else if t == ESN_MTLV_TX_STATS {
+            let .Some(sr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            while sr.next_field() is .Some(sf) {
+                let .Some(v) = sr.read_i64(sf) else {
+                    sr.skip_field(sf)
+                    continue
+                }
+                if v < 0i64 { fail save.SaveError.BadHeader }
+                if sf.tag == 1u16 { st.last_transceiver_stats.upkeep_burned = v }
+                else if sf.tag == 2u16 { st.last_transceiver_stats.energy_sent = v }
+                else if sf.tag == 3u16 { st.last_transceiver_stats.energy_received = v }
+                else if sf.tag == 4u16 { st.last_transceiver_stats.energy_lost = v }
+                else if sf.tag == 5u16 { st.last_transceiver_stats.items_moved = v }
+                else if sf.tag == 6u16 { st.last_transceiver_stats.fluid_moved = v }
+            }
+        } else if t == ESN_MTLV_MACHINES {
+            let .Some(mr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            st.world.machines = esn_mtlv_decode_machines(mut mr)?
+        } else if t == ESN_MTLV_CONDUITS {
+            cond_field = .Some(f)
+            r.skip_field(f)
+        } else if t == ESN_MTLV_CAPBANKS {
+            let .Some(br) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            st.world.banks = esn_mtlv_decode_capbanks(mut br)?
+        } else if t == ESN_MTLV_OBELISKS {
+            let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
+            st.obelisks = decode_obelisk_state_blob(b)?
+        } else if t == ESN_MTLV_TRANSCEIVERS {
+            let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
+            st.transceivers = decode_transceiver_network_blob(b)?
+        } else if t == ESN_MTLV_TRAVEL_ANCHORS {
+            let .Some(tr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            st.travel_anchors = esn_mtlv_decode_travel_anchors(mut tr)?
+        } else if t == ESN_MTLV_TX_VIEW {
+            let .Some(vr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            while vr.next_field() is .Some(vf) {
+                if vf.tag == 1u16 {
+                    let .Some(v) = vr.read_u8(vf) else { fail save.SaveError.BadHeader }
+                    if v >= EIO_GUI_TX_TAB_COUNT { fail save.SaveError.BadHeader }
+                    st.tx_view.active_tab = v
+                } else if vf.tag == 2u16 {
+                    let .Some(v) = vr.read_bool(vf) else { fail save.SaveError.BadHeader }
+                    st.tx_view.is_private = v
+                } else if vf.tag == 3u16 {
+                    let .Some(s) = vr.read_str(vf) else { fail save.SaveError.BadHeader }
+                    if st.tx_view.send_channels.len() >= ESN_MAX_TX_LABELS { fail save.SaveError.TooLarge }
+                    st.tx_view.send_channels.push(move s)
+                } else if vf.tag == 4u16 {
+                    let .Some(s) = vr.read_str(vf) else { fail save.SaveError.BadHeader }
+                    if st.tx_view.recv_channels.len() >= ESN_MAX_TX_LABELS { fail save.SaveError.TooLarge }
+                    st.tx_view.recv_channels.push(move s)
+                } else {
+                    vr.skip_field(vf)
+                }
+            }
+        } else if t == ESN_MTLV_EXT_BINDINGS {
+            let .Some(xr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            while xr.next_field() is .Some(xf) {
+                if xf.tag == 1u16 {
+                    let .Some(b) = xr.read_bytes(xf) else { fail save.SaveError.BadHeader }
+                    if b.len() > ESN_MAX_EXT_REDSTONE { fail save.SaveError.TooLarge }
+                    let i: u64 = 0u64
+                    while i < b.len() {
+                        st.conduit_redstone_inputs.push(b[i])
+                        i += 1u64
+                    }
+                } else if xf.tag == 2u16 {
+                    let .Some(b) = xr.read_bytes(xf) else { fail save.SaveError.BadHeader }
+                    if st.conduit_item_invs.len() >= ESN_MAX_EXT_INVS { fail save.SaveError.TooLarge }
+                    let .Some(inv) = resource.Inventory.deserialize_bin(b) else { fail save.SaveError.BadHeader }
+                    st.conduit_item_invs.push(move inv)
+                } else if xf.tag == 3u16 {
+                    let .Some(b) = xr.read_bytes(xf) else { fail save.SaveError.BadHeader }
+                    if st.conduit_fluid_tanks.len() >= ESN_MAX_EXT_INVS { fail save.SaveError.TooLarge }
+                    let .Some(inv) = resource.Inventory.deserialize_bin(b) else { fail save.SaveError.BadHeader }
+                    st.conduit_fluid_tanks.push(move inv)
+                } else {
+                    xr.skip_field(xf)
+                }
+            }
+        } else {
+            r.skip_field(f)
+        }
+    }
+
+    if cond_field is .Some(cf) {
+        let .Some(cr) = r.read_nested(cf) else { fail save.SaveError.BadHeader }
+        st.conduits = esn_mtlv_decode_conduits(mut cr, st.world.machines.spatial)?
+    }
+
+    eio_sync_spatial(mut st)
+    st
+}
+
+/// Encodes `st` as a BLAKE3-authenticated `WorldSaveEnvelope` (`data/marrow/enderio.msav`)
+/// wrapping the tagged `MTLV` v1 payload produced by `encode_eio_mtlv`.
+pub fn encode_eio_world_save(st: EnderIoModState, compress: bool) -> Vec<u8> fails { save.SaveError } {
+    let tlv: Vec<u8> = encode_eio_mtlv(st)?
+    save.encode_world_save_envelope(
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MTLV_ENVELOPE_VER,
+        st.tick,
+        tlv.view_of(),
+        compress,
+    )?
+}
+
+/// Decodes a `WorldSaveEnvelope` produced by `encode_eio_world_save` back into `EnderIoModState`.
+pub fn decode_eio_world_save(raw: [u8]) -> EnderIoModState fails { save.SaveError } {
+    let env: save.WorldSaveEnvelope = save.decode_world_save_envelope(
+        raw,
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MOD_SAVE_MAX_BYTES.to_u64(),
+    )?
+    if env.schema_version != EIO_MTLV_ENVELOPE_VER {
+        fail save.SaveError.UnsupportedVersion
+    }
+    decode_eio_mtlv(env.payload.view_of())?
 }
 
 /// Decodes and authenticates a unified `EIOS1` `EnderIoModState` blob using `EIO_MOD_SAVE_MAX_BYTES`.

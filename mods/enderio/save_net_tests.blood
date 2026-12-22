@@ -635,3 +635,100 @@ test "eio c2s encode/decode and travel teleport validation meet zero-heap-alloc 
     sender.has_staff = true
     assert esn_test_zero_alloc_hot_paths(anchors.view_of(), sender)
 }
+
+test "eio mtlv round-trips machines conduits wrench/redstone capbank coords and travel anchors" {
+    let st: EnderIoModState = EnderIoModState.with_demo()
+    st.tick = 4242u64
+    st.dark = true
+    // Add a second Vibrant capbank block next to (3, 64, 0) -> 2-block cluster, plus a Basic block at (30, 64, 0).
+    let _ = eio_place_capacitor_bank_at(mut st, 0i32, 3i32, 65i32, 0i32, .Vibrant, 2_000_000i64)
+    let _ = eio_place_capacitor_bank_at(mut st, 0i32, 30i32, 64i32, 0i32, .Basic, 500_000i64)
+    assert st.world.banks.clusters.len() == 2u64
+    assert CapacitorBankPool.member_count(st.world.banks) == 3u32
+
+    // Bind conduit energy endpoint at (1, 64, 0) WEST to Alloy Smelter at (0, 64, 0) with EP_RS_HIGH and wrench-disable it.
+    let .Some(b0) = ConduitWorld.bundle_index_at(st.conduits, 0i32, graph.pack_pos(1i32, 64i32, 0i32)) else {
+        assert false
+        return
+    }
+    let .Some(ah) = MachinePool.handle_at(st.world.machines, 0i32, 0i32, 64i32, 0i32) else {
+        assert false
+        return
+    }
+    let ep: FaceConduitEndpoint = endpoint_new(
+        b0, FACE_WEST, COND_ENERGY, EP_MODE_IN, 3u8, 7i16, ep_rs_flags(EP_RS_HIGH, 2u8), 0u8, 0u32,
+    )
+    assert ConduitWorld.set_endpoint_with_handle(mut st.conduits, b0, ep, ah)
+    assert eio_set_face_wrench_disabled(mut st, 0i32, 1i32, 64i32, 0i32, FACE_WEST, COND_ENERGY, true)
+
+    // Raw MTLV round-trip.
+    let tlv: Vec<u8> = encode_eio_mtlv(st)?
+    let dec: EnderIoModState = decode_eio_mtlv(tlv.view_of())?
+    assert dec.tick == 4242u64
+    assert dec.dark
+    assert MachinePool.len(dec.world.machines) == 4u64
+    assert eio_machine_index_at(dec, 0i32, 0i32, 64i32, 0i32) is .Some(_)
+    assert eio_machine_index_at(dec, 0i32, 2i32, 64i32, 0i32) is .Some(_)
+    assert dec.world.machines.energy[0u64] == 64_000i64
+    assert dec.travel_anchors.len() == 2u64
+    assert dec.travel_anchors[0u64].label == "Base"
+    assert dec.travel_anchors[1u64].label == "Power"
+
+    // Capacitor bank coordinates survive and merge/split works after reload.
+    assert CapacitorBankPool.len(dec.world.banks) == 2u64
+    assert CapacitorBankPool.member_count(dec.world.banks) == 3u32
+    assert CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 3i32, 64i32, 0i32))
+        == CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 3i32, 65i32, 0i32))
+    assert CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 30i32, 64i32, 0i32)) is .Some(_)
+    assert CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 99i32, 64i32, 99i32)) is .None
+
+    // Conduit wrench-disabled + redstone_mode + rebound generational WorldHandle survive.
+    let .Some(db0) = ConduitWorld.bundle_index_at(dec.conduits, 0i32, graph.pack_pos(1i32, 64i32, 0i32)) else {
+        assert false
+        return
+    }
+    assert eio_is_face_wrench_disabled(dec.conduits, db0, FACE_WEST, COND_ENERGY)
+    let dbh: world_pool.WorldHandle = ConduitWorld.bundle_handle_of(dec.conduits, db0)
+    let .Some(dbd) = world_pool.WorldPool.dense_of(dec.conduits.pool, dbh) else {
+        assert false
+        return
+    }
+    assert world_pool.SidePortTable.get_redstone_mode(dec.conduits.type_ports[COND_ENERGY.to_u64()], dbd, FACE_WEST) == EP_RS_HIGH
+    let dth: world_pool.WorldHandle = ConduitWorld.get_endpoint_target_handle(dec.conduits, db0, FACE_WEST, COND_ENERGY)
+    assert world_pool.WorldPool.pos_of(dec.world.machines.spatial, dth) == .Some(world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32))
+
+    // Envelope round-trip (compressed).
+    let env_blob: Vec<u8> = encode_eio_world_save(st, true)?
+    let env_dec: EnderIoModState = decode_eio_world_save(env_blob.view_of())?
+    assert env_dec.tick == 4242u64
+    assert CapacitorBankPool.member_count(env_dec.world.banks) == 3u32
+
+    // Forward-compatibility: unknown future root tag is skipped cleanly.
+    let fw: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    fw.put_u64(1u16, 777u64)
+    fw.put_u32(9999u16, 0xDEAD_BEEFu32)
+    fw.begin_nested(9998u16)
+    fw.put_str(1u16, "future_field")
+    fw.end_nested()
+    let .Some(fw_bytes) = fw.try_finish() else {
+        assert false
+        return
+    }
+    let fw_dec: EnderIoModState = decode_eio_mtlv(fw_bytes.view_of())?
+    assert fw_dec.tick == 777u64
+
+    // Bad schema version and corrupted MTLV payload are rejected.
+    let bv: save.SaveWriter = save.SaveWriter.new(99u16)
+    let .Some(bv_bytes) = bv.try_finish() else { assert false; return }
+    let bv_res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(bv_bytes.view_of())
+    assert bv_res.is_err()
+    let bad: Vec<u8> = Vec.with_capacity<u8>(tlv.len())
+    let k: u64 = 0u64
+    while k < tlv.len() {
+        bad.push(tlv[k])
+        k += 1u64
+    }
+    bad[tlv.len() - 1u64] = bad[tlv.len() - 1u64] ^ 0xFFu8
+    let bad_res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(bad.view_of())
+    assert bad_res.is_err()
+}
