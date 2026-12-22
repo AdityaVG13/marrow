@@ -147,7 +147,6 @@ pub const EIO_DS_TOGGLE_BIT_GLIDER: u8 = 1u8 << 2u8
 
 priv const EHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
 priv const EHK_S2C_MAX_BYTES: u64 = 4_096u64
-priv const EHK_MAX_RENDER_INSTANCES: u64 = 1_024u64
 priv const EHK_MAGIC_BLOCK: u32 = 0x3142_4F45u32
 priv const EHK_MAGIC_CHUNK: u32 = 0x3143_4F45u32
 priv const EHK_MAGIC_PLAYER: u32 = 0x3150_4F45u32
@@ -710,6 +709,12 @@ priv struct EhkLiveBox {
     pub yeta_mask: u8
     /// `true` after `prev_keys` and `yeta_mask` have been initialized from `marrow.Save`.
     pub input_loaded: bool
+    /// Transient SDK v2 GUI popover and tab state paired with `live`.
+    pub gui_sdk: EioGuiSdkState
+    /// Persistent lazy 3D mesh cache driving `eio_submit_world_render`.
+    pub render_cache: EioRenderCache
+    /// Resolved atlas sprite table paired with `render_cache`.
+    pub render_atlas: EioRenderAtlas
 }
 
 priv enum EhkLiveClaim {
@@ -741,6 +746,9 @@ priv fn ehk_fresh_box(gen: u64) -> EhkLiveBox {
         prev_keys: 0u8
         yeta_mask: YETA_MASK_ALL
         input_loaded: false
+        gui_sdk: EioGuiSdkState.new()
+        render_cache: EioRenderCache.new()
+        render_atlas: EioRenderAtlas.full()
     }
 }
 
@@ -946,6 +954,9 @@ priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u
                     prev_keys: if valid { value.prev_keys } else { 0u8 }
                     yeta_mask: if valid { value.yeta_mask } else { YETA_MASK_ALL }
                     input_loaded: if valid { value.input_loaded } else { false }
+                    gui_sdk: EioGuiSdkState.new()
+                    render_cache: EioRenderCache.new()
+                    render_atlas: EioRenderAtlas.full()
                 }
                 let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h, move updated)
                 return next_gen
@@ -964,6 +975,9 @@ priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u
         prev_keys: 0u8
         yeta_mask: YETA_MASK_ALL
         input_loaded: false
+        gui_sdk: EioGuiSdkState.new()
+        render_cache: EioRenderCache.new()
+        render_atlas: EioRenderAtlas.full()
     }
     let new_h: u64 = match std.hot.try_box_new_shared<EhkLiveBox>(move fresh) {
         .Ok(val) => val,
@@ -1299,6 +1313,7 @@ pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Save }
             if screen_open && esc_rose {
                 ehk_clear_active_session()
                 box_val.sess_synced = false
+                EioGuiSdkState.reset_for_screen(mut box_val.gui_sdk)
                 changed = true
             } else if !screen_open && yeta_rose {
                 let reverse: bool = (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
@@ -1337,8 +1352,9 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
 
 /// Canonical 0-argument entrypoint for `HOOK_HUD_2D`.
 /// Reads the viewport size from `marrow.UiV2`, synchronizes the active screen session from
-/// `EIO_SAVE_KEY_ACTIVE_SESSION` when open, and renders it through `EioLiveState.render_hud`
-/// using the RAM-cached `EioLiveState`. Returns the `(width, height)` viewport.
+/// `EIO_SAVE_KEY_ACTIVE_SESSION` when open, renders it directly through `gui_sdk.blood`
+/// (`eio_gui_sdk_render_live`), and applies the returned `EioGuiSdkAction` to the cached
+/// `EioLiveState`. Returns the `(width, height)` viewport.
 pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let (vp_w, vp_h): (f32, f32) = marrow.UiV2.viewport()
@@ -1369,14 +1385,15 @@ pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input,
                 ) {
                     ehk_clear_active_session()
                     box_val.sess_synced = false
+                    EioGuiSdkState.reset_for_screen(mut box_val.gui_sdk)
                     return (vp_w, vp_h)
                 }
                 box_val.sess_synced = true
+                EioGuiSdkState.reset_for_screen(mut box_val.gui_sdk)
             }
 
             let prev_keys: u8 = box_val.prev_keys
             let lmb_down: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
-            let lmb_clicked: bool = lmb_down && (prev_keys & EHK_KEY_BIT_LMB) == 0u8
             let next_keys: u8 = if lmb_down {
                 prev_keys | EHK_KEY_BIT_LMB
             } else {
@@ -1384,21 +1401,59 @@ pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input,
             }
             box_val.prev_keys = next_keys
 
-            let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
-            let scroll: f32 = marrow.Input.scroll_delta()
             let iw: i32 = if vp_w > 0.0f32 && std.f32.is_finite(vp_w) { vp_w.to_i32() } else { 0i32 }
             let ih: i32 = if vp_h > 0.0f32 && std.f32.is_finite(vp_h) { vp_h.to_i32() } else { 0i32 }
-            let ctx: ui.UiContext = ui.UiContext.new()
-            ui.begin_frame(mut ctx, iw, ih, 1.0f32, mx, my, lmb_down, lmb_clicked, scroll)
-            let rendered: bool = EioLiveState.render_hud(mut box_val.live, mut ctx, iw, ih)
-            ui.assemble_layers(mut ctx)
+            let (rendered, action): (bool, EioGuiSdkAction) = eio_gui_sdk_render_live(
+                mut box_val.live.host,
+                mut box_val.live.state,
+                mut box_val.gui_sdk,
+                iw,
+                ih,
+            )
             if rendered {
-                if box_val.live.host.last_ext_event.close_requested {
-                    ehk_clear_active_session()
-                    box_val.sess_synced = false
+                let changed: bool = eio_gui_sdk_apply_action(
+                    mut box_val.live.host,
+                    mut box_val.live.state,
+                    mut box_val.gui_sdk,
+                    mut box_val.render_cache,
+                    sess.dim,
+                    sess.x,
+                    sess.y,
+                    sess.z,
+                    action,
+                )
+                match action {
+                    .OpenJeiCategory { category_hash } => {
+                        if category_hash != 0u64 {
+                            marrow.Save.cfg_set(EIO_CFG_JEI_CATEGORY, std.text.fmt_hex_u64(category_hash, 16u64))
+                        }
+                    },
+                    .CloseScreen => {
+                        match eio_live_active_screen_id(box_val.live.host) {
+                            .Some(parent_sid) => {
+                                let updated: EioActiveSessionRecord = sess
+                                updated.screen_id = parent_sid
+                                ehk_write_active_session(updated)
+                                box_val.sess_synced = true
+                            },
+                            .None => {
+                                ehk_clear_active_session()
+                                box_val.sess_synced = false
+                            },
+                        }
+                    },
+                    .OpenConduitFilter { .. } => {
+                        let updated: EioActiveSessionRecord = sess
+                        updated.screen_id = EIO_SCREEN_CONDUIT_FILTER
+                        ehk_write_active_session(updated)
+                        box_val.sess_synced = true
+                    },
+                    _ => (),
                 }
-                box_val.live.dirty = true
-                marrow.Save.mark_dirty()
+                if changed {
+                    box_val.live.dirty = true
+                    marrow.Save.mark_dirty()
+                }
             }
             (vp_w, vp_h)
         }
@@ -1781,9 +1836,11 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
-/// Emits camera-relative `marrow.MeshInstance` records for loaded conduit bundles using
-/// `emit_conduit_bundle_instances` from the RAM-cached `EioLiveState` and submits them to
-/// `marrow.GpuV2.mesh_draw_instanced`. Returns the number of submitted instances.
+/// Delegates to `eio_submit_world_render` using the cached `EioRenderCache` and
+/// `EioRenderAtlas` stored inside `EhkLiveBox` (conduit bundles, Capacitor Banks,
+/// Enchanter floating books, Fluid Tanks, Obelisks, range overlays, and Staff beams)
+/// with zero per-frame mesh rebuilds on steady frames. Returns the total submitted
+/// instance count across opaque, cutout, translucent, and Yeta ghost buckets.
 pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match ehk_acquire_live_box() {
@@ -1793,7 +1850,7 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
             ehk_ensure_world_hydrated(mut box_val)
-            if !box_val.has_world || box_val.live.state.conduits.alive_bundles == 0u32 {
+            if !box_val.has_world {
                 return 0u32
             }
             ehk_ensure_input_loaded(mut box_val)
@@ -1808,40 +1865,22 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             } else {
                 EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
             }
+            let frame: EioRenderFrame = EioRenderFrame.new(cam.dim, cam.x, cam.y, cam.z)
+            frame.time_sec = marrow.Core.wall_time_ns().to_f64() * 0.000_000_001f64
             let yeta_mask: u8 = box_val.yeta_mask
-            let raw_buf: Vec<u8> = Vec.filled<u8>(EHK_MAX_RENDER_INSTANCES * BUNDLE_INSTANCE_BYTES, 0u8)
-            let written: u32 = emit_conduit_bundle_instances(
-                mut raw_buf.view_of_mut(),
-                box_val.live.state.conduits,
-                cam.dim,
-                cam.x,
-                cam.y,
-                cam.z,
-                yeta_mask,
-                yeta_mask != YETA_MASK_ALL,
+            if yeta_mask != YETA_MASK_ALL {
+                frame = EioRenderFrame.with_yeta(move frame, yeta_mask, .DimOthers)
+            }
+            let stats: EioRenderStats = eio_submit_world_render(
+                mut box_val.render_cache,
+                box_val.live.state,
+                box_val.render_atlas,
+                frame,
             )
-            if written == 0u32 {
-                return 0u32
-            }
-            let insts: Vec<marrow.MeshInstance> = Vec.with_capacity<marrow.MeshInstance>(written.to_u64())
-            let i: u32 = 0u32
-            while i < written {
-                if read_bundle_mesh_instance_le(raw_buf.view_of(), i.to_u64() * BUNDLE_INSTANCE_BYTES)
-                    is .Some(mi)
-                {
-                    insts.push(mi)
-                }
-                i += 1u32
-            }
-            if insts.len() == 0u64 {
-                return 0u32
-            }
-            let mesh_id: u32 = marrow.GpuV2.mesh_register(content.id_hash_full("enderio:block/conduit_bundle"))
-            if mesh_id == 0u32 {
-                return 0u32
-            }
-            marrow.GpuV2.mesh_draw_instanced(mesh_id, insts.view_of())
-            insts.len().to_u32()
+            stats.opaque_instances
+                + stats.cutout_instances
+                + stats.translucent_instances
+                + stats.yeta_ghost_instances
         }
     }
 }

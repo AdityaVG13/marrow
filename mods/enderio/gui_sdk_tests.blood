@@ -1,0 +1,632 @@
+namespace enderio
+
+// Comprehensive tests for `mods/enderio/gui_sdk.blood` and the wired SDK v2
+// `on_hud_2d` and `on_world_render_instanced` hooks in `mods/enderio/hooks.blood`
+// under `marrow.SimHostV2`.
+
+priv const EGST_VIEW_W: i32 = 1280i32
+priv const EGST_VIEW_H: i32 = 720i32
+
+priv fn egst_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.round(v) == v
+}
+
+priv fn egst_stage_blob(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: u64, data: [u8]) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let v: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        let i: u64 = 0u64
+        while i < data.len() {
+            v.push(data[i])
+            i += 1u64
+        }
+        st.save_blobs.insert(key, move v)
+    })
+}
+
+priv fn egst_set_viewport(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, w: i32, h: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = w
+        st.viewport_h = h
+    })
+}
+
+priv fn egst_assert_crisp_frame(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(s, |mut st: marrow.SimState| -> (u64, u64, u64) {
+        let surf_n: u64 = st.surfaces.len()
+        assert surf_n > 0u64
+        let i: u64 = 0u64
+        while i < surf_n {
+            let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            assert style.radius_px == 0u8
+            assert egst_is_whole_px(r.x) && egst_is_whole_px(r.y)
+            assert egst_is_whole_px(r.w) && egst_is_whole_px(r.h)
+            i += 1u64
+        }
+        let slot_nodes: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < st.tree.len() {
+            if st.tree[ti].role == marrow.UiRole.Slot {
+                slot_nodes += 1u64
+            }
+            ti += 1u64
+        }
+        let glyph_n: u64 = st.glyphs.len()
+        assert st.layer_stack.len() == 0u64
+        assert st.clip_stack.len() == 0u64
+        (surf_n, slot_nodes, glyph_n)
+    })
+}
+
+priv fn egst_has_node_id(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.tree.len() {
+            if st.tree[i].id == id {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+priv fn egst_has_tooltip_id(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.tooltips.len() {
+            let (tid, _): (str, marrow.Rect) = st.tooltips[i]
+            if tid == id {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+test "egs_action_size_and_helpers" {
+    assert std.mem.size_of<EioGuiSdkAction>() <= 64u64
+    assert eio_sdk_redstone_label(EIO_SDK_RS_ALWAYS) == "Always On"
+    assert eio_sdk_redstone_label(EIO_SDK_RS_HIGH) == "On with Signal"
+    assert eio_sdk_redstone_label(EIO_SDK_RS_LOW) == "Off with Signal"
+    assert eio_sdk_redstone_label(EIO_SDK_RS_NEVER) == "Never Active"
+    assert eio_sdk_dye_name(0u8) == "White"
+    assert eio_sdk_dye_name(15u8) == "Black"
+    assert eio_sdk_dye_rgba(0u8) != eio_sdk_dye_rgba(14u8)
+    assert eio_sdk_jei_category_hash(EIO_SCREEN_ALLOY_SMELTER) == content.id_hash_full("enderio:alloy_smelting")
+    assert eio_sdk_jei_category_hash(EIO_SCREEN_SAG_MILL) == content.id_hash_full("enderio:sag_milling")
+    assert eio_sdk_jei_category_hash(EIO_SCREEN_CRAFTER) == content.id_hash_full("minecraft:crafting")
+    assert eio_sdk_screen_dims(EIO_TOTAL_SCREEN_COUNT) is .None
+}
+
+test "egs_all_26_screens_render_crisp_non_blank_with_slots" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+
+    // Test both light stone and dark-slate themes across every single one of the 26 screens.
+    let checked_count: u32 = 0u32
+    let mode_idx: u8 = 0u8
+    while mode_idx < 2u8 {
+        st.dark = mode_idx == 1u8
+        let sid: u8 = 0u8
+        while sid < EIO_TOTAL_SCREEN_COUNT {
+            assert eio_live_open_screen(mut host, mut st, 1u64, sid, 0i32, sid.to_i32(), 64i32, 0i32)
+            EioGuiSdkState.reset_for_screen(mut ui_st)
+            marrow.sim_advance_frame(s)
+            let (rendered, act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+                eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+            }
+            assert rendered
+            assert act == .None
+            let (surf_n, slot_n, glyph_n): (u64, u64, u64) = egst_assert_crisp_frame(s)
+            assert surf_n >= 9u64
+            assert slot_n >= 36u64
+            assert glyph_n > 0u64
+            checked_count += 1u32
+            sid += 1u8
+        }
+        mode_idx += 1u8
+    }
+    assert checked_count == 52u32
+}
+
+test "egs_auxiliary_vat_soul_engine_drain_screens_render_crisp" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let vat_v: EioVatGuiView = EioVatGuiView {
+        energy: 4_000i64
+        energy_cap: 100_000i64
+        in_fluid_mb: 2_000i64
+        in_fluid_cap: 8_000i64
+        in_fluid_rgba: 0x3F76_E4FFu32
+        out_fluid_mb: 1_000i64
+        out_fluid_cap: 8_000i64
+        out_fluid_rgba: 0xF59E_0BFFu32
+        reagent_a_mul01: 0.75f32
+        reagent_b_mul01: 0.5f32
+        progress01: 0.4f32
+        redstone: EIO_SDK_RS_ALWAYS
+        io_config: io_config_default()
+        io_open: false
+    }
+    let vat_act: EioGuiSdkAction = provide { marrow.SimHostV2(s) } {
+        render_vat_screen_sdk(true, vat_v, 100.0f32, 100.0f32)
+    }
+    assert vat_act == .None
+    let (_, vat_slots, vat_glyphs): (u64, u64, u64) = egst_assert_crisp_frame(s)
+    assert vat_slots == 39u64
+    assert vat_glyphs > 0u64
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vat.jei")
+    let vat_jei: EioGuiSdkAction = provide { marrow.SimHostV2(s) } {
+        render_vat_screen_sdk(false, vat_v, 100.0f32, 100.0f32)
+    }
+    assert vat_jei == .OpenJeiCategory { category_hash: content.id_hash_full("enderio:fermenting") }
+
+    marrow.sim_advance_frame(s)
+    let se_v: EioSoulEngineGuiView = EioSoulEngineGuiView {
+        soul_label: "Blaze"
+        energy: 12_000i64
+        energy_cap: 100_000i64
+        fluid_mb: 4_000i64
+        fluid_cap: 8_000i64
+        fluid_rgba: 0xF973_16FFu32
+        fe_per_tick: 120i64
+        redstone: EIO_SDK_RS_HIGH
+        io_config: io_config_default()
+        io_open: false
+    }
+    let _: EioGuiSdkAction = provide { marrow.SimHostV2(s) } {
+        render_soul_engine_screen_sdk(true, se_v, 100.0f32, 100.0f32)
+    }
+    let (_, se_slots, _): (u64, u64, u64) = egst_assert_crisp_frame(s)
+    assert se_slots == 37u64
+
+    marrow.sim_advance_frame(s)
+    let dr_v: EioDrainGuiView = EioDrainGuiView {
+        energy: 1_000i64
+        energy_cap: 50_000i64
+        fluid_mb: 3_000i64
+        fluid_cap: 16_000i64
+        fluid_rgba: 0x3F76_E4FFu32
+        range: 8u8
+        show_range: false
+        redstone: EIO_SDK_RS_LOW
+        io_config: io_config_default()
+        io_open: false
+    }
+    let _: EioGuiSdkAction = provide { marrow.SimHostV2(s) } {
+        render_drain_screen_sdk(false, dr_v, 100.0f32, 100.0f32)
+    }
+    let (_, dr_slots, _): (u64, u64, u64) = egst_assert_crisp_frame(s)
+    assert dr_slots == 37u64
+}
+
+test "egs_alloy_mode_redstone_io_cube_and_jei_arrow" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+    let rcache: EioRenderCache = EioRenderCache.new()
+    assert eio_handle_block_place(mut st, 0i32, 1i32, 64i32, 2i32, content.id_hash_full("enderio:alloy_smelter"))
+    let .Some(midx) = eio_machine_index_at(st, 0i32, 1i32, 64i32, 2i32) else { assert false; return }
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_ALLOY_SMELTER, 0i32, 1i32, 64i32, 2i32)
+
+    // Cycle AlloySmelter mode: All -> Alloys -> Furnace -> All.
+    let expected_modes: [u8; 3] = [EIO_GUI_ALLOY_ONLY, EIO_GUI_FURNACE_ONLY, EIO_GUI_ALLOY_ALL]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "eio.alloy.mode")
+        let (ok, act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+            eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+        }
+        assert ok
+        assert act == .CycleAlloyMode { mode: expected_modes[mi] }
+        assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 1i32, 64i32, 2i32, act)
+        assert st.world.machines.sub_mode[midx] == expected_modes[mi]
+        mi += 1u64
+    }
+
+    // Cycle 4-state redstone mode: Always -> High -> Low -> Never -> Always.
+    let rs_steps: [u8; 4] = [EIO_SDK_RS_HIGH, EIO_SDK_RS_LOW, EIO_SDK_RS_NEVER, EIO_SDK_RS_ALWAYS]
+    let ri: u64 = 0u64
+    while ri < 4u64 {
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "eio.alloy.rs")
+        let (_, act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+            eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+        }
+        assert act == .CycleRedstone { mode: rs_steps[ri] }
+        let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 1i32, 64i32, 2i32, act)
+        ri += 1u64
+    }
+    assert !ui_st.rs_never_active
+    assert st.world.machines.redstone_mode[midx] == .Ignore
+
+    // Toggle IO Config mini-cube open and click the top face.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.alloy.io_btn")
+    let (_, io_open_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert io_open_act == .ToggleIoConfig
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 1i32, 64i32, 2i32, io_open_act)
+    assert ui_st.io_open
+
+    marrow.sim_advance_frame(s)
+    let (_, _): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert egst_has_node_id(s, "eio.alloy.io_top")
+    let _: (u64, u64, u64) = egst_assert_crisp_frame(s)
+
+    let before_io: IoMode = io_config_get(st.world.machines.io_config[midx], FACE_UP)
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.alloy.io_top")
+    let (_, face_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert face_act == .CycleIoFace { face: FACE_UP }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 1i32, 64i32, 2i32, face_act)
+    assert io_config_get(st.world.machines.io_config[midx], FACE_UP) != before_io
+
+    // Hover and click the JEI recipe arrow.
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "eio.alloy.jei")
+    marrow.sim_click(s, "eio.alloy.jei")
+    let (_, jei_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert jei_act == .OpenJeiCategory { category_hash: content.id_hash_full("enderio:alloy_smelting") }
+    assert egst_has_tooltip_id(s, "eio.alloy.jei.tip")
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 1i32, 64i32, 2i32, jei_act)
+    assert ui_st.last_jei_category == content.id_hash_full("enderio:alloy_smelting")
+}
+
+test "egs_xp_obelisk_deposit_and_withdraw_actions" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+    let rcache: EioRenderCache = EioRenderCache.new()
+    assert eio_handle_block_place(mut st, 0i32, 4i32, 64i32, 4i32, content.id_hash_full("enderio:xp_obelisk"))
+    let .Some(midx) = eio_machine_index_at(st, 0i32, 4i32, 64i32, 4i32) else { assert false; return }
+    let start_xp: i64 = xp_points_for_level(30i32)
+    st.player_xp_points = start_xp
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_XP_OBELISK, 0i32, 4i32, 64i32, 4i32)
+
+    // -All deposits all player XP into the obelisk.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.xp.dep_all")
+    let (_, a_dep): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert a_dep == .XpTransfer { deposit: true, levels: 0u8 }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 4i32, a_dep)
+    assert st.player_xp_points == 0i64
+    assert st.world.machines.xp_points[midx] == start_xp
+
+    // +1 withdraws 1 level from the obelisk to the player.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.xp.wd_1")
+    let (_, a_wd1): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert a_wd1 == .XpTransfer { deposit: false, levels: 1u8 }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 4i32, a_wd1)
+    assert xp_level_from_points(st.player_xp_points) == 1i32
+
+    // +10 withdraws 10 more levels (total 11).
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.xp.wd_10")
+    let (_, a_wd10): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert a_wd10 == .XpTransfer { deposit: false, levels: 10u8 }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 4i32, a_wd10)
+    assert xp_level_from_points(st.player_xp_points) == 11i32
+    assert st.player_xp_points + st.world.machines.xp_points[midx] == start_xp
+}
+
+test "egs_conduit_5_tabs_dye_picker_and_7_filter_subviews" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+    let rcache: EioRenderCache = EioRenderCache.new()
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, 0i32, 6i32, 64i32, 6i32, content.id_hash_full("enderio:item_conduit"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_CONDUIT, 0i32, 6i32, 64i32, 6i32)
+
+    let tab_ids: [str; 5] = [
+        "eio.conduit.tab_item",
+        "eio.conduit.tab_fluid",
+        "eio.conduit.tab_energy",
+        "eio.conduit.tab_redstone",
+        "eio.conduit.tab_chemical",
+    ]
+    let ti: u8 = 0u8
+    while ti < EIO_SDK_TAB_COUNT {
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, tab_ids[ti.to_u64()])
+        let (ok, act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+            eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+        }
+        assert ok
+        assert act == .SelectConduitTab { tab: ti }
+        let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 6i32, 64i32, 6i32, act)
+        assert ui_st.conduit_tab == ti
+        ti += 1u8
+    }
+
+    // Open the 16-color dye picker and select channel 11 (Blue).
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.conduit.in_ch")
+    let (_, pk_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert pk_act == .ToggleConduitColorPicker { which: 1u8 }
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 6i32, 64i32, 6i32, pk_act)
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.conduit.dye_11")
+    let (_, ch_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert ch_act == .ConduitConfigChanged
+    assert st.conduit_view.insert_channel == 11u8
+
+    // Open all 7 filter sub-views and verify each renders cleanly with slots, then close back to Conduit.
+    let fk: u8 = 0u8
+    while fk < EIO_SDK_FILTER_COUNT {
+        let btn_id: str = if fk == 0u8 { "eio.conduit.flt_0" } else { "eio.cfilter.kind_${fk}" }
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, btn_id)
+        let (_, fact): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+            eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+        }
+        assert fact == .OpenConduitFilter { kind: fk }
+        let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 6i32, 64i32, 6i32, fact)
+        marrow.sim_advance_frame(s)
+        let (fok, _): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+            eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+        }
+        assert fok
+        let (_, fslots, _): (u64, u64, u64) = egst_assert_crisp_frame(s)
+        assert fslots >= 36u64
+        fk += 1u8
+    }
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.cfilter.close")
+    let (_, cls_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert cls_act == .CloseScreen
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 6i32, 64i32, 6i32, cls_act)
+    assert eio_live_active_screen_id(host) == .Some(EIO_SCREEN_CONDUIT)
+}
+
+test "egs_capbank_and_travel_anchor_and_hooks_world_render_instanced" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    // Test CapacitorBank max_in / max_out steppers and TravelAnchor visibility.
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+    let rcache: EioRenderCache = EioRenderCache.new()
+    assert eio_handle_block_place(mut st, 0i32, 2i32, 64i32, 2i32, content.id_hash_full("enderio:basic_capacitor_bank"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_CAPACITOR_BANK, 0i32, 2i32, 64i32, 2i32)
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.capbank.in_dec")
+    let (_, cb_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 2i32, 64i32, 2i32, cb_act)
+    let .Some(ci) = CapacitorBankPool.cluster_index_at(st.world.banks, world_pool.DimPos.new(0i32, 2i32, 64i32, 2i32)) else { assert false; return }
+    assert st.world.banks.clusters[ci].max_in < CAPBANK_BASIC_IO
+
+    assert eio_handle_block_place(mut st, 0i32, 7i32, 64i32, 7i32, content.id_hash_full("enderio:travel_anchor"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_TRAVEL_ANCHOR, 0i32, 7i32, 64i32, 7i32)
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.anchor.vis")
+    let (_, ta_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert ta_act == .ToggleTravelAnchorVisible { visible: false }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 7i32, 64i32, 7i32, ta_act)
+    assert !st.travel_anchors[0u64].visible
+
+    // Verify hooks.blood `on_world_render_instanced` delegates to `eio_submit_world_render`
+    // across a Capacitor Bank (no conduit bundles!) and caches meshes without re-registering.
+    let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s2)
+    egst_set_viewport(s2, EGST_VIEW_W, EGST_VIEW_H)
+    provide { marrow.SimHostV2(s2) } {
+        on_init()
+    }
+    let ev_buf: [u8; 80] = [0u8; 80]
+    let place_cb: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_PLACE
+        player_id: 1u64
+        block_hash: content.id_hash_full("enderio:basic_capacitor_bank")
+        held_item_hash: 0u64
+        dim: 0i32
+        x: 5i32
+        y: 64i32
+        z: 5i32
+        player_dim: 0i32
+        clicked_face: FACE_UP
+        sneaking: false
+        px: 5.5f64
+        py: 65.0f64
+        pz: 7.0f64
+    }
+    assert eio_encode_block_event(place_cb, mut ev_buf)
+    egst_stage_blob(s2, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s2) } {
+        assert on_block_place()
+    }
+    let place_alloy: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_PLACE
+        player_id: 1u64
+        block_hash: content.id_hash_full("enderio:alloy_smelter")
+        held_item_hash: 0u64
+        dim: 0i32
+        x: 8i32
+        y: 64i32
+        z: 5i32
+        player_dim: 0i32
+        clicked_face: FACE_UP
+        sneaking: false
+        px: 8.5f64
+        py: 65.0f64
+        pz: 7.0f64
+    }
+    assert eio_encode_block_event(place_alloy, mut ev_buf)
+    egst_stage_blob(s2, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s2) } {
+        assert on_block_place()
+    }
+
+    let cam_buf: [u8; 32] = [0u8; 32]
+    assert eio_encode_render_camera(EioRenderCamera { dim: 0i32, x: 5.5f64, y: 65.5f64, z: 9.0f64 }, mut cam_buf)
+    egst_stage_blob(s2, EIO_SAVE_KEY_RENDER_CAM, cam_buf)
+    let inst1: u32 = provide { marrow.SimHostV2(s2) } { on_world_render_instanced() }
+    assert inst1 > 0u32
+    let reg1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s2, |mut st_m: marrow.SimState| -> u64 {
+        st_m.mesh_hashes.len()
+    })
+    assert reg1 > 0u64
+
+    // Second frame at identical world state must reuse cached meshes (no new registrations).
+    marrow.sim_advance_frame(s2)
+    let inst2: u32 = provide { marrow.SimHostV2(s2) } { on_world_render_instanced() }
+    assert inst2 == inst1
+    let reg2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s2, |mut st_m: marrow.SimState| -> u64 {
+        st_m.mesh_hashes.len()
+    })
+    assert reg2 == reg1
+
+    // Open AlloySmelter via `on_block_interact` and verify `on_hud_2d` renders via `gui_sdk` + persists JEI cfg.
+    let inter_alloy: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_INTERACT
+        player_id: 1u64
+        block_hash: 0u64
+        held_item_hash: 0u64
+        dim: 0i32
+        x: 8i32
+        y: 64i32
+        z: 5i32
+        player_dim: 0i32
+        clicked_face: FACE_UP
+        sneaking: false
+        px: 8.5f64
+        py: 65.0f64
+        pz: 7.0f64
+    }
+    assert eio_encode_block_event(inter_alloy, mut ev_buf)
+    egst_stage_blob(s2, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s2) } {
+        assert on_block_interact()
+    }
+    marrow.sim_advance_frame(s2)
+    marrow.sim_click(s2, "eio.alloy.jei")
+    provide { marrow.SimHostV2(s2) } {
+        let (vw, vh): (f32, f32) = on_hud_2d()
+        assert vw == 1280.0f32 && vh == 720.0f32
+        let cfg_jei: str = marrow.Save.cfg_get(EIO_CFG_JEI_CATEGORY, "")
+        assert cfg_jei == std.text.fmt_hex_u64(content.id_hash_full("enderio:alloy_smelting"), 16u64)
+        on_shutdown()
+    }
+    let (hud_s, hud_slots, hud_g): (u64, u64, u64) = egst_assert_crisp_frame(s2)
+    assert hud_s > 0u64 && hud_slots >= 41u64 && hud_g > 0u64
+}
+test "egs_extended_controls_transceiver_and_show_range_wiring" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+    let rcache: EioRenderCache = EioRenderCache.new()
+
+    // Crafter pulse toggle + green ghost grid present.
+    assert eio_handle_block_place(mut st, 0i32, 1i32, 64i32, 10i32, content.id_hash_full("enderio:crafter"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_CRAFTER, 0i32, 1i32, 64i32, 10i32)
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.crafter.mode")
+    let (_, cr_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert cr_act == .ToggleCrafterPulse { pulse: true }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 1i32, 64i32, 10i32, cr_act)
+    assert host.crafter.pulse_mode
+
+    // VacuumChest range stepper and Show Range -> EioRenderCache overlay wiring.
+    assert eio_handle_block_place(mut st, 0i32, 2i32, 64i32, 10i32, content.id_hash_full("enderio:vacuum_chest"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_VACUUM_CHEST, 0i32, 2i32, 64i32, 10i32)
+    let start_r: u8 = host.vacuum_chest.range
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vacuum.range_dec")
+    let (_, vr_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert vr_act == .StepRange { delta: -1i8 }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 2i32, 64i32, 10i32, vr_act)
+    assert host.vacuum_chest.range == start_r - 1u8
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vacuum.show_range")
+    let (_, sr_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert sr_act == .ToggleShowRange { visible: true }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 2i32, 64i32, 10i32, sr_act)
+    assert EioRenderCache.is_range_visible(rcache, world_pool.DimPos.new(0i32, 2i32, 64i32, 10i32))
+
+    // ImpulseHopper lock toggle.
+    assert eio_handle_block_place(mut st, 0i32, 3i32, 64i32, 10i32, content.id_hash_full("enderio:impulse_hopper"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_IMPULSE_HOPPER, 0i32, 3i32, 64i32, 10i32)
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.ihopper.lock")
+    let (_, ih_act): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert ih_act == .ToggleImpulseHopper { is_lock: true }
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 3i32, 64i32, 10i32, ih_act)
+    assert host.impulse_hopper.locked
+
+    // Dimensional Transceiver add + select + delete send/receive channels.
+    assert eio_handle_block_place(mut st, 0i32, 4i32, 64i32, 10i32, content.id_hash_full("enderio:dimensional_transceiver"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_TRANSCEIVER, 0i32, 4i32, 64i32, 10i32)
+    st.tx_view.draft_name = "OreMain"
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: true })
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 10i32, .TransceiverChannelOp { is_send: false, add: true })
+    assert st.tx_view.send_channels.len() == 1u64 && st.tx_view.recv_channels.len() == 1u64
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 10i32, .SelectTransceiverRow { is_send: true, row: 0i32 })
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 10i32, .SelectTransceiverRow { is_send: false, row: 0i32 })
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: false })
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, 0i32, 4i32, 64i32, 10i32, .TransceiverChannelOp { is_send: false, add: false })
+    assert st.tx_view.send_channels.len() == 0u64 && st.tx_view.recv_channels.len() == 0u64
+}
