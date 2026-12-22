@@ -1539,3 +1539,351 @@ test "eiat_world_save_load_save_roundtrip_and_unhydrated_overwrite_guard" {
     let .Some(blob4) = eiat_read_save_blob_copy(sim4, wkey) else { assert false; return }
     assert eiat_bytes_eq(blob1.view_of(), blob4.view_of())
 }
+
+priv fn eiat_interact_block(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_id: str,
+    item_id: str,
+    flags: u32,
+) -> bool {
+    let bh: u64 = if block_id.len() > 0u64 { content.id_hash_full(block_id) } else { 0u64 }
+    let ih: u64 = if item_id.len() > 0u64 { content.id_hash_full(item_id) } else { 0u64 }
+    marrow.sim_set_event_context(
+        sim,
+        hv2_ev(HV2_HOOK_INTERACT, 0i32, x, y, z, FACE_UP, HV2_PID, bh, ih, 0u32, flags),
+    )
+    let ok: bool = provide { marrow.SimHostV2(sim) } { on_block_interact() }
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    ok
+}
+
+priv fn eiat_active_screen_id(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Option<u8> {
+    provide { marrow.SimHostV2(sim) } {
+        match ehk_read_active_session() {
+            .Some(sess) => .Some(sess.screen_id),
+            .None => .None,
+        }
+    }
+}
+
+test "eiat_setblock_interact_hydrates_stoneworks_and_ext_without_duplicates" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, HV2_PID, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 2.0f64 })
+    provide { marrow.SimHostV2(sim) } { on_init() }
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 2.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+
+    // 1. Live interact with block_hash == 0 and a held machine item must not hydrate a phantom machine.
+    assert !eiat_interact_block(sim, 2i32, 64i32, 0i32, "", STONEWORKS_FACTORY_BLOCK_ID, 0u32)
+    assert !eiat_interact_block(sim, 2i32, 64i32, 0i32, "", "enderio:vat", 0u32)
+
+    // 2. Out-of-reach right-click and sneaking on an unhydrated stoneworks_factory do not hydrate.
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 100.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32))
+    assert !eiat_interact_block(sim, 2i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "", 0u32)
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 2.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+    assert !eiat_interact_block(sim, 2i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "", EHK_EV_FLAG_SNEAK)
+
+    let h_box: u64 = hv2_read_box_handle(sim)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.stoneworks.len() == 0u64
+            assert ehk_ext_machines_count(bv.ext) == 0u64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 3. Right-click on an unhydrated stoneworks_factory hydrates once, registers ports, and opens its screen.
+    assert eiat_interact_block(sim, 2i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "", 0u32)
+    assert eiat_active_screen_id(sim) == .Some(EIO_SCREEN_STONEWORKS_FACTORY)
+    assert marrow.sim_port_get(
+        sim,
+        marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY),
+    ).is_some()
+    let save_dirty_after_sw: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
+        sim,
+        |mut st: marrow.SimState| -> bool { st.save_dirty },
+    )
+    assert save_dirty_after_sw
+
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.stoneworks.len() == 1u64
+            assert bv.stoneworks_pos.dense_pos.len() == 1u64
+            assert bv.has_world && bv.live.dirty
+            bv.stoneworks[0u64].stages[0u64] = .Crush
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 4. Repeat right-click keeps a single entry and preserves existing stage state.
+    assert eiat_interact_block(sim, 2i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "", 0u32)
+    assert eiat_active_screen_id(sim) == .Some(EIO_SCREEN_STONEWORKS_FACTORY)
+
+    // 5. Wrench right-click on an unhydrated stoneworks_factory hydrates once and toggles enabled.
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 4.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+    assert eiat_interact_block(sim, 4i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "enderio:yeta_wrench", 0u32)
+
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.stoneworks.len() == 2u64
+            assert bv.stoneworks_pos.dense_pos.len() == 2u64
+            assert bv.stoneworks[0u64].stages[0u64] == .Crush
+            assert !bv.stoneworks[1u64].enabled
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 6. All 9 interactive extended machines lazy-hydrate once on right-click; antennas stay untouched.
+    let ext_ids: [str; 9] = [
+        "enderio:vat",
+        "enderio:soul_engine",
+        "enderio:drain",
+        "enderio:niard",
+        "enderio:wireless_charger",
+        "enderio:block_detector",
+        "enderio:mind_killer",
+        "enderio:enderface",
+        "enderio:farming_station",
+    ]
+    let ext_screens: [u8; 9] = [
+        EIO_SCREEN_VAT,
+        EIO_SCREEN_SOUL_ENGINE,
+        EIO_SCREEN_DRAIN,
+        EIO_SCREEN_NIARD,
+        EIO_SCREEN_WIRELESS_CHARGER,
+        EIO_SCREEN_BLOCK_DETECTOR,
+        EIO_SCREEN_MIND_KILLER,
+        EIO_SCREEN_ENDERFACE,
+        EIO_SCREEN_FARMING_STATION,
+    ]
+    let ei: u64 = 0u64
+    while ei < 9u64 {
+        let bx: i32 = 10i32 + ei.to_i32() * 2i32
+        marrow.sim_set_camera_pose(sim, hv2_cam(0i32, bx.to_f64() + 0.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+        assert eiat_interact_block(sim, bx, 64i32, 0i32, ext_ids[ei], "", 0u32)
+        assert eiat_active_screen_id(sim) == .Some(ext_screens[ei])
+        ei += 1u64
+    }
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 30.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+    assert !eiat_interact_block(sim, 30i32, 64i32, 0i32, "enderio:wireless_charger_antenna", "", 0u32)
+
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert ehk_ext_machines_count(bv.ext) == 9u64
+            assert bv.ext.antenna_tiers.len() == 0u64
+            bv.ext.vat_rs_never[0u64] = true
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 10.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+    assert eiat_interact_block(sim, 10i32, 64i32, 0i32, "enderio:vat", "", 0u32)
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 26.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+    assert eiat_interact_block(sim, 26i32, 64i32, 0i32, "enderio:farming_station", "", 0u32)
+
+    // 7. Hydrated state persists across save/load and cleans up cleanly on on_block_break.
+    let wkey: u64 = ehk_world_blob_key()
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_save()
+        on_shutdown()
+    }
+    let .Some(wblob) = eiat_read_save_blob_copy(sim, wkey) else { assert false; return }
+    let .Some(eblob) = eiat_read_save_blob_copy(sim, EIO_SAVE_KEY_EXT_MACHINES) else { assert false; return }
+
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    provide { marrow.SimHostV2(sim2) } {
+        on_init()
+        assert marrow.Save.save_blob(wkey, wblob.view_of())
+        assert marrow.Save.save_blob(EIO_SAVE_KEY_EXT_MACHINES, eblob.view_of())
+        assert on_world_load()
+    }
+    let h2: u64 = hv2_read_box_handle(sim2)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.stoneworks.len() == 2u64
+            assert bv.stoneworks[0u64].stages[0u64] == .Crush
+            assert ehk_ext_machines_count(bv.ext) == 9u64
+            assert bv.ext.vat_rs_never[0u64]
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    assert hv2_break(sim2, 2i32, 64i32, 0i32)
+    assert hv2_break(sim2, 10i32, 64i32, 0i32)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.stoneworks.len() == 1u64
+            assert VatPool.len(bv.ext.vats) == 0u64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(sim2) } { on_shutdown() }
+}
+
+test "eiat_escape_single_tick_tap_closes_screen_and_guards_hold_release" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, HV2_PID, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 2.0f64 })
+    provide { marrow.SimHostV2(sim) } { on_init() }
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 1.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+
+    // 1. Short Escape tap while no Ender IO screen is open leaves a foreign host screen untouched.
+    marrow.sim_set_gui_screen(sim, true, 99u32)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.gui_screen_open && st.gui_screen_id == 99u32
+    })
+
+    // 2. Single-tick Escape tap (key_down == false, key_just_pressed == true) closes an open screen.
+    marrow.sim_advance_frame(sim)
+    assert eiat_interact_block(sim, 1i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "", 0u32)
+    marrow.sim_set_gui_screen(sim, true, EIO_SCREEN_STONEWORKS_FACTORY.to_u32())
+    assert eiat_active_screen_id(sim) == .Some(EIO_SCREEN_STONEWORKS_FACTORY)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_client_tick()
+        assert marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "") == "0"
+    }
+    assert eiat_active_screen_id(sim).is_none()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert !st.gui_screen_open && st.gui_screen_id == 0u32 && st.cursor_grabbed
+    })
+
+    // 3. After advancing the frame, a reopened screen stays open on idle ticks.
+    marrow.sim_advance_frame(sim)
+    assert eiat_interact_block(sim, 1i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "", 0u32)
+    marrow.sim_set_gui_screen(sim, true, EIO_SCREEN_STONEWORKS_FACTORY.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+    }
+    assert eiat_active_screen_id(sim) == .Some(EIO_SCREEN_STONEWORKS_FACTORY)
+
+    // 4. Held Escape closes once and ignores repeated ticks or same-frame release with lingering tap latch.
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_client_tick()
+    }
+    assert eiat_active_screen_id(sim).is_none()
+
+    assert eiat_interact_block(sim, 1i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID, "", 0u32)
+    marrow.sim_set_gui_screen(sim, true, EIO_SCREEN_STONEWORKS_FACTORY.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+    }
+    assert eiat_active_screen_id(sim) == .Some(EIO_SCREEN_STONEWORKS_FACTORY)
+
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+    }
+    assert eiat_active_screen_id(sim) == .Some(EIO_SCREEN_STONEWORKS_FACTORY)
+
+    // 5. A fresh single-tick tap on the next frame closes the reopened screen again.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_client_tick()
+    }
+    assert eiat_active_screen_id(sim).is_none()
+
+    provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
+
+test "eiat_generic_conduit_place_and_setblock_interact" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, HV2_PID, 0i32, marrow.Vec3d { x: 16.5f64, y: 64.0f64, z: 2.0f64 })
+    provide { marrow.SimHostV2(sim) } { on_init() }
+    marrow.sim_set_camera_pose(sim, hv2_cam(0i32, 16.5f64, 64.0f64, 2.0f64, 0.0f32, 0.0f32))
+
+    // 1. Generic enderio:conduit placement hydrates basic energy conduit once.
+    assert hv2_place(sim, 10i32, 64i32, 0i32, "enderio:conduit")
+    assert !hv2_place(sim, 10i32, 64i32, 0i32, "enderio:conduit")
+
+    // 2. Specific held conduit item still wins; duplicate generic place does not inject energy.
+    marrow.sim_set_event_context(
+        sim,
+        hv2_ev(
+            HV2_HOOK_PLACE,
+            0i32,
+            12i32,
+            64i32,
+            0i32,
+            FACE_UP,
+            HV2_PID,
+            content.id_hash_full("enderio:conduit"),
+            content.id_hash_full("enderio:item_conduit"),
+            0u32,
+            0u32,
+        ),
+    )
+    assert provide { marrow.SimHostV2(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    assert !hv2_place(sim, 12i32, 64i32, 0i32, "enderio:conduit")
+
+    // 3. Raw enderio:conduit_bundle with no held conduit stays uncreated.
+    assert !hv2_place(sim, 14i32, 64i32, 0i32, "enderio:conduit_bundle")
+
+    // 4. Right-click on unhydrated generic enderio:conduit hydrates basic energy conduit and opens UI.
+    assert eiat_interact_block(sim, 16i32, 64i32, 0i32, "enderio:conduit", "", 0u32)
+    assert eiat_active_screen_id(sim) == .Some(EIO_SCREEN_CONDUIT)
+    assert eiat_interact_block(sim, 16i32, 64i32, 0i32, "enderio:conduit", "", 0u32)
+
+    let h_box: u64 = hv2_read_box_handle(sim)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.live.state.conduits.alive_bundles == 3u64
+            let .Some(b10) = ConduitWorld.bundle_at(bv.live.state.conduits, 0i32, graph.pack_pos(10i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            assert bundle_has_type(b10, COND_ENERGY) && bundle_get_tier(b10, COND_ENERGY) == COND_TIER_BASIC
+            let .Some(b12) = ConduitWorld.bundle_at(bv.live.state.conduits, 0i32, graph.pack_pos(12i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            assert bundle_has_type(b12, COND_ITEM) && !bundle_has_type(b12, COND_ENERGY)
+            let .Some(b16) = ConduitWorld.bundle_at(bv.live.state.conduits, 0i32, graph.pack_pos(16i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            assert bundle_has_type(b16, COND_ENERGY) && bundle_get_tier(b16, COND_ENERGY) == COND_TIER_BASIC
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    assert hv2_break(sim, 16i32, 64i32, 0i32)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.live.state.conduits.alive_bundles == 2u64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}

@@ -8705,7 +8705,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, m
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_CLIENT_TICK`.
-/// Edge-detects `KEY_ESCAPE` (closing any open screen and calling `marrow.WorldWrite.close_screen`),
+/// Detects `KEY_ESCAPE` rising edge or single-tick tap (closing any open screen and calling `marrow.WorldWrite.close_screen`),
 /// `YETA_TOGGLE_KEY` (cycling the Yeta Wrench display mask via `eio_step_yeta_mask`, reversed by
 /// `Shift`), `toggle_magnet` (`EIO_KEY_TOGGLE_MAGNET`, default `G`), and `travel_staff`
 /// (`EIO_KEY_TRAVEL_STAFF`, default `V`) using RAM-cached client input state with zero allocations
@@ -8725,7 +8725,8 @@ pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.WorldR
             let yeta_down: bool = marrow.Input.key_down(YETA_TOGGLE_KEY)
             let magnet_down: bool = box_val.key_toggle_magnet != 0u32 && marrow.Input.key_down(box_val.key_toggle_magnet)
             let travel_down: bool = box_val.key_travel_staff != 0u32 && marrow.Input.key_down(box_val.key_travel_staff)
-            let esc_rose: bool = esc_down && (prev_keys & EHK_KEY_BIT_ESC) == 0u8
+            let esc_rose: bool = (prev_keys & EHK_KEY_BIT_ESC) == 0u8
+                && (esc_down || marrow.Input.key_just_pressed(marrow.KEY_ESCAPE))
             let yeta_rose: bool = yeta_down && (prev_keys & EHK_KEY_BIT_YETA) == 0u8
             let magnet_rose: bool = magnet_down && (prev_keys & EHK_KEY_BIT_MAGNET) == 0u8
             let travel_rose: bool = travel_down && (prev_keys & EHK_KEY_BIT_TRAVEL) == 0u8
@@ -9383,6 +9384,75 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
     marrow.Save.save_blob(EIO_SAVE_KEY_CLIENT_SYNC, latest.view_of()[0u64..last_len])
 }
 
+priv fn ehk_is_interactive_ext_hash(bhash: u64) -> bool {
+    bhash == content.id_hash_full("enderio:vat")
+        || bhash == content.id_hash_full("enderio:soul_engine")
+        || bhash == content.id_hash_full("enderio:drain")
+        || bhash == content.id_hash_full("enderio:niard")
+        || bhash == content.id_hash_full("enderio:wireless_charger")
+        || bhash == content.id_hash_full("enderio:block_detector")
+        || bhash == content.id_hash_full("enderio:mind_killer")
+        || bhash == content.id_hash_full("enderio:enderface")
+        || bhash == content.id_hash_full("enderio:farming_station")
+}
+
+priv fn ehk_place_stoneworks_at(
+    mut box_val: EhkLiveBox,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { marrow.WorldWrite } {
+    let dp: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    if world_pool.WorldPool.get_at(box_val.stoneworks_pos, dp) is .None {
+        if world_pool.WorldPool.insert(mut box_val.stoneworks_pos, dp, EHK_SPATIAL_KIND_STONEWORKS, 0u16) is .Some(_) {
+            let sw: StoneworksFactory = StoneworksFactory.new()
+            let _: u64 = stoneworks_register_ports(sw, dim, x, y, z)
+            box_val.stoneworks.push(move sw)
+            return true
+        }
+    }
+    false
+}
+
+priv fn ehk_try_hydrate_generic_conduit_at(
+    mut box_val: EhkLiveBox,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if ConduitWorld.bundle_at(box_val.live.state.conduits, dim, graph.pack_pos(x, y, z)).is_some() {
+        return false
+    }
+    let cout: EioInteractOutcome = eio_place_conduit_at(
+        mut box_val.live.state,
+        dim,
+        x,
+        y,
+        z,
+        content.id_hash_full("enderio:energy_conduit"),
+    )
+    cout.dirty_bundle
+}
+
+priv fn ehk_commit_placed_block(
+    mut box_val: EhkLiveBox,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    box_val.has_world = true
+    box_val.world_checked = true
+    box_val.world_status = EhkWorldStatus.Loaded
+    box_val.live.dirty = true
+    ehk_portbus_reclaim_neighbors(mut box_val, dim, x, y, z)
+    ehk_portbus_sync_endpoints(mut box_val)
+    marrow.WorldWrite.mark_section_dirty(dim, x >> 4i32, y >> 4i32, z >> 4i32)
+    marrow.Save.mark_dirty()
+}
+
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_PLACE`.
 /// Reads `marrow.Core.event_context()` directly when `hook_id != 0` (falling back to the staged
 /// `EIO_SAVE_KEY_BLOCK_EVENT` mailbox only when `hook_id == 0`), covering all 73 registered
@@ -9417,14 +9487,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
             } else if ehk_ext_place(mut box_val, ev.dim, ev.x, ev.y, ev.z, bhash, restored_fe) is .Some(ext_ok) {
                 ok = ext_ok
             } else if bhash == content.id_hash_full(STONEWORKS_FACTORY_BLOCK_ID) {
-                if world_pool.WorldPool.get_at(box_val.stoneworks_pos, dp) is .None {
-                    if world_pool.WorldPool.insert(mut box_val.stoneworks_pos, dp, EHK_SPATIAL_KIND_STONEWORKS, 0u16) is .Some(_) {
-                        let sw: StoneworksFactory = StoneworksFactory.new()
-                        let _: u64 = stoneworks_register_ports(sw, ev.dim, ev.x, ev.y, ev.z)
-                        box_val.stoneworks.push(move sw)
-                        ok = true
-                    }
-                }
+                ok = ehk_place_stoneworks_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
             } else {
                 if ehk_capbank_tier_for_hash(bhash) is .Some(cb_tier) && restored_fe > 0i64 {
                     let cap_fe: i64 = bank_tier_cap(cb_tier)
@@ -9461,6 +9524,12 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                         ok = true
                     }
                 }
+                if !ok && eff_chash == content.id_hash_full("enderio:conduit") {
+                    if ehk_try_hydrate_generic_conduit_at(mut box_val, ev.dim, ev.x, ev.y, ev.z) {
+                        box_val.live.dirty = true
+                        ok = true
+                    }
+                }
                 if !ok {
                     if ehk_is_extra_conduit_hash(eff_chash) is .Some((ct, tier)) {
                         if ConduitWorld.add_conduit(mut box_val.live.state.conduits, ev.dim, graph.pack_pos(ev.x, ev.y, ev.z), ct, tier).is_some() {
@@ -9479,14 +9548,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                 }
             }
             if ok {
-                box_val.has_world = true
-                box_val.world_checked = true
-                box_val.world_status = EhkWorldStatus.Loaded
-                box_val.live.dirty = true
-                ehk_portbus_reclaim_neighbors(mut box_val, ev.dim, ev.x, ev.y, ev.z)
-                ehk_portbus_sync_endpoints(mut box_val)
-                marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
-                marrow.Save.mark_dirty()
+                ehk_commit_placed_block(mut box_val, ev.dim, ev.x, ev.y, ev.z)
             }
             ok
         }
@@ -9833,6 +9895,8 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
             } else {
                 0u8
             }
+            let hydrate_bhash: u64 = if from_live { live_ev.block_hash } else { ev.block_hash }
+            let can_reach: bool = eio_can_reach_block(ev.player_dim, ev.px, ev.py, ev.pz, ev.dim, ev.x, ev.y, ev.z)
             if ehk_ext_interact(mut box_val, ev, pid, h_wrench, interact_meta, interact_hand) is .Some(ext_ok) {
                 if ext_ok {
                     box_val.has_world = true
@@ -9843,9 +9907,32 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
                 }
                 return ext_ok
             }
+            if ehk_stoneworks_index_at(box_val, ev.dim, ev.x, ev.y, ev.z).is_none()
+                && can_reach
+                && ehk_is_interactive_ext_hash(hydrate_bhash)
+                && (!ev.sneaking || ev.held_item_hash == h_wrench || hydrate_bhash == content.id_hash_full("enderio:enderface"))
+            {
+                if ehk_ext_place(mut box_val, ev.dim, ev.x, ev.y, ev.z, hydrate_bhash, 0i64) is .Some(true) {
+                    ehk_commit_placed_block(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+                    if ehk_ext_interact(mut box_val, ev, pid, h_wrench, interact_meta, interact_hand) is .Some(ext_ok) {
+                        return ext_ok
+                    }
+                }
+            }
 
-            if ehk_stoneworks_index_at(box_val, ev.dim, ev.x, ev.y, ev.z) is .Some(sw_idx) {
-                if !eio_can_reach_block(ev.player_dim, ev.px, ev.py, ev.pz, ev.dim, ev.x, ev.y, ev.z) {
+            let sw_opt: Option<u64> = match ehk_stoneworks_index_at(box_val, ev.dim, ev.x, ev.y, ev.z) {
+                .Some(idx) => .Some(idx),
+                .None => if can_reach && !ev.sneaking && hydrate_bhash == content.id_hash_full(STONEWORKS_FACTORY_BLOCK_ID) {
+                    if ehk_place_stoneworks_at(mut box_val, ev.dim, ev.x, ev.y, ev.z) {
+                        ehk_commit_placed_block(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+                    }
+                    ehk_stoneworks_index_at(box_val, ev.dim, ev.x, ev.y, ev.z)
+                } else {
+                    .None
+                },
+            }
+            if sw_opt is .Some(sw_idx) {
+                if !can_reach {
                     return false
                 }
                 if ev.held_item_hash == h_wrench && !ev.sneaking {
@@ -9885,6 +9972,16 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
                     marrow.Save.mark_dirty()
                     return true
                 }
+            }
+
+            let h_generic_conduit: u64 = content.id_hash_full("enderio:conduit")
+            if can_reach
+                && !ev.sneaking
+                && hydrate_bhash == h_generic_conduit
+                && (ev.held_item_hash == 0u64 || ev.held_item_hash == h_generic_conduit)
+                && ehk_try_hydrate_generic_conduit_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+            {
+                ehk_commit_placed_block(mut box_val, ev.dim, ev.x, ev.y, ev.z)
             }
 
             let (out, opened): (EioInteractOutcome, Option<u8>) = EioLiveState.interact_block(
