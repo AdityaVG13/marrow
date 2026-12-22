@@ -378,30 +378,45 @@ test "UiPipeline48 handles 0-instance no-op, resize, rollback, >64 distinct clip
         assert p.resizes == 0u64 && p.draws == 1u64
         assert gl_api.mock_gl_live_count(s) == 4u64
 
-        // Successful resize draws all 96 distinct-scissor quads in 1 single instanced draw call.
+        // Second draw lazily allocates ring slot 1 at capacity 128 without deleting slot 0.
         ui48_t_set_next_handle(s, 50u32)
         ui48_t_clear_log(s)
         assert p.upload_and_draw_48(buf.view_of(), 96u32, 1920.0f32, 1080.0f32, 3.0f32, kit_tex)
         assert p.instance_capacity == 128u32
-        assert p.resizes == 1u64
+        assert p.resizes == 0u64
+        assert p.ring_idx == 2u8
         assert p.draws == 2u64 && p.instances_drawn == 100u64
+        assert p.inst_vbo != prev_vbo && p.vao != prev_vao
+        assert ui48_t_count_tag(s, .CreateBuffer) == 1u64
+        assert ui48_t_count_tag(s, .CreateUiVao48) == 1u64
+        assert ui48_t_count_tag(s, .DeleteVao) == 0u64
+        assert ui48_t_count_tag(s, .DeleteBuffer) == 0u64
+        assert ui48_t_count_tag(s, .MultiDrawArraysFallback) == 1u64
+        assert ui48_t_count_tag(s, .QueryUniformLoc) == 0u64
+        assert ui48_t_count_tag(s, .Uniform4f) == 0u64
+        assert gl_api.mock_gl_live_count(s) == 6u64
+
+        // Third and fourth draws lazily populate ring slots 2 and 3; fifth wraps to slot 0 and grows 4 -> 128.
+        assert p.upload_and_draw_48(buf.view_of(), 96u32, 1920.0f32, 1080.0f32, 3.0f32, kit_tex)
+        assert p.upload_and_draw_48(buf.view_of(), 96u32, 1920.0f32, 1080.0f32, 3.0f32, kit_tex)
+        assert p.ring_idx == 0u8 && gl_api.mock_gl_live_count(s) == 10u64
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(buf.view_of(), 96u32, 1920.0f32, 1080.0f32, 3.0f32, kit_tex)
+        assert p.instance_capacity == 128u32 && p.resizes == 1u64
         assert p.inst_vbo != prev_vbo && p.vao != prev_vao
         assert ui48_t_count_tag(s, .CreateBuffer) == 1u64
         assert ui48_t_count_tag(s, .CreateUiVao48) == 1u64
         assert ui48_t_count_tag(s, .DeleteVao) == 1u64
         assert ui48_t_count_tag(s, .DeleteBuffer) == 1u64
-        assert ui48_t_count_tag(s, .MultiDrawArraysFallback) == 1u64
-        assert ui48_t_count_tag(s, .QueryUniformLoc) == 0u64
-        assert ui48_t_count_tag(s, .Uniform4f) == 0u64
-        assert gl_api.mock_gl_live_count(s) == 4u64
+        assert gl_api.mock_gl_live_count(s) == 10u64
 
-        // Steady-state third frame: 0 allocations of GL objects and 0 uniform name lookups.
+        // Steady-state draw on warmed ring: 0 GL allocations and 0 uniform name lookups.
         ui48_t_clear_log(s)
         assert p.upload_and_draw_48(buf.view_of(), 96u32, 0.0f32, std.f32.NAN, -1.0f32, kit_tex)
         assert ui48_t_count_tag(s, .CreateBuffer) == 0u64
         assert ui48_t_count_tag(s, .CreateUiVao48) == 0u64
         assert ui48_t_count_tag(s, .QueryUniformLoc) == 0u64
-        assert p.draws == 3u64 && p.instances_drawn == 196u64
+        assert p.draws == 6u64 && p.instances_drawn == 484u64
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
             assert st.uniform_uploads.len() == 1u64
             assert st.uniform_uploads[0u64].floats[0u64] == 1.0f32
@@ -525,6 +540,9 @@ test "UiPipeline48.upload_and_draw_48_arrays binds units 0 and 2 inside save/res
         ui48_t_clear_log(s)
         assert p.upload_and_draw_48(bytes, 1u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
         assert ui48_t_count_tag(s, .BindTex2dArray) == 0u64
+        // Warm remaining lazy ring slots (2 and 3) before entering the zero-alloc budget check.
+        assert p.upload_and_draw_48(bytes, 1u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert p.upload_and_draw_48(bytes, 1u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
             assert st.tex2d_array_binds.len() == 0u64
             assert st.bound_tex2d_arrays[0u64] == prev_font
@@ -556,14 +574,22 @@ test "UiPipeline48 steady-state upload_and_draw_48 performs zero heap allocation
         let p: UiPipeline48 = UiPipeline48.init_with_capacity(UI48_T_VSH, UI48_T_FSH, 8u32)
         assert p.ready
         let bytes: [u8; 192] = [0u8; 192]
-        // Warm once so MockGlState's internal state_stack/sampler_stack and call_log have capacity.
-        assert p.upload_and_draw_48(bytes, 4u32, 1280.0f32, 720.0f32, 2.0f32, 0u32)
+        // Warm all 4 lazy ring slots so MockGlState's live handle sets and stacks have capacity.
+        let w: u32 = 0u32
+        while w < 4u32 {
+            assert p.upload_and_draw_48(bytes, 4u32, 1280.0f32, 720.0f32, 2.0f32, 0u32)
+            w += 1u32
+        }
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
             st.call_log.clear()
-            st.call_log.reserve(64u64)
+            st.call_log.reserve(256u64)
         })
-        assert ui48_t_zero_alloc_draw_kernel(mut p, bytes, 4u32, 0u32)
-        assert p.draws == 2u64
+        let r: u32 = 0u32
+        while r < 4u32 {
+            assert ui48_t_zero_alloc_draw_kernel(mut p, bytes, 4u32, 0u32)
+            r += 1u32
+        }
+        assert p.draws == 8u64
         p.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
@@ -748,6 +774,78 @@ test "ui48_pack_item_slot and UiPipeline48 bind multi-layer 16-slice atlas with 
         atlas.destroy_gpu()
         gl_api.GlDispatch.delete_tex2d(kit_tex)
         gl_api.GlDispatch.delete_tex2d(font_tex)
+    }
+    assert gl_api.mock_gl_live_count(s) == 0u64
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "UiPipeline48 4-slot ring rotates distinct VBOs, wraps on 5th flush, skips 0-quad, and destroys all 4" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: UiPipeline48 = UiPipeline48.init_with_capacity(UI48_T_VSH, UI48_T_FSH, 8u32)
+        assert p.ready && p.ring_idx == 0u8
+        assert p.vbos[0u64] != 0u32 && p.vbos[1u64] == 0u32 && p.vbos[2u64] == 0u32 && p.vbos[3u64] == 0u32
+        assert p.vaos[0u64] != 0u32 && p.vaos[1u64] == 0u32 && p.vaos[2u64] == 0u32 && p.vaos[3u64] == 0u32
+        assert p.vbo_caps[0u64] == 8u32 && p.vbo_caps[1u64] == 0u32 && p.vbo_caps[2u64] == 0u32 && p.vbo_caps[3u64] == 0u32
+
+        let bytes: [u8; 96] = [0u8; 96]
+        let empty: [u8; 0] = []
+
+        // 0-quad flush emits 0 GL calls and does not advance ring_idx or allocate slot 1.
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(empty, 0u32, 1280.0f32, 720.0f32, 2.0f32, 0u32)
+        assert p.upload_and_draw_48_arrays(empty, 0u32, 1280.0f32, 720.0f32, 2.0f32, 0u32, 0u32, 0u32)
+        assert ui48_t_log_len(s) == 0u64
+        assert p.ring_idx == 0u8 && p.draws == 0u64 && p.vbos[1u64] == 0u32
+
+        // 4 consecutive non-empty flushes use 4 distinct VBO and VAO handles.
+        let seen_vbos: [u32; 4] = [0u32; 4]
+        let seen_vaos: [u32; 4] = [0u32; 4]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            assert p.ring_idx == i.to_u8()
+            assert p.upload_and_draw_48(bytes, 2u32, 1280.0f32, 720.0f32, 2.0f32, 0u32)
+            seen_vbos[i] = p.inst_vbo
+            seen_vaos[i] = p.vao
+            assert p.inst_vbo != 0u32 && p.inst_vbo == p.vbos[i]
+            assert p.vao != 0u32 && p.vao == p.vaos[i]
+            assert p.vbo_caps[i] == 8u32
+            i += 1u64
+        }
+        assert p.ring_idx == 0u8
+        assert seen_vbos[0u64] != seen_vbos[1u64] && seen_vbos[0u64] != seen_vbos[2u64] && seen_vbos[0u64] != seen_vbos[3u64]
+        assert seen_vbos[1u64] != seen_vbos[2u64] && seen_vbos[1u64] != seen_vbos[3u64] && seen_vbos[2u64] != seen_vbos[3u64]
+        assert seen_vaos[0u64] != seen_vaos[1u64] && seen_vaos[0u64] != seen_vaos[2u64] && seen_vaos[0u64] != seen_vaos[3u64]
+        assert seen_vaos[1u64] != seen_vaos[2u64] && seen_vaos[1u64] != seen_vaos[3u64] && seen_vaos[2u64] != seen_vaos[3u64]
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.live_buffers.len() == 4u64
+            assert st.live_vaos.len() == 4u64
+        })
+
+        // 5th flush reuses VBO 0 / VAO 0 with zero buffer or VAO creations.
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(bytes, 2u32, 1280.0f32, 720.0f32, 2.0f32, 0u32)
+        assert p.inst_vbo == seen_vbos[0u64] && p.vao == seen_vaos[0u64]
+        assert p.ring_idx == 1u8
+        assert ui48_t_count_tag(s, .CreateBuffer) == 0u64
+        assert ui48_t_count_tag(s, .CreateUiVao48) == 0u64
+        assert ui48_t_count_tag(s, .UpdateBuffer) == 1u64
+        assert ui48_t_count_tag(s, .MultiDrawArraysFallback) == 1u64
+
+        // destroy() deletes all 4 VBOs, all 4 VAOs, and the program with 0 leaked handles.
+        ui48_t_clear_log(s)
+        p.destroy()
+        assert ui48_t_count_tag(s, .DeleteBuffer) == 4u64
+        assert ui48_t_count_tag(s, .DeleteVao) == 4u64
+        assert ui48_t_count_tag(s, .DeleteProgram) == 1u64
+        assert !p.ready && p.ring_idx == 0u8 && p.inst_vbo == 0u32 && p.vao == 0u32
+        let k: u64 = 0u64
+        while k < 4u64 {
+            assert p.vbos[k] == 0u32 && p.vaos[k] == 0u32 && p.vbo_caps[k] == 0u32
+            k += 1u64
+        }
     }
     assert gl_api.mock_gl_live_count(s) == 0u64
     assert gl_api.mock_gl_is_balanced(s)

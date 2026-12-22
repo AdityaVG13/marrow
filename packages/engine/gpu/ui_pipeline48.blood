@@ -6,8 +6,11 @@ namespace gpu
 // Design notes:
 // - Accepts `vsh` and `fsh` as raw `[u8]` shader bytes so `gpu` (Tier 3) never
 //   adds a peer/upward dependency on `ui` (also Tier 3).
-// - Creates the streaming `GL_ARRAY_BUFFER` and configures the 7-attribute
-//   divisor-1 VAO via `GlDispatch.create_ui_vao_48(inst_vbo)`.
+// - Manages a 4-slot round-robin streaming `GL_ARRAY_BUFFER` ring (each slot
+//   paired with its own 7-attribute divisor-1 VAO via `GlDispatch.create_ui_vao_48`).
+//   Slot 0 is allocated at init and slots 1..3 are lazily allocated on first use;
+//   every flush that uploads `> 0` bytes advances `ring_idx` so consecutive frames
+//   write into distinct, idle VBOs instead of stalling on an in-flight buffer.
 // - Caches `uViewport`, `uFontArray`, `uKit`, and `uItemArray` locations once at
 //   link time via `GlDispatch.query_uniform_loc` and binds sampler units `0`,
 //   `1`, and `2` once via `GlDispatch.uniform_1iv` (zero per-frame name lookups).
@@ -29,6 +32,9 @@ pub const UI48_INSTANCE_BYTES: u64 = 48u64
 
 /// Vertex count per instanced quad drawn as `GL_TRIANGLE_STRIP` (`gl_VertexID` `0..3`).
 pub const UI48_VERTS_PER_QUAD: u32 = 4u32
+
+/// Number of round-robin streaming instance VBO/VAO slots in `UiPipeline48`.
+pub const UI48_RING_SLOTS: u64 = 4u64
 
 /// Default initial instance capacity of `UiPipeline48` (`1024` quads = `49,152 B`).
 pub const UI48_DEFAULT_CAPACITY: u32 = 1024u32
@@ -66,12 +72,22 @@ pub struct UiPipeline48 {
     pub ready: bool,
     /// Linked OpenGL shader program handle (`0` when uninitialized or destroyed).
     pub prog: u32,
-    /// Streaming `GL_ARRAY_BUFFER` holding packed `48 B` `UiInstance48` records (`0` when uninitialized).
+    /// Active (most recently selected) streaming `GL_ARRAY_BUFFER` handle (`0` when uninitialized).
     pub inst_vbo: u32,
-    /// Vertex array object created by `GlDispatch.create_ui_vao_48(inst_vbo)` (`0` when uninitialized).
+    /// Active (most recently selected) VAO created by `GlDispatch.create_ui_vao_48` (`0` when uninitialized).
     pub vao: u32,
     /// Allocated capacity of `inst_vbo` in `48 B` instance records (`0` when uninitialized).
     pub instance_capacity: u32,
+    /// 4-slot round-robin streaming `GL_ARRAY_BUFFER` handles (slots 1..3 lazily allocated on first use).
+    pub vbos: [u32; 4],
+    /// Paired `create_ui_vao_48` VAO handles matching `vbos` (`0` until lazily allocated).
+    pub vaos: [u32; 4],
+    /// Allocated capacity of each ring slot in `48 B` instance records (`0` until lazily allocated).
+    pub vbo_caps: [u32; 4],
+    /// Next ring slot index (`0..=3`) selected on the next non-empty flush.
+    pub ring_idx: u8,
+    /// Requested initial capacity per ring slot stored by `init_with_capacity`.
+    priv init_capacity: u32,
     /// Cached link-time uniform location of `uViewport` (`-1` when absent or inactive).
     pub loc_viewport: i32,
     /// Cached link-time uniform location of `uFontArray` (`-1` when absent or inactive).
@@ -98,6 +114,11 @@ pub fn UiPipeline48.new() -> UiPipeline48 {
         inst_vbo: 0u32,
         vao: 0u32,
         instance_capacity: 0u32,
+        vbos: [0u32; 4],
+        vaos: [0u32; 4],
+        vbo_caps: [0u32; 4],
+        ring_idx: 0u8,
+        init_capacity: 0u32,
         loc_viewport: UI48_UNIFORM_ABSENT,
         loc_font_array: UI48_UNIFORM_ABSENT,
         loc_kit: UI48_UNIFORM_ABSENT,
@@ -315,6 +336,11 @@ pub fn UiPipeline48.init_with_capacity(
     p.inst_vbo = vbo
     p.vao = vao
     p.instance_capacity = cap
+    p.vbos[0u64] = vbo
+    p.vaos[0u64] = vao
+    p.vbo_caps[0u64] = cap
+    p.ring_idx = 0u8
+    p.init_capacity = cap
     p.loc_viewport = loc_viewport
     p.loc_font_array = loc_font_array
     p.loc_kit = loc_kit
@@ -322,23 +348,34 @@ pub fn UiPipeline48.init_with_capacity(
     p
 }
 
-/// Ensures `p.inst_vbo` can hold at least `min_instances` packed `48 B` records.
-///
-/// When growth is needed, allocates a replacement VBO and `create_ui_vao_48` VAO before
-/// retiring the previous handles so any allocation failure leaves `p` intact with zero
-/// leaked handles. Performs zero GL calls and zero heap allocations when
-/// `min_instances <= p.instance_capacity`.
-pub fn UiPipeline48.ensure_capacity(
+priv fn ui48_ensure_slot_capacity(
     mut p: UiPipeline48,
+    slot_idx: u64,
     min_instances: u32,
 ) -> bool needs { gl_api.GlDispatch } {
-    if !p.ready || p.prog == 0u32 || p.inst_vbo == 0u32 || p.vao == 0u32 {
+    if !p.ready || p.prog == 0u32 || slot_idx >= UI48_RING_SLOTS {
         return false
     }
-    if min_instances == 0u32 || min_instances <= p.instance_capacity {
+    if min_instances == 0u32 {
         return true
     }
-    let next_cap: u32 = ui48_next_capacity(p.instance_capacity, min_instances)
+    let cur_vbo: u32 = p.vbos[slot_idx]
+    let cur_vao: u32 = p.vaos[slot_idx]
+    let cur_cap: u32 = p.vbo_caps[slot_idx]
+    if cur_vbo != 0u32 && cur_vao != 0u32 && min_instances <= cur_cap {
+        p.inst_vbo = cur_vbo
+        p.vao = cur_vao
+        p.instance_capacity = cur_cap
+        return true
+    }
+    let base_cap: u32 = if cur_cap > 0u32 {
+        cur_cap
+    } else if p.init_capacity > 0u32 {
+        p.init_capacity
+    } else {
+        UI48_DEFAULT_CAPACITY
+    }
+    let next_cap: u32 = ui48_next_capacity(base_cap, min_instances)
     if next_cap == 0u32 {
         return false
     }
@@ -354,13 +391,42 @@ pub fn UiPipeline48.ensure_capacity(
         gl_api.GlDispatch.delete_buffer(new_vbo)
         return false
     }
-    gl_api.GlDispatch.delete_vao(p.vao)
-    gl_api.GlDispatch.delete_buffer(p.inst_vbo)
+    let was_allocated: bool = cur_vbo != 0u32 || cur_vao != 0u32
+    if cur_vao != 0u32 {
+        gl_api.GlDispatch.delete_vao(cur_vao)
+    }
+    if cur_vbo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(cur_vbo)
+    }
+    p.vbos[slot_idx] = new_vbo
+    p.vaos[slot_idx] = new_vao
+    p.vbo_caps[slot_idx] = next_cap
     p.vao = new_vao
     p.inst_vbo = new_vbo
     p.instance_capacity = next_cap
-    p.resizes = std.u64.saturating_add(p.resizes, 1u64)
+    if was_allocated {
+        p.resizes = std.u64.saturating_add(p.resizes, 1u64)
+    }
     true
+}
+
+/// Ensures the next streaming ring slot (`p.ring_idx`) is allocated and can hold at least
+/// `min_instances` packed `48 B` records, mirroring its handles onto `p.inst_vbo`, `p.vao`,
+/// and `p.instance_capacity`.
+///
+/// When growth is needed, allocates a replacement VBO and `create_ui_vao_48` VAO before
+/// retiring that slot's previous handles so any allocation failure leaves `p` intact with
+/// zero leaked handles. Performs zero GL calls and zero heap allocations when the slot is
+/// already allocated with `min_instances <= p.vbo_caps[p.ring_idx]`.
+pub fn UiPipeline48.ensure_capacity(
+    mut p: UiPipeline48,
+    min_instances: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if !p.ready || p.prog == 0u32 || p.inst_vbo == 0u32 || p.vao == 0u32 {
+        return false
+    }
+    let slot_idx: u64 = (p.ring_idx & 3u8).to_u64()
+    ui48_ensure_slot_capacity(mut p, slot_idx, min_instances)
 }
 
 /// Uploads `count` packed `48 B` `UiInstance48` records from `inst_bytes_48` and draws
@@ -462,9 +528,12 @@ priv fn ui48_upload_and_draw_impl(
     if inst_bytes_48.len() < byte_len {
         return false
     }
-    if !UiPipeline48.ensure_capacity(mut p, count) {
+    let slot_idx: u64 = (p.ring_idx & 3u8).to_u64()
+    if !ui48_ensure_slot_capacity(mut p, slot_idx, count) {
         return false
     }
+    let slot_vbo: u32 = p.vbos[slot_idx]
+    let slot_vao: u32 = p.vaos[slot_idx]
 
     let cmd: [u8; 16] = [0u8; 16]
     if !ui48_pack_draw_cmd(count, mut cmd) {
@@ -475,7 +544,7 @@ priv fn ui48_upload_and_draw_impl(
 
     gl_api.GlDispatch.save_state()
     gl_api.GlDispatch.update_buffer(
-        p.inst_vbo,
+        slot_vbo,
         gl_api.GL_ARRAY_BUFFER,
         0u64,
         inst_bytes_48[0u64..byte_len],
@@ -493,13 +562,14 @@ priv fn ui48_upload_and_draw_impl(
     }
     gl_api.GlDispatch.set_blend(1i32, blend.0, blend.1, blend.2, blend.3)
     let drawn: i32 = gl_api.GlDispatch.multi_draw_arrays_fallback(
-        p.vao,
+        slot_vao,
         gl_api.GL_TRIANGLE_STRIP,
         cmd,
         1i32,
     )
     gl_api.GlDispatch.restore_state()
 
+    p.ring_idx = (p.ring_idx + 1u8) & 3u8
     if drawn != 1i32 {
         return false
     }
@@ -512,14 +582,23 @@ priv fn ui48_upload_and_draw_impl(
 /// cached handles and uniform locations. Safe and idempotent to call repeatedly or on an
 /// uninitialized `UiPipeline48`.
 pub fn UiPipeline48.destroy(mut p: UiPipeline48) needs { gl_api.GlDispatch } {
-    if p.vao != 0u32 {
-        gl_api.GlDispatch.delete_vao(p.vao)
-        p.vao = 0u32
+    let i: u64 = 0u64
+    while i < UI48_RING_SLOTS {
+        if p.vaos[i] != 0u32 {
+            gl_api.GlDispatch.delete_vao(p.vaos[i])
+            p.vaos[i] = 0u32
+        }
+        if p.vbos[i] != 0u32 {
+            gl_api.GlDispatch.delete_buffer(p.vbos[i])
+            p.vbos[i] = 0u32
+        }
+        p.vbo_caps[i] = 0u32
+        i += 1u64
     }
-    if p.inst_vbo != 0u32 {
-        gl_api.GlDispatch.delete_buffer(p.inst_vbo)
-        p.inst_vbo = 0u32
-    }
+    p.vao = 0u32
+    p.inst_vbo = 0u32
+    p.ring_idx = 0u8
+    p.init_capacity = 0u32
     if p.prog != 0u32 {
         gl_api.GlDispatch.delete_program(p.prog)
         p.prog = 0u32

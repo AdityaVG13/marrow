@@ -709,3 +709,74 @@ test "vitals_v2_never_prints_zero_fps_or_nan_and_uses_wall_time_fallback" {
     let snap: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
     assert std.f32.is_finite(snap.fps_ewma) && v2t_near_f32(snap.fps_ewma, 120.0f32, 0.2f32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_render_hud_at(
+    mut st: VitalsState,
+    mut inp: VitalsV2Input,
+) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    render_hud_v2_at(mut st, mut inp, .None)
+}
+
+test "vitals_v2_honors_hud_hidden_and_visible_cfg_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Warm the resident box on one visible frame.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 1.0f32 / 120.0f32
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let before: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
+    assert before.visible
+
+    // hud.hidden = "1" suppresses drawing with 0 surfaces/glyphs/tree and 0 heap allocs.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+        s.mouse_buttons = 1u32
+    })
+    let st: VitalsState = VitalsState.new()
+    let inp: VitalsV2Input = VitalsV2Input.new()
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_hud_2d()
+        v2t_budget_render_hud_at(mut st, mut inp)
+    }
+    assert inp.prev_mouse_left
+    let empty1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty1
+    let mid: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
+    assert mid.visible && mid.hud_frames == before.hud_frames + 1u64
+
+    // vitals.visible = "0" suppresses drawing with 0 heap allocs even when hud.hidden = "0".
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+        let _ = s.config.insert(VISIBLE_CFG_KEY.clone(), "0")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_hud_2d()
+        v2t_budget_render_hud_at(mut st, mut inp)
+    }
+    let empty2: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty2
+
+    // Restoring vitals.visible = "" renders again on the same resident box.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(VISIBLE_CFG_KEY.clone(), "")
+        s.mouse_buttons = 0u32
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let drawn: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() > 0u64 && s.glyphs.len() > 0u64
+    })
+    assert drawn
+}

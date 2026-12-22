@@ -12,6 +12,14 @@ pub const SERIALIZED_BYTES: u32 = 516u32
 /// the Vitals summary (`"true"` / `"1"`, default `false`).
 pub const SHOW_COORDS_CFG_KEY: str = "vitals.show_coords"
 
+/// Configuration key hiding the HUD when Minecraft `hideGui` (`F1`) is active
+/// (`"1"` / `"true"` / `"on"` / `"yes"`, default `false`).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
+/// Configuration key disabling the Vitals HUD overlay (`"0"` / `"false"` / `"off"` /
+/// `"no"` hides; unset or truthy values leave visibility controlled by `VitalsState.visible`).
+pub const VISIBLE_CFG_KEY: str = "vitals.visible"
+
 priv const FLAG_SHOW_COORDS: u32 = 1u32 << 5u32
 priv const MAX_COORD_BLOCK: f64 = 30000000.0f64
 
@@ -77,12 +85,30 @@ priv fn eq_ascii_icase(a: [u8], b: [u8]) -> bool {
 }
 
 priv fn parse_bool_cfg(raw: str) -> bool {
+    if raw.len() == 0u64 { return false }
     let trimmed: str = raw.trim()
     let b: [u8] = trimmed
     trimmed == "1"
         || eq_ascii_icase(b, "true")
         || eq_ascii_icase(b, "on")
         || eq_ascii_icase(b, "yes")
+}
+
+priv fn parse_false_cfg(raw: str) -> bool {
+    if raw.len() == 0u64 { return false }
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    trimmed == "0"
+        || eq_ascii_icase(b, "false")
+        || eq_ascii_icase(b, "off")
+        || eq_ascii_icase(b, "no")
+}
+
+priv fn host_hud_suppressed() -> bool needs { marrow.Host } {
+    if parse_false_cfg(marrow.Host.cfg(VISIBLE_CFG_KEY, "")) {
+        return true
+    }
+    parse_bool_cfg(marrow.Host.cfg(HUD_HIDDEN_CFG_KEY, ""))
 }
 
 priv fn pos_is_finite(pos: marrow.Vec3d) -> bool {
@@ -373,7 +399,7 @@ priv fn collect_top_mods(mods: u32, mut top_slot: [u32; 4], mut top_us: [u32; 4]
 /// Draws the sharp top-left Jade/F3-style HUD plate and optional expanded telemetry
 /// card via `marrow.Ui` (used by `SimHost` tests and generic `marrow.Ui` hosts).
 pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
-    if !st.visible { return }
+    if !st.visible || host_hud_suppressed() { return }
     let coords_opt: Option<marrow.Vec3d> = resolve_host_coords(mut st)
     let mods: u32 = marrow.Host.mod_count()
     let ms_avg: f32 = if st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma) { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
@@ -415,7 +441,7 @@ pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
 /// When `vitals.show_coords` (`st.show_coords`) is `false` or the client is not in-world,
 /// the rendered plate and nodes stay byte-identical to the single-line summary.
 pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host } {
-    if !st.visible { return }
+    if !st.visible || host_hud_suppressed() { return }
     let coords_opt: Option<marrow.Vec3d> = resolve_host_coords(mut st)
     let s: f32 = ui.ui_scale(ctx)
     let mods: u32 = marrow.Host.mod_count()
@@ -1004,4 +1030,63 @@ test "vitals_show_coords_default_off_byte_identical_and_in_world_line" {
     let restored: VitalsState = VitalsState.new()
     deserialize(mut restored, buf)
     assert restored.show_coords
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_suppressed_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host } {
+    on_hud_ui(mut st, mut ctx)
+}
+
+test "vitals_honors_hud_hidden_and_visible_cfg_zero_alloc" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: VitalsState = VitalsState.new()
+    record_frame(mut st, 1.0f32 / 120.0f32)
+    let ctx: ui.UiContext = ui.UiContext.new()
+
+    // hud.hidden = "1" suppresses both on_hud and on_hud_ui with 0 nodes, 0 quads, and 0 allocs.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+    })
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } {
+        on_hud(mut st)
+        zero_alloc_suppressed_hud_ui(mut st, mut ctx)
+    }
+    ui.assemble_layers_48(mut ctx)
+    assert st.visible && ctx.nodes.len() == 0u64 && ctx.inst_count_48 == 0u32
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() }) == 0u64
+
+    // Clearing hud.hidden and setting vitals.visible = "0" / "false" also suppresses cleanly.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+        let _ = s.config.insert(VISIBLE_CFG_KEY.clone(), "0")
+    })
+    marrow.sim_advance_frame(sim)
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } {
+        on_hud(mut st)
+        zero_alloc_suppressed_hud_ui(mut st, mut ctx)
+    }
+    ui.assemble_layers_48(mut ctx)
+    assert st.visible && ctx.nodes.len() == 0u64 && ctx.inst_count_48 == 0u32
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(VISIBLE_CFG_KEY.clone(), "false")
+    })
+    marrow.sim_advance_frame(sim)
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } { zero_alloc_suppressed_hud_ui(mut st, mut ctx) }
+    ui.assemble_layers_48(mut ctx)
+    assert ctx.nodes.len() == 0u64 && ctx.inst_count_48 == 0u32
+
+    // Restoring vitals.visible = "1" draws again since st.visible was preserved.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(VISIBLE_CFG_KEY.clone(), "1")
+    })
+    marrow.sim_advance_frame(sim)
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    ui.assemble_layers_48(mut ctx)
+    assert st.visible && ctx.nodes.len() == 3u64 && ctx.inst_count_48 > 0u32
 }
