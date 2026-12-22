@@ -3671,12 +3671,15 @@ public final class HostCoreRuntime {
                 }
             }
         }
-        if (shutdownDone || !gbufferBridge.isEnabled()) {
+        if (shutdownDone) {
             BridgeAdapter.setSuppressVanillaClouds(false);
             return;
         }
         NativeShaderBridge curNsb = nsb != null ? nsb : this.nativeShaderBridge;
-        BridgeAdapter.setSuppressVanillaClouds(curNsb != null && curNsb.isSuppressVanillaClouds());
+        BridgeAdapter.setSuppressVanillaClouds(curNsb != null && curNsb.shouldSuppressVanillaClouds());
+        if (!gbufferBridge.isEnabled()) {
+            return;
+        }
         float dtSec = 0.0f;
         if (frameAddr != 0L && hostFrame != null && hostFrame.address() == frameAddr) {
             int w = hostFrame.getInt(HostAbi.HF_FB_WIDTH);

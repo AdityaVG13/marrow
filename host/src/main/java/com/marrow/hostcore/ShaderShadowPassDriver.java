@@ -90,6 +90,7 @@ public final class ShaderShadowPassDriver {
     public static final int GL_COMPARE_REF_TO_TEXTURE = 0x884E;
     public static final int GL_CURRENT_PROGRAM = ShaderGbufferBridge.GL_CURRENT_PROGRAM;
     public static final int GL_FRAMEBUFFER_BINDING = ShaderGbufferBridge.GL_FRAMEBUFFER_BINDING;
+    public static final int GL_DRAW_FRAMEBUFFER_BINDING = ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER_BINDING;
     public static final int GL_READ_FRAMEBUFFER = ShaderGbufferBridge.GL_READ_FRAMEBUFFER;
     public static final int GL_DRAW_FRAMEBUFFER = ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER;
     public static final int GL_READ_FRAMEBUFFER_BINDING = ShaderGbufferBridge.GL_READ_FRAMEBUFFER_BINDING;
@@ -400,8 +401,9 @@ public final class ShaderShadowPassDriver {
             return false;
         }
 
-        // Save all host GL state before mutating any pipeline binding.
-        final int savedDrawFbo = gl.getInteger(GL_FRAMEBUFFER_BINDING);
+        // Save all host GL state before mutating any pipeline binding (capture GL_DRAW_FRAMEBUFFER_BINDING
+        // so capturedMainFbo matches intermediate render targets as well as the main target).
+        final int savedDrawFbo = gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING);
         final int savedReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
         final int savedProgram = gl.getInteger(GL_CURRENT_PROGRAM);
         final boolean savedHasViewport = gl.getViewport(savedViewport);
@@ -423,51 +425,56 @@ public final class ShaderShadowPassDriver {
         Throwable primaryFailure = null;
         inShadowPass = true;
         try {
-            bridge.setShadowFbo(shadowFbo);
-            bridge.setShadowResolution(resolution);
-            if (shadowConfigExplicit) {
-                bridge.configureShadow(sunPathRotationDeg, shadowDistance, shadowIntervalSize);
-            }
-            ShaderFrameUniforms uniforms = bridge.getUniforms();
-            uniforms.computeCelestialPositions(uniforms.sunAngle, sunPathRotationDeg);
+            bridge.beginBypass();
+            try {
+                bridge.setShadowFbo(shadowFbo);
+                bridge.setShadowResolution(resolution);
+                if (shadowConfigExplicit) {
+                    bridge.configureShadow(sunPathRotationDeg, shadowDistance, shadowIntervalSize);
+                }
+                ShaderFrameUniforms uniforms = bridge.getUniforms();
+                uniforms.computeCelestialPositions(uniforms.sunAngle, sunPathRotationDeg);
 
-            enteredBridge = bridge.beginShadowPass();
-            if (!enteredBridge) {
-                return false;
-            }
-            camera.extractFromUniforms(
-                    uniforms, sunPathRotationDeg, shadowDistance, shadowEntityRenderDistance, shadowIntervalSize);
+                enteredBridge = bridge.beginShadowPass(savedDrawFbo);
+                if (!enteredBridge) {
+                    return false;
+                }
+                camera.extractFromUniforms(
+                        uniforms, sunPathRotationDeg, shadowDistance, shadowEntityRenderDistance, shadowIntervalSize);
 
-            if (gl.getBoundFramebuffer() != shadowFbo) {
-                gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
-            }
-            gl.viewport(0, 0, resolution, resolution);
-            gl.drawBuffers(hasColorAttachments ? SHADOW_COLOR_DRAW_BUFFERS : NONE_DRAW_BUFFERS);
-            gl.colorMask(true, true, true, true);
-            gl.depthMask(true);
-            gl.enable(GL_DEPTH_TEST);
-            gl.depthFunc(GL_LEQUAL);
-            if (cullingEnabled) {
-                gl.enable(GL_CULL_FACE);
-                gl.cullFace(cullFaceMode);
-            } else {
-                gl.disable(GL_CULL_FACE);
-            }
+                if (gl.getBoundFramebuffer() != shadowFbo) {
+                    gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+                }
+                gl.viewport(0, 0, resolution, resolution);
+                gl.drawBuffers(hasColorAttachments ? SHADOW_COLOR_DRAW_BUFFERS : NONE_DRAW_BUFFERS);
+                gl.colorMask(true, true, true, true);
+                gl.depthMask(true);
+                gl.enable(GL_DEPTH_TEST);
+                gl.depthFunc(GL_LEQUAL);
+                if (cullingEnabled) {
+                    gl.enable(GL_CULL_FACE);
+                    gl.cullFace(cullFaceMode);
+                } else {
+                    gl.disable(GL_CULL_FACE);
+                }
 
-            if (hasColorAttachments) {
-                gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
-                gl.clearDepth(1.0);
-                gl.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
-            } else {
-                gl.clearDepth(1.0);
-                gl.clear(GL_DEPTH_BUFFER_BIT);
-            }
+                if (hasColorAttachments) {
+                    gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
+                    gl.clearDepth(1.0);
+                    gl.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
+                } else {
+                    gl.clearDepth(1.0);
+                    gl.clear(GL_DEPTH_BUFFER_BIT);
+                }
 
-            if (polygonOffsetEnabled) {
-                gl.enable(GL_POLYGON_OFFSET_FILL);
-                gl.polygonOffset(polygonOffsetFactor, polygonOffsetUnits);
-            } else {
-                gl.disable(GL_POLYGON_OFFSET_FILL);
+                if (polygonOffsetEnabled) {
+                    gl.enable(GL_POLYGON_OFFSET_FILL);
+                    gl.polygonOffset(polygonOffsetFactor, polygonOffsetUnits);
+                } else {
+                    gl.disable(GL_POLYGON_OFFSET_FILL);
+                }
+            } finally {
+                bridge.endBypass();
             }
 
             runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_SOLID, drawOpaque);
@@ -475,8 +482,13 @@ public final class ShaderShadowPassDriver {
             runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_ENTITIES, drawEntities);
 
             if (depthCopyFbo > 0 && depthCopyFbo != shadowFbo) {
-                gl.blitDepth(shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution);
-                shadowTex1CopyCount++;
+                bridge.beginBypass();
+                try {
+                    gl.blitDepth(shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution);
+                    shadowTex1CopyCount++;
+                } finally {
+                    bridge.endBypass();
+                }
             }
 
             runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_WATER, drawWater);
@@ -489,65 +501,70 @@ public final class ShaderShadowPassDriver {
             throw rethrowUnchecked(t);
         } finally {
             Throwable restoreFailure = null;
-            if (enteredBridge) {
+            bridge.beginBypass();
+            try {
+                if (enteredBridge) {
+                    try {
+                        bridge.endShadowPass();
+                    } catch (Throwable t) {
+                        restoreFailure = recordRestoreFailure(
+                                diag, "executeShadowPass.endShadowPass", primaryFailure, restoreFailure, t);
+                    }
+                }
                 try {
-                    bridge.endShadowPass();
+                    gl.polygonOffset(savedPolyOffsetFactor, savedPolyOffsetUnits);
+                    setCap(gl, GL_POLYGON_OFFSET_FILL, savedPolyOffsetEnabled);
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
-                            diag, "executeShadowPass.endShadowPass", primaryFailure, restoreFailure, t);
+                            diag, "executeShadowPass.polygonOffset", primaryFailure, restoreFailure, t);
                 }
-            }
-            try {
-                gl.polygonOffset(savedPolyOffsetFactor, savedPolyOffsetUnits);
-                setCap(gl, GL_POLYGON_OFFSET_FILL, savedPolyOffsetEnabled);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(
-                        diag, "executeShadowPass.polygonOffset", primaryFailure, restoreFailure, t);
-            }
-            try {
-                gl.colorMask(savedColorMask[0], savedColorMask[1], savedColorMask[2], savedColorMask[3]);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(
-                        diag, "executeShadowPass.colorMask", primaryFailure, restoreFailure, t);
-            }
-            try {
-                gl.depthFunc(savedDepthFunc);
-                gl.depthMask(savedDepthMask);
-                setCap(gl, GL_DEPTH_TEST, savedDepthTestEnabled);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(
-                        diag, "executeShadowPass.depthState", primaryFailure, restoreFailure, t);
-            }
-            try {
-                gl.cullFace(savedCullMode);
-                setCap(gl, GL_CULL_FACE, savedCullEnabled);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(
-                        diag, "executeShadowPass.cullState", primaryFailure, restoreFailure, t);
-            }
-            if (savedHasViewport) {
                 try {
-                    gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+                    gl.colorMask(savedColorMask[0], savedColorMask[1], savedColorMask[2], savedColorMask[3]);
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
-                            diag, "executeShadowPass.viewport", primaryFailure, restoreFailure, t);
+                            diag, "executeShadowPass.colorMask", primaryFailure, restoreFailure, t);
                 }
-            }
-            try {
-                if (gl.getBoundProgram() != savedProgram) {
-                    gl.useProgram(savedProgram);
+                try {
+                    gl.depthFunc(savedDepthFunc);
+                    gl.depthMask(savedDepthMask);
+                    setCap(gl, GL_DEPTH_TEST, savedDepthTestEnabled);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.depthState", primaryFailure, restoreFailure, t);
                 }
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(
-                        diag, "executeShadowPass.useProgram", primaryFailure, restoreFailure, t);
-            }
-            try {
-                restoreReadDrawFbos(gl, savedReadFbo, savedDrawFbo, diag);
-            } catch (Throwable t) {
-                restoreFailure = recordRestoreFailure(
-                        diag, "executeShadowPass.bindFramebuffer", primaryFailure, restoreFailure, t);
+                try {
+                    gl.cullFace(savedCullMode);
+                    setCap(gl, GL_CULL_FACE, savedCullEnabled);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.cullState", primaryFailure, restoreFailure, t);
+                }
+                if (savedHasViewport) {
+                    try {
+                        gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+                    } catch (Throwable t) {
+                        restoreFailure = recordRestoreFailure(
+                                diag, "executeShadowPass.viewport", primaryFailure, restoreFailure, t);
+                    }
+                }
+                try {
+                    if (gl.getBoundProgram() != savedProgram) {
+                        gl.useProgram(savedProgram);
+                    }
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.useProgram", primaryFailure, restoreFailure, t);
+                }
+                try {
+                    restoreReadDrawFbos(gl, savedReadFbo, savedDrawFbo, diag);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.bindFramebuffer", primaryFailure, restoreFailure, t);
+                } finally {
+                    inShadowPass = false;
+                }
             } finally {
-                inShadowPass = false;
+                bridge.endBypass();
             }
             if (primaryFailure == null && restoreFailure != null) {
                 throw rethrowUnchecked(restoreFailure);
@@ -2176,19 +2193,154 @@ public final class ShaderShadowPassDriver {
         }
     }
 
+    private static final int SCOPE_SKIP_DRAW = 1;
+    private static final int SCOPE_ENTERED_PASS = 2;
+    private static final int SCOPE_ENTERED_STAGE = 4;
+    private static final int SCOPE_RESTORE_WINDOW = 8;
+    private static final int SCOPE_PREV_INTERCEPT = 16;
+
+    private static void enterShadowDrawWindow(
+            ShaderGbufferBridge bridge,
+            ShadowGl gl,
+            int shadowStage,
+            int shadowFbo,
+            int shadowRes,
+            int[] scope,
+            HostDiagRing diag) {
+        scope[0] = 0;
+        if (bridge == null || !bridge.isEnabled()) {
+            return;
+        }
+        int stage = ShaderGbufferBridge.isShadowStage(shadowStage)
+                ? shadowStage
+                : ShaderGbufferBridge.STAGE_SHADOW;
+        int res = shadowRes > 0 ? shadowRes : bridge.getShadowResolution();
+        if (!bridge.isInShadowPass()) {
+            int observedDraw = gl != null ? gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING) : -1;
+            if (!bridge.beginShadowPass(observedDraw)) {
+                scope[0] = SCOPE_SKIP_DRAW;
+                return;
+            }
+            int flags = SCOPE_ENTERED_PASS;
+            try {
+                if (stage != ShaderGbufferBridge.STAGE_SHADOW) {
+                    bridge.beginStage(stage);
+                    flags |= SCOPE_ENTERED_STAGE;
+                }
+                if (gl != null && res > 0) {
+                    bridge.beginBypass();
+                    try {
+                        gl.viewport(0, 0, res, res);
+                    } finally {
+                        bridge.endBypass();
+                    }
+                }
+            } catch (Throwable t) {
+                try {
+                    if ((flags & SCOPE_ENTERED_STAGE) != 0) {
+                        bridge.endStage();
+                    }
+                } catch (Throwable se) {
+                    recordRestoreFailure(diag, "enterShadowDrawWindow.endStage", t, null, se);
+                }
+                try {
+                    bridge.endShadowPass();
+                } catch (Throwable pe) {
+                    recordRestoreFailure(diag, "enterShadowDrawWindow.endShadowPass", t, null, pe);
+                }
+                scope[0] = 0;
+                throw rethrowUnchecked(t);
+            }
+            scope[0] = flags;
+            return;
+        }
+
+        int flags = SCOPE_RESTORE_WINDOW | (bridge.isInterceptActive() ? SCOPE_PREV_INTERCEPT : 0);
+        scope[1] = bridge.getActiveStageFbo();
+        scope[2] = bridge.getActiveStageProgram();
+        scope[3] = bridge.getActiveStageResolved();
+        try {
+            if (bridge.getCurrentStage() != stage) {
+                bridge.beginStage(stage);
+                flags |= SCOPE_ENTERED_STAGE;
+            }
+            int fbo = shadowFbo > 0 ? shadowFbo : bridge.getShadowFbo();
+            bridge.ensureShadowInterceptWindow(fbo, stage);
+            if (gl != null && res > 0) {
+                bridge.beginBypass();
+                try {
+                    gl.viewport(0, 0, res, res);
+                } finally {
+                    bridge.endBypass();
+                }
+            }
+        } catch (Throwable t) {
+            if ((flags & SCOPE_ENTERED_STAGE) != 0) {
+                try {
+                    bridge.endStage();
+                } catch (Throwable se) {
+                    recordRestoreFailure(diag, "enterShadowDrawWindow.endStage", t, null, se);
+                }
+            }
+            bridge.restoreInterceptWindow(
+                    scope[1], scope[2], scope[3], (flags & SCOPE_PREV_INTERCEPT) != 0);
+            scope[0] = 0;
+            throw rethrowUnchecked(t);
+        }
+        scope[0] = flags;
+    }
+
+    private static void exitShadowDrawWindow(
+            ShaderGbufferBridge bridge, int[] scope, HostDiagRing diag) {
+        int flags = scope[0];
+        scope[0] = 0;
+        if (bridge == null || flags == 0 || (flags & SCOPE_SKIP_DRAW) != 0) {
+            return;
+        }
+        Throwable first = null;
+        if ((flags & SCOPE_ENTERED_STAGE) != 0) {
+            try {
+                bridge.endStage();
+            } catch (Throwable t) {
+                first = recordRestoreFailure(diag, "exitShadowDrawWindow.endStage", null, first, t);
+            }
+        }
+        if ((flags & SCOPE_ENTERED_PASS) != 0) {
+            try {
+                bridge.endShadowPass();
+            } catch (Throwable t) {
+                first = recordRestoreFailure(diag, "exitShadowDrawWindow.endShadowPass", null, first, t);
+            }
+        } else if ((flags & SCOPE_RESTORE_WINDOW) != 0) {
+            bridge.restoreInterceptWindow(
+                    scope[1], scope[2], scope[3], (flags & SCOPE_PREV_INTERCEPT) != 0);
+        }
+        if (first != null) {
+            throw rethrowUnchecked(first);
+        }
+    }
+
     /** Bound Minecraft 1.7.10 chunk drawer wrapping {@code RenderGlobal.renderAllRenderLists}. */
     public static final class Mc17ChunkDrawer {
         private final MethodHandle renderAllRenderLists;
         private final HostDiagRing diag;
+        private final int[] interceptScope = new int[4];
         private Object activeRenderGlobal;
         private double activePartialTick;
+        private ShaderGbufferBridge activeBridge;
+        private ShadowGl activeGl;
+        private int activeShadowFbo;
+        private int activeShadowRes;
+        private int activeStage = ShaderGbufferBridge.STAGE_SHADOW;
         private final ShadowDrawCallback reusableOpaque = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_SOLID;
                 drawPass(activeRenderGlobal, 0, activePartialTick);
             }
         };
         private final ShadowDrawCallback reusableWater = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_WATER;
                 drawPass(activeRenderGlobal, 1, activePartialTick);
             }
         };
@@ -2200,13 +2352,59 @@ public final class ShaderShadowPassDriver {
 
         /** Invokes {@code RenderGlobal.renderAllRenderLists(pass, partialTick)}. */
         public void drawPass(Object renderGlobal, int pass, double partialTick) {
+            drawPassInternal(activeBridge, activeGl, activeStage, activeShadowFbo, activeShadowRes,
+                    renderGlobal, pass, partialTick);
+        }
+
+        /**
+         * Enters the shadow-stage intercept window on {@code bridge} (capturing
+         * {@code GL_DRAW_FRAMEBUFFER_BINDING} when not already in a shadow pass), invokes
+         * {@code RenderGlobal.renderAllRenderLists(pass, partialTick)}, and restores in {@code finally}.
+         */
+        public void drawPass(
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                int shadowStage,
+                Object renderGlobal,
+                int pass,
+                double partialTick) {
+            int fbo = bridge != null ? bridge.getShadowFbo() : 0;
+            int res = bridge != null ? bridge.getShadowResolution() : 0;
+            drawPassInternal(bridge, gl, shadowStage, fbo, res, renderGlobal, pass, partialTick);
+        }
+
+        private void drawPassInternal(
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                int shadowStage,
+                int shadowFbo,
+                int shadowRes,
+                Object renderGlobal,
+                int pass,
+                double partialTick) {
             if (renderGlobal == null) {
                 return;
             }
+            enterShadowDrawWindow(bridge, gl, shadowStage, shadowFbo, shadowRes, interceptScope, diag);
+            if ((interceptScope[0] & SCOPE_SKIP_DRAW) != 0) {
+                interceptScope[0] = 0;
+                return;
+            }
+            Throwable primary = null;
             try {
                 renderAllRenderLists.invokeExact(renderGlobal, pass, partialTick);
             } catch (Throwable t) {
-                throw wrapInvokeFailure(diag, "MC17.renderAllRenderLists", t);
+                primary = wrapInvokeFailure(diag, "MC17.renderAllRenderLists", t);
+                throw rethrowUnchecked(primary);
+            } finally {
+                try {
+                    exitShadowDrawWindow(bridge, interceptScope, diag);
+                } catch (Throwable re) {
+                    if (primary == null) {
+                        throw rethrowUnchecked(re);
+                    }
+                    recordRestoreFailure(diag, "MC17.drawPass.restore", primary, null, re);
+                }
             }
         }
 
@@ -2241,11 +2439,21 @@ public final class ShaderShadowPassDriver {
             }
             this.activeRenderGlobal = renderGlobal;
             this.activePartialTick = partialTick;
+            this.activeBridge = bridge;
+            this.activeGl = gl;
+            this.activeShadowFbo = driver.activeShadowFbo();
+            this.activeShadowRes = driver.activeShadowResolution();
+            this.activeStage = ShaderGbufferBridge.STAGE_SHADOW;
             try {
                 return driver.executeShadowPass(bridge, gl, reusableOpaque, null, drawEntities, reusableWater);
             } finally {
                 this.activeRenderGlobal = null;
                 this.activePartialTick = 0.0;
+                this.activeBridge = null;
+                this.activeGl = null;
+                this.activeShadowFbo = 0;
+                this.activeShadowRes = 0;
+                this.activeStage = ShaderGbufferBridge.STAGE_SHADOW;
             }
         }
     }
@@ -2258,6 +2466,7 @@ public final class ShaderShadowPassDriver {
         private final MethodHandle cutoutGetter;
         private final MethodHandle translucentGetter;
         private final HostDiagRing diag;
+        private final int[] interceptScope = new int[4];
 
         private Object solidLayer;
         private Object cutoutMippedLayer;
@@ -2272,9 +2481,15 @@ public final class ShaderShadowPassDriver {
         private double activeCamY;
         private double activeCamZ;
         private boolean activeUseExplicitCam;
+        private ShaderGbufferBridge activeBridge;
+        private ShadowGl activeGl;
+        private int activeShadowFbo;
+        private int activeShadowRes;
+        private int activeStage = ShaderGbufferBridge.STAGE_SHADOW;
 
         private final ShadowDrawCallback reusableOpaque = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_SOLID;
                 drawOpaque(activeLevelRenderer,
                         activeUseExplicitCam ? activeCamX : camera.cameraX(),
                         activeUseExplicitCam ? activeCamY : camera.cameraY(),
@@ -2284,6 +2499,7 @@ public final class ShaderShadowPassDriver {
         };
         private final ShadowDrawCallback reusableCutout = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_CUTOUT;
                 drawCutout(activeLevelRenderer,
                         activeUseExplicitCam ? activeCamX : camera.cameraX(),
                         activeUseExplicitCam ? activeCamY : camera.cameraY(),
@@ -2293,6 +2509,7 @@ public final class ShaderShadowPassDriver {
         };
         private final ShadowDrawCallback reusableWater = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_WATER;
                 drawWater(activeLevelRenderer,
                         activeUseExplicitCam ? activeCamX : camera.cameraX(),
                         activeUseExplicitCam ? activeCamY : camera.cameraY(),
@@ -2349,14 +2566,65 @@ public final class ShaderShadowPassDriver {
                 double camX, double camY, double camZ,
                 Object frustumMatrix,
                 Object projectionMatrix) {
+            drawLayerInternal(activeBridge, activeGl, activeStage, activeShadowFbo, activeShadowRes,
+                    levelRenderer, renderType, camX, camY, camZ, frustumMatrix, projectionMatrix);
+        }
+
+        /**
+         * Enters the shadow-stage intercept window on {@code bridge} (capturing
+         * {@code GL_DRAW_FRAMEBUFFER_BINDING} when not already in a shadow pass), invokes
+         * {@code LevelRenderer.renderSectionLayer}, and restores in {@code finally}.
+         */
+        public void drawLayer(
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                int shadowStage,
+                Object levelRenderer,
+                Object renderType,
+                double camX, double camY, double camZ,
+                Object frustumMatrix,
+                Object projectionMatrix) {
+            int fbo = bridge != null ? bridge.getShadowFbo() : 0;
+            int res = bridge != null ? bridge.getShadowResolution() : 0;
+            drawLayerInternal(bridge, gl, shadowStage, fbo, res,
+                    levelRenderer, renderType, camX, camY, camZ, frustumMatrix, projectionMatrix);
+        }
+
+        private void drawLayerInternal(
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                int shadowStage,
+                int shadowFbo,
+                int shadowRes,
+                Object levelRenderer,
+                Object renderType,
+                double camX, double camY, double camZ,
+                Object frustumMatrix,
+                Object projectionMatrix) {
             if (levelRenderer == null || renderType == null) {
                 return;
             }
+            enterShadowDrawWindow(bridge, gl, shadowStage, shadowFbo, shadowRes, interceptScope, diag);
+            if ((interceptScope[0] & SCOPE_SKIP_DRAW) != 0) {
+                interceptScope[0] = 0;
+                return;
+            }
+            Throwable primary = null;
             try {
                 renderSectionLayer.invokeExact(
                         levelRenderer, renderType, camX, camY, camZ, frustumMatrix, projectionMatrix);
             } catch (Throwable t) {
-                throw wrapInvokeFailure(diag, "MC21.renderSectionLayer", t);
+                primary = wrapInvokeFailure(diag, "MC21.renderSectionLayer", t);
+                throw rethrowUnchecked(primary);
+            } finally {
+                try {
+                    exitShadowDrawWindow(bridge, interceptScope, diag);
+                } catch (Throwable re) {
+                    if (primary == null) {
+                        throw rethrowUnchecked(re);
+                    }
+                    recordRestoreFailure(diag, "MC21.drawLayer.restore", primary, null, re);
+                }
             }
         }
 
@@ -2459,6 +2727,11 @@ public final class ShaderShadowPassDriver {
             this.activeUseExplicitCam = useExplicitCam;
             this.activeFrustumMatrix = frustumMatrix;
             this.activeProjectionMatrix = projectionMatrix;
+            this.activeBridge = bridge;
+            this.activeGl = gl;
+            this.activeShadowFbo = driver.activeShadowFbo();
+            this.activeShadowRes = driver.activeShadowResolution();
+            this.activeStage = ShaderGbufferBridge.STAGE_SHADOW;
             try {
                 return driver.executeShadowPass(
                         bridge, gl, reusableOpaque, reusableCutout, drawEntities, reusableWater);
@@ -2467,6 +2740,11 @@ public final class ShaderShadowPassDriver {
                 this.activeFrustumMatrix = null;
                 this.activeProjectionMatrix = null;
                 this.activeUseExplicitCam = false;
+                this.activeBridge = null;
+                this.activeGl = null;
+                this.activeShadowFbo = 0;
+                this.activeShadowRes = 0;
+                this.activeStage = ShaderGbufferBridge.STAGE_SHADOW;
             }
         }
     }
@@ -2479,22 +2757,31 @@ public final class ShaderShadowPassDriver {
         private final Object translucentGroup;
         private final Object tripwireGroup;
         private final HostDiagRing diag;
+        private final int[] interceptScope = new int[4];
 
         private Object activeSections;
         private Object activeSampler;
+        private ShaderGbufferBridge activeBridge;
+        private ShadowGl activeGl;
+        private int activeShadowFbo;
+        private int activeShadowRes;
+        private int activeStage = ShaderGbufferBridge.STAGE_SHADOW;
 
         private final ShadowDrawCallback reusableOpaque = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_SOLID;
                 drawGroup(activeSections, opaqueGroup, activeSampler);
             }
         };
         private final ShadowDrawCallback reusableCutout = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_CUTOUT;
                 drawGroup(activeSections, cutoutGroup, activeSampler);
             }
         };
         private final ShadowDrawCallback reusableWater = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
+                activeStage = ShaderGbufferBridge.STAGE_SHADOW_WATER;
                 drawGroup(activeSections, translucentGroup, activeSampler);
             }
         };
@@ -2532,13 +2819,59 @@ public final class ShaderShadowPassDriver {
 
         /** Invokes {@code ChunkSectionsToRender.renderGroup(group, sampler)}. */
         public void drawGroup(Object sectionsToRender, Object group, Object sampler) {
+            drawGroupInternal(activeBridge, activeGl, activeStage, activeShadowFbo, activeShadowRes,
+                    sectionsToRender, group, sampler);
+        }
+
+        /**
+         * Enters the shadow-stage intercept window on {@code bridge} (capturing
+         * {@code GL_DRAW_FRAMEBUFFER_BINDING} when not already in a shadow pass), invokes
+         * {@code ChunkSectionsToRender.renderGroup(group, sampler)}, and restores in {@code finally}.
+         */
+        public void drawGroup(
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                int shadowStage,
+                Object sectionsToRender,
+                Object group,
+                Object sampler) {
+            int fbo = bridge != null ? bridge.getShadowFbo() : 0;
+            int res = bridge != null ? bridge.getShadowResolution() : 0;
+            drawGroupInternal(bridge, gl, shadowStage, fbo, res, sectionsToRender, group, sampler);
+        }
+
+        private void drawGroupInternal(
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                int shadowStage,
+                int shadowFbo,
+                int shadowRes,
+                Object sectionsToRender,
+                Object group,
+                Object sampler) {
             if (sectionsToRender == null || group == null) {
                 return;
             }
+            enterShadowDrawWindow(bridge, gl, shadowStage, shadowFbo, shadowRes, interceptScope, diag);
+            if ((interceptScope[0] & SCOPE_SKIP_DRAW) != 0) {
+                interceptScope[0] = 0;
+                return;
+            }
+            Throwable primary = null;
             try {
                 renderGroup.invokeExact(sectionsToRender, group, sampler);
             } catch (Throwable t) {
-                throw wrapInvokeFailure(diag, "MC26.renderGroup", t);
+                primary = wrapInvokeFailure(diag, "MC26.renderGroup", t);
+                throw rethrowUnchecked(primary);
+            } finally {
+                try {
+                    exitShadowDrawWindow(bridge, interceptScope, diag);
+                } catch (Throwable re) {
+                    if (primary == null) {
+                        throw rethrowUnchecked(re);
+                    }
+                    recordRestoreFailure(diag, "MC26.drawGroup.restore", primary, null, re);
+                }
             }
         }
 
@@ -2578,6 +2911,11 @@ public final class ShaderShadowPassDriver {
             }
             this.activeSections = sectionsToRender;
             this.activeSampler = sampler;
+            this.activeBridge = bridge;
+            this.activeGl = gl;
+            this.activeShadowFbo = driver.activeShadowFbo();
+            this.activeShadowRes = driver.activeShadowResolution();
+            this.activeStage = ShaderGbufferBridge.STAGE_SHADOW;
             try {
                 return driver.executeShadowPass(
                         bridge, gl,
@@ -2588,6 +2926,11 @@ public final class ShaderShadowPassDriver {
             } finally {
                 this.activeSections = null;
                 this.activeSampler = null;
+                this.activeBridge = null;
+                this.activeGl = null;
+                this.activeShadowFbo = 0;
+                this.activeShadowRes = 0;
+                this.activeStage = ShaderGbufferBridge.STAGE_SHADOW;
             }
         }
     }

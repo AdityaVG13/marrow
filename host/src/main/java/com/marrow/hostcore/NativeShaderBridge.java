@@ -86,6 +86,33 @@ public final class NativeShaderBridge {
     /** Byte offset of {@code stage_programs[27]: i32} (little-endian OpenGL program names). */
     public static final int OFF_STAGE_PROGRAMS = HostAbi.SHADER_STATE_OFF_STAGE_PROGRAMS;
 
+    /**
+     * {@code ShaderStateWire.flags} bit 0: shadow pass is active (matches
+     * {@code SHADER_STATE_FLAG_SHADOW = 1} in {@code packages/core/wire/lib.blood}).
+     */
+    public static final int FLAG_SHADOW = HostAbi.SHADER_STATE_FLAG_SHADOW;
+
+    /**
+     * {@code ShaderStateWire.flags} bit 1: gbuffers passes are active (matches
+     * {@code SHADER_STATE_FLAG_GBUFFERS = 2} in {@code packages/core/wire/lib.blood}).
+     */
+    public static final int FLAG_GBUFFERS = HostAbi.SHADER_STATE_FLAG_GBUFFERS;
+
+    /**
+     * {@code ShaderStateWire.flags} bit 2: {@code depthtex0 -> depthtex1} snapshot requested
+     * (matches {@code SHADER_STATE_FLAG_DEPTH_SNAPSHOT = 4} in {@code packages/core/wire/lib.blood}).
+     */
+    public static final int FLAG_DEPTHTEX1 = HostAbi.SHADER_STATE_FLAG_DEPTH_SNAPSHOT;
+
+    /** Alias for {@link #FLAG_DEPTHTEX1} matching {@link HostAbi#SHADER_STATE_FLAG_DEPTH_SNAPSHOT}. */
+    public static final int FLAG_DEPTH_SNAPSHOT = HostAbi.SHADER_STATE_FLAG_DEPTH_SNAPSHOT;
+
+    /**
+     * {@code ShaderStateWire.flags} bit 3: active shaderpack suppresses vanilla clouds (matches
+     * {@code SHADER_STATE_FLAG_SUPPRESS_CLOUDS = 8} in {@code packages/core/wire/lib.blood}).
+     */
+    public static final int FLAG_SUPPRESS_CLOUDS = HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS;
+
     private static final char[] HEX_LOWER = new char[] {
         '0', '1', '2', '3', '4', '5', '6', '7',
         '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
@@ -289,7 +316,12 @@ public final class NativeShaderBridge {
             return true;
         }
 
-        /** Encodes a shader state record into a freshly allocated 124-byte array (flags = 0). */
+        /**
+         * Encodes a shader state record into a freshly allocated 124-byte array, inferring
+         * {@link #FLAG_SHADOW}, {@link #FLAG_GBUFFERS}, and {@link #FLAG_DEPTHTEX1} from non-zero
+         * handles when {@code enabled} is {@code true}. Use the 9-argument overload to encode an
+         * explicit {@code flags} byte (for example composite-only mode with {@code flags == 8}).
+         */
         public static byte[] encode(
                 boolean enabled,
                 int shadowRes,
@@ -297,8 +329,20 @@ public final class NativeShaderBridge {
                 int shadowFbo,
                 int depthTex1,
                 int[] stagePrograms) {
+            int flags = 0;
+            if (enabled) {
+                if (shadowFbo > 0) {
+                    flags |= FLAG_SHADOW;
+                }
+                if (gbufferFbo > 0) {
+                    flags |= FLAG_GBUFFERS;
+                }
+                if (depthTex1 > 0) {
+                    flags |= FLAG_DEPTHTEX1;
+                }
+            }
             byte[] out = new byte[SHADER_STATE_BYTES];
-            encode(enabled, 0, shadowRes, gbufferFbo, shadowFbo, depthTex1, stagePrograms, out, 0);
+            encode(enabled, flags, shadowRes, gbufferFbo, shadowFbo, depthTex1, stagePrograms, out, 0);
             return out;
         }
 
@@ -356,6 +400,8 @@ public final class NativeShaderBridge {
     private int activeDepthSnapshotFbo;
     private int appliedFlags;
     private int appliedDepthSnapshotFbo;
+    private volatile boolean suppressVanillaClouds;
+    private boolean appliedPipelineActive;
     private final StateTarget reusableRuntimeTarget = new StateTarget() {
         @Override public void apply(
                 boolean enabled, int[] stagePrograms, int gbufferFbo, int shadowFbo,
@@ -445,6 +491,8 @@ public final class NativeShaderBridge {
         this.appliedState.clear();
         this.appliedFlags = 0;
         this.appliedDepthSnapshotFbo = 0;
+        this.suppressVanillaClouds = false;
+        this.appliedPipelineActive = false;
     }
 
     /** Resets cached state, cached uniform snapshot, and off-heap scratch bindings (preserves config). */
@@ -494,7 +542,7 @@ public final class NativeShaderBridge {
      * @return {@code true} when a packet was transmitted and accepted.
      */
     public boolean pushUniforms(ShaderGbufferBridge bridge, NativeBackend backend) {
-        if (bridge == null || !bridge.isEnabled()) {
+        if (bridge == null || !bridge.isEnabled() || (hasAppliedState && !appliedPipelineActive)) {
             return false;
         }
         MsfuSink sink = this.msfuSink;
@@ -720,26 +768,51 @@ public final class NativeShaderBridge {
         if (!parsedState.enabled) {
             return applyDisabled(target, fallbackEnabled);
         }
+        int rawFlags = parsedState.flags & 0xFF;
+        boolean nextSuppressClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
+        boolean wantShadow = (rawFlags & FLAG_SHADOW) != 0 && parsedState.shadowFbo > 0;
+        boolean wantGbuffers = (rawFlags & FLAG_GBUFFERS) != 0 && parsedState.gbufferFbo > 0;
+        if (!wantShadow && !wantGbuffers) {
+            // Composite-only or unallocated geometry pipeline: retain suppressVanillaClouds and
+            // appliedFlags while disabling ShaderGbufferBridge overrides and MSFU geometry uploads.
+            boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
+            appliedState.copyFrom(parsedState);
+            appliedFlags = rawFlags;
+            suppressVanillaClouds = nextSuppressClouds;
+            appliedPipelineActive = false;
+            appliedDepthSnapshotFbo = 0;
+            hasAppliedState = true;
+            if (!wasPipeline) {
+                return false;
+            }
+            hasLastSentMsfu = false;
+            stateApplyCount++;
+            target.apply(false, null, 0, 0, 0, 0, 0, 0);
+            return true;
+        }
         int resolvedDepthSnapshotFbo = Math.max(0, depthSnapshotFbo);
-        if (hasAppliedState && appliedState.enabled && appliedState.sameAs(parsedState)
+        if (hasAppliedState && appliedPipelineActive && appliedState.enabled
+                && appliedState.sameAs(parsedState)
                 && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
             return false;
         }
-        boolean wasEnabled = hasAppliedState ? appliedState.enabled : fallbackEnabled;
-        if (!wasEnabled) {
+        boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
+        if (!wasPipeline) {
             // Re-enabling shaders must re-upload the MSFU packet even if uniforms match an earlier run.
             hasLastSentMsfu = false;
         }
         appliedState.copyFrom(parsedState);
-        appliedFlags = parsedState.flags & 0xFF;
+        appliedFlags = rawFlags;
+        suppressVanillaClouds = nextSuppressClouds;
+        appliedPipelineActive = true;
         appliedDepthSnapshotFbo = resolvedDepthSnapshotFbo;
         hasAppliedState = true;
         stateApplyCount++;
         target.apply(
                 true,
                 appliedState.stageProgramsCopy(),
-                appliedState.gbufferFbo,
-                appliedState.shadowFbo,
+                wantGbuffers ? appliedState.gbufferFbo : 0,
+                wantShadow ? appliedState.shadowFbo : 0,
                 appliedState.shadowRes,
                 Math.max(0, mainColorTex),
                 Math.max(0, mainDepthTex),
@@ -748,10 +821,12 @@ public final class NativeShaderBridge {
     }
 
     private boolean applyDisabled(StateTarget target, boolean fallbackEnabled) {
-        boolean currentlyEnabled = hasAppliedState ? appliedState.enabled : fallbackEnabled;
+        boolean currentlyEnabled = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
         appliedState.clear();
         appliedFlags = 0;
         appliedDepthSnapshotFbo = 0;
+        suppressVanillaClouds = false;
+        appliedPipelineActive = false;
         hasAppliedState = true;
         if (!currentlyEnabled) {
             return false;
@@ -824,19 +899,41 @@ public final class NativeShaderBridge {
         return isShaderEnabled() ? appliedFlags : 0;
     }
 
-    /** Returns {@code true} when shaders are enabled and {@link HostAbi#SHADER_STATE_FLAG_SUPPRESS_CLOUDS} is set. */
+    /**
+     * Returns {@code true} when shaders are enabled and {@link #FLAG_SUPPRESS_CLOUDS} is set,
+     * including in composite-only mode when neither shadow nor gbuffers is active.
+     */
     public boolean isSuppressVanillaClouds() {
-        return isShaderEnabled() && (appliedFlags & HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS) != 0;
+        return suppressVanillaClouds;
     }
 
-    /** Returns {@code true} when shaders are enabled and {@link HostAbi#SHADER_STATE_FLAG_SHADOW} is set. */
+    /** Alias for {@link #isSuppressVanillaClouds()}. */
+    public boolean shouldSuppressVanillaClouds() {
+        return suppressVanillaClouds;
+    }
+
+    /** Returns {@code true} when shaders are enabled, {@link #FLAG_SHADOW} is set, and {@code shadowFbo > 0}. */
     public boolean isShadowPassActive() {
-        return isShaderEnabled() && (appliedFlags & HostAbi.SHADER_STATE_FLAG_SHADOW) != 0;
+        return appliedPipelineActive
+                && (appliedFlags & FLAG_SHADOW) != 0
+                && appliedState.shadowFbo > 0;
     }
 
-    /** Returns {@code true} when shaders are enabled and {@link HostAbi#SHADER_STATE_FLAG_GBUFFERS} is set. */
+    /** Alias for {@link #isShadowPassActive()}. */
+    public boolean isShadowActive() {
+        return isShadowPassActive();
+    }
+
+    /** Returns {@code true} when shaders are enabled, {@link #FLAG_GBUFFERS} is set, and {@code gbufferFbo > 0}. */
     public boolean isGbuffersActive() {
-        return isShaderEnabled() && (appliedFlags & HostAbi.SHADER_STATE_FLAG_GBUFFERS) != 0;
+        return appliedPipelineActive
+                && (appliedFlags & FLAG_GBUFFERS) != 0
+                && appliedState.gbufferFbo > 0;
+    }
+
+    /** Alias for {@link #isGbuffersActive()}. */
+    public boolean isGbufferActive() {
+        return isGbuffersActive();
     }
 
     /** Copies the last applied shader state into {@code dst}; returns {@code false} if none yet. */

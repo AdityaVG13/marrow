@@ -2,6 +2,7 @@ package com.marrow.hostcore;
 
 import com.marrow.hostcore.NativeShaderBridge.MsfuSink;
 import com.marrow.hostcore.NativeShaderBridge.ShaderState;
+import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.NativeShaderBridge.StateTarget;
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
 import com.marrow.hostcore.ShaderShadowPassDriver.ChunkDrawFactory;
@@ -64,6 +65,8 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgeQueryStateSyncAndDisable();
         testNativeShaderBridgeFlagsAndSuppressClouds();
         testNativeShaderBridgeWithHostCoreRuntime();
+        testNativeShaderBridgeStrictFlagGatingAndCompOnly();
+        testShadowPassInterceptionAndIntermediateTarget();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
 
@@ -999,13 +1002,15 @@ public final class ShaderShadowPassDriverTest {
         check(!nsb.syncShaderState(backend, target, 1, 2), "steady frame skipped");
         checkEq(1, applied.size(), "still 1 apply");
 
-        // Semantic flags byte change triggers clean re-apply; repeat is skipped.
+        // Adding SUPPRESS_CLOUDS while keeping SHADOW|GBUFFERS triggers clean re-apply; repeat skipped.
         byte[] onFlags = on.clone();
-        onFlags[NativeShaderBridge.OFF_FLAGS] = (byte) HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS;
+        onFlags[NativeShaderBridge.OFF_FLAGS] = (byte) (on[NativeShaderBridge.OFF_FLAGS]
+                | HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS);
         backend.shaderStateResponse = onFlags;
         check(nsb.syncShaderState(backend, target, 1, 2), "flags-only change applied");
         checkEq(2, applied.size(), "2 applies after flags change");
         check(nsb.isSuppressVanillaClouds(), "suppress clouds enabled after flags change");
+        check(nsb.shouldSuppressVanillaClouds(), "shouldSuppressVanillaClouds matches");
         check(!nsb.syncShaderState(backend, target, 1, 2), "steady flags frame skipped");
         checkEq(2, applied.size(), "still 2 applies on repeat flags");
 
@@ -1081,22 +1086,25 @@ public final class ShaderShadowPassDriverTest {
         checkEq(0, nsb.appliedFlags(), "disabled packet keeps appliedFlags == 0");
         check(!nsb.isSuppressVanillaClouds(), "disabled packet suppress clouds false");
 
-        // Enable with SUPPRESS_CLOUDS only.
-        check(nsb.syncShaderState(withClouds, target, 1, 2), "enable with SUPPRESS_CLOUDS applied");
-        checkEq(1, applyCount[0], "apply count 1");
+        // Enable with SUPPRESS_CLOUDS only (composite-only): keeps clouds suppressed without enabling target.
+        check(!nsb.syncShaderState(withClouds, target, 1, 2), "comp-only SUPPRESS_CLOUDS does not activate pipeline");
+        checkEq(0, applyCount[0], "apply count 0 in comp-only");
         checkEq(HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, nsb.appliedFlags(), "appliedFlags == 8");
         check(nsb.isSuppressVanillaClouds(), "suppress clouds true");
+        check(nsb.shouldSuppressVanillaClouds(), "shouldSuppressVanillaClouds true");
         check(!nsb.isShadowPassActive(), "shadow pass false");
+        check(!nsb.isShadowActive(), "isShadowActive false");
         check(!nsb.isGbuffersActive(), "gbuffers false");
+        check(!nsb.isGbufferActive(), "isGbufferActive false");
         check(!nsb.syncShaderState(withClouds, target, 1, 2), "duplicate SUPPRESS_CLOUDS skipped");
-        checkEq(1, applyCount[0], "apply count still 1");
+        checkEq(0, applyCount[0], "apply count still 0");
 
         // Toggle to SHADOW | GBUFFERS only.
         int sg = HostAbi.SHADER_STATE_FLAG_SHADOW | HostAbi.SHADER_STATE_FLAG_GBUFFERS;
         byte[] pktSg = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
         ShaderState.encode(true, sg, 1024, 10, 20, 30, progs, pktSg, 0);
         check(nsb.syncShaderState(pktSg, target, 1, 2), "SHADOW|GBUFFERS toggle applied");
-        checkEq(2, applyCount[0], "apply count 2");
+        checkEq(1, applyCount[0], "apply count 1");
         checkEq(sg, nsb.appliedFlags(), "appliedFlags == SHADOW|GBUFFERS");
         check(!nsb.isSuppressVanillaClouds(), "suppress clouds false");
         check(nsb.isShadowPassActive(), "shadow pass true");
@@ -1107,15 +1115,15 @@ public final class ShaderShadowPassDriverTest {
         byte[] pktAll = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
         ShaderState.encode(true, all, 1024, 10, 20, 30, progs, pktAll, 0);
         check(nsb.syncShaderState(pktAll, target, 1, 2), "all-flags toggle applied");
-        checkEq(3, applyCount[0], "apply count 3");
+        checkEq(2, applyCount[0], "apply count 2");
         checkEq(all, nsb.appliedFlags(), "appliedFlags == all");
         check(nsb.isSuppressVanillaClouds(), "suppress clouds true (all)");
         check(nsb.isShadowPassActive(), "shadow pass true (all)");
         check(nsb.isGbuffersActive(), "gbuffers true (all)");
 
-        // Clear all flags while staying enabled.
-        check(nsb.syncShaderState(base, target, 1, 2), "clear flags applied");
-        checkEq(4, applyCount[0], "apply count 4");
+        // Clear all flags while staying enabled -> disables active geometry target.
+        check(nsb.syncShaderState(base, target, 1, 2), "clear flags disables pipeline");
+        checkEq(3, applyCount[0], "apply count 3");
         checkEq(0, nsb.appliedFlags(), "appliedFlags == 0 while enabled");
         check(!nsb.isSuppressVanillaClouds(), "suppress clouds false after clear");
         check(!nsb.isShadowPassActive(), "shadow pass false after clear");
@@ -1206,6 +1214,263 @@ public final class ShaderShadowPassDriverTest {
             }
             Files.deleteIfExists(tmp);
         }
+    }
+
+    private static void testNativeShaderBridgeStrictFlagGatingAndCompOnly() throws IOException {
+        checkEq(1, NativeShaderBridge.FLAG_SHADOW, "FLAG_SHADOW == 1");
+        checkEq(2, NativeShaderBridge.FLAG_GBUFFERS, "FLAG_GBUFFERS == 2");
+        checkEq(4, NativeShaderBridge.FLAG_DEPTHTEX1, "FLAG_DEPTHTEX1 == 4");
+        checkEq(4, NativeShaderBridge.FLAG_DEPTH_SNAPSHOT, "FLAG_DEPTH_SNAPSHOT == 4");
+        checkEq(8, NativeShaderBridge.FLAG_SUPPRESS_CLOUDS, "FLAG_SUPPRESS_CLOUDS == 8");
+
+        int[] progs = new int[27];
+        progs[ShaderGbufferBridge.STAGE_SHADOW] = 50;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+
+        final List<String> calls = new ArrayList<String>();
+        StateTarget target = new StateTarget() {
+            @Override public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                calls.add(en + ":" + gf + ":" + sf);
+            }
+        };
+
+        NativeShaderBridge nsb = new NativeShaderBridge();
+        byte[] pkt = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+
+        // enabled=true, flags=0 with valid FBOs stays inactive.
+        ShaderState.encode(true, 0, 1024, 10, 20, 30, progs, pkt, 0);
+        check(!nsb.syncShaderState(pkt, target, 0, 0), "flags=0 does not activate");
+        check(!nsb.isGbufferActive() && !nsb.isShadowActive(), "flags=0 both inactive");
+        check(!nsb.shouldSuppressVanillaClouds(), "flags=0 clouds false");
+        checkEq(0, calls.size(), "flags=0 0 target calls");
+
+        // comp_only: flags=8 leaves gbuffer/shadow inactive, suppresses clouds, blocks MSFU upload.
+        ShaderState.encode(true, 8, 1024, 10, 20, 30, progs, pkt, 0);
+        check(!nsb.syncShaderState(pkt, target, 0, 0), "flags=8 does not activate pipeline");
+        check(!nsb.isGbufferActive(), "flags=8 isGbufferActive false");
+        check(!nsb.isShadowActive(), "flags=8 isShadowActive false");
+        check(nsb.shouldSuppressVanillaClouds(), "flags=8 shouldSuppressVanillaClouds true");
+        ShaderGbufferBridge manualBridge = new ShaderGbufferBridge(new FakeShadowGl());
+        manualBridge.setEnabled(true);
+        MockBackend backend = new MockBackend();
+        check(!nsb.pushUniforms(manualBridge, backend), "flags=8 skips MSFU upload even if bridge manually enabled");
+        checkEq(0, backend.setConfigCalls, "0 setConfig calls in comp_only");
+
+        // flags=3 with FBOs == 0 stays inactive.
+        ShaderState.encode(true, 3, 1024, 0, 0, 0, progs, pkt, 0);
+        check(!nsb.syncShaderState(pkt, target, 0, 0), "flags=3 with zero FBOs stays inactive");
+        check(!nsb.isGbufferActive() && !nsb.isShadowActive(), "zero FBOs both inactive");
+
+        // flags=1 (shadow-only) with shadowFbo == 0 stays inactive even if gbufFbo > 0.
+        ShaderState.encode(true, 1, 1024, 10, 0, 0, progs, pkt, 0);
+        check(!nsb.syncShaderState(pkt, target, 0, 0), "flags=1 with shadowFbo=0 stays inactive");
+        check(!nsb.isShadowActive(), "shadow inactive when shadowFbo=0");
+
+        // flags=1 (shadow-only) with shadowFbo=20 activates shadow only and masks gbufFbo to 0.
+        ShaderState.encode(true, 1, 1024, 10, 20, 0, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 0, 0), "flags=1 shadow-only activates");
+        check(nsb.isShadowActive(), "flags=1 isShadowActive true");
+        check(!nsb.isGbufferActive(), "flags=1 isGbufferActive false");
+        checkEq("true:0:20", calls.get(calls.size() - 1), "flags=1 passes gbufFbo=0, shadowFbo=20");
+
+        // flags=2 (gbuffer-only) activates gbuffer only and masks shadowFbo to 0.
+        ShaderState.encode(true, 2, 1024, 10, 20, 0, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 0, 0), "flags=2 gbuffer-only activates");
+        check(!nsb.isShadowActive(), "flags=2 isShadowActive false");
+        check(nsb.isGbufferActive(), "flags=2 isGbufferActive true");
+        checkEq("true:10:0", calls.get(calls.size() - 1), "flags=2 passes gbufFbo=10, shadowFbo=0");
+
+        // flags=7 (SHADOW|GBUFFERS|DEPTHTEX1) activates both.
+        ShaderState.encode(true, 7, 1024, 10, 20, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 0, 0), "flags=7 activates both");
+        check(nsb.isShadowActive() && nsb.isGbufferActive(), "flags=7 both active");
+        checkEq("true:10:20", calls.get(calls.size() - 1), "flags=7 passes both FBOs");
+
+        // Transitioning from flags=7 down to comp_only flags=8 disables target while keeping clouds suppressed.
+        ShaderState.encode(true, 8, 1024, 10, 20, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 0, 0), "flags=7 -> flags=8 disables target");
+        checkEq("false:0:0", calls.get(calls.size() - 1), "target disabled on comp_only transition");
+        check(!nsb.isGbufferActive() && !nsb.isShadowActive(), "both inactive after comp_only transition");
+        check(nsb.shouldSuppressVanillaClouds(), "clouds stay suppressed after comp_only transition");
+
+        // End-to-end with HostCoreRuntime.onShaderFrameBegin in comp_only flags=8 mode.
+        boolean prevClouds = MarrowBridge.suppressVanillaClouds;
+        Path tmp = Files.createTempDirectory("marrow-nsb-comp-only");
+        HostCoreRuntime rt = null;
+        try {
+            rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            rt.init(0x5678L);
+            backend.shaderStateResponse = pkt.clone();
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(rt.hostFrame().address());
+            check(!rt.gbufferBridge().isEnabled(), "runtime gbufferBridge stays disabled in comp_only flags=8");
+            check(MarrowBridge.shouldSkipVanillaClouds(), "MarrowBridge keeps clouds suppressed in comp_only flags=8");
+            checkEq(0, backend.setConfigCalls, "zero MSFU setConfig calls in comp_only flags=8");
+            rt.onShaderFrameEnd();
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            MarrowBridge.suppressVanillaClouds = prevClouds;
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static void testShadowPassInterceptionAndIntermediateTarget() throws Exception {
+        ClassLoader cl = ShaderShadowPassDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        final FakeShadowGl gl = new FakeShadowGl();
+        gl.drawFbo = 42;
+        gl.readFbo = 43;
+        gl.currentProgram = 9;
+        gl.viewport[2] = 1280;
+        gl.viewport[3] = 720;
+
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_SOLID, 51);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, 52);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_WATER, 54);
+        bridge.setEnabled(true);
+
+        ShaderShadowPassDriver driver = new ShaderShadowPassDriver();
+        driver.ensureTarget(gl, 1024);
+        final int shadowFbo = driver.target().shadowFbo();
+
+        // Bind 1.21.1 drawer.
+        List<RawSym> syms21 = new ArrayList<RawSym>();
+        addClass(syms21, ChunkDrawFactory.MC21_LEVEL_RENDERER, FakeLevelRenderer21.class);
+        addClass(syms21, ChunkDrawFactory.MC21_RENDER_TYPE, FakeRenderType21.class);
+        String rtDesc = "()L" + internalName(FakeRenderType21.class) + ";";
+        String matDesc = "L" + internalName(FakeMat4.class) + ";";
+        addMethod(syms21, ChunkDrawFactory.MC21_LEVEL_RENDERER,
+                ChunkDrawFactory.MC21_RENDER_SECTION_LAYER,
+                ChunkDrawFactory.MC21_RENDER_SECTION_LAYER_DESC,
+                "obfRenderLayer",
+                "(L" + internalName(FakeRenderType21.class) + ";DDD" + matDesc + matDesc + ")V");
+        addMethod(syms21, ChunkDrawFactory.MC21_RENDER_TYPE, "solid",
+                "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mSolid", rtDesc);
+        addMethod(syms21, ChunkDrawFactory.MC21_RENDER_TYPE, "cutoutMipped",
+                "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mCutMip", rtDesc);
+        addMethod(syms21, ChunkDrawFactory.MC21_RENDER_TYPE, "cutout",
+                "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mCut", rtDesc);
+        addMethod(syms21, ChunkDrawFactory.MC21_RENDER_TYPE, "translucent",
+                "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mTrans", rtDesc);
+        Mc21ChunkDrawer d21 = ChunkDrawFactory.bind21(SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, syms21)), cl, diag);
+
+        // execute() enters intercept window with intermediate capturedMainFbo == 42 and bypassDepth == 0 during draw.
+        final FakeLevelRenderer21 lr = new FakeLevelRenderer21();
+        final int[] checks = new int[] { 0 };
+        lr.onDraw = new Runnable() {
+            @Override public void run() {
+                check(bridge.isInterceptActive(), "interceptActive true inside Mc21 drawLayer");
+                checkEq(0, bridge.getBypassDepth(), "bypassDepth == 0 inside Mc21 drawLayer");
+                checkEq(42, bridge.getCapturedMainFbo(), "capturedMainFbo == intermediate 42");
+                checkEq(shadowFbo, bridge.getActiveStageFbo(), "activeStageFbo == shadowFbo");
+                checkEq(1024, gl.viewport[2], "shadow viewport w == 1024");
+                checkEq(1024, gl.viewport[3], "shadow viewport h == 1024");
+                checkEq(shadowFbo, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 42),
+                        "intermediate 42 redirected to shadowFbo");
+                int expectedProg = bridge.getCurrentStage() == ShaderGbufferBridge.STAGE_SHADOW_SOLID ? 51
+                        : (bridge.getCurrentStage() == ShaderGbufferBridge.STAGE_SHADOW_CUTOUT ? 52 : 54);
+                checkEq(expectedProg, bridge.interceptUseProgram(88), "vanilla 88 redirected to shadow stage prog");
+                checks[0]++;
+            }
+        };
+        check(d21.execute(driver, bridge, gl, lr, new FakeMat4("mv"), new FakeMat4("pr"), null),
+                "d21.execute succeeded");
+        checkEq(4, checks[0], "all 4 layers intercepted");
+        checkEq(1L, bridge.getInterceptStats().shadowPassesRun(), "shadowPassesRun == 1");
+        check(!bridge.isInterceptActive(), "interceptActive cleared after d21.execute");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth == 0 after d21.execute");
+        checkEq(42, gl.drawFbo, "intermediate drawFbo 42 restored");
+        checkEq(43, gl.readFbo, "readFbo 43 restored");
+        checkEq(9, gl.currentProgram, "program 9 restored");
+
+        // Standalone 10-arg drawLayer enters intercept window, increments shadowPassesRun, and restores on exception.
+        gl.drawFbo = 77;
+        lr.onDraw = new Runnable() {
+            @Override public void run() {
+                check(bridge.isInterceptActive(), "interceptActive true in standalone drawLayer");
+                checkEq(77, bridge.getCapturedMainFbo(), "capturedMainFbo == 77 in standalone drawLayer");
+                checkEq(51, bridge.getActiveStageProgram(), "activeStageProgram == 51");
+                throw new IllegalStateException("shadow layer boom");
+            }
+        };
+        boolean threw = false;
+        try {
+            d21.drawLayer(bridge, gl, ShaderGbufferBridge.STAGE_SHADOW_SOLID,
+                    lr, FakeRenderType21.mSolid(), 0.0, 0.0, 0.0, new FakeMat4("mv"), new FakeMat4("pr"));
+        } catch (RuntimeException expected) {
+            threw = true;
+        }
+        check(threw, "standalone drawLayer exception propagated");
+        checkEq(2L, bridge.getInterceptStats().shadowPassesRun(), "shadowPassesRun == 2");
+        check(!bridge.isInterceptActive(), "interceptActive false after standalone drawLayer throw");
+        check(!bridge.isInShadowPass(), "inShadowPass false after standalone drawLayer throw");
+        checkEq(77, gl.drawFbo, "drawFbo 77 restored after standalone drawLayer throw");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth 0 after standalone drawLayer throw");
+
+        // 1.7.10 and 26.1.2 standalone draw helpers also guard intercept window and restore in finally.
+        List<RawSym> syms17 = new ArrayList<RawSym>();
+        addClass(syms17, ChunkDrawFactory.MC17_RENDER_GLOBAL, FakeRenderGlobal17.class);
+        addMethod(syms17, ChunkDrawFactory.MC17_RENDER_GLOBAL,
+                ChunkDrawFactory.MC17_RENDER_ALL_RENDER_LISTS,
+                ChunkDrawFactory.MC17_RENDER_ALL_RENDER_LISTS_DESC,
+                "obfRenderLists", "(ID)V");
+        Mc17ChunkDrawer d17 = ChunkDrawFactory.bind17(SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, syms17)), cl, diag);
+        FakeRenderGlobal17 rg = new FakeRenderGlobal17();
+        rg.onDraw = new Runnable() {
+            @Override public void run() {
+                check(bridge.isInterceptActive(), "1.7.10 standalone interceptActive true");
+                checkEq(77, bridge.getCapturedMainFbo(), "1.7.10 capturedMainFbo == 77");
+                checkEq(51, bridge.getActiveStageProgram(), "1.7.10 activeStageProgram == 51");
+            }
+        };
+        d17.drawPass(bridge, gl, ShaderGbufferBridge.STAGE_SHADOW_SOLID, rg, 0, 0.5);
+        check(!bridge.isInterceptActive(), "1.7.10 standalone restored");
+        checkEq(3L, bridge.getInterceptStats().shadowPassesRun(), "shadowPassesRun == 3");
+
+        List<RawSym> syms26 = new ArrayList<RawSym>();
+        addClass(syms26, ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER, FakeChunkSections26.class);
+        addClass(syms26, ChunkDrawFactory.MC26_CHUNK_SECTION_LAYER_GROUP, FakeLayerGroup26.class);
+        addMethod(syms26, ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER,
+                ChunkDrawFactory.MC26_RENDER_GROUP,
+                ChunkDrawFactory.MC26_RENDER_GROUP_DESC,
+                "renderGroup",
+                "(L" + internalName(FakeLayerGroup26.class) + ";L" + internalName(FakeSampler26.class) + ";)V");
+        Mc26ChunkDrawer d26 = ChunkDrawFactory.bind26(SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, syms26)), cl, diag);
+        FakeChunkSections26 cs = new FakeChunkSections26();
+        cs.onDraw = new Runnable() {
+            @Override public void run() {
+                check(bridge.isInterceptActive(), "26.1.2 standalone interceptActive true");
+                checkEq(77, bridge.getCapturedMainFbo(), "26.1.2 capturedMainFbo == 77");
+                checkEq(54, bridge.getActiveStageProgram(), "26.1.2 activeStageProgram == 54");
+            }
+        };
+        d26.drawGroup(bridge, gl, ShaderGbufferBridge.STAGE_SHADOW_WATER, cs, FakeLayerGroup26.TRANSLUCENT, new FakeSampler26());
+        check(!bridge.isInterceptActive(), "26.1.2 standalone restored");
+        checkEq(4L, bridge.getInterceptStats().shadowPassesRun(), "shadowPassesRun == 4");
+
+        // Inside an active frame with main FBO 7 and gbuffer FBO 10, shadow pass preserves capturedMainFbo == 7.
+        gl.drawFbo = 7;
+        bridge.setGbufferFbo(10);
+        bridge.beginFrame();
+        checkEq(10, gl.drawFbo, "frame bound gbufferFbo 10");
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                checkEq(7, bridge.getCapturedMainFbo(), "in-frame shadow pass preserves main FBO 7");
+                checkEq(shadowFbo, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 7),
+                        "main FBO 7 redirected to shadowFbo inside frame");
+            }
+        }, null, null, null), "in-frame shadow pass succeeded");
+        checkEq(7, bridge.getCapturedMainFbo(), "capturedMainFbo restored to 7 after shadow pass");
+        checkEq(10, gl.drawFbo, "gbufferFbo 10 restored after shadow pass");
+        bridge.endFrame();
+        checkEq(7, gl.drawFbo, "main FBO 7 restored after endFrame");
+
+        driver.destroyTarget(gl);
     }
 
     // -----------------------------------------------------------------------
@@ -1585,8 +1850,10 @@ public final class ShaderShadowPassDriverTest {
 
     public static final class FakeRenderGlobal17 {
         final List<String> calls = new ArrayList<String>();
+        Runnable onDraw;
         public void obfRenderLists(int pass, double pt) {
             calls.add("pass=" + pass + ":pt=" + pt);
+            if (onDraw != null) { onDraw.run(); }
         }
     }
 
@@ -1610,9 +1877,11 @@ public final class ShaderShadowPassDriverTest {
 
     public static final class FakeLevelRenderer21 {
         final List<String> calls = new ArrayList<String>();
+        Runnable onDraw;
         @SuppressWarnings("unused")
         private void obfRenderLayer(FakeRenderType21 rt, double x, double y, double z, FakeMat4 mv, FakeMat4 pr) {
             calls.add(rt.name + "@" + x + "," + y + "," + z + ":" + mv.label + ":" + pr.label);
+            if (onDraw != null) { onDraw.run(); }
         }
     }
 
@@ -1620,8 +1889,10 @@ public final class ShaderShadowPassDriverTest {
     public static final class FakeSampler26 {}
     public static final class FakeChunkSections26 {
         final List<String> calls = new ArrayList<String>();
+        Runnable onDraw;
         public void renderGroup(FakeLayerGroup26 group, FakeSampler26 sampler) {
             calls.add(group.name());
+            if (onDraw != null) { onDraw.run(); }
         }
     }
 

@@ -32,6 +32,88 @@ import java.util.Objects;
  *
  * <p>Pure Java 8 with zero compile-time references to OpenGL bindings,
  * Minecraft classes, or third-party mod loaders.
+ *
+ * <h2>Verified Interceptor Hook Reference (Wave 13b Patch Plans)</h2>
+ * <p>Descriptors below were verified with read-only {@code javap -p -s} against the
+ * official client JARs and cross-checked against {@code packages/core/mappings/builtin.blood}.
+ * Only Mojang/canonical names are listed here; runtime resolution always goes through
+ * {@link SymbolTable}.
+ *
+ * <h3>Minecraft 1.21.1</h3>
+ * <ul>
+ *   <li>{@code com/mojang/blaze3d/platform/GlStateManager._glUseProgram (I)V}:
+ *       public static, unobfuscated, unmapped in {@code builtin.blood}. Delegates directly
+ *       to {@code GL20.glUseProgram(I)V}. Primary {@link #interceptUseProgram(int)} hook.</li>
+ *   <li>{@code com/mojang/blaze3d/platform/GlStateManager._glBindFramebuffer (II)V}:
+ *       public static, unobfuscated, unmapped in {@code builtin.blood}. Delegates directly
+ *       to {@code GL30.glBindFramebuffer(II)V}. Primary {@link #interceptBindFramebuffer(int, int)} hook.</li>
+ *   <li>{@code com/mojang/blaze3d/shaders/ProgramManager.glUseProgram (I)V}:
+ *       public static, unmapped in {@code builtin.blood}. Forwards straight to
+ *       {@code GlStateManager._glUseProgram(I)V}.</li>
+ *   <li>{@code com/mojang/blaze3d/pipeline/RenderTarget.bindWrite (Z)V}:
+ *       public virtual, mapped in {@code builtin.blood} (with field {@code frameBufferId: I}
+ *       and {@code unbindWrite ()V}). Dispatches to private {@code _bindWrite (Z)V}
+ *       (unmapped), which calls {@code GlStateManager._glBindFramebuffer(0x8D40, frameBufferId)}
+ *       and resets the viewport when the boolean argument is {@code true}. Use
+ *       {@link #shouldSuppressBindWrite(int)} to avoid both FBO hijack and viewport reset.</li>
+ *   <li>{@code net/minecraft/client/renderer/ShaderInstance.apply ()V}:
+ *       public virtual, mapped in {@code builtin.blood} (with {@code clear ()V},
+ *       {@code getId ()I}, {@code getName ()Ljava/lang/String;}). Caches the last program ID
+ *       in a static field and calls {@code ProgramManager.glUseProgram(id)} only on change.</li>
+ *   <li>{@code net/minecraft/client/renderer/RenderStateShard.setupRenderState ()V}:
+ *       public virtual, unmapped in {@code builtin.blood}; inherited without override by
+ *       {@code net/minecraft/client/renderer/RenderType} (class mapped in {@code builtin.blood}).
+ *       Invoked at bytecode offset 4 of
+ *       {@code LevelRenderer.renderSectionLayer (Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V}
+ *       (private virtual, mapped in {@code builtin.blood}).</li>
+ *   <li>{@code net/minecraft/client/renderer/LevelRenderer.renderClouds (Lcom/mojang/blaze3d/vertex/PoseStack;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FDDD)V}:
+ *       mapped in {@code builtin.blood}. Cloud suppression veto target.</li>
+ * </ul>
+ *
+ * <h3>Minecraft 26.1.2 (unobfuscated)</h3>
+ * <ul>
+ *   <li>{@code com/mojang/blaze3d/opengl/GlStateManager._glUseProgram (I)V}:
+ *       public static, unmapped in {@code builtin.blood} (moved from {@code platform} to
+ *       {@code opengl} package). Delegates directly to {@code GL20.glUseProgram(I)V}.</li>
+ *   <li>{@code com/mojang/blaze3d/opengl/GlStateManager._glBindFramebuffer (II)V}:
+ *       public static, unmapped in {@code builtin.blood}. Caches static {@code readFbo} and
+ *       {@code writeFbo} fields and splits {@code 0x8D40} into separate {@code GL_READ_FRAMEBUFFER}
+ *       ({@code 0x8CA8}) and {@code GL_DRAW_FRAMEBUFFER} ({@code 0x8CA9}) binds.</li>
+ *   <li>{@code com/mojang/blaze3d/pipeline/RenderTarget}:
+ *       mapped in {@code builtin.blood} ({@code width}, {@code height}, {@code resize (II)V},
+ *       {@code getColorTexture}, {@code getDepthTexture}). Has no {@code bindWrite} method;
+ *       render passes bind {@code GpuTextureView} targets through {@code GlCommandEncoder}.</li>
+ *   <li>{@code com/mojang/blaze3d/opengl/GlCommandEncoder.createRenderPass} and
+ *       {@code trySetup (Lcom/mojang/blaze3d/opengl/GlRenderPass;Ljava/util/Collection;)Z}:
+ *       mapped in {@code builtin.blood}. {@code trySetup} caches {@code lastProgram: GlProgram}
+ *       before calling {@code GlStateManager._glUseProgram(I)V}; {@code createRenderPass}
+ *       calls {@code GlStateManager._glBindFramebuffer(II)V}.</li>
+ *   <li>{@code com/mojang/blaze3d/opengl/GlProgram.getProgramId ()I}:
+ *       mapped in {@code builtin.blood} (replaces {@code ShaderInstance}).</li>
+ *   <li>{@code net/minecraft/client/renderer/rendertype/RenderType}:
+ *       unmapped in {@code builtin.blood} (moved into {@code rendertype} package; holds
+ *       {@code RenderSetup} and {@code RenderPipeline}, no {@code setupRenderState} method).</li>
+ *   <li>{@code net/minecraft/client/renderer/CloudRenderer.render (ILnet/minecraft/client/CloudStatus;FILnet/minecraft/world/phys/Vec3;JF)V}:
+ *       mapped in {@code builtin.blood}. Cloud suppression veto target.</li>
+ * </ul>
+ *
+ * <h3>Minecraft 1.7.10</h3>
+ * <ul>
+ *   <li>{@code net/minecraft/client/shader/Framebuffer.bindFramebuffer (Z)V}:
+ *       public virtual, mapped in {@code builtin.blood} (with field {@code framebufferObject: I}
+ *       and {@code unbindFramebuffer ()V}). Calls {@code OpenGlHelper.glBindFramebuffer} and
+ *       optionally resets the viewport.</li>
+ *   <li>{@code net/minecraft/client/renderer/OpenGlHelper.glUseProgram (I)V}:
+ *       public static, unmapped in {@code builtin.blood}. Dispatches to
+ *       {@code ARBShaderObjects.glUseProgramObjectARB} or {@code GL20.glUseProgram}.</li>
+ *   <li>{@code net/minecraft/client/renderer/OpenGlHelper.glBindFramebuffer (II)V}:
+ *       public static, unmapped in {@code builtin.blood}. Dispatches to {@code GL30},
+ *       {@code ARBFramebufferObject}, or {@code EXTFramebufferObject}.</li>
+ *   <li>{@code GlStateManager}, {@code ShaderInstance}, and {@code RenderType} do not exist
+ *       in 1.7.10 (fixed-function OpenGL plus {@code OpenGlHelper}).</li>
+ *   <li>{@code net/minecraft/client/renderer/RenderGlobal.renderClouds (F)V}:
+ *       mapped in {@code builtin.blood}. Cloud suppression veto target.</li>
+ * </ul>
  */
 public final class ShaderGbufferBridge {
 
@@ -216,6 +298,9 @@ public final class ShaderGbufferBridge {
     // -----------------------------------------------------------------------
 
     private volatile boolean enabled;
+    private volatile boolean interceptActive;
+    private volatile boolean pendingDisableRestore;
+    private volatile Thread frameThread;
 
     private final GlCallbacks gl;
     private final ShaderFrameUniforms uniforms;
@@ -277,6 +362,26 @@ public final class ShaderGbufferBridge {
     private boolean hasSavedShadowViewport;
 
     private int savedStageProgram;
+    private int savedStageFbo;
+    private int savedStageReadFbo;
+    private final int[] savedStageViewport = new int[4];
+    private boolean hasSavedStageFbo;
+    private boolean hasSavedStageViewport;
+    private boolean stageUsedCustomDrawBuffers;
+
+    private int activeStageProgram;
+    private int activeStageFbo;
+    private int activeStageResolved = STAGE_NONE;
+    private int capturedMainFbo;
+    private int prevShadowCapturedMainFbo;
+    private boolean hasPrevShadowCapturedMainFbo;
+    private int bypassDepth;
+    private int uniformsReappliedProgram;
+    private boolean geometryDrawnThisFrame;
+    private long redirectedPrograms;
+    private long redirectedFbos;
+    private long shadowPassesRun;
+    private long gbufferPhasesRun;
 
     /**
      * Creates a disabled bridge with a fresh {@link ShaderFrameUniforms} instance.
@@ -789,25 +894,98 @@ public final class ShaderGbufferBridge {
     }
 
     /**
-     * Enables or disables the bridge. When disabled, every frame, shadow, and
-     * stage hook exits immediately on a single {@code volatile} read with zero
-     * OpenGL calls and zero allocations.
+     * Disables the bridge, restores any active frame/shadow/stage OpenGL bindings on the
+     * owning render thread, clears {@code interceptActive}, and resets
+     * {@code geometryDrawnThisFrame}.
+     */
+    public void applyDisabled() {
+        setEnabled(false);
+    }
+
+    /**
+     * Enables or disables the bridge. When disabled while idle, makes zero OpenGL calls
+     * and zero allocations. When disabled mid-frame (or during an active shadow pass or
+     * stage) on the owning render thread, restores saved framebuffers, viewport, and
+     * program before clearing flags so host OpenGL bindings are never left stranded. If
+     * called from a different thread while active, clears {@code enabled} and
+     * {@code interceptActive} immediately and defers OpenGL restoration to the owning
+     * thread's matching {@code end*} call.
      */
     public void setEnabled(boolean enabled) {
-        this.enabled = enabled;
         if (!enabled) {
-            inFrame = false;
-            inShadowPass = false;
-            currentStage = STAGE_NONE;
-            currentProgram = 0;
-            sawOpaqueStageThisFrame = false;
-            depthtex1CopiedThisFrame = false;
-            depthtex1BlitFailuresThisFrame = 0;
-            depthtex1BlitWarnedThisFrame = false;
-            hasSavedFrameViewport = false;
-            hasSavedShadowViewport = false;
-            activeGbufferFbo = 0;
+            interceptActive = false;
+            activeStageProgram = 0;
+            activeStageFbo = 0;
+            activeStageResolved = STAGE_NONE;
+            uniformsReappliedProgram = 0;
+            geometryDrawnThisFrame = false;
+            if (inFrame || inShadowPass || currentStage != STAGE_NONE) {
+                Thread owner = this.frameThread;
+                if (owner == null || owner == Thread.currentThread()) {
+                    unwindActiveStateOnDisable();
+                } else {
+                    this.pendingDisableRestore = true;
+                    this.enabled = false;
+                    logWarn(diag, "GBUFFER_DISABLE_OFF_THREAD",
+                            "setEnabled(false) called off the active render thread; deferring GL restore");
+                    return;
+                }
+            }
+            this.enabled = false;
+            this.pendingDisableRestore = false;
+            clearAllStateFlags();
+            return;
         }
+        this.pendingDisableRestore = false;
+        this.enabled = true;
+    }
+
+    private void unwindActiveStateOnDisable() {
+        this.pendingDisableRestore = true;
+        try {
+            if (inFrame) {
+                endFrame();
+            } else if (inShadowPass) {
+                endShadowPass();
+            } else if (currentStage != STAGE_NONE) {
+                endStage();
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(diag, "GBUFFER_DISABLE_RESTORE_FAILED",
+                    "Failed restoring GL state while disabling ShaderGbufferBridge: " + t);
+        } finally {
+            this.pendingDisableRestore = false;
+        }
+    }
+
+    private void clearAllStateFlags() {
+        inFrame = false;
+        inShadowPass = false;
+        currentStage = STAGE_NONE;
+        currentProgram = 0;
+        sawOpaqueStageThisFrame = false;
+        depthtex1CopiedThisFrame = false;
+        depthtex1BlitFailuresThisFrame = 0;
+        depthtex1BlitWarnedThisFrame = false;
+        hasSavedFrameViewport = false;
+        hasSavedShadowViewport = false;
+        hasSavedStageFbo = false;
+        hasSavedStageViewport = false;
+        stageUsedCustomDrawBuffers = false;
+        activeGbufferFbo = 0;
+        interceptActive = false;
+        activeStageProgram = 0;
+        activeStageFbo = 0;
+        activeStageResolved = STAGE_NONE;
+        capturedMainFbo = 0;
+        prevShadowCapturedMainFbo = 0;
+        hasPrevShadowCapturedMainFbo = false;
+        uniformsReappliedProgram = 0;
+        geometryDrawnThisFrame = false;
+        frameThread = null;
     }
 
     /** Returns the reusable per-frame uniform snapshot owned by this bridge. */
@@ -832,6 +1010,11 @@ public final class ShaderGbufferBridge {
             throw new IllegalArgumentException("gbufferFbo must be non-negative: " + gbufferFbo);
         }
         this.gbufferFbo = gbufferFbo;
+    }
+
+    /** Returns the configured MRT G-buffer framebuffer handle ({@code 0} if unset). */
+    public int getGbufferFbo() {
+        return gbufferFbo;
     }
 
     /** Sets the framebuffer owning the {@code depthtex1} pre-translucent depth attachment. */
@@ -883,6 +1066,7 @@ public final class ShaderGbufferBridge {
         depthScratchFboFailed = false;
         invalidateUniformLocationCache();
         if (scratch > 0) {
+            bypassDepth++;
             try {
                 gl.deleteFramebuffer(scratch);
             } catch (Throwable t) {
@@ -891,6 +1075,8 @@ public final class ShaderGbufferBridge {
                 }
                 logWarn(diag, "GBUFFER_SCRATCH_FBO_DELETE_FAILED",
                         "deleteFramebuffer(" + scratch + ") failed: " + t);
+            } finally {
+                bypassDepth--;
             }
         }
     }
@@ -901,6 +1087,11 @@ public final class ShaderGbufferBridge {
             throw new IllegalArgumentException("shadowFbo must be non-negative: " + shadowFbo);
         }
         this.shadowFbo = shadowFbo;
+    }
+
+    /** Returns the configured shadow pass framebuffer handle ({@code 0} if unset). */
+    public int getShadowFbo() {
+        return shadowFbo;
     }
 
     /** Sets the square shadow map resolution in texels (typically 1024, 2048, or 4096). */
@@ -1060,10 +1251,15 @@ public final class ShaderGbufferBridge {
         this.chunkOffset[1] = sy;
         this.chunkOffset[2] = sz;
         if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
-            int slot = resolveUniformCacheSlot(currentProgram);
-            int loc = cachedLocChunkOffset[slot];
-            if (loc >= 0) {
-                gl.uniform3f(loc, sx, sy, sz);
+            bypassDepth++;
+            try {
+                int slot = resolveUniformCacheSlot(currentProgram);
+                int loc = cachedLocChunkOffset[slot];
+                if (loc >= 0) {
+                    gl.uniform3f(loc, sx, sy, sz);
+                }
+            } finally {
+                bypassDepth--;
             }
         }
     }
@@ -1087,10 +1283,15 @@ public final class ShaderGbufferBridge {
         float safe = sanitizeFinite(ref);
         this.uniforms.alphaTestRef = safe;
         if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
-            int slot = resolveUniformCacheSlot(currentProgram);
-            int loc = cachedLocAlphaTestRef[slot];
-            if (loc >= 0) {
-                gl.uniform1f(loc, safe);
+            bypassDepth++;
+            try {
+                int slot = resolveUniformCacheSlot(currentProgram);
+                int loc = cachedLocAlphaTestRef[slot];
+                if (loc >= 0) {
+                    gl.uniform1f(loc, safe);
+                }
+            } finally {
+                bypassDepth--;
             }
         }
     }
@@ -1114,10 +1315,15 @@ public final class ShaderGbufferBridge {
         this.uniforms.entityColor[2] = sb;
         this.uniforms.entityColor[3] = sa;
         if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
-            int slot = resolveUniformCacheSlot(currentProgram);
-            int loc = cachedLocEntityColor[slot];
-            if (loc >= 0) {
-                gl.uniform4f(loc, sr, sg, sb, sa);
+            bypassDepth++;
+            try {
+                int slot = resolveUniformCacheSlot(currentProgram);
+                int loc = cachedLocEntityColor[slot];
+                if (loc >= 0) {
+                    gl.uniform4f(loc, sr, sg, sb, sa);
+                }
+            } finally {
+                bypassDepth--;
             }
         }
     }
@@ -1129,10 +1335,15 @@ public final class ShaderGbufferBridge {
     public void setEntityId(int entityId) {
         this.entityId = entityId;
         if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
-            int slot = resolveUniformCacheSlot(currentProgram);
-            int loc = cachedLocEntityId[slot];
-            if (loc >= 0) {
-                gl.uniform1i(loc, entityId);
+            bypassDepth++;
+            try {
+                int slot = resolveUniformCacheSlot(currentProgram);
+                int loc = cachedLocEntityId[slot];
+                if (loc >= 0) {
+                    gl.uniform1i(loc, entityId);
+                }
+            } finally {
+                bypassDepth--;
             }
         }
     }
@@ -1190,6 +1401,296 @@ public final class ShaderGbufferBridge {
         return depthtex1BlitFailuresThisFrame;
     }
 
+    /**
+     * Returns {@code true} strictly while inside an active stage/phase or shadow pass
+     * window and {@code activeStageProgram > 0 || activeStageFbo > 0}.
+     */
+    public boolean isInterceptActive() {
+        return interceptActive;
+    }
+
+    /** Returns the active stage shader program ID targeted by {@link #interceptUseProgram(int)}. */
+    public int getActiveStageProgram() {
+        return activeStageProgram;
+    }
+
+    /** Returns the active stage FBO handle targeted by {@link #interceptBindFramebuffer(int, int)}. */
+    public int getActiveStageFbo() {
+        return activeStageFbo;
+    }
+
+    int getActiveStageResolved() {
+        return activeStageResolved;
+    }
+
+    /** Returns the host draw framebuffer captured when the active frame/pass/stage began. */
+    public int getCapturedMainFbo() {
+        return capturedMainFbo;
+    }
+
+    /** Returns {@code true} when internal OpenGL bypass depth is currently positive. */
+    public boolean isBypassActive() {
+        return bypassDepth > 0;
+    }
+
+    /** Returns the current re-entrant internal OpenGL bypass nesting depth. */
+    public int getBypassDepth() {
+        return bypassDepth;
+    }
+
+    /** Increments the re-entrant bypass counter so internal GL calls are not intercepted. */
+    public void beginBypass() {
+        bypassDepth++;
+    }
+
+    /** Decrements the re-entrant bypass counter paired with {@link #beginBypass()}. */
+    public void endBypass() {
+        if (bypassDepth > 0) {
+            bypassDepth--;
+        }
+    }
+
+    /** Returns {@code true} if at least one vanilla program bind was redirected this frame. */
+    public boolean isGeometryDrawnThisFrame() {
+        return geometryDrawnThisFrame;
+    }
+
+    /** Returns {@link #isGeometryDrawnThisFrame()} and clears the flag to {@code false}. */
+    public boolean consumeGeometryDrawnThisFrame() {
+        boolean drawn = geometryDrawnThisFrame;
+        geometryDrawnThisFrame = false;
+        return drawn;
+    }
+
+    /** Returns an immutable snapshot of cumulative interception and pass counters. */
+    public InterceptStats getInterceptStats() {
+        return new InterceptStats(redirectedPrograms, redirectedFbos, shadowPassesRun, gbufferPhasesRun);
+    }
+
+    /** Resets cumulative interception and pass counters to zero. */
+    public void resetInterceptStats() {
+        redirectedPrograms = 0L;
+        redirectedFbos = 0L;
+        shadowPassesRun = 0L;
+        gbufferPhasesRun = 0L;
+    }
+
+    /**
+     * Intercepts a vanilla {@code glUseProgram(vanillaProgram)} call. Fast path exits on
+     * a single {@code volatile} read so HotSpot inlines it cleanly when inactive.
+     */
+    public int interceptUseProgram(int vanillaProgram) {
+        if (!interceptActive) {
+            return vanillaProgram;
+        }
+        return interceptUseProgramSlow(vanillaProgram);
+    }
+
+    private int interceptUseProgramSlow(int vanillaProgram) {
+        if (bypassDepth > 0) {
+            return vanillaProgram;
+        }
+        if (vanillaProgram == 0) {
+            currentProgram = 0;
+            uniformsReappliedProgram = 0;
+            return 0;
+        }
+        int target = activeStageProgram;
+        if (target <= 0) {
+            return vanillaProgram;
+        }
+        redirectedPrograms++;
+        geometryDrawnThisFrame = true;
+        reapplyUniformsIfNeeded(target);
+        return target;
+    }
+
+    private void reapplyUniformsIfNeeded(int program) {
+        if (uniformsReappliedProgram == program) {
+            return;
+        }
+        if (!isGbufferStage(currentStage)) {
+            uniformsReappliedProgram = program;
+            return;
+        }
+        bypassDepth++;
+        try {
+            if (currentProgram != program) {
+                gl.useProgram(program);
+                currentProgram = program;
+            }
+            uploadGbufferUniforms(program, currentStage, activeStageResolved);
+            uniformsReappliedProgram = program;
+        } finally {
+            bypassDepth--;
+        }
+    }
+
+    /**
+     * Intercepts a vanilla {@code glBindFramebuffer(target, vanillaFbo)} call. Redirects
+     * only {@code GL_FRAMEBUFFER} ({@code 0x8D40}) and {@code GL_DRAW_FRAMEBUFFER}
+     * ({@code 0x8CA9}) binds targeting {@code capturedMainFbo}; unrelated offscreen scratch
+     * FBOs and {@code GL_READ_FRAMEBUFFER} binds pass through unchanged.
+     */
+    public int interceptBindFramebuffer(int target, int vanillaFbo) {
+        if (!interceptActive) {
+            return vanillaFbo;
+        }
+        return interceptBindFramebufferSlow(target, vanillaFbo);
+    }
+
+    private int interceptBindFramebufferSlow(int target, int vanillaFbo) {
+        if (bypassDepth > 0 || activeStageFbo <= 0) {
+            return vanillaFbo;
+        }
+        if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER) {
+            return vanillaFbo;
+        }
+        if (vanillaFbo == capturedMainFbo && activeStageFbo != capturedMainFbo) {
+            redirectedFbos++;
+            return activeStageFbo;
+        }
+        return vanillaFbo;
+    }
+
+    /**
+     * Returns {@code true} when a vanilla {@code RenderTarget.bindWrite} (or 1.7.10
+     * {@code Framebuffer.bindFramebuffer}) call for {@code vanillaFbo} should be suppressed
+     * because an active stage/shadow FBO owns the main draw target.
+     */
+    public boolean shouldSuppressBindWrite(int vanillaFbo) {
+        if (!interceptActive) {
+            return false;
+        }
+        return shouldSuppressBindWriteSlow(vanillaFbo);
+    }
+
+    private boolean shouldSuppressBindWriteSlow(int vanillaFbo) {
+        if (bypassDepth > 0 || activeStageFbo <= 0) {
+            return false;
+        }
+        if (vanillaFbo == capturedMainFbo && activeStageFbo != capturedMainFbo) {
+            redirectedFbos++;
+            return true;
+        }
+        return false;
+    }
+
+    void ensureShadowInterceptWindow(int fbo, int stage) {
+        int resolvedFbo = fbo > 0 ? fbo : shadowFbo;
+        int resolvedStage = isValidStage(stage) ? resolveStageId(stage, stagePrograms) : STAGE_NONE;
+        int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
+        activeStageFbo = resolvedFbo;
+        activeStageProgram = prog;
+        activeStageResolved = resolvedStage;
+        uniformsReappliedProgram = 0;
+        interceptActive = resolvedFbo > 0 || prog > 0;
+    }
+
+    void restoreInterceptWindow(int prevFbo, int prevProg, int prevResolved, boolean prevIntercept) {
+        activeStageFbo = prevFbo;
+        activeStageProgram = prevProg;
+        activeStageResolved = prevResolved;
+        uniformsReappliedProgram = 0;
+        interceptActive = prevIntercept && (prevFbo > 0 || prevProg > 0);
+    }
+
+    /** Alias for {@link #beginStage(int)} matching patch-plan phase hook terminology. */
+    public int beginPhase(int stage) {
+        return beginStage(stage);
+    }
+
+    /**
+     * Classifies {@code renderTypeName} via {@link #classifyRenderTypeName(String, boolean)}
+     * (honoring {@link #isInShadowPass()}) and enters the resolved stage.
+     *
+     * @return the resolved OpenGL program ID ({@code > 0}), or {@code 0} when disabled or ignored.
+     */
+    public int beginRenderType(String renderTypeName) {
+        if (!enabled) {
+            return 0;
+        }
+        int stage = classifyRenderTypeName(renderTypeName, inShadowPass);
+        return stage == STAGE_NONE ? 0 : beginStage(stage);
+    }
+
+    /** Alias for {@link #endStage()} matching patch-plan phase hook terminology. */
+    public void endPhase() {
+        endStage();
+    }
+
+    /** Immutable snapshot of cumulative {@link ShaderGbufferBridge} interception counters. */
+    public static final class InterceptStats {
+        /** Number of vanilla {@code glUseProgram} calls redirected to an active stage program. */
+        public final long redirectedPrograms;
+        /** Number of vanilla main-target framebuffer binds redirected or suppressed. */
+        public final long redirectedFbos;
+        /** Number of shadow passes entered via {@link #beginShadowPass()}. */
+        public final long shadowPassesRun;
+        /** Number of G-buffer phases entered with interception active. */
+        public final long gbufferPhasesRun;
+
+        /** Creates an immutable interception statistics snapshot. */
+        public InterceptStats(
+                long redirectedPrograms,
+                long redirectedFbos,
+                long shadowPassesRun,
+                long gbufferPhasesRun) {
+            this.redirectedPrograms = redirectedPrograms;
+            this.redirectedFbos = redirectedFbos;
+            this.shadowPassesRun = shadowPassesRun;
+            this.gbufferPhasesRun = gbufferPhasesRun;
+        }
+
+        public long redirectedPrograms() {
+            return redirectedPrograms;
+        }
+
+        public long redirectedFbos() {
+            return redirectedFbos;
+        }
+
+        public long shadowPassesRun() {
+            return shadowPassesRun;
+        }
+
+        public long gbufferPhasesRun() {
+            return gbufferPhasesRun;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof InterceptStats)) {
+                return false;
+            }
+            InterceptStats other = (InterceptStats) obj;
+            return redirectedPrograms == other.redirectedPrograms
+                    && redirectedFbos == other.redirectedFbos
+                    && shadowPassesRun == other.shadowPassesRun
+                    && gbufferPhasesRun == other.gbufferPhasesRun;
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Long.hashCode(redirectedPrograms);
+            result = 31 * result + Long.hashCode(redirectedFbos);
+            result = 31 * result + Long.hashCode(shadowPassesRun);
+            result = 31 * result + Long.hashCode(gbufferPhasesRun);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "InterceptStats{redirectedPrograms=" + redirectedPrograms
+                    + ", redirectedFbos=" + redirectedFbos
+                    + ", shadowPassesRun=" + shadowPassesRun
+                    + ", gbufferPhasesRun=" + gbufferPhasesRun + '}';
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Stage transition state machine
     // -----------------------------------------------------------------------
@@ -1197,7 +1698,9 @@ public final class ShaderGbufferBridge {
     /**
      * Begins a shader-wrapped frame, saving the host framebuffer, program, and
      * viewport, binding {@code gbufferFbo} when configured, and resetting
-     * per-frame stage and {@code depthtex1} flags.
+     * per-frame stage and {@code depthtex1} flags. If binding fails after mutating
+     * OpenGL state, restores the saved read/draw framebuffers and resets frame state
+     * before rethrowing.
      */
     public void beginFrame() {
         if (!enabled) {
@@ -1207,40 +1710,68 @@ public final class ShaderGbufferBridge {
             logWarn(diag, "GBUFFER_FRAME_REENTRANT", "beginFrame called while already inside a frame");
             return;
         }
-        savedFrameFbo = gl.getBoundFramebuffer();
-        savedFrameReadFbo = gl.getBoundReadFramebuffer();
-        savedFrameProgram = gl.getBoundProgram();
-        currentProgram = savedFrameProgram;
+        bypassDepth++;
+        try {
+            savedFrameFbo = gl.getBoundFramebuffer();
+            savedFrameReadFbo = gl.getBoundReadFramebuffer();
+            savedFrameProgram = gl.getBoundProgram();
+            currentProgram = savedFrameProgram;
 
-        if (gl.getViewport(savedFrameViewport)) {
-            if (savedFrameViewport[2] > 0 && savedFrameViewport[3] > 0) {
-                viewportWidth = savedFrameViewport[2];
-                viewportHeight = savedFrameViewport[3];
+            if (gl.getViewport(savedFrameViewport)) {
+                if (savedFrameViewport[2] > 0 && savedFrameViewport[3] > 0) {
+                    viewportWidth = savedFrameViewport[2];
+                    viewportHeight = savedFrameViewport[3];
+                }
+            } else {
+                savedFrameViewport[0] = 0;
+                savedFrameViewport[1] = 0;
+                savedFrameViewport[2] = viewportWidth;
+                savedFrameViewport[3] = viewportHeight;
             }
-        } else {
-            savedFrameViewport[0] = 0;
-            savedFrameViewport[1] = 0;
-            savedFrameViewport[2] = viewportWidth;
-            savedFrameViewport[3] = viewportHeight;
-        }
-        hasSavedFrameViewport = true;
-        uniforms.setViewport(viewportWidth, viewportHeight);
+            hasSavedFrameViewport = true;
+            uniforms.setViewport(viewportWidth, viewportHeight);
 
-        // Mark active before mutating GL state so a try/finally endFrame always restores.
-        inFrame = true;
-        inShadowPass = false;
-        currentStage = STAGE_NONE;
-        sawOpaqueStageThisFrame = false;
-        depthtex1CopiedThisFrame = false;
-        depthtex1BlitFailuresThisFrame = 0;
-        depthtex1BlitWarnedThisFrame = false;
+            inFrame = true;
+            inShadowPass = false;
+            currentStage = STAGE_NONE;
+            sawOpaqueStageThisFrame = false;
+            depthtex1CopiedThisFrame = false;
+            depthtex1BlitFailuresThisFrame = 0;
+            depthtex1BlitWarnedThisFrame = false;
+            geometryDrawnThisFrame = false;
+            stageUsedCustomDrawBuffers = false;
+            capturedMainFbo = savedFrameFbo;
+            activeStageProgram = 0;
+            activeStageFbo = 0;
+            activeStageResolved = STAGE_NONE;
+            uniformsReappliedProgram = 0;
+            interceptActive = false;
+            frameThread = Thread.currentThread();
 
-        activeGbufferFbo = gbufferFbo > 0 ? gbufferFbo : savedFrameFbo;
-        if (gbufferFbo > 0 && (gbufferFbo != savedFrameFbo || gbufferFbo != savedFrameReadFbo)) {
-            gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
-        }
-        if (defaultDrawBuffers != null && gbufferFbo > 0) {
-            gl.drawBuffers(defaultDrawBuffers);
+            activeGbufferFbo = gbufferFbo > 0 ? gbufferFbo : savedFrameFbo;
+            boolean boundGbuffer = false;
+            try {
+                if (gbufferFbo > 0 && (gbufferFbo != savedFrameFbo || gbufferFbo != savedFrameReadFbo)) {
+                    gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
+                    boundGbuffer = true;
+                }
+                if (defaultDrawBuffers != null && gbufferFbo > 0) {
+                    gl.drawBuffers(defaultDrawBuffers);
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    clearAllStateFlags();
+                    throw (VirtualMachineError) t;
+                }
+                Throwable err = t;
+                if (boundGbuffer || gbufferFbo > 0) {
+                    err = restoreReadDrawFramebuffers("beginFrame", savedFrameReadFbo, savedFrameFbo, err);
+                }
+                clearAllStateFlags();
+                rethrowIfPresent(err);
+            }
+        } finally {
+            bypassDepth--;
         }
     }
 
@@ -1270,6 +1801,15 @@ public final class ShaderGbufferBridge {
      *         disabled, already active, or {@code shadowFbo} is not configured.
      */
     public boolean beginShadowPass() {
+        return beginShadowPass(-1);
+    }
+
+    /**
+     * Enters the shadow pass with an explicit {@code observedDrawFbo} captured from
+     * {@code GL_DRAW_FRAMEBUFFER_BINDING} before shadow setup (pass {@code -1} to query
+     * {@link GlCallbacks#getBoundFramebuffer()} directly).
+     */
+    public boolean beginShadowPass(int observedDrawFbo) {
         if (!enabled) {
             return false;
         }
@@ -1282,45 +1822,78 @@ public final class ShaderGbufferBridge {
             return false;
         }
 
-        savedShadowFbo = gl.getBoundFramebuffer();
-        savedShadowReadFbo = gl.getBoundReadFramebuffer();
-        savedShadowProgram = gl.getBoundProgram();
-        currentProgram = savedShadowProgram;
-        if (!gl.getViewport(savedShadowViewport)) {
-            if (hasSavedFrameViewport) {
-                savedShadowViewport[0] = savedFrameViewport[0];
-                savedShadowViewport[1] = savedFrameViewport[1];
-                savedShadowViewport[2] = savedFrameViewport[2];
-                savedShadowViewport[3] = savedFrameViewport[3];
-            } else {
-                savedShadowViewport[0] = 0;
-                savedShadowViewport[1] = 0;
-                savedShadowViewport[2] = viewportWidth;
-                savedShadowViewport[3] = viewportHeight;
+        bypassDepth++;
+        try {
+            savedShadowFbo = gl.getBoundFramebuffer();
+            savedShadowReadFbo = gl.getBoundReadFramebuffer();
+            savedShadowProgram = gl.getBoundProgram();
+            currentProgram = savedShadowProgram;
+            if (!gl.getViewport(savedShadowViewport)) {
+                if (hasSavedFrameViewport) {
+                    savedShadowViewport[0] = savedFrameViewport[0];
+                    savedShadowViewport[1] = savedFrameViewport[1];
+                    savedShadowViewport[2] = savedFrameViewport[2];
+                    savedShadowViewport[3] = savedFrameViewport[3];
+                } else {
+                    savedShadowViewport[0] = 0;
+                    savedShadowViewport[1] = 0;
+                    savedShadowViewport[2] = viewportWidth;
+                    savedShadowViewport[3] = viewportHeight;
+                }
             }
-        }
-        hasSavedShadowViewport = true;
+            hasSavedShadowViewport = true;
 
-        if (autoComputeShadowMatrices) {
-            uniforms.computeShadowMatrices(
-                    uniforms.sunAngle, sunPathRotationDeg, shadowDistance, shadowIntervalSize);
-        }
+            prevShadowCapturedMainFbo = capturedMainFbo;
+            hasPrevShadowCapturedMainFbo = true;
+            int baseDraw = observedDrawFbo >= 0 ? observedDrawFbo : savedShadowFbo;
+            capturedMainFbo = (inFrame && baseDraw == activeGbufferFbo) ? savedFrameFbo : baseDraw;
+            if (!inFrame && frameThread == null) {
+                frameThread = Thread.currentThread();
+            }
 
-        // Mark active before mutating GL state so a try/finally endShadowPass always restores.
-        inShadowPass = true;
-        gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
-        gl.viewport(0, 0, shadowResolution, shadowResolution);
-        int shadowProg = resolveProgramId(STAGE_SHADOW, stagePrograms);
-        if (shadowProg > 0) {
-            gl.useProgram(shadowProg);
-            currentProgram = shadowProg;
+            if (autoComputeShadowMatrices) {
+                uniforms.computeShadowMatrices(
+                        uniforms.sunAngle, sunPathRotationDeg, shadowDistance, shadowIntervalSize);
+            }
+
+            inShadowPass = true;
+            try {
+                gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+                gl.viewport(0, 0, shadowResolution, shadowResolution);
+                int shadowProg = resolveProgramId(STAGE_SHADOW, stagePrograms);
+                if (shadowProg > 0) {
+                    gl.useProgram(shadowProg);
+                    currentProgram = shadowProg;
+                }
+                int[] shadowBufs = stageDrawBuffers[STAGE_SHADOW];
+                if (shadowBufs != null) {
+                    gl.drawBuffers(shadowBufs);
+                }
+                currentStage = STAGE_SHADOW;
+                activeStageFbo = shadowFbo;
+                activeStageProgram = shadowProg;
+                activeStageResolved = shadowProg > 0 ? STAGE_SHADOW : STAGE_NONE;
+                uniformsReappliedProgram = 0;
+                interceptActive = shadowProg > 0 || shadowFbo > 0;
+                shadowPassesRun++;
+                return true;
+            } catch (Throwable t) {
+                interceptActive = false;
+                if (t instanceof VirtualMachineError) {
+                    inShadowPass = false;
+                    throw (VirtualMachineError) t;
+                }
+                try {
+                    endShadowPass();
+                } catch (Throwable restoreErr) {
+                    recordRestoreFailure("beginShadowPass.unwind", t, restoreErr);
+                }
+                rethrowIfPresent(t);
+                return false;
+            }
+        } finally {
+            bypassDepth--;
         }
-        int[] shadowBufs = stageDrawBuffers[STAGE_SHADOW];
-        if (shadowBufs != null) {
-            gl.drawBuffers(shadowBufs);
-        }
-        currentStage = STAGE_SHADOW;
-        return true;
     }
 
     /**
@@ -1329,10 +1902,16 @@ public final class ShaderGbufferBridge {
      * no-op when disabled or when no shadow pass is active.
      */
     public void endShadowPass() {
-        if (!enabled || !inShadowPass) {
+        if ((!enabled && !pendingDisableRestore) || !inShadowPass) {
             return;
         }
+        interceptActive = false;
+        activeStageProgram = 0;
+        activeStageFbo = 0;
+        activeStageResolved = STAGE_NONE;
+        uniformsReappliedProgram = 0;
         Throwable firstError = null;
+        bypassDepth++;
         try {
             if (hasSavedShadowViewport) {
                 try {
@@ -1354,9 +1933,27 @@ public final class ShaderGbufferBridge {
         } finally {
             firstError = restoreReadDrawFramebuffers(
                     "endShadowPass", savedShadowReadFbo, savedShadowFbo, firstError);
+            if (inFrame && gbufferFbo > 0 && savedShadowFbo == gbufferFbo
+                    && defaultDrawBuffers != null && stageDrawBuffers[STAGE_SHADOW] != null) {
+                try {
+                    gl.drawBuffers(defaultDrawBuffers);
+                } catch (Throwable t) {
+                    firstError = recordRestoreFailure("endShadowPass.drawBuffers", firstError, t);
+                }
+            }
+            capturedMainFbo = hasPrevShadowCapturedMainFbo
+                    ? prevShadowCapturedMainFbo
+                    : (inFrame ? savedFrameFbo : 0);
+            hasPrevShadowCapturedMainFbo = false;
             currentStage = STAGE_NONE;
             inShadowPass = false;
             hasSavedShadowViewport = false;
+            interceptActive = false;
+            if (!inFrame) {
+                frameThread = null;
+                pendingDisableRestore = false;
+            }
+            bypassDepth--;
         }
         rethrowIfPresent(firstError);
     }
@@ -1368,7 +1965,8 @@ public final class ShaderGbufferBridge {
      * <p>When transitioning from any opaque G-buffer stage into
      * {@link #STAGE_GBUFFERS_WATER} or {@link #STAGE_GBUFFERS_HAND_WATER}, copies
      * {@code depthtex0 -> depthtex1} at most once per frame before activating the
-     * translucent shader program.
+     * translucent shader program. If binding, uniform upload, or {@code drawBuffers}
+     * throws, rolls back the program, framebuffer, and intercept state before rethrowing.
      *
      * @return the resolved OpenGL program ID ({@code > 0}), or {@code 0} when
      *         disabled, invalid, or unresolved.
@@ -1382,70 +1980,164 @@ public final class ShaderGbufferBridge {
             return 0;
         }
 
-        if (!inShadowPass
-                && isTranslucentWaterStage(stage)
-                && sawOpaqueStageThisFrame
-                && !depthtex1CopiedThisFrame
-                && depthtex1BlitFailuresThisFrame < MAX_DEPTH_BLIT_FAILURES_PER_FRAME) {
-            int dstFbo = resolveDepthtex1TargetFbo();
-            if (dstFbo > 0) {
-                int srcFbo = inFrame ? activeGbufferFbo : (gbufferFbo > 0 ? gbufferFbo : gl.getBoundFramebuffer());
-                if (srcFbo != dstFbo && viewportWidth > 0 && viewportHeight > 0) {
-                    try {
-                        gl.blitDepth(srcFbo, dstFbo, viewportWidth, viewportHeight, viewportWidth, viewportHeight);
-                        depthtex1CopiedThisFrame = true;
-                        depthtex1CopyCount++;
-                    } catch (Throwable t) {
-                        if (t instanceof VirtualMachineError) {
-                            throw (VirtualMachineError) t;
-                        }
-                        depthtex1BlitFailuresThisFrame++;
-                        if (!depthtex1BlitWarnedThisFrame) {
-                            depthtex1BlitWarnedThisFrame = true;
-                            logWarn(diag, "GBUFFER_DEPTHTEX1_BLIT_FAILED",
-                                    "depthtex1 blitDepth(" + srcFbo + " -> " + dstFbo + ", "
-                                            + viewportWidth + "x" + viewportHeight + ") failed: " + t);
+        bypassDepth++;
+        try {
+            if (!inShadowPass
+                    && isTranslucentWaterStage(stage)
+                    && sawOpaqueStageThisFrame
+                    && !depthtex1CopiedThisFrame
+                    && depthtex1BlitFailuresThisFrame < MAX_DEPTH_BLIT_FAILURES_PER_FRAME) {
+                int dstFbo = resolveDepthtex1TargetFbo();
+                if (dstFbo > 0) {
+                    int srcFbo = inFrame ? activeGbufferFbo : (gbufferFbo > 0 ? gbufferFbo : gl.getBoundFramebuffer());
+                    if (srcFbo != dstFbo && viewportWidth > 0 && viewportHeight > 0) {
+                        try {
+                            gl.blitDepth(srcFbo, dstFbo, viewportWidth, viewportHeight, viewportWidth, viewportHeight);
+                            depthtex1CopiedThisFrame = true;
+                            depthtex1CopyCount++;
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            depthtex1BlitFailuresThisFrame++;
+                            if (!depthtex1BlitWarnedThisFrame) {
+                                depthtex1BlitWarnedThisFrame = true;
+                                logWarn(diag, "GBUFFER_DEPTHTEX1_BLIT_FAILED",
+                                        "depthtex1 blitDepth(" + srcFbo + " -> " + dstFbo + ", "
+                                                + viewportWidth + "x" + viewportHeight + ") failed: " + t);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if (currentStage == STAGE_NONE) {
-            if (inShadowPass) {
-                savedStageProgram = savedShadowProgram;
-            } else if (inFrame) {
-                savedStageProgram = savedFrameProgram;
-            } else {
-                savedStageProgram = gl.getBoundProgram();
-                currentProgram = savedStageProgram;
+            int prevStage = currentStage;
+            int prevProgram = currentProgram;
+            int prevActiveFbo = activeStageFbo;
+            int prevActiveProg = activeStageProgram;
+            int prevActiveResolved = activeStageResolved;
+            boolean prevIntercept = interceptActive;
+            int prevSavedStageProgram = savedStageProgram;
+            boolean prevStageCustomBufs = stageUsedCustomDrawBuffers;
+            boolean wasStageNone = (currentStage == STAGE_NONE);
+            boolean boundStandaloneFbo = false;
+            boolean reboundFrameGbuffer = false;
+            int reboundPrevDrawFbo = 0;
+            int reboundPrevReadFbo = 0;
+            boolean changedProgram = false;
+
+            try {
+                if (wasStageNone) {
+                    if (inShadowPass) {
+                        savedStageProgram = savedShadowProgram;
+                    } else if (inFrame) {
+                        savedStageProgram = savedFrameProgram;
+                        capturedMainFbo = savedFrameFbo;
+                    } else {
+                        savedStageFbo = gl.getBoundFramebuffer();
+                        savedStageReadFbo = gl.getBoundReadFramebuffer();
+                        savedStageProgram = gl.getBoundProgram();
+                        hasSavedStageFbo = true;
+                        hasSavedStageViewport = gl.getViewport(savedStageViewport);
+                        capturedMainFbo = savedStageFbo;
+                        frameThread = Thread.currentThread();
+                        currentProgram = savedStageProgram;
+                        prevProgram = savedStageProgram;
+                        if (gbufferFbo > 0 && (gbufferFbo != savedStageFbo || gbufferFbo != savedStageReadFbo)) {
+                            gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
+                            boundStandaloneFbo = true;
+                        }
+                    }
+                }
+                if (!inShadowPass && inFrame && gbufferFbo > 0) {
+                    int curDraw = gl.getBoundFramebuffer();
+                    if (curDraw != gbufferFbo) {
+                        reboundPrevDrawFbo = curDraw;
+                        reboundPrevReadFbo = gl.getBoundReadFramebuffer();
+                        gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
+                        reboundFrameGbuffer = true;
+                    }
+                }
+
+                int resolvedStage = resolveStageId(stage, stagePrograms);
+                int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
+                if (prog > 0 && prog != currentProgram) {
+                    gl.useProgram(prog);
+                    currentProgram = prog;
+                    changedProgram = true;
+                }
+
+                currentStage = stage;
+                if (prog > 0 && isGbufferStage(stage)) {
+                    uploadGbufferUniforms(prog, stage, resolvedStage);
+                }
+
+                int[] bufs = stageDrawBuffers[stage];
+                if (bufs == null && resolvedStage > STAGE_NONE) {
+                    bufs = stageDrawBuffers[resolvedStage];
+                }
+                if (bufs != null) {
+                    gl.drawBuffers(bufs);
+                    stageUsedCustomDrawBuffers = true;
+                }
+
+                int stageFbo = inShadowPass ? shadowFbo : (gbufferFbo > 0 ? gbufferFbo : 0);
+                activeStageFbo = stageFbo;
+                activeStageProgram = prog;
+                activeStageResolved = resolvedStage;
+                uniformsReappliedProgram = 0;
+                boolean nextIntercept = prog > 0 || stageFbo > 0;
+                interceptActive = nextIntercept;
+                if (!inShadowPass && isGbufferStage(stage) && nextIntercept) {
+                    gbufferPhasesRun++;
+                }
+
+                if (!inShadowPass && isOpaqueGbufferStage(stage)) {
+                    sawOpaqueStageThisFrame = true;
+                }
+                return prog;
+            } catch (Throwable t) {
+                interceptActive = false;
+                if (t instanceof VirtualMachineError) {
+                    currentStage = prevStage;
+                    throw (VirtualMachineError) t;
+                }
+                activeStageFbo = prevActiveFbo;
+                activeStageProgram = prevActiveProg;
+                activeStageResolved = prevActiveResolved;
+                uniformsReappliedProgram = 0;
+                currentStage = prevStage;
+                stageUsedCustomDrawBuffers = prevStageCustomBufs;
+                if (wasStageNone) {
+                    savedStageProgram = prevSavedStageProgram;
+                }
+                if (changedProgram || currentProgram != prevProgram) {
+                    try {
+                        gl.useProgram(prevProgram);
+                        currentProgram = prevProgram;
+                    } catch (Throwable rt) {
+                        recordRestoreFailure("beginStage.useProgram", t, rt);
+                    }
+                }
+                if (reboundFrameGbuffer) {
+                    restoreReadDrawFramebuffers("beginStage.frameFbo", reboundPrevReadFbo, reboundPrevDrawFbo, t);
+                }
+                if (!inShadowPass && !inFrame && wasStageNone && hasSavedStageFbo) {
+                    if (boundStandaloneFbo) {
+                        restoreReadDrawFramebuffers("beginStage", savedStageReadFbo, savedStageFbo, t);
+                    }
+                    hasSavedStageFbo = false;
+                    hasSavedStageViewport = false;
+                    capturedMainFbo = 0;
+                    frameThread = null;
+                }
+                interceptActive = prevIntercept && (prevActiveFbo > 0 || prevActiveProg > 0);
+                rethrowIfPresent(t);
+                return 0;
             }
+        } finally {
+            bypassDepth--;
         }
-
-        int resolvedStage = resolveStageId(stage, stagePrograms);
-        int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
-        if (prog > 0 && prog != currentProgram) {
-            gl.useProgram(prog);
-            currentProgram = prog;
-        }
-
-        currentStage = stage;
-        if (prog > 0 && isGbufferStage(stage)) {
-            uploadGbufferUniforms(prog, stage, resolvedStage);
-        }
-
-        int[] bufs = stageDrawBuffers[stage];
-        if (bufs == null && resolvedStage > STAGE_NONE) {
-            bufs = stageDrawBuffers[resolvedStage];
-        }
-        if (bufs != null) {
-            gl.drawBuffers(bufs);
-        }
-
-        if (!inShadowPass && isOpaqueGbufferStage(stage)) {
-            sawOpaqueStageThisFrame = true;
-        }
-        return prog;
     }
 
     /**
@@ -1454,27 +2146,85 @@ public final class ShaderGbufferBridge {
      * sub-stage). Does not exit an active shadow pass.
      */
     public void endStage() {
-        if (!enabled || currentStage == STAGE_NONE) {
+        if ((!enabled && !pendingDisableRestore) || currentStage == STAGE_NONE) {
             return;
         }
-        if (inShadowPass) {
-            if (currentStage == STAGE_SHADOW) {
+        bypassDepth++;
+        try {
+            if (inShadowPass) {
+                if (currentStage == STAGE_SHADOW) {
+                    return;
+                }
+                int shadowRoot = resolveProgramId(STAGE_SHADOW, stagePrograms);
+                int targetProg = shadowRoot > 0 ? shadowRoot : savedShadowProgram;
+                try {
+                    if (targetProg != currentProgram) {
+                        gl.useProgram(targetProg);
+                        currentProgram = targetProg;
+                    }
+                } finally {
+                    currentStage = STAGE_SHADOW;
+                    activeStageFbo = shadowFbo;
+                    activeStageProgram = shadowRoot;
+                    activeStageResolved = shadowRoot > 0 ? STAGE_SHADOW : STAGE_NONE;
+                    uniformsReappliedProgram = 0;
+                    interceptActive = shadowRoot > 0 || shadowFbo > 0;
+                }
                 return;
             }
-            int shadowRoot = resolveProgramId(STAGE_SHADOW, stagePrograms);
-            int targetProg = shadowRoot > 0 ? shadowRoot : savedShadowProgram;
-            if (targetProg != currentProgram) {
-                gl.useProgram(targetProg);
-                currentProgram = targetProg;
+            interceptActive = false;
+            activeStageProgram = 0;
+            activeStageFbo = 0;
+            activeStageResolved = STAGE_NONE;
+            uniformsReappliedProgram = 0;
+            Throwable firstError = null;
+            try {
+                if (savedStageProgram != currentProgram) {
+                    try {
+                        gl.useProgram(savedStageProgram);
+                        currentProgram = savedStageProgram;
+                    } catch (Throwable t) {
+                        firstError = recordRestoreFailure("endStage.useProgram", firstError, t);
+                    }
+                }
+                if (inFrame && stageUsedCustomDrawBuffers && defaultDrawBuffers != null && gbufferFbo > 0) {
+                    try {
+                        gl.drawBuffers(defaultDrawBuffers);
+                    } catch (Throwable t) {
+                        firstError = recordRestoreFailure("endStage.drawBuffers", firstError, t);
+                    }
+                }
+                if (hasSavedStageFbo && gbufferFbo > 0 && hasSavedStageViewport) {
+                    try {
+                        gl.viewport(
+                                savedStageViewport[0],
+                                savedStageViewport[1],
+                                savedStageViewport[2],
+                                savedStageViewport[3]);
+                    } catch (Throwable t) {
+                        firstError = recordRestoreFailure("endStage.viewport", firstError, t);
+                    }
+                }
+            } finally {
+                if (hasSavedStageFbo) {
+                    if (gbufferFbo > 0) {
+                        firstError = restoreReadDrawFramebuffers(
+                                "endStage", savedStageReadFbo, savedStageFbo, firstError);
+                    }
+                    hasSavedStageFbo = false;
+                    hasSavedStageViewport = false;
+                    capturedMainFbo = 0;
+                    frameThread = null;
+                    pendingDisableRestore = false;
+                }
+                currentStage = STAGE_NONE;
+                stageUsedCustomDrawBuffers = false;
+                interceptActive = false;
             }
-            currentStage = STAGE_SHADOW;
-            return;
+            rethrowIfPresent(firstError);
+        } finally {
+            bypassDepth--;
         }
-        if (savedStageProgram != currentProgram) {
-            gl.useProgram(savedStageProgram);
-            currentProgram = savedStageProgram;
-        }
-        currentStage = STAGE_NONE;
     }
 
     /**
@@ -1483,10 +2233,16 @@ public final class ShaderGbufferBridge {
      * rotating current matrices and camera position into previous-frame slots.
      */
     public void endFrame() {
-        if (!enabled || !inFrame) {
+        if ((!enabled && !pendingDisableRestore) || !inFrame) {
             return;
         }
+        interceptActive = false;
+        activeStageProgram = 0;
+        activeStageFbo = 0;
+        activeStageResolved = STAGE_NONE;
+        uniformsReappliedProgram = 0;
         Throwable firstError = null;
+        bypassDepth++;
         try {
             if (inShadowPass) {
                 try {
@@ -1529,6 +2285,20 @@ public final class ShaderGbufferBridge {
             currentStage = STAGE_NONE;
             activeGbufferFbo = 0;
             hasSavedFrameViewport = false;
+            hasSavedStageFbo = false;
+            hasSavedStageViewport = false;
+            stageUsedCustomDrawBuffers = false;
+            capturedMainFbo = 0;
+            prevShadowCapturedMainFbo = 0;
+            hasPrevShadowCapturedMainFbo = false;
+            interceptActive = false;
+            activeStageProgram = 0;
+            activeStageFbo = 0;
+            activeStageResolved = STAGE_NONE;
+            uniformsReappliedProgram = 0;
+            pendingDisableRestore = false;
+            frameThread = null;
+            bypassDepth--;
         }
         rethrowIfPresent(firstError);
     }
@@ -1544,50 +2314,55 @@ public final class ShaderGbufferBridge {
         if (ownedDepthScratchFbo > 0 && ownedDepthScratchAttachedTex == tex) {
             return ownedDepthScratchFbo;
         }
-        int prevRead = gl.getBoundReadFramebuffer();
-        int prevDraw = gl.getBoundFramebuffer();
-        boolean createdNew = false;
-        int fbo = ownedDepthScratchFbo;
+        bypassDepth++;
         try {
-            if (fbo <= 0) {
-                fbo = gl.genFramebuffer();
+            int prevRead = gl.getBoundReadFramebuffer();
+            int prevDraw = gl.getBoundFramebuffer();
+            boolean createdNew = false;
+            int fbo = ownedDepthScratchFbo;
+            try {
                 if (fbo <= 0) {
-                    depthScratchFboFailed = true;
-                    logWarn(diag, "GBUFFER_SCRATCH_FBO_UNAVAILABLE",
-                            "Could not allocate scratch FBO for depthtex1 texture " + tex);
-                    return 0;
-                }
-                createdNew = true;
-                ownedDepthScratchFbo = fbo;
-            }
-            gl.bindFramebuffer(GL_FRAMEBUFFER, fbo);
-            gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
-            gl.drawBuffers(null);
-            ownedDepthScratchAttachedTex = tex;
-            return fbo;
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            depthScratchFboFailed = true;
-            if (createdNew && fbo > 0) {
-                ownedDepthScratchFbo = 0;
-                ownedDepthScratchAttachedTex = 0;
-                try {
-                    gl.deleteFramebuffer(fbo);
-                } catch (Throwable dt) {
-                    if (dt instanceof VirtualMachineError) {
-                        throw (VirtualMachineError) dt;
+                    fbo = gl.genFramebuffer();
+                    if (fbo <= 0) {
+                        depthScratchFboFailed = true;
+                        logWarn(diag, "GBUFFER_SCRATCH_FBO_UNAVAILABLE",
+                                "Could not allocate scratch FBO for depthtex1 texture " + tex);
+                        return 0;
                     }
-                    logWarn(diag, "GBUFFER_SCRATCH_FBO_DELETE_FAILED",
-                            "deleteFramebuffer(" + fbo + ") cleanup failed: " + dt);
+                    createdNew = true;
+                    ownedDepthScratchFbo = fbo;
                 }
+                gl.bindFramebuffer(GL_FRAMEBUFFER, fbo);
+                gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+                gl.drawBuffers(null);
+                ownedDepthScratchAttachedTex = tex;
+                return fbo;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                depthScratchFboFailed = true;
+                if (createdNew && fbo > 0) {
+                    ownedDepthScratchFbo = 0;
+                    ownedDepthScratchAttachedTex = 0;
+                    try {
+                        gl.deleteFramebuffer(fbo);
+                    } catch (Throwable dt) {
+                        if (dt instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) dt;
+                        }
+                        logWarn(diag, "GBUFFER_SCRATCH_FBO_DELETE_FAILED",
+                                "deleteFramebuffer(" + fbo + ") cleanup failed: " + dt);
+                    }
+                }
+                logWarn(diag, "GBUFFER_SCRATCH_FBO_FAILED",
+                        "Failed configuring scratch FBO for depthtex1 texture " + tex + ": " + t);
+                return 0;
+            } finally {
+                restoreReadDrawFbos(gl, prevRead, prevDraw, diag);
             }
-            logWarn(diag, "GBUFFER_SCRATCH_FBO_FAILED",
-                    "Failed configuring scratch FBO for depthtex1 texture " + tex + ": " + t);
-            return 0;
         } finally {
-            restoreReadDrawFbos(gl, prevRead, prevDraw, diag);
+            bypassDepth--;
         }
     }
 
@@ -1675,10 +2450,15 @@ public final class ShaderGbufferBridge {
 
     private void uploadTextureMatricesIfActive() {
         if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
-            int slot = resolveUniformCacheSlot(currentProgram);
-            int loc = cachedLocTexMatrix[slot];
-            if (loc >= 0) {
-                gl.uniformMatrix4fv(loc, TEXTURE_MATRIX_COUNT, false, this.textureMatrices);
+            bypassDepth++;
+            try {
+                int slot = resolveUniformCacheSlot(currentProgram);
+                int loc = cachedLocTexMatrix[slot];
+                if (loc >= 0) {
+                    gl.uniformMatrix4fv(loc, TEXTURE_MATRIX_COUNT, false, this.textureMatrices);
+                }
+            } finally {
+                bypassDepth--;
             }
         }
     }

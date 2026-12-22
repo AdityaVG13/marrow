@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.InterceptStats;
 import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl2GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl3GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
@@ -44,6 +45,10 @@ public final class ShaderGbufferBridgeTest {
         testFailedDepthBlitRetryBoundedAndLoggedOnce();
         testVertexAttrLocationsAndLightmapMatrix();
         testGbufferUniformUploadsAndCaching();
+        testInterceptorsBypassAndUniformReapply();
+        testFramebufferInterceptionAndZeroMainFbo();
+        testGeometryDrawnFlagAndInterceptStats();
+        testMidFrameDisableAndExceptionUnwind();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1497,6 +1502,351 @@ public final class ShaderGbufferBridgeTest {
     }
 
     // -----------------------------------------------------------------------
+    // 10. Interceptors, bypass guard, stats, and Finding #4 unwind safety
+    // -----------------------------------------------------------------------
+
+    private static void testInterceptorsBypassAndUniformReapply() {
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 7;
+        gl.boundProgram = 3;
+        gl.setUniformLocation(104, "marrow_TextureMatrix", 1);
+        gl.setUniformLocation(105, "marrow_TextureMatrix", 2);
+        gl.setUniformLocation(50, "marrow_TextureMatrix", 3);
+
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, 105);
+
+        // Inactive when disabled.
+        check(!bridge.isInterceptActive(), "intercept inactive when disabled");
+        checkEq(77, bridge.interceptUseProgram(77), "useProgram passthrough when disabled");
+        checkEq(0, bridge.interceptUseProgram(0), "useProgram 0 passthrough when disabled");
+        check(!bridge.isGeometryDrawnThisFrame(), "geometryDrawn false when disabled");
+
+        // Inactive between beginFrame and beginStage.
+        bridge.setEnabled(true);
+        bridge.beginFrame();
+        check(!bridge.isInterceptActive(), "intercept inactive outside stage");
+        checkEq(77, bridge.interceptUseProgram(77), "useProgram passthrough outside stage");
+        checkEq(7, bridge.getCapturedMainFbo(), "capturedMainFbo == savedFrameFbo (7)");
+
+        // Enter terrain via beginRenderType: interceptActive becomes true, initial upload runs once.
+        final int[] bypassObserved = new int[] { 0 };
+        gl.onInternalGlCall = new Runnable() {
+            @Override public void run() {
+                if (bridge.isInterceptActive()) {
+                    check(bridge.isBypassActive(), "internal GL call must run under bypassDepth > 0");
+                    checkEq(88, bridge.interceptUseProgram(88), "internal bypass passes through useProgram");
+                    checkEq(7, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 7),
+                            "internal bypass passes through bindFramebuffer");
+                    check(!bridge.shouldSuppressBindWrite(7), "internal bypass does not suppress bindWrite");
+                    bypassObserved[0]++;
+                }
+            }
+        };
+        checkEq(104, bridge.beginRenderType("minecraft:pipeline/solid_terrain"), "beginRenderType solid -> 104");
+        check(bridge.isInterceptActive(), "interceptActive true inside terrain");
+        checkEq(104, bridge.getActiveStageProgram(), "activeStageProgram == 104");
+        checkEq(10, bridge.getActiveStageFbo(), "activeStageFbo == 10");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth returns to 0 after beginStage");
+        checkEq(1, gl.mat4UploadCount, "initial uniform upload on beginStage");
+
+        // First vanilla redirect triggers lazy reapplyUniformsIfNeeded once under bypassDepth.
+        checkEq(104, bridge.interceptUseProgram(77), "vanilla 77 redirected to 104");
+        checkEq(2, gl.mat4UploadCount, "uniforms reapplied once on first redirect");
+        check(bridge.isGeometryDrawnThisFrame(), "geometryDrawnThisFrame marked true");
+        check(bypassObserved[0] > 0, "bypassDepth verified inside reapplyUniformsIfNeeded");
+
+        // Repeated vanilla redirects inside the same stage do not duplicate uniform upload.
+        checkEq(104, bridge.interceptUseProgram(77), "repeat 77 redirected to 104");
+        checkEq(104, bridge.interceptUseProgram(78), "78 redirected to 104");
+        checkEq(2, gl.mat4UploadCount, "no duplicate uniform upload within same stage");
+
+        // Explicit bypass guard passes through without counting.
+        long prevRedir = bridge.getInterceptStats().redirectedPrograms();
+        bridge.beginBypass();
+        try {
+            checkEq(77, bridge.interceptUseProgram(77), "manual bypass passthrough");
+            checkEq(1, bridge.getBypassDepth(), "bypassDepth == 1");
+        } finally {
+            bridge.endBypass();
+        }
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth restored to 0");
+        checkEq(prevRedir, bridge.getInterceptStats().redirectedPrograms(), "bypass call not counted");
+
+        // Program 0 passes through and resets reapply state so next bind re-applies uniforms once.
+        checkEq(0, bridge.interceptUseProgram(0), "program 0 passes through");
+        checkEq(prevRedir, bridge.getInterceptStats().redirectedPrograms(), "program 0 not counted");
+        checkEq(104, bridge.interceptUseProgram(77), "redirect after 0 returns 104");
+        checkEq(3, gl.mat4UploadCount, "uniforms reapplied once after 0 reset");
+        checkEq(104, gl.boundProgram, "program 104 rebound before uniform reapply after 0");
+
+        // endPhase clears interceptActive and restores saved program.
+        bridge.endPhase();
+        check(!bridge.isInterceptActive(), "interceptActive false after endPhase");
+        checkEq(0, bridge.getActiveStageProgram(), "activeStageProgram cleared");
+        checkEq(0, bridge.getActiveStageFbo(), "activeStageFbo cleared");
+        checkEq(3, gl.boundProgram, "saved program restored on endPhase");
+        checkEq(77, bridge.interceptUseProgram(77), "passthrough after endPhase");
+
+        // Shadow pass redirects to shadow program without uploading gbuffer uniforms.
+        int mat4BeforeShadow = gl.mat4UploadCount;
+        check(bridge.beginShadowPass(), "beginShadowPass entered");
+        check(bridge.isInterceptActive(), "interceptActive true in shadow pass");
+        checkEq(50, bridge.interceptUseProgram(91), "shadow redirect -> 50");
+        checkEq(mat4BeforeShadow, gl.mat4UploadCount, "no gbuffer uniform upload in shadow pass");
+        bridge.endShadowPass();
+        check(!bridge.isInterceptActive(), "interceptActive false after endShadowPass");
+
+        // Stage with activeStageFbo > 0 but activeStageProgram == 0 passes through useProgram.
+        bridge.clearStagePrograms();
+        checkEq(0, bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "unresolved stage -> 0");
+        check(bridge.isInterceptActive(), "interceptActive true because activeStageFbo > 0");
+        checkEq(77, bridge.interceptUseProgram(77), "useProgram passthrough when activeStageProgram == 0");
+        bridge.endPhase();
+
+        gl.onInternalGlCall = null;
+        bridge.endFrame();
+        check(!bridge.isInterceptActive(), "interceptActive false after endFrame");
+    }
+
+    private static void testFramebufferInterceptionAndZeroMainFbo() {
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 7;
+        gl.boundProgram = 2;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        // Outside stage: passthrough.
+        checkEq(7, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 7), "FBO passthrough outside stage");
+        check(!bridge.shouldSuppressBindWrite(7), "bindWrite passthrough outside stage");
+
+        bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(10, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 7),
+                "GL_FRAMEBUFFER capturedMainFbo 7 -> 10");
+        checkEq(10, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER, 7),
+                "GL_DRAW_FRAMEBUFFER capturedMainFbo 7 -> 10");
+        checkEq(7, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_READ_FRAMEBUFFER, 7),
+                "GL_READ_FRAMEBUFFER 7 preserved");
+        checkEq(99, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 99),
+                "unrelated scratch FBO 99 preserved");
+        checkEq(0, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 0),
+                "default FBO 0 preserved when capturedMainFbo == 7");
+        check(bridge.shouldSuppressBindWrite(7), "shouldSuppressBindWrite true for capturedMainFbo 7");
+        check(!bridge.shouldSuppressBindWrite(99), "shouldSuppressBindWrite false for scratch FBO 99");
+        check(!bridge.shouldSuppressBindWrite(0), "shouldSuppressBindWrite false for 0 when capturedMainFbo == 7");
+        checkEq(3L, bridge.getInterceptStats().redirectedFbos(), "3 FBO redirects counted");
+        bridge.endPhase();
+        bridge.endFrame();
+
+        // When capturedMainFbo == 0 (e.g. default framebuffer), vanillaFbo == 0 redirects to activeStageFbo.
+        gl.boundFbo = 0;
+        bridge.beginFrame();
+        bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(0, bridge.getCapturedMainFbo(), "capturedMainFbo == 0");
+        checkEq(10, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 0),
+                "GL_FRAMEBUFFER 0 -> 10 when capturedMainFbo == 0");
+        check(bridge.shouldSuppressBindWrite(0), "shouldSuppressBindWrite true for 0 when capturedMainFbo == 0");
+        checkEq(55, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER, 55),
+                "unrelated FBO 55 preserved when capturedMainFbo == 0");
+        bridge.endPhase();
+        bridge.endFrame();
+
+        // Standalone beginStage without beginFrame binds gbufferFbo and restores capturedMainFbo on endStage.
+        gl.boundFbo = 12;
+        gl.boundReadFbo = 13;
+        gl.boundProgram = 4;
+        bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(10, gl.boundFbo, "standalone stage binds gbufferFbo 10");
+        checkEq(12, bridge.getCapturedMainFbo(), "standalone stage captures main FBO 12");
+        checkEq(10, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 12),
+                "standalone stage redirects 12 -> 10");
+        bridge.endPhase();
+        check(!bridge.isInterceptActive(), "standalone endPhase clears interceptActive");
+        checkEq(12, gl.boundFbo, "standalone endPhase restores draw FBO 12");
+        checkEq(13, gl.boundReadFbo, "standalone endPhase restores read FBO 13");
+        checkEq(4, gl.boundProgram, "standalone endPhase restores program 4");
+        checkEq(0, bridge.getCapturedMainFbo(), "standalone endPhase clears capturedMainFbo");
+    }
+
+    private static void testGeometryDrawnFlagAndInterceptStats() {
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 5;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        check(!bridge.isGeometryDrawnThisFrame(), "fresh frame geometryDrawn == false");
+        check(bridge.beginShadowPass(), "shadow pass started");
+        bridge.interceptUseProgram(33);
+        bridge.endShadowPass();
+        check(bridge.isGeometryDrawnThisFrame(), "geometryDrawn == true after shadow redirect");
+        check(bridge.consumeGeometryDrawnThisFrame(), "consume returns true once");
+        check(!bridge.consumeGeometryDrawnThisFrame(), "second consume returns false");
+
+        bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.interceptUseProgram(44);
+        bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 5);
+        bridge.endPhase();
+        check(bridge.isGeometryDrawnThisFrame(), "geometryDrawn == true before next frame");
+        bridge.endFrame();
+
+        // beginFrame resets geometryDrawnThisFrame.
+        bridge.beginFrame();
+        check(!bridge.isGeometryDrawnThisFrame(), "beginFrame resets geometryDrawnThisFrame");
+        bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.interceptUseProgram(45);
+        bridge.endPhase();
+        check(bridge.isGeometryDrawnThisFrame(), "geometryDrawn set before applyDisabled");
+        bridge.applyDisabled();
+        check(!bridge.isGeometryDrawnThisFrame(), "applyDisabled resets geometryDrawnThisFrame");
+
+        InterceptStats snap = bridge.getInterceptStats();
+        checkEq(3L, snap.redirectedPrograms, "snap.redirectedPrograms == 3");
+        checkEq(1L, snap.redirectedFbos, "snap.redirectedFbos == 1");
+        checkEq(1L, snap.shadowPassesRun, "snap.shadowPassesRun == 1");
+        checkEq(2L, snap.gbufferPhasesRun, "snap.gbufferPhasesRun == 2");
+        check(snap.equals(new InterceptStats(3L, 1L, 1L, 2L)), "InterceptStats equals");
+        checkEq(snap.hashCode(), new InterceptStats(3L, 1L, 1L, 2L).hashCode(), "InterceptStats hashCode");
+        check(snap.toString().contains("redirectedPrograms=3"), "InterceptStats toString");
+
+        bridge.resetInterceptStats();
+        check(new InterceptStats(0L, 0L, 0L, 0L).equals(bridge.getInterceptStats()), "resetInterceptStats clears counters");
+        // Previously captured snapshot remains immutable.
+        checkEq(3L, snap.redirectedPrograms(), "snapshot immutable after reset");
+    }
+
+    private static void testMidFrameDisableAndExceptionUnwind() {
+        // 1. Mid-frame setEnabled(false) on render thread restores draw/read FBOs, viewport, and program.
+        HostDiagRing diag = new HostDiagRing();
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 7;
+        gl.boundReadFbo = 19;
+        gl.boundProgram = 3;
+        gl.viewportX = 5;
+        gl.viewportY = 11;
+        gl.viewportW = 1280;
+        gl.viewportH = 720;
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl, new ShaderFrameUniforms(), diag);
+        bridge.configureFramebuffers(10, 0, 20, 2048);
+        bridge.setDefaultDrawBuffers(new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 });
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        bridge.beginShadowPass();
+        checkEq(20, gl.boundFbo, "shadow FBO bound before mid-frame disable");
+        checkEq(2048, gl.viewportW, "shadow viewport bound before mid-frame disable");
+        bridge.setEnabled(false);
+        check(!bridge.isEnabled(), "disabled after setEnabled(false)");
+        check(!bridge.isInFrame(), "inFrame cleared after mid-frame disable");
+        check(!bridge.isInShadowPass(), "inShadowPass cleared after mid-frame disable");
+        check(!bridge.isInterceptActive(), "interceptActive cleared after mid-frame disable");
+        checkEq(7, gl.boundFbo, "mid-frame disable restored draw FBO 7");
+        checkEq(19, gl.boundReadFbo, "mid-frame disable restored read FBO 19");
+        checkEq(3, gl.boundProgram, "mid-frame disable restored program 3");
+        checkEq(5, gl.viewportX, "mid-frame disable restored viewportX");
+        checkEq(11, gl.viewportY, "mid-frame disable restored viewportY");
+        checkEq(1280, gl.viewportW, "mid-frame disable restored viewportW");
+        checkEq(720, gl.viewportH, "mid-frame disable restored viewportH");
+        int callsAfterDisable = gl.totalCalls;
+        bridge.endFrame();
+        checkEq(callsAfterDisable, gl.totalCalls, "subsequent endFrame is a no-op");
+
+        // 2. Off-thread setEnabled(false) issues zero GL calls off-thread; render thread endFrame restores.
+        gl.expectedThread = Thread.currentThread();
+        gl.glCallsFromOtherThread = 0;
+        bridge.setEnabled(true);
+        bridge.beginFrame();
+        bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(10, gl.boundFbo, "gbuffer FBO bound before off-thread disable");
+        Thread bg = new Thread(new Runnable() {
+            @Override public void run() {
+                bridge.setEnabled(false);
+            }
+        }, "gbuf-offthread-disable");
+        bg.start();
+        try {
+            bg.join(5000L);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted waiting for background thread", ie);
+        }
+        checkEq(0, gl.glCallsFromOtherThread, "zero GL calls from background thread");
+        check(!bridge.isEnabled(), "enabled cleared immediately off-thread");
+        check(!bridge.isInterceptActive(), "interceptActive cleared immediately off-thread");
+        bridge.endFrame();
+        check(!bridge.isInFrame(), "inFrame cleared after deferred render-thread endFrame");
+        checkEq(7, gl.boundFbo, "deferred endFrame restored draw FBO 7");
+        checkEq(19, gl.boundReadFbo, "deferred endFrame restored read FBO 19");
+        checkEq(3, gl.boundProgram, "deferred endFrame restored program 3");
+        gl.expectedThread = null;
+
+        // 3. Exception during beginFrame (drawBuffers throws after bindFramebuffer) unwinds immediately.
+        bridge.setEnabled(true);
+        gl.throwOnDrawBuffers = true;
+        boolean threw = false;
+        try {
+            bridge.beginFrame();
+        } catch (RuntimeException expected) {
+            threw = true;
+        } finally {
+            gl.throwOnDrawBuffers = false;
+        }
+        check(threw, "beginFrame drawBuffers throw propagated");
+        check(!bridge.isInFrame(), "inFrame false after failed beginFrame");
+        checkEq(7, gl.boundFbo, "failed beginFrame restored draw FBO 7");
+        checkEq(19, gl.boundReadFbo, "failed beginFrame restored read FBO 19");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth 0 after failed beginFrame");
+
+        // 4. Exception during beginShadowPass unwinds immediately without caller calling endShadowPass.
+        gl.throwOnUseProgram = 50;
+        threw = false;
+        try {
+            bridge.beginShadowPass();
+        } catch (RuntimeException expected) {
+            threw = true;
+        } finally {
+            gl.throwOnUseProgram = -1;
+        }
+        check(threw, "beginShadowPass throw propagated");
+        check(!bridge.isInShadowPass(), "inShadowPass false immediately after failed beginShadowPass");
+        check(!bridge.isInterceptActive(), "interceptActive false after failed beginShadowPass");
+        checkEq(7, gl.boundFbo, "failed beginShadowPass restored draw FBO 7 immediately");
+        checkEq(19, gl.boundReadFbo, "failed beginShadowPass restored read FBO 19 immediately");
+        checkEq(1280, gl.viewportW, "failed beginShadowPass restored viewportW immediately");
+        checkEq(3, gl.boundProgram, "failed beginShadowPass restored program 3 immediately");
+
+        // 5. Exception during beginPhase uniform upload rolls back program, standalone FBO, and interceptActive.
+        gl.setUniformLocation(104, "marrow_TextureMatrix", 1);
+        bridge.invalidateUniformLocationCache();
+        gl.throwOnUniformMatrix4fv = true;
+        threw = false;
+        try {
+            bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        } catch (RuntimeException expected) {
+            threw = true;
+        } finally {
+            gl.throwOnUniformMatrix4fv = false;
+        }
+        check(threw, "beginPhase uniform throw propagated");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getCurrentStage(), "stage reset to NONE after uniform throw");
+        check(!bridge.isInterceptActive(), "interceptActive false after uniform throw");
+        checkEq(7, gl.boundFbo, "standalone FBO 7 restored after uniform throw");
+        checkEq(19, gl.boundReadFbo, "standalone read FBO 19 restored after uniform throw");
+        checkEq(3, gl.boundProgram, "program 3 restored after uniform throw");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth 0 after uniform throw");
+    }
+    // -----------------------------------------------------------------------
     // Test doubles & assertions
     // -----------------------------------------------------------------------
 
@@ -1524,6 +1874,11 @@ public final class ShaderGbufferBridgeTest {
         int totalCalls;
         int throwOnUseProgram = -1;
         int throwOnBindFbo = -1;
+        boolean throwOnDrawBuffers;
+        boolean throwOnUniformMatrix4fv;
+        Runnable onInternalGlCall;
+        int glCallsFromOtherThread;
+        Thread expectedThread;
         final List<String> log = new ArrayList<String>();
         final Map<String, Integer> uniformLocations = new HashMap<String, Integer>();
         int uniformLookupCount;
@@ -1545,9 +1900,19 @@ public final class ShaderGbufferBridgeTest {
             uniformLocations.put(program + ":" + name, Integer.valueOf(location));
         }
 
+        private void noteCall() {
+            if (expectedThread != null && Thread.currentThread() != expectedThread) {
+                glCallsFromOtherThread++;
+            }
+            if (onInternalGlCall != null) {
+                onInternalGlCall.run();
+            }
+        }
+
         @Override
         public void bindFramebuffer(int target, int framebuffer) {
             totalCalls++;
+            noteCall();
             log.add("bindFbo:" + target + ":" + framebuffer);
             if (framebuffer == throwOnBindFbo) {
                 throw new RuntimeException("boom bindFramebuffer");
@@ -1567,12 +1932,17 @@ public final class ShaderGbufferBridgeTest {
         @Override
         public void drawBuffers(int[] buffers) {
             totalCalls++;
+            noteCall();
+            if (throwOnDrawBuffers) {
+                throw new RuntimeException("boom drawBuffers");
+            }
             lastDrawBuffers = buffers != null ? buffers.clone() : null;
         }
 
         @Override
         public void useProgram(int program) {
             totalCalls++;
+            noteCall();
             log.add("useProg:" + program);
             if (program == throwOnUseProgram) {
                 throw new RuntimeException("boom useProgram");
@@ -1676,6 +2046,10 @@ public final class ShaderGbufferBridgeTest {
         @Override
         public void uniformMatrix4fv(int location, int count, boolean transpose, float[] matrices) {
             totalCalls++;
+            noteCall();
+            if (throwOnUniformMatrix4fv) {
+                throw new RuntimeException("boom uniformMatrix4fv");
+            }
             mat4UploadCount++;
             lastMat4Loc = location;
             lastMat4Count = count;
