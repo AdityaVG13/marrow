@@ -6308,3 +6308,135 @@ test "PassGraphRuntime and finalize_upgraded_glsl_core gate PBR map macros opt-i
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+test "PassGraphRuntime.execute_phase Shadow finalizes shadow depth before ShadowComp and avoids duplicate blit" {
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, pgr_t_build_shadow_pre_graph(), 160u32, 90u32, CompileGraphOpts.core_330())
+        let sh_i: u64 = rt.find_pass("shadow") ?? 99u64
+        let sc_i: u64 = rt.find_pass("shadowcomp") ?? 99u64
+        let prep_i: u64 = rt.find_pass("prepare") ?? 99u64
+        let sh_prog: u32 = rt.passes[sh_i].program
+        let sc_prog: u32 = rt.passes[sc_i].program
+        let prep_prog: u32 = rt.passes[prep_i].program
+        let st0: u32 = rt.pool.shadowtex[0u64]
+        let st1: u32 = rt.pool.shadowtex[1u64]
+        assert st0 != 0u32 && st1 != 0u32
+
+        let fin_host: FrameInputs = FrameInputs.new(0u32)
+        fin_host.host_geometry_rendered = true
+
+        // 1. execute_phase(.Shadow) blits shadowtex0 -> shadowtex1 before generating shadow mipmaps.
+        pgr_t_spy_clear(log)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.generated_mipmaps.clear()
+        })
+        let st_sh: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sh.passes_executed == 1u32
+        assert st_sh.shadow_depth_blits == 1u32
+        let sh_order_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let idx_sh: i64 = -1i64
+            let idx_blit: i64 = -1i64
+            let idx_mip0: i64 = -1i64
+            let idx_mip1: i64 = -1i64
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                let ii: i64 = i.to_i64()
+                if e.tag == PGR_SPY_USE_PROG && e.a == sh_prog {
+                    idx_sh = ii
+                } else if e.tag == PGR_SPY_BLIT_DEPTH && e.a == rt.pool.shadow_fbo && e.d == rt.shadowtex1_fbo {
+                    idx_blit = ii
+                } else if e.tag == PGR_SPY_GEN_MIPMAP {
+                    if e.a == st0 {
+                        idx_mip0 = ii
+                    } else if e.a == st1 {
+                        idx_mip1 = ii
+                    }
+                }
+                i += 1u64
+            }
+            idx_sh >= 0i64 && idx_sh < idx_blit && idx_blit < idx_mip0 && idx_blit < idx_mip1
+        })
+        assert sh_order_ok
+
+        // 2. execute_phase(.ShadowComp) runs next without resetting or repeating shadow finalization.
+        pgr_t_spy_clear(log)
+        let st_sc: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .ShadowComp, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sc.passes_executed == 1u32
+        assert st_sc.shadow_depth_blits == 0u32
+        let sc_ran: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let saw_sc: bool = false
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                if e.tag == PGR_SPY_USE_PROG && e.a == sc_prog {
+                    saw_sc = true
+                }
+                if e.tag == PGR_SPY_BLIT_DEPTH {
+                    return false
+                }
+                i += 1u64
+            }
+            saw_sc
+        })
+        assert sc_ran
+
+        // 3. Subsequent host-rendered execute_frame skips both the shadow blit/mipmaps and completed ShadowComp.
+        pgr_t_spy_clear(log)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.generated_mipmaps.clear()
+        })
+        let st_frame: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_frame.shadow_depth_blits == 0u32
+        assert st_frame.passes_executed == 2u32
+        let post_mips: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut ms: gl_api.MockGlState| -> u64 {
+            ms.generated_mipmaps.len()
+        })
+        assert post_mips == 0u64
+        let frame_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let saw_prep: bool = false
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                if e.tag == PGR_SPY_USE_PROG {
+                    if e.a == sh_prog || e.a == sc_prog {
+                        return false
+                    } else if e.a == prep_prog {
+                        saw_prep = true
+                    }
+                } else if e.tag == PGR_SPY_BLIT_DEPTH {
+                    return false
+                }
+                i += 1u64
+            }
+            saw_prep
+        })
+        assert frame_ok
+
+        // 4. execute_phase(.Shadow) followed by execute_pre_geometry skips duplicate shadow finalization.
+        let st_sh2: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sh2.shadow_depth_blits == 1u32
+        let st_pre: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_pre.shadow_depth_blits == 0u32
+        assert st_pre.passes_executed == 2u32
+
+        // 5. execute_phase(.Shadow) with zero executed passes does not blit or mark finalized.
+        let saved_prog: u32 = rt.passes[sh_i].program
+        rt.passes[sh_i].program = 0u32
+        let st_sh_empty: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sh_empty.passes_executed == 0u32 && st_sh_empty.shadow_depth_blits == 0u32
+        rt.passes[sh_i].program = saved_prog
+        let st_pre2: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_pre2.shadow_depth_blits == 1u32 && st_pre2.passes_executed == 2u32
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

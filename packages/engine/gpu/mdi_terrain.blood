@@ -1505,6 +1505,18 @@ pub enum MdiSortMode {
     RegionPassFacing,
 }
 
+/// Selects whether an `MdiSectionBucketInput` targets `SharedQuadEbo` or a dedicated EBO.
+@derive(Copy, Eq)
+pub enum MdiBucketEbo {
+    /// Targets `SharedQuadEbo`; draws exceeding `max_shared_quads` split into bounded chunks.
+    Shared,
+    /// Targets a dedicated EBO (such as a region's sorted translucent EBO); kept unsplit even at offset 0.
+    Dedicated,
+    /// Compatibility default when callers omit `ebo`: treats non-zero `first_index` or
+    /// `(FAST_PASS_TRANSLUCENT, NORMAL_UNASSIGNED)` as dedicated.
+    LegacyInfer,
+}
+
 /// One non-empty `(section, render_pass, facing)` draw bucket submitted to `MdiCommandEncoder`.
 @derive(Copy, Eq)
 pub struct MdiSectionBucketInput {
@@ -1526,6 +1538,8 @@ pub struct MdiSectionBucketInput {
     pub region_dist_key: u32,
     /// Monotonic `u32` squared-distance sort key for this section (from `dist_sq_sort_key_u32`).
     pub section_dist_key: u32,
+    /// Explicit index-buffer binding for offset-zero draws (defaults to `.LegacyInfer`).
+    pub ebo: MdiBucketEbo = .LegacyInfer,
 }
 
 /// One contiguous `(region_id, render_pass)` multi-draw batch issued in a single
@@ -1706,14 +1720,21 @@ priv fn mt_bucket_sort_key(inp: MdiSectionBucketInput, mode: MdiSortMode) -> u64
 }
 
 // Returns `true` when `inp` indexes a dedicated EBO rather than `SharedQuadEbo`.
-// Non-zero `first_index` always targets a dedicated EBO. Slot 0 of a region's
-// dedicated sorted translucent EBO also starts at `first_index == 0` under
-// `(FAST_PASS_TRANSLUCENT, NORMAL_UNASSIGNED)`; overflowed unsorted slot-27 draws
-// on `SharedQuadEbo` are pre-split before reaching `MdiCommandEncoder.encode`.
+// Non-zero `first_index` always targets a dedicated EBO. Explicit `.Dedicated`
+// keeps sorted offset-zero draws (such as slot 0 of a region's `tl_ebo`) intact,
+// while `.Shared` ensures unsorted slot-27 draws at offset zero split to fit
+// `max_shared_quads`. `.LegacyInfer` preserves callers that omit `ebo` and
+// pre-split shared-EBO slot-27 draws before calling `encode`.
 @budget(max_heap_allocs: 0)
 priv fn mt_uses_dedicated_ebo(inp: MdiSectionBucketInput) -> bool {
-    inp.first_index != 0u32
-        || (inp.render_pass == chunk.FAST_PASS_TRANSLUCENT && inp.facing == NORMAL_UNASSIGNED)
+    if inp.first_index != 0u32 {
+        return true
+    }
+    match inp.ebo {
+        .Dedicated => true,
+        .Shared => false,
+        .LegacyInfer => inp.render_pass == chunk.FAST_PASS_TRANSLUCENT && inp.facing == NORMAL_UNASSIGNED,
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -2051,14 +2072,8 @@ pub fn MdiCommandEncoder.upload_indirect_bytes_gpu(
     bytes
 }
 
-/// Runs the full zero-allocation per-frame visibility cull (`CaveGraphCuller.cull`), emits
-/// bucket inputs for every surviving `(section, pass, facing)` using SoA section metadata
-/// (layout `section_idx * 28 + pass * 7 + facing`), and encodes the sorted `20 B` indirect
-/// command stream in `enc`.
-///
-/// Designed for `4,096+` sections (`RD=12`) with strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
-pub fn build_mdi_terrain_frame(
+priv fn mt_build_mdi_terrain_frame_impl(
     mut culler: CaveGraphCuller,
     mut enc: MdiCommandEncoder,
     mut scratch_inputs: [MdiSectionBucketInput],
@@ -2073,6 +2088,8 @@ pub fn build_mdi_terrain_frame(
     bucket_quad_counts: [u32],
     bucket_base_verts: [i32],
     bucket_first_indices: [u32],
+    has_dedicated: bool,
+    bucket_dedicated_ebo: [bool],
     frustum: math.Frustum,
     cam_x: f64,
     cam_y: f64,
@@ -2090,6 +2107,7 @@ pub fn build_mdi_terrain_frame(
         || bucket_quad_counts.len() < total_sec * 28u64
         || bucket_base_verts.len() < total_sec * 28u64
         || bucket_first_indices.len() < total_sec * 28u64
+        || (has_dedicated && bucket_dedicated_ebo.len() < total_sec * 28u64)
     {
         mt_reset_encoder(mut enc)
         return MdiFrameStats.new()
@@ -2126,16 +2144,19 @@ pub fn build_mdi_terrain_frame(
                     let bi: u64 = p_base + face.to_u64()
                     let qc: u32 = bucket_quad_counts[bi]
                     if qc > 0u32 {
+                        let fi: u32 = bucket_first_indices[bi]
+                        let is_ded: bool = fi != 0u32 || (has_dedicated && bucket_dedicated_ebo[bi])
                         scratch_inputs[out_n] = MdiSectionBucketInput {
                             region_id: rid,
                             section_slot: slot,
                             render_pass: pass,
                             facing: face,
-                            first_index: bucket_first_indices[bi],
+                            first_index: fi,
                             quad_count: qc,
                             base_vertex: bucket_base_verts[bi],
                             region_dist_key: rdist,
                             section_dist_key: sdist,
+                            ebo: if is_ded { .Dedicated } else { .Shared },
                         }
                         out_n += 1u64
                     }
@@ -2151,6 +2172,119 @@ pub fn build_mdi_terrain_frame(
         scratch_inputs[0u64..out_n],
         .PassDistanceFacing,
         cs,
+        vram_used_bytes,
+        vram_capacity_bytes,
+    )
+}
+
+/// Runs the full zero-allocation per-frame visibility cull (`CaveGraphCuller.cull`), emits
+/// bucket inputs for every surviving `(section, pass, facing)` using SoA section metadata
+/// (layout `section_idx * 28 + pass * 7 + facing`), and encodes the sorted `20 B` indirect
+/// command stream in `enc`.
+///
+/// Marks offset-zero buckets (including bucket 27, unsorted translucent unassigned facing)
+/// as `MdiBucketEbo.Shared` so oversized draws split to fit `enc.max_shared_quads`. Use
+/// `build_mdi_terrain_frame_with_dedicated` to mark offset-zero dedicated-EBO draws intact.
+/// Designed for `4,096+` sections (`RD=12`) with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn build_mdi_terrain_frame(
+    mut culler: CaveGraphCuller,
+    mut enc: MdiCommandEncoder,
+    mut scratch_inputs: [MdiSectionBucketInput],
+    grid: CullGridBounds,
+    vis_masks: [u64],
+    section_flags: [u8],
+    bypass_indices: [u32],
+    sec_region_ids: [u32],
+    sec_slots: [u8],
+    sec_region_dist_keys: [u32],
+    sec_dist_keys: [u32],
+    bucket_quad_counts: [u32],
+    bucket_base_verts: [i32],
+    bucket_first_indices: [u32],
+    frustum: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    vram_used_bytes: u64,
+    vram_capacity_bytes: u64,
+) -> MdiFrameStats {
+    let no_dedicated: [bool; 0] = []
+    mt_build_mdi_terrain_frame_impl(
+        mut culler,
+        mut enc,
+        mut scratch_inputs,
+        grid,
+        vis_masks,
+        section_flags,
+        bypass_indices,
+        sec_region_ids,
+        sec_slots,
+        sec_region_dist_keys,
+        sec_dist_keys,
+        bucket_quad_counts,
+        bucket_base_verts,
+        bucket_first_indices,
+        false,
+        no_dedicated,
+        frustum,
+        cam_x,
+        cam_y,
+        cam_z,
+        vram_used_bytes,
+        vram_capacity_bytes,
+    )
+}
+
+/// Variant of `build_mdi_terrain_frame` accepting a parallel `bucket_dedicated_ebo` slice
+/// (layout `section_idx * 28 + pass * 7 + facing`) so offset-zero draws backed by a dedicated
+/// EBO (such as slot 0 of a region's sorted translucent EBO) remain unsplit while unflagged
+/// offset-zero buckets split to fit `enc.max_shared_quads`.
+@budget(max_heap_allocs: 0)
+pub fn build_mdi_terrain_frame_with_dedicated(
+    mut culler: CaveGraphCuller,
+    mut enc: MdiCommandEncoder,
+    mut scratch_inputs: [MdiSectionBucketInput],
+    grid: CullGridBounds,
+    vis_masks: [u64],
+    section_flags: [u8],
+    bypass_indices: [u32],
+    sec_region_ids: [u32],
+    sec_slots: [u8],
+    sec_region_dist_keys: [u32],
+    sec_dist_keys: [u32],
+    bucket_quad_counts: [u32],
+    bucket_base_verts: [i32],
+    bucket_first_indices: [u32],
+    bucket_dedicated_ebo: [bool],
+    frustum: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    vram_used_bytes: u64,
+    vram_capacity_bytes: u64,
+) -> MdiFrameStats {
+    mt_build_mdi_terrain_frame_impl(
+        mut culler,
+        mut enc,
+        mut scratch_inputs,
+        grid,
+        vis_masks,
+        section_flags,
+        bypass_indices,
+        sec_region_ids,
+        sec_slots,
+        sec_region_dist_keys,
+        sec_dist_keys,
+        bucket_quad_counts,
+        bucket_base_verts,
+        bucket_first_indices,
+        true,
+        bucket_dedicated_ebo,
+        frustum,
+        cam_x,
+        cam_y,
+        cam_z,
         vram_used_bytes,
         vram_capacity_bytes,
     )

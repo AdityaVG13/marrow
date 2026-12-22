@@ -1276,3 +1276,167 @@ test "MdiCommandEncoder and build_mdi_terrain_frame split oversized shared-EBO b
     assert st_ovf.commands_emitted == 1u32 && st_ovf.quads_submitted == 4u64
     assert enc.counts[0u64] == 24i32 && enc.base_vertices[0u64] == 0x7FFF_FFF8i32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mt_v2_single_dedicated_probe(
+    mut culler: CaveGraphCuller,
+    mut enc: MdiCommandEncoder,
+    mut scratch: [MdiSectionBucketInput],
+    grid: CullGridBounds,
+    vis: [u64],
+    flags: [u8],
+    bypass: [u32],
+    rids: [u32],
+    slots: [u8],
+    rdists: [u32],
+    sdists: [u32],
+    bquads: [u32],
+    bbverts: [i32],
+    bfidx: [u32],
+    bded: [bool],
+    fr: math.Frustum,
+) -> MdiFrameStats {
+    build_mdi_terrain_frame_with_dedicated(
+        mut culler,
+        mut enc,
+        mut scratch,
+        grid,
+        vis,
+        flags,
+        bypass,
+        rids,
+        slots,
+        rdists,
+        sdists,
+        bquads,
+        bbverts,
+        bfidx,
+        bded,
+        fr,
+        8.0f64,
+        8.0f64,
+        8.0f64,
+        0u64,
+        0u64,
+    )
+}
+
+test "MdiCommandEncoder and build_mdi_terrain_frame honor explicit dedicated EBO flag for translucent bucket 27" {
+    let empty_inp: MdiSectionBucketInput = MdiSectionBucketInput {
+        region_id: 0u32, section_slot: 0u8, render_pass: 0u8, facing: 0u8,
+        first_index: 0u32, quad_count: 0u32, base_vertex: 0i32,
+        region_dist_key: 0u32, section_dist_key: 0u32,
+    }
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, 0i32, 1u32, 1u32, 1u32)
+    let vis: [u64; 1] = [CAVE_VIS_ALL]
+    let flags: [u8; 1] = [SEC_FLAG_OCCUPIED]
+    let bypass: [u32; 0] = []
+    let rids: [u32; 1] = [9u32]
+    let slots: [u8; 1] = [0u8]
+    let rdists: [u32; 1] = [0u32]
+    let sdists: [u32; 1] = [0u32]
+    let bquads: [u32; 28] = [0u32; 28]
+    let bbverts: [i32; 28] = [0i32; 28]
+    let bfidx: [u32; 28] = [0u32; 28]
+    let bded: [bool; 28] = [false; 28]
+    // Bucket 27 = pass 3 (FAST_PASS_TRANSLUCENT) * 7 + facing 6 (NORMAL_UNASSIGNED).
+    bquads[27u64] = 5u32
+    bbverts[27u64] = 40i32
+    bfidx[27u64] = 0u32
+
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(4u64, 4u64)
+    let enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(16u64, 8u64)
+    enc.max_shared_quads = 4u32
+    let scratch: [MdiSectionBucketInput; 1] = [empty_inp]
+
+    // 1. build_mdi_terrain_frame treats offset-zero bucket 27 as shared and splits 5 quads into 24 + 6 indices.
+    let st_shared: MdiFrameStats = mt_v2_single_split_probe(
+        mut culler, mut enc, mut scratch, grid, vis, flags, bypass,
+        rids, slots, rdists, sdists, bquads, bbverts, bfidx, frustum_open_all(),
+    )
+    assert st_shared.commands_emitted == 2u32
+    assert st_shared.quads_submitted == 5u64
+    assert enc.cmd_count == 2u32
+    assert enc.counts[0u64] == 24i32 && enc.counts[1u64] == 6i32
+    assert enc.first_index_bytes[0u64] == 0u64 && enc.first_index_bytes[1u64] == 0u64
+    assert enc.base_vertices[0u64] == 40i32 && enc.base_vertices[1u64] == 56i32
+    let c0: DrawElementsIndirectCommand = mt_v2_decode_elem_or_fail(enc.active_command_bytes(), 0u64)
+    let c1: DrawElementsIndirectCommand = mt_v2_decode_elem_or_fail(enc.active_command_bytes(), 1u64)
+    assert c0.count == 24u32 && c0.first_index == 0u32 && c0.base_vertex == 40i32
+    assert c1.count == 6u32 && c1.first_index == 0u32 && c1.base_vertex == 56i32
+
+    // 2. build_mdi_terrain_frame_with_dedicated with false also splits 5 quads into 24 + 6 indices.
+    let st_false: MdiFrameStats = mt_v2_single_dedicated_probe(
+        mut culler, mut enc, mut scratch, grid, vis, flags, bypass,
+        rids, slots, rdists, sdists, bquads, bbverts, bfidx, bded, frustum_open_all(),
+    )
+    assert st_false.commands_emitted == 2u32 && st_false.quads_submitted == 5u64
+    assert enc.counts[0u64] == 24i32 && enc.counts[1u64] == 6i32
+
+    // 3. build_mdi_terrain_frame_with_dedicated with true keeps sorted offset-zero bucket 27 intact (30 indices).
+    bded[27u64] = true
+    let st_true: MdiFrameStats = mt_v2_single_dedicated_probe(
+        mut culler, mut enc, mut scratch, grid, vis, flags, bypass,
+        rids, slots, rdists, sdists, bquads, bbverts, bfidx, bded, frustum_open_all(),
+    )
+    assert st_true.commands_emitted == 1u32 && st_true.quads_submitted == 5u64
+    assert enc.counts[0u64] == 30i32 && enc.first_index_bytes[0u64] == 0u64 && enc.base_vertices[0u64] == 40i32
+
+    // 4. Short bucket_dedicated_ebo slice resets encoder and emits zero commands.
+    let short_ded: [bool; 4] = [false; 4]
+    let st_short: MdiFrameStats = mt_v2_single_dedicated_probe(
+        mut culler, mut enc, mut scratch, grid, vis, flags, bypass,
+        rids, slots, rdists, sdists, bquads, bbverts, bfidx, short_ded, frustum_open_all(),
+    )
+    assert st_short.commands_emitted == 0u32 && enc.cmd_count == 0u32 && enc.batch_count == 0u32
+
+    // 5. Direct MdiCommandEncoder.encode with explicit .Shared splits, .Dedicated stays intact,
+    //    and adjacent shared + dedicated offset-zero bucket-27 inputs never coalesce.
+    let enc_shared: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 9u32, section_slot: 0u8, render_pass: chunk.FAST_PASS_TRANSLUCENT,
+            facing: NORMAL_UNASSIGNED, first_index: 0u32, quad_count: 5u32, base_vertex: 0i32,
+            region_dist_key: 0u32, section_dist_key: 0u32, ebo: .Shared,
+        },
+    ]
+    let st_es: MdiFrameStats = enc.encode(enc_shared, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_es.commands_emitted == 2u32 && st_es.quads_submitted == 5u64
+    assert enc.counts[0u64] == 24i32 && enc.counts[1u64] == 6i32
+
+    let enc_ded: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 9u32, section_slot: 0u8, render_pass: chunk.FAST_PASS_TRANSLUCENT,
+            facing: NORMAL_UNASSIGNED, first_index: 0u32, quad_count: 5u32, base_vertex: 0i32,
+            region_dist_key: 0u32, section_dist_key: 0u32, ebo: .Dedicated,
+        },
+    ]
+    let st_ed: MdiFrameStats = enc.encode(enc_ded, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_ed.commands_emitted == 1u32 && st_ed.quads_submitted == 5u64
+    assert enc.counts[0u64] == 30i32
+
+    let enc_mix: [MdiSectionBucketInput; 2] = [
+        MdiSectionBucketInput {
+            region_id: 9u32, section_slot: 0u8, render_pass: chunk.FAST_PASS_TRANSLUCENT,
+            facing: NORMAL_UNASSIGNED, first_index: 0u32, quad_count: 2u32, base_vertex: 0i32,
+            region_dist_key: 0u32, section_dist_key: 0u32, ebo: .Shared,
+        },
+        MdiSectionBucketInput {
+            region_id: 9u32, section_slot: 0u8, render_pass: chunk.FAST_PASS_TRANSLUCENT,
+            facing: NORMAL_UNASSIGNED, first_index: 0u32, quad_count: 2u32, base_vertex: 8i32,
+            region_dist_key: 0u32, section_dist_key: 0u32, ebo: .Dedicated,
+        },
+    ]
+    let st_em: MdiFrameStats = enc.encode(enc_mix, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_em.commands_emitted == 2u32 && st_em.commands_coalesced == 0u32
+
+    // 6. Non-zero first_index stays dedicated even when ebo is explicitly .Shared.
+    let enc_nz: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 9u32, section_slot: 0u8, render_pass: chunk.FAST_PASS_TRANSLUCENT,
+            facing: NORMAL_UNASSIGNED, first_index: 12u32, quad_count: 6u32, base_vertex: 0i32,
+            region_dist_key: 0u32, section_dist_key: 0u32, ebo: .Shared,
+        },
+    ]
+    let st_nz: MdiFrameStats = enc.encode(enc_nz, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_nz.commands_emitted == 1u32 && enc.counts[0u64] == 36i32 && enc.first_index_bytes[0u64] == 48u64
+}
