@@ -221,10 +221,16 @@ test "filter_active_glsl_with_env_checked evaluates GLSL integer operators and p
     env.insert("x10", "99")
     env.insert("u", "5")
     env.insert("MASK", "1|2")
-    env.insert("SUM", "1+2")
+    env.insert("SUM", "(1+2)")
+    env.insert("RAW_SUM", "1+2")
     env.insert("WRAPPED", "(4 | 8)")
     env.insert("SPLIT_P", "(1)|(2)")
     env.insert("NEG", "-3")
+    env.insert("PLUS_TWO", "+2")
+    env.insert("LT_ONE", "<1")
+    env.insert("ONE_LT", "1<")
+    env.insert("EQ_ONE", "=1")
+    env.insert("AND_ONE", "&1")
     env.insert("INV", "~0")
     env.insert("DEFINED_ZERO", "0")
 
@@ -241,8 +247,18 @@ test "filter_active_glsl_with_env_checked evaluates GLSL integer operators and p
     pgt_assert_cond_ok("((-1) << 2) == -4 && (1 << 31) == 0x80000000u", env, true)
     // Arithmetic operators and precedence.
     pgt_assert_cond_ok("2 + 3 * 4 == 14 && (20 - 5) / 3 == 5 && 17 % 5 == 2", env, true)
-    pgt_assert_cond_ok("SUM * 3 == 9 && MASK == 3 && WRAPPED == 12 && (SPLIT_P & 2) == 2", env, true)
-    pgt_assert_cond_ok("-NEG == 3 && +NEG == -3", env, true)
+    pgt_assert_cond_ok("SUM * 3 == 9 && RAW_SUM * 3 == 7 && RAW_SUM*3 == 7 && (RAW_SUM) * 3 == 9", env, true)
+    pgt_assert_cond_ok("RAW_SUM * 3 == 9", env, false)
+    pgt_assert_cond_ok("(MASK == 0) && (MASK) == 3 && WRAPPED == 12", env, true)
+    pgt_assert_cond_ok("(MASK) == 0", env, false)
+    pgt_assert_cond_ok("(SPLIT_P & 2) == 3 && ((SPLIT_P) & 2) == 2", env, true)
+    pgt_assert_cond_ok("(SPLIT_P & 2) == 2", env, false)
+    pgt_assert_cond_ok("-NEG == 3 && +NEG == -3 && 1-NEG == 4 && 1+PLUS_TWO == 3", env, true)
+    // Macro expansion preserves token boundaries without pasting adjacent tokens into new operators.
+    pgt_assert_cond_err("1<LT_ONE", env, .UnexpectedChar)
+    pgt_assert_cond_err("ONE_LT<1", env, .UnexpectedChar)
+    pgt_assert_cond_err("1=EQ_ONE", env, .UnsupportedOperator)
+    pgt_assert_cond_err("1&AND_ONE", env, .UnexpectedChar)
     // Decimal, octal, hex literals and unsigned suffix must not expand embedded macro names.
     pgt_assert_cond_ok("010 == 8 && 077 == 63 && 00 == 0 && 0 == 0u", env, true)
     pgt_assert_cond_ok("0x10 == 16 && 0X10U == 16 && 10u == 10", env, true)
@@ -322,6 +338,36 @@ test "filter_active_glsl_with_env_checked reports invalid and unsupported GLSL c
         },
         .Err(_) => assert false,
     }
+
+    // compile_shaderpack_map still reports BadConditional when no `const` text appears in the stage.
+    let m_noconst: SourceMap = SourceMap.new()
+    m_noconst.insert("shaders/composite.vsh", "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
+    m_noconst.insert("shaders/composite.fsh", "#version 330 core\n#if 1 / 0\n#endif\nvoid main() {}\n")
+    match compile_shaderpack_map(m_noconst, 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(.BadConditional { file, line, reason }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 2u32
+            assert !reason.is_empty()
+        },
+        .Err(_) => assert false,
+    }
+
+    // Geometry shader #include without `const` reports the included file and line, not the parent .gsh.
+    let m_geom: SourceMap = SourceMap.new()
+    m_geom.insert("shaders/lib/bad_geom.glsl", "\n\n#if 1 / 0\n#endif\n")
+    m_geom.insert("shaders/composite.vsh", "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
+    m_geom.insert("shaders/composite.fsh", "#version 330 core\nvoid main() {}\n")
+    m_geom.insert("shaders/composite.gsh", "#version 330 core\n#include \"/lib/bad_geom.glsl\"\nvoid main() {}\n")
+    match compile_shaderpack_map(m_geom, 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(.BadConditional { file, line, reason }) => {
+            assert file == "shaders/lib/bad_geom.glsl"
+            assert line == 3u32
+            assert !reason.is_empty()
+        },
+        .Err(_) => assert false,
+    }
 }
 
 test "filter_active_glsl_with_env resolves __VERSION__ from defaults and MC_GLSL_VERSION" {
@@ -361,6 +407,29 @@ test "filter_active_glsl_with_env resolves __VERSION__ from defaults and MC_GLSL
     pgt_assert_cond_ok("__VERSION__ == 330 && defined(__VERSION__)", env_override, true)
     let undef_src: str = "#undef __VERSION__\n#if defined(__VERSION__) || __VERSION__ != 0\nBAD\n#else\nOK\n#endif\n"
     match filter_active_glsl_with_env_checked(undef_src, env_410) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+
+    // Undefining or redefining MC_GLSL_VERSION does not alter the seeded __VERSION__ fallback.
+    let undef_mc: str = "#undef MC_GLSL_VERSION\n#if __VERSION__ == 410 && defined(__VERSION__) && !defined(MC_GLSL_VERSION)\nOK\n#else\nBAD\n#endif\n"
+    match filter_active_glsl_with_env_checked(undef_mc, env_410) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+    let redef_mc: str = "#define MC_GLSL_VERSION 450\n#if __VERSION__ == 410 && MC_GLSL_VERSION == 450\nOK\n#else\nBAD\n#endif\n"
+    match filter_active_glsl_with_env_checked(redef_mc, env_410) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+    let undef_mc_ov: str = "#undef MC_GLSL_VERSION\n#if __VERSION__ == 330 && defined(__VERSION__)\nOK\n#else\nBAD\n#endif\n"
+    match filter_active_glsl_with_env_checked(undef_mc_ov, env_override) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+    let empty_env: Map<str, str> = Map.new<str, str>()
+    let def_mc_empty: str = "#define MC_GLSL_VERSION 450\n#if defined(__VERSION__) || __VERSION__ != 0\nBAD\n#else\nOK\n#endif\n"
+    match filter_active_glsl_with_env_checked(def_mc_empty, empty_env) {
         .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
         .Err(_) => assert false,
     }
@@ -425,4 +494,56 @@ test "filter_active_glsl_with_env_checked skips leading single and multiline blo
     assert out.contains("AFTER_GUARD")
     let db: DrawBufferDirective = parse_draw_buffers(out)
     assert db.present && db.count == 1u8 && db.buffers[0u64] == 3i8
+}
+
+test "filter_active_glsl_with_env_checked splices logical lines before comments and directives" {
+    let env: Map<str, str> = Map.new<str, str>()
+    let tag: str = pgt_block_comment(" tag ")
+    let open: str = "/\x2A"
+    let close: str = "\x2A/"
+
+    // 1. Continued line comment keeps the following block comment and #define commented out.
+    let cont_lf: str = "// disabled \\\n${tag} #define FLAG 1\n#ifdef FLAG\nBAD\n#else\nOK\n#endif\n"
+    match filter_active_glsl_with_env_checked(cont_lf, env) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+    let cont_crlf: str = "// disabled \\\r\n${tag} #define FLAG 1\r\n#ifdef FLAG\r\nBAD\r\n#else\r\nOK\r\n#endif\r\n"
+    match filter_active_glsl_with_env_checked(cont_crlf, env) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+
+    // 2. Trailing space after backslash prevents splicing, so #define runs.
+    let no_splice: str = "// disabled \\ \n${tag} #define FLAG 1\n#ifdef FLAG\nOK\n#else\nBAD\n#endif\n"
+    match filter_active_glsl_with_env_checked(no_splice, env) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+
+    // 3. Backslash-spliced line comment opener and block comment before #define.
+    let split_line_cmt: str = "/\\\n/ #define FLAG 1\n#ifdef FLAG\nBAD\n#else\nOK\n#endif\n"
+    match filter_active_glsl_with_env_checked(split_line_cmt, env) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+    let split_blk_cmt: str = "${open} ok \\\n${close} #define FLAG 1\n#ifdef FLAG\nOK\n#else\nBAD\n#endif\n"
+    match filter_active_glsl_with_env_checked(split_blk_cmt, env) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+
+    // 4. Continued line comment hides #endif inside #if 0 and does not open a block comment.
+    let hide_endif: str = "#if 0\n// keep \\\n#endif\nHIDDEN\n#endif\nAFTER\n"
+    match filter_active_glsl_with_env_checked(hide_endif, env) {
+        .Ok(out) => assert out.contains("AFTER") && !out.contains("HIDDEN"),
+        .Err(_) => assert false,
+    }
+
+    // 5. Physical line count stays accurate after spliced non-directive lines (including unclosed opener inside //).
+    let line_src: str = "// line 1 \\\n${open} line 2 \\\nline 3\n#if 1 / 0\n#endif\n"
+    match filter_active_glsl_with_env_checked(line_src, env) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.line == 4u32 && err.kind == .DivByZero,
+    }
 }

@@ -830,8 +830,8 @@ priv fn default_glsl_macro_env() -> Map<str, str> {
 }
 
 /// Looks up `name` in `macros`, falling back from an absent `__VERSION__` entry to
-/// `MC_GLSL_VERSION` so environments seeded via `seed_builtin_macros` expose `__VERSION__`
-/// while explicit `__VERSION__` values (including `#undef`) always take precedence.
+/// `MC_GLSL_VERSION` so unmutated environments seeded via `seed_builtin_macros` expose
+/// `__VERSION__` while explicit `__VERSION__` values (including `#undef`) always take precedence.
 priv fn pg_lookup_macro(macros: Map<str, str>, name: str) -> Option<str> {
     match macros.get_cloned_str(name) {
         .Some(v) => .Some(move v),
@@ -840,6 +840,28 @@ priv fn pg_lookup_macro(macros: Map<str, str>, name: str) -> Option<str> {
         } else {
             .None
         },
+    }
+}
+
+/// Copies `env` into `local` once on the first active `#define` or `#undef`, freezing the
+/// `__VERSION__` fallback from the original `env` so later `#undef` or `#define` of
+/// `MC_GLSL_VERSION` cannot change `__VERSION__` while explicit overrides and its own
+/// `#undef` or `#define` remain authoritative.
+priv fn pg_ensure_local_env(
+    env: Map<str, str>,
+    mut local: Map<str, str>,
+    mut active: bool,
+) {
+    if active {
+        return
+    }
+    ensure_local_prop_env(env, mut local, mut active)
+    if !local.contains_str("__VERSION__") {
+        let fallback_ver: str = match env.get_cloned_str("MC_GLSL_VERSION") {
+            .Some(v) => move v,
+            .None => PROFILE_OPT_DISABLED.clone(),
+        }
+        local.insert("__VERSION__", move fallback_ver)
     }
 }
 
@@ -924,54 +946,9 @@ priv fn pg_strip_directive_comments(raw: [u8]) -> (str, bool) {
     (raw_to_str(std.bytes.trim_ascii(out.view_of())), in_block)
 }
 
-/// Returns `true` when an expanded macro replacement should be wrapped in parentheses to
-/// preserve precedence across unary and binary GLSL preprocessor operators.
-priv fn pg_val_needs_parens(val: [u8]) -> bool {
-    let n: u64 = val.len()
-    if n == 0u64 {
-        return false
-    }
-    let all_word: bool = true
-    let i: u64 = 0u64
-    while i < n {
-        if !is_ident_cont(val[i]) {
-            all_word = false
-            break
-        }
-        i += 1u64
-    }
-    if all_word {
-        return false
-    }
-    if val[0u64] == '(' && val[n - 1u64] == ')' {
-        let depth: u32 = 0u32
-        let wrapped: bool = true
-        let j: u64 = 0u64
-        while j < n {
-            if val[j] == '(' {
-                depth += 1u32
-            } else if val[j] == ')' {
-                if depth == 0u32 {
-                    wrapped = false
-                    break
-                }
-                depth -= 1u32
-                if depth == 0u32 && j + 1u64 < n {
-                    wrapped = false
-                    break
-                }
-            }
-            j += 1u64
-        }
-        if wrapped && depth == 0u32 {
-            return false
-        }
-    }
-    true
-}
-
-/// Iteratively expands object-like macros in `expr` while leaving `defined(...)` operands and
-/// numeric literals (such as `0x10` and `10u`) untouched.
+/// Iteratively expands object-like macros in `expr` with their original token grouping, inserting
+/// ASCII spaces around substitutions when needed to preserve token boundaries while leaving
+/// `defined(...)` operands and numeric literals (such as `0x10` and `10u`) untouched.
 priv fn pg_expand_pp_expr(expr: str, macros: Map<str, str>) -> Result<str, (u64, GlslCondErrKind)> {
     let cur: str = expr.clone()
     let round: u32 = 0u32
@@ -1021,12 +998,22 @@ priv fn pg_expand_pp_expr(expr: str, macros: Map<str, str>) -> Result<str, (u64,
                                 && !std.bytes.eq(vb, PROFILE_OPT_DISABLED)
                                 && !std.bytes.eq(vb, tok)
                             {
-                                if pg_val_needs_parens(vb) {
-                                    out.push_byte('(')
-                                    out.push_bytes(vb)
-                                    out.push_byte(')')
+                                let need_lead_sep: bool = if out.len() > 0u64 {
+                                    let ov: [u8] = out.view_of()
+                                    let prev: u8 = ov[ov.len() - 1u64]
+                                    !is_ws(prev) && prev != '('
                                 } else {
-                                    out.push_bytes(vb)
+                                    false
+                                }
+                                if need_lead_sep {
+                                    out.push_byte(32u8)
+                                }
+                                out.push_bytes(vb)
+                                if end < n {
+                                    let next: u8 = raw[end]
+                                    if !is_ws(next) && next != ')' {
+                                        out.push_byte(32u8)
+                                    }
                                 }
                                 changed = true
                             } else {
@@ -1740,7 +1727,39 @@ priv fn pg_filter_active_glsl_inner(
     while pos < n {
         let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
         let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
-        let line: [u8] = raw[pos..line_end]
+        let cur_nl: u64 = nl
+        let cont_lines: u32 = 0u32
+        // Splice backslash-newline continuations into one logical line before scanning
+        // comments or `#` directives, tracking `cont_lines` so `line_no` stays physical.
+        let has_cont: bool = cur_nl < n && line_end > pos && raw[line_end - 1u64] == 92u8
+        if has_cont {
+            joined.clear()
+            let seg: [u8] = raw[pos..line_end]
+            loop {
+                if cur_nl < n && seg.len() > 0u64 && seg[seg.len() - 1u64] == 92u8 {
+                    if seg.len() > 1u64 {
+                        joined.push_bytes(seg[0u64..seg.len() - 1u64])
+                    }
+                    if cont_lines < std.u32.MAX {
+                        cont_lines += 1u32
+                    }
+                    let np: u64 = cur_nl + 1u64
+                    if np >= n {
+                        cur_nl = n
+                        break
+                    }
+                    cur_nl = std.bytes.find_byte(raw, np, n, 10u8)
+                    let ne: u64 = if cur_nl > np && raw[cur_nl - 1u64] == 13u8 { cur_nl - 1u64 } else { cur_nl }
+                    seg = raw[np..ne]
+                } else {
+                    if seg.len() > 0u64 {
+                        joined.push_bytes(seg)
+                    }
+                    break
+                }
+            }
+        }
+        let line: [u8] = if has_cont { joined.view_of() } else { raw[pos..line_end] }
         let active: bool = if overflow_depth > 0u32 {
             false
         } else if stack.len() == 0u64 {
@@ -1761,37 +1780,7 @@ priv fn pg_filter_active_glsl_inner(
             if active && ls > 0u64 {
                 out.push_bytes(line[0u64..ls])
             }
-            let dir_slice: [u8] = line[ls..line.len()]
-            let cur_nl: u64 = nl
-            let cont_lines: u32 = 0u32
-            let has_cont: bool = dir_slice.len() > 0u64 && dir_slice[dir_slice.len() - 1u64] == 92u8
-            if has_cont {
-                joined.clear()
-                let seg: [u8] = dir_slice
-                loop {
-                    if seg.len() > 0u64 && seg[seg.len() - 1u64] == 92u8 {
-                        if seg.len() > 1u64 {
-                            joined.push_bytes(seg[0u64..seg.len() - 1u64])
-                        }
-                        if cur_nl >= n {
-                            break
-                        }
-                        if cont_lines < std.u32.MAX {
-                            cont_lines += 1u32
-                        }
-                        let np: u64 = cur_nl + 1u64
-                        cur_nl = std.bytes.find_byte(raw, np, n, 10u8)
-                        let ne: u64 = if cur_nl > np && raw[cur_nl - 1u64] == 13u8 { cur_nl - 1u64 } else { cur_nl }
-                        seg = raw[np..ne]
-                    } else {
-                        if seg.len() > 0u64 {
-                            joined.push_bytes(seg)
-                        }
-                        break
-                    }
-                }
-            }
-            let dbytes: [u8] = if has_cont { joined.view_of() } else { dir_slice }
+            let dbytes: [u8] = line[ls..line.len()]
             let dn: u64 = dbytes.len()
             let (kw_s, kw_in_block): (u64, bool) = pg_skip_ws_and_block_comments(dbytes, 1u64, dn, false)
             if kw_in_block {
@@ -1916,7 +1905,7 @@ priv fn pg_filter_active_glsl_inner(
                         if ne > ns {
                             let mname: str = raw_to_str(rest[ns..ne])
                             let is_fn_macro: bool = ne < rest.len() && rest[ne] == '('
-                            ensure_local_prop_env(env, mut local_macros, mut has_local)
+                            pg_ensure_local_env(env, mut local_macros, mut has_local)
                             if is_fn_macro {
                                 // Record function-like macros as defined for `defined(X)` without substituting body.
                                 local_macros.insert(move mname, "")
@@ -1940,38 +1929,30 @@ priv fn pg_filter_active_glsl_inner(
                     let ns: u64 = skip_hspace(cb, 0u64, cb.len())
                     let ne: u64 = scan_ident_end(cb, ns, cb.len())
                     if ne > ns {
-                        ensure_local_prop_env(env, mut local_macros, mut has_local)
+                        pg_ensure_local_env(env, mut local_macros, mut has_local)
                         local_macros.insert(raw_to_str(cb[ns..ne]), PROFILE_OPT_DISABLED.clone())
                     }
                 }
             }
 
             out.push_byte(10u8)
-            if cur_nl >= n {
-                break
-            }
-            let next_ln: u64 = line_no.to_u64() + 1u64 + cont_lines.to_u64()
-            line_no = if next_ln > std.u32.MAX.to_u64() { std.u32.MAX } else { next_ln.to_u32() }
-            pos = cur_nl + 1u64
-            continue
-        }
-
-        if active && line.len() > 0u64 {
-            out.push_bytes(line)
-        }
-        out.push_byte(10u8)
-        in_block = if after_lead_in_block {
-            true
         } else {
-            advance_block_comment_state(line[ls..line.len()], false)
+            if active && line.len() > 0u64 {
+                out.push_bytes(line)
+            }
+            out.push_byte(10u8)
+            in_block = if after_lead_in_block {
+                true
+            } else {
+                advance_block_comment_state(line[ls..line.len()], false)
+            }
         }
-        if nl >= n {
+        if cur_nl >= n {
             break
         }
-        if line_no < std.u32.MAX {
-            line_no += 1u32
-        }
-        pos = nl + 1u64
+        let next_ln: u64 = line_no.to_u64() + 1u64 + cont_lines.to_u64()
+        line_no = if next_ln > std.u32.MAX.to_u64() { std.u32.MAX } else { next_ln.to_u32() }
+        pos = cur_nl + 1u64
     }
 
     .Ok(bytes_buf_to_str(out))
@@ -2075,8 +2056,10 @@ priv fn pg_resolve_line_loc(
     (fallback.clone(), cur_line)
 }
 
-/// Scans `const` directives from active preprocessor branches of `src` using `macro_env`,
-/// returning `Err(GlslErr.BadConditional)` when an active `#if` or `#elif` expression fails.
+/// Validates active preprocessor conditionals in `src` using `macro_env` and scans `const`
+/// directives from the active branches, returning `Err(GlslErr.BadConditional)` with
+/// `file_table`-resolved coordinates when an active `#if` or `#elif` expression fails.
+/// Skips `scan_const_directives` when the filtered source contains no `const`.
 priv fn pg_scan_active_const_directives(
     src: str,
     file_table: [str],
@@ -2084,7 +2067,7 @@ priv fn pg_scan_active_const_directives(
     macro_env: Map<str, str>,
     mut consts: ConstDirectives,
 ) -> Result<(), GlslErr> {
-    if src.is_empty() || !src.contains("const") {
+    if src.is_empty() {
         return .Ok(())
     }
     let active: str = match filter_active_glsl_with_env_checked(src, macro_env) {
@@ -2098,7 +2081,9 @@ priv fn pg_scan_active_const_directives(
             })
         },
     }
-    scan_const_directives(active, mut consts)
+    if active.contains("const") {
+        scan_const_directives(active, mut consts)
+    }
     .Ok(())
 }
 
