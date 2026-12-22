@@ -309,6 +309,8 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert mods_json.contains("\"probe\"")
         assert mods_json.contains("\"siphon\"")
         assert mods_json.contains("\"ember\"")
+        assert mods_json.contains("\"showcase\"")
+        assert mods_json.contains("\"laserio\"")
 
         let ah: u64 = std.hash.xxh64("marrow:hello.txt", 0u64)
         assert test_str_query(wire.QUERY_ASSET_BYTES, ah) == "hello-clot"
@@ -530,10 +532,20 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert rt_reload_mod(999u64, 0u64, 0u64, 0u64, 0u64) == -1i32
         assert rt_reload_mod(0u64, 0u64, 0u64, 0u64, 0u64) == -1i32
 
+        // Verify opt-in showcase (slot 6), laserio (slot 7), and headless mesh/particle clearing.
+        test_verify_showcase_and_laserio_singleton(f_addr)
+
         // Mark pack change post-init, then verify shutdown saves `marrow.bcfg` and removes `control.json`.
         assert test_set_cfg(1u64, "pack", "3") == 0i32
         let cfg_file: str = bcfg_path(base_dir)
         rt_shutdown()
+        let core_shut: RuntimeCore = std.hot.box_take<RuntimeCore>(core_h)
+        assert gpu.MeshRenderer.count(core_shut.meshes) == 0u32
+        assert queued_particle_count(core_shut) == 0u32
+        assert core_shut.particles.staging.len() == 0u64
+        assert !core_shut.meshes.ready && !core_shut.particles.ready
+        std.hot.box_put<RuntimeCore>(core_h, move core_shut)
+
         let ctrl_after: bool = std.sys.Fs.exists(ctrl_path)?
         assert !ctrl_after
         assert raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) == 0u64
@@ -1030,5 +1042,271 @@ test "query_asset_list_and_model_quads_clot_helpers" {
             .None => assert false,
         }
         assert clot_locate_model_quads(addr, img.len(), 0x1234u64) is .None
+    }
+}
+
+priv fn test_hud_inst_snapshot(f_addr: u64) -> (u32, u32, u64) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    let flags: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+    let uh: u64 = ui_handle()
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    ui.assemble_layers(mut ctx)
+    let count: u32 = ctx.inst_count
+    let digest: u64 = std.hash.xxh64(ctx.inst_bytes.view_of(), 0u64)
+    std.hot.box_put<ui.UiContext>(uh, move ctx)
+    (flags, count, digest)
+}
+
+priv fn test_verify_showcase_and_laserio_singleton(f_addr: u64) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let bh: u64 = bridge_handle()
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+
+    // Slots 6 and 7 must be disabled by default.
+    provide { RuntimeHost(bh) } {
+        assert marrow.Host.mod_id(SHOWCASE_MOD_SLOT) == "showcase"
+        assert marrow.Host.mod_id(LASERIO_MOD_SLOT) == "laserio"
+        assert !marrow.Host.mod_info(SHOWCASE_MOD_SLOT).enabled
+        assert !marrow.Host.mod_info(LASERIO_MOD_SLOT).enabled
+    }
+
+    // Isolate UI output by temporarily disabling slots 0..5.
+    let saved_enabled: [bool; 6] = [false; 6]
+    let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let si: u64 = 0u64
+    while si < 6u64 {
+        saved_enabled[si] = c0.agent.mod_enabled[si]
+        c0.agent.mod_enabled[si] = false
+        si += 1u64
+    }
+    let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+    sync_mod_tables(mut c0, mut b0)
+    c0.active_hooks_mask = compute_active_hooks(c0, b0.mods)
+    std.hot.box_put<HostBridge>(bh, move b0)
+    write_active_mask(f_addr, c0.active_hooks_mask)
+    std.hot.box_put<RuntimeCore>(ch, move c0)
+
+    // With showcase and laserio disabled, HOOK_HUD_2D emits zero instances.
+    let (f_off, n_off, _d_off) = test_hud_inst_snapshot(f_addr)
+    assert n_off == 0u32
+    assert (f_off & wire.OUT_UNGRAB_CURSOR) == 0u32
+
+    // Invalid showcase config values are rejected with -2.
+    assert test_set_cfg(0u64, "showcase.enabled", "bogus") == -2i32
+    assert test_set_cfg(0u64, "showcase.theme", "sepia") == -2i32
+    assert test_set_cfg(0u64, "showcase.tab", "9") == -2i32
+
+    // Enable showcase and verify non-zero UI instances, cursor ungrab, themes, and tabs.
+    assert test_set_cfg(0u64, "showcase.enabled", "true") == 0i32
+    assert test_set_cfg(0u64, "showcase.theme", "light") == 0i32
+    assert test_set_cfg(0u64, "showcase.tab", "0") == 0i32
+    let (f_sc_l, n_sc_l, d_sc_l) = test_hud_inst_snapshot(f_addr)
+    assert n_sc_l > 0u32
+    assert (f_sc_l & wire.OUT_UNGRAB_CURSOR) != 0u32
+
+    assert test_set_cfg(0u64, "showcase.theme", "dark") == 0i32
+    let (_f_sc_d, n_sc_d, d_sc_d) = test_hud_inst_snapshot(f_addr)
+    assert n_sc_d > 0u32
+    assert d_sc_d != d_sc_l
+
+    assert test_set_cfg(0u64, "showcase.theme", "hc") == 0i32
+    assert test_set_cfg(0u64, "showcase.tab", "1") == 0i32
+    let (_f_sc_h, n_sc_h, d_sc_h) = test_hud_inst_snapshot(f_addr)
+    assert n_sc_h > 0u32
+    assert d_sc_h != d_sc_d
+
+    assert test_set_cfg(0u64, "showcase.tab", "2") == 0i32
+    let m_chk: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+    assert m_chk.showcase.open
+    assert m_chk.showcase.tab == showcase.TAB_UPGRADES
+    std.hot.box_put<BuiltinMods>(mh, move m_chk)
+
+    // Disabling via mod.showcase alias stops UI emission.
+    assert test_set_cfg(0u64, "mod.showcase", "0") == 0i32
+    let (_f_sc_off, n_sc_off, _d_sc_off) = test_hud_inst_snapshot(f_addr)
+    assert n_sc_off == 0u32
+
+    // Invalid laserio config values are rejected with -2.
+    assert test_set_cfg(0u64, "laserio.enabled", "nope") == -2i32
+    assert test_set_cfg(0u64, "laserio.demo", "nope") == -2i32
+    assert test_set_cfg(0u64, "laserio.screen", "unknown") == -2i32
+
+    // Enabling laserio.demo while laserio is disabled does not activate HOOK_WORLD_RENDER_INSTANCED.
+    assert test_set_cfg(0u64, "laserio.demo", "true") == 0i32
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+
+    // Enabling laserio.screen while laserio is disabled emits zero instances.
+    assert test_set_cfg(0u64, "laserio.screen", "node") == 0i32
+    let (_f_ld, n_ld, _d_ld) = test_hud_inst_snapshot(f_addr)
+    assert n_ld == 0u32
+
+    // Enable laserio via mod.laserio and verify HOOK_WORLD_RENDER_INSTANCED is active and queues clear headless.
+    assert test_set_cfg(0u64, "mod.laserio", "1") == 0i32
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+
+    let cq: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    gpu.MeshRenderer.push_rel(mut cq.meshes, 1u32, gpu.MeshInstance.identity())
+    let pi: u64 = 0u64
+    while pi < gpu.PARTICLE_INSTANCE_BYTES {
+        cq.particle_additive.push(0xAAu8)
+        cq.particles.staging.push(0x55u8)
+        pi += 1u64
+    }
+    assert gpu.MeshRenderer.count(cq.meshes) == 1u32
+    assert queued_particle_count(cq) == 1u32
+    std.hot.box_put<RuntimeCore>(ch, move cq)
+
+    let _w: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+    let ca: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert gpu.BeamRenderer.count(ca.beams) == 0u32
+    assert gpu.BeamRenderer.count(ca.beams_alpha) == 0u32
+    assert gpu.MeshRenderer.count(ca.meshes) == 0u32
+    assert queued_particle_count(ca) == 0u32
+    assert ca.particles.staging.len() == 0u64
+    std.hot.box_put<RuntimeCore>(ch, move ca)
+
+    // Render all 5 LaserIO demo screens and verify non-zero instances + cursor ungrab.
+    let screens: [str; 5] = ["node", "card", "filter", "holder", "connector"]
+    let sci: u64 = 0u64
+    while sci < 5u64 {
+        assert test_set_cfg(0u64, "laserio.screen", screens[sci]) == 0i32
+        let (fs, ns, _ds) = test_hud_inst_snapshot(f_addr)
+        assert ns > 0u32
+        assert (fs & wire.OUT_UNGRAB_CURSOR) != 0u32
+        sci += 1u64
+    }
+    assert test_set_cfg(0u64, "laserio.screen", "none") == 0i32
+    let (_fn, nn, _dn) = test_hud_inst_snapshot(f_addr)
+    assert nn == 0u32
+
+    // Restore default opt-in settings and slots 0..5.
+    assert test_set_cfg(0u64, "showcase.theme", "light") == 0i32
+    assert test_set_cfg(0u64, "showcase.tab", "0") == 0i32
+    assert test_set_cfg(0u64, "laserio.demo", "false") == 0i32
+    assert test_set_cfg(0u64, "laserio.enabled", "false") == 0i32
+    let cr: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        cr.agent.mod_enabled[ri] = saved_enabled[ri]
+        ri += 1u64
+    }
+    let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+    sync_mod_tables(mut cr, mut br)
+    cr.active_hooks_mask = compute_active_hooks(cr, br.mods)
+    std.hot.box_put<HostBridge>(bh, move br)
+    write_active_mask(f_addr, cr.active_hooks_mask)
+    std.hot.box_put<RuntimeCore>(ch, move cr)
+}
+
+test "mesh_particle_renderer_lifecycle_and_laserio_demo_beams" {
+    provide { sys.SysC } {
+        // Headless MeshRenderer init/destroy is a safe no-op with ready == false.
+        let mr: gpu.MeshRenderer = gpu.MeshRenderer.init()
+        assert !mr.ready
+        assert mr.prog == 0u32 && mr.inst_vbo == 0u32 && mr.bone_ubo == 0u32
+        gpu.MeshRenderer.destroy(mut mr)
+        gpu.MeshRenderer.destroy(mut mr)
+        assert !mr.ready && gpu.MeshRenderer.count(mr) == 0u32
+
+        // Headless ParticleRenderer init/destroy is a safe no-op with ready == false.
+        let pr: gpu.ParticleRenderer = gpu.ParticleRenderer.init()
+        assert !pr.ready
+        assert pr.prog == 0u32 && pr.vao == 0u32 && pr.inst_vbo == 0u32
+        gpu.ParticleRenderer.destroy(mut pr)
+        gpu.ParticleRenderer.destroy(mut pr)
+        assert !pr.ready && pr.staging.len() == 0u64
+
+        // RuntimeCore initializes with empty renderers and opt-in flags disabled.
+        let core: RuntimeCore = RuntimeCore.new()
+        assert !core.showcase_enabled && !core.laserio_enabled && !core.laserio_demo
+        assert core.laserio_screen is .None
+        assert gpu.MeshRenderer.count(core.meshes) == 0u32
+        assert queued_particle_count(core) == 0u32
+
+        // append_mesh_draws forwards marrow.MeshDrawCall records and sets HOOK_WORLD_RENDER_INSTANCED.
+        let insts: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+        insts.push(marrow.MeshInstance {
+            rel_pos_sx: [1.0f32, 2.0f32, 3.0f32, 1.0f32],
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            scale_yz: [1.0f32, 1.0f32],
+            uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+            rgba_le: 0xFFFFFFFFu32,
+            light_mat: [240u8, 240u8, 0u8, 0u8],
+            meta: [0u16, 0u16, 0u16, 0u16],
+        })
+        let draws: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+        draws.push(marrow.MeshDrawCall { mesh_id: 2u32, instances: move insts })
+        append_mesh_draws(mut core, draws)
+        assert gpu.MeshRenderer.count(core.meshes) == 1u32
+        assert (core.active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+        gpu.MeshRenderer.clear(mut core.meshes)
+        assert gpu.MeshRenderer.count(core.meshes) == 0u32
+
+        // compute_active_hooks tracks laserio_enabled && laserio_demo on client only.
+        let metas: Vec<ModMeta> = default_mod_metas()
+        assert metas.len() == BUILTIN_MOD_COUNT.to_u64()
+        assert metas[SHOWCASE_MOD_SLOT.to_u64()].id == "showcase"
+        assert !metas[SHOWCASE_MOD_SLOT.to_u64()].enabled
+        assert metas[LASERIO_MOD_SLOT.to_u64()].id == "laserio"
+        assert !metas[LASERIO_MOD_SLOT.to_u64()].enabled
+        assert (compute_active_hooks(core, metas) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+        core.laserio_demo = true
+        assert (compute_active_hooks(core, metas) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+        core.laserio_enabled = true
+        assert (compute_active_hooks(core, metas) & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+        core.host_flags = wire.HOST_FLAG_SERVER
+        assert (compute_active_hooks(core, metas) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+        core.host_flags = 0u32
+
+        // emit_laserio_demo_beams produces 6 dual-core beams (6 additive core + 6 alpha halo).
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, 0.0f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, -58.0f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, 0.0f64)
+        wire.put_i64_le(mut core.frame.bytes, wire.HF_WORLD_TIME_TICKS, 100i64)
+        let emitted: u32 = emit_laserio_demo_beams(mut core)
+        assert emitted == 12u32
+        assert gpu.BeamRenderer.count(core.beams) == 6u32
+        assert gpu.BeamRenderer.count(core.beams_alpha) == 6u32
+
+        // First core segment must span (-3.5, -59.5, -2.5) -> (-3.5, -59.5, 2.5) relative to (0, -58, 0).
+        match gpu.read_beam_segment_le(core.beams.builder.bytes.view_of(), 0u64) {
+            .Some(seg) => {
+                assert std.f32.abs(seg.rel_start[0] - (-3.5f32)) < 0.001f32
+                assert std.f32.abs(seg.rel_start[1] - (-1.5f32)) < 0.001f32
+                assert std.f32.abs(seg.rel_start[2] - (-2.5f32)) < 0.001f32
+                assert std.f32.abs(seg.rel_end[0] - (-3.5f32)) < 0.001f32
+                assert std.f32.abs(seg.rel_end[1] - (-1.5f32)) < 0.001f32
+                assert std.f32.abs(seg.rel_end[2] - 2.5f32) < 0.001f32
+                assert (seg.uv_flags[0] & gpu.BEAM_ADDITIVE_HDR) != 0u16
+            },
+            .None => assert false,
+        }
+        match gpu.read_beam_segment_le(core.beams_alpha.builder.bytes.view_of(), 0u64) {
+            .Some(halo) => {
+                assert (halo.uv_flags[0] & gpu.BEAM_ADDITIVE_HDR) == 0u16
+                assert std.f32.abs(halo.width - laserio.BEAM_LINK_HALO_WIDTH) < 0.001f32
+            },
+            .None => assert false,
+        }
+
+        // Preserve-helper leaves queued instances intact when GL is unavailable.
+        gpu.MeshRenderer.push_rel(mut core.meshes, 1u32, gpu.MeshInstance.identity())
+        let prev_m: gpu.MeshRenderer = std.mem.replace<gpu.MeshRenderer>(mut core.meshes, gpu.MeshRenderer.new())
+        core.meshes = init_mesh_renderer_preserving(move prev_m)
+        assert !core.meshes.ready && gpu.MeshRenderer.count(core.meshes) == 1u32
+        gpu.MeshRenderer.destroy(mut core.meshes)
+        assert gpu.MeshRenderer.count(core.meshes) == 0u32
+
+        gpu.ParticleRenderer.set_atlas_grid(mut core.particles, 4u32, 2u32)
+        let prev_p: gpu.ParticleRenderer = std.mem.replace<gpu.ParticleRenderer>(mut core.particles, gpu.ParticleRenderer.new())
+        core.particles = init_particle_renderer_preserving(move prev_p)
+        assert !core.particles.ready && core.particles.atlas_cols == 4u32 && core.particles.atlas_rows == 2u32
+        gpu.ParticleRenderer.destroy(mut core.particles)
+        assert core.particles.staging.len() == 0u64
     }
 }

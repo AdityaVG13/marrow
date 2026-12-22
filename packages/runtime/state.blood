@@ -3,13 +3,19 @@ namespace runtime
 // Persistent runtime state, C11 handle-slot externs, raw ring/clot readers,
 // and `marrow.bcfg` config persistence for the fused `marrow` native library.
 
-/// Number of built-in first-party mods statically fused into `marrow` (slots `0..4` active, slot `5` opt-in `ember`).
-pub const BUILTIN_MOD_COUNT: u32 = 6u32
+/// Number of built-in first-party mods statically fused into `marrow` (slots `0..4` active, slots `5..7` opt-in).
+pub const BUILTIN_MOD_COUNT: u32 = 8u32
 
 /// Slot index of the opt-in built-in `examples/ember` showcase mod.
 pub const EMBER_MOD_SLOT: u32 = 5u32
 
-/// Maximum number of runtime mod slots (built-in `0..5` plus dynamic overrides).
+/// Slot index of the opt-in built-in `examples/showcase` UI kit showcase mod.
+pub const SHOWCASE_MOD_SLOT: u32 = 6u32
+
+/// Slot index of the opt-in built-in `mods/laserio` mod.
+pub const LASERIO_MOD_SLOT: u32 = 7u32
+
+/// Maximum number of runtime mod slots (built-in `0..7` plus dynamic overrides).
 pub const MAX_MOD_SLOTS: u32 = 256u32
 
 /// Maximum `.clot` byte length verified in memory during `marrow_mmap_clot` (`128 MiB`).
@@ -312,10 +318,28 @@ pub struct RuntimeCore {
     pub beams: gpu.BeamRenderer
     /// Depth-occluded alpha-blended 3D wireframe renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
     pub beams_alpha: gpu.BeamRenderer
+    /// Depth-tested instanced 3D mesh renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
+    pub meshes: gpu.MeshRenderer
+    /// Batched 3D billboard particle renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
+    pub particles: gpu.ParticleRenderer
+    /// Queued packed 32-byte cutout `ParticleInstance` records waiting for flush.
+    pub particle_cutout: Vec<u8>
+    /// Queued packed 32-byte alpha-blended `ParticleInstance` records waiting for flush.
+    pub particle_alpha: Vec<u8>
+    /// Queued packed 32-byte additive-glow `ParticleInstance` records waiting for flush.
+    pub particle_additive: Vec<u8>
     /// Active lossless `.mvid` (`MVID1`) video recorder accumulator.
     pub mvid: MvidRecorder
     /// Whether the opt-in built-in `ember` showcase mod (slot 5) is enabled.
     pub ember_enabled: bool
+    /// Whether the opt-in built-in `showcase` UI mod (slot 6) is enabled.
+    pub showcase_enabled: bool
+    /// Whether the opt-in built-in `laserio` mod (slot 7) is enabled.
+    pub laserio_enabled: bool
+    /// Whether the LaserIO demo beam scene is emitted on `HOOK_WORLD_RENDER_INSTANCED`.
+    pub laserio_demo: bool
+    /// Active LaserIO demo screen selected via `laserio.screen`, or `.None` when closed.
+    pub laserio_screen: Option<laserio.LaserScreenKind>
     /// Monotonic client tick counter advanced once per `HOOK_CLIENT_TICK`.
     pub client_tick: u64
     /// `true` while `bot.BotController` owns virtual inputs (or needs one release tick).
@@ -330,7 +354,7 @@ pub struct RuntimeCore {
     pub agent: agent.AgentServer
 }
 
-/// Container holding the statically fused first-party mod states (including opt-in `ember`).
+/// Container holding the statically fused first-party mod states (including opt-in slots `5..7`).
 pub struct BuiltinMods {
     /// Slot 0: Bloodstream shader loader and drawer.
     pub bloodstream: bloodstream.BloodstreamState
@@ -346,6 +370,18 @@ pub struct BuiltinMods {
     pub ember: ember.EmberState
     /// `true` once `ember.on_init` has executed during the current runtime session.
     pub ember_inited: bool
+    /// Slot 6: Opt-in UI kit showcase mod state.
+    pub showcase: showcase.ShowcaseState
+    /// Slot 7: Pre-populated LaserIO node screen demo state.
+    pub laserio_node_screen: laserio.NodeScreenState
+    /// Slot 7: Pre-populated LaserIO card screen demo state.
+    pub laserio_card_screen: laserio.CardScreenState
+    /// Slot 7: Pre-populated LaserIO filter screen demo state.
+    pub laserio_filter_screen: laserio.FilterScreenState
+    /// Slot 7: Pre-populated LaserIO card holder screen demo state.
+    pub laserio_holder_screen: laserio.HolderScreenState
+    /// Slot 7: Pre-populated LaserIO connector settings screen demo state.
+    pub laserio_conn_screen: laserio.ConnectorScreenState
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -353,7 +389,7 @@ pub fn zero_host_frame() -> wire.HostFrame {
     wire.HostFrame { bytes: [0u8; 4096] }
 }
 
-/// Constructs the five default built-in first-party mod metadata entries.
+/// Constructs the eight default built-in first-party mod metadata entries.
 pub fn default_mod_metas() -> Vec<ModMeta> {
     let out: Vec<ModMeta> = Vec.with_capacity<ModMeta>(8u64)
     out.push(ModMeta {
@@ -429,6 +465,26 @@ pub fn default_mod_metas() -> Vec<ModMeta> {
         quarantined: false,
         last_us: 0u32,
     })
+    out.push(ModMeta {
+        slot: SHOWCASE_MOD_SLOT,
+        id: "showcase",
+        caps_mask: manifest.CAP_HUD | manifest.CAP_INPUT,
+        hooks_mask: wire.HOOK_HUD_2D,
+        traps: 0u32,
+        enabled: false,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    out.push(ModMeta {
+        slot: LASERIO_MOD_SLOT,
+        id: "laserio",
+        caps_mask: manifest.CAP_MACHINE | manifest.CAP_RENDER | manifest.CAP_HUD | manifest.CAP_INPUT | manifest.CAP_NET,
+        hooks_mask: wire.HOOK_HUD_2D,
+        traps: 0u32,
+        enabled: false,
+        quarantined: false,
+        last_us: 0u32,
+    })
     out
 }
 
@@ -496,7 +552,7 @@ pub fn offline_gpu() -> gpu.GpuPipeline needs { sys.SysC } {
 
 /// Constructs an uninitialized `RuntimeCore`.
 pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
-    RuntimeCore {
+    let core: RuntimeCore = RuntimeCore {
         initialized: false,
         config_flags: 0u32,
         host_flags: 0u32,
@@ -533,8 +589,17 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         gpu: offline_gpu(),
         beams: gpu.BeamRenderer.new(),
         beams_alpha: gpu.BeamRenderer.new(),
+        meshes: gpu.MeshRenderer.new(),
+        particles: gpu.ParticleRenderer.new(),
+        particle_cutout: Vec.new<u8>(),
+        particle_alpha: Vec.new<u8>(),
+        particle_additive: Vec.new<u8>(),
         mvid: MvidRecorder.new(),
         ember_enabled: false,
+        showcase_enabled: false,
+        laserio_enabled: false,
+        laserio_demo: false,
+        laserio_screen: .None,
         client_tick: 0u64,
         bot_driving: false,
         bot_hotbar_key: 0u32,
@@ -542,9 +607,85 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         frame_begin_ns: 0u64,
         agent: agent.new_offline("", "26.1.2", "", 0u32),
     }
+    core.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()] = false
+    core.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()] = false
+    core.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()] = false
+    core
 }
 
-/// Constructs default state for all built-in first-party mods (including opt-in `ember`).
+priv fn demo_showcase_state() -> showcase.ShowcaseState {
+    let st: showcase.ShowcaseState = showcase.ShowcaseState.new()
+    st.open = false
+    st
+}
+
+priv fn demo_laserio_node_screen() -> laserio.NodeScreenState {
+    let st: laserio.NodeScreenState = laserio.NodeScreenState.empty()
+    st.active_face = mesh.FACE_NORTH
+    st.face_card_counts = [1u8, 2u8, 3u8, 0u8, 1u8, 2u8]
+    st.card_slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ITEM.to_u64(), amount: 1i64, is_mb: false }
+    st.card_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_FLUID.to_u64(), amount: 1i64, is_mb: false }
+    st.card_slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ENERGY.to_u64(), amount: 1i64, is_mb: false }
+    st.overclocker_slot = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_NODE.to_u64(), amount: 4i64, is_mb: false }
+    st.show_particles = true
+    st.holder_docked = true
+    st.holder_auto_pickup = true
+    st.holder_slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_REDSTONE.to_u64(), amount: 2i64, is_mb: false }
+    st.holder_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 4i64, is_mb: false }
+    st
+}
+
+priv fn demo_laserio_card_screen() -> laserio.CardScreenState {
+    let st: laserio.CardScreenState = laserio.CardScreenState.for_kind(laserio.GUI_CARD_ITEM)
+    st.mode = laserio.MODE_EXTRACT
+    st.channel = 9u8
+    st.overclockers = 2u8
+    st.extract_amt = 16i64
+    st.tick_speed = 10u16
+    st.filter_kind = laserio.GUI_FILTER_BASIC
+    st.filter_slot = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 1i64, is_mb: false }
+    st.oc_slot = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 2i64, is_mb: false }
+    st.from_node = true
+    st
+}
+
+priv fn demo_laserio_filter_screen() -> laserio.FilterScreenState {
+    let st: laserio.FilterScreenState = laserio.FilterScreenState.for_kind(laserio.GUI_FILTER_COUNT)
+    st.allow_list = true
+    st.from_card = true
+    st.slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_LOGIC_CHIP.to_u64(), amount: 64i64, is_mb: false }
+    st.slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 16i64, is_mb: false }
+    st.slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ITEM.to_u64(), amount: 8i64, is_mb: false }
+    st
+}
+
+priv fn demo_laserio_holder_screen() -> laserio.HolderScreenState {
+    let st: laserio.HolderScreenState = laserio.HolderScreenState.empty()
+    st.auto_pickup = true
+    st.slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ITEM.to_u64(), amount: 4i64, is_mb: false }
+    st.slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_FLUID.to_u64(), amount: 2i64, is_mb: false }
+    st.slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ENERGY.to_u64(), amount: 2i64, is_mb: false }
+    st.slots[3u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 8i64, is_mb: false }
+    st.slots[4u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 4i64, is_mb: false }
+    st
+}
+
+priv fn demo_laserio_conn_screen() -> laserio.ConnectorScreenState {
+    let st: laserio.ConnectorScreenState = laserio.ConnectorScreenState.default_node()
+    st.is_connector = true
+    st.is_advanced = true
+    st.from_node = false
+    st.wrench_alpha = 64u8
+    st.local_link_count = 3u32
+    st.has_partner = true
+    st.partner_dim = "the_nether"
+    st.partner_x = -3i32
+    st.partner_y = 64i32
+    st.partner_z = 12i32
+    st
+}
+
+/// Constructs default state for all built-in first-party mods (including opt-in slots `5..7`).
 pub fn BuiltinMods.new() -> BuiltinMods {
     BuiltinMods {
         bloodstream: bloodstream.BloodstreamState.new(),
@@ -554,6 +695,12 @@ pub fn BuiltinMods.new() -> BuiltinMods {
         siphon: siphon.SiphonState.new(16u32),
         ember: ember.EmberState.new(),
         ember_inited: false,
+        showcase: demo_showcase_state(),
+        laserio_node_screen: demo_laserio_node_screen(),
+        laserio_card_screen: demo_laserio_card_screen(),
+        laserio_filter_screen: demo_laserio_filter_screen(),
+        laserio_holder_screen: demo_laserio_holder_screen(),
+        laserio_conn_screen: demo_laserio_conn_screen(),
     }
 }
 
@@ -1332,9 +1479,15 @@ pub fn compute_active_hooks(
     if core.agent.ready {
         mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D
     }
+    let p_count: u64 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES)
+        + (core.particle_alpha.len() / gpu.PARTICLE_INSTANCE_BYTES)
+        + (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES)
     if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
         && (gpu.BeamRenderer.count(core.beams) > 0u32
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
+            || gpu.MeshRenderer.count(core.meshes) > 0u32
+            || p_count > 0u64
+            || (core.laserio_enabled && core.laserio_demo)
             || core.agent.trace_active)
     {
         mask = mask | wire.HOOK_WORLD_RENDER_INSTANCED

@@ -350,6 +350,14 @@ priv fn drain_agent_actions(
         let on: bool = toggles[ti].1
         if slot < MAX_MOD_SLOTS {
             core.agent.mod_enabled[slot.to_u64()] = on
+            if slot == EMBER_MOD_SLOT {
+                core.ember_enabled = on
+            } else if slot == SHOWCASE_MOD_SLOT {
+                core.showcase_enabled = on
+                mods.showcase.open = on
+            } else if slot == LASERIO_MOD_SLOT {
+                core.laserio_enabled = on
+            }
             mask_dirty = true
         }
         ti += 1u64
@@ -420,6 +428,26 @@ priv fn init_beam_renderer_preserving(move prev: gpu.BeamRenderer) -> gpu.BeamRe
     br
 }
 
+priv fn init_mesh_renderer_preserving(move prev: gpu.MeshRenderer) -> gpu.MeshRenderer needs { sys.SysC } {
+    let saved_count: u32 = prev.batch.count
+    let saved_batch: gpu.InstanceBatch = move prev.batch
+    let mr: gpu.MeshRenderer = gpu.MeshRenderer.init()
+    if saved_count > 0u32 {
+        mr.batch = move saved_batch
+    }
+    mr
+}
+
+priv fn init_particle_renderer_preserving(move prev: gpu.ParticleRenderer) -> gpu.ParticleRenderer needs { sys.SysC } {
+    let cols: u32 = prev.atlas_cols
+    let rows: u32 = prev.atlas_rows
+    let pr: gpu.ParticleRenderer = gpu.ParticleRenderer.init()
+    if cols > 1u32 || rows > 1u32 {
+        gpu.ParticleRenderer.set_atlas_grid(mut pr, cols, rows)
+    }
+    pr
+}
+
 priv fn flush_bridge_outputs(
     mut core: RuntimeCore,
     mut mods: BuiltinMods,
@@ -448,10 +476,17 @@ priv fn flush_bridge_outputs(
         mut b.sim.beam_draws,
         Vec.new<marrow.BeamDrawCall>(),
     )
+    let mesh_draws: Vec<marrow.MeshDrawCall> = std.mem.replace<Vec<marrow.MeshDrawCall>>(
+        mut b.sim.mesh_draws,
+        Vec.new<marrow.MeshDrawCall>(),
+    )
     std.hot.box_put<HostBridge>(bh, move b)
 
     if beam_draws.len() > 0u64 {
         append_beam_draws(mut core, beam_draws)
+    }
+    if mesh_draws.len() > 0u64 {
+        append_mesh_draws(mut core, mesh_draws)
     }
 
     let li: u64 = 0u64
@@ -464,6 +499,14 @@ priv fn flush_bridge_outputs(
         let s: u32 = toggles[ti].0
         if s < MAX_MOD_SLOTS {
             core.agent.mod_enabled[s.to_u64()] = toggles[ti].1
+            if s == EMBER_MOD_SLOT {
+                core.ember_enabled = toggles[ti].1
+            } else if s == SHOWCASE_MOD_SLOT {
+                core.showcase_enabled = toggles[ti].1
+                mods.showcase.open = toggles[ti].1
+            } else if s == LASERIO_MOD_SLOT {
+                core.laserio_enabled = toggles[ti].1
+            }
         }
         ti += 1u64
     }
@@ -527,6 +570,16 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { sys.Sy
         core.beams_alpha = init_beam_renderer_preserving(move prev_alpha)
         if !core.beams_alpha.ready {
             agent.record_log(mut core.agent, 2u8, "runtime", "BeamRenderer.init (alpha) failed", core.beams_alpha.last_error.clone())
+        }
+        let prev_meshes: gpu.MeshRenderer = std.mem.replace<gpu.MeshRenderer>(mut core.meshes, gpu.MeshRenderer.new())
+        core.meshes = init_mesh_renderer_preserving(move prev_meshes)
+        if !core.meshes.ready {
+            agent.record_log(mut core.agent, 2u8, "runtime", "MeshRenderer.init failed", core.meshes.last_error.clone())
+        }
+        let prev_particles: gpu.ParticleRenderer = std.mem.replace<gpu.ParticleRenderer>(mut core.particles, gpu.ParticleRenderer.new())
+        core.particles = init_particle_renderer_preserving(move prev_particles)
+        if !core.particles.ready {
+            agent.record_log(mut core.agent, 2u8, "runtime", "ParticleRenderer.init failed", core.particles.last_error.clone())
         }
     } else if final_attempt {
         core.gl_attempted = true
@@ -840,6 +893,9 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
     mods.ember_inited = false
     gpu.BeamRenderer.clear(mut core.beams)
     gpu.BeamRenderer.clear(mut core.beams_alpha)
+    gpu.MeshRenderer.clear(mut core.meshes)
+    clear_particle_queues(mut core)
+    core.particles.staging.clear()
 
     if core.game_dir.len() > 0u64 {
         let sd: str = default_shadow_dir(core.game_dir)
@@ -871,7 +927,15 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
 
     let i: u32 = 0u32
     while i < BUILTIN_MOD_COUNT {
-        core.agent.mod_enabled[i.to_u64()] = if i == EMBER_MOD_SLOT { core.ember_enabled } else { true }
+        core.agent.mod_enabled[i.to_u64()] = if i == EMBER_MOD_SLOT {
+            core.ember_enabled
+        } else if i == SHOWCASE_MOD_SLOT {
+            core.showcase_enabled
+        } else if i == LASERIO_MOD_SLOT {
+            core.laserio_enabled
+        } else {
+            true
+        }
         i += 1u32
     }
     if core.mod_count < BUILTIN_MOD_COUNT {
@@ -938,11 +1002,16 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         ui.destroy_gpu(mut ctx)
         gpu.BeamRenderer.destroy(mut core.beams)
         gpu.BeamRenderer.destroy(mut core.beams_alpha)
+        gpu.MeshRenderer.destroy(mut core.meshes)
+        gpu.ParticleRenderer.destroy(mut core.particles)
         gpu.destroy_gpu(mut core.gpu)
     } else {
         gpu.BeamRenderer.clear(mut core.beams)
         gpu.BeamRenderer.clear(mut core.beams_alpha)
+        gpu.MeshRenderer.clear(mut core.meshes)
+        core.particles.staging.clear()
     }
+    clear_particle_queues(mut core)
     let s: u32 = 0u32
     while s < MAX_MOD_SLOTS {
         if sys.SysC.msys_dyn_is_loaded(s) != 0i32 {
@@ -1126,12 +1195,20 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     } else if hook_bit == wire.HOOK_WORLD_RENDER_INSTANCED {
         maybe_init_gl(mut core, false)
         sync_bridge_from_core(core, false, false)
+        if core.laserio_enabled && core.laserio_demo && builtin_active(core, LASERIO_MOD_SLOT) {
+            let tm: u64 = std.sys.Clock.now()
+            let _emitted: u32 = emit_laserio_demo_beams(mut core)
+            record_mod_timing(mut core, LASERIO_MOD_SLOT, tm, std.sys.Clock.now(), true)
+            core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
+        }
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         let has_beams: bool = gpu.BeamRenderer.count(core.beams) > 0u32
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
-        if core.gl_ready && has_beams {
+        let has_meshes: bool = gpu.MeshRenderer.count(core.meshes) > 0u32
+        let has_particles: bool = queued_particle_count(core) > 0u32
+        if core.gl_ready && (has_beams || has_meshes || has_particles) {
             let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
             let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
             let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
@@ -1144,11 +1221,84 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
             let ubo_slice: [u8] = core.frame.bytes[wire.UBO_OFFSET..(wire.UBO_OFFSET + wire.UBO_BYTES)]
             gpu.upload_blood_ubo(mut core.gpu, ubo_slice, gpu.BLOOD_UBO_ALT_SLOT)
-            gpu.BeamRenderer.flush(mut core.beams, core.gpu.ubo_buf, draw_fbo, fbw, fbh, true)
-            gpu.BeamRenderer.flush(mut core.beams_alpha, core.gpu.ubo_buf, draw_fbo, fbw, fbh, false)
-        } else if has_beams {
-            gpu.BeamRenderer.clear(mut core.beams)
-            gpu.BeamRenderer.clear(mut core.beams_alpha)
+            let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
+            let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
+            if has_meshes {
+                gpu.MeshRenderer.flush(
+                    mut core.meshes,
+                    core.gpu.ubo_buf,
+                    0u32,
+                    atlas_tex,
+                    0u32,
+                    lightmap_tex,
+                    draw_fbo,
+                    fbw,
+                    fbh,
+                )
+            }
+            if has_beams {
+                gpu.BeamRenderer.flush(mut core.beams_alpha, core.gpu.ubo_buf, draw_fbo, fbw, fbh, false)
+                gpu.BeamRenderer.flush(mut core.beams, core.gpu.ubo_buf, draw_fbo, fbw, fbh, true)
+            }
+            if has_particles {
+                let cut_n: u32 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
+                if cut_n > 0u32 {
+                    gpu.ParticleRenderer.flush_bucket(
+                        mut core.particles,
+                        core.particle_cutout.view_of(),
+                        cut_n,
+                        gpu.PARTICLE_BLEND_CUTOUT,
+                        core.gpu.ubo_buf,
+                        atlas_tex,
+                        draw_fbo,
+                        fbw,
+                        fbh,
+                    )
+                }
+                let alp_n: u32 = (core.particle_alpha.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
+                if alp_n > 0u32 {
+                    gpu.ParticleRenderer.flush_bucket(
+                        mut core.particles,
+                        core.particle_alpha.view_of(),
+                        alp_n,
+                        gpu.PARTICLE_BLEND_ALPHA,
+                        core.gpu.ubo_buf,
+                        atlas_tex,
+                        draw_fbo,
+                        fbw,
+                        fbh,
+                    )
+                }
+                let add_n: u32 = (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
+                if add_n > 0u32 {
+                    gpu.ParticleRenderer.flush_bucket(
+                        mut core.particles,
+                        core.particle_additive.view_of(),
+                        add_n,
+                        gpu.PARTICLE_BLEND_ADDITIVE,
+                        core.gpu.ubo_buf,
+                        atlas_tex,
+                        draw_fbo,
+                        fbw,
+                        fbh,
+                    )
+                }
+                clear_particle_queues(mut core)
+            }
+        } else {
+            if has_beams {
+                gpu.BeamRenderer.clear(mut core.beams)
+                gpu.BeamRenderer.clear(mut core.beams_alpha)
+            }
+            if has_meshes {
+                gpu.MeshRenderer.clear(mut core.meshes)
+            }
+            if has_particles {
+                clear_particle_queues(mut core)
+            }
+            if !core.gl_ready {
+                core.particles.staging.clear()
+            }
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_WORLD_POST {
@@ -1265,10 +1415,40 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), true)
         }
+        let overlay_open: bool = false
+        if core.showcase_enabled && builtin_active(core, SHOWCASE_MOD_SLOT) && mods.showcase.open {
+            set_active_mod_id("showcase")
+            set_ui_owner("showcase")
+            let tm: u64 = std.sys.Clock.now()
+            let ctx_sc: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let sw: f32 = ctx_sc.width.to_f32()
+            let sh: f32 = ctx_sc.height.to_f32()
+            showcase.render_showcase_ui(mut mods.showcase, mut ctx_sc, sw, sh)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_sc)
+            record_mod_timing(mut core, SHOWCASE_MOD_SLOT, tm, std.sys.Clock.now(), true)
+            if mods.showcase.open {
+                overlay_open = true
+            }
+        }
+        if core.laserio_enabled && builtin_active(core, LASERIO_MOD_SLOT) {
+            if core.laserio_screen is .Some(kind) {
+                set_active_mod_id("laserio")
+                set_ui_owner("laserio")
+                let tm: u64 = std.sys.Clock.now()
+                let ctx_lio: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                render_laserio_demo_screen(mut ctx_lio, mut mods, kind)
+                std.hot.box_put<ui.UiContext>(uh, move ctx_lio)
+                record_mod_timing(mut core, LASERIO_MOD_SLOT, tm, std.sys.Clock.now(), true)
+                overlay_open = true
+            }
+        }
 
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        if overlay_open {
+            out_flags = (out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+        }
 
         if core.gl_ready {
             sys.SysC.msys_gl_save_state()
@@ -1580,6 +1760,97 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
                 ensure_ember_init(mut mods_e, bh_e)
                 std.hot.box_put<BuiltinMods>(mh_e, move mods_e)
             }
+        }
+    } else if key == "showcase.enabled" || key == "mod.showcase" {
+        let .Some(on) = parse_bool_cfg(val) else {
+            return -2i32
+        }
+        core.showcase_enabled = on
+        let mh_s: u64 = RtC.mrt_slot_get(SLOT_MODS)
+        let mods_s: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_s)
+        mods_s.showcase.open = on
+        std.hot.box_put<BuiltinMods>(mh_s, move mods_s)
+        if core.initialized {
+            core.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()] = on
+            let bh_s: u64 = bridge_handle()
+            let b_s: HostBridge = std.hot.box_take<HostBridge>(bh_s)
+            sync_mod_tables(mut core, mut b_s)
+            core.active_hooks_mask = compute_active_hooks(core, b_s.mods)
+            std.hot.box_put<HostBridge>(bh_s, move b_s)
+            write_active_mask(core.frame_addr, core.active_hooks_mask)
+        }
+    } else if key == "showcase.theme" {
+        let t: str = val.trim()
+        let vth: kit_vanilla.VanillaTheme = if t == "light" {
+            kit_vanilla.VanillaTheme.light()
+        } else if t == "dark" {
+            kit_vanilla.VanillaTheme.dark()
+        } else if t == "hc" {
+            kit_vanilla.VanillaTheme.high_contrast()
+        } else {
+            return -2i32
+        }
+        let mh_t: u64 = RtC.mrt_slot_get(SLOT_MODS)
+        let mods_t: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_t)
+        mods_t.showcase.mode = vth.mode
+        std.hot.box_put<BuiltinMods>(mh_t, move mods_t)
+    } else if key == "showcase.tab" {
+        let t: str = val.trim()
+        let tab: u32 = if t == "0" {
+            showcase.TAB_SMELT
+        } else if t == "1" {
+            showcase.TAB_IO
+        } else if t == "2" {
+            showcase.TAB_UPGRADES
+        } else {
+            return -2i32
+        }
+        let mh_tb: u64 = RtC.mrt_slot_get(SLOT_MODS)
+        let mods_tb: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_tb)
+        mods_tb.showcase.tab = tab
+        std.hot.box_put<BuiltinMods>(mh_tb, move mods_tb)
+    } else if key == "laserio.enabled" || key == "mod.laserio" {
+        let .Some(on) = parse_bool_cfg(val) else {
+            return -2i32
+        }
+        core.laserio_enabled = on
+        if core.initialized {
+            core.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()] = on
+            let bh_l: u64 = bridge_handle()
+            let b_l: HostBridge = std.hot.box_take<HostBridge>(bh_l)
+            sync_mod_tables(mut core, mut b_l)
+            core.active_hooks_mask = compute_active_hooks(core, b_l.mods)
+            std.hot.box_put<HostBridge>(bh_l, move b_l)
+            write_active_mask(core.frame_addr, core.active_hooks_mask)
+        }
+    } else if key == "laserio.demo" {
+        let .Some(on) = parse_bool_cfg(val) else {
+            return -2i32
+        }
+        core.laserio_demo = on
+        if core.initialized {
+            let bh_d: u64 = bridge_handle()
+            let b_d: HostBridge = std.hot.box_take<HostBridge>(bh_d)
+            core.active_hooks_mask = compute_active_hooks(core, b_d.mods)
+            std.hot.box_put<HostBridge>(bh_d, move b_d)
+            write_active_mask(core.frame_addr, core.active_hooks_mask)
+        }
+    } else if key == "laserio.screen" {
+        let t: str = val.trim()
+        if t == "none" || t == "" {
+            core.laserio_screen = .None
+        } else if t == "node" {
+            core.laserio_screen = .Some(laserio.LaserScreenKind.Node)
+        } else if t == "card" {
+            core.laserio_screen = .Some(laserio.LaserScreenKind.Card)
+        } else if t == "filter" {
+            core.laserio_screen = .Some(laserio.LaserScreenKind.Filter)
+        } else if t == "holder" {
+            core.laserio_screen = .Some(laserio.LaserScreenKind.CardHolder)
+        } else if t == "connector" {
+            core.laserio_screen = .Some(laserio.LaserScreenKind.Connector)
+        } else {
+            return -2i32
         }
     } else if key.starts_with("knob.") && key.len() > 5u64 {
         let kname: str = key[5u64..key.len()].clone()

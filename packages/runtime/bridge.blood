@@ -125,6 +125,242 @@ pub fn append_beam_draws(mut core: RuntimeCore, draws: Vec<marrow.BeamDrawCall>)
     }
 }
 
+/// Appends `draws` collected from `marrow.Gpu.mesh_draw_instanced` into `core.meshes`.
+pub fn append_mesh_draws(mut core: RuntimeCore, draws: Vec<marrow.MeshDrawCall>) {
+    let di: u64 = 0u64
+    while di < draws.len() {
+        let mid: u32 = draws[di].mesh_id
+        let ii: u64 = 0u64
+        while ii < draws[di].instances.len() {
+            let s: marrow.MeshInstance = draws[di].instances[ii]
+            let ginst: gpu.MeshInstance = gpu.MeshInstance {
+                rel_pos_sx: s.rel_pos_sx,
+                quat: s.quat,
+                scale_yz: s.scale_yz,
+                uv_rect: s.uv_rect,
+                rgba_le: s.rgba_le,
+                light_mat: s.light_mat,
+                meta: s.meta,
+            }
+            gpu.MeshRenderer.push_rel(mut core.meshes, mid, ginst)
+            ii += 1u64
+        }
+        di += 1u64
+    }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && gpu.MeshRenderer.count(core.meshes) > 0u32 {
+        core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
+    }
+}
+
+/// Returns total queued `ParticleInstance` records across cutout, alpha, and additive buckets.
+pub fn queued_particle_count(core: RuntimeCore) -> u32 {
+    let n: u64 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES)
+        + (core.particle_alpha.len() / gpu.PARTICLE_INSTANCE_BYTES)
+        + (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES)
+    if n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { n.to_u32() }
+}
+
+/// Clears all queued particle instance byte buckets while retaining allocated capacity.
+pub fn clear_particle_queues(mut core: RuntimeCore) {
+    core.particle_cutout.clear()
+    core.particle_alpha.clear()
+    core.particle_additive.clear()
+}
+
+priv fn push_packed_beam_segments(mut core: RuntimeCore, raw: [u8], seg_count: u32) {
+    let i: u64 = 0u64
+    let n: u64 = seg_count.to_u64()
+    while i < n {
+        match gpu.read_beam_segment_le(raw, i * gpu.BEAM_SEGMENT_BYTES) {
+            .Some(seg) => {
+                if (seg.uv_flags[0] & gpu.BEAM_ADDITIVE_HDR) != 0u16 {
+                    gpu.WireframeBuilder.push_segment(mut core.beams.builder, seg)
+                } else {
+                    gpu.WireframeBuilder.push_segment(mut core.beams_alpha.builder, seg)
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+/// Emits the opt-in LaserIO demo beam scene into `core.beams` (additive HDR core)
+/// and `core.beams_alpha` (translucent outer halo) using `laserio.emit_link_beam`
+/// and `laserio.emit_card_sub_beam`.
+///
+/// Places the primary dual-core red beam between `(-3.5, -59.5, -2.5)` and
+/// `(-3.5, -59.5, 2.5)` so a stone wall at `(-3.5, -59, 0)` exercises hardware
+/// depth occlusion, plus cyan and gold diagonal channel beams and three `3x3`
+/// card sub-beams anchored on the north node at `(-4, -60, -3)`.
+pub fn emit_laserio_demo_beams(mut core: RuntimeCore) -> u32 {
+    let cam_pos: [f64; 3] = [
+        wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS),
+        wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64),
+        wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64),
+    ]
+    let world_time: f32 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS).to_f32()
+    let buf: [u8; 576] = [0u8; 576]
+    let written: u32 = 0u32
+
+    let red_link: laserio.BeamLink = laserio.BeamLink {
+        src_id: 1u32,
+        dst_id: 2u32,
+        src_pos: [-3.5f64, -59.5f64, -2.5f64],
+        dst_pos: [-3.5f64, -59.5f64, 2.5f64],
+        rgba: laserio.BEAM_DEFAULT_RED_RGBA,
+        wrench_alpha: 0u8,
+        channel_tint: laserio.BEAM_NO_CHANNEL_TINT,
+        is_connector_link: false,
+        is_cross_dim: false,
+    }
+    written += laserio.emit_link_beam(
+        mut buf,
+        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
+        red_link,
+        cam_pos,
+        world_time,
+        false,
+    )
+
+    let cyan_link: laserio.BeamLink = laserio.BeamLink {
+        src_id: 1u32,
+        dst_id: 3u32,
+        src_pos: [-3.5f64, -59.5f64, -2.5f64],
+        dst_pos: [-1.5f64, -57.5f64, -2.5f64],
+        rgba: laserio.BEAM_DEFAULT_RED_RGBA,
+        wrench_alpha: 0u8,
+        channel_tint: 9u8,
+        is_connector_link: false,
+        is_cross_dim: false,
+    }
+    written += laserio.emit_link_beam(
+        mut buf,
+        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
+        cyan_link,
+        cam_pos,
+        world_time,
+        false,
+    )
+
+    let gold_link: laserio.BeamLink = laserio.BeamLink {
+        src_id: 2u32,
+        dst_id: 4u32,
+        src_pos: [-3.5f64, -59.5f64, 2.5f64],
+        dst_pos: [-1.5f64, -57.5f64, 2.5f64],
+        rgba: laserio.BEAM_DEFAULT_RED_RGBA,
+        wrench_alpha: 0u8,
+        channel_tint: 4u8,
+        is_connector_link: true,
+        is_cross_dim: false,
+    }
+    written += laserio.emit_link_beam(
+        mut buf,
+        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
+        gold_link,
+        cam_pos,
+        world_time,
+        false,
+    )
+
+    let node_origin: [f64; 3] = [-4.0f64, -60.0f64, -3.0f64]
+    let card_fluid: laserio.CardFaceBeam = laserio.CardFaceBeam {
+        node_pos: node_origin,
+        face: mesh.FACE_EAST,
+        slot: 0u8,
+        card_kind: laserio.GUI_CARD_FLUID,
+        card_mode: laserio.MODE_EXTRACT,
+        channel: 3u8,
+        rs_channel: 0u8,
+        enabled: true,
+        reach: 0.3125f32,
+    }
+    written += laserio.emit_card_sub_beam(
+        mut buf,
+        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
+        card_fluid,
+        cam_pos,
+        world_time,
+    )
+
+    let card_item: laserio.CardFaceBeam = laserio.CardFaceBeam {
+        node_pos: node_origin,
+        face: mesh.FACE_EAST,
+        slot: 4u8,
+        card_kind: laserio.GUI_CARD_ITEM,
+        card_mode: laserio.MODE_EXTRACT,
+        channel: 9u8,
+        rs_channel: 0u8,
+        enabled: true,
+        reach: 0.3125f32,
+    }
+    written += laserio.emit_card_sub_beam(
+        mut buf,
+        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
+        card_item,
+        cam_pos,
+        world_time,
+    )
+
+    let card_energy: laserio.CardFaceBeam = laserio.CardFaceBeam {
+        node_pos: node_origin,
+        face: mesh.FACE_EAST,
+        slot: 8u8,
+        card_kind: laserio.GUI_CARD_ENERGY,
+        card_mode: laserio.MODE_INSERT,
+        channel: 4u8,
+        rs_channel: 0u8,
+        enabled: true,
+        reach: 0.3125f32,
+    }
+    written += laserio.emit_card_sub_beam(
+        mut buf,
+        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
+        card_energy,
+        cam_pos,
+        world_time,
+    )
+
+    push_packed_beam_segments(mut core, buf, written)
+    written
+}
+
+/// Renders the selected pre-populated LaserIO demo screen onto `ctx` with `kit_vanilla.VanillaTheme`.
+pub fn render_laserio_demo_screen(
+    mut ctx: ui.UiContext,
+    mut mods: BuiltinMods,
+    kind: laserio.LaserScreenKind,
+) {
+    let vth: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let inv_keys: [u64; 36] = [0u64; 36]
+    let inv_amts: [i64; 36] = [0i64; 36]
+    match kind {
+        laserio.LaserScreenKind.Node => {
+            let _act = laserio.draw_node_screen(mut ctx, vth, mut mods.laserio_node_screen, inv_keys, inv_amts)
+        },
+        laserio.LaserScreenKind.Card => {
+            let _act = laserio.draw_card_screen(mut ctx, vth, mut mods.laserio_card_screen, inv_keys, inv_amts)
+        },
+        laserio.LaserScreenKind.Filter => {
+            let empty_entries: Vec<str> = Vec.new<str>()
+            let _act = laserio.draw_filter_screen(
+                mut ctx,
+                vth,
+                mut mods.laserio_filter_screen,
+                empty_entries.view_of(),
+                inv_keys,
+                inv_amts,
+            )
+        },
+        laserio.LaserScreenKind.CardHolder => {
+            let _act = laserio.draw_holder_screen(mut ctx, vth, mut mods.laserio_holder_screen, inv_keys, inv_amts)
+        },
+        laserio.LaserScreenKind.Connector => {
+            let _act = laserio.draw_connector_screen(mut ctx, vth, mut mods.laserio_conn_screen)
+        },
+    }
+}
+
 /// Drains queued `marrow.Gpu.line_draw` batches out of `HostBridge` into
 /// `core.beams` and `core.beams_alpha`.
 pub fn drain_bridge_beams(mut core: RuntimeCore) needs { RtC } {

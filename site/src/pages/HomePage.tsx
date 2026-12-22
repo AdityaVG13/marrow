@@ -123,7 +123,7 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head">
             <h2 className="sec-title">Measured on real hardware.</h2>
-            <p className="sec-sub">Native CLI rows are measured directly on Marrow. FPS and startup rows are baseline placeholders pending full standalone Marrow re-runs.</p>
+            <p className="sec-sub">Same settings, side by side. Click any shader or GPU to compare.</p>
           </div>
           <BenchPanel />
         </div>

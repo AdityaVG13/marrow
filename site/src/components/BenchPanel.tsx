@@ -1,189 +1,233 @@
 import { useState } from "react";
-import { FPS_GROUPS, NATIVE_ROWS, SIZE_ROWS, STARTUP_ROWS } from "../data/benchmarks";
+import { FPS_GROUPS, TICK_BARS } from "../data/benchmarks";
 
-type BenchTab = "native" | "fps" | "startup";
+function fmtFps(v: number): string {
+  return v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+
+function fmtRatio(v: number): string {
+  return `${v.toFixed(2)}×`;
+}
 
 export function BenchPanel() {
-  const [tab, setTab] = useState<BenchTab>("native");
-  const orderedFps = [...FPS_GROUPS].sort((a, b) => (a.id === "m4-1080" ? -1 : b.id === "m4-1080" ? 1 : 0));
-  const [fpsId, setFpsId] = useState("m4-1080");
+  const [groupId, setGroupId] = useState(FPS_GROUPS[0].id);
+  const [selectedPack, setSelectedPack] = useState("Comp. Reimagined");
 
-  const activeFps = orderedFps.find((g) => g.id === fpsId) ?? orderedFps[0];
+  const group = FPS_GROUPS.find((g) => g.id === groupId) ?? FPS_GROUPS[0];
+  const activeRow = group.rows.find((r) => r.pack === selectedPack) ?? group.rows[0];
+  const maxFps = Math.max(...group.rows.flatMap((r) => [r.marrow, r.iris]));
+  const maxTickUs = Math.max(...TICK_BARS.map((b) => b.us));
+
+  const onSelectGroup = (id: string) => {
+    setGroupId(id);
+    const next = FPS_GROUPS.find((g) => g.id === id);
+    if (next && !next.rows.some((r) => r.pack === selectedPack)) {
+      setSelectedPack(next.rows[0].pack);
+    }
+  };
 
   return (
-    <div className="numbers">
-      <div className="numbers-head">
-        <div className="tabs" role="tablist" aria-label="Benchmark category">
-          <button
-            type="button"
-            role="tab"
-            className="tab"
-            aria-selected={tab === "native"}
-            data-active={tab === "native"}
-            onClick={() => setTab("native")}
-          >
-            Native
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab"
-            aria-selected={tab === "fps"}
-            data-active={tab === "fps"}
-            onClick={() => setTab("fps")}
-          >
-            Frame rate
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab"
-            aria-selected={tab === "startup"}
-            data-active={tab === "startup"}
-            onClick={() => setTab("startup")}
-          >
-            Startup &amp; Size
-          </button>
-        </div>
-
-        {tab === "fps" && (
-          <div className="whispers" role="group" aria-label="Hardware and resolution">
-            {orderedFps.map((g) => (
+    <div className="bench-layout">
+      <article className="bench-card bench-hero">
+        <div className="bench-card-top">
+          <span className="bench-kicker">Frame rate · {group.label}</span>
+          <div className="whispers" role="group" aria-label="Hardware">
+            {FPS_GROUPS.map((g) => (
               <button
                 key={g.id}
                 type="button"
                 className="whisper"
-                aria-pressed={fpsId === g.id}
-                data-active={fpsId === g.id}
-                onClick={() => setFpsId(g.id)}
+                aria-pressed={group.id === g.id}
+                data-active={group.id === g.id}
+                onClick={() => onSelectGroup(g.id)}
               >
-                {g.label}
+                {g.shortLabel}
               </button>
             ))}
           </div>
-        )}
+        </div>
+
+        <div className="bench-hero-body">
+          <div className="bench-hero-lead">
+            <div className={`bench-big tnum ${activeRow.caveat ? "is-warn" : ""}`}>
+              <span>{fmtRatio(activeRow.ratio)}</span>
+              <span className="bench-big-unit">{activeRow.caveat ? "vs Iris" : "faster"}</span>
+            </div>
+
+            <div className="bench-hero-pack">
+              <strong className="bench-pack-title">{activeRow.pack}</strong>
+              <p className="bench-fps-line tnum">
+                <span className="bench-fps-main">{fmtFps(activeRow.marrow)} FPS</span>
+                <span className="bench-fps-sep">vs</span>
+                <span className="bench-fps-base">{fmtFps(activeRow.iris)} FPS on Iris</span>
+              </p>
+              {activeRow.note && <p className="bench-pack-note">{activeRow.note}</p>}
+            </div>
+
+            <p className="bench-card-foot">{group.meta} · Prototype baseline</p>
+          </div>
+
+          <div className="bench-bars-col">
+            <div className="bench-legend" aria-hidden="true">
+              <span className="bench-legend-item">
+                <i className="bench-dot is-accent" />
+                Bloodstream
+              </span>
+              <span className="bench-legend-item">
+                <i className="bench-dot" />
+                Iris
+              </span>
+            </div>
+
+            <div className="bench-bar-list" role="listbox" aria-label="Shader packs">
+              {group.rows.map((row) => {
+                const isSelected = row.pack === activeRow.pack;
+                const marrowPct = Math.max(4, (row.marrow / maxFps) * 100);
+                const irisPct = Math.max(4, (row.iris / maxFps) * 100);
+                return (
+                  <button
+                    key={row.pack}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`bench-bar-row ${isSelected ? "is-selected" : ""}`}
+                    onClick={() => setSelectedPack(row.pack)}
+                  >
+                    <div className="bench-bar-head">
+                      <span className="bench-bar-name">
+                        {row.pack}
+                        {row.caveat && <span className="bench-bar-sub">2560×1664</span>}
+                      </span>
+                      <span className="bench-bar-vals tnum">
+                        <span className={row.caveat ? "is-warn" : "is-strong"}>{fmtFps(row.marrow)}</span>
+                        <span className="bench-bar-slash">/</span>
+                        <span className="is-muted">{fmtFps(row.iris)}</span>
+                        <span className={`bench-bar-ratio ${row.caveat ? "is-warn" : "is-accent"}`}>
+                          {fmtRatio(row.ratio)}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="bench-tracks" aria-hidden="true">
+                      <div
+                        className={`bench-track-fill ${row.caveat ? "is-warn" : "is-accent"}`}
+                        style={{ width: `${marrowPct.toFixed(1)}%` }}
+                      />
+                      <div className="bench-track-fill is-base" style={{ width: `${irisPct.toFixed(1)}%` }} />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <div className="bench-grid">
+        <article className="bench-card">
+          <span className="bench-kicker">10,000-machine tick</span>
+          <div className="bench-stat tnum">
+            <span>6.15×</span>
+            <span className="bench-stat-unit">faster</span>
+          </div>
+          <p className="bench-card-desc">
+            Same 7,500-edge graph, bit-exact results. Zero heap allocations and zero GC pauses.
+          </p>
+
+          <div className="bench-mini-bars">
+            {TICK_BARS.map((bar) => (
+              <div key={bar.label} className="bench-mini-row">
+                <div className="bench-mini-head">
+                  <span className={bar.accent ? "is-strong" : "is-muted"}>{bar.label}</span>
+                  <span className="tnum">
+                    <span className={bar.accent ? "is-strong" : "is-muted"}>{bar.us.toFixed(1)} µs</span>
+                    <span className="bench-mini-meta">{bar.detail}</span>
+                  </span>
+                </div>
+                <div className="bench-mini-rail" aria-hidden="true">
+                  <div
+                    className={`bench-mini-fill ${bar.accent ? "is-accent" : "is-base"}`}
+                    style={{ width: `${Math.max(4, (bar.us / maxTickUs) * 100).toFixed(1)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <p className="bench-card-foot">OpenJDK 25 · Lower is better · Measured on Marrow</p>
+        </article>
+
+        <article className="bench-card">
+          <span className="bench-kicker">macOS shader support</span>
+          <div className="bench-stat tnum">
+            <span>30</span>
+            <span className="bench-stat-unit">/ 30</span>
+          </div>
+          <p className="bench-card-desc">
+            All 30 top shader packs run on Apple Silicon OpenGL 4.1, compared to 15 of 30 on Iris.
+          </p>
+
+          <div className="bench-slots" aria-label="30 of 30 packs run on Bloodstream versus 15 of 30 on Iris">
+            <div className="bench-slot-group">
+              <div className="bench-slot-head">
+                <span className="is-strong">Bloodstream</span>
+                <span className="tnum is-strong">30 / 30</span>
+              </div>
+              <div className="bench-pips" aria-hidden="true">
+                {Array.from({ length: 30 }, (_, i) => (
+                  <span key={i} className="bench-pip is-accent" />
+                ))}
+              </div>
+            </div>
+            <div className="bench-slot-group">
+              <div className="bench-slot-head">
+                <span className="is-muted">Iris</span>
+                <span className="tnum is-muted">15 / 30</span>
+              </div>
+              <div className="bench-pips" aria-hidden="true">
+                {Array.from({ length: 30 }, (_, i) => (
+                  <span key={i} className={`bench-pip ${i < 15 ? "is-base" : ""}`} />
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <p className="bench-card-foot">Apple M4 MacBook Air · Prototype baseline</p>
+        </article>
+
+        <article className="bench-card">
+          <span className="bench-kicker">Live reload</span>
+          <div className="bench-stat tnum">
+            <span>292</span>
+            <span className="bench-stat-unit">ms</span>
+          </div>
+          <p className="bench-card-desc">
+            Save a file to compile and swap a mod while the world stays running.
+          </p>
+
+          <dl className="bench-kv">
+            <div className="bench-kv-row">
+              <dt>Incremental rebuild</dt>
+              <dd className="tnum">292 ms</dd>
+            </div>
+            <div className="bench-kv-row">
+              <dt>Fuse 200 mods</dt>
+              <dd className="tnum">0.57 ms</dd>
+            </div>
+            <div className="bench-kv-row">
+              <dt>Warm pack load</dt>
+              <dd className="tnum">51.2 µs</dd>
+            </div>
+          </dl>
+
+          <p className="bench-card-foot">Windows x64 · Measured on Marrow</p>
+        </article>
       </div>
 
-      {tab === "native" && (
-        <>
-          <div className="num-table-wrap">
-            <table className="num-table">
-              <thead>
-                <tr>
-                  <th>Measurement</th>
-                  <th className="is-num">Marrow</th>
-                  <th className="is-num">Java baseline</th>
-                  <th>Detail</th>
-                </tr>
-              </thead>
-              <tbody>
-                {NATIVE_ROWS.map((row) => (
-                  <tr key={row.metric}>
-                    <td className="is-primary">{row.metric}</td>
-                    <td className="is-num is-strong tnum">{row.marrow}</td>
-                    <td className="is-num is-muted tnum">{row.baseline}</td>
-                    <td className="is-muted">{row.note}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <p className="num-note">
-            Measured with marrow.exe (1,340,416 B, Windows x64; core runtime dll + bridge + agent = 1,017,787 B). Warm pack load maps a 36,864 B .clot file (50.8 µs mmap + 0.4 µs header; +21.3 µs full BLAKE3). The 10,000-node tick uses the exact same 7,500-edge topology, 200 warmup + 1,000 measured ticks, and verified bit-exact checksum (62670352) against OpenJDK 25 HashMap&lt;Long, BlockEntity&gt; (181.44 µs/tick, 180.0 KB/tick, 6.15x faster) and cached direct-reference OOP Java (80.03 µs/tick, 0.8 B/tick, 2.71x faster).
-          </p>
-        </>
-      )}
-
-      {tab === "fps" && (
-        <>
-          <div className="num-sublabel">{activeFps.detail}</div>
-          <div className="num-table-wrap">
-            <table className="num-table">
-              <thead>
-                <tr>
-                  <th>Shader pack</th>
-                  <th className="is-num">Bloodstream (FPS)</th>
-                  <th className="is-num">Iris (FPS)</th>
-                  <th className="is-num">Ratio</th>
-                </tr>
-              </thead>
-              <tbody>
-                {activeFps.rows.map((row) => (
-                  <tr key={row.pack}>
-                    <td className="is-primary">{row.pack}</td>
-                    <td className={`is-num tnum ${row.caveat ? "is-warn" : "is-strong"}`}>{row.marrow}</td>
-                    <td className="is-num is-muted tnum">{row.iris}</td>
-                    <td className={`is-num tnum ${row.caveat ? "is-warn" : "is-accent"}`}>{row.ratio}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <p className="num-note">{activeFps.footnote}</p>
-        </>
-      )}
-
-      {tab === "startup" && (
-        <>
-          <div className="num-split">
-            <div>
-              <div className="num-sublabel">Existing loader startup logs</div>
-              <div className="num-table-wrap">
-                <table className="num-table">
-                  <thead>
-                    <tr>
-                      <th>Modpack</th>
-                      <th className="is-num">Mods on disk</th>
-                      <th className="is-num">Time</th>
-                      <th>Milestone</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {STARTUP_ROWS.map((row) => (
-                      <tr key={row.pack}>
-                        <td className="is-primary">{row.pack}</td>
-                        <td className="is-num is-muted tnum">{row.jars}</td>
-                        <td className="is-num is-strong tnum">{row.time}</td>
-                        <td className="is-muted">{row.note}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <div>
-              <div className="num-sublabel">Loader size on disk</div>
-              <div className="num-table-wrap">
-                <table className="num-table">
-                  <thead>
-                    <tr>
-                      <th>Package</th>
-                      <th className="is-num">Size</th>
-                      <th>Detail</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {SIZE_ROWS.map((row) => (
-                      <tr key={row.item}>
-                        <td className="is-primary">{row.item}</td>
-                        <td className={`is-num tnum ${row.item.startsWith("marrow") ? "is-accent" : "is-muted"}`}>
-                          {row.size}
-                        </td>
-                        <td className="is-muted">{row.note}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          <p className="num-note">
-            Synced from local PrismLauncher logs (prism_startup.json) and exact disk byte counts (bundle_sizes.json,
-            1 KiB = 1,024 B), marrow-agent.jar is the thin Java bridge that loads the native Marrow runtime.
-          </p>
-        </>
-      )}
+      <p className="bench-footnote">
+        Frame rate and macOS shader compatibility are from the pre-Marrow Bloodstream prototype and will be re-run on
+        standalone Marrow before release. Head-to-head startup and reload baselines are omitted until measured on the
+        exact same modpack.
+      </p>
     </div>
   );
 }
