@@ -1,0 +1,400 @@
+namespace refinedstorage
+
+// Tests for `mods/refinedstorage/live_hooks.blood`:
+// - `RsLiveState.with_demo()` initialization and screen ID round-trip.
+// - `step_rs_server_tick` ticking controller energy, importer, exporter, autocrafting,
+//   relay + switcher, detector, storage monitor, disk manipulator, constructor, destructor,
+//   wireless transmitter, and `StorageDelta` log with strict mass conservation.
+// - Stale vs valid `handle_rs_screen_click` revision bumps and anti-dupe rejection across
+//   Grid, Drive, IO, Monitor, Controller, and Security screens plus offline/security guards.
+// - All 6 `render_rs_active_screen` variants in light and dark mode (`radius_px == 0`,
+//   integer-snapped quads/nodes, distinct light/dark panel UVs, and `0` instances for `None`).
+
+priv fn rlh_t_read_u16_le(raw: [u8], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rlh_t_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rlh_t_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(rlh_t_read_u32_le(raw, off))
+}
+
+priv fn rlh_t_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.abs(v - std.f32.round(v)) <= 0.0001f32
+}
+
+priv fn rlh_t_new_ctx() -> ui.UiContext {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ctx
+}
+
+priv fn rlh_t_assert_sharp_frame(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    let count: u64 = ctx.inst_count.to_u64()
+    assert count > 0u64
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw.len() == count * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        let radius_px: u8 = raw[base + 28u64]
+        assert radius_px == 0u8
+        let flags: u8 = raw[base + 31u64]
+        if (flags & ui.FLAG_GLYPH) == 0u8 {
+            assert rlh_t_is_whole_px(rlh_t_read_f32_le(raw, base))
+            assert rlh_t_is_whole_px(rlh_t_read_f32_le(raw, base + 4u64))
+        }
+        i += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < ctx.nodes.len() {
+        let b: marrow.Rect = ctx.nodes[ni].bounds
+        assert rlh_t_is_whole_px(b.x)
+        assert rlh_t_is_whole_px(b.y)
+        assert rlh_t_is_whole_px(b.w)
+        assert rlh_t_is_whole_px(b.h)
+        ni += 1u64
+    }
+}
+
+priv fn rlh_t_has_delta_kind(deltas: [StorageDelta], kind: StorageDeltaKind) -> bool {
+    let i: u64 = 0u64
+    while i < deltas.len() {
+        if deltas[i].kind == kind {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "rs_live_hooks_with_demo_and_screen_ids" {
+    let empty: RsLiveState = RsLiveState.new()
+    assert empty.active_screen == RsActiveScreen.None
+    assert empty.screen_rev == 0u32
+    assert !empty.dark
+    assert !empty.world.network_active
+    assert empty.pending_deltas.len() == 0u64
+
+    let st: RsLiveState = RsLiveState.with_demo()
+    assert st.active_screen == RsActiveScreen.None
+    assert st.screen_rev == 0u32
+    assert st.world.tick == 0u64
+    assert st.world.network_active
+    assert st.phase2_powered
+    assert st.world.nodes.ctrl_energy[0u64] == 50_000i64
+    assert st.world.storage.disks.len() == 2u64
+    assert st.ext_invs.len() == 2u64
+    assert st.grid.visible_rows.len() == 4u64
+    assert st.phase2.detectors.len() == 1u64
+    assert st.phase2.relays.len() == 1u64
+    assert st.phase2.switchers.len() == 1u64
+    assert st.phase2.monitors.len() == 1u64
+    assert st.phase2.manipulators.len() == 1u64
+    assert st.phase2.constructors.len() == 1u64
+    assert st.phase2.destructors.len() == 1u64
+    assert st.phase2.transmitters.len() == 1u64
+    assert st.phase2.security_managers.len() == 1u64
+
+    // Screen ID round-trip for all 7 variants plus invalid ID.
+    let screens: [RsActiveScreen; 7] = [
+        RsActiveScreen.None,
+        RsActiveScreen.Grid,
+        RsActiveScreen.Drive,
+        RsActiveScreen.Io,
+        RsActiveScreen.Monitor,
+        RsActiveScreen.Controller,
+        RsActiveScreen.Security,
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let sid: u16 = rs_screen_id(screens[i])
+        assert rs_screen_from_id(sid) == .Some(screens[i])
+        i += 1u64
+    }
+    assert rs_screen_from_id(999u16).is_none()
+}
+
+test "rs_live_hooks_server_tick_io_controller_relay_phase2_and_conservation" {
+    let st: RsLiveState = RsLiveState.with_demo()
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let gold: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_GOLD, 0u32)
+    let cobble: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_COBBLE, 0u32)
+    let plank: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_PLANK, 0u32)
+
+    let init_energy: i64 = st.world.nodes.ctrl_energy[0u64]
+    let init_iron: i64 = storage.StorageNetwork.get(st.world.storage, iron)
+        + resource.Inventory.count_of(st.ext_invs[0u64], iron, true)
+        + DiskManipulator.count_key(st.phase2.manipulators[0u64], iron)
+    let init_gold: i64 = storage.StorageNetwork.get(st.world.storage, gold)
+        + resource.Inventory.count_of(st.ext_invs[1u64], gold, true)
+    let init_cobble: i64 = storage.StorageNetwork.get(st.world.storage, cobble)
+        + st.destructor_inputs[0u64].amount
+
+    // Queue an autocraft task for 4 oak planks (1 oak log -> 4 oak planks).
+    let plan: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, plank, 4i64, 0u32)
+    assert plan.ok
+    assert RsWorld.start_autocraft(mut st.world, plan).is_some()
+
+    // Tick once: controller drains, importer pulls iron, exporter pushes gold,
+    // autocraft steps, disk manipulator inserts iron, constructor extracts 1 cobble,
+    // destructor consumes 1 cobble, relay activates via closed switcher, detector stays high.
+    step_rs_server_tick(mut st)
+
+    assert st.world.tick == 1u64
+    assert st.world.network_active
+    assert st.phase2_powered
+    assert st.world.nodes.ctrl_energy[0u64] < init_energy
+    assert st.phase2_energy_drain > 0i64
+    assert st.last_io_moved > 0i64
+    assert st.last_craft_steps > 0u32
+
+    // Importer moved iron out of ext_invs[0], exporter moved gold into ext_invs[1].
+    assert resource.Inventory.count_of(st.ext_invs[0u64], iron, true) < 16i64
+    assert resource.Inventory.count_of(st.ext_invs[1u64], gold, true) > 0i64
+
+    // Disk manipulator drained its 10-iron input disk into the network.
+    assert DiskManipulator.count_key(st.phase2.manipulators[0u64], iron) == 0i64
+
+    // Constructor emitted 1 cobble placement; destructor consumed its 1 cobble input.
+    assert st.emitted_constructors.len() == 1u64
+    assert st.emitted_constructors[0u64].count == 1i64
+    assert st.emitted_destructors.len() == 1u64
+    assert resource.stack_is_empty(st.destructor_inputs[0u64])
+
+    // Relay is closed via co-located Switcher; Detector > 200 iron is true; Monitor refreshed.
+    assert st.switcher_states.len() == 1u64 && st.switcher_states[0u64]
+    assert st.relay_states.len() == 1u64 && st.relay_states[0u64]
+    assert st.phase2.relays[0u64].active
+    assert st.last_relays_active == 1u32
+    assert st.detector_outputs.len() == 1u64 && st.detector_outputs[0u64]
+    assert st.last_detectors_high == 1u32
+    assert st.last_wireless_active == 1u32
+    assert st.phase2.monitors[0u64].amount == storage.StorageNetwork.get(st.world.storage, iron)
+    assert storage.StorageNetwork.get(st.world.storage, plank) == 4i64
+
+    // Strict mass conservation across all domains.
+    let now_iron: i64 = storage.StorageNetwork.get(st.world.storage, iron)
+        + resource.Inventory.count_of(st.ext_invs[0u64], iron, true)
+        + DiskManipulator.count_key(st.phase2.manipulators[0u64], iron)
+    let now_gold: i64 = storage.StorageNetwork.get(st.world.storage, gold)
+        + resource.Inventory.count_of(st.ext_invs[1u64], gold, true)
+    let now_cobble: i64 = storage.StorageNetwork.get(st.world.storage, cobble)
+        + st.destructor_inputs[0u64].amount
+        + st.emitted_constructors[0u64].count
+    assert now_iron == init_iron
+    assert now_gold == init_gold
+    assert now_cobble == init_cobble
+
+    // Verify StorageDelta log recorded Import, Export, DiskManip, Constructor, and Destructor.
+    let deltas: Vec<StorageDelta> = drain_rs_storage_deltas(mut st)
+    assert rlh_t_has_delta_kind(deltas.view_of(), StorageDeltaKind.Import)
+    assert rlh_t_has_delta_kind(deltas.view_of(), StorageDeltaKind.Export)
+    assert rlh_t_has_delta_kind(deltas.view_of(), StorageDeltaKind.DiskManip)
+    assert rlh_t_has_delta_kind(deltas.view_of(), StorageDeltaKind.Constructor)
+    assert rlh_t_has_delta_kind(deltas.view_of(), StorageDeltaKind.Destructor)
+    assert st.pending_deltas.len() == 0u64
+
+    // Open the switcher -> relay turns off; raise detector threshold -> detector turns off.
+    let _: bool = Switcher.set_signal(mut st.phase2.switchers[0u64], false)
+    st.phase2.detectors[0u64].threshold = 10_000i64
+    step_rs_server_tick(mut st)
+    assert !st.switcher_states[0u64]
+    assert !st.relay_states[0u64]
+    assert !st.phase2.relays[0u64].active
+    assert st.last_relays_active == 0u32
+    assert !st.detector_outputs[0u64]
+    assert st.last_detectors_high == 0u32
+
+    // Empty controller energy -> network and phase 2 shut down cleanly without crashing.
+    st.world.nodes.ctrl_energy[0u64] = 0i64
+    let _: bool = Switcher.set_signal(mut st.phase2.switchers[0u64], true)
+    st.phase2.detectors[0u64].threshold = 1i64
+    step_rs_server_tick(mut st)
+    assert !st.world.network_active
+    assert !st.phase2_powered
+    assert !st.relay_states[0u64]
+    assert !st.detector_outputs[0u64]
+    assert st.last_wireless_active == 0u32
+}
+
+test "rs_live_hooks_screen_click_revision_anti_dupe_and_mutations" {
+    let st: RsLiveState = RsLiveState.with_demo()
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let grid_id: u16 = rs_screen_id(RsActiveScreen.Grid)
+
+    // Closed screen rejects clicks without bumping revision.
+    assert !handle_rs_screen_click(mut st, grid_id, 0u32, 0u16, false)
+    assert st.screen_rev == 0u32
+    assert st.rejected_clicks == 1u32
+
+    // Open Grid screen -> slot 0 is Iron Ingot (highest count: 256).
+    let rev1: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Grid)
+    assert rev1 > 0u32
+    assert st.screen_rev == rev1
+
+    // Wrong screen ID rejected.
+    assert !handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Drive), rev1, 0u16, false)
+    // Stale/wrong revision rejected.
+    assert !handle_rs_screen_click(mut st, grid_id, rev1 + 1u32, 0u16, false)
+    // Out-of-bounds slot rejected.
+    assert !handle_rs_screen_click(mut st, grid_id, rev1, 500u16, false)
+    assert st.screen_rev == rev1
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 256i64
+
+    // Valid single click extracts 1 iron and bumps screen_rev.
+    assert handle_rs_screen_click(mut st, grid_id, rev1, 0u16, false)
+    let rev2: u32 = st.screen_rev
+    assert rev2 != rev1
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 255i64
+    assert resource.Inventory.count_of(st.player_inv, iron, true) == 1i64
+    assert st.accepted_clicks == 1u32
+
+    // Replay with stale rev1 is rejected (anti-dupe!).
+    assert !handle_rs_screen_click(mut st, grid_id, rev1, 0u16, false)
+    assert st.screen_rev == rev2
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 255i64
+    assert resource.Inventory.count_of(st.player_inv, iron, true) == 1i64
+
+    // Shift-click extracts 64 iron with rev2.
+    assert handle_rs_screen_click(mut st, grid_id, rev2, 0u16, true)
+    let rev3: u32 = st.screen_rev
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 191i64
+    assert resource.Inventory.count_of(st.player_inv, iron, true) == 65i64
+
+    // Shift-click player slot 0 (grid slot 72) deposits 64 iron back into storage.
+    assert handle_rs_screen_click(mut st, grid_id, rev3, RS_GRID_PLAYER_SLOT_BASE, true)
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 255i64
+    assert resource.Inventory.count_of(st.player_inv, iron, true) == 1i64
+
+    let deltas: Vec<StorageDelta> = drain_rs_storage_deltas(mut st)
+    assert deltas.len() == 3u64
+    assert deltas[0u64].delta == -1i64
+    assert deltas[1u64].delta == -64i64
+    assert deltas[2u64].delta == 64i64
+
+    // Drive click unmounts slot 1 (empty 4k disk) into held_disks and remounts it.
+    let drive_rev: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Drive)
+    assert st.world.storage.disks.len() == 2u64
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Drive), drive_rev, 1u16, false)
+    assert st.world.storage.disks.len() == 1u64
+    assert st.held_disks.len() == 1u64
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Drive), st.screen_rev, 1u16, false)
+    assert st.world.storage.disks.len() == 2u64
+    assert st.held_disks.len() == 0u64
+
+    // IO click cycles redstone mode and toggles fuzzy/filter polarity/regulator.
+    // Importer starts with `ResourceFilter.allow_all()` (`Blacklist`, `match_meta = false`).
+    assert !st.world.nodes.imp_filter[0u64].match_meta
+    assert st.world.nodes.imp_filter[0u64].mode == resource.FilterMode.Blacklist
+    let io_rev: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Io)
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), io_rev, RS_IO_SLOT_REDSTONE, false)
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), st.screen_rev, RS_IO_SLOT_FUZZY, false)
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), st.screen_rev, RS_IO_SLOT_FILTER_MODE, false)
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), st.screen_rev, RS_IO_SLOT_REGULATOR, false)
+    assert st.world.nodes.imp_filter[0u64].match_meta
+    assert st.world.nodes.imp_filter[0u64].mode == resource.FilterMode.Whitelist
+    assert st.world.nodes.upgrades[st.world.nodes.imp_node[0u64].to_u64()].regulator
+
+    // Controller click cycles redstone mode Ignore -> High.
+    let ctrl_rev: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Controller)
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Controller), ctrl_rev, RS_CTRL_SLOT_REDSTONE, false)
+    assert st.world.nodes.redstone_mode[0u64] == RedstoneMode.High
+
+    // Security click toggles card permission and active latch.
+    let sec_rev: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Security)
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Security), sec_rev, RS_SEC_SLOT_CARD_BASE, false)
+    assert st.selected_security_card == 0i32
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Security), st.screen_rev, 1u16, false)
+    assert st.phase2.security_managers[0u64].cards[0u64].perm_mask == (PERM_INSERT | PERM_EXTRACT)
+    // Non-owner without PERM_SECURITY cannot toggle security.
+    st.local_player_lo = 2u64
+    assert !handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Security), st.screen_rev, RS_SEC_SLOT_ACTIVE, false)
+    st.local_player_lo = 1u64
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Security), st.screen_rev, RS_SEC_SLOT_ACTIVE, false)
+    assert !st.phase2.security_managers[0u64].active
+
+    // Monitor click selects and shift-click cancels an active task.
+    let plank: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_PLANK, 0u32)
+    let plan: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, plank, 4i64, 0u32)
+    assert plan.ok
+    assert RsWorld.start_autocraft(mut st.world, plan).is_some()
+    let mon_rev: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Monitor)
+    assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Monitor), mon_rev, 0u16, true)
+    assert RsWorld.running_task_count(st.world) == 0u32
+
+    // Close invalidates prior revision.
+    let before_close: u32 = st.screen_rev
+    let after_close: u32 = RsLiveState.close_screen(mut st)
+    assert after_close != before_close
+    assert st.active_screen == RsActiveScreen.None
+    assert !handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Monitor), before_close, 0u16, false)
+}
+
+test "rs_live_hooks_render_all_screens_light_dark_and_none_zero_instances" {
+    let st: RsLiveState = RsLiveState.with_demo()
+
+    // None emits strictly zero instances and zero semantic nodes in both themes.
+    st.active_screen = RsActiveScreen.None
+    st.dark = false
+    let c_none_l: ui.UiContext = rlh_t_new_ctx()
+    render_rs_active_screen(mut st, mut c_none_l)
+    ui.assemble_layers(mut c_none_l)
+    assert c_none_l.inst_count == 0u32
+    assert c_none_l.nodes.len() == 0u64
+
+    st.dark = true
+    let c_none_d: ui.UiContext = rlh_t_new_ctx()
+    render_rs_active_screen(mut st, mut c_none_d)
+    ui.assemble_layers(mut c_none_d)
+    assert c_none_d.inst_count == 0u32
+    assert c_none_d.nodes.len() == 0u64
+
+    // Tick once and start a task so Monitor, Controller, and Grid render rich live data.
+    step_rs_server_tick(mut st)
+    let plank: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_PLANK, 0u32)
+    let plan: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, plank, 4i64, 0u32)
+    if plan.ok {
+        let _: Option<u32> = RsWorld.start_autocraft(mut st.world, plan)
+    }
+
+    let screens: [RsActiveScreen; 6] = [
+        RsActiveScreen.Grid,
+        RsActiveScreen.Drive,
+        RsActiveScreen.Io,
+        RsActiveScreen.Monitor,
+        RsActiveScreen.Controller,
+        RsActiveScreen.Security,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let _: u32 = RsLiveState.open_screen(mut st, screens[i])
+
+        st.dark = false
+        let cl: ui.UiContext = rlh_t_new_ctx()
+        render_rs_active_screen(mut st, mut cl)
+        assert cl.nodes.len() > 0u64
+        rlh_t_assert_sharp_frame(mut cl)
+
+        st.dark = true
+        let cd: ui.UiContext = rlh_t_new_ctx()
+        render_rs_active_screen(mut st, mut cd)
+        assert cd.nodes.len() > 0u64
+        rlh_t_assert_sharp_frame(mut cd)
+
+        // Top-left 9-slice panel quad (instance 1 after shadow) switches UV between light & dark.
+        assert cl.inst_count >= 10u32
+        assert cd.inst_count >= 10u32
+        let u_l: u16 = rlh_t_read_u16_le(cl.inst_bytes.view_of(), ui.UI_INSTANCE_BYTES + 16u64)
+        let u_d: u16 = rlh_t_read_u16_le(cd.inst_bytes.view_of(), ui.UI_INSTANCE_BYTES + 16u64)
+        assert u_l != u_d
+        i += 1u64
+    }
+}

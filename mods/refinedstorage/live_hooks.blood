@@ -1,0 +1,2254 @@
+namespace refinedstorage
+
+// Unified runtime-hook state and dispatch for Refined Storage (`mods/refinedstorage`).
+//
+// Bridges `RsWorld`, `Phase2State`, `GridView`, player/external inventories,
+// revision-gated screen clicks, and all six `kit_vanilla` screens in `gui.blood`
+// under `caps: []` with zero OS/FFI capabilities.
+//
+// Note on state struct naming: `mods/refinedstorage/lib.blood` already owns the
+// legacy `pub struct RsModState` (and `RsModState.new()`) inside
+// `namespace refinedstorage` for `tests.blood`, so this module defines
+// `pub struct RsLiveState` to leave `lib.blood` and existing tests untouched.
+//
+// All private items use the `rlh_` / `RLH_` prefix to avoid collisions across
+// `namespace refinedstorage`.
+
+/// Screen ID representing no open Refined Storage screen.
+pub const RS_SCREEN_NONE_ID: u16 = 0u16
+
+/// Screen ID for the IO device screen (Importer, Exporter, or Interface).
+pub const RS_SCREEN_IO_ID: u16 = 8u16
+
+/// Screen ID for the Controller screen.
+pub const RS_SCREEN_CONTROLLER_ID: u16 = 9u16
+
+/// Screen ID for the Security Manager screen.
+pub const RS_SCREEN_SECURITY_ID: u16 = 10u16
+
+/// First slot index on the Grid screen mapping into the 36-slot player inventory.
+pub const RS_GRID_PLAYER_SLOT_BASE: u16 = 72u16
+
+/// Number of player inventory slots (`27` backpack + `9` hotbar).
+pub const RS_PLAYER_INV_SLOTS: u16 = 36u16
+
+/// IO screen action slot that cycles the selected node's redstone mode.
+pub const RS_IO_SLOT_REDSTONE: u16 = 9u16
+
+/// IO screen action slot that toggles exact vs fuzzy filter matching.
+pub const RS_IO_SLOT_FUZZY: u16 = 10u16
+
+/// IO screen action slot that toggles whitelist vs blacklist polarity.
+pub const RS_IO_SLOT_FILTER_MODE: u16 = 11u16
+
+/// IO screen action slot that toggles the Exporter regulator upgrade flag.
+pub const RS_IO_SLOT_REGULATOR: u16 = 12u16
+
+/// Controller screen action slot that cycles the selected Controller's redstone mode.
+pub const RS_CTRL_SLOT_REDSTONE: u16 = 0u16
+
+/// Security screen action slot that toggles security enforcement active state.
+pub const RS_SEC_SLOT_ACTIVE: u16 = 6u16
+
+/// First slot index on the Security screen mapping to the 18 security card slots.
+pub const RS_SEC_SLOT_CARD_BASE: u16 = 10u16
+
+/// Default maximum resource units moved per tick by each active Disk Manipulator.
+pub const RS_DEFAULT_DISK_MANIP_RATE: i64 = 64i64
+
+/// Maximum queued records retained in `pending_deltas` and emitted plan logs before dropping.
+pub const RS_MAX_PENDING_DELTAS: u64 = 4096u64
+
+priv const RLH_LOCAL_PLAYER_ID: u32 = 1u32
+priv const RLH_DEFAULT_OWNER_HI: u64 = 0u64
+priv const RLH_DEFAULT_OWNER_LO: u64 = 1u64
+priv const RLH_NODE_KIND_COUNT: u64 = 14u64
+priv const RLH_MAX_DELTA_PAGES: u32 = 64u32
+priv const RLH_MAX_TREE_NODES: u64 = 64u64
+priv const RLH_INV_TOTAL_H: f32 = 87.0f32
+priv const RLH_STEP_QUEUED: u8 = 0u8
+priv const RLH_STEP_DISPATCHED: u8 = 1u8
+priv const RLH_STEP_DONE: u8 = 2u8
+priv const RLH_STEP_HOLD: u8 = 3u8
+priv const RLH_SLOT_EMPTY: u64 = 0u64
+priv const RLH_SLOT_TOMB: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Demo item ID for iron ingot.
+pub const RS_DEMO_ITEM_IRON: u32 = 1u32
+
+/// Demo item ID for gold ingot.
+pub const RS_DEMO_ITEM_GOLD: u32 = 2u32
+
+/// Demo item ID for cobblestone.
+pub const RS_DEMO_ITEM_COBBLE: u32 = 3u32
+
+/// Demo item ID for oak log.
+pub const RS_DEMO_ITEM_LOG: u32 = 10u32
+
+/// Demo item ID for oak planks.
+pub const RS_DEMO_ITEM_PLANK: u32 = 11u32
+
+/// Active Refined Storage screen currently displayed by `render_rs_active_screen`.
+@derive(Copy, Eq)
+pub enum RsActiveScreen {
+    /// No screen is open (renders zero UI instances).
+    None,
+    /// Storage, Crafting, or Pattern Grid screen.
+    Grid,
+    /// 8-slot Disk Drive screen.
+    Drive,
+    /// Importer, Exporter, or Interface screen.
+    Io,
+    /// Autocrafting Monitor screen.
+    Monitor,
+    /// Controller energy telemetry screen.
+    Controller,
+    /// Security Manager card and permissions screen.
+    Security,
+}
+
+/// Origin category of a pending `StorageDelta` transfer record.
+@derive(Copy, Eq)
+pub enum StorageDeltaKind {
+    /// Resource pulled from an external inventory into storage by an Importer.
+    Import,
+    /// Resource pushed from storage into an external inventory by an Exporter.
+    Export,
+    /// Resource transferred between a disk and storage by a Disk Manipulator.
+    DiskManip,
+    /// Resource extracted from storage for a Constructor plan.
+    Constructor,
+    /// Resource inserted into storage from a Destructor plan.
+    Destructor,
+    /// Resource moved between storage and the player inventory by a validated Grid click.
+    GridClick,
+}
+
+/// Pending signed storage transfer entry queued during ticks or validated screen clicks.
+@derive(Copy, Eq)
+pub struct StorageDelta {
+    /// Simulation tick when the transfer occurred.
+    pub tick: u64
+    /// Origin category of this transfer.
+    pub kind: StorageDeltaKind
+    /// Target dimension ID (`0` when not bound to a world coordinate).
+    pub dim: i32
+    /// Target block X coordinate (`0` when not bound to a world coordinate).
+    pub x: i32
+    /// Target block Y coordinate (`0` when not bound to a world coordinate).
+    pub y: i32
+    /// Target block Z coordinate (`0` when not bound to a world coordinate).
+    pub z: i32
+    /// Packed `resource.ResourceKey` bits (`0` when aggregated across keys).
+    pub key_bits: u64
+    /// Signed change applied to the storage network (`> 0` inserted, `< 0` extracted).
+    pub delta: i64
+    /// Associated external inventory, device, or slot index.
+    pub target_idx: u32
+}
+
+/// Unified Refined Storage runtime state combining `RsWorld`, `Phase2State`, UI screen
+/// dispatch, revision-gated click handling, inventories, and the pending `StorageDelta` log.
+pub struct RsLiveState {
+    /// Server-authoritative core network state (storage, nodes, recipes, autocrafting).
+    pub world: RsWorld
+    /// Phase 2 peripherals and plans (detectors, relays, switchers, monitors, manipulators,
+    /// constructors, destructors, wireless transmitters, network links, security managers).
+    pub phase2: Phase2State
+    /// Delta-synced client-facing Grid view.
+    pub grid: GridView
+    /// External inventories indexed by Importer, Exporter, and ExternalStorage nodes.
+    pub ext_invs: Vec<resource.Inventory>
+    /// Standard 36-slot local player inventory used by Grid clicks and GUI screens.
+    pub player_inv: resource.Inventory
+    /// Unmounted storage disks held in memory after clicking occupied Disk Drive slots.
+    pub held_disks: Vec<storage.StorageDisk>
+    /// Currently active screen variant (`RsActiveScreen.None` emits zero UI instances).
+    pub active_screen: RsActiveScreen
+    /// Monotonic server-authoritative screen revision protecting against stale/replay clicks.
+    pub screen_rev: u32
+    /// Whether `render_rs_active_screen` uses dark theme polarity (`true`) or light (`false`).
+    pub dark: bool
+    /// Pending signed storage transfer log emitted by ticks and validated screen clicks.
+    pub pending_deltas: Vec<StorageDelta>
+    /// Count of `StorageDelta` records dropped because `pending_deltas` reached `RS_MAX_PENDING_DELTAS`.
+    pub dropped_deltas: u64
+    /// Constructor plans fulfilled from storage and queued for the host bridge.
+    pub emitted_constructors: Vec<ConstructorPlan>
+    /// Destructor plans executed against `destructor_inputs` and queued for the host bridge.
+    pub emitted_destructors: Vec<DestructorPlan>
+    /// World block/drop stacks presented to `phase2.destructors` (parallel by index) for
+    /// mass-conserving headless execution.
+    pub destructor_inputs: Vec<resource.ResourceStack>
+    /// Evaluated boolean output for each `Detector` in `phase2.detectors` on the latest tick.
+    pub detector_outputs: Vec<bool>
+    /// Evaluated closed/conducting state for each `Switcher` in `phase2.switchers`.
+    pub switcher_states: Vec<bool>
+    /// Effective active/forwarding state for each `Relay` in `phase2.relays`.
+    pub relay_states: Vec<bool>
+    /// `true` when controllers covered both core node and Phase 2 energy demand on the latest tick.
+    pub phase2_powered: bool
+    /// Additional FE/t demand contributed by `phase2` peripherals on the latest tick.
+    pub phase2_energy_drain: i64
+    /// Maximum units moved per tick by each active `DiskManipulator`.
+    pub disk_manip_rate: i64
+    /// Total resource units transferred by IO nodes and disk manipulators on the latest tick.
+    pub last_io_moved: i64
+    /// Autocrafting steps progressed on the latest tick.
+    pub last_craft_steps: u32
+    /// Count of `Detector` devices outputting `true` on the latest tick.
+    pub last_detectors_high: u32
+    /// Count of `Relay` devices actively forwarding on the latest tick.
+    pub last_relays_active: u32
+    /// Count of active `WirelessTransmitter` devices on the latest tick.
+    pub last_wireless_active: u32
+    /// Count of active non-self-loop `NetworkLink` entries on the latest tick.
+    pub last_links_active: u32
+    /// Most recent compact network status snapshot updated by `step_rs_server_tick`.
+    pub last_sync: RsSyncMsg
+    /// Count of valid screen clicks accepted by `handle_rs_screen_click`.
+    pub accepted_clicks: u32
+    /// Count of invalid, stale, or unauthorized clicks rejected by `handle_rs_screen_click`.
+    pub rejected_clicks: u32
+    /// Upper 64 bits of the local player's UUID for `SecurityManager` checks.
+    pub local_player_hi: u64
+    /// Lower 64 bits of the local player's UUID for `SecurityManager` checks.
+    pub local_player_lo: u64
+    /// Grid screen variant (`Normal`, `Crafting`, or `Pattern`).
+    pub grid_kind: RsGridKind
+    /// Grid search box synchronization mode.
+    pub grid_search_mode: RsSearchMode
+    /// Whether Grid matching uses exact metadata.
+    pub grid_exact_match: bool
+    /// Grid redstone mode (`0..=2`).
+    pub grid_redstone_mode: u8
+    /// Grid visible row count (`1..=12`).
+    pub grid_visible_rows: u32
+    /// Grid vertical scroll offset in logical pixels.
+    pub grid_scroll_y: f32
+    /// Optional target Disk Drive node ID (defaults to first alive Disk Drive).
+    pub selected_drive_node: Option<u32>
+    /// Optional target IO node ID (defaults to first alive Importer, Exporter, or Interface).
+    pub selected_io_node: Option<u32>
+    /// Optional target Controller node ID (defaults to first alive Controller).
+    pub selected_controller_node: Option<u32>
+    /// Selected row index in the Controller energy breakdown list, or `RS_NO_SELECTION`.
+    pub controller_selected_row: i32
+    /// Controller breakdown list scroll offset in logical pixels.
+    pub controller_scroll_y: f32
+    /// Selected task index in the Autocrafting Monitor, or `RS_NO_SELECTION`.
+    pub monitor_selected_task: i32
+    /// Autocrafting Monitor task sidebar scroll offset in logical pixels.
+    pub monitor_task_scroll_y: f32
+    /// Index into `phase2.security_managers` bound to the Security screen.
+    pub selected_security_idx: u64
+    /// Selected security card slot (`0..=17`), or `RS_NO_SELECTION` for fallback mask.
+    pub selected_security_card: i32
+    priv rlh_delta_scratch: Vec<(u64, i64)>
+    priv rlh_ext_snap: Vec<(u32, u64, i64)>
+}
+
+/// Returns the canonical numeric `u16` screen ID for `screen`.
+pub fn rs_screen_id(screen: RsActiveScreen) -> u16 {
+    match screen {
+        .None => RS_SCREEN_NONE_ID,
+        .Grid => RS_SCREEN_GRID.to_u16(),
+        .Drive => RS_SCREEN_DISK_DRIVE.to_u16(),
+        .Io => RS_SCREEN_IO_ID,
+        .Monitor => RS_SCREEN_AUTOCRAFTING_MONITOR.to_u16(),
+        .Controller => RS_SCREEN_CONTROLLER_ID,
+        .Security => RS_SCREEN_SECURITY_ID,
+    }
+}
+
+/// Decodes a canonical `u16` screen ID back into `RsActiveScreen`, or `.None` if unknown.
+pub fn rs_screen_from_id(id: u16) -> Option<RsActiveScreen> {
+    if id == RS_SCREEN_NONE_ID {
+        return .Some(RsActiveScreen.None)
+    }
+    if id == RS_SCREEN_GRID.to_u16() {
+        return .Some(RsActiveScreen.Grid)
+    }
+    if id == RS_SCREEN_DISK_DRIVE.to_u16() {
+        return .Some(RsActiveScreen.Drive)
+    }
+    if id == RS_SCREEN_IO_ID {
+        return .Some(RsActiveScreen.Io)
+    }
+    if id == RS_SCREEN_AUTOCRAFTING_MONITOR.to_u16() {
+        return .Some(RsActiveScreen.Monitor)
+    }
+    if id == RS_SCREEN_CONTROLLER_ID {
+        return .Some(RsActiveScreen.Controller)
+    }
+    if id == RS_SCREEN_SECURITY_ID {
+        return .Some(RsActiveScreen.Security)
+    }
+    Option<RsActiveScreen>.None
+}
+
+@overflow(wrap)
+priv fn rlh_next_rev(prev: u32) -> u32 {
+    let r: u32 = prev + 1u32
+    if r == 0u32 { 1u32 } else { r }
+}
+
+priv fn rlh_max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn rlh_min_i64(a: i64, b: i64) -> i64 {
+    if a <= b { a } else { b }
+}
+
+priv fn rlh_clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rlh_ikey(id: u32) -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Item, id, 0u32)
+}
+
+priv fn rlh_slot_is_live(kb: u64) -> bool {
+    kb != RLH_SLOT_EMPTY && kb != RLH_SLOT_TOMB
+}
+
+priv fn rlh_push_delta(mut st: RsLiveState, entry: StorageDelta) {
+    if st.pending_deltas.len() >= RS_MAX_PENDING_DELTAS {
+        st.dropped_deltas += 1u64
+        return
+    }
+    st.pending_deltas.push(entry)
+}
+
+priv fn rlh_resize_bool_vec(mut v: Vec<bool>, target: u64, fill: bool) {
+    while v.len() < target {
+        v.push(fill)
+    }
+    while v.len() > target {
+        let _: bool = try { v.pop()? } catch { std.NotFound { .. } => false }
+    }
+}
+
+priv fn rlh_slot_count_for(screen: RsActiveScreen) -> u32 {
+    match screen {
+        .None => 0u32,
+        .Grid => (RS_GRID_PLAYER_SLOT_BASE + RS_PLAYER_INV_SLOTS).to_u32(),
+        .Drive => RS_DISK_DRIVE_SLOTS.to_u32(),
+        .Io => 13u32,
+        .Monitor => 64u32,
+        .Controller => 1u32,
+        .Security => 28u32,
+    }
+}
+
+priv fn rlh_sync_grid_from_storage(mut st: RsLiveState) {
+    let total_applied: u32 = 0u32
+    let page: u32 = 0u32
+    while page < RLH_MAX_DELTA_PAGES {
+        if storage.StorageNetwork.pending_delta_count(st.world.storage) == 0u64 {
+            break
+        }
+        st.rlh_delta_scratch.clear()
+        let got: u32 = storage.StorageNetwork.drain_page_deltas_into(
+            mut st.world.storage,
+            storage.MAX_DELTA_PAGE_ROWS,
+            mut st.rlh_delta_scratch,
+        )
+        if got == 0u32 {
+            break
+        }
+        total_applied += GridView.apply_deltas(
+            mut st.grid,
+            st.rlh_delta_scratch.view_of(),
+            st.world.tick,
+        )
+        page += 1u32
+    }
+    if st.world.storage.delta_overflow {
+        storage.StorageNetwork.clear_delta_overflow(mut st.world.storage)
+        let cap: u64 = st.world.storage.view.keys.len()
+        let i: u64 = 0u64
+        st.rlh_delta_scratch.clear()
+        while i < cap {
+            let kb: u64 = st.world.storage.view.keys[i]
+            if rlh_slot_is_live(kb) {
+                st.rlh_delta_scratch.push((kb, st.world.storage.view.amounts[i]))
+            }
+            i += 1u64
+        }
+        if st.rlh_delta_scratch.len() > 0u64 {
+            total_applied += GridView.apply_deltas(
+                mut st.grid,
+                st.rlh_delta_scratch.view_of(),
+                st.world.tick,
+            )
+        }
+    }
+    if total_applied > 0u32 {
+        GridView.search_and_sort(mut st.grid)
+    }
+}
+
+priv fn rlh_has_perm(st: RsLiveState, bit: u8) -> bool {
+    if st.phase2.security_managers.len() == 0u64 {
+        return true
+    }
+    let idx: u64 = st.selected_security_idx
+    if idx >= st.phase2.security_managers.len() {
+        return true
+    }
+    has_perm(st.phase2.security_managers[idx], st.local_player_hi, st.local_player_lo, bit)
+}
+
+priv fn rlh_is_alive_kind(pool: RsNodePool, node_id: u32, kind: RsNodeKind) -> bool {
+    let idx: u64 = node_id.to_u64()
+    idx < pool.alive.len() && pool.alive[idx] && pool.kinds[idx] == kind
+}
+
+priv fn rlh_resolve_drive_node(st: RsLiveState) -> Option<u32> {
+    if st.selected_drive_node is .Some(nid) {
+        if rlh_is_alive_kind(st.world.nodes, nid, RsNodeKind.DiskDrive) {
+            return .Some(nid)
+        }
+    }
+    let i: u64 = 0u64
+    while i < st.world.nodes.drive_node.len() {
+        let nid: u32 = st.world.nodes.drive_node[i]
+        if rlh_is_alive_kind(st.world.nodes, nid, RsNodeKind.DiskDrive) {
+            return .Some(nid)
+        }
+        i += 1u64
+    }
+    Option<u32>.None
+}
+
+priv fn rlh_resolve_io_node(st: RsLiveState) -> Option<(u32, RsIoKind)> {
+    if st.selected_io_node is .Some(nid) {
+        let idx: u64 = nid.to_u64()
+        if idx < st.world.nodes.alive.len() && st.world.nodes.alive[idx] {
+            let k: RsNodeKind = st.world.nodes.kinds[idx]
+            if k == RsNodeKind.Importer {
+                return .Some((nid, RsIoKind.Importer))
+            }
+            if k == RsNodeKind.Exporter {
+                return .Some((nid, RsIoKind.Exporter))
+            }
+            if k == RsNodeKind.Interface {
+                return .Some((nid, RsIoKind.Interface))
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < st.world.nodes.imp_node.len() {
+        let nid: u32 = st.world.nodes.imp_node[i]
+        if rlh_is_alive_kind(st.world.nodes, nid, RsNodeKind.Importer) {
+            return .Some((nid, RsIoKind.Importer))
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.exp_node.len() {
+        let nid: u32 = st.world.nodes.exp_node[i]
+        if rlh_is_alive_kind(st.world.nodes, nid, RsNodeKind.Exporter) {
+            return .Some((nid, RsIoKind.Exporter))
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.iface_node.len() {
+        let nid: u32 = st.world.nodes.iface_node[i]
+        if rlh_is_alive_kind(st.world.nodes, nid, RsNodeKind.Interface) {
+            return .Some((nid, RsIoKind.Interface))
+        }
+        i += 1u64
+    }
+    Option<(u32, RsIoKind)>.None
+}
+
+priv fn rlh_resolve_controller_node(st: RsLiveState) -> Option<u32> {
+    if st.selected_controller_node is .Some(nid) {
+        let idx: u64 = nid.to_u64()
+        if idx < st.world.nodes.alive.len() && st.world.nodes.alive[idx] {
+            let k: RsNodeKind = st.world.nodes.kinds[idx]
+            if k == RsNodeKind.Controller || k == RsNodeKind.CreativeController {
+                return .Some(nid)
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < st.world.nodes.ctrl_node.len() {
+        let nid: u32 = st.world.nodes.ctrl_node[i]
+        let idx: u64 = nid.to_u64()
+        if idx < st.world.nodes.alive.len() && st.world.nodes.alive[idx] {
+            return .Some(nid)
+        }
+        i += 1u64
+    }
+    Option<u32>.None
+}
+
+priv fn rlh_make_demo_entry(id: u32, count: i64, name: str, mod_id: str) -> storage.GridEntry {
+    let key: resource.ResourceKey = rlh_ikey(id)
+    storage.GridEntry {
+        key_bits: key.bits
+        id: id
+        count: count
+        recent_tick: 0u64
+        name: name.clone()
+        mod_id: mod_id.clone()
+        tags: Vec.new<str>()
+        tooltip: ""
+    }
+}
+
+/// Creates a new empty, inactive `RsLiveState` with `active_screen = RsActiveScreen.None`.
+pub fn RsLiveState.new() -> RsLiveState {
+    RsLiveState {
+        world: RsWorld.new()
+        phase2: Phase2State.new()
+        grid: GridView.new()
+        ext_invs: Vec.new<resource.Inventory>()
+        player_inv: resource.Inventory.new(RS_PLAYER_INV_SLOTS.to_u64(), 64i64)
+        held_disks: Vec.new<storage.StorageDisk>()
+        active_screen: RsActiveScreen.None
+        screen_rev: 0u32
+        dark: false
+        pending_deltas: Vec.new<StorageDelta>()
+        dropped_deltas: 0u64
+        emitted_constructors: Vec.new<ConstructorPlan>()
+        emitted_destructors: Vec.new<DestructorPlan>()
+        destructor_inputs: Vec.new<resource.ResourceStack>()
+        detector_outputs: Vec.new<bool>()
+        switcher_states: Vec.new<bool>()
+        relay_states: Vec.new<bool>()
+        phase2_powered: false
+        phase2_energy_drain: 0i64
+        disk_manip_rate: RS_DEFAULT_DISK_MANIP_RATE
+        last_io_moved: 0i64
+        last_craft_steps: 0u32
+        last_detectors_high: 0u32
+        last_relays_active: 0u32
+        last_wireless_active: 0u32
+        last_links_active: 0u32
+        last_sync: RsSyncMsg {
+            tick: 0u64
+            energy_drain: 0i64
+            node_count: 0u32
+            status_word: 0u32
+        }
+        accepted_clicks: 0u32
+        rejected_clicks: 0u32
+        local_player_hi: RLH_DEFAULT_OWNER_HI
+        local_player_lo: RLH_DEFAULT_OWNER_LO
+        grid_kind: RsGridKind.Crafting
+        grid_search_mode: RsSearchMode.Normal
+        grid_exact_match: true
+        grid_redstone_mode: kit_vanilla.REDSTONE_IGNORE
+        grid_visible_rows: RS_GRID_DEFAULT_VISIBLE_ROWS
+        grid_scroll_y: 0.0f32
+        selected_drive_node: Option<u32>.None
+        selected_io_node: Option<u32>.None
+        selected_controller_node: Option<u32>.None
+        controller_selected_row: RS_NO_SELECTION
+        controller_scroll_y: 0.0f32
+        monitor_selected_task: RS_NO_SELECTION
+        monitor_task_scroll_y: 0.0f32
+        selected_security_idx: 0u64
+        selected_security_card: RS_NO_SELECTION
+        rlh_delta_scratch: Vec.new<(u64, i64)>()
+        rlh_ext_snap: Vec.new<(u32, u64, i64)>()
+    }
+}
+
+/// Creates a populated, deterministic demo `RsLiveState` with a powered Controller, Disk Drive,
+/// Crafting Grid, Crafter, Monitor, Importer, Exporter, Interface, external chests, and active
+/// `Phase2State` devices (Detector, Relay + Switcher, StorageMonitor, DiskManipulator,
+/// ConstructorPlan, DestructorPlan, WirelessTransmitter, and SecurityManager).
+pub fn RsLiveState.with_demo() -> RsLiveState {
+    let st: RsLiveState = RsLiveState.new()
+
+    let ctrl_nid: u32 = RsNodePool.add_controller(
+        mut st.world.nodes,
+        0i32,
+        0i32,
+        64i32,
+        0i32,
+        RS_COLOR_LIGHT_BLUE,
+        100_000i64,
+        50_000i64,
+    )
+    let _: u32 = RsNodePool.add_cable(
+        mut st.world.nodes,
+        0i32,
+        1i32,
+        64i32,
+        0i32,
+        RS_COLOR_DEFAULT_CABLE,
+    )
+    let drive_nid: u32 = RsNodePool.add_disk_drive(
+        mut st.world.nodes,
+        0i32,
+        2i32,
+        64i32,
+        0i32,
+    )
+    let _: bool = RsWorld.mount_drive_disk(
+        mut st.world,
+        drive_nid,
+        0u64,
+        storage.StorageDisk.item(1u64, 1u64, storage.DISK_ITEM_64K),
+    )
+    let _: bool = RsWorld.mount_drive_disk(
+        mut st.world,
+        drive_nid,
+        1u64,
+        storage.StorageDisk.item(1u64, 2u64, storage.DISK_ITEM_4K),
+    )
+
+    let iron: resource.ResourceKey = rlh_ikey(RS_DEMO_ITEM_IRON)
+    let gold: resource.ResourceKey = rlh_ikey(RS_DEMO_ITEM_GOLD)
+    let cobble: resource.ResourceKey = rlh_ikey(RS_DEMO_ITEM_COBBLE)
+    let log: resource.ResourceKey = rlh_ikey(RS_DEMO_ITEM_LOG)
+    let plank: resource.ResourceKey = rlh_ikey(RS_DEMO_ITEM_PLANK)
+
+    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, iron, 256i64, false)
+    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, gold, 128i64, false)
+    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, cobble, 64i64, false)
+    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, log, 32i64, false)
+
+    let _: u32 = RsNodePool.add_simple_node(
+        mut st.world.nodes,
+        RsNodeKind.CraftingGrid,
+        0i32,
+        0i32,
+        64i32,
+        1i32,
+        RS_COLOR_LIGHT_BLUE,
+    )
+    let _: u32 = RsNodePool.add_simple_node(
+        mut st.world.nodes,
+        RsNodeKind.AutocraftingMonitor,
+        0i32,
+        1i32,
+        64i32,
+        1i32,
+        RS_COLOR_LIGHT_BLUE,
+    )
+    let crafter_nid: u32 = RsNodePool.add_crafter(
+        mut st.world.nodes,
+        0i32,
+        0i32,
+        64i32,
+        -1i32,
+        RS_COLOR_LIGHT_BLUE,
+    )
+    let _: bool = encode_pattern_to_crafter(
+        mut st.world,
+        crafter_nid,
+        0u64,
+        1u32,
+        PatternMode.Crafting,
+        [craft.Ingredient.item(log.bits, 1i64)],
+        [craft.Output.guaranteed(plank.bits, 4i64)],
+        "oak planks",
+    )
+
+    // External chests: 0 = importer source (16 iron), 1 = exporter sink (empty).
+    let in_chest: resource.Inventory = resource.Inventory.new(9u64, 64i64)
+    let _: i64 = resource.Inventory.insert(mut in_chest, iron, 16i64, false)
+    let out_chest: resource.Inventory = resource.Inventory.new(9u64, 64i64)
+    st.ext_invs.push(move in_chest)
+    st.ext_invs.push(move out_chest)
+
+    let imp_nid: u32 = RsNodePool.add_importer(
+        mut st.world.nodes,
+        0i32,
+        -1i32,
+        64i32,
+        0i32,
+        RS_COLOR_GRAY,
+        0u32,
+    )
+    let exp_nid: u32 = RsNodePool.add_exporter(
+        mut st.world.nodes,
+        0i32,
+        3i32,
+        64i32,
+        0i32,
+        RS_COLOR_GRAY,
+        1u32,
+    )
+    let exp_filter: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut exp_filter, gold)
+    let _: bool = RsNodePool.set_exporter_filter(mut st.world.nodes, exp_nid, move exp_filter)
+    let _: u32 = RsNodePool.add_interface(
+        mut st.world.nodes,
+        0i32,
+        2i32,
+        64i32,
+        1i32,
+    )
+
+    // Phase 2 peripherals.
+    let det: Detector = Detector.new(DetectorMode.Above, 200i64, iron)
+    st.phase2.detectors.push(det)
+
+    let relay: Relay = Relay.new(1u32, 2u32, 0i32, 4i32, 64i32, 0i32)
+    relay.pass_mask = RELAY_PASS_ENERGY | RELAY_PASS_STORAGE
+    st.phase2.relays.push(relay)
+
+    let sw: Switcher = Switcher.new(0i32, 4i32, 64i32, 0i32)
+    let _: bool = Switcher.set_signal(mut sw, true)
+    st.phase2.switchers.push(sw)
+
+    let mon: StorageMonitor = StorageMonitor.new(iron, false)
+    let _: bool = StorageMonitor.refresh(mut mon, st.world.storage)
+    StorageMonitor.clear_dirty(mut mon)
+    st.phase2.monitors.push(mon)
+
+    let dm: DiskManipulator = DiskManipulator.new(DiskManipMode.InsertIntoNet)
+    let dm_disk: storage.StorageDisk = storage.StorageDisk.item(2u64, 1u64, storage.DISK_ITEM_1K)
+    let _: storage.DiskInsertResult = storage.StorageDisk.insert(mut dm_disk, iron, 10i64, false)
+    let _: Option<storage.StorageDisk> = DiskManipulator.put_input(mut dm, 0u64, move dm_disk)
+    st.phase2.manipulators.push(move dm)
+
+    st.phase2.constructors.push(ConstructorPlan.new_place(
+        0i32,
+        5i32,
+        64i32,
+        0i32,
+        BlockFacing.East,
+        cobble,
+    ))
+    st.phase2.destructors.push(DestructorPlan.new_break(
+        0i32,
+        -2i32,
+        64i32,
+        0i32,
+        BlockFacing.West,
+        cobble,
+        false,
+        0u8,
+    ))
+    st.destructor_inputs.push(resource.stack_new(cobble, 1i64))
+
+    st.phase2.transmitters.push(WirelessTransmitter.new(
+        0i32,
+        0i32,
+        65i32,
+        0i32,
+        1u8,
+        true,
+    ))
+
+    let sec: SecurityManager = SecurityManager.new(
+        RLH_DEFAULT_OWNER_HI,
+        RLH_DEFAULT_OWNER_LO,
+        PERM_INSERT | PERM_EXTRACT,
+        true,
+    )
+    SecurityManager.set_card(mut sec, SecurityCard.new(0u64, 2u64, PERM_INSERT))
+    st.phase2.security_managers.push(move sec)
+
+    // Activate controller power state & LEDs without consuming the initial 50,000 FE buffer.
+    let saved_energy: i64 = st.world.nodes.ctrl_energy[0u64]
+    let _: bool = RsWorld.step_controller_energy(mut st.world)
+    st.world.nodes.ctrl_energy[0u64] = saved_energy
+    st.world.nodes.ctrl_fill_stage[0u64] = controller_fill_stage(
+        saved_energy,
+        st.world.nodes.ctrl_capacity[0u64],
+        st.world.network_active,
+    )
+    st.phase2_powered = st.world.network_active
+
+    // Seed named GridView rows and flush the initial storage delta ring.
+    let _: u32 = GridView.upsert_entry(mut st.grid, rlh_make_demo_entry(RS_DEMO_ITEM_IRON, 256i64, "Iron Ingot", "minecraft"))
+    let _: u32 = GridView.upsert_entry(mut st.grid, rlh_make_demo_entry(RS_DEMO_ITEM_GOLD, 128i64, "Gold Ingot", "minecraft"))
+    let _: u32 = GridView.upsert_entry(mut st.grid, rlh_make_demo_entry(RS_DEMO_ITEM_COBBLE, 64i64, "Cobblestone", "minecraft"))
+    let _: u32 = GridView.upsert_entry(mut st.grid, rlh_make_demo_entry(RS_DEMO_ITEM_LOG, 32i64, "Oak Log", "minecraft"))
+    rlh_sync_grid_from_storage(mut st)
+    GridView.search_and_sort(mut st.grid)
+
+    st.selected_controller_node = .Some(ctrl_nid)
+    st.selected_drive_node = .Some(drive_nid)
+    st.selected_io_node = .Some(imp_nid)
+    st.last_sync = RsSyncMsg {
+        tick: 0u64
+        energy_drain: st.world.total_energy_drain
+        node_count: RsNodePool.node_count(st.world.nodes)
+        status_word: pack_sync_status(st.world.network_active, 0u32)
+    }
+    st
+}
+
+/// Opens `screen` on `st`, advancing `screen_rev` (wrapping, never `0`) and keeping
+/// `st.world.screens` synchronized. Returns the newly assigned `screen_rev`.
+pub fn RsLiveState.open_screen(mut st: RsLiveState, screen: RsActiveScreen) -> u32 {
+    st.active_screen = screen
+    if screen == RsActiveScreen.None {
+        let _: bool = net.ScreenTable.close(mut st.world.screens, RLH_LOCAL_PLAYER_ID)
+        st.screen_rev = rlh_next_rev(st.screen_rev)
+        return st.screen_rev
+    }
+    let sid: u16 = rs_screen_id(screen)
+    let table_rev: u32 = net.ScreenTable.open_screen(
+        mut st.world.screens,
+        RLH_LOCAL_PLAYER_ID,
+        sid.to_u32(),
+        sid.to_u32(),
+        0i32,
+        0i32,
+        0i32,
+        0i32,
+        64.0f64,
+        rlh_slot_count_for(screen),
+    )
+    let bumped: u32 = rlh_next_rev(st.screen_rev)
+    st.screen_rev = if table_rev > bumped { table_rev } else { bumped }
+    if screen == RsActiveScreen.Grid {
+        rlh_sync_grid_from_storage(mut st)
+    }
+    st.screen_rev
+}
+
+/// Closes any currently open screen, advancing `screen_rev` to invalidate in-flight clicks.
+pub fn RsLiveState.close_screen(mut st: RsLiveState) -> u32 {
+    RsLiveState.open_screen(mut st, RsActiveScreen.None)
+}
+
+/// Drains and returns all queued `StorageDelta` records in FIFO order, leaving `pending_deltas` empty.
+pub fn drain_rs_storage_deltas(mut st: RsLiveState) -> Vec<StorageDelta> {
+    let n: u64 = st.pending_deltas.len()
+    let out: Vec<StorageDelta> = Vec.with_capacity<StorageDelta>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(st.pending_deltas[i])
+        i += 1u64
+    }
+    st.pending_deltas.clear()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Server Tick
+// ---------------------------------------------------------------------------
+
+priv fn rlh_add_snap_entry(mut snap: Vec<(u32, u64, i64)>, inv_idx: u32, kb: u64, amt: i64) {
+    let i: u64 = 0u64
+    while i < snap.len() {
+        if snap[i].0 == inv_idx && snap[i].1 == kb {
+            snap[i] = (inv_idx, kb, resource.sat_add_i64(snap[i].2, amt))
+            return
+        }
+        i += 1u64
+    }
+    snap.push((inv_idx, kb, amt))
+}
+
+priv fn rlh_snapshot_ext_invs(invs: [resource.Inventory], mut snap: Vec<(u32, u64, i64)>) {
+    snap.clear()
+    let ii: u64 = 0u64
+    while ii < invs.len() {
+        let slots: u64 = resource.Inventory.slot_count(invs[ii])
+        let s: u64 = 0u64
+        while s < slots {
+            let stack: resource.ResourceStack = resource.Inventory.get(invs[ii], s)
+            if !resource.stack_is_empty(stack) {
+                rlh_add_snap_entry(mut snap, ii.to_u32(), stack.key.bits, stack.amount)
+            }
+            s += 1u64
+        }
+        ii += 1u64
+    }
+}
+
+priv fn rlh_find_io_node_for_inv(
+    pool: RsNodePool,
+    inv_idx: u32,
+    is_import: bool,
+) -> Option<u32> {
+    if is_import {
+        let i: u64 = 0u64
+        while i < pool.imp_node.len() {
+            if pool.imp_ext_inv[i] == inv_idx {
+                let nid: u32 = pool.imp_node[i]
+                if rlh_is_alive_kind(pool, nid, RsNodeKind.Importer) {
+                    return .Some(nid)
+                }
+            }
+            i += 1u64
+        }
+        return Option<u32>.None
+    }
+    let i: u64 = 0u64
+    while i < pool.exp_node.len() {
+        if pool.exp_ext_inv[i] == inv_idx {
+            let nid: u32 = pool.exp_node[i]
+            if rlh_is_alive_kind(pool, nid, RsNodeKind.Exporter) {
+                return .Some(nid)
+            }
+        }
+        i += 1u64
+    }
+    Option<u32>.None
+}
+
+priv fn rlh_emit_ext_inv_deltas(mut st: RsLiveState) {
+    let after: Vec<(u32, u64, i64)> = Vec.with_capacity<(u32, u64, i64)>(st.rlh_ext_snap.len())
+    rlh_snapshot_ext_invs(st.ext_invs.view_of(), mut after)
+
+    // Keys present before: check shrinkage (Import) or growth (Export).
+    let bi: u64 = 0u64
+    while bi < st.rlh_ext_snap.len() {
+        let b: (u32, u64, i64) = st.rlh_ext_snap[bi]
+        let after_amt: i64 = 0i64
+        let ai: u64 = 0u64
+        while ai < after.len() {
+            if after[ai].0 == b.0 && after[ai].1 == b.1 {
+                after_amt = after[ai].2
+                break
+            }
+            ai += 1u64
+        }
+        if after_amt < b.2 {
+            let diff: i64 = b.2 - after_amt
+            if rlh_find_io_node_for_inv(st.world.nodes, b.0, true) is .Some(nid) {
+                let nu: u64 = nid.to_u64()
+                rlh_push_delta(mut st, StorageDelta {
+                    tick: st.world.tick
+                    kind: StorageDeltaKind.Import
+                    dim: st.world.nodes.dim[nu]
+                    x: st.world.nodes.x[nu]
+                    y: st.world.nodes.y[nu]
+                    z: st.world.nodes.z[nu]
+                    key_bits: b.1
+                    delta: diff
+                    target_idx: b.0
+                })
+            }
+        } else if after_amt > b.2 {
+            let diff: i64 = after_amt - b.2
+            if rlh_find_io_node_for_inv(st.world.nodes, b.0, false) is .Some(nid) {
+                let nu: u64 = nid.to_u64()
+                rlh_push_delta(mut st, StorageDelta {
+                    tick: st.world.tick
+                    kind: StorageDeltaKind.Export
+                    dim: st.world.nodes.dim[nu]
+                    x: st.world.nodes.x[nu]
+                    y: st.world.nodes.y[nu]
+                    z: st.world.nodes.z[nu]
+                    key_bits: b.1
+                    delta: -diff
+                    target_idx: b.0
+                })
+            }
+        }
+        bi += 1u64
+    }
+
+    // Keys newly appearing in external inventories (Export).
+    let ai: u64 = 0u64
+    while ai < after.len() {
+        let a: (u32, u64, i64) = after[ai]
+        let existed: bool = false
+        let bj: u64 = 0u64
+        while bj < st.rlh_ext_snap.len() {
+            if st.rlh_ext_snap[bj].0 == a.0 && st.rlh_ext_snap[bj].1 == a.1 {
+                existed = true
+                break
+            }
+            bj += 1u64
+        }
+        if !existed && a.2 > 0i64 {
+            if rlh_find_io_node_for_inv(st.world.nodes, a.0, false) is .Some(nid) {
+                let nu: u64 = nid.to_u64()
+                rlh_push_delta(mut st, StorageDelta {
+                    tick: st.world.tick
+                    kind: StorageDeltaKind.Export
+                    dim: st.world.nodes.dim[nu]
+                    x: st.world.nodes.x[nu]
+                    y: st.world.nodes.y[nu]
+                    z: st.world.nodes.z[nu]
+                    key_bits: a.1
+                    delta: -a.2
+                    target_idx: a.0
+                })
+            }
+        }
+        ai += 1u64
+    }
+}
+
+priv fn rlh_phase2_energy_demand(st: RsLiveState) -> i64 {
+    let total: i64 = wireless_total_energy(st.phase2.transmitters.view_of())
+    total = resource.sat_add_i64(total, network_links_total_energy(st.phase2.links.view_of()))
+    let ci: u64 = 0u64
+    while ci < st.phase2.constructors.len() {
+        let plan: ConstructorPlan = st.phase2.constructors[ci]
+        if ConstructorPlan.is_valid(plan) {
+            total = resource.sat_add_i64(total, ConstructorPlan.energy_usage(plan))
+        }
+        ci += 1u64
+    }
+    let di: u64 = 0u64
+    while di < st.phase2.destructors.len() {
+        let plan: DestructorPlan = st.phase2.destructors[di]
+        total = resource.sat_add_i64(total, DestructorPlan.energy_usage(plan))
+        di += 1u64
+    }
+    total
+}
+
+priv fn rlh_drain_phase2_energy(mut world: RsWorld, demand: i64) -> bool {
+    if !world.network_active {
+        return false
+    }
+    if demand <= 0i64 {
+        return true
+    }
+    let cn: u64 = world.nodes.ctrl_node.len()
+    let has_creative: bool = false
+    let avail: i64 = 0i64
+    let ci: u64 = 0u64
+    while ci < cn {
+        let nid: u32 = world.nodes.ctrl_node[ci]
+        if RsNodePool.node_is_enabled(world.nodes, nid) {
+            if world.nodes.ctrl_creative[ci] {
+                has_creative = true
+            } else {
+                avail = resource.sat_add_i64(avail, world.nodes.ctrl_energy[ci])
+            }
+        }
+        ci += 1u64
+    }
+    world.total_energy_drain = resource.sat_add_i64(world.total_energy_drain, demand)
+    if has_creative {
+        return true
+    }
+    if avail < demand {
+        return false
+    }
+    let rem: i64 = demand
+    ci = 0u64
+    while ci < cn && rem > 0i64 {
+        let nid: u32 = world.nodes.ctrl_node[ci]
+        if RsNodePool.node_is_enabled(world.nodes, nid) && !world.nodes.ctrl_creative[ci] {
+            let take: i64 = rlh_min_i64(rem, world.nodes.ctrl_energy[ci])
+            world.nodes.ctrl_energy[ci] -= take
+            world.nodes.ctrl_drain_per_tick[ci] = resource.sat_add_i64(
+                world.nodes.ctrl_drain_per_tick[ci],
+                take,
+            )
+            world.nodes.ctrl_fill_stage[ci] = controller_fill_stage(
+                world.nodes.ctrl_energy[ci],
+                world.nodes.ctrl_capacity[ci],
+                world.nodes.ctrl_active[ci],
+            )
+            rem -= take
+        }
+        ci += 1u64
+    }
+    true
+}
+
+priv fn rlh_find_switcher_at(switchers: [Switcher], dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < switchers.len() {
+        let sw: Switcher = switchers[i]
+        if sw.dim == dim && sw.x == x && sw.y == y && sw.z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn rlh_step_phase2(mut st: RsLiveState) {
+    let powered: bool = st.phase2_powered
+
+    // 1. Disk Manipulators (before monitors and detectors so they observe updated counts).
+    let dmi: u64 = 0u64
+    while dmi < st.phase2.manipulators.len() {
+        if powered && st.phase2.manipulators[dmi].active && st.disk_manip_rate > 0i64 {
+            let mode: DiskManipMode = st.phase2.manipulators[dmi].mode
+            let moved: i64 = DiskManipulator.step(
+                mut st.phase2.manipulators[dmi],
+                mut st.world.storage,
+                st.disk_manip_rate,
+            )
+            if moved > 0i64 {
+                st.last_io_moved = resource.sat_add_i64(st.last_io_moved, moved)
+                let signed: i64 = match mode {
+                    .InsertIntoNet => moved,
+                    .ExtractFromNet => -moved,
+                }
+                rlh_push_delta(mut st, StorageDelta {
+                    tick: st.world.tick
+                    kind: StorageDeltaKind.DiskManip
+                    dim: 0i32
+                    x: 0i32
+                    y: 0i32
+                    z: 0i32
+                    key_bits: 0u64
+                    delta: signed
+                    target_idx: dmi.to_u32()
+                })
+            }
+        }
+        dmi += 1u64
+    }
+
+    // 2. Constructors: extract planned stacks from storage and emit fulfilled plans.
+    let ci: u64 = 0u64
+    while ci < st.phase2.constructors.len() {
+        if powered {
+            let plan: ConstructorPlan = st.phase2.constructors[ci]
+            if ConstructorPlan.is_valid(plan) {
+                let avail: i64 = storage.StorageNetwork.extract(
+                    mut st.world.storage,
+                    plan.key,
+                    plan.count,
+                    true,
+                    true,
+                )
+                let want: i64 = match plan.mode {
+                    .PlaceBlock => if avail == plan.count { plan.count } else { 0i64 },
+                    .DropItem => avail,
+                }
+                if want > 0i64 {
+                    let taken: i64 = storage.StorageNetwork.extract(
+                        mut st.world.storage,
+                        plan.key,
+                        want,
+                        true,
+                        false,
+                    )
+                    if taken > 0i64 {
+                        rlh_push_delta(mut st, StorageDelta {
+                            tick: st.world.tick
+                            kind: StorageDeltaKind.Constructor
+                            dim: plan.dim
+                            x: plan.x
+                            y: plan.y
+                            z: plan.z
+                            key_bits: plan.key.bits
+                            delta: -taken
+                            target_idx: ci.to_u32()
+                        })
+                        if st.emitted_constructors.len() < RS_MAX_PENDING_DELTAS {
+                            let emitted: ConstructorPlan = ConstructorPlan {
+                                dim: plan.dim
+                                x: plan.x
+                                y: plan.y
+                                z: plan.z
+                                facing: plan.facing
+                                key: plan.key
+                                count: taken
+                                mode: plan.mode
+                                autocraft: plan.autocraft
+                            }
+                            st.emitted_constructors.push(emitted)
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+
+    // 3. Destructors: consume matching `destructor_inputs[di]` into storage (mass-conserving).
+    let di: u64 = 0u64
+    while di < st.phase2.destructors.len() {
+        if powered && di < st.destructor_inputs.len() {
+            let plan: DestructorPlan = st.phase2.destructors[di]
+            let src: resource.ResourceStack = st.destructor_inputs[di]
+            if !resource.stack_is_empty(src) {
+                let key_ok: bool = resource.key_is_empty(plan.key) || plan.key.bits == src.key.bits
+                if key_ok {
+                    let sim_acc: i64 = storage.StorageNetwork.insert(
+                        mut st.world.storage,
+                        src.key,
+                        src.amount,
+                        true,
+                    )
+                    if sim_acc > 0i64 {
+                        let acc: i64 = storage.StorageNetwork.insert(
+                            mut st.world.storage,
+                            src.key,
+                            sim_acc,
+                            false,
+                        )
+                        if acc > 0i64 {
+                            let rem: i64 = src.amount - acc
+                            if rem <= 0i64 {
+                                st.destructor_inputs[di] = resource.stack_empty()
+                            } else {
+                                st.destructor_inputs[di] = resource.stack_new(src.key, rem)
+                            }
+                            rlh_push_delta(mut st, StorageDelta {
+                                tick: st.world.tick
+                                kind: StorageDeltaKind.Destructor
+                                dim: plan.dim
+                                x: plan.x
+                                y: plan.y
+                                z: plan.z
+                                key_bits: src.key.bits
+                                delta: acc
+                                target_idx: di.to_u32()
+                            })
+                            if st.emitted_destructors.len() < RS_MAX_PENDING_DELTAS {
+                                st.emitted_destructors.push(plan)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        di += 1u64
+    }
+
+    // 4. Switchers and Relays (co-located Switcher drives Relay.active).
+    let sw_n: u64 = st.phase2.switchers.len()
+    rlh_resize_bool_vec(mut st.switcher_states, sw_n, false)
+    let si: u64 = 0u64
+    while si < sw_n {
+        st.switcher_states[si] = powered && Switcher.is_closed(st.phase2.switchers[si])
+        si += 1u64
+    }
+
+    let rel_n: u64 = st.phase2.relays.len()
+    rlh_resize_bool_vec(mut st.relay_states, rel_n, false)
+    let active_relays: u32 = 0u32
+    let ri: u64 = 0u64
+    while ri < rel_n {
+        let rel: Relay = st.phase2.relays[ri]
+        let eff_active: bool = match rlh_find_switcher_at(
+            st.phase2.switchers.view_of(),
+            rel.dim,
+            rel.x,
+            rel.y,
+            rel.z,
+        ) {
+            .Some(s_idx) => {
+                let closed: bool = st.switcher_states[s_idx]
+                st.phase2.relays[ri].active = closed
+                closed
+            },
+            .None => powered && rel.active,
+        }
+        st.relay_states[ri] = eff_active
+        if eff_active {
+            active_relays += 1u32
+        }
+        ri += 1u64
+    }
+    st.last_relays_active = active_relays
+
+    // 5. Storage Monitors.
+    let mi: u64 = 0u64
+    while mi < st.phase2.monitors.len() {
+        if powered {
+            let _: bool = StorageMonitor.refresh(mut st.phase2.monitors[mi], st.world.storage)
+        }
+        mi += 1u64
+    }
+
+    // 6. Detectors.
+    let det_n: u64 = st.phase2.detectors.len()
+    rlh_resize_bool_vec(mut st.detector_outputs, det_n, false)
+    let high_count: u32 = 0u32
+    let dti: u64 = 0u64
+    while dti < det_n {
+        let on: bool = if powered {
+            eval_detector_network(st.phase2.detectors[dti], st.world.storage)
+        } else {
+            false
+        }
+        st.detector_outputs[dti] = on
+        if on {
+            high_count += 1u32
+        }
+        dti += 1u64
+    }
+    st.last_detectors_high = high_count
+
+    // 7. Wireless Transmitters & Network Links telemetry.
+    let wl_on: u32 = 0u32
+    let wi: u64 = 0u64
+    while wi < st.phase2.transmitters.len() {
+        if powered && st.phase2.transmitters[wi].active {
+            wl_on += 1u32
+        }
+        wi += 1u64
+    }
+    st.last_wireless_active = wl_on
+
+    let ln_on: u32 = 0u32
+    let li: u64 = 0u64
+    while li < st.phase2.links.len() {
+        let ln: NetworkLink = st.phase2.links[li]
+        if powered && ln.active && !NetworkLink.is_self_loop(ln) {
+            ln_on += 1u32
+        }
+        li += 1u64
+    }
+    st.last_links_active = ln_on
+}
+
+/// Advances the full Refined Storage runtime by one deterministic server tick.
+///
+/// Order of execution:
+/// 1. Increment `world.tick` and step Controller energy (`RsWorld.step_controller_energy`).
+/// 2. Charge additional `Phase2State` energy demand (wireless, links, constructors, destructors).
+/// 3. Step `Importer`, `Exporter`, `Interface`, and `ExternalStorage` nodes against `ext_invs`,
+///    appending `StorageDelta` entries for any external inventory movement.
+/// 4. Step active autocrafting tasks (`RsWorld.step_autocrafts`).
+/// 5. Step `Phase2State` (disk manipulators, constructors, destructors, switchers, relays,
+///    storage monitors, detectors, wireless transmitters, and network links).
+/// 6. Refresh Disk Drive LEDs, sync `grid` from storage deltas, and refresh `last_sync`.
+pub fn step_rs_server_tick(mut st: RsLiveState) {
+    st.world.tick += 1u64
+    st.last_io_moved = 0i64
+    st.last_craft_steps = 0u32
+
+    let active: bool = RsWorld.step_controller_energy(mut st.world)
+    let p2_demand: i64 = rlh_phase2_energy_demand(st)
+    st.phase2_energy_drain = p2_demand
+    st.phase2_powered = if active {
+        rlh_drain_phase2_energy(mut st.world, p2_demand)
+    } else {
+        false
+    }
+
+    if active {
+        rlh_snapshot_ext_invs(st.ext_invs.view_of(), mut st.rlh_ext_snap)
+        let moved: i64 = RsWorld.step_io_nodes(mut st.world, mut st.ext_invs.view_of_mut())
+        st.last_io_moved = moved
+        if moved > 0i64 {
+            rlh_emit_ext_inv_deltas(mut st)
+        }
+        st.last_craft_steps = RsWorld.step_autocrafts(mut st.world)
+    }
+
+    rlh_step_phase2(mut st)
+    RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
+    rlh_sync_grid_from_storage(mut st)
+
+    st.last_sync = RsSyncMsg {
+        tick: st.world.tick
+        energy_drain: st.world.total_energy_drain
+        node_count: RsNodePool.node_count(st.world.nodes)
+        status_word: pack_sync_status(st.world.network_active, RsWorld.running_task_count(st.world))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Revision-Gated Screen Click Handling
+// ---------------------------------------------------------------------------
+
+priv fn rlh_cycle_redstone_node(mut pool: RsNodePool, node_id: u32) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] {
+        return false
+    }
+    let cur: u8 = redstone_mode_to_u8(pool.redstone_mode[idx])
+    let next_raw: u8 = (cur + 1u8) % kit_vanilla.REDSTONE_MODE_COUNT
+    let .Some(next_mode) = redstone_mode_from_u8(next_raw) else {
+        return false
+    }
+    RsNodePool.set_redstone_mode(mut pool, node_id, next_mode)
+}
+
+priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bool {
+    if !st.world.network_active {
+        return false
+    }
+    rlh_sync_grid_from_storage(mut st)
+    let want: i64 = if shift { 64i64 } else { 1i64 }
+
+    if slot < RS_GRID_PLAYER_SLOT_BASE {
+        if !rlh_has_perm(st, PERM_EXTRACT) {
+            return false
+        }
+        let su: u64 = slot.to_u64()
+        if su >= st.grid.visible_rows.len() {
+            return false
+        }
+        let row_idx: u64 = st.grid.visible_rows[su].to_u64()
+        if row_idx >= st.grid.entries.len() {
+            return false
+        }
+        let key: resource.ResourceKey = resource.key_from_bits(st.grid.entries[row_idx].key_bits)
+        let room: i64 = resource.Inventory.insert(mut st.player_inv, key, want, true)
+        if room <= 0i64 {
+            return false
+        }
+        let avail: i64 = storage.StorageNetwork.extract(mut st.world.storage, key, room, true, true)
+        if avail <= 0i64 {
+            return false
+        }
+        let taken: i64 = storage.StorageNetwork.extract(mut st.world.storage, key, avail, true, false)
+        if taken <= 0i64 {
+            return false
+        }
+        let put: i64 = resource.Inventory.insert(mut st.player_inv, key, taken, false)
+        if put < taken {
+            let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, key, taken - put, false)
+        }
+        if put <= 0i64 {
+            return false
+        }
+        rlh_push_delta(mut st, StorageDelta {
+            tick: st.world.tick
+            kind: StorageDeltaKind.GridClick
+            dim: 0i32
+            x: 0i32
+            y: 0i32
+            z: 0i32
+            key_bits: key.bits
+            delta: -put
+            target_idx: slot.to_u32()
+        })
+        RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
+        rlh_sync_grid_from_storage(mut st)
+        return true
+    }
+
+    let p_end: u16 = RS_GRID_PLAYER_SLOT_BASE + RS_PLAYER_INV_SLOTS
+    if slot < p_end {
+        if !rlh_has_perm(st, PERM_INSERT) {
+            return false
+        }
+        let ps: u64 = (slot - RS_GRID_PLAYER_SLOT_BASE).to_u64()
+        let cur: resource.ResourceStack = resource.Inventory.get(st.player_inv, ps)
+        if resource.stack_is_empty(cur) {
+            return false
+        }
+        let move_amt: i64 = rlh_min_i64(want, cur.amount)
+        let sim_acc: i64 = storage.StorageNetwork.insert(mut st.world.storage, cur.key, move_amt, true)
+        if sim_acc <= 0i64 {
+            return false
+        }
+        let pulled: resource.ResourceStack = resource.Inventory.extract_at(mut st.player_inv, ps, sim_acc, false)
+        if pulled.amount <= 0i64 {
+            return false
+        }
+        let acc: i64 = storage.StorageNetwork.insert(mut st.world.storage, pulled.key, pulled.amount, false)
+        if acc < pulled.amount {
+            let _: i64 = resource.Inventory.insert(mut st.player_inv, pulled.key, pulled.amount - acc, false)
+        }
+        if acc <= 0i64 {
+            return false
+        }
+        rlh_push_delta(mut st, StorageDelta {
+            tick: st.world.tick
+            kind: StorageDeltaKind.GridClick
+            dim: 0i32
+            x: 0i32
+            y: 0i32
+            z: 0i32
+            key_bits: pulled.key.bits
+            delta: acc
+            target_idx: slot.to_u32()
+        })
+        RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
+        rlh_sync_grid_from_storage(mut st)
+        return true
+    }
+
+    false
+}
+
+priv fn rlh_handle_drive_click(mut st: RsLiveState, slot: u16) -> bool {
+    if !rlh_has_perm(st, PERM_MODIFY) {
+        return false
+    }
+    let su: u64 = slot.to_u64()
+    if su >= RS_DISK_DRIVE_SLOTS {
+        return false
+    }
+    let .Some(drive_nid) = rlh_resolve_drive_node(st) else {
+        return false
+    }
+    let di: u64 = st.world.nodes.payload_idx[drive_nid.to_u64()].to_u64()
+    if di >= st.world.nodes.drive_slots.len() {
+        return false
+    }
+    let arr: [Option<u32>; 8] = st.world.nodes.drive_slots[di]
+    if arr[su].is_some() {
+        let removed: Option<storage.StorageDisk> = RsWorld.unmount_drive_disk(mut st.world, drive_nid, su)
+        if removed is .Some(disk) {
+            st.held_disks.push(move disk)
+            rlh_sync_grid_from_storage(mut st)
+            return true
+        }
+        return false
+    }
+    let popped: Option<storage.StorageDisk> = try {
+        .Some(st.held_disks.pop()?)
+    } catch {
+        std.NotFound { .. } => Option<storage.StorageDisk>.None,
+    }
+    if popped is .Some(disk) {
+        if RsWorld.mount_drive_disk(mut st.world, drive_nid, su, move disk) {
+            rlh_sync_grid_from_storage(mut st)
+            return true
+        }
+    }
+    false
+}
+
+priv fn rlh_handle_io_click(mut st: RsLiveState, slot: u16) -> bool {
+    if !rlh_has_perm(st, PERM_MODIFY) {
+        return false
+    }
+    let .Some((nid, kind)) = rlh_resolve_io_node(st) else {
+        return false
+    }
+    if slot == RS_IO_SLOT_REDSTONE {
+        return rlh_cycle_redstone_node(mut st.world.nodes, nid)
+    }
+    let pi: u64 = st.world.nodes.payload_idx[nid.to_u64()].to_u64()
+    if slot == RS_IO_SLOT_FUZZY {
+        match kind {
+            .Importer => {
+                if pi >= st.world.nodes.imp_filter.len() {
+                    return false
+                }
+                st.world.nodes.imp_filter[pi].match_meta = !st.world.nodes.imp_filter[pi].match_meta
+                return true
+            },
+            .Exporter => {
+                if pi >= st.world.nodes.exp_filter.len() {
+                    return false
+                }
+                st.world.nodes.exp_filter[pi].match_meta = !st.world.nodes.exp_filter[pi].match_meta
+                return true
+            },
+            .Interface => return false,
+        }
+    }
+    if slot == RS_IO_SLOT_FILTER_MODE {
+        match kind {
+            .Importer => {
+                if pi >= st.world.nodes.imp_filter.len() {
+                    return false
+                }
+                st.world.nodes.imp_filter[pi].mode = next_filter_mode(st.world.nodes.imp_filter[pi].mode)
+                return true
+            },
+            .Exporter => {
+                if pi >= st.world.nodes.exp_filter.len() {
+                    return false
+                }
+                st.world.nodes.exp_filter[pi].mode = next_filter_mode(st.world.nodes.exp_filter[pi].mode)
+                return true
+            },
+            .Interface => return false,
+        }
+    }
+    if slot == RS_IO_SLOT_REGULATOR {
+        let nu: u64 = nid.to_u64()
+        st.world.nodes.upgrades[nu].regulator = !st.world.nodes.upgrades[nu].regulator
+        return true
+    }
+    false
+}
+
+priv fn rlh_handle_monitor_click(mut st: RsLiveState, slot: u16, shift: bool) -> bool {
+    let su: u64 = slot.to_u64()
+    if su >= st.world.active_tasks.len() {
+        return false
+    }
+    st.monitor_selected_task = slot.to_i32()
+    if shift {
+        if !rlh_has_perm(st, PERM_AUTOCRAFT) {
+            return false
+        }
+        let tid: u32 = st.world.task_ids[su]
+        return RsWorld.cancel_autocraft(mut st.world, tid)
+    }
+    true
+}
+
+priv fn rlh_handle_controller_click(mut st: RsLiveState, slot: u16) -> bool {
+    if !rlh_has_perm(st, PERM_MODIFY) || slot != RS_CTRL_SLOT_REDSTONE {
+        return false
+    }
+    let .Some(ctrl_nid) = rlh_resolve_controller_node(st) else {
+        return false
+    }
+    rlh_cycle_redstone_node(mut st.world.nodes, ctrl_nid)
+}
+
+priv fn rlh_handle_security_click(mut st: RsLiveState, slot: u16) -> bool {
+    if !rlh_has_perm(st, PERM_SECURITY) {
+        return false
+    }
+    let idx: u64 = st.selected_security_idx
+    if idx >= st.phase2.security_managers.len() {
+        return false
+    }
+    if slot < 6u16 {
+        let bit: u8 = 1u8 << slot.to_u8()
+        if st.selected_security_card >= 0i32 {
+            let ci: u64 = st.selected_security_card.to_u64()
+            if ci < st.phase2.security_managers[idx].cards.len() {
+                let next_mask: u8 = (st.phase2.security_managers[idx].cards[ci].perm_mask ^ bit) & PERM_ALL
+                st.phase2.security_managers[idx].cards[ci].perm_mask = next_mask
+                return true
+            }
+        }
+        let next_def: u8 = (st.phase2.security_managers[idx].default_mask ^ bit) & PERM_ALL
+        st.phase2.security_managers[idx].default_mask = next_def
+        return true
+    }
+    if slot == RS_SEC_SLOT_ACTIVE {
+        st.phase2.security_managers[idx].active = !st.phase2.security_managers[idx].active
+        return true
+    }
+    if slot >= RS_SEC_SLOT_CARD_BASE && slot < RS_SEC_SLOT_CARD_BASE + RS_SECURITY_CARD_SLOTS.to_u16() {
+        let ci: u64 = (slot - RS_SEC_SLOT_CARD_BASE).to_u64()
+        if ci < st.phase2.security_managers[idx].cards.len() {
+            st.selected_security_card = ci.to_i32()
+        } else {
+            st.selected_security_card = RS_NO_SELECTION
+        }
+        return true
+    }
+    false
+}
+
+/// Validates `(screen_id, rev)` against `st.active_screen` and `st.screen_rev`, rejects stale or
+/// mismatched clicks without mutating state (anti-dupe), applies the slot mutation to `st.world`
+/// / `st.phase2` / `st.player_inv`, and bumps `st.screen_rev` on acceptance.
+///
+/// Returns `true` if the click was accepted and applied.
+pub fn handle_rs_screen_click(
+    mut st: RsLiveState,
+    screen_id: u16,
+    rev: u32,
+    slot: u16,
+    shift: bool,
+) -> bool {
+    if st.active_screen == RsActiveScreen.None {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    let expected: u16 = rs_screen_id(st.active_screen)
+    if screen_id != expected || rev != st.screen_rev {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    let applied: bool = match st.active_screen {
+        .None => false,
+        .Grid => rlh_handle_grid_click(mut st, slot, shift),
+        .Drive => rlh_handle_drive_click(mut st, slot),
+        .Io => rlh_handle_io_click(mut st, slot),
+        .Monitor => rlh_handle_monitor_click(mut st, slot, shift),
+        .Controller => rlh_handle_controller_click(mut st, slot),
+        .Security => rlh_handle_security_click(mut st, slot),
+    }
+    if !applied {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    st.screen_rev = rlh_next_rev(st.screen_rev)
+    if net.ScreenTable.get(st.world.screens, RLH_LOCAL_PLAYER_ID) is .Some(sess) {
+        if sess.open && sess.screen_id == screen_id.to_u32() {
+            let _: Option<u32> = net.ScreenTable.bump_revision(mut st.world.screens, RLH_LOCAL_PLAYER_ID)
+        }
+    }
+    st.accepted_clicks += 1u32
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Active Screen Dispatch (`kit_vanilla` via `gui.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn rlh_center_origin(ctx: ui.UiContext, panel_w: f32, panel_h: f32) -> (f32, f32) {
+    let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { panel_w }
+    let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { panel_h }
+    let ox: f32 = kit_vanilla.snap_px(rlh_max_f32(0.0f32, (vw - panel_w) * 0.5f32))
+    let oy: f32 = kit_vanilla.snap_px(rlh_max_f32(0.0f32, (vh - panel_h) * 0.5f32))
+    (ox, oy)
+}
+
+priv fn rlh_copy_player_inv(inv: resource.Inventory, mut keys: [u64; 36], mut amounts: [i64; 36]) {
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let limit: u64 = if slots < 36u64 { slots } else { 36u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        let stack: resource.ResourceStack = resource.Inventory.get(inv, i)
+        if !resource.stack_is_empty(stack) {
+            keys[i] = stack.key.bits
+            amounts[i] = stack.amount
+        }
+        i += 1u64
+    }
+}
+
+priv fn rlh_disk_item_key(disk: storage.StorageDisk) -> u64 {
+    let is_fluid: bool = (disk.kind_mask & storage.KIND_MASK_FLUID) != 0u8
+        && (disk.kind_mask & storage.KIND_MASK_ITEM) == 0u8
+    let id: u32 = if is_fluid {
+        if disk.capacity == storage.DISK_CREATIVE {
+            RS_CREATIVE_FLUID_DISK
+        } else if disk.capacity >= storage.DISK_FLUID_4096K {
+            RS_FLUID_DISK_4096K
+        } else if disk.capacity >= storage.DISK_FLUID_1024K {
+            RS_FLUID_DISK_1024K
+        } else if disk.capacity >= storage.DISK_FLUID_256K {
+            RS_FLUID_DISK_256K
+        } else {
+            RS_FLUID_DISK_64K
+        }
+    } else if disk.capacity == storage.DISK_CREATIVE {
+        RS_CREATIVE_ITEM_DISK
+    } else if disk.capacity >= storage.DISK_ITEM_64K {
+        RS_ITEM_DISK_64K
+    } else if disk.capacity >= storage.DISK_ITEM_16K {
+        RS_ITEM_DISK_16K
+    } else if disk.capacity >= storage.DISK_ITEM_4K {
+        RS_ITEM_DISK_4K
+    } else {
+        RS_ITEM_DISK_1K
+    }
+    rlh_ikey(id).bits
+}
+
+priv fn rlh_fill_upgrade_keys(up: UpgradeSet, mut out: [u64; 4]) {
+    let slot: u64 = 0u64
+    let sp: u8 = 0u8
+    while sp < up.speed && slot < 4u64 {
+        out[slot] = rlh_ikey(RS_UPGRADE_SPEED).bits
+        slot += 1u64
+        sp += 1u8
+    }
+    if up.stack && slot < 4u64 {
+        out[slot] = rlh_ikey(RS_UPGRADE_STACK).bits
+        slot += 1u64
+    }
+    if up.regulator && slot < 4u64 {
+        out[slot] = rlh_ikey(RS_UPGRADE_REGULATOR).bits
+        slot += 1u64
+    }
+    if up.autocraft && slot < 4u64 {
+        out[slot] = rlh_ikey(RS_UPGRADE_AUTOCRAFTING).bits
+    }
+}
+
+priv fn rlh_node_kind_label(kind: RsNodeKind) -> str {
+    match kind {
+        .Controller => "Controller",
+        .CreativeController => "Creative Controller",
+        .Cable => "Cable",
+        .DiskDrive => "Disk Drive",
+        .ExternalStorage => "External Storage",
+        .Grid => "Grid",
+        .CraftingGrid => "Crafting Grid",
+        .PatternGrid => "Pattern Grid",
+        .Importer => "Importer",
+        .Exporter => "Exporter",
+        .Interface => "Interface",
+        .Crafter => "Crafter",
+        .AutocrafterManager => "Crafter Manager",
+        .AutocraftingMonitor => "Monitor",
+    }
+}
+
+priv fn rlh_render_grid(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    rlh_sync_grid_from_storage(mut st)
+    let view: RsGridGuiView = RsGridGuiView.new(st.grid_kind)
+    view.query = st.grid.query.clone()
+    view.redstone_mode = st.grid_redstone_mode
+    view.sort_dir = st.grid.sort_dir
+    view.sort_key = st.grid.sort_key
+    view.search_mode = st.grid_search_mode
+    view.view_mode = st.grid.view_mode
+    view.exact_match = st.grid_exact_match
+    let vis_rows: u32 = rlh_clamp_u32(st.grid_visible_rows, 1u32, RS_GRID_MAX_VISIBLE_ROWS)
+    view.visible_rows = vis_rows
+    view.scroll_y = st.grid_scroll_y
+
+    let n: u64 = st.grid.visible_rows.len()
+    view.total_items = n.to_u32()
+    let i: u64 = 0u64
+    while i < n {
+        let ri: u64 = st.grid.visible_rows[i].to_u64()
+        if ri < st.grid.entries.len() {
+            view.item_keys.push(st.grid.entries[ri].key_bits)
+            view.item_amounts.push(st.grid.entries[ri].count)
+        }
+        i += 1u64
+    }
+    rlh_copy_player_inv(st.player_inv, mut view.player_inv_keys, mut view.player_inv_amounts)
+
+    let extra_h: f32 = match st.grid_kind {
+        .Normal => 0.0f32,
+        .Crafting => 62.0f32,
+        .Pattern => 80.0f32,
+    }
+    let panel_h: f32 = 22.0f32 + (vis_rows.to_f32() * kit_vanilla.SLOT_SIZE + 2.0f32) + 6.0f32 + extra_h + RLH_INV_TOTAL_H + 8.0f32
+    let (ox, oy): (f32, f32) = rlh_center_origin(ctx, 198.0f32, panel_h)
+    let res: RsGridGuiResult = render_grid_gui(mut ctx, th, ox, oy, view)
+
+    let needs_sort: bool = false
+    if res.query != st.grid.query {
+        GridView.set_query(mut st.grid, res.query)
+        needs_sort = true
+    }
+    if res.sort_key != st.grid.sort_key || res.sort_dir != st.grid.sort_dir {
+        GridView.set_sort(mut st.grid, res.sort_key, res.sort_dir)
+        needs_sort = true
+    }
+    if res.view_mode != st.grid.view_mode {
+        GridView.set_view_mode(mut st.grid, res.view_mode)
+        needs_sort = true
+    }
+    st.grid_redstone_mode = res.redstone_mode
+    st.grid_search_mode = res.search_mode
+    st.grid_exact_match = res.exact_match
+    st.grid_scroll_y = res.scroll_y
+    if needs_sort {
+        GridView.search_and_sort(mut st.grid)
+    }
+    if res.clicked_grid_slot >= 0i32 && res.clicked_grid_slot < RS_GRID_PLAYER_SLOT_BASE.to_i32() {
+        let _: bool = handle_rs_screen_click(
+            mut st,
+            rs_screen_id(RsActiveScreen.Grid),
+            st.screen_rev,
+            res.clicked_grid_slot.to_u16(),
+            res.grid_shift_clicked,
+        )
+    }
+}
+
+priv fn rlh_render_drive(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: RsDriveGuiView = RsDriveGuiView.new()
+    let drive_opt: Option<u32> = rlh_resolve_drive_node(st)
+    if drive_opt is .Some(nid) {
+        let nu: u64 = nid.to_u64()
+        view.redstone_mode = redstone_mode_to_u8(st.world.nodes.redstone_mode[nu])
+        let di: u64 = st.world.nodes.payload_idx[nu].to_u64()
+        if di < st.world.nodes.drive_slots.len() {
+            let slots: [Option<u32>; 8] = st.world.nodes.drive_slots[di]
+            let first_disk: bool = true
+            let s: u64 = 0u64
+            while s < RS_DISK_DRIVE_SLOTS {
+                view.disk_leds[s] = disk_slot_led(slots[s], st.world.storage, st.world.network_active)
+                if slots[s] is .Some(disk_idx) {
+                    let du: u64 = disk_idx.to_u64()
+                    if du < st.world.storage.disks.len() {
+                        let used: i64 = storage.StorageDisk.used(st.world.storage.disks[du])
+                        let cap: i64 = st.world.storage.disks[du].capacity
+                        view.disk_keys[s] = rlh_disk_item_key(st.world.storage.disks[du])
+                        view.stored = resource.sat_add_i64(view.stored, used)
+                        if cap == storage.DISK_CREATIVE {
+                            view.creative = true
+                        } else {
+                            view.capacity = resource.sat_add_i64(view.capacity, cap)
+                        }
+                        if first_disk {
+                            first_disk = false
+                            view.priority = st.world.storage.disks[du].priority
+                            view.access_mode = st.world.storage.disks[du].access_mode
+                            view.void_excess = st.world.storage.disks[du].void_excess
+                            view.filter_mode = st.world.storage.disks[du].filter.mode
+                            view.exact_match = st.world.storage.disks[du].filter.match_meta
+                            let fk_n: u64 = st.world.storage.disks[du].filter.keys.len()
+                            let fi: u64 = 0u64
+                            while fi < fk_n && fi < 9u64 {
+                                view.filter_keys[fi] = st.world.storage.disks[du].filter.keys[fi].bits
+                                fi += 1u64
+                            }
+                        }
+                    }
+                }
+                s += 1u64
+            }
+        }
+    }
+    rlh_copy_player_inv(st.player_inv, mut view.player_inv_keys, mut view.player_inv_amounts)
+
+    let prev_rs: u8 = view.redstone_mode
+    let (ox, oy): (f32, f32) = rlh_center_origin(ctx, 176.0f32, 224.0f32)
+    let res: RsDriveGuiResult = render_disk_drive_gui(mut ctx, th, ox, oy, view)
+
+    if drive_opt is .Some(nid) && res.redstone_mode != prev_rs {
+        if redstone_mode_from_u8(res.redstone_mode) is .Some(rm) {
+            let _: bool = RsNodePool.set_redstone_mode(mut st.world.nodes, nid, rm)
+        }
+    }
+    if res.clicked_disk_slot >= 0i32 && res.clicked_disk_slot < RS_DISK_DRIVE_SLOTS.to_i32() {
+        let _: bool = handle_rs_screen_click(
+            mut st,
+            rs_screen_id(RsActiveScreen.Drive),
+            st.screen_rev,
+            res.clicked_disk_slot.to_u16(),
+            ctx.shift_down,
+        )
+    }
+}
+
+priv fn rlh_render_io(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let io_opt: Option<(u32, RsIoKind)> = rlh_resolve_io_node(st)
+    let kind: RsIoKind = match io_opt {
+        .Some((_, k)) => k,
+        .None => RsIoKind.Importer,
+    }
+    let view: RsIoGuiView = RsIoGuiView.new(kind)
+    if io_opt is .Some((nid, k)) {
+        let nu: u64 = nid.to_u64()
+        view.redstone_mode = redstone_mode_to_u8(st.world.nodes.redstone_mode[nu])
+        let up: UpgradeSet = st.world.nodes.upgrades[nu]
+        view.regulator_mode = up.regulator
+        rlh_fill_upgrade_keys(up, mut view.upgrade_keys)
+        let pi: u64 = st.world.nodes.payload_idx[nu].to_u64()
+        match k {
+            .Importer => {
+                if pi < st.world.nodes.imp_filter.len() {
+                    view.filter_mode = st.world.nodes.imp_filter[pi].mode
+                    view.fuzzy_mode = !st.world.nodes.imp_filter[pi].match_meta
+                    let fk: u64 = st.world.nodes.imp_filter[pi].keys.len()
+                    let i: u64 = 0u64
+                    while i < fk && i < 9u64 {
+                        view.filter_keys[i] = st.world.nodes.imp_filter[pi].keys[i].bits
+                        i += 1u64
+                    }
+                }
+            },
+            .Exporter => {
+                if pi < st.world.nodes.exp_filter.len() {
+                    view.filter_mode = st.world.nodes.exp_filter[pi].mode
+                    view.fuzzy_mode = !st.world.nodes.exp_filter[pi].match_meta
+                    view.regulator_target = st.world.nodes.exp_regulator_target[pi]
+                    let fk: u64 = st.world.nodes.exp_filter[pi].keys.len()
+                    let i: u64 = 0u64
+                    while i < fk && i < 9u64 {
+                        view.filter_keys[i] = st.world.nodes.exp_filter[pi].keys[i].bits
+                        view.filter_amounts[i] = view.regulator_target
+                        i += 1u64
+                    }
+                }
+            },
+            .Interface => {
+                if pi < st.world.nodes.iface_export_cfg.len() {
+                    let cfg: [Option<resource.ResourceStack>; 9] = st.world.nodes.iface_export_cfg[pi]
+                    let i: u64 = 0u64
+                    while i < 9u64 {
+                        if cfg[i] is .Some(cs) {
+                            view.filter_keys[i] = cs.key.bits
+                            view.filter_amounts[i] = cs.amount
+                        }
+                        if pi < st.world.nodes.iface_buffer.len() {
+                            let imp_st: resource.ResourceStack = resource.Inventory.get(
+                                st.world.nodes.iface_buffer[pi],
+                                9u64 + i,
+                            )
+                            if !resource.stack_is_empty(imp_st) {
+                                view.import_keys[i] = imp_st.key.bits
+                                view.import_amounts[i] = imp_st.amount
+                            }
+                        }
+                        i += 1u64
+                    }
+                }
+            },
+        }
+    }
+    rlh_copy_player_inv(st.player_inv, mut view.player_inv_keys, mut view.player_inv_amounts)
+
+    let prev_rs: u8 = view.redstone_mode
+    let prev_fuzzy: bool = view.fuzzy_mode
+    let prev_reg: bool = view.regulator_mode
+    let prev_fm: resource.FilterMode = view.filter_mode
+    let panel_h: f32 = if kind == RsIoKind.Interface { 98.0f32 + RLH_INV_TOTAL_H + 8.0f32 } else { 68.0f32 + RLH_INV_TOTAL_H + 8.0f32 }
+    let (ox, oy): (f32, f32) = rlh_center_origin(ctx, 200.0f32, panel_h)
+    let res: RsIoGuiResult = render_io_gui(mut ctx, th, ox, oy, view)
+
+    if res.redstone_mode != prev_rs {
+        let _: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), st.screen_rev, RS_IO_SLOT_REDSTONE, false)
+    }
+    if res.fuzzy_mode != prev_fuzzy {
+        let _: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), st.screen_rev, RS_IO_SLOT_FUZZY, false)
+    }
+    if res.filter_mode != prev_fm {
+        let _: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), st.screen_rev, RS_IO_SLOT_FILTER_MODE, false)
+    }
+    if res.regulator_mode != prev_reg {
+        let _: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Io), st.screen_rev, RS_IO_SLOT_REGULATOR, false)
+    }
+}
+
+priv fn rlh_render_monitor(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: RsMonitorGuiView = RsMonitorGuiView.new()
+    view.task_scroll_y = st.monitor_task_scroll_y
+    let tn: u64 = st.world.active_tasks.len()
+    if tn > 0u64 {
+        if st.monitor_selected_task < 0i32 || st.monitor_selected_task.to_u64() >= tn {
+            st.monitor_selected_task = 0i32
+        }
+    } else {
+        st.monitor_selected_task = RS_NO_SELECTION
+    }
+    view.selected_task = st.monitor_selected_task
+
+    let ti: u64 = 0u64
+    while ti < tn {
+        let sn: u64 = st.world.active_tasks[ti].steps.len()
+        let done: u64 = 0u64
+        let si: u64 = 0u64
+        while si < sn {
+            if st.world.active_tasks[ti].step_state[si] == RLH_STEP_DONE {
+                done += 1u64
+            }
+            si += 1u64
+        }
+        let prog: f32 = if sn > 0u64 { done.to_f32() / sn.to_f32() } else { 1.0f32 }
+        let tid: u32 = if ti < st.world.task_ids.len() { st.world.task_ids[ti] } else { (ti + 1u64).to_u32() }
+        view.tasks.push(RsMonitorTask {
+            task_id: tid.to_u64()
+            target_key: st.world.active_tasks[ti].target_key
+            amount: st.world.active_tasks[ti].target_count
+            progress01: prog
+            label: "Task #$tid"
+        })
+        ti += 1u64
+    }
+
+    if st.monitor_selected_task >= 0i32 && st.monitor_selected_task.to_u64() < tn {
+        let sel: u64 = st.monitor_selected_task.to_u64()
+        let sn: u64 = st.world.active_tasks[sel].steps.len()
+        let si: u64 = 0u64
+        while si < sn {
+            let stp: craft.CraftStep = st.world.active_tasks[sel].steps[si]
+            let sstate: u8 = st.world.active_tasks[sel].step_state[si]
+            let bucket: RsCraftItemStatus = if sstate == RLH_STEP_DISPATCHED {
+                if stp.is_processing {
+                    view.processing_count = resource.sat_add_i64(view.processing_count, stp.count)
+                    RsCraftItemStatus.Processing
+                } else {
+                    view.crafting_count = resource.sat_add_i64(view.crafting_count, stp.count)
+                    RsCraftItemStatus.Crafting
+                }
+            } else if sstate == RLH_STEP_HOLD {
+                view.missing_count = resource.sat_add_i64(view.missing_count, stp.count)
+                RsCraftItemStatus.Missing
+            } else {
+                if sstate == RLH_STEP_QUEUED {
+                    view.scheduled_count = resource.sat_add_i64(view.scheduled_count, stp.count)
+                }
+                RsCraftItemStatus.Scheduled
+            }
+            if sstate != RLH_STEP_DONE && view.status_items.len() < RLH_MAX_TREE_NODES {
+                view.status_items.push(RsMonitorItem {
+                    item_key: stp.output_key
+                    amount: stp.count
+                    status: bucket
+                    label: "Step #${si}"
+                })
+            }
+            if view.tree_nodes.len() < RLH_MAX_TREE_NODES {
+                let parent: u32 = if si == 0u64 { RS_TREE_NO_PARENT } else { (si - 1u64).to_u32() }
+                view.tree_nodes.push(RsCraftTreeNode {
+                    parent_idx: parent
+                    item_key: stp.output_key
+                    amount: stp.count
+                    status: bucket
+                    label: "Step #${si}"
+                })
+            }
+            si += 1u64
+        }
+    }
+
+    let (ox, oy): (f32, f32) = rlh_center_origin(ctx, 320.0f32, 220.0f32)
+    let res: RsMonitorGuiResult = render_autocraft_monitor_gui(mut ctx, th, ox, oy, view)
+    st.monitor_task_scroll_y = res.task_scroll_y
+    st.monitor_selected_task = res.selected_task
+
+    if res.clicked_cancel && res.selected_task >= 0i32 && res.selected_task.to_u64() < st.world.task_ids.len() {
+        let _: bool = handle_rs_screen_click(
+            mut st,
+            rs_screen_id(RsActiveScreen.Monitor),
+            st.screen_rev,
+            res.selected_task.to_u16(),
+            true,
+        )
+    } else if res.clicked_cancel_all && rlh_has_perm(st, PERM_AUTOCRAFT) {
+        let ci: u64 = 0u64
+        while ci < st.world.task_ids.len() {
+            let _: bool = RsWorld.cancel_autocraft(mut st.world, st.world.task_ids[ci])
+            ci += 1u64
+        }
+    }
+}
+
+priv fn rlh_render_controller(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: RsControllerGuiView = RsControllerGuiView.new()
+    view.total_drain = st.world.total_energy_drain
+    view.online = st.world.network_active
+    view.selected_row = st.controller_selected_row
+    view.scroll_y = st.controller_scroll_y
+
+    let ctrl_opt: Option<u32> = rlh_resolve_controller_node(st)
+    if ctrl_opt is .Some(nid) {
+        let nu: u64 = nid.to_u64()
+        view.redstone_mode = redstone_mode_to_u8(st.world.nodes.redstone_mode[nu])
+        let ci: u64 = st.world.nodes.payload_idx[nu].to_u64()
+        if ci < st.world.nodes.ctrl_energy.len() {
+            view.energy = st.world.nodes.ctrl_energy[ci]
+            view.capacity = st.world.nodes.ctrl_capacity[ci]
+            view.creative = st.world.nodes.ctrl_creative[ci]
+        }
+    }
+
+    let counts: [u32; 14] = [0u32; 14]
+    let drains: [i64; 14] = [0i64; 14]
+    let ni: u64 = 0u64
+    while ni < st.world.nodes.alive.len() {
+        if st.world.nodes.alive[ni] {
+            let ku: u64 = node_kind_to_u8(st.world.nodes.kinds[ni]).to_u64()
+            if ku < RLH_NODE_KIND_COUNT {
+                counts[ku] += 1u32
+                drains[ku] = resource.sat_add_i64(
+                    drains[ku],
+                    RsNodePool.node_energy(st.world.nodes, ni.to_u32()),
+                )
+            }
+        }
+        ni += 1u64
+    }
+    let ku: u64 = 0u64
+    while ku < RLH_NODE_KIND_COUNT {
+        if counts[ku] > 0u32 {
+            if node_kind_from_u8(ku.to_u8()) is .Some(kind) {
+                view.nodes.push(RsEnergyNodeRow {
+                    name: rlh_node_kind_label(kind)
+                    count: counts[ku]
+                    energy_per_tick: drains[ku]
+                })
+            }
+        }
+        ku += 1u64
+    }
+    if st.phase2_energy_drain > 0i64 {
+        view.nodes.push(RsEnergyNodeRow {
+            name: "Peripherals"
+            count: 1u32
+            energy_per_tick: st.phase2_energy_drain
+        })
+    }
+
+    let prev_rs: u8 = view.redstone_mode
+    let (ox, oy): (f32, f32) = rlh_center_origin(ctx, 196.0f32, 148.0f32)
+    let res: RsControllerGuiResult = render_controller_gui(mut ctx, th, ox, oy, view)
+    st.controller_selected_row = res.selected_row
+    st.controller_scroll_y = res.scroll_y
+    if res.redstone_mode != prev_rs {
+        let _: bool = handle_rs_screen_click(
+            mut st,
+            rs_screen_id(RsActiveScreen.Controller),
+            st.screen_rev,
+            RS_CTRL_SLOT_REDSTONE,
+            false,
+        )
+    }
+}
+
+priv fn rlh_render_security(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: RsSecurityGuiView = RsSecurityGuiView.new()
+    view.selected_card = st.selected_security_card
+    let idx: u64 = st.selected_security_idx
+    if idx < st.phase2.security_managers.len() {
+        view.active = st.phase2.security_managers[idx].active
+        let cn: u64 = st.phase2.security_managers[idx].cards.len()
+        let ci: u64 = 0u64
+        while ci < cn && ci < RS_SECURITY_CARD_SLOTS {
+            view.card_keys[ci] = rlh_ikey(RS_SECURITY_MANAGER).bits
+            ci += 1u64
+        }
+        if st.selected_security_card >= 0i32 && st.selected_security_card.to_u64() < cn {
+            let sel: u64 = st.selected_security_card.to_u64()
+            view.perm_mask = st.phase2.security_managers[idx].cards[sel].perm_mask & PERM_ALL
+            view.selected_label = "Card #${sel}"
+        } else {
+            view.selected_card = RS_NO_SELECTION
+            view.perm_mask = st.phase2.security_managers[idx].default_mask & PERM_ALL
+            view.selected_label = "Fallback"
+        }
+    }
+    rlh_copy_player_inv(st.player_inv, mut view.player_inv_keys, mut view.player_inv_amounts)
+
+    let prev_mask: u8 = view.perm_mask
+    let prev_active: bool = view.active
+    let (ox, oy): (f32, f32) = rlh_center_origin(ctx, 176.0f32, 232.0f32)
+    let res: RsSecurityGuiResult = render_security_gui(mut ctx, th, ox, oy, view)
+
+    if res.clicked_card_slot >= 0i32 && res.clicked_card_slot < RS_SECURITY_CARD_SLOTS.to_i32() {
+        let _: bool = handle_rs_screen_click(
+            mut st,
+            rs_screen_id(RsActiveScreen.Security),
+            st.screen_rev,
+            RS_SEC_SLOT_CARD_BASE + res.clicked_card_slot.to_u16(),
+            false,
+        )
+    } else if res.selected_card != st.selected_security_card {
+        st.selected_security_card = res.selected_card
+    }
+    if res.active != prev_active {
+        let _: bool = handle_rs_screen_click(
+            mut st,
+            rs_screen_id(RsActiveScreen.Security),
+            st.screen_rev,
+            RS_SEC_SLOT_ACTIVE,
+            false,
+        )
+    }
+    let flipped: u8 = (res.perm_mask ^ prev_mask) & PERM_ALL
+    if flipped != 0u8 {
+        let b: u16 = 0u16
+        while b < 6u16 {
+            if (flipped & (1u8 << b.to_u8())) != 0u8 {
+                let _: bool = handle_rs_screen_click(
+                    mut st,
+                    rs_screen_id(RsActiveScreen.Security),
+                    st.screen_rev,
+                    b,
+                    false,
+                )
+            }
+            b += 1u16
+        }
+    }
+}
+
+/// Renders the currently open Refined Storage screen from `st` onto `ctx` using the
+/// matching `kit_vanilla` renderer in `gui.blood`.
+///
+/// Emits zero instances and zero semantic nodes when `st.active_screen == RsActiveScreen.None`.
+pub fn render_rs_active_screen(mut st: RsLiveState, mut ctx: ui.UiContext) {
+    if st.active_screen == RsActiveScreen.None {
+        return
+    }
+    if ctx.owner_mod.len() == 0u64 {
+        ui.set_owner_mod(mut ctx, "refinedstorage")
+    }
+    let th: kit_vanilla.VanillaTheme = if st.dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+    match st.active_screen {
+        .None => {},
+        .Grid => rlh_render_grid(mut st, mut ctx, th),
+        .Drive => rlh_render_drive(mut st, mut ctx, th),
+        .Io => rlh_render_io(mut st, mut ctx, th),
+        .Monitor => rlh_render_monitor(mut st, mut ctx, th),
+        .Controller => rlh_render_controller(mut st, mut ctx, th),
+        .Security => rlh_render_security(mut st, mut ctx, th),
+    }
+}

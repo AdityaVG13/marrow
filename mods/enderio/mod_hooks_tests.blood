@@ -1,0 +1,424 @@
+namespace enderio
+
+// Unit and SimHost tests for `EnderIoModState` and canonical lifecycle hooks
+// (`on_server_tick`, `on_client_tick`, `on_hud_2d`, `open_screen`, `close_screen`).
+
+/// Viewport width in logical pixels for `on_hud_2d` test frames.
+priv const EMH_TEST_VIEW_W: i32 = 640i32
+
+/// Viewport height in logical pixels for `on_hud_2d` test frames.
+priv const EMH_TEST_VIEW_H: i32 = 360i32
+
+/// Reads a little-endian `u32` at `off` from `raw`.
+priv fn emh_test_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+/// Reads a little-endian `f32` at `off` from `raw`.
+priv fn emh_test_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(emh_test_read_u32_le(raw, off))
+}
+
+/// Returns `true` when `v` is finite and snapped to an integer pixel boundary.
+priv fn emh_test_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.abs(v - std.f32.round(v)) <= 0.0001f32
+}
+
+/// Asserts that every emitted `UiInstance` has `radius_px == 0` and whole-pixel `(x, y)`.
+priv fn emh_test_assert_crisp_instances(ctx: ui.UiContext) {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    assert ui.UI_INSTANCE_BYTES == 40u64
+    assert count > 0u64
+    assert raw.len() == count * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        // Byte 28 of every 40-byte UiInstance is `radius_px`.
+        assert raw[base + 28u64] == 0u8
+        assert emh_test_is_whole_px(emh_test_read_f32_le(raw, base))
+        assert emh_test_is_whole_px(emh_test_read_f32_le(raw, base + 4u64))
+        i += 1u64
+    }
+}
+
+/// Returns the index of the semantic UI node matching `id`, if present.
+priv fn emh_test_find_node(ctx: ui.UiContext, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when a semantic UI node with `id` and `role` exists in `ctx`.
+priv fn emh_test_has_node(ctx: ui.UiContext, id: str, role: marrow.UiRole) -> bool {
+    match emh_test_find_node(ctx, id) {
+        .Some(idx) => ctx.nodes[idx].role == role,
+        .None => false,
+    }
+}
+
+/// Reads `cursor_grabbed` from a `marrow.SimHost` handle.
+priv fn emh_test_cursor_grabbed(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(
+        sim,
+        |mut s: marrow.SimState| -> bool { s.cursor_grabbed },
+    )
+}
+
+test "eio_mod_hooks_new_and_with_demo" {
+    let empty: EnderIoModState = EnderIoModState.new()
+    assert MachinePool.len(empty.world.machines) == 0u64
+    assert CapacitorBankPool.len(empty.world.banks) == 0u64
+    assert ConduitWorld.bundle_count(empty.conduits) == 0u32
+    assert empty.obelisks.obelisks.len() == 0u64
+    assert empty.obelisks.hoppers.len() == 0u64
+    assert empty.obelisks.vials.len() == 0u64
+    assert empty.transceivers.nodes.len() == 0u64
+    assert empty.travel_anchors.len() == 0u64
+    assert empty.active_screen == .None
+    assert empty.yeta_wrench_mask == YETA_MASK_ALL
+    assert !empty.dark
+    assert empty.tick == 0u64
+    assert empty.selected_block_pos == graph.pack_pos(0i32, 0i32, 0i32)
+
+    let demo: EnderIoModState = EnderIoModState.with_demo()
+    assert MachinePool.len(demo.world.machines) == 4u64
+    assert CapacitorBankPool.len(demo.world.banks) == 1u64
+    assert ConduitWorld.bundle_count(demo.conduits) == 2u32
+    assert !ConduitWorld.is_dirty(demo.conduits)
+    assert demo.obelisks.obelisks.len() == 1u64
+    assert demo.transceivers.nodes.len() == 2u64
+    assert demo.travel_anchors.len() == 2u64
+    assert demo.active_screen == .None
+    assert demo.yeta_wrench_mask == YETA_MASK_ALL
+    assert !demo.dark
+    assert demo.tick == 0u64
+    assert demo.selected_block_pos == graph.pack_pos(0i32, 64i32, 0i32)
+    assert MachinePool.xp_level(demo.world.machines, 2u64) == 30i32
+
+    // open_screen and close_screen state transitions.
+    open_screen(mut demo, .SagMill)
+    assert demo.active_screen == .SagMill
+    open_screen(mut demo, .Transceiver)
+    assert demo.active_screen == .Transceiver
+    close_screen(mut demo)
+    assert demo.active_screen == .None
+}
+
+test "eio_mod_hooks_on_server_tick_steps_all_subsystems" {
+    let st: EnderIoModState = EnderIoModState.with_demo()
+    let p0: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let p1: u64 = graph.pack_pos(1i32, 64i32, 1i32)
+
+    // Add a ready impulse hopper so hopper stepping is also verified.
+    let hop: ImpulseHopper = ImpulseHopper.new()
+    hop.energy = 1_000i64
+    let iron: resource.ResourceKey = resource.key_new(.Item, 100u32, 0u32)
+    ImpulseHopper.set_ghost(mut hop, 0u64, iron, 4i64)
+    let _: i64 = ImpulseHopper.insert_input(mut hop, 0u64, iron, 8i64, false)
+    st.obelisks.hoppers.push(move hop)
+
+    // Add a third bundle to exercise dirty rebuild inside on_server_tick.
+    let p2: u64 = graph.pack_pos(1i32, 64i32, 2i32)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, 0i32, p2, COND_REDSTONE, COND_TIER_BASIC)
+    assert ConduitWorld.is_dirty(st.conduits)
+    let gen_before: u64 = st.conduits.generation
+
+    let pv_before: i64 = st.world.machines.energy[3u64]
+    let ob_before: i64 = st.obelisks.obelisks[0u64].energy
+    let tx_recv_before: i64 = st.transceivers.nodes[1u64].energy
+
+    on_server_tick(mut st)
+
+    // Tick counter and environment synced.
+    assert st.tick == 1u64
+    assert st.env.tick == 1u64
+
+    // 1. Machines: Photovoltaic Cell generated clear-day FE.
+    assert st.world.machines.energy[3u64] > pv_before
+    assert st.world.machines.energy[3u64] == pv_before + solar_tier_rate_fe_t(.Advanced)
+
+    // 2. Capacitor Bank: pending tick_in/tick_out committed into rolling averages.
+    assert st.world.banks.clusters[0u64].ring_filled == 1u8
+    assert st.world.banks.clusters[0u64].tick_in == 0i64
+    assert st.world.banks.clusters[0u64].tick_out == 0i64
+    assert st.world.banks.clusters[0u64].avg_in_fe_t == 10_000i64
+    assert st.world.banks.clusters[0u64].avg_out_fe_t == 5_000i64
+
+    // 3. Conduits: dirty graph rebuilt and energy buffer equalized (10,000 -> 5,000 / 5,000).
+    assert !ConduitWorld.is_dirty(st.conduits)
+    assert st.conduits.generation == gen_before + 1u64
+    match ConduitWorld.bundle_at(st.conduits, 0i32, p0) {
+        .Some(b0) => assert b0.energy_buf == 5_000i64,
+        .None => assert false,
+    }
+    match ConduitWorld.bundle_at(st.conduits, 0i32, p1) {
+        .Some(b1) => assert b1.energy_buf == 5_000i64,
+        .None => assert false,
+    }
+
+    // 4. Obelisks and impulse hoppers: upkeep deducted and atomic batch moved.
+    assert st.obelisks.obelisks[0u64].active
+    assert st.obelisks.obelisks[0u64].energy == ob_before - obelisk_upkeep_fe_t(.Aversion)
+    let out_stk: resource.ResourceStack = ImpulseHopper.extract_output(mut st.obelisks.hoppers[0u64], 0u64, 64i64, false)
+    assert out_stk.amount == 4i64
+
+    // 5. Transceivers: upkeep burned, both online, energy routed with configured loss.
+    assert st.transceivers.nodes[0u64].online
+    assert st.transceivers.nodes[1u64].online
+    assert st.last_transceiver_stats.upkeep_burned == TRANSCEIVER_DEFAULT_UPKEEP_FE_T * 2i64
+    assert st.last_transceiver_stats.energy_sent > 0i64
+    assert st.last_transceiver_stats.energy_received > 0i64
+    assert st.transceivers.nodes[1u64].energy > tx_recv_before
+}
+
+test "eio_mod_hooks_on_server_tick_deterministic" {
+    let a: EnderIoModState = EnderIoModState.with_demo()
+    let b: EnderIoModState = EnderIoModState.with_demo()
+    let i: u32 = 0u32
+    while i < 5u32 {
+        on_server_tick(mut a)
+        on_server_tick(mut b)
+        i += 1u32
+    }
+    assert a.tick == 5u64 && b.tick == 5u64
+    assert a.rng == b.rng
+    assert a.world.machines.energy[3u64] == b.world.machines.energy[3u64]
+    assert a.obelisks.obelisks[0u64].energy == b.obelisks.obelisks[0u64].energy
+    assert a.transceivers.nodes[0u64].energy == b.transceivers.nodes[0u64].energy
+    assert a.transceivers.nodes[1u64].energy == b.transceivers.nodes[1u64].energy
+    assert a.last_transceiver_stats == b.last_transceiver_stats
+    assert ConduitWorld.total_bundle_energy(a.conduits) == ConduitWorld.total_bundle_energy(b.conduits)
+}
+
+test "eio_mod_hooks_on_client_tick_sim_host" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let st: EnderIoModState = EnderIoModState.with_demo()
+
+    // Escape with no open screen leaves screen None and does not grab cursor.
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick(mut st)
+    }
+    assert st.active_screen == .None
+    assert !emh_test_cursor_grabbed(sim)
+
+    // Forward Yeta Wrench cycle via KEY_Y when no screen is open.
+    assert st.yeta_wrench_mask == YETA_MASK_ALL
+    let expected_fwd: [u8; 5] = [
+        COND_BIT_ENERGY,
+        COND_BIT_FLUID,
+        COND_BIT_ITEM,
+        COND_BIT_REDSTONE,
+        YETA_MASK_ALL,
+    ]
+    let fi: u64 = 0u64
+    while fi < 5u64 {
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, YETA_TOGGLE_KEY)
+        provide { marrow.SimHost(sim) } {
+            on_client_tick(mut st)
+        }
+        assert st.yeta_wrench_mask == expected_fwd[fi]
+        fi += 1u64
+    }
+
+    // Reverse Yeta Wrench cycle via Shift + KEY_Y.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_key(sim, marrow.KEY_LEFT_SHIFT, true)
+    marrow.sim_tap_key(sim, YETA_TOGGLE_KEY)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick(mut st)
+    }
+    assert st.yeta_wrench_mask == COND_BIT_REDSTONE
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, YETA_TOGGLE_KEY)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick(mut st)
+    }
+    assert st.yeta_wrench_mask == COND_BIT_ITEM
+    marrow.sim_set_key(sim, marrow.KEY_LEFT_SHIFT, false)
+
+    // Custom non-standard mask resets cleanly to YETA_MASK_ALL on tap.
+    st.yeta_wrench_mask = COND_BIT_CHEMICAL | COND_BIT_HEAT
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, YETA_TOGGLE_KEY)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick(mut st)
+    }
+    assert st.yeta_wrench_mask == YETA_MASK_ALL
+
+    // While a screen is open, KEY_Y must not change yeta_wrench_mask.
+    open_screen(mut st, .Transceiver)
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, YETA_TOGGLE_KEY)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick(mut st)
+    }
+    assert st.active_screen == .Transceiver
+    assert st.yeta_wrench_mask == YETA_MASK_ALL
+
+    // KEY_ESCAPE closes the open screen and regrabs the cursor.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick(mut st)
+    }
+    assert st.active_screen == .None
+    assert emh_test_cursor_grabbed(sim)
+
+    marrow.sim_close(move sim)
+}
+
+test "eio_mod_hooks_on_hud_2d_none_emits_zero_instances" {
+    let st: EnderIoModState = EnderIoModState.with_demo()
+    assert st.active_screen == .None
+
+    let ctx_light: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_light, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut ctx_light)
+    assert ctx_light.nodes.len() == 0u64
+    ui.assemble_layers(mut ctx_light)
+    assert ctx_light.inst_count == 0u32
+    assert ctx_light.inst_bytes.view_of().len() == 0u64
+
+    st.dark = true
+    let ctx_dark: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_dark, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut ctx_dark)
+    assert ctx_dark.nodes.len() == 0u64
+    ui.assemble_layers(mut ctx_dark)
+    assert ctx_dark.inst_count == 0u32
+    assert ctx_dark.inst_bytes.view_of().len() == 0u64
+}
+
+test "eio_mod_hooks_on_hud_2d_all_six_screens_light_and_dark" {
+    let st: EnderIoModState = EnderIoModState.with_demo()
+    // Advance once so transceiver is online and capacitor bank averages are populated.
+    on_server_tick(mut st)
+
+    let screens: [EioActiveScreen; 6] = [
+        .AlloySmelter,
+        .Conduit,
+        .SagMill,
+        .CapBank,
+        .XpObelisk,
+        .Transceiver,
+    ]
+    let panel_ids: [str; 6] = [
+        "mod:enderio/alloy_panel",
+        "mod:enderio/conduit_panel",
+        "mod:enderio/sag_panel",
+        "mod:enderio/capbank_panel",
+        "mod:enderio/xp_panel",
+        "mod:enderio/tx_panel",
+    ]
+    let dark_modes: [bool; 2] = [false, true]
+
+    let rendered: u64 = 0u64
+    let di: u64 = 0u64
+    while di < 2u64 {
+        st.dark = dark_modes[di]
+        let si: u64 = 0u64
+        while si < 6u64 {
+            open_screen(mut st, screens[si])
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut ctx, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            on_hud_2d(mut st, mut ctx)
+            assert ctx.owner_mod == "enderio"
+            assert emh_test_has_node(ctx, panel_ids[si], marrow.UiRole.Panel)
+            ui.assemble_layers(mut ctx)
+            emh_test_assert_crisp_instances(ctx)
+            rendered += 1u64
+            si += 1u64
+        }
+        di += 1u64
+    }
+
+    // Also verify all 6 screens render cleanly against a completely empty state.
+    let empty: EnderIoModState = EnderIoModState.new()
+    let ei: u64 = 0u64
+    while ei < 6u64 {
+        open_screen(mut empty, screens[ei])
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        on_hud_2d(mut empty, mut ctx)
+        assert emh_test_has_node(ctx, panel_ids[ei], marrow.UiRole.Panel)
+        ui.assemble_layers(mut ctx)
+        emh_test_assert_crisp_instances(ctx)
+        rendered += 1u64
+        ei += 1u64
+    }
+    assert rendered == 18u64
+}
+
+test "eio_mod_hooks_on_hud_2d_syncs_conduit_and_xp_and_tx_state" {
+    let st: EnderIoModState = EnderIoModState.with_demo()
+    on_server_tick(mut st)
+
+    // Focus bundle 0 at (1, 64, 0) which has an Ender item conduit on DIR_NORTH with 2 speed upgrades.
+    st.selected_block_pos = graph.pack_pos(1i32, 64i32, 0i32)
+    st.conduit_view.active_tab = EIO_GUI_TAB_ITEM
+    st.conduit_view.selected_face = graph.DIR_NORTH
+    open_screen(mut st, .Conduit)
+    let c_ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c_ctx, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut c_ctx)
+    assert st.conduit_view.bundle_mask == EIO_GUI_BUNDLE_ALL
+    assert st.conduit_view.tier == COND_TIER_ENDER
+    assert st.conduit_view.insert_enabled
+    assert st.conduit_view.extract_enabled
+    assert st.conduit_view.speed_upgrades == 2u8
+
+    // Focus bundle 1 at (1, 64, 1) which only has Energy + Redstone conduits; tab clamps cleanly.
+    st.selected_block_pos = graph.pack_pos(1i32, 64i32, 1i32)
+    st.conduit_view.active_tab = EIO_GUI_TAB_ITEM
+    let c2_ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c2_ctx, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut c2_ctx)
+    let want_mask: u8 = (1u8 << EIO_GUI_TAB_ENERGY) | (1u8 << EIO_GUI_TAB_REDSTONE)
+    assert st.conduit_view.bundle_mask == want_mask
+    assert st.conduit_view.active_tab == EIO_GUI_TAB_ENERGY
+    assert st.conduit_view.tier == COND_TIER_ENDER
+
+    // Click XP Obelisk "+1" button and verify 1 level transfers from player to obelisk.
+    open_screen(mut st, .XpObelisk)
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut probe)
+    let add1_idx_opt: Option<u64> = emh_test_find_node(probe, "mod:enderio/xp_add_1")
+    match add1_idx_opt {
+        .Some(ni) => {
+            let r: marrow.Rect = probe.nodes[ni].bounds
+            let cx: f32 = r.x + r.w * 0.5f32
+            let cy: f32 = r.y + r.h * 0.5f32
+            let ob_before: i64 = st.world.machines.xp_points[2u64]
+            let pl_before: i64 = st.player_xp_points
+            let click_ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut click_ctx, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, cx, cy, true, true, 0.0f32)
+            on_hud_2d(mut st, mut click_ctx)
+            assert st.world.machines.xp_points[2u64] > ob_before
+            assert st.player_xp_points < pl_before
+            assert st.world.machines.xp_points[2u64] + st.player_xp_points == ob_before + pl_before
+        },
+        .None => assert false,
+    }
+
+    // Focus transceiver 1 (receiver) and verify tx_view syncs its live energy and online state.
+    st.selected_block_pos = graph.pack_pos(16i32, 64i32, 0i32)
+    open_screen(mut st, .Transceiver)
+    let tx_ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut tx_ctx, EMH_TEST_VIEW_W, EMH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut tx_ctx)
+    assert st.tx_view.online
+    assert st.tx_view.energy == st.transceivers.nodes[1u64].energy
+}

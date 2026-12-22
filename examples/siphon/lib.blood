@@ -3,9 +3,10 @@ namespace siphon
 // Showcase tech, logistics, and custom worldgen mod for Marrow.
 //
 // Runs on both client and server (`caps: [.Gen, .Machine, .Hud, .Net]`):
-// - Steps a contiguous Structure-of-Arrays `sim.MachineWorld` factory on the server tick.
+// - Steps a contiguous SoA/CSR `ResourceGraph` backed by `graph` and `resource` on the server tick.
 // - Streams compact 24-byte `SiphonSyncMsg` snapshots server -> client every 20 ticks.
-// - Emits custom 16x16 biome heightmaps and deep bloodstone, ichor crystal, and marrow iron veins.
+// - Emits custom 16x16 biome heightmaps and deep bloodstone, ichor crystal, and marrow iron veins
+//   using Marrow's `noise` package (zero heap allocation per chunk).
 // - Renders a compact quiet logistics HUD card toggled with `F9`.
 
 /// Named messaging channel used for server-to-client factory snapshots.
@@ -17,21 +18,118 @@ pub const SYNC_MSG_BYTES: u64 = 24u64
 /// Number of server ticks between outbound `SiphonSyncMsg` snapshots.
 pub const SYNC_INTERVAL_TICKS: u64 = 20u64
 
+/// Default deterministic world generation seed: ASCII "marrow" (`0x6D6172726F77` = `120265299357559`).
+pub const DEFAULT_SEED: u64 = 0x6D6172726F77u64
+
+/// Node capability bit: generates `rate` energy units per tick up to `energy_cap`.
+pub const NODE_GEN_ENERGY: u8 = 1u8
+
+/// Node capability bit: generates `rate` output resource units per tick up to `slot_cap`.
+pub const NODE_GEN_RESOURCE: u8 = 2u8
+
+/// Node capability bit: incoming resource edges target the filtered `in_key` / `in_qty` slot.
+pub const NODE_INPUT_SLOT: u8 = 4u8
+
+/// Node capability bit: outgoing edges may forward stored energy to downstream nodes.
+pub const NODE_FWD_ENERGY: u8 = 8u8
+
+/// Node capability bit: converts 1 input resource + 1 energy into 1 output per `work_cost` work.
+pub const NODE_TRANSFORM: u8 = 16u8
+
+/// Directed CSR edge flag: routes energy from source to destination.
+pub const EDGE_FLOW_ENERGY: u16 = 1u16
+
+/// Directed CSR edge flag: routes resources from source output slot to destination.
+pub const EDGE_FLOW_RESOURCE: u16 = 2u16
+
+/// Directed CSR edge flag: destination receives resources in `in_key` / `in_qty` instead of `out_key` / `out_qty`.
+pub const EDGE_DST_INPUT: u16 = 4u16
+
+/// Registry ID for the canonical energy unit inside `resource.ResourceKind.Energy`.
+pub const RES_ID_ENERGY: u32 = 1u32
+
+/// Registry ID for raw extracted material inside `resource.ResourceKind.Item`.
+pub const RES_ID_RAW: u32 = 1u32
+
+/// Registry ID for refined transformed material inside `resource.ResourceKind.Item`.
+pub const RES_ID_REFINED: u32 = 2u32
+
+/// Default work units required for a transform node to emit one refined output unit.
+pub const DEFAULT_WORK_COST: u16 = 10u16
+
+/// Default maximum units transferred per tick across a directed demo lane edge.
+pub const DEFAULT_EDGE_RATE: u32 = 16u32
+
+/// Biome ID for temperate rolling plains.
+pub const BIOME_PLAINS: u16 = 0u16
+
+/// Biome ID for elevated crimson highlands.
+pub const BIOME_CRIMSON_HIGHLANDS: u16 = 1u16
+
+/// Biome ID for steep volcanic basalt ridges.
+pub const BIOME_BASALT_RIDGE: u16 = 2u16
+
+/// Biome ID for low, humid ichor marshes.
+pub const BIOME_ICHOR_MARSH: u16 = 3u16
+
+/// Biome ID for cold high-altitude snow peaks.
+pub const BIOME_SNOW_PEAK: u16 = 4u16
+
+/// Biome ID for low-lying ocean basins.
+pub const BIOME_OCEAN_BASIN: u16 = 5u16
+
+/// Ore ID indicating no ore vein at the queried block.
+pub const ORE_NONE: u16 = 0u16
+
+/// Ore ID for deep bloodstone veins.
+pub const ORE_BLOODSTONE: u16 = 1u16
+
+/// Ore ID for mid-deep ichor crystal veins.
+pub const ORE_ICHOR_CRYSTAL: u16 = 2u16
+
+/// Ore ID for wide-band marrow iron veins.
+pub const ORE_MARROW_IRON: u16 = 3u16
+
+priv const NODE_GEN_ANY: u8 = 3u8
+priv const MAX_SLOT_QTY: u32 = 65535u32
 priv const ORE_MIN_Y: i32 = 8i32
 priv const ORE_MAX_Y: i32 = 48i32
 priv const ORE_STEP_Y: i32 = 4i32
 priv const U32_MAX_U64: u64 = 0xFFFFFFFFu64
+
+priv const SALT_CONT: u64 = 0xA0761D6478BD642Fu64
+priv const SALT_TEMP: u64 = 0xE7037ED1A0B428DBu64
+priv const SALT_HUMID: u64 = 0x8EBC6AF09C88C6E3u64
+priv const SALT_DETAIL: u64 = 0x589965CC75374CC3u64
+priv const SALT_ORE_BLOODSTONE: u64 = 0x1D8E4E27C47D124Fu64
+priv const SALT_ORE_ICHOR: u64 = 0x243F6A8885A308D3u64
+priv const SALT_ORE_IRON: u64 = 0x13198A2E03707344u64
+
+/// Returns the canonical `resource.ResourceKey` for network energy.
+pub fn energy_resource_key() -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Energy, RES_ID_ENERGY, 0u32)
+}
+
+/// Returns the canonical `resource.ResourceKey` for raw demo material.
+pub fn raw_resource_key() -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Item, RES_ID_RAW, 0u32)
+}
+
+/// Returns the canonical `resource.ResourceKey` for refined demo material.
+pub fn refined_resource_key() -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Item, RES_ID_REFINED, 0u32)
+}
 
 /// Compact factory telemetry snapshot streamed from server to client.
 @repr(C) @derive(Copy, Eq)
 pub struct SiphonSyncMsg {
     /// Server tick counter at the moment this snapshot was emitted.
     pub tick: u64
-    /// Total number of machine nodes in the factory graph.
+    /// Total number of nodes in the resource graph.
     pub node_count: u32
-    /// Sum of stored energy across all machine nodes.
+    /// Sum of stored energy across all nodes.
     pub total_energy: u64
-    /// Units transferred across factory edges during the snapshot tick.
+    /// Units transferred across graph edges during the snapshot tick.
     pub throughput: u32
 }
 
@@ -62,32 +160,607 @@ pub fn decode_sync_msg(raw: [u8]) -> Option<SiphonSyncMsg> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Domain-neutral SoA/CSR resource graph (`graph` + `resource`)
+// ---------------------------------------------------------------------------
+
+/// Declarative capability profile describing one node in a `ResourceGraph`.
+@derive(Copy, Eq)
+pub struct NodeProfile {
+    /// Capability bitmask combining `NODE_*` flags.
+    pub flags: u8
+    /// Maximum stored energy capacity for this node.
+    pub energy_cap: u32
+    /// Maximum buffered resource quantity per slot (clamped to `65535`).
+    pub slot_cap: u32
+    /// Per-tick generation or transform work rate.
+    pub rate: u16
+    /// Work units consumed per transform operation (`0` when `NODE_TRANSFORM` is unset).
+    pub work_cost: u16
+    /// Accepted input resource key (`resource.key_empty()` accepts any key).
+    pub in_key: resource.ResourceKey
+    /// Emitted or transformed output resource key.
+    pub out_key: resource.ResourceKey
+}
+
+/// Contiguous Structure-of-Arrays (SoA) resource network backed by `graph.CsrGraph`.
+///
+/// Nodes are driven strictly by `NODE_*` capability bitflags and `resource.ResourceKey`
+/// slots rather than fixed machine archetype tags. Directed transfer edges live in `csr`,
+/// with per-tick transfer limits in `csr.edge_w` and `EDGE_*` channel masks in `csr.edge_flags`.
+pub struct ResourceGraph {
+    /// Compiled directed Compressed Sparse Row adjacency graph.
+    pub csr: graph.CsrGraph
+    /// Canonical `resource.ResourceKey` tracked by the `energy` column.
+    pub energy_key: resource.ResourceKey
+    /// Packed 64-bit world block coordinates per node (`graph.pack_pos`).
+    pub pos_packed: Vec<u64>
+    /// Capability bitmask (`NODE_*`) per node.
+    pub node_flags: Vec<u8>
+    /// Stored energy units per node.
+    pub energy: Vec<u32>
+    /// Maximum stored energy capacity per node.
+    pub energy_cap: Vec<u32>
+    /// Maximum resource quantity per slot per node (clamped to `65535`).
+    pub slot_cap: Vec<u32>
+    /// Accumulated transform work units per node.
+    pub progress: Vec<u16>
+    /// Per-tick generation or transform work rate per node.
+    pub rate: Vec<u16>
+    /// Work units required per transform operation per node.
+    pub work_cost: Vec<u16>
+    /// Input slot resource key (`resource.key_empty()` accepts any key) per node.
+    pub in_key: Vec<resource.ResourceKey>
+    /// Buffered input slot quantity per node.
+    pub in_qty: Vec<u16>
+    /// Output or storage slot resource key per node.
+    pub out_key: Vec<resource.ResourceKey>
+    /// Buffered output or storage slot quantity per node.
+    pub out_qty: Vec<u16>
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// Derives directed CSR `EDGE_*` channel flags from source and destination `NODE_*` capability masks.
+pub fn edge_flags_for(src_flags: u8, dst_flags: u8) -> u16 {
+    let ef: u16 = EDGE_FLOW_RESOURCE
+    if (src_flags & NODE_FWD_ENERGY) != 0u8 {
+        ef = ef | EDGE_FLOW_ENERGY
+    }
+    if (dst_flags & NODE_INPUT_SLOT) != 0u8 {
+        ef = ef | EDGE_DST_INPUT
+    }
+    ef
+}
+
+/// Allocates an empty `ResourceGraph` with SoA columns reserved for `cap_nodes` nodes.
+pub fn ResourceGraph.new(cap_nodes: u64) -> ResourceGraph {
+    ResourceGraph {
+        csr: graph.CsrGraph.new()
+        energy_key: energy_resource_key()
+        pos_packed: Vec.with_capacity<u64>(cap_nodes)
+        node_flags: Vec.with_capacity<u8>(cap_nodes)
+        energy: Vec.with_capacity<u32>(cap_nodes)
+        energy_cap: Vec.with_capacity<u32>(cap_nodes)
+        slot_cap: Vec.with_capacity<u32>(cap_nodes)
+        progress: Vec.with_capacity<u16>(cap_nodes)
+        rate: Vec.with_capacity<u16>(cap_nodes)
+        work_cost: Vec.with_capacity<u16>(cap_nodes)
+        in_key: Vec.with_capacity<resource.ResourceKey>(cap_nodes)
+        in_qty: Vec.with_capacity<u16>(cap_nodes)
+        out_key: Vec.with_capacity<resource.ResourceKey>(cap_nodes)
+        out_qty: Vec.with_capacity<u16>(cap_nodes)
+    }
+}
+
+/// Appends one node at world position `(x, y, z)` with `profile` and returns its node index.
+/// Call `ResourceGraph.compile_edges` after adding nodes and assembling directed edges.
+pub fn ResourceGraph.add_node(
+    mut g: ResourceGraph,
+    x: i32,
+    y: i32,
+    z: i32,
+    profile: NodeProfile,
+) -> u32 {
+    let id: u32 = g.node_flags.len().to_u32()
+    g.pos_packed.push(graph.pack_pos(x, y, z))
+    g.node_flags.push(profile.flags)
+    g.energy.push(0u32)
+    g.energy_cap.push(profile.energy_cap)
+    g.slot_cap.push(min_u32(profile.slot_cap, MAX_SLOT_QTY))
+    g.progress.push(0u16)
+    g.rate.push(profile.rate)
+    g.work_cost.push(profile.work_cost)
+    g.in_key.push(profile.in_key)
+    g.in_qty.push(0u16)
+    g.out_key.push(profile.out_key)
+    g.out_qty.push(0u16)
+    id
+}
+
+/// Compiles directed transfer `edges` into `g.csr` via `graph.CsrGraph.from_edges`.
+pub fn ResourceGraph.compile_edges(mut g: ResourceGraph, edges: [graph.CsrEdge]) {
+    let n: u32 = g.node_flags.len().to_u32()
+    g.csr = graph.CsrGraph.from_edges(n, edges)
+}
+
+/// Returns the number of nodes in `g`.
+pub fn ResourceGraph.node_count(g: ResourceGraph) -> u32 {
+    g.node_flags.len().to_u32()
+}
+
+/// Returns the number of compiled directed transfer edges in `g.csr`.
+pub fn ResourceGraph.edge_count(g: ResourceGraph) -> u32 {
+    graph.CsrGraph.edge_count(g.csr)
+}
+
+/// Returns the sum of stored energy across all nodes in `g`.
+pub fn ResourceGraph.total_energy(g: ResourceGraph) -> u64 {
+    let n: u64 = g.energy.len()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        sum += g.energy[i].to_u64()
+        i += 1u64
+    }
+    sum
+}
+
+/// Returns the sum of buffered input and output resource quantities across all nodes in `g`.
+pub fn ResourceGraph.total_items(g: ResourceGraph) -> u64 {
+    let n: u64 = g.in_qty.len()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        sum += g.in_qty[i].to_u64() + g.out_qty[i].to_u64()
+        i += 1u64
+    }
+    sum
+}
+
+/// Advances the resource graph by `ticks` deterministic ticks with zero heap allocation.
+///
+/// Each tick executes three phases:
+/// 1. Nodes with `NODE_GEN_ENERGY` or `NODE_GEN_RESOURCE` emit up to `rate` units up to capacity.
+/// 2. Directed `csr` edges route energy and matching `resource.ResourceKey` payloads `src -> dst`.
+/// 3. Nodes with `NODE_TRANSFORM` advance `progress += rate`, consuming 1 input unit and 1 energy
+///    per `work_cost` work units to emit 1 output unit.
+///
+/// Returns the total energy and resource units transferred across edges.
+pub fn ResourceGraph.step(mut g: ResourceGraph, ticks: u32) -> u64 {
+    let n: u64 = g.node_flags.len()
+    let csr_n: u64 = graph.CsrGraph.node_count(g.csr).to_u64()
+    let src_limit: u64 = if csr_n < n { csr_n } else { n }
+    let empty_key: resource.ResourceKey = resource.key_empty()
+    let transferred: u64 = 0u64
+    let t: u32 = 0u32
+    while t < ticks {
+        // Phase 1: Generator capability bits emit energy and resource units up to capacity.
+        let i: u64 = 0u64
+        while i < n {
+            let nf: u8 = g.node_flags[i]
+            if (nf & NODE_GEN_ANY) != 0u8 {
+                let r: u32 = g.rate[i].to_u32()
+                if (nf & NODE_GEN_ENERGY) != 0u8 {
+                    let c: u32 = g.energy_cap[i]
+                    let e: u32 = g.energy[i]
+                    let space_e: u32 = if c > e { c - e } else { 0u32 }
+                    g.energy[i] = e + min_u32(r, space_e)
+                }
+                if (nf & NODE_GEN_RESOURCE) != 0u8 {
+                    let icap: u32 = g.slot_cap[i]
+                    let oq: u32 = g.out_qty[i].to_u32()
+                    let space_i: u32 = if icap > oq { icap - oq } else { 0u32 }
+                    g.out_qty[i] = (oq + min_u32(r, space_i)).to_u16()
+                }
+            }
+            i += 1u64
+        }
+
+        // Phase 2: Directed CSR edges route energy and compatible resource keys src -> dst.
+        let s: u64 = 0u64
+        while s < src_limit {
+            let eidx: u64 = g.csr.row_ptr[s].to_u64()
+            let e_end: u64 = g.csr.row_ptr[s + 1u64].to_u64()
+            while eidx < e_end {
+                let d: u64 = g.csr.col_idx[eidx].to_u64()
+                if d < n && d != s {
+                    let er: u32 = g.csr.edge_w[eidx]
+                    let ef: u16 = g.csr.edge_flags[eidx]
+
+                    let move_e: u32 = if (ef & EDGE_FLOW_ENERGY) != 0u16 {
+                        let se: u32 = g.energy[s]
+                        let de: u32 = g.energy[d]
+                        let dc: u32 = g.energy_cap[d]
+                        let dspace_e: u32 = if dc > de { dc - de } else { 0u32 }
+                        let mv: u32 = min_u32(min_u32(se, er), dspace_e)
+                        g.energy[s] = se - mv
+                        g.energy[d] = de + mv
+                        mv
+                    } else {
+                        0u32
+                    }
+
+                    let move_i: u32 = 0u32
+                    if (ef & EDGE_FLOW_RESOURCE) != 0u16 {
+                        let sq: u32 = g.out_qty[s].to_u32()
+                        if sq > 0u32 {
+                            let s_key: resource.ResourceKey = g.out_key[s]
+                            let dicap: u32 = g.slot_cap[d]
+                            if (ef & EDGE_DST_INPUT) != 0u16 {
+                                let d_key: resource.ResourceKey = g.in_key[d]
+                                if d_key == empty_key || d_key == s_key {
+                                    let dq: u32 = g.in_qty[d].to_u32()
+                                    let dspace_i: u32 = if dicap > dq { dicap - dq } else { 0u32 }
+                                    move_i = min_u32(min_u32(sq, er), dspace_i)
+                                    g.out_qty[s] = (sq - move_i).to_u16()
+                                    g.in_qty[d] = (dq + move_i).to_u16()
+                                }
+                            } else {
+                                let dq: u32 = g.out_qty[d].to_u32()
+                                let d_key: resource.ResourceKey = g.out_key[d]
+                                if dq == 0u32 || d_key == empty_key || d_key == s_key {
+                                    let dspace_i: u32 = if dicap > dq { dicap - dq } else { 0u32 }
+                                    move_i = min_u32(min_u32(sq, er), dspace_i)
+                                    if move_i > 0u32 {
+                                        g.out_qty[s] = (sq - move_i).to_u16()
+                                        g.out_qty[d] = (dq + move_i).to_u16()
+                                        if dq == 0u32 && s_key != empty_key {
+                                            g.out_key[d] = s_key
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    transferred += move_e.to_u64() + move_i.to_u64()
+                }
+                eidx += 1u64
+            }
+            s += 1u64
+        }
+
+        // Phase 3: Transform capability converts 1 input + 1 energy into 1 output per `work_cost`.
+        let j: u64 = 0u64
+        while j < n {
+            if (g.node_flags[j] & NODE_TRANSFORM) != 0u8 {
+                let work: u32 = g.work_cost[j].to_u32()
+                if work > 0u32 {
+                    let iq: u32 = g.in_qty[j].to_u32()
+                    let en: u32 = g.energy[j]
+                    let oq: u32 = g.out_qty[j].to_u32()
+                    let icap: u32 = g.slot_cap[j]
+                    let space_o: u32 = if icap > oq { icap - oq } else { 0u32 }
+                    let max_ops: u32 = min_u32(min_u32(iq, en), space_o)
+                    if max_ops > 0u32 {
+                        let next_p: u32 = g.progress[j].to_u32() + g.rate[j].to_u32()
+                        let ready: u32 = next_p / work
+                        let did: u32 = min_u32(ready, max_ops)
+                        let rem: u32 = next_p - did * work
+                        g.in_qty[j] = (iq - did).to_u16()
+                        g.energy[j] = en - did
+                        g.out_qty[j] = (oq + did).to_u16()
+                        g.progress[j] = min_u32(rem, work - 1u32).to_u16()
+                    }
+                }
+            }
+            j += 1u64
+        }
+
+        t += 1u32
+    }
+    transferred
+}
+
+priv fn demo_lane_profiles() -> [NodeProfile; 4] {
+    let empty_key: resource.ResourceKey = resource.key_empty()
+    let raw_key: resource.ResourceKey = raw_resource_key()
+    let refined_key: resource.ResourceKey = refined_resource_key()
+    [
+        // Stage 0: dual energy and resource source.
+        NodeProfile {
+            flags: NODE_GEN_ENERGY | NODE_GEN_RESOURCE | NODE_FWD_ENERGY
+            energy_cap: 10000u32
+            slot_cap: 10000u32
+            rate: 8u16
+            work_cost: 0u16
+            in_key: empty_key
+            out_key: raw_key
+        },
+        // Stage 1: passthrough relay node.
+        NodeProfile {
+            flags: NODE_FWD_ENERGY
+            energy_cap: 2000u32
+            slot_cap: 2000u32
+            rate: 16u16
+            work_cost: 0u16
+            in_key: empty_key
+            out_key: empty_key
+        },
+        // Stage 2: filtered-input transform node (retains energy locally).
+        NodeProfile {
+            flags: NODE_INPUT_SLOT | NODE_TRANSFORM
+            energy_cap: 4000u32
+            slot_cap: 4000u32
+            rate: 20u16
+            work_cost: DEFAULT_WORK_COST
+            in_key: raw_key
+            out_key: refined_key
+        },
+        // Stage 3: high-capacity storage buffer node.
+        NodeProfile {
+            flags: NODE_FWD_ENERGY
+            energy_cap: 65000u32
+            slot_cap: 65000u32
+            rate: 16u16
+            work_cost: 0u16
+            in_key: empty_key
+            out_key: empty_key
+        },
+    ]
+}
+
+/// Builds a deterministic resource network of `node_count` nodes arranged as repeating
+/// `source -> relay -> transform -> buffer` lanes across a compact grid.
+pub fn build_demo_graph(node_count: u32) -> ResourceGraph {
+    let g: ResourceGraph = ResourceGraph.new(node_count.to_u64())
+    let profiles: [NodeProfile; 4] = demo_lane_profiles()
+    let i: u32 = 0u32
+    while i < node_count {
+        let lane: u32 = i / 4u32
+        let stage: u32 = i % 4u32
+        let gx: i32 = ((lane % 64u32) * 5u32 + stage).to_i32()
+        let gz: i32 = ((lane / 64u32) * 2u32).to_i32()
+        let _: u32 = ResourceGraph.add_node(mut g, gx, 64i32, gz, profiles[stage.to_u64()])
+        i += 1u32
+    }
+
+    let edges: Vec<graph.CsrEdge> = Vec.with_capacity<graph.CsrEdge>(node_count.to_u64())
+    let j: u32 = 0u32
+    while j < node_count {
+        let stage: u32 = j % 4u32
+        if stage < 3u32 && j + 1u32 < node_count {
+            let ef: u16 = edge_flags_for(g.node_flags[j.to_u64()], g.node_flags[(j + 1u32).to_u64()])
+            edges.push(graph.CsrEdge {
+                src: j
+                dst: j + 1u32
+                w: DEFAULT_EDGE_RATE
+                flags: ef
+            })
+        }
+        j += 1u32
+    }
+    ResourceGraph.compile_edges(mut g, edges.view_of())
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic terrain and ore evaluation (`noise`, zero heap allocation)
+// ---------------------------------------------------------------------------
+
+priv fn mix_seed(seed: u64, salt: u64) -> u64 {
+    noise.mix_stafford_13(seed ^ salt)
+}
+
+@overflow(wrap)
+priv fn mix_octave(seed: u64, octave: u32) -> u64 {
+    noise.mix_stafford_13(seed ^ ((octave.to_u64() + 1u64) * noise.GOLDEN_RATIO_64))
+}
+
+priv struct TerrainField {
+    priv c0: noise.Simplex2D
+    priv c1: noise.Simplex2D
+    priv c2: noise.Simplex2D
+    priv c3: noise.Simplex2D
+    priv t0: noise.Simplex2D
+    priv t1: noise.Simplex2D
+    priv t2: noise.Simplex2D
+    priv h0: noise.Simplex2D
+    priv h1: noise.Simplex2D
+    priv h2: noise.Simplex2D
+    priv d0: noise.Simplex2D
+    priv d1: noise.Simplex2D
+    priv d2: noise.Simplex2D
+}
+
+priv struct OreField {
+    priv bloodstone: noise.PerlinNoise
+    priv ichor: noise.PerlinNoise
+    priv iron: noise.PerlinNoise
+}
+
+priv fn terrain_field_from_seed(seed: u64) -> TerrainField {
+    let sc: u64 = mix_seed(seed, SALT_CONT)
+    let st: u64 = mix_seed(seed, SALT_TEMP)
+    let sh: u64 = mix_seed(seed, SALT_HUMID)
+    let sd: u64 = mix_seed(seed, SALT_DETAIL)
+    TerrainField {
+        c0: noise.Simplex2D.from_seed(mix_octave(sc, 0u32))
+        c1: noise.Simplex2D.from_seed(mix_octave(sc, 1u32))
+        c2: noise.Simplex2D.from_seed(mix_octave(sc, 2u32))
+        c3: noise.Simplex2D.from_seed(mix_octave(sc, 3u32))
+        t0: noise.Simplex2D.from_seed(mix_octave(st, 0u32))
+        t1: noise.Simplex2D.from_seed(mix_octave(st, 1u32))
+        t2: noise.Simplex2D.from_seed(mix_octave(st, 2u32))
+        h0: noise.Simplex2D.from_seed(mix_octave(sh, 0u32))
+        h1: noise.Simplex2D.from_seed(mix_octave(sh, 1u32))
+        h2: noise.Simplex2D.from_seed(mix_octave(sh, 2u32))
+        d0: noise.Simplex2D.from_seed(mix_octave(sd, 0u32))
+        d1: noise.Simplex2D.from_seed(mix_octave(sd, 1u32))
+        d2: noise.Simplex2D.from_seed(mix_octave(sd, 2u32))
+    }
+}
+
+priv fn ore_field_from_seed(seed: u64) -> OreField {
+    OreField {
+        bloodstone: noise.PerlinNoise.from_seed(mix_seed(seed, SALT_ORE_BLOODSTONE))
+        ichor: noise.PerlinNoise.from_seed(mix_seed(seed, SALT_ORE_ICHOR))
+        iron: noise.PerlinNoise.from_seed(mix_seed(seed, SALT_ORE_IRON))
+    }
+}
+
+priv fn fbm2_4(
+    o0: noise.Simplex2D,
+    o1: noise.Simplex2D,
+    o2: noise.Simplex2D,
+    o3: noise.Simplex2D,
+    x: f64,
+    z: f64,
+) -> f64 {
+    let s0: f64 = noise.Simplex2D.sample2(o0, x, z)
+    let s1: f64 = noise.Simplex2D.sample2(o1, x * 2.0f64, z * 2.0f64)
+    let s2: f64 = noise.Simplex2D.sample2(o2, x * 4.0f64, z * 4.0f64)
+    let s3: f64 = noise.Simplex2D.sample2(o3, x * 8.0f64, z * 8.0f64)
+    let sum: f64 = s0 + s1 * 0.5f64 + s2 * 0.25f64 + s3 * 0.125f64
+    std.num.clamp<f64>(sum / 1.875f64, -1.0f64, 1.0f64)
+}
+
+priv fn fbm2_3(
+    o0: noise.Simplex2D,
+    o1: noise.Simplex2D,
+    o2: noise.Simplex2D,
+    x: f64,
+    z: f64,
+) -> f64 {
+    let s0: f64 = noise.Simplex2D.sample2(o0, x, z)
+    let s1: f64 = noise.Simplex2D.sample2(o1, x * 2.0f64, z * 2.0f64)
+    let s2: f64 = noise.Simplex2D.sample2(o2, x * 4.0f64, z * 4.0f64)
+    let sum: f64 = s0 + s1 * 0.5f64 + s2 * 0.25f64
+    std.num.clamp<f64>(sum / 1.75f64, -1.0f64, 1.0f64)
+}
+
+priv fn sample_height_biome(tf: TerrainField, bx: i32, bz: i32) -> (i32, u16) {
+    let fx: f64 = bx.to_f64()
+    let fz: f64 = bz.to_f64()
+
+    let cont: f64 = fbm2_4(tf.c0, tf.c1, tf.c2, tf.c3, fx * 0.0022f64, fz * 0.0022f64)
+    let temp: f64 = fbm2_3(tf.t0, tf.t1, tf.t2, fx * 0.0018f64 + 137.0f64, fz * 0.0018f64 - 89.0f64)
+    let humid: f64 = fbm2_3(tf.h0, tf.h1, tf.h2, fx * 0.0019f64 - 211.0f64, fz * 0.0019f64 + 53.0f64)
+    let detail: f64 = fbm2_3(tf.d0, tf.d1, tf.d2, fx * 0.011f64, fz * 0.011f64)
+
+    let biome: u16 = if cont < -0.18f64 {
+        BIOME_OCEAN_BASIN
+    } else if cont > 0.22f64 {
+        if temp < -0.04f64 { BIOME_SNOW_PEAK } else { BIOME_BASALT_RIDGE }
+    } else if humid > 0.16f64 && cont < 0.08f64 {
+        BIOME_ICHOR_MARSH
+    } else if temp > 0.16f64 && cont >= 0.0f64 {
+        BIOME_CRIMSON_HIGHLANDS
+    } else {
+        BIOME_PLAINS
+    }
+
+    let ridge: f64 = if cont > 0.18f64 {
+        (cont - 0.18f64) * 70.0f64 + std.f64.abs(detail) * 16.0f64
+    } else {
+        0.0f64
+    }
+    let raw_h: f64 = 80.0f64 + cont * 48.0f64 + detail * 14.0f64 + ridge
+    let y: i32 = std.f64.floor(std.num.clamp<f64>(raw_h, 48.0f64, 148.0f64) + 0.5f64).to_i32()
+    let clamped_y: i32 = if y < 48i32 { 48i32 } else if y > 148i32 { 148i32 } else { y }
+    (clamped_y, biome)
+}
+
+priv fn sample_ore_vein(of: OreField, bx: i32, by: i32, bz: i32) -> u16 {
+    let fx: f64 = bx.to_f64()
+    let fy: f64 = by.to_f64()
+    let fz: f64 = bz.to_f64()
+
+    if by >= -64i32 && by <= 24i32 {
+        let v: f64 = noise.PerlinNoise.sample3(of.bloodstone, fx * 0.09f64, fy * 0.11f64, fz * 0.09f64)
+        if v > 0.36f64 {
+            return ORE_BLOODSTONE
+        }
+    }
+    if by >= -32i32 && by <= 48i32 {
+        let v: f64 = noise.PerlinNoise.sample3(
+            of.ichor,
+            fx * 0.10f64 + 41.0f64,
+            fy * 0.12f64,
+            fz * 0.10f64 - 29.0f64,
+        )
+        if v > 0.34f64 {
+            return ORE_ICHOR_CRYSTAL
+        }
+    }
+    if by >= -48i32 && by <= 96i32 {
+        let v: f64 = noise.PerlinNoise.sample3(
+            of.iron,
+            fx * 0.08f64 - 73.0f64,
+            fy * 0.09f64,
+            fz * 0.08f64 + 61.0f64,
+        )
+        if v > 0.32f64 {
+            return ORE_MARROW_IRON
+        }
+    }
+    ORE_NONE
+}
+
+/// Fills up to 256 columns (`idx = lz * 16 + lx`) for the 16x16 chunk `(cx, cz)` using `noise.Simplex2D`
+/// with zero heap allocation. Heights lie in `48..=148` and biome IDs lie in `0..=5`.
+pub fn eval_chunk_heights(seed: u64, cx: i32, cz: i32, mut out_y: [i32], mut out_biome: [u16]) {
+    let tf: TerrainField = terrain_field_from_seed(seed)
+    let base_x: i32 = cx * 16i32
+    let base_z: i32 = cz * 16i32
+    let lim_y: u64 = out_y.len()
+    let lim_b: u64 = out_biome.len()
+    let limit: u64 = if lim_y < lim_b { lim_y } else { lim_b }
+    let lz: i32 = 0i32
+    while lz < 16i32 {
+        let lx: i32 = 0i32
+        while lx < 16i32 {
+            let idx: u64 = (lz * 16i32 + lx).to_u64()
+            if idx < limit {
+                let (h, b): (i32, u16) = sample_height_biome(tf, base_x + lx, base_z + lz)
+                out_y[idx] = h
+                out_biome[idx] = b
+            }
+            lx += 1i32
+        }
+        lz += 1i32
+    }
+}
+
+/// Evaluates whether an ore vein occupies world block `(bx, by, bz)` using `noise.PerlinNoise`.
+/// Returns `ORE_NONE` (`0`), `ORE_BLOODSTONE` (`1`), `ORE_ICHOR_CRYSTAL` (`2`), or `ORE_MARROW_IRON` (`3`).
+pub fn eval_ore_vein(seed: u64, bx: i32, by: i32, bz: i32) -> u16 {
+    let of: OreField = ore_field_from_seed(seed)
+    sample_ore_vein(of, bx, by, bz)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state and mod hooks (100% backward compatible with `packages/runtime`)
+// ---------------------------------------------------------------------------
+
 /// Mutable runtime state owned by the Siphon mod.
 pub struct SiphonState {
     /// Whether the compact logistics HUD card is currently visible.
     pub hud_open: bool
     /// Monotonic server tick count processed by `on_server_tick`.
     pub tick: u64
-    /// Contiguous SoA factory simulation graph.
-    pub factory: sim.MachineWorld
+    /// Contiguous SoA/CSR resource network simulation graph.
+    pub factory: ResourceGraph
     /// Most recent snapshot decoded by `on_client_tick`.
     pub last_sync: SiphonSyncMsg
     /// Total 16x16 chunks generated by `on_chunk_gen`.
     pub chunks_generated: u32
     /// Total ore blocks emitted by `on_chunk_gen`.
     pub ores_placed: u32
-    /// Units transferred across factory edges on the most recent server tick.
+    /// Units transferred across resource graph edges on the most recent server tick.
     pub last_throughput: u64
     /// Reusable scratch buffer for encoding and decoding `SiphonSyncMsg`.
     pub sync_buf: [u8; 24]
 }
 
-/// Creates a new `SiphonState` seeded with `initial_nodes` demo factory machines.
+/// Creates a new `SiphonState` seeded with `initial_nodes` demo resource-graph nodes.
 pub fn SiphonState.new(initial_nodes: u32) -> SiphonState {
     SiphonState {
         hud_open: false
         tick: 0u64
-        factory: sim.build_demo_factory(initial_nodes)
+        factory: build_demo_graph(initial_nodes)
         last_sync: SiphonSyncMsg {
             tick: 0u64
             node_count: 0u32
@@ -101,18 +774,18 @@ pub fn SiphonState.new(initial_nodes: u32) -> SiphonState {
     }
 }
 
-/// Advances the factory simulation by one tick with zero heap allocation and broadcasts
+/// Advances the resource graph by one tick with zero heap allocation and broadcasts
 /// a 24-byte `SiphonSyncMsg` snapshot every 20 ticks over `SYNC_CHANNEL`.
 pub fn on_server_tick(mut st: SiphonState) needs { marrow.Host } {
     st.tick += 1u64
-    let moved: u64 = sim.MachineWorld.tick_step(mut st.factory, 1u32)
+    let moved: u64 = ResourceGraph.step(mut st.factory, 1u32)
     st.last_throughput = moved
     if st.tick % SYNC_INTERVAL_TICKS == 0u64 {
         let clamped: u32 = if moved > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { moved.to_u32() }
         let msg: SiphonSyncMsg = SiphonSyncMsg {
             tick: st.tick
-            node_count: sim.MachineWorld.node_count(st.factory)
-            total_energy: sim.MachineWorld.total_energy(st.factory)
+            node_count: ResourceGraph.node_count(st.factory)
+            total_energy: ResourceGraph.total_energy(st.factory)
             throughput: clamped
         }
         if encode_sync_msg(msg, mut st.sync_buf) {
@@ -143,11 +816,14 @@ pub fn on_client_tick(mut st: SiphonState) needs { marrow.Host } {
 
 /// Emits 256 deterministic biome/height columns for chunk `(cx, cz)` and scans deep bands
 /// `y = 8..48` (step 4) for bloodstone, ichor crystal, and marrow iron ore veins.
+/// Falls back to canonical `DEFAULT_SEED` (`0x6D6172726F77`) when `marrow.World.seed()` is `0`.
 pub fn on_chunk_gen(mut st: SiphonState, cx: i32, cz: i32) needs { marrow.World } {
-    let seed: u64 = marrow.World.seed()
+    let raw_seed: u64 = marrow.World.seed()
+    let seed: u64 = if raw_seed == 0u64 { DEFAULT_SEED } else { raw_seed }
     let heights: [i32; 256] = [0i32; 256]
     let biomes: [u16; 256] = [0u16; 256]
-    sim.eval_chunk_heights(seed, cx, cz, mut heights, mut biomes)
+    eval_chunk_heights(seed, cx, cz, mut heights, mut biomes)
+    let ores: OreField = ore_field_from_seed(seed)
 
     let base_x: i32 = cx * 16i32
     let base_z: i32 = cz * 16i32
@@ -161,10 +837,10 @@ pub fn on_chunk_gen(mut st: SiphonState, cx: i32, cz: i32) needs { marrow.World 
             let bz: i32 = base_z + lz
             let y: i32 = ORE_MIN_Y
             while y < ORE_MAX_Y {
-                let ore: u16 = sim.eval_ore_vein(seed, bx, y, bz)
-                if ore == sim.ORE_BLOODSTONE
-                    || ore == sim.ORE_ICHOR_CRYSTAL
-                    || ore == sim.ORE_MARROW_IRON
+                let ore: u16 = sample_ore_vein(ores, bx, y, bz)
+                if ore == ORE_BLOODSTONE
+                    || ore == ORE_ICHOR_CRYSTAL
+                    || ore == ORE_MARROW_IRON
                 {
                     marrow.World.emit_ore(bx, y, bz, ore)
                     st.ores_placed += 1u32
@@ -240,6 +916,25 @@ priv fn zero_alloc_server_tick(mut st: SiphonState) needs { marrow.Host } {
     on_server_tick(mut st)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_chunk_eval(seed: u64, cx: i32, cz: i32, mut out_y: [i32], mut out_b: [u16]) -> u32 {
+    eval_chunk_heights(seed, cx, cz, mut out_y, mut out_b)
+    let ores: OreField = ore_field_from_seed(seed)
+    let found: u32 = 0u32
+    let lz: i32 = 0i32
+    while lz < 16i32 {
+        let lx: i32 = 0i32
+        while lx < 16i32 {
+            if sample_ore_vein(ores, cx * 16i32 + lx, ORE_MIN_Y, cz * 16i32 + lz) != ORE_NONE {
+                found += 1u32
+            }
+            lx += 1i32
+        }
+        lz += 1i32
+    }
+    found
+}
+
 test "siphon_sync_msg_roundtrip_and_bounds" {
     assert SYNC_CHANNEL == "siphon:sync"
     assert SYNC_MSG_BYTES == 24u64
@@ -288,7 +983,7 @@ test "siphon_server_to_client_20_tick_sync_loopback" {
         on_client_tick(mut client)
         assert client.last_sync.tick == 20u64
         assert client.last_sync.node_count == 16u32
-        assert client.last_sync.total_energy == sim.MachineWorld.total_energy(server.factory)
+        assert client.last_sync.total_energy == ResourceGraph.total_energy(server.factory)
         assert client.last_sync.throughput == server.last_throughput.to_u32()
         assert client.last_sync.throughput > 0u32
 
@@ -306,7 +1001,7 @@ test "siphon_server_to_client_20_tick_sync_loopback" {
         }
         on_client_tick(mut client)
         assert client.last_sync.tick == 60u64
-        assert client.last_sync.total_energy == sim.MachineWorld.total_energy(server.factory)
+        assert client.last_sync.total_energy == ResourceGraph.total_energy(server.factory)
     }
     let sent_count: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut hs: marrow.SimState| -> u64 {
         hs.sent.len()
@@ -318,22 +1013,88 @@ test "siphon_server_to_client_20_tick_sync_loopback" {
 test "siphon_demo_factory_10k_nodes_tick" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     let st: SiphonState = SiphonState.new(10000u32)
-    assert sim.MachineWorld.node_count(st.factory) == 10000u32
+    assert ResourceGraph.node_count(st.factory) == 10000u32
+    assert ResourceGraph.edge_count(st.factory) == 7500u32
+    assert graph.CsrGraph.node_count(st.factory.csr) == 10000u32
 
     provide { marrow.SimHost(s) } {
         on_server_tick(mut st)
     }
     assert st.tick == 1u64
     assert st.last_throughput > 0u64
-    assert sim.MachineWorld.total_energy(st.factory) > 0u64
+    assert ResourceGraph.total_energy(st.factory) > 0u64
     marrow.sim_close(move s)
+
+    // Verify 1:1 10k-node parity with the canonical Java BlockEntity baseline (200 warmup + 1000 measured).
+    let g: ResourceGraph = build_demo_graph(10000u32)
+    let _warm: u64 = ResourceGraph.step(mut g, 200u32)
+    let transferred: u64 = ResourceGraph.step(mut g, 1000u32)
+    let checksum: u64 = transferred ^ ResourceGraph.total_energy(g) ^ ResourceGraph.total_items(g)
+    assert transferred == 62970000u64
+    assert checksum == 62670352u64
+}
+
+test "siphon_resource_graph_keys_positions_and_edges" {
+    assert resource.key_kind(energy_resource_key()) == .Some(resource.ResourceKind.Energy)
+    assert resource.key_kind(raw_resource_key()) == .Some(resource.ResourceKind.Item)
+    assert resource.key_kind(refined_resource_key()) == .Some(resource.ResourceKind.Item)
+    assert raw_resource_key() != refined_resource_key()
+
+    // Partial lane edge counts and packed coordinate round-trip.
+    let g0: ResourceGraph = build_demo_graph(0u32)
+    assert ResourceGraph.node_count(g0) == 0u32 && ResourceGraph.edge_count(g0) == 0u32
+    assert ResourceGraph.step(mut g0, 5u32) == 0u64
+
+    let g5: ResourceGraph = build_demo_graph(5u32)
+    assert ResourceGraph.node_count(g5) == 5u32 && ResourceGraph.edge_count(g5) == 3u32
+    assert graph.unpack_pos(g5.pos_packed[0u64]) == (0i32, 64i32, 0i32)
+    assert graph.unpack_pos(g5.pos_packed[4u64]) == (5i32, 64i32, 0i32)
+
+    // Filtered transform slot rejects mismatched ResourceKey while accepting matching key.
+    let other_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 99u32, 0u32)
+    let custom: ResourceGraph = ResourceGraph.new(2u64)
+    let src: u32 = ResourceGraph.add_node(mut custom, 1i32, 64i32, 2i32, NodeProfile {
+        flags: NODE_GEN_RESOURCE
+        energy_cap: 0u32
+        slot_cap: 100u32
+        rate: 5u16
+        work_cost: 0u16
+        in_key: resource.key_empty()
+        out_key: other_key
+    })
+    let dst: u32 = ResourceGraph.add_node(mut custom, 2i32, 64i32, 2i32, NodeProfile {
+        flags: NODE_INPUT_SLOT
+        energy_cap: 0u32
+        slot_cap: 100u32
+        rate: 0u16
+        work_cost: 0u16
+        in_key: raw_resource_key()
+        out_key: resource.key_empty()
+    })
+    let edges: Vec<graph.CsrEdge> = Vec.new<graph.CsrEdge>()
+    edges.push(graph.CsrEdge {
+        src: src
+        dst: dst
+        w: 16u32
+        flags: edge_flags_for(NODE_GEN_RESOURCE, NODE_INPUT_SLOT)
+    })
+    ResourceGraph.compile_edges(mut custom, edges.view_of())
+    assert ResourceGraph.step(mut custom, 3u32) == 0u64
+    assert custom.in_qty[1u64] == 0u16
+
+    custom.out_key[0u64] = raw_resource_key()
+    assert ResourceGraph.step(mut custom, 1u32) == 16u64
+    assert custom.in_qty[1u64] == 16u16
 }
 
 test "siphon_chunk_gen_deterministic_columns_and_veins" {
+    assert DEFAULT_SEED == 0x6D6172726F77u64
+
     let s1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s1, |mut hs: marrow.SimState| { hs.seed = 0x51F0CAFEu64 })
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(s2, |mut hs: marrow.SimState| { hs.seed = 0x51F0CAFEu64 })
+    // Seed 0 in SimState must resolve to canonical DEFAULT_SEED.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s1, |mut hs: marrow.SimState| { hs.seed = DEFAULT_SEED })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s2, |mut hs: marrow.SimState| { hs.seed = 0u64 })
 
     let st1: SiphonState = SiphonState.new(0u32)
     let st2: SiphonState = SiphonState.new(0u32)
@@ -379,7 +1140,7 @@ test "siphon_chunk_gen_deterministic_columns_and_veins" {
             while oi < hs.ores.len() && o_ok {
                 let ore: (i32, i32, i32, u16) = hs.ores[oi]
                 o_ok = ore.1 >= ORE_MIN_Y && ore.1 < ORE_MAX_Y && ((ore.1 - ORE_MIN_Y) % ORE_STEP_Y == 0i32)
-                    && ore.3 >= sim.ORE_BLOODSTONE && ore.3 <= sim.ORE_MARROW_IRON
+                    && ore.3 >= ORE_BLOODSTONE && ore.3 <= ORE_MARROW_IRON
                 if ore.3 <= 3u16 {
                     counts[ore.3.to_u64()] += 1u32
                 }
@@ -389,10 +1150,17 @@ test "siphon_chunk_gen_deterministic_columns_and_veins" {
         },
     )
     assert cols_ok && ores_ok
-    assert seen[sim.ORE_NONE.to_u64()] == 0u32
-    assert seen[sim.ORE_BLOODSTONE.to_u64()] > 0u32
-    assert seen[sim.ORE_ICHOR_CRYSTAL.to_u64()] > 0u32
-    assert seen[sim.ORE_MARROW_IRON.to_u64()] > 0u32
+    assert seen[ORE_NONE.to_u64()] == 0u32
+    assert seen[ORE_BLOODSTONE.to_u64()] > 0u32
+    assert seen[ORE_ICHOR_CRYSTAL.to_u64()] > 0u32
+    assert seen[ORE_MARROW_IRON.to_u64()] > 0u32
+
+    // Standalone `eval_ore_vein` agrees with emitted ores on sampled points.
+    let sample_match: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s1, |mut hs: marrow.SimState| -> bool {
+        let first: (i32, i32, i32, u16) = hs.ores[0u64]
+        eval_ore_vein(DEFAULT_SEED, first.0, first.1, first.2) == first.3
+    })
+    assert sample_match
 
     let all_equal: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s1, |mut a: marrow.SimState| -> bool {
         std.sync.Shared.with_mutex<marrow.SimState, bool>(s2, |mut b: marrow.SimState| -> bool {
@@ -423,6 +1191,35 @@ test "siphon_chunk_gen_deterministic_columns_and_veins" {
         })
     })
     assert all_equal
+
+    // Short output slices are bounded safely without trapping, and full chunk eval is zero-alloc.
+    let short_y: [i32; 4] = [0i32; 4]
+    let short_b: [u16; 2] = [0u16; 2]
+    eval_chunk_heights(DEFAULT_SEED, 0i32, 0i32, mut short_y, mut short_b)
+    assert short_y[0u64] >= 48i32 && short_y[1u64] >= 48i32
+    assert short_y[2u64] == 0i32 && short_y[3u64] == 0i32
+
+    let full_y: [i32; 256] = [0i32; 256]
+    let full_b: [u16; 256] = [0u16; 256]
+    let _found: u32 = zero_alloc_chunk_eval(DEFAULT_SEED, -2i32, 3i32, mut full_y, mut full_b)
+    assert full_y[0u64] >= 48i32 && full_y[0u64] <= 148i32
+    assert full_b[0u64] <= 5u16
+
+    // A distinct explicit seed stays in bounds and diverges from `DEFAULT_SEED`.
+    let alt_y: [i32; 256] = [0i32; 256]
+    let alt_b: [u16; 256] = [0u16; 256]
+    eval_chunk_heights(DEFAULT_SEED ^ 0x51F0CAFEu64, -2i32, 3i32, mut alt_y, mut alt_b)
+    let diff: bool = false
+    let di: u64 = 0u64
+    while di < 256u64 {
+        assert alt_y[di] >= 48i32 && alt_y[di] <= 148i32 && alt_b[di] <= 5u16
+        if alt_y[di] != full_y[di] || alt_b[di] != full_b[di] {
+            diff = true
+        }
+        di += 1u64
+    }
+    assert diff
+
     marrow.sim_close(move s1)
     marrow.sim_close(move s2)
 }

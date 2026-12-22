@@ -1,0 +1,1083 @@
+namespace enderio
+
+// Unified runtime state and canonical Marrow lifecycle hooks for `mods/enderio`.
+//
+// Matches `mods/enderio/marrow.blood` (`hooks: [.ServerTick, .ClientTick, .Hud2d]`)
+// while keeping the package pure (`caps: []`, zero OS/FFI/Java dependencies) and
+// portable across Blood 0.0.12 and 0.0.13.
+//
+// All private items use the `emh_` / `EMH_` prefix to avoid collisions across
+// `namespace enderio`.
+
+/// Default initial Yeta Wrench conduit-layer display mask showing all 8 conduit types.
+pub const YETA_MASK_ALL: u8 = 0xFFu8
+
+/// Default key code that cycles the Yeta Wrench conduit-layer display mask (`KEY_Y`).
+pub const YETA_TOGGLE_KEY: u32 = marrow.KEY_Y
+
+/// Default pre-reserved machine slot capacity for `EnderIoModState.new()`.
+priv const EMH_DEFAULT_MACHINE_CAP: u64 = 16u64
+
+/// Default pre-reserved capacitor bank cluster capacity for `EnderIoModState.new()`.
+priv const EMH_DEFAULT_BANK_CAP: u64 = 4u64
+
+/// Default pre-reserved conduit bundle capacity for `EnderIoModState.new()`.
+priv const EMH_DEFAULT_CONDUIT_CAP: u64 = 16u64
+
+/// Default pre-reserved dimensional transceiver capacity for `EnderIoModState.new()`.
+priv const EMH_DEFAULT_TX_CAP: u64 = 4u64
+
+/// Default deterministic SplitMix64 seed for `EnderIoModState.new()`.
+priv const EMH_DEFAULT_RNG_SEED: u64 = 0x4549_4F5F_484F_4F4Bu64
+
+/// Sentinel external conduit target index meaning no external container is bound.
+priv const EMH_TARGET_NONE: u32 = 0xFFFF_FFFFu32
+
+/// Grinding ball durability constant for End Steel (`75,000` FE).
+priv const EMH_BALL_DUR_END_STEEL: i32 = 75_000i32
+
+/// Grinding ball durability constant for Soularium (`80,000` FE).
+priv const EMH_BALL_DUR_SOULARIUM: i32 = 80_000i32
+
+/// Grinding ball durability constant for Dark Steel (`125,000` FE).
+priv const EMH_BALL_DUR_DARK_STEEL: i32 = 125_000i32
+
+/// Currently open Ender IO GUI screen for the local client.
+@derive(Copy, Eq)
+pub enum EioActiveScreen {
+    /// No Ender IO screen is open; `on_hud_2d` emits zero instances.
+    None,
+    /// Alloy Smelter screen (`render_alloy_smelter_gui`).
+    AlloySmelter,
+    /// 4-in-1 Conduit Bundle screen (`render_conduit_gui`).
+    Conduit,
+    /// SAG Mill screen (`render_sag_mill_gui`).
+    SagMill,
+    /// Capacitor Bank multiblock screen (`render_capbank_gui`).
+    CapBank,
+    /// Experience Obelisk screen (`render_xp_obelisk_gui`).
+    XpObelisk,
+    /// Dimensional Transceiver screen (`render_transceiver_gui`).
+    Transceiver,
+}
+
+/// Unified server and client runtime state for the Ender IO mod.
+pub struct EnderIoModState {
+    /// Machines and capacitor bank multiblock clusters.
+    pub world: EnderIoWorld
+    /// Multi-conduit bundle and network graph state.
+    pub conduits: ConduitWorld
+    /// Placed obelisks, impulse hoppers, and soul vials.
+    pub obelisks: ObeliskState
+    /// Cross-dimension dimensional transceiver network.
+    pub transceivers: TransceiverNetwork
+    /// Placed Travel Anchor waypoints for Staff of Travelling navigation.
+    pub travel_anchors: Vec<TravelAnchor>
+    /// Compiled recipe index supplied to `step_machines` on each server tick.
+    pub recipes: craft.RecipeIndex
+    /// Ambient world environment snapshot supplied to `step_machines`.
+    pub env: StepEnv
+    /// Deterministic PRNG state advanced by `step_machines`.
+    pub rng: u64
+    /// External 16-channel redstone signal inputs sampled by `ConduitWorld.tick_redstone`.
+    pub conduit_redstone_inputs: Vec<u8>
+    /// External item inventories bound to item conduit endpoints.
+    pub conduit_item_invs: Vec<resource.Inventory>
+    /// External fluid tanks bound to fluid conduit endpoints.
+    pub conduit_fluid_tanks: Vec<resource.Inventory>
+    /// Accounting summary produced by the most recent `TransceiverNetwork.tick`.
+    pub last_transceiver_stats: TransceiverTickStats
+    /// Currently open client GUI screen (`EioActiveScreen.None` when closed).
+    pub active_screen: EioActiveScreen
+    /// Bit-packed block coordinate (`graph.pack_pos`) of the focused block.
+    pub selected_block_pos: u64
+    /// Dimension identifier paired with `selected_block_pos`.
+    pub selected_dim: i32
+    /// Selected cluster index used when dispatching the Capacitor Bank screen.
+    pub selected_index: u64
+    /// Bitmask of conduit layers (`COND_BIT_*`) visible under the Yeta Wrench.
+    pub yeta_wrench_mask: u8
+    /// `true` to render screens with the dark-slate `kit_vanilla` theme.
+    pub dark: bool
+    /// Monotonic count of completed `on_server_tick` invocations.
+    pub tick: u64
+    /// Cached viewing player XP points displayed and transferred by the XP Obelisk screen.
+    pub player_xp_points: i64
+    /// Persistent client-side view selection state for the Conduit Bundle screen.
+    pub conduit_view: ConduitGuiView
+    /// Persistent client-side view and channel-label state for the Transceiver screen.
+    pub tx_view: TransceiverGuiView
+}
+
+/// Returns a zeroed `TransceiverTickStats` record.
+priv fn emh_zero_tx_stats() -> TransceiverTickStats {
+    TransceiverTickStats {
+        upkeep_burned: 0i64,
+        energy_sent: 0i64,
+        energy_received: 0i64,
+        energy_lost: 0i64,
+        items_moved: 0i64,
+        fluid_moved: 0i64,
+    }
+}
+
+/// Creates an empty `EnderIoModState` with no open screen and all Yeta layers visible.
+pub fn EnderIoModState.new() -> EnderIoModState {
+    EnderIoModState {
+        world: EnderIoWorld.new(EMH_DEFAULT_MACHINE_CAP, EMH_DEFAULT_BANK_CAP),
+        conduits: ConduitWorld.new(EMH_DEFAULT_CONDUIT_CAP),
+        obelisks: ObeliskState {
+            obelisks: Vec.new<Obelisk>(),
+            hoppers: Vec.new<ImpulseHopper>(),
+            vials: Vec.new<SoulVial>(),
+        },
+        transceivers: TransceiverNetwork.new(EMH_DEFAULT_TX_CAP),
+        travel_anchors: Vec.new<TravelAnchor>(),
+        recipes: craft.RecipeIndex.new(),
+        env: StepEnv.clear_day(0u64),
+        rng: EMH_DEFAULT_RNG_SEED,
+        conduit_redstone_inputs: Vec.new<u8>(),
+        conduit_item_invs: Vec.new<resource.Inventory>(),
+        conduit_fluid_tanks: Vec.new<resource.Inventory>(),
+        last_transceiver_stats: emh_zero_tx_stats(),
+        active_screen: .None,
+        selected_block_pos: graph.pack_pos(0i32, 0i32, 0i32),
+        selected_dim: 0i32,
+        selected_index: 0u64,
+        yeta_wrench_mask: YETA_MASK_ALL,
+        dark: false,
+        tick: 0u64,
+        player_xp_points: 0i64,
+        conduit_view: ConduitGuiView.empty(),
+        tx_view: TransceiverGuiView.empty(),
+    }
+}
+
+/// Creates a populated, deterministic `EnderIoModState` containing sample machines,
+/// a Vibrant Capacitor Bank cluster, linked 4-in-1 conduits, an Aversion Obelisk,
+/// a linked Dimensional Transceiver pair, and two Travel Anchors.
+pub fn EnderIoModState.with_demo() -> EnderIoModState {
+    let st: EnderIoModState = EnderIoModState.new()
+    let dim: i32 = 0i32
+
+    // 1. Machines: Alloy Smelter, SAG Mill, XP Obelisk, and Advanced Photovoltaic Cell.
+    let alloy_idx: u64 = MachinePool.add(
+        mut st.world.machines,
+        .AlloySmelter,
+        CapacitorSlot.from_kind(.DoubleLayer),
+        0i32,
+        64i32,
+        0i32,
+        dim,
+    )
+    st.world.machines.energy[alloy_idx] = 64_000i64
+    MachinePool.set_alloy_mode(mut st.world.machines, alloy_idx, .All)
+
+    let sag_idx: u64 = MachinePool.add(
+        mut st.world.machines,
+        .SagMill,
+        CapacitorSlot.from_kind(.DoubleLayer),
+        2i32,
+        64i32,
+        0i32,
+        dim,
+    )
+    st.world.machines.energy[sag_idx] = 50_000i64
+    let ball: GrindingBall = GrindingBall.dark_steel()
+    ball.durability = 90_000i32
+    st.world.machines.ball[sag_idx] = ball
+
+    let xp_idx: u64 = MachinePool.add(
+        mut st.world.machines,
+        .XpObelisk,
+        CapacitorSlot.none(),
+        4i32,
+        64i32,
+        0i32,
+        dim,
+    )
+    let _: i64 = MachinePool.xp_store_points(
+        mut st.world.machines,
+        xp_idx,
+        xp_points_for_level(30i32),
+    )
+
+    let _: u64 = MachinePool.add_photovoltaic(
+        mut st.world.machines,
+        .Advanced,
+        0i32,
+        65i32,
+        0i32,
+        dim,
+    )
+
+    // 2. Capacitor Bank cluster with pending in/out traffic for the next tick.
+    let bank_idx: u64 = CapacitorBankPool.add(mut st.world.banks, .Vibrant, 1u32, 18_000_000i64)
+    let _: i64 = CapacitorBankCluster.insert_energy(
+        mut st.world.banks.clusters[bank_idx],
+        10_000i64,
+        false,
+    )
+    let _: i64 = CapacitorBankCluster.extract_energy(
+        mut st.world.banks.clusters[bank_idx],
+        5_000i64,
+        false,
+    )
+
+    // 3. Two adjacent conduit bundles in chunk (0, 0) with buffered energy to equalize.
+    ConduitWorld.on_chunk_loaded(mut st.conduits, dim, 0i32, 0i32, true)
+    let p0: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let p1: u64 = graph.pack_pos(1i32, 64i32, 1i32)
+    let b0_opt: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p0, COND_ENERGY, COND_TIER_ENDER)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p0, COND_FLUID, COND_TIER_ENHANCED)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p0, COND_ITEM, COND_TIER_ENDER)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p0, COND_REDSTONE, COND_TIER_BASIC)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p1, COND_ENERGY, COND_TIER_ENDER)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p1, COND_REDSTONE, COND_TIER_BASIC)
+    match b0_opt {
+        .Some(b0) => {
+            let _: i64 = ConduitWorld.insert_bundle_energy(mut st.conduits, b0, 10_000i64)
+            let _: bool = ConduitWorld.set_endpoint_with_target(
+                mut st.conduits,
+                b0,
+                endpoint_new(b0, graph.DIR_NORTH, COND_ITEM, EP_MODE_BOTH, 0u8, 0i16, 0u8, 2u8, 0u32),
+                EMH_TARGET_NONE,
+            )
+        },
+        .None => {},
+    }
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    // 4. Active Aversion Obelisk.
+    st.obelisks.obelisks.push(Obelisk {
+        kind: .Aversion,
+        dim: dim,
+        x: 6i32,
+        y: 64i32,
+        z: 0i32,
+        range: 32u8,
+        energy: 50_000i64,
+        active: true,
+        mob_filter_mask: 1u64,
+    })
+
+    // 5. Linked Dimensional Transceiver pair on energy channel "main".
+    let ch_main: TransceiverChannel = TransceiverChannel.named(.Energy, "main")
+    let tx_send: DimensionalTransceiver = DimensionalTransceiver.new(1u32, dim, 8i32, 64i32, 0i32)
+    tx_send.energy = 250_000i64
+    let _: bool = DimensionalTransceiver.add_send_channel(mut tx_send, ch_main)
+    let _: u64 = TransceiverNetwork.add(mut st.transceivers, move tx_send)
+
+    let tx_recv: DimensionalTransceiver = DimensionalTransceiver.new(2u32, dim, 16i32, 64i32, 0i32)
+    tx_recv.energy = 50_000i64
+    let _: bool = DimensionalTransceiver.add_recv_channel(mut tx_recv, ch_main)
+    let _: u64 = TransceiverNetwork.add(mut st.transceivers, move tx_recv)
+
+    st.tx_view.active_tab = EIO_GUI_TX_ENERGY
+    st.tx_view.send_channels.push("main")
+    st.tx_view.recv_channels.push("main")
+
+    // 6. Public Travel Anchors.
+    st.travel_anchors.push(TravelAnchor.new(1u32, dim, 0i32, 64i32, -4i32, "Base", 0u64, 0u64, .Public))
+    st.travel_anchors.push(TravelAnchor.new(2u32, dim, 16i32, 64i32, -4i32, "Power", 0u64, 0u64, .Public))
+
+    st.selected_block_pos = graph.pack_pos(0i32, 64i32, 0i32)
+    st.selected_dim = dim
+    st.selected_index = 0u64
+    st.player_xp_points = xp_points_for_level(15i32)
+    st
+}
+
+/// Opens `scr` on `st`.
+pub fn open_screen(mut st: EnderIoModState, scr: EioActiveScreen) {
+    st.active_screen = scr
+}
+
+/// Closes any open screen on `st`, restoring `EioActiveScreen.None`.
+pub fn close_screen(mut st: EnderIoModState) {
+    st.active_screen = .None
+}
+
+/// Cycles `mask` across the canonical Yeta Wrench display modes
+/// (`All -> Energy -> Fluid -> Item -> Redstone -> All`), reversing when `reverse` is `true`.
+/// Any unrecognized custom bitmask resets cleanly to `YETA_MASK_ALL`.
+priv fn emh_step_yeta_mask(mask: u8, reverse: bool) -> u8 {
+    if !reverse {
+        if mask == YETA_MASK_ALL {
+            COND_BIT_ENERGY
+        } else if mask == COND_BIT_ENERGY {
+            COND_BIT_FLUID
+        } else if mask == COND_BIT_FLUID {
+            COND_BIT_ITEM
+        } else if mask == COND_BIT_ITEM {
+            COND_BIT_REDSTONE
+        } else {
+            YETA_MASK_ALL
+        }
+    } else {
+        if mask == YETA_MASK_ALL {
+            COND_BIT_REDSTONE
+        } else if mask == COND_BIT_REDSTONE {
+            COND_BIT_ITEM
+        } else if mask == COND_BIT_ITEM {
+            COND_BIT_FLUID
+        } else if mask == COND_BIT_FLUID {
+            COND_BIT_ENERGY
+        } else {
+            YETA_MASK_ALL
+        }
+    }
+}
+
+/// Advances all Ender IO server subsystems by one deterministic tick:
+/// 1. Increments `st.tick` and syncs `st.env.tick`.
+/// 2. Steps all machines (`step_machines`) and finalizes capacitor bank rolling averages.
+/// 3. Rebuilds dirty conduit topology and ticks redstone, energy, item, and fluid transfers.
+/// 4. Deducts upkeep on active obelisks and steps impulse hoppers.
+/// 5. Steps the dimensional transceiver network and records `st.last_transceiver_stats`.
+pub fn on_server_tick(mut st: EnderIoModState) {
+    st.tick += 1u64
+    st.env.tick = st.tick
+
+    step_machines(mut st.world.machines, st.recipes, st.env, mut st.rng)
+    CapacitorBankPool.end_tick_all(mut st.world.banks)
+
+    if st.conduits.dirty {
+        let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    }
+    let _: u32 = ConduitWorld.tick_redstone(
+        mut st.conduits,
+        mut st.conduit_redstone_inputs.view_of_mut(),
+    )
+    let _: i64 = ConduitWorld.tick_energy_transfers(
+        mut st.conduits,
+        mut st.world.machines.energy.view_of_mut(),
+        st.world.machines.energy_cap.view_of(),
+    )
+    let _: i64 = ConduitWorld.tick_item_transfers(
+        mut st.conduits,
+        mut st.conduit_item_invs.view_of_mut(),
+    )
+    let _: i64 = ConduitWorld.tick_fluid_transfers(
+        mut st.conduits,
+        mut st.conduit_fluid_tanks.view_of_mut(),
+    )
+
+    let ob_len: u64 = st.obelisks.obelisks.len()
+    let oi: u64 = 0u64
+    while oi < ob_len {
+        let _: bool = Obelisk.tick_upkeep(mut st.obelisks.obelisks[oi])
+        oi += 1u64
+    }
+    let hop_len: u64 = st.obelisks.hoppers.len()
+    let hi: u64 = 0u64
+    while hi < hop_len {
+        let _: bool = ImpulseHopper.step(mut st.obelisks.hoppers[hi])
+        hi += 1u64
+    }
+
+    st.last_transceiver_stats = TransceiverNetwork.tick(mut st.transceivers)
+}
+
+/// Handles per-tick client input via `marrow.Host`:
+/// - `KEY_ESCAPE` closes any active screen and regrabs the cursor.
+/// - `YETA_TOGGLE_KEY` (`KEY_Y`, with `Shift` to reverse) cycles `st.yeta_wrench_mask`
+///   when no screen is open.
+pub fn on_client_tick(mut st: EnderIoModState) needs { marrow.Host } {
+    if st.active_screen != .None && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+        close_screen(mut st)
+        marrow.Host.cursor(true)
+        return
+    }
+    if st.active_screen == .None && marrow.Host.tapped(YETA_TOGGLE_KEY) {
+        let reverse: bool = (marrow.Host.key_mods() & marrow.MOD_SHIFT) != 0u8
+        st.yeta_wrench_mask = emh_step_yeta_mask(st.yeta_wrench_mask, reverse)
+    }
+}
+
+/// Returns normalized progress in `[0.0, 1.0]` for `(progress, progress_max)`.
+priv fn emh_progress01(progress: i32, progress_max: i32) -> f32 {
+    if progress <= 0i32 || progress_max <= 0i32 {
+        return 0.0f32
+    }
+    std.num.clamp<f32>(progress.to_f32() / progress_max.to_f32(), 0.0f32, 1.0f32)
+}
+
+/// Returns the packed item key for an installed capacitor tier (`0` when absent).
+priv fn emh_cap_item_key(kind: CapKind) -> u64 {
+    match kind {
+        .None => 0u64,
+        _ => resource.key_new(.Item, cap_kind_id(kind), 0u32).bits,
+    }
+}
+
+/// Returns the packed item key for an active grinding ball (`0` when absent).
+priv fn emh_ball_item_key(ball: GrindingBall) -> u64 {
+    if !GrindingBall.is_active(ball) {
+        return 0u64
+    }
+    let id: u32 = if ball.max_durability == EMH_BALL_DUR_DARK_STEEL {
+        ID_BALL_DARK_STEEL
+    } else if ball.max_durability == EMH_BALL_DUR_END_STEEL {
+        ID_BALL_END_STEEL
+    } else if ball.max_durability == EMH_BALL_DUR_SOULARIUM {
+        ID_BALL_SOULARIUM
+    } else {
+        ID_BALL_FLINT
+    }
+    resource.key_new(.Item, id, 0u32).bits
+}
+
+/// Maps `IoMode` to its `kit_vanilla.SIDE_*` display discriminant.
+priv fn emh_io_to_side(mode: IoMode) -> u8 {
+    match mode {
+        .Pull => kit_vanilla.SIDE_IN,
+        .Push => kit_vanilla.SIDE_OUT,
+        .PullPush => kit_vanilla.SIDE_BOTH,
+        _ => kit_vanilla.SIDE_NONE,
+    }
+}
+
+/// Maps a `kit_vanilla.SIDE_*` discriminant back to `IoMode`.
+priv fn emh_side_to_io(side: u8) -> IoMode {
+    if side == kit_vanilla.SIDE_IN {
+        .Pull
+    } else if side == kit_vanilla.SIDE_OUT {
+        .Push
+    } else if side == kit_vanilla.SIDE_BOTH {
+        .PullPush
+    } else {
+        .None
+    }
+}
+
+/// Converts a `ConduitBundle.type_mask` (`COND_BIT_*`) into `ConduitGuiView.bundle_mask`
+/// (`EIO_GUI_TAB_*` bit order).
+priv fn emh_cond_mask_to_gui_mask(type_mask: u8) -> u8 {
+    let out: u8 = 0u8
+    if (type_mask & COND_BIT_ITEM) != 0u8 {
+        out = out | (1u8 << EIO_GUI_TAB_ITEM)
+    }
+    if (type_mask & COND_BIT_FLUID) != 0u8 {
+        out = out | (1u8 << EIO_GUI_TAB_FLUID)
+    }
+    if (type_mask & COND_BIT_ENERGY) != 0u8 {
+        out = out | (1u8 << EIO_GUI_TAB_ENERGY)
+    }
+    if (type_mask & COND_BIT_REDSTONE) != 0u8 {
+        out = out | (1u8 << EIO_GUI_TAB_REDSTONE)
+    }
+    out
+}
+
+/// Maps a `ConduitGuiView.active_tab` (`EIO_GUI_TAB_*`) to its `COND_*` conduit type.
+priv fn emh_gui_tab_to_cond_type(tab: u8) -> u8 {
+    if tab == EIO_GUI_TAB_ITEM {
+        COND_ITEM
+    } else if tab == EIO_GUI_TAB_FLUID {
+        COND_FLUID
+    } else if tab == EIO_GUI_TAB_ENERGY {
+        COND_ENERGY
+    } else if tab == EIO_GUI_TAB_REDSTONE {
+        COND_REDSTONE
+    } else {
+        COND_ITEM
+    }
+}
+
+/// Converts an `EP_RS_*` endpoint redstone mode to `kit_vanilla.REDSTONE_*`.
+priv fn emh_ep_rs_to_gui(rs: u8) -> u8 {
+    if rs == EP_RS_HIGH {
+        kit_vanilla.REDSTONE_HIGH
+    } else if rs == EP_RS_LOW {
+        kit_vanilla.REDSTONE_LOW
+    } else {
+        kit_vanilla.REDSTONE_IGNORE
+    }
+}
+
+/// Converts a `kit_vanilla.REDSTONE_*` mode to `EP_RS_*`.
+priv fn emh_gui_rs_to_ep(rs: u8) -> u8 {
+    if rs == kit_vanilla.REDSTONE_HIGH {
+        EP_RS_HIGH
+    } else if rs == kit_vanilla.REDSTONE_LOW {
+        EP_RS_LOW
+    } else {
+        EP_RS_ALWAYS
+    }
+}
+
+/// Maps a `TransceiverGuiView.active_tab` (`EIO_GUI_TX_*`) to `TransceiverChannelKind`.
+priv fn emh_tx_tab_to_kind(tab: u8) -> TransceiverChannelKind {
+    if tab == EIO_GUI_TX_FLUID {
+        .Fluid
+    } else if tab == EIO_GUI_TX_ENERGY {
+        .Energy
+    } else {
+        .Item
+    }
+}
+
+/// Finds the machine of `want` kind at `(dim, packed_pos)`, falling back to the first
+/// matching machine of that kind if none occupies the selected block.
+priv fn emh_find_machine(pool: MachinePool, want: MachineKind, dim: i32, packed_pos: u64) -> Option<u64> {
+    let (sx, sy, sz): (i32, i32, i32) = graph.unpack_pos(packed_pos)
+    let n: u64 = pool.kind.len()
+    let i: u64 = 0u64
+    let first: Option<u64> = .None
+    while i < n {
+        if pool.kind[i] == want {
+            if first is .None {
+                first = .Some(i)
+            }
+            if pool.dim[i] == dim && pool.pos_x[i] == sx && pool.pos_y[i] == sy && pool.pos_z[i] == sz {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    first
+}
+
+/// Finds the alive conduit bundle at `(dim, packed_pos)`, falling back to the first
+/// alive bundle in `w` if none occupies the selected block.
+priv fn emh_find_bundle(w: ConduitWorld, dim: i32, packed_pos: u64) -> Option<u32> {
+    match ConduitWorld.bundle_index_at(w, dim, packed_pos) {
+        .Some(bidx) => {
+            if bundle_is_alive(w.bundles[bidx.to_u64()]) {
+                return .Some(bidx)
+            }
+        },
+        .None => {},
+    }
+    let n: u64 = w.bundles.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bundle_is_alive(w.bundles[i]) {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the capacitor bank cluster at `selected_index`, falling back to index `0`.
+priv fn emh_find_bank(pool: CapacitorBankPool, selected_index: u64) -> Option<u64> {
+    if selected_index < pool.clusters.len() {
+        return .Some(selected_index)
+    }
+    if pool.clusters.len() > 0u64 {
+        return .Some(0u64)
+    }
+    .None
+}
+
+/// Finds the transceiver node at `(dim, packed_pos)`, falling back to index `0`.
+priv fn emh_find_transceiver(net: TransceiverNetwork, dim: i32, packed_pos: u64) -> Option<u64> {
+    let (sx, sy, sz): (i32, i32, i32) = graph.unpack_pos(packed_pos)
+    let n: u64 = net.nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if net.nodes[i].dim == dim && net.nodes[i].x == sx && net.nodes[i].y == sy && net.nodes[i].z == sz {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if n > 0u64 {
+        return .Some(0u64)
+    }
+    .None
+}
+
+/// Renders the Alloy Smelter screen from `st` and writes back any user changes.
+priv fn emh_render_alloy(mut st: EnderIoModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: AlloyGuiView = AlloyGuiView.empty()
+    let found: Option<u64> = emh_find_machine(
+        st.world.machines,
+        .AlloySmelter,
+        st.selected_dim,
+        st.selected_block_pos,
+    )
+    match found {
+        .Some(idx) => {
+            let s: u64 = 0u64
+            while s < 3u64 {
+                let stk: resource.ResourceStack = MachinePool.get_input(st.world.machines, idx, s)
+                view.input_keys[s] = stk.key.bits
+                view.input_amounts[s] = stk.amount
+                s += 1u64
+            }
+            let out_stk: resource.ResourceStack = MachinePool.get_output(st.world.machines, idx, 0u64)
+            view.output_key = out_stk.key.bits
+            view.output_amount = out_stk.amount
+            let p01: f32 = emh_progress01(
+                st.world.machines.progress[idx],
+                st.world.machines.progress_max[idx],
+            )
+            view.burn01 = [p01, p01, p01]
+            let sub: u8 = st.world.machines.sub_mode[idx]
+            view.mode = if sub < EIO_GUI_ALLOY_MODE_COUNT { sub } else { EIO_GUI_ALLOY_ALL }
+            view.capacitor_key = emh_cap_item_key(st.world.machines.cap_slot[idx].kind)
+            view.energy = st.world.machines.energy[idx]
+            view.energy_cap = st.world.machines.energy_cap[idx]
+            view.redstone_mode = redstone_mode_to_u8(st.world.machines.redstone_mode[idx])
+            let f: u8 = 0u8
+            while f < FACE_COUNT {
+                let io: IoMode = io_config_get(st.world.machines.io_config[idx], f)
+                view.io_modes[f.to_u64()] = emh_io_to_side(io)
+                f += 1u8
+            }
+        },
+        .None => {},
+    }
+
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, ALLOY_GUI_W, ALLOY_GUI_H)
+    let ev: AlloyGuiEvent = render_alloy_smelter_gui(mut ctx, th, mut view, ox, oy)
+
+    match found {
+        .Some(idx) => {
+            if ev.changed {
+                if ev.mode_changed {
+                    match alloy_mode_from_u8(view.mode) {
+                        .Some(m) => MachinePool.set_alloy_mode(mut st.world.machines, idx, m),
+                        .None => {},
+                    }
+                }
+                if ev.redstone_changed {
+                    match redstone_mode_from_u8(view.redstone_mode) {
+                        .Some(r) => {
+                            st.world.machines.redstone_mode[idx] = r
+                        },
+                        .None => {},
+                    }
+                }
+                if ev.io_face_clicked >= 0i32 && ev.io_face_clicked < 6i32 {
+                    let fu: u64 = ev.io_face_clicked.to_u64()
+                    MachinePool.set_face_io(
+                        mut st.world.machines,
+                        idx,
+                        ev.io_face_clicked.to_u8(),
+                        emh_side_to_io(view.io_modes[fu]),
+                    )
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Renders the 4-in-1 Conduit Bundle screen from `st` and writes back endpoint edits.
+priv fn emh_render_conduit(mut st: EnderIoModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let found: Option<u32> = emh_find_bundle(st.conduits, st.selected_dim, st.selected_block_pos)
+    let active_ct: u8 = COND_ITEM
+    let active_face: u8 = if st.conduit_view.selected_face < FACE_COUNT {
+        st.conduit_view.selected_face
+    } else {
+        0u8
+    }
+    let prev_filter_id: u32 = 0u32
+    let prev_rs_ch: u8 = 0u8
+
+    match found {
+        .Some(bidx) => {
+            let b: ConduitBundle = st.conduits.bundles[bidx.to_u64()]
+            let gmask: u8 = emh_cond_mask_to_gui_mask(b.type_mask)
+            let mask: u8 = if gmask != 0u8 { gmask } else { EIO_GUI_BUNDLE_ALL }
+            st.conduit_view.bundle_mask = mask
+
+            let tab: u8 = st.conduit_view.active_tab
+            if tab >= EIO_GUI_TAB_COUNT || (mask & (1u8 << tab)) == 0u8 {
+                let first: u8 = 0u8
+                while first < EIO_GUI_TAB_COUNT && (mask & (1u8 << first)) == 0u8 {
+                    first += 1u8
+                }
+                tab = if first < EIO_GUI_TAB_COUNT { first } else { EIO_GUI_TAB_ITEM }
+                st.conduit_view.active_tab = tab
+            }
+
+            active_ct = emh_gui_tab_to_cond_type(tab)
+            st.conduit_view.selected_face = active_face
+            st.conduit_view.tier = bundle_get_tier(b, active_ct)
+            st.conduit_view.connected_faces = bundle_face_mask(b, active_ct)
+
+            match ConduitWorld.get_endpoint(st.conduits, bidx, active_face, active_ct) {
+                .Some(ep) => {
+                    st.conduit_view.insert_enabled = ep_can_insert(ep)
+                    st.conduit_view.extract_enabled = ep_can_extract(ep)
+                    st.conduit_view.insert_channel = ep.channel
+                    st.conduit_view.extract_channel = ep.channel
+                    st.conduit_view.priority = ep.priority
+                    st.conduit_view.round_robin = ep_is_rr(ep)
+                    st.conduit_view.self_feed = ep_is_self_feed(ep)
+                    let rsg: u8 = emh_ep_rs_to_gui(ep_rs_mode(ep))
+                    st.conduit_view.insert_redstone = rsg
+                    st.conduit_view.extract_redstone = rsg
+                    st.conduit_view.speed_upgrades = ep.speed_upg
+                    prev_filter_id = ep.filter_id
+                    prev_rs_ch = ep_rs_channel(ep)
+                },
+                .None => {
+                    st.conduit_view.insert_enabled = false
+                    st.conduit_view.extract_enabled = false
+                    st.conduit_view.priority = 0i16
+                    st.conduit_view.round_robin = false
+                    st.conduit_view.self_feed = false
+                    st.conduit_view.insert_redstone = kit_vanilla.REDSTONE_IGNORE
+                    st.conduit_view.extract_redstone = kit_vanilla.REDSTONE_IGNORE
+                    st.conduit_view.speed_upgrades = 0u8
+                },
+            }
+
+            st.conduit_view.redstone_signal = ConduitWorld.redstone_signal_at(
+                st.conduits,
+                bidx,
+                st.conduit_view.extract_channel & 0x0Fu8,
+            )
+        },
+        .None => {},
+    }
+
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, CONDUIT_GUI_W, CONDUIT_GUI_H)
+    let ev: ConduitGuiEvent = render_conduit_gui(mut ctx, th, mut st.conduit_view, ox, oy)
+
+    match found {
+        .Some(bidx) => {
+            if ev.changed && !ev.tab_changed && !ev.face_changed {
+                let mode: u8 = if st.conduit_view.insert_enabled && st.conduit_view.extract_enabled {
+                    EP_MODE_BOTH
+                } else if st.conduit_view.insert_enabled {
+                    EP_MODE_IN
+                } else if st.conduit_view.extract_enabled {
+                    EP_MODE_OUT
+                } else {
+                    EP_MODE_NONE
+                }
+                let ch: u8 = if st.conduit_view.extract_enabled {
+                    st.conduit_view.extract_channel
+                } else {
+                    st.conduit_view.insert_channel
+                }
+                let rsg: u8 = if st.conduit_view.extract_enabled {
+                    st.conduit_view.extract_redstone
+                } else {
+                    st.conduit_view.insert_redstone
+                }
+                let flags: u8 = ep_rs_flags(emh_gui_rs_to_ep(rsg), prev_rs_ch)
+                    | (if st.conduit_view.round_robin { EP_FLAG_RR } else { 0u8 })
+                    | (if st.conduit_view.self_feed { EP_FLAG_SELF_FEED } else { 0u8 })
+                let updated: FaceConduitEndpoint = endpoint_new(
+                    bidx,
+                    active_face,
+                    active_ct,
+                    mode,
+                    ch,
+                    st.conduit_view.priority,
+                    flags,
+                    st.conduit_view.speed_upgrades,
+                    prev_filter_id,
+                )
+                let _: bool = ConduitWorld.set_endpoint(mut st.conduits, bidx, updated)
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Renders the SAG Mill screen from `st` and writes back redstone changes.
+priv fn emh_render_sag_mill(mut st: EnderIoModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: SagMillGuiView = SagMillGuiView.empty()
+    let found: Option<u64> = emh_find_machine(
+        st.world.machines,
+        .SagMill,
+        st.selected_dim,
+        st.selected_block_pos,
+    )
+    match found {
+        .Some(idx) => {
+            let in_stk: resource.ResourceStack = MachinePool.get_input(st.world.machines, idx, 0u64)
+            view.input_key = in_stk.key.bits
+            view.input_amount = in_stk.amount
+            let s: u64 = 0u64
+            while s < 4u64 {
+                let os: resource.ResourceStack = MachinePool.get_output(st.world.machines, idx, s)
+                view.output_keys[s] = os.key.bits
+                view.output_amounts[s] = os.amount
+                s += 1u64
+            }
+            let ball: GrindingBall = st.world.machines.ball[idx]
+            if GrindingBall.is_active(ball) {
+                view.ball_key = emh_ball_item_key(ball)
+                view.ball_amount = 1i64
+                view.ball_durability = ball.durability
+                view.ball_max_durability = ball.max_durability
+            }
+            view.progress01 = emh_progress01(
+                st.world.machines.progress[idx],
+                st.world.machines.progress_max[idx],
+            )
+            view.capacitor_key = emh_cap_item_key(st.world.machines.cap_slot[idx].kind)
+            view.energy = st.world.machines.energy[idx]
+            view.energy_cap = st.world.machines.energy_cap[idx]
+            view.redstone_mode = redstone_mode_to_u8(st.world.machines.redstone_mode[idx])
+        },
+        .None => {},
+    }
+
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, SAG_GUI_W, SAG_GUI_H)
+    let ev: SagMillGuiEvent = render_sag_mill_gui(mut ctx, th, mut view, ox, oy)
+
+    match found {
+        .Some(idx) => {
+            if ev.changed {
+                match redstone_mode_from_u8(view.redstone_mode) {
+                    .Some(r) => {
+                        st.world.machines.redstone_mode[idx] = r
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Renders the Capacitor Bank multiblock screen from `st` and writes back I/O and redstone edits.
+priv fn emh_render_capbank(mut st: EnderIoModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: CapBankGuiView = CapBankGuiView.empty()
+    let found: Option<u64> = emh_find_bank(st.world.banks, st.selected_index)
+    match found {
+        .Some(idx) => {
+            let tier_io: i64 = CapacitorBankCluster.max_tier_io(st.world.banks.clusters[idx])
+            let avg_in: i64 = st.world.banks.clusters[idx].avg_in_fe_t
+            let avg_out: i64 = st.world.banks.clusters[idx].avg_out_fe_t
+            view.tier = bank_tier_to_u8(st.world.banks.clusters[idx].tier)
+            view.energy = st.world.banks.clusters[idx].energy
+            view.energy_cap = st.world.banks.clusters[idx].capacity
+            view.in_rate = avg_in
+            view.out_rate = avg_out
+            view.avg_rate = avg_in - avg_out
+            view.max_io = st.world.banks.clusters[idx].max_in
+            view.max_io_cap = tier_io
+            view.io_step = if tier_io >= 1_000i64 { tier_io / 10i64 } else { 100i64 }
+            view.input_redstone = redstone_mode_to_u8(st.world.banks.clusters[idx].input_rs)
+            view.output_redstone = redstone_mode_to_u8(st.world.banks.clusters[idx].output_rs)
+        },
+        .None => {},
+    }
+
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, CAPBANK_GUI_W, CAPBANK_GUI_H)
+    let ev: CapBankGuiEvent = render_capbank_gui(mut ctx, th, mut view, ox, oy)
+
+    match found {
+        .Some(idx) => {
+            if ev.changed {
+                if ev.max_io_changed {
+                    CapacitorBankCluster.set_limits(
+                        mut st.world.banks.clusters[idx],
+                        view.max_io,
+                        view.max_io,
+                    )
+                }
+                if ev.input_rs_changed {
+                    match redstone_mode_from_u8(view.input_redstone) {
+                        .Some(r) => {
+                            st.world.banks.clusters[idx].input_rs = r
+                        },
+                        .None => {},
+                    }
+                }
+                if ev.output_rs_changed {
+                    match redstone_mode_from_u8(view.output_redstone) {
+                        .Some(r) => {
+                            st.world.banks.clusters[idx].output_rs = r
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Renders the Experience Obelisk screen from `st` and applies any clicked XP transfer button.
+priv fn emh_render_xp_obelisk(mut st: EnderIoModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let view: XpObeliskGuiView = XpObeliskGuiView.empty()
+    let found: Option<u64> = emh_find_machine(
+        st.world.machines,
+        .XpObelisk,
+        st.selected_dim,
+        st.selected_block_pos,
+    )
+    match found {
+        .Some(idx) => {
+            let pts: i64 = st.world.machines.xp_points[idx]
+            let lvl: i32 = xp_level_from_points(pts)
+            let rem: i64 = xp_progress_points(pts)
+            let cap: i64 = xp_bar_cap(lvl)
+            view.stored_levels = lvl
+            view.stored_xp_points = pts
+            view.level_progress01 = if cap > 0i64 {
+                std.num.clamp<f32>(rem.to_f32() / cap.to_f32(), 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+        },
+        .None => {},
+    }
+    view.player_xp_points = st.player_xp_points
+    view.player_levels = xp_level_from_points(st.player_xp_points)
+
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, XP_GUI_W, XP_GUI_H)
+    let act: XpObeliskAction = render_xp_obelisk_gui(mut ctx, th, view, ox, oy)
+
+    match found {
+        .Some(idx) => {
+            match act {
+                .None => {},
+                .Add1 => {
+                    let moved: i64 = MachinePool.xp_store_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        1i32,
+                    )
+                    st.player_xp_points -= moved
+                },
+                .Add10 => {
+                    let moved: i64 = MachinePool.xp_store_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        10i32,
+                    )
+                    st.player_xp_points -= moved
+                },
+                .AddAll => {
+                    let moved: i64 = MachinePool.xp_store_points(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                    )
+                    st.player_xp_points -= moved
+                },
+                .Sub1 => {
+                    let moved: i64 = MachinePool.xp_retrieve_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        1i32,
+                    )
+                    st.player_xp_points = resource.sat_add_i64(st.player_xp_points, moved)
+                },
+                .Sub10 => {
+                    let moved: i64 = MachinePool.xp_retrieve_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        10i32,
+                    )
+                    st.player_xp_points = resource.sat_add_i64(st.player_xp_points, moved)
+                },
+                .SubAll => {
+                    let cur: i64 = st.world.machines.xp_points[idx]
+                    let moved: i64 = MachinePool.xp_retrieve_points(mut st.world.machines, idx, cur)
+                    st.player_xp_points = resource.sat_add_i64(st.player_xp_points, moved)
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Renders the Dimensional Transceiver screen from `st` and mirrors channel add/remove actions.
+priv fn emh_render_transceiver(mut st: EnderIoModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let found: Option<u64> = emh_find_transceiver(
+        st.transceivers,
+        st.selected_dim,
+        st.selected_block_pos,
+    )
+    match found {
+        .Some(idx) => {
+            st.tx_view.energy = st.transceivers.nodes[idx].energy
+            st.tx_view.energy_cap = st.transceivers.nodes[idx].energy_cap
+            st.tx_view.online = st.transceivers.nodes[idx].online
+        },
+        .None => {},
+    }
+
+    let prev_send: str = if st.tx_view.selected_send >= 0i32
+        && st.tx_view.selected_send.to_u64() < st.tx_view.send_channels.len()
+    {
+        st.tx_view.send_channels[st.tx_view.selected_send.to_u64()].clone()
+    } else {
+        ""
+    }
+    let prev_recv: str = if st.tx_view.selected_recv >= 0i32
+        && st.tx_view.selected_recv.to_u64() < st.tx_view.recv_channels.len()
+    {
+        st.tx_view.recv_channels[st.tx_view.selected_recv.to_u64()].clone()
+    } else {
+        ""
+    }
+
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, TX_GUI_W, TX_GUI_H)
+    let ev: TransceiverGuiEvent = render_transceiver_gui(mut ctx, th, mut st.tx_view, ox, oy)
+
+    match found {
+        .Some(idx) => {
+            let kind: TransceiverChannelKind = emh_tx_tab_to_kind(st.tx_view.active_tab)
+            if ev.add_send {
+                let _: bool = DimensionalTransceiver.add_send_channel(
+                    mut st.transceivers.nodes[idx],
+                    TransceiverChannel.named(kind, st.tx_view.draft_name),
+                )
+            }
+            if ev.remove_send && prev_send.len() > 0u64 {
+                let _: bool = DimensionalTransceiver.remove_send_channel(
+                    mut st.transceivers.nodes[idx],
+                    TransceiverChannel.named(kind, prev_send),
+                )
+            }
+            if ev.add_recv {
+                let _: bool = DimensionalTransceiver.add_recv_channel(
+                    mut st.transceivers.nodes[idx],
+                    TransceiverChannel.named(kind, st.tx_view.draft_name),
+                )
+            }
+            if ev.remove_recv && prev_recv.len() > 0u64 {
+                let _: bool = DimensionalTransceiver.remove_recv_channel(
+                    mut st.transceivers.nodes[idx],
+                    TransceiverChannel.named(kind, prev_recv),
+                )
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Dispatches the currently active `kit_vanilla` Ender IO screen into `ctx`.
+///
+/// Emits zero instances and zero UI nodes when `st.active_screen == EioActiveScreen.None`.
+pub fn on_hud_2d(mut st: EnderIoModState, mut ctx: ui.UiContext) {
+    if st.active_screen == .None {
+        return
+    }
+    if ctx.owner_mod.len() == 0u64 {
+        ui.set_owner_mod(mut ctx, "enderio")
+    }
+    let th: kit_vanilla.VanillaTheme = if st.dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+    match st.active_screen {
+        .None => {},
+        .AlloySmelter => emh_render_alloy(mut st, mut ctx, th),
+        .Conduit => emh_render_conduit(mut st, mut ctx, th),
+        .SagMill => emh_render_sag_mill(mut st, mut ctx, th),
+        .CapBank => emh_render_capbank(mut st, mut ctx, th),
+        .XpObelisk => emh_render_xp_obelisk(mut st, mut ctx, th),
+        .Transceiver => emh_render_transceiver(mut st, mut ctx, th),
+    }
+}
