@@ -81,9 +81,11 @@ export interface DocBlock {
   steps?: DocStep[];
 }
 
+export type DocGroup = "Start" | "Content" | "World" | "Systems" | "Test & ship";
+
 export interface DocPage {
   slug: string;
-  group: "Start" | "Build one thing" | "Test & ship" | "Deep dive";
+  group: DocGroup | "Build one thing" | "Deep dive";
   title: string;
   short: string;
   readTime: string;

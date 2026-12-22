@@ -1,0 +1,1528 @@
+namespace kit_studio
+
+// Authentic dark-slate Minecraft-native widget implementations.
+// Every emitted rectangle uses `radius_px = 0u8` and integer-snapped coordinates.
+
+priv const MAX_SPARK_BARS: u64 = 256u64
+priv const PALETTE_MAX_W: f32 = 380.0f32
+priv const PALETTE_MIN_W: f32 = 160.0f32
+priv const PALETTE_MAX_ROWS: u64 = 8u64
+priv const PALETTE_SEARCH_H: f32 = 24.0f32
+priv const MOD_RELOAD_W: f32 = 44.0f32
+priv const MOD_RELOAD_H: f32 = 18.0f32
+priv const MOD_SCROLL_W: f32 = 6.0f32
+priv const MOD_CTRL_GAP: f32 = 4.0f32
+priv const MOD_WELL_PAD: f32 = 2.0f32
+
+// ---------------------------------------------------------------------------
+// Internal geometry, color, and string helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_high_contrast(th: StudioTheme) -> bool {
+    let r: u32 = (th.tokens.border_outer >> 24u32) & 0xFFu32
+    let g: u32 = (th.tokens.border_outer >> 16u32) & 0xFFu32
+    let b: u32 = (th.tokens.border_outer >> 8u32) & 0xFFu32
+    r >= 0xC0u32 && g >= 0xC0u32 && b >= 0xC0u32
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn snap_f32(v: f32) -> f32 {
+    std.f32.round(finite_or(v, 0.0f32))
+}
+
+priv fn floor_f32(v: f32) -> f32 {
+    std.f32.floor(finite_or(v, 0.0f32))
+}
+
+priv fn clamp01(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        0.0f32
+    } else if v >= 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+priv fn to_mrect(r: layout.Rect) -> marrow.Rect {
+    marrow.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+priv fn snap_lrect(r: layout.Rect) -> layout.Rect {
+    layout.snap_rect(layout.rect(
+        finite_or(r.x, 0.0f32),
+        finite_or(r.y, 0.0f32),
+        max_f32(finite_or(r.w, 0.0f32), 0.0f32),
+        max_f32(finite_or(r.h, 0.0f32), 0.0f32),
+    ))
+}
+
+priv fn with_alpha(rgba: u32, alpha: u8) -> u32 {
+    (rgba & 0xFFFFFF00u32) | alpha.to_u32()
+}
+
+priv fn scale_rgb(rgba: u32, num255: u32) -> u32 {
+    let r: u32 = (((rgba >> 24u32) & 0xFFu32) * num255) / 255u32
+    let g: u32 = (((rgba >> 16u32) & 0xFFu32) * num255) / 255u32
+    let b: u32 = (((rgba >> 8u32) & 0xFFu32) * num255) / 255u32
+    let a: u32 = rgba & 0xFFu32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+priv fn lighten_rgb(rgba: u32, add: u32) -> u32 {
+    let r0: u32 = ((rgba >> 24u32) & 0xFFu32) + add
+    let g0: u32 = ((rgba >> 16u32) & 0xFFu32) + add
+    let b0: u32 = ((rgba >> 8u32) & 0xFFu32) + add
+    let r: u32 = if r0 > 255u32 { 255u32 } else { r0 }
+    let g: u32 = if g0 > 255u32 { 255u32 } else { g0 }
+    let b: u32 = if b0 > 255u32 { 255u32 } else { b0 }
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | (rgba & 0xFFu32)
+}
+
+priv fn blend_over(base: u32, fg: u32, weight255: u32) -> u32 {
+    let inv: u32 = 255u32 - weight255
+    let br: u32 = (base >> 24u32) & 0xFFu32
+    let bg: u32 = (base >> 16u32) & 0xFFu32
+    let bb: u32 = (base >> 8u32) & 0xFFu32
+    let fr: u32 = (fg >> 24u32) & 0xFFu32
+    let fg_c: u32 = (fg >> 16u32) & 0xFFu32
+    let fb: u32 = (fg >> 8u32) & 0xFFu32
+    let r: u32 = (br * inv + fr * weight255) / 255u32
+    let g: u32 = (bg * inv + fg_c * weight255) / 255u32
+    let b: u32 = (bb * inv + fb * weight255) / 255u32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xFFu32
+}
+
+priv fn to_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn contains_ascii_icase(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hb.len() {
+        return false
+    }
+    let start: u64 = 0u64
+    let limit: u64 = hb.len() - nlen
+    while start <= limit {
+        let j: u64 = 0u64
+        while j < nlen && to_ascii_lower(hb[start + j]) == to_ascii_lower(nb[j]) {
+            j += 1u64
+        }
+        if j == nlen {
+            return true
+        }
+        start += 1u64
+    }
+    false
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+priv fn qualify_id(owner_mod: str, id: str) -> str {
+    if owner_mod.len() == 0u64 {
+        return id.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(owner_mod.len() + id.len() + 5u64)
+    b.push_str("mod:")
+    b.push_str(owner_mod)
+    b.push_byte('/')
+    b.push_str(id)
+    bytes_to_str(b)
+}
+
+priv fn max_chars_for_width(max_w: f32) -> u64 {
+    if !(max_w > 0.0f32) || !(ui.FONT_ADVANCE_X > 0.0f32) {
+        return 0u64
+    }
+    floor_f32(max_w / ui.FONT_ADVANCE_X).to_u64()
+}
+
+priv fn truncate_head(s: str, max_w: f32) -> str {
+    let cap: u64 = max_chars_for_width(max_w)
+    if cap == 0u64 {
+        return ""
+    }
+    let raw: [u8] = s
+    let chars: u64 = text.utf8_char_count(raw)
+    if chars <= cap {
+        return s.clone()
+    }
+    if cap <= 2u64 {
+        return text.utf8_truncate_bytes(s, cap)
+    }
+    let keep: u64 = cap - 2u64
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < raw.len() && count < keep {
+        pos = text.utf8_next_boundary(raw, pos)
+        count += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pos + 2u64)
+    out.push_str(s[0u64..pos])
+    out.push_str("..")
+    bytes_to_str(out)
+}
+
+priv fn truncate_tail(s: str, max_w: f32) -> str {
+    let cap: u64 = max_chars_for_width(max_w)
+    if cap == 0u64 {
+        return ""
+    }
+    let raw: [u8] = s
+    let chars: u64 = text.utf8_char_count(raw)
+    if chars <= cap {
+        return s.clone()
+    }
+    let skip: u64 = chars - cap
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < raw.len() && count < skip {
+        pos = text.utf8_next_boundary(raw, pos)
+        count += 1u64
+    }
+    s[pos..raw.len()].clone()
+}
+
+priv fn format_mod_timing(traps: u32, last_us: u32) -> str {
+    if traps > 0u32 {
+        "${traps}t ${last_us}us"
+    } else {
+        "${last_us}us"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal UI tree & synthetic input bridge helpers
+// ---------------------------------------------------------------------------
+
+priv fn pop_last_node(mut ctx: ui.UiContext) -> bool {
+    if ctx.nodes.len() == 0u64 {
+        return false
+    }
+    try {
+        let _: ui.UiNode = ctx.nodes.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn node_visible(ctx: ui.UiContext, r: marrow.Rect) -> bool {
+    let vw: f32 = ctx.width.to_f32()
+    let vh: f32 = ctx.height.to_f32()
+    r.w > 0.0f32
+        && r.h > 0.0f32
+        && r.x < vw
+        && r.y < vh
+        && r.x + r.w > 0.0f32
+        && r.y + r.h > 0.0f32
+}
+
+@derive(Copy)
+priv struct NodeState {
+    pub value: f32
+    pub checked: bool
+    pub focused: bool
+}
+
+priv fn push_node(
+    mut ctx: ui.UiContext,
+    id: str,
+    role: marrow.UiRole,
+    label: str,
+    state: NodeState,
+    bounds: layout.Rect,
+) {
+    let mr: marrow.Rect = to_mrect(bounds)
+    ctx.nodes.push(ui.UiNode {
+        id: qualify_id(ctx.owner_mod, id)
+        role
+        owner_mod: ctx.owner_mod.clone()
+        label: label.clone()
+        value: finite_or(state.value, 0.0f32)
+        checked: state.checked
+        enabled: true
+        focused: state.focused
+        visible: node_visible(ctx, mr)
+        bounds: mr
+    })
+}
+
+// Drains any queued `ui.inject_click` for `id` with zero emitted GPU instances
+// and zero clip slots, delegating to `ui.button` / `ui.tab` on a zero-sized rect.
+priv fn poll_injected_click(mut ctx: ui.UiContext, id: str, role: marrow.UiRole) -> bool {
+    let zero: marrow.Rect = marrow.Rect { x: -100000.0f32, y: -100000.0f32, w: 0.0f32, h: 0.0f32 }
+    let clicked: bool = match role {
+        .Tab => ui.tab(mut ctx, id, "", false, zero),
+        _ => ui.button(mut ctx, id, "", zero),
+    }
+    let _: bool = pop_last_node(mut ctx)
+    clicked
+}
+
+// Drains any queued `ui.inject_text` for `id` without drawing a rounded SDF box.
+// Call `poll_injected_click` beforehand so a pending click cannot trigger focus.
+priv fn poll_injected_text(mut ctx: ui.UiContext, id: str) -> Option<str> {
+    let saved_focus: str = ctx.focused_id.clone()
+    let saved_clicked: bool = ctx.mouse_clicked
+    let sentinel: str = "\x01"
+    ctx.focused_id = sentinel.clone()
+    ctx.mouse_clicked = false
+    let zero: marrow.Rect = marrow.Rect { x: -100000.0f32, y: -100000.0f32, w: 0.0f32, h: 0.0f32 }
+    let out: str = ui.input(mut ctx, id, "", zero)
+    let _: bool = pop_last_node(mut ctx)
+    let got_override: bool = ctx.focused_id != sentinel
+    ctx.focused_id = saved_focus
+    ctx.mouse_clicked = saved_clicked
+    if got_override {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal crisp pixel-grid drawing helpers (radius_px = 0u8 strictly)
+// ---------------------------------------------------------------------------
+
+priv fn fill_sharp(mut ctx: ui.UiContext, x: f32, y: f32, w: f32, h: f32, rgba: u32) {
+    if !(w > 0.0f32) || !(h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    ui.rect_fill(mut ctx, marrow.Rect { x, y, w, h }, rgba, 0u8)
+}
+
+priv fn draw_frame_1px(mut ctx: ui.UiContext, r: layout.Rect, rgba: u32) {
+    if !(r.w >= 1.0f32) || !(r.h >= 1.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    fill_sharp(mut ctx, r.x, r.y, r.w, 1.0f32, rgba)
+    if r.h > 1.0f32 {
+        fill_sharp(mut ctx, r.x, r.y + r.h - 1.0f32, r.w, 1.0f32, rgba)
+    }
+    if r.h > 2.0f32 {
+        fill_sharp(mut ctx, r.x, r.y + 1.0f32, 1.0f32, r.h - 2.0f32, rgba)
+        if r.w > 1.0f32 {
+            fill_sharp(mut ctx, r.x + r.w - 1.0f32, r.y + 1.0f32, 1.0f32, r.h - 2.0f32, rgba)
+        }
+    }
+}
+
+priv fn draw_bevel_1px(mut ctx: ui.UiContext, r: layout.Rect, fill: u32, tl: u32, br: u32) {
+    if !(r.w >= 1.0f32) || !(r.h >= 1.0f32) {
+        return
+    }
+    fill_sharp(mut ctx, r.x, r.y, r.w, r.h, fill)
+    fill_sharp(mut ctx, r.x, r.y, r.w, 1.0f32, tl)
+    if r.h > 1.0f32 {
+        fill_sharp(mut ctx, r.x, r.y + 1.0f32, 1.0f32, r.h - 1.0f32, tl)
+    }
+    if r.h > 1.0f32 {
+        fill_sharp(mut ctx, r.x, r.y + r.h - 1.0f32, r.w, 1.0f32, br)
+    }
+    if r.w > 1.0f32 && r.h > 2.0f32 {
+        fill_sharp(mut ctx, r.x + r.w - 1.0f32, r.y + 1.0f32, 1.0f32, r.h - 2.0f32, br)
+    }
+}
+
+priv fn draw_text_shadowed(mut ctx: ui.UiContext, content: str, x: f32, y: f32, rgba: u32) {
+    if content.len() == 0u64 || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    ui.draw_rich_text(mut ctx, content, snap_f32(x), snap_f32(y), 1.0f32, rgba, true)
+}
+
+priv fn draw_slate_panel(mut ctx: ui.UiContext, th: StudioTheme, r: layout.Rect) {
+    let sr: layout.Rect = snap_lrect(r)
+    if layout.rect_is_empty(sr) {
+        return
+    }
+    ui.draw_nine_slice(mut ctx, theme.SPR_PANEL_DARK, to_mrect(sr), COL_WHITE)
+    if is_high_contrast(th) {
+        draw_frame_1px(mut ctx, sr, th.tokens.border_outer)
+    }
+}
+
+priv fn draw_pixel_checkmark(mut ctx: ui.UiContext, x: f32, y: f32, rgba: u32) {
+    // Crisp 8x7 stepped pixel checkmark centered inside a 16x16 checkbox.
+    let shadow: u32 = 0x0A1A0EFFu32
+    fill_sharp(mut ctx, x + 4.0f32, y + 9.0f32, 2.0f32, 2.0f32, shadow)
+    fill_sharp(mut ctx, x + 6.0f32, y + 11.0f32, 2.0f32, 2.0f32, shadow)
+    fill_sharp(mut ctx, x + 8.0f32, y + 9.0f32, 2.0f32, 2.0f32, shadow)
+    fill_sharp(mut ctx, x + 10.0f32, y + 7.0f32, 2.0f32, 2.0f32, shadow)
+    fill_sharp(mut ctx, x + 12.0f32, y + 5.0f32, 1.0f32, 2.0f32, shadow)
+
+    fill_sharp(mut ctx, x + 3.0f32, y + 8.0f32, 2.0f32, 2.0f32, rgba)
+    fill_sharp(mut ctx, x + 5.0f32, y + 10.0f32, 2.0f32, 2.0f32, rgba)
+    fill_sharp(mut ctx, x + 7.0f32, y + 8.0f32, 2.0f32, 2.0f32, rgba)
+    fill_sharp(mut ctx, x + 9.0f32, y + 6.0f32, 2.0f32, 2.0f32, rgba)
+    fill_sharp(mut ctx, x + 11.0f32, y + 4.0f32, 1.0f32, 2.0f32, rgba)
+}
+
+// ---------------------------------------------------------------------------
+// Shared physical Minecraft-slate building blocks
+// ---------------------------------------------------------------------------
+
+/// Draws a dark-slate recessed inset well at `r` with a 1px top-left inner shadow
+/// and 1px bottom-right inner highlight (for lists, search fields, and gauges).
+pub fn recessed_well(mut ctx: ui.UiContext, th: StudioTheme, r: layout.Rect) {
+    let sr: layout.Rect = snap_lrect(r)
+    if layout.rect_is_empty(sr) {
+        return
+    }
+    draw_bevel_1px(
+        mut ctx,
+        sr,
+        th.tokens.slot_bg,
+        th.tokens.slot_bevel_dark,
+        th.tokens.slot_bevel_light,
+    )
+    if is_high_contrast(th) {
+        draw_frame_1px(mut ctx, sr, th.tokens.border_outer)
+    }
+}
+
+/// Draws a crisp `16x16` square beveled Minecraft checkbox at `(x, y)` using
+/// `theme.SPR_CHECK_OFF` or `theme.SPR_CHECK_ON`, returning its updated state.
+pub fn checkbox(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    checked: bool,
+    x: f32,
+    y: f32,
+) -> bool {
+    let r: layout.Rect = layout.rect(snap_f32(x), snap_f32(y), CHECKBOX_SIZE, CHECKBOX_SIZE)
+    let mr: marrow.Rect = to_mrect(r)
+    let hovered: bool = ui.is_hovered(ctx, mr)
+    let injected: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let next: bool = if clicked { !checked } else { checked }
+
+    let spr: u32 = if next { theme.SPR_CHECK_ON } else { theme.SPR_CHECK_OFF }
+    let tint: u32 = if is_high_contrast(th) {
+        COL_CHECK_DARK_TINT
+    } else if hovered {
+        lighten_rgb(COL_CHECK_DARK_TINT, 18u32)
+    } else {
+        COL_CHECK_DARK_TINT
+    }
+    ui.draw_nine_slice(mut ctx, spr, mr, tint)
+    if next {
+        draw_pixel_checkmark(mut ctx, r.x, r.y, th.tokens.success)
+    }
+    if hovered {
+        draw_frame_1px(mut ctx, r, th.tokens.border_focus)
+    } else if is_high_contrast(th) {
+        draw_frame_1px(mut ctx, r, th.tokens.border_outer)
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Toggle,
+        "",
+        NodeState {
+            value: if next { 1.0f32 } else { 0.0f32 },
+            checked: next,
+            focused: hovered && ctx.mouse_down,
+        },
+        r,
+    )
+    next
+}
+
+/// Draws a chunky dark-slate beveled push button at `r` using
+/// `theme.SPR_BTN_DARK_IDLE` or `theme.SPR_BTN_DARK_HOVER`, returning `true` when clicked.
+pub fn bevel_button(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    label: str,
+    r: layout.Rect,
+) -> bool {
+    let sr: layout.Rect = snap_lrect(r)
+    let mr: marrow.Rect = to_mrect(sr)
+    let hovered: bool = ui.is_hovered(ctx, mr)
+    let injected: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let pressed: bool = hovered && ctx.mouse_down
+
+    if !layout.rect_is_empty(sr) {
+        let spr: u32 = if hovered || pressed {
+            theme.SPR_BTN_DARK_HOVER
+        } else {
+            theme.SPR_BTN_DARK_IDLE
+        }
+        let tint: u32 = if pressed { 0xD0D4DCFFu32 } else { COL_WHITE }
+        ui.draw_nine_slice(mut ctx, spr, mr, tint)
+        if is_high_contrast(th) {
+            let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+            draw_frame_1px(mut ctx, sr, rim)
+        }
+        if label.len() > 0u64 && sr.w > 6.0f32 {
+            let fit: str = truncate_head(label, sr.w - 6.0f32)
+            let tw: f32 = ui.measure_text(fit, 1.0f32)
+            let tx: f32 = sr.x + floor_f32((sr.w - tw) * 0.5f32)
+            let ty_off: f32 = if pressed { 1.0f32 } else { 0.0f32 }
+            let ty: f32 = sr.y + floor_f32((sr.h - ui.FONT_LINE_H) * 0.5f32) + ty_off
+            let ink: u32 = if hovered { COL_WHITE } else { th.tokens.text_primary }
+            draw_text_shadowed(mut ctx, fit, tx, ty, ink)
+        }
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Button,
+        label,
+        NodeState { value: 0.0f32, checked: clicked, focused: pressed },
+        sr,
+    )
+    clicked
+}
+
+// ---------------------------------------------------------------------------
+// Primary Studio UI Kit widgets
+// ---------------------------------------------------------------------------
+
+/// Draws a docked floating dark-slate Minecraft drawer panel with `12px` margin,
+/// at least `28px` `bottom_clearance` above the footer, stepped-notch 9-slice bevels,
+/// and a titled header bar. Registers the drawer's outer exclusion rectangle and
+/// returns the exact padded inner content `layout.Rect`.
+pub fn drawer(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    title: str,
+    screen_w: f32,
+    screen_h: f32,
+    width: f32,
+    right_side: bool,
+    bottom_clearance: f32,
+) -> layout.Rect {
+    let sw: f32 = max_f32(finite_or(screen_w, 0.0f32), 0.0f32)
+    let sh: f32 = max_f32(finite_or(screen_h, 0.0f32), 0.0f32)
+    let clear_raw: f32 = finite_or(bottom_clearance, DEFAULT_BOTTOM_CLEARANCE)
+    let clear: f32 = if clear_raw < DEFAULT_BOTTOM_CLEARANCE {
+        DEFAULT_BOTTOM_CLEARANCE
+    } else {
+        clear_raw
+    }
+    let max_bottom: f32 = max_f32(sh - clear, 0.0f32)
+    let avail_w: f32 = max_f32(sw - DRAWER_MARGIN * 2.0f32, 0.0f32)
+    let req_w: f32 = max_f32(finite_or(width, 0.0f32), 0.0f32)
+    let ow: f32 = floor_f32(min_f32(req_w, avail_w))
+    let oy: f32 = min_f32(DRAWER_MARGIN, max_bottom)
+    let oh: f32 = floor_f32(max_f32(max_bottom - oy, 0.0f32))
+    let ox: f32 = if right_side {
+        floor_f32(max_f32(DRAWER_MARGIN, sw - DRAWER_MARGIN - ow))
+    } else {
+        DRAWER_MARGIN
+    }
+    let outer: layout.Rect = layout.rect(ox, oy, ow, oh)
+
+    if !layout.rect_is_empty(outer) {
+        draw_slate_panel(mut ctx, th, outer)
+        ui.register_exclusion(mut ctx, to_mrect(outer))
+
+        let hdr_h: f32 = min_f32(DRAWER_HEADER_H, outer.h)
+        if hdr_h >= 12.0f32 && outer.w > DRAWER_PAD * 2.0f32 {
+            // Subtle crisp 4x4 crimson pixel pip marking a Marrow studio drawer.
+            let pip_y: f32 = outer.y + floor_f32((hdr_h - 4.0f32) * 0.5f32)
+            fill_sharp(mut ctx, outer.x + DRAWER_PAD, pip_y, 4.0f32, 4.0f32, th.tokens.accent)
+            let tx: f32 = outer.x + DRAWER_PAD + 8.0f32
+            let max_tw: f32 = max_f32(outer.w - DRAWER_PAD * 2.0f32 - 8.0f32, 0.0f32)
+            let fit: str = truncate_head(title, max_tw)
+            let ty: f32 = outer.y + floor_f32((hdr_h - ui.FONT_LINE_H) * 0.5f32)
+            draw_text_shadowed(mut ctx, fit, tx, ty, th.tokens.text_primary)
+        }
+        if outer.h > DRAWER_HEADER_H + 2.0f32 && outer.w > 8.0f32 {
+            divider(mut ctx, th, outer.x + 4.0f32, outer.y + DRAWER_HEADER_H, outer.w - 8.0f32)
+        }
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Panel,
+        title,
+        NodeState { value: 0.0f32, checked: true, focused: false },
+        outer,
+    )
+
+    let top_inset: f32 = DRAWER_HEADER_H + 4.0f32
+    layout.inset(outer, layout.edges(top_inset, DRAWER_PAD, DRAWER_PAD, DRAWER_PAD))
+}
+
+/// Draws a sharp-cornered dark translucent Minecraft HUD overlay plate anchored at
+/// `anchor` (nudged clear of active exclusions) with a 1px outer black border,
+/// 1px inner slate highlight, and drop-shadowed text. Returns the placed `layout.Rect`.
+pub fn capsule(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    anchor: layout.Anchor,
+    screen_w: f32,
+    screen_h: f32,
+    text_line: str,
+) -> layout.Rect {
+    let sw: f32 = max_f32(finite_or(screen_w, 0.0f32), 0.0f32)
+    let sh: f32 = max_f32(finite_or(screen_h, 0.0f32), 0.0f32)
+    if !(sw > 0.0f32) || !(sh > 0.0f32) {
+        return layout.rect_zero()
+    }
+    let margin: f32 = 8.0f32
+    let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, sw, sh)
+    let safe_screen: layout.Rect = layout.inset(screen, layout.edges_all(margin))
+    let tw: f32 = ui.measure_text(text_line, 1.0f32)
+    let raw_w: f32 = max_f32(24.0f32, snap_f32(tw) + 14.0f32)
+    let w: f32 = if !layout.rect_is_empty(safe_screen) {
+        min_f32(raw_w, safe_screen.w)
+    } else {
+        min_f32(raw_w, sw)
+    }
+    let h: f32 = min_f32(CAPSULE_HEIGHT, sh)
+    let preferred: layout.Rect = layout.place_anchored(screen, anchor, w, h, margin, margin)
+    let excl: layout.ExclusionSet = ui.exclusions(ctx)
+    let bounds: layout.Rect = if !layout.rect_is_empty(safe_screen) { safe_screen } else { screen }
+    let placed: layout.Rect = snap_lrect(layout.place_avoiding(bounds, preferred, excl))
+
+    let hc: bool = is_high_contrast(th)
+    let bg: u32 = if hc { COL_HC_HUD_BG } else { COL_HUD_BG }
+    let outer_b: u32 = if hc { th.tokens.border_outer } else { COL_HUD_BORDER }
+    let inner_b: u32 = if hc { th.tokens.border_inner } else { COL_HUD_INNER }
+    fill_sharp(mut ctx, placed.x, placed.y, placed.w, placed.h, bg)
+    draw_frame_1px(mut ctx, placed, outer_b)
+    if placed.w > 2.0f32 && placed.h > 2.0f32 {
+        draw_frame_1px(mut ctx, layout.inset(placed, layout.edges_all(1.0f32)), inner_b)
+    }
+
+    if text_line.len() > 0u64 && placed.w > 12.0f32 {
+        let fit: str = truncate_head(text_line, placed.w - 14.0f32)
+        let ty: f32 = placed.y + floor_f32((placed.h - ui.FONT_LINE_H) * 0.5f32)
+        draw_text_shadowed(mut ctx, fit, placed.x + 7.0f32, ty, th.tokens.text_primary)
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Text,
+        text_line,
+        NodeState { value: 0.0f32, checked: false, focused: false },
+        placed,
+    )
+    placed
+}
+
+/// Draws a borderless flat `28px` row inside a recessed list well with an optional
+/// `4x4` square status pip (when `dot_rgba` has non-zero alpha), left-aligned label,
+/// and right-aligned tabular metadata. Active rows receive a sharp `#3A3E48` fill,
+/// 1px highlight frame, and 2px left accent tick. Returns `(clicked, hovered)`.
+pub fn row_item(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    left_label: str,
+    right_meta: str,
+    active: bool,
+    dot_rgba: u32,
+    r: layout.Rect,
+) -> (bool, bool) {
+    let sr: layout.Rect = snap_lrect(r)
+    let mr: marrow.Rect = to_mrect(sr)
+    let hovered: bool = ui.is_hovered(ctx, mr)
+    let injected: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+
+    if !layout.rect_is_empty(sr) {
+        if active {
+            fill_sharp(mut ctx, sr.x, sr.y, sr.w, sr.h, th.tokens.surface_3)
+            let rim: u32 = if is_high_contrast(th) {
+                th.tokens.border_outer
+            } else {
+                COL_ROW_ACTIVE_RIM
+            }
+            draw_frame_1px(mut ctx, sr, rim)
+            if sr.w >= 4.0f32 && sr.h > 2.0f32 {
+                fill_sharp(mut ctx, sr.x + 1.0f32, sr.y + 1.0f32, 2.0f32, sr.h - 2.0f32, th.tokens.accent)
+            }
+        } else if hovered {
+            let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
+            fill_sharp(mut ctx, sr.x, sr.y, sr.w, sr.h, hbg)
+        }
+
+        let has_dot: bool = (dot_rgba & 0xFFu32) != 0u32
+        let text_y: f32 = sr.y + floor_f32((sr.h - ui.FONT_LINE_H) * 0.5f32)
+        let left_x: f32 = sr.x + 8.0f32
+        if has_dot && sr.w >= 14.0f32 && sr.h >= 6.0f32 {
+            let dy: f32 = sr.y + floor_f32((sr.h - 4.0f32) * 0.5f32)
+            fill_sharp(mut ctx, left_x, dy, 4.0f32, 4.0f32, dot_rgba)
+            left_x += 10.0f32
+        }
+
+        let right_edge: f32 = sr.x + sr.w - 8.0f32
+        if right_meta.len() > 0u64 && right_edge > left_x + 18.0f32 {
+            let avail_meta: f32 = max_f32(right_edge - left_x, 0.0f32)
+            let fit_meta: str = truncate_head(right_meta, avail_meta)
+            let mw: f32 = ui.measure_text(fit_meta, 1.0f32)
+            let mx: f32 = max_f32(left_x, right_edge - mw)
+            let mcol: u32 = if active || hovered {
+                th.tokens.text_secondary
+            } else {
+                th.tokens.text_muted
+            }
+            draw_text_shadowed(mut ctx, fit_meta, mx, text_y, mcol)
+            right_edge = mx - 6.0f32
+        }
+
+        if left_label.len() > 0u64 && right_edge > left_x {
+            let fit_left: str = truncate_head(left_label, right_edge - left_x)
+            let lcol: u32 = if active || hovered {
+                th.tokens.text_primary
+            } else {
+                th.tokens.text_secondary
+            }
+            draw_text_shadowed(mut ctx, fit_left, left_x, text_y, lcol)
+        }
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Button,
+        left_label,
+        NodeState { value: 0.0f32, checked: active || clicked, focused: hovered && ctx.mouse_down },
+        sr,
+    )
+    (clicked, hovered)
+}
+
+/// Draws a strip of tactile raised and fused dark-slate beveled 9-slice tabs using
+/// `theme.SPR_TAB_TOP_ON` (active, dropping its bottom bevel into the panel) and
+/// `theme.SPR_TAB_TOP_OFF` (inactive). Returns the selected tab index.
+pub fn tab_bar(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id_prefix: str,
+    labels: [str],
+    active_idx: u32,
+    r: layout.Rect,
+) -> u32 {
+    let n: u64 = labels.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    let sr: layout.Rect = snap_lrect(r)
+    let clamped_active: u32 = if active_idx.to_u64() < n { active_idx } else { 0u32 }
+    let next_active: u32 = clamped_active
+    let gap: f32 = 2.0f32
+    let total_gap: f32 = gap * (n - 1u64).to_f32()
+    let base_w: f32 = if sr.w > total_gap {
+        floor_f32((sr.w - total_gap) / n.to_f32())
+    } else {
+        0.0f32
+    }
+    let hc: bool = is_high_contrast(th)
+
+    // Bottom seam behind inactive tabs; the active tab overlays and drops into the panel.
+    if !layout.rect_is_empty(sr) {
+        let seam_col: u32 = if hc { th.tokens.border_outer } else { th.tokens.bevel_dark }
+        fill_sharp(mut ctx, sr.x, sr.y + sr.h - 1.0f32, sr.w, 1.0f32, seam_col)
+    }
+
+    // First pass: evaluate clicks so switching updates visuals and `UiNode` on the same frame.
+    let hovered_idx: i32 = -1i32
+    let i: u64 = 0u64
+    let cur_x: f32 = sr.x
+    while i < n {
+        let tw: f32 = if i + 1u64 == n {
+            max_f32(sr.x + sr.w - cur_x, 0.0f32)
+        } else {
+            base_w
+        }
+        let tr: layout.Rect = layout.rect(cur_x, sr.y, tw, sr.h)
+        let tid: str = "${id_prefix}.${i}"
+        let hov: bool = ui.is_hovered(ctx, to_mrect(tr))
+        if hov {
+            hovered_idx = i.to_i32()
+        }
+        let inj: bool = poll_injected_click(mut ctx, tid, marrow.UiRole.Tab)
+        if (hov && ctx.mouse_clicked) || inj {
+            next_active = i.to_u32()
+        }
+        cur_x += tw + gap
+        i += 1u64
+    }
+
+    // Second pass: draw tabs (inactive first, recessed 2px, then active fused tab).
+    let active_rect: layout.Rect = layout.rect_zero()
+    i = 0u64
+    cur_x = sr.x
+    while i < n {
+        let tw: f32 = if i + 1u64 == n {
+            max_f32(sr.x + sr.w - cur_x, 0.0f32)
+        } else {
+            base_w
+        }
+        let is_act: bool = i == next_active.to_u64()
+        let is_hov: bool = i.to_i32() == hovered_idx
+        let tr: layout.Rect = if is_act {
+            layout.rect(cur_x, sr.y, tw, sr.h)
+        } else {
+            layout.rect(cur_x, sr.y + 2.0f32, tw, max_f32(sr.h - 2.0f32, 0.0f32))
+        }
+        if is_act {
+            active_rect = tr
+        } else if !layout.rect_is_empty(tr) {
+            let tint: u32 = if hc {
+                if is_hov { COL_HC_TAB_HOVER_TINT } else { COL_HC_TAB_OFF_TINT }
+            } else if is_hov {
+                COL_TAB_HOVER_TINT
+            } else {
+                COL_TAB_OFF_TINT
+            }
+            ui.draw_nine_slice(mut ctx, theme.SPR_TAB_TOP_OFF, to_mrect(tr), tint)
+            if hc {
+                let rim: u32 = if is_hov { th.tokens.border_focus } else { th.tokens.border_inner }
+                draw_frame_1px(mut ctx, tr, rim)
+            }
+            if tr.w > 8.0f32 {
+                let fit: str = truncate_head(labels[i], tr.w - 8.0f32)
+                let lw: f32 = ui.measure_text(fit, 1.0f32)
+                let lx: f32 = tr.x + floor_f32((tr.w - lw) * 0.5f32)
+                let ly: f32 = tr.y + floor_f32((tr.h - ui.FONT_LINE_H) * 0.5f32)
+                let ink: u32 = if is_hov { th.tokens.text_primary } else { th.tokens.text_secondary }
+                draw_text_shadowed(mut ctx, fit, lx, ly, ink)
+            }
+        }
+        push_node(
+            mut ctx,
+            "${id_prefix}.${i}",
+            marrow.UiRole.Tab,
+            labels[i],
+            NodeState { value: 0.0f32, checked: is_act, focused: false },
+            tr,
+        )
+        cur_x += tw + gap
+        i += 1u64
+    }
+
+    if !layout.rect_is_empty(active_rect) {
+        let on_tint: u32 = if hc { COL_HC_TAB_ON_TINT } else { COL_TAB_ON_TINT }
+        ui.draw_nine_slice(mut ctx, theme.SPR_TAB_TOP_ON, to_mrect(active_rect), on_tint)
+        if hc {
+            draw_frame_1px(mut ctx, active_rect, th.tokens.border_outer)
+            if active_rect.w > 2.0f32 {
+                fill_sharp(
+                    mut ctx,
+                    active_rect.x + 1.0f32,
+                    active_rect.y + active_rect.h - 1.0f32,
+                    active_rect.w - 2.0f32,
+                    1.0f32,
+                    th.tokens.surface_bg,
+                )
+            }
+        }
+        let lbl: str = labels[next_active.to_u64()]
+        if active_rect.w > 12.0f32 {
+            let show_tick: bool = active_rect.w >= 26.0f32
+            let pad: f32 = if show_tick { 14.0f32 } else { 8.0f32 }
+            let fit: str = truncate_head(lbl, active_rect.w - pad)
+            let lw: f32 = ui.measure_text(fit, 1.0f32)
+            let content_w: f32 = lw + (if show_tick { 6.0f32 } else { 0.0f32 })
+            let start_x: f32 = active_rect.x + floor_f32((active_rect.w - content_w) * 0.5f32)
+            let ly: f32 = active_rect.y + floor_f32((active_rect.h - ui.FONT_LINE_H) * 0.5f32)
+            if show_tick {
+                fill_sharp(mut ctx, start_x, ly + 1.0f32, 2.0f32, 6.0f32, th.tokens.accent)
+                draw_text_shadowed(mut ctx, fit, start_x + 6.0f32, ly, th.tokens.text_primary)
+            } else {
+                draw_text_shadowed(mut ctx, fit, start_x, ly, th.tokens.text_primary)
+            }
+        }
+    }
+
+    next_active
+}
+
+/// Draws a recessed dark-slate search input at `r` with a 1px bevel, the `12x12`
+/// `theme.SPR_SEARCH` icon, and muted placeholder text when empty. Returns the
+/// updated input value (applying any queued `ui.inject_text` override).
+pub fn search_field(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    val: str,
+    placeholder: str,
+    r: layout.Rect,
+) -> str {
+    let sr: layout.Rect = snap_lrect(r)
+    let mr: marrow.Rect = to_mrect(sr)
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = ui.is_hovered(ctx, mr)
+    let inj_click: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || inj_click
+    if clicked {
+        ctx.focused_id = full_id.clone()
+    } else if ctx.mouse_clicked && !hovered && ctx.focused_id == full_id {
+        ctx.focused_id = ""
+    }
+    let next: str = match poll_injected_text(mut ctx, id) {
+        .Some(ov) => {
+            ctx.focused_id = full_id.clone()
+            ov
+        },
+        .None => val.clone(),
+    }
+    let focused: bool = ctx.focused_id == full_id
+
+    if !layout.rect_is_empty(sr) {
+        recessed_well(mut ctx, th, sr)
+        if focused {
+            draw_frame_1px(mut ctx, sr, th.tokens.border_focus)
+        } else if hovered && !is_high_contrast(th) {
+            draw_frame_1px(mut ctx, sr, th.tokens.slot_bevel_light)
+        }
+
+        let icon_x: f32 = sr.x + 5.0f32
+        let icon_y: f32 = sr.y + floor_f32((sr.h - 12.0f32) * 0.5f32)
+        if sr.w >= 18.0f32 && sr.h >= 12.0f32 {
+            let icon_tint: u32 = if focused || is_high_contrast(th) {
+                th.tokens.text_primary
+            } else {
+                th.tokens.text_secondary
+            }
+            ui.draw_nine_slice(
+                mut ctx,
+                theme.SPR_SEARCH,
+                marrow.Rect { x: icon_x, y: icon_y, w: 12.0f32, h: 12.0f32 },
+                icon_tint,
+            )
+        }
+
+        let tx: f32 = sr.x + (if sr.w >= 18.0f32 { 21.0f32 } else { 5.0f32 })
+        let avail_w: f32 = max_f32(sr.x + sr.w - tx - 6.0f32, 0.0f32)
+        let ty: f32 = sr.y + floor_f32((sr.h - ui.FONT_LINE_H) * 0.5f32)
+        let drawn_w: f32 = 0.0f32
+        if next.len() > 0u64 {
+            let shown: str = truncate_tail(next, avail_w)
+            drawn_w = ui.measure_text(shown, 1.0f32)
+            draw_text_shadowed(mut ctx, shown, tx, ty, th.tokens.text_primary)
+        } else if placeholder.len() > 0u64 {
+            let shown_ph: str = truncate_head(placeholder, avail_w)
+            draw_text_shadowed(mut ctx, shown_ph, tx, ty, th.tokens.text_muted)
+        }
+        if focused && avail_w >= 1.0f32 {
+            let cx: f32 = min_f32(tx + drawn_w, sr.x + sr.w - 4.0f32)
+            let ch: f32 = min_f32(ui.FONT_LINE_H + 2.0f32, max_f32(sr.h - 4.0f32, 1.0f32))
+            fill_sharp(mut ctx, snap_f32(cx), snap_f32(ty - 1.0f32), 1.0f32, ch, th.tokens.text_primary)
+        }
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Input,
+        next,
+        NodeState { value: 0.0f32, checked: false, focused },
+        sr,
+    )
+    next
+}
+
+/// Draws a sharp-cornered tinted status badge (for example `pure`, `host`, `trap`, `off`)
+/// at `(x, y)` with a 1px pixel frame and returns its rendered width in logical pixels.
+pub fn status_pill(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    label: str,
+    tone_rgba: u32,
+    x: f32,
+    y: f32,
+) -> f32 {
+    if label.len() == 0u64 {
+        return 0.0f32
+    }
+    let sx: f32 = snap_f32(x)
+    let sy: f32 = snap_f32(y)
+    let tw: f32 = ui.measure_text(label, 1.0f32)
+    let w: f32 = snap_f32(tw) + 8.0f32
+    let r: layout.Rect = layout.rect(sx, sy, w, PILL_HEIGHT)
+    let hc: bool = is_high_contrast(th)
+    let bg: u32 = if hc {
+        th.tokens.slot_bg
+    } else {
+        blend_over(th.tokens.slot_bg, tone_rgba, 44u32)
+    }
+    let border: u32 = if hc { tone_rgba } else { with_alpha(tone_rgba, 0xB0u8) }
+    fill_sharp(mut ctx, r.x, r.y, r.w, r.h, bg)
+    draw_frame_1px(mut ctx, r, border)
+    let ty: f32 = r.y + floor_f32((r.h - ui.FONT_LINE_H) * 0.5f32)
+    draw_text_shadowed(mut ctx, label, r.x + 4.0f32, ty, tone_rgba)
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Text,
+        label,
+        NodeState { value: 0.0f32, checked: false, focused: false },
+        r,
+    )
+    w
+}
+
+/// Draws a crisp pixel column-bar sparkline inside a recessed dark-slate well at `r`
+/// with a 1px baseline. When `max_val <= 0` or non-finite, scales to the peak sample.
+pub fn sparkline_bars(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    samples: [f32],
+    max_val: f32,
+    r: layout.Rect,
+    rgba: u32,
+) {
+    let sr: layout.Rect = snap_lrect(r)
+    let n: u64 = samples.len()
+    let peak: f32 = 0.0f32
+    let latest: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let s: f32 = samples[i]
+        if std.f32.is_finite(s) {
+            if s > peak {
+                peak = s
+            }
+            latest = s
+        }
+        i += 1u64
+    }
+    let scale_max: f32 = if std.f32.is_finite(max_val) && max_val > 0.0f32 {
+        max_val
+    } else if peak > 0.0f32 {
+        peak
+    } else {
+        1.0f32
+    }
+
+    if !layout.rect_is_empty(sr) {
+        recessed_well(mut ctx, th, sr)
+        let inner: layout.Rect = layout.inset(sr, layout.edges_all(3.0f32))
+        if !layout.rect_is_empty(inner) {
+            let base_y: f32 = inner.y + inner.h - 1.0f32
+            fill_sharp(mut ctx, inner.x, base_y, inner.w, 1.0f32, th.tokens.border_inner)
+            let plot_h: f32 = max_f32(inner.h - 2.0f32, 0.0f32)
+            if n > 0u64 && plot_h > 0.0f32 {
+                let width_cap: u64 = max_f32(floor_f32(inner.w), 1.0f32).to_u64()
+                let cap: u64 = if width_cap < MAX_SPARK_BARS { width_cap } else { MAX_SPARK_BARS }
+                let bars: u64 = if n <= cap { n } else { cap }
+                let slot_w: f32 = inner.w / bars.to_f32()
+                let rest_col: u32 = if is_high_contrast(th) { rgba } else { scale_rgb(rgba, 200u32) }
+                let bi: u64 = 0u64
+                while bi < bars {
+                    let si: u64 = (bi * n) / bars
+                    let raw: f32 = samples[si]
+                    let v: f32 = if std.f32.is_finite(raw) && raw > 0.0f32 { raw } else { 0.0f32 }
+                    let frac: f32 = clamp01(v / scale_max)
+                    let bh: f32 = if frac > 0.0f32 {
+                        max_f32(snap_f32(frac * plot_h), 1.0f32)
+                    } else {
+                        0.0f32
+                    }
+                    let bx: f32 = floor_f32(inner.x + bi.to_f32() * slot_w)
+                    let next_bx: f32 = floor_f32(inner.x + (bi + 1u64).to_f32() * slot_w)
+                    let bw: f32 = max_f32(next_bx - bx - 1.0f32, 1.0f32)
+                    let is_peak: bool = peak > 0.0f32 && v >= peak * 0.999f32
+                    if bh > 0.0f32 {
+                        fill_sharp(
+                            mut ctx,
+                            bx,
+                            base_y - bh,
+                            bw,
+                            bh,
+                            if is_peak { rgba } else { rest_col },
+                        )
+                    }
+                    bi += 1u64
+                }
+            }
+        }
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Plot,
+        "",
+        NodeState { value: latest, checked: false, focused: false },
+        sr,
+    )
+}
+
+/// Draws a recessed horizontal proportion gauge at `r` filled to `frac01` (`0..1`)
+/// with `fill_rgba` and a crisp 1px top highlight edge.
+pub fn share_bar(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    frac01: f32,
+    r: layout.Rect,
+    fill_rgba: u32,
+) {
+    let sr: layout.Rect = snap_lrect(r)
+    let frac: f32 = clamp01(frac01)
+    if !layout.rect_is_empty(sr) {
+        recessed_well(mut ctx, th, sr)
+        let inner: layout.Rect = layout.inset(sr, layout.edges_all(1.0f32))
+        if !layout.rect_is_empty(inner) && frac > 0.0f32 {
+            let fw: f32 = max_f32(snap_f32(inner.w * frac), 1.0f32)
+            fill_sharp(mut ctx, inner.x, inner.y, min_f32(fw, inner.w), inner.h, fill_rgba)
+            if inner.h >= 3.0f32 {
+                fill_sharp(
+                    mut ctx,
+                    inner.x,
+                    inner.y,
+                    min_f32(fw, inner.w),
+                    1.0f32,
+                    lighten_rgb(fill_rgba, 36u32),
+                )
+            }
+        }
+    }
+
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Plot,
+        "",
+        NodeState { value: frac, checked: false, focused: false },
+        sr,
+    )
+}
+
+/// Draws a quiet muted section heading label snapped to integer pixels at `(x, y)`.
+pub fn section_header(mut ctx: ui.UiContext, th: StudioTheme, label: str, x: f32, y: f32) {
+    if label.len() == 0u64 {
+        return
+    }
+    let col: u32 = if is_high_contrast(th) {
+        th.tokens.text_secondary
+    } else {
+        th.tokens.text_muted
+    }
+    draw_text_shadowed(mut ctx, label, snap_f32(x), snap_f32(y + 2.0f32), col)
+}
+
+/// Draws a sharp engraved 2px horizontal slate groove (1px dark shadow over 1px
+/// light highlight, or 1px high-contrast rule) starting at `(x, y)` with width `w`.
+pub fn divider(mut ctx: ui.UiContext, th: StudioTheme, x: f32, y: f32, w: f32) {
+    let sw: f32 = snap_f32(max_f32(finite_or(w, 0.0f32), 0.0f32))
+    if !(sw > 0.0f32) {
+        return
+    }
+    let sx: f32 = snap_f32(x)
+    let sy: f32 = snap_f32(y)
+    if is_high_contrast(th) {
+        fill_sharp(mut ctx, sx, sy, sw, 1.0f32, th.tokens.border_inner)
+    } else {
+        fill_sharp(mut ctx, sx, sy, sw, 1.0f32, th.tokens.bevel_dark)
+        fill_sharp(mut ctx, sx, sy + 1.0f32, sw, 1.0f32, th.tokens.bevel_light)
+    }
+}
+
+/// Draws a centered `Ctrl+K` command palette on `ui.LAYER_POPOVER` with a sharp
+/// backdrop dim, recessed `search_field`, and filtered `28px` `row_item` rows inside
+/// one recessed well. `selected_idx` highlights the Nth visible filtered match.
+/// Returns `(updated_query, picked_original_index)` where `-1` means no pick.
+pub fn palette_modal(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    screen_w: f32,
+    screen_h: f32,
+    query: str,
+    items: [str],
+    selected_idx: u32,
+) -> (str, i32) {
+    let sw: f32 = max_f32(finite_or(screen_w, 0.0f32), 0.0f32)
+    let sh: f32 = max_f32(finite_or(screen_h, 0.0f32), 0.0f32)
+    ui.push_layer(mut ctx, ui.LAYER_POPOVER)
+
+    let backdrop: u32 = if is_high_contrast(th) { COL_BACKDROP_HC } else { COL_BACKDROP_DARK }
+    fill_sharp(mut ctx, 0.0f32, 0.0f32, sw, sh, backdrop)
+
+    let mw: f32 = floor_f32(min_f32(PALETTE_MAX_W, max_f32(min_f32(PALETTE_MIN_W, sw), sw - 32.0f32)))
+    let pad: f32 = 8.0f32
+    let gap: f32 = 6.0f32
+
+    // Pre-size modal for up to `PALETTE_MAX_ROWS` rows using current item count.
+    let cap_rows: u64 = if items.len() == 0u64 {
+        1u64
+    } else if items.len() < PALETTE_MAX_ROWS {
+        items.len()
+    } else {
+        PALETTE_MAX_ROWS
+    }
+    let want_h: f32 = pad * 2.0f32 + PALETTE_SEARCH_H + gap + cap_rows.to_f32() * ROW_HEIGHT + 4.0f32
+    let max_h: f32 = max_f32(sh - 32.0f32, 0.0f32)
+    let mh: f32 = floor_f32(min_f32(want_h, if max_h > 0.0f32 { max_h } else { sh }))
+    let modal_r: layout.Rect = snap_lrect(layout.center_in(layout.rect(0.0f32, 0.0f32, sw, sh), mw, mh))
+
+    draw_slate_panel(mut ctx, th, modal_r)
+    push_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Panel,
+        "Commands",
+        NodeState { value: 0.0f32, checked: true, focused: false },
+        modal_r,
+    )
+
+    let inner: layout.Rect = layout.inset(modal_r, layout.edges_all(pad))
+    let (search_r, after_search): (layout.Rect, layout.Rect) = layout.split_top(inner, PALETTE_SEARCH_H)
+    let next_query: str = search_field(
+        mut ctx,
+        th,
+        "${id}.search",
+        query,
+        "Type a command...",
+        search_r,
+    )
+    let needle: str = next_query.trim()
+
+    let (_, list_well): (layout.Rect, layout.Rect) = layout.split_top(after_search, gap)
+    let picked: i32 = -1i32
+    if !layout.rect_is_empty(list_well) {
+        recessed_well(mut ctx, th, list_well)
+        let list_inner: layout.Rect = layout.inset(list_well, layout.edges_all(2.0f32))
+        let vis_idx: u64 = 0u64
+        let ry: f32 = list_inner.y
+        let bottom: f32 = list_inner.y + list_inner.h
+        let i: u64 = 0u64
+        while i < items.len() {
+            if contains_ascii_icase(items[i], needle) {
+                if vis_idx >= PALETTE_MAX_ROWS || ry + ROW_HEIGHT > bottom {
+                    break
+                }
+                let row_r: layout.Rect = layout.rect(list_inner.x, ry, list_inner.w, ROW_HEIGHT)
+                let is_sel: bool = vis_idx == selected_idx.to_u64()
+                let (clicked, _hov): (bool, bool) = row_item(
+                    mut ctx,
+                    th,
+                    "${id}.item.${i}",
+                    items[i],
+                    "",
+                    is_sel,
+                    0u32,
+                    row_r,
+                )
+                if clicked && picked < 0i32 {
+                    picked = i.to_i32()
+                }
+                ry += ROW_HEIGHT
+                vis_idx += 1u64
+            }
+            i += 1u64
+        }
+        if vis_idx == 0u64 && list_inner.h >= ui.FONT_LINE_H {
+            let empty_msg: str = if items.len() == 0u64 {
+                "No commands"
+            } else {
+                "No matching commands"
+            }
+            let ey: f32 = list_inner.y + floor_f32((min_f32(ROW_HEIGHT, list_inner.h) - ui.FONT_LINE_H) * 0.5f32)
+            draw_text_shadowed(mut ctx, empty_msg, list_inner.x + 8.0f32, ey, th.tokens.text_muted)
+        }
+    }
+
+    ui.pop_layer(mut ctx)
+    (next_query, picked)
+}
+
+/// Renders the shared Tier-3 mod inspector list inside one recessed dark-slate well
+/// at `area` (used by both Probe and Bloodstream without cross-mod dependencies).
+/// Filters rows case-insensitively by `filter` across `id`, `name`, and `caps_label`.
+/// Emits borderless rows with a status pip, name, timing, capability badge, beveled
+/// square enable checkbox, and chunky `Reload` button.
+pub fn mod_list_view(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id_prefix: str,
+    mods: [ModRowData],
+    filter: str,
+    area: layout.Rect,
+) -> ModListAction {
+    let sr: layout.Rect = snap_lrect(area)
+    if layout.rect_is_empty(sr) {
+        return ModListAction.None
+    }
+    recessed_well(mut ctx, th, sr)
+    let inner: layout.Rect = layout.inset(sr, layout.edges_all(MOD_WELL_PAD))
+    if layout.rect_is_empty(inner) {
+        return ModListAction.None
+    }
+
+    let needle: str = filter.trim()
+    let total_matches: u64 = 0u64
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let m_id: str = mods[i].id
+        let m_name: str = mods[i].name
+        let m_caps: str = mods[i].caps_label
+        if contains_ascii_icase(m_id, needle)
+            || contains_ascii_icase(m_name, needle)
+            || contains_ascii_icase(m_caps, needle)
+        {
+            total_matches += 1u64
+        }
+        i += 1u64
+    }
+
+    let max_vis: u64 = floor_f32(inner.h / ROW_HEIGHT).to_u64()
+    let has_scroll: bool = total_matches > max_vis && inner.w > MOD_SCROLL_W + 24.0f32
+    let content_w: f32 = if has_scroll {
+        inner.w - MOD_SCROLL_W - 2.0f32
+    } else {
+        inner.w
+    }
+
+    let action: ModListAction = ModListAction.None
+    let shown: u64 = 0u64
+    let ry: f32 = inner.y
+    i = 0u64
+    while i < mods.len() {
+        let m: ModRowData = mods[i]
+        let matches: bool = contains_ascii_icase(m.id, needle)
+            || contains_ascii_icase(m.name, needle)
+            || contains_ascii_icase(m.caps_label, needle)
+        if matches {
+            if shown >= max_vis {
+                break
+            }
+            let row_r: layout.Rect = layout.rect(inner.x, ry, content_w, ROW_HEIGHT)
+            let show_reload: bool = row_r.w >= MOD_RELOAD_W + 8.0f32
+            let show_chk: bool = row_r.w >= (if show_reload { MOD_RELOAD_W + MOD_CTRL_GAP } else { 0.0f32 }) + CHECKBOX_SIZE + 8.0f32
+            let reload_x: f32 = row_r.x + row_r.w - MOD_RELOAD_W - 4.0f32
+            let reload_y: f32 = row_r.y + floor_f32((ROW_HEIGHT - MOD_RELOAD_H) * 0.5f32)
+            let chk_x: f32 = if show_reload {
+                reload_x - MOD_CTRL_GAP - CHECKBOX_SIZE
+            } else {
+                row_r.x + row_r.w - CHECKBOX_SIZE - 4.0f32
+            }
+            let chk_y: f32 = row_r.y + floor_f32((ROW_HEIGHT - CHECKBOX_SIZE) * 0.5f32)
+            let reload_r: layout.Rect = layout.rect(reload_x, reload_y, MOD_RELOAD_W, MOD_RELOAD_H)
+            let chk_r: layout.Rect = layout.rect(chk_x, chk_y, CHECKBOX_SIZE, CHECKBOX_SIZE)
+
+            let over_ctrl: bool = (show_reload && ui.is_hovered(ctx, to_mrect(reload_r)))
+                || (show_chk && ui.is_hovered(ctx, to_mrect(chk_r)))
+            let row_hov: bool = ui.is_hovered(ctx, to_mrect(row_r)) && !over_ctrl
+            if row_hov {
+                let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
+                fill_sharp(mut ctx, row_r.x, row_r.y, row_r.w, row_r.h, hbg)
+            }
+
+            let dot_col: u32 = if m.traps > 0u32 {
+                th.tokens.danger
+            } else if m.enabled {
+                th.tokens.success
+            } else {
+                th.tokens.text_muted
+            }
+            let label: str = if m.name.len() > 0u64 { m.name } else { m.id }
+            let timing: str = format_mod_timing(m.traps, m.last_us)
+
+            let right_limit: f32 = if show_chk {
+                chk_x - MOD_CTRL_GAP
+            } else if show_reload {
+                reload_x - MOD_CTRL_GAP
+            } else {
+                row_r.x + row_r.w
+            }
+            let badge_label: str = if m.traps > 0u32 {
+                "trap"
+            } else if !m.enabled {
+                "off"
+            } else if m.caps_label.len() > 0u64 {
+                m.caps_label
+            } else {
+                "pure"
+            }
+            let badge_tone: u32 = if m.traps > 0u32 {
+                th.tokens.danger
+            } else if !m.enabled {
+                th.tokens.text_muted
+            } else if m.has_host_caps {
+                th.tokens.warning
+            } else {
+                th.tokens.text_secondary
+            }
+            let badge_w: f32 = snap_f32(ui.measure_text(badge_label, 1.0f32)) + 8.0f32
+            let show_badge: bool = right_limit - row_r.x >= badge_w + 96.0f32
+            if show_badge {
+                let bx: f32 = right_limit - badge_w
+                let by: f32 = row_r.y + floor_f32((ROW_HEIGHT - PILL_HEIGHT) * 0.5f32)
+                let _: f32 = status_pill(
+                    mut ctx,
+                    th,
+                    "${id_prefix}.${m.id}.badge",
+                    badge_label,
+                    badge_tone,
+                    bx,
+                    by,
+                )
+                right_limit = bx - MOD_CTRL_GAP
+            }
+
+            let left_w: f32 = max_f32(right_limit - row_r.x, 0.0f32)
+            let left_r: layout.Rect = layout.rect(row_r.x, row_r.y, left_w, ROW_HEIGHT)
+            let meta: str = if left_w >= 88.0f32 { timing } else { "" }
+            let row_id: str = "${id_prefix}.${m.id}.row"
+            let text_y: f32 = left_r.y + floor_f32((ROW_HEIGHT - ui.FONT_LINE_H) * 0.5f32)
+            let lx: f32 = left_r.x + 6.0f32
+            if left_w >= 12.0f32 {
+                let dy: f32 = left_r.y + floor_f32((ROW_HEIGHT - 4.0f32) * 0.5f32)
+                fill_sharp(mut ctx, lx, dy, 4.0f32, 4.0f32, dot_col)
+                lx += 8.0f32
+            }
+            let label_right: f32 = left_r.x + left_r.w - 4.0f32
+            if meta.len() > 0u64 && label_right > lx + 20.0f32 {
+                let fit_m: str = truncate_head(meta, label_right - lx)
+                let mw: f32 = ui.measure_text(fit_m, 1.0f32)
+                let mx: f32 = max_f32(lx, label_right - mw)
+                let mcol: u32 = if m.traps > 0u32 { th.tokens.danger } else { th.tokens.text_muted }
+                draw_text_shadowed(mut ctx, fit_m, mx, text_y, mcol)
+                label_right = mx - 4.0f32
+            }
+            if label.len() > 0u64 && label_right > lx {
+                let fit_l: str = truncate_head(label, label_right - lx)
+                let lcol: u32 = if m.enabled { th.tokens.text_primary } else { th.tokens.text_muted }
+                draw_text_shadowed(mut ctx, fit_l, lx, text_y, lcol)
+            }
+            let row_inj: bool = poll_injected_click(mut ctx, row_id, marrow.UiRole.Button)
+            let row_clicked: bool = (row_hov && ctx.mouse_clicked) || row_inj
+            push_node(
+                mut ctx,
+                row_id,
+                marrow.UiRole.Button,
+                label,
+                NodeState { value: 0.0f32, checked: row_clicked, focused: false },
+                left_r,
+            )
+
+            let next_on: bool = if show_chk {
+                checkbox(mut ctx, th, "${id_prefix}.${m.id}.toggle", m.enabled, chk_x, chk_y)
+            } else {
+                m.enabled
+            }
+            let reload_clicked: bool = if show_reload {
+                bevel_button(mut ctx, th, "${id_prefix}.${m.id}.reload", "Reload", reload_r)
+            } else {
+                false
+            }
+
+            if reload_clicked {
+                action = ModListAction.Reload { slot: m.slot }
+            } else if next_on != m.enabled {
+                action = ModListAction.Toggle { slot: m.slot, enabled: next_on }
+            } else if row_clicked && action == ModListAction.None {
+                action = ModListAction.Select { slot: m.slot }
+            }
+
+            ry += ROW_HEIGHT
+            shown += 1u64
+        }
+        i += 1u64
+    }
+
+    if total_matches == 0u64 && inner.h >= ui.FONT_LINE_H {
+        let empty_msg: str = if mods.len() == 0u64 {
+            "No mods loaded"
+        } else {
+            "No matching mods"
+        }
+        let ey: f32 = inner.y + floor_f32((min_f32(ROW_HEIGHT, inner.h) - ui.FONT_LINE_H) * 0.5f32)
+        draw_text_shadowed(mut ctx, empty_msg, inner.x + 8.0f32, ey, th.tokens.text_muted)
+    }
+
+    if has_scroll {
+        let track: layout.Rect = layout.rect(
+            inner.x + inner.w - MOD_SCROLL_W,
+            inner.y,
+            MOD_SCROLL_W,
+            inner.h,
+        )
+        draw_bevel_1px(mut ctx, track, th.tokens.slot_bevel_dark, th.tokens.slot_bevel_dark, th.tokens.border_inner)
+        let content_h: f32 = total_matches.to_f32() * ROW_HEIGHT
+        let thumb: layout.Rect = snap_lrect(layout.scrollbar_thumb(track, inner.h, content_h, 0.0f32, 12.0f32))
+        if !layout.rect_is_empty(thumb) {
+            draw_bevel_1px(mut ctx, thumb, th.tokens.surface_2, th.tokens.bevel_light, th.tokens.bevel_dark)
+        }
+    }
+
+    action
+}
+
+/// Draws a tactile sharp-cornered beveled keycap (for example `B`, `F6`, `Ctrl+K`)
+/// at `(x, y)` with a 1px outer border and 2px bottom bevel, returning its width.
+pub fn keycap(mut ctx: ui.UiContext, th: StudioTheme, label: str, x: f32, y: f32) -> f32 {
+    if label.len() == 0u64 {
+        return 0.0f32
+    }
+    let sx: f32 = snap_f32(x)
+    let sy: f32 = snap_f32(y)
+    let tw: f32 = ui.measure_text(label, 1.0f32)
+    let w: f32 = max_f32(KEYCAP_HEIGHT, snap_f32(tw) + 8.0f32)
+    let r: layout.Rect = layout.rect(sx, sy, w, KEYCAP_HEIGHT)
+    fill_sharp(mut ctx, r.x, r.y, r.w, r.h, th.tokens.border_outer)
+    let inner: layout.Rect = layout.inset(r, layout.edges_all(1.0f32))
+    if !layout.rect_is_empty(inner) {
+        draw_bevel_1px(mut ctx, inner, th.tokens.surface_2, th.tokens.bevel_light, th.tokens.bevel_dark)
+        if inner.h >= 3.0f32 && inner.w >= 2.0f32 {
+            fill_sharp(
+                mut ctx,
+                inner.x,
+                inner.y + inner.h - 2.0f32,
+                inner.w,
+                2.0f32,
+                th.tokens.bevel_dark,
+            )
+        }
+    }
+    let tx: f32 = r.x + floor_f32((r.w - tw) * 0.5f32)
+    let ty: f32 = r.y + floor_f32((r.h - 2.0f32 - ui.FONT_LINE_H) * 0.5f32)
+    draw_text_shadowed(mut ctx, label, tx, ty, th.tokens.text_primary)
+
+    push_node(
+        mut ctx,
+        "keycap.${label}",
+        marrow.UiRole.Text,
+        label,
+        NodeState { value: 0.0f32, checked: false, focused: false },
+        r,
+    )
+    w
+}
