@@ -53,6 +53,7 @@ public final class VirtualPackV2Test {
             testLegacy17VanillaClasspathFallback();
             testServerDataRecipeAdvancementLootDeferral();
             testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
+            testAuditV22RegressionsAndAdditions();
             testProxyBlockNoOcclusion();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -2039,6 +2040,453 @@ public final class VirtualPackV2Test {
         check(!empty21.resourceExists(false, "minecraft", "models/builtin/entity.json"), "1.21.1 builtin/entity absent");
         check(empty21.getResource(false, "minecraft", "models/builtin/entity.json") == null, "1.21.1 builtin/entity null");
     }
+
+    private static void deleteTree(Path root) throws IOException {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        List<Path> paths = new ArrayList<Path>();
+        try (java.util.stream.Stream<Path> s = Files.walk(root)) {
+            s.forEach(paths::add);
+        }
+        for (int i = paths.size() - 1; i >= 0; i--) {
+            Files.deleteIfExists(paths.get(i));
+        }
+    }
+
+    private static void writeZipJar(Path jarPath, Map<String, byte[]> entries) throws IOException {
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(jarPath))) {
+            for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+                java.util.zip.ZipEntry ze = new java.util.zip.ZipEntry(e.getKey());
+                zos.putNextEntry(ze);
+                zos.write(e.getValue());
+                zos.closeEntry();
+            }
+        }
+    }
+
+    private static void testAuditV22RegressionsAndAdditions() throws Exception {
+        // --- 1. Overrides terminal resolution & no_data cycle/self-parent checks ---
+        String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
+        String validD = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/d\"}}";
+        String mutA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/mut_b\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:block/valid_c\"}]}";
+        String mutB = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/mut_a\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:block/valid_c\"}]}";
+        String mutA2 = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/mut_b2\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:block/valid_c\"}]}";
+        String mutB2 = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/mut_a2\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:block/valid_d\"}]}";
+        String cliX = "{\"parent\":\"minecraft:item/generated\",\"overrides\":[{\"predicate\":{},\"model\":\"demo:item/cli_y\"}]}";
+        String cliY = "{\"parent\":\"minecraft:item/generated\",\"overrides\":[{\"predicate\":{},\"model\":\"demo:item/cli_z\"}]}";
+        String cliZ = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{},\"model\":\"demo:item/cli_x\"},"
+            + "{\"predicate\":{},\"model\":\"demo:block/valid_c\"}]}";
+        String ndSelf = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:block/nd_self\"}";
+        String ndCycA = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:block/nd_cyc_b\"}";
+        String ndCycB = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:block/nd_cyc_a\"}";
+        String ndParA = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:block/nd_par_b\"}";
+        String ndParB = "{\"parent\":\"demo:block/nd_par_a\",\"textures\":{\"all\":\"demo:block/c\"}}";
+        String ndViaOv = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/mut_a\"}";
+        String ndChainA = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:block/nd_chain_b\"}";
+        String ndChainB = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:block/valid_c\"}";
+
+        // --- 5. cube_all directional aliases, 9-parent walk, post-parse particle, invariance ---
+        String caDirBase = "{\"parent\":\"block/cube_all\","
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{"
+            + "\"north\":{\"texture\":\"#north\"},\"up\":{\"texture\":\"#up\"}}}]}";
+        String caPartialBase = "{\"parent\":\"block/cube_all\",\"textures\":{\"north\":\"demo:block/custom_n\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{"
+            + "\"north\":{\"texture\":\"#north\"},\"south\":{\"texture\":\"#south\"}}}]}";
+        String deep9Child = "{\"parent\":\"demo:block/d9_1\",\"textures\":{\"particle\":\"demo:block/p\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"north\":{\"texture\":\"#north\"}}}]}";
+        String deep8Child = "{\"parent\":\"demo:block/d8_1\",\"textures\":{\"particle\":\"demo:block/p\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"north\":{\"texture\":\"#north\"}}}]}";
+        String pValCredit = "{\"parent\":\"block/block\",\"textures\":{\"all\":\"demo:block/a\"},\"credit\":\"particle\"}";
+        String pOtherKey = "{\"parent\":\"block/block\",\"textures\":{\"all\":\"demo:block/a\"},\"other\":{\"particle\":\"demo:block/x\"}}";
+        String pEscTail = "{\"parent\":\"block/block\",\"textures\":{\"all\":\"demo:block/a\"},\"note\":\"say \\\"particle\"}";
+        String pPresentRaw = "{  \"parent\": \"block/block\", \"textures\": {\"all\": \"demo:block/a\", \"particle\": \"demo:block/p\"}  }";
+
+        // --- Addition B: 26.1.2 builtin/entity & minecraft:builtin/entity rewrite ---
+        String beBare = "{\"parent\":\"builtin/entity\",\"display\":{\"gui\":{\"scale\":[0.625,0.625,0.625]}}}";
+        String beMcTex = "{\"parent\":\"minecraft:builtin/entity\",\"textures\":{\"particle\":\"demo:block/tank\"}}";
+        String beElems = "{\"parent\":\"builtin/entity\",\"textures\":{\"0\":\"demo:block/a\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"north\":{\"texture\":\"#0\"}}}]}";
+        String beMcWithFb = "{\"parent\":\"minecraft:builtin/entity\"}";
+        String beMcFb = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/fb\"}}";
+
+        // --- Addition C: item/template_skull & minecraft:item/template_skull fallback ---
+        String skullMc = "{\"parent\":\"minecraft:item/template_skull\"}";
+        String skullBare = "{\"parent\":\"item/template_skull\"}";
+        String skullFb = "{\"parent\":\"minecraft:block/block\",\"textures\":{\"particle\":\"demo:block/head\"}}";
+
+        List<RawEntry> mEntries = new ArrayList<RawEntry>();
+        mEntries.add(entry("assets/demo/models/block/valid_c.json", validC));
+        mEntries.add(entry("assets/demo/models/block/valid_d.json", validD));
+        mEntries.add(entry("assets/demo/models/item/mut_a.json", mutA));
+        mEntries.add(entry("assets/demo/models/item/mut_b.json", mutB));
+        mEntries.add(entry("assets/demo/models/item/mut_a2.json", mutA2));
+        mEntries.add(entry("assets/demo/models/item/mut_b2.json", mutB2));
+        mEntries.add(entry("assets/demo/models/item/cli_x.json", cliX));
+        mEntries.add(entry("assets/demo/models/item/cli_y.json", cliY));
+        mEntries.add(entry("assets/demo/models/item/cli_z.json", cliZ));
+        mEntries.add(entry("assets/demo/models/block/nd_self.json", ndSelf));
+        mEntries.add(entry("assets/demo/models/block/nd_cyc_a.json", ndCycA));
+        mEntries.add(entry("assets/demo/models/block/nd_cyc_b.json", ndCycB));
+        mEntries.add(entry("assets/demo/models/block/nd_par_a.json", ndParA));
+        mEntries.add(entry("assets/demo/models/block/nd_par_b.json", ndParB));
+        mEntries.add(entry("assets/demo/models/block/nd_via_ov.json", ndViaOv));
+        mEntries.add(entry("assets/demo/models/block/nd_chain_a.json", ndChainA));
+        mEntries.add(entry("assets/demo/models/block/nd_chain_b.json", ndChainB));
+        mEntries.add(entry("assets/demo/models/block/ca_dir_base.json", caDirBase));
+        mEntries.add(entry("assets/demo/models/block/ca_partial_base.json", caPartialBase));
+        mEntries.add(entry("assets/demo/models/block/deep9_child.json", deep9Child));
+        mEntries.add(entry("assets/demo/models/block/deep8_child.json", deep8Child));
+        for (int i = 1; i <= 8; i++) {
+            mEntries.add(entry("assets/demo/models/block/d9_" + i + ".json", "{\"parent\":\"demo:block/d9_" + (i + 1) + "\"}"));
+        }
+        mEntries.add(entry("assets/demo/models/block/d9_9.json", "{\"textures\":{\"north\":\"demo:block/real\"}}"));
+        for (int i = 1; i <= 7; i++) {
+            mEntries.add(entry("assets/demo/models/block/d8_" + i + ".json", "{\"parent\":\"demo:block/d8_" + (i + 1) + "\"}"));
+        }
+        mEntries.add(entry("assets/demo/models/block/d8_8.json", "{\"textures\":{\"other\":\"demo:block/x\"}}"));
+        mEntries.add(entry("assets/demo/models/block/p_val_credit.json", pValCredit));
+        mEntries.add(entry("assets/demo/models/block/p_other_key.json", pOtherKey));
+        mEntries.add(entry("assets/demo/models/block/p_esc_tail.json", pEscTail));
+        mEntries.add(entry("assets/demo/models/block/p_present_raw.json", pPresentRaw));
+        mEntries.add(entry("assets/demo/models/item/be_bare.json", beBare));
+        mEntries.add(entry("assets/demo/models/item/be_mc_tex.json", beMcTex));
+        mEntries.add(entry("assets/demo/models/block/be_elems.json", beElems));
+        mEntries.add(entry("assets/demo/models/item/be_mc_fb.json", beMcWithFb));
+        mEntries.add(entry("assets/demo/models/marrow_fallback/item/be_mc_fb.json", beMcFb));
+        mEntries.add(entry("assets/enderio/models/item/enderman_head.json", skullMc));
+        mEntries.add(entry("assets/enderio/models/marrow_fallback/item/enderman_head.json", skullFb));
+        mEntries.add(entry("assets/demo/models/item/skull_bare.json", skullBare));
+        mEntries.add(entry("assets/demo/models/marrow_fallback/item/skull_bare.json", skullFb));
+        mEntries.add(entry("assets/demo/models/item/skull_no_fb.json", skullMc));
+
+        VfsSection mVfs = buildVfsList(mEntries);
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp26.mountSlot(0, mVfs.vfs, mVfs.arena);
+        vp21.mountSlot(0, mVfs.vfs, mVfs.arena);
+        vp17.mountSlot(0, mVfs.vfs, mVfs.arena);
+
+        // #1 assertions on 26.1.2.
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/item/mut_a.json"), "26.1.2 mut_a resolves directly to terminal valid_c");
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/item/mut_b.json"), "26.1.2 mut_b resolves directly to terminal valid_c");
+        checkStr("{\"parent\":\"demo:block/valid_d\"}", vp26.getResource(false, "demo", "models/item/mut_a2.json"), "26.1.2 mut_a2 resolves directly to terminal valid_d");
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/item/mut_b2.json"), "26.1.2 mut_b2 resolves directly to terminal valid_c");
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/item/cli_x.json"), "26.1.2 3-way clique cli_x -> valid_c");
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/item/cli_y.json"), "26.1.2 3-way clique cli_y -> valid_c");
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/item/cli_z.json"), "26.1.2 3-way clique cli_z -> valid_c");
+        checkStr(ndSelf, vp26.getResource(false, "demo", "models/block/nd_self.json"), "26.1.2 no_data self-parent rejected");
+        checkStr(ndCycA, vp26.getResource(false, "demo", "models/block/nd_cyc_a.json"), "26.1.2 no_data mutual cycle A rejected");
+        checkStr(ndCycB, vp26.getResource(false, "demo", "models/block/nd_cyc_b.json"), "26.1.2 no_data mutual cycle B rejected");
+        checkStr(ndParA, vp26.getResource(false, "demo", "models/block/nd_par_a.json"), "26.1.2 no_data parent cycle rejected");
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/block/nd_via_ov.json"), "26.1.2 no_data via overrides resolves to terminal valid_c");
+        checkStr("{\"parent\":\"demo:block/valid_c\"}", vp26.getResource(false, "demo", "models/block/nd_chain_a.json"), "26.1.2 no_data chain resolves to terminal valid_c");
+
+        // #5a assertions on 26.1.2.
+        String caDirOut = new String(vp26.getResource(false, "demo", "models/block/ca_dir_base.json"), StandardCharsets.UTF_8);
+        check(caDirOut.contains("\"parent\":\"minecraft:block/block\""), "26.1.2 ca_dir_base reparented: " + caDirOut);
+        check(caDirOut.contains("\"north\":\"#all\""), "26.1.2 ca_dir_base preserves north -> #all: " + caDirOut);
+        check(caDirOut.contains("\"up\":\"#all\""), "26.1.2 ca_dir_base preserves up -> #all: " + caDirOut);
+        check(!caDirOut.contains("\"east\":"), "26.1.2 ca_dir_base omits unreferenced east: " + caDirOut);
+        check(caDirOut.contains("\"all\":\"minecraft:block/stone\""), "26.1.2 ca_dir_base fills fallback all: " + caDirOut);
+        String caPartOut = new String(vp26.getResource(false, "demo", "models/block/ca_partial_base.json"), StandardCharsets.UTF_8);
+        check(caPartOut.contains("\"north\":\"demo:block/custom_n\""), "26.1.2 ca_partial_base keeps explicit north: " + caPartOut);
+        check(caPartOut.contains("\"south\":\"#all\""), "26.1.2 ca_partial_base preserves south -> #all: " + caPartOut);
+        check(caPartOut.contains("\"all\":\"demo:block/custom_n\""), "26.1.2 ca_partial_base fills all from best texture: " + caPartOut);
+
+        // #5b assertions on 26.1.2.
+        checkStr(deep9Child, vp26.getResource(false, "demo", "models/block/deep9_child.json"), "26.1.2 unfinished 8-parent walk treated as unknown (no stone shadow)");
+        String d8Out = new String(vp26.getResource(false, "demo", "models/block/deep8_child.json"), StandardCharsets.UTF_8);
+        check(d8Out.contains("\"north\":\"demo:block/p\""), "26.1.2 finished 8-parent walk fills unresolved north: " + d8Out);
+
+        // #5c assertions on 26.1.2.
+        String pcOut = new String(vp26.getResource(false, "demo", "models/block/p_val_credit.json"), StandardCharsets.UTF_8);
+        check(pcOut.contains("\"particle\":\"demo:block/a\""), "26.1.2 value 'particle' does not suppress particle injection: " + pcOut);
+        String poOut = new String(vp26.getResource(false, "demo", "models/block/p_other_key.json"), StandardCharsets.UTF_8);
+        check(poOut.contains("\"all\":\"demo:block/a\",\"particle\":\"demo:block/a\""), "26.1.2 nested other.particle does not suppress textures.particle injection: " + poOut);
+        String peOut = new String(vp26.getResource(false, "demo", "models/block/p_esc_tail.json"), StandardCharsets.UTF_8);
+        check(peOut.contains("\"particle\":\"demo:block/a\""), "26.1.2 escaped quote particle tail does not suppress injection: " + peOut);
+        checkStr(pPresentRaw, vp26.getResource(false, "demo", "models/block/p_present_raw.json"), "26.1.2 model with textures.particle stays byte-for-byte unchanged");
+
+        // Addition B assertions on 26.1.2.
+        String beBareOut = new String(vp26.getResource(false, "demo", "models/item/be_bare.json"), StandardCharsets.UTF_8);
+        check(beBareOut.contains("\"parent\":\"minecraft:block/cube_all\"") && beBareOut.contains("\"all\":\"minecraft:block/stone\""),
+            "26.1.2 bare builtin/entity rewritten to cube_all + stone: " + beBareOut);
+        String beMcTexOut = new String(vp26.getResource(false, "demo", "models/item/be_mc_tex.json"), StandardCharsets.UTF_8);
+        check(beMcTexOut.contains("\"parent\":\"minecraft:block/cube_all\"") && beMcTexOut.contains("\"all\":\"demo:block/tank\""),
+            "26.1.2 minecraft:builtin/entity reuses existing particle texture: " + beMcTexOut);
+        String beElemsOut = new String(vp26.getResource(false, "demo", "models/block/be_elems.json"), StandardCharsets.UTF_8);
+        check(!beElemsOut.contains("\"parent\":"), "26.1.2 builtin/entity with elements omits parent: " + beElemsOut);
+        checkStr(beMcFb, vp26.getResource(false, "demo", "models/item/be_mc_fb.json"), "26.1.2 minecraft:builtin/entity uses marrow_fallback");
+
+        // Addition C assertions (1.21.1 + 26.1.2 + getRaw).
+        checkStr(skullFb, vp21.getResource(false, "enderio", "models/item/enderman_head.json"), "1.21.1 minecraft:item/template_skull uses marrow_fallback");
+        checkStr(skullFb, vp26.getResource(false, "enderio", "models/item/enderman_head.json"), "26.1.2 minecraft:item/template_skull uses marrow_fallback");
+        checkStr(skullMc, vp21.getRaw("assets/enderio/models/item/enderman_head.json"), "getRaw keeps original enderman_head");
+        checkStr(skullFb, vp21.getResource(false, "demo", "models/item/skull_bare.json"), "1.21.1 item/template_skull uses marrow_fallback");
+        checkStr(skullFb, vp26.getResource(false, "demo", "models/item/skull_bare.json"), "26.1.2 item/template_skull uses marrow_fallback");
+        checkStr(skullMc, vp21.getResource(false, "demo", "models/item/skull_no_fb.json"), "1.21.1 template_skull without fallback untouched");
+        checkStr(skullMc, vp26.getResource(false, "demo", "models/item/skull_no_fb.json"), "26.1.2 template_skull without fallback untouched");
+
+        // 1.21.1 and 1.7.10 byte-for-byte invariance for 26-only rewrites.
+        checkStr(mutA, vp21.getResource(false, "demo", "models/item/mut_a.json"), "1.21.1 mut_a untouched");
+        checkStr(mutA, vp17.getResource(false, "demo", "models/item/mut_a.json"), "1.7.10 mut_a untouched");
+        checkStr(ndSelf, vp21.getResource(false, "demo", "models/block/nd_self.json"), "1.21.1 nd_self untouched");
+        checkStr(ndSelf, vp17.getResource(false, "demo", "models/block/nd_self.json"), "1.7.10 nd_self untouched");
+        checkStr(caDirBase, vp21.getResource(false, "demo", "models/block/ca_dir_base.json"), "1.21.1 ca_dir_base untouched");
+        checkStr(caDirBase, vp17.getResource(false, "demo", "models/block/ca_dir_base.json"), "1.7.10 ca_dir_base untouched");
+        checkStr(deep8Child, vp21.getResource(false, "demo", "models/block/deep8_child.json"), "1.21.1 deep8_child untouched");
+        checkStr(deep8Child, vp17.getResource(false, "demo", "models/block/deep8_child.json"), "1.7.10 deep8_child untouched");
+        checkStr(pValCredit, vp21.getResource(false, "demo", "models/block/p_val_credit.json"), "1.21.1 p_val_credit untouched");
+        checkStr(pValCredit, vp17.getResource(false, "demo", "models/block/p_val_credit.json"), "1.7.10 p_val_credit untouched");
+        checkStr(beBare, vp21.getResource(false, "demo", "models/item/be_bare.json"), "1.21.1 be_bare untouched");
+        checkStr(beBare, vp17.getResource(false, "demo", "models/item/be_bare.json"), "1.7.10 be_bare untouched");
+        checkStr(beMcTex, vp21.getResource(false, "demo", "models/item/be_mc_tex.json"), "1.21.1 be_mc_tex untouched");
+        checkStr(beMcTex, vp17.getResource(false, "demo", "models/item/be_mc_tex.json"), "1.7.10 be_mc_tex untouched");
+        checkStr(beElems, vp21.getResource(false, "demo", "models/block/be_elems.json"), "1.21.1 be_elems untouched");
+        checkStr(beMcWithFb, vp21.getResource(false, "demo", "models/item/be_mc_fb.json"), "1.21.1 minecraft:builtin/entity untouched");
+
+        // --- 4. Opaque custom_data in SERVER_DATA + Addition A: cascade-defer orphaned advancements ---
+        String rCustomDataMc = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],"
+            + "\"key\":{\"A\":{\"item\":\"minecraft:iron_ingot\"}},"
+            + "\"result\":{\"id\":\"mymod:gear\",\"count\":1,\"components\":{\"minecraft:custom_data\":{\"forge:note\":1}}}}";
+        String rCustomDataBare = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],"
+            + "\"key\":{\"A\":{\"item\":\"minecraft:iron_ingot\"}},"
+            + "\"result\":{\"id\":\"mymod:gear\",\"count\":1,\"components\":{\"custom_data\":{\"neoforge:nested\":{\"forge:x\":2}}}}}";
+        String rRealLoaderComp = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],"
+            + "\"key\":{\"A\":{\"item\":\"minecraft:iron_ingot\"}},"
+            + "\"result\":{\"id\":\"mymod:gear\",\"count\":1,\"components\":{\"neoforge:real_comp\":{}}}}";
+        String rTopCustomData = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],"
+            + "\"key\":{\"A\":{\"item\":\"minecraft:iron_ingot\"}},"
+            + "\"custom_data\":{\"forge:note\":1},\"result\":{\"id\":\"mymod:gear\",\"count\":1}}";
+        String lCustomData = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1.0,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"mymod:gear\","
+            + "\"functions\":[{\"function\":\"minecraft:set_components\",\"components\":{\"minecraft:custom_data\":{\"forge:note\":1,\"type\":\"mymod:opaque\"}}}]}]}]}";
+        String aCustomData = "{\"parent\":\"minecraft:story/root\",\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\","
+            + "\"conditions\":{\"items\":[{\"items\":\"mymod:gear\",\"predicates\":{\"minecraft:custom_data\":{\"forge:note\":1,\"items\":\"mymod:missing_item\"}}}]}}}}";
+        String aMekRoot = "{\"criteria\":{\"auto\":{\"trigger\":\"mekanism:logged_in\"}}}";
+        String aMekMat = "{\"parent\":\"mekanism:root\",\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"mymod:gear\"}]}}}}";
+        String aMekSaw = "{\"parent\":\"mekanism:materials\",\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"mymod:gear\"}]}}}}";
+        String aGenHeat = "{\"parent\":\"mekanism:root\",\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"mymod:gear\"}]}}}}";
+        String aGenSolar = "{\"parent\":\"mekanismgenerators:heat_generator\",\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"mymod:gear\"}]}}}}";
+        String aMcChild = "{\"parent\":\"mekanism:root\",\"criteria\":{\"x\":{\"trigger\":\"minecraft:tick\"}}}";
+        String aExtParent = "{\"parent\":\"other:not_present\",\"criteria\":{\"x\":{\"trigger\":\"minecraft:tick\"}}}";
+
+        VfsSection sdVfs = buildVfs(
+            entry("data/mymod/recipe/cd_mc.json", rCustomDataMc),
+            entry("data/mymod/recipe/cd_bare.json", rCustomDataBare),
+            entry("data/mymod/recipe/real_loader_comp.json", rRealLoaderComp),
+            entry("data/mymod/recipe/top_cd.json", rTopCustomData),
+            entry("data/mymod/loot_table/cd_loot.json", lCustomData),
+            entry("data/mymod/advancement/cd_adv.json", aCustomData),
+            entry("data/mekanism/advancement/root.json", aMekRoot),
+            entry("data/mekanism/advancement/materials.json", aMekMat),
+            entry("data/mekanism/advancement/sawmill.json", aMekSaw),
+            entry("data/mekanismgenerators/advancement/heat_generator.json", aGenHeat),
+            entry("data/mekanismgenerators/advancement/solar_generator.json", aGenSolar),
+            entry("data/minecraft/advancement/mc_child.json", aMcChild),
+            entry("data/mymod/advancement/ext_parent.json", aExtParent)
+        );
+        byte[] sdClot = buildClotImageWithMcnt(sdVfs.vfs, sdVfs.count, sdVfs.arena, buildMinimalMcnt("mymod:gear"));
+        VirtualPackV2 sd21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 sd26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        sd21.mountClotImage(0, sdClot, true);
+        sd26.mountClotImage(0, sdClot, true);
+
+        checkStr(rCustomDataMc, sd21.getResource(true, "mymod", "recipe/cd_mc.json"), "1.21.1 minecraft:custom_data forge: key kept");
+        checkStr(rCustomDataBare, sd21.getResource(true, "mymod", "recipe/cd_bare.json"), "1.21.1 bare custom_data neoforge: key kept");
+        check(sd21.getResource(true, "mymod", "recipe/real_loader_comp.json") == null, "1.21.1 neoforge: component key still deferred");
+        check(sd21.getResource(true, "mymod", "recipe/top_cd.json") == null, "1.21.1 top-level custom_data with forge: key still deferred");
+        checkStr(lCustomData, sd21.getResource(true, "mymod", "loot_table/cd_loot.json"), "1.21.1 loot set_components custom_data kept");
+        checkStr(aCustomData, sd21.getResource(true, "mymod", "advancement/cd_adv.json"), "1.21.1 advancement predicates custom_data kept");
+        checkStr(aCustomData, sd26.getResource(true, "mymod", "advancement/cd_adv.json"), "26.1.2 advancement predicates custom_data kept");
+
+        // Cascade-deferral checks on both 1.21.1 and 26.1.2.
+        VirtualPackV2[] sdPacks = new VirtualPackV2[] { sd21, sd26 };
+        for (int pi = 0; pi < sdPacks.length; pi++) {
+            VirtualPackV2 p = sdPacks[pi];
+            String tag = pi == 0 ? "1.21.1" : "26.1.2";
+            check(p.getResource(true, "mekanism", "advancement/root.json") == null, tag + " mekanism:root deferred");
+            check(p.getResource(true, "mekanism", "advancement/materials.json") == null, tag + " mekanism:materials cascade-deferred");
+            check(p.getResource(true, "mekanism", "advancement/sawmill.json") == null, tag + " mekanism:sawmill cascade-deferred");
+            check(p.getResource(true, "mekanismgenerators", "advancement/heat_generator.json") == null, tag + " cross-ns heat_generator cascade-deferred");
+            check(p.getResource(true, "mekanismgenerators", "advancement/solar_generator.json") == null, tag + " cross-ns solar_generator cascade-deferred");
+            check(!p.resourceExists(true, "mekanism", "advancement/sawmill.json"), tag + " sawmill resourceExists false");
+            check(!p.getNamespaces(true).contains("mekanism"), tag + " empty deferred mekanism namespace removed");
+            check(!p.getNamespaces(true).contains("mekanismgenerators"), tag + " empty deferred mekanismgenerators namespace removed");
+            checkStr(aMekSaw, p.getRaw("data/mekanism/advancement/sawmill.json"), tag + " getRaw keeps cascade-deferred sawmill");
+            checkStr(aMcChild, p.getResource(true, "minecraft", "advancement/mc_child.json"), tag + " minecraft namespace advancement never deferred");
+            checkStr(aExtParent, p.getResource(true, "mymod", "advancement/ext_parent.json"), tag + " advancement with non-deferred parent kept");
+        }
+        checkEq(7, sd21.deferredServerDataCount(), "1.21.1 deferred = 2 recipes + 5 cascaded advancements");
+
+        // --- 2 & 3. 1.7.10 classpath ClassLoader cache isolation, URL root pinning, and 4 MiB cap ---
+        Path base = Files.createTempDirectory("vp2-mc17-v22-");
+        ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+        try {
+            Path rootA = base.resolve("rootA");
+            Path rootB = base.resolve("rootB");
+            Path rootCap = base.resolve("rootCap");
+            Path rootEmpty = base.resolve("rootEmpty");
+            Files.createDirectories(rootA.resolve("assets/minecraft/textures/items"));
+            Files.createDirectories(rootA.resolve("assets/minecraft/textures/blocks"));
+            Files.createDirectories(rootB.resolve("assets/minecraft/textures/items"));
+            Files.createDirectories(rootB.resolve("assets/minecraft/textures/blocks"));
+            Files.createDirectories(rootCap.resolve("assets/minecraft/textures/items"));
+            Files.createDirectories(rootCap.resolve("assets/minecraft/textures/blocks"));
+            Files.createDirectories(rootEmpty);
+
+            Files.write(rootA.resolve("assets/minecraft/textures/items/bucket_empty.png"), "bucket-A".getBytes(StandardCharsets.UTF_8));
+            Files.write(rootB.resolve("assets/minecraft/textures/items/bucket_empty.png"), "bucket-B".getBytes(StandardCharsets.UTF_8));
+            // PNG only in rootA, mcmeta only in rootB -> must NOT mix!
+            Files.write(rootA.resolve("assets/minecraft/textures/blocks/water_still.png"), "water-A".getBytes(StandardCharsets.UTF_8));
+            Files.write(rootB.resolve("assets/minecraft/textures/blocks/water_still.png.mcmeta"), "water-meta-B".getBytes(StandardCharsets.UTF_8));
+            // PNG only in rootB, mcmeta in BOTH rootA and rootB -> must pick rootB's mcmeta!
+            Files.write(rootA.resolve("assets/minecraft/textures/blocks/fire_layer_0.png.mcmeta"), "fire-meta-A".getBytes(StandardCharsets.UTF_8));
+            Files.write(rootB.resolve("assets/minecraft/textures/blocks/fire_layer_0.png"), "fire-B".getBytes(StandardCharsets.UTF_8));
+            Files.write(rootB.resolve("assets/minecraft/textures/blocks/fire_layer_0.png.mcmeta"), "fire-meta-B".getBytes(StandardCharsets.UTF_8));
+
+            // 4 MiB boundary files.
+            int fourMiB = 4 * 1024 * 1024;
+            byte[] exact4M = new byte[fourMiB];
+            exact4M[0] = 0x55;
+            exact4M[fourMiB - 1] = 0x2A;
+            byte[] over4M = new byte[fourMiB + 1];
+            over4M[0] = 0x11;
+            Files.write(rootCap.resolve("assets/minecraft/textures/blocks/soul_sand.png"), exact4M);
+            Files.write(rootCap.resolve("assets/minecraft/textures/items/stick.png"), over4M);
+            Files.write(rootCap.resolve("assets/minecraft/textures/items/stick.png.mcmeta"), "small-meta".getBytes(StandardCharsets.UTF_8));
+            Files.write(rootCap.resolve("assets/minecraft/textures/blocks/fire_layer_0.png"), "tiny-fire".getBytes(StandardCharsets.UTF_8));
+            Files.write(rootCap.resolve("assets/minecraft/textures/blocks/fire_layer_0.png.mcmeta"), over4M);
+
+            // JAR roots: jarA has water_still.png + fire_layer_0.png + fire_layer_0.png.mcmeta; jarB has water_still.png.mcmeta.
+            Path jarA = base.resolve("packA.jar");
+            Path jarB = base.resolve("packB.jar");
+            Map<String, byte[]> jarAMap = new LinkedHashMap<String, byte[]>();
+            jarAMap.put("assets/minecraft/textures/blocks/water_still.png", "jar-water-A".getBytes(StandardCharsets.UTF_8));
+            jarAMap.put("assets/minecraft/textures/blocks/fire_layer_0.png", "jar-fire-A".getBytes(StandardCharsets.UTF_8));
+            jarAMap.put("assets/minecraft/textures/blocks/fire_layer_0.png.mcmeta", "jar-fire-meta-A".getBytes(StandardCharsets.UTF_8));
+            writeZipJar(jarA, jarAMap);
+            Map<String, byte[]> jarBMap = new LinkedHashMap<String, byte[]>();
+            jarBMap.put("assets/minecraft/textures/blocks/water_still.png.mcmeta", "jar-water-meta-B".getBytes(StandardCharsets.UTF_8));
+            writeZipJar(jarB, jarBMap);
+
+            VfsSection cpSlot = buildVfs(
+                entry("assets/x/models/block/heavy_water.json", "{\"textures\":{\"particle\":\"minecraft:block/water_still\"}}"),
+                entry("assets/x/models/block/cold_fire.json", "{\"textures\":{\"particle\":\"minecraft:block/fire_0\"}}"),
+                entry("assets/x/models/item/debug_stick.json", "{\"textures\":{\"layer0\":\"minecraft:item/stick\"}}"),
+                entry("assets/x/blockstates/head.json", "{\"variants\":{\"\":{\"model\":\"minecraft:block/skull\"}}}")
+            );
+            VirtualPackV2 cpVp = new VirtualPackV2(HostAbi.MC_1_7_10);
+            cpVp.mountSlot(0, cpSlot.vfs, cpSlot.arena);
+
+            try (java.net.URLClassLoader loaderA = new java.net.URLClassLoader(new java.net.URL[] { rootA.toUri().toURL() }, null);
+                 java.net.URLClassLoader loaderB = new java.net.URLClassLoader(new java.net.URL[] { rootB.toUri().toURL() }, null);
+                 java.net.URLClassLoader loaderEmpty = new java.net.URLClassLoader(new java.net.URL[] { rootEmpty.toUri().toURL() }, null);
+                 java.net.URLClassLoader loaderDual = new java.net.URLClassLoader(
+                     new java.net.URL[] { rootA.toUri().toURL(), rootB.toUri().toURL() }, null);
+                 java.net.URLClassLoader loaderJars = new java.net.URLClassLoader(
+                     new java.net.URL[] { jarA.toUri().toURL(), jarB.toUri().toURL() }, null);
+                 java.net.URLClassLoader loaderCap = new java.net.URLClassLoader(new java.net.URL[] { rootCap.toUri().toURL() }, null)) {
+
+                // #2: Positive & negative cache isolation across context loaders in the same snapshot.
+                Thread.currentThread().setContextClassLoader(loaderEmpty);
+                check(cpVp.getResource(false, "x", "textures/items/oil_bucket.png") == null, "loaderEmpty misses oil_bucket");
+                int afterEmptyMiss = cpVp.legacyTextureResolveCount();
+                check(cpVp.getResource(false, "x", "textures/items/oil_bucket.png") == null, "loaderEmpty cached miss");
+                checkEq(afterEmptyMiss, cpVp.legacyTextureResolveCount(), "loaderEmpty miss hit cache");
+
+                Thread.currentThread().setContextClassLoader(loaderA);
+                checkStr("bucket-A", cpVp.getResource(false, "x", "textures/items/oil_bucket.png"), "loaderA does not receive loaderEmpty cached miss");
+                int afterAHit = cpVp.legacyTextureResolveCount();
+                checkStr("bucket-A", cpVp.getResource(false, "x", "textures/items/oil_bucket.png"), "loaderA cached hit");
+                checkEq(afterAHit, cpVp.legacyTextureResolveCount(), "loaderA hit cached");
+
+                Thread.currentThread().setContextClassLoader(loaderB);
+                checkStr("bucket-B", cpVp.getResource(false, "x", "textures/items/oil_bucket.png"), "loaderB does not receive loaderA cached bytes");
+
+                Thread.currentThread().setContextClassLoader(loaderEmpty);
+                check(cpVp.getResource(false, "x", "textures/items/oil_bucket.png") == null, "loaderEmpty still misses after loaderA/B");
+
+                Thread.currentThread().setContextClassLoader(null);
+                check(cpVp.getResource(false, "x", "textures/items/oil_bucket.png") == null, "null TCCL does not receive loaderA/B bytes");
+
+                // #3a: Same-URLClassLoader multi-root isolation (directories).
+                Thread.currentThread().setContextClassLoader(loaderDual);
+                checkStr("water-A", cpVp.getResource(false, "x", "textures/blocks/heavy_water.png"), "dual-root water PNG from rootA");
+                check(cpVp.getResource(false, "x", "textures/blocks/heavy_water.png.mcmeta") == null, "dual-root water mcmeta in rootB rejected");
+                check(!cpVp.resourceExists(false, "x", "textures/blocks/heavy_water.png.mcmeta"), "dual-root water mcmeta exists false");
+                checkStr("fire-B", cpVp.getResource(false, "x", "textures/blocks/cold_fire.png"), "dual-root fire PNG from rootB");
+                checkStr("fire-meta-B", cpVp.getResource(false, "x", "textures/blocks/cold_fire.png.mcmeta"), "dual-root fire mcmeta pinned to rootB (not rootA)");
+                check(cpVp.resourceExists(false, "x", "textures/blocks/cold_fire.png.mcmeta"), "dual-root fire mcmeta exists true");
+
+                // #3b: Same-URLClassLoader multi-root isolation (JARs).
+                Thread.currentThread().setContextClassLoader(loaderJars);
+                checkStr("jar-water-A", cpVp.getResource(false, "x", "textures/blocks/heavy_water.png"), "jar-root water PNG from jarA");
+                check(cpVp.getResource(false, "x", "textures/blocks/heavy_water.png.mcmeta") == null, "jar-root water mcmeta in jarB rejected");
+                checkStr("jar-fire-A", cpVp.getResource(false, "x", "textures/blocks/cold_fire.png"), "jar-root fire PNG from jarA");
+                checkStr("jar-fire-meta-A", cpVp.getResource(false, "x", "textures/blocks/cold_fire.png.mcmeta"), "jar-root fire mcmeta from jarA paired");
+
+                // #3c: 4 MiB cap parity in exists and read.
+                Thread.currentThread().setContextClassLoader(loaderCap);
+                check(cpVp.resourceExists(false, "x", "textures/blocks/head.png"), "exact 4 MiB PNG exists true");
+                byte[] got4M = cpVp.getResource(false, "x", "textures/blocks/head.png");
+                check(got4M != null && got4M.length == fourMiB && got4M[0] == 0x55 && got4M[fourMiB - 1] == 0x2A, "exact 4 MiB PNG read intact");
+                check(!cpVp.resourceExists(false, "x", "textures/items/debug_stick.png"), "4 MiB + 1 PNG exists false");
+                check(cpVp.getResource(false, "x", "textures/items/debug_stick.png") == null, "4 MiB + 1 PNG read null");
+                check(!cpVp.resourceExists(false, "x", "textures/items/debug_stick.png.mcmeta"), "oversized PNG mcmeta exists false");
+                check(cpVp.getResource(false, "x", "textures/items/debug_stick.png.mcmeta") == null, "oversized PNG mcmeta read null");
+                check(cpVp.resourceExists(false, "x", "textures/blocks/cold_fire.png"), "small PNG with oversized mcmeta exists true");
+                checkStr("tiny-fire", cpVp.getResource(false, "x", "textures/blocks/cold_fire.png"), "small PNG with oversized mcmeta reads");
+                check(!cpVp.resourceExists(false, "x", "textures/blocks/cold_fire.png.mcmeta"), "4 MiB + 1 mcmeta exists false");
+                check(cpVp.getResource(false, "x", "textures/blocks/cold_fire.png.mcmeta") == null, "4 MiB + 1 mcmeta read null");
+
+                // #3d: Unknown contentLength (-1) stream exceeding 4 MiB.
+                final byte[] streamOver = over4M;
+                ClassLoader streamLoader = new ClassLoader(null) {
+                    @Override
+                    public java.net.URL getResource(String name) {
+                        if (!"assets/minecraft/textures/items/stick.png".equals(name)) {
+                            return null;
+                        }
+                        try {
+                            return new java.net.URL("mem", "local", -1, "/root/" + name, new java.net.URLStreamHandler() {
+                                @Override
+                                protected java.net.URLConnection openConnection(java.net.URL u) {
+                                    return new java.net.URLConnection(u) {
+                                        @Override public void connect() {}
+                                        @Override public long getContentLengthLong() { return -1L; }
+                                        @Override public int getContentLength() { return -1; }
+                                        @Override public InputStream getInputStream() {
+                                            return new java.io.ByteArrayInputStream(streamOver);
+                                        }
+                                    };
+                                }
+                            });
+                        } catch (java.net.MalformedURLException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                };
+                Thread.currentThread().setContextClassLoader(streamLoader);
+                check(!cpVp.resourceExists(false, "x", "textures/items/debug_stick.png"), "unknown-length 4 MiB + 1 stream exists false");
+                check(cpVp.getResource(false, "x", "textures/items/debug_stick.png") == null, "unknown-length 4 MiB + 1 stream read null");
+            }
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTccl);
+            deleteTree(base);
+        }
+    }
+
     public static class TestOccProps {
         public boolean canOcclude = true;
         public TestOccProps noOcclusion() {
