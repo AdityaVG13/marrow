@@ -4,7 +4,8 @@ namespace chunk
 // section mesher and 36-bit symmetric `u64` CaveGraph BFS visibility builder.
 //
 // Reuses canonical section dimensions, face indices, `SpriteRect`, `compute_corner_ao`,
-// `should_flip_ao`, and `baked_face_shade_permille` from `chunk`, plus `prim` face bits
+// `baked_ao_factor_permille`, `baked_ao_factor_f32`, `baked_should_flip_quad`, and
+// `baked_face_shade_permille` from `chunk`, plus `prim` face bits
 // and little-endian byte writers. Keeps `caps: []` and zero shared mutable state so
 // worker threads can mesh disjoint sections concurrently using thread-local
 // `MesherScratch` instances.
@@ -143,31 +144,24 @@ pub fn fast_pos_from_block(block: u32) -> u16 {
 }
 
 /// Maps corner ambient occlusion level (`0..=3`, clamped) to exact per-mille brightness
-/// (`500, 600, 800, 1000`, corresponding to `[0.5, 0.6, 0.8, 1.0]`).
+/// (`500, 650, 800, 1000`, corresponding to `[0.5, 0.65, 0.8, 1.0]`), delegating directly
+/// to `baked_ao_factor_permille` so `fast_mesher` and `baked_mesher` share one curve
+/// (white `0xFF` encodes as `128, 166, 204, 255`).
+///
+/// Note: `gpu.terrain_vanilla_ao_f32` (`mdi_terrain.blood`) uses Minecraft's deeper
+/// linear vanilla curve `(1.0 + ao + (3 - ao) * 0.2) / 4.0` (`0.4, 0.6, 0.8, 1.0`),
+/// where AO `0` encodes as `102/255` (`0x66`) instead of `128/255` (`0x80`) here and
+/// AO `1` encodes as `153/255` (`0x99`) instead of `166/255` (`0xA6`).
 pub fn fast_ao_factor_permille(ao: u8) -> u32 {
-    if ao == 0u8 {
-        500u32
-    } else if ao == 1u8 {
-        600u32
-    } else if ao == 2u8 {
-        800u32
-    } else {
-        1000u32
-    }
+    baked_ao_factor_permille(ao)
 }
 
 /// Maps corner ambient occlusion level (`0..=3`, clamped) to `f32` brightness
-/// (`0.5, 0.6, 0.8, 1.0`).
+/// (`0.5, 0.65, 0.8, 1.0`), delegating directly to `baked_ao_factor_f32` (matches
+/// `fast_ao_factor_permille`; see its doc for the `128/255` vs `102/255` AO `0`
+/// difference against `gpu.terrain_vanilla_ao_f32`).
 pub fn fast_ao_factor_f32(ao: u8) -> f32 {
-    if ao == 0u8 {
-        0.5f32
-    } else if ao == 1u8 {
-        0.6f32
-    } else if ao == 2u8 {
-        0.8f32
-    } else {
-        1.0f32
-    }
+    baked_ao_factor_f32(ao)
 }
 
 /// Multiplies the R (`0..7`), G (`8..15`), and B (`16..23`) channels of packed `ABGR8`
@@ -184,9 +178,12 @@ pub fn fast_modulate_color_abgr8(tint_abgr: u32, shade_pm: u32, ao_pm: u32) -> u
     a | (b << 16u32) | (g << 8u32) | r
 }
 
-/// Returns `true` when emitting a quad's vertices rotated as `(1, 2, 3, 0)` avoids
-/// diagonal interpolation anisotropy: flips when `ao0 + ao2 > ao1 + ao3` (reusing
-/// `should_flip_ao`), breaking exact AO ties by `l0 + l2 > l1 + l3`.
+/// Returns `true` when emitting a quad's vertices rotated as `(1, 2, 3, 0)` connects
+/// the brighter diagonal to eliminate AO interpolation anisotropy, reusing
+/// `baked_should_flip_quad` (`ao0 + ao2 < ao1 + ao3`, aligned with `baked_mesher`'s
+/// index diagonal `(1, 2, 3, 3, 0, 1)` when drawn with a shared `(0, 1, 2, 0, 2, 3)`
+/// quad EBO). Breaks exact AO ties by connecting the brighter lightmap diagonal
+/// (`l0 + l2 < l1 + l3`).
 pub fn fast_should_flip_quad(
     ao0: u8,
     ao1: u8,
@@ -197,13 +194,13 @@ pub fn fast_should_flip_quad(
     l2: u16,
     l3: u16,
 ) -> bool {
-    if should_flip_ao(ao0, ao1, ao2, ao3) {
+    if baked_should_flip_quad(ao0, ao1, ao2, ao3) {
         return true
     }
-    if should_flip_ao(ao1, ao2, ao3, ao0) {
+    if baked_should_flip_quad(ao1, ao2, ao3, ao0) {
         return false
     }
-    l0.to_u32() + l2.to_u32() > l1.to_u32() + l3.to_u32()
+    l0.to_u32() + l2.to_u32() < l1.to_u32() + l3.to_u32()
 }
 
 /// Returns the flat bucket index `pass * 6 + facing` in `0..24`, defaulting out-of-range
@@ -474,6 +471,10 @@ pub struct BlockAppearance {
     pub emissive_light: u8,
     /// Fluid top-face height in sixteenths of a block (`0` for non-fluid; `1..=16` for fluids).
     pub fluid_height: u8,
+    /// Fluid family identifier (`0` matches only the exact same `block_id`; equal
+    /// non-zero IDs link source and flowing states of one fluid without blending
+    /// unrelated fluids sharing `FAST_PASS_TRANSLUCENT`).
+    pub fluid_family_id: u16,
 }
 
 /// Returns the default `BlockAppearance` (full sprite UVs, solid pass, AO enabled, untinted).
@@ -485,6 +486,7 @@ pub fn block_appearance_default() -> BlockAppearance {
         ao_enabled: 1u8,
         emissive_light: 0u8,
         fluid_height: 0u8,
+        fluid_family_id: 0u16,
     }
 }
 
@@ -504,6 +506,21 @@ pub fn block_appearance_uniform(
         ao_enabled: ao_enabled,
         emissive_light: emissive_light,
         fluid_height: fluid_height,
+        fluid_family_id: 0u16,
+    }
+}
+
+/// Returns a copy of `app` with `fluid_family_id` set (`0` matches only the exact
+/// same `block_id`; equal non-zero IDs link source and flowing states of one fluid).
+pub fn BlockAppearance.with_fluid_family(app: BlockAppearance, fluid_family_id: u16) -> BlockAppearance {
+    BlockAppearance {
+        face_uv: app.face_uv,
+        face_tint_mask: app.face_tint_mask,
+        render_pass: app.render_pass,
+        ao_enabled: app.ao_enabled,
+        emissive_light: app.emissive_light,
+        fluid_height: app.fluid_height,
+        fluid_family_id: fluid_family_id,
     }
 }
 
@@ -836,7 +853,7 @@ priv fn fm_row_has_non_air(sec: PaddedSection18, row: u64) -> bool {
     ((or0 | or1 | or2 | or3) & VOXEL_FLAG_NON_AIR) != 0u8
 }
 
-priv fn fm_same_fluid(entries: [BlockAppearance], nid: u16, self_id: u16, self_pass: u8) -> u8 {
+priv fn fm_same_fluid(entries: [BlockAppearance], nid: u16, self_id: u16, self_family: u16) -> u8 {
     if nid == 0u16 {
         return 0u8
     }
@@ -844,7 +861,7 @@ priv fn fm_same_fluid(entries: [BlockAppearance], nid: u16, self_id: u16, self_p
     if napp.fluid_height == 0u8 {
         return 0u8
     }
-    if nid == self_id || napp.render_pass == self_pass {
+    if nid == self_id || (self_family != 0u16 && napp.fluid_family_id == self_family) {
         std.num.min<u8>(napp.fluid_height, 16u8)
     } else {
         0u8
@@ -858,7 +875,7 @@ priv fn fm_fluid_corner_height(
     dx: i64,
     dz: i64,
     self_id: u16,
-    self_pass: u8,
+    self_family: u16,
     self_h: u32,
 ) -> u32 {
     let base: i64 = cur_i.to_i64()
@@ -869,10 +886,10 @@ priv fn fm_fluid_corner_height(
         let ox: i64 = dx - 1i64
         while ox <= dx {
             let ni: u64 = (base + oz * FM_STRIDE_Z_I64 + ox).to_u64()
-            let nh: u8 = fm_same_fluid(entries, sec.block_id[ni], self_id, self_pass)
+            let nh: u8 = fm_same_fluid(entries, sec.block_id[ni], self_id, self_family)
             if nh > 0u8 {
                 let above_id: u16 = sec.block_id[ni + FM_STRIDE_Y]
-                if fm_same_fluid(entries, above_id, self_id, self_pass) > 0u8 {
+                if fm_same_fluid(entries, above_id, self_id, self_family) > 0u8 {
                     return 16u32
                 }
                 sum += nh.to_u32()
@@ -1113,6 +1130,36 @@ priv fn fm_has_worst_case_capacity(scratch: MesherScratch) -> bool {
     true
 }
 
+priv fn fm_count_cube_voxel(
+    sec: PaddedSection18,
+    entries: [BlockAppearance],
+    cur: u64,
+    sid: u16,
+    sf: u8,
+    mut counts: [u32; 24],
+) {
+    let pass: u8 = fm_lookup_app(entries, sid).render_pass
+    let base_b: u64 = fast_bucket_index(pass, 0u8)
+    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
+        counts[base_b + 0u64] += 1u32
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
+        counts[base_b + 1u64] += 1u32
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
+        counts[base_b + 2u64] += 1u32
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
+        counts[base_b + 3u64] += 1u32
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
+        counts[base_b + 4u64] += 1u32
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
+        counts[base_b + 5u64] += 1u32
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn fm_count_bucket_quads(sec: PaddedSection18, table: BlockModelTable) -> [u32; 24] {
     let counts: [u32; 24] = [0u32; 24]
@@ -1206,26 +1253,7 @@ priv fn fm_count_bucket_quads(sec: PaddedSection18, table: BlockModelTable) -> [
                     x += 1u64
                     continue
                 }
-                let pass: u8 = fm_lookup_app(entries, sid).render_pass
-                let base_b: u64 = fast_bucket_index(pass, 0u8)
-                if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
-                    counts[base_b + 0u64] += 1u32
-                }
-                if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
-                    counts[base_b + 1u64] += 1u32
-                }
-                if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
-                    counts[base_b + 2u64] += 1u32
-                }
-                if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
-                    counts[base_b + 3u64] += 1u32
-                }
-                if !fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
-                    counts[base_b + 4u64] += 1u32
-                }
-                if !fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
-                    counts[base_b + 5u64] += 1u32
-                }
+                fm_count_cube_voxel(sec, entries, cur, sid, sf, mut counts)
                 x += 1u64
             }
             z += 1u64
@@ -1260,6 +1288,91 @@ priv fn fm_emit_boundary_face(
     )
     scratch.quad_counts[b] += 1u32
     scratch.total_quads += 1u32
+}
+
+priv fn fm_emit_cube_voxel(
+    sec: PaddedSection18,
+    entries: [BlockAppearance],
+    cur: u64,
+    sid: u16,
+    sf: u8,
+    x_u32: u32,
+    y_u32: u32,
+    z_u32: u32,
+    chunk_id: u16,
+    mut scratch: MesherScratch,
+) {
+    let c_down: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y])
+    let c_up: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y])
+    let c_north: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z])
+    let c_south: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z])
+    let c_west: bool = fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64])
+    let c_east: bool = fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64])
+    if c_down && c_up && c_north && c_south && c_west && c_east {
+        scratch.culled_faces += 6u32
+        return
+    }
+    let app: BlockAppearance = fm_lookup_app(entries, sid)
+    let h00: u32 = 16u32
+    let h01: u32 = 16u32
+    let h11: u32 = 16u32
+    let h10: u32 = 16u32
+    if app.fluid_height > 0u8 {
+        let sh: u32 = std.num.min<u8>(app.fluid_height, 16u8).to_u32()
+        let above_id: u16 = sec.block_id[cur + FM_STRIDE_Y]
+        if fm_same_fluid(entries, above_id, sid, app.fluid_family_id) == 0u8 {
+            h00 = fm_fluid_corner_height(sec, entries, cur, 0i64, 0i64, sid, app.fluid_family_id, sh)
+            h01 = fm_fluid_corner_height(sec, entries, cur, 0i64, 1i64, sid, app.fluid_family_id, sh)
+            h11 = fm_fluid_corner_height(sec, entries, cur, 1i64, 1i64, sid, app.fluid_family_id, sh)
+            h10 = fm_fluid_corner_height(sec, entries, cur, 1i64, 0i64, sid, app.fluid_family_id, sh)
+        }
+    }
+    let base_b: u64 = fast_bucket_index(app.render_pass, 0u8)
+    let culled: u32 = 0u32
+    if c_down {
+        culled += 1u32
+    } else {
+        let bi: u64 = base_b + 0u64
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_DOWN, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        scratch.quad_counts[bi] += 1u32
+    }
+    if c_up {
+        culled += 1u32
+    } else {
+        let bi: u64 = base_b + 1u64
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_UP, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        scratch.quad_counts[bi] += 1u32
+    }
+    if c_north {
+        culled += 1u32
+    } else {
+        let bi: u64 = base_b + 2u64
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_NORTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        scratch.quad_counts[bi] += 1u32
+    }
+    if c_south {
+        culled += 1u32
+    } else {
+        let bi: u64 = base_b + 3u64
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_SOUTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        scratch.quad_counts[bi] += 1u32
+    }
+    if c_west {
+        culled += 1u32
+    } else {
+        let bi: u64 = base_b + 4u64
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_WEST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        scratch.quad_counts[bi] += 1u32
+    }
+    if c_east {
+        culled += 1u32
+    } else {
+        let bi: u64 = base_b + 5u64
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_EAST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        scratch.quad_counts[bi] += 1u32
+    }
+    scratch.culled_faces += culled
+    scratch.total_quads += 6u32 - culled
 }
 
 /// Steady-state, zero-allocation fast mesher core (`@budget(max_heap_allocs: 0)`).
@@ -1369,79 +1482,7 @@ pub fn mesh_section_fast_core(
                     x += 1u64
                     continue
                 }
-                let c_down: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y])
-                let c_up: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y])
-                let c_north: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z])
-                let c_south: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z])
-                let c_west: bool = fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64])
-                let c_east: bool = fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64])
-                if c_down && c_up && c_north && c_south && c_west && c_east {
-                    scratch.culled_faces += 6u32
-                    x += 1u64
-                    continue
-                }
-                let app: BlockAppearance = fm_lookup_app(entries, sid)
-                let h00: u32 = 16u32
-                let h01: u32 = 16u32
-                let h11: u32 = 16u32
-                let h10: u32 = 16u32
-                if app.fluid_height > 0u8 {
-                    let sh: u32 = std.num.min<u8>(app.fluid_height, 16u8).to_u32()
-                    let above_id: u16 = sec.block_id[cur + FM_STRIDE_Y]
-                    if fm_same_fluid(entries, above_id, sid, app.render_pass) == 0u8 {
-                        h00 = fm_fluid_corner_height(sec, entries, cur, 0i64, 0i64, sid, app.render_pass, sh)
-                        h01 = fm_fluid_corner_height(sec, entries, cur, 0i64, 1i64, sid, app.render_pass, sh)
-                        h11 = fm_fluid_corner_height(sec, entries, cur, 1i64, 1i64, sid, app.render_pass, sh)
-                        h10 = fm_fluid_corner_height(sec, entries, cur, 1i64, 0i64, sid, app.render_pass, sh)
-                    }
-                }
-                let x_u32: u32 = x.to_u32()
-                let base_b: u64 = fast_bucket_index(app.render_pass, 0u8)
-                let culled: u32 = 0u32
-                if c_down {
-                    culled += 1u32
-                } else {
-                    let bi: u64 = base_b + 0u64
-                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_DOWN, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
-                    scratch.quad_counts[bi] += 1u32
-                }
-                if c_up {
-                    culled += 1u32
-                } else {
-                    let bi: u64 = base_b + 1u64
-                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_UP, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
-                    scratch.quad_counts[bi] += 1u32
-                }
-                if c_north {
-                    culled += 1u32
-                } else {
-                    let bi: u64 = base_b + 2u64
-                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_NORTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
-                    scratch.quad_counts[bi] += 1u32
-                }
-                if c_south {
-                    culled += 1u32
-                } else {
-                    let bi: u64 = base_b + 3u64
-                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_SOUTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
-                    scratch.quad_counts[bi] += 1u32
-                }
-                if c_west {
-                    culled += 1u32
-                } else {
-                    let bi: u64 = base_b + 4u64
-                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_WEST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
-                    scratch.quad_counts[bi] += 1u32
-                }
-                if c_east {
-                    culled += 1u32
-                } else {
-                    let bi: u64 = base_b + 5u64
-                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_EAST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
-                    scratch.quad_counts[bi] += 1u32
-                }
-                scratch.culled_faces += culled
-                scratch.total_quads += 6u32 - culled
+                fm_emit_cube_voxel(sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32, chunk_id, mut scratch)
                 x += 1u64
             }
             z += 1u64
@@ -1485,6 +1526,423 @@ pub fn mesh_section_fast(
         }
     }
     mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Hybrid MMDL2 custom-model meshing and blended biome tint application
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fm_wrap_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+priv fn fm_section_has_custom(sec: PaddedSection18) -> bool {
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            if fm_row_has_non_air(sec, row) {
+                let x: u64 = 0u64
+                while x < 16u64 {
+                    let cur: u64 = row + x
+                    let sf: u8 = sec.flags[cur]
+                    if (sf & VOXEL_FLAG_NON_AIR) != 0u8
+                        && (sf & VOXEL_FLAG_CUSTOM) != 0u8
+                        && sec.block_id[cur] != 0u16
+                    {
+                        return true
+                    }
+                    x += 1u64
+                }
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    false
+}
+
+priv fn fm_recompute_counts_and_ranges(mut scratch: MesherScratch) {
+    let cursor: u32 = 0u32
+    let total: u32 = 0u32
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let qc: u32 = (scratch.buckets[b].len() / FAST_QUAD_BYTES).to_u32()
+        scratch.quad_counts[b] = qc
+        let vc: u32 = qc * 4u32
+        scratch.ranges[b] = BucketRange { first_vertex: cursor, vertex_count: vc }
+        cursor += vc
+        total += qc
+        b += 1u64
+    }
+    scratch.total_quads = total
+}
+
+priv fn fm_count_mmdl2_variant_quads(
+    pack: Mmdl2Pack,
+    state: Mmdl2StateEntry,
+    variant: Mmdl2Variant,
+    sec: PaddedSection18,
+    sid: u16,
+    sf: u8,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    mut counts: [u32; 24],
+) {
+    let fq: u64 = variant.first_quad.to_u64()
+    let qc: u64 = variant.quad_count.to_u64()
+    if qc == 0u64 || !prim.has_range(pack.quads.len(), fq, qc) {
+        return
+    }
+    let pass: u8 = if state.render_pass < FM_PASS_COUNT_U8 { state.render_pass } else { FAST_PASS_SOLID }
+    let qi: u64 = 0u64
+    while qi < qc {
+        let quad: Mmdl2Quad = pack.quads[fq + qi]
+        let culled: bool = false
+        if quad.cull_face < FACE_COUNT {
+            if prim.Face6.from_u8(quad.cull_face) is .Some(face) {
+                let nb_i: u64 = padded18_idx(
+                    lx + prim.Face6.dx(face),
+                    ly + prim.Face6.dy(face),
+                    lz + prim.Face6.dz(face),
+                )
+                culled = fm_face_culled(sid, sf, sec.block_id[nb_i], sec.flags[nb_i])
+            } else {
+                culled = true
+            }
+        }
+        if !culled {
+            let facing: u8 = mmdl2_quad_facing(quad)
+            let bi: u64 = fast_bucket_index(pass, facing)
+            counts[bi] += 1u32
+        }
+        qi += 1u64
+    }
+}
+
+priv fn fm_count_mmdl2_state_quads(
+    pack: Mmdl2Pack,
+    state_id: u32,
+    sec: PaddedSection18,
+    sid: u16,
+    sf: u8,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    mut counts: [u32; 24],
+) {
+    let si: u64 = state_id.to_u64()
+    if si >= pack.states.len() {
+        return
+    }
+    let state: Mmdl2StateEntry = pack.states[si]
+    let fv: u64 = state.first_variant.to_u64()
+    let vc: u64 = state.variant_count.to_u64()
+    if vc == 0u64 || !prim.has_range(pack.variants.len(), fv, vc) {
+        return
+    }
+    if (state.flags & MMDL2_STATE_MULTIPART) != 0u8 {
+        let i: u64 = 0u64
+        while i < vc {
+            fm_count_mmdl2_variant_quads(
+                pack, state, pack.variants[fv + i], sec, sid, sf, lx, ly, lz, mut counts,
+            )
+            i += 1u64
+        }
+    } else if mmdl2_select_variant_index(pack.variants.view_of(), state, wx, wy, wz) is .Some(vi) {
+        fm_count_mmdl2_variant_quads(
+            pack, state, pack.variants[vi.to_u64()], sec, sid, sf, lx, ly, lz, mut counts,
+        )
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm_count_bucket_quads_with_mmdl2(
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+) -> [u32; 24] {
+    let counts: [u32; 24] = [0u32; 24]
+    let entries: [BlockAppearance] = table.entries.view_of()
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_i32: i32 = y.to_i32()
+        let wy: i32 = fm_wrap_add_i32(origin_by, y_i32)
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            if !fm_row_has_non_air(sec, row) {
+                z += 1u64
+                continue
+            }
+            let z_i32: i32 = z.to_i32()
+            let wz: i32 = fm_wrap_add_i32(origin_bz, z_i32)
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let cur: u64 = row + x
+                let sf: u8 = sec.flags[cur]
+                if (sf & VOXEL_FLAG_NON_AIR) == 0u8 {
+                    x += 1u64
+                    continue
+                }
+                let sid: u16 = sec.block_id[cur]
+                if sid == 0u16 {
+                    x += 1u64
+                    continue
+                }
+                if (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
+                    let x_i32: i32 = x.to_i32()
+                    let wx: i32 = fm_wrap_add_i32(origin_bx, x_i32)
+                    fm_count_mmdl2_state_quads(
+                        pack, sid.to_u32(), sec, sid, sf, x_i32, y_i32, z_i32, wx, wy, wz, mut counts,
+                    )
+                } else {
+                    fm_count_cube_voxel(sec, entries, cur, sid, sf, mut counts)
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    counts
+}
+
+/// Blends a row-major `(16 + 2 * radius) x (16 + 2 * radius)` column grid of
+/// `Mmdl2BiomeColor` values (`z * in_side + x`) using `blend_biome_column_grid`
+/// (`radius` in `0..=MMDL2_BIOME_BLEND_MAX_RADIUS`, default
+/// `MMDL2_BIOME_BLEND_DEFAULT_RADIUS = 2` for `5x5`), writes the 256 resulting
+/// per-column `ABGR8` channels (`z * 16 + x`) into `blended_grass`, `blended_foliage`,
+/// and `blended_water`, and writes the matching blended tint into `sec.biome_tint` for
+/// every non-air interior voxel whose `block_tint_channels[block_id]` selects
+/// `MMDL2_TINT_GRASS`, `MMDL2_TINT_FOLIAGE`, or `MMDL2_TINT_WATER`.
+///
+/// Voxels with `MMDL2_TINT_NONE`, `MMDL2_TINT_CONSTANT`, or a `block_id` outside
+/// `block_tint_channels` keep their existing `sec.biome_tint` unchanged.
+/// Returns `false` without mutating `sec` or the output arrays when `radius > 7` or
+/// `padded_biomes.len() < (16 + 2 * radius)^2`.
+@budget(max_heap_allocs: 0)
+pub fn apply_blended_biomes_to_section(
+    mut sec: PaddedSection18,
+    padded_biomes: [Mmdl2BiomeColor],
+    radius: u32,
+    block_tint_channels: [u8],
+    mut blended_grass: [u32; 256],
+    mut blended_foliage: [u32; 256],
+    mut blended_water: [u32; 256],
+) -> bool {
+    let blended: [Mmdl2BiomeColor; 256] = [Mmdl2BiomeColor.white(); 256]
+    if !blend_biome_column_grid(padded_biomes, radius, mut blended) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < MMDL2_BIOME_OUT_LEN {
+        let c: Mmdl2BiomeColor = blended[i]
+        blended_grass[i] = c.grass_abgr8
+        blended_foliage[i] = c.foliage_abgr8
+        blended_water[i] = c.water_abgr8
+        i += 1u64
+    }
+    let ch_len: u64 = block_tint_channels.len()
+    if sec.is_all_air() || ch_len == 0u64 {
+        return true
+    }
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            if !fm_row_has_non_air(sec, row) {
+                z += 1u64
+                continue
+            }
+            let z_col: u64 = z * 16u64
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let cur: u64 = row + x
+                if (sec.flags[cur] & VOXEL_FLAG_NON_AIR) != 0u8 {
+                    let sid: u16 = sec.block_id[cur]
+                    if sid != 0u16 {
+                        let bid: u64 = sid.to_u64()
+                        if bid < ch_len {
+                            let ch: u8 = block_tint_channels[bid]
+                            let col: u64 = z_col + x
+                            if ch == MMDL2_TINT_GRASS {
+                                sec.biome_tint[cur] = blended_grass[col]
+                            } else if ch == MMDL2_TINT_FOLIAGE {
+                                sec.biome_tint[cur] = blended_foliage[col]
+                            } else if ch == MMDL2_TINT_WATER {
+                                sec.biome_tint[cur] = blended_water[col]
+                            }
+                        }
+                    }
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    true
+}
+
+/// Steady-state, zero-allocation hybrid section mesher (`@budget(max_heap_allocs: 0)`)
+/// combining the standard cube/fluid fast path with `MMDL2` custom/non-cube emission.
+///
+/// Clears `scratch` (preserving capacity) and visits every non-air interior voxel in
+/// one pass. Standard voxels (`(flags & VOXEL_FLAG_CUSTOM) == 0`) run the unchanged
+/// fast cube/fluid path reading `sec.biome_tint`. Custom voxels
+/// (`(flags & VOXEL_FLAG_CUSTOM) != 0`) delegate to `emit_mmdl2_state_quads` using
+/// `pack`, `blended_grass`/`blended_foliage`/`blended_water` at column `z * 16 + x`,
+/// real world coordinates `(origin_bx + x, origin_by + y, origin_bz + z)` (wrapping
+/// `i32` addition for negative and boundary coordinates), and `chunk_id`. When
+/// `pack.states.len() == 0`, `sec.is_all_air()`, or `sec` is all-opaque with no
+/// interior custom voxels, delegates directly to `mesh_section_fast_core` for
+/// byte-identical output and shell-only fast paths.
+///
+/// Callers must ensure each needed bucket in `scratch` already has sufficient reserved
+/// capacity (custom models can emit more than `FAST_MAX_QUADS_PER_BUCKET` quads in one
+/// bucket; use `mesh_section_fast_with_mmdl2` to count and reserve on cold buffers).
+/// Recomputes `quad_counts` and `ranges` across all 24 buckets and returns total quads
+/// emitted.
+@budget(max_heap_allocs: 0)
+pub fn mesh_section_fast_with_mmdl2_core(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+) -> u32 {
+    if pack.states.len() == 0u64 || sec.is_all_air() {
+        return mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+    }
+    if sec.is_all_opaque_interior() && !fm_section_has_custom(sec) {
+        return mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+    }
+    scratch.clear()
+    let entries: [BlockAppearance] = table.entries.view_of()
+
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_u32: u32 = y.to_u32()
+        let wy: i32 = fm_wrap_add_i32(origin_by, y.to_i32())
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            if !fm_row_has_non_air(sec, row) {
+                z += 1u64
+                continue
+            }
+            let z_u32: u32 = z.to_u32()
+            let wz: i32 = fm_wrap_add_i32(origin_bz, z.to_i32())
+            let z_col: u64 = z * 16u64
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let cur: u64 = row + x
+                let sf: u8 = sec.flags[cur]
+                if (sf & VOXEL_FLAG_NON_AIR) == 0u8 {
+                    x += 1u64
+                    continue
+                }
+                let sid: u16 = sec.block_id[cur]
+                if sid == 0u16 {
+                    x += 1u64
+                    continue
+                }
+                if (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
+                    let col: u64 = z_col + x
+                    let biome: Mmdl2BiomeColor = Mmdl2BiomeColor {
+                        grass_abgr8: blended_grass[col],
+                        foliage_abgr8: blended_foliage[col],
+                        water_abgr8: blended_water[col],
+                    }
+                    let wx: i32 = fm_wrap_add_i32(origin_bx, x.to_i32())
+                    let _emitted: u32 = emit_mmdl2_state_quads(
+                        pack, sid.to_u32(), sec,
+                        x.to_u32(), y_u32, z_u32,
+                        wx, wy, wz,
+                        biome, chunk_id, mut scratch,
+                    )
+                } else {
+                    fm_emit_cube_voxel(sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32, chunk_id, mut scratch)
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+
+    fm_recompute_counts_and_ranges(mut scratch)
+    scratch.total_quads
+}
+
+/// Meshes `sec` using `table` for standard cubes/fluids and `pack` for
+/// `VOXEL_FLAG_CUSTOM` non-cube or multi-variant blocks into `scratch`'s 24
+/// `(render_pass, facing)` buckets, stamping `chunk_id` on every vertex.
+///
+/// When `pack.states.len() == 0`, `sec.is_all_air()`, or `sec` contains no interior
+/// `VOXEL_FLAG_CUSTOM` voxels, delegates directly to `mesh_section_fast` for
+/// byte-for-byte identical output. Otherwise runs a zero-allocation exact bucket
+/// count pass covering both cubes and `MMDL2` states, grows only buckets whose
+/// reserved capacity falls short, and delegates emission to
+/// `mesh_section_fast_with_mmdl2_core`. Reuses existing capacity with zero heap
+/// allocations once `scratch` is warm.
+///
+/// Returns the total number of quads emitted across all 24 buckets.
+pub fn mesh_section_fast_with_mmdl2(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+) -> u32 {
+    if pack.states.len() == 0u64 || sec.is_all_air() || !fm_section_has_custom(sec) {
+        return mesh_section_fast(sec, table, chunk_id, mut scratch)
+    }
+    let counts: [u32; 24] = fm_count_bucket_quads_with_mmdl2(
+        sec, table, pack, origin_bx, origin_by, origin_bz,
+    )
+    scratch.clear()
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let need: u64 = counts[b].to_u64() * FAST_QUAD_BYTES
+        if need > scratch.cap_bytes[b] {
+            scratch.buckets[b].reserve_u8(need)
+            scratch.cap_bytes[b] = need
+        }
+        b += 1u64
+    }
+    mesh_section_fast_with_mmdl2_core(
+        mut scratch, sec, table, pack,
+        blended_grass, blended_foliage, blended_water,
+        origin_bx, origin_by, origin_bz, chunk_id,
+    )
 }
 
 // ---------------------------------------------------------------------------
