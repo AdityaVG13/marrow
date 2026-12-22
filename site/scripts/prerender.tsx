@@ -52,6 +52,7 @@ const CLI_COMMANDS = [
   "build",
   "fuse",
   "inspect",
+  "mvmap",
   "import-assets",
   "dev",
   "install",

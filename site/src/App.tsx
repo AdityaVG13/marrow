@@ -52,7 +52,7 @@ function PageSwitch() {
     else if (cleanPath.startsWith("/docs/")) {
       const slug = resolveDocSlug(cleanPath.slice("/docs/".length));
       const doc = slug ? DOC_BY_SLUG[slug] : undefined;
-      if (doc) title = `${doc.title} | Marrow Docs`;
+      title = doc ? `${doc.title} | Marrow Docs` : "Not Found | Marrow";
     } else if (cleanPath === "/api") title = "API Reference | Marrow";
     else if (cleanPath === "/playground") title = "Playground | Marrow";
     else if (cleanPath !== "/") title = "Not Found | Marrow";
