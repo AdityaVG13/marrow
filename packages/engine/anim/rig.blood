@@ -109,13 +109,39 @@ pub fn pose_reset_bind(skel: Skeleton, mut out: Pose) {
     }
 }
 
+/// Returns `v` when finite, or `fallback` when `v` is `NaN` or infinite.
+priv fn finite_f32_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+/// Returns `true` when all 12 entries of `m` are finite.
+priv fn mat3x4_all_finite(m: Mat3x4) -> bool {
+    std.f32.is_finite(m.r0[0])
+        && std.f32.is_finite(m.r0[1])
+        && std.f32.is_finite(m.r0[2])
+        && std.f32.is_finite(m.r0[3])
+        && std.f32.is_finite(m.r1[0])
+        && std.f32.is_finite(m.r1[1])
+        && std.f32.is_finite(m.r1[2])
+        && std.f32.is_finite(m.r1[3])
+        && std.f32.is_finite(m.r2[0])
+        && std.f32.is_finite(m.r2[1])
+        && std.f32.is_finite(m.r2[2])
+        && std.f32.is_finite(m.r2[3])
+}
+
 /// Evaluates world/model-space skinning matrices for `skel` under `pose` into `out_mats`
-/// and returns the number of bones written.
+/// and returns the number of bones written (capped at `MAX_BONES`, `pose`, and `out_mats`).
 ///
 /// For each bone `i`, computes the pivot-relative local transform
 /// `L_i = T(pivot + pos) * R(rot) * S(scale) * T(-pivot)` and chains `out_mats[parent] * L_i`
-/// in a single flat topological loop (zero recursion, zero heap allocations). Populate `pose`
-/// via `pose_bind` or `pose_reset_bind` when starting from `bind_rot` and `bind_scale`.
+/// in a single flat topological loop (zero recursion, zero heap allocations). Any bone whose
+/// `parent` is negative or `>= i` (including self-links, cycles, and out-of-order parents)
+/// is treated as a root using its local matrix. Non-finite translation or pivot components
+/// default to `0.0`, non-finite scales default to `1.0`, quaternions are normalized (falling
+/// back to identity), and any matrix that overflows to non-finite is replaced with identity.
+/// Populate `pose` via `pose_bind` or `pose_reset_bind` when starting from `bind_rot` and
+/// `bind_scale`.
 pub fn solve_world_palette(skel: Skeleton, pose: Pose, mut out_mats: [Mat3x4]) -> u32 {
     let count: u64 = min_u64(
         min_u64(skel.bones.len(), pose_len(pose)),
@@ -126,21 +152,29 @@ pub fn solve_world_palette(skel: Skeleton, pose: Pose, mut out_mats: [Mat3x4]) -
         let b: BoneDef = skel.bones[i]
         let t: [f32; 3] = pose.pos[i]
         let s: [f32; 3] = pose.scale[i]
-        let rs: Mat3x4 = mat3x4_from_trs(0.0f32, 0.0f32, 0.0f32, pose.rot[i], s[0], s[1], s[2])
-        let px: f32 = b.pivot_x
-        let py: f32 = b.pivot_y
-        let pz: f32 = b.pivot_z
-        let tx: f32 = px + t[0] - (rs.r0[0] * px + rs.r0[1] * py + rs.r0[2] * pz)
-        let ty: f32 = py + t[1] - (rs.r1[0] * px + rs.r1[1] * py + rs.r1[2] * pz)
-        let tz: f32 = pz + t[2] - (rs.r2[0] * px + rs.r2[1] * py + rs.r2[2] * pz)
-        let local: Mat3x4 = Mat3x4 {
+        let ox: f32 = finite_f32_or(t[0], 0.0f32)
+        let oy: f32 = finite_f32_or(t[1], 0.0f32)
+        let oz: f32 = finite_f32_or(t[2], 0.0f32)
+        let sx: f32 = finite_f32_or(s[0], 1.0f32)
+        let sy: f32 = finite_f32_or(s[1], 1.0f32)
+        let sz: f32 = finite_f32_or(s[2], 1.0f32)
+        let rs: Mat3x4 = mat3x4_from_trs(0.0f32, 0.0f32, 0.0f32, pose.rot[i], sx, sy, sz)
+        let px: f32 = finite_f32_or(b.pivot_x, 0.0f32)
+        let py: f32 = finite_f32_or(b.pivot_y, 0.0f32)
+        let pz: f32 = finite_f32_or(b.pivot_z, 0.0f32)
+        let tx: f32 = px + ox - (rs.r0[0] * px + rs.r0[1] * py + rs.r0[2] * pz)
+        let ty: f32 = py + oy - (rs.r1[0] * px + rs.r1[1] * py + rs.r1[2] * pz)
+        let tz: f32 = pz + oz - (rs.r2[0] * px + rs.r2[1] * py + rs.r2[2] * pz)
+        let raw_local: Mat3x4 = Mat3x4 {
             r0: [rs.r0[0], rs.r0[1], rs.r0[2], tx]
             r1: [rs.r1[0], rs.r1[1], rs.r1[2], ty]
             r2: [rs.r2[0], rs.r2[1], rs.r2[2], tz]
         }
+        let local: Mat3x4 = if mat3x4_all_finite(raw_local) { raw_local } else { mat3x4_identity() }
         let parent: i16 = b.parent
         if parent >= 0i16 && parent.to_u64() < i {
-            out_mats[i] = mat3x4_mul(out_mats[parent.to_u64()], local)
+            let world: Mat3x4 = mat3x4_mul(out_mats[parent.to_u64()], local)
+            out_mats[i] = if mat3x4_all_finite(world) { world } else { mat3x4_identity() }
         } else {
             out_mats[i] = local
         }

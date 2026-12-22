@@ -483,3 +483,334 @@ test "zero heap allocations across sample blend solve and write" {
     let checksum: f32 = zero_alloc_anim_kernel(skel, clip, pose_a, pose_b, mut out_pose, mut mats, mut ubo)
     assert std.f32.is_finite(checksum)
 }
+
+priv fn test_mat_is_finite(m: Mat3x4) -> bool {
+    std.f32.is_finite(m.r0[0])
+        && std.f32.is_finite(m.r0[1])
+        && std.f32.is_finite(m.r0[2])
+        && std.f32.is_finite(m.r0[3])
+        && std.f32.is_finite(m.r1[0])
+        && std.f32.is_finite(m.r1[1])
+        && std.f32.is_finite(m.r1[2])
+        && std.f32.is_finite(m.r1[3])
+        && std.f32.is_finite(m.r2[0])
+        && std.f32.is_finite(m.r2[1])
+        && std.f32.is_finite(m.r2[2])
+        && std.f32.is_finite(m.r2[3])
+}
+
+priv fn make_bone(hash: u64, parent: i16, px: f32, py: f32, pz: f32) -> BoneDef {
+    BoneDef {
+        name_hash: hash
+        parent: parent
+        pivot_x: px
+        pivot_y: py
+        pivot_z: pz
+        bind_rot: quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    }
+}
+
+priv fn parse_anim_err(src: str) -> Option<AnimError> {
+    let res: Result<Vec<AnimClip>, AnimError> = try parse_bedrock_animations(src)
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "bedrock parser edge cases: modes, duration, unsorted, nesting" {
+    let skel: Skeleton = make_arm_skeleton()
+    let pose: Pose = pose_bind(skel)
+
+    // All three lerp modes, pre-only and pre+post, once/loop/hold, and zero duration.
+    let doc: str = "{"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(doc)
+    buf.push_str("\"format_version\":\"1.8.0\",\"animations\":{")
+    buf.push_str("\"curves\":{\"loop\":false,\"bones\":{")
+    buf.push_str("\"shoulder\":{\"position\":{\"2.0\":{\"post\":[20,0,0]},\"0.0\":{\"post\":[0,0,0],\"lerp_mode\":\"step\"},\"1.0\":{\"pre\":[5,0,0],\"post\":[10,0,0],\"lerp_mode\":\"linear\"}}},")
+    buf.push_str("\"elbow\":{\"position\":{\"0.0\":{\"pre\":[3,4,5]},\"1.0\":[1,2,3]}},")
+    buf.push_str("\"hand\":{\"position\":{\"3.0\":[0,0,0],\"1.0\":{\"post\":[0,0,0],\"lerp_mode\":\"catmullrom\"},\"0.0\":{\"post\":[0,0,0],\"lerp_mode\":\"catmullrom\"},\"2.0\":{\"post\":[1,0,0],\"lerp_mode\":\"catmullrom\"}},\"scale\":{}}")
+    buf.push_str("}},")
+    buf.push_str("\"zero_loop\":{\"loop\":true,\"animation_length\":0.0,\"bones\":{\"shoulder\":{\"position\":{\"0.0\":[7,8,9]}}}},")
+    buf.push_str("\"neg_zero\":{\"loop\":\"hold_on_last_frame\",\"animation_length\":-0.0,\"bones\":{\"shoulder\":{\"position\":{\"-0.0\":[2,3,4]}}}}")
+    buf.push_str("}}")
+    let clips: Vec<AnimClip> = parse_bedrock_animations(buf.to_str()?)?
+    assert clips.len() == 3u64
+
+    let curves: AnimClip = clips[0]
+    assert curves.loop_mode == LoopMode.Once
+    assert approx(curves.length_s, 3.0f32, 1.0e-6f32)
+    assert curves.tracks.len() == 3u64
+    sample_clip(skel, curves, 0.9f32, mut pose)
+    assert approx_arr3(pose.pos[0], [0.0f32, 0.0f32, 0.0f32], 1.0e-5f32)
+    sample_clip(skel, curves, 1.5f32, mut pose)
+    assert approx_arr3(pose.pos[0], [15.0f32, 0.0f32, 0.0f32], 1.0e-5f32)
+    assert approx(pose.pos[2][0], 0.5625f32, 1.0e-5f32)
+    sample_clip(skel, curves, 0.0f32, mut pose)
+    assert approx_arr3(pose.pos[1], [3.0f32, 4.0f32, 5.0f32], 1.0e-5f32)
+    sample_clip(skel, curves, 4.0f32, mut pose)
+    assert approx_arr3(pose.pos[0], [0.0f32, 0.0f32, 0.0f32], 1.0e-5f32)
+
+    let zloop: AnimClip = clips[1]
+    assert zloop.loop_mode == LoopMode.Loop
+    assert zloop.length_s == 0.0f32
+    sample_clip(skel, zloop, 12.5f32, mut pose)
+    assert approx_arr3(pose.pos[0], [7.0f32, 8.0f32, 9.0f32], 1.0e-5f32)
+
+    // -0.0 duration and timestamp normalize to +0.0 (no negative-zero sign bit).
+    let nzero: AnimClip = clips[2]
+    assert nzero.loop_mode == LoopMode.Hold
+    assert nzero.length_s.to_bits() == 0u32
+    assert nzero.keyframes[0].time_s.to_bits() == 0u32
+    sample_clip(skel, nzero, 5.0f32, mut pose)
+    assert approx_arr3(pose.pos[0], [2.0f32, 3.0f32, 4.0f32], 1.0e-5f32)
+
+    // Negative subnormal duration/timestamp, non-finite literals, bad scalar channels, empty format_version.
+    expect_parse_err("{\"animations\":{\"a\":{\"animation_length\":-0.001}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"animation_length\":-1e-300}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"animation_length\":1e39}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"animation_length\":1e309}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"animation_length\":\"1.0\"}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\"-1e-300\":[0,0,0]}}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\"NaN\":[0,0,0]}}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\"inf\":[0,0,0]}}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\"-inf\":[0,0,0]}}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\"1e39\":[0,0,0]}}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\" 0.5\":[0,0,0]}}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":\"\"}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":2.0}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"rotation\":90.0}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":[1e39,0,0]}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"scale\":1e39}}}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\"0.0\":{\"pre\":[1],\"post\":[1,2,3]}}}}}}}")
+    expect_parse_err("{\"format_version\":\"\",\"animations\":{}}")
+    expect_parse_err("{\"animations\":[]}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":[]}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"loop\":\"true\"}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"loop\":1}}}")
+    expect_parse_err("{\"animations\":{\"a\":{\"bones\":{\"b\":{\"position\":{\"0.0\":{\"post\":[0,0,0],\"lerp_mode\":1}}}}}}}")
+
+    // InvalidJson reports the actual error byte offset rather than always 0.
+    let bad_err: Option<AnimError> = parse_anim_err("{\"animations\": {\"a\": {}}} @")
+    let .Some(AnimError.InvalidJson { offset }) = bad_err else {
+        assert false
+        return
+    }
+    assert offset >= 25u64
+    let mid_err: Option<AnimError> = parse_anim_err("{\"animations\": {\"a\": nope}}")
+    let .Some(AnimError.InvalidJson { offset: mid_off }) = mid_err else {
+        assert false
+        return
+    }
+    assert mid_off > 10u64
+
+    // 300 reverse-sorted timestamps (past sort_by's 256-item stack merge threshold) + duplicates.
+    let many_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    many_buf.push_str("{\"format_version\":\"1.8.0\",\"animations\":{\"rev\":{\"bones\":{\"shoulder\":{\"position\":{")
+    let k: u64 = 300u64
+    while k > 0u64 {
+        let idx: u64 = k - 1u64
+        many_buf.push_str("\"${idx}\":[${idx},0,0],")
+        k -= 1u64
+    }
+    many_buf.push_str("\"5.0\":[500,0,0],\"5.00\":[501,0,0]}}}}}}")
+    let many_clips: Vec<AnimClip> = parse_bedrock_animations(many_buf.to_str()?)?
+    assert many_clips.len() == 1u64
+    let rev_kfs: Vec<Keyframe> = many_clips[0].keyframes
+    assert rev_kfs.len() == 302u64
+    let ci: u64 = 1u64
+    while ci < rev_kfs.len() {
+        assert rev_kfs[ci - 1u64].time_s <= rev_kfs[ci].time_s
+        ci += 1u64
+    }
+    // Stable sort preserves relative order of duplicate t = 5.0 keyframes: 5, 500, 501.
+    assert approx(rev_kfs[5].x, 5.0f32, 1.0e-5f32)
+    assert approx(rev_kfs[6].x, 500.0f32, 1.0e-5f32)
+    assert approx(rev_kfs[7].x, 501.0f32, 1.0e-5f32)
+
+    // Deep nesting bombs must fail cleanly with InvalidJson.
+    let nest_root: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2000u64 { nest_root.push_byte('[') }
+    for _ in 0..2000u64 { nest_root.push_byte(']') }
+    assert parse_anim_err(nest_root.to_str()?) is .Some(AnimError.InvalidJson { .. })
+
+    let nest_extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    nest_extra.push_str("{\"format_version\":\"1.8.0\",\"animations\":{},\"extra\":")
+    for _ in 0..256u64 { nest_extra.push_byte('{'); nest_extra.push_str("\"a\":") }
+    nest_extra.push_byte('0')
+    for _ in 0..256u64 { nest_extra.push_byte('}') }
+    nest_extra.push_byte('}')
+    assert parse_anim_err(nest_extra.to_str()?) is .Some(AnimError.InvalidJson { .. })
+}
+
+test "solve_world_palette cycle guard, >256 cap, and NaN/Inf/overflow safety" {
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let inf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let sentinel: Mat3x4 = Mat3x4 {
+        r0: [99.0f32, 0.0f32, 0.0f32, 77.0f32]
+        r1: [0.0f32, 99.0f32, 0.0f32, 88.0f32]
+        r2: [0.0f32, 0.0f32, 99.0f32, 66.0f32]
+    }
+
+    // Large and tiny finite quaternions and axes normalize cleanly without collapsing to identity.
+    let q_big: Quat = quat_norm(Quat { x: 1.0e25f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    assert approx(q_big.x, 1.0f32, 1.0e-5f32)
+    assert approx(q_big.w, 0.0f32, 1.0e-5f32)
+    let q_tiny: Quat = quat_norm(Quat { x: 0.0f32, y: 1.0e-19f32, z: 0.0f32, w: 0.0f32 })
+    assert approx(q_tiny.y, 1.0f32, 1.0e-5f32)
+    let q_nan: Quat = quat_norm(Quat { x: nan, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    assert approx(q_nan.w, 1.0f32, 1.0e-6f32)
+    let q_inf: Quat = quat_norm(Quat { x: inf, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    assert approx(q_inf.w, 1.0f32, 1.0e-6f32)
+    let q_axis_big: Quat = quat_from_axis_angle(math.v3(1.0e25f32, 0.0f32, 0.0f32), math.HALF_PI)
+    assert approx_quat_same_rot(q_axis_big, quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), math.HALF_PI), 1.0e-5f32)
+    assert approx(quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), nan).w, 1.0f32, 1.0e-6f32)
+
+    // 3-bone cycle (0 -> 2, 1 -> 0, 2 -> 1), invalid negative (-2, -32768), and OOB (500).
+    let cyc_bones: Vec<BoneDef> = Vec.new<BoneDef>()
+    cyc_bones.push(make_bone(1u64, 2i16, 0.0f32, 0.0f32, 0.0f32))
+    cyc_bones.push(make_bone(2u64, 0i16, 0.0f32, 0.0f32, 0.0f32))
+    cyc_bones.push(make_bone(3u64, 1i16, 0.0f32, 0.0f32, 0.0f32))
+    cyc_bones.push(make_bone(4u64, -32768i16, 0.0f32, 0.0f32, 0.0f32))
+    cyc_bones.push(make_bone(5u64, 500i16, 0.0f32, 0.0f32, 0.0f32))
+    let cyc_skel: Skeleton = Skeleton { bones: move cyc_bones }
+    assert !skeleton_is_valid(cyc_skel)
+    let cyc_pose: Pose = pose_bind(cyc_skel)
+    cyc_pose.pos[0] = [1.0f32, 0.0f32, 0.0f32]
+    cyc_pose.pos[1] = [0.0f32, 2.0f32, 0.0f32]
+    cyc_pose.pos[2] = [0.0f32, 0.0f32, 3.0f32]
+    cyc_pose.pos[3] = [4.0f32, 0.0f32, 0.0f32]
+    cyc_pose.pos[4] = [5.0f32, 0.0f32, 0.0f32]
+    let cyc_mats: [Mat3x4; 6] = [sentinel; 6]
+    assert solve_world_palette(cyc_skel, cyc_pose, mut cyc_mats) == 5u32
+    assert approx(cyc_mats[0].r0[3], 1.0f32, 1.0e-5f32)
+    assert approx(cyc_mats[1].r0[3], 1.0f32, 1.0e-5f32)
+    assert approx(cyc_mats[1].r1[3], 2.0f32, 1.0e-5f32)
+    assert approx(cyc_mats[2].r2[3], 3.0f32, 1.0e-5f32)
+    assert approx(cyc_mats[3].r0[3], 4.0f32, 1.0e-5f32)
+    assert approx(cyc_mats[4].r0[3], 5.0f32, 1.0e-5f32)
+    // Sentinel slot past written count remains untouched.
+    assert cyc_mats[5].r0[0] == 99.0f32
+
+    // Over-256 skeleton caps cleanly at MAX_BONES and leaves tail sentinel untouched.
+    let many: Vec<BoneDef> = Vec.with_capacity<BoneDef>(300u64)
+    for i in 0..300u64 {
+        many.push(make_bone(i + 10u64, -1i16, 0.0f32, 0.0f32, 0.0f32))
+    }
+    let big_skel: Skeleton = Skeleton { bones: move many }
+    let big_pose: Pose = pose_bind(big_skel)
+    let big_mats: [Mat3x4; 270] = [sentinel; 270]
+    assert solve_world_palette(big_skel, big_pose, mut big_mats) == MAX_BONES.to_u32()
+    assert approx(big_mats[255].r0[0], 1.0f32, 1.0e-6f32)
+    assert big_mats[256].r0[0] == 99.0f32
+    assert big_mats[269].r0[3] == 77.0f32
+
+    // Non-finite pos/scale/rot/pivot and parent*child overflow produce finite matrices.
+    let dirty_bones: Vec<BoneDef> = Vec.new<BoneDef>()
+    dirty_bones.push(make_bone(1u64, -1i16, nan, inf, -inf))
+    dirty_bones.push(make_bone(2u64, 0i16, 0.0f32, 0.0f32, 0.0f32))
+    dirty_bones.push(make_bone(3u64, -1i16, 0.0f32, 0.0f32, 0.0f32))
+    dirty_bones.push(make_bone(4u64, 2i16, 0.0f32, 0.0f32, 0.0f32))
+    let dirty_skel: Skeleton = Skeleton { bones: move dirty_bones }
+    let dirty_pose: Pose = pose_bind(dirty_skel)
+    dirty_pose.pos[0] = [nan, inf, -inf]
+    dirty_pose.rot[0] = Quat { x: nan, y: inf, z: 0.0f32, w: nan }
+    dirty_pose.scale[0] = [nan, inf, -inf]
+    dirty_pose.scale[2] = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+    dirty_pose.scale[3] = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+    let dirty_mats: [Mat3x4; 4] = [sentinel; 4]
+    assert solve_world_palette(dirty_skel, dirty_pose, mut dirty_mats) == 4u32
+    for mi in 0..4u64 {
+        assert test_mat_is_finite(dirty_mats[mi])
+    }
+    assert approx(dirty_mats[0].r0[0], 1.0f32, 1.0e-6f32)
+    assert approx(dirty_mats[3].r0[0], 1.0f32, 1.0e-6f32)
+
+    // NaN/Inf time, negative length_s, wide timestamp spans, and AnimPlayer edge cases.
+    let skel: Skeleton = make_arm_skeleton()
+    let kfs: Vec<Keyframe> = Vec.new<Keyframe>()
+    kfs.push(Keyframe { time_s: 0.0f32, x: 1.0e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    kfs.push(Keyframe { time_s: 1.0f32, x: 1.0e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    kfs.push(Keyframe { time_s: -3.0e38f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    kfs.push(Keyframe { time_s: 3.0e38f32, x: 10.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    let tracks: Vec<Track> = Vec.new<Track>()
+    tracks.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Position, kf_off: 0u32, kf_len: 2u32 })
+    tracks.push(Track { bone_hash: hash_name("elbow"), kind: ChannelKind.Position, kf_off: 2u32, kf_len: 2u32 })
+    let clip: AnimClip = AnimClip {
+        name_hash: hash_name("edge")
+        length_s: -5.0f32
+        loop_mode: LoopMode.Loop
+        tracks: move tracks
+        keyframes: move kfs
+    }
+    let out: Pose = pose_bind(skel)
+    sample_clip(skel, clip, nan, mut out)
+    assert std.f32.is_finite(out.pos[0][0])
+    assert approx(out.pos[1][0], 5.0f32, 1.0e-3f32)
+    sample_clip(skel, clip, inf, mut out)
+    assert std.f32.is_finite(out.pos[0][0])
+    clip.loop_mode = LoopMode.Once
+    sample_clip(skel, clip, 0.5f32, mut out)
+    assert std.f32.is_finite(out.pos[0][0])
+
+    let pl: AnimPlayer = AnimPlayer.new()
+    pl.play(0i32, 0.0f32)
+    pl.play(-1i32, 0.5f32)
+    assert pl.cur_clip == -1i32
+    assert pl.prev_clip == -1i32
+    assert approx(pl.blend_alpha(), 1.0f32, 1.0e-6f32)
+    pl.play(0i32, 0.0f32)
+    pl.speed = 1.0e30f32
+    pl.advance(1.0e30f32)
+    assert std.f32.is_finite(pl.cur_time)
+    pl.prev_clip = 0i32
+    pl.blend_dur = inf
+    assert approx(pl.blend_alpha(), 1.0f32, 1.0e-6f32)
+    pl.speed = 1.0f32
+    pl.advance(0.1f32)
+    assert pl.prev_clip == -1i32
+    assert approx_quat_same_rot(quat_slerp(quat_identity(), quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), math.HALF_PI), nan), quat_identity(), 1.0e-6f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_solve_palette_probe(
+    big_skel: Skeleton,
+    big_pose: Pose,
+    mut big_mats: [Mat3x4],
+    cyc_skel: Skeleton,
+    cyc_pose: Pose,
+    mut cyc_mats: [Mat3x4],
+) -> u32 {
+    let w0: u32 = solve_world_palette(big_skel, big_pose, mut big_mats)
+    let w1: u32 = solve_world_palette(cyc_skel, cyc_pose, mut cyc_mats)
+    w0 + w1
+}
+
+test "solve_world_palette zero heap allocations on 256+, cyclic, and NaN inputs" {
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let many: Vec<BoneDef> = Vec.with_capacity<BoneDef>(270u64)
+    for i in 0..270u64 {
+        let p: i16 = if i == 0u64 { -1i16 } else { (i - 1u64).to_i16() }
+        many.push(make_bone(i + 1u64, p, 0.1f32, 0.0f32, 0.0f32))
+    }
+    let big_skel: Skeleton = Skeleton { bones: move many }
+    let big_pose: Pose = pose_bind(big_skel)
+    big_pose.rot[0] = Quat { x: nan, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    big_pose.pos[1] = [nan, 0.0f32, 0.0f32]
+    let big_mats: [Mat3x4; 260] = [mat3x4_identity(); 260]
+
+    let cyc_bones: Vec<BoneDef> = Vec.new<BoneDef>()
+    cyc_bones.push(make_bone(1u64, 1i16, 0.0f32, 0.0f32, 0.0f32))
+    cyc_bones.push(make_bone(2u64, 0i16, 0.0f32, 0.0f32, 0.0f32))
+    let cyc_skel: Skeleton = Skeleton { bones: move cyc_bones }
+    let cyc_pose: Pose = pose_bind(cyc_skel)
+    let cyc_mats: [Mat3x4; 2] = [mat3x4_identity(); 2]
+
+    assert zero_alloc_solve_palette_probe(big_skel, big_pose, mut big_mats, cyc_skel, cyc_pose, mut cyc_mats) == 258u32
+    assert test_mat_is_finite(big_mats[0])
+    assert test_mat_is_finite(big_mats[255])
+    assert test_mat_is_finite(cyc_mats[0])
+    assert test_mat_is_finite(cyc_mats[1])
+}

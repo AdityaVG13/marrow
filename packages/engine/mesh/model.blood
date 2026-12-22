@@ -357,6 +357,9 @@ priv fn parse_model_face(face_idx: u8, c: std.json.Cursor) -> ModelFace fails { 
             uv = .Some(parse_vec4(fld.value)?)
         } else if fld.key_eq("texture") {
             texture = cursor_str(fld.value)?
+            if texture.len() == 0u64 || texture == "#" {
+                fail MeshError.InvalidModel
+            }
             has_tex = true
         } else if fld.key_eq("cullface") {
             let cf_name: str = cursor_str(fld.value)?
@@ -437,6 +440,7 @@ priv fn parse_element(c: std.json.Cursor) -> ModelElement fails { MeshError } {
                 .Object => (),
                 _ => fail MeshError.InvalidModel,
             }
+            faces.clear()
             let fit: std.json.Cursor = fld.value
             while true {
                 let ff_opt: Option<std.json.Field> = try {
@@ -494,7 +498,11 @@ pub fn parse_model(src: str) -> BlockModel fails { MeshError } {
             break
         }
         if fld.key_eq("parent") {
-            parent = .Some(cursor_str(fld.value)?)
+            let pstr: str = cursor_str(fld.value)?
+            if pstr.len() == 0u64 {
+                fail MeshError.InvalidModel
+            }
+            parent = .Some(move pstr)
         } else if fld.key_eq("ambientocclusion") {
             ao = .Some(cursor_bool(fld.value)?)
         } else if fld.key_eq("textures") {
@@ -526,6 +534,7 @@ pub fn parse_model(src: str) -> BlockModel fails { MeshError } {
                 _ => fail MeshError.InvalidModel,
             }
             has_elements = true
+            elements.clear()
             let eit: std.json.Cursor = fld.value
             while true {
                 let ec_opt: Option<std.json.Cursor> = try {
@@ -652,14 +661,14 @@ priv fn lookup_model_json(sources: Map<str, str>, id: str) -> Option<str> {
     match sources.lookup(id.clone()) {
         .Some(v) => .Some(move v),
         .None => {
-            let bare: str = strip_mc_ns(id)
-            match sources.lookup(bare.clone()) {
-                .Some(v2) => .Some(move v2),
-                .None => {
-                    let prefixed: str = "minecraft:"
-                    prefixed.push(bare)
-                    sources.lookup(prefixed)
-                },
+            if id.starts_with("minecraft:") {
+                sources.lookup(strip_mc_ns(id))
+            } else if id.contains(":") {
+                .None
+            } else {
+                let prefixed: str = "minecraft:"
+                prefixed.push(id)
+                sources.lookup(prefixed)
             }
         },
     }
@@ -788,6 +797,9 @@ priv fn parse_apply_obj(c: std.json.Cursor) -> VariantApply fails { MeshError } 
         }
         if fld.key_eq("model") {
             model = cursor_str(fld.value)?
+            if model.len() == 0u64 {
+                fail MeshError.InvalidBlockstate
+            }
             has_model = true
         } else if fld.key_eq("x") {
             let v: i64 = cursor_i64(fld.value)?
@@ -856,7 +868,18 @@ priv fn parse_when_value(c: std.json.Cursor) -> Vec<str> fails { MeshError } {
     match cursor_kind(c)? {
         .Str => {
             let s: str = cursor_str(c)?
-            s.split("|")
+            if s.len() == 0u64 {
+                fail MeshError.InvalidBlockstate
+            }
+            let vals: Vec<str> = s.split("|")
+            let i: u64 = 0u64
+            while i < vals.len() {
+                if vals[i].len() == 0u64 {
+                    fail MeshError.InvalidBlockstate
+                }
+                i += 1u64
+            }
+            vals
         },
         .Bool => {
             let b: bool = cursor_bool(c)?
@@ -926,6 +949,9 @@ priv fn parse_when(c: std.json.Cursor, depth: u64) -> WhenPredicate fails { Mesh
             } catch {
                 std.json.Bad { .. } => fail MeshError.InvalidJson,
             }
+            if k.len() == 0u64 {
+                fail MeshError.InvalidBlockstate
+            }
             let vals: Vec<str> = parse_when_value(fld.value)?
             parts.push(WhenPredicate.Prop { clause: PropClause { key: move k, values: move vals } })
         }
@@ -948,6 +974,7 @@ priv fn validate_variant_key(key: str) fails { MeshError } {
         return
     }
     let pairs: Vec<str> = key.split(",")
+    let seen: Vec<str> = Vec.with_capacity<str>(pairs.len())
     let i: u64 = 0u64
     while i < pairs.len() {
         let eq: u64 = try {
@@ -955,11 +982,31 @@ priv fn validate_variant_key(key: str) fails { MeshError } {
         } catch {
             std.NotFound { .. } => fail MeshError.InvalidBlockstate,
         }
-        if eq == 0u64 {
+        if eq == 0u64 || eq + 1u64 >= pairs[i].len() {
             fail MeshError.InvalidBlockstate
+        }
+        if pairs[i][eq + 1u64..pairs[i].len()].contains("=") {
+            fail MeshError.InvalidBlockstate
+        }
+        let pk: str = pairs[i][0u64..eq].clone()
+        if seen.contains(pk.clone()) {
+            fail MeshError.InvalidBlockstate
+        }
+        seen.push(move pk)
+        i += 1u64
+    }
+}
+
+priv fn upsert_variant(mut variants: Vec<BlockstateVariant>, move nv: BlockstateVariant) {
+    let i: u64 = 0u64
+    while i < variants.len() {
+        if variants[i].key == nv.key {
+            variants[i] = move nv
+            return
         }
         i += 1u64
     }
+    variants.push(move nv)
 }
 
 /// Parses a Minecraft `blockstates/*.json` file supporting both `"variants"` and `"multipart"`
@@ -1007,7 +1054,7 @@ pub fn parse_blockstate(src: str) -> Blockstate fails { MeshError } {
                 }
                 validate_variant_key(vkey)?
                 let applies: Vec<VariantApply> = parse_apply_list(vf.value)?
-                variants.push(BlockstateVariant { key: move vkey, applies: move applies })
+                upsert_variant(mut variants, BlockstateVariant { key: move vkey, applies: move applies })
             }
         } else if fld.key_eq("multipart") {
             if has_variants || has_multipart {
@@ -1118,6 +1165,7 @@ priv fn match_variant_key(key: str, props: Map<str, str>) -> i64 {
         return 0i64
     }
     let pairs: Vec<str> = key.split(",")
+    let seen: Vec<str> = Vec.with_capacity<str>(pairs.len())
     let i: u64 = 0u64
     while i < pairs.len() {
         let eq: u64 = try {
@@ -1125,8 +1173,18 @@ priv fn match_variant_key(key: str, props: Map<str, str>) -> i64 {
         } catch {
             std.NotFound { .. } => return -1i64,
         }
-        let pk: str = pairs[i][0u64..eq].clone()
+        if eq == 0u64 || eq + 1u64 >= pairs[i].len() {
+            return -1i64
+        }
         let pv: str = pairs[i][eq + 1u64..pairs[i].len()].clone()
+        if pv.contains("=") {
+            return -1i64
+        }
+        let pk: str = pairs[i][0u64..eq].clone()
+        if seen.contains(pk.clone()) {
+            return -1i64
+        }
+        seen.push(pk.clone())
         match props.lookup(pk) {
             .Some(actual) => {
                 if actual != pv {
@@ -1323,7 +1381,9 @@ priv fn norm_quad_steps(deg: i32) -> i32 {
 /// `rescale`), face UV rotations, blockstate `(rot_x, rot_y)` rotations, optional `uvlock`,
 /// and remapping resolved texture names found in `uv_map` into their atlas `[u0, u1] x [v0, v1]`.
 ///
-/// Fails with `MeshError.TextureCycle` if any referenced face texture contains a `#var` cycle.
+/// Fails with `MeshError.TextureCycle` if any referenced face texture contains a `#var` cycle,
+/// or `MeshError.InvalidModel` if an element has non-finite coordinates, an invalid rotation axis,
+/// or an out-of-range face index.
 pub fn bake_model_atlased(
     model: BlockModel,
     rot_x: i32,
@@ -1349,6 +1409,13 @@ pub fn bake_model_atlased(
 
     let ei: u64 = 0u64
     while ei < model.elements.len() {
+        let ef: [f32; 3] = model.elements[ei].from
+        let et: [f32; 3] = model.elements[ei].to
+        if !std.f32.is_finite(ef[0]) || !std.f32.is_finite(ef[1]) || !std.f32.is_finite(ef[2])
+            || !std.f32.is_finite(et[0]) || !std.f32.is_finite(et[1]) || !std.f32.is_finite(et[2])
+        {
+            fail MeshError.InvalidModel
+        }
         let shade_byte: u8 = if model.elements[ei].shade { 1u8 } else { 0u8 }
         let has_erot: bool = false
         let erot_origin: math.V3 = math.v3(0.0f32, 0.0f32, 0.0f32)
@@ -1356,6 +1423,13 @@ pub fn bake_model_atlased(
         let erot_scale: math.V3 = math.v3(1.0f32, 1.0f32, 1.0f32)
         match model.elements[ei].rotation {
             .Some(er) => {
+                if er.axis > AXIS_Z || !std.f32.is_finite(er.angle)
+                    || !std.f32.is_finite(er.origin[0])
+                    || !std.f32.is_finite(er.origin[1])
+                    || !std.f32.is_finite(er.origin[2])
+                {
+                    fail MeshError.InvalidModel
+                }
                 has_erot = true
                 erot_origin = math.v3(er.origin[0] * inv16, er.origin[1] * inv16, er.origin[2] * inv16)
                 let rad: f32 = er.angle * math.DEG_TO_RAD
@@ -1378,6 +1452,9 @@ pub fn bake_model_atlased(
         let fi: u64 = 0u64
         while fi < model.elements[ei].faces.len() {
             let f_idx: u8 = model.elements[ei].faces[fi].face
+            if f_idx >= 6u8 {
+                fail MeshError.InvalidModel
+            }
             let uv_rect: [f32; 4] = match model.elements[ei].faces[fi].uv {
                 .Some(u) => u,
                 .None => default_face_uv(model.elements[ei].from, model.elements[ei].to, f_idx),

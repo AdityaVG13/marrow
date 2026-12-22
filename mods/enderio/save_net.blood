@@ -1,0 +1,2067 @@
+namespace enderio
+
+// Unified authenticated save/load codec (`EIOS1`), server-validated C2S packet
+// protocol (`EioC2sPacket`), and virtual-pack sound bundle helper for
+// `mods/enderio` (unofficial Marrow port inspired by `Team-EnderIO/EnderIO`,
+// Unlicense / CC0 1.0).
+//
+// Pure `caps: []` Tier-4 module using only declared `mods/enderio/package.blood`
+// dependencies (`save`, `wire`, `audio`, `graph`, `resource`, `craft`, `marrow`,
+// and `std`). Portable across Blood 0.0.12 and 0.0.13.
+//
+// All private items use the `esn_` / `ESN_` prefix to avoid collisions across
+// `namespace enderio`.
+
+// ---------------------------------------------------------------------------
+// Unified Mod Save/Load Constants (`EIOS1`)
+// ---------------------------------------------------------------------------
+
+/// Outer `save.BlobFrame` schema fingerprint for unified `EIOS1` Ender IO saves (`"EIOS1\0\0\x01"`).
+pub const EIO_MOD_SAVE_SCHEMA_HASH: u64 = 0x4549_4F53_3100_0001u64
+
+/// Schema version embedded in both outer `save.BlobFrame` and inner `EIOS1` headers.
+pub const EIO_MOD_SAVE_SCHEMA_VERSION: u32 = 1u32
+
+/// Default maximum uncompressed payload accepted by `decode_eio_mod_save` (128 MiB).
+pub const EIO_MOD_SAVE_MAX_BYTES: u32 = 134_217_728u32
+
+/// Byte length of the inner `EIOS1` payload header (`magic[8] + version[4] + flags[4]`).
+priv const ESN_SAVE_INNER_HDR_BYTES: u64 = 16u64
+
+/// Maximum length accepted for `conduit_redstone_inputs` when encoding or decoding.
+priv const ESN_MAX_EXT_REDSTONE: u64 = 1_048_576u64
+
+/// Maximum count accepted for `conduit_item_invs` and `conduit_fluid_tanks`.
+priv const ESN_MAX_EXT_INVS: u64 = 65_536u64
+
+/// Maximum number of stored UI channel labels per direction in `tx_view`.
+priv const ESN_MAX_TX_LABELS: u64 = 4_096u64
+
+/// Maximum channel entries permitted per direction on a `DimensionalTransceiver`.
+priv const ESN_MAX_TX_CHANNELS: u64 = 1_024u64
+
+/// Maximum sky light value accepted in `StepEnv.sky_light`.
+priv const ESN_MAX_SKY_LIGHT: u8 = 15u8
+
+/// Maximum valid `u32` represented as `u64`.
+priv const ESN_U32_MAX: u64 = 0xFFFF_FFFFu64
+
+/// `StepEnv` flag bit 0: raining.
+priv const ESN_ENV_RAINING: u8 = 1u8 << 0u8
+
+/// `StepEnv` flag bit 1: thundering.
+priv const ESN_ENV_THUNDERING: u8 = 1u8 << 1u8
+
+/// `StepEnv` flag bit 2: daytime.
+priv const ESN_ENV_IS_DAY: u8 = 1u8 << 2u8
+
+/// Bitmask covering all valid `StepEnv` flag bits.
+priv const ESN_ENV_FLAGS_MASK: u8 = ESN_ENV_RAINING | ESN_ENV_THUNDERING | ESN_ENV_IS_DAY
+
+// ---------------------------------------------------------------------------
+// C2S Packet Constants & Types
+// ---------------------------------------------------------------------------
+
+/// Canonical Marrow networking channel name for Ender IO client-to-server packets.
+pub const EIO_CHANNEL_C2S: str = "enderio:c2s"
+
+/// Wire format version stored in byte 2 of every encoded `EioC2sPacket`.
+pub const EIO_C2S_VERSION: u8 = 1u8
+
+/// Fixed header byte size of every encoded `EioC2sPacket` (`magic[2] + ver[1] + op[1] + rev[4]`).
+pub const EIO_C2S_HEADER_BYTES: u64 = 8u64
+
+/// Maximum UTF-8 byte length accepted for a Dimensional Transceiver channel name.
+pub const EIO_MAX_CHANNEL_NAME_BYTES: u64 = 128u64
+
+/// Maximum encoded byte length of any valid `EioC2sPacket`.
+pub const EIO_C2S_MAX_BYTES: u64 = 152u64
+
+/// Default server-side block interaction reach in blocks for GUI control packets.
+pub const EIO_DEFAULT_REACH_DIST: f64 = 8.0f64
+
+/// Leading magic byte 0 (`'E'`).
+priv const ESN_PKT_MAGIC_0: u8 = 0x45u8
+
+/// Leading magic byte 1 (`'C'`).
+priv const ESN_PKT_MAGIC_1: u8 = 0x43u8
+
+/// Opcode for `EioC2sPacket.ConduitChannel`.
+priv const ESN_OP_CONDUIT_CHANNEL: u8 = 1u8
+
+/// Opcode for `EioC2sPacket.ConduitPriority`.
+priv const ESN_OP_CONDUIT_PRIORITY: u8 = 2u8
+
+/// Opcode for `EioC2sPacket.ConduitRoundRobin`.
+priv const ESN_OP_CONDUIT_ROUND_ROBIN: u8 = 3u8
+
+/// Opcode for `EioC2sPacket.ConduitRedstone`.
+priv const ESN_OP_CONDUIT_REDSTONE: u8 = 4u8
+
+/// Opcode for `EioC2sPacket.AlloyMode`.
+priv const ESN_OP_ALLOY_MODE: u8 = 5u8
+
+/// Opcode for `EioC2sPacket.CapBankMaxIo`.
+priv const ESN_OP_CAPBANK_MAX_IO: u8 = 6u8
+
+/// Opcode for `EioC2sPacket.XpObeliskTransfer`.
+priv const ESN_OP_XP_TRANSFER: u8 = 7u8
+
+/// Opcode for `EioC2sPacket.TransceiverAdd`.
+priv const ESN_OP_TX_ADD: u8 = 8u8
+
+/// Opcode for `EioC2sPacket.TransceiverRemove`.
+priv const ESN_OP_TX_REMOVE: u8 = 9u8
+
+/// Opcode for `EioC2sPacket.TransceiverScope`.
+priv const ESN_OP_TX_SCOPE: u8 = 10u8
+
+/// Opcode for `EioC2sPacket.TravelAnchorTeleport`.
+priv const ESN_OP_TRAVEL_TELEPORT: u8 = 11u8
+
+/// Fixed payload byte sizes (excluding `EIO_C2S_HEADER_BYTES`).
+priv const ESN_LEN_CONDUIT_CHANNEL: u64 = 15u64
+priv const ESN_LEN_CONDUIT_PRIORITY: u64 = 16u64
+priv const ESN_LEN_CONDUIT_RR: u64 = 15u64
+priv const ESN_LEN_CONDUIT_RS: u64 = 16u64
+priv const ESN_LEN_ALLOY_MODE: u64 = 13u64
+priv const ESN_LEN_CAPBANK_MAX_IO: u64 = 20u64
+priv const ESN_LEN_XP_TRANSFER: u64 = 13u64
+priv const ESN_LEN_TX_MUT_FIXED: u64 = 16u64
+priv const ESN_LEN_TX_SCOPE: u64 = 13u64
+priv const ESN_LEN_TRAVEL_TELEPORT: u64 = 5u64
+
+/// Experience Obelisk XP transfer operations supported over C2S packets.
+@derive(Copy, Eq)
+pub enum EioXpTransfer {
+    /// Deposit 1 level from the player into the obelisk (`+1`).
+    Add1,
+    /// Deposit 10 levels from the player into the obelisk (`+10`).
+    Add10,
+    /// Deposit all player XP into the obelisk (`+All`).
+    AddAll,
+    /// Withdraw 1 level from the obelisk to the player (`-1`).
+    Sub1,
+    /// Withdraw 10 levels from the obelisk to the player (`-10`).
+    Sub10,
+    /// Withdraw all stored XP from the obelisk to the player (`-All`).
+    SubAll,
+}
+
+/// Converts an `EioXpTransfer` into its compact wire discriminant (`1..6`).
+pub fn eio_xp_transfer_to_u8(op: EioXpTransfer) -> u8 {
+    match op {
+        .Add1 => 1u8,
+        .Add10 => 2u8,
+        .AddAll => 3u8,
+        .Sub1 => 4u8,
+        .Sub10 => 5u8,
+        .SubAll => 6u8,
+    }
+}
+
+/// Decodes an `EioXpTransfer` from its wire discriminant (`1..6`), returning `.None` if invalid.
+pub fn eio_xp_transfer_from_u8(raw: u8) -> Option<EioXpTransfer> {
+    match raw {
+        1u8 => .Some(.Add1),
+        2u8 => .Some(.Add10),
+        3u8 => .Some(.AddAll),
+        4u8 => .Some(.Sub1),
+        5u8 => .Some(.Sub10),
+        6u8 => .Some(.SubAll),
+        _ => .None,
+    }
+}
+
+/// Converts a non-empty `XpObeliskAction` into an `EioXpTransfer` (`.None` maps to `.None`).
+pub fn eio_xp_transfer_from_action(action: XpObeliskAction) -> Option<EioXpTransfer> {
+    match action {
+        .None => .None,
+        .Add1 => .Some(.Add1),
+        .Add10 => .Some(.Add10),
+        .AddAll => .Some(.AddAll),
+        .Sub1 => .Some(.Sub1),
+        .Sub10 => .Some(.Sub10),
+        .SubAll => .Some(.SubAll),
+    }
+}
+
+/// Converts an `EioXpTransfer` back into its corresponding `XpObeliskAction`.
+pub fn eio_xp_transfer_to_action(op: EioXpTransfer) -> XpObeliskAction {
+    match op {
+        .Add1 => .Add1,
+        .Add10 => .Add10,
+        .AddAll => .AddAll,
+        .Sub1 => .Sub1,
+        .Sub10 => .Sub10,
+        .SubAll => .SubAll,
+    }
+}
+
+/// Channel subscription list direction on a `DimensionalTransceiver`.
+@derive(Copy, Eq)
+pub enum EioTransceiverDir {
+    /// Outbound channel list (`send_channels`).
+    Send,
+    /// Inbound channel list (`recv_channels`).
+    Recv,
+}
+
+/// Converts an `EioTransceiverDir` into its wire discriminant (`0 = Send`, `1 = Recv`).
+pub fn eio_transceiver_dir_to_u8(dir: EioTransceiverDir) -> u8 {
+    match dir {
+        .Send => 0u8,
+        .Recv => 1u8,
+    }
+}
+
+/// Decodes an `EioTransceiverDir` from its wire discriminant (`0..1`), returning `.None` if invalid.
+pub fn eio_transceiver_dir_from_u8(raw: u8) -> Option<EioTransceiverDir> {
+    match raw {
+        0u8 => .Some(.Send),
+        1u8 => .Some(.Recv),
+        _ => .None,
+    }
+}
+
+/// Errors produced when encoding, decoding, validating, or applying an `EioC2sPacket`.
+@derive(Copy, Eq)
+pub enum EioNetError {
+    /// Input buffer ended before the declared header or payload completed.
+    Truncated,
+    /// Leading two-byte wire magic did not match `EC`.
+    BadMagic,
+    /// Packet wire version is not supported.
+    UnsupportedVersion,
+    /// Opcode byte does not identify a known `EioC2sPacket` variant.
+    UnknownOpcode,
+    /// Destination buffer was smaller than `eio_c2s_encoded_len(pkt)`.
+    BufferTooSmall,
+    /// Input contained trailing bytes past the exact packet length.
+    TrailingBytes,
+    /// A field value, enum discriminant, boolean byte, or UTF-8 string was invalid.
+    InvalidField,
+    /// Packet `screen_rev` was zero or did not match the server's active revision.
+    StaleRevision,
+    /// Referenced block, cluster, or travel anchor did not exist.
+    TargetNotFound,
+    /// Sender was in a different dimension than the target block or anchor.
+    WrongDimension,
+    /// Sender exceeded the allowed reach or travel teleport distance.
+    OutOfRange,
+    /// Sender lacked permission or a required item to perform the requested action.
+    AccessDenied,
+}
+
+/// Client-to-server configuration and action packets for Ender IO screens and Travel Anchors.
+///
+/// Every variant carries a monotonic `screen_rev` checked against the server's active revision
+/// to reject stale or replayed packets.
+@derive(Eq)
+pub enum EioC2sPacket {
+    /// Updates the dye color channel (`0..15`) on one conduit face endpoint.
+    ConduitChannel {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Cardinal block face index (`0..5`).
+        face: u8,
+        /// Conduit type index (`0..7`, `COND_*`).
+        cond_type: u8,
+        /// Dye color channel (`0..15`).
+        channel: u8,
+    },
+    /// Updates the signed insert priority on one conduit face endpoint.
+    ConduitPriority {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Cardinal block face index (`0..5`).
+        face: u8,
+        /// Conduit type index (`0..7`, `COND_*`).
+        cond_type: u8,
+        /// Signed insert priority (clamped to `EIO_GUI_PRIORITY_MIN..=EIO_GUI_PRIORITY_MAX` on apply).
+        priority: i16,
+    },
+    /// Toggles round-robin extraction distribution (`EP_FLAG_RR`) on one conduit face endpoint.
+    ConduitRoundRobin {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Cardinal block face index (`0..5`).
+        face: u8,
+        /// Conduit type index (`0..7`, `COND_*`).
+        cond_type: u8,
+        /// `true` to enable round-robin routing, `false` to disable.
+        enabled: bool,
+    },
+    /// Updates the redstone control mode (`EP_RS_*`) and signal channel (`0..15`) on a conduit endpoint.
+    ConduitRedstone {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Cardinal block face index (`0..5`).
+        face: u8,
+        /// Conduit type index (`0..7`, `COND_*`).
+        cond_type: u8,
+        /// Redstone control mode (`EP_RS_ALWAYS..=EP_RS_NEVER`).
+        rs_mode: u8,
+        /// Redstone signal color channel (`0..15`).
+        rs_channel: u8,
+    },
+    /// Changes the recipe mode of an Alloy Smelter (`All`, `AlloysOnly`, `FurnaceOnly`).
+    AlloyMode {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Requested Alloy Smelter operating mode.
+        mode: AlloyMode,
+    },
+    /// Updates per-tick `max_in` and `max_out` FE/t limits on a Capacitor Bank cluster.
+    CapBankMaxIo {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target `CapacitorBankCluster.id`.
+        cluster_id: u32,
+        /// Requested maximum input rate in FE/t (must be `>= 0`; clamped to tier ceiling on apply).
+        max_in: i64,
+        /// Requested maximum output rate in FE/t (must be `>= 0`; clamped to tier ceiling on apply).
+        max_out: i64,
+    },
+    /// Deposits or withdraws XP between the viewing player and an Experience Obelisk.
+    XpObeliskTransfer {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Requested transfer operation (`+1/+10/+All/-1/-10/-All`).
+        op: EioXpTransfer,
+    },
+    /// Subscribes a Dimensional Transceiver to a named channel in the requested direction and scope.
+    TransceiverAdd {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Resource domain (`Item`, `Fluid`, `Energy`).
+        kind: TransceiverChannelKind,
+        /// Subscription direction (`Send` or `Recv`).
+        dir: EioTransceiverDir,
+        /// `true` for a sender-scoped private channel, `false` for a shared public channel.
+        is_private: bool,
+        /// Non-empty UTF-8 channel name (`1..=EIO_MAX_CHANNEL_NAME_BYTES` bytes).
+        name: str,
+    },
+    /// Unsubscribes a Dimensional Transceiver from a named channel in the requested direction and scope.
+    TransceiverRemove {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// Resource domain (`Item`, `Fluid`, `Energy`).
+        kind: TransceiverChannelKind,
+        /// Subscription direction (`Send` or `Recv`).
+        dir: EioTransceiverDir,
+        /// `true` for a sender-scoped private channel, `false` for a shared public channel.
+        is_private: bool,
+        /// Non-empty UTF-8 channel name (`1..=EIO_MAX_CHANNEL_NAME_BYTES` bytes).
+        name: str,
+    },
+    /// Switches the active Dimensional Transceiver screen scope between Public and Private.
+    TransceiverScope {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Target dimension identifier.
+        dim: i32,
+        /// Bit-packed block coordinate (`graph.pack_pos`).
+        pos: u64,
+        /// `true` for Private scope, `false` for Public scope.
+        is_private: bool,
+    },
+    /// Requests a teleport to the Travel Anchor identified by `target_anchor_id`.
+    TravelAnchorTeleport {
+        /// Monotonic screen revision matching the server's active session revision.
+        screen_rev: u32,
+        /// Non-zero destination `TravelAnchor.id`.
+        target_anchor_id: u32,
+        /// `true` when using a Staff of Travelling (requires `EioSenderContext.has_staff`).
+        using_staff: bool,
+    },
+}
+
+/// Server-authoritative identity, position, and authorization context for a C2S packet sender.
+pub struct EioSenderContext {
+    /// Server-tracked dimension identifier of the player.
+    pub dim: i32
+    /// Server-tracked player eye or feet X coordinate.
+    pub x: f64
+    /// Server-tracked player eye or feet Y coordinate.
+    pub y: f64
+    /// Server-tracked player eye or feet Z coordinate.
+    pub z: f64
+    /// Upper 64 bits of the player's authenticated UUID.
+    pub player_hi: u64
+    /// Lower 64 bits of the player's authenticated UUID.
+    pub player_lo: u64
+    /// `true` when the player currently holds or has access to a Staff of Travelling.
+    pub has_staff: bool
+    /// `true` when the player supplied a valid passcode for a `Protected` Travel Anchor.
+    pub has_passcode: bool
+    /// Maximum reach distance (blocks) for block-targeted GUI packets (`<= 0.0` uses `EIO_DEFAULT_REACH_DIST`).
+    pub max_reach_dist: f64
+    /// Optional server override for max travel teleport distance (`<= 0.0` uses canonical defaults).
+    pub max_travel_dist: f64
+}
+
+/// Constructs an `EioSenderContext` at `(dim, x, y, z)` using default reach and travel caps.
+pub fn EioSenderContext.at(
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    player_hi: u64,
+    player_lo: u64,
+) -> EioSenderContext {
+    EioSenderContext {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        player_hi: player_hi,
+        player_lo: player_lo,
+        has_staff: false,
+        has_passcode: false,
+        max_reach_dist: EIO_DEFAULT_REACH_DIST,
+        max_travel_dist: 0.0f64,
+    }
+}
+
+/// Validated destination returned when a `TravelAnchorTeleport` request succeeds.
+@derive(Copy)
+pub struct EioTeleportTarget {
+    /// Destination `TravelAnchor.id`.
+    pub anchor_id: u32
+    /// Destination dimension identifier.
+    pub dim: i32
+    /// Destination X coordinate centered on the anchor block (`x + 0.5`).
+    pub dest_x: f64
+    /// Destination Y coordinate resting directly atop the anchor block (`y + 1.0`).
+    pub dest_y: f64
+    /// Destination Z coordinate centered on the anchor block (`z + 0.5`).
+    pub dest_z: f64
+    /// Euclidean distance in blocks from the sender to the anchor center.
+    pub distance: f64
+    /// Staff FE cost (`0` for anchor-to-anchor travel without a staff).
+    pub energy_cost: i64
+}
+
+/// Result summary emitted when `apply_eio_c2s` accepts a packet.
+pub struct EioC2sOutcome {
+    /// Updated monotonic `screen_rev` assigned after applying the packet.
+    pub new_screen_rev: u32
+    /// `true` when the packet mutated mod state or authorized a teleport.
+    pub changed: bool
+    /// Raw XP points transferred by `XpObeliskTransfer` (`0` for all other variants).
+    pub xp_moved: i64
+    /// Validated destination for `TravelAnchorTeleport` (`.None` for all other variants).
+    pub teleport: Option<EioTeleportTarget>
+}
+
+// ---------------------------------------------------------------------------
+// Private Byte Helpers (`esn_`-prefixed)
+// ---------------------------------------------------------------------------
+
+/// Casts `i16` to its two's-complement `u16` bit pattern.
+priv fn esn_i16_to_u16(v: i16) -> u16 {
+    v.to_u16()
+}
+
+/// Casts a two's-complement `u16` bit pattern back to `i16`.
+priv fn esn_u16_to_i16(v: u16) -> i16 {
+    v.to_i16()
+}
+
+/// Checks that `raw` starts with the 8-byte inner `EIOS1` magic (`"EIOS1\0\0\0"`).
+priv fn esn_has_save_magic(raw: [u8]) -> bool {
+    raw.len() >= 8u64
+        && raw[0u64] == 0x45u8
+        && raw[1u64] == 0x49u8
+        && raw[2u64] == 0x4Fu8
+        && raw[3u64] == 0x53u8
+        && raw[4u64] == 0x31u8
+        && raw[5u64] == 0u8
+        && raw[6u64] == 0u8
+        && raw[7u64] == 0u8
+}
+
+/// Appends a length-prefixed (`u32 LE`) byte slice to `out`, failing if `data.len() > u32.MAX`.
+priv fn esn_push_blob(mut out: std.bytes.Bytes, data: [u8]) fails { save.SaveError } {
+    if data.len() > ESN_U32_MAX {
+        fail save.SaveError.TooLarge
+    }
+    out.push_u32_le(data.len().to_u32())
+    if data.len() > 0u64 {
+        out.push_bytes(data)
+    }
+}
+
+/// Appends a list of bounded UTF-8 strings (`u32` count + per-entry `u32` len + bytes).
+priv fn esn_push_str_list(mut out: std.bytes.Bytes, items: [str]) fails { save.SaveError } {
+    let n: u64 = items.len()
+    if n > ESN_MAX_TX_LABELS {
+        fail save.SaveError.TooLarge
+    }
+    out.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let raw: [u8] = items[i]
+        if raw.len() > EIO_MAX_CHANNEL_NAME_BYTES {
+            fail save.SaveError.TooLarge
+        }
+        out.push_u32_le(raw.len().to_u32())
+        if raw.len() > 0u64 {
+            out.push_bytes(raw)
+        }
+        i += 1u64
+    }
+}
+
+/// Appends a list of serialized `resource.Inventory` blobs.
+priv fn esn_push_inv_list(mut out: std.bytes.Bytes, invs: [resource.Inventory]) fails { save.SaveError } {
+    let n: u64 = invs.len()
+    if n > ESN_MAX_EXT_INVS {
+        fail save.SaveError.TooLarge
+    }
+    out.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let bin: Vec<u8> = resource.Inventory.serialize_bin(invs[i])
+        esn_push_blob(mut out, bin.view_of())?
+        i += 1u64
+    }
+}
+
+/// Reads one `u8` from `raw` at `pos`, advancing `pos`.
+priv fn esn_read_u8(raw: [u8], mut pos: u64) -> u8 fails { save.SaveError } {
+    if pos >= raw.len() {
+        fail save.SaveError.Truncated
+    }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    v
+}
+
+/// Reads a strict `0`/`1` boolean byte from `raw` at `pos`, advancing `pos`.
+priv fn esn_read_bool(raw: [u8], mut pos: u64) -> bool fails { save.SaveError } {
+    let b: u8 = esn_read_u8(raw, mut pos)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail save.SaveError.BadHeader
+    }
+}
+
+/// Reads a little-endian `u16` from `raw` at `pos`, advancing `pos`.
+priv fn esn_read_u16_le(raw: [u8], mut pos: u64) -> u16 fails { save.SaveError } {
+    if raw.len() - pos < 2u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u16 = wire.get_u16_le(raw, pos)
+    pos += 2u64
+    v
+}
+
+/// Reads a little-endian `u32` from `raw` at `pos`, advancing `pos`.
+priv fn esn_read_u32_le(raw: [u8], mut pos: u64) -> u32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u32 = wire.get_u32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+/// Reads a little-endian `i32` from `raw` at `pos`, advancing `pos`.
+priv fn esn_read_i32_le(raw: [u8], mut pos: u64) -> i32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: i32 = wire.get_i32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+/// Reads a little-endian `u64` from `raw` at `pos`, advancing `pos`.
+priv fn esn_read_u64_le(raw: [u8], mut pos: u64) -> u64 fails { save.SaveError } {
+    if raw.len() - pos < 8u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u64 = wire.get_u64_le(raw, pos)
+    pos += 8u64
+    v
+}
+
+/// Reads a non-negative little-endian `i64` from `raw` at `pos`, advancing `pos`.
+priv fn esn_read_nonneg_i64_le(raw: [u8], mut pos: u64) -> i64 fails { save.SaveError } {
+    if raw.len() - pos < 8u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: i64 = wire.get_i64_le(raw, pos)
+    if v < 0i64 {
+        fail save.SaveError.BadHeader
+    }
+    pos += 8u64
+    v
+}
+
+/// Reads a `u32 LE` length-prefixed sub-slice span `(start, end)` from `raw`, advancing `pos`.
+priv fn esn_read_span(raw: [u8], mut pos: u64) -> (u64, u64) fails { save.SaveError } {
+    let n: u64 = esn_read_u32_le(raw, mut pos)?.to_u64()
+    if raw.len() - pos < n {
+        fail save.SaveError.Truncated
+    }
+    let start: u64 = pos
+    pos += n
+    (start, pos)
+}
+
+/// Reads a list of length-prefixed `resource.Inventory` blobs.
+priv fn esn_read_inv_list(raw: [u8], mut pos: u64) -> Vec<resource.Inventory> fails { save.SaveError } {
+    let count: u64 = esn_read_u32_le(raw, mut pos)?.to_u64()
+    if count > ESN_MAX_EXT_INVS {
+        fail save.SaveError.TooLarge
+    }
+    if count > (raw.len() - pos) / 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let out: Vec<resource.Inventory> = Vec.with_capacity<resource.Inventory>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let (s, e): (u64, u64) = esn_read_span(raw, mut pos)?
+        let inv: resource.Inventory = match resource.Inventory.deserialize_bin(raw[s..e]) {
+            .Some(v) => move v,
+            .None => fail save.SaveError.BadChecksum,
+        }
+        out.push(move inv)
+        i += 1u64
+    }
+    move out
+}
+
+/// Reads a list of bounded UTF-8 strings.
+priv fn esn_read_str_list(raw: [u8], mut pos: u64) -> Vec<str> fails { save.SaveError } {
+    let count: u64 = esn_read_u32_le(raw, mut pos)?.to_u64()
+    if count > ESN_MAX_TX_LABELS {
+        fail save.SaveError.TooLarge
+    }
+    if count > (raw.len() - pos) / 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let (s, e): (u64, u64) = esn_read_span(raw, mut pos)?
+        let n: u64 = e - s
+        if n > EIO_MAX_CHANNEL_NAME_BYTES {
+            fail save.SaveError.TooLarge
+        }
+        let label: str = if n == 0u64 {
+            ""
+        } else {
+            let res: Result<str, std.Malformed> = try std.bytes.to_str(raw[s..e])
+            match res {
+                .Ok { value } => move value,
+                .Err { error: _ } => fail save.SaveError.BadHeader,
+            }
+        }
+        out.push(move label)
+        i += 1u64
+    }
+    move out
+}
+
+/// Maps `EIO_GUI_TX_*` tab index to `TransceiverChannelKind`.
+priv fn esn_tx_tab_to_kind(tab: u8) -> TransceiverChannelKind {
+    if tab == EIO_GUI_TX_FLUID {
+        .Fluid
+    } else if tab == EIO_GUI_TX_ENERGY {
+        .Energy
+    } else {
+        .Item
+    }
+}
+
+/// Returns a strict `0`/`1` boolean from `raw[at]` for packet decoding.
+priv fn esn_pkt_bool(raw: [u8], at: u64) -> bool fails { EioNetError } {
+    let b: u8 = raw[at]
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail EioNetError.InvalidField
+    }
+}
+
+/// Writes the 8-byte common header (`"EC"`, `EIO_C2S_VERSION`, `opcode`, `screen_rev`) into `out`.
+priv fn esn_pkt_write_hdr(mut out: [u8], opcode: u8, screen_rev: u32) {
+    out[0u64] = ESN_PKT_MAGIC_0
+    out[1u64] = ESN_PKT_MAGIC_1
+    out[2u64] = EIO_C2S_VERSION
+    out[3u64] = opcode
+    wire.put_u32_le(mut out, 4u64, screen_rev)
+}
+
+/// Validates a conduit endpoint target tuple `(face, cond_type)`.
+priv fn esn_check_conduit_target(face: u8, cond_type: u8) fails { EioNetError } {
+    if face >= FACE_COUNT || cond_type >= COND_TYPE_COUNT {
+        fail EioNetError.InvalidField
+    }
+}
+
+/// Validates that `name` is non-empty and within `EIO_MAX_CHANNEL_NAME_BYTES`.
+priv fn esn_check_channel_name(name: str) fails { EioNetError } {
+    let raw: [u8] = name
+    if raw.len() == 0u64 || raw.len() > EIO_MAX_CHANNEL_NAME_BYTES {
+        fail EioNetError.InvalidField
+    }
+}
+
+/// Validates that `sender` is in `dim`, has finite coordinates, and is within reach of `(bx, by, bz)`.
+priv fn esn_check_block_reach(
+    sender: EioSenderContext,
+    dim: i32,
+    packed_pos: u64,
+) fails { EioNetError } {
+    if sender.dim != dim {
+        fail EioNetError.WrongDimension
+    }
+    if !std.f64.is_finite(sender.x)
+        || !std.f64.is_finite(sender.y)
+        || !std.f64.is_finite(sender.z)
+        || std.f64.is_nan(sender.max_reach_dist)
+    {
+        fail EioNetError.InvalidField
+    }
+    let reach: f64 = if sender.max_reach_dist > 0.0f64 && std.f64.is_finite(sender.max_reach_dist) {
+        sender.max_reach_dist
+    } else {
+        EIO_DEFAULT_REACH_DIST
+    }
+    let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(packed_pos)
+    let dx: f64 = (bx.to_f64() + 0.5f64) - sender.x
+    let dy: f64 = (by.to_f64() + 0.5f64) - sender.y
+    let dz: f64 = (bz.to_f64() + 0.5f64) - sender.z
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(dist_sq) || dist_sq > reach * reach {
+        fail EioNetError.OutOfRange
+    }
+}
+
+/// Finds the exact alive machine of `want` kind at `(dim, packed_pos)` with no fallback.
+priv fn esn_find_machine_exact(
+    pool: MachinePool,
+    want: MachineKind,
+    dim: i32,
+    packed_pos: u64,
+) -> Option<u64> {
+    let (sx, sy, sz): (i32, i32, i32) = graph.unpack_pos(packed_pos)
+    let n: u64 = pool.kind.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.kind[i] == want
+            && pool.dim[i] == dim
+            && pool.pos_x[i] == sx
+            && pool.pos_y[i] == sy
+            && pool.pos_z[i] == sz
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the exact alive transceiver node at `(dim, packed_pos)` with no fallback.
+priv fn esn_find_transceiver_exact(
+    net: TransceiverNetwork,
+    dim: i32,
+    packed_pos: u64,
+) -> Option<u64> {
+    let (sx, sy, sz): (i32, i32, i32) = graph.unpack_pos(packed_pos)
+    let n: u64 = net.nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if net.nodes[i].dim == dim
+            && net.nodes[i].x == sx
+            && net.nodes[i].y == sy
+            && net.nodes[i].z == sz
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the exact capacitor bank cluster index matching `cluster_id`.
+priv fn esn_find_cluster_by_id(pool: CapacitorBankPool, cluster_id: u32) -> Option<u64> {
+    let n: u64 = pool.clusters.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.clusters[i].id == cluster_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Appends `label` to `list` if not already present and below `ESN_MAX_TX_LABELS`.
+priv fn esn_label_add(mut list: Vec<str>, label: str) {
+    let n: u64 = list.len()
+    let i: u64 = 0u64
+    while i < n {
+        if list[i] == label {
+            return
+        }
+        i += 1u64
+    }
+    if n < ESN_MAX_TX_LABELS {
+        list.push(label.clone())
+    }
+}
+
+/// Removes the first occurrence of `label` from `list`, preserving relative order.
+priv fn esn_label_remove(mut list: Vec<str>, label: str) {
+    let n: u64 = list.len()
+    let i: u64 = 0u64
+    while i < n {
+        if list[i] == label {
+            let j: u64 = i + 1u64
+            while j < n {
+                list[j - 1u64] = list[j].clone()
+                j += 1u64
+            }
+            list.truncate(n - 1u64)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Resolves an alive conduit bundle at `(dim, pos)` containing `cond_type`, verifying reach.
+priv fn esn_resolve_bundle(
+    w: ConduitWorld,
+    sender: EioSenderContext,
+    dim: i32,
+    pos: u64,
+    face: u8,
+    cond_type: u8,
+) -> u32 fails { EioNetError } {
+    esn_check_conduit_target(face, cond_type)?
+    esn_check_block_reach(sender, dim, pos)?
+    let .Some(bidx) = ConduitWorld.bundle_index_at(w, dim, pos) else {
+        fail EioNetError.TargetNotFound
+    }
+    let bu: u64 = bidx.to_u64()
+    if bu >= w.bundles.len() || !bundle_is_alive(w.bundles[bu]) || !bundle_has_type(w.bundles[bu], cond_type) {
+        fail EioNetError.TargetNotFound
+    }
+    bidx
+}
+
+/// Returns the existing endpoint at `(bidx, face, cond_type)` or an inactive default endpoint.
+priv fn esn_load_or_default_ep(
+    w: ConduitWorld,
+    bidx: u32,
+    face: u8,
+    cond_type: u8,
+) -> FaceConduitEndpoint {
+    match ConduitWorld.get_endpoint(w, bidx, face, cond_type) {
+        .Some(ep) => ep,
+        .None => endpoint_new(bidx, face, cond_type, EP_MODE_NONE, 0u8, 0i16, 0u8, 0u8, 0u32),
+    }
+}
+
+/// Clamps `v` into `[EIO_GUI_PRIORITY_MIN, EIO_GUI_PRIORITY_MAX]`.
+priv fn esn_clamp_priority(v: i16) -> i16 {
+    if v < EIO_GUI_PRIORITY_MIN {
+        EIO_GUI_PRIORITY_MIN
+    } else if v > EIO_GUI_PRIORITY_MAX {
+        EIO_GUI_PRIORITY_MAX
+    } else {
+        v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Mod Save / Load Codec (`EIOS1`)
+// ---------------------------------------------------------------------------
+
+/// Encodes `st` into a single BLAKE3-authenticated `MSAV1` `save.BlobFrame` containing
+/// an `EIOS1` payload (`world`, `conduits`, `obelisks`, `transceivers`, `travel_anchors`,
+/// `env`, `rng`, `tick`, `player_xp_points`, selection metadata, external conduit bindings,
+/// and `tx_view` channel scope/labels).
+///
+/// Inner subsystem blobs are stored uncompressed so outer `compress` applies DEFLATE once.
+/// Static `recipes`, `active_screen`, and transient `conduit_view` state are excluded and
+/// should be reloaded by the caller after `decode_eio_mod_save`.
+pub fn encode_eio_mod_save(st: EnderIoModState, compress: bool) -> Vec<u8> fails { save.SaveError } {
+    if st.player_xp_points < 0i64
+        || st.env.sky_light > ESN_MAX_SKY_LIGHT
+        || st.tx_view.active_tab >= EIO_GUI_TX_TAB_COUNT
+    {
+        fail save.SaveError.BadHeader
+    }
+    if st.last_transceiver_stats.upkeep_burned < 0i64
+        || st.last_transceiver_stats.energy_sent < 0i64
+        || st.last_transceiver_stats.energy_received < 0i64
+        || st.last_transceiver_stats.energy_lost < 0i64
+        || st.last_transceiver_stats.items_moved < 0i64
+        || st.last_transceiver_stats.fluid_moved < 0i64
+    {
+        fail save.SaveError.BadHeader
+    }
+    if st.conduit_redstone_inputs.len() > ESN_MAX_EXT_REDSTONE {
+        fail save.SaveError.TooLarge
+    }
+
+    let world_blob: Vec<u8> = encode_world_blob(st.world.machines, st.world.banks, false)
+    let conduits_blob: Vec<u8> = encode_conduits(st.conduits, false)
+    let obelisks_blob: Vec<u8> = encode_obelisk_state_blob(st.obelisks, false)?
+    let tx_blob: Vec<u8> = encode_transceiver_network_blob(st.transceivers, false)?
+    let travel_blob: Vec<u8> = encode_travel_anchors_blob(st.travel_anchors.view_of(), false)?
+
+    let est: u64 = 256u64
+        + world_blob.len()
+        + conduits_blob.len()
+        + obelisks_blob.len()
+        + tx_blob.len()
+        + travel_blob.len()
+        + st.conduit_redstone_inputs.len()
+    let max_u64: u64 = EIO_MOD_SAVE_MAX_BYTES.to_u64()
+    if est > max_u64 + 256u64 {
+        fail save.SaveError.TooLarge
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    // Inner `EIOS1` header (16 bytes).
+    out.push_bytes([0x45u8, 0x49u8, 0x4Fu8, 0x53u8, 0x31u8, 0u8, 0u8, 0u8])
+    out.push_u32_le(EIO_MOD_SAVE_SCHEMA_VERSION)
+    out.push_u32_le(0u32)
+
+    // Core scalar state.
+    out.push_u64_le(st.tick)
+    out.push_u64_le(st.rng)
+    out.push_u64_le(st.player_xp_points.to_u64())
+
+    let env_flags: u8 = (if st.env.raining { ESN_ENV_RAINING } else { 0u8 })
+        | (if st.env.thundering { ESN_ENV_THUNDERING } else { 0u8 })
+        | (if st.env.is_day { ESN_ENV_IS_DAY } else { 0u8 })
+    out.push_byte(st.env.sky_light)
+    out.push_byte(env_flags)
+    out.push_byte(st.yeta_wrench_mask)
+    out.push_byte(if st.dark { 1u8 } else { 0u8 })
+    out.push_u64_le(st.env.tick)
+
+    out.push_u32_le(st.selected_dim.to_u32())
+    out.push_u64_le(st.selected_block_pos)
+    out.push_u64_le(st.selected_index)
+
+    out.push_u64_le(st.last_transceiver_stats.upkeep_burned.to_u64())
+    out.push_u64_le(st.last_transceiver_stats.energy_sent.to_u64())
+    out.push_u64_le(st.last_transceiver_stats.energy_received.to_u64())
+    out.push_u64_le(st.last_transceiver_stats.energy_lost.to_u64())
+    out.push_u64_le(st.last_transceiver_stats.items_moved.to_u64())
+    out.push_u64_le(st.last_transceiver_stats.fluid_moved.to_u64())
+
+    // Five length-prefixed subsystem blobs.
+    esn_push_blob(mut out, world_blob.view_of())?
+    esn_push_blob(mut out, conduits_blob.view_of())?
+    esn_push_blob(mut out, obelisks_blob.view_of())?
+    esn_push_blob(mut out, tx_blob.view_of())?
+    esn_push_blob(mut out, travel_blob.view_of())?
+
+    // External conduit bindings.
+    esn_push_blob(mut out, st.conduit_redstone_inputs.view_of())?
+    esn_push_inv_list(mut out, st.conduit_item_invs.view_of())?
+    esn_push_inv_list(mut out, st.conduit_fluid_tanks.view_of())?
+
+    // Persistent transceiver channel scope and UI label lists.
+    out.push_byte(st.tx_view.active_tab)
+    out.push_byte(if st.tx_view.is_private { 1u8 } else { 0u8 })
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    esn_push_str_list(mut out, st.tx_view.send_channels.view_of())?
+    esn_push_str_list(mut out, st.tx_view.recv_channels.view_of())?
+
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    if payload.len() > max_u64 {
+        fail save.SaveError.TooLarge
+    }
+    save.encode_blob(EIO_MOD_SAVE_SCHEMA_HASH, EIO_MOD_SAVE_SCHEMA_VERSION, payload.view_of(), compress)
+}
+
+/// Decodes and authenticates a unified `EIOS1` `EnderIoModState` blob using an explicit
+/// uncompressed payload limit `max_raw_len`.
+///
+/// Rejects checksum tampering, truncation, trailing bytes, unknown schema hashes or versions,
+/// invalid flags, invalid UTF-8 channel labels, and oversized payloads via `save.SaveError`.
+/// Returns a state with `active_screen == .None`, empty `recipes`, and default `conduit_view`.
+pub fn decode_eio_mod_save_bounded(
+    raw: [u8],
+    max_raw_len: u32,
+) -> EnderIoModState fails { save.SaveError } {
+    let decoded: save.DecodedBlob = save.decode_blob(raw, max_raw_len)?
+    if decoded.schema_hash != EIO_MOD_SAVE_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if decoded.schema_version != EIO_MOD_SAVE_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+
+    let buf: [u8] = decoded.payload.view_of()
+    if buf.len() < ESN_SAVE_INNER_HDR_BYTES {
+        fail save.SaveError.Truncated
+    }
+    if !esn_has_save_magic(buf) {
+        fail save.SaveError.BadMagic
+    }
+    let pos: u64 = 8u64
+    let inner_ver: u32 = esn_read_u32_le(buf, mut pos)?
+    if inner_ver != EIO_MOD_SAVE_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let inner_flags: u32 = esn_read_u32_le(buf, mut pos)?
+    if inner_flags != 0u32 {
+        fail save.SaveError.BadHeader
+    }
+
+    let tick: u64 = esn_read_u64_le(buf, mut pos)?
+    let rng: u64 = esn_read_u64_le(buf, mut pos)?
+    let player_xp: i64 = esn_read_nonneg_i64_le(buf, mut pos)?
+
+    let sky_light: u8 = esn_read_u8(buf, mut pos)?
+    if sky_light > ESN_MAX_SKY_LIGHT {
+        fail save.SaveError.BadHeader
+    }
+    let env_flags: u8 = esn_read_u8(buf, mut pos)?
+    if (env_flags & (~ESN_ENV_FLAGS_MASK)) != 0u8 {
+        fail save.SaveError.BadHeader
+    }
+    let yeta_mask: u8 = esn_read_u8(buf, mut pos)?
+    let dark: bool = esn_read_bool(buf, mut pos)?
+    let env_tick: u64 = esn_read_u64_le(buf, mut pos)?
+
+    let selected_dim: i32 = esn_read_i32_le(buf, mut pos)?
+    let selected_pos: u64 = esn_read_u64_le(buf, mut pos)?
+    let selected_idx: u64 = esn_read_u64_le(buf, mut pos)?
+
+    let stats: TransceiverTickStats = TransceiverTickStats {
+        upkeep_burned: esn_read_nonneg_i64_le(buf, mut pos)?,
+        energy_sent: esn_read_nonneg_i64_le(buf, mut pos)?,
+        energy_received: esn_read_nonneg_i64_le(buf, mut pos)?,
+        energy_lost: esn_read_nonneg_i64_le(buf, mut pos)?,
+        items_moved: esn_read_nonneg_i64_le(buf, mut pos)?,
+        fluid_moved: esn_read_nonneg_i64_le(buf, mut pos)?,
+    }
+
+    let (ws, we): (u64, u64) = esn_read_span(buf, mut pos)?
+    let world: EnderIoWorld = decode_world_blob(buf[ws..we])?
+
+    let (cs, ce): (u64, u64) = esn_read_span(buf, mut pos)?
+    let conduits: ConduitWorld = decode_conduits(buf[cs..ce])?
+
+    let (os, oe): (u64, u64) = esn_read_span(buf, mut pos)?
+    let obelisks: ObeliskState = decode_obelisk_state_blob(buf[os..oe])?
+
+    let (ts, te): (u64, u64) = esn_read_span(buf, mut pos)?
+    let transceivers: TransceiverNetwork = decode_transceiver_network_blob(buf[ts..te])?
+
+    let (as_, ae): (u64, u64) = esn_read_span(buf, mut pos)?
+    let travel_anchors: Vec<TravelAnchor> = decode_travel_anchors_blob(buf[as_..ae])?
+
+    let (rs, re): (u64, u64) = esn_read_span(buf, mut pos)?
+    let rs_len: u64 = re - rs
+    if rs_len > ESN_MAX_EXT_REDSTONE {
+        fail save.SaveError.TooLarge
+    }
+    let rs_inputs: Vec<u8> = Vec.with_capacity<u8>(rs_len)
+    let ri: u64 = rs
+    while ri < re {
+        rs_inputs.push(buf[ri])
+        ri += 1u64
+    }
+
+    let item_invs: Vec<resource.Inventory> = esn_read_inv_list(buf, mut pos)?
+    let fluid_tanks: Vec<resource.Inventory> = esn_read_inv_list(buf, mut pos)?
+
+    let tx_tab: u8 = esn_read_u8(buf, mut pos)?
+    if tx_tab >= EIO_GUI_TX_TAB_COUNT {
+        fail save.SaveError.BadHeader
+    }
+    let tx_private: bool = esn_read_bool(buf, mut pos)?
+    let tx_reserved: u16 = esn_read_u16_le(buf, mut pos)?
+    if tx_reserved != 0u16 {
+        fail save.SaveError.BadHeader
+    }
+    let tx_send: Vec<str> = esn_read_str_list(buf, mut pos)?
+    let tx_recv: Vec<str> = esn_read_str_list(buf, mut pos)?
+
+    if pos != buf.len() {
+        fail save.SaveError.BadHeader
+    }
+
+    let tx_view: TransceiverGuiView = TransceiverGuiView.empty()
+    tx_view.active_tab = tx_tab
+    tx_view.is_private = tx_private
+    tx_view.send_channels = move tx_send
+    tx_view.recv_channels = move tx_recv
+
+    EnderIoModState {
+        world: move world,
+        conduits: move conduits,
+        obelisks: move obelisks,
+        transceivers: move transceivers,
+        travel_anchors: move travel_anchors,
+        recipes: craft.RecipeIndex.new(),
+        env: StepEnv {
+            sky_light: sky_light,
+            raining: (env_flags & ESN_ENV_RAINING) != 0u8,
+            thundering: (env_flags & ESN_ENV_THUNDERING) != 0u8,
+            is_day: (env_flags & ESN_ENV_IS_DAY) != 0u8,
+            tick: env_tick,
+        },
+        rng: rng,
+        conduit_redstone_inputs: move rs_inputs,
+        conduit_item_invs: move item_invs,
+        conduit_fluid_tanks: move fluid_tanks,
+        last_transceiver_stats: stats,
+        active_screen: .None,
+        selected_block_pos: selected_pos,
+        selected_dim: selected_dim,
+        selected_index: selected_idx,
+        yeta_wrench_mask: yeta_mask,
+        dark: dark,
+        tick: tick,
+        player_xp_points: player_xp,
+        conduit_view: ConduitGuiView.empty(),
+        tx_view: move tx_view,
+    }
+}
+
+/// Decodes and authenticates a unified `EIOS1` `EnderIoModState` blob using `EIO_MOD_SAVE_MAX_BYTES`.
+pub fn decode_eio_mod_save(raw: [u8]) -> EnderIoModState fails { save.SaveError } {
+    decode_eio_mod_save_bounded(raw, EIO_MOD_SAVE_MAX_BYTES)?
+}
+
+// ---------------------------------------------------------------------------
+// C2S Packet Codec, Validation & Server Application
+// ---------------------------------------------------------------------------
+
+/// Returns the deterministic `marrow.channel_hash` for `EIO_CHANNEL_C2S` (`"enderio:c2s"`).
+pub fn eio_c2s_channel_hash() -> u64 {
+    marrow.channel_hash(EIO_CHANNEL_C2S)
+}
+
+/// Advances a monotonic `screen_rev` counter with wrap-around, skipping `0` (reserved as inactive).
+@overflow(wrap)
+pub fn eio_next_screen_rev(rev: u32) -> u32 {
+    let next: u32 = rev + 1u32
+    if next == 0u32 { 1u32 } else { next }
+}
+
+/// Returns the `screen_rev` embedded in `pkt`.
+pub fn EioC2sPacket.screen_rev(pkt: EioC2sPacket) -> u32 {
+    match pkt {
+        .ConduitChannel { screen_rev, .. } => screen_rev,
+        .ConduitPriority { screen_rev, .. } => screen_rev,
+        .ConduitRoundRobin { screen_rev, .. } => screen_rev,
+        .ConduitRedstone { screen_rev, .. } => screen_rev,
+        .AlloyMode { screen_rev, .. } => screen_rev,
+        .CapBankMaxIo { screen_rev, .. } => screen_rev,
+        .XpObeliskTransfer { screen_rev, .. } => screen_rev,
+        .TransceiverAdd { screen_rev, .. } => screen_rev,
+        .TransceiverRemove { screen_rev, .. } => screen_rev,
+        .TransceiverScope { screen_rev, .. } => screen_rev,
+        .TravelAnchorTeleport { screen_rev, .. } => screen_rev,
+    }
+}
+
+/// Returns the exact encoded wire byte length of `pkt` (including `EIO_C2S_HEADER_BYTES`).
+pub fn eio_c2s_encoded_len(pkt: EioC2sPacket) -> u64 {
+    match pkt {
+        .ConduitChannel { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_CHANNEL,
+        .ConduitPriority { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_PRIORITY,
+        .ConduitRoundRobin { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_RR,
+        .ConduitRedstone { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_RS,
+        .AlloyMode { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_ALLOY_MODE,
+        .CapBankMaxIo { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_CAPBANK_MAX_IO,
+        .XpObeliskTransfer { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_XP_TRANSFER,
+        .TransceiverAdd { name, .. } => {
+            let nb: [u8] = name
+            EIO_C2S_HEADER_BYTES + ESN_LEN_TX_MUT_FIXED + nb.len()
+        },
+        .TransceiverRemove { name, .. } => {
+            let nb: [u8] = name
+            EIO_C2S_HEADER_BYTES + ESN_LEN_TX_MUT_FIXED + nb.len()
+        },
+        .TransceiverScope { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_TX_SCOPE,
+        .TravelAnchorTeleport { .. } => EIO_C2S_HEADER_BYTES + ESN_LEN_TRAVEL_TELEPORT,
+    }
+}
+
+/// Encodes `pkt` into `out[0..len]` with zero heap allocation and returns the number of bytes written.
+///
+/// Validates all discriminants, bounds, and channel name lengths before writing, failing with
+/// `EioNetError.InvalidField` or `EioNetError.BufferTooSmall` on rejection.
+pub fn encode_eio_c2s_into(pkt: EioC2sPacket, mut out: [u8]) -> u64 fails { EioNetError } {
+    let need: u64 = eio_c2s_encoded_len(pkt)
+    if out.len() < need {
+        fail EioNetError.BufferTooSmall
+    }
+    match pkt {
+        .ConduitChannel { screen_rev, dim, pos, face, cond_type, channel } => {
+            esn_check_conduit_target(face, cond_type)?
+            if channel >= EIO_DYE_COUNT {
+                fail EioNetError.InvalidField
+            }
+            esn_pkt_write_hdr(mut out, ESN_OP_CONDUIT_CHANNEL, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = face
+            out[21u64] = cond_type
+            out[22u64] = channel
+        },
+        .ConduitPriority { screen_rev, dim, pos, face, cond_type, priority } => {
+            esn_check_conduit_target(face, cond_type)?
+            esn_pkt_write_hdr(mut out, ESN_OP_CONDUIT_PRIORITY, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = face
+            out[21u64] = cond_type
+            wire.put_u16_le(mut out, 22u64, esn_i16_to_u16(priority))
+        },
+        .ConduitRoundRobin { screen_rev, dim, pos, face, cond_type, enabled } => {
+            esn_check_conduit_target(face, cond_type)?
+            esn_pkt_write_hdr(mut out, ESN_OP_CONDUIT_ROUND_ROBIN, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = face
+            out[21u64] = cond_type
+            out[22u64] = if enabled { 1u8 } else { 0u8 }
+        },
+        .ConduitRedstone { screen_rev, dim, pos, face, cond_type, rs_mode, rs_channel } => {
+            esn_check_conduit_target(face, cond_type)?
+            if rs_mode > EP_RS_NEVER || rs_channel >= EIO_DYE_COUNT {
+                fail EioNetError.InvalidField
+            }
+            esn_pkt_write_hdr(mut out, ESN_OP_CONDUIT_REDSTONE, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = face
+            out[21u64] = cond_type
+            out[22u64] = rs_mode
+            out[23u64] = rs_channel
+        },
+        .AlloyMode { screen_rev, dim, pos, mode } => {
+            esn_pkt_write_hdr(mut out, ESN_OP_ALLOY_MODE, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = alloy_mode_to_u8(mode)
+        },
+        .CapBankMaxIo { screen_rev, cluster_id, max_in, max_out } => {
+            if max_in < 0i64 || max_out < 0i64 {
+                fail EioNetError.InvalidField
+            }
+            esn_pkt_write_hdr(mut out, ESN_OP_CAPBANK_MAX_IO, screen_rev)
+            wire.put_u32_le(mut out, 8u64, cluster_id)
+            wire.put_i64_le(mut out, 12u64, max_in)
+            wire.put_i64_le(mut out, 20u64, max_out)
+        },
+        .XpObeliskTransfer { screen_rev, dim, pos, op } => {
+            esn_pkt_write_hdr(mut out, ESN_OP_XP_TRANSFER, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = eio_xp_transfer_to_u8(op)
+        },
+        .TransceiverAdd { screen_rev, dim, pos, kind, dir, is_private, name } => {
+            esn_check_channel_name(name)?
+            let nb: [u8] = name
+            esn_pkt_write_hdr(mut out, ESN_OP_TX_ADD, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = transceiver_channel_kind_to_u8(kind)
+            out[21u64] = eio_transceiver_dir_to_u8(dir)
+            out[22u64] = if is_private { 1u8 } else { 0u8 }
+            out[23u64] = nb.len().to_u8()
+            let i: u64 = 0u64
+            while i < nb.len() {
+                out[24u64 + i] = nb[i]
+                i += 1u64
+            }
+        },
+        .TransceiverRemove { screen_rev, dim, pos, kind, dir, is_private, name } => {
+            esn_check_channel_name(name)?
+            let nb: [u8] = name
+            esn_pkt_write_hdr(mut out, ESN_OP_TX_REMOVE, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = transceiver_channel_kind_to_u8(kind)
+            out[21u64] = eio_transceiver_dir_to_u8(dir)
+            out[22u64] = if is_private { 1u8 } else { 0u8 }
+            out[23u64] = nb.len().to_u8()
+            let i: u64 = 0u64
+            while i < nb.len() {
+                out[24u64 + i] = nb[i]
+                i += 1u64
+            }
+        },
+        .TransceiverScope { screen_rev, dim, pos, is_private } => {
+            esn_pkt_write_hdr(mut out, ESN_OP_TX_SCOPE, screen_rev)
+            wire.put_i32_le(mut out, 8u64, dim)
+            wire.put_u64_le(mut out, 12u64, pos)
+            out[20u64] = if is_private { 1u8 } else { 0u8 }
+        },
+        .TravelAnchorTeleport { screen_rev, target_anchor_id, using_staff } => {
+            if target_anchor_id == 0u32 {
+                fail EioNetError.InvalidField
+            }
+            esn_pkt_write_hdr(mut out, ESN_OP_TRAVEL_TELEPORT, screen_rev)
+            wire.put_u32_le(mut out, 8u64, target_anchor_id)
+            out[12u64] = if using_staff { 1u8 } else { 0u8 }
+        },
+    }
+    need
+}
+
+/// Encodes `pkt` into a newly allocated `Vec<u8>`.
+pub fn encode_eio_c2s(pkt: EioC2sPacket) -> Vec<u8> fails { EioNetError } {
+    let need: u64 = eio_c2s_encoded_len(pkt)
+    if need > EIO_C2S_MAX_BYTES {
+        fail EioNetError.InvalidField
+    }
+    let out: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let slice: [u8] = out.view_of_mut()
+    let written: u64 = encode_eio_c2s_into(pkt, mut slice)?
+    assert written == need
+    move out
+}
+
+/// Checks that `raw.len()` equals `exact`, returning `Truncated` or `TrailingBytes` otherwise.
+priv fn esn_check_exact_len(raw: [u8], exact: u64) fails { EioNetError } {
+    if raw.len() < exact {
+        fail EioNetError.Truncated
+    }
+    if raw.len() > exact {
+        fail EioNetError.TrailingBytes
+    }
+}
+
+/// Decodes a `TransceiverAdd` or `TransceiverRemove` payload from `raw`.
+priv fn esn_decode_tx_mut(
+    raw: [u8],
+    screen_rev: u32,
+    is_add: bool,
+) -> EioC2sPacket fails { EioNetError } {
+    let min_len: u64 = EIO_C2S_HEADER_BYTES + ESN_LEN_TX_MUT_FIXED
+    if raw.len() < min_len {
+        fail EioNetError.Truncated
+    }
+    let dim: i32 = wire.get_i32_le(raw, 8u64)
+    let pos: u64 = wire.get_u64_le(raw, 12u64)
+    let .Some(kind) = transceiver_channel_kind_from_u8(raw[20u64]) else {
+        fail EioNetError.InvalidField
+    }
+    let .Some(dir) = eio_transceiver_dir_from_u8(raw[21u64]) else {
+        fail EioNetError.InvalidField
+    }
+    let is_private: bool = esn_pkt_bool(raw, 22u64)?
+    let name_len: u64 = raw[23u64].to_u64()
+    if name_len == 0u64 || name_len > EIO_MAX_CHANNEL_NAME_BYTES {
+        fail EioNetError.InvalidField
+    }
+    esn_check_exact_len(raw, min_len + name_len)?
+    let res: Result<str, std.Malformed> = try std.bytes.to_str(raw[24u64..24u64 + name_len])
+    let name: str = match res {
+        .Ok { value } => move value,
+        .Err { error: _ } => fail EioNetError.InvalidField,
+    }
+    if is_add {
+        .TransceiverAdd {
+            screen_rev: screen_rev,
+            dim: dim,
+            pos: pos,
+            kind: kind,
+            dir: dir,
+            is_private: is_private,
+            name: move name,
+        }
+    } else {
+        .TransceiverRemove {
+            screen_rev: screen_rev,
+            dim: dim,
+            pos: pos,
+            kind: kind,
+            dir: dir,
+            is_private: is_private,
+            name: move name,
+        }
+    }
+}
+
+/// Decodes and validates an `EioC2sPacket` from an exact byte slice `raw`.
+///
+/// Fixed-size variants allocate zero heap memory. Rejects short frames, wrong magic,
+/// unsupported versions, unknown opcodes, invalid discriminants/booleans/UTF-8, and trailing bytes.
+pub fn decode_eio_c2s(raw: [u8]) -> EioC2sPacket fails { EioNetError } {
+    if raw.len() < EIO_C2S_HEADER_BYTES {
+        fail EioNetError.Truncated
+    }
+    if raw[0u64] != ESN_PKT_MAGIC_0 || raw[1u64] != ESN_PKT_MAGIC_1 {
+        fail EioNetError.BadMagic
+    }
+    if raw[2u64] != EIO_C2S_VERSION {
+        fail EioNetError.UnsupportedVersion
+    }
+    let op: u8 = raw[3u64]
+    let screen_rev: u32 = wire.get_u32_le(raw, 4u64)
+
+    if op == ESN_OP_CONDUIT_CHANNEL {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_CHANNEL)?
+        let face: u8 = raw[20u64]
+        let cond_type: u8 = raw[21u64]
+        let channel: u8 = raw[22u64]
+        esn_check_conduit_target(face, cond_type)?
+        if channel >= EIO_DYE_COUNT {
+            fail EioNetError.InvalidField
+        }
+        return .ConduitChannel {
+            screen_rev: screen_rev,
+            dim: wire.get_i32_le(raw, 8u64),
+            pos: wire.get_u64_le(raw, 12u64),
+            face: face,
+            cond_type: cond_type,
+            channel: channel,
+        }
+    }
+    if op == ESN_OP_CONDUIT_PRIORITY {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_PRIORITY)?
+        let face: u8 = raw[20u64]
+        let cond_type: u8 = raw[21u64]
+        esn_check_conduit_target(face, cond_type)?
+        return .ConduitPriority {
+            screen_rev: screen_rev,
+            dim: wire.get_i32_le(raw, 8u64),
+            pos: wire.get_u64_le(raw, 12u64),
+            face: face,
+            cond_type: cond_type,
+            priority: esn_u16_to_i16(wire.get_u16_le(raw, 22u64)),
+        }
+    }
+    if op == ESN_OP_CONDUIT_ROUND_ROBIN {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_RR)?
+        let face: u8 = raw[20u64]
+        let cond_type: u8 = raw[21u64]
+        esn_check_conduit_target(face, cond_type)?
+        let enabled: bool = esn_pkt_bool(raw, 22u64)?
+        return .ConduitRoundRobin {
+            screen_rev: screen_rev,
+            dim: wire.get_i32_le(raw, 8u64),
+            pos: wire.get_u64_le(raw, 12u64),
+            face: face,
+            cond_type: cond_type,
+            enabled: enabled,
+        }
+    }
+    if op == ESN_OP_CONDUIT_REDSTONE {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_CONDUIT_RS)?
+        let face: u8 = raw[20u64]
+        let cond_type: u8 = raw[21u64]
+        let rs_mode: u8 = raw[22u64]
+        let rs_channel: u8 = raw[23u64]
+        esn_check_conduit_target(face, cond_type)?
+        if rs_mode > EP_RS_NEVER || rs_channel >= EIO_DYE_COUNT {
+            fail EioNetError.InvalidField
+        }
+        return .ConduitRedstone {
+            screen_rev: screen_rev,
+            dim: wire.get_i32_le(raw, 8u64),
+            pos: wire.get_u64_le(raw, 12u64),
+            face: face,
+            cond_type: cond_type,
+            rs_mode: rs_mode,
+            rs_channel: rs_channel,
+        }
+    }
+    if op == ESN_OP_ALLOY_MODE {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_ALLOY_MODE)?
+        let .Some(mode) = alloy_mode_from_u8(raw[20u64]) else {
+            fail EioNetError.InvalidField
+        }
+        return .AlloyMode {
+            screen_rev: screen_rev,
+            dim: wire.get_i32_le(raw, 8u64),
+            pos: wire.get_u64_le(raw, 12u64),
+            mode: mode,
+        }
+    }
+    if op == ESN_OP_CAPBANK_MAX_IO {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_CAPBANK_MAX_IO)?
+        let max_in: i64 = wire.get_i64_le(raw, 12u64)
+        let max_out: i64 = wire.get_i64_le(raw, 20u64)
+        if max_in < 0i64 || max_out < 0i64 {
+            fail EioNetError.InvalidField
+        }
+        return .CapBankMaxIo {
+            screen_rev: screen_rev,
+            cluster_id: wire.get_u32_le(raw, 8u64),
+            max_in: max_in,
+            max_out: max_out,
+        }
+    }
+    if op == ESN_OP_XP_TRANSFER {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_XP_TRANSFER)?
+        let .Some(xop) = eio_xp_transfer_from_u8(raw[20u64]) else {
+            fail EioNetError.InvalidField
+        }
+        return .XpObeliskTransfer {
+            screen_rev: screen_rev,
+            dim: wire.get_i32_le(raw, 8u64),
+            pos: wire.get_u64_le(raw, 12u64),
+            op: xop,
+        }
+    }
+    if op == ESN_OP_TX_ADD {
+        return esn_decode_tx_mut(raw, screen_rev, true)?
+    }
+    if op == ESN_OP_TX_REMOVE {
+        return esn_decode_tx_mut(raw, screen_rev, false)?
+    }
+    if op == ESN_OP_TX_SCOPE {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_TX_SCOPE)?
+        let is_private: bool = esn_pkt_bool(raw, 20u64)?
+        return .TransceiverScope {
+            screen_rev: screen_rev,
+            dim: wire.get_i32_le(raw, 8u64),
+            pos: wire.get_u64_le(raw, 12u64),
+            is_private: is_private,
+        }
+    }
+    if op == ESN_OP_TRAVEL_TELEPORT {
+        esn_check_exact_len(raw, EIO_C2S_HEADER_BYTES + ESN_LEN_TRAVEL_TELEPORT)?
+        let anchor_id: u32 = wire.get_u32_le(raw, 8u64)
+        if anchor_id == 0u32 {
+            fail EioNetError.InvalidField
+        }
+        let using_staff: bool = esn_pkt_bool(raw, 12u64)?
+        return .TravelAnchorTeleport {
+            screen_rev: screen_rev,
+            target_anchor_id: anchor_id,
+            using_staff: using_staff,
+        }
+    }
+    fail EioNetError.UnknownOpcode
+}
+
+/// Computes the deterministic `TransceiverChannel` for `(kind, name, is_private, owner)`.
+///
+/// Public channels match `TransceiverChannel.named(kind, name)` directly. Private channels are
+/// domain-separated with BLAKE3-256 over the server-authenticated owner UUID so two players'
+/// identically named private channels never collide with each other or with public channels.
+pub fn scoped_transceiver_channel(
+    kind: TransceiverChannelKind,
+    name: str,
+    is_private: bool,
+    owner_hi: u64,
+    owner_lo: u64,
+) -> TransceiverChannel {
+    if !is_private {
+        return TransceiverChannel.named(kind, name)
+    }
+    let meta: [u8; 20] = [0u8; 20]
+    meta[0u64] = 0x45u8
+    meta[1u64] = 0x54u8
+    meta[2u64] = 0x50u8
+    meta[3u64] = transceiver_channel_kind_to_u8(kind)
+    wire.put_u64_le(mut meta, 4u64, owner_hi)
+    wire.put_u64_le(mut meta, 12u64, owner_lo)
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    hasher.update(meta)
+    let nb: [u8] = name
+    hasher.update(nb)
+    let digest: [u8; 32] = hasher.finish()
+    TransceiverChannel.from_hash(kind, wire.get_u64_le(digest, 0u64))
+}
+
+/// Returns the canonical maximum teleport distance in blocks for `using_staff`.
+pub fn eio_travel_max_distance(using_staff: bool) -> f64 {
+    if using_staff {
+        TRAVEL_DEFAULT_STAFF_RANGE
+    } else {
+        TRAVEL_DEFAULT_BLOCK_RANGE
+    }
+}
+
+/// Validates a Travel Anchor teleport request against server-authoritative `sender` state.
+///
+/// Zero heap allocation. Enforces non-zero ID, staff possession, anchor existence and visibility,
+/// matching dimension, `TravelAnchor.can_access`, finite coordinates, and Euclidean distance
+/// within the configured maximum range.
+pub fn validate_travel_teleport(
+    anchors: [TravelAnchor],
+    target_anchor_id: u32,
+    using_staff: bool,
+    sender: EioSenderContext,
+) -> EioTeleportTarget fails { EioNetError } {
+    if target_anchor_id == 0u32 {
+        fail EioNetError.InvalidField
+    }
+    if using_staff && !sender.has_staff {
+        fail EioNetError.AccessDenied
+    }
+    if !std.f64.is_finite(sender.x)
+        || !std.f64.is_finite(sender.y)
+        || !std.f64.is_finite(sender.z)
+        || std.f64.is_nan(sender.max_travel_dist)
+    {
+        fail EioNetError.InvalidField
+    }
+    let max_dist: f64 = if sender.max_travel_dist > 0.0f64 && std.f64.is_finite(sender.max_travel_dist) {
+        sender.max_travel_dist
+    } else {
+        eio_travel_max_distance(using_staff)
+    }
+
+    let n: u64 = anchors.len()
+    let i: u64 = 0u64
+    while i < n {
+        if anchors[i].id == target_anchor_id {
+            if !anchors[i].visible {
+                fail EioNetError.AccessDenied
+            }
+            if anchors[i].dim != sender.dim {
+                fail EioNetError.WrongDimension
+            }
+            let allowed: bool = match anchors[i].access {
+                .Public => true,
+                .Protected => {
+                    (anchors[i].owner_hi == sender.player_hi
+                        && anchors[i].owner_lo == sender.player_lo)
+                        || sender.has_passcode
+                },
+                .Private => {
+                    anchors[i].owner_hi == sender.player_hi
+                        && anchors[i].owner_lo == sender.player_lo
+                },
+            }
+            if !allowed {
+                fail EioNetError.AccessDenied
+            }
+            let cx: f64 = anchors[i].x.to_f64() + 0.5f64
+            let cy: f64 = anchors[i].y.to_f64() + 0.5f64
+            let cz: f64 = anchors[i].z.to_f64() + 0.5f64
+            let dx: f64 = cx - sender.x
+            let dy: f64 = cy - sender.y
+            let dz: f64 = cz - sender.z
+            let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+            if !std.f64.is_finite(dist_sq) || dist_sq > max_dist * max_dist {
+                fail EioNetError.OutOfRange
+            }
+            let dist: f64 = std.f64.sqrt(dist_sq)
+            let cost: i64 = if using_staff {
+                travel_energy_cost(dist, TRAVEL_DEFAULT_BASE_COST_PER_BLOCK)
+            } else {
+                0i64
+            }
+            return EioTeleportTarget {
+                anchor_id: target_anchor_id,
+                dim: anchors[i].dim,
+                dest_x: cx,
+                dest_y: anchors[i].y.to_f64() + 1.0f64,
+                dest_z: cz,
+                distance: dist,
+                energy_cost: cost,
+            }
+        }
+        i += 1u64
+    }
+    fail EioNetError.TargetNotFound
+}
+
+/// Validates and applies a single decoded `EioC2sPacket` to `st` using server-authoritative
+/// `sender` context and active `screen_rev`.
+///
+/// Rejects inactive (`0`) or mismatched `screen_rev` values with `EioNetError.StaleRevision`.
+/// On acceptance, advances `screen_rev` via `eio_next_screen_rev` so replaying the same packet
+/// fails cleanly. On rejection, neither `st` nor `screen_rev` is modified.
+pub fn apply_eio_c2s(
+    mut st: EnderIoModState,
+    pkt: EioC2sPacket,
+    sender: EioSenderContext,
+    mut screen_rev: u32,
+) -> EioC2sOutcome fails { EioNetError } {
+    if screen_rev == 0u32 || EioC2sPacket.screen_rev(pkt) != screen_rev {
+        fail EioNetError.StaleRevision
+    }
+
+    let changed: bool = false
+    let xp_moved: i64 = 0i64
+    let teleport: Option<EioTeleportTarget> = .None
+
+    match pkt {
+        .ConduitChannel { dim, pos, face, cond_type, channel, .. } => {
+            if channel >= EIO_DYE_COUNT {
+                fail EioNetError.InvalidField
+            }
+            let bidx: u32 = esn_resolve_bundle(st.conduits, sender, dim, pos, face, cond_type)?
+            let ep: FaceConduitEndpoint = esn_load_or_default_ep(st.conduits, bidx, face, cond_type)
+            let had: bool = ConduitWorld.get_endpoint(st.conduits, bidx, face, cond_type) is .Some(_)
+            if !had || ep.channel != channel {
+                ep.channel = channel
+                if !ConduitWorld.set_endpoint(mut st.conduits, bidx, ep) {
+                    fail EioNetError.TargetNotFound
+                }
+                changed = true
+            }
+        },
+        .ConduitPriority { dim, pos, face, cond_type, priority, .. } => {
+            let bidx: u32 = esn_resolve_bundle(st.conduits, sender, dim, pos, face, cond_type)?
+            let ep: FaceConduitEndpoint = esn_load_or_default_ep(st.conduits, bidx, face, cond_type)
+            let clamped: i16 = esn_clamp_priority(priority)
+            let had: bool = ConduitWorld.get_endpoint(st.conduits, bidx, face, cond_type) is .Some(_)
+            if !had || ep.priority != clamped {
+                ep.priority = clamped
+                if !ConduitWorld.set_endpoint(mut st.conduits, bidx, ep) {
+                    fail EioNetError.TargetNotFound
+                }
+                changed = true
+            }
+        },
+        .ConduitRoundRobin { dim, pos, face, cond_type, enabled, .. } => {
+            let bidx: u32 = esn_resolve_bundle(st.conduits, sender, dim, pos, face, cond_type)?
+            let ep: FaceConduitEndpoint = esn_load_or_default_ep(st.conduits, bidx, face, cond_type)
+            let next_flags: u8 = if enabled {
+                ep.flags | EP_FLAG_RR
+            } else {
+                ep.flags & (~EP_FLAG_RR)
+            }
+            let had: bool = ConduitWorld.get_endpoint(st.conduits, bidx, face, cond_type) is .Some(_)
+            if !had || ep.flags != next_flags {
+                ep.flags = next_flags
+                if !ConduitWorld.set_endpoint(mut st.conduits, bidx, ep) {
+                    fail EioNetError.TargetNotFound
+                }
+                changed = true
+            }
+        },
+        .ConduitRedstone { dim, pos, face, cond_type, rs_mode, rs_channel, .. } => {
+            if rs_mode > EP_RS_NEVER || rs_channel >= EIO_DYE_COUNT {
+                fail EioNetError.InvalidField
+            }
+            let bidx: u32 = esn_resolve_bundle(st.conduits, sender, dim, pos, face, cond_type)?
+            let ep: FaceConduitEndpoint = esn_load_or_default_ep(st.conduits, bidx, face, cond_type)
+            let kept: u8 = ep.flags & (~(EP_FLAG_RS_MASK | EP_FLAG_RS_CHAN_MASK))
+            let next_flags: u8 = kept | ep_rs_flags(rs_mode, rs_channel)
+            let had: bool = ConduitWorld.get_endpoint(st.conduits, bidx, face, cond_type) is .Some(_)
+            if !had || ep.flags != next_flags {
+                ep.flags = next_flags
+                if !ConduitWorld.set_endpoint(mut st.conduits, bidx, ep) {
+                    fail EioNetError.TargetNotFound
+                }
+                changed = true
+            }
+        },
+        .AlloyMode { dim, pos, mode, .. } => {
+            esn_check_block_reach(sender, dim, pos)?
+            let .Some(idx) = esn_find_machine_exact(st.world.machines, .AlloySmelter, dim, pos) else {
+                fail EioNetError.TargetNotFound
+            }
+            let prev: u8 = st.world.machines.sub_mode[idx]
+            let next_u8: u8 = alloy_mode_to_u8(mode)
+            if prev != next_u8 {
+                MachinePool.set_alloy_mode(mut st.world.machines, idx, mode)
+                changed = true
+            }
+        },
+        .CapBankMaxIo { cluster_id, max_in, max_out, .. } => {
+            if max_in < 0i64 || max_out < 0i64 {
+                fail EioNetError.InvalidField
+            }
+            let .Some(idx) = esn_find_cluster_by_id(st.world.banks, cluster_id) else {
+                fail EioNetError.TargetNotFound
+            }
+            let prev_in: i64 = st.world.banks.clusters[idx].max_in
+            let prev_out: i64 = st.world.banks.clusters[idx].max_out
+            CapacitorBankCluster.set_limits(mut st.world.banks.clusters[idx], max_in, max_out)
+            changed = st.world.banks.clusters[idx].max_in != prev_in
+                || st.world.banks.clusters[idx].max_out != prev_out
+        },
+        .XpObeliskTransfer { dim, pos, op, .. } => {
+            esn_check_block_reach(sender, dim, pos)?
+            if st.player_xp_points < 0i64 {
+                fail EioNetError.InvalidField
+            }
+            let .Some(idx) = esn_find_machine_exact(st.world.machines, .XpObelisk, dim, pos) else {
+                fail EioNetError.TargetNotFound
+            }
+            match op {
+                .Add1 => {
+                    let moved: i64 = MachinePool.xp_store_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        1i32,
+                    )
+                    st.player_xp_points -= moved
+                    xp_moved = moved
+                },
+                .Add10 => {
+                    let moved: i64 = MachinePool.xp_store_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        10i32,
+                    )
+                    st.player_xp_points -= moved
+                    xp_moved = moved
+                },
+                .AddAll => {
+                    let moved: i64 = MachinePool.xp_store_points(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                    )
+                    st.player_xp_points -= moved
+                    xp_moved = moved
+                },
+                .Sub1 => {
+                    let moved: i64 = MachinePool.xp_retrieve_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        1i32,
+                    )
+                    st.player_xp_points = resource.sat_add_i64(st.player_xp_points, moved)
+                    xp_moved = moved
+                },
+                .Sub10 => {
+                    let moved: i64 = MachinePool.xp_retrieve_levels(
+                        mut st.world.machines,
+                        idx,
+                        st.player_xp_points,
+                        10i32,
+                    )
+                    st.player_xp_points = resource.sat_add_i64(st.player_xp_points, moved)
+                    xp_moved = moved
+                },
+                .SubAll => {
+                    let cur: i64 = st.world.machines.xp_points[idx]
+                    let moved: i64 = MachinePool.xp_retrieve_points(mut st.world.machines, idx, cur)
+                    st.player_xp_points = resource.sat_add_i64(st.player_xp_points, moved)
+                    xp_moved = moved
+                },
+            }
+            changed = xp_moved > 0i64
+        },
+        .TransceiverAdd { dim, pos, kind, dir, is_private, name, .. } => {
+            esn_check_channel_name(name)?
+            esn_check_block_reach(sender, dim, pos)?
+            let .Some(idx) = esn_find_transceiver_exact(st.transceivers, dim, pos) else {
+                fail EioNetError.TargetNotFound
+            }
+            let ch: TransceiverChannel = scoped_transceiver_channel(
+                kind,
+                name,
+                is_private,
+                sender.player_hi,
+                sender.player_lo,
+            )
+            let cur_len: u64 = match dir {
+                .Send => st.transceivers.nodes[idx].send_channels.len(),
+                .Recv => st.transceivers.nodes[idx].recv_channels.len(),
+            }
+            let already: bool = {
+                let list_len: u64 = cur_len
+                let i: u64 = 0u64
+                let found: bool = false
+                while i < list_len {
+                    let existing: TransceiverChannel = match dir {
+                        .Send => st.transceivers.nodes[idx].send_channels[i],
+                        .Recv => st.transceivers.nodes[idx].recv_channels[i],
+                    }
+                    if existing == ch {
+                        found = true
+                        break
+                    }
+                    i += 1u64
+                }
+                found
+            }
+            if !already && cur_len >= ESN_MAX_TX_CHANNELS {
+                fail EioNetError.InvalidField
+            }
+            changed = match dir {
+                .Send => DimensionalTransceiver.add_send_channel(mut st.transceivers.nodes[idx], ch),
+                .Recv => DimensionalTransceiver.add_recv_channel(mut st.transceivers.nodes[idx], ch),
+            }
+            if changed && esn_tx_tab_to_kind(st.tx_view.active_tab) == kind && st.tx_view.is_private == is_private {
+                match dir {
+                    .Send => esn_label_add(mut st.tx_view.send_channels, name),
+                    .Recv => esn_label_add(mut st.tx_view.recv_channels, name),
+                }
+            }
+        },
+        .TransceiverRemove { dim, pos, kind, dir, is_private, name, .. } => {
+            esn_check_channel_name(name)?
+            esn_check_block_reach(sender, dim, pos)?
+            let .Some(idx) = esn_find_transceiver_exact(st.transceivers, dim, pos) else {
+                fail EioNetError.TargetNotFound
+            }
+            let ch: TransceiverChannel = scoped_transceiver_channel(
+                kind,
+                name,
+                is_private,
+                sender.player_hi,
+                sender.player_lo,
+            )
+            changed = match dir {
+                .Send => DimensionalTransceiver.remove_send_channel(mut st.transceivers.nodes[idx], ch),
+                .Recv => DimensionalTransceiver.remove_recv_channel(mut st.transceivers.nodes[idx], ch),
+            }
+            if changed && esn_tx_tab_to_kind(st.tx_view.active_tab) == kind && st.tx_view.is_private == is_private {
+                match dir {
+                    .Send => esn_label_remove(mut st.tx_view.send_channels, name),
+                    .Recv => esn_label_remove(mut st.tx_view.recv_channels, name),
+                }
+            }
+        },
+        .TransceiverScope { dim, pos, is_private, .. } => {
+            esn_check_block_reach(sender, dim, pos)?
+            let .Some(_) = esn_find_transceiver_exact(st.transceivers, dim, pos) else {
+                fail EioNetError.TargetNotFound
+            }
+            if st.tx_view.is_private != is_private {
+                st.tx_view.is_private = is_private
+                changed = true
+            }
+        },
+        .TravelAnchorTeleport { target_anchor_id, using_staff, .. } => {
+            let dest: EioTeleportTarget = validate_travel_teleport(
+                st.travel_anchors.view_of(),
+                target_anchor_id,
+                using_staff,
+                sender,
+            )?
+            teleport = .Some(dest)
+            changed = true
+        },
+    }
+
+    screen_rev = eio_next_screen_rev(screen_rev)
+    EioC2sOutcome {
+        new_screen_rev: screen_rev,
+        changed: changed,
+        xp_moved: xp_moved,
+        teleport: teleport,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Virtual-Pack Sound Bundle (`audio.bundle_sound_pack`)
+// ---------------------------------------------------------------------------
+
+/// Builds one `audio.SoundClipSpec` for an Ender IO clean-room sound clip, matching the
+/// event names, subtitles, and default gain/pitch registered in `register_enderio_meta`.
+priv fn esn_sound_clip_spec(
+    id: SoundId,
+    event_name: str,
+    sound_id: str,
+    subtitle_key: str,
+    volume: f32,
+) -> audio.SoundClipSpec {
+    let clip: audio.AudioClip = synth_sound(id, SOUND_SAMPLE_RATE)
+    let event: audio.SoundEventSpec = audio.SoundEventSpec {
+        event_name: event_name.clone(),
+        sound_id: sound_id.clone(),
+        volume: volume,
+        pitch: 1.0f32,
+        stream: false,
+        subtitle_key: subtitle_key.clone(),
+    }
+    audio.SoundClipSpec.from_clip(move event, clip)
+}
+
+/// Bundles all 5 clean-room procedural Ender IO WAV replacement clips together with
+/// `assets/enderio/sounds.json` via `audio.bundle_sound_pack`.
+///
+/// Returned `audio.SoundPackAsset` entries are deterministic and sorted by `path`:
+/// - `assets/enderio/sounds.json`
+/// - `assets/enderio/sounds/item/wrench_click.wav`
+/// - `assets/enderio/sounds/machine/alloy_smelter.wav`
+/// - `assets/enderio/sounds/machine/generator.wav`
+/// - `assets/enderio/sounds/machine/sag_mill.wav`
+/// - `assets/enderio/sounds/machine/zlogic_zap.wav`
+pub fn build_enderio_sound_pack_assets() -> Vec<audio.SoundPackAsset> {
+    let clips: Vec<audio.SoundClipSpec> = Vec.with_capacity<audio.SoundClipSpec>(SOUND_COUNT.to_u64())
+    clips.push(esn_sound_clip_spec(
+        .SagMill,
+        "machine.sag_mill",
+        "enderio:machine/sag_mill",
+        "subtitles.enderio.machine.sag_mill",
+        0.6f32,
+    ))
+    clips.push(esn_sound_clip_spec(
+        .AlloySmelter,
+        "machine.alloy_smelter",
+        "enderio:machine/alloy_smelter",
+        "subtitles.enderio.machine.alloy_smelter",
+        0.55f32,
+    ))
+    clips.push(esn_sound_clip_spec(
+        .Generator,
+        "machine.generator",
+        "enderio:machine/generator",
+        "subtitles.enderio.machine.generator",
+        0.65f32,
+    ))
+    clips.push(esn_sound_clip_spec(
+        .WrenchClick,
+        "item.wrench_click",
+        "enderio:item/wrench_click",
+        "subtitles.enderio.item.wrench_click",
+        0.8f32,
+    ))
+    clips.push(esn_sound_clip_spec(
+        .ZlogicZap,
+        "machine.zlogic_zap",
+        "enderio:machine/zlogic_zap",
+        "subtitles.enderio.machine.zlogic_zap",
+        0.7f32,
+    ))
+    audio.bundle_sound_pack(EIO_MOD_ID, clips.view_of())
+}

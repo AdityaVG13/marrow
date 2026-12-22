@@ -68,11 +68,28 @@ pub fn zero_aabb() -> Aabb {
 }
 
 priv fn fmin(a: f32, b: f32) -> f32 {
-    if a < b { a } else { b }
+    if a < b || a != a { a } else { b }
 }
 
 priv fn fmax(a: f32, b: f32) -> f32 {
-    if a > b { a } else { b }
+    if a > b || a != a { a } else { b }
+}
+
+priv fn active_count(shape: VoxelShape) -> u64 {
+    let n: u64 = shape.count.to_u64()
+    if n > MAX_VOXEL_BOXES { MAX_VOXEL_BOXES } else { n }
+}
+
+priv fn aabb_is_valid(b: Aabb) -> bool {
+    std.f32.is_finite(b.min_x)
+        && std.f32.is_finite(b.min_y)
+        && std.f32.is_finite(b.min_z)
+        && std.f32.is_finite(b.max_x)
+        && std.f32.is_finite(b.max_y)
+        && std.f32.is_finite(b.max_z)
+        && b.min_x <= b.max_x
+        && b.min_y <= b.max_y
+        && b.min_z <= b.max_z
 }
 
 /// Constructs an `Aabb` from two corners and a part `tag`, ordering coordinates so `min <= max`.
@@ -117,48 +134,49 @@ pub fn aabb_overlaps(a: Aabb, b: Aabb) -> bool {
         && a.max_z > b.min_z
 }
 
-priv fn aabb_rotate_y_once(b: Aabb) -> Aabb {
-    // Clockwise 90 deg around +Y viewed from above: (x, y, z) -> (1 - z, y, x).
-    // Maps NORTH (0,0,-1) -> EAST (1,0,0) -> SOUTH (0,0,1) -> WEST (-1,0,0).
-    Aabb {
-        min_x: 1.0f32 - b.max_z,
-        min_y: b.min_y,
-        min_z: b.min_x,
-        max_x: 1.0f32 - b.min_z,
-        max_y: b.max_y,
-        max_z: b.max_x,
-        tag: b.tag,
-    }
-}
-
-priv fn aabb_rotate_x_once(b: Aabb) -> Aabb {
-    // Clockwise 90 deg around +X viewed from +X (Minecraft x=90): (x, y, z) -> (x, z, 1 - y).
-    // Maps NORTH (0,0,-1) -> DOWN (0,-1,0) and UP (0,1,0) -> NORTH (0,0,-1).
-    Aabb {
-        min_x: b.min_x,
-        min_y: b.min_z,
-        min_z: 1.0f32 - b.max_y,
-        max_x: b.max_x,
-        max_y: b.max_z,
-        max_z: 1.0f32 - b.min_y,
-        tag: b.tag,
-    }
-}
-
 priv fn norm_steps_4(steps: i32) -> i32 {
     let r: i32 = steps % 4i32
     if r < 0i32 { r + 4i32 } else { r }
 }
 
 priv fn aabb_rotate_y(b: Aabb, steps_90: i32) -> Aabb {
+    // Clockwise quarter-turns around +Y viewed from above (single 1 - v per inverted axis):
+    // 0: (x, y, z)  1: (1 - z, y, x)  2: (1 - x, y, 1 - z)  3: (z, y, 1 - x).
+    // Maps NORTH (0,0,-1) -> EAST (1,0,0) -> SOUTH (0,0,1) -> WEST (-1,0,0).
     let k: i32 = norm_steps_4(steps_90)
-    let cur: Aabb = b
-    let i: i32 = 0i32
-    while i < k {
-        cur = aabb_rotate_y_once(cur)
-        i += 1i32
+    if k == 1i32 {
+        Aabb {
+            min_x: 1.0f32 - b.max_z,
+            min_y: b.min_y,
+            min_z: b.min_x,
+            max_x: 1.0f32 - b.min_z,
+            max_y: b.max_y,
+            max_z: b.max_x,
+            tag: b.tag,
+        }
+    } else if k == 2i32 {
+        Aabb {
+            min_x: 1.0f32 - b.max_x,
+            min_y: b.min_y,
+            min_z: 1.0f32 - b.max_z,
+            max_x: 1.0f32 - b.min_x,
+            max_y: b.max_y,
+            max_z: 1.0f32 - b.min_z,
+            tag: b.tag,
+        }
+    } else if k == 3i32 {
+        Aabb {
+            min_x: b.min_z,
+            min_y: b.min_y,
+            min_z: 1.0f32 - b.max_x,
+            max_x: b.max_z,
+            max_y: b.max_y,
+            max_z: 1.0f32 - b.min_x,
+            tag: b.tag,
+        }
+    } else {
+        b
     }
-    cur
 }
 
 priv fn aabb_rotate_dir(b: Aabb, dir: u8) -> Aabb {
@@ -169,9 +187,27 @@ priv fn aabb_rotate_dir(b: Aabb, dir: u8) -> Aabb {
     } else if dir == FACE_WEST {
         aabb_rotate_y(b, 3i32)
     } else if dir == FACE_DOWN {
-        aabb_rotate_x_once(b)
+        // Clockwise 90 deg around +X (Minecraft x=90): (x, y, z) -> (x, z, 1 - y).
+        Aabb {
+            min_x: b.min_x,
+            min_y: b.min_z,
+            min_z: 1.0f32 - b.max_y,
+            max_x: b.max_x,
+            max_y: b.max_z,
+            max_z: 1.0f32 - b.min_y,
+            tag: b.tag,
+        }
     } else if dir == FACE_UP {
-        aabb_rotate_x_once(aabb_rotate_x_once(aabb_rotate_x_once(b)))
+        // Clockwise 270 deg around +X (Minecraft x=270): (x, y, z) -> (x, 1 - z, y).
+        Aabb {
+            min_x: b.min_x,
+            min_y: 1.0f32 - b.max_z,
+            min_z: b.min_y,
+            max_x: b.max_x,
+            max_y: 1.0f32 - b.min_z,
+            max_z: b.max_y,
+            tag: b.tag,
+        }
     } else {
         b
     }
@@ -206,9 +242,9 @@ pub fn VoxelShape.from_box(b: Aabb) -> VoxelShape {
     s
 }
 
-/// Returns the number of active sub-boxes in `shape`.
+/// Returns the number of active sub-boxes in `shape` (clamped to `MAX_VOXEL_BOXES`).
 pub fn VoxelShape.len(shape: VoxelShape) -> u32 {
-    shape.count
+    active_count(shape).to_u32()
 }
 
 /// Appends `b` to `shape` if space remains (`count < MAX_VOXEL_BOXES`).
@@ -227,12 +263,12 @@ pub fn VoxelShape.push(mut shape: VoxelShape, b: Aabb) -> bool {
 pub fn VoxelShape.duplicate(shape: VoxelShape) -> VoxelShape {
     let out: VoxelShape = VoxelShape.empty()
     let i: u64 = 0u64
-    let n: u64 = shape.count.to_u64()
+    let n: u64 = active_count(shape)
     while i < n {
         out.boxes[i] = shape.boxes[i]
         i += 1u64
     }
-    out.count = shape.count
+    out.count = n.to_u32()
     out
 }
 
@@ -258,7 +294,7 @@ pub fn VoxelShape.try_union(a: VoxelShape, b: VoxelShape) -> Option<VoxelShape> 
 pub fn VoxelShape.union(a: VoxelShape, b: VoxelShape) -> VoxelShape {
     let out: VoxelShape = a.duplicate()
     let i: u64 = 0u64
-    let bn: u64 = b.count.to_u64()
+    let bn: u64 = active_count(b)
     while i < bn && out.count.to_u64() < MAX_VOXEL_BOXES {
         out.boxes[out.count.to_u64()] = b.boxes[i]
         out.count += 1u32
@@ -272,12 +308,12 @@ pub fn VoxelShape.union(a: VoxelShape, b: VoxelShape) -> VoxelShape {
 pub fn VoxelShape.rotate_y(shape: VoxelShape, steps_90: i32) -> VoxelShape {
     let out: VoxelShape = VoxelShape.empty()
     let i: u64 = 0u64
-    let n: u64 = shape.count.to_u64()
+    let n: u64 = active_count(shape)
     while i < n {
         out.boxes[i] = aabb_rotate_y(shape.boxes[i], steps_90)
         i += 1u64
     }
-    out.count = shape.count
+    out.count = n.to_u32()
     out
 }
 
@@ -286,18 +322,19 @@ pub fn VoxelShape.rotate_y(shape: VoxelShape, steps_90: i32) -> VoxelShape {
 pub fn VoxelShape.rotate_dir(shape: VoxelShape, dir: u8) -> VoxelShape {
     let out: VoxelShape = VoxelShape.empty()
     let i: u64 = 0u64
-    let n: u64 = shape.count.to_u64()
+    let n: u64 = active_count(shape)
     while i < n {
         out.boxes[i] = aabb_rotate_dir(shape.boxes[i], dir)
         i += 1u64
     }
-    out.count = shape.count
+    out.count = n.to_u32()
     out
 }
 
 /// Returns the tight enclosing `Aabb` across all sub-boxes in `shape` (zero box when empty).
 pub fn VoxelShape.bounds(shape: VoxelShape) -> Aabb {
-    if shape.count == 0u32 {
+    let n: u64 = active_count(shape)
+    if n == 0u64 {
         return zero_aabb()
     }
     let first: Aabb = shape.boxes[0u64]
@@ -311,7 +348,6 @@ pub fn VoxelShape.bounds(shape: VoxelShape) -> Aabb {
         tag: 0u16,
     }
     let i: u64 = 1u64
-    let n: u64 = shape.count.to_u64()
     while i < n {
         let b: Aabb = shape.boxes[i]
         if b.min_x < out.min_x { out.min_x = b.min_x }
@@ -325,36 +361,44 @@ pub fn VoxelShape.bounds(shape: VoxelShape) -> Aabb {
     out
 }
 
-priv fn safe_norm01(num: f32, span: f32) -> f32 {
-    if span > 1.0e-12f32 {
-        math.clamp01(num / span)
+priv fn safe_norm01(num: f64, span: f64) -> f32 {
+    if span > 1.0e-12f64 {
+        math.clamp_f64(num / span, 0.0f64, 1.0f64).to_f32()
     } else {
         0.0f32
     }
 }
 
-priv fn compute_face_uv(b: Aabb, face: u8, px: f32, py: f32, pz: f32) -> (f32, f32) {
-    let sx: f32 = b.max_x - b.min_x
-    let sy: f32 = b.max_y - b.min_y
-    let sz: f32 = b.max_z - b.min_z
+priv fn compute_face_uv(b: Aabb, face: u8, px: f64, py: f64, pz: f64) -> (f32, f32) {
+    let min_x: f64 = b.min_x.to_f64()
+    let min_y: f64 = b.min_y.to_f64()
+    let min_z: f64 = b.min_z.to_f64()
+    let max_x: f64 = b.max_x.to_f64()
+    let max_y: f64 = b.max_y.to_f64()
+    let max_z: f64 = b.max_z.to_f64()
+    let sx: f64 = max_x - min_x
+    let sy: f64 = max_y - min_y
+    let sz: f64 = max_z - min_z
     if face == FACE_DOWN {
-        (safe_norm01(px - b.min_x, sx), safe_norm01(b.max_z - pz, sz))
+        (safe_norm01(px - min_x, sx), safe_norm01(max_z - pz, sz))
     } else if face == FACE_UP {
-        (safe_norm01(px - b.min_x, sx), safe_norm01(pz - b.min_z, sz))
+        (safe_norm01(px - min_x, sx), safe_norm01(pz - min_z, sz))
     } else if face == FACE_NORTH {
-        (safe_norm01(b.max_x - px, sx), safe_norm01(b.max_y - py, sy))
+        (safe_norm01(max_x - px, sx), safe_norm01(max_y - py, sy))
     } else if face == FACE_SOUTH {
-        (safe_norm01(px - b.min_x, sx), safe_norm01(b.max_y - py, sy))
+        (safe_norm01(px - min_x, sx), safe_norm01(max_y - py, sy))
     } else if face == FACE_WEST {
-        (safe_norm01(pz - b.min_z, sz), safe_norm01(b.max_y - py, sy))
+        (safe_norm01(pz - min_z, sz), safe_norm01(max_y - py, sy))
     } else {
-        (safe_norm01(b.max_z - pz, sz), safe_norm01(b.max_y - py, sy))
+        (safe_norm01(max_z - pz, sz), safe_norm01(max_y - py, sy))
     }
 }
 
 /// Intersects a ray `origin + dir * t` (`0 <= t <= max_t`) against every sub-box in `shape`
-/// using an IEEE-safe slab test, returning the closest hit with its struck face, sub-box `tag`,
-/// and local `[0, 1]` face coordinates. Performs zero heap allocations.
+/// using an IEEE-safe `f64` slab test, returning the closest hit with its struck face, sub-box
+/// `tag`, and local `[0, 1]` face coordinates. Returns `.None` when `shape` is empty, `dir` is
+/// zero, `max_t < 0`, or any ray argument is non-finite. Non-finite or inverted sub-boxes are
+/// skipped. Performs zero heap allocations.
 pub fn raycast_shape(
     shape: VoxelShape,
     ox: f32,
@@ -365,47 +409,60 @@ pub fn raycast_shape(
     dz: f32,
     max_t: f32,
 ) -> Option<VoxelHit> {
-    if shape.count == 0u32 || !(max_t >= 0.0f32) {
+    let n: u64 = active_count(shape)
+    if n == 0u64 || !std.f32.is_finite(max_t) || !(max_t >= 0.0f32) {
         return .None
     }
-    if !(ox == ox && oy == oy && oz == oz && dx == dx && dy == dy && dz == dz) {
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || !std.f32.is_finite(oz)
+        || !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || !std.f32.is_finite(dz)
+    {
         return .None
     }
     if dx == 0.0f32 && dy == 0.0f32 && dz == 0.0f32 {
         return .None
     }
 
-    let inv_x: f32 = 1.0f32 / dx
-    let inv_y: f32 = 1.0f32 / dy
-    let inv_z: f32 = 1.0f32 / dz
+    // Widen finite f32 inputs to f64 so reciprocals of subnormal directions and wide box spans
+    // remain strictly finite (avoiding 0 * inf = NaN and -inf > -inf tie skips).
+    let ox64: f64 = ox.to_f64()
+    let oy64: f64 = oy.to_f64()
+    let oz64: f64 = oz.to_f64()
+    let dx64: f64 = dx.to_f64()
+    let dy64: f64 = dy.to_f64()
+    let dz64: f64 = dz.to_f64()
+    let inv_x: f64 = if dx64 != 0.0f64 { 1.0f64 / dx64 } else { 0.0f64 }
+    let inv_y: f64 = if dy64 != 0.0f64 { 1.0f64 / dy64 } else { 0.0f64 }
+    let inv_z: f64 = if dz64 != 0.0f64 { 1.0f64 / dz64 } else { 0.0f64 }
 
-    let best_t: f32 = max_t
+    let best_t: f64 = if max_t > 0.0f32 { max_t.to_f64() } else { 0.0f64 }
     let best_face: u8 = FACE_NONE
     let best_box: Aabb = zero_aabb()
     let has_hit: bool = false
 
     let i: u64 = 0u64
-    let n: u64 = shape.count.to_u64()
     while i < n {
         let b: Aabb = shape.boxes[i]
         i += 1u64
+        if !aabb_is_valid(b) {
+            continue
+        }
 
-        let t_enter: f32 = -std.f32.INFINITY
-        let t_exit: f32 = best_t
+        let t_enter: f64 = -std.f64.INFINITY
+        let t_exit: f64 = best_t
         let hit_face: u8 = FACE_NONE
         let missed: bool = false
 
         // X slab
-        if dx == 0.0f32 {
+        if dx64 == 0.0f64 {
             if ox < b.min_x || ox > b.max_x {
                 missed = true
             }
         } else {
-            let tx0: f32 = (b.min_x - ox) * inv_x
-            let tx1: f32 = (b.max_x - ox) * inv_x
-            let tmin_x: f32 = if dx > 0.0f32 { tx0 } else { tx1 }
-            let tmax_x: f32 = if dx > 0.0f32 { tx1 } else { tx0 }
-            let face_x: u8 = if dx > 0.0f32 { FACE_WEST } else { FACE_EAST }
+            let tx0: f64 = (b.min_x.to_f64() - ox64) * inv_x
+            let tx1: f64 = (b.max_x.to_f64() - ox64) * inv_x
+            let tmin_x: f64 = if dx64 > 0.0f64 { tx0 } else { tx1 }
+            let tmax_x: f64 = if dx64 > 0.0f64 { tx1 } else { tx0 }
+            let face_x: u8 = if dx64 > 0.0f64 { FACE_WEST } else { FACE_EAST }
             if tmin_x > t_enter {
                 t_enter = tmin_x
                 hit_face = face_x
@@ -413,23 +470,23 @@ pub fn raycast_shape(
             if tmax_x < t_exit {
                 t_exit = tmax_x
             }
-            if t_exit < 0.0f32 || t_enter > t_exit {
+            if t_exit < 0.0f64 || t_enter > t_exit {
                 missed = true
             }
         }
 
         // Y slab
         if !missed {
-            if dy == 0.0f32 {
+            if dy64 == 0.0f64 {
                 if oy < b.min_y || oy > b.max_y {
                     missed = true
                 }
             } else {
-                let ty0: f32 = (b.min_y - oy) * inv_y
-                let ty1: f32 = (b.max_y - oy) * inv_y
-                let tmin_y: f32 = if dy > 0.0f32 { ty0 } else { ty1 }
-                let tmax_y: f32 = if dy > 0.0f32 { ty1 } else { ty0 }
-                let face_y: u8 = if dy > 0.0f32 { FACE_DOWN } else { FACE_UP }
+                let ty0: f64 = (b.min_y.to_f64() - oy64) * inv_y
+                let ty1: f64 = (b.max_y.to_f64() - oy64) * inv_y
+                let tmin_y: f64 = if dy64 > 0.0f64 { ty0 } else { ty1 }
+                let tmax_y: f64 = if dy64 > 0.0f64 { ty1 } else { ty0 }
+                let face_y: u8 = if dy64 > 0.0f64 { FACE_DOWN } else { FACE_UP }
                 if tmin_y > t_enter {
                     t_enter = tmin_y
                     hit_face = face_y
@@ -437,7 +494,7 @@ pub fn raycast_shape(
                 if tmax_y < t_exit {
                     t_exit = tmax_y
                 }
-                if t_exit < 0.0f32 || t_enter > t_exit {
+                if t_exit < 0.0f64 || t_enter > t_exit {
                     missed = true
                 }
             }
@@ -445,16 +502,16 @@ pub fn raycast_shape(
 
         // Z slab
         if !missed {
-            if dz == 0.0f32 {
+            if dz64 == 0.0f64 {
                 if oz < b.min_z || oz > b.max_z {
                     missed = true
                 }
             } else {
-                let tz0: f32 = (b.min_z - oz) * inv_z
-                let tz1: f32 = (b.max_z - oz) * inv_z
-                let tmin_z: f32 = if dz > 0.0f32 { tz0 } else { tz1 }
-                let tmax_z: f32 = if dz > 0.0f32 { tz1 } else { tz0 }
-                let face_z: u8 = if dz > 0.0f32 { FACE_NORTH } else { FACE_SOUTH }
+                let tz0: f64 = (b.min_z.to_f64() - oz64) * inv_z
+                let tz1: f64 = (b.max_z.to_f64() - oz64) * inv_z
+                let tmin_z: f64 = if dz64 > 0.0f64 { tz0 } else { tz1 }
+                let tmax_z: f64 = if dz64 > 0.0f64 { tz1 } else { tz0 }
+                let face_z: u8 = if dz64 > 0.0f64 { FACE_NORTH } else { FACE_SOUTH }
                 if tmin_z > t_enter {
                     t_enter = tmin_z
                     hit_face = face_z
@@ -462,14 +519,14 @@ pub fn raycast_shape(
                 if tmax_z < t_exit {
                     t_exit = tmax_z
                 }
-                if t_exit < 0.0f32 || t_enter > t_exit {
+                if t_exit < 0.0f64 || t_enter > t_exit {
                     missed = true
                 }
             }
         }
 
         if !missed && hit_face != FACE_NONE {
-            let t_hit: f32 = if t_enter > 0.0f32 { t_enter } else { 0.0f32 }
+            let t_hit: f64 = if t_enter > 0.0f64 { t_enter } else { 0.0f64 }
             if !has_hit || t_hit < best_t {
                 best_t = t_hit
                 best_face = hit_face
@@ -482,12 +539,12 @@ pub fn raycast_shape(
     if !has_hit {
         return .None
     }
-    let hx: f32 = ox + dx * best_t
-    let hy: f32 = oy + dy * best_t
-    let hz: f32 = oz + dz * best_t
+    let hx: f64 = ox64 + dx64 * best_t
+    let hy: f64 = oy64 + dy64 * best_t
+    let hz: f64 = oz64 + dz64 * best_t
     let (u, v): (f32, f32) = compute_face_uv(best_box, best_face, hx, hy, hz)
     .Some(VoxelHit {
-        t: best_t,
+        t: if best_t > 0.0f64 { best_t.to_f32() } else { 0.0f32 },
         face: best_face,
         tag: best_box.tag,
         hit_u: u,
@@ -499,7 +556,7 @@ pub fn raycast_shape(
 /// Performs zero heap allocations.
 pub fn overlaps_aabb(shape: VoxelShape, query: Aabb) -> bool {
     let i: u64 = 0u64
-    let n: u64 = shape.count.to_u64()
+    let n: u64 = active_count(shape)
     while i < n {
         if aabb_overlaps(shape.boxes[i], query) {
             return true
@@ -514,12 +571,12 @@ pub fn overlaps_aabb(shape: VoxelShape, query: Aabb) -> bool {
 /// the nearest obstacle without penetrating or snagging on adjacent coplanar faces.
 /// Performs zero heap allocations.
 pub fn collide_axis(shape: VoxelShape, mover: Aabb, axis: u8, delta: f32) -> f32 {
-    if shape.count == 0u32 || !std.f32.is_finite(delta) || std.f32.abs(delta) < COLLIDE_EPS {
+    let n: u64 = active_count(shape)
+    if n == 0u64 || !std.f32.is_finite(delta) || std.f32.abs(delta) < COLLIDE_EPS {
         return delta
     }
     let d: f32 = delta
     let i: u64 = 0u64
-    let n: u64 = shape.count.to_u64()
     while i < n {
         let b: Aabb = shape.boxes[i]
         i += 1u64

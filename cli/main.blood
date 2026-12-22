@@ -28,6 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  new <mod-id> [--dir <p>] [--ui|--gpu|--world] scaffold a starter Blood mod\n")
     b.push_str("  check [workspace-root] [--blood] [--json]     verify strict Tier(dep) < Tier(pkg) DAG\n")
     b.push_str("  test [mod-dir] [args...]                      run `blood test` with isolated --db\n")
+    b.push_str("  prop [--seed <N|0xHEX>] [--cases <N>] [--json] run deterministic property-based test suites\n")
     b.push_str("  build <mod-dir> [--dev|--release] [-o <out>]  build hot-reloadable --cdylib mod\n")
     b.push_str("  fuse <mods-dir> -o <out.clot> [opts]          pack manifests + assets into .clot\n")
     b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
@@ -81,6 +82,8 @@ priv fn run_cli() -> u8 needs {
         return cmd_check(args)
     } else if cmd == "test" {
         return cmd_test(args)
+    } else if cmd == "prop" {
+        return cmd_prop(args)
     } else if cmd == "build" {
         return cmd_build(args)
     } else if cmd == "fuse" {
@@ -1294,4 +1297,117 @@ test "cli_arena_init_config_parsing" {
     assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--name", "a/b"]) is .Err
     assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--bogus"]) is .Err
     assert parse_arena_init_args(["arena-init", "--help"]) is .Ok
+}
+
+test "cli_prop_arg_parsing_and_seed_hex" {
+    assert DEFAULT_PROP_SEED == 0x6D6172726F77u64
+    assert DEFAULT_PROP_SEED == 120265299357559u64
+    assert DEFAULT_PROP_CASES == 100u64
+
+    assert parse_prop_seed("0x6D6172726F77") == .Some(120265299357559u64)
+    assert parse_prop_seed("0X6d61_7272_6f77") == .Some(120265299357559u64)
+    assert parse_prop_seed("120265299357559") == .Some(120265299357559u64)
+    assert parse_prop_seed("0") == .Some(0u64)
+    assert parse_prop_seed("42") == .Some(42u64)
+    assert parse_prop_seed("0xFFFFFFFFFFFFFFFF") == .Some(0xFFFF_FFFF_FFFF_FFFFu64)
+    assert parse_prop_seed("") is .None
+    assert parse_prop_seed("0x") is .None
+    assert parse_prop_seed("0xZZ") is .None
+    assert parse_prop_seed("0x10000000000000000") is .None
+    assert parse_prop_seed("-1") is .None
+    assert parse_prop_seed("not_a_seed") is .None
+
+    assert format_prop_seed_hex(120265299357559u64) == "0x6D6172726F77"
+    assert format_prop_seed_hex(0u64) == "0x0"
+    assert format_prop_seed_hex(42u64) == "0x2A"
+    assert format_prop_seed_hex(0xFFFF_FFFF_FFFF_FFFFu64) == "0xFFFFFFFFFFFFFFFF"
+
+    assert parse_prop_cases("1") == .Some(1u64)
+    assert parse_prop_cases("25") == .Some(25u64)
+    assert parse_prop_cases("1000000") == .Some(1_000_000u64)
+    assert parse_prop_cases("0") is .None
+    assert parse_prop_cases("1000001") is .None
+    assert parse_prop_cases("-5") is .None
+    assert parse_prop_cases("") is .None
+
+    match parse_prop_args(["prop"]) {
+        .Ok { value } => {
+            assert value.seed == DEFAULT_PROP_SEED
+            assert value.cases == DEFAULT_PROP_CASES
+            assert !value.as_json
+            assert !value.show_help
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_prop_args(["prop", "--seed", "0x2A", "--cases", "12", "--json"]) {
+        .Ok { value } => {
+            assert value.seed == 42u64
+            assert value.cases == 12u64
+            assert value.as_json
+            assert !value.show_help
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_prop_args(["prop", "--help"]) {
+        .Ok { value } => assert value.show_help,
+        .Err { .. } => assert false,
+    }
+    assert parse_prop_args(["prop", "--seed"]) is .Err
+    assert parse_prop_args(["prop", "--seed", "nope"]) is .Err
+    assert parse_prop_args(["prop", "--cases"]) is .Err
+    assert parse_prop_args(["prop", "--cases", "0"]) is .Err
+    assert parse_prop_args(["prop", "--bogus"]) is .Err
+}
+
+test "cli_prop_rng_zero_alloc_and_suites_json" {
+    let r1: u64 = prop_rng_zero_alloc_check(DEFAULT_PROP_SEED)
+    let r2: u64 = prop_rng_zero_alloc_check(DEFAULT_PROP_SEED)
+    let r3: u64 = prop_rng_zero_alloc_check(DEFAULT_PROP_SEED + 1u64)
+    assert r1 == r2
+    assert r1 != r3
+
+    let rep: PropReport = run_prop_suites(DEFAULT_PROP_SEED, 6u64)
+    assert rep.ok
+    assert rep.seed == DEFAULT_PROP_SEED
+    assert rep.seed_hex == "0x6D6172726F77"
+    assert rep.cases_per_suite == 6u64
+    assert rep.suites.len() == PROP_SUITE_COUNT
+    assert rep.total_cases == PROP_SUITE_COUNT * 6u64
+    assert rep.failed == 0u64
+
+    let js1: str = format_prop_json(rep)
+    let rep2: PropReport = run_prop_suites(DEFAULT_PROP_SEED, 6u64)
+    let js2: str = format_prop_json(rep2)
+    assert js1 == js2
+    assert js1.contains("\"ok\":true")
+    assert js1.contains("\"seed\":120265299357559")
+    assert js1.contains("\"seed_hex\":\"0x6D6172726F77\"")
+    assert js1.contains("\"cases_per_suite\":6")
+    assert js1.contains("\"total_cases\":36")
+    assert js1.contains("\"failed\":0")
+    assert js1.contains("\"elapsed_ms\":0.000")
+    assert js1.contains("\"name\":\"pack\"")
+    assert js1.contains("\"name\":\"manifest\"")
+    assert js1.contains("\"name\":\"image\"")
+    assert js1.contains("\"name\":\"video\"")
+    assert js1.contains("\"name\":\"launcher\"")
+    assert js1.contains("\"name\":\"zip\"")
+
+    let cur: std.json.Cursor = std.json.Cursor.new(js1)
+    let valid_json: bool = try {
+        let _r: [u8] = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid_json
+
+    let txt: str = format_prop_text(rep)
+    assert txt.contains("marrow prop: PASS (36/36 cases, 0 failed, seed 0x6D6172726F77")
+    assert txt.contains("[PASS] pack")
+    assert txt.contains("[PASS] manifest")
+    assert txt.contains("[PASS] image")
+    assert txt.contains("[PASS] video")
+    assert txt.contains("[PASS] launcher")
+    assert txt.contains("[PASS] zip")
 }

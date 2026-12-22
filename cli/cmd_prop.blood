@@ -1,0 +1,1878 @@
+namespace cli
+
+// Subcommand:
+//   marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]
+//
+// Deterministic randomized property-based test runner (SplitMix64 PRNG) over
+// the pure-Blood workspace packages declared in `cli/package.blood`:
+//   - pack     (`ClotBuilder` round-trip, BLAKE3 tamper, section bounds)
+//   - manifest (parse/format round-trip across all 40 hooks `0..39`)
+//   - image    (`encode_png_rgba8` + `encode_png_rgba8_compressed` + `decode_png_rgba8`)
+//   - video    (`MVID1` PackBits RLE round-trip and CRC-32)
+//   - launcher (`flatworld` gzip NBT determinism across seeds and versions)
+//   - zip      (round-trip and corrupt/truncated archive rejection)
+
+/// Default deterministic SplitMix64 seed for `marrow prop`: ASCII "marrow" (`0x6D6172726F77` = `120265299357559`).
+pub const DEFAULT_PROP_SEED: u64 = 0x6D6172726F77u64
+
+/// Default number of randomized cases executed per property suite.
+pub const DEFAULT_PROP_CASES: u64 = 100u64
+
+/// Number of built-in property suites executed by `marrow prop`.
+pub const PROP_SUITE_COUNT: u64 = 6u64
+
+priv const PROP_MAX_CASES: u64 = 1_000_000u64
+priv const PROP_ALL_HOOKS_MASK: u64 = 0x0000_00FF_FFFF_FFFFu64
+priv const PROP_ALL_CAPS_MASK: u64 = manifest.CAP_ENGINE_MASK | manifest.CAP_HOST_MASK
+priv const PROP_CLOT_HEADER_DIR_BYTES: u64 = pack.HEADER_BYTES + pack.DIR_BYTES
+priv const PROP_MVID_HEADER_BYTES: u64 = video.MVID_HEADER_BYTES
+priv const PROP_MVID_FRAME_HDR_BYTES: u64 = video.MVID_FRAME_HEADER_BYTES
+
+/// Parsed CLI options for `marrow prop`.
+@derive(Copy, Eq)
+pub struct PropOptions {
+    /// Root 64-bit SplitMix64 seed (default `0x6D6172726F77`).
+    pub seed: u64
+    /// Number of randomized cases to run per suite (default `100`).
+    pub cases: u64
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Summary outcome for one property suite.
+pub struct PropSuiteResult {
+    /// Short suite identifier (for example `"pack"` or `"manifest"`).
+    pub name: str
+    /// True when every case in this suite passed.
+    pub ok: bool
+    /// Total number of cases executed in this suite.
+    pub cases: u64
+    /// Number of passing cases in this suite.
+    pub passed: u64
+    /// Number of failing cases in this suite.
+    pub failed: u64
+    /// Wall-clock duration of this suite in milliseconds.
+    pub elapsed_ms: f64
+    /// Zero-based index of the first failing case (`0` when `ok` is `true`).
+    pub first_failure_case: u64
+    /// Diagnostic message for the first failing case (empty when `ok` is `true`).
+    pub first_failure: str
+}
+
+/// Aggregated report returned by `marrow prop`.
+pub struct PropReport {
+    /// True when all suites passed with zero failures.
+    pub ok: bool
+    /// Root 64-bit SplitMix64 seed used for this run.
+    pub seed: u64
+    /// `0x`-prefixed uppercase hexadecimal rendering of `seed`.
+    pub seed_hex: str
+    /// Configured number of cases executed per suite.
+    pub cases_per_suite: u64
+    /// Total cases executed across all suites (`suites.len() * cases_per_suite`).
+    pub total_cases: u64
+    /// Total failing cases across all suites.
+    pub failed: u64
+    /// Total wall-clock duration across all suites in milliseconds.
+    pub elapsed_ms: f64
+    /// Per-suite results in deterministic execution order.
+    pub suites: Vec<PropSuiteResult>
+}
+
+// ---------------------------------------------------------------------------
+// SplitMix64 PRNG and byte helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn prop_splitmix_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u32)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u32)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u32)
+}
+
+@overflow(wrap)
+priv fn prop_stream_seed(root: u64, stream_id: u64) -> u64 {
+    let st: u64 = root + ((stream_id + 1u64) * 0x9E37_79B9_7F4A_7C15u64)
+    let _ = prop_splitmix_next(mut st)
+    st
+}
+
+priv fn prop_rng_range(mut state: u64, lo: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= lo {
+        return lo
+    }
+    let span: u64 = hi_excl - lo
+    lo + (prop_splitmix_next(mut state) % span)
+}
+
+priv fn prop_rng_nonzero_u8(mut state: u64) -> u8 {
+    let v: u8 = (prop_splitmix_next(mut state) & 0xFFu64).to_u8()
+    if v == 0u8 { 1u8 } else { v }
+}
+
+priv fn prop_rng_bytes(mut state: u64, len: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    let word: u64 = 0u64
+    let rem: u32 = 0u32
+    while i < len {
+        if rem == 0u32 {
+            word = prop_splitmix_next(mut state)
+            rem = 8u32
+        }
+        b.push_byte((word & 0xFFu64).to_u8())
+        word = word >> 8u32
+        rem -= 1u32
+        i += 1u64
+    }
+    b.into_vec()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prop_rng_zero_alloc_check(seed: u64) -> u64 {
+    let st: u64 = prop_stream_seed(seed, 0u64)
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 128u64 {
+        acc = acc ^ prop_splitmix_next(mut st)
+        i += 1u64
+    }
+    acc
+}
+
+priv fn prop_u64_to_i64(v: u64) -> i64 {
+    if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        v.to_i64()
+    } else {
+        let neg_mag: u64 = (0xFFFF_FFFF_FFFF_FFFFu64 - v) + 1u64
+        if neg_mag == 0x8000_0000_0000_0000u64 {
+            -9223372036854775807i64 - 1i64
+        } else {
+            0i64 - neg_mag.to_i64()
+        }
+    }
+}
+
+priv fn prop_put_u32_le(mut v: Vec<u8>, off: u64, val: u32) {
+    v[off] = (val & 0xFFu32).to_u8()
+    v[off + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn prop_put_u64_le(mut v: Vec<u8>, off: u64, val: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v[off + i] = ((val >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+priv fn prop_hex_upper(n: u8) -> u8 {
+    let v: u8 = n & 15u8
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+priv fn prop_ns_to_ms(t0: u64, t1: u64) -> f64 {
+    let ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    ns.to_f64() / 1_000_000.0f64
+}
+
+// ---------------------------------------------------------------------------
+// Seed formatting and CLI argument parsing
+// ---------------------------------------------------------------------------
+
+/// Formats an unsigned 64-bit seed as `0x`-prefixed uppercase hexadecimal without leading zeros
+/// (for example `120265299357559` -> `"0x6D6172726F77"`, `0` -> `"0x0"`).
+pub fn format_prop_seed_hex(seed: u64) -> str {
+    if seed == 0u64 {
+        return "0x0"
+    }
+    let digits: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let cur: u64 = seed
+    while cur > 0u64 {
+        digits[n] = prop_hex_upper((cur & 15u64).to_u8())
+        cur = cur >> 4u64
+        n += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + n)
+    b.push_str("0x")
+    while n > 0u64 {
+        n -= 1u64
+        b.push_byte(digits[n])
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Parses an unsigned 64-bit seed from decimal (`42`) or `0x`/`0X`-prefixed hexadecimal
+/// (`0x6D6172726F77`, optional `_` separators).
+pub fn parse_prop_seed(raw: str) -> Option<u64> {
+    let t: str = raw.trim()
+    let n: u64 = t.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n >= 2u64 && t.byte(0u64) == 48u8 && (t.byte(1u64) == 120u8 || t.byte(1u64) == 88u8) {
+        let acc: u64 = 0u64
+        let digits: u64 = 0u64
+        let i: u64 = 2u64
+        while i < n {
+            let b: u8 = t.byte(i)
+            if b == 95u8 {
+                i += 1u64
+                continue
+            }
+            let d: u64 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u64()
+            } else {
+                return .None
+            }
+            if digits >= 16u64 {
+                return .None
+            }
+            acc = (acc << 4u64) | d
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 { .None } else { .Some(acc) }
+    } else {
+        try {
+            .Some(std.num.parse_u64(t)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+}
+
+/// Parses a positive per-suite case count in `1..=1_000_000`.
+pub fn parse_prop_cases(raw: str) -> Option<u64> {
+    let t: str = raw.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let val: u64 = try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if val == 0u64 || val > PROP_MAX_CASES {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses and validates `marrow prop` CLI arguments (`args[0]` is `"prop"`).
+pub fn parse_prop_args(args: Vec<str>) -> Result<PropOptions, str> {
+    let seed: u64 = DEFAULT_PROP_SEED
+    let cases: u64 = DEFAULT_PROP_CASES
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(PropOptions {
+                seed: DEFAULT_PROP_SEED,
+                cases: DEFAULT_PROP_CASES,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--seed" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --seed (expected unsigned decimal or 0xHEX)")
+            }
+            i += 1u64
+            let raw_seed: str = args[i].clone()
+            match parse_prop_seed(raw_seed) {
+                .Some(v) => { seed = v },
+                .None => return .Err("invalid --seed '${raw_seed}' (expected unsigned 64-bit decimal or 0xHEX)"),
+            }
+        } else if a == "--cases" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --cases (expected integer in 1..=${PROP_MAX_CASES})")
+            }
+            i += 1u64
+            let raw_cases: str = args[i].clone()
+            match parse_prop_cases(raw_cases) {
+                .Some(v) => { cases = v },
+                .None => return .Err("invalid --cases '${raw_cases}' (expected integer in 1..=${PROP_MAX_CASES})"),
+            }
+        } else {
+            return .Err("unknown option '${a}' (run `marrow prop --help`)")
+        }
+        i += 1u64
+    }
+
+    .Ok(PropOptions {
+        seed: seed,
+        cases: cases,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Suite 0: `pack` (ClotBuilder round-trip, BLAKE3 tamper, section bounds)
+// ---------------------------------------------------------------------------
+
+priv struct PropPackModSpec {
+    pub id: str
+    pub ver: str
+    pub side: u8
+    pub caps: u64
+    pub hooks: u64
+}
+
+priv struct PropPackAssetSpec {
+    pub key: str
+    pub data: Vec<u8>
+}
+
+priv struct PropPackFixture {
+    pub mods: Vec<PropPackModSpec>
+    pub assets: Vec<PropPackAssetSpec>
+    pub has_shader: bool
+    pub shader_id: str
+    pub shader_blob: Vec<u8>
+    pub has_patch: bool
+    pub patch_name: str
+    pub patch_hash: u64
+    pub patch_bytes: Vec<u8>
+    pub has_extra: bool
+    pub extra_slot: u64
+    pub extra_count: u32
+    pub extra_bytes: Vec<u8>
+    pub hook_idx: u64
+    pub has_hook_table: bool
+}
+
+priv fn prop_build_clot_from_fixture(fx: PropPackFixture) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let topo: Vec<u16> = Vec.with_capacity<u16>(fx.mods.len())
+    let mi: u64 = 0u64
+    while mi < fx.mods.len() {
+        let _slot: u32 = pack.ClotBuilder.add_mod(
+            mut cb,
+            fx.mods[mi].id,
+            fx.mods[mi].ver,
+            fx.mods[mi].side,
+            fx.mods[mi].caps,
+            fx.mods[mi].hooks,
+        )
+        topo.push(mi.to_u16())
+        mi += 1u64
+    }
+    if topo.len() > 0u64 {
+        pack.ClotBuilder.set_topo_order(mut cb, topo.view_of())
+    }
+    let ai: u64 = 0u64
+    while ai < fx.assets.len() {
+        pack.ClotBuilder.add_asset(mut cb, fx.assets[ai].key, fx.assets[ai].data.view_of())
+        ai += 1u64
+    }
+    if fx.has_patch {
+        pack.ClotBuilder.add_class_patch(mut cb, fx.patch_name, fx.patch_hash, fx.patch_bytes.view_of())
+    }
+    if fx.has_shader {
+        pack.ClotBuilder.add_shader_blob(mut cb, fx.shader_id, fx.shader_blob.view_of())
+    }
+    if fx.has_extra {
+        pack.ClotBuilder.set_section_bytes(mut cb, fx.extra_slot, fx.extra_count, fx.extra_bytes.view_of())
+    }
+    if fx.has_hook_table && topo.len() > 0u64 {
+        pack.ClotBuilder.set_hook_table(mut cb, fx.hook_idx, topo.view_of())
+    }
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn prop_pack_case(mut rng: u64, c: u64) -> Option<str> {
+    let n_mods: u64 = prop_rng_range(mut rng, 0u64, 7u64)
+    let n_assets: u64 = prop_rng_range(mut rng, 0u64, 6u64)
+
+    let mods: Vec<PropPackModSpec> = Vec.with_capacity<PropPackModSpec>(n_mods)
+    let mi: u64 = 0u64
+    while mi < n_mods {
+        let maj: u64 = prop_rng_range(mut rng, 0u64, 5u64)
+        let min: u64 = prop_rng_range(mut rng, 0u64, 20u64)
+        let pat: u64 = prop_rng_range(mut rng, 0u64, 99u64)
+        let tag: u64 = prop_rng_range(mut rng, 0u64, 1000u64)
+        mods.push(PropPackModSpec {
+            id: "pmod_${c}_${mi}_${tag}",
+            ver: "${maj}.${min}.${pat}",
+            side: prop_rng_range(mut rng, 0u64, 3u64).to_u8(),
+            caps: prop_splitmix_next(mut rng) & PROP_ALL_CAPS_MASK,
+            hooks: prop_splitmix_next(mut rng) & PROP_ALL_HOOKS_MASK,
+        })
+        mi += 1u64
+    }
+
+    let assets: Vec<PropPackAssetSpec> = Vec.with_capacity<PropPackAssetSpec>(n_assets)
+    let ai: u64 = 0u64
+    while ai < n_assets {
+        let alen: u64 = prop_rng_range(mut rng, 0u64, 97u64)
+        assets.push(PropPackAssetSpec {
+            key: "ns:asset_${c}_${ai}.bin",
+            data: prop_rng_bytes(mut rng, alen),
+        })
+        ai += 1u64
+    }
+
+    let has_shader: bool = (prop_splitmix_next(mut rng) & 1u64) == 1u64
+    let shader_len: u64 = if has_shader { prop_rng_range(mut rng, 1u64, 48u64) } else { 0u64 }
+    let has_patch: bool = (prop_splitmix_next(mut rng) & 1u64) == 1u64
+    let patch_len: u64 = if has_patch { prop_rng_range(mut rng, 4u64, 32u64) } else { 0u64 }
+    let has_extra: bool = (prop_splitmix_next(mut rng) & 1u64) == 1u64
+    let extra_slot: u64 = prop_rng_range(mut rng, pack.SECT_CONTENT_DEFS, pack.MAX_SECTIONS)
+    let extra_count: u32 = prop_rng_range(mut rng, 1u64, 256u64).to_u32()
+    let extra_len: u64 = if has_extra { prop_rng_range(mut rng, 1u64, 64u64) } else { 0u64 }
+    let hook_idx: u64 = prop_rng_range(mut rng, 0u64, manifest.HOOK_COUNT.to_u64())
+    let has_hook_table: bool = n_mods > 0u64 && (prop_splitmix_next(mut rng) & 1u64) == 1u64
+
+    let fx: PropPackFixture = PropPackFixture {
+        mods: move mods,
+        assets: move assets,
+        has_shader: has_shader,
+        shader_id: "shader_${c}",
+        shader_blob: prop_rng_bytes(mut rng, shader_len),
+        has_patch: has_patch,
+        patch_name: "net/minecraft/client/Target_${c}",
+        patch_hash: prop_splitmix_next(mut rng),
+        patch_bytes: prop_rng_bytes(mut rng, patch_len),
+        has_extra: has_extra,
+        extra_slot: extra_slot,
+        extra_count: extra_count,
+        extra_bytes: prop_rng_bytes(mut rng, extra_len),
+        hook_idx: hook_idx,
+        has_hook_table: has_hook_table,
+    }
+
+    let img1: Vec<u8> = prop_build_clot_from_fixture(fx)
+    let img2: Vec<u8> = prop_build_clot_from_fixture(fx)
+    let raw: [u8] = img1.view_of()
+
+    if !std.bytes.eq(raw, img2.view_of()) {
+        return .Some("ClotBuilder output is non-deterministic")
+    }
+    if img1.len() < PROP_CLOT_HEADER_DIR_BYTES || (img1.len() & 63u64) != 0u64 {
+        return .Some("clot image size is not >= 320 and 64-byte aligned")
+    }
+    if pack.total_bytes(raw) != img1.len() {
+        return .Some("header total_bytes mismatch")
+    }
+    if pack.verify_header(raw) is .Err {
+        return .Some("verify_header rejected valid clot")
+    }
+    if pack.verify_digest(raw) is .Err {
+        return .Some("verify_digest rejected valid clot")
+    }
+    if pack.mod_count(raw).to_u64() != n_mods {
+        return .Some("mod_count mismatch after round-trip")
+    }
+    let check_m: u64 = 0u64
+    while check_m < n_mods {
+        let idx32: u32 = check_m.to_u32()
+        let me: pack.ModEntryView = pack.mod_entry(raw, idx32)
+        if me.side != fx.mods[check_m].side
+            || me.caps_mask != fx.mods[check_m].caps
+            || me.hooks_mask != fx.mods[check_m].hooks
+        {
+            return .Some("mod_entry metadata mismatch at mod ${check_m}")
+        }
+        let exp_id: [u8] = fx.mods[check_m].id
+        let exp_ver: [u8] = fx.mods[check_m].ver
+        if !std.bytes.eq(pack.mod_id_slice(raw, idx32), exp_id) {
+            return .Some("mod_id_slice mismatch at mod ${check_m}")
+        }
+        if !std.bytes.eq(pack.mod_ver_slice(raw, idx32), exp_ver) {
+            return .Some("mod_ver_slice mismatch at mod ${check_m}")
+        }
+        match pack.read_topo_order_at(raw, check_m) {
+            .Some(ord) => {
+                if ord.to_u64() != check_m {
+                    return .Some("topo_order entry mismatch at ${check_m}")
+                }
+            },
+            .None => return .Some("missing topo_order entry at ${check_m}"),
+        }
+        check_m += 1u64
+    }
+
+    if pack.asset_count(raw).to_u64() != n_assets {
+        return .Some("asset_count mismatch after round-trip")
+    }
+    let check_a: u64 = 0u64
+    while check_a < n_assets {
+        match pack.lookup_asset(raw, fx.assets[check_a].key) {
+            .Some(found) => {
+                if !std.bytes.eq(found, fx.assets[check_a].data.view_of()) {
+                    return .Some("asset payload mismatch at ${check_a}")
+                }
+            },
+            .None => return .Some("missing asset at ${check_a}"),
+        }
+        check_a += 1u64
+    }
+    if pack.lookup_asset(raw, "ns:definitely_absent_${c}") is .Some(_) {
+        return .Some("lookup_asset returned payload for absent key")
+    }
+
+    if fx.has_shader {
+        match pack.lookup_shader_blob(raw, fx.shader_id) {
+            .Some(sb) => {
+                if !std.bytes.eq(sb, fx.shader_blob.view_of()) {
+                    return .Some("shader blob payload mismatch")
+                }
+            },
+            .None => return .Some("missing shader blob after round-trip"),
+        }
+    }
+
+    if fx.has_extra {
+        if pack.section_elem_count(raw, fx.extra_slot) != fx.extra_count {
+            return .Some("extra section elem_count mismatch on slot ${fx.extra_slot}")
+        }
+        if !std.bytes.eq(pack.section_slice(raw, fx.extra_slot), fx.extra_bytes.view_of()) {
+            return .Some("extra section bytes mismatch on slot ${fx.extra_slot}")
+        }
+    }
+
+    if fx.has_hook_table {
+        let hslice: [u8] = pack.hook_table_slice(raw, fx.hook_idx)
+        if hslice.len() != n_mods * 2u64 {
+            return .Some("hook_table_slice length mismatch")
+        }
+    }
+
+    // Tamper 1: flip a bit inside the stored BLAKE3-256 digest (0x20..0x40).
+    let bad_digest: Vec<u8> = img1.clone()
+    let d_off: u64 = prop_rng_range(mut rng, 32u64, 64u64)
+    bad_digest[d_off] = bad_digest[d_off] ^ prop_rng_nonzero_u8(mut rng)
+    match pack.verify_digest(bad_digest.view_of()) {
+        .Err { error } => {
+            if error != .DigestMismatch {
+                return .Some("digest tamper returned unexpected error")
+            }
+        },
+        .Ok { .. } => return .Some("digest tamper was accepted"),
+    }
+
+    // Tamper 2: flip a bit in the payload region (>= 320) if present.
+    if img1.len() > PROP_CLOT_HEADER_DIR_BYTES {
+        let bad_payload: Vec<u8> = img1.clone()
+        let p_off: u64 = prop_rng_range(mut rng, PROP_CLOT_HEADER_DIR_BYTES, img1.len())
+        bad_payload[p_off] = bad_payload[p_off] ^ prop_rng_nonzero_u8(mut rng)
+        match pack.verify_digest(bad_payload.view_of()) {
+            .Err { error } => {
+                if error != .DigestMismatch {
+                    return .Some("payload tamper returned unexpected error")
+                }
+            },
+            .Ok { .. } => return .Some("payload tamper was accepted"),
+        }
+    }
+
+    // Tamper 3: flip a bit in magic (0..8) and version (8..12).
+    let bad_magic: Vec<u8> = img1.clone()
+    let m_off: u64 = prop_rng_range(mut rng, 0u64, 8u64)
+    bad_magic[m_off] = bad_magic[m_off] ^ prop_rng_nonzero_u8(mut rng)
+    match pack.verify_header(bad_magic.view_of()) {
+        .Err { error } => {
+            if error != .BadMagic {
+                return .Some("magic tamper did not return BadMagic")
+            }
+        },
+        .Ok { .. } => return .Some("magic tamper was accepted"),
+    }
+
+    let bad_ver: Vec<u8> = img1.clone()
+    let v_off: u64 = prop_rng_range(mut rng, 8u64, 12u64)
+    bad_ver[v_off] = bad_ver[v_off] ^ prop_rng_nonzero_u8(mut rng)
+    match pack.verify_header(bad_ver.view_of()) {
+        .Err { error } => {
+            if error != .BadVersion {
+                return .Some("version tamper did not return BadVersion")
+            }
+        },
+        .Ok { .. } => return .Some("version tamper was accepted"),
+    }
+
+    // Section bounds 1: byte_len past end of image on an active slot (0..10).
+    let total: u64 = img1.len()
+    let bad_len: Vec<u8> = img1.clone()
+    let slot_a: u64 = prop_rng_range(mut rng, 0u64, 10u64)
+    let dir_a: u64 = pack.HEADER_BYTES + slot_a * 16u64
+    prop_put_u64_le(mut bad_len, dir_a + 8u64, total + 64u64)
+    match pack.verify_header(bad_len.view_of()) {
+        .Err { error } => {
+            if error != .SectionOutOfBounds {
+                return .Some("oversized section length did not return SectionOutOfBounds")
+            }
+        },
+        .Ok { .. } => return .Some("oversized section length was accepted"),
+    }
+
+    // Section bounds 2: offset pointing inside the 320-byte header/directory.
+    let bad_off: Vec<u8> = img1.clone()
+    let slot_b: u64 = prop_rng_range(mut rng, 0u64, 10u64)
+    let dir_b: u64 = pack.HEADER_BYTES + slot_b * 16u64
+    prop_put_u32_le(mut bad_off, dir_b, 1u32)
+    prop_put_u64_le(mut bad_off, dir_b + 8u64, 16u64)
+    match pack.verify_header(bad_off.view_of()) {
+        .Err { error } => {
+            if error != .SectionOutOfBounds {
+                return .Some("header-overlapping section offset did not return SectionOutOfBounds")
+            }
+        },
+        .Ok { .. } => return .Some("header-overlapping section offset was accepted"),
+    }
+
+    // Section bounds 3: invalid sect_count (< 10 or > 16).
+    let bad_sc: Vec<u8> = img1.clone()
+    let inv_sc: u32 = if (c & 1u64) == 0u64 { 9u32 } else { 17u32 }
+    prop_put_u32_le(mut bad_sc, 28u64, inv_sc)
+    match pack.verify_header(bad_sc.view_of()) {
+        .Err { error } => {
+            if error != .SectionOutOfBounds {
+                return .Some("invalid sect_count did not return SectionOutOfBounds")
+            }
+        },
+        .Ok { .. } => return .Some("invalid sect_count was accepted"),
+    }
+
+    // Truncation at random cut in 0..total.
+    let cut: u64 = prop_rng_range(mut rng, 0u64, total)
+    match pack.verify_header(raw[0u64..cut]) {
+        .Err { error } => {
+            if error != .Truncated {
+                return .Some("truncated clot at ${cut}/${total} did not return Truncated")
+            }
+        },
+        .Ok { .. } => return .Some("truncated clot at ${cut}/${total} was accepted"),
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: `manifest` (parse/format round-trip across all 40 hooks `0..39`)
+// ---------------------------------------------------------------------------
+
+priv fn prop_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn prop_dep_vec_eq(a: Vec<manifest.DepSpec>, b: Vec<manifest.DepSpec>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i].id != b[i].id || a[i].req != b[i].req {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn prop_manifest_eq(a: manifest.ModManifest, b: manifest.ModManifest) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.version == b.version
+        && a.side == b.side
+        && a.kind == b.kind
+        && a.caps_mask == b.caps_mask
+        && a.hooks_mask == b.hooks_mask
+        && a.allow_caps == b.allow_caps
+        && a.license == b.license
+        && a.repo == b.repo
+        && prop_str_vec_eq(a.mc, b.mc)
+        && prop_str_vec_eq(a.provides, b.provides)
+        && prop_str_vec_eq(a.authors, b.authors)
+        && prop_str_vec_eq(a.exports, b.exports)
+        && prop_dep_vec_eq(a.deps, b.deps)
+        && prop_dep_vec_eq(a.optional_deps, b.optional_deps)
+        && prop_dep_vec_eq(a.breaks, b.breaks)
+}
+
+priv fn prop_manifest_roundtrip_one(m: manifest.ModManifest) -> Option<str> {
+    let s1: str = manifest.format_manifest(m)
+    let parsed: manifest.ModManifest = try {
+        manifest.parse_manifest(s1)?
+    } catch {
+        e => return .Some("parse_manifest failed: ${format_manifest_err(e)}"),
+    }
+    if !prop_manifest_eq(m, parsed) {
+        return .Some("parsed ModManifest diverged from original (id=${m.id})")
+    }
+    let s2: str = manifest.format_manifest(parsed)
+    if s1 != s2 {
+        return .Some("format_manifest is not idempotent (id=${m.id})")
+    }
+    .None
+}
+
+priv fn prop_manifest_case(mut rng: u64, c: u64) -> Option<str> {
+    // Exhaustively check all 40 hooks (0..39) individually on case 0 so even
+    // small `--cases` runs cover every single hook bit.
+    if c == 0u64 {
+        if manifest.HOOK_COUNT != 40u32 {
+            return .Some("expected HOOK_COUNT == 40")
+        }
+        if manifest.hook_name(40u32).len() != 0u64 {
+            return .Some("hook_name(40) should be empty")
+        }
+        if manifest.hook_from_name("NoSuchHook") is .Some(_) {
+            return .Some("hook_from_name accepted unknown hook")
+        }
+        let bit: u32 = 0u32
+        while bit < manifest.HOOK_COUNT {
+            let expected_mask: u64 = 1u64 << bit.to_u64()
+            let hname: str = manifest.hook_name(bit)
+            if hname.len() == 0u64 {
+                return .Some("hook_name(${bit}) is empty")
+            }
+            match manifest.hook_from_name(hname) {
+                .Some(got) => {
+                    if got != expected_mask {
+                        return .Some("hook_from_name(${hname}) returned wrong bit")
+                    }
+                },
+                .None => return .Some("hook_from_name rejected ${hname}"),
+            }
+            let single: manifest.ModManifest = manifest.ModManifest {
+                id: "hook-bit-${bit}",
+                name: "Hook ${bit}",
+                version: "0.1.0",
+                side: manifest.Side.Both,
+                mc: ["1.21.1"],
+                caps_mask: 0u64,
+                hooks_mask: expected_mask,
+                deps: [],
+            }
+            if prop_manifest_roundtrip_one(single) is .Some(err) {
+                return .Some("hook ${bit} (${hname}): ${err}")
+            }
+            bit += 1u32
+        }
+
+        // Reject missing id and unknown hook.
+        let bad_missing: str = "Mod {\n    version: \"1.0.0\"\n}\n"
+        let missing_rejected: bool = try {
+            let _ = manifest.parse_manifest(bad_missing)?
+            false
+        } catch {
+            _ => true,
+        }
+        if !missing_rejected {
+            return .Some("parse_manifest accepted manifest without id")
+        }
+        let bad_hook: str = "Mod {\n    id: \"x\"\n    version: \"1.0.0\"\n    hooks: [.NoSuchHook]\n}\n"
+        let hook_rejected: bool = try {
+            let _ = manifest.parse_manifest(bad_hook)?
+            false
+        } catch {
+            _ => true,
+        }
+        if !hook_rejected {
+            return .Some("parse_manifest accepted unknown hook name")
+        }
+    }
+
+    let hooks_mask: u64 = if c == 0u64 {
+        PROP_ALL_HOOKS_MASK
+    } else if c == 1u64 {
+        0u64
+    } else {
+        let forced_bit: u64 = (c - 2u64) % 40u64
+        (prop_splitmix_next(mut rng) & PROP_ALL_HOOKS_MASK) | (1u64 << forced_bit)
+    }
+
+    let caps_mask: u64 = if c == 0u64 {
+        PROP_ALL_CAPS_MASK
+    } else if c == 1u64 {
+        0u64
+    } else {
+        prop_splitmix_next(mut rng) & PROP_ALL_CAPS_MASK
+    }
+
+    let side_tag: u64 = prop_rng_range(mut rng, 0u64, 3u64)
+    let side: manifest.Side = if side_tag == 0u64 {
+        manifest.Side.Client
+    } else if side_tag == 1u64 {
+        manifest.Side.Server
+    } else {
+        manifest.Side.Both
+    }
+
+    let kind_tag: u64 = if c < 4u64 { c } else { prop_rng_range(mut rng, 0u64, 4u64) }
+    let kind: manifest.PkgKind = if kind_tag == 0u64 {
+        manifest.PkgKind.Mod
+    } else if kind_tag == 1u64 {
+        manifest.PkgKind.Library
+    } else if kind_tag == 2u64 {
+        manifest.PkgKind.Kit
+    } else {
+        manifest.PkgKind.Pack
+    }
+
+    let mc: Vec<str> = Vec.new<str>()
+    let mc_bits: u64 = prop_rng_range(mut rng, 1u64, 8u64)
+    if (mc_bits & 1u64) != 0u64 { mc.push("1.21.1") }
+    if (mc_bits & 2u64) != 0u64 { mc.push("26.1.2") }
+    if (mc_bits & 4u64) != 0u64 { mc.push("1.7.10") }
+
+    let n_deps: u64 = prop_rng_range(mut rng, 0u64, 4u64)
+    let deps: Vec<manifest.DepSpec> = Vec.with_capacity<manifest.DepSpec>(n_deps)
+    let di: u64 = 0u64
+    while di < n_deps {
+        let req: str = if (di & 1u64) == 0u64 { "*" } else { ">=0.${di}.0" }
+        deps.push(manifest.DepSpec { id: "dep_${di}", req: move req })
+        di += 1u64
+    }
+
+    let opt_deps: Vec<manifest.DepSpec> = Vec.new<manifest.DepSpec>()
+    if (prop_splitmix_next(mut rng) & 1u64) == 1u64 {
+        opt_deps.push(manifest.DepSpec { id: "opt_jei", req: "^1.0" })
+    }
+
+    let breaks: Vec<manifest.DepSpec> = Vec.new<manifest.DepSpec>()
+    if (prop_splitmix_next(mut rng) & 1u64) == 1u64 {
+        breaks.push(manifest.DepSpec { id: "legacy_mod", req: "<2.0" })
+    }
+
+    let provides: Vec<str> = Vec.new<str>()
+    if (prop_splitmix_next(mut rng) & 1u64) == 1u64 {
+        provides.push("api_v1")
+    }
+
+    let authors: Vec<str> = Vec.new<str>()
+    if (prop_splitmix_next(mut rng) & 1u64) == 1u64 {
+        authors.push("Marrow Authors")
+    }
+
+    let exports: Vec<str> = Vec.new<str>()
+    if (prop_splitmix_next(mut rng) & 1u64) == 1u64 {
+        exports.push("pub_sym_${c}")
+    }
+
+    let license: str = if (prop_splitmix_next(mut rng) & 1u64) == 1u64 { "MIT" } else { "" }
+    let repo: str = if (prop_splitmix_next(mut rng) & 1u64) == 1u64 { "https://example.invalid/m" } else { "" }
+    let allow_caps: u64 = if (prop_splitmix_next(mut rng) & 1u64) == 1u64 {
+        prop_splitmix_next(mut rng) & manifest.CAP_ENGINE_MASK
+    } else {
+        0u64
+    }
+
+    let maj: u64 = prop_rng_range(mut rng, 0u64, 4u64)
+    let min: u64 = prop_rng_range(mut rng, 0u64, 15u64)
+    let pat: u64 = prop_rng_range(mut rng, 0u64, 50u64)
+    let m: manifest.ModManifest = manifest.ModManifest {
+        id: "prop-mod-${c}",
+        name: "Prop Mod ${c}",
+        version: "${maj}.${min}.${pat}",
+        side: side,
+        mc: move mc,
+        caps_mask: caps_mask,
+        hooks_mask: hooks_mask,
+        deps: move deps,
+        kind: kind,
+        provides: move provides,
+        optional_deps: move opt_deps,
+        breaks: move breaks,
+        license: move license,
+        authors: move authors,
+        repo: move repo,
+        exports: move exports,
+        allow_caps: allow_caps,
+    }
+
+    prop_manifest_roundtrip_one(m)
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: `image` (PNG stored + compressed + decode pixel equality)
+// ---------------------------------------------------------------------------
+
+priv fn prop_fill_rgba_pattern(mut rng: u64, w: u32, h: u32, pattern: u64) -> Vec<u8> {
+    let px_count: u64 = w.to_u64() * h.to_u64()
+    if pattern == 3u64 {
+        return prop_rng_bytes(mut rng, px_count * 4u64)
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(px_count * 4u64)
+    let r0: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+    let g0: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+    let b0: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+    let a0: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+    let r1: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+    let g1: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+    let b1: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+    let a1: u8 = (prop_splitmix_next(mut rng) & 0xFFu64).to_u8()
+
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            if pattern == 0u64 {
+                b.push_byte(r0)
+                b.push_byte(g0)
+                b.push_byte(b0)
+                b.push_byte(a0)
+            } else if pattern == 1u64 {
+                let use_alt: bool = ((y / 2u32 + x / 4u32) & 1u32) == 1u32
+                if use_alt {
+                    b.push_byte(r1)
+                    b.push_byte(g1)
+                    b.push_byte(b1)
+                    b.push_byte(a1)
+                } else {
+                    b.push_byte(r0)
+                    b.push_byte(g0)
+                    b.push_byte(b0)
+                    b.push_byte(a0)
+                }
+            } else {
+                b.push_byte(((r0.to_u32() + x * 7u32) & 0xFFu32).to_u8())
+                b.push_byte(((g0.to_u32() + y * 11u32) & 0xFFu32).to_u8())
+                b.push_byte(((b0.to_u32() + x * 3u32 + y * 5u32) & 0xFFu32).to_u8())
+                b.push_byte(a0)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    b.into_vec()
+}
+
+priv fn prop_has_png_sig(data: [u8]) -> bool {
+    if data.len() < 8u64 {
+        return false
+    }
+    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    std.bytes.eq(data[0u64..8u64], sig)
+}
+
+priv fn prop_pixels_match(src: [u8], dec: image.RgbaImage, w: u32, h: u32, flip_y: bool) -> bool {
+    let row_bytes: u64 = w.to_u64() * 4u64
+    if dec.width != w || dec.height != h || dec.pixels.len() != row_bytes * h.to_u64() {
+        return false
+    }
+    let y: u32 = 0u32
+    while y < h {
+        let sy: u32 = if flip_y { h - 1u32 - y } else { y }
+        let d_off: u64 = y.to_u64() * row_bytes
+        let s_off: u64 = sy.to_u64() * row_bytes
+        if !std.bytes.eq(dec.pixels.view_of()[d_off..d_off + row_bytes], src[s_off..s_off + row_bytes]) {
+            return false
+        }
+        y += 1u32
+    }
+    true
+}
+
+priv fn prop_image_case(mut rng: u64, c: u64) -> Option<str> {
+    let w: u32 = if c == 0u64 { 1u32 }
+        else if c == 1u64 { 1u32 }
+        else if c == 2u64 { 17u32 }
+        else if c == 3u64 { 2u32 }
+        else if c == 4u64 { 31u32 }
+        else { prop_rng_range(mut rng, 1u64, 33u64).to_u32() }
+
+    let h: u32 = if c == 0u64 { 1u32 }
+        else if c == 1u64 { 17u32 }
+        else if c == 2u64 { 1u32 }
+        else if c == 3u64 { 3u32 }
+        else if c == 4u64 { 19u32 }
+        else { prop_rng_range(mut rng, 1u64, 33u64).to_u32() }
+
+    let pattern: u64 = c % 4u64
+    let flip_y: bool = (c & 1u64) == 1u64
+    let pixels: Vec<u8> = prop_fill_rgba_pattern(mut rng, w, h, pattern)
+    let raw_px: [u8] = pixels.view_of()
+
+    let png_stored: Vec<u8> = image.encode_png_rgba8(w, h, raw_px, flip_y)
+    let png_comp: Vec<u8> = image.encode_png_rgba8_compressed(w, h, raw_px, flip_y)
+
+    if !prop_has_png_sig(png_stored.view_of()) {
+        return .Some("encode_png_rgba8 missing PNG signature")
+    }
+    if !prop_has_png_sig(png_comp.view_of()) {
+        return .Some("encode_png_rgba8_compressed missing PNG signature")
+    }
+    if png_comp.len() > png_stored.len() {
+        return .Some("compressed PNG (${png_comp.len()} B) exceeded stored PNG (${png_stored.len()} B)")
+    }
+
+    let dec_stored: image.RgbaImage = try {
+        image.decode_png_rgba8(png_stored.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Some("decode_png_rgba8 failed on stored PNG (${w}x${h})"),
+    }
+    if !prop_pixels_match(raw_px, dec_stored, w, h, flip_y) {
+        return .Some("stored PNG pixel mismatch (${w}x${h}, flip_y=${flip_y})")
+    }
+
+    let dec_comp: image.RgbaImage = try {
+        image.decode_png_rgba8(png_comp.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Some("decode_png_rgba8 failed on compressed PNG (${w}x${h})"),
+    }
+    if !prop_pixels_match(raw_px, dec_comp, w, h, flip_y) {
+        return .Some("compressed PNG pixel mismatch (${w}x${h}, flip_y=${flip_y})")
+    }
+
+    if (c % 5u64) == 0u64 {
+        let again_s: Vec<u8> = image.encode_png_rgba8(w, h, raw_px, flip_y)
+        let again_c: Vec<u8> = image.encode_png_rgba8_compressed(w, h, raw_px, flip_y)
+        if !std.bytes.eq(png_stored.view_of(), again_s.view_of()) {
+            return .Some("encode_png_rgba8 is non-deterministic")
+        }
+        if !std.bytes.eq(png_comp.view_of(), again_c.view_of()) {
+            return .Some("encode_png_rgba8_compressed is non-deterministic")
+        }
+    }
+
+    // Truncated PNG must be rejected.
+    let cut: u64 = prop_rng_range(mut rng, 0u64, png_comp.len())
+    let trunc_rejected: bool = try {
+        let _ = image.decode_png_rgba8(png_comp.view_of()[0u64..cut])?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    if !trunc_rejected {
+        return .Some("decode_png_rgba8 accepted truncated PNG (${cut}/${png_comp.len()})")
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: `video` (MVID1 PackBits RLE round-trip and CRC-32)
+// ---------------------------------------------------------------------------
+
+priv fn prop_video_err_is_bad_checksum(e: video.VideoError) -> bool {
+    match e {
+        .BadChecksum => true,
+        _ => false,
+    }
+}
+
+priv fn prop_video_err_is_truncated(e: video.VideoError) -> bool {
+    match e {
+        .Truncated => true,
+        _ => false,
+    }
+}
+
+priv fn prop_video_err_is_bad_rle(e: video.VideoError) -> bool {
+    match e {
+        .BadRle => true,
+        _ => false,
+    }
+}
+
+priv fn prop_video_case(mut rng: u64, c: u64) -> Option<str> {
+    if c == 0u64 {
+        let bad_tag: [u8; 1] = [0x80u8]
+        let tag_ok: bool = try {
+            let _ = video.rle_decode_rgba8(bad_tag, 1u64, 64u64)?
+            false
+        } catch {
+            e => prop_video_err_is_bad_rle(e),
+        }
+        if !tag_ok {
+            return .Some("rle_decode_rgba8 did not reject reserved 0x80 tag with BadRle")
+        }
+    }
+
+    // Case 0 tests >128-pixel solid and literal runs (16x16 = 256 pixels).
+    let w: u32 = if c == 0u64 { 16u32 }
+        else if c == 1u64 { 1u32 }
+        else { prop_rng_range(mut rng, 1u64, 21u64).to_u32() }
+    let h: u32 = if c == 0u64 { 16u32 }
+        else if c == 1u64 { 1u32 }
+        else { prop_rng_range(mut rng, 1u64, 21u64).to_u32() }
+    let fps: u32 = prop_rng_range(mut rng, 1u64, 121u64).to_u32()
+    let n_frames: u64 = if c == 0u64 { 2u64 } else { prop_rng_range(mut rng, 1u64, 5u64) }
+    let flag_bits: u32 = (prop_splitmix_next(mut rng) & 3u64).to_u32()
+    let flags: u32 = video.MVID_FLAG_NONE
+        | (if (flag_bits & 1u32) != 0u32 { video.MVID_FLAG_FLIP_Y } else { 0u32 })
+        | (if (flag_bits & 2u32) != 0u32 { video.MVID_FLAG_RLE_RGBA8 } else { 0u32 })
+    let expected_px: u64 = w.to_u64() * h.to_u64()
+
+    let frames: Vec<video.MvidFrame> = Vec.with_capacity<video.MvidFrame>(n_frames)
+    let fi: u64 = 0u64
+    while fi < n_frames {
+        let pat: u64 = if c == 0u64 && fi == 0u64 {
+            0u64
+        } else if c == 0u64 && fi == 1u64 {
+            3u64
+        } else {
+            prop_rng_range(mut rng, 0u64, 4u64)
+        }
+        let px: Vec<u8> = prop_fill_rgba_pattern(mut rng, w, h, pat)
+        frames.push(video.MvidFrame {
+            frame_idx: fi,
+            pts_us: video.frame_pts_us(fi, fps),
+            pixels: move px,
+        })
+        fi += 1u64
+    }
+
+    // Direct PackBits RLE round-trip on frame 0.
+    let f0_px: [u8] = frames[0u64].pixels.view_of()
+    let comp0: Vec<u8> = video.rle_encode_rgba8(f0_px)
+    let dec0: Vec<u8> = try {
+        video.rle_decode_rgba8(comp0.view_of(), expected_px, video.MAX_FRAME_PIXELS)?
+    } catch {
+        _ => return .Some("rle_decode_rgba8 failed on valid frame (${w}x${h})"),
+    }
+    if !std.bytes.eq(f0_px, dec0.view_of()) {
+        return .Some("PackBits RLE round-trip pixel mismatch (${w}x${h})")
+    }
+
+    // Full MVID1 stream round-trip.
+    let raw: Vec<u8> = try {
+        video.encode_mvid_stream(w, h, fps, flags, frames.view_of())?
+    } catch {
+        _ => return .Some("encode_mvid_stream failed on valid frames"),
+    }
+    let stream: video.MvidStream = try {
+        video.decode_mvid_stream(raw.view_of(), video.MAX_FRAME_PIXELS, 16u32)?
+    } catch {
+        _ => return .Some("decode_mvid_stream failed on valid stream"),
+    }
+
+    let expected_flags: u32 = flags | video.MVID_FLAG_RLE_RGBA8
+    if stream.header.width != w
+        || stream.header.height != h
+        || stream.header.fps != fps
+        || stream.header.flags != expected_flags
+        || stream.header.frame_count.to_u64() != n_frames
+    {
+        return .Some("MVID1 header mismatch after round-trip")
+    }
+    if stream.frames.len() != n_frames {
+        return .Some("MVID1 decoded frame count mismatch")
+    }
+    let ci: u64 = 0u64
+    while ci < n_frames {
+        if stream.frames[ci].frame_idx != frames[ci].frame_idx
+            || stream.frames[ci].pts_us != frames[ci].pts_us
+        {
+            return .Some("MVID1 frame metadata mismatch at frame ${ci}")
+        }
+        if !std.bytes.eq(stream.frames[ci].pixels.view_of(), frames[ci].pixels.view_of()) {
+            return .Some("MVID1 frame pixels mismatch at frame ${ci}")
+        }
+        ci += 1u64
+    }
+
+    // Verify stored CRC-32 matches frame 0 compressed payload.
+    let hdr_comp_len: u64 = std.bytes.load_u32_le(raw.view_of(), PROP_MVID_HEADER_BYTES + 16u64).to_u64()
+    let hdr_crc: u32 = std.bytes.load_u32_le(raw.view_of(), PROP_MVID_HEADER_BYTES + 20u64)
+    if hdr_comp_len != comp0.len() || hdr_crc != std.hash.crc32(comp0.view_of()) {
+        return .Some("MVID1 frame 0 stored comp_len or CRC-32 mismatch")
+    }
+
+    // Tamper stored CRC-32 (frame header offset 20..24) -> BadChecksum.
+    let bad_crc: Vec<u8> = raw.clone()
+    let crc_off: u64 = PROP_MVID_HEADER_BYTES + 20u64 + prop_rng_range(mut rng, 0u64, 4u64)
+    bad_crc[crc_off] = bad_crc[crc_off] ^ prop_rng_nonzero_u8(mut rng)
+    let crc_rejected: bool = try {
+        let _ = video.decode_mvid_stream(bad_crc.view_of(), video.MAX_FRAME_PIXELS, 16u32)?
+        false
+    } catch {
+        e => prop_video_err_is_bad_checksum(e),
+    }
+    if !crc_rejected {
+        return .Some("MVID1 CRC-32 tamper did not return BadChecksum")
+    }
+
+    // Tamper frame 0 compressed payload -> BadChecksum.
+    if hdr_comp_len > 0u64 {
+        let bad_pay: Vec<u8> = raw.clone()
+        let pay_off: u64 = PROP_MVID_HEADER_BYTES + PROP_MVID_FRAME_HDR_BYTES + prop_rng_range(mut rng, 0u64, hdr_comp_len)
+        bad_pay[pay_off] = bad_pay[pay_off] ^ prop_rng_nonzero_u8(mut rng)
+        let pay_rejected: bool = try {
+            let _ = video.decode_mvid_stream(bad_pay.view_of(), video.MAX_FRAME_PIXELS, 16u32)?
+            false
+        } catch {
+            e => prop_video_err_is_bad_checksum(e),
+        }
+        if !pay_rejected {
+            return .Some("MVID1 payload tamper did not return BadChecksum")
+        }
+    }
+
+    // Truncated stream -> Truncated.
+    let cut: u64 = prop_rng_range(mut rng, 0u64, raw.len())
+    let trunc_rejected: bool = try {
+        let _ = video.decode_mvid_stream(raw.view_of()[0u64..cut], video.MAX_FRAME_PIXELS, 16u32)?
+        false
+    } catch {
+        e => prop_video_err_is_truncated(e),
+    }
+    if !trunc_rejected {
+        return .Some("MVID1 truncated stream (${cut}/${raw.len()}) did not return Truncated")
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: `launcher` (flatworld gzip NBT determinism across seeds/versions)
+// ---------------------------------------------------------------------------
+
+priv fn prop_verify_deterministic_gzip_nbt(data: [u8]) -> Option<str> {
+    if data.len() < 18u64 {
+        return .Some("gzip payload shorter than 18 bytes")
+    }
+    let expected_hdr: [u8; 10] = [
+        0x1Fu8, 0x8Bu8, 0x08u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0xFFu8,
+    ]
+    if !std.bytes.eq(data[0u64..10u64], expected_hdr) {
+        return .Some("non-deterministic or invalid RFC 1952 gzip header")
+    }
+    let body_end: u64 = data.len() - 8u64
+    let stored_crc: u32 = std.bytes.load_u32_le(data, body_end)
+    let stored_isize: u32 = std.bytes.load_u32_le(data, body_end + 4u64)
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: 1_048_576u64,
+        max_blocks: 100_000u64,
+        size_hint: 4096u64,
+    }
+    let plain: Vec<u8> = try {
+        std.compress.deflate.inflate(data[10u64..body_end], opts)?
+    } catch {
+        _ => return .Some("gzip DEFLATE body failed to inflate"),
+    }
+    if std.hash.crc32(plain.view_of()) != stored_crc {
+        return .Some("gzip trailer CRC-32 mismatch")
+    }
+    if (plain.len() & 0xFFFF_FFFFu64).to_u32() != stored_isize {
+        return .Some("gzip trailer ISIZE mismatch")
+    }
+    if plain.len() == 0u64 || plain[0u64] != 10u8 {
+        return .Some("decompressed NBT does not begin with TAG_Compound (10)")
+    }
+    .None
+}
+
+priv fn prop_launcher_case(mut rng: u64, c: u64) -> Option<str> {
+    let use_26: bool = (c & 1u64) == 1u64
+    let cfg: launcher.ArenaConfig = if use_26 {
+        launcher.ArenaConfig.default_26_1_2()
+    } else {
+        launcher.ArenaConfig.default_1_21_1()
+    }
+
+    // Also exercise the FileFixer split boundary (4771 vs 4772).
+    if c == 2u64 {
+        cfg.data_version = launcher.FILE_FIXER_DATA_VERSION - 1i32
+    } else if c == 3u64 {
+        cfg.data_version = launcher.FILE_FIXER_DATA_VERSION
+    }
+
+    let seed_u64: u64 = if c == 0u64 {
+        DEFAULT_PROP_SEED
+    } else if c == 1u64 {
+        0u64
+    } else if c == 2u64 {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else if c == 3u64 {
+        0x8000_0000_0000_0000u64
+    } else {
+        prop_splitmix_next(mut rng)
+    }
+
+    cfg.name = "arena_${c}"
+    cfg.seed = prop_u64_to_i64(seed_u64)
+    cfg.day_time = prop_rng_range(mut rng, 0u64, 24001u64).to_i64()
+    cfg.spawn_x = prop_rng_range(mut rng, 0u64, 2001u64).to_i32() - 1000i32
+    cfg.spawn_y = prop_rng_range(mut rng, 0u64, 385u64).to_i32() - 64i32
+    cfg.spawn_z = prop_rng_range(mut rng, 0u64, 2001u64).to_i32() - 1000i32
+    cfg.game_type = prop_rng_range(mut rng, 0u64, 4u64).to_i32()
+    cfg.allow_commands = (prop_splitmix_next(mut rng) & 1u64) == 1u64
+
+    let files1: Vec<launcher.ArenaFile> = launcher.build_arena_world_files(cfg)
+    let files2: Vec<launcher.ArenaFile> = launcher.build_arena_world_files(cfg)
+    let lvl1: Vec<u8> = launcher.build_arena_level_dat(cfg)
+    let lvl2: Vec<u8> = launcher.build_arena_level_dat(cfg)
+
+    let expected_count: u64 = if launcher.uses_split_saved_data(cfg.data_version) { 5u64 } else { 1u64 }
+    if files1.len() != expected_count {
+        return .Some("expected ${expected_count} arena files for dv=${cfg.data_version}, got ${files1.len()}")
+    }
+    if files1.len() != files2.len() {
+        return .Some("build_arena_world_files count is non-deterministic")
+    }
+    if !std.bytes.eq(lvl1.view_of(), lvl2.view_of()) {
+        return .Some("build_arena_level_dat is non-deterministic")
+    }
+    if files1[0u64].rel_path != "level.dat" || !std.bytes.eq(files1[0u64].bytes.view_of(), lvl1.view_of()) {
+        return .Some("files[0] does not match build_arena_level_dat")
+    }
+
+    let i: u64 = 0u64
+    while i < files1.len() {
+        if files1[i].rel_path != files2[i].rel_path {
+            return .Some("arena file rel_path non-deterministic at index ${i}")
+        }
+        if !std.bytes.eq(files1[i].bytes.view_of(), files2[i].bytes.view_of()) {
+            return .Some("arena file bytes non-deterministic for ${files1[i].rel_path}")
+        }
+        if prop_verify_deterministic_gzip_nbt(files1[i].bytes.view_of()) is .Some(err) {
+            return .Some("${files1[i].rel_path}: ${err}")
+        }
+        i += 1u64
+    }
+
+    // Flipping a bit in seed must change at least one generated file.
+    let alt_cfg: launcher.ArenaConfig = launcher.ArenaConfig {
+        name: cfg.name.clone(),
+        mc_version: cfg.mc_version.clone(),
+        data_version: cfg.data_version,
+        seed: prop_u64_to_i64(seed_u64 ^ 1u64),
+        day_time: cfg.day_time,
+        spawn_x: cfg.spawn_x,
+        spawn_y: cfg.spawn_y,
+        spawn_z: cfg.spawn_z,
+        game_type: cfg.game_type,
+        allow_commands: cfg.allow_commands,
+        flat_biome: cfg.flat_biome.clone(),
+    }
+    let alt_files: Vec<launcher.ArenaFile> = launcher.build_arena_world_files(alt_cfg)
+    let any_diff: bool = alt_files.len() != files1.len()
+    if !any_diff {
+        let k: u64 = 0u64
+        while k < files1.len() {
+            if !std.bytes.eq(files1[k].bytes.view_of(), alt_files[k].bytes.view_of()) {
+                any_diff = true
+                break
+            }
+            k += 1u64
+        }
+    }
+    if !any_diff {
+        return .Some("changing seed did not alter any generated arena file (dv=${cfg.data_version})")
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: `zip` (round-trip and corrupt/truncated archive rejection)
+// ---------------------------------------------------------------------------
+
+priv struct PropZipFileSpec {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+priv fn prop_zip_err_is_bad_crc(e: zip.ZipError) -> bool {
+    match e {
+        .BadCrc => true,
+        _ => false,
+    }
+}
+
+priv fn prop_zip_err_is_bad_local(e: zip.ZipError) -> bool {
+    match e {
+        .BadLocalHeader => true,
+        _ => false,
+    }
+}
+
+priv fn prop_zip_read_all_ok(raw: [u8]) -> bool {
+    try {
+        let arch: zip.ZipArchive = zip.open_zip(raw, 64u32, 131_072u64)?
+        let i: u64 = 0u64
+        while i < arch.entries.len() {
+            let _ = zip.read_entry(raw, arch.entries[i], 131_072u64, 1000u32)?
+            i += 1u64
+        }
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
+    if c == 0u64 {
+        let empty: [u8; 0] = []
+        let empty_rejected: bool = try {
+            let _ = zip.open_zip(empty, 32u32, 65536u64)?
+            false
+        } catch {
+            _ => true,
+        }
+        if !empty_rejected {
+            return .Some("open_zip accepted empty slice")
+        }
+        let unsafe_names: [str; 5] = ["", "../escape.txt", "/etc/passwd", "a\\b.txt", "C:/win.txt"]
+        let ui: u64 = 0u64
+        while ui < 5u64 {
+            let ubytes: [u8] = unsafe_names[ui]
+            if zip.is_safe_rel_path(ubytes) {
+                return .Some("is_safe_rel_path accepted unsafe path '${unsafe_names[ui]}'")
+            }
+            ui += 1u64
+        }
+        let uw: zip.ZipWriter = zip.ZipWriter.new()
+        let payload: [u8; 1] = [65u8]
+        let writer_rejected: bool = try {
+            zip.ZipWriter.add_file(mut uw, "../escape.txt", payload, false)?
+            false
+        } catch {
+            _ => true,
+        }
+        if !writer_rejected {
+            return .Some("ZipWriter accepted traversal path")
+        }
+    }
+
+    let n_files: u64 = prop_rng_range(mut rng, 1u64, 4u64)
+    let specs: Vec<PropZipFileSpec> = Vec.with_capacity<PropZipFileSpec>(n_files)
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let fi: u64 = 0u64
+    while fi < n_files {
+        let min_len: u64 = if fi == 0u64 { 4u64 } else { 0u64 }
+        let flen: u64 = prop_rng_range(mut rng, min_len, 65u64)
+        let fdata: Vec<u8> = prop_rng_bytes(mut rng, flen)
+        let fname: str = "dir_${fi}/f_${c}_${fi}.bin"
+        let compress: bool = (prop_splitmix_next(mut rng) & 1u64) == 1u64
+        let added: bool = try {
+            zip.ZipWriter.add_file(mut zw, fname, fdata.view_of(), compress)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !added {
+            return .Some("ZipWriter.add_file failed on valid entry ${fname}")
+        }
+        specs.push(PropZipFileSpec { name: move fname, data: move fdata })
+        fi += 1u64
+    }
+    let archive: Vec<u8> = zip.ZipWriter.finish(move zw)
+    let raw: [u8] = archive.view_of()
+
+    // Valid round-trip check.
+    let parsed: zip.ZipArchive = try {
+        zip.open_zip(raw, 64u32, 131_072u64)?
+    } catch {
+        _ => return .Some("open_zip rejected valid archive"),
+    }
+    if parsed.entries.len() != n_files {
+        return .Some("zip entry count mismatch")
+    }
+    let ci: u64 = 0u64
+    while ci < n_files {
+        match zip.find_entry(raw, parsed, specs[ci].name) {
+            .Some(idx) => {
+                let got: Vec<u8> = try {
+                    zip.read_entry(raw, parsed.entries[idx], 131_072u64, 1000u32)?
+                } catch {
+                    _ => return .Some("read_entry failed on valid entry ${specs[ci].name}"),
+                }
+                if !std.bytes.eq(got.view_of(), specs[ci].data.view_of()) {
+                    return .Some("zip round-trip payload mismatch for ${specs[ci].name}")
+                }
+            },
+            .None => return .Some("find_entry missed ${specs[ci].name}"),
+        }
+        ci += 1u64
+    }
+
+    // Truncation at random cut in 0..archive.len() must fail open_zip.
+    let cut: u64 = prop_rng_range(mut rng, 0u64, archive.len())
+    let trunc_rejected: bool = try {
+        let _ = zip.open_zip(raw[0u64..cut], 64u32, 131_072u64)?
+        false
+    } catch {
+        _ => true,
+    }
+    if !trunc_rejected {
+        return .Some("open_zip accepted truncated archive (${cut}/${archive.len()})")
+    }
+
+    // Corrupt EOCD signature (last 22 bytes, offset 0..4) must fail open_zip.
+    let bad_eocd: Vec<u8> = archive.clone()
+    let eocd_off: u64 = archive.len() - 22u64
+    let eo_flip: u64 = eocd_off + prop_rng_range(mut rng, 0u64, 4u64)
+    bad_eocd[eo_flip] = bad_eocd[eo_flip] ^ prop_rng_nonzero_u8(mut rng)
+    let eocd_rejected: bool = try {
+        let _ = zip.open_zip(bad_eocd.view_of(), 64u32, 131_072u64)?
+        false
+    } catch {
+        _ => true,
+    }
+    if !eocd_rejected {
+        return .Some("open_zip accepted corrupted EOCD signature")
+    }
+
+    // Corrupt Central Directory CRC-32 only -> local/CD mismatch returns BadLocalHeader.
+    let cd_off: u64 = std.bytes.load_u32_le(raw, eocd_off + 16u64).to_u64()
+    let crc_lane: u64 = prop_rng_range(mut rng, 0u64, 4u64)
+    let crc_mask: u8 = prop_rng_nonzero_u8(mut rng)
+    let bad_cd_crc: Vec<u8> = archive.clone()
+    bad_cd_crc[cd_off + 16u64 + crc_lane] = bad_cd_crc[cd_off + 16u64 + crc_lane] ^ crc_mask
+    let cd_crc_rejected: bool = try {
+        let a2: zip.ZipArchive = zip.open_zip(bad_cd_crc.view_of(), 64u32, 131_072u64)?
+        let _ = zip.read_entry(bad_cd_crc.view_of(), a2.entries[0u64], 131_072u64, 1000u32)?
+        false
+    } catch {
+        e => prop_zip_err_is_bad_local(e),
+    }
+    if !cd_crc_rejected {
+        return .Some("corrupted CD-only CRC-32 did not fail with BadLocalHeader")
+    }
+
+    // Corrupt matching CD and local header CRC-32 of entry 0 -> read_entry fails with BadCrc.
+    let bad_both_crc: Vec<u8> = bad_cd_crc.clone()
+    let lh_crc_off: u64 = parsed.entries[0u64].local_hdr_off + 14u64 + crc_lane
+    bad_both_crc[lh_crc_off] = bad_both_crc[lh_crc_off] ^ crc_mask
+    let crc_rejected: bool = try {
+        let a3: zip.ZipArchive = zip.open_zip(bad_both_crc.view_of(), 64u32, 131_072u64)?
+        let _ = zip.read_entry(bad_both_crc.view_of(), a3.entries[0u64], 131_072u64, 1000u32)?
+        false
+    } catch {
+        e => prop_zip_err_is_bad_crc(e),
+    }
+    if !crc_rejected {
+        return .Some("corrupted matching CD+local CRC-32 did not fail with BadCrc")
+    }
+
+    // Corrupt local header signature of entry 0 -> reading all entries must fail.
+    let bad_lh: Vec<u8> = archive.clone()
+    let lh_flip: u64 = prop_rng_range(mut rng, 0u64, 4u64)
+    bad_lh[lh_flip] = bad_lh[lh_flip] ^ prop_rng_nonzero_u8(mut rng)
+    if prop_zip_read_all_ok(bad_lh.view_of()) {
+        return .Some("corrupted local header signature was accepted")
+    }
+
+    // Corrupt payload byte inside entry 0 -> reading all entries must fail.
+    let e0: zip.ZipEntry = parsed.entries[0u64]
+    if e0.comp_size > 0u64 {
+        let lh_name_len: u64 = std.bytes.load_u16_le(raw, e0.local_hdr_off + 26u64).to_u64()
+        let lh_extra_len: u64 = std.bytes.load_u16_le(raw, e0.local_hdr_off + 28u64).to_u64()
+        let data_off: u64 = e0.local_hdr_off + 30u64 + lh_name_len + lh_extra_len
+        if data_off + e0.comp_size <= archive.len() {
+            let bad_pay: Vec<u8> = archive.clone()
+            let p_flip: u64 = data_off + prop_rng_range(mut rng, 0u64, e0.comp_size)
+            bad_pay[p_flip] = bad_pay[p_flip] ^ prop_rng_nonzero_u8(mut rng)
+            if prop_zip_read_all_ok(bad_pay.view_of()) {
+                return .Some("corrupted zip entry payload was accepted")
+            }
+        }
+    }
+
+    // Corrupt random garbage (with forged EOCD magic on even cases).
+    let glen: u64 = if (c & 1u64) == 0u64 {
+        prop_rng_range(mut rng, 22u64, 96u64)
+    } else {
+        prop_rng_range(mut rng, 1u64, 96u64)
+    }
+    let garbage: Vec<u8> = prop_rng_bytes(mut rng, glen)
+    if (c & 1u64) == 0u64 {
+        let g_eocd: u64 = glen - 22u64
+        garbage[g_eocd] = 0x50u8
+        garbage[g_eocd + 1u64] = 0x4Bu8
+        garbage[g_eocd + 2u64] = 0x05u8
+        garbage[g_eocd + 3u64] = 0x06u8
+        // Force non-zero disk number so the forged EOCD is guaranteed invalid.
+        garbage[g_eocd + 4u64] = 1u8
+    } else if glen >= 22u64 {
+        // Guard against an astronomically rare accidental EOCD magic match.
+        let s: u64 = 0u64
+        while s + 4u64 <= glen {
+            if garbage[s] == 0x50u8 && garbage[s + 1u64] == 0x4Bu8
+                && garbage[s + 2u64] == 0x05u8 && garbage[s + 3u64] == 0x06u8
+            {
+                garbage[s] = 0x51u8
+            }
+            s += 1u64
+        }
+    }
+    let garb_rejected: bool = try {
+        let _ = zip.open_zip(garbage.view_of(), 64u32, 131_072u64)?
+        false
+    } catch {
+        _ => true,
+    }
+    if !garb_rejected {
+        return .Some("open_zip accepted forged/random garbage (${glen} bytes)")
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Runner and formatters
+// ---------------------------------------------------------------------------
+
+priv fn prop_suite_name(idx: u64) -> str {
+    if idx == 0u64 { "pack" }
+    else if idx == 1u64 { "manifest" }
+    else if idx == 2u64 { "image" }
+    else if idx == 3u64 { "video" }
+    else if idx == 4u64 { "launcher" }
+    else { "zip" }
+}
+
+priv fn prop_run_single_suite(idx: u64, root_seed: u64, cases: u64) -> PropSuiteResult {
+    let rng: u64 = prop_stream_seed(root_seed, idx)
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let first_case: u64 = 0u64
+    let first_msg: str = ""
+
+    let c: u64 = 0u64
+    while c < cases {
+        let err_opt: Option<str> = if idx == 0u64 {
+            prop_pack_case(mut rng, c)
+        } else if idx == 1u64 {
+            prop_manifest_case(mut rng, c)
+        } else if idx == 2u64 {
+            prop_image_case(mut rng, c)
+        } else if idx == 3u64 {
+            prop_video_case(mut rng, c)
+        } else if idx == 4u64 {
+            prop_launcher_case(mut rng, c)
+        } else {
+            prop_zip_case(mut rng, c)
+        }
+        match err_opt {
+            .None => { passed += 1u64 },
+            .Some(msg) => {
+                if failed == 0u64 {
+                    first_case = c
+                    first_msg = move msg
+                }
+                failed += 1u64
+            },
+        }
+        c += 1u64
+    }
+
+    PropSuiteResult {
+        name: prop_suite_name(idx),
+        ok: failed == 0u64,
+        cases: cases,
+        passed: passed,
+        failed: failed,
+        elapsed_ms: 0.0f64,
+        first_failure_case: first_case,
+        first_failure: move first_msg,
+    }
+}
+
+priv fn prop_assemble_report(
+    seed: u64,
+    cases: u64,
+    move suites: Vec<PropSuiteResult>,
+    elapsed_ms: f64,
+) -> PropReport {
+    let total_cases: u64 = 0u64
+    let total_failed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < suites.len() {
+        total_cases += suites[i].cases
+        total_failed += suites[i].failed
+        i += 1u64
+    }
+    PropReport {
+        ok: total_failed == 0u64,
+        seed: seed,
+        seed_hex: format_prop_seed_hex(seed),
+        cases_per_suite: cases,
+        total_cases: total_cases,
+        failed: total_failed,
+        elapsed_ms: elapsed_ms,
+        suites: move suites,
+    }
+}
+
+/// Runs all deterministic property suites for `seed` with `cases` iterations per suite.
+///
+/// Pure helper with zero OS service requirements (`elapsed_ms` fields remain `0.0`).
+pub fn run_prop_suites(seed: u64, cases: u64) -> PropReport {
+    let suites: Vec<PropSuiteResult> = Vec.with_capacity<PropSuiteResult>(PROP_SUITE_COUNT)
+    let i: u64 = 0u64
+    while i < PROP_SUITE_COUNT {
+        suites.push(prop_run_single_suite(i, seed, cases))
+        i += 1u64
+    }
+    prop_assemble_report(seed, cases, move suites, 0.0f64)
+}
+
+priv fn prop_run_suites_timed(seed: u64, cases: u64) -> PropReport needs { std.sys.Clock } {
+    let t_all0: u64 = std.sys.Clock.now()
+    let suites: Vec<PropSuiteResult> = Vec.with_capacity<PropSuiteResult>(PROP_SUITE_COUNT)
+    let i: u64 = 0u64
+    while i < PROP_SUITE_COUNT {
+        let t0: u64 = std.sys.Clock.now()
+        let res: PropSuiteResult = prop_run_single_suite(i, seed, cases)
+        let t1: u64 = std.sys.Clock.now()
+        res.elapsed_ms = prop_ns_to_ms(t0, t1)
+        suites.push(move res)
+        i += 1u64
+    }
+    let t_all1: u64 = std.sys.Clock.now()
+    prop_assemble_report(seed, cases, move suites, prop_ns_to_ms(t_all0, t_all1))
+}
+
+/// Formats `report` as compact RFC 8259 JSON with `ok`, `seed`, `seed_hex`,
+/// `cases_per_suite`, `suites`, `total_cases`, `failed`, and `elapsed_ms`.
+pub fn format_prop_json(report: PropReport) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + report.suites.len() * 128u64)
+    jb.push_str("{\"ok\":")
+    jb.push_str(if report.ok { "true" } else { "false" })
+    jb.push_str(",\"seed\":")
+    jb.push_u64(report.seed)
+    jb.push_str(",\"seed_hex\":")
+    json_push_str(mut jb, report.seed_hex)
+    jb.push_str(",\"cases_per_suite\":")
+    jb.push_u64(report.cases_per_suite)
+    jb.push_str(",\"suites\":[")
+    let i: u64 = 0u64
+    while i < report.suites.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        jb.push_str("{\"name\":")
+        json_push_str(mut jb, report.suites[i].name)
+        jb.push_str(",\"ok\":")
+        jb.push_str(if report.suites[i].ok { "true" } else { "false" })
+        jb.push_str(",\"cases\":")
+        jb.push_u64(report.suites[i].cases)
+        jb.push_str(",\"passed\":")
+        jb.push_u64(report.suites[i].passed)
+        jb.push_str(",\"failed\":")
+        jb.push_u64(report.suites[i].failed)
+        jb.push_str(",\"elapsed_ms\":")
+        json_push_f64(mut jb, report.suites[i].elapsed_ms, 3u8)
+        jb.push_str(",\"first_failure\":")
+        if report.suites[i].ok {
+            jb.push_str("null")
+        } else {
+            json_push_str(mut jb, "case ${report.suites[i].first_failure_case}: ${report.suites[i].first_failure}")
+        }
+        jb.push_byte('}')
+        i += 1u64
+    }
+    jb.push_str("],\"total_cases\":")
+    jb.push_u64(report.total_cases)
+    jb.push_str(",\"failed\":")
+    jb.push_u64(report.failed)
+    jb.push_str(",\"elapsed_ms\":")
+    json_push_f64(mut jb, report.elapsed_ms, 3u8)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+/// Formats `report` as a concise human-readable multi-line summary.
+pub fn format_prop_text(report: PropReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let status: str = if report.ok { "PASS" } else { "FAIL" }
+    let passed_total: u64 = report.total_cases - report.failed
+    b.push_str("marrow prop: ")
+    b.push_str(status)
+    b.push_str(" (")
+    b.push_u64(passed_total)
+    b.push_byte('/')
+    b.push_u64(report.total_cases)
+    b.push_str(" cases, ")
+    b.push_u64(report.failed)
+    b.push_str(" failed, seed ")
+    b.push_str(report.seed_hex)
+    b.push_str(", ")
+    b.push_str(fmt_f64_3(report.elapsed_ms))
+    b.push_str(" ms)\n")
+    let i: u64 = 0u64
+    while i < report.suites.len() {
+        let tag: str = if report.suites[i].ok { "PASS" } else { "FAIL" }
+        b.push_str("  [")
+        b.push_str(tag)
+        b.push_str("] ")
+        let nm: str = report.suites[i].name
+        b.push_str(nm)
+        let pad: u64 = if nm.len() < 10u64 { 10u64 - nm.len() } else { 1u64 }
+        let p: u64 = 0u64
+        while p < pad {
+            b.push_byte(' ')
+            p += 1u64
+        }
+        b.push_u64(report.suites[i].passed)
+        b.push_byte('/')
+        b.push_u64(report.suites[i].cases)
+        b.push_str("  (")
+        b.push_str(fmt_f64_3(report.suites[i].elapsed_ms))
+        b.push_str(" ms)\n")
+        if !report.suites[i].ok {
+            b.push_str("         case ")
+            b.push_u64(report.suites[i].first_failure_case)
+            b.push_str(": ")
+            b.push_str(report.suites[i].first_failure)
+            b.push_byte('\n')
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn prop_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]")
+    out_line("  --seed <N|0xHEX>  64-bit SplitMix64 seed (default: 0x6D6172726F77)")
+    out_line("  --cases <N>       cases per property suite in 1..=1000000 (default: 100)")
+    out_line("  --json            emit compact RFC 8259 JSON output")
+    out_line("  -h, --help        show this help message")
+}
+
+priv fn cmd_prop(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let opts: PropOptions = match parse_prop_args(args) {
+        .Ok { value } => value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        prop_print_usage()
+        return 0u8
+    }
+
+    let report: PropReport = prop_run_suites_timed(opts.seed, opts.cases)
+    if opts.as_json {
+        out_line(format_prop_json(report))
+    } else {
+        out_str(format_prop_text(report))
+    }
+    if report.ok { 0u8 } else { 1u8 }
+}
