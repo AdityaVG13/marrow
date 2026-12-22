@@ -9,7 +9,7 @@ const MARROW_STEPS = ["Vanilla", "marrow-agent", "BLAKE3-verified .clot"] as con
 const ERAS = [
   { version: "1.21.1", status: "Live", tone: "ok" },
   { version: "26.1.2", status: "Live", tone: "ok" },
-  { version: "1.7.10", status: "Boot verified · parity in progress", tone: "warn" },
+  { version: "1.7.10", status: "10/10 cold-start verified · parity in progress", tone: "ok" },
 ] as const;
 
 export function StackCompareBeat() {

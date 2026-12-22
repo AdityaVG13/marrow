@@ -987,7 +987,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 5,
     name: "Tooling & Kits",
-    role: "Single native CLI (25 commands), headless agent/MCP driver, vanilla stone UI kit, and studio inspector kit.",
+    role: "Single native CLI (27 commands), headless agent/MCP driver, vanilla stone UI kit, and studio inspector kit.",
     ceiling: "Depends on Tiers 0..4",
     packages: ["agent", "kit_studio", "kit_vanilla", "cli"],
   },

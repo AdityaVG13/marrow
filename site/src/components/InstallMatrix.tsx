@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { getInstallCommand, type McVersion, type OsId } from "../data/siteData";
 import { highlightCode } from "../lib/highlight";
 import { Link } from "../lib/router";
@@ -26,29 +26,45 @@ interface InstallEntry {
 
 function resolveInstallEntry(mc: McVersion, os: OsId): InstallEntry {
   const base = getInstallCommand(mc, os);
-  if (mc !== "1.7.10") {
-    return { mc, os, label: base.label, cmd: base.cmd };
-  }
-  const bootstrap =
-    os === "win"
-      ? "irm https://marrowmc.com/install.ps1 | iex"
-      : "curl -fsSL https://marrowmc.com/install.sh | sh";
-  const gameDir = os === "win" ? '"$env:TEMP\\marrow-1710"' : "/tmp/marrow-1710";
+  const fuseCmd = `marrow fuse --compile my-mod -o pack.clot --mc ${mc}`;
   return {
     mc,
     os,
     label: base.label,
-    cmd: [
-      bootstrap,
-      `marrow launch-plan --version 1.7.10 --game-dir ${gameDir}`,
-      `marrow arena-init --version 1.7.10 --game-dir ${gameDir}`,
-    ].join("\n"),
+    cmd: `${base.cmd}\n${fuseCmd}`,
   };
 }
 
+function moveTabIndex(key: string, idx: number, len: number): number | null {
+  if (key === "ArrowRight") return (idx + 1) % len;
+  if (key === "ArrowLeft") return (idx - 1 + len) % len;
+  if (key === "Home") return 0;
+  if (key === "End") return len - 1;
+  return null;
+}
+
 export function InstallMatrix() {
+  const uid = useId();
   const [mc, setMc] = useState<McVersion>("1.21.1");
   const [os, setOs] = useState<OsId>("win");
+  const mcRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const osRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const onMcKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const next = moveTabIndex(e.key, idx, VERSIONS.length);
+    if (next === null) return;
+    e.preventDefault();
+    setMc(VERSIONS[next].id);
+    mcRefs.current[next]?.focus();
+  };
+
+  const onOsKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const next = moveTabIndex(e.key, idx, OSES.length);
+    if (next === null) return;
+    e.preventDefault();
+    setOs(OSES[next].id);
+    osRefs.current[next]?.focus();
+  };
 
   useEffect(() => {
     const ua = navigator.userAgent.toLowerCase();
@@ -80,35 +96,55 @@ export function InstallMatrix() {
     <div className="install-block">
       <div className="install-controls">
         <div className="tabs" role="tablist" aria-label="Minecraft version">
-          {VERSIONS.map((v) => (
-            <button
-              key={v.id}
-              type="button"
-              role="tab"
-              className="tab mono tnum"
-              aria-selected={mc === v.id}
-              data-active={mc === v.id}
-              onClick={() => setMc(v.id)}
-            >
-              {v.label}
-            </button>
-          ))}
+          {VERSIONS.map((v, idx) => {
+            const selected = mc === v.id;
+            return (
+              <button
+                key={v.id}
+                ref={(el) => {
+                  mcRefs.current[idx] = el;
+                }}
+                id={`${uid}-mc-${v.id}`}
+                type="button"
+                role="tab"
+                className="tab mono tnum"
+                tabIndex={selected ? 0 : -1}
+                aria-selected={selected}
+                aria-controls={`${uid}-cmd`}
+                data-active={selected}
+                onClick={() => setMc(v.id)}
+                onKeyDown={(e) => onMcKeyDown(e, idx)}
+              >
+                {v.label}
+              </button>
+            );
+          })}
         </div>
 
         <div className="tabs" role="tablist" aria-label="Operating system">
-          {OSES.map((o) => (
-            <button
-              key={o.id}
-              type="button"
-              role="tab"
-              className="tab"
-              aria-selected={os === o.id}
-              data-active={os === o.id}
-              onClick={() => setOs(o.id)}
-            >
-              {o.label}
-            </button>
-          ))}
+          {OSES.map((o, idx) => {
+            const selected = os === o.id;
+            return (
+              <button
+                key={o.id}
+                ref={(el) => {
+                  osRefs.current[idx] = el;
+                }}
+                id={`${uid}-os-${o.id}`}
+                type="button"
+                role="tab"
+                className="tab"
+                tabIndex={selected ? 0 : -1}
+                aria-selected={selected}
+                aria-controls={`${uid}-cmd`}
+                data-active={selected}
+                onClick={() => setOs(o.id)}
+                onKeyDown={(e) => onOsKeyDown(e, idx)}
+              >
+                {o.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -117,7 +153,7 @@ export function InstallMatrix() {
           <span className="code-lang">{active.label}</span>
           <CopyButton text={active.cmd} />
         </div>
-        <div className="code-stack">
+        <div id={`${uid}-cmd`} className="code-stack" role="tabpanel" aria-labelledby={`${uid}-mc-${mc} ${uid}-os-${os}`}>
           {entries.map((entry) => {
             const isActive = entry.mc === mc && entry.os === os;
             return (
@@ -152,16 +188,26 @@ export function InstallMatrix() {
               className={`install-note install-note-status ${isLegacy ? "is-legacy" : "is-hidden"}`}
               aria-hidden={!isLegacy || undefined}
             >
-              Title-screen boot and HUD screenshot verified live (Java 8); Prism auto-install and full mod parity in
-              progress.
+              10/10 cold-start 200 OK PNG captures verified (Java 8, fboEnable:true, zero Forge, clean exit 0 in
+              6.16 s). Writes Java 8 <code className="inline-code">-javaagent</code> flags only; full world parity
+              in progress.
             </span>
             <span
               className={`install-note install-note-status ${!isLegacy ? "" : "is-hidden"}`}
               aria-hidden={isLegacy || undefined}
             >
-              Standalone runtime live (Java 25). Requires git, the Blood compiler, and JDK 25 on PATH.
+              Standalone runtime live (Java 25, ARM64 Apple Silicon verified). Requires git, the Blood compiler,
+              and JDK 25 on PATH.
             </span>
           </div>
+
+          <span className="install-note">
+            Out-of-tree <code className="inline-code">marrow test</code> and{" "}
+            <code className="inline-code">marrow fuse</code> resolve the SDK via{" "}
+            <code className="inline-code">--sdk &lt;dir&gt;</code>,{" "}
+            <code className="inline-code">MARROW_SDK</code>, or the default path above. Add{" "}
+            <code className="inline-code">--include-c-tags</code> to embed conventional tags.
+          </span>
         </div>
 
         <Link href="/docs/quickstart" className="text-link">

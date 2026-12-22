@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { PIPELINE_METRICS } from "../data/benchmarks";
 import { SAMPLE_TEST_CODE } from "../data/siteData";
 import { highlightCode, type CodeLang } from "../lib/highlight";
@@ -60,8 +60,24 @@ const PIPELINE_STEPS = [
   },
 ] as const;
 
+const FUSE_CMD = "marrow fuse --compile my-mod -o pack.clot --mc 26.1.2";
+
 export function LiveReloadBeat() {
+  const uid = useId();
   const [tab, setTab] = useState<DevTab>("simhost");
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let next: number | null = null;
+    if (e.key === "ArrowRight") next = (idx + 1) % DEV_TABS.length;
+    else if (e.key === "ArrowLeft") next = (idx - 1 + DEV_TABS.length) % DEV_TABS.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = DEV_TABS.length - 1;
+    if (next === null) return;
+    e.preventDefault();
+    setTab(DEV_TABS[next].id);
+    tabRefs.current[next]?.focus();
+  };
 
   const highlighted = useMemo(
     () => DEV_TABS.map((entry) => ({ id: entry.id, html: highlightCode(entry.code, entry.lang) })),
@@ -75,17 +91,24 @@ export function LiveReloadBeat() {
       <div className="code-wrap reload-code">
         <div className="code-bar">
           <div className="whispers" role="tablist" aria-label="In-memory test examples">
-            {DEV_TABS.map((entry) => {
+            {DEV_TABS.map((entry, idx) => {
               const selected = entry.id === active.id;
               return (
                 <button
                   key={entry.id}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  id={`${uid}-tab-${entry.id}`}
                   type="button"
                   role="tab"
                   className="whisper"
+                  tabIndex={selected ? 0 : -1}
                   aria-selected={selected}
+                  aria-controls={`${uid}-panel-${entry.id}`}
                   data-active={selected}
                   onClick={() => setTab(entry.id)}
+                  onKeyDown={(e) => onTabKeyDown(e, idx)}
                 >
                   {entry.label}
                 </button>
@@ -104,6 +127,9 @@ export function LiveReloadBeat() {
             return (
               <pre
                 key={entry.id}
+                id={`${uid}-panel-${entry.id}`}
+                role="tabpanel"
+                aria-labelledby={`${uid}-tab-${entry.id}`}
                 className={`code-pre ${selected ? "" : "is-hidden"}`}
                 aria-hidden={!selected || undefined}
                 tabIndex={selected ? undefined : -1}
@@ -115,8 +141,11 @@ export function LiveReloadBeat() {
         </div>
 
         <p className="reload-foot tnum">
-          Pure <code className="inline-code">marrow.SimHost</code> unit tests run in &lt; 10 ms with{" "}
-          <code className="inline-code">@budget(max_heap_allocs: 0)</code>. No Minecraft boot required.
+          Run <code className="inline-code">marrow test my-mod</code> against{" "}
+          <code className="inline-code">marrow.SimHost</code> with{" "}
+          <code className="inline-code">@budget(max_heap_allocs: 0)</code> (auto-stages SDK via{" "}
+          <code className="inline-code">--sdk</code> or <code className="inline-code">MARROW_SDK</code>). No
+          Minecraft boot required.
         </p>
       </div>
 
@@ -143,12 +172,15 @@ export function LiveReloadBeat() {
         </ol>
 
         <div className="reload-payload">
-          <span className="reload-payload-row mono">
-            <span className="reload-payload-key">Ship</span>
-            <span className="reload-payload-val">marrow fuse --compile</span>
-          </span>
+          <div className="reload-payload-head">
+            <span className="reload-payload-row mono">
+              <span className="reload-payload-key">Ship</span>
+              <code className="reload-payload-val">{FUSE_CMD}</code>
+            </span>
+            <CopyButton text={FUSE_CMD} ariaLabel="Copy marrow fuse command" />
+          </div>
           <span className="reload-payload-cmd">
-            Emits self-contained .clot packs with embedded .bmod (DLL / dylib / so)
+            Supports --mc 1.7.10 | 1.21.1 | 26.1.2, --sdk &lt;dir&gt; (or MARROW_SDK), and --include-c-tags.
           </span>
         </div>
 

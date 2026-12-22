@@ -162,7 +162,7 @@ export function BenchPanel() {
           </dl>
 
           <p className="bench-card-foot">
-            RECEIPT_SUMMARY ({RECEIPT_COUNT} receipts) · asset_import.json · Win 11 x64
+            marrow_200mod.json · asset_import.json · {RECEIPT_COUNT} receipts · Win 11 x64
           </p>
         </article>
       </div>
@@ -205,9 +205,9 @@ export function BenchPanel() {
       <VesselParityStrip rows={VESSEL_PARITY_ROWS} />
 
       <p className="bench-footnote">
-        Standalone runtime is live on 1.21.1 and 26.1.2; 1.7.10 vanilla title-screen boot is verified live.
-        Vessel ships 10 native performance modules (109/109 unit tests), measured separately from Bloodstream
-        grading presets.
+        Standalone runtime is live on 1.21.1 and 26.1.2; 1.7.10 is verified at 10/10 cold-start 200 OK PNG
+        captures (fboEnable:true, zero Forge, zero traps, clean exit 0 in 6.16 s). Vessel ships 10 native
+        performance modules (109/109 unit tests), measured separately from Bloodstream grading presets.
       </p>
     </div>
   );

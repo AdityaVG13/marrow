@@ -125,9 +125,11 @@ function DemoWipeViewport({
         role="slider"
         tabIndex={0}
         aria-label={`Compare ${before.label} and ${after.label}. Drag or press arrow keys.`}
+        aria-orientation="horizontal"
         aria-valuemin={4}
         aria-valuemax={96}
         aria-valuenow={Math.round(split)}
+        aria-valuetext={`${Math.round(split)}% ${before.label}, ${100 - Math.round(split)}% ${after.label}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}

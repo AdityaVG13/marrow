@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { HERO_SLIDES } from "../data/siteData";
 import { useStore } from "../lib/store";
 import { LazyVideo } from "./LazyVideo";
@@ -6,6 +6,7 @@ import { LazyVideo } from "./LazyVideo";
 const SLIDE_DURATION_MS = 4500;
 
 export function HeroComparator() {
+  const uid = useId();
   const { playNonce } = useStore();
   const shellRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -146,6 +147,9 @@ export function HeroComparator() {
             return (
               <div
                 key={slide.id}
+                id={`${uid}-slide-${slide.id}`}
+                role="tabpanel"
+                aria-labelledby={`${uid}-tab-${slide.id}`}
                 className={`media-layer ${isActive ? "" : "is-hidden"}`}
                 aria-hidden={!isActive || undefined}
               >
@@ -185,11 +189,13 @@ export function HeroComparator() {
               ref={(el) => {
                 tabRefs.current[idx] = el;
               }}
+              id={`${uid}-tab-${slide.id}`}
               type="button"
               role="tab"
               tabIndex={isActive ? 0 : -1}
               className="hero-chapter"
               aria-selected={isActive}
+              aria-controls={`${uid}-slide-${slide.id}`}
               data-active={isActive || undefined}
               onClick={() => selectSlide(idx)}
               onKeyDown={(e) => onTabKeyDown(e, idx)}

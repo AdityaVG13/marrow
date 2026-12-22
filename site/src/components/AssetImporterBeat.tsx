@@ -103,7 +103,7 @@ export function AssetImporterBeat() {
               <span>PNG textures validated</span>
               <span className="bench-mini-meta">atlas + standalone sprites</span>
             </dt>
-            <dd className="tnum">2,788 · 0 failed PNGs</dd>
+            <dd className="tnum">2,788 valid</dd>
           </div>
           <div className="bench-kv-row">
             <dt>

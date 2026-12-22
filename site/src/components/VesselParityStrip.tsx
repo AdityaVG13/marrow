@@ -37,7 +37,7 @@ export function VesselParityStrip({ rows }: { rows: VesselParityRow[] }) {
           className="bench-parity-text"
           style={{ margin: 0, fontSize: 12, lineHeight: "18px", color: "var(--fg-3)" }}
         >
-          3-machine blood_bench FPS (Vanilla · NeoForge + Sodium · Marrow + Vessel): Pending on {machineList}
+          3-machine blood_bench FPS (Vanilla · NeoForge + Sodium · Marrow + Vessel): Pending hardware run on {machineList}
         </p>
       ) : (
         <div

@@ -1,10 +1,11 @@
 import { useId, useMemo, useState, type KeyboardEvent } from "react";
-import { TIER_DAG_LAYERS } from "../data/siteData";
+import { SITE_COUNTS, TIER_DAG_LAYERS } from "../data/siteData";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 import { StatusTag } from "./StatusTag";
 
 const DAG_EDGE_COUNT = 295;
+const TIER_COUNT_SUMMARY = TIER_DAG_LAYERS.map((layer) => layer.packages.length).join(" · ");
 
 export function ArchitectureTierBeat() {
   const baseId = useId();
@@ -54,7 +55,6 @@ export function ArchitectureTierBeat() {
         <div className="tier-dag-stats" style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <StatusTag tone="ok">{totalPackages} packages</StatusTag>
           <StatusTag tone="neutral">{DAG_EDGE_COUNT} edges</StatusTag>
-          <StatusTag tone="ok">0 cycles</StatusTag>
           <StatusTag tone="ok">0 upward deps</StatusTag>
           <span className="bench-parity-meta mono">Tier(dep) &lt; Tier(pkg)</span>
         </div>
@@ -185,7 +185,9 @@ export function ArchitectureTierBeat() {
             T{selected.tier} · {selected.name}
           </h3>
           <p className="bench-card-desc" style={{ marginTop: 6, marginBottom: 16 }}>
-            {selected.role}
+            {selected.tier === 5
+              ? selected.role.replace("(25 commands)", `(${SITE_COUNTS.cliCommands} commands)`)
+              : selected.role}
           </p>
 
           <dl className="bench-kv" style={{ margin: "0 0 18px" }}>
@@ -219,7 +221,7 @@ export function ArchitectureTierBeat() {
             >
               {selected.packages.map((pkg) => (
                 <li key={pkg}>
-                  <Link href="/api" className="cf-chip mono">
+                  <Link href={`/api?pkg=${encodeURIComponent(pkg)}`} className="cf-chip mono">
                     {pkg}
                   </Link>
                 </li>
@@ -229,10 +231,10 @@ export function ArchitectureTierBeat() {
 
           <div className="stack-foot" style={{ marginTop: "auto", paddingTop: 12, borderTop: "1px solid var(--line-weak)" }}>
             <span className="bench-card-foot tnum">
-              1 · 21 · 24 · 9 · 1 · 4 · 23 · 1 = {totalPackages} pkgs
+              {TIER_COUNT_SUMMARY} = {totalPackages} pkgs
             </span>
-            <Link href="/api" className="text-link">
-              <span>Inspect in /api</span>
+            <Link href={`/api?tier=${selected.tier}`} className="text-link">
+              <span>Inspect Tier {selected.tier} in /api</span>
               <IconArrowRight size={13} />
             </Link>
           </div>

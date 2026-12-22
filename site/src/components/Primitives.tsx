@@ -22,12 +22,8 @@ export function Keycap({ children }: { children: ReactNode }) {
   return <kbd className="kbd">{children}</kbd>;
 }
 
+export { StatusTag } from "./StatusTag";
 export type TagTone = "neutral" | "ink" | "ok" | "warn" | "danger" | "info" | "modeled";
-
-export function StatusTag({ tone = "neutral", children }: { tone?: TagTone; children: ReactNode }) {
-  const cls = tone === "neutral" ? "tag" : `tag tag-${tone}`;
-  return <span className={cls}>{children}</span>;
-}
 
 export function CopyButton({
   text,

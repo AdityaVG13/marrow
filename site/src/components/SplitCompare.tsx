@@ -226,15 +226,18 @@ export function SplitCompare({
         width: "100%",
         aspectRatio: `${width} / ${height}`,
         overflow: "hidden",
+        touchAction: "none",
       }}
       role="slider"
       tabIndex={active ? 0 : -1}
       data-dragging={dragging || undefined}
       aria-hidden={!active || undefined}
       aria-label={label}
+      aria-orientation="horizontal"
       aria-valuemin={minSplit}
       aria-valuemax={maxSplit}
       aria-valuenow={Math.round(split)}
+      aria-valuetext={`${Math.round(split)}% ${leftLabel}, ${100 - Math.round(split)}% ${rightLabel}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerEnd}

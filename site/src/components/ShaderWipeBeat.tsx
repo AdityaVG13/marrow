@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK } from "../data/siteData";
 import { useStore } from "../lib/store";
 import { LazyVideo } from "./LazyVideo";
@@ -17,7 +17,9 @@ const DRAWER_ALT =
   "Bloodstream in-game drawer displaying Off plus 30 built-in grading presets beside the standalone vanilla 26.1.2 sunset courtyard";
 
 export function ShaderWipeBeat() {
+  const uid = useId();
   const { stageMode, setStageMode, compareLook, setCompareLook } = useStore();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [mode, setMode] = useState<ShaderMode>("compare");
   const [drawerMounted, setDrawerMounted] = useState(false);
 
@@ -52,27 +54,50 @@ export function ShaderWipeBeat() {
   const isCompare = mode === "compare";
   const right = LOOK_BY_ID[compareLook] ?? COMPARE_LOOKS[0];
 
+  const onModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const nextIdx = e.key === "Home" ? 0 : e.key === "End" ? 1 : isCompare ? 1 : 0;
+      setMode(nextIdx === 0 ? "compare" : "drawer");
+      tabRefs.current[nextIdx]?.focus();
+    }
+  };
+
   return (
     <div ref={rootRef} className="stage-shell">
       <div className="stage-bar shader-bar">
         <div className="tabs" role="tablist" aria-label="Bloodstream preview mode">
           <button
+            ref={(el) => {
+              tabRefs.current[0] = el;
+            }}
+            id={`${uid}-tab-compare`}
             type="button"
             role="tab"
             className="tab"
+            tabIndex={isCompare ? 0 : -1}
             aria-selected={isCompare}
+            aria-controls={`${uid}-panel-compare`}
             data-active={isCompare}
             onClick={() => setMode("compare")}
+            onKeyDown={onModeKeyDown}
           >
             Compare
           </button>
           <button
+            ref={(el) => {
+              tabRefs.current[1] = el;
+            }}
+            id={`${uid}-tab-drawer`}
             type="button"
             role="tab"
             className="tab"
+            tabIndex={!isCompare ? 0 : -1}
             aria-selected={!isCompare}
+            aria-controls={`${uid}-panel-drawer`}
             data-active={!isCompare}
             onClick={() => setMode("drawer")}
+            onKeyDown={onModeKeyDown}
           >
             Drawer
           </button>
@@ -102,18 +127,28 @@ export function ShaderWipeBeat() {
 
       <div className="stage-frame">
         <div className="media-stack">
-          <SplitCompare
+          <div
+            id={`${uid}-panel-compare`}
+            role="tabpanel"
+            aria-labelledby={`${uid}-tab-compare`}
             className={`media-layer ${isCompare ? "" : "is-hidden"}`}
-            active={isCompare}
-            left={VANILLA_PANE}
-            rightLayers={rightLayers}
-            activeRightId={right.id}
-            leftLabel={VANILLA_LOOK.name}
-            rightLabel={`${right.name} · UBO preset`}
-            ariaLabel={`Compare ${VANILLA_LOOK.name} and ${right.name} built-in grading preset. Drag or press arrow keys.`}
-          />
+            aria-hidden={!isCompare || undefined}
+          >
+            <SplitCompare
+              active={isCompare}
+              left={VANILLA_PANE}
+              rightLayers={rightLayers}
+              activeRightId={right.id}
+              leftLabel={VANILLA_LOOK.name}
+              rightLabel={`${right.name} · UBO preset`}
+              ariaLabel={`Compare ${VANILLA_LOOK.name} and ${right.name} built-in grading preset. Drag or press arrow keys.`}
+            />
+          </div>
 
           <div
+            id={`${uid}-panel-drawer`}
+            role="tabpanel"
+            aria-labelledby={`${uid}-tab-drawer`}
             className={`media-layer ${isCompare ? "is-hidden" : ""}`}
             aria-hidden={isCompare || undefined}
           >

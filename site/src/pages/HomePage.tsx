@@ -131,13 +131,15 @@ export function HomePage() {
           <div className="sec-head">
             <div className="sec-head-row">
               <h2 className="sec-title">Clean-room shaderpack compiler.</h2>
-              <StatusTag tone="measured">4 packs verified</StatusTag>
+              <StatusTag tone="measured">416/416 glslang</StatusTag>
             </div>
             <p className="sec-sub">
               <code className="inline-code">packages/core/glsl</code> parses real OptiFine and
-              Iris <code className="inline-code">.zip</code> archives with recursive{" "}
-              <code className="inline-code">#include</code> expansion, option discovery, and
-              ping-pong <code className="inline-code">PassGraph</code> scheduling.
+              Iris <code className="inline-code">.zip</code> archives, schedules ping-pong{" "}
+              <code className="inline-code">PassGraph</code> masks, and upgrades stages to strict{" "}
+              <code className="inline-code">#version 330 core</code> and{" "}
+              <code className="inline-code">#version 410 core</code> with{" "}
+              <code className="inline-code">strip_layout_binding</code> for macOS Apple Silicon.
             </p>
           </div>
           <GlslCompilerBeat />
@@ -181,12 +183,14 @@ export function HomePage() {
           <div className="sec-head">
             <div className="sec-head-row">
               <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
-              <StatusTag tone="live">Live 1.7.10</StatusTag>
+              <StatusTag tone="live">10/10 on 1.7.10</StatusTag>
             </div>
             <p className="sec-sub">
-              One multi-release Java agent bridges Java 8 JNI on vanilla 1.7.10 and Java 25 FFM on
-              1.21.1 and 26.1.2 using verified <code className="inline-code">MVMAP</code> symbol
-              tables and zero Forge or LWJGL3ify.
+              One unified multi-release <code className="inline-code">host-core</code> JAR bridges{" "}
+              <code className="inline-code">--release 8</code> JNI on vanilla 1.7.10 and{" "}
+              <code className="inline-code">META-INF/versions/25</code> FFM on 1.21.1 and 26.1.2
+              using verified <code className="inline-code">MVMAP</code> tables and zero Forge or
+              LWJGL3ify.
             </p>
           </div>
           <ErasBeat />
@@ -249,7 +253,7 @@ export function HomePage() {
           <div className="sec-head">
             <div className="sec-head-row">
               <h2 className="sec-title">Test in milliseconds. Reload in place.</h2>
-              <StatusTag tone="measured">315 ms spike</StatusTag>
+              <StatusTag tone="measured">Hot-slot reload</StatusTag>
             </div>
             <p className="sec-sub">
               Run pure mod tests against <code className="inline-code">marrow.SimHost</code> with{" "}
@@ -267,7 +271,7 @@ export function HomePage() {
           <div className="sec-head">
             <div className="sec-head-row">
               <h2 className="sec-title">Explicit capabilities. Isolated crashes.</h2>
-              <StatusTag tone="neutral">11 services</StatusTag>
+              <StatusTag tone="neutral">11 v2 services</StatusTag>
             </div>
             <p className="sec-sub">
               Every mod runs inside a narrow lexical capability sandbox. If one mod traps, Marrow
@@ -341,7 +345,7 @@ export function HomePage() {
             </div>
             <p className="sec-sub">
               10,000-machine CSR transfer tick in 35.56 µs with 0 B heap allocation, 1.42 MiB core
-              runtime, and 0.631 ms 200-mod offline fuse. Unmeasured Vessel FPS stays queued below.
+              runtime, and 0.631 ms 200-mod offline fuse. Unmeasured Vessel FPS is pending hardware run below.
             </p>
           </div>
           <BenchPanel />

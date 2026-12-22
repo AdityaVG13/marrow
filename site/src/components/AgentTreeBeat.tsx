@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { AGENT_UI_TREE_NODES, SHOWCASE_DIFF_RECEIPT, type AgentUiTreeNode } from "../data/siteData";
 import { highlightCode } from "../lib/highlight";
 import { CopyButton } from "./Primitives";
@@ -26,8 +26,20 @@ function boxZIndex(node: AgentUiTreeNode, isActive: boolean): number {
   return node.role === "panel" ? 2 : 3;
 }
 
+function resolveNodeCommand(node: AgentUiTreeNode): string {
+  if (node.command.startsWith("marrow drive tree --filter ")) {
+    return "marrow drive tree --json";
+  }
+  if (node.command.startsWith("marrow drive act type ")) {
+    return `marrow drive act click ${node.id}`;
+  }
+  return node.command;
+}
+
 export function AgentTreeBeat() {
+  const uid = useId();
   const [mode, setMode] = useState<AgentMode>("tree");
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [selectedId, setSelectedId] = useState<string>(
     () => AGENT_UI_TREE_NODES.find((n) => n.id === "theme_toggle")?.id ?? AGENT_UI_TREE_NODES[0]?.id ?? ""
   );
@@ -37,7 +49,17 @@ export function AgentTreeBeat() {
 
   const activeId = hoveredId ?? selectedId;
   const activeNode = AGENT_UI_TREE_NODES.find((n) => n.id === activeId) ?? AGENT_UI_TREE_NODES[0];
+  const activeCommand = activeNode ? resolveNodeCommand(activeNode) : "";
   const isTree = mode === "tree";
+
+  const onModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const nextIdx = e.key === "Home" ? 0 : e.key === "End" ? 1 : isTree ? 1 : 0;
+      setMode(nextIdx === 0 ? "tree" : "diff");
+      tabRefs.current[nextIdx]?.focus();
+    }
+  };
 
   const changedPct = ((SHOWCASE_DIFF_RECEIPT.changedPixels / SHOWCASE_DIFF_RECEIPT.totalPixels) * 100).toFixed(2);
 
@@ -46,22 +68,36 @@ export function AgentTreeBeat() {
       <div className="stage-bar agent-stage-bar">
         <div className="tabs agent-stage-tabs" role="tablist" aria-label="AI agent inspection mode">
           <button
+            ref={(el) => {
+              tabRefs.current[0] = el;
+            }}
+            id={`${uid}-tab-tree`}
             type="button"
             role="tab"
             className="tab"
+            tabIndex={isTree ? 0 : -1}
             aria-selected={isTree}
+            aria-controls={`${uid}-panel-tree`}
             data-active={isTree}
             onClick={() => setMode("tree")}
+            onKeyDown={onModeKeyDown}
           >
             Semantic UI tree
           </button>
           <button
+            ref={(el) => {
+              tabRefs.current[1] = el;
+            }}
+            id={`${uid}-tab-diff`}
             type="button"
             role="tab"
             className="tab"
+            tabIndex={!isTree ? 0 : -1}
             aria-selected={!isTree}
+            aria-controls={`${uid}-panel-diff`}
             data-active={!isTree}
             onClick={() => setMode("diff")}
+            onKeyDown={onModeKeyDown}
           >
             5x pixel diff
           </button>
@@ -77,7 +113,7 @@ export function AgentTreeBeat() {
       </div>
 
       {isTree && activeNode ? (
-        <div className="agent-stage-grid reload-split">
+        <div id={`${uid}-panel-tree`} role="tabpanel" aria-labelledby={`${uid}-tab-tree`} className="agent-stage-grid reload-split">
           <div className="agent-stage-visual" style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
             <div
               className="stage-frame agent-stage-frame"
@@ -157,10 +193,14 @@ export function AgentTreeBeat() {
 
             <div className="code-wrap agent-stage-cmd">
               <div className="code-bar">
-                <code className="code-lang" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {activeNode.command}
+                <code
+                  className="code-lang"
+                  style={{ minWidth: 0, flex: "1 1 auto", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  title={activeCommand}
+                >
+                  {activeCommand}
                 </code>
-                <CopyButton text={activeNode.command} ariaLabel={`Copy command for ${activeNode.id}`} />
+                <CopyButton text={activeCommand} ariaLabel={`Copy command for ${activeNode.id}`} />
               </div>
               <pre className="code-pre" style={{ padding: "12px 14px", fontSize: 12, lineHeight: 1.6 }}>
                 <code dangerouslySetInnerHTML={{ __html: mcpHtml }} />
@@ -246,7 +286,7 @@ export function AgentTreeBeat() {
           </div>
         </div>
       ) : (
-        <div className="agent-stage-diff" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div id={`${uid}-panel-diff`} role="tabpanel" aria-labelledby={`${uid}-tab-diff`} className="agent-stage-diff" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <SplitCompare
             framed
             left={BASELINE_MEDIA}
@@ -266,7 +306,7 @@ export function AgentTreeBeat() {
                 <span className="is-strong mono tnum" style={{ fontSize: 14 }}>
                   MAE {SHOWCASE_DIFF_RECEIPT.maePct.toFixed(5)}%
                 </span>
-                <span className="bench-mini-meta">Gate threshold {SHOWCASE_DIFF_RECEIPT.thresholdPct}%</span>
+                <span className="bench-mini-meta">Same-theme CI gate {SHOWCASE_DIFF_RECEIPT.thresholdPct}%</span>
               </div>
               <div className="bench-mini-row">
                 <span className="bench-mini-meta">Changed pixels</span>
