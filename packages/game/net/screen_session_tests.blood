@@ -1269,3 +1269,53 @@ test "jei_transfer_v1_truncation_and_reserved_bits_keep_cursor" {
         base_idx += 1u8
     }
 }
+
+test "screen_session_bump_rev_saturates_to_match_sync_state" {
+    let schema: SyncSchema = SyncSchema.new()
+    let f_val: SyncI64 = schema.add_i64("value")?
+    let pid: u64 = 77u64
+    let table: ScreenSessionTable = ScreenSessionTable.new()
+    let opened: ScreenSession = table.open(pid, 1u32, 0i32, 4i32, 64i32, 8i32, schema.schema_hash)?
+
+    let .Some(slot) = ss_find_bucket(table, pid) else { assert false; return }
+    let idx: u64 = table.buckets[slot].to_u64()
+    table.sessions[idx].revision = std.u32.MAX - 1u32
+
+    let srv: SyncState = SyncState.new(schema, opened.screen_id, std.u32.MAX - 1u32)
+    let cli: SyncState = SyncState.new(schema, opened.screen_id, std.u32.MAX - 1u32)
+
+    assert table.bump_rev(pid) == std.u32.MAX
+    assert srv.bump_rev() == std.u32.MAX
+    let _: bool = srv.set_i64(f_val, 100i64)
+    let w: BitWriter = BitWriter.new()
+    assert encode_screen_sync_s2c(pid, mut srv, false, mut w) == 1u32
+    let r1: BitReader = BitReader.new(w.flush_view())
+    assert decode_screen_sync_s2c(schema, pid, mut cli, mut r1) == SyncErr.Ok
+    assert cli.screen_rev == std.u32.MAX && cli.get_i64(f_val) == 100i64
+
+    // Next same-screen bump stays saturated at u32.MAX and does not wrap to 1.
+    let next_sess_rev: u32 = table.bump_rev(pid)
+    let next_sync_rev_val: u32 = srv.bump_rev()
+    assert next_sess_rev == std.u32.MAX
+    assert next_sync_rev_val == std.u32.MAX
+    srv.screen_rev = next_sess_rev
+    let _: bool = srv.set_i64(f_val, 250i64)
+    w.clear()
+    assert encode_screen_sync_s2c(pid, mut srv, false, mut w) == 1u32
+    let r2: BitReader = BitReader.new(w.flush_view())
+    assert decode_screen_sync_s2c(schema, pid, mut cli, mut r2) == SyncErr.Ok
+    assert cli.screen_rev == std.u32.MAX && cli.get_i64(f_val) == 250i64
+
+    assert table.validate_c2s(pid, opened.screen_id, std.u32.MAX, true) == SessionErr.Ok
+    assert table.validate_c2s(pid, opened.screen_id, 1u32, true) == SessionErr.StaleRevision
+    assert table.validate_c2s(pid, opened.screen_id, std.u32.MAX - 1u32, true) == SessionErr.StaleRevision
+
+    // Older revisions remain rejected atomically.
+    let stale_srv: SyncState = SyncState.new(schema, opened.screen_id, 1u32)
+    let _: bool = stale_srv.set_i64(f_val, 999i64)
+    w.clear()
+    assert encode_screen_sync_s2c(pid, mut stale_srv, false, mut w) == 1u32
+    let r_stale: BitReader = BitReader.new(w.flush_view())
+    assert decode_screen_sync_s2c(schema, pid, mut cli, mut r_stale) == SyncErr.StaleRevision
+    assert r_stale.bit_pos() == 0u64 && cli.get_i64(f_val) == 250i64
+}

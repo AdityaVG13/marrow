@@ -2122,3 +2122,113 @@ test "nbt depth cap 32, empty-list element tags, and raw signaling NaN bit prese
     assert sdoc.nodes[(sdoc.get_field(sdoc.root, "d") ?? NO_NODE).to_u64()].data == 0xFFF0_0000_0000_0001u64
     assert std.bytes.eq(encode_nbt(sdoc).view_of(), snan_wire.view_of())
 }
+
+priv fn make_repeated_byte_str(ch: u8, count: u64, suffix: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count + suffix.len())
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    if suffix.len() > 0u64 {
+        b.push_bytes(suffix)
+    }
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+test "nbt rejects oversized mutf8 compound names while keeping string value clamping" {
+    let k_base: str = make_repeated_byte_str('a', 65534u64, [])
+    let k_nul_over: str = make_repeated_byte_str('a', 65534u64, [0u8])
+    let k_nul_fit: str = make_repeated_byte_str('a', 65533u64, [0u8])
+    let k_ascii_fit: str = make_repeated_byte_str('b', 65535u64, [])
+    let k_ascii_over: str = make_repeated_byte_str('b', 65536u64, [])
+
+    let em_fit_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(43688u64)
+    let ei: u64 = 0u64
+    while ei < 10922u64 {
+        em_fit_b.push_str("🌍")
+        ei += 1u64
+    }
+    let k_em_fit: str = std.text.from_utf8_slice(em_fit_b.view_of()) ?? ""
+    em_fit_b.push_str("🌍")
+    let k_em_over: str = std.text.from_utf8_slice(em_fit_b.view_of()) ?? ""
+
+    let doc: NbtDoc = NbtDoc.new()
+    assert doc.put_int(doc.root, k_base, 10i32) != NO_NODE
+    assert doc.put_int(doc.root, k_nul_over, 20i32) == NO_NODE
+    let extra: u32 = doc.new_int(30i32)
+    assert !doc.put_child(doc.root, k_nul_over, extra)
+    assert !doc.put_child(doc.root, k_ascii_over, extra)
+    assert !doc.put_child(doc.root, k_em_over, extra)
+    assert doc.compound_len(doc.root) == 1u32
+    assert doc.get_field(doc.root, k_nul_over).is_none()
+
+    assert doc.put_int(doc.root, k_nul_fit, 40i32) != NO_NODE
+    assert doc.put_int(doc.root, k_ascii_fit, 50i32) != NO_NODE
+    assert doc.put_int(doc.root, k_em_fit, 60i32) != NO_NODE
+    // String values still clamp instead of being rejected.
+    assert doc.put_string(doc.root, "val", k_nul_over) != NO_NODE
+    assert doc.compound_len(doc.root) == 5u32
+
+    let wire: Vec<u8> = encode_nbt(doc)
+    let dec: NbtDoc = decode_nbt(wire.view_of(), 16u32, 32u32)?
+    assert dec.compound_len(dec.root) == 5u32
+    assert dec.as_i64(dec.get_field(dec.root, k_base) ?? NO_NODE) == .Some(10i64)
+    assert dec.as_i64(dec.get_field(dec.root, k_nul_fit) ?? NO_NODE) == .Some(40i64)
+    assert dec.as_i64(dec.get_field(dec.root, k_ascii_fit) ?? NO_NODE) == .Some(50i64)
+    assert dec.as_i64(dec.get_field(dec.root, k_em_fit) ?? NO_NODE) == .Some(60i64)
+    assert dec.get_field(dec.root, k_nul_over).is_none()
+    if dec.as_str_bytes(dec.get_field(dec.root, "val") ?? NO_NODE) is .Some(vb) {
+        assert vb.len() == 65534u64 && vb[65533u64] == 'a'
+    } else {
+        assert false
+    }
+
+    // SNBT rejects oversized quoted (escaped NUL, raw NUL, emoji) and unquoted compound keys.
+    let s_fit: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65548u64)
+    s_fit.push_str("{\"")
+    s_fit.push_str(k_nul_fit)
+    s_fit.push_str("\":1}")
+    let s_fit_str: str = std.text.from_utf8_slice(s_fit.view_of()) ?? ""
+    let sdoc_fit: NbtDoc = parse_snbt(s_fit_str)?
+    assert sdoc_fit.as_i64(sdoc_fit.get_field(sdoc_fit.root, k_nul_fit) ?? NO_NODE) == .Some(1i64)
+
+    let s_esc_over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65552u64)
+    s_esc_over.push_str("{\"")
+    s_esc_over.push_str(k_base)
+    s_esc_over.push_str("\\u0000\":1}")
+    let s_esc_over_str: str = std.text.from_utf8_slice(s_esc_over.view_of()) ?? ""
+    assert snbt_err_of(s_esc_over_str, 16u32, 32u32) == .Some(NbtError.BadSnbt)
+
+    let s_em_over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(43704u64)
+    s_em_over.push_str("{\"")
+    s_em_over.push_str(k_em_over)
+    s_em_over.push_str("\":1}")
+    let s_em_over_str: str = std.text.from_utf8_slice(s_em_over.view_of()) ?? ""
+    assert snbt_err_of(s_em_over_str, 16u32, 32u32) == .Some(NbtError.BadSnbt)
+
+    let s_unq_over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65544u64)
+    s_unq_over.push_byte('{')
+    s_unq_over.push_str(k_ascii_over)
+    s_unq_over.push_str(":1}")
+    let s_unq_over_str: str = std.text.from_utf8_slice(s_unq_over.view_of()) ?? ""
+    assert snbt_err_of(s_unq_over_str, 16u32, 32u32) == .Some(NbtError.BadSnbt)
+
+    let s_unq_fit: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65544u64)
+    s_unq_fit.push_byte('{')
+    s_unq_fit.push_str(k_ascii_fit)
+    s_unq_fit.push_str(":2}")
+    let s_unq_fit_str: str = std.text.from_utf8_slice(s_unq_fit.view_of()) ?? ""
+    let sdoc_unq: NbtDoc = parse_snbt(s_unq_fit_str)?
+    assert sdoc_unq.as_i64(sdoc_unq.get_field(sdoc_unq.root, k_ascii_fit) ?? NO_NODE) == .Some(2i64)
+
+    // Oversized string value in SNBT remains accepted and clamps on binary encode.
+    let s_val_over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65552u64)
+    s_val_over.push_str("{\"s\":\"")
+    s_val_over.push_str(k_base)
+    s_val_over.push_str("\\u0000\"}")
+    let s_val_over_str: str = std.text.from_utf8_slice(s_val_over.view_of()) ?? ""
+    let sdoc_val: NbtDoc = parse_snbt(s_val_over_str)?
+    let sv_wire: Vec<u8> = encode_nbt(sdoc_val)
+    assert read_u16_be(sv_wire.view_of(), 7u64) == 65534u16
+}
