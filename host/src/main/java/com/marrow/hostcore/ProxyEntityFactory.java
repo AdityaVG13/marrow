@@ -3,6 +3,12 @@ package com.marrow.hostcore;
 import com.marrow.hostcore.ProxyBlockFactory.ClassWriter8;
 import com.marrow.hostcore.ProxyBlockFactory.CodeBuilder8;
 import com.marrow.hostcore.ProxyBlockFactory.ProxyChildClassLoader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
 import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
@@ -13,7 +19,11 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.security.ProtectionDomain;
+import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -240,6 +250,11 @@ public final class ProxyEntityFactory {
             "()L" + MOJANG_ATTRIBUTE_SUPPLIER + ";";
     private static final String DESC_ADD_MAPPING_17 =
             "(Ljava/lang/Class;Ljava/lang/String;I)V";
+    private static final String DESC_SET_RENDER_MANAGER_17 =
+            "(L" + MOJANG_RENDER_MANAGER_17 + ";)V";
+    private static final String DESC_JAVA_UTIL_MAP = "Ljava/util/Map;";
+    private static final String METHOD_WRAP_DEFAULT_ATTRIBUTES = "wrapDefaultAttributes";
+    private static final String DESC_WRAP_DEFAULT_ATTRIBUTES = "(Ljava/util/Map;)Ljava/util/Map;";
     private static final String GENERATED_TAG_PREFIX = "#marrow:";
     private static final String GENERATED_TAG_PATH_PREFIX = "enchantable/mask_";
 
@@ -267,6 +282,10 @@ public final class ProxyEntityFactory {
             new LinkedHashMap<String, RegisteredEffect>();
     private static final Map<Integer, Object> REGISTERED_EFFECTS_BY_WIRE_ID =
             new LinkedHashMap<Integer, Object>();
+    private static final Set<String> RESERVED_EFFECT_IDS = new HashSet<String>();
+    private static final Set<Integer> RESERVED_EFFECT_WIRE_IDS = new HashSet<Integer>();
+    private static final Map<Object, Object> STAGED_DEFAULT_ATTRIBUTES =
+            new LinkedHashMap<Object, Object>();
     private static final Map<String, RegisteredEnchantment> REGISTERED_ENCHANTS_17_BY_ID =
             new LinkedHashMap<String, RegisteredEnchantment>();
     private static final Set<String> USED_PROXY_CLASS_NAMES_17 = new HashSet<String>();
@@ -275,6 +294,7 @@ public final class ProxyEntityFactory {
     private static final List<String> REGISTRATION_DIAGS = new ArrayList<String>();
     private static int nextEntityId17 = ENTITY_17_MIN_ID;
     private static int nextUniqueMobSuffix17 = 0;
+    private static int nextEffectWireIndex = 0;
 
     private ProxyEntityFactory() {}
 
@@ -614,6 +634,217 @@ public final class ProxyEntityFactory {
         return EFFECT_WIRE_ID_BASE + mcntIndex;
     }
 
+    /**
+     * Resolves {@code CMD_EFFECT_SYNC} wire IDs across one or more mounted {@code MCNT}
+     * {@code TBL_EFFECT} packs using the runtime's {@code rtw_player_effect} contract.
+     *
+     * <p>With a single non-empty pack, assigns {@code 1000 + rowIndex} (first occurrence wins).
+     * With two or more non-empty packs, sorts all distinct non-zero 64-bit hashes in ascending
+     * unsigned order and assigns {@code 1000 + distinctIndex}.
+     */
+    public static Map<Long, Integer> resolveEffectWireIds(List<List<EffectDef>> packs) {
+        return resolveEffectWireIds(packs, null);
+    }
+
+    /**
+     * Resolves {@code CMD_EFFECT_SYNC} wire IDs across one or more mounted {@code MCNT}
+     * {@code TBL_EFFECT} packs with optional explicit {@code def_ids} overrides ({@code 1..0xFFFF}),
+     * matching the runtime's {@code rtw_player_effect} resolution order.
+     */
+    public static Map<Long, Integer> resolveEffectWireIds(
+            List<List<EffectDef>> packs, Map<Long, Integer> explicitOverrides) {
+        if (packs == null || packs.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        int nonEmpty = 0;
+        List<EffectDef> onlyPack = null;
+        int totalRows = 0;
+        for (int p = 0; p < packs.size(); p++) {
+            List<EffectDef> pack = packs.get(p);
+            if (pack != null && !pack.isEmpty()) {
+                nonEmpty++;
+                onlyPack = pack;
+                totalRows += pack.size();
+            }
+        }
+        if (nonEmpty == 0) {
+            return Collections.emptyMap();
+        }
+        int maxIdx = EFFECT_WIRE_ID_MAX - EFFECT_WIRE_ID_BASE;
+        Map<Long, Integer> out = new LinkedHashMap<Long, Integer>();
+        if (nonEmpty == 1) {
+            for (int i = 0; i < onlyPack.size(); i++) {
+                EffectDef def = onlyPack.get(i);
+                if (def == null) {
+                    continue;
+                }
+                long hash = resolveEffectDefHash(def);
+                if (hash == 0L) {
+                    continue;
+                }
+                Long key = Long.valueOf(hash);
+                if (out.containsKey(key)) {
+                    continue;
+                }
+                Integer override = validOverrideWireId(explicitOverrides, key);
+                if (override != null) {
+                    out.put(key, override);
+                } else if (i <= maxIdx) {
+                    out.put(key, Integer.valueOf(EFFECT_WIRE_ID_BASE + i));
+                }
+            }
+            return Collections.unmodifiableMap(out);
+        }
+        long[] unsignedKeys = new long[totalRows];
+        int count = 0;
+        for (int p = 0; p < packs.size(); p++) {
+            List<EffectDef> pack = packs.get(p);
+            if (pack == null || pack.isEmpty()) {
+                continue;
+            }
+            for (int i = 0; i < pack.size(); i++) {
+                EffectDef def = pack.get(i);
+                if (def == null) {
+                    continue;
+                }
+                long hash = resolveEffectDefHash(def);
+                if (hash != 0L) {
+                    // Flip the sign bit so Arrays.sort orders 64-bit hashes unsigned ascending.
+                    unsignedKeys[count++] = hash ^ Long.MIN_VALUE;
+                }
+            }
+        }
+        if (count == 0) {
+            return Collections.emptyMap();
+        }
+        if (count > 1) {
+            Arrays.sort(unsignedKeys, 0, count);
+        }
+        int distinctIdx = 0;
+        for (int i = 0; i < count; i++) {
+            if (i > 0 && unsignedKeys[i] == unsignedKeys[i - 1]) {
+                continue;
+            }
+            long hash = unsignedKeys[i] ^ Long.MIN_VALUE;
+            Long key = Long.valueOf(hash);
+            Integer override = validOverrideWireId(explicitOverrides, key);
+            if (override != null) {
+                out.put(key, override);
+            } else if (distinctIdx <= maxIdx) {
+                out.put(key, Integer.valueOf(EFFECT_WIRE_ID_BASE + distinctIdx));
+            }
+            distinctIdx++;
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    /**
+     * Registers a load-time {@link ClassFileTransformer} on {@code inst} that wraps
+     * {@code DefaultAttributes.SUPPLIERS} before its {@code static final} assignment during class
+     * initialization. Returns the registered transformer so callers can remove it on shutdown.
+     */
+    public static ClassFileTransformer installDefaultAttributesTransformer(Instrumentation inst, SymbolTable sym) {
+        Objects.requireNonNull(inst, "inst");
+        ClassFileTransformer tx = createDefaultAttributesTransformer(sym);
+        inst.addTransformer(tx, false);
+        return tx;
+    }
+
+    /**
+     * Creates a pure Java 8 {@link ClassFileTransformer} that patches the
+     * {@link SymbolTable}-resolved {@code DefaultAttributes} class so its {@code <clinit>} passes
+     * the {@code SUPPLIERS} map through {@link #wrapDefaultAttributes(Map)} before storing the
+     * {@code static final} field.
+     */
+    public static ClassFileTransformer createDefaultAttributesTransformer(final SymbolTable sym) {
+        Objects.requireNonNull(sym, "sym");
+        final String mapped = sym.findClass(MOJANG_DEFAULT_ATTRIBUTES);
+        final SymbolTable.Entry suppliersEntry = sym.findField(MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS");
+        final String targetInternal = (mapped != null && !mapped.isEmpty()) ? mapped : null;
+        final String suppliersName = (suppliersEntry != null && !suppliersEntry.name().isEmpty())
+                ? suppliersEntry.name() : null;
+        return new ClassFileTransformer() {
+            @Override
+            public byte[] transform(
+                    ClassLoader loader,
+                    String className,
+                    Class<?> classBeingRedefined,
+                    ProtectionDomain protectionDomain,
+                    byte[] classfileBuffer) {
+                if (classBeingRedefined != null || targetInternal == null || suppliersName == null
+                        || className == null || !targetInternal.equals(className) || classfileBuffer == null) {
+                    return null;
+                }
+                return patchDefaultAttributesClass(classfileBuffer, targetInternal, suppliersName);
+            }
+        };
+    }
+
+    /**
+     * Patches the {@link SymbolTable}-resolved {@code DefaultAttributes} classfile so every
+     * {@code putstatic} to {@code SUPPLIERS} inside {@code <clinit>} routes through
+     * {@link #wrapDefaultAttributes(Map)}. Returns {@code null} when symbols are absent, the class
+     * does not match, it is already patched, or the bytecode cannot be rewritten safely.
+     */
+    public static byte[] patchDefaultAttributesClass(byte[] classBytes, SymbolTable sym) {
+        if (classBytes == null || sym == null) {
+            return null;
+        }
+        String targetInternal = sym.findClass(MOJANG_DEFAULT_ATTRIBUTES);
+        SymbolTable.Entry suppliersEntry = sym.findField(MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS");
+        if (targetInternal == null || targetInternal.isEmpty()
+                || suppliersEntry == null || suppliersEntry.name().isEmpty()) {
+            return null;
+        }
+        return patchDefaultAttributesClass(classBytes, targetInternal, suppliersEntry.name());
+    }
+
+    /**
+     * Stages custom {@code EntityType -> AttributeSupplier} entries to merge into
+     * {@code DefaultAttributes.SUPPLIERS} before its {@code static final} assignment during class
+     * initialization. Existing staged and vanilla keys are preserved without overwriting.
+     */
+    public static void stageDefaultAttributes(Map<?, ?> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        synchronized (STATE_LOCK) {
+            for (Map.Entry<?, ?> e : entries.entrySet()) {
+                Object k = e.getKey();
+                Object v = e.getValue();
+                if (k != null && v != null && !STAGED_DEFAULT_ATTRIBUTES.containsKey(k)) {
+                    STAGED_DEFAULT_ATTRIBUTES.put(k, v);
+                }
+            }
+        }
+    }
+
+    /**
+     * Invoked by patched {@code DefaultAttributes.<clinit>} immediately before assigning the
+     * {@code static final SUPPLIERS} field. Merges any staged entries without overwriting vanilla
+     * mappings and returns an externally unmodifiable, copy-on-write {@link Map} whose volatile
+     * snapshot stays visible through JIT-compiled getters without mutating the {@code final} field.
+     */
+    public static Map<Object, Object> wrapDefaultAttributes(Map<?, ?> vanillaSuppliers) {
+        Map<Object, Object> merged = new LinkedHashMap<Object, Object>();
+        if (vanillaSuppliers != null) {
+            for (Map.Entry<?, ?> e : vanillaSuppliers.entrySet()) {
+                merged.put(e.getKey(), e.getValue());
+            }
+        }
+        synchronized (STATE_LOCK) {
+            if (!STAGED_DEFAULT_ATTRIBUTES.isEmpty()) {
+                for (Map.Entry<Object, Object> e : STAGED_DEFAULT_ATTRIBUTES.entrySet()) {
+                    if (!merged.containsKey(e.getKey())) {
+                        merged.put(e.getKey(), e.getValue());
+                    }
+                }
+                STAGED_DEFAULT_ATTRIBUTES.clear();
+            }
+        }
+        return new LiveSupplierMap(merged);
+    }
+
     /** Validates that a 1.7.10 {@code Potion} slot lies in {@code 24..31}. */
     public static int validatePotionSlot17(int slot) {
         if (slot < POTION_17_MIN_SLOT || slot > POTION_17_MAX_SLOT) {
@@ -788,6 +1019,9 @@ public final class ProxyEntityFactory {
                     "Skipping modern entity registration: ENTITY_TYPE registry or SUPPLIERS field absent", null);
             return EMPTY_ENTITIES;
         }
+        if (!canUpdateStaticMapField(suppliersField, "DefaultAttributes.SUPPLIERS")) {
+            return EMPTY_ENTITIES;
+        }
 
         IdParser idParser = resolveIdParser(sym, idCls, idMojang);
         if (idParser == null) {
@@ -851,11 +1085,29 @@ public final class ProxyEntityFactory {
         }
 
         Method mAttrAdd = resolveAttrBuilderAddMethod(sym, attrBuilderCls);
+        if (mAttrAdd == null) {
+            recordDiag("REG_ENT_MISSING_ATTR_ADD",
+                    "AttributeSupplier$Builder.add absent; custom mob stats will keep vanilla defaults", null);
+        }
         Class<?> attrsCls = mAttrAdd != null ? resolveOptionalClass(sym, effectiveLoader, MOJANG_ATTRIBUTES) : null;
         Object attrMaxHp = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MAX_HEALTH") : null;
         Object attrSpeed = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MOVEMENT_SPEED") : null;
         Object attrDmg = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ATTACK_DAMAGE") : null;
         Object attrArmor = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ARMOR") : null;
+        if (attrsCls != null) {
+            if (attrMaxHp == null) {
+                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.MAX_HEALTH absent in SymbolTable", null);
+            }
+            if (attrSpeed == null) {
+                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.MOVEMENT_SPEED absent in SymbolTable", null);
+            }
+            if (attrDmg == null) {
+                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.ATTACK_DAMAGE absent in SymbolTable", null);
+            }
+            if (attrArmor == null) {
+                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.ARMOR absent in SymbolTable", null);
+            }
+        }
 
         List<PendingEntity> pending = new ArrayList<PendingEntity>(defs.size());
         Map<Object, Object> pendingAttrs = new LinkedHashMap<Object, Object>(defs.size());
@@ -917,14 +1169,17 @@ public final class ProxyEntityFactory {
                     recordDiag("REG_ENT_BUILD_NULL", "Skipping entity " + normId + ": Builder.build returned null", null);
                     continue;
                 }
-                Object registered = regTarget.register(idObj, resKey, built);
-                Object finalType = registered != null ? registered : built;
                 Object supplier = buildEntityAttributes(
                         mCreateMobAttrs, mAttrBuild, mAttrAdd, attrMaxHp, attrSpeed, attrDmg, attrArmor, def);
-                if (supplier != null) {
-                    pendingAttrs.put(finalType, supplier);
+                if (supplier == null) {
+                    recordDiag("REG_ENT_ATTR_NULL",
+                            "Skipping entity " + normId + ": attribute supplier builder returned null", null);
+                    continue;
                 }
-                pending.add(new PendingEntity(def, normId, finalType, proxyMobCls, supplier != null));
+                Object registered = regTarget.register(idObj, resKey, built);
+                Object finalType = registered != null ? registered : built;
+                pendingAttrs.put(finalType, supplier);
+                pending.add(new PendingEntity(def, normId, finalType, proxyMobCls, true));
             } catch (InvocationTargetException e) {
                 rethrowIfError(e.getCause());
                 recordDiag("REG_ENT_INVOKE_FAIL", "Failed registering entity " + normId, e.getCause() != null ? e.getCause() : e);
@@ -936,10 +1191,11 @@ public final class ProxyEntityFactory {
         if (pending.isEmpty()) {
             return EMPTY_ENTITIES;
         }
-        boolean attrsUpdated = true;
-        if (!pendingAttrs.isEmpty()) {
-            MapPutResult putRes = putStaticMapEntries(suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
-            attrsUpdated = putRes.ok;
+        MapPutResult putRes = putStaticMapEntries(suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
+        if (!putRes.ok) {
+            recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
+                    "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
+            return EMPTY_ENTITIES;
         }
 
         RegisteredEntity[] out = new RegisteredEntity[pending.size()];
@@ -947,7 +1203,7 @@ public final class ProxyEntityFactory {
             for (int i = 0; i < pending.size(); i++) {
                 PendingEntity pe = pending.get(i);
                 RegisteredEntity re = new RegisteredEntity(
-                        pe.def, pe.id, pe.entityType, pe.proxyClass, -1, pe.hasSupplier && attrsUpdated);
+                        pe.def, pe.id, pe.entityType, pe.proxyClass, -1, pe.hasSupplier);
                 out[i] = re;
                 REGISTERED_ENTITIES_BY_ID.put(re.id, re);
                 REGISTERED_ENTITIES_BY_TYPE.put(re.entityType, re.def);
@@ -1004,14 +1260,33 @@ public final class ProxyEntityFactory {
 
     /**
      * Registers custom {@link EffectDef} definitions as {@code ProxyMobEffect} subclasses into
-     * {@code BuiltInRegistries.MOB_EFFECT} on Minecraft 1.21.1 or 26.1.2.
+     * {@code BuiltInRegistries.MOB_EFFECT} on Minecraft 1.21.1 or 26.1.2 using sequential
+     * row-aligned wire IDs starting past the highest previously registered wire ID.
      *
-     * <p>Returns an unmodifiable map from Marrow wire effect ID ({@code 1000 + idx}) to the
-     * registered {@code MobEffect} instance. Fails closed and returns an empty map without throwing
-     * when required symbols or classes are absent.
+     * <p>For multi-pack loads or explicit {@code def_ids} overrides, pass the map from
+     * {@link #resolveEffectWireIds(List, Map)} to
+     * {@link #registerMobEffectsModern(int, SymbolTable, ClassLoader, List, Map)}.
      */
     public static Map<Integer, Object> registerMobEffectsModern(
             int mcVersion, SymbolTable sym, ClassLoader loader, List<EffectDef> defs) {
+        return registerMobEffectsModern(mcVersion, sym, loader, defs, null);
+    }
+
+    /**
+     * Registers custom {@link EffectDef} definitions as {@code ProxyMobEffect} subclasses into
+     * {@code BuiltInRegistries.MOB_EFFECT} on Minecraft 1.21.1 or 26.1.2.
+     *
+     * <p>When {@code resolvedWireIds} is non-null, each effect's 64-bit hash must resolve to a
+     * wire ID in {@value #EFFECT_WIRE_ID_BASE}..{@value #EFFECT_WIRE_ID_MAX} (matching
+     * {@link #resolveEffectWireIds(List, Map)} and {@code rtw_player_effect}); missing, invalid, or
+     * colliding wire IDs are rejected before touching {@code BuiltInRegistries.MOB_EFFECT}.
+     */
+    public static Map<Integer, Object> registerMobEffectsModern(
+            int mcVersion,
+            SymbolTable sym,
+            ClassLoader loader,
+            List<EffectDef> defs,
+            Map<Long, Integer> resolvedWireIds) {
         requireModernMcCode(mcVersion);
         if (sym == null || defs == null || defs.isEmpty()) {
             return Collections.emptyMap();
@@ -1057,10 +1332,9 @@ public final class ProxyEntityFactory {
 
         int baseIndex;
         synchronized (STATE_LOCK) {
-            baseIndex = REGISTERED_EFFECTS_BY_ID.size();
+            baseIndex = nextEffectWireIndex;
         }
         Map<Integer, Object> out = new LinkedHashMap<Integer, Object>(defs.size());
-        List<RegisteredEffect> batch = new ArrayList<RegisteredEffect>(defs.size());
         Set<String> seenInBatch = new HashSet<String>();
         for (int i = 0; i < defs.size(); i++) {
             EffectDef def = defs.get(i);
@@ -1074,10 +1348,12 @@ public final class ProxyEntityFactory {
                 }
                 continue;
             }
-            int idx = baseIndex + i;
-            if (idx < 0 || idx > EFFECT_WIRE_ID_MAX - EFFECT_WIRE_ID_BASE) {
-                recordDiag("REG_EFF_WIRE_OVERFLOW", "Skipping effect " + normId + ": wire ID range exhausted", null);
+            int wireId = selectEffectWireId(def, normId, baseIndex, i, resolvedWireIds, "REG_EFF");
+            if (wireId == WIRE_ID_OVERFLOW) {
                 break;
+            }
+            if (wireId < 0) {
+                continue;
             }
             Object category = resolveMobEffectCategory(sym, categoryCls, def.category);
             if (category == null) {
@@ -1085,6 +1361,8 @@ public final class ProxyEntityFactory {
                         "Skipping effect " + normId + ": unresolved MobEffectCategory " + def.category, null);
                 continue;
             }
+            boolean reserved = false;
+            boolean committed = false;
             try {
                 Object idObj = idParser.parse(normId);
                 if (idObj == null) {
@@ -1094,26 +1372,31 @@ public final class ProxyEntityFactory {
                 if (regTarget.containsKey(idObj)) {
                     continue;
                 }
+                int reserveStatus = reserveEffectRegistration(normId, wireId);
+                if (reserveStatus == RESERVE_DUP_ID) {
+                    continue;
+                }
+                if (reserveStatus == RESERVE_WIRE_COLLISION) {
+                    recordDiag("REG_EFF_WIRE_COLLISION",
+                            "Skipping effect " + normId + ": wire ID " + wireId + " already occupied", null);
+                    continue;
+                }
+                reserved = true;
                 Object instance = newProxyMobEffect(proxyEffectCls, category, def.colorRgba, def.defId);
                 Object registered = regTarget.register(idObj, null, instance);
                 Object finalEffect = registered != null ? registered : instance;
-                int wireId = effectWireId(idx);
+                RegisteredEffect re = new RegisteredEffect(def, normId, wireId, -1, finalEffect);
+                commitEffectRegistration(re);
+                committed = true;
                 out.put(Integer.valueOf(wireId), finalEffect);
-                batch.add(new RegisteredEffect(def, normId, wireId, -1, finalEffect));
             } catch (InvocationTargetException e) {
                 rethrowIfError(e.getCause());
                 recordDiag("REG_EFF_INVOKE_FAIL", "Failed registering effect " + normId, e.getCause() != null ? e.getCause() : e);
             } catch (ReflectiveOperationException | RuntimeException e) {
                 recordDiag("REG_EFF_FAIL", "Failed registering effect " + normId, e);
-            }
-        }
-
-        if (!batch.isEmpty()) {
-            synchronized (STATE_LOCK) {
-                for (int i = 0; i < batch.size(); i++) {
-                    RegisteredEffect re = batch.get(i);
-                    REGISTERED_EFFECTS_BY_ID.put(re.id, re);
-                    REGISTERED_EFFECTS_BY_WIRE_ID.put(Integer.valueOf(re.wireEffectId), re.effect);
+            } finally {
+                if (reserved && !committed) {
+                    releaseEffectReservation(normId, wireId);
                 }
             }
         }
@@ -1138,12 +1421,31 @@ public final class ProxyEntityFactory {
             List<EntityDef> entities,
             List<EffectDef> effects,
             List<EnchantmentDef> enchants) {
+        return registerLegacy17(sym, loader, entities, effects, enchants, null);
+    }
+
+    /**
+     * Registers custom entities, effects (potions), and enchantments on Minecraft 1.7.10 using
+     * optional runtime-resolved effect wire IDs (see {@link #resolveEffectWireIds(List, Map)}).
+     *
+     * <p>When {@code resolvedEffectWireIds} is non-null, missing, invalid, or colliding effect wire
+     * IDs are rejected before constructing the proxy {@code Potion} or consuming slots
+     * {@value #POTION_17_MIN_SLOT}..{@value #POTION_17_MAX_SLOT}.
+     */
+    public static Legacy17Registration registerLegacy17(
+            SymbolTable sym,
+            ClassLoader loader,
+            List<EntityDef> entities,
+            List<EffectDef> effects,
+            List<EnchantmentDef> enchants,
+            Map<Long, Integer> resolvedEffectWireIds) {
         if (sym == null) {
             return Legacy17Registration.EMPTY;
         }
         ClassLoader effectiveLoader = loader != null ? loader : ProxyEntityFactory.class.getClassLoader();
         RegisteredEntity[] regEntities = registerLegacyEntities17(sym, effectiveLoader, entities);
-        RegisteredEffect[] regEffects = registerLegacyPotions17(sym, effectiveLoader, effects);
+        RegisteredEffect[] regEffects = registerLegacyPotions17(
+                sym, effectiveLoader, effects, resolvedEffectWireIds);
         RegisteredEnchantment[] regEnchants = registerLegacyEnchantments17(sym, effectiveLoader, enchants);
         if (regEntities.length == 0 && regEffects.length == 0 && regEnchants.length == 0) {
             return Legacy17Registration.EMPTY;
@@ -1178,6 +1480,12 @@ public final class ProxyEntityFactory {
             recordDiag("REG_REND17_MISSING_FIELD", "Skipping 1.7.10 entity renderers: entityRenderMap absent", null);
             return 0;
         }
+        Method setMgrMethod = resolveSetRenderManagerMethod17(sym, renderCls, mgrCls);
+        if (setMgrMethod == null) {
+            recordDiag("REG_REND17_MISSING_SET_MANAGER",
+                    "Skipping 1.7.10 entity renderers: Render.setRenderManager absent", null);
+            return 0;
+        }
         Class<?> noopCls = getOrDefineNoopRender17(sym, effectiveLoader, renderCls);
         if (noopCls == null) {
             return 0;
@@ -1191,6 +1499,19 @@ public final class ProxyEntityFactory {
             return 0;
         } catch (ReflectiveOperationException | RuntimeException e) {
             recordDiag("REG_REND17_CTOR_FAIL", "Failed constructing ProxyNoopRender_1_7_10", e);
+            return 0;
+        }
+        try {
+            setMgrMethod.invoke(noopRender, mgr);
+        } catch (InvocationTargetException e) {
+            rethrowIfError(e.getCause());
+            recordDiag("REG_REND17_SET_MANAGER_FAIL",
+                    "Failed binding RenderManager on ProxyNoopRender_1_7_10",
+                    e.getCause() != null ? e.getCause() : e);
+            return 0;
+        } catch (IllegalAccessException | RuntimeException e) {
+            recordDiag("REG_REND17_SET_MANAGER_FAIL",
+                    "Failed binding RenderManager on ProxyNoopRender_1_7_10", e);
             return 0;
         }
         Map<Object, Object> toAdd = new LinkedHashMap<Object, Object>(registered.size());
@@ -1286,12 +1607,16 @@ public final class ProxyEntityFactory {
             REGISTERED_ENTITIES_BY_TYPE.clear();
             REGISTERED_EFFECTS_BY_ID.clear();
             REGISTERED_EFFECTS_BY_WIRE_ID.clear();
+            RESERVED_EFFECT_IDS.clear();
+            RESERVED_EFFECT_WIRE_IDS.clear();
+            STAGED_DEFAULT_ATTRIBUTES.clear();
             REGISTERED_ENCHANTS_17_BY_ID.clear();
             USED_PROXY_CLASS_NAMES_17.clear();
             PROXY_CLASS_CACHE.clear();
             REGISTRATION_DIAGS.clear();
             nextEntityId17 = ENTITY_17_MIN_ID;
             nextUniqueMobSuffix17 = 0;
+            nextEffectWireIndex = 0;
         }
     }
 
@@ -2603,7 +2928,7 @@ public final class ProxyEntityFactory {
     }
 
     private static RegisteredEffect[] registerLegacyPotions17(
-            SymbolTable sym, ClassLoader loader, List<EffectDef> effects) {
+            SymbolTable sym, ClassLoader loader, List<EffectDef> effects, Map<Long, Integer> resolvedWireIds) {
         if (effects == null || effects.isEmpty()) {
             return EMPTY_EFFECTS;
         }
@@ -2624,7 +2949,7 @@ public final class ProxyEntityFactory {
         }
         int baseIndex;
         synchronized (STATE_LOCK) {
-            baseIndex = REGISTERED_EFFECTS_BY_ID.size();
+            baseIndex = nextEffectWireIndex;
         }
         List<RegisteredEffect> batch = new ArrayList<RegisteredEffect>(effects.size());
         Set<String> seenInBatch = new HashSet<String>();
@@ -2641,6 +2966,13 @@ public final class ProxyEntityFactory {
                 }
                 continue;
             }
+            int wireId = selectEffectWireId(def, normId, baseIndex, i, resolvedWireIds, "REG_POT17");
+            if (wireId == WIRE_ID_OVERFLOW) {
+                break;
+            }
+            if (wireId < 0) {
+                continue;
+            }
             while (slot <= POTION_17_MAX_SLOT && slot < arrLen && Array.get(rawArr, slot) != null) {
                 slot++;
             }
@@ -2648,28 +2980,31 @@ public final class ProxyEntityFactory {
                 recordDiag("REG_POT17_NO_SLOTS", "Skipping 1.7.10 potion " + normId + ": slots 24..31 full", null);
                 break;
             }
-            int idx = baseIndex + i;
-            if (idx < 0 || idx > EFFECT_WIRE_ID_MAX - EFFECT_WIRE_ID_BASE) {
-                recordDiag("REG_POT17_WIRE_OVERFLOW", "Skipping 1.7.10 potion " + normId + ": wire ID exhausted", null);
-                break;
+            int reserveStatus = reserveEffectRegistration(normId, wireId);
+            if (reserveStatus == RESERVE_DUP_ID) {
+                continue;
             }
+            if (reserveStatus == RESERVE_WIRE_COLLISION) {
+                recordDiag("REG_POT17_WIRE_COLLISION",
+                        "Skipping 1.7.10 potion " + normId + ": wire ID " + wireId + " already occupied", null);
+                continue;
+            }
+            boolean committed = false;
             try {
                 Object potion = newProxyPotion17(proxyPotionCls, slot, def.isHarmful(), def.colorRgba, def.defId);
                 if (Array.get(rawArr, slot) == null) {
                     Array.set(rawArr, slot, potion);
                 }
-                batch.add(new RegisteredEffect(def, normId, effectWireId(idx), slot, potion));
+                RegisteredEffect re = new RegisteredEffect(def, normId, wireId, slot, potion);
+                commitEffectRegistration(re);
+                committed = true;
+                batch.add(re);
                 slot++;
             } catch (RuntimeException e) {
                 recordDiag("REG_POT17_FAIL", "Failed registering 1.7.10 potion " + normId + " at slot " + slot, e);
-            }
-        }
-        if (!batch.isEmpty()) {
-            synchronized (STATE_LOCK) {
-                for (int i = 0; i < batch.size(); i++) {
-                    RegisteredEffect re = batch.get(i);
-                    REGISTERED_EFFECTS_BY_ID.put(re.id, re);
-                    REGISTERED_EFFECTS_BY_WIRE_ID.put(Integer.valueOf(re.wireEffectId), re.effect);
+            } finally {
+                if (!committed) {
+                    releaseEffectReservation(normId, wireId);
                 }
             }
         }
@@ -3252,6 +3587,57 @@ public final class ProxyEntityFactory {
         return null;
     }
 
+    private static boolean canUpdateStaticMapField(Field field, String label) {
+        synchronized (field.getDeclaringClass()) {
+            try {
+                ensureAccessible(field, field.getModifiers(), field.getDeclaringClass());
+                Object raw = field.get(null);
+                if (!(raw instanceof Map<?, ?>)) {
+                    recordDiag("MAP_NOT_MAP", label + " is not a Map", null);
+                    return false;
+                }
+                Map<?, ?> existing = (Map<?, ?>) raw;
+                if (existing instanceof LiveSupplierMap || !Modifier.isFinal(field.getModifiers())) {
+                    return true;
+                }
+                if (isMutableMap(existing)) {
+                    return true;
+                }
+                recordDiag("REG_ENT_SUPPLIERS_IMMUTABLE",
+                        label + " is an unmodifiable static final Map; patch DefaultAttributes before initialization",
+                        null);
+                return false;
+            } catch (IllegalAccessException | RuntimeException | LinkageError e) {
+                recordDiag("MAP_PUT_FAIL", "Failed inspecting " + label, e);
+                return false;
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean isMutableMap(Map<?, ?> map) {
+        if (map instanceof LiveSupplierMap) {
+            return true;
+        }
+        String clsName = map.getClass().getName();
+        if ("java.util.Collections$EmptyMap".equals(clsName)
+                || "java.util.Collections$SingletonMap".equals(clsName)
+                || clsName.startsWith("java.util.Collections$Unmodifiable")
+                || clsName.startsWith("java.util.ImmutableCollections$")
+                || clsName.startsWith("com.google.common.collect.Immutable")
+                || clsName.startsWith("com.google.common.collect.RegularImmutable")
+                || clsName.startsWith("com.google.common.collect.SingletonImmutable")
+                || clsName.startsWith("com.google.common.collect.EmptyImmutable")) {
+            return false;
+        }
+        try {
+            ((Map<Object, Object>) map).putAll(Collections.<Object, Object>emptyMap());
+            return true;
+        } catch (UnsupportedOperationException e) {
+            return false;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static MapPutResult putStaticMapEntries(Field field, Map<Object, Object> entries, String label) {
         synchronized (field.getDeclaringClass()) {
@@ -3261,6 +3647,10 @@ public final class ProxyEntityFactory {
                 if (!(raw instanceof Map<?, ?>)) {
                     recordDiag("MAP_NOT_MAP", label + " is not a Map", null);
                     return new MapPutResult(false, 0);
+                }
+                if (raw instanceof LiveSupplierMap) {
+                    int added = ((LiveSupplierMap) raw).mergeIfAbsent(entries);
+                    return new MapPutResult(true, added);
                 }
                 Map<Object, Object> existing = (Map<Object, Object>) raw;
                 Map<Object, Object> toAdd = new LinkedHashMap<Object, Object>();
@@ -3276,15 +3666,15 @@ public final class ProxyEntityFactory {
                     existing.putAll(toAdd);
                     return new MapPutResult(true, toAdd.size());
                 } catch (UnsupportedOperationException immutable) {
+                    if (Modifier.isFinal(field.getModifiers())) {
+                        recordDiag("MAP_IMMUTABLE", label + " is an unmodifiable static final Map", immutable);
+                        return new MapPutResult(false, 0);
+                    }
                     Map<Object, Object> merged = new LinkedHashMap<Object, Object>(existing.size() + toAdd.size());
                     merged.putAll(existing);
                     merged.putAll(toAdd);
-                    if (!Modifier.isFinal(field.getModifiers())) {
-                        field.set(null, merged);
-                        return new MapPutResult(true, toAdd.size());
-                    }
-                    boolean ok = replaceStaticFinalField(field, merged, label);
-                    return new MapPutResult(ok, ok ? toAdd.size() : 0);
+                    field.set(null, merged);
+                    return new MapPutResult(true, toAdd.size());
                 }
             } catch (IllegalAccessException | RuntimeException | LinkageError e) {
                 recordDiag("MAP_PUT_FAIL", "Failed updating " + label, e);
@@ -3335,29 +3725,951 @@ public final class ProxyEntityFactory {
         }
     }
 
-    private static boolean replaceStaticFinalField(Field field, Object value, String label) {
-        // Vanilla DefaultAttributes.SUPPLIERS is a private static final ImmutableMap on 1.21.1 and 26.1.2.
+    private static final int WIRE_ID_SKIP = -1;
+    private static final int WIRE_ID_OVERFLOW = -2;
+    private static final int RESERVE_OK = 0;
+    private static final int RESERVE_DUP_ID = 1;
+    private static final int RESERVE_WIRE_COLLISION = 2;
+
+    private static long resolveEffectDefHash(EffectDef def) {
+        if (def.idHash != 0L) {
+            return def.idHash;
+        }
+        String normId = normalizeResourceId(def.id);
+        return normId != null ? Xxh64.hash(normId) : 0L;
+    }
+
+    private static long effectHashForDef(EffectDef def, String normId) {
+        return def.idHash != 0L ? def.idHash : Xxh64.hash(normId);
+    }
+
+    private static Integer validOverrideWireId(Map<Long, Integer> overrides, Long key) {
+        if (overrides == null) {
+            return null;
+        }
+        Integer ov = overrides.get(key);
+        if (ov == null) {
+            return null;
+        }
+        int v = ov.intValue();
+        return (v > 0 && v <= EFFECT_WIRE_ID_MAX) ? ov : null;
+    }
+
+    private static int selectEffectWireId(
+            EffectDef def,
+            String normId,
+            int baseIndex,
+            int rowIndex,
+            Map<Long, Integer> resolvedWireIds,
+            String diagPrefix) {
+        if (resolvedWireIds != null) {
+            long hash = effectHashForDef(def, normId);
+            Integer mapped = resolvedWireIds.get(Long.valueOf(hash));
+            if (mapped == null) {
+                recordDiag(diagPrefix + "_WIRE_UNRESOLVED",
+                        "Skipping effect " + normId + ": missing from resolved wire ID map", null);
+                return WIRE_ID_SKIP;
+            }
+            int wireId = mapped.intValue();
+            if (wireId < EFFECT_WIRE_ID_BASE || wireId > EFFECT_WIRE_ID_MAX) {
+                recordDiag(diagPrefix + "_WIRE_INVALID",
+                        "Skipping effect " + normId + ": resolved wire ID out of range: " + wireId, null);
+                return WIRE_ID_SKIP;
+            }
+            return wireId;
+        }
+        long idx = (long) baseIndex + (long) rowIndex;
+        if (idx < 0L || idx > EFFECT_WIRE_ID_MAX - EFFECT_WIRE_ID_BASE) {
+            recordDiag(diagPrefix + "_WIRE_OVERFLOW",
+                    "Skipping effect " + normId + ": wire ID range exhausted", null);
+            return WIRE_ID_OVERFLOW;
+        }
+        return effectWireId((int) idx);
+    }
+
+    private static int reserveEffectRegistration(String normId, int wireId) {
+        Integer key = Integer.valueOf(wireId);
+        synchronized (STATE_LOCK) {
+            if (REGISTERED_EFFECTS_BY_ID.containsKey(normId) || RESERVED_EFFECT_IDS.contains(normId)) {
+                return RESERVE_DUP_ID;
+            }
+            if (REGISTERED_EFFECTS_BY_WIRE_ID.containsKey(key) || RESERVED_EFFECT_WIRE_IDS.contains(key)) {
+                return RESERVE_WIRE_COLLISION;
+            }
+            RESERVED_EFFECT_IDS.add(normId);
+            RESERVED_EFFECT_WIRE_IDS.add(key);
+            return RESERVE_OK;
+        }
+    }
+
+    private static void commitEffectRegistration(RegisteredEffect re) {
+        Integer key = Integer.valueOf(re.wireEffectId);
+        synchronized (STATE_LOCK) {
+            RESERVED_EFFECT_IDS.remove(re.id);
+            RESERVED_EFFECT_WIRE_IDS.remove(key);
+            REGISTERED_EFFECTS_BY_ID.put(re.id, re);
+            REGISTERED_EFFECTS_BY_WIRE_ID.put(key, re.effect);
+            if (re.wireEffectId >= EFFECT_WIRE_ID_BASE) {
+                int nextIdx = (re.wireEffectId - EFFECT_WIRE_ID_BASE) + 1;
+                if (nextIdx > nextEffectWireIndex) {
+                    nextEffectWireIndex = nextIdx;
+                }
+            }
+        }
+    }
+
+    private static void releaseEffectReservation(String normId, int wireId) {
+        synchronized (STATE_LOCK) {
+            RESERVED_EFFECT_IDS.remove(normId);
+            RESERVED_EFFECT_WIRE_IDS.remove(Integer.valueOf(wireId));
+        }
+    }
+
+    private static Method resolveSetRenderManagerMethod17(SymbolTable sym, Class<?> renderCls, Class<?> mgrCls) {
+        SymbolTable.Entry mapped = sym.findMethod(MOJANG_RENDER_17, "setRenderManager", DESC_SET_RENDER_MANAGER_17);
+        if (mapped != null && !mapped.name().isEmpty()) {
+            Method direct = findInstanceMethod(renderCls, mapped.name(), mgrCls);
+            if (direct != null && direct.getReturnType() == void.class && !Modifier.isAbstract(direct.getModifiers())) {
+                return direct;
+            }
+            if (!mapped.isIdentity()) {
+                return null;
+            }
+        }
+        Set<String> seenNames = new HashSet<String>();
+        Method matched = null;
+        int count = 0;
+        Class<?> c = renderCls;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                int mods = m.getModifiers();
+                if (Modifier.isStatic(mods) || Modifier.isAbstract(mods) || m.isSynthetic() || m.isBridge()) {
+                    continue;
+                }
+                if (m.getReturnType() != void.class || m.getParameterCount() != 1) {
+                    continue;
+                }
+                if (m.getParameterTypes()[0] != mgrCls) {
+                    continue;
+                }
+                if (!seenNames.add(m.getName())) {
+                    continue;
+                }
+                matched = m;
+                count++;
+            }
+            c = c.getSuperclass();
+        }
+        if (count == 1 && matched != null) {
+            ensureAccessible(matched, matched.getModifiers(), matched.getDeclaringClass());
+            return matched;
+        }
+        return null;
+    }
+
+    /**
+     * Externally unmodifiable, copy-on-write {@link Map} stored in {@code DefaultAttributes.SUPPLIERS}.
+     * Reads load a single volatile snapshot reference so JIT constant-folding of the enclosing
+     * {@code static final} field never hides suppliers added later.
+     */
+    private static final class LiveSupplierMap extends AbstractMap<Object, Object> {
+        private final Object writeLock = new Object();
+        private volatile Map<Object, Object> snapshot;
+
+        LiveSupplierMap(Map<Object, Object> initial) {
+            this.snapshot = Collections.unmodifiableMap(initial);
+        }
+
+        @Override
+        public Object get(Object key) {
+            return snapshot.get(key);
+        }
+
+        @Override
+        public Object getOrDefault(Object key, Object defaultValue) {
+            return snapshot.getOrDefault(key, defaultValue);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return snapshot.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(Object value) {
+            return snapshot.containsValue(value);
+        }
+
+        @Override
+        public int size() {
+            return snapshot.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return snapshot.isEmpty();
+        }
+
+        @Override
+        public Set<Entry<Object, Object>> entrySet() {
+            return snapshot.entrySet();
+        }
+
+        @Override
+        public Set<Object> keySet() {
+            return snapshot.keySet();
+        }
+
+        @Override
+        public Collection<Object> values() {
+            return snapshot.values();
+        }
+
+        @Override
+        public Object put(Object key, Object value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void putAll(Map<?, ?> m) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object remove(Object key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void clear() {
+            throw new UnsupportedOperationException();
+        }
+
+        int mergeIfAbsent(Map<Object, Object> entries) {
+            synchronized (writeLock) {
+                Map<Object, Object> cur = snapshot;
+                int added = 0;
+                for (Entry<Object, Object> e : entries.entrySet()) {
+                    if (!cur.containsKey(e.getKey())) {
+                        added++;
+                    }
+                }
+                if (added == 0) {
+                    return 0;
+                }
+                Map<Object, Object> next = new LinkedHashMap<Object, Object>(cur.size() + added);
+                next.putAll(cur);
+                for (Entry<Object, Object> e : entries.entrySet()) {
+                    if (!next.containsKey(e.getKey())) {
+                        next.put(e.getKey(), e.getValue());
+                    }
+                }
+                snapshot = Collections.unmodifiableMap(next);
+                return added;
+            }
+        }
+    }
+
+    private static byte[] patchDefaultAttributesClass(byte[] b, String expectedInternal, String suppliersName) {
         try {
-            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
-            Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
-            theUnsafe.setAccessible(true);
-            Object unsafe = theUnsafe.get(null);
-            Method mBase = unsafeCls.getMethod("staticFieldBase", Field.class);
-            Method mOffset = unsafeCls.getMethod("staticFieldOffset", Field.class);
-            Method mPut = unsafeCls.getMethod("putObjectVolatile", Object.class, long.class, Object.class);
-            Object base = mBase.invoke(unsafe, field);
-            Long offset = (Long) mOffset.invoke(unsafe, field);
-            mPut.invoke(unsafe, base, offset, value);
-            return true;
-        } catch (InvocationTargetException e) {
-            rethrowIfError(e.getCause());
-            recordDiag("STATIC_FINAL_WRITE_FAIL", "Failed replacing static final " + label,
-                    e.getCause() != null ? e.getCause() : e);
-            return false;
-        } catch (ReflectiveOperationException | SecurityException | UnsupportedOperationException | LinkageError e) {
-            recordDiag("STATIC_FINAL_WRITE_FAIL", "Failed replacing static final " + label, e);
+            if (b.length < 10 || be32(b, 0) != 0xCAFEBABE) {
+                return null;
+            }
+            int cpCount = be16u(b, 8);
+            if (cpCount < 1) {
+                return null;
+            }
+            int[] cpTag = new int[cpCount];
+            String[] cpUtf8 = new String[cpCount];
+            int[] cpA = new int[cpCount];
+            int[] cpB = new int[cpCount];
+            int p = 10;
+            for (int i = 1; i < cpCount; i++) {
+                if (p >= b.length) {
+                    return null;
+                }
+                int tag = b[p++] & 0xFF;
+                cpTag[i] = tag;
+                switch (tag) {
+                    case 1: {
+                        int len = be16u(b, p);
+                        p += 2;
+                        if (p + len > b.length) {
+                            return null;
+                        }
+                        cpUtf8[i] = readCpUtf8(b, p, len);
+                        p += len;
+                        break;
+                    }
+                    case 3:
+                    case 4:
+                    case 17:
+                    case 18:
+                        p += 4;
+                        break;
+                    case 5:
+                    case 6:
+                        p += 8;
+                        i++;
+                        break;
+                    case 7:
+                    case 8:
+                    case 16:
+                    case 19:
+                    case 20:
+                        cpA[i] = be16u(b, p);
+                        p += 2;
+                        break;
+                    case 9:
+                    case 10:
+                    case 11:
+                    case 12:
+                        cpA[i] = be16u(b, p);
+                        cpB[i] = be16u(b, p + 2);
+                        p += 4;
+                        break;
+                    case 15:
+                        p += 3;
+                        break;
+                    default:
+                        recordDiag("PATCH_DEFAULT_ATTRS_FAIL",
+                                "Unsupported constant pool tag " + tag + " in " + expectedInternal, null);
+                        return null;
+                }
+                if (p > b.length) {
+                    return null;
+                }
+            }
+            int cpEnd = p;
+            if (p + 6 > b.length) {
+                return null;
+            }
+            int thisClsIdx = be16u(b, p + 2);
+            String thisInternal = cpClassName(cpTag, cpUtf8, cpA, thisClsIdx);
+            if (!expectedInternal.equals(thisInternal)) {
+                return null;
+            }
+            p += 6;
+            int ifaceCount = be16u(b, p);
+            p += 2 + ifaceCount * 2;
+            if (p + 2 > b.length) {
+                return null;
+            }
+            int fieldCount = be16u(b, p);
+            p += 2;
+            boolean hasStaticSuppliersMap = false;
+            for (int i = 0; i < fieldCount; i++) {
+                if (p + 8 > b.length) {
+                    return null;
+                }
+                int fAccess = be16u(b, p);
+                String fName = cpUtf8At(cpTag, cpUtf8, be16u(b, p + 2));
+                String fDesc = cpUtf8At(cpTag, cpUtf8, be16u(b, p + 4));
+                if ((fAccess & Modifier.STATIC) != 0
+                        && suppliersName.equals(fName)
+                        && DESC_JAVA_UTIL_MAP.equals(fDesc)) {
+                    hasStaticSuppliersMap = true;
+                }
+                p = skipAttributes(b, p + 6);
+                if (p < 0) {
+                    return null;
+                }
+            }
+            if (!hasStaticSuppliersMap || p + 2 > b.length) {
+                return null;
+            }
+            int methodsStart = p;
+            int methodCount = be16u(b, p);
+            p += 2;
+            String helperOwner = ProxyEntityFactory.class.getName().replace('.', '/');
+            if (cpCount + 6 > 0xFFFF) {
+                recordDiag("PATCH_DEFAULT_ATTRS_FAIL",
+                        "Constant pool overflow patching " + expectedInternal, null);
+                return null;
+            }
+            int ownerUtfIdx = cpCount;
+            int ownerClsIdx = cpCount + 1;
+            int nameUtfIdx = cpCount + 2;
+            int descUtfIdx = cpCount + 3;
+            int natIdx = cpCount + 4;
+            int helperMethodRefIdx = cpCount + 5;
+
+            ByteArrayOutputStream methodsOut = new ByteArrayOutputStream(b.length - methodsStart + 32);
+            writeBe16(methodsOut, methodCount);
+            boolean modified = false;
+            for (int i = 0; i < methodCount; i++) {
+                if (p + 8 > b.length) {
+                    return null;
+                }
+                int mStart = p;
+                String mName = cpUtf8At(cpTag, cpUtf8, be16u(b, p + 2));
+                String mDesc = cpUtf8At(cpTag, cpUtf8, be16u(b, p + 4));
+                int attrCount = be16u(b, p + 6);
+                int mEnd = skipAttributes(b, p + 6);
+                if (mEnd < 0) {
+                    return null;
+                }
+                if (!"<clinit>".equals(mName) || !"()V".equals(mDesc)) {
+                    methodsOut.write(b, mStart, mEnd - mStart);
+                    p = mEnd;
+                    continue;
+                }
+                methodsOut.write(b, mStart, 6);
+                writeBe16(methodsOut, attrCount);
+                int ap = mStart + 8;
+                for (int a = 0; a < attrCount; a++) {
+                    int aNameIdx = be16u(b, ap);
+                    int aLen = be32(b, ap + 2);
+                    int aBody = ap + 6;
+                    String aName = cpUtf8At(cpTag, cpUtf8, aNameIdx);
+                    if ("Code".equals(aName)) {
+                        byte[] patchedCode = patchClinitCodeAttribute(
+                                b, aBody, aLen, cpTag, cpUtf8, cpA, cpB,
+                                expectedInternal, suppliersName, helperOwner, helperMethodRefIdx);
+                        if (patchedCode != null) {
+                            writeBe16(methodsOut, aNameIdx);
+                            writeBe32(methodsOut, patchedCode.length);
+                            methodsOut.write(patchedCode, 0, patchedCode.length);
+                            modified = true;
+                        } else {
+                            methodsOut.write(b, ap, 6 + aLen);
+                        }
+                    } else {
+                        methodsOut.write(b, ap, 6 + aLen);
+                    }
+                    ap = aBody + aLen;
+                }
+                p = mEnd;
+            }
+            if (!modified) {
+                return null;
+            }
+            int tailStart = p;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(b.length + 128);
+            out.write(b, 0, 8);
+            writeBe16(out, cpCount + 6);
+            out.write(b, 10, cpEnd - 10);
+            writeCpUtf8(out, helperOwner);
+            out.write(7);
+            writeBe16(out, ownerUtfIdx);
+            writeCpUtf8(out, METHOD_WRAP_DEFAULT_ATTRIBUTES);
+            writeCpUtf8(out, DESC_WRAP_DEFAULT_ATTRIBUTES);
+            out.write(12);
+            writeBe16(out, nameUtfIdx);
+            writeBe16(out, descUtfIdx);
+            out.write(10);
+            writeBe16(out, ownerClsIdx);
+            writeBe16(out, natIdx);
+            out.write(b, cpEnd, methodsStart - cpEnd);
+            byte[] mBytes = methodsOut.toByteArray();
+            out.write(mBytes, 0, mBytes.length);
+            out.write(b, tailStart, b.length - tailStart);
+            return out.toByteArray();
+        } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+            recordDiag("PATCH_DEFAULT_ATTRS_FAIL", "Failed patching " + expectedInternal, e);
+            return null;
+        }
+    }
+
+    private static byte[] patchClinitCodeAttribute(
+            byte[] b,
+            int bodyStart,
+            int bodyLen,
+            int[] cpTag,
+            String[] cpUtf8,
+            int[] cpA,
+            int[] cpB,
+            String thisInternal,
+            String suppliersName,
+            String helperOwner,
+            int helperMethodRefIdx) {
+        if (bodyLen < 12 || bodyStart + bodyLen > b.length) {
+            throw new IllegalArgumentException("truncated Code attribute");
+        }
+        int maxStack = be16u(b, bodyStart);
+        int maxLocals = be16u(b, bodyStart + 2);
+        int codeLen = be32(b, bodyStart + 4);
+        int codeStart = bodyStart + 8;
+        if (codeLen <= 0 || codeLen > 65535 || codeStart + codeLen + 2 > bodyStart + bodyLen) {
+            throw new IllegalArgumentException("invalid Code length: " + codeLen);
+        }
+        int[] oldPcs = new int[codeLen];
+        int[] oldLens = new int[codeLen];
+        boolean[] insertBefore = new boolean[codeLen];
+        int insCount = 0;
+        int insertCount = 0;
+        int pc = 0;
+        boolean prevWasHelper = false;
+        while (pc < codeLen) {
+            int op = b[codeStart + pc] & 0xFF;
+            int len = instructionLength(b, codeStart, pc, codeLen, op);
+            oldPcs[insCount] = pc;
+            oldLens[insCount] = len;
+            boolean isHelper = false;
+            if (op == 0xB8) {
+                int mref = be16u(b, codeStart + pc + 1);
+                isHelper = matchesMemberRef(
+                        cpTag, cpUtf8, cpA, cpB, mref, 10, helperOwner,
+                        METHOD_WRAP_DEFAULT_ATTRIBUTES, DESC_WRAP_DEFAULT_ATTRIBUTES);
+            } else if (op == 0xB3 && !prevWasHelper) {
+                int fref = be16u(b, codeStart + pc + 1);
+                if (matchesMemberRef(cpTag, cpUtf8, cpA, cpB, fref, 9, thisInternal, suppliersName, DESC_JAVA_UTIL_MAP)) {
+                    insertBefore[insCount] = true;
+                    insertCount++;
+                }
+            }
+            prevWasHelper = isHelper;
+            insCount++;
+            pc += len;
+        }
+        if (insertCount == 0) {
+            return null;
+        }
+
+        int[] newPcs = new int[insCount + 1];
+        for (int iter = 0; iter < 16; iter++) {
+            boolean changed = false;
+            int cur = 0;
+            for (int i = 0; i < insCount; i++) {
+                if (newPcs[i] != cur) {
+                    newPcs[i] = cur;
+                    changed = true;
+                }
+                if (insertBefore[i]) {
+                    cur += 3;
+                }
+                int op = b[codeStart + oldPcs[i]] & 0xFF;
+                if (op == 0xAA || op == 0xAB) {
+                    int oldPad = (4 - ((oldPcs[i] + 1) & 3)) & 3;
+                    int newPad = (4 - ((cur + 1) & 3)) & 3;
+                    cur += oldLens[i] - oldPad + newPad;
+                } else {
+                    cur += oldLens[i];
+                }
+            }
+            if (newPcs[insCount] != cur) {
+                newPcs[insCount] = cur;
+                changed = true;
+            }
+            if (!changed) {
+                break;
+            }
+        }
+        int newCodeLen = newPcs[insCount];
+        if (newCodeLen >= 65536) {
+            throw new IllegalArgumentException("patched <clinit> exceeds 64 KiB: " + newCodeLen);
+        }
+        int[] oldToNew = new int[codeLen + 1];
+        Arrays.fill(oldToNew, -1);
+        for (int i = 0; i < insCount; i++) {
+            oldToNew[oldPcs[i]] = newPcs[i];
+        }
+        oldToNew[codeLen] = newCodeLen;
+
+        ByteArrayOutputStream codeOut = new ByteArrayOutputStream(newCodeLen);
+        for (int i = 0; i < insCount; i++) {
+            if (insertBefore[i]) {
+                codeOut.write(0xB8);
+                writeBe16(codeOut, helperMethodRefIdx);
+            }
+            int op = b[codeStart + oldPcs[i]] & 0xFF;
+            int oldPc = oldPcs[i];
+            int newInstPc = codeOut.size();
+            if ((op >= 0x99 && op <= 0xA8) || op == 0xC6 || op == 0xC7) {
+                int target = oldPc + (short) be16u(b, codeStart + oldPc + 1);
+                int newOff = remapPc(oldToNew, target, false) - newInstPc;
+                if (newOff < Short.MIN_VALUE || newOff > Short.MAX_VALUE) {
+                    throw new IllegalArgumentException("16-bit branch offset overflow in <clinit>");
+                }
+                codeOut.write(op);
+                writeBe16(codeOut, newOff & 0xFFFF);
+            } else if (op == 0xC8 || op == 0xC9) {
+                int target = oldPc + be32(b, codeStart + oldPc + 1);
+                int newOff = remapPc(oldToNew, target, false) - newInstPc;
+                codeOut.write(op);
+                writeBe32(codeOut, newOff);
+            } else if (op == 0xAA) {
+                int oldPad = (4 - ((oldPc + 1) & 3)) & 3;
+                int newPad = (4 - ((newInstPc + 1) & 3)) & 3;
+                int sp = codeStart + oldPc + 1 + oldPad;
+                int defTarget = oldPc + be32(b, sp);
+                int low = be32(b, sp + 4);
+                int high = be32(b, sp + 8);
+                codeOut.write(op);
+                for (int k = 0; k < newPad; k++) {
+                    codeOut.write(0);
+                }
+                writeBe32(codeOut, remapPc(oldToNew, defTarget, false) - newInstPc);
+                writeBe32(codeOut, low);
+                writeBe32(codeOut, high);
+                int n = high - low + 1;
+                for (int k = 0; k < n; k++) {
+                    int t = oldPc + be32(b, sp + 12 + k * 4);
+                    writeBe32(codeOut, remapPc(oldToNew, t, false) - newInstPc);
+                }
+            } else if (op == 0xAB) {
+                int oldPad = (4 - ((oldPc + 1) & 3)) & 3;
+                int newPad = (4 - ((newInstPc + 1) & 3)) & 3;
+                int sp = codeStart + oldPc + 1 + oldPad;
+                int defTarget = oldPc + be32(b, sp);
+                int npairs = be32(b, sp + 4);
+                codeOut.write(op);
+                for (int k = 0; k < newPad; k++) {
+                    codeOut.write(0);
+                }
+                writeBe32(codeOut, remapPc(oldToNew, defTarget, false) - newInstPc);
+                writeBe32(codeOut, npairs);
+                for (int k = 0; k < npairs; k++) {
+                    writeBe32(codeOut, be32(b, sp + 8 + k * 8));
+                    int t = oldPc + be32(b, sp + 12 + k * 8);
+                    writeBe32(codeOut, remapPc(oldToNew, t, false) - newInstPc);
+                }
+            } else {
+                codeOut.write(b, codeStart + oldPc, oldLens[i]);
+            }
+        }
+        byte[] newCode = codeOut.toByteArray();
+        if (newCode.length != newCodeLen) {
+            throw new IllegalArgumentException("rebuilt Code length mismatch");
+        }
+
+        int ep = codeStart + codeLen;
+        int exCount = be16u(b, ep);
+        ep += 2;
+        if (ep + exCount * 8 + 2 > bodyStart + bodyLen) {
+            throw new IllegalArgumentException("truncated exception table");
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(bodyLen + newCodeLen - codeLen + 32);
+        writeBe16(out, maxStack < 1 ? 1 : maxStack);
+        writeBe16(out, maxLocals);
+        writeBe32(out, newCodeLen);
+        out.write(newCode, 0, newCodeLen);
+        writeBe16(out, exCount);
+        for (int i = 0; i < exCount; i++) {
+            writeBe16(out, remapPc(oldToNew, be16u(b, ep), false));
+            writeBe16(out, remapPc(oldToNew, be16u(b, ep + 2), true));
+            writeBe16(out, remapPc(oldToNew, be16u(b, ep + 4), false));
+            writeBe16(out, be16u(b, ep + 6));
+            ep += 8;
+        }
+        int subAttrCount = be16u(b, ep);
+        ep += 2;
+        writeBe16(out, subAttrCount);
+        for (int i = 0; i < subAttrCount; i++) {
+            if (ep + 6 > bodyStart + bodyLen) {
+                throw new IllegalArgumentException("truncated Code sub-attribute");
+            }
+            int nameIdx = be16u(b, ep);
+            int len = be32(b, ep + 2);
+            int aStart = ep + 6;
+            if (len < 0 || aStart + len > bodyStart + bodyLen) {
+                throw new IllegalArgumentException("invalid Code sub-attribute length");
+            }
+            String name = cpUtf8At(cpTag, cpUtf8, nameIdx);
+            if ("LineNumberTable".equals(name)) {
+                int n = be16u(b, aStart);
+                if (2 + n * 4 != len) {
+                    throw new IllegalArgumentException("invalid LineNumberTable");
+                }
+                writeBe16(out, nameIdx);
+                writeBe32(out, len);
+                writeBe16(out, n);
+                for (int k = 0; k < n; k++) {
+                    writeBe16(out, remapPc(oldToNew, be16u(b, aStart + 2 + k * 4), false));
+                    writeBe16(out, be16u(b, aStart + 4 + k * 4));
+                }
+            } else if ("LocalVariableTable".equals(name) || "LocalVariableTypeTable".equals(name)) {
+                int n = be16u(b, aStart);
+                if (2 + n * 10 != len) {
+                    throw new IllegalArgumentException("invalid " + name);
+                }
+                writeBe16(out, nameIdx);
+                writeBe32(out, len);
+                writeBe16(out, n);
+                for (int k = 0; k < n; k++) {
+                    int off = aStart + 2 + k * 10;
+                    int sOld = be16u(b, off);
+                    int lOld = be16u(b, off + 2);
+                    int sNew = remapPc(oldToNew, sOld, false);
+                    int eNew = remapPc(oldToNew, sOld + lOld, true);
+                    writeBe16(out, sNew);
+                    writeBe16(out, eNew - sNew);
+                    out.write(b, off + 4, 6);
+                }
+            } else if ("StackMapTable".equals(name)) {
+                byte[] smt = remapStackMapTable(b, aStart, len, oldToNew);
+                writeBe16(out, nameIdx);
+                writeBe32(out, smt.length);
+                out.write(smt, 0, smt.length);
+            } else if ("RuntimeVisibleTypeAnnotations".equals(name)
+                    || "RuntimeInvisibleTypeAnnotations".equals(name)) {
+                throw new IllegalArgumentException("unsupported Code attribute " + name + " in <clinit>");
+            } else {
+                out.write(b, ep, 6 + len);
+            }
+            ep = aStart + len;
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] remapStackMapTable(byte[] b, int start, int len, int[] oldToNew) {
+        int end = start + len;
+        int n = be16u(b, start);
+        int p = start + 2;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(len + 16);
+        writeBe16(out, n);
+        int prevOld = 0;
+        int prevNew = 0;
+        for (int i = 0; i < n; i++) {
+            if (p >= end) {
+                throw new IllegalArgumentException("truncated StackMapTable frame");
+            }
+            int tag = b[p++] & 0xFF;
+            int oldDelta;
+            if (tag <= 63) {
+                oldDelta = tag;
+            } else if (tag <= 127) {
+                oldDelta = tag - 64;
+            } else if (tag >= 247) {
+                oldDelta = be16u(b, p);
+                p += 2;
+            } else {
+                throw new IllegalArgumentException("invalid StackMapTable frame tag: " + tag);
+            }
+            int oldPc = (i == 0) ? oldDelta : (prevOld + oldDelta + 1);
+            int newPc = remapPc(oldToNew, oldPc, false);
+            int newDelta = (i == 0) ? newPc : (newPc - prevNew - 1);
+            if (newDelta < 0 || newDelta > 0xFFFF) {
+                throw new IllegalArgumentException("StackMapTable delta out of range: " + newDelta);
+            }
+            if (tag <= 63) {
+                if (newDelta <= 63) {
+                    out.write(newDelta);
+                } else {
+                    out.write(251);
+                    writeBe16(out, newDelta);
+                }
+            } else if (tag <= 127) {
+                if (newDelta <= 63) {
+                    out.write(64 + newDelta);
+                } else {
+                    out.write(247);
+                    writeBe16(out, newDelta);
+                }
+                p = remapVerifType(b, p, end, oldToNew, out);
+            } else if (tag == 247) {
+                out.write(247);
+                writeBe16(out, newDelta);
+                p = remapVerifType(b, p, end, oldToNew, out);
+            } else if (tag <= 251) {
+                out.write(tag);
+                writeBe16(out, newDelta);
+            } else if (tag <= 254) {
+                out.write(tag);
+                writeBe16(out, newDelta);
+                int k = tag - 251;
+                for (int j = 0; j < k; j++) {
+                    p = remapVerifType(b, p, end, oldToNew, out);
+                }
+            } else {
+                out.write(255);
+                writeBe16(out, newDelta);
+                int nLocals = be16u(b, p);
+                p += 2;
+                writeBe16(out, nLocals);
+                for (int j = 0; j < nLocals; j++) {
+                    p = remapVerifType(b, p, end, oldToNew, out);
+                }
+                int nStack = be16u(b, p);
+                p += 2;
+                writeBe16(out, nStack);
+                for (int j = 0; j < nStack; j++) {
+                    p = remapVerifType(b, p, end, oldToNew, out);
+                }
+            }
+            prevOld = oldPc;
+            prevNew = newPc;
+        }
+        return out.toByteArray();
+    }
+
+    private static int remapVerifType(byte[] b, int p, int end, int[] oldToNew, ByteArrayOutputStream out) {
+        if (p >= end) {
+            throw new IllegalArgumentException("truncated verification_type_info");
+        }
+        int vt = b[p++] & 0xFF;
+        out.write(vt);
+        if (vt <= 6) {
+            return p;
+        }
+        if (p + 2 > end) {
+            throw new IllegalArgumentException("truncated verification_type_info payload");
+        }
+        int val = be16u(b, p);
+        if (vt == 7) {
+            writeBe16(out, val);
+            return p + 2;
+        }
+        if (vt == 8) {
+            writeBe16(out, remapPc(oldToNew, val, false));
+            return p + 2;
+        }
+        throw new IllegalArgumentException("invalid verification_type_info tag: " + vt);
+    }
+
+    private static int remapPc(int[] oldToNew, int oldPc, boolean allowEnd) {
+        int limit = allowEnd ? oldToNew.length - 1 : oldToNew.length - 2;
+        if (oldPc < 0 || oldPc > limit || oldToNew[oldPc] < 0) {
+            throw new IllegalArgumentException("invalid bytecode offset: " + oldPc);
+        }
+        return oldToNew[oldPc];
+    }
+
+    private static int instructionLength(byte[] b, int codeStart, int pc, int codeLen, int op) {
+        int len;
+        if (op <= 0x0F || (op >= 0x1A && op <= 0x35) || (op >= 0x3B && op <= 0x83)
+                || (op >= 0x85 && op <= 0x98) || (op >= 0xAC && op <= 0xB1)
+                || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3
+                || op == 0xCA || op == 0xFE || op == 0xFF) {
+            len = 1;
+        } else if (op == 0x10 || op == 0x12 || (op >= 0x15 && op <= 0x19)
+                || (op >= 0x36 && op <= 0x3A) || op == 0xA9 || op == 0xBC) {
+            len = 2;
+        } else if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84
+                || (op >= 0x99 && op <= 0xA8) || (op >= 0xB2 && op <= 0xB8)
+                || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1
+                || op == 0xC6 || op == 0xC7) {
+            len = 3;
+        } else if (op == 0xC5) {
+            len = 4;
+        } else if (op == 0xB9 || op == 0xBA || op == 0xC8 || op == 0xC9) {
+            len = 5;
+        } else if (op == 0xC4) {
+            if (pc + 1 >= codeLen) {
+                throw new IllegalArgumentException("truncated wide opcode");
+            }
+            int sub = b[codeStart + pc + 1] & 0xFF;
+            if (sub == 0x84) {
+                len = 6;
+            } else if ((sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3A) || sub == 0xA9) {
+                len = 4;
+            } else {
+                throw new IllegalArgumentException("invalid wide target opcode: " + sub);
+            }
+        } else if (op == 0xAA) {
+            int pad = (4 - ((pc + 1) & 3)) & 3;
+            if (pc + 1 + pad + 12 > codeLen) {
+                throw new IllegalArgumentException("truncated tableswitch");
+            }
+            int sp = codeStart + pc + 1 + pad;
+            int low = be32(b, sp + 4);
+            int high = be32(b, sp + 8);
+            long count = (long) high - (long) low + 1L;
+            if (count < 1L || count > 16384L) {
+                throw new IllegalArgumentException("invalid tableswitch bounds");
+            }
+            len = 1 + pad + 12 + (int) count * 4;
+        } else if (op == 0xAB) {
+            int pad = (4 - ((pc + 1) & 3)) & 3;
+            if (pc + 1 + pad + 8 > codeLen) {
+                throw new IllegalArgumentException("truncated lookupswitch");
+            }
+            int npairs = be32(b, codeStart + pc + 1 + pad + 4);
+            if (npairs < 0 || npairs > 8192) {
+                throw new IllegalArgumentException("invalid lookupswitch npairs");
+            }
+            len = 1 + pad + 8 + npairs * 8;
+        } else {
+            throw new IllegalArgumentException("unsupported opcode: 0x" + Integer.toHexString(op));
+        }
+        if (pc + len > codeLen) {
+            throw new IllegalArgumentException("truncated instruction at pc=" + pc);
+        }
+        return len;
+    }
+
+    private static boolean matchesMemberRef(
+            int[] cpTag, String[] cpUtf8, int[] cpA, int[] cpB,
+            int idx, int expectedTag, String owner, String name, String desc) {
+        if (idx <= 0 || idx >= cpTag.length || cpTag[idx] != expectedTag) {
             return false;
         }
+        if (!owner.equals(cpClassName(cpTag, cpUtf8, cpA, cpA[idx]))) {
+            return false;
+        }
+        int nat = cpB[idx];
+        if (nat <= 0 || nat >= cpTag.length || cpTag[nat] != 12) {
+            return false;
+        }
+        return name.equals(cpUtf8At(cpTag, cpUtf8, cpA[nat]))
+                && desc.equals(cpUtf8At(cpTag, cpUtf8, cpB[nat]));
+    }
+
+    private static String cpUtf8At(int[] cpTag, String[] cpUtf8, int idx) {
+        return (idx > 0 && idx < cpTag.length && cpTag[idx] == 1) ? cpUtf8[idx] : null;
+    }
+
+    private static String cpClassName(int[] cpTag, String[] cpUtf8, int[] cpA, int idx) {
+        return (idx > 0 && idx < cpTag.length && cpTag[idx] == 7) ? cpUtf8At(cpTag, cpUtf8, cpA[idx]) : null;
+    }
+
+    private static int skipAttributes(byte[] b, int countPos) {
+        if (countPos + 2 > b.length) {
+            return -1;
+        }
+        int count = be16u(b, countPos);
+        int p = countPos + 2;
+        for (int i = 0; i < count; i++) {
+            if (p + 6 > b.length) {
+                return -1;
+            }
+            int len = be32(b, p + 2);
+            if (len < 0 || p + 6 + len > b.length) {
+                return -1;
+            }
+            p += 6 + len;
+        }
+        return p;
+    }
+
+    private static String readCpUtf8(byte[] b, int pos, int len) {
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(b, pos - 2, len + 2))) {
+            return dis.readUTF();
+        } catch (IOException e) {
+            throw new IllegalArgumentException("invalid CONSTANT_Utf8", e);
+        }
+    }
+
+    private static void writeCpUtf8(ByteArrayOutputStream out, String ascii) {
+        byte[] bytes = ascii.getBytes(StandardCharsets.UTF_8);
+        out.write(1);
+        writeBe16(out, bytes.length);
+        out.write(bytes, 0, bytes.length);
+    }
+
+    private static int be16u(byte[] b, int i) {
+        return ((b[i] & 0xFF) << 8) | (b[i + 1] & 0xFF);
+    }
+
+    private static int be32(byte[] b, int i) {
+        return ((b[i] & 0xFF) << 24)
+                | ((b[i + 1] & 0xFF) << 16)
+                | ((b[i + 2] & 0xFF) << 8)
+                | (b[i + 3] & 0xFF);
+    }
+
+    private static void writeBe16(ByteArrayOutputStream out, int v) {
+        out.write((v >>> 8) & 0xFF);
+        out.write(v & 0xFF);
+    }
+
+    private static void writeBe32(ByteArrayOutputStream out, int v) {
+        out.write((v >>> 24) & 0xFF);
+        out.write((v >>> 16) & 0xFF);
+        out.write((v >>> 8) & 0xFF);
+        out.write(v & 0xFF);
     }
 
     private static Class<?> resolveOptionalClass(SymbolTable sym, ClassLoader loader, String mojang) {
