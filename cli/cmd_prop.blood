@@ -1900,10 +1900,21 @@ priv fn prop_zip_case(mut rng: u64, c: u64) -> Option<str> {
         let data_off: u64 = e0.local_hdr_off + 30u64 + lh_name_len + lh_extra_len
         if data_off + e0.comp_size <= archive.len() {
             let bad_pay: Vec<u8> = archive.clone()
-            let p_flip: u64 = data_off + prop_rng_range(mut rng, 0u64, e0.comp_size)
-            bad_pay[p_flip] = bad_pay[p_flip] ^ prop_rng_nonzero_u8(mut rng)
+            let p_off: u64 = prop_rng_range(mut rng, 0u64, e0.comp_size)
+            let p_flip: u64 = data_off + p_off
+            let p_mask: u8 = prop_rng_nonzero_u8(mut rng)
+            // RFC 1951 (raw DEFLATE) packs bits LSB-first and ignores 0..7 unused
+            // high padding bits up to the next byte boundary (after the final
+            // end-of-block symbol and before stored-block headers). ZIP CRC-32
+            // covers only uncompressed bytes, so flipping only those high bits
+            // leaves a valid stream with identical output and CRC-32. Bit 0 of
+            // every DEFLATE byte is always a live stream bit, never padding.
+            if e0.method == 8u16 {
+                p_mask = p_mask | 1u8
+            }
+            bad_pay[p_flip] = bad_pay[p_flip] ^ p_mask
             if prop_zip_read_all_ok(bad_pay.view_of()) {
-                return .Some("corrupted zip entry payload was accepted")
+                return .Some("corrupted zip entry payload was accepted (method=${e0.method}, off=${p_off}/${e0.comp_size}, mask=${p_mask})")
             }
         }
     }
@@ -2573,6 +2584,15 @@ test "cmd_prop_all_suites_and_os_caps_helper" {
     assert package_has_empty_os_caps("Package {\n    name: \"m\"\n    caps: [\n        // none\n    ]\n}\n")
     assert !package_has_empty_os_caps("Package {\n    name: \"m\"\n    caps: [.Fs]\n}\n")
     assert !package_has_empty_os_caps("Package {\n    name: \"m\"\n    caps: [.Net, .Process]\n}\n")
+}
+
+test "cmd_prop_zip_deflate_payload_flip_regression" {
+    // Cases 208 and 218 under DEFAULT_PROP_SEED target the final byte of a
+    // DEFLATE entry with an even mask touching only RFC 1951 padding bits.
+    let res: PropSuiteResult = prop_run_single_suite(5u64, DEFAULT_PROP_SEED, 1000u64)
+    assert res.ok
+    assert res.failed == 0u64
+    assert res.passed == 1000u64
 }
 
 priv struct PropTestModSpec {

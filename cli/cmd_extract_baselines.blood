@@ -1,0 +1,4182 @@
+namespace cli
+
+// Subcommand:
+//   marrow extract-baselines [--out <receiptsDir>] [--prism <prismRoot>] [--root <repoRoot>] [--preserve-marrow]
+//
+// Strictly read-only against PrismLauncher instances and existing repo benchmark
+// outputs. Never fabricates missing numbers (emits JSON null when absent) and
+// never emits player usernames, UUIDs, or auth tokens.
+//
+// Produces five `marrow.receipt/1` files in `<receiptsDir>`:
+//   - prism_startup.json
+//   - rtx5070ti_fps.json
+//   - m4_air_fps.json
+//   - bundle_sizes.json
+//   - marrow_200mod.json
+
+/// Default repository-relative output directory for `marrow extract-baselines`.
+pub const DEFAULT_EXTRACT_BASELINES_OUT: str = "tests/bench/receipts"
+
+/// Parsed CLI options for `marrow extract-baselines`.
+pub struct ExtractBaselinesOptions {
+    /// True when `--out` was explicitly provided on the command line.
+    pub has_out: bool,
+    /// Destination directory for the five generated JSON receipts.
+    pub out_dir: str,
+    /// True when `--prism` was explicitly provided on the command line.
+    pub has_prism: bool,
+    /// PrismLauncher data root directory (read-only).
+    pub prism_root: str,
+    /// True when `--root` was explicitly provided on the command line.
+    pub has_root: bool,
+    /// Repository root directory containing `bench/`, `docs/`, `shaders/`, and `dist/`.
+    pub repo_root: str,
+    /// Keep existing measured/disk-backed fields when source files are absent.
+    pub preserve_marrow: bool,
+    /// Print subcommand usage and exit `0` when `true`.
+    pub show_help: bool,
+}
+
+/// Summary of one written receipt file from `marrow extract-baselines`.
+pub struct ExtractedReceiptFile {
+    /// Receipt file name (for example `prism_startup.json`).
+    pub name: str,
+    /// Repository-relative POSIX path printed in progress output.
+    pub rel_path: str,
+    /// Exact UTF-8 byte length written to disk (including trailing LF).
+    pub bytes: u64,
+}
+
+/// One key-value member inside an insertion-ordered raw JSON object.
+priv struct EbKv {
+    pub key: str,
+    pub raw: str,
+}
+
+/// Insertion-ordered JSON object storing pre-encoded RFC 8259 values.
+/// Matches JavaScript object-spread semantics (`{ ...a, ...b }`): updating an
+/// existing key keeps its original slot, while new keys append at the end.
+priv struct EbObj {
+    pub entries: Vec<EbKv>,
+}
+
+priv fn eb_obj_new() -> EbObj {
+    EbObj { entries: Vec.new<EbKv>() }
+}
+
+priv fn eb_obj_set(mut o: EbObj, key: str, raw: str) {
+    let i: u64 = 0u64
+    while i < o.entries.len() {
+        if o.entries[i].key == key {
+            o.entries[i].raw = raw.clone()
+            return
+        }
+        i += 1u64
+    }
+    o.entries.push(EbKv { key: key.clone(), raw: raw.clone() })
+}
+
+priv fn eb_obj_set_str(mut o: EbObj, key: str, val: str) {
+    eb_obj_set(mut o, key, json_quote(val))
+}
+
+priv fn eb_obj_set_opt_str(mut o: EbObj, key: str, val: Option<str>) {
+    match val {
+        .Some(s) => eb_obj_set(mut o, key, json_quote(s)),
+        .None => eb_obj_set(mut o, key, "null"),
+    }
+}
+
+priv fn eb_obj_set_u64(mut o: EbObj, key: str, val: u64) {
+    eb_obj_set(mut o, key, fmt_u64(val))
+}
+
+priv fn eb_obj_set_opt_u64(mut o: EbObj, key: str, val: Option<u64>) {
+    match val {
+        .Some(v) => eb_obj_set(mut o, key, fmt_u64(v)),
+        .None => eb_obj_set(mut o, key, "null"),
+    }
+}
+
+priv fn eb_obj_set_bool(mut o: EbObj, key: str, val: bool) {
+    eb_obj_set(mut o, key, if val { "true" } else { "false" })
+}
+
+priv fn eb_obj_set_opt_f64_rounded(mut o: EbObj, key: str, val: Option<f64>, digits: u8) {
+    match val {
+        .Some(v) => eb_obj_set(mut o, key, eb_fmt_f64_rounded_or_null(v, digits)),
+        .None => eb_obj_set(mut o, key, "null"),
+    }
+}
+
+priv fn eb_obj_get(o: EbObj, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < o.entries.len() {
+        if o.entries[i].key == key {
+            return .Some(o.entries[i].raw.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn eb_obj_encode(o: EbObj) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + o.entries.len() * 32u64)
+    b.push_byte('{')
+    let i: u64 = 0u64
+    while i < o.entries.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        json_push_str(mut b, o.entries[i].key)
+        b.push_byte(':')
+        b.push_str(o.entries[i].raw)
+        i += 1u64
+    }
+    b.push_byte('}')
+    bytes_to_str_lossy(b)
+}
+
+priv fn eb_arr_encode(items: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + items.len() * 32u64)
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        b.push_str(items[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+    bytes_to_str_lossy(b)
+}
+
+priv fn eb_str_arr_encode(items: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + items.len() * 32u64)
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        json_push_str(mut b, items[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+    bytes_to_str_lossy(b)
+}
+
+// ---------------------------------------------------------------------------
+// JSON parsing & validation helpers (strict RFC 8259 via std.json.Cursor)
+// ---------------------------------------------------------------------------
+
+priv fn eb_validate_json_doc(raw: str) -> Result<std.json.Kind, str> {
+    let bytes: [u8] = raw
+    try {
+        let cur: std.json.Cursor = std.json.Cursor.new(bytes)
+        let k: std.json.Kind = cur.kind()?
+        let skip: std.json.Cursor = std.json.Cursor.new(bytes)
+        skip.skip_value()?
+        if !skip.at_end() {
+            return .Err("unexpected trailing tokens")
+        }
+        .Ok(k)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid JSON syntax"),
+    }
+}
+
+priv fn eb_obj_merge_raw(mut o: EbObj, raw_obj: str) -> bool {
+    let bytes: [u8] = raw_obj
+    try {
+        let cur: std.json.Cursor = std.json.Cursor.new(bytes)
+        if cur.kind()? != .Object {
+            return false
+        }
+        let it: std.json.Cursor = cur
+        while true {
+            match it.next_field()? {
+                .None => break,
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    let vraw: str = slice_to_str_lossy(f.value.raw()?)
+                    eb_obj_set(mut o, k, vraw)
+                },
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn eb_obj_from_raw(raw_obj: str) -> EbObj {
+    let o: EbObj = eb_obj_new()
+    let _ = eb_obj_merge_raw(mut o, raw_obj)
+    o
+}
+
+priv fn eb_json_kind_of(raw: str) -> Option<std.json.Kind> {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        .Some(c.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn eb_json_is_object(raw: str) -> bool {
+    match eb_json_kind_of(raw) {
+        .Some(k) => k == .Object,
+        .None => false,
+    }
+}
+
+priv fn eb_json_is_array(raw: str) -> bool {
+    match eb_json_kind_of(raw) {
+        .Some(k) => k == .Array,
+        .None => false,
+    }
+}
+
+priv fn eb_json_is_nonempty_array(raw: str) -> bool {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Array {
+            return false
+        }
+        let it: std.json.Cursor = c
+        match it.next_elem()? {
+            .Some(_) => true,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn eb_json_is_nonempty_object(raw: str) -> bool {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Object {
+            return false
+        }
+        let it: std.json.Cursor = c
+        match it.next_field()? {
+            .Some(_) => true,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn eb_json_field_raw(raw_obj: str, key: str) -> Option<str> {
+    let bytes: [u8] = raw_obj
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Object {
+            return .None
+        }
+        match c.get_field(key)? {
+            .Some(fc) => .Some(slice_to_str_lossy(fc.raw()?)),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn eb_json_as_str(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Str {
+            return .None
+        }
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn eb_json_as_bool(raw: str) -> Option<bool> {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Bool {
+            return .None
+        }
+        .Some(c.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn eb_json_as_f64(raw: str) -> Option<f64> {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Number {
+            return .None
+        }
+        let v: f64 = c.as_f64()?
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn eb_json_as_u64(raw: str) -> Option<u64> {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Number {
+            return .None
+        }
+        .Some(c.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn eb_json_field_str(raw_obj: str, key: str) -> Option<str> {
+    match eb_json_field_raw(raw_obj, key) {
+        .Some(r) => eb_json_as_str(r),
+        .None => .None,
+    }
+}
+
+priv fn eb_json_field_f64(raw_obj: str, key: str) -> Option<f64> {
+    match eb_json_field_raw(raw_obj, key) {
+        .Some(r) => eb_json_as_f64(r),
+        .None => .None,
+    }
+}
+
+priv fn eb_json_field_u64(raw_obj: str, key: str) -> Option<u64> {
+    match eb_json_field_raw(raw_obj, key) {
+        .Some(r) => eb_json_as_u64(r),
+        .None => .None,
+    }
+}
+
+priv fn eb_json_field_bool(raw_obj: str, key: str) -> Option<bool> {
+    match eb_json_field_raw(raw_obj, key) {
+        .Some(r) => eb_json_as_bool(r),
+        .None => .None,
+    }
+}
+
+priv fn eb_json_field_obj(raw_obj: str, key: str) -> Option<str> {
+    match eb_json_field_raw(raw_obj, key) {
+        .Some(r) => if eb_json_is_object(r) { .Some(move r) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn eb_json_field_arr_elems(raw_obj: str, key: str) -> Vec<str> {
+    match eb_json_field_raw(raw_obj, key) {
+        .Some(r) => eb_json_arr_elems(r),
+        .None => Vec.new<str>(),
+    }
+}
+
+priv fn eb_json_arr_elems(raw_arr: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let bytes: [u8] = raw_arr
+    let _ = try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        if c.kind()? != .Array {
+            return out
+        }
+        let it: std.json.Cursor = c
+        while true {
+            match it.next_elem()? {
+                .None => break,
+                .Some(el) => out.push(slice_to_str_lossy(el.raw()?)),
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    out
+}
+
+priv fn eb_json_truthy(raw: str) -> bool {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        match c.kind()? {
+            .Null => false,
+            .Bool => c.as_bool()?,
+            .Number => {
+                let v: f64 = c.as_f64()?
+                std.f64.is_finite(v) && v != 0.0f64
+            },
+            .Str => c.as_str()?.len() > 0u64,
+            .Array => true,
+            .Object => true,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn eb_json_to_string(raw: str) -> str {
+    let bytes: [u8] = raw
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(bytes)
+        match c.kind()? {
+            .Str => c.as_str()?,
+            .Null => "null",
+            .Bool => if c.as_bool()? { "true" } else { "false" },
+            .Number => slice_to_str_lossy(c.raw()?),
+            .Object => "[object Object]",
+            .Array => slice_to_str_lossy(c.raw()?),
+        }
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+priv fn eb_json_field_nonnull_raw(raw_obj: str, key: str) -> Option<str> {
+    match eb_json_field_raw(raw_obj, key) {
+        .Some(r) => {
+            if eb_json_kind_of(r) == .Some(.Null) { .None } else { .Some(move r) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn eb_format_pretty_json(raw: str) -> Result<str, str> {
+    let pretty: str = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => return .Err("failed to format output JSON"),
+    }
+    if pretty.len() > 0u64 && pretty.byte(pretty.len() - 1u64) == '\n' {
+        .Ok(move pretty)
+    } else {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pretty.len() + 1u64)
+        b.push_str(pretty)
+        b.push_byte('\n')
+        .Ok(bytes_to_str_lossy(b))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Math, JS-compatible rounding, and concise number formatting
+// ---------------------------------------------------------------------------
+
+priv fn eb_pow10(digits: u8) -> f64 {
+    let p: f64 = 1.0f64
+    let i: u8 = 0u8
+    while i < digits {
+        p = p * 10.0f64
+        i += 1u8
+    }
+    p
+}
+
+/// Rounds `v` using JavaScript `Math.round(v * 10**digits) / 10**digits` (ties to +Inf).
+priv fn eb_round_f64(v: f64, digits: u8) -> f64 {
+    let p: f64 = eb_pow10(digits)
+    let scaled: f64 = std.f64.floor(v * p + 0.5f64)
+    let r: f64 = scaled / p
+    if r == 0.0f64 { 0.0f64 } else { r }
+}
+
+/// Formats `Math.round(v * 10**digits) / 10**digits` identically to `JSON.stringify`,
+/// omitting trailing fractional zeros and trailing decimal point (e.g. `15193`, `2678.9`).
+priv fn eb_fmt_f64_rounded_or_null(v: f64, digits: u8) -> str {
+    if !std.f64.is_finite(v) {
+        return "null"
+    }
+    let p: f64 = eb_pow10(digits)
+    let scaled: f64 = std.f64.floor(v * p + 0.5f64)
+    if !std.f64.is_finite(scaled) {
+        return "null"
+    }
+    if scaled == 0.0f64 {
+        return "0"
+    }
+    let neg: bool = scaled < 0.0f64
+    let mag: f64 = if neg { 0.0f64 - scaled } else { scaled }
+    if mag < 4_503_599_627_370_496.0f64 {
+        let imag: u64 = mag.to_u64()
+        let ds: str = fmt_u64(imag)
+        let d: u64 = digits.to_u64()
+        if d == 0u64 {
+            return if neg { "-${ds}" } else { ds }
+        }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ds.len() + d + 4u64)
+        if neg {
+            b.push_byte('-')
+        }
+        if ds.len() <= d {
+            b.push_str("0.")
+            let pad: u64 = d - ds.len()
+            let pi: u64 = 0u64
+            while pi < pad {
+                b.push_byte('0')
+                pi += 1u64
+            }
+            b.push_str(ds)
+        } else {
+            let split: u64 = ds.len() - d
+            b.push_str(ds[0u64..split])
+            b.push_byte('.')
+            b.push_str(ds[split..ds.len()])
+        }
+        let end: u64 = b.len()
+        while end > 0u64 && b.view_of()[end - 1u64] == '0' {
+            end -= 1u64
+        }
+        if end > 0u64 && b.view_of()[end - 1u64] == '.' {
+            end -= 1u64
+        }
+        return slice_to_str_lossy(b.view_of()[0u64..end])
+    }
+    // Fallback for huge finite values outside exact 52-bit integer range.
+    let s: str = ""
+    s.push_f64(scaled / p, digits)
+    if digits > 0u8 {
+        let end: u64 = s.len()
+        while end > 0u64 && s.byte(end - 1u64) == '0' {
+            end -= 1u64
+        }
+        if end > 0u64 && s.byte(end - 1u64) == '.' {
+            end -= 1u64
+        }
+        return s[0u64..end].clone()
+    }
+    s
+}
+
+priv fn eb_mean(xs: Vec<f64>) -> Option<f64> {
+    if xs.len() == 0u64 {
+        return .None
+    }
+    let sum: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < xs.len() {
+        sum = sum + xs[i]
+        i += 1u64
+    }
+    .Some(sum / xs.len().to_f64())
+}
+
+priv fn eb_median(xs: Vec<f64>) -> Option<f64> {
+    let n: u64 = xs.len()
+    if n == 0u64 {
+        return .None
+    }
+    let s: Vec<f64> = Vec.with_capacity<f64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        s.push(xs[i])
+        i += 1u64
+    }
+    // Insertion sort (array is tiny, <= 30 items in practice).
+    let a: u64 = 1u64
+    while a < n {
+        let key: f64 = s[a]
+        let b: u64 = a
+        while b > 0u64 && s[b - 1u64] > key {
+            s[b] = s[b - 1u64]
+            b -= 1u64
+        }
+        s[b] = key
+        a += 1u64
+    }
+    let m: u64 = n / 2u64
+    if n % 2u64 == 1u64 {
+        .Some(s[m])
+    } else {
+        .Some((s[m - 1u64] + s[m]) / 2.0f64)
+    }
+}
+
+priv fn eb_min_f64(xs: Vec<f64>) -> Option<f64> {
+    if xs.len() == 0u64 {
+        return .None
+    }
+    let m: f64 = xs[0u64]
+    let i: u64 = 1u64
+    while i < xs.len() {
+        if xs[i] < m {
+            m = xs[i]
+        }
+        i += 1u64
+    }
+    .Some(m)
+}
+
+priv fn eb_max_f64(xs: Vec<f64>) -> Option<f64> {
+    if xs.len() == 0u64 {
+        return .None
+    }
+    let m: f64 = xs[0u64]
+    let i: u64 = 1u64
+    while i < xs.len() {
+        if xs[i] > m {
+            m = xs[i]
+        }
+        i += 1u64
+    }
+    .Some(m)
+}
+
+// ---------------------------------------------------------------------------
+// Path, filesystem, and host helpers
+// ---------------------------------------------------------------------------
+
+priv fn eb_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eb_arch_name() -> str needs { std.sys.Env } {
+    if is_win() {
+        let raw: str = std.sys.Env.var("PROCESSOR_ARCHITEW6432")
+            ?? (std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? "")
+        let low: str = ascii_lower_str(raw.trim())
+        if low == "arm64" || low == "aarch64" {
+            return "arm64"
+        } else if low == "x86" || low == "i386" || low == "i686" {
+            return "ia32"
+        }
+        return "x64"
+    }
+    let host_type: str = ascii_lower_str((std.sys.Env.var("HOSTTYPE") ?? "").trim())
+    if is_macos() {
+        if host_type == "x86_64" || host_type == "amd64" {
+            return "x64"
+        }
+        return "arm64"
+    }
+    if host_type == "aarch64" || host_type == "arm64" {
+        return "arm64"
+    }
+    "x64"
+}
+
+priv fn eb_default_prism_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_prism: str = std.sys.Env.var("PRISM_ROOT") ?? ""
+    if env_prism.len() > 0u64 {
+        return resolve_abs_path(env_prism)
+    }
+    let home: str = std.sys.home_dir() ?? "."
+    if is_win() {
+        match std.sys.Env.var("APPDATA") {
+            .Some(appdata) => pjoin(appdata, "PrismLauncher"),
+            .None => pjoin(home, "AppData/Roaming/PrismLauncher"),
+        }
+    } else if is_macos() {
+        pjoin(home, "Library/Application Support/PrismLauncher")
+    } else {
+        pjoin(home, ".local/share/PrismLauncher")
+    }
+}
+
+priv fn eb_find_workspace_ancestor(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur: str = normalize_posix_path(resolve_abs_path(start_dir))
+    let steps: u32 = 0u32
+    while cur.len() > 0u64 && steps < 256u32 {
+        if fs_exists(pjoin(cur, "workspace.blood")) {
+            return .Some(cur)
+        }
+        let next: str = pparent(cur)
+        if next.len() == 0u64 || next == cur {
+            break
+        }
+        cur = move next
+        steps += 1u32
+    }
+    .None
+}
+
+priv fn eb_to_display_path(p: str) -> str needs { std.sys.Env } {
+    if !is_win() {
+        return p.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c: u8 = p.byte(i)
+        b.push_byte(if c == '/' { '\\' } else { c })
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn eb_norm_lexical(p: str) -> str {
+    let posix: str = normalize_posix_path(p)
+    let flavor: std.path.PathFlavor = if std.path.has_win_prefix(posix) {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    let norm: str = std.path.normalize_in(flavor, posix)
+    let out: str = normalize_posix_path(norm)
+    // Lowercase Windows drive letter for consistent comparisons (e.g. C:/ vs c:/).
+    if out.len() >= 2u64 && out.byte(1u64) == ':' {
+        let d: u8 = out.byte(0u64)
+        if d >= 'A' && d <= 'Z' {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out.len())
+            b.push_byte(d + 32u8)
+            b.push_str(out[1u64..out.len()])
+            return bytes_to_str_lossy(b)
+        }
+    }
+    out
+}
+
+priv fn eb_is_abs_posix(p: str) -> bool {
+    if p.len() == 0u64 {
+        return false
+    }
+    if p.byte(0u64) == '/' {
+        return true
+    }
+    p.len() >= 2u64 && p.byte(1u64) == ':' && cli_ascii_is_alpha(p.byte(0u64))
+}
+
+priv fn eb_split_posix_segs(p: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= p.len() {
+        if i == p.len() || p.byte(i) == '/' {
+            if i > start {
+                out.push(p[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn eb_rel_posix(base: str, target: str) -> str needs { std.sys.Env } {
+    let nb: str = eb_norm_lexical(base)
+    let nt: str = eb_norm_lexical(target)
+    if nb == nt {
+        return ""
+    }
+    // Check matching Windows drive roots (e.g. c:/ vs d:/).
+    let b_has_drv: bool = nb.len() >= 2u64 && nb.byte(1u64) == ':'
+    let t_has_drv: bool = nt.len() >= 2u64 && nt.byte(1u64) == ':'
+    if b_has_drv != t_has_drv {
+        return nt
+    }
+    if b_has_drv && t_has_drv && nb.byte(0u64) != nt.byte(0u64) {
+        return nt
+    }
+    let bs: Vec<str> = eb_split_posix_segs(nb)
+    let ts: Vec<str> = eb_split_posix_segs(nt)
+    let ci: bool = is_win() || b_has_drv
+    let common: u64 = 0u64
+    while common < bs.len() && common < ts.len() {
+        let eq: bool = if ci {
+            ascii_lower_str(bs[common]) == ascii_lower_str(ts[common])
+        } else {
+            bs[common] == ts[common]
+        }
+        if !eq {
+            break
+        }
+        common += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let up: u64 = common
+    while up < bs.len() {
+        if b.len() > 0u64 {
+            b.push_byte('/')
+        }
+        b.push_str("..")
+        up += 1u64
+    }
+    let dn: u64 = common
+    while dn < ts.len() {
+        if b.len() > 0u64 {
+            b.push_byte('/')
+        }
+        b.push_str(ts[dn])
+        dn += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn eb_is_path_inside(root: str, candidate: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if eb_has_nul(root) || eb_has_nul(candidate) {
+        return false
+    }
+    let r_lex: str = eb_norm_lexical(resolve_abs_path(root))
+    let c_lex: str = eb_norm_lexical(resolve_abs_path(candidate))
+    let rel: str = eb_rel_posix(r_lex, c_lex)
+    rel.len() > 0u64 && rel != ".." && !rel.starts_with("../") && !eb_is_abs_posix(rel)
+}
+
+priv fn eb_safe_stat_size(p: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(p)?
+        if st.kind == std.sys.FileKind.Symlink {
+            let resolved: str = std.path.resolve(p)?
+            let st2: std.sys.Stat = std.sys.Fs.stat(resolved)?
+            .Some(st2.len)
+        } else {
+            .Some(st.len)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn eb_safe_sha256(abs_path: str) -> Option<str> needs { std.sys.Fs } {
+    match fs_read_bytes(abs_path) {
+        .Some(data) => {
+            let digest: [u8; 32] = std.crypto.sha256(data.view_of())
+            .Some(fmt_hex_bytes(digest))
+        },
+        .None => .None,
+    }
+}
+
+priv fn eb_read_json_if_exists(p: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if !fs_exists(p) {
+        return .None
+    }
+    let raw: str = match fs_read_text(p) {
+        .Some(t) => move t,
+        .None => {
+            err_line("[extract_baselines] WARN: ignoring unreadable JSON ${p}: read failed")
+            return .None
+        },
+    }
+    match eb_validate_json_doc(raw) {
+        .Ok { .. } => .Some(move raw),
+        .Err { error } => {
+            err_line("[extract_baselines] WARN: ignoring unreadable JSON ${p}: ${error}")
+            .None
+        },
+    }
+}
+
+priv fn eb_read_existing_receipt(p: str, preserve: bool) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    if !preserve || !fs_exists(p) {
+        return .Ok(.None)
+    }
+    let raw_bytes: Vec<u8> = try {
+        std.sys.Fs.read(p)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return .Err("Cannot read existing receipt ${p} while --preserve-marrow is set: I/O error")
+        },
+    }
+    let raw: str = std.text.from_utf8_lossy(raw_bytes.view_of())
+    match eb_validate_json_doc(raw) {
+        .Err { error } => .Err("Cannot parse existing receipt ${p} while --preserve-marrow is set: ${error}"),
+        .Ok { value } => {
+            if value != .Object {
+                .Err("Existing receipt ${p} must be a JSON object")
+            } else {
+                .Ok(.Some(move raw))
+            }
+        },
+    }
+}
+
+priv fn eb_set_base_meta(mut o: EbObj, receipt_type: str, generated_at: str) needs { std.sys.Env } {
+    eb_obj_set_str(mut o, "schema_version", "marrow.receipt/1")
+    eb_obj_set_str(mut o, "receipt_type", receipt_type)
+    eb_obj_set_str(mut o, "generated_at", generated_at)
+    eb_obj_set_str(mut o, "generator", "marrow extract-baselines")
+    let host: EbObj = eb_obj_new()
+    eb_obj_set_str(mut host, "platform", platform_name())
+    eb_obj_set_str(mut host, "arch", eb_arch_name())
+    eb_obj_set_str(mut host, "cli_version", CLI_VERSION)
+    eb_obj_set(mut o, "host", eb_obj_encode(host))
+}
+
+priv fn eb_base_meta_host_raw() -> str needs { std.sys.Env } {
+    let host: EbObj = eb_obj_new()
+    eb_obj_set_str(mut host, "platform", platform_name())
+    eb_obj_set_str(mut host, "arch", eb_arch_name())
+    eb_obj_set_str(mut host, "cli_version", CLI_VERSION)
+    eb_obj_encode(host)
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp & pattern matching helpers for Minecraft / loader logs
+// ---------------------------------------------------------------------------
+
+priv fn eb_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn eb_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn eb_parse_2digits(s: str, at: u64) -> Option<i64> {
+    if at + 2u64 > s.len() {
+        return .None
+    }
+    let a: u8 = s.byte(at)
+    let b: u8 = s.byte(at + 1u64)
+    if !eb_is_digit(a) || !eb_is_digit(b) {
+        return .None
+    }
+    .Some((a - '0').to_i64() * 10i64 + (b - '0').to_i64())
+}
+
+priv fn eb_parse_3digits(s: str, at: u64) -> Option<i64> {
+    if at + 3u64 > s.len() {
+        return .None
+    }
+    let a: u8 = s.byte(at)
+    let b: u8 = s.byte(at + 1u64)
+    let c: u8 = s.byte(at + 2u64)
+    if !eb_is_digit(a) || !eb_is_digit(b) || !eb_is_digit(c) {
+        return .None
+    }
+    .Some((a - '0').to_i64() * 100i64 + (b - '0').to_i64() * 10i64 + (c - '0').to_i64())
+}
+
+priv fn eb_find_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return if from <= hn { .Some(from) } else { .None }
+    }
+    if from + nn > hn {
+        return .None
+    }
+    let i: u64 = from
+    let limit: u64 = hn - nn
+    let first: u8 = needle.byte(0u64)
+    while i <= limit {
+        if hay.byte(i) == first {
+            let j: u64 = 1u64
+            let ok: bool = true
+            while j < nn {
+                if hay.byte(i + j) != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn eb_starts_at(hay: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < needle.len() {
+        if hay.byte(at + j) != needle.byte(j) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn eb_match_u64_between(line: str, prefix: str, suffix: str) -> Option<u64> {
+    let pos: u64 = 0u64
+    while true {
+        let .Some(hit) = eb_find_from(line, prefix, pos) else { return .None }
+        let start: u64 = hit + prefix.len()
+        let end: u64 = start
+        while end < line.len() && eb_is_digit(line.byte(end)) {
+            end += 1u64
+        }
+        if end > start && eb_starts_at(line, end, suffix) {
+            return parse_u64_dec_opt(line[start..end].clone())
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn eb_match_two_u64(line: str, p1: str, mid: str, p2: str) -> Option<(u64, u64)> {
+    let pos: u64 = 0u64
+    while true {
+        let .Some(hit) = eb_find_from(line, p1, pos) else { return .None }
+        let s1: u64 = hit + p1.len()
+        let e1: u64 = s1
+        while e1 < line.len() && eb_is_digit(line.byte(e1)) {
+            e1 += 1u64
+        }
+        if e1 > s1 && eb_starts_at(line, e1, mid) {
+            let s2: u64 = e1 + mid.len()
+            let e2: u64 = s2
+            while e2 < line.len() && eb_is_digit(line.byte(e2)) {
+                e2 += 1u64
+            }
+            if e2 > s2 && eb_starts_at(line, e2, p2) {
+                match (parse_u64_dec_opt(line[s1..e1].clone()), parse_u64_dec_opt(line[s2..e2].clone())) {
+                    (.Some(a), .Some(b)) => return .Some((a, b)),
+                    _ => return .None,
+                }
+            }
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn eb_match_num_between(line: str, prefix: str, suffix: str) -> Option<f64> {
+    let pos: u64 = 0u64
+    while true {
+        let .Some(hit) = eb_find_from(line, prefix, pos) else { return .None }
+        let start: u64 = hit + prefix.len()
+        let end: u64 = start
+        while end < line.len() {
+            let c: u8 = line.byte(end)
+            if !eb_is_digit(c) && c != '.' {
+                break
+            }
+            end += 1u64
+        }
+        if end > start && eb_starts_at(line, end, suffix) {
+            return parse_f64_opt(line[start..end].clone())
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn eb_has_created_wxh(line: str) -> bool {
+    let pos: u64 = 0u64
+    while true {
+        let .Some(hit) = eb_find_from(line, "Created: ", pos) else { return false }
+        let i: u64 = hit + 9u64
+        let d1: u64 = i
+        while i < line.len() && eb_is_digit(line.byte(i)) {
+            i += 1u64
+        }
+        if i > d1 && i < line.len() && line.byte(i) == 'x' {
+            i += 1u64
+            let d2: u64 = i
+            while i < line.len() && eb_is_digit(line.byte(i)) {
+                i += 1u64
+            }
+            if i > d2 {
+                return true
+            }
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Matches `/^\t\t.+\([a-z0-9_\-]+\)\s*$/i` using the last `(...)` (greedy `.+`).
+priv fn eb_is_neo_mod_list_line(line: str) -> bool {
+    if line.len() < 6u64 || line.byte(0u64) != '\t' || line.byte(1u64) != '\t' {
+        return false
+    }
+    let end: u64 = line.len()
+    while end > 2u64 && eb_is_ws(line.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if end <= 4u64 || line.byte(end - 1u64) != ')' {
+        return false
+    }
+    let close: u64 = end - 1u64
+    let open: u64 = close
+    while open > 2u64 {
+        open -= 1u64
+        let c: u8 = line.byte(open)
+        if c == '(' {
+            // Require >= 1 char between "\t\t" and '(' and >= 1 char inside "()".
+            if open <= 2u64 || close <= open + 1u64 {
+                return false
+            }
+            let k: u64 = open + 1u64
+            while k < close {
+                let ch: u8 = line.byte(k)
+                let ok: bool = (ch >= 'a' && ch <= 'z')
+                    || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= '0' && ch <= '9')
+                    || ch == '_'
+                    || ch == '-'
+                if !ok {
+                    return false
+                }
+                k += 1u64
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Matches `/Java is ([^,]+, version [^,]+),/`.
+priv fn eb_match_java_is(line: str) -> Option<str> {
+    let pos: u64 = 0u64
+    while true {
+        let .Some(hit) = eb_find_from(line, "Java is ", pos) else { return .None }
+        let start: u64 = hit + 8u64
+        let c1: u64 = start
+        while c1 < line.len() && line.byte(c1) != ',' {
+            c1 += 1u64
+        }
+        if c1 > start && eb_starts_at(line, c1, ", version ") {
+            let vstart: u64 = c1 + 10u64
+            let c2: u64 = vstart
+            while c2 < line.len() && line.byte(c2) != ',' {
+                c2 += 1u64
+            }
+            if c2 > vstart && c2 < line.len() && line.byte(c2) == ',' {
+                return .Some(line[start..c2].trim().clone())
+            }
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv struct EbParsedTs {
+    pub ms_of_day: i64,
+    pub resolution_ms: u64,
+    pub raw: str,
+    pub has_date: bool,
+    pub date_str: str,
+}
+
+priv fn eb_ts_clone(t: EbParsedTs) -> EbParsedTs {
+    EbParsedTs {
+        ms_of_day: t.ms_of_day,
+        resolution_ms: t.resolution_ms,
+        raw: t.raw.clone(),
+        has_date: t.has_date,
+        date_str: t.date_str.clone(),
+    }
+}
+
+priv fn eb_parse_log_timestamp(line: str) -> Option<EbParsedTs> {
+    if line.len() < 10u64 || line.byte(0u64) != '[' {
+        return .None
+    }
+    // ^\[(\d{2}[A-Za-z]{3}\d{4}) (\d{2}):(\d{2}):(\d{2})\.(\d{3})\]
+    if line.len() >= 24u64
+        && eb_is_digit(line.byte(1u64))
+        && eb_is_digit(line.byte(2u64))
+        && cli_ascii_is_alpha(line.byte(3u64))
+        && cli_ascii_is_alpha(line.byte(4u64))
+        && cli_ascii_is_alpha(line.byte(5u64))
+        && eb_is_digit(line.byte(6u64))
+        && eb_is_digit(line.byte(7u64))
+        && eb_is_digit(line.byte(8u64))
+        && eb_is_digit(line.byte(9u64))
+        && line.byte(10u64) == ' '
+        && line.byte(13u64) == ':'
+        && line.byte(16u64) == ':'
+        && line.byte(19u64) == '.'
+        && line.byte(23u64) == ']'
+    {
+        match (
+            eb_parse_2digits(line, 11u64),
+            eb_parse_2digits(line, 14u64),
+            eb_parse_2digits(line, 17u64),
+            eb_parse_3digits(line, 20u64),
+        ) {
+            (.Some(hh), .Some(mm), .Some(ss), .Some(ms)) => {
+                let total: i64 = (hh * 3600i64 + mm * 60i64 + ss) * 1000i64 + ms
+                return .Some(EbParsedTs {
+                    ms_of_day: total,
+                    resolution_ms: 1u64,
+                    raw: line[0u64..24u64].clone(),
+                    has_date: true,
+                    date_str: line[1u64..10u64].clone(),
+                })
+            },
+            _ => (),
+        }
+    }
+    // ^\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\]
+    if line.len() >= 14u64
+        && line.byte(3u64) == ':'
+        && line.byte(6u64) == ':'
+        && line.byte(9u64) == '.'
+        && line.byte(13u64) == ']'
+    {
+        match (
+            eb_parse_2digits(line, 1u64),
+            eb_parse_2digits(line, 4u64),
+            eb_parse_2digits(line, 7u64),
+            eb_parse_3digits(line, 10u64),
+        ) {
+            (.Some(hh), .Some(mm), .Some(ss), .Some(ms)) => {
+                let total: i64 = (hh * 3600i64 + mm * 60i64 + ss) * 1000i64 + ms
+                return .Some(EbParsedTs {
+                    ms_of_day: total,
+                    resolution_ms: 1u64,
+                    raw: line[0u64..14u64].clone(),
+                    has_date: false,
+                    date_str: "",
+                })
+            },
+            _ => (),
+        }
+    }
+    // ^\[(\d{2}):(\d{2}):(\d{2})\]
+    if line.byte(3u64) == ':' && line.byte(6u64) == ':' && line.byte(9u64) == ']' {
+        match (
+            eb_parse_2digits(line, 1u64),
+            eb_parse_2digits(line, 4u64),
+            eb_parse_2digits(line, 7u64),
+        ) {
+            (.Some(hh), .Some(mm), .Some(ss)) => {
+                let total: i64 = (hh * 3600i64 + mm * 60i64 + ss) * 1000i64
+                return .Some(EbParsedTs {
+                    ms_of_day: total,
+                    resolution_ms: 1000u64,
+                    raw: line[0u64..10u64].clone(),
+                    has_date: false,
+                    date_str: "",
+                })
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn eb_delta_ms(start: Option<EbParsedTs>, end: Option<EbParsedTs>) -> Option<u64> {
+    let .Some(s) = start else { return .None }
+    let .Some(e) = end else { return .None }
+    let d: i64 = e.ms_of_day - s.ms_of_day
+    if d < -12i64 * 3600i64 * 1000i64 {
+        d += 24i64 * 3600i64 * 1000i64
+    }
+    if d < 0i64 {
+        return .None
+    }
+    .Some(d.to_u64())
+}
+
+priv fn eb_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    while i < n {
+        if text.byte(i) == '\n' {
+            let end: u64 = if i > start && text.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail_end: u64 = if n > start && text.byte(n - 1u64) == '\r' { n - 1u64 } else { n }
+    out.push(text[start..tail_end].clone())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. PrismLauncher startup baseline receipt
+// ---------------------------------------------------------------------------
+
+priv struct EbSubdirBucket {
+    pub name: str,
+    pub jar_count: u64,
+    pub jar_bytes: u64,
+}
+
+priv struct EbDirScan {
+    pub top_level_jar_count: u64,
+    pub top_level_jar_bytes: u64,
+    pub top_level_disabled_count: u64,
+    pub top_level_disabled_bytes: u64,
+    pub top_level_other_count: u64,
+    pub top_level_other_bytes: u64,
+    pub recursive_jar_count: u64,
+    pub recursive_jar_bytes: u64,
+    pub subdirs: Vec<EbSubdirBucket>,
+}
+
+priv fn eb_walk_mod_sub(sub_path: str, mut bucket_count: u64, mut bucket_bytes: u64, mut out: EbDirScan) -> (u64, u64) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(sub_path)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name.clone()
+        let fp: str = pjoin(sub_path, name)
+        if entries[i].kind == std.sys.FileKind.Dir {
+            let (nc, nb) = eb_walk_mod_sub(fp, mut bucket_count, mut bucket_bytes, mut out)
+            bucket_count = nc
+            bucket_bytes = nb
+        } else if entries[i].kind == std.sys.FileKind.File && ascii_lower_str(name).ends_with(".jar") {
+            match eb_safe_stat_size(fp) {
+                .Some(sz) => {
+                    bucket_count += 1u64
+                    bucket_bytes += sz
+                    out.recursive_jar_count += 1u64
+                    out.recursive_jar_bytes += sz
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    (bucket_count, bucket_bytes)
+}
+
+priv fn eb_scan_mods_dir(dir: str) -> Option<EbDirScan> needs { std.sys.Fs } {
+    if !fs_exists(dir) {
+        return .None
+    }
+    let out: EbDirScan = EbDirScan {
+        top_level_jar_count: 0u64,
+        top_level_jar_bytes: 0u64,
+        top_level_disabled_count: 0u64,
+        top_level_disabled_bytes: 0u64,
+        top_level_other_count: 0u64,
+        top_level_other_bytes: 0u64,
+        recursive_jar_count: 0u64,
+        recursive_jar_bytes: 0u64,
+        subdirs: Vec.new<EbSubdirBucket>(),
+    }
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(dir)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name: str = entries[i].name.clone()
+        let fp: str = pjoin(dir, name)
+        if entries[i].kind == std.sys.FileKind.Dir {
+            let bc: u64 = 0u64
+            let bb: u64 = 0u64
+            let (fc, fb) = eb_walk_mod_sub(fp, mut bc, mut bb, mut out)
+            out.subdirs.push(EbSubdirBucket { name: move name, jar_count: fc, jar_bytes: fb })
+        } else if entries[i].kind == std.sys.FileKind.File {
+            let low: str = ascii_lower_str(name)
+            match eb_safe_stat_size(fp) {
+                .None => (),
+                .Some(sz) => {
+                    if low.ends_with(".jar") {
+                        out.top_level_jar_count += 1u64
+                        out.top_level_jar_bytes += sz
+                        out.recursive_jar_count += 1u64
+                        out.recursive_jar_bytes += sz
+                    } else if low.ends_with(".jar.disabled") || low.ends_with(".disabled") {
+                        out.top_level_disabled_count += 1u64
+                        out.top_level_disabled_bytes += sz
+                    } else {
+                        out.top_level_other_count += 1u64
+                        out.top_level_other_bytes += sz
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+priv fn eb_encode_dir_scan(scan: EbDirScan) -> str {
+    let o: EbObj = eb_obj_new()
+    eb_obj_set_u64(mut o, "top_level_jar_count", scan.top_level_jar_count)
+    eb_obj_set_u64(mut o, "top_level_jar_bytes", scan.top_level_jar_bytes)
+    eb_obj_set_u64(mut o, "top_level_disabled_count", scan.top_level_disabled_count)
+    eb_obj_set_u64(mut o, "top_level_disabled_bytes", scan.top_level_disabled_bytes)
+    eb_obj_set_u64(mut o, "top_level_other_count", scan.top_level_other_count)
+    eb_obj_set_u64(mut o, "top_level_other_bytes", scan.top_level_other_bytes)
+    eb_obj_set_u64(mut o, "recursive_jar_count", scan.recursive_jar_count)
+    eb_obj_set_u64(mut o, "recursive_jar_bytes", scan.recursive_jar_bytes)
+    let subs: EbObj = eb_obj_new()
+    let i: u64 = 0u64
+    while i < scan.subdirs.len() {
+        let b: EbObj = eb_obj_new()
+        eb_obj_set_u64(mut b, "jar_count", scan.subdirs[i].jar_count)
+        eb_obj_set_u64(mut b, "jar_bytes", scan.subdirs[i].jar_bytes)
+        eb_obj_set(mut subs, scan.subdirs[i].name.clone(), eb_obj_encode(b))
+        i += 1u64
+    }
+    eb_obj_set(mut o, "subdirs", eb_obj_encode(subs))
+    eb_obj_encode(o)
+}
+
+priv fn eb_scan_flat_files_raw(dir: str) -> str needs { std.sys.Fs } {
+    if !fs_exists(dir) {
+        return "null"
+    }
+    let file_count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(dir)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].kind == std.sys.FileKind.File {
+            match eb_safe_stat_size(pjoin(dir, entries[i].name)) {
+                .Some(sz) => {
+                    file_count += 1u64
+                    total_bytes += sz
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    let o: EbObj = eb_obj_new()
+    eb_obj_set_u64(mut o, "file_count", file_count)
+    eb_obj_set_u64(mut o, "total_bytes", total_bytes)
+    eb_obj_encode(o)
+}
+
+priv struct EbLogState {
+    pub modernfix_bootstrap_ms: Option<f64>,
+    pub vanilla_bootstrap_ms: Option<u64>,
+    pub datafixer_ms: Option<u64>,
+    pub cleanroom_discovery_ms: Option<u64>,
+    pub modernfix_game_start_ms: Option<f64>,
+    pub modernfix_world_join_ms: Option<f64>,
+    pub modernfix_total_to_world_ms: Option<f64>,
+    pub vintagefix_game_launch_ms: Option<f64>,
+    pub universal_tweaks_load_ms: Option<f64>,
+    pub fml_bar_loading_ms: Option<f64>,
+    pub hei_start_ms: Option<f64>,
+    pub jvm_version: Option<str>,
+    pub reported_mod_count: Option<u64>,
+    pub reported_mod_count_source: Option<str>,
+    pub jar_in_jar_dep_count: Option<u64>,
+    pub mod_discoverer_file_count: u64,
+    pub first_ts: Option<EbParsedTs>,
+    pub lwjgl_ts: Option<EbParsedTs>,
+    pub first_reload_ts: Option<EbParsedTs>,
+    pub sound_ts: Option<EbParsedTs>,
+    pub last_startup_atlas_ts: Option<EbParsedTs>,
+    pub reported_done_ts: Option<EbParsedTs>,
+    pub log_date: Option<str>,
+    pub neo_mod_list_count: u64,
+}
+
+priv fn eb_opt_ts_clone(opt: Option<EbParsedTs>) -> Option<EbParsedTs> {
+    match opt {
+        .Some(t) => .Some(eb_ts_clone(t)),
+        .None => .None,
+    }
+}
+
+priv fn eb_inspect_log_lines(lines: Vec<str>, is_primary: bool, mut st: EbLogState) {
+    let seen_world_start: bool = false
+    let first_atlas_ts: Option<EbParsedTs> = .None
+    let in_neo_mod_list: bool = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        i += 1u64
+        if is_primary {
+            if line.trim() == "Mod List:" {
+                in_neo_mod_list = true
+                st.neo_mod_list_count = 0u64
+                continue
+            }
+            if in_neo_mod_list {
+                if line.starts_with("[") {
+                    in_neo_mod_list = false
+                } else if eb_is_neo_mod_list_line(line) && !line.contains("Name Version (Mod Id)") {
+                    st.neo_mod_list_count += 1u64
+                    continue
+                } else {
+                    continue
+                }
+            }
+        }
+        let ts: Option<EbParsedTs> = eb_parse_log_timestamp(line)
+        if is_primary && st.first_ts is .None {
+            if ts is .Some(t) {
+                if t.has_date {
+                    st.log_date = .Some(t.date_str.clone())
+                }
+                st.first_ts = .Some(eb_ts_clone(t))
+            }
+        }
+        if st.jvm_version is .None {
+            match eb_find_from(line, "JVM identified as ", 0u64) {
+                .Some(hit) => {
+                    let rest: str = line[hit + 18u64..line.len()].clone()
+                    if rest.len() > 0u64 {
+                        st.jvm_version = .Some(rest.trim().clone())
+                    }
+                },
+                .None => {
+                    match eb_match_java_is(line) {
+                        .Some(jv) => st.jvm_version = .Some(move jv),
+                        .None => (),
+                    }
+                },
+            }
+        }
+        if line.contains("Found mod file ") {
+            st.mod_discoverer_file_count += 1u64
+        }
+        if st.reported_mod_count is .None {
+            match eb_match_u64_between(line, "Loading ", " mods:") {
+                .Some(n) => {
+                    st.reported_mod_count = .Some(n)
+                    st.reported_mod_count_source = .Some("fabric_loader")
+                },
+                .None => {
+                    match eb_match_u64_between(line, "Forge Mod Loader has successfully loaded ", " mods") {
+                        .Some(n) => {
+                            st.reported_mod_count = .Some(n)
+                            st.reported_mod_count_source = .Some("fml_loaded")
+                        },
+                        .None => (),
+                    }
+                },
+            }
+        } else {
+            let is_fml: bool = match st.reported_mod_count_source {
+                .Some(src) => src == "fml_loaded",
+                .None => false,
+            }
+            if !is_fml {
+                match eb_match_u64_between(line, "Forge Mod Loader has successfully loaded ", " mods") {
+                    .Some(n) => {
+                        st.reported_mod_count = .Some(n)
+                        st.reported_mod_count_source = .Some("fml_loaded")
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if st.jar_in_jar_dep_count is .None {
+            match eb_match_u64_between(line, "JarInJarDependencyLocator/]: Found ", " dependencies") {
+                .Some(n) => st.jar_in_jar_dep_count = .Some(n),
+                .None => (),
+            }
+        }
+        if st.modernfix_bootstrap_ms is .None {
+            match eb_match_num_between(line, "ModernFix reached bootstrap stage (", " s after launch)") {
+                .Some(v) => st.modernfix_bootstrap_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8)),
+                .None => (),
+            }
+        }
+        if st.vanilla_bootstrap_ms is .None {
+            match eb_match_u64_between(line, "Vanilla bootstrap took ", " milliseconds") {
+                .Some(v) => st.vanilla_bootstrap_ms = .Some(v),
+                .None => (),
+            }
+        }
+        if st.datafixer_ms is .None {
+            match eb_match_u64_between(line, "Datafixer optimizations took ", " milliseconds") {
+                .Some(v) => st.datafixer_ms = .Some(v),
+                .None => (),
+            }
+        }
+        if st.cleanroom_discovery_ms is .None {
+            match eb_match_two_u64(line, "Found ", " discovered mod ids in ", " ms") {
+                .Some((mc, ms)) => {
+                    st.cleanroom_discovery_ms = .Some(ms)
+                    if st.reported_mod_count is .None {
+                        st.reported_mod_count = .Some(mc)
+                        st.reported_mod_count_source = .Some("cleanroom_discovered")
+                    }
+                },
+                .None => (),
+            }
+        }
+        if st.modernfix_game_start_ms is .None {
+            match eb_match_num_between(line, "[ModernFix/]: Game took ", " seconds to start") {
+                .Some(v) => {
+                    st.modernfix_game_start_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8))
+                    if is_primary {
+                        if ts is .Some(t) {
+                            st.reported_done_ts = .Some(eb_ts_clone(t))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if st.modernfix_world_join_ms is .None {
+            match eb_match_num_between(line, "Time from main menu to in-game was ", " seconds") {
+                .Some(v) => st.modernfix_world_join_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8)),
+                .None => (),
+            }
+        }
+        if st.modernfix_total_to_world_ms is .None {
+            match eb_match_num_between(line, "Total time to load game and open world was ", " seconds") {
+                .Some(v) => st.modernfix_total_to_world_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8)),
+                .None => (),
+            }
+        }
+        if st.vintagefix_game_launch_ms is .None {
+            match eb_match_num_between(line, "[VintageFix]: Game launch took ", " seconds") {
+                .Some(v) => {
+                    st.vintagefix_game_launch_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8))
+                    if is_primary {
+                        if ts is .Some(t) {
+                            st.reported_done_ts = .Some(eb_ts_clone(t))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if st.universal_tweaks_load_ms is .None {
+            match eb_match_num_between(line, "The game loaded in approximately ", " seconds") {
+                .Some(v) => {
+                    st.universal_tweaks_load_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8))
+                    if is_primary && st.reported_done_ts is .None {
+                        if ts is .Some(t) {
+                            st.reported_done_ts = .Some(eb_ts_clone(t))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if st.fml_bar_loading_ms is .None {
+            match eb_match_num_between(line, "Bar Finished: Loading took ", "s") {
+                .Some(v) => {
+                    st.fml_bar_loading_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8))
+                    if is_primary && st.reported_done_ts is .None {
+                        if ts is .Some(t) {
+                            st.reported_done_ts = .Some(eb_ts_clone(t))
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if st.hei_start_ms is .None {
+            match eb_match_num_between(line, "Starting Had Enough Items took ", " s") {
+                .Some(v) => st.hei_start_ms = .Some(eb_round_f64(v * 1000.0f64, 1u8)),
+                .None => (),
+            }
+        }
+        if is_primary {
+            if ts is .Some(t) {
+                let lb: [u8] = line
+                if st.lwjgl_ts is .None && (contains_ci(lb, "backend library: lwjgl") || contains_ci(lb, "lwjgl version:")) {
+                    st.lwjgl_ts = .Some(eb_ts_clone(t))
+                }
+                if st.first_reload_ts is .None && line.contains("Reloading ResourceManager:") {
+                    st.first_reload_ts = .Some(eb_ts_clone(t))
+                }
+                if st.sound_ts is .None && line.contains("Sound engine started") {
+                    st.sound_ts = .Some(eb_ts_clone(t))
+                }
+                if line.contains("Starting integrated minecraft server") || line.contains("Stopping!") {
+                    seen_world_start = true
+                }
+                if !seen_world_start && eb_has_created_wxh(line) && line.contains("atlas") {
+                    if first_atlas_ts is .None {
+                        first_atlas_ts = .Some(eb_ts_clone(t))
+                    }
+                    match eb_delta_ms(eb_opt_ts_clone(first_atlas_ts), .Some(eb_ts_clone(t))) {
+                        .Some(gap) => {
+                            if gap < 120_000u64 {
+                                st.last_startup_atlas_ts = .Some(eb_ts_clone(t))
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn eb_parse_prism_logs_raw(log_dir: str) -> str needs { std.sys.Fs } {
+    let latest_path: str = pjoin(log_dir, "latest.log")
+    let fml_path: str = pjoin(log_dir, "fml-client-latest.log")
+    let debug_path: str = pjoin(log_dir, "debug.log")
+    let has_latest: bool = fs_exists(latest_path)
+    let has_fml: bool = fs_exists(fml_path)
+    let has_debug: bool = fs_exists(debug_path)
+
+    let primary_log: Option<str> = if has_latest {
+        .Some("latest.log")
+    } else if has_fml {
+        .Some("fml-client-latest.log")
+    } else {
+        .None
+    }
+
+    let st: EbLogState = EbLogState {
+        modernfix_bootstrap_ms: .None,
+        vanilla_bootstrap_ms: .None,
+        datafixer_ms: .None,
+        cleanroom_discovery_ms: .None,
+        modernfix_game_start_ms: .None,
+        modernfix_world_join_ms: .None,
+        modernfix_total_to_world_ms: .None,
+        vintagefix_game_launch_ms: .None,
+        universal_tweaks_load_ms: .None,
+        fml_bar_loading_ms: .None,
+        hei_start_ms: .None,
+        jvm_version: .None,
+        reported_mod_count: .None,
+        reported_mod_count_source: .None,
+        jar_in_jar_dep_count: .None,
+        mod_discoverer_file_count: 0u64,
+        first_ts: .None,
+        lwjgl_ts: .None,
+        first_reload_ts: .None,
+        sound_ts: .None,
+        last_startup_atlas_ts: .None,
+        reported_done_ts: .None,
+        log_date: .None,
+        neo_mod_list_count: 0u64,
+    }
+
+    if has_latest {
+        match fs_read_text(latest_path) {
+            .Some(txt) => eb_inspect_log_lines(eb_split_lines(txt), true, mut st),
+            .None => (),
+        }
+    }
+    if has_fml {
+        match fs_read_text(fml_path) {
+            .Some(txt) => {
+                let fml_lines: Vec<str> = eb_split_lines(txt)
+                let fml_first: Option<EbParsedTs> = .None
+                let lim: u64 = if fml_lines.len() < 20u64 { fml_lines.len() } else { 20u64 }
+                let fi: u64 = 0u64
+                while fi < lim {
+                    let parsed: Option<EbParsedTs> = eb_parse_log_timestamp(fml_lines[fi])
+                    if parsed is .Some(_) {
+                        fml_first = move parsed
+                        break
+                    }
+                    fi += 1u64
+                }
+                if !has_latest {
+                    eb_inspect_log_lines(fml_lines, true, mut st)
+                } else {
+                    eb_inspect_log_lines(fml_lines, false, mut st)
+                    match (fml_first, eb_opt_ts_clone(st.first_ts)) {
+                        (.Some(ff), .Some(ft)) => {
+                            if ff.ms_of_day < ft.ms_of_day && ft.ms_of_day - ff.ms_of_day < 60_000i64 {
+                                st.first_ts = .Some(move ff)
+                                primary_log = .Some("fml-client-latest.log + latest.log")
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+
+    if st.reported_mod_count is .None && st.neo_mod_list_count > 0u64 {
+        st.reported_mod_count = .Some(st.neo_mod_list_count)
+        st.reported_mod_count_source = .Some("neoforge_mod_list")
+    }
+
+    let canonical_ms: Option<f64> = .None
+    let canonical_digits: u8 = 1u8
+    let canonical_source: Option<str> = .None
+    if st.modernfix_game_start_ms is .Some(v) {
+        canonical_ms = .Some(v)
+        canonical_source = .Some("modernfix_game_start_ms (JVM-reported)")
+    } else if st.vintagefix_game_launch_ms is .Some(v) {
+        canonical_ms = .Some(v)
+        canonical_source = .Some("vintagefix_game_launch_ms (JVM-reported)")
+    } else if st.fml_bar_loading_ms is .Some(v) {
+        canonical_ms = .Some(v)
+        canonical_source = .Some("fml_bar_loading_ms (FML Bar Finished: Loading)")
+    } else if st.universal_tweaks_load_ms is .Some(v) {
+        canonical_ms = .Some(v)
+        canonical_source = .Some("universal_tweaks_load_ms")
+    } else {
+        match eb_delta_ms(eb_opt_ts_clone(st.first_ts), eb_opt_ts_clone(st.last_startup_atlas_ts)) {
+            .Some(span_atlas) => {
+                canonical_ms = .Some(span_atlas.to_f64())
+                canonical_digits = 0u8
+                canonical_source = .Some("log_span_to_last_startup_atlas_ms (no startup-timer mod present)")
+            },
+            .None => {
+                match eb_delta_ms(eb_opt_ts_clone(st.first_ts), eb_opt_ts_clone(st.sound_ts)) {
+                    .Some(span_sound) => {
+                        canonical_ms = .Some(span_sound.to_f64())
+                        canonical_digits = 0u8
+                        canonical_source = .Some("log_span_to_sound_engine_started_ms (no startup-timer mod present)")
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+
+    let avail: EbObj = eb_obj_new()
+    eb_obj_set_opt_u64(mut avail, "latest_log_bytes", if has_latest { eb_safe_stat_size(latest_path) } else { .None })
+    eb_obj_set_opt_u64(mut avail, "debug_log_bytes", if has_debug { eb_safe_stat_size(debug_path) } else { .None })
+    eb_obj_set_opt_u64(mut avail, "fml_client_latest_log_bytes", if has_fml { eb_safe_stat_size(fml_path) } else { .None })
+
+    let exp: EbObj = eb_obj_new()
+    eb_obj_set_opt_f64_rounded(mut exp, "modernfix_bootstrap_ms", st.modernfix_bootstrap_ms, 1u8)
+    eb_obj_set_opt_u64(mut exp, "vanilla_bootstrap_ms", st.vanilla_bootstrap_ms)
+    eb_obj_set_opt_u64(mut exp, "datafixer_ms", st.datafixer_ms)
+    eb_obj_set_opt_u64(mut exp, "cleanroom_discovery_ms", st.cleanroom_discovery_ms)
+    eb_obj_set_opt_f64_rounded(mut exp, "modernfix_game_start_ms", st.modernfix_game_start_ms, 1u8)
+    eb_obj_set_opt_f64_rounded(mut exp, "modernfix_world_join_ms", st.modernfix_world_join_ms, 1u8)
+    eb_obj_set_opt_f64_rounded(mut exp, "modernfix_total_to_world_ms", st.modernfix_total_to_world_ms, 1u8)
+    eb_obj_set_opt_f64_rounded(mut exp, "vintagefix_game_launch_ms", st.vintagefix_game_launch_ms, 1u8)
+    eb_obj_set_opt_f64_rounded(mut exp, "universal_tweaks_load_ms", st.universal_tweaks_load_ms, 1u8)
+    eb_obj_set_opt_f64_rounded(mut exp, "fml_bar_loading_ms", st.fml_bar_loading_ms, 1u8)
+    eb_obj_set_opt_f64_rounded(mut exp, "hei_start_ms", st.hei_start_ms, 1u8)
+
+    let spans: EbObj = eb_obj_new()
+    eb_obj_set_opt_u64(mut spans, "to_lwjgl_init_ms", eb_delta_ms(eb_opt_ts_clone(st.first_ts), eb_opt_ts_clone(st.lwjgl_ts)))
+    eb_obj_set_opt_u64(mut spans, "to_resource_reload_ms", eb_delta_ms(eb_opt_ts_clone(st.first_ts), eb_opt_ts_clone(st.first_reload_ts)))
+    eb_obj_set_opt_u64(mut spans, "to_sound_engine_started_ms", eb_delta_ms(eb_opt_ts_clone(st.first_ts), eb_opt_ts_clone(st.sound_ts)))
+    eb_obj_set_opt_u64(mut spans, "to_last_startup_atlas_ms", eb_delta_ms(eb_opt_ts_clone(st.first_ts), eb_opt_ts_clone(st.last_startup_atlas_ts)))
+    eb_obj_set_opt_u64(mut spans, "to_reported_done_ms", eb_delta_ms(eb_opt_ts_clone(st.first_ts), eb_opt_ts_clone(st.reported_done_ts)))
+
+    let first_raw: Option<str> = match eb_opt_ts_clone(st.first_ts) {
+        .Some(t) => .Some(t.raw),
+        .None => .None,
+    }
+    let res_ms: Option<u64> = match eb_opt_ts_clone(st.first_ts) {
+        .Some(t) => .Some(t.resolution_ms),
+        .None => .None,
+    }
+    let disc: Option<u64> = if st.mod_discoverer_file_count > 0u64 {
+        .Some(st.mod_discoverer_file_count)
+    } else {
+        .None
+    }
+    let canonical_s: Option<f64> = match canonical_ms {
+        .Some(v) => .Some(v / 1000.0f64),
+        .None => .None,
+    }
+
+    let o: EbObj = eb_obj_new()
+    eb_obj_set_opt_str(mut o, "primary_log", primary_log)
+    eb_obj_set(mut o, "available_logs", eb_obj_encode(avail))
+    eb_obj_set_opt_str(mut o, "log_date", st.log_date)
+    eb_obj_set_opt_str(mut o, "log_first_timestamp", first_raw)
+    eb_obj_set_opt_u64(mut o, "timestamp_resolution_ms", res_ms)
+    eb_obj_set_opt_str(mut o, "jvm_version", st.jvm_version)
+    eb_obj_set_opt_u64(mut o, "reported_mod_count", st.reported_mod_count)
+    eb_obj_set_opt_str(mut o, "reported_mod_count_source", st.reported_mod_count_source)
+    eb_obj_set_opt_u64(mut o, "jar_in_jar_dep_count", st.jar_in_jar_dep_count)
+    eb_obj_set_opt_u64(mut o, "neoforge_discovered_mod_files", disc)
+    eb_obj_set(mut o, "explicit_timings_ms", eb_obj_encode(exp))
+    eb_obj_set(mut o, "log_span_timings_ms", eb_obj_encode(spans))
+    eb_obj_set_opt_f64_rounded(mut o, "canonical_startup_ms", canonical_ms, canonical_digits)
+    eb_obj_set_opt_f64_rounded(mut o, "canonical_startup_s", canonical_s, 3u8)
+    eb_obj_set_opt_str(mut o, "canonical_startup_source", canonical_source)
+    eb_obj_encode(o)
+}
+
+priv fn eb_is_loader_uid(uid: str) -> bool {
+    uid == "net.neoforged"
+        || uid == "net.fabricmc.fabric-loader"
+        || uid == "net.minecraftforge"
+        || uid == "org.quiltmc.quilt-loader"
+}
+
+priv fn eb_build_prism_startup(
+    prism_root: str,
+    existing_path: str,
+    preserve: bool,
+    generated_at: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let existing: Option<str> = match eb_read_existing_receipt(existing_path, preserve) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let instances_root: str = pjoin(prism_root, "instances")
+    if preserve && !fs_exists(instances_root) {
+        match existing {
+            .Some(ex) => return .Ok(ex.clone()),
+            .None => (),
+        }
+    }
+    let targets: Vec<str> = [
+        "Bloodstream 1.21.1",
+        "Distantly Optimized",
+        "IE-Expert-GTNH",
+        "All the Mods 10- To the Sky   ATM10SKY",
+        "Enigmatica2Expert-1.93a",
+    ]
+    let inst_items: Vec<str> = Vec.with_capacity<str>(targets.len())
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let name: str = targets[ti].clone()
+        ti += 1u64
+        let inst_dir: str = pjoin(instances_root, name)
+        if !fs_exists(inst_dir) {
+            let miss: EbObj = eb_obj_new()
+            eb_obj_set_str(mut miss, "instance_name", name)
+            eb_obj_set_bool(mut miss, "present", false)
+            inst_items.push(eb_obj_encode(miss))
+            continue
+        }
+        let comps: Vec<str> = match eb_read_json_if_exists(pjoin(inst_dir, "mmc-pack.json")) {
+            .Some(mmc) => eb_json_field_arr_elems(mmc, "components"),
+            .None => Vec.new<str>(),
+        }
+        let mc_ver: Option<str> = .None
+        let lw_uid: Option<str> = .None
+        let lw_name: Option<str> = .None
+        let lw_ver: Option<str> = .None
+        let ld_uid: Option<str> = .None
+        let ld_name: Option<str> = .None
+        let ld_ver: Option<str> = .None
+        let comp_out: Vec<str> = Vec.with_capacity<str>(comps.len())
+        let ci: u64 = 0u64
+        while ci < comps.len() {
+            let c: str = comps[ci].clone()
+            ci += 1u64
+            let uid_raw: Option<str> = eb_json_field_raw(c, "uid")
+            let uid_str: Option<str> = eb_json_field_str(c, "uid")
+            let cname: Option<str> = eb_json_field_str(c, "cachedName")
+            let cver: Option<str> = eb_json_field_str(c, "version")
+            match uid_str {
+                .Some(u) => {
+                    if u == "net.minecraft" && mc_ver is .None {
+                        mc_ver = match cver { .Some(v) => .Some(v.clone()), .None => .None }
+                    }
+                    if (u == "org.lwjgl3" || u == "org.lwjgl") && lw_uid is .None {
+                        lw_uid = .Some(u.clone())
+                        lw_name = match cname { .Some(v) => .Some(v.clone()), .None => .None }
+                        lw_ver = match cver { .Some(v) => .Some(v.clone()), .None => .None }
+                    }
+                    if eb_is_loader_uid(u) && ld_uid is .None {
+                        ld_uid = .Some(u.clone())
+                        ld_name = match cname { .Some(v) => .Some(v.clone()), .None => .None }
+                        ld_ver = match cver { .Some(v) => .Some(v.clone()), .None => .None }
+                    }
+                },
+                .None => (),
+            }
+            let co: EbObj = eb_obj_new()
+            match uid_raw {
+                .Some(ur) => eb_obj_set(mut co, "uid", ur),
+                .None => (),
+            }
+            eb_obj_set(mut co, "name", eb_json_field_nonnull_raw(c, "cachedName") ?? "null")
+            eb_obj_set(mut co, "version", eb_json_field_nonnull_raw(c, "version") ?? "null")
+            comp_out.push(eb_obj_encode(co))
+        }
+        let mc_dir: Option<str> = if fs_exists(pjoin(inst_dir, "minecraft")) {
+            .Some(pjoin(inst_dir, "minecraft"))
+        } else if fs_exists(pjoin(inst_dir, ".minecraft")) {
+            .Some(pjoin(inst_dir, ".minecraft"))
+        } else {
+            .None
+        }
+        let mods_raw: str = match mc_dir {
+            .Some(md) => match eb_scan_mods_dir(pjoin(md, "mods")) {
+                .Some(sc) => eb_encode_dir_scan(sc),
+                .None => "null",
+            },
+            .None => "null",
+        }
+        let sp_raw: str = match mc_dir {
+            .Some(md) => eb_scan_flat_files_raw(pjoin(md, "shaderpacks")),
+            .None => "null",
+        }
+        let startup_raw: str = match mc_dir {
+            .Some(md) => eb_parse_prism_logs_raw(pjoin(md, "logs")),
+            .None => "null",
+        }
+        let loader_obj: EbObj = eb_obj_new()
+        eb_obj_set_opt_str(mut loader_obj, "uid", ld_uid)
+        eb_obj_set_opt_str(mut loader_obj, "name", ld_name)
+        eb_obj_set_opt_str(mut loader_obj, "version", ld_ver)
+        let lwjgl_obj: EbObj = eb_obj_new()
+        eb_obj_set_opt_str(mut lwjgl_obj, "uid", lw_uid)
+        eb_obj_set_opt_str(mut lwjgl_obj, "name", lw_name)
+        eb_obj_set_opt_str(mut lwjgl_obj, "version", lw_ver)
+
+        let io: EbObj = eb_obj_new()
+        eb_obj_set_str(mut io, "instance_name", name)
+        eb_obj_set_bool(mut io, "present", true)
+        eb_obj_set_str(mut io, "source_ref", "PrismLauncher/instances/${name}")
+        eb_obj_set_opt_str(mut io, "minecraft_version", mc_ver)
+        eb_obj_set(mut io, "loader", eb_obj_encode(loader_obj))
+        eb_obj_set(mut io, "lwjgl", eb_obj_encode(lwjgl_obj))
+        eb_obj_set(mut io, "components", eb_arr_encode(comp_out))
+        eb_obj_set(mut io, "mods", mods_raw)
+        eb_obj_set(mut io, "shaderpacks", sp_raw)
+        eb_obj_set(mut io, "startup", startup_raw)
+        inst_items.push(eb_obj_encode(io))
+    }
+
+    let root: EbObj = match existing {
+        .Some(ex) => eb_obj_from_raw(ex),
+        .None => eb_obj_new(),
+    }
+    eb_set_base_meta(mut root, "prism_startup", generated_at)
+    let notes: Vec<str> = [
+        "Read-only extraction from local PrismLauncher instances.",
+        "Explicit timings are parsed verbatim from loader/mod log lines; null means absent (never fabricated).",
+        "Log-span timings measure elapsed wall time from the first timestamped log line to the milestone; Fabric and 1.12/1.7 logs have 1-second timestamp resolution.",
+        "Distantly Optimized has 24 top-level active JARs (+2 disabled) that unpack to 133 Fabric mods via Jar-in-Jar (mostly fabric-api submodules).",
+    ]
+    eb_obj_set(mut root, "notes", eb_str_arr_encode(notes))
+    eb_obj_set(mut root, "instances", eb_arr_encode(inst_items))
+    .Ok(eb_obj_encode(root))
+}
+// ---------------------------------------------------------------------------
+// 2. RTX 5070 Ti FPS receipt (bench/mc-run/out/adais-bench & sanity)
+// ---------------------------------------------------------------------------
+
+priv fn eb_normalize_pack_key(r_raw: str) -> str {
+    let raw_id: str = match eb_json_field_str(r_raw, "packId") {
+        .Some(s) => move s,
+        .None => match eb_json_field_str(r_raw, "irisPack") {
+            .Some(s) => move s,
+            .None => eb_json_field_str(r_raw, "label") ?? "",
+        },
+    }
+    let id: str = ascii_lower_str(raw_id)
+    if id.contains("vanilla") && !id.contains("vanillaa") && !id.contains("like") {
+        return "vanilla"
+    }
+    if id.contains("reimagined") {
+        return "complementary-reimagined"
+    }
+    if id.contains("unbound") {
+        return "complementary-unbound"
+    }
+    if id.contains("bsl") {
+        return "bsl-shaders"
+    }
+    if id.contains("makeup") {
+        return "makeup-ultra-fast-shaders"
+    }
+    id
+}
+
+priv fn eb_pack_display(key: str) -> Option<str> {
+    if key == "vanilla" {
+        .Some("Vanilla (no shaders)")
+    } else if key == "complementary-reimagined" {
+        .Some("Complementary Shaders - Reimagined")
+    } else if key == "complementary-unbound" {
+        .Some("Complementary Shaders - Unbound")
+    } else if key == "bsl-shaders" {
+        .Some("BSL Shaders")
+    } else if key == "makeup-ultra-fast-shaders" {
+        .Some("MakeUp - Ultra Fast")
+    } else {
+        .None
+    }
+}
+
+priv fn eb_match_line_after_prefix_ws(txt: str, prefix: str) -> Option<str> {
+    let pos: u64 = 0u64
+    while true {
+        let .Some(hit) = eb_find_from(txt, prefix, pos) else { return .None }
+        let start: u64 = hit + prefix.len()
+        while start < txt.len() && eb_is_ws(txt.byte(start)) {
+            start += 1u64
+        }
+        let end: u64 = start
+        while end < txt.len() && txt.byte(end) != '\n' && txt.byte(end) != '\r' {
+            end += 1u64
+        }
+        if end > start {
+            return .Some(txt[start..end].trim().clone())
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn eb_read_gpu_from_log(log_path: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let .Some(txt) = fs_read_text(log_path) else {
+        return (.None, .None)
+    }
+    let renderer: Option<str> = eb_match_line_after_prefix_ws(txt, "OpenGL Renderer:")
+    let gl_version: Option<str> = eb_match_line_after_prefix_ws(txt, "OpenGL Version:")
+    (move renderer, move gl_version)
+}
+
+priv struct EbRtxSpec {
+    pub key: str,
+    pub rel_dir: str,
+    pub mode: str,
+    pub req_w: u64,
+    pub req_h: u64,
+    pub rd: u64,
+    pub log_name: str,
+}
+
+priv fn eb_pair_rtx_run(
+    runs: EbObj,
+    bs_key: str,
+    iris_key: str,
+    label: str,
+    req_res: str,
+    rd: u64,
+) -> str {
+    let bs_raw: Option<str> = match eb_obj_get(runs, bs_key) {
+        .Some(r) => if eb_json_is_object(r) { .Some(move r) } else { .None },
+        .None => .None,
+    }
+    let ir_raw: Option<str> = match eb_obj_get(runs, iris_key) {
+        .Some(r) => if eb_json_is_object(r) { .Some(move r) } else { .None },
+        .None => .None,
+    }
+    let bs_entries: Vec<str> = match bs_raw {
+        .Some(ref_b) => eb_json_field_arr_elems(ref_b, "entries"),
+        .None => Vec.new<str>(),
+    }
+    let ir_entries: Vec<str> = match ir_raw {
+        .Some(ref_i) => eb_json_field_arr_elems(ref_i, "entries"),
+        .None => Vec.new<str>(),
+    }
+    let bs_map: EbObj = eb_obj_new()
+    let keys: Vec<str> = Vec.new<str>()
+    let bi: u64 = 0u64
+    while bi < bs_entries.len() {
+        let e: str = bs_entries[bi].clone()
+        bi += 1u64
+        let pk: str = eb_json_field_str(e, "pack_key") ?? ""
+        if !str_vec_contains(keys, pk) {
+            keys.push(pk.clone())
+        }
+        eb_obj_set(mut bs_map, pk, e)
+    }
+    let ir_map: EbObj = eb_obj_new()
+    let ii: u64 = 0u64
+    while ii < ir_entries.len() {
+        let e: str = ir_entries[ii].clone()
+        ii += 1u64
+        let pk: str = eb_json_field_str(e, "pack_key") ?? ""
+        if !str_vec_contains(keys, pk) {
+            keys.push(pk.clone())
+        }
+        eb_obj_set(mut ir_map, pk, e)
+    }
+
+    let rows: Vec<str> = Vec.with_capacity<str>(keys.len())
+    let paired_bs: Vec<f64> = Vec.new<f64>()
+    let paired_ir: Vec<f64> = Vec.new<f64>()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k: str = keys[ki].clone()
+        ki += 1u64
+        let b_opt: Option<str> = eb_obj_get(bs_map, k)
+        let i_opt: Option<str> = eb_obj_get(ir_map, k)
+        let b_avg: Option<f64> = match b_opt { .Some(b) => eb_json_field_f64(b, "avg_fps"), .None => .None }
+        let b_p1: Option<f64> = match b_opt { .Some(b) => eb_json_field_f64(b, "p1_low_fps"), .None => .None }
+        let b_swap: Option<f64> = match b_opt { .Some(b) => eb_json_field_f64(b, "swap_ms"), .None => .None }
+        let i_avg: Option<f64> = match i_opt { .Some(ir) => eb_json_field_f64(ir, "avg_fps"), .None => .None }
+        let i_p1: Option<f64> = match i_opt { .Some(ir) => eb_json_field_f64(ir, "p1_low_fps"), .None => .None }
+        let i_load: Option<f64> = match i_opt { .Some(ir) => eb_json_field_f64(ir, "iris_load_ms"), .None => .None }
+
+        let speedup: Option<f64> = match (b_avg, i_avg) {
+            (.Some(ba), .Some(ia)) => if ba != 0.0f64 && ia != 0.0f64 { .Some(ba / ia) } else { .None },
+            _ => .None,
+        }
+        let p1_ratio: Option<f64> = match (b_p1, i_p1) {
+            (.Some(bp), .Some(ip)) => if bp != 0.0f64 && ip != 0.0f64 { .Some(bp / ip) } else { .None },
+            _ => .None,
+        }
+        let swap_ratio: Option<f64> = match (b_swap, i_load) {
+            (.Some(bsv), .Some(ilv)) => if bsv > 0.0f64 && ilv != 0.0f64 { .Some(ilv / bsv) } else { .None },
+            _ => .None,
+        }
+        let pname_raw: str = match eb_pack_display(k) {
+            .Some(d) => json_quote(d),
+            .None => match b_opt {
+                .Some(b) => match eb_json_field_nonnull_raw(b, "pack_name") {
+                    .Some(r) => move r,
+                    .None => match i_opt {
+                        .Some(ir) => eb_json_field_nonnull_raw(ir, "pack_name") ?? json_quote(k),
+                        .None => json_quote(k),
+                    },
+                },
+                .None => match i_opt {
+                    .Some(ir) => eb_json_field_nonnull_raw(ir, "pack_name") ?? json_quote(k),
+                    .None => json_quote(k),
+                },
+            },
+        }
+        if k != "vanilla" {
+            match (b_avg, i_avg) {
+                (.Some(ba), .Some(ia)) => {
+                    paired_bs.push(ba)
+                    paired_ir.push(ia)
+                },
+                _ => (),
+            }
+        }
+        let row: EbObj = eb_obj_new()
+        eb_obj_set_str(mut row, "pack_key", k)
+        eb_obj_set(mut row, "pack_name", pname_raw)
+        eb_obj_set(mut row, "bloodstream_avg_fps", match b_opt { .Some(b) => eb_json_field_nonnull_raw(b, "avg_fps") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "bloodstream_p1_low_fps", match b_opt { .Some(b) => eb_json_field_nonnull_raw(b, "p1_low_fps") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "bloodstream_p95_ms", match b_opt { .Some(b) => eb_json_field_nonnull_raw(b, "p95_ms") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "bloodstream_swap_ms", match b_opt { .Some(b) => eb_json_field_nonnull_raw(b, "swap_ms") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "iris_avg_fps", match i_opt { .Some(ir) => eb_json_field_nonnull_raw(ir, "avg_fps") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "iris_p1_low_fps", match i_opt { .Some(ir) => eb_json_field_nonnull_raw(ir, "p1_low_fps") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "iris_p95_ms", match i_opt { .Some(ir) => eb_json_field_nonnull_raw(ir, "p95_ms") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "iris_load_ms", match i_opt { .Some(ir) => eb_json_field_nonnull_raw(ir, "iris_load_ms") ?? "null", .None => "null" })
+        eb_obj_set(mut row, "iris_ok", match i_opt { .Some(ir) => eb_json_field_nonnull_raw(ir, "iris_ok") ?? "null", .None => "null" })
+        eb_obj_set_opt_f64_rounded(mut row, "speedup_vs_iris", speedup, 2u8)
+        eb_obj_set_opt_f64_rounded(mut row, "p1_low_ratio_vs_iris", p1_ratio, 2u8)
+        eb_obj_set_opt_f64_rounded(mut row, "iris_load_over_bs_swap", swap_ratio, 0u8)
+        rows.push(eb_obj_encode(row))
+    }
+
+    let paired_count: u64 = paired_bs.len()
+    let bs_mean: Option<f64> = eb_mean(paired_bs)
+    let ir_mean: Option<f64> = eb_mean(paired_ir)
+    let ratio: Option<f64> = match (bs_mean, ir_mean) {
+        (.Some(bm), .Some(im)) => if bm != 0.0f64 && im != 0.0f64 { .Some(bm / im) } else { .None },
+        _ => .None,
+    }
+    let out: EbObj = eb_obj_new()
+    eb_obj_set_str(mut out, "id", label)
+    eb_obj_set_str(mut out, "requested_resolution", req_res)
+    eb_obj_set(mut out, "actual_gl_resolution_bs", match bs_raw { .Some(b) => eb_json_field_nonnull_raw(b, "actual_gl_resolution") ?? "null", .None => "null" })
+    eb_obj_set(mut out, "actual_gl_resolution_iris", match ir_raw { .Some(ir) => eb_json_field_nonnull_raw(ir, "actual_gl_resolution") ?? "null", .None => "null" })
+    eb_obj_set_u64(mut out, "render_distance", rd)
+    eb_obj_set_u64(mut out, "paired_shaded_count", paired_count)
+    eb_obj_set_opt_f64_rounded(mut out, "mean_bloodstream_fps_paired", bs_mean, 2u8)
+    eb_obj_set_opt_f64_rounded(mut out, "mean_iris_fps_paired", ir_mean, 2u8)
+    eb_obj_set_opt_f64_rounded(mut out, "ratio_of_means", ratio, 2u8)
+    eb_obj_set(mut out, "rows", eb_arr_encode(rows))
+    eb_obj_encode(out)
+}
+
+priv fn eb_build_rtx5070ti(
+    repo_root: str,
+    existing_path: str,
+    preserve: bool,
+    generated_at: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let existing: Option<str> = match eb_read_existing_receipt(existing_path, preserve) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let out_root: str = pjoin(repo_root, "bench/mc-run/out")
+    let specs: Vec<EbRtxSpec> = [
+        EbRtxSpec { key: "bs_1920x1080_rd12", rel_dir: "sanity", mode: "bloodstream", req_w: 1920u64, req_h: 1080u64, rd: 12u64, log_name: "sanity.log" },
+        EbRtxSpec { key: "iris_1920x1080_rd12", rel_dir: "adais-bench/iris1080", mode: "iris", req_w: 1920u64, req_h: 1080u64, rd: 12u64, log_name: "run.log" },
+        EbRtxSpec { key: "bs_3440x1440_rd12", rel_dir: "adais-bench/bs3440_12", mode: "bloodstream", req_w: 3440u64, req_h: 1440u64, rd: 12u64, log_name: "run.log" },
+        EbRtxSpec { key: "iris_3440x1440_rd12", rel_dir: "adais-bench/iris3440_12", mode: "iris", req_w: 3440u64, req_h: 1440u64, rd: 12u64, log_name: "run.log" },
+        EbRtxSpec { key: "bs_3440x1440_rd24", rel_dir: "adais-bench/bs3440_24", mode: "bloodstream", req_w: 3440u64, req_h: 1440u64, rd: 24u64, log_name: "run.log" },
+        EbRtxSpec { key: "iris_3440x1440_rd24", rel_dir: "adais-bench/iris3440_24", mode: "iris", req_w: 3440u64, req_h: 1440u64, rd: 24u64, log_name: "run.log" },
+        EbRtxSpec { key: "bs_3440x1440_rd32", rel_dir: "adais-bench/bs3440_32", mode: "bloodstream", req_w: 3440u64, req_h: 1440u64, rd: 32u64, log_name: "run.log" },
+        EbRtxSpec { key: "iris_3440x1440_rd32", rel_dir: "adais-bench/iris3440_32", mode: "iris", req_w: 3440u64, req_h: 1440u64, rd: 32u64, log_name: "run.log" },
+    ]
+    let existing_runs: Option<str> = if preserve {
+        match existing {
+            .Some(ex) => eb_json_field_obj(ex, "runs"),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let runs: EbObj = eb_obj_new()
+    let fresh_count: u64 = 0u64
+    let gpu_renderer: Option<str> = .None
+    let gpu_gl_ver: Option<str> = .None
+
+    let si: u64 = 0u64
+    while si < specs.len() {
+        let sp_key: str = specs[si].key.clone()
+        let sp_rel: str = specs[si].rel_dir.clone()
+        let sp_mode: str = specs[si].mode.clone()
+        let sp_w: u64 = specs[si].req_w
+        let sp_h: u64 = specs[si].req_h
+        let sp_rd: u64 = specs[si].rd
+        let sp_log: str = specs[si].log_name.clone()
+        si += 1u64
+
+        let dir: str = pjoin(out_root, sp_rel)
+        let summary_path: str = pjoin(dir, "summary.json")
+        let summary_opt: Option<str> = eb_read_json_if_exists(summary_path)
+        let .Some(summary) = summary_opt else {
+            let kept: str = match existing_runs {
+                .Some(er) => eb_json_field_raw(er, sp_key) ?? "null",
+                .None => "null",
+            }
+            eb_obj_set(mut runs, sp_key, kept)
+            continue
+        }
+        if !eb_json_truthy(summary) {
+            let kept: str = match existing_runs {
+                .Some(er) => eb_json_field_raw(er, sp_key) ?? "null",
+                .None => "null",
+            }
+            eb_obj_set(mut runs, sp_key, kept)
+            continue
+        }
+        fresh_count += 1u64
+        if gpu_renderer is .None {
+            let (gr, gv) = eb_read_gpu_from_log(pjoin(dir, sp_log))
+            gpu_renderer = move gr
+            gpu_gl_ver = move gv
+        }
+        let results: Vec<str> = eb_json_field_arr_elems(summary, "results")
+        let entries: Vec<str> = Vec.with_capacity<str>(results.len())
+        let first_w: Option<str> = .None
+        let first_h: Option<str> = .None
+        let ri: u64 = 0u64
+        while ri < results.len() {
+            let r: str = results[ri].clone()
+            let pk: str = eb_normalize_pack_key(r)
+            let pname: Option<str> = match eb_pack_display(pk) {
+                .Some(d) => .Some(json_quote(d)),
+                .None => match eb_json_field_nonnull_raw(r, "packName") {
+                    .Some(v) => .Some(move v),
+                    .None => match eb_json_field_nonnull_raw(r, "irisPack") {
+                        .Some(v) => .Some(move v),
+                        .None => eb_json_field_raw(r, "label"),
+                    },
+                },
+            }
+            let gw: str = eb_json_field_nonnull_raw(r, "glWidth") ?? "null"
+            let gh: str = eb_json_field_nonnull_raw(r, "glHeight") ?? "null"
+            if ri == 0u64 && eb_json_truthy(gw) && eb_json_truthy(gh) {
+                first_w = .Some(eb_json_to_string(gw))
+                first_h = .Some(eb_json_to_string(gh))
+            }
+            let iris_err: Option<str> = match eb_json_field_raw(r, "irisError") {
+                .Some(ie) => if eb_json_truthy(ie) { .Some(eb_json_to_string(ie)) } else { .None },
+                .None => .None,
+            }
+            let eo: EbObj = eb_obj_new()
+            eb_obj_set_str(mut eo, "pack_key", pk)
+            match pname {
+                .Some(pn) => eb_obj_set(mut eo, "pack_name", pn),
+                .None => (),
+            }
+            match eb_json_field_raw(r, "label") {
+                .Some(lb) => eb_obj_set(mut eo, "label", lb),
+                .None => (),
+            }
+            eb_obj_set(mut eo, "gl_width", gw)
+            eb_obj_set(mut eo, "gl_height", gh)
+            eb_obj_set(mut eo, "samples", eb_json_field_nonnull_raw(r, "samples") ?? "null")
+            eb_obj_set(mut eo, "warmup_frames", eb_json_field_nonnull_raw(r, "warmupFrames") ?? "null")
+            eb_obj_set_opt_f64_rounded(mut eo, "avg_fps", eb_json_field_f64(r, "avgFps"), 2u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "median_fps", eb_json_field_f64(r, "medianFps"), 2u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "p1_low_fps", eb_json_field_f64(r, "p1LowFps"), 2u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "avg_ms", eb_json_field_f64(r, "avgMs"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "p50_ms", eb_json_field_f64(r, "p50Ms"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "p95_ms", eb_json_field_f64(r, "p95Ms"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "p99_ms", eb_json_field_f64(r, "p99Ms"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "min_ms", eb_json_field_f64(r, "minMs"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "max_ms", eb_json_field_f64(r, "maxMs"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "swap_ms", eb_json_field_f64(r, "swapMs"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "compile_ms", eb_json_field_f64(r, "compileMs"), 4u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "eval_us", eb_json_field_f64(r, "evalUs"), 2u8)
+            eb_obj_set_opt_f64_rounded(mut eo, "shadow_cache_hit_pct", eb_json_field_f64(r, "shadowCacheHitPct"), 2u8)
+            eb_obj_set(mut eo, "native_active", eb_json_field_nonnull_raw(r, "nativeActive") ?? "null")
+            eb_obj_set(mut eo, "iris_pack", eb_json_field_nonnull_raw(r, "irisPack") ?? "null")
+            eb_obj_set(mut eo, "iris_ok", eb_json_field_nonnull_raw(r, "irisOk") ?? "null")
+            eb_obj_set(mut eo, "iris_fallback", eb_json_field_nonnull_raw(r, "irisFallback") ?? "null")
+            eb_obj_set_opt_f64_rounded(mut eo, "iris_load_ms", eb_json_field_f64(r, "irisLoadMs"), 2u8)
+            eb_obj_set_opt_str(mut eo, "iris_error", iris_err)
+            entries.push(eb_obj_encode(eo))
+            ri += 1u64
+        }
+        let actual_res: Option<str> = match (first_w, first_h) {
+            (.Some(w), .Some(h)) => .Some("${w}x${h}"),
+            _ => .None,
+        }
+        let ok_flag: bool = match eb_json_field_raw(summary, "ok") {
+            .Some(v) => eb_json_truthy(v),
+            .None => false,
+        }
+        let ro: EbObj = eb_obj_new()
+        eb_obj_set_str(mut ro, "source_file", eb_rel_posix(repo_root, summary_path))
+        eb_obj_set(mut ro, "mode", eb_json_field_nonnull_raw(summary, "mode") ?? json_quote(sp_mode))
+        eb_obj_set(mut ro, "loader", eb_json_field_nonnull_raw(summary, "loader") ?? "null")
+        eb_obj_set(mut ro, "mc_version", eb_json_field_nonnull_raw(summary, "mcVersion") ?? "null")
+        eb_obj_set(mut ro, "profile", eb_json_field_nonnull_raw(summary, "profile") ?? "null")
+        eb_obj_set_str(mut ro, "requested_resolution", "${fmt_u64(sp_w)}x${fmt_u64(sp_h)}")
+        eb_obj_set_opt_str(mut ro, "actual_gl_resolution", actual_res)
+        eb_obj_set_u64(mut ro, "render_distance", sp_rd)
+        eb_obj_set_bool(mut ro, "ok", ok_flag)
+        eb_obj_set(mut ro, "completed", eb_json_field_nonnull_raw(summary, "completed") ?? fmt_u64(entries.len()))
+        eb_obj_set(mut ro, "requested", eb_json_field_nonnull_raw(summary, "requested") ?? fmt_u64(entries.len()))
+        eb_obj_set(mut ro, "entries", eb_arr_encode(entries))
+        eb_obj_set(mut runs, sp_key, eb_obj_encode(ro))
+    }
+
+    if fresh_count == 0u64 && preserve {
+        match existing {
+            .Some(ex) => return .Ok(ex.clone()),
+            .None => (),
+        }
+    }
+
+    let existing_hw: Option<str> = if preserve {
+        match existing {
+            .Some(ex) => eb_json_field_obj(ex, "hardware"),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let gpu_raw: str = match gpu_renderer {
+        .Some(g) => json_quote(g),
+        .None => match existing_hw {
+            .Some(hw) => eb_json_field_nonnull_raw(hw, "gpu") ?? json_quote("NVIDIA GeForce RTX 5070 Ti"),
+            .None => json_quote("NVIDIA GeForce RTX 5070 Ti"),
+        },
+    }
+    let gl_raw: str = match gpu_gl_ver {
+        .Some(g) => json_quote(g),
+        .None => match existing_hw {
+            .Some(hw) => eb_json_field_nonnull_raw(hw, "gl_version") ?? "null",
+            .None => "null",
+        },
+    }
+    let hw: EbObj = eb_obj_new()
+    eb_obj_set_str(mut hw, "machine", "adais (Windows 11 x86_64)")
+    eb_obj_set(mut hw, "gpu", gpu_raw)
+    eb_obj_set(mut hw, "gl_version", gl_raw)
+    eb_obj_set_str(mut hw, "mc_version", "1.21.1")
+    eb_obj_set_str(mut hw, "loader", "NeoForge")
+    eb_obj_set_str(mut hw, "protocol_source", "bench/bench_adais.ps1")
+    eb_obj_set_str(mut hw, "world", "blood_bench")
+    eb_obj_set_str(mut hw, "camera", "16.5, 84.0, -95.5, yaw=-88.0, pitch=5.0")
+    eb_obj_set_u64(mut hw, "world_time_ticks", 4500u64)
+
+    let caveats: Vec<str> = [
+        "Requested 3440x1440 windowed runs recorded actual OpenGL framebuffer height of 1421 px (3440x1421) due to Windows titlebar clamping; both Bloodstream and Iris ran at identical 3440x1421.",
+        "1920x1080 Bloodstream comes from bench/mc-run/out/sanity (rd=12, 25 warmup + 80 frames, screenshots=true taken outside the sampler window); Iris 1920x1080 comes from bench/mc-run/out/adais-bench/iris1080 (rd=12, 25 warmup + 80 frames).",
+        "nativeActive was false in these NeoForge 1.21.1 Bloodstream 1.0.0 runs (Java UBO evaluator path).",
+        "iris_3440x1440_rd32 was not executed in bench_adais.ps1 and is recorded as null.",
+    ]
+    let comps: Vec<str> = [
+        eb_pair_rtx_run(runs, "bs_1920x1080_rd12", "iris_1920x1080_rd12", "1920x1080_rd12", "1920x1080", 12u64),
+        eb_pair_rtx_run(runs, "bs_3440x1440_rd12", "iris_3440x1440_rd12", "3440x1440_rd12", "3440x1440", 12u64),
+        eb_pair_rtx_run(runs, "bs_3440x1440_rd24", "iris_3440x1440_rd24", "3440x1440_rd24", "3440x1440", 24u64),
+        eb_pair_rtx_run(runs, "bs_3440x1440_rd32", "iris_3440x1440_rd32", "3440x1440_rd32", "3440x1440", 32u64),
+    ]
+    let root: EbObj = match existing {
+        .Some(ex) => eb_obj_from_raw(ex),
+        .None => eb_obj_new(),
+    }
+    eb_set_base_meta(mut root, "rtx5070ti_fps", generated_at)
+    eb_obj_set_str(mut root, "status", "legacy_pre_vessel_prototype_placeholder")
+    eb_obj_set_bool(mut root, "comparable_to_iris_deferred_shadows", false)
+    eb_obj_set_str(
+        mut root,
+        "harness_caveat",
+        "Captured inside NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix comparing a 28-float post-process grading filter against full multi-pass Iris shaderpacks.",
+    )
+    eb_obj_set(mut root, "hardware", eb_obj_encode(hw))
+    eb_obj_set(mut root, "caveats", eb_str_arr_encode(caveats))
+    eb_obj_set(mut root, "comparisons", eb_arr_encode(comps))
+    eb_obj_set(mut root, "runs", eb_obj_encode(runs))
+    .Ok(eb_obj_encode(root))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Apple M4 Air FPS receipt (bench/combined-30.json + report references)
+// ---------------------------------------------------------------------------
+
+priv fn eb_copy_opt_field(mut dst: EbObj, src: str, key: str) {
+    match eb_json_field_raw(src, key) {
+        .Some(v) => eb_obj_set(mut dst, key, v),
+        .None => (),
+    }
+}
+
+priv fn eb_build_m4_air(
+    repo_root: str,
+    existing_path: str,
+    preserve: bool,
+    generated_at: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let existing: Option<str> = match eb_read_existing_receipt(existing_path, preserve) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let comb_path: str = pjoin(repo_root, "bench/combined-30.json")
+    let has_comb: bool = fs_exists(comb_path)
+    let comb: Vec<str> = if has_comb {
+        match eb_read_json_if_exists(comb_path) {
+            .Some(raw) => eb_json_arr_elems(raw),
+            .None => Vec.new<str>(),
+        }
+    } else {
+        Vec.new<str>()
+    }
+    if !has_comb && preserve {
+        match existing {
+            .Some(ex) => {
+                match eb_json_field_obj(ex, "retina_2560x1664_top30") {
+                    .Some(ret) => {
+                        if eb_json_field_bool(ret, "computed_from_disk") == .Some(true) {
+                            return .Ok(ex.clone())
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+
+    let ok_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    let crash_count: u64 = 0u64
+    let gl41_fail: u64 = 0u64
+    let closed_fs_fail: u64 = 0u64
+    let bs_ok_total: u64 = 0u64
+    let bs_all_avg: Vec<f64> = Vec.new<f64>()
+    let bs_all_med: Vec<f64> = Vec.new<f64>()
+    let bs_all_swap: Vec<f64> = Vec.new<f64>()
+    let bs_ok_avg: Vec<f64> = Vec.new<f64>()
+    let bs_ok_med: Vec<f64> = Vec.new<f64>()
+    let ir_ok_avg: Vec<f64> = Vec.new<f64>()
+    let ir_ok_load: Vec<f64> = Vec.new<f64>()
+    let ok_ratios: Vec<f64> = Vec.new<f64>()
+    let ok_ssim: Vec<f64> = Vec.new<f64>()
+    let ok_mae: Vec<f64> = Vec.new<f64>()
+    let ok_mae_red: Vec<f64> = Vec.new<f64>()
+    let mellow_raw: Option<str> = .None
+    let packs_out: Vec<str> = Vec.with_capacity<str>(comb.len())
+
+    let i: u64 = 0u64
+    while i < comb.len() {
+        let p: str = comb[i].clone()
+        i += 1u64
+        let status: str = eb_json_field_str(p, "iris_status") ?? ""
+        let bavg: Option<f64> = eb_json_field_f64(p, "bs_pulse_avg_fps")
+        let bmed: Option<f64> = eb_json_field_f64(p, "bs_pulse_med_fps")
+        let bswap: Option<f64> = eb_json_field_f64(p, "bs_swap_ms")
+        let ifps: Option<f64> = eb_json_field_f64(p, "iris_fps")
+        if bavg is .Some(v) {
+            bs_ok_total += 1u64
+            bs_all_avg.push(v)
+        }
+        if bmed is .Some(v) { bs_all_med.push(v) }
+        if bswap is .Some(v) { bs_all_swap.push(v) }
+        if status == "OK" {
+            ok_count += 1u64
+            if bavg is .Some(v) { bs_ok_avg.push(v) }
+            if bmed is .Some(v) { bs_ok_med.push(v) }
+            if ifps is .Some(v) { ir_ok_avg.push(v) }
+            if eb_json_field_f64(p, "iris_load_ms") is .Some(v) { ir_ok_load.push(v) }
+            match (bavg, ifps) {
+                (.Some(bv), .Some(iv)) => {
+                    if iv > 0.0f64 {
+                        ok_ratios.push(bv / iv)
+                    }
+                },
+                _ => (),
+            }
+            if eb_json_field_f64(p, "ssim") is .Some(v) { ok_ssim.push(v) }
+            if eb_json_field_f64(p, "mae") is .Some(v) { ok_mae.push(v) }
+            if eb_json_field_f64(p, "mae_reduction_pct") is .Some(v) { ok_mae_red.push(v) }
+        } else if status == "FAIL" {
+            fail_count += 1u64
+            let err_str: str = match eb_json_field_nonnull_raw(p, "iris_error") {
+                .Some(er) => eb_json_to_string(er),
+                .None => "",
+            }
+            if err_str.contains("ClosedFileSystemException") {
+                closed_fs_fail += 1u64
+            } else {
+                gl41_fail += 1u64
+            }
+        } else if status == "CRASH" {
+            crash_count += 1u64
+        }
+        if mellow_raw is .None && eb_json_field_f64(p, "rank") == .Some(9.0f64) {
+            mellow_raw = .Some(p.clone())
+        }
+        let po: EbObj = eb_obj_new()
+        eb_copy_opt_field(mut po, p, "rank")
+        eb_copy_opt_field(mut po, p, "slug")
+        eb_copy_opt_field(mut po, p, "title")
+        eb_copy_opt_field(mut po, p, "zip_mb")
+        eb_copy_opt_field(mut po, p, "blood_kb")
+        eb_copy_opt_field(mut po, p, "iris_status")
+        eb_copy_opt_field(mut po, p, "iris_fps")
+        eb_copy_opt_field(mut po, p, "iris_p95_ms")
+        eb_copy_opt_field(mut po, p, "iris_load_ms")
+        eb_copy_opt_field(mut po, p, "bs_pulse_avg_fps")
+        eb_copy_opt_field(mut po, p, "bs_pulse_med_fps")
+        eb_copy_opt_field(mut po, p, "bs_pulse_p95_ms")
+        eb_copy_opt_field(mut po, p, "bs_pulse_p1_fps")
+        eb_copy_opt_field(mut po, p, "bs_cool_fps")
+        eb_copy_opt_field(mut po, p, "bs_swap_ms")
+        eb_copy_opt_field(mut po, p, "speedup_vs_iris")
+        eb_copy_opt_field(mut po, p, "ssim")
+        eb_copy_opt_field(mut po, p, "mae")
+        packs_out.push(eb_obj_encode(po))
+    }
+
+    let bs_ok_mean: Option<f64> = eb_mean(bs_ok_avg)
+    let ir_ok_mean: Option<f64> = eb_mean(ir_ok_avg)
+    let faster_cnt: u64 = 0u64
+    let slower_cnt: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < ok_ratios.len() {
+        if ok_ratios[ri] >= 1.0f64 { faster_cnt += 1u64 } else { slower_cnt += 1u64 }
+        ri += 1u64
+    }
+    let ratio_of_means: Option<f64> = match (bs_ok_mean, ir_ok_mean) {
+        (.Some(bm), .Some(im)) => if bm != 0.0f64 && im != 0.0f64 { .Some(bm / im) } else { .None },
+        _ => .None,
+    }
+
+    let fail_bd: EbObj = eb_obj_new()
+    eb_obj_set_u64(mut fail_bd, "gl41_or_api_error", gl41_fail)
+    eb_obj_set_u64(mut fail_bd, "closed_file_system_exception", closed_fs_fail)
+    eb_obj_set_u64(mut fail_bd, "native_sigsegv_crash", crash_count)
+
+    let all30: EbObj = eb_obj_new()
+    eb_obj_set_opt_f64_rounded(mut all30, "bloodstream_avg_fps_mean", eb_mean(bs_all_avg), 2u8)
+    eb_obj_set_opt_f64_rounded(mut all30, "bloodstream_avg_fps_min", eb_min_f64(bs_all_avg), 2u8)
+    eb_obj_set_opt_f64_rounded(mut all30, "bloodstream_avg_fps_max", eb_max_f64(bs_all_avg), 2u8)
+    eb_obj_set_opt_f64_rounded(mut all30, "bloodstream_med_fps_mean", eb_mean(bs_all_med), 2u8)
+    eb_obj_set_opt_f64_rounded(mut all30, "bloodstream_swap_ms_mean", eb_mean(bs_all_swap), 4u8)
+    eb_obj_set_opt_f64_rounded(mut all30, "bloodstream_swap_ms_max", eb_max_f64(bs_all_swap), 4u8)
+
+    let paired15: EbObj = eb_obj_new()
+    eb_obj_set_u64(mut paired15, "count", ok_count)
+    eb_obj_set_opt_f64_rounded(mut paired15, "bloodstream_avg_fps_mean", bs_ok_mean, 2u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "bloodstream_med_fps_mean", eb_mean(bs_ok_med), 2u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "iris_avg_fps_mean", ir_ok_mean, 2u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "ratio_of_means", ratio_of_means, 2u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "mean_of_per_pack_ratios", eb_mean(ok_ratios), 2u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "min_per_pack_ratio", eb_min_f64(ok_ratios), 2u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "max_per_pack_ratio", eb_max_f64(ok_ratios), 2u8)
+    eb_obj_set_u64(mut paired15, "bloodstream_faster_count", faster_cnt)
+    eb_obj_set_u64(mut paired15, "bloodstream_slower_count", slower_cnt)
+    eb_obj_set_opt_f64_rounded(mut paired15, "iris_load_ms_mean", eb_mean(ir_ok_load), 1u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "iris_load_ms_median", eb_median(ir_ok_load), 1u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "iris_load_ms_min", eb_min_f64(ir_ok_load), 1u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "iris_load_ms_max", eb_max_f64(ir_ok_load), 1u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "mean_ssim", eb_mean(ok_ssim), 4u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "mean_mae", eb_mean(ok_mae), 2u8)
+    eb_obj_set_opt_f64_rounded(mut paired15, "mean_mae_reduction_pct", eb_mean(ok_mae_red), 1u8)
+
+    let mellow_json: str = match mellow_raw {
+        .Some(m) => {
+            let mo: EbObj = eb_obj_new()
+            eb_copy_opt_field(mut mo, m, "rank")
+            eb_copy_opt_field(mut mo, m, "slug")
+            eb_copy_opt_field(mut mo, m, "title")
+            if eb_json_field_raw(m, "bs_pulse_avg_fps") is .Some(v) { eb_obj_set(mut mo, "bloodstream_avg_fps", v) }
+            if eb_json_field_raw(m, "bs_pulse_med_fps") is .Some(v) { eb_obj_set(mut mo, "bloodstream_med_fps", v) }
+            if eb_json_field_raw(m, "iris_fps") is .Some(v) { eb_obj_set(mut mo, "iris_avg_fps", v) }
+            eb_copy_opt_field(mut mo, m, "speedup_vs_iris")
+            eb_obj_set_str(
+                mut mo,
+                "explanation",
+                "Iris runs Mellow faster in sustained pulse; Mellow is a lightweight pack while Bloodstream executes a single-pass LDR post-process grading preset (no shadow map or MRT G-buffers).",
+            )
+            eb_obj_encode(mo)
+        },
+        .None => "null",
+    }
+
+    let retina: EbObj = eb_obj_new()
+    eb_obj_set_str(mut retina, "source_file", eb_rel_posix(repo_root, comb_path))
+    eb_obj_set_bool(mut retina, "computed_from_disk", comb.len() > 0u64)
+    eb_obj_set_str(mut retina, "resolution", "2560x1664")
+    eb_obj_set_u64(mut retina, "render_distance", 12u64)
+    eb_obj_set_str(mut retina, "profile", "pulse (sustained thermally warmed 31-step sweep, v3 HDR Forward+)")
+    eb_obj_set_u64(mut retina, "total_packs", comb.len())
+    eb_obj_set_u64(mut retina, "bloodstream_ok", bs_ok_total)
+    eb_obj_set_u64(mut retina, "iris_ok", ok_count)
+    eb_obj_set_u64(mut retina, "iris_fail", fail_count)
+    eb_obj_set_u64(mut retina, "iris_crash", crash_count)
+    eb_obj_set(mut retina, "iris_failure_breakdown", eb_obj_encode(fail_bd))
+    eb_obj_set(mut retina, "all_30_summary", eb_obj_encode(all30))
+    eb_obj_set(mut retina, "paired_15_iris_ok_summary", eb_obj_encode(paired15))
+    eb_obj_set(mut retina, "mellow_honesty_note", mellow_json)
+    eb_obj_set(mut retina, "packs", eb_arr_encode(packs_out))
+
+    let hw_raw: str = r#"{"machine":"Apple MacBook Air 13-inch (Mac16,12), fanless","soc_gpu":"Apple M4, 10-core GPU","memory_gb":24,"os":"macOS 27.0.1 (build 26A434)","graphics_api":"Apple OpenGL 4.1-over-Metal","mc_version":"1.21.1","loader":"NeoForge 21.1.222","sodium":"0.6.13","iris":"1.8.12","bloodstream":"1.0.0 (Blood 0.0.13, native libbloodstream.dylib)"}"#
+    let cool_raw: str = r#"{"source_status":"recorded_from_air_host_run_no_local_json","local_receipt_present":false,"note":"Verified 4-mod cool-idle 1080p and sunset pan sweep captured on air (M4 MacBook Air); raw per-frame JSON files live on air and are not committed inside bench/ yet.","resolution":"1920x1080","rd12_static":[{"pack_key":"vanilla","pack_name":"Vanilla (no shaders)","bloodstream_avg_fps":390.1,"iris_avg_fps":null,"speedup_vs_iris":null},{"pack_key":"complementary-reimagined","pack_name":"Complementary Shaders - Reimagined","bloodstream_avg_fps":158.4,"iris_avg_fps":57.2,"speedup_vs_iris":2.77},{"pack_key":"complementary-unbound","pack_name":"Complementary Shaders - Unbound","bloodstream_avg_fps":156.7,"iris_avg_fps":42,"speedup_vs_iris":3.73},{"pack_key":"bsl-shaders","pack_name":"BSL Shaders","bloodstream_avg_fps":127.8,"iris_avg_fps":42.7,"speedup_vs_iris":2.99},{"pack_key":"makeup-ultra-fast-shaders","pack_name":"MakeUp - Ultra Fast","bloodstream_avg_fps":196.4,"iris_avg_fps":84.9,"speedup_vs_iris":2.31}],"rd16_sunset_pan":{"render_distance":16,"scene":"sunset pan","bloodstream_avg_fps":177.9,"iris_avg_fps":56.7,"speedup_vs_iris":3.14,"bloodstream_p1_low_fps":90,"iris_p1_low_fps":29.4,"p1_low_ratio_vs_iris":3.06},"rd24_sunset_pan":{"render_distance":24,"scene":"sunset pan","bloodstream_avg_fps":105.5,"iris_avg_fps":42.8,"speedup_vs_iris":2.46}}"#
+    let refs_raw: str = r#"{"source_file":"bench/BENCHMARK_REPORT.md","rd12_vanilla":{"iris_mode_avg_fps":137.5,"bloodstream_slot0_pulse_avg_fps":199.1,"bloodstream_slot0_cool_avg_fps":255.58},"rd12_isolated_cool_pulse_7pack_mean":{"avg_fps":95.95,"med_fps":99.51,"bsl_avg_fps":110.5,"comp_reimagined_avg_fps":109.7},"rd12_flash_8pack_mean":{"avg_fps":118.54,"med_fps":150.11},"rd32_pulse_5pack_paired":{"iris_avg_fps_mean":24.11,"bloodstream_avg_fps_mean":53.33,"ratio":2.21},"rd32_flash_3pack_mean":{"avg_fps":86.26,"med_fps":111.17},"atlas_compile_32slot_ms":22}"#
+
+    let root: EbObj = match existing {
+        .Some(ex) => eb_obj_from_raw(ex),
+        .None => eb_obj_new(),
+    }
+    eb_set_base_meta(mut root, "m4_air_fps", generated_at)
+    eb_obj_set_str(mut root, "status", "legacy_pre_vessel_prototype_placeholder")
+    eb_obj_set_bool(mut root, "comparable_to_iris_deferred_shadows", false)
+    eb_obj_set_str(
+        mut root,
+        "harness_caveat",
+        "Captured inside NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix comparing a 28-float post-process grading filter against full multi-pass Iris shaderpacks.",
+    )
+    eb_obj_set(mut root, "hardware", hw_raw)
+    eb_obj_set(mut root, "cool_idle_1080p_4mod", cool_raw)
+    eb_obj_set(mut root, "retina_2560x1664_top30", eb_obj_encode(retina))
+    eb_obj_set(mut root, "retina_2560x1664_report_references", refs_raw)
+    .Ok(eb_obj_encode(root))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Bundle sizes receipt (measured directly from disk)
+// ---------------------------------------------------------------------------
+
+/// Converts a Maven coordinate (`group:artifact:version[:classifier][@ext]`) to a relative path.
+pub fn maven_coord_to_rel_path(coord: str) -> Option<str> {
+    let ext: str = "jar"
+    let core: str = coord.clone()
+    match eb_find_from(core, "@", 0u64) {
+        .Some(at) => {
+            ext = core[at + 1u64..core.len()].clone()
+            core = core[0u64..at].clone()
+        },
+        .None => (),
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= core.len() {
+        if i == core.len() || core.byte(i) == ':' {
+            parts.push(core[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() < 3u64
+        || parts[0u64].len() == 0u64
+        || parts[1u64].len() == 0u64
+        || parts[2u64].len() == 0u64
+        || ext.len() == 0u64
+    {
+        return .None
+    }
+    let gb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(parts[0u64].len())
+    let gi: u64 = 0u64
+    while gi < parts[0u64].len() {
+        let c: u8 = parts[0u64].byte(gi)
+        gb.push_byte(if c == '.' { '/' } else { c })
+        gi += 1u64
+    }
+    let group: str = bytes_to_str_lossy(gb)
+    let artifact: str = parts[1u64].clone()
+    let version: str = parts[2u64].clone()
+    let classifier: str = if parts.len() >= 4u64 && parts[3u64].len() > 0u64 {
+        "-${parts[3u64]}"
+    } else {
+        ""
+    }
+    .Some("${group}/${artifact}/${version}/${artifact}-${version}${classifier}.${ext}")
+}
+
+priv struct EbMetaLibs {
+    pub declared_count: u64,
+    pub found_count: u64,
+    pub missing_count: u64,
+    pub total_bytes: u64,
+    pub items_raw: str,
+}
+
+priv fn eb_measure_meta_libraries(
+    prism_root: str,
+    meta_rel: str,
+) -> Option<EbMetaLibs> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let meta_path: str = pjoin(pjoin(prism_root, "meta"), meta_rel)
+    let .Some(meta) = eb_read_json_if_exists(meta_path) else {
+        return .None
+    }
+    if !eb_json_truthy(meta) {
+        return .None
+    }
+    let lib_root: str = pjoin(prism_root, "libraries")
+    let libs: Vec<str> = eb_json_field_arr_elems(meta, "libraries")
+    let declared: u64 = libs.len()
+    let total_bytes: u64 = 0u64
+    let found_count: u64 = 0u64
+    let missing_count: u64 = 0u64
+    let items: Vec<str> = Vec.with_capacity<str>(declared)
+    let i: u64 = 0u64
+    while i < declared {
+        let lib: str = libs[i].clone()
+        i += 1u64
+        if !eb_json_is_object(lib) {
+            continue
+        }
+        let .Some(name) = eb_json_field_str(lib, "name") else {
+            continue
+        }
+        let raw_rel: Option<str> = match eb_json_field_obj(lib, "downloads") {
+            .Some(dl) => match eb_json_field_obj(dl, "artifact") {
+                .Some(art) => match eb_json_field_str(art, "path") {
+                    .Some(p) => .Some(move p),
+                    .None => maven_coord_to_rel_path(name),
+                },
+                .None => maven_coord_to_rel_path(name),
+            },
+            .None => maven_coord_to_rel_path(name),
+        }
+        let sz: Option<u64> = match raw_rel {
+            .Some(rr) => {
+                if rr.len() == 0u64 || eb_has_nul(rr) {
+                    .None
+                } else {
+                    let candidate: str = pjoin(lib_root, rr)
+                    if eb_is_path_inside(lib_root, candidate) {
+                        eb_safe_stat_size(candidate)
+                    } else {
+                        .None
+                    }
+                }
+            },
+            .None => .None,
+        }
+        let item: EbObj = eb_obj_new()
+        eb_obj_set_str(mut item, "name", name)
+        eb_obj_set_opt_u64(mut item, "bytes", sz)
+        items.push(eb_obj_encode(item))
+        match sz {
+            .Some(n) => {
+                total_bytes += n
+                found_count += 1u64
+            },
+            .None => missing_count += 1u64,
+        }
+    }
+    .Some(EbMetaLibs {
+        declared_count: declared,
+        found_count,
+        missing_count,
+        total_bytes,
+        items_raw: eb_arr_encode(items),
+    })
+}
+
+priv struct EbModPickSpec {
+    pub key: str,
+    pub lower_prefix: str,
+}
+
+priv fn eb_pick_mod_files(
+    mods_dir: str,
+    specs: Vec<EbModPickSpec>,
+) -> Option<str> needs { std.sys.Fs } {
+    if !fs_exists(mods_dir) {
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(mods_dir)
+    let jars: Vec<str> = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let nm: str = entries[ei].name.clone()
+        if ascii_lower_str(nm).ends_with(".jar") {
+            jars.push(move nm)
+        }
+        ei += 1u64
+    }
+    let out: EbObj = eb_obj_new()
+    let si: u64 = 0u64
+    while si < specs.len() {
+        let key: str = specs[si].key.clone()
+        let pfx: str = specs[si].lower_prefix.clone()
+        si += 1u64
+        let matched: Option<str> = .None
+        let ji: u64 = 0u64
+        while ji < jars.len() {
+            if ascii_lower_str(jars[ji]).starts_with(pfx) {
+                matched = .Some(jars[ji].clone())
+                break
+            }
+            ji += 1u64
+        }
+        match matched {
+            .Some(mf) => {
+                match eb_safe_stat_size(pjoin(mods_dir, mf)) {
+                    .Some(sz) => {
+                        let mo: EbObj = eb_obj_new()
+                        eb_obj_set_str(mut mo, "file", mf)
+                        eb_obj_set_u64(mut mo, "bytes", sz)
+                        eb_obj_set(mut out, key, eb_obj_encode(mo))
+                    },
+                    .None => eb_obj_set(mut out, key, "null"),
+                }
+            },
+            .None => eb_obj_set(mut out, key, "null"),
+        }
+    }
+    .Some(eb_obj_encode(out))
+}
+
+priv struct EbJarSize {
+    pub file: str,
+    pub bytes: u64,
+}
+
+priv fn eb_top5_jars_raw(mods_dir: str) -> str needs { std.sys.Fs } {
+    if !fs_exists(mods_dir) {
+        return "[]"
+    }
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(mods_dir)
+    let list: Vec<EbJarSize> = Vec.new<EbJarSize>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if ascii_lower_str(nm).ends_with(".jar") {
+            match eb_safe_stat_size(pjoin(mods_dir, nm)) {
+                .Some(sz) => list.push(EbJarSize { file: move nm, bytes: sz }),
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    // Stable insertion sort descending by byte size.
+    let a: u64 = 1u64
+    while a < list.len() {
+        let kf: str = list[a].file.clone()
+        let kb: u64 = list[a].bytes
+        let b: u64 = a
+        while b > 0u64 && list[b - 1u64].bytes < kb {
+            list[b].file = list[b - 1u64].file.clone()
+            list[b].bytes = list[b - 1u64].bytes
+            b -= 1u64
+        }
+        list[b].file = move kf
+        list[b].bytes = kb
+        a += 1u64
+    }
+    let lim: u64 = if list.len() < 5u64 { list.len() } else { 5u64 }
+    let out: Vec<str> = Vec.with_capacity<str>(lim)
+    let k: u64 = 0u64
+    while k < lim {
+        let o: EbObj = eb_obj_new()
+        eb_obj_set_str(mut o, "file", list[k].file.clone())
+        eb_obj_set_u64(mut o, "bytes", list[k].bytes)
+        out.push(eb_obj_encode(o))
+        k += 1u64
+    }
+    eb_arr_encode(out)
+}
+
+priv struct EbFoundArtifact {
+    pub path: str,
+    pub abs: str,
+    pub bytes: u64,
+}
+
+priv fn eb_find_first_existing(repo_root: str, candidates: Vec<str>) -> Option<EbFoundArtifact> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let rel: str = candidates[i].clone()
+        let abs: str = pjoin(repo_root, rel)
+        match eb_safe_stat_size(abs) {
+            .Some(sz) => return .Some(EbFoundArtifact { path: move rel, abs: move abs, bytes: sz }),
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn eb_artifact_entry_raw(
+    found: Option<EbFoundArtifact>,
+    key: str,
+    existing_artifacts: Option<str>,
+    preserve: bool,
+) -> (str, Option<u64>) needs { std.sys.Fs } {
+    match found {
+        .Some(f) => {
+            let o: EbObj = eb_obj_new()
+            eb_obj_set_str(mut o, "status", "measured")
+            eb_obj_set_str(mut o, "path", f.path)
+            eb_obj_set_u64(mut o, "bytes", f.bytes)
+            match eb_safe_sha256(f.abs) {
+                .Some(sha) => eb_obj_set_str(mut o, "sha256", sha),
+                .None => (),
+            }
+            (eb_obj_encode(o), .Some(f.bytes))
+        },
+        .None => {
+            if preserve {
+                match existing_artifacts {
+                    .Some(ea) => match eb_json_field_obj(ea, key) {
+                        .Some(ent) => {
+                            if eb_json_field_str(ent, "status") == .Some("measured") {
+                                let b: Option<u64> = eb_json_field_u64(ent, "bytes")
+                                return (move ent, b)
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+            (r#"{"status":"pending_build","path":null,"bytes":null}"#, .None)
+        },
+    }
+}
+
+priv fn eb_json_num_to_u64_zero(raw_obj: str, key: str) -> u64 {
+    match eb_json_field_u64(raw_obj, key) {
+        .Some(v) => v,
+        .None => match eb_json_field_f64(raw_obj, key) {
+            .Some(f) => if f > 0.0f64 { f.to_u64() } else { 0u64 },
+            .None => 0u64,
+        },
+    }
+}
+
+priv fn eb_build_bundle_sizes(
+    repo_root: str,
+    prism_root: str,
+    existing_path: str,
+    preserve: bool,
+    generated_at: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let existing: Option<str> = match eb_read_existing_receipt(existing_path, preserve) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let lib_root: str = pjoin(prism_root, "libraries")
+    let inst_root: str = pjoin(prism_root, "instances")
+    let ex_loaders: Option<str> = if preserve { match existing { .Some(e) => eb_json_field_obj(e, "loaders"), .None => .None } } else { .None }
+    let ex_top30: Option<str> = if preserve { match existing { .Some(e) => eb_json_field_obj(e, "shader_packs_top30"), .None => .None } } else { .None }
+    let ex_stacks: Option<str> = if preserve { match existing { .Some(e) => eb_json_field_obj(e, "representative_stacks"), .None => .None } } else { .None }
+    let ex_rep_mods: Option<str> = if preserve { match existing { .Some(e) => eb_json_field_obj(e, "representative_mods"), .None => .None } } else { .None }
+    let ex_artifacts: Option<str> = if preserve { match existing { .Some(e) => eb_json_field_obj(e, "marrow_artifacts"), .None => .None } } else { .None }
+
+    let fabric_loader: Option<EbMetaLibs> = eb_measure_meta_libraries(prism_root, "net.fabricmc.fabric-loader/0.19.3.json")
+    let neoforge_loader: Option<EbMetaLibs> = eb_measure_meta_libraries(prism_root, "net.neoforged/21.1.250.json")
+    let nf_universal: Option<u64> = eb_safe_stat_size(pjoin(lib_root, "net/neoforged/neoforge/21.1.250/neoforge-21.1.250-universal.jar"))
+    let nf_client: Option<u64> = eb_safe_stat_size(pjoin(lib_root, "net/neoforged/neoforge/21.1.250/neoforge-21.1.250-client.jar"))
+    let nf_installer: Option<u64> = eb_safe_stat_size(pjoin(lib_root, "net/neoforged/neoforge/21.1.250/neoforge-21.1.250-installer.jar"))
+    let cleanroom_jar: Option<u64> = eb_safe_stat_size(pjoin(lib_root, "com/cleanroommc/cleanroom/0.6.11-alpha/cleanroom-0.6.11-alpha.jar"))
+
+    let zip_metrics_path: str = pjoin(repo_root, "docs/specs/modrinth-zip-metrics.json")
+    let has_zip_metrics: bool = fs_exists(zip_metrics_path)
+    let top30_count: u64 = 0u64
+    let top30_comp: u64 = 0u64
+    let top30_uncomp: u64 = 0u64
+    let top30_files: u64 = 0u64
+    let top30_glsl: u64 = 0u64
+    if !has_zip_metrics {
+        match ex_top30 {
+            .Some(et) => {
+                top30_count = eb_json_num_to_u64_zero(et, "modrinth_zip_count")
+                top30_comp = eb_json_num_to_u64_zero(et, "modrinth_compressed_bytes")
+                top30_uncomp = eb_json_num_to_u64_zero(et, "modrinth_uncompressed_bytes")
+                top30_files = eb_json_num_to_u64_zero(et, "modrinth_total_files")
+                top30_glsl = eb_json_num_to_u64_zero(et, "modrinth_glsl_files")
+            },
+            .None => (),
+        }
+    } else {
+        let zm: Vec<str> = match eb_read_json_if_exists(zip_metrics_path) {
+            .Some(raw) => eb_json_arr_elems(raw),
+            .None => Vec.new<str>(),
+        }
+        top30_count = zm.len()
+        let zi: u64 = 0u64
+        while zi < zm.len() {
+            top30_comp += eb_json_num_to_u64_zero(zm[zi], "zip_bytes")
+            top30_uncomp += eb_json_num_to_u64_zero(zm[zi], "uncompressed_bytes")
+            top30_files += eb_json_num_to_u64_zero(zm[zi], "total_files")
+            top30_glsl += eb_json_num_to_u64_zero(zm[zi], "glsl_files")
+            zi += 1u64
+        }
+    }
+
+    let shaders_dir: str = pjoin(repo_root, "shaders")
+    let has_shaders: bool = fs_exists(shaders_dir)
+    let blood_count: u64 = 0u64
+    let blood_bytes: u64 = 0u64
+    if !has_shaders {
+        match ex_top30 {
+            .Some(et) => {
+                blood_count = eb_json_num_to_u64_zero(et, "bloodstream_raw_blood_count")
+                blood_bytes = eb_json_num_to_u64_zero(et, "bloodstream_raw_blood_bytes_disk")
+            },
+            .None => (),
+        }
+    } else {
+        let sent: Vec<std.sys.DirEntry> = fs_list_dir(shaders_dir)
+        let si: u64 = 0u64
+        while si < sent.len() {
+            let nm: str = sent[si].name.clone()
+            if nm.ends_with(".blood") {
+                blood_count += 1u64
+                blood_bytes += eb_safe_stat_size(pjoin(shaders_dir, nm)) ?? 0u64
+            }
+            si += 1u64
+        }
+    }
+
+    let dist_dir: str = pjoin(repo_root, "dist")
+    let has_dist: bool = fs_exists(dist_dir)
+    let dist_obj: EbObj = eb_obj_new()
+    if has_dist {
+        let dent: Vec<std.sys.DirEntry> = fs_list_dir(dist_dir)
+        let di: u64 = 0u64
+        while di < dent.len() {
+            if dent[di].kind == std.sys.FileKind.File {
+                let nm: str = dent[di].name.clone()
+                match eb_safe_stat_size(pjoin(dist_dir, nm)) {
+                    .Some(sz) => eb_obj_set_u64(mut dist_obj, nm, sz),
+                    .None => (),
+                }
+            }
+            di += 1u64
+        }
+    } else if preserve {
+        match existing {
+            .Some(ex) => match eb_json_field_obj(ex, "bloodstream_existing_dist") {
+                .Some(ed) => {
+                    if eb_json_is_nonempty_object(ed) {
+                        let _ = eb_obj_merge_raw(mut dist_obj, ed)
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    let dist_raw: str = eb_obj_encode(dist_obj)
+
+    let all_mods_specs: Vec<EbModPickSpec> = [
+        EbModPickSpec { key: "iris", lower_prefix: "iris-neoforge-" },
+        EbModPickSpec { key: "sodium", lower_prefix: "sodium-neoforge-" },
+        EbModPickSpec { key: "bloodstream", lower_prefix: "bloodstream-neoforge-" },
+        EbModPickSpec { key: "modernfix", lower_prefix: "modernfix-neoforge-" },
+        EbModPickSpec { key: "immediatelyfast", lower_prefix: "immediatelyfast-neoforge-" },
+        EbModPickSpec { key: "ferritecore", lower_prefix: "ferritecore-" },
+    ]
+    let all_mods: Option<str> = eb_pick_mod_files(pjoin(repo_root, "bench/all-mods"), all_mods_specs)
+
+    let do_mods_dir: str = pjoin(inst_root, "Distantly Optimized/minecraft/mods")
+    let do_scan: Option<EbDirScan> = eb_scan_mods_dir(do_mods_dir)
+    let do_specs: Vec<EbModPickSpec> = [
+        EbModPickSpec { key: "fabric_api", lower_prefix: "fabric-api-" },
+        EbModPickSpec { key: "fabric_language_kotlin", lower_prefix: "fabric-language-kotlin-" },
+        EbModPickSpec { key: "iris", lower_prefix: "iris-fabric-" },
+        EbModPickSpec { key: "sodium", lower_prefix: "sodium-fabric-" },
+        EbModPickSpec { key: "sodium_extra", lower_prefix: "sodium-extra-" },
+        EbModPickSpec { key: "reeses_sodium_options", lower_prefix: "reeses-sodium-options-" },
+        EbModPickSpec { key: "distant_horizons", lower_prefix: "distanthorizons-" },
+        EbModPickSpec { key: "c2me", lower_prefix: "c2me-" },
+        EbModPickSpec { key: "lithium", lower_prefix: "lithium-" },
+        EbModPickSpec { key: "ferritecore", lower_prefix: "ferritecore-" },
+        EbModPickSpec { key: "entityculling", lower_prefix: "entityculling-" },
+        EbModPickSpec { key: "continuity", lower_prefix: "continuity-" },
+        EbModPickSpec { key: "cloth_config", lower_prefix: "cloth-config-" },
+        EbModPickSpec { key: "yacl", lower_prefix: "yet_another_config_lib" },
+        EbModPickSpec { key: "modmenu", lower_prefix: "modmenu-" },
+        EbModPickSpec { key: "voicechat", lower_prefix: "voicechat-" },
+        EbModPickSpec { key: "camerautils", lower_prefix: "camerautils-" },
+    ]
+    let do_picked: str = eb_pick_mod_files(do_mods_dir, do_specs) ?? "null"
+
+    let atm_mods_dir: str = pjoin(inst_root, "All the Mods 10- To the Sky   ATM10SKY/minecraft/mods")
+    let atm_scan: Option<EbDirScan> = eb_scan_mods_dir(atm_mods_dir)
+    let atm_specs: Vec<EbModPickSpec> = [
+        EbModPickSpec { key: "create", lower_prefix: "create-1.21.1-" },
+        EbModPickSpec { key: "mekanism", lower_prefix: "mekanism-1.21.1-" },
+        EbModPickSpec { key: "mekanism_generators", lower_prefix: "mekanismgenerators-" },
+        EbModPickSpec { key: "appliedenergistics2", lower_prefix: "appliedenergistics2-" },
+        EbModPickSpec { key: "powah", lower_prefix: "powah-" },
+        EbModPickSpec { key: "pipez", lower_prefix: "pipez-neoforge-" },
+        EbModPickSpec { key: "jei", lower_prefix: "jei-1.21.1-" },
+        EbModPickSpec { key: "jade", lower_prefix: "jade-1.21.1-" },
+        EbModPickSpec { key: "iris", lower_prefix: "iris-neoforge-" },
+        EbModPickSpec { key: "sodium", lower_prefix: "sodium-neoforge-" },
+        EbModPickSpec { key: "modernfix", lower_prefix: "modernfix-neoforge-" },
+        EbModPickSpec { key: "ferritecore", lower_prefix: "ferritecore-" },
+    ]
+    let atm_picked: str = eb_pick_mod_files(atm_mods_dir, atm_specs) ?? "null"
+    let atm_top5: str = eb_top5_jars_raw(atm_mods_dir)
+
+    let bs_scan: Option<EbDirScan> = eb_scan_mods_dir(pjoin(inst_root, "Bloodstream 1.21.1/minecraft/mods"))
+    let e2e_scan: Option<EbDirScan> = eb_scan_mods_dir(pjoin(inst_root, "Enigmatica2Expert-1.93a/.minecraft/mods"))
+    let gtnh_scan: Option<EbDirScan> = eb_scan_mods_dir(pjoin(inst_root, "IE-Expert-GTNH/.minecraft/mods"))
+
+    let m_dll: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
+        "dist/marrow.dll",
+        "packages/runtime/build/marrow.dll",
+        "build/marrow.dll",
+        "target/release/marrow.dll",
+    ])
+    let m_dylib: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
+        "dist/libmarrow.dylib",
+        "packages/runtime/build/libmarrow.dylib",
+        "build/libmarrow.dylib",
+    ])
+    let home: str = std.sys.home_dir() ?? "."
+    let inst_exe_path: str = pjoin(home, ".local/bin/marrow.exe")
+    let m_exe: Option<EbFoundArtifact> = match eb_find_first_existing(repo_root, [
+        "dist/marrow.exe",
+        "cli/build/marrow.exe",
+        "build/marrow.exe",
+        "target/release/marrow.exe",
+    ]) {
+        .Some(f) => .Some(move f),
+        .None => match eb_safe_stat_size(inst_exe_path) {
+            .Some(sz) => .Some(EbFoundArtifact { path: "~/.local/bin/marrow.exe", abs: move inst_exe_path, bytes: sz }),
+            .None => .None,
+        },
+    }
+    let m_bridge: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
+        "dist/marrow-bridge.jar",
+        "host/build/libs/marrow-bridge.jar",
+        "host/build/marrow-bridge.jar",
+    ])
+    let m_agent: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
+        "dist/marrow-agent.jar",
+        "host/build/libs/marrow-agent.jar",
+        "host/build/marrow-agent.jar",
+    ])
+    let m_clot: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
+        "dist/pack.clot",
+        "build/pack.clot",
+    ])
+
+    let (dll_raw, dll_bytes) = eb_artifact_entry_raw(m_dll, "marrow_dll", ex_artifacts, preserve)
+    let (dylib_raw, _) = eb_artifact_entry_raw(m_dylib, "libmarrow_dylib", ex_artifacts, preserve)
+    let (exe_raw, _) = eb_artifact_entry_raw(m_exe, "marrow_exe", ex_artifacts, preserve)
+    let (bridge_raw, bridge_bytes) = eb_artifact_entry_raw(m_bridge, "marrow_bridge_jar", ex_artifacts, preserve)
+    let (agent_raw, agent_bytes) = eb_artifact_entry_raw(m_agent, "marrow_agent_jar", ex_artifacts, preserve)
+    let (clot_raw, clot_bytes) = eb_artifact_entry_raw(m_clot, "pack_clot", ex_artifacts, preserve)
+
+    let shaders_zip_bytes: Option<u64> = match eb_json_field_u64(dist_raw, "bloodstream-shaders-30.zip") {
+        .Some(v) => .Some(v),
+        .None => if preserve {
+            match ex_top30 {
+                .Some(et) => eb_json_field_u64(et, "bloodstream_shaders_30_zip_bytes"),
+                .None => .None,
+            }
+        } else {
+            .None
+        },
+    }
+    let eff_all_mods: str = match all_mods {
+        .Some(am) => move am,
+        .None => match ex_stacks {
+            .Some(es) => eb_json_field_obj(es, "neoforge_1_21_1_bench_mods") ?? "null",
+            .None => "null",
+        },
+    }
+
+    let has_lib_root: bool = fs_exists(lib_root)
+    let has_inst_root: bool = fs_exists(inst_root)
+    let fabric_entry: str = match fabric_loader {
+        .Some(fl) => {
+            let o: EbObj = eb_obj_new()
+            eb_obj_set_u64(mut o, "declared_count", fl.declared_count)
+            eb_obj_set_u64(mut o, "found_count", fl.found_count)
+            eb_obj_set_u64(mut o, "missing_count", fl.missing_count)
+            eb_obj_set_u64(mut o, "runtime_libraries_bytes", fl.total_bytes)
+            eb_obj_set(mut o, "items", fl.items_raw)
+            eb_obj_encode(o)
+        },
+        .None => if !has_lib_root {
+            match ex_loaders {
+                .Some(el) => eb_json_field_nonnull_raw(el, "fabric_0_19_3") ?? "null",
+                .None => "null",
+            }
+        } else {
+            "null"
+        },
+    }
+    let neoforge_entry: str = match neoforge_loader {
+        .Some(nl) => {
+            let rpu: Option<u64> = match nf_universal {
+                .Some(u) => .Some(nl.total_bytes + u),
+                .None => .None,
+            }
+            let o: EbObj = eb_obj_new()
+            eb_obj_set_u64(mut o, "declared_count", nl.declared_count)
+            eb_obj_set_u64(mut o, "found_count", nl.found_count)
+            eb_obj_set_u64(mut o, "missing_count", nl.missing_count)
+            eb_obj_set_u64(mut o, "runtime_libraries_bytes", nl.total_bytes)
+            eb_obj_set_opt_u64(mut o, "universal_jar_bytes", nf_universal)
+            eb_obj_set_opt_u64(mut o, "client_jar_bytes", nf_client)
+            eb_obj_set_opt_u64(mut o, "installer_jar_bytes", nf_installer)
+            eb_obj_set_opt_u64(mut o, "runtime_plus_universal_bytes", rpu)
+            eb_obj_encode(o)
+        },
+        .None => if !has_lib_root {
+            match ex_loaders {
+                .Some(el) => eb_json_field_nonnull_raw(el, "neoforge_21_1_250") ?? "null",
+                .None => "null",
+            }
+        } else {
+            "null"
+        },
+    }
+    let ex_cleanroom: Option<str> = match ex_loaders {
+        .Some(el) => match eb_json_field_raw(el, "cleanroom_0_6_11_alpha") {
+            .Some(v) => if eb_json_truthy(v) { .Some(move v) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let cleanroom_entry: str = if cleanroom_jar is .Some(_) || has_lib_root || ex_cleanroom is .None {
+        let o: EbObj = eb_obj_new()
+        eb_obj_set_opt_u64(mut o, "core_jar_bytes", cleanroom_jar)
+        eb_obj_encode(o)
+    } else {
+        ex_cleanroom ?? r#"{"core_jar_bytes":null}"#
+    }
+
+    let rep_mods: str = if !has_inst_root && ex_rep_mods is .Some(erm) {
+        erm.clone()
+    } else {
+        let rm_do: EbObj = eb_obj_new()
+        eb_obj_set_opt_u64(mut rm_do, "total_active_jars", match do_scan { .Some(s) => .Some(s.top_level_jar_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_do, "total_active_bytes", match do_scan { .Some(s) => .Some(s.top_level_jar_bytes), .None => .None })
+        eb_obj_set_opt_u64(mut rm_do, "total_disabled_jars", match do_scan { .Some(s) => .Some(s.top_level_disabled_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_do, "total_disabled_bytes", match do_scan { .Some(s) => .Some(s.top_level_disabled_bytes), .None => .None })
+        eb_obj_set(mut rm_do, "selected", do_picked)
+
+        let rm_atm: EbObj = eb_obj_new()
+        eb_obj_set_opt_u64(mut rm_atm, "total_active_jars", match atm_scan { .Some(s) => .Some(s.top_level_jar_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_atm, "total_active_bytes", match atm_scan { .Some(s) => .Some(s.top_level_jar_bytes), .None => .None })
+        eb_obj_set(mut rm_atm, "top5_largest", atm_top5)
+        eb_obj_set(mut rm_atm, "selected", atm_picked)
+
+        let rm_bs: EbObj = eb_obj_new()
+        eb_obj_set_opt_u64(mut rm_bs, "total_active_jars", match bs_scan { .Some(s) => .Some(s.top_level_jar_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_bs, "total_active_bytes", match bs_scan { .Some(s) => .Some(s.top_level_jar_bytes), .None => .None })
+
+        let rm_e2e: EbObj = eb_obj_new()
+        eb_obj_set_opt_u64(mut rm_e2e, "top_level_jars", match e2e_scan { .Some(s) => .Some(s.top_level_jar_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_e2e, "top_level_bytes", match e2e_scan { .Some(s) => .Some(s.top_level_jar_bytes), .None => .None })
+        eb_obj_set_opt_u64(mut rm_e2e, "recursive_jars", match e2e_scan { .Some(s) => .Some(s.recursive_jar_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_e2e, "recursive_bytes", match e2e_scan { .Some(s) => .Some(s.recursive_jar_bytes), .None => .None })
+
+        let rm_gtnh: EbObj = eb_obj_new()
+        eb_obj_set_opt_u64(mut rm_gtnh, "top_level_jars", match gtnh_scan { .Some(s) => .Some(s.top_level_jar_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_gtnh, "top_level_bytes", match gtnh_scan { .Some(s) => .Some(s.top_level_jar_bytes), .None => .None })
+        eb_obj_set_opt_u64(mut rm_gtnh, "recursive_jars", match gtnh_scan { .Some(s) => .Some(s.recursive_jar_count), .None => .None })
+        eb_obj_set_opt_u64(mut rm_gtnh, "recursive_bytes", match gtnh_scan { .Some(s) => .Some(s.recursive_jar_bytes), .None => .None })
+
+        let rm: EbObj = eb_obj_new()
+        eb_obj_set(mut rm, "distantly_optimized_26_1_2", eb_obj_encode(rm_do))
+        eb_obj_set(mut rm, "atm10sky_1_21_1", eb_obj_encode(rm_atm))
+        eb_obj_set(mut rm, "bloodstream_1_21_1", eb_obj_encode(rm_bs))
+        eb_obj_set(mut rm, "enigmatica2expert_1_12_2", eb_obj_encode(rm_e2e))
+        eb_obj_set(mut rm, "ie_expert_gtnh_1_7_10", eb_obj_encode(rm_gtnh))
+        eb_obj_encode(rm)
+    }
+
+    let eff_do_sel: Option<str> = match eb_json_field_obj(rep_mods, "distantly_optimized_26_1_2") {
+        .Some(d) => eb_json_field_obj(d, "selected"),
+        .None => .None,
+    }
+    let fab_lib_b: Option<u64> = eb_json_field_u64(fabric_entry, "runtime_libraries_bytes")
+    let fab_api_b: Option<u64> = match eff_do_sel {
+        .Some(s) => match eb_json_field_obj(s, "fabric_api") { .Some(x) => eb_json_field_u64(x, "bytes"), .None => .None },
+        .None => .None,
+    }
+    let fab_core_plus_api: Option<u64> = match (fab_lib_b, fab_api_b) {
+        (.Some(a), .Some(b)) => .Some(a + b),
+        _ => .None,
+    }
+    let fab_iris_b: Option<u64> = match eff_do_sel {
+        .Some(s) => match eb_json_field_obj(s, "iris") { .Some(x) => eb_json_field_u64(x, "bytes"), .None => .None },
+        .None => .None,
+    }
+    let fab_sod_b: Option<u64> = match eff_do_sel {
+        .Some(s) => match eb_json_field_obj(s, "sodium") { .Some(x) => eb_json_field_u64(x, "bytes"), .None => .None },
+        .None => .None,
+    }
+    let fab_shader_stack: Option<u64> = match (fab_core_plus_api, fab_iris_b, fab_sod_b) {
+        (.Some(a), .Some(b), .Some(c)) => .Some(a + b + c),
+        _ => .None,
+    }
+    let nf_rpu: Option<u64> = eb_json_field_u64(neoforge_entry, "runtime_plus_universal_bytes")
+    let nf_iris_b: Option<u64> = match eb_json_field_obj(eff_all_mods, "iris") { .Some(x) => eb_json_field_u64(x, "bytes"), .None => .None }
+    let nf_sod_b: Option<u64> = match eb_json_field_obj(eff_all_mods, "sodium") { .Some(x) => eb_json_field_u64(x, "bytes"), .None => .None }
+    let nf_shader_stack: Option<u64> = match (nf_rpu, nf_iris_b, nf_sod_b) {
+        (.Some(a), .Some(b), .Some(c)) => .Some(a + b + c),
+        _ => .None,
+    }
+    let m_core_b: Option<u64> = match (dll_bytes, bridge_bytes, agent_bytes) {
+        (.Some(a), .Some(b), .Some(c)) => .Some(a + b + c),
+        _ => .None,
+    }
+    let m_with_clot_b: Option<u64> = match (m_core_b, clot_bytes) {
+        (.Some(a), .Some(b)) => .Some(a + b),
+        _ => .None,
+    }
+
+    let szip_entry: str = match shaders_zip_bytes {
+        .Some(sz) => {
+            let o: EbObj = eb_obj_new()
+            eb_obj_set_str(mut o, "status", "measured")
+            eb_obj_set_str(mut o, "path", "dist/bloodstream-shaders-30.zip")
+            eb_obj_set_u64(mut o, "bytes", sz)
+            eb_obj_encode(o)
+        },
+        .None => if preserve {
+            match ex_artifacts {
+                .Some(ea) => match eb_json_field_obj(ea, "bloodstream_shaders_30_zip") {
+                    .Some(ent) => if eb_json_field_str(ent, "status") == .Some("measured") { move ent } else { r#"{"status":"missing","path":null,"bytes":null}"# },
+                    .None => r#"{"status":"missing","path":null,"bytes":null}"#,
+                },
+                .None => r#"{"status":"missing","path":null,"bytes":null}"#,
+            }
+        } else {
+            r#"{"status":"missing","path":null,"bytes":null}"#
+        },
+    }
+
+    let loaders: EbObj = eb_obj_new()
+    eb_obj_set(mut loaders, "fabric_0_19_3", fabric_entry)
+    eb_obj_set(mut loaders, "neoforge_21_1_250", neoforge_entry)
+    eb_obj_set(mut loaders, "cleanroom_0_6_11_alpha", cleanroom_entry)
+
+    let r_zip_vs_zip: Option<f64> = match shaders_zip_bytes {
+        .Some(sz) => if sz > 0u64 { .Some(top30_comp.to_f64() / sz.to_f64()) } else { .None },
+        .None => .None,
+    }
+    let r_zip_vs_raw: Option<f64> = if blood_bytes > 0u64 { .Some(top30_comp.to_f64() / blood_bytes.to_f64()) } else { .None }
+    let r_unc_vs_raw: Option<f64> = if blood_bytes > 0u64 { .Some(top30_uncomp.to_f64() / blood_bytes.to_f64()) } else { .None }
+
+    let top30: EbObj = eb_obj_new()
+    eb_obj_set_bool(mut top30, "comparable_to_iris_deferred_shadows", false)
+    eb_obj_set_str(
+        mut top30,
+        "comparison_caveat",
+        "Compares Modrinth GLSL shaderpack source files (10,395 GLSL files plus LUT/noise textures) against 28-float Bloodstream grading presets, not equivalent shader programs.",
+    )
+    eb_obj_set_str(mut top30, "source_file", eb_rel_posix(repo_root, zip_metrics_path))
+    eb_obj_set_u64(mut top30, "modrinth_zip_count", top30_count)
+    eb_obj_set_u64(mut top30, "modrinth_compressed_bytes", top30_comp)
+    eb_obj_set_u64(mut top30, "modrinth_uncompressed_bytes", top30_uncomp)
+    eb_obj_set_u64(mut top30, "modrinth_total_files", top30_files)
+    eb_obj_set_u64(mut top30, "modrinth_glsl_files", top30_glsl)
+    eb_obj_set_u64(mut top30, "bloodstream_raw_blood_count", blood_count)
+    eb_obj_set_u64(mut top30, "bloodstream_raw_blood_bytes_disk", blood_bytes)
+    eb_obj_set_u64(mut top30, "bloodstream_raw_blood_bytes_v3_report", 122971u64)
+    eb_obj_set_opt_u64(mut top30, "bloodstream_shaders_30_zip_bytes", shaders_zip_bytes)
+    eb_obj_set_opt_f64_rounded(mut top30, "ratio_modrinth_zip_vs_bloodstream_zip", r_zip_vs_zip, 1u8)
+    eb_obj_set_opt_f64_rounded(mut top30, "ratio_modrinth_zip_vs_bloodstream_raw", r_zip_vs_raw, 1u8)
+    eb_obj_set_opt_f64_rounded(mut top30, "ratio_modrinth_uncompressed_vs_bloodstream_raw", r_unc_vs_raw, 1u8)
+
+    let stacks: EbObj = eb_obj_new()
+    eb_obj_set(mut stacks, "neoforge_1_21_1_bench_mods", eff_all_mods)
+    eb_obj_set_opt_u64(mut stacks, "fabric_0_19_3_plus_api_bytes", fab_core_plus_api)
+    eb_obj_set_opt_u64(mut stacks, "fabric_26_1_2_loader_api_iris_sodium_bytes", fab_shader_stack)
+    eb_obj_set_opt_u64(mut stacks, "neoforge_21_1_250_loader_iris_sodium_bytes", nf_shader_stack)
+
+    let arts: EbObj = eb_obj_new()
+    eb_obj_set(mut arts, "marrow_dll", dll_raw)
+    eb_obj_set(mut arts, "libmarrow_dylib", dylib_raw)
+    eb_obj_set(mut arts, "marrow_exe", exe_raw)
+    eb_obj_set(mut arts, "marrow_bridge_jar", bridge_raw)
+    eb_obj_set(mut arts, "marrow_agent_jar", agent_raw)
+    eb_obj_set(mut arts, "pack_clot", clot_raw)
+    eb_obj_set(mut arts, "bloodstream_shaders_30_zip", szip_entry)
+    eb_obj_set_opt_u64(mut arts, "runtime_core_win_bytes", m_core_b)
+    eb_obj_set_opt_u64(mut arts, "runtime_plus_clot_win_bytes", m_with_clot_b)
+
+    let c1: Option<f64> = match (fab_core_plus_api, m_core_b) {
+        (.Some(a), .Some(b)) => if a > 0u64 && b > 0u64 { .Some(a.to_f64() / b.to_f64()) } else { .None },
+        _ => .None,
+    }
+    let c2: Option<f64> = match (nf_rpu, m_core_b) {
+        (.Some(a), .Some(b)) => if a > 0u64 && b > 0u64 { .Some(a.to_f64() / b.to_f64()) } else { .None },
+        _ => .None,
+    }
+    let c3: Option<f64> = match (fab_shader_stack, m_with_clot_b) {
+        (.Some(a), .Some(b)) => if a > 0u64 && b > 0u64 { .Some(a.to_f64() / b.to_f64()) } else { .None },
+        _ => .None,
+    }
+    let c4: Option<f64> = match (nf_shader_stack, m_with_clot_b) {
+        (.Some(a), .Some(b)) => if a > 0u64 && b > 0u64 { .Some(a.to_f64() / b.to_f64()) } else { .None },
+        _ => .None,
+    }
+    let cmps: EbObj = eb_obj_new()
+    eb_obj_set_opt_f64_rounded(mut cmps, "fabric_loader_plus_api_over_marrow_core", c1, 2u8)
+    eb_obj_set_opt_f64_rounded(mut cmps, "neoforge_loader_over_marrow_core", c2, 2u8)
+    eb_obj_set_opt_f64_rounded(mut cmps, "fabric_shader_stack_over_marrow_plus_clot", c3, 2u8)
+    eb_obj_set_opt_f64_rounded(mut cmps, "neoforge_shader_stack_over_marrow_plus_clot", c4, 2u8)
+
+    let default_notes: Vec<str> = [
+        "All byte counts are measured directly from disk using exact bytes (1 KiB = 1,024 B, 1 MiB = 1,048,576 B).",
+        "NeoForge runtime_libraries excludes the installer JAR (reported separately) so download comparisons do not double-count.",
+        "Marrow runtime/agent/clot entries report status='pending_build' until compiled or fused; re-running marrow extract-baselines auto-populates exact byte sizes.",
+        "Current v4 shaders/*.blood raw sum on disk may differ slightly from the Dec 21 v3 BENCHMARK_REPORT.md total (122,971 B); both are recorded.",
+        "shader_packs_top30 compares Modrinth GLSL shaderpack source files and LUT/noise textures against 28-float Bloodstream grading presets, not equivalent shader programs.",
+    ]
+    let notes_raw: str = if preserve {
+        match existing {
+            .Some(ex) => match eb_json_field_raw(ex, "notes") {
+                .Some(nr) => if eb_json_is_nonempty_array(nr) { move nr } else { eb_str_arr_encode(default_notes) },
+                .None => eb_str_arr_encode(default_notes),
+            },
+            .None => eb_str_arr_encode(default_notes),
+        }
+    } else {
+        eb_str_arr_encode(default_notes)
+    }
+
+    let root: EbObj = match existing {
+        .Some(ex) => eb_obj_from_raw(ex),
+        .None => eb_obj_new(),
+    }
+    eb_set_base_meta(mut root, "bundle_sizes", generated_at)
+    eb_obj_set_str(mut root, "status", "legacy_pre_vessel_prototype_placeholder")
+    eb_obj_set_bool(mut root, "comparable_to_iris_deferred_shadows", false)
+    eb_obj_set_str(
+        mut root,
+        "harness_caveat",
+        "Captured inside NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix comparing a 28-float post-process grading filter against full multi-pass Iris shaderpacks.",
+    )
+    if preserve {
+        if existing is .Some(ex) {
+            if eb_json_field_raw(ex, "repo_head") is .Some(rh) {
+                eb_obj_set(mut root, "repo_head", rh)
+            }
+        }
+    }
+    eb_obj_set(mut root, "notes", notes_raw)
+    eb_obj_set(mut root, "loaders", eb_obj_encode(loaders))
+    eb_obj_set(mut root, "shader_packs_top30", eb_obj_encode(top30))
+    eb_obj_set(mut root, "representative_stacks", eb_obj_encode(stacks))
+    eb_obj_set(mut root, "representative_mods", rep_mods)
+    eb_obj_set(mut root, "bloodstream_existing_dist", dist_raw)
+    eb_obj_set(mut root, "marrow_artifacts", eb_obj_encode(arts))
+    eb_obj_set(mut root, "comparisons", eb_obj_encode(cmps))
+    .Ok(eb_obj_encode(root))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Marrow 200-mod & Siphon 10k baseline receipt
+// ---------------------------------------------------------------------------
+
+priv fn eb_detect_blood_version(repo_root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = Vec.new<str>()
+    let env_blood: str = std.sys.Env.var("MARROW_BLOOD") ?? ""
+    if env_blood.len() > 0u64 {
+        let p: str = resolve_abs_path(env_blood)
+        if fs_exists(p) {
+            candidates.push(move p)
+        }
+    }
+    let tc_bin: str = if is_win() {
+        pjoin(repo_root, ".toolchain/blood-win/bin/blood.exe")
+    } else {
+        pjoin(repo_root, ".toolchain/blood/blood")
+    }
+    if fs_exists(tc_bin) {
+        candidates.push(move tc_bin)
+    }
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let res: CmdResult = run_cmd_capture(candidates[i], ["--version"], repo_root)
+        if res.code == 0u8 {
+            let txt: str = res.stdout.trim().clone()
+            if txt.len() > 0u64 {
+                return .Some(move txt)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn eb_build_marrow_200mod(
+    repo_root: str,
+    existing_path: str,
+    preserve: bool,
+    generated_at: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let existing: Option<str> = match eb_read_existing_receipt(existing_path, preserve) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let default_synth: str = r#"{"status":"pending_fuse","mod_count":200,"breakdown":{"content_recipe":50,"active_tick":50,"hud_render":40,"lazy_conditional":60},"max_dag_depth":4,"fuse_cold_ms":null,"fuse_incremental_ms":null,"clot_bytes":null,"clot_mmap_us":null,"clot_verify_blake3_us":null,"dll_bytes":null,"dispatch_200_mods_ns":null,"cold_boot_us":null,"warm_boot_us":null}"#
+    let default_siphon: str = r#"{"status":"pending_fuse","node_count":10000,"edge_count":null,"warmup_ticks":200,"measured_ticks":1000,"avg_us_per_tick":null,"p50_us":null,"p95_us":null,"p99_us":null,"min_us":null,"max_us":null,"bytes_allocated":null,"nodes_per_sec":null,"checksum":null,"java_baseline_ref":"java_blockentity_10k.json"}"#
+
+    let ex_tc_opt: Option<str> = if preserve {
+        match existing {
+            .Some(ex) => eb_json_field_obj(ex, "toolchain_baselines"),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let tc: EbObj = match ex_tc_opt {
+        .Some(t) => eb_obj_from_raw(t),
+        .None => eb_obj_new(),
+    }
+    let blood_ver: Option<str> = match eb_detect_blood_version(repo_root) {
+        .Some(v) => .Some(move v),
+        .None => match ex_tc_opt {
+            .Some(t) => eb_json_field_str(t, "blood_version_detected"),
+            .None => .None,
+        },
+    }
+    eb_obj_set_str(mut tc, "source_status", "verified_pre_wave1_spike")
+    eb_obj_set_opt_str(mut tc, "blood_version_detected", blood_ver)
+    eb_obj_set(mut tc, "dll_build_cold_s", "0.99")
+    eb_obj_set_u64(mut tc, "dll_build_incremental_dev_ms", 315u64)
+    eb_obj_set(mut tc, "java25_ffm_critical_ns_per_call", r#"{"min":13.32,"max":17.04}"#)
+    eb_obj_set(mut tc, "java21_lwjgl_jni_invoke_pppi_ns_per_call", "22.16")
+    eb_obj_set(mut tc, "mmap_1mib_us", "18.22")
+
+    let synth_measured: bool = preserve && match existing {
+        .Some(ex) => match eb_json_field_obj(ex, "synthetic_pack_200") {
+            .Some(sp) => eb_json_field_str(sp, "status") == .Some("measured"),
+            .None => false,
+        },
+        .None => false,
+    }
+    let siphon_measured: bool = preserve && match existing {
+        .Some(ex) => match eb_json_field_obj(ex, "siphon_10k_soa") {
+            .Some(ss) => eb_json_field_str(ss, "status") == .Some("measured"),
+            .None => false,
+        },
+        .None => false,
+    }
+    let synth_raw: str = if synth_measured {
+        match existing { .Some(ex) => eb_json_field_obj(ex, "synthetic_pack_200") ?? default_synth, .None => default_synth }
+    } else {
+        default_synth
+    }
+    let siphon_raw: str = if siphon_measured {
+        match existing { .Some(ex) => eb_json_field_obj(ex, "siphon_10k_soa") ?? default_siphon, .None => default_siphon }
+    } else {
+        default_siphon
+    }
+    let has_measured: bool = synth_measured || siphon_measured
+    let seed_raw: str = if preserve {
+        match existing {
+            .Some(ex) => match eb_json_field_raw(ex, "seed") {
+                .Some(sr) => if eb_json_as_f64(sr) is .Some(_) { move sr } else { fmt_u64(prim.CANONICAL_SEED) },
+                .None => fmt_u64(prim.CANONICAL_SEED),
+            },
+            .None => fmt_u64(prim.CANONICAL_SEED),
+        }
+    } else {
+        fmt_u64(prim.CANONICAL_SEED)
+    }
+
+    if has_measured {
+        let root: EbObj = match existing {
+            .Some(ex) => eb_obj_from_raw(ex),
+            .None => eb_obj_new(),
+        }
+        eb_obj_set_str(mut root, "schema_version", "marrow.receipt/1")
+        eb_obj_set_str(mut root, "receipt_type", "marrow_200mod")
+        eb_obj_set(mut root, "seed", seed_raw)
+        let host_raw: str = match existing {
+            .Some(ex) => eb_json_field_obj(ex, "host") ?? eb_base_meta_host_raw(),
+            .None => eb_base_meta_host_raw(),
+        }
+        eb_obj_set(mut root, "host", host_raw)
+        eb_obj_set(mut root, "toolchain_baselines", eb_obj_encode(tc))
+        eb_obj_set(mut root, "synthetic_pack_200", synth_raw)
+        eb_obj_set(mut root, "siphon_10k_soa", siphon_raw)
+        return .Ok(eb_obj_encode(root))
+    }
+
+    let root: EbObj = match existing {
+        .Some(ex) => eb_obj_from_raw(ex),
+        .None => eb_obj_new(),
+    }
+    eb_set_base_meta(mut root, "marrow_200mod", generated_at)
+    if preserve {
+        if existing is .Some(ex) {
+            if eb_json_field_raw(ex, "repo_head") is .Some(rh) {
+                eb_obj_set(mut root, "repo_head", rh)
+            }
+        }
+    }
+    eb_obj_set(mut root, "seed", seed_raw)
+    if preserve {
+        if existing is .Some(ex) {
+            if eb_json_field_raw(ex, "marrow_cli") is .Some(mc) {
+                eb_obj_set(mut root, "marrow_cli", mc)
+            }
+        }
+    }
+    let notes: Vec<str> = [
+        "toolchain_baselines holds verified pre-Wave-1 spike measurements on adais (blood 0.0.12).",
+        "synthetic_pack_200 and siphon_10k_soa remain status='pending_fuse' until Wave 3/4 builds marrow.exe and runs `marrow bench --mods 200`.",
+        "Passing --preserve-marrow keeps previously populated measured Wave 4 fields intact when refreshing toolchain metadata.",
+    ]
+    eb_obj_set(mut root, "notes", eb_str_arr_encode(notes))
+    eb_obj_set(mut root, "toolchain_baselines", eb_obj_encode(tc))
+    eb_obj_set(mut root, "synthetic_pack_200", synth_raw)
+    eb_obj_set(mut root, "siphon_10k_soa", siphon_raw)
+    if preserve {
+        if existing is .Some(ex) {
+            if eb_json_field_raw(ex, "trigram_1k") is .Some(v) { eb_obj_set(mut root, "trigram_1k", v) }
+            if eb_json_field_raw(ex, "trial_summary") is .Some(v) { eb_obj_set(mut root, "trial_summary", v) }
+            if eb_json_field_raw(ex, "runs") is .Some(v) { eb_obj_set(mut root, "runs", v) }
+        }
+    }
+    .Ok(eb_obj_encode(root))
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parsing & entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn eb_print_usage() needs { std.sys.Stdio } {
+    out_line("Usage: marrow extract-baselines [--out <receiptsDir>] [--prism <prismRoot>] [--root <repoRoot>] [--preserve-marrow]")
+}
+
+priv fn eb_next_arg(args: Vec<str>, idx: u64, flag: str) -> Result<str, str> {
+    if idx + 1u64 >= args.len() {
+        return .Err("Missing value for ${flag}")
+    }
+    let val: str = args[idx + 1u64].clone()
+    if eb_has_nul(val) {
+        return .Err("NUL byte not allowed in ${flag}")
+    }
+    if val.trim().len() == 0u64 {
+        return .Err("${flag} value must not be empty")
+    }
+    .Ok(move val)
+}
+
+/// Parses and validates `marrow extract-baselines` CLI arguments (`args[0]` is `"extract-baselines"`).
+pub fn parse_extract_baselines_args(args: Vec<str>) -> Result<ExtractBaselinesOptions, str> {
+    let has_out: bool = false
+    let out_dir: str = ""
+    let has_prism: bool = false
+    let prism_root: str = ""
+    let has_root: bool = false
+    let repo_root: str = ""
+    let preserve_marrow: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(ExtractBaselinesOptions {
+                has_out: false,
+                out_dir: "",
+                has_prism: false,
+                prism_root: "",
+                has_root: false,
+                repo_root: "",
+                preserve_marrow: false,
+                show_help: true,
+            })
+        } else if a == "--out" {
+            match eb_next_arg(args, i, a) {
+                .Ok { value } => {
+                    out_dir = move value
+                    has_out = true
+                    i += 1u64
+                },
+                .Err { error } => return .Err(move error),
+            }
+        } else if a == "--prism" {
+            match eb_next_arg(args, i, a) {
+                .Ok { value } => {
+                    prism_root = move value
+                    has_prism = true
+                    i += 1u64
+                },
+                .Err { error } => return .Err(move error),
+            }
+        } else if a == "--root" {
+            match eb_next_arg(args, i, a) {
+                .Ok { value } => {
+                    repo_root = move value
+                    has_root = true
+                    i += 1u64
+                },
+                .Err { error } => return .Err(move error),
+            }
+        } else if a == "--preserve-marrow" {
+            preserve_marrow = true
+        } else {
+            return .Err("Unknown argument: ${a}")
+        }
+        i += 1u64
+    }
+
+    .Ok(ExtractBaselinesOptions {
+        has_out,
+        out_dir,
+        has_prism,
+        prism_root,
+        has_root,
+        repo_root,
+        preserve_marrow,
+        show_help: false,
+    })
+}
+
+priv fn eb_write_receipt_file(
+    repo_root: str,
+    out_dir: str,
+    name: str,
+    raw_json: str,
+) -> Result<ExtractedReceiptFile, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let text: str = match eb_format_pretty_json(raw_json) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err("Cannot format ${name}: ${error}"),
+    }
+    let fp: str = pjoin(out_dir, name)
+    if !fs_write_text(fp, text) {
+        return .Err("Cannot write receipt ${fp}")
+    }
+    let rel: str = eb_rel_posix(repo_root, fp)
+    out_line("  wrote ${rel} (${fmt_u64(text.len())} B)")
+    .Ok(ExtractedReceiptFile { name: name.clone(), rel_path: move rel, bytes: text.len() })
+}
+
+/// Runs baseline receipt extraction using explicit resolved `repo_root`, `prism_root`, and `out_dir`.
+pub fn run_extract_baselines_at(
+    repo_root: str,
+    prism_root: str,
+    out_dir: str,
+    preserve_marrow: bool,
+) -> Result<Vec<ExtractedReceiptFile>, str> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    out_line("[extract_baselines] repo=${eb_to_display_path(repo_root)}")
+    out_line("[extract_baselines] prism=${eb_to_display_path(prism_root)} (read-only)")
+    out_line("[extract_baselines] out=${eb_to_display_path(out_dir)}")
+
+    let t1: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let prism: str = match eb_build_prism_startup(prism_root, pjoin(out_dir, "prism_startup.json"), preserve_marrow, t1) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let t2: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let rtx: str = match eb_build_rtx5070ti(repo_root, pjoin(out_dir, "rtx5070ti_fps.json"), preserve_marrow, t2) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let t3: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let m4: str = match eb_build_m4_air(repo_root, pjoin(out_dir, "m4_air_fps.json"), preserve_marrow, t3) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let t4: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let bundles: str = match eb_build_bundle_sizes(repo_root, prism_root, pjoin(out_dir, "bundle_sizes.json"), preserve_marrow, t4) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let t5: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let m200: str = match eb_build_marrow_200mod(repo_root, pjoin(out_dir, "marrow_200mod.json"), preserve_marrow, t5) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+
+    if !fs_mkdir_all(out_dir) {
+        return .Err("Cannot create output directory ${out_dir}")
+    }
+    let written: Vec<ExtractedReceiptFile> = Vec.with_capacity<ExtractedReceiptFile>(5u64)
+    let f1: ExtractedReceiptFile = match eb_write_receipt_file(repo_root, out_dir, "prism_startup.json", prism) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    written.push(move f1)
+    let f2: ExtractedReceiptFile = match eb_write_receipt_file(repo_root, out_dir, "rtx5070ti_fps.json", rtx) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    written.push(move f2)
+    let f3: ExtractedReceiptFile = match eb_write_receipt_file(repo_root, out_dir, "m4_air_fps.json", m4) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    written.push(move f3)
+    let f4: ExtractedReceiptFile = match eb_write_receipt_file(repo_root, out_dir, "bundle_sizes.json", bundles) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    written.push(move f4)
+    let f5: ExtractedReceiptFile = match eb_write_receipt_file(repo_root, out_dir, "marrow_200mod.json", m200) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    written.push(move f5)
+
+    out_line("[extract_baselines] done.")
+    .Ok(move written)
+}
+
+/// Executes the `marrow extract-baselines` subcommand. Returns `0` on success, `1` on runtime error, `2` on CLI error.
+pub fn cmd_extract_baselines(args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let opts: ExtractBaselinesOptions = match parse_extract_baselines_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("[extract_baselines] ERROR: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        eb_print_usage()
+        return 0u8
+    }
+    let repo_root: str = if opts.has_root {
+        resolve_abs_path(opts.repo_root)
+    } else {
+        match find_sdk_workspace_ancestor(".") {
+            .Some(r) => move r,
+            .None => match eb_find_workspace_ancestor(".") {
+                .Some(r) => move r,
+                .None => resolve_abs_path("."),
+            },
+        }
+    }
+    let out_dir: str = if opts.has_out {
+        resolve_abs_path(opts.out_dir)
+    } else {
+        pjoin(repo_root, DEFAULT_EXTRACT_BASELINES_OUT)
+    }
+    let prism_root: str = if opts.has_prism {
+        resolve_abs_path(opts.prism_root)
+    } else {
+        eb_default_prism_root()
+    }
+    match run_extract_baselines_at(repo_root, prism_root, out_dir, opts.preserve_marrow) {
+        .Ok { .. } => 0u8,
+        .Err { error } => {
+            err_line("[extract_baselines] ERROR: ${error}")
+            1u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline unit tests (all temporary directories removed via defer)
+// ---------------------------------------------------------------------------
+
+test "cli_extract_baselines_parse_args" {
+    match parse_extract_baselines_args(["extract-baselines"]) {
+        .Ok { value } => {
+            assert !value.has_out
+            assert !value.has_prism
+            assert !value.has_root
+            assert !value.preserve_marrow
+            assert !value.show_help
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_extract_baselines_args(["extract-baselines", "--help"]) {
+        .Ok { value } => assert value.show_help,
+        .Err { .. } => assert false,
+    }
+    match parse_extract_baselines_args(["extract-baselines", "-h"]) {
+        .Ok { value } => assert value.show_help,
+        .Err { .. } => assert false,
+    }
+    match parse_extract_baselines_args([
+        "extract-baselines",
+        "--out",
+        "out/r",
+        "--prism",
+        "p",
+        "--root",
+        "repo",
+        "--preserve-marrow",
+    ]) {
+        .Ok { value } => {
+            assert value.has_out && value.out_dir == "out/r"
+            assert value.has_prism && value.prism_root == "p"
+            assert value.has_root && value.repo_root == "repo"
+            assert value.preserve_marrow
+            assert !value.show_help
+        },
+        .Err { .. } => assert false,
+    }
+    assert parse_extract_baselines_args(["extract-baselines", "--out"]) is .Err
+    assert parse_extract_baselines_args(["extract-baselines", "--out", "   "]) is .Err
+    assert parse_extract_baselines_args(["extract-baselines", "--prism"]) is .Err
+    assert parse_extract_baselines_args(["extract-baselines", "--root"]) is .Err
+    assert parse_extract_baselines_args(["extract-baselines", "--bogus"]) is .Err
+}
+
+test "cli_extract_baselines_round_maven_and_timestamps" {
+    assert eb_fmt_f64_rounded_or_null(15.193f64 * 1000.0f64, 1u8) == "15193"
+    assert eb_fmt_f64_rounded_or_null(2.6789f64 * 1000.0f64, 1u8) == "2678.9"
+    assert eb_fmt_f64_rounded_or_null(15193.0f64 / 1000.0f64, 3u8) == "15.193"
+    assert eb_fmt_f64_rounded_or_null(24000.0f64 / 1000.0f64, 3u8) == "24"
+    assert eb_fmt_f64_rounded_or_null(158.4f64 / 57.2f64, 2u8) == "2.77"
+    assert eb_fmt_f64_rounded_or_null(156.7f64 / 42.0f64, 2u8) == "3.73"
+    assert eb_fmt_f64_rounded_or_null(105.5f64 / 42.8f64, 2u8) == "2.46"
+    assert eb_fmt_f64_rounded_or_null(0.0f64, 3u8) == "0"
+    assert eb_fmt_f64_rounded_or_null(-0.0f64, 2u8) == "0"
+    assert eb_fmt_f64_rounded_or_null(0.005f64, 3u8) == "0.005"
+
+    assert maven_coord_to_rel_path("net.fabricmc:fabric-loader:0.19.3")
+        == .Some("net/fabricmc/fabric-loader/0.19.3/fabric-loader-0.19.3.jar")
+    assert maven_coord_to_rel_path("net.neoforged:neoforge:21.1.250:universal@zip")
+        == .Some("net/neoforged/neoforge/21.1.250/neoforge-21.1.250-universal.zip")
+    assert maven_coord_to_rel_path("bad:onlytwo") is .None
+    assert maven_coord_to_rel_path("a::1.0") is .None
+
+    match eb_parse_log_timestamp("[21Dec2026 21:12:29.716] [main/INFO]: hi") {
+        .Some(t) => {
+            assert t.resolution_ms == 1u64
+            assert t.has_date && t.date_str == "21Dec2026"
+            assert t.raw == "[21Dec2026 21:12:29.716]"
+        },
+        .None => assert false,
+    }
+    match eb_parse_log_timestamp("[10:46:47] [main/INFO]: hi") {
+        .Some(t) => {
+            assert t.resolution_ms == 1000u64
+            assert !t.has_date
+        },
+        .None => assert false,
+    }
+    // Midnight rollover across 23:59:50 -> 00:00:10 = 20_000 ms.
+    let s: Option<EbParsedTs> = eb_parse_log_timestamp("[23:59:50] start")
+    let e: Option<EbParsedTs> = eb_parse_log_timestamp("[00:00:10] end")
+    assert eb_delta_ms(s, e) == .Some(20_000u64)
+
+    // JS object-spread key-order preservation.
+    let o: EbObj = eb_obj_from_raw(r#"{"b":1,"a":2,"c":3}"#)
+    eb_obj_set_u64(mut o, "a", 99u64)
+    eb_obj_set_u64(mut o, "d", 4u64)
+    assert eb_obj_encode(o) == r#"{"b":1,"a":99,"c":3,"d":4}"#
+}
+
+test "cli_extract_baselines_synthetic_fixture_and_preserve" {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        std.sys.SystemProcess,
+    } {
+        let salt: u64 = std.sys.Clock.now()
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-extract-baselines-unit-${fmt_u64(salt)}")
+        fs_remove_tree_quiet(base)
+        defer {
+            fs_remove_tree_quiet(base)
+        }
+        let repo: str = pjoin(base, "repo")
+        let prism: str = pjoin(base, "prism")
+        let out: str = pjoin(base, "out")
+        assert fs_mkdir_all(pjoin(repo, "docs/specs"))
+        assert fs_mkdir_all(pjoin(repo, "shaders"))
+        assert fs_mkdir_all(pjoin(repo, "dist"))
+        assert fs_mkdir_all(pjoin(repo, "bench/mc-run/out/sanity"))
+        assert fs_mkdir_all(pjoin(repo, "bench/mc-run/out/adais-bench/iris1080"))
+        assert fs_mkdir_all(pjoin(prism, "instances/Bloodstream 1.21.1/minecraft/mods"))
+        assert fs_mkdir_all(pjoin(prism, "instances/Bloodstream 1.21.1/minecraft/logs"))
+        assert fs_mkdir_all(pjoin(prism, "meta/net.fabricmc.fabric-loader"))
+        assert fs_mkdir_all(pjoin(prism, "libraries/net/fabricmc/fabric-loader/0.19.3"))
+
+        assert fs_write_text(
+            pjoin(prism, "instances/Bloodstream 1.21.1/mmc-pack.json"),
+            r#"{"components":[{"uid":"net.minecraft","cachedName":"Minecraft","version":"1.21.1"},{"uid":"org.lwjgl3","cachedName":"LWJGL 3","version":"3.3.3"},{"uid":"net.neoforged","cachedName":"NeoForge","version":"21.1.250"}]}"#,
+        )
+        assert fs_write_text(pjoin(prism, "instances/Bloodstream 1.21.1/minecraft/mods/demo.jar"), "abcd")
+        assert fs_write_text(
+            pjoin(prism, "instances/Bloodstream 1.21.1/minecraft/logs/latest.log"),
+            "[21Dec2026 21:00:00.000] [main/INFO]: JVM identified as TestVM 21\n[21Dec2026 21:00:01.000] [main/INFO]: Found mod file demo.jar\n[21Dec2026 21:00:02.000] [main/INFO]: JarInJarDependencyLocator/]: Found 3 dependencies\n[21Dec2026 21:00:05.000] [main/INFO]: [ModernFix/]: Game took 5.25 seconds to start\n",
+        )
+        // Includes a path-traversal library entry that must be rejected as null.
+        assert fs_write_text(
+            pjoin(prism, "meta/net.fabricmc.fabric-loader/0.19.3.json"),
+            r#"{"libraries":[{"name":"net.fabricmc:fabric-loader:0.19.3"},{"name":"evil:escape:1.0","downloads":{"artifact":{"path":"../../instances/Bloodstream 1.21.1/mmc-pack.json"}}}]}"#,
+        )
+        assert fs_write_text(
+            pjoin(prism, "libraries/net/fabricmc/fabric-loader/0.19.3/fabric-loader-0.19.3.jar"),
+            "1234567890",
+        )
+        assert fs_write_text(
+            pjoin(repo, "docs/specs/modrinth-zip-metrics.json"),
+            r#"[{"zip_bytes":1000,"uncompressed_bytes":4000,"total_files":10,"glsl_files":4}]"#,
+        )
+        assert fs_write_text(pjoin(repo, "shaders/a.blood"), "0123456789")
+        assert fs_write_text(pjoin(repo, "dist/bloodstream-shaders-30.zip"), "12345")
+        assert fs_write_text(
+            pjoin(repo, "bench/combined-30.json"),
+            r#"[{"rank":1,"slug":"bsl","title":"BSL","zip_mb":1.0,"blood_kb":2.0,"iris_status":"OK","iris_fps":50,"iris_p95_ms":20,"iris_load_ms":1000,"bs_pulse_avg_fps":100,"bs_pulse_med_fps":100,"bs_pulse_p95_ms":10,"bs_pulse_p1_fps":80,"bs_cool_fps":120,"bs_swap_ms":0.5,"speedup_vs_iris":2,"ssim":0.9,"mae":5,"mae_reduction_pct":50},{"rank":9,"slug":"mellow","title":"Mellow","iris_status":"FAIL","iris_error":"ClosedFileSystemException","bs_pulse_avg_fps":90,"bs_pulse_med_fps":90,"bs_swap_ms":0.5},{"rank":10,"slug":"bad","title":"Bad","iris_status":"CRASH"}]"#,
+        )
+        assert fs_write_text(
+            pjoin(repo, "bench/mc-run/out/sanity/sanity.log"),
+            "OpenGL Renderer: Test GPU\nOpenGL Version: 4.6.0\n",
+        )
+        assert fs_write_text(
+            pjoin(repo, "bench/mc-run/out/sanity/summary.json"),
+            r#"{"ok":true,"results":[{"packId":"bsl","label":"BSL","glWidth":1920,"glHeight":1080,"avgFps":100,"p1LowFps":80,"swapMs":0.5}]}"#,
+        )
+        assert fs_write_text(
+            pjoin(repo, "bench/mc-run/out/adais-bench/iris1080/summary.json"),
+            r#"{"ok":true,"results":[{"irisPack":"BSL_v8.zip","label":"BSL","glWidth":1920,"glHeight":1080,"avgFps":50,"p1LowFps":40,"irisLoadMs":500,"irisOk":true}]}"#,
+        )
+
+        match run_extract_baselines_at(repo, prism, out, false) {
+            .Ok { value } => assert value.len() == 5u64,
+            .Err { .. } => assert false,
+        }
+        let p_txt: str = fs_read_text(pjoin(out, "prism_startup.json")) ?? ""
+        assert p_txt.contains("\"canonical_startup_ms\": 5250")
+        assert p_txt.contains("\"canonical_startup_s\": 5.25")
+        assert p_txt.contains("\"jar_in_jar_dep_count\": 3")
+        assert p_txt.contains("\"generator\": \"marrow extract-baselines\"")
+        assert eb_validate_json_doc(p_txt) is .Ok
+
+        let b_txt: str = fs_read_text(pjoin(out, "bundle_sizes.json")) ?? ""
+        assert b_txt.contains("\"runtime_libraries_bytes\": 10")
+        assert b_txt.contains("\"missing_count\": 1")
+        assert b_txt.contains("\"ratio_modrinth_zip_vs_bloodstream_zip\": 200")
+
+        let m4_txt: str = fs_read_text(pjoin(out, "m4_air_fps.json")) ?? ""
+        assert m4_txt.contains("\"computed_from_disk\": true")
+        assert m4_txt.contains("\"closed_file_system_exception\": 1")
+        assert m4_txt.contains("\"native_sigsegv_crash\": 1")
+        assert m4_txt.contains("\"slug\": \"mellow\"")
+
+        let rtx_txt: str = fs_read_text(pjoin(out, "rtx5070ti_fps.json")) ?? ""
+        assert rtx_txt.contains("\"gpu\": \"Test GPU\"")
+        assert rtx_txt.contains("\"speedup_vs_iris\": 2")
+        assert rtx_txt.contains("\"iris_load_over_bs_swap\": 1000")
+
+        // Corrupt existing receipt must fail under --preserve-marrow without writing.
+        assert fs_write_text(pjoin(out, "marrow_200mod.json"), "{broken")
+        assert run_extract_baselines_at(repo, prism, out, true) is .Err
+        assert fs_write_text(pjoin(out, "marrow_200mod.json"), "[1,2,3]")
+        assert run_extract_baselines_at(repo, prism, out, true) is .Err
+
+        // Measured marrow_200mod receipt is preserved under --preserve-marrow.
+        assert fs_write_text(
+            pjoin(out, "marrow_200mod.json"),
+            r#"{"schema_version":"marrow.receipt/1","receipt_type":"marrow_200mod","generated_at":"2026-01-01T00:00:00Z","generator":"marrow bench","seed":42,"host":{"platform":"win32","arch":"x64","cli_version":"0.1.0"},"synthetic_pack_200":{"status":"measured","mod_count":200},"siphon_10k_soa":{"status":"measured","node_count":10000},"extra_keep":"yes"}"#,
+        )
+        assert run_extract_baselines_at(repo, prism, out, true) is .Ok
+        let m2_txt: str = fs_read_text(pjoin(out, "marrow_200mod.json")) ?? ""
+        assert m2_txt.contains("\"generator\": \"marrow bench\"")
+        assert m2_txt.contains("\"extra_keep\": \"yes\"")
+        assert m2_txt.contains("\"seed\": 42")
+    }
+}

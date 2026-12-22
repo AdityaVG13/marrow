@@ -37,11 +37,6 @@ function Resolve-Tool($name, [string[]]$candidates) {
     return $null
 }
 
-$BunExe = Resolve-Tool "bun" @(
-    "$env:USERPROFILE\.bun\bin\bun.exe"
-)
-if (-not $BunExe) { throw "bun not found on PATH or $env:USERPROFILE\.bun\bin\bun.exe" }
-
 $JavaExe = Resolve-Tool "java" @(
     "$env:APPDATA\PrismLauncher\java\java-runtime-epsilon\bin\java.exe",
     "$env:APPDATA\PrismLauncher\java\java-runtime-delta\bin\java.exe"
@@ -59,15 +54,18 @@ $MarrowExe = Resolve-Tool "marrow" @(
 Write-Host "=== Marrow Benchmark Harness ===" -ForegroundColor Cyan
 Write-Host "Repo:     $RepoRoot"
 Write-Host "Receipts: $ReceiptsDir"
-Write-Host "Bun:      $BunExe"
 Write-Host "Java:     $(if ($JavaExe) { $JavaExe } else { 'NOT FOUND' })"
 Write-Host "Marrow:   $(if ($MarrowExe) { $MarrowExe } else { 'pending_build (Wave 3/4)' })"
 Write-Host ""
 
 # 1. Extract baselines (preserving existing Wave 4 measured marrow_200mod fields if present)
-Write-Host "[1/5] Extracting PrismLauncher & GPU baselines..." -ForegroundColor Yellow
-& $BunExe (Join-Path $BenchDir "extract_baselines.ts") --out $ReceiptsDir --preserve-marrow
-if ($LASTEXITCODE -ne 0) { throw "extract_baselines.ts failed ($LASTEXITCODE)" }
+if ($MarrowExe) {
+    Write-Host "[1/5] Extracting PrismLauncher & GPU baselines..." -ForegroundColor Yellow
+    & $MarrowExe extract-baselines --root $RepoRoot --out $ReceiptsDir --preserve-marrow
+    if ($LASTEXITCODE -ne 0) { throw "marrow extract-baselines failed ($LASTEXITCODE)" }
+} else {
+    Write-Host "[1/5] marrow.exe not yet built; skipping extract-baselines (pass -MarrowBin or build cli.main)." -ForegroundColor DarkGray
+}
 
 # 2. Legacy JAR / Mixin / JSON tax audit
 if ($MarrowExe) {
@@ -316,8 +314,8 @@ if (-not $SkipMarrow -and $MarrowExe) {
         $repoHead = (git -C $RepoRoot rev-parse HEAD 2>$null)
         if ($LASTEXITCODE -ne 0) { $repoHead = $null } else { $repoHead = "$repoHead".Trim() }
         # Refresh bundle_sizes.json with newly built marrow.dll / pack.clot sizes, then restore SHA-256 and merged marrow_200mod fields
-        & $BunExe (Join-Path $BenchDir "extract_baselines.ts") --out $ReceiptsDir --preserve-marrow
-        if ($LASTEXITCODE -ne 0) { throw "extract_baselines.ts failed ($LASTEXITCODE)" }
+        & $MarrowExe extract-baselines --root $RepoRoot --out $ReceiptsDir --preserve-marrow
+        if ($LASTEXITCODE -ne 0) { throw "marrow extract-baselines failed ($LASTEXITCODE)" }
         Update-BundleHashes (Join-Path $ReceiptsDir "bundle_sizes.json") $RepoRoot $repoHead
         Merge-Marrow200Receipt $m200Out $collected $repoHead $MarrowExe $RepoRoot
     }
