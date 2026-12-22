@@ -1,0 +1,399 @@
+namespace marrow
+
+// Additive capability-split Marrow SDK v2 services (Tier 3, `caps: []`).
+//
+// Eleven `pub shareable service` declarations map 1:1 to `abi_vtable.SVC_*` (`0..10`):
+//   0: `Core`       (timing, version, host caps, logging, mod metadata, RNG seed)
+//   1: `Input`      (keyboard, pointer, buttons, scroll, typed chars, modifiers)
+//   2: `Assets`     (read-only pack assets, localization, asset existence)
+//   3: `Net`        (client/server/player/tracking channel messaging)
+//   4: `Admin`      (commands, weather, time, broadcasts)
+//   5: `UiV2`       (all 16 kit primitives + clip/layer/tooltip/composition)
+//   6: `GpuV2`      (meshes, bones, particles, camera, FOV, textures, lines, beams)
+//   7: `WorldRead`  (blocks, chunk load, raycast, light, sky, biome, redstone, queries)
+//   8: `WorldWrite` (blocks, fills, entities, damage, sound, inventory, ports, screens)
+//   9: `Save`       (opaque world blobs, dirty flag, config key/value)
+//  10: `DataV2`     (tags, recipe count, definition IDs, canonical hashes)
+//
+// Legacy Wave-6 services (`Host`, `Ui`, `Gpu`, `World`, `Data`) in `lib.blood`
+// remain intact during Wave 2A so existing mods, examples, and runtime layers
+// continue compiling cleanly until Wave 2B migrates them.
+
+/// Total number of capability-split SDK v2 services (`abi_vtable.SVC_COUNT`, `11`).
+pub const SDK_V2_SERVICE_COUNT: u32 = abi_vtable.SVC_COUNT
+
+// ---------------------------------------------------------------------------
+// Geometry interop with `prim.Rect`
+// ---------------------------------------------------------------------------
+
+/// Converts a `marrow.Rect` into the canonical Tier-0 `prim.Rect`.
+pub fn rect_to_prim(r: Rect) -> prim.Rect {
+    prim.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+/// Converts a Tier-0 `prim.Rect` into a `marrow.Rect`.
+pub fn rect_from_prim(r: prim.Rect) -> Rect {
+    Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+// ---------------------------------------------------------------------------
+// UI v2 flags and value types (PLAN_UI_AND_LASERIO_SLICE Section 1.1)
+// ---------------------------------------------------------------------------
+
+/// `UiV2.glyph_run` and `UiV2.measure_text` flag enabling a hard 1px Minecraft drop shadow.
+pub const GLYPH_FLAG_SHADOW: u8 = 1u8 << 0u8
+/// `UiV2.glyph_run` and `UiV2.measure_text` flag enabling italic glyph shear.
+pub const GLYPH_FLAG_ITALIC: u8 = 1u8 << 1u8
+/// `UiV2.glyph_run` and `UiV2.measure_text` flag enabling +1px bold double strike.
+pub const GLYPH_FLAG_BOLD: u8 = 1u8 << 2u8
+/// `UiV2.glyph_run` and `UiV2.measure_text` flag enabling section-sign formatting codes.
+pub const GLYPH_FLAG_RICH: u8 = 1u8 << 3u8
+/// `UiV2.glyph_run` flag emitting quads only without recording a semantic `UiNode`.
+pub const GLYPH_FLAG_NO_NODE: u8 = 1u8 << 4u8
+
+/// `UiV2.text_edit` flag omitting the default outer well (caller draws its own frame).
+pub const EDIT_FLAG_BORDERLESS: u8 = 1u8 << 0u8
+/// `UiV2.text_edit` flag selecting all text when the field gains focus.
+pub const EDIT_FLAG_SELECT_ALL_ON_FOCUS: u8 = 1u8 << 1u8
+/// `UiV2.text_edit` flag disabling edits while allowing focus and selection.
+pub const EDIT_FLAG_READ_ONLY: u8 = 1u8 << 2u8
+
+/// `UiV2.slot_ex` flag selecting the dark recessed slot frame style.
+pub const SLOT_FLAG_DARK: u8 = 1u8 << 0u8
+/// `UiV2.slot_ex` flag omitting the default slot frame border.
+pub const SLOT_FLAG_NO_FRAME: u8 = 1u8 << 1u8
+/// `UiV2.slot_ex` flag marking a filter/ghost slot (no stack consumption, translucent veil).
+pub const SLOT_FLAG_GHOST: u8 = 1u8 << 2u8
+/// `UiV2.slot_ex` flag suppressing `hovered_ingredient` publication on hover.
+pub const SLOT_FLAG_NO_HOVER_PUBLISH: u8 = 1u8 << 3u8
+
+/// `DragPayload.kind` value representing no active drag payload.
+pub const DRAG_KIND_NONE: u8 = 0u8
+/// `DragPayload.kind` value representing a dragged item or block ingredient.
+pub const DRAG_KIND_ITEM: u8 = 1u8
+/// `DragPayload.kind` value representing a dragged fluid ingredient.
+pub const DRAG_KIND_FLUID: u8 = 2u8
+/// `DragPayload.kind` value matching any ingredient kind in filter targets.
+pub const DRAG_KIND_ANY: u8 = 0xFFu8
+
+/// Return value emitted by `UiV2.text_edit` on each frame.
+pub struct InputResult {
+    /// Current UTF-8 field text after applying edits and `max_bytes` truncation.
+    pub value: str
+    /// True when `value` changed relative to the caller-supplied input this frame.
+    pub changed: bool
+    /// True on the frame the user submitted the field (for example pressing Enter).
+    pub submitted: bool
+    /// True while the text field holds keyboard focus.
+    pub focused: bool
+    /// True when the pointer lies inside the clipped field bounds.
+    pub hovered: bool
+    /// True on the single frame the field received a secondary click.
+    pub right_clicked: bool
+    /// True on the single frame the field received a double click.
+    pub double_clicked: bool
+}
+
+/// Constructs an idle `InputResult` carrying a clone of `val` and all flags `false`.
+pub fn input_result_empty(val: str) -> InputResult {
+    InputResult {
+        value: val.clone()
+        changed: false
+        submitted: false
+        focused: false
+        hovered: false
+        right_clicked: false
+        double_clicked: false
+    }
+}
+
+/// Cross-mod drag-and-drop payload (for example dragging a ghost ingredient into a filter slot).
+@derive(Copy, Eq)
+pub struct DragPayload {
+    /// Payload discriminator (`DRAG_KIND_*`).
+    pub kind: u8
+    /// Canonical packed resource key bits (`0` when empty).
+    pub key: u64
+    /// Optional 64-bit metadata or component hash (`0` when unspecified).
+    pub meta_hash: u64
+    /// Carried stack amount (`0` for ghost ingredients or empty payloads).
+    pub amount: i64
+}
+
+/// Returns an empty `DragPayload` with `kind = DRAG_KIND_NONE`.
+pub fn drag_payload_none() -> DragPayload {
+    DragPayload { kind: DRAG_KIND_NONE, key: 0u64, meta_hash: 0u64, amount: 0i64 }
+}
+
+/// Returns `true` when `p` represents no active drag payload (`kind == DRAG_KIND_NONE`).
+pub fn drag_payload_is_empty(p: DragPayload) -> bool {
+    p.kind == DRAG_KIND_NONE
+}
+
+// ---------------------------------------------------------------------------
+// 11 capability-split shareable services (abi_vtable.SVC_* 0..10)
+// ---------------------------------------------------------------------------
+
+/// Service `0` (`abi_vtable.SVC_CORE`): always-granted timing, version, host capabilities,
+/// logging, mod metadata, and deterministic RNG seed queries.
+pub shareable service Core {
+    /// Returns the monotonic simulation tick or frame counter since loader boot.
+    fn tick() -> u64
+    /// Returns elapsed seconds since the previous tick or frame.
+    fn dt() -> f32
+    /// Returns wall-clock or deterministic virtual-clock time in nanoseconds.
+    fn wall_time_ns() -> u64
+    /// Returns the packed Minecraft version code (for example `10710`, `12101`, or `260102`).
+    fn mc_code() -> u32
+    /// Returns the bitmask of `abi_vtable.SVC_BIT_*` services supported by the active host.
+    fn host_caps_mask() -> u64
+    /// Appends a log line with severity `level` to the host log ring.
+    fn log(level: LogLevel, msg: str)
+    /// Returns metadata for loaded mod `slot`, or a zeroed disabled `ModInfo` if out of range.
+    fn mod_meta(slot: u32) -> ModInfo
+    /// Returns the deterministic host or world PRNG seed.
+    fn rng_seed() -> u64
+}
+
+/// Service `1` (`abi_vtable.SVC_INPUT`): keyboard, pointer, scroll, typed characters,
+/// and active modifier key queries.
+pub shareable service Input {
+    /// Returns `true` while the given GLFW-compatible key code is held down.
+    fn key_down(code: u32) -> bool
+    /// Returns the pointer cursor position `(x, y)` in logical GUI coordinates.
+    fn mouse_pos() -> (f32, f32)
+    /// Returns the bitmask of currently held mouse buttons (bit `0` left, `1` right, `2` middle).
+    fn mouse_buttons() -> u32
+    /// Returns the vertical scroll wheel delta accumulated on the current frame.
+    fn scroll_delta() -> f32
+    /// Copies up to `out.len()` Unicode scalar values typed on the current frame into `out`
+    /// and returns the number of code points written.
+    fn typed_chars(mut out: [u32]) -> u32
+    /// Returns the active modifier key bitmask (`MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`).
+    fn mods_mask() -> u8
+}
+
+/// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,
+/// and asset existence probes.
+pub shareable service Assets {
+    /// Reads an immutable pack asset identified by `path_hash` into `out`.
+    /// Copies `min(len, out.len())` bytes and returns total byte length, or `-1` if absent.
+    fn read_asset(path_hash: u64, mut out: [u8]) -> i64
+    /// Copies localized UTF-8 text for `key_hash` into `out`, returning total byte length (`0` if absent).
+    fn localize(key_hash: u64, mut out: [u8]) -> u32
+    /// Returns `true` when an immutable pack asset exists for `path_hash`.
+    fn asset_exists(path_hash: u64) -> bool
+}
+
+/// Service `3` (`abi_vtable.SVC_NET`): framed channel messaging across server, player,
+/// and chunk-tracking scopes.
+pub shareable service Net {
+    /// Sends a client-to-server payload on `channel` to the authoritative server.
+    fn send_server(channel: u64, payload: [u8]) -> bool
+    /// Sends a server-to-client payload on `channel` to `player_id`; returns `true` if accepted.
+    fn send_player(player_id: u32, channel: u64, payload: [u8]) -> bool
+    /// Multicasts a server-to-client payload on `channel` to players tracking chunk `(cx, cz)` in `dim`.
+    fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool
+    /// Receives the next queued payload for `channel` into `out`, returning `.Some((sender_id, payload_len))`
+    /// with the original byte length (copying `min(payload_len, out.len())` bytes), or `.None` if empty.
+    fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)>
+}
+
+/// Service `4` (`abi_vtable.SVC_ADMIN`): privileged host command execution, weather,
+/// world time, and server broadcast control.
+pub shareable service Admin {
+    /// Submits a Minecraft slash command or chat line to the host.
+    fn exec_cmd(text: str)
+    /// Sets rain and thunder intensities (each clamped to `[0.0, 1.0]`) for dimension `dim`.
+    fn set_weather(dim: i32, rain: f32, thunder: f32)
+    /// Sets the world time in ticks for dimension `dim`.
+    fn set_time(dim: i32, ticks: i64)
+    /// Broadcasts a plain message string to all connected players.
+    fn broadcast(msg: str)
+}
+
+/// Service `5` (`abi_vtable.SVC_UI`): unified capability-safe 2D UI service containing
+/// all 16 kit primitives from `PLAN_UI_AND_LASERIO_SLICE` plus clip, layer, tooltip, and
+/// core composition primitives so `kit_vanilla` and `kit_studio` depend solely on `marrow.UiV2`.
+///
+/// Legacy `marrow.Ui` remains untouched during Wave 2A for existing callers and layers.
+pub shareable service UiV2 {
+    /// Returns the logical integer-snapped GUI viewport size `(width, height)`.
+    fn viewport() -> (f32, f32)
+    /// Returns the active read-only `theme.ThemeTokens` table.
+    fn tokens() -> theme.ThemeTokens
+    /// Measures the logical pixel advance width of `content` on `font_page` with `scale` and `GLYPH_FLAG_*`.
+    fn measure_text(content: str, font_page: u8, scale: f32, flags: u8) -> f32
+    /// Returns the logical pixel line height for `font_page` at `scale`.
+    fn line_height(font_page: u8, scale: f32) -> f32
+    /// Emits a sharp quad, crisp border, 9-slice bevel, tiled fill, or drop shadow.
+    fn surface(r: Rect, style: SurfaceStyle)
+    /// Emits a styled glyph run on `font_page` and optionally records `UiRole.Text`.
+    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8)
+    /// Renders a cached 3D isometric item, block, or fluid icon with glint, durability, and count.
+    fn item(id: str, stack: ItemView, r: Rect)
+    /// Tags a named semantic region and optionally registers a HUD exclusion rectangle.
+    fn r#region(id: str, r: Rect, exclude_hud: bool)
+    /// Draws a sub-rectangle `src` of atlas sprite `sprite_key` into `dst` tinted by `tint`.
+    /// Returns `false` if the sprite is absent; emits no quads when alpha is zero.
+    fn sprite(sprite_key: u64, src: Rect, dst: Rect, tint: u32) -> bool
+    /// Draws a pixel-snapped 9-slice sprite `sprite_id` into `r` at `scale` with `tint`.
+    fn nine_slice(sprite_id: u32, r: Rect, scale: f32, tile_center: bool, tint: u32)
+    /// Draws a tiled sprite `sprite_id` inside `r` filled to `fill_px` with optional scrolling.
+    fn tiled_sprite(sprite_id: u32, r: Rect, fill_px: f32, vertical: bool, scroll_y: f32, tint: u32)
+    /// Runs an editable single-line text field with `EDIT_FLAG_*` options and returns its state.
+    fn text_edit(id: str, val: str, placeholder: str, max_bytes: u32, r: Rect, opts: u8) -> InputResult
+    /// Performs layer-aware hit-testing, focus tracking, and `UiNode` emission.
+    fn sense(id: str, role: UiRole, label: str, r: Rect) -> Interaction
+    /// Extended hit-testing and `UiNode` emission carrying `value`, `checked`, and `enabled`.
+    fn sense_ex(id: str, role: UiRole, label: str, value: f32, checked: bool, enabled: bool, r: Rect) -> Interaction
+    /// Returns `true` when the pointer lies inside `r` intersected with the active clip without emitting a node.
+    fn hit_test(r: Rect) -> bool
+    /// Runs default container slot gestures and publishes `hovered_ingredient` on hover.
+    fn slot(id: str, stack: ItemView, r: Rect) -> SlotAction
+    /// Runs container slot gestures with `SLOT_FLAG_*` display and behavior options.
+    fn slot_ex(id: str, stack: ItemView, r: Rect, flags: u8) -> SlotAction
+    /// Returns the item or fluid currently hovered in any slot this frame.
+    fn hovered_ingredient() -> Option<ItemView>
+    /// Copies up to `out.len()` active HUD exclusion rectangles into `out` and returns the count written.
+    fn exclusions(mut out: [Rect]) -> u32
+    /// Returns the active cross-mod drag-and-drop payload.
+    fn drag_payload() -> DragPayload
+    /// Replaces the active cross-mod drag-and-drop payload (pass `drag_payload_none()` to clear).
+    fn set_drag_payload(p: DragPayload)
+    /// Copies up to `out.len()` visited quick-craft drag slot IDs into `out` and returns the count written.
+    fn drag_slots(mut out: [u32]) -> u32
+    /// Runs a continuous or stepped draggable axis (slider or scrollbar) returning `(value, interaction)`.
+    fn drag_axis(id: str, label: str, val: f32, lo: f32, hi: f32, step: f32, vertical: bool, r: Rect) -> (f32, Interaction)
+    /// Intersects `r` with the active clip rectangle and pushes the previous clip onto the stack.
+    fn push_clip(r: Rect)
+    /// Restores the previous clip rectangle within the active Z-layer.
+    fn pop_clip()
+    /// Pushes `layer` onto the per-frame Z-layer stack (`Popover`, `Drag`, and `Tooltip` reset clip).
+    fn push_layer(layer: UiLayer)
+    /// Pops the current Z-layer and restores the previous layer and clip stack depth.
+    fn pop_layer()
+    /// Pushes `UiLayer.Tooltip` and returns pointer-anchored, viewport-clamped bounds; close with `pop_layer`.
+    fn begin_tooltip(id: str, w: f32, h: f32) -> Rect
+    /// Emits a complete pointer-anchored tooltip plate with `text` (newline-delimited lines).
+    fn tooltip(id: str, text: str)
+}
+
+/// Service `6` (`abi_vtable.SVC_GPU`): rendering, instanced meshes, skeletal bones,
+/// particles, camera overrides, textures, lines, and volumetric beams.
+///
+/// Legacy `marrow.Gpu` remains untouched during Wave 2A for existing callers and layers.
+pub shareable service GpuV2 {
+    /// Registers a baked `.clot` mesh by `asset_hash` and returns its dense `u32` handle (`0` if invalid).
+    fn mesh_register(asset_hash: u64) -> u32
+    /// Queues instanced 3D draws of `mesh_id` for the post-opaque world instanced pass.
+    fn mesh_draw_instanced(mesh_id: u32, instances: [MeshInstance])
+    /// Uploads 3x4 row-major float bone matrices starting at `first_bone`; returns `true` if accepted.
+    fn bones_upload(first_bone: u16, mats_3x4: [f32]) -> bool
+    /// Queues packed 32-byte particle instance records with blend mode `blend`; returns `true` if accepted.
+    fn particles_draw(blend: u8, instances_32b: [u8]) -> bool
+    /// Enables or disables a detached camera override at world pose `(x, y, z, yaw, pitch)`.
+    fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32)
+    /// Sets the multiplicative field-of-view scale for the current frame (`1.0` is neutral).
+    fn set_fov(scale: f32)
+    /// Destroys a previously created GPU texture handle `tex_id`; returns `true` if removed.
+    fn tex_destroy(tex_id: u32) -> bool
+    /// Queues wireframe or thin 3D line segments (`additive = true` selects additive blending).
+    fn line_draw(segments: [BeamSegment], additive: bool)
+    /// Queues camera-facing volumetric 3D beam segments (`additive = true` selects additive HDR blending).
+    fn beam_draw(segments: [BeamSegment], additive: bool)
+}
+
+/// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
+/// raycasts, lighting, entity bounds, player lists, and inventory slot reads.
+pub shareable service WorldRead {
+    /// Returns the numeric block state ID at `(x, y, z)` in `dim` (`0` for air/unset).
+    fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32
+    /// Returns `true` when chunk `(cx, cz)` in `dim` is currently loaded or force-loaded.
+    fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool
+    /// Casts a voxel ray from `origin` along `dir` up to `max_dist` blocks in `dim`.
+    fn raycast(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit>
+    /// Returns `(block_light, sky_light)` (each `0..=15`) at `(x, y, z)` in `dim`.
+    fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8)
+    /// Returns `true` when no non-air block sits directly above `(x, y, z)` in `dim`.
+    fn sees_sky(dim: i32, x: i32, y: i32, z: i32) -> bool
+    /// Returns the biome identifier at `(x, y, z)` in `dim` (`0` when unset).
+    fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32
+    /// Returns the redstone signal power (`0..=15`) at `(x, y, z)` in `dim`.
+    fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8
+    /// Writes up to `out.len()` live entity IDs in `dim` overlapping `[min_p, max_p]` and returns count written.
+    fn entity_query_box(dim: i32, min_p: Vec3d, max_p: Vec3d, mut out: [ai.EntityId]) -> u32
+    /// Copies up to `out.len()` active player identifiers into `out` and returns count written.
+    fn player_list(mut out: [u32]) -> u32
+    /// Returns the `StackHandle` in `slot` of `player_id`'s inventory, or `stack_handle_empty()` if invalid.
+    fn player_slot_get(player_id: u32, slot: u16) -> StackHandle
+    /// Returns the `StackHandle` in `slot` of the storage port at `(dim, x, y, z, face)`.
+    fn port_slot_get(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16) -> StackHandle
+}
+
+/// Service `8` (`abi_vtable.SVC_WORLD_WRITE`): mutating world, entity, damage, sound,
+/// player inventory, storage transfer, chunk-section dirtying, and screen operations.
+pub shareable service WorldWrite {
+    /// Sets the numeric block state ID at `(x, y, z)` in `dim`.
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32)
+    /// Fills the inclusive box `[x0..=x1] x [y0..=y1] x [z0..=z1]` in `dim` with `state_id`.
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32)
+    /// Spawns an entity of archetype `def_id` at `pos` in `dim` with bounds `(half_w, height)` and `max_hp`.
+    fn spawn_entity(def_id: u32, dim: i32, pos: Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId
+    /// Applies `amount` damage of `damage_type` from `attacker` to `target` and returns the resolved `DamageEvent`.
+    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> DamageEvent
+    /// Plays, updates, or stops (`wire.SOUND_*` flags) a sound identified by `sound_hash` and `voice_id`.
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: Vec3d, volume: f32, pitch: f32, flags: u16)
+    /// Sets inventory `slot` of `player_id` to `stack`; returns `true` when the player and slot exist.
+    fn set_player_slot(player_id: u32, slot: u16, stack: StackHandle) -> bool
+    /// Sets the cursor-held carried stack of `player_id` to `stack`; returns `true` when the player exists.
+    fn set_carried(player_id: u32, stack: StackHandle) -> bool
+    /// Spawns a dropped item entity carrying `stack` at `(dim, pos)` and returns its entity handle.
+    fn drop_item(dim: i32, pos: Vec3d, stack: resource.ResourceStack) -> ai.EntityId
+    /// Inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `key` through `face` at `(dim, x, y, z)`.
+    fn storage_transfer(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> TransferResult
+    /// Marks chunk section `(sx, sy, sz)` in `dim` dirty for mesh rebuild.
+    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32)
+    /// Opens a cursor-ungrabbed Marrow UI screen `(screen_id, dim, x, y, z)` for `player_id`.
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool
+}
+
+/// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
+/// and string configuration reads and writes.
+pub shareable service Save {
+    /// Persists an opaque mod save blob under `key`; returns `true` if accepted.
+    fn save_blob(key: u64, data: [u8]) -> bool
+    /// Reads the persisted mod save blob for `key` into `out`, returning total byte length or `-1` if absent.
+    fn load_blob(key: u64, mut out: [u8]) -> i64
+    /// Marks the active mod's persisted state dirty for inclusion in the next world save flush.
+    fn mark_dirty()
+    /// Reads a string config entry for `key`, returning `fallback` if unset.
+    fn cfg_get(key: str, fallback: str) -> str
+    /// Stores a string config entry `val` under `key`.
+    fn cfg_set(key: str, val: str)
+}
+
+/// Service `10` (`abi_vtable.SVC_DATA`): read-only tag membership, recipe count,
+/// definition ID lookup, and canonical identifier hash lookup.
+///
+/// Named `DataV2` so legacy `marrow.Data` (11 methods) in `lib.blood` and
+/// `runtime.RuntimeData` stay compiling cleanly during Wave 2A.
+pub shareable service DataV2 {
+    /// Returns `true` when resource `key` belongs to the tag identified by `tag_hash`.
+    fn tag_has(tag_hash: u64, key: resource.ResourceKey) -> bool
+    /// Returns the total number of compiled recipes in `SECT_RECIPE_GRAPH`.
+    fn recipe_count() -> u32
+    /// Resolves a numeric definition index for `id_hash` in content table `table_idx` (`content.TBL_*`).
+    fn find_def_id(table_idx: u8, id_hash: u64) -> Option<u32>
+    /// Returns the canonical `xxh64("ns:path", 0)` hash registered for `(table_idx, def_id)`.
+    fn canonical_hash(table_idx: u8, def_id: u32) -> Option<u64>
+}

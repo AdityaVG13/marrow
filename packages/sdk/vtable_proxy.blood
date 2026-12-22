@@ -1,0 +1,2825 @@
+namespace marrow
+
+// Cross-library vtable call context, canonical `OP_*` opcode tables, little-endian
+// request/response marshaling codecs (reusing `prim` and `wire`), and the pure-Blood
+// `SimHostV2` layer providing all 11 capability-split SDK v2 services for unit tests.
+
+// ---------------------------------------------------------------------------
+// Vtable call context and capability-checked slot routing
+// ---------------------------------------------------------------------------
+
+/// Bound host-vtable call context carried by cross-library service proxy helpers.
+///
+/// Matches `abi_vtable.MarrowServiceVtable` metadata without requiring `.Ffi` authority
+/// inside `packages/sdk` (`caps: []`).
+@derive(Copy, Eq)
+pub struct VtableCallCtx {
+    /// Base address of the host-provided `abi_vtable.MarrowServiceVtable` struct (`0` if unbound).
+    pub vtable_addr: u64
+    /// Opaque host runtime context pointer forwarded as the first trampoline argument.
+    pub host_ctx: u64
+    /// Zero-based dynamic mod slot assigned by the Marrow loader.
+    pub mod_slot: u32
+    /// Bitmask of `abi_vtable.SVC_BIT_*` capabilities granted to this mod slot.
+    pub granted_caps: u64
+}
+
+/// Encoded byte length of `VtableCallCtx` in little-endian wire format (`28` bytes).
+pub const VTABLE_CALL_CTX_WIRE_BYTES: u64 = 28u64
+
+/// Encoded byte length of a framed vtable call header `(svc_id, op, payload_len)` (`12` bytes).
+pub const VTABLE_CALL_HDR_WIRE_BYTES: u64 = 12u64
+
+/// Constructs a `VtableCallCtx` from a validated `abi_vtable.MarrowServiceVtable` and its base address.
+pub fn vtable_call_ctx_from_vtable(vtable_addr: u64, vt: abi_vtable.MarrowServiceVtable) -> VtableCallCtx {
+    VtableCallCtx {
+        vtable_addr
+        host_ctx: vt.host_ctx
+        mod_slot: vt.mod_slot
+        granted_caps: vt.granted_caps
+    }
+}
+
+/// Returns `true` when `svc_id` (`0..abi_vtable.SVC_COUNT`) is granted in `ctx.granted_caps`.
+pub fn vtable_call_ctx_allows(ctx: VtableCallCtx, svc_id: u32) -> bool {
+    abi_vtable.op_is_allowed(svc_id, ctx.granted_caps)
+}
+
+/// Returns the byte offset of the `fn_*_call` trampoline slot inside `abi_vtable.MarrowServiceVtable`
+/// for `svc_id` (`0..10`), or `.None` when `svc_id` is out of range.
+pub fn vtable_call_ctx_slot_offset(svc_id: u32) -> Option<u64> {
+    match svc_id {
+        0u32 => .Some(abi_vtable.VTABLE_OFF_FN_CORE_CALL),
+        1u32 => .Some(abi_vtable.VTABLE_OFF_FN_INPUT_CALL),
+        2u32 => .Some(abi_vtable.VTABLE_OFF_FN_ASSETS_CALL),
+        3u32 => .Some(abi_vtable.VTABLE_OFF_FN_NET_CALL),
+        4u32 => .Some(abi_vtable.VTABLE_OFF_FN_ADMIN_CALL),
+        5u32 => .Some(abi_vtable.VTABLE_OFF_FN_UI_CALL),
+        6u32 => .Some(abi_vtable.VTABLE_OFF_FN_GPU_CALL),
+        7u32 => .Some(abi_vtable.VTABLE_OFF_FN_WORLD_READ_CALL),
+        8u32 => .Some(abi_vtable.VTABLE_OFF_FN_WORLD_WRITE_CALL),
+        9u32 => .Some(abi_vtable.VTABLE_OFF_FN_SAVE_CALL),
+        10u32 => .Some(abi_vtable.VTABLE_OFF_FN_DATA_CALL),
+        _ => .None,
+    }
+}
+
+/// Validates a dispatch attempt against `ctx` for `(svc_id, op)`.
+///
+/// Returns `abi_vtable.SVC_ERR_OK` when `ctx.vtable_addr` is non-zero, `svc_id` is granted,
+/// and `op` belongs to `svc_id`; otherwise returns `SVC_ERR_BAD_ARG`, `SVC_ERR_DENIED`,
+/// or `SVC_ERR_UNKNOWN_OP`.
+pub fn vtable_call_ctx_check(ctx: VtableCallCtx, svc_id: u32, op: u32) -> i32 {
+    if ctx.vtable_addr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if svc_id >= abi_vtable.SVC_COUNT {
+        return abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+    if !abi_vtable.op_is_allowed(svc_id, ctx.granted_caps) {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if !op_is_valid(svc_id, op) {
+        return abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+    abi_vtable.SVC_ERR_OK
+}
+
+// ---------------------------------------------------------------------------
+// Canonical OP_* opcode tables: `(svc_id << 8) | local_op` (local 0 reserved)
+// ---------------------------------------------------------------------------
+
+// --- Service 0: Core (abi_vtable.SVC_CORE) ---
+
+/// Opcode for `Core.tick`.
+pub const OP_CORE_TICK: u32 = 0x0001u32
+/// Opcode for `Core.dt`.
+pub const OP_CORE_DT: u32 = 0x0002u32
+/// Opcode for `Core.wall_time_ns`.
+pub const OP_CORE_WALL_TIME_NS: u32 = 0x0003u32
+/// Opcode for `Core.mc_code`.
+pub const OP_CORE_MC_CODE: u32 = 0x0004u32
+/// Opcode for `Core.host_caps_mask`.
+pub const OP_CORE_HOST_CAPS_MASK: u32 = 0x0005u32
+/// Opcode for `Core.log`.
+pub const OP_CORE_LOG: u32 = 0x0006u32
+/// Opcode for `Core.mod_meta`.
+pub const OP_CORE_MOD_META: u32 = 0x0007u32
+/// Opcode for `Core.rng_seed`.
+pub const OP_CORE_RNG_SEED: u32 = 0x0008u32
+
+// --- Service 1: Input (abi_vtable.SVC_INPUT) ---
+
+/// Opcode for `Input.key_down`.
+pub const OP_INPUT_KEY_DOWN: u32 = 0x0101u32
+/// Opcode for `Input.mouse_pos`.
+pub const OP_INPUT_MOUSE_POS: u32 = 0x0102u32
+/// Opcode for `Input.mouse_buttons`.
+pub const OP_INPUT_MOUSE_BUTTONS: u32 = 0x0103u32
+/// Opcode for `Input.scroll_delta`.
+pub const OP_INPUT_SCROLL_DELTA: u32 = 0x0104u32
+/// Opcode for `Input.typed_chars`.
+pub const OP_INPUT_TYPED_CHARS: u32 = 0x0105u32
+/// Opcode for `Input.mods_mask`.
+pub const OP_INPUT_MODS_MASK: u32 = 0x0106u32
+
+// --- Service 2: Assets (abi_vtable.SVC_ASSETS) ---
+
+/// Opcode for `Assets.read_asset`.
+pub const OP_ASSETS_READ_ASSET: u32 = 0x0201u32
+/// Opcode for `Assets.localize`.
+pub const OP_ASSETS_LOCALIZE: u32 = 0x0202u32
+/// Opcode for `Assets.asset_exists`.
+pub const OP_ASSETS_ASSET_EXISTS: u32 = 0x0203u32
+
+// --- Service 3: Net (abi_vtable.SVC_NET) ---
+
+/// Opcode for `Net.send_server`.
+pub const OP_NET_SEND_SERVER: u32 = 0x0301u32
+/// Opcode for `Net.send_player`.
+pub const OP_NET_SEND_PLAYER: u32 = 0x0302u32
+/// Opcode for `Net.send_tracking`.
+pub const OP_NET_SEND_TRACKING: u32 = 0x0303u32
+/// Opcode for `Net.recv`.
+pub const OP_NET_RECV: u32 = 0x0304u32
+
+// --- Service 4: Admin (abi_vtable.SVC_ADMIN) ---
+
+/// Opcode for `Admin.exec_cmd`.
+pub const OP_ADMIN_EXEC_CMD: u32 = 0x0401u32
+/// Opcode for `Admin.set_weather`.
+pub const OP_ADMIN_SET_WEATHER: u32 = 0x0402u32
+/// Opcode for `Admin.set_time`.
+pub const OP_ADMIN_SET_TIME: u32 = 0x0403u32
+/// Opcode for `Admin.broadcast`.
+pub const OP_ADMIN_BROADCAST: u32 = 0x0404u32
+
+// --- Service 5: UiV2 (abi_vtable.SVC_UI) ---
+
+/// Opcode for `UiV2.viewport`.
+pub const OP_UI_VIEWPORT: u32 = 0x0501u32
+/// Opcode for `UiV2.tokens`.
+pub const OP_UI_TOKENS: u32 = 0x0502u32
+/// Opcode for `UiV2.measure_text`.
+pub const OP_UI_MEASURE_TEXT: u32 = 0x0503u32
+/// Opcode for `UiV2.line_height`.
+pub const OP_UI_LINE_HEIGHT: u32 = 0x0504u32
+/// Opcode for `UiV2.surface`.
+pub const OP_UI_SURFACE: u32 = 0x0505u32
+/// Opcode for `UiV2.glyph_run`.
+pub const OP_UI_GLYPH_RUN: u32 = 0x0506u32
+/// Opcode for `UiV2.item`.
+pub const OP_UI_ITEM: u32 = 0x0507u32
+/// Opcode for `UiV2.r#region`.
+pub const OP_UI_REGION: u32 = 0x0508u32
+/// Opcode for `UiV2.sprite`.
+pub const OP_UI_SPRITE: u32 = 0x0509u32
+/// Opcode for `UiV2.nine_slice`.
+pub const OP_UI_NINE_SLICE: u32 = 0x050Au32
+/// Opcode for `UiV2.tiled_sprite`.
+pub const OP_UI_TILED_SPRITE: u32 = 0x050Bu32
+/// Opcode for `UiV2.text_edit`.
+pub const OP_UI_TEXT_EDIT: u32 = 0x050Cu32
+/// Opcode for `UiV2.sense`.
+pub const OP_UI_SENSE: u32 = 0x050Du32
+/// Opcode for `UiV2.sense_ex`.
+pub const OP_UI_SENSE_EX: u32 = 0x050Eu32
+/// Opcode for `UiV2.hit_test`.
+pub const OP_UI_HIT_TEST: u32 = 0x050Fu32
+/// Opcode for `UiV2.slot`.
+pub const OP_UI_SLOT: u32 = 0x0510u32
+/// Opcode for `UiV2.slot_ex`.
+pub const OP_UI_SLOT_EX: u32 = 0x0511u32
+/// Opcode for `UiV2.hovered_ingredient`.
+pub const OP_UI_HOVERED_INGREDIENT: u32 = 0x0512u32
+/// Opcode for `UiV2.exclusions`.
+pub const OP_UI_EXCLUSIONS: u32 = 0x0513u32
+/// Opcode for `UiV2.drag_payload`.
+pub const OP_UI_DRAG_PAYLOAD: u32 = 0x0514u32
+/// Opcode for `UiV2.set_drag_payload`.
+pub const OP_UI_SET_DRAG_PAYLOAD: u32 = 0x0515u32
+/// Opcode for `UiV2.drag_slots`.
+pub const OP_UI_DRAG_SLOTS: u32 = 0x0516u32
+/// Opcode for `UiV2.drag_axis`.
+pub const OP_UI_DRAG_AXIS: u32 = 0x0517u32
+/// Opcode for `UiV2.push_clip`.
+pub const OP_UI_PUSH_CLIP: u32 = 0x0518u32
+/// Opcode for `UiV2.pop_clip`.
+pub const OP_UI_POP_CLIP: u32 = 0x0519u32
+/// Opcode for `UiV2.push_layer`.
+pub const OP_UI_PUSH_LAYER: u32 = 0x051Au32
+/// Opcode for `UiV2.pop_layer`.
+pub const OP_UI_POP_LAYER: u32 = 0x051Bu32
+/// Opcode for `UiV2.begin_tooltip`.
+pub const OP_UI_BEGIN_TOOLTIP: u32 = 0x051Cu32
+/// Opcode for `UiV2.tooltip`.
+pub const OP_UI_TOOLTIP: u32 = 0x051Du32
+
+// --- Service 6: GpuV2 (abi_vtable.SVC_GPU) ---
+
+/// Opcode for `GpuV2.mesh_register`.
+pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
+/// Opcode for `GpuV2.mesh_draw_instanced`.
+pub const OP_GPU_MESH_DRAW_INSTANCED: u32 = 0x0602u32
+/// Opcode for `GpuV2.bones_upload`.
+pub const OP_GPU_BONES_UPLOAD: u32 = 0x0603u32
+/// Opcode for `GpuV2.particles_draw`.
+pub const OP_GPU_PARTICLES_DRAW: u32 = 0x0604u32
+/// Opcode for `GpuV2.set_camera`.
+pub const OP_GPU_SET_CAMERA: u32 = 0x0605u32
+/// Opcode for `GpuV2.set_fov`.
+pub const OP_GPU_SET_FOV: u32 = 0x0606u32
+/// Opcode for `GpuV2.tex_destroy`.
+pub const OP_GPU_TEX_DESTROY: u32 = 0x0607u32
+/// Opcode for `GpuV2.line_draw`.
+pub const OP_GPU_LINE_DRAW: u32 = 0x0608u32
+/// Opcode for `GpuV2.beam_draw`.
+pub const OP_GPU_BEAM_DRAW: u32 = 0x0609u32
+
+// --- Service 7: WorldRead (abi_vtable.SVC_WORLD_READ) ---
+
+/// Opcode for `WorldRead.get_block`.
+pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
+/// Opcode for `WorldRead.is_loaded`.
+pub const OP_WR_IS_LOADED: u32 = 0x0702u32
+/// Opcode for `WorldRead.raycast`.
+pub const OP_WR_RAYCAST: u32 = 0x0703u32
+/// Opcode for `WorldRead.light_at`.
+pub const OP_WR_LIGHT_AT: u32 = 0x0704u32
+/// Opcode for `WorldRead.sees_sky`.
+pub const OP_WR_SEES_SKY: u32 = 0x0705u32
+/// Opcode for `WorldRead.biome_at`.
+pub const OP_WR_BIOME_AT: u32 = 0x0706u32
+/// Opcode for `WorldRead.redstone_get`.
+pub const OP_WR_REDSTONE_GET: u32 = 0x0707u32
+/// Opcode for `WorldRead.entity_query_box`.
+pub const OP_WR_ENTITY_QUERY_BOX: u32 = 0x0708u32
+/// Opcode for `WorldRead.player_list`.
+pub const OP_WR_PLAYER_LIST: u32 = 0x0709u32
+/// Opcode for `WorldRead.player_slot_get`.
+pub const OP_WR_PLAYER_SLOT_GET: u32 = 0x070Au32
+/// Opcode for `WorldRead.port_slot_get`.
+pub const OP_WR_PORT_SLOT_GET: u32 = 0x070Bu32
+
+// --- Service 8: WorldWrite (abi_vtable.SVC_WORLD_WRITE) ---
+
+/// Opcode for `WorldWrite.set_block`.
+pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
+/// Opcode for `WorldWrite.fill_box`.
+pub const OP_WW_FILL_BOX: u32 = 0x0802u32
+/// Opcode for `WorldWrite.spawn_entity`.
+pub const OP_WW_SPAWN_ENTITY: u32 = 0x0803u32
+/// Opcode for `WorldWrite.apply_damage`.
+pub const OP_WW_APPLY_DAMAGE: u32 = 0x0804u32
+/// Opcode for `WorldWrite.play_sound`.
+pub const OP_WW_PLAY_SOUND: u32 = 0x0805u32
+/// Opcode for `WorldWrite.set_player_slot`.
+pub const OP_WW_SET_PLAYER_SLOT: u32 = 0x0806u32
+/// Opcode for `WorldWrite.set_carried`.
+pub const OP_WW_SET_CARRIED: u32 = 0x0807u32
+/// Opcode for `WorldWrite.drop_item`.
+pub const OP_WW_DROP_ITEM: u32 = 0x0808u32
+/// Opcode for `WorldWrite.storage_transfer`.
+pub const OP_WW_STORAGE_TRANSFER: u32 = 0x0809u32
+/// Opcode for `WorldWrite.mark_section_dirty`.
+pub const OP_WW_MARK_SECTION_DIRTY: u32 = 0x080Au32
+/// Opcode for `WorldWrite.open_screen`.
+pub const OP_WW_OPEN_SCREEN: u32 = 0x080Bu32
+
+// --- Service 9: Save (abi_vtable.SVC_SAVE) ---
+
+/// Opcode for `Save.save_blob`.
+pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
+/// Opcode for `Save.load_blob`.
+pub const OP_SAVE_LOAD_BLOB: u32 = 0x0902u32
+/// Opcode for `Save.mark_dirty`.
+pub const OP_SAVE_MARK_DIRTY: u32 = 0x0903u32
+/// Opcode for `Save.cfg_get`.
+pub const OP_SAVE_CFG_GET: u32 = 0x0904u32
+/// Opcode for `Save.cfg_set`.
+pub const OP_SAVE_CFG_SET: u32 = 0x0905u32
+
+// --- Service 10: DataV2 (abi_vtable.SVC_DATA) ---
+
+/// Opcode for `DataV2.tag_has`.
+pub const OP_DATA_TAG_HAS: u32 = 0x0A01u32
+/// Opcode for `DataV2.recipe_count`.
+pub const OP_DATA_RECIPE_COUNT: u32 = 0x0A02u32
+/// Opcode for `DataV2.find_def_id`.
+pub const OP_DATA_FIND_DEF_ID: u32 = 0x0A03u32
+/// Opcode for `DataV2.canonical_hash`.
+pub const OP_DATA_CANONICAL_HASH: u32 = 0x0A04u32
+
+/// Returns the service group ID encoded in the upper bits of `op` (`op >> 8`).
+pub fn op_service_id(op: u32) -> u32 {
+    op >> 8u32
+}
+
+/// Returns the local method index encoded in the low byte of `op` (`op & 0xFF`).
+pub fn op_local_index(op: u32) -> u32 {
+    op & 0xFFu32
+}
+
+/// Returns the number of defined opcodes for `svc_id` (`0..10`), or `0` if unknown.
+pub fn op_count_for_service(svc_id: u32) -> u32 {
+    match svc_id {
+        0u32 => 8u32,
+        1u32 => 6u32,
+        2u32 => 3u32,
+        3u32 => 4u32,
+        4u32 => 4u32,
+        5u32 => 29u32,
+        6u32 => 9u32,
+        7u32 => 11u32,
+        8u32 => 11u32,
+        9u32 => 5u32,
+        10u32 => 4u32,
+        _ => 0u32,
+    }
+}
+
+/// Returns `true` when `op` targets `svc_id` and falls within that service's valid `1..=count` range.
+pub fn op_is_valid(svc_id: u32, op: u32) -> bool {
+    let count: u32 = op_count_for_service(svc_id)
+    if count == 0u32 {
+        return false
+    }
+    let hi: u32 = op >> 8u32
+    let lo: u32 = op & 0xFFu32
+    hi == svc_id && lo >= 1u32 && lo <= count
+}
+
+// ---------------------------------------------------------------------------
+// Wire-size constants for fixed-layout little-endian codecs
+// ---------------------------------------------------------------------------
+
+/// Encoded byte length of `Rect` (`16` bytes).
+pub const RECT_WIRE_BYTES: u64 = 16u64
+/// Encoded byte length of `Vec3d` (`24` bytes).
+pub const VEC3D_WIRE_BYTES: u64 = 24u64
+/// Encoded byte length of `ModInfo` (`32` bytes).
+pub const MOD_INFO_WIRE_BYTES: u64 = 32u64
+/// Encoded byte length of `StackHandle` (`24` bytes).
+pub const STACK_HANDLE_WIRE_BYTES: u64 = 24u64
+/// Encoded byte length of `TransferResult` (`17` bytes).
+pub const TRANSFER_RESULT_WIRE_BYTES: u64 = 17u64
+/// Encoded byte length of `Interaction` (`8` bytes).
+pub const INTERACTION_WIRE_BYTES: u64 = 8u64
+/// Encoded byte length of `DragPayload` (`32` bytes, 8-byte aligned payload fields).
+pub const DRAG_PAYLOAD_WIRE_BYTES: u64 = 32u64
+/// Encoded byte length of `SlotAction` (`4` bytes).
+pub const SLOT_ACTION_WIRE_BYTES: u64 = 4u64
+/// Encoded byte length of `BlockHit` (`52` bytes).
+pub const BLOCK_HIT_WIRE_BYTES: u64 = 52u64
+/// Encoded byte length of `DamageEvent` (`40` bytes).
+pub const DAMAGE_EVENT_WIRE_BYTES: u64 = 40u64
+/// Encoded byte length of `theme.ThemeTokens` (`133` bytes: 31 `u32` + 8 `u8` + 1 `bool`).
+pub const THEME_TOKENS_WIRE_BYTES: u64 = 133u64
+/// Encoded byte length of a `(dim, x, y, z)` block position request (`16` bytes).
+pub const BLOCK_POS_REQ_WIRE_BYTES: u64 = 16u64
+/// Encoded byte length of a `set_block` request (`20` bytes).
+pub const SET_BLOCK_REQ_WIRE_BYTES: u64 = 20u64
+/// Encoded byte length of a `fill_box` request (`32` bytes).
+pub const FILL_BOX_REQ_WIRE_BYTES: u64 = 32u64
+/// Encoded byte length of a `(dim, cx, cz)` chunk position request (`12` bytes).
+pub const CHUNK_POS_REQ_WIRE_BYTES: u64 = 12u64
+/// Encoded byte length of a `raycast` request (`56` bytes).
+pub const RAYCAST_REQ_WIRE_BYTES: u64 = 56u64
+/// Encoded byte length of a `storage_transfer` request (`36` bytes).
+pub const STORAGE_TRANSFER_REQ_WIRE_BYTES: u64 = 36u64
+/// Encoded byte length of an `open_screen` request (`24` bytes).
+pub const OPEN_SCREEN_REQ_WIRE_BYTES: u64 = 24u64
+/// Encoded byte length of a `set_camera` request (`36` bytes).
+pub const SET_CAMERA_REQ_WIRE_BYTES: u64 = 36u64
+/// Encoded byte length of a `set_weather` request (`12` bytes).
+pub const WEATHER_REQ_WIRE_BYTES: u64 = 12u64
+/// Encoded byte length of a `set_time` request (`12` bytes).
+pub const SET_TIME_REQ_WIRE_BYTES: u64 = 12u64
+/// Encoded byte length of a `find_def_id` request (`12` bytes).
+pub const DEF_LOOKUP_REQ_WIRE_BYTES: u64 = 12u64
+/// Encoded byte length of a `UiV2.sprite` request (`44` bytes).
+pub const UI_SPRITE_REQ_WIRE_BYTES: u64 = 44u64
+/// Encoded byte length of a `UiV2.nine_slice` request (`32` bytes).
+pub const UI_NINE_SLICE_REQ_WIRE_BYTES: u64 = 32u64
+/// Encoded byte length of a `UiV2.tiled_sprite` request (`36` bytes).
+pub const UI_TILED_REQ_WIRE_BYTES: u64 = 36u64
+
+// ---------------------------------------------------------------------------
+// Internal zero-duplication helpers (delegating strictly to `prim` and `wire`)
+// ---------------------------------------------------------------------------
+
+priv fn bool_byte(v: bool) -> u8 {
+    if v { 1u8 } else { 0u8 }
+}
+
+priv fn byte_bool(v: u8) -> bool {
+    v != 0u8
+}
+
+priv fn utf8_from_slice(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn wr_str_field(mut w: prim.ByteWriter, s: str) {
+    let raw: [u8] = s
+    w.push_u32_le(raw.len().to_u32())
+    w.push_bytes(raw)
+}
+
+priv fn rd_str_field(mut r: prim.ByteReader) -> Option<str> {
+    let .Some(n) = r.read_u32_le() else {
+        return .None
+    }
+    let .Some(raw) = r.take(n.to_u64()) else {
+        return .None
+    }
+    utf8_from_slice(raw)
+}
+
+priv fn wr_rect_at(mut out: [u8], at: u64, r: Rect) -> bool {
+    prim.write_f32_le(mut out, at, r.x)
+        && prim.write_f32_le(mut out, at + 4u64, r.y)
+        && prim.write_f32_le(mut out, at + 8u64, r.w)
+        && prim.write_f32_le(mut out, at + 12u64, r.h)
+}
+
+priv fn rd_rect_at(src: [u8], at: u64) -> Option<Rect> {
+    let .Some(x) = prim.read_f32_le(src, at) else { return .None }
+    let .Some(y) = prim.read_f32_le(src, at + 4u64) else { return .None }
+    let .Some(w) = prim.read_f32_le(src, at + 8u64) else { return .None }
+    let .Some(h) = prim.read_f32_le(src, at + 12u64) else { return .None }
+    .Some(Rect { x, y, w, h })
+}
+
+priv fn wr_vec3d_at(mut out: [u8], at: u64, v: Vec3d) -> bool {
+    prim.write_f64_le(mut out, at, v.x)
+        && prim.write_f64_le(mut out, at + 8u64, v.y)
+        && prim.write_f64_le(mut out, at + 16u64, v.z)
+}
+
+priv fn rd_vec3d_at(src: [u8], at: u64) -> Option<Vec3d> {
+    let .Some(x) = prim.read_f64_le(src, at) else { return .None }
+    let .Some(y) = prim.read_f64_le(src, at + 8u64) else { return .None }
+    let .Some(z) = prim.read_f64_le(src, at + 16u64) else { return .None }
+    .Some(Vec3d { x, y, z })
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, header, and context LE codecs (zero allocation)
+// ---------------------------------------------------------------------------
+
+/// Encodes a little-endian `u32` response into the first 4 bytes of `out`.
+pub fn encode_u32_resp(mut out: [u8], v: u32) -> bool {
+    prim.write_u32_le(mut out, 0u64, v)
+}
+
+/// Decodes a little-endian `u32` response from the first 4 bytes of `src`.
+pub fn decode_u32_resp(src: [u8]) -> Option<u32> {
+    prim.read_u32_le(src, 0u64)
+}
+
+/// Encodes a little-endian `i32` response into the first 4 bytes of `out`.
+pub fn encode_i32_resp(mut out: [u8], v: i32) -> bool {
+    prim.write_i32_le(mut out, 0u64, v)
+}
+
+/// Decodes a little-endian `i32` response from the first 4 bytes of `src`.
+pub fn decode_i32_resp(src: [u8]) -> Option<i32> {
+    prim.read_i32_le(src, 0u64)
+}
+
+/// Encodes a little-endian `u64` response into the first 8 bytes of `out`.
+pub fn encode_u64_resp(mut out: [u8], v: u64) -> bool {
+    prim.write_u64_le(mut out, 0u64, v)
+}
+
+/// Decodes a little-endian `u64` response from the first 8 bytes of `src`.
+pub fn decode_u64_resp(src: [u8]) -> Option<u64> {
+    prim.read_u64_le(src, 0u64)
+}
+
+/// Encodes a little-endian `i64` response into the first 8 bytes of `out`.
+pub fn encode_i64_resp(mut out: [u8], v: i64) -> bool {
+    prim.write_i64_le(mut out, 0u64, v)
+}
+
+/// Decodes a little-endian `i64` response from the first 8 bytes of `src`.
+pub fn decode_i64_resp(src: [u8]) -> Option<i64> {
+    prim.read_i64_le(src, 0u64)
+}
+
+/// Encodes a little-endian IEEE-754 `f32` response into the first 4 bytes of `out`.
+pub fn encode_f32_resp(mut out: [u8], v: f32) -> bool {
+    prim.write_f32_le(mut out, 0u64, v)
+}
+
+/// Decodes a little-endian IEEE-754 `f32` response from the first 4 bytes of `src`.
+pub fn decode_f32_resp(src: [u8]) -> Option<f32> {
+    prim.read_f32_le(src, 0u64)
+}
+
+/// Encodes a boolean response as `0` or `1` into the first byte of `out`.
+pub fn encode_bool_resp(mut out: [u8], v: bool) -> bool {
+    prim.write_u8(mut out, 0u64, bool_byte(v))
+}
+
+/// Decodes a boolean response (`0` = `false`, non-zero = `true`) from the first byte of `src`.
+pub fn decode_bool_resp(src: [u8]) -> Option<bool> {
+    let .Some(b) = prim.read_u8(src, 0u64) else { return .None }
+    .Some(byte_bool(b))
+}
+
+/// Encodes a pair of little-endian `f32` values into the first 8 bytes of `out`.
+pub fn encode_f32_pair(mut out: [u8], a: f32, b: f32) -> bool {
+    prim.write_f32_le(mut out, 0u64, a) && prim.write_f32_le(mut out, 4u64, b)
+}
+
+/// Decodes a pair of little-endian `f32` values from the first 8 bytes of `src`.
+pub fn decode_f32_pair(src: [u8]) -> Option<(f32, f32)> {
+    let .Some(a) = prim.read_f32_le(src, 0u64) else { return .None }
+    let .Some(b) = prim.read_f32_le(src, 4u64) else { return .None }
+    .Some((a, b))
+}
+
+/// Encodes a framed vtable call header `(svc_id, op, payload_len)` into `out` (`12` bytes).
+pub fn encode_call_header(mut out: [u8], svc_id: u32, op: u32, payload_len: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, VTABLE_CALL_HDR_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, svc_id)
+    wire.put_u32_le(mut out, 4u64, op)
+    wire.put_u32_le(mut out, 8u64, payload_len)
+    true
+}
+
+/// Decodes a framed vtable call header `(svc_id, op, payload_len)` from `src` (`12` bytes).
+pub fn decode_call_header(src: [u8]) -> Option<(u32, u32, u32)> {
+    if !prim.has_range(src.len(), 0u64, VTABLE_CALL_HDR_WIRE_BYTES) {
+        return .None
+    }
+    .Some((
+        wire.get_u32_le(src, 0u64),
+        wire.get_u32_le(src, 4u64),
+        wire.get_u32_le(src, 8u64),
+    ))
+}
+
+/// Encodes `ctx` into `out` (`VTABLE_CALL_CTX_WIRE_BYTES` = `28` bytes).
+pub fn encode_vtable_ctx(mut out: [u8], ctx: VtableCallCtx) -> bool {
+    if !prim.has_range(out.len(), 0u64, VTABLE_CALL_CTX_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, ctx.vtable_addr)
+    wire.put_u64_le(mut out, 8u64, ctx.host_ctx)
+    wire.put_u32_le(mut out, 16u64, ctx.mod_slot)
+    wire.put_u64_le(mut out, 20u64, ctx.granted_caps)
+    true
+}
+
+/// Decodes a `VtableCallCtx` from `src` (`VTABLE_CALL_CTX_WIRE_BYTES` = `28` bytes).
+pub fn decode_vtable_ctx(src: [u8]) -> Option<VtableCallCtx> {
+    if !prim.has_range(src.len(), 0u64, VTABLE_CALL_CTX_WIRE_BYTES) {
+        return .None
+    }
+    .Some(VtableCallCtx {
+        vtable_addr: wire.get_u64_le(src, 0u64)
+        host_ctx: wire.get_u64_le(src, 8u64)
+        mod_slot: wire.get_u32_le(src, 16u64)
+        granted_caps: wire.get_u64_le(src, 20u64)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-size struct LE codecs (zero allocation)
+// ---------------------------------------------------------------------------
+
+/// Encodes `r` into `out` (`RECT_WIRE_BYTES` = `16` bytes).
+pub fn encode_rect(mut out: [u8], r: Rect) -> bool {
+    wr_rect_at(mut out, 0u64, r)
+}
+
+/// Decodes a `Rect` from `src` (`RECT_WIRE_BYTES` = `16` bytes).
+pub fn decode_rect(src: [u8]) -> Option<Rect> {
+    rd_rect_at(src, 0u64)
+}
+
+/// Encodes `v` into `out` (`VEC3D_WIRE_BYTES` = `24` bytes).
+pub fn encode_vec3d(mut out: [u8], v: Vec3d) -> bool {
+    wr_vec3d_at(mut out, 0u64, v)
+}
+
+/// Decodes a `Vec3d` from `src` (`VEC3D_WIRE_BYTES` = `24` bytes).
+pub fn decode_vec3d(src: [u8]) -> Option<Vec3d> {
+    rd_vec3d_at(src, 0u64)
+}
+
+/// Encodes `info` into `out` (`MOD_INFO_WIRE_BYTES` = `32` bytes).
+pub fn encode_mod_info(mut out: [u8], info: ModInfo) -> bool {
+    if !prim.has_range(out.len(), 0u64, MOD_INFO_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, info.slot)
+    wire.put_u64_le(mut out, 4u64, info.caps_mask)
+    wire.put_u64_le(mut out, 12u64, info.hooks_mask)
+    wire.put_u32_le(mut out, 20u64, info.traps)
+    out[24u64] = bool_byte(info.enabled)
+    out[25u64] = 0u8
+    out[26u64] = 0u8
+    out[27u64] = 0u8
+    wire.put_u32_le(mut out, 28u64, info.last_us)
+    true
+}
+
+/// Decodes a `ModInfo` from `src` (`MOD_INFO_WIRE_BYTES` = `32` bytes).
+pub fn decode_mod_info(src: [u8]) -> Option<ModInfo> {
+    if !prim.has_range(src.len(), 0u64, MOD_INFO_WIRE_BYTES) {
+        return .None
+    }
+    .Some(ModInfo {
+        slot: wire.get_u32_le(src, 0u64)
+        caps_mask: wire.get_u64_le(src, 4u64)
+        hooks_mask: wire.get_u64_le(src, 12u64)
+        traps: wire.get_u32_le(src, 20u64)
+        enabled: byte_bool(src[24u64])
+        last_us: wire.get_u32_le(src, 28u64)
+    })
+}
+
+/// Encodes `s` into `out` (`STACK_HANDLE_WIRE_BYTES` = `24` bytes).
+pub fn encode_stack_handle(mut out: [u8], s: StackHandle) -> bool {
+    if !prim.has_range(out.len(), 0u64, STACK_HANDLE_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, s.key.bits)
+    wire.put_i64_le(mut out, 8u64, s.amount)
+    wire.put_u64_le(mut out, 16u64, s.aux_val)
+    true
+}
+
+/// Decodes a `StackHandle` from `src` (`STACK_HANDLE_WIRE_BYTES` = `24` bytes).
+pub fn decode_stack_handle(src: [u8]) -> Option<StackHandle> {
+    if !prim.has_range(src.len(), 0u64, STACK_HANDLE_WIRE_BYTES) {
+        return .None
+    }
+    .Some(StackHandle {
+        key: resource.key_from_bits(wire.get_u64_le(src, 0u64))
+        amount: wire.get_i64_le(src, 8u64)
+        aux_val: wire.get_u64_le(src, 16u64)
+    })
+}
+
+/// Encodes `res` into `out` (`TRANSFER_RESULT_WIRE_BYTES` = `17` bytes).
+pub fn encode_transfer_result(mut out: [u8], res: TransferResult) -> bool {
+    if !prim.has_range(out.len(), 0u64, TRANSFER_RESULT_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i64_le(mut out, 0u64, res.moved)
+    wire.put_i64_le(mut out, 8u64, res.remaining)
+    out[16u64] = bool_byte(res.simulated)
+    true
+}
+
+/// Decodes a `TransferResult` from `src` (`TRANSFER_RESULT_WIRE_BYTES` = `17` bytes).
+pub fn decode_transfer_result(src: [u8]) -> Option<TransferResult> {
+    if !prim.has_range(src.len(), 0u64, TRANSFER_RESULT_WIRE_BYTES) {
+        return .None
+    }
+    .Some(TransferResult {
+        moved: wire.get_i64_le(src, 0u64)
+        remaining: wire.get_i64_le(src, 8u64)
+        simulated: byte_bool(src[16u64])
+    })
+}
+
+/// Encodes `inter` into `out` (`INTERACTION_WIRE_BYTES` = `8` bytes).
+pub fn encode_interaction(mut out: [u8], inter: Interaction) -> bool {
+    if !prim.has_range(out.len(), 0u64, INTERACTION_WIRE_BYTES) {
+        return false
+    }
+    let flags: u8 = 0u8
+    if inter.hovered { flags = flags | 1u8 }
+    if inter.held { flags = flags | 2u8 }
+    if inter.clicked { flags = flags | 4u8 }
+    if inter.right_clicked { flags = flags | 8u8 }
+    if inter.double_clicked { flags = flags | 16u8 }
+    if inter.focused { flags = flags | 32u8 }
+    out[0u64] = flags
+    out[1u64] = 0u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    wire.put_u32_le(mut out, 4u64, inter.hover_ms)
+    true
+}
+
+/// Decodes an `Interaction` from `src` (`INTERACTION_WIRE_BYTES` = `8` bytes).
+pub fn decode_interaction(src: [u8]) -> Option<Interaction> {
+    if !prim.has_range(src.len(), 0u64, INTERACTION_WIRE_BYTES) {
+        return .None
+    }
+    let flags: u8 = src[0u64]
+    .Some(Interaction {
+        hovered: (flags & 1u8) != 0u8
+        held: (flags & 2u8) != 0u8
+        clicked: (flags & 4u8) != 0u8
+        right_clicked: (flags & 8u8) != 0u8
+        double_clicked: (flags & 16u8) != 0u8
+        focused: (flags & 32u8) != 0u8
+        hover_ms: wire.get_u32_le(src, 4u64)
+    })
+}
+
+/// Encodes `p` into `out` (`DRAG_PAYLOAD_WIRE_BYTES` = `32` bytes).
+pub fn encode_drag_payload(mut out: [u8], p: DragPayload) -> bool {
+    if !prim.has_range(out.len(), 0u64, DRAG_PAYLOAD_WIRE_BYTES) {
+        return false
+    }
+    out[0u64] = p.kind
+    let i: u64 = 1u64
+    while i < 8u64 {
+        out[i] = 0u8
+        i += 1u64
+    }
+    wire.put_u64_le(mut out, 8u64, p.key)
+    wire.put_u64_le(mut out, 16u64, p.meta_hash)
+    wire.put_i64_le(mut out, 24u64, p.amount)
+    true
+}
+
+/// Decodes a `DragPayload` from `src` (`DRAG_PAYLOAD_WIRE_BYTES` = `32` bytes).
+pub fn decode_drag_payload(src: [u8]) -> Option<DragPayload> {
+    if !prim.has_range(src.len(), 0u64, DRAG_PAYLOAD_WIRE_BYTES) {
+        return .None
+    }
+    .Some(DragPayload {
+        kind: src[0u64]
+        key: wire.get_u64_le(src, 8u64)
+        meta_hash: wire.get_u64_le(src, 16u64)
+        amount: wire.get_i64_le(src, 24u64)
+    })
+}
+
+/// Encodes `act` into `out` (`SLOT_ACTION_WIRE_BYTES` = `4` bytes).
+pub fn encode_slot_action(mut out: [u8], act: SlotAction) -> bool {
+    if !prim.has_range(out.len(), 0u64, SLOT_ACTION_WIRE_BYTES) {
+        return false
+    }
+    out[1u64] = 0u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    match act {
+        .None => { out[0u64] = 0u8 },
+        .PickupAll => { out[0u64] = 1u8 },
+        .PickupHalf => { out[0u64] = 2u8 },
+        .PlaceAll => { out[0u64] = 3u8 },
+        .PlaceOne => { out[0u64] = 4u8 },
+        .QuickMove => { out[0u64] = 5u8 },
+        .HotbarSwap { bar_slot } => {
+            out[0u64] = 6u8
+            out[1u64] = bar_slot
+        },
+        .Drop { full_stack } => {
+            out[0u64] = 7u8
+            out[1u64] = bool_byte(full_stack)
+        },
+        .Clone => { out[0u64] = 8u8 },
+        .PickupAllMatching => { out[0u64] = 9u8 },
+        .QuickCraft { drag_mode, slot_count } => {
+            out[0u64] = 10u8
+            out[1u64] = drag_mode
+            out[2u64] = slot_count
+        },
+    }
+    true
+}
+
+/// Decodes a `SlotAction` from `src` (`SLOT_ACTION_WIRE_BYTES` = `4` bytes); unknown tags return `.None`.
+pub fn decode_slot_action(src: [u8]) -> Option<SlotAction> {
+    if !prim.has_range(src.len(), 0u64, SLOT_ACTION_WIRE_BYTES) {
+        return .None
+    }
+    let a: u8 = src[1u64]
+    let b: u8 = src[2u64]
+    match src[0u64] {
+        0u8 => .Some(SlotAction.None),
+        1u8 => .Some(SlotAction.PickupAll),
+        2u8 => .Some(SlotAction.PickupHalf),
+        3u8 => .Some(SlotAction.PlaceAll),
+        4u8 => .Some(SlotAction.PlaceOne),
+        5u8 => .Some(SlotAction.QuickMove),
+        6u8 => .Some(SlotAction.HotbarSwap { bar_slot: a }),
+        7u8 => .Some(SlotAction.Drop { full_stack: byte_bool(a) }),
+        8u8 => .Some(SlotAction.Clone),
+        9u8 => .Some(SlotAction.PickupAllMatching),
+        10u8 => .Some(SlotAction.QuickCraft { drag_mode: a, slot_count: b }),
+        _ => .None,
+    }
+}
+
+/// Encodes `hit` into `out` (`BLOCK_HIT_WIRE_BYTES` = `52` bytes).
+pub fn encode_block_hit(mut out: [u8], hit: BlockHit) -> bool {
+    if !prim.has_range(out.len(), 0u64, BLOCK_HIT_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, hit.dim)
+    wire.put_i32_le(mut out, 4u64, hit.x)
+    wire.put_i32_le(mut out, 8u64, hit.y)
+    wire.put_i32_le(mut out, 12u64, hit.z)
+    out[16u64] = hit.face
+    out[17u64] = 0u8
+    out[18u64] = 0u8
+    out[19u64] = 0u8
+    wire.put_u32_le(mut out, 20u64, hit.block_id)
+    let _ok: bool = wr_vec3d_at(mut out, 24u64, hit.hit_pos)
+    wire.put_f32_le(mut out, 48u64, hit.dist)
+    true
+}
+
+/// Decodes a `BlockHit` from `src` (`BLOCK_HIT_WIRE_BYTES` = `52` bytes).
+pub fn decode_block_hit(src: [u8]) -> Option<BlockHit> {
+    if !prim.has_range(src.len(), 0u64, BLOCK_HIT_WIRE_BYTES) {
+        return .None
+    }
+    let .Some(hit_pos) = rd_vec3d_at(src, 24u64) else { return .None }
+    .Some(BlockHit {
+        dim: wire.get_i32_le(src, 0u64)
+        x: wire.get_i32_le(src, 4u64)
+        y: wire.get_i32_le(src, 8u64)
+        z: wire.get_i32_le(src, 12u64)
+        face: src[16u64]
+        block_id: wire.get_u32_le(src, 20u64)
+        hit_pos
+        dist: wire.get_f32_le(src, 48u64)
+    })
+}
+
+/// Encodes `ev` into `out` (`DAMAGE_EVENT_WIRE_BYTES` = `40` bytes).
+pub fn encode_damage_event(mut out: [u8], ev: DamageEvent) -> bool {
+    if !prim.has_range(out.len(), 0u64, DAMAGE_EVENT_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, ev.target.bits)
+    wire.put_u64_le(mut out, 8u64, ev.attacker.bits)
+    wire.put_u64_le(mut out, 16u64, ev.damage_type)
+    wire.put_f32_le(mut out, 24u64, ev.amount)
+    wire.put_f32_le(mut out, 28u64, ev.mitigated)
+    wire.put_f32_le(mut out, 32u64, ev.final_damage)
+    out[36u64] = bool_byte(ev.cancelled)
+    out[37u64] = 0u8
+    out[38u64] = 0u8
+    out[39u64] = 0u8
+    true
+}
+
+/// Decodes a `DamageEvent` from `src` (`DAMAGE_EVENT_WIRE_BYTES` = `40` bytes).
+pub fn decode_damage_event(src: [u8]) -> Option<DamageEvent> {
+    if !prim.has_range(src.len(), 0u64, DAMAGE_EVENT_WIRE_BYTES) {
+        return .None
+    }
+    .Some(DamageEvent {
+        target: ai.EntityId { bits: wire.get_u64_le(src, 0u64) }
+        attacker: ai.EntityId { bits: wire.get_u64_le(src, 8u64) }
+        damage_type: wire.get_u64_le(src, 16u64)
+        amount: wire.get_f32_le(src, 24u64)
+        mitigated: wire.get_f32_le(src, 28u64)
+        final_damage: wire.get_f32_le(src, 32u64)
+        cancelled: byte_bool(src[36u64])
+    })
+}
+
+/// Encodes `t` into `out` (`THEME_TOKENS_WIRE_BYTES` = `133` bytes).
+pub fn encode_theme_tokens(mut out: [u8], t: theme.ThemeTokens) -> bool {
+    if !prim.has_range(out.len(), 0u64, THEME_TOKENS_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, t.surface_bg)
+    wire.put_u32_le(mut out, 4u64, t.surface_1)
+    wire.put_u32_le(mut out, 8u64, t.surface_2)
+    wire.put_u32_le(mut out, 12u64, t.surface_3)
+    wire.put_u32_le(mut out, 16u64, t.bevel_light)
+    wire.put_u32_le(mut out, 20u64, t.bevel_dark)
+    wire.put_u32_le(mut out, 24u64, t.border_outer)
+    wire.put_u32_le(mut out, 28u64, t.border_inner)
+    wire.put_u32_le(mut out, 32u64, t.border_focus)
+    wire.put_u32_le(mut out, 36u64, t.text_primary)
+    wire.put_u32_le(mut out, 40u64, t.text_secondary)
+    wire.put_u32_le(mut out, 44u64, t.text_muted)
+    wire.put_u32_le(mut out, 48u64, t.text_disabled)
+    wire.put_u32_le(mut out, 52u64, t.text_shadow)
+    wire.put_u32_le(mut out, 56u64, t.accent)
+    wire.put_u32_le(mut out, 60u64, t.accent_hover)
+    wire.put_u32_le(mut out, 64u64, t.accent_text)
+    wire.put_u32_le(mut out, 68u64, t.success)
+    wire.put_u32_le(mut out, 72u64, t.warning)
+    wire.put_u32_le(mut out, 76u64, t.danger)
+    wire.put_u32_le(mut out, 80u64, t.slot_bg)
+    wire.put_u32_le(mut out, 84u64, t.slot_hover)
+    wire.put_u32_le(mut out, 88u64, t.slot_bevel_dark)
+    wire.put_u32_le(mut out, 92u64, t.slot_bevel_light)
+    wire.put_u32_le(mut out, 96u64, t.tooltip_bg)
+    wire.put_u32_le(mut out, 100u64, t.tooltip_border_top)
+    wire.put_u32_le(mut out, 104u64, t.tooltip_border_bottom)
+    wire.put_u32_le(mut out, 108u64, t.gauge_energy)
+    wire.put_u32_le(mut out, 112u64, t.gauge_heat)
+    wire.put_u32_le(mut out, 116u64, t.gauge_water)
+    wire.put_u32_le(mut out, 120u64, t.gauge_steam)
+    out[124u64] = t.radius_sm
+    out[125u64] = t.radius_md
+    out[126u64] = t.radius_lg
+    out[127u64] = t.slot_px
+    out[128u64] = t.pad_sm
+    out[129u64] = t.pad_md
+    out[130u64] = t.pad_lg
+    out[131u64] = t.row_h
+    out[132u64] = bool_byte(t.use_bevels)
+    true
+}
+
+/// Decodes a `theme.ThemeTokens` table from `src` (`THEME_TOKENS_WIRE_BYTES` = `133` bytes).
+pub fn decode_theme_tokens(src: [u8]) -> Option<theme.ThemeTokens> {
+    if !prim.has_range(src.len(), 0u64, THEME_TOKENS_WIRE_BYTES) {
+        return .None
+    }
+    .Some(theme.ThemeTokens {
+        surface_bg: wire.get_u32_le(src, 0u64)
+        surface_1: wire.get_u32_le(src, 4u64)
+        surface_2: wire.get_u32_le(src, 8u64)
+        surface_3: wire.get_u32_le(src, 12u64)
+        bevel_light: wire.get_u32_le(src, 16u64)
+        bevel_dark: wire.get_u32_le(src, 20u64)
+        border_outer: wire.get_u32_le(src, 24u64)
+        border_inner: wire.get_u32_le(src, 28u64)
+        border_focus: wire.get_u32_le(src, 32u64)
+        text_primary: wire.get_u32_le(src, 36u64)
+        text_secondary: wire.get_u32_le(src, 40u64)
+        text_muted: wire.get_u32_le(src, 44u64)
+        text_disabled: wire.get_u32_le(src, 48u64)
+        text_shadow: wire.get_u32_le(src, 52u64)
+        accent: wire.get_u32_le(src, 56u64)
+        accent_hover: wire.get_u32_le(src, 60u64)
+        accent_text: wire.get_u32_le(src, 64u64)
+        success: wire.get_u32_le(src, 68u64)
+        warning: wire.get_u32_le(src, 72u64)
+        danger: wire.get_u32_le(src, 76u64)
+        slot_bg: wire.get_u32_le(src, 80u64)
+        slot_hover: wire.get_u32_le(src, 84u64)
+        slot_bevel_dark: wire.get_u32_le(src, 88u64)
+        slot_bevel_light: wire.get_u32_le(src, 92u64)
+        tooltip_bg: wire.get_u32_le(src, 96u64)
+        tooltip_border_top: wire.get_u32_le(src, 100u64)
+        tooltip_border_bottom: wire.get_u32_le(src, 104u64)
+        gauge_energy: wire.get_u32_le(src, 108u64)
+        gauge_heat: wire.get_u32_le(src, 112u64)
+        gauge_water: wire.get_u32_le(src, 116u64)
+        gauge_steam: wire.get_u32_le(src, 120u64)
+        radius_sm: src[124u64]
+        radius_md: src[125u64]
+        radius_lg: src[126u64]
+        slot_px: src[127u64]
+        pad_sm: src[128u64]
+        pad_md: src[129u64]
+        pad_lg: src[130u64]
+        row_h: src[131u64]
+        use_bevels: byte_bool(src[132u64])
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Request/response payload LE codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes a `(dim, x, y, z)` block position request into `out` (`16` bytes).
+pub fn encode_block_pos_req(mut out: [u8], dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if !prim.has_range(out.len(), 0u64, BLOCK_POS_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x)
+    wire.put_i32_le(mut out, 8u64, y)
+    wire.put_i32_le(mut out, 12u64, z)
+    true
+}
+
+/// Decodes a `(dim, x, y, z)` block position request from `src` (`16` bytes).
+pub fn decode_block_pos_req(src: [u8]) -> Option<(i32, i32, i32, i32)> {
+    if !prim.has_range(src.len(), 0u64, BLOCK_POS_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 0u64),
+        wire.get_i32_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+        wire.get_i32_le(src, 12u64),
+    ))
+}
+
+/// Encodes a `WorldWrite.set_block` request into `out` (`20` bytes).
+pub fn encode_set_block_req(mut out: [u8], dim: i32, x: i32, y: i32, z: i32, state_id: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, SET_BLOCK_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x)
+    wire.put_i32_le(mut out, 8u64, y)
+    wire.put_i32_le(mut out, 12u64, z)
+    wire.put_u32_le(mut out, 16u64, state_id)
+    true
+}
+
+/// Decodes a `WorldWrite.set_block` request `(dim, x, y, z, state_id)` from `src` (`20` bytes).
+pub fn decode_set_block_req(src: [u8]) -> Option<(i32, i32, i32, i32, u32)> {
+    if !prim.has_range(src.len(), 0u64, SET_BLOCK_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 0u64),
+        wire.get_i32_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+        wire.get_i32_le(src, 12u64),
+        wire.get_u32_le(src, 16u64),
+    ))
+}
+
+/// Encodes a `WorldWrite.fill_box` request into `out` (`32` bytes).
+pub fn encode_fill_box_req(
+    mut out: [u8],
+    dim: i32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    state_id: u32,
+) -> bool {
+    if !prim.has_range(out.len(), 0u64, FILL_BOX_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x0)
+    wire.put_i32_le(mut out, 8u64, y0)
+    wire.put_i32_le(mut out, 12u64, z0)
+    wire.put_i32_le(mut out, 16u64, x1)
+    wire.put_i32_le(mut out, 20u64, y1)
+    wire.put_i32_le(mut out, 24u64, z1)
+    wire.put_u32_le(mut out, 28u64, state_id)
+    true
+}
+
+/// Decoded `WorldWrite.fill_box` request payload.
+@derive(Copy, Eq)
+pub struct FillBoxReq {
+    /// Target dimension identifier.
+    pub dim: i32
+    /// First box corner X coordinate.
+    pub x0: i32
+    /// First box corner Y coordinate.
+    pub y0: i32
+    /// First box corner Z coordinate.
+    pub z0: i32
+    /// Opposite box corner X coordinate.
+    pub x1: i32
+    /// Opposite box corner Y coordinate.
+    pub y1: i32
+    /// Opposite box corner Z coordinate.
+    pub z1: i32
+    /// Target numeric block state ID.
+    pub state_id: u32
+}
+
+/// Decodes a `FillBoxReq` from `src` (`32` bytes).
+pub fn decode_fill_box_req(src: [u8]) -> Option<FillBoxReq> {
+    if !prim.has_range(src.len(), 0u64, FILL_BOX_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some(FillBoxReq {
+        dim: wire.get_i32_le(src, 0u64)
+        x0: wire.get_i32_le(src, 4u64)
+        y0: wire.get_i32_le(src, 8u64)
+        z0: wire.get_i32_le(src, 12u64)
+        x1: wire.get_i32_le(src, 16u64)
+        y1: wire.get_i32_le(src, 20u64)
+        z1: wire.get_i32_le(src, 24u64)
+        state_id: wire.get_u32_le(src, 28u64)
+    })
+}
+
+/// Encodes a `(dim, cx, cz)` chunk coordinate request into `out` (`12` bytes).
+pub fn encode_chunk_pos_req(mut out: [u8], dim: i32, cx: i32, cz: i32) -> bool {
+    if !prim.has_range(out.len(), 0u64, CHUNK_POS_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, cx)
+    wire.put_i32_le(mut out, 8u64, cz)
+    true
+}
+
+/// Decodes a `(dim, cx, cz)` chunk coordinate request from `src` (`12` bytes).
+pub fn decode_chunk_pos_req(src: [u8]) -> Option<(i32, i32, i32)> {
+    if !prim.has_range(src.len(), 0u64, CHUNK_POS_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((wire.get_i32_le(src, 0u64), wire.get_i32_le(src, 4u64), wire.get_i32_le(src, 8u64)))
+}
+
+/// Encodes a `WorldRead.raycast` request into `out` (`56` bytes).
+pub fn encode_raycast_req(mut out: [u8], dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> bool {
+    if !prim.has_range(out.len(), 0u64, RAYCAST_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    let _o1: bool = wr_vec3d_at(mut out, 4u64, origin)
+    let _o2: bool = wr_vec3d_at(mut out, 28u64, dir)
+    wire.put_f32_le(mut out, 52u64, max_dist)
+    true
+}
+
+/// Decodes a `WorldRead.raycast` request `(dim, origin, dir, max_dist)` from `src` (`56` bytes).
+pub fn decode_raycast_req(src: [u8]) -> Option<(i32, Vec3d, Vec3d, f32)> {
+    if !prim.has_range(src.len(), 0u64, RAYCAST_REQ_WIRE_BYTES) {
+        return .None
+    }
+    let .Some(origin) = rd_vec3d_at(src, 4u64) else { return .None }
+    let .Some(dir) = rd_vec3d_at(src, 28u64) else { return .None }
+    .Some((wire.get_i32_le(src, 0u64), origin, dir, wire.get_f32_le(src, 52u64)))
+}
+
+/// Decoded `WorldWrite.storage_transfer` request payload.
+@derive(Copy, Eq)
+pub struct StorageTransferReq {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Port block X coordinate.
+    pub x: i32
+    /// Port block Y coordinate.
+    pub y: i32
+    /// Port block Z coordinate.
+    pub z: i32
+    /// Accessed face index (`mesh.FACE_*`).
+    pub face: u8
+    /// True for dry-run simulation without mutating storage.
+    pub simulate: bool
+    /// Packed resource key to insert or extract.
+    pub key: resource.ResourceKey
+    /// Signed transfer delta (positive insert, negative extract).
+    pub signed_delta: i64
+}
+
+/// Encodes a `StorageTransferReq` into `out` (`36` bytes).
+pub fn encode_storage_transfer_req(mut out: [u8], req: StorageTransferReq) -> bool {
+    if !prim.has_range(out.len(), 0u64, STORAGE_TRANSFER_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, req.dim)
+    wire.put_i32_le(mut out, 4u64, req.x)
+    wire.put_i32_le(mut out, 8u64, req.y)
+    wire.put_i32_le(mut out, 12u64, req.z)
+    out[16u64] = req.face
+    out[17u64] = bool_byte(req.simulate)
+    out[18u64] = 0u8
+    out[19u64] = 0u8
+    wire.put_u64_le(mut out, 20u64, req.key.bits)
+    wire.put_i64_le(mut out, 28u64, req.signed_delta)
+    true
+}
+
+/// Decodes a `StorageTransferReq` from `src` (`36` bytes).
+pub fn decode_storage_transfer_req(src: [u8]) -> Option<StorageTransferReq> {
+    if !prim.has_range(src.len(), 0u64, STORAGE_TRANSFER_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some(StorageTransferReq {
+        dim: wire.get_i32_le(src, 0u64)
+        x: wire.get_i32_le(src, 4u64)
+        y: wire.get_i32_le(src, 8u64)
+        z: wire.get_i32_le(src, 12u64)
+        face: src[16u64]
+        simulate: byte_bool(src[17u64])
+        key: resource.key_from_bits(wire.get_u64_le(src, 20u64))
+        signed_delta: wire.get_i64_le(src, 28u64)
+    })
+}
+
+/// Encodes a `WorldWrite.open_screen` request into `out` (`24` bytes).
+pub fn encode_open_screen_req(
+    mut out: [u8],
+    player_id: u32,
+    screen_id: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if !prim.has_range(out.len(), 0u64, OPEN_SCREEN_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, player_id)
+    wire.put_u16_le(mut out, 4u64, screen_id)
+    wire.put_u16_le(mut out, 6u64, 0u16)
+    wire.put_i32_le(mut out, 8u64, dim)
+    wire.put_i32_le(mut out, 12u64, x)
+    wire.put_i32_le(mut out, 16u64, y)
+    wire.put_i32_le(mut out, 20u64, z)
+    true
+}
+
+/// Decodes a `WorldWrite.open_screen` request `(player_id, screen_id, dim, x, y, z)` from `src` (`24` bytes).
+pub fn decode_open_screen_req(src: [u8]) -> Option<(u32, u16, i32, i32, i32, i32)> {
+    if !prim.has_range(src.len(), 0u64, OPEN_SCREEN_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((
+        wire.get_u32_le(src, 0u64),
+        wire.get_u16_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+        wire.get_i32_le(src, 12u64),
+        wire.get_i32_le(src, 16u64),
+        wire.get_i32_le(src, 20u64),
+    ))
+}
+
+/// Encodes a `GpuV2.set_camera` request into `out` (`36` bytes).
+pub fn encode_set_camera_req(
+    mut out: [u8],
+    active: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if !prim.has_range(out.len(), 0u64, SET_CAMERA_REQ_WIRE_BYTES) {
+        return false
+    }
+    out[0u64] = bool_byte(active)
+    out[1u64] = 0u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    let _ok: bool = wr_vec3d_at(mut out, 4u64, Vec3d { x, y, z })
+    wire.put_f32_le(mut out, 28u64, yaw)
+    wire.put_f32_le(mut out, 32u64, pitch)
+    true
+}
+
+/// Decodes a `GpuV2.set_camera` request `(active, pos, yaw, pitch)` from `src` (`36` bytes).
+pub fn decode_set_camera_req(src: [u8]) -> Option<(bool, Vec3d, f32, f32)> {
+    if !prim.has_range(src.len(), 0u64, SET_CAMERA_REQ_WIRE_BYTES) {
+        return .None
+    }
+    let .Some(pos) = rd_vec3d_at(src, 4u64) else { return .None }
+    .Some((byte_bool(src[0u64]), pos, wire.get_f32_le(src, 28u64), wire.get_f32_le(src, 32u64)))
+}
+
+/// Encodes an `Admin.set_weather` request into `out` (`12` bytes).
+pub fn encode_weather_req(mut out: [u8], dim: i32, rain: f32, thunder: f32) -> bool {
+    if !prim.has_range(out.len(), 0u64, WEATHER_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_f32_le(mut out, 4u64, rain)
+    wire.put_f32_le(mut out, 8u64, thunder)
+    true
+}
+
+/// Decodes an `Admin.set_weather` request `(dim, rain, thunder)` from `src` (`12` bytes).
+pub fn decode_weather_req(src: [u8]) -> Option<(i32, f32, f32)> {
+    if !prim.has_range(src.len(), 0u64, WEATHER_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((wire.get_i32_le(src, 0u64), wire.get_f32_le(src, 4u64), wire.get_f32_le(src, 8u64)))
+}
+
+/// Encodes an `Admin.set_time` request into `out` (`12` bytes).
+pub fn encode_set_time_req(mut out: [u8], dim: i32, ticks: i64) -> bool {
+    if !prim.has_range(out.len(), 0u64, SET_TIME_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i64_le(mut out, 4u64, ticks)
+    true
+}
+
+/// Decodes an `Admin.set_time` request `(dim, ticks)` from `src` (`12` bytes).
+pub fn decode_set_time_req(src: [u8]) -> Option<(i32, i64)> {
+    if !prim.has_range(src.len(), 0u64, SET_TIME_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((wire.get_i32_le(src, 0u64), wire.get_i64_le(src, 4u64)))
+}
+
+/// Encodes a `DataV2.find_def_id` request into `out` (`12` bytes).
+pub fn encode_def_lookup_req(mut out: [u8], table_idx: u8, id_hash: u64) -> bool {
+    if !prim.has_range(out.len(), 0u64, DEF_LOOKUP_REQ_WIRE_BYTES) {
+        return false
+    }
+    out[0u64] = table_idx
+    out[1u64] = 0u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    wire.put_u64_le(mut out, 4u64, id_hash)
+    true
+}
+
+/// Decodes a `DataV2.find_def_id` request `(table_idx, id_hash)` from `src` (`12` bytes).
+pub fn decode_def_lookup_req(src: [u8]) -> Option<(u8, u64)> {
+    if !prim.has_range(src.len(), 0u64, DEF_LOOKUP_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((src[0u64], wire.get_u64_le(src, 4u64)))
+}
+
+/// Encodes a `UiV2.sprite` request into `out` (`44` bytes).
+pub fn encode_ui_sprite_req(mut out: [u8], sprite_key: u64, src: Rect, dst: Rect, tint: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, UI_SPRITE_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, sprite_key)
+    let _o1: bool = wr_rect_at(mut out, 8u64, src)
+    let _o2: bool = wr_rect_at(mut out, 24u64, dst)
+    wire.put_u32_le(mut out, 40u64, tint)
+    true
+}
+
+/// Decodes a `UiV2.sprite` request `(sprite_key, src, dst, tint)` from `raw` (`44` bytes).
+pub fn decode_ui_sprite_req(raw: [u8]) -> Option<(u64, Rect, Rect, u32)> {
+    if !prim.has_range(raw.len(), 0u64, UI_SPRITE_REQ_WIRE_BYTES) {
+        return .None
+    }
+    let .Some(src) = rd_rect_at(raw, 8u64) else { return .None }
+    let .Some(dst) = rd_rect_at(raw, 24u64) else { return .None }
+    .Some((wire.get_u64_le(raw, 0u64), src, dst, wire.get_u32_le(raw, 40u64)))
+}
+
+/// Encodes a `UiV2.nine_slice` request into `out` (`32` bytes).
+pub fn encode_ui_nine_slice_req(
+    mut out: [u8],
+    sprite_id: u32,
+    r: Rect,
+    scale: f32,
+    tile_center: bool,
+    tint: u32,
+) -> bool {
+    if !prim.has_range(out.len(), 0u64, UI_NINE_SLICE_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, sprite_id)
+    let _ok: bool = wr_rect_at(mut out, 4u64, r)
+    wire.put_f32_le(mut out, 20u64, scale)
+    out[24u64] = bool_byte(tile_center)
+    out[25u64] = 0u8
+    out[26u64] = 0u8
+    out[27u64] = 0u8
+    wire.put_u32_le(mut out, 28u64, tint)
+    true
+}
+
+/// Decodes a `UiV2.nine_slice` request `(sprite_id, r, scale, tile_center, tint)` from `raw` (`32` bytes).
+pub fn decode_ui_nine_slice_req(raw: [u8]) -> Option<(u32, Rect, f32, bool, u32)> {
+    if !prim.has_range(raw.len(), 0u64, UI_NINE_SLICE_REQ_WIRE_BYTES) {
+        return .None
+    }
+    let .Some(r) = rd_rect_at(raw, 4u64) else { return .None }
+    .Some((
+        wire.get_u32_le(raw, 0u64),
+        r,
+        wire.get_f32_le(raw, 20u64),
+        byte_bool(raw[24u64]),
+        wire.get_u32_le(raw, 28u64),
+    ))
+}
+
+/// Encodes a `UiV2.tiled_sprite` request into `out` (`36` bytes).
+pub fn encode_ui_tiled_req(
+    mut out: [u8],
+    sprite_id: u32,
+    r: Rect,
+    fill_px: f32,
+    vertical: bool,
+    scroll_y: f32,
+    tint: u32,
+) -> bool {
+    if !prim.has_range(out.len(), 0u64, UI_TILED_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, sprite_id)
+    let _ok: bool = wr_rect_at(mut out, 4u64, r)
+    wire.put_f32_le(mut out, 20u64, fill_px)
+    wire.put_f32_le(mut out, 24u64, scroll_y)
+    out[28u64] = bool_byte(vertical)
+    out[29u64] = 0u8
+    out[30u64] = 0u8
+    out[31u64] = 0u8
+    wire.put_u32_le(mut out, 32u64, tint)
+    true
+}
+
+/// Decodes a `UiV2.tiled_sprite` request `(sprite_id, r, fill_px, vertical, scroll_y, tint)` from `raw` (`36` bytes).
+pub fn decode_ui_tiled_req(raw: [u8]) -> Option<(u32, Rect, f32, bool, f32, u32)> {
+    if !prim.has_range(raw.len(), 0u64, UI_TILED_REQ_WIRE_BYTES) {
+        return .None
+    }
+    let .Some(r) = rd_rect_at(raw, 4u64) else { return .None }
+    .Some((
+        wire.get_u32_le(raw, 0u64),
+        r,
+        wire.get_f32_le(raw, 20u64),
+        byte_bool(raw[28u64]),
+        wire.get_f32_le(raw, 24u64),
+        wire.get_u32_le(raw, 32u64),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Variable-length LE request/response codecs (via `prim.ByteWriter`/`ByteReader`)
+// ---------------------------------------------------------------------------
+
+/// Encodes a `Core.log(level, msg)` request into a newly allocated little-endian byte buffer.
+pub fn encode_log_req(level: LogLevel, msg: str) -> Vec<u8> {
+    let raw: [u8] = msg
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(5u64 + raw.len())
+    let lvl: u8 = match level {
+        .Info => 0u8,
+        .Warn => 1u8,
+        .Error => 2u8,
+    }
+    w.push_u8(lvl)
+    wr_str_field(mut w, msg)
+    w.into_vec()
+}
+
+/// Decodes a `Core.log` request `(level, msg)` from `src`; rejects unknown levels or invalid UTF-8.
+pub fn decode_log_req(src: [u8]) -> Option<(LogLevel, str)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(lvl_b) = r.read_u8() else { return .None }
+    let level: LogLevel = match lvl_b {
+        0u8 => LogLevel.Info,
+        1u8 => LogLevel.Warn,
+        2u8 => LogLevel.Error,
+        _ => return .None,
+    }
+    let .Some(msg) = rd_str_field(mut r) else { return .None }
+    .Some((level, move msg))
+}
+
+/// Encodes a `(channel, payload)` message request (`Net.send_server` / `Save.save_blob` framing).
+pub fn encode_channel_payload_req(channel: u64, payload: [u8]) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + payload.len())
+    w.push_u64_le(channel)
+    w.push_u32_le(payload.len().to_u32())
+    w.push_bytes(payload)
+    w.into_vec()
+}
+
+/// Decodes a `(channel, payload)` request from `src`.
+pub fn decode_channel_payload_req(src: [u8]) -> Option<(u64, Vec<u8>)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(channel) = r.read_u64_le() else { return .None }
+    let .Some(n) = r.read_u32_le() else { return .None }
+    let .Some(slice) = r.take(n.to_u64()) else { return .None }
+    .Some((channel, copy_slice_to_vec(slice)))
+}
+
+/// Encodes a `Save.cfg_get(key, fallback)` or `Save.cfg_set(key, val)` string pair request.
+pub fn encode_str_pair_req(a: str, b: str) -> Vec<u8> {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + ba.len() + bb.len())
+    wr_str_field(mut w, a)
+    wr_str_field(mut w, b)
+    w.into_vec()
+}
+
+/// Decodes a two-string little-endian request `(a, b)` from `src`.
+pub fn decode_str_pair_req(src: [u8]) -> Option<(str, str)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(a) = rd_str_field(mut r) else { return .None }
+    let .Some(b) = rd_str_field(mut r) else { return .None }
+    .Some((move a, move b))
+}
+
+/// Encodes an `InputResult` response into a little-endian byte buffer.
+pub fn encode_input_result(res: InputResult) -> Vec<u8> {
+    let raw: [u8] = res.value
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(5u64 + raw.len())
+    let flags: u8 = 0u8
+    if res.changed { flags = flags | 1u8 }
+    if res.submitted { flags = flags | 2u8 }
+    if res.focused { flags = flags | 4u8 }
+    if res.hovered { flags = flags | 8u8 }
+    if res.right_clicked { flags = flags | 16u8 }
+    if res.double_clicked { flags = flags | 32u8 }
+    w.push_u8(flags)
+    wr_str_field(mut w, res.value)
+    w.into_vec()
+}
+
+/// Decodes an `InputResult` response from `src`.
+pub fn decode_input_result(src: [u8]) -> Option<InputResult> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(flags) = r.read_u8() else { return .None }
+    let .Some(value) = rd_str_field(mut r) else { return .None }
+    .Some(InputResult {
+        value: move value
+        changed: (flags & 1u8) != 0u8
+        submitted: (flags & 2u8) != 0u8
+        focused: (flags & 4u8) != 0u8
+        hovered: (flags & 8u8) != 0u8
+        right_clicked: (flags & 16u8) != 0u8
+        double_clicked: (flags & 32u8) != 0u8
+    })
+}
+
+/// Encodes a `Net.recv` response (`present = false` writes a single `0` byte).
+pub fn encode_net_recv_resp(msg: Option<(u32, u32)>, payload: [u8]) -> Vec<u8> {
+    match msg {
+        .None => {
+            let w: prim.ByteWriter = prim.ByteWriter.with_capacity(1u64)
+            w.push_u8(0u8)
+            w.into_vec()
+        },
+        .Some((sender_id, total_len)) => {
+            let w: prim.ByteWriter = prim.ByteWriter.with_capacity(13u64 + payload.len())
+            w.push_u8(1u8)
+            w.push_u32_le(sender_id)
+            w.push_u32_le(total_len)
+            w.push_u32_le(payload.len().to_u32())
+            w.push_bytes(payload)
+            w.into_vec()
+        },
+    }
+}
+
+/// Decodes a `Net.recv` response into `.Some(Option<(sender_id, total_len, bytes)>)`, or `.None` on malformed input.
+pub fn decode_net_recv_resp(src: [u8]) -> Option<Option<(u32, u32, Vec<u8>)>> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(tag) = r.read_u8() else { return .None }
+    if tag == 0u8 {
+        return .Some(.None)
+    }
+    if tag != 1u8 {
+        return .None
+    }
+    let .Some(sender_id) = r.read_u32_le() else { return .None }
+    let .Some(total_len) = r.read_u32_le() else { return .None }
+    let .Some(chunk_len) = r.read_u32_le() else { return .None }
+    let .Some(slice) = r.take(chunk_len.to_u64()) else { return .None }
+    .Some(.Some((sender_id, total_len, copy_slice_to_vec(slice))))
+}
+
+// ---------------------------------------------------------------------------
+// Internal SimHostV2 helpers (reusing `sim_host.blood` state and helpers)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn def_lookup_key(table_idx: u8, id_hash: u64) -> u64 {
+    let mixed: u64 = id_hash ^ (table_idx.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+    (table_idx.to_u64() << 56u64) ^ mixed
+}
+
+priv fn def_hash_key(table_idx: u8, def_id: u32) -> u64 {
+    (table_idx.to_u64() << 32u64) | def_id.to_u64()
+}
+
+priv fn safe_ui_scale(scale: f32) -> f32 {
+    if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
+}
+
+priv fn sim_measure_line_px(raw: [u8], start: u64, end: u64, scale: f32, flags: u8) -> f32 {
+    let s: f32 = safe_ui_scale(scale)
+    let adv: f32 = if (flags & GLYPH_FLAG_BOLD) != 0u8 { 7.0f32 } else { 6.0f32 }
+    let rich: bool = (flags & GLYPH_FLAG_RICH) != 0u8
+    let cols: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = raw[i]
+        if rich && b == 0xC2u8 && i + 1u64 < end && raw[i + 1u64] == 0xA7u8 {
+            i += 2u64
+            if i < end {
+                i += 1u64
+                while i < end && (raw[i] & 0xC0u8) == 0x80u8 {
+                    i += 1u64
+                }
+            }
+        } else {
+            cols += 1u64
+            i += 1u64
+            while i < end && (raw[i] & 0xC0u8) == 0x80u8 {
+                i += 1u64
+            }
+        }
+    }
+    cols.to_f32() * adv * s
+}
+
+priv fn truncate_utf8_bytes(s: str, max_bytes: u32) -> str {
+    let raw: [u8] = s
+    let limit: u64 = max_bytes.to_u64()
+    if limit == 0u64 || raw.len() <= limit {
+        return s.clone()
+    }
+    let cut: u64 = limit
+    while cut > 0u64 && (raw[cut] & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    let sub: [u8] = raw[0u64..cut]
+    match utf8_from_slice(sub) {
+        .Some(out) => out,
+        .None => "",
+    }
+}
+
+priv fn sim_place_tooltip_locked(mut st: SimState, id: str, label: str, w: f32, h: f32) -> Rect {
+    push_layer_locked(mut st, UiLayer.Tooltip)
+    let vw: f32 = if st.viewport_w > 0i32 { st.viewport_w.to_f32() } else { SIM_FULL_CLIP_EXTENT }
+    let vh: f32 = if st.viewport_h > 0i32 { st.viewport_h.to_f32() } else { SIM_FULL_CLIP_EXTENT }
+    let tw: f32 = if w > 0.0f32 && std.f32.is_finite(w) { w } else { 0.0f32 }
+    let th: f32 = if h > 0.0f32 && std.f32.is_finite(h) { h } else { 0.0f32 }
+    let mx: f32 = if vw >= SIM_TOOLTIP_MARGIN * 2.0f32 { SIM_TOOLTIP_MARGIN } else { 0.0f32 }
+    let my: f32 = if vh >= SIM_TOOLTIP_MARGIN * 2.0f32 { SIM_TOOLTIP_MARGIN } else { 0.0f32 }
+    let avail_w: f32 = vw - mx * 2.0f32
+    let avail_h: f32 = vh - my * 2.0f32
+    let cw: f32 = if tw < avail_w { tw } else { avail_w }
+    let ch: f32 = if th < avail_h { th } else { avail_h }
+    let px: f32 = if std.f32.is_finite(st.pointer_x) {
+        st.pointer_x
+    } else if st.pointer_x > 0.0f32 {
+        vw
+    } else {
+        0.0f32
+    }
+    let py: f32 = if std.f32.is_finite(st.pointer_y) {
+        st.pointer_y
+    } else if st.pointer_y > 0.0f32 {
+        vh
+    } else {
+        0.0f32
+    }
+    let right_space: f32 = (vw - mx) - (px + SIM_TOOLTIP_PAD)
+    let left_space: f32 = (px - SIM_TOOLTIP_PAD) - mx
+    let x: f32 = if cw <= right_space || (cw > left_space && right_space >= left_space) {
+        px + SIM_TOOLTIP_PAD
+    } else {
+        px - SIM_TOOLTIP_PAD - cw
+    }
+    let bottom_space: f32 = (vh - my) - (py + SIM_TOOLTIP_PAD)
+    let top_space: f32 = (py - SIM_TOOLTIP_PAD) - my
+    let y: f32 = if ch <= bottom_space || (ch > top_space && bottom_space >= top_space) {
+        py + SIM_TOOLTIP_PAD
+    } else {
+        py - SIM_TOOLTIP_PAD - ch
+    }
+    let cx: f32 = math.clamp_f32(x, mx, mx + (avail_w - cw))
+    let cy: f32 = math.clamp_f32(y, my, my + (avail_h - ch))
+    let placed: Rect = Rect { x: cx, y: cy, w: cw, h: ch }
+    st.tooltips.push((id.clone(), placed))
+    st.tree.push(UiNode {
+        id: id.clone()
+        role: UiRole.Tooltip
+        label: label.clone()
+        value: 0.0f32
+        checked: true
+        bounds: placed
+    })
+    placed
+}
+
+priv fn sim_sense_locked(
+    mut st: SimState,
+    id: str,
+    role: UiRole,
+    label: str,
+    value: f32,
+    checked: bool,
+    enabled: bool,
+    r: Rect,
+) -> Interaction {
+    let hovered: bool = enabled && is_widget_hovered(st, id, r)
+    let clicked: bool = if enabled { st.clicks.remove(id) } else { false }
+    let right_clicked: bool = if enabled { st.right_clicks.remove(id) } else { false }
+    let double_clicked: bool = if enabled { st.double_clicks.remove(id) } else { false }
+    let held: bool = hovered && (st.mouse_buttons & 1u32) != 0u32
+    let focused: bool = enabled && !st.focused_id.is_empty() && st.focused_id == id
+    let hms: u32 = if hovered { st.hover_ms } else { 0u32 }
+    st.tree.push(UiNode {
+        id: id.clone()
+        role
+        label: label.clone()
+        value
+        checked: checked || clicked || focused
+        bounds: r
+    })
+    Interaction { hovered, held, clicked, right_clicked, double_clicked, focused, hover_ms: hms }
+}
+
+priv fn sim_slot_locked(mut st: SimState, id: str, stack: ItemView, r: Rect, flags: u8) -> SlotAction {
+    let hovered: bool = is_widget_hovered(st, id, r)
+    let publish_hover: bool = (flags & SLOT_FLAG_NO_HOVER_PUBLISH) == 0u8
+    if hovered && publish_hover && (!stack.id.is_empty() || stack.count > 0u32) {
+        st.hovered_ingredient = .Some(item_view_clone(stack))
+    }
+    let act: SlotAction = if st.slot_actions.remove(id) is .Some(forced) {
+        forced
+    } else if st.clicks.remove(id) {
+        if (effective_key_mods(st) & MOD_SHIFT) != 0u8 {
+            SlotAction.QuickMove
+        } else {
+            SlotAction.PickupAll
+        }
+    } else if st.right_clicks.remove(id) {
+        SlotAction.PickupHalf
+    } else {
+        SlotAction.None
+    }
+    st.item_draws.push(ItemDraw {
+        id: id.clone()
+        stack: item_view_clone(stack)
+        bounds: r
+        layer: st.current_layer
+    })
+    st.tree.push(UiNode {
+        id: id.clone()
+        role: UiRole.Slot
+        label: stack.id.clone()
+        value: stack.count.to_f32()
+        checked: hovered
+        bounds: r
+    })
+    act
+}
+
+// ---------------------------------------------------------------------------
+// SimHostV2: deterministic pure-Blood layer providing all 11 v2 services
+// ---------------------------------------------------------------------------
+
+/// Deterministic in-memory test layer providing all 11 capability-split SDK v2 services
+/// (`Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`,
+/// `Save`, and `DataV2`) from one shared `SimState` handle with `caps: []` and zero JVM.
+///
+/// Provide all 11 services at once with `provide { marrow.SimHostV2(sim) } { ... }`.
+/// Functions declaring narrow `needs { ... }` (for example `needs { marrow.Core, marrow.UiV2 }`)
+/// remain statically restricted to only those services.
+pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
+    Core,
+    Input,
+    Assets,
+    Net,
+    Admin,
+    UiV2,
+    GpuV2,
+    WorldRead,
+    WorldWrite,
+    Save,
+    DataV2
+{
+    // --- 0: Core ---
+    fn tick() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.frame })
+    }
+    fn dt() -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { st.dt })
+    }
+    fn wall_time_ns() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.time_ns })
+    }
+    fn mc_code() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.mc_version })
+    }
+    fn host_caps_mask() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.host_caps_mask })
+    }
+    fn log(level: LogLevel, msg: str) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.logs.push((level, msg.clone()))
+        })
+    }
+    fn mod_meta(slot: u32) -> ModInfo {
+        std.sync.Shared.with_mutex<SimState, ModInfo>(s, |mut st: SimState| -> ModInfo {
+            let idx: u64 = slot.to_u64()
+            if idx < st.mods.len() {
+                st.mods[idx]
+            } else {
+                ModInfo { slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32 }
+            }
+        })
+    }
+    fn rng_seed() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.rng_seed })
+    }
+
+    // --- 1: Input ---
+    fn key_down(code: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            key_bit_get(st.keys_down, code)
+        })
+    }
+    fn mouse_pos() -> (f32, f32) {
+        std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
+            (st.pointer_x, st.pointer_y)
+        })
+    }
+    fn mouse_buttons() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.mouse_buttons })
+    }
+    fn scroll_delta() -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { st.scroll })
+    }
+    fn typed_chars(mut out: [u32]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let copied: Vec<u32> = std.sync.Shared.with_mutex<SimState, Vec<u32>>(s, |mut st: SimState| -> Vec<u32> {
+            let n: u64 = if st.typed_chars.len() < cap { st.typed_chars.len() } else { cap }
+            let buf: Vec<u32> = Vec.with_capacity<u32>(n)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push(st.typed_chars[i])
+                i += 1u64
+            }
+            buf
+        })
+        copy_u32_into(copied.view_of(), mut out)
+    }
+    fn mods_mask() -> u8 {
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+            effective_key_mods(st)
+        })
+    }
+
+    // --- 2: Assets ---
+    fn read_asset(path_hash: u64, mut out: [u8]) -> i64 {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if st.assets.get_view(path_hash) is .Some(data) {
+                .Some(copy_slice_to_vec(data.view_of()))
+            } else {
+                .None
+            }
+        })
+        if found is .Some(data) {
+            let total: i64 = data.len().to_i64()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            total
+        } else {
+            -1i64
+        }
+    }
+    fn localize(key_hash: u64, mut out: [u8]) -> u32 {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if st.locale.get_view(key_hash) is .Some(data) {
+                .Some(copy_slice_to_vec(data.view_of()))
+            } else {
+                .None
+            }
+        })
+        if found is .Some(data) {
+            let total: u32 = data.len().to_u32()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            total
+        } else {
+            0u32
+        }
+    }
+    fn asset_exists(path_hash: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.assets.get_view(path_hash) is .Some(_)
+        })
+    }
+
+    // --- 3: Net ---
+    fn send_server(channel: u64, payload: [u8]) -> bool {
+        let copied: Vec<u8> = copy_slice_to_vec(payload)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            send_packet_locked(mut st, PacketTarget.Server, channel, copied.view_of())
+        })
+    }
+    fn send_player(player_id: u32, channel: u64, payload: [u8]) -> bool {
+        let copied: Vec<u8> = copy_slice_to_vec(payload)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            send_packet_locked(mut st, PacketTarget.Player { player_id }, channel, copied.view_of())
+        })
+    }
+    fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool {
+        let copied: Vec<u8> = copy_slice_to_vec(payload)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            send_packet_locked(mut st, PacketTarget.Tracking { dim, cx, cz }, channel, copied.view_of())
+        })
+    }
+    fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
+        let got: Option<(u32, Vec<u8>)> = std.sync.Shared.with_mutex<SimState, Option<(u32, Vec<u8>)>>(s, |mut st: SimState| -> Option<(u32, Vec<u8>)> {
+            sim_recv_locked(mut st, channel)
+        })
+        if got is .Some((sender_id, data)) {
+            let total: u32 = data.len().to_u32()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            .Some((sender_id, total))
+        } else {
+            .None
+        }
+    }
+
+    // --- 4: Admin ---
+    fn exec_cmd(text: str) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.commands.push(text.clone())
+        })
+    }
+    fn set_weather(dim: i32, rain: f32, thunder: f32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let r: f32 = if std.f32.is_finite(rain) { math.clamp01(rain) } else { 0.0f32 }
+            let t: f32 = if std.f32.is_finite(thunder) { math.clamp01(thunder) } else { 0.0f32 }
+            let idx: u64 = ensure_dim_idx(mut st, dim)
+            st.dims[idx].has_weather_override = true
+            st.dims[idx].rain = r
+            st.dims[idx].thunder = t
+        })
+    }
+    fn set_time(dim: i32, ticks: i64) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let idx: u64 = ensure_dim_idx(mut st, dim)
+            st.dims[idx].has_time_override = true
+            st.dims[idx].time_ticks = ticks
+        })
+    }
+    fn broadcast(msg: str) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.broadcasts.push(msg.clone())
+        })
+    }
+
+    // --- 5: UiV2 ---
+    fn viewport() -> (f32, f32) {
+        std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
+            let w: f32 = if st.viewport_w > 0i32 { st.viewport_w.to_f32() } else { 0.0f32 }
+            let h: f32 = if st.viewport_h > 0i32 { st.viewport_h.to_f32() } else { 0.0f32 }
+            (w, h)
+        })
+    }
+    fn tokens() -> theme.ThemeTokens {
+        std.sync.Shared.with_mutex<SimState, theme.ThemeTokens>(s, |mut st: SimState| -> theme.ThemeTokens {
+            st.theme_tokens
+        })
+    }
+    fn measure_text(content: str, _font_page: u8, scale: f32, flags: u8) -> f32 {
+        let raw: [u8] = content
+        sim_measure_line_px(raw, 0u64, raw.len(), scale, flags)
+    }
+    fn line_height(_font_page: u8, scale: f32) -> f32 {
+        9.0f32 * safe_ui_scale(scale)
+    }
+    fn surface(r: Rect, style: SurfaceStyle) {
+        if !rect_is_finite(r) {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.surfaces.push((st.current_layer, r, style))
+        })
+    }
+    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.glyphs.push(GlyphDraw {
+                id: id.clone()
+                content: content.clone()
+                x
+                y
+                font_page
+                scale
+                rgba
+                flags
+                layer: st.current_layer
+            })
+            if (flags & GLYPH_FLAG_NO_NODE) == 0u8 && !id.is_empty() {
+                let raw: [u8] = content
+                let w: f32 = sim_measure_line_px(raw, 0u64, raw.len(), scale, flags)
+                let h: f32 = 9.0f32 * safe_ui_scale(scale)
+                st.tree.push(UiNode {
+                    id: id.clone()
+                    role: UiRole.Text
+                    label: content.clone()
+                    value: 0.0f32
+                    checked: false
+                    bounds: Rect { x, y, w, h }
+                })
+            }
+        })
+    }
+    fn item(id: str, stack: ItemView, r: Rect) {
+        if !rect_is_finite(r) {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.item_draws.push(ItemDraw {
+                id: id.clone()
+                stack: item_view_clone(stack)
+                bounds: r
+                layer: st.current_layer
+            })
+        })
+    }
+    fn r#region(id: str, r: Rect, exclude_hud: bool) {
+        if !rect_is_finite(r) {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if exclude_hud {
+                st.exclusions.push((id.clone(), r))
+            }
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Region
+                label: id.clone()
+                value: 0.0f32
+                checked: exclude_hud
+                bounds: r
+            })
+        })
+    }
+    fn sprite(sprite_key: u64, src: Rect, dst: Rect, tint: u32) -> bool {
+        if sprite_key == 0u64 || !rect_is_finite(src) || !rect_is_finite(dst) {
+            return false
+        }
+        if (tint & 0xFFu32) == 0u32 {
+            return true
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.sprite_draws.push(SpriteDraw { sprite_key, src, dst, tint, layer: st.current_layer })
+            true
+        })
+    }
+    fn nine_slice(sprite_id: u32, r: Rect, scale: f32, tile_center: bool, tint: u32) {
+        if !rect_is_finite(r) || (tint & 0xFFu32) == 0u32 {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.nine_slice_draws.push(NineSliceDraw {
+                sprite_id
+                bounds: r
+                scale: safe_ui_scale(scale)
+                tile_center
+                tint
+                layer: st.current_layer
+            })
+        })
+    }
+    fn tiled_sprite(sprite_id: u32, r: Rect, fill_px: f32, vertical: bool, scroll_y: f32, tint: u32) {
+        if !rect_is_finite(r) || (tint & 0xFFu32) == 0u32 {
+            return
+        }
+        let fpx: f32 = if std.f32.is_finite(fill_px) && fill_px > 0.0f32 { fill_px } else { 0.0f32 }
+        let sy: f32 = if std.f32.is_finite(scroll_y) { scroll_y } else { 0.0f32 }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.tiled_draws.push(TiledDraw {
+                sprite_id
+                bounds: r
+                fill_px: fpx
+                vertical
+                scroll_y: sy
+                tint
+                layer: st.current_layer
+            })
+        })
+    }
+    fn text_edit(id: str, val: str, _placeholder: str, max_bytes: u32, r: Rect, opts: u8) -> InputResult {
+        std.sync.Shared.with_mutex<SimState, InputResult>(s, |mut st: SimState| -> InputResult {
+            let hovered: bool = is_widget_hovered(st, id, r)
+            let clicked: bool = st.clicks.remove(id)
+            let right_clicked: bool = st.right_clicks.remove(id)
+            let double_clicked: bool = st.double_clicks.remove(id)
+            if clicked {
+                st.focused_id = id.clone()
+            }
+            let focused: bool = !st.focused_id.is_empty() && st.focused_id == id
+            let submitted: bool = st.submitted_inputs.remove(id)
+            let read_only: bool = (opts & EDIT_FLAG_READ_ONLY) != 0u8
+            let next_val: str = if !read_only && st.input_values.remove(id) is .Some(injected) {
+                truncate_utf8_bytes(injected, max_bytes)
+            } else {
+                truncate_utf8_bytes(val, max_bytes)
+            }
+            let changed: bool = next_val != val
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Input
+                label: next_val.clone()
+                value: next_val.len().to_f32()
+                checked: focused
+                bounds: r
+            })
+            InputResult {
+                value: move next_val
+                changed
+                submitted
+                focused
+                hovered
+                right_clicked
+                double_clicked
+            }
+        })
+    }
+    fn sense(id: str, role: UiRole, label: str, r: Rect) -> Interaction {
+        std.sync.Shared.with_mutex<SimState, Interaction>(s, |mut st: SimState| -> Interaction {
+            sim_sense_locked(mut st, id, role, label, 0.0f32, false, true, r)
+        })
+    }
+    fn sense_ex(id: str, role: UiRole, label: str, value: f32, checked: bool, enabled: bool, r: Rect) -> Interaction {
+        std.sync.Shared.with_mutex<SimState, Interaction>(s, |mut st: SimState| -> Interaction {
+            sim_sense_locked(mut st, id, role, label, value, checked, enabled, r)
+        })
+    }
+    fn hit_test(r: Rect) -> bool {
+        if !rect_is_finite(r) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let clipped: Rect = intersect_rect(r, st.current_clip)
+            point_in_rect(st.pointer_x, st.pointer_y, clipped)
+        })
+    }
+    fn slot(id: str, stack: ItemView, r: Rect) -> SlotAction {
+        std.sync.Shared.with_mutex<SimState, SlotAction>(s, |mut st: SimState| -> SlotAction {
+            sim_slot_locked(mut st, id, stack, r, SLOT_FLAG_DARK)
+        })
+    }
+    fn slot_ex(id: str, stack: ItemView, r: Rect, flags: u8) -> SlotAction {
+        std.sync.Shared.with_mutex<SimState, SlotAction>(s, |mut st: SimState| -> SlotAction {
+            sim_slot_locked(mut st, id, stack, r, flags)
+        })
+    }
+    fn hovered_ingredient() -> Option<ItemView> {
+        std.sync.Shared.with_mutex<SimState, Option<ItemView>>(s, |mut st: SimState| -> Option<ItemView> {
+            if st.hovered_ingredient is .Some(ref_item) {
+                .Some(item_view_clone(ref_item))
+            } else {
+                .None
+            }
+        })
+    }
+    fn exclusions(mut out: [Rect]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let copied: Vec<Rect> = std.sync.Shared.with_mutex<SimState, Vec<Rect>>(s, |mut st: SimState| -> Vec<Rect> {
+            let n: u64 = if st.exclusions.len() < cap { st.exclusions.len() } else { cap }
+            let buf: Vec<Rect> = Vec.with_capacity<Rect>(n)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push(st.exclusions[i].1)
+                i += 1u64
+            }
+            buf
+        })
+        let i: u64 = 0u64
+        while i < copied.len() && i < out.len() {
+            out[i] = copied[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn drag_payload() -> DragPayload {
+        std.sync.Shared.with_mutex<SimState, DragPayload>(s, |mut st: SimState| -> DragPayload {
+            st.drag_payload
+        })
+    }
+    fn set_drag_payload(p: DragPayload) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.drag_payload = p
+        })
+    }
+    fn drag_slots(mut out: [u32]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let copied: Vec<u32> = std.sync.Shared.with_mutex<SimState, Vec<u32>>(s, |mut st: SimState| -> Vec<u32> {
+            let n: u64 = if st.drag_slots.len() < cap { st.drag_slots.len() } else { cap }
+            let buf: Vec<u32> = Vec.with_capacity<u32>(n)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push(st.drag_slots[i])
+                i += 1u64
+            }
+            buf
+        })
+        copy_u32_into(copied.view_of(), mut out)
+    }
+    fn drag_axis(id: str, label: str, val: f32, lo: f32, hi: f32, step: f32, _vertical: bool, r: Rect) -> (f32, Interaction) {
+        std.sync.Shared.with_mutex<SimState, (f32, Interaction)>(s, |mut st: SimState| -> (f32, Interaction) {
+            let min_v: f32 = if lo <= hi { lo } else { hi }
+            let max_v: f32 = if lo <= hi { hi } else { lo }
+            let raw_v: f32 = if st.slider_values.remove(id) is .Some(ov) { ov } else { val }
+            let clamped: f32 = if std.f32.is_finite(raw_v) { math.clamp_f32(raw_v, min_v, max_v) } else { min_v }
+            let snapped: f32 = if std.f32.is_finite(step) && step > 0.0f32 {
+                let k: f32 = std.f32.floor((clamped - min_v) / step + 0.5f32)
+                math.clamp_f32(min_v + k * step, min_v, max_v)
+            } else {
+                clamped
+            }
+            let inter: Interaction = sim_sense_locked(mut st, id, UiRole.Slider, label, snapped, false, true, r)
+            (snapped, inter)
+        })
+    }
+    fn push_clip(r: Rect) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.clip_stack.push(st.current_clip)
+            st.current_clip = intersect_rect(st.current_clip, r)
+        })
+    }
+    fn pop_clip() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let floor: u64 = if st.layer_stack.len() > 0u64 && st.layer_clip_depths.len() > 0u64 {
+                st.layer_clip_depths[st.layer_clip_depths.len() - 1u64]
+            } else {
+                0u64
+            }
+            if st.clip_stack.len() > floor {
+                let prev: Option<Rect> = try { .Some(st.clip_stack.pop()?) } catch { std.NotFound { .. } => .None }
+                if prev is .Some(c) {
+                    st.current_clip = c
+                }
+            }
+        })
+    }
+    fn push_layer(layer: UiLayer) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            push_layer_locked(mut st, layer)
+        })
+    }
+    fn pop_layer() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            pop_layer_locked(mut st)
+        })
+    }
+    fn begin_tooltip(id: str, w: f32, h: f32) -> Rect {
+        std.sync.Shared.with_mutex<SimState, Rect>(s, |mut st: SimState| -> Rect {
+            sim_place_tooltip_locked(mut st, id, "", w, h)
+        })
+    }
+    fn tooltip(id: str, text: str) {
+        let raw: [u8] = text
+        let max_w: f32 = 0.0f32
+        let lines: u64 = 1u64
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= raw.len() {
+            if i == raw.len() || raw[i] == '\n' {
+                let lw: f32 = sim_measure_line_px(raw, start, i, 1.0f32, GLYPH_FLAG_RICH)
+                if lw > max_w {
+                    max_w = lw
+                }
+                if i < raw.len() {
+                    lines += 1u64
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        let w: f32 = max_w + 8.0f32
+        let h: f32 = lines.to_f32() * 10.0f32 + 6.0f32
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let _: Rect = sim_place_tooltip_locked(mut st, id, text, w, h)
+            pop_layer_locked(mut st)
+        })
+    }
+
+    // --- 6: GpuV2 ---
+    fn mesh_register(asset_hash: u64) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if asset_hash == 0u64 {
+                return 0u32
+            }
+            let i: u64 = 0u64
+            while i < st.mesh_hashes.len() {
+                if st.mesh_hashes[i] == asset_hash {
+                    return (i + 1u64).to_u32()
+                }
+                i += 1u64
+            }
+            st.mesh_hashes.push(asset_hash)
+            st.mesh_hashes.len().to_u32()
+        })
+    }
+    fn mesh_draw_instanced(mesh_id: u32, instances: [MeshInstance]) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let copied: Vec<MeshInstance> = Vec.with_capacity<MeshInstance>(instances.len())
+            let i: u64 = 0u64
+            while i < instances.len() {
+                copied.push(instances[i])
+                i += 1u64
+            }
+            st.mesh_draws.push(MeshDrawCall { mesh_id, instances: move copied })
+        })
+    }
+    fn bones_upload(first_bone: u16, mats_3x4: [f32]) -> bool {
+        if mats_3x4.len() == 0u64 || (mats_3x4.len() % 12u64) != 0u64 {
+            return false
+        }
+        let copied: Vec<f32> = Vec.with_capacity<f32>(mats_3x4.len())
+        let i: u64 = 0u64
+        while i < mats_3x4.len() {
+            copied.push(mats_3x4[i])
+            i += 1u64
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.bone_uploads.push(BoneUpload { first_bone, mats_3x4: move copied })
+            true
+        })
+    }
+    fn particles_draw(blend: u8, instances_32b: [u8]) -> bool {
+        if instances_32b.len() == 0u64 || (instances_32b.len() % 32u64) != 0u64 {
+            return false
+        }
+        let copied: Vec<u8> = copy_slice_to_vec(instances_32b)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.particle_draws.push(ParticleDrawBatch { blend, instances_32b: move copied })
+            true
+        })
+    }
+    fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.camera_active = active
+            st.camera_pos = Vec3d { x, y, z }
+            st.camera_yaw = yaw
+            st.camera_pitch = pitch
+        })
+    }
+    fn set_fov(scale: f32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.fov_scale = scale })
+    }
+    fn tex_destroy(tex_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_tex_idx(st, tex_id) else {
+                return false
+            }
+            try {
+                let _removed: SimTexture = st.textures.swap_remove(idx)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        })
+    }
+    fn line_draw(segments: [BeamSegment], additive: bool) {
+        if segments.len() == 0u64 {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let copied: Vec<BeamSegment> = Vec.with_capacity<BeamSegment>(segments.len())
+            let i: u64 = 0u64
+            while i < segments.len() {
+                copied.push(segments[i])
+                i += 1u64
+            }
+            st.beam_draws.push(BeamDrawCall { segments: move copied, additive })
+        })
+    }
+    fn beam_draw(segments: [BeamSegment], additive: bool) {
+        if segments.len() == 0u64 {
+            return
+        }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let copied: Vec<BeamSegment> = Vec.with_capacity<BeamSegment>(segments.len())
+            let i: u64 = 0u64
+            while i < segments.len() {
+                copied.push(segments[i])
+                i += 1u64
+            }
+            st.volumetric_beams.push(BeamDrawCall { segments: move copied, additive })
+        })
+    }
+
+    // --- 7: WorldRead ---
+    fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            get_block_locked(st, dim, x, y, z)
+        })
+    }
+    fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_dim_idx(st, dim) else {
+                return false
+            }
+            let key: u64 = pack_chunk_pos(cx, cz)
+            st.dims[idx].loaded_chunks.contains(key) || st.dims[idx].forced_chunks.contains(key)
+        })
+    }
+    fn raycast(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit> {
+        std.sync.Shared.with_mutex<SimState, Option<BlockHit>>(s, |mut st: SimState| -> Option<BlockHit> {
+            raycast_locked(st, dim, origin, dir, max_dist)
+        })
+    }
+    fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
+        std.sync.Shared.with_mutex<SimState, (u8, u8)>(s, |mut st: SimState| -> (u8, u8) {
+            if find_dim_idx(st, dim) is .Some(idx) {
+                if st.dims[idx].lights.lookup(pack_block_pos(x, y, z)) is .Some(packed) {
+                    return (packed & 0xFu8, (packed >> 4u8) & 0xFu8)
+                }
+            }
+            let sky: u8 = if sees_sky_locked(st, dim, x, y, z) { 15u8 } else { 0u8 }
+            (0u8, sky)
+        })
+    }
+    fn sees_sky(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sees_sky_locked(st, dim, x, y, z)
+        })
+    }
+    fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let .Some(idx) = find_dim_idx(st, dim) else {
+                return 0u32
+            }
+            st.dims[idx].biomes.lookup(pack_block_pos(x, y, z)) ?? 0u32
+        })
+    }
+    fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8 {
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+            let .Some(idx) = find_dim_idx(st, dim) else {
+                return 0u8
+            }
+            st.dims[idx].redstone.lookup(pack_block_pos(x, y, z)) ?? 0u8
+        })
+    }
+    fn entity_query_box(dim: i32, min_p: Vec3d, max_p: Vec3d, mut out: [ai.EntityId]) -> u32 {
+        let cap: u64 = out.len()
+        let hits: Vec<ai.EntityId> = std.sync.Shared.with_mutex<SimState, Vec<ai.EntityId>>(s, |mut st: SimState| -> Vec<ai.EntityId> {
+            if cap == 0u64 {
+                return Vec.new<ai.EntityId>()
+            }
+            let lx: f64 = if min_p.x <= max_p.x { min_p.x } else { max_p.x }
+            let hx: f64 = if min_p.x <= max_p.x { max_p.x } else { min_p.x }
+            let ly: f64 = if min_p.y <= max_p.y { min_p.y } else { max_p.y }
+            let hy: f64 = if min_p.y <= max_p.y { max_p.y } else { min_p.y }
+            let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
+            let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
+            let buf: Vec<ai.EntityId> = Vec.with_capacity<ai.EntityId>(if cap < 16u64 { cap } else { 16u64 })
+            let n: u64 = st.entities.gen.len()
+            let i: u64 = 0u64
+            while i < n && buf.len() < cap {
+                if st.entities.alive[i] != 0u8 && st.entities.dim[i] == dim {
+                    let hw: f64 = st.entities.half_w[i].to_f64()
+                    let ht: f64 = st.entities.height[i].to_f64()
+                    let px: f64 = st.entities.px[i]
+                    let py: f64 = st.entities.py[i]
+                    let pz: f64 = st.entities.pz[i]
+                    if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
+                        buf.push(ai.EntityId.from_parts(i.to_u32(), st.entities.gen[i]))
+                    }
+                }
+                i += 1u64
+            }
+            buf
+        })
+        let i: u64 = 0u64
+        while i < hits.len() && i < out.len() {
+            out[i] = hits[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn player_list(mut out: [u32]) -> u32 {
+        let cap: u64 = out.len()
+        if cap == 0u64 {
+            return 0u32
+        }
+        let ids: Vec<u32> = std.sync.Shared.with_mutex<SimState, Vec<u32>>(s, |mut st: SimState| -> Vec<u32> {
+            let n: u64 = if st.players.len() < cap { st.players.len() } else { cap }
+            let buf: Vec<u32> = Vec.with_capacity<u32>(n)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push(st.players[i].id)
+                i += 1u64
+            }
+            buf
+        })
+        copy_u32_into(ids.view_of(), mut out)
+    }
+    fn player_slot_get(player_id: u32, slot: u16) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return stack_handle_empty()
+            }
+            let si: u64 = slot.to_u64()
+            if si < st.players[idx].inv.len() { st.players[idx].inv[si] } else { stack_handle_empty() }
+        })
+    }
+    fn port_slot_get(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            let .Some(idx) = find_port_idx(st, dim, x, y, z, face) else {
+                return stack_handle_empty()
+            }
+            let si: u64 = slot.to_u64()
+            if si >= resource.Inventory.slot_count(st.storage_ports[idx].inv) {
+                return stack_handle_empty()
+            }
+            let rs: resource.ResourceStack = resource.Inventory.get(st.storage_ports[idx].inv, si)
+            StackHandle { key: rs.key, amount: rs.amount, aux_val: 0u64 }
+        })
+    }
+
+    // --- 8: WorldWrite ---
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            set_block_locked(mut st, dim, x, y, z, state_id)
+        })
+    }
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let lx: i64 = if x0 <= x1 { x0.to_i64() } else { x1.to_i64() }
+            let hx: i64 = if x0 <= x1 { x1.to_i64() } else { x0.to_i64() }
+            let ly: i64 = if y0 <= y1 { y0.to_i64() } else { y1.to_i64() }
+            let hy: i64 = if y0 <= y1 { y1.to_i64() } else { y0.to_i64() }
+            let lz: i64 = if z0 <= z1 { z0.to_i64() } else { z1.to_i64() }
+            let hz: i64 = if z0 <= z1 { z1.to_i64() } else { z0.to_i64() }
+            let idx: u64 = ensure_dim_idx(mut st, dim)
+            let written: i64 = 0i64
+            let yy: i64 = ly
+            while yy <= hy {
+                let zz: i64 = lz
+                while zz <= hz {
+                    let xx: i64 = lx
+                    while xx <= hx {
+                        if written >= SIM_MAX_FILL_BLOCKS {
+                            return
+                        }
+                        st.dims[idx].blocks.insert(pack_block_pos(xx.to_i32(), yy.to_i32(), zz.to_i32()), state_id)
+                        written += 1i64
+                        xx += 1i64
+                    }
+                    zz += 1i64
+                }
+                yy += 1i64
+            }
+        })
+    }
+    fn spawn_entity(def_id: u32, dim: i32, pos: Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
+        std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            ai.EntityWorld.spawn(mut st.entities, def_id, dim, pos.x, pos.y, pos.z, half_w, height, max_hp)
+        })
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> DamageEvent {
+        std.sync.Shared.with_mutex<SimState, DamageEvent>(s, |mut st: SimState| -> DamageEvent {
+            if ai.EntityId.is_null(target) {
+                return DamageEvent {
+                    target
+                    attacker
+                    damage_type
+                    amount
+                    mitigated: 0.0f32
+                    final_damage: 0.0f32
+                    cancelled: true
+                }
+            }
+            let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+            let pi: u64 = 0u64
+            while pi < st.players.len() {
+                if st.players[pi].entity_id.bits == target.bits {
+                    let res_lvl: u32 = combat.amp_to_level(combat.EffectMap.get_amp(st.players[pi].effects, combat.EFFECT_RESISTANCE))
+                    let mit: combat.MitigationResult = combat.mitigate_damage(
+                        safe_in,
+                        st.players[pi].armor,
+                        st.players[pi].toughness,
+                        0u32,
+                        res_lvl,
+                        0u64,
+                        0u64,
+                        0.0f32,
+                        false,
+                        false,
+                        false,
+                    )
+                    let absorbed: f32 = if safe_in > mit.final_hp_dmg { safe_in - mit.final_hp_dmg } else { 0.0f32 }
+                    st.players[pi].hp = math.clamp_f32(st.players[pi].hp - mit.final_hp_dmg, 0.0f32, st.players[pi].max_hp)
+                    let _: f32 = ai.EntityWorld.damage(mut st.entities, target, mit.final_hp_dmg)
+                    return DamageEvent {
+                        target
+                        attacker
+                        damage_type
+                        amount: safe_in
+                        mitigated: absorbed
+                        final_damage: mit.final_hp_dmg
+                        cancelled: mit.final_hp_dmg <= 0.0f32
+                    }
+                }
+                pi += 1u64
+            }
+            if !ai.EntityWorld.is_alive(st.entities, target) {
+                return DamageEvent {
+                    target
+                    attacker
+                    damage_type
+                    amount: safe_in
+                    mitigated: 0.0f32
+                    final_damage: 0.0f32
+                    cancelled: true
+                }
+            }
+            let _: f32 = ai.EntityWorld.damage(mut st.entities, target, safe_in)
+            DamageEvent {
+                target
+                attacker
+                damage_type
+                amount: safe_in
+                mitigated: 0.0f32
+                final_damage: safe_in
+                cancelled: safe_in <= 0.0f32
+            }
+        })
+    }
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: Vec3d, volume: f32, pitch: f32, flags: u16) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.sounds.push(SoundEvent { sound_hash, voice_id, dim, pos, volume, pitch, flags })
+        })
+    }
+    fn set_player_slot(player_id: u32, slot: u16, stack: StackHandle) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            let si: u64 = slot.to_u64()
+            if si >= st.players[idx].inv.len() {
+                return false
+            }
+            st.players[idx].inv[si] = stack
+            true
+        })
+    }
+    fn set_carried(player_id: u32, stack: StackHandle) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            st.players[idx].cursor = stack
+            true
+        })
+    }
+    fn drop_item(dim: i32, pos: Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            let eid: ai.EntityId = ai.EntityWorld.spawn(
+                mut st.entities,
+                SIM_ENTITY_DROPPED_ITEM,
+                dim,
+                pos.x,
+                pos.y,
+                pos.z,
+                0.125f32,
+                0.25f32,
+                5.0f32,
+            )
+            st.dropped_items.push(DroppedItem { entity_id: eid, dim, pos, stack })
+            eid
+        })
+    }
+    fn storage_transfer(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> TransferResult {
+        std.sync.Shared.with_mutex<SimState, TransferResult>(s, |mut st: SimState| -> TransferResult {
+            if signed_delta == 0i64 || !resource.key_is_valid(key) {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let .Some(idx) = find_port_idx(st, dim, x, y, z, face) else {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let .Some(kind) = resource.key_kind(key) else {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            if (st.storage_ports[idx].kind_mask & resource.kind_mask_bit(kind)) == 0u8 {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            if signed_delta > 0i64 {
+                let inserted: i64 = resource.Inventory.insert(mut st.storage_ports[idx].inv, key, signed_delta, simulate)
+                TransferResult { moved: inserted, remaining: signed_delta - inserted, simulated: simulate }
+            } else {
+                let want: i64 = clamp_i64_abs_pos(signed_delta)
+                let extracted: i64 = resource.Inventory.extract(mut st.storage_ports[idx].inv, key, want, true, simulate)
+                let moved: i64 = -extracted
+                TransferResult { moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: simulate }
+            }
+        })
+    }
+    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.dirty_chunks.push((dim, sx, sy, sz))
+        })
+    }
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            st.players[idx].open_screen = .Some((screen_id, dim, x, y, z))
+            st.screens.push(ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
+            st.cursor_grabbed = false
+            true
+        })
+    }
+
+    // --- 9: Save ---
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        let copied: Vec<u8> = copy_slice_to_vec(data)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.save_blobs.insert(key, move copied)
+            st.save_dirty = true
+            true
+        })
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if st.save_blobs.get_view(key) is .Some(data) {
+                .Some(copy_slice_to_vec(data.view_of()))
+            } else {
+                .None
+            }
+        })
+        if found is .Some(data) {
+            let total: i64 = data.len().to_i64()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            total
+        } else {
+            -1i64
+        }
+    }
+    fn mark_dirty() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.save_dirty = true
+        })
+    }
+    fn cfg_get(key: str, fallback: str) -> str {
+        std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
+            st.config.lookup(key) ?? fallback.clone()
+        })
+    }
+    fn cfg_set(key: str, val: str) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.config.insert(key.clone(), val.clone())
+        })
+    }
+
+    // --- 10: DataV2 ---
+    fn tag_has(tag_hash: u64, key: resource.ResourceKey) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_tag_idx(st, tag_hash) else {
+                return false
+            }
+            idx < st.tag_members.len() && st.tag_members[idx].contains(key.bits)
+        })
+    }
+    fn recipe_count() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.recipe_count })
+    }
+    fn find_def_id(table_idx: u8, id_hash: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            if st.def_ids.lookup(def_lookup_key(table_idx, id_hash)) is .Some(id) {
+                return .Some(id)
+            }
+            content.find_index(st.content_pack.view_of(), table_idx.to_u64(), id_hash)
+        })
+    }
+    fn canonical_hash(table_idx: u8, def_id: u32) -> Option<u64> {
+        std.sync.Shared.with_mutex<SimState, Option<u64>>(s, |mut st: SimState| -> Option<u64> {
+            st.canonical_hashes.lookup(def_hash_key(table_idx, def_id))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test harness convenience helpers for v2 simulation fields
+// ---------------------------------------------------------------------------
+
+/// Marks chunk `(cx, cz)` in `dim` as loaded (`true`) or unloaded (`false`) for `WorldRead.is_loaded`.
+pub fn sim_set_chunk_loaded(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, cx: i32, cz: i32, loaded: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let key: u64 = pack_chunk_pos(cx, cz)
+        if loaded {
+            let idx: u64 = ensure_dim_idx(mut st, dim)
+            let _: bool = st.dims[idx].loaded_chunks.insert(key)
+        } else if find_dim_idx(st, dim) is .Some(idx) {
+            let _: bool = st.dims[idx].loaded_chunks.remove(key)
+        }
+    })
+}
+
+/// Registers a bidirectional `(table_idx, id_hash) <-> def_id` entry for `DataV2` lookups in `SimState`.
+pub fn sim_register_def(s: std.sync.Shared<std.sync.Mutex<SimState>>, table_idx: u8, id_hash: u64, def_id: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.def_ids.insert(def_lookup_key(table_idx, id_hash), def_id)
+        st.canonical_hashes.insert(def_hash_key(table_idx, def_id), id_hash)
+    })
+}
+
+/// Sets the active `theme.ThemeTokens` returned by `UiV2.tokens`.
+pub fn sim_set_theme_tokens(s: std.sync.Shared<std.sync.Mutex<SimState>>, tokens: theme.ThemeTokens) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.theme_tokens = tokens
+    })
+}

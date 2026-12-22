@@ -729,12 +729,40 @@ priv fn fingerprint_blood_sources(dir: str, rel: str, seed: u64) -> u64 needs { 
     h
 }
 
+/// Returns `true` when `rel_path` is a strictly confined relative library path
+/// under `.marrow/dev/` ending with `.dll`, `.dylib`, or `.so`.
+pub fn is_safe_dev_rel_path(rel_path: str) -> bool {
+    if !is_confined_rel_file_path(rel_path) {
+        return false
+    }
+    let raw: [u8] = rel_path
+    prim.has_ext_ci(raw, ".dll") || prim.has_ext_ci(raw, ".dylib") || prim.has_ext_ci(raw, ".so")
+}
+
+/// Formats a `POST /act` `mod_reload` JSON body using a strictly confined relative
+/// library path under `<game_dir>/.marrow/dev/`.
+pub fn build_dev_reload_payload(slot: u32, rel_path: str) -> Result<str, str> {
+    if rel_path.len() > 0u64 && !is_safe_dev_rel_path(rel_path) {
+        return .Err("unsafe mod_reload relative path '${rel_path}' (must stay under .marrow/dev/)")
+    }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_str("{\"type\":\"mod_reload\",\"slot\":")
+    payload.push_u64(slot.to_u64())
+    if rel_path.len() > 0u64 {
+        payload.push_str(",\"path\":")
+        json_push_str(mut payload, rel_path)
+    }
+    payload.push_byte('}')
+    .Ok(bytes_to_str_lossy(payload))
+}
+
 priv fn dev_rebuild_once(
     mod_dir: str,
     mod_id: str,
     game_dir: str,
     slot: u32,
     dll_path: str,
+    rel_path: str,
 ) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let t0: u64 = std.sys.Clock.now()
     let res: CmdResult = build_mod_cdylib(mod_dir, false, dll_path, "bmod", true)
@@ -751,18 +779,13 @@ priv fn dev_rebuild_once(
 
     match load_control(game_dir) {
         .Ok { value } => {
-            let abs_dll: str = try {
-                std.path.resolve(dll_path)?
-            } catch {
-                std.sys.IoError { .. } => dll_path.clone(),
+            let body: str = match build_dev_reload_payload(slot, rel_path) {
+                .Ok { value: b } => move b,
+                .Err { error } => {
+                    err_line("error: ${error}")
+                    return false
+                },
             }
-            let payload: std.bytes.Bytes = std.bytes.Bytes.new()
-            payload.push_str("{\"type\":\"mod_reload\",\"slot\":")
-            payload.push_u64(slot.to_u64())
-            payload.push_str(",\"path\":")
-            json_push_str(mut payload, abs_dll)
-            payload.push_byte('}')
-            let body: str = bytes_to_str_lossy(payload)
             match http_local_request(value.port, value.token, "POST", "/act", body, 65536u64, 5000u32) {
                 .Ok { value: resp } => {
                     let rtxt: str = slice_to_str_lossy(resp.body.view_of()).trim()
@@ -833,12 +856,16 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     let _ = fs_mkdir_all(dev_dir)
     let fname: str = mod_id.clone()
     fname.push(cdylib_ext())
+    if !is_safe_dev_rel_path(fname) {
+        err_line("error: mod id '${mod_id}' produces unsafe .marrow/dev relative library name '${fname}'")
+        return 1u8
+    }
     let dll_path: str = pjoin(dev_dir, fname)
 
     let watch_dir: str = if mod_dir.ends_with(".blood") { pparent(mod_dir) } else { mod_dir.clone() }
     if watch_dir.len() == 0u64 { watch_dir = "." }
     let last_fp: u64 = fingerprint_blood_sources(watch_dir, "", 0u64)
-    let ok: bool = dev_rebuild_once(mod_dir, mod_id, game_dir, slot, dll_path)
+    let ok: bool = dev_rebuild_once(mod_dir, mod_id, game_dir, slot, dll_path, fname)
     if once {
         return if ok { 0u8 } else { 1u8 }
     }
@@ -850,7 +877,7 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         let fp: u64 = fingerprint_blood_sources(watch_dir, "", 0u64)
         if fp != last_fp {
             last_fp = fp
-            let _ = dev_rebuild_once(mod_dir, mod_id, game_dir, slot, dll_path)
+            let _ = dev_rebuild_once(mod_dir, mod_id, game_dir, slot, dll_path, fname)
         }
     }
     0u8
@@ -1467,26 +1494,14 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
 // 11. `marrow mcp [--game-dir <dir>]` (JSON-RPC 2.0 stdio server)
 // ---------------------------------------------------------------------------
 
-priv fn mcp_result_envelope(raw_id: str, result_json: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + raw_id.len() + result_json.len())
-    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    b.push_str(raw_id)
-    b.push_str(",\"result\":")
-    b.push_str(result_json)
-    b.push_byte('}')
-    bytes_to_str_lossy(b)
-}
-
-priv fn mcp_error_envelope(raw_id: str, code: i64, msg: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + raw_id.len() + msg.len())
-    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    b.push_str(raw_id)
-    b.push_str(",\"error\":{\"code\":")
-    b.push_i64(code)
-    b.push_str(",\"message\":")
-    json_push_str(mut b, msg)
-    b.push_str("}}")
-    bytes_to_str_lossy(b)
+priv fn mcp_rpc_err_msg(code: i32) -> str {
+    if code == http.RPC_ERR_PARSE {
+        "Parse error"
+    } else if code == http.RPC_ERR_INVALID_REQUEST {
+        "Invalid Request"
+    } else {
+        "Internal error"
+    }
 }
 
 priv fn mcp_tools_list_json() -> str {
@@ -1568,72 +1583,44 @@ pub fn mcp_handle_protocol(line: str) -> Option<Option<str>> {
         return .Some(.None)
     }
     let bytes: [u8] = trimmed
-    let c: std.json.Cursor = std.json.Cursor.new(bytes)
-    let is_obj: bool = try {
-        let _raw: [u8] = c.raw()?
-        c.kind()? is .Object
-    } catch {
-        std.json.Bad { .. } => return .Some(.Some(mcp_error_envelope("null", -32700i64, "Parse error"))),
+    let req: http.RpcRequest = match http.parse_rpc_request(bytes) {
+        .Ok { value } => move value,
+        .Err { error } => return .Some(.Some(http.format_rpc_error(http.RpcId.Null, error, mcp_rpc_err_msg(error), ""))),
     }
-    if !is_obj {
-        return .Some(.Some(mcp_error_envelope("null", -32600i64, "Invalid Request: expected JSON object")))
-    }
-    let has_id: bool = true
-    let raw_id: str = try {
-        let id_c: std.json.Cursor = c.field("id")?
-        slice_to_str_lossy(id_c.raw()?)
-    } catch {
-        std.json.Bad { .. } => {
-            has_id = false
-            "null"
-        },
-    }
-    let method: str = try {
-        c.field("method")?.as_str()?
-    } catch {
-        std.json.Bad { .. } => {
-            if !has_id {
-                return .Some(.None)
-            }
-            return .Some(.Some(mcp_error_envelope(raw_id, -32600i64, "Invalid Request: missing method")))
-        },
-    }
-    if !has_id || method.starts_with("notifications/") {
+    if req.id is .Absent || req.method.starts_with("notifications/") {
         return .Some(.None)
     }
-    if method == "initialize" {
+    if req.method == "initialize" {
         let res: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow\",\"version\":\"${CLI_VERSION}\"}}"
-        return .Some(.Some(mcp_result_envelope(raw_id, res)))
+        return .Some(.Some(http.format_rpc_result(req.id, res)))
     }
-    if method == "ping" {
-        return .Some(.Some(mcp_result_envelope(raw_id, "{}")))
+    if req.method == "ping" {
+        return .Some(.Some(http.format_rpc_result(req.id, "{}")))
     }
-    if method == "tools/list" {
-        return .Some(.Some(mcp_result_envelope(raw_id, mcp_tools_list_json())))
+    if req.method == "tools/list" {
+        return .Some(.Some(http.format_rpc_result(req.id, mcp_tools_list_json())))
     }
-    if method == "tools/call" {
+    if req.method == "tools/call" {
         return .None
     }
-    .Some(.Some(mcp_error_envelope(raw_id, -32601i64, "Method not found: ${method}")))
+    .Some(.Some(http.format_rpc_error(req.id, http.RPC_ERR_METHOD_NOT_FOUND, "Method not found: ${req.method}", "")))
 }
 
 priv fn mcp_handle_tool_call(line: str, game_dir: str) -> str needs { std.sys.Fs, sys.SysC } {
-    let bytes: [u8] = line
-    let c: std.json.Cursor = std.json.Cursor.new(bytes)
-    let raw_id: str = try {
-        slice_to_str_lossy(c.field("id")?.raw()?)
-    } catch {
-        std.json.Bad { .. } => "null",
+    let bytes: [u8] = line.trim()
+    let req: http.RpcRequest = match http.parse_rpc_request(bytes) {
+        .Ok { value } => move value,
+        .Err { error } => return http.format_rpc_error(http.RpcId.Null, error, mcp_rpc_err_msg(error), ""),
     }
-    let params: std.json.Cursor = try {
-        c.field("params")?
-    } catch {
-        std.json.Bad { .. } => return mcp_error_envelope(raw_id, -32602i64, "Invalid params"),
+    if req.params_json.len() == 0u64 {
+        return http.format_rpc_error(req.id, http.RPC_ERR_INVALID_PARAMS, "Invalid params", "")
     }
+    let pbytes: [u8] = req.params_json
+    let params: std.json.Cursor = std.json.Cursor.new(pbytes)
     let tname: str = try {
         params.field("name")?.as_str()?
     } catch {
-        std.json.Bad { .. } => return mcp_error_envelope(raw_id, -32602i64, "Missing params.name"),
+        std.json.Bad { .. } => return http.format_rpc_error(req.id, http.RPC_ERR_INVALID_PARAMS, "Missing params.name", ""),
     }
     let args_raw: str = try {
         slice_to_str_lossy(params.field("arguments")?.raw()?)
@@ -1648,7 +1635,7 @@ priv fn mcp_handle_tool_call(line: str, game_dir: str) -> str needs { std.sys.Fs
         std.json.Bad { .. } => false,
     }
     if !args_is_obj {
-        return mcp_error_envelope(raw_id, -32602i64, "Invalid params.arguments: expected JSON object")
+        return http.format_rpc_error(req.id, http.RPC_ERR_INVALID_PARAMS, "Invalid params.arguments: expected JSON object", "")
     }
 
     let method: str = "GET"
@@ -1704,27 +1691,27 @@ priv fn mcp_handle_tool_call(line: str, game_dir: str) -> str needs { std.sys.Fs
         }
         path = bytes_to_str_lossy(pb)
     } else {
-        return mcp_error_envelope(raw_id, -32602i64, "Unknown tool: ${tname}")
+        return http.format_rpc_error(req.id, http.RPC_ERR_INVALID_PARAMS, "Unknown tool: ${tname}", "")
     }
 
     let ci: ControlInfo = match load_control(game_dir) {
         .Ok { value } => move value,
-        .Err { error } => return mcp_result_envelope(raw_id, mcp_tool_text_result(error, true, false)),
+        .Err { error } => return http.format_rpc_result(req.id, mcp_tool_text_result(error, true, false)),
     }
 
     match http_local_request(ci.port, ci.token, method, path, body, max_resp, timeout_ms) {
         .Ok { value: resp } => {
             if resp.status < 200u32 || resp.status >= 300u32 {
                 let err_txt: str = slice_to_str_lossy(resp.body.view_of())
-                mcp_result_envelope(raw_id, mcp_tool_text_result("HTTP ${resp.status}: ${err_txt}", true, true))
+                http.format_rpc_result(req.id, mcp_tool_text_result("HTTP ${resp.status}: ${err_txt}", true, true))
             } else if is_img {
-                mcp_result_envelope(raw_id, mcp_tool_image_result(resp.body.view_of()))
+                http.format_rpc_result(req.id, mcp_tool_image_result(resp.body.view_of()))
             } else {
                 let txt: str = slice_to_str_lossy(resp.body.view_of())
-                mcp_result_envelope(raw_id, mcp_tool_text_result(txt, false, true))
+                http.format_rpc_result(req.id, mcp_tool_text_result(txt, false, true))
             }
         },
-        .Err { error } => mcp_result_envelope(raw_id, mcp_tool_text_result(error, true, false)),
+        .Err { error } => http.format_rpc_result(req.id, mcp_tool_text_result(error, true, false)),
     }
 }
 

@@ -1,0 +1,563 @@
+namespace marrow
+
+// Unit and property tests for SDK v2 capability-split services (`services_v2.blood`),
+// `VtableCallCtx`, `OP_*` opcode tables, LE request/response codecs, and `SimHostV2`.
+
+// ---------------------------------------------------------------------------
+// 1. Minimal capability-scoped helpers (compile-time proof of narrow `needs`)
+// ---------------------------------------------------------------------------
+
+priv fn hud_only_widget() -> (u64, f32, bool) needs { Core, UiV2 } {
+    let t: u64 = Core.tick()
+    let (vw, vh): (f32, f32) = UiV2.viewport()
+    let tok: theme.ThemeTokens = UiV2.tokens()
+    let w: f32 = UiV2.measure_text("Marrow", 0u8, 1.0f32, GLYPH_FLAG_SHADOW)
+    let lh: f32 = UiV2.line_height(0u8, 1.0f32)
+    let panel_r: Rect = rect(8.0f32, 8.0f32, w + 16.0f32, lh + 12.0f32)
+    UiV2.surface(panel_r, SurfaceStyle {
+        mode: SURF_SOLID_RECT
+        rgba0: tok.surface_bg
+        rgba1: tok.surface_bg
+        radius_px: 0u8
+        border_half_px: 2u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: SURF_FLAG_BORDER
+    })
+    UiV2.glyph_run("hud.title", "Marrow", 16.0f32, 14.0f32, 0u8, 1.0f32, tok.text_primary, GLYPH_FLAG_SHADOW)
+    let hit: bool = UiV2.hit_test(panel_r)
+    Core.log(LogLevel.Info, "hud drawn at ${vw}x${vh}")
+    (t, w, hit)
+}
+
+priv fn world_reader_only() -> u32 needs { Core, WorldRead } {
+    let _seed: u64 = Core.rng_seed()
+    WorldRead.get_block(0i32, 4i32, 64i32, -2i32)
+}
+
+test "sdk_v2_capability_isolation_and_narrow_provide" {
+    assert SDK_V2_SERVICE_COUNT == abi_vtable.SVC_COUNT
+    assert SDK_V2_SERVICE_COUNT == 11u32
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.frame = 42u64
+        st.pointer_x = 12.0f32
+        st.pointer_y = 12.0f32
+    })
+
+    // Invoke a helper declaring only `needs { Core, UiV2 }` (no WorldWrite or Admin).
+    provide { SimHostV2(s) } {
+        let (t, w, hit): (u64, f32, bool) = hud_only_widget()
+        assert t == 42u64
+        assert w == 36.0f32
+        assert hit
+    }
+
+    // Full SimHostV2 also satisfies narrow helpers and shares state cleanly.
+    provide { SimHostV2(s) } {
+        WorldWrite.set_block(0i32, 4i32, 64i32, -2i32, 77u32)
+        assert world_reader_only() == 77u32
+    }
+
+    // Coexistence with legacy SimHost on the exact same SimState.
+    provide { SimHost(s) } {
+        assert World.get_block(0i32, 4i32, 64i32, -2i32) == 77u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. All 11 services exercised via `SimHostV2`
+// ---------------------------------------------------------------------------
+
+test "sdk_v2_core_input_assets_net_admin_save_data" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let asset_k: u64 = channel_hash("test:banner.bin")
+    let loc_k: u64 = channel_hash("item.test.ingot")
+    let tag_k: u64 = channel_hash("c:ingots/iron")
+    let item_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 19u32, 0u32)
+    let def_h: u64 = channel_hash("test:iron_ingot")
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.frame = 7u64
+        st.time_ns = 999_000u64
+        st.mc_version = prim.MC_CODE_26_1_2
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        st.rng_seed = 0x1234_5678u64
+        st.mods.push(ModInfo { slot: 0u32, caps_mask: 5u64, hooks_mask: 9u64, traps: 1u32, enabled: true, last_us: 33u32 })
+        st.pointer_x = 128.5f32
+        st.pointer_y = 64.25f32
+        st.mouse_buttons = 0b101u32
+        st.scroll = -1.5f32
+        st.assets.insert(asset_k, std.bytes.of_str("HELLO"))
+        st.locale.insert(loc_k, std.bytes.of_str("Iron Ingot"))
+        st.loopback = true
+        st.recipe_count = 12u32
+    })
+    sim_set_key(s, KEY_LEFT_SHIFT, true)
+    sim_set_key(s, KEY_E, true)
+    sim_push_char(s, 0x41u32)
+    sim_push_char(s, 0x03A9u32)
+    sim_add_tag(s, tag_k, item_key)
+    sim_register_def(s, content.TBL_ITEM.to_u8(), def_h, 19u32)
+    sim_register_def(s, content.TBL_ENTITY.to_u8(), def_h, 404u32)
+
+    provide { SimHostV2(s) } {
+        // Core
+        assert Core.tick() == 7u64
+        assert Core.dt() > 0.016f32 && Core.dt() < 0.017f32
+        assert Core.wall_time_ns() == 999_000u64
+        assert Core.mc_code() == prim.MC_CODE_26_1_2
+        assert Core.host_caps_mask() == (abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+        assert Core.rng_seed() == 0x1234_5678u64
+        let mm: ModInfo = Core.mod_meta(0u32)
+        assert mm.enabled && mm.last_us == 33u32 && mm.traps == 1u32
+        assert !Core.mod_meta(99u32).enabled
+        Core.log(LogLevel.Warn, "v2 warn")
+
+        // Input
+        assert Input.key_down(KEY_E)
+        assert !Input.key_down(KEY_Q)
+        let (mx, my): (f32, f32) = Input.mouse_pos()
+        assert mx == 128.5f32 && my == 64.25f32
+        assert Input.mouse_buttons() == 5u32
+        assert Input.scroll_delta() == -1.5f32
+        assert (Input.mods_mask() & MOD_SHIFT) != 0u8
+        let cbuf: [u32; 4] = [0u32; 4]
+        assert Input.typed_chars(mut cbuf) == 2u32
+        assert cbuf[0u64] == 0x41u32 && cbuf[1u64] == 0x03A9u32
+
+        // Assets
+        assert Assets.asset_exists(asset_k)
+        assert !Assets.asset_exists(channel_hash("test:missing"))
+        let abuf: [u8; 3] = [0u8; 3]
+        assert Assets.read_asset(asset_k, mut abuf) == 5i64
+        assert abuf[0u64] == 'H' && abuf[1u64] == 'E' && abuf[2u64] == 'L'
+        assert Assets.read_asset(123u64, mut abuf) == -1i64
+        let lbuf: [u8; 16] = [0u8; 16]
+        assert Assets.localize(loc_k, mut lbuf) == 10u32
+        assert Assets.localize(999u64, mut lbuf) == 0u32
+
+        // Net
+        let ch: u64 = channel_hash("test:net")
+        assert Net.send_server(ch, "ping")
+        assert Net.send_player(3u32, ch, "hi")
+        assert Net.send_tracking(0i32, 1i32, -2i32, ch, "trk")
+        let rbuf: [u8; 8] = [0u8; 8]
+        assert Net.recv(ch, mut rbuf) == .Some((0u32, 4u32))
+        assert Net.recv(ch, mut rbuf) == .Some((0u32, 2u32))
+        assert Net.recv(ch, mut rbuf) == .Some((0u32, 3u32))
+        assert Net.recv(ch, mut rbuf).is_none()
+
+        // Admin
+        Admin.exec_cmd("/weather clear")
+        Admin.set_weather(0i32, 1.5f32, -0.2f32)
+        Admin.set_time(-1i32, 18000i64)
+        Admin.broadcast("Server rebooting")
+
+        // Save
+        assert Save.cfg_get("ui.scale", "2") == "2"
+        Save.cfg_set("ui.scale", "3")
+        assert Save.cfg_get("ui.scale", "2") == "3"
+        let bbuf: [u8; 4] = [0u8; 4]
+        assert Save.load_blob(55u64, mut bbuf) == -1i64
+        assert Save.save_blob(55u64, "DATA")
+        assert Save.load_blob(55u64, mut bbuf) == 4i64
+        assert bbuf[0u64] == 'D' && bbuf[3u64] == 'A'
+        Save.mark_dirty()
+
+        // DataV2
+        assert DataV2.tag_has(tag_k, item_key)
+        assert !DataV2.tag_has(tag_k, resource.key_empty())
+        assert DataV2.recipe_count() == 12u32
+        assert DataV2.find_def_id(content.TBL_ITEM.to_u8(), def_h) == .Some(19u32)
+        assert DataV2.canonical_hash(content.TBL_ITEM.to_u8(), 19u32) == .Some(def_h)
+        assert DataV2.find_def_id(content.TBL_ENTITY.to_u8(), def_h) == .Some(404u32)
+        assert DataV2.canonical_hash(content.TBL_ENTITY.to_u8(), 404u32) == .Some(def_h)
+        assert DataV2.find_def_id(content.TBL_BLOCK.to_u8(), def_h).is_none()
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.logs.len() == 1u64
+            && st.commands.len() == 1u64
+            && st.broadcasts.len() == 1u64
+            && st.broadcasts[0u64] == "Server rebooting"
+            && st.dims[0u64].rain == 1.0f32
+            && st.dims[0u64].thunder == 0.0f32
+            && st.save_dirty
+    })
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 3. All UiV2 kit primitives and GpuV2 / WorldRead / WorldWrite
+// ---------------------------------------------------------------------------
+
+test "sdk_v2_ui_kit_primitives_and_gpu_world" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let dark: theme.ThemeTokens = theme.vanilla_dark()
+    sim_set_theme_tokens(s, dark)
+    let p_ent: ai.EntityId = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let _ = sim_add_storage_port(s, 0i32, 2i32, 64i32, 0i32, 0x3Fu8, 0xFFu8, 9u64, 64i64)
+    sim_set_chunk_loaded(s, 0i32, 1i32, -1i32, true)
+    sim_set_hovered(s, "btn.ok")
+    sim_click(s, "btn.ok")
+    sim_set_slider(s, "ax.vol", 0.37f32)
+    sim_set_slot_action(s, "sl.ghost", SlotAction.QuickCraft { drag_mode: 1u8, slot_count: 3u8 })
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pointer_x = 15.0f32
+        st.pointer_y = 15.0f32
+        st.input_values.insert("ed.name", "abcdef")
+        let _: bool = st.submitted_inputs.insert("ed.name")
+        st.drag_slots.push(0u32)
+        st.drag_slots.push(4u32)
+        st.players[0u64].armor = 10.0f32
+        st.dims[0u64].biomes.insert(pack_block_pos(2i32, 64i32, 0i32), 5u32)
+        st.dims[0u64].redstone.insert(pack_block_pos(2i32, 64i32, 0i32), 11u8)
+        st.dims[0u64].lights.insert(pack_block_pos(2i32, 64i32, 0i32), 0xE7u8)
+    })
+
+    // Seed a texture via legacy Gpu to test GpuV2.tex_destroy.
+    let tid: u32 = provide { SimHost(s) } {
+        Gpu.tex_create(8u32, 8u32, TEX_FMT_RGBA8, TEX_FLAG_NEAREST)
+    }
+    assert tid != 0u32
+
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 5u32, 0u32)
+
+    provide { SimHostV2(s) } {
+        // UiV2
+        assert UiV2.tokens() == dark
+        assert UiV2.measure_text("AB", 0u8, 2.0f32, GLYPH_FLAG_BOLD) == 28.0f32
+        assert UiV2.measure_text("\u{00A7}aHi", 0u8, 1.0f32, GLYPH_FLAG_RICH) == 12.0f32
+        assert UiV2.line_height(0u8, 2.0f32) == 18.0f32
+
+        let sr: Rect = rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+        let dr: Rect = rect(10.0f32, 10.0f32, 32.0f32, 32.0f32)
+        assert !UiV2.sprite(0u64, sr, dr, 0xFFFF_FFFFu32)
+        assert UiV2.sprite(42u64, sr, dr, 0xFFFF_FF00u32)
+        assert UiV2.sprite(42u64, sr, dr, 0xFFFF_FFFFu32)
+        UiV2.nine_slice(1u32, dr, 1.0f32, true, 0xFFFF_FFFFu32)
+        UiV2.tiled_sprite(2u32, dr, 12.0f32, true, 3.0f32, 0xFFFF_FFFFu32)
+
+        let ed: InputResult = UiV2.text_edit("ed.name", "init", "Name", 4u32, dr, EDIT_FLAG_BORDERLESS)
+        assert ed.value == "abcd" && ed.changed && ed.submitted && ed.hovered
+
+        let ro: InputResult = UiV2.text_edit("ed.ro", "keep", "", 8u32, dr, EDIT_FLAG_READ_ONLY)
+        assert ro.value == "keep" && !ro.changed
+
+        let se_dis: Interaction = UiV2.sense_ex("btn.dis", UiRole.Button, "Off", 0.0f32, false, false, dr)
+        assert !se_dis.hovered && !se_dis.clicked
+        let se_ok: Interaction = UiV2.sense_ex("btn.ok", UiRole.Button, "OK", 1.0f32, true, true, dr)
+        assert se_ok.hovered && se_ok.clicked
+
+        UiV2.push_clip(rect(0.0f32, 0.0f32, 10.0f32, 10.0f32))
+        assert !UiV2.hit_test(dr)
+        UiV2.push_layer(UiLayer.Popover)
+        assert UiV2.hit_test(dr)
+        UiV2.pop_layer()
+        assert !UiV2.hit_test(dr)
+        UiV2.pop_clip()
+        assert UiV2.hit_test(dr)
+
+        let ghost_item: ItemView = item_view_empty()
+        let act: SlotAction = UiV2.slot_ex("sl.ghost", ghost_item, dr, SLOT_FLAG_GHOST | SLOT_FLAG_NO_HOVER_PUBLISH)
+        assert act == SlotAction.QuickCraft { drag_mode: 1u8, slot_count: 3u8 }
+
+        UiV2.r#region("jei.panel", rect(100.0f32, 0.0f32, 80.0f32, 200.0f32), true)
+        let ex: [Rect; 4] = [rect(0.0f32, 0.0f32, 0.0f32, 0.0f32); 4]
+        assert UiV2.exclusions(mut ex) == 1u32 && ex[0u64].x == 100.0f32
+
+        let dp: DragPayload = DragPayload { kind: DRAG_KIND_ITEM, key: iron.bits, meta_hash: 99u64, amount: 8i64 }
+        assert drag_payload_is_empty(UiV2.drag_payload())
+        UiV2.set_drag_payload(dp)
+        assert UiV2.drag_payload() == dp
+        let ds: [u32; 4] = [0u32; 4]
+        assert UiV2.drag_slots(mut ds) == 2u32 && ds[0u64] == 0u32 && ds[1u64] == 4u32
+
+        let (av, _ai): (f32, Interaction) = UiV2.drag_axis("ax.vol", "Vol", 0.0f32, 0.0f32, 1.0f32, 0.25f32, false, dr)
+        assert av == 0.25f32
+
+        let tt_r: Rect = UiV2.begin_tooltip("tt.1", 60.0f32, 24.0f32)
+        assert tt_r.w == 60.0f32 && tt_r.h == 24.0f32
+        UiV2.pop_layer()
+        UiV2.tooltip("tt.2", "Line 1\nLine two")
+
+        // GpuV2
+        let mid: u32 = GpuV2.mesh_register(0xCAFEu64)
+        assert mid != 0u32 && GpuV2.mesh_register(0xCAFEu64) == mid
+        let bad_bones: [f32; 4] = [0.0f32; 4]
+        let ok_bones: [f32; 12] = [1.0f32; 12]
+        assert !GpuV2.bones_upload(0u16, bad_bones)
+        assert GpuV2.bones_upload(0u16, ok_bones)
+        let ok_parts: [u8; 32] = [0u8; 32]
+        assert GpuV2.particles_draw(1u8, ok_parts)
+        GpuV2.set_camera(true, 1.0f64, 2.0f64, 3.0f64, 45.0f32, -10.0f32)
+        GpuV2.set_fov(0.5f32)
+        assert GpuV2.tex_destroy(tid)
+        assert !GpuV2.tex_destroy(tid)
+        let seg: [BeamSegment; 1] = [BeamSegment {
+            rel_start: [0.0f32, 0.0f32, 0.0f32]
+            width: 0.1f32
+            rel_end: [1.0f32, 0.0f32, 0.0f32]
+            glow_or_dash: 1.0f32
+            rgba_start: 0xFF00_00FFu32
+            rgba_end: 0x00FF_00FFu32
+            uv_flags: [0u16, 0u16, 0u16, 0u16]
+        }]
+        GpuV2.line_draw(seg, false)
+        GpuV2.beam_draw(seg, true)
+
+        // WorldWrite + WorldRead
+        WorldWrite.set_block(0i32, 2i32, 64i32, 0i32, 12u32)
+        assert WorldRead.get_block(0i32, 2i32, 64i32, 0i32) == 12u32
+        WorldWrite.fill_box(0i32, 0i32, 10i32, 0i32, 1i32, 10i32, 1i32, 3u32)
+        assert WorldRead.get_block(0i32, 1i32, 10i32, 1i32) == 3u32
+        assert WorldRead.is_loaded(0i32, 1i32, -1i32)
+        assert !WorldRead.is_loaded(0i32, 9i32, 9i32)
+        assert WorldRead.biome_at(0i32, 2i32, 64i32, 0i32) == 5u32
+        assert WorldRead.redstone_get(0i32, 2i32, 64i32, 0i32) == 11u8
+        assert WorldRead.light_at(0i32, 2i32, 64i32, 0i32) == (7u8, 14u8)
+        assert WorldRead.sees_sky(0i32, 2i32, 64i32, 0i32)
+        assert WorldRead.raycast(0i32, Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 8.0f32) is .Some(_)
+
+        let mob: ai.EntityId = WorldWrite.spawn_entity(9u32, 0i32, Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }, 0.3f32, 1.8f32, 20.0f32)
+        let qbuf: [ai.EntityId; 8] = [ai.ENTITY_NULL; 8]
+        assert WorldRead.entity_query_box(0i32, Vec3d { x: -2.0f64, y: 60.0f64, z: -2.0f64 }, Vec3d { x: 2.0f64, y: 70.0f64, z: 2.0f64 }, mut qbuf) >= 2u32
+        let p_dmg: DamageEvent = WorldWrite.apply_damage(p_ent, 1u64, 6.0f32, mob)
+        assert !p_dmg.cancelled && p_dmg.mitigated > 0.0f32
+        let m_dmg: DamageEvent = WorldWrite.apply_damage(mob, 1u64, 4.0f32, p_ent)
+        assert !m_dmg.cancelled && m_dmg.final_damage == 4.0f32
+        assert WorldWrite.apply_damage(ai.ENTITY_NULL, 1u64, 4.0f32, p_ent).cancelled
+
+        let plist: [u32; 4] = [0u32; 4]
+        assert WorldRead.player_list(mut plist) == 1u32 && plist[0u64] == 1u32
+        let sh: StackHandle = StackHandle { key: iron, amount: 16i64, aux_val: 7u64 }
+        assert WorldWrite.set_player_slot(1u32, 2u16, sh)
+        assert WorldRead.player_slot_get(1u32, 2u16) == sh
+        assert WorldWrite.set_carried(1u32, sh)
+        let drop_id: ai.EntityId = WorldWrite.drop_item(0i32, Vec3d { x: 0.0f64, y: 65.0f64, z: 0.0f64 }, resource.stack_new(iron, 4i64))
+        assert !ai.EntityId.is_null(drop_id)
+        let tr: TransferResult = WorldWrite.storage_transfer(0i32, 2i32, 64i32, 0i32, 0u8, iron, 10i64, false)
+        assert tr.moved == 10i64 && tr.remaining == 0i64
+        let ps: StackHandle = WorldRead.port_slot_get(0i32, 2i32, 64i32, 0i32, 0u8, 0u16)
+        assert ps.key == iron && ps.amount == 10i64
+        WorldWrite.play_sound(77u64, 1u64, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 1.0f32, 1.0f32, 0u16)
+        WorldWrite.mark_section_dirty(0i32, 1i32, 4i32, 0i32)
+        assert WorldWrite.open_screen(1u32, 3u16, 0i32, 2i32, 64i32, 0i32)
+    }
+
+    // Zero-alpha sprite must NOT have been pushed.
+    let counts_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.sprite_draws.len() == 1u64
+            && st.nine_slice_draws.len() == 1u64
+            && st.tiled_draws.len() == 1u64
+            && st.bone_uploads.len() == 1u64
+            && st.particle_draws.len() == 1u64
+            && st.volumetric_beams.len() == 1u64
+            && st.beam_draws.len() == 1u64
+            && st.tooltips.len() == 2u64
+            && st.sounds.len() == 1u64
+            && st.dirty_chunks.len() == 1u64
+    })
+    assert counts_ok
+}
+
+// ---------------------------------------------------------------------------
+// 4. VtableCallCtx, OP_* tables, and LE codec round-trips + zero-alloc check
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_codec_smoke() -> bool {
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64
+        host_ctx: 0x2000u64
+        mod_slot: 3u32
+        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_WRITE
+    }
+    if vtable_call_ctx_check(ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) != abi_vtable.SVC_ERR_OK {
+        return false
+    }
+    if vtable_call_ctx_check(ctx, abi_vtable.SVC_ADMIN, OP_ADMIN_EXEC_CMD) != abi_vtable.SVC_ERR_DENIED {
+        return false
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    if !encode_set_block_req(mut buf, -1i32, 10i32, 64i32, -20i32, 99u32) {
+        return false
+    }
+    let .Some((d, x, y, z, st)) = decode_set_block_req(buf) else {
+        return false
+    }
+    d == -1i32 && x == 10i32 && y == 64i32 && z == -20i32 && st == 99u32
+}
+
+test "sdk_v2_vtable_ctx_opcodes_and_codecs" {
+    assert zero_alloc_codec_smoke()
+
+    // VtableCallCtx routing and abi_vtable offset parity across all 11 services.
+    let vt: abi_vtable.MarrowServiceVtable = abi_vtable.vtable_empty()
+    vt.mod_slot = 5u32
+    vt.host_ctx = 0xDEAD_BEEFu64
+    vt.granted_caps = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_DATA
+    let ctx: VtableCallCtx = vtable_call_ctx_from_vtable(0x4000u64, vt)
+    assert vtable_call_ctx_allows(ctx, abi_vtable.SVC_CORE)
+    assert vtable_call_ctx_allows(ctx, abi_vtable.SVC_UI)
+    assert vtable_call_ctx_allows(ctx, abi_vtable.SVC_DATA)
+    assert !vtable_call_ctx_allows(ctx, abi_vtable.SVC_ADMIN)
+    assert !vtable_call_ctx_allows(ctx, 11u32)
+
+    let null_ctx: VtableCallCtx = VtableCallCtx { vtable_addr: 0u64, host_ctx: 1u64, mod_slot: 0u32, granted_caps: abi_vtable.SVC_ALL_MASK }
+    assert vtable_call_ctx_check(null_ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) == abi_vtable.SVC_ERR_BAD_ARG
+    assert vtable_call_ctx_check(ctx, abi_vtable.SVC_CORE, OP_UI_VIEWPORT) == abi_vtable.SVC_ERR_UNKNOWN_OP
+    assert vtable_call_ctx_check(ctx, abi_vtable.SVC_CORE, 0x0000u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
+    assert vtable_call_ctx_check(ctx, 99u32, OP_CORE_TICK) == abi_vtable.SVC_ERR_UNKNOWN_OP
+
+    let svc: u32 = 0u32
+    while svc < abi_vtable.SVC_COUNT {
+        let .Some(off) = vtable_call_ctx_slot_offset(svc) else { assert false; break }
+        assert off == abi_vtable.VTABLE_OFF_FN_CORE_CALL + svc.to_u64() * 8u64
+        let cnt: u32 = op_count_for_service(svc)
+        assert cnt > 0u32
+        let lo: u32 = 1u32
+        while lo <= cnt {
+            let op: u32 = (svc << 8u32) | lo
+            assert op_service_id(op) == svc
+            assert op_local_index(op) == lo
+            assert op_is_valid(svc, op)
+            lo += 1u32
+        }
+        assert !op_is_valid(svc, (svc << 8u32) | (cnt + 1u32))
+        svc += 1u32
+    }
+    assert vtable_call_ctx_slot_offset(abi_vtable.SVC_COUNT).is_none()
+
+    // Fixed-layout round-trips and truncation rejection.
+    let buf: [u8; 160] = [0u8; 160]
+    let tiny: [u8; 2] = [0u8; 2]
+
+    assert encode_vtable_ctx(mut buf, ctx) && decode_vtable_ctx(buf) == .Some(ctx)
+    assert !encode_vtable_ctx(mut tiny, ctx) && decode_vtable_ctx(tiny).is_none()
+
+    assert encode_call_header(mut buf, abi_vtable.SVC_NET, OP_NET_SEND_SERVER, 64u32)
+    assert decode_call_header(buf) == .Some((abi_vtable.SVC_NET, OP_NET_SEND_SERVER, 64u32))
+
+    let pr: prim.Rect = rect_to_prim(rect(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    let mr: Rect = rect_from_prim(pr)
+    assert encode_rect(mut buf, mr)
+    let .Some(dr) = decode_rect(buf) else { assert false; return }
+    assert dr.x == 1.0f32 && dr.y == 2.0f32 && dr.w == 3.0f32 && dr.h == 4.0f32
+
+    let mi: ModInfo = ModInfo { slot: 2u32, caps_mask: 0xAAu64, hooks_mask: 0xBBu64, traps: 3u32, enabled: true, last_us: 99u32 }
+    assert encode_mod_info(mut buf, mi) && decode_mod_info(buf) == .Some(mi)
+
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(0x1122_3344_5566_7788u64), amount: -42i64, aux_val: 7u64 }
+    assert encode_stack_handle(mut buf, sh) && decode_stack_handle(buf) == .Some(sh)
+
+    let tr: TransferResult = TransferResult { moved: -5i64, remaining: -3i64, simulated: true }
+    assert encode_transfer_result(mut buf, tr) && decode_transfer_result(buf) == .Some(tr)
+
+    let inter: Interaction = Interaction { hovered: true, held: false, clicked: true, right_clicked: false, double_clicked: true, focused: true, hover_ms: 450u32 }
+    assert encode_interaction(mut buf, inter) && decode_interaction(buf) == .Some(inter)
+
+    let dp: DragPayload = DragPayload { kind: DRAG_KIND_FLUID, key: 77u64, meta_hash: 88u64, amount: 1000i64 }
+    assert encode_drag_payload(mut buf, dp) && decode_drag_payload(buf) == .Some(dp)
+
+    let qc: SlotAction = SlotAction.QuickCraft { drag_mode: 2u8, slot_count: 5u8 }
+    assert encode_slot_action(mut buf, qc) && decode_slot_action(buf) == .Some(qc)
+    assert encode_slot_action(mut buf, SlotAction.PickupAllMatching) && decode_slot_action(buf) == .Some(SlotAction.PickupAllMatching)
+    assert encode_slot_action(mut buf, SlotAction.HotbarSwap { bar_slot: 4u8 }) && decode_slot_action(buf) == .Some(SlotAction.HotbarSwap { bar_slot: 4u8 })
+    let bad_sa: [u8; 4] = [99u8, 0u8, 0u8, 0u8]
+    assert decode_slot_action(bad_sa).is_none()
+
+    let hit: BlockHit = BlockHit { dim: -1i32, x: 3i32, y: 40i32, z: -9i32, face: 2u8, block_id: 55u32, hit_pos: Vec3d { x: 3.5f64, y: 40.25f64, z: -9.0f64 }, dist: 4.5f32 }
+    assert encode_block_hit(mut buf, hit)
+    let .Some(dh) = decode_block_hit(buf) else { assert false; return }
+    assert dh.dim == -1i32 && dh.block_id == 55u32 && dh.face == 2u8 && dh.dist == 4.5f32
+
+    let tok: theme.ThemeTokens = theme.vanilla_dark()
+    assert encode_theme_tokens(mut buf, tok) && decode_theme_tokens(buf) == .Some(tok)
+
+    let st_req: StorageTransferReq = StorageTransferReq { dim: 0i32, x: 1i32, y: 2i32, z: 3i32, face: 4u8, simulate: true, key: sh.key, signed_delta: -64i64 }
+    assert encode_storage_transfer_req(mut buf, st_req) && decode_storage_transfer_req(buf) == .Some(st_req)
+
+    assert encode_fill_box_req(mut buf, 1i32, -2i32, 0i32, -3i32, 4i32, 5i32, 6i32, 8u32)
+    assert decode_fill_box_req(buf) == .Some(FillBoxReq { dim: 1i32, x0: -2i32, y0: 0i32, z0: -3i32, x1: 4i32, y1: 5i32, z1: 6i32, state_id: 8u32 })
+
+    assert encode_open_screen_req(mut buf, 7u32, 12u16, -1i32, 4i32, 65i32, 9i32)
+    let .Some((os_p, os_s, os_d, os_x, os_y, os_z)) = decode_open_screen_req(buf) else { assert false; return }
+    assert os_p == 7u32 && os_s == 12u16 && os_d == -1i32 && os_x == 4i32 && os_y == 65i32 && os_z == 9i32
+
+    assert encode_def_lookup_req(mut buf, 3u8, 0xABCDu64)
+    assert decode_def_lookup_req(buf) == .Some((3u8, 0xABCDu64))
+
+    // Variable-length round-trips and malformed input rejection.
+    let log_b: Vec<u8> = encode_log_req(LogLevel.Error, "boom")
+    assert decode_log_req(log_b.view_of()) == .Some((LogLevel.Error, "boom"))
+    let bad_log: [u8; 5] = [9u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_log_req(bad_log).is_none()
+
+    let cp_b: Vec<u8> = encode_channel_payload_req(999u64, "xyz")
+    let .Some((rch, rpl)) = decode_channel_payload_req(cp_b.view_of()) else { assert false; return }
+    assert rch == 999u64 && rpl.len() == 3u64 && rpl[1u64] == 'y'
+
+    let sp_b: Vec<u8> = encode_str_pair_req("k1", "v1")
+    assert decode_str_pair_req(sp_b.view_of()) == .Some(("k1", "v1"))
+
+    let ir: InputResult = InputResult { value: "hi", changed: true, submitted: false, focused: true, hovered: false, right_clicked: true, double_clicked: false }
+    let ir_b: Vec<u8> = encode_input_result(ir)
+    let .Some(dir) = decode_input_result(ir_b.view_of()) else { assert false; return }
+    assert dir.value == "hi" && dir.changed && !dir.submitted && dir.focused && dir.right_clicked
+
+    let nr_none: Vec<u8> = encode_net_recv_resp(.None, "")
+    assert decode_net_recv_resp(nr_none.view_of()) is .Some(.None)
+    let nr_some: Vec<u8> = encode_net_recv_resp(.Some((4u32, 10u32)), "ab")
+    let .Some(.Some((sid, tlen, nbytes))) = decode_net_recv_resp(nr_some.view_of()) else { assert false; return }
+    assert sid == 4u32 && tlen == 10u32 && nbytes.len() == 2u64
+    let bad_nr: [u8; 1] = [7u8]
+    assert decode_net_recv_resp(bad_nr).is_none()
+
+    // Remaining fixed scalar and request codecs.
+    assert encode_u32_resp(mut buf, 123u32) && decode_u32_resp(buf) == .Some(123u32)
+    assert encode_i32_resp(mut buf, -456i32) && decode_i32_resp(buf) == .Some(-456i32)
+    assert encode_u64_resp(mut buf, 0xF00D_CAFEu64) && decode_u64_resp(buf) == .Some(0xF00D_CAFEu64)
+    assert encode_i64_resp(mut buf, -999_999i64) && decode_i64_resp(buf) == .Some(-999_999i64)
+    assert encode_f32_resp(mut buf, 2.5f32) && decode_f32_resp(buf) == .Some(2.5f32)
+    assert encode_bool_resp(mut buf, true) && decode_bool_resp(buf) == .Some(true)
+    assert encode_bool_resp(mut buf, false) && decode_bool_resp(buf) == .Some(false)
+    assert encode_f32_pair(mut buf, 1.25f32, -3.5f32) && decode_f32_pair(buf) == .Some((1.25f32, -3.5f32))
+    let v3: Vec3d = Vec3d { x: -1.5f64, y: 64.0f64, z: 3.25f64 }
+    assert encode_vec3d(mut buf, v3)
+    let .Some(dv3) = decode_vec3d(buf) else { assert false; return }
+    assert dv3.x == -1.5f64 && dv3.y == 64.0f64 && dv3.z == 3.25f64
+    let dev: DamageEvent = DamageEvent { target: ai.EntityId { bits: 5u64 }, attacker: ai.EntityId { bits: 9u64 }, damage_type: 2u64, amount: 8.0f32, mitigated: 3.0f32, final_damage: 5.0f32, cancelled: false }
+    assert encode_damage_event(mut buf, dev)
+    let .Some(ddev) = decode_damage_event(buf) else { assert false; return }
+    assert ddev.target.bits == 5u64 && ddev.final_damage == 5.0f32 && !ddev.cancelled
+    assert encode_block_pos_req(mut buf, 1i32, -2i32, 3i32, -4i32) && decode_block_pos_req(buf) == .Some((1i32, -2i32, 3i32, -4i32))
+    assert encode_chunk_pos_req(mut buf, -1i32, 7i32, -8i32) && decode_chunk_pos_req(buf) == .Some((-1i32, 7i32, -8i32))
+    assert encode_raycast_req(mut buf, 0i32, v3, Vec3d { x: 0.0f64, y: 1.0f64, z: 0.0f64 }, 16.0f32)
+    let .Some((rd, ro, rdir, rdist)) = decode_raycast_req(buf) else { assert false; return }
+    assert rd == 0i32 && ro.y == 64.0f64 && rdir.y == 1.0f64 && rdist == 16.0f32
+    assert encode_set_camera_req(mut buf, true, 1.0f64, 2.0f64, 3.0f64, 90.0f32, -45.0f32)
+    let .Some((ca, cp, cy, cpi)) = decode_set_camera_req(buf) else { assert false; return }
+    assert ca && cp.z == 3.0f64 && cy == 90.0f32 && cpi == -45.0f32
+    assert encode_weather_req(mut buf, 0i32, 0.5f32, 0.25f32)
+    let .Some((wd, wr, wt)) = decode_weather_req(buf) else { assert false; return }
+    assert wd == 0i32 && wr == 0.5f32 && wt == 0.25f32
+    assert encode_set_time_req(mut buf, -1i32, 24000i64) && decode_set_time_req(buf) == .Some((-1i32, 24000i64))
+    assert encode_ui_sprite_req(mut buf, 77u64, mr, dr, 0x1122_3344u32)
+    let .Some((sk, _, _, st)) = decode_ui_sprite_req(buf) else { assert false; return }
+    assert sk == 77u64 && st == 0x1122_3344u32
+    assert encode_ui_nine_slice_req(mut buf, 3u32, mr, 2.0f32, true, 0xFFFF_FFFFu32)
+    let .Some((nid, _, nsc, ntc, nt)) = decode_ui_nine_slice_req(buf) else { assert false; return }
+    assert nid == 3u32 && nsc == 2.0f32 && ntc && nt == 0xFFFF_FFFFu32
+    assert encode_ui_tiled_req(mut buf, 4u32, mr, 10.0f32, true, 2.0f32, 0xAABB_CCDDu32)
+    let .Some((tid2, _, tfp, tv, tsy, tt2)) = decode_ui_tiled_req(buf) else { assert false; return }
+    assert tid2 == 4u32 && tfp == 10.0f32 && tv && tsy == 2.0f32 && tt2 == 0xAABB_CCDDu32
+}

@@ -288,12 +288,79 @@ pub struct MeshDrawCall {
     pub instances: Vec<MeshInstance>
 }
 
-/// Recorded 3D beam/wireframe draw batch emitted via `Gpu.line_draw`.
+/// Recorded 3D beam/wireframe draw batch emitted via `Gpu.line_draw` or `GpuV2.beam_draw`.
 pub struct BeamDrawCall {
     /// Copied beam segment records.
     pub segments: Vec<BeamSegment>
     /// True when additive HDR blending was requested.
     pub additive: bool
+}
+
+/// Recorded sub-rectangle sprite draw emitted via `UiV2.sprite`.
+@derive(Copy)
+pub struct SpriteDraw {
+    /// Hash or atlas key identifying the source sprite.
+    pub sprite_key: u64
+    /// Source rectangle inside the sprite sheet in pixels.
+    pub src: Rect
+    /// Destination rectangle in logical GUI coordinates.
+    pub dst: Rect
+    /// Packed `0xRRGGBBAA` tint multiplier.
+    pub tint: u32
+    /// Z-layer active when the sprite was recorded.
+    pub layer: UiLayer
+}
+
+/// Recorded 9-slice draw emitted via `UiV2.nine_slice`.
+@derive(Copy)
+pub struct NineSliceDraw {
+    /// Numeric sprite atlas identifier.
+    pub sprite_id: u32
+    /// Destination rectangle in logical GUI coordinates.
+    pub bounds: Rect
+    /// Pixel scale multiplier applied to the 9-slice borders.
+    pub scale: f32
+    /// True when the center region tiles instead of stretching.
+    pub tile_center: bool
+    /// Packed `0xRRGGBBAA` tint multiplier.
+    pub tint: u32
+    /// Z-layer active when the 9-slice was recorded.
+    pub layer: UiLayer
+}
+
+/// Recorded tiled sprite draw emitted via `UiV2.tiled_sprite`.
+@derive(Copy)
+pub struct TiledDraw {
+    /// Numeric sprite atlas identifier.
+    pub sprite_id: u32
+    /// Destination rectangle in logical GUI coordinates.
+    pub bounds: Rect
+    /// Active filled span in logical pixels.
+    pub fill_px: f32
+    /// True when the fill progresses vertically.
+    pub vertical: bool
+    /// Vertical UV scroll offset in logical pixels.
+    pub scroll_y: f32
+    /// Packed `0xRRGGBBAA` tint multiplier.
+    pub tint: u32
+    /// Z-layer active when the tiled sprite was recorded.
+    pub layer: UiLayer
+}
+
+/// Recorded skeletal bone palette upload emitted via `GpuV2.bones_upload`.
+pub struct BoneUpload {
+    /// Starting bone matrix index in the GPU palette.
+    pub first_bone: u16
+    /// Copied 3x4 row-major float matrix components.
+    pub mats_3x4: Vec<f32>
+}
+
+/// Recorded particle instance batch emitted via `GpuV2.particles_draw`.
+pub struct ParticleDrawBatch {
+    /// Blend mode selector (`0` alpha, `1` additive).
+    pub blend: u8
+    /// Copied tightly packed 32-byte particle instance records.
+    pub instances_32b: Vec<u8>
 }
 
 /// Sparse per-dimension block, redstone, biome, light, forced-chunk, and weather state.
@@ -310,6 +377,8 @@ pub struct DimWorld {
     pub lights: Map<u64, u8>
     /// Set of force-loaded chunk keys (`pack_chunk_pos(cx, cz)`).
     pub forced_chunks: Set<u64>
+    /// Set of explicitly loaded chunk keys (`pack_chunk_pos(cx, cz)`) queried by `WorldRead.is_loaded`.
+    pub loaded_chunks: Set<u64>
     /// True when `rain` and `thunder` override `SimState`'s global defaults for this dimension.
     pub has_weather_override: bool
     /// Per-dimension rain intensity in `[0.0, 1.0]`.
@@ -331,6 +400,7 @@ pub fn DimWorld.new(dim: i32) -> DimWorld {
         biomes: Map.new<u64, u32>()
         lights: Map.new<u64, u8>()
         forced_chunks: Set.new<u64>()
+        loaded_chunks: Set.new<u64>()
         has_weather_override: false
         rain: 0.0f32
         thunder: 0.0f32
@@ -702,6 +772,40 @@ pub struct SimState {
     pub locale: Map<u64, Vec<u8>>
     /// Tagged binary subtables mapping `fourcc` to raw byte payloads.
     pub bin_subtables: Map<u32, Vec<u8>>
+
+    // --- V2 additive simulation fields ---
+    /// Bitmask of `abi_vtable.SVC_BIT_*` capabilities advertised by `Core.host_caps_mask`.
+    pub host_caps_mask: u64
+    /// Deterministic host PRNG seed returned by `Core.rng_seed`.
+    pub rng_seed: u64
+    /// Recorded server broadcast messages emitted via `Admin.broadcast`.
+    pub broadcasts: Vec<str>
+    /// Active UI theme tokens returned by `UiV2.tokens`.
+    pub theme_tokens: theme.ThemeTokens
+    /// Recorded sub-rectangle sprite draws emitted via `UiV2.sprite` (cleared on frame advance).
+    pub sprite_draws: Vec<SpriteDraw>
+    /// Recorded 9-slice draws emitted via `UiV2.nine_slice` (cleared on frame advance).
+    pub nine_slice_draws: Vec<NineSliceDraw>
+    /// Recorded tiled sprite draws emitted via `UiV2.tiled_sprite` (cleared on frame advance).
+    pub tiled_draws: Vec<TiledDraw>
+    /// Active cross-mod drag-and-drop payload exposed by `UiV2.drag_payload`.
+    pub drag_payload: DragPayload
+    /// Visited slot IDs returned by `UiV2.drag_slots`.
+    pub drag_slots: Vec<u32>
+    /// Synthetic text-edit widget IDs that submit on the current frame (cleared on frame advance).
+    pub submitted_inputs: Set<str>
+    /// Recorded skeletal bone palette uploads emitted via `GpuV2.bones_upload` (cleared on frame advance).
+    pub bone_uploads: Vec<BoneUpload>
+    /// Recorded particle batches emitted via `GpuV2.particles_draw` (cleared on frame advance).
+    pub particle_draws: Vec<ParticleDrawBatch>
+    /// Recorded volumetric beam draw batches emitted via `GpuV2.beam_draw` (cleared on frame advance).
+    pub volumetric_beams: Vec<BeamDrawCall>
+    /// Set to `true` by `Save.mark_dirty` and `Save.save_blob`.
+    pub save_dirty: bool
+    /// Optional definition ID overrides populated via `sim_register_def`.
+    pub def_ids: Map<u64, u32>
+    /// Optional canonical definition hash map keyed by `(table_idx.to_u64() << 32) | def_id.to_u64()`.
+    pub canonical_hashes: Map<u64, u64>
 }
 
 /// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
@@ -799,6 +903,23 @@ pub fn SimState.new() -> SimState {
         recipe_count: 0u32
         locale: Map.new<u64, Vec<u8>>()
         bin_subtables: Map.new<u32, Vec<u8>>()
+
+        host_caps_mask: abi_vtable.SVC_ALL_MASK
+        rng_seed: prim.CANONICAL_SEED
+        broadcasts: Vec.new<str>()
+        theme_tokens: theme.vanilla_light()
+        sprite_draws: Vec.new<SpriteDraw>()
+        nine_slice_draws: Vec.new<NineSliceDraw>()
+        tiled_draws: Vec.new<TiledDraw>()
+        drag_payload: drag_payload_none()
+        drag_slots: Vec.new<u32>()
+        submitted_inputs: Set.new<str>()
+        bone_uploads: Vec.new<BoneUpload>()
+        particle_draws: Vec.new<ParticleDrawBatch>()
+        volumetric_beams: Vec.new<BeamDrawCall>()
+        save_dirty: false
+        def_ids: Map.new<u64, u32>()
+        canonical_hashes: Map.new<u64, u64>()
     }
 }
 
@@ -2621,6 +2742,13 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.mesh_draws.clear()
         st.beam_draws.clear()
         st.dirty_chunks.clear()
+        st.sprite_draws.clear()
+        st.nine_slice_draws.clear()
+        st.tiled_draws.clear()
+        st.submitted_inputs = Set.new<str>()
+        st.bone_uploads.clear()
+        st.particle_draws.clear()
+        st.volumetric_beams.clear()
         st.scroll = 0.0f32
     })
 }

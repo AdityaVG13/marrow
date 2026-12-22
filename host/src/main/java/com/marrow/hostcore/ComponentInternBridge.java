@@ -1,0 +1,1739 @@
+package com.marrow.hostcore;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Bidirectional {@code meta_id (u32) <-> canonical MCP1 bytes} intern bridge
+ * matching {@code packages/game/component/{lib,intern}.blood} ({@code HJ-12}).
+ *
+ * <p>{@link #META_ID_EMPTY} ({@code 0}) permanently maps to the canonical
+ * 12-byte empty {@code "MCP1"} v1 header and consumes zero tracked entries or
+ * bytes. Non-zero entries are reference-counted with bounded capacity (default
+ * {@code 65,536} entries / {@code 16 MiB}) and LRU eviction of unreferenced
+ * ({@code refCount == 0}) entries. Referenced entries ({@code refCount > 0})
+ * are never silently evicted; inserts fail closed when pinned entries leave
+ * insufficient room.
+ *
+ * <p>JVM-originated IDs are allocated in {@code [1 .. 0x7FFFFFFF]} and optional
+ * 24-byte {@code "MCD1"} {@code PacketArena} delta frames are emitted to a
+ * {@link DeltaSink}. Blood-originated IDs (typically
+ * {@code [0x80000000 .. 0xFFFFFFFE]}) are imported via
+ * {@link #applyInternDelta(byte[], int, int)} or
+ * {@link #insertWithId(int, byte[], int, int)}.
+ */
+public final class ComponentInternBridge {
+    /** Canonical intern handle representing an empty component patch. */
+    public static final int META_ID_EMPTY = 0;
+    /** Reserved sentinel returned on invalid lookup, codec, or capacity failure ({@code 0xFFFFFFFF}). */
+    public static final int META_ID_INVALID = 0xFFFFFFFF;
+
+    /** Lowest JVM-originated {@code meta_id} ({@code 1}). */
+    public static final int JVM_META_ID_MIN = 1;
+    /** Highest JVM-originated {@code meta_id} ({@code 0x7FFFFFFF}). */
+    public static final int JVM_META_ID_MAX = 0x7FFFFFFF;
+    /** Lowest Blood-originated {@code meta_id} ({@code 0x80000000}). */
+    public static final int BLOOD_META_ID_MIN = 0x80000000;
+    /** Highest Blood-originated {@code meta_id} ({@code 0xFFFFFFFE}). */
+    public static final int BLOOD_META_ID_MAX = 0xFFFFFFFE;
+
+    /** Little-endian magic word {@code "MCP1"} ({@code [0x4D, 0x43, 0x50, 0x31]}). */
+    public static final int PATCH_MAGIC = 0x3150434D;
+    /** Current binary {@code "MCP1"} wire format version. */
+    public static final int PATCH_VERSION = 1;
+    /** Fixed byte length of a binary {@code "MCP1"} patch header. */
+    public static final int PATCH_HEADER_BYTES = 12;
+    /** Fixed byte length of each per-entry header inside {@code "MCP1"}. */
+    public static final int PATCH_ENTRY_HEADER_BYTES = 16;
+    /** Entry flag marking a {@code !minecraft:...} component removal tombstone. */
+    public static final int ENTRY_FLAG_REMOVED = 1;
+    /** Mask of reserved entry flag bits that must remain zero. */
+    public static final int ENTRY_FLAG_RESERVED_MASK = 0xFE;
+
+    /** Maximum encoded byte length accepted for one {@code "MCP1"} patch ({@code 1 MiB}). */
+    public static final int MAX_PATCH_BYTES = 1_048_576;
+    /** Maximum number of entries permitted in one {@code "MCP1"} patch. */
+    public static final int MAX_PATCH_ENTRIES = 1024;
+    /** Maximum UTF-8 byte length permitted for one component {@code key_id}. */
+    public static final int MAX_KEY_BYTES = 1024;
+    /** Maximum payload byte length permitted for one component entry. */
+    public static final int MAX_PAYLOAD_BYTES =
+            MAX_PATCH_BYTES - PATCH_HEADER_BYTES - PATCH_ENTRY_HEADER_BYTES - 1;
+    /** Maximum number of lore lines accepted by {@link #decodeLorePayload(byte[])}. */
+    public static final int MAX_LORE_LINES = 1024;
+    /** Maximum number of enchantments accepted by {@link #decodeEnchantmentsPayload(byte[])}. */
+    public static final int MAX_ENCHANTMENTS = 256;
+
+    /** Default maximum number of live non-empty interned entries. */
+    public static final int DEFAULT_MAX_ENTRIES = 65_536;
+    /** Default maximum total canonical bytes stored across live entries ({@code 16 MiB}). */
+    public static final long DEFAULT_MAX_BYTES = 16_777_216L;
+
+    /** Little-endian magic word {@code "MCD1"} ({@code [0x4D, 0x43, 0x44, 0x31]}). */
+    public static final int DELTA_MAGIC = 0x3144434D;
+    /** Current {@code PacketArena} intern delta frame wire version. */
+    public static final int DELTA_VERSION = 1;
+    /** Fixed byte length of an {@code "MCD1"} intern delta frame header. */
+    public static final int DELTA_HEADER_BYTES = 24;
+    /** Maximum payload length carried by one {@code wire.PacketArena} frame. */
+    public static final int PACKET_MAX_PAYLOAD_BYTES = 130_800;
+    /** Maximum canonical {@code "MCP1"} payload length inside one {@code "MCD1"} frame. */
+    public static final int DELTA_MAX_PAYLOAD_BYTES = PACKET_MAX_PAYLOAD_BYTES - DELTA_HEADER_BYTES;
+    /** Canonical {@code PacketArena} channel name for intern delta frames. */
+    public static final String INTERN_DELTA_CHANNEL = "marrow:component_delta";
+
+    /** Canonical key for item damage ({@code minecraft:damage}). */
+    public static final String KEY_DAMAGE = "minecraft:damage";
+    /** Canonical key for max durability ({@code minecraft:max_damage}). */
+    public static final String KEY_MAX_DAMAGE = "minecraft:max_damage";
+    /** Canonical key for unbreakable marker ({@code minecraft:unbreakable}). */
+    public static final String KEY_UNBREAKABLE = "minecraft:unbreakable";
+    /** Canonical key for custom display name ({@code minecraft:custom_name}). */
+    public static final String KEY_CUSTOM_NAME = "minecraft:custom_name";
+    /** Canonical key for base item name ({@code minecraft:item_name}). */
+    public static final String KEY_ITEM_NAME = "minecraft:item_name";
+    /** Canonical key for tooltip lore ({@code minecraft:lore}). */
+    public static final String KEY_LORE = "minecraft:lore";
+    /** Canonical key for active enchantments ({@code minecraft:enchantments}). */
+    public static final String KEY_ENCHANTMENTS = "minecraft:enchantments";
+    /** Canonical key for stored enchantments ({@code minecraft:stored_enchantments}). */
+    public static final String KEY_STORED_ENCHANTMENTS = "minecraft:stored_enchantments";
+    /** Canonical key for dyed leather color ({@code minecraft:dyed_color}). */
+    public static final String KEY_DYED_COLOR = "minecraft:dyed_color";
+    /** Canonical key for armor trim ({@code minecraft:trim}). */
+    public static final String KEY_TRIM = "minecraft:trim";
+    /** Canonical key for custom NBT data ({@code minecraft:custom_data}). */
+    public static final String KEY_CUSTOM_DATA = "minecraft:custom_data";
+    /** Canonical key for block entity NBT data ({@code minecraft:block_entity_data}). */
+    public static final String KEY_BLOCK_ENTITY_DATA = "minecraft:block_entity_data";
+    /** Canonical key for container contents ({@code minecraft:container}). */
+    public static final String KEY_CONTAINER = "minecraft:container";
+    /** Canonical key for Marrow energy ({@code marrow:energy}). */
+    public static final String KEY_ENERGY = "marrow:energy";
+    /** Canonical key for Marrow fluid ({@code marrow:fluid}). */
+    public static final String KEY_FLUID = "marrow:fluid";
+    /** Canonical key for custom model data ({@code minecraft:custom_model_data}). */
+    public static final String KEY_CUSTOM_MODEL_DATA = "minecraft:custom_model_data";
+    /** Canonical key for potion contents ({@code minecraft:potion_contents}). */
+    public static final String KEY_POTION_CONTENTS = "minecraft:potion_contents";
+    /** Canonical key for attribute modifiers ({@code minecraft:attribute_modifiers}). */
+    public static final String KEY_ATTRIBUTE_MODIFIERS = "minecraft:attribute_modifiers";
+
+    private static final int ENCH_KIND_NUMERIC = 0;
+    private static final int ENCH_KIND_NAMED = 1;
+    private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final byte[] EMPTY_PATCH_CANONICAL = new byte[] {
+        0x4D, 0x43, 0x50, 0x31, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+
+    private static final long XXH_P1 = 0x9E3779B185EBCA87L;
+    private static final long XXH_P2 = 0xC2B2AE3D27D4EB4FL;
+    private static final long XXH_P3 = 0x165667B19E3779F9L;
+    private static final long XXH_P4 = 0x85EBCA77C2B2AE63L;
+    private static final long XXH_P5 = 0x27D4EB2F165667C5L;
+
+    /** Canonical {@code xxh64} channel hash for {@link #INTERN_DELTA_CHANNEL}. */
+    public static final long INTERN_DELTA_CHANNEL_HASH = xxh64(INTERN_DELTA_CHANNEL);
+    /** Canonical {@code xxh64} hash of the 12-byte empty {@code "MCP1"} patch. */
+    public static final long EMPTY_PATCH_HASH = xxh64(EMPTY_PATCH_CANONICAL, 0, PATCH_HEADER_BYTES, 0L);
+
+    /**
+     * Pluggable adapter converting version-specific Minecraft item stacks
+     * ({@code 1.21.1}/{@code 26.1.2} {@code DataComponentPatch} or {@code 1.7.10}
+     * {@code damage + NBTTagCompound}) to and from canonical {@code "MCP1"} bytes.
+     *
+     * @param <S> host item stack type
+     */
+    public interface StackSerializer<S> {
+        /**
+         * Serializes {@code stack}'s metadata into canonical {@code "MCP1"} v1 bytes.
+         * Returning {@code null}, a zero-length array, or the 12-byte empty
+         * {@code "MCP1"} header maps to {@link #META_ID_EMPTY}.
+         */
+        byte[] encodeComponents(S stack);
+
+        /**
+         * Reconstructs a host item stack for {@code itemHash} and {@code count}
+         * with {@code canonicalMcp1} applied. Never called for an unknown
+         * {@code metaId}. Return {@code null} if reconstruction fails.
+         */
+        S decodeStack(long itemHash, int count, int metaId, byte[] canonicalMcp1);
+    }
+
+    /**
+     * Receives freshly encoded {@code "MCD1"} delta frames whenever a new
+     * JVM-originated {@code meta_id} is allocated. Implementations must be
+     * non-blocking and must not re-enter this {@code ComponentInternBridge}.
+     */
+    public interface DeltaSink {
+        /**
+         * Pushes one {@code "MCD1"} frame on {@code channelHash}. Returning
+         * {@code false} aborts and rolls back the new intern allocation.
+         */
+        boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length);
+    }
+
+    /** Immutable single component patch entry. */
+    public static final class ComponentEntry {
+        private final String keyId;
+        private final boolean removed;
+        private final byte[] payload;
+
+        private ComponentEntry(String keyId, boolean removed, byte[] payload) {
+            this.keyId = Objects.requireNonNull(keyId, "keyId");
+            this.removed = removed;
+            if (removed || payload == null || payload.length == 0) {
+                this.payload = EMPTY_BYTES;
+            } else {
+                this.payload = Arrays.copyOf(payload, payload.length);
+            }
+        }
+
+        /** Creates a present ({@code removed == false}) component entry. */
+        public static ComponentEntry present(String keyId, byte[] payload) {
+            return new ComponentEntry(keyId, false, payload);
+        }
+
+        /** Creates a removal tombstone ({@code removed == true}, empty payload). */
+        public static ComponentEntry removed(String keyId) {
+            return new ComponentEntry(keyId, true, EMPTY_BYTES);
+        }
+
+        /** Returns the namespaced component key string. */
+        public String keyId() {
+            return keyId;
+        }
+
+        /** Returns {@code true} when this entry is a component removal tombstone. */
+        public boolean isRemoved() {
+            return removed;
+        }
+
+        /** Returns a copy of the raw component payload bytes (empty when removed). */
+        public byte[] payload() {
+            return payload.length == 0 ? EMPTY_BYTES : Arrays.copyOf(payload, payload.length);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof ComponentEntry)) {
+                return false;
+            }
+            ComponentEntry other = (ComponentEntry) o;
+            return removed == other.removed
+                    && keyId.equals(other.keyId)
+                    && Arrays.equals(payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int h = keyId.hashCode();
+            h = 31 * h + (removed ? 1 : 0);
+            h = 31 * h + Arrays.hashCode(payload);
+            return h;
+        }
+    }
+
+    /** Immutable enchantment entry matching {@code component.EnchantmentEntry}. */
+    public static final class EnchantmentEntry {
+        private final boolean named;
+        private final int numericId;
+        private final String namedId;
+        private final int level;
+
+        private EnchantmentEntry(boolean named, int numericId, String namedId, int level) {
+            this.named = named;
+            this.numericId = numericId;
+            this.namedId = namedId;
+            this.level = level;
+        }
+
+        /** Creates a legacy numeric enchantment entry. */
+        public static EnchantmentEntry numeric(int numericId, int level) {
+            return new EnchantmentEntry(false, numericId, null, level);
+        }
+
+        /** Creates a namespaced string enchantment entry. */
+        public static EnchantmentEntry named(String namedId, int level) {
+            return new EnchantmentEntry(true, 0, Objects.requireNonNull(namedId, "namedId"), level);
+        }
+
+        /** Returns {@code true} for a named enchantment, {@code false} for numeric. */
+        public boolean isNamed() {
+            return named;
+        }
+
+        /** Returns the legacy numeric ID (only meaningful when {@link #isNamed()} is {@code false}). */
+        public int numericId() {
+            return numericId;
+        }
+
+        /** Returns the namespaced ID (only meaningful when {@link #isNamed()} is {@code true}). */
+        public String namedId() {
+            return namedId;
+        }
+
+        /** Returns the enchantment level. */
+        public int level() {
+            return level;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof EnchantmentEntry)) {
+                return false;
+            }
+            EnchantmentEntry other = (EnchantmentEntry) o;
+            return named == other.named
+                    && numericId == other.numericId
+                    && level == other.level
+                    && Objects.equals(namedId, other.namedId);
+        }
+
+        @Override
+        public int hashCode() {
+            int h = named ? 1 : 0;
+            h = 31 * h + numericId;
+            h = 31 * h + (namedId == null ? 0 : namedId.hashCode());
+            h = 31 * h + level;
+            return h;
+        }
+    }
+
+    /** Zero-copy view coordinates of a validated {@code "MCD1"} intern delta frame. */
+    public static final class DecodedDelta {
+        private final int metaId;
+        private final int payloadOffset;
+        private final int payloadLength;
+
+        DecodedDelta(int metaId, int payloadOffset, int payloadLength) {
+            this.metaId = metaId;
+            this.payloadOffset = payloadOffset;
+            this.payloadLength = payloadLength;
+        }
+
+        /** Returns the unsigned 32-bit {@code meta_id}. */
+        public int metaId() {
+            return metaId;
+        }
+
+        /** Returns the starting offset of the canonical {@code "MCP1"} payload inside the source buffer. */
+        public int payloadOffset() {
+            return payloadOffset;
+        }
+
+        /** Returns the byte length of the canonical {@code "MCP1"} payload. */
+        public int payloadLength() {
+            return payloadLength;
+        }
+    }
+
+    private static final class ByteSliceKey {
+        final byte[] data;
+        final int offset;
+        final int length;
+        final long xxh;
+        final int hashCode;
+
+        ByteSliceKey(byte[] data, int offset, int length, long xxh) {
+            this.data = data;
+            this.offset = offset;
+            this.length = length;
+            this.xxh = xxh;
+            this.hashCode = (int) (xxh ^ (xxh >>> 32));
+        }
+
+        boolean matches(byte[] other, int otherOff, int otherLen) {
+            if (length != otherLen) {
+                return false;
+            }
+            for (int i = 0; i < length; i++) {
+                if (data[offset + i] != other[otherOff + i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof ByteSliceKey)) {
+                return false;
+            }
+            ByteSliceKey other = (ByteSliceKey) o;
+            return xxh == other.xxh && matches(other.data, other.offset, other.length);
+        }
+
+        @Override
+        public int hashCode() {
+            return hashCode;
+        }
+    }
+
+    private static final class Entry {
+        final int metaId;
+        final byte[] canonical;
+        final long hash;
+        final ByteSliceKey key;
+        int refCount;
+        Entry lruPrev;
+        Entry lruNext;
+
+        Entry(int metaId, byte[] canonical, long hash, int refCount) {
+            this.metaId = metaId;
+            this.canonical = canonical;
+            this.hash = hash;
+            this.key = new ByteSliceKey(canonical, 0, canonical.length, hash);
+            this.refCount = refCount;
+        }
+    }
+
+    private static final class IndexedEntry {
+        final int origIndex;
+        final long keyHash;
+        final byte[] keyBytes;
+        final boolean removed;
+        final byte[] payload;
+
+        IndexedEntry(int origIndex, long keyHash, byte[] keyBytes, boolean removed, byte[] payload) {
+            this.origIndex = origIndex;
+            this.keyHash = keyHash;
+            this.keyBytes = keyBytes;
+            this.removed = removed;
+            this.payload = payload;
+        }
+    }
+
+    private static final Comparator<IndexedEntry> INDEXED_ENTRY_ORDER = new Comparator<IndexedEntry>() {
+        @Override
+        public int compare(IndexedEntry a, IndexedEntry b) {
+            int c = Long.compareUnsigned(a.keyHash, b.keyHash);
+            if (c != 0) {
+                return c;
+            }
+            c = compareUnsignedBytes(a.keyBytes, 0, a.keyBytes.length, b.keyBytes, 0, b.keyBytes.length);
+            if (c != 0) {
+                return c;
+            }
+            return Integer.compare(a.origIndex, b.origIndex);
+        }
+    };
+
+    private static final class IndexedEnchant {
+        final EnchantmentEntry entry;
+        final byte[] nameBytes;
+
+        IndexedEnchant(EnchantmentEntry entry, byte[] nameBytes) {
+            this.entry = entry;
+            this.nameBytes = nameBytes;
+        }
+    }
+
+    private static final Comparator<IndexedEnchant> INDEXED_ENCHANT_ORDER = new Comparator<IndexedEnchant>() {
+        @Override
+        public int compare(IndexedEnchant a, IndexedEnchant b) {
+            if (!a.entry.isNamed()) {
+                if (b.entry.isNamed()) {
+                    return -1;
+                }
+                int c = Integer.compare(a.entry.numericId(), b.entry.numericId());
+                return c != 0 ? c : Integer.compare(a.entry.level(), b.entry.level());
+            }
+            if (!b.entry.isNamed()) {
+                return 1;
+            }
+            int c = compareUnsignedBytes(a.nameBytes, 0, a.nameBytes.length, b.nameBytes, 0, b.nameBytes.length);
+            return c != 0 ? c : Integer.compare(a.entry.level(), b.entry.level());
+        }
+    };
+
+    private final Object lock = new Object();
+    private final int maxEntries;
+    private final long maxBytes;
+    private final HashMap<Integer, Entry> byId = new HashMap<Integer, Entry>();
+    private final HashMap<ByteSliceKey, Entry> byContent = new HashMap<ByteSliceKey, Entry>();
+    private DeltaSink deltaSink;
+    private Entry lruHead;
+    private Entry lruTail;
+    private int pinnedCount;
+    private int unreferencedCount;
+    private long liveBytes;
+    private long unreferencedBytes;
+    private int nextJvmId = JVM_META_ID_MIN;
+    private long evictedCount;
+
+    /** Creates a bridge with default limits ({@code 65,536} entries, {@code 16 MiB}) and no delta sink. */
+    public ComponentInternBridge() {
+        this(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, null);
+    }
+
+    /** Creates a bridge with default limits and the given {@link DeltaSink}. */
+    public ComponentInternBridge(DeltaSink deltaSink) {
+        this(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, deltaSink);
+    }
+
+    /** Creates a bridge enforcing {@code maxEntries} and {@code maxBytes}. */
+    public ComponentInternBridge(int maxEntries, long maxBytes) {
+        this(maxEntries, maxBytes, null);
+    }
+
+    /** Creates a bridge enforcing {@code maxEntries} and {@code maxBytes} with an optional {@link DeltaSink}. */
+    public ComponentInternBridge(int maxEntries, long maxBytes, DeltaSink deltaSink) {
+        if (maxEntries < 0) {
+            throw new IllegalArgumentException("maxEntries must be >= 0: " + maxEntries);
+        }
+        if (maxBytes < 0L) {
+            throw new IllegalArgumentException("maxBytes must be >= 0: " + maxBytes);
+        }
+        this.maxEntries = maxEntries;
+        this.maxBytes = maxBytes;
+        this.deltaSink = deltaSink;
+    }
+
+    /** Installs or replaces the {@link DeltaSink} notified on new JVM allocations. */
+    public void setDeltaSink(DeltaSink deltaSink) {
+        synchronized (lock) {
+            this.deltaSink = deltaSink;
+        }
+    }
+
+    /** Returns the configured maximum number of resident non-empty entries. */
+    public int maxEntries() {
+        return maxEntries;
+    }
+
+    /** Returns the configured maximum total canonical byte size across resident entries. */
+    public long maxBytes() {
+        return maxBytes;
+    }
+
+    /** Returns the total number of resident non-empty entries (pinned + unreferenced). */
+    public int size() {
+        synchronized (lock) {
+            return byId.size();
+        }
+    }
+
+    /** Returns the number of resident entries with {@code refCount > 0}. */
+    public int pinnedCount() {
+        synchronized (lock) {
+            return pinnedCount;
+        }
+    }
+
+    /** Returns the number of resident entries with {@code refCount == 0} eligible for LRU eviction. */
+    public int unreferencedCount() {
+        synchronized (lock) {
+            return unreferencedCount;
+        }
+    }
+
+    /** Returns the sum of canonical {@code "MCP1"} byte lengths across all resident entries. */
+    public long liveBytes() {
+        synchronized (lock) {
+            return liveBytes;
+        }
+    }
+
+    /** Returns total unreferenced entries evicted by capacity pressure or {@link #evictUnreferenced()}. */
+    public long evictedCount() {
+        synchronized (lock) {
+            return evictedCount;
+        }
+    }
+
+    /** Returns {@code true} when {@code metaId} resolves to a live entry ({@code 0} is always live). */
+    public boolean contains(int metaId) {
+        if (metaId == META_ID_EMPTY) {
+            return true;
+        }
+        if (metaId == META_ID_INVALID) {
+            return false;
+        }
+        synchronized (lock) {
+            return byId.containsKey(metaId);
+        }
+    }
+
+    /**
+     * Returns the current unsigned reference count of {@code metaId}, or {@code 0}
+     * for {@link #META_ID_EMPTY}, absent entries, or LRU-queued entries.
+     */
+    public int refCount(int metaId) {
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID) {
+            return 0;
+        }
+        synchronized (lock) {
+            Entry e = byId.get(metaId);
+            return e == null ? 0 : e.refCount;
+        }
+    }
+
+    /**
+     * Returns a copy of the canonical {@code "MCP1"} bytes for {@code metaId},
+     * or {@code null} if {@code metaId} is unknown. Touches LRU recency when
+     * the entry is currently unreferenced.
+     */
+    public byte[] lookupBytes(int metaId) {
+        if (metaId == META_ID_EMPTY) {
+            return emptyPatchBytes();
+        }
+        if (metaId == META_ID_INVALID) {
+            return null;
+        }
+        synchronized (lock) {
+            Entry e = byId.get(metaId);
+            if (e == null) {
+                return null;
+            }
+            if (e.refCount == 0) {
+                touchLruLocked(e);
+            }
+            return Arrays.copyOf(e.canonical, e.canonical.length);
+        }
+    }
+
+    /** Decodes and returns the component entries stored under {@code metaId}, or {@code null} if absent. */
+    public List<ComponentEntry> lookupPatch(int metaId) {
+        byte[] raw = lookupBytes(metaId);
+        if (raw == null) {
+            return null;
+        }
+        return decodePatch(raw, 0, raw.length);
+    }
+
+    /** Returns the cached {@code xxh64} hash for {@code metaId}, or {@code null} if absent. */
+    public Long lookupHash(int metaId) {
+        if (metaId == META_ID_EMPTY) {
+            return Long.valueOf(EMPTY_PATCH_HASH);
+        }
+        if (metaId == META_ID_INVALID) {
+            return null;
+        }
+        synchronized (lock) {
+            Entry e = byId.get(metaId);
+            return e == null ? null : Long.valueOf(e.hash);
+        }
+    }
+
+    /**
+     * Looks up the {@code meta_id} for canonical {@code "MCP1"} bytes without
+     * inserting or changing reference counts. Returns {@link #META_ID_EMPTY} for
+     * empty slices or the 12-byte empty patch, and {@link #META_ID_INVALID} if absent.
+     */
+    public int lookupIdByBytes(byte[] canonical, int off, int len) {
+        if (canonical == null || len == 0) {
+            return META_ID_EMPTY;
+        }
+        if (!rangeValid(canonical, off, len)) {
+            return META_ID_INVALID;
+        }
+        if (isEmptyCanonicalPatch(canonical, off, len)) {
+            return META_ID_EMPTY;
+        }
+        long hash = xxh64(canonical, off, len, 0L);
+        ByteSliceKey probe = new ByteSliceKey(canonical, off, len, hash);
+        synchronized (lock) {
+            Entry e = byContent.get(probe);
+            return e == null ? META_ID_INVALID : e.metaId;
+        }
+    }
+
+    /**
+     * Interns validated canonical {@code "MCP1"} bytes, incrementing the refcount
+     * on hit or allocating a new JVM {@code meta_id} in {@code [1 .. 0x7FFFFFFF]}
+     * on miss.
+     *
+     * <p>Returns {@link #META_ID_EMPTY} for empty input or the canonical 12-byte
+     * empty patch. Returns {@link #META_ID_INVALID} if the bytes are not strictly
+     * canonical {@code "MCP1"}, if the capacity limits cannot be satisfied by
+     * evicting unreferenced entries, or if the configured {@link DeltaSink}
+     * rejects the frame.
+     */
+    public int internCanonical(byte[] canonical) {
+        return canonical == null ? META_ID_EMPTY : internCanonical(canonical, 0, canonical.length);
+    }
+
+    /** Slice overload of {@link #internCanonical(byte[])}. */
+    public int internCanonical(byte[] canonical, int off, int len) {
+        if (canonical == null || len == 0) {
+            return META_ID_EMPTY;
+        }
+        if (!rangeValid(canonical, off, len)) {
+            return META_ID_INVALID;
+        }
+        if (isEmptyCanonicalPatch(canonical, off, len)) {
+            return META_ID_EMPTY;
+        }
+        if (!isValidCanonicalPatch(canonical, off, len)) {
+            return META_ID_INVALID;
+        }
+        long hash = xxh64(canonical, off, len, 0L);
+        ByteSliceKey probe = new ByteSliceKey(canonical, off, len, hash);
+        synchronized (lock) {
+            Entry existing = byContent.get(probe);
+            if (existing != null) {
+                retainLocked(existing);
+                return existing.metaId;
+            }
+            if (deltaSink != null && len > DELTA_MAX_PAYLOAD_BYTES) {
+                return META_ID_INVALID;
+            }
+            if (!canMakeRoomLocked(len, 0, 0L)) {
+                return META_ID_INVALID;
+            }
+            int assigned = allocJvmIdLocked();
+            if (assigned == META_ID_INVALID) {
+                return META_ID_INVALID;
+            }
+            if (deltaSink != null) {
+                byte[] frame = new byte[DELTA_HEADER_BYTES + len];
+                writeDeltaHeader(frame, 0, assigned, len, hash);
+                System.arraycopy(canonical, off, frame, DELTA_HEADER_BYTES, len);
+                if (!deltaSink.onDelta(INTERN_DELTA_CHANNEL_HASH, assigned, frame, 0, frame.length)) {
+                    return META_ID_INVALID;
+                }
+            }
+            evictToMakeRoomLocked(len);
+            byte[] copy = Arrays.copyOfRange(canonical, off, off + len);
+            Entry added = new Entry(assigned, copy, hash, 1);
+            byId.put(Integer.valueOf(assigned), added);
+            byContent.put(added.key, added);
+            pinnedCount++;
+            liveBytes += len;
+            return assigned;
+        }
+    }
+
+    /** Canonicalizes, encodes, and interns {@code entries}. */
+    public int internPatch(List<ComponentEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return META_ID_EMPTY;
+        }
+        byte[] encoded = encodePatchChecked(entries);
+        if (encoded == null) {
+            return META_ID_INVALID;
+        }
+        return internCanonical(encoded, 0, encoded.length);
+    }
+
+    /** Serializes {@code stack} via {@code serializer} and interns its canonical patch. */
+    public <S> int internStack(S stack, StackSerializer<S> serializer) {
+        Objects.requireNonNull(serializer, "serializer");
+        if (stack == null) {
+            return META_ID_EMPTY;
+        }
+        byte[] raw = serializer.encodeComponents(stack);
+        if (raw == null || raw.length == 0) {
+            return META_ID_EMPTY;
+        }
+        return internCanonical(raw, 0, raw.length);
+    }
+
+    /**
+     * Reconstructs a host item stack using {@code serializer}. Fails closed by
+     * returning {@code null} (without invoking {@code serializer}) when
+     * {@code metaId} is unknown, preventing silent enchantment stripping.
+     */
+    public <S> S decodeStack(long itemHash, int count, int metaId, StackSerializer<S> serializer) {
+        Objects.requireNonNull(serializer, "serializer");
+        byte[] canonical = lookupBytes(metaId);
+        if (canonical == null) {
+            return null;
+        }
+        return serializer.decodeStack(itemHash, count, metaId, canonical);
+    }
+
+    /**
+     * Registers an explicit {@code (metaId, canonical)} binding received from a
+     * peer (for example Blood over {@code PacketArena}), preserving bijectivity
+     * and capacity limits.
+     *
+     * <p>Re-inserting an identical live pair increments its reference count and
+     * returns {@code true}. Conflicts against referenced ({@code refCount > 0})
+     * entries return {@code false}; conflicts against unreferenced
+     * ({@code refCount == 0}) entries replace them so peer lowest-ID-first reuse
+     * works cleanly.
+     */
+    public boolean insertWithId(int metaId, byte[] canonical, int off, int len) {
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID) {
+            return false;
+        }
+        if (canonical == null || len == 0 || !rangeValid(canonical, off, len)) {
+            return false;
+        }
+        if (isEmptyCanonicalPatch(canonical, off, len) || !isValidCanonicalPatch(canonical, off, len)) {
+            return false;
+        }
+        long hash = xxh64(canonical, off, len, 0L);
+        ByteSliceKey probe = new ByteSliceKey(canonical, off, len, hash);
+        synchronized (lock) {
+            Entry existingById = byId.get(Integer.valueOf(metaId));
+            if (existingById != null) {
+                if (existingById.hash == hash && existingById.key.matches(canonical, off, len)) {
+                    retainLocked(existingById);
+                    return true;
+                }
+                if (existingById.refCount != 0) {
+                    return false;
+                }
+            }
+            Entry existingByContent = byContent.get(probe);
+            if (existingByContent != null && existingByContent != existingById && existingByContent.refCount != 0) {
+                return false;
+            }
+            int dropCount = 0;
+            long dropBytes = 0L;
+            if (existingById != null) {
+                dropCount++;
+                dropBytes += existingById.canonical.length;
+            }
+            if (existingByContent != null && existingByContent != existingById) {
+                dropCount++;
+                dropBytes += existingByContent.canonical.length;
+            }
+            if (!canMakeRoomLocked(len, dropCount, dropBytes)) {
+                return false;
+            }
+            if (existingById != null) {
+                removeEntryLocked(existingById, true);
+            }
+            if (existingByContent != null && existingByContent != existingById) {
+                removeEntryLocked(existingByContent, true);
+            }
+            evictToMakeRoomLocked(len);
+            byte[] copy = Arrays.copyOfRange(canonical, off, off + len);
+            Entry added = new Entry(metaId, copy, hash, 1);
+            byId.put(Integer.valueOf(metaId), added);
+            byContent.put(added.key, added);
+            pinnedCount++;
+            liveBytes += len;
+            return true;
+        }
+    }
+
+    /**
+     * Validates, decodes, and applies one {@code "MCD1"} intern delta frame.
+     * Returns the inserted {@code meta_id}, or {@link #META_ID_INVALID} on failure.
+     */
+    public int applyInternDelta(byte[] raw, int off, int len) {
+        DecodedDelta delta = decodeInternDelta(raw, off, len);
+        if (delta == null) {
+            return META_ID_INVALID;
+        }
+        return insertWithId(delta.metaId, raw, delta.payloadOffset, delta.payloadLength)
+                ? delta.metaId
+                : META_ID_INVALID;
+    }
+
+    /** Encodes an {@code "MCD1"} frame for a currently resident non-empty {@code metaId}. */
+    public int encodeInternDeltaForId(int metaId, byte[] out, int outOff) {
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID || out == null || outOff < 0) {
+            return 0;
+        }
+        synchronized (lock) {
+            Entry e = byId.get(Integer.valueOf(metaId));
+            if (e == null) {
+                return 0;
+            }
+            int plen = e.canonical.length;
+            if (plen == 0 || plen > DELTA_MAX_PAYLOAD_BYTES) {
+                return 0;
+            }
+            int total = DELTA_HEADER_BYTES + plen;
+            if (out.length - outOff < total) {
+                return 0;
+            }
+            writeDeltaHeader(out, outOff, metaId, plen, e.hash);
+            System.arraycopy(e.canonical, 0, out, outOff + DELTA_HEADER_BYTES, plen);
+            return total;
+        }
+    }
+
+    /**
+     * Increments the reference count of {@code metaId}, saturating at
+     * {@code 0xFFFFFFFF}. Returns {@code true} for {@link #META_ID_EMPTY} and
+     * resident entries; {@code false} when absent.
+     */
+    public boolean retain(int metaId) {
+        if (metaId == META_ID_EMPTY) {
+            return true;
+        }
+        if (metaId == META_ID_INVALID) {
+            return false;
+        }
+        synchronized (lock) {
+            Entry e = byId.get(Integer.valueOf(metaId));
+            if (e == null) {
+                return false;
+            }
+            retainLocked(e);
+            return true;
+        }
+    }
+
+    /**
+     * Decrements the reference count of {@code metaId}. When the count reaches
+     * {@code 0}, the entry moves to the MRU end of the eviction queue rather than
+     * disappearing immediately. Saturated {@code 0xFFFFFFFF} entries remain pinned.
+     */
+    public boolean release(int metaId) {
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID) {
+            return false;
+        }
+        synchronized (lock) {
+            Entry e = byId.get(Integer.valueOf(metaId));
+            if (e == null || e.refCount == 0) {
+                return false;
+            }
+            if (e.refCount == 0xFFFFFFFF) {
+                return true;
+            }
+            e.refCount--;
+            if (e.refCount == 0) {
+                pinnedCount--;
+                unreferencedCount++;
+                unreferencedBytes += e.canonical.length;
+                appendLruTailLocked(e);
+            }
+            return true;
+        }
+    }
+
+    /** Immediately evicts all unreferenced ({@code refCount == 0}) entries and returns how many were removed. */
+    public int evictUnreferenced() {
+        synchronized (lock) {
+            int removed = 0;
+            while (lruHead != null) {
+                removeEntryLocked(lruHead, true);
+                removed++;
+            }
+            return removed;
+        }
+    }
+
+    private void retainLocked(Entry e) {
+        if (e.refCount == 0) {
+            unlinkLruLocked(e);
+            unreferencedCount--;
+            unreferencedBytes -= e.canonical.length;
+            pinnedCount++;
+            e.refCount = 1;
+        } else if (e.refCount != 0xFFFFFFFF) {
+            e.refCount++;
+        }
+    }
+
+    private boolean canMakeRoomLocked(int incomingBytes, int dropUnrefCount, long dropUnrefBytes) {
+        if (maxEntries <= 0 || incomingBytes > maxBytes) {
+            return false;
+        }
+        int remainingUnref = unreferencedCount - dropUnrefCount;
+        long remainingUnrefBytes = unreferencedBytes - dropUnrefBytes;
+        int minEntries = (byId.size() - dropUnrefCount) - remainingUnref;
+        long minBytes = (liveBytes - dropUnrefBytes) - remainingUnrefBytes;
+        return (minEntries + 1 <= maxEntries) && (minBytes + incomingBytes <= maxBytes);
+    }
+
+    private void evictToMakeRoomLocked(int incomingBytes) {
+        while ((byId.size() + 1 > maxEntries || liveBytes + incomingBytes > maxBytes) && lruHead != null) {
+            removeEntryLocked(lruHead, true);
+        }
+    }
+
+    private void removeEntryLocked(Entry e, boolean countEviction) {
+        if (e.refCount == 0) {
+            unlinkLruLocked(e);
+            unreferencedCount--;
+            unreferencedBytes -= e.canonical.length;
+        } else {
+            pinnedCount--;
+        }
+        byId.remove(Integer.valueOf(e.metaId));
+        byContent.remove(e.key);
+        liveBytes -= e.canonical.length;
+        if (countEviction) {
+            evictedCount++;
+        }
+    }
+
+    private void appendLruTailLocked(Entry e) {
+        e.lruPrev = lruTail;
+        e.lruNext = null;
+        if (lruTail == null) {
+            lruHead = e;
+        } else {
+            lruTail.lruNext = e;
+        }
+        lruTail = e;
+    }
+
+    private void unlinkLruLocked(Entry e) {
+        Entry prev = e.lruPrev;
+        Entry next = e.lruNext;
+        if (prev == null) {
+            lruHead = next;
+        } else {
+            prev.lruNext = next;
+        }
+        if (next == null) {
+            lruTail = prev;
+        } else {
+            next.lruPrev = prev;
+        }
+        e.lruPrev = null;
+        e.lruNext = null;
+    }
+
+    private void touchLruLocked(Entry e) {
+        if (e == lruTail) {
+            return;
+        }
+        unlinkLruLocked(e);
+        appendLruTailLocked(e);
+    }
+
+    private int allocJvmIdLocked() {
+        int start = nextJvmId;
+        int cand = start;
+        for (;;) {
+            int next = (cand == JVM_META_ID_MAX) ? JVM_META_ID_MIN : (cand + 1);
+            if (!byId.containsKey(Integer.valueOf(cand))) {
+                nextJvmId = next;
+                return cand;
+            }
+            if (next == start) {
+                return META_ID_INVALID;
+            }
+            cand = next;
+        }
+    }
+
+    /** Returns {@code true} when {@code metaId} lies in the JVM-originated range {@code [1 .. 0x7FFFFFFF]}. */
+    public static boolean isJvmMetaId(int metaId) {
+        return metaId >= JVM_META_ID_MIN;
+    }
+
+    /** Returns {@code true} when {@code metaId} lies in the Blood-originated range {@code [0x80000000 .. 0xFFFFFFFE]}. */
+    public static boolean isBloodMetaId(int metaId) {
+        return metaId < 0 && metaId != META_ID_INVALID;
+    }
+
+    /** Returns a fresh copy of the canonical 12-byte empty {@code "MCP1"} header. */
+    public static byte[] emptyPatchBytes() {
+        return Arrays.copyOf(EMPTY_PATCH_CANONICAL, PATCH_HEADER_BYTES);
+    }
+
+    /** Returns {@code true} when {@code raw[off..off+len)} is the exact 12-byte empty {@code "MCP1"} patch. */
+    public static boolean isEmptyCanonicalPatch(byte[] raw, int off, int len) {
+        if (raw == null || len != PATCH_HEADER_BYTES || !rangeValid(raw, off, len)) {
+            return false;
+        }
+        return getI32Le(raw, off) == PATCH_MAGIC
+                && getU16Le(raw, off + 4) == PATCH_VERSION
+                && getU16Le(raw, off + 6) == 0
+                && getI32Le(raw, off + 8) == 0;
+    }
+
+    /**
+     * Validates that {@code raw[off..off+len)} is a strictly canonical, bounded,
+     * well-formed {@code "MCP1"} v1 patch without allocating heap memory.
+     */
+    public static boolean isValidCanonicalPatch(byte[] raw, int off, int len) {
+        if (raw == null || !rangeValid(raw, off, len)) {
+            return false;
+        }
+        if (len < PATCH_HEADER_BYTES || len > MAX_PATCH_BYTES) {
+            return false;
+        }
+        if (getI32Le(raw, off) != PATCH_MAGIC) {
+            return false;
+        }
+        if (getU16Le(raw, off + 4) != PATCH_VERSION) {
+            return false;
+        }
+        if (getU16Le(raw, off + 6) != 0) {
+            return false;
+        }
+        long count = Integer.toUnsignedLong(getI32Le(raw, off + 8));
+        if (count > MAX_PATCH_ENTRIES) {
+            return false;
+        }
+        int bodyBytes = len - PATCH_HEADER_BYTES;
+        int minEntryBytes = PATCH_ENTRY_HEADER_BYTES + 1;
+        if (count > bodyBytes / minEntryBytes) {
+            return false;
+        }
+
+        int pos = off + PATCH_HEADER_BYTES;
+        int end = off + len;
+        boolean hasPrev = false;
+        long prevHash = 0L;
+        int prevKeyOff = 0;
+        int prevKeyLen = 0;
+        int entryCount = (int) count;
+        for (int i = 0; i < entryCount; i++) {
+            if (end - pos < PATCH_ENTRY_HEADER_BYTES) {
+                return false;
+            }
+            long kh = getI64Le(raw, pos);
+            int klen = getU16Le(raw, pos + 8);
+            int eflags = raw[pos + 10] & 0xFF;
+            int resv = raw[pos + 11] & 0xFF;
+            long plenUnsigned = Integer.toUnsignedLong(getI32Le(raw, pos + 12));
+            pos += PATCH_ENTRY_HEADER_BYTES;
+
+            if (klen == 0 || klen > MAX_KEY_BYTES) {
+                return false;
+            }
+            if ((eflags & ENTRY_FLAG_RESERVED_MASK) != 0 || resv != 0) {
+                return false;
+            }
+            boolean isRem = (eflags & ENTRY_FLAG_REMOVED) != 0;
+            if (isRem && plenUnsigned != 0L) {
+                return false;
+            }
+            if (plenUnsigned > MAX_PAYLOAD_BYTES) {
+                return false;
+            }
+            int plen = (int) plenUnsigned;
+            if (end - pos < klen) {
+                return false;
+            }
+            int keyOff = pos;
+            if (!isValidUtf8(raw, keyOff, klen)) {
+                return false;
+            }
+            if (xxh64(raw, keyOff, klen, 0L) != kh) {
+                return false;
+            }
+            if (hasPrev && compareKeyPair(prevHash, raw, prevKeyOff, prevKeyLen, kh, raw, keyOff, klen) >= 0) {
+                return false;
+            }
+            pos += klen;
+            if (end - pos < plen) {
+                return false;
+            }
+            pos += plen;
+
+            prevHash = kh;
+            prevKeyOff = keyOff;
+            prevKeyLen = klen;
+            hasPrev = true;
+        }
+        return pos == end;
+    }
+
+    /**
+     * Canonicalizes and encodes {@code entries} into {@code "MCP1"} v1 bytes.
+     * Drops empty keys, clears payloads on removed entries, sorts ascending by
+     * unsigned {@code (key_hash, key_utf8)}, and deduplicates duplicate keys by
+     * last-write-wins. Returns {@code null} on lone UTF-16 surrogates or bounds
+     * overflow.
+     */
+    public static byte[] encodePatchChecked(List<ComponentEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return emptyPatchBytes();
+        }
+        int n = entries.size();
+        List<IndexedEntry> indexed = new ArrayList<IndexedEntry>(n);
+        for (int i = 0; i < n; i++) {
+            ComponentEntry e = Objects.requireNonNull(entries.get(i), "entries[" + i + "]");
+            String key = e.keyId;
+            if (key.isEmpty()) {
+                continue;
+            }
+            if (hasLoneSurrogate(key)) {
+                return null;
+            }
+            byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+            long hash = xxh64(keyBytes, 0, keyBytes.length, 0L);
+            indexed.add(new IndexedEntry(i, hash, keyBytes, e.removed, e.removed ? EMPTY_BYTES : e.payload));
+        }
+        if (indexed.isEmpty()) {
+            return emptyPatchBytes();
+        }
+        Collections.sort(indexed, INDEXED_ENTRY_ORDER);
+
+        int m = indexed.size();
+        List<IndexedEntry> dedup = new ArrayList<IndexedEntry>(m);
+        for (int k = 0; k < m; k++) {
+            IndexedEntry cur = indexed.get(k);
+            boolean isLast = true;
+            if (k + 1 < m) {
+                IndexedEntry nxt = indexed.get(k + 1);
+                if (cur.keyHash == nxt.keyHash && Arrays.equals(cur.keyBytes, nxt.keyBytes)) {
+                    isLast = false;
+                }
+            }
+            if (isLast) {
+                dedup.add(cur);
+            }
+        }
+        int count = dedup.size();
+        if (count > MAX_PATCH_ENTRIES) {
+            return null;
+        }
+        int total = PATCH_HEADER_BYTES;
+        for (int i = 0; i < count; i++) {
+            IndexedEntry s = dedup.get(i);
+            int klen = s.keyBytes.length;
+            if (klen == 0 || klen > MAX_KEY_BYTES) {
+                return null;
+            }
+            int plen = s.removed ? 0 : s.payload.length;
+            if (plen > MAX_PAYLOAD_BYTES) {
+                return null;
+            }
+            int need = PATCH_ENTRY_HEADER_BYTES + klen + plen;
+            if (MAX_PATCH_BYTES - total < need) {
+                return null;
+            }
+            total += need;
+        }
+
+        byte[] out = new byte[total];
+        putI32Le(out, 0, PATCH_MAGIC);
+        putU16Le(out, 4, PATCH_VERSION);
+        putU16Le(out, 6, 0);
+        putI32Le(out, 8, count);
+
+        int pos = PATCH_HEADER_BYTES;
+        for (int i = 0; i < count; i++) {
+            IndexedEntry s = dedup.get(i);
+            int klen = s.keyBytes.length;
+            int plen = s.removed ? 0 : s.payload.length;
+            putI64Le(out, pos, s.keyHash);
+            putU16Le(out, pos + 8, klen);
+            out[pos + 10] = (byte) (s.removed ? ENTRY_FLAG_REMOVED : 0);
+            out[pos + 11] = 0;
+            putI32Le(out, pos + 12, plen);
+            pos += PATCH_ENTRY_HEADER_BYTES;
+            System.arraycopy(s.keyBytes, 0, out, pos, klen);
+            pos += klen;
+            if (plen > 0) {
+                System.arraycopy(s.payload, 0, out, pos, plen);
+                pos += plen;
+            }
+        }
+        return out;
+    }
+
+    /** Decodes a strictly canonical {@code "MCP1"} patch, or returns {@code null} if invalid. */
+    public static List<ComponentEntry> decodePatch(byte[] raw, int off, int len) {
+        if (!isValidCanonicalPatch(raw, off, len)) {
+            return null;
+        }
+        int count = getI32Le(raw, off + 8);
+        if (count == 0) {
+            return Collections.emptyList();
+        }
+        List<ComponentEntry> entries = new ArrayList<ComponentEntry>(count);
+        int pos = off + PATCH_HEADER_BYTES;
+        for (int i = 0; i < count; i++) {
+            int klen = getU16Le(raw, pos + 8);
+            int eflags = raw[pos + 10] & 0xFF;
+            int plen = getI32Le(raw, pos + 12);
+            pos += PATCH_ENTRY_HEADER_BYTES;
+            String key = new String(raw, pos, klen, StandardCharsets.UTF_8);
+            pos += klen;
+            boolean isRem = (eflags & ENTRY_FLAG_REMOVED) != 0;
+            if (isRem) {
+                entries.add(ComponentEntry.removed(key));
+            } else {
+                byte[] pl = plen == 0 ? EMPTY_BYTES : Arrays.copyOfRange(raw, pos, pos + plen);
+                entries.add(new ComponentEntry(key, false, pl));
+                pos += plen;
+            }
+        }
+        return entries;
+    }
+
+    /**
+     * Encodes one {@code (metaId, canonical)} {@code "MCD1"} intern delta frame
+     * into {@code out} starting at {@code outOff}. Returns total bytes written,
+     * or {@code 0} without modifying {@code out} on failure.
+     */
+    public static int encodeInternDelta(
+            int metaId, byte[] canonical, int canonOff, int canonLen, byte[] out, int outOff) {
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID) {
+            return 0;
+        }
+        if (canonical == null || out == null || outOff < 0 || !rangeValid(canonical, canonOff, canonLen)) {
+            return 0;
+        }
+        if (canonLen == 0 || canonLen > DELTA_MAX_PAYLOAD_BYTES) {
+            return 0;
+        }
+        if (isEmptyCanonicalPatch(canonical, canonOff, canonLen)
+                || !isValidCanonicalPatch(canonical, canonOff, canonLen)) {
+            return 0;
+        }
+        int total = DELTA_HEADER_BYTES + canonLen;
+        if (out.length - outOff < total) {
+            return 0;
+        }
+        long hash = xxh64(canonical, canonOff, canonLen, 0L);
+        writeDeltaHeader(out, outOff, metaId, canonLen, hash);
+        System.arraycopy(canonical, canonOff, out, outOff + DELTA_HEADER_BYTES, canonLen);
+        return total;
+    }
+
+    /**
+     * Validates and decodes one {@code "MCD1"} intern delta frame, returning
+     * payload slice coordinates into {@code raw} or {@code null} on failure.
+     */
+    public static DecodedDelta decodeInternDelta(byte[] raw, int off, int len) {
+        if (raw == null || !rangeValid(raw, off, len)) {
+            return null;
+        }
+        if (len < DELTA_HEADER_BYTES || len > PACKET_MAX_PAYLOAD_BYTES) {
+            return null;
+        }
+        if (getI32Le(raw, off) != DELTA_MAGIC) {
+            return null;
+        }
+        if (getU16Le(raw, off + 4) != DELTA_VERSION) {
+            return null;
+        }
+        if (getU16Le(raw, off + 6) != 0) {
+            return null;
+        }
+        int metaId = getI32Le(raw, off + 8);
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID) {
+            return null;
+        }
+        long plenUnsigned = Integer.toUnsignedLong(getI32Le(raw, off + 12));
+        if (plenUnsigned == 0L || plenUnsigned > DELTA_MAX_PAYLOAD_BYTES) {
+            return null;
+        }
+        int plen = (int) plenUnsigned;
+        if (len - DELTA_HEADER_BYTES != plen) {
+            return null;
+        }
+        long wantHash = getI64Le(raw, off + 16);
+        int payloadOff = off + DELTA_HEADER_BYTES;
+        if (xxh64(raw, payloadOff, plen, 0L) != wantHash) {
+            return null;
+        }
+        if (isEmptyCanonicalPatch(raw, payloadOff, plen) || !isValidCanonicalPatch(raw, payloadOff, plen)) {
+            return null;
+        }
+        return new DecodedDelta(metaId, payloadOff, plen);
+    }
+
+    /** Encodes a signed 32-bit integer payload as 4 little-endian bytes. */
+    public static byte[] encodeI32Payload(int value) {
+        byte[] out = new byte[4];
+        putI32Le(out, 0, value);
+        return out;
+    }
+
+    /** Decodes a 4-byte little-endian signed 32-bit integer payload, or returns {@code null}. */
+    public static Integer decodeI32Payload(byte[] raw) {
+        if (raw == null || raw.length != 4) {
+            return null;
+        }
+        return Integer.valueOf(getI32Le(raw, 0));
+    }
+
+    /** Encodes a boolean payload as 1 byte ({@code 0} or {@code 1}). */
+    public static byte[] encodeBoolPayload(boolean value) {
+        return new byte[] { (byte) (value ? 1 : 0) };
+    }
+
+    /** Decodes a boolean payload ({@code []} or non-zero 1-byte = {@code true}, {@code [0]} = {@code false}). */
+    public static Boolean decodeBoolPayload(byte[] raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw.length == 0) {
+            return Boolean.TRUE;
+        }
+        if (raw.length == 1) {
+            return Boolean.valueOf(raw[0] != 0);
+        }
+        return null;
+    }
+
+    /** Encodes UTF-8 lore lines into a canonical {@code minecraft:lore} payload, or {@code null} on overflow. */
+    public static byte[] encodeLorePayload(List<String> lines) {
+        if (lines == null || lines.isEmpty()) {
+            return new byte[4];
+        }
+        int count = lines.size();
+        if (count > MAX_LORE_LINES) {
+            return null;
+        }
+        byte[][] encoded = new byte[count][];
+        int total = 4;
+        for (int i = 0; i < count; i++) {
+            String line = Objects.requireNonNull(lines.get(i), "lines[" + i + "]");
+            if (hasLoneSurrogate(line)) {
+                return null;
+            }
+            byte[] b = line.getBytes(StandardCharsets.UTF_8);
+            if (b.length > MAX_PAYLOAD_BYTES || MAX_PAYLOAD_BYTES - total < 4 + b.length) {
+                return null;
+            }
+            encoded[i] = b;
+            total += 4 + b.length;
+        }
+        byte[] out = new byte[total];
+        putI32Le(out, 0, count);
+        int pos = 4;
+        for (int i = 0; i < count; i++) {
+            byte[] b = encoded[i];
+            putI32Le(out, pos, b.length);
+            pos += 4;
+            if (b.length > 0) {
+                System.arraycopy(b, 0, out, pos, b.length);
+                pos += b.length;
+            }
+        }
+        return out;
+    }
+
+    /** Decodes a canonical {@code minecraft:lore} payload, or returns {@code null} if invalid. */
+    public static List<String> decodeLorePayload(byte[] raw) {
+        if (raw == null || raw.length < 4 || raw.length > MAX_PAYLOAD_BYTES) {
+            return null;
+        }
+        long countUnsigned = Integer.toUnsignedLong(getI32Le(raw, 0));
+        if (countUnsigned > MAX_LORE_LINES || countUnsigned > (raw.length - 4) / 4) {
+            return null;
+        }
+        int count = (int) countUnsigned;
+        List<String> lines = new ArrayList<String>(count);
+        int pos = 4;
+        for (int i = 0; i < count; i++) {
+            if (raw.length - pos < 4) {
+                return null;
+            }
+            long slenUnsigned = Integer.toUnsignedLong(getI32Le(raw, pos));
+            pos += 4;
+            if (slenUnsigned > raw.length - pos) {
+                return null;
+            }
+            int slen = (int) slenUnsigned;
+            if (!isValidUtf8(raw, pos, slen)) {
+                return null;
+            }
+            lines.add(new String(raw, pos, slen, StandardCharsets.UTF_8));
+            pos += slen;
+        }
+        return pos == raw.length ? lines : null;
+    }
+
+    /** Encodes enchantment entries into a canonically sorted {@code minecraft:enchantments} payload. */
+    public static byte[] encodeEnchantmentsPayload(List<EnchantmentEntry> items) {
+        if (items == null || items.isEmpty()) {
+            return new byte[4];
+        }
+        int n = items.size();
+        if (n > MAX_ENCHANTMENTS) {
+            return null;
+        }
+        List<IndexedEnchant> indexed = new ArrayList<IndexedEnchant>(n);
+        int total = 4;
+        for (int i = 0; i < n; i++) {
+            EnchantmentEntry e = Objects.requireNonNull(items.get(i), "items[" + i + "]");
+            byte[] nb = null;
+            int need;
+            if (e.isNamed()) {
+                if (e.namedId.isEmpty() || hasLoneSurrogate(e.namedId)) {
+                    return null;
+                }
+                nb = e.namedId.getBytes(StandardCharsets.UTF_8);
+                if (nb.length == 0 || nb.length > MAX_KEY_BYTES) {
+                    return null;
+                }
+                need = 7 + nb.length;
+            } else {
+                need = 9;
+            }
+            if (MAX_PAYLOAD_BYTES - total < need) {
+                return null;
+            }
+            total += need;
+            indexed.add(new IndexedEnchant(e, nb));
+        }
+        Collections.sort(indexed, INDEXED_ENCHANT_ORDER);
+
+        byte[] out = new byte[total];
+        putI32Le(out, 0, n);
+        int pos = 4;
+        for (int i = 0; i < n; i++) {
+            IndexedEnchant ie = indexed.get(i);
+            if (!ie.entry.isNamed()) {
+                out[pos] = ENCH_KIND_NUMERIC;
+                putI32Le(out, pos + 1, ie.entry.level());
+                putI32Le(out, pos + 5, ie.entry.numericId());
+                pos += 9;
+            } else {
+                out[pos] = ENCH_KIND_NAMED;
+                putI32Le(out, pos + 1, ie.entry.level());
+                putU16Le(out, pos + 5, ie.nameBytes.length);
+                System.arraycopy(ie.nameBytes, 0, out, pos + 7, ie.nameBytes.length);
+                pos += 7 + ie.nameBytes.length;
+            }
+        }
+        return out;
+    }
+
+    /** Decodes a canonical {@code minecraft:enchantments} payload, or returns {@code null} if invalid. */
+    public static List<EnchantmentEntry> decodeEnchantmentsPayload(byte[] raw) {
+        if (raw == null || raw.length < 4 || raw.length > MAX_PAYLOAD_BYTES) {
+            return null;
+        }
+        long countUnsigned = Integer.toUnsignedLong(getI32Le(raw, 0));
+        if (countUnsigned > MAX_ENCHANTMENTS || countUnsigned > (raw.length - 4) / 8) {
+            return null;
+        }
+        int count = (int) countUnsigned;
+        List<EnchantmentEntry> out = new ArrayList<EnchantmentEntry>(count);
+        int pos = 4;
+        for (int i = 0; i < count; i++) {
+            if (raw.length - pos < 5) {
+                return null;
+            }
+            int kind = raw[pos] & 0xFF;
+            int level = getI32Le(raw, pos + 1);
+            pos += 5;
+            if (kind == ENCH_KIND_NUMERIC) {
+                if (raw.length - pos < 4) {
+                    return null;
+                }
+                int nid = getI32Le(raw, pos);
+                pos += 4;
+                out.add(EnchantmentEntry.numeric(nid, level));
+            } else if (kind == ENCH_KIND_NAMED) {
+                if (raw.length - pos < 2) {
+                    return null;
+                }
+                int slen = getU16Le(raw, pos);
+                pos += 2;
+                if (slen == 0 || slen > MAX_KEY_BYTES || raw.length - pos < slen) {
+                    return null;
+                }
+                if (!isValidUtf8(raw, pos, slen)) {
+                    return null;
+                }
+                out.add(EnchantmentEntry.named(new String(raw, pos, slen, StandardCharsets.UTF_8), level));
+                pos += slen;
+            } else {
+                return null;
+            }
+        }
+        return pos == raw.length ? out : null;
+    }
+
+    /** Computes standard 64-bit {@code XXH64} (seed {@code 0}) of a UTF-8 string. */
+    public static long xxh64(String text) {
+        byte[] bytes = Objects.requireNonNull(text, "text").getBytes(StandardCharsets.UTF_8);
+        return xxh64(bytes, 0, bytes.length, 0L);
+    }
+
+    /** Computes standard 64-bit {@code XXH64} over {@code data[off..off+len)} without allocating. */
+    public static long xxh64(byte[] data, int off, int len, long seed) {
+        int i = off;
+        int end = off + len;
+        long h;
+        if (len >= 32) {
+            long v1 = seed + XXH_P1 + XXH_P2;
+            long v2 = seed + XXH_P2;
+            long v3 = seed;
+            long v4 = seed - XXH_P1;
+            int lim = end - 32;
+            do {
+                v1 = xxhRound(v1, getI64Le(data, i));
+                v2 = xxhRound(v2, getI64Le(data, i + 8));
+                v3 = xxhRound(v3, getI64Le(data, i + 16));
+                v4 = xxhRound(v4, getI64Le(data, i + 24));
+                i += 32;
+            } while (i <= lim);
+            h = Long.rotateLeft(v1, 1)
+                    + Long.rotateLeft(v2, 7)
+                    + Long.rotateLeft(v3, 12)
+                    + Long.rotateLeft(v4, 18);
+            h = xxhMergeRound(xxhMergeRound(xxhMergeRound(xxhMergeRound(h, v1), v2), v3), v4);
+        } else {
+            h = seed + XXH_P5;
+        }
+        h += len;
+        while (i + 8 <= end) {
+            h = Long.rotateLeft(h ^ xxhRound(0L, getI64Le(data, i)), 27) * XXH_P1 + XXH_P4;
+            i += 8;
+        }
+        while (i + 4 <= end) {
+            h = Long.rotateLeft(h ^ (Integer.toUnsignedLong(getI32Le(data, i)) * XXH_P1), 23) * XXH_P2 + XXH_P3;
+            i += 4;
+        }
+        while (i < end) {
+            h = Long.rotateLeft(h ^ ((data[i++] & 0xFFL) * XXH_P5), 11) * XXH_P1;
+        }
+        h = (h ^ (h >>> 33)) * XXH_P2;
+        h = (h ^ (h >>> 29)) * XXH_P3;
+        return h ^ (h >>> 32);
+    }
+
+    /** Validates strict RFC 3629 UTF-8 over {@code data[off..off+len)} without allocating. */
+    public static boolean isValidUtf8(byte[] data, int off, int len) {
+        if (data == null || !rangeValid(data, off, len)) {
+            return false;
+        }
+        int i = off;
+        int end = off + len;
+        while (i < end) {
+            int b0 = data[i++] & 0xFF;
+            if (b0 < 0x80) {
+                continue;
+            }
+            if (b0 >= 0xC2 && b0 <= 0xDF) {
+                if (i >= end || (data[i++] & 0xC0) != 0x80) {
+                    return false;
+                }
+            } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+                if (i + 1 >= end) {
+                    return false;
+                }
+                int b1 = data[i++] & 0xFF;
+                int b2 = data[i++] & 0xFF;
+                if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                    return false;
+                }
+                if (b0 == 0xE0 && b1 < 0xA0) {
+                    return false;
+                }
+                if (b0 == 0xED && b1 >= 0xA0) {
+                    return false;
+                }
+            } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+                if (i + 2 >= end) {
+                    return false;
+                }
+                int b1 = data[i++] & 0xFF;
+                int b2 = data[i++] & 0xFF;
+                int b3 = data[i++] & 0xFF;
+                if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                    return false;
+                }
+                if (b0 == 0xF0 && b1 < 0x90) {
+                    return false;
+                }
+                if (b0 == 0xF4 && b1 >= 0x90) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean hasLoneSurrogate(String s) {
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= n || !Character.isLowSurrogate(s.charAt(i + 1))) {
+                    return true;
+                }
+                i++;
+            } else if (Character.isLowSurrogate(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean rangeValid(byte[] data, int off, int len) {
+        return off >= 0 && len >= 0 && off <= data.length && len <= data.length - off;
+    }
+
+    private static void writeDeltaHeader(byte[] out, int outOff, int metaId, int plen, long hash) {
+        putI32Le(out, outOff, DELTA_MAGIC);
+        putU16Le(out, outOff + 4, DELTA_VERSION);
+        putU16Le(out, outOff + 6, 0);
+        putI32Le(out, outOff + 8, metaId);
+        putI32Le(out, outOff + 12, plen);
+        putI64Le(out, outOff + 16, hash);
+    }
+
+    private static int compareKeyPair(
+            long ha, byte[] a, int aOff, int aLen, long hb, byte[] b, int bOff, int bLen) {
+        int c = Long.compareUnsigned(ha, hb);
+        if (c != 0) {
+            return c;
+        }
+        return compareUnsignedBytes(a, aOff, aLen, b, bOff, bLen);
+    }
+
+    private static int compareUnsignedBytes(byte[] a, int aOff, int aLen, byte[] b, int bOff, int bLen) {
+        int n = aLen < bLen ? aLen : bLen;
+        for (int i = 0; i < n; i++) {
+            int ba = a[aOff + i] & 0xFF;
+            int bb = b[bOff + i] & 0xFF;
+            if (ba != bb) {
+                return ba - bb;
+            }
+        }
+        return Integer.compare(aLen, bLen);
+    }
+
+    private static long xxhRound(long acc, long in) {
+        return Long.rotateLeft(acc + in * XXH_P2, 31) * XXH_P1;
+    }
+
+    private static long xxhMergeRound(long acc, long val) {
+        return (acc ^ xxhRound(0L, val)) * XXH_P1 + XXH_P4;
+    }
+
+    static int getU16Le(byte[] d, int i) {
+        return (d[i] & 0xFF) | ((d[i + 1] & 0xFF) << 8);
+    }
+
+    static int getI32Le(byte[] d, int i) {
+        return (d[i] & 0xFF)
+                | ((d[i + 1] & 0xFF) << 8)
+                | ((d[i + 2] & 0xFF) << 16)
+                | ((d[i + 3] & 0xFF) << 24);
+    }
+
+    static long getI64Le(byte[] d, int i) {
+        return Integer.toUnsignedLong(getI32Le(d, i))
+                | (Integer.toUnsignedLong(getI32Le(d, i + 4)) << 32);
+    }
+
+    static void putU16Le(byte[] d, int i, int v) {
+        d[i] = (byte) v;
+        d[i + 1] = (byte) (v >>> 8);
+    }
+
+    static void putI32Le(byte[] d, int i, int v) {
+        d[i] = (byte) v;
+        d[i + 1] = (byte) (v >>> 8);
+        d[i + 2] = (byte) (v >>> 16);
+        d[i + 3] = (byte) (v >>> 24);
+    }
+
+    static void putI64Le(byte[] d, int i, long v) {
+        putI32Le(d, i, (int) v);
+        putI32Le(d, i + 4, (int) (v >>> 32));
+    }
+}

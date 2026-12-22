@@ -1657,13 +1657,48 @@ priv fn cap_strip_win_verbatim_prefix(p: str) -> str {
     p.clone()
 }
 
-priv fn cap_resolve_abs_path(path: str) -> str needs { std.sys.Fs } {
-    let resolved: str = try {
-        std.sys.Fs.resolve(path)?
-    } catch {
-        std.sys.IoError { .. } => path.clone(),
+/// Returns `true` when `rel_path` is a strictly confined relative capture file path
+/// under `<game_dir>/.marrow/captures/` with an allowed media extension.
+pub fn cap_is_safe_confined_rel_path(rel_path: str) -> bool {
+    if !is_confined_rel_file_path(rel_path) {
+        return false
     }
-    cap_strip_win_verbatim_prefix(resolved)
+    let raw: [u8] = rel_path
+    prim.has_ext_ci(raw, ".mvid")
+        || prim.has_ext_ci(raw, ".mp4")
+        || prim.has_ext_ci(raw, ".webm")
+        || prim.has_ext_ci(raw, ".mkv")
+        || prim.has_ext_ci(raw, ".png")
+        || prim.has_ext_ci(raw, ".webp")
+}
+
+/// Builds the strictly confined relative `.mvid` recording path sent to `POST /record/start`
+/// (resolved by the agent under `<game_dir>/.marrow/captures/`).
+pub fn capture_confined_rel_path(entry: CaptureEntry) -> Result<str, str> {
+    let name: str = entry.slug.clone()
+    name.push("-")
+    name.push(entry.id)
+    name.push(".mvid")
+    if !cap_is_safe_confined_rel_path(name) {
+        return .Err("unsafe confined capture filename '${name}'")
+    }
+    .Ok(move name)
+}
+
+priv fn cap_move_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if src == dst {
+        return true
+    }
+    match fs_read_bytes(src) {
+        .Some(data) => {
+            if !fs_write_bytes(dst, data.view_of()) {
+                return false
+            }
+            fs_remove_quiet(src)
+            true
+        },
+        .None => false,
+    }
 }
 
 priv fn cap_remove_empty_dir_quiet(dir: str) needs { std.sys.Fs } {
@@ -1748,6 +1783,7 @@ priv fn cap_poster_path(entry: CaptureEntry, out_dir: str, staged: bool) -> str 
 
 priv fn cap_execute_entry(
     ci: ControlInfo,
+    game_dir: str,
     entry: CaptureEntry,
     out_dir: str,
     encode_web: bool,
@@ -1761,13 +1797,20 @@ priv fn cap_execute_entry(
     if parent.len() > 0u64 && !fs_mkdir_all(parent) {
         return .Err("failed to create output directory '${parent}'")
     }
+    let staged_video: str = ""
     let record_out: str = if entry.kind == CaptureKind.Video {
-        fs_remove_quiet(raw_out)
-        let abs_out: str = cap_resolve_abs_path(raw_out)
-        if !is_safe_cli_file_path(abs_out) {
-            return .Err("unsafe resolved recording output path '${abs_out}'")
+        let cap_rel: str = match capture_confined_rel_path(entry) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
         }
-        abs_out
+        let captures_dir: str = pjoin(pjoin(game_dir, ".marrow"), "captures")
+        if !fs_mkdir_all(captures_dir) {
+            return .Err("failed to create captures directory '${captures_dir}'")
+        }
+        staged_video = pjoin(captures_dir, cap_rel)
+        fs_remove_quiet(staged_video)
+        fs_remove_quiet(raw_out)
+        cap_rel
     } else {
         raw_out.clone()
     }
@@ -1846,9 +1889,9 @@ priv fn cap_execute_entry(
                 std.json.Bad { .. } => "idle",
             }
             let is_video: bool = entry.kind == CaptureKind.Video
-            if state == "draining" || state == "recording" || (is_video && (!fs_exists(raw_out) || fs_file_size(raw_out) == 0u64)) {
+            if state == "draining" || state == "recording" || (is_video && (!fs_exists(staged_video) || fs_file_size(staged_video) == 0u64)) {
                 if is_video {
-                    cap_wait_record_drain(ci, raw_out)
+                    cap_wait_record_drain(ci, staged_video)
                 } else {
                     cap_wait_record_drain(ci, "")
                 }
@@ -1879,18 +1922,19 @@ priv fn cap_execute_entry(
     if rec_started && !rec_stopped {
         cap_best_effort_stop_record(ci)
         if entry.kind == CaptureKind.Video {
-            cap_wait_record_drain(ci, raw_out)
+            cap_wait_record_drain(ci, staged_video)
         }
     }
 
     if entry.kind == CaptureKind.Image && !saved_raw {
         return .Err("no GET /screenshot step produced raw PNG for '${entry.slug}/${entry.id}'")
     }
-    if entry.kind == CaptureKind.Video && !fs_exists(raw_out) {
-        return .Err("recording finished but raw video '${raw_out}' was not written by agent")
+    if entry.kind == CaptureKind.Video && !fs_exists(staged_video) {
+        return .Err("recording finished but raw video '${staged_video}' was not written by agent")
     }
+    let source_raw: str = if entry.kind == CaptureKind.Video { staged_video.clone() } else { raw_out.clone() }
 
-    if encode_web && (poster_raw.len() > 0u64 || (entry.kind == CaptureKind.Video && is_mvid_path(raw_out))) {
+    if encode_web && (poster_raw.len() > 0u64 || (entry.kind == CaptureKind.Video && is_mvid_path(source_raw))) {
         let dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
         let pweb_name: str = entry.slug.clone()
         pweb_name.push("-")
@@ -1907,14 +1951,14 @@ priv fn cap_execute_entry(
                 .Err { .. } => (),
             }
         } else {
-            let _ = cap_run_encode_web(ffmpeg_bin, raw_out, pweb, "", .None)
+            let _ = cap_run_encode_web(ffmpeg_bin, source_raw, pweb, "", .None)
         }
     }
 
     let now_rfc: str = std.time.format_rfc3339(std.sys.Clock.wall())
     if encode_web {
         let mux_audio: str = if entry.kind == CaptureKind.Video { audio_path } else { "" }
-        match cap_run_encode_web(ffmpeg_bin, raw_out, web_out, mux_audio, .None) {
+        match cap_run_encode_web(ffmpeg_bin, source_raw, web_out, mux_audio, .None) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
@@ -1922,6 +1966,7 @@ priv fn cap_execute_entry(
         let b3: str = cap_file_blake3_hex(web_out)
         let kept_raw: str = if keep_raw { raw_out.clone() } else { "" }
         if !keep_raw {
+            fs_remove_quiet(source_raw)
             fs_remove_quiet(raw_out)
             if entry.kind == CaptureKind.Video {
                 let base_dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
@@ -1929,6 +1974,10 @@ priv fn cap_execute_entry(
                 if pparent(raw_out) == raw_dir {
                     cap_remove_empty_dir_quiet(raw_dir)
                 }
+            }
+        } else if entry.kind == CaptureKind.Video {
+            if !cap_move_file(staged_video, raw_out) {
+                return .Err("failed to move staged raw video '${staged_video}' to '${raw_out}'")
             }
         }
         return .Ok(CaptureManifestItem {
@@ -1948,6 +1997,11 @@ priv fn cap_execute_entry(
         })
     }
 
+    if entry.kind == CaptureKind.Video {
+        if !cap_move_file(staged_video, raw_out) {
+            return .Err("failed to move staged raw video '${staged_video}' to '${raw_out}'")
+        }
+    }
     let raw_sz: u64 = fs_file_size(raw_out)
     let raw_b3: str = cap_file_blake3_hex(raw_out)
     .Ok(CaptureManifestItem {
@@ -2351,7 +2405,7 @@ priv fn cmd_capture_docs(args: Vec<str>) -> u8 needs {
         if r > 0u64 {
             res_json.push_byte(',')
         }
-        match cap_execute_entry(ci, plan.captures[idx], out_dir, encode_web, keep_raw, ffmpeg_bin, audio_path) {
+        match cap_execute_entry(ci, game_dir, plan.captures[idx], out_dir, encode_web, keep_raw, ffmpeg_bin, audio_path) {
             .Ok { value } => {
                 ok_count += 1u64
                 res_json.push_str("{\"slug\":")
@@ -2666,4 +2720,17 @@ test "cmd_capture_http_path_and_arg_hardening" {
     assert parse_encode_web_args(["encode-web", "a.png", "-o", "b.jpg"]) is .Err
     assert parse_encode_web_args(["encode-web", "a.png", "-o"]) is .Err
     assert parse_encode_web_args(["encode-web", "--bogus"]) is .Err
+
+    // Confined relative capture path enforcement (.marrow/captures/).
+    assert cap_is_safe_confined_rel_path("first-weapon-crimson.mvid")
+    assert cap_is_safe_confined_rel_path("sub/clip.webm")
+    assert !cap_is_safe_confined_rel_path("")
+    assert !cap_is_safe_confined_rel_path("../evil.mvid")
+    assert !cap_is_safe_confined_rel_path("/abs/clip.mvid")
+    assert !cap_is_safe_confined_rel_path("C:/clip.mvid")
+    assert !cap_is_safe_confined_rel_path("sub\\clip.mvid")
+    assert !cap_is_safe_confined_rel_path("-flag.mvid")
+    assert !cap_is_safe_confined_rel_path("NUL.mvid")
+    assert !cap_is_safe_confined_rel_path("clip.exe")
+    assert !cap_is_safe_confined_rel_path("clip.mvid ")
 }

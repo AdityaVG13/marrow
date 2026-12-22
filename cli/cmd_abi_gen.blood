@@ -1,0 +1,450 @@
+namespace cli
+
+// Subcommands: `abi-gen` and `build-host`.
+
+/// Generated ABI artifacts produced from `wire.canonical_abi_schema()`.
+pub struct AbiGenOutputs {
+    /// ABI schema format version (for example `2`).
+    pub abi_version: u16
+    /// Deterministic XXH64 hash of the canonical ABI schema.
+    pub schema_hash: u64
+    /// Generated Blood ABI source (`wire.emit_blood_abi`).
+    pub blood_src: str
+    /// Generated Java 8 `HostAbi` source (`wire.emit_java_host_abi`).
+    pub java_src: str
+    /// Generated manifest hook helper source (`wire.emit_manifest_hooks`).
+    pub manifest_src: str
+}
+
+/// Validates the canonical `wire` ABI schema and generates Blood, Java 8, and manifest sources.
+pub fn generate_abi_outputs() -> Result<AbiGenOutputs, str> {
+    let schema: wire.AbiSchema = wire.canonical_abi_schema()
+    let hash: u64 = match wire.validate_abi_schema(schema) {
+        .Ok { value } => value,
+        .Err { error } => return .Err("canonical ABI schema validation failed: ${error}"),
+    }
+    let ver: u16 = schema.abi_version
+    let blood_src: str = wire.emit_blood_abi(schema)
+    let java_src: str = wire.emit_java_host_abi(schema)
+    let manifest_src: str = wire.emit_manifest_hooks(schema)
+    .Ok(AbiGenOutputs {
+        abi_version: ver
+        schema_hash: hash
+        blood_src: move blood_src
+        java_src: move java_src
+        manifest_src: move manifest_src
+    })
+}
+
+priv fn abi_normalize_lf(s: str) -> str {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 13u8 && i + 1u64 < n && raw[i + 1u64] == 10u8 {
+            out.push_byte(10u8)
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn abi_apply_target(
+    label: str,
+    path: str,
+    expected: str,
+    check_only: bool,
+    as_json: bool,
+    mut drifted: bool,
+    mut failed: bool,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.len() == 0u64 {
+        return
+    }
+    if check_only {
+        match fs_read_text(path) {
+            .Some(actual) => {
+                if abi_normalize_lf(actual) != abi_normalize_lf(expected) {
+                    drifted = true
+                    if !as_json {
+                        err_line("abi-gen: drift detected in ${label} (${path})")
+                    }
+                } else if !as_json {
+                    out_line("abi-gen: ok ${label} (${path}, ${expected.len()} B)")
+                }
+            },
+            .None => {
+                drifted = true
+                if !as_json {
+                    err_line("abi-gen: missing ${label} (${path})")
+                }
+            },
+        }
+    } else {
+        if !fs_write_text(path, expected) {
+            failed = true
+            if !as_json {
+                err_line("error: failed to write ${label} (${path})")
+            }
+        } else if !as_json {
+            out_line("abi-gen: wrote ${label} -> ${path} (${expected.len()} B)")
+        }
+    }
+}
+
+priv fn print_abi_gen_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow abi-gen [--out-blood <path>] [--out-java <path>] [--out-manifest <path>] [--check] [--json]")
+}
+
+priv fn cmd_abi_gen(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let out_blood: str = ""
+    let out_java: str = ""
+    let out_manifest: str = ""
+    let check_only: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            print_abi_gen_usage()
+            return 0u8
+        } else if a == "--out-blood" && i + 1u64 < args.len() {
+            i += 1u64
+            out_blood = args[i].clone()
+        } else if a == "--out-java" && i + 1u64 < args.len() {
+            i += 1u64
+            out_java = args[i].clone()
+        } else if a == "--out-manifest" && i + 1u64 < args.len() {
+            i += 1u64
+            out_manifest = args[i].clone()
+        } else if a == "--check" {
+            check_only = true
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            err_line("error: unknown argument: ${a}")
+            print_abi_gen_usage()
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if (out_blood.len() > 0u64 && !is_safe_cli_file_path(out_blood))
+        || (out_java.len() > 0u64 && !is_safe_cli_file_path(out_java))
+        || (out_manifest.len() > 0u64 && !is_safe_cli_file_path(out_manifest))
+    {
+        err_line("error: unsafe output path passed to abi-gen")
+        return 2u8
+    }
+
+    let gen: AbiGenOutputs = match generate_abi_outputs() {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+
+    let hash_hex: str = wire.format_abi_hash_hex(gen.schema_hash)
+    let has_any_out: bool = out_blood.len() > 0u64 || out_java.len() > 0u64 || out_manifest.len() > 0u64
+    let drifted: bool = false
+    let failed: bool = false
+
+    abi_apply_target("blood", out_blood, gen.blood_src, check_only, as_json, mut drifted, mut failed)
+    abi_apply_target("java", out_java, gen.java_src, check_only, as_json, mut drifted, mut failed)
+    abi_apply_target("manifest", out_manifest, gen.manifest_src, check_only, as_json, mut drifted, mut failed)
+
+    let ok: bool = !drifted && !failed
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":")
+        jb.push_str(if ok { "true" } else { "false" })
+        jb.push_str(",\"abi_version\":")
+        jb.push_u64(gen.abi_version.to_u64())
+        jb.push_str(",\"schema_hash\":")
+        json_push_str(mut jb, hash_hex)
+        jb.push_str(",\"check\":")
+        jb.push_str(if check_only { "true" } else { "false" })
+        jb.push_str(",\"drifted\":")
+        jb.push_str(if drifted { "true" } else { "false" })
+        jb.push_str(",\"blood_bytes\":")
+        jb.push_u64(gen.blood_src.len())
+        jb.push_str(",\"java_bytes\":")
+        jb.push_u64(gen.java_src.len())
+        jb.push_str(",\"manifest_bytes\":")
+        jb.push_u64(gen.manifest_src.len())
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else if !has_any_out {
+        out_line("abi-gen: schema v${gen.abi_version} valid, hash ${hash_hex} (blood ${gen.blood_src.len()} B, java ${gen.java_src.len()} B, manifest ${gen.manifest_src.len()} B)")
+    } else if ok {
+        let verb: str = if check_only { "verified" } else { "done" }
+        out_line("abi-gen: ${verb} (schema v${gen.abi_version}, hash ${hash_hex})")
+    }
+
+    if ok { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// `marrow build-host [--out-dir <path>] [--root <path>] [--skip-agent17]`
+// ---------------------------------------------------------------------------
+
+/// Ordered host build script plan selected by `select_host_build_scripts`.
+pub struct HostBuildPlan {
+    /// True when the unified `host/src/build-core.{ps1,sh}` script was selected.
+    pub unified_core: bool
+    /// Relative script paths under the repository root to run in sequence.
+    pub scripts: Vec<str>
+    /// Candidate relative JAR paths produced by the selected scripts.
+    pub artifact_jars: Vec<str>
+}
+
+/// Selects the host build script sequence from detected script presence flags.
+pub fn select_host_build_scripts(
+    win: bool,
+    has_build_core: bool,
+    has_host_build: bool,
+    has_agent17_build: bool,
+    skip_agent17: bool,
+) -> HostBuildPlan {
+    let scripts: Vec<str> = Vec.new<str>()
+    let jars: Vec<str> = Vec.new<str>()
+    let ext: str = if win { "ps1" } else { "sh" }
+    if has_build_core {
+        scripts.push("host/src/build-core.${ext}")
+        jars.push("host/build/marrow-bridge.jar")
+        jars.push("host/build/marrow-agent.jar")
+        return HostBuildPlan {
+            unified_core: true
+            scripts: move scripts
+            artifact_jars: move jars
+        }
+    }
+    if has_host_build {
+        scripts.push("host/build.${ext}")
+        jars.push("host/build/marrow-bridge.jar")
+        jars.push("host/build/marrow-agent.jar")
+    }
+    if win && has_agent17_build && !skip_agent17 {
+        scripts.push("host/agent17/build.ps1")
+        jars.push("host/agent17/build/marrow-bridge17.jar")
+        jars.push("host/agent17/build/marrow-agent17.jar")
+    }
+    HostBuildPlan {
+        unified_core: false
+        scripts: move scripts
+        artifact_jars: move jars
+    }
+}
+
+priv fn find_shell_for_host_script(win: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    if win {
+        match std.sys.which("pwsh.exe", std.sys.WhichMode.BinaryOnly) {
+            .Some(found) => found,
+            .None => match std.sys.which("powershell.exe", std.sys.WhichMode.BinaryOnly) {
+                .Some(ps) => ps,
+                .None => "pwsh.exe",
+            },
+        }
+    } else {
+        match std.sys.which("bash", std.sys.WhichMode.BinaryOnly) {
+            .Some(found) => found,
+            .None => "/bin/sh",
+        }
+    }
+}
+
+priv fn print_build_host_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow build-host [--out-dir <path>] [--root <path>] [--skip-agent17]")
+}
+
+priv fn cmd_build_host(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out_dir: str = ""
+    let root: str = "."
+    let skip_agent17: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            print_build_host_usage()
+            return 0u8
+        } else if a == "--out-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            out_dir = args[i].clone()
+        } else if a == "--root" && i + 1u64 < args.len() {
+            i += 1u64
+            root = args[i].clone()
+        } else if a == "--skip-agent17" {
+            skip_agent17 = true
+        } else {
+            err_line("error: unknown argument: ${a}")
+            print_build_host_usage()
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if !is_safe_cli_dir_path(root) {
+        err_line("error: unsafe --root directory '${root}'")
+        return 2u8
+    }
+    if out_dir.len() > 0u64 && !is_safe_cli_dir_path(out_dir) {
+        err_line("error: unsafe --out-dir directory '${out_dir}'")
+        return 2u8
+    }
+
+    let win: bool = is_win()
+    let ext: str = if win { "ps1" } else { "sh" }
+    let has_core: bool = fs_exists(pjoin(root, "host/src/build-core.${ext}"))
+    let has_host: bool = fs_exists(pjoin(root, "host/build.${ext}"))
+    let has_a17: bool = win && fs_exists(pjoin(root, "host/agent17/build.ps1"))
+    let plan: HostBuildPlan = select_host_build_scripts(win, has_core, has_host, has_a17, skip_agent17)
+
+    if plan.scripts.len() == 0u64 {
+        err_line("error: no host build script found under ${root}/host (expected host/src/build-core.${ext} or host/build.${ext})")
+        return 1u8
+    }
+
+    let shell: str = find_shell_for_host_script(win)
+    let si: u64 = 0u64
+    while si < plan.scripts.len() {
+        let rel_script: str = plan.scripts[si].clone()
+        let full_script: str = pjoin_os(root, rel_script)
+        let sargs: Vec<str> = Vec.new<str>()
+        if win {
+            sargs.push("-NoProfile")
+            sargs.push("-ExecutionPolicy")
+            sargs.push("Bypass")
+            sargs.push("-File")
+            sargs.push(full_script.clone())
+        } else {
+            sargs.push(full_script.clone())
+        }
+        out_line("build-host: running ${rel_script}")
+        let rc: u8 = run_cmd_inherit(shell, sargs, "")
+        if rc != 0u8 {
+            err_line("error: host build script failed: ${rel_script} (exit ${rc})")
+            return rc
+        }
+        si += 1u64
+    }
+
+    if out_dir.len() > 0u64 {
+        if !fs_mkdir_all(out_dir) {
+            err_line("error: failed to create output directory '${out_dir}'")
+            return 1u8
+        }
+        let copied: u64 = 0u64
+        let ji: u64 = 0u64
+        while ji < plan.artifact_jars.len() {
+            let src: str = pjoin(root, plan.artifact_jars[ji])
+            if fs_exists(src) {
+                match fs_read_bytes(src) {
+                    .Some(data) => {
+                        let dst: str = pjoin(out_dir, pbase(src))
+                        if !fs_write_bytes(dst, data.view_of()) {
+                            err_line("error: failed to copy ${src} -> ${dst}")
+                            return 1u8
+                        }
+                        out_line("build-host: copied ${dst} (${data.len()} B)")
+                        copied += 1u64
+                    },
+                    .None => {
+                        err_line("error: failed to read built JAR ${src}")
+                        return 1u8
+                    },
+                }
+            }
+            ji += 1u64
+        }
+        if copied == 0u64 {
+            err_line("error: no built host JARs were found to copy into ${out_dir}")
+            return 1u8
+        }
+    }
+
+    out_line("build-host: ok")
+    0u8
+}
+
+test "cli_abi_gen_and_check_roundtrip" {
+    let gen_res: Result<AbiGenOutputs, str> = generate_abi_outputs()
+    match gen_res {
+        .Ok { value } => {
+            assert value.abi_version == wire.ABI_SCHEMA_VERSION
+            assert value.schema_hash != 0u64
+            assert value.blood_src.contains("ABI_SCHEMA_HASH")
+            assert value.java_src.contains("public final class HostAbi")
+            assert value.manifest_src.contains("HOOK_")
+        },
+        .Err { .. } => assert false,
+    }
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-abi-gen-unit-tmp")
+        let _pre: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _post: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let pb: str = pjoin(base, "abi.blood")
+        let pj: str = pjoin(base, "HostAbi.java")
+        let pm: str = pjoin(base, "hooks.blood")
+
+        // Dry run with no --out-* flags succeeds without creating files.
+        assert cmd_abi_gen(["abi-gen"]) == 0u8
+        assert !fs_exists(pb)
+
+        // Write all three outputs, verify --check passes.
+        assert cmd_abi_gen(["abi-gen", "--out-blood", pb.clone(), "--out-java", pj.clone(), "--out-manifest", pm.clone()]) == 0u8
+        assert cmd_abi_gen(["abi-gen", "--out-blood", pb.clone(), "--out-java", pj.clone(), "--out-manifest", pm.clone(), "--check"]) == 0u8
+
+        // CRLF normalization keeps --check green on Windows checkouts.
+        let .Some(java_txt) = fs_read_text(pj) else { assert false; return }
+        let crlf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let jb: [u8] = java_txt
+        let k: u64 = 0u64
+        while k < jb.len() {
+            if jb[k] == 10u8 { crlf.push_byte(13u8) }
+            crlf.push_byte(jb[k])
+            k += 1u64
+        }
+        assert fs_write_bytes(pj, crlf.view_of())
+        assert cmd_abi_gen(["abi-gen", "--out-java", pj.clone(), "--check"]) == 0u8
+
+        // Drift triggers exit code 1.
+        assert fs_write_text(pm, "// drifted\n")
+        assert cmd_abi_gen(["abi-gen", "--out-manifest", pm.clone(), "--check"]) == 1u8
+    }
+}
+
+test "cli_build_host_script_selection" {
+    let win_core: HostBuildPlan = select_host_build_scripts(true, true, true, true, false)
+    assert win_core.unified_core
+    assert win_core.scripts.len() == 1u64 && win_core.scripts[0u64] == "host/src/build-core.ps1"
+
+    let unix_core: HostBuildPlan = select_host_build_scripts(false, true, true, false, false)
+    assert unix_core.unified_core
+    assert unix_core.scripts.len() == 1u64 && unix_core.scripts[0u64] == "host/src/build-core.sh"
+
+    let win_legacy: HostBuildPlan = select_host_build_scripts(true, false, true, true, false)
+    assert !win_legacy.unified_core
+    assert win_legacy.scripts.len() == 2u64
+    assert win_legacy.scripts[0u64] == "host/build.ps1"
+    assert win_legacy.scripts[1u64] == "host/agent17/build.ps1"
+
+    let win_skip: HostBuildPlan = select_host_build_scripts(true, false, true, true, true)
+    assert win_skip.scripts.len() == 1u64 && win_skip.scripts[0u64] == "host/build.ps1"
+
+    let unix_legacy: HostBuildPlan = select_host_build_scripts(false, false, true, true, false)
+    assert unix_legacy.scripts.len() == 1u64 && unix_legacy.scripts[0u64] == "host/build.sh"
+
+    let missing: HostBuildPlan = select_host_build_scripts(true, false, false, false, false)
+    assert missing.scripts.len() == 0u64
+}

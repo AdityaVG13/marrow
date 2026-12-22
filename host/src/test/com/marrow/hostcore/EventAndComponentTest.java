@@ -1,0 +1,1380 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
+import com.marrow.hostcore.ComponentInternBridge.DecodedDelta;
+import com.marrow.hostcore.ComponentInternBridge.DeltaSink;
+import com.marrow.hostcore.ComponentInternBridge.EnchantmentEntry;
+import com.marrow.hostcore.ComponentInternBridge.StackSerializer;
+import com.marrow.hostcore.PlayerInvSync.ItemMaxStackResolver;
+import com.marrow.hostcore.PlayerInvSync.MirrorStack;
+import com.marrow.hostcore.PlayerInvSync.MutableSlot;
+import com.marrow.hostcore.PlayerInvSync.PlayerHeader;
+import com.marrow.hostcore.PlayerInvSync.RejectReason;
+import com.marrow.hostcore.PlayerInvSync.SlotReader;
+import com.marrow.hostcore.PlayerInvSync.ValidatedCommand;
+import com.marrow.hostcore.WorldEventGate.DefIdResolver;
+import com.marrow.hostcore.WorldEventGate.EventSink;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Standalone pure-Java-8 verification suite for {@link WorldEventGate},
+ * {@link ComponentInternBridge}, and {@link PlayerInvSync}.
+ */
+public final class EventAndComponentTest {
+    private static int checks;
+
+    private EventAndComponentTest() {
+    }
+
+    public static void main(String[] args) {
+        testWorldEventGateTripleFireAndDefId();
+        testWorldEventGateClientDropAndNonDedup();
+        testWorldEventGateRingWraparound256();
+        testWorldEventGatePassiveDestroyAndHelpers();
+
+        testXxh64Vectors();
+        testMcp1EmptyAndByteParity();
+        testMcp1OrderIndependenceAndUnsignedHashSort();
+        testMcp1DeduplicationTombstoneAndValidation();
+        testTypedPayloadHelpers();
+        testMcd1DeltaParityAndCorruption();
+        testEnchantedPickaxeRoundTripAndFailClosed();
+        testInternBridgeRefcountLruAndBounds();
+        testInternBridgeBijectivityAndDeltaSinkRollback();
+
+        testPlayerInvSyncConstantsAndCapacity();
+        testPlayerInvSyncSnapshotByteParityAndRoundTrip();
+        testPlayerInvSyncInvGenDiffing();
+        testPlayerInvSyncTwoPlayerIsolationAndCommands();
+        testPlayerInvSyncCommandValidationEdgeCases();
+
+        System.out.println("[EventAndComponentTest] PASS (" + checks + " checks)");
+    }
+
+    // -----------------------------------------------------------------------
+    // WorldEventGate tests
+    // -----------------------------------------------------------------------
+
+    private static final class RecordingSink implements EventSink {
+        int count;
+        long lastTick;
+        int lastKind;
+        long lastHookBit;
+        long lastPlayer;
+        int lastDim;
+        long lastPos;
+        int lastFace;
+        int lastHand;
+        boolean lastSneaking;
+        int lastDefId;
+        int lastStateMeta;
+        Object lastHeld;
+        int returnFlags;
+
+        @Override
+        public int onEvent(
+                long serverTick,
+                int eventKind,
+                long hookBit,
+                long playerEntityId,
+                int dimId,
+                long blockPos64,
+                int face,
+                int handOrdinal,
+                boolean sneaking,
+                int defId,
+                int stateMeta,
+                Object heldStack) {
+            count++;
+            lastTick = serverTick;
+            lastKind = eventKind;
+            lastHookBit = hookBit;
+            lastPlayer = playerEntityId;
+            lastDim = dimId;
+            lastPos = blockPos64;
+            lastFace = face;
+            lastHand = handOrdinal;
+            lastSneaking = sneaking;
+            lastDefId = defId;
+            lastStateMeta = stateMeta;
+            lastHeld = heldStack;
+            return returnFlags;
+        }
+    }
+
+    private static final class FakeBlockState {
+        final int defId;
+        final int stateMeta;
+
+        FakeBlockState(int defId, int stateMeta) {
+            this.defId = defId;
+            this.stateMeta = stateMeta;
+        }
+    }
+
+    private static final DefIdResolver FAKE_RESOLVER = new DefIdResolver() {
+        @Override
+        public int resolveDefId(Object blockStateOrBlock) {
+            return blockStateOrBlock instanceof FakeBlockState ? ((FakeBlockState) blockStateOrBlock).defId : 0;
+        }
+
+        @Override
+        public int resolveStateMeta(Object blockStateOrBlock) {
+            return blockStateOrBlock instanceof FakeBlockState ? ((FakeBlockState) blockStateOrBlock).stateMeta : 0;
+        }
+    };
+
+    private static void testWorldEventGateTripleFireAndDefId() {
+        eq(WorldEventGate.DEDUP_SLOTS, 256, "DEDUP_SLOTS == 256");
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_INTERACT;
+
+        FakeBlockState proxy = new FakeBlockState(42, 7);
+        long pos = WorldEventGate.packBlockPos(10, 64, -5);
+        Object wrench = "laserio:wrench";
+
+        // Simulate useItemOn + useWithoutItem + activateBlockOrUseItem in the same tick.
+        int r1 = gate.fire(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 2, proxy, 0, true, wrench);
+        int r2 = gate.fire(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 2, proxy, 0, true, wrench);
+        int r3 = gate.fire(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 2, proxy, 0, true, wrench);
+
+        eq(sink.count, 1, "INTERACT triple-fire deduped to count == 1");
+        eq(r1, WorldEventGate.OUT_CANCEL_INTERACT, "first call returns sink outFlags");
+        eq(r2, 0, "second duplicate returns 0");
+        eq(r3, 0, "third duplicate returns 0");
+        eq(sink.lastDefId, 42, "upfront proxy defId attached on first fire");
+        eq(sink.lastStateMeta, 7, "upfront proxy stateMeta attached on first fire");
+        eq(sink.lastHookBit, WorldEventGate.HOOK_BLOCK_INTERACT, "hookBit matches INTERACT");
+        check(sink.lastSneaking && sink.lastFace == 2 && sink.lastHand == 0 && sink.lastHeld == wrench,
+                "interact fields forwarded");
+
+        // Triple-fire PLACE for the same tick/pos/player.
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        gate.fire(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 1, proxy, 0, false, null);
+        gate.fire(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 1, proxy, 0, false, null);
+        gate.fire(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 1, proxy, 0, false, null);
+        eq(sink.count, 2, "PLACE triple-fire deduped to single additional dispatch");
+        eq(sink.lastHookBit, WorldEventGate.HOOK_BLOCK_PLACE, "hookBit matches PLACE");
+
+        // Triple-fire BREAK for a vanilla block (defId == 0).
+        FakeBlockState vanilla = new FakeBlockState(0, 99);
+        gate.fireAt(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, 10, 64, -5, 1, vanilla, 0, false, null);
+        gate.fireAt(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, 10, 64, -5, 1, vanilla, 0, false, null);
+        gate.fireAt(sink, FAKE_RESOLVER, false, false, 100L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, 10, 64, -5, 1, vanilla, 0, false, null);
+        eq(sink.count, 3, "BREAK triple-fire deduped to single additional dispatch");
+        eq(sink.lastDefId, 0, "vanilla block gets defId == 0");
+        eq(sink.lastStateMeta, 0, "vanilla block stateMeta forced to 0");
+        eq(sink.lastHookBit, WorldEventGate.HOOK_BLOCK_BREAK, "hookBit matches BREAK");
+        eq(gate.dispatchedCount(), 3L, "dispatchedCount == 3");
+        eq(gate.droppedDedupCount(), 6L, "droppedDedupCount == 6");
+
+        // Null block or resolver also attaches defId == 0.
+        gate.fire(sink, null, false, false, 100L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, WorldEventGate.packBlockPos(1, 2, 3), 0, proxy, 0, false, null);
+        eq(sink.count, 4, "null resolver still fires");
+        eq(sink.lastDefId, 0, "null resolver yields defId == 0");
+    }
+
+    private static void testWorldEventGateClientDropAndNonDedup() {
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        long pos = WorldEventGate.packBlockPos(5, 70, 9);
+
+        // Zero-tuple on fresh ring must fire once (not collide with uninitialized zeros).
+        gate.fireWithDefId(sink, false, false, 0L, 0, 0L, 0, 0L, 0, 0, 0, 0, false, null);
+        gate.fireWithDefId(sink, false, false, 0L, 0, 0L, 0, 0L, 0, 0, 0, 0, false, null);
+        eq(sink.count, 1, "zero tuple fires once on fresh ring");
+
+        // Client-side event is dropped and must NOT pollute dedup ring for the server event.
+        int cr = gate.fireWithDefId(sink, true, false, 50L, WorldEventGate.EV_BLOCK_INTERACT,
+                10L, 0, pos, 0, 9, 0, 0, false, null);
+        eq(cr, 0, "client-side event returns 0");
+        eq(sink.count, 1, "client-side event dropped");
+        eq(gate.droppedClientCount(), 1L, "droppedClientCount == 1");
+
+        int sr = gate.fireWithDefId(sink, false, false, 50L, WorldEventGate.EV_BLOCK_INTERACT,
+                10L, 0, pos, 0, 9, 0, 0, false, null);
+        eq(sr, WorldEventGate.OUT_CANCEL_EVENT, "server event after client drop fires");
+        eq(sink.count, 2, "server event count incremented");
+
+        // Cross-tick non-dedup.
+        gate.fireWithDefId(sink, false, false, 51L, WorldEventGate.EV_BLOCK_INTERACT,
+                10L, 0, pos, 0, 9, 0, 0, false, null);
+        eq(sink.count, 3, "next tick fires");
+
+        // Cross-player non-dedup, including 64-bit IDs sharing low 28 bits.
+        long pHighA = 0x0000_0001_0000_000AL;
+        long pHighB = 0x0000_0002_0000_000AL;
+        gate.fireWithDefId(sink, false, false, 51L, WorldEventGate.EV_BLOCK_INTERACT,
+                pHighA, 0, pos, 0, 9, 0, 0, false, null);
+        gate.fireWithDefId(sink, false, false, 51L, WorldEventGate.EV_BLOCK_INTERACT,
+                pHighB, 0, pos, 0, 9, 0, 0, false, null);
+        gate.fireWithDefId(sink, false, false, 51L, WorldEventGate.EV_BLOCK_INTERACT,
+                pHighB, 0, pos, 0, 9, 0, 0, false, null);
+        eq(sink.count, 5, "distinct 64-bit players do not collide");
+
+        // Cross-position non-dedup.
+        gate.fireWithDefId(sink, false, false, 51L, WorldEventGate.EV_BLOCK_INTERACT,
+                10L, 0, WorldEventGate.packBlockPos(6, 70, 9), 0, 9, 0, 0, false, null);
+        eq(sink.count, 6, "different position fires");
+
+        // Reset clears ring.
+        gate.reset();
+        eq(gate.ringCount(), 0, "reset clears ringCount");
+        gate.fireWithDefId(sink, false, false, 51L, WorldEventGate.EV_BLOCK_INTERACT,
+                10L, 0, pos, 0, 9, 0, 0, false, null);
+        eq(sink.count, 7, "event fires again after reset");
+    }
+
+    private static void testWorldEventGateRingWraparound256() {
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+
+        for (int i = 0; i < 256; i++) {
+            long pos = WorldEventGate.packBlockPos(i, 64, 0);
+            gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_INTERACT,
+                    1L, 0, pos, 0, i + 1, 0, 0, false, null);
+        }
+        eq(sink.count, 256, "256 distinct events accepted");
+        eq(gate.ringCount(), 256, "ringCount capped at 256");
+
+        // All 256 remain deduplicated.
+        for (int i = 0; i < 256; i++) {
+            long pos = WorldEventGate.packBlockPos(i, 64, 0);
+            gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_INTERACT,
+                    1L, 0, pos, 0, i + 1, 0, 0, false, null);
+        }
+        eq(sink.count, 256, "all 256 events remain deduplicated");
+
+        // 257th distinct event overwrites slot 0.
+        long pos256 = WorldEventGate.packBlockPos(256, 64, 0);
+        gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos256, 0, 300, 0, 0, false, null);
+        eq(sink.count, 257, "257th event accepted");
+        eq(gate.ringCount(), 256, "ringCount stays 256");
+
+        // Slot 1 is still deduped; slot 0 was evicted and fires again.
+        gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, WorldEventGate.packBlockPos(1, 64, 0), 0, 2, 0, 0, false, null);
+        eq(sink.count, 257, "entry 1 still deduped");
+        gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, WorldEventGate.packBlockPos(0, 64, 0), 0, 1, 0, 0, false, null);
+        eq(sink.count, 258, "evicted entry 0 fires again");
+    }
+
+    private static void testWorldEventGatePassiveDestroyAndHelpers() {
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+        long pos = WorldEventGate.packBlockPos(3, 4, 5);
+
+        gate.enterPlayerDestroy();
+        gate.enterPlayerDestroy();
+        eq(gate.activeDestroyDepth(), 2, "nested destroy depth == 2");
+        check(gate.isInPlayerDestroy(), "isInPlayerDestroy true");
+
+        gate.fireWithDefId(sink, false, true, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 5, 0, 0, false, null);
+        eq(sink.count, 0, "passive removal suppressed during player destroy");
+        eq(gate.droppedPassiveCount(), 1L, "droppedPassiveCount == 1");
+
+        // Non-passive break at same pos is NOT polluted by suppressed passive removal.
+        gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 5, 0, 0, false, null);
+        eq(sink.count, 1, "active player break fires");
+
+        gate.exitPlayerDestroy();
+        check(gate.isInPlayerDestroy(), "still inside destroy at depth 1");
+        gate.exitPlayerDestroy();
+        gate.exitPlayerDestroy();
+        eq(gate.activeDestroyDepth(), 0, "exit clamps at 0");
+
+        // Passive removal (e.g. explosion) fires once outside player destroy.
+        long pos2 = WorldEventGate.packBlockPos(8, 9, 10);
+        gate.fireWithDefId(sink, false, true, 10L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, pos2, 0, 5, 0, 0, false, null);
+        eq(sink.count, 2, "passive removal fires outside player destroy");
+
+        check(!WorldEventGate.isVetoed(0), "0 not vetoed");
+        check(!WorldEventGate.isVetoed(1 << 3), "unrelated flag not vetoed");
+        check(WorldEventGate.isVetoed(WorldEventGate.OUT_CANCEL_EVENT), "OUT_CANCEL_EVENT vetoed");
+        check(WorldEventGate.isVetoed(WorldEventGate.OUT_CANCEL_INTERACT), "OUT_CANCEL_INTERACT vetoed");
+
+        eq(WorldEventGate.packInteractMods(5, 1, true), 5 | (1 << 3) | (1 << 4), "packInteractMods");
+        eq(WorldEventGate.packStatePayload(0, 12), 0, "packStatePayload vanilla == 0");
+        eq(WorldEventGate.packStatePayload(42, 3), 42 | (3 << 20), "packStatePayload proxy");
+        eq(WorldEventGate.hookBitForEvent(999), 0L, "unknown event hookBit == 0");
+
+        int[] xs = { 0, -12, -12345, 33554431, -33554432 };
+        int[] ys = { 0, -64, 319, 2047, -2048 };
+        int[] zs = { 0, 340, 987654, -33554432, 33554431 };
+        for (int i = 0; i < xs.length; i++) {
+            long p = WorldEventGate.packBlockPos(xs[i], ys[i], zs[i]);
+            eq(WorldEventGate.unpackX(p), xs[i], "unpackX #" + i);
+            eq(WorldEventGate.unpackY(p), ys[i], "unpackY #" + i);
+            eq(WorldEventGate.unpackZ(p), zs[i], "unpackZ #" + i);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ComponentInternBridge tests
+    // -----------------------------------------------------------------------
+
+    private static void testXxh64Vectors() {
+        eq(ComponentInternBridge.xxh64(""), 0xEF46DB3751D8E999L, "xxh64 empty");
+        eq(ComponentInternBridge.xxh64("a"), 0xD24EC4F1A98C6E5BL, "xxh64 'a'");
+        // Canonical XXH64 reference vector (>= 32 bytes, tests 4-lane stripe loop).
+        String rep = "Nobody inspects the spammish repetition";
+        eq(ComponentInternBridge.xxh64(rep), 0xFBCEA83C8A378BF1L, "xxh64 39-byte vector");
+
+        byte[] padded = ("XXX" + rep + "YYY").getBytes(StandardCharsets.UTF_8);
+        eq(ComponentInternBridge.xxh64(padded, 3, rep.length(), 0L), 0xFBCEA83C8A378BF1L, "xxh64 slice parity");
+        check(ComponentInternBridge.xxh64(padded, 3, rep.length(), 1L) != 0xFBCEA83C8A378BF1L, "xxh64 seed alters hash");
+    }
+
+    private static void testMcp1EmptyAndByteParity() {
+        byte[] empty = ComponentInternBridge.emptyPatchBytes();
+        byte[] expectedEmpty = { 0x4D, 0x43, 0x50, 0x31, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        check(Arrays.equals(empty, expectedEmpty), "empty MCP1 matches exact 12 bytes");
+        check(ComponentInternBridge.isEmptyCanonicalPatch(empty, 0, empty.length), "isEmptyCanonicalPatch true");
+        check(ComponentInternBridge.isValidCanonicalPatch(empty, 0, empty.length), "empty MCP1 is valid");
+
+        byte[] fromNull = ComponentInternBridge.encodePatchChecked(null);
+        check(Arrays.equals(fromNull, expectedEmpty), "encodePatchChecked(null) -> empty MCP1");
+
+        // Mutating returned empty copy must not affect subsequent calls.
+        empty[0] = 0;
+        check(Arrays.equals(ComponentInternBridge.emptyPatchBytes(), expectedEmpty), "empty copy is defensive");
+
+        // Single-entry MCP1 byte-level inspection.
+        byte[] dmgPayload = ComponentInternBridge.encodeI32Payload(123);
+        byte[] encoded = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, dmgPayload)));
+        check(encoded != null, "single-entry encode succeeded");
+        byte[] keyBytes = ComponentInternBridge.KEY_DAMAGE.getBytes(StandardCharsets.UTF_8);
+        eq(encoded.length, 12 + 16 + keyBytes.length + 4, "single-entry total byte length");
+
+        ByteBuffer bb = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN);
+        eq(bb.getInt(0), 0x3150434D, "MCP1 magic");
+        eq(bb.getShort(4) & 0xFFFF, 1, "MCP1 version 1");
+        eq(bb.getShort(6) & 0xFFFF, 0, "MCP1 flags 0");
+        eq(bb.getInt(8), 1, "MCP1 entry count 1");
+        eq(bb.getLong(12), ComponentInternBridge.xxh64(ComponentInternBridge.KEY_DAMAGE), "entry key_hash");
+        eq(bb.getShort(20) & 0xFFFF, keyBytes.length, "entry key_len");
+        eq(bb.get(22) & 0xFF, 0, "entry flags 0");
+        eq(bb.get(23) & 0xFF, 0, "entry reserved 0");
+        eq(bb.getInt(24), 4, "entry payload_len 4");
+        check(Arrays.equals(Arrays.copyOfRange(encoded, 28, 28 + keyBytes.length), keyBytes), "entry key bytes");
+        eq(bb.getInt(28 + keyBytes.length), 123, "entry payload value 123");
+    }
+
+    private static void testMcp1OrderIndependenceAndUnsignedHashSort() {
+        ComponentEntry e1 = ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE,
+                ComponentInternBridge.encodeI32Payload(45));
+        ComponentEntry e2 = ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_NAME,
+                "Starforged".getBytes(StandardCharsets.UTF_8));
+        ComponentEntry e3 = ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                ComponentInternBridge.encodeEnchantmentsPayload(Arrays.asList(
+                        EnchantmentEntry.named("minecraft:unbreaking", 3),
+                        EnchantmentEntry.named("minecraft:efficiency", 5))));
+        ComponentEntry e4 = ComponentEntry.present(ComponentInternBridge.KEY_LORE,
+                ComponentInternBridge.encodeLorePayload(Arrays.asList("Line A", "Line B")));
+
+        byte[] pA = ComponentInternBridge.encodePatchChecked(Arrays.asList(e1, e2, e3, e4));
+        byte[] pB = ComponentInternBridge.encodePatchChecked(Arrays.asList(e4, e3, e2, e1));
+        byte[] pC = ComponentInternBridge.encodePatchChecked(Arrays.asList(e3, e1, e4, e2));
+        check(Arrays.equals(pA, pB) && Arrays.equals(pB, pC), "MCP1 bytes identical across permutations");
+        check(ComponentInternBridge.isValidCanonicalPatch(pA, 0, pA.length), "permuted MCP1 valid");
+
+        // Verify entries are strictly sorted by UNSIGNED u64 xxh64(key_id, 0).
+        // Confirm our key set spans both sign bits (negative signed long > positive signed long as u64).
+        String highKey = null;
+        String lowKey = null;
+        for (int i = 0; i < 64 && (highKey == null || lowKey == null); i++) {
+            String k = "marrow:k" + i;
+            long h = ComponentInternBridge.xxh64(k);
+            if (h < 0L) {
+                highKey = k;
+            } else {
+                lowKey = k;
+            }
+        }
+        check(highKey != null && lowKey != null, "found keys with opposite sign bit in xxh64");
+        byte[] pair = ComponentInternBridge.encodePatchChecked(Arrays.asList(
+                ComponentEntry.present(highKey, new byte[] { 1 }),
+                ComponentEntry.present(lowKey, new byte[] { 2 })));
+        List<ComponentEntry> decoded = ComponentInternBridge.decodePatch(pair, 0, pair.length);
+        check(decoded != null && decoded.size() == 2, "decoded 2 entries");
+        check(decoded.get(0).keyId().equals(lowKey) && decoded.get(1).keyId().equals(highKey),
+                "unsigned u64 hash sort places positive-signed hash before negative-signed hash");
+
+        // Verify identical intern meta_id regardless of input order.
+        ComponentInternBridge bridge = new ComponentInternBridge();
+        int idA = bridge.internPatch(Arrays.asList(e1, e2, e3, e4));
+        int idB = bridge.internPatch(Arrays.asList(e4, e2, e1, e3));
+        eq(idA, idB, "internPatch order-independent meta_id");
+        eq(bridge.refCount(idA), 2, "refCount incremented on duplicate intern");
+    }
+
+    private static void testMcp1DeduplicationTombstoneAndValidation() {
+        // Last-write-wins deduplication, empty key dropped, removed clears payload.
+        byte[] encoded = ComponentInternBridge.encodePatchChecked(Arrays.asList(
+                ComponentEntry.present("", new byte[] { 9 }),
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(10)),
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(99)),
+                ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_NAME, "old".getBytes(StandardCharsets.UTF_8)),
+                ComponentEntry.removed(ComponentInternBridge.KEY_CUSTOM_NAME)));
+        List<ComponentEntry> decoded = ComponentInternBridge.decodePatch(encoded, 0, encoded.length);
+        check(decoded != null && decoded.size() == 2, "empty key dropped and duplicate collapsed");
+        boolean sawDamage = false;
+        boolean sawRemovedName = false;
+        for (ComponentEntry e : decoded) {
+            if (e.keyId().equals(ComponentInternBridge.KEY_DAMAGE)) {
+                sawDamage = !e.isRemoved() && Integer.valueOf(99).equals(ComponentInternBridge.decodeI32Payload(e.payload()));
+            } else if (e.keyId().equals(ComponentInternBridge.KEY_CUSTOM_NAME)) {
+                sawRemovedName = e.isRemoved() && e.payload().length == 0;
+            }
+        }
+        check(sawDamage && sawRemovedName, "last-write-wins and removed tombstone verified");
+
+        // Only empty keys -> canonical 12-byte empty patch.
+        byte[] onlyEmpty = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present("", new byte[] { 1 })));
+        check(ComponentInternBridge.isEmptyCanonicalPatch(onlyEmpty, 0, onlyEmpty.length), "only-empty -> empty MCP1");
+
+        // Lone UTF-16 surrogate rejected by encoder.
+        check(ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present("bad\uD800key", new byte[0]))) == null,
+                "lone surrogate rejected");
+
+        // Truncated header.
+        check(!ComponentInternBridge.isValidCanonicalPatch(new byte[11], 0, 11), "reject len 11");
+
+        // Bad magic, version, flags.
+        byte[] badMagic = ComponentInternBridge.emptyPatchBytes();
+        badMagic[0] = 0;
+        check(!ComponentInternBridge.isValidCanonicalPatch(badMagic, 0, badMagic.length), "reject bad magic");
+        byte[] badVer = ComponentInternBridge.emptyPatchBytes();
+        badVer[4] = 2;
+        check(!ComponentInternBridge.isValidCanonicalPatch(badVer, 0, badVer.length), "reject bad version");
+        byte[] badFlags = ComponentInternBridge.emptyPatchBytes();
+        badFlags[6] = 1;
+        check(!ComponentInternBridge.isValidCanonicalPatch(badFlags, 0, badFlags.length), "reject non-zero header flags");
+
+        // Allocation bomb entry count (0xFFFFFFFF).
+        byte[] bomb = ComponentInternBridge.emptyPatchBytes();
+        ComponentInternBridge.putI32Le(bomb, 8, 0xFFFFFFFF);
+        check(!ComponentInternBridge.isValidCanonicalPatch(bomb, 0, bomb.length), "reject entry count bomb");
+
+        // Build valid 1-entry base ("a" -> [0x42]) for mutation checks.
+        byte[] valid = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present("a", new byte[] { 0x42 })));
+        check(ComponentInternBridge.isValidCanonicalPatch(valid, 0, valid.length), "base valid");
+
+        // Forged key_hash.
+        byte[] forged = Arrays.copyOf(valid, valid.length);
+        forged[12] ^= 0x01;
+        check(!ComponentInternBridge.isValidCanonicalPatch(forged, 0, forged.length), "reject forged key_hash");
+
+        // Reserved entry flag bit 0x02.
+        byte[] badEflag = Arrays.copyOf(valid, valid.length);
+        badEflag[22] = 0x02;
+        check(!ComponentInternBridge.isValidCanonicalPatch(badEflag, 0, badEflag.length), "reject reserved eflag");
+
+        // Non-zero reserved byte.
+        byte[] badResv = Arrays.copyOf(valid, valid.length);
+        badResv[23] = 0x01;
+        check(!ComponentInternBridge.isValidCanonicalPatch(badResv, 0, badResv.length), "reject non-zero reserved byte");
+
+        // Removed flag with non-empty payload.
+        byte[] remWithPayload = Arrays.copyOf(valid, valid.length);
+        remWithPayload[22] = 0x01;
+        check(!ComponentInternBridge.isValidCanonicalPatch(remWithPayload, 0, remWithPayload.length),
+                "reject removed entry with non-empty payload");
+
+        // Trailing byte.
+        byte[] trailing = Arrays.copyOf(valid, valid.length + 1);
+        check(!ComponentInternBridge.isValidCanonicalPatch(trailing, 0, trailing.length), "reject trailing byte");
+
+        // Payload length bomb.
+        byte[] pbomb = Arrays.copyOf(valid, valid.length);
+        ComponentInternBridge.putI32Le(pbomb, 24, 0x7FFFFFFF);
+        check(!ComponentInternBridge.isValidCanonicalPatch(pbomb, 0, pbomb.length), "reject payload_len overflow");
+
+        // Invalid UTF-8 key (0xFF and surrogate 0xED 0xA0 0x80 and overlong 0xC0 0xAF).
+        byte[][] badUtf8Keys = {
+            new byte[] { (byte) 0xFF },
+            new byte[] { (byte) 0xED, (byte) 0xA0, (byte) 0x80 },
+            new byte[] { (byte) 0xC0, (byte) 0xAF },
+            new byte[] { (byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80 },
+        };
+        for (int i = 0; i < badUtf8Keys.length; i++) {
+            byte[] bk = badUtf8Keys[i];
+            byte[] buf = new byte[12 + 16 + bk.length];
+            ComponentInternBridge.putI32Le(buf, 0, ComponentInternBridge.PATCH_MAGIC);
+            ComponentInternBridge.putU16Le(buf, 4, 1);
+            ComponentInternBridge.putI32Le(buf, 8, 1);
+            ComponentInternBridge.putI64Le(buf, 12, ComponentInternBridge.xxh64(bk, 0, bk.length, 0L));
+            ComponentInternBridge.putU16Le(buf, 20, bk.length);
+            System.arraycopy(bk, 0, buf, 28, bk.length);
+            check(!ComponentInternBridge.isValidCanonicalPatch(buf, 0, buf.length), "reject bad UTF-8 key #" + i);
+        }
+
+        // Unsorted keys rejected.
+        long ha = ComponentInternBridge.xxh64("a");
+        long hb = ComponentInternBridge.xxh64("b");
+        byte firstByte = Long.compareUnsigned(ha, hb) > 0 ? (byte) 'a' : (byte) 'b';
+        byte secondByte = firstByte == 'a' ? (byte) 'b' : (byte) 'a';
+        byte[] unsorted = new byte[12 + 2 * 17];
+        ComponentInternBridge.putI32Le(unsorted, 0, ComponentInternBridge.PATCH_MAGIC);
+        ComponentInternBridge.putU16Le(unsorted, 4, 1);
+        ComponentInternBridge.putI32Le(unsorted, 8, 2);
+        ComponentInternBridge.putI64Le(unsorted, 12, ComponentInternBridge.xxh64(new byte[] { firstByte }, 0, 1, 0L));
+        ComponentInternBridge.putU16Le(unsorted, 20, 1);
+        unsorted[28] = firstByte;
+        ComponentInternBridge.putI64Le(unsorted, 29, ComponentInternBridge.xxh64(new byte[] { secondByte }, 0, 1, 0L));
+        ComponentInternBridge.putU16Le(unsorted, 37, 1);
+        unsorted[45] = secondByte;
+        check(!ComponentInternBridge.isValidCanonicalPatch(unsorted, 0, unsorted.length), "reject unsorted keys");
+    }
+
+    private static void testTypedPayloadHelpers() {
+        eq(ComponentInternBridge.decodeI32Payload(ComponentInternBridge.encodeI32Payload(-42)).intValue(), -42, "i32 round-trip");
+        check(ComponentInternBridge.decodeI32Payload(new byte[3]) == null, "i32 short rejected");
+
+        check(Boolean.TRUE.equals(ComponentInternBridge.decodeBoolPayload(ComponentInternBridge.encodeBoolPayload(true))), "bool true");
+        check(Boolean.FALSE.equals(ComponentInternBridge.decodeBoolPayload(ComponentInternBridge.encodeBoolPayload(false))), "bool false");
+        check(Boolean.TRUE.equals(ComponentInternBridge.decodeBoolPayload(new byte[0])), "bool empty -> true");
+        check(ComponentInternBridge.decodeBoolPayload(new byte[2]) == null, "bool len 2 rejected");
+
+        List<String> lore = Arrays.asList("First line", "", "Third line");
+        byte[] loreBytes = ComponentInternBridge.encodeLorePayload(lore);
+        check(lore.equals(ComponentInternBridge.decodeLorePayload(loreBytes)), "lore round-trip");
+
+        // Enchantment ordering: numeric before named, sorted by id then level.
+        List<EnchantmentEntry> eFwd = Arrays.asList(
+                EnchantmentEntry.named("minecraft:unbreaking", 3),
+                EnchantmentEntry.numeric(32, 5),
+                EnchantmentEntry.named("minecraft:efficiency", 5),
+                EnchantmentEntry.numeric(16, 4));
+        List<EnchantmentEntry> eRev = new ArrayList<EnchantmentEntry>(eFwd);
+        Collections.reverse(eRev);
+        byte[] eb1 = ComponentInternBridge.encodeEnchantmentsPayload(eFwd);
+        byte[] eb2 = ComponentInternBridge.encodeEnchantmentsPayload(eRev);
+        check(Arrays.equals(eb1, eb2), "enchantment payload order-independent");
+        List<EnchantmentEntry> eDec = ComponentInternBridge.decodeEnchantmentsPayload(eb1);
+        check(eDec != null && eDec.size() == 4
+                && !eDec.get(0).isNamed() && eDec.get(0).numericId() == 16
+                && !eDec.get(1).isNamed() && eDec.get(1).numericId() == 32
+                && eDec.get(2).isNamed() && eDec.get(2).namedId().equals("minecraft:efficiency")
+                && eDec.get(3).isNamed() && eDec.get(3).namedId().equals("minecraft:unbreaking"),
+                "enchantment canonical sort order");
+    }
+
+    private static void testMcd1DeltaParityAndCorruption() {
+        byte[] canon = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present(
+                        ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(17))));
+
+        // Tiny output buffer stays untouched.
+        byte[] tiny = new byte[8];
+        Arrays.fill(tiny, (byte) 0xAA);
+        eq(ComponentInternBridge.encodeInternDelta(7, canon, 0, canon.length, tiny, 0), 0, "tiny delta buffer rejected");
+        eq(tiny[0] & 0xFF, 0xAA, "tiny delta buffer untouched");
+
+        byte[] frame = new byte[256];
+        eq(ComponentInternBridge.encodeInternDelta(0, canon, 0, canon.length, frame, 0), 0, "META_ID_EMPTY rejected");
+        eq(ComponentInternBridge.encodeInternDelta(0xFFFFFFFF, canon, 0, canon.length, frame, 0), 0, "0xFFFFFFFF rejected");
+        byte[] empty = ComponentInternBridge.emptyPatchBytes();
+        eq(ComponentInternBridge.encodeInternDelta(7, empty, 0, empty.length, frame, 0), 0, "empty patch rejected");
+
+        int written = ComponentInternBridge.encodeInternDelta(7, canon, 0, canon.length, frame, 4);
+        eq(written, ComponentInternBridge.DELTA_HEADER_BYTES + canon.length, "MCD1 exact length");
+
+        ByteBuffer bb = ByteBuffer.wrap(frame, 4, written).slice().order(ByteOrder.LITTLE_ENDIAN);
+        eq(bb.getInt(0), 0x3144434D, "MCD1 magic");
+        eq(bb.getShort(4) & 0xFFFF, 1, "MCD1 version");
+        eq(bb.getShort(6) & 0xFFFF, 0, "MCD1 flags");
+        eq(bb.getInt(8), 7, "MCD1 meta_id");
+        eq(bb.getInt(12), canon.length, "MCD1 payload_len");
+        eq(bb.getLong(16), ComponentInternBridge.xxh64(canon, 0, canon.length, 0L), "MCD1 xxh64 checksum");
+
+        DecodedDelta dec = ComponentInternBridge.decodeInternDelta(frame, 4, written);
+        check(dec != null && dec.metaId() == 7 && dec.payloadOffset() == 28 && dec.payloadLength() == canon.length,
+                "MCD1 decode slice parity");
+
+        // Bit flip in payload fails xxh64 check.
+        frame[4 + ComponentInternBridge.DELTA_HEADER_BYTES + 1] ^= 0x01;
+        check(ComponentInternBridge.decodeInternDelta(frame, 4, written) == null, "MCD1 bit flip rejected");
+        frame[4 + ComponentInternBridge.DELTA_HEADER_BYTES + 1] ^= 0x01;
+
+        // Trailing byte and truncation rejected.
+        check(ComponentInternBridge.decodeInternDelta(frame, 4, written + 1) == null, "MCD1 trailing byte rejected");
+        check(ComponentInternBridge.decodeInternDelta(frame, 4, written - 1) == null, "MCD1 truncation rejected");
+
+        // Non-zero flags rejected.
+        frame[4 + 6] = 1;
+        check(ComponentInternBridge.decodeInternDelta(frame, 4, written) == null, "MCD1 non-zero flags rejected");
+        frame[4 + 6] = 0;
+
+        // Boundary checks for JVM vs Blood meta_id ranges.
+        check(!ComponentInternBridge.isJvmMetaId(0) && !ComponentInternBridge.isBloodMetaId(0), "0 neither JVM nor Blood");
+        check(ComponentInternBridge.isJvmMetaId(1) && ComponentInternBridge.isJvmMetaId(0x7FFFFFFF), "JVM range ends");
+        check(!ComponentInternBridge.isJvmMetaId(0x80000000), "0x80000000 not JVM");
+        check(ComponentInternBridge.isBloodMetaId(0x80000000) && ComponentInternBridge.isBloodMetaId(0xFFFFFFFE), "Blood range ends");
+        check(!ComponentInternBridge.isBloodMetaId(0xFFFFFFFF), "0xFFFFFFFF not Blood");
+
+        // Blood-originated high-bit meta_id (0x80000001) round-trips cleanly.
+        int bloodId = 0x80000001;
+        int bw = ComponentInternBridge.encodeInternDelta(bloodId, canon, 0, canon.length, frame, 0);
+        check(bw > 0, "Blood meta_id MCD1 encode succeeded");
+        ComponentInternBridge receiver = new ComponentInternBridge();
+        eq(receiver.applyInternDelta(frame, 0, bw), bloodId, "Blood meta_id MCD1 applied");
+        check(Arrays.equals(receiver.lookupBytes(bloodId), canon), "Blood meta_id lookup matches");
+        eq(receiver.lookupIdByBytes(canon, 0, canon.length), bloodId, "lookupIdByBytes matches");
+        eq(receiver.lookupHash(bloodId).longValue(), ComponentInternBridge.xxh64(canon, 0, canon.length, 0L), "lookupHash matches");
+        byte[] reencoded = new byte[256];
+        int rw = receiver.encodeInternDeltaForId(bloodId, reencoded, 0);
+        eq(rw, bw, "encodeInternDeltaForId length matches");
+        check(Arrays.equals(Arrays.copyOf(reencoded, rw), Arrays.copyOf(frame, bw)), "encodeInternDeltaForId byte-identical");
+        eq(receiver.encodeInternDeltaForId(0, reencoded, 0), 0, "encodeInternDeltaForId rejects META_ID_EMPTY");
+        eq(receiver.encodeInternDeltaForId(99999, reencoded, 0), 0, "encodeInternDeltaForId rejects unknown");
+
+        // META_ID_EMPTY and invalid patch contracts.
+        eq(receiver.internCanonical(null), 0, "intern null -> 0");
+        eq(receiver.internCanonical(new byte[0]), 0, "intern empty -> 0");
+        eq(receiver.internCanonical(empty), 0, "intern empty MCP1 -> 0");
+        eq(receiver.internCanonical(new byte[] { 1, 2, 3 }), ComponentInternBridge.META_ID_INVALID, "intern invalid -> INVALID");
+        check(receiver.contains(0) && receiver.retain(0) && !receiver.release(0), "META_ID_EMPTY lifecycle");
+        eq(receiver.refCount(0), 0, "META_ID_EMPTY refCount == 0");
+        eq(receiver.lookupHash(0).longValue(), ComponentInternBridge.EMPTY_PATCH_HASH, "META_ID_EMPTY hash");
+    }
+
+    private static final class MockItemStack {
+        final long itemHash;
+        final int count;
+        final int damage;
+        final String customName;
+        final List<EnchantmentEntry> enchantments;
+        final List<String> lore;
+
+        MockItemStack(
+                long itemHash,
+                int count,
+                int damage,
+                String customName,
+                List<EnchantmentEntry> enchantments,
+                List<String> lore) {
+            this.itemHash = itemHash;
+            this.count = count;
+            this.damage = damage;
+            this.customName = customName;
+            this.enchantments = enchantments == null ? Collections.<EnchantmentEntry>emptyList() : enchantments;
+            this.lore = lore == null ? Collections.<String>emptyList() : lore;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof MockItemStack)) {
+                return false;
+            }
+            MockItemStack other = (MockItemStack) o;
+            return itemHash == other.itemHash
+                    && count == other.count
+                    && damage == other.damage
+                    && Objects.equals(customName, other.customName)
+                    && enchantments.equals(other.enchantments)
+                    && lore.equals(other.lore);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(Long.valueOf(itemHash), Integer.valueOf(count), Integer.valueOf(damage),
+                    customName, enchantments, lore);
+        }
+    }
+
+    private static final class MockStackSerializer implements StackSerializer<MockItemStack> {
+        int decodeCalls;
+
+        @Override
+        public byte[] encodeComponents(MockItemStack stack) {
+            List<ComponentEntry> entries = new ArrayList<ComponentEntry>();
+            if (stack.damage != 0) {
+                entries.add(ComponentEntry.present(
+                        ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(stack.damage)));
+            }
+            if (stack.customName != null) {
+                entries.add(ComponentEntry.present(
+                        ComponentInternBridge.KEY_CUSTOM_NAME, stack.customName.getBytes(StandardCharsets.UTF_8)));
+            }
+            if (!stack.enchantments.isEmpty()) {
+                entries.add(ComponentEntry.present(
+                        ComponentInternBridge.KEY_ENCHANTMENTS,
+                        ComponentInternBridge.encodeEnchantmentsPayload(stack.enchantments)));
+            }
+            if (!stack.lore.isEmpty()) {
+                entries.add(ComponentEntry.present(
+                        ComponentInternBridge.KEY_LORE, ComponentInternBridge.encodeLorePayload(stack.lore)));
+            }
+            return ComponentInternBridge.encodePatchChecked(entries);
+        }
+
+        @Override
+        public MockItemStack decodeStack(long itemHash, int count, int metaId, byte[] canonicalMcp1) {
+            decodeCalls++;
+            List<ComponentEntry> entries = ComponentInternBridge.decodePatch(canonicalMcp1, 0, canonicalMcp1.length);
+            if (entries == null) {
+                return null;
+            }
+            int damage = 0;
+            String name = null;
+            List<EnchantmentEntry> enchs = Collections.emptyList();
+            List<String> lore = Collections.emptyList();
+            for (ComponentEntry e : entries) {
+                if (e.isRemoved()) {
+                    continue;
+                }
+                if (ComponentInternBridge.KEY_DAMAGE.equals(e.keyId())) {
+                    damage = ComponentInternBridge.decodeI32Payload(e.payload()).intValue();
+                } else if (ComponentInternBridge.KEY_CUSTOM_NAME.equals(e.keyId())) {
+                    name = new String(e.payload(), StandardCharsets.UTF_8);
+                } else if (ComponentInternBridge.KEY_ENCHANTMENTS.equals(e.keyId())) {
+                    enchs = ComponentInternBridge.decodeEnchantmentsPayload(e.payload());
+                } else if (ComponentInternBridge.KEY_LORE.equals(e.keyId())) {
+                    lore = ComponentInternBridge.decodeLorePayload(e.payload());
+                }
+            }
+            return new MockItemStack(itemHash, count, damage, name, enchs, lore);
+        }
+    }
+
+    private static void testEnchantedPickaxeRoundTripAndFailClosed() {
+        final List<byte[]> emitted = new ArrayList<byte[]>();
+        ComponentInternBridge jvmBridge = new ComponentInternBridge(new DeltaSink() {
+            @Override
+            public boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length) {
+                eq(channelHash, ComponentInternBridge.INTERN_DELTA_CHANNEL_HASH, "delta channel hash matches");
+                check(ComponentInternBridge.isJvmMetaId(metaId), "emitted meta_id is in JVM range");
+                emitted.add(Arrays.copyOfRange(frame, offset, offset + length));
+                return true;
+            }
+        });
+        ComponentInternBridge peerBridge = new ComponentInternBridge();
+        MockStackSerializer serializer = new MockStackSerializer();
+
+        long pickHash = ComponentInternBridge.xxh64("minecraft:diamond_pickaxe");
+        MockItemStack pick = new MockItemStack(
+                pickHash,
+                1,
+                312,
+                "Tunnel Bore",
+                Arrays.asList(
+                        EnchantmentEntry.named("minecraft:efficiency", 5),
+                        EnchantmentEntry.named("minecraft:fortune", 3),
+                        EnchantmentEntry.named("minecraft:mending", 1),
+                        EnchantmentEntry.named("minecraft:unbreaking", 3)),
+                Arrays.asList("Forged in Marrow", "Deep slate breaker"));
+
+        // Plain stack maps to META_ID_EMPTY with zero deltas emitted.
+        MockItemStack plain = new MockItemStack(pickHash, 1, 0, null, null, null);
+        eq(jvmBridge.internStack(plain, serializer), ComponentInternBridge.META_ID_EMPTY, "plain pick -> meta_id 0");
+        eq(emitted.size(), 0, "plain pick emits 0 deltas");
+
+        // Enchanted pickaxe allocates JVM meta_id and emits 1 MCD1 delta.
+        int metaId = jvmBridge.internStack(pick, serializer);
+        check(ComponentInternBridge.isJvmMetaId(metaId), "enchanted pick gets JVM meta_id");
+        eq(emitted.size(), 1, "1 MCD1 delta emitted");
+
+        // Apply MCD1 delta on peer bridge (simulating Blood side).
+        byte[] delta = emitted.get(0);
+        eq(peerBridge.applyInternDelta(delta, 0, delta.length), metaId, "peer accepted MCD1");
+
+        // Re-interning the same pickaxe emits no duplicate delta.
+        int metaIdAgain = jvmBridge.internStack(pick, serializer);
+        eq(metaIdAgain, metaId, "re-intern returns same meta_id");
+        eq(emitted.size(), 1, "no duplicate delta emitted on hit");
+
+        // Reconstruct via peerBridge and verify zero component loss and same meta_id.
+        MockItemStack restored = peerBridge.decodeStack(pickHash, 1, metaId, serializer);
+        check(pick.equals(restored), "enchanted/damaged/renamed/lored pickaxe preserved 100%");
+        eq(jvmBridge.internStack(restored, serializer), metaId, "restored pickaxe re-interns to exact same meta_id");
+
+        // Unknown meta_id fails closed without invoking serializer.
+        int callsBefore = serializer.decodeCalls;
+        check(jvmBridge.decodeStack(pickHash, 1, 0x00BEEF, serializer) == null, "unknown meta_id returns null");
+        check(jvmBridge.decodeStack(pickHash, 1, ComponentInternBridge.META_ID_INVALID, serializer) == null,
+                "META_ID_INVALID returns null");
+        eq(serializer.decodeCalls, callsBefore, "serializer never called for unknown meta_id");
+    }
+
+    private static byte[] makePatch(String key, int val) {
+        return ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present(key, ComponentInternBridge.encodeI32Payload(val))));
+    }
+
+    private static void testInternBridgeRefcountLruAndBounds() {
+        ComponentInternBridge defaults = new ComponentInternBridge();
+        eq(defaults.maxEntries(), 65_536, "default maxEntries == 65,536");
+        eq(defaults.maxBytes(), 16L * 1024L * 1024L, "default maxBytes == 16 MiB");
+
+        ComponentInternBridge bridge = new ComponentInternBridge(3, 4096L);
+        byte[] a = makePatch("marrow:a", 1);
+        byte[] b = makePatch("marrow:b", 2);
+        byte[] c = makePatch("marrow:c", 3);
+        byte[] d = makePatch("marrow:d", 4);
+
+        int idA = bridge.internCanonical(a);
+        int idB = bridge.internCanonical(b);
+        int idC = bridge.internCanonical(c);
+        eq(bridge.size(), 3, "size == 3");
+        eq(bridge.pinnedCount(), 3, "pinnedCount == 3");
+
+        // Full and all pinned -> fails closed without evicting.
+        eq(bridge.internCanonical(d), ComponentInternBridge.META_ID_INVALID, "full pinned table rejects D");
+        check(bridge.contains(idA) && bridge.contains(idB) && bridge.contains(idC), "pinned A/B/C kept intact");
+
+        // Retain/release tracking.
+        check(bridge.retain(idA), "retain A");
+        eq(bridge.refCount(idA), 2, "refCount A == 2");
+        check(bridge.release(idA), "release A (2 -> 1)");
+        eq(bridge.refCount(idA), 1, "refCount A == 1");
+        check(bridge.release(idA), "release A (1 -> 0)");
+        eq(bridge.refCount(idA), 0, "refCount A == 0");
+        check(!bridge.release(idA), "release A at 0 returns false");
+        check(bridge.release(idB), "release B (1 -> 0)");
+        eq(bridge.pinnedCount(), 1, "pinnedCount == 1");
+        eq(bridge.unreferencedCount(), 2, "unreferencedCount == 2");
+
+        // Touch A so B becomes LRU and A becomes MRU.
+        check(Arrays.equals(bridge.lookupBytes(idA), a), "lookup A touches LRU");
+        int idD = bridge.internCanonical(d);
+        check(ComponentInternBridge.isJvmMetaId(idD), "D inserted by evicting LRU B");
+        check(!bridge.contains(idB), "B was evicted");
+        check(bridge.contains(idA) && bridge.contains(idC) && bridge.contains(idD), "A, C, D remain");
+        eq(bridge.evictedCount(), 1L, "evictedCount == 1");
+
+        // Resurrect A via retain so it is no longer unreferenced.
+        check(bridge.retain(idA), "resurrect A");
+        eq(bridge.refCount(idA), 1, "A refCount == 1");
+        eq(bridge.unreferencedCount(), 0, "unreferencedCount == 0");
+
+        // Explicit evictUnreferenced.
+        bridge.release(idD);
+        eq(bridge.evictUnreferenced(), 1, "evictUnreferenced removed 1");
+        check(!bridge.contains(idD), "D evicted");
+
+        // Byte-budget eviction and oversized atomic failure.
+        int entryLen = a.length;
+        ComponentInternBridge byteBridge = new ComponentInternBridge(10, entryLen * 2L);
+        int ba = byteBridge.internCanonical(a);
+        int bb = byteBridge.internCanonical(b);
+        byteBridge.release(ba);
+        byteBridge.release(bb);
+        byte[] huge = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present("marrow:huge", new byte[entryLen * 2])));
+        eq(byteBridge.internCanonical(huge), ComponentInternBridge.META_ID_INVALID, "oversized entry rejected");
+        check(byteBridge.contains(ba) && byteBridge.contains(bb), "oversized failure does not evict cache");
+
+        int bc = byteBridge.internCanonical(c);
+        check(ComponentInternBridge.isJvmMetaId(bc), "byte budget evicts oldest to fit C");
+        check(!byteBridge.contains(ba) && byteBridge.contains(bb) && byteBridge.contains(bc), "ba evicted, bb+bc kept");
+
+        // Pinned entry consumes half the budget, leaving bb unreferenced; inserting a patch that
+        // fits maxBytes alone but exceeds (maxBytes - pinnedBytes) must NOT evict bb.
+        byte[] twoEntrySized = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.present("marrow:m", new byte[entryLen - 28 + 4])));
+        check(twoEntrySized.length > entryLen && twoEntrySized.length <= entryLen * 2, "twoEntrySized in (1x, 2x]");
+        eq(byteBridge.internCanonical(twoEntrySized), ComponentInternBridge.META_ID_INVALID, "insufficient pinned headroom rejects");
+        check(byteBridge.contains(bb) && byteBridge.contains(bc), "unreferenced bb preserved on failed insert");
+    }
+
+    private static void testInternBridgeBijectivityAndDeltaSinkRollback() {
+        final boolean[] accept = { false };
+        ComponentInternBridge bridge = new ComponentInternBridge(16, 4096L, new DeltaSink() {
+            @Override
+            public boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length) {
+                return accept[0];
+            }
+        });
+        byte[] a = makePatch("marrow:a", 1);
+        byte[] b = makePatch("marrow:b", 2);
+
+        eq(bridge.internCanonical(a), ComponentInternBridge.META_ID_INVALID, "rejected deltaSink aborts intern");
+        eq(bridge.size(), 0, "size stays 0 after deltaSink rejection");
+
+        accept[0] = true;
+        int idA = bridge.internCanonical(a);
+        check(ComponentInternBridge.isJvmMetaId(idA), "accepted deltaSink commits intern");
+
+        // Bijectivity conflict against pinned entry.
+        check(!bridge.insertWithId(idA, b, 0, b.length), "conflict on pinned meta_id rejected");
+        check(!bridge.insertWithId(idA + 100, a, 0, a.length), "conflict on pinned content rejected");
+        // Idempotent re-insert succeeds and bumps refCount.
+        check(bridge.insertWithId(idA, a, 0, a.length), "idempotent re-insert succeeds");
+        eq(bridge.refCount(idA), 2, "idempotent re-insert bumped refCount");
+
+        // Release both refs -> unreferenced entry may be replaced on peer ID reuse.
+        bridge.release(idA);
+        bridge.release(idA);
+        check(bridge.insertWithId(idA, b, 0, b.length), "unreferenced meta_id replaced on peer reuse");
+        check(Arrays.equals(bridge.lookupBytes(idA), b), "replaced bytes active");
+    }
+
+    // -----------------------------------------------------------------------
+    // PlayerInvSync tests
+    // -----------------------------------------------------------------------
+
+    private static void testPlayerInvSyncConstantsAndCapacity() {
+        eq(PlayerInvSync.MAX_PLAYERS, 256, "MAX_PLAYERS == 256");
+        eq(PlayerInvSync.PLAYER_INV_SLOTS, 41, "PLAYER_INV_SLOTS == 41");
+        eq(PlayerInvSync.PLAYER_CARRIED_SLOT, 41, "PLAYER_CARRIED_SLOT == 41");
+        eq(PlayerInvSync.PLAYER_TOTAL_SLOTS, 42, "PLAYER_TOTAL_SLOTS == 42");
+        eq(PlayerInvSync.PLAYER_SLOT_BYTES, 24, "PLAYER_SLOT_BYTES == 24");
+        eq(PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES, 1008, "PLAYER_INV_SNAPSHOT_BYTES == 1008");
+        eq(PlayerInvSync.PLAYER_SNAPSHOT_HEADER_BYTES, 136, "PLAYER_SNAPSHOT_HEADER_BYTES == 136");
+        eq(PlayerInvSync.PLAYER_SNAPSHOT_FULL_BYTES, 1144, "PLAYER_SNAPSHOT_FULL_BYTES == 1144");
+
+        PlayerInvSync sync = new PlayerInvSync();
+        check(!sync.registerPlayer(0L), "entityId 0 rejected");
+        check(!sync.upsertPlayer(1L, 0, 0, "p", 0, Double.NaN, 0, 0, 0, 0, 0, 0), "NaN pose rejected");
+        check(!sync.upsertPlayer(1L, 0, 0, "p", 0, 0, Double.POSITIVE_INFINITY, 0, 0, 0, 0, 0), "Inf pose rejected");
+        check(!sync.upsertPlayer(1L, 0, 0, "p", 0, 0, 0, 0, Float.NaN, 0, 0, 0), "NaN yaw rejected");
+
+        // Fill all 256 players using full 64-bit IDs including negative signed longs.
+        for (int i = 0; i < 256; i++) {
+            long id = (i % 2 == 0) ? (0x1000_0000_0000_0000L + i + 1L) : (0x8000_0000_0000_0000L + i + 1L);
+            check(sync.registerPlayer(id), "register player #" + i);
+        }
+        eq(sync.playerCount(), 256, "256 players registered");
+        check(!sync.registerPlayer(999_999L), "257th player rejected");
+
+        // Remove one and verify a new player can take the freed slot.
+        long victim = 0x1000_0000_0000_0001L;
+        check(sync.removePlayer(victim), "remove player 0");
+        check(!sync.hasPlayer(victim), "removed player absent");
+        eq(sync.playerCount(), 255, "255 players remain");
+        check(sync.registerPlayer(999_999L), "replacement player accepted");
+        eq(sync.playerCount(), 256, "256 players again");
+
+        // Dimension clear and clearAll.
+        sync.upsertPlayer(999_999L, 0, 0, "nether", -1, 0, 0, 0, 0, 0, 0, 0);
+        eq(sync.clearPlayersDim(-1), 1, "clearPlayersDim(-1) removed 1");
+        sync.clearAll();
+        eq(sync.playerCount(), 0, "clearAll emptied mirror");
+    }
+
+    private static void testPlayerInvSyncSnapshotByteParityAndRoundTrip() {
+        PlayerInvSync src = new PlayerInvSync();
+        long pid = 0x0001_0002_0003_0004L;
+        long uuidHi = 0x1122334455667788L;
+        long uuidLo = 0x99AABBCCDDEEFF00L;
+        // 62 ASCII bytes + 4-byte emoji = 66 bytes -> must clamp cleanly to 62 bytes without splitting UTF-8.
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 62; i++) {
+            sb.append('A');
+        }
+        sb.append("\uD83D\uDE80");
+        check(src.upsertPlayer(pid, uuidHi, uuidLo, sb.toString(), -1, 12.5, 64.25, -99.75, 45.5f, -15.25f, 99, 99),
+                "upsert player with clamped slot/mode/name");
+
+        long diaHash = ComponentInternBridge.xxh64("minecraft:diamond");
+        long pickHash = ComponentInternBridge.xxh64("minecraft:diamond_pickaxe");
+        int highMeta = 0x80000005;
+        check(src.syncSlot(pid, 0, diaHash, 32, 64, 0), "set slot 0");
+        check(src.syncSlot(pid, 40, pickHash, 1, 1, highMeta), "set offhand slot 40");
+        check(src.syncSlot(pid, 41, diaHash, 5, 0, 77), "set carried slot 41 with maxStack 0 -> 64");
+
+        // Undersized buffer returns 0.
+        eq(src.encodePlayerSnapshot(pid, true, new byte[1143], 0), 0, "undersized full snapshot rejected");
+        eq(src.encodePlayerSnapshot(pid, false, new byte[135], 0), 0, "undersized header snapshot rejected");
+
+        byte[] buf = new byte[PlayerInvSync.PLAYER_SNAPSHOT_FULL_BYTES];
+        eq(src.encodePlayerSnapshot(pid, true, buf, 0), 1144, "full snapshot == 1144 bytes");
+
+        ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        eq(bb.getLong(0), pid, "hdr entity_id");
+        eq(bb.getLong(8), uuidHi, "hdr uuid_hi");
+        eq(bb.getLong(16), uuidLo, "hdr uuid_lo");
+        eq(bb.getDouble(24), 12.5, "hdr x");
+        eq(bb.getDouble(32), 64.25, "hdr y");
+        eq(bb.getDouble(40), -99.75, "hdr z");
+        eq(bb.getFloat(48), 45.5f, "hdr yaw");
+        eq(bb.getFloat(52), -15.25f, "hdr pitch");
+        eq(bb.getInt(56), -1, "hdr dim");
+        eq(bb.getInt(60), 3, "hdr inv_gen");
+        eq(bb.get(64) & 0xFF, 8, "hdr selected_slot clamped to 8");
+        eq(bb.get(65) & 0xFF, 0, "hdr game_mode clamped to 0");
+        eq(bb.get(66) & 0xFF, 62, "hdr name_len clamped cleanly before 4-byte emoji");
+        eq(bb.get(67) & 0xFF, PlayerInvSync.PLAYER_SNAP_HAS_INV, "hdr flags HAS_INV");
+        eq(bb.get(68 + 62) & 0xFF, 0, "hdr name zero-padded");
+        eq(bb.getInt(132), 0, "hdr reserved 0");
+
+        // Slot 0 @ 136
+        eq(bb.getLong(136), diaHash, "slot 0 item_hash");
+        eq(bb.getInt(144), 32, "slot 0 count");
+        eq(bb.getInt(148), 64, "slot 0 max_stack");
+        eq(bb.getInt(152), 0, "slot 0 meta_id");
+        eq(bb.getInt(156), 0, "slot 0 reserved");
+
+        // Slot 40 @ 136 + 40 * 24 = 1096
+        int s40 = 136 + 40 * 24;
+        eq(bb.getLong(s40), pickHash, "slot 40 item_hash");
+        eq(bb.getInt(s40 + 8), 1, "slot 40 count");
+        eq(bb.getInt(s40 + 12), 1, "slot 40 max_stack");
+        eq(bb.getInt(s40 + 16), highMeta, "slot 40 unsigned meta_id preserved");
+        eq(bb.getInt(s40 + 20), 0, "slot 40 reserved");
+
+        // Slot 41 (carried) @ 136 + 41 * 24 = 1120
+        int s41 = 136 + 41 * 24;
+        eq(bb.getLong(s41), diaHash, "slot 41 item_hash");
+        eq(bb.getInt(s41 + 8), 5, "slot 41 count");
+        eq(bb.getInt(s41 + 12), 64, "slot 41 max_stack normalized to 64");
+        eq(bb.getInt(s41 + 16), 77, "slot 41 meta_id");
+        eq(bb.getInt(s41 + 20), 0, "slot 41 reserved");
+
+        // Round-trip into fresh PlayerInvSync.
+        PlayerInvSync dst = new PlayerInvSync();
+        check(!dst.decodePlayerSnapshot(buf, 0, 200), "truncated HAS_INV snapshot rejected");
+        check(dst.decodePlayerSnapshot(buf, 0, buf.length), "full snapshot decoded");
+        PlayerHeader hdr = dst.getPlayerHeader(pid);
+        check(hdr != null && hdr.name().length() == 62 && hdr.dim() == -1 && hdr.invGen() == 3, "header round-trip");
+        check(MirrorStack.of(diaHash, 32, 64, 0).equals(dst.getSlot(pid, 0)), "slot 0 round-trip");
+        check(MirrorStack.of(pickHash, 1, 1, highMeta).equals(dst.getSlot(pid, 40)), "slot 40 round-trip");
+        check(MirrorStack.of(diaHash, 5, 64, 77).equals(dst.getCarried(pid)), "carried round-trip");
+
+        // Standalone 1,008-byte inventory snapshot matches slice [136..1144).
+        byte[] invOnly = new byte[1008];
+        eq(src.encodeInventorySnapshot(pid, invOnly, 0), 1008, "encodeInventorySnapshot == 1008");
+        check(Arrays.equals(invOnly, Arrays.copyOfRange(buf, 136, 1144)), "inv snapshot matches full snapshot tail");
+
+        // Header-only snapshot preserves existing slots on decode.
+        byte[] hdrOnly = new byte[136];
+        eq(src.encodePlayerSnapshot(pid, false, hdrOnly, 0), 136, "header-only == 136");
+        check(dst.decodePlayerSnapshot(hdrOnly, 0, 136), "header-only decode succeeds");
+        check(MirrorStack.of(pickHash, 1, 1, highMeta).equals(dst.getSlot(pid, 40)), "header-only preserves slots");
+
+        // Matching non-zero invGen deduplicates snapshot inventory on decode; invGen == 0 forces apply.
+        byte[] stale = Arrays.copyOf(buf, buf.length);
+        PlayerInvSync.encodeStackLe(stale, 136, 0L, 0, 0, 0);
+        check(dst.decodePlayerSnapshot(stale, 0, stale.length), "stale-gen header accepted");
+        check(MirrorStack.of(diaHash, 32, 64, 0).equals(dst.getSlot(pid, 0)), "matching invGen skipped slot overwrite");
+        ComponentInternBridge.putI32Le(stale, 60, 0);
+        check(dst.decodePlayerSnapshot(stale, 0, stale.length), "unversioned invGen=0 applied");
+        check(dst.getSlot(pid, 0).isEmpty(), "invGen=0 overwrote slot 0");
+
+        // listPlayerIds & decodeStackLe bounds.
+        long[] ids = new long[4];
+        eq(dst.listPlayerIds(ids), 1, "listPlayerIds count == 1");
+        eq(ids[0], pid, "listPlayerIds entry matches pid");
+        check(PlayerInvSync.decodeStackLe(new byte[23], 0).isEmpty(), "short decodeStackLe -> EMPTY");
+    }
+
+    private static void testPlayerInvSyncInvGenDiffing() {
+        PlayerInvSync sync = new PlayerInvSync();
+        long pid = 77L;
+        sync.registerPlayer(pid);
+        eq(sync.getInvGen(pid), 0, "initial invGen == 0");
+
+        final long[] hashes = new long[42];
+        final int[] counts = new int[42];
+        final int[] maxStacks = new int[42];
+        final int[] metas = new int[42];
+        SlotReader reader = new SlotReader() {
+            @Override
+            public void read(int slot, MutableSlot out) {
+                out.set(hashes[slot], counts[slot], maxStacks[slot], metas[slot]);
+            }
+        };
+
+        // Syncing all empty does not bump invGen.
+        check(!sync.syncInventory(pid, reader), "empty sync reports no change");
+        eq(sync.getInvGen(pid), 0, "invGen still 0");
+
+        // Change two slots in one batch -> invGen bumps once.
+        long pickHash = ComponentInternBridge.xxh64("minecraft:diamond_pickaxe");
+        long coalHash = ComponentInternBridge.xxh64("minecraft:coal");
+        hashes[0] = pickHash; counts[0] = 1; maxStacks[0] = 1; metas[0] = 10;
+        hashes[1] = coalHash; counts[1] = 16; maxStacks[1] = 64; metas[1] = 0;
+        check(sync.syncInventory(pid, reader), "batch change detected");
+        eq(sync.getInvGen(pid), 1, "invGen bumped once for multi-slot change");
+        check(sync.isInvDirty(pid), "invDirty set");
+        sync.clearInvDirty(pid);
+
+        // Identical re-sync does not bump invGen.
+        check(!sync.syncInventory(pid, reader), "identical re-sync reports no change");
+        eq(sync.getInvGen(pid), 1, "invGen unchanged at 1");
+        check(!sync.isInvDirty(pid), "invDirty stays false");
+
+        // Changing ONLY meta_id (same item_hash, count, max_stack) MUST bump invGen.
+        metas[0] = 11;
+        check(sync.syncInventory(pid, reader), "meta_id change detected");
+        eq(sync.getInvGen(pid), 2, "invGen bumped to 2 on meta_id change");
+
+        // Changing ONLY max_stack bumps invGen.
+        maxStacks[1] = 32;
+        check(sync.syncInventory(pid, reader), "max_stack change detected");
+        eq(sync.getInvGen(pid), 3, "invGen bumped to 3");
+
+        // Changing ONLY carried slot 41 bumps invGen.
+        hashes[41] = coalHash; counts[41] = 2; maxStacks[41] = 64; metas[41] = 0;
+        check(sync.syncInventory(pid, reader), "carried change detected");
+        eq(sync.getInvGen(pid), 4, "invGen bumped to 4");
+
+        // Pose update preserves slots and does NOT bump invGen.
+        sync.upsertPlayer(pid, 1, 2, "Alex", 0, 5, 6, 7, 1f, 2f, 3, 0);
+        eq(sync.getInvGen(pid), 4, "pose update does not bump invGen");
+        eq(sync.getSlot(pid, 0).metaId(), 11, "pose update preserves slot meta_id");
+
+        // nextInvGen skips 0 on u32 wrap.
+        eq(PlayerInvSync.nextInvGen(0), 1, "nextInvGen(0) == 1");
+        eq(PlayerInvSync.nextInvGen(0xFFFFFFFE), 0xFFFFFFFF, "nextInvGen(max-1) == max");
+        eq(PlayerInvSync.nextInvGen(0xFFFFFFFF), 1, "nextInvGen(max) wraps to 1, skipping 0");
+    }
+
+    private static void testPlayerInvSyncTwoPlayerIsolationAndCommands() {
+        ComponentInternBridge bridge = new ComponentInternBridge();
+        MockStackSerializer serializer = new MockStackSerializer();
+        PlayerInvSync sync = new PlayerInvSync();
+
+        final long p1 = 101L;
+        final long p2 = 202L;
+        final long pickHash = ComponentInternBridge.xxh64("minecraft:diamond_pickaxe");
+        final long pearlHash = ComponentInternBridge.xxh64("minecraft:ender_pearl");
+        final long diaHash = ComponentInternBridge.xxh64("minecraft:diamond");
+        final ItemMaxStackResolver maxStacks = new ItemMaxStackResolver() {
+            @Override
+            public int maxStackForItem(long itemHash) {
+                if (itemHash == pickHash) {
+                    return 1;
+                }
+                if (itemHash == pearlHash) {
+                    return 16;
+                }
+                if (itemHash == diaHash) {
+                    return 64;
+                }
+                return 0;
+            }
+        };
+
+        sync.upsertPlayer(p1, 1, 1, "Player1", 0, 0, 64, 0, 0, 0, 0, 0);
+        sync.upsertPlayer(p2, 2, 2, "Player2", 0, 10, 64, 0, 0, 0, 0, 0);
+        sync.syncSlot(p1, 0, diaHash, 10, 64, 0);
+        int p1GenBefore = sync.getInvGen(p1);
+
+        MockItemStack pick = new MockItemStack(
+                pickHash, 1, 88, "P2 Pick",
+                Collections.singletonList(EnchantmentEntry.named("minecraft:silk_touch", 1)),
+                Collections.singletonList("Owned by P2"));
+        int pickMeta = bridge.internStack(pick, serializer);
+
+        // Player 2 click sends CMD_SET_PLAYER_SLOT targeting p2 (amount 99 -> clamped to 1).
+        byte[] cmdP2 = PlayerInvSync.encodeSetPlayerSlotCmd(0, 99, pickHash, p2, pickMeta);
+
+        // Validating p2's command against p1 MUST fail closed with PLAYER_MISMATCH.
+        ValidatedCommand wrongPlayer = sync.validateCommandForTrackedPlayer(
+                PlayerInvSync.CMD_SET_PLAYER_SLOT, p1, cmdP2, 0, cmdP2.length, bridge, maxStacks);
+        check(!wrongPlayer.isAccepted() && wrongPlayer.rejectReason() == RejectReason.PLAYER_MISMATCH,
+                "p2 command rejected against p1");
+        check(!sync.applyCommandToMirror(wrongPlayer), "rejected command does not apply");
+
+        // Validating against p2 succeeds, clamps count to 1, and preserves pickMeta.
+        ValidatedCommand okP2 = sync.validateCommandForTrackedPlayer(
+                PlayerInvSync.CMD_SET_PLAYER_SLOT, p2, cmdP2, 0, cmdP2.length, bridge, maxStacks);
+        check(okP2.isAccepted(), "p2 command accepted");
+        eq(okP2.playerEntityId(), p2, "target player is p2");
+        eq(okP2.slot(), 0, "slot is 0");
+        eq(okP2.count(), 1, "count clamped 99 -> 1");
+        eq(okP2.maxStack(), 1, "maxStack == 1");
+        eq(okP2.metaId(), pickMeta, "meta_id preserved");
+        MockItemStack rebuilt = bridge.decodeStack(okP2.itemHash(), okP2.count(), okP2.metaId(), serializer);
+        check(pick.equals(rebuilt), "reconstructed p2 pick matches 100%");
+
+        check(sync.applyCommandToMirror(okP2), "applied to p2 mirror");
+        // Player 1 is completely untouched.
+        check(MirrorStack.of(diaHash, 10, 64, 0).equals(sync.getSlot(p1, 0)), "p1 slot 0 untouched");
+        eq(sync.getInvGen(p1), p1GenBefore, "p1 invGen untouched");
+        check(MirrorStack.of(pickHash, 1, 1, pickMeta).equals(sync.getSlot(p2, 0)), "p2 slot 0 updated");
+        eq(sync.getInvGen(p2), 1, "p2 invGen bumped to 1");
+
+        // Player 2 CMD_SET_CARRIED clamps 50 pearls -> 16 and leaves p1 carried empty.
+        byte[] carCmd = PlayerInvSync.encodeSetCarriedCmd(50, 0, pearlHash, p2);
+        ValidatedCommand okCar = sync.validateCommandForTrackedPlayer(
+                PlayerInvSync.CMD_SET_CARRIED, p2, carCmd, 0, carCmd.length, bridge, maxStacks);
+        check(okCar.isAccepted() && okCar.slot() == 41 && okCar.count() == 16, "carried clamped to 16");
+        check(sync.applyCommandToMirror(okCar), "carried applied to p2");
+        check(sync.getCarried(p1).isEmpty(), "p1 carried still empty");
+        eq(sync.getCarried(p2).count(), 16, "p2 carried count == 16");
+
+        // Player 2 CMD_DROP_ITEM clamps 99 pearls -> 16 and does not alter mirror slots.
+        byte[] dropCmd = PlayerInvSync.encodeDropItemCmd(99, pickMeta, pearlHash, p2);
+        int p2GenBeforeDrop = sync.getInvGen(p2);
+        ValidatedCommand okDrop = sync.validateCommandForTrackedPlayer(
+                PlayerInvSync.CMD_DROP_ITEM, p2, dropCmd, 0, dropCmd.length, bridge, maxStacks);
+        check(okDrop.isAccepted() && okDrop.slot() == -1 && okDrop.count() == 16 && okDrop.metaId() == pickMeta,
+                "drop clamped and kept meta_id");
+        check(sync.applyCommandToMirror(okDrop), "drop accepted for tracked player");
+        eq(sync.getInvGen(p2), p2GenBeforeDrop, "drop does not alter mirror slots");
+    }
+
+    private static void testPlayerInvSyncCommandValidationEdgeCases() {
+        ComponentInternBridge bridge = new ComponentInternBridge(4, 4096L);
+        PlayerInvSync sync = new PlayerInvSync();
+        long pid = 55L;
+        long diaHash = ComponentInternBridge.xxh64("minecraft:diamond");
+        sync.registerPlayer(pid);
+
+        // Unknown meta_id fails closed across all three opcodes.
+        byte[] badMetaSlot = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, diaHash, pid, 0x12345);
+        ValidatedCommand r1 = PlayerInvSync.validateCommand(
+                PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, badMetaSlot, 0, badMetaSlot.length, bridge, 64);
+        check(!r1.isAccepted() && r1.rejectReason() == RejectReason.UNKNOWN_META_ID && r1.canonicalMcp1() == null,
+                "SET_PLAYER_SLOT unknown meta_id rejected fail-closed");
+
+        byte[] badMetaCar = PlayerInvSync.encodeSetCarriedCmd(1, 0x12345, diaHash, pid);
+        ValidatedCommand r2 = PlayerInvSync.validateCommand(
+                PlayerInvSync.CMD_SET_CARRIED, pid, badMetaCar, 0, badMetaCar.length, bridge, 64);
+        check(!r2.isAccepted() && r2.rejectReason() == RejectReason.UNKNOWN_META_ID,
+                "SET_CARRIED unknown meta_id rejected fail-closed");
+
+        byte[] badMetaDrop = PlayerInvSync.encodeDropItemCmd(1, 0x12345, diaHash, pid);
+        ValidatedCommand r3 = PlayerInvSync.validateCommand(
+                PlayerInvSync.CMD_DROP_ITEM, pid, badMetaDrop, 0, badMetaDrop.length, bridge, 64);
+        check(!r3.isAccepted() && r3.rejectReason() == RejectReason.UNKNOWN_META_ID,
+                "DROP_ITEM unknown meta_id rejected fail-closed");
+
+        // Evicted meta_id also fails closed.
+        int tempMeta = bridge.internCanonical(makePatch("marrow:temp", 1));
+        bridge.release(tempMeta);
+        bridge.evictUnreferenced();
+        byte[] evictedCmd = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, diaHash, pid, tempMeta);
+        ValidatedCommand rEv = PlayerInvSync.validateCommand(
+                PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, evictedCmd, 0, evictedCmd.length, bridge, 64);
+        check(!rEv.isAccepted() && rEv.rejectReason() == RejectReason.UNKNOWN_META_ID,
+                "evicted meta_id rejected fail-closed");
+
+        // Null bridge with non-zero meta_id rejected fail-closed.
+        ValidatedCommand rNullBridge = PlayerInvSync.validateCommand(
+                PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, badMetaSlot, 0, badMetaSlot.length, null, 64);
+        check(!rNullBridge.isAccepted() && rNullBridge.rejectReason() == RejectReason.UNKNOWN_META_ID,
+                "null bridge rejects non-zero meta_id");
+
+        // Slot bounds for CMD_SET_PLAYER_SLOT (0..40).
+        int[] badSlots = { -1, 41, 99, Integer.MIN_VALUE };
+        for (int s : badSlots) {
+            byte[] bs = PlayerInvSync.encodeSetPlayerSlotCmd(s, 1, diaHash, pid, 0);
+            ValidatedCommand rs = PlayerInvSync.validateCommand(
+                    PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, bs, 0, bs.length, bridge, 64);
+            check(!rs.isAccepted() && rs.rejectReason() == RejectReason.INVALID_SLOT, "bad slot rejected: " + s);
+        }
+
+        // Legacy truncated 16 B / 12 B payloads and trailing bytes rejected.
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, new byte[16], 0, 16, bridge, 64)
+                .rejectReason() == RejectReason.INVALID_PAYLOAD_LENGTH, "16 B SET_PLAYER_SLOT rejected");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, new byte[29], 0, 29, bridge, 64)
+                .rejectReason() == RejectReason.INVALID_PAYLOAD_LENGTH, "29 B SET_PLAYER_SLOT rejected");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_CARRIED, pid, new byte[12], 0, 12, bridge, 64)
+                .rejectReason() == RejectReason.INVALID_PAYLOAD_LENGTH, "12 B SET_CARRIED rejected");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_DROP_ITEM, pid, new byte[25], 0, 25, bridge, 64)
+                .rejectReason() == RejectReason.INVALID_PAYLOAD_LENGTH, "25 B DROP_ITEM rejected");
+
+        // Unsupported opcode, playerEntityId == 0, unknown tracked player.
+        check(PlayerInvSync.validateCommand(28, pid, new byte[24], 0, 24, bridge, 64)
+                .rejectReason() == RejectReason.UNSUPPORTED_OPCODE, "unsupported opcode rejected");
+        byte[] zeroCmdPlayer = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, diaHash, 0L, 0);
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, zeroCmdPlayer, 0, 28, bridge, 64)
+                .rejectReason() == RejectReason.INVALID_PLAYER_ID, "cmd player 0 rejected");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, 0L, zeroCmdPlayer, 0, 28, bridge, 64)
+                .rejectReason() == RejectReason.INVALID_PLAYER_ID, "target player 0 rejected");
+        byte[] untrackedCmd = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, diaHash, 999L, 0);
+        check(sync.validateCommandForTrackedPlayer(PlayerInvSync.CMD_SET_PLAYER_SLOT, 999L, untrackedCmd, 0, 28, bridge,
+                new ItemMaxStackResolver() {
+                    @Override
+                    public int maxStackForItem(long itemHash) {
+                        return 64;
+                    }
+                }).rejectReason() == RejectReason.UNKNOWN_PLAYER, "untracked player rejected");
+
+        // Clear slot (amount <= 0 or itemHash == 0) accepted for SET_PLAYER_SLOT / SET_CARRIED.
+        byte[] clearNeg = PlayerInvSync.encodeSetPlayerSlotCmd(5, Integer.MIN_VALUE, diaHash, pid, 0);
+        ValidatedCommand rc = PlayerInvSync.validateCommand(
+                PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, clearNeg, 0, 28, bridge, 64);
+        check(rc.isAccepted() && rc.isEmptyStack() && rc.count() == 0 && rc.itemHash() == 0L && rc.metaId() == 0,
+                "negative amount clears slot");
+        byte[] clearCar = PlayerInvSync.encodeSetCarriedCmd(0, 0, diaHash, pid);
+        ValidatedCommand rcc = PlayerInvSync.validateCommand(
+                PlayerInvSync.CMD_SET_CARRIED, pid, clearCar, 0, 24, bridge, 64);
+        check(rcc.isAccepted() && rcc.isEmptyStack() && rcc.slot() == 41, "zero amount clears carried");
+
+        // DROP_ITEM with amount <= 0 or itemHash == 0 rejected as EMPTY_DROP.
+        byte[] dropZero = PlayerInvSync.encodeDropItemCmd(0, 0, diaHash, pid);
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_DROP_ITEM, pid, dropZero, 0, 24, bridge, 64)
+                .rejectReason() == RejectReason.EMPTY_DROP, "drop 0 rejected");
+        byte[] dropAir = PlayerInvSync.encodeDropItemCmd(5, 0, 0L, pid);
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_DROP_ITEM, pid, dropAir, 0, 24, bridge, 64)
+                .rejectReason() == RejectReason.EMPTY_DROP, "drop air rejected");
+
+        // Unknown item (maxStack <= 0) rejected.
+        byte[] unknownItem = PlayerInvSync.encodeSetPlayerSlotCmd(0, 5, 0xCAFEBABEL, pid, 0);
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, unknownItem, 0, 28, bridge, 0)
+                .rejectReason() == RejectReason.UNKNOWN_ITEM, "unknown item rejected");
+    }
+
+    // -----------------------------------------------------------------------
+    // Minimal assertion helpers
+    // -----------------------------------------------------------------------
+
+    private static void check(boolean cond, String msg) {
+        checks++;
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+    }
+
+    private static void eq(int actual, int expected, String msg) {
+        checks++;
+        if (actual != expected) {
+            throw new AssertionError("FAIL: " + msg + " (expected " + expected + ", got " + actual + ")");
+        }
+    }
+
+    private static void eq(long actual, long expected, String msg) {
+        checks++;
+        if (actual != expected) {
+            throw new AssertionError("FAIL: " + msg + " (expected 0x" + Long.toHexString(expected)
+                    + ", got 0x" + Long.toHexString(actual) + ")");
+        }
+    }
+
+    private static void eq(double actual, double expected, String msg) {
+        checks++;
+        if (Double.doubleToRawLongBits(actual) != Double.doubleToRawLongBits(expected)) {
+            throw new AssertionError("FAIL: " + msg + " (expected " + expected + ", got " + actual + ")");
+        }
+    }
+
+    private static void eq(float actual, float expected, String msg) {
+        checks++;
+        if (Float.floatToRawIntBits(actual) != Float.floatToRawIntBits(expected)) {
+            throw new AssertionError("FAIL: " + msg + " (expected " + expected + ", got " + actual + ")");
+        }
+    }
+}

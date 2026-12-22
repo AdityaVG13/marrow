@@ -29,8 +29,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  check [workspace-root] [--blood] [--strict-wiring] [--json] verify DAG and wiring rules\n")
     b.push_str("  test [mod-dir] [args...]                      run `blood test` with isolated --db\n")
     b.push_str("  prop [--seed <N|0xHEX>] [--cases <N>] [--json] run deterministic property-based test suites\n")
-    b.push_str("  build <mod-dir> [--dev|--release] [-o <out>]  build hot-reloadable --cdylib mod\n")
-    b.push_str("  fuse <mod-or-mods-dir> -o <out.clot> [opts]   pack 1 mod or mods dir + assets into .clot\n")
+    b.push_str("  abi-gen [--out-blood <p>] [--out-java <p>] [--out-manifest <p>] [--check] emit ABI files\n")
+    b.push_str("  build-host [--out-dir <path>]                 build standalone Java host JARs\n")
+    b.push_str("  build <mod-dir> [--dev|--release] [-o <out>]  build hot-reloadable --cdylib mod (.bmod)\n")
+    b.push_str("  fuse <dir> -o <out.clot> [--compile] [opts]   pack or compile mod/pack + assets into .clot\n")
     b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
     b.push_str("  import-assets <mod> <zip> -o <out.clot>       import allowed upstream mod assets to .clot\n")
     b.push_str("  dev <mod-dir> [--game-dir <d>] [--slot 0]     watch, rebuild, and hot-reload via /act\n")
@@ -61,6 +63,8 @@ pub fn registered_cli_subcommands() -> Vec<str> {
         "check",
         "test",
         "prop",
+        "abi-gen",
+        "build-host",
         "build",
         "fuse",
         "inspect",
@@ -117,6 +121,10 @@ priv fn run_cli() -> u8 needs {
         return cmd_test(args)
     } else if cmd == "prop" {
         return cmd_prop(args)
+    } else if cmd == "abi-gen" {
+        return cmd_abi_gen(args)
+    } else if cmd == "build-host" {
+        return cmd_build_host(args)
     } else if cmd == "build" {
         return cmd_build(args)
     } else if cmd == "fuse" {
@@ -286,7 +294,7 @@ test "cli_mcp_protocol_framing" {
         _ => assert false,
     }
 
-    // Unknown method returns -32601; bad JSON returns -32700.
+    // Unknown method returns -32601; bad JSON returns -32700; non-object returns -32600.
     match mcp_handle_protocol("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}") {
         .Some(.Some(resp)) => assert resp.contains("-32601"),
         _ => assert false,
@@ -295,42 +303,70 @@ test "cli_mcp_protocol_framing" {
         .Some(.Some(resp)) => assert resp.contains("-32700"),
         _ => assert false,
     }
+    match mcp_handle_protocol("42") {
+        .Some(.Some(resp)) => assert resp.contains("-32600"),
+        _ => assert false,
+    }
+
+    // marrow dev mod_reload payload confinement (.marrow/dev/).
+    assert is_safe_dev_rel_path("ping.dll")
+    assert is_safe_dev_rel_path("sub/ping.so")
+    assert !is_safe_dev_rel_path("../ping.dll")
+    assert !is_safe_dev_rel_path("/abs/ping.dll")
+    assert !is_safe_dev_rel_path("C:/dev/ping.dll")
+    assert !is_safe_dev_rel_path("CON.dll")
+    assert !is_safe_dev_rel_path("ping.exe")
+    match build_dev_reload_payload(1u32, "ping.dll") {
+        .Ok { value } => assert value == "{\"type\":\"mod_reload\",\"slot\":1,\"path\":\"ping.dll\"}",
+        .Err { .. } => assert false,
+    }
+    assert build_dev_reload_payload(0u32, "../escape.dll") is .Err { .. }
 }
 
 test "cli_dag_check_repo_tier_table" {
     // Removed legacy packages must no longer have a tier.
     assert package_tier("bshader_core", false) is .None
     assert package_tier("sim", false) is .None
+    assert package_tier("mui", false) is .None
     assert package_tier("unknown_pkg", false) is .None
-    assert package_tier("unknown_mod", true) == .Some(5u32)
+    assert package_tier("unknown_mod", true) == .Some(6u32)
 
-    // Spot-check standalone packages across Tiers 0..6.
-    assert package_tier("resource", false) == .Some(0u32)
-    assert package_tier("semver", false) == .Some(0u32)
-    assert package_tier("zip", false) == .Some(0u32)
-    assert package_tier("bcfg", false) == .Some(0u32)
-    assert package_tier("diag", false) == .Some(1u32)
-    assert package_tier("launcher", false) == .Some(1u32)
-    assert package_tier("video", false) == .Some(1u32)
-    assert package_tier("content", false) == .Some(1u32)
-    assert package_tier("mesh", false) == .Some(1u32)
-    assert package_tier("marrow", false) == .Some(2u32)
-    assert package_tier("storage", false) == .Some(2u32)
-    assert package_tier("progress", false) == .Some(2u32)
-    assert package_tier("worldgen", false) == .Some(2u32)
-    assert package_tier("bot", false) == .Some(2u32)
-    assert package_tier("importer", false) == .Some(2u32)
-    assert package_tier("ui", false) == .Some(3u32)
-    assert package_tier("kit_studio", false) == .Some(4u32)
-    assert package_tier("kit_vanilla", false) == .Some(4u32)
-    assert package_tier("agent", false) == .Some(4u32)
-    assert package_tier("cli", false) == .Some(4u32)
-    assert package_tier("ember", false) == .Some(5u32)
-    assert package_tier("mekanism", false) == .Some(5u32)
-    assert package_tier("vessel", false) == .Some(5u32)
-    assert package_tier("runtime", false) == .Some(6u32)
+    // Spot-check standalone packages across Tiers 0..7.
+    assert package_tier("prim", false) == .Some(0u32)
+    assert package_tier("resource", false) == .Some(1u32)
+    assert package_tier("semver", false) == .Some(1u32)
+    assert package_tier("zip", false) == .Some(1u32)
+    assert package_tier("bcfg", false) == .Some(1u32)
+    assert package_tier("gl_api", false) == .Some(1u32)
+    assert package_tier("diag", false) == .Some(2u32)
+    assert package_tier("launcher", false) == .Some(2u32)
+    assert package_tier("video", false) == .Some(2u32)
+    assert package_tier("content", false) == .Some(2u32)
+    assert package_tier("mesh", false) == .Some(2u32)
+    assert package_tier("datapack", false) == .Some(2u32)
+    assert package_tier("mappings", false) == .Some(2u32)
+    assert package_tier("patch", false) == .Some(2u32)
+    assert package_tier("abi_vtable", false) == .Some(2u32)
+    assert package_tier("marrow", false) == .Some(3u32)
+    assert package_tier("storage", false) == .Some(3u32)
+    assert package_tier("progress", false) == .Some(3u32)
+    assert package_tier("worldgen", false) == .Some(3u32)
+    assert package_tier("bot", false) == .Some(3u32)
+    assert package_tier("importer", false) == .Some(3u32)
+    assert package_tier("world_mirror", false) == .Some(3u32)
+    assert package_tier("world_pool", false) == .Some(3u32)
+    assert package_tier("ui", false) == .Some(4u32)
+    assert package_tier("kit_studio", false) == .Some(5u32)
+    assert package_tier("kit_vanilla", false) == .Some(5u32)
+    assert package_tier("agent", false) == .Some(5u32)
+    assert package_tier("cli", false) == .Some(5u32)
+    assert package_tier("ember", false) == .Some(6u32)
+    assert package_tier("mekanism", false) == .Some(6u32)
+    assert package_tier("vessel", false) == .Some(6u32)
+    assert package_tier("runtime", false) == .Some(7u32)
 
     let names: Vec<str> = [
+        "prim",
         "wire", "pack", "math", "image", "sys",
         "manifest", "diag", "content", "mesh",
         "marrow", "gpu", "importer",
@@ -339,16 +375,18 @@ test "cli_dag_check_repo_tier_table" {
         "bloodstream", "vitals", "optic", "probe", "siphon",
         "runtime",
     ]
-    let tiers: [u32; 22] = [
-        0u32, 0u32, 0u32, 0u32, 0u32,
-        1u32, 1u32, 1u32, 1u32,
-        2u32, 2u32, 2u32,
-        3u32,
-        4u32, 4u32, 4u32,
-        5u32, 5u32, 5u32, 5u32, 5u32,
-        6u32,
+    let tiers: [u32; 23] = [
+        0u32,
+        1u32, 1u32, 1u32, 1u32, 1u32,
+        2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32,
+        4u32,
+        5u32, 5u32, 5u32,
+        6u32, 6u32, 6u32, 6u32, 6u32,
+        7u32,
     ]
-    let is_mod: [bool; 22] = [
+    let is_mod: [bool; 23] = [
+        false,
         false, false, false, false, false,
         false, false, false, false,
         false, false, false,
@@ -363,72 +401,81 @@ test "cli_dag_check_repo_tier_table" {
         i += 1u64
     }
 
-    // Valid downward edges + acyclic intra-Tier-5 mod dep (bloodstream -> probe).
+    // Valid downward edges + acyclic intra-Tier-6 mod dep (bloodstream -> probe).
     let edges: Vec<(u32, u32)> = [
-        (6u32, 0u32), (7u32, 0u32), (7u32, 1u32), (8u32, 2u32),
-        (9u32, 0u32),
-        (10u32, 0u32), (10u32, 3u32), (10u32, 4u32),
-        (11u32, 1u32), (11u32, 7u32), (11u32, 8u32),
-        (12u32, 9u32), (12u32, 4u32),
-        (13u32, 10u32), (13u32, 12u32),
-        (14u32, 9u32), (14u32, 12u32),
-        (15u32, 1u32), (15u32, 5u32), (15u32, 6u32), (15u32, 3u32), (15u32, 4u32), (15u32, 11u32),
-        (16u32, 9u32), (16u32, 19u32), (20u32, 9u32),
-        (21u32, 9u32), (21u32, 13u32), (21u32, 16u32), (21u32, 19u32),
+        (7u32, 1u32), (8u32, 1u32), (8u32, 2u32), (9u32, 3u32),
+        (10u32, 1u32),
+        (11u32, 1u32), (11u32, 4u32), (11u32, 5u32),
+        (12u32, 2u32), (12u32, 8u32), (12u32, 9u32),
+        (13u32, 10u32), (13u32, 5u32),
+        (14u32, 11u32), (14u32, 13u32),
+        (15u32, 10u32), (15u32, 13u32),
+        (16u32, 0u32), (16u32, 2u32), (16u32, 6u32), (16u32, 7u32), (16u32, 4u32), (16u32, 5u32), (16u32, 12u32),
+        (17u32, 10u32), (17u32, 20u32), (21u32, 10u32),
+        (22u32, 10u32), (22u32, 14u32), (22u32, 17u32), (22u32, 20u32),
     ]
     assert find_workspace_dag_violation(names, tiers, is_mod, edges) is .None
 
-    // Intra-Tier-5 mod cycle (probe -> bloodstream) must be flagged as a cycle.
+    // Intra-Tier-6 mod cycle (probe -> bloodstream) must be flagged as a cycle.
     let cyc_edges: Vec<(u32, u32)> = edges.clone()
-    cyc_edges.push((19u32, 16u32))
+    cyc_edges.push((20u32, 17u32))
     assert find_workspace_dag_violation(names, tiers, is_mod, cyc_edges) == .Some(DagViolation {
-        pkg: 19u32
-        dep: 16u32
+        pkg: 20u32
+        dep: 17u32
         is_cycle: true
     })
 
-    // Non-mod intra-Tier-4 edge (cli -> agent) must be rejected.
+    // Non-mod intra-Tier-5 edge (cli -> agent) must be rejected.
     let cli_agent_edges: Vec<(u32, u32)> = edges.clone()
-    cli_agent_edges.push((15u32, 13u32))
+    cli_agent_edges.push((16u32, 14u32))
     assert find_workspace_dag_violation(names, tiers, is_mod, cli_agent_edges) == .Some(DagViolation {
-        pkg: 15u32
-        dep: 13u32
+        pkg: 16u32
+        dep: 14u32
         is_cycle: false
     })
 
-    // Upward edge from Tier 4 to Tier 5 (cli -> probe) must be rejected.
+    // Upward edge from Tier 5 to Tier 6 (cli -> probe) must be rejected.
     let cli_mod_edges: Vec<(u32, u32)> = edges.clone()
-    cli_mod_edges.push((15u32, 19u32))
+    cli_mod_edges.push((16u32, 20u32))
     assert find_workspace_dag_violation(names, tiers, is_mod, cli_mod_edges) == .Some(DagViolation {
-        pkg: 15u32
-        dep: 19u32
+        pkg: 16u32
+        dep: 20u32
         is_cycle: false
     })
 
-    // Upward edge from Tier 5 to Tier 6 (probe -> runtime) must be rejected.
+    // Upward edge from Tier 6 to Tier 7 (probe -> runtime) must be rejected.
     let up_edges: Vec<(u32, u32)> = edges.clone()
-    up_edges.push((19u32, 21u32))
+    up_edges.push((20u32, 22u32))
     assert find_workspace_dag_violation(names, tiers, is_mod, up_edges) == .Some(DagViolation {
-        pkg: 19u32
-        dep: 21u32
+        pkg: 20u32
+        dep: 22u32
         is_cycle: false
     })
 
-    // Same-tier edge in Tier 1 (diag -> manifest) must still be rejected.
-    let t1_edges: Vec<(u32, u32)> = edges.clone()
-    t1_edges.push((6u32, 5u32))
-    assert find_workspace_dag_violation(names, tiers, is_mod, t1_edges) == .Some(DagViolation {
-        pkg: 6u32
-        dep: 5u32
+    // Same-tier edge in Tier 2 (diag -> manifest) must still be rejected.
+    let t2_same_edges: Vec<(u32, u32)> = edges.clone()
+    t2_same_edges.push((7u32, 6u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, t2_same_edges) == .Some(DagViolation {
+        pkg: 7u32
+        dep: 6u32
         is_cycle: false
     })
 
-    // Same-tier edge in Tier 2 (gpu -> marrow) must be rejected.
-    let t2_edges: Vec<(u32, u32)> = edges.clone()
-    t2_edges.push((10u32, 9u32))
-    assert find_workspace_dag_violation(names, tiers, is_mod, t2_edges) == .Some(DagViolation {
-        pkg: 10u32
-        dep: 9u32
+    // Same-tier edge in Tier 3 (gpu -> marrow) must be rejected.
+    let t3_same_edges: Vec<(u32, u32)> = edges.clone()
+    t3_same_edges.push((11u32, 10u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, t3_same_edges) == .Some(DagViolation {
+        pkg: 11u32
+        dep: 10u32
+        is_cycle: false
+    })
+
+    // Upward edge from Tier 0 to Tier 1 (prim -> wire) must be rejected.
+    let t0_up_edges: Vec<(u32, u32)> = edges.clone()
+    t0_up_edges.push((0u32, 1u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, t0_up_edges) == .Some(DagViolation {
+        pkg: 0u32
+        dep: 1u32
         is_cycle: false
     })
 

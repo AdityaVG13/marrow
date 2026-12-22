@@ -1,0 +1,381 @@
+package com.marrow.hostcore;
+
+import java.util.Objects;
+
+/**
+ * Single-fire authoritative server-side block event gate ({@code HJ-11}).
+ *
+ * <p>Drops client-side ({@code isClientSide == true}) events immediately,
+ * suppresses passive removal callbacks nested inside an active player destroy
+ * call, deduplicates {@code (serverTick, eventKind, playerEntityId, blockPos64)}
+ * in a zero-allocation fixed 256-slot ring buffer, and resolves the Marrow block
+ * {@code defId} upfront on the first accepted interception point (non-zero for
+ * proxy blocks, {@code 0} for vanilla blocks).
+ *
+ * <p>This class is confined to the authoritative server thread and is not
+ * internally synchronized.
+ */
+public final class WorldEventGate {
+    /** Fixed capacity of the zero-allocation deduplication ring buffer (power of two). */
+    public static final int DEDUP_SLOTS = 256;
+    private static final int DEDUP_MASK = DEDUP_SLOTS - 1;
+
+    /** Wire event kind for block break ({@code wire.EV_BLOCK_BREAK}). */
+    public static final int EV_BLOCK_BREAK = 5;
+    /** Wire event kind for block place ({@code wire.EV_BLOCK_PLACE}). */
+    public static final int EV_BLOCK_PLACE = 6;
+    /** Wire event kind for block interact ({@code wire.EV_BLOCK_INTERACT}). */
+    public static final int EV_BLOCK_INTERACT = 11;
+    /** Wire event kind for neighbor block change ({@code wire.EV_NEIGHBOR_CHANGED}). */
+    public static final int EV_NEIGHBOR_CHANGED = 12;
+
+    /** Hook bit for block placement ({@code wire.HOOK_BLOCK_PLACE}). */
+    public static final long HOOK_BLOCK_PLACE = 1L << 20;
+    /** Hook bit for block break ({@code wire.HOOK_BLOCK_BREAK}). */
+    public static final long HOOK_BLOCK_BREAK = 1L << 21;
+    /** Hook bit for block interaction ({@code wire.HOOK_BLOCK_INTERACT}). */
+    public static final long HOOK_BLOCK_INTERACT = 1L << 22;
+
+    /** Out flag requesting cancellation of the dispatched event ({@code wire.OUT_CANCEL_EVENT}). */
+    public static final int OUT_CANCEL_EVENT = 1 << 0;
+    /** Out flag requesting cancellation of block/item interaction ({@code wire.OUT_CANCEL_INTERACT}). */
+    public static final int OUT_CANCEL_INTERACT = 1 << 11;
+
+    private final long[] ringTick = new long[DEDUP_SLOTS];
+    private final int[] ringKind = new int[DEDUP_SLOTS];
+    private final long[] ringPlayer = new long[DEDUP_SLOTS];
+    private final long[] ringPos = new long[DEDUP_SLOTS];
+    private int cursor;
+    private int filled;
+    private int activeDestroyDepth;
+
+    private long dispatchedCount;
+    private long droppedClientCount;
+    private long droppedDedupCount;
+    private long droppedPassiveCount;
+
+    /**
+     * Resolves a host {@code BlockState} or {@code Block} object to its Marrow
+     * {@code defId} (non-zero for proxy blocks, {@code 0} for vanilla blocks).
+     */
+    public interface DefIdResolver {
+        /** Returns the Marrow block {@code defId}, or {@code 0} for vanilla blocks. */
+        int resolveDefId(Object blockStateOrBlock);
+
+        /** Returns the Marrow block {@code stateMeta} ({@code 0..65535}), or {@code 0}. */
+        default int resolveStateMeta(Object blockStateOrBlock) {
+            return 0;
+        }
+    }
+
+    /**
+     * Receives accepted single-fire authoritative server block events with zero
+     * intermediate wrapper allocation.
+     */
+    public interface EventSink {
+        /**
+         * Dispatches one accepted authoritative event and returns the runtime
+         * {@code outFlags} bitmask.
+         */
+        int onEvent(
+                long serverTick,
+                int eventKind,
+                long hookBit,
+                long playerEntityId,
+                int dimId,
+                long blockPos64,
+                int face,
+                int handOrdinal,
+                boolean sneaking,
+                int defId,
+                int stateMeta,
+                Object heldStack);
+    }
+
+    /** Creates an empty {@code WorldEventGate} with a 256-slot dedup ring. */
+    public WorldEventGate() {
+    }
+
+    /**
+     * Evaluates the client-side, passive-removal, and per-tick dedup guards.
+     *
+     * <p>When this returns {@code true}, the tuple
+     * {@code (serverTick, eventKind, playerEntityId, blockPos64)} has been
+     * recorded in the 256-slot ring buffer so subsequent duplicate triggers in
+     * the same tick return {@code false}. Dropped client-side and passive
+     * removal events are not inserted into the ring.
+     */
+    public boolean tryAcquire(
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            long blockPos64) {
+        if (isClientSide) {
+            droppedClientCount++;
+            return false;
+        }
+        if (fromPassiveRemoval && activeDestroyDepth > 0) {
+            droppedPassiveCount++;
+            return false;
+        }
+        int limit = filled;
+        for (int i = 0; i < limit; i++) {
+            if (ringTick[i] == serverTick
+                    && ringKind[i] == eventKind
+                    && ringPlayer[i] == playerEntityId
+                    && ringPos[i] == blockPos64) {
+                droppedDedupCount++;
+                return false;
+            }
+        }
+        int slot = cursor & DEDUP_MASK;
+        cursor++;
+        if (filled < DEDUP_SLOTS) {
+            filled++;
+        }
+        ringTick[slot] = serverTick;
+        ringKind[slot] = eventKind;
+        ringPlayer[slot] = playerEntityId;
+        ringPos[slot] = blockPos64;
+        return true;
+    }
+
+    /**
+     * Canonical single-fire server entry point resolving {@code defId} upfront
+     * via {@code resolver} on the first accepted trigger.
+     *
+     * <p>Returns {@code 0} when the event is dropped or deduplicated; otherwise
+     * returns the {@code outFlags} produced by {@code sink}.
+     */
+    public int fire(
+            EventSink sink,
+            DefIdResolver resolver,
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            int dimId,
+            long blockPos64,
+            int face,
+            Object blockStateOrBlock,
+            int handOrdinal,
+            boolean sneaking,
+            Object heldStack) {
+        Objects.requireNonNull(sink, "sink");
+        if (!tryAcquire(isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64)) {
+            return 0;
+        }
+        int defId = (resolver != null && blockStateOrBlock != null)
+                ? resolver.resolveDefId(blockStateOrBlock)
+                : 0;
+        int stateMeta = (resolver != null && blockStateOrBlock != null && defId != 0)
+                ? (resolver.resolveStateMeta(blockStateOrBlock) & 0xFFFF)
+                : 0;
+        dispatchedCount++;
+        return sink.onEvent(
+                serverTick,
+                eventKind,
+                hookBitForEvent(eventKind),
+                playerEntityId,
+                dimId,
+                blockPos64,
+                face,
+                handOrdinal,
+                sneaking,
+                defId,
+                stateMeta,
+                heldStack);
+    }
+
+    /**
+     * Convenience overload of {@link #fire} that packs {@code (x, y, z)} using
+     * {@link #packBlockPos(int, int, int)}.
+     */
+    public int fireAt(
+            EventSink sink,
+            DefIdResolver resolver,
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            int dimId,
+            int x,
+            int y,
+            int z,
+            int face,
+            Object blockStateOrBlock,
+            int handOrdinal,
+            boolean sneaking,
+            Object heldStack) {
+        return fire(
+                sink,
+                resolver,
+                isClientSide,
+                fromPassiveRemoval,
+                serverTick,
+                eventKind,
+                playerEntityId,
+                dimId,
+                packBlockPos(x, y, z),
+                face,
+                blockStateOrBlock,
+                handOrdinal,
+                sneaking,
+                heldStack);
+    }
+
+    /**
+     * Single-fire server entry point for callers that already hold the upfront
+     * {@code defId} (non-zero for proxy blocks, {@code 0} for vanilla) and
+     * {@code stateMeta}.
+     */
+    public int fireWithDefId(
+            EventSink sink,
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            int dimId,
+            long blockPos64,
+            int face,
+            int defId,
+            int stateMeta,
+            int handOrdinal,
+            boolean sneaking,
+            Object heldStack) {
+        Objects.requireNonNull(sink, "sink");
+        if (!tryAcquire(isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64)) {
+            return 0;
+        }
+        int normalizedMeta = defId == 0 ? 0 : (stateMeta & 0xFFFF);
+        dispatchedCount++;
+        return sink.onEvent(
+                serverTick,
+                eventKind,
+                hookBitForEvent(eventKind),
+                playerEntityId,
+                dimId,
+                blockPos64,
+                face,
+                handOrdinal,
+                sneaking,
+                defId,
+                normalizedMeta,
+                heldStack);
+    }
+
+    /** Marks entry into an authoritative player block-destroy call. */
+    public void enterPlayerDestroy() {
+        activeDestroyDepth++;
+    }
+
+    /** Marks exit from an authoritative player block-destroy call. */
+    public void exitPlayerDestroy() {
+        if (activeDestroyDepth > 0) {
+            activeDestroyDepth--;
+        }
+    }
+
+    /** Returns {@code true} while nested inside an active player destroy call. */
+    public boolean isInPlayerDestroy() {
+        return activeDestroyDepth > 0;
+    }
+
+    /** Returns the current player destroy nesting depth. */
+    public int activeDestroyDepth() {
+        return activeDestroyDepth;
+    }
+
+    /** Returns the number of occupied entries currently tracked in the dedup ring ({@code 0..256}). */
+    public int ringCount() {
+        return filled;
+    }
+
+    /** Returns total events forwarded to a sink since construction or {@link #reset()}. */
+    public long dispatchedCount() {
+        return dispatchedCount;
+    }
+
+    /** Returns total events dropped because {@code isClientSide == true}. */
+    public long droppedClientCount() {
+        return droppedClientCount;
+    }
+
+    /** Returns total duplicate events suppressed by the 256-slot dedup ring. */
+    public long droppedDedupCount() {
+        return droppedDedupCount;
+    }
+
+    /** Returns total passive removal events suppressed while inside player destroy. */
+    public long droppedPassiveCount() {
+        return droppedPassiveCount;
+    }
+
+    /** Clears the dedup ring, passive-destroy nesting depth, and diagnostic counters. */
+    public void reset() {
+        cursor = 0;
+        filled = 0;
+        activeDestroyDepth = 0;
+        dispatchedCount = 0L;
+        droppedClientCount = 0L;
+        droppedDedupCount = 0L;
+        droppedPassiveCount = 0L;
+    }
+
+    /**
+     * Packs integer block coordinates into the canonical 64-bit layout matching
+     * Minecraft and {@code marrow.pack_block_pos} (26-bit X, 26-bit Z, 12-bit Y).
+     */
+    public static long packBlockPos(int x, int y, int z) {
+        return ((x & 0x3FFFFFFL) << 38) | ((z & 0x3FFFFFFL) << 12) | (y & 0xFFFL);
+    }
+
+    /** Unpacks signed 26-bit X from a packed 64-bit block position. */
+    public static int unpackX(long pos64) {
+        return (int) (pos64 >> 38);
+    }
+
+    /** Unpacks signed 26-bit Z from a packed 64-bit block position. */
+    public static int unpackZ(long pos64) {
+        return (int) ((pos64 << 26) >> 38);
+    }
+
+    /** Unpacks signed 12-bit Y from a packed 64-bit block position. */
+    public static int unpackY(long pos64) {
+        return (int) ((pos64 << 52) >> 52);
+    }
+
+    /** Packs interaction modifiers {@code face:3 | hand:1 | sneaking:1}. */
+    public static int packInteractMods(int face, int handOrdinal, boolean sneaking) {
+        return (face & 7) | ((handOrdinal & 1) << 3) | (sneaking ? (1 << 4) : 0);
+    }
+
+    /** Packs {@code (defId, stateMeta)} into the 32-bit event payload slot ({@code 0} for vanilla). */
+    public static int packStatePayload(int defId, int stateMeta) {
+        return defId == 0 ? 0 : (defId | ((stateMeta & 0xFFF) << 20));
+    }
+
+    /** Maps a block event kind to its corresponding server hook bit, or {@code 0L}. */
+    public static long hookBitForEvent(int eventKind) {
+        if (eventKind == EV_BLOCK_PLACE) {
+            return HOOK_BLOCK_PLACE;
+        }
+        if (eventKind == EV_BLOCK_BREAK) {
+            return HOOK_BLOCK_BREAK;
+        }
+        if (eventKind == EV_BLOCK_INTERACT) {
+            return HOOK_BLOCK_INTERACT;
+        }
+        return 0L;
+    }
+
+    /** Returns {@code true} when {@code outFlags} vetoes the vanilla block action. */
+    public static boolean isVetoed(int outFlags) {
+        return (outFlags & (OUT_CANCEL_EVENT | OUT_CANCEL_INTERACT)) != 0;
+    }
+}
