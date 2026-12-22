@@ -1468,8 +1468,15 @@ test "RegionArena 10,000-random-alloc/free property test: byte conservation, no 
     assert st_before.high_water_used_bytes >= st_before.used_bytes
     assert st_before.growths >= 1u64
 
-    let ops: Vec<ArenaCopyOp> = Vec.filled<ArenaCopyOp>(512u64, ArenaCopyOp.zero())
-    let _ = a.compact_into(mut ops.view_of_mut())
+    let need_ops: u64 = std.num.max<u64>(512u64, a.compact_op_count())
+    let ops: Vec<ArenaCopyOp> = Vec.filled<ArenaCopyOp>(need_ops, ArenaCopyOp.zero())
+    let written_ops: u32 = a.compact_into(mut ops.view_of_mut())
+    let oi: u64 = 0u64
+    while oi < written_ops.to_u64() {
+        let op: ArenaCopyOp = ops[oi]
+        assert op.dst_offset + op.len <= op.src_offset
+        oi += 1u64
+    }
     assert a.verify_invariants()
     assert a.fragmentation_bps() < 1_000u32
     assert a.fragmentation_bps() == 0u32
@@ -1514,4 +1521,245 @@ test "RegionArena MockGlDispatch GPU init, slice upload, sync record, and destro
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
+}
+
+test "TerrainRegionArena tombstones survive empty-region pruning and unload-before-first-allocation" {
+    let arena: TerrainRegionArena = TerrainRegionArena.new(64u32, 96u32)
+    let m1: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 1u32)
+
+    // Insert gen 5, remove at gen 7, prune empty CPU region, then reject stale gen 6 and 7.
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 5u32, m1) == .Some((0u32, 0u16))
+    assert arena.remove_section_gen(0i32, 0i32, 0i32, 7u32)
+    assert arena.total_active_sections == 0u32
+    assert arena.prune_empty_regions() == 1u32
+    assert arena.active_region_count == 0u32
+    assert arena.slot_generation(0i32, 0i32, 0i32) == 7u32
+
+    let rej_before: u64 = arena.upload_stats.stale_generations_rejected
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 6u32, m1) is .None
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 7u32, m1) is .None
+    assert arena.active_region_count == 0u32
+    assert arena.upload_stats.stale_generations_rejected == rej_before + 2u64
+
+    // Stale ingest unload against pruned tombstone is ignored cleanly.
+    let stale_ul: [u8; 32] = ra_t_make_unload_rec(chunk.INGEST_OP_UNLOAD_SECTION, 0i32, 0i32, 0i32, 6u32)
+    assert arena.apply_ingest_record(stale_ul) == .Ok(.IgnoredStale)
+
+    // Newer gen 8 succeeds after prune.
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 8u32, m1) is .Some(_)
+    assert arena.slot_generation(0i32, 0i32, 0i32) == 8u32
+
+    // Direct release_region on a negative-coordinate section preserves its generation stamp.
+    let .Some((neg_ridx, _)) = arena.upsert_section_gen(-3i32, -2i32, -9i32, 5u32, m1) else {
+        assert false
+        return
+    }
+    assert arena.release_region(neg_ridx)
+    assert arena.slot_generation(-3i32, -2i32, -9i32) == 5u32
+    assert arena.upsert_section_gen(-3i32, -2i32, -9i32, 5u32, m1) is .None
+    assert arena.upsert_section_gen(-3i32, -2i32, -9i32, 6u32, m1) is .Some(_)
+
+    // Unload-before-first-allocation records tombstone without acquiring a region.
+    let active_now: u32 = arena.active_region_count
+    assert !arena.remove_section_gen(12i32, -1i32, 7i32, 10u32)
+    assert arena.active_region_count == active_now
+    assert arena.slot_generation(12i32, -1i32, 7i32) == 10u32
+    assert arena.upsert_section_gen(12i32, -1i32, 7i32, 9u32, m1) is .None
+    assert arena.upsert_section_gen(12i32, -1i32, 7i32, 10u32, m1) is .None
+    assert arena.active_region_count == active_now
+
+    // Unconditional remove_section clears the retained tombstone back to 0.
+    assert !arena.remove_section(12i32, -1i32, 7i32)
+    assert arena.slot_generation(12i32, -1i32, 7i32) == 0u32
+    assert arena.upsert_section_gen(12i32, -1i32, 7i32, 1u32, m1) is .Some(_)
+}
+
+test "RegionArena compact_into preflights capacity and splits overlapping downward moves" {
+    let a: RegionArena = RegionArena.with_config(80u32, 80u32, 16u32, 16u32)
+    let .Some(hole) = a.alloc_in_place(16u32) else { assert false; return }
+    let .Some(blk) = a.alloc_in_place(64u32) else { assert false; return }
+    assert hole.offset == 0u32 && hole.len == 16u32
+    assert blk.offset == 16u32 && blk.len == 64u32
+    assert a.free(hole)
+
+    // 16-byte hole before 64-byte block requires 4 non-overlapping 16-byte forward copies.
+    assert a.compact_op_count() == 4u64
+    let empty_ops: [ArenaCopyOp; 0] = []
+    assert a.compact_into(mut empty_ops) == 0u32
+    assert a.resolve(blk) == .Some((16u32, 64u32))
+    assert a.compactions == 0u64 && !a.gpu_sync_pending
+
+    let short_ops: [ArenaCopyOp; 3] = [ArenaCopyOp.zero(); 3]
+    assert a.compact_into(mut short_ops) == 0u32
+    assert a.resolve(blk) == .Some((16u32, 64u32))
+    assert a.compactions == 0u64 && !a.gpu_sync_pending
+    assert a.verify_invariants()
+
+    let exact_ops: [ArenaCopyOp; 4] = [ArenaCopyOp.zero(); 4]
+    let n: u32 = a.compact_into(mut exact_ops)
+    assert n == 4u32
+    assert a.compactions == 1u64 && a.gpu_sync_pending
+    assert a.resolve(blk) == .Some((0u32, 64u32))
+    assert a.verify_invariants()
+
+    // Simulate non-overlapping glCopyBufferSubData replay and verify exact 64-byte preservation.
+    let buf: [u8; 80] = [0u8; 80]
+    let bi: u64 = 0u64
+    while bi < 64u64 {
+        buf[16u64 + bi] = (bi + 0x20u64).to_u8()
+        bi += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < 4u64 {
+        let op: ArenaCopyOp = exact_ops[oi]
+        assert op.dst_offset + op.len <= op.src_offset
+        assert op.len == 16u32
+        let k: u64 = 0u64
+        while k < op.len.to_u64() {
+            buf[op.dst_offset.to_u64() + k] = buf[op.src_offset.to_u64() + k]
+            k += 1u64
+        }
+        oi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < 64u64 {
+        assert buf[ci] == (ci + 0x20u64).to_u8()
+        ci += 1u64
+    }
+
+    // Non-multiple overlap: 16-byte hole before 40-byte block (align 8) -> 3 chunks (16, 16, 8).
+    let b: RegionArena = RegionArena.with_config(56u32, 56u32, 8u32, 16u32)
+    let .Some(h2) = b.alloc_in_place(16u32) else { assert false; return }
+    let .Some(blk2) = b.alloc_in_place(40u32) else { assert false; return }
+    assert b.free(h2)
+    assert b.compact_op_count() == 3u64
+    let ops3: [ArenaCopyOp; 3] = [ArenaCopyOp.zero(); 3]
+    assert b.compact_into(mut ops3) == 3u32
+    assert ops3[0u64].src_offset == 16u32 && ops3[0u64].dst_offset == 0u32 && ops3[0u64].len == 16u32
+    assert ops3[1u64].src_offset == 32u32 && ops3[1u64].dst_offset == 16u32 && ops3[1u64].len == 16u32
+    assert ops3[2u64].src_offset == 48u32 && ops3[2u64].dst_offset == 32u32 && ops3[2u64].len == 8u32
+    assert b.resolve(blk2) == .Some((0u32, 40u32))
+    assert b.verify_invariants()
+}
+
+test "RegionArena aligns initial and grown capacities so tail allocations stay aligned" {
+    let a: RegionArena = RegionArena.with_config(100u32, 256u32, 16u32, 16u32)
+    assert a.capacity_bytes == 112u32 && a.max_bytes == 256u32
+    assert a.verify_invariants()
+
+    let .Some(s1) = a.alloc_in_place(96u32) else { assert false; return }
+    assert s1.offset == 0u32 && s1.len == 96u32
+    assert a.try_grow(120u32) == .Some((112u32, 224u32))
+    assert (a.capacity_bytes % 16u32) == 0u32
+    let .Some(s2) = a.alloc_in_place(16u32) else { assert false; return }
+    assert (s2.offset % 16u32) == 0u32
+    let .Some(s3) = a.alloc_in_place(16u32) else { assert false; return }
+    assert (s3.offset % 16u32) == 0u32
+    assert a.verify_invariants()
+
+    // Fill exact aligned initial capacity (96 + 16 = 112) so growth appends a brand new tail node.
+    let b: RegionArena = RegionArena.with_config(100u32, 200u32, 16u32, 16u32)
+    assert b.capacity_bytes == 112u32 && b.max_bytes == 192u32
+    let .Some(_) = b.alloc_in_place(112u32) else { assert false; return }
+    assert b.try_grow(120u32) == .Some((112u32, 192u32))
+    let .Some(tail) = b.alloc_in_place(16u32) else { assert false; return }
+    assert tail.offset == 112u32 && (tail.offset % 16u32) == 0u32
+    assert b.try_grow(193u32) is .None
+    assert b.verify_invariants()
+}
+
+test "region_section_visible_face_mask matches cull inclusive 0.001 slab equality" {
+    let coords: [f64; 7] = [
+        -0.002f64,
+        -0.001f64,
+        0.0f64,
+        8.0f64,
+        16.0f64,
+        16.001f64,
+        16.002f64,
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let v: f64 = coords[i]
+        assert region_section_visible_face_mask(0i32, 0i32, 0i32, v, 8.0f64, 8.0f64)
+            == section_normal_visible_mask(0i32, 0i32, 0i32, v, 8.0f64, 8.0f64)
+        assert region_section_visible_face_mask(0i32, 0i32, 0i32, 8.0f64, v, 8.0f64)
+            == section_normal_visible_mask(0i32, 0i32, 0i32, 8.0f64, v, 8.0f64)
+        assert region_section_visible_face_mask(0i32, 0i32, 0i32, 8.0f64, 8.0f64, v)
+            == section_normal_visible_mask(0i32, 0i32, 0i32, 8.0f64, 8.0f64, v)
+        i += 1u64
+    }
+    // Exact boundary and <= 0.001 keep all 7 bits visible; 0.002 drops the away-facing side.
+    assert region_section_visible_face_mask(0i32, 0i32, 0i32, 0.0f64, 0.0f64, 0.0f64) == 0x7Fu8
+    assert region_section_visible_face_mask(0i32, 0i32, 0i32, 16.0f64, 16.0f64, 16.0f64) == 0x7Fu8
+    assert region_section_visible_face_mask(0i32, 0i32, 0i32, -0.001f64, 16.001f64, -0.001f64) == 0x7Fu8
+    assert (region_section_visible_face_mask(0i32, 0i32, 0i32, 8.0f64, 16.002f64, 8.0f64)
+        & (1u8 << chunk.BAKED_BUCKET_DOWN)) == 0u8
+}
+
+test "CaveGraphCuller exterior camera re-enqueues popped section on new entry face without duplicate emit" {
+    // 2x1x2 grid at origin: idx = lz * 2 + lx -> (0,0)=0, (1,0)=1, (0,1)=2, (1,1)=3.
+    // Camera (-1, 8, 20) seeds (0,0) before (0,1) on west face.
+    // (0,0) has south-to-east, (0,1) has west-to-north, (1,1) is sealed -> (1,0) must be visible.
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, 0i32, 2u32, 1u32, 2u32)
+    let vis: [u64; 4] = [
+        cave_vis_set(0u64, NORMAL_POS_Z, NORMAL_POS_X),
+        CAVE_VIS_NONE,
+        cave_vis_set(0u64, NORMAL_NEG_X, NORMAL_NEG_Z),
+        CAVE_VIS_NONE,
+    ]
+    let flags: [u8; 4] = [SEC_FLAG_OCCUPIED; 4]
+    let empty_bp: [u32; 0] = []
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(4u64, 1u64)
+    let st: CullStats = culler.cull(grid, vis, flags, empty_bp, frustum_open_all(), -1.0f64, 8.0f64, 20.0f64)
+
+    let counts: [u32; 4] = [0u32; 4]
+    let i: u64 = 0u64
+    while i < culler.visible_count.to_u64() {
+        let idx: u64 = culler.out_visible_indices[i].to_u64()
+        assert idx < 4u64
+        counts[idx] += 1u32
+        i += 1u64
+    }
+    assert counts[0u64] == 1u32
+    assert counts[1u64] == 1u32
+    assert counts[2u64] == 1u32
+    assert counts[3u64] == 0u32
+    assert culler.visible_count == 3u32
+    assert st.sections_visible == 3u32
+    assert st.sections_graph_culled == 1u32
+    assert st.sections_bfs_visited == 3u32
+}
+
+test "TranslucentSubCellSorter distinguishes exterior camera sub-cells (17,8,100) vs (100,8,17)" {
+    let k1: SubCellKey = SubCellKey.from_world(0i32, 0i32, 0i32, 17.0f64, 8.0f64, 100.0f64)
+    let k2: SubCellKey = SubCellKey.from_world(0i32, 0i32, 0i32, 100.0f64, 8.0f64, 17.0f64)
+    assert k1 != k2
+    assert SubCellKey.from_world(0i32, 0i32, 0i32, -17.0f64, 8.0f64, -100.0f64)
+        != SubCellKey.from_world(0i32, 0i32, 0i32, -100.0f64, 8.0f64, -17.0f64)
+    assert SubCellKey.from_world(0i32, 0i32, 0i32, 32.0f64, 32.0f64, -48.0f64)
+        == SubCellKey.from_world(0i32, 0i32, 0i32, 32.0f64, 32.0f64, -48.5f64)
+
+    let quads: [chunk.TranslucentQuad; 2] = [
+        chunk.TranslucentQuad { cx: 1.0f32, cy: 8.0f32, cz: 15.0f32, base_vert: 0u32 },
+        chunk.TranslucentQuad { cx: 15.0f32, cy: 8.0f32, cz: 1.0f32, base_vert: 4u32 },
+    ]
+    let out: [u32; 12] = [0u32; 12]
+    let sorter: TranslucentSubCellSorter = TranslucentSubCellSorter.with_capacity(16u64)
+    let key: SubCellKey = SubCellKey.invalid()
+
+    let r1: (bool, u64) = sorter.sort_section_if_needed(mut key, quads, 0i32, 0i32, 0i32, 17.0f64, 8.0f64, 100.0f64, mut out)
+    assert r1.0 && r1.1 == 12u64
+    assert out[0u64] == 4u32 && out[6u64] == 0u32
+
+    // Staying inside the same exterior 4-block sub-cell [16,20) x [8,12) x [100,104) hits cache.
+    let r_hit: (bool, u64) = sorter.sort_section_if_needed(mut key, quads, 0i32, 0i32, 0i32, 19.5f64, 10.0f64, 103.5f64, mut out)
+    assert !r_hit.0 && r_hit.1 == 0u64
+
+    // Moving to (100, 8, 17) reverses distances and must re-sort.
+    assert subcell_needs_resort(key, 0i32, 0i32, 0i32, 100.0f64, 8.0f64, 17.0f64)
+    let r2: (bool, u64) = sorter.sort_section_if_needed(mut key, quads, 0i32, 0i32, 0i32, 100.0f64, 8.0f64, 17.0f64, mut out)
+    assert r2.0 && r2.1 == 12u64
+    assert out[0u64] == 0u32 && out[6u64] == 4u32
+    assert sorter.sort_count == 2u64 && sorter.cache_hits == 1u64
 }

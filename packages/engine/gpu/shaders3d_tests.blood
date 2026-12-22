@@ -604,7 +604,21 @@ priv fn s3d_v20_check_gl43_safe(src: str) -> bool {
 }
 
 priv fn s3d_v20_discard_check(alpha: f32, mat_bits: u8, cutoff: f32) -> bool {
-    ((mat_bits & TV20_MAT_CUTOUT) != 0u8 || cutoff > 0.0f32) && alpha < cutoff
+    let eff: f32 = cutoff
+    if (mat_bits & TV20_MAT_CUTOUT) != 0u8 {
+        let preset: u8 = (mat_bits >> 6u8) & 0x03u8
+        let pcut: f32 = if preset == 1u8 {
+            0.1f32
+        } else if preset >= 2u8 {
+            0.5f32
+        } else {
+            0.0f32
+        }
+        if pcut > eff {
+            eff = pcut
+        }
+    }
+    eff > 0.0f32 && alpha < eff
 }
 
 test "TerrainVertex20 and GLSL 430/410 MDI shader ABI, macOS safety, and dispatch selection" {
@@ -622,9 +636,10 @@ test "TerrainVertex20 and GLSL 430/410 MDI shader ABI, macOS safety, and dispatc
     // GLSL 430 Core MDI shader checks.
     assert s3d_v20_check_gl43_safe(VSH_TERRAIN_MDI_430)
     assert s3d_v20_check_gl43_safe(FSH_TERRAIN_MDI_430)
-    assert VSH_TERRAIN_MDI_430.contains("GL_ARB_shader_draw_parameters")
-    assert VSH_TERRAIN_MDI_430.contains("gl_DrawIDARB")
-    assert VSH_TERRAIN_MDI_430.contains("gl_BaseInstanceARB")
+    assert !VSH_TERRAIN_MDI_430.contains("GL_ARB_shader_draw_parameters")
+    assert !VSH_TERRAIN_MDI_430.contains("gl_DrawIDARB")
+    assert !VSH_TERRAIN_MDI_430.contains("gl_BaseInstanceARB")
+    assert VSH_TERRAIN_MDI_430.contains("uint drawId = aMeta.w & 0xFFu;")
     assert VSH_TERRAIN_MDI_430.contains("u_RegionChunkOffsets[256]")
     assert VSH_TERRAIN_MDI_430.contains("layout(std140, binding = 6)")
     assert VSH_TERRAIN_MDI_430.contains("1.0 / 2048.0")
@@ -834,18 +849,81 @@ test "TerrainVertex20 achieves <= 0.001 MAE vs 32 B VanillaBlockVertex32 across 
     assert widened.light_block == 192u8 && widened.light_sky == 240u8
     assert widened.chunk_draw_id == 77u8
 
-    // bind_program_terrain_mdi works cleanly under MockGlDispatch.
+    // bind_program_terrain_mdi binds both UBO blocks plus u_TerrainAtlas, u_Lightmap, u_UseChunkUbo.
     let s = gl_api.mock_gl_new()
+    let u1i_before: u64 = 0u64
+    let u1i_after: u64 = 0u64
+    let u1i_zero: u64 = 0u64
+    let ubo_before: u64 = 0u64
+    let ubo_after: u64 = 0u64
     provide { gl_api.MockGlDispatch(s) } {
         let g: GpuPipeline = init_gpu(0u64, "")
         let prog: u32 = compile_program_uncached(mut g, VSH_TERRAIN_MDI_410, FSH_TERRAIN_MDI_410)
         assert prog != 0u32
+        u1i_before = s3d_count_gl_tag(s, gl_api.GlCallTag.Uniform1i)
+        ubo_before = s3d_count_gl_tag(s, gl_api.GlCallTag.BindUboBlock)
         bind_program_terrain_mdi(prog)
+        u1i_after = s3d_count_gl_tag(s, gl_api.GlCallTag.Uniform1i)
+        ubo_after = s3d_count_gl_tag(s, gl_api.GlCallTag.BindUboBlock)
         bind_program_terrain_mdi(0u32)
+        u1i_zero = s3d_count_gl_tag(s, gl_api.GlCallTag.Uniform1i)
         gl_api.GlDispatch.delete_program(prog)
         destroy_gpu(mut g)
     }
+    assert u1i_after - u1i_before == 3u64
+    assert u1i_zero == u1i_after
+    assert ubo_after - ubo_before == 2u64
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
+}
+
+priv fn s3d_count_gl_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    tag: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let cnt: u64 = 0u64
+        let k: u64 = 0u64
+        while k < st.call_log.len() {
+            if st.call_log[k] == tag {
+                cnt += 1u64
+            }
+            k += 1u64
+        }
+        cnt
+    })
+}
+
+test "FSH_TERRAIN_MDI_430 and FSH_TERRAIN_MDI_410 decode 2-bit alpha presets when cutout bit is set" {
+    assert FSH_TERRAIN_MDI_430.contains("uint alphaPreset = (vMaterialBits >> 6u) & 0x03u;")
+    assert FSH_TERRAIN_MDI_430.contains("cutoff = max(cutoff, presetCutoff);")
+    assert FSH_TERRAIN_MDI_410.contains("uint alphaPreset = (vMaterialBits >> 6u) & 0x03u;")
+    assert FSH_TERRAIN_MDI_410.contains("cutoff = max(cutoff, presetCutoff);")
+
+    let p0: u8 = terrain_material_bits(NORMAL_POS_Y, TV20_MAT_CUTOUT | TV20_MAT_ALPHA_NONE)
+    let p1: u8 = terrain_material_bits(NORMAL_POS_Y, TV20_MAT_CUTOUT | TV20_MAT_ALPHA_LOW)
+    let p2: u8 = terrain_material_bits(NORMAL_POS_Y, TV20_MAT_CUTOUT | TV20_MAT_ALPHA_HALF)
+    let p3: u8 = terrain_material_bits(NORMAL_POS_Y, TV20_MAT_CUTOUT | TV20_MAT_ALPHA_TINY)
+    let non_cut_p3: u8 = terrain_material_bits(NORMAL_POS_Y, TV20_MAT_ALPHA_TINY)
+
+    // With uniform u_AlphaCutoff == 0, cutout presets 1 (0.1), 2 (0.5), and 3 (0.5) still discard alpha 0.
+    assert !s3d_v20_discard_check(0.0f32, p0, 0.0f32)
+    assert s3d_v20_discard_check(0.0f32, p1, 0.0f32)
+    assert s3d_v20_discard_check(0.09f32, p1, 0.0f32)
+    assert !s3d_v20_discard_check(0.10f32, p1, 0.0f32)
+    assert s3d_v20_discard_check(0.0f32, p2, 0.0f32)
+    assert s3d_v20_discard_check(0.49f32, p2, 0.0f32)
+    assert !s3d_v20_discard_check(0.50f32, p2, 0.0f32)
+    assert s3d_v20_discard_check(0.49f32, p3, 0.0f32)
+    assert !s3d_v20_discard_check(0.50f32, p3, 0.0f32)
+
+    // Higher uniform cutoff wins via max(u_AlphaCutoff, presetCutoff).
+    assert s3d_v20_discard_check(0.49f32, p1, 0.50f32)
+    assert !s3d_v20_discard_check(0.50f32, p1, 0.50f32)
+
+    // Without cutout bit, preset 3 does not force 0.5 (translucent pass keeps u_AlphaCutoff = 0.004).
+    assert s3d_v20_discard_check(0.003f32, non_cut_p3, 0.004f32)
+    assert !s3d_v20_discard_check(0.005f32, non_cut_p3, 0.004f32)
+    assert !s3d_v20_discard_check(0.0f32, non_cut_p3, 0.0f32)
 }
 

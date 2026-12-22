@@ -656,6 +656,8 @@ pub fn MeshSchedStats.zero() -> MeshSchedStats {
     }
 }
 
+priv const MS_IN_FLIGHT_CAP: u64 = 4u64
+
 @derive(Copy, Eq)
 priv struct SchedSlot {
     priv key: SectionKey,
@@ -668,6 +670,7 @@ priv struct SchedSlot {
     priv lane: u8,
     priv in_frustum: bool,
     priv in_flight: bool,
+    priv in_flight_count: u8,
 }
 
 priv fn ms_empty_slot() -> SchedSlot {
@@ -682,6 +685,81 @@ priv fn ms_empty_slot() -> SchedSlot {
         lane: MS_LANE_NONE,
         in_frustum: true,
         in_flight: false,
+        in_flight_count: 0u8,
+    }
+}
+
+priv fn ms_clear_in_flight_gens(mut sched: MeshScheduler, slot: u64) {
+    let base: u64 = slot * MS_IN_FLIGHT_CAP
+    let i: u64 = 0u64
+    while i < MS_IN_FLIGHT_CAP {
+        sched.in_flight_gens[base + i] = 0u64
+        i += 1u64
+    }
+}
+
+priv fn ms_copy_in_flight_gens(mut sched: MeshScheduler, dst: u64, src: u64) {
+    let db: u64 = dst * MS_IN_FLIGHT_CAP
+    let sb: u64 = src * MS_IN_FLIGHT_CAP
+    let i: u64 = 0u64
+    while i < MS_IN_FLIGHT_CAP {
+        sched.in_flight_gens[db + i] = sched.in_flight_gens[sb + i]
+        i += 1u64
+    }
+}
+
+priv fn ms_slot_record_dispatch(mut sched: MeshScheduler, slot: u64, gen: u64) {
+    sched.entries[slot].in_flight = true
+    sched.entries[slot].in_flight_gen = gen
+    let base: u64 = slot * MS_IN_FLIGHT_CAP
+    let i: u64 = 0u64
+    let pick: u64 = 0u64
+    let min_g: u64 = sched.in_flight_gens[base]
+    while i < MS_IN_FLIGHT_CAP {
+        let cur: u64 = sched.in_flight_gens[base + i]
+        if cur == gen {
+            return
+        }
+        if cur == 0u64 {
+            sched.in_flight_gens[base + i] = gen
+            sched.entries[slot].in_flight_count += 1u8
+            return
+        }
+        if cur < min_g {
+            min_g = cur
+            pick = i
+        }
+        i += 1u64
+    }
+    sched.in_flight_gens[base + pick] = gen
+}
+
+priv fn ms_slot_retire_dispatch(mut sched: MeshScheduler, slot: u64, gen: u64) {
+    if gen == 0u64 || sched.entries[slot].in_flight_count == 0u8 {
+        return
+    }
+    let base: u64 = slot * MS_IN_FLIGHT_CAP
+    let found: bool = false
+    let remaining: u8 = 0u8
+    let max_g: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MS_IN_FLIGHT_CAP {
+        let cur: u64 = sched.in_flight_gens[base + i]
+        if cur == gen && !found {
+            sched.in_flight_gens[base + i] = 0u64
+            found = true
+        } else if cur != 0u64 {
+            remaining += 1u8
+            if cur > max_g {
+                max_g = cur
+            }
+        }
+        i += 1u64
+    }
+    if found {
+        sched.entries[slot].in_flight_count = remaining
+        sched.entries[slot].in_flight_gen = max_g
+        sched.entries[slot].in_flight = remaining > 0u8
     }
 }
 
@@ -716,6 +794,8 @@ pub struct MeshScheduler {
     priv hashes: Vec<u64>,
     /// Flat section metadata records parallel to `states`.
     priv entries: Vec<SchedSlot>,
+    /// Parallel flat `[tcap * 4]` ring of dispatched in-flight generations per slot (`0` = empty).
+    priv in_flight_gens: Vec<u64>,
     /// Dense slot-index queue for the synchronous immediate-edit lane.
     priv imm_queue: Vec<u32>,
     /// Dense slot-index queue for the prioritized background async lane.
@@ -754,6 +834,7 @@ pub fn MeshScheduler.new(max_sections: u64) -> MeshScheduler {
         states: Vec.filled<u8>(tcap, MS_SLOT_EMPTY),
         hashes: Vec.filled<u64>(tcap, 0u64),
         entries: Vec.filled<SchedSlot>(tcap, ms_empty_slot()),
+        in_flight_gens: Vec.filled<u64>(tcap * MS_IN_FLIGHT_CAP, 0u64),
         imm_queue: Vec.with_capacity<u32>(clamped),
         async_queue: Vec.with_capacity<u32>(clamped),
         max_sections: clamped,
@@ -922,6 +1003,7 @@ priv fn ms_insert_slot(mut sched: MeshScheduler, key: SectionKey, hash: u64) -> 
     sched.states[idx] = MS_SLOT_OCCUPIED
     sched.hashes[idx] = hash
     sched.entries[idx] = slot
+    ms_clear_in_flight_gens(mut sched, idx)
     sched.count += 1u64
     idx
 }
@@ -998,6 +1080,7 @@ priv fn ms_remove_slot(mut sched: MeshScheduler, slot_i: u64) {
             sched.states[hole] = MS_SLOT_OCCUPIED
             sched.hashes[hole] = sched.hashes[cur]
             sched.entries[hole] = moved
+            ms_copy_in_flight_gens(mut sched, hole, cur)
             if moved.lane == MS_LANE_IMMEDIATE {
                 sched.imm_queue[moved.lane_pos.to_u64()] = hole.to_u32()
             } else if moved.lane == MS_LANE_ASYNC {
@@ -1010,6 +1093,7 @@ priv fn ms_remove_slot(mut sched: MeshScheduler, slot_i: u64) {
     sched.states[hole] = MS_SLOT_EMPTY
     sched.hashes[hole] = 0u64
     sched.entries[hole] = ms_empty_slot()
+    ms_clear_in_flight_gens(mut sched, hole)
 }
 
 priv fn ms_mark_dirty(mut sched: MeshScheduler, key: SectionKey, target_lane: u8) -> u64 {
@@ -1212,8 +1296,8 @@ priv fn ms_pop_lane(
         while c < found {
             let su: u64 = chosen_slots[c].to_u64()
             ms_remove_from_lane(mut sched, su)
-            sched.entries[su].in_flight = true
-            sched.entries[su].in_flight_gen = sched.entries[su].generation
+            let dgen: u64 = sched.entries[su].generation
+            ms_slot_record_dispatch(mut sched, su, dgen)
             sched.stats.dispatched += 1u64
             c += 1u64
         }
@@ -1275,6 +1359,7 @@ pub fn commit_result(
     let cur_gen: u64 = sched.entries[slot].generation
     let prev_committed: u64 = sched.entries[slot].committed_gen
     if gen == 0u64 || gen != cur_gen || gen <= prev_committed {
+        ms_slot_retire_dispatch(mut sched, slot, gen)
         sched.stats.stale_dropped += 1u64
         return false
     }
@@ -1287,7 +1372,7 @@ pub fn commit_result(
     sched.entries[slot].committed_gen = gen
     sched.entries[slot].vis_mask_36 = vis_mask_36 & CAVE_VIS_ALL
     sched.entries[slot].committed_quads = quad_count
-    sched.entries[slot].in_flight = false
+    ms_slot_retire_dispatch(mut sched, slot, gen)
     sched.stats.committed += 1u64
     true
 }

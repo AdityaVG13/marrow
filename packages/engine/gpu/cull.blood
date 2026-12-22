@@ -1162,21 +1162,45 @@ priv fn cull_try_enqueue(
     entry_bit: u8,
     dirs_mask: u8,
     mut q_tail: u64,
+    mut q_count: u64,
 ) {
     if c.visit_stamp[idx] != stamp {
         c.visit_stamp[idx] = stamp
         c.node_state[idx] = CULL_NODE_QUEUED
         c.node_entry_mask[idx] = entry_bit
         c.node_dirs_mask[idx] = dirs_mask
-        if q_tail < c.max_sections {
-            c.bfs_queue[q_tail] = idx.to_u32()
-            q_tail += 1u64
+        if q_count < c.max_sections {
+            let slot: u64 = q_tail
+            c.bfs_queue[slot] = idx.to_u32()
+            q_tail = if slot + 1u64 == c.max_sections { 0u64 } else { slot + 1u64 }
+            q_count += 1u64
         }
     } else {
         let st: u8 = c.node_state[idx]
-        if (st & CULL_NODE_QUEUED) != 0u8 {
-            c.node_entry_mask[idx] = c.node_entry_mask[idx] | entry_bit
-            c.node_dirs_mask[idx] = c.node_dirs_mask[idx] & dirs_mask
+        if (st & CULL_NODE_FRUSTUM_REJ) != 0u8 {
+            return
+        }
+        let old_entry: u8 = c.node_entry_mask[idx]
+        let old_dirs: u8 = c.node_dirs_mask[idx]
+        if (old_entry & CULL_ENTRY_START_BIT) != 0u8 && old_dirs == 0u8 {
+            return
+        }
+        let new_entry: u8 = old_entry | entry_bit
+        let new_dirs: u8 = old_dirs & dirs_mask
+        if new_entry == old_entry && new_dirs == old_dirs {
+            return
+        }
+        c.node_entry_mask[idx] = new_entry
+        c.node_dirs_mask[idx] = new_dirs
+        // Re-enqueue popped sections into the bounded circular queue when a new entry face
+        // or relaxed travel-direction mask arrives. Each section occupies at most one queue
+        // slot at a time and `CULL_NODE_EMITTED` prevents duplicate output emissions.
+        if (st & CULL_NODE_QUEUED) == 0u8 && q_count < c.max_sections {
+            c.node_state[idx] = st | CULL_NODE_QUEUED
+            let slot: u64 = q_tail
+            c.bfs_queue[slot] = idx.to_u32()
+            q_tail = if slot + 1u64 == c.max_sections { 0u64 } else { slot + 1u64 }
+            q_count += 1u64
         }
     }
 }
@@ -1300,13 +1324,14 @@ pub fn CaveGraphCuller.cull(
 
     let q_head: u64 = 0u64
     let q_tail: u64 = 0u64
+    let q_count: u64 = 0u64
 
     if rel_cx >= 0i64 && rel_cx < dx.to_i64()
         && rel_cy >= 0i64 && rel_cy < dy.to_i64()
         && rel_cz >= 0i64 && rel_cz < dz.to_i64()
     {
         let start_idx: u64 = (rel_cy.to_u64() * dz + rel_cz.to_u64()) * dx + rel_cx.to_u64()
-        cull_try_enqueue(mut c, stamp, start_idx, CULL_ENTRY_START_BIT, 0u8, mut q_tail)
+        cull_try_enqueue(mut c, stamp, start_idx, CULL_ENTRY_START_BIT, 0u8, mut q_tail, mut q_count)
     } else {
         // Seed boundary layers facing the external camera.
         let ly: u64 = 0u64
@@ -1337,7 +1362,7 @@ pub fn CaveGraphCuller.cull(
                         } else if rcls == FRUSTUM_INSIDE
                             || section_in_frustum_eps(frustum, sx, sy, sz, cam_x, cam_y, cam_z, CULL_FRUSTUM_EPS)
                         {
-                            cull_try_enqueue(mut c, stamp, idx, seed_entry, 0u8, mut q_tail)
+                            cull_try_enqueue(mut c, stamp, idx, seed_entry, 0u8, mut q_tail, mut q_count)
                         } else {
                             c.visit_stamp[idx] = stamp
                             c.node_state[idx] = CULL_NODE_FRUSTUM_REJ
@@ -1351,12 +1376,16 @@ pub fn CaveGraphCuller.cull(
         }
     }
 
-    // Level 2: monotonic 6-neighbor cave-graph BFS.
-    while q_head < q_tail {
+    // Level 2: monotonic 6-neighbor cave-graph BFS over a bounded circular queue.
+    while q_count > 0u64 {
         let u: u64 = c.bfs_queue[q_head].to_u64()
-        q_head += 1u64
-        c.node_state[u] = (c.node_state[u] & (0xFFu8 ^ CULL_NODE_QUEUED)) | CULL_NODE_POPPED
-        stats.sections_bfs_visited += 1u32
+        q_head = if q_head + 1u64 == c.max_sections { 0u64 } else { q_head + 1u64 }
+        q_count -= 1u64
+        let prev_st: u8 = c.node_state[u]
+        c.node_state[u] = (prev_st & (0xFFu8 ^ CULL_NODE_QUEUED)) | CULL_NODE_POPPED
+        if (prev_st & CULL_NODE_POPPED) == 0u8 {
+            stats.sections_bfs_visited += 1u32
+        }
 
         let rem: u64 = u % stride_y
         let ly: u64 = u / stride_y
@@ -1439,11 +1468,7 @@ pub fn CaveGraphCuller.cull(
                 if in_bounds {
                     let stamped: bool = c.visit_stamp[nb_idx] == stamp
                     if stamped {
-                        let nst: u8 = c.node_state[nb_idx]
-                        if (nst & CULL_NODE_QUEUED) != 0u8 {
-                            c.node_entry_mask[nb_idx] = c.node_entry_mask[nb_idx] | opp_bit
-                            c.node_dirs_mask[nb_idx] = c.node_dirs_mask[nb_idx] & (dirs_mask | dir_bit)
-                        }
+                        cull_try_enqueue(mut c, stamp, nb_idx, opp_bit, dirs_mask | dir_bit, mut q_tail, mut q_count)
                     } else {
                         let rcls: u8 = cull_region_lookup(
                             c, use_cache, reg_ox, reg_oy, reg_oz, reg_dx, reg_dz,
@@ -1455,7 +1480,7 @@ pub fn CaveGraphCuller.cull(
                         } else if rcls == FRUSTUM_INSIDE
                             || section_in_frustum_eps(frustum, nx, ny, nz, cam_x, cam_y, cam_z, CULL_FRUSTUM_EPS)
                         {
-                            cull_try_enqueue(mut c, stamp, nb_idx, opp_bit, dirs_mask | dir_bit, mut q_tail)
+                            cull_try_enqueue(mut c, stamp, nb_idx, opp_bit, dirs_mask | dir_bit, mut q_tail, mut q_count)
                         } else {
                             c.visit_stamp[nb_idx] = stamp
                             c.node_state[nb_idx] = CULL_NODE_FRUSTUM_REJ
@@ -1536,23 +1561,40 @@ pub fn CaveGraphCuller.cull(
     stats
 }
 
-/// Quantized camera sub-cell key (`[0..3]^3` inside a `16x16x16` section, `4` blocks per cell,
-/// clamped to `-1` below `0` and `4` at or above `16`) gating translucent quad re-sorts.
+/// Quantized camera sub-cell key (`4` blocks per cell) gating translucent quad re-sorts.
+///
+/// `cx`, `cy`, and `cz` retain the clamped `-1..=4` interior view for existing callers, while
+/// the full signed quantized sub-cell coordinates distinguish exterior camera positions such as
+/// `(17, 8, 100)` vs `(100, 8, 17)` so reversing quad depths triggers a re-sort.
 @derive(Copy, Eq)
 pub struct SubCellKey {
-    /// Sub-cell X coordinate in `-1..=4`.
+    /// Clamped sub-cell X coordinate in `-1..=4`.
     pub cx: i8,
-    /// Sub-cell Y coordinate in `-1..=4`.
+    /// Clamped sub-cell Y coordinate in `-1..=4`.
     pub cy: i8,
-    /// Sub-cell Z coordinate in `-1..=4`.
+    /// Clamped sub-cell Z coordinate in `-1..=4`.
     pub cz: i8,
     /// `true` once the section has been sorted at least once.
     pub valid: bool,
+    /// Full signed quantized camera sub-cell X coordinate (`floor(rel_x / 4.0)`).
+    priv cx_sub: i64,
+    /// Full signed quantized camera sub-cell Y coordinate (`floor(rel_y / 4.0)`).
+    priv cy_sub: i64,
+    /// Full signed quantized camera sub-cell Z coordinate (`floor(rel_z / 4.0)`).
+    priv cz_sub: i64,
 }
 
 /// Returns an uninitialized `SubCellKey` that forces the first sort to execute.
 pub fn SubCellKey.invalid() -> SubCellKey {
-    SubCellKey { cx: 0i8, cy: 0i8, cz: 0i8, valid: false }
+    SubCellKey {
+        cx: 0i8,
+        cy: 0i8,
+        cz: 0i8,
+        valid: false,
+        cx_sub: 0i64,
+        cy_sub: 0i64,
+        cz_sub: 0i64,
+    }
 }
 
 priv fn cull_quantize_subcell_axis(rel: f64) -> i8 {
@@ -1569,6 +1611,18 @@ priv fn cull_quantize_subcell_axis(rel: f64) -> i8 {
     std.num.clamp<i32>(cell, 0i32, 3i32).to_i8()
 }
 
+priv fn cull_quantize_subcell_full(rel: f64) -> i64 {
+    if std.f64.is_nan(rel) {
+        return 0i64
+    }
+    if rel < 0.0f64 {
+        let dist: f64 = std.num.clamp<f64>((-rel) / CULL_SUBCELL_F64, 0.0f64, 1.0e15f64)
+        return -1i64 - std.f64.floor(dist).to_i64()
+    }
+    let scaled: f64 = std.num.clamp<f64>(rel / CULL_SUBCELL_F64, 0.0f64, 1.0e15f64)
+    std.f64.floor(scaled).to_i64()
+}
+
 /// Computes the `SubCellKey` from camera coordinates relative to a section origin (`[0, 16)`).
 pub fn SubCellKey.from_section_rel(rel_x: f64, rel_y: f64, rel_z: f64) -> SubCellKey {
     SubCellKey {
@@ -1576,6 +1630,9 @@ pub fn SubCellKey.from_section_rel(rel_x: f64, rel_y: f64, rel_z: f64) -> SubCel
         cy: cull_quantize_subcell_axis(rel_y),
         cz: cull_quantize_subcell_axis(rel_z),
         valid: true,
+        cx_sub: cull_quantize_subcell_full(rel_x),
+        cy_sub: cull_quantize_subcell_full(rel_y),
+        cz_sub: cull_quantize_subcell_full(rel_z),
     }
 }
 

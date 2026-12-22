@@ -1144,15 +1144,15 @@ pub const TERRAIN_LIGHTMAP_OFFSET: f32 = 8.0f32
 pub const TERRAIN_LIGHTMAP_SCALE: f32 = 256.0f32
 
 /// `#version 430 core` vertex shader for `GL_MULTI_DRAW_ELEMENTS_INDIRECT` using packed
-/// `20 B` `TerrainVertex20` records and optional `GL_ARB_shader_draw_parameters` (`gl_DrawID`).
+/// `20 B` `TerrainVertex20` records with zero extension dependency.
 ///
-/// Supports `u_RegionChunkOffsets[256]` bound at `std140` slot `6`, indexed via `aMeta.w`
-/// (`chunk_draw_id`), `gl_DrawIDARB` (`u_OffsetMode == 1`), or `gl_BaseInstanceARB`
-/// (`u_OffsetMode == 2`), plus exact vanilla `(uv2 + 8.0) / 256.0` lightmap coordinates and
-/// spherical (`0`) or cylindrical (`1`) fog distance.
+/// Indexes `u_RegionChunkOffsets[256]` (bound at `std140` slot `6`) directly via per-vertex
+/// `aMeta.w` (`chunk_draw_id`, masked to `0..255`), so baseline GLSL 430 compiles without
+/// `GL_ARB_shader_draw_parameters` and stays valid when draw ordinal `0` is not section slot `0`.
+/// Computes exact vanilla `(uv2 + 8.0) / 256.0` lightmap coordinates and spherical (`0`) or
+/// cylindrical (`1`) fog distance.
 pub const VSH_TERRAIN_MDI_430: str = """
 #version 430 core
-#extension GL_ARB_shader_draw_parameters : enable
 
 layout(location = 0) in uvec4 aPos;
 layout(location = 1) in vec4 aColor;
@@ -1175,14 +1175,7 @@ out float vFogDist;
 flat out uint vMaterialBits;
 
 void main() {
-    uint drawId = aMeta.w;
-#ifdef GL_ARB_shader_draw_parameters
-    if (u_OffsetMode == 1) {
-        drawId = uint(gl_DrawIDARB) & 0xFFu;
-    } else if (u_OffsetMode == 2) {
-        drawId = uint(gl_BaseInstanceARB) & 0xFFu;
-    }
-#endif
+    uint drawId = aMeta.w & 0xFFu;
     vec3 localPos = vec3(aPos.xyz) * (1.0 / 2048.0) - vec3(8.0);
     vec3 worldRel = u_RegionCameraRel.xyz + u_RegionChunkOffsets[drawId].xyz + localPos;
 
@@ -1227,10 +1220,14 @@ void main() {
         : textureLod(u_TerrainAtlas, vUv0, 0.0);
 
     vec4 color = tex * vColor;
-    if ((vMaterialBits & 0x08u) != 0u || u_AlphaCutoff > 0.0) {
-        if (color.a < u_AlphaCutoff) {
-            discard;
-        }
+    float cutoff = u_AlphaCutoff;
+    if ((vMaterialBits & 0x08u) != 0u) {
+        uint alphaPreset = (vMaterialBits >> 6u) & 0x03u;
+        float presetCutoff = (alphaPreset == 1u) ? 0.1 : ((alphaPreset >= 2u) ? 0.5 : 0.0);
+        cutoff = max(cutoff, presetCutoff);
+    }
+    if (cutoff > 0.0 && color.a < cutoff) {
+        discard;
     }
 
     vec3 lm = texture(u_Lightmap, vLightUv).rgb;
@@ -1323,10 +1320,14 @@ void main() {
         : textureLod(u_TerrainAtlas, vUv0, 0.0);
 
     vec4 color = tex * vColor;
-    if ((vMaterialBits & 0x08u) != 0u || u_AlphaCutoff > 0.0) {
-        if (color.a < u_AlphaCutoff) {
-            discard;
-        }
+    float cutoff = u_AlphaCutoff;
+    if ((vMaterialBits & 0x08u) != 0u) {
+        uint alphaPreset = (vMaterialBits >> 6u) & 0x03u;
+        float presetCutoff = (alphaPreset == 1u) ? 0.1 : ((alphaPreset >= 2u) ? 0.5 : 0.0);
+        cutoff = max(cutoff, presetCutoff);
+    }
+    if (cutoff > 0.0 && color.a < cutoff) {
+        discard;
     }
 
     vec3 lm = texture(u_Lightmap, vLightUv).rgb;
@@ -1354,9 +1355,10 @@ pub fn select_terrain_mdi_shaders(caps_mask: u32) -> (str, str) {
     }
 }
 
-/// Binds canonical uniform block slots (`RegionChunkOffsets` -> `6`, `RegionOrigins` -> `6`)
-/// and sampler texture units (`u_TerrainAtlas` -> `0`, `u_Lightmap` -> `2`) on a linked
-/// `VSH_TERRAIN_MDI_*` / `FSH_TERRAIN_MDI_*` program (required on GL 4.1 Core / macOS).
+/// Binds canonical uniform block slots (`RegionChunkOffsets` -> `6`, `RegionOrigins` -> `6`),
+/// sampler texture units (`u_TerrainAtlas` -> `0`, `u_Lightmap` -> `2`), and batched UBO mode
+/// (`u_UseChunkUbo` -> `1`, ignored when absent on GLSL 430) on a linked `VSH_TERRAIN_MDI_*` /
+/// `FSH_TERRAIN_MDI_*` program (required on GL 4.1 Core / macOS).
 pub fn bind_program_terrain_mdi(prog: u32) needs { gl_api.GlDispatch } {
     if prog == 0u32 {
         return
@@ -1365,4 +1367,5 @@ pub fn bind_program_terrain_mdi(prog: u32) needs { gl_api.GlDispatch } {
     gl_api.GlDispatch.bind_ubo_block(prog, "RegionOrigins", TERRAIN_ORIGIN_UBO_SLOT)
     gl_api.GlDispatch.uniform_1i(prog, "u_TerrainAtlas", SAMPLER_ATLAS_UNIT)
     gl_api.GlDispatch.uniform_1i(prog, "u_Lightmap", SAMPLER_LIGHTMAP_UNIT)
+    gl_api.GlDispatch.uniform_1i(prog, "u_UseChunkUbo", 1i32)
 }

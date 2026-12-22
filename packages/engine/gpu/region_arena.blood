@@ -78,6 +78,9 @@ priv const RA_INT32_MAX_U32: u32 = 0x7FFF_FFFFu32
 priv const RA_MAX_REGIONS_U64: u64 = 64u64
 priv const RA_PROG_CACHE_CAP: u64 = 8u64
 priv const RA_PROG_CACHE_MASK: u8 = 7u8
+priv const RA_TOMBSTONE_SET_MASK: u64 = 511u64
+priv const RA_TOMBSTONE_WAYS: u64 = 8u64
+priv const RA_TOMBSTONE_CAP: u64 = 4_096u64
 
 priv const RA_GL_TRIANGLES: u32 = 0x0004u32
 priv const RA_GL_ARRAY_BUFFER: u32 = 0x8892u32
@@ -172,12 +175,12 @@ pub fn region_section_visible_face_mask(
     let y1: f64 = y0 + RA_SECTION_EXTENT_F64
     let z1: f64 = z0 + RA_SECTION_EXTENT_F64
     let mask: u8 = 1u8 << chunk.BAKED_BUCKET_UNASSIGNED
-    if !(cam_y >= y1) { mask = mask | (1u8 << chunk.BAKED_BUCKET_DOWN) }
-    if !(cam_y <= y0) { mask = mask | (1u8 << chunk.BAKED_BUCKET_UP) }
-    if !(cam_z >= z1) { mask = mask | (1u8 << chunk.BAKED_BUCKET_NORTH) }
-    if !(cam_z <= z0) { mask = mask | (1u8 << chunk.BAKED_BUCKET_SOUTH) }
-    if !(cam_x >= x1) { mask = mask | (1u8 << chunk.BAKED_BUCKET_WEST) }
-    if !(cam_x <= x0) { mask = mask | (1u8 << chunk.BAKED_BUCKET_EAST) }
+    if !(cam_y > y1 + CULL_FACE_EPS) { mask = mask | (1u8 << chunk.BAKED_BUCKET_DOWN) }
+    if !(cam_y < y0 - CULL_FACE_EPS) { mask = mask | (1u8 << chunk.BAKED_BUCKET_UP) }
+    if !(cam_z > z1 + CULL_FACE_EPS) { mask = mask | (1u8 << chunk.BAKED_BUCKET_NORTH) }
+    if !(cam_z < z0 - CULL_FACE_EPS) { mask = mask | (1u8 << chunk.BAKED_BUCKET_SOUTH) }
+    if !(cam_x > x1 + CULL_FACE_EPS) { mask = mask | (1u8 << chunk.BAKED_BUCKET_WEST) }
+    if !(cam_x < x0 - CULL_FACE_EPS) { mask = mask | (1u8 << chunk.BAKED_BUCKET_EAST) }
     mask
 }
 
@@ -730,6 +733,118 @@ pub struct TerrainRegionArena {
     priv prog_cache_locs: [i32; 8],
     /// Round-robin eviction cursor in `0..8` for `prog_cache_ids`.
     priv prog_cache_next: u8,
+    /// Bounded 8-way set-associative generation tombstone table surviving region pruning and
+    /// unload-before-first-allocation (`generation == 0` marks an empty slot).
+    priv gen_tombstones: Vec<RaGenTombstone>,
+}
+
+@derive(Copy, Eq)
+priv struct RaGenTombstone {
+    priv sx: i32,
+    priv sy: i32,
+    priv sz: i32,
+    priv generation: u32,
+}
+
+priv fn ra_empty_tombstone() -> RaGenTombstone {
+    RaGenTombstone { sx: 0i32, sy: 0i32, sz: 0i32, generation: 0u32 }
+}
+
+priv fn ra_tombstone_base(sx: i32, sy: i32, sz: i32) -> u64 {
+    let h: u64 = chunk.SectionKey.new(0i32, sx, sy, sz).hash_u64()
+    (h & RA_TOMBSTONE_SET_MASK) * RA_TOMBSTONE_WAYS
+}
+
+priv fn ra_tombstone_get(arena: TerrainRegionArena, sx: i32, sy: i32, sz: i32) -> u32 {
+    if arena.gen_tombstones.len() < RA_TOMBSTONE_CAP {
+        return 0u32
+    }
+    let base: u64 = ra_tombstone_base(sx, sy, sz)
+    let w: u64 = 0u64
+    while w < RA_TOMBSTONE_WAYS {
+        let e: RaGenTombstone = arena.gen_tombstones[base + w]
+        if e.generation != 0u32 && e.sx == sx && e.sy == sy && e.sz == sz {
+            return e.generation
+        }
+        w += 1u64
+    }
+    0u32
+}
+
+priv fn ra_tombstone_record(
+    mut arena: TerrainRegionArena,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    generation: u32,
+) {
+    if generation == 0u32 || arena.gen_tombstones.len() < RA_TOMBSTONE_CAP {
+        return
+    }
+    let base: u64 = ra_tombstone_base(sx, sy, sz)
+    let pick: u64 = base
+    let pick_gen: u32 = std.u32.MAX
+    let found_empty: bool = false
+    let w: u64 = 0u64
+    while w < RA_TOMBSTONE_WAYS {
+        let pos: u64 = base + w
+        let e: RaGenTombstone = arena.gen_tombstones[pos]
+        if e.generation == 0u32 {
+            if !found_empty {
+                pick = pos
+                found_empty = true
+            }
+        } else if e.sx == sx && e.sy == sy && e.sz == sz {
+            if generation > e.generation {
+                arena.gen_tombstones[pos] = RaGenTombstone {
+                    sx: sx,
+                    sy: sy,
+                    sz: sz,
+                    generation: generation,
+                }
+            }
+            return
+        } else if !found_empty && e.generation < pick_gen {
+            pick_gen = e.generation
+            pick = pos
+        }
+        w += 1u64
+    }
+    arena.gen_tombstones[pick] = RaGenTombstone {
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        generation: generation,
+    }
+}
+
+priv fn ra_tombstone_clear(mut arena: TerrainRegionArena, sx: i32, sy: i32, sz: i32) {
+    if arena.gen_tombstones.len() < RA_TOMBSTONE_CAP {
+        return
+    }
+    let base: u64 = ra_tombstone_base(sx, sy, sz)
+    let w: u64 = 0u64
+    while w < RA_TOMBSTONE_WAYS {
+        let pos: u64 = base + w
+        let e: RaGenTombstone = arena.gen_tombstones[pos]
+        if e.generation != 0u32 && e.sx == sx && e.sy == sy && e.sz == sz {
+            arena.gen_tombstones[pos] = ra_empty_tombstone()
+            return
+        }
+        w += 1u64
+    }
+}
+
+priv fn ra_tombstone_clear_column(mut arena: TerrainRegionArena, sx: i32, sz: i32) {
+    let i: u64 = 0u64
+    let n: u64 = arena.gen_tombstones.len()
+    while i < n {
+        let e: RaGenTombstone = arena.gen_tombstones[i]
+        if e.generation != 0u32 && e.sx == sx && e.sz == sz {
+            arena.gen_tombstones[i] = ra_empty_tombstone()
+        }
+        i += 1u64
+    }
 }
 
 /// Outcome returned by `TerrainRegionArena.apply_ingest_record` for a validated
@@ -775,6 +890,7 @@ pub fn TerrainRegionArena.with_backend(
         prog_cache_ids: [0u32; 8],
         prog_cache_locs: [-1i32; 8],
         prog_cache_next: 0u8,
+        gen_tombstones: Vec.filled<RaGenTombstone>(RA_TOMBSTONE_CAP, ra_empty_tombstone()),
     }
 }
 
@@ -914,20 +1030,22 @@ pub fn TerrainRegionArena.find_region_for_section(
     TerrainRegionArena.find_region(arena, rc.0, rc.1, rc.2)
 }
 
-/// Returns the stored generation stamp for section `(sx, sy, sz)`, or `0` if its region is
-/// inactive or no generation has been recorded yet.
+/// Returns the stored generation stamp for section `(sx, sy, sz)` (including retained unload
+/// tombstones for pruned or not-yet-allocated regions), or `0` if none has been recorded.
 pub fn TerrainRegionArena.slot_generation(
     arena: TerrainRegionArena,
     sx: i32,
     sy: i32,
     sz: i32,
 ) -> u32 {
+    let tomb_gen: u32 = ra_tombstone_get(arena, sx, sy, sz)
     let ridx: u32 = match TerrainRegionArena.find_region_for_section(arena, sx, sy, sz) {
         .Some(v) => v,
-        .None => return 0u32,
+        .None => return tomb_gen,
     }
     let slot: u16 = chunk.region_section_slot(sx, sy, sz)
-    ra_region_slot_gen(arena.regions[ridx.to_u64()], slot)
+    let reg_gen: u32 = ra_region_slot_gen(arena.regions[ridx.to_u64()], slot)
+    std.num.max<u32>(reg_gen, tomb_gen)
 }
 
 /// Returns the existing slot index for `(rx, ry, rz)` or activates a new `TerrainRegion`
@@ -982,12 +1100,37 @@ pub fn TerrainRegionArena.release_region(mut arena: TerrainRegionArena, region_i
     }
     let was_active: bool = false
     let sec_count: u32 = 0u32
+    let rx: i32 = 0i32
+    let ry: i32 = 0i32
+    let rz: i32 = 0i32
     if arena.regions.get_view(idx) is .Some(r) {
         was_active = r.active
         sec_count = r.table.active_count
+        rx = r.rx
+        ry = r.ry
+        rz = r.rz
     }
     if !was_active {
         return false
+    }
+    let s: u64 = 0u64
+    while s < RA_SECTION_COUNT_U64 {
+        let sg: u32 = ra_region_slot_gen(arena.regions[idx], s.to_u16())
+        if sg > 0u32 {
+            let lx: i64 = (s & 7u64).to_i64()
+            let lz: i64 = ((s >> 3u64) & 7u64).to_i64()
+            let ly: i64 = ((s >> 6u64) & 3u64).to_i64()
+            let sx64: i64 = rx.to_i64() * RA_REGION_DIM_X.to_i64() + lx
+            let sy64: i64 = ry.to_i64() * RA_REGION_DIM_Y.to_i64() + ly
+            let sz64: i64 = rz.to_i64() * RA_REGION_DIM_Z.to_i64() + lz
+            if sx64 >= std.i32.MIN.to_i64() && sx64 <= std.i32.MAX.to_i64()
+                && sy64 >= std.i32.MIN.to_i64() && sy64 <= std.i32.MAX.to_i64()
+                && sz64 >= std.i32.MIN.to_i64() && sz64 <= std.i32.MAX.to_i64()
+            {
+                ra_tombstone_record(mut arena, sx64.to_i32(), sy64.to_i32(), sz64.to_i32(), sg)
+            }
+        }
+        s += 1u64
     }
     arena.regions[idx] = ra_empty_inactive_region()
     arena.active_region_count -= 1u32
@@ -1109,6 +1252,7 @@ pub fn TerrainRegionArena.upsert_section_gen(
     match TerrainRegionArena.upsert_section(mut arena, sx, sy, sz, mesh) {
         .Some(pair) => {
             ra_region_set_slot_gen(mut arena.regions[pair.0.to_u64()], pair.1, generation)
+            ra_tombstone_clear(mut arena, sx, sy, sz)
             .Some(pair)
         },
         .None => .None,
@@ -1158,6 +1302,7 @@ pub fn TerrainRegionArena.remove_section(
     sy: i32,
     sz: i32,
 ) -> bool {
+    ra_tombstone_clear(mut arena, sx, sy, sz)
     let ridx: u32 = match TerrainRegionArena.find_region_for_section(arena, sx, sy, sz) {
         .Some(v) => v,
         .None => return false,
@@ -1167,9 +1312,10 @@ pub fn TerrainRegionArena.remove_section(
 }
 
 /// Generation-checked variant of `remove_section` that rejects stale unloads where
-/// `generation <= slot_gen`. When accepted, stores `generation` as a tombstone on the slot
-/// (blocking older in-flight worker meshes from resurrecting the unloaded section) and
-/// returns `true` when an occupied section was removed.
+/// `generation <= slot_gen`. When accepted, stores `generation` as a persistent tombstone
+/// (surviving empty-region pruning and unload-before-first-allocation, blocking older
+/// in-flight worker meshes from resurrecting the unloaded section) and returns `true` when
+/// an occupied section was removed.
 pub fn TerrainRegionArena.remove_section_gen(
     mut arena: TerrainRegionArena,
     sx: i32,
@@ -1177,17 +1323,18 @@ pub fn TerrainRegionArena.remove_section_gen(
     sz: i32,
     generation: u32,
 ) -> bool {
+    let cur_gen: u32 = TerrainRegionArena.slot_generation(arena, sx, sy, sz)
+    if generation <= cur_gen {
+        arena.upload_stats.stale_generations_rejected =
+            std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
+        return false
+    }
+    ra_tombstone_record(mut arena, sx, sy, sz, generation)
     let ridx: u32 = match TerrainRegionArena.find_region_for_section(arena, sx, sy, sz) {
         .Some(v) => v,
         .None => return false,
     }
     let slot: u16 = chunk.region_section_slot(sx, sy, sz)
-    let slot_gen: u32 = ra_region_slot_gen(arena.regions[ridx.to_u64()], slot)
-    if generation <= slot_gen {
-        arena.upload_stats.stale_generations_rejected =
-            std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
-        return false
-    }
     ra_region_set_slot_gen(mut arena.regions[ridx.to_u64()], slot, generation)
     ra_remove_from_region(mut arena, ridx, slot, sx, sy, sz, false)
 }
@@ -1200,6 +1347,7 @@ pub fn TerrainRegionArena.remove_column(
     sx: i32,
     sz: i32,
 ) -> u32 {
+    ra_tombstone_clear_column(mut arena, sx, sz)
     let rx: i32 = ra_floor_div(sx, RA_REGION_DIM_X)
     let rz: i32 = ra_floor_div(sz, RA_REGION_DIM_Z)
     let lx: u32 = prim.floor_mod_i32(sx, RA_REGION_DIM_X.to_i32()).to_u32()
@@ -1264,8 +1412,12 @@ pub fn TerrainRegionArena.remove_column_gen(
             while ly < RA_REGION_DIM_Y {
                 let sy64: i64 = ry.to_i64() * RA_REGION_DIM_Y.to_i64() + ly.to_i64()
                 if sy64 >= std.i32.MIN.to_i64() && sy64 <= std.i32.MAX.to_i64() {
+                    let sy: i32 = sy64.to_i32()
                     let slot: u16 = ((ly << 6u32) | (lz << 3u32) | lx).to_u16()
-                    let slot_gen: u32 = ra_region_slot_gen(arena.regions[ri], slot)
+                    let slot_gen: u32 = std.num.max<u32>(
+                        ra_region_slot_gen(arena.regions[ri], slot),
+                        ra_tombstone_get(arena, sx, sy, sz),
+                    )
                     let slot_u64: u64 = slot.to_u64()
                     let occ: bool = slot_u64 < arena.regions[ri].table.entries.len()
                         && arena.regions[ri].table.entries[slot_u64].occupied
@@ -1276,7 +1428,8 @@ pub fn TerrainRegionArena.remove_column_gen(
                         }
                     } else {
                         ra_region_set_slot_gen(mut arena.regions[ri], slot, generation)
-                        if ra_remove_from_region(mut arena, ri.to_u32(), slot, sx, sy64.to_i32(), sz, false) {
+                        ra_tombstone_record(mut arena, sx, sy, sz, generation)
+                        if ra_remove_from_region(mut arena, ri.to_u32(), slot, sx, sy, sz, false) {
                             removed += 1u32
                         }
                     }
@@ -1322,14 +1475,11 @@ pub fn TerrainRegionArena.apply_ingest_record(
     }
     if clear_single {
         if hdr.generation > 0u32 {
-            if TerrainRegionArena.find_region_for_section(arena, hdr.sx, hdr.sy, hdr.sz) is .Some(ridx) {
-                let slot: u16 = chunk.region_section_slot(hdr.sx, hdr.sy, hdr.sz)
-                let slot_gen: u32 = ra_region_slot_gen(arena.regions[ridx.to_u64()], slot)
-                if hdr.generation <= slot_gen {
-                    arena.upload_stats.stale_generations_rejected =
-                        std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
-                    return .Ok(.IgnoredStale)
-                }
+            let slot_gen: u32 = TerrainRegionArena.slot_generation(arena, hdr.sx, hdr.sy, hdr.sz)
+            if hdr.generation <= slot_gen {
+                arena.upload_stats.stale_generations_rejected =
+                    std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
+                return .Ok(.IgnoredStale)
             }
             let removed: bool = TerrainRegionArena.remove_section_gen(
                 mut arena,
@@ -1715,6 +1865,7 @@ pub fn TerrainRegionArena.upsert_section_gpu(
         return .None
     }
     ra_region_set_slot_gen(mut arena.regions[i], slot, generation)
+    ra_tombstone_clear(mut arena, sx, sy, sz)
     arena.upload_stats.vertex_bytes_uploaded =
         std.u64.saturating_add(arena.upload_stats.vertex_bytes_uploaded, v_bytes)
     arena.upload_stats.index_bytes_uploaded =
@@ -2312,6 +2463,13 @@ pub struct RegionArena {
     priv node_free_next: Vec<u32>,
 }
 
+priv fn ra_align_down(size: u32, align: u32) -> u32 {
+    if align <= 1u32 {
+        return size
+    }
+    size - (size % align)
+}
+
 priv fn ra_align_up(size: u32, align: u32) -> Option<u32> {
     if size == 0u32 {
         return .None
@@ -2453,8 +2611,16 @@ pub fn RegionArena.with_config(
     node_cap: u32,
 ) -> RegionArena {
     let align: u32 = if alignment == 0u32 { 1u32 } else { alignment }
-    let init_b: u32 = if initial_bytes < align { align } else { initial_bytes }
-    let max_b: u32 = if max_bytes < init_b { init_b } else { max_bytes }
+    let init_b: u32 = if initial_bytes <= align {
+        align
+    } else {
+        match ra_align_up(initial_bytes, align) {
+            .Some(v) => v,
+            .None => ra_align_down(std.u32.MAX, align),
+        }
+    }
+    let max_down: u32 = ra_align_down(max_bytes, align)
+    let max_b: u32 = if max_down < init_b { init_b } else { max_down }
     let cap_n: u32 = if node_cap < 4u32 { 4u32 } else { node_cap }
     let cap_u64: u64 = cap_n.to_u64()
 
@@ -2878,16 +3044,27 @@ pub fn RegionArena.try_grow(mut a: RegionArena, min_capacity: u32) -> Option<(u3
     if min_capacity <= old_cap {
         return .Some((old_cap, old_cap))
     }
-    if min_capacity > a.max_bytes || old_cap >= a.max_bytes {
+    let need_cap: u32 = match ra_align_up(min_capacity, a.alignment) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let max_aligned: u32 = ra_align_down(a.max_bytes, a.alignment)
+    if need_cap > max_aligned || old_cap >= max_aligned {
         return .None
     }
     let new_cap: u32 = old_cap
-    while new_cap < min_capacity {
-        if new_cap >= a.max_bytes / 2u32 {
-            new_cap = a.max_bytes
+    while new_cap < need_cap {
+        if new_cap >= max_aligned / 2u32 {
+            new_cap = max_aligned
             break
         }
         new_cap = new_cap * 2u32
+    }
+    if a.alignment > 1u32 {
+        new_cap = match ra_align_up(new_cap, a.alignment) {
+            .Some(v) => if v > max_aligned { max_aligned } else { v },
+            .None => max_aligned,
+        }
     }
     let delta: u32 = new_cap - old_cap
     if a.phys_tail != RA_NODE_NONE && a.node_state[a.phys_tail.to_u64()] == RA_NODE_FREE {
@@ -2920,22 +3097,55 @@ pub fn RegionArena.try_grow(mut a: RegionArena, min_capacity: u32) -> Option<(u3
     .Some((old_cap, new_cap))
 }
 
-/// Compacts all live blocks densely toward offset `0` in ascending physical order, leaving at
-/// most one contiguous trailing free span (`0%` fragmentation).
-///
-/// Preserves every live slice's `node` index and `generation` tag so existing `ArenaSlice`
-/// handles remain valid via `resolve` and `free`. Records up to `out_ops.len()` relocated
-/// spans into `out_ops` for `msys_gl_copy_buffer_sub_data`, returning the number of copy ops
-/// written. Performs strictly zero heap allocations.
+/// Returns the exact number of strictly non-overlapping forward `ArenaCopyOp` moves required
+/// to compact `a` in place (splitting overlapping downward shifts into `shift`-byte chunks so
+/// every op satisfies `dst_offset + len <= src_offset` for `msys_gl_copy_buffer_sub_data`).
+/// Performs strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
-pub fn RegionArena.compact_into(mut a: RegionArena, mut out_ops: [ArenaCopyOp]) -> u32 {
+pub fn RegionArena.compact_op_count(a: RegionArena) -> u64 {
     if a.free_blocks == 0u32 {
-        return 0u32
+        return 0u64
     }
     if a.free_blocks == 1u32
         && a.phys_tail != RA_NODE_NONE
         && a.node_state[a.phys_tail.to_u64()] == RA_NODE_FREE
     {
+        return 0u64
+    }
+    let cursor: u32 = 0u32
+    let needed: u64 = 0u64
+    let cur: u32 = a.phys_head
+    while cur != RA_NODE_NONE {
+        let ci: u64 = cur.to_u64()
+        if a.node_state[ci] == RA_NODE_USED {
+            let old_off: u32 = a.node_offset[ci]
+            let blen: u32 = a.node_len[ci]
+            if old_off > cursor && blen > 0u32 {
+                let shift: u64 = (old_off - cursor).to_u64()
+                let blen64: u64 = blen.to_u64()
+                let chunks: u64 = (blen64 + shift - 1u64) / shift
+                needed = std.u64.saturating_add(needed, chunks)
+            }
+            cursor += blen
+        }
+        cur = a.node_phys_next[ci]
+    }
+    needed
+}
+
+/// Compacts all live blocks densely toward offset `0` in ascending physical order, leaving at
+/// most one contiguous trailing free span (`0%` fragmentation).
+///
+/// Preflights `out_ops.len()` against `RegionArena.compact_op_count(a)` before mutating any
+/// offset or counter; returns `0` without changing `a` when already compact or when `out_ops`
+/// cannot hold every required non-overlapping move. Overlapping downward relocations are split
+/// into consecutive forward `shift`-byte chunks so every emitted `ArenaCopyOp` satisfies
+/// `dst_offset + len <= src_offset` for `msys_gl_copy_buffer_sub_data`. Preserves every live
+/// slice's `node` index and `generation` tag and performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.compact_into(mut a: RegionArena, mut out_ops: [ArenaCopyOp]) -> u32 {
+    let needed: u64 = RegionArena.compact_op_count(a)
+    if needed == 0u64 || needed > out_ops.len() || needed > std.u32.MAX.to_u64() {
         return 0u32
     }
 
@@ -2952,17 +3162,21 @@ pub fn RegionArena.compact_into(mut a: RegionArena, mut out_ops: [ArenaCopyOp]) 
         if a.node_state[ci] == RA_NODE_USED {
             let old_off: u32 = a.node_offset[ci]
             let blen: u32 = a.node_len[ci]
-            if old_off != cursor {
-                let wi: u64 = ops_written.to_u64()
-                if wi < out_ops.len() {
-                    out_ops[wi] = ArenaCopyOp {
-                        src_offset: old_off,
-                        dst_offset: cursor,
-                        len: blen,
+            if old_off > cursor {
+                let shift: u32 = old_off - cursor
+                let copied: u32 = 0u32
+                while copied < blen {
+                    let rem: u32 = blen - copied
+                    let step_len: u32 = if rem < shift { rem } else { shift }
+                    out_ops[ops_written.to_u64()] = ArenaCopyOp {
+                        src_offset: old_off + copied,
+                        dst_offset: cursor + copied,
+                        len: step_len,
                         node: cur,
                         generation: a.node_gen[ci],
                     }
                     ops_written += 1u32
+                    copied += step_len
                 }
                 a.node_offset[ci] = cursor
                 moved_bytes = std.u64.saturating_add(moved_bytes, blen.to_u64())
@@ -3227,6 +3441,12 @@ pub fn RegionArena.destroy_gpu(mut a: RegionArena) needs { gl_api.GlDispatch } {
 /// zero overlaps, zero adjacent free blocks, exact `used_bytes + free_bytes == capacity_bytes`,
 /// matching live/free block counts, consistent `free_bitmap`, and valid `256` section bindings.
 pub fn RegionArena.verify_invariants(a: RegionArena) -> bool {
+    if a.alignment == 0u32 {
+        return false
+    }
+    if a.alignment > 1u32 && (a.capacity_bytes % a.alignment) != 0u32 {
+        return false
+    }
     if a.used_bytes.to_u64() + a.free_bytes.to_u64() != a.capacity_bytes.to_u64() {
         return false
     }
@@ -3249,6 +3469,11 @@ pub fn RegionArena.verify_invariants(a: RegionArena) -> bool {
             return false
         }
         if a.node_offset[ci] != cursor || a.node_len[ci] == 0u32 {
+            return false
+        }
+        if a.alignment > 1u32
+            && ((a.node_offset[ci] % a.alignment) != 0u32 || (a.node_len[ci] % a.alignment) != 0u32)
+        {
             return false
         }
         let st: u8 = a.node_state[ci]
