@@ -92,6 +92,7 @@ public final class McptLowererTest {
         testInvertVetoFlag();
         testStateHolder26MatrixLowering();
         testStateHolderUnrelatedHeadVetoAndPopulateAtomicity();
+        testStateHolderUnrelatedNonNullRefAndDeclinedReaderRollback();
         testInterleavedRefVetoAndHeadHookPriority();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
@@ -571,6 +572,11 @@ public final class McptLowererTest {
         public static boolean alwaysContinueHasProperty(Object self, Object prop) {
             events.add("hasProperty:" + (prop != null));
             return false;
+        }
+
+        public static Object unrelatedNullSetValue(Object self, Object prop, Object val) {
+            events.add("unrelatedSetValue:" + prop);
+            return null;
         }
 
         public static void recordInnerHead(Object self, String s) {
@@ -1917,21 +1923,31 @@ public final class McptLowererTest {
         }
 
         void addMethod(int flags, String name, String desc, int maxStack, int maxLocals, byte[] code, byte[] smt) throws IOException {
+            addMethodWithCodeSubAttr(flags, name, desc, maxStack, maxLocals, code, smt != null ? smtAttrName : -1, smt);
+        }
+
+        void addMethodWithCodeSubAttr(
+                int flags, String name, String desc, int maxStack, int maxLocals,
+                byte[] code, int subAttrNameIdx, byte[] subAttrBytes) throws IOException {
             int n = utf8(name);
             int d = utf8(desc);
             ByteArrayOutputStream b = new ByteArrayOutputStream();
             DataOutputStream dos = new DataOutputStream(b);
-            dos.writeShort(flags); dos.writeShort(n); dos.writeShort(d); dos.writeShort(1);
-            int attrLen = 12 + code.length + (smt != null ? (6 + smt.length) : 0);
-            dos.writeShort(codeAttrName); dos.writeInt(attrLen);
-            dos.writeShort(maxStack); dos.writeShort(maxLocals); dos.writeInt(code.length);
-            dos.write(code);
-            dos.writeShort(0);
-            if (smt != null) {
-                dos.writeShort(1);
-                dos.writeShort(smtAttrName); dos.writeInt(smt.length); dos.write(smt);
+            if (code == null) {
+                dos.writeShort(flags); dos.writeShort(n); dos.writeShort(d); dos.writeShort(0);
             } else {
+                dos.writeShort(flags); dos.writeShort(n); dos.writeShort(d); dos.writeShort(1);
+                int attrLen = 12 + code.length + (subAttrBytes != null ? (6 + subAttrBytes.length) : 0);
+                dos.writeShort(codeAttrName); dos.writeInt(attrLen);
+                dos.writeShort(maxStack); dos.writeShort(maxLocals); dos.writeInt(code.length);
+                dos.write(code);
                 dos.writeShort(0);
+                if (subAttrBytes != null) {
+                    dos.writeShort(1);
+                    dos.writeShort(subAttrNameIdx); dos.writeInt(subAttrBytes.length); dos.write(subAttrBytes);
+                } else {
+                    dos.writeShort(0);
+                }
             }
             methods.add(b.toByteArray());
         }
@@ -3167,6 +3183,236 @@ public final class McptLowererTest {
             "populateNeighbours and auto-wired setValue skipped atomically when trySetValue is missing");
         check(hasDiag(popDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
             "missing trySetValue logs DIAG_STATE_HOLDER_UNVERIFIED");
+    }
+
+    private static boolean methodInvokesStatic(byte[] b, String targetName, String helperOwner, String helperMethod) {
+        int cpCount = u16(b, 8);
+        String[] utf8 = new String[cpCount];
+        int[] clsName = new int[cpCount];
+        int[] natName = new int[cpCount];
+        int[] mrCls = new int[cpCount];
+        int[] mrNat = new int[cpCount];
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = b[p++] & 0xFF;
+            if (tag == 1) {
+                int len = u16(b, p); p += 2;
+                utf8[i] = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                p += len;
+            } else if (tag == 5 || tag == 6) {
+                p += 8; i++;
+            } else if (tag == 7) {
+                clsName[i] = u16(b, p); p += 2;
+            } else if (tag == 8 || tag == 16 || tag == 19 || tag == 20) {
+                p += 2;
+            } else if (tag == 15) {
+                p += 3;
+            } else if (tag == 12) {
+                natName[i] = u16(b, p); p += 4;
+            } else if (tag == 10 || tag == 11) {
+                mrCls[i] = u16(b, p); mrNat[i] = u16(b, p + 2); p += 4;
+            } else {
+                p += 4;
+            }
+        }
+        p += 6;
+        int ifCount = u16(b, p); p += 2 + ifCount * 2;
+        int fCount = u16(b, p); p += 2;
+        for (int i = 0; i < fCount; i++) {
+            p += 6;
+            int ac = u16(b, p); p += 2;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(b, p + 2);
+            }
+        }
+        int mCount = u16(b, p); p += 2;
+        for (int i = 0; i < mCount; i++) {
+            String mn = utf8[u16(b, p + 2)];
+            int ac = u16(b, p + 6); p += 8;
+            for (int a = 0; a < ac; a++) {
+                String an = utf8[u16(b, p)];
+                int al = u32(b, p + 2);
+                p += 6;
+                if (targetName.equals(mn) && "Code".equals(an)) {
+                    int codeLen = u32(b, p + 4);
+                    int cs = p + 8;
+                    int pc = 0;
+                    while (pc < codeLen) {
+                        int op = b[cs + pc] & 0xFF;
+                        if (op == 0xB8) {
+                            int idx = u16(b, cs + pc + 1);
+                            String ow = utf8[clsName[mrCls[idx]]];
+                            String nm = utf8[natName[mrNat[idx]]];
+                            if (helperOwner.equals(ow) && helperMethod.equals(nm)) {
+                                return true;
+                            }
+                        }
+                        pc += insnLen(b, cs, pc, op);
+                    }
+                    return false;
+                }
+                p += al;
+            }
+        }
+        return false;
+    }
+
+    private static void testStateHolderUnrelatedNonNullRefAndDeclinedReaderRollback() throws Exception {
+        String shInternal = "net/minecraft/world/level/block/state/StateHolder";
+        String propInternal = "net/minecraft/world/level/block/state/properties/Property";
+        String setValDesc = "(L" + propInternal + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+
+        // 1. An unrelated NON_NULL_REF hook on setValue must NOT suppress VesselRuntime.lookupNeighbour.
+        PatchTable withUnrelatedSetVal = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "setValue", setValDesc,
+                RUNTIME_CLASS, "unrelatedNullSetValue", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_1_21_1, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.LAZY_FIELD_INIT),
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                vesselRt, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "hasProperty", "(L" + propInternal + ";)Z",
+                RUNTIME_CLASS, "alwaysContinueHasProperty", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_1_21_1, 40,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO)
+        )));
+        String obfSh = "fake/StateHolderPopUnrel";
+        String obfProp = "fake/PropPopUnrel";
+        String obfSetDesc = "(L" + obfProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
+        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { shInternal, obfSh },
+                { propInternal, obfProp }
+            },
+            new String[0][],
+            new String[][] {
+                { shInternal, "populateNeighbours", "(Ljava/util/Map;)V", "popNbrs", "(Ljava/util/Map;)V" },
+                { shInternal, "setValue", setValDesc, "setVal", obfSetDesc },
+                { shInternal, "trySetValue", setValDesc, "trySetVal", obfSetDesc },
+                { shInternal, "hasProperty", "(L" + propInternal + ";)Z", "hasProp", "(L" + obfProp + ";)Z" }
+            }));
+        McptLowerer lowerer = McptLowerer.compile(MC_1_21_1, false, true, sym, withUnrelatedSetVal, new HostDiagRing());
+        ClassPlan plan = lowerer.lower(obfSh, null);
+        checkEq(4, plan.headReturnVetos().size(),
+            "unrelated NON_NULL_REF on setValue keeps populateNeighbours + unrelated + both lookupNeighbour vetos");
+        int setValLookup = 0;
+        int setValUnrel = 0;
+        int trySetValLookup = 0;
+        for (HeadReturnVeto hv : plan.headReturnVetos()) {
+            if ("setVal".equals(hv.methodName) && vesselRt.equals(hv.helperClass) && "lookupNeighbour".equals(hv.helperMethod)) {
+                setValLookup++;
+            } else if ("setVal".equals(hv.methodName) && RUNTIME_CLASS.equals(hv.helperClass) && "unrelatedNullSetValue".equals(hv.helperMethod)) {
+                setValUnrel++;
+            } else if ("trySetVal".equals(hv.methodName) && vesselRt.equals(hv.helperClass) && "lookupNeighbour".equals(hv.helperMethod)) {
+                trySetValLookup++;
+            }
+        }
+        checkEq(1, setValLookup, "setVal still gets VesselRuntime.lookupNeighbour");
+        checkEq(1, setValUnrel, "setVal keeps unrelated NON_NULL_REF hook");
+        checkEq(1, trySetValLookup, "trySetVal gets VesselRuntime.lookupNeighbour");
+
+        MiniClassBuilder okCb = new MiniClassBuilder(52, obfSh);
+        okCb.addMethod(0x0001, "popNbrs", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        okCb.addMethod(0x0001, "setVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        okCb.addMethod(0x0001, "trySetVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        okCb.addMethod(0x0001, "hasProp", "(L" + obfProp + ";)Z", 1, 2, new byte[] { 0x04, (byte) 0xAC }, null);
+        byte[] okPatched = lowerer.transform(obfSh, okCb.toBytes());
+        check(okPatched != null, "StateHolderPopUnrel transformed");
+        byte[] propBytes = new MiniClassBuilder(52, obfProp).toBytes();
+        verify25(okPatched, "StateHolderPopUnrel", Collections.singletonMap(obfProp, propBytes));
+        check(methodInvokesStatic(okPatched, "popNbrs", vesselRt, "installCompactNeighbours"),
+            "popNbrs calls installCompactNeighbours when both readers succeed");
+        check(methodInvokesStatic(okPatched, "setVal", RUNTIME_CLASS, "unrelatedNullSetValue"),
+            "setVal invokes unrelatedNullSetValue");
+        check(methodInvokesStatic(okPatched, "setVal", vesselRt, "lookupNeighbour"),
+            "setVal invokes VesselRuntime.lookupNeighbour alongside unrelatedNullSetValue");
+        check(methodInvokesStatic(okPatched, "trySetVal", vesselRt, "lookupNeighbour"),
+            "trySetVal invokes VesselRuntime.lookupNeighbour");
+
+        // 2. Explicit VesselRuntime.lookupNeighbour on setValue is NOT duplicated.
+        PatchTable withExplicitLookup = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "setValue", setValDesc,
+                vesselRt, "lookupNeighbour", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_1_21_1, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                vesselRt, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE)
+        )));
+        ClassPlan explicitPlan = McptLowerer.compile(MC_1_21_1, false, true, sym, withExplicitLookup, new HostDiagRing())
+            .lower(obfSh, null);
+        checkEq(3, explicitPlan.headReturnVetos().size(),
+            "explicit VesselRuntime.lookupNeighbour on setValue is reused without duplication");
+
+        // 3. Declined reader rewrite (unknown RuntimeVisibleTypeAnnotations target 0xFF on trySetVal)
+        //    must roll back populateNeighbours AND auto-wired setVal lookupNeighbour while preserving
+        //    unrelated hooks (unrelatedNullSetValue on setVal and alwaysContinueHasProperty on hasProp).
+        byte[] badTypeAnn = new byte[] { 0x00, 0x01, (byte) 0xFF };
+        MiniClassBuilder declinedTryCb = new MiniClassBuilder(52, obfSh);
+        int rvtaName = declinedTryCb.utf8("RuntimeVisibleTypeAnnotations");
+        declinedTryCb.addMethod(0x0001, "popNbrs", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        declinedTryCb.addMethod(0x0001, "setVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        declinedTryCb.addMethodWithCodeSubAttr(
+            0x0001, "trySetVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, rvtaName, badTypeAnn);
+        declinedTryCb.addMethod(0x0001, "hasProp", "(L" + obfProp + ";)Z", 1, 2, new byte[] { 0x04, (byte) 0xAC }, null);
+        HostDiagRing declinedDiag = new HostDiagRing();
+        byte[] declinedPatched = McptLowerer.compile(MC_1_21_1, false, true, sym, withUnrelatedSetVal, declinedDiag)
+            .transform(obfSh, declinedTryCb.toBytes());
+        check(declinedPatched != null, "declined trySetVal still keeps unrelated hooks");
+        String declinedLatin = new String(declinedPatched, StandardCharsets.ISO_8859_1);
+        check(!declinedLatin.contains("installCompactNeighbours"),
+            "declined trySetVal rolls back populateNeighbours installCompactNeighbours");
+        check(!declinedLatin.contains("lookupNeighbour"),
+            "declined trySetVal strips auto-wired lookupNeighbour from setVal and trySetVal");
+        check(methodInvokesStatic(declinedPatched, "setVal", RUNTIME_CLASS, "unrelatedNullSetValue"),
+            "rollback preserves unrelated NON_NULL_REF hook on setVal");
+        check(methodInvokesStatic(declinedPatched, "hasProp", RUNTIME_CLASS, "alwaysContinueHasProperty"),
+            "rollback preserves unrelated HEAD_VETO on hasProp");
+        check(hasDiag(declinedDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "declined trySetVal logs DIAG_STATE_HOLDER_UNVERIFIED");
+
+        // 4. Abstract reader (no Code attribute) with no unrelated hooks rolls back cleanly to null.
+        PatchTable popOnly = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                vesselRt, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE)
+        )));
+        MiniClassBuilder absReaderCb = new MiniClassBuilder(52, obfSh);
+        absReaderCb.addMethod(0x0001, "popNbrs", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        absReaderCb.addMethod(0x0401, "setVal", obfSetDesc, 0, 0, null, null);
+        absReaderCb.addMethod(0x0001, "trySetVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        HostDiagRing absDiag = new HostDiagRing();
+        byte[] absPatched = McptLowerer.compile(MC_1_21_1, false, true, sym, popOnly, absDiag)
+            .transform(obfSh, absReaderCb.toBytes());
+        check(absPatched == null, "abstract setVal reader rolls back populateNeighbours to null");
+        check(hasDiag(absDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "abstract setVal reader logs DIAG_STATE_HOLDER_UNVERIFIED");
+
+        // 5. Declined explicit VesselRuntime.lookupNeighbour on setVal still rolls back populateNeighbours
+        //    and strips auto-wired trySetVal.
+        MiniClassBuilder declinedSetCb = new MiniClassBuilder(52, obfSh);
+        int rvtaName2 = declinedSetCb.utf8("RuntimeVisibleTypeAnnotations");
+        declinedSetCb.addMethod(0x0001, "popNbrs", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        declinedSetCb.addMethodWithCodeSubAttr(
+            0x0001, "setVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, rvtaName2, badTypeAnn);
+        declinedSetCb.addMethod(0x0001, "trySetVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        HostDiagRing declinedSetDiag = new HostDiagRing();
+        byte[] declinedSetPatched = McptLowerer.compile(MC_1_21_1, false, true, sym, withExplicitLookup, declinedSetDiag)
+            .transform(obfSh, declinedSetCb.toBytes());
+        check(declinedSetPatched == null,
+            "declined explicit setVal reader rolls back populateNeighbours and auto trySetVal to null");
+        check(hasDiag(declinedSetDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "declined explicit setVal reader logs DIAG_STATE_HOLDER_UNVERIFIED");
     }
 
     private static void testInterleavedRefVetoAndHeadHookPriority() throws Exception {

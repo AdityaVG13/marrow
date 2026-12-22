@@ -20,6 +20,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -600,17 +601,41 @@ public final class McptLowerer {
                 }
             }
 
-            List<HeadReturnVeto> effectiveVetos = headReturnVetos;
-            if (stateHolderPopulateGuard != null && !stateHolderPopulateGuard.allPresent(cur)) {
+            if (stateHolderPopulateGuard != null) {
+                byte[] base = cur;
+                boolean baseChanged = changed;
+                if (!stateHolderPopulateGuard.allPresent(base)) {
+                    logInfo(diag, DIAG_STATE_HOLDER_UNVERIFIED,
+                        "Skipped StateHolder populateNeighbours rewrite (populateNeighbours, setValue, or trySetValue missing in classfile)");
+                    return applyVetosAndHooks(
+                        base, baseChanged, stateHolderPopulateGuard.stripFrom(headReturnVetos), null);
+                }
+                Set<HeadReturnVeto> applied = Collections.newSetFromMap(
+                    new IdentityHashMap<HeadReturnVeto, Boolean>());
+                byte[] candidate = applyVetosAndHooks(base, baseChanged, headReturnVetos, applied);
+                if (stateHolderPopulateGuard.allApplied(applied)) {
+                    return candidate;
+                }
                 logInfo(diag, DIAG_STATE_HOLDER_UNVERIFIED,
-                    "Skipped StateHolder populateNeighbours rewrite (populateNeighbours, setValue, or trySetValue missing in classfile)");
-                effectiveVetos = stateHolderPopulateGuard.stripFrom(headReturnVetos);
+                    "Skipped StateHolder populateNeighbours rewrite (populateNeighbours, setValue, or trySetValue rewrite declined)");
+                return applyVetosAndHooks(
+                    base, baseChanged, stateHolderPopulateGuard.stripFrom(headReturnVetos), null);
             }
+            return applyVetosAndHooks(cur, changed, headReturnVetos, null);
+        }
+
+        private byte[] applyVetosAndHooks(
+                byte[] start,
+                boolean startChanged,
+                List<HeadReturnVeto> effectiveVetos,
+                Set<HeadReturnVeto> appliedHeadVetos) {
+            byte[] cur = start;
+            boolean changed = startChanged;
 
             if (effectiveVetos.isEmpty()) {
                 if (!returnDedups.isEmpty() || !fieldGetRedirects.isEmpty()) {
                     byte[] body = BytecodeRewriter.apply(
-                        cur, Collections.<HeadReturnVeto>emptyList(), returnDedups, fieldGetRedirects);
+                        cur, Collections.<HeadReturnVeto>emptyList(), returnDedups, fieldGetRedirects, null);
                     if (body != null) {
                         cur = body;
                         changed = true;
@@ -639,7 +664,8 @@ public final class McptLowerer {
 
             // Pass 1: unconditional void body replacements, ARETURN dedups, and field-get redirects.
             if (!uncondVoids.isEmpty() || !returnDedups.isEmpty() || !fieldGetRedirects.isEmpty()) {
-                byte[] body = BytecodeRewriter.apply(cur, uncondVoids, returnDedups, fieldGetRedirects);
+                byte[] body = BytecodeRewriter.apply(
+                    cur, uncondVoids, returnDedups, fieldGetRedirects, appliedHeadVetos);
                 if (body != null) {
                     cur = body;
                     changed = true;
@@ -746,7 +772,8 @@ public final class McptLowerer {
                     }
                     if (!batch.isEmpty()) {
                         byte[] withVetos = BytecodeRewriter.apply(
-                            cur, batch, Collections.<ReturnDedup>emptyList(), Collections.<FieldGetRedirect>emptyList());
+                            cur, batch, Collections.<ReturnDedup>emptyList(),
+                            Collections.<FieldGetRedirect>emptyList(), appliedHeadVetos);
                         if (withVetos != null) {
                             cur = withVetos;
                             changed = true;
@@ -830,30 +857,42 @@ public final class McptLowerer {
 
     /**
      * Guards a {@code StateHolder.populateNeighbours} replacement so it and its auto-wired
-     * {@code setValue}/{@code trySetValue} reader vetoes apply only when all three methods exist
-     * in the target classfile.
+     * {@code setValue}/{@code trySetValue} reader vetoes commit atomically only when all three
+     * methods exist and all three required rewrites succeed in bytecode.
      */
     private static final class StateHolderPopulateGuard {
         final String populateKey;
         final String setValueKey;
         final String trySetValueKey;
         final HeadReturnVeto populateVeto;
+        final HeadReturnVeto setValueRequiredVeto;
+        final HeadReturnVeto trySetValueRequiredVeto;
         final HeadReturnVeto setValueAutoVeto;
         final HeadReturnVeto trySetValueAutoVeto;
 
         StateHolderPopulateGuard(
                 String populateKey, String setValueKey, String trySetValueKey,
-                HeadReturnVeto populateVeto, HeadReturnVeto setValueAutoVeto, HeadReturnVeto trySetValueAutoVeto) {
+                HeadReturnVeto populateVeto,
+                HeadReturnVeto setValueRequiredVeto, HeadReturnVeto trySetValueRequiredVeto,
+                HeadReturnVeto setValueAutoVeto, HeadReturnVeto trySetValueAutoVeto) {
             this.populateKey = populateKey;
             this.setValueKey = setValueKey;
             this.trySetValueKey = trySetValueKey;
             this.populateVeto = populateVeto;
+            this.setValueRequiredVeto = setValueRequiredVeto;
+            this.trySetValueRequiredVeto = trySetValueRequiredVeto;
             this.setValueAutoVeto = setValueAutoVeto;
             this.trySetValueAutoVeto = trySetValueAutoVeto;
         }
 
         boolean allPresent(byte[] classBytes) {
             return BytecodeRewriter.hasAllMethods(classBytes, populateKey, setValueKey, trySetValueKey);
+        }
+
+        boolean allApplied(Set<HeadReturnVeto> applied) {
+            return applied.contains(populateVeto)
+                && applied.contains(setValueRequiredVeto)
+                && applied.contains(trySetValueRequiredVeto);
         }
 
         List<HeadReturnVeto> stripFrom(List<HeadReturnVeto> all) {
@@ -2118,7 +2157,9 @@ public final class McptLowerer {
                     String[] setValInternal = resolveMethodSilent(
                         MOJANG_STATE_HOLDER, STATE_HOLDER_SET_VALUE_INTERNAL, STATE_HOLDER_SET_VALUE_INTERNAL_DESC);
                     return setValInternal != null
-                        && ob.readerRedirectMethods.contains(methodKey(setValInternal[0], setValInternal[1]));
+                        && findStateHolderReaderVeto(
+                            ob, setValInternal[0], setValInternal[1],
+                            LOOKUP_NEIGHBOR_MATRIX, LOOKUP_NEIGHBOR_MATRIX_DESC) != null;
                 }
                 if (STATE_HOLDER_POPULATE.equals(e.member)
                         && STATE_HOLDER_POPULATE_DESC.equals(e.desc)) {
@@ -2127,8 +2168,12 @@ public final class McptLowerer {
                     String[] trySetVal = resolveMethodSilent(
                         MOJANG_STATE_HOLDER, STATE_HOLDER_TRY_SET_VALUE, STATE_HOLDER_SET_VALUE_DESC);
                     return setVal != null && trySetVal != null
-                        && ob.readerRedirectMethods.contains(methodKey(setVal[0], setVal[1]))
-                        && ob.readerRedirectMethods.contains(methodKey(trySetVal[0], trySetVal[1]));
+                        && findStateHolderReaderVeto(
+                            ob, setVal[0], setVal[1],
+                            LOOKUP_NEIGHBOUR, LOOKUP_NEIGHBOUR_STATE_DESC) != null
+                        && findStateHolderReaderVeto(
+                            ob, trySetVal[0], trySetVal[1],
+                            LOOKUP_NEIGHBOUR, LOOKUP_NEIGHBOUR_STATE_DESC) != null;
                 }
             }
             return hasReaderRedirectForOtherMethod(ob, targetKey);
@@ -2210,12 +2255,20 @@ public final class McptLowerer {
             if (setVal == null || trySetVal == null) {
                 return false;
             }
-            HeadReturnVeto autoSet = addStateHolderReaderVeto(ob, setVal[0], setVal[1], e.priority);
-            HeadReturnVeto autoTrySet = addStateHolderReaderVeto(ob, trySetVal[0], trySetVal[1], e.priority);
+            HeadReturnVeto existingSet = findStateHolderReaderVeto(
+                ob, setVal[0], setVal[1], LOOKUP_NEIGHBOUR, LOOKUP_NEIGHBOUR_STATE_DESC);
+            HeadReturnVeto autoSet = existingSet != null
+                ? null : addStateHolderReaderVeto(ob, setVal[0], setVal[1], e.priority);
+            HeadReturnVeto reqSet = existingSet != null ? existingSet : autoSet;
+            HeadReturnVeto existingTrySet = findStateHolderReaderVeto(
+                ob, trySetVal[0], trySetVal[1], LOOKUP_NEIGHBOUR, LOOKUP_NEIGHBOUR_STATE_DESC);
+            HeadReturnVeto autoTrySet = existingTrySet != null
+                ? null : addStateHolderReaderVeto(ob, trySetVal[0], trySetVal[1], e.priority);
+            HeadReturnVeto reqTrySet = existingTrySet != null ? existingTrySet : autoTrySet;
             HeadReturnVeto popVeto = emitUnconditionalVoidReplace(ob, pendingPopulate, targetKey);
             ob.stateHolderPopulateGuard = new StateHolderPopulateGuard(
                 targetKey, methodKey(setVal[0], setVal[1]), methodKey(trySetVal[0], trySetVal[1]),
-                popVeto, autoSet, autoTrySet);
+                popVeto, reqSet, reqTrySet, autoSet, autoTrySet);
             return true;
         }
 
@@ -2234,14 +2287,28 @@ public final class McptLowerer {
             return new String[] { mapped.name(), mDesc };
         }
 
-        private static HeadReturnVeto addStateHolderReaderVeto(
-                OwnerBuilder ob, String mName, String mDesc, short priority) {
+        private static HeadReturnVeto findStateHolderReaderVeto(
+                OwnerBuilder ob, String mName, String mDesc, String helperMethod, String helperDesc) {
             for (int i = 0; i < ob.headReturnVetos.size(); i++) {
                 HeadReturnVeto existing = ob.headReturnVetos.get(i);
-                if (existing.methodName.equals(mName) && existing.methodDesc.equals(mDesc)) {
-                    return null;
+                if (existing.mode == HeadReturnMode.NON_NULL_REF
+                        && existing.methodName.equals(mName)
+                        && existing.methodDesc.equals(mDesc)
+                        && VESSEL_RUNTIME_CLASS.equals(existing.helperClass)
+                        && helperMethod.equals(existing.helperMethod)
+                        && helperDesc.equals(existing.helperDesc)
+                        && !existing.isStaticTarget
+                        && existing.passThis
+                        && existing.passArgs
+                        && !existing.hasTrailingInt) {
+                    return existing;
                 }
             }
+            return null;
+        }
+
+        private static HeadReturnVeto addStateHolderReaderVeto(
+                OwnerBuilder ob, String mName, String mDesc, short priority) {
             String methodRet = returnDescriptor(mDesc);
             String cast = needsCheckcast(OBJECT_DESC, methodRet) ? refDescToInternal(methodRet) : null;
             Arg[] args = new Arg[] { Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2 };
@@ -3479,7 +3546,8 @@ public final class McptLowerer {
                 byte[] classBytes,
                 List<HeadReturnVeto> headVetos,
                 List<ReturnDedup> returnDedups,
-                List<FieldGetRedirect> fieldRedirects) {
+                List<FieldGetRedirect> fieldRedirects,
+                Set<HeadReturnVeto> appliedHeadVetos) {
             if (headVetos.isEmpty() && returnDedups.isEmpty() && fieldRedirects.isEmpty()) {
                 return null;
             }
@@ -3563,6 +3631,9 @@ public final class McptLowerer {
                                 mbdos.writeInt(patchedCode.length);
                                 mbdos.write(patchedCode);
                                 modified = true;
+                                if (appliedHeadVetos != null && mHeadVetos != null) {
+                                    recordAppliedHeadVetos(mHeadVetos, appliedHeadVetos);
+                                }
                             } else {
                                 mbdos.writeShort(aNameIdx);
                                 mbdos.writeInt(aLen);
@@ -3613,6 +3684,18 @@ public final class McptLowerer {
             } catch (IOException e) {
                 throw new IllegalStateException("unexpected IO error while rewriting classfile", e);
             }
+        }
+
+        private static void recordAppliedHeadVetos(
+                List<HeadReturnVeto> mHeadVetos, Set<HeadReturnVeto> applied) {
+            for (int i = 0; i < mHeadVetos.size(); i++) {
+                HeadReturnVeto hv = mHeadVetos.get(i);
+                if (hv.mode == HeadReturnMode.UNCONDITIONAL_VOID) {
+                    applied.add(hv);
+                    return;
+                }
+            }
+            applied.addAll(mHeadVetos);
         }
 
         private static byte[] patchCodeAttr(
