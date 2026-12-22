@@ -1,0 +1,373 @@
+namespace text
+
+/// Converts an ASCII uppercase byte (`A..=Z`) to lowercase; leaves all other bytes unchanged.
+///
+/// Multibyte UTF-8 bytes are `>= 0x80`, so byte-wise folding preserves UTF-8 validity and
+/// leaves non-ASCII codepoints intact.
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Packs three ASCII-lowercased bytes into a 24-bit trigram key `c0 | (c1 << 8) | (c2 << 16)`.
+pub fn make_trigram(c0: u8, c1: u8, c2: u8) -> u32 {
+    ascii_lower(c0).to_u32() | (ascii_lower(c1).to_u32() << 8u32) | (ascii_lower(c2).to_u32() << 16u32)
+}
+
+/// Compact CSR trigram index for zero-rebuild, case-insensitive substring search.
+pub struct TrigramIndex {
+    /// Number of indexed entries.
+    pub entry_count: u32
+    /// Concatenated ASCII-lowercased entry bytes for exact substring verification and short queries.
+    pub text_buf: Vec<u8>
+    /// CSR byte offsets into `text_buf` (`entry_count + 1` elements).
+    pub text_offs: Vec<u32>
+    /// Sorted unique 24-bit ASCII-lowercased trigram keys.
+    pub keys: Vec<u32>
+    /// CSR offsets into `postings` (`keys.len() + 1` elements).
+    pub offsets: Vec<u32>
+    /// Flat sorted posting lists of unique `u32` entry indices per trigram key.
+    pub postings: Vec<u32>
+}
+
+/// Builds a `TrigramIndex` from a slice of entry names.
+///
+/// Results are deterministic for a given `entries` slice. Duplicate entry names remain
+/// distinct entry IDs in ascending order, while repeated trigrams inside a single entry
+/// are deduplicated to one posting per `(trigram, entry_id)` pair.
+pub fn TrigramIndex.build(entries: [str]) -> TrigramIndex {
+    let n: u64 = entries.len()
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        total_bytes += entries[i].len()
+        i += 1u64
+    }
+
+    let text_buf: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
+    let text_offs: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    let pairs: Vec<u64> = Vec.with_capacity<u64>(total_bytes)
+
+    let e: u64 = 0u64
+    while e < n {
+        text_offs.push(text_buf.len().to_u32())
+        let raw: [u8] = entries[e]
+        let slen: u64 = raw.len()
+        let base: u64 = text_buf.len()
+        let b: u64 = 0u64
+        while b < slen {
+            text_buf.push(ascii_lower(raw[b]))
+            b += 1u64
+        }
+        if slen >= 3u64 {
+            let doc_id: u64 = e & 0xFFFFFFFFu64
+            let limit: u64 = slen - 2u64
+            let p: u64 = 0u64
+            while p < limit {
+                let c0: u32 = text_buf[base + p].to_u32()
+                let c1: u32 = text_buf[base + p + 1u64].to_u32()
+                let c2: u32 = text_buf[base + p + 2u64].to_u32()
+                let key: u32 = c0 | (c1 << 8u32) | (c2 << 16u32)
+                pairs.push((key.to_u64() << 32u64) | doc_id)
+                p += 1u64
+            }
+        }
+        e += 1u64
+    }
+    text_offs.push(text_buf.len().to_u32())
+
+    pairs.sort()
+
+    let keys: Vec<u32> = Vec.new<u32>()
+    let offsets: Vec<u32> = Vec.new<u32>()
+    let postings: Vec<u32> = Vec.with_capacity<u32>(pairs.len())
+
+    let pn: u64 = pairs.len()
+    let has_prev: bool = false
+    let prev_pair: u64 = 0u64
+    let prev_key: u32 = 0u32
+    let k: u64 = 0u64
+    while k < pn {
+        let pair: u64 = pairs[k]
+        if !has_prev || pair != prev_pair {
+            let key: u32 = (pair >> 32u64).to_u32()
+            let doc: u32 = (pair & 0xFFFFFFFFu64).to_u32()
+            if !has_prev || key != prev_key {
+                keys.push(key)
+                offsets.push(postings.len().to_u32())
+                prev_key = key
+            }
+            postings.push(doc)
+            prev_pair = pair
+            has_prev = true
+        }
+        k += 1u64
+    }
+    offsets.push(postings.len().to_u32())
+
+    TrigramIndex {
+        entry_count: n.to_u32()
+        text_buf: move text_buf
+        text_offs: move text_offs
+        keys: move keys
+        offsets: move offsets
+        postings: move postings
+    }
+}
+
+priv fn find_trigram_slot(keys: [u32], target: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let v: u32 = keys[mid]
+        if v == target {
+            return .Some(mid)
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn truncate_u32(mut v: Vec<u32>, keep: u64) {
+    while v.len() > keep {
+        let _: u32 = try { v.pop()? } catch { std.NotFound { .. } => 0u32 }
+    }
+}
+
+priv fn entry_contains_lower(buf: [u8], start: u64, end: u64, query: [u8]) -> bool {
+    let qlen: u64 = query.len()
+    if qlen == 0u64 {
+        return true
+    }
+    if end < start || end - start < qlen {
+        return false
+    }
+    let last: u64 = end - qlen
+    let q0: u8 = ascii_lower(query[0u64])
+    let i: u64 = start
+    while i <= last {
+        if buf[i] == q0 {
+            let j: u64 = 1u64
+            let ok: bool = true
+            while j < qlen {
+                if buf[i + j] != ascii_lower(query[j]) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `(best_pos, best_key, best_lo, best_hi)` for the shortest posting list among all
+/// trigrams in `query` (`query.len() >= 3`), or `.None` if any trigram has zero postings.
+priv fn find_rarest_trigram(idx: TrigramIndex, query: [u8]) -> Option<(u64, u32, u64, u64)> {
+    let keys: [u32] = idx.keys.view_of()
+    let tri_count: u64 = query.len() - 2u64
+    let best_pos: u64 = 0u64
+    let best_key: u32 = 0u32
+    let best_lo: u64 = 0u64
+    let best_hi: u64 = 0u64
+    let best_len: u64 = 0u64
+    let p: u64 = 0u64
+    while p < tri_count {
+        let tk: u32 = make_trigram(query[p], query[p + 1u64], query[p + 2u64])
+        let .Some(slot) = find_trigram_slot(keys, tk) else {
+            return .None
+        }
+        let lo: u64 = idx.offsets[slot].to_u64()
+        let hi: u64 = idx.offsets[slot + 1u64].to_u64()
+        let plen: u64 = hi - lo
+        if plen == 0u64 {
+            return .None
+        }
+        if p == 0u64 || plen < best_len {
+            best_pos = p
+            best_key = tk
+            best_lo = lo
+            best_hi = hi
+            best_len = plen
+        }
+        p += 1u64
+    }
+    .Some((best_pos, best_key, best_lo, best_hi))
+}
+
+/// Writes all sorted entry IDs matching `query` (case-insensitive ASCII substring) into `out_ids`.
+///
+/// Clears `out_ids` before writing and performs zero index rebuilds. When `out_ids` already has
+/// capacity for the seed posting list (at most `entry_count`), performs zero heap allocations.
+/// For queries of 3 or more bytes, intersects trigram posting lists in place starting from the
+/// rarest trigram and verifies exact contiguous substring matches to remove false positives.
+/// An empty query returns every indexed entry ID (`0..entry_count`).
+pub fn search_trigrams(idx: TrigramIndex, query: str, mut out_ids: Vec<u32>) {
+    out_ids.clear()
+    let n: u64 = idx.entry_count.to_u64()
+    if n == 0u64 {
+        return
+    }
+    let qbytes: [u8] = query
+    let qlen: u64 = qbytes.len()
+    if qlen == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            out_ids.push(i.to_u32())
+            i += 1u64
+        }
+        return
+    }
+    let buf: [u8] = idx.text_buf.view_of()
+    if qlen < 3u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let s: u64 = idx.text_offs[i].to_u64()
+            let e: u64 = idx.text_offs[i + 1u64].to_u64()
+            if entry_contains_lower(buf, s, e, qbytes) {
+                out_ids.push(i.to_u32())
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    let .Some(rarest) = find_rarest_trigram(idx, qbytes) else {
+        return
+    }
+    let best_pos: u64 = rarest.0
+    let best_key: u32 = rarest.1
+    let best_lo: u64 = rarest.2
+    let best_hi: u64 = rarest.3
+
+    // Seed candidate list with the shortest posting list.
+    let c: u64 = best_lo
+    while c < best_hi {
+        out_ids.push(idx.postings[c])
+        c += 1u64
+    }
+
+    // Intersect remaining trigram posting lists in place.
+    let keys: [u32] = idx.keys.view_of()
+    let tri_count: u64 = qlen - 2u64
+    let active_len: u64 = out_ids.len()
+    let q: u64 = 0u64
+    while q < tri_count && active_len > 0u64 {
+        if q != best_pos {
+            let tk: u32 = make_trigram(qbytes[q], qbytes[q + 1u64], qbytes[q + 2u64])
+            if tk != best_key {
+                let .Some(slot) = find_trigram_slot(keys, tk) else {
+                    out_ids.clear()
+                    return
+                }
+                let lo: u64 = idx.offsets[slot].to_u64()
+                let hi: u64 = idx.offsets[slot + 1u64].to_u64()
+                let ra: u64 = 0u64
+                let rb: u64 = lo
+                let w: u64 = 0u64
+                while ra < active_len && rb < hi {
+                    let a: u32 = out_ids[ra]
+                    let b: u32 = idx.postings[rb]
+                    if a == b {
+                        out_ids[w] = a
+                        w += 1u64
+                        ra += 1u64
+                        rb += 1u64
+                    } else if a < b {
+                        ra += 1u64
+                    } else {
+                        rb += 1u64
+                    }
+                }
+                active_len = w
+            }
+        }
+        q += 1u64
+    }
+
+    // Verify exact contiguous substring match in place.
+    let verified: u64 = 0u64
+    let r: u64 = 0u64
+    while r < active_len {
+        let id: u32 = out_ids[r]
+        let iu: u64 = id.to_u64()
+        let s: u64 = idx.text_offs[iu].to_u64()
+        let e: u64 = idx.text_offs[iu + 1u64].to_u64()
+        if entry_contains_lower(buf, s, e, qbytes) {
+            out_ids[verified] = id
+            verified += 1u64
+        }
+        r += 1u64
+    }
+    truncate_u32(mut out_ids, verified)
+}
+
+/// Writes up to `out_ids.len()` sorted entry IDs matching `query` into a fixed caller slice
+/// and returns the number of IDs written.
+///
+/// Guarantees zero heap allocations even when `out_ids` is smaller than the matching set or
+/// the rarest trigram posting list. Slots at indices `>= returned` are left untouched.
+pub fn search_trigrams_into(idx: TrigramIndex, query: str, mut out_ids: [u32]) -> u64 {
+    let cap: u64 = out_ids.len()
+    let n: u64 = idx.entry_count.to_u64()
+    if cap == 0u64 || n == 0u64 {
+        return 0u64
+    }
+    let qbytes: [u8] = query
+    let qlen: u64 = qbytes.len()
+    if qlen == 0u64 {
+        let limit: u64 = if n < cap { n } else { cap }
+        let i: u64 = 0u64
+        while i < limit {
+            out_ids[i] = i.to_u32()
+            i += 1u64
+        }
+        return limit
+    }
+    let buf: [u8] = idx.text_buf.view_of()
+    if qlen < 3u64 {
+        let written: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n && written < cap {
+            let s: u64 = idx.text_offs[i].to_u64()
+            let e: u64 = idx.text_offs[i + 1u64].to_u64()
+            if entry_contains_lower(buf, s, e, qbytes) {
+                out_ids[written] = i.to_u32()
+                written += 1u64
+            }
+            i += 1u64
+        }
+        return written
+    }
+
+    let .Some(rarest) = find_rarest_trigram(idx, qbytes) else {
+        return 0u64
+    }
+    let best_lo: u64 = rarest.2
+    let best_hi: u64 = rarest.3
+    let written: u64 = 0u64
+    let c: u64 = best_lo
+    while c < best_hi && written < cap {
+        let id: u32 = idx.postings[c]
+        let iu: u64 = id.to_u64()
+        let s: u64 = idx.text_offs[iu].to_u64()
+        let e: u64 = idx.text_offs[iu + 1u64].to_u64()
+        if entry_contains_lower(buf, s, e, qbytes) {
+            out_ids[written] = id
+            written += 1u64
+        }
+        c += 1u64
+    }
+    written
+}

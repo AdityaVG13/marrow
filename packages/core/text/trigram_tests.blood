@@ -1,0 +1,578 @@
+namespace text
+
+priv fn trig_bytes_str(raw: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            std.text.from_utf8_lossy(raw)
+        }
+    }
+}
+
+priv fn trig_xorshift64(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn trig_assert_invariants(idx: TrigramIndex) {
+    let n: u64 = idx.entry_count.to_u64()
+    assert idx.text_offs.len() == n + 1u64
+    assert idx.text_offs[0u64] == 0u32
+    let i: u64 = 0u64
+    while i < n {
+        assert idx.text_offs[i] <= idx.text_offs[i + 1u64]
+        i += 1u64
+    }
+    assert idx.text_offs[n].to_u64() == idx.text_buf.len()
+
+    let kn: u64 = idx.keys.len()
+    assert idx.offsets.len() == kn + 1u64
+    assert idx.offsets[0u64] == 0u32
+    let k: u64 = 0u64
+    while k < kn {
+        if k + 1u64 < kn {
+            assert idx.keys[k] < idx.keys[k + 1u64]
+        }
+        assert (idx.keys[k] & 0xFF000000u32) == 0u32
+        let lo: u64 = idx.offsets[k].to_u64()
+        let hi: u64 = idx.offsets[k + 1u64].to_u64()
+        assert lo < hi
+        let p: u64 = lo
+        while p < hi {
+            assert idx.postings[p].to_u64() < n
+            if p + 1u64 < hi {
+                assert idx.postings[p] < idx.postings[p + 1u64]
+            }
+            p += 1u64
+        }
+        k += 1u64
+    }
+    assert idx.offsets[kn].to_u64() == idx.postings.len()
+}
+
+priv fn trig_oracle_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hl: u64 = hb.len()
+    let nl: u64 = nb.len()
+    if nl == 0u64 {
+        return true
+    }
+    if hl < nl {
+        return false
+    }
+    let last: u64 = hl - nl
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nl {
+            if ascii_lower(hb[i + j]) != ascii_lower(nb[j]) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn trig_build_1000_entries() -> Vec<str> {
+    let prefixes: [str; 8] = [
+        "Iron",
+        "BloodStone",
+        "Marrow",
+        "COPPER",
+        "Obsidian",
+        "Quartz",
+        "Amber",
+        "Basalt",
+    ]
+    let kinds: [str; 8] = [
+        "Ingot",
+        "Plate",
+        "dust",
+        "GEAR",
+        "Conduit",
+        "Smelter",
+        "Crystal",
+        "Coil",
+    ]
+    let entries: Vec<str> = Vec.with_capacity<str>(1000u64)
+    let state: u64 = 0x6D6172726F77u64
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        if i == 0u64 {
+            entries.push("")
+        } else if i == 1u64 {
+            entries.push("a")
+        } else if i == 2u64 {
+            entries.push("AB")
+        } else if i == 3u64 {
+            entries.push("abcdef_bcdefg")
+        } else if i == 4u64 {
+            entries.push("banana_cabana_smelter")
+        } else if i == 5u64 || i == 6u64 || i == 500u64 {
+            entries.push("Duplicate_Entry_Key")
+        } else if i == 7u64 {
+            let fire: str = trig_bytes_str([0xE7u8, 0x81u8, 0xABu8])
+            entries.push("${fire}_Core_7")
+        } else {
+            let r0: u64 = trig_xorshift64(mut state)
+            let r1: u64 = trig_xorshift64(mut state)
+            let pfx: str = prefixes[r0 % 8u64]
+            let knd: str = kinds[r1 % 8u64]
+            let tier: u64 = (r0 >> 8u64) % 5u64
+            entries.push("${pfx}_${knd}_T${tier}_${i}")
+        }
+        i += 1u64
+    }
+    entries
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trig_zero_alloc_probe(
+    idx: TrigramIndex,
+    mut out_vec: Vec<u32>,
+    mut out_fixed: [u32],
+    mut out_zero: [u32],
+    utf8_q: str,
+) -> u64 {
+    let acc: u64 = 0u64
+    acc += ascii_lower('Z').to_u64()
+    acc += ascii_lower(0xC3u8).to_u64()
+    acc += make_trigram('A', 'b', 'Z').to_u64()
+
+    search_trigrams(idx, "", mut out_vec)
+    acc += out_vec.len()
+    search_trigrams(idx, "a", mut out_vec)
+    acc += out_vec.len()
+    search_trigrams(idx, "ab", mut out_vec)
+    acc += out_vec.len()
+    search_trigrams(idx, "ANA", mut out_vec)
+    acc += out_vec.len()
+    search_trigrams(idx, "bloodstone_ingot", mut out_vec)
+    acc += out_vec.len()
+    search_trigrams(idx, "abcdefg", mut out_vec)
+    acc += out_vec.len()
+    search_trigrams(idx, "zzzz_missing_999", mut out_vec)
+    acc += out_vec.len()
+    search_trigrams(idx, utf8_q, mut out_vec)
+    acc += out_vec.len()
+
+    acc += search_trigrams_into(idx, "", mut out_fixed)
+    acc += search_trigrams_into(idx, "i", mut out_fixed)
+    acc += search_trigrams_into(idx, "ir", mut out_fixed)
+    acc += search_trigrams_into(idx, "iron", mut out_fixed)
+    acc += search_trigrams_into(idx, "abcdefg", mut out_fixed)
+    acc += search_trigrams_into(idx, "zzzz_missing_999", mut out_fixed)
+    acc += search_trigrams_into(idx, utf8_q, mut out_fixed)
+    acc += search_trigrams_into(idx, "iron", mut out_zero)
+    acc
+}
+
+test "trigram_ascii_lower_and_make_trigram" {
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let byte: u8 = b.to_u8()
+        let got: u8 = ascii_lower(byte)
+        if b >= 65u64 && b <= 90u64 {
+            assert got == (b + 32u64).to_u8()
+        } else {
+            assert got == byte
+        }
+        b += 1u64
+    }
+    assert ascii_lower('@') == '@'
+    assert ascii_lower('[') == '['
+    assert ascii_lower('a') == 'a'
+    assert ascii_lower('z') == 'z'
+    assert ascii_lower(0xFFu8) == 0xFFu8
+
+    let k1: u32 = make_trigram('A', 'B', 'C')
+    let k2: u32 = make_trigram('a', 'b', 'c')
+    assert k1 == k2
+    assert k1 == (97u32 | (98u32 << 8u32) | (99u32 << 16u32))
+
+    // Non-ASCII bytes stay untouched in their 8-bit lanes with zero top byte.
+    let ku: u32 = make_trigram(0xE7u8, 0x81u8, 0xABu8)
+    assert ku == 0x00AB81E7u32
+    assert (ku & 0xFF000000u32) == 0u32
+}
+
+test "trigram_empty_index_and_empty_query" {
+    let empty: Vec<str> = Vec.new<str>()
+    let eidx: TrigramIndex = TrigramIndex.build(empty.view_of())
+    trig_assert_invariants(eidx)
+    assert eidx.entry_count == 0u32
+    assert eidx.keys.len() == 0u64
+    assert eidx.postings.len() == 0u64
+
+    let out: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    out.push(42u32)
+    search_trigrams(eidx, "", mut out)
+    assert out.len() == 0u64
+    out.push(7u32)
+    search_trigrams(eidx, "a", mut out)
+    assert out.len() == 0u64
+    out.push(8u32)
+    search_trigrams(eidx, "ab", mut out)
+    assert out.len() == 0u64
+    out.push(9u32)
+    search_trigrams(eidx, "abc", mut out)
+    assert out.len() == 0u64
+
+    let items: [str; 4] = ["", "a", "ab", "abc"]
+    let idx: TrigramIndex = TrigramIndex.build(items)
+    trig_assert_invariants(idx)
+    out.push(99u32)
+    search_trigrams(idx, "", mut out)
+    assert out.len() == 4u64
+    assert out[0u64] == 0u32
+    assert out[1u64] == 1u32
+    assert out[2u64] == 2u32
+    assert out[3u64] == 3u32
+}
+
+test "trigram_query_lengths_and_false_positives" {
+    let items: [str; 8] = [
+        "",
+        "x",
+        "om",
+        "abcdef_bcdefg",
+        "xyz_abc",
+        "aaa",
+        "aaaa",
+        "aaaaaa",
+    ]
+    let idx: TrigramIndex = TrigramIndex.build(items)
+    trig_assert_invariants(idx)
+    let out: Vec<u32> = Vec.with_capacity<u32>(16u64)
+
+    // 1-char query.
+    search_trigrams(idx, "x", mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 1u32
+    assert out[1u64] == 4u32
+
+    // 2-char query.
+    search_trigrams(idx, "OM", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 2u32
+
+    // 3-char query.
+    search_trigrams(idx, "aaa", mut out)
+    assert out.len() == 3u64
+    assert out[0u64] == 5u32
+    assert out[1u64] == 6u32
+    assert out[2u64] == 7u32
+
+    // 4-char repeated-trigram query skips shorter "aaa".
+    search_trigrams(idx, "AAAA", mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 6u32
+    assert out[1u64] == 7u32
+
+    // Exact whole-entry, prefix, suffix, middle.
+    search_trigrams(idx, "abcdef_bcdefg", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 3u32
+    search_trigrams(idx, "def_bcd", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 3u32
+
+    // Trigram false positives: all trigrams exist in one entry, but not contiguously.
+    search_trigrams(idx, "abcdefg", mut out)
+    assert out.len() == 0u64
+    search_trigrams(idx, "abcxyz", mut out)
+    assert out.len() == 0u64
+
+    // Query longer than every entry.
+    search_trigrams(idx, "abcdef_bcdefg_extra", mut out)
+    assert out.len() == 0u64
+}
+
+test "trigram_ascii_case_folding" {
+    let items: [str; 4] = [
+        "Bloodstone_Ingot",
+        "IRON_ORE_123",
+        "copper_dust",
+        "MeKaNiSm_GeAr",
+    ]
+    let idx: TrigramIndex = TrigramIndex.build(items)
+    let out: Vec<u32> = Vec.with_capacity<u32>(8u64)
+
+    search_trigrams(idx, "BLOODSTONE_INGOT", mut out)
+    assert out.len() == 1u64 && out[0u64] == 0u32
+
+    search_trigrams(idx, "iron_ore_123", mut out)
+    assert out.len() == 1u64 && out[0u64] == 1u32
+
+    search_trigrams(idx, "CoPpEr", mut out)
+    assert out.len() == 1u64 && out[0u64] == 2u32
+
+    search_trigrams(idx, "mekanism_gear", mut out)
+    assert out.len() == 1u64 && out[0u64] == 3u32
+
+    search_trigrams(idx, "g", mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 0u32 && out[1u64] == 3u32
+
+    search_trigrams(idx, "ST", mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 0u32 && out[1u64] == 2u32
+}
+
+test "trigram_unicode_and_non_ascii_safety" {
+    let e_lower: str = trig_bytes_str([0xC3u8, 0xA9u8])
+    let e_upper: str = trig_bytes_str([0xC3u8, 0x89u8])
+    let fire: str = trig_bytes_str([0xE7u8, 0x81u8, 0xABu8])
+    let water: str = trig_bytes_str([0xE6u8, 0xB0u8, 0xB4u8])
+    let flame: str = trig_bytes_str([0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8])
+    let sun_smile: str = trig_bytes_str([0xE6u8, 0x97u8, 0xA5u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+
+    let items: [str; 6] = [
+        "caf${e_lower}_latte",
+        "CAF${e_upper}_LATTE",
+        "${fire}_iron",
+        "${water}_iron",
+        "${flame}_forge",
+        "a${e_lower}${sun_smile}_CORE",
+    ]
+    let idx: TrigramIndex = TrigramIndex.build(items)
+    trig_assert_invariants(idx)
+
+    // ASCII-only folding preserves UTF-8 validity of text_buf.
+    let valid: bool = try {
+        let _: str = std.text.from_utf8_slice(idx.text_buf.view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    assert valid
+
+    let out: Vec<u32> = Vec.with_capacity<u32>(8u64)
+
+    // 2-byte UTF-8 query (short path); non-ASCII case is preserved.
+    search_trigrams(idx, e_lower, mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 0u32 && out[1u64] == 5u32
+
+    search_trigrams(idx, e_upper, mut out)
+    assert out.len() == 1u64 && out[0u64] == 1u32
+
+    // Mixed ASCII folding + non-ASCII byte match.
+    search_trigrams(idx, "CAF${e_lower}", mut out)
+    assert out.len() == 1u64 && out[0u64] == 0u32
+
+    // 3-byte CJK codepoint exercises the trigram path.
+    search_trigrams(idx, fire, mut out)
+    assert out.len() == 1u64 && out[0u64] == 2u32
+
+    // 4-byte emoji exercises multi-trigram intersection.
+    search_trigrams(idx, flame, mut out)
+    assert out.len() == 1u64 && out[0u64] == 4u32
+
+    // Multi-codepoint UTF-8 span and trailing ASCII match.
+    search_trigrams(idx, sun_smile, mut out)
+    assert out.len() == 1u64 && out[0u64] == 5u32
+    search_trigrams(idx, "_core", mut out)
+    assert out.len() == 1u64 && out[0u64] == 5u32
+
+    // ASCII letters do not falsely match inside multibyte UTF-8 sequences.
+    search_trigrams(idx, "i", mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 2u32 && out[1u64] == 3u32
+}
+
+test "trigram_duplicates_and_sorted_results" {
+    let items: [str; 8] = [
+        "iron_plate",
+        "banana_cabana_ananana",
+        "iron_plate",
+        "gold_plate",
+        "zzzzzzzz",
+        "iron_plate",
+        "copper",
+        "IRON_PLATE",
+    ]
+    let idx: TrigramIndex = TrigramIndex.build(items)
+    trig_assert_invariants(idx)
+    let out: Vec<u32> = Vec.with_capacity<u32>(16u64)
+
+    search_trigrams(idx, "iron_plate", mut out)
+    assert out.len() == 4u64
+    assert out[0u64] == 0u32
+    assert out[1u64] == 2u32
+    assert out[2u64] == 5u32
+    assert out[3u64] == 7u32
+
+    search_trigrams(idx, "ANA", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 1u32
+
+    search_trigrams(idx, "zzz", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 4u32
+}
+
+test "trigram_search_into_fixed_buffer_and_truncation" {
+    let items: [str; 6] = [
+        "iron_0",
+        "copper_1",
+        "iron_2",
+        "iron_3",
+        "abcdef_bcdefg",
+        "iron_5",
+    ]
+    let idx: TrigramIndex = TrigramIndex.build(items)
+
+    // Oversized buffer leaves trailing sentinel untouched.
+    let big: [u32; 6] = [999u32, 999u32, 999u32, 999u32, 999u32, 999u32]
+    let n_big: u64 = search_trigrams_into(idx, "iron", mut big)
+    assert n_big == 4u64
+    assert big[0u64] == 0u32
+    assert big[1u64] == 2u32
+    assert big[2u64] == 3u32
+    assert big[3u64] == 5u32
+    assert big[4u64] == 999u32
+    assert big[5u64] == 999u32
+
+    // Undersized buffer returns first 2 sorted matches.
+    let small: [u32; 2] = [0u32, 0u32]
+    let n_small: u64 = search_trigrams_into(idx, "iron", mut small)
+    assert n_small == 2u64
+    assert small[0u64] == 0u32
+    assert small[1u64] == 2u32
+
+    // Empty query and short query truncation.
+    let n_empty: u64 = search_trigrams_into(idx, "", mut small)
+    assert n_empty == 2u64
+    assert small[0u64] == 0u32 && small[1u64] == 1u32
+    let n_short: u64 = search_trigrams_into(idx, "ir", mut small)
+    assert n_short == 2u64
+    assert small[0u64] == 0u32 && small[1u64] == 2u32
+
+    // False-positive, missing query, zero-capacity buffer, and empty index.
+    assert search_trigrams_into(idx, "abcdefg", mut small) == 0u64
+    assert search_trigrams_into(idx, "zzzz_none", mut small) == 0u64
+    let empty_buf: [u32; 0] = []
+    assert search_trigrams_into(idx, "iron", mut empty_buf) == 0u64
+    let no_entries: [str; 0] = []
+    let empty_idx: TrigramIndex = TrigramIndex.build(no_entries)
+    assert search_trigrams_into(empty_idx, "", mut small) == 0u64
+    assert search_trigrams_into(empty_idx, "iron", mut small) == 0u64
+}
+
+test "trigram_1000_entry_determinism_and_oracle" {
+    let entries: Vec<str> = trig_build_1000_entries()
+    assert entries.len() == 1000u64
+
+    let idx1: TrigramIndex = TrigramIndex.build(entries.view_of())
+    let idx2: TrigramIndex = TrigramIndex.build(entries.view_of())
+    trig_assert_invariants(idx1)
+    assert idx1.entry_count == 1000u32
+    assert idx1.entry_count == idx2.entry_count
+    assert std.bytes.eq(idx1.text_buf.view_of(), idx2.text_buf.view_of())
+    assert idx1.text_offs.len() == idx2.text_offs.len()
+    let ti: u64 = 0u64
+    while ti < idx1.text_offs.len() {
+        assert idx1.text_offs[ti] == idx2.text_offs[ti]
+        ti += 1u64
+    }
+    assert idx1.keys.len() == idx2.keys.len()
+    let ki: u64 = 0u64
+    while ki < idx1.keys.len() {
+        assert idx1.keys[ki] == idx2.keys[ki]
+        ki += 1u64
+    }
+    assert idx1.offsets.len() == idx2.offsets.len()
+    let oi: u64 = 0u64
+    while oi < idx1.offsets.len() {
+        assert idx1.offsets[oi] == idx2.offsets[oi]
+        oi += 1u64
+    }
+    assert idx1.postings.len() == idx2.postings.len()
+    let pi: u64 = 0u64
+    while pi < idx1.postings.len() {
+        assert idx1.postings[pi] == idx2.postings[pi]
+        pi += 1u64
+    }
+
+    let fire: str = trig_bytes_str([0xE7u8, 0x81u8, 0xABu8])
+    let queries: [str; 16] = [
+        "",
+        "a",
+        "z",
+        "ab",
+        "t3",
+        "ana",
+        "IRON",
+        "bloodstone_ingot",
+        "copper_gear_t2",
+        "duplicate_entry_key",
+        "abcdefg",
+        "_t0_",
+        "999",
+        "smelter",
+        fire,
+        "no_such_entry_anywhere",
+    ]
+    let out: Vec<u32> = Vec.with_capacity<u32>(1024u64)
+    let fixed: [u32; 16] = [0u32; 16]
+    let qi: u64 = 0u64
+    while qi < 16u64 {
+        let q: str = queries[qi]
+        search_trigrams(idx1, q, mut out)
+
+        let expected: Vec<u32> = Vec.new<u32>()
+        let ei: u64 = 0u64
+        while ei < 1000u64 {
+            if trig_oracle_contains(entries[ei], q) {
+                expected.push(ei.to_u32())
+            }
+            ei += 1u64
+        }
+        assert out.len() == expected.len()
+        let mi: u64 = 0u64
+        while mi < expected.len() {
+            assert out[mi] == expected[mi]
+            mi += 1u64
+        }
+
+        let got_fixed: u64 = search_trigrams_into(idx1, q, mut fixed)
+        let want_fixed: u64 = if expected.len() < 16u64 { expected.len() } else { 16u64 }
+        assert got_fixed == want_fixed
+        let fi: u64 = 0u64
+        while fi < want_fixed {
+            assert fixed[fi] == expected[fi]
+            fi += 1u64
+        }
+        qi += 1u64
+    }
+}
+
+test "trigram_zero_alloc_budget" {
+    let entries: Vec<str> = trig_build_1000_entries()
+    let idx: TrigramIndex = TrigramIndex.build(entries.view_of())
+    let out_vec: Vec<u32> = Vec.with_capacity<u32>(1024u64)
+    let out_fixed: [u32; 16] = [0u32; 16]
+    let out_zero: [u32; 0] = []
+    let fire: str = trig_bytes_str([0xE7u8, 0x81u8, 0xABu8])
+
+    let total: u64 = trig_zero_alloc_probe(idx, mut out_vec, mut out_fixed, mut out_zero, fire)
+    assert total > 0u64
+    assert out_vec.len() == 1u64
+    assert out_vec[0u64] == 7u32
+    assert out_fixed[0u64] == 7u32
+}
