@@ -95,6 +95,9 @@ public final class McptLowererTest {
         testStateHolderUnrelatedNonNullRefAndDeclinedReaderRollback();
         testStateHolderDuplicateReaderMappingDeclined();
         testInterleavedRefVetoAndHeadHookPriority();
+        testStateHolder121InlineFieldInjection();
+        testDataFixersLazyClinit121And26();
+        testInlineRendererCacheAndNullSentinel();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
             + (verifier25 == null ? " (JDK < 24: skipped ClassFile.verify)" : " (JDK 24+ verified)"));
@@ -1731,8 +1734,69 @@ public final class McptLowererTest {
                     byte[] dfRaw = readJarEntry(jf, "net/minecraft/util/datafix/DataFixers.class");
                     byte[] dfPatched = low26.transform("net/minecraft/util/datafix/DataFixers", dfRaw);
                     check(dfPatched != null, "real 26.1.2 DataFixers patched (null-safe bridge)");
-                    check(new String(dfPatched, StandardCharsets.ISO_8859_1).contains("marrow$lazyGet$"),
-                        "real 26.1.2 DataFixers contains synthetic lazy-get bridge");
+                    String df26Latin = new String(dfPatched, StandardCharsets.ISO_8859_1);
+                    check(df26Latin.contains("marrow$lazyGet$") && df26Latin.contains("marrow$dfuSupply")
+                            && df26Latin.contains("registerDataFixerSupplier"),
+                        "real 26.1.2 DataFixers contains lazy-get bridge and deferred DFU supplier");
+                    check(!methodInvokesStatic(dfPatched, "<clinit>", "net/minecraft/util/datafix/DataFixers", "addFixers"),
+                        "real 26.1.2 DataFixers.<clinit> skips eager addFixers");
+                    check(low26.transform("net/minecraft/util/datafix/DataFixers", dfPatched) == null,
+                        "real 26.1.2 DataFixers patch is idempotent");
+                    verify25WithJarFallback(dfPatched, "real 26.1.2 DataFixers", jar26);
+
+                    PatchTable rend26 = McptPatchReader.read(buildMcpt(Arrays.asList(
+                        spec("net/minecraft/world/entity/EntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                            "com/marrow/bridge/VesselRuntime", "resolveEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_26_1_2, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+                        spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                            "com/marrow/bridge/VesselRuntime", "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_26_1_2, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+                        spec("net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                            "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                            "com/marrow/bridge/VesselRuntime", "getEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_26_1_2, MC_26_1_2, 100,
+                            McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                            PatchKind.REPLACE_FIELD_TABLE),
+                        spec("net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                            "(Lnet/minecraft/client/renderer/entity/state/EntityRenderState;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                            "com/marrow/bridge/VesselRuntime", "getEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_26_1_2, MC_26_1_2, 100,
+                            McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                            PatchKind.REPLACE_FIELD_TABLE),
+                        spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                            "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                            "com/marrow/bridge/VesselRuntime", "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_26_1_2, MC_26_1_2, 100,
+                            McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                            PatchKind.REPLACE_FIELD_TABLE)
+                    )));
+                    McptLowerer lowRend26 = McptLowerer.compile(
+                        MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), rend26, new HostDiagRing());
+                    String erd26 = "net/minecraft/client/renderer/entity/EntityRenderDispatcher";
+                    byte[] erd26Patched = lowRend26.transform(erd26, readJarEntry(jf, erd26 + ".class"));
+                    check(erd26Patched != null, "real 26.1.2 EntityRenderDispatcher patched");
+                    check(methodInvokesStaticDesc(erd26Patched, "getRenderer",
+                            "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                            erd26, "marrow$getRenderer$0",
+                            "(Ljava/util/Map;Lnet/minecraft/world/entity/EntityType;)Ljava/lang/Object;"),
+                        "real 26.1.2 ERD.getRenderer(Entity) uses inline cache bridge");
+                    check(methodInvokesStaticDesc(erd26Patched, "getRenderer",
+                            "(Lnet/minecraft/client/renderer/entity/state/EntityRenderState;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                            erd26, "marrow$getRenderer$0",
+                            "(Ljava/util/Map;Lnet/minecraft/world/entity/EntityType;)Ljava/lang/Object;"),
+                        "real 26.1.2 ERD.getRenderer(EntityRenderState) shares inline cache bridge");
+                    check(lowRend26.transform(erd26, erd26Patched) == null,
+                        "real 26.1.2 EntityRenderDispatcher patch is idempotent");
+                    verify25WithJarFallback(erd26Patched, "real 26.1.2 EntityRenderDispatcher", jar26);
+
+                    String berd26 = "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher";
+                    byte[] berd26Patched = lowRend26.transform(berd26, readJarEntry(jf, berd26 + ".class"));
+                    check(berd26Patched != null, "real 26.1.2 BlockEntityRenderDispatcher patched");
+                    check(methodInvokesStatic(berd26Patched, "getRenderer", berd26, "marrow$getRenderer$0"),
+                        "real 26.1.2 BERD.getRenderer uses inline cache bridge");
+                    check(lowRend26.transform(berd26, berd26Patched) == null,
+                        "real 26.1.2 BlockEntityRenderDispatcher patch is idempotent");
+                    verify25WithJarFallback(berd26Patched, "real 26.1.2 BlockEntityRenderDispatcher", jar26);
 
                     byte[] winRaw = readJarEntry(jf, "com/mojang/blaze3d/platform/Window.class");
                     byte[] winPatched = Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_WINDOW, winRaw, false, true);
@@ -1776,8 +1840,104 @@ public final class McptLowererTest {
                         .transform("dte", dteRaw);
                     check(dtePatched != null, "real 1.21.1 dte patched with reader-wired REPLACE_FIELD_TABLE");
                     String latin = new String(dtePatched, StandardCharsets.ISO_8859_1);
-                    check(latin.contains("installCompactNeighbours") && latin.contains("lookupNeighbour"),
-                        "real 1.21.1 dte invokes installCompactNeighbours and lookupNeighbour");
+                    check(latin.contains("installCompactNeighbours") && latin.contains("lookupNeighbour")
+                            && latin.contains("marrow$matrix") && latin.contains("marrow$stateIdx"),
+                        "real 1.21.1 dte injects matrix fields and invokes lookupNeighbour");
+                    check(methodInvokesStaticDesc(dtePatched, "a", "(Lduf;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                            "com/marrow/bridge/VesselRuntime", "lookupNeighbour",
+                            "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                        "real 1.21.1 dte.setValue invokes 4-arg inline lookupNeighbour");
+                    verify25WithJarFallback(dtePatched, "real 1.21.1 dte", jar21);
+
+                    SymbolTable mv21Full = SymbolTable.parse(buildMvmap(MC_1_21_1,
+                        new String[][] {
+                            { "net/minecraft/util/datafix/DataFixers", "azx" },
+                            { "net/minecraft/world/entity/Entity", "bsr" },
+                            { "net/minecraft/world/entity/EntityType", "bsx" },
+                            { "net/minecraft/client/renderer/entity/EntityRenderer", "gki" },
+                            { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "gkh" },
+                            { "net/minecraft/world/level/block/entity/BlockEntity", "dqh" },
+                            { "net/minecraft/world/level/block/entity/BlockEntityType", "dqj" },
+                            { "net/minecraft/client/renderer/blockentity/BlockEntityRenderer", "ggz" },
+                            { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "ggy" }
+                        },
+                        new String[][] {
+                            { "net/minecraft/util/datafix/DataFixers", "DATA_FIXER", "d", "Lcom/mojang/datafixers/DataFixerBuilder$Result;" },
+                            { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "renderers", "h", "Ljava/util/Map;" },
+                            { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderers", "d", "Ljava/util/Map;" }
+                        },
+                        new String[][] {
+                            { "net/minecraft/util/datafix/DataFixers", "createFixerUpper",
+                              "()Lcom/mojang/datafixers/DataFixerBuilder$Result;",
+                              "b", "()Lcom/mojang/datafixers/DataFixerBuilder$Result;" },
+                            { "net/minecraft/world/entity/Entity", "getType", "()Lnet/minecraft/world/entity/EntityType;", "am", "()Lbsx;" },
+                            { "net/minecraft/world/level/block/entity/BlockEntity", "getType", "()Lnet/minecraft/world/level/block/entity/BlockEntityType;", "r", "()Ldqj;" },
+                            { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                              "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                              "a", "(Lbsr;)Lgki;" },
+                            { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                              "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                              "a", "(Ldqh;)Lggz;" }
+                        }));
+                    PatchTable t21Full = McptPatchReader.read(buildMcpt(Arrays.asList(
+                        spec("net/minecraft/util/datafix/DataFixers", "createFixerUpper",
+                            "()Lcom/mojang/datafixers/DataFixerBuilder$Result;",
+                            "com/marrow/bridge/VesselRuntime", "lazyDataFixer", "()Ljava/lang/Object;",
+                            MC_1_21_1, MC_1_21_1, 50, McptPatchReader.FLAG_STATIC_TARGET, PatchKind.LAZY_FIELD_INIT),
+                        spec("net/minecraft/world/entity/EntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                            "com/marrow/bridge/VesselRuntime", "resolveEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_1_21_1, MC_1_21_1, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+                        spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                            "com/marrow/bridge/VesselRuntime", "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_1_21_1, MC_1_21_1, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+                        spec("net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                            "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                            "com/marrow/bridge/VesselRuntime", "getEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_1_21_1, MC_1_21_1, 100,
+                            McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                            PatchKind.REPLACE_FIELD_TABLE),
+                        spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                            "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                            "com/marrow/bridge/VesselRuntime", "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                            MC_1_21_1, MC_1_21_1, 100,
+                            McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                            PatchKind.REPLACE_FIELD_TABLE)
+                    )));
+                    McptLowerer low21Full = McptLowerer.compile(MC_1_21_1, false, true, mv21Full, t21Full, new HostDiagRing());
+
+                    byte[] azxPatched = low21Full.transform("azx", readJarEntry(jf, "azx.class"));
+                    check(azxPatched != null, "real 1.21.1 azx patched");
+                    String azxLatin = new String(azxPatched, StandardCharsets.ISO_8859_1);
+                    check(azxLatin.contains("marrow$dfuSupply") && azxLatin.contains("registerDataFixerSupplier")
+                            && azxLatin.contains("marrow$lazyGet$"),
+                        "real 1.21.1 azx contains deferred DFU supplier and lazy-get bridge");
+                    check(!methodInvokesStaticDesc(azxPatched, "<clinit>", "()V",
+                            "azx", "b", "()Lcom/mojang/datafixers/DataFixerBuilder$Result;"),
+                        "real 1.21.1 azx.<clinit> skips eager createFixerUpper");
+                    check(low21Full.transform("azx", azxPatched) == null, "real 1.21.1 azx patch is idempotent");
+                    verify25WithJarFallback(azxPatched, "real 1.21.1 azx", jar21);
+
+                    byte[] gkhPatched = low21Full.transform("gkh", readJarEntry(jf, "gkh.class"));
+                    check(gkhPatched != null, "real 1.21.1 gkh patched");
+                    check(methodInvokesStaticDesc(gkhPatched, "a", "(Lbsr;)Lgki;",
+                            "gkh", "marrow$getRenderer$0", "(Ljava/util/Map;Lbsx;)Ljava/lang/Object;"),
+                        "real 1.21.1 gkh.getRenderer uses inline cache bridge");
+                    check(!methodInvokesStaticDesc(gkhPatched, "a", "(Lbsr;)Lgki;",
+                            "com/marrow/bridge/VesselRuntime", "getEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                        "real 1.21.1 gkh.getRenderer does not call getEntityRendererCached");
+                    check(low21Full.transform("gkh", gkhPatched) == null, "real 1.21.1 gkh patch is idempotent");
+                    verify25WithJarFallback(gkhPatched, "real 1.21.1 gkh", jar21);
+
+                    byte[] ggyPatched = low21Full.transform("ggy", readJarEntry(jf, "ggy.class"));
+                    check(ggyPatched != null, "real 1.21.1 ggy patched");
+                    check(methodInvokesStaticDesc(ggyPatched, "a", "(Ldqh;)Lggz;",
+                            "ggy", "marrow$getRenderer$0", "(Ljava/util/Map;Ldqj;)Ljava/lang/Object;"),
+                        "real 1.21.1 ggy.getRenderer uses inline cache bridge");
+                    check(!methodInvokesStaticDesc(ggyPatched, "a", "(Ldqh;)Lggz;",
+                            "com/marrow/bridge/VesselRuntime", "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+                        "real 1.21.1 ggy.getRenderer does not call getBlockEntityRendererCached");
+                    check(low21Full.transform("ggy", ggyPatched) == null, "real 1.21.1 ggy patch is idempotent");
+                    verify25WithJarFallback(ggyPatched, "real 1.21.1 ggy", jar21);
                 }
             }
         }
@@ -1949,6 +2109,14 @@ public final class McptLowererTest {
             int nt = nat(name, desc);
             int idx = nextCp++;
             cpOut.write(10); cpOut.write(c >>> 8); cpOut.write(c); cpOut.write(nt >>> 8); cpOut.write(nt);
+            return idx;
+        }
+
+        int interfaceMethodRef(String owner, String name, String desc) throws IOException {
+            int c = cls(owner);
+            int nt = nat(name, desc);
+            int idx = nextCp++;
+            cpOut.write(11); cpOut.write(c >>> 8); cpOut.write(c); cpOut.write(nt >>> 8); cpOut.write(nt);
             return idx;
         }
 
@@ -2317,12 +2485,63 @@ public final class McptLowererTest {
         check(errs.isEmpty(), "ClassFile.verify(" + label + ")" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
     }
 
+    private static URL[] collectVerifyJarUrls(Path jarPath) throws IOException {
+        List<URL> urls = new ArrayList<URL>(12);
+        urls.add(jarPath.toUri().toURL());
+        Path libs = jarPath.getParent();
+        for (int i = 0; i < 4 && libs != null; i++) {
+            if ("libraries".equals(libs.getFileName() != null ? libs.getFileName().toString() : "")) {
+                break;
+            }
+            libs = libs.getParent();
+        }
+        if (libs != null && Files.isDirectory(libs)) {
+            String[] coords = new String[] {
+                "it/unimi/dsi/fastutil",
+                "com/google/guava/guava",
+                "com/mojang/datafixerupper",
+                "org/joml/joml",
+                "com/google/code/gson/gson",
+                "org/apache/commons/commons-lang3",
+                "org/slf4j/slf4j-api",
+                "com/mojang/brigadier",
+                "com/mojang/authlib"
+            };
+            for (int i = 0; i < coords.length; i++) {
+                Path dir = libs.resolve(coords[i]);
+                if (!Files.isDirectory(dir)) {
+                    continue;
+                }
+                Path best = null;
+                try (java.util.stream.Stream<Path> walk = Files.walk(dir, 3)) {
+                    List<Path> found = new ArrayList<Path>();
+                    for (Object o : walk.toArray()) {
+                        Path p = (Path) o;
+                        String nm = p.getFileName() != null ? p.getFileName().toString() : "";
+                        if (Files.isRegularFile(p) && nm.endsWith(".jar")
+                                && !nm.contains("-natives-") && !nm.contains("-sources") && !nm.contains("-javadoc")) {
+                            found.add(p);
+                        }
+                    }
+                    Collections.sort(found);
+                    if (!found.isEmpty()) {
+                        best = found.get(found.size() - 1);
+                    }
+                }
+                if (best != null) {
+                    urls.add(best.toUri().toURL());
+                }
+            }
+        }
+        return urls.toArray(new URL[urls.size()]);
+    }
+
     @SuppressWarnings("unchecked")
     private static void verify25WithJarFallback(byte[] bytes, String label, Path jarPath) throws Exception {
         if (verifier25 == null) {
             return;
         }
-        try (URLClassLoader jarCl = new URLClassLoader(new URL[] { jarPath.toUri().toURL() },
+        try (URLClassLoader jarCl = new URLClassLoader(collectVerifyJarUrls(jarPath),
                 McptLowererTest.class.getClassLoader())) {
             Class<?> cfCls = Class.forName("java.lang.classfile.ClassFile");
             Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
@@ -3411,6 +3630,8 @@ public final class McptLowererTest {
             "declined trySetVal rolls back populateNeighbours installCompactNeighbours");
         check(!declinedLatin.contains("lookupNeighbour"),
             "declined trySetVal strips auto-wired lookupNeighbour from setVal and trySetVal");
+        check(!declinedLatin.contains("marrow$matrix") && !declinedLatin.contains("marrow$stateIdx"),
+            "declined trySetVal rolls back injected marrow$matrix and marrow$stateIdx fields");
         check(methodInvokesStatic(declinedPatched, "setVal", RUNTIME_CLASS, "unrelatedNullSetValue"),
             "rollback preserves unrelated NON_NULL_REF hook on setVal");
         check(methodInvokesStatic(declinedPatched, "hasProp", RUNTIME_CLASS, "alwaysContinueHasProperty"),
@@ -3602,6 +3823,688 @@ public final class McptLowererTest {
             "equal-priority HEAD_HOOK runs before NON_NULL_REF veto");
     }
 
+    private static void testStateHolder121InlineFieldInjection() throws Exception {
+        String shInternal = "net/minecraft/world/level/block/state/StateHolder";
+        String propInternal = "net/minecraft/world/level/block/state/properties/Property";
+        String obfSh = "fake/Sh121";
+        String obfProp = "fake/Prop121";
+        String setValDesc = "(L" + propInternal + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
+        String obfSetDesc = "(L" + obfProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] { { shInternal, obfSh }, { propInternal, obfProp } },
+            new String[0][],
+            new String[][] {
+                { shInternal, "populateNeighbours", "(Ljava/util/Map;)V", "a", "(Ljava/util/Map;)V" },
+                { shInternal, "setValue", setValDesc, "a", obfSetDesc },
+                { shInternal, "trySetValue", setValDesc, "b", obfSetDesc }
+            }));
+        PatchTable table = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                vesselRt, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE))));
+        McptLowerer lowerer = McptLowerer.compile(MC_1_21_1, false, true, sym, table, new HostDiagRing());
+
+        byte[] propBytes = buildEmptyObjectClass(obfProp);
+        MiniClassBuilder cb = new MiniClassBuilder(52, obfSh);
+        addDefaultCtor(cb, "java/lang/Object");
+        cb.addMethod(0x0001, "a", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        // Fallback returns null when unbound / unknown property.
+        cb.addMethod(0x0001, "a", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        cb.addMethod(0x0001, "b", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        byte[] raw = cb.toBytes();
+        byte[] patched = lowerer.transform(obfSh, raw);
+        check(patched != null, "fake/Sh121 patched");
+        verify25(patched, "fake/Sh121 inline", Collections.singletonMap(obfProp, propBytes));
+        check(methodInvokesStaticDesc(patched, "a", obfSetDesc, vesselRt, "lookupNeighbour",
+                "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            "1.21.1 setValue calls 4-arg inline lookupNeighbour");
+        check(methodInvokesStaticDesc(patched, "b", obfSetDesc, vesselRt, "lookupNeighbour",
+                "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            "1.21.1 trySetValue calls 4-arg inline lookupNeighbour");
+
+        Map<String, byte[]> bundle = new HashMap<String, byte[]>();
+        bundle.put(obfProp, propBytes);
+        bundle.put(obfSh, patched);
+        ClassLoader cl = isolatedBundleLoader(bundle);
+        Class<?> propCls = cl.loadClass("fake.Prop121");
+        Class<?> shCls = cl.loadClass("fake.Sh121");
+        Field matField = shCls.getField("marrow$matrix");
+        Field idxField = shCls.getField("marrow$stateIdx");
+        check(matField.getType() == Object.class && matField.isSynthetic()
+                && Modifier.isPublic(matField.getModifiers()) && Modifier.isVolatile(matField.getModifiers()),
+            "1.21.1 marrow$matrix is public volatile synthetic Object");
+        check(idxField.getType() == int.class && idxField.isSynthetic()
+                && Modifier.isPublic(idxField.getModifiers()),
+            "1.21.1 marrow$stateIdx is public synthetic int");
+
+        Object prop = propCls.getDeclaredConstructor().newInstance();
+        Object otherProp = propCls.getDeclaredConstructor().newInstance();
+        Object s0 = shCls.getDeclaredConstructor().newInstance();
+        Object s1 = shCls.getDeclaredConstructor().newInstance();
+        Object unbound = shCls.getDeclaredConstructor().newInstance();
+        Method pop = shCls.getMethod("a", Map.class);
+        Method setVal = shCls.getMethod("a", propCls, Comparable.class);
+        Method trySetVal = shCls.getMethod("b", propCls, Comparable.class);
+
+        Map<Map<Object, Object>, Object> full = new LinkedHashMap<Map<Object, Object>, Object>();
+        full.put(Collections.<Object, Object>singletonMap(prop, "A"), s0);
+        full.put(Collections.<Object, Object>singletonMap(prop, "B"), s1);
+        VesselRuntime.clearInstalledStateFallbackForTest();
+        try {
+            pop.invoke(s0, full);
+            pop.invoke(s1, full);
+            Object m0 = matField.get(s0);
+            Object m1 = matField.get(s1);
+            check(m0 != null && m0 == m1, "1.21.1 states share injected marrow$matrix");
+            check(idxField.getInt(s0) != idxField.getInt(s1), "1.21.1 states hold distinct marrow$stateIdx");
+            check(setVal.invoke(s0, prop, "B") == s1, "1.21.1 setValue hits inline matrix (s0 -> s1)");
+            check(trySetVal.invoke(s1, prop, "A") == s0, "1.21.1 trySetValue hits inline matrix (s1 -> s0)");
+            check(setVal.invoke(s0, prop, "A") == s0, "1.21.1 setValue same-value returns self");
+            check(trySetVal.invoke(s0, otherProp, "A") == null, "1.21.1 unknown property falls through");
+            check(setVal.invoke(unbound, prop, "A") == null, "1.21.1 unbound state falls through");
+            boolean badThrewIae = false;
+            try {
+                setVal.invoke(s0, prop, "INVALID");
+            } catch (InvocationTargetException ite) {
+                badThrewIae = ite.getCause() instanceof IllegalArgumentException;
+            }
+            check(badThrewIae, "1.21.1 invalid property value throws IllegalArgumentException via slow path");
+        } finally {
+            VesselRuntime.clearInstalledStateFallbackForTest();
+        }
+
+        // Conflicting existing marrow$matrix field falls back to 3-arg lookupNeighbour without error.
+        MiniClassBuilder conflictCb = new MiniClassBuilder(52, obfSh);
+        conflictCb.addField(0x0012, "marrow$matrix", "Ljava/lang/String;");
+        conflictCb.addMethod(0x0001, "a", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        conflictCb.addMethod(0x0001, "a", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        conflictCb.addMethod(0x0001, "b", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        byte[] conflictPatched = lowerer.transform(obfSh, conflictCb.toBytes());
+        check(conflictPatched != null, "conflicting marrow$matrix still patches via 3-arg fallback");
+        verify25(conflictPatched, "fake/Sh121 conflict", Collections.singletonMap(obfProp, propBytes));
+        check(!methodInvokesStaticDesc(conflictPatched, "a", obfSetDesc, vesselRt, "lookupNeighbour",
+                "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            "conflicting marrow$matrix does not emit 4-arg inline lookupNeighbour");
+        check(methodInvokesStaticDesc(conflictPatched, "a", obfSetDesc, vesselRt, "lookupNeighbour",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            "conflicting marrow$matrix retains 3-arg lookupNeighbour");
+    }
+
+    private static void testDataFixersLazyClinit121And26() throws Exception {
+        String dfuResult = "com/mojang/datafixers/DataFixerBuilder$Result";
+        String dfuFixer = "com/mojang/datafixers/DataFixer";
+        String fileFixer = "net/minecraft/util/filefix/FileFixerUpper";
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+        String mojangDf = "net/minecraft/util/datafix/DataFixers";
+
+        byte[] fixerBytes = buildEmptyObjectClass(dfuFixer);
+        byte[] fileFixerBytes = buildEmptyObjectClass(fileFixer);
+        // Result has: public final DataFixer f; <init>() { f = new DataFixer(); } public DataFixer fixer() { return f; }
+        MiniClassBuilder resCb = new MiniClassBuilder(52, dfuResult);
+        resCb.addField(0x0011, "f", "L" + dfuFixer + ";");
+        int objInit = resCb.methodRef("java/lang/Object", "<init>", "()V");
+        int fixerCls = resCb.cls(dfuFixer);
+        int fixerInit = resCb.methodRef(dfuFixer, "<init>", "()V");
+        int resField = resCb.fieldRef(dfuResult, "f", "L" + dfuFixer + ";");
+        ByteArrayOutputStream rInit = new ByteArrayOutputStream();
+        rInit.write(0x2A); writeU16Op(rInit, 0xB7, objInit);
+        rInit.write(0x2A); writeU16Op(rInit, 0xBB, fixerCls); rInit.write(0x59);
+        writeU16Op(rInit, 0xB7, fixerInit);
+        writeU16Op(rInit, 0xB5, resField);
+        rInit.write(0xB1);
+        resCb.addMethod(0x0001, "<init>", "()V", 3, 1, rInit.toByteArray(), null);
+        ByteArrayOutputStream rGet = new ByteArrayOutputStream();
+        rGet.write(0x2A); writeU16Op(rGet, 0xB4, resField); rGet.write(0xB0);
+        resCb.addMethod(0x0001, "fixer", "()L" + dfuFixer + ";", 1, 1, rGet.toByteArray(), null);
+        byte[] resultBytes = resCb.toBytes();
+
+        // 1. 1.21.1 mode: <clinit> has prefix SAME + d = b(), getDataFixer a() reads d.fixer().
+        String obfDf = "fake/Df121";
+        MiniClassBuilder df121Cb = new MiniClassBuilder(52, obfDf);
+        df121Cb.addField(0x001A, "s", "Ljava/lang/String;");
+        df121Cb.addField(0x001A, "d", "L" + dfuResult + ";");
+        int sFld = df121Cb.fieldRef(obfDf, "s", "Ljava/lang/String;");
+        int dFld = df121Cb.fieldRef(obfDf, "d", "L" + dfuResult + ";");
+        int sLit = df121Cb.string("SAME");
+        int bRef = df121Cb.methodRef(obfDf, "b", "()L" + dfuResult + ";");
+        int eagerFld = df121Cb.fieldRef(RUNTIME_CLASS, "eagerBuildCalls", "Ljava/util/concurrent/atomic/AtomicInteger;");
+        int incRef = df121Cb.methodRef("java/util/concurrent/atomic/AtomicInteger", "incrementAndGet", "()I");
+        int resCls = df121Cb.cls(dfuResult);
+        int resInitRef = df121Cb.methodRef(dfuResult, "<init>", "()V");
+        int resFixerRef = df121Cb.methodRef(dfuResult, "fixer", "()L" + dfuFixer + ";");
+
+        ByteArrayOutputStream cl121 = new ByteArrayOutputStream();
+        cl121.write(0x12); cl121.write(sLit); writeU16Op(cl121, 0xB3, sFld);
+        writeU16Op(cl121, 0xB8, bRef); writeU16Op(cl121, 0xB3, dFld);
+        cl121.write(0xB1);
+        df121Cb.addMethod(0x0008, "<clinit>", "()V", 1, 0, cl121.toByteArray(), null);
+
+        ByteArrayOutputStream bBody = new ByteArrayOutputStream();
+        writeU16Op(bBody, 0xB2, eagerFld); writeU16Op(bBody, 0xB6, incRef); bBody.write(0x57);
+        writeU16Op(bBody, 0xBB, resCls); bBody.write(0x59); writeU16Op(bBody, 0xB7, resInitRef); bBody.write(0xB0);
+        df121Cb.addMethod(0x000A, "b", "()L" + dfuResult + ";", 2, 0, bBody.toByteArray(), null);
+
+        ByteArrayOutputStream aBody = new ByteArrayOutputStream();
+        writeU16Op(aBody, 0xB2, dFld); writeU16Op(aBody, 0xB6, resFixerRef); aBody.write(0xB0);
+        df121Cb.addMethod(0x0009, "a", "()L" + dfuFixer + ";", 1, 0, aBody.toByteArray(), null);
+        byte[] df121Raw = df121Cb.toBytes();
+
+        SymbolTable sym121 = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] { { mojangDf, obfDf } },
+            new String[][] { { mojangDf, "DATA_FIXER", "d", "L" + dfuResult + ";" } },
+            new String[][] { { mojangDf, "createFixerUpper", "()L" + dfuResult + ";", "b", "()L" + dfuResult + ";" } }));
+        PatchTable pt121 = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec(mojangDf, "createFixerUpper", "()L" + dfuResult + ";",
+                vesselRt, "lazyDataFixer", "()Ljava/lang/Object;",
+                MC_1_21_1, MC_1_21_1, 50, McptPatchReader.FLAG_STATIC_TARGET, PatchKind.LAZY_FIELD_INIT))));
+        McptLowerer low121 = McptLowerer.compile(MC_1_21_1, false, true, sym121, pt121, new HostDiagRing());
+        byte[] df121Patched = low121.transform(obfDf, df121Raw);
+        check(df121Patched != null, "fake/Df121 patched");
+        check(low121.transform(obfDf, df121Patched) == null, "fake/Df121 patch is idempotent");
+        Map<String, byte[]> extra = new HashMap<String, byte[]>();
+        extra.put(dfuFixer, fixerBytes);
+        extra.put(dfuResult, resultBytes);
+        extra.put(fileFixer, fileFixerBytes);
+        verify25(df121Patched, "fake/Df121 lazy", extra);
+
+        VesselRuntime.resetLazyDataFixerForTest();
+        TestVesselRuntime.reset();
+        try {
+            Map<String, byte[]> b1 = new HashMap<String, byte[]>(extra);
+            b1.put(obfDf, df121Patched);
+            Class<?> c1 = Class.forName("fake.Df121", true, isolatedBundleLoader(b1));
+            checkEq(0, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 <clinit> builds 0 DFUs eagerly");
+            check(VesselRuntime.hasDataFixerSupplier(), "1.21.1 <clinit> registers DFU supplier");
+            Method getA = c1.getMethod("a");
+            Object first = getA.invoke(null);
+            check(first != null, "1.21.1 getDataFixer returns non-null on first call");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 first getDataFixer builds DFU once");
+            check(getA.invoke(null) == first, "1.21.1 second getDataFixer returns same singleton");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 second getDataFixer does not rebuild");
+            VesselRuntime.resetLazyDataFixerForTest();
+            check(getA.invoke(null) == first, "1.21.1 getDataFixer uses stored field after runtime reset");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 stored field avoids rebuild after reset");
+
+            // Reset between <clinit> and first getDataFixer still forces init via getOrCreateLazy (never null).
+            VesselRuntime.resetLazyDataFixerForTest();
+            TestVesselRuntime.reset();
+            Class<?> c2 = Class.forName("fake.Df121", true, isolatedBundleLoader(b1));
+            checkEq(0, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 c2 <clinit> 0 builds");
+            VesselRuntime.resetLazyDataFixerForTest();
+            Object forced = c2.getMethod("a").invoke(null);
+            check(forced != null, "1.21.1 getDataFixer never returns null even after pre-call reset");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 pre-call reset still builds once");
+
+            // Calling createFixerUpper directly via reflection must not recurse.
+            VesselRuntime.resetLazyDataFixerForTest();
+            TestVesselRuntime.reset();
+            Class<?> c3 = Class.forName("fake.Df121", true, isolatedBundleLoader(b1));
+            Method createM = c3.getDeclaredMethod("b");
+            createM.setAccessible(true);
+            Object direct = createM.invoke(null);
+            check(direct != null, "1.21.1 direct createFixerUpper returns non-null without recursion");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 direct createFixerUpper builds once");
+            check(c3.getMethod("a").invoke(null) != null, "1.21.1 getDataFixer works after direct createFixerUpper");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 getDataFixer reuses direct build");
+
+            // 2. 26.1.2 mode: <clinit> builds DATA_FIXER and FILE_FIXER inline.
+            MiniClassBuilder df26Cb = new MiniClassBuilder(52, mojangDf);
+            df26Cb.addField(0x001A, "SAME", "Ljava/lang/String;");
+            df26Cb.addField(0x001A, "DATA_FIXER", "L" + dfuResult + ";");
+            df26Cb.addField(0x001A, "FILE_FIXER", "L" + fileFixer + ";");
+            int same26 = df26Cb.fieldRef(mojangDf, "SAME", "Ljava/lang/String;");
+            int df26Fld = df26Cb.fieldRef(mojangDf, "DATA_FIXER", "L" + dfuResult + ";");
+            int ff26Fld = df26Cb.fieldRef(mojangDf, "FILE_FIXER", "L" + fileFixer + ";");
+            int sLit26 = df26Cb.string("SAME");
+            int eager26 = df26Cb.fieldRef(RUNTIME_CLASS, "eagerBuildCalls", "Ljava/util/concurrent/atomic/AtomicInteger;");
+            int inc26 = df26Cb.methodRef("java/util/concurrent/atomic/AtomicInteger", "incrementAndGet", "()I");
+            int resCls26 = df26Cb.cls(dfuResult);
+            int resInit26 = df26Cb.methodRef(dfuResult, "<init>", "()V");
+            int resFix26 = df26Cb.methodRef(dfuResult, "fixer", "()L" + dfuFixer + ";");
+            int ffCls26 = df26Cb.cls(fileFixer);
+            int ffInit26 = df26Cb.methodRef(fileFixer, "<init>", "()V");
+
+            ByteArrayOutputStream cl26 = new ByteArrayOutputStream();
+            cl26.write(0x12); cl26.write(sLit26); writeU16Op(cl26, 0xB3, same26);
+            writeU16Op(cl26, 0xB2, eager26); writeU16Op(cl26, 0xB6, inc26); cl26.write(0x57);
+            writeU16Op(cl26, 0xBB, resCls26); cl26.write(0x59); writeU16Op(cl26, 0xB7, resInit26);
+            writeU16Op(cl26, 0xB3, df26Fld);
+            writeU16Op(cl26, 0xB2, df26Fld); cl26.write(0x57); // reads DATA_FIXER after putstatic
+            writeU16Op(cl26, 0xBB, ffCls26); cl26.write(0x59); writeU16Op(cl26, 0xB7, ffInit26);
+            writeU16Op(cl26, 0xB3, ff26Fld);
+            cl26.write(0xB1);
+            df26Cb.addMethod(0x0008, "<clinit>", "()V", 2, 0, cl26.toByteArray(), null);
+
+            ByteArrayOutputStream gd26 = new ByteArrayOutputStream();
+            writeU16Op(gd26, 0xB2, df26Fld); writeU16Op(gd26, 0xB6, resFix26); gd26.write(0xB0);
+            df26Cb.addMethod(0x0009, "getDataFixer", "()L" + dfuFixer + ";", 1, 0, gd26.toByteArray(), null);
+
+            ByteArrayOutputStream gf26 = new ByteArrayOutputStream();
+            writeU16Op(gf26, 0xB2, ff26Fld); gf26.write(0xB0);
+            df26Cb.addMethod(0x0009, "getFileFixer", "()L" + fileFixer + ";", 1, 0, gf26.toByteArray(), null);
+
+            PatchTable pt26 = McptPatchReader.read(buildMcpt(Collections.singletonList(
+                spec(mojangDf, "DATA_FIXER", "L" + dfuResult + ";",
+                    vesselRt, "lazyDataFixerResult", "()Ljava/lang/Object;",
+                    MC_26_1_2, MC_26_1_2, 50, McptPatchReader.FLAG_STATIC_TARGET, PatchKind.LAZY_FIELD_INIT))));
+            McptLowerer low26 = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), pt26, new HostDiagRing());
+            byte[] df26Patched = low26.transform(mojangDf, df26Cb.toBytes());
+            check(df26Patched != null, "26.1.2 synth DataFixers patched");
+            check(low26.transform(mojangDf, df26Patched) == null, "26.1.2 synth DataFixers patch is idempotent");
+            verify25(df26Patched, "26.1.2 synth DataFixers lazy", extra);
+
+            VesselRuntime.resetLazyDataFixerForTest();
+            TestVesselRuntime.reset();
+            Map<String, byte[]> b26 = new HashMap<String, byte[]>(extra);
+            b26.put(mojangDf, df26Patched);
+            Class<?> cd1 = Class.forName(mojangDf.replace('/', '.'), true, isolatedBundleLoader(b26));
+            checkEq(0, TestVesselRuntime.eagerBuildCalls.get(), "26.1.2 <clinit> builds 0 DFUs eagerly");
+            check(VesselRuntime.hasDataFixerSupplier(), "26.1.2 <clinit> registers DFU supplier");
+            Object d1 = cd1.getMethod("getDataFixer").invoke(null);
+            Object f1 = cd1.getMethod("getFileFixer").invoke(null);
+            check(d1 != null && f1 != null, "26.1.2 getDataFixer and getFileFixer return non-null");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "26.1.2 builds once across both accessors");
+
+            // Calling getFileFixer FIRST initializes both without returning null.
+            VesselRuntime.resetLazyDataFixerForTest();
+            TestVesselRuntime.reset();
+            Class<?> cd2 = Class.forName(mojangDf.replace('/', '.'), true, isolatedBundleLoader(b26));
+            Object f2 = cd2.getMethod("getFileFixer").invoke(null);
+            Object d2 = cd2.getMethod("getDataFixer").invoke(null);
+            check(f2 != null && d2 != null, "26.1.2 getFileFixer-first initializes both non-null");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "26.1.2 getFileFixer-first builds once");
+        } finally {
+            VesselRuntime.resetLazyDataFixerForTest();
+            TestVesselRuntime.reset();
+        }
+    }
+
+    private static void testInlineRendererCacheAndNullSentinel() throws Exception {
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+        String obfEt = "fake/ET";
+        String obfEnt = "fake/Ent";
+        String obfEr = "fake/ER";
+        String obfErd = "fake/ERD";
+        String obfBet = "fake/BET";
+        String obfBe = "fake/BE";
+        String obfBer = "fake/BER";
+        String obfBerd = "fake/BERD";
+
+        byte[] etRaw = buildEmptyObjectClass(obfEt);
+        byte[] betRaw = buildEmptyObjectClass(obfBet);
+        byte[] erBytes = buildEmptyObjectClass(obfEr);
+        byte[] berBytes = buildEmptyObjectClass(obfBer);
+        byte[] entBytes = buildTypeHolderClass(obfEnt, obfEt, "am");
+        byte[] beBytes = buildTypeHolderClass(obfBe, obfBet, "r");
+        byte[] berdRaw = buildRendererDispatcherClass(obfBerd, "d", obfBe, obfBet, "r", obfBer, false);
+        byte[] erdRaw = buildRendererDispatcherClass(obfErd, "h", obfEnt, obfEt, "am", obfEr, true);
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { "net/minecraft/world/entity/Entity", obfEnt },
+                { "net/minecraft/world/entity/EntityType", obfEt },
+                { "net/minecraft/client/renderer/entity/EntityRenderer", obfEr },
+                { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", obfErd },
+                { "net/minecraft/world/level/block/entity/BlockEntity", obfBe },
+                { "net/minecraft/world/level/block/entity/BlockEntityType", obfBet },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderer", obfBer },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", obfBerd }
+            },
+            new String[][] {
+                { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "renderers", "h", "Ljava/util/Map;" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderers", "d", "Ljava/util/Map;" }
+            },
+            new String[][] {
+                { "net/minecraft/world/entity/Entity", "getType", "()Lnet/minecraft/world/entity/EntityType;", "am", "()L" + obfEt + ";" },
+                { "net/minecraft/world/level/block/entity/BlockEntity", "getType", "()Lnet/minecraft/world/level/block/entity/BlockEntityType;", "r", "()L" + obfBet + ";" },
+                { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                  "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                  "a", "(L" + obfEnt + ";)L" + obfEr + ";" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                  "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                  "a", "(L" + obfBe + ";)L" + obfBer + ";" }
+            }));
+
+        PatchTable fullPt = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec("net/minecraft/world/entity/EntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                vesselRt, "resolveEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+            spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                vesselRt, "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+            spec("net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                vesselRt, "getEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                vesselRt, "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE)
+        )));
+        McptLowerer low = McptLowerer.compile(MC_1_21_1, false, true, sym, fullPt, new HostDiagRing());
+        byte[] etPatched = low.transform(obfEt, etRaw);
+        byte[] betPatched = low.transform(obfBet, betRaw);
+        byte[] erdPatched = low.transform(obfErd, erdRaw);
+        byte[] berdPatched = low.transform(obfBerd, berdRaw);
+        check(etPatched != null && betPatched != null && erdPatched != null && berdPatched != null,
+            "all 4 renderer classes patched");
+        check(low.transform(obfErd, erdPatched) == null, "ERD inline renderer patch is idempotent");
+        check(low.transform(obfBerd, berdPatched) == null, "BERD inline renderer patch is idempotent");
+        check(!methodInvokesStatic(erdPatched, "a", vesselRt, "getEntityRendererCached"),
+            "ERD.getRenderer bypasses reflective getEntityRendererCached");
+        check(!methodInvokesStatic(berdPatched, "a", vesselRt, "getBlockEntityRendererCached"),
+            "BERD.getRenderer bypasses reflective getBlockEntityRendererCached");
+        check(methodInvokesStatic(erdPatched, "a", obfErd, "marrow$getRenderer$0"),
+            "ERD.getRenderer calls inline marrow$getRenderer$0");
+        check(methodInvokesStatic(berdPatched, "a", obfBerd, "marrow$getRenderer$0"),
+            "BERD.getRenderer calls inline marrow$getRenderer$0");
+
+        Map<String, byte[]> bundle = new HashMap<String, byte[]>();
+        bundle.put(obfEt, etPatched);
+        bundle.put(obfBet, betPatched);
+        bundle.put(obfEr, erBytes);
+        bundle.put(obfBer, berBytes);
+        bundle.put(obfEnt, entBytes);
+        bundle.put(obfBe, beBytes);
+        bundle.put(obfErd, erdPatched);
+        bundle.put(obfBerd, berdPatched);
+        verify25(etPatched, "fake/ET", bundle);
+        verify25(betPatched, "fake/BET", bundle);
+        verify25(erdPatched, "fake/ERD", bundle);
+        verify25(berdPatched, "fake/BERD", bundle);
+
+        ClassLoader cl = isolatedBundleLoader(bundle);
+        Class<?> etCls = cl.loadClass("fake.ET");
+        Class<?> betCls = cl.loadClass("fake.BET");
+        Class<?> entCls = cl.loadClass("fake.Ent");
+        Class<?> beCls = cl.loadClass("fake.BE");
+        Class<?> erCls = cl.loadClass("fake.ER");
+        Class<?> berCls = cl.loadClass("fake.BER");
+        Class<?> erdCls = cl.loadClass("fake.ERD");
+        Class<?> berdCls = cl.loadClass("fake.BERD");
+
+        final AtomicInteger beGets = new AtomicInteger();
+        Map<Object, Object> beMap = new HashMap<Object, Object>() {
+            private static final long serialVersionUID = 1L;
+            @Override
+            public Object get(Object key) {
+                beGets.incrementAndGet();
+                return super.get(key);
+            }
+        };
+        Object chestType = betCls.getDeclaredConstructor().newInstance();
+        Object furnaceType = betCls.getDeclaredConstructor().newInstance();
+        Object sentinelType = betCls.getDeclaredConstructor().newInstance();
+        Object chestRenderer = berCls.getDeclaredConstructor().newInstance();
+        Object chestRenderer2 = berCls.getDeclaredConstructor().newInstance();
+        beMap.put(chestType, chestRenderer);
+        beMap.put(sentinelType, chestRenderer);
+
+        Object chestBe = beCls.getConstructor(betCls).newInstance(chestType);
+        Object furnaceBe = beCls.getConstructor(betCls).newInstance(furnaceType);
+        Object sentinelBe = beCls.getConstructor(betCls).newInstance(sentinelType);
+        Object berd = berdCls.getConstructor(Map.class).newInstance(beMap);
+        Method getBeRend = berdCls.getMethod("a", beCls);
+
+        VesselRuntime.bumpRendererEpoch();
+        // 1. Positive hit caches on injected fields.
+        check(getBeRend.invoke(berd, chestBe) == chestRenderer, "BERD miss returns chestRenderer");
+        checkEq(1, beGets.get(), "BERD miss hits Map.get once");
+        check(getBeRend.invoke(berd, chestBe) == chestRenderer, "BERD hit returns chestRenderer");
+        checkEq(1, beGets.get(), "BERD hit skips Map.get");
+        checkEq(VesselRuntime.currentRendererEpoch(), betCls.getField("marrow$rendererEpoch").getInt(chestType),
+            "BERD stamps marrow$rendererEpoch");
+
+        // 2. Negative hit (absent renderer) cached without repeat Map.get.
+        check(getBeRend.invoke(berd, furnaceBe) == null, "BERD absent miss returns null");
+        checkEq(2, beGets.get(), "BERD absent miss hits Map.get once");
+        check(getBeRend.invoke(berd, furnaceBe) == null, "BERD absent hit returns null");
+        checkEq(2, beGets.get(), "BERD absent hit skips Map.get");
+
+        // 3. Explicit NULL_RENDERER_SENTINEL returns null without calling Map.get.
+        betCls.getField("marrow$cachedRenderer").set(sentinelType, VesselRuntime.NULL_RENDERER_SENTINEL);
+        betCls.getField("marrow$rendererEpoch").setInt(sentinelType, VesselRuntime.currentRendererEpoch());
+        check(getBeRend.invoke(berd, sentinelBe) == null, "NULL_RENDERER_SENTINEL unwraps to null");
+        checkEq(2, beGets.get(), "NULL_RENDERER_SENTINEL hit skips Map.get");
+
+        // 4. Epoch bump invalidates cache.
+        beMap.put(chestType, chestRenderer2);
+        VesselRuntime.bumpRendererEpoch();
+        check(getBeRend.invoke(berd, chestBe) == chestRenderer2, "epoch bump refreshes chestRenderer");
+        checkEq(3, beGets.get(), "epoch bump triggers single Map.get");
+
+        // 5. Null map throws NPE (vanilla parity) and does not poison epoch.
+        Object uncachedType = betCls.getDeclaredConstructor().newInstance();
+        Object uncachedBe = beCls.getConstructor(betCls).newInstance(uncachedType);
+        Object nullBerd = berdCls.getConstructor(Map.class).newInstance((Object) null);
+        boolean threwNpe = false;
+        try {
+            getBeRend.invoke(nullBerd, uncachedBe);
+        } catch (InvocationTargetException ite) {
+            threwNpe = ite.getCause() instanceof NullPointerException;
+        }
+        check(threwNpe, "null renderers map throws NPE matching vanilla");
+        checkEq(0, betCls.getField("marrow$rendererEpoch").getInt(uncachedType), "null map does not poison epoch");
+
+        // 6. EntityRenderDispatcher skips inline path on player branch & caches non-player.
+        final AtomicInteger eGets = new AtomicInteger();
+        Map<Object, Object> eMap = new HashMap<Object, Object>() {
+            private static final long serialVersionUID = 1L;
+            @Override
+            public Object get(Object key) {
+                eGets.incrementAndGet();
+                return super.get(key);
+            }
+        };
+        Object zombieType = etCls.getDeclaredConstructor().newInstance();
+        Object playerType = etCls.getDeclaredConstructor().newInstance();
+        Object zombieRenderer = erCls.getDeclaredConstructor().newInstance();
+        Object playerRenderer = erCls.getDeclaredConstructor().newInstance();
+        eMap.put(zombieType, zombieRenderer);
+        Object zombie = entCls.getConstructor(etCls).newInstance(zombieType);
+        Object player = entCls.getConstructor(etCls).newInstance(playerType);
+        Object erd = erdCls.getConstructor(Map.class, entCls, erCls).newInstance(eMap, player, playerRenderer);
+        Method getERend = erdCls.getMethod("a", entCls);
+        check(getERend.invoke(erd, player) == playerRenderer, "ERD preserves player branch before inline cache");
+        checkEq(0, eGets.get(), "ERD player branch does not touch entity map");
+        checkEq(0, etCls.getField("marrow$rendererEpoch").getInt(playerType), "ERD player type epoch untouched");
+        check(getERend.invoke(erd, zombie) == zombieRenderer, "ERD zombie miss returns zombieRenderer");
+        check(getERend.invoke(erd, zombie) == zombieRenderer, "ERD zombie hit returns zombieRenderer");
+        checkEq(1, eGets.get(), "ERD zombie hit skips Map.get");
+
+        // 7. Fallback when INJECT_CACHED_FIELD is absent: keeps reflective getEntityRendererCached.
+        PatchTable noInjectPt = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec("net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                vesselRt, "getEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE))));
+        byte[] erdFallback = McptLowerer.compile(MC_1_21_1, false, true, sym, noInjectPt, new HostDiagRing())
+            .transform(obfErd, erdRaw);
+        check(erdFallback != null && methodInvokesStatic(erdFallback, "a", vesselRt, "getEntityRendererCached"),
+            "missing INJECT_CACHED_FIELD falls back to getEntityRendererCached");
+        check(!new String(erdFallback, StandardCharsets.ISO_8859_1).contains("marrow$getRenderer$"),
+            "missing INJECT_CACHED_FIELD does not emit inline bridge");
+    }
+
+    private static void writeU16Op(ByteArrayOutputStream out, int op, int idx) {
+        out.write(op);
+        out.write((idx >>> 8) & 0xFF);
+        out.write(idx & 0xFF);
+    }
+
+    private static void addDefaultCtor(MiniClassBuilder cb, String superInternal) throws IOException {
+        int superInit = cb.methodRef(superInternal, "<init>", "()V");
+        ByteArrayOutputStream code = new ByteArrayOutputStream();
+        code.write(0x2A);
+        writeU16Op(code, 0xB7, superInit);
+        code.write(0xB1);
+        cb.addMethod(0x0001, "<init>", "()V", 1, 1, code.toByteArray(), null);
+    }
+
+    private static byte[] buildEmptyObjectClass(String internalName) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        addDefaultCtor(cb, "java/lang/Object");
+        return cb.toBytes();
+    }
+
+    private static byte[] buildTypeHolderClass(String internalName, String typeInternal, String getterName)
+            throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        String td = "L" + typeInternal + ";";
+        cb.addField(0x0012, "t", td);
+        int objInit = cb.methodRef("java/lang/Object", "<init>", "()V");
+        int tf = cb.fieldRef(internalName, "t", td);
+        ByteArrayOutputStream init = new ByteArrayOutputStream();
+        init.write(0x2A); writeU16Op(init, 0xB7, objInit);
+        init.write(0x2A); init.write(0x2B); writeU16Op(init, 0xB5, tf);
+        init.write(0xB1);
+        cb.addMethod(0x0001, "<init>", "(" + td + ")V", 2, 2, init.toByteArray(), null);
+        ByteArrayOutputStream gm = new ByteArrayOutputStream();
+        gm.write(0x2A); writeU16Op(gm, 0xB4, tf); gm.write(0xB0);
+        cb.addMethod(0x0001, getterName, "()" + td, 1, 1, gm.toByteArray(), null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildRendererDispatcherClass(
+            String internalName, String mapField, String argInternal,
+            String typeInternal, String getterName,
+            String retInternal, boolean withPlayerBranch) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        cb.addField(0x0002, mapField, "Ljava/util/Map;");
+        int mf = cb.fieldRef(internalName, mapField, "Ljava/util/Map;");
+        int objInit = cb.methodRef("java/lang/Object", "<init>", "()V");
+        int getTypeMr = cb.methodRef(argInternal, getterName, "()L" + typeInternal + ";");
+        int mapGetImr = cb.interfaceMethodRef("java/util/Map", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        int retCls = cb.cls(retInternal);
+        if (withPlayerBranch) {
+            cb.addField(0x0002, "pm", "L" + argInternal + ";");
+            cb.addField(0x0002, "pr", "L" + retInternal + ";");
+            int pmf = cb.fieldRef(internalName, "pm", "L" + argInternal + ";");
+            int prf = cb.fieldRef(internalName, "pr", "L" + retInternal + ";");
+            ByteArrayOutputStream init = new ByteArrayOutputStream();
+            init.write(0x2A); writeU16Op(init, 0xB7, objInit);
+            init.write(0x2A); init.write(0x2B); writeU16Op(init, 0xB5, mf);
+            init.write(0x2A); init.write(0x2C); writeU16Op(init, 0xB5, pmf);
+            init.write(0x2A); init.write(0x2D); writeU16Op(init, 0xB5, prf);
+            init.write(0xB1);
+            cb.addMethod(0x0001, "<init>", "(Ljava/util/Map;L" + argInternal + ";L" + retInternal + ";)V",
+                2, 4, init.toByteArray(), null);
+            ByteArrayOutputStream gm = new ByteArrayOutputStream();
+            // 0: aload_1; 1: aload_0; 2: getfield pm; 5: if_acmpne 13 (+8)
+            // 8: aload_0; 9: getfield pr; 12: areturn
+            // 13: aload_0; 14: getfield mf; 17: aload_1; 18: invokevirtual getType;
+            // 21: invokeinterface Map.get; 26: checkcast ret; 29: areturn
+            gm.write(0x2B); gm.write(0x2A); writeU16Op(gm, 0xB4, pmf);
+            gm.write(0xA6); gm.write(0); gm.write(8);
+            gm.write(0x2A); writeU16Op(gm, 0xB4, prf); gm.write(0xB0);
+            gm.write(0x2A); writeU16Op(gm, 0xB4, mf);
+            gm.write(0x2B); writeU16Op(gm, 0xB6, getTypeMr);
+            writeU16Op(gm, 0xB9, mapGetImr); gm.write(2); gm.write(0);
+            writeU16Op(gm, 0xC0, retCls); gm.write(0xB0);
+            byte[] smt = new byte[] { 0, 1, 13 };
+            cb.addMethod(0x0001, "a", "(L" + argInternal + ";)L" + retInternal + ";", 2, 2, gm.toByteArray(), smt);
+        } else {
+            ByteArrayOutputStream init = new ByteArrayOutputStream();
+            init.write(0x2A); writeU16Op(init, 0xB7, objInit);
+            init.write(0x2A); init.write(0x2B); writeU16Op(init, 0xB5, mf);
+            init.write(0xB1);
+            cb.addMethod(0x0001, "<init>", "(Ljava/util/Map;)V", 2, 2, init.toByteArray(), null);
+            ByteArrayOutputStream gm = new ByteArrayOutputStream();
+            gm.write(0x2A); writeU16Op(gm, 0xB4, mf);
+            gm.write(0x2B); writeU16Op(gm, 0xB6, getTypeMr);
+            writeU16Op(gm, 0xB9, mapGetImr); gm.write(2); gm.write(0);
+            writeU16Op(gm, 0xC0, retCls); gm.write(0xB0);
+            cb.addMethod(0x0001, "a", "(L" + argInternal + ";)L" + retInternal + ";", 2, 2, gm.toByteArray(), null);
+        }
+        return cb.toBytes();
+    }
+
+    private static boolean methodInvokesStaticDesc(
+            byte[] b, String targetName, String targetDesc,
+            String helperOwner, String helperMethod, String helperDesc) {
+        int cpCount = u16(b, 8);
+        String[] utf8 = new String[cpCount];
+        int[] clsName = new int[cpCount];
+        int[] natName = new int[cpCount];
+        int[] natDesc = new int[cpCount];
+        int[] mrCls = new int[cpCount];
+        int[] mrNat = new int[cpCount];
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = b[p++] & 0xFF;
+            if (tag == 1) {
+                int len = u16(b, p); p += 2;
+                utf8[i] = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                p += len;
+            } else if (tag == 5 || tag == 6) {
+                p += 8; i++;
+            } else if (tag == 7) {
+                clsName[i] = u16(b, p); p += 2;
+            } else if (tag == 8 || tag == 16 || tag == 19 || tag == 20) {
+                p += 2;
+            } else if (tag == 15) {
+                p += 3;
+            } else if (tag == 12) {
+                natName[i] = u16(b, p); natDesc[i] = u16(b, p + 2); p += 4;
+            } else if (tag == 10 || tag == 11) {
+                mrCls[i] = u16(b, p); mrNat[i] = u16(b, p + 2); p += 4;
+            } else {
+                p += 4;
+            }
+        }
+        p += 6;
+        int ifCount = u16(b, p); p += 2 + ifCount * 2;
+        int fCount = u16(b, p); p += 2;
+        for (int i = 0; i < fCount; i++) {
+            p += 6;
+            int ac = u16(b, p); p += 2;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(b, p + 2);
+            }
+        }
+        int mCount = u16(b, p); p += 2;
+        for (int i = 0; i < mCount; i++) {
+            String mn = utf8[u16(b, p + 2)];
+            String md = utf8[u16(b, p + 4)];
+            int ac = u16(b, p + 6); p += 8;
+            for (int a = 0; a < ac; a++) {
+                String an = utf8[u16(b, p)];
+                int al = u32(b, p + 2);
+                p += 6;
+                if (targetName.equals(mn) && targetDesc.equals(md) && "Code".equals(an)) {
+                    int codeLen = u32(b, p + 4);
+                    int cs = p + 8;
+                    int pc = 0;
+                    while (pc < codeLen) {
+                        int op = b[cs + pc] & 0xFF;
+                        if (op == 0xB8) {
+                            int idx = u16(b, cs + pc + 1);
+                            String ow = utf8[clsName[mrCls[idx]]];
+                            String nm = utf8[natName[mrNat[idx]]];
+                            String ds = utf8[natDesc[mrNat[idx]]];
+                            if (helperOwner.equals(ow) && helperMethod.equals(nm) && helperDesc.equals(ds)) {
+                                return true;
+                            }
+                        }
+                        pc += insnLen(b, cs, pc, op);
+                    }
+                    return false;
+                }
+                p += al;
+            }
+        }
+        return false;
+    }
     private static void checkEq(int expected, int actual, String msg) {
         if (expected != actual) {
             throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
