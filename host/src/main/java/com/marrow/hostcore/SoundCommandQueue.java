@@ -1228,14 +1228,17 @@ public final class SoundCommandQueue {
             }
         }
 
-        private void deleteBufferSafely(int bufId) {
+        private boolean deleteBufferSafely(int bufId) {
             try {
                 backend.deleteBuffer(bufId);
+                return true;
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
                 }
-                logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED", "alDeleteBuffers(" + bufId + ") failed: " + t);
+                String code = shutdown ? "SOUND_AL_SHUTDOWN_FAILED" : "SOUND_AL_DELETE_BUFFER_FAILED";
+                logWarn(diag, code, "alDeleteBuffers(" + bufId + ") failed: " + t);
+                return false;
             }
         }
 
@@ -1390,8 +1393,7 @@ public final class SoundCommandQueue {
             Iterator<Integer> it = pendingDeleteBuffers.iterator();
             while (it.hasNext()) {
                 int bufId = it.next().intValue();
-                if (!isBufferAttachedLocked(bufId)) {
-                    deleteBufferSafely(bufId);
+                if (!isBufferAttachedLocked(bufId) && deleteBufferSafely(bufId)) {
                     it.remove();
                 }
             }
@@ -1902,6 +1904,7 @@ public final class SoundCommandQueue {
         private final ConcurrentHashMap<Long, byte[]> registeredRawAssets = new ConcurrentHashMap<Long, byte[]>();
         private final Object packIndexLock = new Object();
         private final Map<VirtualPackV2, Set<Long>> indexedPackHashes = new WeakHashMap<VirtualPackV2, Set<Long>>();
+        private final Map<VirtualPackV2, Set<String>> indexedPackIds = new WeakHashMap<VirtualPackV2, Set<String>>();
 
         private final Object mcVoiceLock = new Object();
         private final LinkedHashMap<Long, Object> trackedMcVoices =
@@ -2096,6 +2099,7 @@ public final class SoundCommandQueue {
             }
             int added = 0;
             Set<Long> nextHashes = new HashSet<Long>();
+            Set<String> nextIds = new HashSet<String>();
             Set<Long> affected;
             synchronized (packIndexLock) {
                 for (String ns : pack.getNamespaces(false)) {
@@ -2110,6 +2114,8 @@ public final class SoundCommandQueue {
                         soundIdsByHash.put(fullHash, colonId);
                         nextHashes.add(colonHash);
                         nextHashes.add(fullHash);
+                        nextIds.add(colonId);
+                        nextIds.add(fullKey);
                         added++;
                     }
                     byte[] soundsJson = pack.getResource(ns, "sounds.json");
@@ -2122,6 +2128,7 @@ public final class SoundCommandQueue {
                                 Long eventHash = Long.valueOf(Xxh64.hash(eventId));
                                 soundIdsByHash.put(eventHash, eventId);
                                 nextHashes.add(eventHash);
+                                nextIds.add(eventId);
                                 added++;
                             }
                         }
@@ -2133,6 +2140,20 @@ public final class SoundCommandQueue {
                         : indexedPackHashes.put(pack, nextHashes);
                 if (previous != null) {
                     affected.addAll(previous);
+                }
+                Set<String> affectedIds = new HashSet<String>(nextIds);
+                Set<String> previousIds = nextIds.isEmpty()
+                        ? indexedPackIds.remove(pack)
+                        : indexedPackIds.put(pack, nextIds);
+                if (previousIds != null) {
+                    affectedIds.addAll(previousIds);
+                }
+                if (openAlPool != null && !affectedIds.isEmpty()) {
+                    for (Map.Entry<Long, String> entry : soundIdsByHash.entrySet()) {
+                        if (affectedIds.contains(entry.getValue())) {
+                            affected.add(entry.getKey());
+                        }
+                    }
                 }
             }
             if (openAlPool != null && !affected.isEmpty()) {
@@ -2390,11 +2411,10 @@ public final class SoundCommandQueue {
                     return played;
                 }
             }
-            PcmAudio pcm = resolvePcmAudio(cmd.soundHash);
-            if (pcm == null) {
-                return DispatchResult.FAILED;
-            }
-            return openAlPool.play(cmd, pcm);
+            logWarn(diag, "SOUND_OGG_RETRY_EXHAUSTED",
+                    "Concurrent buffer invalidation exhausted retries for asset=0x"
+                            + Long.toHexString(cmd.soundHash));
+            return DispatchResult.FAILED;
         }
 
         private String resolveSoundId(long soundHash, Object soundManager) {

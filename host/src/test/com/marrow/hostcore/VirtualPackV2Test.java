@@ -6136,6 +6136,52 @@ public final class VirtualPackV2Test {
             "isSafeVanillaServerData rejects quilt:load_conditions");
         check(VirtualPackV2.isSafeVanillaServerData("data/demo/recipe/plain.json", plainRecipe.getBytes(StandardCharsets.UTF_8)),
             "isSafeVanillaServerData accepts plain recipe");
+
+        // Conditional vanilla (minecraft:) recipe overrides defer only on root load conditions,
+        // preserving ordinary custom overrides and keeping raw bytes in getRaw().
+        String mcCustomOverride = "{\"type\":\"demo:custom_override\",\"ingredients\":[\"demo:unregistered\"]}";
+        VfsSection mcSlot = buildVfs(
+            entry("data/minecraft/recipe/fab_override.json", fabRecipe),
+            entry("data/minecraft/recipe/quilt_override.json", quiltRecipe),
+            entry("data/minecraft/recipes/fab_old_override.json", fabPlural),
+            entry("data/minecraft/recipe/plain_override.json", plainRecipe),
+            entry("data/minecraft/recipe/custom_override.json", mcCustomOverride),
+            entry("data/minecraft/recipe/nested_override.json", nestedCustomData)
+        );
+        VirtualPackV2 vpMc = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpMc.mountSlot(0, mcSlot.vfs, mcSlot.arena);
+
+        String[] mcDeferred = {
+            "recipe/fab_override.json",
+            "recipe/quilt_override.json",
+            "recipes/fab_old_override.json"
+        };
+        for (String rel : mcDeferred) {
+            check(vpMc.getResource(true, "minecraft", rel) == null, "minecraft conditional recipe deferred: " + rel);
+            check(!vpMc.resourceExists(true, "minecraft", rel), "minecraft conditional recipe hidden: " + rel);
+            check(vpMc.getRaw("data/minecraft/" + rel) != null, "minecraft conditional recipe kept in getRaw: " + rel);
+        }
+        checkStr(fabRecipe, vpMc.getRaw("data/minecraft/recipe/fab_override.json"), "minecraft fabric raw bytes intact");
+        checkStr(quiltRecipe, vpMc.getRaw("data/minecraft/recipe/quilt_override.json"), "minecraft quilt raw bytes intact");
+        checkStr(plainRecipe, vpMc.getResource(true, "minecraft", "recipe/plain_override.json"), "minecraft plain override served");
+        checkStr(mcCustomOverride, vpMc.getResource(true, "minecraft", "recipe/custom_override.json"), "minecraft custom override stays exempt");
+        checkStr(nestedCustomData, vpMc.getResource(true, "minecraft", "recipe/nested_override.json"), "minecraft nested custom_data allowed");
+        checkEq(3, vpMc.deferredServerDataCount(), "3 minecraft conditional recipes deferred");
+        checkEq(
+            Arrays.asList("recipe/custom_override.json", "recipe/nested_override.json", "recipe/plain_override.json"),
+            vpMc.listPaths(true, "minecraft", "recipe/"),
+            "minecraft listPaths omits deferred conditional overrides"
+        );
+        check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/recipe/fab_override.json", fabRecipe.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData rejects minecraft fabric:load_conditions");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/recipe/quilt_override.json", quiltRecipe.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData rejects minecraft quilt:load_conditions");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/recipes/fab_old_override.json", fabPlural.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData rejects minecraft plural fabric:load_conditions");
+        check(VirtualPackV2.isSafeVanillaServerData("data/minecraft/recipe/custom_override.json", mcCustomOverride.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData preserves minecraft custom override");
+        check(VirtualPackV2.isSafeVanillaServerData("data/minecraft/recipe/nested_override.json", nestedCustomData.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData preserves minecraft nested custom_data");
     }
 
     private static void testLegacy17TextureListingMcmetaIsolation() {
@@ -6199,6 +6245,53 @@ public final class VirtualPackV2Test {
         vp21.mountSlot(1, slot1.vfs, slot1.arena);
         check(vp21.listPaths(false, "demo", "textures/items/").contains("textures/items/a.png.mcmeta"),
             "1.21.1 listPaths keeps independent slot1 mcmeta");
+
+        // 1.7.10 listResources must resolve plural PNGs through the same winning-slot target as
+        // direct lookup and .png.mcmeta when slot 0 provides the singular texture and slot 1 the plural.
+        VfsSection singSlot0 = buildVfs(
+            entry("assets/demo/textures/item/gem.png", "s0-gem-png"),
+            entry("assets/demo/textures/item/gem.png.mcmeta", "s0-gem-meta"),
+            entry("assets/demo/textures/block/ore.png", "s0-ore-png")
+        );
+        VfsSection plurSlot1 = buildVfs(
+            entry("assets/demo/textures/items/gem.png", "s1-gem-png"),
+            entry("assets/demo/textures/items/gem.png.mcmeta", "s1-gem-meta"),
+            entry("assets/demo/textures/blocks/ore.png", "s1-ore-png"),
+            entry("assets/demo/textures/blocks/ore.png.mcmeta", "s1-ore-meta")
+        );
+        VirtualPackV2 vp17Cross = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17Cross.mountSlot(0, singSlot0.vfs, singSlot0.arena);
+        vp17Cross.mountSlot(1, plurSlot1.vfs, plurSlot1.arena);
+
+        checkStr("s0-gem-png", vp17Cross.getResource(false, "demo", "textures/items/gem.png"), "direct plural gem png picks slot0 singular");
+        checkStr("s0-gem-meta", vp17Cross.getResource(false, "demo", "textures/items/gem.png.mcmeta"), "direct plural gem meta picks slot0 singular");
+        checkStr("s0-ore-png", vp17Cross.getResource(false, "demo", "textures/blocks/ore.png"), "direct plural ore png picks slot0 singular");
+        check(vp17Cross.getResource(false, "demo", "textures/blocks/ore.png.mcmeta") == null, "direct plural ore meta omits slot1 sidecar");
+
+        final Map<String, String> crossListed = new LinkedHashMap<String, String>();
+        vp17Cross.listResources(false, "demo", "textures/", new BiConsumer<String, byte[]>() {
+            @Override public void accept(String rel, byte[] data) {
+                crossListed.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq("s0-gem-png", crossListed.get("textures/items/gem.png"), "listResources emits slot0 singular gem png for plural path");
+        checkEq("s0-gem-meta", crossListed.get("textures/items/gem.png.mcmeta"), "listResources emits slot0 singular gem meta for plural path");
+        checkEq("s0-ore-png", crossListed.get("textures/blocks/ore.png"), "listResources emits slot0 singular ore png for plural path");
+        check(!crossListed.containsKey("textures/blocks/ore.png.mcmeta"), "listResources omits slot1 ore meta when slot0 singular is static");
+        checkEq(new ArrayList<String>(crossListed.keySet()), vp17Cross.listPaths(false, "demo", "textures/"),
+            "1.7.10 cross-slot listPaths matches listResources keys");
+
+        VirtualPackV2 vp21Cross = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21Cross.mountSlot(0, singSlot0.vfs, singSlot0.arena);
+        vp21Cross.mountSlot(1, plurSlot1.vfs, plurSlot1.arena);
+        final Map<String, String> crossListed21 = new LinkedHashMap<String, String>();
+        vp21Cross.listResources(false, "demo", "textures/items/", new BiConsumer<String, byte[]>() {
+            @Override public void accept(String rel, byte[] data) {
+                crossListed21.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq("s1-gem-png", crossListed21.get("textures/items/gem.png"), "1.21.1 listResources keeps slot1 plural gem png");
+        checkEq("s1-gem-meta", crossListed21.get("textures/items/gem.png.mcmeta"), "1.21.1 listResources keeps slot1 plural gem meta");
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {

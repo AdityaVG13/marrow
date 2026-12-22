@@ -134,6 +134,7 @@ public final class VirtualPackV2 {
     private static final int SD_KIND_RECIPE = 1;
     private static final int SD_KIND_ADVANCEMENT = 2;
     private static final int SD_KIND_LOOT_TABLE = 3;
+    private static final int SD_KIND_MINECRAFT_RECIPE = 4;
     private static final int WG_KIND_NONE = 0;
     private static final int WG_KIND_CONFIGURED = 1;
     private static final int WG_KIND_PLACED = 2;
@@ -1367,6 +1368,9 @@ public final class VirtualPackV2 {
                 String basePngPath = rel.substring(0, rel.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
                 data = readLegacyTextureHitBytes(target, true);
+            } else if (legacyTex && isLegacyPluralTexturePng(rel)) {
+                LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, rel);
+                data = readLegacyTextureHitBytes(target, false);
             } else {
                 data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
                 if (data != null) {
@@ -1782,7 +1786,7 @@ public final class VirtualPackV2 {
             // generated #marrow:enchantable/mask_XX tags without requiring an explicit tag file.
             Set<String> vfsItemTags = mcVersion >= HostAbi.MC_26_1_2 ? collectVfsItemTags(serverMap) : null;
 
-            // Evaluate non-minecraft recipe/advancement/loot_table JSON payloads against the winning slot.
+            // Evaluate recipe/advancement/loot_table JSON payloads against the winning slot (root load conditions only for minecraft recipes).
             Iterator<Map.Entry<String, TreeSet<String>>> nsIt = serverMap.entrySet().iterator();
             while (nsIt.hasNext()) {
                 Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
@@ -1812,7 +1816,7 @@ public final class VirtualPackV2 {
                         }
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
-                        if (kind == SD_KIND_RECIPE) {
+                        if (kind == SD_KIND_RECIPE || kind == SD_KIND_MINECRAFT_RECIPE) {
                             deferredRecipe++;
                         } else if (kind == SD_KIND_ADVANCEMENT) {
                             deferredAdvancement++;
@@ -2538,7 +2542,13 @@ public final class VirtualPackV2 {
     }
 
     private static int classifyServerDataEntry(String namespace, String rel) {
-        if (NS_MINECRAFT.equals(namespace) || rel == null || !rel.endsWith(SFX_JSON)) {
+        if (rel == null || !rel.endsWith(SFX_JSON)) {
+            return SD_KIND_NONE;
+        }
+        if (NS_MINECRAFT.equals(namespace)) {
+            if (rel.startsWith(PFX_RECIPE) || rel.startsWith(PFX_RECIPES)) {
+                return SD_KIND_MINECRAFT_RECIPE;
+            }
             return SD_KIND_NONE;
         }
         if (rel.startsWith(PFX_RECIPE) || rel.startsWith(PFX_RECIPES)) {
@@ -2672,6 +2682,9 @@ public final class VirtualPackV2 {
             return true;
         }
         JsonObj root = (JsonObj) parsed;
+        if (kind == SD_KIND_MINECRAFT_RECIPE) {
+            return hasRootLoadConditions(root);
+        }
         if (containsLoaderPrefixedKey(root, null, 0)) {
             return true;
         }
@@ -2693,6 +2706,11 @@ public final class VirtualPackV2 {
         return false;
     }
 
+    private static boolean hasRootLoadConditions(JsonObj root) {
+        return root.fields.containsKey(KEY_FABRIC_LOAD_CONDITIONS)
+            || root.fields.containsKey(KEY_QUILT_LOAD_CONDITIONS);
+    }
+
     private static boolean shouldDeferRecipe(
         JsonObj root,
         int mcVersion,
@@ -2700,8 +2718,7 @@ public final class VirtualPackV2 {
         Set<String> knownItemNamespaces,
         Set<String> vfsItemTags
     ) {
-        if (root.fields.containsKey(KEY_FABRIC_LOAD_CONDITIONS)
-            || root.fields.containsKey(KEY_QUILT_LOAD_CONDITIONS)) {
+        if (hasRootLoadConditions(root)) {
             return true;
         }
         if (isNonMinecraftNamespaced(root.getString("type"))) {

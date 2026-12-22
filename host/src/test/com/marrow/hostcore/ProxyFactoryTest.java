@@ -8275,6 +8275,8 @@ public final class ProxyFactoryTest {
         int nextSourceId = 1;
         int nextBufferId = 1;
         int genBufferCalls;
+        int failNextDeleteBufferCalls;
+        int failDeleteBufferId;
         final Set<Integer> liveBuffers = new LinkedHashSet<Integer>();
         final Set<Integer> deletedBuffers = new LinkedHashSet<Integer>();
         final Map<Integer, byte[]> uploadedByBuffer = new HashMap<Integer, byte[]>();
@@ -8313,6 +8315,13 @@ public final class ProxyFactoryTest {
 
         @Override public void deleteBuffer(int buffer) {
             requireCtx();
+            if (failDeleteBufferId != 0 && failDeleteBufferId == buffer) {
+                throw new RuntimeException("transient deleteBuffer failure for " + buffer);
+            }
+            if (failNextDeleteBufferCalls > 0) {
+                failNextDeleteBufferCalls--;
+                throw new RuntimeException("transient deleteBuffer failure");
+            }
             for (Integer attached : sourceBuffer.values()) {
                 if (attached.intValue() == buffer) {
                     throw new AssertionError("deleted buffer " + buffer + " while still attached");
@@ -8583,5 +8592,150 @@ public final class ProxyFactoryTest {
         packDisp.dispatch(oggCmd(humHash, 11L, true));
         check(alPack.deletedBuffers.contains(Integer.valueOf(humBuf1)), "humBuf1 deleted after voice 11 stops");
         packDisp.shutdown();
+
+        // 6. Retry exhaustion returns FAILED without uploading or caching a stale decode.
+        RecordingOpenAlBackend alRetry = new RecordingOpenAlBackend();
+        final SoundCommandQueue.MinecraftSoundDispatcher retryDisp =
+                SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(alRetry, null);
+        SoundCommandQueue.OpenAlSourcePool retryPool = retryDisp.getOpenAlPool();
+        final long exhaustHash = Xxh64.hash("demo:sounds/exhaust.ogg");
+        final long unrelatedHash = Xxh64.hash("demo:sounds/unrelated.ogg");
+        final byte[] staleExhaust = new byte[] { 91, 92 };
+        final byte[] freshExhaust = new byte[] { 93, 94 };
+        final AtomicInteger resolveCalls = new AtomicInteger();
+        retryDisp.setPcmAssetResolver(new SoundCommandQueue.PcmAssetResolver() {
+            @Override public SoundCommandQueue.PcmAudio resolvePcm(long assetHash, String resolvedId) {
+                if (assetHash == exhaustHash) {
+                    int call = resolveCalls.incrementAndGet();
+                    if (call < 4) {
+                        retryDisp.registerPcmAsset(unrelatedHash,
+                                SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { (byte) call }));
+                    } else {
+                        retryDisp.registerPcmAsset(exhaustHash,
+                                SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, freshExhaust));
+                    }
+                    return SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, staleExhaust);
+                }
+                return null;
+            }
+        });
+        int genBeforeExhaust = alRetry.genBufferCalls;
+        eqResult(SoundCommandQueue.DispatchResult.FAILED,
+                retryDisp.dispatch(oggCmd(exhaustHash, 20L, false)),
+                "retry exhaustion returns FAILED");
+        eq(4, resolveCalls.get(), "exactly 4 guarded resolution attempts ran");
+        eq(genBeforeExhaust, alRetry.genBufferCalls, "retry exhaustion does not allocate a buffer");
+        check(!retryPool.hasCachedBuffer(exhaustHash), "retry exhaustion does not cache stale audio");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED,
+                retryDisp.dispatch(oggCmd(exhaustHash, 21L, false)),
+                "subsequent play after contention succeeds with fresh audio");
+        int freshBuf = alRetry.nextBufferId - 1;
+        check(Arrays.equals(freshExhaust, alRetry.uploadedByBuffer.get(Integer.valueOf(freshBuf))),
+                "subsequent play uploads fresh bytes instead of stale");
+        retryDisp.shutdown();
+
+        // 7. indexVirtualPack invalidates explicit sound hash aliases for replaced and removed pack paths.
+        VirtualPackV2 vpAlias = new VirtualPackV2(MC_26_1_2);
+        byte[][] aliasV1 = buildSimpleVfsPair(
+                new String[] { "assets/demo/sounds/hum.ogg", "assets/demo/sounds/gone.ogg" },
+                new String[] { "av1", "ag1" });
+        vpAlias.mountSlot(0, aliasV1[0], aliasV1[1]);
+        RecordingOpenAlBackend alAlias = new RecordingOpenAlBackend();
+        SoundCommandQueue.MinecraftSoundDispatcher aliasDisp = SoundCommandQueue.MinecraftSoundDispatcher.bind(
+                SymbolTable.identity(MC_26_1_2), ProxyFactoryTest.class.getClassLoader(),
+                MethodHandles.publicLookup(), null, vpAlias, alAlias, null);
+        aliasDisp.setOggDecoder(new SoundCommandQueue.OggDecoder() {
+            @Override public SoundCommandQueue.PcmAudio decode(byte[] encodedBytes) {
+                return SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, encodedBytes);
+            }
+        });
+        long aliasHum = 42L;
+        long aliasHumFull = 43L;
+        long aliasGone = 44L;
+        long aliasStay = 45L;
+        aliasDisp.registerSoundId(aliasHum, "demo:sounds/hum.ogg");
+        aliasDisp.registerSoundId(aliasHumFull, "assets/demo/sounds/hum.ogg");
+        aliasDisp.registerSoundId(aliasGone, "demo:sounds/gone.ogg");
+        aliasDisp.registerSoundId(aliasStay, "other:sounds/stay.ogg");
+        aliasDisp.registerPcmAsset(aliasStay, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 7, 8 }));
+
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, aliasDisp.dispatch(oggCmd(aliasHum, 30L, false)), "play alias hum v1");
+        int aliasHumBuf1 = alAlias.nextBufferId - 1;
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, aliasDisp.dispatch(oggCmd(aliasHumFull, 31L, false)), "play alias full hum v1");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, aliasDisp.dispatch(oggCmd(aliasGone, 32L, false)), "play alias gone v1");
+        aliasDisp.dispatch(oggCmd(aliasGone, 32L, true));
+        int aliasGoneBuf = alAlias.nextBufferId - 1;
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, aliasDisp.dispatch(oggCmd(aliasStay, 33L, false)), "play alias stay");
+
+        byte[][] aliasV2 = buildSimpleVfsPair(
+                new String[] { "assets/demo/sounds/hum.ogg" },
+                new String[] { "av2" });
+        vpAlias.mountSlot(0, aliasV2[0], aliasV2[1]);
+        aliasDisp.indexVirtualPack(vpAlias);
+
+        SoundCommandQueue.OpenAlSourcePool aliasPool = aliasDisp.getOpenAlPool();
+        check(!aliasPool.hasCachedBuffer(aliasHum), "colon alias invalidated on pack reload");
+        check(!aliasPool.hasCachedBuffer(aliasHumFull), "assets-prefixed alias invalidated on pack reload");
+        check(!aliasPool.hasCachedBuffer(aliasGone), "removed pack path alias invalidated on pack reload");
+        check(alAlias.deletedBuffers.contains(Integer.valueOf(aliasGoneBuf)), "stopped removed alias buffer deleted");
+        check(aliasPool.hasCachedBuffer(aliasStay), "unrelated alias stays cached across pack reload");
+        eqResult(SoundCommandQueue.DispatchResult.FAILED, aliasDisp.dispatch(oggCmd(aliasGone, 34L, false)),
+                "removed alias does not replay stale buffer");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, aliasDisp.dispatch(oggCmd(aliasHum, 35L, false)), "play alias hum v2");
+        int aliasHumBuf2 = alAlias.nextBufferId - 1;
+        check(Arrays.equals("av2".getBytes(StandardCharsets.UTF_8), alAlias.uploadedByBuffer.get(Integer.valueOf(aliasHumBuf2))),
+                "alias hum v2 plays replacement bytes");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, aliasDisp.dispatch(oggCmd(aliasHumFull, 36L, false)), "play alias full hum v2");
+        int aliasHumFullBuf2 = alAlias.nextBufferId - 1;
+        check(Arrays.equals("av2".getBytes(StandardCharsets.UTF_8), alAlias.uploadedByBuffer.get(Integer.valueOf(aliasHumFullBuf2))),
+                "alias full hum v2 plays replacement bytes");
+        aliasDisp.dispatch(oggCmd(aliasHum, 30L, true));
+        check(alAlias.deletedBuffers.contains(Integer.valueOf(aliasHumBuf1)), "previous alias buffer deleted once voice stops");
+        aliasDisp.shutdown();
+
+        // 8. Transient deleteBuffer failure retains pending buffer ID for subsequent flush and shutdown.
+        RecordingOpenAlBackend alDel = new RecordingOpenAlBackend();
+        SoundCommandQueue.MinecraftSoundDispatcher delDisp =
+                SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(alDel, null);
+        SoundCommandQueue.OpenAlSourcePool delPool = delDisp.getOpenAlPool();
+        long delHashA = Xxh64.hash("demo:sounds/del_a.ogg");
+        long delHashB = Xxh64.hash("demo:sounds/del_b.ogg");
+        delDisp.registerPcmAsset(delHashA, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 1 }));
+        delDisp.registerPcmAsset(delHashB, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 2 }));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, delDisp.dispatch(oggCmd(delHashA, 40L, false)), "play delA");
+        int delBufA = alDel.nextBufferId - 1;
+        delDisp.dispatch(oggCmd(delHashA, 40L, true));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, delDisp.dispatch(oggCmd(delHashB, 41L, false)), "play delB");
+        int delBufB = alDel.nextBufferId - 1;
+        delDisp.dispatch(oggCmd(delHashB, 41L, true));
+
+        alDel.failNextDeleteBufferCalls = 1;
+        delDisp.registerPcmAsset(delHashA, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 3 }));
+        check(!delPool.hasCachedBuffer(delHashA), "delA evicted from cache despite transient delete failure");
+        eq(1, delPool.pendingDeleteBufferCount(), "failed delete retains delBufA in pendingDeleteBuffers");
+        check(alDel.liveBuffers.contains(Integer.valueOf(delBufA)), "delBufA still live after failed delete");
+        check(!alDel.deletedBuffers.contains(Integer.valueOf(delBufA)), "delBufA not marked deleted after failed delete");
+
+        delDisp.reclaimStoppedSources();
+        eq(0, delPool.pendingDeleteBufferCount(), "subsequent flush removes delBufA once deletion succeeds");
+        check(alDel.deletedBuffers.contains(Integer.valueOf(delBufA)), "delBufA deleted on retry flush");
+
+        // Also verify shutdown frees a buffer whose prior flush failed while letting siblings flush normally.
+        delDisp.registerPcmAsset(delHashA, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 4 }));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, delDisp.dispatch(oggCmd(delHashA, 42L, false)), "play delA v2");
+        int delBufA2 = alDel.nextBufferId - 1;
+        delDisp.dispatch(oggCmd(delHashA, 42L, true));
+
+        alDel.failDeleteBufferId = delBufA2;
+        delDisp.registerPcmAsset(delHashA, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 5 }));
+        delDisp.registerPcmAsset(delHashB, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 6 }));
+        check(alDel.deletedBuffers.contains(Integer.valueOf(delBufB)), "sibling delBufB still deleted during partial failure");
+        check(!alDel.deletedBuffers.contains(Integer.valueOf(delBufA2)), "delBufA2 retained while failing");
+        eq(1, delPool.pendingDeleteBufferCount(), "only delBufA2 remains pending");
+        alDel.failDeleteBufferId = 0;
+        delDisp.shutdown();
+        check(alDel.deletedBuffers.contains(Integer.valueOf(delBufA2)), "shutdown frees retained delBufA2");
+        eq(0, delPool.pendingDeleteBufferCount(), "pending deletes empty after shutdown");
+        check(alDel.liveBuffers.isEmpty(), "no live buffers leaked after shutdown");
     }
 }
