@@ -1,0 +1,718 @@
+namespace jei
+
+// Tests for `mods/jei/gui.blood` covering all 5 Minecraft-native 9-slice screens
+// in Light and Dark mode, `radius_px == 0`, integer pixel snapping, hidden-by-default
+// utility toolbar (0 instances), gold search highlight border, and semantic UiNodes.
+
+priv fn jgt_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn jgt_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(jgt_read_u32_le(raw, off))
+}
+
+priv fn jgt_inst_rgba(raw: [u8], idx: u64) -> u32 {
+    ui.unpack_rgba_le(jgt_read_u32_le(raw, idx * ui.UI_INSTANCE_BYTES + 24u64))
+}
+
+priv fn jgt_inst_radius(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn jgt_inst_flags(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 31u64]
+}
+
+priv fn jgt_inst_w(raw: [u8], idx: u64) -> f32 {
+    jgt_read_f32_le(raw, idx * ui.UI_INSTANCE_BYTES + 8u64)
+}
+
+priv fn jgt_inst_h(raw: [u8], idx: u64) -> f32 {
+    jgt_read_f32_le(raw, idx * ui.UI_INSTANCE_BYTES + 12u64)
+}
+
+priv fn jgt_assert_all_sharp(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    assert raw.len() == n * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < n {
+        assert jgt_inst_radius(raw, i) == 0u8
+        let x: f32 = jgt_read_f32_le(raw, i * ui.UI_INSTANCE_BYTES)
+        let y: f32 = jgt_read_f32_le(raw, i * ui.UI_INSTANCE_BYTES + 4u64)
+        assert std.f32.is_finite(x)
+        assert std.f32.is_finite(y)
+        assert std.f32.abs(x - std.f32.round(x)) <= 0.0001f32
+        assert std.f32.abs(y - std.f32.round(y)) <= 0.0001f32
+        i += 1u64
+    }
+}
+
+priv fn jgt_has_border_color(ctx: ui.UiContext, rgba: u32) -> bool {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if jgt_inst_rgba(raw, i) == rgba && (jgt_inst_flags(raw, i) & ui.FLAG_BORDER) != 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jgt_find_node(ctx: ui.UiContext, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn jgt_has_node(ctx: ui.UiContext, id: str) -> bool {
+    jgt_find_node(ctx, id) is .Some(_)
+}
+
+priv fn jgt_node_label(ctx: ui.UiContext, id: str) -> str {
+    match jgt_find_node(ctx, id) {
+        .Some(i) => ctx.nodes[i].label.clone(),
+        .None => "",
+    }
+}
+
+priv fn jgt_node_role(ctx: ui.UiContext, id: str) -> Option<marrow.UiRole> {
+    match jgt_find_node(ctx, id) {
+        .Some(i) => .Some(ctx.nodes[i].role),
+        .None => .None,
+    }
+}
+
+priv fn jgt_node_checked(ctx: ui.UiContext, id: str) -> bool {
+    match jgt_find_node(ctx, id) {
+        .Some(i) => ctx.nodes[i].checked,
+        .None => false,
+    }
+}
+
+priv fn jgt_themes() -> [theme.ThemeMode; 2] {
+    [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+}
+
+priv fn jgt_begin(w: i32, h: i32, mx: f32, my: f32, clicked: bool) -> ui.UiContext {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, w, h, 1.0f32, mx, my, clicked, clicked, 0.0f32)
+    ui.set_owner_mod(mut ctx, "jei")
+    ctx
+}
+
+priv fn jgt_sample_catalog_items() -> Vec<JeiCatalogItem> {
+    let items: Vec<JeiCatalogItem> = Vec.with_capacity<JeiCatalogItem>(200u64)
+    items.push(JeiCatalogItem {
+        key: 100u64
+        label: "Wool"
+        mod_name: "Minecraft"
+        tooltip_detail: "16 dyed colors"
+        group_count: 16u32
+        group_expanded: false
+    })
+    let i: u64 = 1u64
+    while i < 200u64 {
+        items.push(JeiCatalogItem {
+            key: 100u64 + i
+            label: "Iron Ingot"
+            mod_name: "Minecraft"
+            tooltip_detail: ""
+            group_count: 1u32
+            group_expanded: false
+        })
+        i += 1u64
+    }
+    items
+}
+
+priv fn jgt_sample_bookmark_view() -> JeiBookmarkView {
+    let view: JeiBookmarkView = JeiBookmarkView.new()
+    let g0_items: Vec<JeiBookmarkItem> = Vec.new<JeiBookmarkItem>()
+    g0_items.push(JeiBookmarkItem {
+        key: 11u64
+        label: "Piston"
+        count: 4i64
+        multiplier: 16u32
+        has_recipe: true
+        missing_count: 2i64
+    })
+    g0_items.push(JeiBookmarkItem {
+        key: 12u64
+        label: "Hopper"
+        count: 1i64
+        multiplier: 64u32
+        has_recipe: false
+        missing_count: 0i64
+    })
+    let g1_items: Vec<JeiBookmarkItem> = Vec.new<JeiBookmarkItem>()
+    g1_items.push(JeiBookmarkItem {
+        key: 13u64
+        label: "Hidden Gear"
+        count: 8i64
+        multiplier: 1u32
+        has_recipe: true
+        missing_count: 0i64
+    })
+    view.groups.push(JeiBookmarkGroup {
+        name: "Base"
+        collapsed: false
+        items: move g0_items
+    })
+    view.groups.push(JeiBookmarkGroup {
+        name: "Power"
+        collapsed: true
+        items: move g1_items
+    })
+    view.subtotals.push(JeiBaseSubtotal {
+        key: 1u64
+        label: "Iron Ingot"
+        needed: 320i64
+        have: 400i64
+    })
+    view.subtotals.push(JeiBaseSubtotal {
+        key: 2u64
+        label: "Redstone"
+        needed: 64i64
+        have: 12i64
+    })
+    view.total_energy_fe = 24000i64
+    view
+}
+
+priv fn jgt_sample_recipe_view(cat: JeiGuiCategory) -> JeiRecipeModalView {
+    let view: JeiRecipeModalView = JeiRecipeModalView.new()
+    view.active_category = cat
+    view.recipe_index = 0u32
+    view.recipe_count = 5u32
+    view.is_favorite = true
+    view.transfer_enabled = true
+    view.transfer_missing = 2u32
+    view.energy_cost = 1200i64
+    view.energy_cap = 4000i64
+    view.inputs.push(JeiRecipeSlot {
+        key: 21u64
+        label: "Iron Ingot"
+        count: 1i64
+        reusable: false
+        chance_bps: 10000u16
+    })
+    view.inputs.push(JeiRecipeSlot {
+        key: 22u64
+        label: "Hammer"
+        count: 1i64
+        reusable: true
+        chance_bps: 10000u16
+    })
+    view.outputs.push(JeiRecipeSlot {
+        key: 23u64
+        label: "Iron Plate"
+        count: 2i64
+        reusable: false
+        chance_bps: 2500u16
+    })
+    view.input_tank = JeiRecipeTank {
+        label: "Water"
+        amount_mb: 500i64
+        capacity_mb: 1000i64
+        color_rgba: 0x3B82F6FFu32
+    }
+    view.output_tank = JeiRecipeTank {
+        label: "Steam"
+        amount_mb: 750i64
+        capacity_mb: 1000i64
+        color_rgba: 0xCBD5E1FFu32
+    }
+    view
+}
+
+test "jei gui ingredient overlay carves around exclusion, paginates, and highlights gold" {
+    let modes: [theme.ThemeMode; 2] = jgt_themes()
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+
+        // Inactive highlight mode: no gold 0xF5D042FF border
+        let ctx: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+        // Register a central container exclusion that nudges the right overlay
+        let center_ex: marrow.Rect = marrow.rect(200.0f32, 80.0f32, 320.0f32, 166.0f32)
+        ui.register_exclusion(mut ctx, center_ex)
+
+        let view: JeiOverlayView = JeiOverlayView.new()
+        view.max_width = 180.0f32
+        view.page = 0u32
+        view.total_items = 420u64
+        view.highlight_active = false
+        view.items = jgt_sample_catalog_items()
+
+        let act: JeiOverlayAction = render_ingredient_overlay(mut ctx, th, view)
+        assert act.panel_rect.w > 0.0f32
+        assert act.panel_rect.x >= center_ex.x + center_ex.w
+        assert act.page_size > 0u32
+        assert act.total_pages >= 1u32
+        // O(1) pagination: only slots fitting on one page exist as semantic nodes
+        assert jgt_has_node(ctx, "mod:jei/jei.overlay")
+        assert jgt_has_node(ctx, "mod:jei/jei.overlay.prev")
+        assert jgt_has_node(ctx, "mod:jei/jei.overlay.next")
+        assert jgt_has_node(ctx, "mod:jei/jei.overlay.page")
+        assert jgt_has_node(ctx, "mod:jei/jei.search")
+        assert jgt_node_role(ctx, "mod:jei/jei.search") == .Some(marrow.UiRole.Input)
+        assert !jgt_node_checked(ctx, "mod:jei/jei.search")
+        assert jgt_node_label(ctx, "mod:jei/jei.slot.0") == "Wool [16]"
+        assert !jgt_has_node(ctx, "mod:jei/jei.slot.250")
+
+        jgt_assert_all_sharp(mut ctx)
+        assert !jgt_has_border_color(ctx, JEI_GUI_HIGHLIGHT_GOLD)
+
+        // Active highlight mode: emits gold 0xF5D042FF border
+        let ctx_hl: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+        let view_hl: JeiOverlayView = JeiOverlayView.new()
+        view_hl.search_query = "@mekanism"
+        view_hl.highlight_active = true
+        view_hl.items = jgt_sample_catalog_items()
+        let act_hl: JeiOverlayAction = render_ingredient_overlay(mut ctx_hl, th, view_hl)
+        assert act_hl.search_query == "@mekanism"
+        assert jgt_node_checked(ctx_hl, "mod:jei/jei.search")
+        jgt_assert_all_sharp(mut ctx_hl)
+        assert jgt_has_border_color(ctx_hl, JEI_GUI_HIGHLIGHT_GOLD)
+
+        // Hover collapsible slot emits tooltip on LAYER_TOOLTIP
+        let slot_bounds: Option<marrow.Rect> = ui.find_node_bounds(ctx_hl, "mod:jei/jei.slot.0")
+        assert slot_bounds is .Some(_)
+        if slot_bounds is .Some(sr) {
+            let ctx_hov: ui.UiContext = jgt_begin(640i32, 360i32, sr.x + 4.0f32, sr.y + 4.0f32, false)
+            let view_hov: JeiOverlayView = JeiOverlayView.new()
+            view_hov.items = jgt_sample_catalog_items()
+            let act_hov: JeiOverlayAction = render_ingredient_overlay(mut ctx_hov, th, view_hov)
+            assert act_hov.hovered_key == 100u64
+            assert ui.layer_inst_count(ctx_hov, ui.LAYER_TOOLTIP) > 0u32
+            jgt_assert_all_sharp(mut ctx_hov)
+        }
+
+        // Hidden ingredient overlay emits 0 instances and 0 nodes
+        let ctx_off: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+        let view_off: JeiOverlayView = JeiOverlayView.new()
+        view_off.visible = false
+        let act_off: JeiOverlayAction = render_ingredient_overlay(mut ctx_off, th, view_off)
+        assert act_off.panel_rect.w == 0.0f32
+        assert ctx_off.inst_count == 0u32
+        assert ctx_off.nodes.len() == 0u64
+
+        mi += 1u64
+    }
+    assert mi == 2u64
+}
+
+test "jei gui bookmark overlay renders tabs, collapsible folders, multiplier badges, and subtotals" {
+    assert next_bookmark_multiplier(1u32) == 16u32
+    assert next_bookmark_multiplier(16u32) == 64u32
+    assert next_bookmark_multiplier(64u32) == 1u32
+
+    let modes: [theme.ThemeMode; 2] = jgt_themes()
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let ctx: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+        // Left-top exclusion nudges or shrinks left panel cleanly
+        let top_ex: marrow.Rect = marrow.rect(4.0f32, 4.0f32, 160.0f32, 60.0f32)
+        ui.register_exclusion(mut ctx, top_ex)
+
+        let view: JeiBookmarkView = jgt_sample_bookmark_view()
+        let act: JeiBookmarkAction = render_bookmark_overlay(mut ctx, th, view)
+        assert act.panel_rect.w > 0.0f32
+        assert act.panel_rect.y >= top_ex.y + top_ex.h
+
+        assert jgt_has_node(ctx, "mod:jei/jei.bookmarks")
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.tab.0")
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.tab.1")
+        assert jgt_node_role(ctx, "mod:jei/jei.bm.tab.0") == .Some(marrow.UiRole.Tab)
+        assert jgt_node_label(ctx, "mod:jei/jei.bm.tab.0") == "Base"
+        assert jgt_node_label(ctx, "mod:jei/jei.bm.tab.1") == "Power"
+
+        // Group 0 is expanded; its items and multiplier badges are present
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.folder.0")
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.item.0.0")
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.item.0.1")
+        assert jgt_node_label(ctx, "mod:jei/jei.bm.mult.0.0") == "[×16]"
+        assert jgt_node_label(ctx, "mod:jei/jei.bm.mult.0.1") == "[×64]"
+
+        // Group 1 is collapsed; its child item is hidden
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.folder.1")
+        assert !jgt_has_node(ctx, "mod:jei/jei.bm.item.1.0")
+
+        // Base-ingredient calculator subtotal footer
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.footer.title")
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.sub.0")
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.sub.1")
+        assert jgt_node_checked(ctx, "mod:jei/jei.bm.sub.0")
+        assert !jgt_node_checked(ctx, "mod:jei/jei.bm.sub.1")
+        assert jgt_has_node(ctx, "mod:jei/jei.bm.footer.energy")
+
+        jgt_assert_all_sharp(mut ctx)
+        assert ctx.inst_count > 0u32
+        mi += 1u64
+    }
+    assert mi == 2u64
+}
+
+test "jei gui recipe modal renders all 7 categories, slots, favorite, and transfer in light and dark" {
+    let cats: [JeiGuiCategory; 7] = [
+        JeiGuiCategory.Crafting,
+        JeiGuiCategory.Smelting,
+        JeiGuiCategory.Fluid,
+        JeiGuiCategory.Chemical,
+        JeiGuiCategory.Fuel,
+        JeiGuiCategory.Loot,
+        JeiGuiCategory.Mob,
+    ]
+    let modes: [theme.ThemeMode; 2] = jgt_themes()
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let ci: u64 = 0u64
+        while ci < 7u64 {
+            let ctx: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+            let view: JeiRecipeModalView = jgt_sample_recipe_view(cats[ci])
+            let act: JeiRecipeModalAction = render_recipe_modal(mut ctx, th, view)
+            assert act.modal_rect.w > 0.0f32
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.modal")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.tab.crafting")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.tab.smelting")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.tab.fluid")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.tab.chemical")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.tab.fuel")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.tab.loot")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.tab.mob")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.prev")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.next")
+            assert jgt_node_label(ctx, "mod:jei/jei.recipe.page") == "1/5"
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.fav")
+            assert jgt_node_checked(ctx, "mod:jei/jei.recipe.fav")
+            assert jgt_has_node(ctx, "mod:jei/jei.recipe.transfer")
+
+            if cats[ci] == JeiGuiCategory.Crafting {
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.in.0")
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.in.8")
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.out.0")
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.arrow")
+            } else if cats[ci] == JeiGuiCategory.Smelting {
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.flame")
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.arrow")
+            } else if cats[ci] == JeiGuiCategory.Fuel {
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.flame")
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.burn_time")
+            } else if cats[ci] == JeiGuiCategory.Fluid || cats[ci] == JeiGuiCategory.Chemical {
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.tank.in")
+                assert jgt_has_node(ctx, "mod:jei/jei.recipe.tank.out")
+            }
+
+            jgt_assert_all_sharp(mut ctx)
+            assert ctx.inst_count > 0u32
+            ci += 1u64
+        }
+        assert ci == 7u64
+        mi += 1u64
+    }
+    assert mi == 2u64
+}
+
+test "jei gui dag modal draws nodes and crisp orthogonal connectors from DagPos slice" {
+    let modes: [theme.ThemeMode; 2] = jgt_themes()
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let ctx: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+
+        let nodes: Vec<DagPos> = Vec.new<DagPos>()
+        nodes.push(DagPos {
+            id: 1u32
+            layer: 0u32
+            order: 0u32
+            x: 100.0f32
+            y: 10.0f32
+            w: 96.0f32
+            h: 28.0f32
+            item_key: 1u64
+            label: "Piston"
+            runs: 4i64
+            missing: 0i64
+            has_cycle: false
+        })
+        nodes.push(DagPos {
+            id: 2u32
+            layer: 1u32
+            order: 0u32
+            x: 16.0f32
+            y: 68.0f32
+            w: 96.0f32
+            h: 28.0f32
+            item_key: 2u64
+            label: "Iron Ingot"
+            runs: 4i64
+            missing: 0i64
+            has_cycle: false
+        })
+        nodes.push(DagPos {
+            id: 3u32
+            layer: 1u32
+            order: 1u32
+            x: 160.0f32
+            y: 68.0f32
+            w: 96.0f32
+            h: 28.0f32
+            item_key: 3u64
+            label: "Redstone"
+            runs: 4i64
+            missing: 2i64
+            has_cycle: true
+        })
+        let edges: [JeiDagEdge; 3] = [
+            JeiDagEdge { src: 1u32, dst: 2u32, reversed: false },
+            JeiDagEdge { src: 1u32, dst: 3u32, reversed: false },
+            JeiDagEdge { src: 2u32, dst: 3u32, reversed: true },
+        ]
+        let view: JeiDagView = JeiDagView.new()
+        view.selected_node_id = .Some(1u32)
+        view.total_energy_fe = 4800i64
+        view.missing_total = 2i64
+        view.had_cycle = true
+
+        let act: JeiDagAction = render_dag_modal(mut ctx, th, view, nodes.view_of(), edges)
+        assert act.modal_rect.w > 0.0f32
+        assert act.edge_segments_drawn == 9u32
+        assert jgt_has_node(ctx, "mod:jei/jei.dag.modal")
+        assert jgt_has_node(ctx, "mod:jei/jei.dag.canvas")
+        assert jgt_has_node(ctx, "mod:jei/jei.dag.node.1")
+        assert jgt_has_node(ctx, "mod:jei/jei.dag.node.2")
+        assert jgt_has_node(ctx, "mod:jei/jei.dag.node.3")
+        assert jgt_node_checked(ctx, "mod:jei/jei.dag.node.1")
+        assert jgt_has_node(ctx, "mod:jei/jei.dag.summary")
+
+        jgt_assert_all_sharp(mut ctx)
+        // Verify at least one solid 1px orthogonal line segment exists
+        let raw: [u8] = ctx.inst_bytes.view_of()
+        let found_ortho: bool = false
+        let i: u64 = 0u64
+        while i < ctx.inst_count.to_u64() {
+            if jgt_inst_flags(raw, i) == 0u8 {
+                let w: f32 = jgt_inst_w(raw, i)
+                let h: f32 = jgt_inst_h(raw, i)
+                if (w == 1.0f32 && h >= 10.0f32) || (h == 1.0f32 && w >= 10.0f32) {
+                    found_ortho = true
+                }
+            }
+            i += 1u64
+        }
+        assert found_ortho
+        mi += 1u64
+    }
+    assert mi == 2u64
+}
+
+test "jei gui utility bar is hidden by default with 0 instances and renders all 16 buttons when visible" {
+    let default_view: JeiUtilityView = JeiUtilityView.new()
+    assert !default_view.visible
+
+    let modes: [theme.ThemeMode; 2] = jgt_themes()
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+
+        // Hidden: strictly 0 instances, 0 semantic nodes, 0 exclusions
+        let ctx_hid: ui.UiContext = jgt_begin(640i32, 360i32, 10.0f32, 10.0f32, true)
+        let hid_view: JeiUtilityView = JeiUtilityView.new()
+        let hid_act: JeiUtilityAction = render_utility_bar(mut ctx_hid, th, hid_view)
+        assert hid_act.bar_rect.w == 0.0f32
+        assert hid_act.triggered == JeiUtilityKind.None
+        assert ctx_hid.inst_count == 0u32
+        assert ctx_hid.nodes.len() == 0u64
+        assert layout.ExclusionSet.len(ui.exclusions(ctx_hid)) == 0u32
+        ui.assemble_layers(mut ctx_hid)
+        assert ctx_hid.inst_count == 0u32
+        assert ctx_hid.inst_bytes.len() == 0u64
+
+        // Visible: renders time (4) + utility (5) + save states (7) = 16 buttons
+        let ctx: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+        let view: JeiUtilityView = JeiUtilityView.new()
+        view.visible = true
+        view.gamemode_label = "C"
+        view.magnet_active = true
+        view.save_occupied[0u64] = true
+        view.save_occupied[6u64] = true
+        view.active_save_slot = .Some(0u8)
+
+        let act: JeiUtilityAction = render_utility_bar(mut ctx, th, view)
+        assert act.bar_rect.w > 0.0f32
+        assert layout.ExclusionSet.len(ui.exclusions(ctx)) == 1u32
+        assert jgt_has_node(ctx, "mod:jei/jei.utility")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.time.dawn")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.time.noon")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.time.dusk")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.time.midnight")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.rain")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.heal")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.mode")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.magnet")
+        assert jgt_node_checked(ctx, "mod:jei/jei.util.magnet")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.trash")
+        assert !jgt_node_checked(ctx, "mod:jei/jei.util.trash")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.save.0")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.save.1")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.save.2")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.save.3")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.save.4")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.save.5")
+        assert jgt_has_node(ctx, "mod:jei/jei.util.save.6")
+        assert jgt_node_checked(ctx, "mod:jei/jei.util.save.0")
+        assert !jgt_node_checked(ctx, "mod:jei/jei.util.save.3")
+        assert jgt_node_checked(ctx, "mod:jei/jei.util.save.6")
+
+        jgt_assert_all_sharp(mut ctx)
+        assert ctx.inst_count > 0u32
+
+        // Clicking Dawn button returns TimeDawn; clicking Save 3 with Shift returns SaveSlot { slot: 2, save: true }
+        if ui.find_node_bounds(ctx, "mod:jei/jei.util.time.dawn") is .Some(dr) {
+            let ctx_c: ui.UiContext = jgt_begin(640i32, 360i32, dr.x + 2.0f32, dr.y + 2.0f32, true)
+            let vc: JeiUtilityView = JeiUtilityView.new()
+            vc.visible = true
+            let ac: JeiUtilityAction = render_utility_bar(mut ctx_c, th, vc)
+            assert ac.triggered == JeiUtilityKind.TimeDawn
+        }
+        if ui.find_node_bounds(ctx, "mod:jei/jei.util.save.2") is .Some(sr) {
+            let ctx_s: ui.UiContext = jgt_begin(640i32, 360i32, sr.x + 2.0f32, sr.y + 2.0f32, true)
+            ui.set_shift_down(mut ctx_s, true)
+            let vs: JeiUtilityView = JeiUtilityView.new()
+            vs.visible = true
+            let as_act: JeiUtilityAction = render_utility_bar(mut ctx_s, th, vs)
+            assert as_act.triggered == JeiUtilityKind.SaveSlot { slot: 2u8, save: true }
+        }
+
+        mi += 1u64
+    }
+    assert mi == 2u64
+}
+
+test "jei gui interactions and hidden or disabled edge cases" {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+
+    // Search box click, right-click clear, injected text, and gui_scale = 2.0
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut probe, "jei")
+    let pv: JeiOverlayView = JeiOverlayView.new()
+    pv.items = jgt_sample_catalog_items()
+    let _: JeiOverlayAction = render_ingredient_overlay(mut probe, th, pv)
+    jgt_assert_all_sharp(mut probe)
+    let sb_opt: Option<marrow.Rect> = ui.find_node_bounds(probe, "mod:jei/jei.search")
+    let checked_search: bool = false
+    if sb_opt is .Some(sb) {
+        // Left-click reports search_clicked for double-click highlight timer
+        let c1: ui.UiContext = jgt_begin(640i32, 360i32, sb.x + 4.0f32, sb.y + 4.0f32, true)
+        let v1: JeiOverlayView = JeiOverlayView.new()
+        v1.search_query = "iron"
+        let a1: JeiOverlayAction = render_ingredient_overlay(mut c1, th, v1)
+        assert a1.search_clicked
+        assert !a1.search_right_clicked
+
+        // Right-click clears search query
+        let c2: ui.UiContext = jgt_begin(640i32, 360i32, sb.x + 4.0f32, sb.y + 4.0f32, false)
+        ui.set_right_click(mut c2, true)
+        let v2: JeiOverlayView = JeiOverlayView.new()
+        v2.search_query = "iron"
+        let a2: JeiOverlayAction = render_ingredient_overlay(mut c2, th, v2)
+        assert a2.search_right_clicked
+        assert a2.search_changed
+        assert a2.search_query == ""
+
+        // Injected text updates query cleanly
+        let c3: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+        ui.inject_text(mut c3, "mod:jei/jei.search", "#ingots")
+        let v3: JeiOverlayView = JeiOverlayView.new()
+        let a3: JeiOverlayAction = render_ingredient_overlay(mut c3, th, v3)
+        assert a3.search_changed
+        assert a3.search_query == "#ingots"
+        jgt_assert_all_sharp(mut c3)
+        checked_search = true
+    }
+    assert checked_search
+
+    // Clicking collapsible [16] slot reports toggled_group_index
+    let checked_grp: bool = false
+    if ui.find_node_bounds(probe, "mod:jei/jei.slot.0") is .Some(s0) {
+        let cg: ui.UiContext = jgt_begin(640i32, 360i32, s0.x + 4.0f32, s0.y + 4.0f32, true)
+        let vg: JeiOverlayView = JeiOverlayView.new()
+        vg.items = jgt_sample_catalog_items()
+        let ag: JeiOverlayAction = render_ingredient_overlay(mut cg, th, vg)
+        assert ag.toggled_group_index == .Some(0u64)
+        checked_grp = true
+    }
+    assert checked_grp
+
+    // Hidden recipe modal, bookmark overlay, and DAG modal emit 0 instances
+    let ch: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+    let bv: JeiBookmarkView = JeiBookmarkView.new()
+    bv.visible = false
+    let _: JeiBookmarkAction = render_bookmark_overlay(mut ch, th, bv)
+    let rv: JeiRecipeModalView = JeiRecipeModalView.new()
+    rv.visible = false
+    let _: JeiRecipeModalAction = render_recipe_modal(mut ch, th, rv)
+    let dv: JeiDagView = JeiDagView.new()
+    dv.visible = false
+    let empty_nodes: Vec<DagPos> = Vec.new<DagPos>()
+    let empty_edges: Vec<JeiDagEdge> = Vec.new<JeiDagEdge>()
+    let _: JeiDagAction = render_dag_modal(mut ch, th, dv, empty_nodes.view_of(), empty_edges.view_of())
+    assert ch.inst_count == 0u32
+    assert ch.nodes.len() == 0u64
+
+    // Recipe modal favorite and Shift+[+] transfer click
+    let rp: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+    let _: JeiRecipeModalAction = render_recipe_modal(mut rp, th, jgt_sample_recipe_view(JeiGuiCategory.Crafting))
+    let checked_fav: bool = false
+    if ui.find_node_bounds(rp, "mod:jei/jei.recipe.fav") is .Some(fr) {
+        let cf: ui.UiContext = jgt_begin(640i32, 360i32, fr.x + 2.0f32, fr.y + 2.0f32, true)
+        let af: JeiRecipeModalAction = render_recipe_modal(mut cf, th, jgt_sample_recipe_view(JeiGuiCategory.Crafting))
+        assert af.favorite_toggled
+        checked_fav = true
+    }
+    assert checked_fav
+    let checked_xf: bool = false
+    if ui.find_node_bounds(rp, "mod:jei/jei.recipe.transfer") is .Some(xr) {
+        let cx: ui.UiContext = jgt_begin(640i32, 360i32, xr.x + 2.0f32, xr.y + 2.0f32, true)
+        ui.set_shift_down(mut cx, true)
+        let ax: JeiRecipeModalAction = render_recipe_modal(mut cx, th, jgt_sample_recipe_view(JeiGuiCategory.Crafting))
+        assert ax.transfer_clicked
+        assert ax.transfer_shift
+        checked_xf = true
+    }
+    assert checked_xf
+
+    // Disabled utility bar ignores clicks
+    let up: ui.UiContext = jgt_begin(640i32, 360i32, 0.0f32, 0.0f32, false)
+    let uv: JeiUtilityView = JeiUtilityView.new()
+    uv.visible = true
+    uv.enabled = false
+    let _: JeiUtilityAction = render_utility_bar(mut up, th, uv)
+    let checked_dis: bool = false
+    if ui.find_node_bounds(up, "mod:jei/jei.util.heal") is .Some(hr) {
+        let cd: ui.UiContext = jgt_begin(640i32, 360i32, hr.x + 2.0f32, hr.y + 2.0f32, true)
+        let uvd: JeiUtilityView = JeiUtilityView.new()
+        uvd.visible = true
+        uvd.enabled = false
+        let ad: JeiUtilityAction = render_utility_bar(mut cd, th, uvd)
+        assert ad.triggered == JeiUtilityKind.None
+        checked_dis = true
+    }
+    assert checked_dis
+}

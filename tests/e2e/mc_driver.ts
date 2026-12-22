@@ -750,7 +750,9 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
       "pauseOnLostFocus:false",
       "enableVsync:false",
       "maxFps:260",
-      "soundCategory_master:0.0",
+      `soundCategory_master:${process.env.MARROW_CAPTURE_AUDIO ? "1.0" : "0.0"}`,
+      "soundCategory_music:0.0",
+      "narrator:0",
       "skipMultiplayerWarning:true",
       "onboardAccessibility:false",
       "tutorialStep:none",
@@ -774,7 +776,13 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
   ];
 
   const tLaunch = performance.now();
+  const audioEnv: Record<string, string> = headless
+    ? process.env.MARROW_CAPTURE_AUDIO
+      ? { ALSOFT_DRIVERS: "wave", ALSOFT_WAVE_OUT: process.env.MARROW_CAPTURE_AUDIO }
+      : { ALSOFT_DRIVERS: "null" }
+    : {};
   const proc = Bun.spawn(cmd, {
+    env: { ...process.env, ...audioEnv },
     cwd: plan.gameDir,
     stdout: Bun.file(stdoutLog),
     stderr: Bun.file(stderrLog),
