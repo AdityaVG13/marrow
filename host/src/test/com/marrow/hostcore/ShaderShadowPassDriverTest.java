@@ -98,6 +98,7 @@ public final class ShaderShadowPassDriverTest {
         testDirectNestedExecuteShadowPassPreservesOuterTarget();
         testMc17AndMc26NestedDrawerReentrancyPreservesWaterPass();
         testScissorDisabledAcrossEntireShadowPassAndRestored();
+        testIndexedScissorPreservesOtherViewportsAndGating();
         testRealMc21JarAndLwjgl3CoreBindProbe();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
@@ -4115,14 +4116,268 @@ public final class ShaderShadowPassDriverTest {
         check(threw, "scissor: draw exception propagated");
         check(gl.scissorEnabled, "scissor: restored to enabled after draw failure");
 
-        // 3. Scissor disabled on entry is restored to disabled even if a draw callback enables it.
+        // 3. Scissor enabled by an earlier draw callback is re-disabled before each subsequent
+        //    stage, immediately before the depth blit, and before the water draw, then restored.
         gl.scissorEnabled = false;
-        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
-            @Override public void draw(ShadowCamera c) {
-                gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
-            }
-        }, null, null, null), "scissor: pass with disabled entry succeeded");
-        check(!gl.scissorEnabled, "scissor: restored to disabled after callback enabled it");
+        gl.scissorEnabledAtBlit = true;
+        final boolean[] sawAfterOpaque = new boolean[] { true, true, true };
+        check(driver.executeShadowPass(
+                bridge, gl,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        sawAfterOpaque[0] = gl.scissorEnabled;
+                        gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        sawAfterOpaque[1] = gl.scissorEnabled;
+                        gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        sawAfterOpaque[2] = gl.scissorEnabled;
+                        gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                }),
+                "scissor: pass where every callback enables scissor succeeded");
+        check(!sawAfterOpaque[0], "scissor: disabled before CUTOUT after SOLID enabled it");
+        check(!sawAfterOpaque[1], "scissor: disabled before ENTITIES after CUTOUT enabled it");
+        check(!gl.scissorEnabledAtBlit, "scissor: disabled immediately before depth blit");
+        check(!sawAfterOpaque[2], "scissor: disabled before WATER after blit/earlier stage");
+        check(!gl.scissorEnabled, "scissor: restored to disabled after callbacks enabled it");
+
+        // 4. When only SOLID enables scissor and middle stages are absent, blit and WATER stay unclipped.
+        gl.scissorEnabled = false;
+        gl.scissorEnabledAtBlit = true;
+        final boolean[] waterSawScissor = new boolean[] { true };
+        check(driver.executeShadowPass(
+                bridge, gl,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                },
+                null,
+                null,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        waterSawScissor[0] = gl.scissorEnabled;
+                    }
+                }),
+                "scissor: opaque-only enable pass succeeded");
+        check(!gl.scissorEnabledAtBlit, "scissor: depth blit unclipped when only SOLID enabled scissor");
+        check(!waterSawScissor[0], "scissor: WATER unclipped when only SOLID enabled scissor");
+        check(!gl.scissorEnabled, "scissor: restored to disabled after opaque-only enable");
+
+        // 5. Without a depth-copy FBO (no blit), WATER still sees scissor disabled after ENTITIES enables it.
+        int extFbo = gl.genFramebuffer();
+        driver.setExternalShadowTarget(extFbo, 0, 512, false);
+        gl.scissorEnabled = false;
+        final boolean[] waterNoBlitSawScissor = new boolean[] { true };
+        check(driver.executeShadowPass(
+                bridge, gl,
+                null,
+                null,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        waterNoBlitSawScissor[0] = gl.scissorEnabled;
+                    }
+                }),
+                "scissor: no-blit pass succeeded");
+        check(!waterNoBlitSawScissor[0], "scissor: WATER unclipped without depth-copy blit");
+        check(!gl.scissorEnabled, "scissor: restored to disabled on no-blit pass");
+        driver.clearExternalShadowTarget();
+        gl.deleteFramebuffer(extFbo);
+
+        driver.destroyTarget(gl);
+    }
+
+    private static void testIndexedScissorPreservesOtherViewportsAndGating() {
+        HostDiagRing diag = new HostDiagRing();
+        final FakeShadowGl gl = new FakeShadowGl();
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 51);
+        bridge.setEnabled(true);
+
+        ShaderShadowPassDriver driver = new ShaderShadowPassDriver(diag);
+        check(driver.ensureTarget(gl, 1024, true), "idxScissor: ensureTarget 1024");
+
+        // 1. Viewport 0 disabled, viewport 1 enabled: viewport 1 remains enabled throughout and after,
+        //    with zero scalar scissor calls, even when callbacks enable viewport 0 scissor.
+        gl.supportIndexedEnable = true;
+        gl.supportIndexedScissor = true;
+        Arrays.fill(gl.indexedScissor, false);
+        gl.indexedScissor[0] = false;
+        gl.indexedScissor[1] = true;
+        gl.scissorEnabled = false;
+        gl.scissorEnabledAtClear = true;
+        gl.scissorEnabledAtBlit = true;
+        gl.scissor1EnabledAtClear = false;
+        gl.scissor1EnabledAtBlit = false;
+        int scalarEnBefore = gl.scalarScissorEnableCalls;
+        int scalarDisBefore = gl.scalarScissorDisableCalls;
+        final boolean[] vp0Seen = new boolean[] { true, true, true, true };
+        final boolean[] vp1Seen = new boolean[] { false, false, false, false };
+        check(driver.executeShadowPass(
+                bridge, gl,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        vp0Seen[0] = gl.indexedScissor[0];
+                        vp1Seen[0] = gl.indexedScissor[1];
+                        gl.enablei(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        vp0Seen[1] = gl.indexedScissor[0];
+                        vp1Seen[1] = gl.indexedScissor[1];
+                        gl.enablei(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        vp0Seen[2] = gl.indexedScissor[0];
+                        vp1Seen[2] = gl.indexedScissor[1];
+                        gl.enablei(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        vp0Seen[3] = gl.indexedScissor[0];
+                        vp1Seen[3] = gl.indexedScissor[1];
+                        gl.enablei(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0);
+                    }
+                }),
+                "idxScissor: vp0=false vp1=true pass succeeded");
+        check(!gl.scissorEnabledAtClear && gl.scissor1EnabledAtClear, "idxScissor: clear vp0=false vp1=true");
+        check(!vp0Seen[0] && vp1Seen[0], "idxScissor: SOLID vp0=false vp1=true");
+        check(!vp0Seen[1] && vp1Seen[1], "idxScissor: CUTOUT vp0=false vp1=true");
+        check(!vp0Seen[2] && vp1Seen[2], "idxScissor: ENTITIES vp0=false vp1=true");
+        check(!gl.scissorEnabledAtBlit && gl.scissor1EnabledAtBlit, "idxScissor: blit vp0=false vp1=true");
+        check(!vp0Seen[3] && vp1Seen[3], "idxScissor: WATER vp0=false vp1=true");
+        check(!gl.indexedScissor[0], "idxScissor: vp0 restored false");
+        check(gl.indexedScissor[1], "idxScissor: vp1 stayed true after pass");
+        checkEq(scalarEnBefore, gl.scalarScissorEnableCalls, "idxScissor: zero scalar enable calls");
+        checkEq(scalarDisBefore, gl.scalarScissorDisableCalls, "idxScissor: zero scalar disable calls");
+
+        // 2. Viewport 0 enabled, viewport 1 disabled: restore re-enables only viewport 0.
+        gl.indexedScissor[0] = true;
+        gl.indexedScissor[1] = false;
+        gl.scissorEnabled = true;
+        scalarEnBefore = gl.scalarScissorEnableCalls;
+        scalarDisBefore = gl.scalarScissorDisableCalls;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null),
+                "idxScissor: vp0=true vp1=false pass succeeded");
+        check(gl.indexedScissor[0], "idxScissor: vp0 restored true");
+        check(!gl.indexedScissor[1], "idxScissor: vp1 stayed false after restore");
+        checkEq(scalarEnBefore, gl.scalarScissorEnableCalls, "idxScissor: restore used indexed enable");
+        checkEq(scalarDisBefore, gl.scalarScissorDisableCalls, "idxScissor: setup used indexed disable");
+
+        // 3. Draw failure still restores only viewport 0.
+        gl.indexedScissor[0] = true;
+        gl.indexedScissor[1] = false;
+        gl.scissorEnabled = true;
+        boolean threw = false;
+        try {
+            driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera c) {
+                    throw new IllegalStateException("idx boom");
+                }
+            }, null, null, null);
+        } catch (IllegalStateException expected) {
+            threw = "idx boom".equals(expected.getMessage());
+        }
+        check(threw, "idxScissor: exception propagated");
+        check(gl.indexedScissor[0] && !gl.indexedScissor[1], "idxScissor: restored vp0 only on throw");
+
+        // 4. Single-viewport context with indexed blend enabled keeps scalar scissor operations
+        //    and never invokes isEnabledi/enablei/disablei for GL_SCISSOR_TEST.
+        gl.supportIndexedEnable = true;
+        gl.supportIndexedScissor = false;
+        gl.scissorEnabled = true;
+        scalarEnBefore = gl.scalarScissorEnableCalls;
+        scalarDisBefore = gl.scalarScissorDisableCalls;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null),
+                "idxScissor: single-viewport fallback succeeded");
+        check(gl.scissorEnabled, "idxScissor: single-viewport restored true");
+        check(gl.scalarScissorEnableCalls > scalarEnBefore, "idxScissor: single-viewport used scalar enable");
+        check(gl.scalarScissorDisableCalls > scalarDisBefore, "idxScissor: single-viewport used scalar disable");
+
+        // 5. Reflective LWJGL 3 and LWJGL 2 gating for supportsIndexedScissor (OpenGL41 / GL_ARB_viewport_array).
+        FakeLwjgl3.reset();
+        FakeLwjgl3Indexed.reset();
+        FakeGlCapsOwner.reset();
+        Lwjgl3ShadowGl gl3NoCaps = Lwjgl3ShadowGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3Indexed.class, diag);
+        check(gl3NoCaps != null && gl3NoCaps.supportsIndexedEnable() && !gl3NoCaps.supportsIndexedScissor(),
+                "LWJGL3 without capsOwner reports supportsIndexedScissor=false");
+
+        Lwjgl3ShadowGl gl3Gated = Lwjgl3ShadowGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3Indexed.class,
+                FakeGlCapsOwner.class, null, diag);
+        check(gl3Gated != null && !gl3Gated.supportsIndexedScissor(),
+                "LWJGL3 scissor gated false when OpenGL30=false");
+        FakeGlCapsOwner.caps.OpenGL30 = true;
+        check(!gl3Gated.supportsIndexedScissor(),
+                "LWJGL3 scissor gated false on OpenGL30 without OpenGL41 or ARB_viewport_array");
+        FakeGlCapsOwner.caps.OpenGL41 = true;
+        check(gl3Gated.supportsIndexedScissor(),
+                "LWJGL3 scissor gated true when OpenGL30=true and OpenGL41=true");
+        FakeLwjgl3Indexed.scissorSlots[1] = true;
+        gl3Gated.enablei(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0);
+        check(gl3Gated.isEnabledi(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0) && FakeLwjgl3Indexed.scissorSlots[1],
+                "LWJGL3 enablei/isEnabledi GL_SCISSOR_TEST touches viewport 0 only");
+        gl3Gated.disablei(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0);
+        check(!gl3Gated.isEnabledi(ShaderShadowPassDriver.GL_SCISSOR_TEST, 0) && FakeLwjgl3Indexed.scissorSlots[1],
+                "LWJGL3 disablei GL_SCISSOR_TEST keeps viewport 1 enabled");
+        FakeGlCapsOwner.caps.OpenGL41 = false;
+        FakeGlCapsOwner.caps.GL_ARB_viewport_array = true;
+        check(gl3Gated.supportsIndexedScissor(),
+                "LWJGL3 scissor gated true when OpenGL30=true and GL_ARB_viewport_array=true");
+        FakeGlCapsOwner.caps.OpenGL30 = false;
+        check(!gl3Gated.supportsIndexedScissor(),
+                "LWJGL3 scissor gated false when OpenGL30=false even if GL_ARB_viewport_array=true");
+        FakeGlCapsOwner.caps.OpenGL30 = true;
+        FakeGlCapsOwner.throwOnGet = true;
+        check(!gl3Gated.supportsIndexedScissor(),
+                "LWJGL3 scissor gated false when getCapabilities throws");
+
+        FakeLwjgl2.reset();
+        FakeLwjgl3Indexed.reset();
+        FakeLwjgl2ExtDb2.reset();
+        FakeGlCapsOwner.reset();
+        Lwjgl2ShadowGl gl2Gated = Lwjgl2ShadowGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl3Indexed.class, null, null,
+                FakeLwjgl2ExtDb2.class, FakeGlCapsOwner.class, diag);
+        check(gl2Gated != null && !gl2Gated.supportsIndexedScissor(),
+                "LWJGL2 scissor gated false initially");
+        FakeGlCapsOwner.caps.GL_EXT_draw_buffers2 = true;
+        FakeGlCapsOwner.caps.GL_ARB_viewport_array = true;
+        check(gl2Gated.supportsIndexedEnable() && !gl2Gated.supportsIndexedScissor(),
+                "LWJGL2 scissor stays false without core OpenGL30 even with EXT_draw_buffers2 and ARB_viewport_array");
+        FakeGlCapsOwner.caps.OpenGL30 = true;
+        check(gl2Gated.supportsIndexedScissor(),
+                "LWJGL2 scissor gated true when OpenGL30=true and GL_ARB_viewport_array=true");
+        FakeGlCapsOwner.caps.GL_ARB_viewport_array = false;
+        FakeGlCapsOwner.caps.OpenGL41 = true;
+        check(gl2Gated.supportsIndexedScissor(),
+                "LWJGL2 scissor gated true when OpenGL30=true and OpenGL41=true");
+        FakeGlCapsOwner.caps.OpenGL41 = false;
+        check(!gl2Gated.supportsIndexedScissor(),
+                "LWJGL2 scissor gated false when neither OpenGL41 nor GL_ARB_viewport_array is set");
 
         driver.destroyTarget(gl);
     }
@@ -4421,6 +4676,8 @@ public final class ShaderShadowPassDriverTest {
                         "probe: Lwjgl3ShadowGl.bind(MC_26_1_2) succeeded against real LWJGL 3.3.3");
                 check(!probe21.supportsIndexedEnable(),
                         "probe: Lwjgl3ShadowGl.supportsIndexedEnable is false without a current GL context");
+                check(!probe21.supportsIndexedScissor(),
+                        "probe: Lwjgl3ShadowGl.supportsIndexedScissor is false without a current GL context");
             }
         }
     }
@@ -4518,10 +4775,14 @@ public final class ShaderShadowPassDriverTest {
         int cullFaceMode = ShaderShadowPassDriver.GL_BACK;
         boolean blendEnabled;
         boolean supportIndexedEnable;
+        boolean supportIndexedScissor;
         int maxDrawBuffers = 8;
         final boolean[] indexedBlend = new boolean[128];
+        final boolean[] indexedScissor = new boolean[16];
         int maxDrawBuffersQueries;
         int scalarBlendEnableCalls;
+        int scalarScissorEnableCalls;
+        int scalarScissorDisableCalls;
         int throwOnEnableiIndex = -1;
         boolean depthTestEnabled;
         boolean depthMask = true;
@@ -4533,6 +4794,8 @@ public final class ShaderShadowPassDriverTest {
         boolean scissorEnabled;
         boolean scissorEnabledAtClear;
         boolean scissorEnabledAtBlit;
+        boolean scissor1EnabledAtClear;
+        boolean scissor1EnabledAtBlit;
         final float[] lastClearColor = new float[4];
         final float[] clearColorAtClear = new float[4];
         double lastClearDepth;
@@ -4590,7 +4853,8 @@ public final class ShaderShadowPassDriverTest {
         @Override public void blitDepth(int sf, int df, int sw, int sh, int dw, int dh) {
             totalCalls++;
             blitCount++;
-            scissorEnabledAtBlit = scissorEnabled;
+            scissorEnabledAtBlit = supportIndexedScissor ? indexedScissor[0] : scissorEnabled;
+            scissor1EnabledAtBlit = indexedScissor[1];
             if (blitLeavesDstBound) {
                 readFbo = sf;
                 drawFbo = df;
@@ -4699,7 +4963,8 @@ public final class ShaderShadowPassDriverTest {
             lastClearMask = mask;
             System.arraycopy(lastClearColor, 0, clearColorAtClear, 0, 4);
             clearDepthAtClear = lastClearDepth;
-            scissorEnabledAtClear = scissorEnabled;
+            scissorEnabledAtClear = supportIndexedScissor ? indexedScissor[0] : scissorEnabled;
+            scissor1EnabledAtClear = indexedScissor[1];
             events.add("CLEAR");
             if (throwOnClear != null) {
                 throw throwOnClear;
@@ -4711,7 +4976,9 @@ public final class ShaderShadowPassDriverTest {
             if (cap == ShaderShadowPassDriver.GL_BLEND) { return supportIndexedEnable ? indexedBlend[0] : blendEnabled; }
             if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { return depthTestEnabled; }
             if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { return polyOffsetEnabled; }
-            if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { return scissorEnabled; }
+            if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
+                return supportIndexedScissor ? indexedScissor[0] : scissorEnabled;
+            }
             return false;
         }
         @Override public void enable(int cap) {
@@ -4728,7 +4995,9 @@ public final class ShaderShadowPassDriverTest {
                 if (throwOnScissorEnable != null) {
                     throw throwOnScissorEnable;
                 }
+                scalarScissorEnableCalls++;
                 scissorEnabled = true;
+                if (supportIndexedScissor) { Arrays.fill(indexedScissor, true); }
             }
         }
         @Override public void disable(int cap) {
@@ -4740,15 +5009,28 @@ public final class ShaderShadowPassDriverTest {
             }
             else if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { depthTestEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { polyOffsetEnabled = false; }
-            else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { scissorEnabled = false; }
+            else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
+                scalarScissorDisableCalls++;
+                scissorEnabled = false;
+                if (supportIndexedScissor) { Arrays.fill(indexedScissor, false); }
+            }
         }
         @Override public boolean supportsIndexedEnable() {
             return supportIndexedEnable;
+        }
+        @Override public boolean supportsIndexedScissor() {
+            return supportIndexedScissor;
         }
         @Override public boolean isEnabledi(int cap, int index) {
             totalCalls++;
             if (!supportIndexedEnable) {
                 return ShadowGl.super.isEnabledi(cap, index);
+            }
+            if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
+                if (!supportIndexedScissor) {
+                    throw new IllegalStateException("GL_INVALID_ENUM: indexed scissor unsupported");
+                }
+                return index >= 0 && index < indexedScissor.length && indexedScissor[index];
             }
             return cap == ShaderShadowPassDriver.GL_BLEND && index >= 0 && index < indexedBlend.length
                     && indexedBlend[index];
@@ -4762,6 +5044,16 @@ public final class ShaderShadowPassDriverTest {
             if (throwOnEnableiIndex >= 0 && index == throwOnEnableiIndex) {
                 throw new IllegalStateException("enablei boom " + index);
             }
+            if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
+                if (!supportIndexedScissor) {
+                    throw new IllegalStateException("GL_INVALID_ENUM: indexed scissor unsupported");
+                }
+                if (index >= 0 && index < indexedScissor.length) {
+                    indexedScissor[index] = true;
+                    if (index == 0) { scissorEnabled = true; }
+                }
+                return;
+            }
             if (cap == ShaderShadowPassDriver.GL_BLEND && index >= 0 && index < indexedBlend.length) {
                 indexedBlend[index] = true;
                 if (index == 0) { blendEnabled = true; }
@@ -4771,6 +5063,16 @@ public final class ShaderShadowPassDriverTest {
             totalCalls++;
             if (!supportIndexedEnable) {
                 ShadowGl.super.disablei(cap, index);
+                return;
+            }
+            if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
+                if (!supportIndexedScissor) {
+                    throw new IllegalStateException("GL_INVALID_ENUM: indexed scissor unsupported");
+                }
+                if (index >= 0 && index < indexedScissor.length) {
+                    indexedScissor[index] = false;
+                    if (index == 0) { scissorEnabled = false; }
+                }
                 return;
             }
             if (cap == ShaderShadowPassDriver.GL_BLEND && index >= 0 && index < indexedBlend.length) {
@@ -4975,7 +5277,11 @@ public final class ShaderShadowPassDriverTest {
 
     public static final class FakeLwjgl3Indexed {
         static final boolean[] slots = new boolean[16];
-        static void reset() { Arrays.fill(slots, false); }
+        static final boolean[] scissorSlots = new boolean[16];
+        static void reset() {
+            Arrays.fill(slots, false);
+            Arrays.fill(scissorSlots, false);
+        }
         public static void glBindFramebuffer(int t, int f) {}
         public static void glBlitFramebuffer(int a, int b, int c, int d, int e, int f, int g, int h, int m, int fl) {}
         public static int glGenFramebuffers() { return 1; }
@@ -4983,13 +5289,17 @@ public final class ShaderShadowPassDriverTest {
         public static void glFramebufferTexture2D(int t, int a, int tt, int tex, int l) {}
         public static int glCheckFramebufferStatus(int t) { return ShaderShadowPassDriver.GL_FRAMEBUFFER_COMPLETE; }
         public static boolean glIsEnabledi(int cap, int index) {
-            return cap == ShaderShadowPassDriver.GL_BLEND && slots[index];
+            if (cap == ShaderShadowPassDriver.GL_BLEND) { return slots[index]; }
+            if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { return scissorSlots[index]; }
+            return false;
         }
         public static void glEnablei(int cap, int index) {
             if (cap == ShaderShadowPassDriver.GL_BLEND) { slots[index] = true; }
+            else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { scissorSlots[index] = true; }
         }
         public static void glDisablei(int cap, int index) {
             if (cap == ShaderShadowPassDriver.GL_BLEND) { slots[index] = false; }
+            else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { scissorSlots[index] = false; }
         }
     }
 
@@ -5020,7 +5330,9 @@ public final class ShaderShadowPassDriverTest {
 
     public static final class FakeGlCaps {
         public boolean OpenGL30;
+        public boolean OpenGL41;
         public boolean GL_EXT_draw_buffers2;
+        public boolean GL_ARB_viewport_array;
     }
 
     public static final class FakeGlCapsOwner {

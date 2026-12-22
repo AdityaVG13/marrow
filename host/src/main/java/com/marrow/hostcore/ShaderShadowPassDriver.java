@@ -381,9 +381,10 @@ public final class ShaderShadowPassDriver {
      * is skipped by
      * {@link #shadowPassInterval()}.
      *
-     * <p>Every saved host GL binding (read/draw FBO, active program, viewport, scissor test enable,
-     * cull face and mode, depth test/mask/func, blend enable (per draw buffer when indexed
-     * capabilities are supported), polygon offset enable/factor/units, and color write mask)
+     * <p>Every saved host GL binding (read/draw FBO, active program, viewport, scissor test enable
+     * (viewport 0 only when indexed scissor is supported), cull face and mode, depth test/mask/func,
+     * blend enable (per draw buffer when indexed capabilities are supported), polygon offset
+     * enable/factor/units, and color write mask)
      * is restored inside {@code finally} even when a draw callback throws.
      *
      * @return {@code true} when the shadow pass executed and completed; {@code false} when bypassed.
@@ -420,7 +421,11 @@ public final class ShaderShadowPassDriver {
         final int savedReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
         final int savedProgram = gl.getInteger(GL_CURRENT_PROGRAM);
         final boolean savedHasViewport = gl.getViewport(savedViewport);
-        final boolean savedScissorEnabled = gl.isEnabled(GL_SCISSOR_TEST);
+        final boolean indexedEnableSupported = gl.supportsIndexedEnable();
+        final boolean useIndexedScissor = indexedEnableSupported && gl.supportsIndexedScissor();
+        final boolean savedScissorEnabled = useIndexedScissor
+                ? gl.isEnabledi(GL_SCISSOR_TEST, 0)
+                : gl.isEnabled(GL_SCISSOR_TEST);
         final boolean savedCullEnabled = gl.isEnabled(GL_CULL_FACE);
         final int savedCullMode = gl.getInteger(GL_CULL_FACE_MODE);
         final boolean savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
@@ -429,7 +434,7 @@ public final class ShaderShadowPassDriver {
         final boolean savedBlendEnabled;
         int rawMaxDrawBuffers = 0;
         int savedIndexedBlendCount = 0;
-        if (gl.supportsIndexedEnable()) {
+        if (indexedEnableSupported) {
             rawMaxDrawBuffers = gl.getInteger(GL_MAX_DRAW_BUFFERS);
             if (rawMaxDrawBuffers > 0) {
                 int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
@@ -479,7 +484,7 @@ public final class ShaderShadowPassDriver {
                     bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
                 }
                 gl.viewport(0, 0, resolution, resolution);
-                gl.disable(GL_SCISSOR_TEST);
+                setScissorTest(gl, useIndexedScissor, false);
                 gl.drawBuffers(hasColorAttachments ? SHADOW_COLOR_DRAW_BUFFERS : NONE_DRAW_BUFFERS);
                 gl.colorMask(true, true, true, true);
                 gl.depthMask(true);
@@ -512,12 +517,15 @@ public final class ShaderShadowPassDriver {
             }
 
             runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_SOLID, drawOpaque);
-            runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, drawCutout);
-            runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_ENTITIES, drawEntities);
+            runStageWithScissorDisabled(
+                    bridge, gl, useIndexedScissor, ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, drawCutout);
+            runStageWithScissorDisabled(
+                    bridge, gl, useIndexedScissor, ShaderGbufferBridge.STAGE_SHADOW_ENTITIES, drawEntities);
 
             if (depthCopyFbo > 0 && depthCopyFbo != shadowFbo) {
                 bridge.beginBypass();
                 try {
+                    setScissorTest(gl, useIndexedScissor, false);
                     gl.blitDepth(shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution);
                     shadowTex1CopyCount++;
                     if (drawWater != null && gl.getBoundFramebuffer() != shadowFbo) {
@@ -528,7 +536,8 @@ public final class ShaderShadowPassDriver {
                 }
             }
 
-            runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_WATER, drawWater);
+            runStageWithScissorDisabled(
+                    bridge, gl, useIndexedScissor, ShaderGbufferBridge.STAGE_SHADOW_WATER, drawWater);
 
             completedPasses++;
             intervalCounter++;
@@ -596,7 +605,7 @@ public final class ShaderShadowPassDriver {
                     }
                 }
                 try {
-                    setCap(gl, GL_SCISSOR_TEST, savedScissorEnabled);
+                    setScissorTest(gl, useIndexedScissor, savedScissorEnabled);
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.scissorTest", primaryFailure, restoreFailure, t);
@@ -676,6 +685,24 @@ public final class ShaderShadowPassDriver {
         }
         return drawer.execute21(this, bridge, gl, levelRenderer, camX, camY, camZ,
                 shadowModelView, shadowProjection, drawEntities, includeTranslucent);
+    }
+
+    private void runStageWithScissorDisabled(
+            ShaderGbufferBridge bridge,
+            ShadowGl gl,
+            boolean useIndexedScissor,
+            int stage,
+            ShadowDrawCallback callback) {
+        if (callback == null) {
+            return;
+        }
+        bridge.beginBypass();
+        try {
+            setScissorTest(gl, useIndexedScissor, false);
+        } finally {
+            bridge.endBypass();
+        }
+        runStage(bridge, stage, callback);
     }
 
     private void runStage(ShaderGbufferBridge bridge, int stage, ShadowDrawCallback callback) {
@@ -1460,8 +1487,18 @@ public final class ShaderShadowPassDriver {
             return false;
         }
         /**
+         * Returns {@code true} when indexed {@link #GL_SCISSOR_TEST} queries and toggles
+         * ({@link #isEnabledi}, {@link #enablei}, {@link #disablei}) are supported by this binding
+         * and active context (OpenGL 4.1 or {@code GL_ARB_viewport_array}). Defaults to
+         * {@code false} so callers use scalar scissor operations on single-viewport contexts.
+         */
+        default boolean supportsIndexedScissor() {
+            return false;
+        }
+        /**
          * Queries an indexed boolean capability ({@code glIsEnabledi} or
-         * {@code GL_EXT_draw_buffers2}). Callers must check {@link #supportsIndexedEnable()} first.
+         * {@code GL_EXT_draw_buffers2}). Callers must check {@link #supportsIndexedEnable()} first
+         * (and {@link #supportsIndexedScissor()} when {@code cap} is {@link #GL_SCISSOR_TEST}).
          */
         default boolean isEnabledi(int cap, int index) {
             throw new UnsupportedOperationException("Indexed capability queries are unsupported");
@@ -1732,7 +1769,9 @@ public final class ShaderShadowPassDriver {
                 MethodHandle getBoolv = pub.findStatic(
                         gl11, "glGetBooleanv", MethodType.methodType(void.class, int.class, ByteBuffer.class));
                 IndexedEnableHandles indexed = IndexedEnableHandles.bind(
-                        pub, gl30, null, glCapsOwner, "OpenGL30", null, "LWJGL3", diag);
+                        pub, gl30, null, glCapsOwner,
+                        "OpenGL30", null, "OpenGL41", "GL_ARB_viewport_array",
+                        "LWJGL3", diag);
                 return new Lwjgl3ShadowGl(
                         base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamfv,
                         fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
@@ -1825,6 +1864,9 @@ public final class ShaderShadowPassDriver {
         }
         @Override public boolean supportsIndexedEnable() {
             return indexedEnable != null && indexedEnable.isSupported();
+        }
+        @Override public boolean supportsIndexedScissor() {
+            return indexedEnable != null && indexedEnable.isScissorSupported();
         }
         @Override public boolean isEnabledi(int cap, int index) {
             if (indexedEnable == null) {
@@ -2108,7 +2150,9 @@ public final class ShaderShadowPassDriver {
                 MethodHandle getBoolBuf = pub.findStatic(
                         gl11, "glGetBoolean", MethodType.methodType(void.class, int.class, ByteBuffer.class));
                 IndexedEnableHandles indexed = IndexedEnableHandles.bind(
-                        pub, gl30, extDrawBuffers2, glContext, "OpenGL30", "GL_EXT_draw_buffers2", "LWJGL2", diag);
+                        pub, gl30, extDrawBuffers2, glContext,
+                        "OpenGL30", "GL_EXT_draw_buffers2", "OpenGL41", "GL_ARB_viewport_array",
+                        "LWJGL2", diag);
                 return new Lwjgl2ShadowGl(
                         base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamBuf,
                         fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
@@ -2207,6 +2251,9 @@ public final class ShaderShadowPassDriver {
         }
         @Override public boolean supportsIndexedEnable() {
             return indexedEnable != null && indexedEnable.isSupported();
+        }
+        @Override public boolean supportsIndexedScissor() {
+            return indexedEnable != null && indexedEnable.isScissorSupported();
         }
         @Override public boolean isEnabledi(int cap, int index) {
             if (indexedEnable == null) {
@@ -3623,6 +3670,14 @@ public final class ShaderShadowPassDriver {
         }
     }
 
+    private static void setScissorTest(ShadowGl gl, boolean indexedViewport0, boolean enabled) {
+        if (indexedViewport0) {
+            setCapIndexed(gl, GL_SCISSOR_TEST, 0, enabled);
+        } else {
+            setCap(gl, GL_SCISSOR_TEST, enabled);
+        }
+    }
+
     private static final class IndexedEnableHandles {
         private static final int MODE_NONE = 0;
         private static final int MODE_CORE = 1;
@@ -3640,6 +3695,8 @@ public final class ShaderShadowPassDriver {
         private final MethodHandle getCapabilities;
         private final MethodHandle hasCoreCap;
         private final MethodHandle hasExtCap;
+        private final MethodHandle hasCoreViewportArrayCap;
+        private final MethodHandle hasExtViewportArrayCap;
         private final String prefix;
         private final HostDiagRing diag;
 
@@ -3653,6 +3710,8 @@ public final class ShaderShadowPassDriver {
                 MethodHandle getCapabilities,
                 MethodHandle hasCoreCap,
                 MethodHandle hasExtCap,
+                MethodHandle hasCoreViewportArrayCap,
+                MethodHandle hasExtViewportArrayCap,
                 String prefix,
                 HostDiagRing diag) {
             this.coreIsEnabledi = coreIsEnabledi;
@@ -3664,6 +3723,8 @@ public final class ShaderShadowPassDriver {
             this.getCapabilities = getCapabilities;
             this.hasCoreCap = hasCoreCap;
             this.hasExtCap = hasExtCap;
+            this.hasCoreViewportArrayCap = hasCoreViewportArrayCap;
+            this.hasExtViewportArrayCap = hasExtViewportArrayCap;
             this.prefix = prefix;
             this.diag = diag;
         }
@@ -3675,6 +3736,8 @@ public final class ShaderShadowPassDriver {
                 Class<?> capsOwner,
                 String coreCapField,
                 String extCapField,
+                String coreViewportArrayCapField,
+                String extViewportArrayCapField,
                 String prefix,
                 HostDiagRing diag) {
             MethodHandle cIs = gl30 != null ? findStaticOptional(pub, gl30, "glIsEnabledi", QUERY_TYPE) : null;
@@ -3702,6 +3765,8 @@ public final class ShaderShadowPassDriver {
             MethodHandle getCaps = null;
             MethodHandle coreCap = null;
             MethodHandle extCap = null;
+            MethodHandle coreVpCap = null;
+            MethodHandle extVpCap = null;
             if (capsOwner != null) {
                 try {
                     Method m = capsOwner.getMethod("getCapabilities");
@@ -3720,12 +3785,20 @@ public final class ShaderShadowPassDriver {
                     if (coreCap == null && extCap == null) {
                         return null;
                     }
+                    if (coreCap != null) {
+                        if (coreViewportArrayCapField != null) {
+                            coreVpCap = findBooleanGetterOptional(pub, capsClass, coreViewportArrayCapField);
+                        }
+                        if (extViewportArrayCapField != null) {
+                            extVpCap = findBooleanGetterOptional(pub, capsClass, extViewportArrayCapField);
+                        }
+                    }
                 } catch (NoSuchMethodException | IllegalAccessException | WrongMethodTypeException | LinkageError e) {
                     return null;
                 }
             }
             return new IndexedEnableHandles(
-                    cIs, cEn, cDis, eIs, eEn, eDis, getCaps, coreCap, extCap, prefix, diag);
+                    cIs, cEn, cDis, eIs, eEn, eDis, getCaps, coreCap, extCap, coreVpCap, extVpCap, prefix, diag);
         }
 
         private static MethodHandle findBooleanGetterOptional(
@@ -3764,6 +3837,28 @@ public final class ShaderShadowPassDriver {
 
         boolean isSupported() {
             return selectMode() != MODE_NONE;
+        }
+
+        boolean isScissorSupported() {
+            if (getCapabilities == null || coreIsEnabledi == null || hasCoreCap == null) {
+                return false;
+            }
+            if (hasCoreViewportArrayCap == null && hasExtViewportArrayCap == null) {
+                return false;
+            }
+            try {
+                Object caps = getCapabilities.invokeExact();
+                if (caps == null || !(boolean) hasCoreCap.invokeExact(caps)) {
+                    return false;
+                }
+                return (hasCoreViewportArrayCap != null && (boolean) hasCoreViewportArrayCap.invokeExact(caps))
+                        || (hasExtViewportArrayCap != null && (boolean) hasExtViewportArrayCap.invokeExact(caps));
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return false;
+            }
         }
 
         boolean isEnabledi(int cap, int index) {
