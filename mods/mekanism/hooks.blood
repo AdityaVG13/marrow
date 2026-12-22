@@ -7,19 +7,42 @@ namespace mekanism
 // `MekLiveState` lives in a generation- and type-tagged `std.hot` shared box (atomic
 // single-owner `IDLE -> BUSY -> TAKEN` claim semantics), anchored per host context by
 // its 16-hex-digit handle stored under `MHK_LIVE_HANDLE_CFG_KEY` via `marrow.Save`.
-// Hot hooks (`on_server_tick`, `on_client_tick`, `on_hud_2d`, `on_entity_tick`) run in
+// Hot hooks (`on_server_tick`, `on_client_tick`, `on_hud_2d`, `on_world_render_instanced`,
+// `on_entity_tick`) run in
 // O(1) directly against RAM without re-deserializing `MTLV` every tick; `on_world_save`
 // and `on_world_load` persist the authenticated `MTLV` envelope via `marrow.Save`.
 // Legacy multi-argument stateful helpers in `mod_hooks.blood` use the `mek_on_*` prefix.
 // All private items in this file use the `mhk_` / `MHK_` prefix.
 
 /// Number of subscribed lifecycle hooks declared in `mods/mekanism/marrow.blood`.
-pub const MEK_BMOD_HOOK_COUNT: u64 = 18u64
+pub const MEK_BMOD_HOOK_COUNT: u64 = 19u64
+
+/// Maximum world-space cull distance (blocks) passed to `mek_submit_world_render`.
+pub const MEK_WORLD_RENDER_MAX_DIST: f32 = 128.0f32
+
+/// `marrow.Save` blob key staging a `32`-byte `MekRenderCamera` for `on_world_render_instanced`.
+pub const MEK_SAVE_KEY_RENDER_CAM: u64 = 0x4D45_4B48_4341_4D31u64
+
+/// Exact byte length of an encoded `MekRenderCamera`.
+pub const MEK_RENDER_CAM_BYTES: u64 = 32u64
+
+/// `marrow.Save` blob key staging a `64`-byte `MekBlockInteractEvent` for `on_block_interact`.
+pub const MEK_SAVE_KEY_BLOCK_INTERACT: u64 = 0x4D45_4B48_494E_5431u64
+
+/// Exact byte length of an encoded `MekBlockInteractEvent`.
+pub const MEK_BLOCK_INTERACT_BYTES: u64 = 64u64
 
 priv const MHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
 priv const MHK_NET_BUF_BYTES: u64 = 512u64
 priv const MHK_DEFAULT_SEED: u64 = 0x4D45_4B41_4E49_534Du64
 priv const MHK_LIVE_HANDLE_CFG_KEY: str = "mekanism.__live_state_handle"
+priv const MHK_MAGIC_CAM: u32 = 0x4D4B_434Du32
+priv const MHK_MAGIC_INTERACT: u32 = 0x4D4B_494Eu32
+priv const MHK_TIME_WRAP_NS: u64 = 1_000_000_000_000u64
+priv const MHK_MAX_VIEWPORT_PX: f32 = 16_384.0f32
+priv const MHK_COORD_I32_LIMIT: f64 = 2_000_000_000.0f64
+priv const MHK_KIND_SECURITY_DESK: u16 = 201u16
+priv const MHK_KIND_OREDICTIONIFICATOR: u16 = 202u16
 
 /// Held Mekanism tool/item discriminator accepted by `MekLiveState.interact_block_with_item`.
 @derive(Copy, Eq)
@@ -72,6 +95,174 @@ priv fn mhk_empty_outcome() -> MekBlockUseOutcome {
     }
 }
 
+/// Converts `kind` to its compact wire discriminant (`0..=8`).
+pub fn mek_held_item_kind_to_u8(kind: MekHeldItemKind) -> u8 {
+    match kind {
+        .None => 0u8,
+        .Configurator => 1u8,
+        .CardboardBox => 2u8,
+        .GaugeDropper => 3u8,
+        .RobitItem => 4u8,
+        .PortableTeleporter => 5u8,
+        .MekaTool => 6u8,
+        .GeigerCounter => 7u8,
+        .Dosimeter => 8u8,
+    }
+}
+
+/// Decodes a wire discriminant (`0..=8`) into `MekHeldItemKind`, defaulting unknown values to `.None`.
+pub fn mek_held_item_kind_from_u8(raw: u8) -> MekHeldItemKind {
+    match raw {
+        1u8 => .Configurator,
+        2u8 => .CardboardBox,
+        3u8 => .GaugeDropper,
+        4u8 => .RobitItem,
+        5u8 => .PortableTeleporter,
+        6u8 => .MekaTool,
+        7u8 => .GeigerCounter,
+        8u8 => .Dosimeter,
+        _ => .None,
+    }
+}
+
+/// Staged 32-byte camera pose consumed by `on_world_render_instanced`.
+///
+/// SDK v2 `marrow.Core` and `marrow.WorldRead` do not expose camera position directly yet, so
+/// callers stage the pose under `MEK_SAVE_KEY_RENDER_CAM` or call `MekLiveState.set_render_camera`.
+@derive(Copy, Eq)
+pub struct MekRenderCamera {
+    /// Active render dimension identifier.
+    pub dim: i32,
+    /// Camera world X coordinate.
+    pub x: f64,
+    /// Camera world Y coordinate.
+    pub y: f64,
+    /// Camera world Z coordinate.
+    pub z: f64,
+}
+
+/// Encodes `cam` into the first `MEK_RENDER_CAM_BYTES` (`32`) bytes of `out` (little-endian).
+/// Returns `false` when `out` is too short.
+pub fn mek_encode_render_camera(cam: MekRenderCamera, mut out: [u8]) -> bool {
+    if out.len() < MEK_RENDER_CAM_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MHK_MAGIC_CAM)
+    wire.put_i32_le(mut out, 4u64, cam.dim)
+    wire.put_f64_le(mut out, 8u64, cam.x)
+    wire.put_f64_le(mut out, 16u64, cam.y)
+    wire.put_f64_le(mut out, 24u64, cam.z)
+    true
+}
+
+/// Decodes a `32`-byte `MekRenderCamera` from `raw`, returning `.None` if truncated or invalid.
+pub fn mek_decode_render_camera(raw: [u8]) -> Option<MekRenderCamera> {
+    if raw.len() < MEK_RENDER_CAM_BYTES || wire.get_u32_le(raw, 0u64) != MHK_MAGIC_CAM {
+        return .None
+    }
+    .Some(MekRenderCamera {
+        dim: wire.get_i32_le(raw, 4u64),
+        x: wire.get_f64_le(raw, 8u64),
+        y: wire.get_f64_le(raw, 16u64),
+        z: wire.get_f64_le(raw, 24u64),
+    })
+}
+
+/// Encodes `cam` and stages it into `marrow.Save` under `MEK_SAVE_KEY_RENDER_CAM`.
+pub fn mek_stage_render_camera(cam: MekRenderCamera) -> bool needs { marrow.Save } {
+    let raw: [u8; 32] = [0u8; 32]
+    if !mek_encode_render_camera(cam, mut raw) {
+        return false
+    }
+    marrow.Save.save_blob(MEK_SAVE_KEY_RENDER_CAM, raw)
+}
+
+/// Staged 64-byte block/Robit interaction payload consumed by `on_block_interact`.
+@derive(Copy, Eq)
+pub struct MekBlockInteractEvent {
+    /// Acting player entity ID (`0` falls back to `MekLiveState.state.ui.active_player_id`).
+    pub player_id: u64,
+    /// Target block dimension identifier.
+    pub dim: i32,
+    /// Target block X coordinate.
+    pub x: i32,
+    /// Target block Y coordinate.
+    pub y: i32,
+    /// Target block Z coordinate.
+    pub z: i32,
+    /// Acting player dimension identifier.
+    pub player_dim: i32,
+    /// Clicked block face index (`0..=5`).
+    pub face: u8,
+    /// `true` when the player is sneaking.
+    pub sneaking: bool,
+    /// Held Mekanism tool/item discriminator.
+    pub held: MekHeldItemKind,
+    /// Optional explicit `Robit` index plus one (`0` performs block or Robit lookup at `(dim, x, y, z)`).
+    pub robit_index_plus_one: u32,
+    /// Acting player X coordinate.
+    pub px: f64,
+    /// Acting player Y coordinate.
+    pub py: f64,
+    /// Acting player Z coordinate.
+    pub pz: f64,
+}
+
+/// Encodes `ev` into the first `MEK_BLOCK_INTERACT_BYTES` (`64`) bytes of `out` (little-endian).
+/// Returns `false` when `out` is too short.
+pub fn mek_encode_block_interact(ev: MekBlockInteractEvent, mut out: [u8]) -> bool {
+    if out.len() < MEK_BLOCK_INTERACT_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MHK_MAGIC_INTERACT)
+    out[4u64] = ev.face
+    out[5u64] = if ev.sneaking { 1u8 } else { 0u8 }
+    out[6u64] = mek_held_item_kind_to_u8(ev.held)
+    out[7u64] = 0u8
+    wire.put_u64_le(mut out, 8u64, ev.player_id)
+    wire.put_i32_le(mut out, 16u64, ev.dim)
+    wire.put_i32_le(mut out, 20u64, ev.x)
+    wire.put_i32_le(mut out, 24u64, ev.y)
+    wire.put_i32_le(mut out, 28u64, ev.z)
+    wire.put_i32_le(mut out, 32u64, ev.player_dim)
+    wire.put_u32_le(mut out, 36u64, ev.robit_index_plus_one)
+    wire.put_f64_le(mut out, 40u64, ev.px)
+    wire.put_f64_le(mut out, 48u64, ev.py)
+    wire.put_f64_le(mut out, 56u64, ev.pz)
+    true
+}
+
+/// Decodes a `64`-byte `MekBlockInteractEvent` from `raw`, returning `.None` if truncated or invalid.
+pub fn mek_decode_block_interact(raw: [u8]) -> Option<MekBlockInteractEvent> {
+    if raw.len() < MEK_BLOCK_INTERACT_BYTES || wire.get_u32_le(raw, 0u64) != MHK_MAGIC_INTERACT {
+        return .None
+    }
+    .Some(MekBlockInteractEvent {
+        player_id: wire.get_u64_le(raw, 8u64),
+        dim: wire.get_i32_le(raw, 16u64),
+        x: wire.get_i32_le(raw, 20u64),
+        y: wire.get_i32_le(raw, 24u64),
+        z: wire.get_i32_le(raw, 28u64),
+        player_dim: wire.get_i32_le(raw, 32u64),
+        face: raw[4u64],
+        sneaking: raw[5u64] != 0u8,
+        held: mek_held_item_kind_from_u8(raw[6u64]),
+        robit_index_plus_one: wire.get_u32_le(raw, 36u64),
+        px: wire.get_f64_le(raw, 40u64),
+        py: wire.get_f64_le(raw, 48u64),
+        pz: wire.get_f64_le(raw, 56u64),
+    })
+}
+
+/// Encodes `ev` and stages it into `marrow.Save` under `MEK_SAVE_KEY_BLOCK_INTERACT`.
+pub fn mek_stage_block_interact(ev: MekBlockInteractEvent) -> bool needs { marrow.Save } {
+    let raw: [u8; 64] = [0u8; 64]
+    if !mek_encode_block_interact(ev, mut raw) {
+        return false
+    }
+    marrow.Save.save_blob(MEK_SAVE_KEY_BLOCK_INTERACT, raw)
+}
+
 /// Authoritative in-memory runtime state for a live Mekanism mod instance.
 pub struct MekLiveState {
     /// Unified Mekanism simulation, spatial pool, multiblock, and UI state.
@@ -104,6 +295,22 @@ pub struct MekLiveState {
     pub local_entity_id: u64,
     /// Active screen revision used for `apply_mek_c2s` validation.
     pub net_screen_rev: u32,
+    /// Persistent instanced-mesh handle and scratch-buffer cache (zero per-frame mesh rebuilds).
+    pub render_cache: MekRenderCache,
+    /// Active render camera dimension identifier used by `on_world_render_instanced`.
+    pub render_cam_dim: i32,
+    /// Last render camera world X coordinate used by `on_world_render_instanced`.
+    pub render_cam_x: f32,
+    /// Last render camera world Y coordinate used by `on_world_render_instanced`.
+    pub render_cam_y: f32,
+    /// Last render camera world Z coordinate used by `on_world_render_instanced`.
+    pub render_cam_z: f32,
+    /// Last animation timestamp (seconds) passed to `mek_submit_world_render`.
+    pub render_time_sec: f32,
+    /// Telemetry returned by the most recent `mek_submit_world_render` submission.
+    pub render_last_stats: MekRenderStats,
+    /// Total number of instanced world-render frames submitted against this state.
+    pub render_frames: u64,
 }
 
 /// Creates a fresh empty `MekLiveState`.
@@ -124,6 +331,14 @@ pub fn MekLiveState.new() -> MekLiveState {
         suit_input: mek_default_suit_input(),
         local_entity_id: 1u64,
         net_screen_rev: 0u32,
+        render_cache: MekRenderCache.new(),
+        render_cam_dim: 0i32,
+        render_cam_x: 0.0f32,
+        render_cam_y: 64.0f32,
+        render_cam_z: 0.0f32,
+        render_time_sec: 0.0f32,
+        render_last_stats: MekRenderStats.zero(),
+        render_frames: 0u64,
     }
 }
 
@@ -140,10 +355,28 @@ pub fn MekLiveState.init(mut live: MekLiveState) needs { marrow.Core, marrow.Dat
     live.initialized = true
 }
 
-/// Shuts down `live`, closing any open screen and marking it uninitialized.
+/// Shuts down `live`, invalidating cached GPU mesh handles, closing any open screen, and
+/// marking it uninitialized.
 pub fn MekLiveState.shutdown(mut live: MekLiveState) {
+    MekRenderCache.invalidate(mut live.render_cache)
+    live.render_last_stats = MekRenderStats.zero()
     close_screen(mut live.state)
     live.initialized = false
+}
+
+/// Updates the cached render camera pose and active dimension on `live`.
+pub fn MekLiveState.set_render_camera(mut live: MekLiveState, dim: i32, x: f32, y: f32, z: f32) {
+    live.render_cam_dim = dim
+    live.render_cam_x = x
+    live.render_cam_y = y
+    live.render_cam_z = z
+    live.render_cache.active_dim = dim
+}
+
+/// Clears cached `GpuV2` mesh handles inside `live.render_cache` while retaining scratch capacity.
+pub fn MekLiveState.invalidate_render_cache(mut live: MekLiveState) {
+    MekRenderCache.invalidate(mut live.render_cache)
+    live.render_last_stats = MekRenderStats.zero()
 }
 
 /// Advances all Mekanism server-side subsystems by one deterministic tick.
@@ -550,6 +783,8 @@ pub fn MekLiveState.load_world(mut live: MekLiveState) -> bool needs { marrow.Sa
     }
     match mek_on_world_load(mut live.state, buf.view_of()[0u64..need]) {
         .Ok(_) => {
+            MekRenderCache.invalidate(mut live.render_cache)
+            live.render_last_stats = MekRenderStats.zero()
             live.dirty = false
             true
         },
@@ -721,13 +956,291 @@ priv fn mhk_release_live_state(handle: u64, persisted: bool, move st: MekLiveSta
     }
 }
 
-/// Drops any active module-scoped `MekLiveState` holder and clears its stored handle
-/// without erasing persisted `MTLV` world save blobs. Safe to call when already reset.
+/// Read-only diagnostic snapshot of the resident `MekLiveState.render_cache` and last frame stats.
+@derive(Eq)
+pub struct MekRenderSnapshot {
+    /// `true` when a live `MekLiveState` box is currently anchored and not busy.
+    pub present: bool,
+    /// Number of non-zero mesh handles currently cached inside `MekRenderCache`.
+    pub registered_mesh_count: u32,
+    /// Cumulative number of mesh builds performed by `MekRenderCache`.
+    pub total_rebuilds: u64,
+    /// Total number of `on_world_render_instanced` frames executed against this box.
+    pub frames_rendered: u64,
+    /// Active render dimension stored on `MekRenderCache`.
+    pub active_dim: i32,
+    /// Per-frame telemetry from the most recent `mek_submit_world_render` call.
+    pub last_stats: MekRenderStats,
+}
+
+priv fn mhk_copy_render_stats(s: MekRenderStats) -> MekRenderStats {
+    MekRenderStats {
+        meshes_registered: s.meshes_registered,
+        cache_hits: s.cache_hits,
+        draw_calls: s.draw_calls,
+        instances_submitted: s.instances_submitted,
+        line_draw_calls: s.line_draw_calls,
+        line_segments_submitted: s.line_segments_submitted,
+        culled_count: s.culled_count,
+        energy_cubes_drawn: s.energy_cubes_drawn,
+        robits_drawn: s.robits_drawn,
+        transmitters_drawn: s.transmitters_drawn,
+        transit_items_drawn: s.transit_items_drawn,
+        wind_gens_drawn: s.wind_gens_drawn,
+        solar_gens_drawn: s.solar_gens_drawn,
+        adv_solar_gens_drawn: s.adv_solar_gens_drawn,
+        dynamic_tanks_drawn: s.dynamic_tanks_drawn,
+        fission_reactors_drawn: s.fission_reactors_drawn,
+        turbines_drawn: s.turbines_drawn,
+        fusion_reactors_drawn: s.fusion_reactors_drawn,
+        digital_miners_drawn: s.digital_miners_drawn,
+    }
+}
+
+priv fn mhk_empty_render_snapshot() -> MekRenderSnapshot {
+    MekRenderSnapshot {
+        present: false,
+        registered_mesh_count: 0u32,
+        total_rebuilds: 0u64,
+        frames_rendered: 0u64,
+        active_dim: 0i32,
+        last_stats: MekRenderStats.zero(),
+    }
+}
+
+priv fn mhk_clear_blob(key: u64) needs { marrow.Save } {
+    let zero: [u8; 0] = []
+    let _: bool = marrow.Save.save_blob(key, zero)
+}
+
+priv fn mhk_sample_time_sec(host_tick: u64, state_tick: u64) -> f32 needs { marrow.Core } {
+    let ns: u64 = marrow.Core.wall_time_ns()
+    if ns > 0u64 {
+        return ((ns % MHK_TIME_WRAP_NS).to_f64() * 1.0e-9f64).to_f32()
+    }
+    let dt: f32 = marrow.Core.dt()
+    if host_tick > 0u64 && dt > 0.0f32 && std.f32.is_finite(dt) {
+        return (host_tick % 60_000u64).to_f32() * dt
+    }
+    (state_tick % 20_000u64).to_f32() * 0.05f32
+}
+
+priv fn mhk_apply_staged_camera(mut live: MekLiveState) needs { marrow.Save } {
+    let raw: [u8; 32] = [0u8; 32]
+    if marrow.Save.load_blob(MEK_SAVE_KEY_RENDER_CAM, mut raw) >= MEK_RENDER_CAM_BYTES.to_i64() {
+        if mek_decode_render_camera(raw) is .Some(cam) {
+            live.render_cam_dim = cam.dim
+            live.render_cam_x = cam.x.to_f32()
+            live.render_cam_y = cam.y.to_f32()
+            live.render_cam_z = cam.z.to_f32()
+        }
+    }
+    live.render_cache.active_dim = live.render_cam_dim
+}
+
+priv fn mhk_clamp_viewport_px(v: f32) -> i32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0i32
+    }
+    if v >= MHK_MAX_VIEWPORT_PX {
+        return MHK_MAX_VIEWPORT_PX.to_i32()
+    }
+    v.to_i32()
+}
+
+priv fn mhk_finite_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+priv fn mhk_find_robit_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let n: u64 = st.robits.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rdim: i32 = if i < st.robit_aux.len() { st.robit_aux[i].cur_dim } else { 0i32 }
+        if rdim == dim {
+            let rx_f: f64 = st.robits[i].pos_x
+            let ry_f: f64 = st.robits[i].pos_y
+            let rz_f: f64 = st.robits[i].pos_z
+            if std.f64.is_finite(rx_f) && std.f64.is_finite(ry_f) && std.f64.is_finite(rz_f)
+                && std.f64.abs(rx_f) < MHK_COORD_I32_LIMIT
+                && std.f64.abs(ry_f) < MHK_COORD_I32_LIMIT
+                && std.f64.abs(rz_f) < MHK_COORD_I32_LIMIT
+            {
+                let rx: i32 = std.f64.floor(rx_f).to_i32()
+                let ry: i32 = std.f64.floor(ry_f).to_i32()
+                let rz: i32 = std.f64.floor(rz_f).to_i32()
+                if rx == x && rz == z && (ry == y || ry == y + 1i32) {
+                    return .Some(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mhk_fallback_screen_ref(bk: MekBlockKind) -> Option<MekScreenRef> {
+    match bk {
+        .AdvancedSolarGenerator
+        | .ElectricPump
+        | .FluidicPlenisher
+        | .ResistiveHeater
+        | .FuelwoodHeater
+        | .LaserAmplifier
+        | .LaserTractorBeam
+        | .SeismicVibrator
+        | .PigmentExtractor
+        | .PigmentMixer
+        | .NutritionalLiquifier
+        | .DimensionalStabilizer => .Some(.Core(.ElectricMachine)),
+        .QioImporter | .QioExporter | .QioRedstoneAdapter => .Some(.Core(.QioDashboard)),
+        _ => .None,
+    }
+}
+
+priv fn mhk_dispatch_block_interact(mut live: MekLiveState, ev: MekBlockInteractEvent, pid: u64) -> (u16, bool) {
+    if !std.f64.is_finite(ev.px) || !std.f64.is_finite(ev.py) || !std.f64.is_finite(ev.pz) {
+        return (0u16, false)
+    }
+    if ev.robit_index_plus_one > 0u32 {
+        let ridx: u64 = (ev.robit_index_plus_one - 1u32).to_u64()
+        if MekLiveState.open_robit(mut live, pid, ridx, ev.player_dim, ev.px, ev.py, ev.pz) is .Some(scr) {
+            return (mek_screen_ref_kind_id(scr).to_u16(), false)
+        }
+        return (0u16, false)
+    }
+    let out: MekBlockUseOutcome = MekLiveState.interact_block_with_item(
+        mut live,
+        pid,
+        ev.player_dim,
+        ev.px,
+        ev.py,
+        ev.pz,
+        ev.dim,
+        ev.x,
+        ev.y,
+        ev.z,
+        ev.face,
+        ev.sneaking,
+        ev.held,
+    )
+    if out.opened_screen is .Some(scr) {
+        return (mek_screen_ref_kind_id(scr).to_u16(), out.world_changed)
+    }
+    if out.handled || ev.held != .None
+        || !mek_can_reach_block(ev.player_dim, ev.px, ev.py, ev.pz, ev.dim, ev.x, ev.y, ev.z)
+    {
+        return (0u16, out.world_changed)
+    }
+    match find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z) {
+        .Some((.SecurityDesk, _)) => (MHK_KIND_SECURITY_DESK, out.world_changed),
+        .Some((.Oredictionificator, _)) => (MHK_KIND_OREDICTIONIFICATOR, out.world_changed),
+        .Some((.Chargepad, _)) => {
+            if mhk_find_robit_at(live.state, ev.dim, ev.x, ev.y, ev.z) is .Some(ridx) {
+                if MekLiveState.open_robit(mut live, pid, ridx, ev.player_dim, ev.px, ev.py, ev.pz) is .Some(scr) {
+                    return (mek_screen_ref_kind_id(scr).to_u16(), out.world_changed)
+                }
+            }
+            (0u16, out.world_changed)
+        },
+        .Some((bk, h)) => {
+            if mhk_fallback_screen_ref(bk) is .Some(scr) {
+                live.state.selected_id = 0u32
+                live.state.selected_handle = h
+                if open_screen_ref(mut live.state, pid, scr, ev.dim, ev.x, ev.y, ev.z) {
+                    if scr == .Core(.ElectricMachine) && pid == live.state.ui.active_player_id {
+                        live.state.ui.machine_screen_override = .Some(.ElectricMachine)
+                    }
+                    return (mek_screen_ref_kind_id(scr).to_u16(), out.world_changed)
+                }
+            }
+            (0u16, out.world_changed)
+        },
+        .None => {
+            if mhk_find_robit_at(live.state, ev.dim, ev.x, ev.y, ev.z) is .Some(ridx) {
+                if MekLiveState.open_robit(mut live, pid, ridx, ev.player_dim, ev.px, ev.py, ev.pz) is .Some(scr) {
+                    return (mek_screen_ref_kind_id(scr).to_u16(), out.world_changed)
+                }
+            }
+            (0u16, out.world_changed)
+        },
+    }
+}
+
+/// Invalidates `render_cache`, drops any active module-scoped `MekLiveState` holder, and clears
+/// its stored handle without erasing persisted `MTLV` world save blobs. Safe when already reset.
 pub fn mek_reset_live_state() needs { marrow.Save } {
     let h: u64 = mhk_load_handle()
     if h != 0u64 {
+        if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
+            let live: MekLiveState = move value
+            MekRenderCache.invalidate(mut live.render_cache)
+            live.render_last_stats = MekRenderStats.zero()
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
+        }
         let _: bool = std.hot.try_box_drop<MekLiveState>(h)
         marrow.Save.cfg_set(MHK_LIVE_HANDLE_CFG_KEY, "")
+    }
+}
+
+/// Returns a read-only `MekRenderSnapshot` of the active resident `MekRenderCache`, or an empty
+/// snapshot (`present == false`) when uninitialized or currently claimed elsewhere.
+pub fn mek_live_render_snapshot() -> MekRenderSnapshot needs { marrow.Save } {
+    let h: u64 = mhk_load_handle()
+    if h == 0u64 {
+        return mhk_empty_render_snapshot()
+    }
+    match std.hot.try_box_claim<MekLiveState>(h) {
+        .Claimed { value } => {
+            let snap: MekRenderSnapshot = MekRenderSnapshot {
+                present: true,
+                registered_mesh_count: value.render_cache.registered_mesh_count,
+                total_rebuilds: value.render_cache.total_rebuilds,
+                frames_rendered: value.render_frames,
+                active_dim: value.render_cache.active_dim,
+                last_stats: mhk_copy_render_stats(value.render_last_stats),
+            }
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move value)
+            snap
+        },
+        .Busy => mhk_empty_render_snapshot(),
+        .Invalid => mhk_empty_render_snapshot(),
+    }
+}
+
+/// Returns the active `MekScreenRef` open on the resident `MekLiveState`, or `.None` when
+/// closed, showing a non-cataloged utility panel, uninitialized, or busy.
+pub fn mek_live_active_screen_ref() -> Option<MekScreenRef> needs { marrow.Save } {
+    let h: u64 = mhk_load_handle()
+    if h == 0u64 {
+        return .None
+    }
+    match std.hot.try_box_claim<MekLiveState>(h) {
+        .Claimed { value } => {
+            let scr: Option<MekScreenRef> = active_screen_ref(value.state)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move value)
+            scr
+        },
+        .Busy => .None,
+        .Invalid => .None,
+    }
+}
+
+/// Returns the active `MekActiveScreen` open on the resident `MekLiveState`, or `.None` when
+/// closed, uninitialized, or busy.
+pub fn mek_live_active_screen() -> MekActiveScreen needs { marrow.Save } {
+    let h: u64 = mhk_load_handle()
+    if h == 0u64 {
+        return .None
+    }
+    match std.hot.try_box_claim<MekLiveState>(h) {
+        .Claimed { value } => {
+            let scr: MekActiveScreen = value.state.active_screen
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move value)
+            scr
+        },
+        .Busy => .None,
+        .Invalid => .None,
     }
 }
 
@@ -753,7 +1266,7 @@ pub fn mek_live_state_snapshot() -> MekLiveSnapshot needs { marrow.Save } {
 // Canonical 0-argument SDK v2 `bmod_entry` hook dispatchers matching `marrow.blood`
 // ---------------------------------------------------------------------------
 
-/// Returns the `18` canonical 0-argument `bmod_entry` hook function names matching
+/// Returns the `19` canonical 0-argument `bmod_entry` hook function names matching
 /// `mods/mekanism/marrow.blood` in strictly ascending `manifest.HOOK_*` bit order.
 pub fn mek_bmod_hook_fn_names() -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity<str>(MEK_BMOD_HOOK_COUNT)
@@ -772,6 +1285,7 @@ pub fn mek_bmod_hook_fn_names() -> Vec<str> {
     out.push("on_chunk_unload")
     out.push("on_world_load")
     out.push("on_world_save")
+    out.push("on_world_render_instanced")
     out.push("on_entity_tick")
     out.push("on_combat_damage")
     out.push("on_item_action")
@@ -882,13 +1396,19 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
             if live.state.active_screen == .None && !live.state.ui.show_rad_hud {
                 return
             }
+            let iw: i32 = mhk_clamp_viewport_px(vp_w)
+            let ih: i32 = mhk_clamp_viewport_px(vp_h)
+            if iw <= 0i32 || ih <= 0i32 {
+                return
+            }
+            // W6-MEK-GUI-UIV2 hook: if mek_render_hud_sdk(mut live.state) { return }
             if MekLiveState.render_hud_ext(mut live) {
                 return
             }
-            let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
-            let scroll: f32 = marrow.Input.scroll_delta()
-            let iw: i32 = if vp_w > 0.0f32 && std.f32.is_finite(vp_w) { vp_w.to_i32() } else { 0i32 }
-            let ih: i32 = if vp_h > 0.0f32 && std.f32.is_finite(vp_h) { vp_h.to_i32() } else { 0i32 }
+            let (raw_mx, raw_my): (f32, f32) = marrow.Input.mouse_pos()
+            let mx: f32 = mhk_finite_f32(raw_mx)
+            let my: f32 = mhk_finite_f32(raw_my)
+            let scroll: f32 = mhk_finite_f32(marrow.Input.scroll_delta())
             let ctx: ui.UiContext = ui.UiContext.new()
             ui.begin_frame(mut ctx, iw, ih, 1.0f32, mx, my, lmb_down, lmb_clicked, scroll)
             MekLiveState.render_hud(mut live, mut ctx)
@@ -995,16 +1515,42 @@ pub fn on_block_break() needs { marrow.Core, marrow.Save } {
     }
 }
 
-/// Canonical SDK v2 `HOOK_BLOCK_INTERACT` entrypoint (`bmod_entry`): checks active screen
-/// state on the resident `MekLiveState` when a block interaction notification arrives.
-pub fn on_block_interact() needs { marrow.Core, marrow.Save } {
+/// Canonical SDK v2 `HOOK_BLOCK_INTERACT` entrypoint (`bmod_entry`): consumes an optional
+/// `64`-byte `MekBlockInteractEvent` staged under `MEK_SAVE_KEY_BLOCK_INTERACT`, maps every
+/// placed Mekanism machine, factory, generator, storage cube/tank, QIO block, `DigitalMiner`,
+/// `Robit` (explicit or standing on a `Chargepad`/target cell), and formed multiblock controller
+/// or port to its `MekScreenRef` (or `SecurityDesk`/`Oredictionificator` utility screen), and
+/// notifies `marrow.WorldWrite.open_screen`. Transmitters have no GUI screen when empty-handed
+/// and are configured via `MekHeldItemKind.Configurator`; `LogisticalSorter` opens its own screen.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
+    let raw: [u8; 64] = [0u8; 64]
+    if marrow.Save.load_blob(MEK_SAVE_KEY_BLOCK_INTERACT, mut raw) < MEK_BLOCK_INTERACT_BYTES.to_i64() {
+        return
+    }
+    let .Some(ev) = mek_decode_block_interact(raw) else {
+        return
+    }
+    mhk_clear_blob(MEK_SAVE_KEY_BLOCK_INTERACT)
     match mhk_acquire_live_state() {
         .Busy => {},
         .Ready { handle, persisted, state } => {
             let live: MekLiveState = move state
             defer mhk_release_live_state(handle, persisted, move live)
-            let _has_screen: bool = active_screen_ref(live.state).is_some()
+            let pid: u64 = if ev.player_id != 0u64 {
+                ev.player_id
+            } else if live.state.ui.active_player_id != 0u64 {
+                live.state.ui.active_player_id
+            } else {
+                1u64
+            }
+            let (screen_id, world_changed): (u16, bool) = mhk_dispatch_block_interact(mut live, ev, pid)
+            if world_changed {
+                marrow.Save.mark_dirty()
+            }
+            if screen_id != 0u16 {
+                let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), screen_id, ev.dim, ev.x, ev.y, ev.z)
+            }
         },
     }
 }
@@ -1046,6 +1592,8 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
         .Ready { handle, persisted, state } => {
             let live: MekLiveState = move state
             defer mhk_release_live_state(handle, persisted, move live)
+            MekRenderCache.invalidate(mut live.render_cache)
+            live.render_last_stats = MekRenderStats.zero()
             let ok: bool = MekLiveState.load_world(mut live)
             if ok {
                 let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
@@ -1073,6 +1621,43 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
                 marrow.Core.log(marrow.LogLevel.Warn, "mekanism: world save rejected by host")
             }
             ok
+        },
+    }
+}
+
+/// Canonical SDK v2 `HOOK_WORLD_RENDER_INSTANCED` entrypoint (`bmod_entry`): submits all
+/// visible, distance-culled (`128.0` blocks) Mekanism 3D instanced meshes and optional Digital
+/// Miner bounds through `mek_submit_world_render` against the cached `MekRenderCache` inside
+/// the resident `std.hot` `MekLiveState` (zero per-frame mesh rebuilds).
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.GpuV2, marrow.Save } {
+    let host_tick: u64 = marrow.Core.tick()
+    let h: u64 = mhk_load_handle()
+    if h == 0u64 {
+        return
+    }
+    match std.hot.try_box_claim<MekLiveState>(h) {
+        .Busy => {},
+        .Invalid => {},
+        .Claimed { value } => {
+            let live: MekLiveState = move value
+            defer mhk_release_live_state(h, true, move live)
+            mhk_apply_staged_camera(mut live)
+            let time_sec: f32 = mhk_sample_time_sec(host_tick, live.state.tick)
+            let cam_x: f32 = live.render_cam_x
+            let cam_y: f32 = live.render_cam_y
+            let cam_z: f32 = live.render_cam_z
+            let stats: MekRenderStats = mek_submit_world_render(
+                mut live.render_cache,
+                live.state,
+                time_sec,
+                cam_x,
+                cam_y,
+                cam_z,
+                MEK_WORLD_RENDER_MAX_DIST,
+            )
+            live.render_time_sec = time_sec
+            live.render_last_stats = move stats
+            live.render_frames = live.render_frames + 1u64
         },
     }
 }
