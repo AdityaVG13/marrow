@@ -982,6 +982,190 @@ test "p1t_qio_unbound_array_insert_rejects_mounted_uuid" {
     assert unbound2.offline_disks.len() == 1u64
 }
 
+test "p1t_qio_checked_insert_and_mount_preserve_rejected_drive_contents" {
+    let iron: resource.ResourceKey = item_key(1u32)
+    let mgr: QioManager = QioManager.new()
+    let freq_a: QioFreqKey = QioFreqKey.public(qio_hash_name("lossless-a"))
+    let freq_b: QioFreqKey = QioFreqKey.public(qio_hash_name("lossless-b"))
+
+    assert QioManager.mount_drive(mut mgr, freq_a, qio_new_drive(.Base, 7u64, 9u64)) != QIO_MOUNT_SEQ_INVALID
+
+    let dup: storage.StorageDisk = qio_new_drive(.Base, 7u64, 9u64)
+    assert storage.StorageDisk.insert(mut dup, iron, 64i64, false).stored == 64i64
+
+    let unbound: QioDriveArray = QioDriveArray.new(10u32, 0i32, 64i32, 0i32, 0i32)
+    let .Err(r1) = QioManager.array_insert_drive_checked(mut mgr, mut unbound, 0u64, .Base, move dup) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.used(r1) == 64i64
+    assert storage.StorageDisk.get(r1, iron) == 64i64
+    assert r1.uuid_hi == 7u64 && r1.uuid_lo == 9u64
+    assert !unbound.slot_occupied[0u64] && unbound.offline_disks.len() == 0u64
+
+    let bound: QioDriveArray = QioDriveArray.new(11u32, 0i32, 64i32, 1i32, 0i32)
+    assert QioManager.bind_drive_array(mut mgr, mut bound, freq_a)
+    let .Err(r2) = QioManager.array_insert_drive_checked(mut mgr, mut bound, 0u64, .Base, move r1) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(r2, iron) == 64i64
+    assert !bound.slot_occupied[0u64]
+
+    let .Err(r3) = QioManager.mount_drive_checked(mut mgr, freq_b, move r2) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(r3, iron) == 64i64
+    assert QioManager.find_freq(mgr, freq_b).is_none()
+
+    // Direct unbound helper also returns the disk on bad slot, occupied slot, or bound array.
+    let .Err(r4) = QioDriveArray.insert_drive_checked(mut bound, 0u64, .Base, move r3) else {
+        assert false
+        return
+    }
+    let .Err(r5) = QioDriveArray.insert_drive_checked(mut unbound, 12u64, .Base, move r4) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(r5, iron) == 64i64
+
+    assert QioDriveArray.insert_drive_checked(mut unbound, 0u64, .Base, qio_new_drive(.Base, 8u64, 1u64)) is .Ok(_)
+    let .Err(r6) = QioDriveArray.insert_drive_checked(mut unbound, 0u64, .Base, move r5) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(r6, iron) == 64i64
+
+    // Once (7, 9) is unmounted, the returned disk can be inserted and removed with all 64 iron intact.
+    assert QioManager.unmount_drive(mut mgr, freq_a, 7u64, 9u64).is_some()
+    assert QioManager.array_insert_drive_checked(mut mgr, mut unbound, 1u64, .Base, move r6) is .Ok(_)
+    let .Some(pulled) = QioManager.array_remove_drive(mut mgr, mut unbound, 1u64) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(pulled, iron) == 64i64
+}
+
+test "p1t_qio_rejects_duplicate_offline_uuid_across_arrays" {
+    let iron: resource.ResourceKey = item_key(1u32)
+    let mgr: QioManager = QioManager.new()
+    let freq_a: QioFreqKey = QioFreqKey.public(qio_hash_name("offline-a"))
+    let freq_b: QioFreqKey = QioFreqKey.public(qio_hash_name("offline-b"))
+
+    let arr1: QioDriveArray = QioDriveArray.new(20u32, 0i32, 64i32, 0i32, 0i32)
+    let arr2: QioDriveArray = QioDriveArray.new(21u32, 1i32, 64i32, 0i32, 0i32)
+    assert QioManager.array_insert_drive(mut mgr, mut arr1, 0u64, .Base, qio_new_drive(.Base, 7u64, 9u64))
+
+    let dup: storage.StorageDisk = qio_new_drive(.Base, 7u64, 9u64)
+    assert storage.StorageDisk.insert(mut dup, iron, 64i64, false).stored == 64i64
+    let .Err(back) = QioManager.array_insert_drive_checked(mut mgr, mut arr2, 0u64, .Base, move dup) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(back, iron) == 64i64
+    assert !arr2.slot_occupied[0u64] && arr2.offline_disks.len() == 0u64
+
+    // Direct mount and binding a third externally populated array are both blocked while offline in arr1.
+    assert QioManager.mount_drive(mut mgr, freq_a, qio_new_drive(.Base, 7u64, 9u64)) == QIO_MOUNT_SEQ_INVALID
+    assert QioManager.find_freq(mgr, freq_a).is_none()
+    let arr3: QioDriveArray = QioDriveArray.new(22u32, 2i32, 64i32, 0i32, 0i32)
+    assert QioDriveArray.insert_drive(mut arr3, 0u64, .Base, qio_new_drive(.Base, 7u64, 9u64))
+    assert !QioManager.bind_drive_array(mut mgr, mut arr3, freq_a)
+    assert arr3.freq.is_none()
+
+    // Binding arr1 itself excludes its own offline slot; unbinding tracks it offline again.
+    assert QioManager.bind_drive_array(mut mgr, mut arr1, freq_a)
+    QioManager.unbind_drive_array(mut mgr, mut arr1)
+    assert !QioManager.array_insert_drive(mut mgr, mut arr2, 0u64, .Base, qio_new_drive(.Base, 7u64, 9u64))
+    assert QioManager.mount_drive(mut mgr, freq_b, qio_new_drive(.Base, 7u64, 9u64)) == QIO_MOUNT_SEQ_INVALID
+
+    // Removing the offline drive from arr1 frees the UUID for arr2.
+    assert QioManager.array_remove_drive(mut mgr, mut arr1, 0u64).is_some()
+    assert QioManager.array_insert_drive_checked(mut mgr, mut arr2, 0u64, .Base, move back) is .Ok(_)
+
+    // World-slice helpers inspect externally populated arrays and exclude only the transferring slot.
+    let mgr2: QioManager = QioManager.new()
+    let arrays: Vec<QioDriveArray> = Vec.new<QioDriveArray>()
+    let a0: QioDriveArray = QioDriveArray.new(30u32, 0i32, 64i32, 10i32, 0i32)
+    assert QioDriveArray.insert_drive(mut a0, 0u64, .Base, qio_new_drive(.Base, 12u64, 34u64))
+    arrays.push(move a0)
+    arrays.push(QioDriveArray.new(31u32, 0i32, 64i32, 11i32, 0i32))
+
+    let wdup: storage.StorageDisk = qio_new_drive(.Base, 12u64, 34u64)
+    assert storage.StorageDisk.insert(mut wdup, iron, 32i64, false).stored == 32i64
+    let .Err(w1) = QioManager.array_insert_drive_in_arrays(mut mgr2, mut arrays, 1u64, 0u64, .Base, move wdup) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(w1, iron) == 32i64
+    assert !arrays[1u64].slot_occupied[0u64]
+
+    let .Err(w2) = QioManager.mount_drive_with_arrays(mut mgr2, arrays.view_of(), .None, .None, freq_a, move w1) else {
+        assert false
+        return
+    }
+    let .Err(w3) = QioManager.mount_drive_with_arrays(mut mgr2, arrays.view_of(), .Some(0u64), .Some(1u64), freq_a, move w2) else {
+        assert false
+        return
+    }
+    assert QioManager.find_freq(mgr2, freq_a).is_none()
+    assert QioManager.mount_drive_with_arrays(mut mgr2, arrays.view_of(), .Some(0u64), .Some(0u64), freq_a, move w3) is .Ok(_)
+
+    // sync_offline_arrays and release_offline_array rebuild and drop offline UUID reservations.
+    let mgr3: QioManager = QioManager.new()
+    QioManager.sync_offline_arrays(mut mgr3, arrays.view_of())
+    let other: QioDriveArray = QioDriveArray.new(32u32, 0i32, 64i32, 12i32, 0i32)
+    assert !QioManager.array_insert_drive(mut mgr3, mut other, 0u64, .Base, qio_new_drive(.Base, 12u64, 34u64))
+    QioManager.release_offline_array(mut mgr3, 30u32)
+    assert QioManager.array_insert_drive(mut mgr3, mut other, 0u64, .Base, qio_new_drive(.Base, 12u64, 34u64))
+}
+
+test "p1t_qio_rejects_drive_tier_mismatch" {
+    let iron: resource.ResourceKey = item_key(1u32)
+    let mgr: QioManager = QioManager.new()
+    let freq: QioFreqKey = QioFreqKey.public(qio_hash_name("tier-check"))
+    let unbound: QioDriveArray = QioDriveArray.new(40u32, 0i32, 64i32, 0i32, 0i32)
+    let bound: QioDriveArray = QioDriveArray.new(41u32, 0i32, 64i32, 1i32, 0i32)
+    assert QioManager.bind_drive_array(mut mgr, mut bound, freq)
+
+    let base: storage.StorageDisk = qio_new_drive(.Base, 7u64, 10u64)
+    assert storage.StorageDisk.insert(mut base, iron, 16i64, false).stored == 16i64
+
+    let .Err(r1) = QioDriveArray.insert_drive_checked(mut unbound, 0u64, .HyperDense, move base) else {
+        assert false
+        return
+    }
+    assert storage.StorageDisk.get(r1, iron) == 16i64
+    assert !unbound.slot_occupied[0u64] && unbound.offline_disks.len() == 0u64
+
+    let .Err(r2) = QioManager.array_insert_drive_checked(mut mgr, mut unbound, 0u64, .HyperDense, move r1) else {
+        assert false
+        return
+    }
+    assert !unbound.slot_occupied[0u64] && unbound.offline_disks.len() == 0u64
+
+    let .Err(r3) = QioManager.array_insert_drive_checked(mut mgr, mut bound, 0u64, .HyperDense, move r2) else {
+        assert false
+        return
+    }
+    assert !bound.slot_occupied[0u64]
+    let .Some(fi) = QioManager.find_freq(mgr, freq) else { assert false; return }
+    assert mgr.networks[fi].disks.len() == 0u64
+
+    // Matching capacity with a mismatched max_types limit is also rejected.
+    let bad_types: storage.StorageDisk = qio_new_drive(.Base, 7u64, 11u64)
+    bad_types.max_types = 999u32
+    assert QioDriveArray.insert_drive_checked(mut unbound, 0u64, .Base, move bad_types) is .Err(_)
+    let bad_types2: storage.StorageDisk = qio_new_drive(.Base, 7u64, 11u64)
+    bad_types2.max_types = 999u32
+    assert !QioManager.array_insert_drive(mut mgr, mut bound, 0u64, .Base, move bad_types2)
+
+    // Matching tier succeeds without any stale UUID reservation from the rejected attempts.
+    assert QioManager.array_insert_drive_checked(mut mgr, mut unbound, 0u64, .Base, move r3) is .Ok(_)
+    assert unbound.slot_occupied[0u64] && unbound.slot_tier[0u64] == .Base
+}
+
 test "p1t_dashboard_and_robit_retain_reusable_ingredients" {
     let bucket: u64 = item_key(701u32).bits
     let wheat: u64 = item_key(702u32).bits

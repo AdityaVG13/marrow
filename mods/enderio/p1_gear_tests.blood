@@ -1072,3 +1072,69 @@ test "p1g_world_blob_rejects_machine_and_bank_at_same_cell" {
     assert world_pool.WorldPool.get_at(w.spatial, same_pos).is_some()
     assert world_pool.WorldPool.get_at(w.spatial, other_pos).is_some()
 }
+
+test "p1g_world_blob_rejects_mismatched_bank_member_counts" {
+    let mp: MachinePool = MachinePool.new(0u64)
+    let bp_one: CapacitorBankPool = CapacitorBankPool.new(1u64)
+    let p0: world_pool.DimPos = world_pool.DimPos.new(0i32, 1i32, 64i32, 0i32)
+    assert CapacitorBankPool.place_at(mut bp_one, p0, .Basic, 500_000i64).is_some()
+    let raw_one: Vec<u8> = encode_world_blob(mp, bp_one, false)
+    let .Some(pl_one) = p1g_unwrap_payload(raw_one.view_of()) else { assert false; return }
+
+    let mem_off: u64 = pl_one.len() - (4u64 + 51u64)
+    let c0_off: u64 = mem_off - 377u64
+
+    // Cluster declares 2 blocks and 1,500,000 FE with only 1 member coordinate -> rejected.
+    let too_few: Vec<u8> = pl_one.clone()
+    p1g_set_u32_le(mut too_few, c0_off + 5u64, 2u32)
+    p1g_set_u32_le(mut too_few, c0_off + 9u64, 1_500_000u32)
+    p1g_set_u32_le(mut too_few, c0_off + 13u64, 0u32)
+    assert p1g_decode_world_err(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, too_few.view_of(), false).view_of()) == .Some(.BadHeader)
+
+    // Cluster declares 1 block with 2 member coordinates -> rejected.
+    let bp_two: CapacitorBankPool = CapacitorBankPool.new(2u64)
+    assert CapacitorBankPool.place_at(mut bp_two, world_pool.DimPos.new(0i32, 10i32, 64i32, 0i32), .Basic, 250_000i64).is_some()
+    assert CapacitorBankPool.place_at(mut bp_two, world_pool.DimPos.new(0i32, 11i32, 64i32, 0i32), .Basic, 250_000i64).is_some()
+    let raw_two: Vec<u8> = encode_world_blob(mp, bp_two, false)
+    let .Some(pl_two) = p1g_unwrap_payload(raw_two.view_of()) else { assert false; return }
+    let c2_off: u64 = pl_two.len() - (4u64 + 2u64 * 51u64) - 377u64
+    let too_many: Vec<u8> = pl_two.clone()
+    p1g_set_u32_le(mut too_many, c2_off + 5u64, 1u32)
+    assert p1g_decode_world_err(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, too_many.view_of(), false).view_of()) == .Some(.BadHeader)
+
+    // Legacy v2 cluster with zero member records is preserved without rejection.
+    let legacy: Vec<u8> = Vec.with_capacity<u8>(mem_off + 4u64)
+    let k: u64 = 0u64
+    while k < mem_off {
+        legacy.push(too_few[k])
+        k += 1u64
+    }
+    legacy.push(0u8)
+    legacy.push(0u8)
+    legacy.push(0u8)
+    legacy.push(0u8)
+    let .Ok(w_leg) = try decode_world_blob(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, legacy.view_of(), false).view_of()) else {
+        assert false
+        return
+    }
+    assert w_leg.banks.clusters.len() == 1u64
+    assert w_leg.banks.clusters[0u64].block_count == 2u32
+    assert w_leg.banks.clusters[0u64].energy == 1_500_000i64
+    assert CapacitorBankPool.member_count(w_leg.banks) == 0u32
+
+    // Mixed v2 save: legacy cluster (0 members) alongside a valid coordinate-backed cluster (1 member).
+    let bp_mix: CapacitorBankPool = CapacitorBankPool.new(2u64)
+    bp_mix.clusters.push(CapacitorBankCluster.with_energy(1u32, .Basic, 2u32, 1_500_000i64))
+    bp_mix.next_id = 2u32
+    let p_coord: world_pool.DimPos = world_pool.DimPos.new(0i32, 20i32, 64i32, 0i32)
+    assert CapacitorBankPool.place_at(mut bp_mix, p_coord, .Basic, 400_000i64).is_some()
+    let raw_mix: Vec<u8> = encode_world_blob(mp, bp_mix, false)
+    let .Ok(w_mix) = try decode_world_blob(raw_mix.view_of()) else {
+        assert false
+        return
+    }
+    assert w_mix.banks.clusters.len() == 2u64
+    assert w_mix.banks.clusters[0u64].block_count == 2u32
+    assert w_mix.banks.clusters[1u64].block_count == 1u32
+    assert CapacitorBankPool.member_count(w_mix.banks) == 1u32
+}

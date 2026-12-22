@@ -168,11 +168,42 @@ priv fn qio_net_has_uuid(net: storage.StorageNetwork, uuid_hi: u64, uuid_lo: u64
     false
 }
 
+@derive(Copy, Eq)
+priv struct QioArrayOwner {
+    priv array_id: u32
+    priv dim: i32
+    priv x: i32
+    priv y: i32
+    priv z: i32
+}
+
+@derive(Copy, Eq)
+priv struct QioOfflineSlotRef {
+    priv owner: QioArrayOwner
+    priv slot: u8
+    priv uuid_hi: u64
+    priv uuid_lo: u64
+}
+
+priv fn qio_array_owner(arr: QioDriveArray) -> QioArrayOwner {
+    QioArrayOwner {
+        array_id: arr.array_id
+        dim: arr.dim
+        x: arr.x
+        y: arr.y
+        z: arr.z
+    }
+}
+
+priv fn qio_disk_matches_tier(disk: storage.StorageDisk, tier: QioDriveTier) -> bool {
+    disk.capacity == QioDriveTier.max_count(tier) && disk.max_types == QioDriveTier.max_types(tier)
+}
+
 priv fn qio_uuid_is_valid(uuid_hi: u64, uuid_lo: u64) -> bool {
     uuid_hi != 0u64 || uuid_lo != 0u64
 }
 
-priv fn qio_mgr_has_uuid(mgr: QioManager, uuid_hi: u64, uuid_lo: u64) -> bool {
+priv fn qio_mgr_has_mounted_uuid(mgr: QioManager, uuid_hi: u64, uuid_lo: u64) -> bool {
     let i: u64 = 0u64
     let n: u64 = mgr.networks.len()
     while i < n {
@@ -180,6 +211,159 @@ priv fn qio_mgr_has_uuid(mgr: QioManager, uuid_hi: u64, uuid_lo: u64) -> bool {
             return true
         }
         i += 1u64
+    }
+    false
+}
+
+priv fn qio_mgr_has_offline_uuid(
+    mgr: QioManager,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    skip_owner: Option<QioArrayOwner>,
+    skip_slot: Option<u8>,
+) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = mgr.offline_slots.len()
+    while i < n {
+        let r: QioOfflineSlotRef = mgr.offline_slots[i]
+        if r.uuid_hi == uuid_hi && r.uuid_lo == uuid_lo {
+            let skip_arr: bool = match skip_owner {
+                .Some(so) => r.owner == so,
+                .None => false,
+            }
+            let skip_sl: bool = match skip_slot {
+                .Some(ss) => r.slot == ss,
+                .None => true,
+            }
+            if !(skip_arr && skip_sl) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn qio_mgr_has_uuid(mgr: QioManager, uuid_hi: u64, uuid_lo: u64) -> bool {
+    qio_mgr_has_mounted_uuid(mgr, uuid_hi, uuid_lo)
+        || qio_mgr_has_offline_uuid(mgr, uuid_hi, uuid_lo, .None, .None)
+}
+
+priv fn qio_mgr_remove_offline_at(mut v: Vec<QioOfflineSlotRef>, idx: u64) {
+    let n: u64 = v.len()
+    if idx >= n {
+        return
+    }
+    let i: u64 = idx
+    while i + 1u64 < n {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _: Option<QioOfflineSlotRef> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn qio_mgr_untrack_offline_slot(mut mgr: QioManager, owner: QioArrayOwner, slot: u8) {
+    let i: u64 = 0u64
+    while i < mgr.offline_slots.len() {
+        let r: QioOfflineSlotRef = mgr.offline_slots[i]
+        if r.owner == owner && r.slot == slot {
+            qio_mgr_remove_offline_at(mut mgr.offline_slots, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn qio_mgr_untrack_offline_owner(mut mgr: QioManager, owner: QioArrayOwner) {
+    let i: u64 = 0u64
+    while i < mgr.offline_slots.len() {
+        if mgr.offline_slots[i].owner == owner {
+            qio_mgr_remove_offline_at(mut mgr.offline_slots, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn qio_mgr_untrack_offline_uuid_for_owner(
+    mut mgr: QioManager,
+    owner: QioArrayOwner,
+    slot: Option<u8>,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) {
+    let i: u64 = 0u64
+    while i < mgr.offline_slots.len() {
+        let r: QioOfflineSlotRef = mgr.offline_slots[i]
+        let slot_match: bool = match slot {
+            .Some(ss) => r.slot == ss,
+            .None => true,
+        }
+        if r.owner == owner && slot_match && r.uuid_hi == uuid_hi && r.uuid_lo == uuid_lo {
+            qio_mgr_remove_offline_at(mut mgr.offline_slots, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn qio_mgr_track_offline(
+    mut mgr: QioManager,
+    owner: QioArrayOwner,
+    slot: u8,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) {
+    if !qio_uuid_is_valid(uuid_hi, uuid_lo) {
+        return
+    }
+    qio_mgr_untrack_offline_slot(mut mgr, owner, slot)
+    mgr.offline_slots.push(QioOfflineSlotRef {
+        owner: owner
+        slot: slot
+        uuid_hi: uuid_hi
+        uuid_lo: uuid_lo
+    })
+}
+
+priv fn qio_arrays_has_uuid_except(
+    arrays: [QioDriveArray],
+    skip_array_idx: Option<u64>,
+    skip_slot: Option<u64>,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> bool {
+    let ai: u64 = 0u64
+    let an: u64 = arrays.len()
+    while ai < an {
+        let is_skip_arr: bool = match skip_array_idx {
+            .Some(sa) => sa == ai,
+            .None => false,
+        }
+        let s: u64 = 0u64
+        while s < QIO_DRIVE_SLOTS {
+            let is_skip: bool = if is_skip_arr {
+                match skip_slot {
+                    .Some(ss) => ss == s,
+                    .None => true,
+                }
+            } else {
+                false
+            }
+            if !is_skip
+                && arrays[ai].slot_occupied[s]
+                && arrays[ai].slot_uuid_hi[s] == uuid_hi
+                && arrays[ai].slot_uuid_lo[s] == uuid_lo
+            {
+                return true
+            }
+            s += 1u64
+        }
+        ai += 1u64
     }
     false
 }
@@ -449,30 +633,46 @@ pub fn QioDriveArray.can_insert(arr: QioDriveArray, slot: u64, uuid_hi: u64, uui
     !QioDriveArray.has_uuid(arr, uuid_hi, uuid_lo)
 }
 
-/// Inserts `disk` into `slot` of an **unbound** `QioDriveArray`.
+/// Inserts `disk` into `slot` of an **unbound** `QioDriveArray`, returning `disk` unchanged on failure.
 ///
-/// Returns `false` if `arr` is currently bound to a frequency (use `QioManager.array_insert_drive`
-/// instead), `slot >= 12`, `slot` is occupied, or the drive UUID is zero or duplicated.
-pub fn QioDriveArray.insert_drive(
+/// Returns `.Err(disk)` if `arr` is currently bound to a frequency (use
+/// `QioManager.array_insert_drive_checked` instead), `slot >= 12`, `slot` is occupied, `disk`'s
+/// capacity or `max_types` does not match `tier`, or the drive UUID is zero or duplicated.
+pub fn QioDriveArray.insert_drive_checked(
     mut arr: QioDriveArray,
     slot: u64,
     tier: QioDriveTier,
     move disk: storage.StorageDisk,
-) -> bool {
-    if arr.freq.is_some() {
-        return false
+) -> Result<(), storage.StorageDisk> {
+    if arr.freq.is_some() || !qio_disk_matches_tier(disk, tier) {
+        return .Err(move disk)
     }
     let hi: u64 = disk.uuid_hi
     let lo: u64 = disk.uuid_lo
     if !QioDriveArray.can_insert(arr, slot, hi, lo) {
-        return false
+        return .Err(move disk)
     }
     arr.slot_occupied[slot] = true
     arr.slot_tier[slot] = tier
     arr.slot_uuid_hi[slot] = hi
     arr.slot_uuid_lo[slot] = lo
     arr.offline_disks.push(move disk)
-    true
+    .Ok(())
+}
+
+/// Inserts `disk` into `slot` of an **unbound** `QioDriveArray`.
+///
+/// Returns `false` if `arr` is currently bound to a frequency (use `QioManager.array_insert_drive`
+/// instead), `slot >= 12`, `slot` is occupied, `disk` does not match `tier`, or the drive UUID is
+/// zero or duplicated. Discards `disk` on rejection; prefer `QioDriveArray.insert_drive_checked`
+/// when the caller must retain rejected drives.
+pub fn QioDriveArray.insert_drive(
+    mut arr: QioDriveArray,
+    slot: u64,
+    tier: QioDriveTier,
+    move disk: storage.StorageDisk,
+) -> bool {
+    QioDriveArray.insert_drive_checked(mut arr, slot, tier, move disk) is .Ok(_)
 }
 
 /// Removes and returns the drive from `slot` of an **unbound** `QioDriveArray`.
@@ -737,6 +937,8 @@ pub struct QioManager {
     pub keys: Vec<QioFreqKey>
     /// Backing `storage.StorageNetwork` for each frequency key at the matching index.
     pub networks: Vec<storage.StorageNetwork>
+    /// Drive UUIDs currently tracked offline in unbound `QioDriveArray` slots managed here.
+    priv offline_slots: Vec<QioOfflineSlotRef>
 }
 
 /// Creates an empty `QioManager`.
@@ -744,6 +946,45 @@ pub fn QioManager.new() -> QioManager {
     QioManager {
         keys: Vec.new<QioFreqKey>()
         networks: Vec.new<storage.StorageNetwork>()
+        offline_slots: Vec.new<QioOfflineSlotRef>()
+    }
+}
+
+/// Rebuilds `mgr`'s tracked offline drive UUID index from all unbound occupied slots in `arrays`.
+pub fn QioManager.sync_offline_arrays(mut mgr: QioManager, arrays: [QioDriveArray]) {
+    mgr.offline_slots.clear()
+    let ai: u64 = 0u64
+    let an: u64 = arrays.len()
+    while ai < an {
+        if arrays[ai].freq.is_none() {
+            let owner: QioArrayOwner = qio_array_owner(arrays[ai])
+            let s: u64 = 0u64
+            while s < QIO_DRIVE_SLOTS {
+                if arrays[ai].slot_occupied[s] {
+                    qio_mgr_track_offline(
+                        mut mgr,
+                        owner,
+                        s.to_u8(),
+                        arrays[ai].slot_uuid_hi[s],
+                        arrays[ai].slot_uuid_lo[s],
+                    )
+                }
+                s += 1u64
+            }
+        }
+        ai += 1u64
+    }
+}
+
+/// Clears tracked offline drive UUIDs owned by `array_id` after removing an array from the world.
+pub fn QioManager.release_offline_array(mut mgr: QioManager, array_id: u32) {
+    let i: u64 = 0u64
+    while i < mgr.offline_slots.len() {
+        if mgr.offline_slots[i].owner.array_id == array_id {
+            qio_mgr_remove_offline_at(mut mgr.offline_slots, i)
+        } else {
+            i += 1u64
+        }
     }
 }
 
@@ -795,21 +1036,69 @@ pub fn QioManager.remove_freq(mut mgr: QioManager, key: QioFreqKey) -> bool {
     true
 }
 
+/// Mounts `disk` directly onto `key`'s `StorageNetwork`, returning `disk` unchanged on rejection.
+///
+/// Returns `.Ok(mount_seq)` on success, or `.Err(disk)` without modifying `mgr` when the drive
+/// UUID is zero or already present on any mounted frequency or tracked offline array slot.
+pub fn QioManager.mount_drive_checked(
+    mut mgr: QioManager,
+    key: QioFreqKey,
+    move disk: storage.StorageDisk,
+) -> Result<u32, storage.StorageDisk> {
+    if !qio_uuid_is_valid(disk.uuid_hi, disk.uuid_lo) || qio_mgr_has_uuid(mgr, disk.uuid_hi, disk.uuid_lo) {
+        return .Err(move disk)
+    }
+    let idx: u64 = QioManager.get_or_create_freq(mut mgr, key)
+    .Ok(storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk))
+}
+
+/// Mounts `disk` onto `key`, checking mounted networks in `mgr` and every occupied slot in
+/// `arrays` except the optional transferring `(skip_array_idx, skip_slot)`.
+///
+/// Returns `.Err(disk)` unchanged on rejection without creating `key`.
+pub fn QioManager.mount_drive_with_arrays(
+    mut mgr: QioManager,
+    arrays: [QioDriveArray],
+    skip_array_idx: Option<u64>,
+    skip_slot: Option<u64>,
+    key: QioFreqKey,
+    move disk: storage.StorageDisk,
+) -> Result<u32, storage.StorageDisk> {
+    let hi: u64 = disk.uuid_hi
+    let lo: u64 = disk.uuid_lo
+    if !qio_uuid_is_valid(hi, lo)
+        || qio_mgr_has_mounted_uuid(mgr, hi, lo)
+        || qio_arrays_has_uuid_except(arrays, skip_array_idx, skip_slot, hi, lo)
+    {
+        return .Err(move disk)
+    }
+    if skip_array_idx is .Some(sa) && sa < arrays.len() {
+        let owner: QioArrayOwner = qio_array_owner(arrays[sa])
+        if skip_slot is .Some(ss) && ss < QIO_DRIVE_SLOTS {
+            qio_mgr_untrack_offline_uuid_for_owner(mut mgr, owner, .Some(ss.to_u8()), hi, lo)
+        } else if skip_slot.is_none() {
+            qio_mgr_untrack_offline_uuid_for_owner(mut mgr, owner, .None, hi, lo)
+        }
+    }
+    let idx: u64 = QioManager.get_or_create_freq(mut mgr, key)
+    .Ok(storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk))
+}
+
 /// Mounts `disk` directly onto `key`'s `StorageNetwork`, creating the frequency if needed.
 ///
 /// Returns the monotonic `mount_seq` assigned by `storage.StorageNetwork.mount_disk`,
 /// or `QIO_MOUNT_SEQ_INVALID` without modifying `mgr` when the drive UUID is zero or
-/// already mounted on any frequency in `mgr`.
+/// already present on any mounted frequency or tracked offline array slot. Discards `disk` on
+/// rejection; prefer `QioManager.mount_drive_checked` to retain rejected drives.
 pub fn QioManager.mount_drive(
     mut mgr: QioManager,
     key: QioFreqKey,
     move disk: storage.StorageDisk,
 ) -> u32 {
-    if !qio_uuid_is_valid(disk.uuid_hi, disk.uuid_lo) || qio_mgr_has_uuid(mgr, disk.uuid_hi, disk.uuid_lo) {
-        return QIO_MOUNT_SEQ_INVALID
+    match QioManager.mount_drive_checked(mut mgr, key, move disk) {
+        .Ok(seq) => seq,
+        .Err(_) => QIO_MOUNT_SEQ_INVALID,
     }
-    let idx: u64 = QioManager.get_or_create_freq(mut mgr, key)
-    storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk)
 }
 
 /// Unmounts and returns the drive matching `(uuid_hi, uuid_lo)` from `key`, or `.None` if absent.
@@ -843,17 +1132,21 @@ pub fn QioManager.unbind_drive_array(mut mgr: QioManager, mut arr: QioDriveArray
     let .Some(old_freq) = arr.freq else {
         return
     }
+    let owner: QioArrayOwner = qio_array_owner(arr)
     if QioManager.find_freq(mgr, old_freq) is .Some(idx) {
         let s: u64 = 0u64
         while s < QIO_DRIVE_SLOTS {
             if arr.slot_occupied[s] {
+                let hi: u64 = arr.slot_uuid_hi[s]
+                let lo: u64 = arr.slot_uuid_lo[s]
                 let removed: Option<storage.StorageDisk> = storage.StorageNetwork.unmount_disk_by_uuid(
                     mut mgr.networks[idx],
-                    arr.slot_uuid_hi[s],
-                    arr.slot_uuid_lo[s],
+                    hi,
+                    lo,
                 )
                 if removed is .Some(d) {
                     arr.offline_disks.push(move d)
+                    qio_mgr_track_offline(mut mgr, owner, s.to_u8(), hi, lo)
                 } else {
                     arr.slot_occupied[s] = false
                     arr.slot_tier[s] = .Base
@@ -872,6 +1165,7 @@ pub fn QioManager.unbind_drive_array(mut mgr: QioManager, mut arr: QioDriveArray
             arr.slot_uuid_lo[s] = 0u64
             s += 1u64
         }
+        qio_mgr_untrack_offline_owner(mut mgr, owner)
     }
     arr.freq = .None
 }
@@ -891,6 +1185,7 @@ pub fn QioManager.bind_drive_array(
     if arr.freq is .Some(cur) && QioFreqKey.matches(cur, ck) {
         return true
     }
+    let owner: QioArrayOwner = qio_array_owner(arr)
     let skip_old: Option<u64> = match arr.freq {
         .Some(old_f) => QioManager.find_freq(mgr, old_f),
         .None => .None,
@@ -910,7 +1205,9 @@ pub fn QioManager.bind_drive_array(
                 }
                 prev += 1u64
             }
-            if qio_mgr_has_uuid_outside_owner(mgr, hi, lo, skip_old) {
+            if qio_mgr_has_uuid_outside_owner(mgr, hi, lo, skip_old)
+                || qio_mgr_has_offline_uuid(mgr, hi, lo, .Some(owner), .None)
+            {
                 return false
             }
         }
@@ -940,31 +1237,42 @@ pub fn QioManager.bind_drive_array(
         }
         s += 1u64
     }
+    qio_mgr_untrack_offline_owner(mut mgr, owner)
     arr.freq = .Some(ck)
     true
 }
 
-/// Inserts `disk` into `slot` of `arr`, mounting it immediately if `arr` is bound to a frequency.
+/// Inserts `disk` into `slot` of `arr`, mounting it immediately if `arr` is bound, and returns
+/// `disk` unchanged on rejection.
 ///
-/// Returns `false` if `slot` is invalid or occupied, the drive UUID is zero, or the UUID is
-/// already present in `arr` or mounted on any frequency in `mgr`.
-pub fn QioManager.array_insert_drive(
+/// Returns `.Err(disk)` without modifying `mgr` or `arr` if `slot` is invalid or occupied, `disk`'s
+/// capacity or `max_types` does not match `tier`, the drive UUID is zero, or the UUID is already
+/// present in `arr`, mounted on any frequency in `mgr`, or tracked offline in another array.
+pub fn QioManager.array_insert_drive_checked(
     mut mgr: QioManager,
     mut arr: QioDriveArray,
     slot: u64,
     tier: QioDriveTier,
     move disk: storage.StorageDisk,
-) -> bool {
+) -> Result<(), storage.StorageDisk> {
+    if !qio_disk_matches_tier(disk, tier) {
+        return .Err(move disk)
+    }
     let hi: u64 = disk.uuid_hi
     let lo: u64 = disk.uuid_lo
     if !QioDriveArray.can_insert(arr, slot, hi, lo) {
-        return false
+        return .Err(move disk)
     }
     if qio_mgr_has_uuid(mgr, hi, lo) {
-        return false
+        return .Err(move disk)
     }
     let .Some(fk) = arr.freq else {
-        return QioDriveArray.insert_drive(mut arr, slot, tier, move disk)
+        let owner: QioArrayOwner = qio_array_owner(arr)
+        let res: Result<(), storage.StorageDisk> = QioDriveArray.insert_drive_checked(mut arr, slot, tier, move disk)
+        if res is .Ok(_) {
+            qio_mgr_track_offline(mut mgr, owner, slot.to_u8(), hi, lo)
+        }
+        return res
     }
     let idx: u64 = QioManager.get_or_create_freq(mut mgr, fk)
     disk.priority = arr.priority
@@ -973,7 +1281,73 @@ pub fn QioManager.array_insert_drive(
     arr.slot_tier[slot] = tier
     arr.slot_uuid_hi[slot] = hi
     arr.slot_uuid_lo[slot] = lo
-    true
+    .Ok(())
+}
+
+/// Inserts `disk` into `slot` of `arrays[array_idx]`, checking mounted networks in `mgr` and
+/// every occupied slot across `arrays`, returning `disk` unchanged on rejection.
+///
+/// Rejects out-of-range `array_idx`, invalid or occupied `slot`, tier mismatches, and zero UUIDs
+/// without mutating `mgr` or `arrays`.
+pub fn QioManager.array_insert_drive_in_arrays(
+    mut mgr: QioManager,
+    mut arrays: Vec<QioDriveArray>,
+    array_idx: u64,
+    slot: u64,
+    tier: QioDriveTier,
+    move disk: storage.StorageDisk,
+) -> Result<(), storage.StorageDisk> {
+    if array_idx >= arrays.len() || !qio_disk_matches_tier(disk, tier) {
+        return .Err(move disk)
+    }
+    let hi: u64 = disk.uuid_hi
+    let lo: u64 = disk.uuid_lo
+    if !QioDriveArray.can_insert(arrays[array_idx], slot, hi, lo) {
+        return .Err(move disk)
+    }
+    if qio_mgr_has_mounted_uuid(mgr, hi, lo)
+        || qio_arrays_has_uuid_except(arrays.view_of(), .Some(array_idx), .None, hi, lo)
+    {
+        return .Err(move disk)
+    }
+    let freq: Option<QioFreqKey> = arrays[array_idx].freq
+    let .Some(fk) = freq else {
+        let owner: QioArrayOwner = qio_array_owner(arrays[array_idx])
+        let res: Result<(), storage.StorageDisk> = QioDriveArray.insert_drive_checked(
+            mut arrays[array_idx],
+            slot,
+            tier,
+            move disk,
+        )
+        if res is .Ok(_) {
+            qio_mgr_track_offline(mut mgr, owner, slot.to_u8(), hi, lo)
+        }
+        return res
+    }
+    let idx: u64 = QioManager.get_or_create_freq(mut mgr, fk)
+    disk.priority = arrays[array_idx].priority
+    let _: u32 = storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk)
+    arrays[array_idx].slot_occupied[slot] = true
+    arrays[array_idx].slot_tier[slot] = tier
+    arrays[array_idx].slot_uuid_hi[slot] = hi
+    arrays[array_idx].slot_uuid_lo[slot] = lo
+    .Ok(())
+}
+
+/// Inserts `disk` into `slot` of `arr`, mounting it immediately if `arr` is bound to a frequency.
+///
+/// Returns `false` if `slot` is invalid or occupied, `disk` does not match `tier`, the drive UUID
+/// is zero, or the UUID is already present in `arr`, mounted on any frequency in `mgr`, or tracked
+/// offline in another array. Discards `disk` on rejection; prefer
+/// `QioManager.array_insert_drive_checked` to retain rejected drives.
+pub fn QioManager.array_insert_drive(
+    mut mgr: QioManager,
+    mut arr: QioDriveArray,
+    slot: u64,
+    tier: QioDriveTier,
+    move disk: storage.StorageDisk,
+) -> bool {
+    QioManager.array_insert_drive_checked(mut mgr, mut arr, slot, tier, move disk) is .Ok(_)
 }
 
 /// Removes and returns the drive in `slot` of `arr`, unmounting it first if `arr` is bound.
@@ -986,7 +1360,10 @@ pub fn QioManager.array_remove_drive(
         return .None
     }
     let .Some(fk) = arr.freq else {
-        return QioDriveArray.remove_drive(mut arr, slot)
+        let owner: QioArrayOwner = qio_array_owner(arr)
+        let removed: Option<storage.StorageDisk> = QioDriveArray.remove_drive(mut arr, slot)
+        qio_mgr_untrack_offline_slot(mut mgr, owner, slot.to_u8())
+        return removed
     }
     let hi: u64 = arr.slot_uuid_hi[slot]
     let lo: u64 = arr.slot_uuid_lo[slot]
