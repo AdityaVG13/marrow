@@ -935,6 +935,14 @@ static int msys_scissor_set(GLboolean on) {
     return 1;
 }
 
+static int msys_has_indexed_blend(void) {
+    return !g_gl.is_gles &&
+           g_gl.gl_major >= 3 &&
+           g_gl.IsEnabledi != NULL &&
+           g_gl.Enablei != NULL &&
+           g_gl.Disablei != NULL;
+}
+
 static int msys_has_indexed_color_mask(void) {
     return g_gl.indexed_color_mask_supported != 0 &&
            g_gl.GetBooleani_v != NULL &&
@@ -1750,13 +1758,48 @@ static void msys_cache_set_cap(GLenum cap, GLboolean on) {
         default:
             break;
     }
-    if (sbit != 0u && g_state_depth > 0) msys_state_save_slot(sbit);
+    int tracked = (sbit != 0ull && g_state_depth > 0 && g_state_overflow == 0);
+    int can_idx_blend = (sbit == MSYS_GLS_BLEND && msys_has_indexed_blend());
+    int had_saved = 0;
+    if (tracked) {
+        const MsysGlState *pre = msys_state_at(g_state_depth - 1);
+        had_saved = (pre->saved_mask & sbit) != 0ull ? 1 : 0;
+        /* Force an indexed blend snapshot on the first scoped GL_BLEND touch
+         * before checking the scalar cache so distinct per-buffer blend states
+         * survive even before an MRT framebuffer is created. */
+        msys_state_save_slot_ex(sbit, can_idx_blend ? 1 : 0);
+    }
     GLboolean norm = on ? GL_TRUE : GL_FALSE;
-    if (cbit != 0u && active &&
-        (g_gl_cache.valid_mask & cbit) != 0u &&
+    if (cbit != 0ull && active &&
+        (g_gl_cache.valid_mask & cbit) != 0ull &&
         *slot == norm) {
         g_gl_cache.calls_saved++;
         return;
+    }
+    if (tracked && can_idx_blend) {
+        const MsysGlState *st = msys_state_at(g_state_depth - 1);
+        int cnt = st->blend_buffer_count;
+        if (cnt > MSYS_GL_STATE_DRAW_BUFFERS) cnt = MSYS_GL_STATE_DRAW_BUFFERS;
+        int covers_all_hw = (g_gl.hw_draw_buffer_count > 0 && g_gl.hw_draw_buffer_count <= cnt);
+        if (st->blend_indexed && cnt > 1 && !covers_all_hw) {
+            int changed_any = 0;
+            for (int bi = 0; bi < cnt; bi++) {
+                if (!had_saved && st->blend_i[bi] == norm) continue;
+                if (norm) {
+                    g_gl.Enablei(GL_BLEND, (GLuint)bi);
+                } else {
+                    g_gl.Disablei(GL_BLEND, (GLuint)bi);
+                }
+                g_gl_cache.calls_issued++;
+                changed_any = 1;
+            }
+            g_gl_cache.valid_mask &= ~MSYS_GLC_BLEND_ENABLED;
+            if (changed_any) {
+                g_gl.indexed_dirty_mask |= MSYS_GLS_BLEND;
+                msys_state_mark_dirty(MSYS_GLS_BLEND);
+            }
+            return;
+        }
     }
     if (cap == GL_SCISSOR_TEST) {
         if (!msys_scissor_set(norm)) return;
