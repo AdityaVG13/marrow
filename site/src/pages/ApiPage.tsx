@@ -186,7 +186,10 @@ function buildApiUrl(next: { pkg?: string; tier?: number | null; hash?: string }
     return `/api/#${next.hash}`;
   }
   if (next.pkg && next.pkg !== "all") {
-    return next.pkg === "marrow" && next.tier == null ? "/api/" : `/api/?pkg=${encodeURIComponent(next.pkg)}`;
+    if (next.tier != null) {
+      return `/api/?pkg=${encodeURIComponent(next.pkg)}&tier=${next.tier}`;
+    }
+    return next.pkg === "marrow" ? "/api/" : `/api/?pkg=${encodeURIComponent(next.pkg)}`;
   }
   if (next.tier != null) {
     return `/api/?tier=${next.tier}`;

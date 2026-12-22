@@ -386,7 +386,8 @@ export function DocsPage({ slug }: { slug?: string }) {
 
   useEffect(() => {
     if (slug && DOC_ALIASES[slug]) {
-      navigate(`/docs/${DOC_ALIASES[slug]}/`, { replace: true });
+      const suffix = typeof window !== "undefined" ? `${window.location.search}${window.location.hash}` : "";
+      navigate(`/docs/${DOC_ALIASES[slug]}/${suffix}`, { replace: true });
     }
   }, [slug, navigate]);
 

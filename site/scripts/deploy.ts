@@ -37,7 +37,7 @@ const DEFAULT_DIST_DIR = join(SITE_DIR, "dist");
 const DEFAULT_ACCOUNT_ID = "39c67c75a6dea6b31be9c3b1d026086e";
 const DEFAULT_WORKER_NAME = "marrowmc";
 const COMPATIBILITY_DATE = "2026-12-01";
-const NOT_FOUND_HANDLING = "single-page-application";
+const NOT_FOUND_HANDLING = "404-page";
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 const BYTES_PER_MIB = 1024 * 1024;
@@ -1142,7 +1142,7 @@ async function runSelfTest(): Promise<void> {
     assert.equal(DEFAULT_ACCOUNT_ID, "39c67c75a6dea6b31be9c3b1d026086e");
     assert.equal(DEFAULT_WORKER_NAME, "marrowmc");
     assert.equal(COMPATIBILITY_DATE, "2026-12-01");
-    assert.equal(NOT_FOUND_HANDLING, "single-page-application");
+    assert.equal(NOT_FOUND_HANDLING, "404-page");
   } finally {
     await rm(tmpRoot, { recursive: true, force: true });
   }

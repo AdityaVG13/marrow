@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK } from "../data/siteData";
-import { useStore } from "../lib/store";
+import { useStore, type StageMode } from "../lib/store";
 import { LazyVideo } from "./LazyVideo";
 import { SplitCompare, type SplitLayer, type SplitMedia } from "./SplitCompare";
 
@@ -24,7 +24,7 @@ export function ShaderWipeBeat() {
   const [drawerMounted, setDrawerMounted] = useState(false);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const prevStageModeRef = useRef(stageMode);
+  const prevStageModeRef = useRef<StageMode>("video");
 
   useEffect(() => {
     if (stageMode === "compare" && prevStageModeRef.current !== "compare") {

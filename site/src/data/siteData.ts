@@ -259,12 +259,12 @@ export const HOOK_DEFS = [
   { id: "HOOK_SHUTDOWN", bit: 1, fn: "on_shutdown", label: "Shutdown" },
   { id: "HOOK_CLIENT_TICK", bit: 2, fn: "on_client_tick", label: "Client tick" },
   { id: "HOOK_SERVER_TICK", bit: 3, fn: "on_server_tick", label: "Server tick" },
-  { id: "HOOK_FRAME_BEGIN", bit: 4, fn: "on_frame", label: "Frame begin" },
+  { id: "HOOK_FRAME_BEGIN", bit: 4, fn: "on_frame_begin", label: "Frame begin" },
   { id: "HOOK_WORLD_POST", bit: 5, fn: "on_world_post", label: "World post" },
-  { id: "HOOK_HUD_2D", bit: 6, fn: "on_hud", label: "HUD 2D" },
+  { id: "HOOK_HUD_2D", bit: 6, fn: "on_hud_2d", label: "HUD 2D" },
   { id: "HOOK_INPUT", bit: 8, fn: "on_input", label: "Input" },
   { id: "HOOK_CHUNK_GEN", bit: 10, fn: "on_chunk_gen", label: "Chunk gen" },
-  { id: "HOOK_NET_S2C", bit: 14, fn: "on_packet", label: "Net S2C" },
+  { id: "HOOK_NET_S2C", bit: 14, fn: "on_net_s2c", label: "Net S2C" },
 ];
 
 export interface ClotSection {
