@@ -209,7 +209,7 @@ All three builder tracks compile concurrently using private `--db` directories (
 
 ### 3.1 Mandatory Headless E2E & Golden Screenshot Matrix (`tests/e2e`)
 
-All tracks must pass end-to-end through compiled `marrow.dll`/`.dylib`/`.so`, `marrow-agent.jar`, and `pack.clot` via `packages/agent/agent` across `1.7.10`, `1.21.1`, and `26.1.2` (clean exit `0`, inspecting the `5x` diff PNG on every snapshot change, zero HTML/synthetic mockups):
+All tracks must pass end-to-end through compiled `marrow.dll`/`.dylib`/`.so`, `marrow-agent-core.jar`, and `pack.clot` via `packages/agent/agent` across `1.7.10`, `1.21.1`, and `26.1.2` (clean exit `0`, inspecting the `5x` diff PNG on every snapshot change, zero HTML/synthetic mockups):
 
 | Golden PNG (`tests/e2e/snapshots/<ver>/`) | Required Real In-Game Keyframe Verification |
 |---|---|
