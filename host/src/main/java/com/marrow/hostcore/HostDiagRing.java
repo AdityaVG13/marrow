@@ -1,7 +1,10 @@
 package com.marrow.hostcore;
 
 import java.io.PrintStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -30,6 +33,7 @@ public final class HostDiagRing {
     public static final int NO_MOD_SLOT = -1;
 
     private static final int MAX_MESSAGE_CHARS = 4096;
+    private static final int FINGERPRINT_CHUNK_CHARS = 1024;
     private static final int MAX_ECHOED_ERROR_CODES = 4096;
     static final int MAX_INITIAL_JSON_CAPACITY = 1_048_576;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
@@ -126,13 +130,34 @@ public final class HostDiagRing {
 
     private static final class DedupeKey {
         final String code;
+        final int codeLength;
+        final byte[] codeTailDigest;
         final String message;
+        final int messageLength;
+        final byte[] messageTailDigest;
         final int hash;
 
-        DedupeKey(String code, String message) {
+        DedupeKey(
+            String code,
+            int codeLength,
+            byte[] codeTailDigest,
+            String message,
+            int messageLength,
+            byte[] messageTailDigest
+        ) {
             this.code = code;
+            this.codeLength = codeLength;
+            this.codeTailDigest = codeTailDigest;
             this.message = message;
-            this.hash = 31 * code.hashCode() + message.hashCode();
+            this.messageLength = messageLength;
+            this.messageTailDigest = messageTailDigest;
+            int h = code.hashCode();
+            h = 31 * h + codeLength;
+            h = 31 * h + Arrays.hashCode(codeTailDigest);
+            h = 31 * h + message.hashCode();
+            h = 31 * h + messageLength;
+            h = 31 * h + Arrays.hashCode(messageTailDigest);
+            this.hash = h;
         }
 
         @Override
@@ -149,7 +174,13 @@ public final class HostDiagRing {
                 return false;
             }
             DedupeKey other = (DedupeKey) o;
-            return hash == other.hash && code.equals(other.code) && message.equals(other.message);
+            return hash == other.hash
+                && codeLength == other.codeLength
+                && messageLength == other.messageLength
+                && code.equals(other.code)
+                && message.equals(other.message)
+                && Arrays.equals(codeTailDigest, other.codeTailDigest)
+                && Arrays.equals(messageTailDigest, other.messageTailDigest);
         }
     }
 
@@ -246,15 +277,26 @@ public final class HostDiagRing {
      */
     public boolean record(Severity severity, String code, int modSlot, String message) {
         Objects.requireNonNull(severity, "severity");
-        String safeCode = truncateMessage(code == null ? "" : code);
-        String safeMsg = truncateMessage(message == null ? "" : message);
+        String rawCode = code == null ? "" : code;
+        String rawMsg = message == null ? "" : message;
+        String safeCode = truncateMessage(rawCode);
+        String safeMsg = truncateMessage(rawMsg);
+        DedupeKey key = null;
+        if (dedupeWindowNs > 0L) {
+            byte[] codeDigest = rawCode.length() > MAX_MESSAGE_CHARS
+                ? fingerprintOversizedTail(rawCode, safeCode.length() - 3)
+                : null;
+            byte[] msgDigest = rawMsg.length() > MAX_MESSAGE_CHARS
+                ? fingerprintOversizedTail(rawMsg, safeMsg.length() - 3)
+                : null;
+            key = new DedupeKey(safeCode, rawCode.length(), codeDigest, safeMsg, rawMsg.length(), msgDigest);
+        }
 
         boolean inserted;
         boolean echoStderr = false;
         synchronized (this) {
             long nowNs = monoClockNs.getAsLong();
             long nowMs = wallClockMs.getAsLong();
-            DedupeKey key = dedupeWindowNs > 0L ? new DedupeKey(safeCode, safeMsg) : null;
             DedupeState st = key != null ? dedupe.get(key) : null;
             if (st != null && (nowNs - st.windowStartNs) < dedupeWindowNs) {
                 totalSuppressed++;
@@ -445,6 +487,30 @@ public final class HostDiagRing {
             cut--;
         }
         return s.substring(0, cut) + "...";
+    }
+
+    private static byte[] fingerprintOversizedTail(String raw, int start) {
+        MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError("SHA-256 unavailable", e);
+        }
+        int len = raw.length();
+        byte[] buf = new byte[Math.min(FINGERPRINT_CHUNK_CHARS, len - start) << 1];
+        int pos = start;
+        while (pos < len) {
+            int chunk = Math.min(FINGERPRINT_CHUNK_CHARS, len - pos);
+            for (int i = 0; i < chunk; i++) {
+                char c = raw.charAt(pos + i);
+                int off = i << 1;
+                buf[off] = (byte) c;
+                buf[off + 1] = (byte) (c >>> 8);
+            }
+            md.update(buf, 0, chunk << 1);
+            pos += chunk;
+        }
+        return md.digest();
     }
 
     private static String toSingleLine(String s) {

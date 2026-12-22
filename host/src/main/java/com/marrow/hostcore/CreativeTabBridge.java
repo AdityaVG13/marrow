@@ -456,7 +456,7 @@ public final class CreativeTabBridge {
         }
 
         if (targets.search != null) {
-            List<Object> searchItems = totalAdded > 0 ? allAddedItems : allResolvedItems;
+            List<Object> searchItems = shouldRefresh ? allResolvedItems : allAddedItems;
             appendItemsToCollectionField(
                 targets.search, layout.displayItemsField, searchItems,
                 clsItemStack, stackGetItem, stackFactory, diag);
@@ -1967,8 +1967,12 @@ public final class CreativeTabBridge {
     }
 
     private static void rethrowIfFatal(Throwable t) {
-        if (t instanceof VirtualMachineError) {
-            throw (VirtualMachineError) t;
+        Throwable cur = t;
+        for (int depth = 0; cur instanceof InvocationTargetException && depth < 16; depth++) {
+            cur = ((InvocationTargetException) cur).getTargetException();
+        }
+        if (cur instanceof VirtualMachineError) {
+            throw (VirtualMachineError) cur;
         }
     }
 

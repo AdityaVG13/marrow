@@ -2,6 +2,8 @@ package com.marrow.hostcore;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,6 +30,8 @@ public final class CreativeTabBridgeTest {
     /** Runs all CreativeTabBridge tests and exits cleanly on success. */
     public static void main(String[] args) throws Exception {
         testRepeatRefreshAfterMarkConnectionSyncedAndForceRefresh();
+        testReconnectWithExistingAndNewItemIncludesBothInSearch();
+        testGeneratorPropagatesWrappedVirtualMachineError();
         testEmptyAndNullInputs();
         testKeybindGlfwToLwjgl2();
         testKeybindRegister1211AndCap();
@@ -174,6 +178,249 @@ public final class CreativeTabBridgeTest {
             check(FakeTabs.CACHED == null, "forceRefresh cleared CACHED_PARAMETERS");
             checkEq(2, conn2.trees.tooltipUpdates, "forceRefresh incremented tooltip refresh");
             checkEq(2, conn2.trees.tagUpdates, "forceRefresh incremented tag refresh");
+        } finally {
+            FakeBuiltIn.TABS = null;
+            FakeTabs.CACHED = null;
+            FakeTabs.SEARCH = null;
+            FakeMinecraft.INSTANCE = null;
+            ProxyItemFactory.resetRuntimeStateForTest();
+        }
+    }
+
+    private static SymbolTable buildModernCreativeSyms() throws IOException {
+        String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
+        return SymbolTable.parse(buildMvmap(
+            HostAbi.MC_1_21_1,
+            new String[][] {
+                { "net/minecraft/core/registries/BuiltInRegistries", base + "FakeBuiltIn" },
+                { "net/minecraft/core/Registry", base + "FakeRegistry" },
+                { "net/minecraft/resources/ResourceKey", base + "FakeResourceKey" },
+                { "net/minecraft/resources/ResourceLocation", base + "FakeId" },
+                { "net/minecraft/world/item/CreativeModeTabs", base + "FakeTabs" },
+                { "net/minecraft/world/item/Item", base + "FakeItem" },
+                { "net/minecraft/world/level/ItemLike", base + "FakeItemLike" },
+                { "net/minecraft/world/item/ItemStack", base + "FakeStack" },
+                { "net/minecraft/client/Minecraft", base + "FakeMinecraft" },
+                { "net/minecraft/client/multiplayer/ClientPacketListener", base + "FakeConn" }
+            },
+            new String[][] {
+                { "net/minecraft/world/item/ItemStack", "EMPTY", "EMPTY", "L" + base + "FakeStack;" }
+            },
+            new String[][] {
+                { "net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;",
+                    "loc", "()L" + base + "FakeId;" },
+                { "net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;",
+                    "keyOf", "(Ljava/lang/Object;)L" + base + "FakeId;" },
+                { "net/minecraft/world/item/Item", "getDefaultInstance", "()Lnet/minecraft/world/item/ItemStack;",
+                    "defaultStack", "()L" + base + "FakeStack;" },
+                { "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;",
+                    "itemOf", "()L" + base + "FakeItem;" },
+                { "net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "empty", "()Z" },
+                { "net/minecraft/client/Minecraft", "getInstance", "()Lnet/minecraft/client/Minecraft;",
+                    "get", "()L" + base + "FakeMinecraft;" },
+                { "net/minecraft/client/Minecraft", "getConnection", "()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
+                    "connection", "()L" + base + "FakeConn;" }
+            }
+        ));
+    }
+
+    private static boolean containsItem(Collection<?> stacks, FakeItem target) {
+        if (stacks == null) {
+            return false;
+        }
+        for (Object elem : stacks) {
+            if (elem instanceof FakeStack && ((FakeStack) elem).item == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void testReconnectWithExistingAndNewItemIncludesBothInSearch() throws Exception {
+        ProxyItemFactory.resetRuntimeStateForTest();
+        try {
+            ProxyItemFactory.registerItemDef(makeDef(0, "testmod:wrench", ItemDef88.ITEM_TOOL));
+            ProxyItemFactory.registerItemDef(makeDef(1, "testmod:ingot", ItemDef88.ITEM_PLAIN));
+            ProxyItemFactory.registerItemDef(makeDef(2, "testmod:gear", ItemDef88.ITEM_PLAIN));
+            ProxyItemFactory.registerItemDef(makeDef(3, "testmod:dust", ItemDef88.ITEM_PLAIN));
+
+            final FakeItem vanilla = new FakeItem("minecraft:chest", -1);
+            FakeItem wrench = new FakeItem("testmod:wrench", 0);
+            FakeItem ingot = new FakeItem("testmod:ingot", 1);
+            FakeItem gear = new FakeItem("testmod:gear", 2);
+            FakeItem dust = new FakeItem("testmod:dust", 3);
+
+            FakeTab tabTools = new FakeTab(new FakeGenerator() {
+                @Override
+                public void generate(FakeParams p, FakeOutput out) {
+                    out.emit(new FakeStack(vanilla), FakeVis.PARENT_AND_SEARCH_TABS);
+                }
+            });
+            FakeTab tabIng = new FakeTab(new FakeGenerator() {
+                @Override public void generate(FakeParams p, FakeOutput out) {}
+            });
+            FakeTab tabSearch = new FakeTab(new FakeGenerator() {
+                @Override public void generate(FakeParams p, FakeOutput out) {}
+            });
+
+            FakeParams params = new FakeParams();
+            tabTools.rebuild(params);
+            tabSearch.items.add(new FakeStack(vanilla));
+
+            FakeRegistry reg = new FakeRegistry("minecraft:creative_mode_tab");
+            reg.put("minecraft:tools_and_utilities", tabTools);
+            reg.put("minecraft:ingredients", tabIng);
+            reg.put("minecraft:search", tabSearch);
+
+            FakeBuiltIn.TABS = reg;
+            FakeTabs.CACHED = params;
+            FakeTabs.SEARCH = tabSearch;
+            FakeMinecraft mc = new FakeMinecraft();
+            mc.conn = new FakeConn();
+            FakeMinecraft.INSTANCE = mc;
+
+            SymbolTable syms = buildModernCreativeSyms();
+            ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+            HostDiagRing diag = new HostDiagRing();
+
+            int added1 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, syms, Collections.<Object>singletonList(wrench), diag, cl);
+            checkEq(1, added1, "initial populate adds wrench");
+
+            // Reconnect resets search tab to vanilla while wrench remains in its category tab.
+            FakeConn conn2 = new FakeConn();
+            mc.conn = conn2;
+            tabSearch.items.clear();
+            tabSearch.searchItems.clear();
+            tabSearch.items.add(new FakeStack(vanilla));
+            FakeTabs.CACHED = params;
+            CreativeTabBridge.markConnectionSynced();
+
+            int added2 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, syms, Arrays.<Object>asList(wrench, ingot), diag, cl);
+            checkEq(1, added2, "reconnect populate reports 1 newly added item");
+            checkEq(3, tabSearch.items.size(), "reconnect search displayItems holds vanilla + existing + new");
+            check(containsItem(tabSearch.items, vanilla), "reconnect search displayItems keeps vanilla");
+            check(containsItem(tabSearch.items, wrench), "reconnect search displayItems keeps existing wrench");
+            check(containsItem(tabSearch.items, ingot), "reconnect search displayItems adds new ingot");
+            checkEq(2, tabSearch.searchItems.size(), "reconnect searchItems holds existing + new");
+            check(containsItem(tabSearch.searchItems, wrench), "reconnect searchItems keeps existing wrench");
+            check(containsItem(tabSearch.searchItems, ingot), "reconnect searchItems adds new ingot");
+            checkEq(3, conn2.trees.lastTagList.size(), "reconnect search index contains all 3 items");
+            check(containsItem(conn2.trees.lastTagList, wrench), "reconnect search index includes existing wrench");
+            check(containsItem(conn2.trees.lastTagList, ingot), "reconnect search index includes new ingot");
+
+            // Explicit forceRefresh with a mix of existing and new items also repopulates all resolved items.
+            FakeConn conn3 = new FakeConn();
+            mc.conn = conn3;
+            tabSearch.items.clear();
+            tabSearch.searchItems.clear();
+            tabSearch.items.add(new FakeStack(vanilla));
+            FakeTabs.CACHED = params;
+            int added3 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, syms, Arrays.<Object>asList(wrench, ingot, gear), diag, cl, true);
+            checkEq(1, added3, "forceRefresh populate reports 1 newly added item");
+            checkEq(4, tabSearch.items.size(), "forceRefresh search displayItems holds vanilla + all 3 mod items");
+            checkEq(3, tabSearch.searchItems.size(), "forceRefresh searchItems holds all 3 mod items");
+            check(containsItem(tabSearch.items, wrench) && containsItem(tabSearch.items, ingot)
+                && containsItem(tabSearch.items, gear), "forceRefresh search includes all resolved mod items");
+
+            // Incremental add on the same sync epoch without refresh appends only newly added items.
+            tabSearch.items.clear();
+            tabSearch.searchItems.clear();
+            tabSearch.items.add(new FakeStack(vanilla));
+            int added4 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, syms, Arrays.<Object>asList(wrench, ingot, gear, dust), diag, cl, false);
+            checkEq(1, added4, "incremental populate adds only dust");
+            checkEq(2, tabSearch.items.size(), "incremental search append only adds new dust");
+            check(containsItem(tabSearch.items, dust), "incremental search includes new dust");
+        } finally {
+            FakeBuiltIn.TABS = null;
+            FakeTabs.CACHED = null;
+            FakeTabs.SEARCH = null;
+            FakeMinecraft.INSTANCE = null;
+            ProxyItemFactory.resetRuntimeStateForTest();
+        }
+    }
+
+    private static void testGeneratorPropagatesWrappedVirtualMachineError() throws Exception {
+        ProxyItemFactory.resetRuntimeStateForTest();
+        try {
+            ProxyItemFactory.registerItemDef(makeDef(0, "testmod:wrench", ItemDef88.ITEM_TOOL));
+            ProxyItemFactory.registerItemDef(makeDef(1, "testmod:hammer", ItemDef88.ITEM_TOOL));
+
+            final FakeItem wrench = new FakeItem("testmod:wrench", 0);
+            final FakeItem hammer = new FakeItem("testmod:hammer", 1);
+
+            FakeTab tabTools = new FakeTab(new FakeGenerator() {
+                @Override public void generate(FakeParams p, FakeOutput out) {}
+            });
+            FakeTab tabSearch = new FakeTab(new FakeGenerator() {
+                @Override public void generate(FakeParams p, FakeOutput out) {}
+            });
+
+            FakeRegistry reg = new FakeRegistry("minecraft:creative_mode_tab");
+            reg.put("minecraft:tools_and_utilities", tabTools);
+            reg.put("minecraft:search", tabSearch);
+
+            FakeBuiltIn.TABS = reg;
+            FakeTabs.CACHED = null;
+            FakeTabs.SEARCH = tabSearch;
+            FakeMinecraft.INSTANCE = null;
+
+            SymbolTable syms = buildModernCreativeSyms();
+            ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+            HostDiagRing diag = new HostDiagRing();
+
+            int added = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, syms, Arrays.<Object>asList(wrench, hammer), diag, cl);
+            checkEq(2, added, "generator test populated 2 tool items");
+
+            Field genField = FakeTab.class.getDeclaredField("generator");
+            genField.setAccessible(true);
+            FakeGenerator wrapped = (FakeGenerator) genField.get(tabTools);
+            check(Proxy.isProxyClass(wrapped.getClass()), "tab generator wrapped in proxy");
+
+            // Non-fatal RuntimeException wrapped by Method.invoke is logged and does not stop subsequent items.
+            diag.clear();
+            final boolean[] hammerSeenRuntime = new boolean[1];
+            wrapped.generate(new FakeParams(), new FakeOutput() {
+                @Override
+                public void emit(FakeStack stack, FakeVis vis) {
+                    if (stack.item == wrench) {
+                        throw new IllegalStateException("non-fatal emit error");
+                    }
+                    if (stack.item == hammer) {
+                        hammerSeenRuntime[0] = true;
+                    }
+                }
+            });
+            check(hammerSeenRuntime[0], "non-fatal emit error still emits subsequent items");
+            checkEq(1, diag.size(), "non-fatal emit error logs one warning");
+
+            // Fatal VirtualMachineError wrapped in InvocationTargetException must propagate unwrapped.
+            diag.clear();
+            final InternalError sentinel = new InternalError("simulated fatal output error");
+            final boolean[] hammerSeenFatal = new boolean[1];
+            InternalError caught = null;
+            try {
+                wrapped.generate(new FakeParams(), new FakeOutput() {
+                    @Override
+                    public void emit(FakeStack stack, FakeVis vis) {
+                        if (stack.item == wrench) {
+                            throw sentinel;
+                        }
+                        if (stack.item == hammer) {
+                            hammerSeenFatal[0] = true;
+                        }
+                    }
+                });
+            } catch (InternalError e) {
+                caught = e;
+            }
+            check(caught == sentinel, "wrapped InternalError propagates unwrapped");
+            check(!hammerSeenFatal[0], "generator stops immediately on fatal VirtualMachineError");
+            checkEq(0, diag.size(), "fatal VirtualMachineError is not logged and swallowed");
         } finally {
             FakeBuiltIn.TABS = null;
             FakeTabs.CACHED = null;

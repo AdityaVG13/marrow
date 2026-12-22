@@ -102,6 +102,7 @@ public final class ProxyHelpersTest {
         testMsh2TamperAndValidation();
         testMsh2FromMcnt();
         testPortMirrorContainer();
+        testPortMirrorSyncSlotPreservesDirty();
         testWorldIdMap17GoldenAndReconcile();
         testWorldIdMap17TlvValidationAndBindings();
         testWorldIdMap17SkipsReservedRangesAndSyncs1000Blocks();
@@ -524,6 +525,70 @@ public final class ProxyHelpersTest {
         check(store.portCount() == 1, "nether port remains");
         store.clearAll();
         check(store.portCount() == 0, "clearAll empties store");
+    }
+
+    private static void testPortMirrorSyncSlotPreservesDirty() {
+        PortMirrorContainer port = new PortMirrorContainer(
+                0, 1, 2, 3, PortMirrorContainer.FACE_UP, 10, 2);
+        final int[] listenerCalls = new int[1];
+        port.setChangeListener(new ChangeListener() {
+            @Override public void onSlotChanged(PortMirrorContainer c, int idx, Slot s) {
+                listenerCalls[0]++;
+            }
+            @Override public void onPortReplaced(PortMirrorContainer c) {
+                listenerCalls[0]++;
+            }
+        });
+        port.clearDirty();
+        check(!port.isDirty(), "two-slot port starts clean after clearDirty");
+
+        // Edit slot 0 locally; single-slot import of slot 1 must preserve the dirty bit.
+        Slot local0 = Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 0x1111L, 5L, 64L, 0);
+        check(port.setSlot(0, local0), "local edit on slot 0 succeeds");
+        check(port.isDirty(), "local edit marks port dirty");
+        int callsAfterLocal = listenerCalls[0];
+
+        Slot remote1 = Slot.item(1, PortMirrorContainer.PORT_DIR_BOTH, 0x2222L, 12L, 64L, 0);
+        byte[] slot1Buf = new byte[PortMirrorContainer.PORT_SLOT_LE_BYTES];
+        check(remote1.encodeLe(slot1Buf, 0), "encode remote slot 1");
+        check(port.syncSlotFromLe(1, slot1Buf, 0), "syncSlotFromLe slot 1 succeeds");
+        check(port.isDirty(), "syncSlotFromLe on slot 1 preserves dirty bit for pending slot 0 edit");
+        check(listenerCalls[0] == callsAfterLocal, "syncSlotFromLe does not fire ChangeListener");
+        check(port.getSlot(0).resourceHash == 0x1111L && port.getSlot(0).amount == 5L,
+                "slot 0 local edit remains intact");
+        check(port.getSlot(1).resourceHash == 0x2222L && port.getSlot(1).amount == 12L,
+                "slot 1 updated from LE bytes");
+
+        // Single-slot import of slot 0 itself also preserves dirty until explicit clear or full sync.
+        Slot remote0 = Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 0x3333L, 8L, 64L, 0);
+        byte[] slot0Buf = new byte[PortMirrorContainer.PORT_SLOT_LE_BYTES];
+        check(remote0.encodeLe(slot0Buf, 0), "encode remote slot 0");
+        check(port.syncSlotFromLe(0, slot0Buf, 0), "syncSlotFromLe slot 0 succeeds");
+        check(port.isDirty(), "syncSlotFromLe on slot 0 preserves dirty bit");
+
+        // Invalid syncSlotFromLe calls reject without altering dirty state.
+        check(!port.syncSlotFromLe(2, slot0Buf, 0), "out-of-range syncSlotFromLe rejected");
+        check(!port.syncSlotFromLe(-1, slot0Buf, 0), "negative-index syncSlotFromLe rejected");
+        check(!port.syncSlotFromLe(0, null, 0), "null-buffer syncSlotFromLe rejected");
+        check(!port.syncSlotFromLe(0, new byte[8], 0), "short-buffer syncSlotFromLe rejected");
+        check(port.isDirty(), "rejected syncSlotFromLe preserves dirty bit");
+
+        // Explicit clearDirty clears it; subsequent syncSlotFromLe on a clean port stays clean.
+        port.clearDirty();
+        check(!port.isDirty(), "clearDirty clears dirty bit");
+        check(port.syncSlotFromLe(1, slot1Buf, 0), "syncSlotFromLe on clean port succeeds");
+        check(!port.isDirty(), "syncSlotFromLe does not spuriously mark clean port dirty");
+
+        // Full syncFromLe clears dirty when markDirty == false and sets it when markDirty == true.
+        check(port.setSlot(0, local0), "re-dirty port via slot 0");
+        check(port.isDirty(), "port dirty before full syncFromLe");
+        byte[] fullBuf = new byte[PortMirrorContainer.PORT_SLOT_LE_BYTES * 2];
+        check(remote0.encodeLe(fullBuf, 0) && remote1.encodeLe(fullBuf, PortMirrorContainer.PORT_SLOT_LE_BYTES),
+                "encode full two-slot buffer");
+        check(port.syncFromLe(fullBuf, 0, 2, 42, false), "full syncFromLe markDirty=false succeeds");
+        check(!port.isDirty() && port.getOwnerId() == 42, "full syncFromLe clears dirty bit");
+        check(port.syncFromLe(fullBuf, 0, 2, 42, true), "full syncFromLe markDirty=true succeeds");
+        check(port.isDirty(), "full syncFromLe sets dirty bit when requested");
     }
 
     private static void testWorldIdMap17GoldenAndReconcile() throws IOException {

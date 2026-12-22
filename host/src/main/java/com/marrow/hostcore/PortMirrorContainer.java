@@ -874,7 +874,9 @@ public final class PortMirrorContainer {
 
     /**
      * Syncs a single slot from 40 little-endian bytes exported by {@code world_mirror.encode_port_slot_le}.
-     * Does not trigger {@link ChangeListener}.
+     * Does not trigger {@link ChangeListener}. Preserves {@link #PORT_FLAG_DIRTY} so pending local
+     * edits on other slots remain visible until an explicit {@link #clearDirty()} or full
+     * {@link #syncFromLe(byte[], int, int, int, boolean)}.
      */
     public boolean syncSlotFromLe(int idx, byte[] src, int offset) {
         if (src == null || offset < 0 || src.length < PORT_SLOT_LE_BYTES
@@ -888,7 +890,6 @@ public final class PortMirrorContainer {
             }
             generation = nextGen(generation);
             slots[idx] = decoded;
-            flags &= ~PORT_FLAG_DIRTY;
             recomputeSummaryLocked();
         }
         return true;

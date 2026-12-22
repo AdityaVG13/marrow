@@ -77,6 +77,7 @@ public final class HostCoreRingTest {
         testTruncationNoHeadOfLineDeadlock(backend);
         testDualDomainRings(backend);
         testRuntimeHostFrameBindingsAndChunkIngest(backend);
+        testChunkIngestUsedBytesConcurrentSnapshot(backend);
         testConcurrentStress(backend);
         testJniAllocationTrackingClearedOnShutdown();
         testJniAllocationPausedDuringShutdown();
@@ -3686,6 +3687,135 @@ public final class HostCoreRingTest {
             return;
         }
         throw new AssertionError("FAIL: expected IndexOutOfBoundsException for " + label);
+    }
+
+    private static final class InterceptingOffHeapRegion implements OffHeapRegion {
+        private final OffHeapRegion delegate;
+        private final List<Long> acquireOffsets = new ArrayList<Long>();
+        private final Map<Integer, Runnable> afterAcquireAtCall = new HashMap<Integer, Runnable>();
+        private int acquireCount;
+
+        InterceptingOffHeapRegion(OffHeapRegion delegate) {
+            this.delegate = delegate;
+        }
+
+        void resetTrace() {
+            acquireOffsets.clear();
+            afterAcquireAtCall.clear();
+            acquireCount = 0;
+        }
+
+        void afterAcquire(int callIndex, Runnable action) {
+            afterAcquireAtCall.put(Integer.valueOf(callIndex), action);
+        }
+
+        List<Long> acquireOffsets() {
+            return acquireOffsets;
+        }
+
+        @Override public long address() { return delegate.address(); }
+        @Override public long byteSize() { return delegate.byteSize(); }
+        @Override public byte getByte(long offset) { return delegate.getByte(offset); }
+        @Override public short getShort(long offset) { return delegate.getShort(offset); }
+        @Override public int getInt(long offset) { return delegate.getInt(offset); }
+        @Override public long getLong(long offset) { return delegate.getLong(offset); }
+        @Override public float getFloat(long offset) { return delegate.getFloat(offset); }
+        @Override public double getDouble(long offset) { return delegate.getDouble(offset); }
+        @Override public void putByte(long offset, byte value) { delegate.putByte(offset, value); }
+        @Override public void putShort(long offset, short value) { delegate.putShort(offset, value); }
+        @Override public void putInt(long offset, int value) { delegate.putInt(offset, value); }
+        @Override public void putLong(long offset, long value) { delegate.putLong(offset, value); }
+        @Override public void putFloat(long offset, float value) { delegate.putFloat(offset, value); }
+        @Override public void putDouble(long offset, double value) { delegate.putDouble(offset, value); }
+        @Override public void getBytes(long offset, byte[] dst, int dstOff, int len) { delegate.getBytes(offset, dst, dstOff, len); }
+        @Override public void putBytes(long offset, byte[] src, int srcOff, int len) { delegate.putBytes(offset, src, srcOff, len); }
+        @Override public void storeLongRelease(long offset, long value) { delegate.storeLongRelease(offset, value); }
+        @Override public void fillZero(long offset, long len) { delegate.fillZero(offset, len); }
+
+        @Override
+        public long loadLongAcquire(long offset) {
+            int idx = acquireCount++;
+            acquireOffsets.add(Long.valueOf(offset));
+            long val = delegate.loadLongAcquire(offset);
+            Runnable hook = afterAcquireAtCall.remove(Integer.valueOf(idx));
+            if (hook != null) {
+                hook.run();
+            }
+            return val;
+        }
+    }
+
+    private static void testChunkIngestUsedBytesConcurrentSnapshot(NativeBackend backend) {
+        boolean threwNpe = false;
+        try {
+            ChunkIngestBridge.usedBytes(null);
+        } catch (NullPointerException expected) {
+            threwNpe = true;
+        }
+        check(threwNpe, "ChunkIngestBridge.usedBytes(null) throws NullPointerException");
+
+        final OffHeapRegion raw = ChunkIngestBridge.allocateRing(backend, 128L);
+        final ChunkIngestBridge.SectionRecord scratch = ChunkIngestBridge.SectionRecord.preallocated();
+        InterceptingOffHeapRegion spy = new InterceptingOffHeapRegion(raw);
+        Long tailOff = Long.valueOf(ChunkIngestBridge.RING_OFF_TAIL);
+        Long headOff = Long.valueOf(ChunkIngestBridge.RING_OFF_HEAD);
+
+        // 1. Empty ring: single tail-head-tail pass returns 0.
+        checkEq(0L, ChunkIngestBridge.usedBytes(spy), "usedBytes on empty ring == 0");
+        checkEq(Arrays.asList(tailOff, headOff, tailOff), spy.acquireOffsets(),
+            "usedBytes reads tail, head, tail with acquire ordering");
+
+        // 2. Race between head load (0) and second tail load: publish + drain 32 B must retry and return 0, never -32.
+        spy.resetTrace();
+        spy.afterAcquire(1, new Runnable() {
+            @Override
+            public void run() {
+                check(ChunkIngestBridge.writeUnloadSection(raw, 0, 1, 2, 3, 1), "inject publish 32 B");
+                check(ChunkIngestBridge.readSection(raw, scratch), "inject drain 32 B");
+            }
+        });
+        checkEq(0L, ChunkIngestBridge.usedBytes(spy), "usedBytes retries when tail advances and returns 0");
+        checkEq(Arrays.asList(tailOff, headOff, tailOff, tailOff, headOff, tailOff), spy.acquireOffsets(),
+            "usedBytes performs exactly one retry after single tail change");
+
+        // 3. Producer publishes between first tail and head without consumer draining: consistent 32 B on first pass.
+        spy.resetTrace();
+        spy.afterAcquire(0, new Runnable() {
+            @Override
+            public void run() {
+                check(ChunkIngestBridge.writeUnloadSection(raw, 0, 4, 5, 6, 2), "inject publish without drain");
+            }
+        });
+        checkEq(32L, ChunkIngestBridge.usedBytes(spy), "usedBytes returns 32 B when head advances while tail is stable");
+        checkEq(Arrays.asList(tailOff, headOff, tailOff), spy.acquireOffsets(),
+            "usedBytes does not retry when only head advances");
+
+        // 4. Multiple consecutive tail advances before stabilizing with 1 unread 32 B record remaining.
+        check(ChunkIngestBridge.readSection(raw, scratch), "drain prior record before multi-race");
+        spy.resetTrace();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            final int gen = 10 + attempt;
+            final boolean leaveQueued = (attempt == 2);
+            spy.afterAcquire(attempt * 3 + 1, new Runnable() {
+                @Override
+                public void run() {
+                    check(ChunkIngestBridge.writeUnloadSection(raw, 0, gen, 0, 0, gen), "multi-race publish");
+                    check(ChunkIngestBridge.readSection(raw, scratch), "multi-race drain");
+                    if (leaveQueued) {
+                        check(ChunkIngestBridge.writeUnloadSection(raw, 0, gen, 1, 0, gen + 1), "multi-race trailing publish");
+                    }
+                }
+            });
+        }
+        long usedMulti = ChunkIngestBridge.usedBytes(spy);
+        checkEq(32L, usedMulti, "usedBytes retries across multiple tail advances and settles on 32 B");
+        checkEq(12, spy.acquireOffsets().size(), "usedBytes executed 4 tail-head-tail passes (3 retries)");
+
+        // 5. Unsigned 64-bit cursor wraparound across 0xFFFFFFFFFFFFFFFFL remains positive.
+        ChunkIngestBridge.resetRing(raw);
+        raw.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, -16L);
+        raw.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 16L);
+        checkEq(32L, ChunkIngestBridge.usedBytes(raw), "usedBytes across unsigned 64-bit wraparound == 32");
     }
 
     private static void checkEq(Object exp, Object got, String msg) {

@@ -446,9 +446,14 @@ public final class ChunkIngestBridge {
     /** Returns currently queued bytes (including any active wrap padding). */
     public static long usedBytes(OffHeapRegion ring) {
         Objects.requireNonNull(ring, "ring");
-        long h = ring.loadLongAcquire(RING_OFF_HEAD);
-        long t = ring.loadLongAcquire(RING_OFF_TAIL);
-        return h - t;
+        for (;;) {
+            long tailBefore = ring.loadLongAcquire(RING_OFF_TAIL);
+            long head = ring.loadLongAcquire(RING_OFF_HEAD);
+            long tailAfter = ring.loadLongAcquire(RING_OFF_TAIL);
+            if (tailBefore == tailAfter) {
+                return head - tailBefore;
+            }
+        }
     }
 
     /** Returns approximate free bytes remaining in the circular buffer. */

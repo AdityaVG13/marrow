@@ -82,6 +82,7 @@ public final class EventAndComponentTest {
         testPlayerInvSyncTwoPlayerIsolationAndCommands();
         testPlayerInvSyncCommandValidationEdgeCases();
         testHostDiagRingOverflowGuards();
+        testHostDiagRingOversizedDedupe();
         testJniConcurrentShutdownRetainsAllocations();
         testModernDfuEnchantmentsDecodeAndRoundTrip();
 
@@ -2079,6 +2080,78 @@ public final class EventAndComponentTest {
         check(!json.contains("C7") && !json.contains("C8")
                 && json.indexOf("C9") > 0 && json.indexOf("C10") > json.indexOf("C9"),
                 "wrapped toJsonSince skips older entries and preserves order");
+    }
+
+    private static String repeatCharForDiag(char c, int count) {
+        char[] chars = new char[count];
+        Arrays.fill(chars, c);
+        return new String(chars);
+    }
+
+    private static void testHostDiagRingOversizedDedupe() {
+        final long[] monoNs = new long[] { 1_000_000L };
+        HostDiagRing ring = new HostDiagRing(32, 5_000L, () -> 10_000L, () -> monoNs[0]);
+
+        String prefix4096 = repeatCharForDiag('a', 4096);
+        String msgA = prefix4096 + "A";
+        String msgB = prefix4096 + "B";
+
+        check(ring.info("OVER", msgA), "first oversized message A recorded");
+        check(ring.info("OVER", msgB), "distinct oversized message B recorded instead of suppressed");
+        eq(ring.size(), 2, "both distinct oversized messages retained");
+        eq(ring.totalRecorded(), 2L, "totalRecorded == 2 for distinct oversized messages");
+        eq(ring.totalSuppressed(), 0L, "totalSuppressed == 0 for distinct oversized messages");
+
+        List<HostDiagRing.Entry> snap = ring.snapshot();
+        eq(snap.get(0).message().length(), 4096, "displayed message A remains capped at 4096 chars");
+        eq(snap.get(1).message().length(), 4096, "displayed message B remains capped at 4096 chars");
+        check(snap.get(0).message().endsWith("...") && snap.get(1).message().endsWith("..."),
+                "displayed oversized messages end with ellipsis");
+
+        // Exact repeat within window is still deduplicated against A only.
+        check(!ring.info("OVER", msgA), "exact repeat of oversized message A suppressed");
+        eq(ring.totalSuppressed(), 1L, "totalSuppressed == 1 after repeat");
+        snap = ring.snapshot();
+        eq(snap.get(0).suppressed(), 1L, "entry A suppressed count incremented");
+        eq(snap.get(1).suppressed(), 0L, "entry B suppressed count unchanged");
+
+        // Exact-length message ending in "..." does not collide with a truncated longer message.
+        String exactEllipsis = repeatCharForDiag('e', 4093) + "...";
+        String longerSamePrefix = repeatCharForDiag('e', 4097);
+        check(ring.info("ELL", exactEllipsis), "exact 4096 message ending in ellipsis recorded");
+        check(ring.info("ELL", longerSamePrefix), "4097 message truncating to same prefix recorded separately");
+
+        // Differences beyond multiple 1024-char fingerprint chunks are still distinguished.
+        String longTailPrefix = repeatCharForDiag('x', 4096 + 3000);
+        check(ring.info("TAIL", longTailPrefix + "1"), "long-tail message 1 recorded");
+        check(ring.info("TAIL", longTailPrefix + "2"), "long-tail message 2 recorded");
+        check(!ring.info("TAIL", longTailPrefix + "1"), "long-tail message 1 repeat suppressed");
+
+        // Oversized codes sharing the same truncated prefix are also distinguished.
+        String codePrefix = repeatCharForDiag('C', 4096);
+        check(ring.info(codePrefix + "1", "same"), "oversized code 1 recorded");
+        check(ring.info(codePrefix + "2", "same"), "oversized code 2 recorded");
+        check(!ring.info(codePrefix + "1", "same"), "oversized code 1 repeat suppressed");
+        List<HostDiagRing.Entry> afterCodes = ring.snapshot();
+        HostDiagRing.Entry lastCodeEntry = afterCodes.get(afterCodes.size() - 1);
+        eq(lastCodeEntry.code().length(), 4096, "displayed oversized code remains capped at 4096 chars");
+        check(lastCodeEntry.code().endsWith("..."), "displayed oversized code ends with ellipsis");
+
+        // Surrogate-pair truncation (cut at 4092 -> displayed length 4095) still distinguishes tails.
+        String surPrefix = repeatCharForDiag('s', 4092);
+        check(ring.info("SUR", surPrefix + "\uD83D\uDE00AAA"), "surrogate boundary message 1 recorded");
+        check(ring.info("SUR", surPrefix + "\uD83D\uDE01AAA"), "surrogate boundary message 2 recorded");
+        List<HostDiagRing.Entry> afterSur = ring.snapshot();
+        eq(afterSur.get(afterSur.size() - 1).message().length(), 4095,
+                "surrogate-boundary displayed message truncated to 4095 chars");
+
+        // Distinct unpaired surrogates past truncation stay distinct (raw UTF-16 code units hashed).
+        check(ring.info("UNP", repeatCharForDiag('u', 4096) + "\uD800"), "unpaired surrogate D800 recorded");
+        check(ring.info("UNP", repeatCharForDiag('u', 4096) + "\uD801"), "unpaired surrogate D801 recorded");
+
+        // Advancing past the deduplication window records the oversized message again.
+        monoNs[0] += 5_000_000_000L;
+        check(ring.info("OVER", msgA), "oversized message A recorded again after window expires");
     }
 
     private static void testMcp1EmptyAndByteParity() {
