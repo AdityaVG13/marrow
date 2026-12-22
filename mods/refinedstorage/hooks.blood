@@ -39,9 +39,10 @@ pub const RS_BMOD_HOOKS_MASK: u64 = wire.HOOK_INIT
     | wire.HOOK_WORLD_SAVE
     | wire.HOOK_ITEM_ACTION
 
-/// Complete 16-hook `wire.HOOK_*` bitmask matching `mods/refinedstorage/marrow.blood`
-/// (extends `RS_BMOD_HOOKS_MASK` with `ChunkLoad`, `ChunkUnload`, and `WorldRenderInstanced`).
+/// Complete 17-hook `wire.HOOK_*` bitmask matching `mods/refinedstorage/marrow.blood`
+/// (extends `RS_BMOD_HOOKS_MASK` with `Input`, `ChunkLoad`, `ChunkUnload`, and `WorldRenderInstanced`).
 pub const RS_BMOD_FULL_HOOKS_MASK: u64 = RS_BMOD_HOOKS_MASK
+    | wire.HOOK_INPUT
     | wire.HOOK_CHUNK_LOAD
     | wire.HOOK_CHUNK_UNLOAD
     | wire.HOOK_WORLD_RENDER_INSTANCED
@@ -232,15 +233,16 @@ pub fn rs_bmod_hook_fns() -> Vec<str> {
     out
 }
 
-/// Returns all 16 hook callback names in ascending `wire.HOOK_*` bit order matching
+/// Returns all 17 hook callback names in ascending `wire.HOOK_*` bit order matching
 /// `RS_BMOD_FULL_HOOKS_MASK` and `mods/refinedstorage/marrow.blood`.
 pub fn rs_bmod_full_hook_fns() -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity<str>(16u64)
+    let out: Vec<str> = Vec.with_capacity<str>(17u64)
     out.push("on_init")
     out.push("on_shutdown")
     out.push("on_client_tick")
     out.push("on_server_tick")
     out.push("on_hud_2d")
+    out.push("on_input")
     out.push("on_net_c2s")
     out.push("on_net_s2c")
     out.push("on_block_place")
@@ -1223,6 +1225,22 @@ priv fn rhk_sort_pairs_asc(mut pairs: Vec<(u64, u64)>) {
     }
 }
 
+priv fn rhk_collect_filter_raw_items(
+    st: RsLiveState,
+    rf: resource.ResourceFilter,
+    mut seen: Map<u64, u32>,
+    mut pairs: Vec<(u64, u64)>,
+) {
+    let ki: u64 = 0u64
+    while ki < rf.keys.len() {
+        let kb: u64 = rf.keys[ki].bits
+        if kb != 0u64 {
+            rhk_collect_key_raw_item(st, kb, mut seen, mut pairs)
+        }
+        ki += 1u64
+    }
+}
+
 priv fn rhk_encode_raw_items_tag(st: RsLiveState) -> Vec<u8> {
     if RsGridMetaTable.len(st.grid.meta) == 0u64 && st.rlh_raw_bridge_list.len() == 0u64 {
         return Vec.new<u8>()
@@ -1264,6 +1282,56 @@ priv fn rhk_encode_raw_items_tag(st: RsLiveState) -> Vec<u8> {
     i = 0u64
     while i < st.world.nodes.iface_buffer.len() {
         rhk_collect_inv_raw_items(st, st.world.nodes.iface_buffer[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.drive_filter.len() {
+        rhk_collect_filter_raw_items(st, st.world.nodes.drive_filter[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.imp_filter.len() {
+        rhk_collect_filter_raw_items(st, st.world.nodes.imp_filter[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.exp_filter.len() {
+        rhk_collect_filter_raw_items(st, st.world.nodes.exp_filter[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.iface_export_cfg.len() {
+        let si: u64 = 0u64
+        while si < RS_INTERFACE_SLOTS {
+            if st.world.nodes.iface_export_cfg[i][si] is .Some(stk) {
+                rhk_collect_key_raw_item(st, stk.key.bits, mut seen, mut pairs)
+            }
+            si += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.storage.ext_sources.len() {
+        rhk_collect_filter_raw_items(st, st.world.storage.ext_sources[i].filter, mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.phase2.manipulators.len() {
+        rhk_collect_filter_raw_items(st, st.phase2.manipulators[i].filter, mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.phase2.detectors.len() {
+        if st.phase2.detectors[i].key.bits != 0u64 {
+            rhk_collect_key_raw_item(st, st.phase2.detectors[i].key.bits, mut seen, mut pairs)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.phase2.monitors.len() {
+        if st.phase2.monitors[i].key.bits != 0u64 {
+            rhk_collect_key_raw_item(st, st.phase2.monitors[i].key.bits, mut seen, mut pairs)
+        }
         i += 1u64
     }
     rhk_collect_inv_raw_items(st, st.player_inv, mut seen, mut pairs)
@@ -5750,6 +5818,41 @@ pub fn on_client_tick() -> bool needs {
     changed
 }
 
+/// Canonical 0-argument SDK v2 entrypoint for `HOOK_INPUT`.
+/// Dismisses an open Refined Storage overlay or screen on a `KEY_ESCAPE` rising edge or
+/// single-tick tap and calls `marrow.Core.cancel_event()` so the press never leaks into
+/// vanilla's pause menu. Shares `rhk_poll_escape_pressed` with `on_client_tick` so an
+/// overlay and its underlying screen are never double-closed by one press.
+pub fn on_input() needs {
+    marrow.Core,
+    marrow.Input,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.Save,
+} {
+    match rhk_try_claim_existing() {
+        .Busy => {}
+        .Missing => {}
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            let has_open_screen: bool =
+                box_val.state.active_screen != RsActiveScreen.None
+                || box_val.ui_state.overlay != RsGuiSdkOverlay.None
+            if !has_open_screen && !box_val.prev_esc_down && !box_val.esc_tap_consumed {
+                return
+            }
+            let tick: u64 = marrow.Core.tick()
+            let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+            let esc_pressed: bool = rhk_poll_escape_pressed(mut box_val, tick, esc_down, has_open_screen)
+            if esc_pressed && has_open_screen {
+                let _: bool = rhk_close_active_screen(mut box_val)
+                marrow.Core.cancel_event()
+            }
+        }
+    }
+}
+
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_SERVER_TICK`.
 /// Steps the cross-mod `PortBus` bridge (`rs_step_portbus_io`) and the RAM-cached
 /// `RsLiveState` (`rs_hooks_server_tick`) without serializing `MTLV`.
@@ -6835,7 +6938,7 @@ pub fn on_hud_2d() -> bool needs {
     marrow.DataV2,
     marrow.Save,
 } {
-    let tick: u64 = marrow.Core.tick()
+    let _tick: u64 = marrow.Core.tick()
     let _mods: u8 = marrow.Input.mods_mask()
     let cfg: str = marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "0")
     if cfg.len() == 0u64 || cfg == "0" {
@@ -6859,17 +6962,6 @@ pub fn on_hud_2d() -> bool needs {
             }
             if !box_val.has_world && box_val.ui_state.overlay == RsGuiSdkOverlay.None {
                 return false
-            }
-            let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-            let has_open_screen: bool =
-                box_val.state.active_screen != RsActiveScreen.None
-                || box_val.ui_state.overlay != RsGuiSdkOverlay.None
-            let esc_pressed: bool = rhk_poll_escape_pressed(mut box_val, tick, esc_down, has_open_screen)
-            if esc_pressed && has_open_screen {
-                let _: bool = rhk_close_active_screen(mut box_val)
-                if rs_gui_sdk_active_screen_id(box_val.state, box_val.ui_state) == 0u16 {
-                    return false
-                }
             }
             let was_open: bool = rs_gui_sdk_active_screen_id(box_val.state, box_val.ui_state) != 0u16
             let pid: u32 = box_val.state.local_session_player_id.to_u32()
@@ -8044,6 +8136,37 @@ priv fn rhk_base_id_attaches_to_clicked_face(base_id: u32) -> bool {
         || base_id == RS_CRAFTER
 }
 
+priv fn rhk_base_id_faces_player_horizontal(base_id: u32) -> bool {
+    base_id == RS_GRID
+        || base_id == RS_CRAFTING_GRID
+        || base_id == RS_PATTERN_GRID
+        || base_id == RS_DISK_DRIVE
+        || base_id == RS_DISK_INTERFACE
+        || base_id == RS_CONTROLLER
+        || base_id == RS_CREATIVE_CONTROLLER
+        || base_id == RS_STORAGE_MONITOR
+        || base_id == RS_SECURITY_MANAGER
+        || base_id == RS_AUTOCRAFTER_MANAGER
+        || base_id == RS_NETWORK_TRANSMITTER
+        || base_id == RS_NETWORK_RECEIVER
+}
+
+priv fn rhk_horizontal_face_toward_player(yaw: f32) -> u8 {
+    // Minecraft yaw: 0 = South (+Z), 90 = West (-X), 180 = North (-Z), 270 = East (+X).
+    // Face toward the player (opposite of horizontal look direction).
+    let norm: f32 = yaw - std.f32.floor(yaw / 360.0f32) * 360.0f32
+    let q: i32 = std.f32.floor((norm + 45.0f32) / 90.0f32).to_i32() & 3i32
+    if q == 0i32 {
+        world_pool.FACE_NORTH
+    } else if q == 1i32 {
+        world_pool.FACE_EAST
+    } else if q == 2i32 {
+        world_pool.FACE_SOUTH
+    } else {
+        world_pool.FACE_WEST
+    }
+}
+
 priv fn rhk_direction_from_state_meta(base_id: u32, block_state_id: u32, flags: u32) -> Option<u8> {
     let state_meta: u32 = (flags >> 8u32) & 0x0FFFu32
     if block_state_id == 0u32 || state_meta == 0u32 {
@@ -8132,6 +8255,15 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
                 } else if face < world_pool.FACE_COUNT && rhk_base_id_attaches_to_clicked_face(placed_base_id) {
                     eff_face = face ^ 1u8
                     has_face = true
+                } else if rhk_base_id_faces_player_horizontal(placed_base_id) {
+                    let cam: marrow.CameraPose = marrow.Core.camera_pose()
+                    if cam != marrow.camera_pose_empty() && std.f32.is_finite(cam.yaw) {
+                        eff_face = rhk_horizontal_face_toward_player(cam.yaw)
+                        has_face = true
+                    } else if face > 0u8 && face < world_pool.FACE_COUNT {
+                        eff_face = face
+                        has_face = true
+                    }
                 } else if face > 0u8 && face < world_pool.FACE_COUNT {
                     eff_face = face
                     has_face = true
@@ -8941,7 +9073,7 @@ priv fn rhk_try_upload_atlas_png(path: str, max_bytes: u64) -> u32 needs { marro
                     if img.width == 0u32 || img.height == 0u32 || img.pixels.len() != expected {
                         0u32
                     } else {
-                        marrow.GpuV2.texture_upload_rgba8(img.width, img.height, img.pixels.view_of(), 0u32)
+                        marrow.GpuV2.texture_upload_rgba8(img.width, img.height, img.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
                     }
                 },
                 .None => 0u32,
@@ -8952,61 +9084,268 @@ priv fn rhk_try_upload_atlas_png(path: str, max_bytes: u64) -> u32 needs { marro
     }
 }
 
+priv fn rhk_push_unique_atlas_path(mut out: Vec<str>, mut seen: Map<str, u8>, path: str) {
+    if path.len() == 0u64 || seen.contains_str(path) {
+        return
+    }
+    seen.insert(path.clone(), 1u8)
+    out.push(path.clone())
+}
+
+priv fn rhk_push_unique_atlas_list(mut out: Vec<str>, mut seen: Map<str, u8>, list: [str]) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        rhk_push_unique_atlas_path(mut out, mut seen, list[i])
+        i += 1u64
+    }
+}
+
+priv fn rhk_fill_atlas_cell_rgba(
+    mut pixels: Vec<u8>,
+    atlas_w: u32,
+    cols: u32,
+    slot: u32,
+    fill_rgba: u32,
+    rim_rgba: u32,
+) {
+    let ox: u32 = (slot % cols) * 16u32
+    let oy: u32 = (slot / cols) * 16u32
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            let c: u32 = if x == 0u32 || y == 0u32 || x == 15u32 || y == 15u32 { rim_rgba } else { fill_rgba }
+            let dst: u64 = ((oy + y).to_u64() * atlas_w.to_u64() + (ox + x).to_u64()) * 4u64
+            pixels[dst] = ((c >> 24u32) & 0xFFu32).to_u8()
+            pixels[dst + 1u64] = ((c >> 16u32) & 0xFFu32).to_u8()
+            pixels[dst + 2u64] = ((c >> 8u32) & 0xFFu32).to_u8()
+            pixels[dst + 3u64] = (c & 0xFFu32).to_u8()
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+priv fn rhk_insert_atlas_cell_uv(
+    mut table: RsAtlasUvs,
+    path: str,
+    atlas_w: u32,
+    atlas_h: u32,
+    cols: u32,
+    slot: u32,
+    cw: u32,
+    ch: u32,
+) {
+    let ox: u32 = (slot % cols) * 16u32
+    let oy: u32 = (slot / cols) * 16u32
+    let aw: f32 = atlas_w.to_f32()
+    let ah: f32 = atlas_h.to_f32()
+    let uv: mesh.SpriteUv = mesh.SpriteUv.new(
+        ox.to_f32() / aw,
+        oy.to_f32() / ah,
+        (ox + cw).to_f32() / aw,
+        (oy + ch).to_f32() / ah,
+    )
+    let _: bool = RsAtlasUvs.insert(mut table, path, 0u32, uv)
+}
+
+priv fn rhk_probe_asset_len(path: str) -> i64 needs { marrow.Assets } {
+    let h: u64 = marrow.channel_hash(path)
+    if !marrow.Assets.asset_exists(h) {
+        return -1i64
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    marrow.Assets.read_asset(h, mut probe)
+}
+
+priv fn rhk_build_vfs_stitched_atlas(
+    cache: RsRenderCache,
+    max_bytes: u64,
+) -> Option<(RsAtlasUvs, u32)> needs { marrow.Assets, marrow.GpuV2 } {
+    let has_cable: bool = marrow.Assets.asset_exists(marrow.channel_hash(rs_cable_texture_path(RS_COLOR_DEFAULT_CABLE)))
+    let has_border: bool = marrow.Assets.asset_exists(marrow.channel_hash(RS_PART_BORDER_TEXTURE_PATH))
+    if !has_cable && !has_border {
+        return .None
+    }
+    let paths: Vec<str> = Vec.with_capacity<str>(72u64)
+    let seen: Map<str, u8> = Map.new<str, u8>()
+    rhk_push_unique_atlas_list(mut paths, mut seen, cache.cable_paths.view_of())
+    rhk_push_unique_atlas_list(mut paths, mut seen, cache.part_base_paths.view_of())
+    rhk_push_unique_atlas_list(mut paths, mut seen, cache.part_inactive_paths.view_of())
+    rhk_push_unique_atlas_list(mut paths, mut seen, cache.part_active_paths.view_of())
+    rhk_push_unique_atlas_list(mut paths, mut seen, cache.part_cutout_paths.view_of())
+    rhk_push_unique_atlas_path(mut paths, mut seen, RS_DISK_TEXTURE_PATH)
+    rhk_push_unique_atlas_path(mut paths, mut seen, RS_FLUID_DISK_TEXTURE_PATH)
+    rhk_push_unique_atlas_path(mut paths, mut seen, RS_DISK_LEDS_TEXTURE_PATH)
+    rhk_push_unique_atlas_path(mut paths, mut seen, "assets/refinedstorage/textures/block/controller/cutouts/off.png")
+    rhk_push_unique_atlas_path(mut paths, mut seen, "assets/refinedstorage/textures/block/controller/cutouts/nearly_off.png")
+    rhk_push_unique_atlas_path(mut paths, mut seen, "assets/refinedstorage/textures/block/controller/cutouts/nearly_on.png")
+    rhk_push_unique_atlas_list(mut paths, mut seen, cache.ctrl_on_paths.view_of())
+    rhk_push_unique_atlas_list(mut paths, mut seen, cache.wireless_paths.view_of())
+
+    let atlas_w: u32 = 256u32
+    let atlas_h: u32 = 128u32
+    let cols: u32 = atlas_w / 16u32
+    let max_slots: u32 = cols * (atlas_h / 16u32)
+    let pixels: Vec<u8> = Vec.filled<u8>(atlas_w.to_u64() * atlas_h.to_u64() * 4u64, 0u8)
+    let table: RsAtlasUvs = RsAtlasUvs.new()
+    let slot: u32 = 0u32
+    let pi: u64 = 0u64
+    while pi < paths.len() && slot < max_slots {
+        let path: str = paths[pi]
+        if rhk_read_asset_bounded(path, max_bytes) is .Found(png_bytes) {
+            let dec_opt: Option<image.RgbaImage> = try {
+                .Some(image.decode_png_rgba8(png_bytes.view_of())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if dec_opt is .Some(img) {
+                let want: u64 = img.width.to_u64() * img.height.to_u64() * 4u64
+                if img.width > 0u32 && img.height > 0u32 && img.pixels.len() == want {
+                    // Sample frame 0 (top-left 16x16) for animated vertical strips.
+                    let cw: u32 = if img.width < 16u32 { img.width } else { 16u32 }
+                    let ch: u32 = if img.height < 16u32 { img.height } else { 16u32 }
+                    let ox: u32 = (slot % cols) * 16u32
+                    let oy: u32 = (slot / cols) * 16u32
+                    let y: u32 = 0u32
+                    while y < ch {
+                        let src_row: u64 = y.to_u64() * img.width.to_u64() * 4u64
+                        let dst_row: u64 = ((oy + y).to_u64() * atlas_w.to_u64() + ox.to_u64()) * 4u64
+                        let x: u64 = 0u64
+                        let row_bytes: u64 = cw.to_u64() * 4u64
+                        while x < row_bytes {
+                            pixels[dst_row + x] = img.pixels[src_row + x]
+                            x += 1u64
+                        }
+                        y += 1u32
+                    }
+                    rhk_insert_atlas_cell_uv(mut table, path, atlas_w, atlas_h, cols, slot, cw, ch)
+                    slot += 1u32
+                }
+            }
+        }
+        pi += 1u64
+    }
+    if slot == 0u32 {
+        return .None
+    }
+    if RsAtlasUvs.lookup(table, RS_PART_BORDER_TEXTURE_PATH).is_none() && slot < max_slots {
+        rhk_fill_atlas_cell_rgba(mut pixels, atlas_w, cols, slot, 0x3434_34FFu32, 0x4A4A_4AFFu32)
+        rhk_insert_atlas_cell_uv(mut table, RS_PART_BORDER_TEXTURE_PATH, atlas_w, atlas_h, cols, slot, 16u32, 16u32)
+        slot += 1u32
+    }
+    let def_cable: str = rs_cable_texture_path(RS_COLOR_DEFAULT_CABLE)
+    if RsAtlasUvs.lookup(table, def_cable).is_none() && slot < max_slots {
+        rhk_fill_atlas_cell_rgba(mut pixels, atlas_w, cols, slot, 0x6E6E_6EFFu32, 0x5252_52FFu32)
+        rhk_insert_atlas_cell_uv(mut table, def_cable, atlas_w, atlas_h, cols, slot, 16u32, 16u32)
+    }
+    let tid: u32 = marrow.GpuV2.texture_upload_rgba8(atlas_w, atlas_h, pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+    if tid == 0u32 {
+        return .None
+    }
+    .Some((move table, tid))
+}
+
 priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets, marrow.GpuV2 } {
     let max_bytes: u64 = if RHK_ATLAS_MAX_BYTES < marrow.BMOD_MAX_RESP_BYTES - 12u64 {
         RHK_ATLAS_MAX_BYTES
     } else {
         marrow.BMOD_MAX_RESP_BYTES - 12u64
     }
+    if box_val.atlas_loaded && box_val.render_cache.atlas_from_vfs_fallback {
+        let mod_len: i64 = rhk_probe_asset_len(RS_MOD_ATLAS_MANIFEST_PATH)
+        if mod_len > 0i64 && mod_len.to_u64() != box_val.render_cache.atlas_mod_rejected_len {
+            match rhk_read_asset_bounded(RS_MOD_ATLAS_MANIFEST_PATH, max_bytes) {
+                .Found(raw) => match RsAtlasUvs.from_manifest_json(raw.view_of()) {
+                    .Some(parsed) => {
+                        rrl_set_atlas_texture(mut box_val.render_cache, 0u32)
+                        box_val.render_atlas = move parsed
+                        box_val.render_cache.atlas_from_mod_scope = true
+                        box_val.render_cache.atlas_from_vfs_fallback = false
+                        box_val.render_cache.atlas_tex_attempted = false
+                        box_val.render_cache.atlas_mod_rejected_len = 0u64
+                    },
+                    .None => { box_val.render_cache.atlas_mod_rejected_len = mod_len.to_u64() },
+                },
+                .Invalid => { box_val.render_cache.atlas_mod_rejected_len = mod_len.to_u64() },
+                .Missing => {}
+            }
+        }
+    }
     if !box_val.atlas_loaded {
         let from_mod: bool = false
-        let loaded_opt: Option<RsAtlasUvs> = match rhk_read_asset_bounded(RS_MOD_ATLAS_MANIFEST_PATH, max_bytes) {
-            .Found(raw) => {
-                from_mod = true
-                RsAtlasUvs.from_manifest_json(raw.view_of())
-            },
-            .Invalid => .None,
-            .Missing => {
-                let sh_hash: u64 = marrow.channel_hash(RS_ATLAS_MANIFEST_PATH)
-                let probe: [u8; 1] = [0u8; 1]
-                let sh_total: i64 = if marrow.Assets.asset_exists(sh_hash) {
-                    marrow.Assets.read_asset(sh_hash, mut probe)
-                } else {
-                    -1i64
-                }
-                if sh_total <= 0i64 || sh_total.to_u64() == box_val.render_cache.atlas_shared_rejected_len {
+        let mod_len: i64 = rhk_probe_asset_len(RS_MOD_ATLAS_MANIFEST_PATH)
+        let loaded_opt: Option<RsAtlasUvs> = if mod_len > 0i64 && mod_len.to_u64() != box_val.render_cache.atlas_mod_rejected_len {
+            match rhk_read_asset_bounded(RS_MOD_ATLAS_MANIFEST_PATH, max_bytes) {
+                .Found(raw) => match RsAtlasUvs.from_manifest_json(raw.view_of()) {
+                    .Some(parsed) => {
+                        from_mod = true
+                        box_val.render_cache.atlas_mod_rejected_len = 0u64
+                        .Some(move parsed)
+                    },
+                    .None => {
+                        box_val.render_cache.atlas_mod_rejected_len = mod_len.to_u64()
+                        .None
+                    },
+                },
+                .Invalid => {
+                    box_val.render_cache.atlas_mod_rejected_len = mod_len.to_u64()
                     .None
-                } else {
-                    match rhk_read_asset_bounded(RS_ATLAS_MANIFEST_PATH, max_bytes) {
-                        .Found(raw) => match RsAtlasUvs.from_manifest_json(raw.view_of()) {
-                            .Some(parsed) => {
-                                if RsAtlasUvs.has_refinedstorage_sprites(parsed) {
-                                    box_val.render_cache.atlas_shared_rejected_len = 0u64
-                                    .Some(move parsed)
-                                } else {
-                                    box_val.render_cache.atlas_shared_rejected_len = sh_total.to_u64()
-                                    .None
-                                }
-                            },
-                            .None => {
+                },
+                .Missing => .None,
+            }
+        } else {
+            .None
+        }
+        if loaded_opt.is_none() && mod_len < 0i64 {
+            let sh_total: i64 = rhk_probe_asset_len(RS_ATLAS_MANIFEST_PATH)
+            if sh_total > 0i64 && sh_total.to_u64() != box_val.render_cache.atlas_shared_rejected_len {
+                loaded_opt = match rhk_read_asset_bounded(RS_ATLAS_MANIFEST_PATH, max_bytes) {
+                    .Found(raw) => match RsAtlasUvs.from_manifest_json(raw.view_of()) {
+                        .Some(parsed) => {
+                            if RsAtlasUvs.has_refinedstorage_sprites(parsed) {
+                                box_val.render_cache.atlas_shared_rejected_len = 0u64
+                                .Some(move parsed)
+                            } else {
                                 box_val.render_cache.atlas_shared_rejected_len = sh_total.to_u64()
                                 .None
-                            },
+                            }
                         },
-                        .Invalid => {
+                        .None => {
                             box_val.render_cache.atlas_shared_rejected_len = sh_total.to_u64()
                             .None
                         },
-                        .Missing => .None,
-                    }
+                    },
+                    .Invalid => {
+                        box_val.render_cache.atlas_shared_rejected_len = sh_total.to_u64()
+                        .None
+                    },
+                    .Missing => .None,
                 }
-            },
+            }
         }
         if loaded_opt is .Some(parsed) {
             box_val.render_atlas = move parsed
             box_val.atlas_loaded = true
             box_val.render_cache.atlas_from_mod_scope = from_mod
+            box_val.render_cache.atlas_from_vfs_fallback = false
             box_val.render_cache.atlas_tex_attempted = false
+        } else if !box_val.render_cache.atlas_vfs_probed_miss {
+            let has_any: bool = marrow.Assets.asset_exists(marrow.channel_hash(rs_cable_texture_path(RS_COLOR_DEFAULT_CABLE)))
+                || marrow.Assets.asset_exists(marrow.channel_hash(RS_PART_BORDER_TEXTURE_PATH))
+            if has_any {
+                match rhk_build_vfs_stitched_atlas(box_val.render_cache, max_bytes) {
+                    .Some((stitched, tid)) => {
+                        box_val.render_atlas = move stitched
+                        box_val.atlas_loaded = true
+                        box_val.render_cache.atlas_from_mod_scope = false
+                        box_val.render_cache.atlas_from_vfs_fallback = true
+                        box_val.render_cache.atlas_tex_attempted = true
+                        rrl_set_atlas_texture(mut box_val.render_cache, tid)
+                    },
+                    .None => { box_val.render_cache.atlas_vfs_probed_miss = true },
+                }
+            }
         }
     }
     if box_val.atlas_loaded && !box_val.render_cache.atlas_tex_attempted {

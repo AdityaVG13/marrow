@@ -405,11 +405,13 @@ test "rs_hooks_v2_three_mod_live_factory_e2e" {
         assert on_hud_2d()
         assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(RHC_PID, 0u16))
 
-        // Close DiskDrive via Escape in on_hud_2d.
+        // Close DiskDrive via Escape in on_client_tick (on_hud_2d leaves it open so Escape never leaks).
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
         rhc_clear_ui(sim)
-        assert !on_hud_2d()
+        assert on_hud_2d()
+        assert on_client_tick()
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        let _: bool = on_client_tick()
         assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "0"
     }
 
@@ -514,11 +516,15 @@ test "rs_hooks_v2_three_mod_live_factory_e2e" {
         assert on_hud_2d()
         assert rhc_count_player_item(RHC_PID, pane) == 16i64
 
-        // Press Escape -> screen closes and WorldWrite.close_screen() clears host state.
+        // Press Escape -> on_input cancels event, screen closes, and WorldWrite.close_screen() clears host state.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.event_cancelled = false })
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
         rhc_clear_ui(sim)
-        assert !on_hud_2d()
+        assert on_hud_2d()
+        on_input()
+        assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool { s.event_cancelled })
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        let _: bool = on_client_tick()
         assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "0"
         let host_closed: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
             !s.gui_screen_open && s.gui_screen_id == 0u32 && s.cursor_grabbed
@@ -1006,4 +1012,48 @@ test "rs_hooks_v2_orientation_raw_xxh64_portbus_crafting_and_transfer_guard" {
         .None => storage.SlotStack.empty(),
     }
     assert storage.SlotStack.is_empty(out_after_take)
+}
+test "rs_v260_non_attachment_blocks_face_player_horizontal_and_attachments_face_opposite" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        let yaws: [f32; 4] = [0.0f32, 90.0f32, 180.0f32, -90.0f32]
+        let want: [u8; 4] = [world_pool.FACE_NORTH, world_pool.FACE_EAST, world_pool.FACE_SOUTH, world_pool.FACE_WEST]
+        let names: [str; 4] = ["grid", "crafting_grid", "disk_drive", "controller"]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let cam: marrow.CameraPose = marrow.CameraPose {
+                dim: RHC_DIM, x: 0.5f64, y: 65.0f64, z: 3.5f64,
+                yaw: yaws[i], pitch: 0.0f32, partial_tick: 0.0f32, pad: 0u64,
+            }
+            marrow.sim_set_camera_pose(sim, cam)
+            assert rhc_place(sim, i.to_i32(), 64i32, 0i32, world_pool.FACE_UP, names[i], 0u32)
+            i += 1u64
+        }
+        // Attachment block still faces opposite of clicked face regardless of camera yaw.
+        assert rhc_place(sim, 4i32, 64i32, 0i32, world_pool.FACE_EAST, "importer", 0u32)
+        assert on_world_save()
+        let chk: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut chk)
+        i = 0u64
+        while i < 4u64 {
+            let .Some(nid) = rs_find_node_at(chk.world.nodes, RHC_DIM, i.to_i32(), 64i32, 0i32) else {
+                assert false
+                return
+            }
+            assert chk.world.nodes.facings[nid.to_u64()] == want[i]
+            i += 1u64
+        }
+        let .Some(imp_nid) = rs_find_node_at(chk.world.nodes, RHC_DIM, 4i32, 64i32, 0i32) else {
+            assert false
+            return
+        }
+        assert chk.world.nodes.facings[imp_nid.to_u64()] == world_pool.FACE_WEST
+        on_shutdown()
+    }
 }
