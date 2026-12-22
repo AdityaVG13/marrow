@@ -35,11 +35,30 @@ priv fn rgst_assert_nonzero_and_sharp(sim: std.sync.Shared<std.sync.Mutex<marrow
         }
         let i: u64 = 0u64
         while i < s.surfaces.len() {
-            let (_, _, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
-            if style.radius_px != 0u8 {
+            let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
+            if style.radius_px != 0u8
+                || !std.f32.is_finite(r.x)
+                || !std.f32.is_finite(r.y)
+                || !std.f32.is_finite(r.w)
+                || !std.f32.is_finite(r.h)
+            {
                 return false
             }
             i += 1u64
+        }
+        let a: u64 = 0u64
+        while a < s.tree.len() {
+            let aid: str = s.tree[a].id
+            if aid.len() > 0u64 {
+                let b: u64 = a + 1u64
+                while b < s.tree.len() {
+                    if s.tree[b].id == aid {
+                        return false
+                    }
+                    b += 1u64
+                }
+            }
+            a += 1u64
         }
         if root_id.len() == 0u64 {
             return true
@@ -728,7 +747,15 @@ test "rs_gui_sdk_relay_security_regulator_crafter_and_jei_ghost_drop" {
     assert ui_st.regulator_slots[1u64].amount == 73i64
     ui_st.overlay = RsGuiSdkOverlay.None
 
-    // 4. Autocrafter 6-mode LockMode cycle (0..=5 -> 0).
+    // 4. Autocrafter 6-mode LockMode cycle (0..=5 -> 0), verifying all 6 enum variants.
+    let want_modes: [RsCrafterLockMode; 6] = [
+        RsCrafterLockMode.UntilRedstonePulse,
+        RsCrafterLockMode.UntilHighRedstone,
+        RsCrafterLockMode.UntilLowRedstone,
+        RsCrafterLockMode.UntilOutputsReceived,
+        RsCrafterLockMode.UntilMachineEmpty,
+        RsCrafterLockMode.Never,
+    ]
     st.active_screen = RsActiveScreen.Crafter
     let li: u8 = 0u8
     while li < RS_CRAFTER_LOCK_MODE_COUNT {
@@ -740,9 +767,11 @@ test "rs_gui_sdk_relay_security_regulator_crafter_and_jei_ghost_drop" {
             assert act.kind == RsGuiSdkActionKind.CycleCrafterLock
             assert rs_gui_sdk_apply_action(mut st, mut ui_st, act)
         }
+        assert st.crafter_state.lock_mode == want_modes[li.to_u64()]
         li += 1u8
     }
     assert ui_st.crafter_lock_mode == 0u8
+    assert st.crafter_state.lock_mode == RsCrafterLockMode.Never
     assert rs_gui_sdk_crafter_lock_label(5u8) == "Lock: Empty"
 }
 
@@ -906,4 +935,190 @@ test "rs_hooks_world_render_instanced_chunk_hooks_and_storage_block_interact" {
         s.mesh_draws.len()
     })
     assert draws > 0u64
+}
+
+priv fn rgst_live_mesh_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.mesh_uploads.len()
+    })
+}
+
+test "rs_hooks_gpu_release_on_empty_world_load_and_shutdown" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+
+    let manifest_json: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"id\":0,\"page\":0,\"path\":\"assets/refinedstorage/textures/block/cable/gray.png\",\"x\":0,\"y\":0,\"w\":16,\"h\":16}]}"
+    let mbytes: [u8] = manifest_json
+    let mvec: Vec<u8> = Vec.with_capacity<u8>(mbytes.len())
+    let mi: u64 = 0u64
+    while mi < mbytes.len() {
+        mvec.push(mbytes[mi])
+        mi += 1u64
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.assets.insert(marrow.channel_hash(RS_ATLAS_MANIFEST_PATH), move mvec)
+    })
+
+    let cam: RsRenderCamera = RsRenderCamera.new(0i32, 0.5f64, 65.5f64, 3.5f64, 64.0f64)
+    let rbuf: [u8; 40] = [0u8; 40]
+    assert rs_encode_render_camera(cam, mut rbuf)
+    let cable_ev: RsBlockEvent = RsBlockEvent {
+        op: RS_BLOCK_OP_PLACE, player_id: 1u64,
+        block_hash: rs_canonical_block_key(RS_CABLE, RS_COLOR_GRAY).id_hash,
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32, player_dim: 0i32,
+        px: 0.5f64, py: 64.5f64, pz: 2.5f64,
+    }
+    let pb: [u8; 72] = [0u8; 72]
+    assert rs_encode_block_event(cable_ev, mut pb)
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert marrow.Save.save_blob(RS_SAVE_KEY_RENDER_CAM, rbuf)
+
+        // 1. Place cable, save, render -> live GPU mesh uploaded.
+        assert marrow.Save.save_blob(RS_SAVE_KEY_BLOCK_EVENT, pb)
+        assert on_block_place()
+        assert on_world_save()
+        assert on_world_render_instanced() > 0u32
+        assert rgst_live_mesh_count(sim) > 0u64
+
+        // 2. Empty-world early return in on_world_render_instanced clears and unregisters cached handles.
+        let empty_st: RsLiveState = RsLiveState.new()
+        assert rhk_save_world_blob(empty_st)
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                bv.state = RsLiveState.new()
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        assert on_world_render_instanced() == 0u32
+        assert rgst_live_mesh_count(sim) == 0u64
+
+        // 3. Place cable, render, then replace live box via on_world_load -> old GPU handles released.
+        assert marrow.Save.save_blob(RS_SAVE_KEY_BLOCK_EVENT, pb)
+        assert on_block_place()
+        assert on_world_save()
+        assert on_world_render_instanced() > 0u32
+        assert rgst_live_mesh_count(sim) > 0u64
+        assert on_world_load()
+        assert rgst_live_mesh_count(sim) == 0u64
+
+        // 4. Re-render, wipe saved blob, call on_world_load (returns false) -> GPU handles released.
+        assert on_world_render_instanced() > 0u32
+        assert rgst_live_mesh_count(sim) > 0u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.save_blobs.clear()
+        })
+        assert marrow.Save.save_blob(RS_SAVE_KEY_RENDER_CAM, rbuf)
+        assert !on_world_load()
+        assert rgst_live_mesh_count(sim) == 0u64
+
+        // 5. Place cable, render, then on_shutdown -> all GPU handles released.
+        assert marrow.Save.save_blob(RS_SAVE_KEY_BLOCK_EVENT, pb)
+        assert on_block_place()
+        assert on_world_render_instanced() > 0u32
+        assert rgst_live_mesh_count(sim) > 0u64
+        on_shutdown()
+        assert rgst_live_mesh_count(sim) == 0u64
+    }
+}
+
+test "rs_hud_hidden_gui_sdk_acm_click_and_nan_guards" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+
+    // 1. on_hud_2d respects hud.hidden (F1) with zero UiV2 emissions.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert rs_hooks_open_overlay(RsGuiSdkOverlay.RegulatorUpgrade)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert("hud.hidden", "1")
+        })
+        rgst_clear_frame(sim)
+        assert !on_hud_2d()
+        let emitted_hidden: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.surfaces.len() + s.glyphs.len() + s.tree.len()
+        })
+        assert emitted_hidden == 0u64
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert("hud.hidden", "TRUE")
+        })
+        rgst_clear_frame(sim)
+        assert !on_hud_2d()
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert("hud.hidden", "0")
+        })
+        rgst_clear_frame(sim)
+        assert on_hud_2d()
+        rgst_assert_nonzero_and_sharp(sim, "regulator_panel")
+        on_shutdown()
+    }
+
+    // 2. gui_sdk AutocrafterManager ContainerSlotClick routes through rs_acm_apply_click.
+    let st: RsLiveState = RsLiveState.new()
+    let ui_st: RsGuiSdkUiState = RsGuiSdkUiState.new()
+    let _ = RsLiveState.open_screen(mut st, RsActiveScreen.AutocrafterManager)
+    assert RsLiveState.ensure_active_binding(mut st)
+    let pat_hash: u64 = rs_device_item_hash(RS_PATTERN)
+    let enc_pat: storage.SlotStack = storage.SlotStack.new(pat_hash, 1i32, 1i32, 77u32)
+    let blank_pat: storage.SlotStack = storage.SlotStack.new(pat_hash, 1i32, 1i32, 0u32)
+    let place_act: RsGuiSdkAction = RsGuiSdkAction {
+        key: 0u64, amount: 0i64, slot: 0i32, screen_id: RS_SCREEN_AUTOCRAFTER_MANAGER,
+        kind: RsGuiSdkActionKind.ContainerSlotClick, flags: RS_ACT_FLAG_RENDERED, sub: 1u8, pad: 0u8,
+    }
+    // Unbacked virtual slot 0 (no filtered groups) rejects even an encoded pattern.
+    if std.mem.replace(mut st.active_device_binding, Option<RsDeviceBinding>.None) is .Some(db) {
+        db.session.carried = enc_pat
+        st.active_device_binding = .Some(move db)
+    }
+    assert !rs_gui_sdk_apply_action(mut st, mut ui_st, place_act)
+    assert st.accepted_clicks == 0u32
+    // Add 1 backed group: slot 0 rejects blank pattern, slot 9 (unbacked row 1) rejects encoded pattern, slot 0 accepts encoded pattern.
+    st.acm_state.groups.push(RsCrafterGroup { node_id: 1u32, name: "Row 0", visible: true, patterns: [storage.SlotStack.empty(); 9] })
+    st.acm_state.filtered.push(0u32)
+    if std.mem.replace(mut st.active_device_binding, Option<RsDeviceBinding>.None) is .Some(db) {
+        db.session.carried = blank_pat
+        st.active_device_binding = .Some(move db)
+    }
+    assert !rs_gui_sdk_apply_action(mut st, mut ui_st, place_act)
+    if std.mem.replace(mut st.active_device_binding, Option<RsDeviceBinding>.None) is .Some(db) {
+        db.session.carried = enc_pat
+        st.active_device_binding = .Some(move db)
+    }
+    let unbacked_row1: RsGuiSdkAction = RsGuiSdkAction {
+        key: 0u64, amount: 0i64, slot: 9i32, screen_id: RS_SCREEN_AUTOCRAFTER_MANAGER,
+        kind: RsGuiSdkActionKind.ContainerSlotClick, flags: RS_ACT_FLAG_RENDERED, sub: 1u8, pad: 0u8,
+    }
+    assert !rs_gui_sdk_apply_action(mut st, mut ui_st, unbacked_row1)
+    assert rs_gui_sdk_apply_action(mut st, mut ui_st, place_act)
+    assert st.accepted_clicks == 1u32
+    assert st.acm_state.groups[0u64].patterns[0u64].meta_id == 77u32
+
+    // 3. NaN / +Inf scroll offsets are sanitized cleanly and zero/tiny viewport produces finite rects.
+    let nan_f: f32 = 0.0f32 / 0.0f32
+    let inf_f: f32 = 1.0f32 / 0.0f32
+    st.active_screen = RsActiveScreen.Grid
+    st.grid_scroll_y = nan_f
+    ui_st.next_grid_scroll_y = inf_f
+    ui_st.next_controller_scroll_y = nan_f
+    ui_st.next_monitor_task_scroll_y = inf_f
+    assert rs_gui_sdk_apply_action(mut st, mut ui_st, rs_gui_sdk_action_none(1u32, true))
+    assert std.f32.is_finite(st.grid_scroll_y) && st.grid_scroll_y == 0.0f32
+    assert std.f32.is_finite(st.controller_scroll_y) && st.controller_scroll_y == 0.0f32
+    assert std.f32.is_finite(st.monitor_task_scroll_y) && st.monitor_task_scroll_y == 0.0f32
+
+    let tiny: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(0i32, -10i32)
+    defer marrow.sim_close(move tiny)
+    st.grid_scroll_y = nan_f
+    st.portable_grid_state.scroll_row = 0xFFFF_FFFFu32
+    provide { marrow.SimHostV2(tiny) } {
+        let a1: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+        assert rs_gui_sdk_action_rendered(a1)
+    }
+    rgst_assert_nonzero_and_sharp(tiny, "grid_panel")
+    assert std.f32.is_finite(ui_st.last_panel_rect.x) && std.f32.is_finite(ui_st.last_panel_rect.y)
 }

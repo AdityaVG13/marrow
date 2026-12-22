@@ -78,6 +78,8 @@ pub const RS_SAVE_KEY_RENDER_CAM: u64 = 0x5253_484B_4341_4D31u64
 /// `marrow.Save` config key storing the active numeric screen ID (`"0"` when closed).
 pub const RS_CFG_ACTIVE_SCREEN: str = "refinedstorage.active_screen"
 
+priv const RHK_HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
 /// Exact encoded byte length of `RsChunkEvent` (`20` bytes, little-endian).
 pub const RS_CHUNK_EVENT_BYTES: u64 = 20u64
 
@@ -684,48 +686,19 @@ priv fn rhk_release_live_box(handle: u64, persisted: bool, move slot: RhkLiveBox
     }
 }
 
-priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirty: bool) -> u64 needs { marrow.Save } {
-    let h: u64 = rhk_load_handle()
-    if h != 0u64 {
-        match std.hot.try_box_claim<RhkLiveBox>(h) {
-            .Claimed { value } => {
-                let next_gen: u64 = if value.tag == RHK_LIVE_BOX_TAG {
-                    rhk_next_gen(value.generation)
-                } else {
-                    1u64
-                }
-                let updated: RhkLiveBox = RhkLiveBox {
-                    tag: RHK_LIVE_BOX_TAG
-                    generation: next_gen
-                    state: move next_state
-                    ui_state: RsGuiSdkUiState.new()
-                    render_cache: RsRenderCache.new()
-                    render_atlas: RsAtlasUvs.new()
-                    atlas_loaded: false
-                    last_render_stats: RsRenderStats.zero()
-                    chunk_loads: 0u64
-                    chunk_unloads: 0u64
-                    loaded_chunks: Vec.new<(i32, i32, i32)>()
-                    has_world: has_world
-                    world_checked: true
-                    dirty: dirty
-                    portbus: RsPortBusSync.new()
-                    recipes_loaded: false
-                    tags_loaded: false
-                    prev_esc_down: false
-                    active_handheld_pid: 0u32
-                    active_handheld_hand: 0u8
-                    active_handheld_item_hash: 0u64
-                    active_handheld_meta_id: 0u32
-                    active_handheld_is_portable: false
-                }
-                let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(h, move updated)
-                return next_gen
-            }
-            .Busy => return 0u64,
-            .Invalid => {},
+priv fn rhk_release_existing_gpu_handles() needs { marrow.GpuV2, marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            RsRenderCache.release_gpu_handles(mut box_val.render_cache)
+            rhk_release_live_box(handle, persisted, move box_val)
         }
+        .Busy => {}
+        .Missing => {}
     }
+}
+
+priv fn rhk_create_live_box(move next_state: RsLiveState, has_world: bool, dirty: bool) -> u64 needs { marrow.Save } {
     let fresh: RhkLiveBox = RhkLiveBox {
         tag: RHK_LIVE_BOX_TAG
         generation: 1u64
@@ -762,6 +735,53 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
         return 0u64
     }
     1u64
+}
+
+priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirty: bool) -> u64 needs { marrow.GpuV2, marrow.Save } {
+    let h: u64 = rhk_load_handle()
+    if h != 0u64 {
+        match std.hot.try_box_claim<RhkLiveBox>(h) {
+            .Claimed { value } => {
+                let old_val: RhkLiveBox = move value
+                let next_gen: u64 = if old_val.tag == RHK_LIVE_BOX_TAG {
+                    RsRenderCache.release_gpu_handles(mut old_val.render_cache)
+                    rhk_next_gen(old_val.generation)
+                } else {
+                    1u64
+                }
+                let updated: RhkLiveBox = RhkLiveBox {
+                    tag: RHK_LIVE_BOX_TAG
+                    generation: next_gen
+                    state: move next_state
+                    ui_state: RsGuiSdkUiState.new()
+                    render_cache: RsRenderCache.new()
+                    render_atlas: RsAtlasUvs.new()
+                    atlas_loaded: false
+                    last_render_stats: RsRenderStats.zero()
+                    chunk_loads: 0u64
+                    chunk_unloads: 0u64
+                    loaded_chunks: Vec.new<(i32, i32, i32)>()
+                    has_world: has_world
+                    world_checked: true
+                    dirty: dirty
+                    portbus: RsPortBusSync.new()
+                    recipes_loaded: false
+                    tags_loaded: false
+                    prev_esc_down: false
+                    active_handheld_pid: 0u32
+                    active_handheld_hand: 0u8
+                    active_handheld_item_hash: 0u64
+                    active_handheld_meta_id: 0u32
+                    active_handheld_is_portable: false
+                }
+                let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(h, move updated)
+                return next_gen
+            }
+            .Busy => return 0u64,
+            .Invalid => {},
+        }
+    }
+    rhk_create_live_box(move next_state, has_world, dirty)
 }
 
 /// Drops any active module-scoped `RsLiveState` shared box and clears its stored handle
@@ -1600,10 +1620,10 @@ priv fn rhk_save_active_handheld_if_portable(mut box_val: RhkLiveBox) needs { ma
         }
     }
     if rs_intern_portable_grid(mut box_val.state.components, comp) is .Some(next_id) {
+        if prev != component.META_ID_EMPTY {
+            let _: bool = component.ComponentInternTable.release(mut box_val.state.components, prev)
+        }
         if next_id != prev {
-            if prev != component.META_ID_EMPTY {
-                let _: bool = component.ComponentInternTable.release(mut box_val.state.components, prev)
-            }
             let _: bool = rhk_update_player_handheld_meta(
                 box_val.active_handheld_pid,
                 box_val.active_handheld_hand,
@@ -1753,8 +1773,9 @@ pub fn on_init() needs { marrow.Core, marrow.DataV2, marrow.Save } {
 /// Hook entrypoint for `HOOK_SHUTDOWN` invoked by `manifest.emit_bmod_entry_shim`.
 /// Rescues staged `Interface` export stock and pending `Controller` FE, unregisters all
 /// tracked `PortBus` endpoints, saves any active `PortableGrid` `MCP1` component, flushes
-/// dirty `RsLiveState` `MTLV` state to `marrow.Save`, and drops the cached shared box.
-pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+/// dirty `RsLiveState` `MTLV` state to `marrow.Save`, releases cached GPU mesh handles,
+/// and drops the cached shared box.
+pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let h: u64 = rhk_load_handle()
     if h != 0u64 {
@@ -1770,6 +1791,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, m
                     if box_val.dirty {
                         let _: bool = rhk_save_world_blob(box_val.state)
                     }
+                    RsRenderCache.release_gpu_handles(mut box_val.render_cache)
                 }
                 let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(h, move box_val)
                 reset_rs_live_state()
@@ -2011,9 +2033,38 @@ priv fn rhk_push_player_inv_deltas(
     pushed
 }
 
+priv fn rhk_eq_ascii_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ca: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rhk_cfg_is_truthy(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    let trimmed: str = raw.trim()
+    if trimmed == "1" {
+        return true
+    }
+    let b: [u8] = trimmed
+    rhk_eq_ascii_icase(b, "true") || rhk_eq_ascii_icase(b, "on") || rhk_eq_ascii_icase(b, "yes")
+}
+
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_HUD_2D`.
-/// Synchronizes the player's 36-slot inventory and cursor-carried stack with `marrow.WorldRead`
-/// and `marrow.WorldWrite`, renders the active Refined Storage screen via `gui_sdk`, and applies
+/// Suppresses rendering when `hud.hidden` (`F1`) is enabled. Otherwise synchronizes the
+/// player's 36-slot inventory and cursor-carried stack with `marrow.WorldRead` and
+/// `marrow.WorldWrite`, renders the active Refined Storage screen via `gui_sdk`, and applies
 /// any emitted `RsGuiSdkAction` directly to the cached `RsLiveState` inside `RhkLiveBox`.
 /// Returns `true` if a screen was rendered.
 pub fn on_hud_2d() -> bool needs {
@@ -2028,6 +2079,10 @@ pub fn on_hud_2d() -> bool needs {
     let _mods: u8 = marrow.Input.mods_mask()
     let cfg: str = marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "0")
     if cfg.len() == 0u64 || cfg == "0" {
+        return false
+    }
+    let hud_raw: str = marrow.Core.cfg_get_str(RHK_HUD_HIDDEN_CFG_KEY, "")
+    if rhk_cfg_is_truthy(hud_raw) {
         return false
     }
     match rhk_acquire_live_box() {
@@ -2468,11 +2523,13 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_LOAD`.
-/// Rescues and unregisters any prior `PortBus` endpoints before replacing the cached world,
+/// Rescues and unregisters any prior `PortBus` endpoints and releases cached GPU mesh handles
+/// before replacing or dropping the cached world,
 /// reloads the stored world save envelope, lazily hydrates `.clot` `MRC2` recipes and `MTAG`
 /// tags via `marrow.DataV2.read_clot_section`, and syncs `PortBus` endpoints for the loaded world.
 pub fn on_world_load() -> bool needs {
     marrow.Core,
+    marrow.GpuV2,
     marrow.WorldRead,
     marrow.WorldWrite,
     marrow.DataV2,
@@ -2482,6 +2539,7 @@ pub fn on_world_load() -> bool needs {
     rhk_cleanup_existing_portbus()
     let next_state: RsLiveState = RsLiveState.new()
     if !rhk_load_world_blob(mut next_state) {
+        rhk_release_existing_gpu_handles()
         reset_rs_live_state()
         return false
     }
@@ -2530,7 +2588,7 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
             let empty: RsLiveState = RsLiveState.new()
             let ok: bool = rhk_save_world_blob(empty)
             if ok {
-                let _gen: u64 = rhk_replace_live_box(move empty, true, false)
+                let _gen: u64 = rhk_create_live_box(move empty, true, false)
             }
             ok
         }
@@ -2847,6 +2905,8 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             defer rhk_release_live_box(handle, persisted, move box_val)
             rhk_ensure_world_hydrated(mut box_val)
             if !box_val.has_world || box_val.state.world.nodes.alive.len() == 0u64 {
+                RsRenderCache.clear(mut box_val.render_cache)
+                RsRenderCache.release_gpu_handles(mut box_val.render_cache)
                 box_val.last_render_stats = RsRenderStats.zero()
                 return 0u32
             }

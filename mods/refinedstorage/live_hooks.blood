@@ -878,7 +878,15 @@ priv fn rlh_next_rev(prev: u32) -> u32 {
 }
 
 priv fn rlh_max_f32(a: f32, b: f32) -> f32 {
-    if a >= b { a } else { b }
+    if !std.f32.is_finite(b) {
+        if std.f32.is_finite(a) { a } else { 0.0f32 }
+    } else if !std.f32.is_finite(a) {
+        b
+    } else if a >= b {
+        a
+    } else {
+        b
+    }
 }
 
 priv fn rlh_min_i64(a: i64, b: i64) -> i64 {
@@ -3473,6 +3481,24 @@ priv fn rlh_handle_storage_monitor_click(mut st: RsLiveState, slot: u16) -> bool
     false
 }
 
+priv fn rlh_apply_device_click(
+    screen: RsActiveScreen,
+    acm: RsAutocrafterManagerState,
+    mut sess: storage.ContainerSession,
+    slot_id: i32,
+    action: storage.SlotAction,
+    param: i32,
+    flags: RsClickFlags,
+) -> storage.ClickResult {
+    if screen == RsActiveScreen.Crafter {
+        rs_crafter_apply_click(mut sess, sess.screen_rev, slot_id, action, param, flags)
+    } else if screen == RsActiveScreen.AutocrafterManager {
+        rs_acm_apply_click(acm, mut sess, sess.screen_rev, slot_id, action, param, flags)
+    } else {
+        rs_device_apply_click(mut sess, sess.screen_rev, slot_id, action, param, flags)
+    }
+}
+
 priv fn rlh_handle_device_screen_click(mut st: RsLiveState, screen: RsActiveScreen, slot: u16, shift: bool) -> bool {
     if screen != RsActiveScreen.PortableGrid && !rlh_has_perm(st, PERM_MODIFY) {
         return false
@@ -3560,7 +3586,7 @@ priv fn rlh_handle_device_screen_click(mut st: RsLiveState, screen: RsActiveScre
             },
             .Crafter => {
                 if slot == RS_DEV_ACTION_PRIMARY {
-                    let next_l: u8 = (rs_crafter_lock_to_u8(st.crafter_state.lock_mode) + 1u8) % 5u8
+                    let next_l: u8 = (rs_crafter_lock_to_u8(st.crafter_state.lock_mode) + 1u8) % RS_CRAFTER_LOCK_MODE_COUNT
                     st.crafter_state.lock_mode = rs_crafter_lock_from_u8(next_l) ?? RsCrafterLockMode.Never
                     applied = true
                 } else if slot == RS_DEV_ACTION_SECONDARY {
@@ -3610,11 +3636,7 @@ priv fn rlh_handle_device_screen_click(mut st: RsLiveState, screen: RsActiveScre
     } else if slot.to_u64() < db.session.slots.len() {
         let act: storage.SlotAction = if shift { storage.SlotAction.QuickMove } else { storage.SlotAction.PickupLeft }
         let flags: RsClickFlags = RsClickFlags { is_creative: false, can_reach: true }
-        let cr: storage.ClickResult = if screen == RsActiveScreen.Crafter {
-            rs_crafter_apply_click(mut db.session, db.session.screen_rev, slot.to_i32(), act, 0i32, flags)
-        } else {
-            rs_device_apply_click(mut db.session, db.session.screen_rev, slot.to_i32(), act, 0i32, flags)
-        }
+        let cr: storage.ClickResult = rlh_apply_device_click(screen, st.acm_state, mut db.session, slot.to_i32(), act, 0i32, flags)
         applied = cr.status == storage.ClickStatus.Applied
     }
     if applied {
@@ -3693,11 +3715,7 @@ pub fn handle_rs_container_click(
     }
     let db_opt: Option<RsDeviceBinding> = std.mem.replace(mut st.active_device_binding, Option<RsDeviceBinding>.None)
     let .Some(db) = db_opt else { return storage.ClickStatus.InvalidSlot }
-    let cr: storage.ClickResult = if db.screen == RsActiveScreen.Crafter {
-        rs_crafter_apply_click(mut db.session, db.session.screen_rev, slot_id, action, param, flags)
-    } else {
-        rs_device_apply_click(mut db.session, db.session.screen_rev, slot_id, action, param, flags)
-    }
+    let cr: storage.ClickResult = rlh_apply_device_click(db.screen, st.acm_state, mut db.session, slot_id, action, param, flags)
     if cr.status == storage.ClickStatus.Applied {
         rlh_commit_device_to_world(mut st, mut db)
         let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, player_id)
@@ -4681,10 +4699,18 @@ priv fn rlh_populate_core_sdk_frame(
     data
 }
 
+priv fn rlh_safe_viewport_dim(v: f32, fallback: i32) -> i32 {
+    if std.f32.is_finite(v) && v > 0.0f32 {
+        if v >= 16384.0f32 { 16384i32 } else { v.to_i32() }
+    } else {
+        fallback
+    }
+}
+
 priv fn rlh_sdk_panel_rect(pw: u16, ph: u16) -> marrow.Rect needs { marrow.UiV2 } {
     let (vw_f, vh_f): (f32, f32) = marrow.UiV2.viewport()
-    let vw: i32 = if vw_f > 0.0f32 { vw_f.to_i32() } else { 640i32 }
-    let vh: i32 = if vh_f > 0.0f32 { vh_f.to_i32() } else { 360i32 }
+    let vw: i32 = rlh_safe_viewport_dim(vw_f, 640i32)
+    let vh: i32 = rlh_safe_viewport_dim(vh_f, 360i32)
     let (ox, oy): (i32, i32) = theme.center_panel_px(vw, vh, pw, ph)
     marrow.rect(ox.to_f32(), oy.to_f32(), pw.to_f32(), ph.to_f32())
 }
@@ -4916,11 +4942,7 @@ pub fn render_active_rs_screen_sdk(mut st: RsLiveState) -> RsActiveSdkRenderResu
     if dres.clicked_slot >= 0i32 {
         if rs_marrow_slot_action_to_storage(dres.slot_action) is .Some((sact, param)) {
             let flags: RsClickFlags = RsClickFlags { is_creative: false, can_reach: can_reach }
-            let cr: storage.ClickResult = if db.screen == RsActiveScreen.Crafter {
-                rs_crafter_apply_click(mut db.session, db.session.screen_rev, dres.clicked_slot, sact, param, flags)
-            } else {
-                rs_device_apply_click(mut db.session, db.session.screen_rev, dres.clicked_slot, sact, param, flags)
-            }
+            let cr: storage.ClickResult = rlh_apply_device_click(db.screen, st.acm_state, mut db.session, dres.clicked_slot, sact, param, flags)
             if cr.status == storage.ClickStatus.Applied {
                 applied = 1u32
                 changed = true
@@ -5117,7 +5139,7 @@ pub fn rs_cable_mask_at(st: RsLiveState, dim: i32, x: i32, y: i32, z: i32) -> u8
     RsNodePool.connect_mask_at(st.world.nodes, dim, x, y, z)
 }
 
-/// Recalculates cached 6-way dye-isolated cable connectivity masks (`rs_colors_connect`)
+/// Recalculates cached 6-way dye-isolated cable connectivity masks (`rs_nodes_connect_colors`)
 /// for `(dim, x, y, z)` and all six orthogonal neighbors (Down, Up, North, South, West, East)
 /// in `O(1)` via `world_pool.WorldPool`.
 ///
@@ -7594,10 +7616,14 @@ pub fn rs_dispatch_hook_item_action_with_meta(
                 comp.target_x = ctx.tx
                 comp.target_y = ctx.ty
                 comp.target_z = ctx.tz
-                let next_id: u32 = rs_intern_portable_grid(mut st.components, comp) ?? stack_meta_id
-                let changed: bool = next_id != stack_meta_id
-                if changed && stack_meta_id != component.META_ID_EMPTY {
-                    let _: bool = component.ComponentInternTable.release(mut st.components, stack_meta_id)
+                let (next_id, changed): (u32, bool) = match rs_intern_portable_grid(mut st.components, comp) {
+                    .Some(nid) => {
+                        if stack_meta_id != component.META_ID_EMPTY {
+                            let _: bool = component.ComponentInternTable.release(mut st.components, stack_meta_id)
+                        }
+                        (nid, nid != stack_meta_id)
+                    },
+                    .None => (stack_meta_id, false),
                 }
                 let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
                 return RsHandheldMetaActionResult {
@@ -7617,10 +7643,14 @@ pub fn rs_dispatch_hook_item_action_with_meta(
             RsPortableGridComponent.apply_to_state(comp, mut st.portable_grid_state)
         }
         let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.PortableGrid, .Some(pos), true)
-        let next_id: u32 = rs_intern_portable_grid(mut st.components, comp) ?? stack_meta_id
-        let changed: bool = next_id != stack_meta_id
-        if changed && stack_meta_id != component.META_ID_EMPTY {
-            let _: bool = component.ComponentInternTable.release(mut st.components, stack_meta_id)
+        let (next_id, changed): (u32, bool) = match rs_intern_portable_grid(mut st.components, comp) {
+            .Some(nid) => {
+                if stack_meta_id != component.META_ID_EMPTY {
+                    let _: bool = component.ComponentInternTable.release(mut st.components, stack_meta_id)
+                }
+                (nid, nid != stack_meta_id)
+            },
+            .None => (stack_meta_id, false),
         }
         let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
         return RsHandheldMetaActionResult {

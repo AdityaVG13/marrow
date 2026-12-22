@@ -1794,3 +1794,158 @@ test "rs_hot_box_caches_ram_and_flushes_on_save_and_shutdown" {
         assert !rs_live_state_snapshot().present
     }
 }
+
+test "rs_live_hooks_crafter_6mode_acm_clicks_portable_refcount_and_color_masks" {
+    // 1. Live Crafter lock-mode click cycles all 6 states including UntilMachineEmpty.
+    let st: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 0i32, RS_CRAFTER, RS_COLOR_GRAY)
+    let .Some(cr_nid) = rs_find_node_at(st.world.nodes, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    st.selected_device_node = .Some(cr_nid)
+    let rev: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Crafter)
+    let sid: u16 = rs_screen_id(RsActiveScreen.Crafter)
+    let expect: [RsCrafterLockMode; 6] = [
+        RsCrafterLockMode.UntilRedstonePulse,
+        RsCrafterLockMode.UntilHighRedstone,
+        RsCrafterLockMode.UntilLowRedstone,
+        RsCrafterLockMode.UntilOutputsReceived,
+        RsCrafterLockMode.UntilMachineEmpty,
+        RsCrafterLockMode.Never,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert handle_rs_screen_click(mut st, sid, rev, RS_DEV_ACTION_PRIMARY, false)
+        rev = st.screen_rev
+        assert st.crafter_state.lock_mode == expect[i]
+        i += 1u64
+    }
+    // Step 5 times to land on UntilMachineEmpty and confirm world node committed LockUntilEmpty.
+    let j: u64 = 0u64
+    while j < 5u64 {
+        assert handle_rs_screen_click(mut st, sid, rev, RS_DEV_ACTION_PRIMARY, false)
+        rev = st.screen_rev
+        j += 1u64
+    }
+    assert st.crafter_state.lock_mode == RsCrafterLockMode.UntilMachineEmpty
+    assert RsWorld.crafter_lock_mode(st.world, cr_nid) == .Some(RsCrafterLockMode.UntilMachineEmpty)
+
+    // 2. AutocrafterManager clicks via handle_rs_screen_click and handle_rs_container_click use rs_acm_apply_click.
+    let ast: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut ast, 0i32, 0i32, 64i32, 0i32, RS_AUTOCRAFTER_MANAGER, RS_COLOR_GRAY)
+    let acm_rev: u32 = RsLiveState.open_screen(mut ast, RsActiveScreen.AutocrafterManager)
+    let acm_sid: u16 = rs_screen_id(RsActiveScreen.AutocrafterManager)
+    assert RsLiveState.ensure_active_binding(mut ast)
+    let pat_hash: u64 = rs_device_item_hash(RS_PATTERN)
+    let blank_pat: storage.SlotStack = storage.SlotStack.new(pat_hash, 1i32, 1i32, 0u32)
+    let enc_pat: storage.SlotStack = storage.SlotStack.new(pat_hash, 1i32, 1i32, 19u32)
+    // Unbacked virtual slot 0 (0 groups) rejected.
+    let db0_opt: Option<RsDeviceBinding> = std.mem.replace(mut ast.active_device_binding, Option<RsDeviceBinding>.None)
+    let .Some(db0) = db0_opt else { assert false; return }
+    db0.session.carried = enc_pat
+    ast.active_device_binding = .Some(move db0)
+    assert handle_rs_container_click(mut ast, ast.local_session_player_id, 0i32, .PickupLeft, 0i32, false, 0i32, 0.5f64, 64.5f64, 0.5f64) == .NoChange
+    assert !handle_rs_screen_click(mut ast, acm_sid, acm_rev, 0u16, false)
+    // Add 1 backed group: blank pattern rejected on slot 0, encoded rejected on unbacked slot 9, encoded accepted on slot 0.
+    ast.acm_state.groups.push(RsCrafterGroup { node_id: 7u32, name: "C7", visible: true, patterns: [storage.SlotStack.empty(); 9] })
+    ast.acm_state.filtered.push(0u32)
+    let db1_opt: Option<RsDeviceBinding> = std.mem.replace(mut ast.active_device_binding, Option<RsDeviceBinding>.None)
+    let .Some(db1) = db1_opt else { assert false; return }
+    db1.session.carried = blank_pat
+    ast.active_device_binding = .Some(move db1)
+    assert handle_rs_container_click(mut ast, ast.local_session_player_id, 0i32, .PickupLeft, 0i32, false, 0i32, 0.5f64, 64.5f64, 0.5f64) == .NoChange
+    let db2_opt: Option<RsDeviceBinding> = std.mem.replace(mut ast.active_device_binding, Option<RsDeviceBinding>.None)
+    let .Some(db2) = db2_opt else { assert false; return }
+    db2.session.carried = enc_pat
+    ast.active_device_binding = .Some(move db2)
+    assert handle_rs_container_click(mut ast, ast.local_session_player_id, 9i32, .PickupLeft, 0i32, false, 0i32, 0.5f64, 64.5f64, 0.5f64) == .NoChange
+    assert handle_rs_container_click(mut ast, ast.local_session_player_id, 0i32, .PickupLeft, 0i32, false, 0i32, 0.5f64, 64.5f64, 0.5f64) == .Applied
+    assert ast.acm_state.groups[0u64].patterns[0u64].meta_id == 19u32
+
+    // 3. PortableGrid ComponentInternTable refcount stays exact when next_id == stack_meta_id (bind, open, close).
+    let pst: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut pst, 0i32, 2i32, 64i32, 2i32, RS_CONTROLLER, RS_COLOR_GRAY)
+    let pg_hash: u64 = rs_canonical_block_item_key(RS_PORTABLE_GRID, 0u8).id_hash
+    let frame: [u8; 1600] = [0u8; 1600]
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_ACTOR, 1u64)
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, pg_hash)
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_POS64, marrow.pack_block_pos(2i32, 64i32, 2i32))
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = RS_ITEM_ACT_FLAG_SNEAK | RS_ITEM_ACT_FLAG_HAS_BLOCK
+    let b1: RsHandheldMetaActionResult = rs_dispatch_hook_item_action_with_meta(mut pst, mut frame, component.META_ID_EMPTY)
+    assert b1.base.handled && b1.meta_changed && b1.new_meta_id != component.META_ID_EMPTY
+    let mid: u32 = b1.new_meta_id
+    assert component.ComponentInternTable.refcount(pst.components, mid) == 1u32
+    // Re-binding to the exact same block yields next_id == stack_meta_id and must keep refcount == 1.
+    let b2: RsHandheldMetaActionResult = rs_dispatch_hook_item_action_with_meta(mut pst, mut frame, mid)
+    assert b2.base.handled && !b2.meta_changed && b2.new_meta_id == mid
+    assert component.ComponentInternTable.refcount(pst.components, mid) == 1u32
+    // Opening PortableGrid without changing it must also keep refcount == 1.
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = 0u8
+    let o1: RsHandheldMetaActionResult = rs_dispatch_hook_item_action_with_meta(mut pst, mut frame, mid)
+    assert o1.base.opened_screen_id == RS_SCREEN_PORTABLE_GRID && !o1.meta_changed && o1.new_meta_id == mid
+    assert component.ComponentInternTable.refcount(pst.components, mid) == 1u32
+    let o2: RsHandheldMetaActionResult = rs_dispatch_hook_item_action_with_meta(mut pst, mut frame, mid)
+    assert o2.new_meta_id == mid
+    assert component.ComponentInternTable.refcount(pst.components, mid) == 1u32
+    // Saving an unmodified active PortableGrid via rhk_save_active_handheld_if_portable keeps refcount == 1.
+    let sim_pg: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_pg)
+    provide { marrow.SimHostV2(sim_pg) } {
+        let live_box: RhkLiveBox = RhkLiveBox {
+            tag: RHK_LIVE_BOX_TAG
+            generation: 1u64
+            state: move pst
+            ui_state: RsGuiSdkUiState.new()
+            render_cache: RsRenderCache.new()
+            render_atlas: RsAtlasUvs.new()
+            atlas_loaded: false
+            last_render_stats: RsRenderStats.zero()
+            chunk_loads: 0u64
+            chunk_unloads: 0u64
+            loaded_chunks: Vec.new<(i32, i32, i32)>()
+            has_world: true
+            world_checked: true
+            dirty: false
+            portbus: RsPortBusSync.new()
+            recipes_loaded: false
+            tags_loaded: false
+            prev_esc_down: false
+            active_handheld_pid: 1u32
+            active_handheld_hand: 0u8
+            active_handheld_item_hash: pg_hash
+            active_handheld_meta_id: mid
+            active_handheld_is_portable: true
+        }
+        rhk_save_active_handheld_if_portable(mut live_box)
+        assert component.ComponentInternTable.refcount(live_box.state.components, mid) == 1u32
+        assert !live_box.active_handheld_is_portable
+        assert !live_box.dirty
+    }
+    // Full ComponentInternTable (.None) must NOT release stack_meta_id.
+    let fst: RsLiveState = RsLiveState.new()
+    fst.components = component.ComponentInternTable.with_limits(1u64, 4096u64)
+    let .Some(seed_mid) = rs_intern_portable_grid(mut fst.components, RsPortableGridComponent.new(false)) else { assert false; return }
+    assert rs_handle_block_place(mut fst, 0i32, 3i32, 64i32, 3i32, RS_CONTROLLER, RS_COLOR_GRAY)
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_POS64, marrow.pack_block_pos(3i32, 64i32, 3i32))
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = RS_ITEM_ACT_FLAG_SNEAK | RS_ITEM_ACT_FLAG_HAS_BLOCK
+    let bf: RsHandheldMetaActionResult = rs_dispatch_hook_item_action_with_meta(mut fst, mut frame, seed_mid)
+    assert !bf.meta_changed && bf.new_meta_id == seed_mid
+    assert component.ComponentInternTable.refcount(fst.components, seed_mid) == 1u32
+
+    // 4. compute_connect_mask matches RsNetworkGraph (controllers/grids bridge any cable dye; cable-cable stays isolated).
+    let pool: RsNodePool = RsNodePool.new()
+    let red_c: u32 = RsNodePool.add_cable(mut pool, 0i32, 0i32, 64i32, 0i32, RS_COLOR_RED)
+    let blue_ctrl: u32 = RsNodePool.add_controller(mut pool, 0i32, 1i32, 64i32, 0i32, RS_COLOR_BLUE, 1000i64, 1000i64)
+    let green_grid: u32 = RsNodePool.add_simple_node(mut pool, RsNodeKind.Grid, 0i32, 0i32, 64i32, 1i32, RS_COLOR_GREEN)
+    let blue_c: u32 = RsNodePool.add_cable(mut pool, 0i32, -1i32, 64i32, 0i32, RS_COLOR_BLUE)
+    let g: RsNetworkGraph = RsNetworkGraph.new()
+    RsNetworkGraph.rebuild(mut g, pool)
+    assert g.node_comp[red_c.to_u64()] == g.node_comp[blue_ctrl.to_u64()]
+    assert g.node_comp[red_c.to_u64()] == g.node_comp[green_grid.to_u64()]
+    assert g.node_comp[red_c.to_u64()] != g.node_comp[blue_c.to_u64()]
+    let m_red: u8 = RsNodePool.compute_connect_mask(pool, red_c)
+    assert (m_red & RS_CABLE_MASK_EAST) != 0u8
+    assert (m_red & RS_CABLE_MASK_SOUTH) != 0u8
+    assert (m_red & RS_CABLE_MASK_WEST) == 0u8
+    assert RsNodePool.compute_connect_mask(pool, blue_ctrl) == RS_CABLE_MASK_WEST
+    assert RsNodePool.compute_connect_mask(pool, green_grid) == RS_CABLE_MASK_NORTH
+    assert RsNodePool.compute_connect_mask(pool, blue_c) == 0u8
+}
