@@ -54,6 +54,79 @@ priv fn rt_find_tex_idx(st: marrow.SimState, tex_id: u32) -> Option<u64> {
     .None
 }
 
+/// Resolves the 32-bit local player sender entity ID stamped onto outbound C2S packets.
+///
+/// Prefers `b.local_player_entity_id` (populated from `wire.HF_LOCAL_PLAYER_ENTITY`) and
+/// reads `wire.HF_LOCAL_PLAYER_ENTITY` directly from `b.frame_addr` when cached as `0`.
+pub fn rt_net_local_sender_id(b: HostBridge) -> u32 needs { sys.SysC } {
+    let raw: u64 = if b.local_player_entity_id != 0u64 {
+        b.local_player_entity_id
+    } else if b.frame_addr != 0u64 {
+        raw_read_u64(b.frame_addr + wire.HF_LOCAL_PLAYER_ENTITY)
+    } else {
+        0u64
+    }
+    (raw & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Non-destructively peeks the head packet in the active `PacketArena` half-ring
+/// (`PACKET_C2S_OFF` during server hooks, `PACKET_S2C_OFF` otherwise), returning
+/// `(channel_hash, sender, total_payload_len)`.
+pub fn rt_net_peek_head(b: HostBridge, mut out: [u8]) -> Option<(u64, u32, u32)> needs { sys.SysC } {
+    let arena: u64 = b.packet_arena_addr
+    if arena == 0u64 {
+        return .None
+    }
+    let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    raw_packet_peek_head(arena + off, mut out)
+}
+
+/// Non-destructively peeks the active `PacketArena` half-ring for `channel` without consuming it.
+/// When `scan` is `true`, scans past unrelated head-of-line channels.
+pub fn rt_net_peek(
+    b: HostBridge,
+    channel: u64,
+    mut out: [u8],
+    scan: bool,
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let arena: u64 = b.packet_arena_addr
+    if arena == 0u64 {
+        return .None
+    }
+    let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    if scan {
+        raw_packet_peek_channel_scan(arena + off, channel, mut out)
+    } else {
+        raw_packet_peek_channel(arena + off, channel, mut out)
+    }
+}
+
+/// Reads or peeks a packet for `channel` from the active `PacketArena` half-ring using
+/// `NET_RECV_FLAG_PEEK` (non-destructive) and `NET_RECV_FLAG_SCAN` (targeted past unrelated heads).
+pub fn rt_net_recv_with_flags(
+    b: HostBridge,
+    channel: u64,
+    flags: u32,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    let arena: u64 = b.packet_arena_addr
+    if arena == 0u64 {
+        return .None
+    }
+    let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+    let peek: bool = (flags & NET_RECV_FLAG_PEEK) != 0u32
+    let scan: bool = (flags & NET_RECV_FLAG_SCAN) != 0u32
+    if peek && scan {
+        raw_packet_peek_channel_scan(arena + off, channel, mut out)
+    } else if peek {
+        raw_packet_peek_channel(arena + off, channel, mut out)
+    } else if scan {
+        raw_packet_pop_channel_targeted(arena + off, channel, mut out)
+    } else {
+        raw_packet_pop_channel(arena + off, channel, mut out)
+    }
+}
+
 /// Live implementation of `marrow.Host` backed by the active `HostBridge` handle.
 pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
     fn mc_version() -> u32 {
@@ -223,7 +296,8 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
         if arena == 0u64 {
             return false
         }
-        raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, 0u32, payload)
+        let sender: u32 = rt_net_local_sender_id(b)
+        raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
     }
     fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)

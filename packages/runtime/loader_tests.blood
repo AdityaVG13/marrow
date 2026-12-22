@@ -6695,3 +6695,826 @@ test "v245_op_ui_sprite_lazy_loads_vfs_and_atlas_and_caches_misses" {
         assert is_extra_gui_sprite_path("assets/laserio/textures/gui/buttons/settings.png")
     }
 }
+// ---------------------------------------------------------------------------
+// Track F1 regression tests: MRC2/MLOC2 merging, port mirror ring sync,
+// canonical 64-bit XXH64 drop/storage transfer, and Net C2S sender/peek/pop.
+// ---------------------------------------------------------------------------
+
+priv fn lt_f1_hex_encode(raw: [u8]) -> str {
+    let digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+    bytes_to_str(out.view_of())
+}
+
+priv fn lt_f1_build_signed_mrc2(
+    rec_id: u32,
+    prio: i16,
+    rtype: u8,
+    in_key: u64,
+    extra_in_csr_key: u64,
+    out_key: u64,
+    name: str,
+    with_pat: bool,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(RT_MRC2_SIGNED_HDR)
+    // Recipes (1 * 64 B)
+    let rec_off: u32 = out.len().to_u32()
+    let name_raw: [u8] = name
+    out.push_u32_le(rec_id)
+    out.push_u32_le(if rtype == 2u8 { 1u32 } else { 0u32 })
+    out.push_u32_le(100u32)
+    out.push_u16_le(prio.to_u16())
+    out.push_byte(rtype)
+    out.push_byte(if with_pat && rtype == 0u8 { 1u8 } else { 0u8 })
+    out.push_u64_le(200u64)
+    out.push_u64_le(std.hash.xxh64("test:cat", 0u64))
+    out.push_u32_le(0u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(if with_pat && rtype == 0u8 { 0u32 } else { RT_MRC2_NO_PATTERN })
+    out.push_u32_le(0u32)
+    out.push_u32_le(name_raw.len().to_u32())
+    out.push_u32_le(500u32)
+    out.push_u32_le(0u32)
+    rt_mrc2_pad64(mut out)
+    // Ingredients (1 * 32 B)
+    let ing_off: u32 = out.len().to_u32()
+    out.push_u64_le(in_key)
+    out.push_u64_le(1u64)
+    out.push_byte(0u8)
+    out.push_byte(0xFFu8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u64_le(0u64)
+    rt_mrc2_pad64(mut out)
+    // Outputs (1 * 24 B)
+    let out_off: u32 = out.len().to_u32()
+    out.push_u64_le(out_key)
+    out.push_u64_le(1u64)
+    out.push_u16_le(RT_MRC2_CHANCE_FULL_BPS)
+    out.push_byte(0xFFu8)
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    rt_mrc2_pad64(mut out)
+    // Optional pattern (1 * 80 B)
+    let pat_off: u32 = 0u32
+    let pat_cnt: u32 = 0u32
+    if with_pat && rtype == 0u8 {
+        pat_off = out.len().to_u32()
+        pat_cnt = 1u32
+        out.push_byte(1u8)
+        out.push_byte(1u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u64_le(in_key)
+        let c: u64 = 1u64
+        while c < 9u64 {
+            out.push_u64_le(0u64)
+            c += 1u64
+        }
+        rt_mrc2_pad64(mut out)
+    }
+    // Names
+    let nam_off: u32 = 0u32
+    if name_raw.len() > 0u64 {
+        nam_off = out.len().to_u32()
+        out.push_bytes(name_raw)
+        rt_mrc2_pad64(mut out)
+    }
+    // Out CSR (1 key)
+    let oc_off: u32 = out.len().to_u32()
+    out.push_u64_le(out_key)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    rt_mrc2_pad64(mut out)
+    // In CSR (1 or 2 keys sorted)
+    let ic_off: u32 = out.len().to_u32()
+    let ic_keys: u32 = if extra_in_csr_key != 0u64 && extra_in_csr_key != in_key { 2u32 } else { 1u32 }
+    if ic_keys == 2u32 {
+        let k0: u64 = if in_key < extra_in_csr_key { in_key } else { extra_in_csr_key }
+        let k1: u64 = if in_key < extra_in_csr_key { extra_in_csr_key } else { in_key }
+        out.push_u64_le(k0)
+        out.push_u64_le(k1)
+        out.push_u32_le(0u32)
+        out.push_u32_le(1u32)
+        out.push_u32_le(2u32)
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    } else {
+        out.push_u64_le(in_key)
+        out.push_u32_le(0u32)
+        out.push_u32_le(1u32)
+        out.push_u32_le(0u32)
+    }
+    rt_mrc2_pad64(mut out)
+    let total: u64 = out.len()
+    out.put_u32_le(0u64, RT_MRC2_MAGIC)
+    out.put_u32_le(4u64, RT_MRC2_VERSION)
+    out.put_u32_le(8u64, 1u32)
+    out.put_u32_le(12u64, RT_MRC2_FLAG_BLAKE3)
+    out.put_u64_le(16u64, total)
+    out.put_u32_le(24u64, 1u32)
+    out.put_u32_le(28u64, 1u32)
+    out.put_u32_le(32u64, rec_off)
+    out.put_u32_le(36u64, ing_off)
+    out.put_u32_le(40u64, out_off)
+    out.put_u32_le(44u64, pat_off)
+    out.put_u32_le(48u64, pat_cnt)
+    out.put_u32_le(52u64, nam_off)
+    out.put_u32_le(56u64, name_raw.len().to_u32())
+    out.put_u32_le(60u64, 1u32)
+    out.put_u32_le(64u64, 1u32)
+    out.put_u32_le(68u64, oc_off)
+    out.put_u32_le(72u64, ic_keys)
+    out.put_u32_le(76u64, ic_keys)
+    out.put_u32_le(80u64, ic_off)
+    let dig: [u8; 32] = rt_mrc2_compute_digest(out.view_of(), total)
+    let di: u64 = 0u64
+    while di < RT_MRC2_DIGEST_LEN {
+        out.set(RT_MRC2_DIGEST_OFF + di, dig[di])
+        di += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lt_f1_build_compact_mrc2(
+    rid: u64,
+    in_key: u64,
+    out_key: u64,
+    payload: str,
+    with_shaped: bool,
+) -> Vec<u8> {
+    let pb: [u8] = payload
+    let shn: u64 = if with_shaped { 1u64 } else { 0u64 }
+    let payload_off: u64 = RT_MRC2_COMPACT_HDR
+        + RT_MRC2_DP_REC_STRIDE
+        + RT_MRC2_DP_SLOT_STRIDE
+        + RT_MRC2_DP_ATOM_STRIDE
+        + RT_MRC2_DP_OUT_STRIDE
+        + shn * RT_MRC2_DP_SHAPED_STRIDE
+        + (8u64 + 8u64 + 4u64) * 2u64
+    let hflags: u32 = if pb.len() > 0u64 { RT_MRC2_DP_FLAG_HAS_PAYLOADS } else { 0u32 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_off + pb.len())
+    out.push_u32_le(RT_MRC2_MAGIC)
+    out.push_u32_le(RT_MRC2_VERSION)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(shn.to_u32())
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(pb.len().to_u32())
+    out.push_u32_le(hflags)
+    out.push_u32_le(12101u32)
+    out.push_u32_le(RT_MRC2_COMPACT_HDR.to_u32())
+    out.push_u32_le(payload_off.to_u32())
+    // Recipe (56 B)
+    out.push_u64_le(rid)
+    out.push_u64_le(std.hash.xxh64("minecraft:crafting", 0u64))
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(if with_shaped { 0u32 } else { RT_MRC2_NO_PATTERN })
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0.5f32.to_bits())
+    out.push_u32_le(0u32)
+    out.push_u32_le(pb.len().to_u32())
+    out.push_byte(if with_shaped { 0u8 } else { 1u8 })
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_byte(if pb.len() > 0u64 { 1u8 } else { 0u8 })
+    out.push_u32_le(0u32)
+    // Slot (8 B)
+    out.push_u32_le(0u32)
+    out.push_u16_le(1u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    // Atom (16 B)
+    out.push_u64_le(in_key)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    // Output (16 B)
+    out.push_u64_le(out_key)
+    out.push_u32_le(2u32)
+    out.push_u16_le(65535u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    if with_shaped {
+        out.push_byte(1u8)
+        out.push_byte(1u8)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        let k: u64 = 1u64
+        while k < 9u64 {
+            out.push_u32_le(RT_MRC2_NO_PATTERN)
+            k += 1u64
+        }
+    }
+    // Out CSR + In CSR
+    out.push_u64_le(out_key)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(in_key)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    if pb.len() > 0u64 {
+        out.push_bytes(pb)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lt_f1_pack_tag16(s: str) -> [u8; 16] {
+    let raw: [u8] = s
+    let t: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < raw.len() && i < 16u64 {
+        t[i] = raw[i]
+        i += 1u64
+    }
+    t
+}
+
+priv fn lt_f1_build_mlc2_single(locale: str, key: str, val: str) -> Vec<u8> {
+    let tag: [u8; 16] = lt_f1_pack_tag16(locale)
+    let vb: [u8] = val
+    let is_def: bool = locale == "en_us"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RT_MLC2_HDR + RT_MLC2_DIR + RT_MLC2_ENTRY + vb.len())
+    out.push_u32_le(RT_MLC2_MAGIC)
+    out.push_u32_le(2u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(if is_def { 0u32 } else { RT_MLC2_NO_DEFAULT })
+    out.push_u32_le(1u32)
+    out.push_u32_le(vb.len().to_u32())
+    out.push_bytes(tag)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u64_le(std.hash.xxh64(key, 0u64))
+    out.push_u32_le(0u32)
+    out.push_u32_le(vb.len().to_u32())
+    out.push_bytes(vb)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lt_f1_build_mloc1_single(key: str, val: str) -> Vec<u8> {
+    let kb: [u8] = key
+    let vb: [u8] = val
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RT_MLOC_V1_HDR + RT_MLOC_V1_ENTRY + kb.len() + vb.len())
+    out.push_u32_le(RT_MLOC_MAGIC)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le((kb.len() + vb.len()).to_u32())
+    out.push_u64_le(std.hash.xxh64(key, 0u64))
+    out.push_u32_le(0u32)
+    out.push_u32_le(kb.len().to_u32())
+    out.push_u32_le(kb.len().to_u32())
+    out.push_u32_le(vb.len().to_u32())
+    out.push_bytes(kb)
+    out.push_bytes(vb)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lt_f1_build_dp_mloc2_single(locale: str, key: str, val: str) -> Vec<u8> {
+    let m1: Vec<u8> = lt_f1_build_mloc1_single(key, val)
+    let tag: [u8; 16] = lt_f1_pack_tag16(locale)
+    let is_def: bool = locale == "en_us"
+    let base: u64 = rt_loc_align8(RT_MLOC_V2_HDR + RT_MLOC_V2_DIR)
+    let total: u64 = rt_loc_align8(base + m1.len())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(RT_MLOC_MAGIC)
+    out.push_u32_le(2u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(if is_def { 0u16 } else { RT_MLOC_V2_NO_DEFAULT })
+    out.push_u32_le(0u32)
+    out.push_bytes(tag)
+    out.push_u32_le(base.to_u32())
+    out.push_u32_le(m1.len().to_u32())
+    while out.len() < base { out.push_byte(0u8) }
+    out.push_bytes(m1.view_of())
+    while out.len() < total { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lt_f1_mlc2_lookup(raw: [u8], locale: str, key: str) -> Option<str> {
+    if !rt_loc_validate_mlc2(raw) {
+        return .None
+    }
+    let want_tag: [u8; 16] = lt_f1_pack_tag16(locale)
+    let want_h: u64 = std.hash.xxh64(key, 0u64)
+    let lc: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let te: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let eoff: u64 = RT_MLC2_HDR + lc * RT_MLC2_DIR
+    let poff: u64 = eoff + te * RT_MLC2_ENTRY
+    let li: u64 = 0u64
+    while li < lc {
+        let doff: u64 = RT_MLC2_HDR + li * RT_MLC2_DIR
+        if rt_loc_cmp_tag16(rt_loc_read_tag16(raw, doff), want_tag) == Ordering.Equal {
+            let first: u64 = std.bytes.load_u32_le(raw, doff + 16u64).to_u64()
+            let cnt: u64 = std.bytes.load_u32_le(raw, doff + 20u64).to_u64()
+            let ei: u64 = 0u64
+            while ei < cnt {
+                let eo: u64 = eoff + (first + ei) * RT_MLC2_ENTRY
+                if std.bytes.load_u64_le(raw, eo) == want_h {
+                    let vo: u64 = poff + std.bytes.load_u32_le(raw, eo + 8u64).to_u64()
+                    let vl: u64 = std.bytes.load_u32_le(raw, eo + 12u64).to_u64()
+                    return .Some(bytes_to_str(raw[vo..vo + vl]))
+                }
+                ei += 1u64
+            }
+            return .None
+        }
+        li += 1u64
+    }
+    .None
+}
+
+priv fn lt_f1_build_vcat(entries: [(u8, u64, str)]) -> str {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (kind, h, id): (u8, u64, str) = entries[i]
+        let idb: [u8] = id
+        body.push_byte(kind)
+        body.push_byte(64u8)
+        body.push_u16_le(idb.len().to_u16())
+        body.push_u16_le(0u16)
+        body.push_u16_le(0u16)
+        body.push_u32_le(0u32)
+        body.push_u64_le(h)
+        body.push_bytes(idb)
+        i += 1u64
+    }
+    let total: u64 = RT_VCAT_HEADER_BYTES + body.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(RT_VCAT_MAGIC)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(body.view_of())
+    lt_f1_hex_encode(out.view_of())
+}
+
+test "f1_clot_slots_merge_mrc2_signed_compact_mixed_and_single_slot" {
+    provide { sys.SysC, RtC } {
+        let probe: [u8; 0] = []
+        let shared_out: u64 = 0xAA00_0000_0000_0001u64
+        let tag_key: u64 = 0xBB00_0000_0000_0002u64
+        let s0: Vec<u8> = lt_f1_build_signed_mrc2(10u32, 1i16, 0u8, 1001u64, tag_key, shared_out, "mod_a:first", true)
+        let s1_bad: Vec<u8> = lt_f1_build_signed_mrc2(99u32, 5i16, 2u8, 1009u64, 0u64, shared_out, "bad", false)
+        // Tamper one byte so s1_bad fails BLAKE3 verification and is skipped.
+        s1_bad[100u64] = s1_bad[100u64] ^ 0xFFu8
+        let s2: Vec<u8> = lt_f1_build_signed_mrc2(20u32, 5i16, 2u8, 1002u64, 0u64, shared_out, "mod_b:second", false)
+        assert rt_mrc2_parse_signed(s0.view_of()).is_some()
+        assert rt_mrc2_parse_signed(s1_bad.view_of()).is_none()
+        assert rt_mrc2_parse_signed(s2.view_of()).is_some()
+
+        let c0: Vec<u8> = lt_make_single_section_clot(pack.SECT_RECIPE_GRAPH, 1u32, s0.view_of())
+        let c1: Vec<u8> = lt_make_single_section_clot(pack.SECT_RECIPE_GRAPH, 1u32, s1_bad.view_of())
+        let c2: Vec<u8> = lt_make_single_section_clot(pack.SECT_RECIPE_GRAPH, 1u32, s2.view_of())
+        let p0: u64 = test_alloc_copy(c0.view_of())
+        let p1: u64 = test_alloc_copy(c1.view_of())
+        let p2: u64 = test_alloc_copy(c2.view_of())
+        defer RtC.mrt_free(p0)
+        defer RtC.mrt_free(p1)
+        defer RtC.mrt_free(p2)
+
+        // Single-slot fast path returns exact verbatim bytes.
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        let gens: [u64; 16] = [0u64; 16]
+        addrs[0u64] = p0
+        lens[0u64] = c0.len()
+        let single_len: i64 = clot_slots_copy_section(addrs, lens, gens, pack.SECT_RECIPE_GRAPH, mut probe)
+        assert single_len == s0.len().to_i64()
+
+        // Multi-slot signed merge (skipping tampered slot 1): 2 recipes, priority-ordered out_csr, preserved tag_key in in_csr.
+        addrs[1u64] = p1
+        lens[1u64] = c1.len()
+        addrs[2u64] = p2
+        lens[2u64] = c2.len()
+        let mlen: i64 = clot_slots_copy_section(addrs, lens, gens, pack.SECT_RECIPE_GRAPH, mut probe)
+        assert mlen > 0i64
+        let mbuf: Vec<u8> = Vec.filled<u8>(mlen.to_u64(), 0u8)
+        assert clot_slots_copy_section(addrs, lens, gens, pack.SECT_RECIPE_GRAPH, mut mbuf.view_of_mut()) == mlen
+        let .Some(info) = rt_mrc2_parse_signed(mbuf.view_of()) else { assert false; return }
+        assert info.recipes_cnt == 2u64 && info.ings_cnt == 2u64 && info.outs_cnt == 2u64 && info.patterns_cnt == 1u64
+        assert info.out_csr_keys == 1u64 && info.out_csr_vals == 2u64
+        // Higher priority recipe (s2, idx 1, prio 5) must sort before s0 (idx 0, prio 1).
+        let oc_vals_off: u64 = info.out_csr_off + 8u64 + 8u64
+        assert std.bytes.load_u32_le(mbuf.view_of(), oc_vals_off) == 1u32
+        assert std.bytes.load_u32_le(mbuf.view_of(), oc_vals_off + 4u64) == 0u32
+        // In CSR preserves 1001, 1002, and tag_key (3 unique keys).
+        assert info.in_csr_keys == 3u64 && info.in_csr_vals == 3u64
+        // Relocated name of recipe 1 is "mod_b:second".
+        let r1_off: u64 = info.recipes_off + RT_MRC2_REC_STRIDE
+        let r1_no: u64 = info.names_off + std.bytes.load_u32_le(mbuf.view_of(), r1_off + 48u64).to_u64()
+        let r1_nl: u64 = std.bytes.load_u32_le(mbuf.view_of(), r1_off + 52u64).to_u64()
+        assert bytes_to_str(mbuf.view_of()[r1_no..r1_no + r1_nl]) == "mod_b:second"
+
+        // All-compact merge: deduplicates colliding rid (first slot wins) and sorts strictly ascending.
+        let dp_a: Vec<u8> = lt_f1_build_compact_mrc2(50u64, 2001u64, 3001u64, "{\"src\":\"a\"}", true)
+        let dp_b_dup: Vec<u8> = lt_f1_build_compact_mrc2(50u64, 2002u64, 3002u64, "{\"src\":\"b\"}", false)
+        let dp_c: Vec<u8> = lt_f1_build_compact_mrc2(25u64, 2003u64, 3003u64, "{\"src\":\"c\"}", false)
+        let ca: Vec<u8> = lt_make_single_section_clot(pack.SECT_RECIPE_GRAPH, 1u32, dp_a.view_of())
+        let cb: Vec<u8> = lt_make_single_section_clot(pack.SECT_RECIPE_GRAPH, 1u32, dp_b_dup.view_of())
+        let cc: Vec<u8> = lt_make_single_section_clot(pack.SECT_RECIPE_GRAPH, 1u32, dp_c.view_of())
+        let pa: u64 = test_alloc_copy(ca.view_of())
+        let pb: u64 = test_alloc_copy(cb.view_of())
+        let pc: u64 = test_alloc_copy(cc.view_of())
+        defer RtC.mrt_free(pa)
+        defer RtC.mrt_free(pb)
+        defer RtC.mrt_free(pc)
+        let d_addrs: [u64; 16] = [0u64; 16]
+        let d_lens: [u64; 16] = [0u64; 16]
+        let d_gens: [u64; 16] = [0u64; 16]
+        d_addrs[0u64] = pa
+        d_lens[0u64] = ca.len()
+        d_addrs[1u64] = pb
+        d_lens[1u64] = cb.len()
+        d_addrs[2u64] = pc
+        d_lens[2u64] = cc.len()
+        let dmlen: i64 = clot_slots_copy_section(d_addrs, d_lens, d_gens, pack.SECT_RECIPE_GRAPH, mut probe)
+        assert dmlen > 0i64
+        let dmbuf: Vec<u8> = Vec.filled<u8>(dmlen.to_u64(), 0u8)
+        assert clot_slots_copy_section(d_addrs, d_lens, d_gens, pack.SECT_RECIPE_GRAPH, mut dmbuf.view_of_mut()) == dmlen
+        let .Some(dinfo) = rt_mrc2_parse_compact(dmbuf.view_of()) else { assert false; return }
+        assert dinfo.rn == 2u64 && dinfo.okn == 2u64 && dinfo.ikn == 2u64
+        assert std.bytes.load_u64_le(dmbuf.view_of(), RT_MRC2_COMPACT_HDR) == 25u64
+        assert std.bytes.load_u64_le(dmbuf.view_of(), RT_MRC2_COMPACT_HDR + RT_MRC2_DP_REC_STRIDE) == 50u64
+        let rec50_off: u64 = RT_MRC2_COMPACT_HDR + RT_MRC2_DP_REC_STRIDE
+        let rec50_po: u64 = dinfo.payload_off + std.bytes.load_u32_le(dmbuf.view_of(), rec50_off + 40u64).to_u64()
+        let rec50_pl: u64 = std.bytes.load_u32_le(dmbuf.view_of(), rec50_off + 44u64).to_u64()
+        assert bytes_to_str(dmbuf.view_of()[rec50_po..rec50_po + rec50_pl]) == "{\"src\":\"a\"}"
+
+        // Mixed signed + compact emits a valid 128-byte BLAKE3-signed MRC2 containing both recipes & patterns.
+        let x_addrs: [u64; 16] = [0u64; 16]
+        let x_lens: [u64; 16] = [0u64; 16]
+        let x_gens: [u64; 16] = [0u64; 16]
+        x_addrs[0u64] = p0
+        x_lens[0u64] = c0.len()
+        x_addrs[1u64] = pa
+        x_lens[1u64] = ca.len()
+        let xmlen: i64 = clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_RECIPE_GRAPH, mut probe)
+        assert xmlen > 0i64
+        let xmbuf: Vec<u8> = Vec.filled<u8>(xmlen.to_u64(), 0u8)
+        assert clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_RECIPE_GRAPH, mut xmbuf.view_of_mut()) == xmlen
+        let .Some(xinfo) = rt_mrc2_parse_signed(xmbuf.view_of()) else { assert false; return }
+        assert xinfo.recipes_cnt == 2u64 && xinfo.patterns_cnt == 2u64 && xinfo.out_csr_keys == 2u64
+
+        // Stale non-zero mmap generation fails closed with CLOT_COPY_STALE (-2).
+        x_gens[1u64] = 999_999u64
+        assert clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_RECIPE_GRAPH, mut probe) == CLOT_COPY_STALE
+    }
+}
+
+test "f1_clot_slots_merge_mloc2_mlc2_dp_and_mloc1" {
+    provide { sys.SysC, RtC } {
+        let probe: [u8; 0] = []
+        let m_a: Vec<u8> = lt_f1_build_mlc2_single("en_us", "item.demo.shared", "FromA")
+        let m_b: Vec<u8> = lt_f1_build_mlc2_single("en_us", "item.demo.shared", "FromB")
+        let m_fr: Vec<u8> = lt_f1_build_mlc2_single("fr_fr", "item.demo.only_fr", "Bonjour")
+        let ca: Vec<u8> = lt_make_single_section_clot(pack.SECT_LOCALIZATION, 1u32, m_a.view_of())
+        let cb: Vec<u8> = lt_make_single_section_clot(pack.SECT_LOCALIZATION, 1u32, m_b.view_of())
+        let cf: Vec<u8> = lt_make_single_section_clot(pack.SECT_LOCALIZATION, 1u32, m_fr.view_of())
+        let pa: u64 = test_alloc_copy(ca.view_of())
+        let pb: u64 = test_alloc_copy(cb.view_of())
+        let pf: u64 = test_alloc_copy(cf.view_of())
+        defer RtC.mrt_free(pa)
+        defer RtC.mrt_free(pb)
+        defer RtC.mrt_free(pf)
+
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        let gens: [u64; 16] = [0u64; 16]
+        addrs[0u64] = pa
+        lens[0u64] = ca.len()
+        addrs[1u64] = pb
+        lens[1u64] = cb.len()
+        addrs[2u64] = pf
+        lens[2u64] = cf.len()
+        let mlen: i64 = clot_slots_copy_section(addrs, lens, gens, pack.SECT_LOCALIZATION, mut probe)
+        assert mlen > 0i64
+        let mbuf: Vec<u8> = Vec.filled<u8>(mlen.to_u64(), 0u8)
+        assert clot_slots_copy_section(addrs, lens, gens, pack.SECT_LOCALIZATION, mut mbuf.view_of_mut()) == mlen
+        assert rt_loc_validate_mlc2(mbuf.view_of())
+        assert std.bytes.load_u32_le(mbuf.view_of(), 8u64) == 2u32
+        assert std.bytes.load_u32_le(mbuf.view_of(), 12u64) == 0u32
+        assert lt_f1_mlc2_lookup(mbuf.view_of(), "en_us", "item.demo.shared") == .Some("FromA")
+        assert lt_f1_mlc2_lookup(mbuf.view_of(), "fr_fr", "item.demo.only_fr") == .Some("Bonjour")
+
+        // All datapack MLOC v2 merges into valid 8-byte-aligned datapack MLOC v2 with default_idx = 1 ("de_de" < "en_us").
+        let dp_de: Vec<u8> = lt_f1_build_dp_mloc2_single("de_de", "item.demo.g", "Hallo")
+        let dp_en: Vec<u8> = lt_f1_build_dp_mloc2_single("en_us", "item.demo.e", "Hello")
+        let cde: Vec<u8> = lt_make_single_section_clot(pack.SECT_LOCALIZATION, 1u32, dp_de.view_of())
+        let cen: Vec<u8> = lt_make_single_section_clot(pack.SECT_LOCALIZATION, 1u32, dp_en.view_of())
+        let pde: u64 = test_alloc_copy(cde.view_of())
+        let pen: u64 = test_alloc_copy(cen.view_of())
+        defer RtC.mrt_free(pde)
+        defer RtC.mrt_free(pen)
+        let d_addrs: [u64; 16] = [0u64; 16]
+        let d_lens: [u64; 16] = [0u64; 16]
+        let d_gens: [u64; 16] = [0u64; 16]
+        d_addrs[0u64] = pde
+        d_lens[0u64] = cde.len()
+        d_addrs[1u64] = pen
+        d_lens[1u64] = cen.len()
+        let dlen: i64 = clot_slots_copy_section(d_addrs, d_lens, d_gens, pack.SECT_LOCALIZATION, mut probe)
+        assert dlen > 0i64
+        let dbuf: Vec<u8> = Vec.filled<u8>(dlen.to_u64(), 0u8)
+        assert clot_slots_copy_section(d_addrs, d_lens, d_gens, pack.SECT_LOCALIZATION, mut dbuf.view_of_mut()) == dlen
+        assert rt_loc_validate_dp_mloc2(dbuf.view_of())
+        assert std.bytes.load_u16_le(dbuf.view_of(), 8u64) == 2u16
+        assert std.bytes.load_u16_le(dbuf.view_of(), 10u64) == 1u16
+
+        // Mixed MLOC v1 + MLC2 v2 + datapack MLOC v2 emits valid MLC2 v2 with first-slot-wins.
+        let m1: Vec<u8> = lt_f1_build_mloc1_single("item.demo.v1", "LegacyV1")
+        let cm1: Vec<u8> = lt_make_single_section_clot(pack.SECT_LOCALIZATION, 1u32, m1.view_of())
+        let pm1: u64 = test_alloc_copy(cm1.view_of())
+        defer RtC.mrt_free(pm1)
+        let x_addrs: [u64; 16] = [0u64; 16]
+        let x_lens: [u64; 16] = [0u64; 16]
+        let x_gens: [u64; 16] = [0u64; 16]
+        x_addrs[0u64] = pm1
+        x_lens[0u64] = cm1.len()
+        x_addrs[1u64] = pa
+        x_lens[1u64] = ca.len()
+        x_addrs[2u64] = pde
+        x_lens[2u64] = cde.len()
+        let xlen: i64 = clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_LOCALIZATION, mut probe)
+        assert xlen > 0i64
+        let xbuf: Vec<u8> = Vec.filled<u8>(xlen.to_u64(), 0u8)
+        assert clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_LOCALIZATION, mut xbuf.view_of_mut()) == xlen
+        assert lt_f1_mlc2_lookup(xbuf.view_of(), "en_us", "item.demo.v1") == .Some("LegacyV1")
+        assert lt_f1_mlc2_lookup(xbuf.view_of(), "en_us", "item.demo.shared") == .Some("FromA")
+        assert lt_f1_mlc2_lookup(xbuf.view_of(), "de_de", "item.demo.g") == .Some("Hallo")
+        // Single-slot MLOC v1 stays verbatim; stale mmap generation returns CLOT_COPY_STALE (-2).
+        let s_addrs: [u64; 16] = [0u64; 16]
+        let s_lens: [u64; 16] = [0u64; 16]
+        let s_gens: [u64; 16] = [0u64; 16]
+        s_addrs[0u64] = pm1
+        s_lens[0u64] = cm1.len()
+        assert clot_slots_copy_section(s_addrs, s_lens, s_gens, pack.SECT_LOCALIZATION, mut probe) == m1.len().to_i64()
+        x_gens[2u64] = 888_888u64
+        assert clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_LOCALIZATION, mut probe) == CLOT_COPY_STALE
+    }
+}
+
+test "f1_port_mirror_ring_sync_and_xxh64_storage_transfer" {
+    provide { sys.SysC, RtC } {
+        let pm_len: u64 = dual_ring_total_bytes(4096u64)
+        let pm_addr: u64 = RtC.mrt_alloc_zero(pm_len)
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(1024u64))
+        let dg: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(1024u64))
+        assert pm_addr != 0u64 && sc != 0u64 && dg != 0u64
+        defer RtC.mrt_free(pm_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        assert dual_ring_init(pm_addr, 4096u64)
+        assert dual_ring_init(sc, 1024u64)
+        assert dual_ring_init(dg, 1024u64)
+
+        // Canonical 64-bit hashes with top nibble 0xA (>= 8) and 0x1 (colliding with Fluid nibble).
+        let h_iron: u64 = 0xA1B2_C3D4_E5F6_0708u64
+        let h_vibrant: u64 = 0x1122_3344_5566_7788u64
+        let vcat_hex: str = lt_f1_build_vcat([
+            (0u8, h_iron, "minecraft:iron_ingot"),
+            (0u8, h_vibrant, "enderio:vibrant_alloy_ingot"),
+        ])
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.local_player_entity_id = 0x0000_0000_0000_002Au64
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        b.diag_ring_addr = dg
+        b.config.insert(CFG_PORT_MIRROR_RING.clone(), "${pm_addr}:${pm_len}")
+        b.config.insert(RT_VCAT_CFG_KEY.clone(), move vcat_hex)
+
+        assert rt_sync_port_mirror_from_bridge(mut b) == 0u32
+        assert rtw_port_slot_count(mut b, 0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST) == 0u32
+
+        // Push a malformed record first (must be discarded without deadlocking), then a 3-slot FACE_NONE chest.
+        assert dual_ring_push(pm_addr, [1u8, 2u8, 3u8, 4u8, 5u8])
+        let pos64: u64 = marrow.pack_block_pos(-12i32, 64i32, -7i32)
+        let slots: [world_mirror.PortSlotDesc; 3] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, h_iron, 16i64, 64i64, 0u32),
+            world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+            world_mirror.port_slot_item(2u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ]
+        let wire_buf: [u8; 144] = [0u8; 144]
+        let wrote: u64 = world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pos64, 1u64, slots, mut wire_buf,
+        )
+        assert wrote == 144u64
+        assert dual_ring_push(pm_addr, wire_buf)
+
+        assert rtw_port_slot_count(mut b, 0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST) == 3u32
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            let s0: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST, 0u16)
+            assert s0.key.bits == h_iron && s0.amount == 16i64
+            let r_ext: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST, resource.key_from_bits(h_iron), -6i64, false,
+            )
+            assert r_ext.moved == -6i64 && r_ext.remaining == 0i64
+            let s0_after: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST, 0u16)
+            assert s0_after.amount == 10i64
+            let r_ins: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST, resource.key_from_bits(h_vibrant), 8i64, false,
+            )
+            assert r_ins.moved == 8i64 && r_ins.remaining == 0i64
+        }
+
+        let cmd_buf: [u8; 256] = [0u8; 256]
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op1 == wire.CMD_STORAGE_TRANSFER && n1 == 60u32
+        assert cmd_buf[16u64] == world_mirror.FACE_NONE
+        assert wire.get_u32_le(cmd_buf, 20u64) == 0u32
+        assert wire.get_i64_le(cmd_buf, 24u64) == -6i64
+        assert bytes_to_str(cmd_buf[40u64..60u64]) == "minecraft:iron_ingot"
+
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op2 == wire.CMD_STORAGE_TRANSFER && n2 == 67u32
+        assert wire.get_u32_le(cmd_buf, 20u64) == 0u32
+        assert wire.get_i64_le(cmd_buf, 24u64) == 8i64
+        assert bytes_to_str(cmd_buf[40u64..67u64]) == "enderio:vibrant_alloy_ingot"
+
+        // Removal snapshot (slot_count == 0) evicts the port.
+        let rm_slots: [world_mirror.PortSlotDesc; 0] = []
+        let rm_buf: [u8; 24] = [0u8; 24]
+        assert world_mirror.encode_port_mirror_sync(
+            0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, pos64, 2u64, rm_slots, mut rm_buf,
+        ) == 24u64
+        assert dual_ring_push(pm_addr, rm_buf)
+        let b_done: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert rtw_port_slot_count(mut b_done, 0i32, -12i32, 64i32, -7i32, world_mirror.FACE_EAST) == 0u32
+        // Clearing CFG_PORT_MIRROR_RING resets cached ring binding.
+        b_done.config.insert(CFG_PORT_MIRROR_RING.clone(), "")
+        assert rt_sync_port_mirror_from_bridge(mut b_done) == 0u32
+        assert b_done.port_mirror_ring_addr == 0u64 && b_done.port_mirror_ring_len == 0u64
+    }
+}
+
+test "f1_drop_item_accepts_canonical_xxh64_and_known_zero_id_hash" {
+    provide { sys.SysC, RtC } {
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(512u64))
+        assert sc != 0u64
+        defer RtC.mrt_free(sc)
+        assert dual_ring_init(sc, 512u64)
+
+        let h_known_zero_id: u64 = 0x0000_0000_1234_5678u64
+        let h_hi: u64 = 0xFEDC_BA98_7654_3210u64
+        let h_real: u64 = std.hash.xxh64("enderio:vibrant_alloy_ingot", 0u64)
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc
+        rt_register_item_id_name(mut b, h_known_zero_id, "demo:special_zero_id")
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 2.5f64, y: 65.0f64, z: -1.5f64 }
+
+        provide { RuntimeWorldWrite(bh) } {
+            assert ai.EntityId.is_null(marrow.WorldWrite.drop_item(0i32, pos, resource.ResourceStack { key: resource.key_from_bits(0u64), amount: 1i64 }))
+            assert ai.EntityId.is_null(marrow.WorldWrite.drop_item(0i32, pos, resource.ResourceStack { key: resource.key_from_bits(0x0000_0000_0000_0001u64), amount: 1i64 }))
+            assert !ai.EntityId.is_null(marrow.WorldWrite.drop_item(0i32, pos, resource.ResourceStack { key: resource.key_from_bits(h_hi), amount: 3i64 }))
+            assert !ai.EntityId.is_null(marrow.WorldWrite.drop_item(0i32, pos, resource.ResourceStack { key: resource.key_from_bits(h_real), amount: 5i64 }))
+            assert !ai.EntityId.is_null(marrow.WorldWrite.drop_item(0i32, pos, resource.ResourceStack { key: resource.key_from_bits(h_known_zero_id), amount: 1i64 }))
+        }
+        let out: [u8; 64] = [0u8; 64]
+        let .Some((op0, _f0, l0)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_DROP_ITEMS && l0 == 32u32 && wire.get_u64_le(out, 16u64) == h_hi
+        let .Some((op1, _f1, l1)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_DROP_ITEMS && l1 == 32u32 && wire.get_u64_le(out, 16u64) == h_real
+        let .Some((op2, _f2, l2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op2 == wire.CMD_DROP_ITEMS && l2 == 32u32 && wire.get_u64_le(out, 16u64) == h_known_zero_id
+        let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    }
+}
+
+test "f1_net_send_server_sender_stamp_and_peek_targeted_pop" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+        let arena: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert arena != 0u64 && frame != 0u64
+        defer RtC.mrt_free(arena)
+        defer RtC.mrt_free(frame)
+        raw_write_u64(frame + wire.HF_LOCAL_PLAYER_ENTITY, 0x0000_0000_0000_0063u64)
+
+        let slot: u32 = 12u32
+        let prev_caps: u64 = RtC.mrt_slot_caps_get(slot)
+        let prev_flags: u32 = RtC.mrt_slot_flags_get(slot)
+        defer RtC.mrt_slot_caps_set(slot, prev_caps, prev_flags)
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_NET, BMOD_SLOT_FLAG_ACTIVE)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.packet_arena_addr = arena
+        b0.frame_addr = frame
+        b0.local_player_entity_id = 0x1000_0000_0000_004Du64
+        b0.is_server_hook = false
+        std.hot.box_put<HostBridge>(bh, move b0)
+
+        let ch_a: u64 = marrow.channel_hash("marrow:chan_a")
+        let ch_b: u64 = marrow.channel_hash("marrow:recipe_transfer")
+        let ch_c: u64 = marrow.channel_hash("marrow:chan_c")
+        provide { RuntimeHost(bh) } {
+            assert marrow.Host.send_server(ch_a, "one")
+        }
+        // Clear cached local_player_entity_id so send_server falls back to HF_LOCAL_PLAYER_ENTITY (99).
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b1.local_player_entity_id = 0u64
+        std.hot.box_put<HostBridge>(bh, move b1)
+        let send_req: Vec<u8> = marrow.encode_channel_payload_req(ch_b, "two")
+        let bool_out: [u8; 4] = [0u8; 4]
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot, marrow.OP_NET_SEND_SERVER, send_req.view_of(), mut bool_out) == 1i32
+        assert bool_out[0u64] == 1u8
+        provide { RuntimeHost(bh) } {
+            assert marrow.Host.send_server(ch_c, "three")
+        }
+
+        // Switch to server hook to inspect C2S ring.
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b2.is_server_hook = true
+        std.hot.box_put<HostBridge>(bh, move b2)
+
+        let pbuf: [u8; 16] = [0u8; 16]
+        let .Some((h_ch, h_sid, h_len)) = raw_packet_peek_head(arena + wire.PACKET_C2S_OFF, mut pbuf) else { assert false; return }
+        assert h_ch == ch_a && h_sid == 0x4Du32 && h_len == 3u32 && bytes_to_str(pbuf[0u64..3u64]) == "one"
+        assert raw_packet_peek_channel(arena + wire.PACKET_C2S_OFF, ch_b, mut pbuf) is .None
+        let .Some((sb_sid, sb_len)) = raw_packet_peek_channel_scan(arena + wire.PACKET_C2S_OFF, ch_b, mut pbuf) else { assert false; return }
+        assert sb_sid == 99u32 && sb_len == 3u32 && bytes_to_str(pbuf[0u64..3u64]) == "two"
+
+        // OP_NET_RECV 16-byte peek leaves packet intact; unknown flag rejected with SVC_ERR_BAD_ARG.
+        let rreq: [u8; 16] = [0u8; 16]
+        let rresp: [u8; 64] = [0u8; 64]
+        wire.put_u64_le(mut rreq, 0u64, ch_a)
+        wire.put_u32_le(mut rreq, 8u64, 32u32)
+        wire.put_u32_le(mut rreq, 12u64, NET_RECV_FLAG_PEEK)
+        let n_p1: i32 = lt_raw_mrt_call(abi_vtable.SVC_NET, slot, marrow.OP_NET_RECV, rreq, mut rresp)
+        assert n_p1 > 0i32
+        let .Some(.Some((p1_sid, p1_len, p1_bytes))) = marrow.decode_net_recv_resp(rresp[0u64..n_p1.to_u64()]) else { assert false; return }
+        assert p1_sid == 0x4Du32 && p1_len == 3u32 && bytes_to_str(p1_bytes.view_of()) == "one"
+        assert raw_read_u64(arena + wire.PACKET_C2S_OFF + wire.RING_READ_OFF) == 0u64
+        wire.put_u32_le(mut rreq, 12u64, 0x80u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_NET, slot, marrow.OP_NET_RECV, rreq, mut rresp) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Targeted pop ch_b from middle via OP_NET_RECV + NET_RECV_FLAG_SCAN preserves ch_a then ch_c.
+        wire.put_u64_le(mut rreq, 0u64, ch_b)
+        wire.put_u32_le(mut rreq, 12u64, NET_RECV_FLAG_SCAN)
+        let n_tb: i32 = lt_raw_mrt_call(abi_vtable.SVC_NET, slot, marrow.OP_NET_RECV, rreq, mut rresp)
+        assert n_tb > 0i32
+        let .Some(.Some((tb_sid, tb_len, tb_bytes))) = marrow.decode_net_recv_resp(rresp[0u64..n_tb.to_u64()]) else { assert false; return }
+        assert tb_sid == 99u32 && tb_len == 3u32 && bytes_to_str(tb_bytes.view_of()) == "two"
+
+        let .Some((a_sid, a_len)) = raw_packet_pop_channel(arena + wire.PACKET_C2S_OFF, ch_a, mut pbuf) else { assert false; return }
+        assert a_sid == 0x4Du32 && a_len == 3u32 && bytes_to_str(pbuf[0u64..3u64]) == "one"
+        let .Some((c_sid, c_len)) = raw_packet_pop_channel(arena + wire.PACKET_C2S_OFF, ch_c, mut pbuf) else { assert false; return }
+        assert c_sid == 99u32 && c_len == 5u32 && bytes_to_str(pbuf[0u64..5u64]) == "three"
+        assert raw_packet_peek_head(arena + wire.PACKET_C2S_OFF, mut pbuf) is .None
+
+        // Wrap-boundary targeted pop: ch_a sits in tail, ch_b wraps to offset 0, ch_c follows ch_b.
+        let c2s: u64 = arena + wire.PACKET_C2S_OFF
+        let near_tail: u64 = wire.PACKET_RING_DATA_BYTES - 32u64
+        raw_write_u64(c2s + wire.RING_READ_OFF, near_tail)
+        raw_write_u64(c2s + wire.RING_WRITE_OFF, near_tail)
+        assert raw_packet_push(c2s, ch_a, 1u32, "12345678")
+        assert raw_packet_push(c2s, ch_b, 2u32, "wrap-mid")
+        assert raw_packet_push(c2s, ch_c, 3u32, "tail")
+        let .Some((wb_sid, wb_len)) = raw_packet_pop_channel_targeted(c2s, ch_b, mut pbuf) else { assert false; return }
+        assert wb_sid == 2u32 && wb_len == 8u32 && bytes_to_str(pbuf[0u64..8u64]) == "wrap-mid"
+        let .Some((wa_sid, wa_len)) = raw_packet_pop_channel(c2s, ch_a, mut pbuf) else { assert false; return }
+        assert wa_sid == 1u32 && wa_len == 8u32 && bytes_to_str(pbuf[0u64..8u64]) == "12345678"
+        let .Some((wc_sid, wc_len)) = raw_packet_pop_channel(c2s, ch_c, mut pbuf) else { assert false; return }
+        assert wc_sid == 3u32 && wc_len == 4u32 && bytes_to_str(pbuf[0u64..4u64]) == "tail"
+        assert raw_packet_peek_head(c2s, mut pbuf) is .None
+    }
+}
