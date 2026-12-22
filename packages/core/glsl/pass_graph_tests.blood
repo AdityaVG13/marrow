@@ -1066,3 +1066,88 @@ test "pass_graph draw buffers respect default MC_NORMAL_MAP off, macro_env opt-i
     assert g_opt.passes[1u64].write_colortex_mask == 1u16
     assert g_opt.passes[1u64].flip_mask == 1u16
 }
+
+test "filter_active_glsl_with_env_checked retains active directive-body block comments only" {
+    let env: Map<str, str> = Map.new<str, str>()
+    let open: str = "/\x2A"
+    let close: str = "\x2A/"
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+
+    // 1. Composite pass with trailing DRAWBUFFERS block comment on #define selects targets 0 and 3.
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/composite.vsh", vsh)
+    let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    comp.push_str("#version 330 core\n#define SCALE 1 ")
+    comp.push_str(pgt_block_comment(" DRAWBUFFERS:03 "))
+    comp.push_str("\n#if 0\n#define DEAD 1 ")
+    comp.push_str(pgt_block_comment(" RENDERTARGETS: 7 "))
+    comp.push_str("\n#endif\n#define LINE_ONLY 1 // ")
+    comp.push_str(pgt_block_comment(" RENDERTARGETS: 8 "))
+    comp.push_str("\nvoid main() {}\n")
+    m.insert("shaders/composite.fsh", bytes_buf_to_str(comp))
+    let g: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
+        .Ok(cg) => move cg,
+        .Err(_) => { assert false; return },
+    }
+    assert g.passes.len() == 1u64
+    assert g.passes[0u64].draw_buffer_count == 2u8
+    assert g.passes[0u64].draw_buffers[0u64] == 0i8
+    assert g.passes[0u64].draw_buffers[1u64] == 3i8
+    assert g.passes[0u64].write_colortex_mask == 9u16
+    assert g.passes[0u64].flip_mask == 9u16
+
+    // 2. Macro tokens, line comments, and inactive directive-body comments are excluded;
+    //    active block comments (including between # and keyword, spliced, and multiline) stay balanced.
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str("# ")
+    src.push_str(pgt_block_comment(" TAG_A "))
+    src.push_str(" define SECRET_TOKEN 42 ")
+    src.push_str(pgt_block_comment(" TAG_B "))
+    src.push_str(" // ")
+    src.push_str(pgt_block_comment(" TAG_LINE "))
+    src.push_str("\n#define FAKE_CONST const int colortex0Format = R8; // trailing\n")
+    src.push_str("#define SPLICED_LINE // \\\n")
+    src.push_str(pgt_block_comment(" TAG_SPLICED_LINE "))
+    src.push_str("\n#define SPLICED_BLK \\\n")
+    src.push_str(pgt_block_comment(" TAG_SPLICED_BLK "))
+    src.push_str("\n#if 0 ")
+    src.push_str(pgt_block_comment(" TAG_IF0 "))
+    src.push_str("\n#define HIDDEN 1 ")
+    src.push_str(pgt_block_comment(" TAG_HIDDEN "))
+    src.push_str("\n#else ")
+    src.push_str(pgt_block_comment(" TAG_ELSE_ON "))
+    src.push_str("\n#endif ")
+    src.push_str(pgt_block_comment(" TAG_ENDIF_ON "))
+    src.push_str("\n#if 1\n#else ")
+    src.push_str(pgt_block_comment(" TAG_ELSE_OFF "))
+    src.push_str("\n#endif\n#if 0 ")
+    src.push_str(open)
+    src.push_str(" unclosed_in_if0\n RENDERTARGETS: 9 \n")
+    src.push_str(close)
+    src.push_str("\n#endif\n#define MULTI 1 ")
+    src.push_str(open)
+    src.push_str("\n DRAWBUFFERS:02 \n")
+    src.push_str(close)
+    src.push_str("\n")
+    let out: str = match filter_active_glsl_with_env_checked(bytes_buf_to_str(src), env) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    assert out.contains("TAG_A")
+    assert out.contains("TAG_B")
+    assert out.contains("TAG_SPLICED_BLK")
+    assert out.contains("TAG_ELSE_ON")
+    assert out.contains("TAG_ENDIF_ON")
+    assert !out.contains("SECRET_TOKEN")
+    assert !out.contains("FAKE_CONST")
+    assert !out.contains("colortex0Format")
+    assert !out.contains("TAG_LINE")
+    assert !out.contains("TAG_SPLICED_LINE")
+    assert !out.contains("TAG_IF0")
+    assert !out.contains("TAG_HIDDEN")
+    assert !out.contains("TAG_ELSE_OFF")
+    assert !out.contains("unclosed_in_if0")
+    let db: DrawBufferDirective = parse_draw_buffers(out)
+    assert db.present && db.count == 2u8 && db.buffers[0u64] == 0i8 && db.buffers[1u64] == 2i8
+}

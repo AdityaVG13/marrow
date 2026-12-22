@@ -10,8 +10,10 @@ priv const UNIT_SHADOWCOLOR_BASE: u32 = 21u32
 priv const UNIT_SHADOWTEX_PCF_BASE: u32 = 23u32
 priv const UNIT_NOISETEX: u32 = 25u32
 priv const UNIT_CUSTOM_BASE: u32 = 26u32
-// Unit 31 is reserved for the host's neutral 1x1 specular fallback sampler.
+// Unit 31 is reserved on gbuffer passes for the host's neutral 1x1 specular fallback sampler.
 priv const UNIT_CUSTOM_MAX: u32 = 30u32
+priv const UNIT_CUSTOM_MAX_FULLSCREEN: u32 = 31u32
+priv const UNIT_SPECULAR_FALLBACK: u32 = 31u32
 priv const UNIT_TEARDOWN_MAX: u32 = 31u32
 priv const PR_GL_UNIFORM_BUFFER: u32 = 0x8A11u32
 priv const PR_GL_DYNAMIC_DRAW: u32 = 0x88E8u32
@@ -3658,13 +3660,42 @@ pub fn clone_stripped_bindings(xs: Vec<StrippedBinding>) -> Vec<StrippedBinding>
     out
 }
 
+priv struct PendingCustomSampler {
+    pub name: str
+    pub ct_idx: u32
+}
+
+priv fn pr_has_pending_custom(xs: Vec<PendingCustomSampler>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pr_alloc_free_custom_unit(max_unit: u32, mut used_units: u32) -> Option<u32> {
+    let u: u32 = UNIT_CUSTOM_BASE
+    while u <= max_unit && u < 32u32 {
+        let bit: u32 = 1u32 << u
+        if (used_units & bit) == 0u32 {
+            used_units = used_units | bit
+            return .Some(u)
+        }
+        u += 1u32
+    }
+    .None
+}
+
 priv fn apply_program_bindings(
     prog: u32,
     pass_stage: str,
     pass_kind: glsl.PassKind,
     is_fullscreen: bool,
     plan: PassBindingPlan,
-    stripped: Vec<StrippedBinding>,
+    mut stripped: Vec<StrippedBinding>,
     declared: [DeclaredSampler],
     custom_textures: [CustomTextureSlot],
     default_shadow_pcf: bool,
@@ -3677,8 +3708,27 @@ priv fn apply_program_bindings(
     mut colortex_overrides: [i16; 16],
     mut mv_alias_loc: i32,
     mut proj_alias_loc: i32,
-) -> PassUniformCache needs { gl_api.GlDispatch } {
-    let next_custom_unit: u32 = UNIT_CUSTOM_BASE
+) -> Result<PassUniformCache, str> needs { gl_api.GlDispatch } {
+    let custom_unit_max: u32 = if is_fullscreen { UNIT_CUSTOM_MAX_FULLSCREEN } else { UNIT_CUSTOM_MAX }
+    let reserves_specular_unit: bool = pass_kind == .Gbuffers
+    // Pre-mark fixed explicit sampler units before remapping conflicting gbuffer bindings
+    // or allocating automatic custom units so earlier entries cannot collide with later ones.
+    let used_units: u32 = 0u32
+    let pre_i: u64 = 0u64
+    while pre_i < stripped.len() {
+        if !stripped[pre_i].is_ubo {
+            let pname: str = stripped[pre_i].name.clone()
+            let pslot: u32 = stripped[pre_i].slot
+            if pname == "noisetex" {
+                used_units = used_units | (1u32 << UNIT_NOISETEX)
+            } else if reserves_specular_unit && pslot == UNIT_SPECULAR_FALLBACK && pname != "specular" {
+                // Remapped below into a free custom unit.
+            } else if pslot < 32u32 {
+                used_units = used_units | (1u32 << pslot)
+            }
+        }
+        pre_i += 1u64
+    }
     let bi: u64 = 0u64
     while bi < stripped.len() {
         let name: str = stripped[bi].name.clone()
@@ -3694,12 +3744,23 @@ priv fn apply_program_bindings(
                     cached_loc: ubo_idx,
                 })
             }
-        } else {
+        } else if !has_cached_binding_name(cached_out, name) {
             let is_scmp: bool = is_declared_shadow_compare(declared, name)
             if name == "noisetex" {
                 uses_noisetex = true
                 push_cached_sampler(prog, name, UNIT_NOISETEX, false, mut cached_out)
             } else {
+                if reserves_specular_unit && slot == UNIT_SPECULAR_FALLBACK && name != "specular" {
+                    match pr_alloc_free_custom_unit(custom_unit_max, mut used_units) {
+                        .Some(remapped) => {
+                            slot = remapped
+                            stripped[bi].slot = remapped
+                        },
+                        .None => {
+                            return .Err("gbuffer pass '${pass_stage}' cannot bind '${name}' to reserved specular fallback unit ${UNIT_SPECULAR_FALLBACK}; no free custom unit in ${UNIT_CUSTOM_BASE}..=${custom_unit_max}")
+                        },
+                    }
+                }
                 if shadowtex_index_for_name(name) is .Some(sidx) {
                     layout_shadows.push(LayoutShadowUnit {
                         unit: slot,
@@ -3747,6 +3808,7 @@ priv fn apply_program_bindings(
     }
 
     // Assign separate units for raw `sampler2D` and PCF `sampler2DShadow` shadow samplers.
+    let inactive_custom: Vec<PendingCustomSampler> = Vec.new<PendingCustomSampler>()
     let di_dec: u64 = 0u64
     while di_dec < declared.len() {
         let dname: str = declared[di_dec].name.clone()
@@ -3770,14 +3832,52 @@ priv fn apply_program_bindings(
         } else if std_sampler_unit_for_name(dname) is .Some(unit) {
             push_cached_sampler(prog, dname, unit, false, mut cached_out)
         } else if find_matching_custom_tex(custom_textures, dname, pass_stage, pass_kind) is .Some(ct_idx) {
-            if !has_cached_binding_name(cached_out, dname) && next_custom_unit <= UNIT_CUSTOM_MAX {
-                let unit: u32 = next_custom_unit
-                next_custom_unit += 1u32
-                custom_binds.push((unit, ct_idx))
-                push_cached_sampler(prog, dname, unit, false, mut cached_out)
+            if !has_cached_binding_name(cached_out, dname) && !pr_has_pending_custom(inactive_custom, dname) {
+                let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, dname)
+                if loc >= 0i32 {
+                    match pr_alloc_free_custom_unit(custom_unit_max, mut used_units) {
+                        .Some(unit) => {
+                            custom_binds.push((unit, ct_idx))
+                            cached_out.push(CachedPassBinding {
+                                name: move dname,
+                                slot: unit,
+                                is_ubo: false,
+                                is_shadow_compare: false,
+                                cached_loc: loc,
+                            })
+                        },
+                        .None => {
+                            return .Err("pass '${pass_stage}' has no free custom texture unit in ${UNIT_CUSTOM_BASE}..=${custom_unit_max} for active sampler '${dname}'")
+                        },
+                    }
+                } else {
+                    inactive_custom.push(PendingCustomSampler {
+                        name: move dname,
+                        ct_idx: ct_idx,
+                    })
+                }
             }
         }
         di_dec += 1u64
+    }
+    // Assign leftover custom units to declared samplers without an active uniform location
+    // (for example, mocks without registered locations); omit them when units are full.
+    let ici: u64 = 0u64
+    while ici < inactive_custom.len() {
+        let iname: str = inactive_custom[ici].name.clone()
+        if !has_cached_binding_name(cached_out, iname) {
+            if pr_alloc_free_custom_unit(custom_unit_max, mut used_units) is .Some(unit) {
+                custom_binds.push((unit, inactive_custom[ici].ct_idx))
+                cached_out.push(CachedPassBinding {
+                    name: move iname,
+                    slot: unit,
+                    is_ubo: false,
+                    is_shadow_compare: false,
+                    cached_loc: -1i32,
+                })
+            }
+        }
+        ici += 1u64
     }
 
     let ri: u8 = 0u8
@@ -3874,7 +3974,7 @@ priv fn apply_program_bindings(
         }
         gl_api.GlDispatch.restore_state()
     }
-    ucache
+    .Ok(move ucache)
 }
 
 priv fn ensure_feedback_alt_targets(mut plan: TargetAllocPlan, passes: Vec<UpgradedPass>) {
@@ -4217,13 +4317,13 @@ priv fn pr_ensure_geom_layout_variant(
     let v_colortex_ov: [i16; 16] = [-1i16; 16]
     let v_mv_alias: i32 = -1i32
     let v_proj_alias: i32 = -1i32
-    let v_ucache: PassUniformCache = apply_program_bindings(
+    let v_ucache: PassUniformCache = match apply_program_bindings(
         vprog,
         pack.passes[pidx].stage,
         pack.passes[pidx].kind,
         false,
         v_bplan,
-        v_stripped,
+        mut v_stripped,
         declared_buf.view_of(),
         rt.custom_textures.view_of(),
         default_shadow_pcf,
@@ -4236,7 +4336,16 @@ priv fn pr_ensure_geom_layout_variant(
         mut v_colortex_ov,
         mut v_mv_alias,
         mut v_proj_alias,
-    )
+    ) {
+        .Ok(u) => move u,
+        .Err(msg) => {
+            gl_api.GlDispatch.delete_program(vprog)
+            rt.init_logs.push("bloodstream: geometry stage '${stage_label}' layout variant binding failed (disabling stage): ${msg}")
+            geom_failed += 1u32
+            pr_record_failed_layout_variant(mut rt, pidx_u32, req_layout)
+            return .Failed
+        },
+    }
     if v_uses_noise {
         wants_noise = true
     }
@@ -4644,6 +4753,7 @@ pub fn ShaderPassRuntime.init(
         let cu_range_len: u32 = 0u32
 
         if reused_idx is .Some(prev_i) {
+            stripped = clone_stripped_bindings(rt.passes[prev_i].applied_bindings)
             cached_bindings = pr_clone_cached_bindings(rt.passes[prev_i].cached_bindings)
             layout_shadows = pr_clone_layout_shadows(rt.passes[prev_i].layout_shadow_units)
             shadow_raw_mask = rt.passes[prev_i].shadow_raw_mask
@@ -4688,13 +4798,13 @@ pub fn ShaderPassRuntime.init(
             }
             scan_declared_samplers(pack.passes[pi].fragment.source, mut declared_buf)
 
-            ucache = apply_program_bindings(
+            ucache = match apply_program_bindings(
                 prog,
                 pack.passes[pi].stage,
                 pack.passes[pi].kind,
                 pack.passes[pi].is_fullscreen,
                 bplan,
-                stripped,
+                mut stripped,
                 declared_buf.view_of(),
                 rt.custom_textures.view_of(),
                 default_shadow_pcf,
@@ -4707,7 +4817,21 @@ pub fn ShaderPassRuntime.init(
                 mut colortex_overrides,
                 mut mv_alias_loc,
                 mut proj_alias_loc,
-            )
+            ) {
+                .Ok(u) => move u,
+                .Err(msg) => {
+                    if owns_prog {
+                        gl_api.GlDispatch.delete_program(prog)
+                    }
+                    return fail_rt_init(mut rt, StageDiagnostic {
+                        stage: pack.passes[pi].stage.clone(),
+                        shader_kind: "runtime",
+                        file: pack.passes[pi].fragment.file_path.clone(),
+                        line: 0u32,
+                        message: move msg,
+                    })
+                },
+            }
             if pass_uses_noise {
                 wants_noise = true
             }

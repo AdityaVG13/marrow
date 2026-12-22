@@ -917,6 +917,48 @@ priv fn pg_skip_ws_and_block_comments(raw: [u8], pos: u64, end: u64, start_in_bl
     }
 }
 
+/// Copies C-style block comments from a directive tail `raw` (starting after `#`) into `out`,
+/// skipping directive and macro tokens and stopping at line comments.
+priv fn pg_copy_directive_block_comments(
+    raw: [u8],
+    had_line_bytes: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let line_has_bytes: bool = had_line_bytes
+    while i < n {
+        if is_line_comment_at(raw, i, n) {
+            break
+        }
+        if is_block_open_at(raw, i, n) {
+            let j: u64 = i + 2u64
+            let closed: bool = false
+            while j < n {
+                if is_block_close_at(raw, j, n) {
+                    j += 2u64
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            if line_has_bytes {
+                out.push_byte(32u8)
+            }
+            if closed {
+                out.push_bytes(raw[i..j])
+                line_has_bytes = true
+                i = j
+            } else {
+                out.push_bytes(raw[i..n])
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
 /// Strips inline line comments and block comments from the tail of a preprocessor directive,
 /// returning the trimmed text and whether a block comment remains open at end of line.
 priv fn pg_strip_directive_comments(raw: [u8]) -> (str, bool) {
@@ -2014,6 +2056,20 @@ priv fn pg_filter_active_glsl_inner(
                 }
             }
 
+            let next_active: bool = if overflow_depth > 0u32 {
+                false
+            } else if stack.len() == 0u64 {
+                true
+            } else {
+                stack[stack.len() - 1u64].cur_active
+            }
+            // Retain active block comments from directive bodies (such as trailing
+            // DRAWBUFFERS or RENDERTARGETS comments on #define) while dropping macro tokens
+            // and line comments. Gating on next_active keeps block-comment delimiters
+            // balanced when entering or leaving an inactive branch.
+            if next_active && dn > 1u64 {
+                pg_copy_directive_block_comments(dbytes[1u64..dn], active && ls > 0u64, mut out)
+            }
             out.push_byte(10u8)
         } else {
             if active && line.len() > 0u64 {
