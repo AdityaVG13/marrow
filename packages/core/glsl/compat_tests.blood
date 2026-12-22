@@ -1832,3 +1832,96 @@ test "compat fallback declares PBR-guarded stage varyings used outside guard" {
     assert !upgrade_to_core(rs.source, .Fragment, opts).changed
 }
 
+test "compat wraps vertex at_tangent reads with orthonormal fallback helper" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Standard legacy shader with gl_Normal and attribute vec4 at_tangent.
+    let v_water: str = "#version 120\n"
+        .concat("attribute vec4 at_tangent;\n")
+        .concat("varying vec3 tangent;\n")
+        .concat("varying vec3 binormal;\n")
+        .concat("void main() {\n")
+        .concat("    tangent = normalize(gl_NormalMatrix * at_tangent.xyz);\n")
+        .concat("    binormal = normalize(gl_NormalMatrix * cross(at_tangent.xyz, gl_Normal) * at_tangent.w);\n")
+        .concat("    gl_Position = ftransform();\n")
+        .concat("}\n")
+    let rw: UpgradeResult = upgrade_to_core_for_stage(v_water, "gbuffers_water", .Vertex, opts)
+    assert tc_count_substr(rw.source, "layout(location = 7) in vec4 at_tangent;") == 1u64
+    assert tc_count_substr(rw.source, "layout(location = 4) in vec3 aNormal;") == 1u64
+    assert tc_count_substr(rw.source, "vec4 marrow_safe_tangent(") == 1u64
+    assert rw.source.contains("dot(marrow_t.xyz, marrow_t.xyz) >= 1e-8")
+    assert rw.source.contains("marrow_safe_tangent(at_tangent, aNormal).xyz")
+    assert rw.source.contains("marrow_safe_tangent(at_tangent, aNormal).w")
+    assert !rw.source.contains("marrow_safe_tangent(marrow_safe_tangent(")
+    // Repeat upgrade is strictly idempotent.
+    let rw2: UpgradeResult = upgrade_to_core_for_stage(rw.source, "gbuffers_water", .Vertex, opts)
+    assert !rw2.changed && rw2.source == rw.source
+
+    // 2. Unused at_tangent declaration emits neither helper nor extra aNormal.
+    let v_unused: str = "#version 120\nattribute vec4 at_tangent;\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let ru: UpgradeResult = upgrade_to_core_for_stage(v_unused, "gbuffers_terrain", .Vertex, opts)
+    assert ru.source.contains("layout(location = 7) in vec4 at_tangent;")
+    assert !ru.source.contains("marrow_safe_tangent")
+    assert !ru.source.contains("aNormal")
+
+    // 3. Shader with explicit in vec3 vaNormal (no gl_Normal) reuses vaNormal without duplicating location 4.
+    let v_va: str = "#version 330 core\nin vec3 vaNormal;\nin vec4 at_tangent;\nvoid main() { gl_Position = at_tangent + vec4(vaNormal, 0.0); }\n"
+    let rva: UpgradeResult = upgrade_to_core_with_layout(v_va, .Vertex, opts, .Block)
+    assert tc_count_substr(rva.source, "layout(location = 4) in vec3 vaNormal;") == 1u64
+    assert !rva.source.contains("in vec3 aNormal;")
+    assert rva.source.contains("marrow_safe_tangent(at_tangent, vaNormal)")
+    assert !upgrade_to_core_with_layout(rva.source, .Vertex, opts, .Block).changed
+
+    // 4. Local, parameter, member access, macro parameter, and non-attribute uniform stay untouched,
+    //    while an unshadowed macro body and unshadowed direct read are wrapped.
+    let v_shadow: str = "#version 330 core\n"
+        .concat("struct S { vec4 at_tangent; };\n")
+        .concat("#define PICK_T(at_tangent) ((at_tangent).xyz)\n")
+        .concat("#define READ_T (at_tangent.xyz)\n")
+        .concat("in vec4 at_tangent;\n")
+        .concat("vec3 helper(vec4 at_tangent) { return PICK_T(at_tangent); }\n")
+        .concat("void main() {\n")
+        .concat("    S s;\n")
+        .concat("    vec3 m = s.at_tangent.xyz + at_tangent.xyz;\n")
+        .concat("    vec4 at_tangent = vec4(1.0);\n")
+        .concat("    gl_Position = vec4(m + READ_T + at_tangent.xyz + helper(at_tangent), 1.0);\n")
+        .concat("}\n")
+    let rs_sh: UpgradeResult = upgrade_to_core_for_stage(v_shadow, "gbuffers_entities", .Vertex, opts)
+    assert rs_sh.source.contains("layout(location = 5) in vec3 aNormal;")
+    assert rs_sh.source.contains("#define PICK_T(at_tangent) ((at_tangent).xyz)")
+    assert rs_sh.source.contains("#define READ_T (at_tangent.xyz)")
+    assert rs_sh.source.contains("s.at_tangent.xyz + marrow_safe_tangent(at_tangent, aNormal).xyz")
+    assert rs_sh.source.contains("vec4 at_tangent = vec4(1.0);")
+    assert rs_sh.source.contains("m + READ_T + at_tangent.xyz + helper(at_tangent)")
+    assert !upgrade_to_core_for_stage(rs_sh.source, "gbuffers_entities", .Vertex, opts).changed
+
+    let v_mac: str = "#version 330 core\n#define READ_T (at_tangent.xyz)\nin vec4 at_tangent;\nvoid main() { gl_Position = vec4(READ_T, 1.0); }\n"
+    let rmac: UpgradeResult = upgrade_to_core_for_stage(v_mac, "gbuffers_terrain", .Vertex, opts)
+    assert rmac.source.contains("#define READ_T (marrow_safe_tangent(at_tangent, aNormal).xyz)")
+    assert !upgrade_to_core_for_stage(rmac.source, "gbuffers_terrain", .Vertex, opts).changed
+
+    let v_uni: str = "#version 330 core\nuniform vec4 at_tangent;\nvoid main() { gl_Position = at_tangent; }\n"
+    let runi: UpgradeResult = upgrade_to_core_for_stage(v_uni, "gbuffers_terrain", .Vertex, opts)
+    assert !runi.source.contains("marrow_safe_tangent")
+    assert !runi.changed
+
+    // 5. Shadowed aNormal inside a function falls back to vec3(0.0, 1.0, 0.0) without colliding.
+    let v_an: str = "#version 330 core\nin vec4 at_tangent;\nvoid main() { vec3 aNormal = vec3(1.0); gl_Position = at_tangent + vec4(aNormal, 0.0); }\n"
+    let ran: UpgradeResult = upgrade_to_core_for_stage(v_an, "gbuffers_terrain", .Vertex, opts)
+    assert ran.source.contains("marrow_safe_tangent(at_tangent, vec3(0.0, 1.0, 0.0))")
+    assert !upgrade_to_core_for_stage(ran.source, "gbuffers_terrain", .Vertex, opts).changed
+
+    // 6. Fullscreen passes do not inject safe-tangent helpers.
+    let fs_opts: UpgradeOpts = tc_opts(330u16, true, true)
+    let rfs: UpgradeResult = upgrade_to_core_with_layout(v_water, .Vertex, fs_opts, .LegacyGl)
+    assert !rfs.source.contains("marrow_safe_tangent")
+
+    // 7. Grouped declaration and MC_NORMAL_MAP-guarded reads remain valid and opt-in.
+    let v_grp: str = "#version 120\n#ifdef MC_NORMAL_MAP\nattribute vec4 mc_Entity, at_tangent;\n#endif\nvoid main() {\n#ifdef MC_NORMAL_MAP\n    gl_Position = at_tangent;\n#else\n    gl_Position = vec4(0.0);\n#endif\n}\n"
+    let rgrp: UpgradeResult = upgrade_to_core_for_stage(v_grp, "gbuffers_terrain", .Vertex, opts)
+    assert !rgrp.source.contains("#define MC_NORMAL_MAP")
+    assert rgrp.source.contains("layout(location = 7) in vec4 at_tangent;")
+    assert rgrp.source.contains("gl_Position = marrow_safe_tangent(at_tangent, aNormal);")
+    assert !upgrade_to_core_for_stage(rgrp.source, "gbuffers_terrain", .Vertex, opts).changed
+}
+

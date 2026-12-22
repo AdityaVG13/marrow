@@ -1866,3 +1866,107 @@ test "gbuffer unit 31 remap relocates colliding shadow sampler to its PCF unit" 
     }
     assert gl_api.mock_gl_is_clean(m1)
 }
+
+test "default gequal alpha test injects on cutout-capable passes without overriding per-layer alphaTestRef" {
+    let v_src: str = "#version 120\nattribute vec4 at_tangent;\nvoid main() { gl_Position = vec4(gl_Vertex.xyz + at_tangent.xyz * 0.0, 1.0); }\n"
+    let f_src: str = "#version 120\nuniform sampler2D tex;\nvoid main() { gl_FragData[0] = texture2D(tex, vec2(0.5)); }\n"
+    let f_final: str = "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n"
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    sh_t_add_zip_file(mut w, "shaders/shaders.properties", "alphaTest.gbuffers_block = GREATER 0.25\nalphaTest.gbuffers_entities = false\nalphaTest.gbuffers_hand = ALWAYS\n")
+    // Default cutout-capable passes (no explicit alphaTest.<stage>).
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain_cutout.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain_cutout.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_textured.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_textured.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/shadow.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/shadow.fsh", f_src)
+    // Explicit override passes.
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_block.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_block.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_entities.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_entities.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_hand.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_hand.fsh", f_src)
+    // Excluded geometry and fullscreen passes.
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_skybasic.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_skybasic.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_skytextured.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_skytextured.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_clouds.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_clouds.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_water.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_water.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_weather.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_weather.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_line.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_line.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/shadow_water.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/shadow_water.fsh", f_src)
+    sh_t_add_zip_file(mut w, "shaders/final.vsh", v_src)
+    sh_t_add_zip_file(mut w, "shaders/final.fsh", f_final)
+
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("DefAlpha", "shaderpacks/DefAlpha.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+
+    let checked: u32 = 0u32
+    let pi: u64 = 0u64
+    while pi < cp.passes.len() {
+        let stg: str = cp.passes[pi].stage
+        let fs: str = cp.passes[pi].fragment.source
+        if stg == "gbuffers_terrain" || stg == "gbuffers_terrain_cutout" || stg == "gbuffers_textured" || stg == "shadow" {
+            assert fs.contains("marrow_alpha_test_main")
+            assert fs.contains("if (!(marrow_frag0.a >= alphaTestRef)) discard;")
+            assert fs.contains("uniform float alphaTestRef;")
+            assert cp.passes[pi].alpha_test is .None
+            assert cp.passes[pi].vertex.source.contains("marrow_safe_tangent(at_tangent, ")
+            checked += 1u32
+        } else if stg == "gbuffers_block" {
+            assert fs.contains("if (!(marrow_frag0.a > alphaTestRef)) discard;")
+            assert cp.passes[pi].alpha_test is .Some(_)
+            checked += 1u32
+        } else if stg == "gbuffers_entities" || stg == "gbuffers_hand" {
+            assert !fs.contains("marrow_alpha_test_main")
+            assert !fs.contains("alphaTestRef")
+            checked += 1u32
+        } else if stg == "gbuffers_skybasic"
+            || stg == "gbuffers_skytextured"
+            || stg == "gbuffers_clouds"
+            || stg == "gbuffers_water"
+            || stg == "gbuffers_weather"
+            || stg == "gbuffers_line"
+            || stg == "shadow_water"
+            || stg == "final"
+        {
+            assert !fs.contains("marrow_alpha_test_main")
+            assert cp.passes[pi].alpha_test is .None
+            checked += 1u32
+        }
+        pi += 1u64
+    }
+    assert checked == 15u32
+
+    // Verify ShaderPassRuntime keeps pass_has_alpha_ref false for default-injected passes.
+    let m = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move m)
+    let rt: ShaderPassRuntime = ShaderPassRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    provide { gl_api.MockGlDispatch(m) } {
+        assert ShaderPassRuntime.init(mut rt, cp, 64u32, 64u32) is .Ok(_)
+        let ti: u64 = match sh_t_find_pass_idx(rt, "gbuffers_terrain") { .Some(v) => v, .None => { assert false; return } }
+        let bi: u64 = match sh_t_find_pass_idx(rt, "gbuffers_block") { .Some(v) => v, .None => { assert false; return } }
+        let si: u64 = match sh_t_find_pass_idx(rt, "shadow") { .Some(v) => v, .None => { assert false; return } }
+        assert !rt.pass_has_alpha_ref[ti]
+        assert !rt.pass_has_alpha_ref[si]
+        assert rt.pass_has_alpha_ref[bi]
+        assert rt.pass_alpha_ref[bi] == 0.25f32
+        ShaderPassRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(m)
+}
