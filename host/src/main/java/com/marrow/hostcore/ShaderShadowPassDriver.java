@@ -381,9 +381,9 @@ public final class ShaderShadowPassDriver {
      * is skipped by
      * {@link #shadowPassInterval()}.
      *
-     * <p>Every saved host GL binding (read/draw FBO, active program, viewport, cull face and mode,
-     * depth test/mask/func, blend enable (per draw buffer when indexed capabilities are supported),
-     * polygon offset enable/factor/units, and color write mask)
+     * <p>Every saved host GL binding (read/draw FBO, active program, viewport, scissor test enable,
+     * cull face and mode, depth test/mask/func, blend enable (per draw buffer when indexed
+     * capabilities are supported), polygon offset enable/factor/units, and color write mask)
      * is restored inside {@code finally} even when a draw callback throws.
      *
      * @return {@code true} when the shadow pass executed and completed; {@code false} when bypassed.
@@ -420,6 +420,7 @@ public final class ShaderShadowPassDriver {
         final int savedReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
         final int savedProgram = gl.getInteger(GL_CURRENT_PROGRAM);
         final boolean savedHasViewport = gl.getViewport(savedViewport);
+        final boolean savedScissorEnabled = gl.isEnabled(GL_SCISSOR_TEST);
         final boolean savedCullEnabled = gl.isEnabled(GL_CULL_FACE);
         final int savedCullMode = gl.getInteger(GL_CULL_FACE_MODE);
         final boolean savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
@@ -478,6 +479,7 @@ public final class ShaderShadowPassDriver {
                     bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
                 }
                 gl.viewport(0, 0, resolution, resolution);
+                gl.disable(GL_SCISSOR_TEST);
                 gl.drawBuffers(hasColorAttachments ? SHADOW_COLOR_DRAW_BUFFERS : NONE_DRAW_BUFFERS);
                 gl.colorMask(true, true, true, true);
                 gl.depthMask(true);
@@ -592,6 +594,12 @@ public final class ShaderShadowPassDriver {
                         restoreFailure = recordRestoreFailure(
                                 diag, "executeShadowPass.blendState", primaryFailure, restoreFailure, t);
                     }
+                }
+                try {
+                    setCap(gl, GL_SCISSOR_TEST, savedScissorEnabled);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.scissorTest", primaryFailure, restoreFailure, t);
                 }
                 if (savedHasViewport) {
                     try {
@@ -2812,6 +2820,10 @@ public final class ShaderShadowPassDriver {
             if (driver == null || renderGlobal == null) {
                 return false;
             }
+            if (driver.isInShadowPass() || this.activeRenderGlobal != null) {
+                logWarn(diag, "SHADOW_PASS_REENTRANT", "Mc17ChunkDrawer.execute ignored re-entrant invocation");
+                return false;
+            }
             this.activeRenderGlobal = renderGlobal;
             this.activePartialTick = partialTick;
             this.activeBridge = bridge;
@@ -3532,6 +3544,10 @@ public final class ShaderShadowPassDriver {
             if (driver == null || sectionsToRender == null) {
                 return false;
             }
+            if (driver.isInShadowPass() || this.activeSections != null) {
+                logWarn(diag, "SHADOW_PASS_REENTRANT", "Mc26ChunkDrawer.execute ignored re-entrant invocation");
+                return false;
+            }
             this.activeSections = sectionsToRender;
             this.activeSampler = sampler;
             this.activeBridge = bridge;
@@ -3795,7 +3811,6 @@ public final class ShaderShadowPassDriver {
 
     private static void clearShadowTarget(
             ShadowGl gl, boolean hasColorAttachments, float[] savedClearColor, HostDiagRing diag) {
-        boolean savedScissorEnabled = gl.isEnabled(GL_SCISSOR_TEST);
         boolean savedHasClearColor = false;
         if (hasColorAttachments) {
             savedClearColor[0] = 0.0f;
@@ -3807,13 +3822,8 @@ public final class ShaderShadowPassDriver {
         float savedClearDepth = gl.getFloat(GL_DEPTH_CLEAR_VALUE);
         boolean mutatedClearColor = false;
         boolean mutatedClearDepth = false;
-        boolean disabledScissor = false;
         Throwable clearFailure = null;
         try {
-            if (savedScissorEnabled) {
-                disabledScissor = true;
-                gl.disable(GL_SCISSOR_TEST);
-            }
             if (hasColorAttachments && savedHasClearColor) {
                 mutatedClearColor = true;
                 gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
@@ -3850,14 +3860,6 @@ public final class ShaderShadowPassDriver {
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.clearDepth", clearFailure, restoreFailure, t);
-                }
-            }
-            if (disabledScissor) {
-                try {
-                    gl.enable(GL_SCISSOR_TEST);
-                } catch (Throwable t) {
-                    restoreFailure = recordRestoreFailure(
-                            diag, "executeShadowPass.scissorTest", clearFailure, restoreFailure, t);
                 }
             }
             if (clearFailure == null && restoreFailure != null) {

@@ -96,6 +96,8 @@ public final class ShaderShadowPassDriverTest {
         testExecute21MatrixReuseOrderAndStateHygiene();
         testIndexedBlendSaveRestoreAndCrossDriverReentrancy();
         testDirectNestedExecuteShadowPassPreservesOuterTarget();
+        testMc17AndMc26NestedDrawerReentrancyPreservesWaterPass();
+        testScissorDisabledAcrossEntireShadowPassAndRestored();
         testRealMc21JarAndLwjgl3CoreBindProbe();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
@@ -3969,6 +3971,162 @@ public final class ShaderShadowPassDriverTest {
         driverA.destroyTarget(gl);
     }
 
+    private static void testMc17AndMc26NestedDrawerReentrancyPreservesWaterPass() throws IOException {
+        ClassLoader cl = ShaderShadowPassDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        final FakeShadowGl gl = new FakeShadowGl();
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setEnabled(true);
+
+        final ShaderShadowPassDriver driverA = new ShaderShadowPassDriver(diag);
+        final ShaderShadowPassDriver driverB = new ShaderShadowPassDriver(diag);
+        check(driverA.ensureTarget(gl, 512), "reent17/26: driverA ensureTarget");
+        check(driverB.ensureTarget(gl, 512), "reent17/26: driverB ensureTarget");
+
+        // 1.7.10 Mc17ChunkDrawer: same driver and different idle driver re-entry both rejected,
+        // and outer water pass (pass=1) still executes with outer partialTick.
+        List<RawSym> syms17 = new ArrayList<RawSym>();
+        addClass(syms17, ChunkDrawFactory.MC17_RENDER_GLOBAL, FakeRenderGlobal17.class);
+        addMethod(syms17, ChunkDrawFactory.MC17_RENDER_GLOBAL,
+                ChunkDrawFactory.MC17_RENDER_ALL_RENDER_LISTS,
+                ChunkDrawFactory.MC17_RENDER_ALL_RENDER_LISTS_DESC,
+                "obfRenderLists", "(ID)V");
+        SymbolTable tab17 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, syms17));
+        final Mc17ChunkDrawer d17 = ChunkDrawFactory.bind17(tab17, cl, diag);
+        final Mc17ChunkDrawer d17Other = ChunkDrawFactory.bind17(tab17, cl, diag);
+        check(d17 != null && d17Other != null, "reent17: bound");
+        final FakeRenderGlobal17 outerRg = new FakeRenderGlobal17();
+        final FakeRenderGlobal17 innerRg = new FakeRenderGlobal17();
+        final boolean[] sameDriverRejected17 = new boolean[] { false };
+        final boolean[] otherDriverRejected17 = new boolean[] { false };
+        final boolean[] otherDrawerRejected17 = new boolean[] { false };
+        check(d17.execute(driverA, bridge, gl, outerRg, 0.75, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                sameDriverRejected17[0] = !d17.execute(driverA, bridge, gl, innerRg, 0.25, null);
+                otherDriverRejected17[0] = !d17.execute(driverB, bridge, gl, innerRg, 0.125, null);
+                otherDrawerRejected17[0] = !d17Other.execute(driverA, bridge, gl, innerRg, 0.5, null);
+            }
+        }), "reent17: outer execute succeeded");
+        check(sameDriverRejected17[0], "reent17: same-driver nested execute rejected");
+        check(otherDriverRejected17[0], "reent17: cross-driver nested execute on same drawer rejected");
+        check(otherDrawerRejected17[0], "reent17: nested execute on second drawer with active driver rejected");
+        check(innerRg.calls.isEmpty(), "reent17: inner renderer drew 0 passes");
+        checkEq(Arrays.asList("pass=0:pt=0.75", "pass=1:pt=0.75"), outerRg.calls,
+                "reent17: outer pass preserved activeRenderGlobal and drew water pass");
+        check(hasDiagCode(diag, HostDiagRing.Severity.WARN, "SHADOW_PASS_REENTRANT"),
+                "reent17: logged SHADOW_PASS_REENTRANT");
+        check(d17.execute(driverB, bridge, gl, innerRg, 0.25, null),
+                "reent17: drawer reusable after outer pass finishes");
+        checkEq(Arrays.asList("pass=0:pt=0.25", "pass=1:pt=0.25"), innerRg.calls,
+                "reent17: sequential execute ran normally");
+
+        // 26.1.2 Mc26ChunkDrawer: same driver and different idle driver re-entry both rejected,
+        // and outer TRANSLUCENT group still executes with the outer sampler.
+        HostDiagRing diag26 = new HostDiagRing();
+        List<RawSym> syms26 = new ArrayList<RawSym>();
+        addClass(syms26, ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER, FakeChunkSections26.class);
+        addClass(syms26, ChunkDrawFactory.MC26_CHUNK_SECTION_LAYER_GROUP, FakeLayerGroup26.class);
+        addMethod(syms26, ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER,
+                ChunkDrawFactory.MC26_RENDER_GROUP,
+                ChunkDrawFactory.MC26_RENDER_GROUP_DESC,
+                "renderGroup",
+                "(L" + internalName(FakeLayerGroup26.class) + ";L" + internalName(FakeSampler26.class) + ";)V");
+        SymbolTable tab26 = SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, syms26));
+        final Mc26ChunkDrawer d26 = ChunkDrawFactory.bind26(tab26, cl, diag26);
+        final Mc26ChunkDrawer d26Other = ChunkDrawFactory.bind26(tab26, cl, diag26);
+        check(d26 != null && d26Other != null, "reent26: bound");
+        final FakeChunkSections26 outerCs = new FakeChunkSections26();
+        final FakeChunkSections26 innerCs = new FakeChunkSections26();
+        final FakeSampler26 outerSampler = new FakeSampler26();
+        final FakeSampler26 innerSampler = new FakeSampler26();
+        final boolean[] sameDriverRejected26 = new boolean[] { false };
+        final boolean[] otherDriverRejected26 = new boolean[] { false };
+        final boolean[] otherDrawerRejected26 = new boolean[] { false };
+        check(d26.execute(driverA, bridge, gl, outerCs, outerSampler, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                sameDriverRejected26[0] = !d26.execute(driverA, bridge, gl, innerCs, innerSampler, null);
+                otherDriverRejected26[0] = !d26.execute(driverB, bridge, gl, innerCs, innerSampler, null);
+                otherDrawerRejected26[0] = !d26Other.execute(driverA, bridge, gl, innerCs, innerSampler, null);
+            }
+        }), "reent26: outer execute succeeded");
+        check(sameDriverRejected26[0], "reent26: same-driver nested execute rejected");
+        check(otherDriverRejected26[0], "reent26: cross-driver nested execute on same drawer rejected");
+        check(otherDrawerRejected26[0], "reent26: nested execute on second drawer with active driver rejected");
+        check(innerCs.calls.isEmpty(), "reent26: inner sections drew 0 groups");
+        checkEq(Arrays.asList("OPAQUE", "TRANSLUCENT"), outerCs.calls,
+                "reent26: outer pass preserved activeSections and drew TRANSLUCENT");
+        check(outerCs.samplers.size() == 2 && outerCs.samplers.get(1) == outerSampler,
+                "reent26: outer TRANSLUCENT kept outer sampler");
+        check(hasDiagCode(diag26, HostDiagRing.Severity.WARN, "SHADOW_PASS_REENTRANT"),
+                "reent26: logged SHADOW_PASS_REENTRANT");
+        check(d26.execute(driverB, bridge, gl, innerCs, innerSampler, null),
+                "reent26: drawer reusable after outer pass finishes");
+        checkEq(Arrays.asList("OPAQUE", "TRANSLUCENT"), innerCs.calls,
+                "reent26: sequential execute ran normally");
+
+        driverB.destroyTarget(gl);
+        driverA.destroyTarget(gl);
+    }
+
+    private static void testScissorDisabledAcrossEntireShadowPassAndRestored() {
+        HostDiagRing diag = new HostDiagRing();
+        final FakeShadowGl gl = new FakeShadowGl();
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setEnabled(true);
+
+        ShaderShadowPassDriver driver = new ShaderShadowPassDriver(diag);
+        check(driver.ensureTarget(gl, 1024, true), "scissor: ensureTarget 1024");
+
+        // 1. Scissor enabled on entry stays disabled across clear, all draw stages, and depth blit,
+        //    then is re-enabled in the outer finally.
+        gl.scissorEnabled = true;
+        gl.scissorEnabledAtClear = true;
+        gl.scissorEnabledAtBlit = true;
+        final boolean[] sawScissor = new boolean[] { true, true, true, true };
+        check(driver.executeShadowPass(
+                bridge, gl,
+                new ShadowDrawCallback() { @Override public void draw(ShadowCamera c) { sawScissor[0] = gl.scissorEnabled; } },
+                new ShadowDrawCallback() { @Override public void draw(ShadowCamera c) { sawScissor[1] = gl.scissorEnabled; } },
+                new ShadowDrawCallback() { @Override public void draw(ShadowCamera c) { sawScissor[2] = gl.scissorEnabled; } },
+                new ShadowDrawCallback() { @Override public void draw(ShadowCamera c) { sawScissor[3] = gl.scissorEnabled; } }),
+                "scissor: pass succeeded");
+        check(!gl.scissorEnabledAtClear, "scissor: disabled during clear");
+        check(!sawScissor[0], "scissor: disabled during SOLID draw");
+        check(!sawScissor[1], "scissor: disabled during CUTOUT draw");
+        check(!sawScissor[2], "scissor: disabled during ENTITIES draw");
+        check(!gl.scissorEnabledAtBlit, "scissor: disabled during depth blit");
+        check(!sawScissor[3], "scissor: disabled during WATER draw");
+        check(gl.scissorEnabled, "scissor: restored to enabled after pass");
+
+        // 2. Scissor enabled on entry is still restored when a draw callback throws.
+        gl.scissorEnabled = true;
+        boolean threw = false;
+        try {
+            driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera c) {
+                    throw new IllegalStateException("solid boom");
+                }
+            }, null, null, null);
+        } catch (IllegalStateException expected) {
+            threw = "solid boom".equals(expected.getMessage());
+        }
+        check(threw, "scissor: draw exception propagated");
+        check(gl.scissorEnabled, "scissor: restored to enabled after draw failure");
+
+        // 3. Scissor disabled on entry is restored to disabled even if a draw callback enables it.
+        gl.scissorEnabled = false;
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera c) {
+                gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+            }
+        }, null, null, null), "scissor: pass with disabled entry succeeded");
+        check(!gl.scissorEnabled, "scissor: restored to disabled after callback enabled it");
+
+        driver.destroyTarget(gl);
+    }
+
     private static Path findRepoRootForMappings() {
         Path cur = Paths.get("").toAbsolutePath();
         for (int i = 0; i < 8 && cur != null; i++) {
@@ -4374,6 +4532,7 @@ public final class ShaderShadowPassDriverTest {
         final boolean[] colorMask = new boolean[] { true, true, true, true };
         boolean scissorEnabled;
         boolean scissorEnabledAtClear;
+        boolean scissorEnabledAtBlit;
         final float[] lastClearColor = new float[4];
         final float[] clearColorAtClear = new float[4];
         double lastClearDepth;
@@ -4431,6 +4590,7 @@ public final class ShaderShadowPassDriverTest {
         @Override public void blitDepth(int sf, int df, int sw, int sh, int dw, int dh) {
             totalCalls++;
             blitCount++;
+            scissorEnabledAtBlit = scissorEnabled;
             if (blitLeavesDstBound) {
                 readFbo = sf;
                 drawFbo = df;
@@ -4919,9 +5079,11 @@ public final class ShaderShadowPassDriverTest {
     public static final class FakeSampler26 {}
     public static final class FakeChunkSections26 {
         final List<String> calls = new ArrayList<String>();
+        final List<FakeSampler26> samplers = new ArrayList<FakeSampler26>();
         Runnable onDraw;
         public void renderGroup(FakeLayerGroup26 group, FakeSampler26 sampler) {
             calls.add(group.name());
+            samplers.add(sampler);
             if (onDraw != null) { onDraw.run(); }
         }
     }
