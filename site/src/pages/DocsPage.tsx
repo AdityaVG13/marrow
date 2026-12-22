@@ -17,10 +17,33 @@ function groupAnchorKey(group: string): string {
   return group.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "group";
 }
 
-/** Safely renders inline `code` and **bold** spans without raw HTML injection. */
+const INLINE_LINK_STYLE = {
+  color: "var(--fg)",
+  textDecoration: "underline",
+  textDecorationColor: "var(--fg-3)",
+  textUnderlineOffset: "3px",
+} as const;
+
+function classifyInlineHref(raw: string): "internal" | "external" | null {
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return null;
+  if (raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")) {
+    return "internal";
+  }
+  if (raw.startsWith("https://")) {
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === "https:" && parsed.hostname.length > 0 ? "external" : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Safely renders inline `code`, **bold**, and internal/HTTPS links without raw HTML injection. */
 function renderInline(text?: string): ReactNode {
   if (!text) return null;
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g);
   if (parts.length === 1) return text;
   return parts.map((part, i) => {
     if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
@@ -32,6 +55,35 @@ function renderInline(text?: string): ReactNode {
     }
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return <strong key={i}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("[") && part.endsWith(")")) {
+      const match = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/.exec(part);
+      if (match) {
+        const label = match[1];
+        const url = match[2];
+        const kind = classifyInlineHref(url);
+        if (kind === "internal") {
+          return (
+            <Link key={i} href={url} className="doc-inline-link" style={INLINE_LINK_STYLE}>
+              {label}
+            </Link>
+          );
+        }
+        if (kind === "external") {
+          return (
+            <a
+              key={i}
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+              className="doc-inline-link"
+              style={INLINE_LINK_STYLE}
+            >
+              {label}
+            </a>
+          );
+        }
+      }
     }
     return <Fragment key={i}>{part}</Fragment>;
   });

@@ -232,6 +232,68 @@ pub fn lookup_bin_subtable(raw: [u8], fourcc: u32) -> Option<(u64, u64)> {
     .None
 }
 
+/// One FourCC subtable entry decoded from `SECT_BIN_TABLES`.
+@derive(Copy, Eq)
+pub struct BinSubtableInfo {
+    /// Little-endian 32-bit FourCC tag (for example `FOURCC_MMAP`, `FOURCC_BWIN`, `FOURCC_BMOD`).
+    pub fourcc: u32
+    /// Byte offset relative to the start of `SECT_BIN_TABLES`.
+    pub offset: u64
+    /// Payload length in bytes.
+    pub bytes: u64
+}
+
+/// Formats a little-endian FourCC tag as 4 printable ASCII bytes, or `0xXXXXXXXX` hex.
+pub fn fourcc_to_str(tag: u32) -> str {
+    let b0: u8 = (tag & 0xFFu32).to_u8()
+    let b1: u8 = ((tag >> 8u32) & 0xFFu32).to_u8()
+    let b2: u8 = ((tag >> 16u32) & 0xFFu32).to_u8()
+    let b3: u8 = ((tag >> 24u32) & 0xFFu32).to_u8()
+    let ok: bool = (b0 >= 32u8 && b0 <= 126u8)
+        && (b1 >= 32u8 && b1 <= 126u8)
+        && (b2 >= 32u8 && b2 <= 126u8)
+        && (b3 >= 32u8 && b3 <= 126u8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+    if ok {
+        out.push_byte(b0)
+        out.push_byte(b1)
+        out.push_byte(b2)
+        out.push_byte(b3)
+    } else {
+        out.push_str("0x")
+        out.push_hex(tag.to_u64(), 8u64, std.enc.Case.Lower)
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Decodes all valid FourCC directory entries inside an encoded `SECT_BIN_TABLES` slice.
+pub fn list_bin_subtables(raw: [u8]) -> Vec<BinSubtableInfo> {
+    let out: Vec<BinSubtableInfo> = Vec.new<BinSubtableInfo>()
+    let sec_len: u64 = raw.len()
+    if sec_len < 16u64 {
+        return out
+    }
+    let count: u64 = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    let r1: u32 = std.bytes.load_u32_le(raw, 4u64)
+    let r2: u32 = std.bytes.load_u32_le(raw, 8u64)
+    let r3: u32 = std.bytes.load_u32_le(raw, 12u64)
+    if count == 0u64 || count > 1024u64 || r1 != 0u32 || r2 != 0u32 || r3 != 0u32 || count * 16u64 > sec_len - 16u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let e: u64 = 16u64 + i * 16u64
+        let tag: u32 = std.bytes.load_u32_le(raw, e)
+        let off: u64 = std.bytes.load_u32_le(raw, e + 4u64).to_u64()
+        let len: u64 = std.bytes.load_u32_le(raw, e + 8u64).to_u64()
+        if off <= sec_len && len <= sec_len - off {
+            out.push(BinSubtableInfo { fourcc: tag, offset: off, bytes: len })
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv struct FuseRunResult {
     /// Fused pack summary and encoded `.clot` image.
     pub summary: FusedPackSummary
@@ -638,40 +700,118 @@ priv fn fuse_workspace_dir(out_clot: str, lockfile_text: str, mc_ver: str) -> st
     pjoin_os(pjoin_os(out_dir, ".marrow-fuse"), hex)
 }
 
+priv fn gen_fused_pack_package(mod_pkg_names: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Package {\n")
+    b.push_str("    name: \"fused_pack\"\n")
+    b.push_str("    caps: []\n")
+    b.push_str("    ffi: Ffi {\n")
+    b.push_str("        symbols: [\"bmod_entry\", \"mbmod_*\"]\n")
+    b.push_str("        common: Link {\n")
+    b.push_str("            c_sources: [\"c/bmod_tramp.c\"]\n")
+    b.push_str("        }\n")
+    b.push_str("        windows: Link {\n")
+    b.push_str("            c_flags: [\"-std=c11\", \"-O2\"]\n")
+    b.push_str("        }\n")
+    b.push_str("        macos: Link {\n")
+    b.push_str("            c_flags: [\"-std=c11\", \"-O2\"]\n")
+    b.push_str("        }\n")
+    b.push_str("        linux: Link {\n")
+    b.push_str("            c_flags: [\"-std=c11\", \"-O2\"]\n")
+    b.push_str("        }\n")
+    b.push_str("    }\n")
+    b.push_str("    deps: [\n")
+    b.push_str("        Dep { name: \"marrow\", caps: [] },\n")
+    b.push_str("        Dep { name: \"abi_vtable\", caps: [] },\n")
+    b.push_str("        Dep { name: \"wire\", caps: [] },\n")
+    let seen: Vec<str> = ["marrow", "abi_vtable", "wire", "fused_pack"]
+    let i: u64 = 0u64
+    while i < mod_pkg_names.len() {
+        let nm: str = mod_pkg_names[i]
+        if nm.len() > 0u64 && !str_vec_contains(seen, nm) {
+            seen.push(nm.clone())
+            b.push_str("        Dep { name: ")
+            json_push_str(mut b, nm)
+            b.push_str(", caps: [] },\n")
+        }
+        i += 1u64
+    }
+    b.push_str("    ]\n")
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
 priv fn emit_and_build_fused_bmod(
     ws_dir: str,
-    union_hooks: u64,
-    union_caps: u64,
+    sdk_root: str,
+    pack_id: str,
+    mods: Vec<manifest.ModManifest>,
+    order: [u32],
+    stage_mod_dirs: Vec<str>,
+    stage_mod_orig_idx: Vec<u64>,
     dispatch_v2: str,
     release: bool,
 ) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    fs_remove_tree_quiet(ws_dir)
+    let staged: StagedWorkspace = match stage_sdk_and_mods_workspace(ws_dir, sdk_root, stage_mod_dirs) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+
+    let mod_namespaces: Vec<str> = Vec.filled<str>(mods.len(), "")
+    let mod_pkg_names: Vec<str> = Vec.with_capacity<str>(staged.mods.len())
+    let si: u64 = 0u64
+    while si < staged.mods.len() {
+        let pname: str = staged.mods[si].pkg_name.clone()
+        if pname == "fused_pack" || pname == "marrow" || pname == "abi_vtable" || pname == "wire" {
+            return .Err("mod package name '${pname}' collides with a reserved Marrow runtime package")
+        }
+        mod_pkg_names.push(pname.clone())
+        if si < stage_mod_orig_idx.len() && stage_mod_orig_idx[si] < mod_namespaces.len() {
+            mod_namespaces[stage_mod_orig_idx[si]] = move pname
+        }
+        si += 1u64
+    }
+
     let pkg_dir: str = pjoin_os(ws_dir, "fused_pack")
-    if !fs_mkdir_all(pkg_dir) {
+    let c_dir: str = pjoin_os(pkg_dir, "c")
+    if !fs_mkdir_all(c_dir) {
         return .Err("failed to create fused build workspace '${pkg_dir}'")
     }
-    let ws_src: str = "Workspace {\n    members: [\n        \"fused_pack\",\n    ]\n}\n"
-    let pkg_src: str = "Package {\n    name: \"fused_pack\"\n    caps: []\n    ffi: Ffi { symbols: [\"bmod_entry\"] }\n}\n"
-    let shim_src: str = manifest.emit_bmod_entry_shim("fused_pack", union_hooks, union_caps, Vec.new<str>())
 
-    if !fs_write_text(pjoin_os(ws_dir, "workspace.blood"), ws_src)
+    let all_members: Vec<str> = Vec.with_capacity<str>(staged.members.len() + 1u64)
+    let mi: u64 = 0u64
+    while mi < staged.members.len() {
+        all_members.push(staged.members[mi].clone())
+        mi += 1u64
+    }
+    all_members.push("fused_pack")
+
+    let pkg_src: str = gen_fused_pack_package(mod_pkg_names)
+    let shim_src: str = manifest.emit_fused_bmod_shim("fused_pack", pack_id, mods, order, mod_namespaces)
+    let tramp_c: str = manifest.emit_bmod_tramp_c()
+
+    if !write_workspace_blood(ws_dir, all_members)
         || !fs_write_text(pjoin_os(ws_dir, "generated_dispatch.blood"), dispatch_v2)
         || !fs_write_text(pjoin_os(pkg_dir, "package.blood"), pkg_src)
         || !fs_write_text(pjoin_os(pkg_dir, "lib.blood"), shim_src)
+        || !fs_write_text(pjoin_os(c_dir, "bmod_tramp.c"), tramp_c)
     {
         return .Err("failed to emit fused build workspace files under '${ws_dir}'")
     }
 
-    let abs_ws: str = try { std.path.resolve(ws_dir)? } catch { std.sys.IoError { .. } => ws_dir.clone() }
+    let abs_ws: str = resolve_abs_path(ws_dir)
     let out_name: str = "fused_pack.bmod"
     out_name.push(cdylib_ext())
     let abs_out: str = pjoin_os(abs_ws, out_name)
 
-    let blood: str = find_blood_exe()
-    let abs_blood: str = try { std.path.resolve(blood)? } catch { std.sys.IoError { .. } => blood.clone() }
+    let abs_blood: str = resolve_abs_path(find_blood_exe())
     let salt: u64 = std.hash.xxh64(abs_ws, prim.CANONICAL_SEED) ^ std.sys.Clock.now()
     let db_name: str = "db-fuse-"
     db_name.push_hex_u64(salt, 16u64)
     let db: str = pjoin_os(std.sys.temp_dir(), db_name)
+    let db_cleanup: str = db.clone()
+    defer fs_remove_tree_quiet(db_cleanup)
 
     let bargs: Vec<str> = Vec.new<str>()
     bargs.push("--no-color")
@@ -896,6 +1036,17 @@ pub fn assemble_compiled_clot(
     let build_ns: u64 = std.sys.Clock.now() - t_build0
     let total_ns: u64 = std.sys.Clock.now() - t_start
     let b3_hex: str = fmt_hex_bytes(image.view_of()[32u64..64u64])
+    let locked_entries: Vec<manifest.LockEntryV2> = Vec.with_capacity<manifest.LockEntryV2>(solved.entries.len())
+    let li: u64 = 0u64
+    while li < solved.entries.len() {
+        let entry: manifest.LockEntryV2 = manifest.clone_lock_entry_v2(solved.entries[li])
+        let orig_idx: u64 = solved.order[li].to_u64()
+        let mod_b3: str = compute_mod_dir_blake3_hex(mod_dirs[orig_idx])
+        entry.blake3_hex = if mod_b3.len() == 64u64 { move mod_b3 } else { b3_hex.clone() }
+        locked_entries.push(move entry)
+        li += 1u64
+    }
+    let lock_text_v2: str = manifest.encode_lockfile_v2(locked_entries)
 
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
@@ -911,7 +1062,7 @@ pub fn assemble_compiled_clot(
             total_ns: total_ns
             blake3_hex: move b3_hex
             image: move image
-            lock_text: move solved.lockfile
+            lock_text: move lock_text_v2
             dispatch_text: move dispatch_text
             asset_hashes: move asset_hashes
             err: ""
@@ -924,10 +1075,12 @@ priv fn fuse_compile_mods_dir(
     mods_dir: str,
     out_clot: str,
     mc_ver: str,
+    sdk_dir: str,
     allow_host_caps: bool,
     include_c_tags: bool,
     release: bool,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let t_fuse0: u64 = std.sys.Clock.now()
     if fuse_mc_code(mc_ver) is .None {
         return empty_fuse_run_err("unsupported --mc version '${mc_ver}' (expected 1.7.10, 1.21.1, or 26.1.2)")
     }
@@ -972,20 +1125,51 @@ priv fn fuse_compile_mods_dir(
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
+    let sdk_root: str = match resolve_sdk_root(sdk_dir, mods_dir) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err(error),
+    }
+
+    let stage_mod_dirs: Vec<str> = Vec.new<str>()
+    let stage_mod_orig_idx: Vec<u64> = Vec.new<u64>()
+    let oi: u64 = 0u64
+    while oi < solved.order.len() {
+        let orig_idx: u64 = solved.order[oi].to_u64()
+        let mdir: str = mod_dirs[orig_idx]
+        if fs_exists(pjoin(mdir, "package.blood")) {
+            stage_mod_dirs.push(mdir.clone())
+            stage_mod_orig_idx.push(orig_idx)
+        } else if mods[orig_idx].hooks_mask != 0u64 {
+            return empty_fuse_run_err("mod '${mods[orig_idx].id}' declares hooks but is missing package.blood in '${mdir}'")
+        }
+        oi += 1u64
+    }
+
     let dispatch_v2: str = manifest.emit_fused_dispatch_v2_ordered(mods, solved.order.view_of())
     let ws_dir: str = fuse_workspace_dir(out_clot, solved.lockfile, mc_ver)
+    let t_compile0: u64 = std.sys.Clock.now()
     let bmod_bytes: Vec<u8> = match emit_and_build_fused_bmod(
         ws_dir,
-        solved.union_hooks_mask,
-        solved.union_caps_mask,
+        sdk_root,
+        pack_id,
+        mods,
+        solved.order.view_of(),
+        stage_mod_dirs,
+        stage_mod_orig_idx,
         dispatch_v2,
         release,
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
     }
+    let compile_ns: u64 = std.sys.Clock.now() - t_compile0
     match assemble_compiled_clot(mods_dir, mc_ver, allow_host_caps, include_c_tags, bmod_bytes.view_of()) {
-        .Ok { value } => move value,
+        .Ok { value } => {
+            let out_res: FuseRunResult = move value
+            out_res.summary.build_ns += compile_ns
+            out_res.summary.total_ns = std.sys.Clock.now() - t_fuse0
+            out_res
+        },
         .Err { error } => empty_fuse_run_err(error),
     }
 }
@@ -1035,7 +1219,7 @@ priv fn format_fuse_json(
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if args.len() < 2u64 {
-        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
+        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
         return 2u8
     }
     let mods_dir: str = ""
@@ -1043,6 +1227,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let lock_path: str = ""
     let dispatch_path: str = ""
     let mc_ver: str = "1.21.1"
+    let sdk_dir: str = ""
     let compile_mode: bool = false
     let release_mode: bool = false
     let allow_host: bool = false
@@ -1054,7 +1239,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json]")
+            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json]")
             return 0u8
         } else if a == "-o" && i + 1u64 < args.len() {
             i += 1u64
@@ -1068,6 +1253,15 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         } else if a == "--mc" && i + 1u64 < args.len() {
             i += 1u64
             mc_ver = args[i].clone()
+        } else if a == "--sdk" {
+            if i + 1u64 >= args.len() {
+                err_line("error: --sdk requires a directory argument")
+                return 2u8
+            }
+            i += 1u64
+            sdk_dir = args[i].clone()
+        } else if a.starts_with("--sdk=") {
+            sdk_dir = a[6u64..a.len()].clone()
         } else if a == "--compile" {
             compile_mode = true
         } else if a == "--release" {
@@ -1124,7 +1318,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let run: FuseRunResult = if c_tags_only {
         build_c_tags_only_clot()
     } else if compile_mode {
-        fuse_compile_mods_dir(mods_dir, out_clot, mc_ver, allow_host, include_c_tags, release_mode)
+        fuse_compile_mods_dir(mods_dir, out_clot, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode)
     } else {
         fuse_mods_from_dir_opts(mods_dir, allow_host, include_c_tags)
     }
@@ -1319,6 +1513,40 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
             jb.push_byte('}')
             s += 1u64
         }
+        jb.push_str("],\"bin_tables\":[")
+        let bin_subs: Vec<BinSubtableInfo> = list_bin_subtables(pack.section_slice(raw, pack.SECT_BIN_TABLES))
+        let bi: u64 = 0u64
+        while bi < bin_subs.len() {
+            if bi > 0u64 { jb.push_byte(',') }
+            jb.push_str("{\"fourcc\":")
+            json_push_str(mut jb, fourcc_to_str(bin_subs[bi].fourcc))
+            jb.push_str(",\"offset\":")
+            jb.push_u64(bin_subs[bi].offset)
+            jb.push_str(",\"bytes\":")
+            jb.push_u64(bin_subs[bi].bytes)
+            jb.push_byte('}')
+            bi += 1u64
+        }
+        jb.push_str("],\"class_patches\":[")
+        if pack.lookup_class_patch_hash(raw, std.hash.xxh64(MCPT1_PATCH_ENTRY_NAME, 0u64)) is .Some(mcpt) {
+            let tag_s: str = if patch.mcpt_verify(mcpt) {
+                "MCPT"
+            } else if mcpt.len() >= 4u64 {
+                fourcc_to_str(std.bytes.load_u32_le(mcpt, 0u64))
+            } else {
+                ""
+            }
+            let cnt: u32 = if patch.mcpt_verify(mcpt) { patch.mcpt_count(mcpt) } else { 0u32 }
+            jb.push_str("{\"name\":")
+            json_push_str(mut jb, MCPT1_PATCH_ENTRY_NAME)
+            jb.push_str(",\"fourcc\":")
+            json_push_str(mut jb, tag_s)
+            jb.push_str(",\"count\":")
+            jb.push_u64(cnt.to_u64())
+            jb.push_str(",\"bytes\":")
+            jb.push_u64(mcpt.len())
+            jb.push_byte('}')
+        }
         jb.push_str("],\"mods\":[")
         let m: u32 = 0u32
         while m < shown_mods {
@@ -1360,6 +1588,15 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
                 out_line("  [${s}] ${inspect_section_name(s)}  off=${off}  elems=${elems}  bytes=${blen}")
             }
             s += 1u64
+        }
+        let bin_subs: Vec<BinSubtableInfo> = list_bin_subtables(pack.section_slice(raw, pack.SECT_BIN_TABLES))
+        if bin_subs.len() > 0u64 {
+            out_line("bin_tables (${bin_subs.len()}):")
+            let bi: u64 = 0u64
+            while bi < bin_subs.len() {
+                out_line("  - ${fourcc_to_str(bin_subs[bi].fourcc)}  off=${bin_subs[bi].offset}  bytes=${bin_subs[bi].bytes}")
+                bi += 1u64
+            }
         }
         out_line("mods (${mcount}):")
         let m: u32 = 0u32
@@ -1714,6 +1951,11 @@ test "cli_fuse_bin_tables_dir_and_compiled_sections" {
         .None => assert false,
     }
     assert lookup_bin_subtable(raw_bt, 0x11223344u32) is .None
+    let listed: Vec<BinSubtableInfo> = list_bin_subtables(raw_bt)
+    assert listed.len() == 3u64
+    assert fourcc_to_str(listed[0u64].fourcc) == "MMAP"
+    assert fourcc_to_str(listed[1u64].fourcc) == fourcc_to_str(host_bmod_fourcc())
+    assert fourcc_to_str(listed[2u64].fourcc) == "BMOD"
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
         let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-compile-unit-tmp")
@@ -1745,6 +1987,8 @@ test "cli_fuse_bin_tables_dir_and_compiled_sections" {
                 assert value.c_tag_count == datapack.C_TAG_COUNT
                 assert value.summary.lock_text.contains("demo")
                 assert value.summary.lock_text.contains("1.0.0")
+                assert value.summary.lock_text.contains("format_version: 2")
+                assert !value.summary.lock_text.contains("blake3_hex: \"\"")
                 assert value.summary.dispatch_text.contains("dispatch_hook_v2")
 
                 let bt: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)

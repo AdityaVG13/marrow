@@ -400,7 +400,7 @@ test "emit_fused_dispatch_v2 emits 0-arg calls inside strict lexical provide san
     ]
     let hud_code: str = emit_fused_dispatch_v2(hud_only)
     assert hud_code.contains("pub fn dispatch_hook_v2(")
-    assert hud_code.contains("provide { marrow.Core = RuntimeCoreLayer(bh), marrow.Ui = RuntimeUi(uh) }")
+    assert hud_code.contains("provide { marrow.Core = RuntimeCoreLayer(bh), marrow.UiV2 = RuntimeUi(uh) }")
     assert hud_code.contains("vitals.on_client_tick()")
     assert hud_code.contains("vitals.on_hud_2d()")
     assert !hud_code.contains("vitals.on_client_tick(frame_addr)")
@@ -426,7 +426,7 @@ test "emit_fused_dispatch_v2 emits 0-arg calls inside strict lexical provide san
     assert mixed_code.contains("ui_mod.on_hud_2d()")
     let ui_call_pos: u64 = mixed_code.find("ui_mod.on_hud_2d()")?
     let ui_block: str = mixed_code[(ui_call_pos - 120u64)..ui_call_pos]
-    assert ui_block.contains("marrow.Core = RuntimeCoreLayer(bh), marrow.Ui = RuntimeUi(uh)")
+    assert ui_block.contains("marrow.Core = RuntimeCoreLayer(bh), marrow.UiV2 = RuntimeUi(uh)")
     assert !ui_block.contains("WorldWrite")
     assert !ui_block.contains("Admin")
     assert mixed_code.contains("MOD_SVC_CAPS")
@@ -455,9 +455,11 @@ test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
     assert shim.contains("0x31u8, 0x54u8, 0x56u8, 0x4du8,")
     assert shim.contains("pub fn bmod_header(fn_dispatch: u64) -> BmodHeader")
     assert shim.contains("pub fn bmod_header_bytes() -> [u8; 88]")
-    assert shim.contains("provide { marrow.Core = BmodCoreLayer(ctx), marrow.Ui = BmodUiLayer(ctx) }")
-    assert shim.contains("on_client_tick()")
-    assert shim.contains("on_hud_2d()")
+    assert shim.contains("provide { marrow.VtableInvoker = BmodCInvoker }")
+    assert shim.contains("bmod_load_vtable()")
+    assert shim.contains("provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.UiV2 = marrow.BmodUiLayer(ctx) }")
+    assert shim.contains("my_hud.on_client_tick()")
+    assert shim.contains("my_hud.on_hud_2d()")
     assert shim.contains("0u64 => BMOD_ABI_VERSION.to_i64()")
     assert shim.contains("6u64 => BMOD_HOOKS_MASK.to_i64()")
     assert shim.contains("7u64 => {")
@@ -473,6 +475,9 @@ test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
     assert custom.contains("namespace m_2cool")
     assert custom.contains("boot_it()")
     assert custom.contains("stop_it()")
+    assert custom.contains("bmod_store_vtable(a1)")
+    assert custom.contains("m_2cool.boot_it()")
+    assert custom.contains("m_2cool.stop_it()")
     assert custom.contains("bmod_dispatch_hook(0x0000000000000001u64, a0)")
     assert custom.contains("bmod_dispatch_hook(0x0000000000000002u64, a0)")
 
@@ -484,9 +489,35 @@ test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
     let rev: str = emit_bmod_entry_shim("rev", HOOK_CLIENT_TICK | HOOK_HUD_2D, CAP_HUD, ["on_hud_2d", "on_client_tick"])
     let tick_pos: u64 = rev.find("0x0000000000000004u64")?
     let hud_pos: u64 = rev.find("0x0000000000000040u64")?
-    let tick_fn_pos: u64 = rev.find("on_client_tick()")?
-    let hud_fn_pos: u64 = rev.find("on_hud_2d()")?
+    let tick_fn_pos: u64 = rev.find("rev.on_client_tick()")?
+    let hud_fn_pos: u64 = rev.find("rev.on_hud_2d()")?
     assert tick_pos < tick_fn_pos && tick_fn_pos < hud_pos && hud_pos < hud_fn_pos
+
+    // C11 vtable trampoline helper matches ABI contract with zero FreeLibrary.
+    let tramp: str = emit_bmod_tramp_c()
+    assert tramp.contains("static uint64_t g_vt_addr = 0u;")
+    assert tramp.contains("mbmod_store_vtable")
+    assert tramp.contains("mbmod_load_vtable")
+    assert tramp.contains("int32_t mbmod_invoke(")
+    assert !tramp.contains("FreeLibrary")
+
+    // Fused multi-mod shim isolates each mod's capabilities inside its own lexical provide block.
+    let fused_mods: Vec<ModManifest> = [
+        mk_v2("adm", "1.0.0", ["1.21.1"], CAP_HOST, HOOK_INIT | HOOK_CLIENT_TICK, []),
+        mk_v2("ext-probe", "0.1.0", ["1.21.1"], CAP_HUD | CAP_WORLD_READ | CAP_WORLD_WRITE, HOOK_INIT | HOOK_CLIENT_TICK | HOOK_HUD_2D, []),
+    ]
+    let f_ord: [u32; 2] = [0u32, 1u32]
+    let fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", fused_mods, f_ord, ["adm", "ext_probe"])
+    assert fused.contains("namespace fused_pack")
+    assert fused.contains("adm.on_init()")
+    assert fused.contains("ext_probe.on_init()")
+    assert fused.contains("ext_probe.on_client_tick()")
+    assert fused.contains("ext_probe.on_hud_2d()")
+    let ext_pos: u64 = fused.find("ext_probe.on_hud_2d()")?
+    let ext_win: str = fused[(ext_pos - 400u64)..ext_pos]
+    assert ext_win.contains("marrow.UiV2 = marrow.BmodUiLayer(ctx)")
+    assert ext_win.contains("marrow.DataV2 = marrow.BmodDataLayer(ctx)")
+    assert !ext_win.contains("marrow.Admin")
 }
 
 test "solve_pack_v2 edge cases: mc ranges, multi-cap gate, unknown bits, ordered codegen" {

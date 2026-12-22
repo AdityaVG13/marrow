@@ -17,7 +17,7 @@ export const COMING_FROM_LIBS: DocPage[] = [
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -327,7 +327,7 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -554,7 +554,7 @@ pub fn draw_relic_batch(
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -826,7 +826,7 @@ pub fn search_and_save_profile(
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -1055,7 +1055,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -1316,7 +1316,7 @@ marrow dev ./mods/ember --game-dir ./run`,
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",

@@ -234,6 +234,35 @@ priv fn fs_remove_quiet(p: str) needs { std.sys.Fs } {
     }
 }
 
+priv fn fs_remove_tree_quiet(p: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn resolve_abs_path(p: str) -> str needs { std.sys.Fs } {
+    if p.len() == 0u64 || p == "." {
+        return try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    }
+    try {
+        std.path.resolve(p)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let parent: str = pparent(p)
+            let base: str = pbase(p)
+            let rp: str = if parent.len() > 0u64 && parent != p {
+                resolve_abs_path(parent)
+            } else {
+                try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => "" }
+            }
+            if rp.len() > 0u64 && base.len() > 0u64 { pjoin(rp, base) } else { p.clone() }
+        },
+    }
+}
+
 priv fn fs_list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
     try {
         std.sys.Fs.list(dir)?
@@ -412,6 +441,479 @@ priv fn temp_db_path(tag: str, unique_salt: u64) -> str needs { std.sys.Env } {
     name.push("-")
     name.push_hex_u64(unique_salt, 16u64)
     pjoin_os(tmp, name)
+}
+
+priv fn temp_stage_dir(tag: str, unique_salt: u64) -> str needs { std.sys.Env } {
+    let tmp: str = std.sys.temp_dir()
+    let name: str = "marrow-stage-"
+    name.push(tag)
+    name.push("-")
+    name.push_hex_u64(unique_salt, 16u64)
+    pjoin_os(tmp, name)
+}
+
+priv fn is_sdk_root(dir: str) -> bool needs { std.sys.Fs } {
+    dir.len() > 0u64
+        && fs_exists(pjoin(dir, "packages/sdk/package.blood"))
+        && fs_exists(pjoin(dir, "packages/core/prim/package.blood"))
+}
+
+priv fn rel_dir_from_root(abs_dir: str, ws_root: str) -> Option<str> {
+    let dir_n: str = normalize_posix_path(abs_dir)
+    let root_n: str = normalize_posix_path(ws_root)
+    if dir_n.len() == 0u64 || root_n.len() == 0u64 {
+        return .None
+    }
+    if dir_n == root_n {
+        return .Some("")
+    }
+    if root_n == "/" {
+        if dir_n.byte(0u64) != '/' || dir_n.len() <= 1u64 {
+            return .None
+        }
+        return .Some(dir_n[1u64..dir_n.len()].clone())
+    }
+    if dir_n.len() <= root_n.len() + 1u64 || !dir_n.starts_with(root_n) || dir_n.byte(root_n.len()) != '/' {
+        return .None
+    }
+    .Some(dir_n[root_n.len() + 1u64..dir_n.len()].clone())
+}
+
+priv fn find_sdk_workspace_ancestor(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur: str = normalize_posix_path(resolve_abs_path(start_dir))
+    let steps: u32 = 0u32
+    while cur.len() > 0u64 && steps < 256u32 {
+        if fs_exists(pjoin(cur, "workspace.blood")) && is_sdk_root(cur) {
+            return .Some(cur)
+        }
+        let next: str = pparent(cur)
+        if next.len() == 0u64 || next == cur {
+            break
+        }
+        cur = move next
+        steps += 1u32
+    }
+    .None
+}
+
+priv fn is_listed_workspace_member(ws_root: str, target_dir: str) -> bool needs { std.sys.Fs } {
+    let abs_dir: str = normalize_posix_path(resolve_abs_path(target_dir))
+    let .Some(rel) = rel_dir_from_root(abs_dir, ws_root) else {
+        return false
+    }
+    if rel.len() == 0u64 {
+        return true
+    }
+    let .Some(ws_txt) = fs_read_text(pjoin(ws_root, "workspace.blood")) else {
+        return false
+    }
+    let needle: str = "\"${rel}\""
+    ws_txt.contains(needle)
+}
+
+/// Resolves the Marrow SDK root in priority order: explicit `--sdk <dir>`,
+/// `MARROW_SDK`, `$LOCALAPPDATA\marrow\sdk` (Windows) or `$HOME/.local/share/marrow/sdk`
+/// (POSIX), and finally an ancestor `workspace.blood` containing `packages/sdk`.
+pub fn resolve_sdk_root(explicit_sdk: str, hint_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if explicit_sdk.len() > 0u64 {
+        if is_sdk_root(explicit_sdk) {
+            return .Ok(resolve_abs_path(explicit_sdk))
+        }
+        return .Err("invalid --sdk directory '${explicit_sdk}': expected packages/sdk/package.blood")
+    }
+    if std.sys.Env.var("MARROW_SDK") is .Some(env_sdk) {
+        if env_sdk.len() > 0u64 {
+            if is_sdk_root(env_sdk) {
+                return .Ok(resolve_abs_path(env_sdk))
+            }
+            return .Err("invalid MARROW_SDK directory '${env_sdk}': expected packages/sdk/package.blood")
+        }
+    }
+    if is_win() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            if la.len() > 0u64 {
+                let def_win: str = pjoin_os(pjoin_os(la, "marrow"), "sdk")
+                if is_sdk_root(def_win) {
+                    return .Ok(resolve_abs_path(def_win))
+                }
+            }
+        }
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        if home.len() > 0u64 {
+            let def_posix: str = pjoin(home, ".local/share/marrow/sdk")
+            if is_sdk_root(def_posix) {
+                return .Ok(resolve_abs_path(def_posix))
+            }
+        }
+    }
+    if hint_dir.len() > 0u64 {
+        if find_sdk_workspace_ancestor(hint_dir) is .Some(ws) {
+            return .Ok(move ws)
+        }
+    }
+    if find_sdk_workspace_ancestor(".") is .Some(ws) {
+        return .Ok(move ws)
+    }
+    .Err("could not locate Marrow SDK; pass --sdk <dir>, set MARROW_SDK, or run inside a Marrow workspace")
+}
+
+/// Returns the minimal ordered transitive list of Marrow SDK package paths
+/// required to compile and test a mod depending on `marrow`.
+pub fn sdk_stage_rel_dirs() -> Vec<str> {
+    [
+        "packages/core/prim",
+        "packages/core/wire",
+        "packages/core/abi_vtable",
+        "packages/core/math",
+        "packages/core/pack",
+        "packages/core/bcfg",
+        "packages/engine/theme",
+        "packages/engine/mesh",
+        "packages/game/resource",
+        "packages/game/content",
+        "packages/game/combat",
+        "packages/game/ai",
+        "packages/sdk",
+    ]
+}
+
+priv fn is_sdk_test_file(rel: str) -> bool {
+    let base: str = pbase(rel)
+    base == "tests.blood"
+        || base.ends_with("_tests.blood")
+        || base.ends_with("_test.blood")
+        || base.ends_with("_spec.blood")
+}
+
+priv fn is_sdk_dep_name(name: str) -> bool {
+    name == "marrow"
+        || name == "prim"
+        || name == "wire"
+        || name == "abi_vtable"
+        || name == "math"
+        || name == "pack"
+        || name == "bcfg"
+        || name == "theme"
+        || name == "mesh"
+        || name == "resource"
+        || name == "content"
+        || name == "combat"
+        || name == "ai"
+}
+
+priv fn stage_is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn stage_copy_trivia(src: str, mut pos: u64, mut out: std.bytes.Bytes) {
+    let n: u64 = src.len()
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            out.push_byte(c)
+            pos += 1u64
+        } else if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
+            while pos < n {
+                let lc: u8 = src.byte(pos)
+                out.push_byte(lc)
+                pos += 1u64
+                if lc == '\n' {
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn stage_read_quoted(src: str, mut pos: u64) -> str {
+    let n: u64 = src.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if pos < n && src.byte(pos) == '"' {
+        pos += 1u64
+    }
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        pos += 1u64
+        if c == '\\' && pos < n {
+            let esc: u8 = src.byte(pos)
+            pos += 1u64
+            if esc == 'n' { b.push_byte('\n') }
+            else if esc == 'r' { b.push_byte('\r') }
+            else if esc == 't' { b.push_byte('\t') }
+            else { b.push_byte(esc) }
+        } else if c == '"' {
+            break
+        } else {
+            b.push_byte(c)
+        }
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Rewrites `unloaded: [...]` paths inside a staged `package.blood` to be relative
+/// to the staging workspace root (for example `"marrow.blood"` -> `"mods/<name>/marrow.blood"`).
+pub fn rewrite_pkg_unloaded(src: str, member_rel: str, src_mod_dir: str) -> str needs { std.sys.Fs } {
+    let n: u64 = src.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 64u64)
+    let prefix: str = "${member_rel}/"
+    let pos: u64 = 0u64
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
+            while pos < n {
+                let lc: u8 = src.byte(pos)
+                out.push_byte(lc)
+                pos += 1u64
+                if lc == '\n' { break }
+            }
+        } else if c == '"' {
+            let start: u64 = pos
+            let _ = stage_read_quoted(src, mut pos)
+            out.push_str(src[start..pos])
+        } else if stage_is_ident_char(c) {
+            let start: u64 = pos
+            while pos < n && stage_is_ident_char(src.byte(pos)) {
+                pos += 1u64
+            }
+            let ident: str = src[start..pos]
+            out.push_str(ident)
+            if ident == "unloaded" {
+                let save: u64 = pos
+                let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                stage_copy_trivia(src, mut pos, mut tmp)
+                if pos < n && src.byte(pos) == ':' {
+                    tmp.push_byte(':')
+                    pos += 1u64
+                    stage_copy_trivia(src, mut pos, mut tmp)
+                    if pos < n && src.byte(pos) == '[' {
+                        out.push_bytes(tmp.view_of())
+                        out.push_byte('[')
+                        pos += 1u64
+                        while pos < n {
+                            stage_copy_trivia(src, mut pos, mut out)
+                            if pos >= n { break }
+                            let ec: u8 = src.byte(pos)
+                            if ec == ']' {
+                                out.push_byte(']')
+                                pos += 1u64
+                                break
+                            } else if ec == '"' {
+                                let val: str = stage_read_quoted(src, mut pos)
+                                let val_n: str = normalize_posix_path(val)
+                                let rewritten: str = if val_n.len() == 0u64 {
+                                    val_n
+                                } else if val_n.starts_with(prefix) {
+                                    val_n
+                                } else if !val_n.contains("/") {
+                                    pjoin(member_rel, val_n)
+                                } else if src_mod_dir.len() > 0u64 && fs_exists(pjoin(src_mod_dir, val_n)) {
+                                    pjoin(member_rel, val_n)
+                                } else {
+                                    pjoin(member_rel, pbase(val_n))
+                                }
+                                json_push_str(mut out, rewritten)
+                            } else {
+                                out.push_byte(ec)
+                                pos += 1u64
+                            }
+                        }
+                    } else {
+                        pos = save
+                    }
+                } else {
+                    pos = save
+                }
+            }
+        } else {
+            out.push_byte(c)
+            pos += 1u64
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn write_workspace_blood(ws_dir: str, members: Vec<str>) -> bool needs { std.sys.Fs } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Workspace {\n    members: [\n")
+    let i: u64 = 0u64
+    while i < members.len() {
+        b.push_str("        ")
+        json_push_str(mut b, members[i])
+        b.push_str(",\n")
+        i += 1u64
+    }
+    b.push_str("    ]\n}\n")
+    fs_write_text(pjoin(ws_dir, "workspace.blood"), bytes_to_str_lossy(b))
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Metadata describing one user mod copied into a staged single-checkout workspace.
+pub struct StagedModInfo {
+    /// Declared Blood package name from the mod's `package.blood`.
+    pub pkg_name: str
+    /// Workspace-relative member path (for example `"mods/ext_probe"`).
+    pub member_rel: str
+    /// Full path to the staged mod directory on disk.
+    pub staged_dir: str
+}
+
+/// Result of `stage_sdk_and_mods_workspace`.
+pub struct StagedWorkspace {
+    /// Root path of the staged workspace containing `workspace.blood`.
+    pub stage_dir: str
+    /// All relative workspace member paths written into `workspace.blood`.
+    pub members: Vec<str>
+    /// Staged user mods in input `mod_dirs` order.
+    pub mods: Vec<StagedModInfo>
+}
+
+/// Copies the minimal transitive Marrow SDK packages (omitting SDK test files)
+/// and each user mod directory in `mod_dirs` into a single checkout directory
+/// (`stage_dir/sdk/...` and `stage_dir/mods/<name>/...`), rewrites each staged
+/// `package.blood`'s `unloaded` entries to workspace-relative paths, and emits
+/// `stage_dir/workspace.blood`.
+pub fn stage_sdk_and_mods_workspace(
+    stage_dir: str,
+    sdk_root: str,
+    mod_dirs: Vec<str>,
+) -> Result<StagedWorkspace, str> needs { std.sys.Fs } {
+    if !is_sdk_root(sdk_root) {
+        return .Err("invalid SDK root '${sdk_root}': expected packages/sdk/package.blood")
+    }
+    if !fs_mkdir_all(stage_dir) {
+        return .Err("failed to create staging workspace '${stage_dir}'")
+    }
+    let members: Vec<str> = Vec.new<str>()
+    let sdk_rels: Vec<str> = sdk_stage_rel_dirs()
+    let si: u64 = 0u64
+    while si < sdk_rels.len() {
+        let rel: str = sdk_rels[si]
+        let src_pkg_dir: str = pjoin(sdk_root, rel)
+        if !fs_exists(pjoin(src_pkg_dir, "package.blood")) {
+            return .Err("missing SDK package '${rel}' under '${sdk_root}'")
+        }
+        let dst_member: str = pjoin("sdk", rel)
+        let dst_pkg_dir: str = pjoin(stage_dir, dst_member)
+        let files: Vec<str> = Vec.new<str>()
+        collect_files_rec(src_pkg_dir, "", mut files)
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let frel: str = files[fi]
+            if !is_sdk_test_file(frel) {
+                let .Some(data) = fs_read_bytes(pjoin(src_pkg_dir, frel)) else {
+                    return .Err("failed to read SDK file '${pjoin(src_pkg_dir, frel)}'")
+                }
+                if !fs_write_bytes(pjoin(dst_pkg_dir, frel), data.view_of()) {
+                    return .Err("failed to stage SDK file '${pjoin(dst_pkg_dir, frel)}'")
+                }
+            }
+            fi += 1u64
+        }
+        members.push(move dst_member)
+        si += 1u64
+    }
+
+    let used_slugs: Vec<str> = Vec.new<str>()
+    let staged_mods: Vec<StagedModInfo> = Vec.with_capacity<StagedModInfo>(mod_dirs.len())
+    let mi: u64 = 0u64
+    while mi < mod_dirs.len() {
+        let mdir: str = mod_dirs[mi]
+        let pkg_path: str = pjoin(mdir, "package.blood")
+        let .Some(pkg_src) = fs_read_text(pkg_path) else {
+            return .Err("missing package.blood in '${mdir}'")
+        }
+        let parsed: ParsedPkg = parse_package_blood(pkg_src)
+        let pkg_name: str = if parsed.name.len() > 0u64 {
+            parsed.name.clone()
+        } else {
+            sanitize_ident(pbase(mdir))
+        }
+        let base_slug: str = sanitize_ident(pkg_name)
+        let slug: str = base_slug.clone()
+        if str_vec_contains(used_slugs, slug) {
+            slug = "${base_slug}_${mi}"
+        }
+        used_slugs.push(slug.clone())
+        let member_rel: str = pjoin("mods", slug)
+        let dst_mod_dir: str = pjoin(stage_dir, member_rel)
+        let mfiles: Vec<str> = Vec.new<str>()
+        collect_files_rec(mdir, "", mut mfiles)
+        let fi: u64 = 0u64
+        while fi < mfiles.len() {
+            let frel: str = mfiles[fi]
+            if !frel.starts_with("build/") && !frel.starts_with("target/") {
+                if frel == "package.blood" {
+                    let rewritten: str = rewrite_pkg_unloaded(pkg_src, member_rel, mdir)
+                    if !fs_write_text(pjoin(dst_mod_dir, "package.blood"), rewritten) {
+                        return .Err("failed to write staged package.blood for '${pkg_name}'")
+                    }
+                } else {
+                    let .Some(data) = fs_read_bytes(pjoin(mdir, frel)) else {
+                        return .Err("failed to read mod file '${pjoin(mdir, frel)}'")
+                    }
+                    if !fs_write_bytes(pjoin(dst_mod_dir, frel), data.view_of()) {
+                        return .Err("failed to stage mod file '${pjoin(dst_mod_dir, frel)}'")
+                    }
+                }
+            }
+            fi += 1u64
+        }
+        members.push(member_rel.clone())
+        staged_mods.push(StagedModInfo {
+            pkg_name: move pkg_name
+            member_rel: move member_rel
+            staged_dir: move dst_mod_dir
+        })
+        mi += 1u64
+    }
+
+    if !write_workspace_blood(stage_dir, members) {
+        return .Err("failed to write staged workspace.blood in '${stage_dir}'")
+    }
+    .Ok(StagedWorkspace {
+        stage_dir: stage_dir.clone()
+        members: move members
+        mods: move staged_mods
+    })
+}
+
+priv fn compute_mod_dir_blake3_hex(mod_dir: str) -> str needs { std.sys.Fs } {
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(mod_dir, "", mut rels)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = rels[i]
+        if !rel.starts_with("build/") && !rel.starts_with("target/") {
+            if fs_read_bytes(pjoin(mod_dir, rel)) is .Some(data) {
+                buf.push_str(rel)
+                buf.push_byte(0u8)
+                buf.push_u64_le(data.len())
+                buf.push_bytes(data.view_of())
+                buf.push_byte(0u8)
+                count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        return ""
+    }
+    let digest: [u8; 32] = std.hash.blake3(buf.view_of())
+    fmt_hex_bytes(digest)
 }
 
 priv fn parse_u64_hex_strict(t: str) -> Option<u64> {
@@ -1384,4 +1886,64 @@ test "util_http_framing_paths_and_hex_parsing" {
     assert parse_strict_http_response(dup_cl) is .Err
     let bad_cl: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}"
     assert parse_strict_http_response(bad_cl) is .Err
+}
+
+test "util_sdk_staging_and_unloaded_rewrite" {
+    assert is_sdk_test_file("tests.blood")
+    assert is_sdk_test_file("v2_tests.blood")
+    assert is_sdk_test_file("wire_test.blood")
+    assert !is_sdk_test_file("lib.blood")
+    assert sdk_stage_rel_dirs().len() == 13u64
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-util-stage-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let raw_pkg: str = "Package {\n    name: \"ext_probe\"\n    caps: []\n    // unloaded: [\"ignored\"]\n    unloaded: [\"marrow.blood\", \"mods/old/extra.blood\"]\n    deps: []\n}\n"
+        let rw: str = rewrite_pkg_unloaded(raw_pkg, "mods/ext_probe", "")
+        assert rw.contains("// unloaded: [\"ignored\"]")
+        assert rw.contains("unloaded: [\"mods/ext_probe/marrow.blood\", \"mods/ext_probe/extra.blood\"]")
+        assert rewrite_pkg_unloaded(rw, "mods/ext_probe", "") == rw
+
+        // Minimal synthetic SDK root containing all 13 transitive packages.
+        let fake_sdk: str = pjoin(base, "sdk_root")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let i: u64 = 0u64
+        while i < rels.len() {
+            let pdir: str = pjoin(fake_sdk, rels[i])
+            assert fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"p_${i}\" caps: [] }\n")
+            assert fs_write_text(pjoin(pdir, "lib.blood"), "namespace p_${i}\n")
+            assert fs_write_text(pjoin(pdir, "tests.blood"), "namespace p_${i}\n")
+            i += 1u64
+        }
+        assert resolve_sdk_root(fake_sdk.clone(), "") is .Ok { .. }
+        assert resolve_sdk_root(pjoin(base, "missing"), "") is .Err { .. }
+
+        let mod_dir: str = pjoin(base, "ext_probe")
+        assert fs_write_text(pjoin(mod_dir, "package.blood"), raw_pkg)
+        assert fs_write_text(pjoin(mod_dir, "marrow.blood"), "Mod { id: \"ext_probe\" }\n")
+        assert fs_write_text(pjoin(mod_dir, "lib.blood"), "namespace ext_probe\n")
+        assert fs_write_text(pjoin(mod_dir, "tests.blood"), "namespace ext_probe\n")
+        assert fs_write_text(pjoin(mod_dir, "build/stale.dll"), "x")
+
+        let stage_dir: str = pjoin(base, "stage")
+        match stage_sdk_and_mods_workspace(stage_dir.clone(), fake_sdk, [mod_dir.clone()]) {
+            .Ok { value } => {
+                assert value.members.len() == 14u64
+                assert value.mods.len() == 1u64
+                assert value.mods[0u64].pkg_name == "ext_probe"
+                assert value.mods[0u64].member_rel == "mods/ext_probe"
+                assert fs_exists(pjoin(stage_dir, "workspace.blood"))
+                assert fs_exists(pjoin(stage_dir, "sdk/packages/sdk/lib.blood"))
+                assert !fs_exists(pjoin(stage_dir, "sdk/packages/sdk/tests.blood"))
+                assert fs_exists(pjoin(stage_dir, "mods/ext_probe/tests.blood"))
+                assert !fs_exists(pjoin(stage_dir, "mods/ext_probe/build/stale.dll"))
+                let spkg: str = fs_read_text(pjoin(stage_dir, "mods/ext_probe/package.blood")) ?? ""
+                assert spkg.contains("\"mods/ext_probe/marrow.blood\"")
+            },
+            .Err { .. } => assert false,
+        }
+        assert compute_mod_dir_blake3_hex(mod_dir).len() == 64u64
+    }
 }

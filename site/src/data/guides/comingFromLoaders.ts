@@ -17,7 +17,7 @@ export const COMING_FROM_LOADERS: DocPage[] = [
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -413,7 +413,7 @@ test "send_toggle queues payload in SimHost" {
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -711,7 +711,7 @@ marrow dev compass --game-dir ./run --slot 0`,
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -973,7 +973,7 @@ marrow install --prism 1.7.10 --dry-run`,
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -1144,7 +1144,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
@@ -1371,7 +1371,7 @@ marrow fuse ./mods -o pack.clot`,
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
       },
       {
         type: "p",
