@@ -1,11 +1,14 @@
 package com.marrow.hostcore;
 
+import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
@@ -27,6 +30,7 @@ public final class HostDiagRing {
     public static final int NO_MOD_SLOT = -1;
 
     private static final int MAX_MESSAGE_CHARS = 4096;
+    private static final int MAX_ECHOED_ERROR_CODES = 4096;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     /** Diagnostic severity level. */
@@ -159,6 +163,7 @@ public final class HostDiagRing {
     private final LongSupplier wallClockMs;
     private final LongSupplier monoClockNs;
     private final LinkedHashMap<DedupeKey, DedupeState> dedupe;
+    private final Set<String> echoedErrorCodes = new HashSet<String>();
     private int head;
     private int count;
     private long lastSeq;
@@ -245,6 +250,8 @@ public final class HostDiagRing {
         long nowNs = monoClockNs.getAsLong();
         long nowMs = wallClockMs.getAsLong();
 
+        boolean inserted;
+        boolean echoStderr = false;
         synchronized (this) {
             DedupeKey key = dedupeWindowNs > 0L ? new DedupeKey(safeCode, safeMsg) : null;
             DedupeState st = key != null ? dedupe.get(key) : null;
@@ -254,38 +261,51 @@ public final class HostDiagRing {
                 if (existing.seq == st.ringSeq) {
                     existing.suppressed++;
                 }
-                return false;
-            }
-
-            if (count == slots.length) {
-                totalDropped++;
+                inserted = false;
             } else {
-                count++;
-            }
-            long seq = ++lastSeq;
-            int idx = head;
-            Slot slot = slots[idx];
-            slot.seq = seq;
-            slot.timestampMs = nowMs;
-            slot.severity = severity;
-            slot.code = safeCode;
-            slot.modSlot = modSlot;
-            slot.message = safeMsg;
-            slot.suppressed = 0L;
-            head = (idx + 1) % slots.length;
-            totalRecorded++;
-
-            if (key != null) {
-                if (st == null) {
-                    st = new DedupeState();
-                    dedupe.put(key, st);
+                if (count == slots.length) {
+                    totalDropped++;
+                } else {
+                    count++;
                 }
-                st.windowStartNs = nowNs;
-                st.ringIdx = idx;
-                st.ringSeq = seq;
+                long seq = ++lastSeq;
+                int idx = head;
+                Slot slot = slots[idx];
+                slot.seq = seq;
+                slot.timestampMs = nowMs;
+                slot.severity = severity;
+                slot.code = safeCode;
+                slot.modSlot = modSlot;
+                slot.message = safeMsg;
+                slot.suppressed = 0L;
+                head = (idx + 1) % slots.length;
+                totalRecorded++;
+
+                if (key != null) {
+                    if (st == null) {
+                        st = new DedupeState();
+                        dedupe.put(key, st);
+                    }
+                    st.windowStartNs = nowNs;
+                    st.ringIdx = idx;
+                    st.ringSeq = seq;
+                }
+                inserted = true;
             }
-            return true;
+            if (severity == Severity.ERROR
+                && !echoedErrorCodes.contains(safeCode)
+                && echoedErrorCodes.size() < MAX_ECHOED_ERROR_CODES
+                && echoedErrorCodes.add(safeCode)) {
+                echoStderr = true;
+            }
         }
+        if (echoStderr) {
+            PrintStream err = System.err;
+            if (err != null) {
+                err.println("[Marrow ERROR] " + safeCode + ": " + toSingleLine(safeMsg));
+            }
+        }
+        return inserted;
     }
 
     /** Returns the fixed maximum number of entries retained by this ring. */
@@ -328,6 +348,7 @@ public final class HostDiagRing {
             s.suppressed = 0L;
         }
         dedupe.clear();
+        echoedErrorCodes.clear();
         head = 0;
         count = 0;
         lastSeq = 0L;
@@ -403,6 +424,28 @@ public final class HostDiagRing {
             return s;
         }
         return s.substring(0, MAX_MESSAGE_CHARS - 3) + "...";
+    }
+
+    private static String toSingleLine(String s) {
+        if (s.indexOf('\n') < 0 && s.indexOf('\r') < 0) {
+            return s;
+        }
+        int len = s.length();
+        StringBuilder sb = new StringBuilder(len);
+        boolean lastSpace = false;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c == '\r' || c == '\n') {
+                if (!lastSpace) {
+                    sb.append(' ');
+                    lastSpace = true;
+                }
+            } else {
+                sb.append(c);
+                lastSpace = false;
+            }
+        }
+        return sb.toString();
     }
 
     static void appendJsonString(StringBuilder sb, String s) {

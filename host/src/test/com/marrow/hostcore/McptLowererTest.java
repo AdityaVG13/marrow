@@ -15,6 +15,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -72,6 +78,8 @@ public final class McptLowererTest {
         testCombinedPriorityAndOrdering();
         testVesselAotPatchSetAll15Entries();
         testDiagnosticsStrictAndEdgeCases();
+        testHostDiagRingStderrEcho();
+        testLiveBootSafetyAndAuditGates();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
             + (verifier25 == null ? " (JDK < 24: skipped ClassFile.verify)" : " (JDK 24+ verified)"));
@@ -174,6 +182,10 @@ public final class McptLowererTest {
         public void populateNeighboursConditional(Map<?, ?> allStates) {
             guavaLoopCalls++;
             lastMap = allStates;
+        }
+
+        public Object setValue(Object prop, Object val) {
+            return null;
         }
     }
 
@@ -640,8 +652,34 @@ public final class McptLowererTest {
                 PatchKind.REPLACE_FIELD_TABLE)
         )));
 
+        // Without a companion reader-redirect hook, void REPLACE_FIELD_TABLE downgrades to TAIL_HOOK
+        // so legacy neighbor table fields (this.g / this.neighbors) are never left null.
+        HostDiagRing safeDiag = new HostDiagRing();
+        McptLowerer safeLowerer = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, safeDiag);
+        ClassPlan safePlan = safeLowerer.lower(owner, null);
+        checkEq(3, safePlan.hooks().size(), "safe ReplaceFieldTable -> 2 TAIL + 1 HEAD_VETO hooks");
+        checkEq(0, safePlan.headReturnVetos().size(), "safe ReplaceFieldTable -> 0 UNCONDITIONAL_VOID without reader");
+        check(hasDiag(safeDiag, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK), "tail fallback diag logged");
+
+        byte[] orig = readClassBytes(StateHolderFixture.class);
+        byte[] safePatched = safeLowerer.transform(owner, orig);
+        check(safePatched != null, "StateHolderFixture safe-patched");
+        verify25(safePatched, "StateHolderFixture-safe", Collections.<String, byte[]>emptyMap());
+        Class<?> safeCls = defineIsolated(StateHolderFixture.class.getName(), safePatched);
+        Object safeInst = safeCls.getDeclaredConstructor().newInstance();
+        TestVesselRuntime.reset();
+        Map<String, String> safeMap = Collections.singletonMap("k", "v");
+        safeCls.getMethod("populateNeighbours", Map.class).invoke(safeInst, safeMap);
+        checkEq(Integer.valueOf(1), Integer.valueOf(safeCls.getField("guavaLoopCalls").getInt(safeInst)),
+            "without reader redirect, original body runs (table not left null)");
+        check(safeCls.getField("lastMap").get(safeInst) == safeMap, "lastMap populated on safe fallback");
+        checkEq(Integer.valueOf(1), Integer.valueOf(TestVesselRuntime.installCalls.get()),
+            "helper still runs at tail");
+
+        // With explicit allowUnconditionalReplaceFieldTable = true, void REPLACE_FIELD_TABLE skips body.
         HostDiagRing diag = new HostDiagRing();
-        McptLowerer lowerer = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, diag);
+        McptLowerer lowerer = McptLowerer.compile(
+            MC_26_1_2, false, true, true, SymbolTable.identity(MC_26_1_2), table, diag);
         ClassPlan plan = lowerer.lower(owner, null);
         checkEq(1, plan.hooks().size(), "boolean ReplaceFieldTable -> 1 HEAD_VETO MethodHook");
         check(plan.hooks().get(0).point == Point.HEAD_VETO, "boolean ReplaceFieldTable point == HEAD_VETO");
@@ -649,7 +687,6 @@ public final class McptLowererTest {
         check(plan.headReturnVetos().get(0).mode == HeadReturnMode.UNCONDITIONAL_VOID, "UNCONDITIONAL_VOID mode");
         check(!hasDiag(diag, "PATCH_KIND_DEFERRED"), "no deferred");
 
-        byte[] orig = readClassBytes(StateHolderFixture.class);
         byte[] patched = lowerer.transform(owner, orig);
         check(patched != null, "StateHolderFixture patched");
         verify25(patched, "StateHolderFixture", Collections.<String, byte[]>emptyMap());
@@ -682,7 +719,24 @@ public final class McptLowererTest {
         cls.getMethod("populateNeighboursConditional", Map.class).invoke(inst, map);
         checkEq(Integer.valueOf(1), Integer.valueOf(guava.getInt(inst)), "conditional ReplaceFieldTable fell through");
 
-        // Obfuscated MVMAP resolution (dte.a(Ljava/util/Map;)V).
+        // Companion reader redirect on another method enables UNCONDITIONAL_VOID even with default compile().
+        PatchTable withReader = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(owner, "populateNeighbours", "(Ljava/util/Map;)V",
+                RUNTIME_CLASS, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(owner, "setValue", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                RUNTIME_CLASS, "lazyDataFixer", "()Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 50,
+                McptPatchReader.FLAG_NONE,
+                PatchKind.LAZY_FIELD_INIT)
+        )));
+        ClassPlan wrPlan = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), withReader, new HostDiagRing()).lower(owner, null);
+        checkEq(2, wrPlan.headReturnVetos().size(), "companion reader enables UNCONDITIONAL_VOID");
+
+        // Obfuscated MVMAP resolution (dte.a(Ljava/util/Map;)V) without setValue/trySetValue -> TAIL fallback.
         SymbolTable mv = SymbolTable.parse(buildMvmap(MC_1_21_1,
             new String[][] { { "net/minecraft/world/level/block/state/StateHolder", "dte" } },
             new String[0][],
@@ -692,15 +746,46 @@ public final class McptLowererTest {
             } }));
         PatchTable obfTable = McptPatchReader.read(buildMcpt(Collections.singletonList(
             spec("net/minecraft/world/level/block/state/StateHolder", "populateNeighbours", "(Ljava/util/Map;)V",
-                RUNTIME_CLASS, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                "com/marrow/bridge/VesselRuntime", "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
                 MC_1_21_1, MC_1_21_1, 100,
                 McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
                 PatchKind.REPLACE_FIELD_TABLE))));
         McptLowerer obfLowerer = McptLowerer.compile(MC_1_21_1, false, true, mv, obfTable, new HostDiagRing());
         check(obfLowerer.targetsClass("dte"), "obfuscated dte targeted");
         ClassPlan dtePlan = obfLowerer.lower("dte", null);
-        checkEq(1, dtePlan.headReturnVetos().size(), "dte has 1 HeadReturnVeto");
-        checkEq("a", dtePlan.headReturnVetos().get(0).methodName, "dte method mapped to a");
+        checkEq(0, dtePlan.headReturnVetos().size(), "dte without readers has 0 HeadReturnVetos");
+        checkEq(1, dtePlan.hooks().size(), "dte without readers downgraded to 1 TAIL hook");
+        check(dtePlan.hooks().get(0).point == Point.TAIL, "dte fallback hook is TAIL");
+        checkEq("a", dtePlan.hooks().get(0).methodName, "dte method mapped to a");
+
+        // When MVMAP maps setValue + trySetValue on StateHolder, UNCONDITIONAL_VOID + 2 NON_NULL_REF readers are emitted.
+        SymbolTable mvFull = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] { { "net/minecraft/world/level/block/state/StateHolder", "dte" } },
+            new String[0][],
+            new String[][] {
+                { "net/minecraft/world/level/block/state/StateHolder", "populateNeighbours", "(Ljava/util/Map;)V",
+                  "a", "(Ljava/util/Map;)V" },
+                { "net/minecraft/world/level/block/state/StateHolder", "setValue",
+                  "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                  "a", "(Lduf;Ljava/lang/Comparable;)Ljava/lang/Object;" },
+                { "net/minecraft/world/level/block/state/StateHolder", "trySetValue",
+                  "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                  "b", "(Lduf;Ljava/lang/Comparable;)Ljava/lang/Object;" }
+            }));
+        ClassPlan dteFullPlan = McptLowerer.compile(MC_1_21_1, false, true, mvFull, obfTable, new HostDiagRing())
+            .lower("dte", null);
+        checkEq(3, dteFullPlan.headReturnVetos().size(), "dte with readers gets UNCONDITIONAL_VOID + 2 NON_NULL_REF");
+        int uncond = 0;
+        int readers = 0;
+        for (HeadReturnVeto hv : dteFullPlan.headReturnVetos()) {
+            if (hv.mode == HeadReturnMode.UNCONDITIONAL_VOID && "a".equals(hv.methodName)) {
+                uncond++;
+            } else if (hv.mode == HeadReturnMode.NON_NULL_REF && "lookupNeighbour".equals(hv.helperMethod)) {
+                readers++;
+            }
+        }
+        checkEq(1, uncond, "1 UNCONDITIONAL_VOID on dte.a");
+        checkEq(2, readers, "2 NON_NULL_REF lookupNeighbour readers on dte.a/dte.b");
     }
 
     // --- Test 3: DEDUPLICATE_RETURN ---
@@ -948,6 +1033,10 @@ public final class McptLowererTest {
         TestVesselRuntime.cachedLazyFieldValue = "LAZY_STATIC_RES";
         Class<?> dfCls = defineIsolated("obf.Df", patchedDf);
         checkEq("LAZY_STATIC_RES", dfCls.getMethod("get").invoke(null), "GETSTATIC redirected on obf/Df");
+        TestVesselRuntime.cachedLazyFieldValue = null;
+        checkEq("FROM_CLINIT", dfCls.getMethod("get").invoke(null), "GETSTATIC falls through to original field on null");
+        TestVesselRuntime.cachedInstanceFieldValue = null;
+        checkEq("EAGER_INST", getInst.invoke(inst), "GETFIELD falls through to original field on null");
         checkEq("FROM_CLINIT", dfCls.getField("seenInClinit").get(null), "<clinit> GETSTATIC untouched");
         TestVesselRuntime.cachedLazyValue = "CACHED_LOOP";
         checkEq("CACHED_LOOP", dfCls.getMethod("loopBuild", int.class).invoke(null, Integer.valueOf(3)), "PC-0 loop lazy hit");
@@ -1403,6 +1492,207 @@ public final class McptLowererTest {
         check(emptyLow.transform(null, null) == null, "null transform -> null");
         check(emptyLow.lower(null, null).isEmpty(), "null lower -> EMPTY");
         check(!emptyLow.mayTransformClass("a/B"), "empty lowerer mayTransformClass false");
+    }
+
+    // --- Test 10: HostDiagRing stderr echo ---
+
+    private static void testHostDiagRingStderrEcho() {
+        PrintStream origErr = System.err;
+        ByteArrayOutputStream cap = new ByteArrayOutputStream();
+        try {
+            System.setErr(new PrintStream(cap, true, StandardCharsets.UTF_8.name()));
+            final long[] mono = new long[] { 0L };
+            HostDiagRing ring = new HostDiagRing(16, 100L, new java.util.function.LongSupplier() {
+                @Override public long getAsLong() { return 1000L; }
+            }, new java.util.function.LongSupplier() {
+                @Override public long getAsLong() { return mono[0]; }
+            });
+            ring.info("I_CODE", "ignored info");
+            ring.warn("W_CODE", "ignored warn");
+            ring.error("E_CODE", "first failure");
+            mono[0] = 1_000_000_000L; // outside dedupe window
+            ring.error("E_CODE", "second failure with different message");
+            ring.error("E_OTHER", "line1\r\nline2");
+            ring.clear();
+            ring.error("E_CODE", "after clear");
+        } catch (java.io.UnsupportedEncodingException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            System.setErr(origErr);
+        }
+        String text = new String(cap.toByteArray(), StandardCharsets.UTF_8).replace("\r\n", "\n").trim();
+        String[] lines = text.split("\n");
+        checkEq(3, lines.length, "HostDiagRing echoes first ERROR per code once (plus once after clear): " + text);
+        checkEq("[Marrow ERROR] E_CODE: first failure", lines[0], "first E_CODE echoed");
+        checkEq("[Marrow ERROR] E_OTHER: line1 line2", lines[1], "E_OTHER flattened to single line");
+        checkEq("[Marrow ERROR] E_CODE: after clear", lines[2], "E_CODE echoed again after clear");
+    }
+
+    // --- Test 11: Constructor safety, reference assignability, cache keys, headless Window, terrain dedup ---
+
+    private static void testLiveBootSafetyAndAuditGates() throws Exception {
+        // Constructor HEAD_HOOK with PASS_THIS and constructor HEAD_VETO must be rejected.
+        String owner = "com/example/CtorTarget";
+        HostDiagRing ctorDiag = new HostDiagRing();
+        PatchTable ctorBad = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(owner, "<init>", "()V",
+                RUNTIME_CLASS, "onHead", "(Ljava/lang/Object;)V",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_THIS, PatchKind.HEAD_HOOK),
+            spec(owner, "<init>", "()V",
+                RUNTIME_CLASS, "lazyBoolVeto", "()Z",
+                MC_26_1_2, MC_26_1_2, 20, McptPatchReader.FLAG_NONE, PatchKind.HEAD_VETO),
+            spec(owner, "<init>", "()V",
+                RUNTIME_CLASS, "onTail", "(Ljava/lang/Object;)V",
+                MC_26_1_2, MC_26_1_2, 30, McptPatchReader.FLAG_PASS_THIS, PatchKind.TAIL_HOOK),
+            spec(owner, "makeObj", "()Ljava/lang/Object;",
+                RUNTIME_CLASS, "internExactString", "(Ljava/lang/String;)Ljava/lang/String;",
+                MC_26_1_2, MC_26_1_2, 40, McptPatchReader.FLAG_NONE, PatchKind.DEDUPLICATE_RETURN),
+            spec(owner, "takeObj", "(Ljava/lang/Object;)V",
+                RUNTIME_CLASS, "recordOuterHead", "(Ljava/lang/Object;Ljava/lang/String;)V",
+                MC_26_1_2, MC_26_1_2, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_HOOK)
+        )));
+        McptLowerer ctorLow = McptLowerer.compile(
+            MC_26_1_2, false, false, SymbolTable.identity(MC_26_1_2), ctorBad, ctorDiag);
+        checkEq(1, ctorLow.activeEntryCount(), "only <init> TAIL_HOOK accepted");
+        checkEq(4, ctorLow.skippedCount(), "4 invalid hooks rejected (<init> HEAD/VETO + narrowing inputs)");
+        check(hasDiag(ctorDiag, McptLowerer.DIAG_INVALID_TARGET), "<init> rejections logged");
+        check(hasDiag(ctorDiag, McptLowerer.DIAG_DESC_MISMATCH), "Object -> String dedup mismatch logged");
+        check(hasDiag(ctorDiag, McptLowerer.DIAG_ARG_MISMATCH), "Object -> String head arg mismatch logged");
+
+        // Reference assignability matrix.
+        check(!McptLowerer.isInputAssignable("Ljava/lang/Object;", "Ljava/lang/String;"), "Object -> String rejected");
+        check(!McptLowerer.isInputAssignable("[I", "Ljava/lang/String;"), "[I -> String rejected");
+        check(!McptLowerer.isInputAssignable("[I", "[Ljava/lang/Object;"), "[I -> Object[] rejected");
+        check(McptLowerer.isInputAssignable("Ljava/lang/String;", "Ljava/lang/Object;"), "String -> Object allowed");
+        check(McptLowerer.isInputAssignable("[I", "Ljava/lang/Object;"), "[I -> Object allowed");
+        check(McptLowerer.isInputAssignable("[[I", "[Ljava/lang/Object;"), "int[][] -> Object[] allowed");
+        check(McptLowerer.isInputAssignable("[[Ljava/lang/String;", "[[Ljava/lang/Object;"), "String[][] -> Object[][] allowed");
+
+        // Cache keys include stage, mcVersion, headless, and dedicatedServer.
+        McptLowerer srvLow = McptLowerer.compile(MC_26_1_2, true, SymbolTable.identity(MC_26_1_2), null, null);
+        check(!ctorLow.cacheKey("A", true).equals(ctorLow.cacheKey("A", false)), "mcpt cacheKey separates headless");
+        check(!ctorLow.cacheKey("A", false).equals(srvLow.cacheKey("A", false)), "mcpt cacheKey separates server");
+        check(!Mc26PatchPlan.cacheKey("A", false, true).equals(Mc26PatchPlan.cacheKey("A", false, false)),
+            "mc26 cacheKey separates headless");
+        check(!Mc26PatchPlan.cacheKey("A", true, false).equals(Mc26PatchPlan.cacheKey("A", false, false)),
+            "mc26 cacheKey separates server");
+        check(!ctorLow.cacheKey("A", false).equals(Mc26PatchPlan.cacheKey("A", false, false)),
+            "mcpt and mc26 cacheKeys differ by stage tag");
+
+        // Mc26PatchPlan headless Window hook.
+        List<MethodHook> winHeadless = Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_WINDOW, false, true);
+        List<MethodHook> winVisible = Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_WINDOW, false, false);
+        checkEq(winVisible.size() + 1, winHeadless.size(), "Mc26PatchPlan adds 1 headless Window hook");
+        check(winHeadless.contains(Mc26PatchPlan.headlessWindowHook()), "headless Window hook present");
+        check(Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_WINDOW, true, true).isEmpty(), "server has no Window hooks");
+
+        // Optional real-JAR ClassFile.verify() for patched 1.21.1 dte and 26.1.2 StateHolder/DataFixers/Window/ChunkSectionsToRender.
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism != null && verifier25 != null) {
+            Path jar26 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("26.1.2").resolve("minecraft-26.1.2-client.jar");
+            if (Files.isRegularFile(jar26)) {
+                try (JarFile jf = new JarFile(jar26.toFile())) {
+                    PatchTable t26 = McptPatchReader.read(buildMcpt(Arrays.asList(
+                        spec("net/minecraft/world/level/block/state/StateHolder", "initializeNeighbors", "([[Ljava/lang/Object;)V",
+                            "com/marrow/bridge/VesselRuntime", "installCompactNeighborMatrix", "(Ljava/lang/Object;[[Ljava/lang/Object;)V",
+                            MC_26_1_2, MC_26_1_2, 100,
+                            McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS | McptPatchReader.FLAG_OPTIONAL,
+                            PatchKind.REPLACE_FIELD_TABLE),
+                        spec("net/minecraft/util/datafix/DataFixers", "DATA_FIXER", "Lcom/mojang/datafixers/DataFixerBuilder$Result;",
+                            "com/marrow/bridge/VesselRuntime", "lazyDataFixerResult", "()Ljava/lang/Object;",
+                            MC_26_1_2, MC_26_1_2, 50,
+                            McptPatchReader.FLAG_STATIC_TARGET | McptPatchReader.FLAG_OPTIONAL,
+                            PatchKind.LAZY_FIELD_INIT),
+                        spec("net/minecraft/client/renderer/chunk/ChunkSectionsToRender", "renderGroup",
+                            "(Lnet/minecraft/client/renderer/chunk/ChunkSectionLayerGroup;Lcom/mojang/blaze3d/textures/GpuSampler;)V",
+                            "com/marrow/bridge/MarrowBridge", "onTerrainDraw",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)Z",
+                            MC_26_1_2, MC_26_1_2, 0,
+                            McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                            PatchKind.HEAD_VETO)
+                    )));
+                    HostDiagRing d26 = new HostDiagRing();
+                    McptLowerer low26 = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), t26, d26);
+
+                    byte[] shRaw = readJarEntry(jf, "net/minecraft/world/level/block/state/StateHolder.class");
+                    byte[] shPatched = low26.transform("net/minecraft/world/level/block/state/StateHolder", shRaw);
+                    check(shPatched != null, "real 26.1.2 StateHolder patched (TAIL)");
+
+                    byte[] dfRaw = readJarEntry(jf, "net/minecraft/util/datafix/DataFixers.class");
+                    byte[] dfPatched = low26.transform("net/minecraft/util/datafix/DataFixers", dfRaw);
+                    check(dfPatched != null, "real 26.1.2 DataFixers patched (null-safe bridge)");
+                    check(new String(dfPatched, StandardCharsets.ISO_8859_1).contains("marrow$lazyGet$"),
+                        "real 26.1.2 DataFixers contains synthetic lazy-get bridge");
+
+                    byte[] winRaw = readJarEntry(jf, "com/mojang/blaze3d/platform/Window.class");
+                    byte[] winPatched = Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_WINDOW, winRaw, false, true);
+                    check(winPatched != null, "real 26.1.2 Window headless-patched");
+                    check(new String(winPatched, StandardCharsets.ISO_8859_1).contains("glfwWindowHint"),
+                        "real 26.1.2 Window contains glfwWindowHint");
+
+                    byte[] csrRaw = readJarEntry(jf, "net/minecraft/client/renderer/chunk/ChunkSectionsToRender.class");
+                    byte[] csrMc26 = Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER, csrRaw, false, false);
+                    check(csrMc26 != null, "real 26.1.2 ChunkSectionsToRender patched by Mc26PatchPlan");
+                    byte[] csrSecond = low26.transform("net/minecraft/client/renderer/chunk/ChunkSectionsToRender", csrMc26);
+                    check(csrSecond == null, "McptLowerer skips duplicate ChunkSectionsToRender.renderGroup HEAD_VETO");
+                    check(hasDiag(d26, McptLowerer.DIAG_HEAD_VETO_DEDUP), "PATCH_HEAD_VETO_DEDUP logged");
+                }
+            }
+            Path jar21 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+            if (Files.isRegularFile(jar21)) {
+                try (JarFile jf = new JarFile(jar21.toFile())) {
+                    byte[] dteRaw = readJarEntry(jf, "dte.class");
+                    SymbolTable mv21 = SymbolTable.parse(buildMvmap(MC_1_21_1,
+                        new String[][] { { "net/minecraft/world/level/block/state/StateHolder", "dte" } },
+                        new String[0][],
+                        new String[][] {
+                            { "net/minecraft/world/level/block/state/StateHolder", "populateNeighbours", "(Ljava/util/Map;)V",
+                              "a", "(Ljava/util/Map;)V" },
+                            { "net/minecraft/world/level/block/state/StateHolder", "setValue",
+                              "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                              "a", "(Lduf;Ljava/lang/Comparable;)Ljava/lang/Object;" },
+                            { "net/minecraft/world/level/block/state/StateHolder", "trySetValue",
+                              "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                              "b", "(Lduf;Ljava/lang/Comparable;)Ljava/lang/Object;" }
+                        }));
+                    PatchTable t21 = McptPatchReader.read(buildMcpt(Collections.singletonList(
+                        spec("net/minecraft/world/level/block/state/StateHolder", "populateNeighbours", "(Ljava/util/Map;)V",
+                            "com/marrow/bridge/VesselRuntime", "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                            MC_1_21_1, MC_1_21_1, 100,
+                            McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                            PatchKind.REPLACE_FIELD_TABLE))));
+                    byte[] dtePatched = McptLowerer.compile(MC_1_21_1, false, true, mv21, t21, new HostDiagRing())
+                        .transform("dte", dteRaw);
+                    check(dtePatched != null, "real 1.21.1 dte patched with reader-wired REPLACE_FIELD_TABLE");
+                    String latin = new String(dtePatched, StandardCharsets.ISO_8859_1);
+                    check(latin.contains("installCompactNeighbours") && latin.contains("lookupNeighbour"),
+                        "real 1.21.1 dte invokes installCompactNeighbours and lookupNeighbour");
+                }
+            }
+        }
+    }
+
+    private static byte[] readJarEntry(JarFile jf, String name) throws IOException {
+        JarEntry je = jf.getJarEntry(name);
+        if (je == null) {
+            throw new IOException("missing jar entry: " + name);
+        }
+        try (InputStream in = jf.getInputStream(je)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(256, (int) je.getSize()));
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
     }
 
     // --- Synthetic raw classfile builders ---

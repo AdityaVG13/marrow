@@ -15,6 +15,17 @@ priv fn v2t_budget_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
     on_net_s2c()
 }
 
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_blob_roundtrip(link: SiphonLink, total: u64, mut buf: [u8]) -> bool {
+    if !encode_siphon_link_blob(link, total, mut buf) {
+        return false
+    }
+    match decode_siphon_link_blob(buf) {
+        .Some((got, tot)) => got == link && tot == total
+        .None => false
+    }
+}
+
 priv fn v2t_whole(v: f32) -> bool {
     std.f32.is_finite(v) && v == std.f32.floor(v)
 }
@@ -160,4 +171,58 @@ test "siphon_v2_blob_codec_server_tick_net_and_hud" {
         s.tree.len() >= 3u64 && s.tree[0u64].label == "Siphon" && s.tree[1u64].label == "tick 20"
     })
     assert hud_ok
+}
+
+test "siphon_v2_codec_zero_alloc_self_link_and_saturation" {
+    let orig: SiphonLink = SiphonLink.default_vertical()
+    let buf: [u8; 48] = [0u8; 48]
+    assert v2t_budget_blob_roundtrip(orig, 12345u64, mut buf)
+    assert decode_siphon_link_blob(buf[0u64..47u64]) is .None
+
+    let bad_magic: [u8; 48] = buf
+    bad_magic[0u64] = bad_magic[0u64] ^ 1u8
+    assert decode_siphon_link_blob(bad_magic) is .None
+
+    let bad_dst_face: [u8; 48] = buf
+    bad_dst_face[33u64] = 6u8
+    assert decode_siphon_link_blob(bad_dst_face) is .None
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let item_mask: u8 = resource.kind_mask_bit(resource.ResourceKind.Item)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 11u32, 0u32)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_add_storage_port(sim, 0i32, 0i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, 0i32, 64i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+
+    // Same-block same-face self-link is a zero-transfer no-op.
+    let self_link: SiphonLink = SiphonLink {
+        dim: 0i32
+        src_x: 0i32
+        src_y: 65i32
+        src_z: 0i32
+        src_face: FACE_DOWN
+        dst_x: 0i32
+        dst_y: 65i32
+        dst_z: 0i32
+        dst_face: FACE_DOWN
+        slots_to_scan: 4u16
+        max_per_tick: 4u32
+    }
+    provide { marrow.SimHostV2(sim) } {
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 0i32, 65i32, 0i32, FACE_DOWN, iron, 8i64, false)
+        assert v2t_budget_step_link(self_link) == 0i64
+        assert marrow.WorldRead.port_slot_get(0i32, 0i32, 65i32, 0i32, FACE_DOWN, 0u16).amount == 8i64
+
+        // Cumulative moved_total saturates cleanly at u64::MAX without overflow trap.
+        assert encode_siphon_link_blob(orig, std.u64.MAX, mut buf)
+        assert marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, buf)
+        assert on_server_tick_v2() == 1i64
+        let out: [u8; 48] = [0u8; 48]
+        assert marrow.Save.load_blob(DEFAULT_SIPHON_SAVE_KEY, mut out) == 48i64
+        match decode_siphon_link_blob(out) {
+            .Some((_l, tot)) => assert tot == std.u64.MAX
+            .None => assert false
+        }
+    }
 }

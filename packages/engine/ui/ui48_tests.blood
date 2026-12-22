@@ -699,3 +699,340 @@ test "draw_text_raw unicode mode handles missing tofu gracefully without emittin
     draw_text_raw(mut ctx, "\u{00E9}\u{4E2D}", 10.0f32, 10.0f32, 1.0f32, COLOR_TEXT)
     assert ctx.inst_count == 0u32
 }
+priv fn u48_count_gl_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    tag: gl_api.GlCallTag,
+) -> u32 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u32>(s, |mut st: gl_api.MockGlState| -> u32 {
+        let n: u32 = 0u32
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == tag {
+                n += 1u32
+            }
+            i += 1u64
+        }
+        n
+    })
+}
+
+priv fn u48_clear_gl_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.call_log.clear()
+        st.name_queries.clear()
+        st.uniform_uploads.clear()
+        st.fbo_copies.clear()
+    })
+}
+
+priv fn u48_make_solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let n: u64 = w.to_u64() * h.to_u64() * 4u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        out.push_byte(a)
+        i += 4u64
+    }
+    out.into_vec()
+}
+
+test "init_gpu_gl and flush_gpu_gl run 48B pipeline with zero per-frame uniform string lookups and over 64 clips" {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    // Pre-register uniform locations for the first compiled program (handle 1).
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uViewport", 10i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uFontArray", 11i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uKit", 12i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uItemArray", 13i32)
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let ctx: UiContext = UiContext.new()
+        assert !ctx.use_48b_gpu
+        assert !ctx.gpu_ready
+
+        init_gpu_gl(mut ctx)
+        assert ctx.gpu_ready
+        assert ctx.use_48b_gpu
+        assert ctx.prog == 1u32
+        assert ctx.vao != 0u32 && ctx.vbo != 0u32
+        assert ctx.font_array_tex != 0u32
+        assert ctx.font_array_w == FONT_ATLAS_W && ctx.font_array_h == FONT_ATLAS_H
+        assert ctx.font_array_layers == 1i32
+        assert ctx.loc_viewport == 10i32
+        assert ctx.loc_font_array == 11i32
+        assert ctx.loc_kit == 12i32
+        assert ctx.loc_item_array == 13i32
+
+        // Link-time contract: CreateUiVao48 (no 40B CreateUiVao), CreateTex2dArray for font,
+        // 4 cached query_uniform_loc calls, 3 uniform_1iv sampler bindings, 0 uniform_1i.
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.CreateUiVao48) == 1u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.CreateUiVao) == 0u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.CreateTex2dArray) == 1u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 1u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.QueryUniformLoc) == 4u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.Uniform1iv) == 3u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.Uniform1i) == 0u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.BindTex2d) == 0u32
+
+        // Verify sampler unit values (0, 1, 2) bound at link time.
+        let samplers_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            st.uniform_uploads.len() == 3u64
+                && st.uniform_uploads[0u64].loc == 11i32 && st.uniform_uploads[0u64].ints[0u64] == 0i32
+                && st.uniform_uploads[1u64].loc == 12i32 && st.uniform_uploads[1u64].ints[0u64] == 1i32
+                && st.uniform_uploads[2u64].loc == 13i32 && st.uniform_uploads[2u64].ints[0u64] == 2i32
+        })
+        assert samplers_ok
+
+        // Bind an external 1024x1024x8 item array handle.
+        let ext_item_arr: u32 = gl_api.GlDispatch.create_tex2d_array(
+            1024i32,
+            1024i32,
+            8i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        assert ext_item_arr != 0u32
+        set_item_array_tex(mut ctx, ext_item_arr, 1u32)
+
+        // Run 3 consecutive frames with 80 distinct sibling scissor clips (> 64 and > 32 legacy cap).
+        let frame: u32 = 0u32
+        while frame < 3u32 {
+            u48_clear_gl_log(s)
+            begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            let ci: u32 = 0u32
+            while ci < 80u32 {
+                let fx: f32 = (ci * 10u32).to_f32()
+                let fy: f32 = (ci * 5u32).to_f32()
+                let _ = push_clip(mut ctx, marrow.rect(fx, fy, 40.0f32, 30.0f32))
+                rect_fill(mut ctx, marrow.rect(fx + 2.0f32, fy + 2.0f32, 20.0f32, 16.0f32), COLOR_CRIMSON, 0u8)
+                pop_clip(mut ctx)
+                ci += 1u32
+            }
+            // Dead 40-byte per-layer buffers are NOT populated while use_48b_gpu is true.
+            assert ctx.layer_base.len() == 0u64
+            assert ctx.layer_base_48.len() == 80u64 * UI_INSTANCE_48_BYTES
+
+            flush_gpu_gl(mut ctx)
+            assert ctx.inst_count_48 == 80u32
+            assert ctx.inst_count == 80u32
+            assert ctx.inst_bytes_48.len() == 80u64 * UI_INSTANCE_48_BYTES
+            assert ctx.last_uploaded_bytes_48 == 80u64 * UI_INSTANCE_48_BYTES
+            assert ctx.last_bound_font_array_tex == ctx.font_array_tex
+            assert ctx.last_bound_item_array_tex == ext_item_arr
+
+            // Check the 80 distinct inline scissor bounds survived (no 32-clip collapse).
+            let raw48: [u8] = ctx.inst_bytes_48.view_of()
+            assert u48_clip_at(raw48, 0u64) == (0u16, 0u16, 40u16, 30u16)
+            assert u48_clip_at(raw48, 35u64) == (350u16, 175u16, 390u16, 205u16)
+            assert u48_clip_at(raw48, 79u64) == (790u16, 395u16, 830u16, 425u16)
+
+            // Zero per-frame string uniform lookups and zero legacy 40B draws.
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.QueryUniformLoc) == 0u32
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.Uniform1i) == 0u32
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.Uniform4f) == 0u32
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.DrawUiInstanced) == 0u32
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.Uniform4fv) == 1u32
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.UpdateBuffer) == 1u32
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.MultiDrawArraysFallback) == 1u32
+            // Only uKit (unit 1, GL_TEXTURE_2D) is passed to bind_tex2d; never GL_TEXTURE_2D_ARRAY handles.
+            assert u48_count_gl_tag(s, gl_api.GlCallTag.BindTex2d) == 1u32
+
+            let vp_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+                st.uniform_uploads.len() == 1u64
+                    && st.uniform_uploads[0u64].loc == 10i32
+                    && u48_approx(st.uniform_uploads[0u64].floats[0u64], 1280.0f32, 0.001f32)
+                    && u48_approx(st.uniform_uploads[0u64].floats[1u64], 720.0f32, 0.001f32)
+                    && u48_approx(st.uniform_uploads[0u64].floats[2u64], 2.0f32, 0.001f32)
+            })
+            assert vp_ok
+            frame += 1u32
+        }
+
+        // Empty frame skips upload and draw.
+        u48_clear_gl_log(s)
+        begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        flush_gpu_gl(mut ctx)
+        assert ctx.last_uploaded_bytes_48 == 0u64
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.UpdateBuffer) == 0u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.MultiDrawArraysFallback) == 0u32
+
+        // destroy_gpu_gl releases owned resources without deleting external ext_item_arr.
+        destroy_gpu_gl(mut ctx)
+        assert !ctx.gpu_ready && !ctx.use_48b_gpu
+        assert ctx.font_array_tex == 0u32 && ctx.item_array_tex == 0u32
+        assert ctx.loc_viewport == UI_UNIFORM_ABSENT
+        assert gl_api.mock_gl_live_count(s) == 1u64
+        gl_api.GlDispatch.delete_tex2d(ext_item_arr)
+    }
+    assert gl_api.mock_gl_draw_count(s) == 3u64
+    assert gl_api.mock_gl_live_count(s) == 0u64
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "init_gpu_gl rolls back cleanly on allocation failure and grows 48B VBO past initial capacity" {
+    // 1. Failing the first allocation (program) leaves 0 live handles.
+    let sf: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    gl_api.mock_gl_fail_next_alloc(sf)
+    provide { gl_api.MockGlDispatch(sf) } {
+        let cf: UiContext = UiContext.new()
+        init_gpu_gl(mut cf)
+        assert !cf.gpu_ready && !cf.use_48b_gpu
+    }
+    assert gl_api.mock_gl_live_count(sf) == 0u64
+    assert gl_api.mock_gl_is_clean(sf)
+    gl_api.mock_gl_close(move sf)
+
+    // 2. Growing VBO past UI_48_INITIAL_INST_CAP (1638 -> 1700 quads) and transitioning
+    // from legacy ascii.png layer 0 to Unicode 512x512x32 + legacy 2D item atlas mirror.
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let ctx: UiContext = UiContext.new()
+        // Pre-stage a legacy 128x128 ascii.png (cell 8 -> 128x64 sheet) before init_gpu_gl.
+        let ascii: Vec<u8> = u48_make_solid_rgba(128u32, 128u32, 255u8, 255u8, 255u8, 255u8)
+        assert load_mc_font_ascii(mut ctx, ascii.view_of(), 128u32, 128u32)
+
+        init_gpu_gl(mut ctx)
+        assert ctx.gpu_ready && ctx.font_array_layers == 1i32
+
+        // Patch a legacy nonlatin sub-rect after init: must use UploadTex2dArrayLayer, never SubTex2d.
+        let nonlatin: Vec<u8> = u48_make_solid_rgba(128u32, 72u32, 255u8, 255u8, 255u8, 255u8)
+        assert load_mc_font_nonlatin(mut ctx, nonlatin.view_of(), 128u32, 72u32)
+        u48_clear_gl_log(s)
+
+        // Bind a legacy external GL_TEXTURE_2D item atlas via set_item_tex.
+        let legacy_2d: u32 = gl_api.GlDispatch.create_tex2d(
+            1024i32,
+            1024i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        set_item_tex(mut ctx, legacy_2d, 1u32)
+
+        begin_frame(mut ctx, 1920i32, 1080i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let qi: u32 = 0u32
+        while qi < 1700u32 {
+            rect_fill(mut ctx, marrow.rect((qi % 100u32).to_f32(), (qi / 100u32).to_f32(), 4.0f32, 4.0f32), COLOR_HEALTHY, 0u8)
+            qi += 1u32
+        }
+        flush_gpu_gl(mut ctx)
+        assert ctx.inst_count_48 == 1700u32
+        assert ctx.last_uploaded_bytes_48 == 1700u64 * UI_INSTANCE_48_BYTES
+        assert ctx.vbo_inst_cap >= 1700u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.CreateUiVao48) == 1u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 1u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.SubTex2d) == 0u32
+        // Legacy 2D item atlas copied into layer 0 of an owned GL_TEXTURE_2D_ARRAY via FBO copy.
+        assert ctx.item_array_owned && ctx.item_array_tex != 0u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.CopyFboToTex2dArrayLayer) == 1u32
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 0u32
+
+        // Flip to Unicode atlas with pages on layers 0 and 1.
+        let big: Vec<u8> = u48_make_solid_rgba(300u32, 300u32, 255u8, 255u8, 255u8, 255u8)
+        let r0: Result<font.GlyphEntry, font.McFontError> = try font.pack_glyph_rgba(mut ctx.font_bridge.system.atlas, 0x0041u32, 300u16, 300u16, 8i16, 8u16, big.view_of())
+        let r1: Result<font.GlyphEntry, font.McFontError> = try font.pack_glyph_rgba(mut ctx.font_bridge.system.atlas, 0x4E2Du32, 300u16, 300u16, 8i16, 8u16, big.view_of())
+        assert r0 is .Ok(_)
+        assert r1 is .Ok(_)
+        ctx.use_unicode_atlas = true
+        u48_clear_gl_log(s)
+        begin_frame(mut ctx, 1920i32, 1080i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, 8.0f32, 8.0f32), COLOR_TEXT, 0u8)
+        flush_gpu_gl(mut ctx)
+        assert ctx.font_array_w == 512i32 && ctx.font_array_h == 512i32
+        assert ctx.font_array_layers == FONT_BRIDGE_MAX_PAGES.to_i32()
+        assert u48_count_gl_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 2u32
+        assert font_dirty_mask(ctx.font_bridge) == 0u32
+
+        destroy_gpu_gl(mut ctx)
+        // External legacy_2d remains alive; caller deletes it.
+        assert gl_api.mock_gl_live_count(s) == 1u64
+        gl_api.GlDispatch.delete_tex2d(legacy_2d)
+    }
+    assert gl_api.mock_gl_live_count(s) == 0u64
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "multi-layer item icon registry supports over 500 icons across 8 layers without a 128 cap" {
+    assert UI_PRELOAD_MAX_ICONS == 2048u32
+    assert UI_ICON_ARRAY_LAYERS == 8u32
+
+    let ctx: UiContext = UiContext.new()
+    // Key 0 is ignored.
+    register_item_icon_uv_layer(mut ctx, 0u64, 0u8, 0u16, 0u16, 4096u16, 4096u16)
+    assert item_icon_uv_count(ctx) == 0u64
+
+    // Register 600 distinct icons spread across all 8 layers (well above the old 128 and 256 caps).
+    let i: u64 = 0u64
+    while i < 600u64 {
+        let key: u64 = 10_000u64 + i
+        let layer: u8 = (i % 8u64).to_u8()
+        let col: u32 = ((i / 8u64) % 16u64).to_u32()
+        let row: u32 = ((i / 128u64) % 16u64).to_u32()
+        let u0: u16 = (col * 4096u32).to_u16()
+        let v0: u16 = (row * 4096u32).to_u16()
+        let u1_raw: u32 = (col + 1u32) * 4096u32
+        let v1_raw: u32 = (row + 1u32) * 4096u32
+        let u1: u16 = if u1_raw >= 65_535u32 { 65_535u16 } else { u1_raw.to_u16() }
+        let v1: u16 = if v1_raw >= 65_535u32 { 65_535u16 } else { v1_raw.to_u16() }
+        register_item_icon_uv_layer(mut ctx, key, layer, u0, v0, u1, v1)
+        i += 1u64
+    }
+    assert item_icon_uv_count(ctx) == 600u64
+
+    // Verify draw_item_icon_uv_layer emits exact tex_layer and UVs across all 600 icons,
+    // plus deduplicates missing keys and exposes them via drain_missing_icons.
+    begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let j: u64 = 0u64
+    while j < 600u64 {
+        let hit: bool = draw_item_icon_uv_layer(
+            mut ctx,
+            10_000u64 + j,
+            0xFFFF_FFFFu32,
+            marrow.rect((j % 40u64).to_f32() * 18.0f32, (j / 40u64).to_f32() * 18.0f32, 16.0f32, 16.0f32),
+        )
+        assert hit
+        j += 1u64
+    }
+    assert !draw_item_icon_uv_layer(mut ctx, 0xDEADu64, 0xFFFF_FFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+    assert !draw_item_icon_uv_layer(mut ctx, 0xDEADu64, 0xFFFF_FFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+    assert !draw_item_icon_uv_layer(mut ctx, 0xBEEFu64, 0xFFFF_FFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+    assert !draw_item_icon_uv_layer(mut ctx, 0u64, 0xFFFF_FFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+
+    let drained: Vec<u64> = drain_missing_icons(mut ctx)
+    assert drained.len() == 2u64
+    assert drained[0u64] == 0xDEADu64 && drained[1u64] == 0xBEEFu64
+    assert drain_missing_icons(mut ctx).len() == 0u64
+
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 600u32
+    let raw48: [u8] = ctx.inst_bytes_48.view_of()
+    let k: u64 = 0u64
+    while k < 600u64 {
+        assert u48_flags_at(raw48, k) == FLAG_ITEM_TEX
+        assert u48_tex_layer_at(raw48, k) == (k % 8u64).to_u8()
+        k += 1u64
+    }
+
+    // Bumping item_sheet_gen via set_item_array_tex invalidates cached entries.
+    set_item_array_tex(mut ctx, 55u32, 2u32)
+    assert item_icon_uv_count(ctx) == 0u64
+    assert lookup_item_icon_uv_layer(ctx, 10_000u64) is .None
+
+    // Bumping via legacy set_item_tex also invalidates icon_uv_layers.
+    register_item_icon_uv_layer(mut ctx, 77u64, 3u8, 0u16, 0u16, 4096u16, 4096u16)
+    assert item_icon_uv_count(ctx) == 1u64
+    set_item_tex(mut ctx, 88u32, 3u32)
+    assert item_icon_uv_count(ctx) == 0u64
+    assert lookup_item_icon_uv_layer(ctx, 77u64) is .None
+}

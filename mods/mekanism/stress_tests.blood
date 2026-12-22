@@ -1362,3 +1362,107 @@ test "mek_stress_steady_tick_zero_alloc_and_boundary_guards" {
     let r_roam: RobitFollowResult = step_robit_follow(mut rob, 30.0f64, 64.0f64, 0.0f64, 10u32)
     assert r_roam.action is .Idle && r_roam.energy_drained == 0i64 && r_roam.distance_moved == 0.0f64
 }
+test "mek_stress_all_35_screens_open_render_reach_evict_churn" {
+    let refs: [MekScreenRef; 35] = mek_all_screen_refs()
+    let vws: [i32; 4] = [320i32, 640i32, 854i32, 1280i32]
+    let vhs: [i32; 4] = [240i32, 360i32, 480i32, 720i32]
+    let digests: [u64; 2] = [0u64; 2]
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let st: MekModState = MekModState.with_demo()
+        let d: u64 = 0x1357_9BDF_2468_ACE0u64
+        let si: u64 = 0u64
+        while si < 35u64 {
+            let scr: MekScreenRef = refs[si]
+            assert open_screen_ref(mut st, 1u64, scr, 0i32, 0i32, 64i32, 0i32)
+            assert mek_check_session_reach(st, 1u64, 0i32, 0.5f64, 64.5f64, 0.5f64) == net.SessionErr.Ok
+            if scr != .Ext(.PortableTeleporter) {
+                assert mek_check_session_reach(st, 1u64, 0i32, 100.0f64, 64.5f64, 0.5f64) == net.SessionErr.OutOfReach
+            }
+            let vi: u64 = si % 4u64
+            st.dark = (si % 2u64) == 1u64
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut ctx, vws[vi], vhs[vi], 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
+            on_hud_2d(mut st, mut ctx)
+            let (d2, _cnt): (u64, u64) = mst_assert_hud_sharp(mut ctx, d, 10u32)
+            d = d2
+            let bw: net.BitWriter = net.BitWriter.new()
+            let enc: u32 = mek_encode_active_sync(mut st, true, mut bw)
+            assert enc > 0u32
+            close_screen(mut st)
+            si += 1u64
+        }
+        assert net.ScreenSessionTable.len(st.sessions) == 0u64
+        assert st.session_anchors.len() == 0u64
+        digests[pass] = d
+        pass += 1u64
+    }
+    assert digests[0u64] == digests[1u64]
+
+    // 16-player concurrent watcher churn and break eviction on placed block.
+    let st: MekModState = MekModState.new()
+    assert on_block_place(mut st, "formulaic_assemblicator", 0i32, 12i32, 64i32, -8i32)
+    let p: u64 = 1u64
+    while p <= 16u64 {
+        assert on_block_interact_ex(mut st, p, 0i32, 12.5f64, 65.0f64, -7.5f64, 0i32, 12i32, 64i32, -8i32) == .Some(.Ext(.FormulaicAssemblicator))
+        p += 1u64
+    }
+    assert net.ScreenSessionTable.len(st.sessions) == 16u64
+    let _: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 12i32, 64i32, -8i32)
+    assert net.ScreenSessionTable.len(st.sessions) == 0u64
+    assert st.session_anchors.len() == 0u64
+    assert st.active_screen == .None
+}
+
+priv fn mst_run_live_scenario() -> (u64, i64, i64, i64, u64) {
+    let live: MekLiveState = MekLiveState.new()
+    assert MekLiveState.place_block(mut live, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    let _: i64 = insert_block_energy(mut live.state, 0i32, 0i32, 64i32, 0i32, 4_000i64)
+    assert MekLiveState.wrap_cardboard_box(mut live, 0i32, 0i32, 64i32, 0i32)
+    assert MekLiveState.unwrap_cardboard_box(mut live, 0i32, 0i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "chargepad", 0i32, 4i32, 64i32, 0i32)
+    let cp: ChargepadState = live.state.chargepads[0u64]
+    let _: i64 = ChargepadState.insert_energy(mut cp, 20_000i64)
+    live.state.chargepads[0u64] = cp
+    let .Some(ridx) = MekLiveState.spawn_robit_pure(mut live, 0i32, 4i32, 64i32, 0i32, ai.EntityId { bits: 901u64 }, 5_000i64) else {
+        assert false
+        return (0u64, 0i64, 0i64, 0i64, 0u64)
+    }
+    live.state.player_suit = MekaSuitRig.full_charged()
+    let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_CHEST], MEKASUIT_MOD_GRAVITATIONAL_MODULATING, 1u8)
+    let _: i64 = MekaToolState.charge(mut live.state.player_tool, MEKATOOL_BASE_ENERGY_CAP)
+    let _: u8 = MekaToolState.install_module(mut live.state.player_tool, TELEPORTATION, 1u8)
+    let _: MekaToolTeleportResult = MekLiveState.tool_teleport(mut live, 0.0f64, 64.0f64, 0.0f64, 8.0f64, 64.0f64, 0.0f64)
+    let t: u32 = 0u32
+    while t < 50u32 {
+        let _: u64 = MekLiveState.tick_server(mut live)
+        let _: MekaSuitTickResult = MekLiveState.step_mekasuit(mut live, mek_default_suit_input())
+        t += 1u32
+    }
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let sample: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
+    let _: u32 = mek_chunk_gen_veins(MST_SEED, 0i32, 1i32, 1i32, mut sample)
+    let tgt: MekOrePlacementBlock = sample[0u64]
+    let ores: u32 = provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, tgt.x, tgt.y, tgt.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, tgt.x + 1i32, tgt.y, tgt.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, tgt.x - 1i32, tgt.y, tgt.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, tgt.x, tgt.y + 1i32, tgt.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, tgt.x, tgt.y - 1i32, tgt.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, tgt.x, tgt.y, tgt.z + 1i32, 1001u32)
+        marrow.WorldWrite.set_block(0i32, tgt.x, tgt.y, tgt.z - 1i32, 1001u32)
+        MekLiveState.chunk_gen(mut live, MST_SEED, 0i32, 1i32, 1i32, 1001u32, 1002u32)
+    }
+    (live.state.tick, live.state.energy_cubes.cubes[0u64].energy, live.state.robits[ridx].energy, live.state.player_tool.energy, ores.to_u64())
+}
+
+test "mek_stress_live_hooks_robit_suit_tool_chunkgen_determinism" {
+    let a: (u64, i64, i64, i64, u64) = mst_run_live_scenario()
+    let b: (u64, i64, i64, i64, u64) = mst_run_live_scenario()
+    assert a.0 == 50u64 && a.0 == b.0
+    assert a.1 == energy_cube_rate(.Basic) && a.1 == b.1
+    assert a.2 > 5_000i64 && a.2 == b.2
+    assert a.3 < MEKATOOL_BASE_ENERGY_CAP && a.3 == b.3
+    assert a.4 >= 1u64 && a.4 == b.4
+}

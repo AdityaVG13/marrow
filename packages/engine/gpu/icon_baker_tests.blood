@@ -1109,3 +1109,145 @@ test "IconBaker bake_into_array_slot_gpu_copy copies 64x64 tiles via copy_fbo_to
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+test "IconBaker drain_and_bake_budget_gpu enforces 4-per-frame cap, uses copy_fbo_to_tex2d_array_layer, and falls back to missingno only when absent" {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let baker: IconBaker = IconBaker.new()
+        let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+        let empty_mmdl: [u8; 0] = []
+        let out: [BakedIconResult; 6] = [
+            BakedIconResult.empty(),
+            BakedIconResult.empty(),
+            BakedIconResult.empty(),
+            BakedIconResult.empty(),
+            BakedIconResult.empty(),
+            BakedIconResult.empty(),
+        ]
+        let uv: [f32; 4] = [0.0f32, 0.0f32, 0.0625f32, 0.0625f32]
+        assert baker.enqueue(101u64, IconBakeJob.uniform_cube(1u32, uv, 0xFFFF_FFFFu32))
+        assert baker.enqueue(102u64, IconBakeJob.flat(2u32, uv, 0xFFFF_FFFFu32))
+        assert baker.enqueue(103u64, IconBakeJob.missing(3u32))
+        assert baker.enqueue(104u64, IconBakeJob.uniform_cube(4u32, uv, 0xFFFF_FFFFu32))
+        assert baker.enqueue(105u64, IconBakeJob.missing(5u32))
+        assert baker.enqueue_visible(201u64, IconBakeJob.uniform_cube(6u32, uv, 0xFFFF_FFFFu32))
+        assert baker.pending_count() == 6u32
+
+        // Unready baker/atlas does not drain the queue.
+        assert baker.drain_and_bake_budget_gpu(mut atlas, 1u32, empty_mmdl, mut out) == 0u32
+        assert baker.pending_count() == 6u32
+
+        assert baker.init_gpu()
+        assert atlas.init_gpu()
+        let src_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            256i32,
+            256i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+
+        // Build a minimal 1-model 1-quad MMDL buffer for key 105 (so even a missing job uses MMDL).
+        let mmdl: [u8; 72] = [0u8; 72]
+        wire.put_u32_le(mut mmdl, 0u64, ICON_MMDL_MAGIC)
+        wire.put_u32_le(mut mmdl, 4u64, 1u32)
+        wire.put_u32_le(mut mmdl, 8u64, 1u32)
+        wire.put_u32_le(mut mmdl, 12u64, 40u32)
+        wire.put_u64_le(mut mmdl, 16u64, 105u64)
+        wire.put_u32_le(mut mmdl, 24u64, 0u32)
+        wire.put_u16_le(mut mmdl, 32u64, 1u16)
+        assert write_mmdl_quad_le(mut mmdl, 40u64, ib_test_make_mmdl_up_quad())
+
+        // Even if frame_budget is raised above MAX_BAKES_PER_FRAME, drain caps at 4.
+        baker.frame_budget = 10u32
+        let n1: u32 = baker.drain_and_bake_budget_gpu(mut atlas, src_tex, mmdl, mut out)
+        assert n1 == MAX_BAKES_PER_FRAME
+        assert baker.pending_count() == 2u32
+        // Visible 201 runs first, then 101 (cube), 102 (flat), 103 (missing -> missingno).
+        assert out[0u64].key == 201u64 && out[0u64].gpu_copied && !out[0u64].was_missing
+        assert out[1u64].key == 101u64 && out[1u64].gpu_copied && !out[1u64].was_missing
+        assert out[2u64].key == 102u64 && out[2u64].gpu_copied && !out[2u64].was_missing
+        assert out[3u64].key == 103u64 && !out[3u64].gpu_copied && out[3u64].was_missing
+        assert baker.last_baked_was_missing
+        assert atlas.is_layer_dirty(out[3u64].entry.layer)
+        assert ib_test_count_tag(s, gl_api.GlCallTag.CopyFboToTex2dArrayLayer) == 3u32
+        assert ib_test_count_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 0u32
+
+        // Frame 2 drains remaining 2 keys (104 cube + 105 MMDL even though its job was missing).
+        baker.frame_budget = MAX_BAKES_PER_FRAME
+        baker.begin_frame()
+        let n2: u32 = baker.drain_and_bake_budget_gpu(mut atlas, src_tex, mmdl, mut out)
+        assert n2 == 2u32
+        assert baker.pending_count() == 0u32
+        assert out[0u64].key == 104u64 && out[0u64].gpu_copied && !out[0u64].was_missing
+        assert out[1u64].key == 105u64 && out[1u64].gpu_copied && !out[1u64].was_missing
+        assert ib_test_count_tag(s, gl_api.GlCallTag.CopyFboToTex2dArrayLayer) == 5u32
+        assert ib_test_count_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 0u32
+
+        // Directly copied slots were marked baked; only missing slot 103 remains pending in atlas.
+        let pending_out: [(u16, u64); 8] = [(0u16, 0u64); 8]
+        let drained_atlas: u32 = atlas.drain_bake_queue_u16(mut pending_out)
+        assert drained_atlas == 1u32 && pending_out[0u64].1 == 103u64
+
+        gl_api.GlDispatch.delete_tex2d(src_tex)
+        baker.destroy_gpu()
+        atlas.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "HudFbo begin_if_dirty and end_and_composite skip clean redraws and recapture on dirty, resize, or invalidate" {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let hud: HudFbo = HudFbo.new()
+
+        // Invalid dimensions return false without allocating or compositing.
+        assert !hud.begin_if_dirty(0i32, 720i32, 1u32, 0u64, 0u64)
+        assert !hud.begin_if_dirty(8193i32, 8192i32, 1u32, 0u64, 0u64)
+        assert !hud.end_and_composite(false, 0u32, 1280i32, 720i32)
+        assert gl_api.mock_gl_live_count(s) == 0u64
+
+        // Cold start captures and composites onto FBO 0.
+        let r0: bool = hud.begin_if_dirty(1280i32, 720i32, 0u32, 0u64, 50_000_000u64)
+        assert r0 && hud.ready && !hud.valid_contents
+        assert hud.end_and_composite(r0, 0u32, 1280i32, 720i32)
+        assert hud.valid_contents && hud.redraws == 1u64 && hud.blits == 1u64 && hud.recreates == 1u64
+
+        // Clean frame within refresh cadence skips redraw and composites cached FBO.
+        let r1: bool = hud.begin_if_dirty(1280i32, 720i32, 0u32, 10_000_000u64, 50_000_000u64)
+        assert !r1
+        assert hud.end_and_composite(r1, 0u32, 1280i32, 720i32)
+        assert hud.redraws == 1u64 && hud.blits == 2u64
+
+        // Dirty mask triggers recapture.
+        let r2: bool = hud.begin_if_dirty(1280i32, 720i32, 1u32, 10_000_000u64, 50_000_000u64)
+        assert r2
+        assert hud.end_and_composite(r2, 0u32, 1280i32, 720i32)
+        assert hud.redraws == 2u64 && hud.blits == 3u64
+
+        // Explicit invalidate triggers recapture even with dirty_mask == 0 and elapsed == 0.
+        hud.invalidate()
+        let r3: bool = hud.begin_if_dirty(1280i32, 720i32, 0u32, 0u64, 0u64)
+        assert r3
+        assert hud.end_and_composite(r3, 0u32, 1280i32, 720i32)
+        assert hud.redraws == 3u64 && hud.blits == 4u64
+
+        // Resize recreates FBO and triggers recapture.
+        let r4: bool = hud.begin_if_dirty(1920i32, 1080i32, 0u32, 0u64, 0u64)
+        assert r4 && hud.width == 1920i32 && hud.height == 1080i32
+        assert hud.end_and_composite(r4, 0u32, 1920i32, 1080i32)
+        assert hud.redraws == 4u64 && hud.blits == 5u64 && hud.recreates == 2u64
+
+        // Self-blit onto h.fbo is rejected.
+        assert !hud.end_and_composite(false, hud.fbo, 1920i32, 1080i32)
+
+        hud.destroy_gpu()
+    }
+    assert gl_api.mock_gl_live_count(s) == 0u64
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

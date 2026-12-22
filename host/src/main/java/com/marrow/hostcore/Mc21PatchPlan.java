@@ -94,10 +94,6 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_DATA_FIXERS = "net/minecraft/util/datafix/DataFixers";
     public static final String MOJANG_STATE_HOLDER = "net/minecraft/world/level/block/state/StateHolder";
 
-    private static final String DFU_RESULT = "com/mojang/datafixers/DataFixerBuilder$Result";
-    private static final String DFU_RESULT_DESC = "L" + DFU_RESULT + ";";
-    private static final String COMP_FUTURE_DESC = "Ljava/util/concurrent/CompletableFuture;";
-
     private static final String DESC_MINECRAFT_INIT = "(L" + MOJANG_GAME_CONFIG + ";)V";
     private static final String DESC_RENDER_LEVEL =
         "(L" + MOJANG_DELTA_TRACKER + ";ZL" + MOJANG_CAMERA + ";L" + MOJANG_GAME_RENDERER
@@ -128,11 +124,6 @@ public final class Mc21PatchPlan {
         "(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V";
     private static final String DESC_MODEL_APPLY =
         "(L" + MOJANG_MODEL_MANAGER_RELOAD_STATE + ";L" + MOJANG_PROFILER_FILLER + ";)V";
-    private static final String DESC_DFU_CREATE = "()" + DFU_RESULT_DESC;
-    private static final String DESC_DFU_OPTIMIZE = "(Ljava/util/Set;)" + COMP_FUTURE_DESC;
-    private static final String DESC_DFU_RESULT_OPTIMIZE =
-        "(Ljava/util/Set;Ljava/util/concurrent/Executor;)" + COMP_FUTURE_DESC;
-    private static final String DESC_POPULATE_NEIGHBOURS = "(Ljava/util/Map;)V";
     private static final String DESC_FOG_SETUP_COLOR =
         "(L" + MOJANG_CAMERA + ";FL" + MOJANG_CLIENT_LEVEL + ";IF)V";
 
@@ -315,6 +306,13 @@ public final class Mc21PatchPlan {
         public long skippedCount() { return skippedCount.get(); }
         public long errorCount() { return errorCount.get(); }
 
+        /** Returns the stage- and mode-scoped {@link TransformCache} key for {@code className}. */
+        public String cacheKey(String className) {
+            return "mc21|h=" + (plan.headless ? '1' : '0')
+                + "|s=" + (plan.dedicatedServer ? '1' : '0')
+                + '|' + className;
+        }
+
         @Override
         public byte[] transform(
             ClassLoader loader,
@@ -331,8 +329,9 @@ public final class Mc21PatchPlan {
                 return null;
             }
             try {
+                String key = cache != null ? cacheKey(className) : null;
                 if (cache != null) {
-                    byte[] cached = cache.get(className, classfileBuffer);
+                    byte[] cached = cache.get(key, classfileBuffer);
                     if (cached != null) {
                         transformedCount.incrementAndGet();
                         return cached;
@@ -344,7 +343,7 @@ public final class Mc21PatchPlan {
                     return null;
                 }
                 if (cache != null) {
-                    cache.put(className, classfileBuffer, patched);
+                    cache.put(key, classfileBuffer, patched);
                 }
                 transformedCount.incrementAndGet();
                 return patched;
@@ -552,19 +551,10 @@ public final class Mc21PatchPlan {
         b.head(true, false, MOJANG_BUILT_IN_REGISTRIES, "freeze", "()V",
             BRIDGE_CLASS, "onRegisterContent", "(I)V", MC_VER_ARG);
 
-        // 13. Vessel AOT hooks: ModelManager, DataFixers (createFixerUpper + optimize), StateHolder.
+        // 13. Vessel AOT hooks: ModelManager (DataFixers and StateHolder belong strictly in MCPT1 / McptLowerer
+        // so vessel.mcpt and vanilla-parity profiles control them without double-patching).
         b.tail(false, true, MOJANG_MODEL_MANAGER, "apply", DESC_MODEL_APPLY,
             VESSEL_RUNTIME_CLASS, "endReload", "()V");
-        b.redirectInvokeInClinitMapped(false, false, MOJANG_DATA_FIXERS,
-            MOJANG_DATA_FIXERS, "createFixerUpper", DESC_DFU_CREATE,
-            VESSEL_RUNTIME_CLASS, "lazyDataFixer", "()Ljava/lang/Object;");
-        b.redirectInvokeRaw(false, false, MOJANG_DATA_FIXERS, "optimize", DESC_DFU_OPTIMIZE,
-            DFU_RESULT, "optimize", DESC_DFU_RESULT_OPTIMIZE,
-            VESSEL_RUNTIME_CLASS, "deferDataFixerOptimize",
-            "(Ljava/lang/Object;Ljava/util/Set;Ljava/util/concurrent/Executor;)" + COMP_FUTURE_DESC);
-        b.tail(false, false, MOJANG_STATE_HOLDER, "populateNeighbours", DESC_POPULATE_NEIGHBOURS,
-            VESSEL_RUNTIME_CLASS, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
-            Arg.ALOAD_0, Arg.ALOAD_1);
 
         return b.build(headless);
     }
@@ -777,51 +767,6 @@ public final class Mc21PatchPlan {
                         rm.runtimeName, rm.runtimeDesc,
                         matchOwner, matchName, matchDesc,
                         targetOwner, targetName, targetDesc, args));
-            }
-        }
-
-        void redirectInvokeInClinitMapped(
-            boolean required, boolean clientOnly,
-            String owner,
-            String matchMojangOwner, String matchMojangMember, String matchMojangDesc,
-            String targetOwner, String targetName, String targetDesc
-        ) {
-            if (skip(clientOnly)) {
-                return;
-            }
-            String rtOwner = symbols.findClass(owner);
-            if (rtOwner == null || rtOwner.isEmpty()) {
-                recordUnresolved(owner, "<clinit>", "()V", required, clientOnly, "unmapped owner class");
-                return;
-            }
-            ResolvedMethod mm = resolveMethod(required, clientOnly, matchMojangOwner, matchMojangMember, matchMojangDesc);
-            if (mm == null) {
-                return;
-            }
-            ResolvedMethod clinit = new ResolvedMethod(rtOwner, "<clinit>", "()V");
-            add(owner, "<clinit>", "()V", clinit, required, clientOnly,
-                MethodHook.redirectInvoke(
-                    "<clinit>", "()V",
-                    mm.runtimeOwner, mm.runtimeName, mm.runtimeDesc,
-                    targetOwner, targetName, targetDesc));
-        }
-
-        void redirectInvokeRaw(
-            boolean required, boolean clientOnly,
-            String owner, String member, String desc,
-            String matchOwner, String matchName, String matchDesc,
-            String targetOwner, String targetName, String targetDesc
-        ) {
-            if (skip(clientOnly)) {
-                return;
-            }
-            ResolvedMethod rm = resolveMethod(required, clientOnly, owner, member, desc);
-            if (rm != null) {
-                add(owner, member, desc, rm, required, clientOnly,
-                    MethodHook.redirectInvoke(
-                        rm.runtimeName, rm.runtimeDesc,
-                        matchOwner, matchName, matchDesc,
-                        targetOwner, targetName, targetDesc));
             }
         }
 

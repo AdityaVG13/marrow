@@ -1,0 +1,752 @@
+namespace mekanism
+
+// Live runtime container (`MekLiveState`) and canonical 0-argument SDK v2 `bmod_entry`
+// hook entrypoints matching `mods/mekanism/marrow.blood` and `manifest.emit_bmod_entry_shim`.
+//
+// Keeps `caps: []` in `package.blood` and zero global mutable state. Existing multi-argument
+// `pub fn on_*` entrypoints in `mod_hooks.blood` remain intact for sibling tests and callers;
+// the 8 colliding 0-argument SDK v2 hooks carry the `_v2` suffix following `examples/siphon`
+// and `examples/ember` (Blood 0.0.12 forbids duplicate function names in one namespace),
+// while the 10 non-colliding hooks use their exact canonical `manifest.hook_fn_name` names.
+// All private items use the `mhk_` / `MHK_` prefix.
+
+/// Number of subscribed lifecycle hooks declared in `mods/mekanism/marrow.blood`.
+pub const MEK_BMOD_HOOK_COUNT: u64 = 18u64
+
+priv const MHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
+priv const MHK_NET_BUF_BYTES: u64 = 512u64
+priv const MHK_DEFAULT_SEED: u64 = 0x4D45_4B41_4E49_534Du64
+
+/// Held Mekanism tool/item discriminator accepted by `MekLiveState.interact_block_with_item`.
+@derive(Copy, Eq)
+pub enum MekHeldItemKind {
+    /// Empty hand or non-special item (opens the targeted block's interactive screen).
+    None,
+    /// Handheld `Configurator` (8 wrench/config/color modes).
+    Configurator,
+    /// Handheld `CardboardBox` (wraps or unwraps a non-blacklisted tile block).
+    CardboardBox,
+    /// Handheld `GaugeDropper` (1,000 mB fluid/chemical transfer or dump).
+    GaugeDropper,
+    /// Handheld `Robit` item (spawns a Robit on a placed `Chargepad`).
+    RobitItem,
+    /// Handheld `PortableTeleporter` (opens the portable teleporter screen).
+    PortableTeleporter,
+    /// Handheld `MekaTool` (vein-mine, attack, or teleport).
+    MekaTool,
+    /// Handheld `GeigerCounter` (reads ambient chunk radiation at the target position).
+    GeigerCounter,
+    /// Handheld `Dosimeter` (reads cumulative entity radiation dose).
+    Dosimeter,
+}
+
+/// Summary returned by `MekLiveState.interact_block_with_item`.
+@derive(Copy, Eq)
+pub struct MekBlockUseOutcome {
+    /// `true` when the held item or block interaction handled the event.
+    pub handled: bool,
+    /// `true` when world or block state was mutated (marking `MekLiveState.dirty`).
+    pub world_changed: bool,
+    /// Screen opened by the interaction, if any.
+    pub opened_screen: Option<MekScreenRef>,
+    /// Index of a newly spawned Robit inside `MekModState.robits`, if spawned.
+    pub spawned_robit_idx: Option<u64>,
+    /// Ambient chunk radiation rate (`uSv/h`) sampled when using `GeigerCounter`.
+    pub geiger_usv_per_hr: i64,
+    /// Cumulative entity radiation dose (`nSv`) sampled when using `Dosimeter`.
+    pub dosimeter_dose_nsv: i64,
+}
+
+priv fn mhk_empty_outcome() -> MekBlockUseOutcome {
+    MekBlockUseOutcome {
+        handled: false,
+        world_changed: false,
+        opened_screen: .None,
+        spawned_robit_idx: .None,
+        geiger_usv_per_hr: 0i64,
+        dosimeter_dose_nsv: 0i64,
+    }
+}
+
+/// Authoritative in-memory runtime state for a live Mekanism mod instance.
+pub struct MekLiveState {
+    /// Unified Mekanism simulation, spatial pool, multiblock, and UI state.
+    pub state: MekModState,
+    /// `true` after `MekLiveState.init` has run and before `shutdown`.
+    pub initialized: bool,
+    /// `true` when world state changed since the most recent `save_world`.
+    pub dirty: bool,
+    /// Previous `KEY_ESCAPE` down state for rising-edge dismissal under `marrow.Input`.
+    pub prev_escape_down: bool,
+    /// Numeric block state ID representing vanilla stone during 5-ore `chunk_gen`.
+    pub chunk_gen_stone_state: u32,
+    /// Numeric block state ID representing vanilla deepslate during 5-ore `chunk_gen`.
+    pub chunk_gen_deepslate_state: u32,
+    /// Total chunks decorated by `chunk_gen`.
+    pub chunks_generated: u64,
+    /// Total ore blocks placed by `chunk_gen`.
+    pub ores_placed_total: u64,
+    /// Total C2S packets applied by `net_c2s`.
+    pub net_c2s_applied: u64,
+    /// Total S2C packets received by `net_s2c`.
+    pub net_s2c_received: u64,
+    /// Default owner position supplied to Robit stepping during `tick_entities`.
+    pub owner_pos: RobitPos,
+    /// Default locomotion input snapshot supplied to `step_mekasuit`.
+    pub suit_input: MekaSuitTickInput,
+    /// Local player entity ID used for `Dosimeter` reads and `CombatDamage` hooks.
+    pub local_entity_id: u64,
+    /// Active screen revision used for `apply_mek_c2s` validation.
+    pub net_screen_rev: u32,
+}
+
+/// Creates a fresh empty `MekLiveState`.
+pub fn MekLiveState.new() -> MekLiveState {
+    MekLiveState {
+        state: MekModState.new(),
+        initialized: false,
+        dirty: false,
+        prev_escape_down: false,
+        chunk_gen_stone_state: 0u32,
+        chunk_gen_deepslate_state: 0u32,
+        chunks_generated: 0u64,
+        ores_placed_total: 0u64,
+        net_c2s_applied: 0u64,
+        net_s2c_received: 0u64,
+        owner_pos: robit_pos(0.0f64, 64.0f64, 0.0f64),
+        suit_input: mek_default_suit_input(),
+        local_entity_id: 1u64,
+        net_screen_rev: 0u32,
+    }
+}
+
+/// Initializes `live`, resolving default stone/deepslate block state IDs from `marrow.DataV2`
+/// when present.
+pub fn MekLiveState.init(mut live: MekLiveState) needs { marrow.Core, marrow.DataV2 } {
+    let _tick: u64 = marrow.Core.tick()
+    if marrow.DataV2.find_def_id(content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "stone")) is .Some(sid) {
+        live.chunk_gen_stone_state = sid
+    }
+    if marrow.DataV2.find_def_id(content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "deepslate")) is .Some(did) {
+        live.chunk_gen_deepslate_state = did
+    }
+    live.initialized = true
+}
+
+/// Shuts down `live`, closing any open screen and marking it uninitialized.
+pub fn MekLiveState.shutdown(mut live: MekLiveState) {
+    close_screen(mut live.state)
+    live.initialized = false
+}
+
+/// Advances all Mekanism server-side subsystems by one deterministic tick.
+pub fn MekLiveState.tick_server(mut live: MekLiveState) -> u64 {
+    on_server_tick(mut live.state)
+    live.state.tick
+}
+
+/// Runs one client-side tick under SDK v2 `marrow.Input`, closing the active Mekanism screen
+/// on the rising edge of `KEY_ESCAPE`. Returns `true` if a screen was closed.
+pub fn MekLiveState.tick_client(mut live: MekLiveState) -> bool needs { marrow.Input } {
+    let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let tapped: bool = esc && !live.prev_escape_down
+    live.prev_escape_down = esc
+    if tapped && live.state.active_screen != .None {
+        close_screen(mut live.state)
+        return true
+    }
+    false
+}
+
+/// Steps all live Robit entities and `MekaSuitRig` modules for one entity tick.
+pub fn MekLiveState.tick_entities(mut live: MekLiveState) -> MekaSuitTickResult {
+    let empty_drops: [DroppedItem; 0] = []
+    mek_step_robits(mut live.state, live.owner_pos, mut empty_drops)
+    mek_step_mekasuit(mut live.state, live.suit_input)
+}
+
+/// Renders the active Mekanism screen (all `35` core + extended screens) onto `ctx`.
+pub fn MekLiveState.render_hud(mut live: MekLiveState, mut ctx: ui.UiContext) {
+    on_hud_2d(mut live.state, mut ctx)
+}
+
+/// Renders the active extended Mekanism screen (`MekExtScreenKind`) directly via `marrow.UiV2`.
+pub fn MekLiveState.render_hud_ext(mut live: MekLiveState) -> bool needs { marrow.UiV2 } {
+    on_hud_2d_ext(mut live.state)
+}
+
+/// Places a Mekanism block identified by `block_id` at `(dim, x, y, z)`.
+pub fn MekLiveState.place_block(mut live: MekLiveState, block_id: str, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let ok: bool = on_block_place(mut live.state, block_id, dim, x, y, z)
+    if ok {
+        live.dirty = true
+    }
+    ok
+}
+
+/// Breaks the Mekanism block at `(dim, x, y, z)`, evicting open sessions (including enclosing
+/// multiblocks) and returning coalesced `(item_key, count)` drops.
+pub fn MekLiveState.break_block(mut live: MekLiveState, dim: i32, x: i32, y: i32, z: i32) -> Vec<(u64, i64)> {
+    let drops: Vec<(u64, i64)> = on_block_break(mut live.state, dim, x, y, z)
+    if drops.len() > 0u64 {
+        live.dirty = true
+    }
+    drops
+}
+
+/// Handles a player block right-click with reach enforcement, opening any of the placed
+/// interactive Mekanism screens (`MekScreenRef`).
+pub fn MekLiveState.interact_block(
+    mut live: MekLiveState,
+    player_id: u64,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<MekScreenRef> {
+    on_block_interact_ex(mut live.state, player_id, player_dim, px, py, pz, dim, x, y, z)
+}
+
+/// Dispatches a player block right-click carrying `held` item (`Configurator`, `CardboardBox`,
+/// `GaugeDropper`, `RobitItem` on `Chargepad`, `PortableTeleporter`, `GeigerCounter`,
+/// `Dosimeter`, or `None` to open the block's screen), enforcing reach for block targets.
+pub fn MekLiveState.interact_block_with_item(
+    mut live: MekLiveState,
+    player_id: u64,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    sneaking: bool,
+    held: MekHeldItemKind,
+) -> MekBlockUseOutcome {
+    let out: MekBlockUseOutcome = mhk_empty_outcome()
+    if held == .PortableTeleporter {
+        out.opened_screen = open_portable_teleporter_screen(mut live.state, player_id, player_dim, px, py, pz)
+        out.handled = out.opened_screen.is_some()
+        return out
+    }
+    if held == .GeigerCounter {
+        let g: GeigerReading = mek_read_geiger(mut live.state, player_dim, std.f64.floor(px).to_i32(), std.f64.floor(pz).to_i32())
+        out.handled = true
+        out.geiger_usv_per_hr = g.usv_per_hr
+        return out
+    }
+    if held == .Dosimeter {
+        let d: DosimeterReading = mek_read_dosimeter(mut live.state, player_id)
+        out.handled = true
+        out.dosimeter_dose_nsv = d.dose_nsv
+        return out
+    }
+    if !mek_can_reach_block(player_dim, px, py, pz, dim, x, y, z) {
+        return out
+    }
+    match held {
+        .Configurator => {
+            let res: ConfiguratorResult = mek_use_held_configurator(mut live.state, dim, x, y, z, face, sneaking, CONFIGURATOR_COLOR_CYCLE)
+            out.handled = res.changed || res.dismantled
+            out.world_changed = out.handled
+            if out.world_changed {
+                live.dirty = true
+            }
+            out
+        },
+        .CardboardBox => {
+            let ok: bool = if find_block_at(live.state, dim, x, y, z) is .Some((.CardboardBox, _)) && sneaking {
+                mek_unwrap_cardboard_box(mut live.state, dim, x, y, z)
+            } else {
+                mek_wrap_cardboard_box(mut live.state, dim, x, y, z)
+            }
+            out.handled = ok
+            out.world_changed = ok
+            if ok {
+                live.dirty = true
+            }
+            out
+        },
+        .GaugeDropper => {
+            let dr: GaugeDropperState = live.state.player_dropper
+            let act: GaugeDropperAction = if sneaking { .ExtractFromTank } else { .TransferOrExtract }
+            let res: GaugeDropperResult = if find_machine_at_dim(live.state, dim, x, y, z).is_some() {
+                mek_use_gauge_dropper_machine(mut live.state, mut dr, dim, x, y, z, .FluidIn, act)
+            } else {
+                mek_use_gauge_dropper_tank(mut live.state, mut dr, dim, x, y, z, act)
+            }
+            live.state.player_dropper = dr
+            out.handled = res.changed
+            out.world_changed = res.changed
+            if res.changed {
+                live.dirty = true
+            }
+            out
+        },
+        .RobitItem => {
+            let eid: ai.EntityId = ai.EntityId { bits: live.state.robits.len() + 1000u64 }
+            if mek_spawn_robit_pure(mut live.state, dim, x, y, z, eid, ROBIT_DEFAULT_ENERGY_CAP) is .Some(ridx) {
+                out.handled = true
+                out.world_changed = true
+                out.spawned_robit_idx = .Some(ridx)
+                live.dirty = true
+            }
+            out
+        },
+        _ => {
+            out.opened_screen = on_block_interact_ex(mut live.state, player_id, player_dim, px, py, pz, dim, x, y, z)
+            out.handled = out.opened_screen.is_some()
+            out
+        },
+    }
+}
+
+/// Applies `MekLiveState.state.player_configurator` directly to `(dim, x, y, z)`.
+pub fn MekLiveState.use_configurator(
+    mut live: MekLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    sneaking: bool,
+    paint_color: u8,
+) -> ConfiguratorResult {
+    let res: ConfiguratorResult = mek_use_held_configurator(mut live.state, dim, x, y, z, face, sneaking, paint_color)
+    if res.changed || res.dismantled {
+        live.dirty = true
+    }
+    res
+}
+
+/// Wraps the block at `(dim, x, y, z)` in a `CardboardBox`.
+pub fn MekLiveState.wrap_cardboard_box(mut live: MekLiveState, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let ok: bool = mek_wrap_cardboard_box(mut live.state, dim, x, y, z)
+    if ok {
+        live.dirty = true
+    }
+    ok
+}
+
+/// Unwraps the stored `CardboardBox` at `(dim, x, y, z)`.
+pub fn MekLiveState.unwrap_cardboard_box(mut live: MekLiveState, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let ok: bool = mek_unwrap_cardboard_box(mut live.state, dim, x, y, z)
+    if ok {
+        live.dirty = true
+    }
+    ok
+}
+
+/// Transfers or dumps fluid/chemical between the held `GaugeDropper` and a machine tank.
+pub fn MekLiveState.use_gauge_dropper_machine(
+    mut live: MekLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    target: DropperTankTarget,
+    action: GaugeDropperAction,
+) -> GaugeDropperResult {
+    let dr: GaugeDropperState = live.state.player_dropper
+    let res: GaugeDropperResult = mek_use_gauge_dropper_machine(mut live.state, mut dr, dim, x, y, z, target, action)
+    live.state.player_dropper = dr
+    if res.changed {
+        live.dirty = true
+    }
+    res
+}
+
+/// Transfers or dumps fluid/chemical between the held `GaugeDropper` and a standalone or dynamic tank.
+pub fn MekLiveState.use_gauge_dropper_tank(
+    mut live: MekLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    action: GaugeDropperAction,
+) -> GaugeDropperResult {
+    let dr: GaugeDropperState = live.state.player_dropper
+    let res: GaugeDropperResult = mek_use_gauge_dropper_tank(mut live.state, mut dr, dim, x, y, z, action)
+    live.state.player_dropper = dr
+    if res.changed {
+        live.dirty = true
+    }
+    res
+}
+
+/// Spawns a live Robit on the `Chargepad` at `(dim, x, y, z)` via `marrow.WorldWrite`.
+pub fn MekLiveState.spawn_robit(mut live: MekLiveState, dim: i32, x: i32, y: i32, z: i32, initial_energy: i64) -> Option<(u64, ai.EntityId)> needs { marrow.WorldWrite } {
+    let res: Option<(u64, ai.EntityId)> = mek_spawn_robit(mut live.state, dim, x, y, z, initial_energy)
+    if res.is_some() {
+        live.dirty = true
+    }
+    res
+}
+
+/// Spawns a Robit on the `Chargepad` at `(dim, x, y, z)` with an explicit `entity_id`.
+pub fn MekLiveState.spawn_robit_pure(mut live: MekLiveState, dim: i32, x: i32, y: i32, z: i32, entity_id: ai.EntityId, initial_energy: i64) -> Option<u64> {
+    let res: Option<u64> = mek_spawn_robit_pure(mut live.state, dim, x, y, z, entity_id, initial_energy)
+    if res.is_some() {
+        live.dirty = true
+    }
+    res
+}
+
+/// Docks and charges `robits[robit_idx]` on the `Chargepad` at `(dim, x, y, z)`.
+pub fn MekLiveState.dock_robit(mut live: MekLiveState, robit_idx: u64, dim: i32, x: i32, y: i32, z: i32) -> i64 {
+    mek_dock_robit(mut live.state, robit_idx, dim, x, y, z)
+}
+
+/// Picks up `robits[robit_idx]` from the world and evicts any open `Robit` screens watching it.
+pub fn MekLiveState.pickup_robit(mut live: MekLiveState, robit_idx: u64) -> Option<i64> {
+    let res: Option<i64> = mek_pickup_robit(mut live.state, robit_idx)
+    if res.is_some() {
+        live.dirty = true
+    }
+    res
+}
+
+/// Opens the 5-tab `Robit` screen for `player_id` within reach of `robits[robit_idx]`.
+pub fn MekLiveState.open_robit(mut live: MekLiveState, player_id: u64, robit_idx: u64, pdim: i32, px: f64, py: f64, pz: f64) -> Option<MekScreenRef> {
+    open_robit_screen(mut live.state, player_id, robit_idx, pdim, px, py, pz)
+}
+
+/// Opens the handheld `PortableTeleporter` screen for `player_id`.
+pub fn MekLiveState.open_portable_teleporter(mut live: MekLiveState, player_id: u64, pdim: i32, px: f64, py: f64, pz: f64) -> Option<MekScreenRef> {
+    open_portable_teleporter_screen(mut live.state, player_id, pdim, px, py, pz)
+}
+
+/// Steps `MekaSuitRig` modules for `inp`.
+pub fn MekLiveState.step_mekasuit(mut live: MekLiveState, inp: MekaSuitTickInput) -> MekaSuitTickResult {
+    mek_step_mekasuit(mut live.state, inp)
+}
+
+/// Steps `MekaSuitRig` and forwards locomotion flags to `marrow.World.player_set_move`.
+pub fn MekLiveState.step_and_apply_mekasuit(mut live: MekLiveState, player_id: u32, inp: MekaSuitTickInput) -> MekaSuitTickResult needs { marrow.World } {
+    mek_step_and_apply_mekasuit(mut live.state, player_id, inp)
+}
+
+/// Absorbs incoming combat damage and radiation dose through `live.state.player_suit`.
+pub fn MekLiveState.combat_damage(mut live: MekLiveState, dmg: f32, kind: MekDamageKind, radiation_dose: f32) -> (f32, f32) {
+    let rig: MekaSuitRig = live.state.player_suit
+    let out: (f32, f32) = MekaSuitRig.absorb_damage(mut rig, dmg, kind, radiation_dose)
+    live.state.player_suit = rig
+    out
+}
+
+/// Executes a `MekaTool` vein-mine harvest at `(dim, x, y, z)`.
+pub fn MekLiveState.tool_vein_mine(mut live: MekLiveState, dim: i32, x: i32, y: i32, z: i32) -> (MekaToolMineResult, Vec<(i32, i32, i32)>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pair: (MekaToolMineResult, Vec<(i32, i32, i32)>) = mek_tool_vein_mine(mut live.state, dim, x, y, z)
+    if pair.0.mined_count > 0u32 {
+        live.dirty = true
+    }
+    pair
+}
+
+/// Executes a `MekaTool` melee strike.
+pub fn MekLiveState.tool_attack(mut live: MekLiveState, cooldown01: f32, is_crit: bool, strength_lvl: u32, weakness_lvl: u32) -> MekaToolAttackResult {
+    mek_tool_attack(mut live.state, cooldown01, is_crit, strength_lvl, weakness_lvl)
+}
+
+/// Executes a direct `MekaTool` teleport jump.
+pub fn MekLiveState.tool_teleport(mut live: MekLiveState, src_x: f64, src_y: f64, src_z: f64, dst_x: f64, dst_y: f64, dst_z: f64) -> MekaToolTeleportResult {
+    mek_tool_teleport(mut live.state, src_x, src_y, src_z, dst_x, dst_y, dst_z)
+}
+
+/// Executes a raycast `MekaTool` teleport jump.
+pub fn MekLiveState.tool_raycast_teleport(mut live: MekLiveState, dim: i32, origin: marrow.Vec3d, dir: marrow.Vec3d) -> MekaToolTeleportResult needs { marrow.WorldRead } {
+    mek_tool_raycast_teleport(mut live.state, dim, origin, dir)
+}
+
+/// Samples ambient chunk radiation at `(dim, block_x, block_z)` via `GeigerCounter`.
+pub fn MekLiveState.read_geiger(mut live: MekLiveState, dim: i32, block_x: i32, block_z: i32) -> GeigerReading {
+    mek_read_geiger(mut live.state, dim, block_x, block_z)
+}
+
+/// Samples cumulative radiation dose for `entity_id` via `Dosimeter`.
+pub fn MekLiveState.read_dosimeter(mut live: MekLiveState, entity_id: u64) -> DosimeterReading {
+    mek_read_dosimeter(mut live.state, entity_id)
+}
+
+/// Validates and optionally evicts `player_id`'s open screen session against live reach.
+pub fn MekLiveState.validate_session(mut live: MekLiveState, player_id: u64, pdim: i32, px: f64, py: f64, pz: f64) -> bool {
+    mek_validate_or_evict_session(mut live.state, player_id, pdim, px, py, pz)
+}
+
+/// Runs the 5-ore `HOOK_CHUNK_GEN` vein decorator (`on_chunk_gen_ores`) on chunk `(cx, cz)`.
+pub fn MekLiveState.chunk_gen(
+    mut live: MekLiveState,
+    seed: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    stone_state: u32,
+    deepslate_state: u32,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let placed: u32 = on_chunk_gen_ores(seed, dim, cx, cz, stone_state, deepslate_state)
+    live.chunks_generated = live.chunks_generated + 1u64
+    live.ores_placed_total = live.ores_placed_total + placed.to_u64()
+    if placed > 0u32 {
+        live.dirty = true
+    }
+    placed
+}
+
+/// Wakes formed multiblocks in chunk `(dim, cx, cz)` upon chunk load.
+pub fn MekLiveState.chunk_load(mut live: MekLiveState, dim: i32, cx: i32, cz: i32) {
+    let _: u32 = MekMbPool.on_chunk_loaded(mut live.state.mb_pool, dim, cx, cz, true)
+}
+
+/// Freezes formed multiblocks overlapping chunk `(dim, cx, cz)` upon chunk unload.
+pub fn MekLiveState.chunk_unload(mut live: MekLiveState, dim: i32, cx: i32, cz: i32) {
+    let _: u32 = MekMbPool.on_chunk_loaded(mut live.state.mb_pool, dim, cx, cz, false)
+}
+
+/// Persists `live.state` as an authenticated `MTLV` envelope via `marrow.Save.save_blob`.
+pub fn MekLiveState.save_world(mut live: MekLiveState) -> bool needs { marrow.Save } {
+    let blob: Vec<u8> = on_world_save(mut live.state)
+    if blob.len() == 0u64 {
+        return false
+    }
+    let ok: bool = marrow.Save.save_blob(save.world_save_schema_hash(MEK_NS), blob.view_of())
+    if ok {
+        live.dirty = false
+    }
+    ok
+}
+
+/// Loads `live.state` from `marrow.Save.load_blob`, leaving `live.state` untouched on failure.
+pub fn MekLiveState.load_world(mut live: MekLiveState) -> bool needs { marrow.Save } {
+    let key: u64 = save.world_save_schema_hash(MEK_NS)
+    let buf: Vec<u8> = Vec.filled<u8>(MHK_INITIAL_LOAD_BUF_BYTES, 0u8)
+    let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if total <= 0i64 {
+        return false
+    }
+    let need: u64 = total.to_u64()
+    if need > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
+        return false
+    }
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Save.load_blob(key, mut big.view_of_mut())
+        if got != total {
+            return false
+        }
+        buf = move big
+    }
+    match on_world_load(mut live.state, buf.view_of()[0u64..need]) {
+        .Ok(_) => {
+            live.dirty = false
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Drains queued C2S packets on `mek_c2s_channel_hash()` and applies each via `apply_mek_c2s`.
+pub fn MekLiveState.net_c2s(mut live: MekLiveState) -> u32 needs { marrow.Net } {
+    let ch: u64 = mek_c2s_channel_hash()
+    let buf: [u8; 512] = [0u8; 512]
+    let applied: u32 = 0u32
+    loop {
+        match marrow.Net.recv(ch, mut buf) {
+            .None => break,
+            .Some((_, n)) => {
+                let nu: u64 = n.to_u64()
+                if nu > 0u64 && nu <= MHK_NET_BUF_BYTES {
+                    if decode_mek_c2s(buf[0u64..nu]) is .Ok(pkt) {
+                        if apply_mek_c2s(mut live.state, pkt, live.net_screen_rev) {
+                            applied += 1u32
+                            live.net_c2s_applied = live.net_c2s_applied + 1u64
+                            live.dirty = true
+                        }
+                    }
+                }
+            },
+        }
+    }
+    applied
+}
+
+/// Drains queued S2C packets on `mek_s2c_channel_hash()`, returning the count of valid frames.
+pub fn MekLiveState.net_s2c(mut live: MekLiveState) -> u32 needs { marrow.Net } {
+    let ch: u64 = mek_s2c_channel_hash()
+    let buf: [u8; 512] = [0u8; 512]
+    let got: u32 = 0u32
+    loop {
+        match marrow.Net.recv(ch, mut buf) {
+            .None => break,
+            .Some((_, n)) => {
+                let nu: u64 = n.to_u64()
+                if nu > 0u64 && nu <= MHK_NET_BUF_BYTES {
+                    if decode_mek_s2c(buf[0u64..nu]) is .Ok(_) {
+                        got += 1u32
+                        live.net_s2c_received = live.net_s2c_received + 1u64
+                    }
+                }
+            },
+        }
+    }
+    got
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 0-argument SDK v2 `bmod_entry` hook dispatchers matching `marrow.blood`
+// ---------------------------------------------------------------------------
+
+/// Returns the `18` 0-argument `bmod_entry` hook function names matching `mods/mekanism/marrow.blood`
+/// in strictly ascending `manifest.HOOK_*` bit order (suitable for `manifest.emit_bmod_entry_shim`).
+pub fn mek_bmod_hook_fn_names() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(MEK_BMOD_HOOK_COUNT)
+    out.push("on_init")
+    out.push("on_shutdown")
+    out.push("on_client_tick_v2")
+    out.push("on_server_tick_v2")
+    out.push("on_hud_2d_v2")
+    out.push("on_chunk_gen")
+    out.push("on_net_c2s")
+    out.push("on_net_s2c")
+    out.push("on_block_place_v2")
+    out.push("on_block_break_v2")
+    out.push("on_block_interact_v2")
+    out.push("on_chunk_load")
+    out.push("on_chunk_unload")
+    out.push("on_world_load_v2")
+    out.push("on_world_save_v2")
+    out.push("on_entity_tick")
+    out.push("on_combat_damage")
+    out.push("on_item_action")
+    out
+}
+
+/// SDK v2 `HOOK_INIT` entrypoint (`bmod_entry`).
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
+    let _tick: u64 = marrow.Core.tick()
+    let _recipes: u32 = marrow.DataV2.recipe_count()
+    let _cfg: str = marrow.Save.cfg_get("mekanism.mode", "default")
+}
+
+/// SDK v2 `HOOK_SHUTDOWN` entrypoint (`bmod_entry`).
+pub fn on_shutdown() needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+}
+
+/// SDK v2 `HOOK_CLIENT_TICK` entrypoint (`_v2` suffix preserves `on_client_tick(mut st)`).
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input } {
+    let _tick: u64 = marrow.Core.tick()
+    marrow.Input.key_down(marrow.KEY_ESCAPE)
+}
+
+/// SDK v2 `HOOK_SERVER_TICK` entrypoint (`_v2` suffix preserves `on_server_tick(mut st)`).
+pub fn on_server_tick_v2() -> u64 needs { marrow.Core } {
+    marrow.Core.tick()
+}
+
+/// SDK v2 `HOOK_HUD_2D` entrypoint (`_v2` suffix preserves `on_hud_2d(mut st, mut ctx)`).
+pub fn on_hud_2d_v2() needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    let _tick: u64 = marrow.Core.tick()
+    let _esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let (_vw, _vh): (f32, f32) = marrow.UiV2.viewport()
+}
+
+/// SDK v2 `HOOK_CHUNK_GEN` entrypoint (`bmod_entry`), invoking `on_chunk_gen_ores` when
+/// `minecraft:stone` or `minecraft:deepslate` block state IDs are registered in `marrow.DataV2`.
+pub fn on_chunk_gen() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.DataV2 } {
+    let raw_seed: u64 = marrow.Core.rng_seed()
+    let seed: u64 = if raw_seed == 0u64 { MHK_DEFAULT_SEED } else { raw_seed }
+    let stone_id: u32 = marrow.DataV2.find_def_id(content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "stone")) ?? 0u32
+    let deep_id: u32 = marrow.DataV2.find_def_id(content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "deepslate")) ?? 0u32
+    if stone_id == 0u32 && deep_id == 0u32 {
+        return 0u32
+    }
+    on_chunk_gen_ores(seed, 0i32, 0i32, 0i32, stone_id, deep_id)
+}
+
+/// SDK v2 `HOOK_NET_C2S` entrypoint (`bmod_entry`).
+pub fn on_net_c2s() -> bool needs { marrow.Core, marrow.Net } {
+    let _tick: u64 = marrow.Core.tick()
+    let buf: [u8; 512] = [0u8; 512]
+    match marrow.Net.recv(mek_c2s_channel_hash(), mut buf) {
+        .Some((_, n)) => {
+            let nu: u64 = n.to_u64()
+            nu > 0u64 && nu <= MHK_NET_BUF_BYTES && decode_mek_c2s(buf[0u64..nu]) is .Ok(_)
+        },
+        .None => false,
+    }
+}
+
+/// SDK v2 `HOOK_NET_S2C` entrypoint (`bmod_entry`).
+pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
+    let _tick: u64 = marrow.Core.tick()
+    let buf: [u8; 512] = [0u8; 512]
+    match marrow.Net.recv(mek_s2c_channel_hash(), mut buf) {
+        .Some((_, n)) => {
+            let nu: u64 = n.to_u64()
+            nu > 0u64 && nu <= MHK_NET_BUF_BYTES && decode_mek_s2c(buf[0u64..nu]) is .Ok(_)
+        },
+        .None => false,
+    }
+}
+
+/// SDK v2 `HOOK_BLOCK_PLACE` entrypoint (`_v2` suffix preserves `on_block_place(...)`).
+pub fn on_block_place_v2() needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    marrow.Save.mark_dirty()
+}
+
+/// SDK v2 `HOOK_BLOCK_BREAK` entrypoint (`_v2` suffix preserves `on_block_break(...)`).
+pub fn on_block_break_v2() needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    marrow.Save.mark_dirty()
+}
+
+/// SDK v2 `HOOK_BLOCK_INTERACT` entrypoint (`_v2` suffix preserves `on_block_interact(...)`).
+pub fn on_block_interact_v2() needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+}
+
+/// SDK v2 `HOOK_CHUNK_LOAD` entrypoint (`bmod_entry`).
+pub fn on_chunk_load() needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+}
+
+/// SDK v2 `HOOK_CHUNK_UNLOAD` entrypoint (`bmod_entry`).
+pub fn on_chunk_unload() needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+}
+
+/// SDK v2 `HOOK_WORLD_LOAD` entrypoint (`_v2` suffix preserves `on_world_load(...)`).
+pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let probe: [u8; 4] = [0u8; 4]
+    marrow.Save.load_blob(save.world_save_schema_hash(MEK_NS), mut probe) >= 0i64
+}
+
+/// SDK v2 `HOOK_WORLD_SAVE` entrypoint (`_v2` suffix preserves `on_world_save(...)`).
+pub fn on_world_save_v2() -> bool needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    marrow.Save.mark_dirty()
+    true
+}
+
+/// SDK v2 `HOOK_ENTITY_TICK` entrypoint (`bmod_entry`).
+pub fn on_entity_tick() needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+}
+
+/// SDK v2 `HOOK_COMBAT_DAMAGE` entrypoint (`bmod_entry`).
+pub fn on_combat_damage() needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+}
+
+/// SDK v2 `HOOK_ITEM_ACTION` entrypoint (`bmod_entry`).
+pub fn on_item_action() needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+}

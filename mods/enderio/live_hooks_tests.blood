@@ -43,7 +43,7 @@ priv fn elh_test_drop_total_items(drops: [(u64, i32)]) -> i64 {
 priv fn elh_test_step_ticks(mut st: EnderIoModState, count: u32) {
     let i: u32 = 0u32
     while i < count {
-        on_server_tick(mut st)
+        eio_step_server_tick(mut st)
         i += 1u32
     }
 }
@@ -51,7 +51,7 @@ priv fn elh_test_step_ticks(mut st: EnderIoModState, count: u32) {
 priv fn elh_test_render_inst_count(mut st: EnderIoModState) -> u32 {
     let ctx: ui.UiContext = ui.UiContext.new()
     ui.begin_frame(mut ctx, ELH_TEST_VIEW_W, ELH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-    on_hud_2d(mut st, mut ctx)
+    eio_render_hud_2d(mut st, mut ctx)
     ui.assemble_layers(mut ctx)
     ctx.inst_count
 }
@@ -549,7 +549,7 @@ test "elh_real_alloy_smelting_all_9_alloys_end_to_end" {
     let k_water: content.CanonicalKey = content.CanonicalKey.fluid("minecraft", "water")
     assert eio_fluid_key_from_hash(k_water.id_hash) == content.canonical_to_resource_key_bits(k_water, 0u32)
 
-    // Smelt all 9 canonical alloys via `on_server_tick` against the 53-recipe index.
+    // Smelt all 9 canonical alloys via `eio_step_server_tick` against the 53-recipe index.
     let e_before: i64 = eio_machine_insert_energy(mut st, dim, ax, ay, az, 100_000i64)
     assert e_before == 100_000i64
     elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_COPPER_INGOT, ID_ITEM_SILICON, 0u32, ID_ITEM_COPPER_ALLOY_INGOT)
@@ -1379,25 +1379,30 @@ test "elh_sdk_v2_hooks_and_live_state_save_roundtrip" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
 
-    // Invoke all 17 zero-argument SDK v2 `bmod_entry` dispatchers under `SimHostV2`.
+    // Assert canonical 0-arg hook names (no `_v2` suffixes).
+    assert fns[2u64] == "on_client_tick"
+    assert fns[3u64] == "on_server_tick"
+    assert fns[4u64] == "on_hud_2d"
+
+    // Invoke all 17 canonical zero-argument SDK v2 `bmod_entry` dispatchers under `SimHostV2`.
     provide { marrow.SimHostV2(s) } {
         on_init()
+        let _: bool = on_client_tick()
+        let _: u64 = on_server_tick()
+        let _: (f32, f32) = on_hud_2d()
+        assert !on_player_leave()
+        assert on_net_c2s() == 0u32
+        assert !on_net_s2c()
+        assert !on_block_place()
+        assert !on_block_break()
+        assert !on_block_interact()
+        assert !on_chunk_load()
+        assert !on_chunk_unload()
+        assert !on_world_load()
+        assert on_world_save()
+        assert on_world_render_instanced() == 0u32
+        assert on_item_action() == DS_ACTION_PASS
         on_shutdown()
-        let _: bool = on_client_tick_v2()
-        let _: u64 = on_server_tick_v2()
-        let _: (f32, f32) = on_hud_2d_v2()
-        on_player_leave()
-        on_net_c2s()
-        on_net_s2c()
-        on_block_place()
-        on_block_break()
-        on_block_interact()
-        on_chunk_load()
-        on_chunk_unload()
-        on_world_load()
-        on_world_save()
-        on_world_render_instanced()
-        on_item_action()
     }
 
     // Exercise `EioLiveState` lifecycle, VacuumChest C2S sync, player leave, and save/load.
@@ -1484,4 +1489,273 @@ test "elh_canonical_key_component_intern_and_impulse_hopper_spatial" {
     )
     assert s1 == .Some(EIO_SCREEN_IMPULSE_HOPPER)
     assert host.impulse_hopper.energy == 4_200i64
+}
+
+priv fn elh_test_stage_blob(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+    data: [u8],
+) {
+    let copied: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        copied.push(data[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.save_blobs.insert(key, move copied)
+    })
+}
+
+priv fn elh_test_read_blob(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(s, |mut st: marrow.SimState| -> Option<Vec<u8>> {
+        if st.save_blobs.get_view(key) is .Some(v) {
+            let out: Vec<u8> = Vec.with_capacity<u8>(v.len())
+            let i: u64 = 0u64
+            while i < v.len() {
+                out.push(v[i])
+                i += 1u64
+            }
+            .Some(move out)
+        } else {
+            .None
+        }
+    })
+}
+
+test "elh_sdk_v2_all_17_hooks_stateful_roundtrip" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 1280i32
+        st.viewport_h = 720i32
+    })
+
+    // 1. on_init populates default config keys.
+    provide { marrow.SimHostV2(s) } {
+        on_init()
+        assert marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "") == "0"
+        assert marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "") == "0"
+        assert marrow.Save.cfg_get(EIO_CFG_YETA_MASK, "") == "255"
+    }
+
+    // 2. on_block_place persists vacuum chest and energy conduit.
+    let ev_buf: [u8; 80] = [0u8; 80]
+    let place_vac: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_PLACE,
+        player_id: 9u64,
+        block_hash: content.id_hash_full("enderio:vacuum_chest"),
+        held_item_hash: 0u64,
+        dim: 0i32,
+        x: 3i32,
+        y: 64i32,
+        z: 3i32,
+        player_dim: 0i32,
+        clicked_face: FACE_UP,
+        sneaking: false,
+        px: 3.5f64,
+        py: 65.0f64,
+        pz: 5.0f64,
+    }
+    assert eio_encode_block_event(place_vac, mut ev_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_block_place()
+        assert !on_block_place()
+    }
+
+    let place_cond: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_PLACE,
+        player_id: 9u64,
+        block_hash: content.id_hash_full("enderio:energy_conduit"),
+        held_item_hash: 0u64,
+        dim: 0i32,
+        x: 5i32,
+        y: 64i32,
+        z: 5i32,
+        player_dim: 0i32,
+        clicked_face: FACE_UP,
+        sneaking: false,
+        px: 3.5f64,
+        py: 65.0f64,
+        pz: 5.0f64,
+    }
+    assert eio_encode_block_event(place_cond, mut ev_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_block_place()
+    }
+
+    // 3. on_chunk_unload / on_chunk_load toggle loaded status.
+    let chk_buf: [u8; 20] = [0u8; 20]
+    assert eio_encode_chunk_event(EioChunkEvent { op: EIO_CHUNK_OP_UNLOAD, dim: 0i32, cx: 0i32, cz: 0i32 }, mut chk_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_CHUNK_EVENT, chk_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_chunk_unload()
+    }
+    assert eio_encode_chunk_event(EioChunkEvent { op: EIO_CHUNK_OP_LOAD, dim: 0i32, cx: 0i32, cz: 0i32 }, mut chk_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_CHUNK_EVENT, chk_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_chunk_load()
+    }
+
+    // 4. on_server_tick advances persisted world tick monotonically.
+    provide { marrow.SimHostV2(s) } {
+        assert on_server_tick() == 1u64
+        assert on_server_tick() == 2u64
+    }
+
+    // 5. on_world_render_instanced emits conduit bundle instances into GpuV2.
+    let cam_buf: [u8; 32] = [0u8; 32]
+    assert eio_encode_render_camera(EioRenderCamera { dim: 0i32, x: 5.5f64, y: 65.5f64, z: 8.5f64 }, mut cam_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_RENDER_CAM, cam_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_render_instanced() > 0u32
+    }
+    let draw_calls: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        st.mesh_draws.len()
+    })
+    assert draw_calls > 0u64
+
+    // 6. on_block_interact opens VacuumChestScreen and persists active session.
+    let interact_vac: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_INTERACT,
+        player_id: 9u64,
+        block_hash: 0u64,
+        held_item_hash: 0u64,
+        dim: 0i32,
+        x: 3i32,
+        y: 64i32,
+        z: 3i32,
+        player_dim: 0i32,
+        clicked_face: FACE_UP,
+        sneaking: false,
+        px: 3.5f64,
+        py: 65.0f64,
+        pz: 5.0f64,
+    }
+    assert eio_encode_block_event(interact_vac, mut ev_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_block_interact()
+    }
+    let .Some(sess_raw) = elh_test_read_blob(s, EIO_SAVE_KEY_ACTIVE_SESSION) else { assert false; return }
+    let .Some(sess) = eio_decode_active_session(sess_raw.view_of()) else { assert false; return }
+    assert sess.active && sess.screen_id == EIO_SCREEN_VACUUM_CHEST && sess.screen_rev == 1u32
+
+    // 7. on_hud_2d renders the active VacuumChestScreen via marrow.UiV2.
+    provide { marrow.SimHostV2(s) } {
+        let (vw, vh): (f32, f32) = on_hud_2d()
+        assert vw == 1280.0f32 && vh == 720.0f32
+    }
+    let _: u64 = elh_test_assert_and_clear_v2_surfaces(s)
+
+    // 8. on_net_c2s applies ConduitChannel packet and rejects stale replay.
+    let cpos: u64 = graph.pack_pos(5i32, 64i32, 5i32)
+    let .Ok(pkt_bytes) = try encode_eio_c2s(
+        .ConduitChannel { screen_rev: 1u32, dim: 0i32, pos: cpos, face: FACE_NORTH, cond_type: COND_ENERGY, channel: 9u8 },
+    ) else { assert false; return }
+    marrow.sim_push_packet(s, eio_c2s_channel_hash(), 9u32, pkt_bytes.view_of())
+    marrow.sim_push_packet(s, eio_c2s_channel_hash(), 9u32, pkt_bytes.view_of())
+    provide { marrow.SimHostV2(s) } {
+        assert on_net_c2s() == 1u32
+    }
+    let .Some(sess2_raw) = elh_test_read_blob(s, EIO_SAVE_KEY_ACTIVE_SESSION) else { assert false; return }
+    let .Some(sess2) = eio_decode_active_session(sess2_raw.view_of()) else { assert false; return }
+    assert sess2.screen_rev == 2u32
+
+    // 9. on_net_s2c drains and caches the latest frame payload.
+    let f1: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let f2: [u8; 4] = [9u8, 8u8, 7u8, 6u8]
+    marrow.sim_push_packet(s, eio_s2c_channel_hash(), 0u32, f1)
+    marrow.sim_push_packet(s, eio_s2c_channel_hash(), 0u32, f2)
+    provide { marrow.SimHostV2(s) } {
+        assert on_net_s2c()
+    }
+    let .Some(sync_raw) = elh_test_read_blob(s, EIO_SAVE_KEY_CLIENT_SYNC) else { assert false; return }
+    assert sync_raw.len() == 4u64 && sync_raw[0u64] == 9u8 && sync_raw[3u64] == 6u8
+
+    // 10. on_client_tick closes active screen on ESC rising edge, then cycles Yeta mask on Y.
+    marrow.sim_set_key(s, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHostV2(s) } {
+        assert on_client_tick()
+        assert marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "") == "0"
+    }
+    marrow.sim_set_key(s, marrow.KEY_ESCAPE, false)
+    marrow.sim_set_key(s, YETA_TOGGLE_KEY, true)
+    provide { marrow.SimHostV2(s) } {
+        assert on_client_tick()
+        assert marrow.Save.cfg_get(EIO_CFG_YETA_MASK, "") == "${COND_BIT_ENERGY}"
+    }
+    marrow.sim_set_key(s, YETA_TOGGLE_KEY, false)
+
+    // 11. on_item_action toggles Dark Steel Glider and persists bit.
+    let it_buf: [u8; 16] = [0u8; 16]
+    assert eio_encode_item_event(
+        EioItemActionEvent { player_id: 9u32, action_kind: DS_ACTION_TOGGLE_GLIDER, flags: EIO_ITEM_FLAG_CHEST_GLIDER },
+        mut it_buf,
+    )
+    elh_test_stage_blob(s, EIO_SAVE_KEY_ITEM_EVENT, it_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_item_action() == DS_ACTION_SUCCESS
+    }
+    let .Some(ds_raw) = elh_test_read_blob(s, EIO_SAVE_KEY_DARKSTEEL_TOGGLES) else { assert false; return }
+    assert ds_raw.len() == 12u64 && (ds_raw[8u64] & EIO_DS_TOGGLE_BIT_GLIDER) != 0u8
+
+    // 12. on_player_leave evicts reopened session for player 9.
+    assert eio_encode_block_event(interact_vac, mut ev_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_block_interact()
+    }
+    let pl_buf: [u8; 16] = [0u8; 16]
+    assert eio_encode_player_event(EioPlayerEvent { op: EIO_PLAYER_OP_LEAVE, player_id: 9u64 }, mut pl_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_PLAYER_EVENT, pl_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_player_leave()
+        assert marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "") == "0"
+    }
+
+    // 13. on_block_break removes vacuum chest and spawns dropped item.
+    let brk_vac: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_BREAK,
+        player_id: 9u64,
+        block_hash: 0u64,
+        held_item_hash: 0u64,
+        dim: 0i32,
+        x: 3i32,
+        y: 64i32,
+        z: 3i32,
+        player_dim: 0i32,
+        clicked_face: FACE_UP,
+        sneaking: false,
+        px: 3.5f64,
+        py: 65.0f64,
+        pz: 5.0f64,
+    }
+    assert eio_encode_block_event(brk_vac, mut ev_buf)
+    elh_test_stage_blob(s, EIO_SAVE_KEY_BLOCK_EVENT, ev_buf)
+    provide { marrow.SimHostV2(s) } {
+        assert on_block_break()
+    }
+    let dropped_n: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        st.dropped_items.len()
+    })
+    assert dropped_n > 0u64
+
+    // 14-17. on_world_load, on_world_save, and on_shutdown round-trip cleanly.
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_load()
+        assert on_world_save()
+        on_shutdown()
+        let verify_live: EioLiveState = EioLiveState.new()
+        assert EioLiveState.load_world_state(mut verify_live)
+        assert verify_live.state.tick == 2u64
+        assert eio_machine_index_at(verify_live.state, 0i32, 3i32, 64i32, 3i32) is .None
+        assert verify_live.state.conduits.alive_bundles == 1u32
+    }
 }

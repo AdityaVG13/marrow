@@ -153,6 +153,14 @@ pub fn decode_siphon_link_blob(raw: [u8]) -> Option<(SiphonLink, u64)> {
     .Some((link, wire.get_u64_le(raw, 40u64)))
 }
 
+priv fn v2_extracted_abs(moved: i64) -> i64 {
+    if moved < 0i64 && moved != std.i64.MIN {
+        -moved
+    } else {
+        0i64
+    }
+}
+
 /// Executes one real conservation-safe hopper/siphon transfer across `link` using
 /// `marrow.WorldRead` and `marrow.WorldWrite`.
 ///
@@ -165,6 +173,13 @@ pub fn decode_siphon_link_blob(raw: [u8]) -> Option<(SiphonLink, u64)> {
 /// Returns the exact number of units inserted (`>= 0`). Performs zero heap allocations.
 pub fn siphon_step_link(link: SiphonLink) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
     if link.max_per_tick == 0u32 || link.slots_to_scan == 0u16 || link.src_face >= 6u8 || link.dst_face >= 6u8 {
+        return 0i64
+    }
+    if link.src_x == link.dst_x
+        && link.src_y == link.dst_y
+        && link.src_z == link.dst_z
+        && link.src_face == link.dst_face
+    {
         return 0i64
     }
     let scx: i32 = v2_chunk_coord(link.src_x)
@@ -189,21 +204,35 @@ pub fn siphon_step_link(link: SiphonLink) -> i64 needs { marrow.WorldRead, marro
             let sim_ext: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
                 link.dim, link.src_x, link.src_y, link.src_z, link.src_face, sh.key, -want, true,
             )
-            let can_pull: i64 = -sim_ext.moved
+            let raw_pull: i64 = v2_extracted_abs(sim_ext.moved)
+            let can_pull: i64 = if raw_pull < want { raw_pull } else { want }
             if can_pull > 0i64 {
                 let sim_ins: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
                     link.dim, link.dst_x, link.dst_y, link.dst_z, link.dst_face, sh.key, can_pull, true,
                 )
-                if sim_ins.moved > 0i64 {
+                let want_commit: i64 = if sim_ins.moved <= 0i64 {
+                    0i64
+                } else if sim_ins.moved < can_pull {
+                    sim_ins.moved
+                } else {
+                    can_pull
+                }
+                if want_commit > 0i64 {
                     let commit_ext: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
-                        link.dim, link.src_x, link.src_y, link.src_z, link.src_face, sh.key, -sim_ins.moved, false,
+                        link.dim, link.src_x, link.src_y, link.src_z, link.src_face, sh.key, -want_commit, false,
                     )
-                    let pulled: i64 = -commit_ext.moved
+                    let pulled: i64 = v2_extracted_abs(commit_ext.moved)
                     if pulled > 0i64 {
                         let commit_ins: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
                             link.dim, link.dst_x, link.dst_y, link.dst_z, link.dst_face, sh.key, pulled, false,
                         )
-                        let pushed: i64 = if commit_ins.moved > 0i64 { commit_ins.moved } else { 0i64 }
+                        let pushed: i64 = if commit_ins.moved <= 0i64 {
+                            0i64
+                        } else if commit_ins.moved < pulled {
+                            commit_ins.moved
+                        } else {
+                            pulled
+                        }
                         if pushed < pulled {
                             let _: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
                                 link.dim, link.src_x, link.src_y, link.src_z, link.src_face, sh.key, pulled - pushed, false,
@@ -246,7 +275,7 @@ pub fn on_server_tick_v2() -> i64 needs {
 
     let moved: i64 = siphon_step_link(link)
     let moved_u64: u64 = if moved > 0i64 { moved.to_u64() } else { 0u64 }
-    let next_total: u64 = prev_total + moved_u64
+    let next_total: u64 = if moved_u64 > std.u64.MAX - prev_total { std.u64.MAX } else { prev_total + moved_u64 }
     if moved > 0i64 && encode_siphon_link_blob(link, next_total, mut blob) {
         let _: bool = marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, blob)
     }

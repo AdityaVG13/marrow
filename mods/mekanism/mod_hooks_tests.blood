@@ -813,7 +813,7 @@ test "mek_mod_hooks_energy_cube_side_config_preserves_tag_and_zero_alloc_tick" {
     assert MekMachinePool.len(st.machines) == 2u64
 
     // Factory opens .Factory screen and drops basic_smelting_factory.
-    assert on_block_interact(mut st, 0i32, 2i32, 64i32, 0i32) is .None
+    assert on_block_interact(mut st, 0i32, 2i32, 64i32, 0i32) == .Some(.Factory)
     assert st.active_screen == .Factory
     let fac_drops: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 2i32, 64i32, 0i32)
     assert fac_drops.len() == 1u64 && fac_drops[0u64].0 == recipe_mek_key("basic_smelting_factory")
@@ -934,4 +934,536 @@ test "mek_mod_hooks_edge_cases_valves_qio_drives_chemicals_and_swap_selection" {
     assert mmh_test_drop_count(d_comb.view_of(), recipe_mek_key("combiner")) == 1i64
     assert mmh_test_drop_count(d_comb.view_of(), recipe_mc_key("raw_iron")) == 8i64
     assert mmh_test_drop_count(d_comb.view_of(), recipe_mc_key("cobblestone")) == 1i64
+}
+
+// ---------------------------------------------------------------------------
+// W4-4B-MEK-WIRE: all 35 screens, reach checks, break eviction, and hooks.blood
+// ---------------------------------------------------------------------------
+
+priv fn mmh_t_build_shell_ex(
+    mut st: MekModState,
+    dim: i32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    frame_id: str,
+    wall_id: str,
+    valve_id: str,
+    ctrl_id: str,
+    ctrl_dx: i32,
+    ctrl_dy: i32,
+    ctrl_dz: i32,
+    open_top: bool,
+) {
+    let dy: i32 = 0i32
+    while dy < sy {
+        let dz: i32 = 0i32
+        while dz < sz {
+            let dx: i32 = 0i32
+            while dx < sx {
+                let on_x: i32 = if dx == 0i32 || dx == sx - 1i32 { 1i32 } else { 0i32 }
+                let on_y: i32 = if dy == 0i32 || dy == sy - 1i32 { 1i32 } else { 0i32 }
+                let on_z: i32 = if dz == 0i32 || dz == sz - 1i32 { 1i32 } else { 0i32 }
+                let b: i32 = on_x + on_y + on_z
+                let skip_top: bool = open_top && dy == sy - 1i32 && on_x == 0i32 && on_z == 0i32
+                if !skip_top {
+                    if b >= 2i32 {
+                        assert on_block_place(mut st, frame_id, dim, x0 + dx, y0 + dy, z0 + dz)
+                    } else if b == 1i32 {
+                        let is_ctrl: bool = ctrl_id.len() > 0u64 && dx == ctrl_dx && dy == ctrl_dy && dz == ctrl_dz
+                        let is_valve: bool = dy == 1i32 && dz == 0i32 && dx == 1i32
+                        let bid: str = if is_ctrl { ctrl_id } else if is_valve { valve_id } else { wall_id }
+                        assert on_block_place(mut st, bid, dim, x0 + dx, y0 + dy, z0 + dz)
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+}
+
+priv fn mmh_t_assert_sim_sharp(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, min_surfaces: u64, expected_panel_id: str) {
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        assert s.surfaces.len() + s.nine_slice_draws.len() >= min_surfaces
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
+            assert style.radius_px == 0u8
+            assert mmh_test_is_whole_px(r.x) && mmh_test_is_whole_px(r.y)
+            assert mmh_test_is_whole_px(r.w) && mmh_test_is_whole_px(r.h)
+            i += 1u64
+        }
+        assert s.current_layer == marrow.UiLayer.Base
+        assert s.clip_stack.len() == 0u64
+        let found: bool = false
+        let ni: u64 = 0u64
+        while ni < s.tree.len() {
+            if s.tree[ni].id == expected_panel_id {
+                found = true
+            }
+            ni += 1u64
+        }
+        assert found
+        true
+    })
+    assert ok
+}
+
+priv fn mmh_t_ext_panel_id(ek: MekExtScreenKind) -> str {
+    match ek {
+        .ThermoelectricBoiler => "mse.boiler.panel",
+        .ThermalEvaporation => "mse.evap.panel",
+        .InductionMatrix => "mse.ind.panel",
+        .Sps => "mse.sps.panel",
+        .FormulaicAssemblicator => "mse.asm.panel",
+        .Teleporter | .PortableTeleporter => "mse.tp.panel",
+        .QuantumEntangloporter => "mse.qe.panel",
+        .LogisticalSorter => "mse.ls.panel",
+        .ModificationStation => "mse.ms.panel",
+        .Robit => "mse.robit.panel",
+    }
+}
+
+test "mek_mod_hooks_all_35_screens_open_render_sharp_and_sync" {
+    let refs: [MekScreenRef; 35] = mek_all_screen_refs()
+    assert refs.len() == MEK_TOTAL_SCREEN_COUNT
+    let seen_ids: [u32; 35] = [0u32; 35]
+    let st: MekModState = MekModState.with_demo()
+    st.player_tool = MekaToolState.new()
+    let _: u8 = MekaToolState.install_module(mut st.player_tool, EXCAVATION_ESCALATION, 2u8)
+    let r_ent: RobitState = RobitState.new(ai.EntityId { bits: 501u64 }, robit_pos(0.0f64, 64.0f64, 0.0f64))
+    st.robits.push(move r_ent)
+    st.robit_aux.push(RobitAuxState.new(0i32))
+
+    let i: u64 = 0u64
+    while i < 35u64 {
+        let scr: MekScreenRef = refs[i]
+        let kid: u32 = mek_screen_ref_kind_id(scr)
+        assert kid > 0u32
+        let j: u64 = 0u64
+        while j < i {
+            assert seen_ids[j] != kid
+            j += 1u64
+        }
+        seen_ids[i] = kid
+        let shash: u64 = mek_screen_ref_schema_hash(scr)
+        assert shash != 0u64
+        let (pw, ph): (i16, i16) = mek_screen_ref_size(scr)
+        assert pw > 0i16 && ph > 0i16
+        assert mek_screen_ref_title(scr).len() > 0u64
+
+        assert open_screen_ref(mut st, 1u64, scr, 0i32, 0i32, 64i32, 0i32)
+        assert active_screen_ref(st) == .Some(scr)
+        assert st.ui.has_active_session
+        let .Some(ns) = net.ScreenSessionTable.get(st.sessions, 1u64) else { assert false; return }
+        assert ns.kind_id == kid && ns.schema_hash == shash
+
+        // Render via UiContext (both light and dark) and verify radius_px == 0.
+        let pi: u64 = 0u64
+        while pi < 2u64 {
+            st.dark = pi == 1u64
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
+            on_hud_2d(mut st, mut ctx)
+            mmh_test_assert_sharp(mut ctx)
+            assert ctx.inst_count >= 10u32
+            pi += 1u64
+        }
+
+        // Encode full SyncState snapshot and round-trip decode against active_sync_schema.
+        let bw: net.BitWriter = net.BitWriter.new()
+        let encoded: u32 = mek_encode_active_sync(mut st, true, mut bw)
+        assert encoded > 0u32
+        let raw: Vec<u8> = net.BitWriter.finish(move bw)
+        let cli: net.SyncState = net.SyncState.new(st.ui.active_sync_schema, ns.screen_id, 0u32)
+        let br: net.BitReader = net.BitReader.new(raw.view_of())
+        assert net.decode_s2c_delta(st.ui.active_sync_schema, mut cli, mut br) == net.SyncErr.Ok
+
+        // For all 11 extended screens, also render directly through marrow.UiV2 (SimHostV2).
+        if scr is .Ext(ek) {
+            let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+            defer marrow.sim_close(move sim)
+            if ek == .Robit {
+                let tabs: [RobitTab; 5] = [.Main, .Crafting, .Inventory, .Smelting, .Repair]
+                let ti: u64 = 0u64
+                while ti < 5u64 {
+                    st.robit_aux[0u64].active_tab = tabs[ti]
+                    provide { marrow.SimHostV2(sim) } {
+                        assert on_hud_2d_ext(mut st)
+                    }
+                    ti += 1u64
+                }
+            } else {
+                provide { marrow.SimHostV2(sim) } {
+                    assert on_hud_2d_ext(mut st)
+                }
+            }
+            mmh_t_assert_sim_sharp(sim, 3u64, mmh_t_ext_panel_id(ek))
+        }
+
+        close_screen(mut st)
+        assert st.active_screen == .None
+        assert net.ScreenSessionTable.get(st.sessions, 1u64).is_none()
+        i += 1u64
+    }
+    assert st.session_anchors.len() == 0u64
+}
+
+test "mek_mod_hooks_all_placed_blocks_open_reach_and_evict_on_break" {
+    let blocks: [str; 25] = [
+        "enrichment_chamber",
+        "metallurgic_infuser",
+        "chemical_infuser",
+        "electrolytic_separator",
+        "pressurized_reaction_chamber",
+        "rotary_condensentrator",
+        "chemical_dissolution_chamber",
+        "chemical_washer",
+        "chemical_crystallizer",
+        "isotopic_centrifuge",
+        "solar_neutron_activator",
+        "antiprotonic_nucleosynthesizer",
+        "painting_machine",
+        "basic_fluid_tank",
+        "basic_chemical_tank",
+        "basic_energy_cube",
+        "basic_smelting_factory",
+        "digital_miner",
+        "qio_dashboard",
+        "qio_drive_array",
+        "formulaic_assemblicator",
+        "teleporter",
+        "quantum_entangloporter",
+        "logistical_sorter",
+        "modification_station",
+    ]
+    let st: MekModState = MekModState.new()
+    let i: u64 = 0u64
+    while i < 25u64 {
+        let bid: str = blocks[i]
+        let x: i32 = (i * 3u64).to_i32()
+        let .Some(expected) = block_screen_ref(bid) else { assert false; return }
+        assert on_block_place(mut st, bid, 0i32, x, 64i32, 0i32)
+
+        // Out-of-reach and wrong-dimension clicks are rejected without opening a session.
+        assert on_block_interact_ex(mut st, 1u64, 0i32, x.to_f64() + 20.0f64, 65.0f64, 0.5f64, 0i32, x, 64i32, 0i32).is_none()
+        assert on_block_interact_ex(mut st, 1u64, -1i32, x.to_f64() + 0.5f64, 65.0f64, 0.5f64, 0i32, x, 64i32, 0i32).is_none()
+        assert net.ScreenSessionTable.len(st.sessions) == 0u64
+
+        // In-reach click opens exact screen for player 1 and player 2.
+        assert on_block_interact_ex(mut st, 1u64, 0i32, x.to_f64() + 0.5f64, 65.0f64, 0.5f64, 0i32, x, 64i32, 0i32) == .Some(expected)
+        assert active_screen_ref(st) == .Some(expected)
+        assert on_block_interact_ex(mut st, 2u64, 0i32, x.to_f64() + 0.5f64, 65.0f64, 0.5f64, 0i32, x, 64i32, 0i32) == .Some(expected)
+        assert net.ScreenSessionTable.len(st.sessions) == 2u64
+
+        // Verify reach validation and C2S checks.
+        let .Some(s1) = net.ScreenSessionTable.get(st.sessions, 1u64) else { assert false; return }
+        assert mek_check_session_reach(st, 1u64, 0i32, x.to_f64() + 0.5f64, 65.0f64, 0.5f64) == net.SessionErr.Ok
+        assert mek_check_session_reach(st, 1u64, 0i32, x.to_f64() + 25.0f64, 65.0f64, 0.5f64) == net.SessionErr.OutOfReach
+        assert mek_check_session_reach(st, 1u64, 1i32, x.to_f64() + 0.5f64, 65.0f64, 0.5f64) == net.SessionErr.OutOfReach
+        assert mek_validate_c2s_packet(st, 1u64, s1.screen_id + 99u32, s1.revision, 0i32, x.to_f64() + 0.5f64, 65.0f64, 0.5f64) == net.SessionErr.ScreenMismatch
+        assert mek_validate_c2s_packet(st, 1u64, s1.screen_id, s1.revision + 1u32, 0i32, x.to_f64() + 0.5f64, 65.0f64, 0.5f64) == net.SessionErr.StaleRevision
+        assert mek_validate_c2s_packet(st, 1u64, s1.screen_id, s1.revision, 0i32, x.to_f64() + 25.0f64, 65.0f64, 0.5f64) == net.SessionErr.OutOfReach
+
+        // Breaking the block evicts BOTH players and closes local active_screen.
+        let drops: Vec<(u64, i64)> = on_block_break(mut st, 0i32, x, 64i32, 0i32)
+        assert drops.len() >= 1u64
+        assert net.ScreenSessionTable.len(st.sessions) == 0u64
+        assert st.active_screen == .None
+        assert !st.ui.has_active_session
+        i += 1u64
+    }
+
+    // Walk-away eviction via mek_validate_or_evict_session.
+    assert on_block_place(mut st, "enrichment_chamber", 0i32, 200i32, 64i32, 0i32)
+    assert on_block_interact_ex(mut st, 1u64, 0i32, 200.5f64, 65.0f64, 0.5f64, 0i32, 200i32, 64i32, 0i32) == .Some(.Core(.ElectricMachine))
+    assert mek_validate_or_evict_session(mut st, 1u64, 0i32, 200.5f64, 65.0f64, 0.5f64)
+    assert !mek_validate_or_evict_session(mut st, 1u64, 0i32, 250.0f64, 65.0f64, 0.5f64)
+    assert st.active_screen == .None && net.ScreenSessionTable.len(st.sessions) == 0u64
+
+    // PortableTeleporter stays reachable across dimensions and distance.
+    assert open_portable_teleporter_screen(mut st, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64) == .Some(.Ext(.PortableTeleporter))
+    assert mek_validate_or_evict_session(mut st, 1u64, -1i32, 9999.0f64, 128.0f64, -9999.0f64)
+    assert active_screen_ref(st) == .Some(.Ext(.PortableTeleporter))
+    close_screen(mut st)
+
+    // Robit screen enforces reach and evicts on pickup.
+    assert on_block_place(mut st, "chargepad", 0i32, 50i32, 64i32, 50i32)
+    let .Some(ridx) = mek_spawn_robit_pure(mut st, 0i32, 50i32, 64i32, 50i32, ai.EntityId { bits: 777u64 }, 50_000i64) else { assert false; return }
+    assert open_robit_screen(mut st, 1u64, ridx, 0i32, 80.0f64, 64.0f64, 50.0f64).is_none()
+    assert open_robit_screen(mut st, 1u64, ridx, 0i32, 50.5f64, 65.0f64, 50.5f64) == .Some(.Ext(.Robit))
+    assert !mek_validate_or_evict_session(mut st, 1u64, 0i32, 80.0f64, 64.0f64, 50.0f64)
+    assert open_robit_screen(mut st, 1u64, ridx, 0i32, 50.5f64, 65.0f64, 50.5f64) == .Some(.Ext(.Robit))
+    assert mek_pickup_robit(mut st, ridx) == .Some(50_000i64)
+    assert st.active_screen == .None && net.ScreenSessionTable.len(st.sessions) == 0u64
+}
+
+priv fn mmh_t_check_mb_screen_and_evict(
+    mut st: MekModState,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    break_x: i32,
+    break_y: i32,
+    break_z: i32,
+    expected: MekScreenRef,
+) {
+    assert on_block_interact_ex(mut st, 1u64, 0i32, vx.to_f64() + 30.0f64, vy.to_f64(), vz.to_f64(), 0i32, vx, vy, vz).is_none()
+    assert on_block_interact_ex(mut st, 1u64, 0i32, vx.to_f64() + 0.5f64, vy.to_f64() + 0.5f64, vz.to_f64() - 1.0f64, 0i32, vx, vy, vz) == .Some(expected)
+    assert on_block_interact_ex(mut st, 2u64, 0i32, vx.to_f64() + 0.5f64, vy.to_f64() + 0.5f64, vz.to_f64() - 1.0f64, 0i32, vx, vy, vz) == .Some(expected)
+    assert active_screen_ref(st) == .Some(expected)
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut ctx)
+    mmh_test_assert_sharp(mut ctx)
+    assert ctx.inst_count >= 10u32
+
+    // Breaking a DIFFERENT corner casing block unforms the multiblock and evicts both watchers.
+    let _: Vec<(u64, i64)> = on_block_break(mut st, 0i32, break_x, break_y, break_z)
+    assert net.ScreenSessionTable.len(st.sessions) == 0u64
+    assert st.active_screen == .None
+}
+
+test "mek_mod_hooks_all_8_multiblocks_open_render_reach_and_evict" {
+    let st: MekModState = MekModState.new()
+
+    // 1. DynamicTank (3x3x3)
+    mmh_t_build_shell_ex(mut st, 0i32, 0i32, 64i32, 0i32, 3i32, 3i32, 3i32, "dynamic_tank", "structural_glass", "dynamic_valve", "", -1i32, -1i32, -1i32, false)
+    mmh_t_check_mb_screen_and_evict(mut st, 1i32, 65i32, 0i32, 2i32, 66i32, 2i32, .Core(.DynamicTank))
+
+    // 2. FissionReactor (3x4x3)
+    assert on_block_place(mut st, "fission_fuel_assembly", 0i32, 11i32, 65i32, 1i32)
+    assert on_block_place(mut st, "control_rod_assembly", 0i32, 11i32, 66i32, 1i32)
+    mmh_t_build_shell_ex(mut st, 0i32, 10i32, 64i32, 0i32, 3i32, 4i32, 3i32, "fission_reactor_casing", "reactor_glass", "fission_reactor_port", "", -1i32, -1i32, -1i32, false)
+    mmh_t_check_mb_screen_and_evict(mut st, 11i32, 65i32, 0i32, 12i32, 67i32, 2i32, .Core(.FissionReactor))
+
+    // 3. Boiler (3x4x3)
+    assert on_block_place(mut st, "superheating_element", 0i32, 21i32, 65i32, 1i32)
+    assert on_block_place(mut st, "pressure_disperser", 0i32, 21i32, 66i32, 1i32)
+    mmh_t_build_shell_ex(mut st, 0i32, 20i32, 64i32, 0i32, 3i32, 4i32, 3i32, "boiler_casing", "structural_glass", "boiler_valve", "", -1i32, -1i32, -1i32, false)
+    mmh_t_check_mb_screen_and_evict(mut st, 21i32, 65i32, 0i32, 22i32, 67i32, 2i32, .Ext(.ThermoelectricBoiler))
+
+    // 4. Turbine (5x5x5)
+    assert on_block_place(mut st, "turbine_rotor", 0i32, 32i32, 65i32, 2i32)
+    assert on_block_place(mut st, "electromagnetic_coil", 0i32, 32i32, 66i32, 2i32)
+    mmh_t_build_shell_ex(mut st, 0i32, 30i32, 64i32, 0i32, 5i32, 5i32, 5i32, "turbine_casing", "turbine_vent", "turbine_valve", "", -1i32, -1i32, -1i32, false)
+    mmh_t_check_mb_screen_and_evict(mut st, 31i32, 65i32, 0i32, 34i32, 68i32, 4i32, .Core(.IndustrialTurbine))
+
+    // 5. EvapTower (4x4x4)
+    mmh_t_build_shell_ex(mut st, 0i32, 40i32, 64i32, 0i32, 4i32, 4i32, 4i32, "thermal_evaporation_block", "thermal_evaporation_block", "thermal_evaporation_valve", "thermal_evaporation_controller", 2i32, 1i32, 0i32, true)
+    mmh_t_check_mb_screen_and_evict(mut st, 41i32, 65i32, 0i32, 43i32, 67i32, 3i32, .Ext(.ThermalEvaporation))
+
+    // 6. InductionMatrix (3x4x3)
+    assert on_block_place(mut st, "basic_induction_cell", 0i32, 51i32, 65i32, 1i32)
+    assert on_block_place(mut st, "basic_induction_provider", 0i32, 51i32, 66i32, 1i32)
+    mmh_t_build_shell_ex(mut st, 0i32, 50i32, 64i32, 0i32, 3i32, 4i32, 3i32, "induction_casing", "structural_glass", "induction_port", "", -1i32, -1i32, -1i32, false)
+    mmh_t_check_mb_screen_and_evict(mut st, 51i32, 65i32, 0i32, 52i32, 67i32, 2i32, .Ext(.InductionMatrix))
+
+    // 7. FusionReactor (5x5x5)
+    mmh_t_build_shell_ex(mut st, 0i32, 60i32, 64i32, 0i32, 5i32, 5i32, 5i32, "fusion_reactor_frame", "reactor_glass", "fusion_reactor_port", "fusion_reactor_controller", 2i32, 4i32, 2i32, false)
+    mmh_t_check_mb_screen_and_evict(mut st, 61i32, 65i32, 0i32, 64i32, 68i32, 4i32, .Core(.FusionReactor))
+
+    // 8. SPS (7x7x7)
+    assert on_block_place(mut st, "supercharged_coil", 0i32, 71i32, 65i32, 1i32)
+    mmh_t_build_shell_ex(mut st, 0i32, 70i32, 64i32, 0i32, 7i32, 7i32, 7i32, "sps_casing", "structural_glass", "sps_port", "", -1i32, -1i32, -1i32, false)
+    mmh_t_check_mb_screen_and_evict(mut st, 71i32, 65i32, 0i32, 76i32, 70i32, 6i32, .Ext(.Sps))
+}
+
+test "mek_hooks_live_tools_robit_suit_tool_rad_and_chunk_gen" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let live: MekLiveState = MekLiveState.new()
+    provide { marrow.SimHostV2(sim) } {
+        MekLiveState.init(mut live)
+    }
+    assert live.initialized
+
+    // Configurator paints a transporter and cycles a machine face via hooks.blood.
+    assert MekLiveState.place_block(mut live, "basic_logistical_transporter", 0i32, 0i32, 64i32, 0i32)
+    let cfg_res: ConfiguratorResult = MekLiveState.use_configurator(mut live, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, false, 3u8)
+    assert cfg_res.changed && cfg_res.new_color == 3u8
+    assert live.state.player_configurator.energy < CONFIGURATOR_ENERGY_CAP
+
+    // CardboardBox wraps and unwraps a charged EnergyCube preserving energy.
+    assert MekLiveState.place_block(mut live, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32)
+    assert insert_block_energy(mut live.state, 0i32, 2i32, 64i32, 0i32, 1_500i64) == 1_500i64
+    let wrap_out: MekBlockUseOutcome = MekLiveState.interact_block_with_item(mut live, 1u64, 0i32, 2.5f64, 65.0f64, 0.5f64, 0i32, 2i32, 64i32, 0i32, 0u8, false, .CardboardBox)
+    assert wrap_out.handled && wrap_out.world_changed
+    assert find_block_at(live.state, 0i32, 2i32, 64i32, 0i32) is .Some((.CardboardBox, _))
+    let unwrap_out: MekBlockUseOutcome = MekLiveState.interact_block_with_item(mut live, 1u64, 0i32, 2.5f64, 65.0f64, 0.5f64, 0i32, 2i32, 64i32, 0i32, 0u8, true, .CardboardBox)
+    assert unwrap_out.handled && unwrap_out.world_changed
+    let .Some(ec_idx) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+    assert live.state.energy_cubes.cubes[ec_idx].energy == 1_500i64
+
+    // GaugeDropper extracts from machine and inserts into standalone FluidTank.
+    assert MekLiveState.place_block(mut live, "electrolytic_separator", 0i32, 4i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "basic_fluid_tank", 0i32, 6i32, 64i32, 0i32)
+    let .Some(sep_idx) = find_machine_at_dim(live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+    live.state.machines.fluid_in_key[sep_idx] = fluid_key(FLUID_WATER).bits
+    live.state.machines.fluid_in_mb[sep_idx] = 2_000i64
+    let gd1: GaugeDropperResult = MekLiveState.use_gauge_dropper_machine(mut live, 0i32, 4i32, 64i32, 0i32, .FluidIn, .ExtractFromTank)
+    assert gd1.changed && gd1.moved_mb == GAUGE_DROPPER_CAP_MB
+    assert live.state.machines.fluid_in_mb[sep_idx] == 1_000i64
+    let gd2: GaugeDropperResult = MekLiveState.use_gauge_dropper_tank(mut live, 0i32, 6i32, 64i32, 0i32, .TransferOrExtract)
+    assert gd2.changed && gd2.moved_mb == GAUGE_DROPPER_CAP_MB
+    let .Some(tk_idx) = find_standalone_tank_at(live.state, 0i32, 6i32, 64i32, 0i32) else { assert false; return }
+    assert live.state.standalone_tanks[tk_idx].amount_mb == GAUGE_DROPPER_CAP_MB
+
+    // Robit spawn on Chargepad (via WorldWrite), dock/charge, step, open 5-tab screen, pickup.
+    assert MekLiveState.place_block(mut live, "chargepad", 0i32, 10i32, 64i32, 10i32)
+    let .Some(pidx) = find_chargepad_at(live.state, 0i32, 10i32, 64i32, 10i32) else { assert false; return }
+    let cp: ChargepadState = live.state.chargepads[pidx]
+    let _: i64 = ChargepadState.insert_energy(mut cp, 10_000i64)
+    live.state.chargepads[pidx] = cp
+    let spawned: Option<(u64, ai.EntityId)> = provide { marrow.SimHostV2(sim) } {
+        MekLiveState.spawn_robit(mut live, 0i32, 10i32, 64i32, 10i32, 2_000i64)
+    }
+    let .Some((ridx, _reid)) = spawned else { assert false; return }
+    let charged: i64 = MekLiveState.dock_robit(mut live, ridx, 0i32, 10i32, 64i32, 10i32)
+    assert charged > 0i64
+    let _sr: MekaSuitTickResult = MekLiveState.tick_entities(mut live)
+    assert MekLiveState.open_robit(mut live, 1u64, ridx, 0i32, 10.5f64, 65.0f64, 10.5f64) == .Some(.Ext(.Robit))
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.render_hud_ext(mut live)
+    }
+    assert MekLiveState.pickup_robit(mut live, ridx).is_some()
+    assert live.state.active_screen == .None
+
+    // MekaSuit step + apply_mekasuit_movement + combat damage + Geiger/Dosimeter HUD plate.
+    live.state.player_suit = MekaSuitRig.full_charged()
+    let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_CHEST], MEKASUIT_MOD_GRAVITATIONAL_MODULATING, 1u8)
+    let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_GEIGER, 1u8)
+    let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_DOSIMETER, 1u8)
+    let inp: MekaSuitTickInput = mek_default_suit_input()
+    inp.flying = true
+    let suit_res: MekaSuitTickResult = provide { marrow.SimHost(sim) } {
+        MekLiveState.step_and_apply_mekasuit(mut live, 1u32, inp)
+    }
+    assert suit_res.grav_flight_active && suit_res.show_geiger && suit_res.show_dosimeter
+    assert live.state.ui.show_rad_hud
+    let (rem_hp, _rem_rad): (f32, f32) = MekLiveState.combat_damage(mut live, 10.0f32, .Physical, 0.0f32)
+    assert rem_hp < 10.0f32
+
+    // GeigerCounter & Dosimeter readouts + sharp HUD plate.
+    thermo.RadiationField.emit(mut live.state.radiation, 0i32, 0i32, 0i32, 500_000i64)
+    let _: i64 = thermo.RadiationField.expose_entity(mut live.state.radiation, 1u64, 0i32, 0i32, 0i32, 10_000u32)
+    let gr: GeigerReading = MekLiveState.read_geiger(mut live, 0i32, 0i32, 0i32)
+    let dr: DosimeterReading = MekLiveState.read_dosimeter(mut live, 1u64)
+    assert gr.usv_per_hr == 500_000i64 && dr.dose_nsv > 0i64
+    let g_out: MekBlockUseOutcome = MekLiveState.interact_block_with_item(mut live, 1u64, 0i32, 0.5f64, 64.0f64, 0.5f64, 0i32, 0i32, 64i32, 0i32, 0u8, false, .GeigerCounter)
+    assert g_out.handled && g_out.geiger_usv_per_hr == 500_000i64
+    let d_out: MekBlockUseOutcome = MekLiveState.interact_block_with_item(mut live, 1u64, 0i32, 0.5f64, 64.0f64, 0.5f64, 0i32, 0i32, 64i32, 0i32, 0u8, false, .Dosimeter)
+    assert d_out.handled && d_out.dosimeter_dose_nsv == dr.dose_nsv
+    let rctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut rctx, 640i32, 360i32, 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
+    MekLiveState.render_hud(mut live, mut rctx)
+    mmh_test_assert_sharp(mut rctx)
+    assert rctx.inst_count > 0u32
+
+    // MekaTool vein-mine, attack, and teleport via hooks.blood.
+    let _: i64 = MekaToolState.charge(mut live.state.player_tool, MEKATOOL_BASE_ENERGY_CAP)
+    let _: u8 = MekaToolState.install_module(mut live.state.player_tool, VEIN_MINING, 1u8)
+    let _: u8 = MekaToolState.install_module(mut live.state.player_tool, ATTACK_AMPLIFICATION, 4u8)
+    let _: u8 = MekaToolState.set_attack_mode(mut live.state.player_tool, 4u8)
+    let _: u8 = MekaToolState.install_module(mut live.state.player_tool, TELEPORTATION, 1u8)
+    let mined_count: u32 = provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, 30i32, 40i32, 30i32, 555u32)
+        marrow.WorldWrite.set_block(0i32, 31i32, 40i32, 30i32, 555u32)
+        marrow.WorldWrite.set_block(0i32, 30i32, 41i32, 30i32, 555u32)
+        let (mr, _coords): (MekaToolMineResult, Vec<(i32, i32, i32)>) = MekLiveState.tool_vein_mine(mut live, 0i32, 30i32, 40i32, 30i32)
+        mr.mined_count
+    }
+    assert mined_count == 3u32
+    let atk: MekaToolAttackResult = MekLiveState.tool_attack(mut live, 1.0f32, false, 0u32, 0u32)
+    assert atk.powered && atk.damage > MEKATOOL_BASE_ATTACK
+    let tp_res: MekaToolTeleportResult = MekLiveState.tool_teleport(mut live, 0.0f64, 64.0f64, 0.0f64, 10.0f64, 64.0f64, 0.0f64)
+    assert tp_res.ok && tp_res.energy_used > 0i64
+
+    // 5-ore on_chunk_gen_ores dispatch via hooks.blood.
+    let sample: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
+    let _: u32 = mek_chunk_gen_veins(0x6D61_7272_6F77u64, 0i32, 2i32, 2i32, mut sample)
+    let target: MekOrePlacementBlock = sample[0u64]
+    let placed: u32 = provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, target.x, target.y, target.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, target.x + 1i32, target.y, target.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, target.x - 1i32, target.y, target.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, target.x, target.y + 1i32, target.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, target.x, target.y - 1i32, target.z, 1001u32)
+        marrow.WorldWrite.set_block(0i32, target.x, target.y, target.z + 1i32, 1001u32)
+        marrow.WorldWrite.set_block(0i32, target.x, target.y, target.z - 1i32, 1001u32)
+        MekLiveState.chunk_gen(mut live, 0x6D61_7272_6F77u64, 0i32, 2i32, 2i32, 1001u32, 1002u32)
+    }
+    assert placed >= 1u32 && live.ores_placed_total == placed.to_u64() && live.chunks_generated == 1u64
+
+    // Save/load round-trip via marrow.Save preserves companion pool alignment.
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.save_world(mut live)
+        assert !live.dirty
+    }
+    let live2: MekLiveState = MekLiveState.new()
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.load_world(mut live2)
+    }
+    assert find_chargepad_at(live2.state, 0i32, 10i32, 64i32, 10i32).is_some()
+    assert find_standalone_tank_at(live2.state, 0i32, 6i32, 64i32, 0i32).is_some()
+    assert find_energy_cube_at(live2.state, 0i32, 2i32, 64i32, 0i32).is_some()
+}
+
+test "mek_hooks_bmod_v2_all_18_entrypoints" {
+    let names: Vec<str> = mek_bmod_hook_fn_names()
+    assert names.len() == MEK_BMOD_HOOK_COUNT
+    let i: u64 = 0u64
+    while i < names.len() {
+        assert names[i].len() > 0u64
+        let j: u64 = 0u64
+        while j < i {
+            assert names[j] != names[i]
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        let _ct: bool = on_client_tick_v2()
+        let _st: u64 = on_server_tick_v2()
+        on_hud_2d_v2()
+        let _cg: u32 = on_chunk_gen()
+        assert !on_net_c2s()
+        assert !on_net_s2c()
+        on_block_place_v2()
+        on_block_break_v2()
+        on_block_interact_v2()
+        on_chunk_load()
+        on_chunk_unload()
+        assert !on_world_load_v2()
+        assert on_world_save_v2()
+        on_entity_tick()
+        on_combat_damage()
+        on_item_action()
+        on_shutdown()
+    }
+
+    // Verify rising-edge KEY_ESCAPE dismissal in MekLiveState.tick_client.
+    let live: MekLiveState = MekLiveState.new()
+    assert MekLiveState.open_portable_teleporter(mut live, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64).is_some()
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.tick_client(mut live)
+        assert live.state.active_screen == .None
+        assert !MekLiveState.tick_client(mut live)
+        assert MekLiveState.net_c2s(mut live) == 0u32
+        assert MekLiveState.net_s2c(mut live) == 0u32
+    }
+    MekLiveState.chunk_unload(mut live, 0i32, 0i32, 0i32)
+    MekLiveState.chunk_load(mut live, 0i32, 0i32, 0i32)
+    MekLiveState.shutdown(mut live)
+    assert !live.initialized
 }

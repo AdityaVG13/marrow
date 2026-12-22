@@ -605,3 +605,509 @@ test "world_live_hook_dispatch_save_and_load" {
         assert c2.world_mirror.world_time == 500i64
     }
 }
+priv layer LiveMrtInvoker(seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>>): marrow.VtableInvoker needs { sys.SysC, RtC } {
+    fn call(ctx: marrow.VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let in_addr: u64 = if in_bytes.len() > 0u64 {
+            let p: u64 = RtC.mrt_alloc_zero(in_bytes.len())
+            sys.SysC.msys_mem_write(p, in_bytes)
+            p
+        } else {
+            0u64
+        }
+        defer RtC.mrt_free(in_addr)
+        let out_addr: u64 = if out_buf.len() > 0u64 {
+            RtC.mrt_alloc_zero(out_buf.len())
+        } else {
+            0u64
+        }
+        defer RtC.mrt_free(out_addr)
+        let rc: i32 = svc_dispatch_with_handles(
+            svc_id,
+            RtC.mrt_slot_caps_get(ctx.mod_slot),
+            RtC.mrt_slot_flags_get(ctx.mod_slot),
+            ctx.host_ctx,
+            ctx.mod_slot,
+            op,
+            in_addr,
+            in_bytes.len().to_u32(),
+            out_addr,
+            out_buf.len().to_u32(),
+            ui_handle(),
+            bridge_handle(),
+        )
+        assert rc != abi_vtable.SVC_ERR_UNKNOWN_OP
+        assert rc != abi_vtable.SVC_ERR_BAD_ARG
+        if rc > 0i32 && out_addr != 0u64 {
+            let n: u64 = rc.to_u64()
+            if n <= out_buf.len() {
+                sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..n])
+            }
+        }
+        if rc >= 0i32 {
+            let tag: u32 = (svc_id << 16u32) | op
+            let _: bool = std.sync.Shared.with_mutex<Vec<u32>, bool>(seen, |mut v: Vec<u32>| -> bool {
+                let i: u64 = 0u64
+                while i < v.len() {
+                    if v[i] == tag {
+                        return false
+                    }
+                    i += 1u64
+                }
+                v.push(tag)
+                true
+            })
+        }
+        rc
+    }
+}
+
+priv fn lt_sample_mesh_inst() -> marrow.MeshInstance {
+    marrow.MeshInstance {
+        rel_pos_sx: [1.0f32, 2.0f32, 3.0f32, 1.0f32],
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale_yz: [1.0f32, 1.0f32],
+        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+        rgba_le: 0xFFFF_FFFFu32,
+        light_mat: [15u8, 15u8, 0u8, 0u8],
+        meta: [0u16, 0u16, 0u16, 0u16],
+    }
+}
+
+priv fn lt_sample_beam_seg() -> marrow.BeamSegment {
+    marrow.BeamSegment {
+        rel_start: [0.0f32, 1.0f32, 0.0f32],
+        width: 0.1f32,
+        rel_end: [2.0f32, 1.0f32, 0.0f32],
+        glow_or_dash: 1.0f32,
+        rgba_start: 0xFF00_00FFu32,
+        rgba_end: 0x00FF_00FFu32,
+        uv_flags: [0u16, 0u16, 0u16, 0u16],
+    }
+}
+
+test "vtable_dispatch_all_97_ops_and_capability_matrix" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        let slot: u32 = BUILTIN_MOD_COUNT
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        assert required_cap_for_op(abi_vtable.SVC_CORE, 0u32) == abi_vtable.SVC_BIT_CORE
+        assert required_cap_for_op(abi_vtable.SVC_INPUT, 0u32) == 0u64
+        assert required_cap_for_op(99u32, 0x0001u32) == 0u64
+
+        let total_ops: u32 = 0u32
+        let svc: u32 = 0u32
+        while svc < abi_vtable.SVC_COUNT {
+            let count: u32 = marrow.op_count_for_service(svc)
+            let cap_bit: u64 = abi_vtable.svc_cap_bit(svc)
+            assert cap_bit != 0u64
+            let local: u32 = 1u32
+            while local <= count {
+                let op: u32 = (svc << 8u32) | local
+                assert required_cap_for_op(svc, op) == cap_bit
+
+                // Missing only this service's bit -> SVC_ERR_DENIED.
+                RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~cap_bit), BMOD_SLOT_FLAG_ACTIVE)
+                assert mrt_svc_dispatch(svc, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32) == abi_vtable.SVC_ERR_DENIED
+
+                // Quarantined slot with full mask -> SVC_ERR_DENIED.
+                RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
+                assert mrt_svc_dispatch(svc, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32) == abi_vtable.SVC_ERR_DENIED
+
+                // Granted capability with live handles -> never SVC_ERR_UNKNOWN_OP or SVC_ERR_DENIED.
+                RtC.mrt_slot_caps_set(slot, cap_bit, BMOD_SLOT_FLAG_ACTIVE)
+                let live_rc: i32 = mrt_svc_dispatch(svc, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32)
+                assert live_rc != abi_vtable.SVC_ERR_UNKNOWN_OP
+                assert live_rc != abi_vtable.SVC_ERR_DENIED
+
+                // Null-handle checked entry -> never SVC_ERR_UNKNOWN_OP (returns SVC_ERR_UNSUPPORTED).
+                let chk_rc: i32 = svc_dispatch_checked(svc, cap_bit, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, op, in_addr, 0u32, out_addr, 256u32)
+                assert chk_rc == abi_vtable.SVC_ERR_UNSUPPORTED
+
+                total_ops += 1u32
+                local += 1u32
+            }
+            // Out-of-range local opcode and cross-service mismatch -> SVC_ERR_UNKNOWN_OP.
+            let bad_op: u32 = (svc << 8u32) | (count + 1u32)
+            let cross_op: u32 = (((svc + 1u32) % abi_vtable.SVC_COUNT) << 8u32) | 1u32
+            assert required_cap_for_op(svc, bad_op) == 0u64
+            assert required_cap_for_op(svc, cross_op) == 0u64
+            RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+            assert mrt_svc_dispatch(svc, 0u64, slot, bad_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
+            assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
+            svc += 1u32
+        }
+        assert total_ops == 97u32
+    }
+}
+
+test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        let nb: HostBridge = HostBridge.new()
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        let pkt_addr: u64 = RtC.mrt_alloc_zero(wire.PACKET_ARENA_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        defer RtC.mrt_free(pkt_addr)
+
+        nb.mc_version = wire.MC_26_1_2
+        nb.frame_index = 77u64
+        nb.dt_sec = 0.02f32
+        nb.time_ns = 999_000u64
+        nb.mouse_x = 12.5f32
+        nb.mouse_y = 34.5f32
+        nb.mouse_buttons = 5u32
+        nb.scroll_y = -2.0f32
+        nb.keys_down = bitmap_set(mut nb.keys_down, 65u32, true)
+        nb.key_mods = marrow.MOD_SHIFT
+        nb.typed_chars.push(0x41u32)
+        nb.typed_chars.push(0x42u32)
+        nb.cmd_ring_addr = cmd_addr
+        nb.packet_arena_addr = pkt_addr
+        nb.sim.host_caps_mask = abi_vtable.SVC_ALL_MASK
+        nb.sim.rng_seed = 0x1234_5678u64
+        nb.sim.assets.insert(0xAAu64, [10u8, 20u8, 30u8])
+        nb.sim.locale.insert(0xBBu64, ['o', 'k'])
+        nb.sim.recipe_count = 14u32
+        nb.sim.drag_slots.push(2u32)
+        nb.sim.drag_slots.push(5u32)
+        let dkey: u64 = svc_def_lookup_key(0u8, 0xFACEu64)
+        nb.sim.def_ids.insert(dkey, 9u32)
+        nb.sim.canonical_hashes.insert(svc_def_hash_key(0u8, 9u32), 0xFACEu64)
+        let item_k: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 3u32, 0u32)
+        nb.sim.tag_hashes.push(0x777u64)
+        let tset: Set<u64> = Set.new<u64>()
+        tset.insert(item_k.bits)
+        nb.sim.tag_members.push(move tset)
+        nb.sim.dims[0u64].loaded_chunks.insert(marrow.pack_chunk_pos(2i32, -1i32))
+        let p_eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 0.0, 64.0, 0.0, 0.3f32, 1.8f32, 20.0f32)
+        let pl: marrow.SimPlayer = marrow.SimPlayer.new(1u32, 0i32, marrow.Vec3d { x: 0.0, y: 64.0, z: 0.0 }, p_eid)
+        nb.sim.players.push(move pl)
+        let pinv: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+        resource.Inventory.set(mut pinv, 1u64, resource.ResourceStack { key: item_k, amount: 12i64 })
+        nb.sim.storage_ports.push(marrow.SimStoragePort {
+            dim: 0i32,
+            x: 1i32,
+            y: 2i32,
+            z: 3i32,
+            face_mask: 0x3Fu8,
+            kind_mask: 0xFFu8,
+            inv: move pinv,
+        })
+        let tid: u32 = nb.sim.next_tex_id
+        nb.sim.next_tex_id += 1u32
+        nb.sim.textures.push(marrow.SimTexture {
+            id: tid,
+            width: 2u32,
+            height: 2u32,
+            format: marrow.TEX_FMT_RGBA8,
+            flags: 0u32,
+            pixels: Vec.filled<u8>(16u64, 0u8),
+            uploads: 0u32,
+        })
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _db: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let nu: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut nu, 640i32, 360i32, 1.0f32, 15.0f32, 15.0f32, false, false, 0.0f32)
+        std.hot.box_put<ui.UiContext>(uh, move nu)
+        defer {
+            let _du: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide {
+                marrow.BmodCoreLayer(vctx),
+                marrow.BmodInputLayer(vctx),
+                marrow.BmodAssetsLayer(vctx),
+                marrow.BmodNetLayer(vctx),
+                marrow.BmodAdminLayer(vctx),
+                marrow.BmodUiLayer(vctx),
+                marrow.BmodGpuLayer(vctx),
+                marrow.BmodWorldReadLayer(vctx),
+                marrow.BmodWorldWriteLayer(vctx),
+                marrow.BmodSaveLayer(vctx),
+                marrow.BmodDataLayer(vctx),
+            } {
+                // 0: Core (8)
+                assert marrow.Core.tick() == 77u64
+                assert marrow.Core.dt() > 0.019f32 && marrow.Core.dt() < 0.021f32
+                assert marrow.Core.wall_time_ns() == 999_000u64
+                assert marrow.Core.mc_code() == wire.MC_26_1_2
+                assert marrow.Core.host_caps_mask() == abi_vtable.SVC_ALL_MASK
+                marrow.Core.log(marrow.LogLevel.Info, "hello")
+                assert marrow.Core.mod_meta(0u32).is_builtin
+                assert !marrow.Core.mod_meta(BUILTIN_MOD_COUNT).is_builtin
+                assert marrow.Core.rng_seed() == 0x1234_5678u64
+
+                // 1: Input (6)
+                assert marrow.Input.key_down(65u32)
+                let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+                assert mx > 12.0f32 && my > 34.0f32
+                assert marrow.Input.mouse_buttons() == 5u32
+                assert marrow.Input.scroll_delta() < -1.9f32
+                let cbuf: [u32; 4] = [0u32; 4]
+                assert marrow.Input.typed_chars(mut cbuf) == 2u32 && cbuf[0u64] == 0x41u32 && cbuf[1u64] == 0x42u32
+                assert (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
+
+                // 2: Assets (3)
+                assert marrow.Assets.asset_exists(0xAAu64)
+                let abuf: [u8; 8] = [0u8; 8]
+                assert marrow.Assets.read_asset(0xAAu64, mut abuf) == 3i64 && abuf[1u64] == 20u8
+                let lbuf: [u8; 8] = [0u8; 8]
+                assert marrow.Assets.localize(0xBBu64, mut lbuf) == 2u32 && lbuf[0u64] == 'o'
+
+                // 3: Net (4)
+                assert marrow.Net.send_server(0x11u64, [1u8, 2u8])
+                assert marrow.Net.send_player(1u32, 0x22u64, [3u8])
+                assert marrow.Net.send_tracking(0i32, 0i32, 0i32, 0x33u64, [4u8])
+                let rbuf: [u8; 16] = [0u8; 16]
+                assert marrow.Net.recv(0x22u64, mut rbuf) is .Some((1u32, 1u32)) && rbuf[0u64] == 3u8
+
+                // 4: Admin (4)
+                marrow.Admin.exec_cmd("/say hi")
+                marrow.Admin.set_weather(0i32, 0.5f32, 0.0f32)
+                marrow.Admin.set_time(0i32, 6000i64)
+                marrow.Admin.broadcast("server msg")
+
+                // 5: UiV2 (32)
+                let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+                assert vw == 640.0f32 && vh == 360.0f32
+                let _tok = marrow.UiV2.tokens()
+                assert marrow.UiV2.measure_text("hi", 0u8, 1.0f32, 0u8) > 0.0f32
+                assert marrow.UiV2.line_height(0u8, 2.0f32) == 18.0f32
+                let box_r: marrow.Rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 40.0f32, h: 40.0f32 }
+                marrow.UiV2.surface(box_r, marrow.SurfaceStyle {
+                    mode: marrow.SURF_SOLID_RECT,
+                    rgba0: 0x1122_33FFu32,
+                    rgba1: 0u32,
+                    radius_px: 0u8,
+                    border_half_px: 0u8,
+                    uv: (0u16, 0u16, 0u16, 0u16),
+                    aux: (0u8, 0u8, 0u8, 0u8),
+                    flags: 0u8,
+                })
+                marrow.UiV2.glyph_run("g1", "abc", 1.0f32, 2.0f32, 0u8, 1.0f32, 0xFFFF_FFFFu32, 0u8)
+                let iv: marrow.ItemView = marrow.item_view_empty()
+                marrow.UiV2.item("i1", marrow.item_view_clone(iv), box_r)
+                marrow.UiV2.r#region("reg1", box_r, true)
+                let _sp: bool = marrow.UiV2.sprite(0x55u64, box_r, box_r, 0xFFFF_FFFFu32)
+                marrow.UiV2.nine_slice(0u32, box_r, 1.0f32, false, 0xFFFF_FFFFu32)
+                marrow.UiV2.tiled_sprite(0u32, box_r, 10.0f32, false, 0.0f32, 0xFFFF_FFFFu32)
+                let te: marrow.InputResult = marrow.UiV2.text_edit("te1", "abc", "ph", 32u32, box_r, 0u8)
+                assert te.value == "abc"
+                let s0: marrow.Interaction = marrow.UiV2.sense("btn1", marrow.UiRole.Button, "Go", box_r)
+                assert s0.hovered
+                let s1: marrow.Interaction = marrow.UiV2.sense_ex("btn2", marrow.UiRole.Button, "Off", 0.0f32, false, false, box_r)
+                assert !s1.hovered
+                assert marrow.UiV2.hit_test(box_r)
+                let _sa0: marrow.SlotAction = marrow.UiV2.slot("sl0", marrow.item_view_clone(iv), box_r)
+                let _sa1: marrow.SlotAction = marrow.UiV2.slot_ex("sl1", marrow.item_view_clone(iv), box_r, marrow.SLOT_FLAG_NO_HOVER_PUBLISH)
+                let _hov: Option<marrow.ItemView> = marrow.UiV2.hovered_ingredient()
+                let ex_out: [marrow.Rect; 4] = [marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }; 4]
+                assert marrow.UiV2.exclusions(mut ex_out) == 1u32 && ex_out[0u64].w == 40.0f32
+                marrow.UiV2.set_drag_payload(marrow.DragPayload { kind: marrow.DRAG_KIND_ITEM, key: 0x99u64, meta_hash: 7u64, amount: 5i64 })
+                let dp: marrow.DragPayload = marrow.UiV2.drag_payload()
+                assert dp.kind == marrow.DRAG_KIND_ITEM && dp.key == 0x99u64 && dp.amount == 5i64
+                let ds_out: [u32; 4] = [0u32; 4]
+                assert marrow.UiV2.drag_slots(mut ds_out) == 2u32 && ds_out[1u64] == 5u32
+                let (dv, _di): (f32, marrow.Interaction) = marrow.UiV2.drag_axis("ax1", "V", 0.42f32, 0.0f32, 1.0f32, 0.1f32, false, box_r)
+                assert dv > 0.39f32 && dv < 0.41f32
+                marrow.UiV2.push_clip(box_r)
+                marrow.UiV2.pop_clip()
+                marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+                marrow.UiV2.pop_layer()
+                let tr: marrow.Rect = marrow.UiV2.begin_tooltip("tt1", 50.0f32, 20.0f32)
+                assert tr.w == 50.0f32
+                marrow.UiV2.pop_layer()
+                marrow.UiV2.tooltip("tt2", "line1\nline2")
+                marrow.UiV2.set_scroll_offset("sc1", 25.0f32)
+                let sy: f32 = marrow.UiV2.scroll_offset("sc1", box_r, 200.0f32, 40.0f32, 10.0f32)
+                assert sy > 24.9f32 && sy < 25.1f32
+                marrow.UiV2.capture_mouse()
+
+                // 6: GpuV2 (9)
+                let mid: u32 = marrow.GpuV2.mesh_register(0xBEEFu64)
+                assert mid == 1u32
+                marrow.GpuV2.mesh_draw_instanced(mid, [lt_sample_mesh_inst()])
+                let bone_m: [f32; 12] = [0.0f32; 12]
+                assert marrow.GpuV2.bones_upload(0u16, bone_m)
+                let p32: [u8; 32] = [0u8; 32]
+                assert marrow.GpuV2.particles_draw(0u8, p32)
+                marrow.GpuV2.set_camera(true, 1.0, 2.0, 3.0, 10.0f32, -5.0f32)
+                marrow.GpuV2.set_fov(1.25f32)
+                assert marrow.GpuV2.tex_destroy(tid)
+                marrow.GpuV2.line_draw([lt_sample_beam_seg()], false)
+                marrow.GpuV2.beam_draw([lt_sample_beam_seg()], true)
+
+                // 7 & 8: WorldRead (11) & WorldWrite (11)
+                marrow.WorldWrite.set_block(0i32, 3i32, 10i32, 4i32, 42u32)
+                assert marrow.WorldRead.get_block(0i32, 3i32, 10i32, 4i32) == 42u32
+                marrow.WorldWrite.fill_box(0i32, 0i32, 10i32, 0i32, 1i32, 10i32, 0i32, 7u32)
+                assert marrow.WorldRead.get_block(0i32, 1i32, 10i32, 0i32) == 7u32
+                assert marrow.WorldRead.is_loaded(0i32, 2i32, -1i32)
+                let _rc_hit: Option<marrow.BlockHit> = marrow.WorldRead.raycast(
+                    0i32,
+                    marrow.Vec3d { x: 3.5, y: 12.0, z: 4.5 },
+                    marrow.Vec3d { x: 0.0, y: -1.0, z: 0.0 },
+                    5.0f32,
+                )
+                assert _rc_hit is .Some(h) && h.block_id == 42u32
+                let (_bl, _sl): (u8, u8) = marrow.WorldRead.light_at(0i32, 3i32, 11i32, 4i32)
+                let _sky: bool = marrow.WorldRead.sees_sky(0i32, 3i32, 11i32, 4i32)
+                let _bio: u32 = marrow.WorldRead.biome_at(0i32, 3i32, 10i32, 4i32)
+                let _rs: u8 = marrow.WorldRead.redstone_get(0i32, 3i32, 10i32, 4i32)
+                let eid: ai.EntityId = marrow.WorldWrite.spawn_entity(
+                    2u32,
+                    0i32,
+                    marrow.Vec3d { x: 5.0, y: 64.0, z: 5.0 },
+                    0.5f32,
+                    1.0f32,
+                    10.0f32,
+                )
+                assert !ai.EntityId.is_null(eid)
+                let ebuf: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+                assert marrow.WorldRead.entity_query_box(
+                    0i32,
+                    marrow.Vec3d { x: 4.0, y: 63.0, z: 4.0 },
+                    marrow.Vec3d { x: 6.0, y: 66.0, z: 6.0 },
+                    mut ebuf,
+                ) == 1u32
+                let dmg: marrow.DamageEvent = marrow.WorldWrite.apply_damage(eid, 1u64, 3.0f32, ai.ENTITY_NULL)
+                assert !dmg.cancelled && dmg.final_damage == 3.0f32
+                let pbuf: [u32; 4] = [0u32; 4]
+                assert marrow.WorldRead.player_list(mut pbuf) == 1u32 && pbuf[0u64] == 1u32
+                let sh_in: marrow.StackHandle = marrow.StackHandle { key: item_k, amount: 16i64, aux_val: 0u64 }
+                assert marrow.WorldWrite.set_player_slot(1u32, 0u16, sh_in)
+                assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 16i64
+                assert marrow.WorldWrite.set_carried(1u32, sh_in)
+                assert marrow.WorldRead.port_slot_get(0i32, 1i32, 2i32, 3i32, mesh.FACE_UP, 1u16).amount == 12i64
+                marrow.WorldWrite.play_sound(0x123u64, 0u64, 0i32, marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }, 1.0f32, 1.0f32, 0u16)
+                let drop_id: ai.EntityId = marrow.WorldWrite.drop_item(
+                    0i32,
+                    marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 },
+                    resource.ResourceStack { key: item_k, amount: 2i64 },
+                )
+                assert !ai.EntityId.is_null(drop_id)
+                let tres: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 1i32, 2i32, 3i32, mesh.FACE_UP, item_k, -4i64, true)
+                assert tres.moved == -4i64 && tres.simulated
+                marrow.WorldWrite.mark_section_dirty(0i32, 1i32, 2i32, 3i32)
+                assert marrow.WorldWrite.open_screen(1u32, 7u16, 0i32, 1i32, 2i32, 3i32)
+
+                // 9: Save (5)
+                assert marrow.Save.save_blob(0x44u64, [7u8, 8u8, 9u8])
+                let sbuf: [u8; 8] = [0u8; 8]
+                assert marrow.Save.load_blob(0x44u64, mut sbuf) == 3i64 && sbuf[2u64] == 9u8
+                marrow.Save.mark_dirty()
+                marrow.Save.cfg_set("k1", "v1")
+                assert marrow.Save.cfg_get("k1", "fb") == "v1"
+
+                // 10: DataV2 (4)
+                assert marrow.DataV2.tag_has(0x777u64, item_k)
+                assert marrow.DataV2.recipe_count() == 14u32
+                assert marrow.DataV2.find_def_id(0u8, 0xFACEu64) == .Some(9u32)
+                assert marrow.DataV2.canonical_hash(0u8, 9u32) == .Some(0xFACEu64)
+            }
+        }
+
+        let distinct: u64 = std.sync.Shared.with_mutex<Vec<u32>, u64>(seen, |mut v: Vec<u32>| -> u64 { v.len() })
+        assert distinct == 97u64
+    }
+}
+
+test "loader_find_free_slot_skips_builtins_and_post_init_mmap_clot" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            // 1. Dynamic slot allocation starts strictly at BUILTIN_MOD_COUNT (never 0).
+            let ldr: BmodLoader = BmodLoader.new()
+            assert loader_find_free_slot(ldr) == .Some(BUILTIN_MOD_COUNT)
+            ldr.slots[BUILTIN_MOD_COUNT.to_u64()].active = true
+            ldr.slots[(BUILTIN_MOD_COUNT + 1u32).to_u64()].quarantined = true
+            assert loader_find_free_slot(ldr) == .Some(BUILTIN_MOD_COUNT + 2u32)
+            let s: u64 = BUILTIN_MOD_COUNT.to_u64()
+            while s < ldr.slots.len() {
+                ldr.slots[s].active = true
+                s += 1u64
+            }
+            assert loader_find_free_slot(ldr).is_none()
+
+            // 2. Post-init rt_mmap_clot invokes extract_and_load_clot_bmod, registers slots, and updates HF_ACTIVE_HOOKS_MASK.
+            let dir: str = test_temp_subdir("lt-post-mmap")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // RuntimeHost.mod_info delegates to build_mod_info (is_builtin accurate).
+            let bh: u64 = bridge_handle()
+            provide { RuntimeHost(bh) } {
+                assert marrow.Host.mod_info(0u32).is_builtin
+                assert marrow.Host.mod_info(BUILTIN_MOD_COUNT - 1u32).is_builtin
+                assert !marrow.Host.mod_info(BUILTIN_MOD_COUNT).is_builtin
+            }
+
+            // Stage an active dynamic slot and verify registration + mask update.
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
+            c0.loader.slots[dslot].active = true
+            c0.loader.slots[dslot].enabled = true
+            c0.loader.slots[dslot].hooks_mask = wire.HOOK_TERRAIN_REBUILD
+            c0.loader.slots[dslot].granted_caps = abi_vtable.SVC_BIT_CORE
+            c0.loader.active_hooks_mask = loader_active_hooks_mask(c0.loader)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let clot_bytes: Vec<u8> = lt_build_bin_tables_clot(FOURCC_BMOD, "dummy-bmod-payload", 0u32, "")
+            let clot_path: str = path_join(dir, "ext.clot")
+            std.sys.Fs.write_atomic(clot_path, clot_bytes.view_of())?
+            assert test_mmap(1u64, clot_path) == clot_bytes.len().to_i64()
+
+            let cache_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path_join(dir, BMOD_CACHE_LEAF))?
+            assert cache_entries.len() >= 1u64
+
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !c1.loader.slots[0u64].active && !c1.loader.slots[0u64].quarantined
+            assert c1.mod_count == BUILTIN_MOD_COUNT + 1u32
+            assert c1.agent.mod_count == BUILTIN_MOD_COUNT + 1u32
+            assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_TERRAIN_REBUILD) != 0u64
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b1.mods.len() == (BUILTIN_MOD_COUNT + 1u32).to_u64()
+            assert !build_mod_info(b1.mods.view_of(), BUILTIN_MOD_COUNT).is_builtin
+            assert build_mod_info(b1.mods.view_of(), BUILTIN_MOD_COUNT).caps_mask == abi_vtable.SVC_BIT_CORE
+            std.hot.box_put<HostBridge>(bh, move b1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+        }
+    }
+}

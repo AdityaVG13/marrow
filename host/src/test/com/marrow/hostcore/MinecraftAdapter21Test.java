@@ -248,24 +248,39 @@ public final class MinecraftAdapter21Test {
             "fgo", "gex", "ges", "ezv", "fhy", "fod", "fgn", "fgp", "fam", "ger",
             "net/minecraft/server/MinecraftServer", "aqu", "fzf",
             "aur", "arr", "aqw", "cso", "eu", "lt",
-            "gst", "azx", "dte"
+            "gst"
         };
         for (String cls : expectedRuntimeClasses) {
             check(fullPlan.targetsClass(cls), "full plan targets " + cls);
         }
+        // DataFixers (azx) and StateHolder (dte) are owned strictly by MCPT1 / McptLowerer.
+        check(!fullPlan.targetsClass("azx"), "full plan omits duplicate DataFixers (azx)");
+        check(!fullPlan.targetsClass("dte"), "full plan omits duplicate StateHolder (dte)");
 
         // Dedicated server plan excludes all client-only classes while keeping server + shared classes.
         Mc21PatchPlan srvPlan = Mc21PatchPlan.resolve(fullTable, false, true, new HostDiagRing());
         check(!srvPlan.hasMissingRequired(), "dedicated server plan 0 unresolved required");
         check(srvPlan.targetsClass("aur") && srvPlan.targetsClass("arr")
             && srvPlan.targetsClass("net/minecraft/server/MinecraftServer")
-            && srvPlan.targetsClass("aqu") && srvPlan.targetsClass("aqw")
-            && srvPlan.targetsClass("azx") && srvPlan.targetsClass("dte"),
+            && srvPlan.targetsClass("aqu") && srvPlan.targetsClass("aqw"),
             "dedicated server plan retains server/shared targets");
+        check(!srvPlan.targetsClass("azx") && !srvPlan.targetsClass("dte"),
+            "dedicated server plan omits duplicate DataFixers (azx) and StateHolder (dte)");
         check(!srvPlan.targetsClass("fgo") && !srvPlan.targetsClass("gex")
             && !srvPlan.targetsClass("fgn") && !srvPlan.targetsClass("fgp")
             && !srvPlan.targetsClass("fam") && !srvPlan.targetsClass("gst"),
             "dedicated server plan omits client-only targets");
+
+        // PlanTransformer cache keys isolate stage, headless, and dedicated-server modes.
+        Mc21PatchPlan visPlan = Mc21PatchPlan.resolve(fullTable, false, false, new HostDiagRing());
+        String kHeadless = fullPlan.toClassFileTransformer(null, null).cacheKey("fam");
+        String kVisible = visPlan.toClassFileTransformer(null, null).cacheKey("fam");
+        String kServer = srvPlan.toClassFileTransformer(null, null).cacheKey("aqu");
+        String kClientAqu = visPlan.toClassFileTransformer(null, null).cacheKey("aqu");
+        check(kHeadless.startsWith("mc21|") && !kHeadless.equals(kVisible),
+            "PlanTransformer cacheKey separates headless vs visible Window");
+        check(!kServer.equals(kClientAqu),
+            "PlanTransformer cacheKey separates dedicated server vs client");
 
         // Locate minecraft-1.21.1-client.jar via MARROW_PRISM_DIR / APPDATA / HOME.
         Path prismDir = findPrismDir();

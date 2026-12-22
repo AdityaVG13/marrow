@@ -57,7 +57,7 @@ priv const BMOD_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
 priv const BMOD_CACHE_LEAF: str = ".marrow/cache"
 priv const BMOD_MODS_LEAF: str = "mods"
 priv const BMOD_SVC_CORE_OP_VERSION: u32 = 0u32
-priv const SVC_MAX_IN_BYTES: u32 = 65_536u32
+priv const SVC_MAX_IN_BYTES: u32 = 16_777_216u32
 priv const SVC_ITEM_VIEW_FIXED_BYTES: u64 = 46u64
 priv const BMOD_OS_LINUX: u8 = 0u8
 priv const BMOD_OS_MACOS: u8 = 1u8
@@ -255,9 +255,10 @@ pub fn loader_slot_active_or_quarantined(ldr: BmodLoader, slot: u32) -> bool {
     ldr.slots[idx].active || ldr.slots[idx].quarantined
 }
 
-/// Returns the first free (`!active && !quarantined`) slot index, or `.None` if full.
+/// Returns the first free (`!active && !quarantined`) dynamic slot index at or above
+/// `BUILTIN_MOD_COUNT`, or `.None` if all dynamic slots are occupied.
 pub fn loader_find_free_slot(ldr: BmodLoader) -> Option<u32> {
-    let i: u64 = 0u64
+    let i: u64 = BUILTIN_MOD_COUNT.to_u64()
     let n: u64 = ldr.slots.len()
     while i < n {
         if !ldr.slots[i].active && !ldr.slots[i].quarantined {
@@ -605,7 +606,7 @@ pub fn load_bmod_file_into(
     slot.to_i32()
 }
 
-/// Allocates the first free slot (`0..255`) and loads a `.bmod` shared library from `path`.
+/// Allocates the first free dynamic slot (`BUILTIN_MOD_COUNT..255`) and loads a `.bmod` shared library from `path`.
 ///
 /// Returns the assigned slot index (`>= 0`) on success, or a negative `LOADER_ERR_*` code.
 pub fn load_bmod_file(
@@ -931,6 +932,18 @@ pub fn extract_and_load_clot_bmod(
     load_bmod_file(mut ldr, cached_path, frame_addr, allowed_caps, host_caps_mask, mc_code)
 }
 
+/// Returns the `abi_vtable.SVC_BIT_*` capability bit required to invoke `(svc_id, op)`,
+/// or `0` when `(svc_id, op)` is outside the recognized vtable ABI.
+pub fn required_cap_for_op(svc_id: u32, op: u32) -> u64 {
+    if svc_id == abi_vtable.SVC_CORE && op == BMOD_SVC_CORE_OP_VERSION {
+        return abi_vtable.SVC_BIT_CORE
+    }
+    if !marrow.op_is_valid(svc_id, op) {
+        return 0u64
+    }
+    abi_vtable.svc_cap_bit(svc_id)
+}
+
 priv fn svc_validate_call(
     svc_id: u32,
     granted_caps: u64,
@@ -952,95 +965,753 @@ priv fn svc_validate_call(
     if !abi_vtable.op_is_allowed(svc_id, granted_caps) {
         return abi_vtable.SVC_ERR_DENIED
     }
-    if (in_len > 0u32 && in_ptr == 0u64) || (out_cap > 0u32 && out_ptr == 0u64) {
+    if in_len > SVC_MAX_IN_BYTES || (in_len > 0u32 && in_ptr == 0u64) || (out_cap > 0u32 && out_ptr == 0u64) {
         return abi_vtable.SVC_ERR_BAD_ARG
     }
     abi_vtable.SVC_ERR_OK
 }
 
-priv fn svc_decode_item_rect_req(src: [u8]) -> Option<(str, marrow.ItemView, marrow.Rect)> {
-    if !prim.has_range(src.len(), 0u64, 4u64) {
-        return .None
+priv fn svc_reply_bytes(out_ptr: u64, out_cap: u32, data: [u8]) -> i32 needs { sys.SysC } {
+    if out_cap.to_u64() < data.len() {
+        return abi_vtable.SVC_ERR_TOO_SMALL
     }
-    let id_len: u64 = wire.get_u32_le(src, 0u64).to_u64()
-    if !prim.has_range(src.len(), 4u64, id_len) {
-        return .None
+    if data.len() > 0u64 {
+        sys.SysC.msys_mem_write(out_ptr, data)
     }
-    let id_slice: [u8] = src[4u64..4u64 + id_len]
-    if !std.bytes.is_valid_utf8(id_slice) {
-        return .None
-    }
-    let id: str = bytes_to_str(id_slice)
-    let item_off: u64 = 4u64 + id_len
-    if !prim.has_range(src.len(), item_off, 4u64) {
-        return .None
-    }
-    let sid_len: u64 = wire.get_u32_le(src, item_off).to_u64()
-    let item_bytes: u64 = SVC_ITEM_VIEW_FIXED_BYTES + sid_len
-    if !prim.has_range(src.len(), item_off, item_bytes) {
-        return .None
-    }
-    let .Some(stack) = marrow.decode_item_view(src[item_off..item_off + item_bytes]) else {
-        return .None
-    }
-    let rect_off: u64 = item_off + item_bytes
-    if src.len() - rect_off != marrow.RECT_WIRE_BYTES {
-        return .None
-    }
-    let .Some(r) = marrow.decode_rect(src[rect_off..src.len()]) else {
-        return .None
-    }
-    .Some((move id, move stack, r))
+    data.len().to_i32()
 }
 
-priv fn svc_is_handled_ui_op(op: u32) -> bool {
-    op == marrow.OP_UI_SURFACE
-        || op == marrow.OP_UI_ITEM
-        || op == marrow.OP_UI_SLOT
-        || op == marrow.OP_UI_HOVERED_INGREDIENT
-        || op == marrow.OP_UI_SCROLL_OFFSET
-        || op == marrow.OP_UI_SET_SCROLL_OFFSET
-        || op == marrow.OP_UI_CAPTURE_MOUSE
+priv fn svc_reply_u8(out_ptr: u64, out_cap: u32, v: u8) -> i32 needs { sys.SysC } {
+    let buf: [u8; 1] = [v]
+    svc_reply_bytes(out_ptr, out_cap, buf)
 }
 
-priv fn svc_dispatch_ui_bytes(
-    mut ctx: ui.UiContext,
+priv fn svc_reply_bool(out_ptr: u64, out_cap: u32, v: bool) -> i32 needs { sys.SysC } {
+    let buf: [u8; 1] = [0u8; 1]
+    let _ok: bool = marrow.encode_bool_resp(mut buf, v)
+    svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+priv fn svc_reply_u32(out_ptr: u64, out_cap: u32, v: u32) -> i32 needs { sys.SysC } {
+    let buf: [u8; 4] = [0u8; 4]
+    let _ok: bool = marrow.encode_u32_resp(mut buf, v)
+    svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+priv fn svc_reply_u64(out_ptr: u64, out_cap: u32, v: u64) -> i32 needs { sys.SysC } {
+    let buf: [u8; 8] = [0u8; 8]
+    let _ok: bool = marrow.encode_u64_resp(mut buf, v)
+    svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+priv fn svc_reply_f32(out_ptr: u64, out_cap: u32, v: f32) -> i32 needs { sys.SysC } {
+    let buf: [u8; 4] = [0u8; 4]
+    let _ok: bool = marrow.encode_f32_resp(mut buf, v)
+    svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+priv fn svc_reply_f32_pair(out_ptr: u64, out_cap: u32, a: f32, b: f32) -> i32 needs { sys.SysC } {
+    let buf: [u8; 8] = [0u8; 8]
+    let _ok: bool = marrow.encode_f32_pair(mut buf, a, b)
+    svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+priv fn svc_take_str(mut r: prim.ByteReader) -> Option<str> {
+    let .Some(n_u32) = r.read_u32_le() else { return .None }
+    let .Some(raw) = r.take(n_u32.to_u64()) else { return .None }
+    if !std.bytes.is_valid_utf8(raw) {
+        return .None
+    }
+    .Some(bytes_to_str(raw))
+}
+
+priv fn svc_take_rect(mut r: prim.ByteReader) -> Option<marrow.Rect> {
+    let .Some(x) = r.read_f32_le() else { return .None }
+    let .Some(y) = r.read_f32_le() else { return .None }
+    let .Some(w) = r.read_f32_le() else { return .None }
+    let .Some(h) = r.read_f32_le() else { return .None }
+    .Some(marrow.Rect { x: x, y: y, w: w, h: h })
+}
+
+priv fn svc_take_vec3d(src: [u8], off: u64) -> Option<marrow.Vec3d> {
+    if !prim.has_range(src.len(), off, marrow.VEC3D_WIRE_BYTES) {
+        return .None
+    }
+    marrow.decode_vec3d(src[off..off + marrow.VEC3D_WIRE_BYTES])
+}
+
+priv fn svc_take_item_view(mut r: prim.ByteReader) -> Option<marrow.ItemView> {
+    let .Some(id) = svc_take_str(mut r) else { return .None }
+    let .Some(nbt_hash) = r.read_u64_le() else { return .None }
+    let .Some(count) = r.read_u32_le() else { return .None }
+    let .Some(max_damage) = r.read_u32_le() else { return .None }
+    let .Some(damage) = r.read_u32_le() else { return .None }
+    let .Some(cooldown01) = r.read_f32_le() else { return .None }
+    let .Some(glint_b) = r.read_u8() else { return .None }
+    let .Some(fluid_b) = r.read_u8() else { return .None }
+    let .Some(key) = r.read_u64_le() else { return .None }
+    let .Some(count_i64) = r.read_i64_le() else { return .None }
+    .Some(marrow.ItemView {
+        id: move id,
+        nbt_hash: nbt_hash,
+        count: count,
+        max_damage: max_damage,
+        damage: damage,
+        cooldown01: cooldown01,
+        glint: glint_b != 0u8,
+        is_fluid: fluid_b != 0u8,
+        key: key,
+        count_i64: count_i64,
+    })
+}
+
+priv fn svc_decode_str_only(src: [u8]) -> Option<str> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(s) = svc_take_str(mut r) else { return .None }
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    .Some(move s)
+}
+
+priv fn svc_safe_ui_scale(scale: f32) -> f32 {
+    if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
+}
+
+priv fn svc_trunc_utf8(s: str, max_bytes: u32) -> str {
+    let raw: [u8] = s
+    let limit: u64 = max_bytes.to_u64()
+    if limit == 0u64 || raw.len() <= limit {
+        return s.clone()
+    }
+    let cut: u64 = limit
+    while cut > 0u64 && (raw[cut] & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    bytes_to_str(raw[0u64..cut])
+}
+
+priv fn svc_item_view_key(stack: marrow.ItemView) -> u64 {
+    if stack.key != 0u64 {
+        return stack.key
+    }
+    if stack.id.len() == 0u64 {
+        return 0u64
+    }
+    content.id_hash_full(stack.id)
+}
+
+priv fn svc_item_view_dur01(stack: marrow.ItemView) -> f32 {
+    if stack.max_damage == 0u32 || stack.damage == 0u32 {
+        return 1.0f32
+    }
+    if stack.damage >= stack.max_damage {
+        return 0.0f32
+    }
+    let rem: u32 = stack.max_damage - stack.damage
+    math.clamp01(rem.to_f32() / stack.max_damage.to_f32())
+}
+
+priv fn svc_clamp_resp_cap(req_max: u32, hdr_bytes: u64, elem_bytes: u64, out_cap: u32) -> u64 {
+    let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - hdr_bytes) / elem_bytes
+    let cap: u64 = req_max.to_u64()
+    let c1: u64 = if cap < hard { cap } else { hard }
+    if out_cap.to_u64() <= hdr_bytes {
+        0u64
+    } else {
+        let out_max: u64 = (out_cap.to_u64() - hdr_bytes) / elem_bytes
+        if c1 < out_max { c1 } else { out_max }
+    }
+}
+
+priv fn svc_reply_u32_slice(out_ptr: u64, out_cap: u32, vals: [u32], count: u64) -> i32 needs { sys.SysC } {
+    let need: u64 = 4u64 + count * 4u64
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(need)
+    w.push_u32_le(count.to_u32())
+    let i: u64 = 0u64
+    while i < count {
+        w.push_u32_le(vals[i])
+        i += 1u64
+    }
+    let resp: Vec<u8> = w.into_vec()
+    svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+}
+
+priv fn svc_copy_vec_from_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn svc_find_dim_idx(st: marrow.SimState, dim: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.dims.len() {
+        if st.dims[i].dim == dim {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn svc_ensure_dim_idx(mut st: marrow.SimState, dim: i32) -> u64 {
+    if svc_find_dim_idx(st, dim) is .Some(idx) {
+        return idx
+    }
+    st.dims.push(marrow.DimWorld.new(dim))
+    st.dims.len() - 1u64
+}
+
+priv fn svc_find_player_idx(st: marrow.SimState, player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        if st.players[i].id == player_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn svc_find_port_idx(st: marrow.SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.storage_ports.len() {
+        let mask: u8 = st.storage_ports[i].face_mask
+        let face_ok: bool = if face == mesh.FACE_NONE {
+            mask != 0u8
+        } else if face < 6u8 {
+            (mask & (1u8 << face)) != 0u8
+        } else {
+            false
+        }
+        if st.storage_ports[i].dim == dim
+            && st.storage_ports[i].x == x
+            && st.storage_ports[i].y == y
+            && st.storage_ports[i].z == z
+            && face_ok
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn svc_def_lookup_key(table_idx: u8, id_hash: u64) -> u64 {
+    let mixed: u64 = id_hash ^ (table_idx.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+    (table_idx.to_u64() << 56u64) ^ mixed
+}
+
+priv fn svc_def_hash_key(table_idx: u8, def_id: u32) -> u64 {
+    (table_idx.to_u64() << 32u64) | def_id.to_u64()
+}
+
+priv fn svc_mcnt_id_hash(raw: [u8], table_idx: u8, def_id: u32) -> Option<u64> {
+    if table_idx == 0u8 {
+        match content.block_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 1u8 {
+        match content.item_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 2u8 {
+        match content.fluid_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 3u8 {
+        match content.chemical_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 4u8 {
+        match content.entity_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 5u8 {
+        match content.enchantment_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 6u8 {
+        match content.effect_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 7u8 {
+        match content.damage_type_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 8u8 {
+        match content.sound_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 9u8 {
+        match content.particle_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 10u8 {
+        match content.biome_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 11u8 {
+        match content.dimension_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 12u8 {
+        match content.creative_tab_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 13u8 {
+        match content.keybind_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 14u8 {
+        match content.advancement_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else if table_idx == 15u8 {
+        match content.state_prop_at(raw, def_id) { .Some(d) => .Some(d.id_hash), .None => .None }
+    } else {
+        .None
+    }
+}
+
+priv fn svc_dispatch_core(
+    bh: u64,
     op: u32,
     in_bytes: [u8],
     out_ptr: u64,
     out_cap: u32,
 ) -> i32 needs { sys.SysC } {
-    if op == marrow.OP_UI_SCROLL_OFFSET {
-        let .Some((id, area, content_h, view_h, step_px)) = marrow.decode_ui_scroll_offset_req(in_bytes) else {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        if out_cap < 4u32 {
+    if op == BMOD_SVC_CORE_OP_VERSION {
+        if out_cap > 0u32 && out_cap < 4u32 {
             return abi_vtable.SVC_ERR_TOO_SMALL
         }
-        let y: f32 = ui.update_scroll_offset(mut ctx, id, area, content_h, view_h, step_px)
-        let out_buf: [u8; 4] = [0u8; 4]
-        if !marrow.encode_f32_resp(mut out_buf, y) {
+        if out_cap >= 4u32 {
+            let ver_buf: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut ver_buf, 0u64, abi_vtable.ABI_VTABLE_VERSION)
+            sys.SysC.msys_mem_write(out_ptr, ver_buf)
+        }
+        return abi_vtable.SVC_ERR_OK
+    }
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_CORE_TICK {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let v: u64 = provide { RuntimeHost(bh) } { marrow.Host.frame() }
+        svc_reply_u64(out_ptr, out_cap, v)
+    } else if op == marrow.OP_CORE_DT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let v: f32 = provide { RuntimeHost(bh) } { marrow.Host.dt() }
+        svc_reply_f32(out_ptr, out_cap, v)
+    } else if op == marrow.OP_CORE_WALL_TIME_NS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let v: u64 = provide { RuntimeHost(bh) } { marrow.Host.time_ns() }
+        svc_reply_u64(out_ptr, out_cap, v)
+    } else if op == marrow.OP_CORE_MC_CODE {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let v: u32 = provide { RuntimeHost(bh) } { marrow.Host.mc_version() }
+        svc_reply_u32(out_ptr, out_cap, v)
+    } else if op == marrow.OP_CORE_HOST_CAPS_MASK {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let mask: u64 = b.sim.host_caps_mask
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u64(out_ptr, out_cap, mask)
+    } else if op == marrow.OP_CORE_LOG {
+        let .Some((level, msg)) = marrow.decode_log_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        sys.SysC.msys_mem_write(out_ptr, out_buf)
-        4i32
-    } else if op == marrow.OP_UI_SET_SCROLL_OFFSET {
-        let .Some((id, y)) = marrow.decode_ui_set_scroll_offset_req(in_bytes) else {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        ui.set_scroll_offset(mut ctx, id, y)
+        provide { RuntimeHost(bh) } { marrow.Host.log(level, msg) }
         abi_vtable.SVC_ERR_OK
-    } else if op == marrow.OP_UI_CAPTURE_MOUSE {
-        if in_bytes.len() != 0u64 {
+    } else if op == marrow.OP_CORE_MOD_META {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.MOD_INFO_WIRE_BYTES.to_u32() {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let .Some(target_slot) = marrow.decode_u32_resp(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        ui.set_capture_mouse(mut ctx, true)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let info: marrow.ModInfo = build_mod_info(b.mods.view_of(), target_slot)
+        std.hot.box_put<HostBridge>(bh, move b)
+        let out_buf: [u8; 32] = [0u8; 32]
+        if !marrow.encode_mod_info(mut out_buf, info) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_CORE_RNG_SEED {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let seed: u64 = if b.sim.rng_seed != 0u64 { b.sim.rng_seed } else { b.sim.seed }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u64(out_ptr, out_cap, seed)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_input(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_INPUT_KEY_DOWN {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(code) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let down: bool = provide { RuntimeHost(bh) } { marrow.Host.key(code) }
+        svc_reply_bool(out_ptr, out_cap, down)
+    } else if op == marrow.OP_INPUT_MOUSE_POS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let (mx, my): (f32, f32) = provide { RuntimeHost(bh) } { marrow.Host.pointer() }
+        svc_reply_f32_pair(out_ptr, out_cap, mx, my)
+    } else if op == marrow.OP_INPUT_MOUSE_BUTTONS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let btns: u32 = b.mouse_buttons
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, btns)
+    } else if op == marrow.OP_INPUT_SCROLL_DELTA {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let sc: f32 = provide { RuntimeHost(bh) } { marrow.Host.scroll() }
+        svc_reply_f32(out_ptr, out_cap, sc)
+    } else if op == marrow.OP_INPUT_TYPED_CHARS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 4u64
+        let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        let tmp: Vec<u32> = Vec.filled<u32>(req_cap, 0u32)
+        let n_u32: u32 = provide { RuntimeHost(bh) } { marrow.Host.chars(mut tmp.view_of_mut()) }
+        svc_reply_u32_slice(out_ptr, out_cap, tmp.view_of(), n_u32.to_u64())
+    } else if op == marrow.OP_INPUT_MODS_MASK {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let mods: u8 = provide { RuntimeHost(bh) } { marrow.Host.key_mods() }
+        svc_reply_u8(out_ptr, out_cap, mods)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_assets(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_ASSETS_READ_ASSET {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let path_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let cap: u64 = svc_clamp_resp_cap(max_u32, 12u64, 1u64, out_cap)
+        let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let total: i64 = provide { RuntimeHost(bh) } { marrow.Host.asset(path_hash, mut tmp.view_of_mut()) }
+        if total < 0i64 {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            if b.sim.assets.get_view(path_hash) is .Some(data) {
+                let dlen: u64 = data.len()
+                total = dlen.to_i64()
+                let cn: u64 = if dlen < cap { dlen } else { cap }
+                let ci: u64 = 0u64
+                while ci < cn {
+                    tmp[ci] = data[ci]
+                    ci += 1u64
+                }
+            }
+            std.hot.box_put<HostBridge>(bh, move b)
+        }
+        let copy_n: u64 = if total <= 0i64 {
+            0u64
+        } else {
+            let tu: u64 = total.to_u64()
+            if tu < cap { tu } else { cap }
+        }
+        let want: u64 = if total <= 0i64 {
+            0u64
+        } else {
+            let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - 12u64
+            let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+            let tu: u64 = total.to_u64()
+            if tu < rm { tu } else { rm }
+        }
+        if out_cap.to_u64() < 12u64 + want {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + copy_n)
+        w.push_i64_le(total)
+        w.push_u32_le(copy_n.to_u32())
+        w.push_bytes(tmp.view_of()[0u64..copy_n])
+        let resp: Vec<u8> = w.into_vec()
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_ASSETS_LOCALIZE {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let key_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let cap: u64 = svc_clamp_resp_cap(max_u32, 8u64, 1u64, out_cap)
+        let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let total: u32 = provide { RuntimeData(bh) } { marrow.Data.localize(key_hash, mut tmp.view_of_mut()) }
+        let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - 8u64
+        let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        let want: u64 = if total.to_u64() < rm { total.to_u64() } else { rm }
+        if out_cap.to_u64() < 8u64 + want {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let copy_n: u64 = if want < cap { want } else { cap }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + copy_n)
+        w.push_u32_le(total)
+        w.push_u32_le(copy_n.to_u32())
+        w.push_bytes(tmp.view_of()[0u64..copy_n])
+        let resp: Vec<u8> = w.into_vec()
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_ASSETS_ASSET_EXISTS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(path_hash) = marrow.decode_u64_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let exists: bool = clot_slots_locate_asset(b.clot_addrs, b.clot_lens, path_hash).is_some()
+            || b.sim.assets.get_view(path_hash).is_some()
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, exists)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_net(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_NET_SEND_SERVER {
+        let .Some((channel, payload)) = marrow.decode_channel_payload_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = provide { RuntimeHost(bh) } { marrow.Host.send_server(channel, payload.view_of()) }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_NET_SEND_PLAYER {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(player_id) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(channel) = r.read_u64_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(plen) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != plen.to_u64() { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(payload) = r.take(plen.to_u64()) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ok: bool = provide { RuntimeHost(bh) } { marrow.Host.send_to(player_id, channel, payload) }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_NET_SEND_TRACKING {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(dim) = r.read_i32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(cx) = r.read_i32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(cz) = r.read_i32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(channel) = r.read_u64_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(plen) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != plen.to_u64() { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(payload) = r.take(plen.to_u64()) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ok: bool = provide { RuntimeHost(bh) } { marrow.Host.send_tracking(dim, cx, cz, channel, payload) }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_NET_RECV {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let channel: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - 13u64
+        let cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if out_cap.to_u64() < 13u64 + cap {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let got: Option<(u32, u32)> = provide { RuntimeHost(bh) } { marrow.Host.recv(channel, mut tmp.view_of_mut()) }
+        let copy_n: u64 = match got {
+            .Some((_sid, total)) => {
+                let tu: u64 = total.to_u64()
+                if tu < cap { tu } else { cap }
+            },
+            .None => 0u64,
+        }
+        let resp: Vec<u8> = marrow.encode_net_recv_resp(got, tmp.view_of()[0u64..copy_n])
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_admin(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_ADMIN_EXEC_CMD {
+        let .Some(text) = svc_decode_str_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        provide { RuntimeHost(bh) } { marrow.Host.cmd(text) }
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_ADMIN_SET_WEATHER {
+        if in_bytes.len() != marrow.WEATHER_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, rain, thunder)) = marrow.decode_weather_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let r: f32 = if std.f32.is_finite(rain) { math.clamp01(rain) } else { 0.0f32 }
+        let t: f32 = if std.f32.is_finite(thunder) { math.clamp01(thunder) } else { 0.0f32 }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let idx: u64 = svc_ensure_dim_idx(mut b.sim, dim)
+        b.sim.dims[idx].has_weather_override = true
+        b.sim.dims[idx].rain = r
+        b.sim.dims[idx].thunder = t
+        std.hot.box_put<HostBridge>(bh, move b)
+        let cmd: str = if t > 0.0f32 {
+            "/weather thunder"
+        } else if r > 0.0f32 {
+            "/weather rain"
+        } else {
+            "/weather clear"
+        }
+        provide { RuntimeHost(bh) } { marrow.Host.cmd(cmd) }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_ADMIN_SET_TIME {
+        if in_bytes.len() != marrow.SET_TIME_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, ticks)) = marrow.decode_set_time_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let idx: u64 = svc_ensure_dim_idx(mut b.sim, dim)
+        b.sim.dims[idx].has_time_override = true
+        b.sim.dims[idx].time_ticks = ticks
+        std.hot.box_put<HostBridge>(bh, move b)
+        let safe_ticks: i64 = if ticks < 0i64 { 0i64 } else { ticks }
+        provide { RuntimeHost(bh) } { marrow.Host.cmd("/time set ${safe_ticks}") }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_ADMIN_BROADCAST {
+        let .Some(msg) = svc_decode_str_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.sim.broadcasts.push(msg.clone())
+        let ring: u64 = b.cmd_ring_addr
+        std.hot.box_put<HostBridge>(bh, move b)
+        if ring != 0u64 && msg.len() > 0u64 && msg.len() <= MAX_ACT_TEXT_BYTES && !has_ctrl_char(msg) {
+            let raw: [u8] = msg
+            let _ok: bool = raw_cmd_push(ring, wire.CMD_CHAT, 0u16, raw)
+        }
+        abi_vtable.SVC_ERR_OK
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_decode_item_rect_req(src: [u8]) -> Option<(str, marrow.ItemView, marrow.Rect)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(id) = svc_take_str(mut r) else { return .None }
+    let .Some(stack) = svc_take_item_view(mut r) else { return .None }
+    let .Some(rect) = svc_take_rect(mut r) else { return .None }
+    if r.remaining() != 0u64 {
+        return .None
+    }
+    .Some((move id, move stack, rect))
+}
+
+priv fn svc_slot_ex(
+    mut ctx: ui.UiContext,
+    id: str,
+    stack: marrow.ItemView,
+    r: marrow.Rect,
+    flags: u8,
+) -> marrow.SlotAction {
+    let publish_hover: bool = (flags & marrow.SLOT_FLAG_NO_HOVER_PUBLISH) == 0u8
+    let prev_item: Option<marrow.ItemView> = if !publish_hover {
+        if ctx.hovered_item is .Some(ref_i) {
+            .Some(marrow.item_view_clone(ref_i))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let prev_key: u64 = ctx.hovered_ingredient
+    let occupied: bool = stack.id.len() > 0u64 || stack.count > 0u32 || stack.key != 0u64 || stack.count_i64 > 0i64
+    let act: marrow.SlotAction = if (flags & marrow.SLOT_FLAG_NO_FRAME) != 0u8 {
+        let hovered: bool = ui.is_hovered(ctx, r)
+        if hovered {
+            ui.set_capture_mouse(mut ctx, true)
+        }
+        let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
+        let right_clicked: bool = hovered && ctx.mouse_right_clicked
+        ui.item(mut ctx, id, marrow.item_view_clone(stack), r)
+        if hovered && publish_hover && occupied {
+            ctx.hovered_ingredient = svc_item_view_key(stack)
+            ctx.hovered_item = .Some(marrow.item_view_clone(stack))
+        }
+        if clicked {
+            if ctx.shift_down { marrow.SlotAction.QuickMove } else { marrow.SlotAction.PickupAll }
+        } else if right_clicked {
+            marrow.SlotAction.PickupHalf
+        } else {
+            marrow.SlotAction.None
+        }
+    } else {
+        let key: u64 = svc_item_view_key(stack)
+        let amt: i64 = if stack.count_i64 != 0i64 { stack.count_i64 } else { stack.count.to_i64() }
+        let dark: bool = (flags & marrow.SLOT_FLAG_DARK) != 0u8
+        let ev: ui.SlotEvent = ui.item_slot(
+            mut ctx,
+            id,
+            key,
+            amt,
+            svc_item_view_dur01(stack),
+            stack.cooldown01,
+            r,
+            dark,
+        )
+        if ctx.nodes.len() > 0u64 {
+            let last: u64 = ctx.nodes.len() - 1u64
+            ctx.nodes[last].role = marrow.UiRole.Slot
+            ctx.nodes[last].label = stack.id.clone()
+            ctx.nodes[last].checked = ev.hovered
+        }
+        if ev.hovered && publish_hover && occupied {
+            ctx.hovered_item = .Some(marrow.item_view_clone(stack))
+        }
+        if ev.clicked {
+            if ev.shift_clicked { marrow.SlotAction.QuickMove } else { marrow.SlotAction.PickupAll }
+        } else if ev.right_clicked {
+            marrow.SlotAction.PickupHalf
+        } else {
+            marrow.SlotAction.None
+        }
+    }
+    if !publish_hover {
+        ctx.hovered_item = move prev_item
+        ctx.hovered_ingredient = prev_key
+    }
+    act
+}
+
+priv fn svc_dispatch_ui_bytes(
+    mut ctx: ui.UiContext,
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_UI_VIEWPORT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let w: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 0.0f32 }
+        let h: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 0.0f32 }
+        svc_reply_f32_pair(out_ptr, out_cap, w, h)
+    } else if op == marrow.OP_UI_TOKENS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let out_buf: [u8; 133] = [0u8; 133]
+        if !marrow.encode_theme_tokens(mut out_buf, ui.active_tokens(ctx)) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_MEASURE_TEXT {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(content) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_font_page) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_flags) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_pad) = r.read_u16_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(scale) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let w: f32 = ui.measure_text_ctx(ctx, content, svc_safe_ui_scale(scale))
+        svc_reply_f32(out_ptr, out_cap, w)
+    } else if op == marrow.OP_UI_LINE_HEIGHT {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let scale: f32 = wire.get_f32_le(in_bytes, 4u64)
+        svc_reply_f32(out_ptr, out_cap, 9.0f32 * svc_safe_ui_scale(scale))
     } else if op == marrow.OP_UI_SURFACE {
         let need: u64 = marrow.RECT_WIRE_BYTES + marrow.SURFACE_STYLE_WIRE_BYTES
-        if in_bytes.len() != need {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
+        if in_bytes.len() != need { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(r) = marrow.decode_rect(in_bytes[0u64..marrow.RECT_WIRE_BYTES]) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
@@ -1049,12 +1720,156 @@ priv fn svc_dispatch_ui_bytes(
         }
         ui.surface(mut ctx, r, style)
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_GLYPH_RUN {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(content) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(x) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(y) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(scale) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rgba) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(font_page) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(flags) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.glyph_run(mut ctx, id, content, x, y, font_page, scale, rgba, flags)
+        abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_UI_ITEM {
         let .Some((id, stack, r)) = svc_decode_item_rect_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         ui.item(mut ctx, id, stack, r)
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_REGION {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = svc_take_rect(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(excl_b) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.ui_region(mut ctx, id, rect, excl_b != 0u8)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_SPRITE {
+        if in_bytes.len() != marrow.UI_SPRITE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((sprite_key, src, dst, tint)) = marrow.decode_ui_sprite_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = ui.draw_sprite_subrect(mut ctx, sprite_key, src.x, src.y, src.w, src.h, dst, tint)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_NINE_SLICE {
+        if in_bytes.len() != marrow.UI_NINE_SLICE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((sprite_id, rect, scale, tile_center, tint)) = marrow.decode_ui_nine_slice_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        ui.draw_nine_slice_scaled(mut ctx, sprite_id, rect, scale, tile_center, tint)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_TILED_SPRITE {
+        if in_bytes.len() != marrow.UI_TILED_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((sprite_id, rect, fill_px, vertical, _scroll_y, tint)) = marrow.decode_ui_tiled_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let extent: f32 = if vertical { rect.h } else { rect.w }
+        let fill01: f32 = if std.f32.is_finite(extent) && extent > 0.0f32 && std.f32.is_finite(fill_px) {
+            math.clamp01(fill_px / extent)
+        } else {
+            0.0f32
+        }
+        ui.draw_tiled_rect(mut ctx, sprite_id, rect, fill01, vertical, tint)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_TEXT_EDIT {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(val) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(placeholder) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_bytes) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = svc_take_rect(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(opts) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let read_only: bool = (opts & marrow.EDIT_FLAG_READ_ONLY) != 0u8
+        let res: marrow.InputResult = if read_only {
+            let inter: marrow.Interaction = ui.sense(mut ctx, id, marrow.UiRole.Input, val, rect)
+            let clipped: str = svc_trunc_utf8(val, max_bytes)
+            marrow.InputResult {
+                changed: clipped != val,
+                value: move clipped,
+                submitted: false,
+                focused: inter.focused,
+                hovered: inter.hovered,
+                right_clicked: inter.right_clicked,
+                double_clicked: inter.double_clicked,
+            }
+        } else {
+            if ui.text_field_text(ctx, id) != val {
+                ui.text_field_set_text(mut ctx, id, val)
+            }
+            let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
+            let ev: ui.TextFieldEvent = ui.draw_text_field(mut ctx, id, rect, placeholder, max_chars)
+            let clipped: str = svc_trunc_utf8(ev.text, max_bytes)
+            let changed: bool = clipped != val
+            marrow.InputResult {
+                value: move clipped,
+                changed: changed,
+                submitted: ev.submitted,
+                focused: ev.focused,
+                hovered: ev.hovered,
+                right_clicked: ev.hovered && ctx.mouse_right_clicked,
+                double_clicked: ev.hovered && ctx.mouse_double_clicked,
+            }
+        }
+        let resp: Vec<u8> = marrow.encode_input_result(res)
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_UI_SENSE {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(label) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(role_tag) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = svc_take_rect(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(role) = marrow.ui_role_from_u8(role_tag) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let inter: marrow.Interaction = ui.sense(mut ctx, id, role, label, rect)
+        let out_buf: [u8; 8] = [0u8; 8]
+        let _ok: bool = marrow.encode_interaction(mut out_buf, inter)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_SENSE_EX {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(label) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(role_tag) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(checked_b) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(enabled_b) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_pad) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(value) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = svc_take_rect(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(role) = marrow.ui_role_from_u8(role_tag) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let checked: bool = checked_b != 0u8
+        let enabled: bool = enabled_b != 0u8
+        let prev_n: u64 = ctx.nodes.len()
+        let raw_inter: marrow.Interaction = if enabled {
+            ui.sense(mut ctx, id, role, label, rect)
+        } else {
+            ui.push_ui_node(mut ctx, id, role, label, value, checked, false, false, rect)
+            marrow.interaction_none()
+        }
+        if ctx.nodes.len() > prev_n {
+            let last: u64 = ctx.nodes.len() - 1u64
+            let node_checked: bool = if role == marrow.UiRole.Toggle && raw_inter.clicked {
+                !checked
+            } else {
+                checked || raw_inter.clicked || raw_inter.focused
+            }
+            ctx.nodes[last].checked = node_checked
+            ctx.nodes[last].value = if role == marrow.UiRole.Toggle && raw_inter.clicked {
+                if node_checked { 1.0f32 } else { 0.0f32 }
+            } else {
+                value
+            }
+        }
+        let out_buf: [u8; 8] = [0u8; 8]
+        let _ok: bool = marrow.encode_interaction(mut out_buf, raw_inter)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_HIT_TEST {
+        if in_bytes.len() != marrow.RECT_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = marrow.decode_rect(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        svc_reply_bool(out_ptr, out_cap, ui.is_hovered(ctx, rect))
     } else if op == marrow.OP_UI_SLOT {
         let .Some((id, stack, r)) = svc_decode_item_rect_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
@@ -1064,21 +1879,910 @@ priv fn svc_dispatch_ui_bytes(
         }
         let act: marrow.SlotAction = ui.slot(mut ctx, id, stack, r)
         let out_buf: [u8; 4] = [0u8; 4]
-        if !marrow.encode_slot_action(mut out_buf, act) {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        sys.SysC.msys_mem_write(out_ptr, out_buf)
-        marrow.SLOT_ACTION_WIRE_BYTES.to_i32()
-    } else if op == marrow.OP_UI_HOVERED_INGREDIENT {
-        if in_bytes.len() != 0u64 {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        let resp: Vec<u8> = marrow.encode_opt_item_view_resp(ui.hovered_ingredient(ctx))
-        if out_cap.to_u64() < resp.len() {
+        let _ok: bool = marrow.encode_slot_action(mut out_buf, act)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_SLOT_EX {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(stack) = svc_take_item_view(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = svc_take_rect(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(flags) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.SLOT_ACTION_WIRE_BYTES.to_u32() {
             return abi_vtable.SVC_ERR_TOO_SMALL
         }
-        sys.SysC.msys_mem_write(out_ptr, resp.view_of())
-        resp.len().to_i32()
+        let act: marrow.SlotAction = svc_slot_ex(mut ctx, id, stack, rect, flags)
+        let out_buf: [u8; 4] = [0u8; 4]
+        let _ok: bool = marrow.encode_slot_action(mut out_buf, act)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_HOVERED_INGREDIENT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let resp: Vec<u8> = marrow.encode_opt_item_view_resp(ui.hovered_ingredient(ctx))
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_UI_EXCLUSIONS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let es = ui.exclusions(ctx)
+        let avail: u64 = es.count.to_u64()
+        let n: u64 = if avail < max_u32.to_u64() { avail } else { max_u32.to_u64() }
+        let need: u64 = 4u64 + n * marrow.RECT_WIRE_BYTES
+        if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(need)
+        w.push_u32_le(n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            w.push_f32_le(es.rects[i].x)
+            w.push_f32_le(es.rects[i].y)
+            w.push_f32_le(es.rects[i].w)
+            w.push_f32_le(es.rects[i].h)
+            i += 1u64
+        }
+        let resp: Vec<u8> = w.into_vec()
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_UI_DRAG_PAYLOAD {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let p: ui.DragPayload = ctx.drag_payload
+        let mp: marrow.DragPayload = marrow.DragPayload {
+            kind: if p.active { p.kind } else { marrow.DRAG_KIND_NONE },
+            key: p.item_key,
+            meta_hash: p.meta_hash,
+            amount: p.amount.to_i64(),
+        }
+        let out_buf: [u8; 32] = [0u8; 32]
+        let _ok: bool = marrow.encode_drag_payload(mut out_buf, mp)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_SET_DRAG_PAYLOAD {
+        if in_bytes.len() != marrow.DRAG_PAYLOAD_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(mp) = marrow.decode_drag_payload(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let clamped_amt: i32 = if mp.amount < std.i32.MIN.to_i64() {
+            std.i32.MIN
+        } else if mp.amount > std.i32.MAX.to_i64() {
+            std.i32.MAX
+        } else {
+            mp.amount.to_i32()
+        }
+        let up: ui.DragPayload = ui.DragPayload {
+            active: mp.kind != marrow.DRAG_KIND_NONE,
+            kind: mp.kind,
+            item_key: mp.key,
+            amount: clamped_amt,
+            meta_hash: mp.meta_hash,
+            label_hash: 0u64,
+        }
+        ui.set_drag_payload(mut ctx, up)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_DRAG_SLOTS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if bh == 0u64 {
+            let empty_u32: [u32; 0] = []
+            return svc_reply_u32_slice(out_ptr, out_cap, empty_u32, 0u64)
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let avail: u64 = b.sim.drag_slots.len()
+        let n: u64 = if avail < max_u32.to_u64() { avail } else { max_u32.to_u64() }
+        let rc: i32 = svc_reply_u32_slice(out_ptr, out_cap, b.sim.drag_slots.view_of(), n)
+        std.hot.box_put<HostBridge>(bh, move b)
+        rc
+    } else if op == marrow.OP_UI_DRAG_AXIS {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(label) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(val) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(lo) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(hi) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(step) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(vert_b) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = svc_take_rect(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let min_v: f32 = if lo <= hi { lo } else { hi }
+        let max_v: f32 = if lo <= hi { hi } else { lo }
+        let prev_n: u64 = ctx.nodes.len()
+        let inter: marrow.Interaction = ui.sense(mut ctx, id, marrow.UiRole.Slider, label, rect)
+        let raw_v: f32 = val
+        if inter.held {
+            let vertical: bool = vert_b != 0u8
+            let span: f32 = if vertical { rect.h } else { rect.w }
+            if std.f32.is_finite(span) && span > 0.0f32 {
+                let pos: f32 = if vertical { ctx.mouse_y - rect.y } else { ctx.mouse_x - rect.x }
+                let t: f32 = math.clamp01(pos / span)
+                raw_v = min_v + t * (max_v - min_v)
+            }
+        }
+        let clamped: f32 = if std.f32.is_finite(raw_v) { math.clamp_f32(raw_v, min_v, max_v) } else { min_v }
+        let snapped: f32 = if std.f32.is_finite(step) && step > 0.0f32 {
+            let k: f32 = std.f32.floor((clamped - min_v) / step + 0.5f32)
+            math.clamp_f32(min_v + k * step, min_v, max_v)
+        } else {
+            clamped
+        }
+        if ctx.nodes.len() > prev_n {
+            ctx.nodes[ctx.nodes.len() - 1u64].value = snapped
+        }
+        let out_buf: [u8; 12] = [0u8; 12]
+        let _ok0: bool = marrow.encode_f32_resp(mut out_buf[0u64..4u64], snapped)
+        let _ok1: bool = marrow.encode_interaction(mut out_buf[4u64..12u64], inter)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_PUSH_CLIP {
+        if in_bytes.len() != marrow.RECT_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(rect) = marrow.decode_rect(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let _: u8 = ui.push_clip(mut ctx, rect)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_POP_CLIP {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.pop_clip(mut ctx)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_PUSH_LAYER {
+        if in_bytes.len() != 1u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(layer) = marrow.ui_layer_from_u8(in_bytes[0u64]) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.push_ui_layer(mut ctx, layer)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_POP_LAYER {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.pop_layer(mut ctx)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_BEGIN_TOOLTIP {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(w) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(h) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let placed: marrow.Rect = ui.begin_tooltip_rect(mut ctx, id, w, h)
+        let out_buf: [u8; 16] = [0u8; 16]
+        let _ok: bool = marrow.encode_rect(mut out_buf, placed)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_TOOLTIP {
+        let .Some((_id, text)) = marrow.decode_str_pair_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        ui.begin_tooltip(mut ctx)
+        let raw: [u8] = text
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= raw.len() {
+            if i == raw.len() || raw[i] == '\n' {
+                ui.push_tooltip_line(mut ctx, bytes_to_str(raw[start..i]), ui.COLOR_TEXT)
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        ui.end_tooltip(mut ctx)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_SCROLL_OFFSET {
+        let .Some((id, area, content_h, view_h, step_px)) = marrow.decode_ui_scroll_offset_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let y: f32 = ui.update_scroll_offset(mut ctx, id, area, content_h, view_h, step_px)
+        svc_reply_f32(out_ptr, out_cap, y)
+    } else if op == marrow.OP_UI_SET_SCROLL_OFFSET {
+        let .Some((id, y)) = marrow.decode_ui_set_scroll_offset_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        ui.set_scroll_offset(mut ctx, id, y)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_CAPTURE_MOUSE {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.set_capture_mouse(mut ctx, true)
+        abi_vtable.SVC_ERR_OK
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_gpu(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_GPU_MESH_REGISTER {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(asset_hash) = marrow.decode_u64_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let id: u32 = provide { RuntimeGpu(bh) } { marrow.Gpu.mesh_register(asset_hash) }
+        svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_GPU_MESH_DRAW_INSTANCED {
+        let .Some((mesh_id, instances)) = marrow.decode_mesh_draw_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        provide { RuntimeGpu(bh) } { marrow.Gpu.mesh_draw_instanced(mesh_id, instances.view_of()) }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_GPU_BONES_UPLOAD {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(first_bone) = r.read_u16_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_pad) = r.read_u16_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(count_u32) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let count: u64 = count_u32.to_u64()
+        if r.remaining() != count * 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if count == 0u64 || (count % 12u64) != 0u64 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let mats: Vec<f32> = Vec.with_capacity<f32>(count)
+        let i: u64 = 0u64
+        while i < count {
+            let .Some(v) = r.read_f32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+            mats.push(v)
+            i += 1u64
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.sim.bone_uploads.push(marrow.BoneUpload { first_bone: first_bone, mats_3x4: move mats })
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_GPU_PARTICLES_DRAW {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(blend) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_p0) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_p1) = r.read_u16_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(len_u32) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != len_u32.to_u64() { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(raw) = r.take(len_u32.to_u64()) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if raw.len() == 0u64 || (raw.len() % gpu.PARTICLE_INSTANCE_BYTES) != 0u64 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let copied: Vec<u8> = svc_copy_vec_from_slice(raw)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.sim.particle_draws.push(marrow.ParticleDrawBatch { blend: blend, instances_32b: move copied })
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_GPU_SET_CAMERA {
+        if in_bytes.len() != marrow.SET_CAMERA_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((active, pos, yaw, pitch)) = marrow.decode_set_camera_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        provide { RuntimeGpu(bh) } { marrow.Gpu.set_camera(active, pos.x, pos.y, pos.z, yaw, pitch) }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_GPU_SET_FOV {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(scale) = marrow.decode_f32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        provide { RuntimeGpu(bh) } { marrow.Gpu.set_fov(scale) }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_GPU_TEX_DESTROY {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(tex_id) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let removed: bool = if rt_find_tex_idx(b.sim, tex_id) is .Some(idx) {
+            let ok: bool = try {
+                let _old: marrow.SimTexture = b.sim.textures.swap_remove(idx)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            if ok && b.gl_ready {
+                if b.gpu_gl_textures.remove(tex_id) is .Some(gl_tex) && gl_tex != 0u32 {
+                    sys.SysC.msys_gl_delete_tex2d(gl_tex)
+                }
+            } else if ok {
+                let _dropped: Option<u32> = b.gpu_gl_textures.remove(tex_id)
+            }
+            ok
+        } else {
+            false
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, removed)
+    } else if op == marrow.OP_GPU_LINE_DRAW {
+        let .Some((segments, additive)) = marrow.decode_beam_batch_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        provide { RuntimeGpu(bh) } { marrow.Gpu.line_draw(segments.view_of(), additive) }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_GPU_BEAM_DRAW {
+        let .Some((segments, additive)) = marrow.decode_beam_batch_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if segments.len() > 0u64 {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b.sim.volumetric_beams.push(marrow.BeamDrawCall { segments: move segments, additive: additive })
+            std.hot.box_put<HostBridge>(bh, move b)
+        }
+        abi_vtable.SVC_ERR_OK
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_world_read(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_WR_GET_BLOCK {
+        if in_bytes.len() != marrow.BLOCK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, x, y, z)) = marrow.decode_block_pos_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let st: u32 = provide { RuntimeWorld(bh) } { marrow.World.get_block(dim, x, y, z) }
+        svc_reply_u32(out_ptr, out_cap, st)
+    } else if op == marrow.OP_WR_IS_LOADED {
+        if in_bytes.len() != marrow.CHUNK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, cx, cz)) = marrow.decode_chunk_pos_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let loaded: bool = if svc_find_dim_idx(b.sim, dim) is .Some(idx) {
+            let key: u64 = marrow.pack_chunk_pos(cx, cz)
+            b.sim.dims[idx].loaded_chunks.contains(key) || b.sim.dims[idx].forced_chunks.contains(key)
+        } else {
+            false
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, loaded)
+    } else if op == marrow.OP_WR_RAYCAST {
+        if in_bytes.len() != marrow.RAYCAST_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, origin, dir, max_dist)) = marrow.decode_raycast_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hit: Option<marrow.BlockHit> = provide { RuntimeWorld(bh) } {
+            marrow.World.raycast(dim, origin, dir, max_dist)
+        }
+        match hit {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(bhit) => {
+                let out_buf: [u8; 53] = [0u8; 53]
+                out_buf[0u64] = 1u8
+                let _ok: bool = marrow.encode_block_hit(mut out_buf[1u64..53u64], bhit)
+                svc_reply_bytes(out_ptr, out_cap, out_buf)
+            },
+        }
+    } else if op == marrow.OP_WR_LIGHT_AT {
+        if in_bytes.len() != marrow.BLOCK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, x, y, z)) = marrow.decode_block_pos_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let (bl, sl): (u8, u8) = provide { RuntimeWorld(bh) } { marrow.World.light_at(dim, x, y, z) }
+        let out_buf: [u8; 2] = [bl, sl]
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_SEES_SKY {
+        if in_bytes.len() != marrow.BLOCK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, x, y, z)) = marrow.decode_block_pos_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let sky: bool = provide { RuntimeWorld(bh) } { marrow.World.sees_sky(dim, x, y, z) }
+        svc_reply_bool(out_ptr, out_cap, sky)
+    } else if op == marrow.OP_WR_BIOME_AT {
+        if in_bytes.len() != marrow.BLOCK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, x, y, z)) = marrow.decode_block_pos_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let biome: u32 = provide { RuntimeWorld(bh) } { marrow.World.biome_at(dim, x, y, z) }
+        svc_reply_u32(out_ptr, out_cap, biome)
+    } else if op == marrow.OP_WR_REDSTONE_GET {
+        if in_bytes.len() != marrow.BLOCK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, x, y, z)) = marrow.decode_block_pos_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let pwr: u8 = provide { RuntimeWorld(bh) } { marrow.World.redstone_get(dim, x, y, z) }
+        svc_reply_u8(out_ptr, out_cap, pwr)
+    } else if op == marrow.OP_WR_ENTITY_QUERY_BOX {
+        if in_bytes.len() != 56u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let .Some(min_p) = svc_take_vec3d(in_bytes, 4u64) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_p) = svc_take_vec3d(in_bytes, 28u64) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 52u64)
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 8u64
+        let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        let tmp: Vec<ai.EntityId> = Vec.filled<ai.EntityId>(req_cap, ai.ENTITY_NULL)
+        let n_u32: u32 = provide { RuntimeWorld(bh) } {
+            marrow.World.entity_query_box(dim, min_p, max_p, mut tmp.view_of_mut())
+        }
+        let n: u64 = n_u32.to_u64()
+        let need: u64 = 4u64 + n * 8u64
+        if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(need)
+        w.push_u32_le(n_u32)
+        let i: u64 = 0u64
+        while i < n {
+            w.push_u64_le(tmp[i].bits)
+            i += 1u64
+        }
+        let resp: Vec<u8> = w.into_vec()
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_WR_PLAYER_LIST {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 4u64
+        let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        let tmp: Vec<u32> = Vec.filled<u32>(req_cap, 0u32)
+        let n_u32: u32 = provide { RuntimeWorld(bh) } { marrow.World.player_list(mut tmp.view_of_mut()) }
+        svc_reply_u32_slice(out_ptr, out_cap, tmp.view_of(), n_u32.to_u64())
+    } else if op == marrow.OP_WR_PLAYER_SLOT_GET {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let slot: u16 = wire.get_u16_le(in_bytes, 4u64)
+        let sh: marrow.StackHandle = provide { RuntimeWorld(bh) } {
+            marrow.World.player_inv_get(player_id, slot)
+        }
+        let out_buf: [u8; 24] = [0u8; 24]
+        let _ok: bool = marrow.encode_stack_handle(mut out_buf, sh)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WR_PORT_SLOT_GET {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, x, y, z)) = marrow.decode_block_pos_req(in_bytes[0u64..16u64]) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let face: u8 = in_bytes[16u64]
+        let slot: u16 = wire.get_u16_le(in_bytes, 18u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let sh: marrow.StackHandle = if svc_find_port_idx(b.sim, dim, x, y, z, face) is .Some(idx) {
+            let si: u64 = slot.to_u64()
+            if si < resource.Inventory.slot_count(b.sim.storage_ports[idx].inv) {
+                let rs: resource.ResourceStack = resource.Inventory.get(b.sim.storage_ports[idx].inv, si)
+                marrow.StackHandle { key: rs.key, amount: rs.amount, aux_val: 0u64 }
+            } else {
+                marrow.stack_handle_empty()
+            }
+        } else {
+            marrow.stack_handle_empty()
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        let out_buf: [u8; 24] = [0u8; 24]
+        let _ok: bool = marrow.encode_stack_handle(mut out_buf, sh)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_world_write(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_WW_SET_BLOCK {
+        if in_bytes.len() != marrow.SET_BLOCK_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, x, y, z, state_id)) = marrow.decode_set_block_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        provide { RuntimeWorld(bh) } { marrow.World.set_block(dim, x, y, z, state_id) }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_WW_FILL_BOX {
+        if in_bytes.len() != marrow.FILL_BOX_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(req) = marrow.decode_fill_box_req(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        provide { RuntimeWorld(bh) } {
+            marrow.World.fill_box(req.dim, req.x0, req.y0, req.z0, req.x1, req.y1, req.z1, req.state_id)
+        }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_WW_SPAWN_ENTITY {
+        if in_bytes.len() != 44u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let def_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let .Some(pos) = svc_take_vec3d(in_bytes, 8u64) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let half_w: f32 = wire.get_f32_le(in_bytes, 32u64)
+        let height: f32 = wire.get_f32_le(in_bytes, 36u64)
+        let max_hp: f32 = wire.get_f32_le(in_bytes, 40u64)
+        let eid: ai.EntityId = provide { RuntimeWorld(bh) } {
+            marrow.World.entity_spawn(def_id, dim, pos, half_w, height, max_hp)
+        }
+        svc_reply_u64(out_ptr, out_cap, eid.bits)
+    } else if op == marrow.OP_WW_APPLY_DAMAGE {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let target: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let damage_type: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let attacker: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 16u64) }
+        let amount: f32 = wire.get_f32_le(in_bytes, 24u64)
+        let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+        let matched_player: Option<u32> = .None
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let pi: u64 = 0u64
+        while pi < b.sim.players.len() {
+            if b.sim.players[pi].entity_id.bits == target.bits && !ai.EntityId.is_null(target) {
+                matched_player = .Some(b.sim.players[pi].id)
+                break
+            }
+            pi += 1u64
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        let ev: marrow.DamageEvent = match matched_player {
+            .Some(pid) => provide { RuntimeWorld(bh) } {
+                marrow.World.player_damage(pid, damage_type, amount, attacker)
+            },
+            .None => {
+                if ai.EntityId.is_null(target) {
+                    marrow.DamageEvent {
+                        target: target,
+                        attacker: attacker,
+                        damage_type: damage_type,
+                        amount: amount,
+                        mitigated: 0.0f32,
+                        final_damage: 0.0f32,
+                        cancelled: true,
+                    }
+                } else {
+                    let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+                    let alive: bool = ai.EntityWorld.is_alive(b2.sim.entities, target)
+                    if alive {
+                        let _: f32 = ai.EntityWorld.damage(mut b2.sim.entities, target, safe_in)
+                    }
+                    std.hot.box_put<HostBridge>(bh, move b2)
+                    if !alive {
+                        marrow.DamageEvent {
+                            target: target,
+                            attacker: attacker,
+                            damage_type: damage_type,
+                            amount: safe_in,
+                            mitigated: 0.0f32,
+                            final_damage: 0.0f32,
+                            cancelled: true,
+                        }
+                    } else {
+                        marrow.DamageEvent {
+                            target: target,
+                            attacker: attacker,
+                            damage_type: damage_type,
+                            amount: safe_in,
+                            mitigated: 0.0f32,
+                            final_damage: safe_in,
+                            cancelled: safe_in <= 0.0f32,
+                        }
+                    }
+                }
+            },
+        }
+        let out_buf: [u8; 40] = [0u8; 40]
+        let _ok: bool = marrow.encode_damage_event(mut out_buf, ev)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WW_PLAY_SOUND {
+        if in_bytes.len() != 56u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let sound_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let voice_id: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let .Some(pos) = svc_take_vec3d(in_bytes, 20u64) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let volume: f32 = wire.get_f32_le(in_bytes, 44u64)
+        let pitch: f32 = wire.get_f32_le(in_bytes, 48u64)
+        let flags: u16 = wire.get_u16_le(in_bytes, 52u64)
+        provide { RuntimeWorld(bh) } {
+            marrow.World.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags)
+        }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_WW_SET_PLAYER_SLOT {
+        if in_bytes.len() != 32u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let slot: u16 = wire.get_u16_le(in_bytes, 4u64)
+        let .Some(stack) = marrow.decode_stack_handle(in_bytes[8u64..32u64]) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = if svc_find_player_idx(b.sim, player_id) is .Some(idx) {
+            let si: u64 = slot.to_u64()
+            if si < b.sim.players[idx].inv.len() {
+                b.sim.players[idx].inv[si] = stack
+                let ring: u64 = b.cmd_ring_addr
+                if ring != 0u64 {
+                    let safe_amt: i32 = if stack.amount <= 0i64 {
+                        0i32
+                    } else if stack.amount > std.i32.MAX.to_i64() {
+                        std.i32.MAX
+                    } else {
+                        stack.amount.to_i32()
+                    }
+                    let safe_hash: u64 = if safe_amt == 0i32 { 0u64 } else { stack.key.bits }
+                    let payload: [u8; 16] = [0u8; 16]
+                    wire.put_i32_le(mut payload, 0u64, slot.to_i32())
+                    wire.put_i32_le(mut payload, 4u64, safe_amt)
+                    wire.put_u64_le(mut payload, 8u64, safe_hash)
+                    let _pushed: bool = raw_cmd_push(ring, wire.CMD_SET_PLAYER_SLOT, 0u16, payload)
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_SET_CARRIED {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let .Some(stack) = marrow.decode_stack_handle(in_bytes[4u64..28u64]) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = if svc_find_player_idx(b.sim, player_id) is .Some(idx) {
+            b.sim.players[idx].cursor = stack
+            let ring: u64 = b.cmd_ring_addr
+            if ring != 0u64 {
+                let safe_amt: i32 = if stack.amount <= 0i64 {
+                    0i32
+                } else if stack.amount > std.i32.MAX.to_i64() {
+                    std.i32.MAX
+                } else {
+                    stack.amount.to_i32()
+                }
+                let safe_hash: u64 = if safe_amt == 0i32 { 0u64 } else { stack.key.bits }
+                let payload: [u8; 12] = [0u8; 12]
+                wire.put_i32_le(mut payload, 0u64, safe_amt)
+                wire.put_u64_le(mut payload, 4u64, safe_hash)
+                let _pushed: bool = raw_cmd_push(ring, wire.CMD_SET_CARRIED, 0u16, payload)
+            }
+            true
+        } else {
+            false
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_DROP_ITEM {
+        if in_bytes.len() != 44u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let .Some(pos) = svc_take_vec3d(in_bytes, 4u64) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let key_bits: u64 = wire.get_u64_le(in_bytes, 28u64)
+        let amount: i64 = wire.get_i64_le(in_bytes, 36u64)
+        let stack: resource.ResourceStack = resource.ResourceStack {
+            key: resource.ResourceKey { bits: key_bits },
+            amount: amount,
+        }
+        let eid: ai.EntityId = provide { RuntimeWorld(bh) } { marrow.World.item_drop(dim, pos, stack) }
+        svc_reply_u64(out_ptr, out_cap, eid.bits)
+    } else if op == marrow.OP_WW_STORAGE_TRANSFER {
+        if in_bytes.len() != marrow.STORAGE_TRANSFER_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(req) = marrow.decode_storage_transfer_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let res: marrow.TransferResult = provide { RuntimeWorld(bh) } {
+            marrow.World.storage_transfer(
+                req.dim,
+                req.x,
+                req.y,
+                req.z,
+                req.face,
+                req.key,
+                req.signed_delta,
+                req.simulate,
+            )
+        }
+        let out_buf: [u8; 17] = [0u8; 17]
+        let _ok: bool = marrow.encode_transfer_result(mut out_buf, res)
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_WW_MARK_SECTION_DIRTY {
+        if in_bytes.len() != marrow.BLOCK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((dim, sx, sy, sz)) = marrow.decode_block_pos_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.sim.dirty_chunks.push((dim, sx, sy, sz))
+        b.out_flags = b.out_flags | wire.OUT_DIRTY_CHUNKS
+        let ring: u64 = b.cmd_ring_addr
+        std.hot.box_put<HostBridge>(bh, move b)
+        if ring != 0u64 {
+            let payload: [u8; 16] = [0u8; 16]
+            wire.put_i32_le(mut payload, 0u64, dim)
+            wire.put_i32_le(mut payload, 4u64, sx)
+            wire.put_i32_le(mut payload, 8u64, sy)
+            wire.put_i32_le(mut payload, 12u64, sz)
+            let _ok: bool = raw_cmd_push(ring, wire.CMD_MARK_SECTION_DIRTY, 0u16, payload)
+        }
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_WW_OPEN_SCREEN {
+        if in_bytes.len() != marrow.OPEN_SCREEN_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((player_id, screen_id, dim, x, y, z)) = marrow.decode_open_screen_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = provide { RuntimeWorld(bh) } {
+            marrow.World.open_screen(player_id, screen_id, dim, x, y, z)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_save(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_SAVE_SAVE_BLOB {
+        let .Some((key, data)) = marrow.decode_channel_payload_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = provide { RuntimeWorld(bh) } { marrow.World.save_blob(key, data.view_of()) }
+        if ok {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b.sim.save_dirty = true
+            std.hot.box_put<HostBridge>(bh, move b)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_SAVE_LOAD_BLOB {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let key: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let cap: u64 = svc_clamp_resp_cap(max_u32, 12u64, 1u64, out_cap)
+        let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let total: i64 = provide { RuntimeWorld(bh) } { marrow.World.load_blob(key, mut tmp.view_of_mut()) }
+        let want: u64 = if total <= 0i64 {
+            0u64
+        } else {
+            let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - 12u64
+            let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+            let tu: u64 = total.to_u64()
+            if tu < rm { tu } else { rm }
+        }
+        if out_cap.to_u64() < 12u64 + want {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let copy_n: u64 = if want < cap { want } else { cap }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + copy_n)
+        w.push_i64_le(total)
+        w.push_u32_le(copy_n.to_u32())
+        w.push_bytes(tmp.view_of()[0u64..copy_n])
+        let resp: Vec<u8> = w.into_vec()
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_SAVE_MARK_DIRTY {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.sim.save_dirty = true
+        std.hot.box_put<HostBridge>(bh, move b)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_SAVE_CFG_GET {
+        let .Some((key, _fallback)) = marrow.decode_str_pair_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let found: Option<str> = b.config.lookup(key)
+        std.hot.box_put<HostBridge>(bh, move b)
+        let resp: Vec<u8> = marrow.encode_opt_str_resp(found)
+        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+    } else if op == marrow.OP_SAVE_CFG_SET {
+        let .Some((key, val)) = marrow.decode_str_pair_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        provide { RuntimeHost(bh) } { marrow.Host.set_cfg(key, val) }
+        abi_vtable.SVC_ERR_OK
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_data(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_DATA_TAG_HAS {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let tag_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let key_bits: u64 = wire.get_u64_le(in_bytes, 8u64)
+        let has: bool = provide { RuntimeData(bh) } {
+            marrow.Data.tag_has(tag_hash, resource.ResourceKey { bits: key_bits })
+        }
+        svc_reply_bool(out_ptr, out_cap, has)
+    } else if op == marrow.OP_DATA_RECIPE_COUNT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let cnt: u32 = provide { RuntimeData(bh) } { marrow.Data.recipe_count() }
+        svc_reply_u32(out_ptr, out_cap, cnt)
+    } else if op == marrow.OP_DATA_FIND_DEF_ID {
+        if in_bytes.len() != marrow.DEF_LOOKUP_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((table_idx, id_hash)) = marrow.decode_def_lookup_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let found: Option<u32> = b.sim.def_ids.lookup(svc_def_lookup_key(table_idx, id_hash))
+        if found.is_none() {
+            sync_bridge_content_pack(mut b)
+            found = content.find_index(b.sim.content_pack.view_of(), table_idx.to_u64(), id_hash)
+            if found.is_none() {
+                let ei: u64 = 0u64
+                while ei < b.extra_content_packs.len() {
+                    if content.find_index(b.extra_content_packs[ei].view_of(), table_idx.to_u64(), id_hash) is .Some(id) {
+                        found = .Some(id)
+                        break
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        match found {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(id) => {
+                let out_buf: [u8; 5] = [0u8; 5]
+                out_buf[0u64] = 1u8
+                wire.put_u32_le(mut out_buf, 1u64, id)
+                svc_reply_bytes(out_ptr, out_cap, out_buf)
+            },
+        }
+    } else if op == marrow.OP_DATA_CANONICAL_HASH {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let table_idx: u8 = in_bytes[0u64]
+        let def_id: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let found: Option<u64> = b.sim.canonical_hashes.lookup(svc_def_hash_key(table_idx, def_id))
+        if found.is_none() {
+            sync_bridge_content_pack(mut b)
+            found = svc_mcnt_id_hash(b.sim.content_pack.view_of(), table_idx, def_id)
+            if found.is_none() {
+                let ei: u64 = 0u64
+                while ei < b.extra_content_packs.len() {
+                    if svc_mcnt_id_hash(b.extra_content_packs[ei].view_of(), table_idx, def_id) is .Some(h) {
+                        found = .Some(h)
+                        break
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        match found {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(h) => {
+                let out_buf: [u8; 9] = [0u8; 9]
+                out_buf[0u64] = 1u8
+                wire.put_u64_le(mut out_buf, 1u64, h)
+                svc_reply_bytes(out_ptr, out_cap, out_buf)
+            },
+        }
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_decoded(
+    svc_id: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+    uh: u64,
+    bh: u64,
+) -> i32 needs { sys.SysC } {
+    if svc_id == abi_vtable.SVC_CORE {
+        svc_dispatch_core(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_INPUT {
+        svc_dispatch_input(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_ASSETS {
+        svc_dispatch_assets(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_NET {
+        svc_dispatch_net(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_ADMIN {
+        svc_dispatch_admin(bh, op, in_bytes)
+    } else if svc_id == abi_vtable.SVC_UI {
+        if uh == 0u64 {
+            return abi_vtable.SVC_ERR_UNSUPPORTED
+        }
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        defer std.hot.box_put<ui.UiContext>(uh, move ctx)
+        svc_dispatch_ui_bytes(mut ctx, bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_GPU {
+        svc_dispatch_gpu(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_WORLD_READ {
+        svc_dispatch_world_read(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_WORLD_WRITE {
+        svc_dispatch_world_write(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_SAVE {
+        svc_dispatch_save(bh, op, in_bytes, out_ptr, out_cap)
+    } else if svc_id == abi_vtable.SVC_DATA {
+        svc_dispatch_data(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -1103,64 +2807,26 @@ priv fn svc_dispatch_with_handles(
     if vrc != abi_vtable.SVC_ERR_OK {
         return vrc
     }
-    if svc_id == abi_vtable.SVC_CORE {
-        if op == BMOD_SVC_CORE_OP_VERSION {
-            if out_cap > 0u32 && out_cap < 4u32 {
-                return abi_vtable.SVC_ERR_TOO_SMALL
-            }
-            if out_cap >= 4u32 {
-                let ver_buf: [u8; 4] = [0u8; 4]
-                wire.put_u32_le(mut ver_buf, 0u64, abi_vtable.ABI_VTABLE_VERSION)
-                sys.SysC.msys_mem_write(out_ptr, ver_buf)
-            }
-            return abi_vtable.SVC_ERR_OK
-        }
-        if op == marrow.OP_CORE_MOD_META {
-            if in_len != 4u32 {
-                return abi_vtable.SVC_ERR_BAD_ARG
-            }
-            if out_cap < marrow.MOD_INFO_WIRE_BYTES.to_u32() {
-                return abi_vtable.SVC_ERR_TOO_SMALL
-            }
-            if bh == 0u64 {
-                return abi_vtable.SVC_ERR_UNSUPPORTED
-            }
-            let in_buf: [u8; 4] = [0u8; 4]
-            sys.SysC.msys_mem_copy(in_ptr, mut in_buf)
-            let .Some(target_slot) = marrow.decode_u32_resp(in_buf) else {
-                return abi_vtable.SVC_ERR_BAD_ARG
-            }
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            let info: marrow.ModInfo = build_mod_info(b.mods.view_of(), target_slot)
-            std.hot.box_put<HostBridge>(bh, move b)
-            let out_buf: [u8; 32] = [0u8; 32]
-            if !marrow.encode_mod_info(mut out_buf, info) {
-                return abi_vtable.SVC_ERR_BAD_ARG
-            }
-            sys.SysC.msys_mem_write(out_ptr, out_buf)
-            return marrow.MOD_INFO_WIRE_BYTES.to_i32()
-        }
+    let req_cap: u64 = required_cap_for_op(svc_id, op)
+    if req_cap == 0u64 {
         return abi_vtable.SVC_ERR_UNKNOWN_OP
     }
-    if svc_id == abi_vtable.SVC_UI && svc_is_handled_ui_op(op) {
-        if in_len > SVC_MAX_IN_BYTES {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        if uh == 0u64 {
-            return abi_vtable.SVC_ERR_UNSUPPORTED
-        }
-        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-        defer std.hot.box_put<ui.UiContext>(uh, move ctx)
-        if in_len == 0u32 {
-            let empty: [u8; 0] = []
-            return svc_dispatch_ui_bytes(mut ctx, op, empty, out_ptr, out_cap)
-        }
-        let req: Vec<u8> = read_abi_bytes(in_ptr, in_len.to_u64())
-        return svc_dispatch_ui_bytes(mut ctx, op, req.view_of(), out_ptr, out_cap)
+    if (granted_caps & req_cap) == 0u64 {
+        return abi_vtable.SVC_ERR_DENIED
     }
-    abi_vtable.SVC_ERR_UNKNOWN_OP
+    if in_len == 0u32 {
+        let empty: [u8; 0] = []
+        return svc_dispatch_decoded(svc_id, op, empty, out_ptr, out_cap, uh, bh)
+    }
+    if in_len <= 256u32 {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let n: u64 = in_len.to_u64()
+        sys.SysC.msys_mem_copy(in_ptr, mut stack_buf[0u64..n])
+        return svc_dispatch_decoded(svc_id, op, stack_buf[0u64..n], out_ptr, out_cap, uh, bh)
+    }
+    let req: Vec<u8> = read_abi_bytes(in_ptr, in_len.to_u64())
+    svc_dispatch_decoded(svc_id, op, req.view_of(), out_ptr, out_cap, uh, bh)
 }
-
 /// Pure capability-checked core of `mrt_svc_dispatch` using `abi_vtable.op_is_allowed`.
 ///
 /// Verifies slot bounds, active/quarantine state, capability authorization, and

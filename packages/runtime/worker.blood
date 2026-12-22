@@ -1,0 +1,210 @@
+namespace runtime
+
+// Bounded OS worker pool wrapper over `sys.SysC.msys_wp_*` (`worker_pool.c`).
+//
+// Stores the active singleton handle in `rt_slot.c` slot `7` (`SLOT_WORKER_POOL`)
+// so `worker_pool.c` is initialized during `rt_init`, drained and destroyed during
+// `rt_shutdown`, and stays isolated from `state.blood` slots `0..3`.
+
+/// Default worker thread count when `vessel.worker_threads` is unset or `0`.
+pub const DEFAULT_WORKER_THREADS: u32 = 4u32
+
+/// Minimum configurable worker thread count for `RuntimeWorkerPool`.
+pub const MIN_WORKER_THREADS: u32 = 1u32
+
+/// Maximum configurable worker thread count for `RuntimeWorkerPool`.
+pub const MAX_WORKER_THREADS: u32 = 16u32
+
+/// Default bounded FIFO task-ring capacity for `RuntimeWorkerPool`.
+pub const DEFAULT_WORKER_QUEUE_CAP: u32 = 1024u32
+
+/// Config key controlling the `RuntimeWorkerPool` thread count (`1..=16`, default `4`).
+pub const CFG_VESSEL_WORKER_THREADS: str = "vessel.worker_threads"
+
+// Dedicated `g_mrt_slots` slot (0..3 are owned by `state.blood`).
+priv const SLOT_WORKER_POOL: u32 = 7u32
+
+/// Handle to a bounded cross-platform OS worker pool backed by `msys_wp_*`.
+@derive(Copy, Eq)
+pub struct RuntimeWorkerPool {
+    /// Opaque native `MsysWpHandle` pointer (`0` when stopped or uninitialized).
+    pub handle: u64
+    /// Configured worker thread count clamped to `MIN_WORKER_THREADS..=MAX_WORKER_THREADS`.
+    pub thread_count: u32
+    /// Configured bounded FIFO task-ring capacity.
+    pub queue_cap: u32
+}
+
+/// Clamps a requested worker thread count into `MIN_WORKER_THREADS..=MAX_WORKER_THREADS`.
+///
+/// Maps `0` to `DEFAULT_WORKER_THREADS` (`4`) so omitted configs pick the default.
+pub fn worker_pool_clamp_threads(requested: u32) -> u32 {
+    if requested == 0u32 {
+        return DEFAULT_WORKER_THREADS
+    }
+    if requested < MIN_WORKER_THREADS {
+        MIN_WORKER_THREADS
+    } else if requested > MAX_WORKER_THREADS {
+        MAX_WORKER_THREADS
+    } else {
+        requested
+    }
+}
+
+/// Parses a decimal `vessel.worker_threads` config string and clamps it to `1..=16`.
+///
+/// Returns `.None` if `val` is empty or contains non-digit characters.
+pub fn worker_pool_parse_threads(val: str) -> Option<u32> {
+    let trimmed: str = val.trim()
+    let .Some(parsed) = parse_u32_strict(trimmed) else {
+        return .None
+    }
+    .Some(worker_pool_clamp_threads(parsed))
+}
+
+/// Returns an empty, inactive `RuntimeWorkerPool` (`handle == 0`).
+pub fn RuntimeWorkerPool.empty() -> RuntimeWorkerPool {
+    RuntimeWorkerPool {
+        handle: 0u64,
+        thread_count: 0u32,
+        queue_cap: 0u32,
+    }
+}
+
+/// Creates a live `RuntimeWorkerPool` with `thread_count` (clamped `1..=16`) and `queue_cap`.
+///
+/// Uses `DEFAULT_WORKER_QUEUE_CAP` when `queue_cap == 0`. Returns an inactive pool
+/// (`handle == 0`) if OS thread or queue creation fails.
+pub fn RuntimeWorkerPool.create(thread_count: u32, queue_cap: u32) -> RuntimeWorkerPool needs { sys.SysC } {
+    let threads: u32 = worker_pool_clamp_threads(thread_count)
+    let cap: u32 = if queue_cap == 0u32 { DEFAULT_WORKER_QUEUE_CAP } else { queue_cap }
+    let h: u64 = sys.SysC.msys_wp_create(threads, cap)
+    if h == 0u64 {
+        return RuntimeWorkerPool.empty()
+    }
+    let live_threads: u32 = sys.SysC.msys_wp_worker_count(h)
+    RuntimeWorkerPool {
+        handle: h,
+        thread_count: live_threads,
+        queue_cap: cap,
+    }
+}
+
+/// Returns `true` when `pool` holds a live native worker-pool handle.
+pub fn RuntimeWorkerPool.is_active(pool: RuntimeWorkerPool) -> bool {
+    pool.handle != 0u64
+}
+
+/// Enqueues `(task_fn, arg)` onto `pool` without blocking (`0` ok, `-1` invalid, `-2` full).
+pub fn RuntimeWorkerPool.submit(pool: RuntimeWorkerPool, task_fn: u64, arg: u64) -> i32 needs { sys.SysC } {
+    if pool.handle == 0u64 {
+        return -1i32
+    }
+    sys.SysC.msys_wp_submit(pool.handle, task_fn, arg)
+}
+
+/// Blocks until every queued and in-flight task on `pool` completes (`0` ok, `-1` invalid).
+pub fn RuntimeWorkerPool.drain(pool: RuntimeWorkerPool) -> i32 needs { sys.SysC } {
+    if pool.handle == 0u64 {
+        return -1i32
+    }
+    sys.SysC.msys_wp_drain(pool.handle)
+}
+
+/// Returns the number of queued plus in-flight tasks on `pool` (`0` when inactive).
+pub fn RuntimeWorkerPool.pending(pool: RuntimeWorkerPool) -> u32 needs { sys.SysC } {
+    if pool.handle == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_wp_pending(pool.handle)
+}
+
+/// Returns the number of live OS worker threads owned by `pool` (`0` when inactive).
+pub fn RuntimeWorkerPool.worker_count(pool: RuntimeWorkerPool) -> u32 needs { sys.SysC } {
+    if pool.handle == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_wp_worker_count(pool.handle)
+}
+
+/// Drains pending work (when `drain_first` is `true`), joins all workers, and clears `pool.handle`.
+pub fn RuntimeWorkerPool.destroy(mut pool: RuntimeWorkerPool, drain_first: bool) needs { sys.SysC } {
+    let h: u64 = pool.handle
+    if h == 0u64 {
+        return
+    }
+    pool.handle = 0u64
+    pool.thread_count = 0u32
+    pool.queue_cap = 0u32
+    if drain_first {
+        let _d: i32 = sys.SysC.msys_wp_drain(h)
+    }
+    sys.SysC.msys_wp_destroy(h, if drain_first { 1i32 } else { 0i32 })
+}
+
+/// Returns the raw native handle for the singleton runtime worker pool (`0` if stopped).
+pub fn worker_pool_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_WORKER_POOL)
+}
+
+/// Initializes (or replaces) the singleton runtime worker pool with `thread_count` (`1..=16`).
+///
+/// Caller must hold `RtC.mrt_lock()`. Returns `true` when the pool is live.
+pub fn worker_pool_init(thread_count: u32) -> bool needs { sys.SysC, RtC } {
+    worker_pool_shutdown()
+    let pool: RuntimeWorkerPool = RuntimeWorkerPool.create(thread_count, DEFAULT_WORKER_QUEUE_CAP)
+    if !RuntimeWorkerPool.is_active(pool) {
+        return false
+    }
+    RtC.mrt_slot_set(SLOT_WORKER_POOL, pool.handle)
+    true
+}
+
+/// Enqueues `(task_fn, arg)` onto the singleton runtime worker pool (`0` ok, `-1` invalid, `-2` full).
+pub fn worker_pool_submit(task_fn: u64, arg: u64) -> i32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_WORKER_POOL)
+    if h == 0u64 {
+        return -1i32
+    }
+    sys.SysC.msys_wp_submit(h, task_fn, arg)
+}
+
+/// Blocks until every queued and in-flight task on the singleton worker pool completes.
+pub fn worker_pool_drain() -> i32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_WORKER_POOL)
+    if h == 0u64 {
+        return -1i32
+    }
+    sys.SysC.msys_wp_drain(h)
+}
+
+/// Returns the count of queued plus in-flight tasks on the singleton worker pool (`0` if stopped).
+pub fn worker_pool_pending() -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_WORKER_POOL)
+    if h == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_wp_pending(h)
+}
+
+/// Returns the live OS worker thread count of the singleton worker pool (`0` if stopped).
+pub fn worker_pool_count() -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_WORKER_POOL)
+    if h == 0u64 {
+        return 0u32
+    }
+    sys.SysC.msys_wp_worker_count(h)
+}
+
+/// Drains and destroys the singleton runtime worker pool if active (idempotent).
+///
+/// Caller must hold `RtC.mrt_lock()`.
+pub fn worker_pool_shutdown() needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_WORKER_POOL)
+    if h == 0u64 {
+        return
+    }
+    RtC.mrt_slot_set(SLOT_WORKER_POOL, 0u64)
+    let _d: i32 = sys.SysC.msys_wp_drain(h)
+    sys.SysC.msys_wp_destroy(h, 1i32)
+}

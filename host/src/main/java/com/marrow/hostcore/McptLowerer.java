@@ -37,10 +37,11 @@ import java.util.Set;
  *   <li>{@link PatchKind#HEAD_VETO}: {@link MethodHook#headVeto}.</li>
  *   <li>{@link PatchKind#TAIL_HOOK}: {@link MethodHook#tail}.</li>
  *   <li>{@link PatchKind#REPLACE_FIELD_TABLE}: {@link MethodHook#headVeto} for
- *       boolean/int-category helpers, or an unconditional head-return replacement
- *       for {@code void} helpers (passing {@code this} and target parameters so the
- *       original neighbor table loop is skipped), or a non-null reference head-veto
- *       for reference-returning helpers.</li>
+ *       boolean/int-category helpers, or for {@code void} helpers an unconditional
+ *       head-return replacement only when a matching reader-redirect hook is active
+ *       (otherwise downgraded to a non-vetoing {@link MethodHook#tail} so legacy table
+ *       fields are never left {@code null}), or a non-null reference head-veto for
+ *       reference-returning helpers.</li>
  *   <li>{@link PatchKind#DEDUPLICATE_RETURN}: emits {@code invokestatic} to the
  *       helper (plus {@code checkcast} when narrowing from
  *       {@code Ljava/lang/Object;} or another wider reference type to a specific
@@ -49,8 +50,9 @@ import java.util.Set;
  *       {@link MethodHook#headVeto} (boolean/int helper) or a non-null-checked
  *       head-veto returning the cached object (with optional {@code checkcast}) and
  *       falling through on {@code null}; for field descriptors, redirects matching
- *       {@code getstatic}/{@code getfield} reads outside {@code <clinit>} to the
- *       helper (with optional {@code checkcast}).</li>
+ *       {@code getstatic}/{@code getfield} reads outside {@code <clinit>} to a
+ *       null-safe helper bridge (falling through to the original field when the helper
+ *       returns {@code null}, with optional {@code checkcast}).</li>
  *   <li>{@link PatchKind#INJECT_CACHED_FIELD}: emits synthetic {@code public
  *       transient} fields via {@link InjectField}; when targeting
  *       {@value #CACHED_RENDERER_FIELD}, emits both {@value #CACHED_RENDERER_FIELD}
@@ -110,8 +112,32 @@ public final class McptLowerer {
     /** Diagnostic code when a lower-priority redirect shadows an equal call-site target. */
     public static final String DIAG_REDIRECT_CONFLICT = "PATCH_REDIRECT_CONFLICT";
 
+    /** Diagnostic code when a void {@code REPLACE_FIELD_TABLE} is downgraded to {@code TAIL_HOOK} because no reader redirect is active. */
+    public static final String DIAG_REPLACE_TABLE_TAIL_FALLBACK = "PATCH_REPLACE_TABLE_TAIL_FALLBACK";
+
+    /** Diagnostic code when a terrain-draw {@code HEAD_VETO} is skipped because the method already invokes one. */
+    public static final String DIAG_HEAD_VETO_DEDUP = "PATCH_HEAD_VETO_DEDUP";
+
     private static final String OBJECT_DESC = "Ljava/lang/Object;";
     private static final String OBJECT_INTERNAL = "java/lang/Object";
+    private static final String MOJANG_STATE_HOLDER = "net/minecraft/world/level/block/state/StateHolder";
+    private static final String STATE_HOLDER_POPULATE = "populateNeighbours";
+    private static final String STATE_HOLDER_POPULATE_DESC = "(Ljava/util/Map;)V";
+    private static final String STATE_HOLDER_SET_VALUE = "setValue";
+    private static final String STATE_HOLDER_TRY_SET_VALUE = "trySetValue";
+    private static final String STATE_HOLDER_SET_VALUE_DESC =
+        "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;";
+    private static final String VESSEL_RUNTIME_CLASS = "com/marrow/bridge/VesselRuntime";
+    private static final String BRIDGE_CLASS = "com/marrow/bridge/MarrowBridge";
+    private static final String ADAPTER26_CLASS = "com/marrow/hostcore/MinecraftAdapter26";
+    private static final String INSTALL_COMPACT_NEIGHBOURS = "installCompactNeighbours";
+    private static final String INSTALL_COMPACT_NEIGHBOURS_DESC = "(Ljava/lang/Object;Ljava/util/Map;)V";
+    private static final String LOOKUP_NEIGHBOUR = "lookupNeighbour";
+    private static final String LOOKUP_NEIGHBOUR_STATE_DESC =
+        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+    private static final String ON_TERRAIN_DRAW = "onTerrainDraw";
+    private static final String FIELD_READ_WILDCARD = "*";
+    private static final String LAZY_GET_BRIDGE_PREFIX = "marrow$lazyGet$";
 
     private static final int CLASS_MAGIC = 0xCAFEBABE;
     private static final int MAX_U2 = 65535;
@@ -610,6 +636,26 @@ public final class McptLowerer {
         }
     }
 
+    private static final class PendingReplaceFieldTable {
+        final PatchEntry entry;
+        final String mName;
+        final String mDesc;
+        final boolean isStatic;
+        final BuiltArgs built;
+        final int order;
+
+        PendingReplaceFieldTable(
+                PatchEntry entry, String mName, String mDesc,
+                boolean isStatic, BuiltArgs built, int order) {
+            this.entry = entry;
+            this.mName = mName;
+            this.mDesc = mDesc;
+            this.isStatic = isStatic;
+            this.built = built;
+            this.order = order;
+        }
+    }
+
     private static final class OwnerBuilder {
         final List<PrioritizedHook> hooks = new ArrayList<PrioritizedHook>(4);
         final List<InjectField> fields = new ArrayList<InjectField>(2);
@@ -619,6 +665,8 @@ public final class McptLowerer {
         final List<FieldGetRedirect> fieldGetRedirects = new ArrayList<FieldGetRedirect>(2);
         final Set<String> seenFieldRedirKeys = new HashSet<String>(4);
         final Set<String> replacedMethods = new HashSet<String>(2);
+        final List<PendingReplaceFieldTable> pendingReplaceTables = new ArrayList<PendingReplaceFieldTable>(1);
+        final Set<String> readerRedirectMethods = new HashSet<String>(2);
 
         void addField(InjectField field) {
             if (seenFieldKeys.add(field.name + "\0" + field.desc)) {
@@ -631,7 +679,8 @@ public final class McptLowerer {
                 && fields.isEmpty()
                 && returnDedups.isEmpty()
                 && headReturnVetos.isEmpty()
-                && fieldGetRedirects.isEmpty();
+                && fieldGetRedirects.isEmpty()
+                && pendingReplaceTables.isEmpty();
         }
 
         LoweredOwner freeze(String runtimeOwner) {
@@ -648,8 +697,13 @@ public final class McptLowerer {
                 Collections.sort(fieldGetRedirects, FIELD_REDIR_BY_PRIORITY);
             }
             List<MethodHook> plainHooks = new ArrayList<MethodHook>(hooks.size());
+            boolean hasTerrainVeto = false;
             for (int i = 0; i < hooks.size(); i++) {
-                plainHooks.add(hooks.get(i).hook);
+                MethodHook h = hooks.get(i).hook;
+                plainHooks.add(h);
+                if (isTerrainDrawHeadVeto(h)) {
+                    hasTerrainVeto = true;
+                }
             }
             ClassPlan staticPlan = new ClassPlan(
                 runtimeOwner,
@@ -662,17 +716,19 @@ public final class McptLowerer {
             Set<String> replaced = replacedMethods.isEmpty()
                 ? Collections.<String>emptySet()
                 : Collections.unmodifiableSet(new HashSet<String>(replacedMethods));
-            return new LoweredOwner(staticPlan, replaced);
+            return new LoweredOwner(staticPlan, replaced, hasTerrainVeto);
         }
     }
 
     private static final class LoweredOwner {
         final ClassPlan staticPlan;
         final Set<String> replacedMethods;
+        final boolean hasTerrainDrawHeadVeto;
 
-        LoweredOwner(ClassPlan staticPlan, Set<String> replacedMethods) {
+        LoweredOwner(ClassPlan staticPlan, Set<String> replacedMethods, boolean hasTerrainDrawHeadVeto) {
             this.staticPlan = staticPlan;
             this.replacedMethods = replacedMethods;
+            this.hasTerrainDrawHeadVeto = hasTerrainDrawHeadVeto;
         }
     }
 
@@ -726,6 +782,27 @@ public final class McptLowerer {
             SymbolTable symbols,
             PatchTable patches,
             HostDiagRing diag) {
+        return compile(mcVersion, dedicatedServer, strict, false, symbols, patches, diag);
+    }
+
+    /**
+     * Compiles and resolves all active {@code MCPT1} entries for {@code mcVersion}
+     * against {@code symbols}.
+     *
+     * @param strict                              when {@code true}, throws {@link IllegalStateException}
+     *                                            if any non-optional entry fails resolution or validation.
+     * @param allowUnconditionalReplaceFieldTable when {@code true}, allows void {@code REPLACE_FIELD_TABLE}
+     *                                            entries to replace the target method body even without an
+     *                                            explicit companion reader-redirect hook in {@code patches}.
+     */
+    public static McptLowerer compile(
+            int mcVersion,
+            boolean dedicatedServer,
+            boolean strict,
+            boolean allowUnconditionalReplaceFieldTable,
+            SymbolTable symbols,
+            PatchTable patches,
+            HostDiagRing diag) {
         Objects.requireNonNull(symbols, "symbols");
         PatchTable table = patches != null ? patches : PatchTable.EMPTY;
         List<PatchEntry> active = new ArrayList<PatchEntry>(table.filterForMc(mcVersion));
@@ -733,11 +810,30 @@ public final class McptLowerer {
             Collections.sort(active, BY_PRIORITY);
         }
 
-        Compiler compiler = new Compiler(mcVersion, dedicatedServer, strict, symbols, diag);
+        Compiler compiler = new Compiler(
+            mcVersion, dedicatedServer, strict, allowUnconditionalReplaceFieldTable, symbols, diag);
         for (int i = 0; i < active.size(); i++) {
             compiler.lowerEntry(active.get(i));
         }
         return compiler.finish();
+    }
+
+    /**
+     * Returns a stage-, mode-, and version-scoped {@link TransformCache} key for
+     * {@code internalName} so switching headless, dedicated-server, or transformer stage
+     * never reuses stale cached bytecode.
+     */
+    public String cacheKey(String internalName, boolean headless) {
+        Objects.requireNonNull(internalName, "internalName");
+        return "mcpt|mc=" + mcVersion
+            + "|h=" + (headless ? '1' : '0')
+            + "|s=" + (dedicatedServer ? '1' : '0')
+            + '|' + internalName;
+    }
+
+    /** Convenience overload of {@link #cacheKey(String, boolean)} with {@code headless = false}. */
+    public String cacheKey(String internalName) {
+        return cacheKey(internalName, false);
     }
 
     /** Returns the packed Minecraft version code this lowerer targets. */
@@ -831,13 +927,26 @@ public final class McptLowerer {
                 Collections.<FieldGetRedirect>emptyList());
         }
 
-        if (redirectHooks.isEmpty()) {
-            return owner.staticPlan;
+        ClassPlan base = owner.staticPlan;
+        List<PrioritizedHook> baseHooks = base.prioritizedHooks;
+        if (classBytes != null && owner.hasTerrainDrawHeadVeto) {
+            baseHooks = filterDuplicateTerrainDrawHooks(runtimeInternalName, baseHooks, classBytes);
+        }
+        if (redirectHooks.isEmpty() && baseHooks == base.prioritizedHooks) {
+            return base;
         }
 
-        ClassPlan base = owner.staticPlan;
-        List<PrioritizedHook> merged = new ArrayList<PrioritizedHook>(base.prioritizedHooks.size() + redirectHooks.size());
-        merged.addAll(base.prioritizedHooks);
+        if (baseHooks.isEmpty()
+                && redirectHooks.isEmpty()
+                && base.fields.isEmpty()
+                && base.returnDedups.isEmpty()
+                && base.headReturnVetos.isEmpty()
+                && base.fieldGetRedirects.isEmpty()) {
+            return ClassPlan.EMPTY;
+        }
+
+        List<PrioritizedHook> merged = new ArrayList<PrioritizedHook>(baseHooks.size() + redirectHooks.size());
+        merged.addAll(baseHooks);
         merged.addAll(redirectHooks);
         Collections.sort(merged, HOOK_BY_PRIORITY);
         List<MethodHook> plain = new ArrayList<MethodHook>(merged.size());
@@ -904,6 +1013,110 @@ public final class McptLowerer {
             throw new IllegalArgumentException("invalid method descriptor: " + methodDesc);
         }
         return methodDesc.substring(close + 1);
+    }
+
+    private static boolean isTerrainDrawHeadVeto(MethodHook hook) {
+        return hook.point == Point.HEAD_VETO
+            && ON_TERRAIN_DRAW.equals(hook.targetName)
+            && (BRIDGE_CLASS.equals(hook.targetOwner) || VESSEL_RUNTIME_CLASS.equals(hook.targetOwner));
+    }
+
+    private List<PrioritizedHook> filterDuplicateTerrainDrawHooks(
+            String runtimeClassName, List<PrioritizedHook> hooks, byte[] classBytes) {
+        if (classBytes.length < 24 || u32(classBytes, 0) != CLASS_MAGIC) {
+            return hooks;
+        }
+        ConstantPool cp = ConstantPool.parse(classBytes, 8);
+        Set<Integer> terrainRefs = cp.findMethodRefsByOwnersAndName(
+            ON_TERRAIN_DRAW, ADAPTER26_CLASS, BRIDGE_CLASS, VESSEL_RUNTIME_CLASS);
+        if (terrainRefs.isEmpty()) {
+            return hooks;
+        }
+        Set<String> candidateMethods = new HashSet<String>(4);
+        for (int i = 0; i < hooks.size(); i++) {
+            MethodHook h = hooks.get(i).hook;
+            if (isTerrainDrawHeadVeto(h)) {
+                candidateMethods.add(methodKey(h.methodName, h.methodDesc));
+            }
+        }
+        Set<String> alreadyHooked = scanMethodsInvoking(classBytes, cp, candidateMethods, terrainRefs);
+        if (alreadyHooked.isEmpty()) {
+            return hooks;
+        }
+        List<PrioritizedHook> filtered = new ArrayList<PrioritizedHook>(hooks.size());
+        for (int i = 0; i < hooks.size(); i++) {
+            PrioritizedHook ph = hooks.get(i);
+            MethodHook h = ph.hook;
+            if (isTerrainDrawHeadVeto(h) && alreadyHooked.contains(methodKey(h.methodName, h.methodDesc))) {
+                logInfo(diag, DIAG_HEAD_VETO_DEDUP,
+                    "Skipped duplicate terrain-draw HEAD_VETO on " + runtimeClassName + "."
+                        + h.methodName + h.methodDesc + " -> " + h.targetOwner + "." + h.targetName);
+                continue;
+            }
+            filtered.add(ph);
+        }
+        return filtered;
+    }
+
+    private static Set<String> scanMethodsInvoking(
+            byte[] b, ConstantPool cp, Set<String> candidateMethods, Set<Integer> targetCpRefs) {
+        int pos = cp.endOffset;
+        require(b, pos, 6);
+        pos += 6;
+        require(b, pos, 2);
+        int ifCount = u16(b, pos);
+        pos += 2;
+        require(b, pos, ifCount * 2);
+        pos += ifCount * 2;
+        pos = skipMembers(b, pos);
+        require(b, pos, 2);
+        int methodCount = u16(b, pos);
+        pos += 2;
+
+        Set<String> found = Collections.emptySet();
+        for (int i = 0; i < methodCount; i++) {
+            require(b, pos, 8);
+            int mNameIdx = u16(b, pos + 2);
+            int mDescIdx = u16(b, pos + 4);
+            int mAttrCount = u16(b, pos + 6);
+            pos += 8;
+            String mk = methodKey(cp.utf8(mNameIdx), cp.utf8(mDescIdx));
+            boolean want = candidateMethods.contains(mk);
+            for (int a = 0; a < mAttrCount; a++) {
+                require(b, pos, 6);
+                int aNameIdx = u16(b, pos);
+                int aLen = u32(b, pos + 2);
+                pos += 6;
+                if (aLen < 0) {
+                    throw new IllegalArgumentException("negative attribute length");
+                }
+                require(b, pos, aLen);
+                if (want && "Code".equals(cp.utf8(aNameIdx)) && aLen >= 12) {
+                    int codeLen = u32(b, pos + 4);
+                    if (codeLen > 0 && codeLen <= MAX_CODE_LEN && 8 + codeLen <= aLen) {
+                        int codeStart = pos + 8;
+                        int pc = 0;
+                        while (pc < codeLen) {
+                            int op = b[codeStart + pc] & 0xFF;
+                            int len = instructionLength(b, codeStart, codeLen, pc, op);
+                            if (pc + len > codeLen) {
+                                break;
+                            }
+                            if (op == 0xB8 && targetCpRefs.contains(Integer.valueOf(u16(b, codeStart + pc + 1)))) {
+                                if (found.isEmpty()) {
+                                    found = new HashSet<String>(2);
+                                }
+                                found.add(mk);
+                                break;
+                            }
+                            pc += len;
+                        }
+                    }
+                }
+                pos += aLen;
+            }
+        }
+        return found;
     }
 
     private List<PrioritizedHook> scanRedirectHooks(
@@ -1035,6 +1248,7 @@ public final class McptLowerer {
         final int mcVersion;
         final boolean dedicatedServer;
         final boolean strict;
+        final boolean allowUnconditionalReplaceFieldTable;
         final SymbolTable symbols;
         final HostDiagRing diag;
 
@@ -1048,10 +1262,13 @@ public final class McptLowerer {
         int unresolvedCount;
         int skippedCount;
 
-        Compiler(int mcVersion, boolean dedicatedServer, boolean strict, SymbolTable symbols, HostDiagRing diag) {
+        Compiler(
+                int mcVersion, boolean dedicatedServer, boolean strict,
+                boolean allowUnconditionalReplaceFieldTable, SymbolTable symbols, HostDiagRing diag) {
             this.mcVersion = mcVersion;
             this.dedicatedServer = dedicatedServer;
             this.strict = strict;
+            this.allowUnconditionalReplaceFieldTable = allowUnconditionalReplaceFieldTable;
             this.symbols = symbols;
             this.diag = diag;
         }
@@ -1109,8 +1326,13 @@ public final class McptLowerer {
             if (method == null) {
                 return;
             }
-            BuiltArgs built = buildHookArgs(e, isStatic, method[1], optional, false);
+            BuiltArgs built = buildHookArgs(e, runtimeOwner, isStatic, method[1], optional, false);
             if (built == null) {
+                return;
+            }
+            if (point == Point.HEAD && "<init>".equals(method[0]) && (built.passThis || isStatic)) {
+                reportInvalid(optional, DIAG_INVALID_TARGET,
+                    "HEAD_HOOK on constructor " + e.owner + ".<init> cannot pass uninitialized this");
                 return;
             }
             MethodHook hook = point == Point.HEAD
@@ -1125,6 +1347,11 @@ public final class McptLowerer {
             if (method == null) {
                 return;
             }
+            if ("<init>".equals(method[0])) {
+                reportInvalid(optional, DIAG_INVALID_TARGET,
+                    "HEAD_VETO cannot target constructor " + e.owner + ".<init>");
+                return;
+            }
             if (!isValidMethodDesc(e.helperDesc)) {
                 reportInvalid(optional, DIAG_DESC_MISMATCH, "Invalid HEAD_VETO helper descriptor: " + e.helperDesc);
                 return;
@@ -1136,13 +1363,15 @@ public final class McptLowerer {
                         + ", got " + helperRet);
                 return;
             }
-            BuiltArgs built = buildHookArgs(e, isStatic, method[1], optional, false);
+            BuiltArgs built = buildHookArgs(e, runtimeOwner, isStatic, method[1], optional, false);
             if (built == null) {
                 return;
             }
             MethodHook hook = MethodHook.headVeto(
                 method[0], method[1], e.helperClass, e.helperMethod, e.helperDesc, built.args);
-            owner(runtimeOwner).hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
+            OwnerBuilder ob = owner(runtimeOwner);
+            ob.hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
+            ob.readerRedirectMethods.add(methodKey(method[0], method[1]));
             activeCount++;
         }
 
@@ -1163,7 +1392,7 @@ public final class McptLowerer {
                     "Invalid REPLACE_FIELD_TABLE helper descriptor: " + e.helperDesc);
                 return;
             }
-            BuiltArgs built = buildHookArgs(e, isStatic, mDesc, optional, true);
+            BuiltArgs built = buildHookArgs(e, runtimeOwner, isStatic, mDesc, optional, true);
             if (built == null) {
                 return;
             }
@@ -1185,14 +1414,8 @@ public final class McptLowerer {
                             + e.owner + "." + e.member + mDesc);
                     return;
                 }
-                ob.headReturnVetos.add(new HeadReturnVeto(
-                    mName, mDesc, HeadReturnMode.UNCONDITIONAL_VOID,
-                    e.helperClass, e.helperMethod, e.helperDesc,
-                    null, null,
-                    isStatic, built.passThis, built.passArgs,
-                    built.hasTrailingInt, built.trailingInt, e.priority,
-                    built.args, built.argSlots));
-                ob.replacedMethods.add(methodKey(mName, mDesc));
+                ob.pendingReplaceTables.add(new PendingReplaceFieldTable(
+                    e, mName, mDesc, isStatic, built, hookOrder++));
                 activeCount++;
                 return;
             }
@@ -1205,6 +1428,7 @@ public final class McptLowerer {
                     isStatic, built.passThis, built.passArgs,
                     built.hasTrailingInt, built.trailingInt, e.priority,
                     built.args, built.argSlots));
+                ob.readerRedirectMethods.add(methodKey(mName, mDesc));
                 activeCount++;
                 return;
             }
@@ -1232,11 +1456,17 @@ public final class McptLowerer {
                     "Invalid DEDUPLICATE_RETURN helper descriptor: " + e.helperDesc);
                 return;
             }
-            char[] helperParams = paramCategories(e.helperDesc);
+            String[] helperParams = paramDescriptors(e.helperDesc);
             String helperRet = returnDescriptor(e.helperDesc);
-            if (helperParams.length != 1 || helperParams[0] != CAT_REF || !isRefDesc(helperRet)) {
+            if (helperParams.length != 1 || !isRefDesc(helperParams[0]) || !isRefDesc(helperRet)) {
                 reportInvalid(optional, DIAG_DESC_MISMATCH,
                     "DEDUPLICATE_RETURN helper must accept and return a single reference, got " + e.helperDesc);
+                return;
+            }
+            if (!isInputAssignable(methodRet, helperParams[0])) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "DEDUPLICATE_RETURN return type " + methodRet + " is not assignable to helper parameter "
+                        + helperParams[0] + " on " + e.owner + "." + e.member + mDesc);
                 return;
             }
             String cast = needsCheckcast(helperRet, methodRet) ? refDescToInternal(methodRet) : null;
@@ -1267,7 +1497,7 @@ public final class McptLowerer {
                     "LAZY_FIELD_INIT cannot target constructor " + e.owner + ".<init>");
                 return;
             }
-            BuiltArgs built = buildHookArgs(e, isStatic, mDesc, optional, false);
+            BuiltArgs built = buildHookArgs(e, runtimeOwner, isStatic, mDesc, optional, false);
             if (built == null) {
                 return;
             }
@@ -1291,6 +1521,7 @@ public final class McptLowerer {
                     isStatic, built.passThis, built.passArgs,
                     built.hasTrailingInt, built.trailingInt, e.priority,
                     built.args, built.argSlots));
+                ob.readerRedirectMethods.add(methodKey(mName, mDesc));
                 activeCount++;
                 return;
             }
@@ -1319,7 +1550,7 @@ public final class McptLowerer {
                     "Invalid remapped LAZY_FIELD_INIT field descriptor on " + e.owner + "." + e.member + ": " + fDesc);
                 return;
             }
-            char[] helperParams = paramCategories(e.helperDesc);
+            String[] helperParams = paramDescriptors(e.helperDesc);
             if (isStatic) {
                 if (helperParams.length != 0) {
                     reportInvalid(optional, DIAG_ARG_MISMATCH,
@@ -1328,9 +1559,11 @@ public final class McptLowerer {
                     return;
                 }
             } else {
-                if (helperParams.length != 1 || helperParams[0] != CAT_REF) {
+                String recvDesc = ownerDescriptor(runtimeOwner);
+                if (helperParams.length != 1 || !isRefDesc(helperParams[0])
+                        || !isInputAssignable(recvDesc, helperParams[0])) {
                     reportInvalid(optional, DIAG_ARG_MISMATCH,
-                        "Instance LAZY_FIELD_INIT field helper must take 1 reference receiver for "
+                        "Instance LAZY_FIELD_INIT field helper must accept receiver " + recvDesc + " for "
                             + e.owner + "." + e.member + ", got " + e.helperDesc);
                     return;
                 }
@@ -1354,6 +1587,7 @@ public final class McptLowerer {
             ob.fieldGetRedirects.add(new FieldGetRedirect(
                 runtimeOwner, fName, fDesc, isStatic,
                 e.helperClass, e.helperMethod, e.helperDesc, cast, e.priority));
+            ob.readerRedirectMethods.add(FIELD_READ_WILDCARD);
             activeCount++;
         }
 
@@ -1394,13 +1628,20 @@ public final class McptLowerer {
             }
             int calleeSlots = ClassFilePatcherV2.descriptorParamSlots(calleeDesc);
             int helperSlots = ClassFilePatcherV2.descriptorParamSlots(e.helperDesc);
-            char[] helperParams = paramCategories(e.helperDesc);
-            char[] calleeParams = paramCategories(calleeDesc);
-            boolean firstIsRef = helperParams.length > 0 && helperParams[0] == CAT_REF;
+            String[] helperParams = paramDescriptors(e.helperDesc);
+            String[] calleeParams = paramDescriptors(calleeDesc);
+            String recvDesc = ownerDescriptor(runtimeOwner);
+            boolean firstMatchesRecv = helperParams.length > 0
+                && isRefDesc(helperParams[0])
+                && isInputAssignable(recvDesc, helperParams[0]);
 
-            boolean matchesStatic = helperSlots == calleeSlots && categoriesEqual(calleeParams, 0, helperParams, 0, calleeParams.length);
-            boolean matchesVirtual = helperSlots == calleeSlots + 1 && firstIsRef
-                && categoriesEqual(calleeParams, 0, helperParams, 1, calleeParams.length);
+            boolean matchesStatic = helperSlots == calleeSlots
+                && helperParams.length == calleeParams.length
+                && descriptorsAssignable(calleeParams, 0, helperParams, 0, calleeParams.length);
+            boolean matchesVirtual = helperSlots == calleeSlots + 1
+                && helperParams.length == calleeParams.length + 1
+                && firstMatchesRecv
+                && descriptorsAssignable(calleeParams, 0, helperParams, 1, calleeParams.length);
 
             if (isStatic ? !matchesStatic : (!matchesVirtual && !matchesStatic)) {
                 reportInvalid(optional, DIAG_ARG_MISMATCH,
@@ -1408,6 +1649,7 @@ public final class McptLowerer {
                         + " -> " + e.helperClass + "." + e.helperMethod + e.helperDesc);
                 return;
             }
+            boolean firstIsRef = matchesVirtual;
 
             String calleeRet = returnDescriptor(calleeDesc);
             String helperRet = returnDescriptor(e.helperDesc);
@@ -1464,7 +1706,8 @@ public final class McptLowerer {
         }
 
         private BuiltArgs buildHookArgs(
-                PatchEntry e, boolean isStatic, String methodDesc, boolean optional, boolean allowDefaultThisAndArgs) {
+                PatchEntry e, String runtimeOwner, boolean isStatic,
+                String methodDesc, boolean optional, boolean allowDefaultThisAndArgs) {
             if (!isValidMethodDesc(e.helperDesc)) {
                 reportInvalid(optional, DIAG_DESC_MISMATCH,
                     "Invalid helper descriptor for " + e.owner + "." + e.member + ": " + e.helperDesc);
@@ -1472,12 +1715,12 @@ public final class McptLowerer {
             }
             boolean passThis = e.hasFlag(McptPatchReader.FLAG_PASS_THIS);
             boolean passArgs = e.hasFlag(McptPatchReader.FLAG_PASS_ARGS);
-            BuiltArgs attempt = tryBuildArgs(isStatic, methodDesc, e.helperDesc, passThis, passArgs);
+            BuiltArgs attempt = tryBuildArgs(runtimeOwner, isStatic, methodDesc, e.helperDesc, passThis, passArgs);
             if (attempt != null) {
                 return attempt;
             }
             if (allowDefaultThisAndArgs && !passThis && !passArgs) {
-                attempt = tryBuildArgs(isStatic, methodDesc, e.helperDesc, !isStatic, true);
+                attempt = tryBuildArgs(runtimeOwner, isStatic, methodDesc, e.helperDesc, !isStatic, true);
                 if (attempt != null) {
                     return attempt;
                 }
@@ -1492,20 +1735,22 @@ public final class McptLowerer {
         }
 
         private BuiltArgs tryBuildArgs(
-                boolean isStatic, String methodDesc, String helperDesc, boolean passThis, boolean passArgs) {
+                String runtimeOwner, boolean isStatic, String methodDesc,
+                String helperDesc, boolean passThis, boolean passArgs) {
             Arg[] base = Arg.argsForParams(isStatic, methodDesc, passThis, passArgs);
-            char[] baseCats = argCategories(isStatic, methodDesc, passThis, passArgs);
-            char[] needCats = paramCategories(helperDesc);
+            String[] baseDescs = argDescriptors(runtimeOwner, isStatic, methodDesc, passThis, passArgs);
+            String[] needDescs = paramDescriptors(helperDesc);
             int baseSlots = countSlots(base);
             int needSlots = ClassFilePatcherV2.descriptorParamSlots(helperDesc);
-            if (baseSlots == needSlots && categoriesEqual(baseCats, 0, needCats, 0, baseCats.length)) {
+            if (baseSlots == needSlots
+                    && needDescs.length == baseDescs.length
+                    && descriptorsAssignable(baseDescs, 0, needDescs, 0, baseDescs.length)) {
                 return new BuiltArgs(base, baseSlots, passThis, passArgs, false, 0);
             }
             if (baseSlots + 1 == needSlots
-                    && needCats.length == baseCats.length + 1
-                    && needCats[needCats.length - 1] == CAT_INT
-                    && endsWithExactIntParam(helperDesc)
-                    && categoriesEqual(baseCats, 0, needCats, 0, baseCats.length)) {
+                    && needDescs.length == baseDescs.length + 1
+                    && "I".equals(needDescs[needDescs.length - 1])
+                    && descriptorsAssignable(baseDescs, 0, needDescs, 0, baseDescs.length)) {
                 Arg[] extended = Arrays.copyOf(base, base.length + 1);
                 extended[base.length] = Arg.intConst(mcVersion);
                 return new BuiltArgs(extended, needSlots, passThis, passArgs, true, mcVersion);
@@ -1545,13 +1790,119 @@ public final class McptLowerer {
             }
         }
 
+        private void resolvePendingReplaceTables(OwnerBuilder ob) {
+            if (ob.pendingReplaceTables.isEmpty()) {
+                return;
+            }
+            for (int i = 0; i < ob.pendingReplaceTables.size(); i++) {
+                PendingReplaceFieldTable p = ob.pendingReplaceTables.get(i);
+                String targetKey = methodKey(p.mName, p.mDesc);
+                if (allowUnconditionalReplaceFieldTable || hasReaderRedirectForOtherMethod(ob, targetKey)) {
+                    emitUnconditionalVoidReplace(ob, p, targetKey);
+                } else if (tryWireStateHolderReaders(ob, p.entry)) {
+                    emitUnconditionalVoidReplace(ob, p, targetKey);
+                } else {
+                    MethodHook tail = MethodHook.tail(
+                        p.mName, p.mDesc,
+                        p.entry.helperClass, p.entry.helperMethod, p.entry.helperDesc,
+                        p.built.args);
+                    ob.hooks.add(new PrioritizedHook(tail, p.entry.priority, p.order));
+                    logInfo(diag, DIAG_REPLACE_TABLE_TAIL_FALLBACK,
+                        "Downgraded void REPLACE_FIELD_TABLE " + p.entry.owner + "." + p.entry.member
+                            + " to TAIL_HOOK (no matching reader-redirect hook active)");
+                }
+            }
+            ob.pendingReplaceTables.clear();
+        }
+
+        private static boolean hasReaderRedirectForOtherMethod(OwnerBuilder ob, String targetKey) {
+            if (ob.readerRedirectMethods.isEmpty()) {
+                return false;
+            }
+            if (ob.readerRedirectMethods.contains(FIELD_READ_WILDCARD)) {
+                return true;
+            }
+            for (String mk : ob.readerRedirectMethods) {
+                if (!mk.equals(targetKey)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void emitUnconditionalVoidReplace(
+                OwnerBuilder ob, PendingReplaceFieldTable p, String targetKey) {
+            ob.headReturnVetos.add(new HeadReturnVeto(
+                p.mName, p.mDesc, HeadReturnMode.UNCONDITIONAL_VOID,
+                p.entry.helperClass, p.entry.helperMethod, p.entry.helperDesc,
+                null, null,
+                p.isStatic, p.built.passThis, p.built.passArgs,
+                p.built.hasTrailingInt, p.built.trailingInt, p.entry.priority,
+                p.built.args, p.built.argSlots));
+            ob.replacedMethods.add(targetKey);
+        }
+
+        private boolean tryWireStateHolderReaders(OwnerBuilder ob, PatchEntry e) {
+            if (!MOJANG_STATE_HOLDER.equals(e.owner)
+                    || !STATE_HOLDER_POPULATE.equals(e.member)
+                    || !STATE_HOLDER_POPULATE_DESC.equals(e.desc)
+                    || !VESSEL_RUNTIME_CLASS.equals(e.helperClass)
+                    || !INSTALL_COMPACT_NEIGHBOURS.equals(e.helperMethod)
+                    || !INSTALL_COMPACT_NEIGHBOURS_DESC.equals(e.helperDesc)) {
+                return false;
+            }
+            String[] setVal = resolveMethodSilent(MOJANG_STATE_HOLDER, STATE_HOLDER_SET_VALUE, STATE_HOLDER_SET_VALUE_DESC);
+            String[] trySetVal = resolveMethodSilent(MOJANG_STATE_HOLDER, STATE_HOLDER_TRY_SET_VALUE, STATE_HOLDER_SET_VALUE_DESC);
+            if (setVal == null || trySetVal == null) {
+                return false;
+            }
+            addStateHolderReaderVeto(ob, setVal[0], setVal[1], e.priority);
+            addStateHolderReaderVeto(ob, trySetVal[0], trySetVal[1], e.priority);
+            return true;
+        }
+
+        private String[] resolveMethodSilent(String owner, String member, String desc) {
+            SymbolTable.Entry mapped = symbols.findMethod(owner, member, desc);
+            if (mapped == null) {
+                return null;
+            }
+            String mDesc = nonEmpty(mapped.desc()) ? mapped.desc() : HostCoreAgent.remapDescriptor(desc, symbols);
+            if (!isValidMethodDesc(mDesc)) {
+                return null;
+            }
+            if (!symbols.isIdentityMode() && mDesc.contains("Lnet/minecraft/")) {
+                return null;
+            }
+            return new String[] { mapped.name(), mDesc };
+        }
+
+        private static void addStateHolderReaderVeto(
+                OwnerBuilder ob, String mName, String mDesc, short priority) {
+            for (int i = 0; i < ob.headReturnVetos.size(); i++) {
+                HeadReturnVeto existing = ob.headReturnVetos.get(i);
+                if (existing.methodName.equals(mName) && existing.methodDesc.equals(mDesc)) {
+                    return;
+                }
+            }
+            String methodRet = returnDescriptor(mDesc);
+            String cast = needsCheckcast(OBJECT_DESC, methodRet) ? refDescToInternal(methodRet) : null;
+            Arg[] args = new Arg[] { Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2 };
+            ob.headReturnVetos.add(new HeadReturnVeto(
+                mName, mDesc, HeadReturnMode.NON_NULL_REF,
+                VESSEL_RUNTIME_CLASS, LOOKUP_NEIGHBOUR, LOOKUP_NEIGHBOUR_STATE_DESC,
+                OBJECT_INTERNAL, cast,
+                false, true, true, false, 0, priority, args, 3));
+        }
+
         McptLowerer finish() {
             Map<String, LoweredOwner> frozenOwners = owners.isEmpty()
                 ? Collections.<String, LoweredOwner>emptyMap()
                 : new HashMap<String, LoweredOwner>(owners.size() * 2);
             for (Map.Entry<String, OwnerBuilder> kv : owners.entrySet()) {
-                if (!kv.getValue().isEmpty()) {
-                    frozenOwners.put(kv.getKey(), kv.getValue().freeze(kv.getKey()));
+                OwnerBuilder ob = kv.getValue();
+                resolvePendingReplaceTables(ob);
+                if (!ob.isEmpty()) {
+                    frozenOwners.put(kv.getKey(), ob.freeze(kv.getKey()));
                 }
             }
             Map<String, List<ResolvedRedirect>> frozenRedirects = redirectsByOwner.isEmpty()
@@ -1714,7 +2065,11 @@ public final class McptLowerer {
         }
     }
 
-    private static char[] paramCategories(String methodDesc) {
+    private static String ownerDescriptor(String internalName) {
+        return internalName.startsWith("[") ? internalName : ("L" + internalName + ";");
+    }
+
+    private static String[] paramDescriptors(String methodDesc) {
         int close = methodDesc.indexOf(')');
         int count = 0;
         int i = 1;
@@ -1722,49 +2077,71 @@ public final class McptLowerer {
             count++;
             i = skipFieldDesc(methodDesc, i);
         }
-        char[] out = new char[count];
+        String[] out = new String[count];
         int k = 0;
         i = 1;
         while (i < close) {
-            out[k++] = categoryOf(methodDesc.charAt(i));
-            i = skipFieldDesc(methodDesc, i);
+            int next = skipFieldDesc(methodDesc, i);
+            out[k++] = methodDesc.substring(i, next);
+            i = next;
         }
         return out;
     }
 
-    private static char[] argCategories(boolean isStatic, String methodDesc, boolean passThis, boolean passArgs) {
+    private static String[] argDescriptors(
+            String runtimeOwner, boolean isStatic, String methodDesc, boolean passThis, boolean passArgs) {
         boolean includeThis = !isStatic && passThis;
-        char[] params = passArgs ? paramCategories(methodDesc) : new char[0];
+        String[] params = passArgs ? paramDescriptors(methodDesc) : new String[0];
         if (!includeThis) {
             return params;
         }
-        char[] out = new char[params.length + 1];
-        out[0] = CAT_REF;
+        String[] out = new String[params.length + 1];
+        out[0] = ownerDescriptor(runtimeOwner);
         System.arraycopy(params, 0, out, 1, params.length);
         return out;
     }
 
-    private static boolean categoriesEqual(char[] a, int aOff, char[] b, int bOff, int len) {
-        if (aOff + len > a.length || bOff + len > b.length) {
+    private static boolean descriptorsAssignable(
+            String[] src, int srcOff, String[] dst, int dstOff, int len) {
+        if (srcOff + len > src.length || dstOff + len > dst.length) {
             return false;
         }
         for (int i = 0; i < len; i++) {
-            if (a[aOff + i] != b[bOff + i]) {
+            if (!isInputAssignable(src[srcOff + i], dst[dstOff + i])) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean endsWithExactIntParam(String methodDesc) {
-        int close = methodDesc.indexOf(')');
-        int lastStart = -1;
-        int i = 1;
-        while (i < close) {
-            lastStart = i;
-            i = skipFieldDesc(methodDesc, i);
+    /**
+     * Conservative, classloader-free check that a value with JVM descriptor {@code srcDesc}
+     * can feed a helper parameter of descriptor {@code dstDesc} without inserting a
+     * {@code checkcast}. Rejects narrowing (such as {@code Object -> String}) and mismatched
+     * array/class descriptors (such as {@code [I -> [Ljava/lang/Object;} or {@code [I -> String}).
+     */
+    static boolean isInputAssignable(String srcDesc, String dstDesc) {
+        if (srcDesc.equals(dstDesc)) {
+            return true;
         }
-        return lastStart == close - 1 && methodDesc.charAt(lastStart) == 'I';
+        boolean srcRef = isRefDesc(srcDesc);
+        boolean dstRef = isRefDesc(dstDesc);
+        if (!srcRef || !dstRef) {
+            return !srcRef && !dstRef && categoryOf(srcDesc.charAt(0)) == categoryOf(dstDesc.charAt(0));
+        }
+        if (OBJECT_DESC.equals(dstDesc)) {
+            return true;
+        }
+        if (srcDesc.charAt(0) == '[' && dstDesc.charAt(0) == '[') {
+            String srcElem = srcDesc.substring(1);
+            String dstElem = dstDesc.substring(1);
+            return isRefDesc(srcElem) && isRefDesc(dstElem) && isInputAssignable(srcElem, dstElem);
+        }
+        if (srcDesc.charAt(0) == '['
+                && ("Ljava/lang/Cloneable;".equals(dstDesc) || "Ljava/io/Serializable;".equals(dstDesc))) {
+            return true;
+        }
+        return false;
     }
 
     // --- Pure Java 8 JVMS-4.1 rewriter for transforms outside ClassFilePatcherV2.Point ---
@@ -1784,6 +2161,141 @@ public final class McptLowerer {
                 this.oldPc = oldPc;
                 this.oldLen = oldLen;
                 this.op = op;
+            }
+        }
+
+        private static Set<String> collectMethodKeys(
+                byte[] b, int startPos, int methodCount, ConstantPool cp) {
+            Set<String> keys = new HashSet<String>(Math.max(4, methodCount * 2));
+            int p = startPos;
+            for (int i = 0; i < methodCount; i++) {
+                require(b, p, 8);
+                int nameIdx = u16(b, p + 2);
+                int descIdx = u16(b, p + 4);
+                int attrCount = u16(b, p + 6);
+                p += 8;
+                keys.add(methodKey(cp.utf8(nameIdx), cp.utf8(descIdx)));
+                for (int a = 0; a < attrCount; a++) {
+                    require(b, p, 6);
+                    int aLen = u32(b, p + 2);
+                    p += 6;
+                    if (aLen < 0) {
+                        throw new IllegalArgumentException("negative attribute length");
+                    }
+                    require(b, p, aLen);
+                    p += aLen;
+                }
+            }
+            return keys;
+        }
+
+        private static final class LazyGetBridgePool {
+            private final ConstantPool cp;
+            private final int major;
+            private final String thisClassName;
+            private final Set<String> existingKeys;
+            private final Map<String, Integer> bridgeRefs = new HashMap<String, Integer>(4);
+            final List<byte[]> encoded = new ArrayList<byte[]>(2);
+            private int seq;
+
+            LazyGetBridgePool(ConstantPool cp, int major, String thisClassName, Set<String> existingKeys) {
+                this.cp = cp;
+                this.major = major;
+                this.thisClassName = thisClassName;
+                this.existingKeys = existingKeys;
+            }
+
+            int getOrCreate(FieldGetRedirect fr, int origFieldRefIdx) throws IOException {
+                String key = origFieldRefIdx + "\0" + fr.helperClass + "\0"
+                    + fr.helperMethod + "\0" + fr.helperDesc + "\0" + fr.isStaticField;
+                Integer existing = bridgeRefs.get(key);
+                if (existing != null) {
+                    return existing.intValue();
+                }
+                String bridgeDesc = fr.isStaticField
+                    ? ("()" + fr.fieldDesc)
+                    : ("(L" + fr.fieldOwner + ";)" + fr.fieldDesc);
+                String name;
+                do {
+                    name = LAZY_GET_BRIDGE_PREFIX + (seq++);
+                } while (!existingKeys.add(methodKey(name, bridgeDesc)));
+
+                int helperMr = cp.addMethodref(fr.helperClass, fr.helperMethod, fr.helperDesc);
+                int ccIdx = fr.checkcastInternal != null ? cp.addClass(fr.checkcastInternal) : 0;
+                String helperRetInternal = refDescToInternal(returnDescriptor(fr.helperDesc));
+                int helperRetClassIdx = cp.addClass(helperRetInternal);
+
+                ByteArrayOutputStream code = new ByteArrayOutputStream(20);
+                if (!fr.isStaticField) {
+                    code.write(0x2A); // aload_0
+                }
+                code.write(0xB8); // invokestatic helper
+                code.write((helperMr >>> 8) & 0xFF);
+                code.write(helperMr & 0xFF);
+                code.write(0x59); // dup
+                int ifnullDelta = ccIdx != 0 ? 7 : 4;
+                code.write(0xC6); // ifnull popPc
+                code.write((ifnullDelta >>> 8) & 0xFF);
+                code.write(ifnullDelta & 0xFF);
+                if (ccIdx != 0) {
+                    code.write(0xC0); // checkcast fieldType
+                    code.write((ccIdx >>> 8) & 0xFF);
+                    code.write(ccIdx & 0xFF);
+                }
+                code.write(0xB0); // areturn
+                int popPc = code.size();
+                code.write(0x57); // pop
+                if (!fr.isStaticField) {
+                    code.write(0x2A); // aload_0
+                }
+                code.write(fr.isStaticField ? 0xB2 : 0xB4); // getstatic / getfield orig
+                code.write((origFieldRefIdx >>> 8) & 0xFF);
+                code.write(origFieldRefIdx & 0xFF);
+                code.write(0xB0); // areturn
+                byte[] codeBytes = code.toByteArray();
+
+                ByteArrayOutputStream codeAttr = new ByteArrayOutputStream(32 + codeBytes.length);
+                DataOutputStream cdos = new DataOutputStream(codeAttr);
+                cdos.writeShort(2); // max_stack (dup peaks at 2)
+                cdos.writeShort(fr.isStaticField ? 0 : 1); // max_locals
+                cdos.writeInt(codeBytes.length);
+                cdos.write(codeBytes);
+                cdos.writeShort(0); // exception_table_length
+                if (major >= 50) {
+                    ByteArrayOutputStream smtOut = new ByteArrayOutputStream(8);
+                    DataOutputStream smtDos = new DataOutputStream(smtOut);
+                    smtDos.writeShort(1); // number_of_entries
+                    writeSameLocals1Object(smtDos, popPc, helperRetClassIdx);
+                    smtDos.flush();
+                    byte[] smt = smtOut.toByteArray();
+                    cdos.writeShort(1); // attributes_count
+                    cdos.writeShort(cp.addUtf8("StackMapTable"));
+                    cdos.writeInt(smt.length);
+                    cdos.write(smt);
+                } else {
+                    cdos.writeShort(0);
+                }
+                cdos.flush();
+                byte[] codeAttrBytes = codeAttr.toByteArray();
+
+                ByteArrayOutputStream methodInfo = new ByteArrayOutputStream(14 + codeAttrBytes.length);
+                DataOutputStream mdos = new DataOutputStream(methodInfo);
+                mdos.writeShort(
+                    ClassFilePatcherV2.ACC_PRIVATE
+                        | ClassFilePatcherV2.ACC_STATIC
+                        | ClassFilePatcherV2.ACC_SYNTHETIC);
+                mdos.writeShort(cp.addUtf8(name));
+                mdos.writeShort(cp.addUtf8(bridgeDesc));
+                mdos.writeShort(1); // attributes_count
+                mdos.writeShort(cp.addUtf8("Code"));
+                mdos.writeInt(codeAttrBytes.length);
+                mdos.write(codeAttrBytes);
+                mdos.flush();
+                encoded.add(methodInfo.toByteArray());
+
+                int bridgeMr = cp.addMethodref(thisClassName, name, bridgeDesc);
+                bridgeRefs.put(key, Integer.valueOf(bridgeMr));
+                return bridgeMr;
             }
         }
 
@@ -1814,6 +2326,8 @@ public final class McptLowerer {
             int pos = cp.endOffset;
             int midStart = pos;
             require(classBytes, pos, 6);
+            int classAccessFlags = u16(classBytes, pos);
+            int thisClassIdx = u16(classBytes, pos + 2);
             pos += 6; // access_flags, this_class, super_class
             require(classBytes, pos, 2);
             int ifCount = u16(classBytes, pos);
@@ -1833,12 +2347,16 @@ public final class McptLowerer {
             int methodCount = u16(classBytes, pos);
             pos += 2;
 
-            ByteArrayOutputStream methodsOut = new ByteArrayOutputStream(Math.max(64, classBytes.length - pos));
-            DataOutputStream mdos = new DataOutputStream(methodsOut);
+            boolean canEmitBridge = (classAccessFlags & ClassFilePatcherV2.ACC_INTERFACE) == 0;
+            LazyGetBridgePool bridgePool = (!cpFieldRedirects.isEmpty() && canEmitBridge)
+                ? new LazyGetBridgePool(cp, major, cp.className(thisClassIdx), collectMethodKeys(classBytes, pos, methodCount, cp))
+                : null;
+
+            ByteArrayOutputStream methodsBody = new ByteArrayOutputStream(Math.max(64, classBytes.length - pos));
+            DataOutputStream mbdos = new DataOutputStream(methodsBody);
             boolean modified = false;
 
             try {
-                mdos.writeShort(methodCount);
                 for (int i = 0; i < methodCount; i++) {
                     require(classBytes, pos, 8);
                     int mFlags = u16(classBytes, pos);
@@ -1855,10 +2373,10 @@ public final class McptLowerer {
                     boolean scanFields = !cpFieldRedirects.isEmpty() && !"<clinit>".equals(mName);
                     boolean wantMethod = mHeadVetos != null || mDedups != null || scanFields;
 
-                    mdos.writeShort(mFlags);
-                    mdos.writeShort(mNameIdx);
-                    mdos.writeShort(mDescIdx);
-                    mdos.writeShort(mAttrCount);
+                    mbdos.writeShort(mFlags);
+                    mbdos.writeShort(mNameIdx);
+                    mbdos.writeShort(mDescIdx);
+                    mbdos.writeShort(mAttrCount);
 
                     for (int a = 0; a < mAttrCount; a++) {
                         require(classBytes, pos, 6);
@@ -1872,25 +2390,39 @@ public final class McptLowerer {
                         if (wantMethod && "Code".equals(cp.utf8(aNameIdx))) {
                             byte[] patchedCode = patchCodeAttr(
                                 classBytes, pos, aLen, cp, major, mFlags, mName, mDesc,
-                                mHeadVetos, mDedups, scanFields ? cpFieldRedirects : null);
+                                mHeadVetos, mDedups, scanFields ? cpFieldRedirects : null,
+                                scanFields ? bridgePool : null);
                             if (patchedCode != null) {
-                                mdos.writeShort(aNameIdx);
-                                mdos.writeInt(patchedCode.length);
-                                mdos.write(patchedCode);
+                                mbdos.writeShort(aNameIdx);
+                                mbdos.writeInt(patchedCode.length);
+                                mbdos.write(patchedCode);
                                 modified = true;
                             } else {
-                                mdos.writeShort(aNameIdx);
-                                mdos.writeInt(aLen);
-                                mdos.write(classBytes, pos, aLen);
+                                mbdos.writeShort(aNameIdx);
+                                mbdos.writeInt(aLen);
+                                mbdos.write(classBytes, pos, aLen);
                             }
                         } else {
-                            mdos.writeShort(aNameIdx);
-                            mdos.writeInt(aLen);
-                            mdos.write(classBytes, pos, aLen);
+                            mbdos.writeShort(aNameIdx);
+                            mbdos.writeInt(aLen);
+                            mbdos.write(classBytes, pos, aLen);
                         }
                         pos += aLen;
                     }
                 }
+                mbdos.flush();
+                int addedMethods = bridgePool != null ? bridgePool.encoded.size() : 0;
+                if (methodCount + addedMethods > MAX_U2) {
+                    throw new IllegalArgumentException("method_count overflow: " + (methodCount + addedMethods));
+                }
+                ByteArrayOutputStream methodsOut = new ByteArrayOutputStream(2 + methodsBody.size() + addedMethods * 64);
+                DataOutputStream mdos = new DataOutputStream(methodsOut);
+                mdos.writeShort(methodCount + addedMethods);
+                methodsBody.writeTo(mdos);
+                for (int i = 0; i < addedMethods; i++) {
+                    mdos.write(bridgePool.encoded.get(i));
+                }
+                mdos.flush();
                 int tailStart = pos;
                 pos = skipAttributes(classBytes, pos);
                 int tailLen = pos - tailStart;
@@ -1921,7 +2453,8 @@ public final class McptLowerer {
                 byte[] b, int base, int attrLen, ConstantPool cp, int major,
                 int methodFlags, String methodName, String methodDesc,
                 List<HeadReturnVeto> headVetos, List<ReturnDedup> dedups,
-                Map<Integer, FieldGetRedirect> cpFieldRedirects) throws IOException {
+                Map<Integer, FieldGetRedirect> cpFieldRedirects,
+                LazyGetBridgePool bridgePool) throws IOException {
             if (attrLen < 12) {
                 throw new IllegalArgumentException("truncated Code attribute");
             }
@@ -2028,8 +2561,15 @@ public final class McptLowerer {
                     int cpIdx = u16(b, codeStart + ins.oldPc + 1);
                     FieldGetRedirect fr = cpFieldRedirects.get(Integer.valueOf(cpIdx));
                     if (fr != null && fr.isStaticField == (ins.op == 0xB2)) {
-                        ins.replaceMethodRef = cp.addMethodref(fr.helperClass, fr.helperMethod, fr.helperDesc);
-                        ins.replaceCheckcast = fr.checkcastInternal != null ? cp.addClass(fr.checkcastInternal) : 0;
+                        if (bridgePool != null
+                                && isRefDesc(fr.fieldDesc)
+                                && isRefDesc(returnDescriptor(fr.helperDesc))) {
+                            ins.replaceMethodRef = bridgePool.getOrCreate(fr, cpIdx);
+                            ins.replaceCheckcast = 0;
+                        } else {
+                            ins.replaceMethodRef = cp.addMethodref(fr.helperClass, fr.helperMethod, fr.helperDesc);
+                            ins.replaceCheckcast = fr.checkcastInternal != null ? cp.addClass(fr.checkcastInternal) : 0;
+                        }
                         anyModified = true;
                     }
                 }
@@ -2887,6 +3427,54 @@ public final class McptLowerer {
                 throw new IllegalArgumentException("missing CP_UTF8 at index " + idx);
             }
             return s;
+        }
+
+        String className(int idx) {
+            Integer nameIdx = classNameIdx.get(Integer.valueOf(idx));
+            if (nameIdx == null) {
+                throw new IllegalArgumentException("missing CP_CLASS at index " + idx);
+            }
+            return utf8(nameIdx.intValue());
+        }
+
+        Set<Integer> findMethodRefsByOwnersAndName(String methodName, String... owners) {
+            boolean anyOwner = false;
+            for (int i = 0; i < owners.length; i++) {
+                if (classCache.containsKey(owners[i])) {
+                    anyOwner = true;
+                    break;
+                }
+            }
+            if (!anyOwner) {
+                return Collections.emptySet();
+            }
+            Set<Integer> out = Collections.emptySet();
+            for (Map.Entry<Integer, int[]> e : memberRef.entrySet()) {
+                int[] v = e.getValue();
+                if (v[0] != CP_METHODREF) {
+                    continue;
+                }
+                Integer cn = classNameIdx.get(Integer.valueOf(v[1]));
+                int[] nt = natRef.get(Integer.valueOf(v[2]));
+                if (cn == null || nt == null) {
+                    continue;
+                }
+                String own = utf8ByIdx.get(cn);
+                String nm = utf8ByIdx.get(Integer.valueOf(nt[0]));
+                if (own == null || !methodName.equals(nm)) {
+                    continue;
+                }
+                for (int i = 0; i < owners.length; i++) {
+                    if (owners[i].equals(own)) {
+                        if (out.isEmpty()) {
+                            out = new HashSet<Integer>(2);
+                        }
+                        out.add(e.getKey());
+                        break;
+                    }
+                }
+            }
+            return out;
         }
 
         Map<Integer, ResolvedRedirect> matchRedirectMethodRefs(

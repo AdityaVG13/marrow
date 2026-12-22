@@ -2,7 +2,7 @@ namespace optic
 
 // Standalone SDK v2 entrypoints for Optic (`caps: [.Render, .Input]`, `hooks: [.FrameBegin]`).
 //
-// Depends strictly on SDK-closure packages (`marrow`, `math`, `wire`) and the
+// Depends strictly on SDK-closure packages (`marrow`, `math`, `wire`, `bcfg`) and the
 // capability-split `Core`, `Input`, and `GpuV2` services granted by `marrow.blood`.
 // Zero heap allocations on every frame path.
 
@@ -13,7 +13,141 @@ priv const V2_ZOOM_MIN: f32 = 1.5f32
 priv const V2_ZOOM_MAX: f32 = 20.0f32
 priv const V2_ZOOM_EPS: f32 = 1.0e-4f32
 priv const V2_FREECAM_SPRINT: f32 = 3.0f32
+priv const V2_FREECAM_SPEED_DEFAULT: f32 = 12.0f32
 priv const V2_PITCH_LIMIT_DEG: f32 = 90.0f32
+priv const V2_CFG_ZOOM_LO: f64 = 1.0f64
+priv const V2_CFG_ZOOM_HI: f64 = 64.0f64
+priv const V2_CFG_SPEED_HI: f64 = 256.0f64
+
+/// `marrow.Save` configuration key storing serialized `.bcfg` text for Optic.
+pub const OPTIC_CFG_KEY: str = "optic.config"
+
+/// `.bcfg` key storing the preferred optic zoom magnification.
+pub const CFG_KEY_ZOOM_TARGET: str = "zoom_target"
+
+/// `.bcfg` key storing the lower bound for scroll-adjusted zoom magnification.
+pub const CFG_KEY_ZOOM_MIN: str = "zoom_min"
+
+/// `.bcfg` key storing the upper bound for scroll-adjusted zoom magnification.
+pub const CFG_KEY_ZOOM_MAX: str = "zoom_max"
+
+/// `.bcfg` key storing the detached freecam base flight speed in blocks per second.
+pub const CFG_KEY_FC_SPEED: str = "fc_speed"
+
+/// Persistent `.bcfg` settings for Optic zoom bounds and detached freecam speed.
+@derive(Copy)
+pub struct OpticConfig {
+    /// Preferred target magnification while holding `KEY_C`.
+    pub zoom_target: f32 = V2_ZOOM_DEFAULT
+    /// Minimum allowed scroll-wheel magnification.
+    pub zoom_min: f32 = V2_ZOOM_MIN
+    /// Maximum allowed scroll-wheel magnification.
+    pub zoom_max: f32 = V2_ZOOM_MAX
+    /// Base detached freecam flight speed in blocks per second.
+    pub fc_speed: f32 = V2_FREECAM_SPEED_DEFAULT
+}
+
+/// Returns the default `OpticConfig` (`4.0x`, `1.5x..20.0x`, `12.0` blocks/s).
+pub fn OpticConfig.default() -> OpticConfig {
+    OpticConfig {}
+}
+
+priv fn v2_clamp_f64_or(raw: f32, fallback: f32, lo: f64, hi: f64) -> f32 {
+    let v: f64 = if std.f32.is_finite(raw) { raw.to_f64() } else { fallback.to_f64() }
+    let clamped: f64 = if v < lo { lo } else if v > hi { hi } else { v }
+    clamped.to_f32()
+}
+
+priv fn v2_sanitize_config(cfg: OpticConfig) -> OpticConfig {
+    let zmin: f32 = v2_clamp_f64_or(cfg.zoom_min, V2_ZOOM_MIN, V2_CFG_ZOOM_LO, V2_CFG_ZOOM_HI)
+    let zmax: f32 = v2_clamp_f64_or(cfg.zoom_max, V2_ZOOM_MAX, zmin.to_f64(), V2_CFG_ZOOM_HI)
+    let ztarget: f32 = v2_clamp_f64_or(cfg.zoom_target, V2_ZOOM_DEFAULT, zmin.to_f64(), zmax.to_f64())
+    let fc_speed: f32 = v2_clamp_f64_or(cfg.fc_speed, V2_FREECAM_SPEED_DEFAULT, 0.0f64, V2_CFG_SPEED_HI)
+    OpticConfig { zoom_target: ztarget, zoom_min: zmin, zoom_max: zmax, fc_speed }
+}
+
+/// Extracts a normalized `OpticConfig` snapshot from `st`. Performs zero heap allocations.
+pub fn config_from_state(st: OpticState) -> OpticConfig {
+    v2_sanitize_config(OpticConfig {
+        zoom_target: st.zoom_target
+        zoom_min: st.zoom_min
+        zoom_max: st.zoom_max
+        fc_speed: st.fc_speed
+    })
+}
+
+/// Applies normalized `cfg` settings onto `st` without disturbing runtime freecam or
+/// damped `zoom_current` state. Performs zero heap allocations.
+pub fn apply_config(mut st: OpticState, cfg: OpticConfig) {
+    let clean: OpticConfig = v2_sanitize_config(cfg)
+    st.zoom_min = clean.zoom_min
+    st.zoom_max = clean.zoom_max
+    st.zoom_target = clean.zoom_target
+    st.fc_speed = clean.fc_speed
+}
+
+/// Encodes `cfg` (sanitized to valid finite bounds) into canonical `.bcfg` text.
+pub fn encode_config(cfg: OpticConfig) -> str {
+    let clean: OpticConfig = v2_sanitize_config(cfg)
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    bcfg.BcfgDoc.set_header(mut doc, "Optic configuration")
+    bcfg.BcfgDoc.set_f64(mut doc, CFG_KEY_ZOOM_TARGET, clean.zoom_target.to_f64())
+    bcfg.BcfgDoc.set_f64(mut doc, CFG_KEY_ZOOM_MIN, clean.zoom_min.to_f64())
+    bcfg.BcfgDoc.set_f64(mut doc, CFG_KEY_ZOOM_MAX, clean.zoom_max.to_f64())
+    bcfg.BcfgDoc.set_f64(mut doc, CFG_KEY_FC_SPEED, clean.fc_speed.to_f64())
+    bcfg.encode(doc)
+}
+
+/// Decodes an `OpticConfig` from `.bcfg` text, clamping bounds and falling back
+/// to defaults for missing or invalid keys.
+pub fn decode_config(src: str) -> OpticConfig {
+    let doc: bcfg.BcfgDoc = bcfg.parse(src)
+    let zmin: f32 = bcfg.BcfgDoc.get_f64_clamped(
+        doc,
+        CFG_KEY_ZOOM_MIN,
+        V2_ZOOM_MIN.to_f64(),
+        V2_CFG_ZOOM_LO,
+        V2_CFG_ZOOM_HI,
+    ).to_f32()
+    let zmax: f32 = bcfg.BcfgDoc.get_f64_clamped(
+        doc,
+        CFG_KEY_ZOOM_MAX,
+        V2_ZOOM_MAX.to_f64(),
+        zmin.to_f64(),
+        V2_CFG_ZOOM_HI,
+    ).to_f32()
+    let ztarget: f32 = bcfg.BcfgDoc.get_f64_clamped(
+        doc,
+        CFG_KEY_ZOOM_TARGET,
+        V2_ZOOM_DEFAULT.to_f64(),
+        zmin.to_f64(),
+        zmax.to_f64(),
+    ).to_f32()
+    let fc_speed: f32 = bcfg.BcfgDoc.get_f64_clamped(
+        doc,
+        CFG_KEY_FC_SPEED,
+        V2_FREECAM_SPEED_DEFAULT.to_f64(),
+        0.0f64,
+        V2_CFG_SPEED_HI,
+    ).to_f32()
+    OpticConfig { zoom_target: ztarget, zoom_min: zmin, zoom_max: zmax, fc_speed }
+}
+
+/// Loads `OpticConfig` from `marrow.Save` under `OPTIC_CFG_KEY`, returning
+/// defaults when unset or malformed.
+pub fn load_config() -> OpticConfig needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(OPTIC_CFG_KEY, "")
+    if raw.len() == 0u64 {
+        OpticConfig.default()
+    } else {
+        decode_config(raw)
+    }
+}
+
+/// Persists `cfg` as canonical `.bcfg` text to `marrow.Save` under `OPTIC_CFG_KEY`.
+pub fn save_config(cfg: OpticConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set(OPTIC_CFG_KEY, encode_config(cfg))
+}
 
 priv fn v2_axis(pos_key: u32, neg_key: u32) -> f32 needs { marrow.Input } {
     let p: f32 = if marrow.Input.key_down(pos_key) { 1.0f32 } else { 0.0f32 }

@@ -37,6 +37,16 @@ public final class Mc26PatchPlan {
     /** Internal JVM name of the static hook trampoline owner. */
     public static final String ADAPTER_OWNER = "com/marrow/hostcore/MinecraftAdapter26";
 
+    /** LWJGL 3 GLFW entry-point internal JVM class name. */
+    public static final String GLFW_CLASS = "org/lwjgl/glfw/GLFW";
+
+    /** GLFW window hint constant {@code GLFW_VISIBLE} ({@code 0x00020004}). */
+    public static final int GLFW_VISIBLE = 0x00020004;
+
+    /** Descriptor of {@code Window.createGlfwWindow} (invoked by {@code Window.<init>} in 26.1.2). */
+    public static final String DESC_WINDOW_CREATE_GLFW =
+        "(IILjava/lang/String;JLcom/mojang/blaze3d/systems/GpuBackend;)J";
+
     // Target vanilla 26.1.2 internal JVM class names.
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
@@ -205,6 +215,8 @@ public final class Mc26PatchPlan {
     private static final Map<String, List<HookSpec>> SPECS_BY_OWNER;
     private static final Map<String, List<MethodHook>> HOOKS_BY_OWNER;
     private static final Map<String, List<MethodHook>> SERVER_HOOKS_BY_OWNER;
+    private static final MethodHook HEADLESS_WINDOW_HOOK;
+    private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final Set<String> TARGET_CLASSES;
     private static final Set<String> SERVER_TARGET_CLASSES;
 
@@ -582,6 +594,22 @@ public final class Mc26PatchPlan {
         SPECS_BY_OWNER = Collections.unmodifiableMap(frozenSpecs);
         HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenHooks);
         SERVER_HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenServerHooks);
+        // In 26.1.2, Window.<init> delegates GLFW.glfwCreateWindow into Window.createGlfwWindow
+        // immediately after GpuBackend.setWindowHints(), so inserting GLFW_VISIBLE = 0 right
+        // before glfwCreateWindow hides the window cleanly without losing to backend defaults.
+        // Kept outside ALL_SPECS so ALL_SPECS remains strictly MinecraftAdapter26 trampolines.
+        HEADLESS_WINDOW_HOOK = MethodHook.beforeInvoke(
+            "createGlfwWindow", DESC_WINDOW_CREATE_GLFW,
+            GLFW_CLASS, "glfwCreateWindow", "(IILjava/lang/CharSequence;JJ)J",
+            GLFW_CLASS, "glfwWindowHint", "(II)V",
+            Arg.intConst(GLFW_VISIBLE), Arg.intConst(0));
+        List<MethodHook> winBase = frozenHooks.get(CLS_WINDOW);
+        List<MethodHook> winHeadless = new ArrayList<MethodHook>((winBase != null ? winBase.size() : 0) + 1);
+        winHeadless.add(HEADLESS_WINDOW_HOOK);
+        if (winBase != null) {
+            winHeadless.addAll(winBase);
+        }
+        CLIENT_WINDOW_HEADLESS_HOOKS = Collections.unmodifiableList(winHeadless);
         TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenHooks.keySet()));
         SERVER_TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenServerHooks.keySet()));
     }
@@ -643,10 +671,50 @@ public final class Mc26PatchPlan {
         return hooksFor(internalName, false);
     }
 
+    /**
+     * Returns {@code true} when headless window hiding is enabled via the {@code marrow.headless}
+     * system property or the active {@link HostCoreRuntime}.
+     */
+    public static boolean isHeadless() {
+        if (HostCoreAgent.boolOption("marrow.headless", null, null)) {
+            return true;
+        }
+        HostCoreRuntime rt = HostCoreAgent.Boot.activeRuntime();
+        return rt != null && rt.isHeadless();
+    }
+
+    /** Returns the conditional {@code GLFW_VISIBLE = 0} hook injected on {@code Window} when headless. */
+    public static MethodHook headlessWindowHook() {
+        return HEADLESS_WINDOW_HOOK;
+    }
+
+    /**
+     * Returns a stage- and mode-scoped {@link TransformCache} key for {@code internalName} so
+     * switching headless or dedicated-server modes never reuses stale cached bytecode.
+     */
+    public static String cacheKey(String internalName, boolean dedicatedServer, boolean headless) {
+        Objects.requireNonNull(internalName, "internalName");
+        return "mc26|h=" + (headless ? '1' : '0')
+            + "|s=" + (dedicatedServer ? '1' : '0')
+            + '|' + internalName;
+    }
+
     /** Returns all {@link MethodHook} entries for {@code internalName} for the given process mode. */
     public static List<MethodHook> hooksFor(String internalName, boolean dedicatedServer) {
+        return hooksFor(internalName, dedicatedServer, isHeadless());
+    }
+
+    /**
+     * Returns all {@link MethodHook} entries for {@code internalName} for the given process mode,
+     * including the {@code GLFW_VISIBLE = 0} hook on {@link #CLS_WINDOW} when {@code headless}
+     * is {@code true} on a client process.
+     */
+    public static List<MethodHook> hooksFor(String internalName, boolean dedicatedServer, boolean headless) {
         if (internalName == null) {
             return Collections.emptyList();
+        }
+        if (!dedicatedServer && headless && CLS_WINDOW.equals(internalName)) {
+            return CLIENT_WINDOW_HEADLESS_HOOKS;
         }
         List<MethodHook> list = dedicatedServer
             ? SERVER_HOOKS_BY_OWNER.get(internalName)
@@ -667,7 +735,20 @@ public final class Mc26PatchPlan {
      * {@link ClassFilePatcherV2}, returning {@code null} when untouched.
      */
     public static byte[] patchClass(String internalName, byte[] classBytes, boolean dedicatedServer) {
-        List<MethodHook> hooks = hooksFor(internalName, dedicatedServer);
+        return patchClass(internalName, classBytes, dedicatedServer, isHeadless());
+    }
+
+    /**
+     * Applies all hooks matching {@code dedicatedServer} and {@code headless} for
+     * {@code internalName} via {@link ClassFilePatcherV2}, returning {@code null} when untouched.
+     */
+    public static byte[] patchClass(
+        String internalName,
+        byte[] classBytes,
+        boolean dedicatedServer,
+        boolean headless
+    ) {
+        List<MethodHook> hooks = hooksFor(internalName, dedicatedServer, headless);
         if (hooks.isEmpty() || classBytes == null) {
             return null;
         }

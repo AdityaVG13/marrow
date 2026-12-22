@@ -308,6 +308,29 @@ pub fn IconBakeRequest.empty() -> IconBakeRequest {
     }
 }
 
+/// Outcome recorded for one queued icon processed by `IconBaker.drain_and_bake_budget_gpu`.
+@derive(Copy)
+pub struct BakedIconResult {
+    /// Canonical `u64` item, block, or fluid key drained from the bake queue.
+    pub key: u64,
+    /// Allocated `ItemIconAtlas` placement (`slot`, `layer`, `tile_x`, `tile_y`, UVs, `generation`).
+    pub entry: IconAtlasEntry,
+    /// `true` when the rendered tile was copied into `atlas.tex_array` via `copy_fbo_to_tex2d_array_layer`.
+    pub gpu_copied: bool,
+    /// `true` when neither a valid model nor sprite existed (or GPU copy failed) and `missingno` was written.
+    pub was_missing: bool,
+}
+
+/// Returns a zeroed placeholder `BakedIconResult`.
+pub fn BakedIconResult.empty() -> BakedIconResult {
+    BakedIconResult {
+        key: 0u64,
+        entry: IconAtlasEntry.empty(),
+        gpu_copied: false,
+        was_missing: false,
+    }
+}
+
 /// Unpacked `32 B` `SECT_MODELS_PACK` `"MMDL"` v1 `BakedQuad` record matching
 /// `WAVE5_CONTENT_BRIDGE.md` section 2.3.
 @derive(Copy, Eq)
@@ -2475,6 +2498,116 @@ pub fn IconBaker.process_frame_sub_3d(
         let entry: IconAtlasEntry = IconBaker.bake_into_array_slot(mut b, mut atlas, req_key, req_job, src_atlas_tex)
         if atlas.gpu_ready {
             let _ = IconBaker.upload_last_baked_sub_3d(mut b, atlas, entry, tex_sub_image_3d)
+        }
+        processed += 1u32
+    }
+    processed
+}
+
+priv fn ib_bake_one_gpu_copy(
+    mut b: IconBaker,
+    mut atlas: ItemIconAtlas,
+    req_key: u64,
+    req_job: IconBakeJob,
+    src_atlas_tex: u32,
+    mmdl_bytes: [u8],
+) -> BakedIconResult needs { gl_api.GlDispatch } {
+    let tp: u32 = icon_sanitize_tile_px(atlas.tile_px)
+    if src_atlas_tex != 0u32 && tp == ICON_TILE_SIZE && mmdl_bytes.len() >= ICON_MMDL_HEADER_BYTES {
+        if locate_mmdl_model_quads(mmdl_bytes, req_key) is .Some((off, byte_len)) {
+            let (entry, _): (IconAtlasEntry, bool) = atlas.touch_entry(req_key)
+            let quads_slice: [u8] = mmdl_bytes[off..off + byte_len]
+            if IconBaker.bake_mmdl_bytes_gpu(mut b, quads_slice, src_atlas_tex, req_job.tint_rgba)
+                && IconBaker.copy_fbo_into_array_entry(mut b, atlas, entry)
+            {
+                atlas.mark_slot_baked(entry.slot)
+                return BakedIconResult {
+                    key: req_key,
+                    entry: entry,
+                    gpu_copied: true,
+                    was_missing: false,
+                }
+            }
+            if IconBakeJob.is_empty_uv(req_job) {
+                ib_write_missing_64(mut b)
+                atlas.mark_layer_dirty(entry.layer)
+                return BakedIconResult {
+                    key: req_key,
+                    entry: entry,
+                    gpu_copied: false,
+                    was_missing: true,
+                }
+            }
+        }
+    }
+    let (entry, copied): (IconAtlasEntry, bool) = IconBaker.bake_into_array_slot_gpu_copy(
+        mut b,
+        mut atlas,
+        req_key,
+        req_job,
+        src_atlas_tex,
+    )
+    if copied {
+        atlas.mark_slot_baked(entry.slot)
+    }
+    BakedIconResult {
+        key: req_key,
+        entry: entry,
+        gpu_copied: copied,
+        was_missing: b.last_baked_was_missing,
+    }
+}
+
+/// Drains up to `MAX_BAKES_PER_FRAME` (`4`) queued icon requests (clamped to
+/// `remaining_frame_budget()` and, when non-empty, `out.len()`), bakes each into `b.fbo`
+/// (preferring `MMDL` geometry when `mmdl_bytes` contains `req.key`, then the queued
+/// cube/flat-2D sprite UV job), and copies the rendered `64x64` tile directly into
+/// `atlas.tex_array` via `GlDispatch.copy_fbo_to_tex2d_array_layer` with zero CPU readback.
+///
+/// Falls back to the deterministic `2x2` magenta/black `missingno` tile in `b`'s CPU
+/// scratch buffer (marking `entry.layer` dirty) only when neither a valid model nor
+/// sprite exists, or when the GPU copy fails. Returns `0` without draining the queue
+/// when `b`, `atlas`, or `GlDispatch` is not ready, or when no budget remains.
+/// Pass an empty `out` slice to bake up to the frame budget without recording outcomes.
+pub fn IconBaker.drain_and_bake_budget_gpu(
+    mut b: IconBaker,
+    mut atlas: ItemIconAtlas,
+    src_atlas_tex: u32,
+    mmdl_bytes: [u8],
+    mut out: [BakedIconResult],
+) -> u32 needs { gl_api.GlDispatch } {
+    if !b.ready || b.fbo == 0u32 || !atlas.gpu_ready || atlas.tex_array == 0u32 || !gl_api.GlDispatch.ready() {
+        return 0u32
+    }
+    let rem: u32 = b.remaining_frame_budget()
+    if rem == 0u32 {
+        return 0u32
+    }
+    let budget: u32 = if rem < MAX_BAKES_PER_FRAME { rem } else { MAX_BAKES_PER_FRAME }
+    let limit: u32 = if out.len() > 0u64 && out.len() < budget.to_u64() {
+        out.len().to_u32()
+    } else {
+        budget
+    }
+    let processed: u32 = 0u32
+    let req_buf: [IconBakeRequest; 1] = [IconBakeRequest.empty()]
+    while processed < limit {
+        let n: u32 = b.drain_frame_budget(mut req_buf)
+        if n == 0u32 {
+            break
+        }
+        let req_key: u64 = req_buf[0].key
+        let req_job: IconBakeJob = ib_copy_job(req_buf[0].job)
+        let res: BakedIconResult = ib_bake_one_gpu_copy(
+            mut b,
+            mut atlas,
+            req_key,
+            req_job,
+            src_atlas_tex,
+            mmdl_bytes,
+        )
+        if processed.to_u64() < out.len() {
+            out[processed.to_u64()] = res
         }
         processed += 1u32
     }

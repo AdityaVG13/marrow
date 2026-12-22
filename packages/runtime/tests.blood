@@ -93,7 +93,7 @@ priv fn test_set_cfg(flags: u64, key: str, val: str) -> i32 needs { sys.SysC, Rt
     rt_set_config(flags, kp, kb.len(), vp, vb.len())
 }
 
-priv fn test_mmap(slot: u64, path: str) -> i64 needs { sys.SysC, RtC, std.sys.Clock } {
+priv fn test_mmap(slot: u64, path: str) -> i64 needs { sys.SysC, RtC, std.sys.Clock, std.sys.Fs } {
     let pb: [u8] = path
     let pp: u64 = test_alloc_copy(pb)
     defer RtC.mrt_free(pp)
@@ -4775,5 +4775,329 @@ test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
         // Stale non-zero mmap generation fails closed with QUERY_STATUS_UNAVAILABLE instead of raw copy.
         gens[0u64] = 0xDEAD_BEEF_CAFE_0001u64
         assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 64u64) == QUERY_STATUS_UNAVAILABLE
+    }
+}
+
+priv fn test_build_uniform_ingest_rec(
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    state: u16,
+    sky_nib: u8,
+    blk_nib: u8,
+) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(40u64)
+    w.push_u32_le(40u32)
+    w.push_u8(ING_OP_UNIFORM)
+    w.push_u8(0u8)
+    let flags: u16 = ((sky_nib & 0x0Fu8).to_u16() << 4u16) | ((blk_nib & 0x0Fu8).to_u16() << 8u16)
+    w.push_u16_le(flags)
+    w.push_i32_le(dim)
+    w.push_i32_le(sx)
+    w.push_i32_le(sy)
+    w.push_i32_le(sz)
+    w.push_u16_le(1u16)
+    w.push_u16_le(0u16)
+    w.push_u32_le(1u32)
+    w.push_u16_le(state)
+    w.push_u16_le(0u16)
+    w.push_u32_le(0u32)
+    w.into_vec()
+}
+
+priv fn test_build_unload_ingest_rec(op_mode: u8, dim: i32, sx: i32, sy: i32, sz: i32) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(32u64)
+    w.push_u32_le(32u32)
+    w.push_u8(op_mode)
+    w.push_u8(0u8)
+    w.push_u16_le(0u16)
+    w.push_i32_le(dim)
+    w.push_i32_le(sx)
+    w.push_i32_le(sy)
+    w.push_i32_le(sz)
+    w.push_u16_le(0u16)
+    w.push_u16_le(0u16)
+    w.push_u32_le(2u32)
+    w.into_vec()
+}
+
+priv fn test_push_ingest_rec(ring_addr: u64, rec: [u8]) -> bool needs { sys.SysC } {
+    let cap: u64 = raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+    let head: u64 = raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = raw_read_u64(ring_addr + wire.RING_OFF_TAIL)
+    let pos: u64 = head % cap
+    let rem: u64 = cap - pos
+    let need: u64 = rec.len()
+    let cur_head: u64 = head
+    if rem < need {
+        if cap - (cur_head - tail) < rem + need || pos == 0u64 {
+            return false
+        }
+        raw_write_u32(ring_addr + wire.RING_HEADER_BYTES + pos, ING_WRAP_MARKER)
+        cur_head += rem
+    }
+    if cap - (cur_head - tail) < need {
+        return false
+    }
+    let wpos: u64 = cur_head % cap
+    sys.SysC.msys_mem_write(ring_addr + wire.RING_HEADER_BYTES + wpos, rec)
+    raw_write_u64(ring_addr + wire.RING_OFF_HEAD, cur_head + need)
+    true
+}
+
+test "worker_pool_lifecycle_clamp_and_obs03_legacy_config_rejection" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            assert worker_pool_clamp_threads(0u32) == DEFAULT_WORKER_THREADS
+            assert worker_pool_clamp_threads(1u32) == 1u32
+            assert worker_pool_clamp_threads(8u32) == 8u32
+            assert worker_pool_clamp_threads(99u32) == MAX_WORKER_THREADS
+            assert worker_pool_parse_threads("4") == .Some(4u32)
+            assert worker_pool_parse_threads("0") == .Some(DEFAULT_WORKER_THREADS)
+            assert worker_pool_parse_threads("64") == .Some(MAX_WORKER_THREADS)
+            assert worker_pool_parse_threads("").is_none()
+            assert worker_pool_parse_threads("abc").is_none()
+
+            // Standalone RuntimeWorkerPool lifecycle.
+            let pool: RuntimeWorkerPool = RuntimeWorkerPool.create(2u32, 16u32)
+            assert RuntimeWorkerPool.is_active(pool)
+            assert RuntimeWorkerPool.worker_count(pool) == 2u32
+            assert RuntimeWorkerPool.pending(pool) == 0u32
+            assert RuntimeWorkerPool.submit(pool, 0u64, 0u64) == -1i32
+            assert RuntimeWorkerPool.drain(pool) == 0i32
+            RuntimeWorkerPool.destroy(mut pool, true)
+            assert !RuntimeWorkerPool.is_active(pool)
+            assert RuntimeWorkerPool.worker_count(pool) == 0u32
+
+            // Singleton init/shutdown and OBS-03 rejection.
+            let dir: str = test_temp_subdir("rt-wp-obs03")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            rt_shutdown()
+            assert worker_pool_handle() == 0u64
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, CFG_VESSEL_WORKER_THREADS, "bogus") == -2i32
+            assert test_set_cfg(0u64, CFG_VESSEL_WORKER_THREADS, "2") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            assert worker_pool_handle() != 0u64
+            assert worker_pool_count() == 2u32
+            assert worker_pool_pending() == 0u32
+            assert worker_pool_drain() == 0i32
+            assert test_set_cfg(0u64, CFG_VESSEL_WORKER_THREADS, "99") == 0i32
+            assert worker_pool_count() == MAX_WORKER_THREADS
+
+            // OBS-03: removed legacy keys demo.hud and ember.scene warn and are not stored.
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let logs0: u64 = c0.agent.logs.len()
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            assert test_set_cfg(0u64, "demo.hud", "1") == -2i32
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c1.last_error.contains("demo.hud")
+            assert c1.agent.logs.len() >= logs0 + 1u64
+            assert c1.agent.logs[c1.agent.logs.len() - 1u64].level == 1u8
+            let logs1: u64 = c1.agent.logs.len()
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            assert test_set_cfg(0u64, "ember.scene", "cave") == -2i32
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c2.last_error.contains("ember.scene")
+            assert c2.agent.logs.len() >= logs1 + 1u64
+            assert c2.agent.logs[c2.agent.logs.len() - 1u64].level == 1u8
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+
+            let bh: u64 = bridge_handle()
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b.config.lookup("demo.hud").is_none()
+            assert b.config.lookup("ember.scene").is_none()
+            std.hot.box_put<HostBridge>(bh, move b)
+
+            // QUERY_ABI_SCHEMA_HASH matches wire.ABI_SCHEMA_HASH.
+            let hbuf: u64 = RtC.mrt_alloc_zero(8u64)
+            defer RtC.mrt_free(hbuf)
+            assert rt_query(wire.QUERY_ABI_SCHEMA_HASH, 0u64, hbuf, 8u64) == 8i64
+            assert raw_read_u64(hbuf) == wire.ABI_SCHEMA_HASH
+
+            rt_shutdown()
+            assert worker_pool_handle() == 0u64
+            assert worker_pool_count() == 0u32
+        }
+    }
+}
+
+test "chunk_ingest_ring_drains_all_modes_wraps_and_bounds_batch" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let cm: world_mirror.ChunkMirror = world_mirror.ChunkMirror.new()
+            assert drain_chunk_ingest_ring(mut cm, 0u64, CHUNK_INGEST_MAX_BATCH) == 0u32
+
+            let cap: u64 = 65_536u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            defer RtC.mrt_free(ring_addr)
+
+            // Legacy MCHK header (odd magic in head) is ignored safely.
+            raw_write_u32(ring_addr, wire.CHUNK_BUF_MAGIC)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 0u32
+
+            // Valid empty ring.
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 0u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 0u64)
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 0u32
+
+            // 1. UNIFORM + uniform sky/block light.
+            let r_uni: Vec<u8> = test_build_uniform_ingest_rec(0i32, 1i32, 2i32, 3i32, 55u16, 12u8, 7u8)
+            assert test_push_ingest_rec(ring_addr, r_uni.view_of())
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 1u32
+            assert world_mirror.get_block(cm, 0i32, 16i32, 32i32, 48i32) == 55u32
+            assert world_mirror.sky_light_at(cm, 0i32, 16i32, 32i32, 48i32) == 12u8
+            assert world_mirror.block_light_at(cm, 0i32, 16i32, 32i32, 48i32) == 7u8
+
+            // 2. INDIRECT_PALETTED (bpe=4, 2 palette entries, biomes=64).
+            let longs4: u16 = ing_bit_storage_longs(4u8)
+            let tot_ind: u32 = (32u64 + 8u64 + longs4.to_u64() * 8u64 + 256u64).to_u32()
+            let wi: prim.ByteWriter = prim.ByteWriter.with_capacity(tot_ind.to_u64())
+            wi.push_u32_le(tot_ind)
+            wi.push_u8(ING_OP_INDIRECT)
+            wi.push_u8(4u8)
+            wi.push_u16_le(ING_FLAG_BIOMES)
+            wi.push_i32_le(0i32)
+            wi.push_i32_le(0i32)
+            wi.push_i32_le(0i32)
+            wi.push_i32_le(0i32)
+            wi.push_u16_le(2u16)
+            wi.push_u16_le(longs4)
+            wi.push_u32_le(1u32)
+            wi.push_u16_le(0u16)
+            wi.push_u16_le(99u16)
+            wi.push_u32_le(0u32)
+            wi.push_u64_le(0x0000_0000_0000_0010u64)
+            let li: u16 = 1u16
+            while li < longs4 {
+                wi.push_u64_le(0u64)
+                li += 1u16
+            }
+            let bi: u32 = 0u32
+            while bi < 64u32 {
+                wi.push_u32_le(41u32)
+                bi += 1u32
+            }
+            let r_ind: Vec<u8> = wi.into_vec()
+            assert test_push_ingest_rec(ring_addr, r_ind.view_of())
+
+            // 3. DIRECT_GLOBAL (bpe=9).
+            let longs9: u16 = ing_bit_storage_longs(9u8)
+            let tot_dir: u32 = (32u64 + longs9.to_u64() * 8u64).to_u32()
+            let wd: prim.ByteWriter = prim.ByteWriter.with_capacity(tot_dir.to_u64())
+            wd.push_u32_le(tot_dir)
+            wd.push_u8(ING_OP_DIRECT)
+            wd.push_u8(9u8)
+            wd.push_u16_le(0u16)
+            wd.push_i32_le(0i32)
+            wd.push_i32_le(2i32)
+            wd.push_i32_le(0i32)
+            wd.push_i32_le(0i32)
+            wd.push_u16_le(0u16)
+            wd.push_u16_le(longs9)
+            wd.push_u32_le(1u32)
+            wd.push_u64_le(300u64)
+            let di: u16 = 1u16
+            while di < longs9 {
+                wd.push_u64_le(0u64)
+                di += 1u16
+            }
+            let r_dir: Vec<u8> = wd.into_vec()
+            assert test_push_ingest_rec(ring_addr, r_dir.view_of())
+
+            // 4. LEGACY_1710_SPLIT with MSB.
+            let tot_leg: u32 = (32u64 + 8192u64).to_u32()
+            let wl: prim.ByteWriter = prim.ByteWriter.with_capacity(tot_leg.to_u64())
+            wl.push_u32_le(tot_leg)
+            wl.push_u8(ING_OP_LEGACY_1710)
+            wl.push_u8(0u8)
+            wl.push_u16_le(ING_FLAG_LEGACY_MSB)
+            wl.push_i32_le(0i32)
+            wl.push_i32_le(3i32)
+            wl.push_i32_le(0i32)
+            wl.push_i32_le(0i32)
+            wl.push_u16_le(0u16)
+            wl.push_u16_le(0u16)
+            wl.push_u32_le(1u32)
+            wl.push_u8(0x12u8)
+            let k: u64 = 1u64
+            while k < 4096u64 { wl.push_u8(0u8); k += 1u64 }
+            wl.push_u8(0x03u8)
+            let m: u64 = 1u64
+            while m < 2048u64 { wl.push_u8(0u8); m += 1u64 }
+            wl.push_u8(0x05u8)
+            let mt: u64 = 1u64
+            while mt < 2048u64 { wl.push_u8(0u8); mt += 1u64 }
+            let r_leg: Vec<u8> = wl.into_vec()
+            assert test_push_ingest_rec(ring_addr, r_leg.view_of())
+
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 3u32
+            assert world_mirror.get_block(cm, 0i32, 0i32, 0i32, 0i32) == 0u32
+            assert world_mirror.get_block(cm, 0i32, 1i32, 0i32, 0i32) == 99u32
+            assert world_mirror.biome_at(cm, 0i32, 0i32, 0i32, 0i32) == 41u32
+            assert world_mirror.get_block(cm, 0i32, 32i32, 0i32, 0i32) == 300u32
+            assert world_mirror.get_block(cm, 0i32, 48i32, 0i32, 0i32) == 0x3125u32
+
+            // 5. UNLOAD_SECTION and UNLOAD_COLUMN.
+            let u_sec: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, 0i32, 2i32, 0i32, 0i32)
+            let u_col: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_COL, 0i32, 3i32, 0i32, 0i32)
+            assert test_push_ingest_rec(ring_addr, u_sec.view_of())
+            assert test_push_ingest_rec(ring_addr, u_col.view_of())
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 2u32
+            assert !world_mirror.is_section_loaded(cm, 0i32, 2i32, 0i32, 0i32)
+            assert !world_mirror.is_section_loaded(cm, 0i32, 3i32, 0i32, 0i32)
+
+            // 6. Wrap marker across ring end.
+            let near_end: u64 = cap - 16u64
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, near_end)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, near_end)
+            let r_wrap: Vec<u8> = test_build_uniform_ingest_rec(0i32, 9i32, 1i32, 9i32, 77u16, 15u8, 0u8)
+            assert test_push_ingest_rec(ring_addr, r_wrap.view_of())
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 1u32
+            assert world_mirror.get_block(cm, 0i32, 144i32, 16i32, 144i32) == 77u32
+
+            // 7. Bounded batch (20 pushed -> 16 drained, then 4).
+            let bi2: i32 = 0i32
+            while bi2 < 20i32 {
+                let rec: Vec<u8> = test_build_uniform_ingest_rec(0i32, bi2 + 10i32, 0i32, 0i32, (bi2 + 1i32).to_u16(), 0u8, 0u8)
+                assert test_push_ingest_rec(ring_addr, rec.view_of())
+                bi2 += 1i32
+            }
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 16u32
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 4u32
+            assert drain_chunk_ingest_ring(mut cm, ring_addr, CHUNK_INGEST_MAX_BATCH) == 0u32
+
+            // 8. Live rt_dispatch(HOOK_FRAME_BEGIN) drains HF_MAIN_CHUNK_BUF_ADDR into core.world_mirror.chunks.
+            let dir: str = test_temp_subdir("rt-chunk-ing")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            let r_live: Vec<u8> = test_build_uniform_ingest_rec(0i32, 4i32, 1i32, 5i32, 123u16, 15u8, 0u8)
+            assert test_push_ingest_rec(ring_addr, r_live.view_of())
+            let _of: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let cl: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert world_mirror.get_block(cl.world_mirror.chunks, 0i32, 64i32, 16i32, 80i32) == 123u32
+            std.hot.box_put<RuntimeCore>(ch, move cl)
+        }
     }
 }

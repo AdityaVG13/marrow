@@ -110,3 +110,107 @@ test "optic_v2_stateful_freecam_toggle_and_zero_alloc" {
     })
     assert cleared
 }
+
+test "optic_v2_smooth_zoom_easing_and_override_flag" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: OpticState = OpticState.new()
+    let prev_f7: bool = false
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 1.0f32 / 60.0f32
+    })
+
+    // Hold KEY_C: zoom_current eases monotonically toward zoom_target and raises OUT_CAMERA_OVERRIDE.
+    marrow.sim_set_key(sim, marrow.KEY_C, true)
+    let prev: f32 = st.zoom_current
+    let step: u32 = 0u32
+    while step < 25u32 {
+        let flags: u32 = provide { marrow.SimHostV2(sim) } {
+            v2t_budget_frame_v2(mut st, mut prev_f7)
+        }
+        assert (flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+        assert st.zoom_current > prev && st.zoom_current <= st.zoom_target
+        prev = st.zoom_current
+        step += 1u32
+    }
+    assert st.zoom_current > 3.5f32 && st.zoom_current < 4.0f32
+
+    // Release KEY_C: first frame stays mid-ease with OUT_CAMERA_OVERRIDE still set.
+    marrow.sim_set_key(sim, marrow.KEY_C, false)
+    let rel_flags: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_v2(mut st, mut prev_f7)
+    }
+    assert (rel_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+    assert st.zoom_current > 1.0f32 && st.zoom_current < prev
+
+    // After sufficient damping frames, zoom settles to 1.0 and clears OUT_CAMERA_OVERRIDE.
+    let settle: u32 = 0u32
+    while settle < 120u32 {
+        let _ = provide { marrow.SimHostV2(sim) } {
+            v2t_budget_frame_v2(mut st, mut prev_f7)
+        }
+        settle += 1u32
+    }
+    assert v2t_near_f32(st.zoom_current, 1.0f32, 1.0e-4f32)
+    assert camera_out_flags(st) == 0u32
+}
+
+test "optic_v2_bcfg_config_persistence_and_clamping" {
+    let custom: OpticConfig = OpticConfig {
+        zoom_target: 6.5f32
+        zoom_min: 2.0f32
+        zoom_max: 24.0f32
+        fc_speed: 18.25f32
+    }
+    let encoded: str = encode_config(custom)
+    let decoded: OpticConfig = decode_config(encoded)
+    assert v2t_near_f32(decoded.zoom_target, 6.5f32, 1.0e-5f32)
+    assert v2t_near_f32(decoded.zoom_min, 2.0f32, 1.0e-5f32)
+    assert v2t_near_f32(decoded.zoom_max, 24.0f32, 1.0e-5f32)
+    assert v2t_near_f32(decoded.fc_speed, 18.25f32, 1.0e-5f32)
+    assert encode_config(decoded) == encoded
+
+    // Inverted bounds, out-of-range values, and NaN/garbage fall back and clamp cleanly.
+    let noisy: OpticConfig = decode_config("zoom_min = 10.0\nzoom_max = 5.0\nzoom_target = nope\nfc_speed = 9999.0\n")
+    assert v2t_near_f32(noisy.zoom_min, 10.0f32, 1.0e-5f32)
+    assert v2t_near_f32(noisy.zoom_max, 10.0f32, 1.0e-5f32)
+    assert v2t_near_f32(noisy.zoom_target, 10.0f32, 1.0e-5f32)
+    assert v2t_near_f32(noisy.fc_speed, 256.0f32, 1.0e-5f32)
+
+    let wild: OpticConfig = OpticConfig {
+        zoom_target: std.f32.NAN
+        zoom_min: -3.0f32
+        zoom_max: std.f32.INFINITY
+        fc_speed: -10.0f32
+    }
+    let clean_wild: OpticConfig = decode_config(encode_config(wild))
+    assert v2t_near_f32(clean_wild.zoom_min, 1.0f32, 1.0e-5f32)
+    assert v2t_near_f32(clean_wild.zoom_max, 20.0f32, 1.0e-5f32)
+    assert v2t_near_f32(clean_wild.zoom_target, 4.0f32, 1.0e-5f32)
+    assert v2t_near_f32(clean_wild.fc_speed, 0.0f32, 1.0e-5f32)
+
+    // apply_config preserves live freecam and zoom_current while updating settings.
+    let st: OpticState = OpticState.new()
+    st.freecam = true
+    st.zoom_current = 3.25f32
+    apply_config(mut st, custom)
+    assert st.freecam && v2t_near_f32(st.zoom_current, 3.25f32, 1.0e-5f32)
+    let snap: OpticConfig = config_from_state(st)
+    assert v2t_near_f32(snap.zoom_target, 6.5f32, 1.0e-5f32)
+    assert v2t_near_f32(snap.fc_speed, 18.25f32, 1.0e-5f32)
+
+    // Round-trip through marrow.Save (SimHostV2).
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
+        let def_loaded: OpticConfig = load_config()
+        assert v2t_near_f32(def_loaded.zoom_target, 4.0f32, 1.0e-5f32)
+        save_config(custom)
+        let saved: OpticConfig = load_config()
+        assert v2t_near_f32(saved.zoom_target, 6.5f32, 1.0e-5f32)
+        assert v2t_near_f32(saved.zoom_min, 2.0f32, 1.0e-5f32)
+        assert v2t_near_f32(saved.zoom_max, 24.0f32, 1.0e-5f32)
+        assert v2t_near_f32(saved.fc_speed, 18.25f32, 1.0e-5f32)
+    }
+}

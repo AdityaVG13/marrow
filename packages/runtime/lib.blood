@@ -65,6 +65,432 @@ priv fn write_fog_override(mut core: RuntimeCore, frame_addr: u64) needs { sys.S
     }
 }
 
+/// Maximum number of `ChunkIngestRecord`s drained from `HF_MAIN_CHUNK_BUF_ADDR` per hook tick.
+pub const CHUNK_INGEST_MAX_BATCH: u32 = 16u32
+
+priv const ING_HDR_BYTES: u64 = 32u64
+priv const ING_WRAP_MARKER: u32 = 0xFFFF_FFFFu32
+priv const ING_MAX_REC_BYTES: u64 = 16_384u64
+priv const ING_MAX_RING_CAP: u64 = 1u64 << 30u64
+priv const ING_OP_UNIFORM: u8 = 0u8
+priv const ING_OP_INDIRECT: u8 = 1u8
+priv const ING_OP_DIRECT: u8 = 2u8
+priv const ING_OP_LEGACY_1710: u8 = 3u8
+priv const ING_OP_UNLOAD_COL: u8 = 0xFEu8
+priv const ING_OP_UNLOAD_SEC: u8 = 0xFFu8
+priv const ING_FLAG_SKY_ARR: u16 = 1u16 << 1u16
+priv const ING_FLAG_BLK_ARR: u16 = 1u16 << 2u16
+priv const ING_FLAG_LEGACY_MSB: u16 = 1u16 << 3u16
+priv const ING_FLAG_BIOMES: u16 = 1u16 << 12u16
+priv const ING_FLAG_RESERVED: u16 = 0xE000u16
+priv const ING_UNLOAD_FORBIDDEN: u16 = ING_FLAG_SKY_ARR | ING_FLAG_BLK_ARR | ING_FLAG_LEGACY_MSB | ING_FLAG_BIOMES
+
+priv fn ing_align8(n: u64) -> u64 {
+    (n + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+}
+
+priv fn ing_bit_storage_longs(bpe: u8) -> u16 {
+    if bpe == 0u8 || bpe > 16u8 {
+        return 0u16
+    }
+    let epl: u64 = 64u64 / bpe.to_u64()
+    ((4096u64 + epl - 1u64) / epl).to_u16()
+}
+
+priv fn ing_expected_record_len(op_mode: u8, bpe: u8, flags: u16, pal_len: u16, long_cnt: u16) -> u64 {
+    if (flags & ING_FLAG_RESERVED) != 0u16 {
+        return 0u64
+    }
+    if op_mode == ING_OP_UNLOAD_SEC || op_mode == ING_OP_UNLOAD_COL {
+        if bpe != 0u8 || pal_len != 0u16 || long_cnt != 0u16 || (flags & ING_UNLOAD_FORBIDDEN) != 0u16 {
+            return 0u64
+        }
+        return ING_HDR_BYTES
+    }
+    let body: u64 = 0u64
+    if op_mode == ING_OP_UNIFORM {
+        if (flags & ING_FLAG_LEGACY_MSB) != 0u16 || bpe != 0u8 || pal_len != 1u16 || long_cnt != 0u16 {
+            return 0u64
+        }
+        body = 8u64
+    } else if op_mode == ING_OP_INDIRECT {
+        if (flags & ING_FLAG_LEGACY_MSB) != 0u16 || bpe == 0u8 || bpe > 8u8 {
+            return 0u64
+        }
+        let max_pal: u16 = (1u32 << bpe.to_u32()).to_u16()
+        if pal_len == 0u16 || pal_len > max_pal || pal_len > 256u16 {
+            return 0u64
+        }
+        if long_cnt != ing_bit_storage_longs(bpe) {
+            return 0u64
+        }
+        body = ing_align8(pal_len.to_u64() * 2u64) + long_cnt.to_u64() * 8u64
+    } else if op_mode == ING_OP_DIRECT {
+        if (flags & ING_FLAG_LEGACY_MSB) != 0u16 || bpe < 9u8 || bpe > 16u8 || pal_len != 0u16 {
+            return 0u64
+        }
+        if long_cnt != ing_bit_storage_longs(bpe) {
+            return 0u64
+        }
+        body = long_cnt.to_u64() * 8u64
+    } else if op_mode == ING_OP_LEGACY_1710 {
+        if bpe != 0u8 || pal_len != 0u16 || long_cnt != 0u16 {
+            return 0u64
+        }
+        body = 6144u64
+        if (flags & ING_FLAG_LEGACY_MSB) != 0u16 {
+            body += 2048u64
+        }
+    } else {
+        return 0u64
+    }
+    let extra: u64 = 0u64
+    if (flags & ING_FLAG_SKY_ARR) != 0u16 { extra += 2048u64 }
+    if (flags & ING_FLAG_BLK_ARR) != 0u16 { extra += 2048u64 }
+    if (flags & ING_FLAG_BIOMES) != 0u16 { extra += 256u64 }
+    ING_HDR_BYTES + body + extra
+}
+
+priv fn ing_apply_record(
+    mut cm: world_mirror.ChunkMirror,
+    buf: [u8],
+    mut states: [u32],
+    mut sky: [u8],
+    mut blk: [u8],
+    mut biomes: [u32],
+) -> bool {
+    if buf.len() < ING_HDR_BYTES {
+        return false
+    }
+    let total: u64 = wire.get_u32_le(buf, 0u64).to_u64()
+    if total != buf.len() {
+        return false
+    }
+    let op_mode: u8 = buf[4u64]
+    let bpe: u8 = buf[5u64]
+    let flags: u16 = wire.get_u16_le(buf, 6u64)
+    let dim: i32 = wire.get_i32_le(buf, 8u64)
+    let sx: i32 = wire.get_i32_le(buf, 12u64)
+    let sy: i32 = wire.get_i32_le(buf, 16u64)
+    let sz: i32 = wire.get_i32_le(buf, 20u64)
+    let pal_len: u16 = wire.get_u16_le(buf, 24u64)
+    let long_cnt: u16 = wire.get_u16_le(buf, 26u64)
+    let expected: u64 = ing_expected_record_len(op_mode, bpe, flags, pal_len, long_cnt)
+    if expected == 0u64 || expected != total {
+        return false
+    }
+    if op_mode == ING_OP_UNLOAD_SEC {
+        let _: bool = world_mirror.unload_section(mut cm, dim, sx, sy, sz)
+        return true
+    }
+    if op_mode == ING_OP_UNLOAD_COL {
+        let cy: i32 = -64i32
+        while cy <= 64i32 {
+            if world_mirror.section_count(cm) == 0u64 {
+                break
+            }
+            let _: bool = world_mirror.unload_section(mut cm, dim, sx, cy, sz)
+            cy += 1i32
+        }
+        return true
+    }
+    let cur: u64 = ING_HDR_BYTES
+    if op_mode == ING_OP_UNIFORM {
+        let st: u32 = wire.get_u16_le(buf, cur).to_u32()
+        let i: u64 = 0u64
+        while i < 4096u64 {
+            states[i] = st
+            i += 1u64
+        }
+        cur += 8u64
+    } else if op_mode == ING_OP_INDIRECT {
+        let lut: [u32; 256] = [0u32; 256]
+        let pn: u64 = pal_len.to_u64()
+        let pi: u64 = 0u64
+        while pi < pn {
+            lut[pi] = wire.get_u16_le(buf, cur + (pi << 1u64)).to_u32()
+            pi += 1u64
+        }
+        cur += ing_align8(pn * 2u64)
+        let bpe_u: u64 = bpe.to_u64()
+        let epl: u64 = 64u64 / bpe_u
+        let mask: u64 = (1u64 << bpe_u) - 1u64
+        let idx: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < long_cnt.to_u64() && idx < 4096u64 {
+            let word: u64 = wire.get_u64_le(buf, cur + (wi << 3u64))
+            let lane: u64 = 0u64
+            while lane < epl && idx < 4096u64 {
+                states[idx] = lut[word & mask]
+                word = word >> bpe_u
+                idx += 1u64
+                lane += 1u64
+            }
+            wi += 1u64
+        }
+        cur += long_cnt.to_u64() * 8u64
+    } else if op_mode == ING_OP_DIRECT {
+        let bpe_u: u64 = bpe.to_u64()
+        let epl: u64 = 64u64 / bpe_u
+        let mask: u64 = (1u64 << bpe_u) - 1u64
+        let idx: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < long_cnt.to_u64() && idx < 4096u64 {
+            let word: u64 = wire.get_u64_le(buf, cur + (wi << 3u64))
+            let lane: u64 = 0u64
+            while lane < epl && idx < 4096u64 {
+                states[idx] = (word & mask).to_u32()
+                word = word >> bpe_u
+                idx += 1u64
+                lane += 1u64
+            }
+            wi += 1u64
+        }
+        cur += long_cnt.to_u64() * 8u64
+    } else {
+        let lsb_off: u64 = cur
+        let has_msb: bool = (flags & ING_FLAG_LEGACY_MSB) != 0u16
+        let msb_off: u64 = lsb_off + 4096u64
+        let meta_off: u64 = if has_msb { msb_off + 2048u64 } else { msb_off }
+        let p: u64 = 0u64
+        while p < 2048u64 {
+            let lsb0: u32 = buf[lsb_off + (p << 1u64)].to_u32()
+            let lsb1: u32 = buf[lsb_off + (p << 1u64) + 1u64].to_u32()
+            let msb_b: u32 = if has_msb { buf[msb_off + p].to_u32() } else { 0u32 }
+            let meta_b: u32 = buf[meta_off + p].to_u32()
+            states[p << 1u64] = ((msb_b & 0x0Fu32) << 12u32) | (lsb0 << 4u32) | (meta_b & 0x0Fu32)
+            states[(p << 1u64) + 1u64] = (((msb_b >> 4u32) & 0x0Fu32) << 12u32) | (lsb1 << 4u32) | ((meta_b >> 4u32) & 0x0Fu32)
+            p += 1u64
+        }
+        cur = meta_off + 2048u64
+    }
+    if (flags & ING_FLAG_SKY_ARR) != 0u16 {
+        let i: u64 = 0u64
+        while i < 2048u64 {
+            sky[i] = buf[cur + i]
+            i += 1u64
+        }
+        cur += 2048u64
+    } else {
+        let sn: u8 = ((flags >> 4u16) & 0x0Fu16).to_u8()
+        let packed: u8 = (sn << 4u8) | sn
+        let i: u64 = 0u64
+        while i < 2048u64 {
+            sky[i] = packed
+            i += 1u64
+        }
+    }
+    if (flags & ING_FLAG_BLK_ARR) != 0u16 {
+        let i: u64 = 0u64
+        while i < 2048u64 {
+            blk[i] = buf[cur + i]
+            i += 1u64
+        }
+        cur += 2048u64
+    } else {
+        let bn: u8 = ((flags >> 8u16) & 0x0Fu16).to_u8()
+        let packed: u8 = (bn << 4u8) | bn
+        let i: u64 = 0u64
+        while i < 2048u64 {
+            blk[i] = packed
+            i += 1u64
+        }
+    }
+    let has_biomes: bool = (flags & ING_FLAG_BIOMES) != 0u16
+    if has_biomes {
+        let bi: u64 = 0u64
+        while bi < 64u64 {
+            biomes[bi] = wire.get_u32_le(buf, cur + (bi << 2u64))
+            bi += 1u64
+        }
+    }
+    let empty_opaque: [u64; 0] = []
+    if has_biomes {
+        let _: bool = world_mirror.load_section(mut cm, dim, sx, sy, sz, states, blk, sky, biomes, empty_opaque)
+    } else {
+        let empty_biomes: [u32; 0] = []
+        let _: bool = world_mirror.load_section(mut cm, dim, sx, sy, sz, states, blk, sky, empty_biomes, empty_opaque)
+    }
+    true
+}
+
+/// Drains up to `max_records` canonical `ChunkIngestRecord`s from the off-heap
+/// `ChunkIngestRing` at `ring_addr` (`wire.HF_MAIN_CHUNK_BUF_ADDR`) into `cm`.
+///
+/// Validates the 192-byte `DualRingHeader` (`head`, `tail`, `cap`), handles wrap markers
+/// (`0xFFFFFFFF`), advances `tail` after each committed section, and stops cleanly on an
+/// empty, malformed, or legacy (`"MCHK"`) buffer. Returns the number of records drained.
+pub fn drain_chunk_ingest_ring(
+    mut cm: world_mirror.ChunkMirror,
+    ring_addr: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
+    if ring_addr == 0u64 || max_records == 0u32 {
+        return 0u32
+    }
+    let cap: u64 = raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+    if cap < ING_HDR_BYTES || cap > ING_MAX_RING_CAP || (cap & 7u64) != 0u64 {
+        return 0u32
+    }
+    let head: u64 = raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = raw_read_u64(ring_addr + wire.RING_OFF_TAIL)
+    if head <= tail || (head & 7u64) != 0u64 || (tail & 7u64) != 0u64 || (head - tail) > cap {
+        return 0u32
+    }
+    let rec_buf: [u8; 16384] = [0u8; 16384]
+    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    let drained: u32 = 0u32
+    let wrapped: bool = false
+    while drained < max_records && tail < head {
+        let avail: u64 = head - tail
+        let pos: u64 = tail % cap
+        let rem: u64 = cap - pos
+        if rem < 4u64 || avail < 4u64 {
+            break
+        }
+        let off: u64 = ring_addr + wire.RING_HEADER_BYTES + pos
+        let first_word: u32 = raw_read_u32(off)
+        if first_word == ING_WRAP_MARKER {
+            if pos == 0u64 || avail < rem || wrapped {
+                break
+            }
+            tail += rem
+            wrapped = true
+            if tail == head {
+                raw_write_u64(ring_addr + wire.RING_OFF_TAIL, tail)
+                break
+            }
+            continue
+        }
+        wrapped = false
+        let rec_len: u64 = first_word.to_u64()
+        if (first_word & 7u32) != 0u32 || rec_len < ING_HDR_BYTES || rec_len > ING_MAX_REC_BYTES || rec_len > rem || rec_len > avail {
+            break
+        }
+        sys.SysC.msys_mem_copy(off, mut rec_buf[0u64..rec_len])
+        if !ing_apply_record(
+            mut cm,
+            rec_buf[0u64..rec_len],
+            mut states.view_of_mut(),
+            mut sky.view_of_mut(),
+            mut blk.view_of_mut(),
+            mut biomes.view_of_mut(),
+        ) {
+            break
+        }
+        tail += rec_len
+        raw_write_u64(ring_addr + wire.RING_OFF_TAIL, tail)
+        drained += 1u32
+    }
+    drained
+}
+
+/// Synchronizes all active or quarantined `core.loader.slots` entries into `core.mod_count`,
+/// `core.dyn_hooks`, `core.agent`, and `b.mods` (with `is_builtin = false` for slots
+/// `>= BUILTIN_MOD_COUNT`).
+pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
+    let s: u32 = 0u32
+    while s < MAX_MOD_SLOTS {
+        let idx: u64 = s.to_u64()
+        if idx < core.loader.slots.len()
+            && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
+        {
+            if s + 1u32 > core.mod_count {
+                core.mod_count = s + 1u32
+            }
+            core.dyn_hooks[idx] = core.loader.slots[idx].hooks_mask
+            core.agent.mod_enabled[idx] = core.loader.slots[idx].enabled
+            core.agent.mod_last_us[idx] = core.loader.slots[idx].last_us
+            if core.loader.slots[idx].quarantined {
+                core.agent.traps.quarantined[idx] = true
+            }
+            if core.loader.slots[idx].trap_count > core.agent.traps.counts[idx] {
+                core.agent.traps.counts[idx] = core.loader.slots[idx].trap_count
+            }
+        }
+        s += 1u32
+    }
+    sync_mod_tables(mut core, mut b)
+    let j: u32 = 0u32
+    while j < MAX_MOD_SLOTS {
+        let idx: u64 = j.to_u64()
+        if idx < core.loader.slots.len()
+            && idx < b.mods.len()
+            && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
+        {
+            b.mods[idx].caps_mask = core.loader.slots[idx].granted_caps
+            b.mods[idx].hooks_mask = core.loader.slots[idx].hooks_mask
+        }
+        j += 1u32
+    }
+}
+
+priv fn try_load_clot_bmod_post_init(mut core: RuntimeCore, slot: u32) needs { sys.SysC, std.sys.Fs, RtC } {
+    if !core.initialized || core.game_dir.len() == 0u64 {
+        return
+    }
+    let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
+    let loaded_slot: i32 = extract_and_load_clot_bmod(
+        mut core.loader,
+        slot,
+        cache_dir,
+        core.frame_addr,
+        abi_vtable.SVC_ALL_MASK,
+        abi_vtable.SVC_ALL_MASK,
+        core.mc_version,
+    )
+    if loaded_slot >= 0i32 || loaded_slot != LOADER_ERR_NOT_FOUND {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_loader_mods_into_tables(mut core, mut b)
+            core.active_hooks_mask = compute_active_hooks(core, b.mods)
+            std.hot.box_put<HostBridge>(bh, move b)
+        }
+        write_active_mask(core.frame_addr, core.active_hooks_mask)
+        if core.frame_addr != 0u64 {
+            raw_write_u32(core.frame_addr + wire.HF_MOD_COUNT, core.mod_count)
+        }
+        if loaded_slot < 0i32 {
+            agent.record_log(
+                mut core.agent,
+                1u8,
+                "loader",
+                "clot slot ${slot} bmod load failed (${loaded_slot})",
+                core.loader.last_error.clone(),
+            )
+        }
+    }
+}
+
+priv fn append_particle_batches(mut core: RuntimeCore, batches: Vec<marrow.ParticleDrawBatch>) {
+    let i: u64 = 0u64
+    while i < batches.len() {
+        let blend: u8 = batches[i].blend
+        let raw: [u8] = batches[i].instances_32b.view_of()
+        let k: u64 = 0u64
+        if blend == 1u8 {
+            while k < raw.len() {
+                core.particle_additive.push(raw[k])
+                k += 1u64
+            }
+        } else if blend == 2u8 {
+            while k < raw.len() {
+                core.particle_cutout.push(raw[k])
+                k += 1u64
+            }
+        } else {
+            while k < raw.len() {
+                core.particle_alpha.push(raw[k])
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
 priv fn write_telemetry_fields(
     mut core: RuntimeCore,
     frame_addr: u64,
@@ -529,6 +955,10 @@ priv fn drain_agent_actions(
         let on: bool = toggles[ti].1
         if slot < MAX_MOD_SLOTS {
             core.agent.mod_enabled[slot.to_u64()] = on
+            if slot.to_u64() < core.loader.slots.len() && core.loader.slots[slot.to_u64()].active {
+                core.loader.slots[slot.to_u64()].enabled = on
+                core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+            }
             if slot == EMBER_MOD_SLOT {
                 core.ember_enabled = on
             } else if slot == SHOWCASE_MOD_SLOT {
@@ -691,17 +1121,31 @@ priv fn flush_bridge_outputs(
         mut b.sim.beam_draws,
         Vec.new<marrow.BeamDrawCall>(),
     )
+    let vol_beams: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(
+        mut b.sim.volumetric_beams,
+        Vec.new<marrow.BeamDrawCall>(),
+    )
     let mesh_draws: Vec<marrow.MeshDrawCall> = std.mem.replace<Vec<marrow.MeshDrawCall>>(
         mut b.sim.mesh_draws,
         Vec.new<marrow.MeshDrawCall>(),
+    )
+    let particle_draws: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(
+        mut b.sim.particle_draws,
+        Vec.new<marrow.ParticleDrawBatch>(),
     )
     std.hot.box_put<HostBridge>(bh, move b)
 
     if beam_draws.len() > 0u64 {
         append_beam_draws(mut core, beam_draws)
     }
+    if vol_beams.len() > 0u64 {
+        append_beam_draws(mut core, vol_beams)
+    }
     if mesh_draws.len() > 0u64 {
         append_mesh_draws(mut core, mesh_draws)
+    }
+    if particle_draws.len() > 0u64 {
+        append_particle_batches(mut core, particle_draws)
     }
 
     let li: u64 = 0u64
@@ -714,6 +1158,10 @@ priv fn flush_bridge_outputs(
         let s: u32 = toggles[ti].0
         if s < MAX_MOD_SLOTS {
             core.agent.mod_enabled[s.to_u64()] = toggles[ti].1
+            if s.to_u64() < core.loader.slots.len() && core.loader.slots[s.to_u64()].active {
+                core.loader.slots[s.to_u64()].enabled = toggles[ti].1
+                core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+            }
             if s == EMBER_MOD_SLOT {
                 core.ember_enabled = toggles[ti].1
             } else if s == SHOWCASE_MOD_SLOT {
@@ -2409,7 +2857,13 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
     if b.mods.len() < BUILTIN_MOD_COUNT.to_u64() {
         b.mods = default_mod_metas()
     }
-    sync_mod_tables(mut core, mut b)
+    sync_loader_mods_into_tables(mut core, mut b)
+    agent.set_boot_metrics(mut core.agent, core.boot_us, core.clot_mmap_us, core.clot_len, core.mod_count)
+    let wp_threads: u32 = match b.config.lookup(CFG_VESSEL_WORKER_THREADS) {
+        .Some(raw_wt) => worker_pool_parse_threads(raw_wt) ?? DEFAULT_WORKER_THREADS,
+        .None => DEFAULT_WORKER_THREADS,
+    }
+    let _wp_ok: bool = worker_pool_init(wp_threads)
     core.active_hooks_mask = compute_active_hooks(core, b.mods)
     if core.ember_enabled && builtin_active(core, EMBER_MOD_SLOT) {
         std.hot.box_put<HostBridge>(bh, move b)
@@ -2479,6 +2933,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         core.particles.staging.clear()
     }
     clear_particle_queues(mut core)
+    worker_pool_shutdown()
     loader_shutdown_all(mut core.loader)
     let s: u32 = 0u32
     while s < MAX_MOD_SLOTS {
@@ -2567,6 +3022,16 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     if hook_bit == wire.HOOK_INPUT || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_FRAME_BEGIN {
         drain_event_ring(mut core)
         sync_frame_keys(mut core)
+    }
+    if hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK {
+        let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
+        if ingest_addr != 0u64 {
+            let _drained_chunks: u32 = drain_chunk_ingest_ring(
+                mut core.world_mirror.chunks,
+                ingest_addr,
+                CHUNK_INGEST_MAX_BATCH,
+            )
+        }
     }
 
     let bh: u64 = bridge_handle()
@@ -2928,7 +3393,6 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         } else {
             core.agent.mod_last_us[SHOWCASE_MOD_SLOT.to_u64()] = 0u32
         }
-        core.agent.mod_last_us[LASERIO_MOD_SLOT.to_u64()] = 0u32
 
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
@@ -3007,7 +3471,15 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     }
 
     if !dyn_dispatched {
+        let has_dyn: bool = (core.loader.active_hooks_mask & hook_bit) != 0u64
+        if has_dyn {
+            let is_srv: bool = hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CHUNK_GEN
+            sync_bridge_from_core(core, is_srv, hook_bit == wire.HOOK_FRAME_BEGIN)
+        }
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
+        if has_dyn {
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        }
     }
 
     if core.agent.quit_requested {
@@ -3117,6 +3589,7 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     sys.SysC,
     RtC,
     std.sys.Clock,
+    std.sys.Fs,
 } {
     if RtC.mrt_try_enter() == 0i32 {
         return RT_ERR_REENTRANT.to_i64()
@@ -3137,7 +3610,11 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
-    mount_clot_inner(mut core, slot.to_u32(), path_vec.view_of())
+    let sz: i64 = mount_clot_inner(mut core, slot.to_u32(), path_vec.view_of())
+    if sz > 0i64 {
+        try_load_clot_bmod_post_init(mut core, slot.to_u32())
+    }
+    sz
 }
 
 priv fn split_content_id(raw_id: [u8]) -> Option<(str, str)> {
@@ -3852,11 +4329,9 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         }
     } else if kind == wire.QUERY_COLUMN_HEIGHT || kind == wire.QUERY_CMD_TREE {
         QUERY_STATUS_UNAVAILABLE
-    } else if kind == QUERY_ABI_SCHEMA_HASH {
-        // TODO(wire-abi-const): replace with wire.ABI_SCHEMA_HASH once emitted into wire/lib.blood.
-        let hash: u64 = wire.compute_abi_schema_hash(wire.canonical_abi_schema())
+    } else if kind == wire.QUERY_ABI_SCHEMA_HASH {
         let buf: [u8; 8] = [0u8; 8]
-        std.bytes.store_u64_le_slice(mut buf, 0u64, hash)
+        std.bytes.store_u64_le_slice(mut buf, 0u64, wire.ABI_SCHEMA_HASH)
         write_query_bytes(buf, out_ptr, out_len)
     } else {
         -1i64
@@ -4110,6 +4585,19 @@ priv fn apply_config_inner(
         }
         core.mc_jar_path = val.clone()
         core.ui_icons_dirty = true
+    } else if key == CFG_VESSEL_WORKER_THREADS {
+        let .Some(clamped) = worker_pool_parse_threads(val) else {
+            return -2i32
+        }
+        val = "${clamped}"
+        if core.initialized {
+            let _wp_ok: bool = worker_pool_init(clamped)
+        }
+    } else if key == "demo.hud" || key == "ember.scene" {
+        let warn_msg: str = "removed legacy config key '${key}' ignored"
+        core.last_error = warn_msg.clone()
+        agent.record_log(mut core.agent, 1u8, "runtime", warn_msg, "")
+        return -2i32
     } else if key.starts_with("knob.") && key.len() > 5u64 {
         let kname: str = key[5u64..key.len()].clone()
         if has_ctrl_char(kname) {
@@ -4278,6 +4766,7 @@ pub fn c_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 {
         sys.SysC,
         RtC,
         std.sys.SystemClock,
+        std.sys.SystemFs,
     } {
         rt_mmap_clot(slot, path_ptr, path_len)
     }

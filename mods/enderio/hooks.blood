@@ -3,16 +3,17 @@ namespace enderio
 // Authoritative `EioLiveState` container and canonical 0-argument SDK v2 `bmod_entry`
 // hook dispatchers matching `mods/enderio/marrow.blood` (`hooks` + `caps`).
 //
-// Keeps `caps: []` and zero global mutable state. The 14 non-colliding hooks expose their
-// exact canonical snake_case names (`on_init`, `on_shutdown`, `on_player_leave`,
-// `on_block_place`, `on_block_break`, `on_block_interact`, `on_chunk_load`,
-// `on_chunk_unload`, `on_world_load`, `on_world_save`, `on_world_render_instanced`,
-// `on_item_action`, `on_net_c2s`, `on_net_s2c`). The 3 legacy stateful callbacks owned by
-// `mod_hooks.blood` (`on_server_tick(mut st)`, `on_client_tick(mut st)`,
-// `on_hud_2d(mut st, mut ctx)`) keep their existing signatures intact while
-// `on_server_tick_v2()`, `on_client_tick_v2()`, and `on_hud_2d_v2()` provide 0-arg SDK v2
-// entrypoints (matching the `examples/ember/v2.blood` convention; call `eio_bmod_hook_fns()`
-// to supply the exact ascending-bit list to `manifest.emit_bmod_entry_shim`).
+// Keeps `caps: []` in `package.blood` and zero global mutable state. Blood 0.0.12
+// forbids module-scoped mutable globals or runtime-initialized `std.sync` statics, so
+// persistent state across 0-argument `bmod_entry` calls is stored through `marrow.Save`
+// (world envelope, active screen session, client input edge state, and Dark Steel
+// toggles), matching `mods/refinedstorage/hooks.blood`. All 17 subscribed hooks expose
+// exact canonical snake_case names (`on_init` .. `on_item_action`) and request only the
+// SDK v2 services granted by `mods/enderio/marrow.blood` `caps`.
+//
+// The 3 legacy stateful callbacks owned by `mod_hooks.blood` live under
+// `eio_step_server_tick(mut st)`, `eio_step_client_tick(mut st)`, and
+// `eio_render_hud_2d(mut st, mut ctx)`.
 //
 // All private items use the `ehk_` / `EHK_` prefix.
 
@@ -45,18 +46,133 @@ pub const EIO_BMOD_CAPS_MASK: u64 = (1u64 << 0u64)
     | (1u64 << 6u64)
     | (1u64 << 8u64)
 
-priv const EHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
+/// Canonical S2C synchronization channel name polled by `on_net_s2c`.
+pub const EIO_CHANNEL_S2C: str = "enderio:s2c"
 
-/// Returns the 17 zero-argument hook function names in ascending `wire.HOOK_*` bit order
-/// matching `EIO_BMOD_HOOKS_MASK` and `mods/enderio/marrow.blood`, ready to pass to
-/// `manifest.emit_bmod_entry_shim`.
+/// `marrow.Save` config key storing dark UI theme selection (`"0"` or `"1"`).
+pub const EIO_CFG_DARK_THEME: str = "enderio.dark_theme"
+
+/// `marrow.Save` config key storing the active screen ID (`"0"` when closed, `1..=26` otherwise).
+pub const EIO_CFG_ACTIVE_SCREEN: str = "enderio.active_screen"
+
+/// `marrow.Save` config key storing the decimal Yeta Wrench conduit-layer mask (`0..=255`).
+pub const EIO_CFG_YETA_MASK: str = "enderio.yeta_mask"
+
+/// `marrow.Save` blob key staging an `80`-byte `EioBlockEvent` for `on_block_*` hooks.
+pub const EIO_SAVE_KEY_BLOCK_EVENT: u64 = 0x4549_4F48_424C_4B31u64
+
+/// `marrow.Save` blob key staging a `20`-byte `EioChunkEvent` for `on_chunk_*` hooks.
+pub const EIO_SAVE_KEY_CHUNK_EVENT: u64 = 0x4549_4F48_4348_4B31u64
+
+/// `marrow.Save` blob key staging a `16`-byte `EioPlayerEvent` for `on_player_leave`.
+pub const EIO_SAVE_KEY_PLAYER_EVENT: u64 = 0x4549_4F48_504C_5931u64
+
+/// `marrow.Save` blob key staging a `16`-byte `EioItemActionEvent` for `on_item_action`.
+pub const EIO_SAVE_KEY_ITEM_EVENT: u64 = 0x4549_4F48_4954_4D31u64
+
+/// `marrow.Save` blob key persisting client input edge-detection state (`8` bytes).
+pub const EIO_SAVE_KEY_CLIENT_INPUT: u64 = 0x4549_4F48_494E_5031u64
+
+/// `marrow.Save` blob key persisting the active open screen session (`36` bytes).
+pub const EIO_SAVE_KEY_ACTIVE_SESSION: u64 = 0x4549_4F48_5345_5331u64
+
+/// `marrow.Save` blob key staging server-tracked sender context for `on_net_c2s` (`48` bytes).
+pub const EIO_SAVE_KEY_SENDER_CTX: u64 = 0x4549_4F48_534E_4431u64
+
+/// `marrow.Save` blob key caching the most recent S2C sync payload received by `on_net_s2c`.
+pub const EIO_SAVE_KEY_CLIENT_SYNC: u64 = 0x4549_4F48_5359_4E31u64
+
+/// `marrow.Save` blob key staging camera origin and dimension for `on_world_render_instanced` (`32` bytes).
+pub const EIO_SAVE_KEY_RENDER_CAM: u64 = 0x4549_4F48_4341_4D31u64
+
+/// `marrow.Save` blob key persisting the active player's Dark Steel toggle flags (`12` bytes).
+pub const EIO_SAVE_KEY_DARKSTEEL_TOGGLES: u64 = 0x4549_4F48_4453_5431u64
+
+/// Exact encoded byte length of `EioBlockEvent` (`80` bytes, little-endian).
+pub const EIO_BLOCK_EVENT_BYTES: u64 = 80u64
+
+/// Exact encoded byte length of `EioChunkEvent` (`20` bytes, little-endian).
+pub const EIO_CHUNK_EVENT_BYTES: u64 = 20u64
+
+/// Exact encoded byte length of `EioPlayerEvent` (`16` bytes, little-endian).
+pub const EIO_PLAYER_EVENT_BYTES: u64 = 16u64
+
+/// Exact encoded byte length of `EioItemActionEvent` (`16` bytes, little-endian).
+pub const EIO_ITEM_EVENT_BYTES: u64 = 16u64
+
+/// Exact encoded byte length of `EioActiveSessionRecord` (`36` bytes, little-endian).
+pub const EIO_ACTIVE_SESSION_BYTES: u64 = 36u64
+
+/// Exact encoded byte length of `EioRenderCamera` (`32` bytes, little-endian).
+pub const EIO_RENDER_CAM_BYTES: u64 = 32u64
+
+/// `EioBlockEvent.op` code for `HOOK_BLOCK_PLACE`.
+pub const EIO_BLOCK_OP_PLACE: u32 = 1u32
+
+/// `EioBlockEvent.op` code for `HOOK_BLOCK_BREAK`.
+pub const EIO_BLOCK_OP_BREAK: u32 = 2u32
+
+/// `EioBlockEvent.op` code for `HOOK_BLOCK_INTERACT`.
+pub const EIO_BLOCK_OP_INTERACT: u32 = 3u32
+
+/// `EioChunkEvent.op` code for `HOOK_CHUNK_LOAD`.
+pub const EIO_CHUNK_OP_LOAD: u32 = 1u32
+
+/// `EioChunkEvent.op` code for `HOOK_CHUNK_UNLOAD`.
+pub const EIO_CHUNK_OP_UNLOAD: u32 = 2u32
+
+/// `EioPlayerEvent.op` code for `HOOK_PLAYER_LEAVE`.
+pub const EIO_PLAYER_OP_LEAVE: u32 = 1u32
+
+/// `EioItemActionEvent.flags` bit indicating the player wears a Night Vision helmet.
+pub const EIO_ITEM_FLAG_HELM_NV: u8 = 1u8 << 0u8
+
+/// `EioItemActionEvent.flags` bit indicating the player wears a Glider chestplate.
+pub const EIO_ITEM_FLAG_CHEST_GLIDER: u8 = 1u8 << 1u8
+
+/// `EioItemActionEvent.flags` bit indicating the helmet has stored power for Night Vision.
+pub const EIO_ITEM_FLAG_HELM_POWERED: u8 = 1u8 << 2u8
+
+/// Persisted Dark Steel toggle bit: Night Vision requested by player.
+pub const EIO_DS_TOGGLE_BIT_NV_ENABLED: u8 = 1u8 << 0u8
+
+/// Persisted Dark Steel toggle bit: Night Vision actively powered.
+pub const EIO_DS_TOGGLE_BIT_NV_ACTIVE: u8 = 1u8 << 1u8
+
+/// Persisted Dark Steel toggle bit: Glider armed.
+pub const EIO_DS_TOGGLE_BIT_GLIDER: u8 = 1u8 << 2u8
+
+priv const EHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
+priv const EHK_S2C_MAX_BYTES: u64 = 4_096u64
+priv const EHK_MAX_RENDER_INSTANCES: u64 = 1_024u64
+priv const EHK_MAGIC_BLOCK: u32 = 0x3142_4F45u32
+priv const EHK_MAGIC_CHUNK: u32 = 0x3143_4F45u32
+priv const EHK_MAGIC_PLAYER: u32 = 0x3150_4F45u32
+priv const EHK_MAGIC_ITEM: u32 = 0x3149_4F45u32
+priv const EHK_MAGIC_INPUT: u32 = 0x314B_4F45u32
+priv const EHK_MAGIC_SESSION: u32 = 0x3153_4F45u32
+priv const EHK_MAGIC_SENDER: u32 = 0x314E_4F45u32
+priv const EHK_MAGIC_CAM: u32 = 0x314D_4F45u32
+priv const EHK_MAGIC_DS: u32 = 0x3144_4F45u32
+priv const EHK_KEY_BIT_ESC: u8 = 1u8 << 0u8
+priv const EHK_KEY_BIT_YETA: u8 = 1u8 << 1u8
+priv const EHK_KEY_BIT_LMB: u8 = 1u8 << 2u8
+
+/// Returns the deterministic `marrow.channel_hash` for `EIO_CHANNEL_S2C` (`"enderio:s2c"`).
+pub fn eio_s2c_channel_hash() -> u64 {
+    marrow.channel_hash(EIO_CHANNEL_S2C)
+}
+
+/// Returns the 17 canonical zero-argument hook function names in ascending `wire.HOOK_*`
+/// bit order matching `EIO_BMOD_HOOKS_MASK` and `mods/enderio/marrow.blood`, ready to pass
+/// to `manifest.emit_bmod_entry_shim`.
 pub fn eio_bmod_hook_fns() -> Vec<str> {
     [
         "on_init",
         "on_shutdown",
-        "on_client_tick_v2",
-        "on_server_tick_v2",
-        "on_hud_2d_v2",
+        "on_client_tick",
+        "on_server_tick",
+        "on_hud_2d",
         "on_player_leave",
         "on_net_c2s",
         "on_net_s2c",
@@ -70,6 +186,296 @@ pub fn eio_bmod_hook_fns() -> Vec<str> {
         "on_world_render_instanced",
         "on_item_action",
     ]
+}
+
+/// Staged 80-byte block lifecycle event consumed by 0-argument `on_block_*` entrypoints.
+@derive(Eq)
+pub struct EioBlockEvent {
+    /// Operation code (`EIO_BLOCK_OP_PLACE`, `EIO_BLOCK_OP_BREAK`, or `EIO_BLOCK_OP_INTERACT`).
+    pub op: u32
+    /// Acting player entity ID (`0` uses the default single-player ID `1`).
+    pub player_id: u64
+    /// Canonical `xxh64("enderio:<block>", 0)` block hash.
+    pub block_hash: u64
+    /// Canonical `xxh64("ns:<item>", 0)` held item hash (`0` when empty-handed).
+    pub held_item_hash: u64
+    /// Target block dimension identifier.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Acting player dimension identifier.
+    pub player_dim: i32
+    /// Clicked block face index (`0..=5`).
+    pub clicked_face: u8
+    /// `true` when the player is sneaking.
+    pub sneaking: bool
+    /// Acting player X coordinate.
+    pub px: f64
+    /// Acting player Y coordinate.
+    pub py: f64
+    /// Acting player Z coordinate.
+    pub pz: f64
+}
+
+/// Encodes `ev` into the first `80` bytes of `out` in little-endian order.
+/// Returns `false` if `out` is shorter than `EIO_BLOCK_EVENT_BYTES`.
+pub fn eio_encode_block_event(ev: EioBlockEvent, mut out: [u8]) -> bool {
+    if out.len() < EIO_BLOCK_EVENT_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, EHK_MAGIC_BLOCK)
+    wire.put_u32_le(mut out, 4u64, ev.op)
+    wire.put_u64_le(mut out, 8u64, ev.player_id)
+    wire.put_u64_le(mut out, 16u64, ev.block_hash)
+    wire.put_u64_le(mut out, 24u64, ev.held_item_hash)
+    wire.put_i32_le(mut out, 32u64, ev.dim)
+    wire.put_i32_le(mut out, 36u64, ev.x)
+    wire.put_i32_le(mut out, 40u64, ev.y)
+    wire.put_i32_le(mut out, 44u64, ev.z)
+    wire.put_i32_le(mut out, 48u64, ev.player_dim)
+    out[52u64] = ev.clicked_face
+    out[53u64] = if ev.sneaking { 1u8 } else { 0u8 }
+    out[54u64] = 0u8
+    out[55u64] = 0u8
+    wire.put_f64_le(mut out, 56u64, ev.px)
+    wire.put_f64_le(mut out, 64u64, ev.py)
+    wire.put_f64_le(mut out, 72u64, ev.pz)
+    true
+}
+
+/// Decodes an `80`-byte `EioBlockEvent` from `raw`, returning `.None` if truncated or invalid.
+pub fn eio_decode_block_event(raw: [u8]) -> Option<EioBlockEvent> {
+    if raw.len() < EIO_BLOCK_EVENT_BYTES || wire.get_u32_le(raw, 0u64) != EHK_MAGIC_BLOCK {
+        return .None
+    }
+    .Some(EioBlockEvent {
+        op: wire.get_u32_le(raw, 4u64),
+        player_id: wire.get_u64_le(raw, 8u64),
+        block_hash: wire.get_u64_le(raw, 16u64),
+        held_item_hash: wire.get_u64_le(raw, 24u64),
+        dim: wire.get_i32_le(raw, 32u64),
+        x: wire.get_i32_le(raw, 36u64),
+        y: wire.get_i32_le(raw, 40u64),
+        z: wire.get_i32_le(raw, 44u64),
+        player_dim: wire.get_i32_le(raw, 48u64),
+        clicked_face: raw[52u64],
+        sneaking: raw[53u64] != 0u8,
+        px: wire.get_f64_le(raw, 56u64),
+        py: wire.get_f64_le(raw, 64u64),
+        pz: wire.get_f64_le(raw, 72u64),
+    })
+}
+
+/// Staged 20-byte chunk lifecycle event consumed by `on_chunk_load` and `on_chunk_unload`.
+@derive(Copy, Eq)
+pub struct EioChunkEvent {
+    /// Operation code (`EIO_CHUNK_OP_LOAD` or `EIO_CHUNK_OP_UNLOAD`).
+    pub op: u32
+    /// Chunk dimension identifier.
+    pub dim: i32
+    /// Chunk X coordinate.
+    pub cx: i32
+    /// Chunk Z coordinate.
+    pub cz: i32
+}
+
+/// Encodes `ev` into the first `20` bytes of `out` in little-endian order.
+pub fn eio_encode_chunk_event(ev: EioChunkEvent, mut out: [u8]) -> bool {
+    if out.len() < EIO_CHUNK_EVENT_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, EHK_MAGIC_CHUNK)
+    wire.put_u32_le(mut out, 4u64, ev.op)
+    wire.put_i32_le(mut out, 8u64, ev.dim)
+    wire.put_i32_le(mut out, 12u64, ev.cx)
+    wire.put_i32_le(mut out, 16u64, ev.cz)
+    true
+}
+
+/// Decodes a `20`-byte `EioChunkEvent` from `raw`, returning `.None` if truncated or invalid.
+pub fn eio_decode_chunk_event(raw: [u8]) -> Option<EioChunkEvent> {
+    if raw.len() < EIO_CHUNK_EVENT_BYTES || wire.get_u32_le(raw, 0u64) != EHK_MAGIC_CHUNK {
+        return .None
+    }
+    .Some(EioChunkEvent {
+        op: wire.get_u32_le(raw, 4u64),
+        dim: wire.get_i32_le(raw, 8u64),
+        cx: wire.get_i32_le(raw, 12u64),
+        cz: wire.get_i32_le(raw, 16u64),
+    })
+}
+
+/// Staged 16-byte player lifecycle event consumed by `on_player_leave`.
+@derive(Copy, Eq)
+pub struct EioPlayerEvent {
+    /// Operation code (`EIO_PLAYER_OP_LEAVE`).
+    pub op: u32
+    /// Departing player entity ID.
+    pub player_id: u64
+}
+
+/// Encodes `ev` into the first `16` bytes of `out` in little-endian order.
+pub fn eio_encode_player_event(ev: EioPlayerEvent, mut out: [u8]) -> bool {
+    if out.len() < EIO_PLAYER_EVENT_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, EHK_MAGIC_PLAYER)
+    wire.put_u32_le(mut out, 4u64, ev.op)
+    wire.put_u64_le(mut out, 8u64, ev.player_id)
+    true
+}
+
+/// Decodes a `16`-byte `EioPlayerEvent` from `raw`, returning `.None` if truncated or invalid.
+pub fn eio_decode_player_event(raw: [u8]) -> Option<EioPlayerEvent> {
+    if raw.len() < EIO_PLAYER_EVENT_BYTES || wire.get_u32_le(raw, 0u64) != EHK_MAGIC_PLAYER {
+        return .None
+    }
+    .Some(EioPlayerEvent {
+        op: wire.get_u32_le(raw, 4u64),
+        player_id: wire.get_u64_le(raw, 8u64),
+    })
+}
+
+/// Staged 16-byte item action event consumed by `on_item_action`.
+@derive(Copy, Eq)
+pub struct EioItemActionEvent {
+    /// Acting player entity ID.
+    pub player_id: u32
+    /// Action discriminant (`DS_ACTION_TOGGLE_NIGHT_VISION` or `DS_ACTION_TOGGLE_GLIDER`).
+    pub action_kind: u8
+    /// Equipped upgrade flags (`EIO_ITEM_FLAG_*`).
+    pub flags: u8
+}
+
+/// Encodes `ev` into the first `16` bytes of `out` in little-endian order.
+pub fn eio_encode_item_event(ev: EioItemActionEvent, mut out: [u8]) -> bool {
+    if out.len() < EIO_ITEM_EVENT_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, EHK_MAGIC_ITEM)
+    wire.put_u32_le(mut out, 4u64, ev.player_id)
+    out[8u64] = ev.action_kind
+    out[9u64] = ev.flags
+    out[10u64] = 0u8
+    out[11u64] = 0u8
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Decodes a `16`-byte `EioItemActionEvent` from `raw`, returning `.None` if truncated or invalid.
+pub fn eio_decode_item_event(raw: [u8]) -> Option<EioItemActionEvent> {
+    if raw.len() < EIO_ITEM_EVENT_BYTES || wire.get_u32_le(raw, 0u64) != EHK_MAGIC_ITEM {
+        return .None
+    }
+    .Some(EioItemActionEvent {
+        player_id: wire.get_u32_le(raw, 4u64),
+        action_kind: raw[8u64],
+        flags: raw[9u64],
+    })
+}
+
+/// Persisted 36-byte descriptor for the currently open Ender IO screen session.
+@derive(Copy, Eq)
+pub struct EioActiveSessionRecord {
+    /// Owning player entity ID.
+    pub player_id: u64
+    /// Target block dimension identifier.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Current monotonic screen revision (`>= 1` while open).
+    pub screen_rev: u32
+    /// Active Ender IO screen ID (`0..26`).
+    pub screen_id: u8
+    /// `true` while the screen session is open.
+    pub active: bool
+}
+
+/// Encodes `rec` into the first `36` bytes of `out` in little-endian order.
+pub fn eio_encode_active_session(rec: EioActiveSessionRecord, mut out: [u8]) -> bool {
+    if out.len() < EIO_ACTIVE_SESSION_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, EHK_MAGIC_SESSION)
+    wire.put_u64_le(mut out, 4u64, rec.player_id)
+    wire.put_i32_le(mut out, 12u64, rec.dim)
+    wire.put_i32_le(mut out, 16u64, rec.x)
+    wire.put_i32_le(mut out, 20u64, rec.y)
+    wire.put_i32_le(mut out, 24u64, rec.z)
+    wire.put_u32_le(mut out, 28u64, rec.screen_rev)
+    out[32u64] = rec.screen_id
+    out[33u64] = if rec.active { 1u8 } else { 0u8 }
+    out[34u64] = 0u8
+    out[35u64] = 0u8
+    true
+}
+
+/// Decodes a `36`-byte `EioActiveSessionRecord` from `raw`, returning `.None` if invalid.
+pub fn eio_decode_active_session(raw: [u8]) -> Option<EioActiveSessionRecord> {
+    if raw.len() < EIO_ACTIVE_SESSION_BYTES || wire.get_u32_le(raw, 0u64) != EHK_MAGIC_SESSION {
+        return .None
+    }
+    let sid: u8 = raw[32u64]
+    if sid >= EIO_TOTAL_SCREEN_COUNT {
+        return .None
+    }
+    .Some(EioActiveSessionRecord {
+        player_id: wire.get_u64_le(raw, 4u64),
+        dim: wire.get_i32_le(raw, 12u64),
+        x: wire.get_i32_le(raw, 16u64),
+        y: wire.get_i32_le(raw, 20u64),
+        z: wire.get_i32_le(raw, 24u64),
+        screen_rev: wire.get_u32_le(raw, 28u64),
+        screen_id: sid,
+        active: raw[33u64] != 0u8,
+    })
+}
+
+/// Staged 32-byte camera pose consumed by `on_world_render_instanced`.
+@derive(Copy, Eq)
+pub struct EioRenderCamera {
+    /// Active render dimension identifier.
+    pub dim: i32
+    /// Camera world X coordinate.
+    pub x: f64
+    /// Camera world Y coordinate.
+    pub y: f64
+    /// Camera world Z coordinate.
+    pub z: f64
+}
+
+/// Encodes `cam` into the first `32` bytes of `out` in little-endian order.
+pub fn eio_encode_render_camera(cam: EioRenderCamera, mut out: [u8]) -> bool {
+    if out.len() < EIO_RENDER_CAM_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, EHK_MAGIC_CAM)
+    wire.put_i32_le(mut out, 4u64, cam.dim)
+    wire.put_f64_le(mut out, 8u64, cam.x)
+    wire.put_f64_le(mut out, 16u64, cam.y)
+    wire.put_f64_le(mut out, 24u64, cam.z)
+    true
+}
+
+/// Decodes a `32`-byte `EioRenderCamera` from `raw`, returning `.None` if truncated or invalid.
+pub fn eio_decode_render_camera(raw: [u8]) -> Option<EioRenderCamera> {
+    if raw.len() < EIO_RENDER_CAM_BYTES || wire.get_u32_le(raw, 0u64) != EHK_MAGIC_CAM {
+        return .None
+    }
+    .Some(EioRenderCamera {
+        dim: wire.get_i32_le(raw, 4u64),
+        x: wire.get_f64_le(raw, 8u64),
+        y: wire.get_f64_le(raw, 16u64),
+        z: wire.get_f64_le(raw, 24u64),
+    })
 }
 
 /// Authoritative in-memory runtime state for a live Ender IO mod instance.
@@ -91,9 +497,9 @@ pub fn EioLiveState.new() -> EioLiveState {
     }
 }
 
-/// Advances `live.state` by one server tick via `on_server_tick`.
+/// Advances `live.state` by one server tick via `eio_step_server_tick`.
 pub fn EioLiveState.tick_server(mut live: EioLiveState) {
-    on_server_tick(mut live.state)
+    eio_step_server_tick(mut live.state)
     live.dirty = true
 }
 
@@ -313,96 +719,752 @@ pub fn EioLiveState.load_world_state(mut live: EioLiveState) -> bool needs { mar
 }
 
 // ---------------------------------------------------------------------------
-// 0-Argument SDK v2 Entrypoints for `manifest.emit_bmod_entry_shim`
+// Private `marrow.Save` Mailbox & State Persistence Helpers (`ehk_`-prefixed)
 // ---------------------------------------------------------------------------
 
-/// Hook entrypoint for `HOOK_INIT` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_init() needs { marrow.Core, marrow.Save } {
-    let _: u64 = marrow.Core.tick()
-    let _: str = marrow.Save.cfg_get("enderio.dark_theme", "0")
+priv fn ehk_world_blob_key() -> u64 {
+    save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
 }
 
-/// Hook entrypoint for `HOOK_SHUTDOWN` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_shutdown() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_world_blob_exists() -> bool needs { marrow.Save } {
+    let probe: [u8; 4] = [0u8; 4]
+    marrow.Save.load_blob(ehk_world_blob_key(), mut probe) > 0i64
 }
 
-/// Zero-argument SDK v2 hook entrypoint for `HOOK_CLIENT_TICK` (legacy stateful
-/// `on_client_tick(mut st)` remains in `mod_hooks.blood`).
-pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input } {
-    let _: u64 = marrow.Core.tick()
-    marrow.Input.key_down(YETA_TOGGLE_KEY)
+priv fn ehk_clear_blob(key: u64) needs { marrow.Save } {
+    let zero: [u8; 4] = [0u8; 4]
+    let _: bool = marrow.Save.save_blob(key, zero)
 }
 
-/// Zero-argument SDK v2 hook entrypoint for `HOOK_SERVER_TICK` (legacy stateful
-/// `on_server_tick(mut st)` remains in `mod_hooks.blood`).
-pub fn on_server_tick_v2() -> u64 needs { marrow.Core } {
-    marrow.Core.tick()
+priv fn ehk_load_or_new_live() -> EioLiveState needs { marrow.Save } {
+    let live: EioLiveState = EioLiveState.new()
+    if ehk_world_blob_exists() {
+        let _: bool = EioLiveState.load_world_state(mut live)
+    }
+    live
 }
 
-/// Zero-argument SDK v2 hook entrypoint for `HOOK_HUD_2D` (legacy stateful
-/// `on_hud_2d(mut st, mut ctx)` remains in `mod_hooks.blood`).
-pub fn on_hud_2d_v2() -> (f32, f32) needs { marrow.Core, marrow.UiV2 } {
-    let _: u64 = marrow.Core.tick()
-    marrow.UiV2.viewport()
+priv fn ehk_parse_u32_dec(s: str) -> Option<u32> {
+    let n: u64 = s.len()
+    if n == 0u64 || n > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
 }
 
-/// Hook entrypoint for `HOOK_PLAYER_LEAVE` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_player_leave() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_read_client_input() -> (u8, u8) needs { marrow.Save } {
+    let raw: [u8; 8] = [0u8; 8]
+    if marrow.Save.load_blob(EIO_SAVE_KEY_CLIENT_INPUT, mut raw) >= 8i64
+        && wire.get_u32_le(raw, 0u64) == EHK_MAGIC_INPUT
+    {
+        return (raw[4u64], raw[5u64])
+    }
+    let mask_cfg: str = marrow.Save.cfg_get(EIO_CFG_YETA_MASK, "")
+    let mask: u8 = match ehk_parse_u32_dec(mask_cfg) {
+        .Some(v) => if v <= 255u32 { v.to_u8() } else { YETA_MASK_ALL },
+        .None => YETA_MASK_ALL,
+    }
+    (0u8, mask)
 }
 
-/// Hook entrypoint for `HOOK_NET_C2S` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_net_c2s() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_write_client_input(prev_keys: u8, yeta_mask: u8) needs { marrow.Save } {
+    let raw: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut raw, 0u64, EHK_MAGIC_INPUT)
+    raw[4u64] = prev_keys
+    raw[5u64] = yeta_mask
+    let _: bool = marrow.Save.save_blob(EIO_SAVE_KEY_CLIENT_INPUT, raw)
 }
 
-/// Hook entrypoint for `HOOK_NET_S2C` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_net_s2c() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_read_active_session() -> Option<EioActiveSessionRecord> needs { marrow.Save } {
+    let raw: [u8; 36] = [0u8; 36]
+    if marrow.Save.load_blob(EIO_SAVE_KEY_ACTIVE_SESSION, mut raw) < EIO_ACTIVE_SESSION_BYTES.to_i64() {
+        return .None
+    }
+    let .Some(rec) = eio_decode_active_session(raw) else {
+        return .None
+    }
+    if !rec.active {
+        return .None
+    }
+    .Some(rec)
 }
 
-/// Hook entrypoint for `HOOK_BLOCK_PLACE` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_block_place() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_write_active_session(rec: EioActiveSessionRecord) needs { marrow.Save } {
+    let raw: [u8; 36] = [0u8; 36]
+    if eio_encode_active_session(rec, mut raw) {
+        let _: bool = marrow.Save.save_blob(EIO_SAVE_KEY_ACTIVE_SESSION, raw)
+        let cfg_id: u32 = if rec.active { rec.screen_id.to_u32() + 1u32 } else { 0u32 }
+        marrow.Save.cfg_set(EIO_CFG_ACTIVE_SCREEN, "${cfg_id}")
+    }
 }
 
-/// Hook entrypoint for `HOOK_BLOCK_BREAK` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_block_break() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_clear_active_session() needs { marrow.Save } {
+    ehk_clear_blob(EIO_SAVE_KEY_ACTIVE_SESSION)
+    marrow.Save.cfg_set(EIO_CFG_ACTIVE_SCREEN, "0")
 }
 
-/// Hook entrypoint for `HOOK_BLOCK_INTERACT` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_block_interact() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_read_block_event(expected_op: u32) -> Option<EioBlockEvent> needs { marrow.Save } {
+    let raw: [u8; 80] = [0u8; 80]
+    if marrow.Save.load_blob(EIO_SAVE_KEY_BLOCK_EVENT, mut raw) < EIO_BLOCK_EVENT_BYTES.to_i64() {
+        return .None
+    }
+    let .Some(ev) = eio_decode_block_event(raw) else {
+        return .None
+    }
+    if ev.op != expected_op {
+        return .None
+    }
+    .Some(ev)
 }
 
-/// Hook entrypoint for `HOOK_CHUNK_LOAD` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_chunk_load() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_read_chunk_event(expected_op: u32) -> Option<EioChunkEvent> needs { marrow.Save } {
+    let raw: [u8; 20] = [0u8; 20]
+    if marrow.Save.load_blob(EIO_SAVE_KEY_CHUNK_EVENT, mut raw) < EIO_CHUNK_EVENT_BYTES.to_i64() {
+        return .None
+    }
+    let .Some(ev) = eio_decode_chunk_event(raw) else {
+        return .None
+    }
+    if ev.op != expected_op {
+        return .None
+    }
+    .Some(ev)
 }
 
-/// Hook entrypoint for `HOOK_CHUNK_UNLOAD` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_chunk_unload() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_read_sender_ctx(sender_id: u32, fallback_rev: u32) -> (EioSenderContext, u32) needs { marrow.Save } {
+    let raw: [u8; 48] = [0u8; 48]
+    if marrow.Save.load_blob(EIO_SAVE_KEY_SENDER_CTX, mut raw) >= 48i64
+        && wire.get_u32_le(raw, 0u64) == EHK_MAGIC_SENDER
+    {
+        let staged_pid: u32 = wire.get_u32_le(raw, 4u64)
+        let dim: i32 = wire.get_i32_le(raw, 8u64)
+        let flags: u32 = wire.get_u32_le(raw, 12u64)
+        let px: f64 = wire.get_f64_le(raw, 16u64)
+        let py: f64 = wire.get_f64_le(raw, 24u64)
+        let pz: f64 = wire.get_f64_le(raw, 32u64)
+        let staged_rev: u32 = wire.get_u32_le(raw, 40u64)
+        let pid_lo: u64 = if staged_pid != 0u32 { staged_pid.to_u64() } else { sender_id.to_u64() }
+        let ctx: EioSenderContext = EioSenderContext.at(dim, px, py, pz, 0u64, pid_lo)
+        ctx.has_staff = (flags & 1u32) != 0u32
+        ctx.has_passcode = (flags & 2u32) != 0u32
+        let rev: u32 = if staged_rev != 0u32 { staged_rev } else { fallback_rev }
+        return (ctx, rev)
+    }
+    if ehk_read_active_session() is .Some(sess) {
+        let ctx: EioSenderContext = EioSenderContext.at(
+            sess.dim,
+            sess.x.to_f64() + 0.5f64,
+            sess.y.to_f64() + 1.0f64,
+            sess.z.to_f64() + 0.5f64,
+            0u64,
+            sender_id.to_u64(),
+        )
+        let rev: u32 = if sess.screen_rev != 0u32 { sess.screen_rev } else { fallback_rev }
+        return (ctx, rev)
+    }
+    (EioSenderContext.at(0i32, 0.0f64, 0.0f64, 0.0f64, 0u64, sender_id.to_u64()), fallback_rev)
 }
 
-/// Hook entrypoint for `HOOK_WORLD_LOAD` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_world_load() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_read_ds_toggle(player_id: u32) -> DarkSteelToggleState needs { marrow.Save } {
+    let raw: [u8; 12] = [0u8; 12]
+    let st: DarkSteelToggleState = DarkSteelToggleState.new()
+    if marrow.Save.load_blob(EIO_SAVE_KEY_DARKSTEEL_TOGGLES, mut raw) >= 12i64
+        && wire.get_u32_le(raw, 0u64) == EHK_MAGIC_DS
+        && wire.get_u32_le(raw, 4u64) == player_id
+    {
+        let bits: u8 = raw[8u64]
+        st.night_vision.enabled = (bits & EIO_DS_TOGGLE_BIT_NV_ENABLED) != 0u8
+        st.night_vision.active = (bits & EIO_DS_TOGGLE_BIT_NV_ACTIVE) != 0u8
+        st.glider_enabled = (bits & EIO_DS_TOGGLE_BIT_GLIDER) != 0u8
+    }
+    st
 }
 
-/// Hook entrypoint for `HOOK_WORLD_SAVE` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_world_save() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_write_ds_toggle(player_id: u32, st: DarkSteelToggleState) needs { marrow.Save } {
+    let raw: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut raw, 0u64, EHK_MAGIC_DS)
+    wire.put_u32_le(mut raw, 4u64, player_id)
+    let bits: u8 = 0u8
+    if st.night_vision.enabled {
+        bits = bits | EIO_DS_TOGGLE_BIT_NV_ENABLED
+    }
+    if st.night_vision.active {
+        bits = bits | EIO_DS_TOGGLE_BIT_NV_ACTIVE
+    }
+    if st.glider_enabled {
+        bits = bits | EIO_DS_TOGGLE_BIT_GLIDER
+    }
+    raw[8u64] = bits
+    let _: bool = marrow.Save.save_blob(EIO_SAVE_KEY_DARKSTEEL_TOGGLES, raw)
 }
 
-/// Hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_world_render_instanced() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+priv fn ehk_handle_chunk_event(expected_op: u32, loaded: bool) -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = ehk_read_chunk_event(expected_op) else {
+        return false
+    }
+    ehk_clear_blob(EIO_SAVE_KEY_CHUNK_EVENT)
+    let _host_loaded: bool = marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz)
+    if !ehk_world_blob_exists() {
+        return false
+    }
+    let live: EioLiveState = EioLiveState.new()
+    if !EioLiveState.load_world_state(mut live) {
+        return false
+    }
+    EioLiveState.set_chunk_loaded(mut live, ev.dim, ev.cx, ev.cz, loaded)
+    let _: bool = EioLiveState.save_world_state(mut live)
+    true
 }
 
-/// Hook entrypoint for `HOOK_ITEM_ACTION` invoked by `manifest.emit_bmod_entry_shim`.
-pub fn on_item_action() needs { marrow.Core } {
-    let _: u64 = marrow.Core.tick()
+// ---------------------------------------------------------------------------
+// Canonical 0-Argument SDK v2 Entrypoints for `manifest.emit_fused_bmod_shim`
+// ---------------------------------------------------------------------------
+
+/// Canonical 0-argument entrypoint for `HOOK_INIT`.
+/// Initializes default Ender IO config keys, reads `marrow.DataV2.recipe_count()`,
+/// and restores `EIO_SAVE_KEY_CLIENT_INPUT` without overwriting existing saved state.
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
+    let recipes: u32 = marrow.DataV2.recipe_count()
+    let dark_cfg: str = marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "")
+    if dark_cfg.len() == 0u64 {
+        marrow.Save.cfg_set(EIO_CFG_DARK_THEME, "0")
+    }
+    let active_cfg: str = marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "")
+    if active_cfg.len() == 0u64 {
+        marrow.Save.cfg_set(EIO_CFG_ACTIVE_SCREEN, "0")
+    }
+    let (prev_keys, yeta_mask): (u8, u8) = ehk_read_client_input()
+    ehk_write_client_input(prev_keys, yeta_mask)
+    marrow.Save.cfg_set(EIO_CFG_YETA_MASK, "${yeta_mask}")
+    marrow.Core.log(marrow.LogLevel.Info, "enderio: SDK v2 init (26 screens, ${recipes} compiled recipes)")
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_SHUTDOWN`.
+/// Clears the ephemeral active screen session and marks the persisted world save dirty
+/// when a world blob is present so the host flushes live state cleanly.
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    ehk_clear_active_session()
+    if ehk_world_blob_exists() {
+        marrow.Save.mark_dirty()
+    }
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_CLIENT_TICK`.
+/// Edge-detects `KEY_ESCAPE` (closing any open screen) and `YETA_TOGGLE_KEY` (cycling
+/// the persisted Yeta Wrench display mask via `eio_step_yeta_mask`, reversed by `Shift`).
+/// Returns `true` when client state changed or `YETA_TOGGLE_KEY` was pressed.
+pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let (prev_keys, yeta_mask): (u8, u8) = ehk_read_client_input()
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let yeta_down: bool = marrow.Input.key_down(YETA_TOGGLE_KEY)
+    let esc_rose: bool = esc_down && (prev_keys & EHK_KEY_BIT_ESC) == 0u8
+    let yeta_rose: bool = yeta_down && (prev_keys & EHK_KEY_BIT_YETA) == 0u8
+
+    let next_keys: u8 = prev_keys & EHK_KEY_BIT_LMB
+    if esc_down {
+        next_keys = next_keys | EHK_KEY_BIT_ESC
+    }
+    if yeta_down {
+        next_keys = next_keys | EHK_KEY_BIT_YETA
+    }
+
+    let active_cfg: str = marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "0")
+    let screen_open: bool = ehk_read_active_session().is_some()
+        || (active_cfg != "0" && active_cfg.len() > 0u64)
+    let changed: bool = false
+    if screen_open && esc_rose {
+        ehk_clear_active_session()
+        changed = true
+    } else if !screen_open && yeta_rose {
+        let reverse: bool = (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
+        yeta_mask = eio_step_yeta_mask(yeta_mask, reverse)
+        marrow.Save.cfg_set(EIO_CFG_YETA_MASK, "${yeta_mask}")
+        changed = true
+    }
+    ehk_write_client_input(next_keys, yeta_mask)
+    changed || yeta_down
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_SERVER_TICK`.
+/// Loads the persisted `EioLiveState` when present, advances it one deterministic tick via
+/// `EioLiveState.tick_server` (`eio_step_server_tick`), and saves it back.
+/// Returns `live.state.tick` (or `marrow.Core.tick()` when no world blob exists yet).
+pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
+    let host_tick: u64 = marrow.Core.tick()
+    if !ehk_world_blob_exists() {
+        return host_tick
+    }
+    let live: EioLiveState = EioLiveState.new()
+    if !EioLiveState.load_world_state(mut live) {
+        return host_tick
+    }
+    EioLiveState.tick_server(mut live)
+    let next_tick: u64 = live.state.tick
+    let _: bool = EioLiveState.save_world_state(mut live)
+    next_tick
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_HUD_2D`.
+/// Reads the viewport size from `marrow.UiV2`, restores the active screen session from
+/// `EIO_SAVE_KEY_ACTIVE_SESSION` when open, renders it through `EioLiveState.render_hud`,
+/// and persists updated state back to `marrow.Save`. Returns the `(width, height)` viewport.
+pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let (vp_w, vp_h): (f32, f32) = marrow.UiV2.viewport()
+    let .Some(sess) = ehk_read_active_session() else {
+        return (vp_w, vp_h)
+    }
+    let live: EioLiveState = ehk_load_or_new_live()
+    live.state.dark = marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "0") == "1"
+    if !eio_live_open_screen(
+        mut live.host,
+        mut live.state,
+        sess.player_id,
+        sess.screen_id,
+        sess.dim,
+        sess.x,
+        sess.y,
+        sess.z,
+    ) {
+        ehk_clear_active_session()
+        return (vp_w, vp_h)
+    }
+
+    let (prev_keys, yeta_mask): (u8, u8) = ehk_read_client_input()
+    let lmb_down: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
+    let lmb_clicked: bool = lmb_down && (prev_keys & EHK_KEY_BIT_LMB) == 0u8
+    let next_keys: u8 = if lmb_down {
+        prev_keys | EHK_KEY_BIT_LMB
+    } else {
+        prev_keys & (EHK_KEY_BIT_ESC | EHK_KEY_BIT_YETA)
+    }
+    ehk_write_client_input(next_keys, yeta_mask)
+
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let scroll: f32 = marrow.Input.scroll_delta()
+    let iw: i32 = if vp_w > 0.0f32 && std.f32.is_finite(vp_w) { vp_w.to_i32() } else { 0i32 }
+    let ih: i32 = if vp_h > 0.0f32 && std.f32.is_finite(vp_h) { vp_h.to_i32() } else { 0i32 }
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, iw, ih, 1.0f32, mx, my, lmb_down, lmb_clicked, scroll)
+    let rendered: bool = EioLiveState.render_hud(mut live, mut ctx, iw, ih)
+    ui.assemble_layers(mut ctx)
+    if rendered {
+        if live.host.last_ext_event.close_requested {
+            ehk_clear_active_session()
+        }
+        let _: bool = EioLiveState.save_world_state(mut live)
+    }
+    (vp_w, vp_h)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_PLAYER_LEAVE`.
+/// Evicts the staged departing player's active screen session when present.
+pub fn on_player_leave() -> bool needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let raw: [u8; 16] = [0u8; 16]
+    if marrow.Save.load_blob(EIO_SAVE_KEY_PLAYER_EVENT, mut raw) < EIO_PLAYER_EVENT_BYTES.to_i64() {
+        return false
+    }
+    let .Some(ev) = eio_decode_player_event(raw) else {
+        return false
+    }
+    if ev.op != EIO_PLAYER_OP_LEAVE {
+        return false
+    }
+    ehk_clear_blob(EIO_SAVE_KEY_PLAYER_EVENT)
+    let .Some(sess) = ehk_read_active_session() else {
+        return false
+    }
+    if sess.player_id == ev.player_id || ev.player_id == 0u64 {
+        ehk_clear_active_session()
+        return true
+    }
+    false
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_NET_C2S`.
+/// Drains queued packets on `EIO_CHANNEL_C2S`, validates and applies each via
+/// `decode_eio_c2s` and `apply_eio_c2s`, updates the persisted screen revision,
+/// and saves modified world state back to `marrow.Save`.
+pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.Net, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let ch: u64 = eio_c2s_channel_hash()
+    let buf: [u8; 152] = [0u8; 152]
+    let .Some((first_sender, first_len)) = marrow.Net.recv(ch, mut buf) else {
+        return 0u32
+    }
+    if !ehk_world_blob_exists() {
+        return 0u32
+    }
+    let live: EioLiveState = EioLiveState.new()
+    if !EioLiveState.load_world_state(mut live) {
+        return 0u32
+    }
+    let accepted: u32 = 0u32
+    let any_changed: bool = false
+    let cur_sender: u32 = first_sender
+    let cur_len: u32 = first_len
+    loop {
+        if cur_len > 0u32 && cur_len.to_u64() <= EIO_C2S_MAX_BYTES {
+            let dec: Result<EioC2sPacket, EioNetError> = try decode_eio_c2s(buf[0u64..cur_len.to_u64()])
+            if dec is .Ok(pkt) {
+                let (sender_ctx, rev): (EioSenderContext, u32) = ehk_read_sender_ctx(cur_sender, 1u32)
+                let app: Result<EioC2sOutcome, EioNetError> = try apply_eio_c2s(
+                    mut live.state,
+                    pkt,
+                    sender_ctx,
+                    mut rev,
+                )
+                if app is .Ok(outcome) {
+                    accepted += 1u32
+                    if outcome.changed {
+                        any_changed = true
+                    }
+                    if ehk_read_active_session() is .Some(sess) {
+                        let updated: EioActiveSessionRecord = sess
+                        updated.screen_rev = outcome.new_screen_rev
+                        ehk_write_active_session(updated)
+                    }
+                }
+            }
+        }
+        match marrow.Net.recv(ch, mut buf) {
+            .Some((next_sender, next_len)) => {
+                cur_sender = next_sender
+                cur_len = next_len
+            },
+            .None => break,
+        }
+    }
+    if any_changed {
+        let _: bool = EioLiveState.save_world_state(mut live)
+    }
+    accepted
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_NET_S2C`.
+/// Drains queued synchronization frames on `EIO_CHANNEL_S2C` and caches the newest
+/// non-empty payload under `EIO_SAVE_KEY_CLIENT_SYNC`.
+pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let ch: u64 = eio_s2c_channel_hash()
+    let buf: Vec<u8> = Vec.filled<u8>(EHK_S2C_MAX_BYTES, 0u8)
+    let .Some((_, first_len)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else {
+        return false
+    }
+    let last_len: u64 = 0u64
+    let latest: Vec<u8> = Vec.filled<u8>(EHK_S2C_MAX_BYTES, 0u8)
+    let cur_len: u32 = first_len
+    loop {
+        if cur_len > 0u32 && cur_len.to_u64() <= EHK_S2C_MAX_BYTES {
+            let n: u64 = cur_len.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                latest[i] = buf[i]
+                i += 1u64
+            }
+            last_len = n
+        }
+        match marrow.Net.recv(ch, mut buf.view_of_mut()) {
+            .Some((_, next_len)) => {
+                cur_len = next_len
+            },
+            .None => break,
+        }
+    }
+    if last_len == 0u64 {
+        return false
+    }
+    marrow.Save.save_blob(EIO_SAVE_KEY_CLIENT_SYNC, latest.view_of()[0u64..last_len])
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_BLOCK_PLACE`.
+/// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_PLACE`), delegates to
+/// `EioLiveState.place_block`, and persists updated state to `marrow.Save`.
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_PLACE) else {
+        return false
+    }
+    ehk_clear_blob(EIO_SAVE_KEY_BLOCK_EVENT)
+    let live: EioLiveState = ehk_load_or_new_live()
+    let ok: bool = EioLiveState.place_block(mut live, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+    if !ok && eio_conduit_from_item_hash(ev.block_hash).is_some() {
+        let cout: EioInteractOutcome = eio_place_conduit_at(mut live.state, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+        if cout.dirty_bundle || cout.handled {
+            live.dirty = true
+            ok = true
+        }
+    }
+    if ok {
+        marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
+        let _: bool = EioLiveState.save_world_state(mut live)
+    }
+    ok
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_BLOCK_BREAK`.
+/// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_BREAK`), delegates to
+/// `EioLiveState.break_block`, spawns lossless drops via `marrow.WorldWrite.drop_item`,
+/// clears any evicted active screen session, and persists updated state.
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_BREAK) else {
+        return false
+    }
+    ehk_clear_blob(EIO_SAVE_KEY_BLOCK_EVENT)
+    if !ehk_world_blob_exists() {
+        return false
+    }
+    let live: EioLiveState = EioLiveState.new()
+    if !EioLiveState.load_world_state(mut live) {
+        return false
+    }
+    let (drops, evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut live, ev.dim, ev.x, ev.y, ev.z)
+    let pos: marrow.Vec3d = marrow.Vec3d {
+        x: ev.x.to_f64() + 0.5f64,
+        y: ev.y.to_f64() + 0.5f64,
+        z: ev.z.to_f64() + 0.5f64,
+    }
+    let di: u64 = 0u64
+    while di < drops.len() {
+        let (kbits, cnt): (u64, i32) = drops[di]
+        if kbits != 0u64 && cnt > 0i32 {
+            let stack: resource.ResourceStack = resource.ResourceStack {
+                key: resource.key_from_bits(kbits),
+                amount: cnt.to_i64(),
+            }
+            let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, stack)
+        }
+        di += 1u64
+    }
+    if ehk_read_active_session() is .Some(sess) {
+        if sess.dim == ev.dim && sess.x == ev.x && sess.y == ev.y && sess.z == ev.z {
+            ehk_clear_active_session()
+        }
+    }
+    if evicted > 0u32 {
+        ehk_clear_active_session()
+    }
+    let broke: bool = drops.len() > 0u64 || evicted > 0u32 || live.dirty
+    if broke {
+        marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
+        let _: bool = EioLiveState.save_world_state(mut live)
+    }
+    broke
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_BLOCK_INTERACT`.
+/// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_INTERACT`), delegates to
+/// `EioLiveState.interact_block`, emits refunds via `marrow.WorldWrite.drop_item`,
+/// notifies `marrow.WorldWrite.open_screen` and persists the active screen session when
+/// opened, and saves modified world state.
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_INTERACT) else {
+        return false
+    }
+    ehk_clear_blob(EIO_SAVE_KEY_BLOCK_EVENT)
+    let live: EioLiveState = ehk_load_or_new_live()
+    let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { 1u64 }
+    let (out, opened): (EioInteractOutcome, Option<u8>) = EioLiveState.interact_block(
+        mut live,
+        pid,
+        ev.player_dim,
+        ev.px,
+        ev.py,
+        ev.pz,
+        ev.dim,
+        ev.x,
+        ev.y,
+        ev.z,
+        ev.block_hash,
+        ev.held_item_hash,
+        ev.clicked_face,
+        ev.sneaking,
+    )
+    if out.drop_item_key != 0u64 && out.drop_count > 0i32 {
+        let pos: marrow.Vec3d = marrow.Vec3d {
+            x: ev.x.to_f64() + 0.5f64,
+            y: ev.y.to_f64() + 0.5f64,
+            z: ev.z.to_f64() + 0.5f64,
+        }
+        let stack: resource.ResourceStack = resource.ResourceStack {
+            key: resource.key_from_bits(out.drop_item_key),
+            amount: out.drop_count.to_i64(),
+        }
+        let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, stack)
+    }
+    if opened is .Some(sid) {
+        let next_rev: u32 = match ehk_read_active_session() {
+            .Some(prev) => eio_next_screen_rev(prev.screen_rev),
+            .None => 1u32,
+        }
+        ehk_write_active_session(EioActiveSessionRecord {
+            player_id: pid,
+            dim: ev.dim,
+            x: ev.x,
+            y: ev.y,
+            z: ev.z,
+            screen_rev: next_rev,
+            screen_id: sid,
+            active: true,
+        })
+        let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid.to_u16(), ev.dim, ev.x, ev.y, ev.z)
+    }
+    if out.dirty_bundle {
+        marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
+    }
+    if live.dirty || out.handled {
+        let _: bool = EioLiveState.save_world_state(mut live)
+    }
+    out.handled || opened.is_some()
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_CHUNK_LOAD`.
+/// Marks the staged chunk loaded inside `live.state.conduits` and saves state back.
+pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    ehk_handle_chunk_event(EIO_CHUNK_OP_LOAD, true)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_CHUNK_UNLOAD`.
+/// Marks the staged chunk unloaded inside `live.state.conduits` and saves state back.
+pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    ehk_handle_chunk_event(EIO_CHUNK_OP_UNLOAD, false)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_WORLD_LOAD`.
+/// Validates the stored `WorldSaveEnvelope` via `EioLiveState.load_world_state` and clears
+/// any stale active screen session.
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    ehk_clear_active_session()
+    let live: EioLiveState = EioLiveState.new()
+    EioLiveState.load_world_state(mut live)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_WORLD_SAVE`.
+/// Marks an existing world save blob dirty, or persists an initial `EioLiveState` when
+/// no blob exists yet.
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    if ehk_world_blob_exists() {
+        marrow.Save.mark_dirty()
+        return true
+    }
+    let live: EioLiveState = EioLiveState.new()
+    EioLiveState.save_world_state(mut live)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
+/// Emits camera-relative `marrow.MeshInstance` records for loaded conduit bundles using
+/// `emit_conduit_bundle_instances` and submits them to `marrow.GpuV2.mesh_draw_instanced`.
+/// Returns the number of submitted instances.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    if !ehk_world_blob_exists() {
+        return 0u32
+    }
+    let live: EioLiveState = EioLiveState.new()
+    if !EioLiveState.load_world_state(mut live) {
+        return 0u32
+    }
+    if live.state.conduits.alive_bundles == 0u32 {
+        return 0u32
+    }
+    let cam_raw: [u8; 32] = [0u8; 32]
+    let cam: EioRenderCamera = if marrow.Save.load_blob(EIO_SAVE_KEY_RENDER_CAM, mut cam_raw)
+        >= EIO_RENDER_CAM_BYTES.to_i64()
+    {
+        match eio_decode_render_camera(cam_raw) {
+            .Some(c) => c,
+            .None => EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        }
+    } else {
+        EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    }
+    let (_, yeta_mask): (u8, u8) = ehk_read_client_input()
+    let raw_buf: Vec<u8> = Vec.filled<u8>(EHK_MAX_RENDER_INSTANCES * BUNDLE_INSTANCE_BYTES, 0u8)
+    let written: u32 = emit_conduit_bundle_instances(
+        mut raw_buf.view_of_mut(),
+        live.state.conduits,
+        cam.dim,
+        cam.x,
+        cam.y,
+        cam.z,
+        yeta_mask,
+        yeta_mask != YETA_MASK_ALL,
+    )
+    if written == 0u32 {
+        return 0u32
+    }
+    let insts: Vec<marrow.MeshInstance> = Vec.with_capacity<marrow.MeshInstance>(written.to_u64())
+    let i: u32 = 0u32
+    while i < written {
+        if read_bundle_mesh_instance_le(raw_buf.view_of(), i.to_u64() * BUNDLE_INSTANCE_BYTES)
+            is .Some(mi)
+        {
+            insts.push(mi)
+        }
+        i += 1u32
+    }
+    if insts.len() == 0u64 {
+        return 0u32
+    }
+    let mesh_id: u32 = marrow.GpuV2.mesh_register(content.id_hash_full("enderio:block/conduit_bundle"))
+    if mesh_id == 0u32 {
+        return 0u32
+    }
+    marrow.GpuV2.mesh_draw_instanced(mesh_id, insts.view_of())
+    insts.len().to_u32()
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_ITEM_ACTION`.
+/// Consumes a staged `EioItemActionEvent`, dispatches Dark Steel Night Vision or Glider
+/// toggles via `on_darksteel_item_action`, and persists updated toggle state.
+/// Returns `DS_ACTION_SUCCESS` when handled, or `DS_ACTION_PASS` when idle or unequipped.
+pub fn on_item_action() -> u16 needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let raw: [u8; 16] = [0u8; 16]
+    if marrow.Save.load_blob(EIO_SAVE_KEY_ITEM_EVENT, mut raw) < EIO_ITEM_EVENT_BYTES.to_i64() {
+        return DS_ACTION_PASS
+    }
+    let .Some(ev) = eio_decode_item_event(raw) else {
+        return DS_ACTION_PASS
+    }
+    ehk_clear_blob(EIO_SAVE_KEY_ITEM_EVENT)
+    let helm: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+    if (ev.flags & EIO_ITEM_FLAG_HELM_NV) != 0u8 {
+        DarkSteelItem.set_upgrade(mut helm, UPG_EMPOWERED, 1u8)
+        DarkSteelItem.set_upgrade(mut helm, UPG_NIGHT_VISION, 1u8)
+        if (ev.flags & EIO_ITEM_FLAG_HELM_POWERED) != 0u8 {
+            let _: i64 = DarkSteelItem.charge(mut helm, 5_000i64)
+        }
+    }
+    let chest: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+    if (ev.flags & EIO_ITEM_FLAG_CHEST_GLIDER) != 0u8 {
+        DarkSteelItem.set_upgrade(mut chest, UPG_GLIDER, 1u8)
+    }
+    let toggle: DarkSteelToggleState = ehk_read_ds_toggle(ev.player_id)
+    let rc: u16 = on_darksteel_item_action(ev.action_kind, mut toggle, helm, chest)
+    if rc == DS_ACTION_SUCCESS {
+        ehk_write_ds_toggle(ev.player_id, toggle)
+    }
+    rc
 }
