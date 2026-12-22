@@ -59,22 +59,24 @@
 
 ## A mod in 12 lines
 
-Marrow mods are written in **Blood**, where every required service is declared directly on the function signature. This mod prints your coordinates when you press `F6` and asks only for `marrow.Host`:
+Marrow mods are written in **Blood**, where every required service is declared directly on the function signature. This mod sends your coordinates to chat when you press `F6`, asking only for `marrow.Core`, `marrow.Input`, and `marrow.WorldRead`:
 
 ```blood
 namespace whereami
 
-pub fn on_client_tick() needs { marrow.Host } {
-    if !marrow.Host.tapped(marrow.KEY_F6) {
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead } {
+    if !marrow.Input.key_just_pressed(marrow.KEY_F6) {
         return
     }
-    let pos: marrow.Vec3d = marrow.Host.pos()
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos()
     let x: i64 = std.f64.floor(pos.x).to_i64()
     let y: i64 = std.f64.floor(pos.y).to_i64()
     let z: i64 = std.f64.floor(pos.z).to_i64()
-    marrow.Host.cmd("/say At ${x}, ${y}, ${z}")
+    let _: bool = marrow.Core.send_chat("At ${x}, ${y}, ${z}")
 }
 ```
+
+SDK v2 splits host access across **11** capability-scoped services under `marrow`: `Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, and `DataV2`.
 
 ## Honest status
 
@@ -134,7 +136,10 @@ The single `cli` binary exposes **41** commands (with **800/800** property check
 
 ## Quick start
 
-Requires Git, the Blood toolchain (`0.0.12` on Windows x64 or `0.0.13` on Linux x64 / macOS arm64; see [`site/docs/specs/MARROW_ARCHITECTURE.md`](site/docs/specs/MARROW_ARCHITECTURE.md)), JDK 25 (plus optional JRE 8 to run Java 8 tests locally), and a C11 compiler (to build the native runtime library).
+Requires Git, the [Blood](https://blood-lang.org/) toolchain ([`anomalyco/blood`](https://github.com/anomalyco/blood)), a JDK, and a C11 compiler (to build the native runtime library):
+
+- **Blood toolchain:** `v0.0.19` is the first public release on [`anomalyco/blood`](https://github.com/anomalyco/blood) (Windows prebuilt release binaries are not yet attached to `v0.0.19`). Compatibility with `0.0.19` is in progress while upgrading from `0.0.12` (Windows x64) / `0.0.13` (Linux x64, macOS arm64); check the current branch, [CI](.github/workflows/ci.yml), or [`site/docs/specs/MARROW_ARCHITECTURE.md`](site/docs/specs/MARROW_ARCHITECTURE.md) for the pinned version.
+- **JDK:** `host/src/build-core.sh` / `.ps1` builds with **JDK 25** (full multi-release FFM + JNI JAR; optional JRE 8 runs Java 8 tests locally) or **JDK 8-24** (JNI-only JAR; pass `--jni-only` / `-JniOnly` or `MARROW_JNI_ONLY=1` to force it).
 
 You can build from a local checkout below, or use [`site/public/install.ps1`](site/public/install.ps1) (Windows) / [`site/public/install.sh`](site/public/install.sh) (macOS/Linux) to install `marrow`, the SDK workspace tree, and built runtime/agent artifacts.
 
@@ -145,7 +150,7 @@ blood --db /tmp/marrow-db build runtime --cdylib --opt=2 -o packages/runtime/bui
 ./host/src/build-core.sh                 # .\host\src\build-core.ps1 on Windows
 marrow build-host                        # build standalone Java host JARs
 
-# 2. Install the SDK, scaffold, test, compile-fuse, inspect, and watch a mod
+# 2. Install the SDK (includes kit_vanilla and deps; add --full for kit_studio), scaffold, test, fuse, and watch a mod
 marrow sdk install
 marrow new whereami
 marrow test whereami
