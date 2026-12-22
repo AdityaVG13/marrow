@@ -49,6 +49,8 @@ export interface DemoSpec {
   poster?: string;
   alt?: string;
   pending?: boolean;
+  /** When true, exposes a sound toggle for clips containing an audio track. */
+  hasAudio?: boolean;
   /** Exact CLI command shown in the pending slot or copy bar. */
   command: string;
   /** Compare-mode properties. */

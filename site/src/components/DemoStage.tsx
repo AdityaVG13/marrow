@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DemoPane, DemoSpec } from "../data/docsTypes";
-import { IconCamera, IconFilm, IconPause, IconPlay } from "./Icons";
+import { IconCamera, IconFilm, IconPause, IconPlay, IconVolume, IconVolumeOff } from "./Icons";
 import { CopyButton } from "./Primitives";
 
 function resolveSrc(item?: { src?: string; videoSrc?: string; imgSrc?: string }): string | undefined {
@@ -56,6 +56,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
   const leftRef = useRef<HTMLVideoElement | null>(null);
   const rightRef = useRef<HTMLVideoElement | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(true);
   const [elapsed, setElapsed] = useState(0);
 
   const badge =
@@ -133,6 +134,21 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
             ) : (
               <span className="demo-bar-title">{demo.label ?? "Before & after"}</span>
             )}
+            {isVideo && demo.hasAudio && (
+              <button
+                type="button"
+                className="demo-play-btn"
+                onClick={() => {
+                  const next = !muted;
+                  setMuted(next);
+                  if (leftRef.current) leftRef.current.muted = next;
+                  if (rightRef.current) rightRef.current.muted = next;
+                }}
+                aria-label={muted ? "Unmute clips" : "Mute clips"}
+              >
+                {muted ? <IconVolumeOff size={12} /> : <IconVolume size={12} />}
+              </button>
+            )}
             {isVideo && <span className="demo-time tnum">{formatTime(elapsed)}</span>}
           </div>
           <span className="demo-badge tnum" title={seedTitle(demo.seed)}>
@@ -146,7 +162,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
               {isPending ? (
                 <PendingSlot kind={demo.kind} label={before.label} />
               ) : demo.kind === "video" ? (
-                <video ref={leftRef} src={beforeSrc} poster={before.poster} width={1280} height={720} playsInline muted loop preload="metadata" />
+                <video ref={leftRef} src={beforeSrc} poster={before.poster} width={1280} height={720} playsInline muted={muted} loop preload="metadata" />
               ) : (
                 <img src={beforeSrc} alt={before.alt ?? before.label} width={1280} height={720} loading="lazy" />
               )}
@@ -162,7 +178,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
               {isPending ? (
                 <PendingSlot kind={demo.kind} label={after.label} />
               ) : demo.kind === "video" ? (
-                <video ref={rightRef} src={afterSrc} poster={after.poster} width={1280} height={720} playsInline muted loop preload="metadata" />
+                <video ref={rightRef} src={afterSrc} poster={after.poster} width={1280} height={720} playsInline muted={muted} loop preload="metadata" />
               ) : (
                 <img src={afterSrc} alt={after.alt ?? after.label} width={1280} height={720} loading="lazy" />
               )}
@@ -206,7 +222,7 @@ export function DemoStage({ demo }: { demo: DemoSpec }) {
           {isPending ? (
             <PendingSlot kind={demo.kind} label={label} />
           ) : demo.kind === "video" ? (
-            <video src={mediaSrc} poster={demo.poster} width={1280} height={720} controls playsInline muted loop preload="metadata" />
+            <video src={mediaSrc} poster={demo.poster} width={1280} height={720} controls playsInline muted={muted} loop preload="metadata" />
           ) : (
             <img src={mediaSrc} alt={demo.alt ?? label} width={1280} height={720} loading="lazy" />
           )}

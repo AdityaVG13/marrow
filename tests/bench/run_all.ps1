@@ -17,6 +17,7 @@ param(
     [switch]$SkipMarrow,
     [switch]$AllPrism,
     [int]$ModCount = 200,
+    [int]$BenchRuns = 3,
     [string]$ReceiptsDir = "",
     [string]$MarrowBin = ""
 )
@@ -97,19 +98,225 @@ if (-not $SkipGen) {
     Write-Host "[4/5] Skipping synthetic pack generation (-SkipGen)." -ForegroundColor DarkGray
 }
 
+function Get-MedianValue([double[]]$values) {
+    $sorted = @($values | Sort-Object)
+    return $sorted[[math]::Floor($sorted.Count / 2)]
+}
+
+function Get-PortableArtifactPath([string]$fullPath, [string]$repoRoot) {
+    if (-not $fullPath) { return $null }
+    $norm = [System.IO.Path]::GetFullPath($fullPath)
+    $normRepo = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+    if ($norm.StartsWith($normRepo + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $norm.Substring($normRepo.Length + 1).Replace('\', '/')
+    }
+    $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    if ($homeDir) {
+        $normHome = [System.IO.Path]::GetFullPath($homeDir).TrimEnd('\', '/')
+        if ($norm.StartsWith($normHome + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return "~/" + $norm.Substring($normHome.Length + 1).Replace('\', '/')
+        }
+    }
+    return Split-Path -Leaf $norm
+}
+
+function Resolve-ArtifactDiskPath([string]$storedPath, [string]$repoRoot) {
+    if (-not $storedPath) { return $null }
+    if ($storedPath.StartsWith("~/")) {
+        $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+        if (-not $homeDir) { return $null }
+        return Join-Path $homeDir ($storedPath.Substring(2).Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+    }
+    if ([System.IO.Path]::IsPathRooted($storedPath)) { return $storedPath }
+    return Join-Path $repoRoot ($storedPath.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+}
+
+function Write-Utf8NoBom([string]$path, [string]$text) {
+    [System.IO.File]::WriteAllText($path, $text, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Update-BundleHashes([string]$bundlePath, [string]$repoRoot, [string]$repoHead) {
+    if (-not (Test-Path $bundlePath)) { return }
+    $bunObj = Get-Content $bundlePath -Raw | ConvertFrom-Json
+    if ($repoHead) {
+        $bunObj | Add-Member -NotePropertyName "repo_head" -NotePropertyValue $repoHead -Force
+    }
+    foreach ($key in @("marrow_dll", "libmarrow_dylib", "marrow_exe", "marrow_bridge_jar", "marrow_agent_jar", "pack_clot")) {
+        $entry = $bunObj.marrow_artifacts.$key
+        if ($entry -and $entry.status -eq "measured" -and $entry.path) {
+            $diskPath = Resolve-ArtifactDiskPath $entry.path $repoRoot
+            if ($diskPath -and (Test-Path $diskPath)) {
+                $hash = (Get-FileHash -Algorithm SHA256 $diskPath).Hash.ToLowerInvariant()
+                $entry | Add-Member -NotePropertyName "sha256" -NotePropertyValue $hash -Force
+            }
+        }
+    }
+    Write-Utf8NoBom $bundlePath (($bunObj | ConvertTo-Json -Depth 16) + "`n")
+}
+
+function Merge-Marrow200Receipt([string]$outPath, [object[]]$rawRuns, [string]$repoHead, [string]$marrowExe, [string]$repoRoot) {
+    $existing = if (Test-Path $outPath) { Get-Content $outPath -Raw | ConvertFrom-Json } else { $null }
+    $indexed = for ($idx = 0; $idx -lt $rawRuns.Count; $idx++) {
+        [PSCustomObject]@{ idx = $idx; avg = [double]$rawRuns[$idx].siphon_10k_soa.avg_us_per_tick }
+    }
+    $ordered = @($indexed | Sort-Object avg, idx)
+    $medianIdx = $ordered[[math]::Floor($ordered.Count / 2)].idx
+    $primary = $rawRuns[$medianIdx]
+    $sp = $primary.synthetic_pack_200
+    $exeItem = if ($marrowExe -and (Test-Path $marrowExe)) { Get-Item $marrowExe } else { $null }
+    $exeSha = if ($exeItem) { (Get-FileHash -Algorithm SHA256 $exeItem.FullName).Hash.ToLowerInvariant() } else { $null }
+    $arch = if ($existing -and $existing.host -and $existing.host.arch) { $existing.host.arch } else { "x64" }
+    $toolchain = if ($existing -and $existing.toolchain_baselines) { $existing.toolchain_baselines } else { $null }
+
+    $runList = @()
+    for ($idx = 0; $idx -lt $rawRuns.Count; $idx++) {
+        $rr = $rawRuns[$idx]
+        $runList += [ordered]@{
+            run = $idx + 1
+            seed = $rr.seed
+            synthetic_pack_200 = $rr.synthetic_pack_200
+            siphon_10k_soa = $rr.siphon_10k_soa
+            trigram_1k = $rr.trigram_1k
+        }
+    }
+
+    $allParity = ($rawRuns | Where-Object { $_.siphon_10k_soa.parity_verified -ne $true }).Count -eq 0
+    $medianStats = [ordered]@{
+        fuse_cold_ms = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.fuse_cold_ms })
+        clot_mmap_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_mmap_us })
+        clot_mmap_warm_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_mmap_warm_us })
+        clot_verify_header_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_verify_header_us })
+        clot_verify_blake3_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_verify_blake3_us })
+        cold_boot_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.cold_boot_us })
+        warm_boot_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.warm_boot_us })
+        asset_lookup_ns = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.asset_lookup_ns })
+        avg_us_per_tick = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.avg_us_per_tick })
+        p50_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.p50_us })
+        p95_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.p95_us })
+        p99_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.p99_us })
+        min_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.min_us })
+        max_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.max_us })
+        nodes_per_sec = [int64](Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.nodes_per_sec }))
+        trigram_build_us = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.trigram_1k.build_us })
+        trigram_ns_per_query = Get-MedianValue @($rawRuns | ForEach-Object { [double]$_.trigram_1k.ns_per_query })
+    }
+    $bestStats = [ordered]@{
+        fuse_cold_ms = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.fuse_cold_ms } | Measure-Object -Minimum).Minimum
+        clot_mmap_us = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_mmap_us } | Measure-Object -Minimum).Minimum
+        clot_mmap_warm_us = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_mmap_warm_us } | Measure-Object -Minimum).Minimum
+        clot_verify_header_us = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_verify_header_us } | Measure-Object -Minimum).Minimum
+        clot_verify_blake3_us = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.clot_verify_blake3_us } | Measure-Object -Minimum).Minimum
+        cold_boot_us = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.cold_boot_us } | Measure-Object -Minimum).Minimum
+        warm_boot_us = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.warm_boot_us } | Measure-Object -Minimum).Minimum
+        asset_lookup_ns = ($rawRuns | ForEach-Object { [double]$_.synthetic_pack_200.asset_lookup_ns } | Measure-Object -Minimum).Minimum
+        avg_us_per_tick = ($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.avg_us_per_tick } | Measure-Object -Minimum).Minimum
+        p50_us = ($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.p50_us } | Measure-Object -Minimum).Minimum
+        p95_us = ($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.p95_us } | Measure-Object -Minimum).Minimum
+        p99_us = ($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.p99_us } | Measure-Object -Minimum).Minimum
+        min_us = ($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.min_us } | Measure-Object -Minimum).Minimum
+        max_us = ($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.max_us } | Measure-Object -Minimum).Minimum
+        nodes_per_sec = [int64](($rawRuns | ForEach-Object { [double]$_.siphon_10k_soa.nodes_per_sec } | Measure-Object -Maximum).Maximum)
+        trigram_build_us = ($rawRuns | ForEach-Object { [double]$_.trigram_1k.build_us } | Measure-Object -Minimum).Minimum
+        trigram_ns_per_query = ($rawRuns | ForEach-Object { [double]$_.trigram_1k.ns_per_query } | Measure-Object -Minimum).Minimum
+    }
+
+    $merged = [ordered]@{
+        schema_version = "marrow.receipt/1"
+        receipt_type = "marrow_200mod"
+        generated_at = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+        generator = "marrow bench"
+        repo_head = $repoHead
+        seed = $primary.seed
+        host = [ordered]@{
+            platform = $primary.host.platform
+            arch = $arch
+            cli_version = $primary.host.cli_version
+        }
+        marrow_cli = [ordered]@{
+            version = $primary.host.cli_version
+            path = Get-PortableArtifactPath $marrowExe $repoRoot
+            bytes = if ($exeItem) { $exeItem.Length } else { $null }
+            sha256 = $exeSha
+        }
+        notes = @(
+            "toolchain_baselines holds verified pre-Wave-1 spike measurements on adais (blood 0.0.12).",
+            ("Measured across {0} consecutive run(s) of marrow bench --mods {1} --nodes 10000 --ticks 1000 --json." -f $rawRuns.Count, $sp.mod_count),
+            ("Top-level synthetic_pack_200, siphon_10k_soa, and trigram_1k record run {0} (median by siphon_10k_soa.avg_us_per_tick); trial_summary holds per-metric median and best." -f ($medianIdx + 1)),
+            "fuse_incremental_ms, dll_bytes (per-pack fused DLL), and dispatch_200_mods_ns are not emitted by marrow bench and remain null."
+        )
+        toolchain_baselines = $toolchain
+        synthetic_pack_200 = [ordered]@{
+            status = $sp.status
+            mod_count = $sp.mod_count
+            asset_count = $sp.asset_count
+            breakdown = $sp.breakdown
+            max_dag_depth = $sp.max_dag_depth
+            fuse_cold_ms = $sp.fuse_cold_ms
+            fuse_incremental_ms = $null
+            fuse_parse_us = $sp.fuse_parse_us
+            fuse_solve_us = $sp.fuse_solve_us
+            fuse_build_us = $sp.fuse_build_us
+            fuse_codegen_us = $sp.fuse_codegen_us
+            clot_bytes = $sp.clot_bytes
+            clot_mmap_us = $sp.clot_mmap_us
+            clot_mmap_warm_us = $sp.clot_mmap_warm_us
+            clot_verify_header_us = $sp.clot_verify_header_us
+            clot_verify_blake3_us = $sp.clot_verify_blake3_us
+            dll_bytes = $null
+            dispatch_200_mods_ns = $null
+            cold_boot_us = $sp.cold_boot_us
+            warm_boot_us = $sp.warm_boot_us
+            asset_lookup_iters = $sp.asset_lookup_iters
+            asset_lookup_hits = $sp.asset_lookup_hits
+            asset_lookup_bytes = $sp.asset_lookup_bytes
+            asset_lookup_ns = $sp.asset_lookup_ns
+        }
+        siphon_10k_soa = $primary.siphon_10k_soa
+        trigram_1k = $primary.trigram_1k
+        trial_summary = [ordered]@{
+            sample_count = $rawRuns.Count
+            primary_selection = "median_run_by_avg_us_per_tick"
+            primary_run_index = $medianIdx + 1
+            all_runs_parity_verified = $allParity
+            median = $medianStats
+            best = $bestStats
+        }
+        runs = $runList
+    }
+    Write-Utf8NoBom $outPath (($merged | ConvertTo-Json -Depth 16) + "`n")
+}
+
 # 5. Run marrow bench once compiled
 if (-not $SkipMarrow -and $MarrowExe) {
-    Write-Host "[5/5] Running marrow bench --mods $ModCount..." -ForegroundColor Yellow
+    $runCount = [math]::Max(1, $BenchRuns)
+    Write-Host "[5/5] Running marrow bench --mods $ModCount --nodes 10000 --ticks 1000 ($runCount run(s))..." -ForegroundColor Yellow
     $m200Out = Join-Path $ReceiptsDir "marrow_200mod.json"
-    & $MarrowExe bench --mods $ModCount --pack-dir $SynthDir --out $m200Out
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "marrow bench exited with $LASTEXITCODE; leaving existing marrow_200mod.json untouched."
-    } else {
-        # Refresh bundle_sizes.json with newly built marrow.dll / pack.clot sizes
+    $benchArgs = @("bench", "--mods", "$ModCount", "--nodes", "10000", "--ticks", "1000", "--json")
+    if (-not $SkipGen -and (Test-Path $SynthDir)) {
+        $benchArgs += @("--pack-dir", $SynthDir)
+    }
+    $collected = @()
+    $benchFailed = $false
+    for ($r = 1; $r -le $runCount; $r++) {
+        $jsonOut = (& $MarrowExe @benchArgs) -join "`n"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "marrow bench run $r exited with $LASTEXITCODE; leaving existing marrow_200mod.json untouched."
+            $benchFailed = $true
+            break
+        }
+        $collected += ($jsonOut | ConvertFrom-Json)
+    }
+    if (-not $benchFailed -and $collected.Count -gt 0) {
+        $repoHead = (git -C $RepoRoot rev-parse HEAD 2>$null)
+        if ($LASTEXITCODE -ne 0) { $repoHead = $null } else { $repoHead = "$repoHead".Trim() }
+        # Refresh bundle_sizes.json with newly built marrow.dll / pack.clot sizes, then restore SHA-256 and merged marrow_200mod fields
         & $BunExe (Join-Path $BenchDir "extract_baselines.ts") --out $ReceiptsDir --preserve-marrow
+        if ($LASTEXITCODE -ne 0) { throw "extract_baselines.ts failed ($LASTEXITCODE)" }
+        Update-BundleHashes (Join-Path $ReceiptsDir "bundle_sizes.json") $RepoRoot $repoHead
+        Merge-Marrow200Receipt $m200Out $collected $repoHead $MarrowExe $RepoRoot
     }
 } else {
-    Write-Host "[5/5] marrow.exe not yet built (or -SkipMarrow); marrow_200mod.json stays status=pending_fuse." -ForegroundColor DarkGray
+    Write-Host "[5/5] marrow.exe not yet built (or -SkipMarrow); keeping existing marrow_200mod.json." -ForegroundColor DarkGray
 }
 
 # 6. Print clean Markdown summary from JSON receipts
@@ -217,8 +424,9 @@ if ($jbe) {
         $dr.avg_us_per_tick, $dr.p95_us, (Fmt-MiB $dr.bytes_allocated), $dr.bytes_allocated_per_tick, $dr.nodes_per_sec)
     if ($m200 -and $m200.siphon_10k_soa.status -eq "measured") {
         $ss = $m200.siphon_10k_soa
-        Write-Host ("| Marrow siphon SoA (Blood) | {0:F2} | {1:F2} | {2} B | {3:N0} | measured |" -f `
-            $ss.avg_us_per_tick, $ss.p95_us, $ss.bytes_allocated, $ss.nodes_per_sec)
+        $st = if ($ss.parity_verified -eq $true) { "measured (parity ok)" } elseif ($ss.parity_verified -eq $false) { "measured (parity FAIL)" } else { "measured" }
+        Write-Host ("| Marrow siphon SoA (Blood) | {0:F2} | {1:F2} | {2} B | {3:N0} | {4} |" -f `
+            $ss.avg_us_per_tick, $ss.p95_us, $ss.bytes_allocated, $ss.nodes_per_sec, $st)
     } else {
         Write-Host "| Marrow siphon SoA (Blood) | - | - | - | - | pending_fuse |"
     }
@@ -247,6 +455,8 @@ if ($bun) {
         (Fmt-KiB $bun.shader_packs_top30.bloodstream_shaders_30_zip_bytes), $bun.shader_packs_top30.ratio_modrinth_zip_vs_bloodstream_zip)
     Write-Host ("| Marrow runtime core (dll + bridge + agent) | {0} | {1} |" -f `
         (Fmt-MiB $bun.marrow_artifacts.runtime_core_win_bytes), $(if ($bun.marrow_artifacts.runtime_core_win_bytes) { "measured" } else { "pending_build" }))
+    Write-Host ("| Marrow CLI (marrow.exe) | {0} | {1} |" -f `
+        (Fmt-MiB $bun.marrow_artifacts.marrow_exe.bytes), $bun.marrow_artifacts.marrow_exe.status)
     Write-Host ("| Marrow pack.clot | {0} | {1} |" -f `
         (Fmt-MiB $bun.marrow_artifacts.pack_clot.bytes), $bun.marrow_artifacts.pack_clot.status)
 }
