@@ -6990,6 +6990,10 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 mcol,
                 mdep,
             )
+            if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) && !mods.bloodstream.pass_rt.ready {
+                // Drop any carried skip-seed flag when the outgoing pack tore down with no replacement.
+                bloodstream.PassGraphRuntime.destroy(mut mods.bloodstream.pass_rt)
+            }
             if !builtin_active(core, 0u32) {
                 rt_flush_shadowed_bloodstream_logs(mut core, mut mods, bh)
             }
@@ -7379,7 +7383,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
         rt_clear_bridge_port_bus()
         rt_reset_live_world_mirror(mut core, bh)
-        discard_chunk_ingest_ring(wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR))
+        // Leave the chunk ingest ring tail intact here: HOOK_WORLD_LOAD fires when loadLevel
+        // returns, after spawn chunks may already be queued; HostCoreRuntime discards stale
+        // prior-world records before loadLevel starts.
         let _tp_act: Option<bool> = rt_gl_aux_terrain_on_world_unload(
             false,
             wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID),
@@ -8733,20 +8739,30 @@ priv fn apply_config_inner(
     if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
         return 0i32
     }
-    let is_bs_cfg_key: bool = key == "bloodstream.zip_pack"
+    let sync_builtin_bs: bool = key == "bloodstream.zip_pack"
         || key == "bloodstream.gbuffers_enabled"
+    let is_bs_cfg_key: bool = sync_builtin_bs
         || key == "bloodstream.pack"
         || key == "pack"
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
     b.config.insert(key, val)
     if is_bs_cfg_key {
         write_terrain_draw_pass_mask(mut core, if core.initialized { core.frame_addr } else { 0u64 }, 0u32)
-        if core.initialized && !builtin_active(core, 0u32) && rt_bloodstream_shader_host_active(core) {
+        if core.initialized && rt_bloodstream_shader_host_active(core) {
+            if builtin_active(core, 0u32) {
+                std.hot.box_put<HostBridge>(bh, move b)
+                if sync_builtin_bs {
+                    provide { RuntimeHost(bh) } {
+                        bloodstream.sync_host_zip_config(mut mods.bloodstream)
+                    }
+                }
+                return 0i32
+            }
             rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
         }
     }
+    std.hot.box_put<HostBridge>(bh, move b)
     0i32
 }
 

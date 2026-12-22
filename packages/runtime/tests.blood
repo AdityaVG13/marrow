@@ -15069,18 +15069,22 @@ test "world_load_discards_chunk_ingest_ring_tail" {
             let head_a: u64 = raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
             assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) < head_a
 
-            // World load discards leftover record 17 with zero GL calls and clears world A from the mirror.
+            // World load clears prior world-A chunks from the mirror with zero GL calls without advancing
+            // the ring tail, preserving unread spawn chunks queued during loadLevel (HostCoreRuntime discards
+            // stale prior-world records before loadLevel begins).
+            let tail_before_wl: u64 = raw_read_u64(ring_addr + wire.RING_OFF_TAIL)
             let gl_wl: u64 = test_w6_mock_call_len(mock)
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
             assert test_w6_mock_call_len(mock) == gl_wl
-            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == head_a
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == tail_before_wl
+            assert raw_read_u64(ring_addr + wire.RING_OFF_HEAD) == head_a
 
             assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
             let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
             assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32)
             assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 15i32, 0i32, 0i32)
-            assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 16i32, 0i32, 0i32)
-            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 16i32 * 16i32, 0i32, 0i32) == 0u32
+            assert world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 16i32, 0i32, 0i32)
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 16i32 * 16i32, 0i32, 0i32) == 116u32
             std.hot.box_put<RuntimeCore>(ch, move c1)
 
             // Fresh world-B record 18 still ingests cleanly on the next tick.
@@ -15088,12 +15092,11 @@ test "world_load_discards_chunk_ingest_ring_tail" {
             assert test_push_ingest_rec(ring_addr, rec_b.view_of())
             assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
             let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            assert !world_mirror.is_section_loaded(c2.world_mirror.chunks, 0i32, 16i32, 0i32, 0i32)
             assert world_mirror.get_block(c2.world_mirror.chunks, 0i32, 17i32 * 16i32, 0i32, 0i32) == 218u32
             std.hot.box_put<RuntimeCore>(ch, move c2)
             assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
 
-            // 3. Unread batch crossing a wrap marker (18 world-A records) is discarded cleanly on world load.
+            // 3. Unread batch crossing a wrap marker (18 spawn records) survives HOOK_WORLD_LOAD and drains in order.
             let near_end: u64 = cap - 16u64
             raw_write_u64(ring_addr + wire.RING_OFF_HEAD, near_end)
             raw_write_u64(ring_addr + wire.RING_OFF_TAIL, near_end)
@@ -15106,14 +15109,15 @@ test "world_load_discards_chunk_ingest_ring_tail" {
             let gl_wrap: u64 = test_w6_mock_call_len(mock)
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
             assert test_w6_mock_call_len(mock) == gl_wrap
-            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == near_end
 
             let rec_c: Vec<u8> = test_build_uniform_ingest_rec(0i32, 70i32, 0i32, 0i32, 401u16, 15u8, 0u8)
             assert test_push_ingest_rec(ring_addr, rec_c.view_of())
             assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
             let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            assert !world_mirror.is_section_loaded(c3.world_mirror.chunks, 0i32, 40i32, 0i32, 0i32)
-            assert !world_mirror.is_section_loaded(c3.world_mirror.chunks, 0i32, 57i32, 0i32, 0i32)
+            assert world_mirror.get_block(c3.world_mirror.chunks, 0i32, 40i32 * 16i32, 0i32, 0i32) == 300u32
+            assert world_mirror.get_block(c3.world_mirror.chunks, 0i32, 57i32 * 16i32, 0i32, 0i32) == 317u32
             assert world_mirror.get_block(c3.world_mirror.chunks, 0i32, 70i32 * 16i32, 0i32, 0i32) == 401u32
             std.hot.box_put<RuntimeCore>(ch, move c3)
 
@@ -15126,6 +15130,112 @@ test "world_load_discards_chunk_ingest_ring_tail" {
             rt_shutdown()
             assert gl_api.mock_gl_is_balanced(mock)
             assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "builtin_bloodstream_apply_config_syncs_zip_pack_and_gbuffers_immediately" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("builtin-bs-cfg-sync")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+            let fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+            let pa_sh: str = path_join(path_join(path_join(dir, "shaderpacks"), "alpha_pack"), "shaders")
+            let pb_sh: str = path_join(path_join(path_join(dir, "shaderpacks"), "beta_pack"), "shaders")
+            std.sys.Fs.make_dir_all(pa_sh)?
+            std.sys.Fs.make_dir_all(pb_sh)?
+            std.sys.Fs.write_atomic(path_join(pa_sh, "gbuffers_terrain.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(pa_sh, "gbuffers_terrain.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(pa_sh, "final.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(pa_sh, "final.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(pb_sh, "gbuffers_terrain.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(pb_sh, "gbuffers_terrain.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(pb_sh, "final.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(pb_sh, "final.fsh"), fsh)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 128u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 72u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_FBO_ID, 12u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_COLOR_TEX, 800u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_DEPTH_TEX, 801u32)
+
+            rt_shutdown()
+            ensure_slots()
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_clr.bloodstream = bloodstream.BloodstreamState.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_clr)
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    bloodstream.PassGraphRuntime.destroy(mut md.bloodstream.pass_rt)
+                    md.bloodstream.pass_rt = bloodstream.PassGraphRuntime.new()
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.pending_zip_pack_id = ""
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert builtin_active(c0, 0u32)
+            maybe_init_gl(mut c0, false)
+            assert c0.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // Sync gbuffers_enabled and zip_pack immediately with built-in bloodstream active (no HOOK_CLIENT_TICK).
+            assert test_set_cfg(0u64, "bloodstream.gbuffers_enabled", "true") == 0i32
+            assert test_set_cfg(0u64, "bloodstream.zip_pack", "alpha_pack") == 0i32
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m1.bloodstream.pass_rt.gbuffers_enabled
+            assert m1.bloodstream.active_zip_pack == .Some(0u32)
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+
+            // Activate alpha_pack on GPU so its gbuffer bridge state exports as enabled.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m2.bloodstream.pass_rt.ready && m2.bloodstream.pass_rt.gbuffer_ready
+            let wire_a: [u8; 124] = rt_encode_shader_state(m2.bloodstream)
+            assert wire_a[wire.SHADER_STATE_OFF_ENABLED] == 1u8
+            assert wire.get_i32_le(wire_a, wire.SHADER_STATE_OFF_GBUFFER_FBO) > 0i32
+            std.hot.box_put<BuiltinMods>(mh, move m2)
+
+            // Switching alpha_pack -> beta_pack updates active_zip_pack and clears exported bridge state immediately.
+            assert test_set_cfg(0u64, "bloodstream.zip_pack", "beta_pack") == 0i32
+            let m3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m3.bloodstream.active_zip_pack == .Some(1u32)
+            assert !m3.bloodstream.pass_rt.gbuffer_ready
+            let wire_b: [u8; 124] = rt_encode_shader_state(m3.bloodstream)
+            assert wire_b[wire.SHADER_STATE_OFF_ENABLED] == 0u8
+            assert wire.get_i32_le(wire_b, wire.SHADER_STATE_OFF_GBUFFER_FBO) == 0i32
+            std.hot.box_put<BuiltinMods>(mh, move m3)
+
+            // If alpha_pack still drew geometry this frame (RT_FLAG_GEOM_DRAWN), beta_pack activation skips seeding.
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "1") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            let m4: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m4.bloodstream.pass_rt.ready
+            assert !m4.bloodstream.pass_rt.last_seeded_color
+            std.hot.box_put<BuiltinMods>(mh, move m4)
+
+            // Toggling gbuffers_enabled off syncs immediately without waiting for HOOK_CLIENT_TICK.
+            assert test_set_cfg(0u64, "bloodstream.gbuffers_enabled", "false") == 0i32
+            let m5: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert !m5.bloodstream.pass_rt.gbuffers_enabled
+            std.hot.box_put<BuiltinMods>(mh, move m5)
         }
     }
 }

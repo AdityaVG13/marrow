@@ -2427,6 +2427,12 @@ pub struct PrStageGate {
     pub lazy_fbo_main: [u32; 16]
     /// Shader-host field `lazy_fbo_alt`.
     pub lazy_fbo_alt: [u32; 16]
+    /// `true` once pre-deferred `.Gbuffers` feedback-avoided targets were copied back this frame.
+    priv pre_def_fb_synced: bool
+    /// `true` once post-deferred `.Gbuffers` feedback-avoided scratch sides were seeded this frame.
+    priv post_def_fb_seeded: bool
+    /// `true` once a post-deferred `.Gbuffers` stage was bound directly via `bind_stage_pass` this frame.
+    priv post_def_gbuf_bound: bool
 }
 
 priv fn pr_stage_gate_new() -> PrStageGate {
@@ -2446,6 +2452,9 @@ priv fn pr_stage_gate_new() -> PrStageGate {
         shadow_mip_flushed: false,
         lazy_fbo_main: [0u32; 16],
         lazy_fbo_alt: [0u32; 16],
+        pre_def_fb_synced: false,
+        post_def_fb_seeded: false,
+        post_def_gbuf_bound: false,
     }
 }
 
@@ -2466,6 +2475,9 @@ priv fn pr_gate_copy(src: PrStageGate) -> PrStageGate {
         shadow_mip_flushed: src.shadow_mip_flushed,
         lazy_fbo_main: src.lazy_fbo_main,
         lazy_fbo_alt: src.lazy_fbo_alt,
+        pre_def_fb_synced: src.pre_def_fb_synced,
+        post_def_fb_seeded: src.post_def_fb_seeded,
+        post_def_gbuf_bound: src.post_def_gbuf_bound,
     }
 }
 
@@ -2516,6 +2528,9 @@ pub fn pr_reset_gate_per_frame(h: u64) {
     g.dirty_mip_alt = 0u16
     g.dirty_mip_shadow = false
     g.shadow_mip_flushed = false
+    g.pre_def_fb_synced = false
+    g.post_def_fb_seeded = false
+    g.post_def_gbuf_bound = false
     g.frame_gen = if g.frame_gen == std.u64.MAX { 0u64 } else { g.frame_gen + 1u64 }
     pr_gate_write(h, g)
 }
@@ -2557,6 +2572,8 @@ priv fn pr_clear_geom_uploaded_frame(mut rt: ShaderPassRuntime) {
 priv fn pr_clear_per_frame_rt_state(mut rt: ShaderPassRuntime, clear_msfu_pending: bool) {
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
+    rt.skip_host_seed_once = false
+    rt.exports_cleared_while_ready = false
     rt.shadow_bound_msfu_epoch = 0u64
     rt.shadow_bound_geom_seq = 0u64
     rt.cu_eval_done_frame = false
@@ -2662,6 +2679,10 @@ pub struct ShaderPassRuntime {
     pub host_shadow_bound: bool
     /// `true` when the host signaled it already bound/rendered `.Gbuffers` this frame.
     pub host_gbuffers_bound: bool
+    /// `true` when `pr_clear_geometry_exports` cleared an active `gbuffer_ready` export set this frame.
+    priv exports_cleared_while_ready: bool
+    /// `true` to skip `seed_from_main_to_slot` once after an outgoing pack drew bypassing `main_color`.
+    priv skip_host_seed_once: bool
     /// Compiled GPU pass descriptors in topological execution order.
     pub passes: Vec<CompiledPassGpu>
     /// Number of passes whose draw-buffer count exceeded `8` MRT slots.
@@ -2859,6 +2880,8 @@ pub fn ShaderPassRuntime.new() -> ShaderPassRuntime {
         last_seeded_depth: false,
         host_shadow_bound: false,
         host_gbuffers_bound: false,
+        exports_cleared_while_ready: false,
+        skip_host_seed_once: false,
         passes: Vec.new<CompiledPassGpu>(),
         truncated_mrt_passes: 0u32,
         last_passes_executed: 0u32,
@@ -2991,6 +3014,7 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
         || rt.pool.gbuffer_fbo != 0u32
         || rt.pool.seed_src_fbo != 0u32
         || rt.stage_gate_handle != 0u64
+    let carry_skip_seed: bool = rt.host_gbuffers_bound || (had_gpu && rt.skip_host_seed_once)
     if had_gpu && gl_api.GlDispatch.ready() {
         if rt.shadow_sampler_pcf != 0u32 || rt.shadow_sampler_raw != 0u32 || rt.passes.len() > 0u64 {
             pr_unbind_shadow_samplers_unchecked(rt)
@@ -3117,6 +3141,8 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
     rt.last_seeded_depth = false
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
+    rt.exports_cleared_while_ready = false
+    rt.skip_host_seed_once = carry_skip_seed
     rt.passes = Vec.new<CompiledPassGpu>()
     rt.truncated_mrt_passes = 0u32
     rt.last_passes_executed = 0u32
@@ -3722,9 +3748,12 @@ priv fn apply_program_bindings(
             if pname == "noisetex" {
                 used_units = used_units | (1u32 << UNIT_NOISETEX)
             } else if reserves_specular_unit && pslot == UNIT_SPECULAR_FALLBACK && pname != "specular" {
-                // Remapped below into a free custom unit.
+                // Remapped below into a canonical unit or a free custom unit.
             } else if pslot < 32u32 {
-                used_units = used_units | (1u32 << pslot)
+                // Do not let linker-eliminated explicit samplers consume custom-unit slots.
+                if pslot < UNIT_CUSTOM_BASE || gl_api.GlDispatch.query_uniform_loc(prog, pname) >= 0i32 {
+                    used_units = used_units | (1u32 << pslot)
+                }
             }
         }
         pre_i += 1u64
@@ -3750,28 +3779,39 @@ priv fn apply_program_bindings(
                 uses_noisetex = true
                 push_cached_sampler(prog, name, UNIT_NOISETEX, false, mut cached_out)
             } else {
-                if reserves_specular_unit && slot == UNIT_SPECULAR_FALLBACK && name != "specular" {
-                    match pr_alloc_free_custom_unit(custom_unit_max, mut used_units) {
-                        .Some(remapped) => {
-                            slot = remapped
-                            stripped[bi].slot = remapped
-                        },
-                        .None => {
-                            return .Err("gbuffer pass '${pass_stage}' cannot bind '${name}' to reserved specular fallback unit ${UNIT_SPECULAR_FALLBACK}; no free custom unit in ${UNIT_CUSTOM_BASE}..=${custom_unit_max}")
-                        },
+                let inactive_custom_slot: bool = slot >= UNIT_CUSTOM_BASE
+                    && slot < 32u32
+                    && gl_api.GlDispatch.query_uniform_loc(prog, name) < 0i32
+                if !inactive_custom_slot {
+                    if reserves_specular_unit && slot == UNIT_SPECULAR_FALLBACK && name != "specular" {
+                        if std_sampler_unit_for_name(name) is .Some(std_unit) && std_unit < 32u32 {
+                            slot = std_unit
+                            stripped[bi].slot = std_unit
+                            used_units = used_units | (1u32 << std_unit)
+                        } else {
+                            match pr_alloc_free_custom_unit(custom_unit_max, mut used_units) {
+                                .Some(remapped) => {
+                                    slot = remapped
+                                    stripped[bi].slot = remapped
+                                },
+                                .None => {
+                                    return .Err("gbuffer pass '${pass_stage}' cannot bind '${name}' to reserved specular fallback unit ${UNIT_SPECULAR_FALLBACK}; no free custom unit in ${UNIT_CUSTOM_BASE}..=${custom_unit_max}")
+                                },
+                            }
+                        }
                     }
+                    if shadowtex_index_for_name(name) is .Some(sidx) {
+                        layout_shadows.push(LayoutShadowUnit {
+                            unit: slot,
+                            shadow_idx: sidx,
+                            is_pcf: is_scmp,
+                        })
+                    }
+                    if find_matching_custom_tex(custom_textures, name, pass_stage, pass_kind) is .Some(ct_idx) {
+                        custom_binds.push((slot, ct_idx))
+                    }
+                    push_cached_sampler(prog, name, slot, is_scmp, mut cached_out)
                 }
-                if shadowtex_index_for_name(name) is .Some(sidx) {
-                    layout_shadows.push(LayoutShadowUnit {
-                        unit: slot,
-                        shadow_idx: sidx,
-                        is_pcf: is_scmp,
-                    })
-                }
-                if find_matching_custom_tex(custom_textures, name, pass_stage, pass_kind) is .Some(ct_idx) {
-                    custom_binds.push((slot, ct_idx))
-                }
-                push_cached_sampler(prog, name, slot, is_scmp, mut cached_out)
             }
         }
         bi += 1u64
@@ -4006,7 +4046,130 @@ priv fn ensure_feedback_alt_targets(mut plan: TargetAllocPlan, passes: Vec<Upgra
 priv fn fail_rt_init(mut rt: ShaderPassRuntime, move diag: StageDiagnostic) -> Result<(), StageDiagnostic> needs { gl_api.GlDispatch } {
     rt.last_error = format_stage_diagnostic(diag)
     ShaderPassRuntime.destroy(mut rt)
+    rt.skip_host_seed_once = false
     .Err(move diag)
+}
+
+priv fn pr_legacy_colortex_alias(idx: u8) -> str {
+    if idx == 0u8 {
+        "gcolor"
+    } else if idx == 1u8 {
+        "gdepth"
+    } else if idx == 2u8 {
+        "gnormal"
+    } else if idx == 3u8 {
+        "composite"
+    } else if idx == 4u8 {
+        "gaux1"
+    } else if idx == 5u8 {
+        "gaux2"
+    } else if idx == 6u8 {
+        "gaux3"
+    } else if idx == 7u8 {
+        "gaux4"
+    } else {
+        ""
+    }
+}
+
+priv fn pr_program_reads_colortex_slot(prog: u32, idx: u8) -> bool needs { gl_api.GlDispatch } {
+    if prog == 0u32 || idx >= 16u8 {
+        return false
+    }
+    if gl_api.GlDispatch.query_uniform_loc(prog, colortex_sampler_name(idx)) >= 0i32 {
+        return true
+    }
+    let alias: str = pr_legacy_colortex_alias(idx)
+    !alias.is_empty() && gl_api.GlDispatch.query_uniform_loc(prog, alias) >= 0i32
+}
+
+priv fn pr_rebuild_gbuffer_plan_with_reads(plan: PassBindingPlan, active_read_mask: u16) -> PassBindingPlan {
+    let out: PassBindingPlan = copy_pass_binding_plan(plan)
+    let nb: TargetBinding = TargetBinding.none()
+    let reads: [TargetBinding; 16] = [nb; 16]
+    let read_count: u8 = 0u8
+    let read_main: u16 = 0u16
+    let read_alt: u16 = 0u16
+    let c: u8 = 0u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        if (active_read_mask & bit) != 0u16 {
+            let cur_alt: bool = (plan.flip_state_before & bit) != 0u16
+            reads[read_count.to_u64()] = TargetBinding {
+                colortex_idx: c,
+                is_alt: cur_alt,
+                active: true,
+            }
+            read_count += 1u8
+            if cur_alt {
+                read_alt = read_alt | bit
+            } else {
+                read_main = read_main | bit
+            }
+        }
+        c += 1u8
+    }
+    out.read_targets = reads
+    out.read_count = read_count
+    out.read_main_mask = read_main
+    out.read_alt_mask = read_alt
+
+    let write_main: u16 = 0u16
+    let write_alt: u16 = 0u16
+    let avoided: u16 = 0u16
+    let slot_count: u8 = if plan.write_slot_count > 8u8 { 8u8 } else { plan.write_slot_count }
+    let s: u8 = 0u8
+    while s < slot_count {
+        let wb: TargetBinding = out.write_targets[s.to_u64()]
+        if wb.active && wb.colortex_idx < 16u8 {
+            let idx: u8 = wb.colortex_idx
+            let bit: u16 = 1u16 << idx.to_u16()
+            let cur_alt: bool = (plan.flip_state_before & bit) != 0u16
+            let flips: bool = (plan.flip_mask & bit) != 0u16
+            let is_read: bool = (active_read_mask & bit) != 0u16
+            let w_alt: bool = if flips || is_read { !cur_alt } else { cur_alt }
+            if is_read && !flips {
+                avoided = avoided | bit
+            }
+            out.write_targets[s.to_u64()].is_alt = w_alt
+            if w_alt {
+                write_alt = write_alt | bit
+            } else {
+                write_main = write_main | bit
+            }
+        }
+        s += 1u8
+    }
+    out.write_main_mask = write_main
+    out.write_alt_mask = write_alt
+    out.feedback_avoided_mask = avoided
+    out
+}
+
+priv fn pr_prune_gbuffer_binding_plan(prog: u32, plan: PassBindingPlan) -> PassBindingPlan needs { gl_api.GlDispatch } {
+    if plan.kind != .Gbuffers || plan.writes_backbuffer || plan.writes_shadow_color {
+        return plan
+    }
+    let orig_reads: u16 = plan.read_main_mask | plan.read_alt_mask
+    if orig_reads == 0u16 {
+        return plan
+    }
+    // Units 0..3 belong to vanilla (0..2) and neutral PBR normals (3);
+    // `pr_bind_gbuffer_read_samplers` only binds `colortex4..15`, so drop 0..3
+    // and any `colortex4..15` (or legacy alias) eliminated by the GL linker.
+    let active_reads: u16 = 0u16
+    let c: u8 = 4u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        if (orig_reads & bit) != 0u16 && pr_program_reads_colortex_slot(prog, c) {
+            active_reads = active_reads | bit
+        }
+        c += 1u8
+    }
+    if active_reads == orig_reads {
+        return plan
+    }
+    pr_rebuild_gbuffer_plan_with_reads(plan, active_reads)
 }
 
 /// Internal shader-host helper `pr_trim_single_line_err` exported for workspace callers.
@@ -4306,7 +4469,28 @@ priv fn pr_ensure_geom_layout_variant(
         scan_declared_samplers(gs_scan.source, mut declared_buf)
     }
     scan_declared_samplers(pack.passes[pidx].fragment.source, mut declared_buf)
-    let v_bplan: PassBindingPlan = copy_pass_binding_plan(pack.passes[pidx].bindings)
+    let v_bplan: PassBindingPlan = pr_prune_gbuffer_binding_plan(vprog, copy_pass_binding_plan(pack.passes[pidx].bindings))
+    let v_reads: u16 = v_bplan.read_main_mask | v_bplan.read_alt_mask
+    let p_reads: u16 = rt.passes[pidx].bindings.read_main_mask | rt.passes[pidx].bindings.read_alt_mask
+    let extra_reads: u16 = v_reads & (0xFFFFu16 ^ p_reads)
+    if pack.passes[pidx].kind == .Gbuffers && extra_reads != 0u16 {
+        let prev_w_alt: u16 = rt.passes[pidx].bindings.write_alt_mask
+        let merged_plan: PassBindingPlan = pr_rebuild_gbuffer_plan_with_reads(rt.passes[pidx].bindings, p_reads | extra_reads)
+        rt.passes[pidx].bindings = copy_pass_binding_plan(merged_plan)
+        if merged_plan.write_alt_mask != prev_w_alt && !merged_plan.writes_backbuffer && !merged_plan.writes_shadow_color {
+            let mlayout: MrtAttachmentLayout = build_mrt_layout(rt.pool, merged_plan, true, rt.pool.view_w, rt.pool.view_h)
+            if mlayout.has_attachment {
+                let mfbo: u32 = create_mrt_fbo_from_layout(mlayout)
+                if mfbo != 0u32 {
+                    if rt.passes[pidx].owns_fbo && rt.passes[pidx].fbo != 0u32 && rt.passes[pidx].fbo != mfbo {
+                        gl_api.GlDispatch.delete_fbo(rt.passes[pidx].fbo)
+                    }
+                    rt.passes[pidx].fbo = mfbo
+                    rt.passes[pidx].owns_fbo = true
+                }
+            }
+        }
+    }
     let v_stripped: Vec<StrippedBinding> = clone_stripped_bindings(pack.passes[pidx].uniform_bindings)
     let v_cached: Vec<CachedPassBinding> = Vec.new<CachedPassBinding>()
     let v_layout_shadows: Vec<LayoutShadowUnit> = Vec.new<LayoutShadowUnit>()
@@ -4455,6 +4639,9 @@ priv fn pr_fill_resolved_stage_fbos(
 }
 
 priv fn pr_clear_geometry_exports(mut rt: ShaderPassRuntime) {
+    if rt.ready && rt.gbuffer_ready {
+        rt.exports_cleared_while_ready = true
+    }
     rt.gbuffer_ready = false
     rt.gbuffer_flags = 0u8
     rt.stage_programs = [0u32; 27]
@@ -4470,6 +4657,7 @@ priv fn pr_sync_geometry_exports(mut rt: ShaderPassRuntime) {
     let ready: bool = rt.ready && rt.gbuffers_enabled && rt.terrain_stage_linked && rt.gbuffer_fbo > 0u32
     if ready {
         rt.gbuffer_ready = true
+        rt.exports_cleared_while_ready = false
         rt.stage_programs = rt.resolved_stage_programs
         rt.stage_fbos = rt.resolved_stage_fbos
         let flags: u8 = PR_FLAG_GBUFFER_READY
@@ -4507,6 +4695,7 @@ pub fn ShaderPassRuntime.init(
     view_w: u32,
     view_h: u32,
 ) -> Result<(), StageDiagnostic> needs { gl_api.GlDispatch } {
+    let carry_skip_seed: bool = rt.skip_host_seed_once || rt.host_gbuffers_bound
     rt.last_error = ""
     ShaderPassRuntime.destroy(mut rt)
 
@@ -4737,7 +4926,7 @@ pub fn ShaderPassRuntime.init(
         }
         compiled_total += 1u32
 
-        let bplan: PassBindingPlan = copy_pass_binding_plan(pack.passes[pi].bindings)
+        let bplan: PassBindingPlan = pr_prune_gbuffer_binding_plan(prog, copy_pass_binding_plan(pack.passes[pi].bindings))
         let stripped: Vec<StrippedBinding> = clone_stripped_bindings(pack.passes[pi].uniform_bindings)
         let cached_bindings: Vec<CachedPassBinding> = Vec.new<CachedPassBinding>()
         let layout_shadows: Vec<LayoutShadowUnit> = Vec.new<LayoutShadowUnit>()
@@ -5342,6 +5531,8 @@ pub fn ShaderPassRuntime.init(
     rt.last_seeded_depth = false
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
+    rt.exports_cleared_while_ready = false
+    rt.skip_host_seed_once = carry_skip_seed
     rt.truncated_mrt_passes = truncated_mrt
     rt.last_passes_executed = 0u32
     rt.frames_executed = 0u64
@@ -5492,6 +5683,148 @@ pub fn ShaderPassRuntime.unbind_shadow_samplers(rt: ShaderPassRuntime) needs { g
 
 priv fn pr_is_translucent_water_stage(stage: str) -> bool {
     stage == "gbuffers_water" || stage == "gbuffers_hand_water"
+}
+
+priv fn pr_is_post_deferred_gbuffer(stage: str) -> bool {
+    stage == "gbuffers_water"
+        || stage == "gbuffers_weather"
+        || stage == "gbuffers_hand"
+        || stage == "gbuffers_hand_water"
+}
+
+priv fn pr_collect_gbuffer_feedback_group(
+    rt: ShaderPassRuntime,
+    post_deferred: bool,
+) -> (u16, u16, [u32; 16], [u32; 16]) {
+    let fb_mask: u16 = 0u16
+    let flip_before_mask: u16 = 0u16
+    let rect_w: [u32; 16] = [0u32; 16]
+    let rect_h: [u32; 16] = [0u32; 16]
+    let seen_def: bool = false
+    let pi: u64 = 0u64
+    while pi < rt.passes.len() {
+        let pk: glsl.PassKind = rt.passes[pi].kind
+        if pk == .Deferred && rt.passes[pi].is_fullscreen {
+            seen_def = true
+        } else if pk == .Gbuffers && !rt.passes[pi].is_fullscreen && rt.passes[pi].program != 0u32 {
+            let is_post: bool = seen_def || pr_is_post_deferred_gbuffer(rt.passes[pi].stage)
+            let pfb: u16 = rt.passes[pi].bindings.feedback_avoided_mask
+            if is_post == post_deferred && pfb != 0u16 {
+                let c: u8 = 0u8
+                while c < 16u8 {
+                    let bit: u16 = 1u16 << c.to_u16()
+                    if (pfb & bit) != 0u16 {
+                        let ci: u64 = c.to_u64()
+                        let pw: u32 = if rt.pool.widths[ci] > 0u32 { rt.pool.widths[ci] } else { rt.pool.view_w }
+                        let ph: u32 = if rt.pool.heights[ci] > 0u32 { rt.pool.heights[ci] } else { rt.pool.view_h }
+                        let tw: u32 = if rt.passes[pi].target_w > 0u32 && rt.passes[pi].target_w < pw { rt.passes[pi].target_w } else { pw }
+                        let th: u32 = if rt.passes[pi].target_h > 0u32 && rt.passes[pi].target_h < ph { rt.passes[pi].target_h } else { ph }
+                        if (fb_mask & bit) == 0u16 {
+                            if (rt.passes[pi].bindings.flip_state_before & bit) != 0u16 {
+                                flip_before_mask = flip_before_mask | bit
+                            }
+                            rect_w[ci] = tw
+                            rect_h[ci] = th
+                        } else {
+                            if tw > rect_w[ci] {
+                                rect_w[ci] = tw
+                            }
+                            if th > rect_h[ci] {
+                                rect_h[ci] = th
+                            }
+                        }
+                        fb_mask = fb_mask | bit
+                    }
+                    c += 1u8
+                }
+            }
+        }
+        pi += 1u64
+    }
+    (fb_mask, flip_before_mask, rect_w, rect_h)
+}
+
+priv fn pr_sync_gbuffer_feedback_cached(
+    rt: ShaderPassRuntime,
+    pool: TargetPool,
+    mut gate: PrStageGate,
+    post_deferred: bool,
+    seed_to_alt: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    let (fb_mask, flip_before_mask, rect_w, rect_h): (u16, u16, [u32; 16], [u32; 16]) =
+        pr_collect_gbuffer_feedback_group(rt, post_deferred)
+    if fb_mask == 0u16 {
+        return false
+    }
+    let mm: u16 = rt.mipmaps.colortex_mask
+    let did_any: bool = false
+    let c: u8 = 0u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        if (fb_mask & bit) != 0u16 {
+            let ci: u64 = c.to_u64()
+            if pool.main_tex[ci] != 0u32 && pool.alt_tex[ci] != 0u32 {
+                let cur_alt: bool = (flip_before_mask & bit) != 0u16
+                let from_alt: bool = if seed_to_alt { cur_alt } else { !cur_alt }
+                let src_fbo: u32 = pr_get_or_create_colortex_fbo(rt, pool, mut gate, ci, from_alt)
+                let dst_fbo: u32 = pr_get_or_create_colortex_fbo(rt, pool, mut gate, ci, !from_alt)
+                let cw: u32 = rect_w[ci]
+                let ch: u32 = rect_h[ci]
+                if src_fbo != 0u32 && dst_fbo != 0u32 && cw > 0u32 && ch > 0u32 {
+                    gl_api.GlDispatch.blit_color(src_fbo, dst_fbo, cw.to_i32(), ch.to_i32(), cw.to_i32(), ch.to_i32(), 0i32)
+                    did_any = true
+                    if !seed_to_alt && (mm & bit) != 0u16 {
+                        if cur_alt {
+                            gate.dirty_mip_alt = gate.dirty_mip_alt | bit
+                        } else {
+                            gate.dirty_mip_main = gate.dirty_mip_main | bit
+                        }
+                    }
+                }
+            }
+        }
+        c += 1u8
+    }
+    did_any
+}
+
+priv fn pr_sync_gbuffer_feedback_mut(
+    mut rt: ShaderPassRuntime,
+    post_deferred: bool,
+    seed_to_alt: bool,
+) -> (u16, u16) needs { gl_api.GlDispatch } {
+    let (fb_mask, flip_before_mask, rect_w, rect_h): (u16, u16, [u32; 16], [u32; 16]) =
+        pr_collect_gbuffer_feedback_group(rt, post_deferred)
+    if fb_mask == 0u16 {
+        return (0u16, 0u16)
+    }
+    let mm: u16 = rt.mipmaps.colortex_mask
+    let dirty_m: u16 = 0u16
+    let dirty_a: u16 = 0u16
+    let c: u8 = 0u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        if (fb_mask & bit) != 0u16 {
+            let ci: u64 = c.to_u64()
+            if rt.pool.main_tex[ci] != 0u32 && rt.pool.alt_tex[ci] != 0u32 {
+                let cur_alt: bool = (flip_before_mask & bit) != 0u16
+                let from_alt: bool = if seed_to_alt { cur_alt } else { !cur_alt }
+                if TargetPool.copy_colortex_side_rect(mut rt.pool, c, from_alt, rect_w[ci], rect_h[ci]) {
+                    if !seed_to_alt && (mm & bit) != 0u16 {
+                        if cur_alt {
+                            rt.dirty_mip_alt = rt.dirty_mip_alt | bit
+                            dirty_a = dirty_a | bit
+                        } else {
+                            rt.dirty_mip_main = rt.dirty_mip_main | bit
+                            dirty_m = dirty_m | bit
+                        }
+                    }
+                }
+            }
+        }
+        c += 1u8
+    }
+    (dirty_m, dirty_a)
 }
 
 priv fn pr_clear_depth_slots(
@@ -5888,6 +6221,7 @@ priv fn pr_run_bind_preamble(
                 gate.aux_cleared_once = true
             }
             pr_run_phase_passes(rt, pool, mut gate, pre_frame, false)
+            let _: bool = pr_sync_gbuffer_feedback_cached(rt, pool, mut gate, false, true)
             gate.pre_gbuf_done = true
             gate.pre_gbuf_msfu_epoch = rt.msfu_epoch
             gate.pre_gbuf_geom_seq = rt.geom_upload_seq
@@ -5898,6 +6232,16 @@ priv fn pr_run_bind_preamble(
     if is_translucent && !gate.depthtex1_copied {
         if pr_copy_depthtex1_with_pool(pool, ShaderPassReadiness { ready: ready, gbuffers_enabled: gbuffers_enabled, gbuffer_ready: gbuffer_ready }, view_w, view_h) {
             gate.depthtex1_copied = true
+            gate_dirty = true
+        }
+    }
+    if is_translucent && !gate.post_def_fb_seeded {
+        let (pd_fb, _, _, _): (u16, u16, [u32; 16], [u32; 16]) = pr_collect_gbuffer_feedback_group(rt, true)
+        if pd_fb != 0u16 {
+            gl_api.GlDispatch.save_state()
+            let _: bool = pr_sync_gbuffer_feedback_cached(rt, pool, mut gate, true, true)
+            gl_api.GlDispatch.restore_state()
+            gate.post_def_fb_seeded = true
             gate_dirty = true
         }
     }
@@ -6052,17 +6396,33 @@ pub fn pr_run_deferred_before_water(mut rt: ShaderPassRuntime) -> bool needs { g
         }
         di += 1u64
     }
-    if has_def {
-        let pre_frame: Option<StdUniformFrame> = pr_resolve_pregeom_frame(rt, rt.pool.shadow_res)
+    let (pre_fb, _, _, _): (u16, u16, [u32; 16], [u32; 16]) = pr_collect_gbuffer_feedback_group(rt, false)
+    let (post_fb, _, _, _): (u16, u16, [u32; 16], [u32; 16]) = pr_collect_gbuffer_feedback_group(rt, true)
+    let need_pre_sync: bool = pre_fb != 0u16 && !gate.pre_def_fb_synced && (gate.pre_gbuf_done || rt.host_gbuffers_bound)
+    let need_post_seed: bool = post_fb != 0u16 && !gate.post_def_fb_seeded
+    if has_def || need_pre_sync || need_post_seed {
         gl_api.GlDispatch.save_state()
-        if !gate.depthtex1_copied {
-            if ShaderPassRuntime.copy_depthtex1(rt) {
-                gate.depthtex1_copied = true
-            }
+        if need_pre_sync {
+            let (dm_pre, da_pre): (u16, u16) = pr_sync_gbuffer_feedback_mut(mut rt, false, false)
+            gate.dirty_mip_main = gate.dirty_mip_main | dm_pre
+            gate.dirty_mip_alt = gate.dirty_mip_alt | da_pre
+            gate.pre_def_fb_synced = true
         }
-        gate.dirty_mip_main = gate.dirty_mip_main | rt.mipmaps.colortex_mask
-        gate.dirty_mip_alt = gate.dirty_mip_alt | rt.mipmaps.colortex_mask
-        pr_run_phase_passes(rt, rt.pool, mut gate, pre_frame, true)
+        if has_def {
+            let pre_frame: Option<StdUniformFrame> = pr_resolve_pregeom_frame(rt, rt.pool.shadow_res)
+            if !gate.depthtex1_copied {
+                if ShaderPassRuntime.copy_depthtex1(rt) {
+                    gate.depthtex1_copied = true
+                }
+            }
+            gate.dirty_mip_main = gate.dirty_mip_main | rt.mipmaps.colortex_mask
+            gate.dirty_mip_alt = gate.dirty_mip_alt | rt.mipmaps.colortex_mask
+            pr_run_phase_passes(rt, rt.pool, mut gate, pre_frame, true)
+        }
+        if need_post_seed {
+            let _: (u16, u16) = pr_sync_gbuffer_feedback_mut(mut rt, true, true)
+            gate.post_def_fb_seeded = true
+        }
         gl_api.GlDispatch.restore_state()
     }
     gate.deferred_done = true
@@ -6187,6 +6547,27 @@ pub fn pr_bind_stage_pass_with_pool(
     if !pr_run_bind_preamble(rt, pool, r.ready, r.gbuffers_enabled, r.gbuffer_ready, view_w, view_h, is_shadow, is_translucent) {
         return false
     }
+    if !is_shadow && rt.passes[i].kind == .Gbuffers && pr_is_post_deferred_gbuffer(stage) && rt.stage_gate_handle != 0u64 {
+        let g_pd: PrStageGate = pr_gate_read(rt.stage_gate_handle)
+        let pd_dirty: bool = false
+        if !g_pd.post_def_gbuf_bound {
+            g_pd.post_def_gbuf_bound = true
+            pd_dirty = true
+        }
+        if !g_pd.post_def_fb_seeded {
+            let (pd_fb, _, _, _): (u16, u16, [u32; 16], [u32; 16]) = pr_collect_gbuffer_feedback_group(rt, true)
+            if pd_fb != 0u16 {
+                gl_api.GlDispatch.save_state()
+                let _: bool = pr_sync_gbuffer_feedback_cached(rt, pool, mut g_pd, true, true)
+                gl_api.GlDispatch.restore_state()
+                g_pd.post_def_fb_seeded = true
+                pd_dirty = true
+            }
+        }
+        if pd_dirty {
+            pr_gate_write(rt.stage_gate_handle, g_pd)
+        }
+    }
     let plan: PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
     let stage_fbo: u32 = if rt.passes[i].fbo != 0u32 {
         rt.passes[i].fbo
@@ -6257,7 +6638,12 @@ pub fn ShaderPassRuntime.mark_shadow_bound(mut rt: ShaderPassRuntime) {
 pub fn ShaderPassRuntime.mark_gbuffers_bound(mut rt: ShaderPassRuntime) {
     if rt.gbuffers_enabled && rt.gbuffer_ready {
         rt.host_gbuffers_bound = true
+        rt.skip_host_seed_once = false
         pr_sync_from_gate(mut rt)
+    } else if rt.ready && rt.exports_cleared_while_ready {
+        // Outgoing pack exports were cleared after frame begin while host draws still
+        // bypassed `main_color`; skip host seeding once on the transition frame.
+        rt.skip_host_seed_once = true
     }
 }
 
@@ -7113,6 +7499,10 @@ pub fn ShaderPassRuntime.execute_with_targets(
     let gate_snap: PrStageGate = pr_gate_read(gate_h)
     let pre_gbuf_done: bool = gate_snap.pre_gbuf_done
     let deferred_done: bool = gate_snap.deferred_done
+    let pre_def_fb_synced: bool = gate_snap.pre_def_fb_synced
+    let post_def_fb_seeded: bool = gate_snap.post_def_fb_seeded
+    let post_def_gbuf_bound: bool = gate_snap.post_def_gbuf_bound
+    let post_def_fb_synced: bool = false
     pr_sync_from_gate(mut rt)
     defer pr_reset_gate_per_frame(gate_h)
     gl_api.GlDispatch.save_state()
@@ -7183,6 +7573,17 @@ pub fn ShaderPassRuntime.execute_with_targets(
 
     let geom_active: bool = rt.gbuffers_enabled && rt.gbuffer_ready
     let geom_done: bool = geom_active && (host_geometry_bound || rt.host_gbuffers_bound)
+    let skip_host_seed: bool = rt.skip_host_seed_once
+    rt.skip_host_seed_once = false
+    let has_any_deferred: bool = false
+    let df_scan: u64 = 0u64
+    while df_scan < rt.passes.len() {
+        if rt.passes[df_scan].is_fullscreen && rt.passes[df_scan].kind == .Deferred {
+            has_any_deferred = true
+            break
+        }
+        df_scan += 1u64
+    }
     if geom_done || (geom_active && rt.host_shadow_bound) {
         if rt.mipmaps.shadow_depth_mask != 0u8 || rt.mipmaps.shadow_color_mask != 0u8 {
             rt.dirty_mip_shadow = true
@@ -7239,60 +7640,77 @@ pub fn ShaderPassRuntime.execute_with_targets(
                 rt.dirty_mip_shadow = false
             }
             let is_post_gbuf: bool = pkind == .Deferred || pkind == .Composite || pkind == .Final
+            if geom_done {
+                if pkind == .Deferred && !pre_def_fb_synced {
+                    let _: (u16, u16) = pr_sync_gbuffer_feedback_mut(mut rt, false, false)
+                    pre_def_fb_synced = true
+                } else if pkind == .Composite || pkind == .Final {
+                    if !pre_def_fb_synced && !(deferred_done && has_any_deferred) {
+                        let _: (u16, u16) = pr_sync_gbuffer_feedback_mut(mut rt, false, false)
+                        pre_def_fb_synced = true
+                    }
+                    if !post_def_fb_synced && (!pre_gbuf_done || post_def_fb_seeded || post_def_gbuf_bound) {
+                        let _: (u16, u16) = pr_sync_gbuffer_feedback_mut(mut rt, true, false)
+                        post_def_fb_synced = true
+                    }
+                }
+            }
             if !did_host_seed && !geom_done && is_post_gbuf
                 && (main_color != 0u32 || main_depth != 0u32 || main_fbo != 0u32)
             {
-                let fb_before: u16 = rt.passes[i].bindings.flip_state_before
-                let use_alt_slot: bool = rt.primary_gbuf_color_slot > 0i8 && !rt.gbuf_writes_colortex0
-                let seed_slot: u8 = if use_alt_slot { rt.primary_gbuf_color_slot.to_u8() } else { 0u8 }
-                let seed_bit: u16 = 1u16 << seed_slot.to_u16()
-                let seed_alt: bool = (fb_before & seed_bit) != 0u16
-                let (sc, d_blits): (bool, u32) = TargetPool.seed_from_main_to_slot(
-                    mut rt.pool,
-                    main_fbo,
-                    main_color,
-                    main_depth,
-                    rt.view_w,
-                    rt.view_h,
-                    seed_slot,
-                    seed_alt,
-                )
-                let seeded_c0: bool = !use_alt_slot && sc
-                if sc {
-                    pre_seed_written_mask = pre_seed_written_mask | seed_bit
-                    let actual_alt: bool = seed_alt && rt.pool.alt_tex[seed_slot.to_u64()] != 0u32
-                    let dm: u16 = seed_bit & rt.mipmaps.colortex_mask
-                    if actual_alt {
-                        rt.dirty_mip_alt = rt.dirty_mip_alt | dm
-                    } else {
-                        rt.dirty_mip_main = rt.dirty_mip_main | dm
-                    }
-                    if use_alt_slot && rt.post_gbuf_reads_c0_first && (rt.pool.main_tex[0] != 0u32 || rt.pool.alt_tex[0] != 0u32) {
-                        let c0_alt: bool = (fb_before & 1u16) != 0u16 && rt.pool.alt_tex[0] != 0u32
-                        let src_s: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, seed_slot, actual_alt)
-                        let dst_0: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 0u8, c0_alt)
-                        if src_s != 0u32 && dst_0 != 0u32 {
-                            let sw0: i32 = rt.pool.widths[seed_slot.to_u64()].to_i32()
-                            let sh0: i32 = rt.pool.heights[seed_slot.to_u64()].to_i32()
-                            let dw0: i32 = rt.pool.widths[0].to_i32()
-                            let dh0: i32 = rt.pool.heights[0].to_i32()
-                            let lin0: i32 = if sw0 != dw0 || sh0 != dh0 { 1i32 } else { 0i32 }
-                            gl_api.GlDispatch.blit_color(src_s, dst_0, sw0, sh0, dw0, dh0, lin0)
-                            seeded_c0 = true
-                            let dm0: u16 = 1u16 & rt.mipmaps.colortex_mask
-                            if c0_alt {
-                                rt.dirty_mip_alt = rt.dirty_mip_alt | dm0
-                            } else {
-                                rt.dirty_mip_main = rt.dirty_mip_main | dm0
+                if !skip_host_seed {
+                    let fb_before: u16 = rt.passes[i].bindings.flip_state_before
+                    let use_alt_slot: bool = rt.primary_gbuf_color_slot > 0i8 && !rt.gbuf_writes_colortex0
+                    let seed_slot: u8 = if use_alt_slot { rt.primary_gbuf_color_slot.to_u8() } else { 0u8 }
+                    let seed_bit: u16 = 1u16 << seed_slot.to_u16()
+                    let seed_alt: bool = (fb_before & seed_bit) != 0u16
+                    let (sc, d_blits): (bool, u32) = TargetPool.seed_from_main_to_slot(
+                        mut rt.pool,
+                        main_fbo,
+                        main_color,
+                        main_depth,
+                        rt.view_w,
+                        rt.view_h,
+                        seed_slot,
+                        seed_alt,
+                    )
+                    let seeded_c0: bool = !use_alt_slot && sc
+                    if sc {
+                        pre_seed_written_mask = pre_seed_written_mask | seed_bit
+                        let actual_alt: bool = seed_alt && rt.pool.alt_tex[seed_slot.to_u64()] != 0u32
+                        let dm: u16 = seed_bit & rt.mipmaps.colortex_mask
+                        if actual_alt {
+                            rt.dirty_mip_alt = rt.dirty_mip_alt | dm
+                        } else {
+                            rt.dirty_mip_main = rt.dirty_mip_main | dm
+                        }
+                        if use_alt_slot && rt.post_gbuf_reads_c0_first && (rt.pool.main_tex[0] != 0u32 || rt.pool.alt_tex[0] != 0u32) {
+                            let c0_alt: bool = (fb_before & 1u16) != 0u16 && rt.pool.alt_tex[0] != 0u32
+                            let src_s: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, seed_slot, actual_alt)
+                            let dst_0: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 0u8, c0_alt)
+                            if src_s != 0u32 && dst_0 != 0u32 {
+                                let sw0: i32 = rt.pool.widths[seed_slot.to_u64()].to_i32()
+                                let sh0: i32 = rt.pool.heights[seed_slot.to_u64()].to_i32()
+                                let dw0: i32 = rt.pool.widths[0].to_i32()
+                                let dh0: i32 = rt.pool.heights[0].to_i32()
+                                let lin0: i32 = if sw0 != dw0 || sh0 != dh0 { 1i32 } else { 0i32 }
+                                gl_api.GlDispatch.blit_color(src_s, dst_0, sw0, sh0, dw0, dh0, lin0)
+                                seeded_c0 = true
+                                let dm0: u16 = 1u16 & rt.mipmaps.colortex_mask
+                                if c0_alt {
+                                    rt.dirty_mip_alt = rt.dirty_mip_alt | dm0
+                                } else {
+                                    rt.dirty_mip_main = rt.dirty_mip_main | dm0
+                                }
                             }
                         }
+                        if seed_slot > 0u8 {
+                            pr_force_slot_alpha_one(mut rt, seed_slot, actual_alt)
+                        }
                     }
-                    if seed_slot > 0u8 {
-                        pr_force_slot_alpha_one(mut rt, seed_slot, actual_alt)
-                    }
+                    rt.last_seeded_color = sc || seeded_c0
+                    rt.last_seeded_depth = d_blits > 0u32
                 }
-                rt.last_seeded_color = sc || seeded_c0
-                rt.last_seeded_depth = d_blits > 0u32
                 if !did_initial_aux_clear && !pre_gbuf_done {
                     let aux_skip: u16 = pre_seed_written_mask | 1u16
                     let expected_f: u16 = TargetPool.aux_clear_todo_mask(rt.pool, rt.colortex_clear, aux_skip, false)
@@ -7485,6 +7903,8 @@ pub fn ShaderPassRuntime.execute_with_targets(
     rt.has_prev_frame = true
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
+    rt.skip_host_seed_once = false
+    rt.exports_cleared_while_ready = false
     rt.shadow_bound_msfu_epoch = 0u64
     rt.shadow_bound_geom_seq = 0u64
     rt.cu_eval_done_frame = false
