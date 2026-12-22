@@ -25,6 +25,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -40,6 +41,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -309,8 +311,20 @@ public final class HostCoreRuntime {
     private volatile OffHeapRegion hostFrame;
     private final Object ringRebindLock = new Object();
     private volatile DualSpscRing.DualDomainRings rings;
+    private static final int MAX_LOCAL_S2C_QUEUE = 1024;
+    private static final class LocalS2cPacket {
+        final long chanHash;
+        final int targetOrPlayerId;
+        final byte[] body;
+        LocalS2cPacket(long chanHash, int targetOrPlayerId, byte[] body) {
+            this.chanHash = chanHash;
+            this.targetOrPlayerId = targetOrPlayerId;
+            this.body = body;
+        }
+    }
     private final Object packetArenaLock = new Object();
     private volatile OffHeapRegion packetArena;
+    private final ArrayDeque<LocalS2cPacket> localS2cQueue = new ArrayDeque<LocalS2cPacket>();
     private volatile boolean pendingS2cNotify;
     private final Object queryLock = new Object();
     private volatile OffHeapRegion queryBuf;
@@ -320,6 +334,7 @@ public final class HostCoreRuntime {
 
     private final WorldEventGate worldEventGate;
     private final ComponentInternBridge componentBridge;
+    private final AtomicLong componentBridgeEpoch = new AtomicLong();
     private final PlayerInvSync playerInvSync;
     private final PortMirrorContainer.Store portStore;
     private final InputDpiNormalizer inputNormalizer;
@@ -341,6 +356,7 @@ public final class HostCoreRuntime {
     private volatile boolean pendingShaderDisableResetGl;
     private volatile boolean pendingShaderDisableClearFrame;
     private volatile boolean worldGbufferDispatchedThisFrame;
+    private volatile boolean worldDeferredDispatchedThisFrame;
     private volatile boolean explicitShaderFogRange;
     private volatile Runnable shaderDisableListener;
     private volatile ShadowPass121Hook shadowPass121Hook;
@@ -3418,7 +3434,11 @@ public final class HostCoreRuntime {
         }
         if (newWorldDir != null) {
             Path abs = newWorldDir.toAbsolutePath();
+            Path prevWorldDir = this.worldDir;
             this.worldDir = abs;
+            if (prevWorldDir != null && !abs.equals(prevWorldDir)) {
+                clearComponentInterns();
+            }
             if (backend.isBound()) {
                 sendConfig(0L, "world_dir", abs.toString());
             }
@@ -3439,6 +3459,7 @@ public final class HostCoreRuntime {
         }
         worldEventGate.reset();
         lastBlockBreakSuppressVanillaDrops.set(false);
+        invalidateNativeShaderDeduplication();
         int out = dispatchIfActive(HostAbi.HOOK_WORLD_LOAD);
         drainServerCommands();
         return out;
@@ -3522,6 +3543,7 @@ public final class HostCoreRuntime {
         vesselReloadActive = true;
         BridgeAdapter.beginVesselReload();
         virtualPack.invalidateIndex();
+        invalidateNativeShaderDeduplication();
     }
 
     /** Closes the resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator} and {@link VesselRuntime}. */
@@ -3551,6 +3573,7 @@ public final class HostCoreRuntime {
             dispatcher.refreshMinecraftSoundIndex();
         }
         invalidateJeiRecipeCache();
+        invalidateNativeShaderDeduplication();
         if (!dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
             Object mc = this.lastClientInstance;
             streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
@@ -3564,6 +3587,52 @@ public final class HostCoreRuntime {
     /** Notifies the runtime that a resource reload has finished; delegates to {@link #endResourceReload()}. */
     public void onResourceReloadComplete() {
         endResourceReload();
+    }
+
+    /**
+     * Clears world-scoped component intern entries and queued local broadcast packets on full
+     * server stop (not per-dimension {@link #onWorldUnload(int)}).
+     */
+    public void onServerStop() {
+        lastBlockBreakSuppressVanillaDrops.set(false);
+        synchronized (packetArenaLock) {
+            localS2cQueue.clear();
+            pendingS2cNotify = false;
+        }
+        clearComponentInterns();
+    }
+
+    /**
+     * Clears world-scoped component intern entries and queued local broadcast packets when the
+     * client disconnects from a world or remote server.
+     */
+    public void onDisconnect() {
+        onServerStop();
+    }
+
+    private void clearComponentInterns() {
+        VanillaPortBusBridge pb;
+        synchronized (portBusLock) {
+            pb = this.portBusBridge;
+        }
+        if (pb != null) {
+            pb.clearTracked();
+        }
+        if (componentBridge != null) {
+            componentBridge.clear();
+        }
+        componentBridgeEpoch.incrementAndGet();
+    }
+
+    long componentBridgeEpoch() {
+        return componentBridgeEpoch.get();
+    }
+
+    private void invalidateNativeShaderDeduplication() {
+        NativeShaderBridge nsb = this.nativeShaderBridge;
+        if (nsb != null && !shutdownDone) {
+            nsb.invalidateDeduplicationState();
+        }
     }
 
     /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that the current dimension unloaded. */
@@ -4262,6 +4331,7 @@ public final class HostCoreRuntime {
                 packetArena.fillZero(HostAbi.PACKET_S2C_OFF, HostAbi.RING_DATA_OFF);
                 packetArena = null;
             }
+            localS2cQueue.clear();
             pendingS2cNotify = false;
         }
         synchronized (chunkIngestLock) {
@@ -4309,11 +4379,20 @@ public final class HostCoreRuntime {
             lastVcatEntryCount = 0;
             lastVcatHash = 0L;
         }
+        VanillaPortBusBridge pb;
         synchronized (portBusLock) {
+            pb = portBusBridge;
             portBusBridge = null;
             portBusBoundSymbols = null;
             portBusBoundLoader = null;
         }
+        if (pb != null) {
+            pb.clearTracked();
+        }
+        if (componentBridge != null) {
+            componentBridge.clear();
+        }
+        componentBridgeEpoch.incrementAndGet();
         synchronized (jeiHandlesLock) {
             jeiTransferHandles = null;
             jeiHandlesBoundSymbols = null;
@@ -5273,6 +5352,7 @@ public final class HostCoreRuntime {
         if (ProxyBlockFactory.getShapeReader() == shapeReader) {
             ProxyBlockFactory.setShapeReader(null);
         }
+        invalidateNativeShaderDeduplication();
     }
 
     private void publishBridgeAddresses() {
@@ -5353,6 +5433,8 @@ public final class HostCoreRuntime {
         this.pendingShaderDisableResetGl = false;
         this.pendingShaderDisableClearFrame = false;
         gbufferGl.ensureBound(this.lastClientInstance);
+        boolean wasGbufferEnabled = gbufferBridge.isEnabled();
+        int prevGbufferFbo = gbufferBridge.getGbufferFbo();
         int resolvedGbufferFbo = Math.max(0, gbufferFbo);
         int resolvedShadowFbo = Math.max(0, shadowFbo);
         int resolvedDepthSnapshotFbo = Math.max(0, depthSnapshotFbo);
@@ -5387,6 +5469,12 @@ public final class HostCoreRuntime {
         syncGbufferUniformsFromHostFrameLocked(0.0f);
         syncGbufferBridgeListener(true);
         syncGbufferInterceptActive();
+        if (!this.syncingNativeShaderState
+            && wasGbufferEnabled
+            && prevGbufferFbo > 0
+            && resolvedGbufferFbo == prevGbufferFbo) {
+            invalidateNativeShaderDeduplication();
+        }
     }
 
     private boolean isShaderEnvironmentActive() {
@@ -5586,6 +5674,7 @@ public final class HostCoreRuntime {
             }
             this.shaderRenderThread = Thread.currentThread();
             this.worldGbufferDispatchedThisFrame = false;
+            this.worldDeferredDispatchedThisFrame = false;
             this.explicitShaderFogRange = false;
             try {
                 if (frameAddr != 0L && hostFrame != null && hostFrame.address() == frameAddr) {
@@ -5610,6 +5699,7 @@ public final class HostCoreRuntime {
             return;
         }
         this.worldGbufferDispatchedThisFrame = false;
+        this.worldDeferredDispatchedThisFrame = false;
         try {
             if (gbufferBridge.isInFrame()) {
                 gbufferBridge.endFrame();
@@ -5730,6 +5820,18 @@ public final class HostCoreRuntime {
                     && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
                     worldGbufferDispatchedThisFrame = true;
                     dispatch(HostAbi.HOOK_WORLD_GBUFFER);
+                }
+                // Unwind any active opaque stage and dispatch HOOK_WORLD_DEFERRED once per frame
+                // before the first translucent water stage so deferred passes run prior to water.
+                if (!worldDeferredDispatchedThisFrame
+                    && !gbufferBridge.isInShadowPass()
+                    && ShaderGbufferBridge.isTranslucentWaterStage(stage)
+                    && (activeHooksMask & HostAbi.HOOK_WORLD_DEFERRED) != 0L) {
+                    if (gbufferBridge.getCurrentStage() != ShaderGbufferBridge.STAGE_NONE) {
+                        gbufferBridge.endStage();
+                    }
+                    worldDeferredDispatchedThisFrame = true;
+                    dispatch(HostAbi.HOOK_WORLD_DEFERRED);
                 }
                 if (layerRenderStage >= -1) {
                     gbufferBridge.beginStage(stage, layerRenderStage);
@@ -6027,6 +6129,9 @@ public final class HostCoreRuntime {
                 BridgeAdapter.setSuppressVanillaClouds(false);
                 clearOldLightingOwnership();
                 syncGbufferBridgeListener(false);
+                if (!this.syncingNativeShaderState) {
+                    invalidateNativeShaderDeduplication();
+                }
                 return;
             }
             try {
@@ -6042,6 +6147,7 @@ public final class HostCoreRuntime {
         this.pendingShaderDisableResetGl = false;
         this.pendingShaderDisableClearFrame = false;
         this.worldGbufferDispatchedThisFrame = false;
+        this.worldDeferredDispatchedThisFrame = false;
         this.explicitShaderFogRange = false;
         this.shaderRenderThread = null;
         gbufferBridge.setEnabled(false);
@@ -6065,6 +6171,9 @@ public final class HostCoreRuntime {
         BridgeAdapter.setSuppressVanillaClouds(false);
         clearOldLightingOwnership();
         syncGbufferBridgeListener(false);
+        if (!this.syncingNativeShaderState) {
+            invalidateNativeShaderDeduplication();
+        }
         Runnable disableListener = this.shaderDisableListener;
         if (disableListener != null) {
             try {
@@ -6518,15 +6627,26 @@ public final class HostCoreRuntime {
         return pushPacketArenaGuarded(HostAbi.PACKET_C2S_OFF, chanHash, (int) senderPlayerId, payload, off, len);
     }
 
-    /** Pops the head S2C {@code PacketArena} record when its channel matches {@code channel}, or returns {@code null}. */
+    /** Pops the head local or S2C {@code PacketArena} record when its channel matches {@code channel}, or returns {@code null}. */
     public byte[] popNetS2c(String channel) {
         if (channel == null || channel.isEmpty()) {
             return null;
         }
         long wantHash = Xxh64.hash(channel);
+        synchronized (packetArenaLock) {
+            LocalS2cPacket head = localS2cQueue.peekFirst();
+            if (head != null && head.chanHash == wantHash) {
+                localS2cQueue.removeFirst();
+                return head.body;
+            }
+        }
         return popPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, wantHash, null);
     }
 
+    /**
+     * Enqueues a local-client copy of a fanned-out S2C broadcast into a separate inbound queue so
+     * outbound {@code PacketArena} drains never revisit or resend it to remote guests.
+     */
     boolean enqueueNetS2cLocalRaw(long chanHash, int targetOrPlayerId, byte[] body) {
         if (shutdownDone || dedicatedServer || body == null) {
             return false;
@@ -6534,11 +6654,19 @@ public final class HostCoreRuntime {
         if ((long) body.length > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
             return false;
         }
-        if (pushPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, chanHash, targetOrPlayerId, body, 0, body.length)) {
+        byte[] copy = Arrays.copyOf(body, body.length);
+        synchronized (packetArenaLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            if (localS2cQueue.size() >= MAX_LOCAL_S2C_QUEUE) {
+                diagRing.warn("NET_S2C_LOCAL_QUEUE_FULL", "Dropped local S2C packet len=" + copy.length);
+                return false;
+            }
+            localS2cQueue.addLast(new LocalS2cPacket(chanHash, targetOrPlayerId, copy));
             this.pendingS2cNotify = true;
             return true;
         }
-        return false;
     }
 
     boolean peekPacketArenaMeta(boolean serverToClient, long[] metaOut) {

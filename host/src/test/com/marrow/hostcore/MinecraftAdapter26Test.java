@@ -101,6 +101,7 @@ public final class MinecraftAdapter26Test {
             testV79CommandVetoCombatUseOnAndCreative(tmp);
             testVesselWireupHeldMetaAndCommittedBreak26(tmp);
             testShadowGuardEntityChunkKeybindAndNetBridge26(tmp);
+            testPortBusSerializerStopClearAndBroadcastDedup26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -2300,9 +2301,17 @@ public final class MinecraftAdapter26Test {
             MinecraftAdapter26.onRunTickHead(mc, true);
             check("0".equals(b.configs.get("hud.hidden")), "26 rejected hud.hidden retried on next frame");
 
+            ad.onWorldPost(null, null, null, HostAbi.MC_26_1_2);
+            checkEq(0L, mc.level.sunCalls, "26 onWorldPost skips extractShaderEnvironment when Off");
             rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
+            ad.onWorldPost(null, null, null, HostAbi.MC_26_1_2);
+            checkEq(1L, mc.level.sunCalls, "26 Frame-0 Off->Pack syncs shader env in onWorldPost");
+            ad.onWorldPost(null, null, null, HostAbi.MC_26_1_2);
+            checkEq(1L, mc.level.sunCalls, "26 onWorldPost does not re-sync shader env within same frame");
+            MinecraftAdapter26.onRunTickTail(mc, true);
+
             MinecraftAdapter26.onRunTickHead(mc, true);
-            check(mc.level.sunCalls >= 1, "26 extractShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
+            checkEq(2L, mc.level.sunCalls, "26 extractShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
 
             long expectedHash = Xxh64.hash("ember:blade");
             rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
@@ -5720,6 +5729,288 @@ public final class MinecraftAdapter26Test {
             }
         } finally {
             rt.shutdown();
+        }
+    }
+
+
+    public static final class Patch26 {
+        public static final Patch26 EMPTY = new Patch26("", true);
+        public final String tag;
+        public final boolean empty;
+        public Patch26(String tag, boolean empty) { this.tag = tag; this.empty = empty; }
+        public boolean isEmpty() { return empty; }
+        @Override public String toString() { return tag; }
+    }
+
+    public static final class Stack26 {
+        public final Patch26 patch;
+        public final boolean fail;
+        public Stack26(Patch26 patch, boolean fail) { this.patch = patch; this.fail = fail; }
+        public Patch26 getComponentsPatch() {
+            if (fail) {
+                throw new IllegalStateException("unreadable 26 patch");
+            }
+            return patch;
+        }
+    }
+
+    public static final class LanId26 {
+        public final String ns;
+        public final String path;
+        private LanId26(String ns, String path) { this.ns = ns; this.path = path; }
+        public static LanId26 fromNamespaceAndPath(String ns, String path) { return new LanId26(ns, path); }
+        public String getNamespace() { return ns; }
+        public String getPath() { return path; }
+        @Override public String toString() { return ns + ":" + path; }
+    }
+    public interface LanPkt26 {}
+    public static final class LanType26 {
+        private final LanId26 id;
+        public LanType26(LanId26 id) { this.id = id; }
+        public LanId26 id() { return id; }
+    }
+    public interface LanPayload26 { LanType26 type(); }
+    public interface LanCodec26 {
+        Object decode(Object buf);
+        void encode(Object buf, Object val);
+    }
+    public static class LanBuf26 {
+        private byte[] buf = new byte[0];
+        public int readableBytes() { return buf.length; }
+        public LanBuf26 readBytes(byte[] dst) { System.arraycopy(buf, 0, dst, 0, dst.length); return this; }
+        public LanBuf26 writeBytes(byte[] src) { buf = src.clone(); return this; }
+    }
+    public static final class LanCb26 implements LanPkt26 {
+        private final LanPayload26 p;
+        public LanCb26(LanPayload26 p) { this.p = p; }
+        public LanPayload26 payload() { return p; }
+    }
+    public static final class LanSb26 implements LanPkt26 {
+        private final LanPayload26 p;
+        public LanSb26(LanPayload26 p) { this.p = p; }
+        public LanPayload26 payload() { return p; }
+    }
+    public static final class LanConn26 {
+        public final List<LanPkt26> sent = new ArrayList<LanPkt26>();
+        public void send(LanPkt26 pkt) { sent.add(pkt); }
+    }
+    public static final class LanPlayer26 {
+        private final int id;
+        public final LanConn26 connection = new LanConn26();
+        public LanPlayer26(int id) { this.id = id; }
+        public int getId() { return id; }
+    }
+
+    private static void testPortBusSerializerStopClearAndBroadcastDedup26(Path tmp) throws Exception {
+        Field fSer = MinecraftAdapter26.class.getDeclaredField("portBusStackSerializer");
+        fSer.setAccessible(true);
+
+        // 1. Missing getComponentsPatch handle -> META_ID_INVALID (not META_ID_EMPTY).
+        HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("miss26"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rtMiss.loadMappings(buildV13Mvmap26(new String[0][], new String[0][], new String[0][]));
+            rtMiss.init(0L);
+            MinecraftAdapter26 adMiss = new MinecraftAdapter26(rtMiss);
+            @SuppressWarnings("unchecked")
+            ComponentInternBridge.StackSerializer<Object> serMiss =
+                (ComponentInternBridge.StackSerializer<Object>) fSer.get(adMiss);
+            byte[] rawMiss = serMiss.encodeComponents(new Object());
+            check(rawMiss != null && rawMiss.length > 0, "26 missing handles returns non-empty invalid marker");
+            checkEq(ComponentInternBridge.META_ID_INVALID,
+                rtMiss.componentBridge().internStack(new Object(), serMiss),
+                "26 missing handles internStack -> META_ID_INVALID");
+            checkEq(ComponentInternBridge.META_ID_INVALID,
+                rtMiss.componentBridge().lookupIdByBytes(rawMiss, 0, rawMiss.length),
+                "26 missing handles lookupIdByBytes -> META_ID_INVALID");
+            checkEq(0L, rtMiss.componentBridge().size(), "26 missing handles leaves bridge empty");
+        } finally {
+            rtMiss.shutdown();
+        }
+
+        // 2. Read-only encoding (no ref leak), error -> META_ID_INVALID, and ComponentPatchSerializer.
+        String cStk = Stack26.class.getName().replace('.', '/');
+        String cPat = Patch26.class.getName().replace('.', '/');
+        byte[] mvPat = buildV13Mvmap26(
+            new String[][] {
+                { "net/minecraft/world/item/ItemStack", cStk },
+                { "net/minecraft/core/component/DataComponentPatch", cPat },
+            },
+            new String[][] {
+                { "net/minecraft/core/component/DataComponentPatch", "EMPTY", "EMPTY", "L" + cPat + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/world/item/ItemStack", "getComponentsPatch",
+                    "()Lnet/minecraft/core/component/DataComponentPatch;",
+                    "getComponentsPatch", "()L" + cPat + ";" },
+                { "net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z", "isEmpty", "()Z" },
+            }
+        );
+        HostCoreRuntime rtOk = new HostCoreRuntime(new MockBackend(), tmp.resolve("ok26"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rtOk.loadMappings(mvPat);
+            rtOk.init(0L);
+            MinecraftAdapter26 adOk = new MinecraftAdapter26(rtOk);
+            adOk.install();
+            try {
+                @SuppressWarnings("unchecked")
+                ComponentInternBridge.StackSerializer<Object> serOk =
+                    (ComponentInternBridge.StackSerializer<Object>) fSer.get(adOk);
+                ComponentInternBridge cb = rtOk.componentBridge();
+
+                check(serOk.encodeComponents(null) == null, "26 null stack -> null");
+                check(serOk.encodeComponents(new Stack26(Patch26.EMPTY, false)) == null, "26 EMPTY patch -> null");
+                check(serOk.encodeComponents(new Stack26(new Patch26("e", true), false)) == null, "26 isEmpty patch -> null");
+                checkEq(ComponentInternBridge.META_ID_INVALID,
+                    cb.internStack(new Stack26(Patch26.EMPTY, true), serOk),
+                    "26 throwing getComponentsPatch -> META_ID_INVALID");
+                checkEq(0L, cb.size(), "26 throwing getComponentsPatch leaves bridge empty");
+
+                Stack26 s1 = new Stack26(new Patch26("prot=4", false), false);
+                byte[] ro = serOk.encodeComponents(s1);
+                check(ro != null && ro.length > ComponentInternBridge.PATCH_HEADER_BYTES,
+                    "26 read-only encode returns canonical MCP1 bytes");
+                checkEq(0L, cb.size(), "26 read-only encode does not insert into bridge");
+                int id = cb.internStack(s1, serOk);
+                checkEq(1L, cb.refCount(id), "26 internStack refCount is 1 (no leaked temp ref)");
+                check(Arrays.equals(ro, serOk.encodeComponents(new Stack26(new Patch26("prot=4", false), false))),
+                    "26 distinct equal patch encodes identically");
+                checkEq(1L, cb.refCount(id), "26 read-only encode keeps refCount 1");
+                check(cb.release(id), "26 release succeeds");
+                checkEq(0L, cb.refCount(id), "26 release drops refCount to 0");
+
+                // Custom ComponentPatchSerializer encodes without mutating bridge or leaking refs.
+                final byte[] customBytes26 = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentInternBridge.ComponentEntry.present("minecraft:damage",
+                        ComponentInternBridge.encodeI32Payload(9))));
+                rtOk.onServerStop();
+                adOk.setComponentPatchSerializer(new MinecraftAdapter26.ComponentPatchSerializer() {
+                    @Override
+                    public byte[] encode(Object dataComponentPatch) {
+                        return customBytes26;
+                    }
+                });
+                check(Arrays.equals(customBytes26, serOk.encodeComponents(new Stack26(new Patch26("custom", false), false))),
+                    "26 custom ComponentPatchSerializer encodes canonical bytes");
+                checkEq(0L, cb.size(), "26 custom serializer read-only encode leaves bridge empty");
+                int cid26 = cb.internStack(new Stack26(new Patch26("custom", false), false), serOk);
+                checkEq(1L, cb.refCount(cid26), "26 custom serializer internStack refCount 1");
+                adOk.setComponentPatchSerializer(null);
+                rtOk.onServerStop();
+                checkEq(0L, cb.size(), "26 onServerStop clears bridge after custom serializer");
+
+                // Per-dimension onWorldUnload preserves bridge; integrated onStopServer and remote onSetLevel(null) clear it.
+                cb.internStack(s1, serOk);
+                check(cb.size() >= 1, "26 bridge populated before unload");
+                adOk.onWorldUnload();
+                check(cb.size() >= 1, "26 per-dimension onWorldUnload preserves componentBridge");
+                MinecraftAdapter26.onStopServer(new Object());
+                checkEq(0L, cb.size(), "26 integrated onStopServer clears componentBridge");
+
+                cb.internStack(s1, serOk);
+                check(cb.size() >= 1, "26 bridge populated before remote disconnect");
+                MinecraftAdapter26.onSetLevel(new Object(), null);
+                checkEq(0L, cb.size(), "26 remote onSetLevel(null) clears componentBridge");
+            } finally {
+                adOk.uninstall();
+            }
+        } finally {
+            rtOk.shutdown();
+        }
+
+        // 3. Integrated server broadcast flush does not resend to LAN guest before local client reads.
+        String cId = LanId26.class.getName().replace('.', '/');
+        String cPkt = LanPkt26.class.getName().replace('.', '/');
+        String cTyp = LanType26.class.getName().replace('.', '/');
+        String cPay = LanPayload26.class.getName().replace('.', '/');
+        String cCod = LanCodec26.class.getName().replace('.', '/');
+        String cBuf = LanBuf26.class.getName().replace('.', '/');
+        String cCb = LanCb26.class.getName().replace('.', '/');
+        String cSb = LanSb26.class.getName().replace('.', '/');
+        String cConn = LanConn26.class.getName().replace('.', '/');
+        String cPl = LanPlayer26.class.getName().replace('.', '/');
+        String mPay = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+        byte[] mvLan = buildV13Mvmap26(
+            new String[][] {
+                { "net/minecraft/resources/Identifier", cId },
+                { "net/minecraft/network/protocol/Packet", cPkt },
+                { mPay, cPay },
+                { mPay + "$Type", cTyp },
+                { "net/minecraft/network/codec/StreamCodec", cCod },
+                { "net/minecraft/network/FriendlyByteBuf", cBuf },
+                { "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket", cCb },
+                { "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket", cSb },
+                { "net/minecraft/server/network/ServerCommonPacketListenerImpl", cConn },
+                { "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", cConn },
+                { "net/minecraft/server/level/ServerPlayer", cPl },
+                { "net/minecraft/world/entity/Entity", cPl },
+            },
+            new String[][] {
+                { "net/minecraft/server/level/ServerPlayer", "connection", "connection", "L" + cConn + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/resources/Identifier", "fromNamespaceAndPath",
+                    "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                    "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + cId + ";" },
+                { "net/minecraft/resources/Identifier", "getNamespace", "()Ljava/lang/String;", "getNamespace", "()Ljava/lang/String;" },
+                { "net/minecraft/resources/Identifier", "getPath", "()Ljava/lang/String;", "getPath", "()Ljava/lang/String;" },
+                { mPay, "type", "()L" + mPay + "$Type;", "type", "()L" + cTyp + ";" },
+                { mPay + "$Type", "<init>", "(Lnet/minecraft/resources/Identifier;)V", "<init>", "(L" + cId + ";)V" },
+                { mPay + "$Type", "id", "()Lnet/minecraft/resources/Identifier;", "id", "()L" + cId + ";" },
+                { "net/minecraft/network/FriendlyByteBuf", "readBytes",
+                    "([B)Lnet/minecraft/network/FriendlyByteBuf;", "readBytes", "([B)L" + cBuf + ";" },
+                { "net/minecraft/network/FriendlyByteBuf", "writeBytes",
+                    "([B)Lnet/minecraft/network/FriendlyByteBuf;", "writeBytes", "([B)L" + cBuf + ";" },
+                { "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket", "<init>",
+                    "(L" + mPay + ";)V", "<init>", "(L" + cPay + ";)V" },
+                { "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket", "payload",
+                    "()L" + mPay + ";", "payload", "()L" + cPay + ";" },
+                { "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket", "<init>",
+                    "(L" + mPay + ";)V", "<init>", "(L" + cPay + ";)V" },
+                { "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket", "payload",
+                    "()L" + mPay + ";", "payload", "()L" + cPay + ";" },
+                { "net/minecraft/server/network/ServerCommonPacketListenerImpl", "send",
+                    "(Lnet/minecraft/network/protocol/Packet;)V", "send", "(L" + cPkt + ";)V" },
+                { "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "send",
+                    "(Lnet/minecraft/network/protocol/Packet;)V", "send", "(L" + cPkt + ";)V" },
+                { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+            }
+        );
+        HostCoreRuntime rtLan = new HostCoreRuntime(new MockBackend(), tmp.resolve("lan26"), HostAbi.MC_26_1_2, true, false, false);
+        rtLan.loadMappings(mvLan);
+        rtLan.init(0L);
+        rtLan.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 1L);
+        MinecraftAdapter26 adLan = new MinecraftAdapter26(rtLan);
+        adLan.install();
+        try {
+            LanPlayer26 localPl = new LanPlayer26(1);
+            LanPlayer26 guestPl = new LanPlayer26(2);
+            Field fPlayers = MinecraftAdapter26.class.getDeclaredField("serverPlayers");
+            fPlayers.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Long, Object> pmap = (Map<Long, Object>) fPlayers.get(adLan);
+            pmap.put(Long.valueOf(1L), localPl);
+            pmap.put(Long.valueOf(2L), guestPl);
+
+            check(rtLan.enqueueNetS2cLocal(0L, VanillaJeiTransferBridge.UTILITY_CHANNEL, new byte[] { 7, 8, 9 }, 0, 3),
+                "26 enqueue target-0 broadcast onto S2C ring");
+            check(adLan.ensureNetPayloadBridge(LanPlayer26.class.getClassLoader()) != null, "26 ensureNetPayloadBridge bound for LAN test");
+            check(adLan.onServerCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                "26 first CMD_NET_SEND flush succeeds");
+            checkEq(1L, guestPl.connection.sent.size(), "26 LAN guest received broadcast once on flush 1");
+            checkEq(0L, localPl.connection.sent.size(), "26 local player not sent remote packet");
+            check(!rtLan.peekPacketArenaMeta(true, new long[3]),
+                "26 outbound S2C ring empty after broadcast flush");
+
+            check(adLan.onServerCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                "26 second CMD_NET_SEND flush succeeds");
+            checkEq(1L, guestPl.connection.sent.size(), "26 LAN guest does not receive duplicate broadcast on flush 2");
+            check(Arrays.equals(new byte[] { 7, 8, 9 }, rtLan.popNetS2c(VanillaJeiTransferBridge.UTILITY_CHANNEL)),
+                "26 local client receives broadcast copy from inbound queue");
+            check(rtLan.popNetS2c(VanillaJeiTransferBridge.UTILITY_CHANNEL) == null,
+                "26 local broadcast copy consumed once");
+        } finally {
+            adLan.uninstall();
+            rtLan.shutdown();
         }
     }
 

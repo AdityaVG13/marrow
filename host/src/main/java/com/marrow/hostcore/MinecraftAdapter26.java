@@ -508,6 +508,7 @@ public final class MinecraftAdapter26
     private volatile boolean shadowDestroyPending;
     private volatile boolean inShadowPass;
     private boolean shadowPassRanThisFrame;
+    private boolean shaderEnvSyncedThisFrame;
     private long lastShadowPassFrame = Long.MIN_VALUE;
     private final Runnable shadowDisableCallback = new Runnable() {
         @Override
@@ -683,6 +684,8 @@ public final class MinecraftAdapter26
     private volatile Class<?> proxyItemClass;
     private volatile Class<?> proxyBlockItemClass;
     private volatile ClassLoader boundPatchBridgeLoader;
+    private final Object patchCacheEpochLock = new Object();
+    private volatile long lastComponentBridgeEpoch;
     private final ConcurrentHashMap<Integer, Object> hostPatchByMetaId = new ConcurrentHashMap<Integer, Object>();
     private final Map<Object, Integer> metaIdByHostPatch =
         Collections.synchronizedMap(new IdentityHashMap<Object, Integer>());
@@ -796,6 +799,7 @@ public final class MinecraftAdapter26
     public MinecraftAdapter26(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.diag = runtime.diagnostics();
+        this.lastComponentBridgeEpoch = runtime.componentBridgeEpoch();
     }
 
     /** Returns the currently installed adapter, or {@code null} when none is active. */
@@ -1963,6 +1967,7 @@ public final class MinecraftAdapter26
     private void handleRunTickHead(Object mc, boolean advanceTime) throws Throwable {
         this.renderThread = Thread.currentThread();
         shadowPassRanThisFrame = false;
+        shaderEnvSyncedThisFrame = false;
         if (shadowDestroyPending) {
             requestDestroyShadowResources(false);
         }
@@ -2010,6 +2015,7 @@ public final class MinecraftAdapter26
         try {
             out = runtime.onFrameEnd(mc);
         } finally {
+            shaderEnvSyncedThisFrame = false;
             runtime.onShaderFrameEnd();
         }
         applyClientControlOutputs(mc, out);
@@ -2115,6 +2121,8 @@ public final class MinecraftAdapter26
         cachedEyeBlockPosLoader = null;
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
+        shaderEnvSyncedThisFrame = false;
+        clearComponentCaches();
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
@@ -2126,6 +2134,7 @@ public final class MinecraftAdapter26
 
     /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
     public void onWorldUnload() {
+        shaderEnvSyncedThisFrame = false;
         prevSynthMouseButtons = 0;
         requestDestroyShadowResources(false);
         clearPendingDrops();
@@ -2672,6 +2681,10 @@ public final class MinecraftAdapter26
                 runtime.backend().setConfig(0L, "world_dir", "");
             }
             onWorldUnload();
+            if (this.serverInstance == null) {
+                clearComponentCaches();
+                runtime.onDisconnect();
+            }
         }
         atlasDirty = true;
         ClientLevelListener listener = clientLevelListener;
@@ -2719,6 +2732,9 @@ public final class MinecraftAdapter26
             writeMatrices(ch, modelViewMatrix, null);
         }
         if (runtime.isShaderPackActive()) {
+            if (!shaderEnvSyncedThisFrame && mc != null) {
+                extractShaderEnvironment(mc);
+            }
             syncShaderEnvironmentColors26(ch, mc, cameraRenderState);
         }
         runtime.onWorldPost(levelRenderer, modelViewMatrix, null, HostAbi.MC_26_1_2);
@@ -3444,6 +3460,8 @@ public final class MinecraftAdapter26
         if (server != null) {
             if (prevServer != null && prevServer != server) {
                 clearPendingDrops();
+                clearComponentCaches();
+                runtime.onServerStop();
             }
             this.serverInstance = server;
             ServerHandles sh = ensureServerHandles(server);
@@ -3505,11 +3523,14 @@ public final class MinecraftAdapter26
         }
         runtime.onWorldSave();
         clearPendingDrops();
+        clearComponentCaches();
         serverPlayers.clear();
         serverLevelsByDim.clear();
         runtime.playerInvSync().clearAll();
         if (runtime.isDedicatedServer()) {
             runtime.shutdown();
+        } else {
+            runtime.onServerStop();
         }
         this.serverInstance = null;
     }
@@ -4011,16 +4032,6 @@ public final class MinecraftAdapter26
         }
     }
 
-    private static final class PendingLocalBroadcast26 {
-        final long chanHash;
-        final byte[] body;
-
-        PendingLocalBroadcast26(long chanHash, byte[] body) {
-            this.chanHash = chanHash;
-            this.body = body;
-        }
-    }
-
     private boolean handleCmdNetSendServer26() {
         boolean dedicated = runtime.isDedicatedServer();
         ClassLoader remoteCl = null;
@@ -4046,68 +4057,56 @@ public final class MinecraftAdapter26
             return false;
         }
         long[] meta = new long[3];
-        List<PendingLocalBroadcast26> localBroadcasts = null;
-        try {
-            for (int i = 0; i < 64; i++) {
-                if (!runtime.peekPacketArenaMeta(true, meta)) {
-                    break;
-                }
-                int targetRaw = (int) meta[0];
-                long targetId = meta[0];
-                long chanHash = meta[2];
-                boolean isBroadcast = (targetRaw == 0 || targetRaw == HostCoreRuntime.NET_TARGET_BROADCAST);
-                if (!dedicated && !isBroadcast && targetRaw != HostCoreRuntime.NET_TARGET_TRACKING
-                    && isLocalPrimaryPlayer26(targetId)) {
-                    break;
-                }
-                byte[] body = runtime.popAnyPacketArena(true, meta);
-                if (body == null) {
-                    break;
-                }
-                if (targetRaw == HostCoreRuntime.NET_TARGET_TRACKING) {
-                    logOnceInfo("AD26_NET_S2C_TRACKING_UNSUPPORTED",
-                        "Skipped CMD_NET_SEND tracking-chunk packet: chunk watcher bitset unbound");
-                    continue;
-                }
-                String channel = HostCoreRuntime.resolvePacketChannelName(chanHash);
-                byte[] wireData = HostCoreRuntime.CHANNEL_MARROW_RAW.equals(channel)
-                    ? HostCoreRuntime.encodeMarrowRawFrame(chanHash, targetRaw, body)
-                    : body;
-                if (wireData == null) {
-                    diag.warn("AD26_NET_S2C_OVERSIZE", "Dropped oversized S2C packet channel='" + channel + "' len=" + body.length);
-                    continue;
-                }
-                Object pkt = bridge.wrapClientboundPacket(channel, wireData);
-                if (pkt == null) {
-                    continue;
-                }
-                if (isBroadcast) {
-                    for (Map.Entry<Long, Object> e : serverPlayers.entrySet()) {
-                        Long pidObj = e.getKey();
-                        Object pl = e.getValue();
-                        if (pidObj == null || pl == null || (!dedicated && isLocalPrimaryPlayer26(pidObj.longValue()))) {
-                            continue;
-                        }
-                        sendWrappedToServerPlayer26(bridge, pl, pkt);
-                    }
-                    if (!dedicated) {
-                        if (localBroadcasts == null) {
-                            localBroadcasts = new ArrayList<PendingLocalBroadcast26>(4);
-                        }
-                        localBroadcasts.add(new PendingLocalBroadcast26(chanHash, body));
-                    }
-                } else {
-                    Object pl = serverPlayers.get(Long.valueOf(targetId));
-                    if (pl != null) {
-                        sendWrappedToServerPlayer26(bridge, pl, pkt);
-                    }
-                }
+        for (int i = 0; i < 64; i++) {
+            if (!runtime.peekPacketArenaMeta(true, meta)) {
+                break;
             }
-        } finally {
-            if (localBroadcasts != null) {
-                for (int i = 0; i < localBroadcasts.size(); i++) {
-                    PendingLocalBroadcast26 b = localBroadcasts.get(i);
-                    runtime.enqueueNetS2cLocalRaw(b.chanHash, 0, b.body);
+            int targetRaw = (int) meta[0];
+            long targetId = meta[0];
+            long chanHash = meta[2];
+            boolean isBroadcast = (targetRaw == 0 || targetRaw == HostCoreRuntime.NET_TARGET_BROADCAST);
+            if (!dedicated && !isBroadcast && targetRaw != HostCoreRuntime.NET_TARGET_TRACKING
+                && isLocalPrimaryPlayer26(targetId)) {
+                break;
+            }
+            byte[] body = runtime.popAnyPacketArena(true, meta);
+            if (body == null) {
+                break;
+            }
+            if (targetRaw == HostCoreRuntime.NET_TARGET_TRACKING) {
+                logOnceInfo("AD26_NET_S2C_TRACKING_UNSUPPORTED",
+                    "Skipped CMD_NET_SEND tracking-chunk packet: chunk watcher bitset unbound");
+                continue;
+            }
+            String channel = HostCoreRuntime.resolvePacketChannelName(chanHash);
+            byte[] wireData = HostCoreRuntime.CHANNEL_MARROW_RAW.equals(channel)
+                ? HostCoreRuntime.encodeMarrowRawFrame(chanHash, targetRaw, body)
+                : body;
+            if (wireData == null) {
+                diag.warn("AD26_NET_S2C_OVERSIZE", "Dropped oversized S2C packet channel='" + channel + "' len=" + body.length);
+                continue;
+            }
+            Object pkt = bridge.wrapClientboundPacket(channel, wireData);
+            if (pkt == null) {
+                continue;
+            }
+            if (isBroadcast) {
+                for (Map.Entry<Long, Object> e : serverPlayers.entrySet()) {
+                    Long pidObj = e.getKey();
+                    Object pl = e.getValue();
+                    if (pidObj == null || pl == null || (!dedicated && isLocalPrimaryPlayer26(pidObj.longValue()))) {
+                        continue;
+                    }
+                    sendWrappedToServerPlayer26(bridge, pl, pkt);
+                }
+                if (!dedicated) {
+                    // Deliver the local copy to the separate inbound queue so later flushes do not resend it.
+                    runtime.enqueueNetS2cLocalRaw(chanHash, 0, body);
+                }
+            } else {
+                Object pl = serverPlayers.get(Long.valueOf(targetId));
+                if (pl != null) {
+                    sendWrappedToServerPlayer26(bridge, pl, pkt);
                 }
             }
         }
@@ -5914,15 +5913,99 @@ public final class MinecraftAdapter26
         out.set(itemHash, count, maxStack, metaId);
     }
 
+    private void syncComponentPatchCacheEpoch() {
+        long epoch = runtime.componentBridgeEpoch();
+        if (this.lastComponentBridgeEpoch == epoch) {
+            return;
+        }
+        synchronized (patchCacheEpochLock) {
+            if (this.lastComponentBridgeEpoch != epoch) {
+                hostPatchByMetaId.clear();
+                metaIdByHostPatch.clear();
+                this.lastComponentBridgeEpoch = epoch;
+            }
+        }
+    }
+
+    private void clearComponentCaches() {
+        VanillaPortBusBridge pb = this.portBusBridge;
+        if (pb != null) {
+            pb.clearTracked();
+        }
+        synchronized (patchCacheEpochLock) {
+            hostPatchByMetaId.clear();
+            metaIdByHostPatch.clear();
+            this.lastComponentBridgeEpoch = runtime.componentBridgeEpoch();
+        }
+    }
+
+    private static byte[] invalidComponentBytes() {
+        return new byte[] { 0 };
+    }
+
+    private byte[] encodeComponentPatchReadOnly(Object patch) {
+        if (patch == null) {
+            return null;
+        }
+        syncComponentPatchCacheEpoch();
+        ComponentInternBridge bridge = runtime.componentBridge();
+        Integer cached = metaIdByHostPatch.get(patch);
+        if (cached != null) {
+            int cachedId = cached.intValue();
+            if (cachedId != ComponentInternBridge.META_ID_EMPTY
+                && cachedId != ComponentInternBridge.META_ID_INVALID) {
+                byte[] bytes = bridge.lookupBytes(cachedId);
+                if (bytes != null) {
+                    return bytes;
+                }
+                metaIdByHostPatch.remove(patch, cached);
+                hostPatchByMetaId.remove(cached, patch);
+            }
+        }
+        ComponentPatchSerializer ser = componentPatchSerializer;
+        if (ser != null) {
+            try {
+                byte[] canonical = ser.encode(patch);
+                if (canonical != null && canonical.length > ComponentInternBridge.PATCH_HEADER_BYTES) {
+                    return canonical;
+                }
+            } catch (RuntimeException e) {
+                logOnceInfo("AD26_PATCH_SER_FALLBACK",
+                    "ComponentPatchSerializer failed; caching opaque entry: " + e.getMessage());
+            }
+        } else if (runtime.hasModernComponentPatchBridge()) {
+            try {
+                byte[] canonical = runtime.encodeHostComponentPatch(patch);
+                if (canonical != null && canonical.length > ComponentInternBridge.PATCH_HEADER_BYTES) {
+                    return canonical;
+                }
+            } catch (RuntimeException e) {
+                logOnceInfo("AD26_PATCH_ENCODE_FALLBACK",
+                    "ModernComponentSerializer could not encode patch directly; caching opaque entry: " + e.getMessage());
+            }
+        }
+        byte[] payload = patch.toString().getBytes(StandardCharsets.UTF_8);
+        return ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+            ComponentInternBridge.ComponentEntry.present(OPAQUE_PATCH_KEY, payload)));
+    }
+
     private int internComponentPatch(Object patch) {
         if (patch == null) {
             return ComponentInternBridge.META_ID_EMPTY;
         }
-        Integer cached = metaIdByHostPatch.get(patch);
-        if (cached != null && cached.intValue() != ComponentInternBridge.META_ID_EMPTY) {
-            return cached.intValue();
-        }
+        syncComponentPatchCacheEpoch();
         ComponentInternBridge bridge = runtime.componentBridge();
+        Integer cached = metaIdByHostPatch.get(patch);
+        if (cached != null) {
+            int cachedId = cached.intValue();
+            if (cachedId != ComponentInternBridge.META_ID_EMPTY
+                && cachedId != ComponentInternBridge.META_ID_INVALID
+                && bridge.containsMetaId(cachedId)) {
+                return cachedId;
+            }
+            metaIdByHostPatch.remove(patch, cached);
+            hostPatchByMetaId.remove(cached, patch);
+        }
         ComponentPatchSerializer ser = componentPatchSerializer;
         int metaId = ComponentInternBridge.META_ID_EMPTY;
         if (ser != null) {
@@ -5951,7 +6034,8 @@ public final class MinecraftAdapter26
             metaId = bridge.internPatch(Collections.singletonList(
                 ComponentInternBridge.ComponentEntry.present(OPAQUE_PATCH_KEY, payload)));
         }
-        if (metaId != ComponentInternBridge.META_ID_EMPTY) {
+        if (metaId != ComponentInternBridge.META_ID_EMPTY
+            && metaId != ComponentInternBridge.META_ID_INVALID) {
             hostPatchByMetaId.put(Integer.valueOf(metaId), patch);
             HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
             if (waResolver != null) {
@@ -7125,6 +7209,7 @@ public final class MinecraftAdapter26
                             + ": " + e.getMessage());
                 }
             }
+            syncComponentPatchCacheEpoch();
             Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
             if (cachedPatch != null) {
                 Object stack = sh.itemStackCtorItemCount.invokeExact(item, count);
@@ -7626,6 +7711,7 @@ public final class MinecraftAdapter26
             return;
         }
         lastShaderEnvFrame = shaderEnvFrameSeq;
+        shaderEnvSyncedThisFrame = true;
         float pt = 0.0f;
         try {
             float rawPt = readPartialTickFromMinecraft(mc);
@@ -8261,6 +8347,13 @@ public final class MinecraftAdapter26
         try {
             ClientHandles ch = ensureClientHandles(target != null ? target : mv);
             writeMatrices(ch, mv, proj);
+            if (!shaderEnvSyncedThisFrame && runtime.isShaderPackActive()) {
+                Object mc = minecraftInstance;
+                if (mc != null) {
+                    extractShaderEnvironment(mc);
+                }
+                syncShaderEnvironmentColors26(ch, mc, null);
+            }
             int out = runtime.onWorldPost(target, mv, proj, HostAbi.MC_26_1_2);
             applyClientControlOutputs(minecraftInstance, out);
         } catch (Throwable t) {
@@ -9766,7 +9859,7 @@ public final class MinecraftAdapter26
                 }
                 ServerHandles sh = serverHandles != null ? serverHandles : ensureServerHandlesForLoader(stack.getClass().getClassLoader());
                 if (sh == null || sh.itemStackGetComponentsPatch == null) {
-                    return null;
+                    return invalidComponentBytes();
                 }
                 try {
                     Object patch = sh.itemStackGetComponentsPatch.invokeExact(stack);
@@ -9777,16 +9870,16 @@ public final class MinecraftAdapter26
                         && (boolean) sh.dataComponentPatchIsEmpty.invokeExact(patch)) {
                         return null;
                     }
-                    int mid = internComponentPatch(patch);
-                    return mid != ComponentInternBridge.META_ID_EMPTY
-                        ? runtime.componentBridge().lookupBytes(mid)
-                        : null;
+                    byte[] canonical = encodeComponentPatchReadOnly(patch);
+                    return (canonical != null && canonical.length > ComponentInternBridge.PATCH_HEADER_BYTES)
+                        ? canonical
+                        : invalidComponentBytes();
                 } catch (Throwable t) {
                     if (t instanceof VirtualMachineError) {
                         throw (VirtualMachineError) t;
                     }
                     reportHookError("portBus.encodeComponents", t);
-                    return null;
+                    return invalidComponentBytes();
                 }
             }
 

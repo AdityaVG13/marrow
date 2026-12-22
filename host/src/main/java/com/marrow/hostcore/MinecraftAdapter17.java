@@ -539,6 +539,7 @@ public final class MinecraftAdapter17 implements
     private volatile boolean shadowDestroyPending;
     private volatile boolean inShadowPass;
     private boolean shadowPassRanThisFrame;
+    private boolean shaderEnvSyncedThisFrame;
     private long lastShadowPassFrame = Long.MIN_VALUE;
     private final Runnable shadowDisableCallback = new Runnable() {
         @Override
@@ -1256,6 +1257,11 @@ public final class MinecraftAdapter17 implements
                 handleWorldSave(serverRef, dir);
             }
         }
+        shaderEnvSyncedThisFrame = false;
+        VanillaPortBusBridge pb = this.portBusBridge;
+        if (pb != null) {
+            pb.clearTracked();
+        }
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
@@ -1308,6 +1314,7 @@ public final class MinecraftAdapter17 implements
             ensureHandles(this.loader);
         }
         shadowPassRanThisFrame = false;
+        shaderEnvSyncedThisFrame = false;
         if (shadowDestroyPending) {
             requestDestroyShadowResources(false);
         }
@@ -1357,6 +1364,7 @@ public final class MinecraftAdapter17 implements
         try {
             out = rt.onFrameEnd(mcInst);
         } finally {
+            shaderEnvSyncedThisFrame = false;
             rt.onShaderFrameEnd();
         }
         applyOut(out);
@@ -1364,6 +1372,7 @@ public final class MinecraftAdapter17 implements
 
     /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
     public void onWorldUnload() {
+        shaderEnvSyncedThisFrame = false;
         requestDestroyShadowResources(false);
         clearPendingDrops();
         jeiMenuRevisions.clear();
@@ -1959,7 +1968,11 @@ public final class MinecraftAdapter17 implements
         applyActiveCameraOverrideFromFrame();
         captureGlMatrices();
         if (rt.isShaderPackActive()) {
-            syncShaderEnvironmentColors17(target, pt >= 0.0f ? pt : 0.0f);
+            float safePt = pt >= 0.0f ? pt : 0.0f;
+            if (!shaderEnvSyncedThisFrame) {
+                syncShaderEnvironment(mc, safePt);
+            }
+            syncShaderEnvironmentColors17(target, safePt);
         }
         rt.flushRenderToHostFrame();
         rt.syncShaderUniforms();
@@ -2832,14 +2845,15 @@ public final class MinecraftAdapter17 implements
     private void syncShaderEnvironmentForWorld(
         Object world, Object player, Object view, Object mcInst, float pt, long worldTime, boolean hasWorldTime
     ) {
-        if (frameSeq != 0L && lastShaderEnvFrame == frameSeq) {
+        if (shaderEnvSyncedThisFrame && frameSeq != 0L && lastShaderEnvFrame == frameSeq) {
             return;
         }
-        lastShaderEnvFrame = frameSeq;
         SymHandles sh = this.h;
         if (sh == null) {
             return;
         }
+        lastShaderEnvFrame = frameSeq;
+        shaderEnvSyncedThisFrame = true;
         OffHeapRegion frame = rt.hostFrame();
         float clampedPt = Float.isFinite(pt) ? Math.max(0.0f, Math.min(1.0f, pt)) : 0.0f;
 
@@ -5234,6 +5248,7 @@ public final class MinecraftAdapter17 implements
         if (server != null) {
             if (prevServer != null && prevServer != server) {
                 clearPendingDrops();
+                rt.onServerStop();
             }
             this.serverRef = server;
         }
@@ -6569,7 +6584,9 @@ public final class MinecraftAdapter17 implements
             sh.blkSetBlockName.invoke(blk, normId.replace(':', '.'));
         }
         if (sh.blkSetTexName != null) {
-            sh.blkSetTexName.invoke(blk, normId);
+            VirtualPackV2 vp = rt.getVirtualPack();
+            String vanillaTex = vp != null ? vp.resolveLegacy17VanillaTextureName(normId) : null;
+            sh.blkSetTexName.invoke(blk, vanillaTex != null ? vanillaTex : normId);
         }
         double[] shape = getBlockShapeBox(e.defId);
         if (shape == null) {

@@ -108,6 +108,7 @@ public final class MinecraftAdapter21Test {
         testV79CommandVetoCombatChunkUseOnAndCreative();
         testVesselWireupHeldMetaAndCommittedBreak21();
         testShadowMatrixGuardEntityChunkKeybindAndNetBridge21();
+        testPortBusSerializerContractAndBroadcastDedup21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -4065,10 +4066,21 @@ public final class MinecraftAdapter21Test {
                 ad.onFrameBegin(mc);
                 checkEq("0", b.configs.get("hud.hidden"), "21 rejected hud.hidden retried on next frame");
 
-                // Composite-only active pack ungates syncShaderEnvironment.
+                // Off -> Pack between onFrameBegin and onWorldPost syncs shader env on Frame 0 (0 calls when Off).
+                ad.onWorldPost(null, null, null, HostAbi.MC_1_21_1);
+                checkEq(0, mc.level.sunCalls, "21 onWorldPost skips syncShaderEnvironment when Off");
                 rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
+                ad.onWorldPost(null, null, null, HostAbi.MC_1_21_1);
+                checkEq(1, mc.level.sunCalls, "21 Frame-0 Off->Pack syncs shader env in onWorldPost");
+                ad.onWorldPost(null, null, null, HostAbi.MC_1_21_1);
+                checkEq(1, mc.level.sunCalls, "21 onWorldPost does not re-sync shader env within same frame");
+                ad.onFrameEnd(mc);
+
+                // Composite-only active pack ungates syncShaderEnvironment on next frame.
                 ad.onFrameBegin(mc);
-                check(mc.level.sunCalls >= 1, "21 syncShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
+                checkEq(2, mc.level.sunCalls, "21 syncShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
+                ad.onWorldPost(null, null, null, HostAbi.MC_1_21_1);
+                checkEq(2, mc.level.sunCalls, "21 onWorldPost skips duplicate syncShaderEnvironment after onFrameBegin");
 
                 // HOOK_ITEM_ACTION writes HF_HELD_ITEM_HASH only (never sticks HF_COMBAT_LOOT_HASH) and scopes offhand.
                 long expectedHash = Xxh64.hash("ember:blade");
@@ -6104,6 +6116,202 @@ public final class MinecraftAdapter21Test {
             } finally {
                 adDed.uninstall();
                 rtDed.shutdown();
+            }
+        } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+
+    public static final class ErrPatchStack21 {
+        public V79Patch21 getComponentsPatch() {
+            throw new IllegalStateException("unreadable patch");
+        }
+    }
+
+    public static final class NamedPatch21 {
+        public final String tag;
+        public final boolean empty;
+        public NamedPatch21(String tag, boolean empty) {
+            this.tag = tag;
+            this.empty = empty;
+        }
+        public boolean isEmpty() { return empty; }
+        @Override public String toString() { return tag; }
+    }
+
+    public static final class NamedStack21 {
+        public final NamedPatch21 patch;
+        public NamedStack21(NamedPatch21 patch) { this.patch = patch; }
+        public NamedPatch21 getComponentsPatch() { return patch; }
+    }
+
+    private static void testPortBusSerializerContractAndBroadcastDedup21() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-ad21-portser-");
+        try {
+            Field fSer = MinecraftAdapter21.class.getDeclaredField("portBusStackSerializer");
+            fSer.setAccessible(true);
+
+            // 1. Missing getComponentsPatch handle maps to META_ID_INVALID (not META_ID_EMPTY).
+            HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("miss"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rtMiss.loadMappings(buildMvmap(HostAbi.MC_1_21_1, Collections.<RawEntry>emptyList()));
+                rtMiss.init(0L);
+                MinecraftAdapter21 adMiss = new MinecraftAdapter21(rtMiss);
+                @SuppressWarnings("unchecked")
+                ComponentInternBridge.StackSerializer<Object> serMiss =
+                    (ComponentInternBridge.StackSerializer<Object>) fSer.get(adMiss);
+                byte[] rawMiss = serMiss.encodeComponents(new Object());
+                check(rawMiss != null && rawMiss.length > 0, "21 missing handles returns non-empty invalid marker");
+                checkEq(ComponentInternBridge.META_ID_INVALID,
+                    rtMiss.componentBridge().internStack(new Object(), serMiss),
+                    "21 missing handles internStack -> META_ID_INVALID");
+                checkEq(ComponentInternBridge.META_ID_INVALID,
+                    rtMiss.componentBridge().lookupIdByBytes(rawMiss, 0, rawMiss.length),
+                    "21 missing handles lookupIdByBytes -> META_ID_INVALID");
+                checkEq(0, rtMiss.componentBridge().size(), "21 missing handles does not insert entry");
+            } finally {
+                rtMiss.shutdown();
+            }
+
+            // 2. Throwing getComponentsPatch maps to META_ID_INVALID without mutating componentBridge.
+            List<RawEntry> eErr = Arrays.asList(
+                rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(ErrPatchStack21.class)),
+                rawClass("net/minecraft/core/component/DataComponentPatch", iname(V79Patch21.class)),
+                rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getComponentsPatch",
+                    "()Lnet/minecraft/core/component/DataComponentPatch;",
+                    "getComponentsPatch", "()" + ldesc(V79Patch21.class))
+            );
+            HostCoreRuntime rtErr = new HostCoreRuntime(new MockBackend(), tmp.resolve("err"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rtErr.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eErr));
+                rtErr.init(0L);
+                MinecraftAdapter21 adErr = new MinecraftAdapter21(rtErr);
+                @SuppressWarnings("unchecked")
+                ComponentInternBridge.StackSerializer<Object> serErr =
+                    (ComponentInternBridge.StackSerializer<Object>) fSer.get(adErr);
+                checkEq(ComponentInternBridge.META_ID_INVALID,
+                    rtErr.componentBridge().internStack(new ErrPatchStack21(), serErr),
+                    "21 throwing getComponentsPatch -> META_ID_INVALID");
+                checkEq(0, rtErr.componentBridge().size(), "21 throwing getComponentsPatch leaves bridge empty");
+            } finally {
+                rtErr.shutdown();
+            }
+
+            // 3. Read-only encoding does not leak refs; internStack acquires refCount 1 and release drops to 0.
+            List<RawEntry> eOk = Arrays.asList(
+                rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(NamedStack21.class)),
+                rawClass("net/minecraft/core/component/DataComponentPatch", iname(NamedPatch21.class)),
+                rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getComponentsPatch",
+                    "()Lnet/minecraft/core/component/DataComponentPatch;",
+                    "getComponentsPatch", "()" + ldesc(NamedPatch21.class)),
+                rawMethod("net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z", "isEmpty", "()Z")
+            );
+            HostCoreRuntime rtOk = new HostCoreRuntime(new MockBackend(), tmp.resolve("ok"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rtOk.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eOk));
+                rtOk.init(0L);
+                MinecraftAdapter21 adOk = new MinecraftAdapter21(rtOk);
+                @SuppressWarnings("unchecked")
+                ComponentInternBridge.StackSerializer<Object> serOk =
+                    (ComponentInternBridge.StackSerializer<Object>) fSer.get(adOk);
+                ComponentInternBridge cb = rtOk.componentBridge();
+
+                check(serOk.encodeComponents(null) == null, "21 null stack -> null");
+                check(serOk.encodeComponents(new NamedStack21(new NamedPatch21("empty", true))) == null,
+                    "21 empty patch -> null");
+
+                NamedStack21 stA1 = new NamedStack21(new NamedPatch21("sharp=5", false));
+                byte[] ro = serOk.encodeComponents(stA1);
+                check(ro != null && ro.length > ComponentInternBridge.PATCH_HEADER_BYTES,
+                    "21 read-only encode returns canonical MCP1 bytes");
+                checkEq(0, cb.size(), "21 read-only encode does not insert into componentBridge");
+                checkEq(0, cb.pinnedCount(), "21 read-only encode does not pin any entry");
+
+                int id = cb.internStack(stA1, serOk);
+                check(id != ComponentInternBridge.META_ID_EMPTY && id != ComponentInternBridge.META_ID_INVALID,
+                    "21 internStack returns valid metaId");
+                checkEq(1, cb.refCount(id), "21 internStack refCount is 1 (no leaked temporary ref)");
+
+                NamedStack21 stA2 = new NamedStack21(new NamedPatch21("sharp=5", false));
+                byte[] ro2 = serOk.encodeComponents(stA2);
+                check(Arrays.equals(ro, ro2), "21 distinct equal patch encodes identically");
+                checkEq(1, cb.refCount(id), "21 read-only encode on distinct equal patch keeps refCount 1");
+                check(cb.release(id), "21 release succeeds");
+                checkEq(0, cb.refCount(id), "21 release returns refCount to 0");
+                checkEq(0, cb.pinnedCount(), "21 pinnedCount drops to 0");
+
+                // Custom ComponentMetaCodec uses scratch bridge and returns META_ID_INVALID on rejection.
+                rtOk.onServerStop();
+                final byte[] customBytes = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentInternBridge.ComponentEntry.present("minecraft:damage",
+                        ComponentInternBridge.encodeI32Payload(7))));
+                adOk.setComponentMetaCodec(new MinecraftAdapter21.ComponentMetaCodec() {
+                    @Override
+                    public int internPatch(Object componentPatch, ComponentInternBridge bridge) {
+                        if (componentPatch instanceof NamedPatch21 && "bad".equals(((NamedPatch21) componentPatch).tag)) {
+                            return ComponentInternBridge.META_ID_INVALID;
+                        }
+                        return bridge.internCanonical(customBytes);
+                    }
+                });
+                byte[] codecBytes = serOk.encodeComponents(new NamedStack21(new NamedPatch21("good", false)));
+                check(Arrays.equals(customBytes, codecBytes), "21 custom codec encodes canonical bytes");
+                checkEq(0, cb.size(), "21 custom codec read-only encode leaves runtime bridge untouched");
+                checkEq(ComponentInternBridge.META_ID_INVALID,
+                    cb.internStack(new NamedStack21(new NamedPatch21("bad", false)), serOk),
+                    "21 custom codec META_ID_INVALID propagates");
+                checkEq(0, cb.size(), "21 custom codec rejection leaves runtime bridge empty");
+
+                // onServerStop clears adapter patch cache epoch so stale IDs cannot alias across worlds.
+                int cid = cb.internStack(new NamedStack21(new NamedPatch21("good", false)), serOk);
+                checkEq(1, cb.refCount(cid), "21 custom codec internStack refCount 1");
+                rtOk.onServerStop();
+                checkEq(0, cb.size(), "21 onServerStop clears runtime bridge");
+            } finally {
+                rtOk.shutdown();
+            }
+
+            // 4. Integrated server broadcast flush does not resend to LAN guest before local client reads.
+            HostCoreRuntime rtLan = new HostCoreRuntime(new MockBackend(), tmp.resolve("lan"), HostAbi.MC_1_21_1, true, false, false);
+            rtLan.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(true)));
+            rtLan.init(0L);
+            rtLan.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 1L);
+            MinecraftAdapter21 adLan = new MinecraftAdapter21(rtLan);
+            adLan.install();
+            try {
+                WireMc21 mc = new WireMc21(new WireOpts21());
+                mc.singleplayer = new Object();
+                adLan.setMinecraft(mc);
+                WireNetPlayer21 localPl = new WireNetPlayer21(1);
+                WireNetPlayer21 guestPl = new WireNetPlayer21(2);
+                Field fPlayers = MinecraftAdapter21.class.getDeclaredField("playersById");
+                fPlayers.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Map<Long, Object> pmap = (Map<Long, Object>) fPlayers.get(adLan);
+                pmap.put(Long.valueOf(1L), localPl);
+                pmap.put(Long.valueOf(2L), guestPl);
+
+                check(rtLan.enqueueNetS2cLocal(0L, VanillaJeiTransferBridge.UTILITY_CHANNEL, new byte[] { 4, 5, 6 }, 0, 3),
+                    "21 enqueue target-0 broadcast onto S2C ring");
+                check(adLan.onServerCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                    "21 first CMD_NET_SEND flush succeeds");
+                checkEq(1, guestPl.connection.sent.size(), "21 LAN guest received broadcast once on flush 1");
+                checkEq(0, localPl.connection.sent.size(), "21 local player not sent remote packet");
+                check(!rtLan.peekPacketArenaMeta(true, new long[3]),
+                    "21 outbound S2C ring empty after broadcast flush");
+
+                // Second flush before local client reads its copy must not resend to LAN guest.
+                check(adLan.onServerCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                    "21 second CMD_NET_SEND flush succeeds");
+                checkEq(1, guestPl.connection.sent.size(), "21 LAN guest does not receive duplicate broadcast on flush 2");
+                check(Arrays.equals(new byte[] { 4, 5, 6 }, rtLan.popNetS2c(VanillaJeiTransferBridge.UTILITY_CHANNEL)),
+                    "21 local client receives broadcast copy from inbound queue");
+                check(rtLan.popNetS2c(VanillaJeiTransferBridge.UTILITY_CHANNEL) == null,
+                    "21 local broadcast copy consumed once");
+            } finally {
+                adLan.uninstall();
+                rtLan.shutdown();
             }
         } finally {
             deleteRecursive(tmp);

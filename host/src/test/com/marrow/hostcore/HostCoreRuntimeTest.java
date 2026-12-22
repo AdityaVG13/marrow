@@ -68,6 +68,7 @@ public final class HostCoreRuntimeTest {
             testV79CombatDamageNetSendCreativeAndGbufferResolved(tmp);
             testVesselWireupOldLightingHeldMetaAndItemAction(tmp);
             testSuppressDropsOldLightingBit4ThreadLocalItemActionAndSoundUnload(tmp);
+            testTeardownComponentClearDedupResetPreWaterDeferredAndLocalBroadcast(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -4295,6 +4296,292 @@ public final class HostCoreRuntimeTest {
             }
         } finally {
             MarrowBridge.setShaderDisableOldLighting(prevOldLighting);
+        }
+    }
+
+
+    private static void testTeardownComponentClearDedupResetPreWaterDeferredAndLocalBroadcast(Path tmp) throws Exception {
+        // 1. ComponentInternBridge clears on full teardown (shutdown, onServerStop, onDisconnect,
+        //    world-directory switch) and is preserved across per-dimension onWorldUnload(int).
+        HostCoreRuntime rtComp = new HostCoreRuntime(new MockBackend(), tmp.resolve("comp-life"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtComp.init(0L);
+            ComponentInternBridge cb = rtComp.componentBridge();
+            byte[] canonA = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present("demo:tag", new byte[] { 1, 2 })));
+            byte[] canonB = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present("demo:blood", new byte[] { 3, 4 })));
+            int jvmId = cb.internCanonical(canonA);
+            check(jvmId != ComponentInternBridge.META_ID_EMPTY && jvmId != ComponentInternBridge.META_ID_INVALID,
+                "interned jvm metaId before unload");
+            int bloodId = 0x80000001;
+            byte[] cmdPayload = HostCoreRuntime.encodeComponentInternPayload(bloodId, 0, canonB);
+            byte[] cmdRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_COMPONENT_INTERN, 0, cmdPayload, 0, cmdPayload.length);
+            check(rtComp.rings().serverCmd.tryPush(cmdRec, 0, cmdRec.length), "push CMD_COMPONENT_INTERN");
+            rtComp.drainServerCommands();
+            checkEq(2, cb.size(), "both jvm and blood CMD_COMPONENT_INTERN entries resident");
+
+            long ep0 = rtComp.componentBridgeEpoch();
+            rtComp.onWorldUnload(0);
+            rtComp.onWorldUnload(-1);
+            rtComp.onWorldUnload();
+            checkEq(2, cb.size(), "per-dimension onWorldUnload preserves componentBridge entries");
+            check(cb.containsMetaId(jvmId) && cb.containsMetaId(bloodId),
+                "per-dimension onWorldUnload preserves both metaIds");
+            checkEq(ep0, rtComp.componentBridgeEpoch(), "per-dimension onWorldUnload leaves epoch unchanged");
+
+            Path worldA = tmp.resolve("world-a");
+            Path worldB = tmp.resolve("world-b");
+            rtComp.onWorldLoad(worldA);
+            rtComp.onWorldLoad(worldA);
+            checkEq(2, cb.size(), "initial and same-dir onWorldLoad preserve componentBridge entries");
+            rtComp.onWorldLoad(worldB);
+            checkEq(0, cb.size(), "switching worldDir clears componentBridge entries");
+            checkEq(0, cb.pinnedCount(), "switching worldDir clears pinned count");
+            check(rtComp.componentBridgeEpoch() > ep0, "switching worldDir increments componentBridgeEpoch");
+
+            long ep1 = rtComp.componentBridgeEpoch();
+            cb.internCanonical(canonA);
+            cb.insertWithId(bloodId, canonB, 0, canonB.length);
+            checkEq(2, cb.size(), "re-populated before onServerStop");
+            rtComp.onServerStop();
+            checkEq(0, cb.size(), "onServerStop clears componentBridge entries");
+            checkEq(0, cb.pinnedCount(), "onServerStop clears pinned count");
+            check(rtComp.componentBridgeEpoch() > ep1, "onServerStop increments componentBridgeEpoch");
+
+            long ep2 = rtComp.componentBridgeEpoch();
+            cb.internCanonical(canonA);
+            rtComp.onDisconnect();
+            checkEq(0, cb.size(), "onDisconnect clears componentBridge entries");
+            check(rtComp.componentBridgeEpoch() > ep2, "onDisconnect increments componentBridgeEpoch");
+
+            cb.internCanonical(canonA);
+            cb.insertWithId(bloodId, canonB, 0, canonB.length);
+            rtComp.shutdown();
+            checkEq(0, cb.size(), "shutdown clears componentBridge entries");
+            checkEq(0, cb.pinnedCount(), "shutdown clears pinned count");
+        } finally {
+            rtComp.shutdown();
+        }
+
+        // 2. NativeShaderBridge.invalidateDeduplicationState on detach/reset/recycled gbufferFbo/world load/reload.
+        MockBackend bIdle = new MockBackend();
+        HostCoreRuntime rtIdle = new HostCoreRuntime(bIdle, tmp.resolve("nsb-lazy"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtIdle.setGbufferShaderPrograms(false, null, 0, 0, 1024, 0, 0, 0);
+            rtIdle.onWorldLoad(tmp.resolve("w-idle"));
+            rtIdle.beginResourceReload();
+            rtIdle.endResourceReload();
+            java.lang.reflect.Field fNsb = HostCoreRuntime.class.getDeclaredField("nativeShaderBridge");
+            fNsb.setAccessible(true);
+            check(fNsb.get(rtIdle) == null, "invalidation helpers do not lazily construct nativeShaderBridge");
+        } finally {
+            rtIdle.shutdown();
+        }
+
+        MockBackend bs = new MockBackend();
+        HostCoreRuntime rts = new HostCoreRuntime(bs, tmp.resolve("nsb-dedup"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rts.setGbufferGlCallbacksForTest(new StubGl());
+            rts.init(0x1234L);
+            long addr = rts.hostFrame().address();
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 44;
+            bs.shaderStateResponse = NativeShaderBridge.ShaderState.encode(true, 1024, 12, 0, 0, progs);
+
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            NativeShaderBridge nsb = rts.nativeShaderBridge();
+            checkEq(1L, nsb.stateApplyCount(), "initial sync applies once");
+            rts.onShaderFrameEnd();
+
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(1L, nsb.stateApplyCount(), "steady frame deduplicates");
+            rts.onShaderFrameEnd();
+
+            // External disable resets gbufferBridge -> next sync re-applies same FBO.
+            rts.setGbufferShaderPrograms(false, null, 0, 0, 1024, 0, 0, 0);
+            check(!rts.gbufferBridge().isEnabled(), "external disable turns gbufferBridge off");
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            check(rts.gbufferBridge().isEnabled(), "next sync re-enables gbufferBridge after external disable");
+            checkEq(2L, nsb.stateApplyCount(), "external disable invalidates shader dedup");
+            rts.onShaderFrameEnd();
+
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(2L, nsb.stateApplyCount(), "steady frame deduplicates after re-enable");
+            rts.onShaderFrameEnd();
+
+            // External recycled gbufferFbo (12 -> 12) invalidates dedup.
+            rts.setGbufferShaderPrograms(true, progs, 12, 0, 1024, 0, 0, 0);
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(3L, nsb.stateApplyCount(), "recycled gbufferFbo invalidates shader dedup");
+            rts.onShaderFrameEnd();
+
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(3L, nsb.stateApplyCount(), "steady frame deduplicates after recycled gbufferFbo");
+            rts.onShaderFrameEnd();
+
+            // World load invalidates dedup.
+            rts.onWorldLoad(tmp.resolve("w-reload"));
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(4L, nsb.stateApplyCount(), "onWorldLoad invalidates shader dedup");
+            rts.onShaderFrameEnd();
+
+            // beginResourceReload invalidates dedup.
+            rts.beginResourceReload();
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(5L, nsb.stateApplyCount(), "beginResourceReload invalidates shader dedup");
+            rts.onShaderFrameEnd();
+
+            // endResourceReload invalidates dedup.
+            rts.endResourceReload();
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(6L, nsb.stateApplyCount(), "endResourceReload invalidates shader dedup");
+            rts.onShaderFrameEnd();
+
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(6L, nsb.stateApplyCount(), "steady frame deduplicates after reload");
+            rts.onShaderFrameEnd();
+
+            // uninstallFromBridge invalidates dedup.
+            rts.installIntoBridge();
+            rts.uninstallFromBridge();
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(addr);
+            checkEq(7L, nsb.stateApplyCount(), "uninstallFromBridge invalidates shader dedup");
+            rts.onShaderFrameEnd();
+        } finally {
+            rts.shutdown();
+        }
+
+        // 3. Pre-water HOOK_WORLD_DEFERRED unwinds active opaque stage and runs once per frame.
+        final MockBackend bd = new MockBackend();
+        bd.hooksMask = HostAbi.HOOK_WORLD_GBUFFER | HostAbi.HOOK_WORLD_DEFERRED;
+        final HostCoreRuntime rtd = new HostCoreRuntime(bd, tmp.resolve("prewater"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtd.setGbufferGlCallbacksForTest(new StubGl());
+            rtd.init(0L);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 10;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 11;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER] = 12;
+            progs[ShaderGbufferBridge.STAGE_SHADOW] = 13;
+            rtd.setGbufferShaderPrograms(true, progs, 5, 6, 1024, 0, 0, 0);
+
+            final int[] stageDuringDeferred = new int[] { -99 };
+            bd.onDispatch = new Runnable() {
+                @Override
+                public void run() {
+                    if (!bd.dispatchedHooks.isEmpty()
+                        && bd.dispatchedHooks.get(bd.dispatchedHooks.size() - 1).longValue() == HostAbi.HOOK_WORLD_DEFERRED) {
+                        stageDuringDeferred[0] = rtd.gbufferBridge().getCurrentStage();
+                    }
+                }
+            };
+
+            long addr = rtd.hostFrame().address();
+            rtd.onShaderFrameBegin(addr);
+            rtd.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            checkEq(1, countHook(bd, HostAbi.HOOK_WORLD_GBUFFER), "terrain dispatches HOOK_WORLD_GBUFFER");
+            checkEq(0, countHook(bd, HostAbi.HOOK_WORLD_DEFERRED), "terrain does not dispatch HOOK_WORLD_DEFERRED");
+            checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, rtd.gbufferBridge().getCurrentStage(), "terrain stage active");
+
+            // Transition directly to water without explicit STAGE_NONE -> unwinds terrain before deferred dispatch.
+            rtd.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            checkEq(1, countHook(bd, HostAbi.HOOK_WORLD_DEFERRED), "first water stage dispatches HOOK_WORLD_DEFERRED");
+            checkEq(ShaderGbufferBridge.STAGE_NONE, stageDuringDeferred[0],
+                "active opaque stage unwound before HOOK_WORLD_DEFERRED");
+            checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, rtd.gbufferBridge().getCurrentStage(),
+                "water stage active after HOOK_WORLD_DEFERRED");
+
+            // Second translucent water stage in same frame does not re-dispatch.
+            rtd.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER);
+            checkEq(1, countHook(bd, HostAbi.HOOK_WORLD_DEFERRED), "HOOK_WORLD_DEFERRED is single-shot per frame");
+            rtd.onShaderFrameEnd();
+
+            // Shadow pass suppresses HOOK_WORLD_DEFERRED; normal water stage in same frame still runs it.
+            rtd.onShaderFrameBegin(addr);
+            rtd.gbufferBridge().beginShadowPass();
+            try {
+                rtd.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+                checkEq(1, countHook(bd, HostAbi.HOOK_WORLD_DEFERRED), "shadow pass suppresses HOOK_WORLD_DEFERRED");
+            } finally {
+                rtd.gbufferBridge().endShadowPass();
+            }
+            rtd.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            checkEq(2, countHook(bd, HostAbi.HOOK_WORLD_DEFERRED), "next frame water dispatches HOOK_WORLD_DEFERRED");
+            rtd.onShaderFrameEnd();
+
+            // Disable/re-enable resets per-frame deferred latch.
+            rtd.onShaderFrameBegin(addr);
+            rtd.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            checkEq(3, countHook(bd, HostAbi.HOOK_WORLD_DEFERRED), "frame 3 water dispatches deferred");
+            rtd.setGbufferShaderPrograms(false, null, 0, 0, 1024, 0, 0, 0);
+            rtd.setGbufferShaderPrograms(true, progs, 5, 6, 1024, 0, 0, 0);
+            rtd.onShaderFrameBegin(addr);
+            rtd.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            checkEq(4, countHook(bd, HostAbi.HOOK_WORLD_DEFERRED), "re-enable resets deferred latch");
+            rtd.onShaderFrameEnd();
+        } finally {
+            rtd.shutdown();
+        }
+
+        // Without HOOK_WORLD_DEFERRED active, nothing is dispatched on water transition.
+        MockBackend bNoDef = new MockBackend();
+        bNoDef.hooksMask = HostAbi.HOOK_WORLD_GBUFFER;
+        HostCoreRuntime rtNoDef = new HostCoreRuntime(bNoDef, tmp.resolve("nodef"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtNoDef.setGbufferGlCallbacksForTest(new StubGl());
+            rtNoDef.init(0L);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 11;
+            rtNoDef.setGbufferShaderPrograms(true, progs, 5, 0, 1024, 0, 0, 0);
+            rtNoDef.onShaderFrameBegin(rtNoDef.hostFrame().address());
+            rtNoDef.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            checkEq(0, countHook(bNoDef, HostAbi.HOOK_WORLD_DEFERRED), "inactive HOOK_WORLD_DEFERRED is skipped");
+            rtNoDef.onShaderFrameEnd();
+        } finally {
+            rtNoDef.shutdown();
+        }
+
+        // 4. Separate local S2C inbound queue never pushes broadcast copies back onto the outbound ring.
+        HostCoreRuntime rtNet = new HostCoreRuntime(new MockBackend(), tmp.resolve("local-s2c"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtNet.init(0L);
+            byte[] payload = new byte[] { 11, 22, 33 };
+            check(rtNet.enqueueNetS2cLocalRaw(Xxh64.hash("demo:bc"), 0, payload), "enqueueNetS2cLocalRaw accepted");
+            payload[0] = 99;
+            check(!rtNet.peekPacketArenaMeta(true, new long[3]), "local inbound copy stays off outbound S2C ring");
+            check(rtNet.popAnyPacketArena(true, new long[3]) == null, "popAnyPacketArena does not see local inbound copy");
+            check(rtNet.popNetS2c("demo:other") == null, "unrelated channel does not pop head local copy");
+            byte[] got = rtNet.popNetS2c("demo:bc");
+            check(Arrays.equals(new byte[] { 11, 22, 33 }, got), "popNetS2c returns defensive copy of local broadcast");
+            check(rtNet.popNetS2c("demo:bc") == null, "local broadcast delivered once");
+
+            check(rtNet.enqueueNetS2cLocalRaw(Xxh64.hash("demo:bc"), 0, new byte[] { 5 }), "enqueue before onServerStop");
+            rtNet.onServerStop();
+            check(rtNet.popNetS2c("demo:bc") == null, "onServerStop clears queued local inbound broadcasts");
+        } finally {
+            rtNet.shutdown();
+        }
+        check(!rtNet.enqueueNetS2cLocalRaw(Xxh64.hash("demo:bc"), 0, new byte[] { 1 }), "rejected after shutdown");
+
+        HostCoreRuntime rtDedNet = new HostCoreRuntime(new MockBackend(), tmp.resolve("ded-s2c"), HostAbi.MC_1_21_1, true, false, true);
+        try {
+            check(!rtDedNet.enqueueNetS2cLocalRaw(Xxh64.hash("demo:bc"), 0, new byte[] { 1 }),
+                "rejected on dedicated server");
+        } finally {
+            rtDedNet.shutdown();
         }
     }
 

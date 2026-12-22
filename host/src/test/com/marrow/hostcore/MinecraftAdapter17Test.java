@@ -193,6 +193,7 @@ public final class MinecraftAdapter17Test {
             testV79CommandVetoCombatPayloadsUseOnAndPotionBounds(tmpRoot);
             testVesselWireupHeldMetaMmdl2AndCommittedBreak(tmpRoot);
             testHostWorldActionsRoutingAndKeybinds17(tmpRoot);
+            testVanillaAtlasIconBinding17(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -2669,10 +2670,19 @@ public final class MinecraftAdapter17Test {
             ad.onFrameBegin(mc);
             check("0".equals(b.configs.get("hud.hidden")), "1.7.10 rejected hud.hidden retried on next frame");
 
-            // Composite-only active pack ungates syncShaderEnvironment.
+            // Off -> Pack between onFrameBegin and onWorldPost syncs shader env on Frame 0 (0 calls when Off).
+            ad.onWorldPost(null, null, null, HostAbi.MC_1_7_10);
+            checkEq(0, mc.theWorld.sunCalls, "1.7.10 onWorldPost skips syncShaderEnvironment when Off");
             rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
+            ad.onWorldPost(null, null, null, HostAbi.MC_1_7_10);
+            checkEq(1, mc.theWorld.sunCalls, "1.7.10 Frame-0 Off->Pack syncs shader env in onWorldPost");
+            ad.onWorldPost(null, null, null, HostAbi.MC_1_7_10);
+            checkEq(1, mc.theWorld.sunCalls, "1.7.10 onWorldPost does not re-sync shader env within same frame");
+            ad.onFrameEnd(mc);
+
+            // Composite-only active pack ungates syncShaderEnvironment on next frame.
             ad.onFrameBegin(mc);
-            check(mc.theWorld.sunCalls >= 1, "1.7.10 syncShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
+            check(mc.theWorld.sunCalls >= 2, "1.7.10 syncShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
 
             // F1 (GLFW 290) tap toggles hideGUI edge-triggered.
             int word = 290 >>> 6;
@@ -4168,6 +4178,116 @@ public final class MinecraftAdapter17Test {
                 checkEq(2, WireKey17.resetCalls, "1.7.10 resetKeyBindingArrayAndHash called for new GameSettings");
             } finally {
                 ad.uninstall();
+            }
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+
+    public static final class TexBindBlock17 {
+        public String texName;
+        public TexBindBlock17 setBlockTextureName(String name) {
+            this.texName = name;
+            return this;
+        }
+    }
+
+    private static byte[][] buildMiniVfs17(final String[][] entries) {
+        int n = entries.length;
+        final List<Integer> order = new ArrayList<Integer>(n);
+        final byte[][] paths = new byte[n][];
+        final byte[][] datas = new byte[n][];
+        final long[] hashes = new long[n];
+        for (int i = 0; i < n; i++) {
+            order.add(Integer.valueOf(i));
+            paths[i] = entries[i][0].getBytes(StandardCharsets.UTF_8);
+            datas[i] = entries[i][1].getBytes(StandardCharsets.UTF_8);
+            hashes[i] = Xxh64.hash(entries[i][0]);
+        }
+        Collections.sort(order, new Comparator<Integer>() {
+            @Override
+            public int compare(Integer a, Integer b) {
+                return Long.compareUnsigned(hashes[a.intValue()], hashes[b.intValue()]);
+            }
+        });
+        ByteArrayOutputStream arenaOut = new ByteArrayOutputStream();
+        int[] pathOffs = new int[n];
+        long[] dataOffs = new long[n];
+        for (int i = 0; i < n; i++) {
+            int idx = order.get(i).intValue();
+            pathOffs[i] = arenaOut.size();
+            arenaOut.write(paths[idx], 0, paths[idx].length);
+            dataOffs[i] = arenaOut.size();
+            arenaOut.write(datas[idx], 0, datas[idx].length);
+        }
+        while ((arenaOut.size() & 63) != 0) {
+            arenaOut.write(0);
+        }
+        byte[] vfs = new byte[n * VirtualPackV2.ASSET_ENTRY_STRIDE];
+        for (int i = 0; i < n; i++) {
+            int idx = order.get(i).intValue();
+            HostCoreRuntime.putLe64(vfs, i * 8, hashes[idx]);
+            Xxh64.putLe32(vfs, 8 * n + i * 4, pathOffs[i]);
+            Xxh64.putLe32(vfs, 12 * n + i * 4, paths[idx].length);
+            HostCoreRuntime.putLe64(vfs, 16 * n + i * 8, dataOffs[i]);
+            Xxh64.putLe32(vfs, 24 * n + i * 4, datas[idx].length);
+            Xxh64.putLe32(vfs, 28 * n + i * 4, 0);
+        }
+        return new byte[][] { vfs, arenaOut.toByteArray() };
+    }
+
+    private static void testVanillaAtlasIconBinding17(Path tmpRoot) throws Exception {
+        String cBlk = iname(TexBindBlock17.class);
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/block/Block", cBlk },
+            },
+            new String[0][],
+            new String[][] {
+                { "net/minecraft/block/Block", "setBlockTextureName",
+                    "(Ljava/lang/String;)Lnet/minecraft/block/Block;",
+                    "setBlockTextureName", "(Ljava/lang/String;)L" + cBlk + ";" },
+            }
+        );
+        HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmpRoot.resolve("tex-bind-17"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            byte[][] slot = buildMiniVfs17(new String[][] {
+                { "assets/demo/models/block/painted_oak.json", "{\"parent\":\"minecraft:block/oak_planks\"}" },
+                { "assets/demo/models/block/silent_oak_pressure_plate.json",
+                    "{\"parent\":\"minecraft:block/pressure_plate_up\",\"textures\":{\"texture\":\"minecraft:block/oak_planks\"}}" },
+                { "assets/demo/models/block/resetting_lever_five.json",
+                    "{\"parent\":\"minecraft:block/lever\",\"textures\":{\"lever\":\"minecraft:block/lever\"}}" },
+                { "assets/demo/models/block/custom_machine.json", "{\"parent\":\"minecraft:block/oak_planks\"}" },
+                { "assets/demo/textures/block/custom_machine.png", "png" },
+            });
+            rt.getVirtualPack().mountSlot(0, slot[0], slot[1]);
+            rt.init(0L);
+            MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+            ad.bindClassLoader(TexBindBlock17.class.getClassLoader());
+            java.lang.reflect.Field fH = MinecraftAdapter17.class.getDeclaredField("h");
+            fH.setAccessible(true);
+            Object sh = fH.get(ad);
+            Method mCfg = MinecraftAdapter17.class.getDeclaredMethod(
+                "configureProxyBlock",
+                sh.getClass(), Object.class, MinecraftAdapter17.BlockDef17.class, String.class, boolean.class);
+            mCfg.setAccessible(true);
+
+            String[][] cases = new String[][] {
+                { "demo:painted_oak", "planks_oak" },
+                { "demo:silent_oak_pressure_plate", "planks_oak" },
+                { "demo:resetting_lever_five", "lever" },
+                { "demo:custom_machine", "demo:custom_machine" },
+                { "demo:unknown_block", "demo:unknown_block" },
+            };
+            for (int i = 0; i < cases.length; i++) {
+                TexBindBlock17 blk = new TexBindBlock17();
+                MinecraftAdapter17.BlockDef17 def = new MinecraftAdapter17.BlockDef17(
+                    i, Xxh64.hash(cases[i][0]), cases[i][0], 1.5f, 3.0f, 0, 0, 0, null);
+                mCfg.invoke(ad, sh, blk, def, cases[i][0], Boolean.TRUE);
+                check(cases[i][1].equals(blk.texName),
+                    "1.7.10 atlas icon for " + cases[i][0] + " (expected=" + cases[i][1] + ", actual=" + blk.texName + ")");
             }
         } finally {
             rt.shutdown();
