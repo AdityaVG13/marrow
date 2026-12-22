@@ -23,8 +23,13 @@ pub const BMOD_MAX_RESP_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 /// Hard upper bound in bytes for `DataV2.read_clot_section` vtable responses (`32 MiB` payload + `12` B header).
 pub const BMOD_MAX_CLOT_SECTION_RESP_BYTES: u64 = (32u64 * 1024u64 * 1024u64) + 12u64
 
-/// Extra initial response buffer capacity in bytes reserved by `UiV2.text_edit` beyond the input value length (`256` bytes).
+/// Initial response buffer capacity hint in bytes for variable-length vtable calls (`256` bytes).
 pub const BMOD_DYN_INIT_BYTES: u64 = 256u64
+
+priv const BMOD_TEXT_EDIT_HDR_BYTES: u64 = 5u64
+priv const BMOD_TEXT_EDIT_DEFAULT_MAX_CHARS: u64 = 1024u64
+priv const BMOD_TEXT_EDIT_DEFAULT_MAX_BYTES: u64 = BMOD_TEXT_EDIT_DEFAULT_MAX_CHARS * 4u64
+priv const BMOD_TEXT_EDIT_STACK_BYTES: u64 = BMOD_TEXT_EDIT_HDR_BYTES + 256u64
 
 /// Encoded byte length of `SurfaceStyle` in little-endian wire format (`24` bytes).
 pub const SURFACE_STYLE_WIRE_BYTES: u64 = 24u64
@@ -642,6 +647,21 @@ priv fn bmod_call_fixed(
         return .None
     }
     .Some(written)
+}
+
+priv fn bmod_text_edit_resp_cap(val_len: u64, max_bytes: u32) -> u64 {
+    let max_payload_cap: u64 = BMOD_MAX_RESP_BYTES - BMOD_TEXT_EDIT_HDR_BYTES
+    let raw_limit: u64 = if max_bytes == 0u32 {
+        if val_len > BMOD_TEXT_EDIT_DEFAULT_MAX_BYTES {
+            val_len
+        } else {
+            BMOD_TEXT_EDIT_DEFAULT_MAX_BYTES
+        }
+    } else {
+        max_bytes.to_u64()
+    }
+    let bounded: u64 = if raw_limit > max_payload_cap { max_payload_cap } else { raw_limit }
+    BMOD_TEXT_EDIT_HDR_BYTES + bounded
 }
 
 priv fn bmod_call_void(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) needs { VtableInvoker } {
@@ -1641,10 +1661,20 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): UiV2 needs { VtableInvoker } {
         bmod_wr_rect(mut w, r)
         w.push_u8(opts)
         let req: Vec<u8> = w.into_vec()
-        let .Some(resp) = bmod_call_dyn(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT, req.view_of(), BMOD_DYN_INIT_BYTES + val_b.len()) else {
+        let resp_cap: u64 = bmod_text_edit_resp_cap(val_b.len(), max_bytes)
+        // Invoke once because OP_UI_TEXT_EDIT consumes pending host text input on call.
+        if resp_cap <= BMOD_TEXT_EDIT_STACK_BYTES {
+            let stack_resp: [u8; 261] = [0u8; 261]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT, req.view_of(), mut stack_resp[0u64..resp_cap]) else {
+                return input_result_empty(val)
+            }
+            return decode_input_result(stack_resp[0u64..n]) ?? input_result_empty(val)
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(resp_cap, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT, req.view_of(), mut resp.view_of_mut()) else {
             return input_result_empty(val)
         }
-        decode_input_result(resp.view_of()) ?? input_result_empty(val)
+        decode_input_result(resp.view_of()[0u64..n]) ?? input_result_empty(val)
     }
     fn sense(id: str, role: UiRole, label: str, r: Rect) -> Interaction {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {

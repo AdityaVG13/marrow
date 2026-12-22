@@ -3330,3 +3330,129 @@ test "world_read_player_selected_slot_wire_bmod_clamp_and_zero_alloc" {
     }
     assert probe_call_count(ps) == 0u64
 }
+
+priv struct TextEditOneShotState {
+    pub injected: Option<str>
+    pub out_caps: Vec<u64>
+}
+
+priv layer TextEditOneShotInvoker(state: std.sync.Shared<std.sync.Mutex<TextEditOneShotState>>): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_UI || op != OP_UI_TEXT_EDIT {
+            return abi_vtable.SVC_ERR_UNSUPPORTED
+        }
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(_id) = rd_str_field(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(val) = rd_str_field(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_ph) = rd_str_field(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_max_b) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let cap: u64 = out.len()
+        // Consume injected input before checking out_cap to mirror stateful host dispatch.
+        let consumed: Option<str> = std.sync.Shared.with_mutex<TextEditOneShotState, Option<str>>(
+            state,
+            |mut st: TextEditOneShotState| -> Option<str> {
+                st.out_caps.push(cap)
+                std.mem.take(mut st.injected)
+            },
+        )
+        let next_val: str = match consumed {
+            .Some(inj) => move inj,
+            .None => val.clone(),
+        }
+        let changed: bool = next_val != val
+        let ir: InputResult = InputResult {
+            value: move next_val
+            changed: changed
+            submitted: false
+            focused: true
+            hovered: false
+            right_clicked: false
+            double_clicked: false
+        }
+        let enc: Vec<u8> = encode_input_result(ir)
+        if cap < enc.len() {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let n: u64 = copy_bytes_into(enc.view_of(), mut out)
+        n.to_i32()
+    }
+}
+
+priv fn text_edit_one_shot_run(
+    ctx: VtableCallCtx,
+    val: str,
+    max_bytes: u32,
+    opts: u8,
+    injected: str,
+) -> (InputResult, Vec<u64>) {
+    let s = std.sync.Shared.new_mutex<TextEditOneShotState>(TextEditOneShotState {
+        injected: .Some(injected.clone())
+        out_caps: Vec.new<u64>()
+    })
+    defer std.sync.Shared.release_mutex(move s)
+    let r0: Rect = rect(0.0f32, 0.0f32, 200.0f32, 20.0f32)
+    let res: InputResult = provide { marrow.VtableInvoker = TextEditOneShotInvoker(s) } {
+        provide { marrow.UiV2 = BmodUiLayer(ctx) } {
+            UiV2.text_edit("search", val, "", max_bytes, r0, opts)
+        }
+    }
+    let caps: Vec<u64> = std.sync.Shared.with_mutex<TextEditOneShotState, Vec<u64>>(
+        s,
+        |mut st: TextEditOneShotState| -> Vec<u64> { std.mem.take(mut st.out_caps) },
+    )
+    (move res, move caps)
+}
+
+test "bmod_ui_text_edit_reserves_bounded_cap_and_invokes_once" {
+    assert bmod_text_edit_resp_cap(0u64, 512u32) == 517u64
+    assert bmod_text_edit_resp_cap(0u64, 0u32) == 4101u64
+    assert bmod_text_edit_resp_cap(5000u64, 0u32) == 5005u64
+    assert bmod_text_edit_resp_cap(80u64, 16u32) == 21u64
+    assert bmod_text_edit_resp_cap(0u64, 0xFFFF_FFFFu32) == BMOD_MAX_RESP_BYTES
+    assert bmod_text_edit_resp_cap(BMOD_MAX_RESP_BYTES + 123u64, 0u32) == BMOD_MAX_RESP_BYTES
+
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_UI)
+
+    // 300-byte one-shot edit into empty field with max_bytes=512 fits on the first call.
+    let s300: str = make_repeated_str("a", 300u64)
+    let (r300, c300) = text_edit_one_shot_run(ctx, "", 512u32, 0u8, s300)
+    assert c300.len() == 1u64 && c300[0u64] == 517u64
+    assert r300.changed && r300.value == s300
+
+    // Exact max_bytes=512 boundary fits in 512 + 5 header bytes on one call.
+    let s512: str = make_repeated_str("b", 512u64)
+    let (r512, c512) = text_edit_one_shot_run(ctx, "", 512u32, 0u8, s512)
+    assert c512.len() == 1u64 && c512[0u64] == 517u64
+    assert r512.changed && r512.value == s512
+
+    // Small max_bytes uses the stack response path with exact max_bytes + 5 capacity.
+    let s40: str = make_repeated_str("c", 40u64)
+    let (r40, c40) = text_edit_one_shot_run(ctx, "", 64u32, 0u8, s40)
+    assert c40.len() == 1u64 && c40[0u64] == 69u64
+    assert r40.changed && r40.value == s40
+
+    // max_bytes smaller than val reserves max_bytes + 5.
+    let s80: str = make_repeated_str("x", 80u64)
+    let s16: str = make_repeated_str("y", 16u64)
+    let (r16, c16) = text_edit_one_shot_run(ctx, s80, 16u32, 0u8, s16)
+    assert c16.len() == 1u64 && c16[0u64] == 21u64
+    assert r16.changed && r16.value == s16
+
+    // max_bytes=0 accounts for the host default 1024-char limit (up to 4096 UTF-8 bytes) + 5.
+    let s4096: str = make_repeated_str("d", 4096u64)
+    let (r4096, c4096) = text_edit_one_shot_run(ctx, "", 0u32, 0u8, s4096)
+    assert c4096.len() == 1u64 && c4096[0u64] == 4101u64
+    assert r4096.changed && r4096.value.len() == 4096u64
+
+    // max_bytes=0 with a longer read-only value reserves val.len() + 5.
+    let s5000: str = make_repeated_str("e", 5000u64)
+    let (r5000, c5000) = text_edit_one_shot_run(ctx, s5000, 0u32, EDIT_FLAG_READ_ONLY, s5000)
+    assert c5000.len() == 1u64 && c5000[0u64] == 5005u64
+    assert r5000.value.len() == 5000u64
+
+    // Oversized host reply returns SVC_ERR_TOO_SMALL and must not retry the stateful call.
+    let s600: str = make_repeated_str("z", 600u64)
+    let (rover, cover) = text_edit_one_shot_run(ctx, "keep", 512u32, 0u8, s600)
+    assert cover.len() == 1u64 && cover[0u64] == 517u64
+    assert !rover.changed && rover.value == "keep"
+}

@@ -14,15 +14,12 @@ priv fn pl_fs_is_dir(p: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn pl_fs_read_regular(p: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let data: Vec<u8> = try {
-        std.sys.Fs.read(p)?
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(p, max_bytes)?
     } catch {
         std.sys.IoError { .. } => return .None,
     }
-    if data.len() > max_bytes {
-        return .None
-    }
-    .Some(move data)
+    .Some(std.bytes.Bytes.into_vec(move data))
 }
 
 priv fn pl_walk_shader_dir(
@@ -364,12 +361,10 @@ priv fn read_zip_archive_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.F
     if path.is_empty() || path.len() > 4096u64 {
         return .None
     }
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
+    let .Some(bytes) = pl_fs_read_regular(path, glsl.MAX_ZIP_TOTAL_BYTES) else {
+        return .None
     }
-    if bytes.len() == 0u64 || bytes.len() > glsl.MAX_ZIP_TOTAL_BYTES {
+    if bytes.len() == 0u64 {
         return .None
     }
     .Some(move bytes)
@@ -594,14 +589,43 @@ pub fn bs_autoscan_shaderpacks_dir(mut st: gpu.ShaderHostState, game_dir: str) -
     added
 }
 
+priv fn bs_frame_dim_id(frame_bytes: [u8]) -> Option<i32> {
+    if frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64 {
+        .Some(wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID))
+    } else {
+        .None
+    }
+}
+
+priv fn bs_active_zip_dim_mismatch(
+    st: gpu.ShaderHostState,
+    opt_frame_dim: Option<i32>,
+    target_id: str,
+    fallback_dim: i32,
+) -> bool {
+    let .Some(frame_dim) = opt_frame_dim else {
+        return false
+    }
+    let compiled_dim: i32 = match st.active_compiled_pack {
+        .Some(cp) if cp.meta.id == target_id => cp.graph.dim_id,
+        _ => fallback_dim,
+    }
+    compiled_dim != frame_dim
+}
+
 priv fn maybe_activate_pending_zip_gpu(
     mut st: gpu.ShaderHostState,
     frame_bytes: [u8],
     vw: u32,
     vh: u32,
 ) needs { gl_api.GlDispatch, std.sys.Fs } {
+    let opt_frame_dim: Option<i32> = bs_frame_dim_id(frame_bytes)
     if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         let zi: u64 = zidx.to_u64()
+        let pack_dim: i32 = st.zip_packs[zi].dim_id
+        if bs_active_zip_dim_mismatch(st, opt_frame_dim, st.zip_packs[zi].id, pack_dim) {
+            st.pending_zip_recompile = true
+        }
         let needs_init: bool = !st.pass_rt.ready || st.pass_rt.pack_id != st.zip_packs[zi].id || st.pending_zip_recompile
         if !needs_init {
             if !st.pending_zip_pack_id.is_empty() && gpu.bs_as_zip_matches_query(st.zip_packs[zi], st.pending_zip_pack_id) {
@@ -617,16 +641,13 @@ priv fn maybe_activate_pending_zip_gpu(
         if !gl_api.GlDispatch.ready() {
             return
         }
-        let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
-        let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
         let target_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
         let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.for_version(target_ver)
         let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
         let target_id: str = st.zip_packs[zi].id.clone()
         let target_name: str = st.zip_packs[zi].name.clone()
         let target_path: str = st.zip_packs[zi].path.clone()
-        let pack_dim: i32 = st.zip_packs[zi].dim_id
-        let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { pack_dim }
+        let dim_id: i32 = opt_frame_dim ?? pack_dim
         let fail_q: str = if !st.pending_zip_pack_id.is_empty() {
             std.mem.replace<str>(mut st.pending_zip_pack_id, "")
         } else if !target_path.is_empty() {
@@ -662,8 +683,6 @@ priv fn maybe_activate_pending_zip_gpu(
     if st.active_zip_pack.is_none() && st.active_pack == 0u32 && !st.pending_zip_pack_id.is_empty() {
         let pid: str = st.pending_zip_pack_id.clone()
         let pid_trimmed: str = pid.trim().clone()
-        let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
-        let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
         if gpu.bs_as_find_zip_pack(st, pid_trimmed) is .Some(zidx) {
             st.pending_zip_pack_id = ""
             let zi: u64 = zidx.to_u64()
@@ -675,6 +694,10 @@ priv fn maybe_activate_pending_zip_gpu(
             }
             let _: bool = gpu.select_zip_pack(mut st, zidx, true)
             let target_id: str = st.zip_packs[zi].id.clone()
+            let pack_dim: i32 = st.zip_packs[zi].dim_id
+            if bs_active_zip_dim_mismatch(st, opt_frame_dim, target_id, pack_dim) {
+                st.pending_zip_recompile = true
+            }
             if st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == target_id {
                 gpu.bs_refresh_lighting_flags(mut st)
                 return
@@ -688,7 +711,7 @@ priv fn maybe_activate_pending_zip_gpu(
             let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
             let target_name: str = st.zip_packs[zi].name.clone()
             let target_path: str = st.zip_packs[zi].path.clone()
-            let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { st.zip_packs[zi].dim_id }
+            let dim_id: i32 = opt_frame_dim ?? pack_dim
             if !target_path.is_empty() {
                 match bs_as_read_pack_source_bounded(target_path) {
                     .Some(zbytes) => {
@@ -722,7 +745,7 @@ priv fn maybe_activate_pending_zip_gpu(
             let target_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
             let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.for_version(target_ver)
             let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
-            let dim_id: i32 = if has_dim { frame_dim } else { 0i32 }
+            let dim_id: i32 = opt_frame_dim ?? 0i32
             match bs_as_read_pack_source_bounded(pid_trimmed) {
                 .Some(zbytes) => {
                     gpu.bs_as_activate_and_log(mut st, "", pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)

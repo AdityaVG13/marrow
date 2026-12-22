@@ -6568,3 +6568,439 @@ test "direct GPU activation latches lighting flags across same-ID CPU reload and
     }
     assert gl_api.mock_gl_is_clean(s)
 }
+
+priv struct PlBoundedFsSpyState {
+    pub fake_sizes: Map<str, u64>
+    pub fake_by_actual_len: Map<u64, u64>
+    pub read_calls: u64
+    pub read_into_calls: u64
+    pub oversized_read_at_calls: u64
+    pub oversized_stat_hits: u64
+}
+
+priv fn pl_spy_override_stat_path(
+    s: std.sync.Shared<std.sync.Mutex<PlBoundedFsSpyState>>,
+    mut st: std.sys.Stat,
+    path: str,
+) -> std.sys.Stat {
+    let fake_len: Option<u64> = std.sync.Shared.with_mutex<PlBoundedFsSpyState, Option<u64>>(
+        s,
+        |mut spy: PlBoundedFsSpyState| -> Option<u64> {
+            let found: Option<u64> = spy.fake_sizes.get_cloned(path)
+            if found.is_some() {
+                spy.oversized_stat_hits += 1u64
+            }
+            found
+        },
+    )
+    if fake_len is .Some(sz) {
+        st.len = sz
+    }
+    st
+}
+
+priv fn pl_spy_override_stat_fd(
+    s: std.sync.Shared<std.sync.Mutex<PlBoundedFsSpyState>>,
+    mut st: std.sys.Stat,
+) -> std.sys.Stat {
+    if !(st.kind is std.sys.FileKind.File) {
+        return st
+    }
+    let actual_len: u64 = st.len
+    let fake_len: Option<u64> = std.sync.Shared.with_mutex<PlBoundedFsSpyState, Option<u64>>(
+        s,
+        |mut spy: PlBoundedFsSpyState| -> Option<u64> {
+            let found: Option<u64> = spy.fake_by_actual_len.get_cloned(actual_len)
+            if found.is_some() {
+                spy.oversized_stat_hits += 1u64
+            }
+            found
+        },
+    )
+    if fake_len is .Some(sz) {
+        st.len = sz
+    }
+    st
+}
+
+priv layer PlBoundedFsSpy(s: std.sync.Shared<std.sync.Mutex<PlBoundedFsSpyState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<PlBoundedFsSpyState, ()>(s, |mut spy: PlBoundedFsSpyState| {
+            spy.read_calls += 1u64
+        })
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<PlBoundedFsSpyState, ()>(s, |mut spy: PlBoundedFsSpyState| {
+            spy.read_into_calls += 1u64
+        })
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        pl_spy_override_stat_path(s, mut st, path)
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        pl_spy_override_stat_fd(s, mut st)
+    }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_some(fd, mut into)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        pl_spy_override_stat_fd(s, mut st).len
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if st.kind is std.sys.FileKind.File {
+            let actual_len: u64 = st.len
+            std.sync.Shared.with_mutex<PlBoundedFsSpyState, ()>(s, |mut spy: PlBoundedFsSpyState| {
+                if spy.fake_by_actual_len.get_cloned(actual_len).is_some() {
+                    spy.oversized_read_at_calls += 1u64
+                }
+            })
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        std.sys.Fs.read_into_os(path, mut into)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write_os(path, bytes)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode_os(path, mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_ro_os(path)?
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_shm_ro_fd(fd)?
+    }
+}
+
+test "pack_fs rejects oversized zip and folder files via bounded read before reading payload" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w, "shaders/final.vsh", "#version 330 core\nvoid main() {}\n", false)
+    pl_add_text(mut w, "shaders/final.fsh", "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n", false)
+    let valid_zip: Vec<u8> = w.finish()
+
+    let two_gib: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64
+    let fake_sizes: Map<str, u64> = Map.new<str, u64>()
+    fake_sizes.insert("game/shaderpacks/giant.zip", two_gib)
+    fake_sizes.insert("game/giant_dir/shaders/final.fsh", glsl.MAX_FILE_BYTES + 1u64)
+    let fake_by_actual_len: Map<u64, u64> = Map.new<u64, u64>()
+    fake_by_actual_len.insert(11u64, two_gib)
+    fake_by_actual_len.insert(9u64, glsl.MAX_FILE_BYTES + 1u64)
+
+    let spy = std.sync.Shared.new_mutex<PlBoundedFsSpyState>(PlBoundedFsSpyState {
+        fake_sizes: move fake_sizes
+        fake_by_actual_len: move fake_by_actual_len
+        read_calls: 0u64
+        read_into_calls: 0u64
+        oversized_read_at_calls: 0u64
+        oversized_stat_hits: 0u64
+    })
+    defer std.sync.Shared.release_mutex(move spy)
+
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("game/shaderpacks")?
+        std.sys.Fs.make_dir_all("game/giant_dir/shaders")?
+        std.sys.Fs.write_atomic("game/shaderpacks/giant.zip", "placeholder")?
+        std.sys.Fs.write_atomic("game/shaderpacks/valid.zip", valid_zip.view_of())?
+        std.sys.Fs.write_atomic("game/giant_dir/shaders/final.fsh", "oversized")?
+        std.sys.Fs.write_atomic("game/shaderpacks/empty.zip", "")?
+        std.sys.Fs.write_atomic("game/four.txt", "abcd")?
+        std.sys.Fs.write_atomic("game/five.txt", "abcde")?
+
+        provide { PlBoundedFsSpy(spy) } {
+            let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+            assert bs_autoscan_shaderpacks_dir(mut st, "game") == 1u32
+            assert st.zip_packs.len() == 1u64 && st.zip_packs[0u64].id == "valid"
+            assert gpu.bs_as_str_vec_contains(st.failed_scan_keys, "game/shaderpacks/giant.zip#${two_gib}")
+
+            assert compile_shaderpack_path("giant", "game/shaderpacks/giant.zip", 0i32, "", no_ov.view_of(), cfg) is .Err(_)
+            assert compile_folder_pack("giant_dir", "game/giant_dir", 0i32, "", no_ov.view_of(), cfg) is .Err(_)
+
+            let st2: gpu.ShaderHostState = gpu.ShaderHostState.new()
+            assert register_shaderpacks_dir(mut st2, "game", 0i32) == 1u32
+            assert st2.zip_packs.len() == 1u64 && st2.zip_packs[0u64].id == "valid"
+
+            assert read_zip_archive_bounded("game/shaderpacks/giant.zip").is_none()
+            assert read_zip_archive_bounded("game/shaderpacks/empty.zip").is_none()
+            assert read_zip_archive_bounded("").is_none()
+
+            assert pl_fs_read_regular("game/four.txt", 4u64) is .Some(b4) && b4.len() == 4u64
+            assert pl_fs_read_regular("game/five.txt", 4u64).is_none()
+            assert pl_fs_read_regular("game/shaderpacks/empty.zip", 4u64) is .Some(b0) && b0.len() == 0u64
+            assert pl_fs_read_regular("game/shaderpacks", 64u64).is_none()
+        }
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<PlBoundedFsSpyState, bool>(
+        spy,
+        |mut s: PlBoundedFsSpyState| -> bool {
+            s.read_calls == 0u64
+                && s.read_into_calls == 0u64
+                && s.oversized_read_at_calls == 0u64
+                && s.oversized_stat_hits >= 2u64
+        },
+    )
+    assert ok
+}
+
+priv fn pl_active_final_frag_path(st: gpu.ShaderHostState) -> str {
+    let .Some(cp) = st.active_compiled_pack else { return "" }
+    let idx: u64 = pl_find_pass_idx(cp, "final")
+    cp.passes[idx].fragment.file_path.clone()
+}
+
+priv fn pl_active_has_stage(st: gpu.ShaderHostState, stage: str) -> bool {
+    let .Some(cp) = st.active_compiled_pack else { return false }
+    let i: u64 = 0u64
+    while i < cp.meta.pass_stages.len() {
+        if cp.meta.pass_stages[i] == stage {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pl_active_compiled_dim(st: gpu.ShaderHostState) -> i32 {
+    let .Some(cp) = st.active_compiled_pack else { return -999i32 }
+    cp.graph.dim_id
+}
+
+test "world_post recompiles active shaderpack on dimension change including return to overworld" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh_root: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(0.2); }\n"
+    let fsh_ow: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.5)); }\n"
+    let fsh_comp: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(0.0, 0.5, 1.0, 1.0); }\n"
+    let fsh_nether: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0, 0.2, 0.0, 1.0); }\n"
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w, "shaders/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/final.fsh", fsh_root, false)
+    pl_add_text(mut w, "shaders/world0/composite.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/composite.fsh", fsh_comp, false)
+    pl_add_text(mut w, "shaders/world0/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/final.fsh", fsh_ow, false)
+    pl_add_text(mut w, "shaders/world-1/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world-1/final.fsh", fsh_nether, false)
+    let raw: Vec<u8> = w.finish()
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let short_frame: [u8; 64] = [0u8; 64]
+    let pack_path: str = "shaderpacks/dimpack.zip"
+    let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
+    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic(pack_path, raw.view_of())?
+
+        let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st.has_scanned_once = true
+        assert gpu.activate_zip_pack_gpu(mut st, "DimPack", pack_path, raw.view_of(), -1i32, opts, cfg, 320u32, 180u32) == .Ok(0u32)
+        assert pl_active_compiled_dim(st) == -1i32
+        assert st.zip_packs[0u64].dim_id == -1i32
+        assert pl_active_final_frag_path(st) == "shaders/world-1/final.fsh"
+        assert !pl_active_has_stage(st, "composite")
+
+        // Matching Nether frame does not recompile.
+        let act0: u64 = st.zip_activation_count
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, -1i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0
+        assert pl_active_compiled_dim(st) == -1i32
+
+        // Frame without HF_DIMENSION_ID keeps stored Nether dimension without recompiling.
+        let _ = sh_legacy_on_world_post(mut st, mut g, short_frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0
+        assert pl_active_compiled_dim(st) == -1i32
+
+        // Forced recompile without HF_DIMENSION_ID reuses stored Nether dimension.
+        st.pending_zip_recompile = true
+        let _ = sh_legacy_on_world_post(mut st, mut g, short_frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0 + 1u64
+        assert pl_active_compiled_dim(st) == -1i32
+        assert pl_active_final_frag_path(st) == "shaders/world-1/final.fsh"
+
+        // Forced recompile with Overworld (0) uses 0 instead of falling back to -1.
+        st.pending_zip_recompile = true
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0 + 2u64
+        assert pl_active_compiled_dim(st) == 0i32
+        assert st.zip_packs[0u64].dim_id == 0i32
+        assert pl_active_final_frag_path(st) == "shaders/world0/final.fsh"
+        assert pl_active_has_stage(st, "composite")
+
+        // Automatic recompile from Overworld (0) to Nether (-1).
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, -1i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0 + 3u64
+        assert !st.pending_zip_recompile
+        assert pl_active_compiled_dim(st) == -1i32
+        assert pl_active_final_frag_path(st) == "shaders/world-1/final.fsh"
+        assert !pl_active_has_stage(st, "composite")
+
+        // Automatic recompile returning from Nether (-1) to Overworld (0).
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0 + 4u64
+        assert !st.pending_zip_recompile
+        assert pl_active_compiled_dim(st) == 0i32
+        assert st.zip_packs[0u64].dim_id == 0i32
+        assert pl_active_final_frag_path(st) == "shaders/world0/final.fsh"
+        assert pl_active_has_stage(st, "composite")
+
+        // Repeated Overworld frame stays steady without recompiling.
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0 + 4u64
+
+        // Pending pack activation resolves against the frame dimension instead of reusing a stale graph.
+        st.active_zip_pack = .None
+        st.committed_zip_pack = .None
+        st.active_pack = 0u32
+        st.pending_zip_pack_id = "dimpack"
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, -1i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0 + 5u64
+        assert pl_active_compiled_dim(st) == -1i32
+        assert pl_active_final_frag_path(st) == "shaders/world-1/final.fsh"
+
+        st.active_zip_pack = .None
+        st.committed_zip_pack = .None
+        st.active_pack = 0u32
+        st.pending_zip_pack_id = "dimpack"
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.zip_activation_count == act0 + 6u64
+        assert pl_active_compiled_dim(st) == 0i32
+        assert pl_active_final_frag_path(st) == "shaders/world0/final.fsh"
+
+        gpu.destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pl_budget_client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, marrow.Input } {
+    client_tick_v2(mut st)
+}
+
+test "client_tick_v2 toggles drawer on short KEY_B and KEY_ESCAPE taps without double toggling" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        init_v2(mut st)
+        assert !st.bs.drawer_open
+
+        // Short KEY_B tap while key is up opens drawer once.
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && !st.prev_key_b
+
+        // Advancing frame clears tap; drawer remains open.
+        marrow.sim_advance_frame(sim)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open
+
+        // Short KEY_B tap while open closes drawer once.
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && !st.prev_key_b
+
+        // Re-open with short KEY_B tap, then dismiss with short KEY_ESCAPE tap while up.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open
+
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && !st.prev_key_esc
+
+        // Short KEY_ESCAPE tap while closed is a no-op.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open
+
+        // Held KEY_B across consecutive ticks without sim_advance_frame toggles only once.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_b
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_b
+
+        // Held KEY_ESCAPE dismisses once without double-toggling.
+        marrow.sim_set_key(sim, marrow.KEY_B, false)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && !st.prev_key_b && st.prev_key_esc
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && st.prev_key_esc
+
+        shutdown_v2(mut st)
+    }
+}
