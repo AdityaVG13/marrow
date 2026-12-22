@@ -8099,6 +8099,9 @@ pub fn PassGraphRuntime.execute_frame(
     let saw_shadow: bool = false
     let saw_gbuffers: bool = false
 
+    let host_seed_enabled: bool = !inputs.host_geometry_rendered
+        && (inputs.main_color_tex != 0u32 || inputs.main_depth_tex != 0u32)
+
     let oi: u64 = 0u64
     while oi < rt.phase_order.len() {
         let idx: u64 = rt.phase_order[oi]
@@ -8115,11 +8118,18 @@ pub fn PassGraphRuntime.execute_frame(
             let _: u32 = generate_shadow_mipmaps(rt.pool, rt.mipmaps)
             did_shadow_blit = true
         }
+        // Initialize both sides of allocated `colortex1..15` once per target allocation before
+        // the first `.Prepare`/`.Begin` (or later) pass on a host-seeded frame so partial-viewport
+        // writes leave no undefined pixels and remain intact when host seeding runs.
+        if host_seed_enabled && !rt.aux_cleared_once && rank >= 2u8 && gl_api.GlDispatch.ready() {
+            let init_aux: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, cleared_color | 1u16, true)
+            cleared_color = cleared_color | init_aux
+            stats.clears_issued += pgr_popcount_u16(init_aux)
+            rt.aux_cleared_once = true
+        }
         // Seed live host color/depth into `colortex0` / `depthtex0` before `.Deferred`/`.Composite`/`.Final`
         // when the host did not draw `.Gbuffers` geometry directly into this runtime.
-        if !did_host_seed && !inputs.host_geometry_rendered && rank >= 5u8
-            && (inputs.main_color_tex != 0u32 || inputs.main_depth_tex != 0u32)
-        {
+        if !did_host_seed && host_seed_enabled && rank >= 5u8 {
             let c0_alt: bool = (rt.passes[idx].binding_plan.flip_state_before & 1u16) != 0u16
             let (sc, d_blits): (bool, u32) = TargetPool.seed_from_main_to_side(
                 mut rt.pool,
@@ -8145,7 +8155,9 @@ pub fn PassGraphRuntime.execute_frame(
             let aux_cleared: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, cleared_color | written_color | 1u16, !rt.aux_cleared_once)
             cleared_color = cleared_color | aux_cleared
             stats.clears_issued += pgr_popcount_u16(aux_cleared)
-            rt.aux_cleared_once = true
+            if gl_api.GlDispatch.ready() {
+                rt.aux_cleared_once = true
+            }
             did_host_seed = true
         }
         // Snapshot `depthtex0 -> depthtex1` right after `.Gbuffers` before `.Deferred`.

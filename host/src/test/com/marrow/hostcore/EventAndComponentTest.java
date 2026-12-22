@@ -994,7 +994,238 @@ public final class EventAndComponentTest {
                 "meta enterPlayerDestroy drops passive removal");
         eq(sink10.count, 0, "meta enterPlayerDestroy did not dispatch");
         eq(gate10.droppedPassiveCount(), 1L, "meta enterPlayerDestroy incremented passive drop count");
+        eq(gate10.ringCount(), 0, "meta enterPlayerDestroy released dropped passive slot");
         gate10.exitPlayerDestroy();
+        eq(gate10.fireWithDefId(sink10, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "non-passive break after dropped passive removal dispatches");
+        eq(sink10.count, 1, "non-passive break after dropped passive removal dispatched once");
+        eq(gate10.ringCount(), 1, "non-passive break occupies one slot");
+        eq(gate10.fireWithDefId(sink10, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 42, 0, 0, false, null), 0,
+                "follow-up duplicate non-passive break suppressed");
+
+        // 10. Passive PLACE upgrade (0 -> 42) dropped on destroy entry during resolveStateMeta restores defId 0.
+        final WorldEventGate gate11 = new WorldEventGate();
+        final RecordingSink sink11 = new RecordingSink();
+        sink11.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        eq(gate11.fireWithDefId(sink11, false, true, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, 0, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "initial passive PLACE defId 0 dispatches");
+        DefIdResolver upgradeDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate11.enterPlayerDestroy();
+                return 3;
+            }
+        };
+        eq(gate11.fire(sink11, upgradeDestroyMeta, false, true, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "passive PLACE upgrade dropped on meta destroy entry");
+        eq(gate11.droppedPassiveCount(), 1L, "passive PLACE upgrade drop counted");
+        eq(gate11.ringCount(), 1, "passive PLACE upgrade keeps original slot");
+        gate11.exitPlayerDestroy();
+        eq(gate11.fireWithDefId(sink11, false, false, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, 0, 0, 0, false, null), 0,
+                "prior PLACE defId 0 remains deduplicated after dropped upgrade");
+        eq(gate11.fireWithDefId(sink11, false, false, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "restored PLACE slot upgrades 0 -> 42 on subsequent event");
+        eq(sink11.count, 2, "restored PLACE upgrade dispatched");
+        eq(sink11.lastDefId, 42, "restored PLACE upgrade defId == 42");
+        eq(gate11.ringCount(), 1, "restored PLACE upgrade shares single slot");
+        eq(gate11.fireWithDefId(sink11, false, false, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, 42, 0, 0, false, null), 0,
+                "upgraded PLACE slot suppresses follow-up duplicate");
+
+        // 11. Dropped passive removal with a reentrant distinct insert invalidates only its own slot.
+        final WorldEventGate gate12 = new WorldEventGate();
+        final RecordingSink sink12 = new RecordingSink();
+        sink12.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver writeAndDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                eq(gate12.fireWithDefId(sink12, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                        1L, 0, otherPos, 0, 77, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "reentrant distinct break dispatches during meta");
+                gate12.enterPlayerDestroy();
+                return 4;
+            }
+        };
+        eq(gate12.fire(sink12, writeAndDestroyMeta, false, true, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "outer passive break dropped after reentrant distinct write and destroy entry");
+        eq(gate12.ringCount(), 1, "only reentrant distinct slot remains occupied");
+        gate12.exitPlayerDestroy();
+        eq(gate12.fireWithDefId(sink12, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, otherPos, 0, 77, 0, 0, false, null), 0,
+                "reentrant distinct break stays deduplicated");
+        eq(gate12.fireWithDefId(sink12, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "non-passive break at released slot dispatches");
+        eq(sink12.count, 2, "reentrant distinct break and subsequent non-passive break dispatched");
+        eq(gate12.ringCount(), 2, "both breaks now occupy the ring");
+
+        // 12. Reset + reentrant refire at same slot + destroy entry preserves the reentrant slot.
+        final WorldEventGate gate13 = new WorldEventGate();
+        final RecordingSink sink13 = new RecordingSink();
+        sink13.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver resetRefireDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate13.reset();
+                eq(gate13.fireWithDefId(sink13, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                        1L, 0, pos, 0, 42, 5, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "reentrant break after reset dispatches");
+                gate13.enterPlayerDestroy();
+                return 6;
+            }
+        };
+        eq(gate13.fire(sink13, resetRefireDestroyMeta, false, true, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "outer passive break dropped after reset and destroy entry");
+        eq(gate13.droppedPassiveCount(), 1L, "outer passive break after reset counted passive drop");
+        eq(gate13.ringCount(), 1, "reentrant slot after reset stays occupied");
+        gate13.exitPlayerDestroy();
+        eq(gate13.fireWithDefId(sink13, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 42, 0, 0, false, null), 0,
+                "reentrant break after reset stays deduplicated");
+
+        // 13. Reset + reentrant PLACE(42) + destroy entry during passive upgrade does not downgrade inner defId.
+        final WorldEventGate gate14 = new WorldEventGate();
+        final RecordingSink sink14 = new RecordingSink();
+        sink14.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        gate14.fireWithDefId(sink14, false, true, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, 0, 0, 0, false, null);
+        DefIdResolver resetUpgradeDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate14.reset();
+                gate14.fireWithDefId(sink14, false, false, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                        1L, 0, pos, 0, 42, 7, 0, false, null);
+                gate14.enterPlayerDestroy();
+                return 8;
+            }
+        };
+        eq(gate14.fire(sink14, resetUpgradeDestroyMeta, false, true, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "outer passive upgrade dropped after reset and destroy entry");
+        gate14.exitPlayerDestroy();
+        eq(gate14.fireWithDefId(sink14, false, false, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, 42, 0, 0, false, null), 0,
+                "reentrant PLACE(42) after reset was not downgraded to 0");
+
+        // 14. Eviction (256 inserts) + destroy entry preserves the new occupant at slot 0.
+        final WorldEventGate gate15 = new WorldEventGate();
+        final RecordingSink sink15 = new RecordingSink();
+        sink15.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver evictDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                for (int i = 1; i <= WorldEventGate.DEDUP_SLOTS; i++) {
+                    gate15.fireWithDefId(sink15, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                            1L, 0, WorldEventGate.packBlockPos(400 + i, 64, 0), 0, 400 + i, 0, 0, false, null);
+                }
+                gate15.enterPlayerDestroy();
+                return 9;
+            }
+        };
+        eq(gate15.fire(sink15, evictDestroyMeta, false, true, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "outer passive break dropped after eviction and destroy entry");
+        eq(gate15.droppedPassiveCount(), 1L, "evicted passive break counted passive drop");
+        eq(gate15.ringCount(), WorldEventGate.DEDUP_SLOTS, "ring remains full with 256 reentrant occupants");
+        eq(gate15.fireWithDefId(sink15, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, WorldEventGate.packBlockPos(400 + WorldEventGate.DEDUP_SLOTS, 64, 0), 0,
+                400 + WorldEventGate.DEDUP_SLOTS, 0, 0, false, null), 0,
+                "slot 0 occupant after eviction stays deduplicated");
+        gate15.exitPlayerDestroy();
+        eq(gate15.fireWithDefId(sink15, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "non-passive break dispatches after evicted passive break dropped");
+
+        // 15. Dropping a passive removal at tail of a full ring rewinds cursor without evicting slot 1.
+        final WorldEventGate gate16 = new WorldEventGate();
+        final RecordingSink sink16 = new RecordingSink();
+        sink16.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        for (int i = 0; i < WorldEventGate.DEDUP_SLOTS; i++) {
+            gate16.fireWithDefId(sink16, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                    1L, 0, WorldEventGate.packBlockPos(700 + i, 64, 0), 0, 700 + i, 0, 0, false, null);
+        }
+        DefIdResolver fullRingDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate16.enterPlayerDestroy();
+                return 10;
+            }
+        };
+        eq(gate16.fire(sink16, fullRingDestroyMeta, false, true, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "passive break dropped on full ring");
+        eq(gate16.ringCount(), WorldEventGate.DEDUP_SLOTS - 1, "full ring drop leaves 255 occupied slots");
+        gate16.exitPlayerDestroy();
+        eq(gate16.fireWithDefId(sink16, false, false, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "non-passive break reuses rewound slot 0");
+        eq(gate16.ringCount(), WorldEventGate.DEDUP_SLOTS, "ring returns to 256 occupied slots");
+        eq(gate16.fireWithDefId(sink16, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, WorldEventGate.packBlockPos(701, 64, 0), 0, 701, 0, 0, false, null), 0,
+                "slot 1 occupant was not evicted");
+
+        // 16. Passive EV_NEIGHBOR_CHANGED with defId 0 also releases its slot on destroy entry during resolveStateMeta.
+        final WorldEventGate gate17 = new WorldEventGate();
+        final RecordingSink sink17 = new RecordingSink();
+        sink17.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver neighborZeroDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 0;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate17.enterPlayerDestroy();
+                return 12;
+            }
+        };
+        eq(gate17.fire(sink17, neighborZeroDestroyMeta, false, true, 600L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "passive NEIGHBOR(0) dropped on meta destroy entry");
+        eq(gate17.ringCount(), 0, "passive NEIGHBOR(0) released its slot");
+        gate17.exitPlayerDestroy();
+        eq(gate17.fireWithDefId(sink17, false, false, 600L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                1L, 0, pos, 0, 0, 12, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "non-passive NEIGHBOR(0) dispatches after drop");
     }
 
     private static void testWorldEventGateClientDropAndNonDedup() {

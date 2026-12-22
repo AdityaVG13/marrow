@@ -19,6 +19,8 @@ public final class WorldEventGate {
     /** Fixed capacity of the zero-allocation deduplication ring buffer (power of two). */
     public static final int DEDUP_SLOTS = 256;
     private static final int DEDUP_MASK = DEDUP_SLOTS - 1;
+    private static final int ACQUIRE_UPGRADED_FLAG = 1 << 30;
+    private static final int ACQUIRE_SLOT_MASK = ACQUIRE_UPGRADED_FLAG - 1;
 
     /** Wire event kind for block break ({@code wire.EV_BLOCK_BREAK}). */
     public static final int EV_BLOCK_BREAK = 5;
@@ -65,8 +67,10 @@ public final class WorldEventGate {
     private final long[] ringPos = new long[DEDUP_SLOTS];
     private final int[] ringDefId = new int[DEDUP_SLOTS];
     private final long[] ringSeq = new long[DEDUP_SLOTS];
+    private final boolean[] ringOccupied = new boolean[DEDUP_SLOTS];
     private int cursor;
     private int filled;
+    private int occupied;
     // Monotonic across reset() so re-populated slots never alias a prior reservation.
     private long nextSeq;
     private int activeDestroyDepth;
@@ -141,7 +145,8 @@ public final class WorldEventGate {
     private int findDedupSlot(long serverTick, int eventKind, long playerEntityId, long blockPos64) {
         int limit = filled;
         for (int i = 0; i < limit; i++) {
-            if (ringTick[i] == serverTick
+            if (ringOccupied[i]
+                    && ringTick[i] == serverTick
                     && ringKind[i] == eventKind
                     && ringPlayer[i] == playerEntityId
                     && ringPos[i] == blockPos64) {
@@ -156,6 +161,10 @@ public final class WorldEventGate {
         cursor++;
         if (filled < DEDUP_SLOTS) {
             filled++;
+        }
+        if (!ringOccupied[slot]) {
+            ringOccupied[slot] = true;
+            occupied++;
         }
         ringTick[slot] = serverTick;
         ringKind[slot] = eventKind;
@@ -203,12 +212,32 @@ public final class WorldEventGate {
             if (canUpgradeSlot(eventKind, ringDefId[slot]) && defId != 0) {
                 ringDefId[slot] = defId;
                 ringSeq[slot] = ++nextSeq;
-                return slot;
+                return slot | ACQUIRE_UPGRADED_FLAG;
             }
             droppedDedupCount++;
             return -1;
         }
         return insertDedupSlot(serverTick, eventKind, playerEntityId, blockPos64, defId);
+    }
+
+    private void releaseReservation(int slot, long expectedSeq, boolean upgraded) {
+        if (slot >= filled || !ringOccupied[slot] || ringSeq[slot] != expectedSeq) {
+            return;
+        }
+        if (upgraded) {
+            ringDefId[slot] = 0;
+            ringSeq[slot] = ++nextSeq;
+            return;
+        }
+        ringOccupied[slot] = false;
+        ringSeq[slot] = ++nextSeq;
+        occupied--;
+        if (((cursor - 1) & DEDUP_MASK) == slot) {
+            cursor--;
+            if (filled < DEDUP_SLOTS && slot == filled - 1) {
+                filled--;
+            }
+        }
     }
 
     private boolean tryAcquireWithDefId(
@@ -235,7 +264,8 @@ public final class WorldEventGate {
      * keeps the acquired reservation intact across {@code resolver.resolveStateMeta}
      * (reacquiring through {@code tryAcquireWithDefId} only if a reentrant reset
      * or eviction invalidated that slot, and dropping passive removals if player
-     * destroy scope was entered).
+     * destroy scope was entered while invalidating a still-owned new reservation
+     * or restoring a prior zero placement {@code defId}).
      * Out-of-range {@code defId} values (negative or wider than 20 bits, or
      * 24 bits for {@link #EV_NEIGHBOR_CHANGED}) are dropped without inserting
      * into or upgrading the ring.
@@ -275,23 +305,28 @@ public final class WorldEventGate {
         int defId = (resolver != null && blockStateOrBlock != null)
                 ? resolver.resolveDefId(blockStateOrBlock)
                 : 0;
-        int acquiredSlot = acquireSlotWithDefId(
+        int acquireResult = acquireSlotWithDefId(
                 isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId);
-        if (acquiredSlot < 0) {
+        if (acquireResult < 0) {
             return 0;
         }
+        int acquiredSlot = acquireResult & ACQUIRE_SLOT_MASK;
+        boolean upgraded = (acquireResult & ACQUIRE_UPGRADED_FLAG) != 0;
         int stateMeta = 0;
         if (resolver != null && blockStateOrBlock != null
                 && (defId != 0 || eventKind == EV_NEIGHBOR_CHANGED)) {
             long acquiredSeq = ringSeq[acquiredSlot];
             stateMeta = resolver.resolveStateMeta(blockStateOrBlock) & 0xFFFF;
-            boolean reservationIntact = acquiredSlot < filled && ringSeq[acquiredSlot] == acquiredSeq;
+            boolean reservationIntact = acquiredSlot < filled
+                    && ringOccupied[acquiredSlot]
+                    && ringSeq[acquiredSlot] == acquiredSeq;
             if (!reservationIntact) {
                 if (!tryAcquireWithDefId(
                         isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
                     return 0;
                 }
             } else if (fromPassiveRemoval && activeDestroyDepth > 0) {
+                releaseReservation(acquiredSlot, acquiredSeq, upgraded);
                 droppedPassiveCount++;
                 return 0;
             }
@@ -419,7 +454,7 @@ public final class WorldEventGate {
 
     /** Returns the number of occupied entries currently tracked in the dedup ring ({@code 0..256}). */
     public int ringCount() {
-        return filled;
+        return occupied;
     }
 
     /** Returns total events forwarded to a sink since construction or {@link #reset()}. */
@@ -444,8 +479,12 @@ public final class WorldEventGate {
 
     /** Clears the dedup ring, passive-destroy nesting depth, and diagnostic counters. */
     public void reset() {
+        for (int i = 0; i < filled; i++) {
+            ringOccupied[i] = false;
+        }
         cursor = 0;
         filled = 0;
+        occupied = 0;
         activeDestroyDepth = 0;
         dispatchedCount = 0L;
         droppedClientCount = 0L;

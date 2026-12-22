@@ -4463,8 +4463,10 @@ test "execute_frame MRT clear preserves prior colortex0, honors mixed clear flag
         PassGraphRuntime.set_shadowcolor_clear(mut rt, 0u8, true, 0.7f32, 0.7f32, 0.7f32, 1.0f32)
         PassGraphRuntime.set_shadowcolor_clear(mut rt, 1u8, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
 
+        let prep_i: u64 = rt.find_pass("prepare") ?? 99u64
         let sky_i: u64 = rt.find_pass("gbuffers_skybasic") ?? 99u64
         let ter_i: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let prep_fbo: u32 = rt.passes[prep_i].fbo
         let sky_fbo: u32 = rt.passes[sky_i].fbo
         let ter_fbo: u32 = rt.passes[ter_i].fbo
         let sh_fbo: u32 = rt.pool.shadow_fbo
@@ -4486,14 +4488,19 @@ test "execute_frame MRT clear preserves prior colortex0, honors mixed clear flag
         assert c6_c.0 == 1u32 && c6_c.1 == 0.4f32.to_bits() && c6_c.4 == 0.8f32.to_bits()
         // Mixed shadowcolor0Clear=true / shadowcolor1Clear=false did not wipe shadow_fbo as a whole.
         assert pgr_t_spy_find_clear_for_fbo(log, sh_fbo).0 == 0u32
-        // Frame 1 prepare output on colortex1 (clear=false) was NOT wiped by pre-deferred clear_aux_colortex.
-        assert pgr_t_spy_find_clear_for_fbo(log, c1_fbo).0 == 0u32
+        // Frame 1 initializes colortex1 (clear=false) once strictly before prepare draws, and
+        // preserves its output when host seeding runs (zero clears on or after prepare draw).
+        let c1_c: (u32, u32, u32, u32, u32) = pgr_t_spy_find_clear_for_fbo(log, c1_fbo)
+        assert c1_c.0 == 1u32 && c1_c.1 == 0.9f32.to_bits()
+        let c1_ord: (u32, u32) = pgr_t_spy_clears_around_draw(log, c1_fbo, prep_fbo)
+        assert c1_ord == (1u32, 0u32)
         // colortex4 was NOT written before rank 5, so frame 1 force_all initialized it once.
         assert pgr_t_spy_find_clear_for_fbo(log, c4_fbo).0 == 1u32
 
-        // Frame 2: colortex4 (clear=false) is preserved, while colortex6 (clear=true) clears again.
+        // Frame 2: colortex1 and colortex4 (clear=false) are preserved, while colortex6 clears again.
         pgr_t_spy_clear(log)
         let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_fbo).0 == 0u32
         assert pgr_t_spy_find_clear_for_fbo(log, c4_fbo).0 == 0u32
         assert pgr_t_spy_find_clear_for_fbo(log, c6_fbo).0 == 1u32
 
@@ -4577,6 +4584,229 @@ test "execute_frame MRT pass with mixed clear=true and clear=false clears only t
         // MRT FBO and viewport were rebound after per-slot clears.
         let lb: (u32, i32, i32) = pgr_t_spy_last_bound_fbo(log)
         assert lb == (ter_fbo, 200i32, 100i32)
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+priv fn pgr_t_spy_clears_around_draw(
+    log: view std.sync.Shared<std.sync.Mutex<Vec<PgrTSpyEvent>>>,
+    clear_fbo: u32,
+    draw_fbo: u32,
+) -> (u32, u32) {
+    std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, (u32, u32)>(
+        log,
+        |mut xs: Vec<PgrTSpyEvent>| -> (u32, u32) {
+            let cur_fbo: u32 = 0u32
+            let saw_draw: bool = false
+            let before: u32 = 0u32
+            let after: u32 = 0u32
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                if e.tag == PGR_SPY_BIND_FBO {
+                    cur_fbo = e.a
+                } else if e.tag == PGR_SPY_DRAW_FS && cur_fbo == draw_fbo {
+                    saw_draw = true
+                } else if e.tag == PGR_SPY_CLEAR_COLOR && cur_fbo == clear_fbo {
+                    if saw_draw {
+                        after += 1u32
+                    } else {
+                        before += 1u32
+                    }
+                }
+                i += 1u64
+            }
+            if !saw_draw {
+                return (0xFFFFu32, 0xFFFFu32)
+            }
+            (before, after)
+        },
+    )
+}
+
+test "execute_frame initializes both auxiliary sides once before scaled prepare and begin draws on host-seeded frame and resize" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let fsh_comp: str = "#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nuniform sampler2D colortex2;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.5)) + texture(colortex1, vec2(0.5)) + texture(colortex2, vec2(0.5)); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "prepare", .Prepare, vsh, fsh,
+        [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0002u16, 0x0002u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "begin", .Prepare, vsh, fsh,
+        [2i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0004u16, 0x0004u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, fsh_comp,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x0007u16, 0x0001u16, 0u16, 0u8, 0u8,
+    ))
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.parse_shader_properties("scale.prepare = 0.5\nscale.begin = 0.5\n"),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x0007u16,
+        any_flipped_mask: 0x0006u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { PgrSpyGl(s, log) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 160u32, 90u32, CompileGraphOpts.core_330())
+        PassGraphRuntime.set_colortex_clear(mut rt, 1u8, false, 0.25f32, 0.5f32, 0.75f32, 1.0f32)
+        PassGraphRuntime.set_colortex_clear(mut rt, 2u8, false, 0.5f32, 0.25f32, 0.125f32, 0.75f32)
+
+        let prep_i: u64 = rt.find_pass("prepare") ?? 99u64
+        let begin_i: u64 = rt.find_pass("begin") ?? 99u64
+        assert rt.passes[prep_i].viewport_w == 80u32 && rt.passes[prep_i].viewport_h == 45u32
+        assert rt.passes[begin_i].viewport_w == 80u32 && rt.passes[begin_i].viewport_h == 45u32
+        let prep_fbo: u32 = rt.passes[prep_i].fbo
+        let begin_fbo: u32 = rt.passes[begin_i].fbo
+        let c1_main: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        let c1_alt: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, true)
+        let c2_main: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 2u8, false)
+        let c2_alt: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 2u8, true)
+        assert c1_main != 0u32 && c1_alt != 0u32 && c2_main != 0u32 && c2_alt != 0u32
+
+        // Frame with host_geometry_rendered=true skips initial host-seed aux clear and leaves aux_cleared_once unset.
+        let fin_host: FrameInputs = FrameInputs.new(0u32)
+        fin_host.main_color_tex = 800u32
+        fin_host.host_geometry_rendered = true
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt).0 == 0u32
+
+        // First host-seeded frame clears both main and alt sides of colortex1 and colortex2 once strictly before prepare draws.
+        let fin: FrameInputs = FrameInputs.new(0u32)
+        fin.main_color_tex = 800u32
+        pgr_t_spy_clear(log)
+        let st1: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert st1.passes_executed == 3u32 && st1.fullscreen_draws == 3u32
+        assert pgr_t_spy_clears_around_draw(log, c1_main, prep_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c1_alt, prep_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c2_main, prep_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c2_alt, prep_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c2_main, begin_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, prep_fbo, prep_fbo) == (0u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, begin_fbo, begin_fbo) == (0u32, 0u32)
+        let g1m: (u32, u32, u32, u32, u32) = pgr_t_spy_find_clear_for_fbo(log, c1_main)
+        let g1a: (u32, u32, u32, u32, u32) = pgr_t_spy_find_clear_for_fbo(log, c1_alt)
+        let g2a: (u32, u32, u32, u32, u32) = pgr_t_spy_find_clear_for_fbo(log, c2_alt)
+        assert g1m.1 == 0.25f32.to_bits() && g1m.2 == 0.5f32.to_bits() && g1m.3 == 0.75f32.to_bits()
+        assert g1a.1 == 0.25f32.to_bits() && g1a.3 == 0.75f32.to_bits()
+        assert g2a.1 == 0.5f32.to_bits() && g2a.4 == 0.75f32.to_bits()
+
+        // Second host-seeded frame and same-size resize preserve clear=false auxiliary buffers without re-clearing.
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c2_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c2_alt).0 == 0u32
+
+        assert PassGraphRuntime.resize(mut rt, 160u32, 90u32)
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt).0 == 0u32
+
+        // Resizing reallocates targets and re-runs first-use initialization of both sides before prepare draws.
+        assert PassGraphRuntime.resize(mut rt, 320u32, 180u32)
+        assert rt.passes[prep_i].viewport_w == 160u32 && rt.passes[prep_i].viewport_h == 90u32
+        let prep_fbo2: u32 = rt.passes[prep_i].fbo
+        let c1_main2: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        let c1_alt2: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, true)
+        let c2_main2: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 2u8, false)
+        let c2_alt2: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 2u8, true)
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_clears_around_draw(log, c1_main2, prep_fbo2) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c1_alt2, prep_fbo2) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c2_main2, prep_fbo2) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c2_alt2, prep_fbo2) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, prep_fbo2, prep_fbo2) == (0u32, 0u32)
+
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main2).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt2).0 == 0u32
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "execute_frame initializes both auxiliary sides once before begin-only scaled draw" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "begin", .Prepare, vsh, fsh,
+        [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0002u16, 0x0002u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, fsh,
+        [-1i8; 8], 0u8,
+        0x0003u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.parse_shader_properties("scale.begin = 0.5\n"),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x0003u16,
+        any_flipped_mask: 0x0002u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { PgrSpyGl(s, log) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 128u32, 64u32, CompileGraphOpts.core_330())
+        PassGraphRuntime.set_colortex_clear(mut rt, 1u8, false, 0.2f32, 0.4f32, 0.6f32, 0.8f32)
+        let begin_i: u64 = rt.find_pass("begin") ?? 99u64
+        let begin_fbo: u32 = rt.passes[begin_i].fbo
+        let c1_main: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        let c1_alt: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, true)
+
+        let fin: FrameInputs = FrameInputs.new(0u32)
+        fin.main_color_tex = 801u32
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_clears_around_draw(log, c1_main, begin_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c1_alt, begin_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, begin_fbo, begin_fbo) == (0u32, 0u32)
+
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt).0 == 0u32
 
         PassGraphRuntime.destroy(mut rt)
     }
