@@ -2,7 +2,7 @@ namespace cli
 
 // Subcommands:
 //   - `marrow capture-docs [--slug <name>] [--out site/public/media/docs] [--game-dir <dir>] [--encode-webp] [--list] [--json]`
-//   - `marrow encode-web <in.png|in.mp4> -o <out.webp|out.webm> [--json]`
+//   - `marrow encode-web <in.png|in.mp4|in.mvid> -o <out.webp|out.webm> [--audio <path.wav>] [--frame <idx>] [--json]`
 
 /// Default path to the headless docs media capture plan relative to the repo root.
 pub const DEFAULT_CAPTURE_PLAN_PATH: str = "tests/e2e/capture_plan.json"
@@ -25,6 +25,15 @@ pub const CAPTURE_VP9_DEADLINE: str = "good"
 /// Default Opus audio bitrate used when muxing a silent WAV track into WebM.
 pub const CAPTURE_OPUS_BITRATE: str = "96k"
 
+/// Maximum `.mvid` file size accepted for decoding (512 MiB, matching runtime bridge).
+pub const MVID_MAX_FILE_BYTES: u64 = 536_870_912u64
+
+/// Maximum frame count accepted in a single `.mvid` stream (10 minutes at 60 FPS).
+pub const MVID_MAX_FRAMES: u32 = 36_000u32
+
+/// Maximum total uncompressed RGBA8 bytes produced from one `.mvid` stream (8 GiB).
+pub const MVID_MAX_DECODED_BYTES: u64 = 8_589_934_592u64
+
 priv const CAPTURE_MAX_ENTRIES: u64 = 1024u64
 priv const CAPTURE_MAX_STEPS: u64 = 256u64
 priv const CAPTURE_MAX_TOKEN_LEN: u64 = 128u64
@@ -38,7 +47,7 @@ priv const CAPTURE_TEXT_MAX_RESP: u64 = 1048576u64
 pub enum CaptureKind {
     /// Still frame captured via `GET /screenshot` (PNG -> WebP).
     Image,
-    /// Clip captured via `POST /record/start` and `POST /record/stop` (MP4 -> VP9 WebM).
+    /// Clip captured via `POST /record/start` and `POST /record/stop` (MVID/MP4 -> VP9 WebM).
     Video,
 }
 
@@ -129,7 +138,7 @@ pub struct CaptureManifestItem {
     pub out_rel: str
     /// Path of the primary written file (web asset when encoded, else raw file).
     pub file: str
-    /// Path of the raw PNG/MP4 file if kept, or `""` when cleaned up.
+    /// Path of the raw PNG/MVID/MP4 file if kept, or `""` when cleaned up.
     pub raw_file: str
     /// Status string: `"captured"`, `"raw_only"`, or `"pending"`.
     pub status: str
@@ -707,6 +716,447 @@ pub fn build_encode_web_argv_with_audio(
     }
 }
 
+/// Returns `true` when `path` ends with `.mvid` (ASCII case-insensitive).
+pub fn is_mvid_path(path: str) -> bool {
+    ascii_lower_str(path).ends_with(".mvid")
+}
+
+/// Formats a `video.VideoError` into a concise human-readable diagnostic string.
+pub fn format_video_err(err: video.VideoError) -> str {
+    match err {
+        video.VideoError.Truncated => "truncated .mvid stream",
+        video.VideoError.BadMagic => "bad .mvid magic (expected MVID1)",
+        video.VideoError.BadVersion => "unsupported .mvid version or flags",
+        video.VideoError.BadDimensions => "invalid .mvid dimensions or fps",
+        video.VideoError.BadChecksum => "corrupt .mvid frame (CRC-32 mismatch)",
+        video.VideoError.FrameTooLarge => ".mvid frame or payload exceeds size limit",
+        video.VideoError.BadRle => "corrupt .mvid PackBits RLE payload",
+    }
+}
+
+/// Metadata summary returned after decoding an `.mvid` file into raw RGBA8 bytes.
+pub struct MvidDecodedInfo {
+    /// Frame width in pixels.
+    pub width: u32
+    /// Frame height in pixels.
+    pub height: u32
+    /// Nominal frame rate in frames per second.
+    pub fps: u32
+    /// Number of frames decoded and written.
+    pub frame_count: u32
+    /// True when stored rows are bottom-up (`video.MVID_FLAG_FLIP_Y`).
+    pub flip_y: bool
+    /// Total uncompressed RGBA8 bytes written.
+    pub raw_bytes: u64
+}
+
+/// In-memory decoded `.mvid` stream header paired with tightly packed RGBA8 pixels.
+pub struct MvidDecodedBuffer {
+    /// Validated 32-byte `.mvid` stream header.
+    pub header: video.MvidHeader
+    /// Concatenated row-major RGBA8 pixels (`width * height * 4` per decoded frame).
+    pub rgba: Vec<u8>
+}
+
+priv fn cap_decode_header_res(raw: [u8], max_pixels: u64) -> Result<video.MvidHeader, str> {
+    try {
+        .Ok(video.decode_mvid_header(raw, max_pixels)?)
+    } catch {
+        video.VideoError.Truncated => .Err(format_video_err(video.VideoError.Truncated)),
+        video.VideoError.BadMagic => .Err(format_video_err(video.VideoError.BadMagic)),
+        video.VideoError.BadVersion => .Err(format_video_err(video.VideoError.BadVersion)),
+        video.VideoError.BadDimensions => .Err(format_video_err(video.VideoError.BadDimensions)),
+        video.VideoError.BadChecksum => .Err(format_video_err(video.VideoError.BadChecksum)),
+        video.VideoError.FrameTooLarge => .Err(format_video_err(video.VideoError.FrameTooLarge)),
+        video.VideoError.BadRle => .Err(format_video_err(video.VideoError.BadRle)),
+    }
+}
+
+priv fn cap_decode_frame_res(
+    raw: [u8],
+    offset: u64,
+    expected_pixels: u64,
+    max_pixels: u64,
+    frame_idx: u64,
+) -> Result<video.DecodedMvidFrame, str> {
+    try {
+        .Ok(video.decode_mvid_frame(raw, offset, expected_pixels, max_pixels)?)
+    } catch {
+        video.VideoError.Truncated => .Err("invalid .mvid frame ${frame_idx}: ${format_video_err(video.VideoError.Truncated)}"),
+        video.VideoError.BadMagic => .Err("invalid .mvid frame ${frame_idx}: ${format_video_err(video.VideoError.BadMagic)}"),
+        video.VideoError.BadVersion => .Err("invalid .mvid frame ${frame_idx}: ${format_video_err(video.VideoError.BadVersion)}"),
+        video.VideoError.BadDimensions => .Err("invalid .mvid frame ${frame_idx}: ${format_video_err(video.VideoError.BadDimensions)}"),
+        video.VideoError.BadChecksum => .Err("invalid .mvid frame ${frame_idx}: ${format_video_err(video.VideoError.BadChecksum)}"),
+        video.VideoError.FrameTooLarge => .Err("invalid .mvid frame ${frame_idx}: ${format_video_err(video.VideoError.FrameTooLarge)}"),
+        video.VideoError.BadRle => .Err("invalid .mvid frame ${frame_idx}: ${format_video_err(video.VideoError.BadRle)}"),
+    }
+}
+
+/// Validates an `.mvid` (`MVID1`) stream header, rejecting zero-frame streams, frame counts
+/// above `max_frames`, total uncompressed sizes above `max_decoded_bytes`, and truncated buffers.
+pub fn decode_mvid_validate_header(
+    raw: [u8],
+    max_pixels: u64,
+    max_frames: u32,
+    max_decoded_bytes: u64,
+) -> Result<video.MvidHeader, str> {
+    let hdr: video.MvidHeader = match cap_decode_header_res(raw, max_pixels) {
+        .Ok { value } => value,
+        .Err { error } => return .Err("invalid .mvid: ${error}"),
+    }
+    if hdr.frame_count == 0u32 {
+        return .Err("invalid .mvid: stream contains 0 frames")
+    }
+    if hdr.frame_count > max_frames {
+        return .Err("invalid .mvid: frame count ${hdr.frame_count} exceeds limit ${max_frames}")
+    }
+    let expected_px: u64 = hdr.width.to_u64() * hdr.height.to_u64()
+    let frame_bytes: u64 = expected_px * 4u64
+    let count: u64 = hdr.frame_count.to_u64()
+    if frame_bytes == 0u64 || frame_bytes > max_decoded_bytes / count {
+        return .Err("invalid .mvid: decoded RGBA size exceeds limit (${max_decoded_bytes} bytes)")
+    }
+    let rem: u64 = raw.len() - video.MVID_HEADER_BYTES
+    if count > rem / video.MVID_FRAME_HEADER_BYTES {
+        return .Err("invalid .mvid: truncated .mvid stream")
+    }
+    .Ok(hdr)
+}
+
+/// Decodes an entire `.mvid` (`MVID1`) byte buffer into contiguous raw RGBA8 bytes,
+/// verifying every frame's IEEE CRC-32 checksum, RLE payload, and absence of trailing bytes.
+pub fn decode_mvid_bytes_to_rgba(
+    raw: [u8],
+    max_pixels: u64,
+    max_frames: u32,
+) -> Result<MvidDecodedBuffer, str> {
+    let hdr: video.MvidHeader = match decode_mvid_validate_header(raw, max_pixels, max_frames, MVID_MAX_DECODED_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    let expected_px: u64 = hdr.width.to_u64() * hdr.height.to_u64()
+    let count: u64 = hdr.frame_count.to_u64()
+    let total_bytes: u64 = expected_px * 4u64 * count
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let pos: u64 = video.MVID_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let dec: video.DecodedMvidFrame = match cap_decode_frame_res(raw, pos, expected_px, max_pixels, i) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        out.push_bytes(dec.frame.pixels.view_of())
+        pos = dec.next_offset
+        i += 1u64
+    }
+    if pos != raw.len() {
+        return .Err("invalid .mvid: unexpected trailing bytes after frame ${hdr.frame_count}")
+    }
+    .Ok(MvidDecodedBuffer {
+        header: hdr,
+        rgba: out.into_vec(),
+    })
+}
+
+/// Validates an `.mvid` (`MVID1`) stream (all frames' CRC-32 and RLE) and returns the raw
+/// RGBA8 pixels for `frame_idx` (defaults to the middle frame `frame_count / 2` when `.None`).
+pub fn decode_mvid_bytes_frame(
+    raw: [u8],
+    frame_idx: Option<u32>,
+    max_pixels: u64,
+    max_frames: u32,
+) -> Result<MvidDecodedBuffer, str> {
+    let hdr: video.MvidHeader = match decode_mvid_validate_header(raw, max_pixels, max_frames, MVID_MAX_DECODED_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    let target: u64 = match frame_idx {
+        .Some(idx) => {
+            if idx >= hdr.frame_count {
+                return .Err("requested --frame ${idx} is out of range (stream has ${hdr.frame_count} frames)")
+            }
+            idx.to_u64()
+        },
+        .None => (hdr.frame_count / 2u32).to_u64(),
+    }
+    let expected_px: u64 = hdr.width.to_u64() * hdr.height.to_u64()
+    let count: u64 = hdr.frame_count.to_u64()
+    let selected: Vec<u8> = Vec.new<u8>()
+    let pos: u64 = video.MVID_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let dec: video.DecodedMvidFrame = match cap_decode_frame_res(raw, pos, expected_px, max_pixels, i) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        if i == target {
+            selected = move dec.frame.pixels
+        }
+        pos = dec.next_offset
+        i += 1u64
+    }
+    if pos != raw.len() {
+        return .Err("invalid .mvid: unexpected trailing bytes after frame ${hdr.frame_count}")
+    }
+    .Ok(MvidDecodedBuffer {
+        header: hdr,
+        rgba: move selected,
+    })
+}
+
+priv fn cap_read_mvid_checked(in_path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if !fs_exists(in_path) || fs_is_dir(in_path) {
+        return .Err("input file not found: ${in_path}")
+    }
+    let fsz: u64 = fs_file_size(in_path)
+    if fsz > MVID_MAX_FILE_BYTES {
+        return .Err("invalid .mvid: file size ${fsz} exceeds limit ${MVID_MAX_FILE_BYTES} bytes")
+    }
+    if fsz < video.MVID_HEADER_BYTES {
+        return .Err("invalid .mvid: truncated .mvid stream (${fsz} bytes)")
+    }
+    match fs_read_bytes(in_path) {
+        .Some(raw) => .Ok(move raw),
+        .None => .Err("failed to read .mvid file '${in_path}'"),
+    }
+}
+
+/// Streams a validated `.mvid` (`MVID1`) file frame-by-frame into a raw RGBA8 file at
+/// `out_rgba_path`, verifying every frame's CRC-32 and removing `out_rgba_path` on error.
+pub fn decode_mvid_file_to_rgba_file(
+    in_path: str,
+    out_rgba_path: str,
+) -> Result<MvidDecodedInfo, str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = match cap_read_mvid_checked(in_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let hdr: video.MvidHeader = match decode_mvid_validate_header(
+        raw.view_of(),
+        video.MAX_FRAME_PIXELS,
+        MVID_MAX_FRAMES,
+        MVID_MAX_DECODED_BYTES,
+    ) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    let parent: str = pparent(out_rgba_path)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return .Err("failed to create output directory '${parent}'")
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(out_rgba_path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create temp RGBA file '${out_rgba_path}'"),
+    }
+    let expected_px: u64 = hdr.width.to_u64() * hdr.height.to_u64()
+    let count: u64 = hdr.frame_count.to_u64()
+    let pos: u64 = video.MVID_HEADER_BYTES
+    let written: u64 = 0u64
+    let loop_err: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        let dec: video.DecodedMvidFrame = match cap_decode_frame_res(raw.view_of(), pos, expected_px, video.MAX_FRAME_PIXELS, i) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                loop_err = move error
+                break
+            },
+        }
+        let w_ok: bool = try {
+            std.sys.Fs.write_all(fd, dec.frame.pixels.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !w_ok {
+            loop_err = "failed writing frame ${i} to temp RGBA file '${out_rgba_path}'"
+            break
+        }
+        written += dec.frame.pixels.len()
+        pos = dec.next_offset
+        i += 1u64
+    }
+    if loop_err.len() == 0u64 && pos != raw.len() {
+        loop_err = "invalid .mvid: unexpected trailing bytes after frame ${hdr.frame_count}"
+    }
+    let close_ok: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if loop_err.len() > 0u64 {
+        fs_remove_quiet(out_rgba_path)
+        return .Err(move loop_err)
+    }
+    if !close_ok {
+        fs_remove_quiet(out_rgba_path)
+        return .Err("failed closing temp RGBA file '${out_rgba_path}'")
+    }
+    .Ok(MvidDecodedInfo {
+        width: hdr.width,
+        height: hdr.height,
+        fps: hdr.fps,
+        frame_count: hdr.frame_count,
+        flip_y: (hdr.flags & video.MVID_FLAG_FLIP_Y) != 0u32,
+        raw_bytes: written,
+    })
+}
+
+priv fn cap_format_size_arg(width: u32, height: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u64(width.to_u64())
+    b.push_byte('x')
+    b.push_u64(height.to_u64())
+    bytes_to_str_lossy(b)
+}
+
+/// Builds the Pareto-frontier `ffmpeg` argument list for encoding a raw RGBA8 file into VP9 WebM.
+/// Emits `-vf vflip` when `flip_y` is `true` (bottom-up OpenGL rows). Muxes `audio_path` via
+/// Opus 96k (`-shortest`) when non-empty; otherwise emits `-an`.
+/// Returns an empty `Vec<str>` if any path is unsafe or `width`, `height`, or `fps` is zero.
+pub fn build_raw_rgba_vp9_ffmpeg_argv(
+    raw_path: str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    flip_y: bool,
+    out_path: str,
+    audio_path: str,
+) -> Vec<str> {
+    if !is_safe_ffmpeg_path(raw_path) || !is_safe_ffmpeg_path(out_path) {
+        return []
+    }
+    if width == 0u32 || height == 0u32 || fps == 0u32 || width > video.MAX_DIM || height > video.MAX_DIM || fps > video.MAX_FPS {
+        return []
+    }
+    let has_audio: bool = audio_path.len() > 0u64
+    if has_audio && !is_safe_ffmpeg_path(audio_path) {
+        return []
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(36u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-f")
+    args.push("rawvideo")
+    args.push("-pix_fmt")
+    args.push("rgba")
+    args.push("-s")
+    args.push(cap_format_size_arg(width, height))
+    args.push("-r")
+    args.push(fmt_u64(fps.to_u64()))
+    args.push("-i")
+    args.push(raw_path.clone())
+    if has_audio {
+        args.push("-i")
+        args.push(audio_path.clone())
+    }
+    if flip_y {
+        args.push("-vf")
+        args.push("vflip")
+    }
+    if !has_audio {
+        args.push("-an")
+    }
+    args.push("-c:v")
+    args.push("libvpx-vp9")
+    args.push("-crf")
+    args.push(fmt_u64(CAPTURE_VP9_CRF.to_u64()))
+    args.push("-b:v")
+    args.push("0")
+    args.push("-row-mt")
+    args.push("1")
+    args.push("-deadline")
+    args.push(CAPTURE_VP9_DEADLINE.clone())
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    if has_audio {
+        args.push("-c:a")
+        args.push("libopus")
+        args.push("-b:a")
+        args.push(CAPTURE_OPUS_BITRATE.clone())
+        args.push("-shortest")
+    }
+    args.push(out_path.clone())
+    args
+}
+
+/// Builds the Pareto-frontier `ffmpeg` argument list for encoding a single-frame raw RGBA8 file
+/// into a WebP poster (`-frames:v 1 -c:v libwebp -quality 88 -compression_level 6`).
+/// Emits `-vf vflip` when `flip_y` is `true` (bottom-up OpenGL rows).
+/// Returns an empty `Vec<str>` if either path is unsafe or `width`, `height`, or `fps` is zero.
+pub fn build_raw_rgba_webp_ffmpeg_argv(
+    raw_path: str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    flip_y: bool,
+    out_path: str,
+) -> Vec<str> {
+    if !is_safe_ffmpeg_path(raw_path) || !is_safe_ffmpeg_path(out_path) {
+        return []
+    }
+    if width == 0u32 || height == 0u32 || fps == 0u32 || width > video.MAX_DIM || height > video.MAX_DIM || fps > video.MAX_FPS {
+        return []
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(26u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-f")
+    args.push("rawvideo")
+    args.push("-pix_fmt")
+    args.push("rgba")
+    args.push("-s")
+    args.push(cap_format_size_arg(width, height))
+    args.push("-r")
+    args.push(fmt_u64(fps.to_u64()))
+    args.push("-i")
+    args.push(raw_path.clone())
+    if flip_y {
+        args.push("-vf")
+        args.push("vflip")
+    }
+    args.push("-frames:v")
+    args.push("1")
+    args.push("-c:v")
+    args.push("libwebp")
+    args.push("-quality")
+    args.push(fmt_u64(CAPTURE_WEBP_QUALITY.to_u64()))
+    args.push("-compression_level")
+    args.push(fmt_u64(CAPTURE_WEBP_COMPRESSION_LEVEL.to_u64()))
+    args.push(out_path.clone())
+    args
+}
+
+/// Rewrites `"codec":"mp4"` (or `"codec": "mp4"`) to `"codec":"mvid"` inside a
+/// `POST /record/start` JSON payload when targeting a `.mvid` raw capture file.
+pub fn ensure_mvid_codec_json(body_json: str) -> str {
+    let n1: str = "\"codec\":\"mp4\""
+    let n2: str = "\"codec\": \"mp4\""
+    let repl: str = "\"codec\":\"mvid\""
+    let blen: u64 = body_json.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen + 4u64)
+    let i: u64 = 0u64
+    while i < blen {
+        if i + n1.len() <= blen && body_json[i..i + n1.len()] == n1 {
+            out.push_str(repl)
+            i += n1.len()
+        } else if i + n2.len() <= blen && body_json[i..i + n2.len()] == n2 {
+            out.push_str(repl)
+            i += n2.len()
+        } else {
+            out.push_byte(body_json.byte(i))
+            i += 1u64
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
 /// Returns the resolved web output path for `entry` under `out_dir`.
 pub fn capture_target_path(entry: CaptureEntry, out_dir: str) -> str {
     if out_dir.len() == 0u64 || out_dir == DEFAULT_CAPTURE_OUT_DIR {
@@ -719,15 +1169,26 @@ pub fn capture_target_path(entry: CaptureEntry, out_dir: str) -> str {
 /// Returns the intermediate or unencoded raw output path for `entry` under `out_dir`.
 pub fn capture_raw_path(entry: CaptureEntry, out_dir: str, staged: bool) -> str {
     let dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
-    let ext: str = match entry.kind {
-        CaptureKind.Image => if staged { ".raw.png" } else { ".png" },
-        CaptureKind.Video => if staged { ".raw.mp4" } else { ".mp4" },
+    match entry.kind {
+        CaptureKind.Image => {
+            let name: str = entry.slug.clone()
+            name.push("-")
+            name.push(entry.id)
+            name.push(if staged { ".raw.png" } else { ".png" })
+            pjoin(dir, name)
+        },
+        CaptureKind.Video => {
+            let name: str = entry.slug.clone()
+            name.push("-")
+            name.push(entry.id)
+            name.push(".mvid")
+            if staged {
+                pjoin(pjoin(dir, ".raw"), name)
+            } else {
+                pjoin(dir, name)
+            }
+        },
     }
-    let name: str = entry.slug.clone()
-    name.push("-")
-    name.push(entry.id)
-    name.push(ext)
-    pjoin(dir, name)
 }
 
 /// Substitutes every `$RAW_OUT` placeholder in `body_json` with the JSON-escaped `raw_path`.
@@ -735,7 +1196,7 @@ pub fn capture_raw_path(entry: CaptureEntry, out_dir: str, staged: bool) -> str 
 pub fn substitute_raw_out_placeholder(body_json: str, raw_path: str) -> str {
     if body_json.len() == 0u64 {
         let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + raw_path.len())
-        jb.push_str("{\"pace\":\"fixed_step\",\"fps\":60,\"codec\":\"mp4\",\"stage\":\"final\",\"crf\":18,\"out_path\":")
+        jb.push_str("{\"pace\":\"fixed_step\",\"fps\":60,\"codec\":\"mvid\",\"stage\":\"final\",\"crf\":18,\"out_path\":")
         json_push_str(mut jb, raw_path)
         jb.push_byte('}')
         return bytes_to_str_lossy(jb)
@@ -1044,6 +1505,29 @@ priv fn cap_first_err_line(stderr: str) -> str {
     trimmed
 }
 
+priv fn cap_exec_ffmpeg_argv(
+    ffmpeg_bin: str,
+    argv: Vec<str>,
+    out_path: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let parent: str = pparent(out_path)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return .Err("failed to create output directory '${parent}'")
+    }
+    let res: CmdResult = run_cmd_capture(ffmpeg_bin, argv, "")
+    if res.code != 0u8 {
+        if res.code == 127u8 {
+            return .Err("ffmpeg not found on PATH (install ffmpeg with libwebp and libvpx-vp9)")
+        }
+        let reason: str = cap_first_err_line(res.stderr)
+        return .Err("ffmpeg failed (exit ${res.code}): ${reason}")
+    }
+    if !fs_exists(out_path) {
+        return .Err("ffmpeg exited 0 but did not create '${out_path}'")
+    }
+    .Ok(())
+}
+
 priv fn cap_run_ffmpeg_encode(
     ffmpeg_bin: str,
     in_path: str,
@@ -1068,29 +1552,137 @@ priv fn cap_run_ffmpeg_encode_audio(
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
     }
-    let parent: str = pparent(out_path)
-    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
-        return .Err("failed to create output directory '${parent}'")
+    cap_exec_ffmpeg_argv(ffmpeg_bin, argv, out_path)
+}
+
+priv fn cap_run_encode_web(
+    ffmpeg_bin: str,
+    in_path: str,
+    out_path: str,
+    audio_path: str,
+    frame_opt: Option<u32>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if !is_safe_ffmpeg_path(in_path) {
+        return .Err("unsafe input path '${in_path}' (must be non-empty, no leading '-', no control bytes)")
     }
-    let res: CmdResult = run_cmd_capture(ffmpeg_bin, argv, "")
-    if res.code != 0u8 {
-        if res.code == 127u8 {
-            return .Err("ffmpeg not found on PATH (install ffmpeg with libwebp and libvpx-vp9)")
+    if !is_safe_ffmpeg_path(out_path) {
+        return .Err("unsafe output path '${out_path}' (must be non-empty, no leading '-', no control bytes)")
+    }
+    if audio_path.len() > 0u64 && !is_safe_ffmpeg_path(audio_path) {
+        return .Err("unsafe audio path '${audio_path}' (must be non-empty, no leading '-', no control bytes)")
+    }
+    let lower_out: str = ascii_lower_str(out_path)
+    let is_webp: bool = lower_out.ends_with(".webp")
+    let is_webm: bool = lower_out.ends_with(".webm")
+    if !is_webp && !is_webm {
+        return .Err("unsupported output extension for '${out_path}' (expected .webp or .webm)")
+    }
+    if is_webp && audio_path.len() > 0u64 {
+        return .Err("--audio is only supported for .webm outputs (got '${out_path}')")
+    }
+    if !is_mvid_path(in_path) {
+        if frame_opt is .Some {
+            return .Err("--frame is only supported for .mvid inputs")
         }
-        let reason: str = cap_first_err_line(res.stderr)
-        return .Err("ffmpeg failed (exit ${res.code}): ${reason}")
+        return cap_run_ffmpeg_encode_audio(ffmpeg_bin, in_path, out_path, audio_path)
     }
-    if !fs_exists(out_path) {
-        return .Err("ffmpeg exited 0 but did not create '${out_path}'")
+    if audio_path.len() > 0u64 && !fs_exists(audio_path) {
+        return .Err("audio file not found: ${audio_path}")
     }
-    .Ok(())
+    let tmp_rgba: str = out_path.clone()
+    tmp_rgba.push(".tmp.rgba")
+    if is_webm {
+        if frame_opt is .Some {
+            return .Err("--frame is only supported for .mvid -> .webp poster extraction")
+        }
+        let info: MvidDecodedInfo = match decode_mvid_file_to_rgba_file(in_path, tmp_rgba) {
+            .Ok { value } => value,
+            .Err { error } => {
+                fs_remove_quiet(tmp_rgba)
+                return .Err(move error)
+            },
+        }
+        let argv: Vec<str> = build_raw_rgba_vp9_ffmpeg_argv(
+            tmp_rgba,
+            info.width,
+            info.height,
+            info.fps,
+            info.flip_y,
+            out_path,
+            audio_path,
+        )
+        if argv.is_empty() {
+            fs_remove_quiet(tmp_rgba)
+            return .Err("failed to build ffmpeg arguments for .mvid stream (${info.width}x${info.height} @ ${info.fps} fps)")
+        }
+        let res: Result<(), str> = cap_exec_ffmpeg_argv(ffmpeg_bin, argv, out_path)
+        fs_remove_quiet(tmp_rgba)
+        return res
+    }
+    // Poster WebP extraction from a single validated `.mvid` frame (default: middle frame).
+    let raw: Vec<u8> = match cap_read_mvid_checked(in_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let decoded: MvidDecodedBuffer = match decode_mvid_bytes_frame(
+        raw.view_of(),
+        frame_opt,
+        video.MAX_FRAME_PIXELS,
+        MVID_MAX_FRAMES,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    if !fs_write_bytes(tmp_rgba, decoded.rgba.view_of()) {
+        fs_remove_quiet(tmp_rgba)
+        return .Err("failed to write temp RGBA file '${tmp_rgba}'")
+    }
+    let flip_y: bool = (decoded.header.flags & video.MVID_FLAG_FLIP_Y) != 0u32
+    let argv: Vec<str> = build_raw_rgba_webp_ffmpeg_argv(
+        tmp_rgba,
+        decoded.header.width,
+        decoded.header.height,
+        decoded.header.fps,
+        flip_y,
+        out_path,
+    )
+    if argv.is_empty() {
+        fs_remove_quiet(tmp_rgba)
+        return .Err("failed to build ffmpeg arguments for .mvid poster")
+    }
+    let res: Result<(), str> = cap_exec_ffmpeg_argv(ffmpeg_bin, argv, out_path)
+    fs_remove_quiet(tmp_rgba)
+    res
+}
+
+priv fn cap_resolve_abs_path(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+}
+
+priv fn cap_remove_empty_dir_quiet(dir: str) needs { std.sys.Fs } {
+    if dir.len() == 0u64 || !fs_is_dir(dir) {
+        return
+    }
+    if !fs_list_dir(dir).is_empty() {
+        return
+    }
+    try {
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
 }
 
 priv fn cap_wait_record_drain(
     ci: ControlInfo,
-) needs { std.sys.Clock, sys.SysC } {
+    expected_file: str,
+) needs { std.sys.Clock, std.sys.Fs, sys.SysC } {
     let attempt: u64 = 0u64
-    while attempt < 20u64 {
+    while attempt < 40u64 {
         let resp_res: Result<HttpResp, str> = http_local_request(
             ci.port,
             ci.token,
@@ -1110,14 +1702,16 @@ priv fn cap_wait_record_drain(
                     } catch {
                         std.json.Bad { .. } => "idle",
                     }
-                    if state != "draining" && state != "recording" {
+                    let file_ready: bool = expected_file.len() == 0u64
+                        || (fs_exists(expected_file) && fs_file_size(expected_file) > 0u64)
+                    if state != "draining" && state != "recording" && file_ready {
                         return
                     }
                 }
             },
             .Err { .. } => return,
         }
-        std.sys.Clock.sleep(std.time.millis(100i64))
+        std.sys.Clock.sleep(std.time.millis(50i64))
         attempt += 1u64
     }
 }
@@ -1158,6 +1752,12 @@ priv fn cap_execute_entry(
     if parent.len() > 0u64 && !fs_mkdir_all(parent) {
         return .Err("failed to create output directory '${parent}'")
     }
+    let record_out: str = if entry.kind == CaptureKind.Video {
+        fs_remove_quiet(raw_out)
+        cap_resolve_abs_path(raw_out)
+    } else {
+        raw_out.clone()
+    }
 
     let rec_started: bool = false
     let rec_stopped: bool = false
@@ -1175,7 +1775,12 @@ priv fn cap_execute_entry(
         let is_rec_stop: bool = method == "POST" && path == "/record/stop"
 
         let body: str = if is_rec_start {
-            substitute_raw_out_placeholder(entry.steps[si].body_json, raw_out)
+            let sub_body: str = substitute_raw_out_placeholder(entry.steps[si].body_json, record_out)
+            if is_mvid_path(raw_out) {
+                ensure_mvid_codec_json(sub_body)
+            } else {
+                move sub_body
+            }
         } else {
             entry.steps[si].body_json.clone()
         }
@@ -1217,8 +1822,9 @@ priv fn cap_execute_entry(
             } catch {
                 std.json.Bad { .. } => "idle",
             }
-            if state == "draining" {
-                cap_wait_record_drain(ci)
+            let wait_path: str = if entry.kind == CaptureKind.Video { raw_out.clone() } else { "" }
+            if state == "draining" || state == "recording" || (wait_path.len() > 0u64 && (!fs_exists(wait_path) || fs_file_size(wait_path) == 0u64)) {
+                cap_wait_record_drain(ci, wait_path)
             }
         } else if is_shot {
             if save_role == "poster" {
@@ -1245,6 +1851,9 @@ priv fn cap_execute_entry(
 
     if rec_started && !rec_stopped {
         cap_best_effort_stop_record(ci)
+        if entry.kind == CaptureKind.Video {
+            cap_wait_record_drain(ci, raw_out)
+        }
     }
 
     if entry.kind == CaptureKind.Image && !saved_raw {
@@ -1254,27 +1863,31 @@ priv fn cap_execute_entry(
         return .Err("recording finished but raw video '${raw_out}' was not written by agent")
     }
 
-    if encode_web && poster_raw.len() > 0u64 {
+    if encode_web && (poster_raw.len() > 0u64 || (entry.kind == CaptureKind.Video && is_mvid_path(raw_out))) {
         let dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
         let pweb_name: str = entry.slug.clone()
         pweb_name.push("-")
         pweb_name.push(entry.id)
         pweb_name.push("-poster.webp")
         let pweb: str = pjoin(dir, pweb_name)
-        match cap_run_ffmpeg_encode(ffmpeg_bin, poster_raw, pweb) {
-            .Ok { .. } => {
-                if !keep_raw {
-                    fs_remove_quiet(poster_raw)
-                }
-            },
-            .Err { .. } => (),
+        if poster_raw.len() > 0u64 {
+            match cap_run_ffmpeg_encode(ffmpeg_bin, poster_raw, pweb) {
+                .Ok { .. } => {
+                    if !keep_raw {
+                        fs_remove_quiet(poster_raw)
+                    }
+                },
+                .Err { .. } => (),
+            }
+        } else {
+            let _ = cap_run_encode_web(ffmpeg_bin, raw_out, pweb, "", .None)
         }
     }
 
     let now_rfc: str = std.time.format_rfc3339(std.sys.Clock.wall())
     if encode_web {
         let mux_audio: str = if entry.kind == CaptureKind.Video { audio_path } else { "" }
-        match cap_run_ffmpeg_encode_audio(ffmpeg_bin, raw_out, web_out, mux_audio) {
+        match cap_run_encode_web(ffmpeg_bin, raw_out, web_out, mux_audio, .None) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
@@ -1283,6 +1896,13 @@ priv fn cap_execute_entry(
         let kept_raw: str = if keep_raw { raw_out.clone() } else { "" }
         if !keep_raw {
             fs_remove_quiet(raw_out)
+            if entry.kind == CaptureKind.Video {
+                let base_dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
+                let raw_dir: str = pjoin(base_dir, ".raw")
+                if pparent(raw_out) == raw_dir {
+                    cap_remove_empty_dir_quiet(raw_dir)
+                }
+            }
         }
         return .Ok(CaptureManifestItem {
             slug: entry.slug.clone(),
@@ -1331,7 +1951,7 @@ priv fn cap_print_capture_usage() needs { std.sys.Stdio } {
     out_line("  --game-dir <dir>             game directory holding .marrow/control.json")
     out_line("  --encode-webp                encode outputs with ffmpeg (WebP q88 / VP9 crf28)")
     out_line("  --audio <path.wav>           mux silent OpenAL Soft WAV into WebM via Opus 96k")
-    out_line("  --keep-raw                   retain raw PNG/MP4 files after encoding")
+    out_line("  --keep-raw                   retain raw PNG/MVID/MP4 files after encoding")
     out_line("  --json                       emit machine-readable JSON output")
     out_line("")
     out_line("headless audio (never plays through host speakers):")
@@ -1340,9 +1960,10 @@ priv fn cap_print_capture_usage() needs { std.sys.Stdio } {
 }
 
 priv fn cap_print_encode_usage() needs { std.sys.Stdio } {
-    out_line("usage: marrow encode-web <in.png|in.mp4> -o <out.webp|out.webm> [--audio <path.wav>] [--json]")
-    out_line("  .webp  -c:v libwebp -quality 88 -compression_level 6")
+    out_line("usage: marrow encode-web <in.png|in.mp4|in.mvid> -o <out.webp|out.webm> [--audio <path.wav>] [--frame <idx>] [--json]")
+    out_line("  .webp  -c:v libwebp -quality 88 -compression_level 6 (for .mvid, extracts --frame <idx>, default middle)")
     out_line("  .webm  -an -c:v libvpx-vp9 -crf 28 -b:v 0 -row-mt 1 -deadline good -pix_fmt yuv420p")
+    out_line("  .mvid  validates MVID1 header + CRC-32, decodes PackBits RLE to <out>.tmp.rgba (adds -vf vflip when flip_y)")
     out_line("  audio  with --audio <path.wav>: -i <path.wav> -c:a libopus -b:a 96k -shortest (WebM only)")
     out_line("  tip    capture silently with ALSOFT_DRIVERS=wave ALSOFT_WAVE_OUT=<path.wav> (default ALSOFT_DRIVERS=null)")
 }
@@ -1663,6 +2284,7 @@ priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
     let in_path: str = ""
     let out_path: str = ""
     let audio_path: str = ""
+    let frame_opt: Option<u32> = .None
     let as_json: bool = false
 
     let i: u64 = 1u64
@@ -1673,12 +2295,46 @@ priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
             return 0u8
         } else if a == "--json" {
             as_json = true
-        } else if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+        } else if a == "-o" || a == "--out" {
+            if i + 1u64 >= args.len() {
+                err_line("error: missing value for ${a}")
+                return 2u8
+            }
             i += 1u64
             out_path = args[i].clone()
-        } else if a == "--audio" && i + 1u64 < args.len() {
+        } else if a == "--audio" {
+            if i + 1u64 >= args.len() {
+                err_line("error: missing value for --audio")
+                return 2u8
+            }
             i += 1u64
             audio_path = args[i].clone()
+        } else if a == "--frame" {
+            if i + 1u64 >= args.len() {
+                err_line("error: missing value for --frame")
+                return 2u8
+            }
+            i += 1u64
+            let raw_f: str = args[i].clone()
+            let parsed_f: Option<u64> = try {
+                .Some(std.num.parse_u64(raw_f.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match parsed_f {
+                .Some(v) => {
+                    if v > 4294967295u64 {
+                        err_line("error: invalid --frame '${raw_f}' (exceeds u32 max)")
+                        return 2u8
+                    }
+                    frame_opt = .Some(v.to_u32())
+                },
+                .None => {
+                    err_line("error: invalid --frame '${raw_f}' (expected non-negative integer)")
+                    return 2u8
+                },
+            }
         } else if in_path.len() == 0u64 {
             in_path = move a
         } else {
@@ -1695,7 +2351,7 @@ priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
 
     let in_sz: u64 = if fs_exists(in_path) { fs_file_size(in_path) } else { 0u64 }
     let ffmpeg_bin: str = cap_find_ffmpeg()
-    match cap_run_ffmpeg_encode_audio(ffmpeg_bin, in_path, out_path, audio_path) {
+    match cap_run_encode_web(ffmpeg_bin, in_path, out_path, audio_path, frame_opt) {
         .Ok { .. } => (),
         .Err { error } => {
             err_line("error: ${error}")

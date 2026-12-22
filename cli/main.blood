@@ -22,7 +22,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("marrow ")
     b.push_str(CLI_VERSION)
-    b.push_str(" — native Minecraft mod loader & agent CLI\n\n")
+    b.push_str(" - native Minecraft mod loader & agent CLI\n\n")
     b.push_str("usage: marrow <command> [options]\n\n")
     b.push_str("commands:\n")
     b.push_str("  new <mod-id> [--dir <p>] [--ui|--gpu|--world] scaffold a starter Blood mod\n")
@@ -41,8 +41,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  audit-legacy <mods-dir> [--json]              pure-Blood ZIP Central Directory JAR audit\n")
     b.push_str("  diff-png <a> <b> [--out-diff <p>] [--json]    compare PNGs (MAE %, RMSE, 5x crimson diff)\n")
     b.push_str("  docs [--root <d>] [--symbol <s>] [--json]     extract /// API docs as text or JSON\n")
+    b.push_str("  arena-init --version <V> --game-dir <d>       create deterministic superflat arena world\n")
     b.push_str("  capture-docs [--slug <s>] [--out <d>] [--list] capture docs DemoStage media and encode web\n")
-    b.push_str("  encode-web <in> -o <out.webp|out.webm>        encode PNG/MP4 with Pareto WebP/VP9 flags\n")
+    b.push_str("  encode-web <in> -o <out.webp|out.webm>        encode PNG/MP4/MVID with Pareto WebP/VP9 flags\n")
     b.push_str("  gen-pack --count <N> -o <dir> [--seed <N>]    generate deterministic 4-layer acyclic pack\n")
     b.push_str("  doctor [--game-dir <dir>] [--json]            check blood, java, artifacts & agent health\n")
     b.push_str("  tree [mods-dir] [--json]                      print resolved mod dependency tree\n\n")
@@ -106,6 +107,8 @@ priv fn run_cli() -> u8 needs {
         return cmd_diff_png(args)
     } else if cmd == "docs" {
         return cmd_docs(args)
+    } else if cmd == "arena-init" {
+        return cmd_arena_init(args)
     } else if cmd == "capture-docs" {
         return cmd_capture_docs(args)
     } else if cmd == "encode-web" {
@@ -861,7 +864,8 @@ test "cli_capture_plan_ffmpeg_and_manifest" {
                 && capture_target_path(value.captures[0u64], DEFAULT_CAPTURE_OUT_DIR) == "site/public/media/docs/quickstart-title.webp"
                 && capture_target_path(value.captures[0u64], "tmp/out") == "tmp/out/quickstart-title.webp"
                 && capture_raw_path(value.captures[0u64], "tmp/out", true) == "tmp/out/quickstart-title.raw.png"
-                && capture_raw_path(value.captures[1u64], "tmp/out", false) == "tmp/out/first-weapon-crimson.mp4"
+                && capture_raw_path(value.captures[1u64], "tmp/out", false) == "tmp/out/first-weapon-crimson.mvid"
+                && capture_raw_path(value.captures[1u64], "tmp/out", true) == "tmp/out/.raw/first-weapon-crimson.mvid"
         },
         .Err { .. } => false,
     }
@@ -894,6 +898,7 @@ test "cli_capture_plan_ffmpeg_and_manifest" {
     let sub_def: str = substitute_raw_out_placeholder("", "out/a.mp4")
     assert sub_def.contains("\"out_path\":\"out/a.mp4\"")
     assert sub_def.contains("\"pace\":\"fixed_step\"")
+    assert sub_def.contains("\"codec\":\"mvid\"")
 
     // 4. Pareto-frontier ffmpeg WebP and VP9 WebM argv builders.
     let webp: Vec<str> = build_webp_ffmpeg_argv("in.png", "out.webp")
@@ -1032,4 +1037,261 @@ test "cli_capture_plan_ffmpeg_and_manifest" {
         .Err { .. } => false,
     }
     assert rt_ok
+}
+
+test "cli_mvid_decode_roundtrip_and_ffmpeg_argv" {
+    // 1. Synthetic 4-frame 16x16 `.mvid` stream with MVID_FLAG_FLIP_Y.
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let fps: u32 = 30u32
+    let px: u64 = 256u64
+    let frame_bytes: u64 = px * 4u64
+    let frames: Vec<video.MvidFrame> = Vec.with_capacity<video.MvidFrame>(4u64)
+    let fi: u64 = 0u64
+    while fi < 4u64 {
+        let pix: Vec<u8> = Vec.filled<u8>(frame_bytes, 0u8)
+        let p: u64 = 0u64
+        while p < px {
+            let off: u64 = p * 4u64
+            pix[off] = ((fi * 50u64 + p) & 255u64).to_u8()
+            pix[off + 1u64] = ((fi * 25u64 + (p / 16u64) * 16u64) & 255u64).to_u8()
+            pix[off + 2u64] = ((255u64 - fi * 40u64) & 255u64).to_u8()
+            pix[off + 3u64] = 255u8
+            p += 1u64
+        }
+        frames.push(video.MvidFrame {
+            frame_idx: fi,
+            pts_us: video.frame_pts_us(fi, fps),
+            pixels: move pix,
+        })
+        fi += 1u64
+    }
+    let encoded: Vec<u8> = try {
+        video.encode_mvid_stream(w, h, fps, video.MVID_FLAG_FLIP_Y, frames.view_of())?
+    } catch {
+        _ => {
+            assert false
+            []
+        },
+    }
+    assert is_mvid_path("clip.mvid")
+    assert is_mvid_path("CLIP.MVID")
+    assert !is_mvid_path("clip.mp4")
+
+    // 2. Full round-trip decode matches every pixel across all 4 frames.
+    let decoded_ok: bool = match decode_mvid_bytes_to_rgba(encoded.view_of(), video.MAX_FRAME_PIXELS, 64u32) {
+        .Ok { value } => {
+            let mut_ok: bool = value.header.width == 16u32
+                && value.header.height == 16u32
+                && value.header.fps == 30u32
+                && value.header.frame_count == 4u32
+                && (value.header.flags & video.MVID_FLAG_FLIP_Y) != 0u32
+                && value.rgba.len() == 4u64 * frame_bytes
+            if mut_ok {
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    let b: u64 = 0u64
+                    while b < frame_bytes {
+                        if value.rgba[k * frame_bytes + b] != frames[k].pixels[b] {
+                            mut_ok = false
+                            break
+                        }
+                        b += 1u64
+                    }
+                    k += 1u64
+                }
+            }
+            mut_ok
+        },
+        .Err { .. } => false,
+    }
+    assert decoded_ok
+
+    // 3. Single-frame poster decode (default middle frame 4/2 = 2, explicit frame 0, out-of-range error).
+    let mid_ok: bool = match decode_mvid_bytes_frame(encoded.view_of(), .None, video.MAX_FRAME_PIXELS, 64u32) {
+        .Ok { value } => {
+            value.rgba.len() == frame_bytes
+                && value.rgba[0u64] == frames[2u64].pixels[0u64]
+                && value.rgba[2u64] == frames[2u64].pixels[2u64]
+        },
+        .Err { .. } => false,
+    }
+    assert mid_ok
+    let f0_ok: bool = match decode_mvid_bytes_frame(encoded.view_of(), .Some(0u32), video.MAX_FRAME_PIXELS, 64u32) {
+        .Ok { value } => value.rgba[0u64] == frames[0u64].pixels[0u64] && value.rgba[2u64] == frames[0u64].pixels[2u64],
+        .Err { .. } => false,
+    }
+    assert f0_ok
+    assert decode_mvid_bytes_frame(encoded.view_of(), .Some(4u32), video.MAX_FRAME_PIXELS, 64u32) is .Err
+
+    // 4. Reject corrupt CRC-32, truncated stream, trailing bytes, zero-frame stream, and oversized frame count.
+    let bad_crc: Vec<u8> = encoded.clone()
+    let last_idx: u64 = bad_crc.len() - 1u64
+    bad_crc[last_idx] = bad_crc[last_idx] ^ 0xFFu8
+    let crc_err_ok: bool = match decode_mvid_bytes_to_rgba(bad_crc.view_of(), video.MAX_FRAME_PIXELS, 64u32) {
+        .Ok { .. } => false,
+        .Err { error } => error.contains("CRC-32"),
+    }
+    assert crc_err_ok
+    assert decode_mvid_bytes_frame(bad_crc.view_of(), .Some(0u32), video.MAX_FRAME_PIXELS, 64u32) is .Err
+
+    assert decode_mvid_bytes_to_rgba(encoded.view_of()[0u64..encoded.len() - 3u64], video.MAX_FRAME_PIXELS, 64u32) is .Err
+    assert decode_mvid_bytes_to_rgba(encoded.view_of()[0u64..10u64], video.MAX_FRAME_PIXELS, 64u32) is .Err
+
+    let trailing: Vec<u8> = encoded.clone()
+    trailing.push(0xAAu8)
+    assert decode_mvid_bytes_to_rgba(trailing.view_of(), video.MAX_FRAME_PIXELS, 64u32) is .Err
+
+    let empty_mvid: Vec<u8> = try {
+        let no_frames: Vec<video.MvidFrame> = []
+        video.encode_mvid_stream(16u32, 16u32, 30u32, video.MVID_FLAG_NONE, no_frames.view_of())?
+    } catch {
+        _ => {
+            assert false
+            []
+        },
+    }
+    assert decode_mvid_bytes_to_rgba(empty_mvid.view_of(), video.MAX_FRAME_PIXELS, 64u32) is .Err
+    assert decode_mvid_bytes_to_rgba(encoded.view_of(), video.MAX_FRAME_PIXELS, 2u32) is .Err
+    assert decode_mvid_bytes_to_rgba(encoded.view_of(), 100u64, 64u32) is .Err
+
+    // 5. Raw RGBA8 -> VP9 WebM and WebP poster ffmpeg argv builders (with/without flip_y and audio).
+    let a_flip: Vec<str> = build_raw_rgba_vp9_ffmpeg_argv("out.webm.tmp.rgba", 1280u32, 720u32, 60u32, true, "out.webm", "")
+    assert a_flip[4u64] == "-f"
+    assert a_flip[5u64] == "rawvideo"
+    assert a_flip[6u64] == "-pix_fmt"
+    assert a_flip[7u64] == "rgba"
+    assert a_flip[8u64] == "-s"
+    assert a_flip[9u64] == "1280x720"
+    assert a_flip[10u64] == "-r"
+    assert a_flip[11u64] == "60"
+    assert a_flip[12u64] == "-i"
+    assert a_flip[13u64] == "out.webm.tmp.rgba"
+    assert a_flip[14u64] == "-vf"
+    assert a_flip[15u64] == "vflip"
+    assert a_flip[16u64] == "-an"
+    assert a_flip[17u64] == "-c:v"
+    assert a_flip[18u64] == "libvpx-vp9"
+    assert a_flip[a_flip.len() - 1u64] == "out.webm"
+
+    let a_audio: Vec<str> = build_raw_rgba_vp9_ffmpeg_argv("in.rgba", 640u32, 360u32, 30u32, false, "out.webm", "sfx.wav")
+    assert a_audio[14u64] == "-i"
+    assert a_audio[15u64] == "sfx.wav"
+    assert a_audio[16u64] == "-c:v"
+    assert a_audio[a_audio.len() - 6u64] == "-c:a"
+    assert a_audio[a_audio.len() - 5u64] == "libopus"
+    assert a_audio[a_audio.len() - 4u64] == "-b:a"
+    assert a_audio[a_audio.len() - 3u64] == "96k"
+    assert a_audio[a_audio.len() - 2u64] == "-shortest"
+    assert a_audio[a_audio.len() - 1u64] == "out.webm"
+
+    let a_both: Vec<str> = build_raw_rgba_vp9_ffmpeg_argv("in.rgba", 320u32, 240u32, 24u32, true, "out.webm", "sfx.wav")
+    assert a_both[14u64] == "-i"
+    assert a_both[15u64] == "sfx.wav"
+    assert a_both[16u64] == "-vf"
+    assert a_both[17u64] == "vflip"
+    assert build_raw_rgba_vp9_ffmpeg_argv("-bad.rgba", 16u32, 16u32, 30u32, false, "out.webm", "").is_empty()
+    assert build_raw_rgba_vp9_ffmpeg_argv("in.rgba", 0u32, 16u32, 30u32, false, "out.webm", "").is_empty()
+    assert build_raw_rgba_vp9_ffmpeg_argv("in.rgba", 16u32, 16u32, 0u32, false, "out.webm", "").is_empty()
+
+    let a_webp: Vec<str> = build_raw_rgba_webp_ffmpeg_argv("p.rgba", 16u32, 16u32, 30u32, true, "p.webp")
+    assert a_webp[14u64] == "-vf"
+    assert a_webp[15u64] == "vflip"
+    assert a_webp[16u64] == "-frames:v"
+    assert a_webp[17u64] == "1"
+    assert a_webp[18u64] == "-c:v"
+    assert a_webp[19u64] == "libwebp"
+    assert a_webp[a_webp.len() - 1u64] == "p.webp"
+    assert build_raw_rgba_webp_ffmpeg_argv("p.rgba", 16u32, 16u32, 30u32, false, "-bad.webp").is_empty()
+
+    assert ensure_mvid_codec_json("{\"codec\":\"mp4\",\"fps\":60}") == "{\"codec\":\"mvid\",\"fps\":60}"
+    assert ensure_mvid_codec_json("{\"codec\": \"mp4\"}") == "{\"codec\":\"mvid\"}"
+    assert ensure_mvid_codec_json("{\"codec\":\"mvid\"}") == "{\"codec\":\"mvid\"}"
+}
+
+test "cli_arena_init_config_parsing" {
+    // 1. Default seed (0x6D6172726F77 = 120265299357559), name, and day_time.
+    assert parse_arena_seed("0x6D6172726F77") == .Some(120265299357559i64)
+    assert parse_arena_seed("0X6d61_7272_6f77") == .Some(120265299357559i64)
+    assert parse_arena_seed("120265299357559") == .Some(120265299357559i64)
+    assert parse_arena_seed("42") == .Some(42i64)
+    assert parse_arena_seed("0") == .Some(0i64)
+    assert parse_arena_seed("-1") == .Some(-1i64)
+    assert parse_arena_seed("0xFFFFFFFFFFFFFFFF") == .Some(-1i64)
+    assert parse_arena_seed("") is .None
+    assert parse_arena_seed("0x") is .None
+    assert parse_arena_seed("0xZZ") is .None
+    assert parse_arena_seed("not_a_seed") is .None
+    assert parse_arena_seed("0x10000000000000000") is .None
+
+    assert format_arena_seed_hex(120265299357559i64) == "0x6D6172726F77"
+    assert format_arena_seed_hex(0i64) == "0x0"
+    assert format_arena_seed_hex(42i64) == "0x2A"
+    assert format_arena_seed_hex(-1i64) == "0xFFFFFFFFFFFFFFFF"
+
+    // 2. Defaults via parse_arena_init_args.
+    let def_args: Vec<str> = ["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd"]
+    let def_ok: bool = match parse_arena_init_args(def_args) {
+        .Ok { value } => {
+            let cfg: launcher.ArenaConfig = build_arena_config(value)
+            let files: Vec<launcher.ArenaFile> = launcher.build_arena_world_files(cfg)
+            value.version == "26.1.2"
+                && value.game_dir == "tmp/gd"
+                && value.name == "marrow_arena"
+                && value.seed == 120265299357559i64
+                && value.day_time == 6000i64
+                && !value.write_options
+                && !value.as_json
+                && !value.show_help
+                && files.len() == 5u64
+        },
+        .Err { .. } => false,
+    }
+    assert def_ok
+
+    // 3. Explicit decimal and hex seeds + 1.21.1 single-file layout + JSON formatting.
+    let hex_args: Vec<str> = [
+        "arena-init", "--version", "1.21.1", "--game-dir", "tmp/gd",
+        "--seed", "0x6D6172726F77", "--name", "custom_world", "--day-time", "12250",
+        "--write-options", "--json",
+    ]
+    let hex_ok: bool = match parse_arena_init_args(hex_args) {
+        .Ok { value } => {
+            let cfg: launcher.ArenaConfig = build_arena_config(value)
+            let files: Vec<launcher.ArenaFile> = launcher.build_arena_world_files(cfg)
+            let j: str = format_arena_init_json(value.version, value.name, value.seed, value.day_time, ["tmp/gd/saves/custom_world/level.dat"], true)
+            value.seed == 120265299357559i64
+                && value.name == "custom_world"
+                && value.day_time == 12250i64
+                && value.write_options
+                && value.as_json
+                && files.len() == 1u64
+                && j.contains("\"seed\":120265299357559")
+                && j.contains("\"seed_hex\":\"0x6D6172726F77\"")
+                && j.contains("\"files_written\":1")
+                && j.contains("\"day_time\":12250")
+                && j.contains("\"world_name\":\"custom_world\"")
+        },
+        .Err { .. } => false,
+    }
+    assert hex_ok
+
+    let dec_args: Vec<str> = ["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--seed", "42"]
+    let dec_ok: bool = match parse_arena_init_args(dec_args) {
+        .Ok { value } => value.seed == 42i64,
+        .Err { .. } => false,
+    }
+    assert dec_ok
+
+    // 4. Reject missing flags, unsupported versions, unsafe world names, bad seeds/day-time.
+    assert parse_arena_init_args(["arena-init", "--game-dir", "tmp/gd"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "1.7.10", "--game-dir", "tmp/gd"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--seed", "abc"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--seed"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--day-time", "-5"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--name", "../evil"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--name", "a/b"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--bogus"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--help"]) is .Ok
 }

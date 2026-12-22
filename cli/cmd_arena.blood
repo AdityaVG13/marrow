@@ -1,0 +1,427 @@
+namespace cli
+
+// Subcommand:
+//   marrow arena-init --version <1.21.1|26.1.2> --game-dir <dir> [--seed <N|0xHEX>] [--name <world>] [--day-time <T>] [--write-options] [--json]
+
+/// Default world folder name and `Data.LevelName` for `marrow arena-init`.
+pub const DEFAULT_ARENA_WORLD_NAME: str = "marrow_arena"
+
+/// Default silent `options.txt` content written when missing (or with `--write-options`).
+pub const ARENA_SILENT_OPTIONS_TXT: str = "soundCategory_master:0.0\nsoundCategory_music:0.0\nnarrator:0\ntutorialStep:none\nonboardAccessibility:false\npauseOnLostFocus:false\n"
+
+priv const ARENA_MAX_NAME_LEN: u64 = 128u64
+
+/// Parsed CLI options for `marrow arena-init`.
+pub struct ArenaInitOptions {
+    /// Target vanilla Minecraft version (`"1.21.1"` or `"26.1.2"`).
+    pub version: str
+    /// Target Minecraft game directory holding `saves/` and `options.txt`.
+    pub game_dir: str
+    /// World folder name and `Data.LevelName` (default `"marrow_arena"`).
+    pub name: str
+    /// Deterministic 64-bit world generation seed (default `0x6D6172726F77`).
+    pub seed: i64
+    /// Initial time of day in ticks (default `6000`).
+    pub day_time: i64
+    /// Overwrite `<game-dir>/options.txt` even if it already exists.
+    pub write_options: bool
+    /// Emit deterministic machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+priv fn arena_u64_to_i64(v: u64) -> i64 {
+    if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        v.to_i64()
+    } else {
+        let neg_mag: u64 = (0xFFFF_FFFF_FFFF_FFFFu64 - v) + 1u64
+        if neg_mag == 0x8000_0000_0000_0000u64 {
+            -9223372036854775807i64 - 1i64
+        } else {
+            0i64 - neg_mag.to_i64()
+        }
+    }
+}
+
+priv fn arena_i64_to_u64(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else if v == -9223372036854775807i64 - 1i64 {
+        0x8000_0000_0000_0000u64
+    } else {
+        let mag: u64 = (0i64 - v).to_u64()
+        (0xFFFF_FFFF_FFFF_FFFFu64 - mag) + 1u64
+    }
+}
+
+priv fn arena_push_i64(mut b: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        b.push_byte('-')
+        let mag: u64 = if v == -9223372036854775807i64 - 1i64 {
+            9223372036854775808u64
+        } else {
+            (0i64 - v).to_u64()
+        }
+        b.push_u64(mag)
+    } else {
+        b.push_u64(v.to_u64())
+    }
+}
+
+priv fn arena_hex_upper(n: u8) -> u8 {
+    let v: u8 = n & 15u8
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+/// Formats a 64-bit arena seed as `0x`-prefixed uppercase hexadecimal without leading zeros
+/// (for example `120265299357559` -> `"0x6D6172726F77"`, `0` -> `"0x0"`).
+pub fn format_arena_seed_hex(seed: i64) -> str {
+    let bits: u64 = arena_i64_to_u64(seed)
+    if bits == 0u64 {
+        return "0x0"
+    }
+    let digits: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let cur: u64 = bits
+    while cur > 0u64 {
+        digits[n] = arena_hex_upper((cur & 15u64).to_u8())
+        cur = cur >> 4u64
+        n += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + n)
+    b.push_str("0x")
+    while n > 0u64 {
+        n -= 1u64
+        b.push_byte(digits[n])
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Parses a 64-bit arena seed from signed decimal (`42`, `-1`) or `0x`/`0X`-prefixed
+/// hexadecimal (`0x6D6172726F77`, optional `_` separators).
+pub fn parse_arena_seed(raw: str) -> Option<i64> {
+    let t: str = raw.trim()
+    let n: u64 = t.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n >= 2u64 && t.byte(0u64) == 48u8 && (t.byte(1u64) == 120u8 || t.byte(1u64) == 88u8) {
+        let acc: u64 = 0u64
+        let digits: u64 = 0u64
+        let i: u64 = 2u64
+        while i < n {
+            let b: u8 = t.byte(i)
+            if b == 95u8 {
+                i += 1u64
+                continue
+            }
+            let d: u64 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u64()
+            } else {
+                return .None
+            }
+            if digits >= 16u64 {
+                return .None
+            }
+            acc = (acc << 4u64) | d
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 {
+            .None
+        } else {
+            .Some(arena_u64_to_i64(acc))
+        }
+    } else {
+        try {
+            .Some(std.num.parse_i64(t)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+}
+
+/// Returns `true` when `name` is a safe single-segment world folder name (no path
+/// separators, drive prefix, traversal segment, control bytes, leading dash, or trailing space/dot).
+pub fn is_safe_arena_world_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > ARENA_MAX_NAME_LEN {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let first: u8 = name.byte(0u64)
+    let last: u8 = name.byte(n - 1u64)
+    if first == '-' || first == ' ' || last == ' ' || last == '.' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == ' '
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses and validates `marrow arena-init` CLI arguments (`args[0]` is `"arena-init"`).
+pub fn parse_arena_init_args(args: Vec<str>) -> Result<ArenaInitOptions, str> {
+    let version: str = ""
+    let game_dir: str = ""
+    let name: str = DEFAULT_ARENA_WORLD_NAME
+    let seed: i64 = launcher.DEFAULT_ARENA_SEED
+    let day_time: i64 = launcher.DEFAULT_ARENA_DAY_TIME
+    let write_options: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(ArenaInitOptions {
+                version: "",
+                game_dir: "",
+                name: DEFAULT_ARENA_WORLD_NAME,
+                seed: launcher.DEFAULT_ARENA_SEED,
+                day_time: launcher.DEFAULT_ARENA_DAY_TIME,
+                write_options: false,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--write-options" {
+            write_options = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--version" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --version (expected 1.21.1 or 26.1.2)")
+            }
+            i += 1u64
+            version = args[i].clone()
+        } else if a == "--game-dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --game-dir")
+            }
+            i += 1u64
+            game_dir = args[i].clone()
+        } else if a == "--name" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --name")
+            }
+            i += 1u64
+            name = args[i].clone()
+        } else if a == "--seed" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --seed")
+            }
+            i += 1u64
+            let raw_seed: str = args[i].clone()
+            match parse_arena_seed(raw_seed) {
+                .Some(v) => { seed = v },
+                .None => return .Err("invalid --seed '${raw_seed}' (expected 64-bit decimal or 0xHEX)"),
+            }
+        } else if a == "--day-time" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --day-time")
+            }
+            i += 1u64
+            let raw_dt: str = args[i].clone()
+            match parse_arena_seed(raw_dt) {
+                .Some(v) => {
+                    if v < 0i64 {
+                        return .Err("invalid --day-time '${raw_dt}' (must be >= 0)")
+                    }
+                    day_time = v
+                },
+                .None => return .Err("invalid --day-time '${raw_dt}' (expected non-negative integer)"),
+            }
+        } else {
+            return .Err("unknown option '${a}' (run `marrow arena-init --help`)")
+        }
+        i += 1u64
+    }
+
+    if version.len() == 0u64 {
+        return .Err("missing required option --version <1.21.1|26.1.2>")
+    }
+    if version != "1.21.1" && version != "26.1.2" {
+        return .Err("unsupported --version '${version}' (expected 1.21.1 or 26.1.2)")
+    }
+    if game_dir.len() == 0u64 {
+        return .Err("missing required option --game-dir <dir>")
+    }
+    if !is_safe_arena_dir(game_dir) {
+        return .Err("invalid --game-dir '${game_dir}' (contains control bytes or is empty)")
+    }
+    if !is_safe_arena_world_name(name) {
+        return .Err("invalid --name '${name}' (must be a safe single-segment world folder name)")
+    }
+
+    .Ok(ArenaInitOptions {
+        version: move version,
+        game_dir: move game_dir,
+        name: move name,
+        seed: seed,
+        day_time: day_time,
+        write_options: write_options,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn is_safe_arena_dir(path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = path.byte(i)
+        if c == 0u8 || c == 10u8 || c == 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Converts validated `ArenaInitOptions` into a `launcher.ArenaConfig`.
+pub fn build_arena_config(opts: ArenaInitOptions) -> launcher.ArenaConfig {
+    let cfg: launcher.ArenaConfig = if opts.version == "1.21.1" {
+        launcher.ArenaConfig.default_1_21_1()
+    } else {
+        launcher.ArenaConfig.default_26_1_2()
+    }
+    cfg.name = opts.name.clone()
+    cfg.seed = opts.seed
+    cfg.day_time = opts.day_time
+    cfg
+}
+
+/// Formats deterministic RFC 8259 JSON for `marrow arena-init --json`.
+pub fn format_arena_init_json(
+    version: str,
+    world_name: str,
+    seed: i64,
+    day_time: i64,
+    paths: Vec<str>,
+    options_written: bool,
+) -> str {
+    let seed_hex: str = format_arena_seed_hex(seed)
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + paths.len() * 64u64)
+    jb.push_str("{\"ok\":true,\"version\":")
+    json_push_str(mut jb, version)
+    jb.push_str(",\"world_name\":")
+    json_push_str(mut jb, world_name)
+    jb.push_str(",\"seed\":")
+    arena_push_i64(mut jb, seed)
+    jb.push_str(",\"seed_hex\":")
+    json_push_str(mut jb, seed_hex)
+    jb.push_str(",\"day_time\":")
+    arena_push_i64(mut jb, day_time)
+    jb.push_str(",\"files_written\":")
+    jb.push_u64(paths.len())
+    jb.push_str(",\"paths\":[")
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        json_push_str(mut jb, paths[i])
+        i += 1u64
+    }
+    jb.push_str("],\"options_written\":")
+    jb.push_str(if options_written { "true" } else { "false" })
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn arena_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow arena-init --version <1.21.1|26.1.2> --game-dir <dir> [options]")
+    out_line("  --version <1.21.1|26.1.2>  target vanilla Minecraft version (required)")
+    out_line("  --game-dir <dir>           target Minecraft game directory (required)")
+    out_line("  --seed <N|0xHEX>           64-bit world seed (default: 0x6D6172726F77)")
+    out_line("  --name <world>             world folder name and LevelName (default: marrow_arena)")
+    out_line("  --day-time <T>             initial time of day in ticks (default: 6000)")
+    out_line("  --write-options            overwrite existing <game-dir>/options.txt with silent defaults")
+    out_line("  --json                     emit deterministic JSON output")
+}
+
+priv fn cmd_arena_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts: ArenaInitOptions = match parse_arena_init_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        arena_print_usage()
+        return 0u8
+    }
+
+    let cfg: launcher.ArenaConfig = build_arena_config(opts)
+    let files: Vec<launcher.ArenaFile> = launcher.build_arena_world_files(cfg)
+    let saves_dir: str = pjoin(opts.game_dir, "saves")
+    let world_dir: str = pjoin(saves_dir, opts.name)
+    if !fs_mkdir_all(world_dir) {
+        err_line("error: failed to create world directory '${world_dir}'")
+        return 1u8
+    }
+
+    let written_paths: Vec<str> = Vec.with_capacity<str>(files.len())
+    let i: u64 = 0u64
+    while i < files.len() {
+        let rel: str = files[i].rel_path.clone()
+        if !is_safe_rel_path(rel) {
+            err_line("error: unsafe generated arena file path '${rel}'")
+            return 1u8
+        }
+        let dest: str = pjoin(world_dir, rel)
+        if !fs_write_bytes(dest, files[i].bytes.view_of()) {
+            err_line("error: failed to write arena file '${dest}'")
+            return 1u8
+        }
+        written_paths.push(move dest)
+        i += 1u64
+    }
+
+    let opts_path: str = pjoin(opts.game_dir, "options.txt")
+    let options_written: bool = false
+    if opts.write_options || !fs_exists(opts_path) {
+        if !fs_write_text(opts_path, ARENA_SILENT_OPTIONS_TXT) {
+            err_line("error: failed to write '${opts_path}'")
+            return 1u8
+        }
+        options_written = true
+    }
+
+    if opts.as_json {
+        out_line(format_arena_init_json(
+            opts.version,
+            opts.name,
+            opts.seed,
+            opts.day_time,
+            written_paths,
+            options_written,
+        ))
+    } else {
+        let shex: str = format_arena_seed_hex(opts.seed)
+        let opt_note: str = if options_written { " (wrote silent options.txt)" } else { "" }
+        out_line("initialized arena '${opts.name}' (${opts.version}, seed ${shex}, day_time ${opts.day_time}): ${written_paths.len()} files in ${world_dir}${opt_note}")
+    }
+    0u8
+}
