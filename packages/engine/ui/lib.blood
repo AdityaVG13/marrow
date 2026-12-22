@@ -818,6 +818,9 @@ pub struct UiContext {
     priv synced_legacy_item_tex: u32
     priv synced_legacy_item_gen: u32
     priv font_array_cpu_layer0: Vec<u8>
+    priv legacy_font_w: i32
+    priv legacy_font_h: i32
+    priv font_array_is_unicode: bool
     priv item_array_cpu_layers: Vec<Vec<u8>>
     priv layer_bg: std.bytes.Bytes
     priv layer_base: std.bytes.Bytes
@@ -1004,6 +1007,9 @@ pub fn UiContext.new() -> UiContext {
         synced_legacy_item_tex: 0u32
         synced_legacy_item_gen: 0u32
         font_array_cpu_layer0: Vec.new<u8>()
+        legacy_font_w: 0i32
+        legacy_font_h: 0i32
+        font_array_is_unicode: false
         item_array_cpu_layers: Vec.new<Vec<u8>>()
         layer_bg: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
         layer_base: std.bytes.Bytes.with_capacity(LAYER_BASE_INIT_BYTES)
@@ -1115,6 +1121,50 @@ priv fn mark_all_unicode_pages_dirty(mut ctx: UiContext) {
         ctx.font_bridge.dirty_mask |= 1u32 << i.to_u32()
         i += 1u64
     }
+}
+
+priv fn legacy_font_needs_restore(ctx: UiContext) -> bool {
+    ctx.font_array_tex == 0u32
+        || ctx.font_array_is_unicode
+        || ctx.font_array_layers != 1i32
+}
+
+priv fn replace_font_array_tex_gl(
+    mut ctx: UiContext,
+    w: i32,
+    h: i32,
+    layers: i32,
+    is_unicode: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    let new_arr: u32 = gl_api.GlDispatch.create_tex2d_array(
+        w,
+        h,
+        layers,
+        GL_RGBA8,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        GL_NEAREST,
+        GL_CLAMP_TO_EDGE,
+    )
+    if new_arr == 0u32 {
+        return false
+    }
+    let old_arr: u32 = ctx.font_array_tex
+    if ctx.font_tex != 0u32 && ctx.font_tex != old_arr {
+        gl_api.GlDispatch.delete_tex2d(ctx.font_tex)
+    }
+    if old_arr != 0u32 {
+        gl_api.GlDispatch.delete_tex2d(old_arr)
+    }
+    ctx.font_array_tex = new_arr
+    ctx.font_array_w = w
+    ctx.font_array_h = h
+    ctx.font_array_layers = layers
+    ctx.font_array_is_unicode = is_unicode
+    ctx.font_tex = new_arr
+    ctx.font_tex_w = w
+    ctx.font_tex_h = h
+    true
 }
 
 priv fn flush_retired_item_textures_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
@@ -1588,6 +1638,8 @@ pub fn init_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
 
     if ctx.use_unicode_atlas {
         ctx.font_array_cpu_layer0.clear()
+        ctx.legacy_font_w = 0i32
+        ctx.legacy_font_h = 0i32
         mark_all_unicode_pages_dirty(mut ctx)
     } else if !has_pending_legacy_font {
         let pixels: Vec<u8> = build_font_atlas_rgba8()
@@ -1601,6 +1653,12 @@ pub fn init_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
             std.Vec.view_of(pixels),
         )
         ctx.font_array_cpu_layer0 = move pixels
+        ctx.legacy_font_w = FONT_ATLAS_W
+        ctx.legacy_font_h = FONT_ATLAS_H
+    } else {
+        ctx.font_array_cpu_layer0.clear()
+        ctx.legacy_font_w = 0i32
+        ctx.legacy_font_h = 0i32
     }
 
     let kit_pixels: Vec<u8> = theme.build_kit_atlas_rgba8()
@@ -1648,6 +1706,7 @@ pub fn init_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     ctx.font_array_w = fw
     ctx.font_array_h = fh
     ctx.font_array_layers = fl
+    ctx.font_array_is_unicode = ctx.use_unicode_atlas
     ctx.font_tex = font_arr
     ctx.font_tex_w = fw
     ctx.font_tex_h = fh
@@ -1716,104 +1775,97 @@ priv fn flush_pending_textures_gl(mut ctx: UiContext) needs { gl_api.GlDispatch 
         let udim: i32 = FONT_BRIDGE_PAGE_SIZE.to_i32()
         let ulayers: i32 = FONT_BRIDGE_MAX_PAGES.to_i32()
         if ctx.font_array_tex == 0u32
+            || !ctx.font_array_is_unicode
             || ctx.font_array_w != udim
             || ctx.font_array_h != udim
             || ctx.font_array_layers < ulayers
         {
-            let new_arr: u32 = gl_api.GlDispatch.create_tex2d_array(
-                udim,
-                udim,
-                ulayers,
-                GL_RGBA8,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                GL_NEAREST,
-                GL_CLAMP_TO_EDGE,
-            )
-            if new_arr != 0u32 {
-                let old_arr: u32 = ctx.font_array_tex
-                if ctx.font_tex != 0u32 && ctx.font_tex != old_arr {
-                    gl_api.GlDispatch.delete_tex2d(ctx.font_tex)
-                }
-                if old_arr != 0u32 {
-                    gl_api.GlDispatch.delete_tex2d(old_arr)
-                }
-                ctx.font_array_tex = new_arr
-                ctx.font_array_w = udim
-                ctx.font_array_h = udim
-                ctx.font_array_layers = ulayers
-                ctx.font_tex = new_arr
-                ctx.font_tex_w = udim
-                ctx.font_tex_h = udim
-                ctx.font_array_cpu_layer0.clear()
+            // Keep `font_array_cpu_layer0` intact so falling back to legacy restores it.
+            if replace_font_array_tex_gl(mut ctx, udim, udim, ulayers, true) {
                 mark_all_unicode_pages_dirty(mut ctx)
             }
         }
-        if ctx.font_array_tex != 0u32 && font_dirty_mask(ctx.font_bridge) != 0u32 {
+        if ctx.font_array_tex != 0u32
+            && ctx.font_array_is_unicode
+            && ctx.font_array_w == udim
+            && ctx.font_array_h == udim
+            && ctx.font_array_layers >= ulayers
+            && font_dirty_mask(ctx.font_bridge) != 0u32
+        {
             let _: u32 = upload_dirty_pages_gl(mut ctx.font_bridge, ctx.font_array_tex)
         }
-    } else if ctx.font_dirty {
+    } else if ctx.font_dirty || legacy_font_needs_restore(ctx) {
         let ok: bool = true
-        if ctx.font_pixels_pending.len() > 0u64 && ctx.font_pending_w > 0i32 && ctx.font_pending_h > 0i32 {
+        let has_pending_full: bool = false
+        let need_upload: bool = false
+        if ctx.font_dirty
+            && ctx.font_pixels_pending.len() > 0u64
+            && ctx.font_pending_w > 0i32
+            && ctx.font_pending_h > 0i32
+        {
             let need: u64 = ctx.font_pending_w.to_u64() * ctx.font_pending_h.to_u64() * 4u64
             if ctx.font_pixels_pending.len() >= need {
-                if ctx.font_array_tex == 0u32
+                has_pending_full = true
+                if legacy_font_needs_restore(ctx)
                     || ctx.font_array_w != ctx.font_pending_w
                     || ctx.font_array_h != ctx.font_pending_h
                 {
-                    let new_arr: u32 = gl_api.GlDispatch.create_tex2d_array(
-                        ctx.font_pending_w,
-                        ctx.font_pending_h,
-                        1i32,
-                        GL_RGBA8,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        GL_NEAREST,
-                        GL_CLAMP_TO_EDGE,
-                    )
-                    if new_arr != 0u32 {
-                        let old_arr: u32 = ctx.font_array_tex
-                        if ctx.font_tex != 0u32 && ctx.font_tex != old_arr {
-                            gl_api.GlDispatch.delete_tex2d(ctx.font_tex)
-                        }
-                        if old_arr != 0u32 {
-                            gl_api.GlDispatch.delete_tex2d(old_arr)
-                        }
-                        ctx.font_array_tex = new_arr
-                        ctx.font_array_w = ctx.font_pending_w
-                        ctx.font_array_h = ctx.font_pending_h
-                        ctx.font_array_layers = 1i32
-                        ctx.font_tex = new_arr
-                        ctx.font_tex_w = ctx.font_pending_w
-                        ctx.font_tex_h = ctx.font_pending_h
-                    } else {
+                    if !replace_font_array_tex_gl(mut ctx, ctx.font_pending_w, ctx.font_pending_h, 1i32, false) {
                         ok = false
                     }
                 }
                 if ok && ctx.font_array_tex != 0u32 {
                     let staged: Vec<u8> = std.mem.replace<Vec<u8>>(mut ctx.font_pixels_pending, Vec.new<u8>())
-                    gl_api.GlDispatch.upload_tex2d_array_layer(
-                        ctx.font_array_tex,
-                        0i32,
-                        ctx.font_array_w,
-                        ctx.font_array_h,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        std.Vec.view_of(staged)[0u64..need],
-                    )
                     ctx.font_array_cpu_layer0 = move staged
+                    ctx.legacy_font_w = ctx.font_array_w
+                    ctx.legacy_font_h = ctx.font_array_h
+                    need_upload = true
                 }
             } else {
                 ctx.font_pixels_pending.clear()
             }
         }
-        if ok && ctx.font_pending_subs.len() > 0u64 {
+        if ok && !has_pending_full && legacy_font_needs_restore(ctx) {
+            let has_saved: bool = ctx.legacy_font_w > 0i32
+                && ctx.legacy_font_h > 0i32
+                && ctx.font_array_cpu_layer0.len() >= ctx.legacy_font_w.to_u64() * ctx.legacy_font_h.to_u64() * 4u64
+            let rw: i32 = if has_saved {
+                ctx.legacy_font_w
+            } else {
+                let cw: i32 = if ctx.font_cell_px >= 8u32 && ctx.font_cell_px <= 128u32 {
+                    ctx.font_cell_px.to_i32()
+                } else {
+                    8i32
+                }
+                cw * 16i32
+            }
+            let rh: i32 = if has_saved {
+                ctx.legacy_font_h
+            } else {
+                rw / 2i32
+            }
+            if replace_font_array_tex_gl(mut ctx, rw, rh, 1i32, false) {
+                if !has_saved {
+                    ctx.font_array_cpu_layer0 = Vec.filled<u8>(rw.to_u64() * rh.to_u64() * 4u64, 0u8)
+                    ctx.legacy_font_w = rw
+                    ctx.legacy_font_h = rh
+                }
+                need_upload = true
+            } else {
+                ok = false
+            }
+        }
+        if ok && ctx.font_dirty && ctx.font_pending_subs.len() > 0u64 {
             if ctx.font_array_tex != 0u32 && ctx.font_array_w > 0i32 && ctx.font_array_h > 0i32 {
                 let need_l0: u64 = ctx.font_array_w.to_u64() * ctx.font_array_h.to_u64() * 4u64
-                if ctx.font_array_cpu_layer0.len() < need_l0 {
+                if ctx.font_array_cpu_layer0.len() < need_l0
+                    || ctx.legacy_font_w != ctx.font_array_w
+                    || ctx.legacy_font_h != ctx.font_array_h
+                {
                     ctx.font_array_cpu_layer0 = Vec.filled<u8>(need_l0, 0u8)
+                    ctx.legacy_font_w = ctx.font_array_w
+                    ctx.legacy_font_h = ctx.font_array_h
                 }
-                let patched: bool = false
                 let fi: u64 = 0u64
                 while fi < ctx.font_pending_subs.len() {
                     let sx: i32 = ctx.font_pending_subs[fi].x
@@ -1830,24 +1882,27 @@ priv fn flush_pending_textures_gl(mut ctx: UiContext) needs { gl_api.GlDispatch 
                         sh,
                         std.Vec.view_of(ctx.font_pending_subs[fi].pixels),
                     ) {
-                        patched = true
+                        need_upload = true
                     }
                     fi += 1u64
-                }
-                if patched {
-                    gl_api.GlDispatch.upload_tex2d_array_layer(
-                        ctx.font_array_tex,
-                        0i32,
-                        ctx.font_array_w,
-                        ctx.font_array_h,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        std.Vec.view_of(ctx.font_array_cpu_layer0)[0u64..need_l0],
-                    )
                 }
                 ctx.font_pending_subs.clear()
             } else {
                 ok = false
+            }
+        }
+        if ok && need_upload && ctx.font_array_tex != 0u32 && ctx.font_array_w > 0i32 && ctx.font_array_h > 0i32 {
+            let need_l0: u64 = ctx.font_array_w.to_u64() * ctx.font_array_h.to_u64() * 4u64
+            if ctx.font_array_cpu_layer0.len() >= need_l0 {
+                gl_api.GlDispatch.upload_tex2d_array_layer(
+                    ctx.font_array_tex,
+                    0i32,
+                    ctx.font_array_w,
+                    ctx.font_array_h,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    std.Vec.view_of(ctx.font_array_cpu_layer0)[0u64..need_l0],
+                )
             }
         }
         if ok {
@@ -2021,7 +2076,10 @@ pub fn destroy_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     ctx.font_array_w = 0i32
     ctx.font_array_h = 0i32
     ctx.font_array_layers = 0i32
+    ctx.font_array_is_unicode = false
     ctx.font_array_cpu_layer0.clear()
+    ctx.legacy_font_w = 0i32
+    ctx.legacy_font_h = 0i32
     ctx.font_tex = 0u32
     ctx.font_tex_w = 0i32
     ctx.font_tex_h = 0i32
@@ -2413,7 +2471,10 @@ pub fn destroy_gpu(mut ctx: UiContext) needs { sys.SysC } {
     ctx.font_array_w = 0i32
     ctx.font_array_h = 0i32
     ctx.font_array_layers = 0i32
+    ctx.font_array_is_unicode = false
     ctx.font_array_cpu_layer0.clear()
+    ctx.legacy_font_w = 0i32
+    ctx.legacy_font_h = 0i32
     ctx.font_tex = 0u32
     ctx.font_tex_w = 0i32
     ctx.font_tex_h = 0i32
@@ -5475,6 +5536,7 @@ pub fn has_pending_gpu_work(ctx: UiContext) -> bool {
         let udim: i32 = FONT_BRIDGE_PAGE_SIZE.to_i32()
         let ulayers: i32 = FONT_BRIDGE_MAX_PAGES.to_i32()
         if ctx.font_array_tex == 0u32
+            || !ctx.font_array_is_unicode
             || ctx.font_array_w != udim
             || ctx.font_array_h != udim
             || ctx.font_array_layers < ulayers
@@ -5484,7 +5546,7 @@ pub fn has_pending_gpu_work(ctx: UiContext) -> bool {
         if font_dirty_mask(ctx.font_bridge) != 0u32 {
             return true
         }
-    } else if ctx.font_dirty {
+    } else if ctx.font_dirty || legacy_font_needs_restore(ctx) {
         return true
     }
     if ctx.item_pending_uploads.len() > 0u64 {
