@@ -1072,8 +1072,12 @@ public final class ProxyItemFactory {
     }
 
     /**
-     * Installs or clears the {@link UseOnTargetListener} invoked on server-side {@code useOn} /
-     * {@code onItemUse} dispatches immediately before {@code MarrowBridge.onHook(HOOK_ITEM_ACTION)}.
+     * Installs or clears the {@link UseOnTargetListener} invoked on server-side {@code use},
+     * {@code useOn}, {@code onItemRightClick}, and {@code onItemUse} dispatches immediately before
+     * {@code MarrowBridge.onHook(HOOK_ITEM_ACTION)}. Untargeted dispatches pass a
+     * {@link UseOnTarget} with {@link UseOnTarget#hasHitPos} set to {@code false},
+     * {@link UseOnTarget#face} set to {@link UseOnTarget#FACE_NONE}, {@link UseOnTarget#pos64()}
+     * equal to {@code 0L}, and a {@code null} {@code useOnContext}.
      */
     public static void setUseOnTargetListener(UseOnTargetListener listener) {
         useOnTargetListener = listener;
@@ -1081,7 +1085,8 @@ public final class ProxyItemFactory {
 
     /**
      * Returns the immutable {@link UseOnTarget} currently active on this thread during a
-     * {@code dispatchItemUseOn} or {@code dispatchItemUseOn17} call, or {@code null} otherwise.
+     * {@code dispatchItemUse}, {@code dispatchItemUse17}, {@code dispatchItemUseOn}, or
+     * {@code dispatchItemUseOn17} call, or {@code null} otherwise.
      */
     public static UseOnTarget currentUseOnTarget() {
         return CURRENT_USE_ON_TARGET.get();
@@ -1215,11 +1220,38 @@ public final class ProxyItemFactory {
     /** Trampoline invoked by 1.21.1 / 26.1.2 {@code Item.use}. */
     public static Object dispatchItemUse(
             int defId, Object level, Object player, Object hand, int tag, Class<?> expectedType) {
-        if (isClientSide(level, tag)) {
+        SymbolTable sym = SYMBOLS_BY_VERSION.get(Integer.valueOf(tag));
+        if (isClientSide(level, tag, sym)) {
             return null;
         }
-        Object stack = readHeldStack(player, hand, tag);
-        int flags = invokeItemAction(defId, ACTION_USE, level, player, hand, stack, null, 0, 0, 0, -1, tag);
+        int handIdx = resolveHandIndex(hand);
+        boolean sneaking = false;
+        Object stack = null;
+        boolean resolvedStack = false;
+        if (sym != null && player != null && tag != MC_1_7_10) {
+            PlayerHandles playerH = lookupPlayerHandles(player.getClass(), sym);
+            if (playerH.isShiftKeyDown != NO_HANDLE) {
+                sneaking = invokeBool(playerH.isShiftKeyDown, player, "Entity.isShiftKeyDown");
+            }
+            if (hand != null) {
+                MethodHandle stackH = (handIdx == UseOnTarget.HAND_OFF)
+                        ? playerH.getOffhandItem
+                        : playerH.getMainHandItem;
+                if (stackH != NO_HANDLE) {
+                    stack = invokeObj(stackH, player,
+                            handIdx == UseOnTarget.HAND_OFF
+                                    ? "LivingEntity.getOffhandItem"
+                                    : "LivingEntity.getMainHandItem");
+                    resolvedStack = true;
+                }
+            }
+        }
+        if (!resolvedStack) {
+            stack = readHeldStack(player, hand, tag);
+        }
+        UseOnTarget target = UseOnTarget.untargeted(handIdx, sneaking, level, player, stack);
+        int flags = invokeItemAction(
+                defId, ACTION_USE, level, player, hand, stack, null, 0, 0, 0, UseOnTarget.FACE_NONE, tag, target);
         if ((flags & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT)) == 0) {
             return null;
         }
@@ -1273,8 +1305,8 @@ public final class ProxyItemFactory {
                 ? extractUseOnInternal(tag, sym, useOnContext, uocH, hasMappedLevel, mappedLevel)
                 : ExtractedUseOn.EMPTY;
         UseOnTarget target = extracted.target;
-        int flags = invokeItemUseOn(
-                defId, level, target.player, extracted.handObject, target.itemStack,
+        int flags = invokeItemAction(
+                defId, ACTION_USE_ON, level, target.player, extracted.handObject, target.itemStack,
                 useOnContext, target.x, target.y, target.z, target.face, tag, target);
         if ((flags & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT)) == 0) {
             return null;
@@ -1286,10 +1318,14 @@ public final class ProxyItemFactory {
 
     /** Trampoline invoked by 1.7.10 {@code Item.onItemRightClick}. */
     public static boolean dispatchItemUse17(int defId, Object stack, Object world, Object player) {
-        if (isClientSide(world, MC_1_7_10)) {
+        SymbolTable sym = SYMBOLS_BY_VERSION.get(Integer.valueOf(MC_1_7_10));
+        if (isClientSide(world, MC_1_7_10, sym)) {
             return false;
         }
-        int flags = invokeItemAction(defId, ACTION_USE, world, player, null, stack, null, 0, 0, 0, -1, MC_1_7_10);
+        boolean sneaking = readSneaking17(sym, player);
+        UseOnTarget target = UseOnTarget.untargeted(UseOnTarget.HAND_MAIN, sneaking, world, player, stack);
+        int flags = invokeItemAction(
+                defId, ACTION_USE, world, player, null, stack, null, 0, 0, 0, UseOnTarget.FACE_NONE, MC_1_7_10, target);
         return MarrowBridge.isInteractCancelled(flags);
     }
 
@@ -1301,7 +1337,8 @@ public final class ProxyItemFactory {
             return false;
         }
         UseOnTarget target = extractUseOnTarget(sym, stack, player, world, x, y, z, side);
-        int flags = invokeItemUseOn(defId, world, player, null, stack, null, x, y, z, side, MC_1_7_10, target);
+        int flags = invokeItemAction(
+                defId, ACTION_USE_ON, world, player, null, stack, null, x, y, z, side, MC_1_7_10, target);
         return MarrowBridge.isInteractCancelled(flags);
     }
 
@@ -1553,8 +1590,7 @@ public final class ProxyItemFactory {
                 ? invokeObj(uocH.getPlayer, useOnContext, "UseOnContext.getPlayer") : null;
         Object handObj = uocH.getHand != NO_HANDLE
                 ? invokeObj(uocH.getHand, useOnContext, "UseOnContext.getHand") : null;
-        int hand = (handObj instanceof Enum<?> && ((Enum<?>) handObj).ordinal() == 1)
-                ? UseOnTarget.HAND_OFF : UseOnTarget.HAND_MAIN;
+        int hand = resolveHandIndex(handObj);
 
         Object posObj = uocH.getClickedPos != NO_HANDLE
                 ? invokeObj(uocH.getClickedPos, useOnContext, "UseOnContext.getClickedPos") : null;
@@ -1889,9 +1925,16 @@ public final class ProxyItemFactory {
         }
     }
 
-    private static int invokeItemUseOn(
-            int defId, Object level, Object player, Object hand, Object stack,
+    private static int resolveHandIndex(Object handObj) {
+        return (handObj instanceof Enum<?> && ((Enum<?>) handObj).ordinal() == UseOnTarget.HAND_OFF)
+                ? UseOnTarget.HAND_OFF
+                : UseOnTarget.HAND_MAIN;
+    }
+
+    private static int invokeItemAction(
+            int defId, int actionKind, Object level, Object player, Object hand, Object stack,
             Object useOnContext, int x, int y, int z, int side, int tag, UseOnTarget target) {
+        UseOnTarget activeTarget = target != null ? target : UseOnTarget.EMPTY;
         UseOnTargetListener listener = useOnTargetListener;
         ItemActionHandler handler = itemActionHandler;
         long idHash = 0L;
@@ -1901,16 +1944,16 @@ public final class ProxyItemFactory {
         }
         int flags = 0;
         UseOnTarget prev = CURRENT_USE_ON_TARGET.get();
-        CURRENT_USE_ON_TARGET.set(target);
+        CURRENT_USE_ON_TARGET.set(activeTarget);
         try {
             if (listener != null) {
-                flags |= listener.onUseOn(defId, idHash, target, useOnContext, tag);
+                flags |= listener.onUseOn(defId, idHash, activeTarget, useOnContext, tag);
             }
             flags |= MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
             if (handler != null) {
                 flags |= handler.onItemAction(new ItemActionEvent(
-                        defId, idHash, ACTION_USE_ON, level, player, hand, stack,
-                        useOnContext, x, y, z, side, tag, target));
+                        defId, idHash, actionKind, level, player, hand, stack,
+                        useOnContext, x, y, z, side, tag, activeTarget));
             }
         } finally {
             if (prev == null) {
@@ -1918,20 +1961,6 @@ public final class ProxyItemFactory {
             } else {
                 CURRENT_USE_ON_TARGET.set(prev);
             }
-        }
-        return flags;
-    }
-
-    private static int invokeItemAction(
-            int defId, int actionKind, Object level, Object player, Object hand, Object stack,
-            Object useOnContext, int x, int y, int z, int side, int tag) {
-        int flags = MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
-        ItemActionHandler h = itemActionHandler;
-        if (h != null) {
-            ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
-            long idHash = def != null ? def.idHash : 0L;
-            flags |= h.onItemAction(new ItemActionEvent(
-                    defId, idHash, actionKind, level, player, hand, stack, useOnContext, x, y, z, side, tag));
         }
         return flags;
     }
@@ -2236,8 +2265,14 @@ public final class ProxyItemFactory {
     }
 
     /**
-     * Callback receiving the extracted {@link UseOnTarget} for a server-side {@code useOn} /
-     * {@code onItemUse} dispatch immediately before {@code MarrowBridge.onHook(HOOK_ITEM_ACTION)} fires.
+     * Callback receiving the extracted {@link UseOnTarget} for a server-side item action
+     * ({@code use}, {@code useOn}, {@code onItemRightClick}, or {@code onItemUse}) immediately
+     * before {@code MarrowBridge.onHook(HOOK_ITEM_ACTION)} fires.
+     *
+     * <p>Untargeted {@code use} and {@code onItemRightClick} dispatches pass a target with
+     * {@link UseOnTarget#hasHitPos} set to {@code false}, {@link UseOnTarget#face} set to
+     * {@link UseOnTarget#FACE_NONE}, {@link UseOnTarget#pos64()} equal to {@code 0L}, and a
+     * {@code null} {@code useOnContext}.
      */
     public interface UseOnTargetListener {
         /** Returns {@code OUT_*} flags ({@code OUT_CANCEL_INTERACT}, {@code OUT_CANCEL_EVENT}, or {@code 0}). */
@@ -2245,8 +2280,9 @@ public final class ProxyItemFactory {
     }
 
     /**
-     * Immutable target snapshot extracted from a {@code UseOnContext} (1.21.1 / 26.1.2) or
-     * {@code Item.onItemUse} arguments (1.7.10).
+     * Immutable target snapshot extracted from a {@code UseOnContext} (1.21.1 / 26.1.2),
+     * {@code Item.onItemUse} arguments (1.7.10), or an untargeted {@code Item.use} /
+     * {@code Item.onItemRightClick} dispatch.
      */
     public static final class UseOnTarget {
         /** Main hand index matching {@code InteractionHand.MAIN_HAND.ordinal()}. */
@@ -2258,6 +2294,19 @@ public final class ProxyItemFactory {
         /** Fail-closed empty target with {@link #hasHitPos} set to {@code false}. */
         public static final UseOnTarget EMPTY =
                 new UseOnTarget(0, 0, 0, FACE_NONE, HAND_MAIN, false, false, null, null, null);
+
+        /**
+         * Builds an untargeted (in-air) snapshot with {@link #hasHitPos} set to {@code false},
+         * {@link #face} set to {@link #FACE_NONE}, and zero block coordinates.
+         */
+        public static UseOnTarget untargeted(
+                int hand, boolean sneaking, Object level, Object player, Object itemStack) {
+            int normalizedHand = (hand == HAND_OFF) ? HAND_OFF : HAND_MAIN;
+            if (normalizedHand == HAND_MAIN && !sneaking && level == null && player == null && itemStack == null) {
+                return EMPTY;
+            }
+            return new UseOnTarget(0, 0, 0, FACE_NONE, normalizedHand, sneaking, false, level, player, itemStack);
+        }
 
         public final int x;
         public final int y;
@@ -2345,7 +2394,7 @@ public final class ProxyItemFactory {
         public final int z;
         public final int side;
         public final int versionTag;
-        /** Extracted {@link UseOnTarget} for {@link #ACTION_USE_ON} events, or {@code null}. */
+        /** Extracted {@link UseOnTarget} for the dispatched item action, or {@code null}. */
         public final UseOnTarget target;
 
         public ItemActionEvent(

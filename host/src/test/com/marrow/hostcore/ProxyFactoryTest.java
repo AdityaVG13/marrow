@@ -42,6 +42,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -110,6 +111,7 @@ public final class ProxyFactoryTest {
             testAxisPlacementFromClickedFace();
             testMc21PatchPlanGbufferHooks(verifier);
             testUseOnTargetExtractionAndDispatch(verifier);
+            testUntargetedItemUseClearsPriorTarget(verifier);
             testHostNetPayloadBridge();
             testVanillaRegistryCatalogBlockLookups();
         } finally {
@@ -2541,6 +2543,561 @@ public final class ProxyFactoryTest {
         check(!ProxyItemFactory.isClientSide(gcLevel, MC_1_21_1),
                 "null SymbolTable lookup never matches a cleared WeakSymCache entry");
         ProxyItemFactory.resetRuntimeStateForTest();
+    }
+
+    private static final class RecordedItemMailbox {
+        int calls;
+        int defId = -1;
+        long idHash = -1L;
+        int actorId = -1;
+        UseOnTarget target;
+        Object useOnContext;
+        int versionTag = -1;
+        boolean hasHitPos;
+        long pos64 = -1L;
+        int face = 99;
+        int hand = -1;
+        boolean sneaking;
+        int interactFlags = -1;
+        Object player;
+        Object stack;
+
+        void record(int defId, long idHash, UseOnTarget target, Object useOnContext, int versionTag) {
+            this.calls++;
+            this.defId = defId;
+            this.idHash = idHash;
+            this.target = target;
+            this.useOnContext = useOnContext;
+            this.versionTag = versionTag;
+            this.hasHitPos = target.hasHitPos;
+            this.pos64 = target.pos64();
+            this.face = target.face;
+            this.hand = target.hand;
+            this.sneaking = target.sneaking;
+            this.interactFlags = target.interactFlags();
+            this.player = target.player;
+            this.stack = target.itemStack;
+            this.actorId = (target.player instanceof FakeActorHolder)
+                    ? ((FakeActorHolder) target.player).actorId()
+                    : 0;
+        }
+    }
+
+    private static void testUntargetedItemUseClearsPriorTarget(Verifier24 verifier) throws Exception {
+        resetAll();
+        try {
+            // 1. UseOnTarget.untargeted factory invariants.
+            check(UseOnTarget.untargeted(UseOnTarget.HAND_MAIN, false, null, null, null) == UseOnTarget.EMPTY,
+                    "untargeted all-default reuses UseOnTarget.EMPTY");
+            FakeLevel dummyLevel = new FakeLevel();
+            FakeItemStack dummyStack = new FakeItemStack(7L, 3);
+            FakePlayer dummyPlayer = new FakePlayer(dummyStack);
+            UseOnTarget offSneak = UseOnTarget.untargeted(
+                    UseOnTarget.HAND_OFF, true, dummyLevel, dummyPlayer, dummyStack);
+            check(!offSneak.hasHitPos, "untargeted hasHitPos is false");
+            eq(0, offSneak.x, "untargeted x == 0");
+            eq(0, offSneak.y, "untargeted y == 0");
+            eq(0, offSneak.z, "untargeted z == 0");
+            eq(0L, offSneak.pos64(), "untargeted pos64 == 0L");
+            eq(UseOnTarget.FACE_NONE, offSneak.face, "untargeted face == -1");
+            eq(UseOnTarget.HAND_OFF, offSneak.hand, "untargeted hand == HAND_OFF");
+            check(offSneak.sneaking, "untargeted sneaking == true");
+            eq(3, offSneak.interactFlags(), "untargeted interactFlags == 3");
+            check(offSneak.level == dummyLevel, "untargeted level preserved");
+            check(offSneak.player == dummyPlayer, "untargeted player preserved");
+            check(offSneak.itemStack == dummyStack, "untargeted itemStack preserved");
+            eq(UseOnTarget.HAND_MAIN,
+                    UseOnTarget.untargeted(99, false, null, null, null).hand,
+                    "untargeted clamps invalid positive hand to HAND_MAIN");
+            eq(UseOnTarget.HAND_MAIN,
+                    UseOnTarget.untargeted(-2, false, null, null, null).hand,
+                    "untargeted clamps invalid negative hand to HAND_MAIN");
+            check(UseOnTarget.untargeted(UseOnTarget.HAND_OFF, false, null, null, null) != UseOnTarget.EMPTY,
+                    "untargeted offhand does not alias EMPTY");
+
+            // 2. Register item X (61), item Y (62), and zero-hash item Z (0).
+            final long hashX = 0x1111_AAAA_0000_0001L;
+            final long hashY = 0x2222_BBBB_0000_0002L;
+            ProxyItemFactory.registerItemDef(new ItemDef88(61, "marrow:item_x", hashX, 0, 0, 1, 0, 0,
+                    ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL, 0, ItemDef88.ARMOR_NONE,
+                    0f, 0f, 1.0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0));
+            ProxyItemFactory.registerItemDef(new ItemDef88(62, "marrow:item_y", hashY, 0, 0, 1, 0, 0,
+                    ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL, 0, ItemDef88.ARMOR_NONE,
+                    0f, 0f, 1.0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0));
+            ProxyItemFactory.registerItemDef(new ItemDef88(0, "marrow:item_z", 0L, 0, 0, 1, 0, 0,
+                    ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL, 0, ItemDef88.ARMOR_NONE,
+                    0f, 0f, 1.0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0));
+
+            String uoc121Int = internalName(FakeActorUoc121.class);
+            String bp121Int = internalName(FakeMappedBlockPos.class);
+            String dir121Int = internalName(FakeMappedDirection.class);
+            String pl121Int = internalName(FakeActorPlayer121.class);
+            String lvl121Int = internalName(FakeSideLevel121Custom.class);
+            String stInt = internalName(FakeItemStack.class);
+            String handInt = internalName(FakeInteractionHand.class);
+            final SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/entity/Entity", pl121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/entity/LivingEntity", pl121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/entity/player/Player", pl121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/level/Level", lvl121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/item/ItemStack", stInt, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/InteractionHand", handInt, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
+                            "readPos", "()L" + bp121Int + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                            "readFace", "()L" + dir121Int + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetPlayer\t()Lnet/minecraft/world/entity/player/Player;",
+                            "readPlayer", "()L" + pl121Int + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetHand\t()Lnet/minecraft/world/InteractionHand;",
+                            "readHand", "()L" + handInt + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetLevel\t()Lnet/minecraft/world/level/Level;",
+                            "readLevel", "()L" + lvl121Int + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/core/BlockPos\tasLong\t()J", "packed", "()J", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/core/Direction\tget3DDataValue\t()I", "faceIdx", "()I", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/entity/Entity\tisShiftKeyDown\t()Z", "shiftDown", "()Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/entity/LivingEntity\tgetMainHandItem\t()Lnet/minecraft/world/item/ItemStack;",
+                            "mainStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/entity/LivingEntity\tgetOffhandItem\t()Lnet/minecraft/world/item/ItemStack;",
+                            "offStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD)
+            )));
+            final SymbolTable id26 = SymbolTable.identity(MC_26_1_2);
+            final SymbolTable sym17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/entity/Entity", internalName(FakeEntity17.class), "", SymbolTable.KIND_CLASS),
+                    new MvEntry("M\tnet/minecraft/entity/Entity\tisSneaking\t()Z", "crouching", "()Z", SymbolTable.KIND_METHOD)
+            )));
+
+            ProxyItemFactory.setSymbols(MC_1_21_1, sym121);
+            ProxyItemFactory.setSymbols(MC_26_1_2, id26);
+            ProxyItemFactory.setSymbols(MC_1_7_10, sym17);
+
+            ItemSymbols s121 = ItemSymbols.forVersion(MC_1_21_1, null).toBuilder()
+                    .armorItem121(FakeArmor121.class.getName())
+                    .holder121(FakeHolder121.class.getName())
+                    .armorType121(FakeArmorType121.class.getName())
+                    .itemProperties(FakeItemProps.class.getName())
+                    .itemStack(FakeItemStack.class.getName())
+                    .blockState(FakeBlockState.class.getName())
+                    .level(FakeLevel.class.getName())
+                    .player(FakePlayer.class.getName())
+                    .interactionHand(FakeInteractionHand.class.getName())
+                    .useOnContext(FakeUseOnContext.class.getName())
+                    .interactionResult(FakeInteractionResult.class.getName())
+                    .interactionResultHolder121(FakeResultHolder121.class.getName())
+                    .build();
+            byte[] b121 = ProxyItemFactory.generate(ItemSpec.builder(MC_1_21_1)
+                    .kind(ItemKind.ARMOR)
+                    .className("com/marrow/generated/UntargetedUseItem_121")
+                    .symbols(s121)
+                    .build());
+            verify(verifier, "UntargetedUseItem_121", b121);
+            Class<?> cls121 = ProxyBlockFactory.defineClass(
+                    ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.UntargetedUseItem_121", b121);
+            Constructor<?> ctor121 = cls121.getConstructor(
+                    FakeHolder121.class, FakeArmorType121.class, FakeItemProps.class, int.class);
+            FakeArmor121 itemX121 = (FakeArmor121) ctor121.newInstance(
+                    new FakeHolder121(), new FakeArmorType121(), new FakeItemProps(), Integer.valueOf(61));
+            FakeArmor121 itemY121 = (FakeArmor121) ctor121.newInstance(
+                    new FakeHolder121(), new FakeArmorType121(), new FakeItemProps(), Integer.valueOf(62));
+            FakeArmor121 itemZ121 = (FakeArmor121) ctor121.newInstance(
+                    new FakeHolder121(), new FakeArmorType121(), new FakeItemProps(), Integer.valueOf(0));
+
+            ItemSymbols s26 = ItemSymbols.forVersion(MC_26_1_2, null).toBuilder()
+                    .item(FakeItem.class.getName())
+                    .itemProperties(FakeItemProps.class.getName())
+                    .itemStack(FakeItemStack.class.getName())
+                    .blockState(FakeBlockState.class.getName())
+                    .level(FakeLevel.class.getName())
+                    .player(FakePlayer.class.getName())
+                    .interactionHand(FakeInteractionHand.class.getName())
+                    .useOnContext(FakeUseOnContext.class.getName())
+                    .interactionResult(FakeInteractionResult.class.getName())
+                    .build();
+            byte[] b26 = ProxyItemFactory.generate(ItemSpec.builder(MC_26_1_2)
+                    .className("com/marrow/generated/UntargetedUseItem_26")
+                    .symbols(s26)
+                    .build());
+            verify(verifier, "UntargetedUseItem_26", b26);
+            Class<?> cls26 = ProxyBlockFactory.defineClass(
+                    ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.UntargetedUseItem_26", b26);
+            Constructor<?> ctor26 = cls26.getConstructor(FakeItemProps.class, int.class);
+            FakeItem itemX26 = (FakeItem) ctor26.newInstance(new FakeItemProps(), Integer.valueOf(61));
+            final FakeItem itemY26 = (FakeItem) ctor26.newInstance(new FakeItemProps(), Integer.valueOf(62));
+            FakeItem itemZ26 = (FakeItem) ctor26.newInstance(new FakeItemProps(), Integer.valueOf(0));
+
+            ItemSymbols s17 = ItemSymbols.forVersion(MC_1_7_10, sym17).toBuilder()
+                    .item(FakeItem17.class.getName())
+                    .itemStack(FakeItemStack.class.getName())
+                    .block(FakeBlock17.class.getName())
+                    .world17(FakeLevel.class.getName())
+                    .player(FakePlayer.class.getName())
+                    .build();
+            byte[] b17 = ProxyItemFactory.generate(ItemSpec.builder(MC_1_7_10)
+                    .className("com/marrow/generated/UntargetedUseItem_17")
+                    .symbols(s17)
+                    .build());
+            verify(verifier, "UntargetedUseItem_17", b17);
+            Class<?> cls17 = ProxyBlockFactory.defineClass(
+                    ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.UntargetedUseItem_17", b17);
+            Constructor<?> ctor17 = cls17.getConstructor(int.class);
+            FakeItem17 itemX17 = (FakeItem17) ctor17.newInstance(Integer.valueOf(61));
+            FakeItem17 itemY17 = (FakeItem17) ctor17.newInstance(Integer.valueOf(62));
+            FakeItem17 itemZ17 = (FakeItem17) ctor17.newInstance(Integer.valueOf(0));
+
+            final FakeItemStack stackX = new FakeItemStack(hashX, 1);
+            final FakeItemStack stackYMain = new FakeItemStack(hashY, 4);
+            final FakeItemStack stackYOff = new FakeItemStack(hashY, 2);
+            final FakeItemStack stackZ = new FakeItemStack(0L, 1);
+            final FakeItemStack fallbackSentinel = new FakeItemStack(0xDEADL, 9);
+            final long blockPos = UseOnTarget.packPos64(-17, 64, -3);
+
+            final RecordedItemMailbox mailbox = new RecordedItemMailbox();
+            final List<String> order = new ArrayList<String>();
+            final UseOnTarget[] hookTarget = new UseOnTarget[1];
+            final int[] hookActor = new int[1];
+            final long[] hookHash = new long[1];
+            final long[] hookPos = new long[1];
+            final int[] hookFace = new int[1];
+            final boolean[] hookHasHit = new boolean[1];
+            final ItemActionEvent[] lastEvent = new ItemActionEvent[1];
+            final int[] listenerRet = new int[] { OUT_CANCEL_INTERACT };
+            final boolean[] throwInListener = new boolean[1];
+            final Runnable[] hookSideEffect = new Runnable[1];
+
+            ProxyItemFactory.setUseOnTargetListener(new UseOnTargetListener() {
+                @Override
+                public int onUseOn(int defId, long idHash, UseOnTarget target, Object useOnContext, int versionTag) {
+                    order.add("listener");
+                    check(target != null, "listener receives non-null UseOnTarget");
+                    check(ProxyItemFactory.currentUseOnTarget() == target,
+                            "currentUseOnTarget matches listener target");
+                    if (throwInListener[0]) {
+                        throw new IllegalStateException("untargeted-listener-boom");
+                    }
+                    mailbox.record(defId, idHash, target, useOnContext, versionTag);
+                    return listenerRet[0];
+                }
+            });
+            MarrowBridge.dispatcher = new StubDispatcher() {
+                @Override
+                public int onHook(long hookBit) {
+                    if (hookBit == HOOK_ITEM_ACTION) {
+                        order.add("hook");
+                        hookTarget[0] = ProxyItemFactory.currentUseOnTarget();
+                        hookActor[0] = mailbox.actorId;
+                        hookHash[0] = mailbox.idHash;
+                        hookPos[0] = mailbox.pos64;
+                        hookFace[0] = mailbox.face;
+                        hookHasHit[0] = mailbox.hasHitPos;
+                        if (hookSideEffect[0] != null) {
+                            Runnable r = hookSideEffect[0];
+                            hookSideEffect[0] = null;
+                            r.run();
+                        }
+                    }
+                    return 0;
+                }
+            };
+            ProxyItemFactory.setItemActionHandler(new ItemActionHandler() {
+                @Override
+                public int onItemAction(ItemActionEvent ev) {
+                    order.add("handler");
+                    lastEvent[0] = ev;
+                    check(ProxyItemFactory.currentUseOnTarget() == ev.target,
+                            "currentUseOnTarget matches ItemActionEvent.target");
+                    return 0;
+                }
+            });
+            MarrowBridge.activeHooksMask = HOOK_ITEM_ACTION;
+
+            // 3. 1.21.1: A uses X on block -> B uses Y in air (mainhand, offhand sneak, actor 0, null actor, client, pass-through).
+            FakeSideLevel121Custom srv121 = new FakeSideLevel121Custom(false);
+            FakeSideLevel121Custom cli121 = new FakeSideLevel121Custom(true);
+            FakeActorPlayer121 playerA121 = new FakeActorPlayer121(101, true, stackX, stackX, fallbackSentinel);
+            FakeActorPlayer121 playerB121 = new FakeActorPlayer121(202, false, stackYMain, stackYOff, fallbackSentinel);
+            FakeActorPlayer121 playerBSneak121 = new FakeActorPlayer121(202, true, stackYMain, stackYOff, fallbackSentinel);
+            FakeActorPlayer121 playerZero121 = new FakeActorPlayer121(0, false, stackZ, null, fallbackSentinel);
+            FakeActorUoc121 ctxA121 = new FakeActorUoc121(
+                    new FakeMappedBlockPos(-17, 64, -3, false), new FakeMappedDirection(3),
+                    playerA121, FakeInteractionHand.OFF_HAND, srv121);
+
+            check(itemX121.a(ctxA121) == FakeInteractionResult.SUCCESS, "1.21.1 A useOn(X) -> SUCCESS");
+            eq(101, mailbox.actorId, "1.21.1 mailbox primed with A");
+            eq(hashX, mailbox.idHash, "1.21.1 mailbox primed with X");
+            eq(blockPos, mailbox.pos64, "1.21.1 mailbox primed with blockPos");
+            eq(3, mailbox.face, "1.21.1 mailbox primed with face 3");
+
+            order.clear();
+            FakeResultHolder121 resB121 = itemY121.a(srv121, playerB121, FakeInteractionHand.MAIN_HAND);
+            eq("SUCCESS", resB121.kind, "1.21.1 B use(Y) -> SUCCESS");
+            check(resB121.stack == stackYMain, "1.21.1 B use(Y) result holder carries mapped main stack");
+            check(order.equals(Arrays.asList("listener", "hook", "handler")),
+                    "1.21.1 use order is listener -> hook -> handler");
+            eq(202, hookActor[0], "1.21.1 hook sees B actor");
+            eq(hashY, hookHash[0], "1.21.1 hook sees Y hash");
+            check(!hookHasHit[0], "1.21.1 hook sees hasHitPos == false");
+            eq(0L, hookPos[0], "1.21.1 hook sees pos64 == 0L");
+            eq(UseOnTarget.FACE_NONE, hookFace[0], "1.21.1 hook sees face == -1");
+            check(mailbox.useOnContext == null, "1.21.1 use passes null useOnContext");
+            eq(MC_1_21_1, mailbox.versionTag, "1.21.1 use versionTag");
+            eq(UseOnTarget.HAND_MAIN, mailbox.hand, "1.21.1 use main hand");
+            check(!mailbox.sneaking, "1.21.1 use standing");
+            eq(0, mailbox.interactFlags, "1.21.1 use interactFlags == 0");
+            check(mailbox.player == playerB121, "1.21.1 use target player == B");
+            check(mailbox.stack == stackYMain, "1.21.1 use target stack == stackYMain");
+            check(hookTarget[0] == mailbox.target, "1.21.1 hook target matches listener target");
+            eq(ProxyItemFactory.ACTION_USE, lastEvent[0].actionKind, "1.21.1 handler actionKind == ACTION_USE");
+            check(lastEvent[0].target == mailbox.target, "1.21.1 handler target matches listener target");
+            check(ProxyItemFactory.currentUseOnTarget() == null, "1.21.1 currentUseOnTarget cleared");
+
+            // 1.21.1 offhand sneaking use.
+            order.clear();
+            listenerRet[0] = OUT_CANCEL_EVENT;
+            FakeResultHolder121 resBOff121 = itemY121.a(srv121, playerBSneak121, FakeInteractionHand.OFF_HAND);
+            eq("CONSUME", resBOff121.kind, "1.21.1 offhand use OUT_CANCEL_EVENT -> CONSUME");
+            check(resBOff121.stack == stackYOff, "1.21.1 offhand use carries mapped off stack");
+            eq(UseOnTarget.HAND_OFF, mailbox.hand, "1.21.1 offhand hand index");
+            check(mailbox.sneaking, "1.21.1 offhand sneaking");
+            eq(3, mailbox.interactFlags, "1.21.1 offhand sneaking flags == 3");
+            check(!mailbox.hasHitPos && mailbox.face == -1 && mailbox.pos64 == 0L,
+                    "1.21.1 offhand use has no block hit");
+
+            // 1.21.1 actor 0 + zero itemHash clears A's block hit.
+            listenerRet[0] = OUT_CANCEL_INTERACT;
+            itemX121.a(ctxA121);
+            order.clear();
+            itemZ121.a(srv121, playerZero121, FakeInteractionHand.MAIN_HAND);
+            check(order.equals(Arrays.asList("listener", "hook", "handler")), "1.21.1 actor 0 order");
+            eq(0, mailbox.defId, "1.21.1 actor 0 defId == 0");
+            eq(0L, mailbox.idHash, "1.21.1 actor 0 idHash == 0L");
+            eq(0, mailbox.actorId, "1.21.1 actor 0 actorId == 0");
+            check(mailbox.player == playerZero121, "1.21.1 actor 0 player reference");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "1.21.1 actor 0 clears prior hit");
+
+            // 1.21.1 null player + unregistered defId clears A's block hit.
+            itemX121.a(ctxA121);
+            order.clear();
+            listenerRet[0] = 0;
+            check(ProxyItemFactory.dispatchItemUse(
+                    999, srv121, null, FakeInteractionHand.MAIN_HAND, MC_1_21_1, FakeResultHolder121.class) == null,
+                    "1.21.1 null-player pass-through returns null");
+            check(order.equals(Arrays.asList("listener", "hook", "handler")), "1.21.1 null-player order");
+            eq(0L, mailbox.idHash, "1.21.1 unregistered defId idHash == 0L");
+            eq(0, mailbox.actorId, "1.21.1 null-player actorId == 0");
+            check(mailbox.player == null && mailbox.stack == null, "1.21.1 null-player player/stack null");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "1.21.1 null-player clears prior hit");
+
+            // 1.21.1 mapped empty mainStack (null) does not fall back to FakePlayer.b(), and null hand skips stack read.
+            FakeActorPlayer121 emptyMain121 = new FakeActorPlayer121(303, true, null, stackYOff, fallbackSentinel);
+            listenerRet[0] = OUT_CANCEL_INTERACT;
+            itemY121.a(srv121, emptyMain121, FakeInteractionHand.MAIN_HAND);
+            check(mailbox.stack == null, "1.21.1 mapped null mainStack does not fall back to fallbackHeld");
+            check(mailbox.sneaking, "1.21.1 emptyMain sneaking preserved");
+            ProxyItemFactory.dispatchItemUse(62, srv121, playerBSneak121, null, MC_1_21_1, FakeResultHolder121.class);
+            eq(UseOnTarget.HAND_MAIN, mailbox.hand, "1.21.1 null hand defaults to HAND_MAIN");
+            check(mailbox.stack == null, "1.21.1 null hand skips held stack lookup");
+            check(mailbox.sneaking, "1.21.1 null hand still resolves sneaking");
+
+            // 1.21.1 client use skips listener, hook, handler and preserves prior mailbox.
+            itemX121.a(ctxA121);
+            int callsBeforeCli121 = mailbox.calls;
+            order.clear();
+            eq("PASS", itemY121.a(cli121, playerB121, FakeInteractionHand.MAIN_HAND).kind, "1.21.1 client use -> PASS");
+            eq(0, order.size(), "1.21.1 client use triggers no callbacks");
+            eq(callsBeforeCli121, mailbox.calls, "1.21.1 client use does not touch mailbox");
+            eq(blockPos, mailbox.pos64, "1.21.1 client use leaves prior mailbox intact");
+
+            // 4. 26.1.2: A uses X on block -> B uses Y in air (mainhand, offhand sneak, actor 0, null actor, client, pass-through).
+            final FakeSideLevel26 srv26 = new FakeSideLevel26(false);
+            FakeSideLevel26 cli26 = new FakeSideLevel26(true);
+            FakeActorPlayer26 playerA26 = new FakeActorPlayer26(101, true, stackX, stackX);
+            final FakeActorPlayer26 playerB26 = new FakeActorPlayer26(202, false, stackYMain, stackYOff);
+            FakeActorPlayer26 playerBSneak26 = new FakeActorPlayer26(202, true, stackYMain, stackYOff);
+            FakeActorPlayer26 playerZero26 = new FakeActorPlayer26(0, false, stackZ, null);
+            FakeUoc26Rich ctxA26 = new FakeUoc26Rich(
+                    new FakeBlockPos26(-17, 64, -3), FakeDirection.SOUTH,
+                    playerA26, FakeInteractionHand.OFF_HAND, srv26, stackX, true);
+
+            check(itemX26.useOn(ctxA26) == FakeInteractionResult.SUCCESS, "26.1.2 A useOn(X) -> SUCCESS");
+            eq(101, mailbox.actorId, "26.1.2 mailbox primed with A");
+            eq(blockPos, mailbox.pos64, "26.1.2 mailbox primed with blockPos");
+
+            order.clear();
+            listenerRet[0] = 0;
+            check(itemY26.use(srv26, playerB26, FakeInteractionHand.MAIN_HAND) == FakeInteractionResult.PASS,
+                    "26.1.2 B use(Y) pass-through -> PASS");
+            check(order.equals(Arrays.asList("listener", "hook", "handler")),
+                    "26.1.2 use order is listener -> hook -> handler");
+            eq(202, hookActor[0], "26.1.2 hook sees B actor");
+            eq(hashY, hookHash[0], "26.1.2 hook sees Y hash");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "26.1.2 hook sees cleared hit");
+            check(mailbox.useOnContext == null, "26.1.2 use passes null useOnContext");
+            eq(MC_26_1_2, mailbox.versionTag, "26.1.2 use versionTag");
+            check(mailbox.stack == stackYMain, "26.1.2 use target stack == stackYMain");
+            check(ProxyItemFactory.currentUseOnTarget() == null, "26.1.2 currentUseOnTarget cleared");
+
+            // 26.1.2 offhand sneaking use.
+            listenerRet[0] = OUT_CANCEL_INTERACT;
+            check(itemY26.use(srv26, playerBSneak26, FakeInteractionHand.OFF_HAND) == FakeInteractionResult.SUCCESS,
+                    "26.1.2 offhand use -> SUCCESS");
+            eq(UseOnTarget.HAND_OFF, mailbox.hand, "26.1.2 offhand hand index");
+            check(mailbox.sneaking, "26.1.2 offhand sneaking");
+            eq(3, mailbox.interactFlags, "26.1.2 offhand flags == 3");
+            check(mailbox.stack == stackYOff, "26.1.2 offhand stack == stackYOff");
+
+            // 26.1.2 actor 0 and null actor.
+            itemX26.useOn(ctxA26);
+            itemZ26.use(srv26, playerZero26, FakeInteractionHand.MAIN_HAND);
+            eq(0, mailbox.actorId, "26.1.2 actor 0 actorId == 0");
+            eq(0L, mailbox.idHash, "26.1.2 actor 0 idHash == 0L");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "26.1.2 actor 0 clears prior hit");
+
+            itemX26.useOn(ctxA26);
+            listenerRet[0] = 0;
+            ProxyItemFactory.dispatchItemUse(
+                    999, srv26, null, FakeInteractionHand.MAIN_HAND, MC_26_1_2, FakeInteractionResult.class);
+            eq(0, mailbox.actorId, "26.1.2 null-player actorId == 0");
+            eq(0L, mailbox.idHash, "26.1.2 unregistered idHash == 0L");
+            check(mailbox.player == null && mailbox.stack == null, "26.1.2 null-player player/stack null");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "26.1.2 null-player clears prior hit");
+
+            // 26.1.2 client use skips callbacks.
+            listenerRet[0] = OUT_CANCEL_INTERACT;
+            itemX26.useOn(ctxA26);
+            order.clear();
+            check(itemY26.use(cli26, playerB26, FakeInteractionHand.MAIN_HAND) == FakeInteractionResult.PASS,
+                    "26.1.2 client use -> PASS");
+            eq(0, order.size(), "26.1.2 client use triggers no callbacks");
+            eq(blockPos, mailbox.pos64, "26.1.2 client use leaves prior mailbox intact");
+
+            // 5. 1.7.10: A calls onItemUse(X, blockPos) -> B calls onItemRightClick(Y) (standing, sneak, actor 0, null actor, client).
+            FakeSideWorld17 srv17 = new FakeSideWorld17(false);
+            FakeSideWorld17 cli17 = new FakeSideWorld17(true);
+            FakeActorEntity17 playerA17 = new FakeActorEntity17(101, true);
+            FakeActorEntity17 playerB17 = new FakeActorEntity17(202, false);
+            FakeActorEntity17 playerBSneak17 = new FakeActorEntity17(202, true);
+            FakeActorEntity17 playerZero17 = new FakeActorEntity17(0, false);
+
+            check(itemX17.a(stackX, playerA17, srv17, -17, 64, -3, 3, 0.5f, 0.5f, 0.5f),
+                    "1.7.10 A onItemUse(X) -> true");
+            eq(101, mailbox.actorId, "1.7.10 mailbox primed with A");
+            eq(blockPos, mailbox.pos64, "1.7.10 mailbox primed with blockPos");
+            eq(3, mailbox.face, "1.7.10 mailbox primed with face 3");
+
+            order.clear();
+            check(itemY17.a(stackYMain, srv17, playerB17) == stackYMain, "1.7.10 B onItemRightClick(Y) returns stack");
+            check(order.equals(Arrays.asList("listener", "hook", "handler")),
+                    "1.7.10 onItemRightClick order is listener -> hook -> handler");
+            eq(202, hookActor[0], "1.7.10 hook sees B actor");
+            eq(hashY, hookHash[0], "1.7.10 hook sees Y hash");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "1.7.10 hook sees cleared hit");
+            check(mailbox.useOnContext == null, "1.7.10 onItemRightClick passes null useOnContext");
+            eq(MC_1_7_10, mailbox.versionTag, "1.7.10 versionTag");
+            eq(UseOnTarget.HAND_MAIN, mailbox.hand, "1.7.10 hand is HAND_MAIN");
+            check(!mailbox.sneaking, "1.7.10 standing sneaking == false");
+            check(mailbox.stack == stackYMain, "1.7.10 stack preserved");
+            check(ProxyItemFactory.currentUseOnTarget() == null, "1.7.10 currentUseOnTarget cleared");
+
+            itemY17.a(stackYMain, srv17, playerBSneak17);
+            check(mailbox.sneaking, "1.7.10 sneaking resolved via SymbolTable");
+            eq(1, mailbox.interactFlags, "1.7.10 sneaking interactFlags == 1");
+            check(!mailbox.hasHitPos && mailbox.face == -1 && mailbox.pos64 == 0L,
+                    "1.7.10 sneaking onItemRightClick has no hit");
+
+            itemX17.a(stackX, playerA17, srv17, -17, 64, -3, 3, 0.5f, 0.5f, 0.5f);
+            itemZ17.a(stackZ, srv17, playerZero17);
+            eq(0, mailbox.actorId, "1.7.10 actor 0 actorId == 0");
+            eq(0L, mailbox.idHash, "1.7.10 actor 0 idHash == 0L");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "1.7.10 actor 0 clears prior hit");
+
+            itemX17.a(stackX, playerA17, srv17, -17, 64, -3, 3, 0.5f, 0.5f, 0.5f);
+            listenerRet[0] = 0;
+            check(!ProxyItemFactory.dispatchItemUse17(999, stackYMain, srv17, null),
+                    "1.7.10 null-player pass-through returns false");
+            eq(0, mailbox.actorId, "1.7.10 null-player actorId == 0");
+            eq(0L, mailbox.idHash, "1.7.10 unregistered idHash == 0L");
+            check(mailbox.player == null && mailbox.stack == stackYMain, "1.7.10 null-player preserves stack arg");
+            check(!hookHasHit[0] && hookPos[0] == 0L && hookFace[0] == -1, "1.7.10 null-player clears prior hit");
+
+            listenerRet[0] = OUT_CANCEL_INTERACT;
+            itemX17.a(stackX, playerA17, srv17, -17, 64, -3, 3, 0.5f, 0.5f, 0.5f);
+            order.clear();
+            check(itemY17.a(stackYMain, cli17, playerB17) == stackYMain, "1.7.10 client returns stack");
+            eq(0, order.size(), "1.7.10 client onItemRightClick triggers no callbacks");
+            eq(blockPos, mailbox.pos64, "1.7.10 client leaves prior mailbox intact");
+
+            // 6. Nested untargeted use inside useOn restores outer ThreadLocal target.
+            final boolean[] nestedChecked = new boolean[1];
+            hookSideEffect[0] = new Runnable() {
+                @Override
+                public void run() {
+                    UseOnTarget outer = ProxyItemFactory.currentUseOnTarget();
+                    check(outer != null && outer.hasHitPos, "outer useOn target hasHitPos");
+                    itemY26.use(srv26, playerB26, FakeInteractionHand.MAIN_HAND);
+                    check(!mailbox.hasHitPos && mailbox.actorId == 202, "inner use saw untargeted target");
+                    check(ProxyItemFactory.currentUseOnTarget() == outer,
+                            "nested untargeted use restores outer useOn target");
+                    nestedChecked[0] = true;
+                }
+            };
+            itemX26.useOn(ctxA26);
+            check(nestedChecked[0], "nested untargeted use ran");
+            check(ProxyItemFactory.currentUseOnTarget() == null, "currentUseOnTarget null after nested use");
+
+            // 7. Listener exception during untargeted use still clears ThreadLocal.
+            throwInListener[0] = true;
+            boolean caught = false;
+            try {
+                itemY26.use(srv26, playerB26, FakeInteractionHand.MAIN_HAND);
+            } catch (IllegalStateException expected) {
+                caught = true;
+            }
+            check(caught, "listener exception propagates from untargeted use");
+            check(ProxyItemFactory.currentUseOnTarget() == null, "currentUseOnTarget cleared after exception");
+            throwInListener[0] = false;
+
+            // 8. Single-snapshot SymbolTable isolation during dispatchItemUse (clearing inside isClientSide).
+            String lvlMethodInt = internalName(FakeSideLevel121Method.class);
+            SymbolTable sym121Method = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/Level", lvlMethodInt, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("M\tnet/minecraft/world/level/Level\tisClientSide\t()Z",
+                            "queryClientSide", "()Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("C\tnet/minecraft/world/entity/Entity", pl121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/entity/LivingEntity", pl121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/entity/player/Player", pl121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/item/ItemStack", stInt, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("M\tnet/minecraft/world/entity/Entity\tisShiftKeyDown\t()Z",
+                            "shiftDown", "()Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/entity/LivingEntity\tgetMainHandItem\t()Lnet/minecraft/world/item/ItemStack;",
+                            "mainStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/entity/LivingEntity\tgetOffhandItem\t()Lnet/minecraft/world/item/ItemStack;",
+                            "offStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD)
+            )));
+            ProxyItemFactory.setSymbols(MC_1_21_1, sym121Method);
+            FakeSideLevel121Method clearingLvl = new FakeSideLevel121Method(false, new Runnable() {
+                @Override
+                public void run() {
+                    ProxyItemFactory.setSymbols(MC_1_21_1, null);
+                }
+            });
+            itemY121.a(clearingLvl, playerBSneak121, FakeInteractionHand.OFF_HAND);
+            check(mailbox.sneaking, "mid-dispatch symbol clear keeps snapshot sneaking");
+            check(mailbox.stack == stackYOff, "mid-dispatch symbol clear keeps snapshot offhand stack");
+            check(!mailbox.hasHitPos && mailbox.face == -1, "mid-dispatch symbol clear emits untargeted target");
+
+            // 9. Null SymbolTable still emits untargeted target and falls back to readHeldStack.
+            ProxyItemFactory.setSymbols(MC_26_1_2, null);
+            itemY26.use(srv26, new FakePlayer(stackYMain), FakeInteractionHand.MAIN_HAND);
+            check(!mailbox.hasHitPos && mailbox.face == -1 && mailbox.pos64 == 0L,
+                    "null SymbolTable 26.1.2 use emits untargeted target");
+            check(mailbox.stack == stackYMain, "null SymbolTable 26.1.2 use falls back to readHeldStack");
+            eq(0, mailbox.actorId, "null SymbolTable non-holder player reports actorId 0");
+        } finally {
+            resetAll();
+        }
     }
 
     private static WeakReference<SymbolTable> installAndCheckEphemeralSideSymbols(FakeSideLevel121Gc level)
@@ -5802,6 +6359,94 @@ public final class ProxyFactoryTest {
         private final boolean sneak;
         public FakeEntity17(boolean sneak) { super(null); this.sneak = sneak; }
         public boolean crouching() { return sneak; }
+    }
+
+    public interface FakeActorHolder {
+        int actorId();
+    }
+
+    public static class FakeActorPlayer121 extends FakePlayer implements FakeActorHolder {
+        private final int id;
+        private final boolean shift;
+        private final FakeItemStack main;
+        private final FakeItemStack off;
+
+        public FakeActorPlayer121(
+                int id, boolean shift, FakeItemStack main, FakeItemStack off, FakeItemStack fallbackHeld) {
+            super(fallbackHeld);
+            this.id = id;
+            this.shift = shift;
+            this.main = main;
+            this.off = off;
+        }
+
+        @Override public int actorId() { return id; }
+        public boolean shiftDown() { return shift; }
+        public FakeItemStack mainStack() { return main; }
+        public FakeItemStack offStack() { return off; }
+    }
+
+    public static class FakeActorUoc121 extends FakeUseOnContext {
+        private final FakeMappedBlockPos pos;
+        private final FakeMappedDirection face;
+        private final FakeActorPlayer121 player;
+        private final FakeInteractionHand hand;
+        private final FakeSideLevel121Custom level;
+
+        public FakeActorUoc121(
+                FakeMappedBlockPos pos, FakeMappedDirection face, FakeActorPlayer121 player,
+                FakeInteractionHand hand, FakeSideLevel121Custom level) {
+            this.pos = pos;
+            this.face = face;
+            this.player = player;
+            this.hand = hand;
+            this.level = level;
+        }
+
+        public FakeMappedBlockPos readPos() { return pos; }
+        public FakeMappedDirection readFace() { return face; }
+        public FakeActorPlayer121 readPlayer() { return player; }
+        public FakeInteractionHand readHand() { return hand; }
+        public FakeSideLevel121Custom readLevel() { return level; }
+    }
+
+    public static class FakeActorPlayer26 extends FakePlayer26Rich implements FakeActorHolder {
+        private final int id;
+
+        public FakeActorPlayer26(int id, boolean shift, FakeItemStack main, FakeItemStack off) {
+            super(shift, main, off);
+            this.id = id;
+        }
+
+        @Override public int actorId() { return id; }
+    }
+
+    public static class FakeActorEntity17 extends FakeEntity17 implements FakeActorHolder {
+        private final int id;
+
+        public FakeActorEntity17(int id, boolean sneak) {
+            super(sneak);
+            this.id = id;
+        }
+
+        @Override public int actorId() { return id; }
+    }
+
+    public static class FakeSideLevel121Method extends FakeLevel {
+        private final boolean client;
+        private final Runnable onCheck;
+
+        public FakeSideLevel121Method(boolean client, Runnable onCheck) {
+            this.client = client;
+            this.onCheck = onCheck;
+        }
+
+        public boolean queryClientSide() {
+            if (onCheck != null) {
+                onCheck.run();
+            }
+            return client;
+        }
     }
 
     private static final class FakeStackCodec implements StackCodec {
