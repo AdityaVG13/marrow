@@ -1331,3 +1331,523 @@ test "miat_unloaded_dimension_spill_257_retained_until_loaded" {
         })
     assert f_item == 257i64 && f_other == 2i64 && f_ok
 }
+
+priv layer MiatIdleInput : marrow.Input {
+    fn key_down(_code: u32) -> bool { false }
+    fn mouse_pos() -> (f32, f32) { (0.0f32, 0.0f32) }
+    fn mouse_buttons() -> u32 { 0u32 }
+    fn scroll_delta() -> f32 { 0.0f32 }
+    fn typed_chars(mut _out: [u32]) -> u32 { 0u32 }
+    fn mods_mask() -> u8 { 0u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn miat_tick_client_idle_budget(mut live: MekLiveState) -> bool {
+    provide { MiatIdleInput } {
+        MekLiveState.tick_client(mut live)
+    }
+}
+
+priv fn miat_ev_place(ns: str, path: str, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 20u16
+    ev.player_id = 1u32
+    ev.dim = dim
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.block_hash = content.id_hash(ns, path)
+    ev
+}
+
+priv fn miat_ev_break(dim: i32, x: i32, y: i32, z: i32, flags: u32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 21u16
+    ev.player_id = 1u32
+    ev.dim = dim
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.flags = flags
+    ev
+}
+
+priv fn miat_sum_drops_since(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    start: u64,
+    key_bits: u64,
+) -> (u64, i64) {
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, i64)>(
+        sim,
+        |mut s: marrow.SimState| -> (u64, i64) {
+            let total_entries: u64 = if s.dropped_items.len() >= start { s.dropped_items.len() - start } else { 0u64 }
+            let sum: i64 = 0i64
+            let i: u64 = start
+            while i < s.dropped_items.len() {
+                if s.dropped_items[i].stack.key.bits == key_bits {
+                    sum += s.dropped_items[i].stack.amount
+                }
+                i += 1u64
+            }
+            (total_entries, sum)
+        },
+    )
+}
+
+priv fn miat_load_live_handle() -> u64 needs { marrow.Save } {
+    let hex: str = marrow.Save.cfg_get("mekanism.__live_state_handle", "")
+    if hex.len() != 16u64 {
+        return 0u64
+    }
+    let raw: [u8] = hex
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b: u8 = raw[i]
+        let nib: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return 0u64
+        }
+        acc = (acc << 4u64) | nib
+        i += 1u64
+    }
+    acc
+}
+
+test "miat_break_dedup_survival_creative_and_mcp1_cancel" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+
+    let k_enr: u64 = recipe_mek_key("enrichment_chamber")
+    let k_iron: resource.ResourceKey = recipe_item_key("minecraft", "iron_ingot")
+    let k_cable: u64 = recipe_mek_key("basic_universal_cable")
+    let k_ore: resource.ResourceKey = recipe_item_key(MEK_NS, "raw_osmium")
+    let k_cube: u64 = recipe_mek_key("basic_energy_cube")
+
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // 1. Bare non-stateful cable in Survival: 0 self-block drops emitted (vanilla loot owns it).
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_universal_cable", 0i32, 0i32, 64i32, 0i32))
+        on_block_place()
+        let d0: u64 = miat_sum_drops_since(sim, 0u64, k_cable).0
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 0i32, 64i32, 0i32, 0u32))
+        on_block_break()
+        assert miat_sum_drops_since(sim, d0, k_cable).0 == 0u64
+        assert !marrow.sim_event_cancelled(sim)
+
+        // 2. Enrichment Chamber containing 5 iron + 1 extra enrichment_chamber inside its own inventory.
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "enrichment_chamber", 0i32, 2i32, 64i32, 0i32))
+        on_block_place()
+        let h_box: u64 = miat_load_live_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert insert_machine_item_dim(mut live.state, 0i32, 2i32, 64i32, 0i32, k_iron.bits, 5i64) == 5i64
+            let .Some(midx) = find_machine_at_dim(live.state, 0i32, 2i32, 64i32, 0i32) else {
+                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                assert false
+                return
+            }
+            let _: i64 = resource.Inventory.insert_at(mut live.state.machines.output_inv[midx], 0u64, resource.key_from_bits(k_enr), 1i64, false)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+        let d1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 2i32, 64i32, 0i32, 0u32))
+        on_block_break()
+        assert miat_sum_drops_since(sim, d1, k_enr).1 == 1i64
+        assert miat_sum_drops_since(sim, d1, k_iron.bits).1 == 5i64
+        assert !marrow.sim_event_cancelled(sim)
+
+        // 3. Stateful Energy Cube in Survival: drops 1 stateful MCP1 cube, removes block to air, cancels vanilla event.
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 4i32, 64i32, 0i32))
+        on_block_place()
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 0i32, 77u32)
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            let .Some(cidx) = find_energy_cube_at(live.state, 0i32, 4i32, 64i32, 0i32) else {
+                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                assert false
+                return
+            }
+            live.state.energy_cubes.cubes[cidx].energy = 500_000i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+        let d2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 4i32, 64i32, 0i32, 0u32))
+        on_block_break()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(0i32, 4i32, 64i32, 0i32) == 0u32
+        let (cnt2, meta2): (u64, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32)>(
+            sim,
+            |mut s: marrow.SimState| -> (u64, u32) {
+                (s.dropped_items.len() - d2, resource.key_meta_hash(s.dropped_items[d2].stack.key))
+            },
+        )
+        assert cnt2 == 1u64 && meta2 != 0u32
+        let .Some(mcp_cube) = mek_live_lookup_mcp1(meta2) else { assert false; return }
+        assert mcp_cube.kind == .EnergyCube && mcp_cube.energy == 500_000i64
+
+        // 4. Creative break (flags = 4u32) drops 0 items for both machine (with inventory + buffered port) and Energy Cube.
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "enrichment_chamber", 0i32, 6i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 8i32, 64i32, 0i32))
+        on_block_place()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert insert_machine_item_dim(mut live.state, 0i32, 6i32, 64i32, 0i32, k_iron.bits, 9i64) == 9i64
+            let .Some(cidx) = find_energy_cube_at(live.state, 0i32, 8i32, 64i32, 0i32) else {
+                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+                assert false
+                return
+            }
+            live.state.energy_cubes.cubes[cidx].energy = 250_000i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+        let _ps = marrow.WorldWrite.port_sync_state(0i32, 6i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, k_ore.bits, 0u32, 4i64)
+        let d3: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 6i32, 64i32, 0i32, 4u32))
+        on_block_break()
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 8i32, 64i32, 0i32, 4u32))
+        on_block_break()
+        assert miat_sum_drops_since(sim, d3, k_cube).0 == 0u64
+        assert !marrow.sim_event_cancelled(sim)
+        assert mek_live_state_snapshot().block_count == 0u32
+        on_shutdown()
+    }
+}
+
+priv layer MiatCanonOnlyData(
+    stone_id: u32,
+    granite_id: u32,
+    sand_id: u32,
+    salt_id: u32,
+    ore_id: u32,
+    ore_hash: u64,
+) : marrow.DataV2 {
+    fn tag_has(_tag_hash: u64, _key: resource.ResourceKey) -> bool { false }
+    fn recipe_count() -> u32 { 0u32 }
+    fn find_def_id(table_idx: u8, id_hash: u64) -> Option<u32> {
+        if table_idx != content.TBL_BLOCK.to_u8() {
+            return .None
+        }
+        if id_hash == content.id_hash(MEK_NS, "block_salt") {
+            return .Some(salt_id)
+        }
+        if id_hash == ore_hash {
+            return .Some(ore_id)
+        }
+        .None
+    }
+    fn canonical_hash(table_idx: u8, def_id: u32) -> Option<u64> {
+        if table_idx != content.TBL_BLOCK.to_u8() {
+            return .None
+        }
+        if def_id == stone_id {
+            .Some(content.id_hash("minecraft", "stone"))
+        } else if def_id == granite_id {
+            .Some(content.id_hash("minecraft", "granite"))
+        } else if def_id == sand_id {
+            .Some(content.id_hash("minecraft", "sand"))
+        } else {
+            .None
+        }
+    }
+    fn read_clot_section(_section_id: u8, mut _out: [u8]) -> i64 { -1i64 }
+}
+
+priv fn miat_ore_path_for(ore_id: u16) -> str {
+    if ore_id == MEK_ORE_OSMIUM { "osmium_ore" }
+    else if ore_id == MEK_ORE_DEEPSLATE_OSMIUM { "deepslate_osmium_ore" }
+    else if ore_id == MEK_ORE_TIN { "tin_ore" }
+    else if ore_id == MEK_ORE_DEEPSLATE_TIN { "deepslate_tin_ore" }
+    else if ore_id == MEK_ORE_LEAD { "lead_ore" }
+    else if ore_id == MEK_ORE_DEEPSLATE_LEAD { "deepslate_lead_ore" }
+    else if ore_id == MEK_ORE_URANIUM { "uranium_ore" }
+    else if ore_id == MEK_ORE_DEEPSLATE_URANIUM { "deepslate_uranium_ore" }
+    else if ore_id == MEK_ORE_FLUORITE { "fluorite_ore" }
+    else { "deepslate_fluorite_ore" }
+}
+
+test "miat_chunk_gen_canonical_hash_and_resolved_ore_ids" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let seed: u64 = 0x5151_4242_1337u64
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.rng_seed = seed
+    })
+    let veins: Vec<MekOrePlacementBlock> = Vec.new<MekOrePlacementBlock>()
+    let _: u32 = mek_chunk_gen_veins(seed, 0i32, 1i32, 2i32, mut veins)
+    assert veins.len() > 0u64
+    let vt: MekOrePlacementBlock = veins[0u64]
+    let matched: u16 = mek_ore_replace_host(vt.ore_id, false)
+    let want_hash: u64 = content.id_hash(MEK_NS, miat_ore_path_for(matched))
+
+    // Empty DataV2 leaves arbitrary non-zero block 999 untouched and returns 0.
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 999u32)
+        marrow.WorldWrite.set_block(0i32, vt.x + 1i32, vt.y, vt.z, 999u32)
+        marrow.WorldWrite.set_block(0i32, vt.x - 1i32, vt.y, vt.z, 999u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y + 1i32, vt.z, 999u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y - 1i32, vt.z, 999u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z + 1i32, 999u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z - 1i32, 999u32)
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.hook_id = 10u16
+        ev.dim = 0i32
+        ev.cx = 1i32
+        ev.cz = 2i32
+        marrow.sim_set_event_context(sim, ev)
+        assert on_chunk_gen() == 0u32
+        assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 999u32
+    }
+
+    // With canonical_hash only (find_def_id returns None for minecraft:granite/stone), granite is
+    // replaced with the resolved DataV2 ore ID (777u32) instead of hardcoded BLK_ID_*.
+    provide { marrow.SimHostV2(sim) } {
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z, 102u32)
+        marrow.WorldWrite.set_block(0i32, vt.x + 1i32, vt.y, vt.z, 101u32)
+        marrow.WorldWrite.set_block(0i32, vt.x - 1i32, vt.y, vt.z, 101u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y + 1i32, vt.z, 101u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y - 1i32, vt.z, 101u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z + 1i32, 101u32)
+        marrow.WorldWrite.set_block(0i32, vt.x, vt.y, vt.z - 1i32, 101u32)
+        provide { marrow.DataV2 = MiatCanonOnlyData(101u32, 102u32, 104u32, 888u32, 777u32, want_hash) } {
+            assert on_chunk_gen() >= 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, vt.x, vt.y, vt.z) == 777u32
+        on_shutdown()
+    }
+}
+
+test "miat_keybinds_all_10_registered_and_polled_zero_alloc" {
+    let base_pack: Vec<u8> = build_mekanism_content_pack()
+    let up_pack: Vec<u8> = build_mekanism_upstream_content_pack()
+    let clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let clot_mcnt = content.clot_content_defs(clot.view_of())
+    assert content.count_of(base_pack.view_of(), content.TBL_KEYBIND) == MEK_KEYBIND_DEF_COUNT
+    assert content.count_of(up_pack.view_of(), content.TBL_KEYBIND) == MEK_KEYBIND_DEF_COUNT
+    assert content.count_of(clot_mcnt, content.TBL_KEYBIND) == MEK_KEYBIND_DEF_COUNT
+
+    let paths: [str; 10] = [
+        "mode", "head_mode", "chest_mode", "legs_mode", "feet_mode",
+        "details", "description", "module_tweaker", "key_boost", "key_hud",
+    ]
+    let keys: [u16; 10] = [
+        marrow.KEY_N.to_u16(), marrow.KEY_V.to_u16(), marrow.KEY_G.to_u16(),
+        marrow.KEY_J.to_u16(), marrow.KEY_B.to_u16(), marrow.KEY_LEFT_SHIFT.to_u16(),
+        marrow.KEY_N.to_u16(), marrow.KEY_BACKSLASH.to_u16(), marrow.KEY_LEFT_CONTROL.to_u16(),
+        marrow.KEY_H.to_u16(),
+    ]
+    let mods: [u16; 10] = [
+        0u16, 0u16, 0u16, 0u16, 0u16,
+        0u16, content.KEYMOD_SHIFT, 0u16, 0u16, 0u16,
+    ]
+    let ctxs: [u8; 10] = [
+        content.KEYCTX_INGAME, content.KEYCTX_INGAME, content.KEYCTX_INGAME,
+        content.KEYCTX_INGAME, content.KEYCTX_INGAME, content.KEYCTX_GUI,
+        content.KEYCTX_GUI, content.KEYCTX_INGAME, content.KEYCTX_INGAME,
+        content.KEYCTX_INGAME,
+    ]
+    let ki: u64 = 0u64
+    while ki < 10u64 {
+        let .Some(kb) = content.find_keybind(clot_mcnt, content.id_hash(MEK_NS, paths[ki])) else {
+            assert false
+            return
+        }
+        assert kb.default_key == keys[ki] && kb.mod_mask == mods[ki] && kb.context == ctxs[ki]
+        ki += 1u64
+    }
+
+    // Zero heap allocations when no keys are pressed.
+    let idle_live: MekLiveState = MekLiveState.new()
+    assert !miat_tick_client_idle_budget(mut idle_live)
+    assert MekLiveState.keybind_held_mask(idle_live) == 0u16
+    assert MekLiveState.last_keybind_pressed_mask(idle_live) == 0u16
+
+    // Poll all 10 keybinds via on_client_tick on SimHostV2.
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 800i32
+        s.viewport_h = 480i32
+    })
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = miat_load_live_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            live.state.player_suit = MekaSuitRig.full_charged()
+            let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_VISION_ENHANCEMENT, 1u8)
+            let _: u8 = MekaSuitPiece.install_module(mut live.state.player_suit.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_LOCOMOTIVE_BOOSTING, 2u8)
+            let _: u8 = MekaToolState.install_module(mut live.state.player_tool, EXCAVATION_ESCALATION, 2u8)
+            live.state.player_tool.mode_excavation = 2u8
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+
+        // 1. N (mode) wraps MekaTool excavation 2 -> 0 on rising edge; holding does not repeat.
+        let ev_tool: marrow.EventContext = marrow.event_context_empty()
+        ev_tool.item_hash = content.id_hash(MEK_NS, "meka_tool")
+        marrow.sim_set_event_context(sim, ev_tool)
+        marrow.sim_set_key(sim, marrow.KEY_N, true)
+        assert !on_client_tick()
+        assert !on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_N, false)
+        assert !on_client_tick()
+
+        // 2. V (head), G (chest), J (legs), B (feet), H (hud), LCtrl (boost).
+        marrow.sim_set_event_context(sim, marrow.event_context_empty())
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        marrow.sim_set_key(sim, marrow.KEY_G, true)
+        marrow.sim_set_key(sim, marrow.KEY_J, true)
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        marrow.sim_set_key(sim, marrow.KEY_H, true)
+        marrow.sim_set_key(sim, marrow.KEY_LEFT_CONTROL, true)
+        assert !on_client_tick()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert live.state.player_tool.mode_excavation == 0u8
+            assert live.state.player_suit.pieces[MEKASUIT_CHEST].jetpack_mode is .Hover
+            assert live.player_free_runners.mode is .Safety
+            assert live.state.ui.show_rad_hud
+            assert live.suit_input.sprint_held
+            let want_p: u16 = MEK_KEY_BIT_HEAD_MODE | MEK_KEY_BIT_CHEST_MODE | MEK_KEY_BIT_LEGS_MODE | MEK_KEY_BIT_FEET_MODE | MEK_KEY_BIT_HUD | MEK_KEY_BIT_BOOST
+            assert (MekLiveState.last_keybind_pressed_mask(live) & want_p) == want_p
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+        // Release all, confirm boost clears.
+        marrow.sim_set_key(sim, marrow.KEY_V, false)
+        marrow.sim_set_key(sim, marrow.KEY_G, false)
+        marrow.sim_set_key(sim, marrow.KEY_J, false)
+        marrow.sim_set_key(sim, marrow.KEY_B, false)
+        marrow.sim_set_key(sim, marrow.KEY_H, false)
+        marrow.sim_set_key(sim, marrow.KEY_LEFT_CONTROL, false)
+        assert !on_client_tick()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert !live.suit_input.sprint_held
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+
+        // 3. Backslash opens portable Module Tweaker, renders on on_hud_2d, cycles armor slot, and closes on second tap.
+        marrow.sim_set_key(sim, marrow.KEY_BACKSLASH, true)
+        assert !on_client_tick()
+        assert mek_live_active_screen() == .ModificationStation
+        let sc_before: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.screens.len() })
+        marrow.sim_advance_frame(sim)
+        on_hud_2d()
+        let sc_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.screens.len() })
+        assert sc_after == sc_before + 1u64
+
+        // 4. Inside GUI: Shift (details) and Shift+N (description) track held; H does not toggle HUD; releasing Shift while holding N does not trigger mode.
+        marrow.sim_set_key(sim, marrow.KEY_BACKSLASH, false)
+        marrow.sim_set_key(sim, marrow.KEY_LEFT_SHIFT, true)
+        marrow.sim_set_key(sim, marrow.KEY_N, true)
+        marrow.sim_set_key(sim, marrow.KEY_H, true)
+        assert !on_client_tick()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert (MekLiveState.keybind_held_mask(live) & (MEK_KEY_BIT_DETAILS | MEK_KEY_BIT_DESCRIPTION)) == (MEK_KEY_BIT_DETAILS | MEK_KEY_BIT_DESCRIPTION)
+            assert (MekLiveState.keybind_held_mask(live) & MEK_KEY_BIT_HUD) == 0u16
+            assert live.state.ui.show_rad_hud
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+        // Close Module Tweaker via backslash while Shift+N released.
+        marrow.sim_set_key(sim, marrow.KEY_LEFT_SHIFT, false)
+        marrow.sim_set_key(sim, marrow.KEY_H, false)
+        marrow.sim_set_key(sim, marrow.KEY_BACKSLASH, true)
+        assert on_client_tick()
+        assert mek_live_active_screen() == .None
+        // Still holding N right after closing via backslash must not fire mode because raw N stayed held.
+        marrow.sim_set_key(sim, marrow.KEY_BACKSLASH, false)
+        assert !on_client_tick()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert (MekLiveState.last_keybind_pressed_mask(live) & MEK_KEY_BIT_MODE) == 0u16
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        }
+        marrow.sim_set_key(sim, marrow.KEY_N, false)
+        on_shutdown()
+    }
+}
+
+test "miat_slot_item_view_canonical_key_and_count" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 800i32
+        s.viewport_h = 480i32
+    })
+    let want_hash: u64 = content.id_hash(MEK_NS, "ingot_osmium")
+    let sess: storage.ContainerSession = mek_ext_build_session(.FormulaicAssemblicator, 1u64, 1u32, 0i32, 0i32, 64i32, 0i32)
+    assert storage.ContainerSession.set_slot(mut sess, MSE_ASM_SLOT_STOCK_START, storage.SlotStack.new(want_hash, 17i32, 64i32, 3u32))
+    provide { marrow.SimHostV2(sim) } {
+        let _: AssemblicatorScreenAction = render_assemblicator_screen(
+            FormulaicAssemblicator.new(),
+            MekExtRenderOpts.survival(false),
+            mut sess,
+        )
+    }
+    let found_ext: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
+        sim,
+        |mut s: marrow.SimState| -> bool {
+            let i: u64 = 0u64
+            while i < s.item_draws.len() {
+                let d = s.item_draws[i]
+                if d.id == "mse.asm.in.0" {
+                    return d.stack.id == ""
+                        && d.stack.key == want_hash
+                        && d.stack.count == 17u32
+                        && d.stack.count_i64 == 17i64
+                        && d.stack.nbt_hash == 3u64
+                }
+                i += 1u64
+            }
+            false
+        },
+    )
+    assert found_ext
+
+    // Verify gui_sdk mgs_item_view also emits empty id with raw key and count_i64.
+    marrow.sim_advance_frame(sim)
+    let st: MekModState = MekModState.new()
+    st.ui.player_inv_keys[0u64] = want_hash
+    st.ui.player_inv_amounts[0u64] = 42i64
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+    provide { marrow.SimHostV2(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.EnrichmentChamber, mut st, mut sdk)
+    }
+    let found_sdk: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
+        sim,
+        |mut s: marrow.SimState| -> bool {
+            let i: u64 = 0u64
+            while i < s.item_draws.len() {
+                let d = s.item_draws[i]
+                if d.id == "mgs.inv.0" {
+                    return d.stack.id == ""
+                        && d.stack.key == want_hash
+                        && d.stack.count == 42u32
+                        && d.stack.count_i64 == 42i64
+                }
+                i += 1u64
+            }
+            false
+        },
+    )
+    assert found_sdk
+}
