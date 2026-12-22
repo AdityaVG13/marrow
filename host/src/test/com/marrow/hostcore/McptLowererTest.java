@@ -1363,15 +1363,24 @@ public final class McptLowererTest {
         checkEq(0, low26c.unresolvedCount(), "26.1.2 client: 0 unresolved");
         checkEq(1, low26c.redirectCount(), "26.1.2 client: 1 redirect (DataFixers.optimize)");
         check(!hasDiag(diag26c, "PATCH_KIND_DEFERRED"), "26.1.2 client: zero PATCH_KIND_DEFERRED");
+        check(!hasDiag(diag26c, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK),
+            "26.1.2 client: zero PATCH_REPLACE_TABLE_TAIL_FALLBACK");
+        check(!hasDiag(diag26c, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "26.1.2 client: zero STATE_HOLDER_UNVERIFIED");
         checkEq(2, low26c.lower("net/minecraft/world/entity/EntityType", null).fields().size(),
             "EntityType gets cachedRenderer + rendererEpoch");
         checkEq(1, low26c.lower("net/minecraft/util/datafix/DataFixers", null).fieldGetRedirects().size(),
             "26.1.2 DataFixers.DATA_FIXER lowered to FieldGetRedirect");
 
         // 26.1.2 dedicated server: skips 5 CLIENT_ONLY entries -> 5 active.
-        McptLowerer low26s = McptLowerer.compile(MC_26_1_2, true, true, SymbolTable.identity(MC_26_1_2), table, new HostDiagRing());
+        HostDiagRing diag26s = new HostDiagRing();
+        McptLowerer low26s = McptLowerer.compile(MC_26_1_2, true, true, SymbolTable.identity(MC_26_1_2), table, diag26s);
         checkEq(5, low26s.activeEntryCount(), "26.1.2 server: 5 non-client entries lowered");
         checkEq(5, low26s.skippedCount(), "26.1.2 server: 5 client-only entries skipped");
+        check(!hasDiag(diag26s, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK),
+            "26.1.2 server: zero PATCH_REPLACE_TABLE_TAIL_FALLBACK");
+        check(!hasDiag(diag26s, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "26.1.2 server: zero STATE_HOLDER_UNVERIFIED");
 
         // 1.21.1 client with full obfuscated MVMAP: 10 active entries, 0 unresolved, 0 deferred.
         SymbolTable mv121 = SymbolTable.parse(buildMvmap(MC_1_21_1,
@@ -1639,6 +1648,8 @@ public final class McptLowererTest {
                     byte[] shRaw = readJarEntry(jf, shName + ".class");
                     byte[] shPatched = low26.transform(shName, shRaw);
                     check(shPatched != null, "real 26.1.2 StateHolder patched with compact matrix reader/writer");
+                    check(!hasDiag(d26, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+                        "real 26.1.2 StateHolder logged no STATE_HOLDER_UNVERIFIED");
                     String shLatin = new String(shPatched, StandardCharsets.ISO_8859_1);
                     check(shLatin.contains("marrow$matrix") && shLatin.contains("marrow$stateIdx")
                             && shLatin.contains("installCompactNeighborMatrix")

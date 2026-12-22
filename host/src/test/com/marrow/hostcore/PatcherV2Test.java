@@ -6,11 +6,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -19,6 +24,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 
 import static com.marrow.hostcore.ClassFilePatcherV2.ACC_FINAL;
 import static com.marrow.hostcore.ClassFilePatcherV2.ACC_INTERFACE;
@@ -38,6 +45,7 @@ import static com.marrow.hostcore.ClassFilePatcherV2.Arg.intConst;
 import static com.marrow.hostcore.ClassFilePatcherV2.Arg.lload;
 import static com.marrow.hostcore.ClassFilePatcherV2.InjectField;
 import static com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
+import static com.marrow.hostcore.ClassFilePatcherV2.Point;
 import com.marrow.hostcore.McptPatchReader.PatchEntry;
 import com.marrow.hostcore.McptPatchReader.PatchKind;
 import com.marrow.hostcore.McptPatchReader.PatchTable;
@@ -136,6 +144,7 @@ public final class PatcherV2Test {
         testUninitializedTag8OverflowAndTruncatedMcpt();
         testMc21ShiftStackMapTableAndOverflow();
         testInvertedHeadVeto();
+        testHeadFilterIntArgs();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -166,6 +175,11 @@ public final class PatcherV2Test {
         public static float lastF5;
         public static int lastI6;
         public static Object lastO7;
+        public static int filter0Count;
+        public static int filter1Count;
+        public static int filter0Delta;
+        public static int lastArg0;
+        public static int lastArg1;
 
         public static void reset() {
             headCount = 0;
@@ -184,6 +198,11 @@ public final class PatcherV2Test {
             lastF5 = 0.0f;
             lastI6 = 0;
             lastO7 = null;
+            filter0Count = 0;
+            filter1Count = 0;
+            filter0Delta = 100;
+            lastArg0 = 0;
+            lastArg1 = 0;
         }
 
         public static void onHead() {
@@ -282,6 +301,43 @@ public final class PatcherV2Test {
         public static void recordObj(Object o) {
             tailCount++;
             lastO7 = o;
+        }
+
+        public static int filterArg0(int a) {
+            filter0Count++;
+            if (throwInHead) {
+                throw new IllegalStateException("filter-boom");
+            }
+            return a + filter0Delta;
+        }
+
+        public static int filterArg1(int a, int b) {
+            filter1Count++;
+            if (throwInHead) {
+                throw new IllegalStateException("filter1-boom");
+            }
+            return a * 10 + b + 1;
+        }
+
+        public static void recordArg0(int a) {
+            bodyCount++;
+            lastI0 = a;
+        }
+
+        public static void recordArg01(int a, int b) {
+            bodyCount++;
+            lastArg0 = a;
+            lastArg1 = b;
+        }
+
+        public static void recordTailInt(int a) {
+            tailCount++;
+            lastI6 = a;
+        }
+
+        public static boolean vetoIfArg0Gt100(int a) {
+            vetoCount++;
+            return a > 100;
         }
     }
 
@@ -1347,6 +1403,14 @@ public final class PatcherV2Test {
                 && sh121.get(0).hasFlag(McptPatchReader.FLAG_PASS_THIS)
                 && sh121.get(0).hasFlag(McptPatchReader.FLAG_PASS_ARGS),
             "StateHolder 1.21.1 entry exact");
+
+        List<PatchEntry> sh26 = table.filterForClass("net/minecraft/world/level/block/state/StateHolder", MC_26_1_2);
+        check(sh26.size() == 1 && "initializeNeighbors".equals(sh26.get(0).member)
+                && sh26.get(0).kind == PatchKind.REPLACE_FIELD_TABLE
+                && sh26.get(0).flags == (McptPatchReader.FLAG_PASS_THIS
+                    | McptPatchReader.FLAG_PASS_ARGS
+                    | McptPatchReader.FLAG_OPTIONAL),
+            "StateHolder 26.1.2 entry ungated (0x0031)");
 
         List<PatchEntry> et = table.filterForClass("net/minecraft/world/entity/EntityType", MC_26_1_2);
         check(et.size() == 1 && "marrow$cachedRenderer".equals(et.get(0).member)
@@ -2586,6 +2650,443 @@ public final class PatcherV2Test {
         return p;
     }
 
+    private static void testHeadFilterIntArgs() throws Exception {
+        // 1. Validation rejections for invalid method or helper descriptors.
+        String[] badArg0MethodDescs = new String[] {
+            "()V", "(J)V", "(Z)V", "(B)V", "(S)V", "(C)V", "(F)V", "(D)V", "([I)V", "(Ljava/lang/String;)V"
+        };
+        for (final String md : badArg0MethodDescs) {
+            expectIae("HEAD_FILTER_INT_ARG0 rejects method desc " + md, new Runnable() {
+                @Override public void run() {
+                    MethodHook.headFilterIntArg0("f", md, SINK, "filterArg0", "(I)I");
+                }
+            });
+        }
+        String[] badArg0HelperDescs = new String[] { "()I", "(I)V", "(I)J", "(I)Z", "(II)I", "(J)I" };
+        for (final String hd : badArg0HelperDescs) {
+            expectIae("HEAD_FILTER_INT_ARG0 rejects helper desc " + hd, new Runnable() {
+                @Override public void run() {
+                    MethodHook.headFilterIntArg0("f", "(I)V", SINK, "filterArg0", hd);
+                }
+            });
+        }
+        String[] badArg1MethodDescs = new String[] {
+            "()V", "(I)V", "(IJ)V", "(JI)V", "(IZ)V", "(I[I)V", "(ILjava/lang/Object;)V"
+        };
+        for (final String md : badArg1MethodDescs) {
+            expectIae("HEAD_FILTER_INT_ARG1_FROM_01 rejects method desc " + md, new Runnable() {
+                @Override public void run() {
+                    MethodHook.headFilterIntArg1From01("f", md, SINK, "filterArg1", "(II)I");
+                }
+            });
+        }
+        String[] badArg1HelperDescs = new String[] { "(I)I", "(II)V", "(II)J", "(II)Z", "(III)I" };
+        for (final String hd : badArg1HelperDescs) {
+            expectIae("HEAD_FILTER_INT_ARG1_FROM_01 rejects helper desc " + hd, new Runnable() {
+                @Override public void run() {
+                    MethodHook.headFilterIntArg1From01("f", "(II)V", SINK, "filterArg1", hd);
+                }
+            });
+        }
+
+        // 2. Static & instance (I)V / (II)V / <init>(I)V without StackMapTable, plus max_stack=0/1 growth.
+        String cls = "com/marrow/hostcore/GenHeadFilter";
+        MiniClassBuilder cb = new MiniClassBuilder(52, cls);
+        int objCls = cb.cpClass("java/lang/Object");
+        int objInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        int exCls = cb.cpClass("java/lang/RuntimeException");
+        int rec1 = cb.cpMethodref(SINK, "recordArg0", "(I)V");
+        int rec2 = cb.cpMethodref(SINK, "recordArg01", "(II)V");
+
+        // No-arg constructor for instance invocations.
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit, (byte) 0xB1 },
+            null, null, null);
+        // Constructor <init>(I)V: records arg0 (slot 1) after Object.<init>().
+        cb.addMethod(ACC_PUBLIC, "<init>", "(I)V", 1, 2,
+            new byte[] {
+                0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit,
+                0x1B, (byte) 0xB8, (byte) (rec1 >>> 8), (byte) rec1,
+                (byte) 0xB1
+            },
+            null, null, null);
+        // Static void with max_stack = 0 (empty return).
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sEmpty1", "(I)V", 0, 1, new byte[] { (byte) 0xB1 }, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sEmpty2", "(II)V", 0, 2, new byte[] { (byte) 0xB1 }, null, null, null);
+        // Static void (II)V with max_stack = 1 (only reads arg0).
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sStack1", "(II)V", 1, 2,
+            new byte[] { 0x1A, (byte) 0xB8, (byte) (rec1 >>> 8), (byte) rec1, (byte) 0xB1 }, null, null, null);
+        // Static void (I)V and (II)V recording received args (mirrors GlStateManager).
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sUse1", "(I)V", 1, 1,
+            new byte[] { 0x1A, (byte) 0xB8, (byte) (rec1 >>> 8), (byte) rec1, (byte) 0xB1 }, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sUse2", "(II)V", 2, 2,
+            new byte[] { 0x1A, 0x1B, (byte) 0xB8, (byte) (rec2 >>> 8), (byte) rec2, (byte) 0xB1 }, null, null, null);
+        // Instance void (I)V and (II)V with max_stack = 0 and recording variants.
+        cb.addMethod(ACC_PUBLIC, "iEmpty1", "(I)V", 0, 2, new byte[] { (byte) 0xB1 }, null, null, null);
+        cb.addMethod(ACC_PUBLIC, "iEmpty2", "(II)V", 0, 3, new byte[] { (byte) 0xB1 }, null, null, null);
+        cb.addMethod(ACC_PUBLIC, "iUse1", "(I)V", 1, 2,
+            new byte[] { 0x1B, (byte) 0xB8, (byte) (rec1 >>> 8), (byte) rec1, (byte) 0xB1 }, null, null, null);
+        cb.addMethod(ACC_PUBLIC, "iUse2", "(II)V", 2, 3,
+            new byte[] { 0x1B, 0x1C, (byte) 0xB8, (byte) (rec2 >>> 8), (byte) rec2, (byte) 0xB1 }, null, null, null);
+        // Chained arg0 + arg1 filter on static (II)V (arg1 filter must see rewritten arg0).
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sChain", "(II)V", 2, 2,
+            new byte[] { 0x1A, 0x1B, (byte) 0xB8, (byte) (rec2 >>> 8), (byte) rec2, (byte) 0xB1 }, null, null, null);
+        // Filter + HEAD_VETO (filter before veto -> veto sees rewritten arg0).
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sFilterThenVeto", "(I)V", 1, 1,
+            new byte[] { 0x1A, (byte) 0xB8, (byte) (rec1 >>> 8), (byte) rec1, (byte) 0xB1 }, null, null, null);
+        // HEAD_VETO + filter (veto before filter -> veto sees raw arg0 and skips filter).
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sVetoThenFilter", "(I)V", 1, 1,
+            new byte[] { 0x1A, (byte) 0xB8, (byte) (rec1 >>> 8), (byte) rec1, (byte) 0xB1 }, null, null, null);
+
+        // Instance (I)I with PC-0 loop + StackMapTable frame at oldOffset == 0:
+        // 0: iload_1; 1: iconst_1; 2: if_icmple +9 (->11); 5: iinc 1,-1; 8: goto -8 (->0); 11: iload_1; 12: ireturn
+        byte[] loopCode = new byte[] {
+            0x1B, 0x04, (byte) 0xA4, 0x00, 0x09,
+            (byte) 0x84, 0x01, (byte) 0xFF,
+            (byte) 0xA7, (byte) 0xFF, (byte) 0xF8,
+            0x1B, (byte) 0xAC
+        };
+        byte[] loopSmt = new byte[] { 0, 2, 0, 10 }; // pc=0, pc=11 (delta 11-0-1=10)
+        cb.addMethod(ACC_PUBLIC, "iLoop", "(I)I", 2, 2, loopCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { loopSmt });
+
+        // Static (I)V with try [0, 5) catching RuntimeException -> must NOT catch exception from filter.
+        // 0: iload_0; 1: invokestatic rec1; 4: return; 5: astore_1; 6: return
+        byte[] tryCode = new byte[] {
+            0x1A, (byte) 0xB8, (byte) (rec1 >>> 8), (byte) rec1, (byte) 0xB1,
+            0x4C, (byte) 0xB1
+        };
+        byte[] trySmt = new byte[] {
+            0, 1,
+            (byte) (64 + 5), 7, (byte) (exCls >>> 8), (byte) exCls // same_locals_1_stack_item at pc=5
+        };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sTry", "(I)V", 1, 2, tryCode,
+            new int[][] { new int[] { 0, 5, 5, exCls } },
+            new String[] { "StackMapTable" }, new byte[][] { trySmt });
+
+        // Instance (II)I with ITEM_Uninitialized(0) at pc=0 across append_frame + same_locals_1_stack_item + chop_frame + TAIL reading arg1.
+        // 0: new Object; 3: astore_3; 4: iload_1; 5: ifeq +7 (->12); 8: aload_3; 9: goto +4 (->13);
+        // 12: aload_3; 13: invokespecial Object.<init>; 16: iload_1; 17: ifeq +4 (->21);
+        // 20: nop; 21: iload_2; 22: ireturn
+        byte[] uninitCode = new byte[] {
+            (byte) 0xBB, (byte) (objCls >>> 8), (byte) objCls,
+            0x4E,
+            0x1B, (byte) 0x99, 0x00, 0x07,
+            0x2D, (byte) 0xA7, 0x00, 0x04,
+            0x2D,
+            (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit,
+            0x1B, (byte) 0x99, 0x00, 0x04,
+            0x00,
+            0x1C, (byte) 0xAC
+        };
+        byte[] uninitSmt = new byte[] {
+            0, 3,
+            (byte) 252, 0, 12, 8, 0, 0,
+            (byte) 64, 8, 0, 0,
+            (byte) 250, 0, 7 // chop 1 at pc=21
+        };
+        cb.addMethod(ACC_PUBLIC, "iUninit", "(II)I", 3, 4, uninitCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { uninitSmt });
+
+        // Static (ILjava/lang/String;)I with chop_frame dropping slot 0 + TAIL reading slot 0.
+        // 0: iload_0; 1: ifeq +4 (->5); 4: nop; 5: iconst_3; 6: ireturn
+        byte[] pinCode = new byte[] { 0x1A, (byte) 0x99, 0x00, 0x04, 0x00, 0x06, (byte) 0xAC };
+        byte[] pinSmt = new byte[] { 0, 1, (byte) 249, 0, 5 }; // chop 2 at pc=5
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "sPin", "(ILjava/lang/String;)I", 1, 2, pinCode, null,
+            new String[] { "StackMapTable" }, new byte[][] { pinSmt });
+
+
+
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenHeadFilter orig");
+
+        MethodHook hArg0 = MethodHook.headFilterIntArg0("sUse1", "(I)V", SINK, "filterArg0", "(I)I");
+        MethodHook hArg1 = MethodHook.headFilterIntArg1From01("sUse2", "(II)V", SINK, "filterArg1", "(II)I");
+        check(hArg0.point == Point.HEAD_FILTER_INT_ARG0, "headFilterIntArg0 sets Point.HEAD_FILTER_INT_ARG0");
+        check(hArg1.point == Point.HEAD_FILTER_INT_ARG1_FROM_01,
+            "headFilterIntArg1From01 sets Point.HEAD_FILTER_INT_ARG1_FROM_01");
+
+        List<MethodHook> hooks = Arrays.asList(
+            MethodHook.headFilterIntArg0("<init>", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg0("sEmpty1", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg1From01("sEmpty2", "(II)V", SINK, "filterArg1", "(II)I"),
+            MethodHook.headFilterIntArg1From01("sStack1", "(II)V", SINK, "filterArg1", "(II)I"),
+            hArg0,
+            hArg1,
+            MethodHook.headFilterIntArg0("iEmpty1", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg1From01("iEmpty2", "(II)V", SINK, "filterArg1", "(II)I"),
+            MethodHook.headFilterIntArg0("iUse1", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg1From01("iUse2", "(II)V", SINK, "filterArg1", "(II)I"),
+            MethodHook.headFilterIntArg0("sChain", "(II)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg1From01("sChain", "(II)V", SINK, "filterArg1", "(II)I"),
+            MethodHook.headFilterIntArg0("sFilterThenVeto", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headVeto("sFilterThenVeto", "(I)V", SINK, "vetoIfArg0Gt100", "(I)Z", ILOAD_0),
+            MethodHook.headVeto("sVetoThenFilter", "(I)V", SINK, "vetoIfArg0Gt100", "(I)Z", ILOAD_0),
+            MethodHook.headFilterIntArg0("sVetoThenFilter", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg0("iLoop", "(I)I", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg0("sTry", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg1From01("iUninit", "(II)I", SINK, "filterArg1", "(II)I"),
+            MethodHook.headFilterIntArg0("sPin", "(ILjava/lang/String;)I", SINK, "filterArg0", "(I)I"),
+            MethodHook.tail("sPin", "(ILjava/lang/String;)I", SINK, "recordTailInt", "(I)V", ILOAD_0)
+        );
+        byte[] patched = ClassFilePatcherV2.patch(orig, hooks);
+        check(patched != null, "GenHeadFilter patched");
+        verify25(patched, "GenHeadFilter patched");
+
+        // Structural opcode, max_stack, and zero-extra-frame assertions.
+        CodeInfo se1 = inspectCode(patched, "sEmpty1", "(I)V");
+        check(se1.codeLen == 6 && se1.maxStack == 1 && !se1.hasSmt
+                && (se1.codeRaw[0] & 0xFF) == 0x1A && (se1.codeRaw[1] & 0xFF) == 0xB8 && (se1.codeRaw[4] & 0xFF) == 0x3B,
+            "sEmpty1: iload_0; invokestatic; istore_0, maxStack 0->1, no StackMapTable");
+        CodeInfo se2 = inspectCode(patched, "sEmpty2", "(II)V");
+        check(se2.codeLen == 7 && se2.maxStack == 2 && !se2.hasSmt
+                && (se2.codeRaw[0] & 0xFF) == 0x1A && (se2.codeRaw[1] & 0xFF) == 0x1B
+                && (se2.codeRaw[2] & 0xFF) == 0xB8 && (se2.codeRaw[5] & 0xFF) == 0x3C,
+            "sEmpty2: iload_0; iload_1; invokestatic; istore_1, maxStack 0->2, no StackMapTable");
+        CodeInfo ss1 = inspectCode(patched, "sStack1", "(II)V");
+        check(ss1.maxStack == 2 && !ss1.hasSmt, "sStack1: maxStack 1->2, no StackMapTable");
+        CodeInfo ie1 = inspectCode(patched, "iEmpty1", "(I)V");
+        check(ie1.codeLen == 6 && ie1.maxStack == 1 && !ie1.hasSmt
+                && (ie1.codeRaw[0] & 0xFF) == 0x1B && (ie1.codeRaw[1] & 0xFF) == 0xB8 && (ie1.codeRaw[4] & 0xFF) == 0x3C,
+            "iEmpty1: iload_1; invokestatic; istore_1, maxStack 0->1, no StackMapTable");
+        CodeInfo ie2 = inspectCode(patched, "iEmpty2", "(II)V");
+        check(ie2.codeLen == 7 && ie2.maxStack == 2 && !ie2.hasSmt
+                && (ie2.codeRaw[0] & 0xFF) == 0x1B && (ie2.codeRaw[1] & 0xFF) == 0x1C
+                && (ie2.codeRaw[2] & 0xFF) == 0xB8 && (ie2.codeRaw[5] & 0xFF) == 0x3D,
+            "iEmpty2: iload_1; iload_2; invokestatic; istore_2, maxStack 0->2, no StackMapTable");
+        CodeInfo loopInfo = inspectCode(patched, "iLoop", "(I)I");
+        check(loopInfo.codeLen == loopCode.length + 5 && loopInfo.hasSmt && loopInfo.smtNumEntries == 2
+                && loopInfo.smtFirstDelta == 5,
+            "iLoop: +5 bytes, same 2 StackMapTable frames, frame 0 shifted to 5");
+        CodeInfo tryInfo = inspectCode(patched, "sTry", "(I)V");
+        check(tryInfo.exStartPcs.length == 1 && tryInfo.exStartPcs[0] == 5 && tryInfo.smtNumEntries == 1,
+            "sTry: try range starts at 5 (outside filter), 1 StackMapTable frame");
+        CodeInfo unInfo = inspectCode(patched, "iUninit", "(II)I");
+        check(unInfo.codeLen == uninitCode.length + 6 && unInfo.smtNumEntries == 3
+                && collectUninitOffsets(unInfo.smtRaw).equals(Arrays.asList(6, 6)),
+            "iUninit: +6 bytes, same 3 frames, tag-8 offsets shifted 0->6");
+
+        // Live execution assertions (filterArg0 returns a + 100; filterArg1 returns a * 10 + b + 1).
+        Class<?> loaded = defineIsolated(cls.replace('/', '.'), patched);
+        Object inst = loaded.getConstructor().newInstance();
+
+        Sink.reset();
+        loaded.getConstructor(int.class).newInstance(Integer.valueOf(7));
+        check(Sink.filter0Count == 1 && Sink.lastI0 == 107, "<init>(I)V filtered 7->107");
+
+        Sink.reset();
+        loaded.getMethod("sEmpty1", int.class).invoke(null, Integer.valueOf(3));
+        loaded.getMethod("sEmpty2", int.class, int.class).invoke(null, Integer.valueOf(3), Integer.valueOf(4));
+        loaded.getMethod("sStack1", int.class, int.class).invoke(null, Integer.valueOf(9), Integer.valueOf(4));
+        check(Sink.filter0Count == 1 && Sink.filter1Count == 2 && Sink.lastI0 == 9,
+            "static max_stack 0/1 methods filtered and preserved arg0");
+
+        Sink.reset();
+        loaded.getMethod("sUse1", int.class).invoke(null, Integer.valueOf(5));
+        check(Sink.filter0Count == 1 && Sink.lastI0 == 105, "sUse1 filtered 5->105");
+
+        Sink.reset();
+        loaded.getMethod("sUse2", int.class, int.class).invoke(null, Integer.valueOf(4), Integer.valueOf(2));
+        check(Sink.filter1Count == 1 && Sink.lastArg0 == 4 && Sink.lastArg1 == 43,
+            "sUse2 preserved arg0=4 and filtered arg1=4*10+2+1=43");
+
+        Sink.reset();
+        loaded.getMethod("iUse1", int.class).invoke(inst, Integer.valueOf(8));
+        check(Sink.filter0Count == 1 && Sink.lastI0 == 108, "iUse1 filtered 8->108");
+
+        Sink.reset();
+        loaded.getMethod("iUse2", int.class, int.class).invoke(inst, Integer.valueOf(6), Integer.valueOf(3));
+        check(Sink.filter1Count == 1 && Sink.lastArg0 == 6 && Sink.lastArg1 == 64,
+            "iUse2 preserved arg0=6 and filtered arg1=6*10+3+1=64");
+
+        Sink.reset();
+        loaded.getMethod("sChain", int.class, int.class).invoke(null, Integer.valueOf(2), Integer.valueOf(5));
+        check(Sink.filter0Count == 1 && Sink.filter1Count == 1 && Sink.lastArg0 == 102 && Sink.lastArg1 == 1026,
+            "sChain rewrote arg0 2->102 then arg1 102*10+5+1=1026");
+
+        Sink.reset();
+        loaded.getMethod("sFilterThenVeto", int.class).invoke(null, Integer.valueOf(5));
+        check(Sink.filter0Count == 1 && Sink.vetoCount == 1 && Sink.bodyCount == 0,
+            "sFilterThenVeto: filter 5->105 triggers veto >100");
+
+        Sink.reset();
+        loaded.getMethod("sVetoThenFilter", int.class).invoke(null, Integer.valueOf(5));
+        check(Sink.vetoCount == 1 && Sink.filter0Count == 1 && Sink.bodyCount == 1 && Sink.lastI0 == 105,
+            "sVetoThenFilter: raw 5 passes veto, filter runs 5->105");
+        Sink.reset();
+        loaded.getMethod("sVetoThenFilter", int.class).invoke(null, Integer.valueOf(200));
+        check(Sink.vetoCount == 1 && Sink.filter0Count == 0 && Sink.bodyCount == 0,
+            "sVetoThenFilter: raw 200 vetoed before filter runs");
+
+        Sink.reset();
+        Sink.filter0Delta = 4;
+        int loopRes = ((Integer) loaded.getMethod("iLoop", int.class).invoke(inst, Integer.valueOf(1))).intValue();
+        check(loopRes == 1 && Sink.filter0Count == 1,
+            "iLoop: filter ran once across 5 iterations (res=" + loopRes + ", calls=" + Sink.filter0Count + ")");
+
+        Sink.reset();
+        Sink.throwInHead = true;
+        boolean escaped = false;
+        try {
+            loaded.getMethod("sTry", int.class).invoke(null, Integer.valueOf(1));
+        } catch (InvocationTargetException ite) {
+            escaped = ite.getCause() instanceof IllegalStateException;
+        }
+        check(escaped && Sink.bodyCount == 0, "sTry: filter exception escapes try [0, 5) handler");
+
+        Sink.reset();
+        int uRes = ((Integer) loaded.getMethod("iUninit", int.class, int.class)
+            .invoke(inst, Integer.valueOf(3), Integer.valueOf(7))).intValue();
+        check(uRes == 38 && Sink.filter1Count == 1, "iUninit: returned filtered arg1=38");
+
+        Sink.reset();
+        int pRes = ((Integer) loaded.getMethod("sPin", int.class, String.class)
+            .invoke(null, Integer.valueOf(12), "x")).intValue();
+        check(pRes == 3 && Sink.filter0Count == 1 && Sink.tailCount == 1 && Sink.lastI6 == 112,
+            "sPin: TAIL after chop_frame sees filtered arg0=112");
+
+        // 3. u16 code-length boundary (65535 allowed, 65536 rejected).
+        MiniClassBuilder b65530 = new MiniClassBuilder(52, "com/marrow/hostcore/GenFilterBound30");
+        byte[] code65530 = new byte[65530];
+        code65530[65529] = (byte) 0xB1;
+        b65530.addMethod(ACC_PUBLIC | ACC_STATIC, "f", "(II)V", 0, 2, code65530, null, null, null);
+        final byte[] raw65530 = b65530.toBytes();
+        byte[] ok65535 = ClassFilePatcherV2.patch(raw65530, Collections.singletonList(
+            MethodHook.headFilterIntArg0("f", "(II)V", SINK, "filterArg0", "(I)I")));
+        check(ok65535 != null && inspectCode(ok65535, "f", "(II)V").codeLen == 65535,
+            "65530 + 5 = 65535 accepted");
+        verify25(ok65535, "GenFilterBound30 65535");
+        expectIae("65530 + 6 = 65536 rejected", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(raw65530, Collections.singletonList(
+                    MethodHook.headFilterIntArg1From01("f", "(II)V", SINK, "filterArg1", "(II)I")));
+            }
+        });
+        MiniClassBuilder b65531 = new MiniClassBuilder(52, "com/marrow/hostcore/GenFilterBound31");
+        byte[] code65531 = new byte[65531];
+        code65531[65530] = (byte) 0xB1;
+        b65531.addMethod(ACC_PUBLIC | ACC_STATIC, "f", "(I)V", 0, 1, code65531, null, null, null);
+        final byte[] raw65531 = b65531.toBytes();
+        expectIae("65531 + 5 = 65536 rejected", new Runnable() {
+            @Override public void run() {
+                ClassFilePatcherV2.patch(raw65531, Collections.singletonList(
+                    MethodHook.headFilterIntArg0("f", "(I)V", SINK, "filterArg0", "(I)I")));
+            }
+        });
+
+        // 4. Real minecraft-1.21.1-client.jar GlStateManager._glUseProgram & _glBindFramebuffer (read-only).
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism != null) {
+            Path jar21 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+            if (Files.isRegularFile(jar21)) {
+                try (JarFile jf = new JarFile(jar21.toFile())) {
+                    JarEntry je = jf.getJarEntry("com/mojang/blaze3d/platform/GlStateManager.class");
+                    check(je != null, "1.21.1 JAR contains GlStateManager.class");
+                    if (je != null) {
+                        ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
+                        try (InputStream in = jf.getInputStream(je)) {
+                            byte[] buf = new byte[4096];
+                            int n;
+                            while ((n = in.read(buf)) >= 0) {
+                                rawOut.write(buf, 0, n);
+                            }
+                        }
+                        byte[] gsmRaw = rawOut.toByteArray();
+                        CodeInfo useOrig = inspectCode(gsmRaw, "_glUseProgram", "(I)V");
+                        CodeInfo fboOrig = inspectCode(gsmRaw, "_glBindFramebuffer", "(II)V");
+                        byte[] gsmPatched = ClassFilePatcherV2.patch(gsmRaw, Arrays.asList(
+                            MethodHook.headFilterIntArg0("_glUseProgram", "(I)V", SINK, "filterArg0", "(I)I"),
+                            MethodHook.headFilterIntArg1From01("_glBindFramebuffer", "(II)V", SINK, "filterArg1", "(II)I")
+                        ));
+                        check(gsmPatched != null, "real 1.21.1 GlStateManager patched");
+                        CodeInfo useNew = inspectCode(gsmPatched, "_glUseProgram", "(I)V");
+                        CodeInfo fboNew = inspectCode(gsmPatched, "_glBindFramebuffer", "(II)V");
+                        check(useNew.codeLen == useOrig.codeLen + 5 && !useNew.hasSmt
+                                && (useNew.codeRaw[0] & 0xFF) == 0x1A && (useNew.codeRaw[4] & 0xFF) == 0x3B,
+                            "real GlStateManager._glUseProgram grew by 5 B with 0 StackMapTable");
+                        check(fboNew.codeLen == fboOrig.codeLen + 6 && !fboNew.hasSmt
+                                && (fboNew.codeRaw[0] & 0xFF) == 0x1A && (fboNew.codeRaw[1] & 0xFF) == 0x1B
+                                && (fboNew.codeRaw[5] & 0xFF) == 0x3C,
+                            "real GlStateManager._glBindFramebuffer grew by 6 B with 0 StackMapTable");
+                        verify25WithJarFallback(
+                            gsmPatched, "real 1.21.1 GlStateManager", jar21, prism.resolve("libraries"));
+                    }
+                }
+            }
+        }
+    }
+
+    private static void collectJars(Path root, List<URL> urls) throws IOException {
+        if (!Files.isDirectory(root)) {
+            return;
+        }
+        List<Path> found = new ArrayList<Path>();
+        try (java.util.stream.Stream<Path> st = Files.walk(root, 4)) {
+            java.util.Iterator<Path> it = st.iterator();
+            while (it.hasNext()) {
+                Path p = it.next();
+                if (Files.isRegularFile(p) && p.getFileName().toString().endsWith(".jar")) {
+                    found.add(p);
+                }
+            }
+        }
+        Collections.sort(found);
+        for (int i = 0; i < found.size(); i++) {
+            urls.add(found.get(i).toUri().toURL());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void verify25WithJarFallback(byte[] bytes, String label, Path jarPath, Path libsRoot)
+            throws Exception {
+        if (verifier25 == null) {
+            return;
+        }
+        List<URL> urls = new ArrayList<URL>();
+        urls.add(jarPath.toUri().toURL());
+        if (libsRoot != null) {
+            collectJars(libsRoot.resolve("org").resolve("joml"), urls);
+            collectJars(libsRoot.resolve("org").resolve("lwjgl"), urls);
+            collectJars(libsRoot.resolve("com").resolve("google").resolve("guava"), urls);
+        }
+        try (URLClassLoader jarCl = new URLClassLoader(urls.toArray(new URL[urls.size()]),
+                PatcherV2Test.class.getClassLoader())) {
+            Class<?> cfCls = Class.forName("java.lang.classfile.ClassFile");
+            Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+            Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+            Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+            Class<?> cdCls = Class.forName("java.lang.constant.ClassDesc");
+            Class<?> chiCls = Class.forName("java.lang.classfile.ClassHierarchyResolver$ClassHierarchyInfo");
+            Object resLoader = chrCls.getMethod("ofResourceParsing", ClassLoader.class).invoke(null, jarCl);
+            Object defRes = chrCls.getMethod("defaultResolver").invoke(null);
+            Object cdObject = cdCls.getMethod("of", String.class).invoke(null, "java.lang.Object");
+            final Object objInfo = chiCls.getMethod("ofClass", cdCls).invoke(null, cdObject);
+            Object fallback = Proxy.newProxyInstance(
+                chrCls.getClassLoader(),
+                new Class<?>[] { chrCls },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        return "getClassInfo".equals(method.getName()) ? objInfo : null;
+                    }
+                });
+            Object combined = chrCls.getMethod("orElse", chrCls).invoke(resLoader, defRes);
+            combined = chrCls.getMethod("orElse", chrCls).invoke(combined, fallback);
+            Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+            Object optArr = Array.newInstance(optCls, 1);
+            Array.set(optArr, 0, opt);
+            Object cf = cfCls.getMethod("of", optArr.getClass()).invoke(null, optArr);
+            List<VerifyError> errs = (List<VerifyError>) cfCls.getMethod("verify", byte[].class)
+                .invoke(cf, new Object[] { bytes });
+            verifiedCount++;
+            check(errs.isEmpty(), "ClassFile.verify(" + label + ")" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+        }
+    }
     private static int u32(byte[] b, int p) {
         return ((b[p] & 0xFF) << 24)
             | ((b[p + 1] & 0xFF) << 16)

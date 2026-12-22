@@ -18,7 +18,7 @@ import java.util.TreeMap;
  * Zero-dependency pure Java 8 JVMS-4.1 {@code .class} parser and bytecode patcher.
  *
  * <p>No ASM, no Mixin, and no JDK 22+ {@code java.lang.classfile} dependency.
- * Keeps {@link Point#HEAD} and {@link Point#HEAD_VETO} prologues strictly before
+ * Keeps {@link Point#HEAD}, {@link Point#HEAD_VETO}, and {@code HEAD_FILTER_*} prologues strictly before
  * the original entry label (length {@code P}) so branches, exception table ranges,
  * {@code LineNumberTable}, {@code LocalVariableTable}, {@code LocalVariableTypeTable},
  * and {@code StackMapTable} entries targeting {@code oldOffset == 0} remap to
@@ -73,7 +73,19 @@ public final class ClassFilePatcherV2 {
         TAIL,
         BEFORE_INVOKE,
         AFTER_INVOKE,
-        REDIRECT_INVOKE
+        REDIRECT_INVOKE,
+        /** Rewrites {@code arg0} ({@code I}) at method entry via a static {@code (I)I} helper. */
+        HEAD_FILTER_INT_ARG0,
+        /** Rewrites {@code arg1} ({@code I}) at method entry via a static {@code (II)I} helper taking {@code (arg0, arg1)}. */
+        HEAD_FILTER_INT_ARG1_FROM_01
+    }
+
+    private static boolean isHeadFilter(Point point) {
+        return point == Point.HEAD_FILTER_INT_ARG0 || point == Point.HEAD_FILTER_INT_ARG1_FROM_01;
+    }
+
+    private static boolean isHeadPoint(Point point) {
+        return point == Point.HEAD || point == Point.HEAD_VETO || isHeadFilter(point);
     }
 
     /** Argument pushed onto the operand stack before an injected helper call. */
@@ -452,9 +464,11 @@ public final class ClassFilePatcherV2 {
                     throw new IllegalArgumentException("null Arg at index " + i);
                 }
             }
-            if (point == Point.REDIRECT_INVOKE) {
+            if (point == Point.REDIRECT_INVOKE || isHeadFilter(point)) {
                 if (copy.length != 0) {
-                    throw new IllegalArgumentException("redirectInvoke does not accept explicit Arg entries");
+                    throw new IllegalArgumentException(
+                        (point == Point.REDIRECT_INVOKE ? "redirectInvoke" : point.name())
+                            + " does not accept explicit Arg entries");
                 }
             } else {
                 int argSlots = 0;
@@ -478,6 +492,25 @@ public final class ClassFilePatcherV2 {
                 if (vetoReturnTrue && !isIntCategoryDesc(methodRet)) {
                     throw new IllegalArgumentException(
                         "HEAD_VETO returnTrueOnVeto=true requires boolean/int-category method, got: " + methodRet);
+                }
+            } else if (point == Point.HEAD_FILTER_INT_ARG0) {
+                if (!methodDesc.startsWith("(I")) {
+                    throw new IllegalArgumentException(
+                        "HEAD_FILTER_INT_ARG0 requires first method parameter to be I, got: " + methodDesc);
+                }
+                if (!"(I)I".equals(targetDesc)) {
+                    throw new IllegalArgumentException(
+                        "HEAD_FILTER_INT_ARG0 helper must have descriptor (I)I, got: " + targetDesc);
+                }
+            } else if (point == Point.HEAD_FILTER_INT_ARG1_FROM_01) {
+                if (!methodDesc.startsWith("(II")) {
+                    throw new IllegalArgumentException(
+                        "HEAD_FILTER_INT_ARG1_FROM_01 requires first two method parameters to be II, got: "
+                            + methodDesc);
+                }
+                if (!"(II)I".equals(targetDesc)) {
+                    throw new IllegalArgumentException(
+                        "HEAD_FILTER_INT_ARG1_FROM_01 helper must have descriptor (II)I, got: " + targetDesc);
                 }
             }
             this.methodName = methodName;
@@ -566,6 +599,27 @@ public final class ClassFilePatcherV2 {
             return new MethodHook(m, d, Point.REDIRECT_INVOKE, mo, mn, md, false, 0, false, false, own, nm, ds);
         }
 
+        /**
+         * Inserts a branchless {@code HEAD} prologue that passes {@code arg0} (local slot {@code 0}
+         * for {@code static} methods, slot {@code 1} for instance methods) to a static {@code (I)I}
+         * helper and stores the returned {@code int} back into {@code arg0} before falling through.
+         */
+        public static MethodHook headFilterIntArg0(String m, String d, String own, String nm, String ds) {
+            return new MethodHook(
+                m, d, Point.HEAD_FILTER_INT_ARG0, null, null, null, false, 0, false, false, own, nm, ds);
+        }
+
+        /**
+         * Inserts a branchless {@code HEAD} prologue that passes {@code (arg0, arg1)} (local slots
+         * {@code 0, 1} for {@code static} methods, slots {@code 1, 2} for instance methods) to a
+         * static {@code (II)I} helper and stores the returned {@code int} back into {@code arg1}
+         * before falling through.
+         */
+        public static MethodHook headFilterIntArg1From01(String m, String d, String own, String nm, String ds) {
+            return new MethodHook(
+                m, d, Point.HEAD_FILTER_INT_ARG1_FROM_01, null, null, null, false, 0, false, false, own, nm, ds);
+        }
+
         int argStackSlots() {
             int sum = 0;
             for (Arg a : args) {
@@ -575,6 +629,12 @@ public final class ClassFilePatcherV2 {
         }
 
         int snippetStackDemand() {
+            if (point == Point.HEAD_FILTER_INT_ARG0) {
+                return 1;
+            }
+            if (point == Point.HEAD_FILTER_INT_ARG1_FROM_01) {
+                return 2;
+            }
             int argSlots = argStackSlots();
             int helperRetSlots = descriptorReturnSlots(targetDesc);
             int peak = Math.max(argSlots, helperRetSlots);
@@ -585,7 +645,35 @@ public final class ClassFilePatcherV2 {
             return peak;
         }
 
+        byte[] encodeHeadFilter(ConstantPool cp, boolean isStatic) {
+            int base = isStatic ? 0 : 1;
+            int mr = cp.addMethodref(targetOwner, targetName, targetDesc);
+            if (point == Point.HEAD_FILTER_INT_ARG0) {
+                return new byte[] {
+                    (byte) (0x1A + base),
+                    (byte) 0xB8,
+                    (byte) ((mr >>> 8) & 0xFF),
+                    (byte) (mr & 0xFF),
+                    (byte) (0x3B + base)
+                };
+            }
+            if (point == Point.HEAD_FILTER_INT_ARG1_FROM_01) {
+                return new byte[] {
+                    (byte) (0x1A + base),
+                    (byte) (0x1A + base + 1),
+                    (byte) 0xB8,
+                    (byte) ((mr >>> 8) & 0xFF),
+                    (byte) (mr & 0xFF),
+                    (byte) (0x3B + base + 1)
+                };
+            }
+            throw new IllegalStateException("not a head filter hook: " + point);
+        }
+
         byte[] encodeSnippet(ConstantPool cp) {
+            if (isHeadFilter(point)) {
+                throw new IllegalStateException("use encodeHeadFilter for " + point);
+            }
             ByteArrayOutputStream out = new ByteArrayOutputStream(24);
             for (Arg a : args) {
                 a.emit(out, cp);
@@ -931,15 +1019,16 @@ public final class ClassFilePatcherV2 {
         boolean anyModified = false;
         int headPeakStack = 0;
         int maxBodyExtraStack = 0;
-        int newMaxLocals = Math.max(maxLocals, entryParamSlots((methodFlags & ACC_STATIC) != 0, methodDesc));
+        boolean isStatic = (methodFlags & ACC_STATIC) != 0;
+        int newMaxLocals = Math.max(maxLocals, entryParamSlots(isStatic, methodDesc));
 
         for (MethodHook h : hooks) {
-            if (h.point == Point.HEAD || h.point == Point.HEAD_VETO) {
+            if (isHeadPoint(h.point)) {
                 if (headPrologue.isEmpty()) {
                     headPrologue = new ArrayList<byte[]>(2);
                     headIsVeto = new ArrayList<Boolean>(2);
                 }
-                headPrologue.add(h.encodeSnippet(cp));
+                headPrologue.add(isHeadFilter(h.point) ? h.encodeHeadFilter(cp, isStatic) : h.encodeSnippet(cp));
                 headIsVeto.add(Boolean.valueOf(h.point == Point.HEAD_VETO));
                 headPeakStack = Math.max(headPeakStack, h.snippetStackDemand());
                 newMaxLocals = updateMaxLocals(newMaxLocals, h.args);
@@ -952,7 +1041,7 @@ public final class ClassFilePatcherV2 {
             validPc[ins.oldPc] = true;
             Instr prevIns = i > 0 ? instrs.get(i - 1) : null;
             for (MethodHook h : hooks) {
-                if (h.point == Point.HEAD || h.point == Point.HEAD_VETO) {
+                if (isHeadPoint(h.point)) {
                     continue;
                 }
                 if (h.point == Point.TAIL && isReturn(ins.op)) {
@@ -1514,7 +1603,7 @@ public final class ClassFilePatcherV2 {
     }
 
     private static void writeSameFrame(DataOutputStream dos, int delta) throws IOException {
-        if (delta < 0 || delta > MAX_U2) {
+        if (delta < 0 || delta >= MAX_U2) {
             throw new IllegalArgumentException("invalid StackMapTable same_frame delta: " + delta);
         }
         if (delta <= 63) {
@@ -1647,8 +1736,11 @@ public final class ClassFilePatcherV2 {
 
             int oldOffset = (i == 0) ? oldDelta : (prevOld + oldDelta + 1);
             int newOffset = mapTargetPc(slotMap, validPc, oldOffset, codeLen);
+            if (newOffset < 0 || newOffset >= MAX_U2) {
+                throw new IllegalArgumentException("StackMapTable frame offset overflow: " + newOffset);
+            }
             int newDelta = (prevNew < 0) ? newOffset : (newOffset - prevNew - 1);
-            if (newDelta < 0 || newDelta > MAX_U2) {
+            if (newDelta < 0 || newDelta >= MAX_U2) {
                 throw new IllegalArgumentException("invalid remapped StackMapTable delta: " + newDelta);
             }
             prevOld = oldOffset;
@@ -1849,7 +1941,7 @@ public final class ClassFilePatcherV2 {
         }
         Map<Integer, List<Arg>> readsBySlot = new HashMap<Integer, List<Arg>>(8);
         for (MethodHook h : appliedBodyHooks) {
-            if (h.point == Point.HEAD || h.point == Point.HEAD_VETO || h.point == Point.REDIRECT_INVOKE) {
+            if (isHeadPoint(h.point) || h.point == Point.REDIRECT_INVOKE) {
                 continue;
             }
             for (Arg a : h.args) {
@@ -2099,8 +2191,11 @@ public final class ClassFilePatcherV2 {
 
             int oldOffset = (i == 0) ? oldDelta : (prevOld + oldDelta + 1);
             int newOffset = mapTargetPc(slotMap, validPc, oldOffset, codeLen);
+            if (newOffset < 0 || newOffset >= MAX_U2) {
+                throw new IllegalArgumentException("StackMapTable frame offset overflow: " + newOffset);
+            }
             int newDelta = (prevNew < 0) ? newOffset : (newOffset - prevNew - 1);
-            if (newDelta < 0 || newDelta > MAX_U2) {
+            if (newDelta < 0 || newDelta >= MAX_U2) {
                 throw new IllegalArgumentException("invalid remapped StackMapTable delta: " + newDelta);
             }
             prevOld = oldOffset;
@@ -2181,6 +2276,9 @@ public final class ClassFilePatcherV2 {
     private static void emitFrame(
             DataOutputStream dos, int delta,
             List<VerifType> prev, List<VerifType> cur, List<VerifType> stack) throws IOException {
+        if (delta < 0 || delta >= MAX_U2) {
+            throw new IllegalArgumentException("invalid StackMapTable frame delta: " + delta);
+        }
         boolean sameLocals = prev.equals(cur);
         if (sameLocals && stack.isEmpty()) {
             writeSameFrame(dos, delta);

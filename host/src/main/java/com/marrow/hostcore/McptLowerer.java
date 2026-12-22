@@ -660,7 +660,9 @@ public final class McptLowerer {
             for (int i = 0; i < prioritizedHooks.size(); i++) {
                 PrioritizedHook ph = prioritizedHooks.get(i);
                 Point pt = ph.hook.point;
-                if (pt == Point.HEAD || pt == Point.HEAD_VETO) {
+                if (pt == Point.HEAD || pt == Point.HEAD_VETO
+                        || pt == Point.HEAD_FILTER_INT_ARG0
+                        || pt == Point.HEAD_FILTER_INT_ARG1_FROM_01) {
                     Short cutoff = earliestRefVetoPrio.get(methodKey(ph.hook.methodName, ph.hook.methodDesc));
                     if (cutoff != null && ph.priority <= cutoff.shortValue()) {
                         outerHeadHooks.add(ph.hook);
@@ -4013,7 +4015,7 @@ public final class McptLowerer {
         }
 
         private static void writeSameLocals1Object(DataOutputStream dos, int delta, int classIdx) throws IOException {
-            if (delta < 0 || delta > MAX_U2) {
+            if (delta < 0 || delta >= MAX_U2) {
                 throw new IllegalArgumentException("invalid StackMapTable delta: " + delta);
             }
             if (delta <= 63) {
@@ -4093,8 +4095,11 @@ public final class McptLowerer {
 
                 int oldOffset = (i == 0) ? oldDelta : (prevOld + oldDelta + 1);
                 int newOffset = mapTargetPc(slotMap, validPc, oldOffset, codeLen);
+                if (newOffset < 0 || newOffset >= MAX_U2) {
+                    throw new IllegalArgumentException("StackMapTable frame offset overflow: " + newOffset);
+                }
                 int newDelta = (prevNew < 0) ? newOffset : (newOffset - prevNew - 1);
-                if (newDelta < 0 || newDelta > MAX_U2) {
+                if (newDelta < 0 || newDelta >= MAX_U2) {
                     throw new IllegalArgumentException("invalid remapped StackMapTable delta: " + newDelta);
                 }
                 prevOld = oldOffset;
