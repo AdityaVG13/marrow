@@ -1261,3 +1261,89 @@ test "inject_text routes qualified jei overlay search across mods and popovers" 
     let ev2: TextFieldEvent = draw_text_field(mut ctx, "jei.overlay.search", search_r, "Search...", 128u32)
     assert ev2.text == "oak_planks" && !ev2.changed && ev2.focused
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_reset_layer_zero_alloc(mut ctx: UiContext) {
+    reset_layer(mut ctx)
+}
+
+test "reset_layer unwinds leaked and overflowed layers with zero allocs" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+
+    // Resetting at root is a zero-alloc no-op.
+    hot_reset_layer_zero_alloc(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+
+    let r: marrow.Rect = marrow.rect(4.0f32, 4.0f32, 20.0f32, 20.0f32)
+
+    // 1. Leaked Popover + Tooltip + inner clip unwinds back to LAYER_BASE and root clip.
+    push_layer(mut ctx, LAYER_POPOVER)
+    rect_fill(mut ctx, r, 0x222222FFu32, 0u8)
+    let _inner_c: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 32.0f32, 32.0f32))
+    push_layer(mut ctx, LAYER_TOOLTIP)
+    assert current_layer(ctx) == LAYER_TOOLTIP
+    assert layer_depth(ctx) == 3u32
+
+    hot_reset_layer_zero_alloc(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+    assert ctx.layer_overflow == 0u16
+    assert ctx.current_clip == 0u8
+    assert ctx.clip_depth == 1u8
+    assert ctx.clip_rects_48.len() == 1u64
+    assert layer_inst_count(ctx, LAYER_POPOVER) == 1u32
+
+    rect_fill(mut ctx, r, 0x111111FFu32, 0u8)
+    assert layer_inst_count(ctx, LAYER_BASE) == 1u32
+
+    // 2. Leaked Bg + Popover + Drag preserves a pre-existing root-layer clip.
+    let outer_c: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 100.0f32, 100.0f32))
+    push_ui_layer(mut ctx, marrow.UiLayer.Bg)
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    let _pop_c: u8 = push_clip(mut ctx, marrow.rect(10.0f32, 10.0f32, 40.0f32, 40.0f32))
+    push_ui_layer(mut ctx, marrow.UiLayer.Drag)
+    assert current_layer(ctx) == LAYER_DRAG
+
+    hot_reset_layer_zero_alloc(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+    assert ctx.current_clip == outer_c
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_rects_48.len() == 2u64
+    pop_clip(mut ctx)
+    assert ctx.current_clip == 0u8
+    assert ctx.clip_depth == 1u8
+    assert ctx.clip_rects_48.len() == 1u64
+
+    // 3. Overflow past MAX_LAYER_DEPTH resets cleanly in zero heap allocations.
+    let i: u32 = 0u32
+    while i < 24u32 {
+        let target: u8 = if (i & 1u32) == 0u32 { LAYER_POPOVER } else { LAYER_BG }
+        push_layer(mut ctx, target)
+        i += 1u32
+    }
+    assert layer_depth(ctx) == MAX_LAYER_DEPTH.to_u32()
+    assert ctx.layer_overflow == 9u16
+
+    hot_reset_layer_zero_alloc(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+    assert ctx.layer_overflow == 0u16
+    assert ctx.current_clip == 0u8
+    assert ctx.clip_depth == 1u8
+    assert ctx.clip_rects_48.len() == 1u64
+
+    // Subsequent pop_layer / pop_clip remain safe no-ops, and push/pop work normally.
+    pop_layer(mut ctx)
+    pop_clip(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+    push_layer(mut ctx, LAYER_POPOVER)
+    assert current_layer(ctx) == LAYER_POPOVER && layer_depth(ctx) == 2u32
+    pop_layer(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE && layer_depth(ctx) == 1u32
+}

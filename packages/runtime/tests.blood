@@ -12309,3 +12309,179 @@ test "rt_combat_info_scoped_to_hook_combat_damage_and_damage_out" {
         }
     }
 }
+
+@derive(Copy)
+priv struct UiLayerLeakDynState {
+    pub slot_a: u32
+    pub slot_b: u32
+    pub trap_a: bool
+    pub seen_b_layer: u8
+    pub seen_b_depth: u32
+    pub b_calls: u32
+}
+
+priv layer UiLayerLeakDyn(sh: u64): ReloadDyn needs { RtC } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: UiLayerLeakDynState = std.hot.box_take<UiLayerLeakDynState>(sh)
+        let ok: bool = slot == st.slot_a || slot == st.slot_b
+        std.hot.box_put<UiLayerLeakDynState>(sh, move st)
+        if ok { 1i32 } else { 0i32 }
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: UiLayerLeakDynState = std.hot.box_take<UiLayerLeakDynState>(sh)
+        let is_a: bool = slot == st.slot_a
+        let is_b: bool = slot == st.slot_b
+        let do_trap: bool = st.trap_a
+        std.hot.box_put<UiLayerLeakDynState>(sh, move st)
+
+        let uh: u64 = ui_handle()
+        if is_a && uh != 0u64 {
+            let ctx_a: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ui.push_ui_layer(mut ctx_a, marrow.UiLayer.Popover)
+            ui.rect_fill(mut ctx_a, marrow.rect(0.0f32, 0.0f32, 8.0f32, 8.0f32), 0xAA0000FFu32, 0u8)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_a)
+            if do_trap {
+                mock_write_trap(mut trap_out, "simulated mod A trap mid-layer")
+            }
+        } else if is_b && uh != 0u64 {
+            let ctx_b: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let cur_l: u8 = ui.current_layer(ctx_b)
+            let cur_d: u32 = ui.layer_depth(ctx_b)
+            ui.rect_fill(mut ctx_b, marrow.rect(12.0f32, 0.0f32, 8.0f32, 8.0f32), 0x00AA00FFu32, 0u8)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_b)
+
+            let st2: UiLayerLeakDynState = std.hot.box_take<UiLayerLeakDynState>(sh)
+            st2.seen_b_layer = cur_l
+            st2.seen_b_depth = cur_d
+            st2.b_calls += 1u32
+            std.hot.box_put<UiLayerLeakDynState>(sh, move st2)
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+test "rt_clear_dynamic_mod_context_unwinds_leaked_ui_layer" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { LiveGlDispatch } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            // Safe no-op when no UiContext handle is active.
+            assert ui_handle() == 0u64
+            clear_dynamic_mod_context(wire.HOOK_HUD_2D)
+
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let uh: u64 = ui_handle()
+            assert uh != 0u64
+
+            // 1. Direct clear_dynamic_mod_context resets leaked layer on HUD and non-HUD hooks.
+            let ctx0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ui.begin_frame_logical(mut ctx0, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.set_owner_mod(mut ctx0, "leaker")
+            ui.push_ui_layer(mut ctx0, marrow.UiLayer.Popover)
+            std.hot.box_put<ui.UiContext>(uh, move ctx0)
+
+            clear_dynamic_mod_context(wire.HOOK_HUD_2D)
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx1.owner_mod == ""
+            assert ui.current_layer(ctx1) == ui.LAYER_BASE
+            assert ui.layer_depth(ctx1) == 1u32
+            ui.push_ui_layer(mut ctx1, marrow.UiLayer.Bg)
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+
+            clear_dynamic_mod_context(wire.HOOK_CLIENT_TICK)
+            let ctx2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ui.current_layer(ctx2) == ui.LAYER_BASE
+            assert ui.layer_depth(ctx2) == 1u32
+            std.hot.box_put<ui.UiContext>(uh, move ctx2)
+
+            // 2. Mod A leaks Popover (both normal return and trap); mod B still sees LAYER_BASE.
+            let slot_a: u32 = BUILTIN_MOD_COUNT
+            let slot_b: u32 = BUILTIN_MOD_COUNT + 1u32
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot_b + 1u32).to_u64())
+            while c0.agent.mod_ids.len() <= slot_b.to_u64() {
+                c0.agent.mod_ids.push("mod_${c0.agent.mod_ids.len()}")
+            }
+            c0.mod_count = slot_b + 1u32
+            c0.agent.mod_ids[slot_a.to_u64()] = "mod_a"
+            c0.agent.mod_ids[slot_b.to_u64()] = "mod_b"
+            c0.dyn_hooks[slot_a.to_u64()] = wire.HOOK_HUD_2D
+            c0.dyn_hooks[slot_b.to_u64()] = wire.HOOK_HUD_2D
+            c0.agent.mod_enabled[slot_a.to_u64()] = true
+            c0.agent.mod_enabled[slot_b.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new<UiLayerLeakDynState>(UiLayerLeakDynState {
+                slot_a: slot_a,
+                slot_b: slot_b,
+                trap_a: false,
+                seen_b_layer: 255u8,
+                seen_b_depth: 0u32,
+                b_calls: 0u32,
+            })
+            defer {
+                let _drop: UiLayerLeakDynState = std.hot.box_take<UiLayerLeakDynState>(sh)
+            }
+
+            let c_run: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            provide { UiLayerLeakDyn(sh) } {
+                let _f1: u32 = dispatch_dynamic_mods_with(mut c_run, f_addr, wire.HOOK_HUD_2D)
+            }
+            let st1: UiLayerLeakDynState = std.hot.box_take<UiLayerLeakDynState>(sh)
+            assert st1.b_calls == 1u32
+            assert st1.seen_b_layer == ui.LAYER_BASE
+            assert st1.seen_b_depth == 1u32
+            st1.trap_a = true
+            st1.seen_b_layer = 255u8
+            st1.seen_b_depth = 0u32
+            std.hot.box_put<UiLayerLeakDynState>(sh, move st1)
+
+            provide { UiLayerLeakDyn(sh) } {
+                let _f2: u32 = dispatch_dynamic_mods_with(mut c_run, f_addr, wire.HOOK_HUD_2D)
+            }
+            std.hot.box_put<RuntimeCore>(ch, move c_run)
+
+            let st2: UiLayerLeakDynState = std.hot.box_take<UiLayerLeakDynState>(sh)
+            assert st2.b_calls == 2u32
+            assert st2.seen_b_layer == ui.LAYER_BASE
+            assert st2.seen_b_depth == 1u32
+            std.hot.box_put<UiLayerLeakDynState>(sh, move st2)
+
+            let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ui.current_layer(ctx_end) == ui.LAYER_BASE
+            assert ui.layer_depth(ctx_end) == 1u32
+            assert ui.layer_inst_count(ctx_end, ui.LAYER_POPOVER) == 2u32
+            assert ui.layer_inst_count(ctx_end, ui.LAYER_BASE) == 2u32
+            std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+        }
+    }
+}
