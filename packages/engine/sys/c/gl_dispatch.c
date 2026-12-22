@@ -112,6 +112,7 @@ _Static_assert(
 #define GL_TEXTURE_WRAP_T 0x2803u
 #define GL_TEXTURE_BASE_LEVEL 0x813Cu
 #define GL_TEXTURE_MAX_LEVEL 0x813Du
+#define GL_TEXTURE_RED_TYPE 0x8C10u
 #define GL_TEXTURE_BORDER_COLOR 0x1004u
 #define GL_TEXTURE_COMPARE_MODE 0x884Cu
 #define GL_TEXTURE_COMPARE_FUNC 0x884Du
@@ -323,6 +324,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *BindTexture)(GLenum, GLuint);
     void (MSYS_GLAPI *TexParameteri)(GLenum, GLenum, GLint);
     void (MSYS_GLAPI *TexParameterfv)(GLenum, GLenum, const GLfloat *);
+    void (MSYS_GLAPI *GetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint *);
     void (MSYS_GLAPI *TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
     void (MSYS_GLAPI *TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
     void (MSYS_GLAPI *TexImage3D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
@@ -1991,6 +1993,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(BindTexture);
     LOAD_GL(TexParameteri);
     LOAD_GL(TexParameterfv);
+    LOAD_GL(GetTexLevelParameteriv);
     LOAD_GL(TexImage2D);
     LOAD_GL(TexSubImage2D);
     LOAD_GL(TexImage3D);
@@ -3464,6 +3467,21 @@ uint32_t msys_gl_create_depth_tex2d(int32_t w, int32_t h, uint32_t internal_fmt,
     return (uint32_t)tex;
 }
 
+static int msys_gl_bound_tex2d_is_integer(void) {
+    if (g_gl.gl_major < 3) {
+        return 0;
+    }
+    if (!g_gl.GetTexLevelParameteriv) {
+        return 1;
+    }
+    GLint red_type = GL_NONE;
+    g_gl.GetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_RED_TYPE, &red_type);
+    if (msys_gl_take_error() != GL_NO_ERROR) {
+        return 1;
+    }
+    return (red_type == (GLint)GL_INT || red_type == (GLint)GL_UNSIGNED_INT) ? 1 : 0;
+}
+
 int32_t msys_gl_generate_mipmap_2d(uint32_t tex) {
     if (!g_gl.ready || tex == 0u || !g_gl.GetError || !g_gl.BindTexture || !g_gl.GenerateMipmap) {
         return -1;
@@ -3481,6 +3499,10 @@ int32_t msys_gl_generate_mipmap_2d(uint32_t tex) {
     if (err == GL_NO_ERROR && g_gl.TexParameteri) {
         g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
         err = msys_gl_take_error();
+        if (err == GL_NO_ERROR && !msys_gl_bound_tex2d_is_integer()) {
+            g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            err = msys_gl_take_error();
+        }
     }
     if (err == GL_NO_ERROR) {
         g_gl.GenerateMipmap(GL_TEXTURE_2D);

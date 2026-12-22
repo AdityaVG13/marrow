@@ -154,6 +154,9 @@ public final class MinecraftAdapter17 implements
     public static final int MOVE_ATTACK = 1 << 11;
     public static final int MOVE_USE = 1 << 12;
     public static final int MOVE_SET_ANGLES = 1 << 13;
+    private static final int GLFW_KEY_E = 69;
+    private static final int DIK_ESCAPE = 0x01;
+    private static final int DIK_E = 0x12;
 
     private static final int FACE_NONE = 0xFF;
     private static final int INTERACT_FLAG_SNEAKING = 1 << 0;
@@ -449,6 +452,8 @@ public final class MinecraftAdapter17 implements
     private boolean virtualInputActive;
     private boolean prevBotAtk;
     private boolean prevBotUse;
+    private boolean prevSynthKeyE;
+    private boolean prevSynthKeyEsc;
     private boolean camOverrideApplied;
     private Object camOverrideEntity;
     private double savedCamX;
@@ -756,6 +761,11 @@ public final class MinecraftAdapter17 implements
         creativeTabsSyncedWorld = null;
         clientThread = null;
         pendingClientOutFlags.set(0);
+        virtualInputActive = false;
+        prevBotAtk = false;
+        prevBotUse = false;
+        prevSynthKeyE = false;
+        prevSynthKeyEsc = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
         activeScreenId = 0;
@@ -807,6 +817,7 @@ public final class MinecraftAdapter17 implements
         }
         this.clientThread = Thread.currentThread();
         this.mc = mcInst;
+        rt.setClientInstance(mcInst);
         ClassLoader cl = mcInst.getClass().getClassLoader();
         this.loader = cl;
         SymHandles sh = ensureHandles(cl);
@@ -852,10 +863,14 @@ public final class MinecraftAdapter17 implements
         rt.flushRenderToHostFrame();
 
         // Explicit gl_loader = 0L: gl_dispatch.c resolves wgl/glX/dlsym directly on 1.7.10.
+        boolean justInitialized = false;
         synchronized (initLock) {
             if (rt.backend().isBound() && !rt.isInitialized()) {
-                rt.init(0L);
+                justInitialized = rt.init(0L);
             }
+        }
+        if (justInitialized) {
+            rt.setClientInstance(mcInst);
         }
         syncBridgeState();
         lastFrameNs = System.nanoTime();
@@ -880,8 +895,12 @@ public final class MinecraftAdapter17 implements
         int queued = pendingClientOutFlags.getAndSet(0);
         int out = pending | queued | rt.onClientTick(mcInst, HostAbi.MC_1_7_10) | consumeFrameOut();
         applyOut(out);
-        if (virtualInputActive && (out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
-            releaseVirtualInput();
+        if ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
+            if (virtualInputActive) {
+                releaseVirtualInput();
+            }
+            prevSynthKeyE = false;
+            prevSynthKeyEsc = false;
         }
     }
 
@@ -898,6 +917,11 @@ public final class MinecraftAdapter17 implements
         rt.hostFrame().putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
         clientThread = null;
         pendingClientOutFlags.set(0);
+        virtualInputActive = false;
+        prevBotAtk = false;
+        prevBotUse = false;
+        prevSynthKeyE = false;
+        prevSynthKeyEsc = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
         activeScreenId = 0;
@@ -945,6 +969,10 @@ public final class MinecraftAdapter17 implements
         }
         Object activeMc = mcInst != null ? mcInst : mc;
         extractTarget(activeMc, null);
+        Object curScr = (activeMc != null && this.h != null) ? readObjField(this.h.mcCurrentScreen, activeMc) : null;
+        rt.hostFrame().putInt(
+            HostAbi.HF_MC_SCREEN_OPEN,
+            ((curScr != null && curScr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
         syncShaderEnvironment(activeMc, pt >= 0.0f ? pt : 0.0f);
         // HostCoreRuntime.onFrameBegin resets the per-frame wheel latch, flushes input/render,
         // dispatches HOOK_FRAME_BEGIN, syncs client outputs, and drains client commands
@@ -1030,7 +1058,9 @@ public final class MinecraftAdapter17 implements
         rt.renderFrameSync().setPartialTick(pt);
         rt.hostFrame().putFloat(HostAbi.HF_PARTIAL_TICK, pt);
         Object scr = readObjField(h.mcCurrentScreen, mc);
-        rt.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, (scr != null && scr != cursorScreen) ? 1 : 0);
+        rt.hostFrame().putInt(
+            HostAbi.HF_MC_SCREEN_OPEN,
+            ((scr != null && scr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
         sampleKeyboardEventChar();
     }
 
@@ -1634,7 +1664,9 @@ public final class MinecraftAdapter17 implements
             }
 
             Object scr = readObjField(h.mcCurrentScreen, inst);
-            rt.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, (scr != null && scr != cursorScreen) ? 1 : 0);
+            rt.hostFrame().putInt(
+                HostAbi.HF_MC_SCREEN_OPEN,
+                ((scr != null && scr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
         }
 
         int terrainTex = explicitTerrainAtlasTexId >= 0
@@ -2400,6 +2432,8 @@ public final class MinecraftAdapter17 implements
             if (virtualInputActive) {
                 releaseVirtualInput();
             }
+            prevSynthKeyE = false;
+            prevSynthKeyEsc = false;
             lastMoveFlags = 0;
             return;
         }
@@ -2453,6 +2487,69 @@ public final class MinecraftAdapter17 implements
                 break;
             }
         }
+        boolean synthE = synthKey(GLFW_KEY_E);
+        boolean synthEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+        if (synthE && !prevSynthKeyE) {
+            dispatchSyntheticKeyTap(GLFW_KEY_E, pl);
+        }
+        if (synthEsc && !prevSynthKeyEsc) {
+            dispatchSyntheticKeyTap(InputDpiNormalizer.KEY_ESCAPE, pl);
+        }
+        prevSynthKeyE = synthE;
+        prevSynthKeyEsc = synthEsc;
+    }
+
+    private void dispatchSyntheticKeyTap(int glfw, Object pl) {
+        Object inst = mc;
+        SymHandles sh = this.h;
+        if (inst == null || sh == null) {
+            return;
+        }
+        Object cur = readObjField(sh.mcCurrentScreen, inst);
+        if (glfw == GLFW_KEY_E) {
+            int invCode = DIK_E;
+            Object opt = readObjField(sh.mcGameSettings, inst);
+            if (opt != null && sh.optKeyInventory != null && sh.kbGetKeyCode != null) {
+                Object kb = readObjField(sh.optKeyInventory, opt);
+                int bound = invokeInt0(sh.kbGetKeyCode, kb, DIK_E);
+                if (bound > 0) {
+                    invCode = bound;
+                }
+            }
+            if (cur != null && cur != cursorScreen) {
+                if (sh.guiKeyTyped != null) {
+                    try {
+                        sh.guiKeyTyped.invoke(cur, 'e', invCode);
+                    } catch (Throwable t) {
+                        reportInvokeErrorOnce("guiKeyTyped.e", t);
+                    }
+                }
+            } else if (cur == null && pl != null && sh.kbOnTick != null) {
+                try {
+                    if (sh.kbSetState != null) {
+                        sh.kbSetState.invoke(invCode, true);
+                    }
+                    sh.kbOnTick.invoke(invCode);
+                    if (sh.kbSetState != null) {
+                        sh.kbSetState.invoke(invCode, false);
+                    }
+                } catch (Throwable t) {
+                    reportInvokeErrorOnce("kbOnTick.inventory", t);
+                }
+            }
+        } else if (glfw == InputDpiNormalizer.KEY_ESCAPE) {
+            if (cur != null && cur != cursorScreen) {
+                if (sh.guiKeyTyped != null) {
+                    try {
+                        sh.guiKeyTyped.invoke(cur, '\0', DIK_ESCAPE);
+                    } catch (Throwable t) {
+                        reportInvokeErrorOnce("guiKeyTyped.esc", t);
+                    }
+                }
+            } else if (cur == null && pl != null && sh.mcDisplayInGameMenu != null) {
+                invokeVoid0(sh.mcDisplayInGameMenu, inst, "mcDisplayInGameMenu");
+            }
+        }
     }
 
     private void setBotKeys(int mask, Object pl) {
@@ -2486,6 +2583,8 @@ public final class MinecraftAdapter17 implements
 
     private void releaseVirtualInput() {
         virtualInputActive = false;
+        prevSynthKeyE = false;
+        prevSynthKeyEsc = false;
         setBotKeys(0, null);
         OffHeapRegion frame = rt.hostFrame();
         for (int i = 0; i < 8; i++) {
@@ -5597,8 +5696,13 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public void onValidatedInventoryCommand(ValidatedCommand cmd) {
+        onApplyInventoryCommand(cmd);
+    }
+
+    @Override
+    public boolean onApplyInventoryCommand(ValidatedCommand cmd) {
         if (cmd == null || !cmd.isAccepted()) {
-            return;
+            return false;
         }
         long targetPid = cmd.playerEntityId();
         Object player = trackedPlayers.get(Long.valueOf(targetPid));
@@ -5610,7 +5714,7 @@ public final class MinecraftAdapter17 implements
         }
         if (player == null) {
             diag.warn("MC17_INV_PLAYER_MISS", "No tracked EntityPlayerMP for entityId=" + targetPid);
-            return;
+            return false;
         }
         SymHandles sh = ensureHandles(player.getClass().getClassLoader());
         Object stack = null;
@@ -5621,7 +5725,7 @@ public final class MinecraftAdapter17 implements
                     "MC17_INV_DECODE_FAIL",
                     "Refusing inventory mutation opcode=" + cmd.opcode()
                         + " player=" + targetPid + " metaId=" + cmd.metaId());
-                return;
+                return false;
             }
         }
         Object inv = readObjField(sh.playerInventory, player);
@@ -5630,7 +5734,7 @@ public final class MinecraftAdapter17 implements
         if (op == HostAbi.CMD_SET_PLAYER_SLOT) {
             int slot = cmd.slot();
             if (inv == null) {
-                return;
+                return false;
             }
             if (slot >= 0 && slot < 36) {
                 Object[] main = asObjectArray(readObjField(sh.invMain, inv));
@@ -5651,17 +5755,23 @@ public final class MinecraftAdapter17 implements
             if (mutated) {
                 markPlayerInventoryChanged(sh, player, inv, false);
                 if (targetPid == localPlayerEntityId) {
+                    rt.playerInvSync().applyCommandToMirror(cmd);
                     mirrorLocalPlayerInventory(rt.playerInvSync(), targetPid);
                 }
             }
         } else if (op == HostAbi.CMD_SET_CARRIED) {
             if (inv != null && sh.invCarriedSet != null) {
-                writeObjField(sh.invCarriedSet, inv, stack);
-                mutated = true;
+                try {
+                    sh.invCarriedSet.invoke(inv, stack);
+                    mutated = true;
+                } catch (Throwable t) {
+                    reportInvokeErrorOnce("invCarriedSet", t);
+                }
             }
             if (mutated) {
                 markPlayerInventoryChanged(sh, player, inv, true);
                 if (targetPid == localPlayerEntityId) {
+                    rt.playerInvSync().applyCommandToMirror(cmd);
                     mirrorLocalPlayerInventory(rt.playerInvSync(), targetPid);
                 }
             }
@@ -5669,6 +5779,7 @@ public final class MinecraftAdapter17 implements
             if (stack != null && sh.playerDropItem != null) {
                 try {
                     sh.playerDropItem.invoke(player, stack, false);
+                    mutated = true;
                 } catch (Throwable t) {
                     reportInvokeErrorOnce("playerDropItem", t);
                 }
@@ -5676,6 +5787,7 @@ public final class MinecraftAdapter17 implements
                 logOnce("playerDropItem", "EntityPlayer.dropPlayerItemWithRandomChoice not mapped in SymbolTable");
             }
         }
+        return mutated;
     }
 
     private Object findOnlinePlayerById(Object server, long entityId) {
@@ -7134,7 +7246,8 @@ public final class MinecraftAdapter17 implements
         MethodHandle mcDisplayWidth, mcDisplayHeight, mcTheWorld, mcThePlayer, mcRenderViewEntity;
         MethodHandle mcCurrentScreen, mcEntityRenderer, mcRenderGlobal, mcGameSettings, mcTimer, mcFramebuffer;
         MethodHandle mcInGameHasFocus, mcTextureMapBlocks, mcDefaultResourcePacks, mcResourceManager;
-        MethodHandle mcShutdown, mcSetFocus, mcSetNoFocus, mcDisplayScreen, mcClickMouse, mcRightClick;
+        MethodHandle mcShutdown, mcSetFocus, mcSetNoFocus, mcDisplayScreen, mcDisplayInGameMenu, mcClickMouse, mcRightClick;
+        MethodHandle guiKeyTyped;
         MethodHandle mcGetIntegratedServer, mcGetMinecraft, mcTheMinecraft;
         MethodHandle rgMarkRangeForUpdate, rmReloadResourcePack, rmRegisterReloadListener;
         MethodHandle resLocGetDomain, resLocGetPath, absPackReadMetadata;
@@ -7147,9 +7260,9 @@ public final class MinecraftAdapter17 implements
         MethodHandle erGetNightVisionBrightness;
         MethodHandle texGetGlId, texGlIdField;
 
-        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance;
+        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance, optKeyInventory;
         final MethodHandle[] botKeyGetters = new MethodHandle[BOT_KEY_FIELDS.length];
-        MethodHandle kbPressedSet, kbUnpressAll;
+        MethodHandle kbPressedSet, kbUnpressAll, kbSetState, kbOnTick, kbGetKeyCode;
 
         MethodHandle blockRegistryGet, itemRegistryGet;
         MethodHandle regAddObject, regGetObject, regGetObjectById, regContainsKey, regContainsId, regGetNameForObject;
@@ -7262,6 +7375,8 @@ public final class MinecraftAdapter17 implements
             mcSetFocus = method(cl, MC_MINECRAFT, "setIngameFocus", "()V", false);
             mcSetNoFocus = method(cl, MC_MINECRAFT, "setIngameNotInFocus", "()V", false);
             mcDisplayScreen = method(cl, MC_MINECRAFT, "displayGuiScreen", "(L" + MC_GUI_SCREEN + ";)V", false);
+            mcDisplayInGameMenu = method(cl, MC_MINECRAFT, "displayInGameMenu", "()V", false);
+            guiKeyTyped = method(cl, MC_GUI_SCREEN, "keyTyped", "(CI)V", false);
             mcClickMouse = method(cl, MC_MINECRAFT, "func_147116_af", "()V", false);
             mcRightClick = method(cl, MC_MINECRAFT, "func_147121_ag", "()V", false);
             mcGetIntegratedServer = method(
@@ -7325,11 +7440,15 @@ public final class MinecraftAdapter17 implements
             optFov = fieldGet(cl, MC_GAME_SETTINGS, "fovSetting", false);
             optGuiScale = fieldGet(cl, MC_GAME_SETTINGS, "guiScale", false);
             optRenderDistance = fieldGet(cl, MC_GAME_SETTINGS, "renderDistanceChunks", false);
+            optKeyInventory = fieldGet(cl, MC_GAME_SETTINGS, "keyBindInventory", false);
             for (int i = 0; i < BOT_KEY_FIELDS.length; i++) {
                 botKeyGetters[i] = fieldGet(cl, MC_GAME_SETTINGS, BOT_KEY_FIELDS[i], false);
             }
             kbPressedSet = fieldSet(cl, MC_KEY_BINDING, "pressed", false);
             kbUnpressAll = method(cl, MC_KEY_BINDING, "unPressAllKeys", "()V", true);
+            kbSetState = method(cl, MC_KEY_BINDING, "setKeyBindState", "(IZ)V", true);
+            kbOnTick = method(cl, MC_KEY_BINDING, "onTick", "(I)V", true);
+            kbGetKeyCode = method(cl, MC_KEY_BINDING, "getKeyCode", "()I", false);
 
             blockRegistryGet = fieldGet(cl, MC_BLOCK, "blockRegistry", true);
             itemRegistryGet = fieldGet(cl, MC_ITEM, "itemRegistry", true);

@@ -2828,3 +2828,233 @@ test "PassGraphRuntime feedback-avoided copy-back, surviving-side mipmaps, and c
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pgr_t_zero_alloc_msfu_and_builtins_probe(raw: [u8]) -> i32 {
+    let .Some((f, dim_id)) = parse_msfu_uniforms(raw) else {
+        return -999i32
+    }
+    let bi: glsl.ExprBuiltins = build_expr_builtins(f)
+    bi.dimensionId + dim_id + bi.moonPhase + bi.heldItemId + bi.heldBlockLightValue2
+}
+
+test "parse_msfu_uniforms round-trip, rejections, 896B std140 invariance, and build_expr_builtins forwarding" {
+    // Verify MSFU layout constants match ShaderGbufferBridge.ShaderFrameUniforms.
+    assert MSFU_MAGIC == 0x4D534655u32
+    assert MSFU_VERSION == 1u16
+    assert MSFU_FIELD_COUNT == 53u16
+    assert MSFU_HEADER_BYTES == 16u64
+    assert MSFU_EXT_BYTES == 80u64
+    assert MSFU_TOTAL_BYTES == 992u64
+    assert MSFU_OFF_STD_UBO == 16u64
+    assert MSFU_OFF_EXT_BASE == 912u64
+    assert MSFU_OFF_EXT_CAMERA_POS_F64 == 912u64
+    assert MSFU_OFF_EXT_PREV_CAMERA_POS_F64 == 936u64
+    assert MSFU_OFF_EXT_SCREEN_BRIGHTNESS == 960u64
+    assert MSFU_OFF_EXT_HELD_ITEM_ID == 964u64
+    assert MSFU_OFF_EXT_HELD_BLOCK_LIGHT == 968u64
+    assert MSFU_OFF_EXT_HELD_ITEM_ID_2 == 972u64
+    assert MSFU_OFF_EXT_HELD_BLOCK_LIGHT_2 == 976u64
+    assert MSFU_OFF_EXT_MOON_PHASE == 980u64
+    assert MSFU_OFF_EXT_DIMENSION_ID == 984u64
+    assert MSFU_OFF_EXT_PAD0 == 988u64
+    assert STD_UNIFORM_UBO_BYTES == 896u64
+
+    // Verify sensible defaults on StdUniformFrame and invariance of the 896-byte std140 payload.
+    let f0: StdUniformFrame = StdUniformFrame.defaults()
+    assert f0.screen_brightness == 0.5f32
+    assert f0.held_item_id == 0i32 && f0.held_block_light_value == 0i32
+    assert f0.held_item_id2 == 0i32 && f0.held_block_light_value2 == 0i32
+    assert f0.thunder_strength == 0.0f32
+    assert f0.moon_phase == -1i32 && f0.dimension_id == 0i32
+    assert f0.center_depth_smooth == 1.0f32
+    assert f0.camera_position_f64[0] == 0.0f64 && f0.previous_camera_position_f64[2] == 0.0f64
+
+    let f_ext: StdUniformFrame = StdUniformFrame.defaults()
+    f_ext.screen_brightness = 0.9f32
+    f_ext.held_item_id = 50i32
+    f_ext.held_block_light_value = 14i32
+    f_ext.held_item_id2 = 89i32
+    f_ext.held_block_light_value2 = 15i32
+    f_ext.thunder_strength = 0.75f32
+    f_ext.moon_phase = 5i32
+    f_ext.dimension_id = -1i32
+    f_ext.camera_position_f64 = [123456.789f64, 64.5f64, -987654.321f64]
+    f_ext.previous_camera_position_f64 = [123456.0f64, 64.0f64, -987654.0f64]
+
+    let ubo0: [u8; 896] = [0xAAu8; 896]
+    let ubo1: [u8; 896] = [0x55u8; 896]
+    assert pack_std_uniform_frame_std140(f0, mut ubo0)
+    assert pack_std_uniform_frame_std140(f_ext, mut ubo1)
+    let bi_idx: u64 = 0u64
+    while bi_idx < 896u64 {
+        assert ubo0[bi_idx] == ubo1[bi_idx]
+        bi_idx += 1u64
+    }
+
+    // Build a canonical 992-byte MSFU v1 packet matching ShaderGbufferBridge.serializeToLittleEndian.
+    let src_frame: StdUniformFrame = StdUniformFrame.defaults()
+    src_frame.world_time = 15000i32
+    src_frame.world_day = 11i32
+    src_frame.rain_strength = 0.6f32
+    src_frame.blindness = 0.35f32
+    src_frame.darkness_factor = 0.25f32
+    src_frame.center_depth_smooth = 0.625f32
+    src_frame.fog_color = math.v3(0.2f32, 0.3f32, 0.4f32)
+    src_frame.sky_color = math.v3(0.5f32, 0.6f32, 0.7f32)
+
+    let pkt: [u8; 992] = [0u8; 992]
+    wire.put_u32_le(mut pkt, MSFU_OFF_MAGIC, MSFU_MAGIC)
+    assert pkt[0] == 0x55u8 && pkt[1] == 0x46u8 && pkt[2] == 0x53u8 && pkt[3] == 0x4Du8
+    wire.put_u16_le(mut pkt, MSFU_OFF_VERSION, MSFU_VERSION)
+    wire.put_u16_le(mut pkt, MSFU_OFF_FIELD_COUNT, MSFU_FIELD_COUNT)
+    wire.put_u32_le(mut pkt, MSFU_OFF_TOTAL_BYTES, MSFU_TOTAL_BYTES.to_u32())
+    wire.put_u32_le(mut pkt, MSFU_OFF_FLAGS, MSFU_FLAG_HAS_PREVIOUS)
+    assert pack_std_uniform_frame_std140(src_frame, mut pkt[MSFU_OFF_STD_UBO..MSFU_OFF_EXT_BASE])
+
+    let cam_x: f64 = 1_234_567.89012345f64
+    let cam_y: f64 = 72.3456789012f64
+    let cam_z: f64 = -9_876_543.21098765f64
+    let pcam_x: f64 = 1_234_567.25f64
+    let pcam_y: f64 = 72.125f64
+    let pcam_z: f64 = -9_876_543.0f64
+    wire.put_f64_le(mut pkt, MSFU_OFF_EXT_CAMERA_POS_F64, cam_x)
+    wire.put_f64_le(mut pkt, MSFU_OFF_EXT_CAMERA_POS_F64 + 8u64, cam_y)
+    wire.put_f64_le(mut pkt, MSFU_OFF_EXT_CAMERA_POS_F64 + 16u64, cam_z)
+    wire.put_f64_le(mut pkt, MSFU_OFF_EXT_PREV_CAMERA_POS_F64, pcam_x)
+    wire.put_f64_le(mut pkt, MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 8u64, pcam_y)
+    wire.put_f64_le(mut pkt, MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 16u64, pcam_z)
+    wire.put_f32_le(mut pkt, MSFU_OFF_EXT_SCREEN_BRIGHTNESS, 0.75f32)
+    wire.put_i32_le(mut pkt, MSFU_OFF_EXT_HELD_ITEM_ID, 50i32)
+    wire.put_i32_le(mut pkt, MSFU_OFF_EXT_HELD_BLOCK_LIGHT, 14i32)
+    wire.put_i32_le(mut pkt, MSFU_OFF_EXT_HELD_ITEM_ID_2, 89i32)
+    wire.put_i32_le(mut pkt, MSFU_OFF_EXT_HELD_BLOCK_LIGHT_2, 15i32)
+    wire.put_i32_le(mut pkt, MSFU_OFF_EXT_MOON_PHASE, 6i32)
+    wire.put_i32_le(mut pkt, MSFU_OFF_EXT_DIMENSION_ID, -1i32)
+    wire.put_i32_le(mut pkt, MSFU_OFF_EXT_PAD0, 0i32)
+
+    let .Some((parsed, dim_id)) = parse_msfu_uniforms(pkt) else {
+        assert false
+        return
+    }
+    assert dim_id == -1i32
+    assert parsed.dimension_id == -1i32
+    assert parsed.world_time == 15000i32 && parsed.world_day == 11i32
+    assert parsed.blindness == 0.35f32 && parsed.darkness_factor == 0.25f32
+    assert parsed.center_depth_smooth == 0.625f32
+    assert parsed.camera_position_f64[0].to_bits() == cam_x.to_bits()
+    assert parsed.camera_position_f64[1].to_bits() == cam_y.to_bits()
+    assert parsed.camera_position_f64[2].to_bits() == cam_z.to_bits()
+    assert parsed.previous_camera_position_f64[0].to_bits() == pcam_x.to_bits()
+    assert parsed.previous_camera_position_f64[1].to_bits() == pcam_y.to_bits()
+    assert parsed.previous_camera_position_f64[2].to_bits() == pcam_z.to_bits()
+    assert parsed.camera_position.x.to_bits() == cam_x.to_f32().to_bits()
+    assert parsed.previous_camera_position.z.to_bits() == pcam_z.to_f32().to_bits()
+    assert parsed.screen_brightness == 0.75f32
+    assert parsed.held_item_id == 50i32 && parsed.held_block_light_value == 14i32
+    assert parsed.held_item_id2 == 89i32 && parsed.held_block_light_value2 == 15i32
+    assert parsed.moon_phase == 6i32
+
+    // Forward all fields through build_expr_builtins (including thunder_strength and dimensionId).
+    let parsed_mut: StdUniformFrame = parsed
+    parsed_mut.thunder_strength = 0.85f32
+    let bi: glsl.ExprBuiltins = build_expr_builtins(parsed_mut)
+    assert bi.screenBrightness == 0.75f32
+    assert bi.heldItemId == 50i32 && bi.heldBlockLightValue == 14i32
+    assert bi.heldItemId2 == 89i32 && bi.heldBlockLightValue2 == 15i32
+    assert bi.thunderStrength == 0.85f32
+    assert bi.blindness == 0.35f32 && bi.darknessFactor == 0.25f32
+    assert bi.centerDepthSmooth == 0.625f32
+    assert bi.fogColor[0] == 0.2f32 && bi.skyColor[2] == 0.7f32
+    assert bi.moonPhase == 6i32
+    assert bi.dimensionId == -1i32
+
+    // Explicit moonPhase = 0 in MSFU overrides world_day % 8; negative wraps into 0..=7.
+    let pkt_m0: [u8; 992] = pkt
+    wire.put_i32_le(mut pkt_m0, MSFU_OFF_EXT_MOON_PHASE, 0i32)
+    wire.put_i32_le(mut pkt_m0, MSFU_OFF_EXT_DIMENSION_ID, 1i32)
+    let .Some((fm0, dm0)) = parse_msfu_uniforms(pkt_m0) else {
+        assert false
+        return
+    }
+    assert fm0.moon_phase == 0i32 && dm0 == 1i32
+    let bm0: glsl.ExprBuiltins = build_expr_builtins(fm0)
+    assert bm0.moonPhase == 0i32 && bm0.dimensionId == 1i32
+
+    let pkt_mn: [u8; 992] = pkt
+    wire.put_i32_le(mut pkt_mn, MSFU_OFF_EXT_MOON_PHASE, -1i32)
+    let .Some((fmn, _)) = parse_msfu_uniforms(pkt_mn) else {
+        assert false
+        return
+    }
+    assert fmn.moon_phase == 7i32 && build_expr_builtins(fmn).moonPhase == 7i32
+
+    // Unset moon_phase (-1) still derives from world_day (including negative days).
+    let f_neg_day: StdUniformFrame = StdUniformFrame.defaults()
+    f_neg_day.world_day = -1i32
+    assert build_expr_builtins(f_neg_day).moonPhase == 7i32
+
+    // Reject truncated/empty slices and invalid header fields.
+    assert parse_msfu_uniforms(pkt[0u64..0u64]) is .None
+    assert parse_msfu_uniforms(pkt[0u64..991u64]) is .None
+
+    let bad_magic: [u8; 992] = pkt
+    wire.put_u32_le(mut bad_magic, MSFU_OFF_MAGIC, 0x4D534654u32)
+    assert parse_msfu_uniforms(bad_magic) is .None
+
+    let bad_ver: [u8; 992] = pkt
+    wire.put_u16_le(mut bad_ver, MSFU_OFF_VERSION, 2u16)
+    assert parse_msfu_uniforms(bad_ver) is .None
+
+    let bad_fc: [u8; 992] = pkt
+    wire.put_u16_le(mut bad_fc, MSFU_OFF_FIELD_COUNT, 52u16)
+    assert parse_msfu_uniforms(bad_fc) is .None
+
+    let bad_len: [u8; 992] = pkt
+    wire.put_u32_le(mut bad_len, MSFU_OFF_TOTAL_BYTES, 996u32)
+    assert parse_msfu_uniforms(bad_len) is .None
+
+    // Zero-allocation budget check for parse_msfu_uniforms + build_expr_builtins.
+    assert pgr_t_zero_alloc_msfu_and_builtins_probe(pkt) == (-1i32 + -1i32 + 6i32 + 50i32 + 15i32)
+}
+
+test "stage_group_matches isolation and legacy colortex clear directive aliases" {
+    // composite rules must not leak into deferred or prepare; deferred must not leak into prepare.
+    assert stage_group_matches("composite", "composite", .Composite)
+    assert stage_group_matches("composite", "composite1", .Composite)
+    assert stage_group_matches("composite", "final", .Final)
+    assert !stage_group_matches("composite", "deferred", .Deferred)
+    assert !stage_group_matches("composite", "deferred0", .Deferred)
+    assert !stage_group_matches("composite", "prepare", .Prepare)
+    assert !stage_group_matches("composite", "prepare0", .Prepare)
+
+    assert stage_group_matches("deferred", "deferred", .Deferred)
+    assert !stage_group_matches("deferred", "prepare", .Prepare)
+    assert !stage_group_matches("deferred", "composite", .Composite)
+
+    assert stage_group_matches("prepare", "prepare", .Prepare)
+    assert stage_group_matches("prepare", "begin", .Prepare)
+    assert stage_group_matches("all", "deferred", .Deferred)
+
+    // Legacy alias clear directives in shaders.properties and GLSL const declarations.
+    let props: str = "gcolorClear = false\ngdepthClear = false\ngnormalClear = false\ncompositeClear = false\ngaux1ClearColor = 0.25 0.5 0.75 1.0\ngaux2Clear = false\ngaux4Clear = false\n"
+    let g: glsl.CompiledPassGraph = pgr_t_build_two_pass_graph(0i32, props)
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nconst bool gaux3Clear = false;\nconst vec4 gaux4ClearColor = vec4(0.1, 0.2, 0.3, 0.4);\nvoid main() {}\n"
+    g.passes.push(pgr_t_make_pass_src(
+        "composite1", .Composite, vsh, fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x01u16, 0x01u16, 0u16, 0u8, 0u8,
+    ))
+    let specs: [BufferClearSpec; 16] = scan_colortex_clear_specs(g)
+    assert !specs[0].clear
+    assert !specs[1].clear
+    assert !specs[2].clear
+    assert !specs[3].clear
+    assert specs[4].clear
+    assert specs[4].r == 0.25f32 && specs[4].g == 0.5f32 && specs[4].b == 0.75f32 && specs[4].a == 1.0f32
+    assert !specs[5].clear
+    assert !specs[6].clear
+    assert !specs[7].clear
+    assert specs[7].r == 0.1f32 && specs[7].g == 0.2f32 && specs[7].b == 0.3f32 && specs[7].a == 0.4f32
+}

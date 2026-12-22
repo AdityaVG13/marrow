@@ -188,6 +188,7 @@ public final class MinecraftAdapter21
     private static final int MOVE_ATTACK = 1 << 11;
     private static final int MOVE_USE = 1 << 12;
     private static final int MOVE_SET_ANGLES = 1 << 13;
+    private static final int GLFW_KEY_E = 69;
 
     private static final int CMD_STORAGE_TRANSFER_HEADER_BYTES = 40;
     private static final int STORAGE_FLAG_SIMULATE = 1 << 0;
@@ -235,6 +236,9 @@ public final class MinecraftAdapter21
     private boolean virtualInputActive;
     private boolean prevBotAtk;
     private boolean prevBotUse;
+    private boolean prevSynthKeyE;
+    private boolean prevSynthKeyEsc;
+    private boolean dispatchingSyntheticKey;
 
     // Thread-confined server scratch buffers.
     private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
@@ -414,6 +418,9 @@ public final class MinecraftAdapter21
         virtualInputActive = false;
         prevBotAtk = false;
         prevBotUse = false;
+        prevSynthKeyE = false;
+        prevSynthKeyEsc = false;
+        dispatchingSyntheticKey = false;
         Arrays.fill(prevKeys, 0L);
         marrowScreenOpen = false;
         marrowScreenId = 0;
@@ -494,6 +501,7 @@ public final class MinecraftAdapter21
     public void onInit(Object mc, int versionTag) {
         if (mc != null) {
             this.minecraftInstance = mc;
+            runtime.setClientInstance(mc);
             ensureHandles(mc);
         }
         runtime.setSoundPlayer(soundPlayer);
@@ -501,9 +509,14 @@ public final class MinecraftAdapter21
         ensurePlayerInvRegion();
         if (runtime.backend().isBound() && !runtime.isInitialized() && !runtime.isShutdown()) {
             long procLoader = lookupGlfwProcLoader(mc != null ? mc.getClass().getClassLoader() : resolveGameClassLoader());
-            if (runtime.init(procLoader) && splashDone) {
-                OffHeapRegion hf = runtime.hostFrame();
-                hf.putInt(HostAbi.HF_HOST_FLAGS, hf.getInt(HostAbi.HF_HOST_FLAGS) | HostAbi.HOST_FLAG_SPLASH_DONE);
+            if (runtime.init(procLoader)) {
+                if (splashDone) {
+                    OffHeapRegion hf = runtime.hostFrame();
+                    hf.putInt(HostAbi.HF_HOST_FLAGS, hf.getInt(HostAbi.HF_HOST_FLAGS) | HostAbi.HOST_FLAG_SPLASH_DONE);
+                }
+                if (mc != null && procLoader == 0L) {
+                    runtime.setClientInstance(mc);
+                }
             }
         }
         applyClientRenderLayersIfNeeded(mc != null ? mc.getClass().getClassLoader() : null);
@@ -568,8 +581,12 @@ public final class MinecraftAdapter21
         int pending = consumeFrameOut();
         int out = pending | runtime.onClientTick(mc, versionTag) | consumeFrameOut();
         applyClientControlOutputs(mc, out);
-        if (virtualInputActive && (out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
-            releaseVirtualInput();
+        if ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
+            if (virtualInputActive) {
+                releaseVirtualInput();
+            }
+            prevSynthKeyE = false;
+            prevSynthKeyEsc = false;
         }
         ensureCursorReleasedWhileScreenOpen();
     }
@@ -581,6 +598,9 @@ public final class MinecraftAdapter21
         virtualInputActive = false;
         prevBotAtk = false;
         prevBotUse = false;
+        prevSynthKeyE = false;
+        prevSynthKeyEsc = false;
+        dispatchingSyntheticKey = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
         reloadOverlayActive = false;
@@ -630,6 +650,11 @@ public final class MinecraftAdapter21
             syncFrameTargetsAndInput(hnd, mc);
             syncWorldAndCamera(hnd, mc, null, pt, true);
         }
+        Object activeMc = mc != null ? mc : minecraftInstance;
+        Object vanillaScreen = (hnd != null && activeMc != null) ? readScreen(hnd, activeMc) : null;
+        runtime.hostFrame().putInt(
+            HostAbi.HF_MC_SCREEN_OPEN,
+            (vanillaScreen != null || isMarrowScreenOpen()) ? 1 : 0);
         int out = runtime.onFrameBegin(mc);
         applyClientControlOutputs(mc, out);
     }
@@ -688,7 +713,7 @@ public final class MinecraftAdapter21
     @Override
     public void onScreenOverlay(Object screen, Object gfx, int mx, int my, float pt, int tag) {
         runtime.renderFrameSync().setPartialTick(pt);
-        runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, screen != null ? 1 : 0);
+        runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
     }
 
     /**
@@ -803,7 +828,7 @@ public final class MinecraftAdapter21
 
     /** Handles {@code KeyboardHandler.keyPress(long, int, int, int, int)}. Returns {@code true} to veto vanilla. */
     public boolean onKey(long window, int key, int scancode, int action, int mods) {
-        if (isForeignWindow(window)) {
+        if (dispatchingSyntheticKey || isForeignWindow(window)) {
             return false;
         }
         boolean wasOpen = marrowScreenOpen;
@@ -1424,29 +1449,34 @@ public final class MinecraftAdapter21
 
     @Override
     public void onValidatedInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+        onApplyInventoryCommand(command);
+    }
+
+    @Override
+    public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
         if (command == null || !command.isAccepted()) {
-            return;
+            return false;
         }
         final Object player = playersById.get(Long.valueOf(command.playerEntityId()));
         if (player == null) {
             diag.warn("MC21_INV_UNKNOWN_PLAYER", "Validated inventory command for untracked player=" + command.playerEntityId());
-            return;
+            return false;
         }
         final Handles hnd = ensureHandles(player);
         if (hnd == null) {
-            return;
+            return false;
         }
         Object srv = activeServer(hnd);
-        if (srv == null) {
-            applyInventoryCommand(hnd, player, command);
-        } else {
-            runOnServer(hnd, srv, new Runnable() {
-                @Override
-                public void run() {
-                    applyInventoryCommand(hnd, player, command);
-                }
-            });
+        if (srv == null || isSameServerThread(hnd, srv) || !(srv instanceof Executor)) {
+            return applyInventoryCommand(hnd, player, command);
         }
+        ((Executor) srv).execute(new Runnable() {
+            @Override
+            public void run() {
+                applyInventoryCommand(hnd, player, command);
+            }
+        });
+        return false;
     }
 
     @Override
@@ -1969,11 +1999,8 @@ public final class MinecraftAdapter21
                     }
                 }
             }
-            Object screen = null;
-            if (hnd.gMcScreen != null) {
-                screen = hnd.gMcScreen.invoke(mc);
-                frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, screen != null ? 1 : 0);
-            }
+            Object screen = hnd.gMcScreen != null ? hnd.gMcScreen.invoke(mc) : null;
+            frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
             pollResourceReloadAndSplash(hnd, mc, screen);
             if (hnd.gMcMouse != null && hnd.mMouseGrabbed != null) {
                 Object mouse = hnd.gMcMouse.invoke(mc);
@@ -2425,6 +2452,8 @@ public final class MinecraftAdapter21
             if (virtualInputActive) {
                 releaseVirtualInput();
             }
+            prevSynthKeyE = false;
+            prevSynthKeyEsc = false;
             return;
         }
         OffHeapRegion frame = runtime.hostFrame();
@@ -2475,6 +2504,16 @@ public final class MinecraftAdapter21
                     break;
                 }
             }
+            boolean synthE = synthKey(GLFW_KEY_E);
+            boolean synthEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+            if (synthE && !prevSynthKeyE) {
+                dispatchSyntheticKeyTap(hnd, mc, GLFW_KEY_E, pl);
+            }
+            if (synthEsc && !prevSynthKeyEsc) {
+                dispatchSyntheticKeyTap(hnd, mc, InputDpiNormalizer.KEY_ESCAPE, pl);
+            }
+            prevSynthKeyE = synthE;
+            prevSynthKeyEsc = synthEsc;
         } catch (Throwable t) {
             handleInvokeError("applyVirtualMovement", t);
         }
@@ -2510,10 +2549,45 @@ public final class MinecraftAdapter21
         prevBotUse = use;
     }
 
+    private void dispatchSyntheticKeyTap(Handles hnd, Object mc, int key, Object pl) throws Throwable {
+        if (hnd.gMcKeyboard == null || hnd.mKbKeyPress == null) {
+            return;
+        }
+        if (pl == null && readScreen(hnd, mc) == null) {
+            return;
+        }
+        Object kb = hnd.gMcKeyboard.invoke(mc);
+        if (kb == null) {
+            return;
+        }
+        long win = this.windowHandle;
+        if (win == 0L && hnd.mMcWindow != null && hnd.mWinHandle != null) {
+            Object winObj = hnd.mMcWindow.invoke(mc);
+            if (winObj != null) {
+                win = (long) hnd.mWinHandle.invoke(winObj);
+                if (win != 0L) {
+                    this.windowHandle = win;
+                }
+            }
+        }
+        if (win == 0L) {
+            return;
+        }
+        dispatchingSyntheticKey = true;
+        try {
+            hnd.mKbKeyPress.invoke(kb, win, key, 0, InputDpiNormalizer.KEY_ACTION_PRESS, 0);
+            hnd.mKbKeyPress.invoke(kb, win, key, 0, InputDpiNormalizer.KEY_ACTION_RELEASE, 0);
+        } finally {
+            dispatchingSyntheticKey = false;
+        }
+    }
+
     private void releaseVirtualInput() {
         virtualInputActive = false;
         prevBotAtk = false;
         prevBotUse = false;
+        prevSynthKeyE = false;
+        prevSynthKeyEsc = false;
         releaseHeldGameKeys();
         OffHeapRegion frame = runtime.hostFrame();
         for (int i = 0; i < 8; i++) {
@@ -2787,7 +2861,7 @@ public final class MinecraftAdapter21
         }
     }
 
-    private void applyInventoryCommand(Handles hnd, Object player, PlayerInvSync.ValidatedCommand cmd) {
+    private boolean applyInventoryCommand(Handles hnd, Object player, PlayerInvSync.ValidatedCommand cmd) {
         try {
             Object stack = buildItemStack(
                 hnd, cmd.itemHash(), cmd.isEmptyStack() ? 0 : cmd.count(),
@@ -2799,7 +2873,7 @@ public final class MinecraftAdapter21
                             + cmd.playerEntityId());
                 }
                 syncSinglePlayer(hnd, cmd.playerEntityId(), player);
-                return;
+                return false;
             }
             int op = cmd.opcode();
             boolean mutated = false;
@@ -2808,14 +2882,14 @@ public final class MinecraftAdapter21
                 if (inv == null || hnd.mInvSetItem == null) {
                     diag.error("MC21_CMD_SET_SLOT_UNBOUND", "Inventory.setItem unavailable");
                     syncSinglePlayer(hnd, cmd.playerEntityId(), player);
-                    return;
+                    return false;
                 }
                 if (hnd.mInvSize != null) {
                     int sz = (int) hnd.mInvSize.invoke(inv);
                     if (cmd.slot() < 0 || cmd.slot() >= sz) {
                         diag.error("MC21_CMD_SET_SLOT_OOB", "Slot " + cmd.slot() + " out of bounds (size=" + sz + ")");
                         syncSinglePlayer(hnd, cmd.playerEntityId(), player);
-                        return;
+                        return false;
                     }
                 }
                 hnd.mInvSetItem.invoke(inv, cmd.slot(), stack);
@@ -2826,7 +2900,7 @@ public final class MinecraftAdapter21
                 if (menu == null || hnd.mMenuSetCarried == null) {
                     diag.error("MC21_CMD_SET_CARRIED_UNBOUND", "AbstractContainerMenu.setCarried unavailable");
                     syncSinglePlayer(hnd, cmd.playerEntityId(), player);
-                    return;
+                    return false;
                 }
                 hnd.mMenuSetCarried.invoke(menu, stack);
                 broadcastMenu(hnd, player);
@@ -2843,8 +2917,10 @@ public final class MinecraftAdapter21
                 syncSinglePlayer(hnd, cmd.playerEntityId(), player);
                 publishPrimaryPlayerInv(runtime.playerInvSync(), cmd.playerEntityId(), true);
             }
+            return mutated;
         } catch (Throwable t) {
             handleInvokeError("applyInventoryCommand(" + cmd.opcode() + ")", t);
+            return false;
         }
     }
 
@@ -3165,19 +3241,23 @@ public final class MinecraftAdapter21
         return null;
     }
 
+    private boolean isSameServerThread(Handles hnd, Object server) {
+        if (hnd == null || server == null || hnd.mLoopIsSameThread == null) {
+            return false;
+        }
+        try {
+            return (boolean) hnd.mLoopIsSameThread.invoke(server);
+        } catch (Throwable t) {
+            handleInvokeError("BlockableEventLoop.isSameThread", t);
+            return false;
+        }
+    }
+
     private void runOnServer(Handles hnd, Object server, Runnable task) {
         if (server == null) {
             return;
         }
-        boolean sameThread = false;
-        if (hnd != null && hnd.mLoopIsSameThread != null) {
-            try {
-                sameThread = (boolean) hnd.mLoopIsSameThread.invoke(server);
-            } catch (Throwable t) {
-                handleInvokeError("BlockableEventLoop.isSameThread", t);
-            }
-        }
-        if (!sameThread && server instanceof Executor) {
+        if (!isSameServerThread(hnd, server) && server instanceof Executor) {
             ((Executor) server).execute(task);
         } else {
             task.run();
@@ -6297,6 +6377,7 @@ public final class MinecraftAdapter21
         final MethodHandle gMcLevelRenderer;
         final MethodHandle gMcGameRenderer;
         final MethodHandle gMcMouse;
+        final MethodHandle gMcKeyboard;
         final MethodHandle gMcOptions;
         final MethodHandle gMcLevel;
         final MethodHandle gMcPlayer;
@@ -6335,6 +6416,7 @@ public final class MinecraftAdapter21
         final MethodHandle mMouseSetIgnoreFirstMove;
         final MethodHandle[] movementKeyGetters = new MethodHandle[MOVEMENT_KEY_FIELDS.length];
         final MethodHandle mKeySetDown;
+        final MethodHandle mKbKeyPress;
 
         // GameRenderer, LevelRenderer, LightTexture, Textures, Camera, DeltaTracker, FogRenderer
         final MethodHandle mGrMainCamera;
@@ -6563,6 +6645,7 @@ public final class MinecraftAdapter21
             gMcLevelRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "levelRenderer", false);
             gMcGameRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", false);
             gMcMouse = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "mouseHandler", false);
+            gMcKeyboard = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "keyboardHandler", false);
             gMcOptions = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "options", false);
             gMcLevel = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "level", false);
             gMcPlayer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "player", false);
@@ -6612,6 +6695,7 @@ public final class MinecraftAdapter21
                 movementKeyGetters[i] = a.bindFieldGetter(cl, s, MOJANG_OPTIONS, MOVEMENT_KEY_FIELDS[i], false);
             }
             mKeySetDown = a.bindMethod(cl, s, MOJANG_KEY_MAPPING, "setDown", "(Z)V", false);
+            mKbKeyPress = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_KEYBOARD_HANDLER, "keyPress", "(JIIII)V", false);
 
             mGrMainCamera = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getMainCamera",
                 "()L" + Mc21PatchPlan.MOJANG_CAMERA + ";", false);
