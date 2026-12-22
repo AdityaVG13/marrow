@@ -1,7 +1,9 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.hostcore.HostNetPayloadBridge.DecodedPayload;
 import com.marrow.hostcore.MarrowPayloadFactory.PayloadClasses;
+import java.util.concurrent.locks.LockSupport;
 import com.marrow.hostcore.PortMirrorContainer.Slot;
 import com.marrow.hostcore.PortMirrorContainer.Store;
 import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
@@ -108,6 +110,8 @@ public final class ProxyFactoryTest {
             testAxisPlacementFromClickedFace();
             testMc21PatchPlanGbufferHooks(verifier);
             testUseOnTargetExtractionAndDispatch(verifier);
+            testHostNetPayloadBridge();
+            testVanillaRegistryCatalogBlockLookups();
         } finally {
             resetAll();
         }
@@ -5824,5 +5828,970 @@ public final class ProxyFactoryTest {
         @Override public void onPlayerJoin(Object player) {}
         @Override public void onPlayerLeave(Object player) {}
         @Override public void onNetC2S(Object packet) {}
+    }
+
+    // -----------------------------------------------------------------------
+    // 21. HostNetPayloadBridge (1.21.1 ResourceLocation & 26.1.2 Identifier)
+    // -----------------------------------------------------------------------
+
+    public static final class NetLoc21 {
+        private final String ns;
+        private final String path;
+
+        private NetLoc21(String ns, String path) {
+            this.ns = ns;
+            this.path = path;
+        }
+
+        public static NetLoc21 ofPair(String ns, String path) {
+            return new NetLoc21(ns, path);
+        }
+
+        public String nsPart() { return ns; }
+        public String pathPart() { return path; }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof NetLoc21)) return false;
+            NetLoc21 other = (NetLoc21) o;
+            return ns.equals(other.ns) && path.equals(other.path);
+        }
+
+        @Override
+        public int hashCode() { return 31 * ns.hashCode() + path.hashCode(); }
+
+        @Override
+        public String toString() { return ns + ":" + path; }
+    }
+
+    public static final class NetType21 {
+        private final NetLoc21 loc;
+
+        public NetType21(NetLoc21 loc) { this.loc = loc; }
+        public NetLoc21 loc() { return loc; }
+    }
+
+    public interface NetPayload21 {
+        NetType21 kind();
+    }
+
+    public interface NetCodec21 {
+        Object decode(Object buf);
+        void encode(Object buf, Object value);
+    }
+
+    public static final class NetTypeAndCodec21 {
+        public final NetType21 type;
+        public final NetCodec21 codec;
+
+        public NetTypeAndCodec21(NetType21 type, NetCodec21 codec) {
+            this.type = type;
+            this.codec = codec;
+        }
+    }
+
+    public static class NetBuf21 {
+        private byte[] buf = new byte[0];
+        private int rpos;
+
+        public int readableBytes() { return buf.length - rpos; }
+
+        public NetBuf21 pull(byte[] dst) {
+            System.arraycopy(buf, rpos, dst, 0, dst.length);
+            rpos += dst.length;
+            return this;
+        }
+
+        public NetBuf21 push(byte[] src) {
+            buf = src.clone();
+            rpos = 0;
+            return this;
+        }
+    }
+
+    public interface NetPacket21 {}
+
+    public static final class NetClientbound21 implements NetPacket21 {
+        private final NetPayload21 inner;
+
+        public NetClientbound21(NetPayload21 inner) { this.inner = inner; }
+        public NetPayload21 body() { return inner; }
+    }
+
+    public static final class NetServerbound21 implements NetPacket21 {
+        private final NetPayload21 inner;
+
+        public NetServerbound21(NetPayload21 inner) { this.inner = inner; }
+        public NetPayload21 body() { return inner; }
+    }
+
+    public static final class NetForeignPayload21 implements NetPayload21 {
+        private final NetType21 type;
+        public NetForeignPayload21(NetType21 type) { this.type = type; }
+        @Override public NetType21 kind() { return type; }
+    }
+
+    public static class NetServerCommon21 {
+        final List<NetPacket21> sent = new ArrayList<NetPacket21>();
+        public void emit(NetPacket21 pkt) { sent.add(pkt); }
+    }
+
+    public static final class NetServerGame21 extends NetServerCommon21 {}
+
+    public static class NetClientCommon21 {
+        final List<NetPacket21> sent = new ArrayList<NetPacket21>();
+        public void transmit(NetPacket21 pkt) { sent.add(pkt); }
+    }
+
+    public static final class NetConn21 {
+        final List<NetPacket21> sent = new ArrayList<NetPacket21>();
+        public void writePkt(NetPacket21 pkt) { sent.add(pkt); }
+    }
+
+    public static final class NetThrowingServer21 extends NetServerCommon21 {
+        private final RuntimeException runtimeErr;
+        private final Error err;
+
+        NetThrowingServer21(RuntimeException runtimeErr, Error err) {
+            this.runtimeErr = runtimeErr;
+            this.err = err;
+        }
+
+        @Override
+        public void emit(NetPacket21 pkt) {
+            if (runtimeErr != null) throw runtimeErr;
+            throw err;
+        }
+    }
+
+    public static final class NetUnmappedSender21 {
+        public void send(NetPacket21 pkt) {
+            throw new AssertionError("must not invoke unmapped send on 1.21.1");
+        }
+    }
+
+    public static final class NetId26 {
+        private final String ns;
+        private final String path;
+
+        private NetId26(String ns, String path) {
+            this.ns = ns;
+            this.path = path;
+        }
+
+        public static NetId26 fromNamespaceAndPath(String ns, String path) {
+            return new NetId26(ns, path);
+        }
+
+        public String getNamespace() { return ns; }
+        public String getPath() { return path; }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof NetId26)) return false;
+            NetId26 other = (NetId26) o;
+            return ns.equals(other.ns) && path.equals(other.path);
+        }
+
+        @Override
+        public int hashCode() { return 31 * ns.hashCode() + path.hashCode(); }
+
+        @Override
+        public String toString() { return ns + ":" + path; }
+    }
+
+    public static final class NetType26 {
+        private final NetId26 id;
+        public NetType26(NetId26 id) { this.id = id; }
+        public NetId26 id() { return id; }
+    }
+
+    public interface NetPayload26 {
+        NetType26 type();
+    }
+
+    public interface NetCodec26 {
+        Object decode(Object buf);
+        void encode(Object buf, Object value);
+    }
+
+    public static final class NetBuf26 {
+        private byte[] buf = new byte[0];
+        private int rpos;
+
+        public int readableBytes() { return buf.length - rpos; }
+
+        public NetBuf26 readBytes(byte[] dst) {
+            System.arraycopy(buf, rpos, dst, 0, dst.length);
+            rpos += dst.length;
+            return this;
+        }
+
+        public NetBuf26 writeBytes(byte[] src) {
+            buf = src.clone();
+            rpos = 0;
+            return this;
+        }
+    }
+
+    public interface NetPacket26 {}
+
+    public static final class NetClientbound26 implements NetPacket26 {
+        private final NetPayload26 payload;
+        public NetClientbound26(NetPayload26 payload) { this.payload = payload; }
+        public NetPayload26 payload() { return payload; }
+    }
+
+    public static final class NetServerbound26 implements NetPacket26 {
+        private final NetPayload26 payload;
+        public NetServerbound26(NetPayload26 payload) { this.payload = payload; }
+        public NetPayload26 payload() { return payload; }
+    }
+
+    public static final class NetCustomSender26 {
+        final List<NetPacket26> sent = new ArrayList<NetPacket26>();
+        public void send(NetPacket26 pkt) { sent.add(pkt); }
+    }
+
+    private static final class NetDisposableLoader extends ClassLoader {
+        private final String bufBinary;
+        private final byte[] bufBytes;
+        private final String listenerBinary;
+        private final byte[] listenerBytes;
+
+        NetDisposableLoader(ClassLoader parent, String bufInternal, String listenerInternal) {
+            super(parent);
+            this.bufBinary = bufInternal.replace('/', '.');
+            this.bufBytes = buildBuf(bufInternal);
+            this.listenerBinary = listenerInternal.replace('/', '.');
+            this.listenerBytes = buildListener(listenerInternal);
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            if (bufBinary.equals(name)) {
+                return defineClass(name, bufBytes, 0, bufBytes.length);
+            }
+            if (listenerBinary.equals(name)) {
+                return defineClass(name, listenerBytes, 0, listenerBytes.length);
+            }
+            throw new ClassNotFoundException(name);
+        }
+
+        private static byte[] buildBuf(String internal) {
+            ClassWriter8 cw = new ClassWriter8(internal, internalName(NetBuf21.class), null,
+                    ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+            cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                    .aload(0).invokespecial(internalName(NetBuf21.class), "<init>", "()V").vreturn().finish();
+            return cw.toByteArray();
+        }
+
+        private static byte[] buildListener(String internal) {
+            ClassWriter8 cw = new ClassWriter8(internal, internalName(NetServerCommon21.class), null,
+                    ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+            cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                    .aload(0).invokespecial(internalName(NetServerCommon21.class), "<init>", "()V").vreturn().finish();
+            return cw.toByteArray();
+        }
+    }
+
+    private static List<MvEntry> buildNetEntries21(
+            String bufInternal, boolean includeOptionalSenders, boolean includeTypeAndCodec) {
+        String loc = internalName(NetLoc21.class);
+        String typ = internalName(NetType21.class);
+        String pay = internalName(NetPayload21.class);
+        String cod = internalName(NetCodec21.class);
+        String tac = internalName(NetTypeAndCodec21.class);
+        String pkt = internalName(NetPacket21.class);
+        String cb = internalName(NetClientbound21.class);
+        String sb = internalName(NetServerbound21.class);
+        String sc = internalName(NetServerCommon21.class);
+        String cc = internalName(NetClientCommon21.class);
+        String cn = internalName(NetConn21.class);
+
+        String mLoc = "net/minecraft/resources/ResourceLocation";
+        String mPay = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+        String mTyp = mPay + "$Type";
+        String mTac = mPay + "$TypeAndCodec";
+        String mCod = "net/minecraft/network/codec/StreamCodec";
+        String mBuf = "net/minecraft/network/FriendlyByteBuf";
+        String mPkt = "net/minecraft/network/protocol/Packet";
+        String mCb = "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
+        String mSb = "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket";
+        String mSc = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
+        String mCc = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
+        String mCn = "net/minecraft/network/Connection";
+
+        List<MvEntry> e = new ArrayList<MvEntry>();
+        e.add(new MvEntry("C\t" + mLoc, loc, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mPay, pay, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mTyp, typ, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mCod, cod, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mBuf, bufInternal, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mPkt, pkt, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mCb, cb, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mSb, sb, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mSc, sc, "", SymbolTable.KIND_CLASS));
+
+        e.add(new MvEntry("M\t" + mLoc + "\tfromNamespaceAndPath\t(Ljava/lang/String;Ljava/lang/String;)L" + mLoc + ";",
+                "ofPair", "(Ljava/lang/String;Ljava/lang/String;)L" + loc + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mLoc + "\tgetNamespace\t()Ljava/lang/String;",
+                "nsPart", "()Ljava/lang/String;", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mLoc + "\tgetPath\t()Ljava/lang/String;",
+                "pathPart", "()Ljava/lang/String;", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mPay + "\ttype\t()L" + mTyp + ";",
+                "kind", "()L" + typ + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mTyp + "\t<init>\t(L" + mLoc + ";)V",
+                "<init>", "(L" + loc + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mTyp + "\tid\t()L" + mLoc + ";",
+                "loc", "()L" + loc + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mCb + "\t<init>\t(L" + mPay + ";)V",
+                "<init>", "(L" + pay + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mCb + "\tpayload\t()L" + mPay + ";",
+                "body", "()L" + pay + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mSb + "\t<init>\t(L" + mPay + ";)V",
+                "<init>", "(L" + pay + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mSb + "\tpayload\t()L" + mPay + ";",
+                "body", "()L" + pay + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mBuf + "\treadBytes\t([B)L" + mBuf + ";",
+                "pull", "([B)L" + internalName(NetBuf21.class) + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mBuf + "\twriteBytes\t([B)L" + mBuf + ";",
+                "push", "([B)L" + internalName(NetBuf21.class) + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mSc + "\tsend\t(L" + mPkt + ";)V",
+                "emit", "(L" + pkt + ";)V", SymbolTable.KIND_METHOD));
+
+        if (includeOptionalSenders) {
+            e.add(new MvEntry("C\t" + mCc, cc, "", SymbolTable.KIND_CLASS));
+            e.add(new MvEntry("C\t" + mCn, cn, "", SymbolTable.KIND_CLASS));
+            e.add(new MvEntry("M\t" + mCc + "\tsend\t(L" + mPkt + ";)V",
+                    "transmit", "(L" + pkt + ";)V", SymbolTable.KIND_METHOD));
+            e.add(new MvEntry("M\t" + mCn + "\tsend\t(L" + mPkt + ";)V",
+                    "writePkt", "(L" + pkt + ";)V", SymbolTable.KIND_METHOD));
+        }
+        if (includeTypeAndCodec) {
+            e.add(new MvEntry("C\t" + mTac, tac, "", SymbolTable.KIND_CLASS));
+            e.add(new MvEntry("M\t" + mTac + "\t<init>\t(L" + mTyp + ";L" + mCod + ";)V",
+                    "<init>", "(L" + typ + ";L" + cod + ";)V", SymbolTable.KIND_METHOD));
+        }
+        return e;
+    }
+
+    private static SymbolTable buildNetSymbols26(boolean includeIdGetters) throws IOException {
+        String id = internalName(NetId26.class);
+        String typ = internalName(NetType26.class);
+        String pay = internalName(NetPayload26.class);
+        String cod = internalName(NetCodec26.class);
+        String buf = internalName(NetBuf26.class);
+        String pkt = internalName(NetPacket26.class);
+        String cb = internalName(NetClientbound26.class);
+        String sb = internalName(NetServerbound26.class);
+
+        String mId = "net/minecraft/resources/Identifier";
+        String mPay = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+        String mTyp = mPay + "$Type";
+        String mCod = "net/minecraft/network/codec/StreamCodec";
+        String mBuf = "net/minecraft/network/FriendlyByteBuf";
+        String mPkt = "net/minecraft/network/protocol/Packet";
+        String mCb = "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
+        String mSb = "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket";
+
+        List<MvEntry> e = new ArrayList<MvEntry>();
+        e.add(new MvEntry("C\t" + mId, id, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mPay, pay, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mTyp, typ, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mCod, cod, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mBuf, buf, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mPkt, pkt, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mCb, cb, "", SymbolTable.KIND_CLASS));
+        e.add(new MvEntry("C\t" + mSb, sb, "", SymbolTable.KIND_CLASS));
+
+        e.add(new MvEntry("M\t" + mId + "\tfromNamespaceAndPath\t(Ljava/lang/String;Ljava/lang/String;)L" + mId + ";",
+                "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + id + ";", SymbolTable.KIND_METHOD));
+        if (includeIdGetters) {
+            e.add(new MvEntry("M\t" + mId + "\tgetNamespace\t()Ljava/lang/String;",
+                    "getNamespace", "()Ljava/lang/String;", SymbolTable.KIND_METHOD));
+            e.add(new MvEntry("M\t" + mId + "\tgetPath\t()Ljava/lang/String;",
+                    "getPath", "()Ljava/lang/String;", SymbolTable.KIND_METHOD));
+        }
+        e.add(new MvEntry("M\t" + mPay + "\ttype\t()L" + mTyp + ";",
+                "type", "()L" + typ + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mTyp + "\t<init>\t(L" + mId + ";)V",
+                "<init>", "(L" + id + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mTyp + "\tid\t()L" + mId + ";",
+                "id", "()L" + id + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mCb + "\t<init>\t(L" + mPay + ";)V",
+                "<init>", "(L" + pay + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mCb + "\tpayload\t()L" + mPay + ";",
+                "payload", "()L" + pay + ";", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mSb + "\t<init>\t(L" + mPay + ";)V",
+                "<init>", "(L" + pay + ";)V", SymbolTable.KIND_METHOD));
+        e.add(new MvEntry("M\t" + mSb + "\tpayload\t()L" + mPay + ";",
+                "payload", "()L" + pay + ";", SymbolTable.KIND_METHOD));
+        return SymbolTable.parse(buildTestMvmap(MC_26_1_2, e));
+    }
+
+    private static boolean diagContains(HostDiagRing diag, String code) {
+        for (HostDiagRing.Entry entry : diag.snapshot()) {
+            if (code.equals(entry.code())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void testHostNetPayloadBridge() throws Exception {
+        ClassLoader cl = ProxyFactoryTest.class.getClassLoader();
+        eq(256, HostNetPayloadBridge.MAX_CHANNELS, "MAX_CHANNELS is 256");
+        eq(130_800, HostNetPayloadBridge.MAX_PAYLOAD_BYTES, "MAX_PAYLOAD_BYTES matches MarrowPayloadFactory");
+
+        List<MvEntry> full21 = buildNetEntries21(internalName(NetBuf21.class), true, true);
+        SymbolTable sym21 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, full21));
+        SymbolTable sym21Min = SymbolTable.parse(
+                buildTestMvmap(MC_1_21_1, buildNetEntries21(internalName(NetBuf21.class), false, false)));
+        SymbolTable sym26 = buildNetSymbols26(true);
+        SymbolTable sym26ToStr = buildNetSymbols26(false);
+
+        MarrowPayloadFactory.clearForTest(NetType21.class, NetBuf21.class, NetType26.class, NetBuf26.class);
+        try {
+            // 1. bind() fail-closed on 1.7.10, unsupported versions, null symbols, missing symbols.
+            HostDiagRing diag = new HostDiagRing();
+            check(HostNetPayloadBridge.bind(MC_1_7_10, sym21, cl, diag) == null,
+                    "bind returns null on 1.7.10");
+            check(diagContains(diag, HostNetPayloadBridge.DIAG_UNSUPPORTED_VERSION),
+                    "1.7.10 bind logs DIAG_UNSUPPORTED_VERSION");
+            check(HostNetPayloadBridge.bind(11202, sym21, cl, diag) == null,
+                    "bind returns null on unsupported 1.12.2");
+            check(HostNetPayloadBridge.bind(-1, sym21, cl, diag) == null,
+                    "bind returns null on negative version");
+            check(HostNetPayloadBridge.bind(MC_1_21_1, null, cl, diag) == null,
+                    "bind returns null on null SymbolTable");
+            check(HostNetPayloadBridge.bind(MC_26_1_2, SymbolTable.identity(MC_26_1_2), cl, diag) == null,
+                    "bind returns null when 26.1.2 identity classes are absent");
+
+            String[] requiredKeys = {
+                "C\tnet/minecraft/resources/ResourceLocation",
+                "C\tnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type",
+                "C\tnet/minecraft/network/protocol/Packet",
+                "C\tnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket",
+                "C\tnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket",
+                "C\tnet/minecraft/network/codec/StreamCodec",
+                "C\tnet/minecraft/network/FriendlyByteBuf",
+                "M\tnet/minecraft/resources/ResourceLocation\tfromNamespaceAndPath\t"
+                        + "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+                "M\tnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket\tpayload\t"
+                        + "()Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;"
+            };
+            for (int i = 0; i < requiredKeys.length; i++) {
+                String drop = requiredKeys[i];
+                List<MvEntry> trimmed = new ArrayList<MvEntry>();
+                for (MvEntry entry : full21) {
+                    if (!drop.equals(entry.key)) {
+                        trimmed.add(entry);
+                    }
+                }
+                HostDiagRing missDiag = new HostDiagRing();
+                SymbolTable partial = SymbolTable.parse(buildTestMvmap(MC_1_21_1, trimmed));
+                check(HostNetPayloadBridge.bind(MC_1_21_1, partial, cl, missDiag) == null,
+                        "bind fails closed when missing " + drop);
+                check(diagContains(missDiag, HostNetPayloadBridge.DIAG_BIND_MISSING),
+                        "missing symbol logs DIAG_BIND_MISSING for " + drop);
+            }
+
+            // 2. Bind succeeds with null diag and with minimal (server-only) send mappings.
+            HostNetPayloadBridge b21 = HostNetPayloadBridge.bind(MC_1_21_1, sym21, cl, diag);
+            check(b21 != null, "1.21.1 bind succeeds");
+            eq(MC_1_21_1, b21.mcVersion(), "1.21.1 mcVersion");
+            check(b21.isBoundToLoader(cl), "1.21.1 loader matches");
+
+            HostNetPayloadBridge b21Min = HostNetPayloadBridge.bind(MC_1_21_1, sym21Min, cl, null);
+            check(b21Min != null, "1.21.1 minimal bind succeeds with null diag");
+            check(b21Min.createTypeAndCodec("marrow:raw") == null,
+                    "createTypeAndCodec returns null when TypeAndCodec is unmapped");
+
+            HostNetPayloadBridge b26 = HostNetPayloadBridge.bind(MC_26_1_2, sym26, cl, diag);
+            check(b26 != null, "26.1.2 bind succeeds");
+            eq(MC_26_1_2, b26.mcVersion(), "26.1.2 mcVersion");
+
+            HostNetPayloadBridge b26Str = HostNetPayloadBridge.bind(MC_26_1_2, sym26ToStr, cl, diag);
+            check(b26Str != null, "26.1.2 bind succeeds without getNamespace/getPath");
+
+            // 3. Strict namespace:path validation and Type caching.
+            String[] badChannels = {
+                null, "", "marrow", "marrow:", ":raw", "marrow:a:b", "Marrow:raw",
+                "marrow:Raw", "marrow/sub:raw", "marrow:raw space", "marrow:raw\\x",
+                "marrow:raw\n", "marrow:raw\u00e9", " marrow:raw"
+            };
+            Map<Object, Object> codecMap = new HashMap<Object, Object>();
+            for (int i = 0; i < badChannels.length; i++) {
+                String bad = badChannels[i];
+                check(!HostNetPayloadBridge.isValidChannelId(bad), "invalid channel rejected: " + bad);
+                check(b21.getOrCreatePayloadType(bad) == null, "1.21.1 type null for bad channel: " + bad);
+                check(b21.createStreamCodec(bad) == null, "1.21.1 codec null for bad channel: " + bad);
+                check(b21.wrapClientboundPacket(bad, new byte[1]) == null, "1.21.1 cb null for bad channel: " + bad);
+                check(b21.wrapServerboundPacket(bad, new byte[1]) == null, "1.21.1 sb null for bad channel: " + bad);
+                check(!b21.registerCodecIntoMap(codecMap, bad), "1.21.1 map reject bad channel: " + bad);
+                check(b26.getOrCreatePayloadType(bad) == null, "26.1.2 type null for bad channel: " + bad);
+            }
+            // Null/oversized payload must not consume a channel cache slot.
+            check(b21.wrapClientboundPacket("marrow:unused_null", null) == null, "null cb data rejected");
+            check(b21.wrapServerboundPacket("marrow:unused_big", new byte[130_801]) == null, "130801 B sb rejected");
+            check(b21.wrapClientboundPacket("marrow:unused_big2", new byte[130_801]) == null, "130801 B cb rejected");
+            check(!b21.registerCodecIntoMap(null, "marrow:unused_map"), "null map rejected");
+            eq(0, b21.cachedChannelCount(), "rejected channels/payloads do not consume cache slots");
+
+            String[] goodChannels = { "marrow:raw", "marrow:a/b/c", "mod_1.2-beta:path_0-9.x/y", "a:b" };
+            for (int i = 0; i < goodChannels.length; i++) {
+                String good = goodChannels[i];
+                check(HostNetPayloadBridge.isValidChannelId(good), "valid channel accepted: " + good);
+                Object t21a = b21.getOrCreatePayloadType(good);
+                Object t21b = b21.getOrCreatePayloadType(good);
+                check(t21a instanceof NetType21 && t21a == t21b, "1.21.1 Type cached by identity: " + good);
+                Object t26a = b26.getOrCreatePayloadType(good);
+                Object t26b = b26.getOrCreatePayloadType(good);
+                check(t26a instanceof NetType26 && t26a == t26b, "26.1.2 Type cached by identity: " + good);
+            }
+            eq(goodChannels.length, b21.cachedChannelCount(), "1.21.1 cached count matches unique channels");
+
+            // 4. StreamCodec, TypeAndCodec, and registerCodecIntoMap (mutable vs unmodifiable).
+            Object tacObj = b21.createTypeAndCodec("marrow:raw");
+            check(tacObj instanceof NetTypeAndCodec21, "createTypeAndCodec returns mapped TypeAndCodec");
+            NetTypeAndCodec21 tac = (NetTypeAndCodec21) tacObj;
+            check(tac.type == b21.getOrCreatePayloadType("marrow:raw"), "TypeAndCodec shares cached Type");
+            check(tac.codec != null, "TypeAndCodec holds generated StreamCodec");
+
+            check(b21.registerCodecIntoMap(codecMap, "marrow:raw"), "registerCodecIntoMap succeeds on mutable map");
+            NetLoc21 expectedKey = NetLoc21.ofPair("marrow", "raw");
+            check(codecMap.get(expectedKey) instanceof NetCodec21, "codec map keyed by ResourceLocation");
+            Map<Object, Object> frozen = Collections.unmodifiableMap(new HashMap<Object, Object>());
+            HostDiagRing mapDiag = new HostDiagRing();
+            HostNetPayloadBridge b21Map = HostNetPayloadBridge.bind(MC_1_21_1, sym21, cl, mapDiag);
+            check(!b21Map.registerCodecIntoMap(frozen, "marrow:raw"),
+                    "registerCodecIntoMap returns false on unmodifiable map");
+            check(diagContains(mapDiag, HostNetPayloadBridge.DIAG_CODEC_MAP_FAIL),
+                    "unmodifiable map logs DIAG_CODEC_MAP_FAIL");
+
+            // 5. Byte-exact wrap/unwrap round-trip (0 B, sample, 130,800 B) + immutability + codec wire round-trip.
+            byte[] empty = new byte[0];
+            byte[] sample = new byte[256];
+            for (int i = 0; i < sample.length; i++) {
+                sample[i] = (byte) (i ^ 0x5A);
+            }
+            byte[] maxBuf = new byte[HostNetPayloadBridge.MAX_PAYLOAD_BYTES];
+            for (int i = 0; i < maxBuf.length; i++) {
+                maxBuf[i] = (byte) ((i * 31 + 17) & 0xFF);
+            }
+            byte[][] cases = { empty, sample, maxBuf };
+            for (int i = 0; i < cases.length; i++) {
+                byte[] src = cases[i].clone();
+                Object cb21 = b21.wrapClientboundPacket("marrow:a/b/c", src);
+                Object sb21 = b21.wrapServerboundPacket("marrow:a/b/c", src);
+                Object cb26 = b26.wrapClientboundPacket("marrow:a/b/c", src);
+                Object sb26 = b26.wrapServerboundPacket("marrow:a/b/c", src);
+                if (src.length > 0) {
+                    src[0] ^= (byte) 0xFF;
+                    src[src.length - 1] ^= (byte) 0xFF;
+                }
+                assertDecodedEquals(b21.unwrapPacket(cb21), "marrow:a/b/c", cases[i], "1.21.1 cb len=" + cases[i].length);
+                assertDecodedEquals(b21.unwrapPacket(sb21), "marrow:a/b/c", cases[i], "1.21.1 sb len=" + cases[i].length);
+                assertDecodedEquals(b26.unwrapPacket(cb26), "marrow:a/b/c", cases[i], "26.1.2 cb len=" + cases[i].length);
+                assertDecodedEquals(b26.unwrapPacket(sb26), "marrow:a/b/c", cases[i], "26.1.2 sb len=" + cases[i].length);
+            }
+
+            // toString() fallback when getNamespace/getPath are unmapped (1.21.1 non-identity) and 26.1.2 identity.
+            List<MvEntry> noIdGetters21 = new ArrayList<MvEntry>();
+            for (MvEntry entry : full21) {
+                if (!entry.key.contains("\tgetNamespace\t") && !entry.key.contains("\tgetPath\t")) {
+                    noIdGetters21.add(entry);
+                }
+            }
+            HostNetPayloadBridge b21Str = HostNetPayloadBridge.bind(
+                    MC_1_21_1, SymbolTable.parse(buildTestMvmap(MC_1_21_1, noIdGetters21)), cl, diag);
+            check(b21Str != null, "1.21.1 bind succeeds without getNamespace/getPath");
+            Object sb21StrPkt = b21Str.wrapServerboundPacket("mod_1.2-beta:path_0-9.x/y", sample);
+            assertDecodedEquals(b21Str.unwrapPacket(sb21StrPkt), "mod_1.2-beta:path_0-9.x/y", sample, "1.21.1 toString");
+            Object sb26StrPkt = b26Str.wrapServerboundPacket("mod_1.2-beta:path_0-9.x/y", sample);
+            assertDecodedEquals(b26Str.unwrapPacket(sb26StrPkt), "mod_1.2-beta:path_0-9.x/y", sample, "26.1.2 identity");
+
+            // StreamCodec encode/decode round-trip into unwrapPacket.
+            NetCodec21 wireCodec21 = (NetCodec21) b21.createStreamCodec("marrow:raw");
+            NetClientbound21 wrapped21 = (NetClientbound21) b21.wrapClientboundPacket("marrow:raw", maxBuf);
+            NetBuf21 wireBuf21 = new NetBuf21();
+            wireCodec21.encode(wireBuf21, wrapped21.body());
+            eq(maxBuf.length, wireBuf21.readableBytes(), "encoded 130,800 B payload size");
+            NetPayload21 decodedPay21 = (NetPayload21) wireCodec21.decode(wireBuf21);
+            assertDecodedEquals(b21.unwrapPacket(new NetServerbound21(decodedPay21)),
+                    "marrow:raw", maxBuf, "1.21.1 codec wire round-trip");
+
+            NetCodec26 wireCodec26 = (NetCodec26) b26.createStreamCodec("marrow:raw");
+            NetServerbound26 wrapped26 = (NetServerbound26) b26.wrapServerboundPacket("marrow:raw", sample);
+            NetBuf26 wireBuf26 = new NetBuf26();
+            wireCodec26.encode(wireBuf26, wrapped26.payload());
+            NetPayload26 decodedPay26 = (NetPayload26) wireCodec26.decode(wireBuf26);
+            assertDecodedEquals(b26.unwrapPacket(new NetClientbound26(decodedPay26)),
+                    "marrow:raw", sample, "26.1.2 codec wire round-trip");
+
+            // 6. DecodedPayload immutability and equals/hashCode/validation.
+            DecodedPayload dp1 = new DecodedPayload("marrow:raw", sample);
+            byte[] view = dp1.data();
+            view[0] ^= (byte) 0xFF;
+            check(Arrays.equals(sample, dp1.data()), "DecodedPayload.data() returns defensive copy");
+            eq(sample.length, dp1.length(), "DecodedPayload.length()");
+            DecodedPayload dp2 = new DecodedPayload("marrow:raw", sample.clone());
+            check(dp1.equals(dp2) && dp1.hashCode() == dp2.hashCode(), "DecodedPayload value equality");
+            check(dp1.toString().contains("marrow:raw"), "DecodedPayload.toString includes channel");
+            boolean dpRejected = false;
+            try { new DecodedPayload(null, empty); } catch (IllegalArgumentException ex) { dpRejected = true; }
+            check(dpRejected, "DecodedPayload rejects null channel");
+            dpRejected = false;
+            try { new DecodedPayload("marrow:raw", null); } catch (IllegalArgumentException ex) { dpRejected = true; }
+            check(dpRejected, "DecodedPayload rejects null data");
+            dpRejected = false;
+            try { new DecodedPayload("marrow:raw", new byte[130_801]); } catch (IllegalArgumentException ex) { dpRejected = true; }
+            check(dpRejected, "DecodedPayload rejects oversized data");
+
+            // 7. Non-Marrow / unknown / null packets unwrap to null without warning spam.
+            HostDiagRing unwrapDiag = new HostDiagRing();
+            HostNetPayloadBridge b21Unwrap = HostNetPayloadBridge.bind(MC_1_21_1, sym21, cl, unwrapDiag);
+            check(b21Unwrap.unwrapPacket(null) == null, "unwrap null -> null");
+            check(b21Unwrap.unwrapPacket("not-a-packet") == null, "unwrap unrelated -> null");
+            check(b21Unwrap.unwrapPacket(new NetClientbound21(null)) == null, "unwrap null inner -> null");
+            check(b21Unwrap.unwrapPacket(new NetServerbound21(
+                    new NetForeignPayload21(new NetType21(expectedKey)))) == null,
+                    "unwrap foreign CustomPacketPayload -> null");
+            check(b21Unwrap.unwrapPacket(wrapped26) == null, "unwrap cross-version packet -> null");
+            eq(0, unwrapDiag.size(), "normal non-Marrow unwrap emits no diagnostics");
+
+            // 8. MAX_CHANNELS = 256 cap.
+            HostDiagRing capDiag = new HostDiagRing();
+            HostNetPayloadBridge capBridge = HostNetPayloadBridge.bind(MC_1_21_1, sym21, cl, capDiag);
+            Object firstType = null;
+            Object lastType = null;
+            for (int i = 0; i < HostNetPayloadBridge.MAX_CHANNELS; i++) {
+                Object t = capBridge.getOrCreatePayloadType("marrow:ch_" + i);
+                check(t != null, "channel " + i + " accepted within cap");
+                if (i == 0) firstType = t;
+                if (i == HostNetPayloadBridge.MAX_CHANNELS - 1) lastType = t;
+            }
+            eq(256, capBridge.cachedChannelCount(), "cache filled to 256");
+            check(capBridge.getOrCreatePayloadType("marrow:ch_256") == null, "257th channel rejected");
+            check(capBridge.createStreamCodec("marrow:ch_256") == null, "257th codec rejected");
+            check(capBridge.wrapClientboundPacket("marrow:ch_256", empty) == null, "257th cb rejected");
+            check(capBridge.wrapServerboundPacket("marrow:ch_256", empty) == null, "257th sb rejected");
+            check(!capBridge.registerCodecIntoMap(codecMap, "marrow:ch_256"), "257th map insert rejected");
+            check(diagContains(capDiag, HostNetPayloadBridge.DIAG_CHANNEL_LIMIT),
+                    "257th channel logs DIAG_CHANNEL_LIMIT");
+            eq(256, capBridge.cachedChannelCount(), "cache stays at 256 after rejection");
+            check(capBridge.getOrCreatePayloadType("marrow:ch_0") == firstType,
+                    "existing ch_0 still returned at cap");
+            check(capBridge.getOrCreatePayloadType("marrow:ch_255") == lastType,
+                    "existing ch_255 still returned at cap");
+            check(capBridge.wrapClientboundPacket("marrow:ch_255", sample) != null,
+                    "existing ch_255 still wraps at cap");
+
+            // 9. sendPacket: normal, cached repeat, null/wrong-type, throwing, non-VM Error, VMError, 1.21.1 vs 26.1.2.
+            NetServerGame21 srvListener = new NetServerGame21();
+            NetClientCommon21 cliListener = new NetClientCommon21();
+            NetConn21 conn = new NetConn21();
+            check(!b21.sendPacket(null, wrapped21), "sendPacket null listener -> false");
+            check(!b21.sendPacket(srvListener, null), "sendPacket null packet -> false");
+            check(!b21.sendPacket(srvListener, "not-a-packet"), "sendPacket non-Packet -> false");
+            check(b21.sendPacket(srvListener, wrapped21), "sendPacket ServerGameListener #1");
+            check(b21.sendPacket(srvListener, wrapped21), "sendPacket ServerGameListener #2 (cached)");
+            eq(2, srvListener.sent.size(), "ServerGameListener received 2 packets");
+            check(b21.sendPacket(cliListener, wrapped21), "sendPacket ClientCommonListener");
+            eq(1, cliListener.sent.size(), "ClientCommonListener received 1 packet");
+            check(b21.sendPacket(conn, wrapped21), "sendPacket Connection");
+            eq(1, conn.sent.size(), "Connection received 1 packet");
+            check(!b21.sendPacket(new NetUnmappedSender21(), wrapped21),
+                    "1.21.1 rejects unmapped listener even with send(Packet)");
+            check(!b21Min.sendPacket(conn, wrapped21),
+                    "minimal 1.21.1 bridge rejects unmapped Connection.send");
+            check(b21Min.sendPacket(srvListener, wrapped21),
+                    "minimal 1.21.1 bridge still sends via mapped ServerCommonPacketListenerImpl");
+
+            HostDiagRing sendDiag = new HostDiagRing();
+            HostNetPayloadBridge b21Send = HostNetPayloadBridge.bind(MC_1_21_1, sym21, cl, sendDiag);
+            check(!b21Send.sendPacket(new NetThrowingServer21(new IllegalStateException("boom"), null), wrapped21),
+                    "throwing RuntimeException listener returns false");
+            check(!b21Send.sendPacket(new NetThrowingServer21(null, new AssertionError("non-vm")), wrapped21),
+                    "throwing non-VM Error listener returns false");
+            check(diagContains(sendDiag, HostNetPayloadBridge.DIAG_SEND_FAIL),
+                    "throwing listener logs DIAG_SEND_FAIL");
+
+            VirtualMachineError vmErr = new VirtualMachineError("synthetic-oom") {
+                private static final long serialVersionUID = 1L;
+            };
+            boolean vmPropagated = false;
+            try {
+                b21Send.sendPacket(new NetThrowingServer21(null, vmErr), wrapped21);
+            } catch (VirtualMachineError caught) {
+                vmPropagated = (caught == vmErr);
+            }
+            check(vmPropagated, "VirtualMachineError propagates out of sendPacket");
+
+            // 26.1.2 identity mode discovers public send(Packet) on unmapped concrete sender and caches it.
+            NetCustomSender26 sender26 = new NetCustomSender26();
+            check(b26.sendPacket(sender26, wrapped26), "26.1.2 identity send #1");
+            check(b26.sendPacket(sender26, wrapped26), "26.1.2 identity send #2");
+            eq(2, sender26.sent.size(), "26.1.2 sender received 2 packets");
+
+            // 10. ClassLoader isolation: retired child ClassLoader and bridge remain GC-collectible.
+            WeakReference<?>[] refs = exerciseDisposableNetBridge(cl);
+            for (int i = 0; i < 120; i++) {
+                if (refs[0].get() == null && refs[1].get() == null) {
+                    break;
+                }
+                gcKeepAlive = new byte[64 * 1024];
+                gcKeepAlive = null;
+                System.gc();
+                LockSupport.parkNanos(10_000_000L);
+            }
+            check(refs[0].get() == null, "retired HostNetPayloadBridge collected");
+            check(refs[1].get() == null, "retired child ClassLoader collected");
+        } finally {
+            MarrowPayloadFactory.clearForTest(NetType21.class, NetBuf21.class, NetType26.class, NetBuf26.class);
+        }
+    }
+
+    private static WeakReference<?>[] exerciseDisposableNetBridge(ClassLoader parent) throws Exception {
+        String bufInternal = "com/marrow/test/DisposableNetBuf21";
+        String listenerInternal = "com/marrow/test/DisposableNetListener21";
+        NetDisposableLoader loader = new NetDisposableLoader(parent, bufInternal, listenerInternal);
+        SymbolTable sym = SymbolTable.parse(buildTestMvmap(MC_1_21_1, buildNetEntries21(bufInternal, false, false)));
+        HostNetPayloadBridge bridge = HostNetPayloadBridge.bind(MC_1_21_1, sym, loader, null);
+        check(bridge != null, "disposable child bridge bound");
+        check(bridge.isBoundToLoader(loader), "disposable child bridge matches loader");
+        Object pkt = bridge.wrapClientboundPacket("marrow:gc", new byte[] { 7, 8, 9 });
+        Class<?> listenerCls = loader.loadClass(listenerInternal.replace('/', '.'));
+        Object listener = listenerCls.getConstructor().newInstance();
+        check(bridge.sendPacket(listener, pkt), "disposable child listener send succeeds");
+        assertDecodedEquals(bridge.unwrapPacket(pkt), "marrow:gc", new byte[] { 7, 8, 9 }, "disposable unwrap");
+        return new WeakReference<?>[] {
+            new WeakReference<HostNetPayloadBridge>(bridge),
+            new WeakReference<ClassLoader>(loader)
+        };
+    }
+
+    private static void assertDecodedEquals(
+            DecodedPayload decoded, String expectedChannel, byte[] expectedBytes, String label) {
+        check(decoded != null, label + ": decoded must not be null");
+        eq(expectedChannel, decoded.channelId(), label + ": channelId");
+        byte[] actual = decoded.data();
+        check(Arrays.equals(expectedBytes, actual), label + ": payload bytes exact");
+        if (actual.length > 0) {
+            actual[0] ^= (byte) 0xAA;
+            check(Arrays.equals(expectedBytes, decoded.data()), label + ": decoded data immutable");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 22. VanillaRegistryCatalog read-only block lookup helpers
+    // -----------------------------------------------------------------------
+
+    public static final class VrcBlock17 {
+        public static final VrcBlockReg17 REG = new VrcBlockReg17();
+        public final String name;
+        public VrcBlock17(String name) { this.name = name; }
+    }
+
+    public static final class VrcBlockReg17 {
+        private final Map<String, VrcBlock17> byName = new LinkedHashMap<String, VrcBlock17>();
+        private final Map<Object, Integer> byObj = new LinkedHashMap<Object, Integer>();
+
+        void put(int id, String name, VrcBlock17 blk) {
+            String key = name.indexOf(':') < 0 ? ("minecraft:" + name) : name;
+            byName.put(key, blk);
+            byObj.put(blk, Integer.valueOf(id));
+        }
+
+        public boolean hasKey(String k) {
+            String key = k.indexOf(':') < 0 ? ("minecraft:" + k) : k;
+            return byName.containsKey(key);
+        }
+
+        public Object lookup(String k) {
+            String key = k.indexOf(':') < 0 ? ("minecraft:" + k) : k;
+            return byName.get(key);
+        }
+
+        public int idOf(Object obj) {
+            Integer v = byObj.get(obj);
+            return v != null ? v.intValue() : -1;
+        }
+    }
+
+    public static final class VrcBuiltIn21 {
+        public static final VrcDefaultedReg21 BLOCKS = new VrcDefaultedReg21();
+    }
+
+    public static final class VrcDefaultedReg21 {
+        final Object air = "block_air_21";
+        final Object stone = "block_stone_21";
+
+        public boolean has(NetLoc21 id) {
+            return NetLoc21.ofPair("minecraft", "air").equals(id)
+                    || NetLoc21.ofPair("minecraft", "stone").equals(id);
+        }
+
+        public Object fetch(NetLoc21 id) {
+            if (NetLoc21.ofPair("minecraft", "stone").equals(id)) return stone;
+            return air; // DefaultedRegistry returns air for missing keys.
+        }
+
+        public int rawId(Object val) {
+            if (val == air) return 0;
+            if (val == stone) return 1;
+            return -1;
+        }
+    }
+
+    public static final class VrcBuiltIn26 {
+        public static final VrcDefaultedReg26 BLOCK = new VrcDefaultedReg26();
+    }
+
+    public static final class VrcDefaultedReg26 {
+        final Object air = "block_air_26";
+        final Object deepslate = "block_deepslate_26";
+
+        public boolean containsKey(NetId26 id) {
+            return NetId26.fromNamespaceAndPath("minecraft", "air").equals(id)
+                    || NetId26.fromNamespaceAndPath("minecraft", "deepslate").equals(id);
+        }
+
+        public Object getValue(NetId26 id) {
+            if (NetId26.fromNamespaceAndPath("minecraft", "deepslate").equals(id)) return deepslate;
+            return air;
+        }
+
+        public Optional<Object> get(NetId26 id) {
+            return Optional.of(getValue(id));
+        }
+
+        public int getId(Object val) {
+            if (val == air) return 0;
+            if (val == deepslate) return 42;
+            return -1;
+        }
+    }
+
+    private static void testVanillaRegistryCatalogBlockLookups() throws Exception {
+        ClassLoader cl = ProxyFactoryTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+
+        // 1.7.10
+        VrcBlock17 air17 = new VrcBlock17("air");
+        VrcBlock17 stone17 = new VrcBlock17("stone");
+        VrcBlock17.REG.put(0, "air", air17);
+        VrcBlock17.REG.put(1, "minecraft:stone", stone17);
+        String b17 = internalName(VrcBlock17.class);
+        String r17 = internalName(VrcBlockReg17.class);
+        SymbolTable sym17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/block/Block", b17, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/block/Block\tblockRegistry", "REG", "L" + r17 + ";", SymbolTable.KIND_FIELD),
+                new MvEntry("C\tnet/minecraft/util/RegistryNamespaced", r17, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/util/RegistryNamespaced\tcontainsKey\t(Ljava/lang/String;)Z",
+                        "hasKey", "(Ljava/lang/String;)Z", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/util/RegistryNamespaced\tgetObject\t(Ljava/lang/String;)Ljava/lang/Object;",
+                        "lookup", "(Ljava/lang/String;)Ljava/lang/Object;", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/util/RegistryNamespaced\tgetIDForObject\t(Ljava/lang/Object;)I",
+                        "idOf", "(Ljava/lang/Object;)I", SymbolTable.KIND_METHOD)
+        )));
+        check(VanillaRegistryCatalog.findBlockByKey(MC_1_7_10, null, cl, "minecraft:stone", diag) == null,
+                "null SymbolTable returns null");
+        check(!VanillaRegistryCatalog.hasBlock(MC_1_7_10, sym17, cl, "minecraft:Stone", diag),
+                "invalid uppercase key rejected");
+        check(VanillaRegistryCatalog.hasBlock(MC_1_7_10, sym17, cl, "minecraft:stone", diag), "1.7.10 has stone");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_1_7_10, sym17, cl, "stone", diag) == stone17,
+                "1.7.10 bare key resolves stone");
+        eq(1, VanillaRegistryCatalog.lookupBlockId(MC_1_7_10, sym17, cl, "minecraft:stone", diag), "1.7.10 stone id");
+        eq(0, VanillaRegistryCatalog.lookupBlockId(MC_1_7_10, sym17, cl, "minecraft:air", diag), "1.7.10 air id");
+        check(!VanillaRegistryCatalog.hasBlock(MC_1_7_10, sym17, cl, "minecraft:missing", diag), "1.7.10 missing false");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_1_7_10, sym17, cl, "minecraft:missing", diag) == null,
+                "1.7.10 missing null");
+        eq(-1, VanillaRegistryCatalog.lookupBlockId(MC_1_7_10, sym17, cl, "minecraft:missing", diag),
+                "1.7.10 missing id -1");
+
+        // 1.21.1 (DefaultedRegistry returns air on missing keys; containsKey must gate it)
+        String loc21 = internalName(NetLoc21.class);
+        String bi21 = internalName(VrcBuiltIn21.class);
+        String reg21 = internalName(VrcDefaultedReg21.class);
+        List<MvEntry> v21 = Arrays.asList(
+                new MvEntry("C\tnet/minecraft/core/registries/BuiltInRegistries", bi21, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/core/registries/BuiltInRegistries\tBLOCK", "BLOCKS", "L" + reg21 + ";", SymbolTable.KIND_FIELD),
+                new MvEntry("C\tnet/minecraft/core/Registry", reg21, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/IdMap", reg21, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/resources/ResourceLocation", loc21, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/resources/ResourceLocation\tfromNamespaceAndPath\t"
+                        + "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+                        "ofPair", "(Ljava/lang/String;Ljava/lang/String;)L" + loc21 + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Registry\tcontainsKey\t(Lnet/minecraft/resources/ResourceLocation;)Z",
+                        "has", "(L" + loc21 + ";)Z", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Registry\tget\t(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
+                        "fetch", "(L" + loc21 + ";)Ljava/lang/Object;", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/IdMap\tgetId\t(Ljava/lang/Object;)I",
+                        "rawId", "(Ljava/lang/Object;)I", SymbolTable.KIND_METHOD)
+        );
+        SymbolTable sym21 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, v21));
+        check(VanillaRegistryCatalog.hasBlock(MC_1_21_1, sym21, cl, "minecraft:stone", diag), "1.21.1 has stone");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_1_21_1, sym21, cl, "stone", diag) == VrcBuiltIn21.BLOCKS.stone,
+                "1.21.1 finds stone");
+        eq(1, VanillaRegistryCatalog.lookupBlockId(MC_1_21_1, sym21, cl, "minecraft:stone", diag), "1.21.1 stone id");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_1_21_1, sym21, cl, "minecraft:air", diag) == VrcBuiltIn21.BLOCKS.air,
+                "1.21.1 finds explicit air");
+        eq(0, VanillaRegistryCatalog.lookupBlockId(MC_1_21_1, sym21, cl, "minecraft:air", diag), "1.21.1 air id");
+        check(!VanillaRegistryCatalog.hasBlock(MC_1_21_1, sym21, cl, "minecraft:missing", diag),
+                "1.21.1 missing is false (not defaulted air)");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_1_21_1, sym21, cl, "minecraft:missing", diag) == null,
+                "1.21.1 missing is null (not defaulted air)");
+        eq(-1, VanillaRegistryCatalog.lookupBlockId(MC_1_21_1, sym21, cl, "minecraft:missing", diag),
+                "1.21.1 missing id -1");
+
+        // Missing containsKey on modern DefaultedRegistry fails closed.
+        List<MvEntry> v21NoContains = new ArrayList<MvEntry>();
+        for (MvEntry entry : v21) {
+            if (!entry.key.contains("\tcontainsKey\t")) {
+                v21NoContains.add(entry);
+            }
+        }
+        SymbolTable sym21NoContains = SymbolTable.parse(buildTestMvmap(MC_1_21_1, v21NoContains));
+        check(!VanillaRegistryCatalog.hasBlock(MC_1_21_1, sym21NoContains, cl, "minecraft:stone", diag),
+                "1.21.1 without containsKey fails closed");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_1_21_1, sym21NoContains, cl, "minecraft:stone", diag) == null,
+                "1.21.1 findBlockByKey without containsKey fails closed");
+
+        // 26.1.2 (Identifier + getValue preferred over get->Optional)
+        String id26 = internalName(NetId26.class);
+        String bi26 = internalName(VrcBuiltIn26.class);
+        String reg26 = internalName(VrcDefaultedReg26.class);
+        SymbolTable sym26 = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/core/registries/BuiltInRegistries", bi26, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/core/registries/BuiltInRegistries\tBLOCK", "BLOCK", "L" + reg26 + ";", SymbolTable.KIND_FIELD),
+                new MvEntry("C\tnet/minecraft/core/Registry", reg26, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/IdMap", reg26, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/resources/Identifier", id26, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/resources/Identifier\tfromNamespaceAndPath\t"
+                        + "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                        "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + id26 + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Registry\tcontainsKey\t(Lnet/minecraft/resources/Identifier;)Z",
+                        "containsKey", "(L" + id26 + ";)Z", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Registry\tgetValue\t(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
+                        "getValue", "(L" + id26 + ";)Ljava/lang/Object;", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/IdMap\tgetId\t(Ljava/lang/Object;)I",
+                        "getId", "(Ljava/lang/Object;)I", SymbolTable.KIND_METHOD)
+        )));
+        check(VanillaRegistryCatalog.hasBlock(MC_26_1_2, sym26, cl, "minecraft:deepslate", diag),
+                "26.1.2 has deepslate");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_26_1_2, sym26, cl, "deepslate", diag) == VrcBuiltIn26.BLOCK.deepslate,
+                "26.1.2 finds deepslate (unwrapped, not Optional)");
+        eq(42, VanillaRegistryCatalog.lookupBlockId(MC_26_1_2, sym26, cl, "minecraft:deepslate", diag),
+                "26.1.2 deepslate id");
+        eq(0, VanillaRegistryCatalog.lookupBlockId(MC_26_1_2, sym26, cl, "minecraft:air", diag),
+                "26.1.2 air id");
+        check(!VanillaRegistryCatalog.hasBlock(MC_26_1_2, sym26, cl, "minecraft:missing", diag),
+                "26.1.2 missing is false");
+        check(VanillaRegistryCatalog.findBlockByKey(MC_26_1_2, sym26, cl, "minecraft:missing", diag) == null,
+                "26.1.2 missing is null");
+        eq(-1, VanillaRegistryCatalog.lookupBlockId(MC_26_1_2, sym26, cl, "minecraft:missing", diag),
+                "26.1.2 missing id -1");
     }
 }

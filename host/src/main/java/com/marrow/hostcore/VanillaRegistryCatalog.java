@@ -91,6 +91,7 @@ public final class VanillaRegistryCatalog {
     private static final String ID_WATER = "minecraft:water";
     private static final String ID_LAVA = "minecraft:lava";
 
+    private static final String MC17_BLOCK = "net/minecraft/block/Block";
     private static final String MC17_ITEM = "net/minecraft/item/Item";
     private static final String MC17_ITEM_STACK = "net/minecraft/item/ItemStack";
     private static final String MC17_REGISTRY_NAMESPACED = "net/minecraft/util/RegistryNamespaced";
@@ -99,6 +100,7 @@ public final class VanillaRegistryCatalog {
 
     private static final String MC_BUILT_IN_REGISTRIES = "net/minecraft/core/registries/BuiltInRegistries";
     private static final String MC_REGISTRY = "net/minecraft/core/Registry";
+    private static final String MC_ID_MAP = "net/minecraft/core/IdMap";
     private static final String MC_RESOURCE_KEY = "net/minecraft/resources/ResourceKey";
     private static final String MC_RESOURCE_LOC = "net/minecraft/resources/ResourceLocation";
     private static final String MC_IDENTIFIER = "net/minecraft/resources/Identifier";
@@ -110,6 +112,7 @@ public final class VanillaRegistryCatalog {
     private static final String MC_FORMATTED_TEXT = "net/minecraft/network/chat/FormattedText";
     private static final String MC_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
 
+    private static final String REG_PATH_BLOCK = "block";
     private static final String REG_PATH_ITEM = "item";
     private static final String REG_PATH_FLUID = "fluid";
     private static final String REG_PATH_CREATIVE_TAB = "creative_mode_tab";
@@ -693,6 +696,378 @@ public final class VanillaRegistryCatalog {
             return collectLegacy17(mcVersion, syms, cl, diag);
         }
         return collectModern(mcVersion, syms, cl, diag);
+    }
+
+    // -------------------------------------------------------------------------
+    // Read-Only Block Registry Lookups (1.7.10, 1.21.1, 26.1.2)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Looks up a registered block instance by canonical key (such as {@code "minecraft:stone"} or
+     * {@code "stone"}) across Minecraft {@code 1.7.10}, {@code 1.21.1}, and {@code 26.1.2}.
+     *
+     * <p>On {@code 1.21.1} and {@code 26.1.2}, checks {@code Registry.containsKey} before reading
+     * the value so missing keys return {@code null} instead of {@code DefaultedRegistry}'s
+     * {@code minecraft:air} default. Fails closed to {@code null} when {@code syms} is
+     * {@code null}, {@code key} is invalid, or required registry symbols are absent.
+     */
+    public static Object findBlockByKey(
+        int mcVersion,
+        SymbolTable syms,
+        ClassLoader loader,
+        String key,
+        HostDiagRing diag
+    ) {
+        BlockLookupResult res = lookupBlockInternal(mcVersion, syms, loader, key, diag, true, false);
+        return res != null && res.found ? res.block : null;
+    }
+
+    /**
+     * Returns {@code true} if the target Minecraft version's block registry contains {@code key}
+     * (such as {@code "minecraft:stone"} or {@code "stone"}). Fails closed to {@code false} when
+     * {@code syms} is {@code null}, {@code key} is invalid, or required registry symbols are
+     * absent.
+     */
+    public static boolean hasBlock(
+        int mcVersion,
+        SymbolTable syms,
+        ClassLoader loader,
+        String key,
+        HostDiagRing diag
+    ) {
+        BlockLookupResult res = lookupBlockInternal(mcVersion, syms, loader, key, diag, false, false);
+        return res != null && res.found;
+    }
+
+    /**
+     * Returns the non-negative numeric block registry ID for {@code key} across Minecraft
+     * {@code 1.7.10}, {@code 1.21.1}, and {@code 26.1.2}, or {@code -1} when absent or when
+     * required registry symbols are missing.
+     */
+    public static int lookupBlockId(
+        int mcVersion,
+        SymbolTable syms,
+        ClassLoader loader,
+        String key,
+        HostDiagRing diag
+    ) {
+        BlockLookupResult res = lookupBlockInternal(mcVersion, syms, loader, key, diag, true, true);
+        return res != null && res.found ? res.numericId : -1;
+    }
+
+    private static final class BlockLookupResult {
+        final boolean found;
+        final Object block;
+        final int numericId;
+
+        BlockLookupResult(boolean found, Object block, int numericId) {
+            this.found = found;
+            this.block = block;
+            this.numericId = numericId;
+        }
+    }
+
+    private static BlockLookupResult lookupBlockInternal(
+        int mcVersion,
+        SymbolTable syms,
+        ClassLoader loader,
+        String key,
+        HostDiagRing diag,
+        boolean fetchValue,
+        boolean fetchId
+    ) {
+        if (syms == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "Cannot look up block: SymbolTable is null (mc=" + mcVersion + ")");
+            return null;
+        }
+        String normalized = normalizeResourceId(key);
+        if (!HostNetPayloadBridge.isValidChannelId(normalized)) {
+            return null;
+        }
+        ClassLoader cl = resolveClassLoader(loader);
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            return lookupBlockLegacy17(mcVersion, syms, cl, normalized, diag, fetchValue, fetchId);
+        }
+        return lookupBlockModern(mcVersion, syms, cl, normalized, diag, fetchValue, fetchId);
+    }
+
+    private static BlockLookupResult lookupBlockLegacy17(
+        int mcVersion,
+        SymbolTable syms,
+        ClassLoader cl,
+        String normalized,
+        HostDiagRing diag,
+        boolean fetchValue,
+        boolean fetchId
+    ) {
+        Class<?> clsBlock = loadMappedClass(syms, cl, MC17_BLOCK);
+        if (clsBlock == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "1.7.10 Block class not found (mc=" + mcVersion
+                    + ", mapped=" + syms.findClass(MC17_BLOCK) + ")");
+            return null;
+        }
+        Object blockRegistry = readMappedStaticField(syms, clsBlock, MC17_BLOCK, "blockRegistry", diag);
+        if (blockRegistry == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "1.7.10 Block.blockRegistry is unavailable (mc=" + mcVersion + ")");
+            return null;
+        }
+        Class<?> clsRegNs = loadMappedClass(syms, cl, MC17_REGISTRY_NAMESPACED);
+        Class<?> clsRegSimple = loadMappedClass(syms, cl, MC17_REGISTRY_SIMPLE);
+        Class<?> concrete = blockRegistry.getClass();
+        Class<?>[] strParam = new Class<?>[] { String.class };
+        Class<?>[] objParam = new Class<?>[] { Object.class };
+
+        Method mContains = findMappedMethod(syms, clsRegNs, MC17_REGISTRY_NAMESPACED,
+            "containsKey", "(Ljava/lang/String;)Z", false, strParam);
+        if (mContains == null) {
+            mContains = findMappedMethod(syms, concrete, MC17_REGISTRY_NAMESPACED,
+                "containsKey", "(Ljava/lang/String;)Z", false, strParam);
+        }
+
+        Method mGetObject = findMappedMethod(syms, clsRegNs, MC17_REGISTRY_NAMESPACED,
+            "getObject", "(Ljava/lang/String;)Ljava/lang/Object;", false, strParam);
+        if (mGetObject == null) {
+            mGetObject = findMappedMethod(syms, concrete, MC17_REGISTRY_NAMESPACED,
+                "getObject", "(Ljava/lang/String;)Ljava/lang/Object;", false, strParam);
+        }
+        if (mGetObject == null) {
+            mGetObject = findMappedMethod(syms, clsRegSimple, MC17_REGISTRY_SIMPLE,
+                "getObject", "(Ljava/lang/Object;)Ljava/lang/Object;", false, objParam);
+        }
+
+        if (mContains != null) {
+            Object present = invokeObj1(mContains, blockRegistry, normalized, diag,
+                normalized, "RegistryNamespaced.containsKey");
+            if (!Boolean.TRUE.equals(present)) {
+                return null;
+            }
+            if (!fetchValue) {
+                return new BlockLookupResult(true, null, -1);
+            }
+        } else if (mGetObject == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "1.7.10 blockRegistry exposes no mapped containsKey or getObject");
+            return null;
+        }
+
+        if (mGetObject == null) {
+            warn(diag, DIAG_REGISTRY_MISSING, "1.7.10 blockRegistry exposes no mapped getObject");
+            return null;
+        }
+        Object block = invokeObj1(mGetObject, blockRegistry, normalized, diag,
+            normalized, "RegistryNamespaced.getObject");
+        if (block == null) {
+            return null;
+        }
+        if (!fetchId) {
+            return new BlockLookupResult(true, block, -1);
+        }
+        int id = resolveLegacyBlockId(syms, clsBlock, clsRegNs, blockRegistry, block, normalized, diag);
+        return new BlockLookupResult(true, block, id);
+    }
+
+    private static int resolveLegacyBlockId(
+        SymbolTable syms,
+        Class<?> clsBlock,
+        Class<?> clsRegNs,
+        Object blockRegistry,
+        Object block,
+        String normalized,
+        HostDiagRing diag
+    ) {
+        Class<?>[] objParam = new Class<?>[] { Object.class };
+        Method mGetId = findMappedMethod(syms, clsRegNs, MC17_REGISTRY_NAMESPACED,
+            "getIDForObject", "(Ljava/lang/Object;)I", false, objParam);
+        if (mGetId == null) {
+            mGetId = findMappedMethod(syms, blockRegistry.getClass(), MC17_REGISTRY_NAMESPACED,
+                "getIDForObject", "(Ljava/lang/Object;)I", false, objParam);
+        }
+        if (mGetId != null) {
+            Object raw = invokeObj1(mGetId, blockRegistry, block, diag,
+                normalized, "RegistryNamespaced.getIDForObject");
+            if (raw instanceof Number) {
+                int id = ((Number) raw).intValue();
+                return id >= 0 ? id : -1;
+            }
+        }
+        Method mBlockId = findMappedMethod(syms, clsBlock, MC17_BLOCK,
+            "getIdFromBlock", "(L" + MC17_BLOCK + ";)I", true, new Class<?>[] { clsBlock });
+        if (mBlockId != null) {
+            try {
+                Object raw = mBlockId.invoke(null, block);
+                if (raw instanceof Number) {
+                    int id = ((Number) raw).intValue();
+                    return id >= 0 ? id : -1;
+                }
+            } catch (Throwable t) {
+                rethrowIfFatal(t);
+                warn(diag, DIAG_COLLECT_WARN,
+                    "Block.getIdFromBlock failed for " + normalized + ": " + describeThrowable(t));
+            }
+        }
+        return -1;
+    }
+
+    private static BlockLookupResult lookupBlockModern(
+        int mcVersion,
+        SymbolTable syms,
+        ClassLoader cl,
+        String normalized,
+        HostDiagRing diag,
+        boolean fetchValue,
+        boolean fetchId
+    ) {
+        Class<?> clsBuiltIn = loadMappedClass(syms, cl, MC_BUILT_IN_REGISTRIES);
+        if (clsBuiltIn == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "BuiltInRegistries class not found (mc=" + mcVersion
+                    + ", mapped=" + syms.findClass(MC_BUILT_IN_REGISTRIES) + ")");
+            return null;
+        }
+        ModernRegistryAccess access = ModernRegistryAccess.create(mcVersion, syms, cl);
+        if (access.clsId == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "Identifier/ResourceLocation class not found for block lookup (mc=" + mcVersion + ")");
+            return null;
+        }
+        Method regKeyMethod = resolveRegistryKeyMethod(syms, access.clsRegistry, access.clsResourceKey);
+        Object blockRegistry = findBuiltInRegistry(
+            syms, clsBuiltIn, access, regKeyMethod, "BLOCK", REG_PATH_BLOCK, diag);
+        if (blockRegistry == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "BuiltInRegistries.BLOCK is unavailable (mc=" + mcVersion + ")");
+            return null;
+        }
+        Object idObj = createModernIdentifier(syms, access.clsId, normalized, mcVersion, diag);
+        if (idObj == null) {
+            return null;
+        }
+        Class<?> concrete = blockRegistry.getClass();
+        Method mContains = resolveRegistryContainsKey(syms, access, concrete, mcVersion);
+        if (mContains == null) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "Registry.containsKey is unavailable for block lookup (mc=" + mcVersion + ")");
+            return null;
+        }
+        Object present = invokeObj1(mContains, blockRegistry, idObj, diag,
+            normalized, "Registry.containsKey");
+        if (!Boolean.TRUE.equals(present)) {
+            return null;
+        }
+        if (!fetchValue) {
+            return new BlockLookupResult(true, null, -1);
+        }
+        Method mGet = resolveRegistryGet(syms, access, concrete);
+        if (mGet == null || Optional.class.isAssignableFrom(mGet.getReturnType())) {
+            warn(diag, DIAG_REGISTRY_MISSING,
+                "Registry.get/getValue is unavailable for block lookup (mc=" + mcVersion + ")");
+            return null;
+        }
+        Object block = invokeObj1(mGet, blockRegistry, idObj, diag, normalized, "Registry.get");
+        if (block == null || block instanceof Optional<?>) {
+            return null;
+        }
+        if (!fetchId) {
+            return new BlockLookupResult(true, block, -1);
+        }
+        int id = resolveModernBlockId(syms, cl, blockRegistry, block, normalized, diag);
+        return new BlockLookupResult(true, block, id);
+    }
+
+    private static Object createModernIdentifier(
+        SymbolTable syms,
+        Class<?> clsId,
+        String normalized,
+        int mcVersion,
+        HostDiagRing diag
+    ) {
+        String firstOwner = mcVersion >= HostAbi.MC_26_1_2 ? MC_IDENTIFIER : MC_RESOURCE_LOC;
+        String secondOwner = mcVersion >= HostAbi.MC_26_1_2 ? MC_RESOURCE_LOC : MC_IDENTIFIER;
+        String[] owners = { firstOwner, secondOwner };
+        Class<?>[] twoStr = new Class<?>[] { String.class, String.class };
+        Class<?>[] oneStr = new Class<?>[] { String.class };
+        int colon = normalized.indexOf(':');
+        String ns = normalized.substring(0, colon);
+        String path = normalized.substring(colon + 1);
+
+        try {
+            for (int i = 0; i < owners.length; i++) {
+                String owner = owners[i];
+                Method m = findMappedMethod(syms, clsId, owner, "fromNamespaceAndPath",
+                    "(Ljava/lang/String;Ljava/lang/String;)L" + owner + ";", true, twoStr);
+                if (m != null) {
+                    Object res = m.invoke(null, ns, path);
+                    return clsId.isInstance(res) ? res : null;
+                }
+            }
+            for (int i = 0; i < owners.length; i++) {
+                String owner = owners[i];
+                Method m = findMappedMethod(syms, clsId, owner, "tryParse",
+                    "(Ljava/lang/String;)L" + owner + ";", true, oneStr);
+                if (m != null) {
+                    Object res = m.invoke(null, normalized);
+                    return clsId.isInstance(res) ? res : null;
+                }
+            }
+        } catch (Throwable t) {
+            rethrowIfFatal(t);
+            warn(diag, DIAG_COLLECT_WARN,
+                "Failed building identifier for '" + normalized + "': " + describeThrowable(t));
+            return null;
+        }
+        warn(diag, DIAG_REGISTRY_MISSING,
+            "No fromNamespaceAndPath or tryParse method found on " + clsId.getName());
+        return null;
+    }
+
+    private static Method resolveRegistryContainsKey(
+        SymbolTable syms,
+        ModernRegistryAccess access,
+        Class<?> concrete,
+        int mcVersion
+    ) {
+        String firstDesc = mcVersion >= HostAbi.MC_26_1_2
+            ? "(L" + MC_IDENTIFIER + ";)Z"
+            : "(L" + MC_RESOURCE_LOC + ";)Z";
+        String secondDesc = mcVersion >= HostAbi.MC_26_1_2
+            ? "(L" + MC_RESOURCE_LOC + ";)Z"
+            : "(L" + MC_IDENTIFIER + ";)Z";
+        Class<?>[] idParam = new Class<?>[] { access.clsId };
+        Method m = findRegistryMethod(syms, access.clsRegistry, concrete, "containsKey", firstDesc, idParam);
+        if (m != null) {
+            return m;
+        }
+        return findRegistryMethod(syms, access.clsRegistry, concrete, "containsKey", secondDesc, idParam);
+    }
+
+    private static int resolveModernBlockId(
+        SymbolTable syms,
+        ClassLoader cl,
+        Object blockRegistry,
+        Object block,
+        String normalized,
+        HostDiagRing diag
+    ) {
+        Class<?> clsIdMap = loadMappedClass(syms, cl, MC_ID_MAP);
+        Class<?>[] objParam = new Class<?>[] { Object.class };
+        Method mGetId = findMappedMethod(syms, clsIdMap, MC_ID_MAP,
+            "getId", "(Ljava/lang/Object;)I", false, objParam);
+        if (mGetId == null) {
+            mGetId = findMappedMethod(syms, blockRegistry.getClass(), MC_ID_MAP,
+                "getId", "(Ljava/lang/Object;)I", false, objParam);
+        }
+        if (mGetId == null) {
+            return -1;
+        }
+        Object raw = invokeObj1(mGetId, blockRegistry, block, diag, normalized, "IdMap.getId");
+        if (raw instanceof Number) {
+            int id = ((Number) raw).intValue();
+            return id >= 0 ? id : -1;
+        }
+        return -1;
     }
 
     // -------------------------------------------------------------------------
