@@ -1601,3 +1601,415 @@ test "remap_fast_buckets_28_to_28 and cross-flower bucket 6 render from all 6 ca
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+test "VesselTerrainPipeline preserves live CPU mirror bytes when replacement VBO fails on undersized region" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec_a: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_a.set(2i32, 2i32, 2i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    let sec_a_alt: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_a_alt.set(12i32, 12i32, 12i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    let sec_b: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec_b.set(6i32, 6i32, 6i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+
+    let sc_a: chunk.MesherScratch = chunk.MesherScratch.new()
+    let sc_a_alt: chunk.MesherScratch = chunk.MesherScratch.new()
+    let sc_b: chunk.MesherScratch = chunk.MesherScratch.new()
+    chunk.mesh_section_fast(sec_a, tbl, 0u16, mut sc_a)
+    chunk.mesh_section_fast(sec_a_alt, tbl, 0u16, mut sc_a_alt)
+    chunk.mesh_section_fast(sec_b, tbl, 0u16, mut sc_b)
+    assert sc_a.total_bytes() == 480u64 && sc_a_alt.total_bytes() == 480u64
+    let vis: u64 = chunk.compute_cave_visibility_36bit(sec_a)
+
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.region_initial_bytes = 960u32
+    cfg.region_max_bytes = 65_600u32
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(false)
+
+        let ka: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let kb: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+        let kc: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+        let ga0: u64 = pipe.ingest_section_data(ka, false)
+        let gb0: u64 = pipe.ingest_section_data(kb, false)
+        assert pipe.commit_section_mesh(ka, ga0, vis, sc_a).0
+        assert pipe.commit_section_mesh(kb, gb0, vis, sc_b).0
+
+        let slot_a: u64 = chunk.region_section_slot(0i32, 0i32, 0i32).to_u64()
+        let a_slice: ArenaSlice = pipe.regions[0u64].sec_slices[slot_a]
+        let a_off: u64 = a_slice.offset.to_u64()
+        let a_len: u64 = a_slice.len.to_u64()
+        let old_vbo: u32 = pipe.regions[0u64].region_vbo
+        let orig_a: Vec<u8> = gl_api.mock_gl_read_buffer(s, old_vbo, a_off, a_len)
+        assert orig_a.len() == a_len
+
+        // Fail growth on C so CPU arena grows 960 -> 1920 while GPU VBO remains 960 B.
+        let gc0: u64 = pipe.ingest_section_data(kc, false)
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !pipe.commit_section_mesh(kc, gc0, vis, sc_b).0
+        assert pipe.regions[0u64].arena.capacity_bytes >= 1920u32
+        assert pipe.regions[0u64].arena.gpu_capacity_bytes == 960u32
+        let used_before: u32 = pipe.regions[0u64].arena.used_bytes
+
+        // Attempt same-size replacement of A with distinct bytes while VBO creation fails again.
+        let ga1: u64 = pipe.ingest_section_data(ka, false)
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !pipe.commit_section_mesh(ka, ga1, vis, sc_a_alt).0
+        assert pipe.regions[0u64].sec_gen[slot_a] == ga0
+        assert pipe.regions[0u64].sec_slices[slot_a].offset == a_slice.offset
+        assert pipe.regions[0u64].sec_slices[slot_a].len == a_slice.len
+        assert pipe.regions[0u64].arena.used_bytes == used_before
+        assert pipe.regions[0u64].arena.gpu_capacity_bytes == 960u32
+        let i: u64 = 0u64
+        while i < a_len {
+            assert pipe.regions[0u64].cpu_vbo[a_off + i] == orig_a[i]
+            i += 1u64
+        }
+
+        // Also attempt a smaller in-place-resizable replacement of A (80 B) while VBO creation fails:
+        // arena span and used_bytes must remain untouched.
+        let tiny_buf: [u8; 80] = [0xABu8; 80]
+        let shared_buf: u32 = pipe.shared_ebo.buf
+        gl_api.mock_gl_fail_next_alloc(s)
+        let up_tiny: (bool, u32, u32) = vtp_upload_section_bytes(
+            mut pipe.regions[0u64],
+            slot_a,
+            shared_buf,
+            tiny_buf,
+            mut pipe.copy_ops.view_of_mut(),
+        )
+        assert !up_tiny.0
+        assert pipe.regions[0u64].arena.used_bytes == used_before
+        assert pipe.regions[0u64].sec_slices[slot_a].len == a_slice.len
+        let j: u64 = 0u64
+        while j < a_len {
+            assert pipe.regions[0u64].cpu_vbo[a_off + j] == orig_a[j]
+            j += 1u64
+        }
+
+        // Now B succeeds and uploads the whole CPU mirror into a replacement VBO.
+        // A's bytes in the new GPU VBO must still be A's original committed bytes (never A').
+        let gb1: u64 = pipe.ingest_section_data(kb, false)
+        let cb: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(kb, gb1, vis, sc_b)
+        assert cb.0 && cb.2 == 1u32
+        let new_vbo: u32 = pipe.regions[0u64].region_vbo
+        assert new_vbo != old_vbo
+        let after_a: Vec<u8> = gl_api.mock_gl_read_buffer(s, new_vbo, a_off, a_len)
+        assert after_a.len() == a_len
+        let k: u64 = 0u64
+        while k < a_len {
+            assert after_a[k] == orig_a[k]
+            k += 1u64
+        }
+
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+priv fn vtp_t_push_scratch_quad(
+    mut sc: chunk.MesherScratch,
+    bucket: u64,
+    v: chunk.FastTerrainVertex,
+) {
+    chunk.fast_vertex_push_le(v, mut sc.buckets[bucket])
+    chunk.fast_vertex_push_le(v, mut sc.buckets[bucket])
+    chunk.fast_vertex_push_le(v, mut sc.buckets[bucket])
+    chunk.fast_vertex_push_le(v, mut sc.buckets[bucket])
+    sc.quad_counts[bucket] += 1u32
+    sc.total_quads += 1u32
+}
+
+test "VesselTerrainPipeline resumes batches on max_cmds exhaustion in dense and sparse paths" {
+    // 1. Direct splitter resumption across a 1-slot buffer preserves base_vertex progression.
+    let one: [MdiSectionBucketInput; 1] = [vtp_empty_bucket_input()]
+    let r0: (u64, u32) = vtp_push_bucket_inputs_from(
+        mut one, 0u64, 0u32, 0u8, 0u8, 2u8, 0u32, 3u32, 0u32, 100i32, 0u32, 0u32, 1u32, false,
+    )
+    assert r0 == (1u64, 1u32) && one[0u64].quad_count == 1u32 && one[0u64].base_vertex == 100i32 && one[0u64].first_index == 0u32
+    let r1: (u64, u32) = vtp_push_bucket_inputs_from(
+        mut one, 0u64, 0u32, 0u8, 0u8, 2u8, 0u32, 3u32, 1u32, 100i32, 0u32, 0u32, 1u32, false,
+    )
+    assert r1 == (1u64, 1u32) && one[0u64].quad_count == 1u32 && one[0u64].base_vertex == 104i32 && one[0u64].first_index == 0u32
+    let r2: (u64, u32) = vtp_push_bucket_inputs_from(
+        mut one, 0u64, 0u32, 0u8, 0u8, 2u8, 0u32, 3u32, 2u32, 100i32, 0u32, 0u32, 1u32, false,
+    )
+    assert r2 == (1u64, 1u32) && one[0u64].quad_count == 1u32 && one[0u64].base_vertex == 108i32 && one[0u64].first_index == 0u32
+
+    // 2. Single 2-quad solid bucket (FACE_NORTH) with shared_ebo_quads = 1 and max_cmds = 1
+    //    must emit BOTH quads across 2 draw calls inside one save_state/restore_state pair.
+    let sc_2q: chunk.MesherScratch = chunk.MesherScratch.new()
+    let north_b: u64 = chunk.FACE_NORTH.to_u64()
+    let v: chunk.FastTerrainVertex = chunk.FastTerrainVertex {
+        pos_x: chunk.fast_pos_from_block(4u32),
+        pos_y: chunk.fast_pos_from_block(4u32),
+        pos_z: chunk.fast_pos_from_block(4u32),
+        pad_or_chunk_id: 0u16,
+        color_abgr8: 0xFFFF_FFFFu32,
+        u: 0u16,
+        v: 0u16,
+        light_block: 240u8,
+        light_sky: 240u8,
+        material_bits: 0u8,
+        facing: chunk.FACE_NORTH,
+    }
+    let q_idx: u32 = 0u32
+    while q_idx < 2u32 {
+        vtp_t_push_scratch_quad(mut sc_2q, north_b, v)
+        q_idx += 1u32
+    }
+    assert sc_2q.total_quads == 2u32
+
+    let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+    let open: math.Frustum = frustum_open_all()
+
+    let cfg1: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg1.shared_ebo_quads = 1u32
+    cfg1.max_cmds = 1u64
+    cfg1.max_batches = 1u64
+
+    let s1 = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s1) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg1)
+        assert pipe.init(true)
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let g0: u64 = pipe.ingest_section_data(k0, true)
+        assert pipe.commit_section_mesh(k0, g0, CAVE_VIS_ALL, sc_2q).0
+
+        vtp_t_clear_log(s1)
+        let st: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st.quads_drawn == 2u64
+        assert st.draw_calls == 2u32
+        assert st.regions_drawn == 1u32
+        assert st.sections_drawn == 1u32
+        assert vtp_t_count_tag(s1, .MultiDrawElementsBaseVertex) == 2u64
+        assert vtp_t_count_tag(s1, .SaveState) == 1u64
+        assert vtp_t_count_tag(s1, .RestoreState) == 1u64
+        assert pipe.encoder.cmd_count == 1u32
+        assert pipe.encoder.counts[0u64] == 6i32
+        assert pipe.encoder.base_vertices[0u64] == 4i32
+        assert pipe.last_frame_stats.commands_emitted == 2u32
+        assert pipe.last_frame_stats.quads_submitted == 2u64
+        assert gl_api.mock_gl_is_balanced(s1)
+
+        // Absent pass still emits zero GL calls.
+        vtp_t_clear_log(s1)
+        let st_empty: TerrainPipelineStats = pipe.render_pass(
+            .Cutout, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_empty.quads_drawn == 0u64 && st_empty.draw_calls == 0u32 && vtp_t_log_len(s1) == 0u64
+
+        // Warm zero-allocation render_pass even when flushing multiple chunks.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s1, |mut mst: gl_api.MockGlState| {
+            mst.call_log.clear()
+            mst.call_log.reserve(256u64)
+        })
+        let st_warm: TerrainPipelineStats = vtp_t_warm_render_kernel(
+            mut pipe, .Solid, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1,
+        )
+        assert st_warm.quads_drawn == 2u64 && st_warm.draw_calls == 2u32
+
+        // 3. Dense multi-region parity (sx = 0 and sx = 8) with max_cmds = 1, max_batches = 1.
+        let tbl: chunk.BlockModelTable = vtp_t_make_table()
+        let two_stone: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+        two_stone.set(2i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+        two_stone.set(10i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+        let sc_two: chunk.MesherScratch = chunk.MesherScratch.new()
+        chunk.mesh_section_fast(two_stone, tbl, 0u16, mut sc_two)
+        let k1: chunk.SectionKey = chunk.SectionKey.new(0i32, 8i32, 0i32, 0i32)
+        let g1: u64 = pipe.ingest_section_data(k1, false)
+        assert pipe.commit_section_mesh(k1, g1, CAVE_VIS_ALL, sc_two).0
+
+        let st_dense_pdf: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert pipe.cull_grid_dense
+        // From cam (8, 8, -24): k0 has 2 visible quads (north); k1 (sx=8) is +X and +Z of cam, so
+        // both EAST and SOUTH faces are backface-culled, leaving 4 faces x 2 cubes = 8 quads (total 10).
+        assert st_dense_pdf.quads_drawn == 10u64
+        assert st_dense_pdf.draw_calls == 10u32
+        assert st_dense_pdf.regions_drawn == 2u32
+        assert st_dense_pdf.sections_drawn == 2u32
+
+        pipe.set_sort_mode(.RegionPassFacing)
+        let st_dense_rpf: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_dense_rpf.quads_drawn == 10u64
+        assert st_dense_rpf.draw_calls == 10u32
+        assert st_dense_rpf.regions_drawn == 2u32
+
+        // 4. Sparse path (add sx = 625_000 so bounding box exceeds max_sections = 256).
+        let k_far: chunk.SectionKey = chunk.SectionKey.new(0i32, 625_000i32, 0i32, 0i32)
+        let g_far: u64 = pipe.ingest_section_data(k_far, false)
+        assert pipe.commit_section_mesh(k_far, g_far, CAVE_VIS_ALL, sc_2q).0
+
+        pipe.set_sort_mode(.PassDistanceFacing)
+        let st_sp_pdf: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert !pipe.cull_grid_dense
+        // 2 (k0) + 8 (k1) + 2 (k_far) = 12 quads across 3 regions, 12 draws at max_cmds = 1.
+        assert st_sp_pdf.quads_drawn == 12u64
+        assert st_sp_pdf.draw_calls == 12u32
+        assert st_sp_pdf.regions_drawn == 3u32
+        assert st_sp_pdf.sections_drawn == 3u32
+
+        pipe.set_sort_mode(.RegionPassFacing)
+        let st_sp_rpf: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_sp_rpf.quads_drawn == 12u64
+        assert st_sp_rpf.draw_calls == 12u32
+        assert st_sp_rpf.regions_drawn == 3u32
+
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s1)
+    gl_api.mock_gl_close(move s1)
+
+    // 5. Larger max_cmds (64) with max_batches = 1 must still emit every (region, pass) batch.
+    let cfg_mb1: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg_mb1.shared_ebo_quads = 16u32
+    cfg_mb1.max_cmds = 64u64
+    cfg_mb1.max_batches = 1u64
+    let s2 = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s2) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg_mb1)
+        assert pipe.init(false)
+        let ka: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let kb: chunk.SectionKey = chunk.SectionKey.new(0i32, 8i32, 0i32, 0i32)
+        let ga: u64 = pipe.ingest_section_data(ka, true)
+        let gb: u64 = pipe.ingest_section_data(kb, true)
+        assert pipe.commit_section_mesh(ka, ga, CAVE_VIS_ALL, sc_2q).0
+        assert pipe.commit_section_mesh(kb, gb, CAVE_VIS_ALL, sc_2q).0
+        let st_mb: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_mb.quads_drawn == 4u64 && st_mb.draw_calls == 2u32 && st_mb.regions_drawn == 2u32
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s2)
+    gl_api.mock_gl_close(move s2)
+}
+
+test "VesselTerrainPipeline splits unsorted translucent slot 27 on shared EBO after sort overflow" {
+    let sc_tl: chunk.MesherScratch = chunk.MesherScratch.new()
+    let v_tl: chunk.FastTerrainVertex = chunk.FastTerrainVertex {
+        pos_x: chunk.fast_pos_from_block(4u32),
+        pos_y: chunk.fast_pos_from_block(4u32),
+        pos_z: chunk.fast_pos_from_block(4u32),
+        pad_or_chunk_id: 0u16,
+        color_abgr8: 0x80FF_FFFFu32,
+        u: 0u16,
+        v: 0u16,
+        light_block: 240u8,
+        light_sky: 240u8,
+        material_bits: 0u8,
+        facing: chunk.FAST_BUCKET_UNASSIGNED,
+    }
+    vtp_t_push_scratch_quad(mut sc_tl, 27u64, v_tl)
+    vtp_t_push_scratch_quad(mut sc_tl, 27u64, v_tl)
+    assert sc_tl.quad_counts[27u64] == 2u32 && sc_tl.total_quads == 2u32
+
+    let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+    let open: math.Frustum = frustum_open_all()
+
+    // (a) Overflow (shared_ebo_quads = 1, max_translucent_quads = 1, max_cmds = 256):
+    //     both dense and sparse paths must split raw slot 27 into two 6-index draws.
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.shared_ebo_quads = 1u32
+    cfg.max_translucent_quads = 1u64
+    cfg.max_cmds = 256u64
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(false)
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let g0: u64 = pipe.ingest_section_data(k0, true)
+        assert pipe.commit_section_mesh(k0, g0, CAVE_VIS_ALL, sc_tl).0
+        assert pipe.regions[0u64].tl_overflow_sections == 1u32
+        assert !vtp_region_uses_sorted_tl_ebo(pipe.regions[0u64])
+
+        let st_d: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert pipe.cull_grid_dense
+        assert st_d.quads_drawn == 2u64
+        assert pipe.encoder.cmd_count == 2u32
+        assert pipe.encoder.counts[0u64] == 6i32 && pipe.encoder.counts[1u64] == 6i32
+        assert pipe.encoder.first_index_bytes[0u64] == 0u64 && pipe.encoder.first_index_bytes[1u64] == 0u64
+        assert pipe.encoder.base_vertices[1u64] == pipe.encoder.base_vertices[0u64] + 4i32
+
+        // Sparse path parity: add distant region at sx = 625_000.
+        let k1: chunk.SectionKey = chunk.SectionKey.new(0i32, 625_000i32, 0i32, 0i32)
+        let g1: u64 = pipe.ingest_section_data(k1, false)
+        assert pipe.commit_section_mesh(k1, g1, CAVE_VIS_ALL, sc_tl).0
+        let st_s: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert !pipe.cull_grid_dense
+        assert st_s.quads_drawn == 4u64
+        assert pipe.encoder.cmd_count == 4u32
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            assert pipe.encoder.counts[ci] == 6i32
+            assert pipe.encoder.first_index_bytes[ci] == 0u64
+            ci += 1u64
+        }
+
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // (b) Same overflow with max_cmds = 1 resumes across 2 draw calls without dropping either quad.
+    let cfg_one: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg_one.shared_ebo_quads = 1u32
+    cfg_one.max_translucent_quads = 1u64
+    cfg_one.max_cmds = 1u64
+    let s_one = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s_one) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg_one)
+        assert pipe.init(false)
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let g0: u64 = pipe.ingest_section_data(k0, true)
+        assert pipe.commit_section_mesh(k0, g0, CAVE_VIS_ALL, sc_tl).0
+        let st_1: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_1.quads_drawn == 2u64 && st_1.draw_calls == 2u32
+        assert pipe.encoder.cmd_count == 1u32 && pipe.encoder.counts[0u64] == 6i32
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s_one)
+    gl_api.mock_gl_close(move s_one)
+
+    // (c) Without overflow (max_translucent_quads = 16), dedicated sorted tl_ebo still emits one 12-index draw.
+    let cfg_sorted: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg_sorted.shared_ebo_quads = 1u32
+    cfg_sorted.max_translucent_quads = 16u64
+    cfg_sorted.max_cmds = 64u64
+    let s_sorted = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s_sorted) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg_sorted)
+        assert pipe.init(false)
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let g0: u64 = pipe.ingest_section_data(k0, true)
+        assert pipe.commit_section_mesh(k0, g0, CAVE_VIS_ALL, sc_tl).0
+        assert vtp_region_uses_sorted_tl_ebo(pipe.regions[0u64])
+        let st_ok: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st_ok.quads_drawn == 2u64 && st_ok.draw_calls == 1u32
+        assert pipe.encoder.cmd_count == 1u32 && pipe.encoder.counts[0u64] == 12i32
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s_sorted)
+    gl_api.mock_gl_close(move s_sorted)
+}
