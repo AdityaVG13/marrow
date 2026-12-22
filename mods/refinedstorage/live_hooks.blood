@@ -617,6 +617,7 @@ pub struct RsLiveState {
     priv rlh_raw_bridge_keys: Map<u64, u32>
     priv rlh_raw_bridge_list: Vec<u64>
     priv rlh_pending_drops: Vec<RlhPendingDrop>
+    priv rlh_opaque_player_slots: u64
 }
 
 /// Returns `true` when `screen` is one of the 10 device screens in `device_screens.blood`.
@@ -1298,6 +1299,7 @@ pub fn RsLiveState.new() -> RsLiveState {
         rlh_raw_bridge_keys: Map.new<u64, u32>()
         rlh_raw_bridge_list: Vec.new<u64>()
         rlh_pending_drops: Vec.new<RlhPendingDrop>()
+        rlh_opaque_player_slots: 0u64
     }
 }
 
@@ -1674,8 +1676,49 @@ priv fn rlh_session_player_at_front(sess: storage.ContainerSession) -> bool {
     sk == storage.SlotKind.PlayerMain || sk == storage.SlotKind.PlayerHotbar
 }
 
+priv fn rlh_player_inv_slot_is_opaque(st: RsLiveState, slot: u64) -> bool {
+    slot < RS_PLAYER_INV_SLOTS.to_u64() && (st.rlh_opaque_player_slots & (1u64 << slot)) != 0u64
+}
+
+priv fn rlh_player_inv_insert(
+    mut st: RsLiveState,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if !resource.key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let n: u64 = resource.Inventory.slot_count(st.player_inv)
+    let remaining: i64 = amount
+    let i: u64 = 0u64
+    while i < n && remaining > 0i64 {
+        if !rlh_player_inv_slot_is_opaque(st, i) {
+            let cur: resource.ResourceStack = resource.Inventory.get(st.player_inv, i)
+            if !resource.stack_is_empty(cur) && cur.key.bits == key.bits {
+                remaining -= resource.Inventory.insert_at(mut st.player_inv, i, key, remaining, simulate)
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < n && remaining > 0i64 {
+        if !rlh_player_inv_slot_is_opaque(st, i) {
+            let cur: resource.ResourceStack = resource.Inventory.get(st.player_inv, i)
+            if resource.stack_is_empty(cur) {
+                remaining -= resource.Inventory.insert_at(mut st.player_inv, i, key, remaining, simulate)
+            }
+        }
+        i += 1u64
+    }
+    amount - remaining
+}
+
 priv fn rlh_player_inv_slot_to_stack(st: RsLiveState, i: u64, stack: resource.ResourceStack) -> storage.SlotStack {
     if resource.stack_is_empty(stack) {
+        if st.player_inv_slots_valid && rlh_player_inv_slot_is_opaque(st, i) {
+            return st.player_inv_slots[i]
+        }
         return storage.SlotStack.empty()
     }
     let cnt: i32 = if stack.amount > 64i64 { 64i32 } else { stack.amount.to_i32() }
@@ -3376,7 +3419,7 @@ priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bo
         if rlh_is_unresolved_raw_bridge_key(st, key.bits) {
             return false
         }
-        let room: i64 = resource.Inventory.insert(mut st.player_inv, key, want, true)
+        let room: i64 = rlh_player_inv_insert(mut st, key, want, true)
         if room <= 0i64 {
             return false
         }
@@ -3391,7 +3434,7 @@ priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bo
             rlh_sync_grid_from_storage(mut st)
             return false
         }
-        let put: i64 = resource.Inventory.insert(mut st.player_inv, key, taken, false)
+        let put: i64 = rlh_player_inv_insert(mut st, key, taken, false)
         if put < taken {
             let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, key, taken - put, false)
             rlh_flush_ext_storages(mut st)
@@ -3437,7 +3480,7 @@ priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bo
         }
         let acc: i64 = storage.StorageNetwork.insert(mut st.world.storage, pulled.key, pulled.amount, false)
         if acc < pulled.amount {
-            let _: i64 = resource.Inventory.insert(mut st.player_inv, pulled.key, pulled.amount - acc, false)
+            let _: i64 = rlh_player_inv_insert(mut st, pulled.key, pulled.amount - acc, false)
         }
         if acc <= 0i64 {
             return false
@@ -6701,7 +6744,7 @@ priv fn rlh_handle_grid_half_extract(mut st: RsLiveState, slot: u16) -> bool {
     if rlh_is_unresolved_raw_bridge_key(st, key.bits) {
         return false
     }
-    let room: i64 = resource.Inventory.insert(mut st.player_inv, key, want, true)
+    let room: i64 = rlh_player_inv_insert(mut st, key, want, true)
     if room <= 0i64 {
         return false
     }
@@ -6710,7 +6753,7 @@ priv fn rlh_handle_grid_half_extract(mut st: RsLiveState, slot: u16) -> bool {
         rlh_sync_grid_from_storage(mut st)
         return false
     }
-    let put: i64 = resource.Inventory.insert(mut st.player_inv, key, taken, false)
+    let put: i64 = rlh_player_inv_insert(mut st, key, taken, false)
     if put < taken {
         let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, key, taken - put, false)
         rlh_flush_ext_storages(mut st)
@@ -6777,7 +6820,7 @@ priv fn rlh_clear_crafting_session_mode(
                     }
                 }
                 if rem > 0i64 {
-                    let to_p: i64 = resource.Inventory.insert(mut st.player_inv, rk, rem, false)
+                    let to_p: i64 = rlh_player_inv_insert(mut st, rk, rem, false)
                     rem -= to_p
                     if to_p > 0i64 {
                         moved_any = true
@@ -7476,7 +7519,7 @@ pub fn rs_handle_jei_transfer_v2(
             let rrk: resource.ResourceKey = resource.key_from_bits(slot_keys[ri])
             let rem_p: i64 = taken_p[ri]
             if rem_p > 0i64 {
-                let back_p: i64 = resource.Inventory.insert(mut st.player_inv, rrk, rem_p, false)
+                let back_p: i64 = rlh_player_inv_insert(mut st, rrk, rem_p, false)
                 rem_p -= back_p
                 if rem_p > 0i64 {
                     let back_s: i64 = insert_no_void(mut st.world.storage, rrk, rem_p)
@@ -7495,7 +7538,7 @@ pub fn rs_handle_jei_transfer_v2(
                 let back_s2: i64 = insert_no_void(mut st.world.storage, rrk, rem_s)
                 rem_s -= back_s2
                 if rem_s > 0i64 {
-                    let back_p2: i64 = resource.Inventory.insert(mut st.player_inv, rrk, rem_s, false)
+                    let back_p2: i64 = rlh_player_inv_insert(mut st, rrk, rem_s, false)
                     rem_s -= back_p2
                     if back_p2 > 0i64 {
                         inv_changed = true
@@ -8997,7 +9040,7 @@ priv fn rlh_drive_handle_sdk_slot_click(
                 b.session.carried = storage.SlotStack.new(cur.key.bits, 1i32, 1i32, meta)
                 changed = true
             }
-        } else if resource.stack_is_empty(cur) {
+        } else if resource.stack_is_empty(cur) && !rlh_player_inv_slot_is_opaque(st, slot_idx) {
             if rlh_disk_item_id_from_slot_stack(st, carried) is .Some((did, meta)) {
                 let dkey: resource.ResourceKey = resource.key_with_meta(rlh_ikey(did), meta)
                 resource.Inventory.set(mut st.player_inv, slot_idx, resource.stack_new(dkey, 1i64))
@@ -9058,7 +9101,7 @@ priv fn rlh_drive_handle_sdk_slot_click(
         let put_in_inv: bool = shift || !storage.SlotStack.is_empty(carried) || st.active_core_binding.is_none()
         let placed: bool = false
         if put_in_inv {
-            placed = resource.Inventory.insert(mut st.player_inv, dkey, 1i64, false) == 1i64
+            placed = rlh_player_inv_insert(mut st, dkey, 1i64, false) == 1i64
         } else if st.active_core_binding.is_some() {
             let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
             if b_opt is .Some(b) {
@@ -9247,7 +9290,7 @@ pub fn rs_crafting_grid_take_output(mut st: RsLiveState, shift: bool) -> u32 {
             break
         }
         if shift {
-            if resource.Inventory.insert(mut st.player_inv, ork, oe.count, true) < oe.count {
+            if rlh_player_inv_insert(mut st, ork, oe.count, true) < oe.count {
                 break
             }
         } else {
@@ -9283,7 +9326,7 @@ pub fn rs_crafting_grid_take_output(mut st: RsLiveState, shift: bool) -> u32 {
             s += 1u64
         }
         if shift {
-            let _: i64 = resource.Inventory.insert(mut st.player_inv, ork, oe.count, false)
+            let _: i64 = rlh_player_inv_insert(mut st, ork, oe.count, false)
         } else if storage.SlotStack.is_empty(b.session.carried) {
             b.session.carried = storage.SlotStack.new(out_slot.item_hash, oe.count.to_i32(), 64i32, out_slot.meta_id)
         } else {

@@ -4942,6 +4942,7 @@ test "rs_slice_b_raw_hash_player_inv_and_mcnt_meta_hydration" {
 @derive(Copy, Eq)
 priv struct RlhTestDropFault {
     pub deny_drops: bool
+    pub deny_intern: bool
 }
 
 priv layer RlhTestFaultyWorldWrite(
@@ -5021,6 +5022,15 @@ priv layer RlhTestFaultyWorldWrite(
     }
     fn close_screen() -> bool {
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
+    }
+    fn component_intern(meta_id: u32, payload: [u8]) -> bool {
+        let deny: bool = std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+            f.deny_intern
+        })
+        if deny {
+            return false
+        }
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.component_intern(meta_id, payload) }
     }
 }
 
@@ -5221,7 +5231,7 @@ test "rs_failed_disk_drops_persist_until_delivered_and_mcp1_full_guards_break" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
     defer marrow.sim_close(move sim)
     let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
-        std.sync.Shared.new_mutex<RlhTestDropFault>(RlhTestDropFault { deny_drops: true })
+        std.sync.Shared.new_mutex<RlhTestDropFault>(RlhTestDropFault { deny_drops: true, deny_intern: false })
     defer std.sync.Shared.release_mutex(move fault)
     let pid: u32 = 1u32
     let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
@@ -5483,5 +5493,551 @@ test "rs_raw_item_hash_outside_mcnt_persists_across_reload_and_blocks_unresolved
             _ => assert false,
         }
         on_shutdown()
+    }
+}
+
+priv fn rlh_t_mtlv_finish_with_crc(move buf: std.bytes.Bytes) -> Vec<u8> {
+    let crc: u32 = std.hash.crc32(buf.view_of())
+    let ftr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut ftr, 0u64, crc)
+    buf.push_bytes(ftr)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn rlh_t_wrap_rs_env(tlv: [u8]) -> Vec<u8> {
+    match (try save.encode_world_save_envelope(RS_MOD_ID, RS_MTLV_ENVELOPE_VERSION, 0u64, tlv, true)) {
+        .Ok(b) => move b,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn rlh_t_unwrap_rs_env(env_blob: [u8]) -> Vec<u8> {
+    match (try save.decode_world_save_envelope(env_blob, RS_MOD_ID, RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64())) {
+        .Ok(env) => env.payload,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn rlh_t_rewrite_hook_tags_to_legacy(tlv: [u8]) -> Vec<u8> {
+    let .Some(r_init) = save.SaveReader.open(tlv) else {
+        return Vec.new<u8>()
+    }
+    let r: save.SaveReader = r_init
+    let body_end: u64 = tlv.len() - save.TLV_FOOTER_BYTES
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tlv.len())
+    buf.push_bytes(tlv[0u64..save.TLV_HEADER_BYTES])
+    let tail_start: u64 = save.TLV_HEADER_BYTES
+    loop {
+        let field_start: u64 = save.SaveReader.pos(r)
+        let .Some(f) = save.SaveReader.next_field(mut r) else {
+            tail_start = field_start
+            break
+        }
+        if f.tag == RHK_MTLV_TAG_DISK_UUID_SEQ
+            || f.tag == RHK_MTLV_TAG_RAW_ITEM_IDS
+            || f.tag == RHK_MTLV_TAG_PENDING_DROPS
+        {
+            let new_tag: u16 = if f.tag == RHK_MTLV_TAG_DISK_UUID_SEQ {
+                RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ
+            } else if f.tag == RHK_MTLV_TAG_RAW_ITEM_IDS {
+                RHK_LEGACY_MTLV_TAG_RAW_ITEM_IDS
+            } else {
+                RHK_LEGACY_MTLV_TAG_PENDING_DROPS
+            }
+            let .Some(raw) = save.SaveReader.read_bytes(r, f) else {
+                return Vec.new<u8>()
+            }
+            rhk_append_mtlv_bytes_tag(mut buf, new_tag, raw)
+        } else {
+            buf.push_bytes(tlv[field_start..f.value_end])
+        }
+        save.SaveReader.skip_field(mut r, f)
+    }
+    if tail_start < body_end {
+        buf.push_bytes(tlv[tail_start..body_end])
+    }
+    rlh_t_mtlv_finish_with_crc(move buf)
+}
+
+priv fn rlh_t_append_raw_tag(tlv: [u8], tag: u16, payload: [u8], with_end: bool) -> Vec<u8> {
+    let body_end: u64 = tlv.len() - save.TLV_FOOTER_BYTES
+    let extra: u64 = 7u64 + payload.len() + (if with_end { 3u64 } else { 0u64 })
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tlv.len() + extra)
+    buf.push_bytes(tlv[0u64..body_end])
+    rhk_append_mtlv_bytes_tag(mut buf, tag, payload)
+    if with_end {
+        let end_bytes: [u8; 3] = [0u8; 3]
+        buf.push_bytes(end_bytes)
+    }
+    rlh_t_mtlv_finish_with_crc(move buf)
+}
+
+priv fn rlh_t_env_count_tag(env_blob: [u8], tag: u16, exact_len: Option<u64>) -> u64 {
+    let tlv: Vec<u8> = rlh_t_unwrap_rs_env(env_blob)
+    let .Some(r_init) = save.SaveReader.open(tlv.view_of()) else {
+        return 0u64
+    }
+    let r: save.SaveReader = r_init
+    let hits: u64 = 0u64
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else { break }
+        if f.tag == tag {
+            match exact_len {
+                .Some(want) => {
+                    if f.wire_type == save.SaveWireType.Bytes && save.SaveField.payload_len(f) == want {
+                        hits += 1u64
+                    }
+                },
+                .None => {
+                    hits += 1u64
+                },
+            }
+        }
+        save.SaveReader.skip_field(mut r, f)
+    }
+    hits
+}
+
+test "rs_legacy_hook_mtlv_tags_21_22_23_migrate_to_25_26_27" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let wkey: u64 = rhk_world_blob_key()
+    let raw_hash: u64 = 0xA123_4567_89AB_CDEFu64
+    let raw_ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, raw_hash)
+    let .Some(folded_bits) = content.canonical_to_resource_key_bits(raw_ck, 0u32) else { assert false; return }
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let h_sb1k: u64 = rs_canonical_block_item_key(RS_ITEM_STORAGE_BLOCK_1K, 0u8).id_hash
+
+    provide { marrow.SimHostV2(sim) } {
+        // 1. Fresh Storage Block save with no crafter rows: legacy 8-byte tag 21 loads and rewrites to tag 25.
+        on_init()
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(20u16, 0i32, 1i32, 64i32, 0i32, 0u32, 1u32, h_sb1k, 0u64, 0u32))
+        assert on_block_place()
+        assert on_world_save()
+        let cur_a: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert rlh_t_env_count_tag(cur_a.view_of(), RHK_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 1u64
+        let leg_a_tlv: Vec<u8> = rlh_t_rewrite_hook_tags_to_legacy(rlh_t_unwrap_rs_env(cur_a.view_of()).view_of())
+        let leg_a_env: Vec<u8> = rlh_t_wrap_rs_env(leg_a_tlv.view_of())
+        assert rlh_t_env_count_tag(leg_a_env.view_of(), RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 1u64
+        assert rlh_t_env_count_tag(leg_a_env.view_of(), RHK_MTLV_TAG_DISK_UUID_SEQ, .None) == 0u64
+
+        rlh_t_v47_seed_blob(sim, wkey, leg_a_env.view_of())
+        reset_rs_live_state()
+        assert on_world_load()
+        assert rs_live_state_snapshot().dirty
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert bv.state.rlh_next_disk_seq >= 1u64
+                assert rs_find_node_at(bv.state.world.nodes, 0i32, 1i32, 64i32, 0i32).is_some()
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        assert on_world_save()
+        let mig_a: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert rlh_t_env_count_tag(mig_a.view_of(), RHK_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 1u64
+        assert rlh_t_env_count_tag(mig_a.view_of(), RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 0u64
+        let ext_a: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(mig_a.view_of())
+        assert ext_a is .Ok(_)
+
+        // 2. Real 36-byte tag 21 crafter rows coexist with legacy 8-byte tag 21, tag 22, and tag 23.
+        let seed: RsLiveState = RsLiveState.new()
+        let row: [u32; 9] = [0u32; 9]
+        row[0u64] = 555u32
+        row[8u64] = 999u32
+        seed.crafter_pattern_metas.push(row)
+        seed.rlh_next_disk_seq = 42u64
+        rhk_register_raw_item_meta(mut seed.grid.meta, raw_hash)
+        rlh_mark_raw_bridge_key(mut seed, folded_bits)
+        let d0: storage.StorageDisk = storage.StorageDisk.item(99u64, 1u64, storage.DISK_ITEM_1K)
+        assert storage.StorageDisk.insert(mut d0, resource.key_from_bits(folded_bits), 7i64, false).stored == 7i64
+        seed.held_disks.push(move d0)
+        seed.rlh_pending_drops.push(RlhPendingDrop {
+            dim: 0i32
+            x: 3i32
+            y: 65i32
+            z: -4i32
+            key_bits: iron.bits
+            amount: 11i64
+            disk_uuid_hi: 0u64
+            disk_uuid_lo: 0u64
+        })
+        assert rs_hooks_world_save(seed)
+        let cur_b: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert rlh_t_env_count_tag(cur_b.view_of(), RS_MTLV_TAG_CRAFTER_PATTERN_METAS, .Some(36u64)) == 1u64
+        assert rlh_t_env_count_tag(cur_b.view_of(), RHK_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 1u64
+        assert rlh_t_env_count_tag(cur_b.view_of(), RHK_MTLV_TAG_RAW_ITEM_IDS, .None) == 1u64
+        assert rlh_t_env_count_tag(cur_b.view_of(), RHK_MTLV_TAG_PENDING_DROPS, .None) == 1u64
+
+        let leg_b_tlv: Vec<u8> = rlh_t_rewrite_hook_tags_to_legacy(rlh_t_unwrap_rs_env(cur_b.view_of()).view_of())
+        let leg_b_env: Vec<u8> = rlh_t_wrap_rs_env(leg_b_tlv.view_of())
+        assert rlh_t_env_count_tag(leg_b_env.view_of(), RS_MTLV_TAG_CRAFTER_PATTERN_METAS, .Some(36u64)) == 1u64
+        assert rlh_t_env_count_tag(leg_b_env.view_of(), RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 1u64
+        assert rlh_t_env_count_tag(leg_b_env.view_of(), RHK_LEGACY_MTLV_TAG_RAW_ITEM_IDS, .None) == 1u64
+        assert rlh_t_env_count_tag(leg_b_env.view_of(), RHK_LEGACY_MTLV_TAG_PENDING_DROPS, .None) == 1u64
+        assert rlh_t_env_count_tag(leg_b_env.view_of(), RHK_MTLV_TAG_DISK_UUID_SEQ, .None) == 0u64
+        assert rlh_t_env_count_tag(leg_b_env.view_of(), RHK_MTLV_TAG_RAW_ITEM_IDS, .None) == 0u64
+        assert rlh_t_env_count_tag(leg_b_env.view_of(), RHK_MTLV_TAG_PENDING_DROPS, .None) == 0u64
+
+        rlh_t_v47_seed_blob(sim, wkey, leg_b_env.view_of())
+        reset_rs_live_state()
+        assert on_world_load()
+        assert rs_live_state_snapshot().dirty
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert bv.state.crafter_pattern_metas.len() == 1u64
+                assert bv.state.crafter_pattern_metas[0u64][0u64] == 555u32
+                assert bv.state.crafter_pattern_metas[0u64][8u64] == 999u32
+                assert bv.state.rlh_next_disk_seq == 42u64
+                let .Some(resolved) = RsGridMetaTable.resolve_key_by_bits(bv.state.grid.meta, folded_bits) else {
+                    assert false
+                    rhk_release_live_box(handle, persisted, move bv)
+                    return
+                }
+                assert resolved.id_hash == raw_hash
+                assert bv.state.rlh_pending_drops.len() == 1u64
+                let pd: RlhPendingDrop = bv.state.rlh_pending_drops[0u64]
+                assert pd.dim == 0i32 && pd.x == 3i32 && pd.y == 65i32 && pd.z == -4i32
+                assert pd.key_bits == iron.bits && pd.amount == 11i64
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        assert on_world_save()
+        let mig_b: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+        assert rlh_t_env_count_tag(mig_b.view_of(), RS_MTLV_TAG_CRAFTER_PATTERN_METAS, .Some(36u64)) == 1u64
+        assert rlh_t_env_count_tag(mig_b.view_of(), RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 0u64
+        assert rlh_t_env_count_tag(mig_b.view_of(), RHK_LEGACY_MTLV_TAG_RAW_ITEM_IDS, .None) == 0u64
+        assert rlh_t_env_count_tag(mig_b.view_of(), RHK_LEGACY_MTLV_TAG_PENDING_DROPS, .None) == 0u64
+        assert rlh_t_env_count_tag(mig_b.view_of(), RHK_MTLV_TAG_DISK_UUID_SEQ, .Some(8u64)) == 1u64
+        assert rlh_t_env_count_tag(mig_b.view_of(), RHK_MTLV_TAG_RAW_ITEM_IDS, .None) == 1u64
+        assert rlh_t_env_count_tag(mig_b.view_of(), RHK_MTLV_TAG_PENDING_DROPS, .None) == 1u64
+
+        // 3. Reject malformed tag 21 lengths, non-Bytes tag 21, duplicate legacy tag 21, and legacy+new conflicts.
+        let empty_tlv: Vec<u8> = match (try encode_rs_mtlv(RsLiveState.new())) {
+            .Ok(b) => move b,
+            .Err(_) => Vec.new<u8>(),
+        }
+        let seq8: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut seq8, 0u64, 77u64)
+        let bad12: [u8; 12] = [0u8; 12]
+        let empty_list: [u8; 4] = [0u8; 4]
+        let has_abs: bool = false
+        let abs: [u8; 32] = [0u8; 32]
+        let mig_flag: bool = false
+
+        let env_bad12: Vec<u8> = rlh_t_wrap_rs_env(rlh_t_append_raw_tag(empty_tlv.view_of(), 21u16, bad12, false).view_of())
+        let r_bad12: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(env_bad12.view_of(), mut has_abs, mut abs, mut mig_flag)
+        assert r_bad12 is .Err { error: save.SaveError.BadHeader }
+
+        let w_u64: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+        save.SaveWriter.put_u64(mut w_u64, 21u16, 77u64)
+        let env_u64: Vec<u8> = rlh_t_wrap_rs_env(save.SaveWriter.finish(move w_u64).view_of())
+        let r_u64: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(env_u64.view_of(), mut has_abs, mut abs, mut mig_flag)
+        assert r_u64 is .Err { error: save.SaveError.BadHeader }
+
+        let dup_seq_tlv: Vec<u8> = rlh_t_append_raw_tag(
+            rlh_t_append_raw_tag(empty_tlv.view_of(), RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ, seq8, false).view_of(),
+            RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ,
+            seq8,
+            false,
+        )
+        let env_dup_seq: Vec<u8> = rlh_t_wrap_rs_env(dup_seq_tlv.view_of())
+        let r_dup_seq: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(env_dup_seq.view_of(), mut has_abs, mut abs, mut mig_flag)
+        assert r_dup_seq is .Err { error: save.SaveError.DuplicateKey }
+
+        let mix_seq_tlv: Vec<u8> = rlh_t_append_raw_tag(
+            rlh_t_append_raw_tag(empty_tlv.view_of(), RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ, seq8, false).view_of(),
+            RHK_MTLV_TAG_DISK_UUID_SEQ,
+            seq8,
+            false,
+        )
+        let env_mix_seq: Vec<u8> = rlh_t_wrap_rs_env(mix_seq_tlv.view_of())
+        let r_mix_seq: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(env_mix_seq.view_of(), mut has_abs, mut abs, mut mig_flag)
+        assert r_mix_seq is .Err { error: save.SaveError.DuplicateKey }
+
+        let mix_raw_tlv: Vec<u8> = rlh_t_append_raw_tag(
+            rlh_t_append_raw_tag(empty_tlv.view_of(), RHK_LEGACY_MTLV_TAG_RAW_ITEM_IDS, empty_list, false).view_of(),
+            RHK_MTLV_TAG_RAW_ITEM_IDS,
+            empty_list,
+            false,
+        )
+        let env_mix_raw: Vec<u8> = rlh_t_wrap_rs_env(mix_raw_tlv.view_of())
+        let r_mix_raw: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(env_mix_raw.view_of(), mut has_abs, mut abs, mut mig_flag)
+        assert r_mix_raw is .Err { error: save.SaveError.DuplicateKey }
+
+        let mix_drp_tlv: Vec<u8> = rlh_t_append_raw_tag(
+            rlh_t_append_raw_tag(empty_tlv.view_of(), RHK_LEGACY_MTLV_TAG_PENDING_DROPS, empty_list, false).view_of(),
+            RHK_MTLV_TAG_PENDING_DROPS,
+            empty_list,
+            false,
+        )
+        let env_mix_drp: Vec<u8> = rlh_t_wrap_rs_env(mix_drp_tlv.view_of())
+        let r_mix_drp: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(env_mix_drp.view_of(), mut has_abs, mut abs, mut mig_flag)
+        assert r_mix_drp is .Err { error: save.SaveError.DuplicateKey }
+
+        // 4. Optional MTLV End sentinel is preserved when stripping legacy 8-byte tag 21.
+        let env_end: Vec<u8> = rlh_t_wrap_rs_env(
+            rlh_t_append_raw_tag(empty_tlv.view_of(), RHK_LEGACY_MTLV_TAG_DISK_UUID_SEQ, seq8, true).view_of(),
+        )
+        let r_end: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob_ex(env_end.view_of(), mut has_abs, mut abs, mut mig_flag)
+        let .Ok(dec_end) = r_end else { assert false; return }
+        assert dec_end.rlh_next_disk_seq == 77u64 && mig_flag
+
+        on_shutdown()
+    }
+}
+
+test "rs_grid_withdraw_preserves_opaque_colliding_player_slot" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+
+    let raw_a: u64 = 0xA123_4567_89AB_CDEFu64
+    let raw_b: u64 = 0xB123_4567_89AB_CDEFu64
+    assert content.canonical_fold_id28(raw_a) == 0x0B9F_9B97u32
+    assert content.canonical_fold_id28(raw_b) == 0x0B9F_9B97u32
+    let .Some(folded_a) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, raw_a),
+        0u32,
+    ) else { assert false; return }
+
+    provide { marrow.SimHostV2(sim) } {
+        let seed: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+        assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+        assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_GRID, RS_COLOR_LIGHT_BLUE)
+        let .Some(dnid) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+        assert RsWorld.mount_drive_disk(mut seed.world, dnid, 0u64, storage.StorageDisk.item(99u64, 1u64, storage.DISK_ITEM_1K))
+        assert rs_hooks_world_save(seed)
+
+        on_init()
+        assert on_world_load()
+        assert on_server_tick() == 1u64
+
+        // Deposit raw_a from hotbar slot 0, save, reset, and reload.
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(raw_a)
+            amount: 12i64
+            aux_val: 0u64
+        })
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 2i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+        assert on_block_interact()
+        assert on_hud_2d()
+        marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.QuickMove)
+        assert on_hud_2d()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 0u16))
+        assert on_world_save()
+        reset_rs_live_state()
+        assert on_world_load()
+
+        // Occupy player slot 9 (RS2 index 0) with colliding raw_b before withdrawing raw_a.
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+            key: resource.key_from_bits(raw_b)
+            amount: 5i64
+            aux_val: 0u64
+        })
+        marrow.sim_set_slot_action(sim, "grid_slot_0", marrow.SlotAction.QuickMove)
+        assert on_hud_2d()
+        let keep_s9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        let out_s10: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 10u16)
+        assert keep_s9.key.bits == raw_b && keep_s9.amount == 5i64 && keep_s9.aux_val == 0u64
+        assert out_s10.key.bits == raw_a && out_s10.amount == 12i64 && out_s10.aux_val == 0u64
+
+        // Re-deposit raw_a from slot 10 (RS2 index 1), then fill every other slot except opaque slot 9.
+        marrow.sim_set_slot_action(sim, "inv_1", marrow.SlotAction.QuickMove)
+        assert on_hud_2d()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 10u16))
+        let filler: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+        let s: u16 = 0u16
+        while s < 36u16 {
+            if s != 9u16 {
+                assert marrow.WorldWrite.set_player_slot(pid, s, marrow.StackHandle {
+                    key: filler
+                    amount: 64i64
+                    aux_val: 0u64
+                })
+            }
+            s += 1u16
+        }
+
+        // Full and half withdrawals must fail before debiting storage and keep slot 9 intact.
+        marrow.sim_set_slot_action(sim, "grid_slot_0", marrow.SlotAction.QuickMove)
+        let _ = on_hud_2d()
+        marrow.sim_set_slot_action(sim, "grid_slot_0", marrow.SlotAction.PickupHalf)
+        let _ = on_hud_2d()
+        let after_s9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        assert after_s9.key.bits == raw_b && after_s9.amount == 5i64 && after_s9.aux_val == 0u64
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert (bv.state.rlh_opaque_player_slots & 1u64) != 0u64
+                assert storage.StorageNetwork.get(bv.state.world.storage, resource.key_from_bits(folded_a)) == 12i64
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+
+        // Defense-in-depth: rhk_push_player_inv_deltas rolls back any direct write into an opaque slot.
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let snap: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
+                let raw_snap: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
+                rhk_pull_player_inv(pid, mut bv.state, mut snap, mut raw_snap)
+                let taken: i64 = storage.StorageNetwork.extract(mut bv.state.world.storage, resource.key_from_bits(folded_a), 3i64, true, false)
+                assert taken == 3i64
+                resource.Inventory.set(mut bv.state.player_inv, 0u64, resource.stack_new(resource.key_from_bits(folded_a), 3i64))
+                assert !rhk_push_player_inv_deltas(pid, mut bv.state, snap, raw_snap)
+                assert resource.stack_is_empty(resource.Inventory.get(bv.state.player_inv, 0u64))
+                assert storage.StorageNetwork.get(bv.state.world.storage, resource.key_from_bits(folded_a)) == 12i64
+                rhk_release_live_box(handle, persisted, move bv)
+            }
+            _ => assert false,
+        }
+        let guard_s9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        assert guard_s9.key.bits == raw_b && guard_s9.amount == 5i64 && guard_s9.aux_val == 0u64
+
+        on_shutdown()
+    }
+}
+
+test "rs_storage_block_committed_break_defers_drop_and_restores_via_mcp1" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
+        std.sync.Shared.new_mutex<RlhTestDropFault>(RlhTestDropFault { deny_drops: true, deny_intern: false })
+    defer std.sync.Shared.release_mutex(move fault)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let h_sb1k: u64 = rs_canonical_block_item_key(RS_ITEM_STORAGE_BLOCK_1K, 0u8).id_hash
+    let base_sb1k: u64 = rs_canonical_to_resource_key(rs_canonical_block_item_key(RS_ITEM_STORAGE_BLOCK_1K, 0u8), 0u32).bits
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RlhTestFaultyWorldWrite(sim, fault) } {
+            let seed: RsLiveState = RsLiveState.new()
+            assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_ITEM_STORAGE_BLOCK_1K, 0u8)
+            assert storage.StorageNetwork.insert(mut seed.world.storage, iron, 23i64, false) == 23i64
+            assert rs_hooks_world_save(seed)
+
+            on_init()
+            assert on_world_load()
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    bv.state.components = component.ComponentInternTable.with_limits(0u64, 0u64)
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Committed break when components table is full retains the populated StorageBlock drop until flush.
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(21u16, 0i32, 0i32, 64i32, 0i32, RHK_EV_FLAG_COMMITTED, pid, 0u64, 0u64, 0u32))
+            assert on_block_break()
+            assert rlh_t_slb_drop_count(sim) == 0u64
+            on_shutdown()
+            assert on_world_load()
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.state.held_disks.len() == 1u64
+                    assert bv.state.rlh_pending_drops.len() == 1u64
+                    bv.state.components = component.ComponentInternTable.new()
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Survival break must suppress vanilla loot so only the metadata-bearing drop spawns.
+            assert marrow.sim_vanilla_drops_suppressed(sim)
+
+            // When host component_intern rejects (e.g. full ring), retain the drop without calling drop_item.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_drops = false
+                f.deny_intern = true
+            })
+            let _ = on_server_tick()
+            assert rlh_t_slb_drop_count(sim) == 0u64
+            assert marrow.sim_interned_component_count(sim) == 0u64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.state.rlh_pending_drops.len() == 1u64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Once component_intern succeeds while drop_item fails, then host component table clears,
+            // the subsequent retry re-sends canonical MCP1 bytes before dropping the item.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_intern = false
+                f.deny_drops = true
+            })
+            let _ = on_server_tick()
+            assert rlh_t_slb_drop_count(sim) == 0u64
+            assert marrow.sim_interned_component_count(sim) == 1u64
+            marrow.sim_clear_interned_components(sim)
+            assert marrow.sim_interned_component_count(sim) == 0u64
+
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_drops = false })
+            let _ = on_server_tick()
+            assert rlh_t_slb_drop_count(sim) == 1u64
+            let .Some((_, sb_meta, _)) = rlh_t_slb_find_drop_meta(sim, base_sb1k) else { assert false; return }
+            assert sb_meta != 0u32
+            assert marrow.sim_has_interned_component(sim, sb_meta)
+
+            // Packed stateMeta in flags bits 8..19 without RHK_EV_FLAG_ITEM_META must not hijack the disk,
+            // even when block_state_id is 0; setting RHK_EV_FLAG_ITEM_META with nonzero block_state_id restores it.
+            let packed_state_flags: u32 = (sb_meta & 0x0FFFu32) << 8u32
+            marrow.sim_set_event_context(
+                sim,
+                rlh_t_v28_ev_with_state(20u16, 0i32, 2i32, 64i32, 0i32, packed_state_flags, pid, 0u32, h_sb1k, 0u64, sb_meta),
+            )
+            assert on_block_place()
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.state.held_disks.len() == 1u64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 0i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            marrow.sim_set_event_context(
+                sim,
+                rlh_t_v28_ev_with_state(
+                    20u16,
+                    0i32,
+                    3i32,
+                    64i32,
+                    0i32,
+                    packed_state_flags | RHK_EV_FLAG_ITEM_META,
+                    pid,
+                    9u32,
+                    h_sb1k,
+                    0u64,
+                    sb_meta,
+                ),
+            )
+            assert on_block_place()
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.state.rlh_pending_drops.len() == 0u64
+                    assert bv.state.held_disks.len() == 0u64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 23i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            on_shutdown()
+        }
     }
 }
