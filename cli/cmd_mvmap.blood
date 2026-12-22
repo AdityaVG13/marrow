@@ -412,6 +412,46 @@ priv fn mvmap_rename(from: str, to: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn mvmap_remove_if_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == std.sys.IoKind.NotFound,
+    }
+}
+
+// Returns .Ok(true) for an existing regular file, .Ok(false) when absent, and
+// .Err for directories, symlinks, other non-regular entries, or stat failures.
+priv fn mvmap_check_dest_regular(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.FileKind, std.sys.IoKind> = try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        .Ok(st.kind)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match st_res {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                .Ok(false)
+            } else {
+                .Err("failed to inspect output path '${path}'")
+            }
+        },
+        .Ok(kind) => {
+            if kind == std.sys.FileKind.File {
+                .Ok(true)
+            } else if kind == std.sys.FileKind.Dir {
+                .Err("output path '${path}' is a directory")
+            } else if kind == std.sys.FileKind.Symlink {
+                .Err("output path '${path}' is a symlink")
+            } else {
+                .Err("output path '${path}' is not a regular file")
+            }
+        },
+    }
+}
+
 priv fn mvmap_write_atomic_only(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
     let parent: str = pparent(path)
     if parent.len() > 0u64 && !fs_mkdir_all(parent) {
@@ -477,14 +517,27 @@ priv fn mvmap_stage_write_exclusive(dir: str, label: str, data: [u8]) -> Option<
     .None
 }
 
-priv fn mvmap_copy_file_to_exclusive(dir: str, label: str, src: str) -> Option<str> needs { std.sys.Fs } {
+priv fn mvmap_copy_file_to_exclusive(dir: str, label: str, src: str) -> Result<str, str> needs { std.sys.Fs } {
     let src_opened: Result<std.os.Fd, ()> = try {
-        .Ok(std.sys.Fs.open(src, std.sys.OpenHow.Read)?)
+        .Ok(std.sys.Fs.open(src, std.sys.OpenHow.ReadNonBlockNoFollow)?)
     } catch {
         std.sys.IoError { .. } => .Err(()),
     }
     let .Ok(src_fd) = move src_opened else {
-        return .None
+        if mvmap_check_dest_regular(src) is .Err(msg) {
+            return .Err(move msg)
+        }
+        return .Err("failed to write ${src}")
+    }
+    let is_regular: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(src_fd)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !is_regular {
+        std.sys.Fs.close_quiet(move src_fd)
+        return .Err("output path '${src}' is not a regular file")
     }
     let (pid, seed) = std.sys.Fs.temp_seed("${label}-bak")
     let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
@@ -531,7 +584,7 @@ priv fn mvmap_copy_file_to_exclusive(dir: str, label: str, src: str) -> Option<s
                 if !ok {
                     std.sys.Fs.close_quiet(move dst_fd)
                     fs_remove_quiet(cand)
-                    return .None
+                    return .Err("failed to write ${src}")
                 }
                 let closed: bool = try {
                     std.sys.Fs.close(move dst_fd)?
@@ -541,74 +594,42 @@ priv fn mvmap_copy_file_to_exclusive(dir: str, label: str, src: str) -> Option<s
                 }
                 if !closed {
                     fs_remove_quiet(cand)
-                    return .None
+                    return .Err("failed to write ${src}")
                 }
-                return .Some(move cand)
+                return .Ok(move cand)
             },
             .Err(kind) => {
                 if kind == std.sys.IoKind.Exists {
                     attempt += 1u64
                 } else {
                     std.sys.Fs.close_quiet(move src_fd)
-                    return .None
+                    return .Err("failed to write ${src}")
                 }
             },
         }
     }
     std.sys.Fs.close_quiet(move src_fd)
-    .None
+    .Err("failed to write ${src}")
 }
 
 priv struct MvmapBackupEntry {
     pub exists: bool
-    pub moved_aside: bool
     pub path: str
 }
 
-priv fn mvmap_backup_dest(dir: str, label: str, dest: str) -> Result<MvmapBackupEntry, ()> needs { std.sys.Fs } {
-    let st_res: Result<std.sys.FileKind, std.sys.IoKind> = try {
-        let st: std.sys.Stat = std.sys.Fs.stat(dest)?
-        .Ok(st.kind)
-    } catch {
-        std.sys.IoError { kind, .. } => .Err(kind),
+priv fn mvmap_backup_dest(dir: str, label: str, dest: str) -> Result<MvmapBackupEntry, str> needs { std.sys.Fs } {
+    let has_file: bool = match mvmap_check_dest_regular(dest) {
+        .Ok(ex) => ex,
+        .Err(msg) => return .Err(move msg),
     }
-    match st_res {
-        .Err(kind) => {
-            if kind == std.sys.IoKind.NotFound {
-                .Ok(MvmapBackupEntry { exists: false, moved_aside: false, path: "" })
-            } else {
-                .Err(())
-            }
-        },
-        .Ok(kind) => {
-            if kind == std.sys.FileKind.Dir {
-                return .Err(())
-            }
-            if kind == std.sys.FileKind.File {
-                // Copy regular files to an exclusive sibling backup so the destination stays
-                // intact if renaming a new table onto it later fails permanently.
-                match mvmap_copy_file_to_exclusive(dir, label, dest) {
-                    .Some(bak) => .Ok(MvmapBackupEntry { exists: true, moved_aside: false, path: move bak }),
-                    .None => .Err(()),
-                }
-            } else {
-                // Move non-regular entries (such as symlinks) aside without following them.
-                let (pid, seed) = std.sys.Fs.temp_seed("${label}-bak")
-                let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
-                let attempt: u64 = 0u64
-                while attempt < 256u64 {
-                    let cand: str = mvmap_temp_name(dir, ".mvmap-bak", label, pid_u64, seed ^ attempt)
-                    if !fs_exists(cand) {
-                        if mvmap_rename(dest, cand) {
-                            return .Ok(MvmapBackupEntry { exists: true, moved_aside: true, path: move cand })
-                        }
-                        return .Err(())
-                    }
-                    attempt += 1u64
-                }
-                .Err(())
-            }
-        },
+    if !has_file {
+        return .Ok(MvmapBackupEntry { exists: false, path: "" })
+    }
+    // Copy regular files to an exclusive sibling backup so the destination stays
+    // intact if renaming a new table onto it later fails permanently.
+    match mvmap_copy_file_to_exclusive(dir, label, dest) {
+        .Ok(bak) => .Ok(MvmapBackupEntry { exists: true, path: move bak }),
+        .Err(msg) => .Err(move msg),
     }
 }
 
@@ -618,29 +639,76 @@ priv fn mvmap_rollback_dump_all(
     stage_live: [bool],
     backups: [MvmapBackupEntry],
     committed: u64,
-) needs { std.sys.Fs } {
+) -> Vec<str> needs { std.sys.Fs } {
+    let issues: Vec<str> = Vec.new<str>()
     let ri: u64 = 0u64
     while ri < built.len() {
         if ri < backups.len() && backups[ri].exists {
-            if ri < committed || backups[ri].moved_aside {
-                // Restore original entry; keep the backup file if restoring somehow fails.
-                let _ = mvmap_rename(backups[ri].path, built[ri].out_path)
-            } else {
-                fs_remove_quiet(backups[ri].path)
+            if ri < committed {
+                // Restore original file; keep the backup path on disk and report if restore fails.
+                if !mvmap_rename(backups[ri].path, built[ri].out_path) {
+                    issues.push("failed to restore ${built[ri].out_path} from backup ${backups[ri].path}")
+                }
+            } else if !mvmap_remove_if_exists(backups[ri].path) {
+                issues.push("failed to remove backup ${backups[ri].path}")
             }
         } else if ri < committed {
-            fs_remove_quiet(built[ri].out_path)
+            if !mvmap_remove_if_exists(built[ri].out_path) {
+                issues.push("failed to remove partially committed ${built[ri].out_path}")
+            }
         }
         if ri < staged.len() && stage_live[ri] {
-            fs_remove_quiet(staged[ri])
+            if !mvmap_remove_if_exists(staged[ri]) {
+                issues.push("failed to remove staged file ${staged[ri]}")
+            }
         }
         ri += 1u64
     }
+    issues
+}
+
+priv fn mvmap_format_rollback_error(primary: str, issues: [str]) -> str {
+    if issues.len() == 0u64 {
+        return primary.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(primary)
+    out.push_str("; rollback incomplete: ")
+    let i: u64 = 0u64
+    while i < issues.len() {
+        if i > 0u64 {
+            out.push_str("; ")
+        }
+        out.push_str(issues[i])
+        i += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn mvmap_abort_dump_all(
+    as_json: bool,
+    out_dir: str,
+    out_dir_existed: bool,
+    built: [MvmapBuilt],
+    staged: [str],
+    stage_live: [bool],
+    backups: [MvmapBackupEntry],
+    committed: u64,
+    primary_msg: str,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let issues: Vec<str> = mvmap_rollback_dump_all(built, staged, stage_live, backups, committed)
+    if !out_dir_existed && issues.len() == 0u64 {
+        if !mvmap_remove_if_exists(out_dir) {
+            issues.push("failed to remove directory ${out_dir}")
+        }
+    }
+    mvmap_emit_error(as_json, "io_error", mvmap_format_rollback_error(primary_msg, issues.view_of()))
+    1u8
 }
 
 priv fn mvmap_run_dump_single(opts: MvmapDumpSingleOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    if fs_exists(opts.out_path) && fs_is_dir(opts.out_path) {
-        mvmap_emit_error(opts.as_json, "io_error", "output path '${opts.out_path}' is a directory")
+    if mvmap_check_dest_regular(opts.out_path) is .Err(msg) {
+        mvmap_emit_error(opts.as_json, "io_error", msg)
         return 1u8
     }
     let built: MvmapBuilt = match mvmap_build_one(opts.version, opts.mc_code, opts.out_path) {
@@ -682,8 +750,8 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
         let ver: str = targets[ti].0
         let code: u32 = targets[ti].1
         let dest: str = pjoin(opts.out_dir, "${ver}.mvmap")
-        if fs_exists(dest) && fs_is_dir(dest) {
-            mvmap_emit_error(opts.as_json, "io_error", "output path '${dest}' is a directory")
+        if mvmap_check_dest_regular(dest) is .Err(msg) {
+            mvmap_emit_error(opts.as_json, "io_error", msg)
             return 1u8
         }
         match mvmap_build_one(ver, code, dest) {
@@ -716,30 +784,39 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
             },
             .None => {
                 let failed_path: str = built[wi].out_path.clone()
-                mvmap_rollback_dump_all(built.view_of(), staged.view_of(), stage_live.view_of(), backups.view_of(), 0u64)
-                if !out_dir_existed {
-                    fs_remove_quiet(opts.out_dir)
-                }
-                mvmap_emit_error(opts.as_json, "io_error", "failed to write ${failed_path}")
-                return 1u8
+                return mvmap_abort_dump_all(
+                    opts.as_json,
+                    opts.out_dir,
+                    out_dir_existed,
+                    built.view_of(),
+                    staged.view_of(),
+                    stage_live.view_of(),
+                    backups.view_of(),
+                    0u64,
+                    "failed to write ${failed_path}",
+                )
             },
         }
         wi += 1u64
     }
 
-    // Back up every pre-existing destination before committing replacements.
+    // Back up every pre-existing regular destination before committing replacements.
     let bi: u64 = 0u64
     while bi < built.len() {
         match mvmap_backup_dest(opts.out_dir, built[bi].version, built[bi].out_path) {
             .Ok(entry) => backups.push(move entry),
-            .Err(()) => {
-                let failed_path: str = built[bi].out_path.clone()
-                mvmap_rollback_dump_all(built.view_of(), staged.view_of(), stage_live.view_of(), backups.view_of(), 0u64)
-                if !out_dir_existed {
-                    fs_remove_quiet(opts.out_dir)
-                }
-                mvmap_emit_error(opts.as_json, "io_error", "failed to write ${failed_path}")
-                return 1u8
+            .Err(msg) => {
+                return mvmap_abort_dump_all(
+                    opts.as_json,
+                    opts.out_dir,
+                    out_dir_existed,
+                    built.view_of(),
+                    staged.view_of(),
+                    stage_live.view_of(),
+                    backups.view_of(),
+                    0u64,
+                    msg,
+                )
             },
         }
         bi += 1u64
@@ -750,12 +827,17 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
     while ci < built.len() {
         if !mvmap_rename(staged[ci], built[ci].out_path) {
             let failed_path: str = built[ci].out_path.clone()
-            mvmap_rollback_dump_all(built.view_of(), staged.view_of(), stage_live.view_of(), backups.view_of(), ci)
-            if !out_dir_existed {
-                fs_remove_quiet(opts.out_dir)
-            }
-            mvmap_emit_error(opts.as_json, "io_error", "failed to write ${failed_path}")
-            return 1u8
+            return mvmap_abort_dump_all(
+                opts.as_json,
+                opts.out_dir,
+                out_dir_existed,
+                built.view_of(),
+                staged.view_of(),
+                stage_live.view_of(),
+                backups.view_of(),
+                ci,
+                "failed to write ${failed_path}",
+            )
         }
         stage_live[ci] = false
         ci += 1u64

@@ -379,19 +379,37 @@ test "cli_mvmap_verify_valid_corrupt_and_missing" {
 }
 priv struct MvmapFaultState {
     pub fail_rename_to_suffix: str
+    pub fail_rename_from_contains: str
+    pub fail_remove_contains: str
     pub fail_open_create_contains: str
     pub fail_write_all_on: u64
     pub write_all_calls: u64
     pub direct_write_calls: u64
+    pub open_create_calls: u64
+    pub stat_override_suffix: str
+    pub stat_override_kind: Option<std.sys.FileKind>
+    pub stat_override_after: u64
+    pub stat_override_hits: u64
+    pub watch_rename_from_suffix: str
+    pub watch_rename_from_hits: u64
 }
 
 priv fn mvmap_fault_new() -> std.sync.Shared<std.sync.Mutex<MvmapFaultState>> {
     std.sync.Shared.new_mutex<MvmapFaultState>(MvmapFaultState {
         fail_rename_to_suffix: "",
+        fail_rename_from_contains: "",
+        fail_remove_contains: "",
         fail_open_create_contains: "",
         fail_write_all_on: 0u64,
         write_all_calls: 0u64,
         direct_write_calls: 0u64,
+        open_create_calls: 0u64,
+        stat_override_suffix: "",
+        stat_override_kind: .None,
+        stat_override_after: 0u64,
+        stat_override_hits: 0u64,
+        watch_rename_from_suffix: "",
+        watch_rename_from_hits: 0u64,
     })
 }
 
@@ -403,10 +421,89 @@ priv fn mvmap_fault_reset(
 ) {
     std.sync.Shared.with_mutex(st) { mut s =>
         s.fail_rename_to_suffix = rename_suffix.clone()
+        s.fail_rename_from_contains = ""
+        s.fail_remove_contains = ""
         s.fail_open_create_contains = open_contains.clone()
         s.fail_write_all_on = write_all_on
         s.write_all_calls = 0u64
         s.direct_write_calls = 0u64
+        s.open_create_calls = 0u64
+        s.stat_override_suffix = ""
+        s.stat_override_kind = .None
+        s.stat_override_after = 0u64
+        s.stat_override_hits = 0u64
+        s.watch_rename_from_suffix = ""
+        s.watch_rename_from_hits = 0u64
+    }
+}
+
+priv fn mvmap_fault_set_stat_override(
+    st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>,
+    suffix: str,
+    kind: std.sys.FileKind,
+    after_hits: u64,
+) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.stat_override_suffix = suffix.clone()
+        s.stat_override_kind = .Some(kind)
+        s.stat_override_after = after_hits
+        s.stat_override_hits = 0u64
+    }
+}
+
+priv fn mvmap_fault_set_rollback_faults(
+    st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>,
+    rename_from_contains: str,
+    remove_contains: str,
+) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.fail_rename_from_contains = rename_from_contains.clone()
+        s.fail_remove_contains = remove_contains.clone()
+    }
+}
+
+priv fn mvmap_fault_watch_rename_from(
+    st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>,
+    suffix: str,
+) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.watch_rename_from_suffix = suffix.clone()
+        s.watch_rename_from_hits = 0u64
+    }
+}
+
+priv fn mvmap_fault_watch_rename_from_hits(st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>) -> u64 {
+    std.sync.Shared.with_mutex(st) { mut s => s.watch_rename_from_hits }
+}
+
+priv fn mvmap_fault_open_create_calls(st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>) -> u64 {
+    std.sync.Shared.with_mutex(st) { mut s => s.open_create_calls }
+}
+
+priv fn mvmap_fault_stat_kind_override(
+    st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>,
+    path: str,
+) -> Option<std.sys.FileKind> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        if s.stat_override_suffix.len() > 0u64 && path.ends_with(s.stat_override_suffix) {
+            if s.stat_override_kind is .Some(kind) {
+                let idx: u64 = s.stat_override_hits
+                s.stat_override_hits += 1u64
+                if idx >= s.stat_override_after {
+                    return .Some(kind)
+                }
+            }
+        }
+        .None
+    }
+}
+
+priv fn mvmap_fault_should_fail_remove(
+    st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>,
+    path: str,
+) -> bool {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.fail_remove_contains.len() > 0u64 && path.contains(s.fail_remove_contains)
     }
 }
 
@@ -416,10 +513,16 @@ priv fn mvmap_fault_direct_writes(st: std.sync.Shared<std.sync.Mutex<MvmapFaultS
 
 priv fn mvmap_fault_should_fail_rename(
     st: std.sync.Shared<std.sync.Mutex<MvmapFaultState>>,
+    from_path: str,
     to_path: str,
 ) -> bool {
     std.sync.Shared.with_mutex(st) { mut s =>
-        s.fail_rename_to_suffix.len() > 0u64 && to_path.ends_with(s.fail_rename_to_suffix)
+        if s.watch_rename_from_suffix.len() > 0u64 && from_path.ends_with(s.watch_rename_from_suffix) {
+            s.watch_rename_from_hits += 1u64
+        }
+        let bad_to: bool = s.fail_rename_to_suffix.len() > 0u64 && to_path.ends_with(s.fail_rename_to_suffix)
+        let bad_from: bool = s.fail_rename_from_contains.len() > 0u64 && from_path.contains(s.fail_rename_from_contains)
+        bad_to || bad_from
     }
 }
 
@@ -432,6 +535,7 @@ priv fn mvmap_fault_should_fail_open_create(
         return false
     }
     std.sync.Shared.with_mutex(st) { mut s =>
+        s.open_create_calls += 1u64
         s.fail_open_create_contains.len() > 0u64 && path.contains(s.fail_open_create_contains)
     }
 }
@@ -460,11 +564,30 @@ priv layer MvmapFaultFs(
         std.sys.Fs.write(path, bytes)?
     }
     fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if mvmap_fault_stat_kind_override(st, path) is .Some(kind) {
+            return std.sys.Stat {
+                kind: kind,
+                len: 0u64,
+                modified: std.time.Timestamp { ns: 0i64 },
+                inode: 0u64,
+                inode_hi: 0u64,
+                mode: 0u16,
+                dev: 0u64,
+                changed: std.time.Timestamp { ns: 0i64 },
+            }
+        }
+        std.sys.Fs.stat(path)?
+    }
     fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
-    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if mvmap_fault_should_fail_remove(st, path) {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.remove(path)?
+    }
     fn rename(from: str, to: str) fails { std.sys.IoError } {
-        if mvmap_fault_should_fail_rename(st, to) {
+        if mvmap_fault_should_fail_rename(st, from, to) {
             fail std.sys.io(std.sys.IoKind.Denied, to)
         }
         std.sys.Fs.rename(from, to)?
@@ -514,8 +637,9 @@ priv layer MvmapFaultFs(
     fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
     fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let from_s: str = from.display_safe()
         let to_s: str = to.display_safe()
-        if mvmap_fault_should_fail_rename(st, to_s) {
+        if mvmap_fault_should_fail_rename(st, from_s, to_s) {
             fail std.sys.io(std.sys.IoKind.Denied, to_s)
         }
         std.sys.Fs.rename_os(from, to)?
@@ -678,5 +802,155 @@ test "cli_mvmap_dump_all_rollback_preserves_existing_and_removes_created" {
         }
         let _ = mvmap_test_take_err(cap)
         assert !fs_exists(fresh_dir)
+    }
+}
+
+priv fn mvmap_test_find_entry_with_prefix(names: [str], prefix: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i].starts_with(prefix) {
+            return .Some(names[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "cli_mvmap_rejects_nonregular_dest_and_reports_rollback_failures" {
+    let cap = mvmap_test_new_cap()
+    defer { std.sync.Shared.release_mutex(move cap) }
+    let fst = mvmap_fault_new()
+    defer { std.sync.Shared.release_mutex(move fst) }
+    provide { MvmapCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = mvmap_test_tmp_dir("nonreg-rollback")
+        defer { fs_remove_tree_quiet(base) }
+        let out_dir: str = pjoin(base, "out")
+        assert fs_mkdir_all(out_dir)
+
+        let p17: str = pjoin(out_dir, "1.7.10.mvmap")
+        let p21: str = pjoin(out_dir, "1.21.1.mvmap")
+        let p26: str = pjoin(out_dir, "26.1.2.mvmap")
+        assert fs_write_text(p17, "old-1.7.10-bytes")
+        assert fs_write_text(p26, "symlink-sentinel")
+
+        // 1. Symlink at 26.1.2.mvmap is rejected before moving or staging anything,
+        //    even when renames FROM 26.1.2.mvmap are allowed and renames TO it are denied.
+        mvmap_fault_reset(fst, "26.1.2.mvmap", "", 0u64)
+        mvmap_fault_set_stat_override(fst, "26.1.2.mvmap", std.sys.FileKind.Symlink, 0u64)
+        mvmap_fault_watch_rename_from(fst, "26.1.2.mvmap")
+        provide { MvmapFaultFs(fst) } {
+            assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", out_dir.clone()]) == 1u8
+        }
+        let err_sym: str = mvmap_test_take_err(cap)
+        assert err_sym.contains("26.1.2.mvmap") && err_sym.contains("symlink")
+        assert mvmap_fault_watch_rename_from_hits(fst) == 0u64
+        assert mvmap_fault_open_create_calls(fst) == 0u64
+        assert fs_read_text(p17) == .Some("old-1.7.10-bytes")
+        assert !fs_exists(p21)
+        assert fs_read_text(p26) == .Some("symlink-sentinel")
+        let names_sym: Vec<str> = fs_list_sorted_names(out_dir)
+        assert names_sym.len() == 2u64
+
+        // 2. Non-regular FileKind.Other destination is also rejected before moving anything.
+        mvmap_fault_reset(fst, "26.1.2.mvmap", "", 0u64)
+        mvmap_fault_set_stat_override(fst, "26.1.2.mvmap", std.sys.FileKind.Other, 0u64)
+        mvmap_fault_watch_rename_from(fst, "26.1.2.mvmap")
+        provide { MvmapFaultFs(fst) } {
+            assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", out_dir.clone()]) == 1u8
+        }
+        let err_oth: str = mvmap_test_take_err(cap)
+        assert err_oth.contains("26.1.2.mvmap") && err_oth.contains("not a regular file")
+        assert mvmap_fault_watch_rename_from_hits(fst) == 0u64
+        assert mvmap_fault_open_create_calls(fst) == 0u64
+        assert fs_read_text(p26) == .Some("symlink-sentinel")
+
+        // 3. Single-version dump rejects symlink (including dangling) and non-regular destinations.
+        mvmap_fault_reset(fst, "", "", 0u64)
+        mvmap_fault_set_stat_override(fst, "26.1.2.mvmap", std.sys.FileKind.Symlink, 0u64)
+        provide { MvmapFaultFs(fst) } {
+            assert cmd_mvmap(["mvmap", "dump", "--mc", "26.1.2", "-o", p26.clone()]) == 1u8
+        }
+        assert mvmap_test_take_err(cap).contains("symlink")
+        assert mvmap_fault_open_create_calls(fst) == 0u64
+        assert fs_read_text(p26) == .Some("symlink-sentinel")
+
+        let dangling: str = pjoin(out_dir, "dangling.mvmap")
+        mvmap_fault_reset(fst, "", "", 0u64)
+        mvmap_fault_set_stat_override(fst, "dangling.mvmap", std.sys.FileKind.Symlink, 0u64)
+        provide { MvmapFaultFs(fst) } {
+            assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o", dangling.clone()]) == 1u8
+        }
+        assert mvmap_test_take_err(cap).contains("symlink")
+        assert !fs_exists(dangling)
+
+        // 4. Mid-flight appearance of a symlink during backup phase aborts cleanly,
+        //    never moves it aside, and cleans up staged and backup temp files.
+        assert fs_write_text(p26, "old-26.1.2-bytes")
+        mvmap_fault_reset(fst, "", "", 0u64)
+        mvmap_fault_set_stat_override(fst, "26.1.2.mvmap", std.sys.FileKind.Symlink, 1u64)
+        mvmap_fault_watch_rename_from(fst, "26.1.2.mvmap")
+        provide { MvmapFaultFs(fst) } {
+            assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", out_dir.clone()]) == 1u8
+        }
+        let err_race: str = mvmap_test_take_err(cap)
+        assert err_race.contains("26.1.2.mvmap") && err_race.contains("symlink")
+        assert mvmap_fault_watch_rename_from_hits(fst) == 0u64
+        assert fs_read_text(p17) == .Some("old-1.7.10-bytes")
+        assert fs_read_text(p26) == .Some("old-26.1.2-bytes")
+        assert fs_list_sorted_names(out_dir).len() == 2u64
+
+        // 5. Failed rollback restores are reported with each destination and backup path,
+        //    and the backup files remain on disk for recovery.
+        assert fs_write_text(p21, "old-1.21.1-bytes")
+        mvmap_fault_reset(fst, "26.1.2.mvmap", "", 0u64)
+        mvmap_fault_set_rollback_faults(fst, ".mvmap-bak-", "")
+        provide { MvmapFaultFs(fst) } {
+            assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", out_dir.clone()]) == 1u8
+        }
+        let err_rb: str = mvmap_test_take_err(cap)
+        let names_rb: Vec<str> = fs_list_sorted_names(out_dir)
+        let bak17_name: str = match mvmap_test_find_entry_with_prefix(names_rb.view_of(), ".mvmap-bak-1.7.10-") {
+            .Some(n) => move n,
+            .None => { assert false; "" },
+        }
+        let bak21_name: str = match mvmap_test_find_entry_with_prefix(names_rb.view_of(), ".mvmap-bak-1.21.1-") {
+            .Some(n) => move n,
+            .None => { assert false; "" },
+        }
+        assert mvmap_test_find_entry_with_prefix(names_rb.view_of(), ".mvmap-bak-26.1.2-") is .None
+        assert mvmap_test_find_entry_with_prefix(names_rb.view_of(), ".mvmap-stage-") is .None
+        assert err_rb.contains("failed to write")
+        assert err_rb.contains("26.1.2.mvmap")
+        assert err_rb.contains("rollback incomplete")
+        assert err_rb.contains("failed to restore ${p17} from backup ${pjoin(out_dir, bak17_name)}")
+        assert err_rb.contains("failed to restore ${p21} from backup ${pjoin(out_dir, bak21_name)}")
+        assert fs_read_text(pjoin(out_dir, bak17_name)) == .Some("old-1.7.10-bytes")
+        assert fs_read_text(pjoin(out_dir, bak21_name)) == .Some("old-1.21.1-bytes")
+        assert fs_read_text(p26) == .Some("old-26.1.2-bytes")
+
+        // 6. Clean up backups and verify JSON error mode + failed removal of a newly committed file.
+        fs_remove_quiet(pjoin(out_dir, bak17_name))
+        fs_remove_quiet(pjoin(out_dir, bak21_name))
+        assert fs_write_text(p17, "old-1.7.10-bytes")
+        fs_remove_quiet(p21)
+        mvmap_fault_reset(fst, "26.1.2.mvmap", "", 0u64)
+        mvmap_fault_set_rollback_faults(fst, ".mvmap-bak-1.7.10-", "1.21.1.mvmap")
+        provide { MvmapFaultFs(fst) } {
+            assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", out_dir.clone(), "--json"]) == 1u8
+        }
+        let jerr_rb: str = mvmap_test_take_out(cap)
+        assert mvmap_test_take_err(cap).len() == 0u64
+        assert is_valid_json_text(jerr_rb)
+        assert jerr_rb.contains("\"ok\":false") && jerr_rb.contains("\"error\":\"io_error\"")
+        let names_rb2: Vec<str> = fs_list_sorted_names(out_dir)
+        let bak17_name2: str = match mvmap_test_find_entry_with_prefix(names_rb2.view_of(), ".mvmap-bak-1.7.10-") {
+            .Some(n) => move n,
+            .None => { assert false; "" },
+        }
+        assert jerr_rb.contains("rollback incomplete")
+        assert jerr_rb.contains(bak17_name2)
+        assert jerr_rb.contains("failed to remove partially committed")
+        assert jerr_rb.contains("1.21.1.mvmap")
+        assert fs_read_text(p26) == .Some("old-26.1.2-bytes")
     }
 }

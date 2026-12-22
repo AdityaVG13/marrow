@@ -2544,13 +2544,7 @@ priv fn cs_finalize_session_audio(
         return .Ok(())
     }
     if !fs_exists(plan.record_wav) {
-        let ci: u64 = span_start
-        while ci < audio_spans.len() {
-            if audio_spans[ci].wav_path == plan.record_wav {
-                audio_spans[ci].wav_path = ""
-            }
-            ci += 1u64
-        }
+        cs_clear_staged_span_wavs(plan, span_start, mut audio_spans)
         return .Ok(())
     }
     if fs_exists(plan.target_wav) && fs_is_dir(plan.target_wav) {
@@ -2590,6 +2584,101 @@ priv fn cs_rebind_span_wav(mut span: CsSegmentAudioSpan, from_wav: str, to_wav: 
     if span.wav_path == from_wav {
         span.wav_path = to_wav.clone()
     }
+}
+
+priv fn cs_clear_staged_span_wavs(
+    plan: CsSessionAudioPlan,
+    span_start: u64,
+    mut audio_spans: Vec<CsSegmentAudioSpan>,
+) {
+    if !plan.staged || plan.record_wav.len() == 0u64 {
+        return
+    }
+    let ci: u64 = span_start
+    while ci < audio_spans.len() {
+        if audio_spans[ci].wav_path == plan.record_wav {
+            audio_spans[ci].wav_path = ""
+        }
+        ci += 1u64
+    }
+}
+
+priv const CS_QUIT_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+@derive(std.Eq, Copy)
+priv enum CsSessionShutdown {
+    Clean
+    TimedOut
+    FailedCode { code: u8 }
+    FailedSignal { number: u8 }
+    Unknown
+}
+
+priv fn cs_classify_child_exit(exit_res: Result<std.sys.Exit, std.sys.IoKind>) -> CsSessionShutdown {
+    match exit_res {
+        .Ok(.Code { code }) => if code == 0u8 { .Clean } else { .FailedCode { code } },
+        .Ok(.Signal { number }) => .FailedSignal { number },
+        .Ok(.Unknown) => .Unknown,
+        .Err(_) => .Unknown,
+    }
+}
+
+priv fn cs_shutdown_error(sess_name: str, shutdown: CsSessionShutdown) -> Option<str> {
+    match shutdown {
+        .Clean => .None,
+        .TimedOut => .Some("[${sess_name}] timed out waiting for Minecraft to exit after quit; process was terminated"),
+        .FailedCode { code } => .Some("[${sess_name}] Minecraft exited with code ${code} after quit"),
+        .FailedSignal { number } => .Some("[${sess_name}] Minecraft terminated by signal ${number} after quit"),
+        .Unknown => .Some("[${sess_name}] Minecraft exit status is unknown after quit"),
+    }
+}
+
+priv fn cs_wait_and_close_session_child(
+    move child: std.sys.PipeChild,
+    timeout_ns: u64,
+) -> CsSessionShutdown needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let pid: u64 = child.pid().to_u64()
+    let q0: u64 = std.sys.Clock.now()
+    while true {
+        if !bab_pid_is_alive(pid) {
+            let exit_res: Result<std.sys.Exit, std.sys.IoKind> = try {
+                .Ok(std.sys.PipeChild.close_exit(move child)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            return cs_classify_child_exit(exit_res)
+        }
+        let now: u64 = std.sys.Clock.now()
+        let elapsed: u64 = if now >= q0 { now - q0 } else { 0u64 }
+        if elapsed >= timeout_ns {
+            break
+        }
+        rec_sleep_ms(100u64)
+    }
+    std.sys.PipeChild.abort(move child)
+    .TimedOut
+}
+
+priv fn cs_finalize_session_after_exit(
+    sess_name: str,
+    drive_res: Result<(), str>,
+    shutdown: CsSessionShutdown,
+    audio_plan: CsSessionAudioPlan,
+    span_start: u64,
+    mut audio_spans: Vec<CsSegmentAudioSpan>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if drive_res is .Err(e) {
+        cs_clear_staged_span_wavs(audio_plan, span_start, mut audio_spans)
+        return .Err(e.clone())
+    }
+    if cs_shutdown_error(sess_name, shutdown) is .Some(err) {
+        cs_clear_staged_span_wavs(audio_plan, span_start, mut audio_spans)
+        if audio_plan.staged {
+            return .Err("${err}; staged audio was not published")
+        }
+        return .Err(move err)
+    }
+    cs_finalize_session_audio(audio_plan, span_start, mut audio_spans)
 }
 
 priv struct CsAudioClock {
@@ -3232,22 +3321,8 @@ priv fn cs_spawn_and_run_session(
     let span_start: u64 = audio_spans.len()
     let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
     cs_act(ctrl, "{\"type\":\"quit\"}")
-    let q0: u64 = std.sys.Clock.now()
-    while (std.sys.Clock.now() - q0) < 15000000000u64 {
-        let alive: bool = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
-        if !alive { break }
-        rec_sleep_ms(100u64)
-    }
-    let still_up: bool = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
-    if still_up {
-        std.sys.PipeChild.abort(move child)
-    } else {
-        let _ = try { std.sys.PipeChild.close_exit(move child)? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
-    }
-    if drive_res is .Err(_) {
-        return drive_res
-    }
-    cs_finalize_session_audio(audio_plan, span_start, mut audio_spans)
+    let shutdown: CsSessionShutdown = cs_wait_and_close_session_child(move child, CS_QUIT_TIMEOUT_NS)
+    cs_finalize_session_after_exit(sess_name, drive_res, shutdown, audio_plan, span_start, mut audio_spans)
 }
 
 // ---------------------------------------------------------------------------
