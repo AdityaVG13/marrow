@@ -1,7 +1,7 @@
 namespace bloodstream
 
 // Bloodstream — Marrow's flagship Tier A universal shader engine mod (Minecraft
-// 1.7.10, 1.21.1, and 26.1.2) with Tier B Sodium 0.6.13 host detection, 31
+// 1.7.10, 1.21.1, and 26.1.2) with standalone host hooks, 31
 // instant-swap built-in presets (zero shader recompilation, zero-alloc UBO
 // packing), hairline sweep transitions with 120 ms hover-dwell preview, and the
 // unified right-docked `B` drawer (`Packs` · `Knobs` · `FX` · `Mods`).
@@ -114,8 +114,8 @@ pub struct BloodstreamState {
     pub ubo_buf: [u8; 1792]
     /// `true` when persistent settings have changed since the last config flush.
     pub dirty_config: bool
-    /// `true` when the host reports `wire.HOST_FLAG_SODIUM` (Tier B `1.21.1` hooks).
-    pub tier_b_sodium: bool
+    /// `true` when the host reports `wire.HOST_FLAG_SPLASH_DONE` (splash overlay dismissed).
+    pub splash_done: bool
     priv prev_pack: u32
     priv trans_progress: f32
     priv pending_gpu_retarget: bool
@@ -159,7 +159,7 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         probe_state: probe.ProbeState.new(),
         ubo_buf: [0u8; 1792],
         dirty_config: false,
-        tier_b_sodium: false,
+        splash_done: false,
         prev_pack: 1u32,
         trans_progress: 1.0f32,
         pending_gpu_retarget: false,
@@ -325,7 +325,7 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
 
     if flen >= wire.HF_HOST_FLAGS + 4u64 {
         let flags: u32 = wire.get_u32_le(frame_bytes, wire.HF_HOST_FLAGS)
-        st.tier_b_sodium = (flags & wire.HOST_FLAG_SODIUM) != 0u32
+        st.splash_done = (flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
     }
 
     // HostFrame orders matrices (MV, PROJ, MV_INV, PROJ_INV); BloodUbo orders (MV, MV_INV, PROJ, PROJ_INV).
@@ -663,7 +663,18 @@ priv fn pt_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
     px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
 }
 
-priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
+priv fn persist_pack_cfg(idx: u32, instant: bool) needs { marrow.Host } {
+    marrow.Host.set_cfg("bloodstream.pack", "${idx}")
+    marrow.Host.set_cfg("bloodstream.pack_instant", if instant { "true" } else { "false" })
+}
+
+priv fn persist_knob_cfg(name: str, val: f32) needs { marrow.Host } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_f32_fixed4(mut b, val)
+    marrow.Host.set_cfg("bloodstream.knob.${name}", std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     let x: f32 = area.x
     let y: f32 = area.y
     let w: f32 = area.w
@@ -726,7 +737,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
         let slug: str = pack_id(pidx)
         if marrow.Ui.button("bloodstream.pack.${slug}", label, row_rect) {
             select_pack_logical(mut st, pidx, true, false)
-            marrow.Gpu.set_pack(pidx, st.transition_mode == TRANS_INSTANT)
+            persist_pack_cfg(pidx, st.transition_mode == TRANS_INSTANT)
             st.hover_pack = pidx.to_i32()
             st.hover_dwell_sec = 0.0f32
             st.last_hover_preview = pidx.to_i32()
@@ -756,7 +767,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
                 st.last_hover_preview = hovered_idx
                 if target != st.active_pack {
                     select_pack_logical(mut st, target, false, false)
-                    marrow.Gpu.set_pack(target, st.transition_mode == TRANS_INSTANT)
+                    persist_pack_cfg(target, st.transition_mode == TRANS_INSTANT)
                 }
             }
         } else {
@@ -778,7 +789,7 @@ priv fn knob_changed(a: f32, b: f32) -> bool {
     std.f32.abs(a - b) > 0.0001f32
 }
 
-priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Ui, marrow.Gpu } {
+priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     let x: f32 = area.x
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
@@ -787,7 +798,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     if knob_changed(exp, st.exposure_mul) {
         st.exposure_mul = clamp_exposure(exp)
         st.dirty_config = true
-        marrow.Gpu.set_knob("exposure", st.exposure_mul)
+        persist_knob_cfg("exposure", st.exposure_mul)
     }
     y += ui.ROW_H + 4.0f32
 
@@ -795,7 +806,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     if knob_changed(bloom, st.bloom_mul) {
         st.bloom_mul = clamp_bloom(bloom)
         st.dirty_config = true
-        marrow.Gpu.set_knob("bloom", st.bloom_mul)
+        persist_knob_cfg("bloom", st.bloom_mul)
     }
     y += ui.ROW_H + 4.0f32
 
@@ -803,7 +814,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     if knob_changed(sat, st.sat_mul) {
         st.sat_mul = clamp_sat(sat)
         st.dirty_config = true
-        marrow.Gpu.set_knob("saturation", st.sat_mul)
+        persist_knob_cfg("saturation", st.sat_mul)
     }
     y += ui.ROW_H + 4.0f32
 
@@ -811,7 +822,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     if knob_changed(fog, st.fog_mul) {
         st.fog_mul = clamp_fog(fog)
         st.dirty_config = true
-        marrow.Gpu.set_knob("fog", st.fog_mul)
+        persist_knob_cfg("fog", st.fog_mul)
     }
     y += ui.ROW_H + 4.0f32
 
@@ -819,7 +830,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     if knob_changed(clouds, st.clouds_mul) {
         st.clouds_mul = clamp_clouds(clouds)
         st.dirty_config = true
-        marrow.Gpu.set_knob("clouds", st.clouds_mul)
+        persist_knob_cfg("clouds", st.clouds_mul)
     }
     y += ui.ROW_H + 4.0f32
 
@@ -827,7 +838,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     if knob_changed(ao, st.ao_mul) {
         st.ao_mul = clamp_ao(ao)
         st.dirty_config = true
-        marrow.Gpu.set_knob("ao", st.ao_mul)
+        persist_knob_cfg("ao", st.ao_mul)
     }
     y += ui.ROW_H + 10.0f32
 
@@ -839,16 +850,16 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
         st.clouds_mul = 1.0f32
         st.ao_mul = 1.0f32
         st.dirty_config = true
-        marrow.Gpu.set_knob("exposure", 1.0f32)
-        marrow.Gpu.set_knob("bloom", 1.0f32)
-        marrow.Gpu.set_knob("saturation", 1.0f32)
-        marrow.Gpu.set_knob("fog", 1.0f32)
-        marrow.Gpu.set_knob("clouds", 1.0f32)
-        marrow.Gpu.set_knob("ao", 1.0f32)
+        persist_knob_cfg("exposure", 1.0f32)
+        persist_knob_cfg("bloom", 1.0f32)
+        persist_knob_cfg("saturation", 1.0f32)
+        persist_knob_cfg("fog", 1.0f32)
+        persist_knob_cfg("clouds", 1.0f32)
+        persist_knob_cfg("ao", 1.0f32)
     }
 }
 
-priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Ui, marrow.Gpu } {
+priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     let x: f32 = area.x
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
@@ -883,7 +894,7 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
     if marrow.Ui.button("bloodstream.fx.transition", mode_label, marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
         st.transition_mode = (st.transition_mode + 1u8) % 6u8
         st.dirty_config = true
-        marrow.Gpu.set_knob("transition_mode", st.transition_mode.to_f32())
+        persist_knob_cfg("transition_mode", st.transition_mode.to_f32())
     }
     y += ui.ROW_H + 6.0f32
 
@@ -891,7 +902,7 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
     if knob_changed(ms, st.transition_ms) {
         st.transition_ms = clamp_transition_ms(ms)
         st.dirty_config = true
-        marrow.Gpu.set_knob("transition_ms", st.transition_ms)
+        persist_knob_cfg("transition_ms", st.transition_ms)
     }
 }
 
@@ -970,7 +981,7 @@ priv fn compact_pack_label(pidx: u32, max_w: f32, scale: f32) -> str {
     full.clone()
 }
 
-priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any: bool) needs { marrow.Host, marrow.Gpu } {
+priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any: bool) needs { marrow.Host } {
     if !st.hover_preview || clicked_any {
         return
     }
@@ -988,7 +999,7 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
             st.last_hover_preview = hovered_idx
             if target != st.active_pack {
                 select_pack_logical(mut st, target, false, false)
-                marrow.Gpu.set_pack(target, st.transition_mode == TRANS_INSTANT)
+                persist_pack_cfg(target, st.transition_mode == TRANS_INSTANT)
             }
         }
     } else {
@@ -998,7 +1009,7 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
     }
 }
 
-priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host, marrow.Gpu } {
+priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     let s: f32 = ui.ui_scale(ctx)
     let x: f32 = area.x
     let y: f32 = area.y
@@ -1106,7 +1117,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
         }
         if clicked {
             select_pack_logical(mut st, pidx, true, false)
-            marrow.Gpu.set_pack(pidx, st.transition_mode == TRANS_INSTANT)
+            persist_pack_cfg(pidx, st.transition_mode == TRANS_INSTANT)
             st.hover_pack = pidx.to_i32()
             st.hover_dwell_sec = 0.0f32
             st.last_hover_preview = pidx.to_i32()
@@ -1132,7 +1143,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     }
 }
 
-priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Gpu } {
+priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     let s: f32 = ui.ui_scale(ctx)
     let x: f32 = area.x
     let y: f32 = area.y + s
@@ -1141,27 +1152,27 @@ priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let step: f32 = ctrl_h + s * 3.0f32
 
     let exp: f32 = ui.slider(mut ctx, "bloodstream.knob.exposure", "Exposure", st.exposure_mul, 0.25f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(exp, st.exposure_mul) { st.exposure_mul = clamp_exposure(exp); st.dirty_config = true; marrow.Gpu.set_knob("exposure", st.exposure_mul) }
+    if knob_changed(exp, st.exposure_mul) { st.exposure_mul = clamp_exposure(exp); st.dirty_config = true; persist_knob_cfg("exposure", st.exposure_mul) }
     y += step
 
     let bloom: f32 = ui.slider(mut ctx, "bloodstream.knob.bloom", "Bloom", st.bloom_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(bloom, st.bloom_mul) { st.bloom_mul = clamp_bloom(bloom); st.dirty_config = true; marrow.Gpu.set_knob("bloom", st.bloom_mul) }
+    if knob_changed(bloom, st.bloom_mul) { st.bloom_mul = clamp_bloom(bloom); st.dirty_config = true; persist_knob_cfg("bloom", st.bloom_mul) }
     y += step
 
     let sat: f32 = ui.slider(mut ctx, "bloodstream.knob.saturation", "Saturation", st.sat_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(sat, st.sat_mul) { st.sat_mul = clamp_sat(sat); st.dirty_config = true; marrow.Gpu.set_knob("saturation", st.sat_mul) }
+    if knob_changed(sat, st.sat_mul) { st.sat_mul = clamp_sat(sat); st.dirty_config = true; persist_knob_cfg("saturation", st.sat_mul) }
     y += step
 
     let fog: f32 = ui.slider(mut ctx, "bloodstream.knob.fog", "Fog", st.fog_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(fog, st.fog_mul) { st.fog_mul = clamp_fog(fog); st.dirty_config = true; marrow.Gpu.set_knob("fog", st.fog_mul) }
+    if knob_changed(fog, st.fog_mul) { st.fog_mul = clamp_fog(fog); st.dirty_config = true; persist_knob_cfg("fog", st.fog_mul) }
     y += step
 
     let clouds: f32 = ui.slider(mut ctx, "bloodstream.knob.clouds", "Clouds", st.clouds_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(clouds, st.clouds_mul) { st.clouds_mul = clamp_clouds(clouds); st.dirty_config = true; marrow.Gpu.set_knob("clouds", st.clouds_mul) }
+    if knob_changed(clouds, st.clouds_mul) { st.clouds_mul = clamp_clouds(clouds); st.dirty_config = true; persist_knob_cfg("clouds", st.clouds_mul) }
     y += step
 
     let ao: f32 = ui.slider(mut ctx, "bloodstream.knob.ao", "AO", st.ao_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(ao, st.ao_mul) { st.ao_mul = clamp_ao(ao); st.dirty_config = true; marrow.Gpu.set_knob("ao", st.ao_mul) }
+    if knob_changed(ao, st.ao_mul) { st.ao_mul = clamp_ao(ao); st.dirty_config = true; persist_knob_cfg("ao", st.ao_mul) }
     y += step + s * 3.0f32
 
     if ui.button(mut ctx, "bloodstream.knob.reset", "Reset Defaults", marrow.rect(x, y, w, ctrl_h)) {
@@ -1172,16 +1183,16 @@ priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
         st.clouds_mul = 1.0f32
         st.ao_mul = 1.0f32
         st.dirty_config = true
-        marrow.Gpu.set_knob("exposure", 1.0f32)
-        marrow.Gpu.set_knob("bloom", 1.0f32)
-        marrow.Gpu.set_knob("saturation", 1.0f32)
-        marrow.Gpu.set_knob("fog", 1.0f32)
-        marrow.Gpu.set_knob("clouds", 1.0f32)
-        marrow.Gpu.set_knob("ao", 1.0f32)
+        persist_knob_cfg("exposure", 1.0f32)
+        persist_knob_cfg("bloom", 1.0f32)
+        persist_knob_cfg("saturation", 1.0f32)
+        persist_knob_cfg("fog", 1.0f32)
+        persist_knob_cfg("clouds", 1.0f32)
+        persist_knob_cfg("ao", 1.0f32)
     }
 }
 
-priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Gpu } {
+priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     let s: f32 = ui.ui_scale(ctx)
     let x: f32 = area.x
     let y: f32 = area.y + s
@@ -1218,7 +1229,7 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
     if ui.button(mut ctx, "bloodstream.fx.transition", mode_label, marrow.rect(x, y, w, ctrl_h)) {
         st.transition_mode = (st.transition_mode + 1u8) % 6u8
         st.dirty_config = true
-        marrow.Gpu.set_knob("transition_mode", st.transition_mode.to_f32())
+        persist_knob_cfg("transition_mode", st.transition_mode.to_f32())
     }
     y += ctrl_h + s * 3.0f32
 
@@ -1226,7 +1237,7 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
     if knob_changed(ms, st.transition_ms) {
         st.transition_ms = clamp_transition_ms(ms)
         st.dirty_config = true
-        marrow.Gpu.set_knob("transition_ms", st.transition_ms)
+        persist_knob_cfg("transition_ms", st.transition_ms)
     }
 }
 

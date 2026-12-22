@@ -40,11 +40,12 @@ const MARROW_DIR = REPO_DIR;
 const OUT_DIR = join(SITE_DIR, "src", "generated");
 
 const PACKAGES: { dir: string; pkg: string; namespace: string; tier: number; summary: string }[] = [
-  { dir: "packages/sdk", pkg: "marrow", namespace: "marrow", tier: 1, summary: "Public mod SDK (Host, Ui, Gpu, Sim -> evolving to World + Data) and SimHost test layer." },
+  { dir: "packages/sdk", pkg: "marrow", namespace: "marrow", tier: 1, summary: "Public 5-service mod SDK v2 (Host, Ui, Gpu, World, Data) and unified SimHost test layer." },
   { dir: "packages/core/wire", pkg: "wire", namespace: "wire", tier: 0, summary: "Zero-copy HostFrame (4,096 B), SPSC rings, hook bits, and little-endian codecs." },
   { dir: "packages/core/pack", pkg: "pack", namespace: "pack", tier: 0, summary: "Deterministic .clot fused pack builder (BLAKE3-256) and zero-alloc mmap reader." },
   { dir: "packages/core/manifest", pkg: "manifest", namespace: "manifest", tier: 1, summary: "marrow.blood parser (Mod/Library/Kit/Pack), SemVer validation, capability firewall, lockfile v2, and dispatch emitter." },
   { dir: "packages/game/resource", pkg: "resource", namespace: "resource", tier: 0, summary: "Unified 16-byte ResourceStack, binary TLV MetaStore, filters, Inventory, and StorageLedger." },
+  { dir: "packages/game/thermo", pkg: "thermo", namespace: "thermo", tier: 0, summary: "Zero-float fixed-point milli-Kelvin heat, fluid, chemical mix, radiation, and reactor solvers." },
   { dir: "packages/game/graph", pkg: "graph", namespace: "graph", tier: 0, summary: "ChunkSpatialIndex, CSR transport graphs, Union-Find, MultiblockSolver, 16-channel router, and RedstoneNet." },
   { dir: "packages/game/storage", pkg: "storage", namespace: "storage", tier: 1, summary: "Multi-disk priority-bucketed StorageNetwork, MRSD1 binary codec, query parser, and delta ring." },
   { dir: "packages/game/craft", pkg: "craft", namespace: "craft", tier: 1, summary: "TagStore, RecipeIndex, iterative flat-DAG AutocraftSolver, and fixed-point EmcSolver." },

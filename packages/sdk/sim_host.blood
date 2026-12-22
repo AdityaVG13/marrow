@@ -9,6 +9,17 @@ namespace marrow
 //     }
 //     marrow.sim_close(move s)
 
+priv const SIM_WORLD_MAX_Y: i32 = 319i32
+priv const SIM_DEFAULT_INV_SLOTS: u64 = 41u64
+priv const SIM_DEFAULT_SLOT_LIMIT: i64 = 64i64
+priv const SIM_MAX_FILL_BLOCKS: i64 = 262144i64
+priv const SIM_MAX_RAYCAST_DIST: f64 = 512.0f64
+priv const SIM_RAY_INF: f64 = 1.0e30f64
+priv const SIM_MAT_LUT_CAP: u64 = 4095u64
+priv const SIM_ENTITY_DROPPED_ITEM: u32 = 0x7FFF_FFFFu32
+priv const SIM_I32_MAX_I64: i64 = 2147483647i64
+priv const SIM_FULL_CLIP_EXTENT: f32 = 1.0e6f32
+
 /// Packs integer world block coordinates `(x, y, z)` into a single `u64` map key
 /// matching Minecraft's 26-bit X, 26-bit Z, 12-bit Y `BlockPos` bit layout.
 pub fn pack_block_pos(x: i32, y: i32, z: i32) -> u64 {
@@ -16,6 +27,13 @@ pub fn pack_block_pos(x: i32, y: i32, z: i32) -> u64 {
     let pz: u64 = (z.to_i64().to_u64() & 0x3FFFFFFu64) << 12u64
     let py: u64 = y.to_i64().to_u64() & 0xFFFu64
     px | pz | py
+}
+
+/// Packs integer chunk coordinates `(cx, cz)` into a single collision-free `u64` key.
+pub fn pack_chunk_pos(cx: i32, cz: i32) -> u64 {
+    let px: u64 = (cx.to_i64().to_u64() & 0xFFFF_FFFFu64) << 32u64
+    let pz: u64 = cz.to_i64().to_u64() & 0xFFFF_FFFFu64
+    px | pz
 }
 
 priv fn key_bit_get(bits: [u64; 8], code: u32) -> bool {
@@ -61,13 +79,431 @@ priv fn copy_bytes_into(src: [u8], mut dst: [u8]) -> u64 {
     n
 }
 
+priv fn copy_u32_into(src: [u32], mut dst: [u32]) -> u32 {
+    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
 priv fn world_time_to_day01(ticks: i64) -> f32 {
     let rem: i64 = ((ticks % 24000i64) + 24000i64) % 24000i64
     rem.to_f32() / 24000.0f32
 }
 
-/// Complete mutable state backing a deterministic in-memory `SimHost` session.
+priv fn full_clip_rect(vw: i32, vh: i32) -> Rect {
+    let w: f32 = if vw > 0i32 { vw.to_f32() } else { SIM_FULL_CLIP_EXTENT }
+    let h: f32 = if vh > 0i32 { vh.to_f32() } else { SIM_FULL_CLIP_EXTENT }
+    Rect { x: 0.0f32, y: 0.0f32, w, h }
+}
+
+priv fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0: f32 = if a.x > b.x { a.x } else { b.x }
+    let y0: f32 = if a.y > b.y { a.y } else { b.y }
+    let ax1: f32 = a.x + a.w
+    let ay1: f32 = a.y + a.h
+    let bx1: f32 = b.x + b.w
+    let by1: f32 = b.y + b.h
+    let x1: f32 = if ax1 < bx1 { ax1 } else { bx1 }
+    let y1: f32 = if ay1 < by1 { ay1 } else { by1 }
+    let w: f32 = if x1 > x0 { x1 - x0 } else { 0.0f32 }
+    let h: f32 = if y1 > y0 { y1 - y0 } else { 0.0f32 }
+    Rect { x: x0, y: y0, w, h }
+}
+
+priv fn point_in_rect(px: f32, py: f32, r: Rect) -> bool {
+    r.w > 0.0f32 && r.h > 0.0f32 && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+priv fn clamp_i64_abs_pos(v: i64) -> i64 {
+    if v >= 0i64 {
+        v
+    } else if v == resource.I64_MIN {
+        resource.I64_MAX
+    } else {
+        -v
+    }
+}
+
+priv fn tex_bpp(format: u32) -> u64 {
+    if format == TEX_FMT_R8 {
+        1u64
+    } else if format == TEX_FMT_RGBA16F {
+        8u64
+    } else {
+        4u64
+    }
+}
+
+priv fn xp_for_next_level(level: i64) -> i64 {
+    if level >= 31i64 {
+        9i64 * level - 158i64
+    } else if level >= 16i64 {
+        5i64 * level - 38i64
+    } else {
+        2i64 * level + 7i64
+    }
+}
+
+priv fn recompute_xp(total_points: i32) -> (i32, f32, i32) {
+    let clamped: i64 = if total_points < 0i32 { 0i64 } else { total_points.to_i64() }
+    let lvl: i64 = 0i64
+    let rem: i64 = clamped
+    loop {
+        let need: i64 = xp_for_next_level(lvl)
+        if need <= 0i64 || rem < need || lvl >= SIM_I32_MAX_I64 {
+            let prog: f32 = if need > 0i64 {
+                math.clamp_f32(rem.to_f32() / need.to_f32(), 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            return (lvl.to_i32(), prog, clamped.to_i32())
+        }
+        rem -= need
+        lvl += 1i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recorded log and simulation sub-structures
+// ---------------------------------------------------------------------------
+
+/// Destination selector recorded for outbound packets sent through `Host`.
+@derive(Copy, Eq)
+pub enum PacketTarget {
+    /// Unicast server-to-client packet targeting one player.
+    Player {
+        /// Destination player identifier.
+        player_id: u32
+    }
+    /// Broadcast server-to-client packet targeting all connected players.
+    All
+    /// Multicast server-to-client packet targeting players tracking chunk `(cx, cz)` in `dim`.
+    Tracking {
+        /// Dimension identifier.
+        dim: i32
+        /// Chunk X coordinate.
+        cx: i32
+        /// Chunk Z coordinate.
+        cz: i32
+    }
+    /// Client-to-server packet targeting the authoritative server.
+    Server
+}
+
+/// Recorded outbound packet emitted via `Host.send_*` in `SimHost`.
+pub struct SentPacket {
+    /// Routing destination of the packet.
+    pub target: PacketTarget
+    /// Destination messaging channel hash.
+    pub channel: u64
+    /// Sender identifier (`0` for local/server).
+    pub sender_id: u32
+    /// Raw payload bytes.
+    pub payload: Vec<u8>
+}
+
+/// Recorded glyph-run draw call emitted via `Ui.glyph_run`.
+pub struct GlyphDraw {
+    /// Widget identifier.
+    pub id: str
+    /// Drawn UTF-8 text.
+    pub content: str
+    /// Logical X origin.
+    pub x: f32
+    /// Logical Y origin.
+    pub y: f32
+    /// Font atlas page (`0` pixel, `1` alt).
+    pub font_page: u8
+    /// Text scale multiplier.
+    pub scale: f32
+    /// Packed `0xRRGGBBAA` color.
+    pub rgba: u32
+    /// Style flags.
+    pub flags: u8
+    /// Active Z-layer when emitted.
+    pub layer: UiLayer
+}
+
+/// Recorded item icon draw call emitted via `Ui.item`.
+pub struct ItemDraw {
+    /// Widget identifier.
+    pub id: str
+    /// Drawn item or fluid stack view.
+    pub stack: ItemView
+    /// Logical GUI bounds.
+    pub bounds: Rect
+    /// Active Z-layer when emitted.
+    pub layer: UiLayer
+}
+
+/// Simulated 2D GPU texture created via `Gpu.tex_create`.
+pub struct SimTexture {
+    /// Non-zero texture handle.
+    pub id: u32
+    /// Texture width in pixels.
+    pub width: u32
+    /// Texture height in pixels.
+    pub height: u32
+    /// Pixel format constant (`TEX_FMT_*`).
+    pub format: u32
+    /// Sampling/wrapping flags (`TEX_FLAG_*`).
+    pub flags: u32
+    /// Tightly packed raw pixel backing store.
+    pub pixels: Vec<u8>
+    /// Number of successful `Gpu.tex_upload` calls targeting this texture.
+    pub uploads: u32
+}
+
+/// Recorded instanced mesh draw batch emitted via `Gpu.mesh_draw_instanced`.
+pub struct MeshDrawCall {
+    /// Registered mesh handle.
+    pub mesh_id: u32
+    /// Copied per-instance transform records.
+    pub instances: Vec<MeshInstance>
+}
+
+/// Recorded 3D beam/wireframe draw batch emitted via `Gpu.line_draw`.
+pub struct BeamDrawCall {
+    /// Copied beam segment records.
+    pub segments: Vec<BeamSegment>
+    /// True when additive HDR blending was requested.
+    pub additive: bool
+}
+
+/// Sparse per-dimension block, redstone, biome, light, forced-chunk, and weather state.
+pub struct DimWorld {
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom hash).
+    pub dim: i32
+    /// Sparse block state store keyed by `pack_block_pos(x, y, z)`.
+    pub blocks: Map<u64, u32>
+    /// Sparse redstone signal store (`0..=15`) keyed by `pack_block_pos(x, y, z)`.
+    pub redstone: Map<u64, u8>
+    /// Sparse biome ID store keyed by `pack_block_pos(x, y, z)`.
+    pub biomes: Map<u64, u32>
+    /// Sparse packed light store (`block_light | (sky_light << 4)`) keyed by `pack_block_pos(x, y, z)`.
+    pub lights: Map<u64, u8>
+    /// Set of force-loaded chunk keys (`pack_chunk_pos(cx, cz)`).
+    pub forced_chunks: Set<u64>
+    /// True when `rain` and `thunder` override `SimState`'s global defaults for this dimension.
+    pub has_weather_override: bool
+    /// Per-dimension rain intensity in `[0.0, 1.0]`.
+    pub rain: f32
+    /// Per-dimension thunder intensity in `[0.0, 1.0]`.
+    pub thunder: f32
+    /// True when `time_ticks` overrides `SimState.world_time` for this dimension.
+    pub has_time_override: bool
+    /// Per-dimension world time in ticks.
+    pub time_ticks: i64
+}
+
+/// Creates a fresh empty `DimWorld` for dimension `dim`.
+pub fn DimWorld.new(dim: i32) -> DimWorld {
+    DimWorld {
+        dim
+        blocks: Map.new<u64, u32>()
+        redstone: Map.new<u64, u8>()
+        biomes: Map.new<u64, u32>()
+        lights: Map.new<u64, u8>()
+        forced_chunks: Set.new<u64>()
+        has_weather_override: false
+        rain: 0.0f32
+        thunder: 0.0f32
+        has_time_override: false
+        time_ticks: 0i64
+    }
+}
+
+/// Simulated face-aware storage port backed by `resource.Inventory`.
+pub struct SimStoragePort {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Bitmask of accessible faces (`1 << mesh.FACE_*`, `0x3F` for all 6 faces).
+    pub face_mask: u8
+    /// Bitmask of accepted `resource.ResourceKind` values (`0xFF` for all kinds).
+    pub kind_mask: u8
+    /// Underlying flat SoA inventory storing stacks for this port.
+    pub inv: resource.Inventory
+}
+
+/// Simulated player entry stored in `SimState.players`.
+pub struct SimPlayer {
+    /// Unique player identifier.
+    pub id: u32
+    /// High 64 bits of the player's UUID.
+    pub uuid_hi: u64
+    /// Low 64 bits of the player's UUID.
+    pub uuid_lo: u64
+    /// Current dimension identifier.
+    pub dim: i32
+    /// Current world-space position.
+    pub pos: Vec3d
+    /// Current yaw angle in degrees.
+    pub yaw: f32
+    /// Current pitch angle in degrees.
+    pub pitch: f32
+    /// Current health points.
+    pub hp: f32
+    /// Maximum health points.
+    pub max_hp: f32
+    /// Total armor points used by `combat.mitigate_damage`.
+    pub armor: f32
+    /// Total armor toughness used by `combat.mitigate_damage`.
+    pub toughness: f32
+    /// Current experience level.
+    pub xp_level: i32
+    /// Normalized progress toward the next experience level in `[0.0, 1.0]`.
+    pub xp_progress: f32
+    /// Total accumulated experience points.
+    pub xp_total: i32
+    /// Last locomotion override flag mask (`MOVE_*`).
+    pub move_flags: u32
+    /// Last configured fly speed.
+    pub fly_speed: f32
+    /// Last configured walk speed multiplier.
+    pub walk_mult: f32
+    /// Last configured step height in blocks.
+    pub step_h: f32
+    /// Last configured thrust X component.
+    pub thrust_x: f32
+    /// Last configured thrust Y component.
+    pub thrust_y: f32
+    /// Last configured thrust Z component.
+    pub thrust_z: f32
+    /// Per-slot stack limit used by `World.player_inv_transfer` (defaults to `64`).
+    pub inv_slot_limit: i64
+    /// Player inventory slots (`41` by default: `0..35` main, `36..39` armor, `40` offhand).
+    pub inv: Vec<StackHandle>
+    /// Cursor-held stack while a container screen is open.
+    pub cursor: StackHandle
+    /// Active status effects managed via `combat.EffectMap`.
+    pub effects: combat.EffectMap
+    /// Currently open screen `(screen_id, dim, x, y, z)`, if any.
+    pub open_screen: Option<(u16, i32, i32, i32, i32)>
+    /// Backing entity handle inside `SimState.entities` (or `ai.ENTITY_NULL`).
+    pub entity_id: ai.EntityId
+}
+
+/// Creates a fresh `SimPlayer` with `20.0` HP, `41` empty inventory slots, and deterministic UUID.
+pub fn SimPlayer.new(id: u32, dim: i32, pos: Vec3d, entity_id: ai.EntityId) -> SimPlayer {
+    let inv: Vec<StackHandle> = Vec.with_capacity<StackHandle>(SIM_DEFAULT_INV_SLOTS)
+    let i: u64 = 0u64
+    while i < SIM_DEFAULT_INV_SLOTS {
+        inv.push(stack_handle_empty())
+        i += 1u64
+    }
+    SimPlayer {
+        id
+        uuid_hi: 0x4D52_5750_0000_0000u64 | id.to_u64()
+        uuid_lo: std.hash.xxh64("player", id.to_u64())
+        dim
+        pos
+        yaw: 0.0f32
+        pitch: 0.0f32
+        hp: 20.0f32
+        max_hp: 20.0f32
+        armor: 0.0f32
+        toughness: 0.0f32
+        xp_level: 0i32
+        xp_progress: 0.0f32
+        xp_total: 0i32
+        move_flags: 0u32
+        fly_speed: 0.05f32
+        walk_mult: 1.0f32
+        step_h: 0.6f32
+        thrust_x: 0.0f32
+        thrust_y: 0.0f32
+        thrust_z: 0.0f32
+        inv_slot_limit: SIM_DEFAULT_SLOT_LIMIT
+        inv: move inv
+        cursor: stack_handle_empty()
+        effects: combat.EffectMap.new()
+        open_screen: .None
+        entity_id
+    }
+}
+
+/// Recorded screen open/close event emitted via `World.open_screen` and `World.close_screen`.
+@derive(Copy, Eq)
+pub struct ScreenEvent {
+    /// Target player identifier.
+    pub player_id: u32
+    /// Screen identifier (`0` on close if previously closed).
+    pub screen_id: u16
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// True for `open_screen`, false for `close_screen`.
+    pub opened: bool
+}
+
+/// Recorded dropped item entity emitted via `World.item_drop`.
+@derive(Copy)
+pub struct DroppedItem {
+    /// Entity handle allocated in `SimState.entities`.
+    pub entity_id: ai.EntityId
+    /// Dimension identifier.
+    pub dim: i32
+    /// Spawn world-space position.
+    pub pos: Vec3d
+    /// Dropped resource stack.
+    pub stack: resource.ResourceStack
+}
+
+/// Recorded sound event emitted via `World.play_sound`.
+@derive(Copy)
+pub struct SoundEvent {
+    /// Sound event `xxh64` hash.
+    pub sound_hash: u64
+    /// Voice identifier (`0` for fire-and-forget one-shots).
+    pub voice_id: u64
+    /// Dimension identifier.
+    pub dim: i32
+    /// World-space position.
+    pub pos: Vec3d
+    /// Gain scalar.
+    pub volume: f32
+    /// Pitch multiplier.
+    pub pitch: f32
+    /// `wire.SOUND_*` control flags.
+    pub flags: u16
+}
+
+/// Recorded particle spawn event emitted via `World.spawn_particle`.
+pub struct ParticleEvent {
+    /// Particle type `xxh64` hash.
+    pub particle_hash: u64
+    /// Dimension identifier.
+    pub dim: i32
+    /// Origin world-space position.
+    pub pos: Vec3d
+    /// Initial velocity vector.
+    pub vel: Vec3d
+    /// Number of particles requested.
+    pub count: u16
+    /// Random spatial spread radius.
+    pub spread: f32
+    /// Packed `0xRRGGBBAA` tint.
+    pub rgba: u32
+}
+
+/// Complete mutable state backing a deterministic in-memory `SimHost` session across all 5 services.
 pub struct SimState {
+    // --- Host ---
     /// Simulated Minecraft packed version integer (defaults to `wire.MC_1_21_1`).
     pub mc_version: u32
     /// Current simulated frame counter.
@@ -78,7 +514,7 @@ pub struct SimState {
     pub time_ns: u64
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
-    /// Simulated player or camera world-space position.
+    /// Simulated local player or camera world-space position.
     pub pos: Vec3d
     /// Simulated camera yaw angle in degrees.
     pub yaw: f32
@@ -90,6 +526,10 @@ pub struct SimState {
     pub keys_down: [u64; 8]
     /// 512-bit bitmap of keys tapped on the current frame (cleared by `sim_advance_frame`).
     pub keys_tapped: [u64; 8]
+    /// Active modifier key bitmask (`MOD_*`).
+    pub key_mods: u8
+    /// Unicode scalar values typed on the current frame (cleared by `sim_advance_frame`).
+    pub typed_chars: Vec<u32>
     /// Simulated pointer X position in logical GUI coordinates.
     pub pointer_x: f32
     /// Simulated pointer Y position in logical GUI coordinates.
@@ -104,11 +544,11 @@ pub struct SimState {
     pub logs: Vec<(LogLevel, str)>
     /// Recorded commands or chat lines submitted via `Host.cmd`.
     pub commands: Vec<str>
-    /// Recorded outbound packets `(channel, sender_id, payload)` sent via `Host.send`.
-    pub sent: Vec<(u64, u32, Vec<u8>)>
+    /// Recorded outbound packets sent via `Host.send_*`.
+    pub sent: Vec<SentPacket>
     /// Queued inbound packets `(channel, sender_id, payload)` read via `Host.recv`.
     pub inbox: Vec<(u64, u32, Vec<u8>)>
-    /// When `true`, `Host.send` also echoes packets into `inbox` with sender ID `0`.
+    /// When `true`, `Host.send_*` also echoes packets into `inbox` with sender ID `0`.
     pub loopback: bool
     /// Simulated key-value string configuration store.
     pub config: Map<str, str>
@@ -120,16 +560,52 @@ pub struct SimState {
     pub mod_ids: Vec<str>
     /// Recorded mod slot indices passed to `Host.mod_reload`.
     pub reloaded_slots: Vec<u32>
-    /// Synthetic widget IDs queued to fire as clicked on the current frame.
+
+    // --- Ui ---
+    /// Synthetic widget IDs queued to fire as primary-clicked on the current frame.
     pub clicks: Set<str>
+    /// Synthetic widget IDs queued to fire as secondary-clicked on the current frame.
+    pub right_clicks: Set<str>
+    /// Synthetic widget IDs queued to fire as double-clicked on the current frame.
+    pub double_clicks: Set<str>
+    /// Optional synthetic hovered widget identifier override.
+    pub hovered_id: str
+    /// Synthetic hover dwell duration in milliseconds reported by `Ui.sense`.
+    pub hover_ms: u32
+    /// Currently focused widget identifier reported by `Ui.sense`.
+    pub focused_id: str
     /// Synthetic override values for `Ui.slider` keyed by widget ID.
     pub slider_values: Map<str, f32>
     /// Synthetic override states for `Ui.toggle` keyed by widget ID.
     pub toggle_values: Map<str, bool>
     /// Synthetic override strings for `Ui.input` keyed by widget ID.
     pub input_values: Map<str, str>
+    /// Synthetic override actions for `Ui.slot` keyed by widget ID (consumed on read).
+    pub slot_actions: Map<str, SlotAction>
+    /// Currently hovered item or fluid reported by `Ui.hovered_ingredient` (cleared on frame advance).
+    pub hovered_ingredient: Option<ItemView>
+    /// Active Z-layer during the current frame (reset to `UiLayer.Base` on frame advance).
+    pub current_layer: UiLayer
+    /// Saved `(layer, clip)` stack entries pushed by `Ui.push_layer` and `Ui.begin_tooltip`.
+    pub layer_stack: Vec<(UiLayer, Rect)>
+    /// Active scissor clip rectangle (reset to viewport on frame advance).
+    pub current_clip: Rect
+    /// Saved clip stack entries pushed by `Ui.push_clip`.
+    pub clip_stack: Vec<Rect>
+    /// Recorded `Ui.surface` draw calls for the current frame.
+    pub surfaces: Vec<(UiLayer, Rect, SurfaceStyle)>
+    /// Recorded `Ui.glyph_run` draw calls for the current frame.
+    pub glyphs: Vec<GlyphDraw>
+    /// Recorded `Ui.item` draw calls for the current frame.
+    pub item_draws: Vec<ItemDraw>
+    /// Recorded HUD exclusion rectangles emitted via `Ui.r#region(..., true)`.
+    pub exclusions: Vec<(str, Rect)>
+    /// Recorded pointer-anchored tooltip bounds emitted via `Ui.begin_tooltip`.
+    pub tooltips: Vec<(str, Rect)>
     /// Semantic UI nodes emitted during the current frame (cleared by `sim_advance_frame`).
     pub tree: Vec<UiNode>
+
+    // --- Gpu ---
     /// Simulated framebuffer width in pixels (defaults to `1920`).
     pub viewport_w: i32
     /// Simulated framebuffer height in pixels (defaults to `1080`).
@@ -144,29 +620,72 @@ pub struct SimState {
     pub camera_yaw: f32
     /// Last detached camera pitch set via `Gpu.set_camera`.
     pub camera_pitch: f32
-    /// Last active shader pack index set via `Gpu.set_pack`.
-    pub active_pack: u32
-    /// Whether the most recent `Gpu.set_pack` requested an instant transition.
-    pub active_pack_instant: bool
-    /// Last floating-point shader knob values set via `Gpu.set_knob`.
-    pub knobs: Map<str, f32>
-    /// Simulated rain intensity in `[0.0, 1.0]`.
-    pub rain: f32
+    /// Monotonic counter for `Gpu.tex_create` handles (starts at `1`).
+    pub next_tex_id: u32
+    /// Allocated 2D GPU textures.
+    pub textures: Vec<SimTexture>
+    /// Registered mesh handles keyed by `asset_hash`.
+    pub mesh_hashes: Vec<u64>
+    /// Recorded instanced mesh draw batches (cleared by `sim_advance_frame`).
+    pub mesh_draws: Vec<MeshDrawCall>
+    /// Recorded 3D beam/wireframe draw batches (cleared by `sim_advance_frame`).
+    pub beam_draws: Vec<BeamDrawCall>
+    /// Recorded chunk dirty marks `(dim, x, y, z)` (cleared by `sim_advance_frame`).
+    pub dirty_chunks: Vec<(i32, i32, i32, i32)>
+    /// Registered material hints `(target_hash, hint)` (`slot = index + 1`).
+    pub material_hints: Vec<(u64, MaterialHint)>
+
+    // --- World ---
     /// Simulated world generation seed.
     pub seed: u64
-    /// Sparse block state store keyed by `pack_block_pos(x, y, z)`.
-    pub blocks: Map<u64, u32>
+    /// Default rain intensity in `[0.0, 1.0]` used when a dimension has no weather override.
+    pub rain: f32
+    /// Default thunder intensity in `[0.0, 1.0]` used when a dimension has no weather override.
+    pub thunder: f32
+    /// Per-dimension sparse world state (dimension `0` is pre-populated).
+    pub dims: Vec<DimWorld>
     /// Recorded worldgen column emissions `(cx, cz, lx, lz, height, biome)`.
     pub columns: Vec<(i32, i32, u32, u32, i32, u16)>
     /// Recorded worldgen ore emissions `(bx, by, bz, block_id)`.
     pub ores: Vec<(i32, i32, i32, u16)>
-    /// In-memory SoA factory simulation world backing `Sim.node_*`.
-    pub machines: sim.MachineWorld
+    /// Registered face-aware storage ports.
+    pub storage_ports: Vec<SimStoragePort>
+    /// Active simulated players.
+    pub players: Vec<SimPlayer>
+    /// Contiguous SoA entity world backing `World.entity_*` and `World.item_drop`.
+    pub entities: ai.EntityWorld
+    /// Recorded dropped item entities.
+    pub dropped_items: Vec<DroppedItem>
+    /// Recorded screen open/close events.
+    pub screens: Vec<ScreenEvent>
+    /// Persisted opaque world-save blobs keyed by `u64`.
+    pub save_blobs: Map<u64, Vec<u8>>
+    /// Recorded sound events emitted via `World.play_sound`.
+    pub sounds: Vec<SoundEvent>
+    /// Recorded particle events emitted via `World.spawn_particle`.
+    pub particles: Vec<ParticleEvent>
+
+    // --- Data ---
+    /// Raw `MCNT` content pack bytes queried by `Data.block_count` and `Data.find_*`.
+    pub content_pack: Vec<u8>
+    /// Tag membership sets indexed parallel to `tag_hashes`.
+    pub tag_hashes: Vec<u64>
+    /// Per-tag packed `ResourceKey.bits` sets aligned with `tag_hashes`.
+    pub tag_members: Vec<Set<u64>>
+    /// Reported compiled recipe count returned by `Data.recipe_count`.
+    pub recipe_count: u32
+    /// Localization table mapping `key_hash` to UTF-8 byte payloads.
+    pub locale: Map<u64, Vec<u8>>
+    /// Tagged binary subtables mapping `fourcc` to raw byte payloads.
+    pub bin_subtables: Map<u32, Vec<u8>>
 }
 
 /// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
-/// `viewport = 1920x1080`, `fov_scale = 1.0`, and `MachineWorld` pre-reserved for 64 nodes).
+/// `viewport = 1920x1080`, `fov_scale = 1.0`, Overworld dim `0` pre-created, and `EntityWorld` reserved for 64 slots).
 pub fn SimState.new() -> SimState {
+    let dims: Vec<DimWorld> = Vec.with_capacity<DimWorld>(4u64)
+    dims.push(DimWorld.new(0i32))
+    let clip: Rect = full_clip_rect(1920i32, 1080i32)
     SimState {
         mc_version: wire.MC_1_21_1
         frame: 0u64
@@ -179,6 +698,8 @@ pub fn SimState.new() -> SimState {
         dim: 0i32
         keys_down: [0u64; 8]
         keys_tapped: [0u64; 8]
+        key_mods: 0u8
+        typed_chars: Vec.new<u32>()
         pointer_x: 0.0f32
         pointer_y: 0.0f32
         mouse_buttons: 0u32
@@ -186,7 +707,7 @@ pub fn SimState.new() -> SimState {
         cursor_grabbed: false
         logs: Vec.new<(LogLevel, str)>()
         commands: Vec.new<str>()
-        sent: Vec.new<(u64, u32, Vec<u8>)>()
+        sent: Vec.new<SentPacket>()
         inbox: Vec.new<(u64, u32, Vec<u8>)>()
         loopback: false
         config: Map.new<str, str>()
@@ -194,11 +715,29 @@ pub fn SimState.new() -> SimState {
         mods: Vec.new<ModInfo>()
         mod_ids: Vec.new<str>()
         reloaded_slots: Vec.new<u32>()
+
         clicks: Set.new<str>()
+        right_clicks: Set.new<str>()
+        double_clicks: Set.new<str>()
+        hovered_id: ""
+        hover_ms: 0u32
+        focused_id: ""
         slider_values: Map.new<str, f32>()
         toggle_values: Map.new<str, bool>()
         input_values: Map.new<str, str>()
+        slot_actions: Map.new<str, SlotAction>()
+        hovered_ingredient: .None
+        current_layer: UiLayer.Base
+        layer_stack: Vec.with_capacity<(UiLayer, Rect)>(8u64)
+        current_clip: clip
+        clip_stack: Vec.with_capacity<Rect>(32u64)
+        surfaces: Vec.new<(UiLayer, Rect, SurfaceStyle)>()
+        glyphs: Vec.new<GlyphDraw>()
+        item_draws: Vec.new<ItemDraw>()
+        exclusions: Vec.new<(str, Rect)>()
+        tooltips: Vec.new<(str, Rect)>()
         tree: Vec.new<UiNode>()
+
         viewport_w: 1920i32
         viewport_h: 1080i32
         fov_scale: 1.0f32
@@ -206,16 +745,246 @@ pub fn SimState.new() -> SimState {
         camera_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         camera_yaw: 0.0f32
         camera_pitch: 0.0f32
-        active_pack: 0u32
-        active_pack_instant: false
-        knobs: Map.new<str, f32>()
-        rain: 0.0f32
+        next_tex_id: 1u32
+        textures: Vec.new<SimTexture>()
+        mesh_hashes: Vec.new<u64>()
+        mesh_draws: Vec.new<MeshDrawCall>()
+        beam_draws: Vec.new<BeamDrawCall>()
+        dirty_chunks: Vec.with_capacity<(i32, i32, i32, i32)>(32u64)
+        material_hints: Vec.new<(u64, MaterialHint)>()
+
         seed: 0u64
-        blocks: Map.new<u64, u32>()
+        rain: 0.0f32
+        thunder: 0.0f32
+        dims: move dims
         columns: Vec.new<(i32, i32, u32, u32, i32, u16)>()
         ores: Vec.new<(i32, i32, i32, u16)>()
-        machines: sim.MachineWorld.new(64u64)
+        storage_ports: Vec.new<SimStoragePort>()
+        players: Vec.new<SimPlayer>()
+        entities: ai.EntityWorld.new(64u64)
+        dropped_items: Vec.new<DroppedItem>()
+        screens: Vec.new<ScreenEvent>()
+        save_blobs: Map.new<u64, Vec<u8>>()
+        sounds: Vec.new<SoundEvent>()
+        particles: Vec.new<ParticleEvent>()
+
+        content_pack: Vec.new<u8>()
+        tag_hashes: Vec.new<u64>()
+        tag_members: Vec.new<Set<u64>>()
+        recipe_count: 0u32
+        locale: Map.new<u64, Vec<u8>>()
+        bin_subtables: Map.new<u32, Vec<u8>>()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Internal locked helpers
+// ---------------------------------------------------------------------------
+
+priv fn find_dim_idx(st: SimState, dim: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.dims.len() {
+        if st.dims[i].dim == dim {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ensure_dim_idx(mut st: SimState, dim: i32) -> u64 {
+    if find_dim_idx(st, dim) is .Some(idx) {
+        return idx
+    }
+    let idx: u64 = st.dims.len()
+    st.dims.push(DimWorld.new(dim))
+    idx
+}
+
+priv fn get_block_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    let .Some(idx) = find_dim_idx(st, dim) else {
+        return 0u32
+    }
+    st.dims[idx].blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
+}
+
+priv fn set_block_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+    let idx: u64 = ensure_dim_idx(mut st, dim)
+    st.dims[idx].blocks.insert(pack_block_pos(x, y, z), state_id)
+}
+
+priv fn sees_sky_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let .Some(idx) = find_dim_idx(st, dim) else {
+        return true
+    }
+    let yy: i64 = y.to_i64() + 1i64
+    let max_y: i64 = SIM_WORLD_MAX_Y.to_i64()
+    while yy <= max_y {
+        let blk: u32 = st.dims[idx].blocks.lookup(pack_block_pos(x, yy.to_i32(), z)) ?? 0u32
+        if blk != 0u32 {
+            return false
+        }
+        yy += 1i64
+    }
+    true
+}
+
+priv fn raycast_locked(st: SimState, dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit> {
+    if !(max_dist > 0.0f32) || !std.f32.is_finite(max_dist) {
+        return .None
+    }
+    if !std.f64.is_finite(dir.x) || !std.f64.is_finite(dir.y) || !std.f64.is_finite(dir.z) {
+        return .None
+    }
+    let len_sq: f64 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
+    if !(len_sq > 0.0f64) {
+        return .None
+    }
+    let inv_len: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+    let dx: f64 = dir.x * inv_len
+    let dy: f64 = dir.y * inv_len
+    let dz: f64 = dir.z * inv_len
+    let limit: f64 = if max_dist.to_f64() > SIM_MAX_RAYCAST_DIST { SIM_MAX_RAYCAST_DIST } else { max_dist.to_f64() }
+
+    let bx: i32 = std.f64.floor(origin.x).to_i32()
+    let by: i32 = std.f64.floor(origin.y).to_i32()
+    let bz: i32 = std.f64.floor(origin.z).to_i32()
+
+    let start_blk: u32 = get_block_locked(st, dim, bx, by, bz)
+    if start_blk != 0u32 {
+        return .Some(BlockHit { dim, x: bx, y: by, z: bz, face: mesh.FACE_NONE, block_id: start_blk, hit_pos: origin, dist: 0.0f32 })
+    }
+
+    let step_x: i32 = if dx > 0.0f64 { 1i32 } else if dx < 0.0f64 { -1i32 } else { 0i32 }
+    let step_y: i32 = if dy > 0.0f64 { 1i32 } else if dy < 0.0f64 { -1i32 } else { 0i32 }
+    let step_z: i32 = if dz > 0.0f64 { 1i32 } else if dz < 0.0f64 { -1i32 } else { 0i32 }
+
+    let t_delta_x: f64 = if step_x != 0i32 { std.f64.abs(1.0f64 / dx) } else { SIM_RAY_INF }
+    let t_delta_y: f64 = if step_y != 0i32 { std.f64.abs(1.0f64 / dy) } else { SIM_RAY_INF }
+    let t_delta_z: f64 = if step_z != 0i32 { std.f64.abs(1.0f64 / dz) } else { SIM_RAY_INF }
+
+    let t_max_x: f64 = if step_x > 0i32 {
+        ((bx.to_f64() + 1.0f64) - origin.x) * t_delta_x
+    } else if step_x < 0i32 {
+        (origin.x - bx.to_f64()) * t_delta_x
+    } else {
+        SIM_RAY_INF
+    }
+    let t_max_y: f64 = if step_y > 0i32 {
+        ((by.to_f64() + 1.0f64) - origin.y) * t_delta_y
+    } else if step_y < 0i32 {
+        (origin.y - by.to_f64()) * t_delta_y
+    } else {
+        SIM_RAY_INF
+    }
+    let t_max_z: f64 = if step_z > 0i32 {
+        ((bz.to_f64() + 1.0f64) - origin.z) * t_delta_z
+    } else if step_z < 0i32 {
+        (origin.z - bz.to_f64()) * t_delta_z
+    } else {
+        SIM_RAY_INF
+    }
+
+    let steps: u32 = 0u32
+    while steps < 2048u32 {
+        let t: f64 = 0.0f64
+        let face: u8 = mesh.FACE_NONE
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t = t_max_x
+            t_max_x += t_delta_x
+            bx += step_x
+            face = if step_x > 0i32 { mesh.FACE_WEST } else { mesh.FACE_EAST }
+        } else if t_max_y <= t_max_z {
+            t = t_max_y
+            t_max_y += t_delta_y
+            by += step_y
+            face = if step_y > 0i32 { mesh.FACE_DOWN } else { mesh.FACE_UP }
+        } else {
+            t = t_max_z
+            t_max_z += t_delta_z
+            bz += step_z
+            face = if step_z > 0i32 { mesh.FACE_NORTH } else { mesh.FACE_SOUTH }
+        }
+        if t > limit {
+            return .None
+        }
+        let blk: u32 = get_block_locked(st, dim, bx, by, bz)
+        if blk != 0u32 {
+            let hp: Vec3d = Vec3d { x: origin.x + dx * t, y: origin.y + dy * t, z: origin.z + dz * t }
+            return .Some(BlockHit { dim, x: bx, y: by, z: bz, face, block_id: blk, hit_pos: hp, dist: t.to_f32() })
+        }
+        steps += 1u32
+    }
+    .None
+}
+
+priv fn find_port_idx(st: SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.storage_ports.len() {
+        let p_dim: i32 = st.storage_ports[i].dim
+        let p_x: i32 = st.storage_ports[i].x
+        let p_y: i32 = st.storage_ports[i].y
+        let p_z: i32 = st.storage_ports[i].z
+        let mask: u8 = st.storage_ports[i].face_mask
+        let face_ok: bool = if face == mesh.FACE_NONE {
+            mask != 0u8
+        } else if face < 6u8 {
+            (mask & (1u8 << face)) != 0u8
+        } else {
+            false
+        }
+        if p_dim == dim && p_x == x && p_y == y && p_z == z && face_ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_player_idx(st: SimState, player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        if st.players[i].id == player_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_tag_idx(st: SimState, tag_hash: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.tag_hashes.len() {
+        if st.tag_hashes[i] == tag_hash {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_tex_idx(st: SimState, tex_id: u32) -> Option<u64> {
+    if tex_id == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.textures.len() {
+        if st.textures[i].id == tex_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn send_packet_locked(mut st: SimState, target: PacketTarget, channel: u64, payload: [u8]) -> bool {
+    let copy: Vec<u8> = copy_slice_to_vec(payload)
+    st.sent.push(SentPacket { target, channel, sender_id: 0u32, payload: move copy })
+    if st.loopback {
+        let echo: Vec<u8> = copy_slice_to_vec(payload)
+        st.inbox.push((channel, 0u32, move echo))
+    }
+    true
 }
 
 priv fn sim_recv_locked(mut st: SimState, channel: u64) -> Option<(u32, Vec<u8>)> {
@@ -256,12 +1025,53 @@ priv fn sim_recv_locked(mut st: SimState, channel: u64) -> Option<(u32, Vec<u8>)
     hit
 }
 
-/// Deterministic in-memory test layer providing all four Marrow services
-/// (`Host`, `Ui`, `Gpu`, and `Sim`) from one shared `SimState` handle with zero JVM.
+priv fn effective_key_mods(st: SimState) -> u8 {
+    let m: u8 = st.key_mods
+    if key_bit_get(st.keys_down, KEY_LEFT_SHIFT) || key_bit_get(st.keys_down, KEY_RIGHT_SHIFT) {
+        m = m | MOD_SHIFT
+    }
+    if key_bit_get(st.keys_down, KEY_LEFT_CONTROL) || key_bit_get(st.keys_down, KEY_RIGHT_CONTROL) {
+        m = m | MOD_CTRL
+    }
+    if key_bit_get(st.keys_down, KEY_LEFT_ALT) {
+        m = m | MOD_ALT
+    }
+    m
+}
+
+priv fn is_widget_hovered(st: SimState, id: str, r: Rect) -> bool {
+    if !st.hovered_id.is_empty() && st.hovered_id == id {
+        return true
+    }
+    let clipped: Rect = intersect_rect(r, st.current_clip)
+    point_in_rect(st.pointer_x, st.pointer_y, clipped)
+}
+
+priv fn push_layer_locked(mut st: SimState, layer: UiLayer) {
+    st.layer_stack.push((st.current_layer, st.current_clip))
+    st.current_layer = layer
+    if layer == UiLayer.Popover || layer == UiLayer.Tooltip {
+        st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
+    }
+}
+
+priv fn pop_layer_locked(mut st: SimState) {
+    let prev: Option<(UiLayer, Rect)> = try { .Some(st.layer_stack.pop()?) } catch { std.NotFound { .. } => .None }
+    if prev is .Some((layer, clip)) {
+        st.current_layer = layer
+        st.current_clip = clip
+    } else {
+        st.current_layer = UiLayer.Base
+        st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
+    }
+}
+
+/// Deterministic in-memory test layer providing all five Marrow services
+/// (`Host`, `Ui`, `Gpu`, `World`, and `Data`) from one shared `SimState` handle with zero JVM.
 ///
 /// Provide it once around any mod test:
 /// `provide { marrow.SimHost(sim) } { ... }`
-pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, Sim {
+pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, World, Data {
     // --- Host ---
     fn mc_version() -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.mc_version })
@@ -293,6 +1103,26 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     fn tapped(code: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { key_bit_get(st.keys_tapped, code) })
     }
+    fn key_mods() -> u8 {
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 { effective_key_mods(st) })
+    }
+    fn chars(mut out: [u32]) -> u32 {
+        let cap: u64 = out.len()
+        let copy: Vec<u32> = std.sync.Shared.with_mutex<SimState, Vec<u32>>(s, |mut st: SimState| -> Vec<u32> {
+            let n: u64 = if st.typed_chars.len() < cap { st.typed_chars.len() } else { cap }
+            if n == 0u64 {
+                return Vec.new<u32>()
+            }
+            let buf: Vec<u32> = Vec.with_capacity<u32>(n)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push(st.typed_chars[i])
+                i += 1u64
+            }
+            buf
+        })
+        copy_u32_into(copy.view_of(), mut out)
+    }
     fn pointer() -> (f32, f32) {
         std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) { (st.pointer_x, st.pointer_y) })
     }
@@ -310,15 +1140,24 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     fn cmd(text: str) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.commands.push(text.clone()) })
     }
-    fn send(channel: u64, payload: [u8]) -> bool {
+    fn send_to(player_id: u32, channel: u64, payload: [u8]) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            let copy: Vec<u8> = copy_slice_to_vec(payload)
-            st.sent.push((channel, 0u32, move copy))
-            if st.loopback {
-                let echo: Vec<u8> = copy_slice_to_vec(payload)
-                st.inbox.push((channel, 0u32, move echo))
-            }
-            true
+            send_packet_locked(mut st, PacketTarget.Player { player_id }, channel, payload)
+        })
+    }
+    fn send_all(channel: u64, payload: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            send_packet_locked(mut st, PacketTarget.All, channel, payload)
+        })
+    }
+    fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            send_packet_locked(mut st, PacketTarget.Tracking { dim, cx, cz }, channel, payload)
+        })
+    }
+    fn send_server(channel: u64, payload: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            send_packet_locked(mut st, PacketTarget.Server, channel, payload)
         })
     }
     fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
@@ -415,7 +1254,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
         })
     }
 
-    // --- Ui ---
+    // --- Ui (8 starter widgets + 12 orthogonal primitives) ---
     fn panel(id: str, title: str, r: Rect) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.tree.push(UiNode {
@@ -533,8 +1372,197 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
             })
         })
     }
+    fn surface(r: Rect, style: SurfaceStyle) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.surfaces.push((st.current_layer, r, style))
+        })
+    }
+    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.glyphs.push(GlyphDraw {
+                id: id.clone()
+                content: content.clone()
+                x
+                y
+                font_page
+                scale
+                rgba
+                flags
+                layer: st.current_layer
+            })
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Text
+                label: content.clone()
+                value: scale
+                checked: false
+                bounds: Rect { x, y, w: 0.0f32, h: 0.0f32 }
+            })
+        })
+    }
+    fn item(id: str, stack: ItemView, r: Rect) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.item_draws.push(ItemDraw {
+                id: id.clone()
+                stack: item_view_clone(stack)
+                bounds: r
+                layer: st.current_layer
+            })
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Slot
+                label: stack.id.clone()
+                value: stack.count.to_f32()
+                checked: false
+                bounds: r
+            })
+        })
+    }
+    fn r#region(id: str, r: Rect, exclude_hud: bool) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if exclude_hud {
+                st.exclusions.push((id.clone(), r))
+            }
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Region
+                label: ""
+                value: 0.0f32
+                checked: exclude_hud
+                bounds: r
+            })
+        })
+    }
+    fn push_layer(layer: UiLayer) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            push_layer_locked(mut st, layer)
+        })
+    }
+    fn pop_layer() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            pop_layer_locked(mut st)
+        })
+    }
+    fn push_clip(r: Rect) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.clip_stack.push(st.current_clip)
+            st.current_clip = intersect_rect(st.current_clip, r)
+        })
+    }
+    fn pop_clip() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let prev: Option<Rect> = try { .Some(st.clip_stack.pop()?) } catch { std.NotFound { .. } => .None }
+            if prev is .Some(c) {
+                st.current_clip = c
+            } else {
+                st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
+            }
+        })
+    }
+    fn sense(id: str, role: UiRole, label: str, r: Rect) -> Interaction {
+        std.sync.Shared.with_mutex<SimState, Interaction>(s, |mut st: SimState| -> Interaction {
+            let hovered: bool = is_widget_hovered(st, id, r)
+            let clicked: bool = st.clicks.remove(id)
+            let right_clicked: bool = st.right_clicks.remove(id)
+            let double_clicked: bool = st.double_clicks.remove(id)
+            let held: bool = hovered && (st.mouse_buttons & 1u32) != 0u32
+            let focused: bool = !st.focused_id.is_empty() && st.focused_id == id
+            let hms: u32 = if hovered { st.hover_ms } else { 0u32 }
+            let inter: Interaction = Interaction {
+                hovered
+                held
+                clicked
+                right_clicked
+                double_clicked
+                focused
+                hover_ms: hms
+            }
+            st.tree.push(UiNode {
+                id: id.clone()
+                role
+                label: label.clone()
+                value: 0.0f32
+                checked: clicked || focused
+                bounds: r
+            })
+            inter
+        })
+    }
+    fn slot(id: str, stack: ItemView, r: Rect) -> SlotAction {
+        std.sync.Shared.with_mutex<SimState, SlotAction>(s, |mut st: SimState| -> SlotAction {
+            let hovered: bool = is_widget_hovered(st, id, r)
+            if hovered && (!stack.id.is_empty() || stack.count > 0u32) {
+                st.hovered_ingredient = .Some(item_view_clone(stack))
+            }
+            let act: SlotAction = if st.slot_actions.remove(id) is .Some(forced) {
+                forced
+            } else if st.clicks.remove(id) {
+                if (effective_key_mods(st) & MOD_SHIFT) != 0u8 {
+                    SlotAction.QuickMove
+                } else {
+                    SlotAction.PickupAll
+                }
+            } else if st.right_clicks.remove(id) {
+                SlotAction.PickupHalf
+            } else {
+                SlotAction.None
+            }
+            st.item_draws.push(ItemDraw {
+                id: id.clone()
+                stack: item_view_clone(stack)
+                bounds: r
+                layer: st.current_layer
+            })
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Slot
+                label: stack.id.clone()
+                value: stack.count.to_f32()
+                checked: hovered
+                bounds: r
+            })
+            act
+        })
+    }
+    fn hovered_ingredient() -> Option<ItemView> {
+        std.sync.Shared.with_mutex<SimState, Option<ItemView>>(s, |mut st: SimState| -> Option<ItemView> {
+            if st.hovered_ingredient is .Some(ref_item) {
+                .Some(item_view_clone(ref_item))
+            } else {
+                .None
+            }
+        })
+    }
+    fn begin_tooltip(id: str, w: f32, h: f32) -> Rect {
+        std.sync.Shared.with_mutex<SimState, Rect>(s, |mut st: SimState| -> Rect {
+            push_layer_locked(mut st, UiLayer.Tooltip)
+            let vw: f32 = if st.viewport_w > 0i32 { st.viewport_w.to_f32() } else { SIM_FULL_CLIP_EXTENT }
+            let vh: f32 = if st.viewport_h > 0i32 { st.viewport_h.to_f32() } else { SIM_FULL_CLIP_EXTENT }
+            let tw: f32 = if w > 0.0f32 { w } else { 0.0f32 }
+            let th: f32 = if h > 0.0f32 { h } else { 0.0f32 }
+            let x: f32 = st.pointer_x + 12.0f32
+            if x + tw > vw - 4.0f32 {
+                x = st.pointer_x - tw - 12.0f32
+            }
+            let max_x: f32 = if vw - 4.0f32 - tw > 4.0f32 { vw - 4.0f32 - tw } else { 4.0f32 }
+            let max_y: f32 = if vh - 4.0f32 - th > 4.0f32 { vh - 4.0f32 - th } else { 4.0f32 }
+            let cx: f32 = math.clamp_f32(x, 4.0f32, max_x)
+            let cy: f32 = math.clamp_f32(st.pointer_y + 12.0f32, 4.0f32, max_y)
+            let placed: Rect = Rect { x: cx, y: cy, w: tw, h: th }
+            st.tooltips.push((id.clone(), placed))
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Tooltip
+                label: ""
+                value: 0.0f32
+                checked: true
+                bounds: placed
+            })
+            placed
+        })
+    }
 
-    // --- Gpu ---
+    // --- Gpu (10 general-purpose methods) ---
     fn viewport() -> (i32, i32) {
         std.sync.Shared.with_mutex<SimState, (i32, i32)>(s, |mut st: SimState| -> (i32, i32) { (st.viewport_w, st.viewport_h) })
     }
@@ -549,36 +1577,260 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
             st.camera_pitch = pitch
         })
     }
-    fn set_pack(idx: u32, instant: bool) {
-        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            st.active_pack = idx
-            st.active_pack_instant = instant
+    fn tex_create(width: u32, height: u32, format: u32, flags: u32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if width == 0u32 || height == 0u32 || width > 16384u32 || height > 16384u32 {
+                return 0u32
+            }
+            let bpp: u64 = tex_bpp(format)
+            let total: u64 = width.to_u64() * height.to_u64() * bpp
+            if total > 67108864u64 {
+                return 0u32
+            }
+            let id: u32 = st.next_tex_id
+            st.next_tex_id += 1u32
+            st.textures.push(SimTexture {
+                id
+                width
+                height
+                format
+                flags
+                pixels: Vec.filled<u8>(total, 0u8)
+                uploads: 0u32
+            })
+            id
         })
     }
-    fn set_knob(name: str, val: f32) {
-        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            st.knobs.insert(name.clone(), val)
+    fn tex_upload(tex_id: u32, x: u32, y: u32, width: u32, height: u32, data: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_tex_idx(st, tex_id) else {
+                return false
+            }
+            if width == 0u32 || height == 0u32 {
+                return true
+            }
+            let tw: u64 = st.textures[idx].width.to_u64()
+            let th: u64 = st.textures[idx].height.to_u64()
+            let x0: u64 = x.to_u64()
+            let y0: u64 = y.to_u64()
+            let rw: u64 = width.to_u64()
+            let rh: u64 = height.to_u64()
+            if x0 > tw || y0 > th || rw > tw - x0 || rh > th - y0 {
+                return false
+            }
+            let bpp: u64 = tex_bpp(st.textures[idx].format)
+            let need: u64 = rw * rh * bpp
+            if data.len() < need {
+                return false
+            }
+            let row_bytes: u64 = rw * bpp
+            let row: u64 = 0u64
+            while row < rh {
+                let dst_base: u64 = ((y0 + row) * tw + x0) * bpp
+                let src_base: u64 = row * row_bytes
+                let col: u64 = 0u64
+                while col < row_bytes {
+                    st.textures[idx].pixels[dst_base + col] = data[src_base + col]
+                    col += 1u64
+                }
+                row += 1u64
+            }
+            st.textures[idx].uploads += 1u32
+            true
         })
     }
-    fn rain() -> f32 {
-        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { st.rain })
+    fn mesh_register(asset_hash: u64) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if asset_hash == 0u64 {
+                return 0u32
+            }
+            let i: u64 = 0u64
+            while i < st.mesh_hashes.len() {
+                if st.mesh_hashes[i] == asset_hash {
+                    return (i + 1u64).to_u32()
+                }
+                i += 1u64
+            }
+            st.mesh_hashes.push(asset_hash)
+            st.mesh_hashes.len().to_u32()
+        })
     }
-    fn time01() -> f32 {
-        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { world_time_to_day01(st.world_time) })
+    fn mesh_draw_instanced(mesh_id: u32, instances: [MeshInstance]) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let copied: Vec<MeshInstance> = Vec.with_capacity<MeshInstance>(instances.len())
+            let i: u64 = 0u64
+            while i < instances.len() {
+                copied.push(instances[i])
+                i += 1u64
+            }
+            st.mesh_draws.push(MeshDrawCall { mesh_id, instances: move copied })
+        })
+    }
+    fn line_draw(segments: [BeamSegment], additive: bool) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let copied: Vec<BeamSegment> = Vec.with_capacity<BeamSegment>(segments.len())
+            let i: u64 = 0u64
+            while i < segments.len() {
+                copied.push(segments[i])
+                i += 1u64
+            }
+            st.beam_draws.push(BeamDrawCall { segments: move copied, additive })
+        })
+    }
+    fn mark_chunk_dirty(dim: i32, x: i32, y: i32, z: i32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.dirty_chunks.push((dim, x, y, z))
+        })
+    }
+    fn register_material_hint(target_hash: u64, hint: MaterialHint) -> u16 {
+        std.sync.Shared.with_mutex<SimState, u16>(s, |mut st: SimState| -> u16 {
+            if target_hash == 0u64 {
+                return 0u16
+            }
+            let i: u64 = 0u64
+            while i < st.material_hints.len() {
+                if st.material_hints[i].0 == target_hash {
+                    st.material_hints[i] = (target_hash, hint)
+                    return (i + 1u64).to_u16()
+                }
+                i += 1u64
+            }
+            if st.material_hints.len() >= SIM_MAT_LUT_CAP {
+                return 0u16
+            }
+            st.material_hints.push((target_hash, hint))
+            st.material_hints.len().to_u16()
+        })
     }
 
-    // --- Sim ---
+    // --- World (41 methods, dimension-aware) ---
     fn seed() -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.seed })
     }
-    fn get_block(x: i32, y: i32, z: i32) -> u32 {
+    fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            st.blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
+            get_block_locked(st, dim, x, y, z)
         })
     }
-    fn set_block(x: i32, y: i32, z: i32, state_id: u32) {
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            st.blocks.insert(pack_block_pos(x, y, z), state_id)
+            set_block_locked(mut st, dim, x, y, z, state_id)
+        })
+    }
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let lx: i64 = if x0 <= x1 { x0.to_i64() } else { x1.to_i64() }
+            let hx: i64 = if x0 <= x1 { x1.to_i64() } else { x0.to_i64() }
+            let ly: i64 = if y0 <= y1 { y0.to_i64() } else { y1.to_i64() }
+            let hy: i64 = if y0 <= y1 { y1.to_i64() } else { y0.to_i64() }
+            let lz: i64 = if z0 <= z1 { z0.to_i64() } else { z1.to_i64() }
+            let hz: i64 = if z0 <= z1 { z1.to_i64() } else { z0.to_i64() }
+            let idx: u64 = ensure_dim_idx(mut st, dim)
+            let written: i64 = 0i64
+            let yy: i64 = ly
+            while yy <= hy {
+                let zz: i64 = lz
+                while zz <= hz {
+                    let xx: i64 = lx
+                    while xx <= hx {
+                        if written >= SIM_MAX_FILL_BLOCKS {
+                            return
+                        }
+                        st.dims[idx].blocks.insert(pack_block_pos(xx.to_i32(), yy.to_i32(), zz.to_i32()), state_id)
+                        written += 1i64
+                        xx += 1i64
+                    }
+                    zz += 1i64
+                }
+                yy += 1i64
+            }
+        })
+    }
+    fn raycast(dim: i32, origin: Vec3d, dir: Vec3d, max_dist: f32) -> Option<BlockHit> {
+        std.sync.Shared.with_mutex<SimState, Option<BlockHit>>(s, |mut st: SimState| -> Option<BlockHit> {
+            raycast_locked(st, dim, origin, dir, max_dist)
+        })
+    }
+    fn redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8 {
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+            let .Some(idx) = find_dim_idx(st, dim) else {
+                return 0u8
+            }
+            st.dims[idx].redstone.lookup(pack_block_pos(x, y, z)) ?? 0u8
+        })
+    }
+    fn redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let idx: u64 = ensure_dim_idx(mut st, dim)
+            let clamped: u8 = if power > 15u8 { 15u8 } else { power }
+            st.dims[idx].redstone.insert(pack_block_pos(x, y, z), clamped)
+        })
+    }
+    fn chunk_force(dim: i32, cx: i32, cz: i32, loaded: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let key: u64 = pack_chunk_pos(cx, cz)
+            if loaded {
+                let idx: u64 = ensure_dim_idx(mut st, dim)
+                let _: bool = st.dims[idx].forced_chunks.insert(key)
+                true
+            } else {
+                if find_dim_idx(st, dim) is .Some(idx) {
+                    let _: bool = st.dims[idx].forced_chunks.remove(key)
+                }
+                false
+            }
+        })
+    }
+    fn biome_at(dim: i32, x: i32, y: i32, z: i32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let .Some(idx) = find_dim_idx(st, dim) else {
+                return 0u32
+            }
+            st.dims[idx].biomes.lookup(pack_block_pos(x, y, z)) ?? 0u32
+        })
+    }
+    fn light_at(dim: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
+        std.sync.Shared.with_mutex<SimState, (u8, u8)>(s, |mut st: SimState| -> (u8, u8) {
+            if find_dim_idx(st, dim) is .Some(idx) {
+                if st.dims[idx].lights.lookup(pack_block_pos(x, y, z)) is .Some(packed) {
+                    return (packed & 0xFu8, (packed >> 4u8) & 0xFu8)
+                }
+            }
+            let sky: u8 = if sees_sky_locked(st, dim, x, y, z) { 15u8 } else { 0u8 }
+            (0u8, sky)
+        })
+    }
+    fn sees_sky(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sees_sky_locked(st, dim, x, y, z)
+        })
+    }
+    fn rain(dim: i32) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            if find_dim_idx(st, dim) is .Some(idx) && st.dims[idx].has_weather_override {
+                st.dims[idx].rain
+            } else {
+                st.rain
+            }
+        })
+    }
+    fn thunder(dim: i32) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            if find_dim_idx(st, dim) is .Some(idx) && st.dims[idx].has_weather_override {
+                st.dims[idx].thunder
+            } else {
+                st.thunder
+            }
+        })
+    }
+    fn time01(dim: i32) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            let ticks: i64 = if find_dim_idx(st, dim) is .Some(idx) && st.dims[idx].has_time_override {
+                st.dims[idx].time_ticks
+            } else {
+                st.world_time
+            }
+            world_time_to_day01(ticks)
         })
     }
     fn emit_column(cx: i32, cz: i32, lx: u32, lz: u32, height: i32, biome: u16) {
@@ -591,35 +1843,526 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
             st.ores.push((bx, by, bz, block_id))
         })
     }
-    fn node_add(kind: sim.MachineKind, x: i32, y: i32, z: i32, rate: u16) -> u32 {
-        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            sim.MachineWorld.add_node(mut st.machines, kind, x, y, z, rate)
-        })
-    }
-    fn node_link(src: u32, dst: u32, rate: u16) {
-        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            sim.MachineWorld.connect(mut st.machines, src, dst, rate)
-        })
-    }
-    fn node_step(ticks: u32) -> u64 {
-        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
-            sim.MachineWorld.tick_step(mut st.machines, ticks)
-        })
-    }
-    fn node_count() -> u32 {
-        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            sim.MachineWorld.node_count(st.machines)
-        })
-    }
-    fn node_energy(id: u32) -> u32 {
-        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            let idx: u64 = id.to_u64()
-            if idx < st.machines.energy.len() {
-                st.machines.energy[idx]
+    fn storage_transfer(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> TransferResult {
+        std.sync.Shared.with_mutex<SimState, TransferResult>(s, |mut st: SimState| -> TransferResult {
+            if signed_delta == 0i64 || !resource.key_is_valid(key) {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let .Some(idx) = find_port_idx(st, dim, x, y, z, face) else {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let .Some(kind) = resource.key_kind(key) else {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            if (st.storage_ports[idx].kind_mask & resource.kind_mask_bit(kind)) == 0u8 {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            if signed_delta > 0i64 {
+                let inserted: i64 = resource.Inventory.insert(mut st.storage_ports[idx].inv, key, signed_delta, simulate)
+                TransferResult { moved: inserted, remaining: signed_delta - inserted, simulated: simulate }
             } else {
-                0u32
+                let want: i64 = clamp_i64_abs_pos(signed_delta)
+                let extracted: i64 = resource.Inventory.extract(mut st.storage_ports[idx].inv, key, want, true, simulate)
+                let moved: i64 = -extracted
+                TransferResult { moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: simulate }
             }
         })
+    }
+    fn storage_list(dim: i32, x: i32, y: i32, z: i32, face: u8, mut out: [resource.ResourceStack]) -> u32 {
+        let cap: u64 = out.len()
+        let items: Vec<resource.ResourceStack> = std.sync.Shared.with_mutex<SimState, Vec<resource.ResourceStack>>(s, |mut st: SimState| -> Vec<resource.ResourceStack> {
+            let .Some(idx) = find_port_idx(st, dim, x, y, z, face) else {
+                return Vec.new<resource.ResourceStack>()
+            }
+            if cap == 0u64 {
+                return Vec.new<resource.ResourceStack>()
+            }
+            let slots: u64 = resource.Inventory.slot_count(st.storage_ports[idx].inv)
+            let buf: Vec<resource.ResourceStack> = Vec.with_capacity<resource.ResourceStack>(if slots < cap { slots } else { cap })
+            let si: u64 = 0u64
+            while si < slots && buf.len() < cap {
+                let stack: resource.ResourceStack = resource.Inventory.get(st.storage_ports[idx].inv, si)
+                if !resource.stack_is_empty(stack) {
+                    buf.push(stack)
+                }
+                si += 1u64
+            }
+            buf
+        })
+        let i: u64 = 0u64
+        while i < items.len() && i < out.len() {
+            out[i] = items[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn player_list(mut out: [u32]) -> u32 {
+        let cap: u64 = out.len()
+        let ids: Vec<u32> = std.sync.Shared.with_mutex<SimState, Vec<u32>>(s, |mut st: SimState| -> Vec<u32> {
+            let n: u64 = if st.players.len() < cap { st.players.len() } else { cap }
+            if n == 0u64 {
+                return Vec.new<u32>()
+            }
+            let buf: Vec<u32> = Vec.with_capacity<u32>(n)
+            let i: u64 = 0u64
+            while i < n {
+                buf.push(st.players[i].id)
+                i += 1u64
+            }
+            buf
+        })
+        copy_u32_into(ids.view_of(), mut out)
+    }
+    fn player_pose(player_id: u32) -> Option<(Vec3d, f32, f32)> {
+        std.sync.Shared.with_mutex<SimState, Option<(Vec3d, f32, f32)>>(s, |mut st: SimState| -> Option<(Vec3d, f32, f32)> {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return .None
+            }
+            .Some((st.players[idx].pos, st.players[idx].yaw, st.players[idx].pitch))
+        })
+    }
+    fn player_dim(player_id: u32) -> Option<i32> {
+        std.sync.Shared.with_mutex<SimState, Option<i32>>(s, |mut st: SimState| -> Option<i32> {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return .None
+            }
+            .Some(st.players[idx].dim)
+        })
+    }
+    fn player_uuid(player_id: u32) -> Option<(u64, u64)> {
+        std.sync.Shared.with_mutex<SimState, Option<(u64, u64)>>(s, |mut st: SimState| -> Option<(u64, u64)> {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return .None
+            }
+            .Some((st.players[idx].uuid_hi, st.players[idx].uuid_lo))
+        })
+    }
+    fn player_inv_get(player_id: u32, slot: u16) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return stack_handle_empty()
+            }
+            let si: u64 = slot.to_u64()
+            if si < st.players[idx].inv.len() {
+                st.players[idx].inv[si]
+            } else {
+                stack_handle_empty()
+            }
+        })
+    }
+    fn player_inv_transfer(
+        player_id: u32,
+        slot: u16,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> TransferResult {
+        std.sync.Shared.with_mutex<SimState, TransferResult>(s, |mut st: SimState| -> TransferResult {
+            if signed_delta == 0i64 || !resource.key_is_valid(key) {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let si: u64 = slot.to_u64()
+            if si >= st.players[idx].inv.len() {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            let cur: StackHandle = st.players[idx].inv[si]
+            let limit: i64 = st.players[idx].inv_slot_limit
+            if signed_delta > 0i64 {
+                if !stack_handle_is_empty(cur) && cur.key.bits != key.bits {
+                    return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+                }
+                let base_amt: i64 = if stack_handle_is_empty(cur) { 0i64 } else { cur.amount }
+                let room: i64 = if limit > base_amt { limit - base_amt } else { 0i64 }
+                let add: i64 = if signed_delta < room { signed_delta } else { room }
+                if !simulate && add > 0i64 {
+                    let aux: u64 = if stack_handle_is_empty(cur) { 0u64 } else { cur.aux_val }
+                    st.players[idx].inv[si] = StackHandle { key, amount: base_amt + add, aux_val: aux }
+                }
+                TransferResult { moved: add, remaining: signed_delta - add, simulated: simulate }
+            } else {
+                if stack_handle_is_empty(cur) || cur.key.bits != key.bits {
+                    return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+                }
+                let want: i64 = clamp_i64_abs_pos(signed_delta)
+                let take: i64 = if want < cur.amount { want } else { cur.amount }
+                if !simulate && take > 0i64 {
+                    let left: i64 = cur.amount - take
+                    if left <= 0i64 {
+                        st.players[idx].inv[si] = stack_handle_empty()
+                    } else {
+                        st.players[idx].inv[si] = StackHandle { key: cur.key, amount: left, aux_val: cur.aux_val }
+                    }
+                }
+                let moved: i64 = -take
+                TransferResult { moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: simulate }
+            }
+        })
+    }
+    fn player_cursor(player_id: u32) -> StackHandle {
+        std.sync.Shared.with_mutex<SimState, StackHandle>(s, |mut st: SimState| -> StackHandle {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return stack_handle_empty()
+            }
+            st.players[idx].cursor
+        })
+    }
+    fn player_xp(player_id: u32) -> (i32, f32, i32) {
+        std.sync.Shared.with_mutex<SimState, (i32, f32, i32)>(s, |mut st: SimState| -> (i32, f32, i32) {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return (0i32, 0.0f32, 0i32)
+            }
+            (st.players[idx].xp_level, st.players[idx].xp_progress, st.players[idx].xp_total)
+        })
+    }
+    fn player_add_xp(player_id: u32, delta_points: i32) -> i32 {
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return 0i32
+            }
+            let sum: i64 = st.players[idx].xp_total.to_i64() + delta_points.to_i64()
+            let clamped: i32 = if sum <= 0i64 {
+                0i32
+            } else if sum >= SIM_I32_MAX_I64 {
+                2147483647i32
+            } else {
+                sum.to_i32()
+            }
+            let (lvl, prog, tot): (i32, f32, i32) = recompute_xp(clamped)
+            st.players[idx].xp_level = lvl
+            st.players[idx].xp_progress = prog
+            st.players[idx].xp_total = tot
+            tot
+        })
+    }
+    fn player_teleport(player_id: u32, dim: i32, pos: Vec3d, yaw: f32, pitch: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            st.players[idx].dim = dim
+            st.players[idx].pos = pos
+            st.players[idx].yaw = yaw
+            st.players[idx].pitch = pitch
+            let eid: ai.EntityId = st.players[idx].entity_id
+            if ai.EntityWorld.index_of(st.entities, eid) is .Some(eslot) {
+                let ei: u64 = eslot.to_u64()
+                st.entities.dim[ei] = dim
+                let _: bool = ai.EntityWorld.set_pos(mut st.entities, eid, pos.x, pos.y, pos.z)
+                st.entities.yaw[ei] = yaw
+                st.entities.pitch[ei] = pitch
+            }
+            true
+        })
+    }
+    fn player_set_move(
+        player_id: u32,
+        flags: u32,
+        fly_speed: f32,
+        walk_mult: f32,
+        step_h: f32,
+        vx: f32,
+        vy: f32,
+        vz: f32,
+    ) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            st.players[idx].move_flags = flags
+            st.players[idx].fly_speed = fly_speed
+            st.players[idx].walk_mult = walk_mult
+            st.players[idx].step_h = step_h
+            st.players[idx].thrust_x = vx
+            st.players[idx].thrust_y = vy
+            st.players[idx].thrust_z = vz
+            true
+        })
+    }
+    fn player_damage(player_id: u32, damage_type: u64, amount: f32, attacker: ai.EntityId) -> DamageEvent {
+        std.sync.Shared.with_mutex<SimState, DamageEvent>(s, |mut st: SimState| -> DamageEvent {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return DamageEvent {
+                    target: ai.ENTITY_NULL
+                    attacker
+                    damage_type
+                    amount
+                    mitigated: 0.0f32
+                    final_damage: 0.0f32
+                    cancelled: true
+                }
+            }
+            let target: ai.EntityId = st.players[idx].entity_id
+            let res_lvl: u32 = combat.amp_to_level(combat.EffectMap.get_amp(st.players[idx].effects, combat.EFFECT_RESISTANCE))
+            let mit: combat.MitigationResult = combat.mitigate_damage(
+                amount,
+                st.players[idx].armor,
+                st.players[idx].toughness,
+                0u32,
+                res_lvl,
+                0u64,
+                0u64,
+                0.0f32,
+                false,
+                false,
+                false,
+            )
+            let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+            let absorbed: f32 = if safe_in > mit.final_hp_dmg { safe_in - mit.final_hp_dmg } else { 0.0f32 }
+            let next_hp: f32 = math.clamp_f32(st.players[idx].hp - mit.final_hp_dmg, 0.0f32, st.players[idx].max_hp)
+            st.players[idx].hp = next_hp
+            if !ai.EntityId.is_null(target) {
+                let _: f32 = ai.EntityWorld.damage(mut st.entities, target, mit.final_hp_dmg)
+            }
+            DamageEvent {
+                target
+                attacker
+                damage_type
+                amount: safe_in
+                mitigated: absorbed
+                final_damage: mit.final_hp_dmg
+                cancelled: mit.final_hp_dmg <= 0.0f32
+            }
+        })
+    }
+    fn player_effect(player_id: u32, effect_id: u16, amplifier: u8, duration_ticks: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            if duration_ticks <= 0i32 {
+                combat.EffectMap.remove(mut st.players[idx].effects, effect_id)
+            } else {
+                combat.EffectMap.apply(mut st.players[idx].effects, combat.ActiveEffect {
+                    id: effect_id
+                    amplifier
+                    duration_ticks
+                    ambient: false
+                    show_particles: true
+                })
+            }
+        })
+    }
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            st.players[idx].open_screen = .Some((screen_id, dim, x, y, z))
+            st.screens.push(ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
+            true
+        })
+    }
+    fn close_screen(player_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_player_idx(st, player_id) else {
+                return false
+            }
+            let prev: Option<(u16, i32, i32, i32, i32)> = st.players[idx].open_screen
+            if prev is .Some((screen_id, dim, x, y, z)) {
+                st.players[idx].open_screen = .None
+                st.screens.push(ScreenEvent { player_id, screen_id, dim, x, y, z, opened: false })
+                true
+            } else {
+                false
+            }
+        })
+    }
+    fn entity_spawn(def_id: u32, dim: i32, pos: Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
+        std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            ai.EntityWorld.spawn(mut st.entities, def_id, dim, pos.x, pos.y, pos.z, half_w, height, max_hp)
+        })
+    }
+    fn entity_despawn(id: ai.EntityId) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            ai.EntityWorld.despawn(mut st.entities, id)
+        })
+    }
+    fn entity_query_box(dim: i32, min_p: Vec3d, max_p: Vec3d, mut out: [ai.EntityId]) -> u32 {
+        let cap: u64 = out.len()
+        let hits: Vec<ai.EntityId> = std.sync.Shared.with_mutex<SimState, Vec<ai.EntityId>>(s, |mut st: SimState| -> Vec<ai.EntityId> {
+            if cap == 0u64 {
+                return Vec.new<ai.EntityId>()
+            }
+            let lx: f64 = if min_p.x <= max_p.x { min_p.x } else { max_p.x }
+            let hx: f64 = if min_p.x <= max_p.x { max_p.x } else { min_p.x }
+            let ly: f64 = if min_p.y <= max_p.y { min_p.y } else { max_p.y }
+            let hy: f64 = if min_p.y <= max_p.y { max_p.y } else { min_p.y }
+            let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
+            let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
+            let buf: Vec<ai.EntityId> = Vec.with_capacity<ai.EntityId>(if cap < 16u64 { cap } else { 16u64 })
+            let n: u64 = st.entities.gen.len()
+            let i: u64 = 0u64
+            while i < n && buf.len() < cap {
+                if st.entities.alive[i] != 0u8 && st.entities.dim[i] == dim {
+                    let hw: f64 = st.entities.half_w[i].to_f64()
+                    let ht: f64 = st.entities.height[i].to_f64()
+                    let px: f64 = st.entities.px[i]
+                    let py: f64 = st.entities.py[i]
+                    let pz: f64 = st.entities.pz[i]
+                    if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
+                        buf.push(ai.EntityId.from_parts(i.to_u32(), st.entities.gen[i]))
+                    }
+                }
+                i += 1u64
+            }
+            buf
+        })
+        let i: u64 = 0u64
+        while i < hits.len() && i < out.len() {
+            out[i] = hits[i]
+            i += 1u64
+        }
+        i.to_u32()
+    }
+    fn item_drop(dim: i32, pos: Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            let eid: ai.EntityId = ai.EntityWorld.spawn(
+                mut st.entities,
+                SIM_ENTITY_DROPPED_ITEM,
+                dim,
+                pos.x,
+                pos.y,
+                pos.z,
+                0.125f32,
+                0.25f32,
+                5.0f32,
+            )
+            st.dropped_items.push(DroppedItem { entity_id: eid, dim, pos, stack })
+            eid
+        })
+    }
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let copy: Vec<u8> = copy_slice_to_vec(data)
+            st.save_blobs.insert(key, move copy)
+            true
+        })
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if st.save_blobs.get_view(key) is .Some(data) {
+                .Some(copy_slice_to_vec(data.view_of()))
+            } else {
+                .None
+            }
+        })
+        if found is .Some(data) {
+            let total: i64 = data.len().to_i64()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            total
+        } else {
+            -1i64
+        }
+    }
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: Vec3d, volume: f32, pitch: f32, flags: u16) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.sounds.push(SoundEvent { sound_hash, voice_id, dim, pos, volume, pitch, flags })
+        })
+    }
+    fn spawn_particle(
+        particle_hash: u64,
+        dim: i32,
+        pos: Vec3d,
+        vel: Vec3d,
+        count: u16,
+        spread: f32,
+        rgba: u32,
+    ) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.particles.push(ParticleEvent { particle_hash, dim, pos, vel, count, spread, rgba })
+        })
+    }
+
+    // --- Data (11 read-only `.clot` lookups) ---
+    fn block_count() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            content.count_of(st.content_pack.view_of(), content.TBL_BLOCK)
+        })
+    }
+    fn find_block(id_hash: u64) -> Option<content.BlockDef> {
+        std.sync.Shared.with_mutex<SimState, Option<content.BlockDef>>(s, |mut st: SimState| -> Option<content.BlockDef> {
+            content.find_block(st.content_pack.view_of(), id_hash)
+        })
+    }
+    fn item_count() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            content.count_of(st.content_pack.view_of(), content.TBL_ITEM)
+        })
+    }
+    fn find_item(id_hash: u64) -> Option<content.ItemDef> {
+        std.sync.Shared.with_mutex<SimState, Option<content.ItemDef>>(s, |mut st: SimState| -> Option<content.ItemDef> {
+            content.find_item(st.content_pack.view_of(), id_hash)
+        })
+    }
+    fn find_fluid(id_hash: u64) -> Option<content.FluidDef> {
+        std.sync.Shared.with_mutex<SimState, Option<content.FluidDef>>(s, |mut st: SimState| -> Option<content.FluidDef> {
+            content.find_fluid(st.content_pack.view_of(), id_hash)
+        })
+    }
+    fn find_chemical(id_hash: u64) -> Option<content.ChemicalDef> {
+        std.sync.Shared.with_mutex<SimState, Option<content.ChemicalDef>>(s, |mut st: SimState| -> Option<content.ChemicalDef> {
+            content.find_chemical(st.content_pack.view_of(), id_hash)
+        })
+    }
+    fn find_entity(id_hash: u64) -> Option<content.EntityDef> {
+        std.sync.Shared.with_mutex<SimState, Option<content.EntityDef>>(s, |mut st: SimState| -> Option<content.EntityDef> {
+            content.find_entity(st.content_pack.view_of(), id_hash)
+        })
+    }
+    fn tag_has(tag_hash: u64, key: resource.ResourceKey) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let .Some(idx) = find_tag_idx(st, tag_hash) else {
+                return false
+            }
+            st.tag_members[idx].contains(key.bits)
+        })
+    }
+    fn recipe_count() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.recipe_count })
+    }
+    fn localize(key_hash: u64, mut out: [u8]) -> u32 {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if st.locale.get_view(key_hash) is .Some(data) {
+                .Some(copy_slice_to_vec(data.view_of()))
+            } else {
+                .None
+            }
+        })
+        if found is .Some(data) {
+            let total: u32 = data.len().to_u32()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            total
+        } else {
+            0u32
+        }
+    }
+    fn read_bin_subtable(fourcc: u32, mut out: [u8]) -> i64 {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if st.bin_subtables.get_view(fourcc) is .Some(data) {
+                .Some(copy_slice_to_vec(data.view_of()))
+            } else {
+                .None
+            }
+        })
+        if found is .Some(data) {
+            let total: i64 = data.len().to_i64()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            total
+        } else {
+            -1i64
+        }
     }
 }
 
@@ -638,6 +2381,13 @@ pub fn sim_close(move s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.release_mutex<SimState>(move s)
 }
 
+/// Marks key `code` as held (`true`) or released (`false`).
+pub fn sim_set_key(s: std.sync.Shared<std.sync.Mutex<SimState>>, code: u32, down: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.keys_down = key_bit_set(mut st.keys_down, code, down)
+    })
+}
+
 /// Marks key `code` as tapped on the current frame (cleared on `sim_advance_frame`).
 pub fn sim_tap_key(s: std.sync.Shared<std.sync.Mutex<SimState>>, code: u32) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
@@ -645,7 +2395,14 @@ pub fn sim_tap_key(s: std.sync.Shared<std.sync.Mutex<SimState>>, code: u32) {
     })
 }
 
-/// Queues a synthetic click on the widget with identifier `id` for the current frame.
+/// Appends a typed Unicode scalar value to `SimState.typed_chars` for the current frame.
+pub fn sim_push_char(s: std.sync.Shared<std.sync.Mutex<SimState>>, codepoint: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.typed_chars.push(codepoint)
+    })
+}
+
+/// Queues a synthetic primary click on the widget with identifier `id` for the current frame.
 pub fn sim_click(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         let _: bool = st.clicks.insert(id.clone())
@@ -659,6 +2416,20 @@ pub fn sim_set_slider(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str, val
     })
 }
 
+/// Sets a synthetic hovered widget identifier override (`""` clears it).
+pub fn sim_set_hovered(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hovered_id = id.clone()
+    })
+}
+
+/// Queues a synthetic `SlotAction` to be returned by `Ui.slot` for widget `id`.
+pub fn sim_set_slot_action(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str, action: SlotAction) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.slot_actions.insert(id.clone(), action)
+    })
+}
+
 /// Enqueues a synthetic inbound packet onto `SimState.inbox` for `Host.recv`.
 pub fn sim_push_packet(s: std.sync.Shared<std.sync.Mutex<SimState>>, channel: u64, sender_id: u32, payload: [u8]) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
@@ -667,8 +2438,67 @@ pub fn sim_push_packet(s: std.sync.Shared<std.sync.Mutex<SimState>>, channel: u6
     })
 }
 
+/// Adds a simulated player with a backing entity in `SimState.entities` and returns the entity handle.
+pub fn sim_add_player(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, dim: i32, pos: Vec3d) -> ai.EntityId {
+    std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+        let eid: ai.EntityId = ai.EntityWorld.spawn(mut st.entities, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
+        st.players.push(SimPlayer.new(player_id, dim, pos, eid))
+        eid
+    })
+}
+
+/// Registers a simulated face-aware storage port backed by `resource.Inventory`.
+pub fn sim_add_storage_port(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face_mask: u8,
+    kind_mask: u8,
+    slots: u64,
+    slot_limit: i64,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.storage_ports.push(SimStoragePort {
+            dim
+            x
+            y
+            z
+            face_mask
+            kind_mask
+            inv: resource.Inventory.new(slots, slot_limit)
+        })
+    })
+}
+
+/// Replaces `SimState.content_pack` with raw `MCNT` bytes built by `content.ContentPackBuilder`.
+pub fn sim_set_content_pack(s: std.sync.Shared<std.sync.Mutex<SimState>>, move raw: Vec<u8>) {
+    let pack: Option<Vec<u8>> = .Some(move raw)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if std.mem.take(mut pack) is .Some(bytes) {
+            st.content_pack = move bytes
+        }
+    })
+}
+
+/// Adds resource `key` to the simulated tag identified by `tag_hash`.
+pub fn sim_add_tag(s: std.sync.Shared<std.sync.Mutex<SimState>>, tag_hash: u64, key: resource.ResourceKey) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if find_tag_idx(st, tag_hash) is .Some(idx) {
+            let _: bool = st.tag_members[idx].insert(key.bits)
+        } else {
+            let members: Set<u64> = Set.new<u64>()
+            let _: bool = members.insert(key.bits)
+            st.tag_hashes.push(tag_hash)
+            st.tag_members.push(move members)
+        }
+    })
+}
+
 /// Advances the simulation by one frame: increments `frame`, advances `time_ns` by `dt`,
-/// clears single-frame taps, pending clicks, and emitted UI nodes, and resets `scroll` to `0.0`.
+/// clears single-frame taps, typed characters, pending clicks, emitted UI trees/draws/stacks,
+/// hovered ingredient, and per-frame GPU draw lists, and resets `scroll` to `0.0`.
 pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.frame += 1u64
@@ -677,8 +2507,24 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
             st.time_ns += step_ns.to_u64()
         }
         st.keys_tapped = [0u64; 8]
+        st.typed_chars.clear()
         st.clicks = Set.new<str>()
+        st.right_clicks = Set.new<str>()
+        st.double_clicks = Set.new<str>()
+        st.hovered_ingredient = .None
+        st.current_layer = UiLayer.Base
+        st.layer_stack.clear()
+        st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
+        st.clip_stack.clear()
+        st.surfaces.clear()
+        st.glyphs.clear()
+        st.item_draws.clear()
+        st.exclusions.clear()
+        st.tooltips.clear()
         st.tree.clear()
+        st.mesh_draws.clear()
+        st.beam_draws.clear()
+        st.dirty_chunks.clear()
         st.scroll = 0.0f32
     })
 }

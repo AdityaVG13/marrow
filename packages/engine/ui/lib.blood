@@ -277,6 +277,8 @@ pub struct UiContext {
     pub active_id: str
     /// Whether the secondary (right) mouse button transitioned down this frame.
     pub mouse_right_clicked: bool
+    /// Whether the primary mouse button double-clicked on this frame.
+    pub mouse_double_clicked: bool
     /// Whether a Shift modifier key is held this frame.
     pub shift_down: bool
     /// Concatenated 40-byte `UiInstance` stream produced by `assemble_layers` / `flush_gpu`.
@@ -287,6 +289,8 @@ pub struct UiContext {
     pub nodes: Vec<UiNode>
     /// Item/ingredient key currently hovered in an `item_slot` (`0` when none).
     pub hovered_ingredient: u64
+    /// Full `marrow.ItemView` currently hovered in a `slot` widget, cleared each frame.
+    pub hovered_item: Option<marrow.ItemView>
     /// Cached `item_key -> slot_idx` entries present in the `uItem` atlas sheet.
     pub icon_slots: Map<u64, u16>
     /// Deduplicated `item_key` cache misses queued by `item_slot` this frame.
@@ -336,6 +340,8 @@ pub struct UiContext {
     priv tooltip_anchor_y: f32
     priv excl: layout.ExclusionSet
     priv capture_mouse: bool
+    priv hover_id: str
+    priv hover_ms: u32
 }
 
 /// Allocates an empty, CPU-ready `UiContext` with `gpu_ready = false`.
@@ -361,11 +367,13 @@ pub fn UiContext.new() -> UiContext {
         focused_id: ""
         active_id: ""
         mouse_right_clicked: false
+        mouse_double_clicked: false
         shift_down: false
         inst_bytes: std.bytes.Bytes.with_capacity(UI_INITIAL_VBO_BYTES)
         inst_count: 0u32
         nodes: Vec.new<UiNode>()
         hovered_ingredient: 0u64
+        hovered_item: .None
         icon_slots: Map.new<u64, u16>()
         missing_icons: Vec.new<u64>()
         last_tooltip_rect: default_clip
@@ -404,6 +412,8 @@ pub fn UiContext.new() -> UiContext {
         tooltip_anchor_y: 0.0f32
         excl: layout.ExclusionSet.new()
         capture_mouse: false
+        hover_id: ""
+        hover_ms: 0u32
     }
 }
 
@@ -525,6 +535,7 @@ pub fn begin_frame(
     ctx.mouse_down = mdown
     ctx.mouse_clicked = mclicked
     ctx.mouse_right_clicked = false
+    ctx.mouse_double_clicked = false
     ctx.shift_down = false
     ctx.scroll_y = scroll_y
     ctx.owner_mod = ""
@@ -552,6 +563,7 @@ pub fn begin_frame(
 
     ctx.nodes.clear()
     ctx.hovered_ingredient = 0u64
+    ctx.hovered_item = .None
     ctx.missing_icons.clear()
     ctx.missing_icon_set.clear()
     ctx.tooltip_active = false
@@ -589,6 +601,11 @@ pub fn set_owner_mod(mut ctx: UiContext, mod_id: str) {
 /// Sets whether the secondary (right) mouse button clicked on the current frame.
 pub fn set_right_click(mut ctx: UiContext, right_clicked: bool) {
     ctx.mouse_right_clicked = right_clicked
+}
+
+/// Sets whether the primary mouse button double-clicked on the current frame.
+pub fn set_double_click(mut ctx: UiContext, double_clicked: bool) {
+    ctx.mouse_double_clicked = double_clicked
 }
 
 /// Sets whether a Shift modifier key is held on the current frame.
@@ -699,6 +716,11 @@ pub fn pop_clip(mut ctx: UiContext) {
 /// or while a slider drag is actively captured.
 pub fn want_capture_mouse(ctx: UiContext) -> bool {
     ctx.capture_mouse || ctx.active_id.len() > 0u64
+}
+
+/// Sets whether the UI context wants to capture pointer input for the current frame.
+pub fn set_capture_mouse(mut ctx: UiContext, cap: bool) {
+    ctx.capture_mouse = cap
 }
 
 /// Queues a synthetic one-shot click for the widget with qualified identifier `id`.
@@ -897,7 +919,7 @@ priv fn record_node(
     })
 }
 
-priv fn consume_click(mut ctx: UiContext, full_id: str) -> bool {
+priv fn consume_click_raw(mut ctx: UiContext, full_id: str) -> bool {
     ctx.pending_clicks.remove(full_id)
 }
 
@@ -905,7 +927,21 @@ priv fn consume_slider(mut ctx: UiContext, full_id: str) -> Option<f32> {
     ctx.pending_sliders.remove(full_id)
 }
 
-priv fn consume_text(mut ctx: UiContext, full_id: str) -> Option<str> {
+priv fn consume_text_raw(mut ctx: UiContext, full_id: str) -> Option<str> {
+    ctx.pending_text.remove(full_id)
+}
+
+/// Consumes and returns `true` if a synthetic one-shot click is queued for `id`
+/// (qualified with `ctx.owner_mod` when non-empty).
+pub fn consume_click(mut ctx: UiContext, id: str) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    ctx.pending_clicks.remove(full_id)
+}
+
+/// Consumes and returns any queued synthetic one-shot text override for `id`
+/// (qualified with `ctx.owner_mod` when non-empty).
+pub fn consume_text(mut ctx: UiContext, id: str) -> Option<str> {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
     ctx.pending_text.remove(full_id)
 }
 
@@ -1176,7 +1212,7 @@ pub fn list_row_styled(
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     let s: f32 = ui_scale(ctx)
     let bw: u8 = clamp_border_u8(s)
 
@@ -1243,7 +1279,7 @@ pub fn compact_button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     if hovered {
         rect_fill(mut ctx, sr, 0xFFFFFF1Eu32, 0u8)
     }
@@ -1427,7 +1463,7 @@ priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marro
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     let s: f32 = ui_scale(ctx)
 
     let draw_r: marrow.Rect = if active {
@@ -1483,7 +1519,7 @@ priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> 
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     let pressed: bool = hovered && ctx.mouse_down
     let s: f32 = ui_scale(ctx)
     let spr: u32 = if pressed {
@@ -1622,7 +1658,7 @@ priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     let next: bool = if clicked { !on } else { on }
     let s: f32 = ui_scale(ctx)
     let bw: u8 = clamp_border_u8(s)
@@ -1687,13 +1723,13 @@ priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: m
     if hovered {
         ctx.capture_mouse = true
     }
-    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     if clicked {
         ctx.focused_id = full_id.clone()
     } else if ctx.mouse_clicked && !hovered && ctx.focused_id == full_id {
         ctx.focused_id = ""
     }
-    let next: str = if consume_text(mut ctx, full_id) is .Some(ov) {
+    let next: str = if consume_text_raw(mut ctx, full_id) is .Some(ov) {
         ctx.focused_id = full_id.clone()
         ov
     } else {
@@ -1974,6 +2010,10 @@ priv fn role_name(role: marrow.UiRole) -> str {
         .Text => "text",
         .Input => "input",
         .Plot => "plot",
+        .Slot => "slot",
+        .Popover => "popover",
+        .Tooltip => "tooltip",
+        .Region => "region",
     }
 }
 
@@ -2086,6 +2126,271 @@ pub fn encode_tree_json(ctx: UiContext) -> str {
 }
 
 // ---------------------------------------------------------------------------
+// SDK v2 orthogonal composition primitives (12 methods)
+// ---------------------------------------------------------------------------
+
+/// Emits a sharp quad, crisp border, 9-slice sprite, tiled sprite, item icon,
+/// outer drop shadow, or radial cooldown sweep described by `style`.
+pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    let border_px: u8 = if style.border_half_px == 0u8 {
+        0u8
+    } else if style.border_half_px < 2u8 {
+        1u8
+    } else {
+        style.border_half_px / 2u8
+    }
+    let has_border: bool = (style.flags & marrow.SURF_FLAG_BORDER) != 0u8 && border_px > 0u8
+    if style.mode == marrow.SURF_SOLID_RECT {
+        let is_grad: bool = style.rgba1 != 0u32 && style.rgba1 != style.rgba0
+        if (style.rgba0 & 0xFFu32) != 0u32 || (is_grad && (style.rgba1 & 0xFFu32) != 0u32) {
+            let fl: u8 = if is_grad { FLAG_GRADIENT_V } else { 0u8 }
+            let c1: u32 = if is_grad { pack_rgba_le(style.rgba1) } else { 0u32 }
+            emit_inst(
+                mut ctx,
+                UiInstance {
+                    x: r.x
+                    y: r.y
+                    w: r.w
+                    h: r.h
+                    u0: 0u16
+                    v0: 0u16
+                    u1: 0u16
+                    v1: 0u16
+                    rgba: pack_rgba_le(style.rgba0)
+                    radius_px: style.radius_px
+                    border_px: 0u8
+                    clip_idx: ctx.current_clip
+                    flags: fl
+                    rgba1: c1
+                    aux0: style.aux.0
+                    aux1: style.aux.1
+                    aux2: style.aux.2
+                    aux3: style.aux.3
+                },
+            )
+        }
+        if has_border {
+            let bcol: u32 = if style.rgba1 != 0u32 { style.rgba1 } else { style.rgba0 }
+            rect_border(mut ctx, r, bcol, style.radius_px, border_px)
+        }
+        return
+    }
+    if style.mode == marrow.SURF_SHADOW {
+        let spread: f32 = if style.aux.0 == 0u8 { 2.0f32 } else { style.aux.0.to_f32() }
+        draw_shadow(mut ctx, r, style.radius_px, spread, style.rgba0)
+        return
+    }
+    let inst_flags: u8 = if style.mode == marrow.SURF_GLYPH {
+        FLAG_GLYPH
+    } else if style.mode == marrow.SURF_NINE_SLICE {
+        if (style.flags & marrow.SURF_FLAG_TILE_CENTER) != 0u8 {
+            FLAG_KIT_TEX | FLAG_TILED
+        } else {
+            FLAG_KIT_TEX
+        }
+    } else if style.mode == marrow.SURF_TILED {
+        FLAG_KIT_TEX | FLAG_TILED
+    } else if style.mode == marrow.SURF_ITEM_ICON {
+        FLAG_ITEM_TEX
+    } else if style.mode == marrow.SURF_COOLDOWN_SWEEP {
+        FLAG_COOLDOWN
+    } else {
+        0u8
+    }
+    let final_flags: u8 = if has_border { inst_flags | FLAG_BORDER } else { inst_flags }
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: r.x
+            y: r.y
+            w: r.w
+            h: r.h
+            u0: style.uv.0
+            v0: style.uv.1
+            u1: style.uv.2
+            v1: style.uv.3
+            rgba: pack_rgba_le(style.rgba0)
+            radius_px: style.radius_px
+            border_px
+            clip_idx: ctx.current_clip
+            flags: final_flags
+            rgba1: pack_rgba_le(style.rgba1)
+            aux0: style.aux.0
+            aux1: style.aux.1
+            aux2: style.aux.2
+            aux3: style.aux.3
+        },
+    )
+}
+
+/// Emits a styled glyph run on `font_page` and records a `marrow.UiRole.Text` node.
+pub fn glyph_run(
+    mut ctx: UiContext,
+    id: str,
+    content: str,
+    x: f32,
+    y: f32,
+    _font_page: u8,
+    scale: f32,
+    rgba: u32,
+    _flags: u8,
+) {
+    let sc: f32 = if scale > 0.0f32 && std.f32.is_finite(scale) { scale } else { 1.0f32 }
+    draw_text_raw(mut ctx, content, x, y, sc, rgba)
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let bounds: marrow.Rect = marrow.Rect {
+        x
+        y
+        w: measure_text(content, sc)
+        h: FONT_LINE_H * sc
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Text, content, sc, false, false, bounds)
+}
+
+priv fn item_view_key(stack: marrow.ItemView) -> u64 {
+    if stack.id.len() == 0u64 {
+        0u64
+    } else {
+        std.hash.xxh64(stack.id, stack.nbt_hash)
+    }
+}
+
+priv fn item_view_dur01(stack: marrow.ItemView) -> f32 {
+    if stack.max_damage == 0u32 {
+        -1.0f32
+    } else {
+        math.clamp01(1.0f32 - stack.damage.to_f32() / stack.max_damage.to_f32())
+    }
+}
+
+/// Renders a cached item, block, or fluid icon with durability, count, and cooldown
+/// overlays (without a slot frame) and records a `marrow.UiRole.Slot` node.
+pub fn item(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let key: u64 = item_view_key(stack)
+    if key != 0u64 {
+        draw_item_contents(mut ctx, key, stack.count.to_i64(), item_view_dur01(stack), stack.cooldown01, r, r)
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Slot, stack.id, stack.count.to_f32(), false, false, r)
+}
+
+/// Tags a named layout, screenshot, or semantic region and optionally registers a HUD exclusion rect.
+pub fn ui_region(mut ctx: UiContext, id: str, r: marrow.Rect, exclude_hud: bool) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    if exclude_hud {
+        register_exclusion(mut ctx, r)
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Region, "", 0.0f32, exclude_hud, false, r)
+}
+
+/// Pushes a typed `marrow.UiLayer` onto the per-frame Z-layer stack.
+pub fn push_ui_layer(mut ctx: UiContext, layer: marrow.UiLayer) {
+    let idx: u8 = match layer {
+        .Bg => LAYER_BG,
+        .Base => LAYER_BASE,
+        .Popover => LAYER_POPOVER,
+        .Drag => LAYER_DRAG,
+        .Tooltip => LAYER_TOOLTIP,
+    }
+    push_layer(mut ctx, idx)
+}
+
+/// Performs layer-aware hit-testing, focus tracking, and `UiNode` emission for custom widgets.
+pub fn sense(mut ctx: UiContext, id: str, role: marrow.UiRole, label: str, r: marrow.Rect) -> marrow.Interaction {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, r)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
+    let right_clicked: bool = hovered && ctx.mouse_right_clicked
+    let double_clicked: bool = hovered && ctx.mouse_double_clicked
+    let held: bool = hovered && ctx.mouse_down
+    let focused: bool = ctx.focused_id.len() > 0u64 && ctx.focused_id == full_id
+    let hms: u32 = if hovered && ctx.hover_id == full_id { ctx.hover_ms } else { 0u32 }
+    record_node(mut ctx, full_id, role, label, 0.0f32, clicked || focused, focused, r)
+    marrow.Interaction {
+        hovered
+        held
+        clicked
+        right_clicked
+        double_clicked
+        focused
+        hover_ms: hms
+    }
+}
+
+/// Runs container slot gestures, updates `hovered_item`, emits `marrow.UiRole.Slot`,
+/// and returns the resulting `marrow.SlotAction`.
+pub fn slot(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
+    let key: u64 = item_view_key(stack)
+    let ev: SlotEvent = item_slot(
+        mut ctx,
+        id,
+        key,
+        stack.count.to_i64(),
+        item_view_dur01(stack),
+        stack.cooldown01,
+        r,
+        true,
+    )
+    if ctx.nodes.len() > 0u64 {
+        let last: u64 = ctx.nodes.len() - 1u64
+        ctx.nodes[last].role = marrow.UiRole.Slot
+        ctx.nodes[last].label = stack.id.clone()
+        ctx.nodes[last].checked = ev.hovered
+    }
+    if ev.hovered && (stack.id.len() > 0u64 || stack.count > 0u32) {
+        ctx.hovered_item = .Some(marrow.item_view_clone(stack))
+    }
+    if ev.clicked {
+        if ev.shift_clicked {
+            marrow.SlotAction.QuickMove
+        } else {
+            marrow.SlotAction.PickupAll
+        }
+    } else if ev.right_clicked {
+        marrow.SlotAction.PickupHalf
+    } else {
+        marrow.SlotAction.None
+    }
+}
+
+/// Returns the item or fluid currently hovered in any `slot` call this frame.
+pub fn hovered_ingredient(ctx: UiContext) -> Option<marrow.ItemView> {
+    if ctx.hovered_item is .Some(ref_item) {
+        .Some(marrow.item_view_clone(ref_item))
+    } else {
+        .None
+    }
+}
+
+/// Pushes `LAYER_TOOLTIP` (unclipped), records a `marrow.UiRole.Tooltip` node, and
+/// returns screen-clamped bounds anchored to the pointer; close with `pop_layer`.
+pub fn begin_tooltip_rect(mut ctx: UiContext, id: str, w: f32, h: f32) -> marrow.Rect {
+    push_layer(mut ctx, LAYER_TOOLTIP)
+    let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 1.0e6f32 }
+    let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 1.0e6f32 }
+    let tw: f32 = if w > 0.0f32 && std.f32.is_finite(w) { w } else { 0.0f32 }
+    let th: f32 = if h > 0.0f32 && std.f32.is_finite(h) { h } else { 0.0f32 }
+    let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, vw, vh)
+    let placed_l: layout.Rect = layout.place_tooltip(screen, ctx.mouse_x, ctx.mouse_y, tw, th, TOOLTIP_CURSOR_PAD)
+    let placed: marrow.Rect = marrow.Rect {
+        x: placed_l.x
+        y: placed_l.y
+        w: placed_l.w
+        h: placed_l.h
+    }
+    ctx.last_tooltip_rect = placed
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    record_node(mut ctx, full_id, marrow.UiRole.Tooltip, "", 0.0f32, true, false, placed)
+    placed
+}
+
+// ---------------------------------------------------------------------------
 // Live `marrow.Ui` Service Layer
 // ---------------------------------------------------------------------------
 
@@ -2130,6 +2435,66 @@ pub layer LiveUi(s: std.sync.Shared<std.sync.Mutex<UiContext>>): marrow.Ui {
     fn plot(id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
         std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
             plot_impl(mut ctx, id, samples, r, rgba)
+        })
+    }
+    fn surface(r: marrow.Rect, style: marrow.SurfaceStyle) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            surface(mut ctx, r, style)
+        })
+    }
+    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            glyph_run(mut ctx, id, content, x, y, font_page, scale, rgba, flags)
+        })
+    }
+    fn item(id: str, stack: marrow.ItemView, r: marrow.Rect) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            item(mut ctx, id, stack, r)
+        })
+    }
+    fn r#region(id: str, r: marrow.Rect, exclude_hud: bool) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            ui_region(mut ctx, id, r, exclude_hud)
+        })
+    }
+    fn push_layer(layer: marrow.UiLayer) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            push_ui_layer(mut ctx, layer)
+        })
+    }
+    fn pop_layer() {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            pop_layer(mut ctx)
+        })
+    }
+    fn push_clip(r: marrow.Rect) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            let _: u8 = push_clip(mut ctx, r)
+        })
+    }
+    fn pop_clip() {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            pop_clip(mut ctx)
+        })
+    }
+    fn sense(id: str, role: marrow.UiRole, label: str, r: marrow.Rect) -> marrow.Interaction {
+        std.sync.Shared.with_mutex<UiContext, marrow.Interaction>(s, |mut ctx: UiContext| -> marrow.Interaction {
+            sense(mut ctx, id, role, label, r)
+        })
+    }
+    fn slot(id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
+        std.sync.Shared.with_mutex<UiContext, marrow.SlotAction>(s, |mut ctx: UiContext| -> marrow.SlotAction {
+            slot(mut ctx, id, stack, r)
+        })
+    }
+    fn hovered_ingredient() -> Option<marrow.ItemView> {
+        std.sync.Shared.with_mutex<UiContext, Option<marrow.ItemView>>(s, |mut ctx: UiContext| -> Option<marrow.ItemView> {
+            hovered_ingredient(ctx)
+        })
+    }
+    fn begin_tooltip(id: str, w: f32, h: f32) -> marrow.Rect {
+        std.sync.Shared.with_mutex<UiContext, marrow.Rect>(s, |mut ctx: UiContext| -> marrow.Rect {
+            begin_tooltip_rect(mut ctx, id, w, h)
         })
     }
 }

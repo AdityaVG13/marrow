@@ -80,7 +80,7 @@ pub struct PendingLog {
     pub msg: str
 }
 
-/// Lightweight per-dispatch bridge shared by `RuntimeHost`, `RuntimeGpu`, and `RuntimeSim`.
+/// Lightweight per-dispatch bridge shared by `RuntimeHost`, `RuntimeGpu`, `RuntimeWorld`, and `RuntimeData`.
 ///
 /// Kept compact so `std.hot.box_take` / `box_put` inside SDK layer methods stay fast
 /// while avoiding copying `AgentServer` or the 4 KiB `HostFrame`.
@@ -111,6 +111,8 @@ pub struct HostBridge {
     pub dim: i32
     /// Current rain intensity in `[0.0, 1.0]`.
     pub rain: f32
+    /// Current thunder intensity in `[0.0, 1.0]`.
+    pub thunder: f32
     /// Framebuffer width in physical pixels.
     pub fb_width: i32
     /// Framebuffer height in physical pixels.
@@ -127,6 +129,12 @@ pub struct HostBridge {
     pub keys_down: [u64; 8]
     /// 512-bit bitmap of keys tapped for the active hook (tick or frame).
     pub keys_tapped: [u64; 8]
+    /// Active modifier key bitmask (`marrow.MOD_*`).
+    pub key_mods: u8
+    /// Unicode scalar values typed during the current frame.
+    pub typed_chars: Vec<u32>
+    /// `true` once the runtime's OpenGL context is initialized.
+    pub gl_ready: bool
     /// Raw off-heap address of `CmdRing`.
     pub cmd_ring_addr: u64
     /// Raw off-heap address of `PacketArena`.
@@ -171,22 +179,14 @@ pub struct HostBridge {
     pub pending_toggles: Vec<(u32, bool)>
     /// Queued hot-reload requests `(slot, dll_path)`.
     pub pending_reloads: Vec<(u32, str)>
-    /// Queued shader pack selection (`>= 0` when set).
-    pub pending_pack: i32
-    /// Whether `pending_pack` snaps immediately without transition.
-    pub pending_pack_instant: bool
-    /// Queued shader uniform knob updates `(name, value)`.
-    pub pending_knobs: Vec<(str, f32)>
-    /// World generation seed exposed via `Sim.seed`.
-    pub sim_seed: u64
-    /// Sparse block state overrides keyed by `marrow.pack_block_pos`.
-    pub sim_blocks: Map<u64, u32>
-    /// Live SoA factory machine graph exposed via `Sim.node_*`.
-    pub sim_machines: sim.MachineWorld
-    /// Total terrain columns emitted via `Sim.emit_column`.
-    pub sim_columns_emitted: u64
-    /// Total ore blocks emitted via `Sim.emit_ore`.
-    pub sim_ores_emitted: u64
+    /// SDK v2 world, GPU resource, and data-cache backing state.
+    pub sim: marrow.SimState
+    /// Map from SDK v2 texture handle to live OpenGL texture name (when `gl_ready`).
+    pub gpu_gl_textures: Map<u32, u32>
+    /// Mounted `.clot` base address matching `sim.content_pack` cache.
+    pub cached_clot_addr: u64
+    /// Mounted `.clot` byte length matching `sim.content_pack` cache.
+    pub cached_clot_len: u64
 }
 
 /// Core singleton runtime state persisted across C ABI calls via `std.hot`.
@@ -243,6 +243,12 @@ pub struct RuntimeCore {
     pub prev_mouse_buttons: u32
     /// `true` when left mouse button transitioned from up to down this frame.
     pub mouse_clicked: bool
+    /// `true` when right mouse button transitioned from up to down this frame.
+    pub mouse_right_clicked: bool
+    /// Active modifier key bitmask (`marrow.MOD_*`).
+    pub key_mods: u8
+    /// Unicode scalar values collected from `EV_CHAR` during the current frame.
+    pub typed_chars: Vec<u32>
     /// Accumulated vertical scroll delta for the current frame.
     pub scroll_y: f32
     /// Pending pack index set via `marrow_set_config("pack", ...)` before init (`-1` none).
@@ -358,6 +364,7 @@ pub fn HostBridge.new() -> HostBridge {
         cam_pitch: 0.0f32,
         dim: 0i32,
         rain: 0.0f32,
+        thunder: 0.0f32,
         fb_width: 1280i32,
         fb_height: 720i32,
         mouse_x: 0.0f32,
@@ -366,6 +373,9 @@ pub fn HostBridge.new() -> HostBridge {
         scroll_y: 0.0f32,
         keys_down: [0u64; 8],
         keys_tapped: [0u64; 8],
+        key_mods: 0u8,
+        typed_chars: Vec.new<u32>(),
+        gl_ready: false,
         cmd_ring_addr: 0u64,
         packet_arena_addr: 0u64,
         is_server_hook: false,
@@ -388,14 +398,10 @@ pub fn HostBridge.new() -> HostBridge {
         pending_logs: Vec.new<PendingLog>(),
         pending_toggles: Vec.new<(u32, bool)>(),
         pending_reloads: Vec.new<(u32, str)>(),
-        pending_pack: -1i32,
-        pending_pack_instant: false,
-        pending_knobs: Vec.new<(str, f32)>(),
-        sim_seed: 0u64,
-        sim_blocks: Map.new<u64, u32>(),
-        sim_machines: sim.MachineWorld.new(0u64),
-        sim_columns_emitted: 0u64,
-        sim_ores_emitted: 0u64,
+        sim: marrow.SimState.new(),
+        gpu_gl_textures: Map.new<u32, u32>(),
+        cached_clot_addr: 0u64,
+        cached_clot_len: 0u64,
     }
 }
 
@@ -433,6 +439,9 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         keys_tapped_frame: [0u64; 8],
         prev_mouse_buttons: 0u32,
         mouse_clicked: false,
+        mouse_right_clicked: false,
+        key_mods: 0u8,
+        typed_chars: Vec.new<u32>(),
         scroll_y: 0.0f32,
         init_pack: -1i32,
         init_knobs: Vec.new<(str, f32)>(),
@@ -763,7 +772,7 @@ pub fn raw_event_pop(ring_addr: u64) -> Option<wire.EventRecord> needs { sys.Sys
 }
 
 /// Reads a `(byte_off, elem_count, byte_len)` directory tuple from a mapped `.clot` image.
-priv fn clot_section_bounds(clot_addr: u64, clot_len: u64, sect_idx: u64) -> Option<(u64, u64, u64)> needs { sys.SysC } {
+pub fn clot_section_bounds(clot_addr: u64, clot_len: u64, sect_idx: u64) -> Option<(u64, u64, u64)> needs { sys.SysC } {
     if clot_addr == 0u64 || clot_len < CLOT_HEADER_AND_DIR || sect_idx >= pack.MAX_SECTIONS {
         return .None
     }
@@ -854,6 +863,112 @@ pub fn clot_locate_class_patch(clot_addr: u64, clot_len: u64, name_hash: u64) ->
         return .None
     }
     .Some((clot_addr + arena_off + data_off, data_len))
+}
+
+
+/// Synchronizes `b.sim.content_pack` with the mounted `.clot` `SECT_CONTENT_DEFS` section
+/// whenever the mapped `.clot` pointer or length changes.
+pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
+    if b.cached_clot_addr == b.clot_addr && b.cached_clot_len == b.clot_len {
+        return
+    }
+    b.cached_clot_addr = b.clot_addr
+    b.cached_clot_len = b.clot_len
+    if b.clot_addr == 0u64 || b.clot_len == 0u64 {
+        b.sim.content_pack = Vec.new<u8>()
+        return
+    }
+    match clot_section_bounds(b.clot_addr, b.clot_len, pack.SECT_CONTENT_DEFS) {
+        .None => {
+            b.sim.content_pack = Vec.new<u8>()
+        },
+        .Some((sec_off, _elem, byte_len)) => {
+            if byte_len == 0u64 || byte_len > MAX_CLOT_VERIFY_BYTES {
+                b.sim.content_pack = Vec.new<u8>()
+            } else {
+                let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+                sys.SysC.msys_mem_copy(b.clot_addr + sec_off, mut buf.view_of_mut())
+                b.sim.content_pack = move buf
+            }
+        },
+    }
+}
+
+/// Binary-searches a mapped `.clot` `SECT_LOCALIZATION` (`MLOC` v1) section for `key_hash`
+/// and returns `(raw_val_addr, val_len)` on match.
+pub fn clot_locate_locale(clot_addr: u64, clot_len: u64, key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let (sec_off, _elem, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_LOCALIZATION) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if sec_len < 16u64 {
+        return .None
+    }
+    let base: u64 = clot_addr + sec_off
+    let magic: u32 = raw_read_u32(base)
+    let ver: u32 = raw_read_u32(base + 4u64)
+    if magic != 0x434F4C4Du32 || ver != 1u32 {
+        return .None
+    }
+    let count: u64 = raw_read_u32(base + 8u64).to_u64()
+    let pool_len: u64 = raw_read_u32(base + 12u64).to_u64()
+    let entries_bytes: u64 = count * 24u64
+    if count == 0u64 || entries_bytes > sec_len - 16u64 || pool_len > sec_len - 16u64 - entries_bytes {
+        return .None
+    }
+    let entries_addr: u64 = base + 16u64
+    let pool_addr: u64 = entries_addr + entries_bytes
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = raw_read_u64(entries_addr + mid * 24u64)
+        if h < key_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= count || raw_read_u64(entries_addr + lo * 24u64) != key_hash {
+        return .None
+    }
+    let rec_addr: u64 = entries_addr + lo * 24u64
+    let val_off: u64 = raw_read_u32(rec_addr + 16u64).to_u64()
+    let val_len: u64 = raw_read_u32(rec_addr + 20u64).to_u64()
+    if val_off > pool_len || val_len > pool_len - val_off {
+        return .None
+    }
+    .Some((pool_addr + val_off, val_len))
+}
+
+/// Scans a tagged 16-byte directory inside `SECT_BIN_TABLES` (`5`) for a subtable
+/// matching `fourcc` and returns `(raw_addr, byte_len)`.
+pub fn clot_locate_bin_subtable(clot_addr: u64, clot_len: u64, fourcc: u32) -> Option<(u64, u64)> needs { sys.SysC } {
+    let (sec_off, _elem, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_BIN_TABLES) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if sec_len < 16u64 {
+        return .None
+    }
+    let base: u64 = clot_addr + sec_off
+    let count: u64 = raw_read_u32(base).to_u64()
+    let dir_bytes: u64 = count * 16u64
+    if count > 0u64 && count <= 1024u64 && dir_bytes <= sec_len - 16u64 {
+        let i: u64 = 0u64
+        while i < count {
+            let e: u64 = base + 16u64 + i * 16u64
+            if raw_read_u32(e) == fourcc {
+                let off: u64 = raw_read_u32(e + 4u64).to_u64()
+                let len: u64 = raw_read_u32(e + 8u64).to_u64()
+                if off <= sec_len && len <= sec_len - off {
+                    return .Some((base + off, len))
+                }
+            }
+            i += 1u64
+        }
+    }
+    .None
 }
 
 /// Returns a human-readable error message for `pack.ClotError`.

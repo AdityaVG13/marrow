@@ -152,6 +152,42 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         let _m: u32 = pack.ClotBuilder.add_mod(mut cb, "bloodstream", "0.1.0", 0u8, manifest.CAP_RENDER, wire.HOOK_CLIENT_TICK)
         pack.ClotBuilder.add_asset(mut cb, "marrow:hello.txt", "hello-clot")
         pack.ClotBuilder.add_class_patch(mut cb, "net/minecraft/client/Minecraft", 0xCAFEu64, "CAFEBABE")
+        let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        let blk_hash: u64 = content.id_hash("demo", "ruby_ore")
+        content.ContentPackBuilder.add_block(mut cpb, "demo", "ruby_ore", content.BlockDef {
+            id_hash: blk_hash
+            name_off: 0u32
+            name_len: 0u32
+            hardness: 3.0f32
+            blast_res: 6.0f32
+            light_level: 0u8
+            min_tool_tier: 2u8
+            tool_kind_mask: content.TOOL_PICKAXE
+            render_layer: content.RENDER_SOLID
+            flags: content.BLK_OPAQUE
+            state_bits: 0u16
+            model_id: 0u32
+            loot_table_id: 0u32
+            map_color: 0xCC1133FFu32
+        })
+        let content_bytes: Vec<u8> = content.ContentPackBuilder.finish(move cpb)
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_CONTENT_DEFS, 1u32, content_bytes.view_of())
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_RECIPE_GRAPH, 7u32, "MRCP-DATA")
+        let loc_key: str = "block.demo.ruby_ore"
+        let loc_val: str = "Ruby Ore"
+        let loc_hash: u64 = std.hash.xxh64(loc_key, 0u64)
+        let loc_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        loc_b.push_u32_le(0x434F4C4Du32)
+        loc_b.push_u32_le(1u32)
+        loc_b.push_u32_le(1u32)
+        loc_b.push_u32_le(loc_val.len().to_u32())
+        loc_b.push_u64_le(loc_hash)
+        loc_b.push_u32_le(0u32)
+        loc_b.push_u32_le(0u32)
+        loc_b.push_u32_le(0u32)
+        loc_b.push_u32_le(loc_val.len().to_u32())
+        loc_b.push_str(loc_val)
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_LOCALIZATION, 1u32, loc_b.view_of())
         let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
         let clot_path: str = path_join(base_dir, "unit.clot")
         std.sys.Fs.write_atomic(clot_path, clot_bytes.view_of())?
@@ -182,7 +218,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         // Mount valid `.clot` and configure runtime before init.
         assert test_mmap(0u64, clot_path) == clot_bytes.len().to_i64()
 
-        let flags_u32: u32 = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT
+        let flags_u32: u32 = wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT | wire.HOST_FLAG_SPLASH_DONE
         assert test_set_cfg(flags_u32.to_u64(), "game_dir", base_dir) == 0i32
         assert test_set_cfg(0u64, "agent_port", "0") == 0i32
         assert test_set_cfg(0u64, "agent_port", "99999") == -2i32
@@ -233,6 +269,10 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
 
         let ch: u64 = std.hash.xxh64("net/minecraft/client/Minecraft", 0u64)
         assert test_str_query(wire.QUERY_CLASS_PATCH, ch) == "CAFEBABE"
+        assert rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS, 0u64, 0u64) == content_bytes.len().to_i64()
+        assert test_str_query(wire.QUERY_CLOT_SECTION, pack.SECT_RECIPE_GRAPH) == "MRCP-DATA"
+        assert rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_MODELS_PACK, 0u64, 0u64) == 0i64
+        assert rt_query(wire.QUERY_CLOT_SECTION, 16u64, 0u64, 0u64) == -1i64
         assert rt_query(999u64, 0u64, 0u64, 0u64) == -1i64
 
         // Verify agent control.json was created.
@@ -277,10 +317,10 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
             .None => assert false,
         }
 
-        // Exercise live SDK layers directly against the active bridge & UI handles.
+        // Exercise live SDK v2 layers (Host, Ui, Gpu, World, Data) directly against active handles.
         let bh: u64 = bridge_handle()
         let uh: u64 = ui_handle()
-        provide { RuntimeHost(bh), RuntimeUi(uh), RuntimeGpu(bh), RuntimeSim(bh) } {
+        provide { RuntimeHost(bh), RuntimeUi(uh), RuntimeGpu(bh), RuntimeWorld(bh), RuntimeData(bh) } {
             assert marrow.Host.cfg("custom.key", "") == "custom.val"
             assert marrow.Host.cfg("missing.key", "fb") == "fb"
             marrow.Host.set_cfg("live.k", "live.v")
@@ -318,21 +358,52 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
             assert bytes_to_str(abuf[0u64..10u64]) == "hello-clot"
             assert marrow.Host.asset(0x9999u64, mut abuf) == -1i64
 
-            // Sim layer machine graph & block mutations.
-            marrow.Sim.set_block(10i32, 64i32, -5i32, 42u32)
-            assert marrow.Sim.get_block(10i32, 64i32, -5i32) == 42u32
-            let n0: u32 = marrow.Sim.node_add(sim.MachineKind.Extractor, 0i32, 0i32, 0i32, 100u16)
-            let n1: u32 = marrow.Sim.node_add(sim.MachineKind.Tank, 1i32, 0i32, 0i32, 100u16)
-            marrow.Sim.node_link(n0, n1, 100u16)
-            assert marrow.Sim.node_count() == 2u32
-            let moved: u64 = marrow.Sim.node_step(1u32)
-            assert moved >= 0u64
+            // World layer dimension-aware block, redstone, raycast, chunk force, entity, and blob ops.
+            marrow.World.set_block(0i32, 10i32, 64i32, -5i32, 42u32)
+            assert marrow.World.get_block(0i32, 10i32, 64i32, -5i32) == 42u32
+            assert marrow.World.get_block(-1i32, 10i32, 64i32, -5i32) == 0u32
+            marrow.World.redstone_set(0i32, 1i32, 2i32, 3i32, 20u8)
+            assert marrow.World.redstone_get(0i32, 1i32, 2i32, 3i32) == 15u8
+            assert marrow.World.chunk_force(0i32, 2i32, -3i32, true)
+            assert !marrow.World.chunk_force(0i32, 2i32, -3i32, false)
+            assert marrow.World.raycast(0i32, marrow.Vec3d { x: 8.5f64, y: 64.5f64, z: -4.5f64 }, marrow.Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 10.0f32) is .Some(_)
+            let eid: ai.EntityId = marrow.World.entity_spawn(7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.5f32, 1.8f32, 20.0f32)
+            assert marrow.World.entity_despawn(eid)
+            assert marrow.World.save_blob(0xBEEFu64, "saved-ok")
+            let bbuf: [u8; 16] = [0u8; 16]
+            assert marrow.World.load_blob(0xBEEFu64, mut bbuf) == 8i64
+            assert bytes_to_str(bbuf[0u64..8u64]) == "saved-ok"
 
-            // Gpu layer viewport & camera.
+            // Data layer reads mounted .clot content defs, recipes, and MLOC localization.
+            assert marrow.Data.block_count() == 1u32
+            assert marrow.Data.find_block(blk_hash) is .Some(_)
+            assert marrow.Data.recipe_count() == 7u32
+            let lbuf: [u8; 32] = [0u8; 32]
+            assert marrow.Data.localize(loc_hash, mut lbuf) == 8u32
+            assert bytes_to_str(lbuf[0u64..8u64]) == "Ruby Ore"
+
+            // Gpu layer 10 general-purpose primitives.
             let (vw, vh) = marrow.Gpu.viewport()
             assert vw > 0i32 && vh > 0i32
             marrow.Gpu.set_fov(0.5f32)
             marrow.Gpu.set_camera(true, 1.0f64, 2.0f64, 3.0f64, 45.0f32, -10.0f32)
+            let tid: u32 = marrow.Gpu.tex_create(2u32, 2u32, marrow.TEX_FMT_RGBA8, marrow.TEX_FLAG_NEAREST)
+            assert tid > 0u32
+            let px: [u8; 16] = [255u8; 16]
+            assert marrow.Gpu.tex_upload(tid, 0u32, 0u32, 2u32, 2u32, px)
+            assert marrow.Gpu.mesh_register(0x1234u64) > 0u32
+            marrow.Gpu.mark_chunk_dirty(0i32, 16i32, 64i32, -16i32)
+
+            // Ui layer new SDK v2 primitives.
+            marrow.Ui.r#region("rt.reg", marrow.rect(0.0f32, 0.0f32, 64.0f32, 64.0f32), false)
+            let tr: marrow.Rect = marrow.Ui.begin_tooltip("rt.tt", 48.0f32, 16.0f32)
+            assert tr.w == 48.0f32 && tr.h == 16.0f32
+            marrow.Ui.pop_layer()
+
+            // Host targeted send_server / send_all + key_mods.
+            let _mods: u8 = marrow.Host.key_mods()
+            assert marrow.Host.send_server(marrow.channel_hash("demo:ping"), "hi")
+            assert marrow.Host.send_all(marrow.channel_hash("demo:pong"), "ok")
         }
 
         // Verify reload error path for invalid slot.

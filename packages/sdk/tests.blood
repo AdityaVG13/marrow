@@ -16,13 +16,14 @@ priv fn hello_mod_tick() -> bool needs { Host } {
 }
 
 test "sdk_host_only_starter_mod" {
-    assert SDK_VERSION == 1u32
+    assert SDK_VERSION == 2u32
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.pos = Vec3d { x: 10.0f64, y: 64.0f64, z: -5.0f64 }
         st.yaw = 90.0f32
         st.pitch = -15.0f32
         st.dim = -1i32
+        st.world_time = 12000i64
         st.pointer_x = 320.0f32
         st.pointer_y = 180.0f32
         st.mouse_buttons = 1u32
@@ -32,12 +33,23 @@ test "sdk_host_only_starter_mod" {
         let blob: Vec<u8> = std.bytes.of_str("marrow-asset")
         st.assets.insert(channel_hash("hello:banner.txt"), move blob)
     })
+    sim_set_key(s, KEY_LEFT_SHIFT, true)
+    sim_push_char(s, 65u32)
+    sim_push_char(s, 0x03BBu32)
 
     provide { SimHost(s) } {
         assert Host.mc_version() == 12101u32
         assert Host.frame() == 0u64
         assert Host.dt() > 0.016f32 && Host.dt() < 0.017f32
+        assert Host.world_time() == 12000i64
+        assert Host.key(KEY_LEFT_SHIFT)
+        assert (Host.key_mods() & MOD_SHIFT) != 0u8
         assert !hello_mod_tick()
+
+        let cbuf: [u32; 4] = [0u32; 4]
+        let cn: u32 = Host.chars(mut cbuf)
+        assert cn == 2u32 && cbuf[0u64] == 65u32 && cbuf[1u64] == 0x03BBu32
+
         let (mx, my): (f32, f32) = Host.pointer()
         assert mx == 320.0f32 && my == 180.0f32
         assert Host.mouse_down(0u32)
@@ -72,6 +84,8 @@ test "sdk_host_only_starter_mod" {
         assert Host.time_ns() > 16000000u64
         assert Host.scroll() == 0.0f32
         assert !Host.tapped(KEY_F6)
+        let cbuf: [u32; 4] = [0u32; 4]
+        assert Host.chars(mut cbuf) == 0u32
     }
 
     let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
@@ -88,173 +102,10 @@ test "sdk_host_only_starter_mod" {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Interactive `Host + Ui` drawer mod and semantic `UiNode` tree
+// 2. Targeted `Host.send_*` / `recv` loopback & channel filtering
 // ---------------------------------------------------------------------------
 
-priv fn ui_mod_draw(exposure: f32, enabled: bool) -> (bool, bool, f32, bool, str) needs { Host, Ui } {
-    let open: bool = Ui.panel("drawer", "Marrow", rect(16.0f32, 16.0f32, 280.0f32, 240.0f32))
-    let tab_hit: bool = Ui.tab("tab_fx", "Effects", true, rect(24.0f32, 48.0f32, 90.0f32, 24.0f32))
-    let btn_hit: bool = Ui.button("btn_reset", "Reset", rect(24.0f32, 80.0f32, 100.0f32, 28.0f32))
-    let next_exp: f32 = Ui.slider("sld_exp", "Exposure", exposure, 0.25f32, 2.0f32, rect(24.0f32, 116.0f32, 200.0f32, 20.0f32))
-    let next_on: bool = Ui.toggle("tgl_bloom", "Bloom", enabled, rect(24.0f32, 144.0f32, 120.0f32, 20.0f32))
-    Ui.text("lbl_ver", "MC ${Host.mc_version()}", 24.0f32, 172.0f32, 0xFFFFFFFFu32)
-    let search: str = Ui.input("inp_find", "", rect(24.0f32, 196.0f32, 180.0f32, 22.0f32))
-    let samples: [f32; 3] = [14.0f32, 16.0f32, 12.5f32]
-    Ui.plot("plt_ms", samples, rect(24.0f32, 224.0f32, 180.0f32, 24.0f32), 0xDC1F3AFFu32)
-    if btn_hit {
-        Host.log(LogLevel.Info, "reset")
-    }
-    (open, tab_hit || btn_hit, next_exp, next_on, move search)
-}
-
-test "sdk_host_ui_widgets_and_tree" {
-    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
-    sim_click(s, "btn_reset")
-    sim_click(s, "tgl_bloom")
-    sim_set_slider(s, "sld_exp", 5.0f32)
-    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        st.input_values.insert("inp_find", "crimson")
-    })
-
-    provide { SimHost(s) } {
-        let (open, hit, exp, on, query): (bool, bool, f32, bool, str) = ui_mod_draw(1.0f32, false)
-        assert open
-        assert hit
-        assert exp == 2.0f32
-        assert on
-        assert query == "crimson"
-    }
-
-    let tree_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-        st.tree.len() == 8u64
-            && st.tree[0u64].role == UiRole.Panel
-            && st.tree[1u64].role == UiRole.Tab
-            && st.tree[2u64].role == UiRole.Button && st.tree[2u64].checked
-            && st.tree[3u64].role == UiRole.Slider && st.tree[3u64].value == 2.0f32
-            && st.tree[4u64].role == UiRole.Toggle && st.tree[4u64].checked
-            && st.tree[5u64].role == UiRole.Text && st.tree[5u64].label == "MC 12101"
-            && st.tree[6u64].role == UiRole.Input && st.tree[6u64].label == "crimson"
-            && st.tree[7u64].role == UiRole.Plot && st.tree[7u64].value == 12.5f32
-    })
-    assert tree_ok
-
-    // Advance frame clears clicks and UI tree; toggle override returns exact value.
-    sim_advance_frame(s)
-    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        st.toggle_values.insert("tgl_bloom", false)
-    })
-    sim_set_slider(s, "sld_exp", -1.0f32)
-    provide { SimHost(s) } {
-        let (_open, hit, exp, on, _query): (bool, bool, f32, bool, str) = ui_mod_draw(1.0f32, true)
-        assert !hit
-        assert exp == 0.25f32
-        assert !on
-    }
-    sim_close(move s)
-}
-
-// ---------------------------------------------------------------------------
-// 3. `Gpu` zoom / freecam / shader pack mod
-// ---------------------------------------------------------------------------
-
-priv fn optic_mod_tick(zooming: bool, freecam: bool) needs { Host, Gpu } {
-    if zooming {
-        Gpu.set_fov(0.25f32)
-    } else {
-        Gpu.set_fov(1.0f32)
-    }
-    let p: Vec3d = Host.pos()
-    let (yaw, pitch): (f32, f32) = Host.angles()
-    Gpu.set_camera(freecam, p.x, p.y + 4.0f64, p.z, yaw, pitch)
-    if Gpu.rain() > 0.5f32 {
-        Gpu.set_pack(3u32, true)
-        Gpu.set_knob("wetness", 0.9f32)
-    }
-}
-
-test "sdk_gpu_zoom_freecam_shader" {
-    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
-    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        st.pos = Vec3d { x: 1.0f64, y: 70.0f64, z: 2.0f64 }
-        st.yaw = 45.0f32
-        st.pitch = 10.0f32
-        st.rain = 0.8f32
-        st.world_time = 6000i64
-    })
-
-    provide { SimHost(s) } {
-        let (vw, vh): (i32, i32) = Gpu.viewport()
-        assert vw == 1920i32 && vh == 1080i32
-        assert Gpu.time01() > 0.249f32 && Gpu.time01() < 0.251f32
-        optic_mod_tick(true, true)
-    }
-
-    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-        let wet: f32 = st.knobs.lookup("wetness") ?? 0.0f32
-        st.fov_scale == 0.25f32
-            && st.camera_active
-            && st.camera_pos.y == 74.0f64
-            && st.camera_yaw == 45.0f32
-            && st.active_pack == 3u32
-            && st.active_pack_instant
-            && wet > 0.89f32 && wet < 0.91f32
-    })
-    assert ok
-    sim_close(move s)
-}
-
-// ---------------------------------------------------------------------------
-// 4. `Sim` worldgen + 100-node `MachineWorld` factory mod
-// ---------------------------------------------------------------------------
-
-test "sdk_sim_worldgen_and_factory_100_nodes" {
-    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
-    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        st.seed = 0xCAFEBABEu64
-    })
-
-    provide { SimHost(s) } {
-        assert Sim.seed() == 0xCAFEBABEu64
-        assert Sim.get_block(-12i32, -64i32, 340i32) == 0u32
-        Sim.set_block(-12i32, -64i32, 340i32, 77u32)
-        assert Sim.get_block(-12i32, -64i32, 340i32) == 77u32
-        Sim.emit_column(2i32, -3i32, 4u32, 5u32, 88i32, sim.BIOME_CRIMSON_HIGHLANDS)
-        Sim.emit_ore(36i32, 12i32, -43i32, sim.ORE_BLOODSTONE)
-
-        let ext: u32 = Sim.node_add(sim.MachineKind.Extractor, 0i32, 64i32, 0i32, 50u16)
-        let prev: u32 = ext
-        let i: u32 = 1u32
-        while i < 99u32 {
-            let c: u32 = Sim.node_add(sim.MachineKind.Conduit, i.to_i32(), 64i32, 0i32, 50u16)
-            Sim.node_link(prev, c, 50u16)
-            prev = c
-            i += 1u32
-        }
-        let tank: u32 = Sim.node_add(sim.MachineKind.Tank, 99i32, 64i32, 0i32, 50u16)
-        Sim.node_link(prev, tank, 50u16)
-
-        assert Sim.node_count() == 100u32
-        let moved: u64 = Sim.node_step(20u32)
-        assert moved > 0u64
-        assert Sim.node_energy(tank) > 0u32
-        assert Sim.node_energy(999u32) == 0u32
-    }
-
-    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-        st.columns.len() == 1u64
-            && st.columns[0u64].4 == 88i32
-            && st.ores.len() == 1u64
-            && st.ores[0u64].3 == sim.ORE_BLOODSTONE
-    })
-    assert ok
-    sim_close(move s)
-}
-
-// ---------------------------------------------------------------------------
-// 5. `send` / `recv` loopback & channel filtering
-// ---------------------------------------------------------------------------
-
-test "sdk_channel_send_recv_loopback" {
+test "sdk_host_targeted_messaging" {
     let ch_a: u64 = channel_hash("siphon:sync")
     let ch_b: u64 = channel_hash("siphon:ping")
     assert ch_a != ch_b
@@ -268,33 +119,41 @@ test "sdk_channel_send_recv_loopback" {
 
     provide { SimHost(s) } {
         let p1: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-        assert Host.send(ch_a, p1)
+        assert Host.send_to(42u32, ch_a, p1)
         let p2: [u8; 2] = [5u8, 6u8]
-        assert Host.send(ch_a, p2)
+        assert Host.send_all(ch_a, p2)
+        assert Host.send_tracking(0i32, -3i32, 8i32, ch_a, p2)
+        assert Host.send_server(ch_a, p1)
 
-        // Read channel A in FIFO order without disturbing channel B.
         let buf: [u8; 8] = [0u8; 8]
-        let r1: Option<(u32, u32)> = Host.recv(ch_a, mut buf)
-        assert r1 is .Some((0u32, 4u32))
+        assert Host.recv(ch_a, mut buf) is .Some((0u32, 4u32))
         assert buf[0u64] == 1u8 && buf[3u64] == 4u8
 
         let small: [u8; 1] = [0u8; 1]
-        let r2: Option<(u32, u32)> = Host.recv(ch_a, mut small)
-        assert r2 is .Some((0u32, 2u32))
+        assert Host.recv(ch_a, mut small) is .Some((0u32, 2u32))
         assert small[0u64] == 5u8
 
+        assert Host.recv(ch_a, mut buf) is .Some((0u32, 2u32))
+        assert Host.recv(ch_a, mut buf) is .Some((0u32, 4u32))
         assert Host.recv(ch_a, mut buf) is .None
 
-        // Channel B packet from sender 7 is still intact.
-        let rb: Option<(u32, u32)> = Host.recv(ch_b, mut buf)
-        assert rb is .Some((7u32, 2u32))
+        assert Host.recv(ch_b, mut buf) is .Some((7u32, 2u32))
         assert buf[0u64] == 9u8 && buf[1u64] == 8u8
     }
+
+    let targets_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.sent.len() == 4u64
+            && st.sent[0u64].target == PacketTarget.Player { player_id: 42u32 }
+            && st.sent[1u64].target == PacketTarget.All
+            && st.sent[2u64].target == PacketTarget.Tracking { dim: 0i32, cx: -3i32, cz: 8i32 }
+            && st.sent[3u64].target == PacketTarget.Server
+    })
+    assert targets_ok
     sim_close(move s)
 }
 
 // ---------------------------------------------------------------------------
-// 6. `cfg_f32` and `cfg_bool` helpers
+// 3. `cfg_f32` and `cfg_bool` helpers
 // ---------------------------------------------------------------------------
 
 test "sdk_cfg_helpers" {
@@ -334,13 +193,661 @@ test "sdk_cfg_helpers" {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Zero-allocation steady-state tick check
+// 4. `Ui` 8 starter widgets + semantic `UiNode` tree
+// ---------------------------------------------------------------------------
+
+priv fn ui_starter_draw(exposure: f32, enabled: bool) -> (bool, bool, f32, bool, str) needs { Host, Ui } {
+    let open: bool = Ui.panel("drawer", "Marrow", rect(16.0f32, 16.0f32, 280.0f32, 240.0f32))
+    let tab_hit: bool = Ui.tab("tab_fx", "Effects", true, rect(24.0f32, 48.0f32, 90.0f32, 24.0f32))
+    let btn_hit: bool = Ui.button("btn_reset", "Reset", rect(24.0f32, 80.0f32, 100.0f32, 28.0f32))
+    let next_exp: f32 = Ui.slider("sld_exp", "Exposure", exposure, 0.25f32, 2.0f32, rect(24.0f32, 116.0f32, 200.0f32, 20.0f32))
+    let next_on: bool = Ui.toggle("tgl_bloom", "Bloom", enabled, rect(24.0f32, 144.0f32, 120.0f32, 20.0f32))
+    Ui.text("lbl_ver", "MC ${Host.mc_version()}", 24.0f32, 172.0f32, 0xFFFFFFFFu32)
+    let search: str = Ui.input("inp_find", "", rect(24.0f32, 196.0f32, 180.0f32, 22.0f32))
+    let samples: [f32; 3] = [14.0f32, 16.0f32, 12.5f32]
+    Ui.plot("plt_ms", samples, rect(24.0f32, 224.0f32, 180.0f32, 24.0f32), 0xDC1F3AFFu32)
+    if btn_hit {
+        Host.log(LogLevel.Info, "reset")
+    }
+    (open, tab_hit || btn_hit, next_exp, next_on, move search)
+}
+
+test "sdk_ui_starter_widgets_and_tree" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    sim_click(s, "btn_reset")
+    sim_click(s, "tgl_bloom")
+    sim_set_slider(s, "sld_exp", 5.0f32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.input_values.insert("inp_find", "crimson")
+    })
+
+    provide { SimHost(s) } {
+        let (open, hit, exp, on, query): (bool, bool, f32, bool, str) = ui_starter_draw(1.0f32, false)
+        assert open
+        assert hit
+        assert exp == 2.0f32
+        assert on
+        assert query == "crimson"
+    }
+
+    let tree_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.tree.len() == 8u64
+            && st.tree[0u64].role == UiRole.Panel
+            && st.tree[1u64].role == UiRole.Tab
+            && st.tree[2u64].role == UiRole.Button && st.tree[2u64].checked
+            && st.tree[3u64].role == UiRole.Slider && st.tree[3u64].value == 2.0f32
+            && st.tree[4u64].role == UiRole.Toggle && st.tree[4u64].checked
+            && st.tree[5u64].role == UiRole.Text && st.tree[5u64].label == "MC 12101"
+            && st.tree[6u64].role == UiRole.Input && st.tree[6u64].label == "crimson"
+            && st.tree[7u64].role == UiRole.Plot && st.tree[7u64].value == 12.5f32
+    })
+    assert tree_ok
+
+    sim_advance_frame(s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.toggle_values.insert("tgl_bloom", false)
+    })
+    sim_set_slider(s, "sld_exp", -1.0f32)
+    provide { SimHost(s) } {
+        let (_open, hit, exp, on, _query): (bool, bool, f32, bool, str) = ui_starter_draw(1.0f32, true)
+        assert !hit
+        assert exp == 0.25f32
+        assert !on
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 5. `Ui` 12 orthogonal composition primitives, layers, clips, tooltip, hover
+// ---------------------------------------------------------------------------
+
+test "sdk_ui_composition_primitives" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.viewport_w = 400i32
+        st.viewport_h = 300i32
+        st.current_clip = rect(0.0f32, 0.0f32, 400.0f32, 300.0f32)
+        st.pointer_x = 30.0f32
+        st.pointer_y = 30.0f32
+        st.mouse_buttons = 1u32
+        st.hover_ms = 250u32
+        st.focused_id = "custom_btn"
+        let _: bool = st.right_clicks.insert("custom_btn")
+        let _: bool = st.double_clicks.insert("custom_btn")
+    })
+    sim_set_slot_action(s, "inv_slot_0", SlotAction.QuickMove)
+
+    provide { SimHost(s) } {
+        assert Ui.hovered_ingredient() is .None
+
+        let style: SurfaceStyle = SurfaceStyle {
+            mode: SURF_NINE_SLICE
+            rgba0: 0xC6C6C6FFu32
+            rgba1: 0x555555FFu32
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 65535u16, 65535u16)
+            aux: (4u8, 4u8, 4u8, 4u8)
+            flags: SURF_FLAG_BORDER
+        }
+        Ui.r#region("container_bounds", rect(10.0f32, 10.0f32, 176.0f32, 166.0f32), true)
+        Ui.surface(rect(10.0f32, 10.0f32, 176.0f32, 166.0f32), style)
+        Ui.glyph_run("hdr", "Furnace", 18.0f32, 16.0f32, 0u8, 1.0f32, 0x404040FFu32, 0u8)
+
+        let ingot: ItemView = ItemView {
+            id: "minecraft:iron_ingot"
+            nbt_hash: 0x1234u64
+            count: 64u32
+            max_damage: 0u32
+            damage: 0u32
+            cooldown01: 0.0f32
+            glint: false
+            is_fluid: false
+        }
+        Ui.item("preview_icon", ingot, rect(120.0f32, 40.0f32, 16.0f32, 16.0f32))
+
+        // Clip excludes (20..40, 20..40) outside [100..200].
+        Ui.push_clip(rect(100.0f32, 100.0f32, 100.0f32, 100.0f32))
+        let clipped_inter: Interaction = Ui.sense("custom_btn_clipped", UiRole.Button, "Hidden", rect(20.0f32, 20.0f32, 20.0f32, 20.0f32))
+        assert !clipped_inter.hovered
+
+        // Popover layer resets active clip to full viewport.
+        Ui.push_layer(UiLayer.Popover)
+        let pop_inter: Interaction = Ui.sense("custom_btn", UiRole.Button, "Action", rect(20.0f32, 20.0f32, 20.0f32, 20.0f32))
+        assert pop_inter.hovered
+        assert pop_inter.held
+        assert pop_inter.right_clicked
+        assert pop_inter.double_clicked
+        assert pop_inter.focused
+        assert pop_inter.hover_ms == 250u32
+        Ui.pop_layer()
+
+        // Popping Popover restores the narrow clip; popping clip restores full viewport.
+        Ui.pop_clip()
+        let act: SlotAction = Ui.slot("inv_slot_0", ingot, rect(20.0f32, 20.0f32, 18.0f32, 18.0f32))
+        assert act == SlotAction.QuickMove
+
+        match Ui.hovered_ingredient() {
+            .Some(hv) => { assert hv.id == "minecraft:iron_ingot" && hv.count == 64u32 }
+            .None => { assert false }
+        }
+
+        // Move pointer near right edge so begin_tooltip flips left and stays clamped.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.pointer_x = 390.0f32
+            st.pointer_y = 290.0f32
+        })
+        let tip: Rect = Ui.begin_tooltip("item_tip", 120.0f32, 40.0f32)
+        assert tip.x >= 4.0f32 && tip.x + tip.w <= 396.0f32
+        assert tip.x < 390.0f32
+        assert tip.y >= 4.0f32 && tip.y + tip.h <= 296.0f32
+        Ui.pop_layer()
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.surfaces.len() == 1u64
+            && st.glyphs.len() == 1u64
+            && st.item_draws.len() == 2u64
+            && st.exclusions.len() == 1u64
+            && st.tooltips.len() == 1u64
+            && st.current_layer == UiLayer.Base
+            && st.layer_stack.len() == 0u64
+            && st.clip_stack.len() == 0u64
+    })
+    assert ok
+
+    sim_advance_frame(s)
+    provide { SimHost(s) } {
+        assert Ui.hovered_ingredient() is .None
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 6. `Gpu` 10 general-purpose methods + `@repr(C)` sizes
+// ---------------------------------------------------------------------------
+
+test "sdk_gpu_general_10_methods" {
+    assert std.mem.size_of<MeshInstance>() == wire.MESH_INSTANCE_BYTES
+    assert std.mem.size_of<BeamSegment>() == wire.BEAM_SEGMENT_BYTES
+    assert std.mem.size_of<MaterialHint>() == wire.MATERIAL_HINT_BYTES
+    assert std.mem.size_of<BlockEdit>() == 16u64
+    assert std.mem.size_of<WorldEvent>() == 16u64
+    assert std.mem.size_of<StackHandle>() == 24u64
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        let (vw, vh): (i32, i32) = Gpu.viewport()
+        assert vw == 1920i32 && vh == 1080i32
+        Gpu.set_fov(0.25f32)
+        Gpu.set_camera(true, 1.0f64, 74.0f64, 2.0f64, 45.0f32, 10.0f32)
+
+        assert Gpu.tex_create(0u32, 16u32, TEX_FMT_RGBA8, TEX_FLAG_NEAREST) == 0u32
+        let tid: u32 = Gpu.tex_create(4u32, 4u32, TEX_FMT_RGBA8, TEX_FLAG_NEAREST)
+        assert tid != 0u32
+        let px: [u8; 4] = [255u8, 0u8, 128u8, 255u8]
+        assert Gpu.tex_upload(tid, 1u32, 2u32, 1u32, 1u32, px)
+        assert !Gpu.tex_upload(tid, 4u32, 0u32, 1u32, 1u32, px)
+        assert !Gpu.tex_upload(tid, 0u32, 0u32, 2u32, 1u32, px)
+        assert !Gpu.tex_upload(999u32, 0u32, 0u32, 1u32, 1u32, px)
+
+        assert Gpu.mesh_register(0u64) == 0u32
+        let mh: u64 = channel_hash("mekanism:robit")
+        let mid: u32 = Gpu.mesh_register(mh)
+        assert mid != 0u32
+        assert Gpu.mesh_register(mh) == mid
+
+        let inst: MeshInstance = MeshInstance {
+            rel_pos_sx: [1.0f32, 2.0f32, 3.0f32, 1.0f32]
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            scale_yz: [1.0f32, 1.0f32]
+            uv_rect: [0u16, 0u16, 65535u16, 65535u16]
+            rgba_le: 0xFFFFFFFFu32
+            light_mat: [15u8, 15u8, 0u8, 0u8]
+            meta: [0u16, 0u16, 0u16, 0u16]
+        }
+        Gpu.mesh_draw_instanced(mid, [inst])
+
+        let seg: BeamSegment = BeamSegment {
+            rel_start: [0.0f32, 0.0f32, 0.0f32]
+            width: 0.25f32
+            rel_end: [0.0f32, 0.0f32, 10.0f32]
+            glow_or_dash: 2.0f32
+            rgba_start: 0xDC1F3AFFu32
+            rgba_end: 0xFF8800FFu32
+            uv_flags: [0u16, 65535u16, 0u16, 0u16]
+        }
+        Gpu.line_draw([seg], true)
+        Gpu.mark_chunk_dirty(-1i32, 16i32, 64i32, -32i32)
+
+        let hint: MaterialHint = MaterialHint {
+            emissive_rgba: [255u8, 64u8, 32u8, 255u8]
+            pbr_params: [32u8, 220u8, 0u8, 1u8]
+            normal_uv_delta: [0i16, 0i16]
+            light_color_f0: [255u8, 128u8, 64u8, 40u8]
+        }
+        let mat_hash: u64 = channel_hash("mekanism:block/osmium")
+        let slot1: u16 = Gpu.register_material_hint(mat_hash, hint)
+        assert slot1 == 1u16
+        assert Gpu.register_material_hint(mat_hash, hint) == 1u16
+        assert Gpu.register_material_hint(0u64, hint) == 0u16
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let off: u64 = (2u64 * 4u64 + 1u64) * 4u64
+        st.fov_scale == 0.25f32
+            && st.camera_active
+            && st.camera_pos.y == 74.0f64
+            && st.textures.len() == 1u64
+            && st.textures[0u64].uploads == 1u32
+            && st.textures[0u64].pixels[off] == 255u8
+            && st.textures[0u64].pixels[off + 2u64] == 128u8
+            && st.mesh_draws.len() == 1u64
+            && st.beam_draws.len() == 1u64 && st.beam_draws[0u64].additive
+            && st.dirty_chunks.len() == 1u64
+            && st.material_hints.len() == 1u64
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 7. `World` blocks, raycast, redstone, forced chunks, weather, worldgen
+// ---------------------------------------------------------------------------
+
+test "sdk_world_blocks_raycast_weather_and_gen" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.seed = 0xCAFEBABEu64
+        st.rain = 0.75f32
+        st.thunder = 0.25f32
+        st.world_time = 6000i64
+        let nether: DimWorld = DimWorld.new(-1i32)
+        nether.has_weather_override = true
+        nether.rain = 0.0f32
+        nether.thunder = 0.0f32
+        nether.has_time_override = true
+        nether.time_ticks = 18000i64
+        nether.biomes.insert(pack_block_pos(1i32, 64i32, 1i32), 42u32)
+        nether.lights.insert(pack_block_pos(1i32, 64i32, 1i32), 0x0Cu8)
+        st.dims.push(move nether)
+    })
+
+    provide { SimHost(s) } {
+        assert World.seed() == 0xCAFEBABEu64
+        assert World.get_block(0i32, -12i32, -64i32, 340i32) == 0u32
+        World.set_block(0i32, -12i32, -64i32, 340i32, 77u32)
+        assert World.get_block(0i32, -12i32, -64i32, 340i32) == 77u32
+        assert World.get_block(-1i32, -12i32, -64i32, 340i32) == 0u32
+
+        // Swapped bounds fill inclusive 2x2x2 cube.
+        World.fill_box(0i32, 5i32, 11i32, 2i32, 4i32, 10i32, 1i32, 9u32)
+        assert World.get_block(0i32, 4i32, 10i32, 1i32) == 9u32
+        assert World.get_block(0i32, 5i32, 11i32, 2i32) == 9u32
+        assert World.get_block(0i32, 6i32, 10i32, 1i32) == 0u32
+
+        assert !World.sees_sky(0i32, 4i32, 9i32, 1i32)
+        assert World.sees_sky(0i32, 4i32, 11i32, 1i32)
+        assert World.light_at(0i32, 4i32, 11i32, 1i32) == (0u8, 15u8)
+        assert World.light_at(0i32, 4i32, 9i32, 1i32) == (0u8, 0u8)
+        assert World.biome_at(-1i32, 1i32, 64i32, 1i32) == 42u32
+        assert World.light_at(-1i32, 1i32, 64i32, 1i32) == (12u8, 0u8)
+
+        // Raycast +X into the cube at x=4 -> enters WEST face.
+        match World.raycast(0i32, Vec3d { x: 0.5f64, y: 10.5f64, z: 1.5f64 }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 16.0f32) {
+            .Some(hit) => {
+                assert hit.x == 4i32 && hit.y == 10i32 && hit.z == 1i32
+                assert hit.face == mesh.FACE_WEST && hit.block_id == 9u32
+                assert hit.dist > 3.4f32 && hit.dist < 3.6f32
+            }
+            .None => { assert false }
+        }
+        // Ray starting inside a solid block returns FACE_NONE at dist 0.
+        match World.raycast(0i32, Vec3d { x: 4.5f64, y: 10.5f64, z: 1.5f64 }, Vec3d { x: 0.0f64, y: 1.0f64, z: 0.0f64 }, 4.0f32) {
+            .Some(hit) => { assert hit.face == mesh.FACE_NONE && hit.dist == 0.0f32 && hit.block_id == 9u32 }
+            .None => { assert false }
+        }
+
+        // Zero direction & wrong dimension miss.
+        assert World.raycast(0i32, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 10.0f32) is .None
+        assert World.raycast(-1i32, Vec3d { x: 0.5f64, y: 10.5f64, z: 1.5f64 }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 16.0f32) is .None
+
+        // Redstone clamped to 15.
+        assert World.redstone_get(0i32, 0i32, 64i32, 0i32) == 0u8
+        World.redstone_set(0i32, 0i32, 64i32, 0i32, 99u8)
+        assert World.redstone_get(0i32, 0i32, 64i32, 0i32) == 15u8
+
+        // Forced chunks.
+        assert World.chunk_force(0i32, -2i32, 5i32, true)
+        assert !World.chunk_force(0i32, -2i32, 5i32, false)
+
+        // Dimension-aware weather & day phase.
+        assert World.rain(0i32) == 0.75f32
+        assert World.thunder(0i32) == 0.25f32
+        assert World.time01(0i32) > 0.249f32 && World.time01(0i32) < 0.251f32
+        assert World.rain(-1i32) == 0.0f32
+        assert World.thunder(-1i32) == 0.0f32
+        assert World.time01(-1i32) > 0.749f32 && World.time01(-1i32) < 0.751f32
+
+        // Worldgen emissions.
+        World.emit_column(2i32, -3i32, 4u32, 5u32, 88i32, 7u16)
+        World.emit_ore(36i32, 12i32, -43i32, 19u16)
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.columns.len() == 1u64 && st.columns[0u64].4 == 88i32 && st.ores.len() == 1u64 && st.ores[0u64].3 == 19u16
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 8. `World` face-aware storage ports
+// ---------------------------------------------------------------------------
+
+test "sdk_world_storage_ports" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let up_only: u8 = 1u8 << mesh.FACE_UP
+    sim_add_storage_port(s, 0i32, 10i32, 64i32, 10i32, up_only, resource.kind_mask_bit(resource.ResourceKind.Item), 2u64, 64i64)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 101u32, 0u32)
+    let water: resource.ResourceKey = resource.key_new(resource.ResourceKind.Fluid, 1u32, 0u32)
+
+    provide { SimHost(s) } {
+        // Wrong face rejected.
+        let r_bad_face: TransferResult = World.storage_transfer(0i32, 10i32, 64i32, 10i32, mesh.FACE_DOWN, iron, 10i64, false)
+        assert r_bad_face.moved == 0i64 && r_bad_face.remaining == 10i64
+
+        // Wrong kind rejected.
+        let r_bad_kind: TransferResult = World.storage_transfer(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, water, 1000i64, false)
+        assert r_bad_kind.moved == 0i64 && r_bad_kind.remaining == 1000i64
+
+        // Simulate insert does not mutate.
+        let r_sim: TransferResult = World.storage_transfer(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, iron, 150i64, true)
+        assert r_sim.simulated && r_sim.moved == 128i64 && r_sim.remaining == 22i64
+        let list_buf: [resource.ResourceStack; 4] = [resource.stack_empty(); 4]
+        assert World.storage_list(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, mut list_buf) == 0u32
+
+        // Real insert fills 2 slots (128), leaves 22.
+        let r_ins: TransferResult = World.storage_transfer(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, iron, 150i64, false)
+        assert !r_ins.simulated && r_ins.moved == 128i64 && r_ins.remaining == 22i64
+        assert World.storage_list(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, mut list_buf) == 2u32
+
+        // Extract 50 -> moved = -50, remaining = 0; empty key & I64_MIN never trap.
+        let r_ext: TransferResult = World.storage_transfer(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, iron, -50i64, false)
+        assert r_ext.moved == -50i64 && r_ext.remaining == 0i64
+        let r_empty: TransferResult = World.storage_transfer(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, resource.key_empty(), 5i64, false)
+        assert r_empty.moved == 0i64 && r_empty.remaining == 5i64
+        let r_min: TransferResult = World.storage_transfer(0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, iron, resource.I64_MIN, true)
+        assert r_min.simulated && r_min.moved == -78i64
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 9. `World` players, XP, combat mitigation, effects, and screens
+// ---------------------------------------------------------------------------
+
+test "sdk_world_players_and_combat" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let peid: ai.EntityId = sim_add_player(s, 7u32, 0i32, Vec3d { x: 1.0f64, y: 64.0f64, z: 2.0f64 })
+    let sword: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 276u32, 0u32)
+    let dirt: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 3u32, 0u32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players[0u64].armor = 10.0f32
+        st.players[0u64].toughness = 2.0f32
+        st.players[0u64].cursor = StackHandle { key: sword, amount: 1i64, aux_val: 99u64 }
+    })
+
+    provide { SimHost(s) } {
+        let plist: [u32; 4] = [0u32; 4]
+        assert World.player_list(mut plist) == 1u32 && plist[0u64] == 7u32
+        assert World.player_dim(7u32) is .Some(0i32)
+        assert World.player_dim(99u32) is .None
+        assert World.player_uuid(7u32) is .Some(_)
+        assert World.player_pose(7u32) is .Some(_)
+        assert World.player_cursor(7u32).aux_val == 99u64
+
+        // Inventory transfer & mismatch.
+        assert stack_handle_is_empty(World.player_inv_get(7u32, 0u16))
+        let ins: TransferResult = World.player_inv_transfer(7u32, 0u16, dirt, 80i64, false)
+        assert ins.moved == 64i64 && ins.remaining == 16i64
+        let mis: TransferResult = World.player_inv_transfer(7u32, 0u16, sword, 1i64, false)
+        assert mis.moved == 0i64 && mis.remaining == 1i64
+        let ext: TransferResult = World.player_inv_transfer(7u32, 0u16, dirt, -64i64, false)
+        assert ext.moved == -64i64 && stack_handle_is_empty(World.player_inv_get(7u32, 0u16))
+
+        // XP curve: level 0->1 needs 7, 1->2 needs 9 (16 total).
+        assert World.player_add_xp(7u32, 16i32) == 16i32
+        let (lvl, prog, tot): (i32, f32, i32) = World.player_xp(7u32)
+        assert lvl == 2i32 && prog == 0.0f32 && tot == 16i32
+        assert World.player_add_xp(7u32, -100i32) == 0i32
+
+        // Teleport & movement override.
+        assert World.player_teleport(7u32, 1i32, Vec3d { x: 100.0f64, y: 50.0f64, z: 0.0f64 }, 180.0f32, 5.0f32)
+        assert World.player_dim(7u32) is .Some(1i32)
+        assert World.player_set_move(7u32, MOVE_ALLOW_FLIGHT | MOVE_FLYING, 0.1f32, 1.5f32, 1.25f32, 0.0f32, 0.2f32, 0.0f32)
+
+        // Effect + mitigated damage.
+        assert World.player_effect(7u32, combat.EFFECT_RESISTANCE, 0u8, 200i32)
+        let ev: DamageEvent = World.player_damage(7u32, channel_hash("minecraft:mob_attack"), 10.0f32, ai.ENTITY_NULL)
+        assert ev.target == peid && !ev.cancelled && ev.mitigated > 0.0f32 && ev.final_damage < 10.0f32
+        assert World.player_effect(7u32, combat.EFFECT_RESISTANCE, 0u8, 0i32)
+        assert World.player_damage(999u32, 0u64, 10.0f32, ai.ENTITY_NULL).cancelled
+
+        // Screens.
+        assert !World.close_screen(7u32)
+        assert World.open_screen(7u32, 12u16, 1i32, 100i32, 50i32, 0i32)
+        assert World.close_screen(7u32)
+        assert !World.close_screen(7u32)
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.screens.len() == 2u64
+            && st.screens[0u64].opened
+            && !st.screens[1u64].opened
+            && st.players[0u64].step_h == 1.25f32
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 10. `World` entities, drops, save blobs, sounds, and particles
+// ---------------------------------------------------------------------------
+
+test "sdk_world_entities_blobs_audio_particles" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        let e1: ai.EntityId = World.entity_spawn(5u32, 0i32, Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 }, 0.5f32, 1.0f32, 20.0f32)
+        let e2: ai.EntityId = World.entity_spawn(5u32, -1i32, Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 }, 0.5f32, 1.0f32, 20.0f32)
+        assert !ai.EntityId.is_null(e1) && !ai.EntityId.is_null(e2)
+
+        let drop_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 1u32, 0u32)
+        let d_id: ai.EntityId = World.item_drop(0i32, Vec3d { x: 2.5f64, y: 64.0f64, z: 2.5f64 }, resource.stack_new(drop_key, 4i64))
+        assert !ai.EntityId.is_null(d_id)
+
+        let qbuf: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        let qn: u32 = World.entity_query_box(0i32, Vec3d { x: 0.0f64, y: 63.0f64, z: 0.0f64 }, Vec3d { x: 4.0f64, y: 66.0f64, z: 4.0f64 }, mut qbuf)
+        assert qn == 2u32
+
+        assert World.entity_despawn(e1)
+        assert !World.entity_despawn(e1)
+        let qn2: u32 = World.entity_query_box(0i32, Vec3d { x: 0.0f64, y: 63.0f64, z: 0.0f64 }, Vec3d { x: 4.0f64, y: 66.0f64, z: 4.0f64 }, mut qbuf)
+        assert qn2 == 1u32
+
+        // Blobs.
+        let bk: u64 = channel_hash("mekanism:network_v1")
+        let data: [u8; 5] = [10u8, 20u8, 30u8, 40u8, 50u8]
+        assert World.save_blob(bk, data)
+        let out_small: [u8; 3] = [0u8; 3]
+        assert World.load_blob(bk, mut out_small) == 5i64
+        assert out_small[0u64] == 10u8 && out_small[2u64] == 30u8
+        assert World.load_blob(channel_hash("missing"), mut out_small) == -1i64
+
+        // Sound & particle.
+        World.play_sound(channel_hash("mekanism:tile.enrichment"), 11u64, 0i32, Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 }, 0.8f32, 1.0f32, wire.SOUND_LOOP)
+        World.spawn_particle(channel_hash("minecraft:flame"), 0i32, Vec3d { x: 1.0f64, y: 65.0f64, z: 1.0f64 }, Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, 8u16, 0.25f32, 0xFF6600FFu32)
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.dropped_items.len() == 1u64
+            && st.sounds.len() == 1u64 && st.sounds[0u64].voice_id == 11u64
+            && st.particles.len() == 1u64 && st.particles[0u64].count == 8u16
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 11. `Data` 11 read-only `.clot` lookups backed by `content.ContentPackBuilder`
+// ---------------------------------------------------------------------------
+
+test "sdk_data_clot_lookups" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    content.ContentPackBuilder.add_block(mut b, "marrow", "bloodstone_ore", content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 3.0f32
+        blast_res: 6.0f32
+        light_level: 4u8
+        min_tool_tier: 2u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_SOLID
+        flags: content.BLK_REQUIRES_TOOL | content.BLK_OPAQUE
+        state_bits: 0u16
+        model_id: 1u32
+        loot_table_id: 1u32
+        map_color: 0xDC1F3AFFu32
+    })
+    content.ContentPackBuilder.add_item(mut b, "marrow", "bloodstone_ingot", content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 64u16
+        durability: 0u32
+        rarity: content.RARITY_UNCOMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 2u32
+        tab_id: 0u32
+    })
+    content.ContentPackBuilder.add_fluid(mut b, "marrow", "liquid_ichor", content.FluidDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        color_rgba: 0xDC1F3AFFu32
+        density: 1200i32
+        viscosity: 1500u32
+        temp_mk: 310000u32
+        luminosity: 8u8
+        is_gas: false
+        flags: 0u32
+        block_id: 0u32
+        bucket_id: 0u32
+        tex_still_id: 1u32
+        tex_flow_id: 2u32
+    })
+    content.ContentPackBuilder.add_chemical(mut b, "mekanism", "hydrogen", content.ChemicalDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        color_rgba: 0xE6F7FFFFu32
+        kind: content.CHEM_GAS
+        radioactivity_usv: 0.0f32
+        fuel_burn_ticks: 20u32
+        energy_per_mb: 200u64
+        coolant_heat_cap: 1.0f32
+        flags: 0u32
+    })
+    content.ContentPackBuilder.add_entity(mut b, "mekanism", "robit", content.EntityDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        width: 0.5f32
+        height: 0.6f32
+        eye_height: 0.4f32
+        max_hp: 20.0f32
+        move_speed: 0.3f32
+        attack_dmg: 0.0f32
+        armor: 4.0f32
+        tracking_range: 64u16
+        update_interval: 2u8
+        spawn_group: content.SPAWN_MISC
+        flags: content.ENT_SAVEABLE
+        model_id: 9u32
+    })
+    let raw_pack: Vec<u8> = content.ContentPackBuilder.finish(move b)
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    // Empty content pack returns 0 / .None safely.
+    provide { SimHost(s) } {
+        assert Data.block_count() == 0u32 && Data.item_count() == 0u32 && Data.find_block(1u64) is .None
+    }
+    sim_set_content_pack(s, move raw_pack)
+    let tag_ores: u64 = channel_hash("c:ores")
+    let ore_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 1u32, 0u32)
+    sim_add_tag(s, tag_ores, ore_key)
+    let loc_key: u64 = channel_hash("item.marrow.bloodstone_ingot")
+    let fourcc: u32 = 0x5844494Du32
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.recipe_count = 321u32
+        st.locale.insert(loc_key, std.bytes.of_str("Bloodstone"))
+        let sub: Vec<u8> = Vec.new<u8>()
+        sub.push(1u8)
+        sub.push(2u8)
+        sub.push(3u8)
+        st.bin_subtables.insert(fourcc, move sub)
+    })
+
+    provide { SimHost(s) } {
+        assert Data.block_count() == 1u32
+        assert Data.item_count() == 1u32
+        assert Data.recipe_count() == 321u32
+        assert Data.find_block(content.id_hash("marrow", "bloodstone_ore")) is .Some(_)
+        assert Data.find_block(content.id_hash("marrow", "nope")) is .None
+        assert Data.find_item(content.id_hash("marrow", "bloodstone_ingot")) is .Some(_)
+        assert Data.find_fluid(content.id_hash("marrow", "liquid_ichor")) is .Some(_)
+        assert Data.find_chemical(content.id_hash("mekanism", "hydrogen")) is .Some(_)
+        assert Data.find_entity(content.id_hash("mekanism", "robit")) is .Some(_)
+        assert Data.tag_has(tag_ores, ore_key)
+        assert !Data.tag_has(tag_ores, resource.key_new(resource.ResourceKind.Item, 2u32, 0u32))
+
+        let lbuf: [u8; 4] = [0u8; 4]
+        assert Data.localize(loc_key, mut lbuf) == 10u32
+        assert lbuf[0u64] == 66u8
+        assert Data.localize(channel_hash("missing"), mut lbuf) == 0u32
+
+        let sbuf: [u8; 8] = [0u8; 8]
+        assert Data.read_bin_subtable(fourcc, mut sbuf) == 3i64
+        assert sbuf[0u64] == 1u8 && sbuf[2u64] == 3u8
+        assert Data.read_bin_subtable(0xDEADBEEFu32, mut sbuf) == -1i64
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 12. Zero-allocation steady-state tick check across all 5 services
 // ---------------------------------------------------------------------------
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_steady_tick() -> u64 needs { Host, Gpu, Sim } {
+priv fn zero_alloc_steady_tick(tag_hash: u64, key: resource.ResourceKey) -> u64 needs { Host, Ui, Gpu, World, Data } {
     let f: u64 = Host.frame()
     let _dt: f32 = Host.dt()
+    let _mods: u8 = Host.key_mods()
     let p: Vec3d = Host.pos()
     let (yaw, pitch): (f32, f32) = Host.angles()
     if Host.key(KEY_C) {
@@ -349,23 +856,35 @@ priv fn zero_alloc_steady_tick() -> u64 needs { Host, Gpu, Sim } {
         Gpu.set_fov(1.0f32)
     }
     Gpu.set_camera(Host.tapped(KEY_F7), p.x, p.y, p.z, yaw, pitch)
-    let _r: f32 = Gpu.rain()
-    let _t: f32 = Gpu.time01()
-    let _blk: u32 = Sim.get_block(0i32, 64i32, 0i32)
-    let moved: u64 = Sim.node_step(1u32)
-    let _e: u32 = Sim.node_energy(0u32)
-    f + moved
+    Gpu.mark_chunk_dirty(0i32, 0i32, 64i32, 0i32)
+
+    Ui.push_clip(rect(0.0f32, 0.0f32, 100.0f32, 100.0f32))
+    Ui.push_layer(UiLayer.Popover)
+    Ui.pop_layer()
+    Ui.pop_clip()
+
+    let _r: f32 = World.rain(0i32)
+    let _th: f32 = World.thunder(0i32)
+    let _t: f32 = World.time01(0i32)
+    let blk: u32 = World.get_block(0i32, 0i32, 64i32, 0i32)
+    let _rs: u8 = World.redstone_get(0i32, 0i32, 64i32, 0i32)
+    let _sky: bool = World.sees_sky(0i32, 0i32, 64i32, 0i32)
+    let _lt: (u8, u8) = World.light_at(0i32, 0i32, 64i32, 0i32)
+    let bc: u32 = Data.block_count()
+    let rc: u32 = Data.recipe_count()
+    let _tagged: bool = Data.tag_has(tag_hash, key)
+    f + blk.to_u64() + bc.to_u64() + rc.to_u64()
 }
 
 test "sdk_zero_alloc_steady_tick" {
     let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let th: u64 = channel_hash("c:stone")
+    let key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 1u32, 0u32)
+    sim_add_tag(s, th, key)
     provide { SimHost(s) } {
-        let a: u32 = Sim.node_add(sim.MachineKind.Extractor, 0i32, 0i32, 0i32, 10u16)
-        let b: u32 = Sim.node_add(sim.MachineKind.Tank, 1i32, 0i32, 0i32, 10u16)
-        Sim.node_link(a, b, 10u16)
-        Sim.set_block(0i32, 64i32, 0i32, 42u32)
-        let total: u64 = zero_alloc_steady_tick()
-        assert total > 0u64
+        World.set_block(0i32, 0i32, 64i32, 0i32, 42u32)
+        let total: u64 = zero_alloc_steady_tick(th, key)
+        assert total == 42u64
     }
     sim_close(move s)
 }

@@ -1,7 +1,55 @@
 namespace runtime
 
-// Live `marrow` SDK service layers backed by `HostBridge`, `ui.UiContext`,
+// Live `marrow` SDK v2 service layers backed by `HostBridge`, `ui.UiContext`,
 // off-heap shared rings (`CmdRing`, `PacketArena`), and `mmap`'d `.clot` images.
+// `RuntimeWorld` (41 methods) and `RuntimeData` (11 methods) live in `world.blood`.
+
+priv const GL_RGBA8: u32 = 0x8058u32
+priv const GL_R8: u32 = 0x8229u32
+priv const GL_RGBA16F: u32 = 0x881Au32
+priv const GL_RGBA: u32 = 0x1908u32
+priv const GL_RED: u32 = 0x1903u32
+priv const GL_UNSIGNED_BYTE: u32 = 0x1401u32
+priv const GL_HALF_FLOAT: u32 = 0x140Bu32
+priv const GL_NEAREST: i32 = 0x2600i32
+priv const GL_LINEAR: i32 = 0x2601i32
+priv const GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+priv const GL_REPEAT: i32 = 0x2901i32
+priv const RT_MAT_LUT_CAP: u64 = 4095u64
+
+priv fn rt_tex_bpp(format: u32) -> u64 {
+    if format == marrow.TEX_FMT_R8 {
+        1u64
+    } else if format == marrow.TEX_FMT_RGBA16F {
+        8u64
+    } else {
+        4u64
+    }
+}
+
+priv fn rt_tex_gl_formats(format: u32) -> (u32, u32, u32) {
+    if format == marrow.TEX_FMT_R8 {
+        (GL_R8, GL_RED, GL_UNSIGNED_BYTE)
+    } else if format == marrow.TEX_FMT_RGBA16F {
+        (GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT)
+    } else {
+        (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)
+    }
+}
+
+priv fn rt_find_tex_idx(st: marrow.SimState, tex_id: u32) -> Option<u64> {
+    if tex_id == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.textures.len() {
+        if st.textures[i].id == tex_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
 
 /// Live implementation of `marrow.Host` backed by the active `HostBridge` handle.
 pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
@@ -55,6 +103,34 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
         defer std.hot.box_put<HostBridge>(h, move b)
         bitmap_get(b.keys_tapped, code)
     }
+    fn key_mods() -> u8 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let m: u8 = b.key_mods
+        let mut_m: u8 = m
+        if bitmap_get(b.keys_down, marrow.KEY_LEFT_SHIFT) || bitmap_get(b.keys_down, marrow.KEY_RIGHT_SHIFT) {
+            mut_m = mut_m | marrow.MOD_SHIFT
+        }
+        if bitmap_get(b.keys_down, marrow.KEY_LEFT_CONTROL) || bitmap_get(b.keys_down, marrow.KEY_RIGHT_CONTROL) {
+            mut_m = mut_m | marrow.MOD_CTRL
+        }
+        if bitmap_get(b.keys_down, marrow.KEY_LEFT_ALT) {
+            mut_m = mut_m | marrow.MOD_ALT
+        }
+        mut_m
+    }
+    fn chars(mut out: [u32]) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let avail: u64 = b.typed_chars.len()
+        let n: u64 = if avail < out.len() { avail } else { out.len() }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = b.typed_chars[i]
+            i += 1u64
+        }
+        n.to_u32()
+    }
     fn pointer() -> (f32, f32) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
@@ -97,15 +173,41 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
         let raw: [u8] = text
         let _ok: bool = raw_cmd_push(ring, op, 0u16, raw)
     }
-    fn send(channel: u64, payload: [u8]) -> bool {
+    fn send_to(player_id: u32, channel: u64, payload: [u8]) -> bool {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         let arena: u64 = b.packet_arena_addr
         if arena == 0u64 {
             return false
         }
-        let off: u64 = if b.is_server_hook { wire.PACKET_S2C_OFF } else { wire.PACKET_C2S_OFF }
-        raw_packet_push(arena + off, channel, 0u32, payload)
+        raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, player_id, payload)
+    }
+    fn send_all(channel: u64, payload: [u8]) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let arena: u64 = b.packet_arena_addr
+        if arena == 0u64 {
+            return false
+        }
+        raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+    }
+    fn send_tracking(_dim: i32, _cx: i32, _cz: i32, channel: u64, payload: [u8]) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let arena: u64 = b.packet_arena_addr
+        if arena == 0u64 {
+            return false
+        }
+        raw_packet_push(arena + wire.PACKET_S2C_OFF, channel, 0u32, payload)
+    }
+    fn send_server(channel: u64, payload: [u8]) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let arena: u64 = b.packet_arena_addr
+        if arena == 0u64 {
+            return false
+        }
+        raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, 0u32, payload)
     }
     fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -228,7 +330,7 @@ pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
     }
 }
 
-/// Live implementation of `marrow.Ui` delegating directly to `ui.UiContext`.
+/// Live implementation of `marrow.Ui` (20 methods) delegating directly to `ui.UiContext`.
 pub layer RuntimeUi(h: u64): marrow.Ui {
     fn panel(id: str, title: str, r: marrow.Rect) -> bool {
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
@@ -270,10 +372,70 @@ pub layer RuntimeUi(h: u64): marrow.Ui {
         defer std.hot.box_put<ui.UiContext>(h, move ctx)
         ui.plot(mut ctx, id, samples, r, rgba)
     }
+    fn surface(r: marrow.Rect, style: marrow.SurfaceStyle) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.surface(mut ctx, r, style)
+    }
+    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.glyph_run(mut ctx, id, content, x, y, font_page, scale, rgba, flags)
+    }
+    fn item(id: str, stack: marrow.ItemView, r: marrow.Rect) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.item(mut ctx, id, stack, r)
+    }
+    fn r#region(id: str, r: marrow.Rect, exclude_hud: bool) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.ui_region(mut ctx, id, r, exclude_hud)
+    }
+    fn push_layer(layer: marrow.UiLayer) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.push_ui_layer(mut ctx, layer)
+    }
+    fn pop_layer() {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.pop_layer(mut ctx)
+    }
+    fn push_clip(r: marrow.Rect) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        let _: u8 = ui.push_clip(mut ctx, r)
+    }
+    fn pop_clip() {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.pop_clip(mut ctx)
+    }
+    fn sense(id: str, role: marrow.UiRole, label: str, r: marrow.Rect) -> marrow.Interaction {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.sense(mut ctx, id, role, label, r)
+    }
+    fn slot(id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.slot(mut ctx, id, stack, r)
+    }
+    fn hovered_ingredient() -> Option<marrow.ItemView> {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.hovered_ingredient(ctx)
+    }
+    fn begin_tooltip(id: str, w: f32, h_px: f32) -> marrow.Rect {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.begin_tooltip_rect(mut ctx, id, w, h_px)
+    }
 }
 
-/// Live implementation of `marrow.Gpu` recording FOV, camera, pack, and knob updates.
-pub layer RuntimeGpu(h: u64): marrow.Gpu {
+/// Live implementation of `marrow.Gpu` (10 general-purpose methods).
+pub layer RuntimeGpu(h: u64): marrow.Gpu needs { sys.SysC } {
     fn viewport() -> (i32, i32) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
@@ -301,101 +463,157 @@ pub layer RuntimeGpu(h: u64): marrow.Gpu {
             b.out_flags = b.out_flags & (~wire.OUT_CAMERA_OVERRIDE)
         }
     }
-    fn set_pack(idx: u32, instant: bool) {
+    fn tex_create(width: u32, height: u32, format: u32, flags: u32) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
-        b.pending_pack = idx.to_i32()
-        b.pending_pack_instant = instant
-    }
-    fn set_knob(name: str, val: f32) {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        b.pending_knobs.push((name.clone(), val))
-    }
-    fn rain() -> f32 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        clamp01(b.rain)
-    }
-    fn time01() -> f32 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        let rem: i64 = ((b.world_time % 24000i64) + 24000i64) % 24000i64
-        rem.to_f32() / 24000.0f32
-    }
-}
-
-/// Live implementation of `marrow.Sim` backed by sparse block overrides and `sim.MachineWorld`.
-pub layer RuntimeSim(h: u64): marrow.Sim needs { sys.SysC } {
-    fn seed() -> u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        b.sim_seed
-    }
-    fn get_block(x: i32, y: i32, z: i32) -> u32 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        let key: u64 = marrow.pack_block_pos(x, y, z)
-        match b.sim_blocks.lookup(key) {
-            .Some(v) => v,
-            .None => 0u32,
+        if width == 0u32 || height == 0u32 || width > 16384u32 || height > 16384u32 {
+            return 0u32
         }
-    }
-    fn set_block(x: i32, y: i32, z: i32, state_id: u32) {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        let key: u64 = marrow.pack_block_pos(x, y, z)
-        b.sim_blocks.insert(key, state_id)
-        let ring: u64 = b.cmd_ring_addr
-        if ring != 0u64 {
-            let payload: [u8; 16] = [0u8; 16]
-            wire.put_i32_le(mut payload, 0u64, x)
-            wire.put_i32_le(mut payload, 4u64, y)
-            wire.put_i32_le(mut payload, 8u64, z)
-            wire.put_u32_le(mut payload, 12u64, state_id)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_SET_BLOCK, 0u16, payload)
+        let bpp: u64 = rt_tex_bpp(format)
+        let total: u64 = width.to_u64() * height.to_u64() * bpp
+        if total > 67108864u64 {
+            return 0u32
         }
-    }
-    fn emit_column(_cx: i32, _cz: i32, _lx: u32, _lz: u32, _height: i32, _biome: u16) {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        b.sim_columns_emitted += 1u64
-    }
-    fn emit_ore(bx: i32, by: i32, bz: i32, block_id: u16) {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        b.sim_ores_emitted += 1u64
-        let key: u64 = marrow.pack_block_pos(bx, by, bz)
-        b.sim_blocks.insert(key, block_id.to_u32())
-    }
-    fn node_add(kind: sim.MachineKind, x: i32, y: i32, z: i32, rate: u16) -> u32 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        sim.MachineWorld.add_node(mut b.sim_machines, kind, x, y, z, rate)
-    }
-    fn node_link(src: u32, dst: u32, rate: u16) {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        sim.MachineWorld.connect(mut b.sim_machines, src, dst, rate)
-    }
-    fn node_step(ticks: u32) -> u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        sim.MachineWorld.tick_step(mut b.sim_machines, ticks)
-    }
-    fn node_count() -> u32 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        sim.MachineWorld.node_count(b.sim_machines)
-    }
-    fn node_energy(id: u32) -> u32 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(h)
-        defer std.hot.box_put<HostBridge>(h, move b)
-        let idx: u64 = id.to_u64()
-        if idx < b.sim_machines.energy.len() {
-            b.sim_machines.energy[idx]
+        let id: u32 = b.sim.next_tex_id
+        b.sim.next_tex_id += 1u32
+        let gl_tex: u32 = if b.gl_ready {
+            let (ifmt, fmt, ty): (u32, u32, u32) = rt_tex_gl_formats(format)
+            let filter: i32 = if (flags & marrow.TEX_FLAG_LINEAR) != 0u32 { GL_LINEAR } else { GL_NEAREST }
+            let wrap: i32 = if (flags & marrow.TEX_FLAG_REPEAT) != 0u32 { GL_REPEAT } else { GL_CLAMP_TO_EDGE }
+            sys.SysC.msys_gl_create_tex2d(width.to_i32(), height.to_i32(), ifmt, fmt, ty, filter, wrap)
         } else {
             0u32
         }
+        b.sim.textures.push(marrow.SimTexture {
+            id
+            width
+            height
+            format
+            flags
+            pixels: Vec.filled<u8>(total, 0u8)
+            uploads: 0u32
+        })
+        if gl_tex != 0u32 {
+            b.gpu_gl_textures.insert(id, gl_tex)
+        }
+        id
+    }
+    fn tex_upload(tex_id: u32, x: u32, y: u32, width: u32, height: u32, data: [u8]) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let .Some(idx) = rt_find_tex_idx(b.sim, tex_id) else {
+            return false
+        }
+        if width == 0u32 || height == 0u32 {
+            return true
+        }
+        let tw: u64 = b.sim.textures[idx].width.to_u64()
+        let th: u64 = b.sim.textures[idx].height.to_u64()
+        let x0: u64 = x.to_u64()
+        let y0: u64 = y.to_u64()
+        let rw: u64 = width.to_u64()
+        let rh: u64 = height.to_u64()
+        if x0 > tw || y0 > th || rw > tw - x0 || rh > th - y0 {
+            return false
+        }
+        let fmt_id: u32 = b.sim.textures[idx].format
+        let bpp: u64 = rt_tex_bpp(fmt_id)
+        let need: u64 = rw * rh * bpp
+        if data.len() < need {
+            return false
+        }
+        let row_bytes: u64 = rw * bpp
+        let row: u64 = 0u64
+        while row < rh {
+            let dst_base: u64 = ((y0 + row) * tw + x0) * bpp
+            let src_base: u64 = row * row_bytes
+            let col: u64 = 0u64
+            while col < row_bytes {
+                b.sim.textures[idx].pixels[dst_base + col] = data[src_base + col]
+                col += 1u64
+            }
+            row += 1u64
+        }
+        b.sim.textures[idx].uploads += 1u32
+        if b.gl_ready {
+            if b.gpu_gl_textures.lookup(tex_id) is .Some(gl_tex) && gl_tex != 0u32 {
+                let (_ifmt, fmt, ty): (u32, u32, u32) = rt_tex_gl_formats(fmt_id)
+                sys.SysC.msys_gl_upload_tex2d(gl_tex, tw.to_i32(), th.to_i32(), fmt, ty, b.sim.textures[idx].pixels.view_of())
+            }
+        }
+        true
+    }
+    fn mesh_register(asset_hash: u64) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        if asset_hash == 0u64 {
+            return 0u32
+        }
+        let i: u64 = 0u64
+        while i < b.sim.mesh_hashes.len() {
+            if b.sim.mesh_hashes[i] == asset_hash {
+                return (i + 1u64).to_u32()
+            }
+            i += 1u64
+        }
+        b.sim.mesh_hashes.push(asset_hash)
+        b.sim.mesh_hashes.len().to_u32()
+    }
+    fn mesh_draw_instanced(mesh_id: u32, instances: [marrow.MeshInstance]) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let copied: Vec<marrow.MeshInstance> = Vec.with_capacity<marrow.MeshInstance>(instances.len())
+        let i: u64 = 0u64
+        while i < instances.len() {
+            copied.push(instances[i])
+            i += 1u64
+        }
+        b.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id, instances: move copied })
+    }
+    fn line_draw(segments: [marrow.BeamSegment], additive: bool) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let copied: Vec<marrow.BeamSegment> = Vec.with_capacity<marrow.BeamSegment>(segments.len())
+        let i: u64 = 0u64
+        while i < segments.len() {
+            copied.push(segments[i])
+            i += 1u64
+        }
+        b.sim.beam_draws.push(marrow.BeamDrawCall { segments: move copied, additive })
+    }
+    fn mark_chunk_dirty(dim: i32, x: i32, y: i32, z: i32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.sim.dirty_chunks.push((dim, x, y, z))
+        b.out_flags = b.out_flags | wire.OUT_DIRTY_CHUNKS
+        let ring: u64 = b.cmd_ring_addr
+        if ring != 0u64 {
+            let payload: [u8; 16] = [0u8; 16]
+            wire.put_i32_le(mut payload, 0u64, dim)
+            wire.put_i32_le(mut payload, 4u64, x)
+            wire.put_i32_le(mut payload, 8u64, y)
+            wire.put_i32_le(mut payload, 12u64, z)
+            let _ok: bool = raw_cmd_push(ring, wire.CMD_DIRTY_CHUNK, 0u16, payload)
+        }
+    }
+    fn register_material_hint(target_hash: u64, hint: marrow.MaterialHint) -> u16 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        if target_hash == 0u64 {
+            return 0u16
+        }
+        let i: u64 = 0u64
+        while i < b.sim.material_hints.len() {
+            if b.sim.material_hints[i].0 == target_hash {
+                b.sim.material_hints[i] = (target_hash, hint)
+                return (i + 1u64).to_u16()
+            }
+            i += 1u64
+        }
+        if b.sim.material_hints.len() >= RT_MAT_LUT_CAP {
+            return 0u16
+        }
+        b.sim.material_hints.push((target_hash, hint))
+        b.sim.material_hints.len().to_u16()
     }
 }
