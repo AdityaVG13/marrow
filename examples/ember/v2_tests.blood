@@ -4746,3 +4746,369 @@ test "ember_v2_fuel_slot_rejects_non_fuel_on_return_click_and_combustion" {
     assert EmberForge.energy_stored(f) == FORGE_ENERGY_PER_TICK
 }
 
+@derive(Copy)
+priv struct V2tTexGate {
+    pub reject_upload: bool = false
+    pub reject_mesh_upload: bool = false
+    pub upload_calls: u32 = 0u32
+    pub bind_calls: u32 = 0u32
+    pub delete_calls: u32 = 0u32
+    pub last_width: u32 = 0u32
+    pub last_height: u32 = 0u32
+    pub last_flags: u32 = 0u32
+}
+
+priv layer V2tCountingGpu(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    gate: std.sync.Shared<std.sync.Mutex<V2tTexGate>>,
+): marrow.GpuV2 {
+    fn mesh_register(asset_hash: u64) -> u32 {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.mesh_register(asset_hash) }
+    }
+    fn mesh_draw_instanced(mesh_id: u32, instances: [marrow.MeshInstance]) {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.mesh_draw_instanced(mesh_id, instances) }
+    }
+    fn bones_upload(first_bone: u16, mats_3x4: [f32]) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.bones_upload(first_bone, mats_3x4) }
+    }
+    fn particles_draw(blend: u8, instances_32b: [u8]) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.particles_draw(blend, instances_32b) }
+    }
+    fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.set_camera(active, x, y, z, yaw, pitch) }
+    }
+    fn set_fov(scale: f32) {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.set_fov(scale) }
+    }
+    fn tex_destroy(tex_id: u32) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.tex_destroy(tex_id) }
+    }
+    fn line_draw(segments: [marrow.BeamSegment], additive: bool) {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.line_draw(segments, additive) }
+    }
+    fn beam_draw(segments: [marrow.BeamSegment], additive: bool) {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.beam_draw(segments, additive) }
+    }
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], flags: u32) -> u32 {
+        let reject: bool = std.sync.Shared.with_mutex<V2tTexGate, bool>(gate, |mut g: V2tTexGate| -> bool {
+            g.reject_mesh_upload
+        })
+        if reject {
+            return 0u32
+        }
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.mesh_upload_v32(asset_hash, verts_32b, indices, flags) }
+    }
+    fn mesh_unregister(mesh_id: u32) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.mesh_unregister(mesh_id) }
+    }
+    fn texture_upload_rgba8(width: u32, height: u32, rgba: [u8], flags: u32) -> u32 {
+        let reject: bool = std.sync.Shared.with_mutex<V2tTexGate, bool>(gate, |mut g: V2tTexGate| -> bool {
+            g.upload_calls += 1u32
+            g.last_width = width
+            g.last_height = height
+            g.last_flags = flags
+            g.reject_upload
+        })
+        if reject {
+            return 0u32
+        }
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.texture_upload_rgba8(width, height, rgba, flags) }
+    }
+    fn mesh_set_texture(mesh_id: u32, tex_id: u32) -> bool {
+        std.sync.Shared.with_mutex<V2tTexGate, ()>(gate, |mut g: V2tTexGate| {
+            g.bind_calls += 1u32
+        })
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.mesh_set_texture(mesh_id, tex_id) }
+    }
+    fn texture_delete(tex_id: u32) -> bool {
+        std.sync.Shared.with_mutex<V2tTexGate, ()>(gate, |mut g: V2tTexGate| {
+            g.delete_calls += 1u32
+        })
+        provide { marrow.SimHostV2(s) } { marrow.GpuV2.texture_delete(tex_id) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_ensure_palette_tex(mut b: EmberLiveBox) -> u32 needs { marrow.GpuV2 } {
+    ehk_ensure_palette_tex(mut b)
+}
+
+priv fn v2t_read_box_palette_tex() -> u32 needs { marrow.Core } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            let tid: u32 = box_val.palette_tex_id
+            ehk_release_live_box(handle, persisted, move box_val)
+            tid
+        }
+        _ => 0u32,
+    }
+}
+
+priv fn v2t_box_verts_use_palette_col(verts: [u8], first_vert: u64, count: u64, pal_idx: u8) -> bool {
+    let (eu, ev): (f32, f32) = eds_palette_uv(pal_idx)
+    let want_u: u16 = std.f32.floor(eu * 65535.0f32 + 0.5f32).to_u16()
+    let want_v: u16 = std.f32.floor(ev * 65535.0f32 + 0.5f32).to_u16()
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = (first_vert + i) * wire.MESH_VERTEX_BYTES
+        let u: u16 = wire.get_u16_le(verts, base + 20u64)
+        let v: u16 = wire.get_u16_le(verts, base + 22u64)
+        if u != want_u || v != want_v {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn v2t_tex_gate_counts(
+    gate: std.sync.Shared<std.sync.Mutex<V2tTexGate>>,
+) -> (u32, u32, u32) {
+    std.sync.Shared.with_mutex<V2tTexGate, (u32, u32, u32)>(gate, |mut g: V2tTexGate| -> (u32, u32, u32) {
+        (g.upload_calls, g.bind_calls, g.delete_calls)
+    })
+}
+
+test "ember_v2_palette_atlas_upload_bind_world_load_and_shutdown" {
+    // Verify forge and pedestal meshes sample exact demo_palette_atlas_rgba8 texel centers.
+    let fm: mesh.Vertex32Builder = build_ember_forge_mesh_v32()
+    assert fm.vertex_count() == 96u64 && fm.index_count() == 144u64
+    assert v2t_box_verts_use_palette_col(fm.verts.view_of(), 0u64, 48u64, EDS_PAL_BASALT)
+    assert v2t_box_verts_use_palette_col(fm.verts.view_of(), 48u64, 24u64, EDS_PAL_ORANGE)
+    assert v2t_box_verts_use_palette_col(fm.verts.view_of(), 72u64, 24u64, EDS_PAL_OBSIDIAN)
+    let pm: mesh.Vertex32Builder = build_ember_pedestal_mesh_v32()
+    assert pm.vertex_count() == 72u64 && pm.index_count() == 108u64
+    assert v2t_box_verts_use_palette_col(pm.verts.view_of(), 0u64, 48u64, EDS_PAL_BASALT)
+    assert v2t_box_verts_use_palette_col(pm.verts.view_of(), 48u64, 24u64, EDS_PAL_OBSIDIAN)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    let gate: std.sync.Shared<std.sync.Mutex<V2tTexGate>> = std.sync.Shared.new_mutex<V2tTexGate>(V2tTexGate {})
+    defer std.sync.Shared.release_mutex(move gate)
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 65.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    }
+    marrow.sim_set_camera_pose(sim, cam)
+
+    // Lazy upload: on_init leaves the palette texture unset.
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            on_init()
+        }
+        assert v2t_read_box_palette_tex() == 0u32
+    }
+    assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    let (up0, bn0, dl0): (u32, u32, u32) = v2t_tex_gate_counts(gate)
+    assert up0 == 0u32 && bn0 == 0u32 && dl0 == 0u32
+
+    // First render uploads forge + pedestal and uploads the 8x1 palette atlas once (flags 0).
+    let (forge_mid, ped_mid, tex_id): (u32, u32, u32) = provide { marrow.SimHostV2(sim) } {
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            assert on_world_render_instanced() == 0u32
+        }
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        (snap.forge_mesh_id, snap.pedestal_mesh_id, v2t_read_box_palette_tex())
+    }
+    assert forge_mid != 0u32 && ped_mid != 0u32 && tex_id != 0u32
+    assert marrow.sim_live_custom_tex_count(sim) == 1u32
+    assert marrow.sim_mesh_texture(sim, forge_mid) == tex_id
+    assert marrow.sim_mesh_texture(sim, ped_mid) == tex_id
+    let (up1, bn1, dl1): (u32, u32, u32) = v2t_tex_gate_counts(gate)
+    assert up1 == 1u32 && bn1 == 2u32 && dl1 == 0u32
+    let (lw, lh, lf): (u32, u32, u32) = std.sync.Shared.with_mutex<V2tTexGate, (u32, u32, u32)>(gate, |mut g: V2tTexGate| -> (u32, u32, u32) {
+        (g.last_width, g.last_height, g.last_flags)
+    })
+    assert lw == 8u32 && lh == 1u32 && lf == 0u32
+
+    let want_pal: Vec<u8> = demo_palette_atlas_rgba8()
+    let tex_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+        st.textures.len() == 1u64
+            && st.textures[0u64].id == tex_id
+            && st.textures[0u64].width == DEMO_PALETTE_WIDTH
+            && st.textures[0u64].height == DEMO_PALETTE_HEIGHT
+            && st.textures[0u64].format == marrow.TEX_FMT_RGBA8
+            && st.textures[0u64].flags == 0u32
+            && st.textures[0u64].uploads == 1u32
+            && std.slice.eq<u8>(st.textures[0u64].pixels.view_of(), want_pal.view_of())
+    })
+    assert tex_ok
+
+    // Cached lookup and idle render allocate 0 heap bytes and never re-upload.
+    provide { marrow.SimHostV2(sim) } {
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                let cached: u32 = provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+                    v2t_budget_ensure_palette_tex(mut box_val)
+                }
+                assert cached == tex_id
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        assert v2t_budget_on_world_render_idle() == 0u32
+    }
+
+    // Relic mesh binds the same palette texture without re-uploading.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let _ = st.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            assert on_world_render_instanced() == 1u32
+        }
+    }
+    let relic_mid: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+        if st.mesh_draws.len() == 1u64 { st.mesh_draws[0u64].mesh_id } else { 0u32 }
+    })
+    assert relic_mid != 0u32
+    assert marrow.sim_mesh_texture(sim, relic_mid) == tex_id
+    assert marrow.sim_live_custom_tex_count(sim) == 1u32
+
+    // Cinder wisp mesh binds the same palette texture; relic is unregistered and detached.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let _ = st.config.insert(EMBER_SCENE_CFG_KEY.clone(), "wisp")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            assert on_world_render_instanced() == 1u32
+        }
+    }
+    let wisp_mid: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+        if st.mesh_draws.len() == 1u64 { st.mesh_draws[0u64].mesh_id } else { 0u32 }
+    })
+    assert wisp_mid != 0u32 && wisp_mid != relic_mid
+    assert marrow.sim_mesh_texture(sim, relic_mid) == 0u32
+    assert marrow.sim_mesh_texture(sim, wisp_mid) == tex_id
+    assert marrow.sim_live_custom_tex_count(sim) == 1u32
+    let (up2, bn2, dl2): (u32, u32, u32) = v2t_tex_gate_counts(gate)
+    assert up2 == 1u32 && bn2 == 4u32 && dl2 == 0u32
+
+    // Palette texture handle and mesh bindings survive on_world_load.
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_load()
+        assert v2t_read_box_palette_tex() == tex_id
+    }
+    assert marrow.sim_live_custom_tex_count(sim) == 1u32
+    assert marrow.sim_mesh_texture(sim, forge_mid) == tex_id
+    assert marrow.sim_mesh_texture(sim, ped_mid) == tex_id
+    assert marrow.sim_mesh_texture(sim, wisp_mid) == tex_id
+
+    // on_shutdown deletes the palette texture once; a repeat shutdown is a no-op.
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            on_shutdown()
+            on_shutdown()
+        }
+    }
+    assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    assert marrow.sim_mesh_texture(sim, forge_mid) == 0u32
+    assert marrow.sim_mesh_texture(sim, ped_mid) == 0u32
+    assert marrow.sim_mesh_texture(sim, wisp_mid) == 0u32
+    let (up3, bn3, dl3): (u32, u32, u32) = v2t_tex_gate_counts(gate)
+    assert up3 == 1u32 && bn3 == 4u32 && dl3 == 1u32
+}
+
+test "ember_v2_palette_atlas_zero_upload_retry_and_safe_shutdown" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    let gate: std.sync.Shared<std.sync.Mutex<V2tTexGate>> = std.sync.Shared.new_mutex<V2tTexGate>(V2tTexGate { reject_upload: true })
+    defer std.sync.Shared.release_mutex(move gate)
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 65.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    }
+    marrow.sim_set_camera_pose(sim, cam)
+
+    // When texture_upload_rgba8 returns 0, meshes stay valid and unbound with palette_tex_id == 0.
+    let (forge_mid, ped_mid): (u32, u32) = provide { marrow.SimHostV2(sim) } {
+        on_init()
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            assert on_world_render_instanced() == 0u32
+            assert v2t_budget_on_world_render_idle() == 0u32
+        }
+        assert v2t_read_box_palette_tex() == 0u32
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        (snap.forge_mesh_id, snap.pedestal_mesh_id)
+    }
+    assert forge_mid != 0u32 && ped_mid != 0u32
+    assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    assert marrow.sim_mesh_texture(sim, forge_mid) == 0u32
+    assert marrow.sim_mesh_texture(sim, ped_mid) == 0u32
+    let (up0, bn0, dl0): (u32, u32, u32) = v2t_tex_gate_counts(gate)
+    assert up0 == 2u32 && bn0 == 0u32 && dl0 == 0u32
+
+    // Once upload succeeds on the next mesh upload (relic), relic, forge, and pedestal all bind.
+    std.sync.Shared.with_mutex<V2tTexGate, ()>(gate, |mut g: V2tTexGate| {
+        g.reject_upload = false
+    })
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let _ = st.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic")
+    })
+    let tex_id: u32 = provide { marrow.SimHostV2(sim) } {
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            assert on_world_render_instanced() == 1u32
+        }
+        v2t_read_box_palette_tex()
+    }
+    let relic_mid: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+        if st.mesh_draws.len() == 1u64 { st.mesh_draws[0u64].mesh_id } else { 0u32 }
+    })
+    assert tex_id != 0u32 && relic_mid != 0u32
+    assert marrow.sim_live_custom_tex_count(sim) == 1u32
+    assert marrow.sim_mesh_texture(sim, relic_mid) == tex_id
+    assert marrow.sim_mesh_texture(sim, forge_mid) == tex_id
+    assert marrow.sim_mesh_texture(sim, ped_mid) == tex_id
+    let (up1, bn1, dl1): (u32, u32, u32) = v2t_tex_gate_counts(gate)
+    assert up1 == 3u32 && bn1 == 3u32 && dl1 == 0u32
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate) } {
+            on_shutdown()
+        }
+    }
+    assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    let (_, _, dl2): (u32, u32, u32) = v2t_tex_gate_counts(gate)
+    assert dl2 == 1u32
+
+    // Shutdown with palette_tex_id == 0 never calls texture_delete.
+    let gate_zero: std.sync.Shared<std.sync.Mutex<V2tTexGate>> = std.sync.Shared.new_mutex<V2tTexGate>(V2tTexGate { reject_upload: true })
+    defer std.sync.Shared.release_mutex(move gate_zero)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate_zero) } {
+            assert on_world_render_instanced() == 1u32
+            assert v2t_read_box_palette_tex() == 0u32
+            on_shutdown()
+        }
+    }
+    let (_, bn_z, dl_z): (u32, u32, u32) = v2t_tex_gate_counts(gate_zero)
+    assert bn_z == 0u32 && dl_z == 0u32
+
+    // Failed mesh uploads (mesh_id == 0) do not trigger texture_upload_rgba8.
+    let gate_nomesh: std.sync.Shared<std.sync.Mutex<V2tTexGate>> = std.sync.Shared.new_mutex<V2tTexGate>(V2tTexGate { reject_mesh_upload: true })
+    defer std.sync.Shared.release_mutex(move gate_nomesh)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        provide { marrow.GpuV2 = V2tCountingGpu(sim, gate_nomesh) } {
+            assert on_world_render_instanced() == 0u32
+            on_shutdown()
+        }
+    }
+    let (up_nm, bn_nm, dl_nm): (u32, u32, u32) = v2t_tex_gate_counts(gate_nomesh)
+    assert up_nm == 0u32 && bn_nm == 0u32 && dl_nm == 0u32
+}
+
