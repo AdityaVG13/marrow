@@ -740,12 +740,12 @@ public final class VirtualPackV2Test {
             "1.7.10 canonical pack.mcmeta"
         );
         checkStr(
-            "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"Marrow\"}}",
+            "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"min_format\":15,\"max_format\":99,\"description\":\"Marrow\"}}",
             vp21.getPackMcmeta(),
             "1.21.1 canonical pack.mcmeta"
         );
         checkStr(
-            "{\"pack\":{\"pack_format\":84,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"Marrow 26.1.2\"}}",
+            "{\"pack\":{\"pack_format\":84,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"min_format\":15,\"max_format\":99,\"description\":\"Marrow 26.1.2\"}}",
             vp26.getPackMcmeta(),
             "26.1.2 canonical pack.mcmeta"
         );
@@ -767,7 +767,7 @@ public final class VirtualPackV2Test {
         VfsSection customMeta = buildVfs(entry("pack.mcmeta", "{\"pack\":{\"pack_format\":34,\"description\":\"s1\"}}"));
         vp21.mountSlot(0, emptyMeta.vfs, emptyMeta.arena);
         checkStr(
-            "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"Marrow\"}}",
+            "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"min_format\":15,\"max_format\":99,\"description\":\"Marrow\"}}",
             vp21.getPackMcmeta(),
             "empty pack.mcmeta falls back to synthesized"
         );

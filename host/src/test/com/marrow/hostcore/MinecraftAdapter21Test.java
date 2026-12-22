@@ -6770,6 +6770,34 @@ public final class MinecraftAdapter21Test {
                 check(!ad.isMarrowScreenOpen(), "21 ClientLevel -> null clears marrowScreenOpen");
                 checkEq(grabsBeforeDisc, mc.mouseHandler.grabCalls, "21 disconnect to null level does not grab cursor");
                 checkEq(0, rt.hostFrame().getInt(HostAbi.HF_MC_SCREEN_OPEN), "21 HF_MC_SCREEN_OPEN == 0 after disconnect");
+
+                // 4. World switch transitions serverInstance and cleans up in onBeforeWorldLoad so world B spawn sections survive onWorldEvent.
+                Object srvA = new Object();
+                Object srvB = new Object();
+                Object srvC = new Object();
+                ad.onBeforeWorldLoad(srvA, HostAbi.MC_1_21_1);
+                check(ad.server() == srvA, "21 onBeforeWorldLoad sets initial serverInstance");
+                ad.onWorldEvent(25, srvA, HostAbi.MC_1_21_1);
+                OffHeapRegion ring = rt.chunkIngestRing();
+                check(ChunkIngestBridge.writeUniform(ring, 0, 1, 0, 1, 1, false, 1, 15, 0, null, null, null),
+                    "21 write stale world-A chunk record");
+                ad.onBeforeWorldLoad(srvB, HostAbi.MC_1_21_1);
+                check(ad.server() == srvB, "21 onBeforeWorldLoad advances serverInstance on switch");
+                check(ChunkIngestBridge.isEmpty(ring), "21 onBeforeWorldLoad discards stale world-A chunk record");
+                ad.onBeforeWorldLoad(null, HostAbi.MC_1_21_1);
+                check(ad.server() == srvB, "21 onBeforeWorldLoad(null) preserves serverInstance");
+                check(ChunkIngestBridge.writeUniform(ring, 0, 42, 0, 3, 1, false, 7, 15, 0, null, null, null),
+                    "21 write world-B spawn chunk record");
+                ad.onWorldEvent(25, srvB, HostAbi.MC_1_21_1);
+                check(!ChunkIngestBridge.isEmpty(ring), "21 onWorldEvent preserves world-B spawn chunk after onBeforeWorldLoad");
+                ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+                check(rt.readChunkSection(rec), "21 read surviving world-B spawn chunk");
+                checkEq(42, rec.sx, "21 surviving spawn chunk sx");
+                check(ChunkIngestBridge.writeUniform(ring, 0, 99, 0, 4, 1, false, 7, 15, 0, null, null, null),
+                    "21 write world-C spawn chunk record");
+                ad.onWorldEvent(25, srvC, HostAbi.MC_1_21_1);
+                check(ad.server() == srvC, "21 onWorldEvent updates serverInstance when onBeforeWorldLoad was skipped");
+                check(!ChunkIngestBridge.isEmpty(ring), "21 onWorldEvent does not wipe unread chunk when serverInstance changes");
             } finally {
                 if (ad != null) {
                     ad.uninstall();

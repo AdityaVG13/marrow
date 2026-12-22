@@ -2262,6 +2262,15 @@ public final class MinecraftAdapter21
 
     @Override
     public void onBeforeWorldLoad(Object server, int versionTag) {
+        Object prevServer = this.serverInstance;
+        if (server != null) {
+            if (prevServer != null && prevServer != server) {
+                clearPendingDrops();
+                clearComponentCaches();
+                runtime.onServerStop();
+            }
+            this.serverInstance = server;
+        }
         runtime.onBeforeWorldLoad();
         if (!runtime.isDedicatedServer()) {
             clearMarrowScreenOnWorldBoundary();
@@ -2271,16 +2280,7 @@ public final class MinecraftAdapter21
     @Override
     public void onWorldEvent(int hookBitIdx, Object server, int tag) {
         ensureServerRuntimeInit();
-        Object prevServer = this.serverInstance;
-        if (server != null) {
-            if (prevServer != null && prevServer != server) {
-                clearPendingDrops();
-                clearComponentCaches();
-                runtime.onServerStop();
-                if (!runtime.isDedicatedServer()) {
-                    clearMarrowScreenOnWorldBoundary();
-                }
-            }
+        if (server != null && this.serverInstance != server) {
             this.serverInstance = server;
         }
         Object srv = server != null ? server : this.serverInstance;

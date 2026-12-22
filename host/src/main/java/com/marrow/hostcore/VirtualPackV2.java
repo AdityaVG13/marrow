@@ -529,20 +529,24 @@ public final class VirtualPackV2 {
     /**
      * Builds the canonical synthesized {@code pack.mcmeta} JSON matching
      * {@code packages/core/pack/lib.blood}'s {@code pack_mcmeta_json}.
-     * Emits {@code supported_formats} ({@code 15..99}) for 1.21.1 and 26.1.2,
-     * and omits it for 1.7.10 where only {@code pack_format} and {@code description} apply.
+     * Emits {@code supported_formats} ({@code 15..99}) alongside {@code min_format} ({@code 15})
+     * and {@code max_format} ({@code 99}) for 1.21.1 and 26.1.2, and omits them for 1.7.10
+     * where only {@code pack_format} and {@code description} apply.
      */
     public static String synthesizePackMcmetaJson(int mcVersion, String description) {
         Objects.requireNonNull(description, "description");
         int fmt = packFormatForMc(mcVersion);
-        StringBuilder sb = new StringBuilder(128 + description.length());
+        StringBuilder sb = new StringBuilder(160 + description.length());
         sb.append("{\"pack\":{\"pack_format\":").append(fmt);
         if (mcVersion != HostAbi.MC_1_7_10) {
             sb.append(",\"supported_formats\":{\"min_inclusive\":")
                 .append(PACK_MCMETA_MIN_FORMAT)
                 .append(",\"max_inclusive\":")
                 .append(PACK_MCMETA_MAX_FORMAT)
-                .append('}');
+                .append("},\"min_format\":")
+                .append(PACK_MCMETA_MIN_FORMAT)
+                .append(",\"max_format\":")
+                .append(PACK_MCMETA_MAX_FORMAT);
         }
         sb.append(",\"description\":\"");
         appendJsonEscaped(sb, description);

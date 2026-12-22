@@ -15561,3 +15561,119 @@ test "bloodstream_gbuffer_active_and_stage_fbos_gate_pending_recompile_and_pack_
     }
 }
 
+test "query_shader_pack_meta_and_block_entity_lut_dispatch" {
+    assert QUERY_SHADER_PACK_META == 16u64
+    assert QUERY_SHADER_PACK_META_BYTES == 16u64
+    assert QUERY_SHADER_BLOCK_ENTITY_LUT == 17u64
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            rt_shutdown()
+            ensure_slots()
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_clr.bloodstream = bloodstream.BloodstreamState.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_clr)
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream = bloodstream.BloodstreamState.new()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            // Inactive / no pack: query 16 returns 16 zero bytes, query 17 returns 0.
+            assert rt_query(QUERY_SHADER_PACK_META, 0u64, 0u64, 0u64) == 16i64
+            let meta0: Vec<u8> = test_bytes_query(QUERY_SHADER_PACK_META, 0u64)
+            assert meta0.len() == 16u64 && v52_all_zero(meta0.view_of())
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 0i64
+
+            // Register 3 block states and verify size probe, short buffer, and copy.
+            let states: [str; 3] = [
+                "minecraft:air",
+                "minecraft:water[level=0]",
+                "minecraft:stone",
+            ]
+            let m_reg: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            bloodstream.bs_set_block_state_registry(mut m_reg.bloodstream, states)
+            std.hot.box_put<BuiltinMods>(mh, move m_reg)
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 6i64
+            let short_sentinel: [u8; 4] = [0xA5u8; 4]
+            let short_addr: u64 = test_alloc_copy(short_sentinel)
+            defer RtC.mrt_free(short_addr)
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, short_addr, 4u64) == 6i64
+            let short_after: [u8; 4] = [0u8; 4]
+            sys.SysC.msys_mem_copy(short_addr, mut short_after)
+            assert short_after[0u64] == 0xA5u8 && short_after[3u64] == 0xA5u8
+            let lut_zero: Vec<u8> = test_bytes_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64)
+            assert lut_zero.len() == 6u64 && v52_all_zero(lut_zero.view_of())
+
+            // Activate a directory shaderpack with block.properties mapping water and lava.
+            let dir: str = test_temp_subdir("bs-meta-lut")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sh_dir: str = path_join(dir, "shaders")
+            std.sys.Fs.make_dir_all(sh_dir)?
+            let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+            let fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+            std.sys.Fs.write_atomic(path_join(sh_dir, "block.properties"), "block.20000=minecraft:water\nblock.10068=minecraft:lava\n")?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.fsh"), fsh)?
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_gl: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            maybe_init_gl(mut c_gl, false)
+            assert c_gl.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c_gl)
+
+            let m_act: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let act = bloodstream.activate_shaderpack_path_gpu(
+                mut m_act.bloodstream,
+                "meta-lut-pack",
+                dir,
+                0i32,
+                bloodstream.ShaderPackOptions.new(),
+                bloodstream.CoreUpgradeConfig.default_330(),
+                128u32,
+                72u32,
+            )
+            assert act is .Ok(_)
+            bloodstream.bs_set_block_state_registry(mut m_act.bloodstream, states)
+            std.hot.box_put<BuiltinMods>(mh, move m_act)
+
+            let meta_on: Vec<u8> = test_bytes_query(QUERY_SHADER_PACK_META, 0u64)
+            assert meta_on.len() == 16u64
+            assert wire.get_i32_le(meta_on.view_of(), wire.SHADER_PACK_META_OFF_WATER_ENTITY_ID) == 20000i32
+            assert wire.get_i32_le(meta_on.view_of(), wire.SHADER_PACK_META_OFF_LAVA_ENTITY_ID) == 10068i32
+            assert wire.get_u32_le(meta_on.view_of(), wire.SHADER_PACK_META_OFF_BLOCK_RULE_COUNT) >= 2u32
+
+            let lut_on: Vec<u8> = test_bytes_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64)
+            assert lut_on.len() == 6u64
+            assert wire.get_u16_le(lut_on.view_of(), 0u64) == 0u16
+            assert wire.get_u16_le(lut_on.view_of(), 2u64) == 20000u16
+            assert wire.get_u16_le(lut_on.view_of(), 4u64) == 0u16
+
+            // Disabling slot 0 bloodstream zeros query 16 and returns 0 for query 17.
+            let c_dis: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_dis.agent.mod_enabled[0u64] = false
+            std.hot.box_put<RuntimeCore>(ch, move c_dis)
+            let meta_dis: Vec<u8> = test_bytes_query(QUERY_SHADER_PACK_META, 0u64)
+            assert meta_dis.len() == 16u64 && v52_all_zero(meta_dis.view_of())
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 0i64
+            let c_en: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_en.agent.mod_enabled[0u64] = true
+            std.hot.box_put<RuntimeCore>(ch, move c_en)
+        }
+    }
+}
+
