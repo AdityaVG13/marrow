@@ -658,3 +658,308 @@ test "eio_mod_hooks_host_slot_click_persists_and_enforces_reach" {
     assert st.world.machines.xp_points[sb_i] > 0i64
     assert st.player_xp_points + st.world.machines.xp_points[sb_i] == total_xp
 }
+
+/// Counts total items matching `key` across all `MACHINE_IN_STRIDE` input slots of machine `idx`.
+priv fn emh_test_count_machine_in(pool: MachinePool, idx: u64, key: resource.ResourceKey) -> i64 {
+    let sum: i64 = 0i64
+    let s: u64 = 0u64
+    while s < MACHINE_IN_STRIDE {
+        let stk: resource.ResourceStack = MachinePool.get_input(pool, idx, s)
+        if stk.key.bits == key.bits && stk.amount > 0i64 {
+            sum += stk.amount
+        }
+        s += 1u64
+    }
+    sum
+}
+
+test "eio_mod_hooks_factory_conduit_bridge_end_to_end_conservation" {
+    let st: EnderIoModState = EnderIoModState.new()
+    let dim: i32 = 0i32
+    assert st.conduits.use_8212_rates
+    assert st.world.machines.fuel_keys.len() == 0u64
+    st.recipes = build_enderio_core_recipes()
+
+    let k_coal: resource.ResourceKey = eio_canonical_item_key("minecraft", "coal")
+    let k_powder: resource.ResourceKey = eio_canonical_item_key("enderio", "powdered_coal")
+    let k_iron: resource.ResourceKey = eio_canonical_item_key("minecraft", "iron_ingot")
+    let k_obsidian: resource.ResourceKey = eio_canonical_item_key("minecraft", "obsidian")
+    let k_dark: resource.ResourceKey = eio_canonical_item_key("enderio", "dark_steel_ingot")
+    assert eio_item_key(ID_MC_COAL).bits == k_coal.bits
+
+    // Machines along z = 0:
+    // Stirling(0,64,0) -> Energy bus(0..6,64,1) -> SagMill(2,64,0), AlloySmelter(4,64,0), ImpulseHopper(6,64,0)
+    // SagMill(2,64,0) --[Item(3,64,0)]-- AlloySmelter(4,64,0) --[Item(5,64,0)]-- ImpulseHopper(6,64,0)
+    let stir: u64 = MachinePool.add(mut st.world.machines, .StirlingGenerator, CapacitorSlot.from_kind(.Basic), 0i32, 64i32, 0i32, dim)
+    let sag: u64 = MachinePool.add(mut st.world.machines, .SagMill, CapacitorSlot.from_kind(.Basic), 2i32, 64i32, 0i32, dim)
+    let alloy: u64 = MachinePool.add(mut st.world.machines, .AlloySmelter, CapacitorSlot.from_kind(.Basic), 4i32, 64i32, 0i32, dim)
+    MachinePool.set_alloy_mode(mut st.world.machines, alloy, .AlloysOnly)
+
+    let hop: ImpulseHopper = ImpulseHopper.new_at(dim, 6i32, 64i32, 0i32)
+    assert ImpulseHopper.set_ghost(mut hop, 0u64, k_dark, 2i64)
+    st.obelisks.hoppers.push(move hop)
+
+    // Load 1 fuel coal (NO manual fuel_keys!), 2 grind coal, 2 iron, and 2 obsidian.
+    assert MachinePool.insert_input(mut st.world.machines, stir, 0u64, k_coal, 1i64, false) == 1i64
+    assert MachinePool.insert_input(mut st.world.machines, sag, 0u64, k_coal, 2i64, false) == 2i64
+    assert MachinePool.insert_input(mut st.world.machines, alloy, 0u64, k_iron, 2i64, false) == 2i64
+    assert MachinePool.insert_input(mut st.world.machines, alloy, 2u64, k_obsidian, 2i64, false) == 2i64
+
+    // Basic energy conduit bus along (0..=6, 64, 1) with round-robin extraction from Stirling.
+    let bx: i32 = 0i32
+    while bx <= 6i32 {
+        let p: u64 = graph.pack_pos(bx, 64i32, 1i32)
+        assert ConduitWorld.add_conduit(mut st.conduits, dim, p, COND_ENERGY, COND_TIER_BASIC) is .Some(_)
+        bx += 1i32
+    }
+    let .Some(eb0) = ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(0i32, 64i32, 1i32)) else { assert false; return }
+    let .Some(eb2) = ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(2i32, 64i32, 1i32)) else { assert false; return }
+    let .Some(eb4) = ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(4i32, 64i32, 1i32)) else { assert false; return }
+    let .Some(eb6) = ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(6i32, 64i32, 1i32)) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut st.conduits, eb0, endpoint_new(eb0, FACE_NORTH, COND_ENERGY, EP_MODE_OUT, 0u8, 0i16, EP_FLAG_RR, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint(mut st.conduits, eb2, endpoint_new(eb2, FACE_NORTH, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint(mut st.conduits, eb4, endpoint_new(eb4, FACE_NORTH, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint(mut st.conduits, eb6, endpoint_new(eb6, FACE_NORTH, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32))
+
+    // Item conduit 1: SagMill(2,64,0) -> AlloySmelter(4,64,0) via (3,64,0).
+    let .Some(ib1) = ConduitWorld.add_conduit(mut st.conduits, dim, graph.pack_pos(3i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut st.conduits, ib1, endpoint_new(ib1, FACE_WEST, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint(mut st.conduits, ib1, endpoint_new(ib1, FACE_EAST, COND_ITEM, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32))
+
+    // Item conduit 2: AlloySmelter(4,64,0) -> ImpulseHopper(6,64,0) via (5,64,0).
+    let .Some(ib2) = ConduitWorld.add_conduit(mut st.conduits, dim, graph.pack_pos(5i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut st.conduits, ib2, endpoint_new(ib2, FACE_WEST, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint(mut st.conduits, ib2, endpoint_new(ib2, FACE_EAST, COND_ITEM, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32))
+
+    // Tick through the entire 1,600-tick coal burn checking exact FE and item conservation every tick.
+    let t: u64 = 0u64
+    while t < 1_600u64 {
+        eio_step_server_tick(mut st)
+        t += 1u64
+
+        let fuel_coal: i64 = emh_test_count_machine_in(st.world.machines, stir, k_coal)
+        let sag_coal: i64 = emh_test_count_machine_in(st.world.machines, sag, k_coal)
+        let powder_total: i64 = MachinePool.count_output(st.world.machines, sag, k_powder)
+            + emh_test_count_machine_in(st.world.machines, alloy, k_powder)
+        let iron_total: i64 = emh_test_count_machine_in(st.world.machines, alloy, k_iron)
+        let obsidian_total: i64 = emh_test_count_machine_in(st.world.machines, alloy, k_obsidian)
+        let dark_hop_in: i64 = resource.Inventory.count_of(st.obelisks.hoppers[0u64].input, k_dark, false)
+        let dark_hop_out: i64 = resource.Inventory.count_of(st.obelisks.hoppers[0u64].output, k_dark, false)
+        let dark_total: i64 = MachinePool.count_output(st.world.machines, alloy, k_dark) + dark_hop_in + dark_hop_out
+
+        // Exact item conservation (0 dupes, 0 voids).
+        assert fuel_coal == 0i64
+        assert iron_total + dark_total == 2i64
+        assert obsidian_total + dark_total == 2i64
+        assert sag_coal + powder_total + dark_total == 2i64
+
+        // Exact FE conservation across generation, storage, active progress, crafts, and hopper batching.
+        let fe_generated: i64 = 64_000i64 - st.world.machines.burn_left[stir].to_i64() * 40i64
+        let stored_fe: i64 = st.world.machines.energy[stir]
+            + st.world.machines.energy[sag]
+            + st.world.machines.energy[alloy]
+            + st.obelisks.hoppers[0u64].energy
+            + ConduitWorld.total_bundle_energy(st.conduits)
+        let sag_done: i64 = powder_total + dark_total
+        let hop_done: i64 = dark_hop_out / 2i64
+        let in_flight_fe: i64 = st.world.machines.progress[sag].to_i64() * 40i64
+            + st.world.machines.progress[alloy].to_i64() * 40i64
+        let consumed_fe: i64 = sag_done * 1_600i64
+            + dark_total * 6_400i64
+            + hop_done * IMPULSE_HOPPER_DEFAULT_FE_PER_BATCH
+        assert stored_fe + consumed_fe + in_flight_fe == fe_generated
+    }
+
+    assert st.world.machines.fuel_keys.len() == 0u64
+    assert st.world.machines.burn_max[stir] == 1_600i32
+    assert st.world.machines.burn_left[stir] == 0i32
+    assert emh_test_count_machine_in(st.world.machines, sag, k_coal) == 0i64
+    assert MachinePool.count_output(st.world.machines, sag, k_powder) == 0i64
+    assert emh_test_count_machine_in(st.world.machines, alloy, k_powder) == 0i64
+    assert emh_test_count_machine_in(st.world.machines, alloy, k_iron) == 0i64
+    assert emh_test_count_machine_in(st.world.machines, alloy, k_obsidian) == 0i64
+    assert MachinePool.count_output(st.world.machines, alloy, k_dark) == 0i64
+    assert resource.Inventory.count_of(st.obelisks.hoppers[0u64].input, k_dark, false) == 0i64
+    let shipped: resource.ResourceStack = ImpulseHopper.extract_output(mut st.obelisks.hoppers[0u64], 0u64, 64i64, false)
+    assert shipped.key.bits == k_dark.bits && shipped.amount == 2i64
+
+    let final_stored: i64 = st.world.machines.energy[stir]
+        + st.world.machines.energy[sag]
+        + st.world.machines.energy[alloy]
+        + st.obelisks.hoppers[0u64].energy
+        + ConduitWorld.total_bundle_energy(st.conduits)
+    assert final_stored + 16_160i64 == 64_000i64
+}
+
+test "eio_mod_hooks_auto_io_8212_rates_and_no_double_transfer" {
+    let st: EnderIoModState = EnderIoModState.new()
+    let dim: i32 = 0i32
+    assert st.conduits.use_8212_rates
+
+    // Adjacent machine auto-I/O: items (Push) and fluid (Pull).
+    let a: u64 = MachinePool.add(mut st.world.machines, .AlloySmelter, CapacitorSlot.from_kind(.Basic), 0i32, 64i32, 0i32, dim)
+    let b: u64 = MachinePool.add(mut st.world.machines, .AlloySmelter, CapacitorSlot.from_kind(.Basic), 1i32, 64i32, 0i32, dim)
+    let k_iron: resource.ResourceKey = eio_canonical_item_key("minecraft", "iron_ingot")
+    assert insert_into_machine_out(mut st.world.machines, a, k_iron, 16i64) == 16i64
+    MachinePool.set_face_io(mut st.world.machines, a, FACE_EAST, .Push)
+
+    let t1: u64 = MachinePool.add_fluid_tank(mut st.world.machines, false, 10i32, 64i32, 0i32, dim)
+    let t2: u64 = MachinePool.add_fluid_tank(mut st.world.machines, false, 11i32, 64i32, 0i32, dim)
+    assert MachinePool.tank_fill(mut st.world.machines, t1, eio_canonical_fluid_key("minecraft", "water"), 2_000i64, false) == 2_000i64
+    MachinePool.set_face_io(mut st.world.machines, t2, FACE_WEST, .Pull)
+
+    // Energy conduit via `set_endpoint` (no manual target) from Stirling(0,64,5) to CapBank(3,64,5).
+    // Machine `a` (index 0) and `b` (index 1) must NOT receive misrouted FE from default `bundle_idx` targets.
+    let stir: u64 = MachinePool.add(mut st.world.machines, .StirlingGenerator, CapacitorSlot.from_kind(.Basic), 0i32, 64i32, 5i32, dim)
+    st.world.machines.energy[stir] = 20_000i64
+    let .Some(cb_idx) = CapacitorBankPool.place_at(mut st.world.banks, world_pool.DimPos.new(dim, 3i32, 64i32, 5i32), .Vibrant, 0i64) else {
+        assert false; return
+    }
+    let .Some(b0) = ConduitWorld.add_conduit(mut st.conduits, dim, graph.pack_pos(1i32, 64i32, 5i32), COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    let .Some(b1) = ConduitWorld.add_conduit(mut st.conduits, dim, graph.pack_pos(2i32, 64i32, 5i32), COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut st.conduits, b0, endpoint_new(b0, FACE_WEST, COND_ENERGY, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint(mut st.conduits, b1, endpoint_new(b1, FACE_EAST, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32))
+
+    // Tick 1 with legacy rates: strictly 640 FE/t (no 2x double-transfer, no misroute), plus auto-I/O.
+    ConduitWorld.set_use_8212_rates(mut st.conduits, false)
+    eio_step_server_tick(mut st)
+    assert st.world.machines.energy[stir] == 19_360i64
+    assert CapacitorBankPool.total_energy(st.world.banks) == 640i64
+    assert st.world.machines.energy[a] == 0i64 && st.world.machines.energy[b] == 0i64
+    assert MachinePool.count_output(st.world.machines, a, k_iron) == 0i64
+    assert emh_test_count_machine_in(st.world.machines, b, k_iron) == 16i64
+    assert st.world.machines.fluid_amount[t1] == 1_000i64
+    assert st.world.machines.fluid_amount[t2] == 1_000i64
+    assert st.world.banks.clusters[cb_idx].tick_in == 0i64
+    assert st.world.banks.clusters[cb_idx].avg_in_fe_t == 640i64
+
+    // Re-enable 8.2.12 rates via `eio_enable_8212_rates` and advance through `eio_step_server_tick_with_vacuums_27`.
+    eio_enable_8212_rates(mut st)
+    assert st.conduits.use_8212_rates
+    let grid: ai.SpatialGrid3D = ai.SpatialGrid3D.new(4.0f64)
+    let world: ai.EntityWorld = ai.EntityWorld.new(4u64)
+    let empty_keys: [u64; 0] = []
+    let empty_amts: [i64; 0] = []
+    let collected: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+    let vac_store: Vec<EioVacuumStorageEntry> = Vec.new<EioVacuumStorageEntry>()
+    let got_v: u32 = eio_step_server_tick_with_vacuums_27(mut st, grid, world, empty_keys, empty_amts, mut collected, mut vac_store)
+    assert got_v == 0u32
+    assert st.world.machines.energy[stir] == 11_360i64
+    assert CapacitorBankPool.total_energy(st.world.banks) == 8_640i64
+    assert st.world.machines.energy[a] == 0i64 && st.world.machines.energy[b] == 0i64
+    assert st.world.machines.fluid_amount[t1] == 0i64
+    assert st.world.machines.fluid_amount[t2] == 2_000i64
+    assert st.world.banks.clusters[cb_idx].tick_in == 0i64
+    assert st.world.banks.clusters[cb_idx].avg_in_fe_t == 4_320i64
+}
+
+test "eio_mod_hooks_load_clot_installs_tags_and_sag_bonus_modes" {
+    let tag_pearls: u64 = content.id_hash_full("c:ender_pearls")
+    let mem_pearl: u64 = content.id_hash_full("minecraft:ender_pearl")
+    let tag_coals: u64 = content.id_hash_full("minecraft:coals")
+    let mem_coal: u64 = content.id_hash_full("minecraft:coal")
+
+    let mw: prim.ByteWriter = prim.ByteWriter.with_capacity(96u64)
+    mw.push_u32_le(0x4741544Du32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(2u32)
+    mw.push_u32_le(2u32)
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(0u32)
+    mw.push_u64_le(tag_pearls)
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(1u32)
+    mw.push_u64_le(tag_coals)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32)
+    mw.push_u64_le(mem_pearl)
+    mw.push_u64_le(mem_coal)
+    let mtag: Vec<u8> = mw.into_vec()
+    assert eio_mtag_tag_count(mtag.view_of()) == 2u32
+
+    let comp: datapack.RecipeCompiler = datapack.RecipeCompiler.new(prim.MC_CODE_1_21_1)
+    let mods: [u64; 0] = []
+    let empty_mtag: [u8; 0] = []
+    let warns: Vec<str> = Vec.new<str>()
+    let j_pearl: str = "{\"type\":\"enderio:sag_milling\",\"energy\":400,\"bonus\":\"none\",\"input\":{\"tag\":\"c:ender_pearls\"},\"outputs\":[{\"item\":{\"id\":\"enderio:powdered_ender_pearl\",\"count\":9}}]}"
+    let j_coal: str = "{\"type\":\"enderio:sag_milling\",\"energy\":400,\"bonus\":\"chance_only\",\"input\":{\"tag\":\"minecraft:coals\"},\"outputs\":[{\"item\":{\"id\":\"enderio:powdered_coal\",\"count\":1}}]}"
+    assert datapack.RecipeCompiler.add_json(mut comp, "enderio:sag_milling/ender_pearl", j_pearl, mods, empty_mtag, mut warns)
+    assert datapack.RecipeCompiler.add_json(mut comp, "enderio:sag_milling/coal_chance", j_coal, mods, empty_mtag, mut warns)
+    let mrcp: Vec<u8> = datapack.RecipeCompiler.finish(move comp)
+
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mtag.view_of())
+    cb.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, mrcp.view_of())
+    let clot_raw: Vec<u8> = cb.finish()
+
+    let st: EnderIoModState = EnderIoModState.new()
+    assert !st.world.machines.has_tags
+    let (loaded, tables): (u32, EioRecipeTables) = eio_load_clot_recipes_into_state(mut st, clot_raw.view_of())
+    assert loaded == 2u32
+    assert st.world.machines.has_tags
+    assert craft.TagStore.has(tables.tags, tag_pearls, mem_pearl)
+    assert craft.TagStore.has(tables.tags, tag_coals, mem_coal)
+    assert tables.sag_meta.len() == 2u64
+
+    let h_pearl: u64 = content.id_hash_full("enderio:sag_milling/ender_pearl")
+    let h_coal: u64 = content.id_hash_full("enderio:sag_milling/coal_chance")
+    let pearl_rid: u32 = 0u32
+    let coal_rid: u32 = 0u32
+    let si: u64 = 0u64
+    while si < tables.sag_meta.len() {
+        if tables.sag_meta[si].recipe_hash == h_pearl {
+            pearl_rid = tables.sag_meta[si].recipe_id
+        } else if tables.sag_meta[si].recipe_hash == h_coal {
+            coal_rid = tables.sag_meta[si].recipe_id
+        }
+        si += 1u64
+    }
+    assert pearl_rid != 0u32 && coal_rid != 0u32
+    assert MachinePool.get_sag_bonus_mode(st.world.machines, pearl_rid) == .None
+    assert MachinePool.get_sag_bonus_mode(st.world.machines, coal_rid) == .ChanceOnly
+
+    // Tag-based Ender Pearl recipe executes immediately via `eio_step_server_tick` with 0 bonus dupe and 0 ball wear.
+    let sag: u64 = MachinePool.add(mut st.world.machines, .SagMill, CapacitorSlot.from_kind(.Basic), 0i32, 64i32, 0i32, 0i32)
+    st.world.machines.energy[sag] = 10_000i64
+    let ball: GrindingBall = GrindingBall.dark_steel()
+    let ball_dur: i32 = ball.durability
+    st.world.machines.ball[sag] = ball
+    let k_pearl: resource.ResourceKey = eio_canonical_item_key("minecraft", "ender_pearl")
+    let k_pearl_dust: resource.ResourceKey = eio_canonical_item_key("enderio", "powdered_ender_pearl")
+    assert MachinePool.insert_input(mut st.world.machines, sag, 0u64, k_pearl, 1i64, false) == 1i64
+
+    let t: u32 = 0u32
+    while t < 15u32 {
+        eio_step_server_tick(mut st)
+        t += 1u32
+    }
+    assert MachinePool.count_output(st.world.machines, sag, k_pearl_dust) == 9i64
+    assert st.world.machines.ball[sag].durability == ball_dur
+
+    // Invalid `.clot` leaves loaded recipes and tags untouched.
+    let bad: [u8; 4] = [0u8; 4]
+    let (bad_n, _): (u32, EioRecipeTables) = eio_load_clot_recipes_into_state(mut st, bad)
+    assert bad_n == 0u32
+    assert st.world.machines.has_tags
+    assert MachinePool.get_sag_bonus_mode(st.world.machines, pearl_rid) == .None
+
+    // Reloading a `.clot` without `.None` clears stale `EioSagBonusMode` overrides and resets `has_tags`.
+    let comp2: datapack.RecipeCompiler = datapack.RecipeCompiler.new(prim.MC_CODE_1_21_1)
+    let j_plain: str = "{\"type\":\"enderio:sag_milling\",\"energy\":400,\"bonus\":\"multiply_output\",\"input\":{\"item\":\"minecraft:coal\"},\"outputs\":[{\"item\":{\"id\":\"enderio:powdered_coal\",\"count\":1}}]}"
+    assert datapack.RecipeCompiler.add_json(mut comp2, "enderio:sag_milling/plain", j_plain, mods, empty_mtag, mut warns)
+    let mrcp2: Vec<u8> = datapack.RecipeCompiler.finish(move comp2)
+    let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb2.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, mrcp2.view_of())
+    let clot2: Vec<u8> = cb2.finish()
+    let (loaded2, _): (u32, EioRecipeTables) = eio_load_clot_recipes_into_state(mut st, clot2.view_of())
+    assert loaded2 == 1u32
+    assert !st.world.machines.has_tags
+    assert MachinePool.get_sag_bonus_mode(st.world.machines, pearl_rid) == .MultiplyOutput
+    assert MachinePool.get_sag_bonus_mode(st.world.machines, coal_rid) == .MultiplyOutput
+}

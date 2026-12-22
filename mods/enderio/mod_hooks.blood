@@ -221,11 +221,11 @@ priv fn emh_zero_tx_stats() -> TransceiverTickStats {
     }
 }
 
-/// Creates an empty `EnderIoModState` with no open screen and all Yeta layers visible.
+/// Creates an empty `EnderIoModState` with 8.2.12 conduit rates, no open screen, and all Yeta layers visible.
 pub fn EnderIoModState.new() -> EnderIoModState {
     EnderIoModState {
         world: EnderIoWorld.new(EMH_DEFAULT_MACHINE_CAP, EMH_DEFAULT_BANK_CAP),
-        conduits: ConduitWorld.new(EMH_DEFAULT_CONDUIT_CAP),
+        conduits: ConduitWorld.new_8212(EMH_DEFAULT_CONDUIT_CAP),
         obelisks: ObeliskState {
             obelisks: Vec.new<Obelisk>(),
             hoppers: Vec.new<ImpulseHopper>(),
@@ -436,18 +436,79 @@ pub fn eio_step_yeta_mask(mask: u8, reverse: bool) -> u8 {
     }
 }
 
+/// Enables upstream Ender IO 8.2.12 conduit transfer rates (`8k/48k/192k` FE/t,
+/// `200/1k/8k` mB/t, and `32/64/64` items per cycle) on `st.conduits`.
+pub fn eio_enable_8212_rates(mut st: EnderIoModState) {
+    ConduitWorld.set_use_8212_rates(mut st.conduits, true)
+}
+
+/// Returns `true` when the neighbor block faced by `ep` resolves to a coordinate-backed
+/// `MachinePool`, `CapacitorBankPool`, `Obelisk`, or `ImpulseHopper` bridged by
+/// `eio_step_conduit_machine_bridge`.
+priv fn emh_has_bridge_target(st: EnderIoModState, ep: FaceConduitEndpoint) -> bool {
+    let bu: u64 = ep.bundle_idx.to_u64()
+    if bu >= st.conduits.bundles.len() {
+        return false
+    }
+    let b: ConduitBundle = st.conduits.bundles[bu]
+    let np: u64 = graph.offset_pos(b.pos, ep.face)
+    let (nx, ny, nz): (i32, i32, i32) = graph.unpack_pos(np)
+    if MachinePool.index_at(st.world.machines, b.dim, nx, ny, nz) is .Some(_) {
+        return true
+    }
+    let dp: world_pool.DimPos = world_pool.DimPos.new(b.dim, nx, ny, nz)
+    if CapacitorBankPool.cluster_index_at(st.world.banks, dp).is_some() {
+        return true
+    }
+    let oi: u64 = 0u64
+    while oi < st.obelisks.obelisks.len() {
+        let ob: Obelisk = st.obelisks.obelisks[oi]
+        if ob.dim == b.dim && ob.x == nx && ob.y == ny && ob.z == nz {
+            return true
+        }
+        oi += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < st.obelisks.hoppers.len() {
+        if st.obelisks.hoppers[hi].has_pos
+            && st.obelisks.hoppers[hi].dim == b.dim
+            && st.obelisks.hoppers[hi].x == nx
+            && st.obelisks.hoppers[hi].y == ny
+            && st.obelisks.hoppers[hi].z == nz
+        {
+            return true
+        }
+        hi += 1u64
+    }
+    if world_pool.WorldPool.get_at(st.world.spatial, dp) is .Some(wh) {
+        if world_pool.WorldPool.dense_of(st.world.spatial, wh) is .Some(d) {
+            let du: u64 = d.to_u64()
+            if du < st.world.spatial.dense_kind.len()
+                && st.world.spatial.dense_kind[du] == EIO_SPATIAL_IMPULSE_HOPPER
+                && du < st.world.spatial_sub_idx.len()
+                && st.world.spatial_sub_idx[du].to_u64() < st.obelisks.hoppers.len()
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Advances all Ender IO server subsystems by one deterministic tick:
 /// 1. Increments `st.tick` and syncs `st.env.tick`.
-/// 2. Steps all machines (`step_machines`) and finalizes capacitor bank rolling averages.
-/// 3. Rebuilds dirty conduit topology and ticks redstone, energy, item, and fluid transfers.
-/// 4. Deducts upkeep on active obelisks and steps impulse hoppers.
+/// 2. Steps all machines (`step_machines`) and active per-face machine auto-I/O (`step_machine_auto_io`).
+/// 3. Rebuilds dirty conduit topology, evaluates redstone, ticks legacy/external conduit transfers,
+///    and bridges coordinate-backed endpoints (`eio_step_conduit_machine_bridge`) for energy,
+///    items, and fluids without double-transferring bridged energy endpoints.
+/// 4. Finalizes capacitor bank rolling averages, deducts obelisk upkeep, and steps impulse hoppers.
 /// 5. Steps the dimensional transceiver network and records `st.last_transceiver_stats`.
 pub fn eio_step_server_tick(mut st: EnderIoModState) {
     st.tick += 1u64
     st.env.tick = st.tick
 
     step_machines(mut st.world.machines, st.recipes, st.env, mut st.rng)
-    CapacitorBankPool.end_tick_all(mut st.world.banks)
+    let _: MachineAutoIoStats = step_machine_auto_io(mut st.world.machines)
 
     if st.conduits.dirty {
         let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
@@ -456,12 +517,49 @@ pub fn eio_step_server_tick(mut st: EnderIoModState) {
         mut st.conduits,
         mut st.conduit_redstone_inputs.view_of_mut(),
     )
+    // Temporarily mask coordinate-bridged energy endpoints using `scratch_ext_rem == -1`
+    // as a zero-allocation sentinel so `tick_energy_transfers_pool` equalizes bundle
+    // buffers and serves unbridged legacy targets without double-transferring or
+    // misrouting `set_endpoint` default `bundle_idx` slots.
+    let ne: u64 = st.conduits.endpoints.len()
+    let can_mask: bool = st.conduits.scratch_ext_rem.len() >= ne
+        && st.conduits.scratch_ins_rem.len() >= ne
+    let masked_any: bool = false
+    if can_mask {
+        let ei: u64 = 0u64
+        while ei < ne {
+            if st.conduits.endpoint_alive[ei] == 0u8 {
+                if st.conduits.scratch_ext_rem[ei] == -1i64 {
+                    st.conduits.scratch_ext_rem[ei] = 0i64
+                }
+            } else if st.conduits.endpoints[ei].cond_type == COND_ENERGY
+                && emh_has_bridge_target(st, st.conduits.endpoints[ei])
+            {
+                st.conduits.endpoint_alive[ei] = 0u8
+                st.conduits.scratch_ext_rem[ei] = -1i64
+                st.conduits.scratch_ins_rem[ei] = -1i64
+                masked_any = true
+            }
+            ei += 1u64
+        }
+    }
     let _: i64 = ConduitWorld.tick_energy_transfers_pool(
         mut st.conduits,
         st.world.machines.spatial,
         mut st.world.machines.energy.view_of_mut(),
         st.world.machines.energy_cap.view_of(),
     )
+    if masked_any {
+        let ei: u64 = 0u64
+        while ei < ne {
+            if st.conduits.endpoint_alive[ei] == 0u8 && st.conduits.scratch_ext_rem[ei] == -1i64 {
+                st.conduits.endpoint_alive[ei] = 1u8
+                st.conduits.scratch_ext_rem[ei] = 0i64
+                st.conduits.scratch_ins_rem[ei] = 0i64
+            }
+            ei += 1u64
+        }
+    }
     let _: i64 = ConduitWorld.tick_item_transfers(
         mut st.conduits,
         mut st.conduit_item_invs.view_of_mut(),
@@ -470,6 +568,8 @@ pub fn eio_step_server_tick(mut st: EnderIoModState) {
         mut st.conduits,
         mut st.conduit_fluid_tanks.view_of_mut(),
     )
+    let _: ConduitBridgeStats = eio_step_conduit_machine_bridge(mut st)
+    CapacitorBankPool.end_tick_all(mut st.world.banks)
 
     let ob_len: u64 = st.obelisks.obelisks.len()
     let oi: u64 = 0u64
@@ -700,11 +800,38 @@ pub fn eio_step_server_tick_with_vacuums_27(
     eio_step_vacuums_27(mut st, grid, world, entity_keys, entity_amounts, mut collected_out, mut vac_storage)
 }
 
+/// Clones a built `craft.TagStore` so both `st.world.machines` and the returned `EioRecipeTables`
+/// retain compiled tag memberships.
+priv fn emh_clone_tag_store(src: craft.TagStore) -> craft.TagStore {
+    let dst: craft.TagStore = craft.TagStore.new()
+    let tn: u64 = src.tag_ids.len()
+    if tn == 0u64 {
+        return move dst
+    }
+    let ti: u64 = 0u64
+    while ti < tn {
+        let tid: u64 = src.tag_ids[ti]
+        craft.TagStore.add_tag(mut dst, tid)
+        let lo: u64 = src.member_offs[ti].to_u64()
+        let hi: u64 = src.member_offs[ti + 1u64].to_u64()
+        let mi: u64 = lo
+        while mi < hi {
+            craft.TagStore.add_member(mut dst, tid, src.members[mi])
+            mi += 1u64
+        }
+        ti += 1u64
+    }
+    craft.TagStore.build(mut dst)
+    move dst
+}
+
 /// Loads compiled `MRCP` v2 recipes, `MTAG` tags, and `eio_soul` definitions from `clot_raw`
-/// via `load_enderio_clot_recipes`, binds Soul Binder XP costs onto `st.world.machines`, and
-/// installs the loaded `craft.RecipeIndex` into `st.recipes` when at least 1 recipe was loaded.
+/// via `load_enderio_clot_recipes`, binds Soul Binder XP costs, `EioSagBonusMode` overrides,
+/// and compiled `MTAG` tags onto `st.world.machines`, and installs the loaded `craft.RecipeIndex`
+/// into `st.recipes` when at least 1 recipe was loaded.
 ///
-/// Returns `(loaded_count, tables)`. When `loaded_count == 0`, `st.recipes` is left unchanged.
+/// Returns `(loaded_count, tables)` with `tables.tags` preserved. When `loaded_count == 0`,
+/// `st.recipes` and `st.world.machines` are left unchanged.
 pub fn eio_load_clot_recipes_into_state(
     mut st: EnderIoModState,
     clot_raw: [u8],
@@ -713,6 +840,11 @@ pub fn eio_load_clot_recipes_into_state(
     let loaded: u32 = load_enderio_clot_recipes(clot_raw, mut tables)
     if loaded > 0u32 {
         EioRecipeTables.apply_to_machine_pool(tables, mut st.world.machines)
+        st.world.machines.sag_bonus_ids.clear()
+        st.world.machines.sag_bonus_modes.clear()
+        MachinePool.register_sag_bonus_modes(mut st.world.machines, tables.sag_meta.view_of())
+        let tags: craft.TagStore = emh_clone_tag_store(tables.tags)
+        MachinePool.set_tags(mut st.world.machines, move tags)
         let idx: craft.RecipeIndex = std.mem.replace<craft.RecipeIndex>(mut tables.index, craft.RecipeIndex.new())
         st.recipes = move idx
     }
