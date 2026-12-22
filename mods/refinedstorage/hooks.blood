@@ -66,6 +66,11 @@ pub const RS_SAVE_KEY_ITEM_ACTION: u64 = 0x5253_484B_4941_4331u64
 /// `marrow.Save` blob key storing the encoded `RsHandheldActionState` (`MTLV` payload).
 pub const RS_SAVE_KEY_HANDHELD: u64 = 0x5253_484B_484E_4431u64
 
+/// `marrow.Save` blob key storing uncollected external-storage withdrawal shortfalls (`RSSF`).
+pub const RS_SAVE_KEY_EXT_SHORTFALLS: u64 = 0x5253_484B_4553_4631u64
+
+priv const RHK_EXT_SHORTFALLS_MAGIC: u32 = 0x4653_5352u32
+
 /// `marrow.Save` blob key caching the most recent 24-byte `RsSyncMsg` received on the client.
 pub const RS_SAVE_KEY_CLIENT_SYNC: u64 = 0x5253_484B_5359_4E31u64
 
@@ -615,7 +620,7 @@ priv fn rhk_world_blob_exists() -> bool needs { marrow.Save } {
 }
 
 priv fn rhk_sync_active_screen_cfg(st: RsLiveState) needs { marrow.Save } {
-    let sid: u16 = rs_active_screen_id(st)
+    let sid: u16 = rs_active_screen_full_id(st).to_u16()
     marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
 }
 
@@ -861,6 +866,61 @@ priv fn rhk_load_handheld() -> RsHandheldActionState needs { marrow.Save } {
     rs_decode_handheld_state(buf.view_of()[0u64..got.to_u64()]) ?? rs_default_handheld_state()
 }
 
+priv fn rhk_save_ext_shortfalls(shortfalls: [(u64, i64)]) needs { marrow.Save } {
+    let n: u64 = if shortfalls.len() <= RS_MAX_PENDING_DELTAS { shortfalls.len() } else { RS_MAX_PENDING_DELTAS }
+    if n == 0u64 {
+        let probe: [u8; 8] = [0u8; 8]
+        if marrow.Save.load_blob(RS_SAVE_KEY_EXT_SHORTFALLS, mut probe) <= 0i64 {
+            return
+        }
+        wire.put_u32_le(mut probe, 0u64, RHK_EXT_SHORTFALLS_MAGIC)
+        wire.put_u32_le(mut probe, 4u64, 0u32)
+        let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, probe)
+        return
+    }
+    let raw: Vec<u8> = Vec.filled<u8>(8u64 + n * 16u64, 0u8)
+    let buf: [u8] = raw.view_of_mut()
+    wire.put_u32_le(mut buf, 0u64, RHK_EXT_SHORTFALLS_MAGIC)
+    wire.put_u32_le(mut buf, 4u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 8u64 + i * 16u64
+        wire.put_u64_le(mut buf, off, shortfalls[i].0)
+        wire.put_u64_le(mut buf, off + 8u64, shortfalls[i].1.to_u64())
+        i += 1u64
+    }
+    let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, raw.view_of())
+}
+
+priv fn rhk_load_ext_shortfalls() -> Vec<(u64, i64)> needs { marrow.Save } {
+    let out: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let hdr: [u8; 8] = [0u8; 8]
+    let total: i64 = marrow.Save.load_blob(RS_SAVE_KEY_EXT_SHORTFALLS, mut hdr)
+    if total < 8i64 || wire.get_u32_le(hdr, 0u64) != RHK_EXT_SHORTFALLS_MAGIC {
+        return out
+    }
+    let count: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
+    if count == 0u64 || count > RS_MAX_PENDING_DELTAS || total.to_u64() != 8u64 + count * 16u64 {
+        return out
+    }
+    let raw: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    if marrow.Save.load_blob(RS_SAVE_KEY_EXT_SHORTFALLS, mut raw.view_of_mut()) != total {
+        return out
+    }
+    let view: [u8] = raw.view_of()
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 8u64 + i * 16u64
+        let kb: u64 = wire.get_u64_le(view, off)
+        let amt: i64 = wire.get_u64_le(view, off + 8u64).to_i64()
+        if kb != 0u64 && amt > 0i64 {
+            rlh_bag_add(mut out, kb, amt)
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn rhk_save_world_blob(st: RsLiveState) -> bool needs { marrow.Save } {
     let blob: Vec<u8> = encode_rs_live_save(st)
     if blob.len() == 0u64 {
@@ -870,6 +930,7 @@ priv fn rhk_save_world_blob(st: RsLiveState) -> bool needs { marrow.Save } {
     if ok {
         rhk_sync_active_screen_cfg(st)
         rhk_save_handheld(st.handheld)
+        rhk_save_ext_shortfalls(st.rlh_ext_shortfalls.view_of())
     }
     ok
 }
@@ -898,9 +959,15 @@ priv fn rhk_load_world_blob(mut st: RsLiveState) -> bool needs { marrow.Save } {
         .Ok(decoded) => {
             let next: RsLiveState = move decoded
             next.handheld = rhk_load_handheld()
+            let saved_sf: Vec<(u64, i64)> = rhk_load_ext_shortfalls()
+            let sfi: u64 = 0u64
+            while sfi < saved_sf.len() {
+                rlh_bag_add(mut next.rlh_ext_shortfalls, saved_sf[sfi].0, saved_sf[sfi].1)
+                sfi += 1u64
+            }
             RsWorld.rebuild_network_graph(mut next.world)
             let _: bool = RsLiveState.ensure_active_binding(mut next)
-            let sid: u16 = rs_active_screen_id(next)
+            let sid: u16 = rs_active_screen_full_id(next).to_u16()
             st = move next
             marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
             true
@@ -1109,7 +1176,24 @@ pub fn rs_hooks_block_interact(
         pz,
     )
     if res is .Some((screen, _rev)) {
-        let sid: u16 = rs_screen_id(screen)
+        let sid: u16 = if screen == RsActiveScreen.Grid {
+            if RsNodePool.find_at(st.world.nodes, dim, x, y, z) is .Some(nid) {
+                let nu: u64 = nid.to_u64()
+                if nu < st.world.nodes.kinds.len() && st.world.nodes.alive[nu] {
+                    match st.world.nodes.kinds[nu] {
+                        .CraftingGrid => RS_SCREEN_CRAFTING_GRID.to_u16(),
+                        .PatternGrid => RS_SCREEN_PATTERN_GRID.to_u16(),
+                        _ => RS_SCREEN_GRID.to_u16(),
+                    }
+                } else {
+                    rs_active_screen_full_id(st).to_u16()
+                }
+            } else {
+                rs_active_screen_full_id(st).to_u16()
+            }
+        } else {
+            rs_screen_id(screen)
+        }
         let _: bool = marrow.WorldWrite.open_screen(player_id.to_u32(), sid, dim, x, y, z)
     }
     res
@@ -2468,11 +2552,20 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
     }
 }
 
+priv fn rhk_base_id_is_interactive(base_id: u32) -> bool {
+    base_id != RS_CABLE
+        && base_id != RS_MACHINE_CASING
+        && base_id != RS_NETWORK_RECEIVER
+        && base_id != RS_NETWORK_MONITOR
+}
+
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_INTERACT`.
 /// Reads the live `marrow.Core.event_context()` when `hook_id != 0` (falling back to the staged
-/// `RS_SAVE_KEY_BLOCK_EVENT` blob only when `hook_id == 0`), checks reach against the live
-/// camera pose (or block center when unset), opens the matching screen or storage-block overlay,
-/// and notifies `marrow.WorldWrite.open_screen` so the host releases the cursor.
+/// `RS_SAVE_KEY_BLOCK_EVENT` blob only when `hook_id == 0`), checks `block_hash` (lazily
+/// hydrating interactive Refined Storage blocks within reach when absent from `RsNodePool`),
+/// checks reach against the live camera pose (or block center when unset), opens the matching
+/// screen or storage-block overlay, and notifies `marrow.WorldWrite.open_screen` so the host
+/// releases the cursor.
 pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let live: marrow.EventContext = marrow.Core.event_context()
@@ -2482,6 +2575,8 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
     let y: i32 = 0i32
     let z: i32 = 0i32
     let raw_pid: u64 = 0u64
+    let block_hash: u64 = 0u64
+    let face: u8 = 0u8
     let pdim: i32 = 0i32
     let px: f64 = 0.0f64
     let py: f64 = 0.0f64
@@ -2503,6 +2598,8 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
         y = live.y
         z = live.z
         raw_pid = live.player_id.to_u64()
+        block_hash = live.block_hash
+        face = live.face
         if cam != marrow.camera_pose_empty() {
             pdim = cam.dim
             px = cam.x
@@ -2523,10 +2620,18 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
         y = ev.y
         z = ev.z
         raw_pid = ev.player_id
+        block_hash = ev.block_hash
         pdim = ev.player_dim
         px = ev.px
         py = ev.py
         pz = ev.pz
+    }
+    let matched_base_id: u32 = 0u32
+    if block_hash != 0u64 {
+        let .Some((bid, _color)) = rs_block_from_hash(block_hash) else {
+            return false
+        }
+        matched_base_id = bid
     }
     match rhk_acquire_live_box() {
         .Busy => false,
@@ -2535,6 +2640,19 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
             rhk_ensure_world_hydrated(mut box_val)
+            if block_hash != 0u64
+                && rhk_base_id_is_interactive(matched_base_id)
+                && pdim == dim
+                && storage.is_within_reach(px, py, pz, x, y, z)
+                && RsNodePool.find_at(box_val.state.world.nodes, dim, x, y, z).is_none()
+            {
+                let has_face: bool = is_live && face > 0u8 && face < world_pool.FACE_COUNT
+                if rhk_place_block(mut box_val.state, dim, x, y, z, block_hash, face, has_face, 0u32) {
+                    let _: u32 = rs_sync_portbus_endpoints(mut box_val.portbus, box_val.state.world)
+                    box_val.has_world = true
+                    box_val.dirty = true
+                }
+            }
             if !box_val.has_world {
                 return false
             }
@@ -2637,6 +2755,9 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
+            if rlh_flush_ext_storages_tracked(mut box_val.state) {
+                box_val.dirty = true
+            }
             if !box_val.dirty && rhk_world_blob_exists() {
                 marrow.Save.mark_dirty()
                 return true
@@ -2719,6 +2840,9 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                     }
                     return rc
                 }
+                let prev_screen: RsActiveScreen = box_val.state.active_screen
+                let prev_grid_kind: RsGridKind = box_val.state.grid_kind
+                let prev_had_session: bool = net.ScreenSessionTable.get(box_val.state.sessions, actor).is_some()
                 let mres: RsHandheldMetaActionResult = rs_dispatch_hook_item_action_with_meta(
                     mut box_val.state,
                     mut frame,
@@ -2738,8 +2862,6 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                 let meta_committed: bool = false
                 let written_slot: u16 = RHK_NO_PLAYER_SLOT
                 if mres.meta_changed {
-                    let is_pg: bool = mres.base.item_id == RS_PORTABLE_GRID
-                        || mres.base.item_id == RS_CREATIVE_PORTABLE_GRID
                     let updated_slot: Option<u16> = rhk_update_player_handheld_meta(
                         actor.to_u32(),
                         live.hand,
@@ -2751,14 +2873,21 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                     if updated_slot is .Some(ws) {
                         meta_committed = true
                         written_slot = ws
-                        if is_pg && live.meta_id != component.META_ID_EMPTY {
-                            let _: bool = component.ComponentInternTable.release(mut box_val.state.components, live.meta_id)
+                    }
+                    let _: bool = rs_finish_handheld_meta_transition(
+                        mut box_val.state.components,
+                        live.meta_id,
+                        mres.new_meta_id,
+                        meta_committed,
+                    )
+                    if !meta_committed {
+                        if mres.base.opened_screen_id != 0u32 && !prev_had_session {
+                            let _: bool = RsLiveState.close_screen_for_player(mut box_val.state, actor)
+                            if actor == box_val.state.local_session_player_id && prev_screen == RsActiveScreen.None {
+                                box_val.state.grid_kind = prev_grid_kind
+                            }
                         }
-                    } else if is_pg {
-                        effective_meta = live.meta_id
-                        if mres.new_meta_id != component.META_ID_EMPTY && mres.new_meta_id != live.meta_id {
-                            let _: bool = component.ComponentInternTable.release(mut box_val.state.components, mres.new_meta_id)
-                        }
+                        return RS_ACTION_RES_FAIL
                     }
                 }
                 if mres.base.opened_screen_id != 0u32 {
@@ -3170,6 +3299,24 @@ pub fn rs_hooks_portbus_registered_count() -> u64 needs { marrow.Save } {
         }
         .Busy => 0u64,
         .Missing => 0u64,
+    }
+}
+
+/// Drains and returns accumulated `(key_bits, amount)` external-storage withdrawal shortfalls
+/// from the active `RhkLiveBox`, marking the box dirty when any shortfall entry was drained.
+pub fn rs_hooks_take_external_withdrawal_shortfalls() -> Vec<(u64, i64)> needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            let out: Vec<(u64, i64)> = drain_rs_external_withdrawal_shortfalls(mut box_val.state)
+            if out.len() > 0u64 {
+                box_val.dirty = true
+            }
+            rhk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => Vec.new<(u64, i64)>(),
+        .Missing => Vec.new<(u64, i64)>(),
     }
 }
 

@@ -584,6 +584,8 @@ pub struct RsLiveState {
     priv rlh_cg_matrix_keys: [u64; 9]
     priv rlh_player_uuid_map: Map<u64, u32>
     priv rlh_player_uuid_vals: Vec<(u64, u64)>
+    priv rlh_ext_debited: Vec<(u64, i64)>
+    priv rlh_ext_shortfalls: Vec<(u64, i64)>
 }
 
 /// Returns `true` when `screen` is one of the 10 device screens in `device_screens.blood`.
@@ -1254,6 +1256,8 @@ pub fn RsLiveState.new() -> RsLiveState {
         rlh_cg_matrix_keys: [0u64; 9]
         rlh_player_uuid_map: Map.new<u64, u32>()
         rlh_player_uuid_vals: Vec.new<(u64, u64)>()
+        rlh_ext_debited: Vec.new<(u64, i64)>()
+        rlh_ext_shortfalls: Vec.new<(u64, i64)>()
     }
 }
 
@@ -2528,6 +2532,59 @@ pub fn drain_rs_storage_deltas(mut st: RsLiveState) -> Vec<StorageDelta> {
     out
 }
 
+/// Drains and returns accumulated `(key_bits, amount)` external-storage withdrawal shortfalls
+/// recorded during live syncs and confirmed flushes (including any pending shortfalls still held
+/// on `st.world`), leaving both shortfall bags empty.
+pub fn drain_rs_external_withdrawal_shortfalls(mut st: RsLiveState) -> Vec<(u64, i64)> {
+    rlh_drain_world_shortfalls(mut st)
+    let n: u64 = st.rlh_ext_shortfalls.len()
+    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(st.rlh_ext_shortfalls[i])
+        i += 1u64
+    }
+    st.rlh_ext_shortfalls.clear()
+    out
+}
+
+/// Drains and returns accumulated `(key_bits, amount)` physically debited external-storage
+/// withdrawals captured by confirmed live flushes, leaving the internal bag empty.
+pub fn drain_rs_external_debited(mut st: RsLiveState) -> Vec<(u64, i64)> {
+    let n: u64 = st.rlh_ext_debited.len()
+    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(st.rlh_ext_debited[i])
+        i += 1u64
+    }
+    st.rlh_ext_debited.clear()
+    out
+}
+
+/// Flushes pending `ExternalStorage` deltas against `st.ext_invs` using
+/// `RsWorld.flush_external_storages_confirmed` and drains accumulated physically debited pairs
+/// into `debited` and unfulfilled withdrawal shortfalls into `shortfalls`.
+pub fn rs_flush_external_storages_confirmed(
+    mut st: RsLiveState,
+    mut debited: Vec<(u64, i64)>,
+    mut shortfalls: Vec<(u64, i64)>,
+) {
+    rlh_flush_ext_storages(mut st)
+    let di: u64 = 0u64
+    while di < st.rlh_ext_debited.len() {
+        rlh_bag_add(mut debited, st.rlh_ext_debited[di].0, st.rlh_ext_debited[di].1)
+        di += 1u64
+    }
+    st.rlh_ext_debited.clear()
+    let si: u64 = 0u64
+    while si < st.rlh_ext_shortfalls.len() {
+        rlh_bag_add(mut shortfalls, st.rlh_ext_shortfalls[si].0, st.rlh_ext_shortfalls[si].1)
+        si += 1u64
+    }
+    st.rlh_ext_shortfalls.clear()
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic Server Tick
 // ---------------------------------------------------------------------------
@@ -2823,25 +2880,33 @@ priv fn rlh_step_phase2(mut st: RsLiveState) {
         if powered {
             let plan: ConstructorPlan = st.phase2.constructors[ci]
             if ConstructorPlan.is_valid(plan) {
-                let avail: i64 = storage.StorageNetwork.extract(
-                    mut st.world.storage,
+                let avail: i64 = rlh_simulate_extract_confirmed(
+                    mut st,
                     plan.key,
                     plan.count,
                     true,
-                    true,
                 )
-                let want: i64 = match plan.mode {
-                    .PlaceBlock => if avail == plan.count { plan.count } else { 0i64 },
-                    .DropItem => avail,
+                let is_place: bool = match plan.mode {
+                    .PlaceBlock => true,
+                    .DropItem => false,
+                }
+                let want: i64 = if is_place {
+                    if avail == plan.count { plan.count } else { 0i64 }
+                } else {
+                    avail
                 }
                 if want > 0i64 {
-                    let taken: i64 = storage.StorageNetwork.extract(
-                        mut st.world.storage,
+                    let taken: i64 = rlh_extract_confirmed(
+                        mut st,
                         plan.key,
                         want,
                         true,
-                        false,
                     )
+                    if is_place && taken > 0i64 && taken < want {
+                        let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, plan.key, taken, false)
+                        rlh_flush_ext_storages(mut st)
+                        taken = 0i64
+                    }
                     if taken > 0i64 {
                         rlh_push_delta(mut st, StorageDelta {
                             tick: st.world.tick
@@ -3040,6 +3105,9 @@ pub fn step_rs_server_tick(mut st: RsLiveState) {
     }
 
     if active {
+        if st.world.nodes.ext_node.len() > 0u64 {
+            rlh_flush_ext_storages(mut st)
+        }
         rlh_snapshot_ext_invs(st.ext_invs.view_of(), mut st.rlh_ext_snap)
         let moved: i64 = RsWorld.step_io_nodes(mut st.world, mut st.ext_invs.view_of_mut())
         st.last_io_moved = moved
@@ -3066,15 +3134,147 @@ pub fn step_rs_server_tick(mut st: RsLiveState) {
 // Revision-Gated Screen Click Handling
 // ---------------------------------------------------------------------------
 
-priv fn rlh_flush_ext_storages(mut st: RsLiveState) {
-    if st.world.nodes.ext_node.len() > 0u64 {
-        flush_all_external(
-            mut st.world.storage,
-            mut st.world.nodes,
-            mut st.world.overflow_items,
-            mut st.ext_invs.view_of_mut(),
-        )
+priv fn rlh_bag_total(bag: [(u64, i64)]) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < bag.len() {
+        sum = resource.sat_add_i64(sum, bag[i].1)
+        i += 1u64
     }
+    sum
+}
+
+priv fn rlh_drain_world_shortfalls(mut st: RsLiveState) {
+    let world_sf: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut st.world)
+    let i: u64 = 0u64
+    while i < world_sf.len() {
+        if world_sf[i].1 > 0i64 {
+            rlh_bag_add(mut st.rlh_ext_shortfalls, world_sf[i].0, world_sf[i].1)
+        }
+        i += 1u64
+    }
+}
+
+priv fn rlh_flush_ext_storages_tracked(mut st: RsLiveState) -> bool {
+    let before_db: i64 = rlh_bag_total(st.rlh_ext_debited.view_of())
+    let before_sf: i64 = rlh_bag_total(st.rlh_ext_shortfalls.view_of())
+    if st.world.nodes.ext_node.len() > 0u64 {
+        let debited: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+        let shortfalls: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+        RsWorld.flush_external_storages_confirmed(
+            mut st.world,
+            mut st.ext_invs.view_of_mut(),
+            mut debited,
+            mut shortfalls,
+        )
+        let di: u64 = 0u64
+        while di < debited.len() {
+            if debited[di].1 > 0i64 {
+                rlh_bag_add(mut st.rlh_ext_debited, debited[di].0, debited[di].1)
+            }
+            di += 1u64
+        }
+        let si: u64 = 0u64
+        while si < shortfalls.len() {
+            if shortfalls[si].1 > 0i64 {
+                rlh_bag_add(mut st.rlh_ext_shortfalls, shortfalls[si].0, shortfalls[si].1)
+            }
+            si += 1u64
+        }
+    }
+    rlh_drain_world_shortfalls(mut st)
+    rlh_bag_total(st.rlh_ext_debited.view_of()) != before_db
+        || rlh_bag_total(st.rlh_ext_shortfalls.view_of()) != before_sf
+}
+
+priv fn rlh_flush_ext_storages(mut st: RsLiveState) {
+    let _: bool = rlh_flush_ext_storages_tracked(mut st)
+}
+
+priv fn rlh_mask_unavailable_ext_extract(mut st: RsLiveState) -> Vec<(u64, u8)> {
+    let saved: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+    let ei: u64 = 0u64
+    while ei < st.world.nodes.ext_node.len() {
+        let nid: u32 = st.world.nodes.ext_node[ei]
+        let inv_idx: u64 = st.world.nodes.ext_inv_idx[ei].to_u64()
+        let unavail: bool = !RsNodePool.node_is_enabled(st.world.nodes, nid)
+            || inv_idx >= st.ext_invs.len()
+        if unavail && ei < st.world.nodes.ext_source_id.len() {
+            let sid: u32 = st.world.nodes.ext_source_id[ei]
+            let si: u64 = 0u64
+            while si < st.world.storage.ext_sources.len() {
+                if st.world.storage.ext_sources[si].ext_id == sid {
+                    let prev: u8 = st.world.storage.ext_sources[si].access_mode
+                    if prev != storage.ACCESS_INSERT_ONLY {
+                        saved.push((si, prev))
+                        st.world.storage.ext_sources[si].access_mode = storage.ACCESS_INSERT_ONLY
+                    }
+                    break
+                }
+                si += 1u64
+            }
+        }
+        ei += 1u64
+    }
+    saved
+}
+
+priv fn rlh_restore_ext_access(mut st: RsLiveState, saved: [(u64, u8)]) {
+    let i: u64 = 0u64
+    while i < saved.len() {
+        let si: u64 = saved[i].0
+        if si < st.world.storage.ext_sources.len() {
+            st.world.storage.ext_sources[si].access_mode = saved[i].1
+        }
+        i += 1u64
+    }
+}
+
+priv fn rlh_simulate_extract_confirmed(
+    mut st: RsLiveState,
+    key: resource.ResourceKey,
+    amount: i64,
+    match_meta: bool,
+) -> i64 {
+    if !resource.key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    if st.world.nodes.ext_node.len() == 0u64 {
+        return storage.StorageNetwork.extract(mut st.world.storage, key, amount, match_meta, true)
+    }
+    let avail: i64 = RsWorld.simulate_extract_with_external(
+        mut st.world,
+        st.ext_invs.view_of(),
+        key,
+        amount,
+        match_meta,
+    )
+    rlh_drain_world_shortfalls(mut st)
+    avail
+}
+
+priv fn rlh_extract_confirmed(
+    mut st: RsLiveState,
+    key: resource.ResourceKey,
+    amount: i64,
+    match_meta: bool,
+) -> i64 {
+    if !resource.key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    if st.world.nodes.ext_node.len() == 0u64 {
+        return storage.StorageNetwork.extract(mut st.world.storage, key, amount, match_meta, false)
+    }
+    rlh_flush_ext_storages(mut st)
+    let taken: i64 = RsWorld.extract_with_external(
+        mut st.world,
+        mut st.ext_invs.view_of_mut(),
+        key,
+        amount,
+        match_meta,
+    )
+    rlh_drain_world_shortfalls(mut st)
+    taken
 }
 
 priv fn rlh_cycle_redstone_node(mut pool: RsNodePool, node_id: u32) -> bool {
@@ -3096,6 +3296,7 @@ priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bo
     }
     if st.world.nodes.ext_node.len() > 0u64 {
         let _: u32 = RsWorld.sync_external_storages(mut st.world, st.ext_invs.view_of())
+        rlh_flush_ext_storages(mut st)
     }
     rlh_sync_grid_from_storage(mut st)
     let want: i64 = if shift { 64i64 } else { 1i64 }
@@ -3125,19 +3326,23 @@ priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bo
             return false
         }
         let match_meta: bool = st.grid_exact_match
-        let avail: i64 = storage.StorageNetwork.extract(mut st.world.storage, key, room, match_meta, true)
+        let avail: i64 = rlh_simulate_extract_confirmed(mut st, key, room, match_meta)
         if avail <= 0i64 {
+            rlh_sync_grid_from_storage(mut st)
             return false
         }
-        let taken: i64 = storage.StorageNetwork.extract(mut st.world.storage, key, avail, match_meta, false)
+        let taken: i64 = rlh_extract_confirmed(mut st, key, avail, match_meta)
         if taken <= 0i64 {
+            rlh_sync_grid_from_storage(mut st)
             return false
         }
         let put: i64 = resource.Inventory.insert(mut st.player_inv, key, taken, false)
         if put < taken {
             let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, key, taken - put, false)
+            rlh_flush_ext_storages(mut st)
         }
         if put <= 0i64 {
+            rlh_sync_grid_from_storage(mut st)
             return false
         }
         rlh_push_delta(mut st, StorageDelta {
@@ -3151,7 +3356,6 @@ priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bo
             delta: -put
             target_idx: slot.to_u32()
         })
-        rlh_flush_ext_storages(mut st)
         RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
         rlh_sync_grid_from_storage(mut st)
         return true
@@ -6341,6 +6545,12 @@ priv fn rlh_exec_fluid_bucket_click(
         }
     }
     let mode: RsFluidClickMode = if shift { RsFluidClickMode.ShiftToInventory } else { RsFluidClickMode.Cursor }
+    let masked_ext: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+    if is_fill && st.world.nodes.ext_node.len() > 0u64 {
+        let _: u32 = RsWorld.sync_external_storages(mut st.world, st.ext_invs.view_of())
+        rlh_flush_ext_storages(mut st)
+        masked_ext = rlh_mask_unavailable_ext_extract(mut st)
+    }
     let out: RsFluidClickOutcome = rs_fluid_grid_bucket_click(
         mut st.world,
         st.fluid_buckets,
@@ -6350,6 +6560,9 @@ priv fn rlh_exec_fluid_bucket_click(
         mode,
         can_reach,
     )
+    if masked_ext.len() > 0u64 {
+        rlh_restore_ext_access(mut st, masked_ext.view_of())
+    }
     if rlh_fluid_outcome_succeeded(out) {
         rlh_flush_ext_storages(mut st)
         rlh_sync_grid_from_storage(mut st)
@@ -6387,6 +6600,10 @@ priv fn rlh_handle_grid_half_extract(mut st: RsLiveState, slot: u16) -> bool {
     if !st.world.network_active || !rlh_has_perm(st, PERM_EXTRACT) {
         return false
     }
+    if st.world.nodes.ext_node.len() > 0u64 {
+        let _: u32 = RsWorld.sync_external_storages(mut st.world, st.ext_invs.view_of())
+        rlh_flush_ext_storages(mut st)
+    }
     rlh_sync_grid_from_storage(mut st)
     let su: u64 = slot.to_u64()
     if su >= st.grid.visible_rows.len() {
@@ -6403,18 +6620,20 @@ priv fn rlh_handle_grid_half_extract(mut st: RsLiveState, slot: u16) -> bool {
     if room <= 0i64 {
         return false
     }
-    let taken: i64 = storage.StorageNetwork.extract(mut st.world.storage, key, room, st.grid_exact_match, false)
+    let taken: i64 = rlh_extract_confirmed(mut st, key, room, st.grid_exact_match)
     if taken <= 0i64 {
+        rlh_sync_grid_from_storage(mut st)
         return false
     }
     let put: i64 = resource.Inventory.insert(mut st.player_inv, key, taken, false)
     if put < taken {
         let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, key, taken - put, false)
+        rlh_flush_ext_storages(mut st)
     }
     if put <= 0i64 {
+        rlh_sync_grid_from_storage(mut st)
         return false
     }
-    rlh_flush_ext_storages(mut st)
     RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
     rlh_sync_grid_from_storage(mut st)
     true
@@ -6673,7 +6892,7 @@ priv fn rlh_find_ingredient_key_for_transfer(
             return .None
         }
         let s_avail: i64 = if can_extract_storage {
-            storage.StorageNetwork.extract(mut st.world.storage, rk, resource.I64_MAX, ing.match_meta, true)
+            rlh_simulate_extract_confirmed(mut st, rk, resource.I64_MAX, ing.match_meta)
         } else {
             0i64
         }
@@ -6691,7 +6910,7 @@ priv fn rlh_find_ingredient_key_for_transfer(
         let rk: resource.ResourceKey = resource.key_from_bits(mk)
         if resource.key_is_valid(rk) {
             let s_avail: i64 = if can_extract_storage {
-                storage.StorageNetwork.extract(mut st.world.storage, rk, resource.I64_MAX, ing.match_meta, true)
+                rlh_simulate_extract_confirmed(mut st, rk, resource.I64_MAX, ing.match_meta)
             } else {
                 0i64
             }
@@ -6858,9 +7077,31 @@ pub fn rs_handle_jei_transfer_v2(
     let saved_lo: u64 = st.local_player_lo
     st.local_player_hi = actor_hi
     st.local_player_lo = actor_lo
-    let _: bool = rlh_clear_crafting_session(mut st, mut b.session)
+    let cleared: bool = rlh_clear_crafting_session(mut st, mut b.session)
     st.local_player_hi = saved_hi
     st.local_player_lo = saved_lo
+
+    let matrix_blocked: bool = false
+    let mi_chk: u64 = 0u64
+    while mi_chk < RS_CRAFTING_MATRIX_SLOTS {
+        if 36u64 + mi_chk < b.session.slots.len() && !storage.SlotStack.is_empty(b.session.slots[36u64 + mi_chk]) {
+            matrix_blocked = true
+            break
+        }
+        mi_chk += 1u64
+    }
+    if matrix_blocked {
+        let rev: u32 = b.session.screen_rev
+        let dirty_clr: u32 = if cleared { b.session.dirty_slots.len().to_u32() } else { 0u32 }
+        st.active_core_binding = .Some(move b)
+        if cleared {
+            st.screen_rev = rlh_next_rev(st.screen_rev)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
+        }
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InventoryFull, cleared, 0u32, dirty_clr, 0u64, 0u8)
+        st.last_jei_transfer_status = .Some(r.status)
+        return r
+    }
 
     let max_slot_batches: i64 = 64i64
     let i: u64 = 0u64
@@ -6940,8 +7181,11 @@ pub fn rs_handle_jei_transfer_v2(
         claimed = move step_claimed
         s = 0u64
         while s < in_len {
+            let ing_c: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
             slot_keys[s] = step_keys[s]
-            slot_counts[s] += st.world.recipes.ingredients[in_off + s].count
+            if !ing_c.reusable || batches == 0i64 {
+                slot_counts[s] += ing_c.count
+            }
             s += 1u64
         }
         batches += 1i64
@@ -6949,8 +7193,13 @@ pub fn rs_handle_jei_transfer_v2(
 
     if batches == 0i64 {
         let rev: u32 = b.session.screen_rev
+        let dirty_clr: u32 = if cleared { b.session.dirty_slots.len().to_u32() } else { 0u32 }
         st.active_core_binding = .Some(move b)
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .MissingIngredients, false, 0u32, 0u32, missing_mask, missing_count)
+        if cleared {
+            st.screen_rev = rlh_next_rev(st.screen_rev)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
+        }
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .MissingIngredients, cleared, 0u32, dirty_clr, missing_mask, missing_count)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -6962,7 +7211,7 @@ pub fn rs_handle_jei_transfer_v2(
         let rk: resource.ResourceKey = resource.key_from_bits(slot_keys[s])
         let need: i64 = slot_counts[s]
         let got_s: i64 = if can_extract_s {
-            storage.StorageNetwork.extract(mut st.world.storage, rk, need, ing.match_meta, false)
+            rlh_extract_confirmed(mut st, rk, need, ing.match_meta)
         } else {
             0i64
         }
@@ -6974,14 +7223,19 @@ pub fn rs_handle_jei_transfer_v2(
         }
         let total_got: i64 = got_s + got_p
         let sid: u16 = (36u64 + s).to_u16()
-        let ih: u64 = rlh_slot_hash_with_meta(st, rk)
-        let mid: u32 = resource.key_meta_hash(rk)
-        let _: bool = storage.ContainerSession.set_slot(
-            mut b.session,
-            sid,
-            storage.SlotStack.new(ih, total_got.to_i32(), 64i32, mid),
-        )
-        st.rlh_cg_matrix_keys[s] = rk.bits
+        if total_got > 0i64 {
+            let ih: u64 = rlh_slot_hash_with_meta(st, rk)
+            let mid: u32 = resource.key_meta_hash(rk)
+            let _: bool = storage.ContainerSession.set_slot(
+                mut b.session,
+                sid,
+                storage.SlotStack.new(ih, total_got.to_i32(), 64i32, mid),
+            )
+            st.rlh_cg_matrix_keys[s] = rk.bits
+        } else {
+            let _: bool = storage.ContainerSession.set_slot(mut b.session, sid, storage.SlotStack.empty())
+            st.rlh_cg_matrix_keys[s] = 0u64
+        }
         rlh_mark_session_dirty(mut b.session, sid)
         dirty += 1u32
         s += 1u64
@@ -7562,9 +7816,10 @@ pub fn rs_handle_block_place_with_meta(
 /// in `st.components` at `stack_meta_id` (covering `Wrench`, `PortableGrid`, wireless terminals,
 /// `NetworkCard`, `ConfigurationCard`, `SecurityCard`, `FallbackSecurityCard`, and `Pattern`).
 ///
-/// For `PortableGrid` actions where `meta_changed` is `true`, both `stack_meta_id` and
-/// `new_meta_id` remain retained so the caller can write `new_meta_id` into the held slot first,
-/// releasing `stack_meta_id` only on success or `new_meta_id` on write failure.
+/// Whenever `meta_changed` is `true`, both `stack_meta_id` and `new_meta_id` remain retained so
+/// the caller can write `new_meta_id` into the held slot before finalizing via
+/// `rs_finish_handheld_meta_transition` (releasing `stack_meta_id` on commit or `new_meta_id`
+/// on write failure).
 pub fn rs_dispatch_hook_item_action_with_meta(
     mut st: RsLiveState,
     mut frame: [u8],
