@@ -4,6 +4,7 @@ import com.marrow.hostcore.NativeShaderBridge.MsfuSink;
 import com.marrow.hostcore.NativeShaderBridge.ShaderState;
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.NativeShaderBridge.StateTarget;
+import com.marrow.hostcore.ShaderGbufferBridge.ManagedGlStateSync;
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
 import com.marrow.hostcore.ShaderShadowPassDriver.ChunkDrawFactory;
 import com.marrow.hostcore.ShaderShadowPassDriver.Lwjgl2ShadowGl;
@@ -67,6 +68,9 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgeWithHostCoreRuntime();
         testNativeShaderBridgeStrictFlagGatingAndCompOnly();
         testShadowPassInterceptionAndIntermediateTarget();
+        testExecuteShadowPassClearStateRestoreAndSuppressedExceptions();
+        testShadowPassManagedGlStateSyncMc26Restore();
+        testNativeShaderBridgeMixedFlagFiltering();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
 
@@ -404,6 +408,9 @@ public final class ShaderShadowPassDriverTest {
         gl.polyOffsetFactor = 0.25f;
         gl.polyOffsetUnits = 0.5f;
         gl.colorMask[0] = true; gl.colorMask[1] = false; gl.colorMask[2] = true; gl.colorMask[3] = false;
+        gl.lastClearColor[0] = 0.2f; gl.lastClearColor[1] = 0.3f; gl.lastClearColor[2] = 0.4f; gl.lastClearColor[3] = 0.8f;
+        gl.lastClearDepth = 0.75;
+        gl.scissorEnabled = true;
 
         final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
         bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
@@ -469,11 +476,18 @@ public final class ShaderShadowPassDriverTest {
         checkEq(1L, driver.shadowTex1CopyCount(), "shadowTex1CopyCount == 1");
         checkEq(1, gl.blitCount, "exactly 1 depth blit per pass");
         checkEq(1, gl.clearCount, "exactly 1 clear per pass");
-        checkNear(1.0f, gl.lastClearColor[0], 0.0f, "clearColor r=1");
-        checkNear(1.0f, gl.lastClearColor[1], 0.0f, "clearColor g=1");
-        checkNear(1.0f, gl.lastClearColor[2], 0.0f, "clearColor b=1");
-        checkNear(0.0f, gl.lastClearColor[3], 0.0f, "clearColor a=0");
-        checkNear(1.0, gl.lastClearDepth, 0.0, "clearDepth=1.0");
+        checkNear(1.0f, gl.clearColorAtClear[0], 0.0f, "clearColor at clear r=1");
+        checkNear(1.0f, gl.clearColorAtClear[1], 0.0f, "clearColor at clear g=1");
+        checkNear(1.0f, gl.clearColorAtClear[2], 0.0f, "clearColor at clear b=1");
+        checkNear(0.0f, gl.clearColorAtClear[3], 0.0f, "clearColor at clear a=0");
+        checkNear(1.0, gl.clearDepthAtClear, 0.0, "clearDepth at clear=1.0");
+        check(!gl.scissorEnabledAtClear, "scissor disabled during shadow clear");
+        checkNear(0.2f, gl.lastClearColor[0], 0.0f, "clearColor r restored");
+        checkNear(0.3f, gl.lastClearColor[1], 0.0f, "clearColor g restored");
+        checkNear(0.4f, gl.lastClearColor[2], 0.0f, "clearColor b restored");
+        checkNear(0.8f, gl.lastClearColor[3], 0.0f, "clearColor a restored");
+        checkNear(0.75, gl.lastClearDepth, 0.0, "clearDepth restored");
+        check(gl.scissorEnabled, "scissor restored after shadow clear");
         checkEq(ShaderShadowPassDriver.GL_DEPTH_BUFFER_BIT | ShaderShadowPassDriver.GL_COLOR_BUFFER_BIT,
                 gl.lastClearMask, "clear depth+color");
 
@@ -716,6 +730,11 @@ public final class ShaderShadowPassDriverTest {
         gl3.getBooleanv(ShaderShadowPassDriver.GL_COLOR_WRITEMASK, mask3);
         check(mask3[0] && !mask3[1] && mask3[2] && mask3[3], "LWJGL3 getBooleanv");
         check(FakeLwjgl3.lastBoolBufDirectAnd16, "LWJGL3 bool buffer direct >= 16");
+        float[] cc3 = new float[4];
+        FakeLwjgl3.clearColorValues = new float[] { 0.1f, 0.2f, 0.3f, 0.9f };
+        check(gl3.getFloatv(ShaderShadowPassDriver.GL_COLOR_CLEAR_VALUE, cc3), "LWJGL3 getFloatv returns true");
+        checkNear(0.1f, cc3[0], 0.0f, "LWJGL3 getFloatv r");
+        checkNear(0.9f, cc3[3], 0.0f, "LWJGL3 getFloatv a");
         t3.destroy(gl3);
         checkEq(0, FakeLwjgl3.liveFbos, "LWJGL3 0 leaked FBOs");
         checkEq(0, FakeLwjgl3.liveTex, "LWJGL3 0 leaked textures");
@@ -734,6 +753,12 @@ public final class ShaderShadowPassDriverTest {
         FakeLwjgl2.colorMaskBytes = new byte[] { 0, 1, 0, 1 };
         gl2.getBooleanv(ShaderShadowPassDriver.GL_COLOR_WRITEMASK, mask2);
         check(!mask2[0] && mask2[1] && !mask2[2] && mask2[3], "LWJGL2 getBoolean(ByteBuffer)");
+        float[] cc2 = new float[4];
+        FakeLwjgl2.clearColorValues = new float[] { 0.4f, 0.5f, 0.6f, 0.7f };
+        check(gl2.getFloatv(ShaderShadowPassDriver.GL_COLOR_CLEAR_VALUE, cc2), "LWJGL2 getFloatv returns true");
+        check(FakeLwjgl2.lastGetFloatBufDirectAnd16, "LWJGL2 float scratch buffer direct >= 16");
+        checkNear(0.4f, cc2[0], 0.0f, "LWJGL2 getFloatv r");
+        checkNear(0.7f, cc2[3], 0.0f, "LWJGL2 getFloatv a");
         t2.destroy(gl2);
         checkEq(0, FakeLwjgl2Ext.liveFbos, "LWJGL2 EXT 0 leaked FBOs");
         checkEq(0, FakeLwjgl2.liveTex, "LWJGL2 0 leaked textures");
@@ -1473,6 +1498,299 @@ public final class ShaderShadowPassDriverTest {
         driver.destroyTarget(gl);
     }
 
+    private static void testExecuteShadowPassClearStateRestoreAndSuppressedExceptions() {
+        HostDiagRing diag = new HostDiagRing();
+        FakeShadowGl gl = new FakeShadowGl();
+        gl.drawFbo = 5;
+        gl.readFbo = 6;
+        gl.currentProgram = 11;
+        gl.viewport[2] = 1280;
+        gl.viewport[3] = 720;
+        gl.lastClearColor[0] = 0.25f;
+        gl.lastClearColor[1] = 0.5f;
+        gl.lastClearColor[2] = 0.75f;
+        gl.lastClearColor[3] = 1.0f;
+        gl.lastClearDepth = 0.5;
+        gl.scissorEnabled = true;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl, new ShaderFrameUniforms(), diag);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setEnabled(true);
+
+        ShaderShadowPassDriver driver = new ShaderShadowPassDriver(diag);
+        driver.setExternalShadowTarget(40, 0, 512, false); // depth-only
+        int clearColorCallsBefore = gl.clearColorCalls;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "depth-only pass succeeds");
+        check(!gl.scissorEnabledAtClear, "depth-only pass disabled scissor during clear");
+        check(gl.scissorEnabled, "depth-only pass restored scissor");
+        checkNear(0.5, gl.lastClearDepth, 0.0, "depth-only pass restored clearDepth");
+        checkEq(clearColorCallsBefore, gl.clearColorCalls, "depth-only pass never mutated clearColor");
+
+        // Primary clear failure plus all three clear-state restore failures attach as suppressed.
+        driver.setExternalShadowTarget(40, 0, 512, true);
+        gl.clearColorCalls = 0;
+        gl.clearDepthCalls = 0;
+        gl.throwOnClear = new IllegalStateException("clear boom");
+        gl.throwOnClearColorCall = 2; // 1st sets (1,1,1,0), 2nd restores
+        gl.throwOnClearDepthCall = 2; // 1st sets 1.0, 2nd restores
+        gl.throwOnScissorEnable = new IllegalStateException("scissor restore boom");
+        RuntimeException caught = null;
+        try {
+            driver.executeShadowPass(bridge, gl, null, null, null, null);
+        } catch (RuntimeException e) {
+            caught = e;
+        } finally {
+            gl.throwOnClear = null;
+            gl.throwOnClearColorCall = 0;
+            gl.throwOnClearDepthCall = 0;
+            gl.throwOnScissorEnable = null;
+        }
+        check(caught != null, "clear boom propagated");
+        checkEq("clear boom", caught != null ? caught.getMessage() : null, "primary exception preserved");
+        Throwable[] sup = caught != null ? caught.getSuppressed() : new Throwable[0];
+        checkEq(3, sup.length, "all 3 clear-state restore failures attached as suppressed");
+        check(!driver.isInShadowPass(), "driver exited shadow pass on clear failure");
+        checkEq(5, gl.drawFbo, "drawFbo restored after clear failure");
+        checkEq(6, gl.readFbo, "readFbo restored after clear failure");
+        checkEq(11, gl.currentProgram, "program restored after clear failure");
+
+        // Restore failure when clear succeeded still propagates and restores remaining state.
+        gl.scissorEnabled = true;
+        gl.lastClearColor[0] = 0.25f;
+        gl.lastClearColor[1] = 0.5f;
+        gl.lastClearColor[2] = 0.75f;
+        gl.lastClearColor[3] = 1.0f;
+        gl.lastClearDepth = 0.5;
+        gl.throwOnScissorEnable = new IllegalStateException("scissor only boom");
+        caught = null;
+        try {
+            driver.executeShadowPass(bridge, gl, null, null, null, null);
+        } catch (RuntimeException e) {
+            caught = e;
+        } finally {
+            gl.throwOnScissorEnable = null;
+        }
+        checkEq("scissor only boom", caught != null ? caught.getMessage() : null, "restore failure propagated");
+        checkNear(0.25f, gl.lastClearColor[0], 0.0f, "clearColor still restored when scissor restore throws");
+        checkNear(0.5, gl.lastClearDepth, 0.0, "clearDepth still restored when scissor restore throws");
+        check(!driver.isInShadowPass(), "driver exited shadow pass after restore throw");
+    }
+
+    private static void testShadowPassManagedGlStateSyncMc26Restore() {
+        ClassLoader empty = new ClassLoader(null) {};
+        check(Lwjgl3ShadowGl.bind(HostAbi.MC_1_21_1, empty, null) == null, "1.21.1 absent -> null");
+        check(Lwjgl3ShadowGl.bind(HostAbi.MC_26_1_2, empty, null) == null, "26.1.2 absent -> null");
+
+        final FakeShadowGl gl = new FakeShadowGl();
+        gl.drawFbo = 7;
+        gl.readFbo = 19;
+        gl.currentProgram = 4;
+        gl.viewport[2] = 1280;
+        gl.viewport[3] = 720;
+
+        final int[] cached = new int[] { 19, 7 }; // [readFbo, writeFbo]
+        final int[] bypassViolations = new int[] { 0 };
+        final int[] programClears = new int[] { 0 };
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setManagedGlStateSync(new ManagedGlStateSync() {
+            @Override public void bindFramebuffer(int target, int framebuffer) {
+                if (!bridge.isBypassActive()) {
+                    bypassViolations[0]++;
+                }
+                if (target == ShaderGbufferBridge.GL_READ_FRAMEBUFFER
+                        || target == ShaderGbufferBridge.GL_FRAMEBUFFER) {
+                    cached[0] = framebuffer;
+                }
+                if (target == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER
+                        || target == ShaderGbufferBridge.GL_FRAMEBUFFER) {
+                    cached[1] = framebuffer;
+                }
+            }
+            @Override public void useProgram(int program) {
+                if (!bridge.isBypassActive()) {
+                    bypassViolations[0]++;
+                }
+            }
+            @Override public void clearCachedProgramIfNeeded(int previousProgram, int newProgram) {
+                programClears[0]++;
+                if (!bridge.isBypassActive()) {
+                    bypassViolations[0]++;
+                }
+            }
+        });
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setEnabled(true);
+
+        ShaderShadowPassDriver driver = new ShaderShadowPassDriver();
+        driver.setExternalShadowTarget(33, 0, 1024, true);
+
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                checkEq(33, cached[0], "cached readFbo == 33 during shadow draw");
+                checkEq(33, cached[1], "cached writeFbo == 33 during shadow draw");
+                // Simulate 26.1.2 GlCommandEncoder.finishRenderPass binding 0 via GlStateManager.
+                cached[0] = 0;
+                cached[1] = 0;
+                gl.readFbo = 0;
+                gl.drawFbo = 0;
+                gl.currentProgram = 88;
+            }
+        }, null, null, null), "shadow pass with managed sync succeeded");
+
+        checkEq(19, gl.readFbo, "raw readFbo restored to 19");
+        checkEq(7, gl.drawFbo, "raw drawFbo restored to 7");
+        checkEq(19, cached[0], "cached readFbo resynced to 19");
+        checkEq(7, cached[1], "cached writeFbo resynced to 7");
+        checkEq(4, gl.currentProgram, "raw program restored to 4");
+        check(programClears[0] >= 1, "clearCachedProgramIfNeeded triggered on restore");
+        checkEq(0, bypassViolations[0], "zero managed sync calls outside bypass");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth == 0 after pass");
+
+        // Subsequent managed bind of 0 sees cached 19/7 != 0 and applies to raw GL.
+        if (cached[0] != 0) {
+            cached[0] = 0;
+            gl.readFbo = 0;
+        }
+        if (cached[1] != 0) {
+            cached[1] = 0;
+            gl.drawFbo = 0;
+        }
+        checkEq(0, gl.readFbo, "subsequent managed bind(0) moved raw readFbo to 0");
+        checkEq(0, gl.drawFbo, "subsequent managed bind(0) moved raw drawFbo to 0");
+    }
+
+    private static void testNativeShaderBridgeMixedFlagFiltering() throws IOException {
+        int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        progs[ShaderGbufferBridge.STAGE_NONE] = 88;
+        progs[ShaderGbufferBridge.STAGE_SHADOW] = 50;
+        progs[ShaderGbufferBridge.STAGE_SHADOW_SOLID] = 51;
+        progs[ShaderGbufferBridge.STAGE_SHADOW_ENTITIES] = 55;
+        progs[6] = 99;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_BASIC] = 100;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 113;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT] = 126;
+
+        final boolean[] lastEnabled = new boolean[1];
+        final int[][] lastProgs = new int[1][];
+        final int[] lastHandles = new int[3]; // gbufFbo, shadowFbo, depthTex1
+        final int[] applyCalls = new int[1];
+        StateTarget target = new StateTarget() {
+            @Override public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                applyCalls[0]++;
+                lastEnabled[0] = en;
+                lastProgs[0] = sp;
+                lastHandles[0] = gf;
+                lastHandles[1] = sf;
+                lastHandles[2] = d1;
+            }
+        };
+
+        NativeShaderBridge nsb = new NativeShaderBridge();
+        byte[] pkt = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+
+        // flags == 2 (gbuffers-only): drops shadow programs, invalid slots, shadowFbo, and depthTex1.
+        ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS, 1024, 10, 20, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 1, 2), "flags=2 applied");
+        check(lastEnabled[0], "flags=2 enabled");
+        checkEq(10, lastHandles[0], "flags=2 gbufFbo=10");
+        checkEq(0, lastHandles[1], "flags=2 shadowFbo=0");
+        checkEq(0, lastHandles[2], "flags=2 depthTex1=0");
+        for (int i = 0; i < ShaderGbufferBridge.STAGE_GBUFFERS_BASIC; i++) {
+            checkEq(0, lastProgs[0][i], "flags=2 dropped non-gbuffer slot " + i);
+        }
+        checkEq(100, lastProgs[0][ShaderGbufferBridge.STAGE_GBUFFERS_BASIC], "flags=2 kept gbuffers_basic");
+        checkEq(104, lastProgs[0][ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN], "flags=2 kept gbuffers_terrain");
+        checkEq(113, lastProgs[0][ShaderGbufferBridge.STAGE_GBUFFERS_WATER], "flags=2 kept gbuffers_water");
+        checkEq(126, lastProgs[0][ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT], "flags=2 kept textured_lit");
+
+        // flags == 1 (shadow-only): drops gbuffer programs, invalid slots, gbufFbo, and depthTex1.
+        ShaderState.encode(true, NativeShaderBridge.FLAG_SHADOW, 1024, 10, 20, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 1, 2), "flags=1 applied");
+        check(lastEnabled[0], "flags=1 enabled");
+        checkEq(0, lastHandles[0], "flags=1 gbufFbo=0");
+        checkEq(20, lastHandles[1], "flags=1 shadowFbo=20");
+        checkEq(0, lastHandles[2], "flags=1 depthTex1=0");
+        checkEq(0, lastProgs[0][0], "flags=1 dropped STAGE_NONE");
+        checkEq(50, lastProgs[0][ShaderGbufferBridge.STAGE_SHADOW], "flags=1 kept shadow");
+        checkEq(51, lastProgs[0][ShaderGbufferBridge.STAGE_SHADOW_SOLID], "flags=1 kept shadow_solid");
+        checkEq(55, lastProgs[0][ShaderGbufferBridge.STAGE_SHADOW_ENTITIES], "flags=1 kept shadow_entities");
+        for (int i = ShaderGbufferBridge.STAGE_SHADOW_ENTITIES + 1; i < NativeShaderBridge.SHADER_STATE_STAGE_COUNT; i++) {
+            checkEq(0, lastProgs[0][i], "flags=1 dropped non-shadow slot " + i);
+        }
+
+        // flags == 3 (shadow + gbuffers, no depth snapshot): keeps both stage families, zeroes depthTex1.
+        int sg = NativeShaderBridge.FLAG_SHADOW | NativeShaderBridge.FLAG_GBUFFERS;
+        ShaderState.encode(true, sg, 1024, 10, 20, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 1, 2), "flags=3 applied");
+        checkEq(50, lastProgs[0][ShaderGbufferBridge.STAGE_SHADOW], "flags=3 kept shadow");
+        checkEq(104, lastProgs[0][ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN], "flags=3 kept terrain");
+        checkEq(0, lastProgs[0][6], "flags=3 dropped gap slot 6");
+        checkEq(0, lastHandles[2], "flags=3 depthTex1=0 without FLAG_DEPTH_SNAPSHOT");
+
+        // flags == 3 with shadowFbo == 0: drops shadow programs because shadow pass is unallocated.
+        ShaderState.encode(true, sg, 1024, 10, 0, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 1, 2), "flags=3 shadowFbo=0 applied");
+        checkEq(0, lastProgs[0][ShaderGbufferBridge.STAGE_SHADOW], "flags=3 shadowFbo=0 drops shadow prog");
+        checkEq(104, lastProgs[0][ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN], "flags=3 shadowFbo=0 keeps terrain");
+
+        // flags == 6 (gbuffers + depth snapshot): keeps gbuffers + depthTex1, drops shadow programs.
+        int gd = NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_DEPTH_SNAPSHOT;
+        ShaderState.encode(true, gd, 1024, 10, 20, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 1, 2), "flags=6 applied");
+        checkEq(0, lastProgs[0][ShaderGbufferBridge.STAGE_SHADOW], "flags=6 drops shadow prog");
+        checkEq(104, lastProgs[0][ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN], "flags=6 keeps terrain");
+        checkEq(30, lastHandles[2], "flags=6 forwards depthTex1=30");
+
+        // flags == 8 (cloud-only): disables pipeline and drops all geometry/shadow programs and depthTex1.
+        ShaderState.encode(true, NativeShaderBridge.FLAG_SUPPRESS_CLOUDS, 1024, 10, 20, 30, progs, pkt, 0);
+        check(nsb.syncShaderState(pkt, target, 1, 2), "flags=8 disables active pipeline");
+        check(!lastEnabled[0], "flags=8 disabled");
+        check(lastProgs[0] == null, "flags=8 passes null stagePrograms");
+        checkEq(0, lastHandles[0], "flags=8 gbufFbo=0");
+        checkEq(0, lastHandles[1], "flags=8 shadowFbo=0");
+        checkEq(0, lastHandles[2], "flags=8 depthTex1=0");
+        check(nsb.shouldSuppressVanillaClouds(), "flags=8 keeps clouds suppressed");
+
+        // Fresh bridge starting directly on flags == 8 never invokes target.apply.
+        int callsBeforeFresh = applyCalls[0];
+        NativeShaderBridge fresh = new NativeShaderBridge();
+        check(!fresh.syncShaderState(pkt, target, 1, 2), "fresh flags=8 does not activate target");
+        checkEq(callsBeforeFresh, applyCalls[0], "fresh flags=8 emits 0 target.apply calls");
+        check(fresh.shouldSuppressVanillaClouds(), "fresh flags=8 suppresses clouds");
+
+        // End-to-end HostCoreRuntime check: flags=2 hides shadow programs and depthSnapshotFbo.
+        Path tmp = Files.createTempDirectory("marrow-nsb-mixed-flags");
+        HostCoreRuntime rt = null;
+        try {
+            rt = new HostCoreRuntime(new MockBackend(), tmp, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            rt.hostFrame().putInt(HostAbi.HF_DEPTHTEX1_FBO, 77);
+            NativeShaderBridge rtNsb = new NativeShaderBridge(rt.diagnostics());
+
+            ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS, 1024, 10, 20, 30, progs, pkt, 0);
+            check(rtNsb.syncShaderState(pkt, rt), "runtime flags=2 applied");
+            check(!ShaderShadowPassDriver.hasShadowProgram(rt.gbufferBridge()),
+                    "runtime hasShadowProgram false for flags=2");
+            checkEq(0, rt.hostFrame().getInt(HostAbi.HF_DEPTHTEX1), "runtime HF_DEPTHTEX1 zeroed for flags=2");
+            checkEq(0, rt.gbufferBridge().getDepthtex1Fbo(), "runtime depthtex1Fbo zeroed for flags=2");
+
+            int all = NativeShaderBridge.FLAG_SHADOW | NativeShaderBridge.FLAG_GBUFFERS
+                    | NativeShaderBridge.FLAG_DEPTH_SNAPSHOT;
+            ShaderState.encode(true, all, 1024, 10, 20, 30, progs, pkt, 0);
+            check(rtNsb.syncShaderState(pkt, rt), "runtime flags=7 applied");
+            check(ShaderShadowPassDriver.hasShadowProgram(rt.gbufferBridge()),
+                    "runtime hasShadowProgram true for flags=7");
+            checkEq(30, rt.hostFrame().getInt(HostAbi.HF_DEPTHTEX1), "runtime HF_DEPTHTEX1 == 30 for flags=7");
+            checkEq(77, rt.gbufferBridge().getDepthtex1Fbo(), "runtime depthtex1Fbo == 77 for flags=7");
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            Files.deleteIfExists(tmp);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Helpers & test doubles
     // -----------------------------------------------------------------------
@@ -1529,10 +1847,20 @@ public final class ShaderShadowPassDriverTest {
         float polyOffsetFactor;
         float polyOffsetUnits;
         final boolean[] colorMask = new boolean[] { true, true, true, true };
+        boolean scissorEnabled;
+        boolean scissorEnabledAtClear;
         final float[] lastClearColor = new float[4];
+        final float[] clearColorAtClear = new float[4];
         double lastClearDepth;
+        double clearDepthAtClear;
         int lastClearMask;
         int clearCount;
+        int clearColorCalls;
+        int clearDepthCalls;
+        RuntimeException throwOnClear;
+        int throwOnClearColorCall;
+        int throwOnClearDepthCall;
+        RuntimeException throwOnScissorEnable;
         int blitCount;
         int totalCalls;
 
@@ -1660,20 +1988,38 @@ public final class ShaderShadowPassDriverTest {
         @Override public void readBuffer(int mode) { totalCalls++; }
         @Override public void clearColor(float r, float g, float b, float a) {
             totalCalls++;
+            clearColorCalls++;
+            if (throwOnClearColorCall > 0 && clearColorCalls == throwOnClearColorCall) {
+                throw new IllegalStateException("clearColor boom");
+            }
             lastClearColor[0] = r; lastClearColor[1] = g; lastClearColor[2] = b; lastClearColor[3] = a;
         }
-        @Override public void clearDepth(double depth) { totalCalls++; lastClearDepth = depth; }
+        @Override public void clearDepth(double depth) {
+            totalCalls++;
+            clearDepthCalls++;
+            if (throwOnClearDepthCall > 0 && clearDepthCalls == throwOnClearDepthCall) {
+                throw new IllegalStateException("clearDepth boom");
+            }
+            lastClearDepth = depth;
+        }
         @Override public void clear(int mask) {
             totalCalls++;
             clearCount++;
             lastClearMask = mask;
+            System.arraycopy(lastClearColor, 0, clearColorAtClear, 0, 4);
+            clearDepthAtClear = lastClearDepth;
+            scissorEnabledAtClear = scissorEnabled;
             events.add("CLEAR");
+            if (throwOnClear != null) {
+                throw throwOnClear;
+            }
         }
         @Override public boolean isEnabled(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { return cullFaceEnabled; }
             if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { return depthTestEnabled; }
             if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { return polyOffsetEnabled; }
+            if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { return scissorEnabled; }
             return false;
         }
         @Override public void enable(int cap) {
@@ -1681,12 +2027,19 @@ public final class ShaderShadowPassDriverTest {
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { cullFaceEnabled = true; }
             else if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { depthTestEnabled = true; }
             else if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { polyOffsetEnabled = true; }
+            else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
+                if (throwOnScissorEnable != null) {
+                    throw throwOnScissorEnable;
+                }
+                scissorEnabled = true;
+            }
         }
         @Override public void disable(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { cullFaceEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { depthTestEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { polyOffsetEnabled = false; }
+            else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { scissorEnabled = false; }
         }
         @Override public void depthMask(boolean flag) { totalCalls++; depthMask = flag; }
         @Override public void depthFunc(int func) { totalCalls++; depthFunc = func; }
@@ -1717,7 +2070,16 @@ public final class ShaderShadowPassDriverTest {
             totalCalls++;
             if (pname == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FACTOR) { return polyOffsetFactor; }
             if (pname == ShaderShadowPassDriver.GL_POLYGON_OFFSET_UNITS) { return polyOffsetUnits; }
+            if (pname == ShaderShadowPassDriver.GL_DEPTH_CLEAR_VALUE) { return (float) lastClearDepth; }
             return 0.0f;
+        }
+        @Override public boolean getFloatv(int pname, float[] out) {
+            totalCalls++;
+            if (pname == ShaderShadowPassDriver.GL_COLOR_CLEAR_VALUE && out != null && out.length >= 4) {
+                System.arraycopy(lastClearColor, 0, out, 0, 4);
+                return true;
+            }
+            return false;
         }
         @Override public boolean getBoolean(int pname) {
             totalCalls++;
@@ -1740,11 +2102,14 @@ public final class ShaderShadowPassDriverTest {
         static final float[] firstBorder = new float[4];
         static final float[] lastBorder = new float[4];
         static byte[] colorMaskBytes = new byte[4];
+        static float[] clearColorValues = new float[4];
         static boolean lastBoolBufDirectAnd16;
 
         static void reset() {
             nextId = 1; liveFbos = 0; liveTex = 0; borderCalled = false;
-            Arrays.fill(firstBorder, 0.0f); Arrays.fill(lastBorder, 0.0f); lastBoolBufDirectAnd16 = false;
+            Arrays.fill(firstBorder, 0.0f); Arrays.fill(lastBorder, 0.0f);
+            clearColorValues = new float[4];
+            lastBoolBufDirectAnd16 = false;
         }
         public static void glBindFramebuffer(int t, int f) {}
         public static void glBlitFramebuffer(int a, int b, int c, int d, int e, int f, int g, int h, int m, int fl) {}
@@ -1785,6 +2150,11 @@ public final class ShaderShadowPassDriverTest {
         public static void glPolygonOffset(float f, float u) {}
         public static void glCullFace(int m) {}
         public static float glGetFloat(int p) { return 0.0f; }
+        public static void glGetFloatv(int p, float[] out) {
+            if (p == ShaderShadowPassDriver.GL_COLOR_CLEAR_VALUE && out != null) {
+                System.arraycopy(clearColorValues, 0, out, 0, Math.min(4, out.length));
+            }
+        }
         public static boolean glGetBoolean(int p) { return false; }
         public static void glGetBooleanv(int p, ByteBuffer b) {
             lastBoolBufDirectAnd16 = b.isDirect() && b.capacity() >= 16;
@@ -1797,9 +2167,15 @@ public final class ShaderShadowPassDriverTest {
         static int liveTex;
         static boolean borderCalled;
         static boolean lastFloatBufDirect;
+        static boolean lastGetFloatBufDirectAnd16;
+        static float[] clearColorValues = new float[4];
         static byte[] colorMaskBytes = new byte[4];
 
-        static void reset() { nextId = 1; liveTex = 0; borderCalled = false; lastFloatBufDirect = false; }
+        static void reset() {
+            nextId = 1; liveTex = 0; borderCalled = false;
+            lastFloatBufDirect = false; lastGetFloatBufDirectAnd16 = false;
+            clearColorValues = new float[4];
+        }
         public static void glDrawBuffers(IntBuffer b) {}
         public static void glUseProgram(int p) {}
         public static void glViewport(int x, int y, int w, int h) {}
@@ -1830,6 +2206,14 @@ public final class ShaderShadowPassDriverTest {
         public static void glPolygonOffset(float f, float u) {}
         public static void glCullFace(int m) {}
         public static float glGetFloat(int p) { return 0.0f; }
+        public static void glGetFloat(int p, FloatBuffer b) {
+            lastGetFloatBufDirectAnd16 = b.isDirect() && b.capacity() >= 16;
+            if (p == ShaderShadowPassDriver.GL_COLOR_CLEAR_VALUE) {
+                for (int i = 0; i < 4 && i < b.capacity(); i++) {
+                    b.put(i, clearColorValues[i]);
+                }
+            }
+        }
         public static boolean glGetBoolean(int p) { return false; }
         public static void glGetBoolean(int p, ByteBuffer b) {
             for (int i = 0; i < colorMaskBytes.length; i++) { b.put(i, colorMaskBytes[i]); }

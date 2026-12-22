@@ -744,28 +744,36 @@ public final class HostWorldActions {
     }
 
     private static final class SpawnOutcome {
-        static final SpawnOutcome ALL_SPAWNED = new SpawnOutcome(true, null);
-        static final SpawnOutcome NONE_SPAWNED = new SpawnOutcome(false, null);
+        static final SpawnOutcome ALL_SPAWNED = new SpawnOutcome(true, null, false);
+        static final SpawnOutcome NONE_SPAWNED = new SpawnOutcome(false, null, false);
 
         final boolean complete;
         final DropItemsCommand remainder;
+        final boolean remainderQueued;
 
-        private SpawnOutcome(boolean complete, DropItemsCommand remainder) {
+        private SpawnOutcome(boolean complete, DropItemsCommand remainder, boolean remainderQueued) {
             this.complete = complete;
             this.remainder = remainder;
+            this.remainderQueued = remainderQueued;
         }
 
         static SpawnOutcome partial(DropItemsCommand remainder) {
-            return new SpawnOutcome(false, remainder);
+            return new SpawnOutcome(false, remainder, false);
+        }
+
+        static SpawnOutcome partialQueued(DropItemsCommand remainder) {
+            return new SpawnOutcome(false, remainder, true);
         }
     }
 
     /**
      * Executes or queues a decoded {@link DropItemsCommand}.
      *
-     * <p>When a split drop spawns at least one entity before a subsequent entity fails, only the
-     * unspawned remainder is queued for retry on {@link #flushPendingDrops(Object)} so callers never
-     * duplicate already-spawned stacks or lose remaining items.
+     * <p>Multi-entity split drops reserve one pending-queue slot before spawning the first entity so
+     * a full queue rejects the command before mutating the world. When a split drop spawns at least
+     * one entity before a subsequent entity fails, the reserved slot converts directly into the
+     * queued remainder for retry on {@link #flushPendingDrops(Object)} so callers never duplicate
+     * already-spawned stacks or lose remaining items.
      */
     public boolean handleDropItems(Object server, DropItemsCommand cmd) {
         if (cmd == null) {
@@ -782,20 +790,20 @@ public final class HostWorldActions {
         if (level == null) {
             return enqueuePendingDrop(cmd);
         }
-        SpawnOutcome outcome = spawnDropInLevel(sh, level, cmd);
+        SpawnOutcome outcome = spawnDropInLevel(sh, level, cmd, true);
         if (outcome.complete) {
             return true;
         }
         if (outcome.remainder != null) {
-            if (enqueuePendingDrop(outcome.remainder)) {
+            if (outcome.remainderQueued) {
                 diag.warn("HWA_DROP_PARTIAL_REQUEUE",
                         "Partial CMD_DROP_ITEMS spawn dim=" + cmd.dim
                                 + "; queued remaining entries=" + outcome.remainder.stackCount());
                 return true;
             }
-            diag.warn("HWA_DROP_PARTIAL_OVERFLOW",
+            diag.warn("HWA_DROP_PARTIAL_CLEARED",
                     "Partial CMD_DROP_ITEMS spawn dim=" + cmd.dim
-                            + "; pending queue full, remainder dropped entries="
+                            + "; pending queue cleared mid-spawn, remainder dropped entries="
                             + outcome.remainder.stackCount());
             return false;
         }
@@ -847,7 +855,7 @@ public final class HostWorldActions {
                     }
                     stillPending.add(cmd);
                 } else {
-                    SpawnOutcome outcome = spawnDropInLevel(sh, level, cmd);
+                    SpawnOutcome outcome = spawnDropInLevel(sh, level, cmd, false);
                     if (outcome.complete) {
                         flushed++;
                     } else if (outcome.remainder != null) {
@@ -908,7 +916,8 @@ public final class HostWorldActions {
         }
     }
 
-    private SpawnOutcome spawnDropInLevel(ServerHandles sh, Object level, DropItemsCommand cmd) {
+    private SpawnOutcome spawnDropInLevel(
+            ServerHandles sh, Object level, DropItemsCommand cmd, boolean reservePendingSlot) {
         if (sh == null || level == null) {
             return SpawnOutcome.NONE_SPAWNED;
         }
@@ -966,23 +975,66 @@ public final class HostWorldActions {
             }
         }
 
-        double[] vel = cmd.velPacked != 0 ? unpackVelocity(cmd.velPacked) : null;
-        int spawnedCount = 0;
-        for (int i = 0; i < chunksToSpawn.size(); i++) {
-            PlannedDropChunk chunk = chunksToSpawn.get(i);
-            if (spawnSingleItemEntity(sh, level, cmd.x, cmd.y, cmd.z, chunk.stack, vel)) {
-                spawnedCount++;
-            } else {
-                if (spawnedCount == 0) {
+        boolean slotHeld = false;
+        long reservedClearEpoch = 0L;
+        if (reservePendingSlot && chunksToSpawn.size() > 1) {
+            synchronized (pendingLock) {
+                if (pendingDrops.size() + inFlightPendingDrops >= MAX_PENDING_DROPS) {
+                    pendingOverflowCount.incrementAndGet();
+                    diag.warn("HWA_DROP_QUEUE_FULL",
+                            "Rejected split CMD_DROP_ITEMS: pending queue full cap=" + MAX_PENDING_DROPS);
                     return SpawnOutcome.NONE_SPAWNED;
                 }
-                long[] failedByEntry = new long[cmd.stackCount()];
-                for (int j = i; j < chunksToSpawn.size(); j++) {
-                    PlannedDropChunk rem = chunksToSpawn.get(j);
-                    failedByEntry[rem.entryIndex] += rem.count;
-                }
-                return SpawnOutcome.partial(buildRemainderCommand(cmd, failedByEntry));
+                inFlightPendingDrops++;
+                reservedClearEpoch = pendingClearEpoch;
+                slotHeld = true;
             }
+        }
+        DropItemsCommand partialRemainder = null;
+        boolean partialQueued = false;
+        boolean noneSpawned = false;
+        try {
+            double[] vel = cmd.velPacked != 0 ? unpackVelocity(cmd.velPacked) : null;
+            int spawnedCount = 0;
+            for (int i = 0; i < chunksToSpawn.size(); i++) {
+                PlannedDropChunk chunk = chunksToSpawn.get(i);
+                if (spawnSingleItemEntity(sh, level, cmd.x, cmd.y, cmd.z, chunk.stack, vel)) {
+                    spawnedCount++;
+                } else {
+                    if (spawnedCount == 0) {
+                        noneSpawned = true;
+                        break;
+                    }
+                    long[] failedByEntry = new long[cmd.stackCount()];
+                    for (int j = i; j < chunksToSpawn.size(); j++) {
+                        PlannedDropChunk rem = chunksToSpawn.get(j);
+                        failedByEntry[rem.entryIndex] += rem.count;
+                    }
+                    partialRemainder = buildRemainderCommand(cmd, failedByEntry);
+                    break;
+                }
+            }
+        } finally {
+            if (slotHeld) {
+                slotHeld = false;
+                synchronized (pendingLock) {
+                    if (inFlightPendingDrops > 0) {
+                        inFlightPendingDrops--;
+                    }
+                    if (partialRemainder != null && pendingClearEpoch == reservedClearEpoch) {
+                        pendingDrops.addLast(partialRemainder);
+                        partialQueued = true;
+                    }
+                }
+            }
+        }
+        if (noneSpawned) {
+            return SpawnOutcome.NONE_SPAWNED;
+        }
+        if (partialRemainder != null) {
+            return partialQueued
+                    ? SpawnOutcome.partialQueued(partialRemainder)
+                    : SpawnOutcome.partial(partialRemainder);
         }
         return SpawnOutcome.ALL_SPAWNED;
     }

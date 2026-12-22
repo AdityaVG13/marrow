@@ -3,6 +3,8 @@ package com.marrow.hostcore;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -42,26 +44,32 @@ import java.util.Objects;
  * <h3>Minecraft 1.21.1</h3>
  * <ul>
  *   <li>{@code com/mojang/blaze3d/platform/GlStateManager._glUseProgram (I)V}:
- *       public static, unobfuscated, unmapped in {@code builtin.blood}. Delegates directly
- *       to {@code GL20.glUseProgram(I)V}. Primary {@link #interceptUseProgram(int)} hook.</li>
+ *       public static, unobfuscated, mapped in {@code packages/core/mappings/builtin.blood:1511}
+ *       (class at line 856). Confirmed via read-only {@code javap} to call
+ *       {@code GL20.glUseProgram(I)V} directly with no program cache. Primary
+ *       {@link #interceptUseProgram(int)} hook.</li>
  *   <li>{@code com/mojang/blaze3d/platform/GlStateManager._glBindFramebuffer (II)V}:
- *       public static, unobfuscated, unmapped in {@code builtin.blood}. Delegates directly
- *       to {@code GL30.glBindFramebuffer(II)V}. Primary {@link #interceptBindFramebuffer(int, int)} hook.</li>
+ *       public static, unobfuscated, mapped in {@code packages/core/mappings/builtin.blood:1512}.
+ *       Confirmed via read-only {@code javap} to call {@code GL30.glBindFramebuffer(II)V}
+ *       directly with no framebuffer cache, so no {@link ManagedGlStateSync} hook is needed on
+ *       1.21.1. Primary {@link #interceptBindFramebuffer(int, int)} hook.</li>
  *   <li>{@code com/mojang/blaze3d/shaders/ProgramManager.glUseProgram (I)V}:
- *       public static, unmapped in {@code builtin.blood}. Forwards straight to
- *       {@code GlStateManager._glUseProgram(I)V}.</li>
+ *       public static, mapped in {@code packages/core/mappings/builtin.blood:1513} (class at
+ *       line 857). Forwards straight to {@code GlStateManager._glUseProgram(I)V}.</li>
  *   <li>{@code com/mojang/blaze3d/pipeline/RenderTarget.bindWrite (Z)V}:
  *       public virtual, mapped in {@code builtin.blood} (with field {@code frameBufferId: I}
  *       and {@code unbindWrite ()V}). Dispatches to private {@code _bindWrite (Z)V}
- *       (unmapped), which calls {@code GlStateManager._glBindFramebuffer(0x8D40, frameBufferId)}
- *       and resets the viewport when the boolean argument is {@code true}. Use
- *       {@link #shouldSuppressBindWrite(int)} to avoid both FBO hijack and viewport reset.</li>
+ *       (mapped in {@code packages/core/mappings/builtin.blood:1514}), which calls
+ *       {@code GlStateManager._glBindFramebuffer(0x8D40, frameBufferId)} and resets the viewport
+ *       when the boolean argument is {@code true}. Use {@link #shouldSuppressBindWrite(int)} to
+ *       avoid both FBO hijack and viewport reset.</li>
  *   <li>{@code net/minecraft/client/renderer/ShaderInstance.apply ()V}:
  *       public virtual, mapped in {@code builtin.blood} (with {@code clear ()V},
  *       {@code getId ()I}, {@code getName ()Ljava/lang/String;}). Caches the last program ID
  *       in a static field and calls {@code ProgramManager.glUseProgram(id)} only on change.</li>
  *   <li>{@code net/minecraft/client/renderer/RenderStateShard.setupRenderState ()V}:
- *       public virtual, unmapped in {@code builtin.blood}; inherited without override by
+ *       public virtual, mapped in {@code packages/core/mappings/builtin.blood:1515} (class at
+ *       line 858; {@code clearRenderState ()V} at line 1516); inherited without override by
  *       {@code net/minecraft/client/renderer/RenderType} (class mapped in {@code builtin.blood}).
  *       Invoked at bytecode offset 4 of
  *       {@code LevelRenderer.renderSectionLayer (Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V}
@@ -73,12 +81,15 @@ import java.util.Objects;
  * <h3>Minecraft 26.1.2 (unobfuscated)</h3>
  * <ul>
  *   <li>{@code com/mojang/blaze3d/opengl/GlStateManager._glUseProgram (I)V}:
- *       public static, unmapped in {@code builtin.blood} (moved from {@code platform} to
- *       {@code opengl} package). Delegates directly to {@code GL20.glUseProgram(I)V}.</li>
+ *       public static, mapped in {@code packages/core/mappings/builtin.blood:2444} (moved from
+ *       {@code platform} to {@code opengl} package; class at line 1764). Delegates directly to
+ *       {@code GL20.glUseProgram(I)V} after asserting the render thread.</li>
  *   <li>{@code com/mojang/blaze3d/opengl/GlStateManager._glBindFramebuffer (II)V}:
- *       public static, unmapped in {@code builtin.blood}. Caches static {@code readFbo} and
- *       {@code writeFbo} fields and splits {@code 0x8D40} into separate {@code GL_READ_FRAMEBUFFER}
- *       ({@code 0x8CA8}) and {@code GL_DRAW_FRAMEBUFFER} ({@code 0x8CA9}) binds.</li>
+ *       public static, mapped in {@code packages/core/mappings/builtin.blood:2445}. Caches static
+ *       {@code readFbo} and {@code writeFbo} fields and splits {@code 0x8D40} into separate
+ *       {@code GL_READ_FRAMEBUFFER} ({@code 0x8CA8}) and {@code GL_DRAW_FRAMEBUFFER}
+ *       ({@code 0x8CA9}) binds. Kept synchronized through {@link ManagedGlStateSync} under
+ *       {@link #beginBypass()} so raw binds never leave the cache stale.</li>
  *   <li>{@code com/mojang/blaze3d/pipeline/RenderTarget}:
  *       mapped in {@code builtin.blood} ({@code width}, {@code height}, {@code resize (II)V},
  *       {@code getColorTexture}, {@code getDepthTexture}). Has no {@code bindWrite} method;
@@ -305,6 +316,7 @@ public final class ShaderGbufferBridge {
     private final GlCallbacks gl;
     private final ShaderFrameUniforms uniforms;
     private final HostDiagRing diag;
+    private volatile ManagedGlStateSync managedGlStateSync;
 
     private final int[] stagePrograms = new int[STAGE_TABLE_SIZE];
     private final int[][] stageDrawBuffers = new int[STAGE_TABLE_SIZE][];
@@ -1438,6 +1450,20 @@ public final class ShaderGbufferBridge {
         return bypassDepth;
     }
 
+    /**
+     * Installs an optional {@link ManagedGlStateSync} hook (for example on Minecraft 26.1.2+ where
+     * {@code GlStateManager._glBindFramebuffer} caches {@code readFbo} and {@code writeFbo}), or
+     * clears it when {@code null}.
+     */
+    public void setManagedGlStateSync(ManagedGlStateSync sync) {
+        this.managedGlStateSync = sync;
+    }
+
+    /** Returns the installed {@link ManagedGlStateSync} hook, or {@code null} when unset. */
+    public ManagedGlStateSync getManagedGlStateSync() {
+        return this.managedGlStateSync;
+    }
+
     /** Increments the re-entrant bypass counter so internal GL calls are not intercepted. */
     public void beginBypass() {
         bypassDepth++;
@@ -1516,8 +1542,7 @@ public final class ShaderGbufferBridge {
         bypassDepth++;
         try {
             if (currentProgram != program) {
-                gl.useProgram(program);
-                currentProgram = program;
+                useProgramInternal(program, false);
             }
             uploadGbufferUniforms(program, currentStage, activeStageResolved);
             uniformsReappliedProgram = program;
@@ -1752,7 +1777,7 @@ public final class ShaderGbufferBridge {
             boolean boundGbuffer = false;
             try {
                 if (gbufferFbo > 0 && (gbufferFbo != savedFrameFbo || gbufferFbo != savedFrameReadFbo)) {
-                    gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
+                    bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
                     boundGbuffer = true;
                 }
                 if (defaultDrawBuffers != null && gbufferFbo > 0) {
@@ -1858,12 +1883,11 @@ public final class ShaderGbufferBridge {
 
             inShadowPass = true;
             try {
-                gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+                bindFramebufferInternal(GL_FRAMEBUFFER, shadowFbo);
                 gl.viewport(0, 0, shadowResolution, shadowResolution);
                 int shadowProg = resolveProgramId(STAGE_SHADOW, stagePrograms);
                 if (shadowProg > 0) {
-                    gl.useProgram(shadowProg);
-                    currentProgram = shadowProg;
+                    useProgramInternal(shadowProg, false);
                 }
                 int[] shadowBufs = stageDrawBuffers[STAGE_SHADOW];
                 if (shadowBufs != null) {
@@ -1925,8 +1949,7 @@ public final class ShaderGbufferBridge {
                 }
             }
             try {
-                gl.useProgram(savedShadowProgram);
-                currentProgram = savedShadowProgram;
+                useProgramInternal(savedShadowProgram, true);
             } catch (Throwable t) {
                 firstError = recordRestoreFailure("endShadowPass.useProgram", firstError, t);
             }
@@ -2044,7 +2067,7 @@ public final class ShaderGbufferBridge {
                         currentProgram = savedStageProgram;
                         prevProgram = savedStageProgram;
                         if (gbufferFbo > 0 && (gbufferFbo != savedStageFbo || gbufferFbo != savedStageReadFbo)) {
-                            gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
+                            bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
                             boundStandaloneFbo = true;
                         }
                     }
@@ -2054,7 +2077,7 @@ public final class ShaderGbufferBridge {
                     if (curDraw != gbufferFbo) {
                         reboundPrevDrawFbo = curDraw;
                         reboundPrevReadFbo = gl.getBoundReadFramebuffer();
-                        gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
+                        bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
                         reboundFrameGbuffer = true;
                     }
                 }
@@ -2062,8 +2085,7 @@ public final class ShaderGbufferBridge {
                 int resolvedStage = resolveStageId(stage, stagePrograms);
                 int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
                 if (prog > 0 && prog != currentProgram) {
-                    gl.useProgram(prog);
-                    currentProgram = prog;
+                    useProgramInternal(prog, false);
                     changedProgram = true;
                 }
 
@@ -2113,8 +2135,7 @@ public final class ShaderGbufferBridge {
                 }
                 if (changedProgram || currentProgram != prevProgram) {
                     try {
-                        gl.useProgram(prevProgram);
-                        currentProgram = prevProgram;
+                        useProgramInternal(prevProgram, true);
                     } catch (Throwable rt) {
                         recordRestoreFailure("beginStage.useProgram", t, rt);
                     }
@@ -2159,8 +2180,9 @@ public final class ShaderGbufferBridge {
                 int targetProg = shadowRoot > 0 ? shadowRoot : savedShadowProgram;
                 try {
                     if (targetProg != currentProgram) {
-                        gl.useProgram(targetProg);
-                        currentProgram = targetProg;
+                        useProgramInternal(targetProg, true);
+                    } else {
+                        clearCachedProgramIfNeeded(this.managedGlStateSync, -1, targetProg);
                     }
                 } finally {
                     currentStage = STAGE_SHADOW;
@@ -2181,11 +2203,12 @@ public final class ShaderGbufferBridge {
             try {
                 if (savedStageProgram != currentProgram) {
                     try {
-                        gl.useProgram(savedStageProgram);
-                        currentProgram = savedStageProgram;
+                        useProgramInternal(savedStageProgram, true);
                     } catch (Throwable t) {
                         firstError = recordRestoreFailure("endStage.useProgram", firstError, t);
                     }
+                } else {
+                    clearCachedProgramIfNeeded(this.managedGlStateSync, -1, savedStageProgram);
                 }
                 if (inFrame && stageUsedCustomDrawBuffers && defaultDrawBuffers != null && gbufferFbo > 0) {
                     try {
@@ -2259,8 +2282,7 @@ public final class ShaderGbufferBridge {
                 }
             }
             try {
-                gl.useProgram(savedFrameProgram);
-                currentProgram = savedFrameProgram;
+                useProgramInternal(savedFrameProgram, true);
             } catch (Throwable t) {
                 firstError = recordRestoreFailure("endFrame.useProgram", firstError, t);
             }
@@ -2332,7 +2354,7 @@ public final class ShaderGbufferBridge {
                     createdNew = true;
                     ownedDepthScratchFbo = fbo;
                 }
-                gl.bindFramebuffer(GL_FRAMEBUFFER, fbo);
+                bindFramebufferInternal(GL_FRAMEBUFFER, fbo);
                 gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
                 gl.drawBuffers(null);
                 ownedDepthScratchAttachedTex = tex;
@@ -2359,22 +2381,42 @@ public final class ShaderGbufferBridge {
                         "Failed configuring scratch FBO for depthtex1 texture " + tex + ": " + t);
                 return 0;
             } finally {
-                restoreReadDrawFbos(gl, prevRead, prevDraw, diag);
+                rethrowIfPresent(restoreReadDrawFramebuffers(
+                        "resolveDepthtex1TargetFbo", prevRead, prevDraw, null));
             }
         } finally {
             bypassDepth--;
         }
     }
 
+    private void bindFramebufferInternal(int target, int framebuffer) {
+        gl.bindFramebuffer(target, framebuffer);
+        ManagedGlStateSync sync = this.managedGlStateSync;
+        if (sync != null) {
+            sync.bindFramebuffer(target, framebuffer);
+        }
+    }
+
+    private void useProgramInternal(int program, boolean forceInvalidateCache) {
+        int prev = currentProgram;
+        gl.useProgram(program);
+        currentProgram = program;
+        ManagedGlStateSync sync = this.managedGlStateSync;
+        if (sync != null) {
+            sync.useProgram(program);
+            clearCachedProgramIfNeeded(sync, forceInvalidateCache ? -1 : prev, program);
+        }
+    }
+
     private Throwable restoreReadDrawFramebuffers(String site, int readFbo, int drawFbo, Throwable firstError) {
         Throwable err = firstError;
         try {
-            gl.bindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+            bindFramebufferInternal(GL_READ_FRAMEBUFFER, readFbo);
         } catch (Throwable t) {
             err = recordRestoreFailure(site + ".bindReadFramebuffer", err, t);
         } finally {
             try {
-                gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
+                bindFramebufferInternal(GL_DRAW_FRAMEBUFFER, drawFbo);
             } catch (Throwable t) {
                 err = recordRestoreFailure(site + ".bindDrawFramebuffer", err, t);
             }
@@ -3515,10 +3557,234 @@ public final class ShaderGbufferBridge {
         }
     }
 
+    private static final String MC26_GL_STATE_MANAGER = "com.mojang.blaze3d.opengl.GlStateManager";
+    private static final String MC26_RENDER_SYSTEM = "com.mojang.blaze3d.systems.RenderSystem";
+    private static final String MC26_GL_DEVICE = "com.mojang.blaze3d.opengl.GlDevice";
+    private static final String MC26_GL_COMMAND_ENCODER = "com.mojang.blaze3d.opengl.GlCommandEncoder";
+
+    /**
+     * Optional cache-aware hook keeping Mojang's managed OpenGL state synchronized with bridge
+     * transitions.
+     *
+     * <p>On Minecraft 26.1.2+, {@code com.mojang.blaze3d.opengl.GlStateManager._glBindFramebuffer}
+     * caches static {@code readFbo} and {@code writeFbo}, and
+     * {@code com.mojang.blaze3d.opengl.GlCommandEncoder} caches instance {@code lastProgram}.
+     * Restoring framebuffers through raw LWJGL alone after
+     * {@code GlCommandEncoder.finishRenderPass} binds {@code 0} leaves {@code readFbo}/{@code writeFbo}
+     * at {@code 0}, causing a subsequent managed bind of {@code 0} to be skipped.
+     *
+     * <p>On Minecraft 1.21.1, read-only {@code javap} confirms that
+     * {@code com.mojang.blaze3d.platform.GlStateManager._glBindFramebuffer} and
+     * {@code _glUseProgram} forward straight to LWJGL 3 with no framebuffer or program cache, so
+     * no managed sync hook is required for 1.21.1 or 1.7.10.
+     *
+     * <p>Every bridge call runs while {@link #isBypassActive()} is {@code true} so patched
+     * {@code GlStateManager} methods never re-intercept internal binds or restores.
+     */
+    public interface ManagedGlStateSync {
+        /** Binds {@code framebuffer} on {@code target} through the managed GL state cache. */
+        void bindFramebuffer(int target, int framebuffer);
+
+        /** Installs {@code program} through the managed GL wrapper ({@code 0} unbinds). */
+        void useProgram(int program);
+
+        /**
+         * Invalidates any cached host shader program reference (such as Minecraft 26.1.2's
+         * instance-level {@code GlCommandEncoder.lastProgram}) when a transition changes the active
+         * program or returns from arbitrary host rendering. Default implementation is a no-op.
+         */
+        default void clearCachedProgramIfNeeded(int previousProgram, int newProgram) {
+        }
+    }
+
+    /**
+     * Invokes {@link ManagedGlStateSync#clearCachedProgramIfNeeded(int, int)} when
+     * {@code sync != null} and {@code previousProgram != newProgram}.
+     *
+     * <p>Pass {@code previousProgram = -1} when returning from host rendering (for example
+     * Minecraft 26.1.2's {@code ChunkSectionsToRender.renderGroup}) that may have updated
+     * {@code GlCommandEncoder.lastProgram} without passing through this bridge.
+     */
+    public static void clearCachedProgramIfNeeded(
+            ManagedGlStateSync sync, int previousProgram, int newProgram) {
+        if (sync != null && previousProgram != newProgram) {
+            sync.clearCachedProgramIfNeeded(previousProgram, newProgram);
+        }
+    }
+
+    /**
+     * Reflectively binds a {@link ManagedGlStateSync} targeting Minecraft 26.1.2's
+     * {@code com.mojang.blaze3d.opengl.GlStateManager} (and optional
+     * {@code GlCommandEncoder.lastProgram} invalidation). Returns {@code null} when
+     * {@code mcVersion < HostAbi.MC_26_1_2} or when the class is absent on {@code loader}.
+     */
+    public static ManagedGlStateSync bindManagedGlStateSync(
+            int mcVersion, ClassLoader loader, HostDiagRing diag) {
+        if (mcVersion < HostAbi.MC_26_1_2) {
+            return null;
+        }
+        ClassLoader cl = loader != null ? loader : ShaderGbufferBridge.class.getClassLoader();
+        Class<?> gsm = loadClassOptional(MC26_GL_STATE_MANAGER, cl);
+        if (gsm == null) {
+            return null;
+        }
+        Class<?> renderSystem = loadClassOptional(MC26_RENDER_SYSTEM, cl);
+        Class<?> glDevice = loadClassOptional(MC26_GL_DEVICE, cl);
+        Class<?> glCommandEncoder = loadClassOptional(MC26_GL_COMMAND_ENCODER, cl);
+        return ReflectiveMc26GlStateSync.bindFromClasses(gsm, renderSystem, glDevice, glCommandEncoder, diag);
+    }
+
+    static ManagedGlStateSync bindManagedGlStateSyncFromClasses(
+            Class<?> glStateManagerClass,
+            Class<?> renderSystemClass,
+            Class<?> glDeviceClass,
+            Class<?> glCommandEncoderClass,
+            HostDiagRing diag) {
+        return ReflectiveMc26GlStateSync.bindFromClasses(
+                glStateManagerClass, renderSystemClass, glDeviceClass, glCommandEncoderClass, diag);
+    }
+
+    private static final class ReflectiveMc26GlStateSync implements ManagedGlStateSync {
+        private final MethodHandle bindFramebuffer;
+        private final MethodHandle useProgram;
+        private final MethodHandle getFramebuffer;
+        private final MethodHandle tryGetDevice;
+        private final MethodHandle createCommandEncoder;
+        private final MethodHandle clearLastProgram;
+        private final Class<?> glDeviceClass;
+        private final Class<?> glCommandEncoderClass;
+        private final HostDiagRing diag;
+        private volatile boolean lastProgramClearFailed;
+
+        private ReflectiveMc26GlStateSync(
+                MethodHandle bindFramebuffer,
+                MethodHandle useProgram,
+                MethodHandle getFramebuffer,
+                MethodHandle tryGetDevice,
+                MethodHandle createCommandEncoder,
+                MethodHandle clearLastProgram,
+                Class<?> glDeviceClass,
+                Class<?> glCommandEncoderClass,
+                HostDiagRing diag) {
+            this.bindFramebuffer = bindFramebuffer;
+            this.useProgram = useProgram;
+            this.getFramebuffer = getFramebuffer;
+            this.tryGetDevice = tryGetDevice;
+            this.createCommandEncoder = createCommandEncoder;
+            this.clearLastProgram = clearLastProgram;
+            this.glDeviceClass = glDeviceClass;
+            this.glCommandEncoderClass = glCommandEncoderClass;
+            this.diag = diag;
+        }
+
+        static ReflectiveMc26GlStateSync bindFromClasses(
+                Class<?> gsm,
+                Class<?> renderSystem,
+                Class<?> glDevice,
+                Class<?> glCommandEncoder,
+                HostDiagRing diag) {
+            if (gsm == null) {
+                return null;
+            }
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            MethodHandle bindFbo = findStaticOptional(
+                    pub, gsm, "_glBindFramebuffer", MethodType.methodType(void.class, int.class, int.class));
+            if (bindFbo == null) {
+                return null;
+            }
+            MethodHandle useProg = findStaticOptional(
+                    pub, gsm, "_glUseProgram", MethodType.methodType(void.class, int.class));
+            MethodHandle getFbo = findStaticOptional(
+                    pub, gsm, "getFrameBuffer", MethodType.methodType(int.class, int.class));
+            MethodHandle tryGet = null;
+            MethodHandle createEnc = null;
+            MethodHandle clearLp = null;
+            if (renderSystem != null && glDevice != null && glCommandEncoder != null) {
+                try {
+                    Method tryGetMethod = renderSystem.getMethod("tryGetDevice");
+                    Method createEncMethod = glDevice.getMethod("createCommandEncoder");
+                    Field lpField = glCommandEncoder.getDeclaredField("lastProgram");
+                    lpField.setAccessible(true);
+                    tryGet = pub.unreflect(tryGetMethod).asType(MethodType.methodType(Object.class));
+                    createEnc = pub.unreflect(createEncMethod)
+                            .asType(MethodType.methodType(Object.class, Object.class));
+                    clearLp = MethodHandles.lookup().unreflectSetter(lpField)
+                            .asType(MethodType.methodType(void.class, Object.class, Object.class));
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                    tryGet = null;
+                    createEnc = null;
+                    clearLp = null;
+                    logInfo(diag, "GBUFFER_MC26_ENCODER_SYNC_SKIPPED",
+                            "Optional GlCommandEncoder.lastProgram reset unavailable: " + e);
+                }
+            }
+            return new ReflectiveMc26GlStateSync(
+                    bindFbo, useProg, getFbo, tryGet, createEnc, clearLp, glDevice, glCommandEncoder, diag);
+        }
+
+        boolean hasUseProgram() {
+            return useProgram != null;
+        }
+
+        MethodHandle getFramebufferHandle() {
+            return getFramebuffer;
+        }
+
+        @Override
+        public void bindFramebuffer(int target, int framebuffer) {
+            try {
+                bindFramebuffer.invokeExact(target, framebuffer);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "MC26.GlStateManager._glBindFramebuffer", t);
+            }
+        }
+
+        @Override
+        public void useProgram(int program) {
+            if (useProgram == null) {
+                return;
+            }
+            try {
+                useProgram.invokeExact(program);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "MC26.GlStateManager._glUseProgram", t);
+            }
+        }
+
+        @Override
+        public void clearCachedProgramIfNeeded(int previousProgram, int newProgram) {
+            if (previousProgram == newProgram || clearLastProgram == null || lastProgramClearFailed) {
+                return;
+            }
+            try {
+                Object device = tryGetDevice.invokeExact();
+                if (device == null || !glDeviceClass.isInstance(device)) {
+                    return;
+                }
+                Object encoder = createCommandEncoder.invokeExact(device);
+                if (encoder == null || !glCommandEncoderClass.isInstance(encoder)) {
+                    return;
+                }
+                clearLastProgram.invokeExact(encoder, (Object) null);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                lastProgramClearFailed = true;
+                logWarn(diag, "GBUFFER_MC26_CLEAR_PROGRAM_FAILED",
+                        "Failed clearing GlCommandEncoder.lastProgram; disabling cache reset: " + t);
+            }
+        }
+    }
+
     /**
      * Reflective LWJGL 3 OpenGL callback implementation (Minecraft 1.21.1 and
      * 26.1.2) resolved once via {@link MethodHandle} with zero compile-time
-     * dependency on {@code org.lwjgl.*}.
+     * dependency on {@code org.lwjgl.*}. When Minecraft 26.1.2's
+     * {@code com.mojang.blaze3d.opengl.GlStateManager} is present on the target
+     * {@link ClassLoader}, framebuffer and program binds route through
+     * {@link ManagedGlStateSync} so Mojang's cached {@code readFbo}/{@code writeFbo}
+     * stay synchronized.
      */
     public static final class Lwjgl3GlCallbacks implements GlCallbacks {
         private static final int[] NONE_BUFFER = new int[] { GL_NONE };
@@ -3541,6 +3807,9 @@ public final class ShaderGbufferBridge {
         private final MethodHandle glUniform1f;
         private final MethodHandle glUniform3f;
         private final MethodHandle glUniform4f;
+        private final ManagedGlStateSync managedSync;
+        private final MethodHandle managedGetFramebuffer;
+        private final boolean managedHasUseProgram;
         private final HostDiagRing diag;
 
         private Lwjgl3GlCallbacks(
@@ -3562,6 +3831,9 @@ public final class ShaderGbufferBridge {
                 MethodHandle glUniform1f,
                 MethodHandle glUniform3f,
                 MethodHandle glUniform4f,
+                ManagedGlStateSync managedSync,
+                MethodHandle managedGetFramebuffer,
+                boolean managedHasUseProgram,
                 HostDiagRing diag) {
             this.glBindFramebuffer = glBindFramebuffer;
             this.glBlitFramebuffer = glBlitFramebuffer;
@@ -3581,6 +3853,9 @@ public final class ShaderGbufferBridge {
             this.glUniform1f = glUniform1f;
             this.glUniform3f = glUniform3f;
             this.glUniform4f = glUniform4f;
+            this.managedSync = managedSync;
+            this.managedGetFramebuffer = managedGetFramebuffer;
+            this.managedHasUseProgram = managedHasUseProgram;
             this.diag = diag;
         }
 
@@ -3589,15 +3864,28 @@ public final class ShaderGbufferBridge {
             return bind(loader, null);
         }
 
-        /** Binds LWJGL 3 OpenGL entry points from {@code loader}, logging failure when {@code diag != null}. */
+        /**
+         * Binds LWJGL 3 OpenGL entry points from {@code loader}, attaching optional Minecraft
+         * 26.1.2 {@link ManagedGlStateSync} when {@code com.mojang.blaze3d.opengl.GlStateManager}
+         * is present.
+         */
         public static Lwjgl3GlCallbacks bind(ClassLoader loader, HostDiagRing diag) {
+            return bind(HostAbi.MC_26_1_2, loader, diag);
+        }
+
+        /**
+         * Binds LWJGL 3 OpenGL entry points from {@code loader}, attaching optional
+         * {@link ManagedGlStateSync} only when {@code mcVersion >= HostAbi.MC_26_1_2}.
+         */
+        public static Lwjgl3GlCallbacks bind(int mcVersion, ClassLoader loader, HostDiagRing diag) {
             ClassLoader cl = loader != null ? loader : ShaderGbufferBridge.class.getClassLoader();
             try {
                 Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
                 Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
                 Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
                 Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
-                return bindFromClasses(gl11, gl13, gl20, gl30, diag);
+                ManagedGlStateSync sync = bindManagedGlStateSync(mcVersion, cl, diag);
+                return bindFromClasses(gl11, gl13, gl20, gl30, sync, diag);
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
                 return null;
@@ -3606,6 +3894,16 @@ public final class ShaderGbufferBridge {
 
         static Lwjgl3GlCallbacks bindFromClasses(
                 Class<?> gl11, Class<?> gl13, Class<?> gl20, Class<?> gl30, HostDiagRing diag) {
+            return bindFromClasses(gl11, gl13, gl20, gl30, null, diag);
+        }
+
+        static Lwjgl3GlCallbacks bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl20,
+                Class<?> gl30,
+                ManagedGlStateSync managedSync,
+                HostDiagRing diag) {
             MethodHandles.Lookup pub = MethodHandles.publicLookup();
             try {
                 MethodHandle bindFbo = pub.findStatic(
@@ -3659,19 +3957,63 @@ public final class ShaderGbufferBridge {
                 MethodHandle uni4f = findStaticOptional(
                         pub, gl20, "glUniform4f",
                         MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
+                MethodHandle managedGetFbo = null;
+                boolean managedUseProg = false;
+                if (managedSync instanceof ReflectiveMc26GlStateSync) {
+                    ReflectiveMc26GlStateSync mc26 = (ReflectiveMc26GlStateSync) managedSync;
+                    managedGetFbo = mc26.getFramebufferHandle();
+                    managedUseProg = mc26.hasUseProgram();
+                } else if (managedSync != null) {
+                    managedUseProg = true;
+                }
                 return new Lwjgl3GlCallbacks(
                         bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntv,
                         genFbo, delFbo, fboTex2D,
-                        getUniLoc, uniMat4, uni1i, uni1f, uni3f, uni4f, diag);
+                        getUniLoc, uniMat4, uni1i, uni1f, uni3f, uni4f,
+                        managedSync, managedGetFbo, managedUseProg, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL3_BIND_FAILED", "LWJGL 3 OpenGL method binding failed: " + e);
                 return null;
             }
         }
 
+        /** Returns the attached {@link ManagedGlStateSync} hook, or {@code null} when direct LWJGL is used. */
+        public ManagedGlStateSync managedGlStateSync() {
+            return managedSync;
+        }
+
         @Override
         public void bindFramebuffer(int target, int framebuffer) {
             try {
+                if (managedSync != null) {
+                    boolean isRead = (target == GL_READ_FRAMEBUFFER || target == GL_FRAMEBUFFER);
+                    boolean isDraw = (target == GL_DRAW_FRAMEBUFFER || target == GL_FRAMEBUFFER);
+                    boolean needRawRead = false;
+                    boolean needRawDraw = false;
+                    if (managedGetFramebuffer != null) {
+                        if (isRead) {
+                            needRawRead = ((int) managedGetFramebuffer.invokeExact(GL_READ_FRAMEBUFFER) == framebuffer);
+                        }
+                        if (isDraw) {
+                            needRawDraw = ((int) managedGetFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER) == framebuffer);
+                        }
+                    } else {
+                        needRawRead = isRead;
+                        needRawDraw = isDraw;
+                    }
+                    managedSync.bindFramebuffer(target, framebuffer);
+                    if (needRawRead && needRawDraw && target == GL_FRAMEBUFFER) {
+                        glBindFramebuffer.invokeExact(GL_FRAMEBUFFER, framebuffer);
+                    } else {
+                        if (needRawRead) {
+                            glBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, framebuffer);
+                        }
+                        if (needRawDraw) {
+                            glBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, framebuffer);
+                        }
+                    }
+                    return;
+                }
                 glBindFramebuffer.invokeExact(target, framebuffer);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL3.glBindFramebuffer", t);
@@ -3694,6 +4036,15 @@ public final class ShaderGbufferBridge {
         @Override
         public void useProgram(int program) {
             try {
+                if (managedSync != null) {
+                    if (managedHasUseProgram) {
+                        managedSync.useProgram(program);
+                    } else {
+                        glUseProgram.invokeExact(program);
+                    }
+                    managedSync.clearCachedProgramIfNeeded(-1, program);
+                    return;
+                }
                 glUseProgram.invokeExact(program);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL3.glUseProgram", t);

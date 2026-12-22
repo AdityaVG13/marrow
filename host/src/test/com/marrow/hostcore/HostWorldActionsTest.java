@@ -237,6 +237,7 @@ public final class HostWorldActionsTest {
         public boolean rejectSpawn;
         public int rejectOnAddCall = -1;
         public int addCalls;
+        public Runnable onAddEntity;
 
         public StubModLevel(StubModResKey dimKey) {
             this.dimKey = dimKey;
@@ -248,6 +249,9 @@ public final class HostWorldActionsTest {
 
         public boolean addEntity(StubModEntity e) {
             addCalls++;
+            if (onAddEntity != null) {
+                onAddEntity.run();
+            }
             if (rejectSpawn || (rejectOnAddCall > 0 && addCalls == rejectOnAddCall)) {
                 return false;
             }
@@ -1395,6 +1399,99 @@ public final class HostWorldActionsTest {
             actualSum += c;
         }
         checkEq(expectedSum, actualSum, "exact sum of all 256 original drops preserved");
+
+        // 1d. Live split drop (64 + 1) reserves a pending slot before spawning the first entity.
+        HostWorldActions actFull = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        StubModServer srvFull = new StubModServer();
+        StubModServerLevel owFull = new StubModServerLevel(StubModLevel.OW);
+        srvFull.putLevel(owFull);
+        for (int i = 0; i < HostWorldActions.MAX_PENDING_DROPS; i++) {
+            byte[] filler = HostWorldActions.encodeDropItems(1, 0, i, 64, 0, stoneKey, 1L);
+            check(actFull.handleDropItems(srvFull, filler, 0, filler.length), "fill 256 slot #" + i);
+        }
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actFull.pendingDropCount(), "full queue at 256");
+        check(!actFull.handleDropItems(srvFull, p65, 0, p65.length),
+                "65-item split drop rejected at 256/256 before spawning");
+        checkEq(0, owFull.spawned.size(), "0 entities spawned when split drop rejected at 256/256");
+        checkEq(0, owFull.addCalls, "addEntity never called when split drop rejected at 256/256");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actFull.pendingDropCount(), "queue stays 256");
+        checkEq(1L, actFull.pendingOverflowCount(), "overflow incremented once on split drop rejection");
+
+        // Single-entity drop (64) needs no reservation and still spawns at 256/256.
+        byte[] p64 = HostWorldActions.encodeDropItems(0, 0, 2, 64, 2, stoneKey, 64L);
+        check(actFull.handleDropItems(srvFull, p64, 0, p64.length), "single 64 drop still succeeds at 256/256");
+        checkEq(1, owFull.spawned.size(), "single 64 drop spawned 1 entity");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actFull.pendingDropCount(), "queue still 256");
+
+        // At 255/256, split drop 65 (64 + 1) reserves slot 256, blocks concurrent intruder, and queues 1 remainder.
+        final HostWorldActions act255 = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        StubModServer srv255 = new StubModServer();
+        final StubModServerLevel ow255 = new StubModServerLevel(StubModLevel.OW);
+        srv255.putLevel(ow255);
+        for (int i = 0; i < HostWorldActions.MAX_PENDING_DROPS - 1; i++) {
+            byte[] filler = HostWorldActions.encodeDropItems(1, 0, i, 64, 0, stoneKey, 1L);
+            check(act255.handleDropItems(srv255, filler, 0, filler.length), "fill 255 slot #" + i);
+        }
+        checkEq(HostWorldActions.MAX_PENDING_DROPS - 1, act255.pendingDropCount(), "queue at 255/256");
+        final AtomicLong seenDuringSplit = new AtomicLong(-1L);
+        final AtomicBoolean intruderDuringSplit = new AtomicBoolean(true);
+        final byte[] splitIntruder = HostWorldActions.encodeDropItems(1, 0, 500, 64, 0, stoneKey, 7L);
+        ow255.rejectOnAddCall = 2;
+        ow255.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (ow255.addCalls == 1) {
+                    seenDuringSplit.set(act255.pendingDropCount());
+                    intruderDuringSplit.set(
+                            act255.handleDropItems(null, splitIntruder, 0, splitIntruder.length));
+                }
+            }
+        };
+        check(act255.handleDropItems(srv255, p65, 0, p65.length),
+                "65-item split drop at 255/256 returns true with remainder queued");
+        ow255.onAddEntity = null;
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, seenDuringSplit.get(),
+                "reserved slot visible as 256/256 during live split spawn");
+        check(!intruderDuringSplit.get(), "concurrent intruder rejected while 256th slot reserved");
+        checkEq(1, ow255.spawned.size(), "64 chunk spawned at 255/256");
+        checkEq(64, ((StubModItemEntity) ow255.spawned.get(0)).stack.count, "first chunk == 64");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, act255.pendingDropCount(),
+                "reserved slot converted into 256th queued remainder");
+        checkEq(1L, act255.pendingOverflowCount(), "only intruder incremented overflow");
+
+        ow255.rejectOnAddCall = -1;
+        checkEq(1, act255.flushPendingDrops(srv255), "flushing loaded overworld spawns queued remainder 1");
+        checkEq(2, ow255.spawned.size(), "total 2 entities spawned after flush");
+        checkEq(1, ((StubModItemEntity) ow255.spawned.get(1)).stack.count, "remainder count == 1");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS - 1, act255.pendingDropCount(),
+                "255 unloaded-dim fillers remain queued");
+
+        // Full success and first-entity failure both release the reserved slot back to 255/256.
+        ow255.addCalls = 0;
+        ow255.rejectSpawn = true;
+        check(!act255.handleDropItems(srv255, p65, 0, p65.length), "first-entity fail returns false at 255/256");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS - 1, act255.pendingDropCount(), "slot released after first fail");
+        ow255.rejectSpawn = false;
+        check(act255.handleDropItems(srv255, p65, 0, p65.length), "full 65 drop succeeds at 255/256");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS - 1, act255.pendingDropCount(), "slot released after full spawn");
+
+        // clearPendingDrops() mid-spawn never leaks, underflows, or resurrects the remainder.
+        final HostWorldActions actClr = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        StubModServer srvClr = new StubModServer();
+        final StubModServerLevel owClr = new StubModServerLevel(StubModLevel.OW);
+        srvClr.putLevel(owClr);
+        owClr.rejectOnAddCall = 2;
+        owClr.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (owClr.addCalls == 2) {
+                    actClr.clearPendingDrops();
+                }
+            }
+        };
+        check(!actClr.handleDropItems(srvClr, p65, 0, p65.length),
+                "split drop returns false when pending queue cleared mid-spawn");
+        checkEq(0, actClr.pendingDropCount(), "pendingDropCount == 0 after mid-spawn clear (no underflow or leak)");
     }
 
     private static void testTeleport121() throws Exception {

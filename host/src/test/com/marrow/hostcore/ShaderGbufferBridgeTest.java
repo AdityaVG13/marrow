@@ -4,6 +4,7 @@ import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.InterceptStats;
 import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl2GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl3GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.ManagedGlStateSync;
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -49,6 +50,7 @@ public final class ShaderGbufferBridgeTest {
         testFramebufferInterceptionAndZeroMainFbo();
         testGeometryDrawnFlagAndInterceptStats();
         testMidFrameDisableAndExceptionUnwind();
+        testManagedGlStateSyncMc26AndCacheResync();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1846,6 +1848,224 @@ public final class ShaderGbufferBridgeTest {
         checkEq(3, gl.boundProgram, "program 3 restored after uniform throw");
         checkEq(0, bridge.getBypassDepth(), "bypassDepth 0 after uniform throw");
     }
+
+    private static void testManagedGlStateSyncMc26AndCacheResync() {
+        HostDiagRing diag = new HostDiagRing();
+        ClassLoader empty = new ClassLoader(null) {};
+        check(ShaderGbufferBridge.bindManagedGlStateSync(HostAbi.MC_1_7_10, empty, diag) == null,
+                "1.7.10 has no managed GL state sync");
+        check(ShaderGbufferBridge.bindManagedGlStateSync(HostAbi.MC_1_21_1, empty, diag) == null,
+                "1.21.1 has no managed GL state sync");
+        check(ShaderGbufferBridge.bindManagedGlStateSync(HostAbi.MC_26_1_2, empty, diag) == null,
+                "26.1.2 returns null when GlStateManager class absent");
+
+        // Confirm < 26.1.2 returns null before querying the ClassLoader at all.
+        ClassLoader failIfQueried = new ClassLoader(null) {
+            @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                throw new AssertionError("Should not query ClassLoader for " + name + " below 26.1.2");
+            }
+        };
+        check(ShaderGbufferBridge.bindManagedGlStateSync(HostAbi.MC_1_7_10, failIfQueried, diag) == null,
+                "1.7.10 skips ClassLoader lookup");
+        check(ShaderGbufferBridge.bindManagedGlStateSync(HostAbi.MC_1_21_1, failIfQueried, diag) == null,
+                "1.21.1 skips ClassLoader lookup");
+
+        // Bind reflective 26.1.2 sync against fake GlStateManager and GlCommandEncoder classes.
+        FakeLwjgl3.reset();
+        FakeMc26GlStateManager.reset();
+        FakeMc26GlCommandEncoder encoder = new FakeMc26GlCommandEncoder();
+        FakeMc26GlDevice device = new FakeMc26GlDevice(encoder);
+        FakeMc26RenderSystem.device = device;
+        try {
+            ManagedGlStateSync sync = ShaderGbufferBridge.bindManagedGlStateSyncFromClasses(
+                    FakeMc26GlStateManager.class,
+                    FakeMc26RenderSystem.class,
+                    FakeMc26GlDevice.class,
+                    FakeMc26GlCommandEncoder.class,
+                    diag);
+            check(sync != null, "reflective 26.1.2 ManagedGlStateSync bound");
+            Lwjgl3GlCallbacks cb3 = Lwjgl3GlCallbacks.bindFromClasses(
+                    FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, sync, diag);
+            check(cb3 != null, "LWJGL3 callbacks with 26.1.2 sync bound");
+            check(cb3.managedGlStateSync() == sync, "managedGlStateSync exposed");
+
+            ShaderGbufferBridge bridge = new ShaderGbufferBridge(cb3, new ShaderFrameUniforms(), diag);
+            bridge.configureFramebuffers(10, 0, 30, 1024);
+            bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+            bridge.setEnabled(true);
+
+            // Start with distinct draw/read 7/19 in both raw GL and GlStateManager cache.
+            FakeMc26GlStateManager._glBindFramebuffer(ShaderGbufferBridge.GL_READ_FRAMEBUFFER, 19);
+            FakeMc26GlStateManager._glBindFramebuffer(ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER, 7);
+            FakeLwjgl3.prog = 3;
+            encoder.lastProgram = "vanilla_main";
+
+            check(bridge.beginShadowPass(7), "beginShadowPass entered");
+            checkEq(30, FakeLwjgl3.drawFbo, "raw draw FBO == shadow 30");
+            checkEq(30, FakeLwjgl3.readFbo, "raw read FBO == shadow 30");
+            checkEq(30, FakeMc26GlStateManager.writeFbo, "cached writeFbo == shadow 30");
+            checkEq(30, FakeMc26GlStateManager.readFbo, "cached readFbo == shadow 30");
+            checkEq(50, FakeLwjgl3.prog, "raw program == 50");
+            check(encoder.lastProgram == null, "lastProgram cleared on shadow program bind");
+
+            // Simulate GlCommandEncoder.finishRenderPass binding 0 via GlStateManager and caching a program.
+            FakeMc26GlStateManager._glBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 0);
+            encoder.lastProgram = "shadow_vanilla_prog";
+            checkEq(0, FakeMc26GlStateManager.readFbo, "finishRenderPass set cached readFbo 0");
+            checkEq(0, FakeMc26GlStateManager.writeFbo, "finishRenderPass set cached writeFbo 0");
+
+            bridge.endShadowPass();
+            checkEq(19, FakeLwjgl3.readFbo, "raw read FBO restored to 19");
+            checkEq(7, FakeLwjgl3.drawFbo, "raw draw FBO restored to 7");
+            checkEq(19, FakeMc26GlStateManager.readFbo, "cached readFbo resynced to 19");
+            checkEq(7, FakeMc26GlStateManager.writeFbo, "cached writeFbo resynced to 7");
+            checkEq(3, FakeLwjgl3.prog, "raw program restored to 3");
+            check(encoder.lastProgram == null, "lastProgram invalidated on shadow exit restore");
+
+            // Next managed bind of 0 must NOT be skipped by a stale cache.
+            FakeMc26GlStateManager._glBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 0);
+            checkEq(0, FakeLwjgl3.readFbo, "subsequent managed bind(0) updated raw readFbo");
+            checkEq(0, FakeLwjgl3.drawFbo, "subsequent managed bind(0) updated raw drawFbo");
+
+            // Stale cache where GlStateManager already thinks readFbo == 19 while raw GL is 0 still binds raw 19.
+            FakeMc26GlStateManager.readFbo = 19;
+            FakeLwjgl3.readFbo = 0;
+            cb3.bindFramebuffer(ShaderGbufferBridge.GL_READ_FRAMEBUFFER, 19);
+            checkEq(19, FakeLwjgl3.readFbo, "stale cache hit still enforces raw GL readFbo 19");
+            checkEq(19, FakeMc26GlStateManager.readFbo, "cached readFbo remains 19");
+
+            // Explicit bridge.setManagedGlStateSync receives every bind/use under bypassDepth > 0.
+            FakeGl fakeGl = new FakeGl();
+            fakeGl.boundFbo = 7;
+            fakeGl.boundReadFbo = 19;
+            fakeGl.boundProgram = 3;
+            final ShaderGbufferBridge hooked = new ShaderGbufferBridge(fakeGl, new ShaderFrameUniforms(), diag);
+            final int[] counts = new int[4]; // bind, use, clear, bypassViolations
+            ManagedGlStateSync hook = new ManagedGlStateSync() {
+                @Override public void bindFramebuffer(int target, int framebuffer) {
+                    counts[0]++;
+                    if (!hooked.isBypassActive()) {
+                        counts[3]++;
+                    }
+                }
+                @Override public void useProgram(int program) {
+                    counts[1]++;
+                    if (!hooked.isBypassActive()) {
+                        counts[3]++;
+                    }
+                }
+                @Override public void clearCachedProgramIfNeeded(int previousProgram, int newProgram) {
+                    counts[2]++;
+                    if (!hooked.isBypassActive()) {
+                        counts[3]++;
+                    }
+                }
+            };
+            hooked.setManagedGlStateSync(hook);
+            check(hooked.getManagedGlStateSync() == hook, "getManagedGlStateSync matches installed hook");
+            hooked.configureFramebuffers(10, 0, 30, 1024);
+            hooked.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+            hooked.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            hooked.setEnabled(true);
+            hooked.beginFrame();
+            hooked.beginShadowPass(7);
+            hooked.endShadowPass();
+            hooked.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            hooked.endStage();
+            hooked.endFrame();
+            check(counts[0] >= 4, "hook saw frame/shadow bindFramebuffer transitions");
+            check(counts[1] >= 4, "hook saw frame/shadow/stage useProgram transitions");
+            check(counts[2] >= 2, "hook saw clearCachedProgramIfNeeded on restores");
+            checkEq(0, counts[3], "all ManagedGlStateSync calls ran with bypassDepth > 0");
+            checkEq(0, hooked.getBypassDepth(), "bypassDepth balanced at 0");
+
+            // Static helper guard.
+            int beforeClear = counts[2];
+            ShaderGbufferBridge.clearCachedProgramIfNeeded(null, 1, 2);
+            ShaderGbufferBridge.clearCachedProgramIfNeeded(hook, 5, 5);
+            checkEq(beforeClear, counts[2], "clearCachedProgramIfNeeded skips null and equal programs");
+            hooked.beginBypass();
+            try {
+                ShaderGbufferBridge.clearCachedProgramIfNeeded(hook, 5, 6);
+            } finally {
+                hooked.endBypass();
+            }
+            checkEq(beforeClear + 1, counts[2], "clearCachedProgramIfNeeded invokes on changed program");
+        } finally {
+            FakeMc26RenderSystem.device = null;
+            FakeMc26GlStateManager.reset();
+        }
+    }
+
+    /** Public static fake mimicking Minecraft 26.1.2 GlStateManager readFbo/writeFbo caching. */
+    public static final class FakeMc26GlStateManager {
+        static int readFbo;
+        static int writeFbo;
+        static int bindCalls;
+        static int useProgramCalls;
+
+        static void reset() {
+            readFbo = 0;
+            writeFbo = 0;
+            bindCalls = 0;
+            useProgramCalls = 0;
+        }
+
+        public static void _glBindFramebuffer(int target, int fbo) {
+            bindCalls++;
+            if (target == ShaderGbufferBridge.GL_READ_FRAMEBUFFER
+                    || target == ShaderGbufferBridge.GL_FRAMEBUFFER) {
+                if (readFbo != fbo) {
+                    FakeLwjgl3.glBindFramebuffer(ShaderGbufferBridge.GL_READ_FRAMEBUFFER, fbo);
+                    readFbo = fbo;
+                }
+            }
+            if (target == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER
+                    || target == ShaderGbufferBridge.GL_FRAMEBUFFER) {
+                if (writeFbo != fbo) {
+                    FakeLwjgl3.glBindFramebuffer(ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER, fbo);
+                    writeFbo = fbo;
+                }
+            }
+        }
+
+        public static int getFrameBuffer(int target) {
+            if (target == ShaderGbufferBridge.GL_READ_FRAMEBUFFER) {
+                return readFbo;
+            }
+            if (target == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER) {
+                return writeFbo;
+            }
+            return 0;
+        }
+
+        public static void _glUseProgram(int program) {
+            useProgramCalls++;
+            FakeLwjgl3.glUseProgram(program);
+        }
+    }
+
+    public static final class FakeMc26RenderSystem {
+        static Object device;
+        public static Object tryGetDevice() {
+            return device;
+        }
+    }
+
+    public static final class FakeMc26GlDevice {
+        private final Object encoder;
+        FakeMc26GlDevice(Object encoder) {
+            this.encoder = encoder;
+        }
+        public Object createCommandEncoder() {
+            return encoder;
+        }
+    }
+
+    public static final class FakeMc26GlCommandEncoder {
+        private Object lastProgram;
+    }
+
     // -----------------------------------------------------------------------
     // Test doubles & assertions
     // -----------------------------------------------------------------------

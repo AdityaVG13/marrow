@@ -3,6 +3,7 @@ package com.marrow.hostcore;
 import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl2GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl3GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.ManagedGlStateSync;
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -60,8 +61,11 @@ public final class ShaderShadowPassDriver {
     public static final int GL_CULL_FACE_MODE = 0x0B45;
     public static final int GL_DEPTH_TEST = 0x0B71;
     public static final int GL_DEPTH_WRITEMASK = 0x0B72;
+    public static final int GL_DEPTH_CLEAR_VALUE = 0x0B73;
     public static final int GL_DEPTH_FUNC = 0x0B74;
     public static final int GL_VIEWPORT = ShaderGbufferBridge.GL_VIEWPORT;
+    public static final int GL_SCISSOR_TEST = 0x0C11;
+    public static final int GL_COLOR_CLEAR_VALUE = 0x0C22;
     public static final int GL_COLOR_WRITEMASK = 0x0C23;
     public static final int GL_TEXTURE_2D = ShaderGbufferBridge.GL_TEXTURE_2D;
     public static final int GL_TEXTURE_BORDER_COLOR = 0x1004;
@@ -171,6 +175,7 @@ public final class ShaderShadowPassDriver {
     // Reusable per-pass saved GL state scratch (zero per-frame heap allocation).
     private final int[] savedViewport = new int[4];
     private final boolean[] savedColorMask = new boolean[4];
+    private final float[] savedClearColor = new float[4];
 
     /** Creates a shadow pass driver without a diagnostic ring. */
     public ShaderShadowPassDriver() {
@@ -443,7 +448,7 @@ public final class ShaderShadowPassDriver {
                         uniforms, sunPathRotationDeg, shadowDistance, shadowEntityRenderDistance, shadowIntervalSize);
 
                 if (gl.getBoundFramebuffer() != shadowFbo) {
-                    gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+                    bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
                 }
                 gl.viewport(0, 0, resolution, resolution);
                 gl.drawBuffers(hasColorAttachments ? SHADOW_COLOR_DRAW_BUFFERS : NONE_DRAW_BUFFERS);
@@ -458,14 +463,7 @@ public final class ShaderShadowPassDriver {
                     gl.disable(GL_CULL_FACE);
                 }
 
-                if (hasColorAttachments) {
-                    gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
-                    gl.clearDepth(1.0);
-                    gl.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
-                } else {
-                    gl.clearDepth(1.0);
-                    gl.clear(GL_DEPTH_BUFFER_BIT);
-                }
+                clearShadowTarget(gl, hasColorAttachments, savedClearColor, diag);
 
                 if (polygonOffsetEnabled) {
                     gl.enable(GL_POLYGON_OFFSET_FILL);
@@ -548,15 +546,16 @@ public final class ShaderShadowPassDriver {
                     }
                 }
                 try {
-                    if (gl.getBoundProgram() != savedProgram) {
-                        gl.useProgram(savedProgram);
+                    int currentProg = gl.getBoundProgram();
+                    if (currentProg != savedProgram) {
+                        useShadowProgram(bridge, gl, currentProg, savedProgram);
                     }
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.useProgram", primaryFailure, restoreFailure, t);
                 }
                 try {
-                    restoreReadDrawFbos(gl, savedReadFbo, savedDrawFbo, diag);
+                    restoreReadDrawFbos(bridge, gl, savedReadFbo, savedDrawFbo, diag);
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.bindFramebuffer", primaryFailure, restoreFailure, t);
@@ -1352,6 +1351,13 @@ public final class ShaderShadowPassDriver {
         void cullFace(int mode);
         int getInteger(int pname);
         float getFloat(int pname);
+        /**
+         * Reads a float-vector state parameter (such as {@link #GL_COLOR_CLEAR_VALUE}) into
+         * {@code out}. Returns {@code true} when supported and populated.
+         */
+        default boolean getFloatv(int pname, float[] out) {
+            return false;
+        }
         boolean getBoolean(int pname);
         void getBooleanv(int pname, boolean[] out);
 
@@ -1362,9 +1368,9 @@ public final class ShaderShadowPassDriver {
         static ShadowGl bindAuto(int mcVersion, ClassLoader loader, HostDiagRing diag) {
             if (mcVersion == HostAbi.MC_1_7_10) {
                 ShadowGl gl2 = Lwjgl2ShadowGl.bind(loader, diag);
-                return gl2 != null ? gl2 : Lwjgl3ShadowGl.bind(loader, diag);
+                return gl2 != null ? gl2 : Lwjgl3ShadowGl.bind(mcVersion, loader, diag);
             }
-            ShadowGl gl3 = Lwjgl3ShadowGl.bind(loader, diag);
+            ShadowGl gl3 = Lwjgl3ShadowGl.bind(mcVersion, loader, diag);
             return gl3 != null ? gl3 : Lwjgl2ShadowGl.bind(loader, diag);
         }
     }
@@ -1401,6 +1407,7 @@ public final class ShaderShadowPassDriver {
         private final MethodHandle glCullFace;
         private final MethodHandle glGetInteger;
         private final MethodHandle glGetFloat;
+        private final MethodHandle glGetFloatv;
         private final MethodHandle glGetBoolean;
         private final MethodHandle glGetBooleanv;
         private final ByteBuffer boolScratch;
@@ -1431,6 +1438,7 @@ public final class ShaderShadowPassDriver {
                 MethodHandle glCullFace,
                 MethodHandle glGetInteger,
                 MethodHandle glGetFloat,
+                MethodHandle glGetFloatv,
                 MethodHandle glGetBoolean,
                 MethodHandle glGetBooleanv,
                 HostDiagRing diag) {
@@ -1458,21 +1466,35 @@ public final class ShaderShadowPassDriver {
             this.glCullFace = glCullFace;
             this.glGetInteger = glGetInteger;
             this.glGetFloat = glGetFloat;
+            this.glGetFloatv = glGetFloatv;
             this.glGetBoolean = glGetBoolean;
             this.glGetBooleanv = glGetBooleanv;
             this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
             this.diag = diag;
         }
 
-        /** Binds LWJGL 3 entry points from {@code loader}, or returns {@code null} if unavailable. */
+        /**
+         * Binds LWJGL 3 entry points from {@code loader}, attaching optional Minecraft 26.1.2
+         * {@link ManagedGlStateSync} when {@code com.mojang.blaze3d.opengl.GlStateManager} is
+         * present, or returns {@code null} if unavailable.
+         */
         public static Lwjgl3ShadowGl bind(ClassLoader loader, HostDiagRing diag) {
+            return bind(HostAbi.MC_26_1_2, loader, diag);
+        }
+
+        /**
+         * Binds LWJGL 3 entry points from {@code loader}, attaching optional
+         * {@link ManagedGlStateSync} only when {@code mcVersion >= HostAbi.MC_26_1_2}.
+         */
+        public static Lwjgl3ShadowGl bind(int mcVersion, ClassLoader loader, HostDiagRing diag) {
             ClassLoader cl = loader != null ? loader : ShaderShadowPassDriver.class.getClassLoader();
             try {
                 Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
                 Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
                 Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
                 Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
-                return bindFromClasses(gl11, gl13, gl20, gl30, diag);
+                ManagedGlStateSync sync = ShaderGbufferBridge.bindManagedGlStateSync(mcVersion, cl, diag);
+                return bindFromClasses(gl11, gl13, gl20, gl30, sync, diag);
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "SHADOW_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
                 return null;
@@ -1481,7 +1503,17 @@ public final class ShaderShadowPassDriver {
 
         static Lwjgl3ShadowGl bindFromClasses(
                 Class<?> gl11, Class<?> gl13, Class<?> gl20, Class<?> gl30, HostDiagRing diag) {
-            GlCallbacks base = Lwjgl3GlCallbacks.bindFromClasses(gl11, gl13, gl20, gl30, diag);
+            return bindFromClasses(gl11, gl13, gl20, gl30, null, diag);
+        }
+
+        static Lwjgl3ShadowGl bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl20,
+                Class<?> gl30,
+                ManagedGlStateSync managedSync,
+                HostDiagRing diag) {
+            GlCallbacks base = Lwjgl3GlCallbacks.bindFromClasses(gl11, gl13, gl20, gl30, managedSync, diag);
             if (base == null) {
                 return null;
             }
@@ -1538,6 +1570,8 @@ public final class ShaderShadowPassDriver {
                         gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
                 MethodHandle getFlt = pub.findStatic(
                         gl11, "glGetFloat", MethodType.methodType(float.class, int.class));
+                MethodHandle getFltv = pub.findStatic(
+                        gl11, "glGetFloatv", MethodType.methodType(void.class, int.class, float[].class));
                 MethodHandle getBool = pub.findStatic(
                         gl11, "glGetBoolean", MethodType.methodType(boolean.class, int.class));
                 MethodHandle getBoolv = pub.findStatic(
@@ -1545,7 +1579,7 @@ public final class ShaderShadowPassDriver {
                 return new Lwjgl3ShadowGl(
                         base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamfv,
                         fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
-                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getBool, getBoolv, diag);
+                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getFltv, getBool, getBoolv, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "SHADOW_LWJGL3_BIND_FAILED", "LWJGL 3 shadow method binding failed: " + e);
                 return null;
@@ -1659,6 +1693,17 @@ public final class ShaderShadowPassDriver {
             try { return (float) glGetFloat.invokeExact(pname); }
             catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glGetFloat", t); }
         }
+        @Override public boolean getFloatv(int pname, float[] out) {
+            if (out == null || out.length == 0) {
+                return false;
+            }
+            try {
+                glGetFloatv.invokeExact(pname, out);
+                return true;
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetFloatv", t);
+            }
+        }
         @Override public boolean getBoolean(int pname) {
             try { return (boolean) glGetBoolean.invokeExact(pname); }
             catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glGetBoolean", t); }
@@ -1675,6 +1720,7 @@ public final class ShaderShadowPassDriver {
      * allocation.
      */
     public static final class Lwjgl2ShadowGl implements ShadowGl {
+        private static final int FLOAT_SCRATCH_FLOATS = 16;
         private static final int BOOL_SCRATCH_BYTES = 16;
 
         private final GlCallbacks base;
@@ -1701,6 +1747,7 @@ public final class ShaderShadowPassDriver {
         private final MethodHandle glCullFace;
         private final MethodHandle glGetInteger;
         private final MethodHandle glGetFloat;
+        private final MethodHandle glGetFloatBuf;
         private final MethodHandle glGetBoolean;
         private final MethodHandle glGetBooleanBuf;
         private final FloatBuffer floatScratch;
@@ -1732,6 +1779,7 @@ public final class ShaderShadowPassDriver {
                 MethodHandle glCullFace,
                 MethodHandle glGetInteger,
                 MethodHandle glGetFloat,
+                MethodHandle glGetFloatBuf,
                 MethodHandle glGetBoolean,
                 MethodHandle glGetBooleanBuf,
                 HostDiagRing diag) {
@@ -1759,9 +1807,11 @@ public final class ShaderShadowPassDriver {
             this.glCullFace = glCullFace;
             this.glGetInteger = glGetInteger;
             this.glGetFloat = glGetFloat;
+            this.glGetFloatBuf = glGetFloatBuf;
             this.glGetBoolean = glGetBoolean;
             this.glGetBooleanBuf = glGetBooleanBuf;
-            this.floatScratch = ByteBuffer.allocateDirect(4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            this.floatScratch = ByteBuffer.allocateDirect(FLOAT_SCRATCH_FLOATS * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
             this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
             this.diag = diag;
         }
@@ -1854,6 +1904,8 @@ public final class ShaderShadowPassDriver {
                         gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
                 MethodHandle getFlt = pub.findStatic(
                         gl11, "glGetFloat", MethodType.methodType(float.class, int.class));
+                MethodHandle getFltBuf = pub.findStatic(
+                        gl11, "glGetFloat", MethodType.methodType(void.class, int.class, FloatBuffer.class));
                 MethodHandle getBool = pub.findStatic(
                         gl11, "glGetBoolean", MethodType.methodType(boolean.class, int.class));
                 MethodHandle getBoolBuf = pub.findStatic(
@@ -1861,7 +1913,7 @@ public final class ShaderShadowPassDriver {
                 return new Lwjgl2ShadowGl(
                         base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamBuf,
                         fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
-                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getBool, getBoolBuf, diag);
+                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getFltBuf, getBool, getBoolBuf, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "SHADOW_LWJGL2_BIND_FAILED", "LWJGL 2 shadow method binding failed: " + e);
                 return null;
@@ -1980,6 +2032,25 @@ public final class ShaderShadowPassDriver {
         @Override public float getFloat(int pname) {
             try { return (float) glGetFloat.invokeExact(pname); }
             catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glGetFloat", t); }
+        }
+        @Override public boolean getFloatv(int pname, float[] out) {
+            if (out == null || out.length == 0) {
+                return false;
+            }
+            int count = Math.min(out.length, floatScratch.capacity());
+            floatScratch.clear();
+            for (int i = 0; i < count; i++) {
+                floatScratch.put(i, 0.0f);
+            }
+            try {
+                glGetFloatBuf.invokeExact(pname, floatScratch);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glGetFloat(FloatBuffer)", t);
+            }
+            for (int i = 0; i < count; i++) {
+                out[i] = floatScratch.get(i);
+            }
+            return true;
         }
         @Override public boolean getBoolean(int pname) {
             try { return (boolean) glGetBoolean.invokeExact(pname); }
@@ -2976,22 +3047,116 @@ public final class ShaderShadowPassDriver {
         }
     }
 
+    private static void clearShadowTarget(
+            ShadowGl gl, boolean hasColorAttachments, float[] savedClearColor, HostDiagRing diag) {
+        boolean savedScissorEnabled = gl.isEnabled(GL_SCISSOR_TEST);
+        boolean savedHasClearColor = false;
+        if (hasColorAttachments) {
+            savedClearColor[0] = 0.0f;
+            savedClearColor[1] = 0.0f;
+            savedClearColor[2] = 0.0f;
+            savedClearColor[3] = 0.0f;
+            savedHasClearColor = gl.getFloatv(GL_COLOR_CLEAR_VALUE, savedClearColor);
+        }
+        float savedClearDepth = gl.getFloat(GL_DEPTH_CLEAR_VALUE);
+        boolean mutatedClearColor = false;
+        boolean mutatedClearDepth = false;
+        boolean disabledScissor = false;
+        Throwable clearFailure = null;
+        try {
+            if (savedScissorEnabled) {
+                disabledScissor = true;
+                gl.disable(GL_SCISSOR_TEST);
+            }
+            if (hasColorAttachments) {
+                mutatedClearColor = true;
+                gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
+                mutatedClearDepth = true;
+                gl.clearDepth(1.0);
+                gl.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
+            } else {
+                mutatedClearDepth = true;
+                gl.clearDepth(1.0);
+                gl.clear(GL_DEPTH_BUFFER_BIT);
+            }
+        } catch (Throwable t) {
+            clearFailure = t;
+            throw rethrowUnchecked(t);
+        } finally {
+            Throwable restoreFailure = null;
+            if (mutatedClearColor && savedHasClearColor) {
+                try {
+                    gl.clearColor(
+                            savedClearColor[0], savedClearColor[1], savedClearColor[2], savedClearColor[3]);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.clearColor", clearFailure, restoreFailure, t);
+                }
+            }
+            if (mutatedClearDepth) {
+                try {
+                    gl.clearDepth(savedClearDepth);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.clearDepth", clearFailure, restoreFailure, t);
+                }
+            }
+            if (disabledScissor) {
+                try {
+                    gl.enable(GL_SCISSOR_TEST);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.scissorTest", clearFailure, restoreFailure, t);
+                }
+            }
+            if (clearFailure == null && restoreFailure != null) {
+                throw rethrowUnchecked(restoreFailure);
+            }
+        }
+    }
+
+    private static void bindShadowFramebuffer(
+            ShaderGbufferBridge bridge, ShadowGl gl, int target, int framebuffer) {
+        gl.bindFramebuffer(target, framebuffer);
+        ManagedGlStateSync sync = bridge != null ? bridge.getManagedGlStateSync() : null;
+        if (sync != null) {
+            sync.bindFramebuffer(target, framebuffer);
+        }
+    }
+
+    private static void useShadowProgram(
+            ShaderGbufferBridge bridge, ShadowGl gl, int previousProgram, int newProgram) {
+        gl.useProgram(newProgram);
+        ManagedGlStateSync sync = bridge != null ? bridge.getManagedGlStateSync() : null;
+        if (sync != null) {
+            sync.useProgram(newProgram);
+            ShaderGbufferBridge.clearCachedProgramIfNeeded(sync, previousProgram, newProgram);
+        }
+    }
+
     private static void restoreReadDrawFbos(ShadowGl gl, int savedReadFbo, int savedDrawFbo, HostDiagRing diag) {
+        restoreReadDrawFbos(null, gl, savedReadFbo, savedDrawFbo, diag);
+    }
+
+    private static void restoreReadDrawFbos(
+            ShaderGbufferBridge bridge, ShadowGl gl, int savedReadFbo, int savedDrawFbo, HostDiagRing diag) {
+        ManagedGlStateSync sync = bridge != null ? bridge.getManagedGlStateSync() : null;
         if (savedReadFbo == savedDrawFbo) {
-            if (gl.getBoundFramebuffer() != savedDrawFbo
+            if (sync != null
+                    || gl.getBoundFramebuffer() != savedDrawFbo
                     || gl.getInteger(GL_READ_FRAMEBUFFER_BINDING) != savedReadFbo) {
-                gl.bindFramebuffer(GL_FRAMEBUFFER, savedDrawFbo);
+                bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, savedDrawFbo);
             }
             return;
         }
         Throwable first = null;
         try {
-            gl.bindFramebuffer(GL_READ_FRAMEBUFFER, savedReadFbo);
+            bindShadowFramebuffer(bridge, gl, GL_READ_FRAMEBUFFER, savedReadFbo);
         } catch (Throwable t) {
             first = recordRestoreFailure(diag, "restoreReadDrawFbos.read", null, first, t);
         }
         try {
-            gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, savedDrawFbo);
+            bindShadowFramebuffer(bridge, gl, GL_DRAW_FRAMEBUFFER, savedDrawFbo);
         } catch (Throwable t) {
             first = recordRestoreFailure(diag, "restoreReadDrawFbos.draw", null, first, t);
         }

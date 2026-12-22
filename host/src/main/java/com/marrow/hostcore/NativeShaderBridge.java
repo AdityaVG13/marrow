@@ -398,6 +398,7 @@ public final class NativeShaderBridge {
     private final ShaderState appliedState = new ShaderState();
     private HostCoreRuntime activeRuntimeTarget;
     private int activeDepthSnapshotFbo;
+    private boolean activeDepthSnapshotEnabled;
     private int appliedFlags;
     private int appliedDepthSnapshotFbo;
     private volatile boolean suppressVanillaClouds;
@@ -410,7 +411,8 @@ public final class NativeShaderBridge {
             if (rt != null) {
                 rt.setGbufferShaderPrograms(
                         enabled, stagePrograms, gbufferFbo, shadowFbo, shadowRes,
-                        mc, md, depthTex1, enabled ? activeDepthSnapshotFbo : 0);
+                        mc, md, depthTex1,
+                        (enabled && activeDepthSnapshotEnabled) ? activeDepthSnapshotFbo : 0);
             }
         }
     };
@@ -632,6 +634,7 @@ public final class NativeShaderBridge {
         } finally {
             activeRuntimeTarget = null;
             activeDepthSnapshotFbo = 0;
+            activeDepthSnapshotEnabled = false;
         }
     }
 
@@ -672,6 +675,7 @@ public final class NativeShaderBridge {
         } finally {
             activeRuntimeTarget = null;
             activeDepthSnapshotFbo = 0;
+            activeDepthSnapshotEnabled = false;
         }
     }
 
@@ -772,6 +776,7 @@ public final class NativeShaderBridge {
         boolean nextSuppressClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
         boolean wantShadow = (rawFlags & FLAG_SHADOW) != 0 && parsedState.shadowFbo > 0;
         boolean wantGbuffers = (rawFlags & FLAG_GBUFFERS) != 0 && parsedState.gbufferFbo > 0;
+        boolean wantDepthSnapshot = (rawFlags & FLAG_DEPTH_SNAPSHOT) != 0;
         if (!wantShadow && !wantGbuffers) {
             // Composite-only or unallocated geometry pipeline: retain suppressVanillaClouds and
             // appliedFlags while disabling ShaderGbufferBridge overrides and MSFU geometry uploads.
@@ -781,6 +786,7 @@ public final class NativeShaderBridge {
             suppressVanillaClouds = nextSuppressClouds;
             appliedPipelineActive = false;
             appliedDepthSnapshotFbo = 0;
+            activeDepthSnapshotEnabled = false;
             hasAppliedState = true;
             if (!wasPipeline) {
                 return false;
@@ -790,7 +796,7 @@ public final class NativeShaderBridge {
             target.apply(false, null, 0, 0, 0, 0, 0, 0);
             return true;
         }
-        int resolvedDepthSnapshotFbo = Math.max(0, depthSnapshotFbo);
+        int resolvedDepthSnapshotFbo = wantDepthSnapshot ? Math.max(0, depthSnapshotFbo) : 0;
         if (hasAppliedState && appliedPipelineActive && appliedState.enabled
                 && appliedState.sameAs(parsedState)
                 && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
@@ -806,18 +812,34 @@ public final class NativeShaderBridge {
         suppressVanillaClouds = nextSuppressClouds;
         appliedPipelineActive = true;
         appliedDepthSnapshotFbo = resolvedDepthSnapshotFbo;
+        activeDepthSnapshotEnabled = wantDepthSnapshot;
         hasAppliedState = true;
         stateApplyCount++;
         target.apply(
                 true,
-                appliedState.stageProgramsCopy(),
+                filterStagePrograms(appliedState, wantShadow, wantGbuffers),
                 wantGbuffers ? appliedState.gbufferFbo : 0,
                 wantShadow ? appliedState.shadowFbo : 0,
                 appliedState.shadowRes,
                 Math.max(0, mainColorTex),
                 Math.max(0, mainDepthTex),
-                appliedState.depthTex1);
+                wantDepthSnapshot ? appliedState.depthTex1 : 0);
         return true;
+    }
+
+    private static int[] filterStagePrograms(ShaderState state, boolean wantShadow, boolean wantGbuffers) {
+        int[] filtered = new int[SHADER_STATE_STAGE_COUNT];
+        for (int i = 0; i < SHADER_STATE_STAGE_COUNT; i++) {
+            int prog = state.stagePrograms[i];
+            if (prog <= 0) {
+                continue;
+            }
+            if ((wantShadow && ShaderGbufferBridge.isShadowStage(i))
+                    || (wantGbuffers && ShaderGbufferBridge.isGbufferStage(i))) {
+                filtered[i] = prog;
+            }
+        }
+        return filtered;
     }
 
     private boolean applyDisabled(StateTarget target, boolean fallbackEnabled) {
@@ -825,6 +847,7 @@ public final class NativeShaderBridge {
         appliedState.clear();
         appliedFlags = 0;
         appliedDepthSnapshotFbo = 0;
+        activeDepthSnapshotEnabled = false;
         suppressVanillaClouds = false;
         appliedPipelineActive = false;
         hasAppliedState = true;
