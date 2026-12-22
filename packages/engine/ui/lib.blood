@@ -853,6 +853,7 @@ pub struct UiContext {
     priv clip_empty_depth: u16
     priv current_clip: u8
     priv clip_rects_48: Vec<marrow.Rect>
+    priv clip_frame_gen: u64
     priv pending_clicks: Set<str>
     priv pending_sliders: Map<str, f32>
     priv pending_text: Map<str, str>
@@ -1042,6 +1043,7 @@ pub fn UiContext.new() -> UiContext {
         clip_empty_depth: 0u16
         current_clip: 0u8
         clip_rects_48: move clip_rects_48
+        clip_frame_gen: 0u64
         pending_clicks: Set.new<str>()
         pending_sliders: Map.new<str, f32>()
         pending_text: Map.new<str, str>()
@@ -2667,6 +2669,7 @@ pub fn begin_frame(
     ctx.current_clip = 0u8
     ctx.clip_rects_48.clear()
     ctx.clip_rects_48.push(root_clip)
+    ctx.clip_frame_gen = if ctx.clip_frame_gen == std.u64.MAX { 1u64 } else { ctx.clip_frame_gen + 1u64 }
 }
 
 /// Starts a new immediate-mode UI frame using Minecraft logical GUI coordinates
@@ -3551,6 +3554,119 @@ pub fn pop_clip(mut ctx: UiContext) {
     let vdepth: u16 = ctx.clip_depth.to_u16() + ctx.clip_overflow
     if ctx.clip_empty_depth > vdepth {
         ctx.clip_empty_depth = 0u16
+    }
+}
+
+/// Opaque, zero-allocation snapshot of the active scissor clip stack and clip
+/// floor captured by `save_clip_scope` and restored by `restore_clip_scope`.
+@derive(Copy, Eq)
+pub struct ClipScope {
+    priv frame_gen: u64
+    priv layer_depth: u8
+    priv layer_overflow: u16
+    priv current_clip: u8
+    priv clip_depth: u8
+    priv clip_overflow: u16
+    priv clip_empty_depth: u16
+    priv clip_48_len: u64
+    priv clip_floor: u8
+    priv clip_48_floor: u64
+}
+
+/// Returns an inactive `ClipScope` sentinel for which `restore_clip_scope` is
+/// a safe no-op.
+@budget(max_heap_allocs: 0)
+pub fn ClipScope.none() -> ClipScope {
+    ClipScope {
+        frame_gen: 0u64
+        layer_depth: 0u8
+        layer_overflow: 0u16
+        current_clip: 0u8
+        clip_depth: 0u8
+        clip_overflow: 0u16
+        clip_empty_depth: 0u16
+        clip_48_len: 0u64
+        clip_floor: 0u8
+        clip_48_floor: 0u64
+    }
+}
+
+/// Captures the active scissor clip stack state on the current Z-layer and
+/// raises that layer's clip floor so `pop_clip` cannot unwind caller-owned
+/// clips. Pair with `restore_clip_scope` (for example after `reset_layer`).
+@budget(max_heap_allocs: 0)
+pub fn save_clip_scope(mut ctx: UiContext) -> ClipScope {
+    if ctx.layer_depth == 0u8 || ctx.layer_depth.to_u64() > MAX_LAYER_DEPTH {
+        return ClipScope.none()
+    }
+    let top: u64 = (ctx.layer_depth - 1u8).to_u64()
+    let scope: ClipScope = ClipScope {
+        frame_gen: ctx.clip_frame_gen
+        layer_depth: ctx.layer_depth
+        layer_overflow: ctx.layer_overflow
+        current_clip: ctx.current_clip
+        clip_depth: ctx.clip_depth
+        clip_overflow: ctx.clip_overflow
+        clip_empty_depth: ctx.clip_empty_depth
+        clip_48_len: ctx.clip_rects_48.len()
+        clip_floor: ctx.layer_clip_floor[top]
+        clip_48_floor: ctx.layer_clip_48_floor[top]
+    }
+    ctx.clip_overflow = 0u16
+    if ctx.clip_empty_depth > ctx.clip_depth.to_u16() {
+        ctx.clip_empty_depth = ctx.clip_depth.to_u16()
+    }
+    ctx.layer_clip_floor[top] = ctx.clip_depth
+    ctx.layer_clip_48_floor[top] = ctx.clip_rects_48.len()
+    scope
+}
+
+/// Restores the scissor clip stack and clip floor captured by `save_clip_scope`,
+/// unwinding any leaked Z-layers and clips pushed inside the scope without
+/// discarding emitted instances, monotonic legacy clip slots, or caller clips.
+/// Inactive (`ClipScope.none()`), cross-frame, or out-of-order scopes are safe no-ops.
+@budget(max_heap_allocs: 0)
+pub fn restore_clip_scope(mut ctx: UiContext, scope: ClipScope) {
+    if scope.layer_depth == 0u8
+        || scope.layer_depth.to_u64() > MAX_LAYER_DEPTH
+        || ctx.clip_frame_gen != scope.frame_gen
+        || ctx.layer_depth < scope.layer_depth
+        || scope.current_clip >= ctx.clip_count
+    {
+        return
+    }
+    if ctx.layer_depth == scope.layer_depth && ctx.layer_overflow < scope.layer_overflow {
+        return
+    }
+    if ctx.layer_depth > scope.layer_depth {
+        let next_slot: u64 = scope.layer_depth.to_u64()
+        if ctx.layer_clip_depth_saved[next_slot] < scope.clip_depth
+            || ctx.layer_clip_48_saved[next_slot] < scope.clip_48_len
+        {
+            return
+        }
+        ctx.layer_overflow = 0u16
+        while ctx.layer_depth > scope.layer_depth {
+            pop_layer(mut ctx)
+        }
+        ctx.layer_overflow = scope.layer_overflow
+    } else {
+        if ctx.clip_depth < scope.clip_depth || ctx.clip_rects_48.len() < scope.clip_48_len {
+            return
+        }
+        if ctx.layer_overflow > scope.layer_overflow {
+            ctx.layer_overflow = scope.layer_overflow
+        }
+    }
+    let top: u64 = (scope.layer_depth - 1u8).to_u64()
+    ctx.layer_clip_floor[top] = scope.clip_floor
+    ctx.layer_clip_48_floor[top] = scope.clip_48_floor
+    ctx.clip_depth = scope.clip_depth
+    ctx.clip_overflow = scope.clip_overflow
+    ctx.clip_empty_depth = scope.clip_empty_depth
+    ctx.current_clip = scope.current_clip
+    while ctx.clip_rects_48.len() > scope.clip_48_len {
+        pop_last_clip_rect_48(mut ctx)
     }
 }
 

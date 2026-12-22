@@ -57,6 +57,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.CRC32;
 
 import static com.marrow.hostcore.HostAbi.HOOK_BLOCK_BREAK;
@@ -2269,6 +2271,285 @@ public final class ProxyFactoryTest {
         });
         item26.useOn(uoc26);
         check(order.equals(Arrays.asList("hook", "handlerOnly")), "resetRuntimeStateForTest clears listener");
+
+        testUseOnSymbolSnapshotIsolation(item121, sym121, sneakingPlayer, cli121, srv121);
+    }
+
+    private static void testUseOnSymbolSnapshotIsolation(
+            final FakeArmor121 item121,
+            SymbolTable sym121,
+            FakeMappedPlayer player,
+            FakeSideLevel121Custom cli121,
+            FakeSideLevel121Custom srv121) throws Exception {
+        resetAll();
+        ProxyItemFactory.registerItemDef(new ItemDef88(42, "marrow:test_wrench", 0xABCD_1234L, 0, 0, 1, 0, 0,
+                ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL, 0, ItemDef88.ARMOR_NONE,
+                0f, 0f, 1.0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0));
+        final List<String> order = Collections.synchronizedList(new ArrayList<String>());
+        final UseOnTarget[] seenTarget = new UseOnTarget[1];
+        ProxyItemFactory.setUseOnTargetListener(new UseOnTargetListener() {
+            @Override
+            public int onUseOn(int defId, long idHash, UseOnTarget target, Object useOnContext, int versionTag) {
+                order.add("listener");
+                seenTarget[0] = target;
+                return OUT_CANCEL_INTERACT;
+            }
+        });
+        MarrowBridge.dispatcher = new StubDispatcher() {
+            @Override
+            public int onHook(long hookBit) {
+                if (hookBit == HOOK_ITEM_ACTION) {
+                    order.add("hook");
+                }
+                return 0;
+            }
+        };
+        ProxyItemFactory.setItemActionHandler(new ItemActionHandler() {
+            @Override
+            public int onItemAction(ItemActionEvent ev) {
+                order.add("handler");
+                return 0;
+            }
+        });
+        MarrowBridge.activeHooksMask = HOOK_ITEM_ACTION;
+
+        // 1. Clearing symbols while paused inside readLevel must still skip all client callbacks
+        //    (both on a cold level class and when already warmed), without poisoning the null entry.
+        FakeSideLevel121Cold coldClient = new FakeSideLevel121Cold(true);
+        FakeSideLevel121Custom[] levelsToTest = new FakeSideLevel121Custom[] { coldClient, cli121 };
+        for (int i = 0; i < levelsToTest.length; i++) {
+            order.clear();
+            ProxyItemFactory.setSymbols(MC_1_21_1, sym121);
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final FakeMappedUoc pausingCtx = new FakeMappedUoc(
+                    new FakeMappedBlockPos(1, 2, 3, false),
+                    new FakeMappedDirection(0),
+                    player,
+                    FakeInteractionHand.MAIN_HAND,
+                    levelsToTest[i],
+                    null,
+                    false) {
+                @Override
+                public FakeSideLevel121Custom readLevel() {
+                    FakeSideLevel121Custom lvl = super.readLevel();
+                    entered.countDown();
+                    try {
+                        release.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return lvl;
+                }
+            };
+            final Object[] res = new Object[1];
+            final Throwable[] err = new Throwable[1];
+            Thread worker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        res[0] = item121.a(pausingCtx);
+                    } catch (Throwable t) {
+                        err[0] = t;
+                    }
+                }
+            }, "proxy-item-sym-clear-" + i);
+            worker.start();
+            try {
+                check(entered.await(5L, TimeUnit.SECONDS), "worker entered readLevel before symbol clear");
+                ProxyItemFactory.setSymbols(MC_1_21_1, null);
+            } finally {
+                release.countDown();
+            }
+            worker.join(5000L);
+            check(!worker.isAlive(), "worker thread finished after symbol clear");
+            check(err[0] == null, "worker threw no error after symbol clear");
+            check(res[0] == FakeInteractionResult.PASS, "client useOn returns PASS when symbols cleared mid-dispatch");
+            eq(0, order.size(), "client useOn skips listener, hook, and handler when symbols cleared mid-dispatch");
+            eq(0, pausingCtx.posCalls, "client useOn does not read getClickedPos when symbols cleared mid-dispatch");
+            check(!ProxyItemFactory.isClientSide(levelsToTest[i], MC_1_21_1),
+                    "in-flight mapped snapshot does not poison null SymbolTable side cache");
+        }
+
+        // 2. Replacing symbols with an alternate table mapping isClientSide to a false field
+        //    mid-dispatch still honors the captured snapshot and keeps both cache entries isolated.
+        String dualLvlInt = internalName(FakeSideLevel121Dual.class);
+        SymbolTable symAltSide = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/level/Level", dualLvlInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "altClient", "Z", SymbolTable.KIND_FIELD)
+        )));
+        FakeSideLevel121Dual dualLevel = new FakeSideLevel121Dual(true, false);
+        order.clear();
+        ProxyItemFactory.setSymbols(MC_1_21_1, sym121);
+        final CountDownLatch swapEntered = new CountDownLatch(1);
+        final CountDownLatch swapRelease = new CountDownLatch(1);
+        final FakeMappedUoc swapCtx = new FakeMappedUoc(
+                new FakeMappedBlockPos(4, 5, 6, false),
+                new FakeMappedDirection(1),
+                player,
+                FakeInteractionHand.MAIN_HAND,
+                dualLevel,
+                null,
+                false) {
+            @Override
+            public FakeSideLevel121Custom readLevel() {
+                FakeSideLevel121Custom lvl = super.readLevel();
+                swapEntered.countDown();
+                try {
+                    swapRelease.await(5L, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return lvl;
+            }
+        };
+        final Object[] swapRes = new Object[1];
+        final Throwable[] swapErr = new Throwable[1];
+        Thread swapWorker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    swapRes[0] = item121.a(swapCtx);
+                } catch (Throwable t) {
+                    swapErr[0] = t;
+                }
+            }
+        }, "proxy-item-sym-swap");
+        swapWorker.start();
+        try {
+            check(swapEntered.await(5L, TimeUnit.SECONDS), "worker entered readLevel before symbol swap");
+            ProxyItemFactory.setSymbols(MC_1_21_1, symAltSide);
+        } finally {
+            swapRelease.countDown();
+        }
+        swapWorker.join(5000L);
+        check(!swapWorker.isAlive(), "worker thread finished after symbol swap");
+        check(swapErr[0] == null, "worker threw no error after symbol swap");
+        check(swapRes[0] == FakeInteractionResult.PASS, "client useOn returns PASS when symbols swapped mid-dispatch");
+        eq(0, order.size(), "client useOn skips callbacks when symbols swapped mid-dispatch");
+        check(!ProxyItemFactory.isClientSide(dualLevel, MC_1_21_1),
+                "subsequent lookup sees replacement SymbolTable mapping");
+        ProxyItemFactory.setSymbols(MC_1_21_1, sym121);
+        check(ProxyItemFactory.isClientSide(dualLevel, MC_1_21_1),
+                "restoring original SymbolTable retains its isolated side mapping");
+
+        // 3. Fallback resolveContextLevel path also passes the same SymbolTable snapshot to isClientSide.
+        //    FakeSideUseOnContext121Custom.fetchWorld() returns FakeLevel (not FakeSideLevel121Custom),
+        //    so strict UseOnContextHandles skips it and dispatch uses resolveContextLevel.
+        String customLvlInt = internalName(FakeSideLevel121Custom.class);
+        String customUocInt = internalName(FakeSideUseOnContext121Custom.class);
+        SymbolTable symFallback = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/level/Level", customLvlInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD),
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", customUocInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetLevel\t()Lnet/minecraft/world/level/Level;",
+                        "fetchWorld", "()L" + customLvlInt + ";", SymbolTable.KIND_METHOD)
+        )));
+        order.clear();
+        ProxyItemFactory.setSymbols(MC_1_21_1, symFallback);
+        final CountDownLatch fbEntered = new CountDownLatch(1);
+        final CountDownLatch fbRelease = new CountDownLatch(1);
+        final FakeSideUseOnContext121Custom fbCtx = new FakeSideUseOnContext121Custom(new FakeSideLevel121Cold(true)) {
+            @Override
+            public FakeLevel fetchWorld() {
+                FakeLevel lvl = super.fetchWorld();
+                fbEntered.countDown();
+                try {
+                    fbRelease.await(5L, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return lvl;
+            }
+        };
+        final Object[] fbRes = new Object[1];
+        final Throwable[] fbErr = new Throwable[1];
+        Thread fbWorker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    fbRes[0] = item121.a(fbCtx);
+                } catch (Throwable t) {
+                    fbErr[0] = t;
+                }
+            }
+        }, "proxy-item-sym-fallback");
+        fbWorker.start();
+        try {
+            check(fbEntered.await(5L, TimeUnit.SECONDS), "worker entered fetchWorld before symbol clear");
+            ProxyItemFactory.setSymbols(MC_1_21_1, null);
+        } finally {
+            fbRelease.countDown();
+        }
+        fbWorker.join(5000L);
+        check(!fbWorker.isAlive(), "fallback worker finished");
+        check(fbErr[0] == null, "fallback worker threw no error");
+        check(fbRes[0] == FakeInteractionResult.PASS, "fallback context path skips client callbacks after clear");
+        eq(0, order.size(), "fallback context path triggers no callbacks after clear");
+
+        // 4. Server dispatch paused inside readLevel while symbols are cleared still extracts with its snapshot.
+        order.clear();
+        seenTarget[0] = null;
+        ProxyItemFactory.setSymbols(MC_1_21_1, sym121);
+        FakeMappedUoc srvClearingCtx = new FakeMappedUoc(
+                new FakeMappedBlockPos(11, 22, 33, false),
+                new FakeMappedDirection(2),
+                player,
+                FakeInteractionHand.MAIN_HAND,
+                srv121,
+                null,
+                false) {
+            @Override
+            public FakeSideLevel121Custom readLevel() {
+                FakeSideLevel121Custom lvl = super.readLevel();
+                ProxyItemFactory.setSymbols(MC_1_21_1, null);
+                return lvl;
+            }
+        };
+        check(item121.a(srvClearingCtx) == FakeInteractionResult.SUCCESS,
+                "server useOn still completes with snapshot after mid-dispatch clear");
+        check(order.equals(Arrays.asList("listener", "hook", "handler")),
+                "server useOn invokes all callbacks after mid-dispatch clear");
+        check(seenTarget[0] != null && seenTarget[0].hasHitPos && seenTarget[0].x == 11,
+                "server useOn extracts target coordinates from captured snapshot");
+
+        // 5. Same class across distinct version tags with null SymbolTable stays isolated, and a
+        //    collected SymbolTable never collides with a null SymbolTable cache lookup.
+        ProxyItemFactory.setSymbols(MC_1_7_10, null);
+        ProxyItemFactory.setSymbols(MC_1_21_1, null);
+        ProxyItemFactory.setSymbols(MC_26_1_2, null);
+        FakeSideLevelMultiTag multi = new FakeSideLevelMultiTag(true, false, true);
+        check(ProxyItemFactory.isClientSide(multi, MC_1_7_10), "null-table 1.7.10 reads isRemote=true");
+        check(!ProxyItemFactory.isClientSide(multi, MC_1_21_1), "null-table 1.21.1 reads B=false");
+        check(ProxyItemFactory.isClientSide(multi, MC_26_1_2), "null-table 26.1.2 reads isClientSide()=true");
+
+        FakeSideLevel121Gc gcLevel = new FakeSideLevel121Gc(true);
+        WeakReference<SymbolTable> gcSymRef = installAndCheckEphemeralSideSymbols(gcLevel);
+        for (int attempt = 0; attempt < 20 && gcSymRef.get() != null; attempt++) {
+            System.gc();
+            try {
+                Thread.sleep(10L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        check(!ProxyItemFactory.isClientSide(gcLevel, MC_1_21_1),
+                "null SymbolTable lookup never matches a cleared WeakSymCache entry");
+        ProxyItemFactory.resetRuntimeStateForTest();
+    }
+
+    private static WeakReference<SymbolTable> installAndCheckEphemeralSideSymbols(FakeSideLevel121Gc level)
+            throws IOException {
+        String clsInt = internalName(FakeSideLevel121Gc.class);
+        SymbolTable ephemeral = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/level/Level", clsInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD)
+        )));
+        ProxyItemFactory.setSymbols(MC_1_21_1, ephemeral);
+        check(ProxyItemFactory.isClientSide(level, MC_1_21_1), "ephemeral SymbolTable resolves customClient=true");
+        ProxyItemFactory.setSymbols(MC_1_21_1, null);
+        return new WeakReference<SymbolTable>(ephemeral);
     }
 
     private static String internalName(Class<?> cls) {
@@ -5260,6 +5541,30 @@ public final class ProxyFactoryTest {
     public static class FakeSideLevel121Custom extends FakeLevel {
         public final boolean customClient;
         public FakeSideLevel121Custom(boolean client) { this.customClient = client; }
+    }
+    public static class FakeSideLevel121Cold extends FakeSideLevel121Custom {
+        public FakeSideLevel121Cold(boolean client) { super(client); }
+    }
+    public static class FakeSideLevel121Gc extends FakeSideLevel121Custom {
+        public FakeSideLevel121Gc(boolean client) { super(client); }
+    }
+    public static class FakeSideLevel121Dual extends FakeSideLevel121Custom {
+        public final boolean altClient;
+        public FakeSideLevel121Dual(boolean customClient, boolean altClient) {
+            super(customClient);
+            this.altClient = altClient;
+        }
+    }
+    public static class FakeSideLevelMultiTag extends FakeLevel {
+        public final boolean isRemote;
+        public final boolean B;
+        private final boolean clientMethod;
+        public FakeSideLevelMultiTag(boolean isRemote, boolean field121, boolean clientMethod) {
+            this.isRemote = isRemote;
+            this.B = field121;
+            this.clientMethod = clientMethod;
+        }
+        public boolean isClientSide() { return clientMethod; }
     }
     public static class FakeSideLevel121ShadowSub extends FakeSideLevel121Custom {
         public final boolean customClient;

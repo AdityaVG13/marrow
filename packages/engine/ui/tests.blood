@@ -1347,3 +1347,131 @@ test "reset_layer unwinds leaked and overflowed layers with zero allocs" {
     pop_layer(mut ctx)
     assert current_layer(ctx) == LAYER_BASE && layer_depth(ctx) == 1u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_save_clip_scope_zero_alloc(mut ctx: UiContext) -> ClipScope {
+    save_clip_scope(mut ctx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_restore_clip_scope_zero_alloc(mut ctx: UiContext, scope: ClipScope) {
+    restore_clip_scope(mut ctx, scope)
+}
+
+test "clip scope isolates leaked base clips, pop_clip over-pops, and overflow with zero allocs" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    let r_vis: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)
+    let r_host: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 100.0f32, 100.0f32)
+    let r_outside: marrow.Rect = marrow.rect(900.0f32, 900.0f32, 10.0f32, 10.0f32)
+
+    // 1. Inactive sentinel is a zero-alloc no-op.
+    let host_c: u8 = push_clip(mut ctx, r_host)
+    hot_restore_clip_scope_zero_alloc(mut ctx, ClipScope.none())
+    assert ctx.current_clip == host_c
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_rects_48.len() == 2u64
+
+    // 2. Mod A pushes an empty clip outside the viewport at depth 1, pushes Popover,
+    //    emits a popover rect, and leaks both (simulating a trap). After reset_layer +
+    //    restore_clip_scope, Mod B inherits host_c and its base draw is kept.
+    let scope_a: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    assert scope_a != ClipScope.none()
+    // Extra pop_clip cannot escape the host clip floor inside the scope.
+    pop_clip(mut ctx)
+    pop_clip(mut ctx)
+    assert ctx.current_clip == host_c
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_rects_48.len() == 2u64
+
+    let _empty_c: u8 = push_clip(mut ctx, r_outside)
+    rect_fill(mut ctx, r_vis, 0xFF0000FFu32, 0u8)
+    assert layer_inst_count(ctx, LAYER_BASE) == 0u32
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    rect_fill(mut ctx, r_vis, 0x00FF00FFu32, 0u8)
+    assert layer_inst_count(ctx, LAYER_POPOVER) == 1u32
+
+    hot_reset_layer_zero_alloc(mut ctx)
+    // reset_layer preserves root-layer clips by design, so restore_clip_scope clears Mod A's leak.
+    hot_restore_clip_scope_zero_alloc(mut ctx, scope_a)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+    assert ctx.current_clip == host_c
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_overflow == 0u16
+    assert ctx.clip_empty_depth == 0u16
+    assert ctx.clip_rects_48.len() == 2u64
+    // Monotonic legacy clip table preserves emitted clip slots.
+    assert ctx.clip_count >= 3u8
+    assert layer_inst_count(ctx, LAYER_POPOVER) == 1u32
+
+    // Mod B draws a visible base rectangle inside host_c, and an out-of-host rectangle still clips empty.
+    rect_fill(mut ctx, r_vis, 0x0000FFFFu32, 0u8)
+    assert layer_inst_count(ctx, LAYER_BASE) == 1u32
+    let eff: marrow.Rect = effective_clip(ctx)
+    assert eff.x == 0.0f32 && eff.y == 0.0f32 && eff.w == 100.0f32 && eff.h == 100.0f32
+
+    // 3. Restoring without a prior reset_layer also unwinds leaked layers and clips.
+    let scope_b: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let _c1: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 40.0f32, 40.0f32))
+    push_ui_layer(mut ctx, marrow.UiLayer.Bg)
+    let _c2: u8 = push_clip(mut ctx, r_outside)
+    push_ui_layer(mut ctx, marrow.UiLayer.Tooltip)
+    hot_restore_clip_scope_zero_alloc(mut ctx, scope_b)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_depth(ctx) == 1u32
+    assert ctx.current_clip == host_c
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_rects_48.len() == 2u64
+
+    // 4. Caller's original floor is restored, so host can now pop host_c cleanly.
+    pop_clip(mut ctx)
+    assert ctx.current_clip == 0u8
+    assert ctx.clip_depth == 1u8
+    assert ctx.clip_rects_48.len() == 1u64
+
+    // 5. Out-of-order inner restore after outer restore is a safe no-op.
+    let outer: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let c_mid: u8 = push_clip(mut ctx, r_host)
+    let inner: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    assert c_mid != 0u8
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer)
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner)
+    assert current_layer(ctx) == LAYER_POPOVER
+    assert layer_depth(ctx) == 2u32
+    hot_reset_layer_zero_alloc(mut ctx)
+    assert ctx.current_clip == 0u8
+    assert ctx.clip_depth == 1u8
+
+    // 6. Clip-stack overflow past MAX_CLIP_STACK (with empty clip in overflow) restores cleanly.
+    let k: u32 = 0u32
+    while k < 50u32 {
+        let _ok_c: u8 = push_clip(mut ctx, r_host)
+        k += 1u32
+    }
+    let _empty_ov: u8 = push_clip(mut ctx, r_outside)
+    assert ctx.clip_overflow > 0u16
+    assert ctx.clip_empty_depth > ctx.clip_depth.to_u16()
+    let saved_ov: u16 = ctx.clip_overflow
+    let saved_empty: u16 = ctx.clip_empty_depth
+    let saved_len: u64 = ctx.clip_rects_48.len()
+    let scope_ov: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    // Inside scope, host overflowed empty clip stays active and cannot be popped.
+    pop_clip(mut ctx)
+    assert ctx.clip_empty_depth != 0u16
+    let _extra_ov: u8 = push_clip(mut ctx, r_host)
+    hot_restore_clip_scope_zero_alloc(mut ctx, scope_ov)
+    assert ctx.clip_overflow == saved_ov
+    assert ctx.clip_empty_depth == saved_empty
+    assert ctx.clip_rects_48.len() == saved_len
+
+    // 7. Cross-frame restore is a safe no-op.
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let next_c: u8 = push_clip(mut ctx, r_host)
+    hot_restore_clip_scope_zero_alloc(mut ctx, scope_a)
+    assert ctx.current_clip == next_c
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_rects_48.len() == 2u64
+}

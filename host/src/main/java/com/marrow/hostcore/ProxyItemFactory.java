@@ -102,19 +102,18 @@ public final class ProxyItemFactory {
             new ConcurrentHashMap<Integer, ItemDef88>();
     private static final ConcurrentHashMap<Integer, SymbolTable> SYMBOLS_BY_VERSION =
             new ConcurrentHashMap<Integer, SymbolTable>();
-    private static final AtomicInteger SYMBOLS_GEN = new AtomicInteger(1);
-    private static final ClassValue<ConcurrentHashMap<Integer, CachedHandle>> CLIENT_SIDE_HANDLES =
-            new ClassValue<ConcurrentHashMap<Integer, CachedHandle>>() {
+    private static final ClassValue<ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>>> CLIENT_SIDE_HANDLES =
+            new ClassValue<ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>>>() {
                 @Override
-                protected ConcurrentHashMap<Integer, CachedHandle> computeValue(Class<?> type) {
-                    return new ConcurrentHashMap<Integer, CachedHandle>();
+                protected ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>> computeValue(Class<?> type) {
+                    return new ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>>();
                 }
             };
-    private static final ClassValue<ConcurrentHashMap<Integer, CachedHandle>> CONTEXT_LEVEL_HANDLES =
-            new ClassValue<ConcurrentHashMap<Integer, CachedHandle>>() {
+    private static final ClassValue<ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>>> CONTEXT_LEVEL_HANDLES =
+            new ClassValue<ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>>>() {
                 @Override
-                protected ConcurrentHashMap<Integer, CachedHandle> computeValue(Class<?> type) {
-                    return new ConcurrentHashMap<Integer, CachedHandle>();
+                protected ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>> computeValue(Class<?> type) {
+                    return new ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>>();
                 }
             };
     private static final ClassValue<WeakSymCache<UseOnContextHandles>> UOC_HANDLE_CACHE =
@@ -158,16 +157,6 @@ public final class ProxyItemFactory {
     private static volatile ItemActionHandler itemActionHandler;
     private static volatile UseOnTargetListener useOnTargetListener;
 
-    private static final class CachedHandle {
-        final int generation;
-        final MethodHandle handle;
-
-        CachedHandle(int generation, MethodHandle handle) {
-            this.generation = generation;
-            this.handle = handle;
-        }
-    }
-
     private static final class WeakSymEntry<T> {
         final WeakReference<SymbolTable> key;
         final T value;
@@ -179,12 +168,17 @@ public final class ProxyItemFactory {
     }
 
     // Per-Class cache keyed by SymbolTable identity with weak references so neither SymbolTable
-    // instances nor dynamically loaded proxy/game classes are retained across reloads.
+    // instances nor dynamically loaded proxy/game classes are retained across reloads. Null keys
+    // are stored separately so a cleared WeakReference never matches a null SymbolTable lookup.
     private static final class WeakSymCache<T> {
         private volatile WeakSymEntry<T> last;
+        private volatile T nullValue;
         private final WeakHashMap<SymbolTable, T> map = new WeakHashMap<SymbolTable, T>(4);
 
         T get(SymbolTable sym) {
+            if (sym == null) {
+                return nullValue;
+            }
             WeakSymEntry<T> e = last;
             if (e != null && e.key.get() == sym) {
                 return e.value;
@@ -200,6 +194,14 @@ public final class ProxyItemFactory {
 
         T putIfAbsent(SymbolTable sym, T value) {
             synchronized (map) {
+                if (sym == null) {
+                    T existing = nullValue;
+                    if (existing != null) {
+                        return existing;
+                    }
+                    nullValue = value;
+                    return value;
+                }
                 T existing = map.get(sym);
                 if (existing != null) {
                     last = new WeakSymEntry<T>(sym, existing);
@@ -1092,14 +1094,10 @@ public final class ProxyItemFactory {
     public static void setSymbols(int mcCode, SymbolTable symbols) {
         Integer key = Integer.valueOf(mcCode);
         if (symbols == null) {
-            if (SYMBOLS_BY_VERSION.remove(key) != null) {
-                SYMBOLS_GEN.incrementAndGet();
-            }
+            SYMBOLS_BY_VERSION.remove(key);
             return;
         }
-        if (SYMBOLS_BY_VERSION.put(key, symbols) != symbols) {
-            SYMBOLS_GEN.incrementAndGet();
-        }
+        SYMBOLS_BY_VERSION.put(key, symbols);
     }
 
     /** Returns the cumulative number of {@code UseOnContext} binding cache misses (tests only). */
@@ -1111,7 +1109,6 @@ public final class ProxyItemFactory {
     public static void resetRuntimeStateForTest() {
         ITEM_DEFS.clear();
         SYMBOLS_BY_VERSION.clear();
-        SYMBOLS_GEN.incrementAndGet();
         energyProvider = null;
         itemActionHandler = null;
         useOnTargetListener = null;
@@ -1193,7 +1190,14 @@ public final class ProxyItemFactory {
         if (level == null) {
             return false;
         }
-        MethodHandle mh = lookupClientSideHandle(level.getClass(), tag);
+        return isClientSide(level, tag, SYMBOLS_BY_VERSION.get(Integer.valueOf(tag)));
+    }
+
+    private static boolean isClientSide(Object level, int tag, SymbolTable sym) {
+        if (level == null) {
+            return false;
+        }
+        MethodHandle mh = lookupClientSideHandle(level.getClass(), tag, sym);
         if (mh == NO_HANDLE) {
             return false;
         }
@@ -1261,8 +1265,8 @@ public final class ProxyItemFactory {
                 : null;
         boolean hasMappedLevel = (uocH != null && uocH.getLevel != NO_HANDLE);
         Object mappedLevel = hasMappedLevel ? invokeObj(uocH.getLevel, useOnContext, "UseOnContext.getLevel") : null;
-        Object level = hasMappedLevel ? mappedLevel : resolveContextLevel(useOnContext, tag);
-        if (isClientSide(level, tag)) {
+        Object level = hasMappedLevel ? mappedLevel : resolveContextLevel(useOnContext, tag, sym);
+        if (isClientSide(level, tag, sym)) {
             return null;
         }
         ExtractedUseOn extracted = (uocH != null)
@@ -1292,20 +1296,20 @@ public final class ProxyItemFactory {
     /** Trampoline invoked by 1.7.10 {@code Item.onItemUse}. */
     public static boolean dispatchItemUseOn17(
             int defId, Object stack, Object player, Object world, int x, int y, int z, int side) {
-        if (isClientSide(world, MC_1_7_10)) {
+        SymbolTable sym = SYMBOLS_BY_VERSION.get(Integer.valueOf(MC_1_7_10));
+        if (isClientSide(world, MC_1_7_10, sym)) {
             return false;
         }
-        UseOnTarget target = extractUseOnTarget(
-                SYMBOLS_BY_VERSION.get(Integer.valueOf(MC_1_7_10)), stack, player, world, x, y, z, side);
+        UseOnTarget target = extractUseOnTarget(sym, stack, player, world, x, y, z, side);
         int flags = invokeItemUseOn(defId, world, player, null, stack, null, x, y, z, side, MC_1_7_10, target);
         return MarrowBridge.isInteractCancelled(flags);
     }
 
-    private static Object resolveContextLevel(Object useOnContext, int tag) {
+    private static Object resolveContextLevel(Object useOnContext, int tag, SymbolTable sym) {
         if (useOnContext == null) {
             return null;
         }
-        MethodHandle mh = lookupContextLevelHandle(useOnContext.getClass(), tag);
+        MethodHandle mh = lookupContextLevelHandle(useOnContext.getClass(), tag, sym);
         if (mh == NO_HANDLE) {
             return null;
         }
@@ -1320,32 +1324,37 @@ public final class ProxyItemFactory {
         }
     }
 
-    private static MethodHandle lookupClientSideHandle(Class<?> levelCls, int tag) {
-        int gen = SYMBOLS_GEN.get();
+    private static WeakSymCache<MethodHandle> symCacheFor(
+            ClassValue<ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>>> root,
+            Class<?> cls,
+            int tag) {
+        ConcurrentHashMap<Integer, WeakSymCache<MethodHandle>> perTag = root.get(cls);
         Integer key = Integer.valueOf(tag);
-        ConcurrentHashMap<Integer, CachedHandle> perTag = CLIENT_SIDE_HANDLES.get(levelCls);
-        CachedHandle cached = perTag.get(key);
-        if (cached != null && cached.generation == gen) {
-            return cached.handle;
+        WeakSymCache<MethodHandle> cache = perTag.get(key);
+        if (cache == null) {
+            WeakSymCache<MethodHandle> created = new WeakSymCache<MethodHandle>();
+            WeakSymCache<MethodHandle> prev = perTag.putIfAbsent(key, created);
+            cache = prev != null ? prev : created;
         }
-        MethodHandle resolved = bindClientSideHandle(levelCls, tag, SYMBOLS_BY_VERSION.get(key));
-        MethodHandle toStore = resolved != null ? resolved : NO_HANDLE;
-        perTag.put(key, new CachedHandle(gen, toStore));
-        return toStore;
+        return cache;
     }
 
-    private static MethodHandle lookupContextLevelHandle(Class<?> ctxCls, int tag) {
-        int gen = SYMBOLS_GEN.get();
-        Integer key = Integer.valueOf(tag);
-        ConcurrentHashMap<Integer, CachedHandle> perTag = CONTEXT_LEVEL_HANDLES.get(ctxCls);
-        CachedHandle cached = perTag.get(key);
-        if (cached != null && cached.generation == gen) {
-            return cached.handle;
+    private static MethodHandle lookupClientSideHandle(Class<?> levelCls, int tag, SymbolTable sym) {
+        WeakSymCache<MethodHandle> cache = symCacheFor(CLIENT_SIDE_HANDLES, levelCls, tag);
+        MethodHandle cached = cache.get(sym);
+        if (cached != null) {
+            return cached;
         }
-        MethodHandle resolved = bindContextLevelHandle(ctxCls, tag, SYMBOLS_BY_VERSION.get(key));
-        MethodHandle toStore = resolved != null ? resolved : NO_HANDLE;
-        perTag.put(key, new CachedHandle(gen, toStore));
-        return toStore;
+        return cache.putIfAbsent(sym, orNone(bindClientSideHandle(levelCls, tag, sym)));
+    }
+
+    private static MethodHandle lookupContextLevelHandle(Class<?> ctxCls, int tag, SymbolTable sym) {
+        WeakSymCache<MethodHandle> cache = symCacheFor(CONTEXT_LEVEL_HANDLES, ctxCls, tag);
+        MethodHandle cached = cache.get(sym);
+        if (cached != null) {
+            return cached;
+        }
+        return cache.putIfAbsent(sym, orNone(bindContextLevelHandle(ctxCls, tag, sym)));
     }
 
     private static MethodHandle bindClientSideHandle(Class<?> levelCls, int tag, SymbolTable st) {
