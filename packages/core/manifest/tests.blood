@@ -1808,3 +1808,134 @@ test "emit_fused_bmod_shim assigns per-child mod_slot offsets and narrows caps" 
     assert many_fused.contains("bmod_scope_ctx(base_ctx, 0x0000000000000001u64, 256u32)")
     assert !many_fused.contains(", 257u32)")
 }
+
+test "bmod shims map hook bits 0..44 including 40..44 and skip unsubscribed slots" {
+    let vessel_all: u64 = HOOK_VESSEL_TERRAIN_REBUILD
+        | HOOK_VESSEL_TERRAIN_DRAW
+        | HOOK_VESSEL_ENTITY_CULL
+        | HOOK_VESSEL_HUD_CACHE
+        | HOOK_VESSEL_STATE_DEDUP
+    let unassigned: u64 = 1u64 << 45u64
+    let single: str = emit_bmod_entry_shim("vessel_one", vessel_all | unassigned, CAP_RENDER | CAP_HUD, [])
+
+    assert single.contains("pub const BMOD_HOOKS_MASK: u64 = 0x00001f0000000000u64")
+    // BmodHeader.hooks_mask at LE bytes 16..24 encodes 0x0000_1F00_0000_0000 (0x1f at byte 21).
+    assert single.contains("0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1fu8, 0x00u8, 0x00u8,")
+    assert !single.contains("0x0000200000000000u64")
+
+    let s40: u64 = single.find("0x0000010000000000u64) != 0u64")?
+    let c40: u64 = single.find("vessel_one.on_vessel_terrain_rebuild()")?
+    let s41: u64 = single.find("0x0000020000000000u64) != 0u64")?
+    let c41: u64 = single.find("vessel_one.on_vessel_terrain_draw()")?
+    let s42: u64 = single.find("0x0000040000000000u64) != 0u64")?
+    let c42: u64 = single.find("vessel_one.on_vessel_entity_cull()")?
+    let s43: u64 = single.find("0x0000080000000000u64) != 0u64")?
+    let c43: u64 = single.find("vessel_one.on_vessel_hud_cache()")?
+    let s44: u64 = single.find("0x0000100000000000u64) != 0u64")?
+    let c44: u64 = single.find("vessel_one.on_vessel_state_dedup()")?
+    assert s40 < c40 && c40 < s41 && s41 < c41 && c41 < s42 && s42 < c42
+    assert c42 < s43 && s43 < c43 && c43 < s44 && s44 < c44
+
+    // Only unassigned bits produce an empty hook mask and omit invoker/scope helpers.
+    let only_unk: str = emit_bmod_entry_shim("unk_only", unassigned, CAP_RENDER, [])
+    assert only_unk.contains("pub const BMOD_HOOKS_MASK: u64 = 0x0000000000000000u64")
+    assert !only_unk.contains("bmod_scope_ctx")
+
+    // Custom hook_fns override bits 40..44 positionally in ascending bit order.
+    let custom_fns: Vec<str> = [
+        "on_terrain_rebuild",
+        "on_terrain_draw",
+        "on_entity_cull",
+        "on_hud_cache",
+        "on_state_dedup",
+    ]
+    let custom: str = emit_bmod_entry_shim("generic_v", vessel_all, CAP_RENDER | CAP_HUD, custom_fns)
+    let g40: u64 = custom.find("generic_v.on_terrain_rebuild()")?
+    let g41: u64 = custom.find("generic_v.on_terrain_draw()")?
+    let g42: u64 = custom.find("generic_v.on_entity_cull()")?
+    let g43: u64 = custom.find("generic_v.on_hud_cache()")?
+    let g44: u64 = custom.find("generic_v.on_state_dedup()")?
+    assert g40 < g41 && g41 < g42 && g42 < g43 && g43 < g44
+
+    // Fused shim preserves SECT_MOD_TABLE slot offsets (base.mod_slot + s) across empty
+    // and unsubscribed children in order [3 -> +0 init_only, 1 -> +1 v_render, 0 -> +2 empty_lib, 2 -> +3 v_hud].
+    let mods: Vec<ModManifest> = [
+        make_mod("empty_lib", 0u64, 0u64, []),
+        make_mod("v_render", CAP_RENDER, HOOK_VESSEL_TERRAIN_REBUILD | HOOK_VESSEL_ENTITY_CULL | HOOK_VESSEL_STATE_DEDUP, []),
+        make_mod("v_hud", CAP_RENDER | CAP_HUD, HOOK_VESSEL_TERRAIN_DRAW | HOOK_VESSEL_ENTITY_CULL | HOOK_VESSEL_HUD_CACHE | unassigned, []),
+        make_mod("init_only", CAP_HUD, HOOK_INIT, []),
+    ]
+    let order: [u32; 4] = [3u32, 1u32, 0u32, 2u32]
+    let ns: Vec<str> = ["empty_lib", "v_render", "v_hud", "init_only"]
+    let fused: str = emit_fused_bmod_shim("vpack", "vpack", mods, order, ns)
+
+    assert fused.contains("pub const BMOD_HOOKS_MASK: u64 = 0x00001f0000000001u64")
+    assert !fused.contains("0x0000200000000000u64")
+    assert !fused.contains("empty_lib.")
+    assert !fused.contains(", 2u32)")
+
+    let p0: u64 = fused.find("0x0000000000000001u64) != 0u64")?
+    let p40: u64 = fused.find("0x0000010000000000u64) != 0u64")?
+    let p41: u64 = fused.find("0x0000020000000000u64) != 0u64")?
+    let p42: u64 = fused.find("0x0000040000000000u64) != 0u64")?
+    let p43: u64 = fused.find("0x0000080000000000u64) != 0u64")?
+    let p44: u64 = fused.find("0x0000100000000000u64) != 0u64")?
+    let p_end: u64 = fused.find("@export(\"bmod_entry\")")?
+    assert p0 < p40 && p40 < p41 && p41 < p42 && p42 < p43 && p43 < p44 && p44 < p_end
+
+    let sec0: str = fused[p0..p40]
+    assert sec0.contains("bmod_scope_ctx(base_ctx, 0x0000000000000021u64, 0u32)")
+    assert sec0.contains("init_only.on_init()")
+    assert !sec0.contains("v_render.") && !sec0.contains("v_hud.")
+
+    let sec40: str = fused[p40..p41]
+    assert sec40.contains("bmod_scope_ctx(base_ctx, 0x0000000000000041u64, 1u32)")
+    assert sec40.contains("v_render.on_vessel_terrain_rebuild()")
+    assert !sec40.contains("init_only.") && !sec40.contains("v_hud.")
+
+    let sec41: str = fused[p41..p42]
+    assert sec41.contains("bmod_scope_ctx(base_ctx, 0x0000000000000061u64, 3u32)")
+    assert sec41.contains("v_hud.on_vessel_terrain_draw()")
+    assert !sec41.contains("init_only.") && !sec41.contains("v_render.")
+
+    let sec42: str = fused[p42..p43]
+    let r42: u64 = sec42.find("bmod_scope_ctx(base_ctx, 0x0000000000000041u64, 1u32)")?
+    let rc42: u64 = sec42.find("v_render.on_vessel_entity_cull()")?
+    let h42: u64 = sec42.find("bmod_scope_ctx(base_ctx, 0x0000000000000061u64, 3u32)")?
+    let hc42: u64 = sec42.find("v_hud.on_vessel_entity_cull()")?
+    assert r42 < rc42 && rc42 < h42 && h42 < hc42
+    assert !sec42.contains("init_only.") && !sec42.contains(", 0u32)")
+
+    let sec43: str = fused[p43..p44]
+    assert sec43.contains("bmod_scope_ctx(base_ctx, 0x0000000000000061u64, 3u32)")
+    assert sec43.contains("v_hud.on_vessel_hud_cache()")
+    assert !sec43.contains("v_render.")
+
+    let sec44: str = fused[p44..p_end]
+    assert sec44.contains("bmod_scope_ctx(base_ctx, 0x0000000000000041u64, 1u32)")
+    assert sec44.contains("v_render.on_vessel_state_dedup()")
+    assert !sec44.contains("v_hud.")
+
+    // Every declared hook bit 0..44 in HOOK_VALID_MASK maps cleanly into both shim emitters.
+    let all_single: str = emit_bmod_entry_shim("all_m", HOOK_VALID_MASK, CAP_VALID_MASK, [])
+    let all_fused: str = emit_fused_bmod_shim(
+        "all_p",
+        "all_p",
+        [make_mod("all_m", CAP_VALID_MASK, HOOK_VALID_MASK, [])],
+        [0u32],
+        ["all_m"],
+    )
+    let bit: u32 = 0u32
+    while bit < HOOK_COUNT {
+        let fname: str = hook_fn_name(bit)
+        assert fname.len() > 0u64
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        nb.push_str("all_m.")
+        nb.push_str(fname)
+        nb.push_str("()")
+        let needle: str = finish_utf8(nb)
+        assert all_single.contains(needle)
+        assert all_fused.contains(needle)
+        bit += 1u32
+    }
+}
