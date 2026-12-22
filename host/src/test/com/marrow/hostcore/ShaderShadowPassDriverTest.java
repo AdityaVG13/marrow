@@ -95,6 +95,7 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgeConcurrentPushAndCallbackInvalidation();
         testExecute21MatrixReuseOrderAndStateHygiene();
         testIndexedBlendSaveRestoreAndCrossDriverReentrancy();
+        testDirectNestedExecuteShadowPassPreservesOuterTarget();
         testRealMc21JarAndLwjgl3CoreBindProbe();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
@@ -3856,6 +3857,116 @@ public final class ShaderShadowPassDriverTest {
 
         driverB.destroyTarget(gl);
         driver.destroyTarget(gl);
+    }
+
+    private static void testDirectNestedExecuteShadowPassPreservesOuterTarget() {
+        HostDiagRing diagA = new HostDiagRing();
+        HostDiagRing diagB = new HostDiagRing();
+        final FakeShadowGl gl = new FakeShadowGl();
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_SOLID, 51);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, 52);
+        bridge.setEnabled(true);
+        bridge.getUniforms().sunAngle = 0.25f;
+
+        final ShaderShadowPassDriver driverA = new ShaderShadowPassDriver(diagA);
+        driverA.configureShadow(15.0f, 128.0f, 128.0f, 4.0f);
+        check(driverA.ensureTarget(gl, 512), "nestedDirect: driverA ensureTarget 512");
+
+        final ShaderShadowPassDriver driverB = new ShaderShadowPassDriver(diagB);
+        driverB.configureShadow(45.0f, 256.0f, 256.0f, 8.0f);
+        driverB.setShadowPassInterval(2);
+        check(driverB.ensureTarget(gl, 1024), "nestedDirect: driverB ensureTarget 1024");
+
+        final int outerFbo = driverA.activeShadowFbo();
+        final int innerFbo = driverB.activeShadowFbo();
+        check(outerFbo > 0 && innerFbo > 0 && outerFbo != innerFbo,
+                "nestedDirect: drivers have distinct shadow FBOs");
+
+        final AtomicInteger innerDraws = new AtomicInteger();
+        final ShadowDrawCallback innerCb = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                innerDraws.incrementAndGet();
+            }
+        };
+        final boolean[] sawCutout = new boolean[] { false };
+        final boolean[] nestedResult = new boolean[] { true };
+
+        check(driverA.executeShadowPass(
+                bridge,
+                gl,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera camera) {
+                        check(bridge.isInShadowPass(), "nestedDirect: bridge active in outer opaque");
+                        check(!driverB.isInShadowPass(), "nestedDirect: driverB idle before nested call");
+                        checkEq(outerFbo, bridge.getShadowFbo(), "nestedDirect: bridge has outer FBO before call");
+                        checkEq(512, bridge.getShadowResolution(), "nestedDirect: bridge has outer res before call");
+                        float sunX = bridge.getUniforms().sunPosition[0];
+                        float sunY = bridge.getUniforms().sunPosition[1];
+                        float sunZ = bridge.getUniforms().sunPosition[2];
+                        int callsBefore = gl.totalCalls;
+                        int eventsBefore = gl.events.size();
+
+                        nestedResult[0] = driverB.executeShadowPass(bridge, gl, innerCb, innerCb, innerCb, innerCb);
+
+                        checkEq(callsBefore, gl.totalCalls, "nestedDirect: rejected nested call emits 0 GL calls");
+                        checkEq(eventsBefore, gl.events.size(), "nestedDirect: rejected nested call emits 0 GL events");
+                        checkEq(outerFbo, bridge.getShadowFbo(), "nestedDirect: outer FBO preserved");
+                        checkEq(512, bridge.getShadowResolution(), "nestedDirect: outer resolution preserved");
+                        checkNear(sunX, bridge.getUniforms().sunPosition[0], 0.0, "nestedDirect: sunPosition.x preserved");
+                        checkNear(sunY, bridge.getUniforms().sunPosition[1], 0.0, "nestedDirect: sunPosition.y preserved");
+                        checkNear(sunZ, bridge.getUniforms().sunPosition[2], 0.0, "nestedDirect: sunPosition.z preserved");
+                        check(bridge.isInShadowPass(), "nestedDirect: bridge remains in outer shadow pass");
+                        check(!driverB.isInShadowPass(), "nestedDirect: driverB stays idle");
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera camera) {
+                        sawCutout[0] = true;
+                        checkEq(outerFbo, bridge.getShadowFbo(), "nestedDirect: cutout stage sees outer FBO");
+                        checkEq(512, bridge.getShadowResolution(), "nestedDirect: cutout stage sees outer res");
+                        checkEq(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, bridge.getCurrentStage(),
+                                "nestedDirect: cutout stage active");
+                    }
+                },
+                null,
+                null), "nestedDirect: outer pass succeeded");
+
+        check(!nestedResult[0], "nestedDirect: direct nested executeShadowPass returned false");
+        check(sawCutout[0], "nestedDirect: outer cutout stage executed");
+        checkEq(0, innerDraws.get(), "nestedDirect: inner callbacks did not run");
+        checkEq(1L, driverA.completedPasses(), "nestedDirect: driverA completed 1 pass");
+        checkEq(0L, driverB.completedPasses(), "nestedDirect: driverB completed 0 passes");
+        checkEq(0L, driverB.skippedPasses(), "nestedDirect: driverB interval not consumed");
+        check(hasDiagCode(diagB, HostDiagRing.Severity.WARN, "SHADOW_PASS_REENTRANT"),
+                "nestedDirect: driverB logged SHADOW_PASS_REENTRANT");
+
+        // An externally started bridge shadow pass also rejects driverB with zero GL calls.
+        bridge.setShadowFbo(outerFbo);
+        bridge.setShadowResolution(512);
+        check(bridge.beginShadowPass(0), "nestedDirect: manual bridge.beginShadowPass succeeded");
+        try {
+            int callsBefore = gl.totalCalls;
+            check(!driverB.executeShadowPass(bridge, gl, innerCb, null, null, null),
+                    "nestedDirect: driverB rejected during external bridge shadow pass");
+            checkEq(callsBefore, gl.totalCalls, "nestedDirect: external rejection emits 0 GL calls");
+            checkEq(outerFbo, bridge.getShadowFbo(), "nestedDirect: external shadow FBO preserved");
+            checkEq(512, bridge.getShadowResolution(), "nestedDirect: external shadow res preserved");
+        } finally {
+            bridge.endShadowPass();
+        }
+
+        // driverB remains runnable once the bridge leaves the shadow pass (and its interval was intact).
+        check(driverB.executeShadowPass(bridge, gl, innerCb, null, null, null),
+                "nestedDirect: driverB runs after bridge exits shadow pass");
+        checkEq(1, innerDraws.get(), "nestedDirect: driverB drew once after outer exit");
+        checkEq(1L, driverB.completedPasses(), "nestedDirect: driverB completed 1 pass");
+        checkEq(innerFbo, bridge.getShadowFbo(), "nestedDirect: driverB set its FBO when allowed");
+        checkEq(1024, bridge.getShadowResolution(), "nestedDirect: driverB set its res when allowed");
+
+        driverB.destroyTarget(gl);
+        driverA.destroyTarget(gl);
     }
 
     private static Path findRepoRootForMappings() {

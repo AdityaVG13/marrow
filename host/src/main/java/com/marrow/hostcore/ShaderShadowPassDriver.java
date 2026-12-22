@@ -377,7 +377,8 @@ public final class ShaderShadowPassDriver {
      * <p>Returns {@code false} immediately with zero OpenGL calls when {@code bridge} or {@code gl}
      * is {@code null}, {@code !bridge.isEnabled()}, no active shadow FBO is configured
      * ({@code shadowFbo == 0}), no shadow stage program is bound ({@code shadowProgram == 0}), a
-     * pass is already executing re-entrantly, or the current frame is skipped by
+     * pass is already executing re-entrantly on this driver or {@code bridge}, or the current frame
+     * is skipped by
      * {@link #shadowPassInterval()}.
      *
      * <p>Every saved host GL binding (read/draw FBO, active program, viewport, cull face and mode,
@@ -403,7 +404,7 @@ public final class ShaderShadowPassDriver {
         if (shadowFbo <= 0 || resolution <= 0 || !hasShadowProgram(bridge)) {
             return false;
         }
-        if (inShadowPass) {
+        if (inShadowPass || bridge.isInShadowPass()) {
             logWarn(diag, "SHADOW_PASS_REENTRANT", "executeShadowPass ignored re-entrant invocation");
             return false;
         }

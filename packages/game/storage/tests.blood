@@ -2333,3 +2333,80 @@ test "ledger_insert_bounded_store_cap_does_not_void_excess" {
     assert StorageNetwork.get(net2, gold) == 10i64
     assert StorageDisk.get(net2.disks[1u64], gold) == 10i64
 }
+
+test "sync_external_rejects_truncated_snapshot_without_mutating_state" {
+    let iron: resource.ResourceKey = ikey(1u32)
+    let gold: resource.ResourceKey = ikey(2u32)
+
+    let net: StorageNetwork = StorageNetwork.new()
+    let _ = StorageNetwork.mount_external(mut net, 10u32, 0i32, ACCESS_BOTH)
+    let seq0: u64 = net.head_seq
+
+    // Second valid entry inserts 0 because total is already I64_MAX: reject before commit.
+    let overflow_snap: [(u64, i64); 2] = [(iron.bits, resource.I64_MAX), (gold.bits, 1i64)]
+    assert !StorageNetwork.sync_external(mut net, 10u32, 1u32, overflow_snap)
+    assert net.ext_sources[0u64].last_seen_gen == 0u32
+    assert ExternalSource.get(net.ext_sources[0u64], iron) == 0i64
+    assert ExternalSource.get(net.ext_sources[0u64], gold) == 0i64
+    assert StorageNetwork.get(net, iron) == 0i64
+    assert StorageNetwork.get(net, gold) == 0i64
+    assert StorageNetwork.total_amount(net) == 0i64
+    assert !net.view_saturated
+    assert StorageNetwork.pending_delta_count(net) == 0u64
+    assert net.head_seq == seq0
+
+    // Retry with the same generation 1 succeeds with a valid snapshot.
+    let good_snap: [(u64, i64); 2] = [(iron.bits, 100i64), (gold.bits, 25i64)]
+    assert StorageNetwork.sync_external(mut net, 10u32, 1u32, good_snap)
+    assert net.ext_sources[0u64].last_seen_gen == 1u32
+    assert StorageNetwork.get(net, iron) == 100i64
+    assert StorageNetwork.get(net, gold) == 25i64
+    let _ = StorageNetwork.drain_page_deltas(mut net, 64u32)
+    let seq1: u64 = net.head_seq
+
+    // Partial short insert (5 of 10 accepted) is rejected without altering prior state or gen.
+    let partial_snap: [(u64, i64); 2] = [(iron.bits, resource.I64_MAX - 5i64), (gold.bits, 10i64)]
+    assert !StorageNetwork.sync_external(mut net, 10u32, 2u32, partial_snap)
+    assert net.ext_sources[0u64].last_seen_gen == 1u32
+    assert ExternalSource.get(net.ext_sources[0u64], iron) == 100i64
+    assert ExternalSource.get(net.ext_sources[0u64], gold) == 25i64
+    assert StorageNetwork.get(net, iron) == 100i64
+    assert StorageNetwork.get(net, gold) == 25i64
+    assert !net.view_saturated
+    assert StorageNetwork.pending_delta_count(net) == 0u64
+    assert net.head_seq == seq1
+
+    // Duplicate-key overflow is also rejected without altering prior state or gen.
+    let dup_overflow: [(u64, i64); 2] = [(iron.bits, resource.I64_MAX - 2i64), (iron.bits, 3i64)]
+    assert !StorageNetwork.sync_external(mut net, 10u32, 2u32, dup_overflow)
+    assert net.ext_sources[0u64].last_seen_gen == 1u32
+    assert ExternalSource.get(net.ext_sources[0u64], iron) == 100i64
+    assert StorageNetwork.get(net, iron) == 100i64
+    assert StorageNetwork.pending_delta_count(net) == 0u64
+    assert net.head_seq == seq1
+
+    // Invalid keys and non-positive amounts remain ignored alongside exact I64_MAX.
+    let exact_with_ignored: [(u64, i64); 3] = [(iron.bits, resource.I64_MAX), (0u64, 50i64), (gold.bits, -1i64)]
+    assert StorageNetwork.sync_external(mut net, 10u32, 2u32, exact_with_ignored)
+    assert net.ext_sources[0u64].last_seen_gen == 2u32
+    assert StorageNetwork.get(net, iron) == resource.I64_MAX
+    assert StorageNetwork.get(net, gold) == 0i64
+
+    // Rejection also holds when net.view_saturated is already true.
+    let net_sat: StorageNetwork = StorageNetwork.new()
+    let d: StorageDisk = StorageDisk.creative(9u64, 1u64, KIND_MASK_ITEM)
+    assert StorageDisk.insert(mut d, iron, resource.I64_MAX, false).stored == resource.I64_MAX
+    let _ = StorageNetwork.mount_disk(mut net_sat, move d)
+    let _ = StorageNetwork.mount_external(mut net_sat, 20u32, 0i32, ACCESS_BOTH)
+    let sat_init: [(u64, i64); 1] = [(gold.bits, 10i64)]
+    assert StorageNetwork.sync_external(mut net_sat, 20u32, 1u32, sat_init)
+    assert net_sat.view_saturated
+    let _ = StorageNetwork.drain_page_deltas(mut net_sat, 64u32)
+    let seq_sat: u64 = net_sat.head_seq
+    assert !StorageNetwork.sync_external(mut net_sat, 20u32, 2u32, overflow_snap)
+    assert net_sat.ext_sources[0u64].last_seen_gen == 1u32
+    assert ExternalSource.get(net_sat.ext_sources[0u64], gold) == 10i64
+    assert ExternalSource.get(net_sat.ext_sources[0u64], iron) == 0i64
+    assert StorageNetwork.pending_delta_count(net_sat) == 0u64
+    assert net_sat.head_seq == seq_sat
+}

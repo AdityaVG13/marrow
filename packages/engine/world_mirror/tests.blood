@@ -1621,3 +1621,124 @@ test "intersect_ray_aabb rejects non-finite ray inputs and negative max_t" {
         i += 1u64
     }
 }
+
+test "player mirror resets inventory and generation when entity_id is reused by another uuid" {
+    let pm: PlayerMirror = PlayerMirror.new()
+
+    // Player A on entity_id 7, inv_gen 1, with inventory and cursor stacks.
+    let pa: MirroredPlayer = mirrored_player_new(7u64, 0x1111_0000_0000_0001u64, 0xAAAA_BBBB_CCCC_DDDDu64, "Alice")
+    pa.selected_slot = 2u8
+    pa.inv_gen = 1u32
+    pa.slots[0u64] = MirrorStack { item_hash: 0x1001u64, count: 5i32, max_stack: 64i32, meta_id: 77u32 }
+    pa.slots[40u64] = MirrorStack { item_hash: 0x1002u64, count: 1i32, max_stack: 1i32, meta_id: 88u32 }
+    pa.slots[41u64] = MirrorStack { item_hash: 0x1003u64, count: 16i32, max_stack: 16i32, meta_id: 99u32 }
+    let buf_a: [u8; 1144] = [0u8; 1144]
+    assert encode_player_snapshot(pa, true, mut buf_a) == PLAYER_SNAPSHOT_FULL_BYTES
+    assert decode_player_snapshot(mut pm, buf_a)
+
+    // Same UUID A with matching inv_gen 1 still deduplicates inventory while updating header fields.
+    let pa_dup: MirroredPlayer = pa
+    pa_dup.selected_slot = 4u8
+    pa_dup.slots[0u64] = MirrorStack { item_hash: 0x9999u64, count: 1i32, max_stack: 64i32, meta_id: 1u32 }
+    let buf_a_dup: [u8; 1144] = [0u8; 1144]
+    assert encode_player_snapshot(pa_dup, true, mut buf_a_dup) == PLAYER_SNAPSHOT_FULL_BYTES
+    assert decode_player_snapshot(mut pm, buf_a_dup)
+    let .Some(ga) = get_player(pm, 7u64) else {
+        assert false
+        return
+    }
+    assert ga.selected_slot == 4u8
+    assert ga.slots[0u64].item_hash == 0x1001u64 && ga.slots[0u64].meta_id == 77u32
+    assert ga.slots[41u64].item_hash == 0x1003u64
+
+    // Player B reuses entity_id 7 with the same inv_gen 1: must decode B's full 42 slots.
+    let pb: MirroredPlayer = mirrored_player_new(7u64, 0x2222_0000_0000_0002u64, 0xEEEE_FFFF_0000_1111u64, "Bob")
+    pb.selected_slot = 6u8
+    pb.inv_gen = 1u32
+    pb.slots[0u64] = MirrorStack { item_hash: 0x2001u64, count: 3i32, max_stack: 64i32, meta_id: 12u32 }
+    pb.slots[15u64] = MirrorStack { item_hash: 0x2002u64, count: 10i32, max_stack: 64i32, meta_id: 34u32 }
+    let buf_b: [u8; 1144] = [0u8; 1144]
+    assert encode_player_snapshot(pb, true, mut buf_b) == PLAYER_SNAPSHOT_FULL_BYTES
+    assert decode_player_snapshot(mut pm, buf_b)
+    let .Some(gb) = get_player(pm, 7u64) else {
+        assert false
+        return
+    }
+    assert gb.uuid_hi == pb.uuid_hi && gb.uuid_lo == pb.uuid_lo
+    assert player_name_eq(gb, "Bob") && gb.selected_slot == 6u8 && gb.inv_gen == 1u32
+    assert gb.slots[0u64].item_hash == 0x2001u64 && gb.slots[0u64].count == 3i32 && gb.slots[0u64].meta_id == 12u32
+    assert gb.slots[15u64].item_hash == 0x2002u64 && gb.slots[15u64].count == 10i32 && gb.slots[15u64].meta_id == 34u32
+    assert mirror_stack_is_empty(gb.slots[40u64]) && mirror_stack_is_empty(gb.slots[41u64])
+
+    // Header-only snapshot for player C reusing entity_id 7 clears B's 42 slots and resets inv_gen to 0.
+    let pc: MirroredPlayer = mirrored_player_new(7u64, 0x3333_0000_0000_0003u64, 0x1234_5678_9ABC_DEF0u64, "Carol")
+    pc.selected_slot = 1u8
+    pc.inv_gen = 1u32
+    let hdr_c: [u8; 136] = [0u8; 136]
+    assert encode_player_snapshot(pc, false, mut hdr_c) == PLAYER_SNAPSHOT_HEADER_BYTES
+    assert decode_player_snapshot(mut pm, hdr_c)
+    let .Some(gc) = get_player(pm, 7u64) else {
+        assert false
+        return
+    }
+    assert gc.uuid_hi == pc.uuid_hi && gc.uuid_lo == pc.uuid_lo
+    assert player_name_eq(gc, "Carol") && gc.selected_slot == 1u8 && gc.inv_gen == 0u32
+    let si: u64 = 0u64
+    while si < PLAYER_TOTAL_SLOTS {
+        assert mirror_stack_is_empty(gc.slots[si])
+        si += 1u64
+    }
+
+    // Subsequent full snapshot for C at inv_gen 1 is accepted because inv_gen was reset to 0.
+    pc.slots[3u64] = MirrorStack { item_hash: 0x3001u64, count: 9i32, max_stack: 64i32, meta_id: 55u32 }
+    let buf_c: [u8; 1144] = [0u8; 1144]
+    assert encode_player_snapshot(pc, true, mut buf_c) == PLAYER_SNAPSHOT_FULL_BYTES
+    assert decode_player_snapshot(mut pm, buf_c)
+    let .Some(gc2) = get_player(pm, 7u64) else {
+        assert false
+        return
+    }
+    assert gc2.inv_gen == 1u32
+    assert gc2.slots[3u64].item_hash == 0x3001u64 && gc2.slots[3u64].meta_id == 55u32
+
+    // Unknown (all-zero) UUID on either side does not wipe existing slots.
+    let raw_inv: [u8; 1008] = [0u8; 1008]
+    assert encode_stack_le(mut raw_inv, 0u64, MirrorStack { item_hash: 0x4001u64, count: 7i32, max_stack: 64i32, meta_id: 21u32 })
+    assert decode_player_inv_snapshot(mut pm, 8u64, 1u32, raw_inv)
+    let pd: MirroredPlayer = mirrored_player_new(8u64, 0u64, 1u64, "Dana")
+    pd.inv_gen = 1u32
+    let hdr_d: [u8; 136] = [0u8; 136]
+    assert encode_player_snapshot(pd, false, mut hdr_d) == PLAYER_SNAPSHOT_HEADER_BYTES
+    assert decode_player_snapshot(mut pm, hdr_d)
+    let .Some(gd) = get_player(pm, 8u64) else {
+        assert false
+        return
+    }
+    assert gd.uuid_hi == 0u64 && gd.uuid_lo == 1u64 && gd.inv_gen == 1u32
+    assert gd.slots[0u64].item_hash == 0x4001u64 && gd.slots[0u64].meta_id == 21u32
+
+    // Changing only uuid_lo while uuid_hi stays 0 still counts as an identity change.
+    let pe: MirroredPlayer = mirrored_player_new(8u64, 0u64, 2u64, "Eve")
+    pe.inv_gen = 1u32
+    pe.slots[0u64] = MirrorStack { item_hash: 0x5001u64, count: 2i32, max_stack: 64i32, meta_id: 66u32 }
+    let buf_e: [u8; 1144] = [0u8; 1144]
+    assert encode_player_snapshot(pe, true, mut buf_e) == PLAYER_SNAPSHOT_FULL_BYTES
+    assert decode_player_snapshot(mut pm, buf_e)
+    let .Some(ge) = get_player(pm, 8u64) else {
+        assert false
+        return
+    }
+    assert ge.uuid_lo == 2u64 && ge.slots[0u64].item_hash == 0x5001u64 && ge.slots[0u64].meta_id == 66u32
+
+    // Incoming all-zero UUID preserves existing slots.
+    let pu: MirroredPlayer = mirrored_player_new(8u64, 0u64, 0u64, "Unknown")
+    pu.inv_gen = 1u32
+    let hdr_u: [u8; 136] = [0u8; 136]
+    assert encode_player_snapshot(pu, false, mut hdr_u) == PLAYER_SNAPSHOT_HEADER_BYTES
+    assert decode_player_snapshot(mut pm, hdr_u)
+    let .Some(gu) = get_player(pm, 8u64) else {
+        assert false
+        return
+    }
+    assert gu.slots[0u64].item_hash == 0x5001u64 && gu.slots[0u64].meta_id == 66u32
+}

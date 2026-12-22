@@ -707,9 +707,11 @@ pub fn decode_player_inv_snapshot(mut pm: PlayerMirror, entity_id: u64, inv_gen:
 /// Decodes a little-endian `PlayerSnapshot` starting at byte offset `off` inside `raw`
 /// and upserts the player keyed by its `entity_id`.
 ///
-/// Uses `wire` endian helpers exclusively. When `PLAYER_SNAP_HAS_INV` is set, decodes
-/// all 42 `MirrorStack` entries (preserving `meta_id`) unless `inv_gen != 0` matches the
-/// player's existing `inv_gen`. When `PLAYER_SNAP_HAS_INV` is clear, existing slots stay intact.
+/// Uses `wire` endian helpers exclusively. When both stored and incoming UUIDs are
+/// non-zero and differ, all 42 slots and `inv_gen` are reset so the snapshot is treated
+/// as a new player. When `PLAYER_SNAP_HAS_INV` is set, decodes all 42 `MirrorStack` entries
+/// (preserving `meta_id`) unless the same player already has `inv_gen != 0` matching `inv_gen`.
+/// When `PLAYER_SNAP_HAS_INV` is clear, existing slots stay intact unless the UUID changed.
 @budget(max_heap_allocs: 0)
 pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> bool {
     if off > raw.len() || raw.len() - off < PLAYER_SNAPSHOT_HEADER_BYTES {
@@ -747,6 +749,25 @@ pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> b
     }
     let du: u64 = got.0
     let is_new: bool = got.1
+    let prev_hi: u64 = pm.players[du].uuid_hi
+    let prev_lo: u64 = pm.players[du].uuid_lo
+    let prev_known: bool = prev_hi != 0u64 || prev_lo != 0u64
+    let next_known: bool = uuid_hi != 0u64 || uuid_lo != 0u64
+    let identity_changed: bool = !is_new
+        && prev_known
+        && next_known
+        && (prev_hi != uuid_hi || prev_lo != uuid_lo)
+    if identity_changed {
+        pm.players[du].inv_gen = 0u32
+        if !has_inv {
+            let ci: u64 = 0u64
+            while ci < PLAYER_TOTAL_SLOTS {
+                pm.players[du].slots[ci] = mirror_stack_empty()
+                ci += 1u64
+            }
+        }
+    }
+    let treat_new: bool = is_new || identity_changed
     pm.players[du].uuid_hi = uuid_hi
     pm.players[du].uuid_lo = uuid_lo
     pm.players[du].dim = dim
@@ -763,7 +784,7 @@ pub fn decode_player_snapshot_at(mut pm: PlayerMirror, raw: [u8], off: u64) -> b
         pm.players[du].name[i] = if i < valid_nlen { raw[off + 68u64 + i] } else { 0u8 }
         i += 1u64
     }
-    if has_inv && (is_new || inv_gen == 0u32 || pm.players[du].inv_gen != inv_gen) {
+    if has_inv && (treat_new || inv_gen == 0u32 || pm.players[du].inv_gen != inv_gen) {
         let inv_off: u64 = off + PLAYER_SNAPSHOT_HEADER_BYTES
         let si: u64 = 0u64
         while si < PLAYER_TOTAL_SLOTS {
