@@ -332,6 +332,7 @@ public final class HostCoreRuntime {
         hostFrame.putFloat(HostAbi.HF_OUT_FOV_SCALE, 1.0f);
         hostFrame.putShort(HostAbi.HF_BAKE_ICON_CAP, (short) HostAbi.BAKE_ICON_CAP);
         rings.bindToHostFrame(hostFrame);
+        hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
     }
 
     private int computeHostFlags() {
@@ -519,6 +520,9 @@ public final class HostCoreRuntime {
         hostFrame.putInt(HostAbi.HF_HOST_FLAGS, computeHostFlags());
         hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
         rings.bindToHostFrame(hostFrame);
+        synchronized (chunkIngestLock) {
+            hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
+        }
         publishBridgeAddresses();
 
         int rc = backend.init(hostFrame.address(), glLoaderAddr);
@@ -1331,6 +1335,7 @@ public final class HostCoreRuntime {
         }
         virtualPack.clear();
         synchronized (chunkIngestLock) {
+            hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
             if (chunkIngestRing != null) {
                 ChunkIngestBridge.resetRing(chunkIngestRing);
                 chunkIngestRing = null;
@@ -2124,6 +2129,7 @@ public final class HostCoreRuntime {
             }
             OffHeapRegion allocated = ChunkIngestBridge.allocateRing(backend, dataCapacity);
             chunkIngestRing = allocated;
+            hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, allocated.address());
             return allocated;
         }
     }
@@ -2186,8 +2192,8 @@ public final class HostCoreRuntime {
 
         static void publishAddresses(long frameAddr, DualSpscRing.DualDomainRings rings, long activeMask) {
             MarrowBridge.frameAddr = frameAddr;
-            MarrowBridge.eventRingAddr = rings.clientEvent.address();
-            MarrowBridge.cmdRingAddr = rings.clientCmd.address();
+            MarrowBridge.eventRingAddr = 0L;
+            MarrowBridge.cmdRingAddr = 0L;
             MarrowBridge.clientEventRingAddr = rings.clientEvent.address();
             MarrowBridge.serverEventRingAddr = rings.serverEvent.address();
             MarrowBridge.clientCmdRingAddr = rings.clientCmd.address();

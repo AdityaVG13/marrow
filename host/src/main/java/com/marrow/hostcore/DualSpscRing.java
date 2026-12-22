@@ -383,7 +383,12 @@ public final class DualSpscRing {
             );
         }
 
-        /** Writes all five ring base addresses (plus v1 legacy client aliases) into {@code frame}. */
+        /**
+         * Writes all five dual-domain ring base addresses into {@code frame} ({@code 0x3D0..0x3F0})
+         * and explicitly clears the legacy v1 256-byte ring slots ({@code 0x068} and {@code 0x070})
+         * to {@code 0L} so a legacy reader cannot interpret a 192-byte {@code DualRingHeader}
+         * capacity field at {@code 0x80} as a read cursor.
+         */
         public void bindToHostFrame(OffHeapRegion frame) {
             if (frame == null || frame.byteSize() < HostAbi.HOST_FRAME_BYTES) {
                 throw new IllegalArgumentException(
@@ -396,8 +401,8 @@ public final class DualSpscRing {
             long sc = serverCmd.address();
             long dg = diag.address();
 
-            frame.putLong(HostAbi.HF_EVENT_RING_ADDR, ce);
-            frame.putLong(HostAbi.HF_CMD_RING_ADDR, cc);
+            frame.putLong(HostAbi.HF_EVENT_RING_ADDR, 0L);
+            frame.putLong(HostAbi.HF_CMD_RING_ADDR, 0L);
             frame.putLong(HostAbi.HF_CLIENT_EVENT_RING_ADDR, ce);
             frame.putLong(HostAbi.HF_SERVER_EVENT_RING_ADDR, se);
             frame.putLong(HostAbi.HF_CLIENT_CMD_RING_ADDR, cc);

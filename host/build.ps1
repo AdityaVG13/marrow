@@ -68,3 +68,24 @@ New-Item -ItemType Directory -Force -Path $SmokeDir | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Output "[build] OK: $BridgeJar ($((Get-Item $BridgeJar).Length) B), $AgentJar ($((Get-Item $AgentJar).Length) B)"
+
+# 6. Build and test unified multi-release host-core JARs
+$BuildCore = Join-Path $HostDir "src\build-core.ps1"
+& $BuildCore
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 7. Build and test bench-probe.jar when not already present
+$BuildProbe = Join-Path $HostDir "probe\build.ps1"
+$ProbeJar = Join-Path $BuildDir "bench-probe.jar"
+if ((Test-Path $BuildProbe) -and -not (Test-Path $ProbeJar)) {
+    & $BuildProbe
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+$CoreBridgeJar = Join-Path $BuildDir "marrow-bridge-core.jar"
+$CoreAgentJar = Join-Path $BuildDir "marrow-agent-core.jar"
+$Summary = "[build] OK (all): marrow-bridge.jar ($((Get-Item $BridgeJar).Length) B), marrow-agent.jar ($((Get-Item $AgentJar).Length) B), marrow-bridge-core.jar ($((Get-Item $CoreBridgeJar).Length) B), marrow-agent-core.jar ($((Get-Item $CoreAgentJar).Length) B)"
+if (Test-Path $ProbeJar) {
+    $Summary += ", bench-probe.jar ($((Get-Item $ProbeJar).Length) B)"
+}
+Write-Output $Summary

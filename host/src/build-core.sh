@@ -3,6 +3,7 @@ set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 HOST_DIR="$(cd "$SRC_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$HOST_DIR/.." && pwd)"
 BUILD_DIR="$HOST_DIR/build"
 
 is_jdk25_bin() {
@@ -100,6 +101,60 @@ find_java8_bin() {
     return 1
 }
 
+find_blood_bin() {
+    local repo_root="$1"
+    if [ -n "${MARROW_BLOOD:-}" ] && [ -f "$MARROW_BLOOD" ]; then
+        printf '%s\n' "$MARROW_BLOOD"
+        return 0
+    fi
+    local roots=()
+    if [ -n "$repo_root" ]; then
+        roots+=("$repo_root")
+        if [ -f "$repo_root/.git" ]; then
+            local line git_dir rel common_dir parent
+            line="$(tr -d '\r\n' < "$repo_root/.git")"
+            case "$line" in
+                gitdir:*)
+                    git_dir="${line#gitdir:}"
+                    git_dir="${git_dir#"${git_dir%%[![:space:]]*}"}"
+                    case "$git_dir" in
+                        /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+                        *) git_dir="$repo_root/$git_dir" ;;
+                    esac
+                    if [ -f "$git_dir/commondir" ]; then
+                        rel="$(tr -d '\r\n' < "$git_dir/commondir")"
+                        case "$rel" in
+                            /*|[A-Za-z]:/*|[A-Za-z]:\\*) common_dir="$rel" ;;
+                            *) common_dir="$git_dir/$rel" ;;
+                        esac
+                        if [ -d "$common_dir" ]; then
+                            parent="$(cd "$common_dir/.." && pwd)"
+                            [ -n "$parent" ] && roots+=("$parent")
+                        fi
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+    local r c
+    for r in "${roots[@]}"; do
+        for c in \
+            "$r/.toolchain/blood/blood" \
+            "$r/.toolchain/blood/bin/blood" \
+            "$r/.toolchain/blood-win/bin/blood.exe"; do
+            if [ -f "$c" ]; then
+                printf '%s\n' "$c"
+                return 0
+            fi
+        done
+    done
+    if command -v blood >/dev/null 2>&1; then
+        command -v blood
+        return 0
+    fi
+    return 1
+}
+
 JDK25_BIN="$(find_jdk25_bin)"
 JAVAC="$JDK25_BIN/javac"
 JAVA="$JDK25_BIN/java"
@@ -161,7 +216,7 @@ printf 'Manifest-Version: 1.0\nMulti-Release: true\nPremain-Class: com.marrow.ho
 "$JAR" --create --file "$AGENT_JAR" --manifest "$MANIFEST" -C "$AGENT_CLASSES" .
 "$JAR" --validate --file "$AGENT_JAR"
 
-# 5. Compile all 16 hostcore test suites (--release 8).
+# 5. Compile all 17 hostcore test suites (--release 8).
 TEST_SRC=()
 while IFS= read -r f; do TEST_SRC+=("$f"); done < <(find "$SRC_DIR/test" -name '*.java' | sort)
 "$JAVAC" --release 8 -Xlint:all,-options -Werror -cp "$BRIDGE_JAR:$AGENT_JAR" -d "$TEST_CLASSES" "${TEST_SRC[@]}"
@@ -183,23 +238,40 @@ SUITES=(
     "com.marrow.hostcore.MinecraftAdapter21Test"
     "com.marrow.hostcore.MinecraftAdapter26Test"
     "com.marrow.hostcore.HostCoreIntegrationTest"
+    "com.marrow.hostcore.CrossLangWireTest"
 )
 
-# 6. Run all 16 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
+CROSS_ARGS=("--repo" "$REPO_ROOT")
+if BLOOD_BIN="$(find_blood_bin "$REPO_ROOT")"; then
+    echo "[build-core] Blood: $BLOOD_BIN (CrossLangWireTest --require-real)"
+    CROSS_ARGS=("--require-real" "--repo" "$REPO_ROOT" "--blood" "$BLOOD_BIN")
+else
+    echo "[build-core] Blood not found; CrossLangWireTest will skip Blood dump"
+fi
+
+# 6. Run all 17 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
 TEST_CP="$BRIDGE_JAR:$AGENT_JAR:$TEST_CLASSES"
 for suite in "${SUITES[@]}"; do
-    "$JAVA" --enable-native-access=ALL-UNNAMED -ea -cp "$TEST_CP" "$suite"
+    if [ "$suite" = "com.marrow.hostcore.CrossLangWireTest" ]; then
+        "$JAVA" --enable-native-access=ALL-UNNAMED -ea -cp "$TEST_CP" "$suite" "${CROSS_ARGS[@]}"
+    else
+        "$JAVA" --enable-native-access=ALL-UNNAMED -ea -cp "$TEST_CP" "$suite"
+    fi
 done
 for suite in "com.marrow.hostcore.HostCoreRingTest" "com.marrow.hostcore.HostCoreIntegrationTest"; do
     "$JAVA" --enable-native-access=ALL-UNNAMED -ea -Dmarrow.backend=jni -cp "$TEST_CP" "$suite"
 done
 "$JAVA" --enable-native-access=ALL-UNNAMED -jar "$AGENT_JAR" --self-test
 
-# 7. Run all 16 test suites and --self-test on JRE 8 if available.
+# 7. Run all 17 test suites and --self-test on JRE 8 if available.
 if JAVA8="$(find_java8_bin)"; then
     echo "[build-core] JRE 8: $JAVA8"
     for suite in "${SUITES[@]}"; do
-        "$JAVA8" -ea -cp "$TEST_CP" "$suite"
+        if [ "$suite" = "com.marrow.hostcore.CrossLangWireTest" ]; then
+            "$JAVA8" -ea -cp "$TEST_CP" "$suite" "${CROSS_ARGS[@]}"
+        else
+            "$JAVA8" -ea -cp "$TEST_CP" "$suite"
+        fi
     done
     "$JAVA8" -jar "$AGENT_JAR" --self-test
 elif [ "${MARROW_REQUIRE_JAVA8:-0}" = "1" ]; then

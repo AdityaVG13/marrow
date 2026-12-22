@@ -1,6 +1,8 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -40,6 +42,7 @@ public final class HostCoreRingTest {
         testOverflowDroppedAndOversized(backend);
         testTruncationNoHeadOfLineDeadlock(backend);
         testDualDomainRings(backend);
+        testRuntimeHostFrameBindingsAndChunkIngest(backend);
         testConcurrentStress(backend);
         testJniAllocationTrackingClearedOnShutdown();
         testMarrowBridgeSmoke();
@@ -73,6 +76,9 @@ public final class HostCoreRingTest {
         checkEq(128L, DualSpscRing.RING_OFF_CAP, "DualSpscRing.RING_OFF_CAP");
         checkEq(136L, DualSpscRing.RING_OFF_DROPPED, "DualSpscRing.RING_OFF_DROPPED");
         checkEq(192L, DualSpscRing.HEADER_BYTES, "DualSpscRing.HEADER_BYTES");
+        checkEq(0x068L, HostAbi.HF_EVENT_RING_ADDR, "HF_EVENT_RING_ADDR");
+        checkEq(0x070L, HostAbi.HF_CMD_RING_ADDR, "HF_CMD_RING_ADDR");
+        checkEq(0x0C8L, HostAbi.HF_MAIN_CHUNK_BUF_ADDR, "HF_MAIN_CHUNK_BUF_ADDR");
         checkEq(0x3D0L, HostAbi.HF_CLIENT_EVENT_RING_ADDR, "HF_CLIENT_EVENT_RING_ADDR");
         checkEq(0x3D8L, HostAbi.HF_SERVER_EVENT_RING_ADDR, "HF_SERVER_EVENT_RING_ADDR");
         checkEq(0x3E0L, HostAbi.HF_CLIENT_CMD_RING_ADDR, "HF_CLIENT_CMD_RING_ADDR");
@@ -341,14 +347,145 @@ public final class HostCoreRingTest {
         checkEq(3, rings.clientEvent.tryPop().length, "clientEvent pop");
 
         OffHeapRegion frame = backend.allocAligned(HostAbi.HOST_FRAME_BYTES, HostAbi.ALIGNMENT);
+        frame.putLong(HostAbi.HF_EVENT_RING_ADDR, 0xDEADBEEFCAFE0068L);
+        frame.putLong(HostAbi.HF_CMD_RING_ADDR, 0xDEADBEEFCAFE0070L);
         rings.bindToHostFrame(frame);
+        checkEq(0L, frame.getLong(HostAbi.HF_EVENT_RING_ADDR), "frame legacy event slot cleared");
+        checkEq(0L, frame.getLong(HostAbi.HF_CMD_RING_ADDR), "frame legacy cmd slot cleared");
         checkEq(rings.clientEvent.address(), frame.getLong(HostAbi.HF_CLIENT_EVENT_RING_ADDR), "frame clientEvent");
-        checkEq(rings.clientEvent.address(), frame.getLong(HostAbi.HF_EVENT_RING_ADDR), "frame legacy event alias");
         checkEq(rings.serverEvent.address(), frame.getLong(HostAbi.HF_SERVER_EVENT_RING_ADDR), "frame serverEvent");
         checkEq(rings.clientCmd.address(), frame.getLong(HostAbi.HF_CLIENT_CMD_RING_ADDR), "frame clientCmd");
-        checkEq(rings.clientCmd.address(), frame.getLong(HostAbi.HF_CMD_RING_ADDR), "frame legacy cmd alias");
         checkEq(rings.serverCmd.address(), frame.getLong(HostAbi.HF_SERVER_CMD_RING_ADDR), "frame serverCmd");
         checkEq(rings.diag.address(), frame.getLong(HostAbi.HF_DIAG_RING_ADDR), "frame diag");
+    }
+
+    private static void testRuntimeHostFrameBindingsAndChunkIngest(NativeBackend allocator) {
+        Path gameDir = Paths.get(System.getProperty("java.io.tmpdir", ".")).resolve("marrow-ring-test");
+
+        // Case 1: unallocated chunk ingest ring writes 0L on init, lazy alloc publishes address, shutdown clears it.
+        StubBoundBackend b1 = new StubBoundBackend(allocator);
+        HostCoreRuntime rt1 = new HostCoreRuntime(b1, gameDir, HostAbi.MC_26_1_2, true, false, false);
+        try {
+            OffHeapRegion f1 = rt1.hostFrame();
+            checkEq(0L, f1.getLong(HostAbi.HF_EVENT_RING_ADDR), "rt1 ctor legacy event slot 0");
+            checkEq(0L, f1.getLong(HostAbi.HF_CMD_RING_ADDR), "rt1 ctor legacy cmd slot 0");
+            checkEq(0L, f1.getLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "rt1 ctor chunk buf 0");
+
+            f1.putLong(HostAbi.HF_EVENT_RING_ADDR, 0x1111L);
+            f1.putLong(HostAbi.HF_CMD_RING_ADDR, 0x2222L);
+            f1.putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0x3333L);
+            b1.observedFrame = f1;
+            check(rt1.init(0L), "rt1 init succeeds");
+            checkEq(0L, b1.chunkBufAtInit, "rt1 init writes 0L when chunk ingest ring absent");
+            checkEq(0L, f1.getLong(HostAbi.HF_EVENT_RING_ADDR), "rt1 init clears legacy event slot");
+            checkEq(0L, f1.getLong(HostAbi.HF_CMD_RING_ADDR), "rt1 init clears legacy cmd slot");
+            checkEq(rt1.rings().clientEvent.address(), f1.getLong(HostAbi.HF_CLIENT_EVENT_RING_ADDR), "rt1 ce");
+            checkEq(rt1.rings().serverEvent.address(), f1.getLong(HostAbi.HF_SERVER_EVENT_RING_ADDR), "rt1 se");
+            checkEq(rt1.rings().clientCmd.address(), f1.getLong(HostAbi.HF_CLIENT_CMD_RING_ADDR), "rt1 cc");
+            checkEq(rt1.rings().serverCmd.address(), f1.getLong(HostAbi.HF_SERVER_CMD_RING_ADDR), "rt1 sc");
+            checkEq(rt1.rings().diag.address(), f1.getLong(HostAbi.HF_DIAG_RING_ADDR), "rt1 dg");
+
+            MarrowBridge.eventRingAddr = 0x4444L;
+            MarrowBridge.cmdRingAddr = 0x5555L;
+            rt1.installIntoBridge();
+            checkEq(0L, MarrowBridge.eventRingAddr, "bridge legacy eventRingAddr cleared");
+            checkEq(0L, MarrowBridge.cmdRingAddr, "bridge legacy cmdRingAddr cleared");
+            checkEq(rt1.rings().clientEvent.address(), MarrowBridge.clientEventRingAddr, "bridge clientEventRingAddr");
+            checkEq(rt1.rings().serverEvent.address(), MarrowBridge.serverEventRingAddr, "bridge serverEventRingAddr");
+            checkEq(rt1.rings().clientCmd.address(), MarrowBridge.clientCmdRingAddr, "bridge clientCmdRingAddr");
+            checkEq(rt1.rings().serverCmd.address(), MarrowBridge.serverCmdRingAddr, "bridge serverCmdRingAddr");
+            checkEq(rt1.rings().diag.address(), MarrowBridge.diagRingAddr, "bridge diagRingAddr");
+
+            OffHeapRegion ring1 = rt1.initChunkIngestRing(4096L);
+            checkEq(ring1.address(), rt1.chunkIngestRingAddress(), "rt1 chunkIngestRingAddress");
+            checkEq(ring1.address(), f1.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "rt1 lazy alloc published");
+            if (f1.address() != 0L) {
+                check(ring1.address() != 0L, "rt1 native chunk ingest ring address non-zero");
+            }
+
+            rt1.shutdown();
+            checkEq(0L, f1.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "rt1 shutdown clears chunk buf");
+            checkEq(0L, rt1.chunkIngestRingAddress(), "rt1 shutdown clears chunkIngestRingAddress");
+        } finally {
+            rt1.shutdown();
+        }
+
+        // Case 2: chunk ingest ring allocated before init is published into HostFrame before backend.init.
+        StubBoundBackend b2 = new StubBoundBackend(allocator);
+        HostCoreRuntime rt2 = new HostCoreRuntime(b2, gameDir, HostAbi.MC_1_21_1, true, false, false);
+        try {
+            OffHeapRegion f2 = rt2.hostFrame();
+            OffHeapRegion ring2 = rt2.initChunkIngestRing(4096L);
+            long expectedAddr = ring2.address();
+            checkEq(expectedAddr, f2.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "rt2 pre-init alloc published");
+
+            f2.putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
+            b2.observedFrame = f2;
+            check(rt2.init(0L), "rt2 init succeeds");
+            checkEq(expectedAddr, b2.chunkBufAtInit, "rt2 init publishes pre-allocated chunk ingest ring");
+            checkEq(expectedAddr, f2.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "rt2 frame chunk buf matches");
+
+            rt2.shutdown();
+            checkEq(0L, f2.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "rt2 shutdown clears chunk buf");
+        } finally {
+            rt2.shutdown();
+        }
+
+        // Case 3: shutdown also clears HF_MAIN_CHUNK_BUF_ADDR even when chunk ingest ring was never allocated.
+        StubBoundBackend b3 = new StubBoundBackend(allocator);
+        HostCoreRuntime rt3 = new HostCoreRuntime(b3, gameDir, HostAbi.MC_1_7_10, true, false, false);
+        try {
+            OffHeapRegion f3 = rt3.hostFrame();
+            f3.putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0x9999L);
+            rt3.shutdown();
+            checkEq(0L, f3.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR), "rt3 shutdown clears stale chunk buf");
+        } finally {
+            rt3.shutdown();
+        }
+    }
+
+    private static final class StubBoundBackend implements NativeBackend {
+        private final NativeBackend delegate;
+        OffHeapRegion observedFrame;
+        long chunkBufAtInit = -1L;
+
+        StubBoundBackend(NativeBackend delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public String backendName() { return delegate.backendName(); }
+        @Override public long hostCapBit() { return delegate.hostCapBit(); }
+        @Override public boolean bind(String absDllPath) { return true; }
+        @Override public boolean isBound() { return true; }
+        @Override public OffHeapRegion allocAligned(long bytes, long align) { return delegate.allocAligned(bytes, align); }
+        @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+        @Override public int init(long frameAddr, long glLoaderAddr) {
+            if (observedFrame != null) {
+                chunkBufAtInit = observedFrame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR);
+            }
+            return 0;
+        }
+        @Override public void shutdown() {}
+        @Override public int dispatch(long frameAddr, long hookBit) { return 0; }
+        @Override public int pollControl(long frameAddr) { return 0; }
+        @Override public void onResize(long frameAddr, int width, int height) {}
+        @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+        @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+        @Override public int setConfig(long flags, String key, String val) { return 0; }
+        @Override public long query(long kind, long arg, long outAddr, long outCap) {
+            if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH && outAddr != 0L && outCap >= 8L) {
+                delegate.storeLongRelease(outAddr, HostAbi.ABI_SCHEMA_HASH);
+                return 8L;
+            }
+            return -1L;
+        }
+        @Override public int threadEnter() { return 0; }
+        @Override public void threadLeave() {}
+        @Override public int lastTrap() { return 0; }
+        @Override public void releaseFence() { delegate.releaseFence(); }
+        @Override public void acquireFence() { delegate.acquireFence(); }
+        @Override public long loadLongAcquire(long addr) { return delegate.loadLongAcquire(addr); }
+        @Override public void storeLongRelease(long addr, long value) { delegate.storeLongRelease(addr, value); }
     }
 
     private static void testConcurrentStress(NativeBackend backend) throws Exception {

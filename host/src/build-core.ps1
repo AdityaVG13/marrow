@@ -2,6 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $SrcDir = $PSScriptRoot
 $HostDir = Split-Path -Parent $SrcDir
+$RepoRoot = Split-Path -Parent $HostDir
 $BuildDir = Join-Path $HostDir "build"
 
 function Test-Jdk25Bin([string]$BinDir) {
@@ -81,6 +82,42 @@ function Find-Java8Exe {
             $ver = (& $c -version 2>&1 | Out-String)
             if ($ver -match 'version\s+"1\.8\.') { return $c }
         }
+    }
+    return $null
+}
+
+function Find-BloodExe([string]$Root) {
+    if ($env:MARROW_BLOOD -and (Test-Path -Path $env:MARROW_BLOOD -PathType Leaf)) {
+        return $env:MARROW_BLOOD
+    }
+    $roots = New-Object System.Collections.Generic.List[string]
+    if ($Root) {
+        $roots.Add($Root)
+        $dotGit = Join-Path $Root ".git"
+        if (Test-Path -Path $dotGit -PathType Leaf) {
+            $line = ([IO.File]::ReadAllText($dotGit, [Text.Encoding]::UTF8)).Trim()
+            if ($line.StartsWith("gitdir:")) {
+                $rawGitDir = $line.Substring(7).Trim()
+                $gitDir = [IO.Path]::GetFullPath([IO.Path]::Combine($Root, $rawGitDir))
+                $commonFile = Join-Path $gitDir "commondir"
+                if (Test-Path -Path $commonFile -PathType Leaf) {
+                    $rel = ([IO.File]::ReadAllText($commonFile, [Text.Encoding]::UTF8)).Trim()
+                    $commonDir = [IO.Path]::GetFullPath([IO.Path]::Combine($gitDir, $rel))
+                    $parent = Split-Path -Parent $commonDir
+                    if ($parent) { $roots.Add($parent) }
+                }
+            }
+        }
+    }
+    foreach ($r in $roots) {
+        foreach ($rel in @(".toolchain\blood-win\bin\blood.exe", ".toolchain\blood\blood", ".toolchain\blood\bin\blood")) {
+            $c = Join-Path $r $rel
+            if (Test-Path -Path $c -PathType Leaf) { return $c }
+        }
+    }
+    $pathBlood = Get-Command blood -ErrorAction SilentlyContinue
+    if ($pathBlood -and $pathBlood.Source -and (Test-Path -Path $pathBlood.Source -PathType Leaf)) {
+        return $pathBlood.Source
     }
     return $null
 }
@@ -166,7 +203,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Jar --validate --file $AgentJar
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 5. Compile all 16 hostcore test suites (--release 8).
+# 5. Compile all 17 hostcore test suites (--release 8).
 $TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
 & $Javac --release 8 -Xlint:all,-options -Werror -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -187,13 +224,27 @@ $Suites = @(
     "com.marrow.hostcore.MinecraftAdapter17Test",
     "com.marrow.hostcore.MinecraftAdapter21Test",
     "com.marrow.hostcore.MinecraftAdapter26Test",
-    "com.marrow.hostcore.HostCoreIntegrationTest"
+    "com.marrow.hostcore.HostCoreIntegrationTest",
+    "com.marrow.hostcore.CrossLangWireTest"
 )
 
-# 6. Run all 16 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
+$BloodExe = Find-BloodExe $RepoRoot
+$CrossArgs = @("--repo", $RepoRoot)
+if ($BloodExe) {
+    Write-Output "[build-core] Blood: $BloodExe (CrossLangWireTest --require-real)"
+    $CrossArgs = @("--require-real", "--repo", $RepoRoot, "--blood", $BloodExe)
+} else {
+    Write-Output "[build-core] Blood not found; CrossLangWireTest will skip Blood dump"
+}
+
+# 6. Run all 17 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
 $TestCp = "$BridgeJar;$AgentJar;$TestClasses"
 foreach ($suite in $Suites) {
-    & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite
+    if ($suite -eq "com.marrow.hostcore.CrossLangWireTest") {
+        & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite @CrossArgs
+    } else {
+        & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite
+    }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -205,12 +256,16 @@ foreach ($suite in @("com.marrow.hostcore.HostCoreRingTest", "com.marrow.hostcor
 & $Java --enable-native-access=ALL-UNNAMED -jar $AgentJar --self-test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 7. Run all 16 test suites and --self-test on JRE 8 if available.
+# 7. Run all 17 test suites and --self-test on JRE 8 if available.
 $Java8 = Find-Java8Exe
 if ($Java8) {
     Write-Output "[build-core] JRE 8: $Java8"
     foreach ($suite in $Suites) {
-        & $Java8 -ea -cp $TestCp $suite
+        if ($suite -eq "com.marrow.hostcore.CrossLangWireTest") {
+            & $Java8 -ea -cp $TestCp $suite @CrossArgs
+        } else {
+            & $Java8 -ea -cp $TestCp $suite
+        }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     & $Java8 -jar $AgentJar --self-test

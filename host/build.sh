@@ -41,3 +41,13 @@ mkdir -p "$BUILD_DIR/smoke-game"
 "$JAVA" --enable-native-access=ALL-UNNAMED "-javaagent:$BUILD_DIR/marrow-agent.jar" \
   "-Dmarrow.gamedir=$BUILD_DIR/smoke-game" -cp "$BUILD_DIR/classes-test" \
   com.marrow.host.HostSelfTest --agent-smoke
+
+# Build and test unified multi-release host-core JARs
+bash "$HOST_DIR/src/build-core.sh"
+
+# Build and test bench-probe.jar when not already present
+if [ -f "$HOST_DIR/probe/build.sh" ] && [ ! -f "$BUILD_DIR/bench-probe.jar" ]; then
+  bash "$HOST_DIR/probe/build.sh"
+fi
+
+echo "[build] OK (all): $BUILD_DIR/marrow-bridge.jar, $BUILD_DIR/marrow-agent.jar, $BUILD_DIR/marrow-bridge-core.jar, $BUILD_DIR/marrow-agent-core.jar, $BUILD_DIR/bench-probe.jar"
