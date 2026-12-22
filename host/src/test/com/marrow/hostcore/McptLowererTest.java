@@ -101,6 +101,9 @@ public final class McptLowererTest {
         testStateHolder121InlineFieldInjection();
         testDataFixersLazyClinit121And26();
         testInlineRendererCacheAndNullSentinel();
+        testNonNegativeIntAndPrefixArgs();
+        testRendererCacheVerificationCacheBypassAndLoaderScope();
+        testRealJarHotLoopTargets121And26();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
             + (verifier25 == null ? " (JDK < 24: skipped ClassFile.verify)" : " (JDK 24+ verified)"));
@@ -183,6 +186,46 @@ public final class McptLowererTest {
         public static long staticMul(long a, int b) {
             TestVesselRuntime.staticBodyCalls.incrementAndGet();
             return a * b;
+        }
+    }
+
+    /** Fixture exercising NON_NEGATIVE_INT early return and leading-prefix parameter forwarding. */
+    public static class PrefixAndIntFixture {
+        public int bodyCalls;
+
+        public int runLightUpdates() {
+            bodyCalls++;
+            int acc = 7;
+            if (bodyCalls > 1) {
+                acc += bodyCalls;
+            }
+            return acc;
+        }
+
+        public int runLightUpdatesWithArg(int extra, String ignored) {
+            bodyCalls++;
+            return 100 + extra;
+        }
+
+        public void renderBlockEntity(Object be, float partialTick, Object poseStack, Object bufferSource) {
+            bodyCalls++;
+            TestVesselRuntime.events.add("beBody:" + be);
+        }
+
+        public String extractBlockEntityState(Object be, float partialTick, Object crumbling) {
+            bodyCalls++;
+            TestVesselRuntime.events.add("beExtractBody:" + be);
+            return "state:" + be;
+        }
+
+        public void renderGui(Object graphics, Object deltaTracker) {
+            bodyCalls++;
+            TestVesselRuntime.events.add("guiBody:" + graphics);
+        }
+
+        public void renderWide(long a, double b, String tail) {
+            bodyCalls++;
+            TestVesselRuntime.events.add("wideBody");
         }
     }
 
@@ -379,6 +422,7 @@ public final class McptLowererTest {
         public static final AtomicInteger deferOptimizeCalls = new AtomicInteger();
 
         public static boolean vetoFlag;
+        public static int nonNegIntResult = -1;
         public static boolean replaceBoolResult = true;
         public static Object cachedLazyValue;
         public static Object cachedLazyValue2;
@@ -408,6 +452,7 @@ public final class McptLowererTest {
             lastOptimizeSet.set(null);
             deferOptimizeCalls.set(0);
             vetoFlag = false;
+            nonNegIntResult = -1;
             replaceBoolResult = true;
             cachedLazyValue = null;
             cachedLazyValue2 = null;
@@ -432,6 +477,47 @@ public final class McptLowererTest {
 
         public static void onTail(Object self, int x, long y, double z) {
             events.add("tail:" + x);
+        }
+
+        public static int onRunLightUpdates(Object self) {
+            lastSelf.set(self);
+            events.add("light:" + nonNegIntResult);
+            return nonNegIntResult;
+        }
+
+        public static int onRunLightUpdatesPrefix(Object self, int extra) {
+            lastSelf.set(self);
+            events.add("lightPrefix:" + extra + ":" + nonNegIntResult);
+            return nonNegIntResult;
+        }
+
+        public static boolean onShouldSkipBlockEntity(Object be) {
+            lastPayload.set(be);
+            events.add("skipBe:" + be + ":" + vetoFlag);
+            return vetoFlag;
+        }
+
+        public static boolean onHudHead(Object gui, Object graphics) {
+            lastSelf.set(gui);
+            lastPayload.set(graphics);
+            events.add("hudHead:" + graphics + ":" + vetoFlag);
+            return vetoFlag;
+        }
+
+        public static void onHudTail(Object gui) {
+            lastSelf.set(gui);
+            events.add("hudTail");
+        }
+
+        public static boolean onWidePrefix(long a, double b) {
+            events.add("widePrefix:" + a + ":" + (int) b + ":" + vetoFlag);
+            return vetoFlag;
+        }
+
+        public static Object onPrefixRef(Object be) {
+            lastPayload.set(be);
+            events.add("prefixRef:" + be);
+            return cachedLazyValue;
         }
 
         public static boolean onTerrainDraw(Object self, Object layer, double x, double y, double z, int mc) {
@@ -4702,6 +4788,495 @@ public final class McptLowererTest {
         String extraLatin = new String(extraOut, StandardCharsets.ISO_8859_1);
         check(extraLatin.contains("marrow$extraTag") && !extraLatin.contains("marrow$cachedRenderer"),
             "unrelated field injected without partial marrow$cachedRenderer");
+    }
+
+    private static void testNonNegativeIntAndPrefixArgs() throws Exception {
+        String owner = PrefixAndIntFixture.class.getName().replace('.', '/');
+        PatchTable table = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(owner, "runLightUpdates", "()I",
+                RUNTIME_CLASS, "onRunLightUpdates", "(Ljava/lang/Object;)I",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT,
+                PatchKind.HEAD_VETO),
+            spec(owner, "runLightUpdatesWithArg", "(ILjava/lang/String;)I",
+                RUNTIME_CLASS, "onRunLightUpdatesPrefix", "(Ljava/lang/Object;I)I",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS
+                    | McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT,
+                PatchKind.HEAD_VETO),
+            spec(owner, "renderBlockEntity", "(Ljava/lang/Object;FLjava/lang/Object;Ljava/lang/Object;)V",
+                RUNTIME_CLASS, "onShouldSkipBlockEntity", "(Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO),
+            spec(owner, "extractBlockEntityState", "(Ljava/lang/Object;FLjava/lang/Object;)Ljava/lang/String;",
+                RUNTIME_CLASS, "onShouldSkipBlockEntity", "(Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO),
+            spec(owner, "renderGui", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                RUNTIME_CLASS, "onHudHead", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO),
+            spec(owner, "renderGui", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                RUNTIME_CLASS, "onHudTail", "(Ljava/lang/Object;)V",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS,
+                PatchKind.TAIL_HOOK),
+            spec(owner, "renderWide", "(JDLjava/lang/String;)V",
+                RUNTIME_CLASS, "onWidePrefix", "(JD)Z",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO)
+        )));
+
+        HostDiagRing diag = new HostDiagRing();
+        McptLowerer lowerer = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, diag);
+        checkEq(7, lowerer.activeEntryCount(), "all 7 NON_NEGATIVE_INT + prefix-arg entries lowered");
+        ClassPlan plan = lowerer.lower(owner, null);
+        checkEq(2, plan.headReturnVetos().size(), "2 NON_NEGATIVE_INT HeadReturnVetos");
+        check(plan.headReturnVetos().get(0).mode == HeadReturnMode.NON_NEGATIVE_INT, "mode == NON_NEGATIVE_INT");
+        check(plan.headReturnVetos().get(1).mode == HeadReturnMode.NON_NEGATIVE_INT, "prefix mode == NON_NEGATIVE_INT");
+        checkEq(2, plan.headReturnVetos().get(1).args().length, "prefix HeadReturnVeto forwards only (this, arg0)");
+
+        byte[] orig = readClassBytes(PrefixAndIntFixture.class);
+        byte[] patched = lowerer.transform(owner, orig);
+        check(patched != null, "PrefixAndIntFixture patched");
+        verify25(patched, "PrefixAndIntFixture", Collections.<String, byte[]>emptyMap());
+        check(methodHasOpcode(patched, "runLightUpdates", 0x9B), "runLightUpdates emits iflt (0x9B)");
+        check(lowerer.transform(owner, patched) == null, "PrefixAndIntFixture re-transform is idempotent");
+
+        Class<?> cls = defineIsolated(PrefixAndIntFixture.class.getName(), patched);
+        Object inst = cls.getDeclaredConstructor().newInstance();
+        Field bodyCalls = cls.getField("bodyCalls");
+        Method runLight = cls.getMethod("runLightUpdates");
+        Method runLightArg = cls.getMethod("runLightUpdatesWithArg", int.class, String.class);
+        Method renderBe = cls.getMethod("renderBlockEntity", Object.class, float.class, Object.class, Object.class);
+        Method extractBe = cls.getMethod("extractBlockEntityState", Object.class, float.class, Object.class);
+        Method renderGui = cls.getMethod("renderGui", Object.class, Object.class);
+        Method renderWide = cls.getMethod("renderWide", long.class, double.class, String.class);
+
+        // NON_NEGATIVE_INT: -1 and MIN_VALUE fall through; 0, 42, MAX_VALUE return early.
+        TestVesselRuntime.reset();
+        TestVesselRuntime.nonNegIntResult = -1;
+        checkEq(Integer.valueOf(7), runLight.invoke(inst), "NON_NEGATIVE_INT -1 falls through");
+        checkEq(1, bodyCalls.getInt(inst), "body ran on -1");
+        check(TestVesselRuntime.lastSelf.get() == inst, "this forwarded to runLightUpdates");
+
+        TestVesselRuntime.nonNegIntResult = Integer.MIN_VALUE;
+        checkEq(Integer.valueOf(9), runLight.invoke(inst), "NON_NEGATIVE_INT MIN_VALUE falls through");
+        checkEq(2, bodyCalls.getInt(inst), "body ran on MIN_VALUE");
+
+        TestVesselRuntime.nonNegIntResult = 0;
+        checkEq(Integer.valueOf(0), runLight.invoke(inst), "NON_NEGATIVE_INT 0 returns early");
+        checkEq(2, bodyCalls.getInt(inst), "body skipped on 0");
+
+        TestVesselRuntime.nonNegIntResult = 42;
+        checkEq(Integer.valueOf(42), runLight.invoke(inst), "NON_NEGATIVE_INT 42 returns early");
+        checkEq(2, bodyCalls.getInt(inst), "body skipped on 42");
+
+        TestVesselRuntime.nonNegIntResult = Integer.MAX_VALUE;
+        checkEq(Integer.valueOf(Integer.MAX_VALUE), runLight.invoke(inst), "NON_NEGATIVE_INT MAX_VALUE returns early");
+        checkEq(2, bodyCalls.getInt(inst), "body skipped on MAX_VALUE");
+
+        // NON_NEGATIVE_INT with prefix (this, arg0).
+        TestVesselRuntime.reset();
+        TestVesselRuntime.nonNegIntResult = -1;
+        checkEq(Integer.valueOf(105), runLightArg.invoke(inst, Integer.valueOf(5), "drop"), "prefix NON_NEGATIVE_INT -1 falls through");
+        checkEq(Collections.singletonList("lightPrefix:5:-1"), TestVesselRuntime.events, "prefix (this, arg0) forwarded");
+        TestVesselRuntime.reset();
+        TestVesselRuntime.nonNegIntResult = 0;
+        checkEq(Integer.valueOf(0), runLightArg.invoke(inst, Integer.valueOf(9), "drop"), "prefix NON_NEGATIVE_INT 0 returns early");
+        checkEq(3, bodyCalls.getInt(inst), "prefix NON_NEGATIVE_INT 0 skips body");
+
+        // arg0-only prefix on 4-arg void method.
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = false;
+        renderBe.invoke(inst, "chest", Float.valueOf(0.5f), "pose", "buf");
+        checkEq(Arrays.asList("skipBe:chest:false", "beBody:chest"), TestVesselRuntime.events, "4-arg void proceed");
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = true;
+        renderBe.invoke(inst, "furnace", Float.valueOf(0.5f), "pose", "buf");
+        checkEq(Collections.singletonList("skipBe:furnace:true"), TestVesselRuntime.events, "4-arg void veto skips body");
+
+        // arg0-only prefix on 3-arg ref-returning method returns null on veto.
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = false;
+        checkEq("state:sign", extractBe.invoke(inst, "sign", Float.valueOf(0.25f), "crumble"), "3-arg ref proceed");
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = true;
+        check(extractBe.invoke(inst, "banner", Float.valueOf(0.25f), "crumble") == null, "3-arg ref veto returns null");
+        checkEq(Collections.singletonList("skipBe:banner:true"), TestVesselRuntime.events, "3-arg ref veto skips body");
+
+        // (this, arg0) prefix head veto + (this) tail hook on 2-arg void method.
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = false;
+        renderGui.invoke(inst, "gfx", "delta");
+        checkEq(Arrays.asList("hudHead:gfx:false", "guiBody:gfx", "hudTail"), TestVesselRuntime.events, "gui proceed head+body+tail");
+        check(TestVesselRuntime.lastSelf.get() == inst, "gui tail received this");
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = true;
+        renderGui.invoke(inst, "gfx2", "delta");
+        checkEq(Collections.singletonList("hudHead:gfx2:true"), TestVesselRuntime.events, "gui veto skips body+tail");
+
+        // Wide primitive leading prefix (J, D).
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = true;
+        renderWide.invoke(inst, Long.valueOf(123L), Double.valueOf(9.0), "ignored");
+        checkEq(Collections.singletonList("widePrefix:123:9:true"), TestVesselRuntime.events, "wide prefix forwarded exact slots");
+
+        // NON_NULL_REF with prefix-arg forwarding.
+        PatchTable refPrefixTable = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec(owner, "extractBlockEntityState", "(Ljava/lang/Object;FLjava/lang/Object;)Ljava/lang/String;",
+                RUNTIME_CLASS, "onPrefixRef", "(Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_26_1_2, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE))));
+        McptLowerer refPrefixLow = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), refPrefixTable, new HostDiagRing());
+        byte[] refPrefixPatched = refPrefixLow.transform(owner, orig);
+        check(refPrefixPatched != null, "NON_NULL_REF prefix patched");
+        verify25(refPrefixPatched, "PrefixAndIntFixture-refPrefix", Collections.<String, byte[]>emptyMap());
+        check(refPrefixLow.transform(owner, refPrefixPatched) == null, "NON_NULL_REF prefix re-transform is idempotent");
+        Class<?> rpCls = defineIsolated(PrefixAndIntFixture.class.getName(), refPrefixPatched);
+        Object rpInst = rpCls.getDeclaredConstructor().newInstance();
+        Method rpExtract = rpCls.getMethod("extractBlockEntityState", Object.class, float.class, Object.class);
+        TestVesselRuntime.reset();
+        TestVesselRuntime.cachedLazyValue = "cached-state";
+        checkEq("cached-state", rpExtract.invoke(rpInst, "bell", Float.valueOf(0.0f), "c"), "NON_NULL_REF prefix returns cached");
+        TestVesselRuntime.reset();
+        TestVesselRuntime.cachedLazyValue = null;
+        checkEq("state:bell", rpExtract.invoke(rpInst, "bell", Float.valueOf(0.0f), "c"), "NON_NULL_REF prefix null falls through");
+
+        // Rejection matrix: invalid NON_NEGATIVE_INT combos & invalid prefix descriptors.
+        PatchTable badTable = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec("a/B", "m", "()I", RUNTIME_CLASS, "onRunLightUpdates", "(Ljava/lang/Object;)I",
+                MC_26_1_2, MC_26_1_2, 10,
+                McptPatchReader.FLAG_PASS_THIS | McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT
+                    | McptLowerer.PATCH_FLAG_INVERT_VETO,
+                PatchKind.HEAD_VETO),
+            spec("a/B", "m", "()I", RUNTIME_CLASS, "onVeto", "()Z",
+                MC_26_1_2, MC_26_1_2, 10,
+                McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT,
+                PatchKind.HEAD_VETO),
+            spec("a/B", "m", "()V", RUNTIME_CLASS, "onRunLightUpdates", "(Ljava/lang/Object;)I",
+                MC_26_1_2, MC_26_1_2, 10,
+                McptPatchReader.FLAG_PASS_THIS | McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT,
+                PatchKind.HEAD_VETO),
+            spec("a/B", "m", "()Z", RUNTIME_CLASS, "onRunLightUpdates", "(Ljava/lang/Object;)I",
+                MC_26_1_2, MC_26_1_2, 10,
+                McptPatchReader.FLAG_PASS_THIS | McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT,
+                PatchKind.HEAD_VETO),
+            spec("a/B", "p1", "(Ljava/lang/Object;I)V", RUNTIME_CLASS, "bad", "(Ljava/lang/String;)Z",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("a/B", "p2", "(ILjava/lang/Object;)V", RUNTIME_CLASS, "bad", "(Ljava/lang/Object;)Z",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("a/B", "p3", "(JLjava/lang/Object;)V", RUNTIME_CLASS, "bad", "(I)Z",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("a/B", "p4", "(IILjava/lang/Object;)V", RUNTIME_CLASS, "bad", "(J)Z",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("a/B", "p5", "(Ljava/lang/Object;I)V", RUNTIME_CLASS, "bad", "()Z",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("a/B", "p6", "(Ljava/lang/Object;I)V", RUNTIME_CLASS, "bad", "(Ljava/lang/Object;)Z",
+                MC_26_1_2, MC_26_1_2, 10,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("a/B", "p7", "(Ljava/lang/Object;I)Ljava/lang/Object;", RUNTIME_CLASS, "bad",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_NONE, PatchKind.REPLACE_FIELD_TABLE)
+        )));
+        HostDiagRing badDiag = new HostDiagRing();
+        McptLowerer badLow = McptLowerer.compile(
+            MC_26_1_2, false, false, SymbolTable.identity(MC_26_1_2), badTable, badDiag);
+        checkEq(0, badLow.activeEntryCount(), "all 11 invalid NON_NEGATIVE_INT / prefix entries rejected");
+        checkEq(11, badLow.skippedCount(), "all 11 counted as skipped");
+        check(hasDiag(badDiag, McptLowerer.DIAG_DESC_MISMATCH), "invalid NON_NEGATIVE_INT logged DESC_MISMATCH");
+        check(hasDiag(badDiag, McptLowerer.DIAG_ARG_MISMATCH), "invalid prefix logged ARG_MISMATCH");
+    }
+
+    private static void testRendererCacheVerificationCacheBypassAndLoaderScope() throws Exception {
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+        String obfBet = "fake/BET";
+        String obfBe = "fake/BE";
+        String obfBer = "fake/BER";
+        String obfBerd = "fake/BERD";
+
+        byte[] betRaw = buildEmptyObjectClass(obfBet);
+        byte[] berBytes = buildEmptyObjectClass(obfBer);
+        byte[] beBytes = buildTypeHolderClass(obfBe, obfBet, "r");
+        byte[] berdRaw = buildRendererDispatcherClass(obfBerd, "d", obfBe, obfBet, "r", obfBer, false);
+
+        MiniClassBuilder staticEpCb = new MiniClassBuilder(52, obfBet);
+        addDefaultCtor(staticEpCb, "java/lang/Object");
+        staticEpCb.addField(0x0009, "marrow$rendererEpoch", "I");
+        byte[] staticEpRaw = staticEpCb.toBytes();
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { "net/minecraft/world/level/block/entity/BlockEntity", obfBe },
+                { "net/minecraft/world/level/block/entity/BlockEntityType", obfBet },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderer", obfBer },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", obfBerd }
+            },
+            new String[][] {
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderers", "d", "Ljava/util/Map;" }
+            },
+            new String[][] {
+                { "net/minecraft/world/level/block/entity/BlockEntity", "getType",
+                  "()Lnet/minecraft/world/level/block/entity/BlockEntityType;", "r", "()L" + obfBet + ";" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                  "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                  "a", "(L" + obfBe + ";)L" + obfBer + ";" }
+            }));
+
+        PatchTable pt = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                vesselRt, "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                vesselRt, "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE)
+        )));
+
+        // 1. Persistent TransformCache reuse with incompatible static-epoch BlockEntityType must NOT hit cached inline BERD.
+        Path cacheDir = Files.createTempDirectory("marrow-mcpt-rcache-");
+        try {
+            byte[] agentHash = new byte[32];
+            byte[] mapHash = new byte[32];
+            Arrays.fill(agentHash, (byte) 0x11);
+            Arrays.fill(mapHash, (byte) 0x22);
+            TransformCache cache = new TransformCache(cacheDir, agentHash, mapHash, new HostDiagRing());
+
+            HostCoreAgent.CoreClassTransformer tx1 = new HostCoreAgent.CoreClassTransformer(
+                MC_1_21_1, false, false, sym, pt, cache, new HostDiagRing());
+            String unverifiedKey = tx1.cacheKey(obfBerd);
+            byte[] betPatched1 = tx1.transform(null, obfBet, null, null, betRaw);
+            check(betPatched1 != null, "run 1 patches valid BET");
+            String verifiedKey = tx1.cacheKey(obfBerd);
+            check(!unverifiedKey.equals(verifiedKey), "dispatcher cacheKey changes once BET is verified");
+            byte[] berdPatched1 = tx1.transform(null, obfBerd, null, null, berdRaw);
+            check(berdPatched1 != null && methodInvokesStatic(berdPatched1, "a", obfBerd, "marrow$getRenderer$0"),
+                "run 1 emits and caches inline BERD");
+
+            // Run 2: same cache, same BERD, same mappings/agent, incompatible static-epoch BET.
+            TransformCache cache2 = new TransformCache(cacheDir, agentHash, mapHash, new HostDiagRing());
+            HostDiagRing diag2 = new HostDiagRing();
+            HostCoreAgent.CoreClassTransformer tx2 = new HostCoreAgent.CoreClassTransformer(
+                MC_1_21_1, false, false, sym, pt, cache2, diag2);
+            check(tx2.transform(null, obfBet, null, null, staticEpRaw) == null,
+                "run 2 rejects static-epoch BET");
+            checkEq(unverifiedKey, tx2.cacheKey(obfBerd),
+                "run 2 unverified/conflicting BET uses fail-closed dispatcher cacheKey");
+            byte[] berdPatched2 = tx2.transform(null, obfBerd, null, null, berdRaw);
+            check(berdPatched2 == null,
+                "run 2 does not reuse cached inline BERD when BET layout is incompatible");
+            check(hasDiag(diag2, McptLowerer.DIAG_RENDERER_CACHE_UNVERIFIED),
+                "run 2 logs DIAG_RENDERER_CACHE_UNVERIFIED");
+
+            // Execute run 2 bundle and confirm getRenderer uses vanilla Map.get with no NoSuchFieldError.
+            Map<String, byte[]> bundle2 = new HashMap<String, byte[]>();
+            bundle2.put(obfBet, staticEpRaw);
+            bundle2.put(obfBe, beBytes);
+            bundle2.put(obfBer, berBytes);
+            bundle2.put(obfBerd, berdRaw);
+            ClassLoader cl2 = isolatedBundleLoader(bundle2);
+            Class<?> cBet = cl2.loadClass("fake.BET");
+            Class<?> cBe = cl2.loadClass("fake.BE");
+            Class<?> cBer = cl2.loadClass("fake.BER");
+            Class<?> cBerd = cl2.loadClass("fake.BERD");
+            Object typeObj = cBet.getDeclaredConstructor().newInstance();
+            Object beObj = cBe.getConstructor(cBet).newInstance(typeObj);
+            Object rendObj = cBer.getDeclaredConstructor().newInstance();
+            final AtomicInteger gets = new AtomicInteger();
+            Map<Object, Object> map = new HashMap<Object, Object>() {
+                private static final long serialVersionUID = 1L;
+                @Override
+                public Object get(Object key) {
+                    gets.incrementAndGet();
+                    return super.get(key);
+                }
+            };
+            map.put(typeObj, rendObj);
+            Object berdObj = cBerd.getConstructor(Map.class).newInstance(map);
+            check(cBerd.getMethod("a", cBe).invoke(berdObj, beObj) == rendObj,
+                "run 2 getRenderer returns renderer without NoSuchFieldError");
+            checkEq(1, gets.get(), "run 2 getRenderer called vanilla Map.get");
+
+            // Run 3: fresh transformer hitting cache without verifying BET fails closed on BERD.
+            HostCoreAgent.CoreClassTransformer tx3 = new HostCoreAgent.CoreClassTransformer(
+                MC_1_21_1, false, false, sym, pt, cache2, new HostDiagRing());
+            check(tx3.transform(null, obfBerd, null, null, berdRaw) == null,
+                "run 3 skips cached inline BERD when BET was not verified in this lowerer");
+
+            // 2. Loader-scoped verification isolates distinct ClassLoaders on one McptLowerer.
+            McptLowerer sharedLow = McptLowerer.compile(MC_1_21_1, false, true, sym, pt, new HostDiagRing());
+            ClassLoader clGood = new ClassLoader(McptLowererTest.class.getClassLoader()) {};
+            ClassLoader clBad = new ClassLoader(McptLowererTest.class.getClassLoader()) {};
+            check(sharedLow.transform(clGood, obfBet, betRaw) != null, "clGood transforms valid BET");
+            check(sharedLow.isRendererTypeVerified(clGood, obfBet), "clGood verified");
+            check(!sharedLow.isRendererTypeVerified(clBad, obfBet), "clBad isolated from clGood");
+            check(!sharedLow.cacheKey(clGood, obfBerd, false).equals(sharedLow.cacheKey(clBad, obfBerd, false)),
+                "cacheKey separates verified clGood from unverified clBad");
+            check(sharedLow.transform(clBad, obfBet, staticEpRaw) == null, "clBad rejects static-epoch BET");
+            check(sharedLow.isRendererTypeVerified(clGood, obfBet), "clBad conflict does not poison clGood");
+            byte[] goodBerd = sharedLow.transform(clGood, obfBerd, berdRaw);
+            check(goodBerd != null && methodInvokesStatic(goodBerd, "a", obfBerd, "marrow$getRenderer$0"),
+                "clGood still receives inline BERD");
+            check(sharedLow.transform(clBad, obfBerd, berdRaw) == null,
+                "clBad keeps vanilla Map.get");
+
+            // 3. recordVerifiedRendererType validates cached bytes before marking verified.
+            ClassLoader clCachedBad = new ClassLoader(McptLowererTest.class.getClassLoader()) {};
+            check(!sharedLow.recordVerifiedRendererType(clCachedBad, obfBet, staticEpRaw),
+                "recordVerifiedRendererType rejects static-epoch bytes");
+            check(!sharedLow.recordVerifiedRendererType(clCachedBad, obfBet, betRaw),
+                "recordVerifiedRendererType rejects unpatched bytes missing injected fields");
+            check(!sharedLow.recordVerifiedRendererType(clCachedBad, obfBet, null),
+                "recordVerifiedRendererType rejects null bytes");
+            check(sharedLow.transform(clCachedBad, obfBerd, berdRaw) == null,
+                "clCachedBad stays fail-closed");
+
+            ClassLoader clCachedGood = new ClassLoader(McptLowererTest.class.getClassLoader()) {};
+            check(sharedLow.recordVerifiedRendererType(clCachedGood, obfBet, betPatched1),
+                "recordVerifiedRendererType accepts valid transformed bytes");
+            checkEq(sharedLow.cacheKey(clGood, obfBerd, false), sharedLow.cacheKey(clCachedGood, obfBerd, false),
+                "verified cached loader shares verified dispatcher cacheKey");
+            check(sharedLow.transform(clCachedGood, obfBerd, berdRaw) != null,
+                "clCachedGood permits inline BERD");
+
+            // 4. Un-scoped (loader == null) sticky-false monotonicity on conflict.
+            McptLowerer unscoped = McptLowerer.compile(MC_1_21_1, false, true, sym, pt, new HostDiagRing());
+            check(unscoped.transform(obfBet, staticEpRaw) == null, "unscoped conflict rejected");
+            check(unscoped.transform(obfBet, betRaw) != null, "unscoped subsequent valid BET still injects fields");
+            check(!unscoped.isRendererTypeVerified(null, obfBet),
+                "unscoped conflict remains sticky-false after subsequent valid transform");
+            check(unscoped.transform(obfBerd, berdRaw) == null,
+                "unscoped dispatcher stays fail-closed after conflict");
+        } finally {
+            java.nio.file.FileVisitor<Path> deleter = new java.nio.file.SimpleFileVisitor<Path>() {
+                @Override
+                public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
+                        throws IOException {
+                    Files.deleteIfExists(file);
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                @Override
+                public java.nio.file.FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
+                    Files.deleteIfExists(dir);
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            };
+            Files.walkFileTree(cacheDir, deleter);
+        }
+    }
+
+    private static void testRealJarHotLoopTargets121And26() throws Exception {
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism == null || verifier25 == null) {
+            return;
+        }
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+        PatchTable new5 = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec("net/minecraft/world/level/lighting/LevelLightEngine", "runLightUpdates", "()I",
+                vesselRt, "runLightUpdates", "(Ljava/lang/Object;)I",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT,
+                PatchKind.HEAD_VETO),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "render",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;)V",
+                vesselRt, "shouldSkipBlockEntityRender", "(Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "tryExtractRenderState",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)Lnet/minecraft/client/renderer/blockentity/state/BlockEntityRenderState;",
+                vesselRt, "shouldSkipBlockEntityRender", "(Ljava/lang/Object;)Z",
+                MC_26_1_2, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO),
+            spec("net/minecraft/client/gui/Gui", "render",
+                "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V",
+                vesselRt, "onHudRenderHead", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO),
+            spec("net/minecraft/client/gui/Gui", "render",
+                "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V",
+                vesselRt, "onHudRenderTail", "(Ljava/lang/Object;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS,
+                PatchKind.TAIL_HOOK)
+        )));
+
+        Path jar21 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (Files.isRegularFile(jar21)) {
+            SymbolTable mv21 = SymbolTable.parse(buildMvmap(MC_1_21_1,
+                new String[][] {
+                    { "net/minecraft/world/level/lighting/LevelLightEngine", "eot" },
+                    { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "ggy" },
+                    { "net/minecraft/client/gui/Gui", "fhy" }
+                },
+                new String[0][],
+                new String[][] {
+                    { "net/minecraft/world/level/lighting/LevelLightEngine", "runLightUpdates", "()I", "a", "()I" },
+                    { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "render",
+                      "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;)V",
+                      "a", "(Ldqh;FLfbi;Lgez;)V" },
+                    { "net/minecraft/client/gui/Gui", "render",
+                      "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V",
+                      "a", "(Lfhz;Lfgf;)V" }
+                }));
+            McptLowerer low21 = McptLowerer.compile(MC_1_21_1, false, true, mv21, new5, new HostDiagRing());
+            checkEq(4, low21.activeEntryCount(), "1.21.1 client: 4 new hot-loop targets lowered");
+            checkEq(0, low21.unresolvedCount(), "1.21.1 client: 0 unresolved");
+            McptLowerer low21Srv = McptLowerer.compile(MC_1_21_1, true, true, mv21, new5, new HostDiagRing());
+            checkEq(1, low21Srv.activeEntryCount(), "1.21.1 server: 1 new hot-loop target lowered");
+            try (JarFile jf = new JarFile(jar21.toFile())) {
+                String[] obfOwners = new String[] { "eot", "ggy", "fhy" };
+                for (int i = 0; i < obfOwners.length; i++) {
+                    String obf = obfOwners[i];
+                    byte[] raw = readJarEntry(jf, obf + ".class");
+                    byte[] patched = low21.transform(obf, raw);
+                    check(patched != null, "real 1.21.1 " + obf + " patched");
+                    verify25WithJarFallback(patched, "real 1.21.1 " + obf + " hotloop", jar21);
+                    check(low21.transform(obf, patched) == null, "real 1.21.1 " + obf + " re-transform idempotent");
+                }
+            }
+        }
+
+        Path jar26 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("26.1.2").resolve("minecraft-26.1.2-client.jar");
+        if (Files.isRegularFile(jar26)) {
+            McptLowerer low26 = McptLowerer.compile(
+                MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), new5, new HostDiagRing());
+            checkEq(2, low26.activeEntryCount(), "26.1.2 client: 2 new hot-loop targets lowered");
+            checkEq(0, low26.unresolvedCount(), "26.1.2 client: 0 unresolved");
+            McptLowerer low26Srv = McptLowerer.compile(
+                MC_26_1_2, true, true, SymbolTable.identity(MC_26_1_2), new5, new HostDiagRing());
+            checkEq(1, low26Srv.activeEntryCount(), "26.1.2 server: 1 new hot-loop target lowered");
+            try (JarFile jf = new JarFile(jar26.toFile())) {
+                String[] owners26 = new String[] {
+                    "net/minecraft/world/level/lighting/LevelLightEngine",
+                    "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher"
+                };
+                for (int i = 0; i < owners26.length; i++) {
+                    String own = owners26[i];
+                    byte[] raw = readJarEntry(jf, own + ".class");
+                    byte[] patched = low26.transform(own, raw);
+                    check(patched != null, "real 26.1.2 " + own + " patched");
+                    verify25WithJarFallback(patched, "real 26.1.2 " + own + " hotloop", jar26);
+                    check(low26.transform(own, patched) == null, "real 26.1.2 " + own + " re-transform idempotent");
+                }
+            }
+        }
     }
 
     private static void writeU16Op(ByteArrayOutputStream out, int op, int idx) {
