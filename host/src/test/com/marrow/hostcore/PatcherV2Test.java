@@ -204,6 +204,7 @@ public final class PatcherV2Test {
         testRenderSkySubStagesAndReal1211Jar();
         testMc21CommandAndCombatVetoHooks();
         testOldLightingShadeBypass();
+        testSectionRebuildTaskCompletionHook();
         testMc26CombatDamageHookAndRealVesselMcpt();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
@@ -4263,8 +4264,8 @@ public final class PatcherV2Test {
         check(idHeadless.unresolvedOptional().isEmpty(), "identity 1.21.1 plan has 0 unresolved optional");
         check(idHeadless.classPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY) == null,
             "LivingEntity stays out of primary classPlans to preserve 24-class count");
-        check(idHeadless.auxiliaryClassPlans().size() == 1,
-            "identity 1.21.1 plan exposes 1 auxiliary class plan (LivingEntity)");
+        check(idHeadless.auxiliaryClassPlans().size() == 2,
+            "identity 1.21.1 plan exposes 2 auxiliary class plans (LivingEntity and RebuildTask)");
 
         Mc21PatchPlan idServer = Mc21PatchPlan.resolve(idSym, false, true, null);
         check(idServer.unresolvedRequired().isEmpty(), "identity dedicated server plan has 0 unresolved required");
@@ -4996,8 +4997,8 @@ public final class PatcherV2Test {
                 + idHeadless.targetClassCount() + ")");
         check(idHeadless.totalHooks() == 61,
             "oldLighting keeps identity 1.21.1 plan at exact 61 hooks (got " + idHeadless.totalHooks() + ")");
-        check(idHeadless.auxiliaryClassPlans().size() == 1,
-            "oldLighting keeps identity 1.21.1 auxiliaryClassPlans at 1 (ClientLevel is primary)");
+        check(idHeadless.auxiliaryClassPlans().size() == 2,
+            "oldLighting keeps identity 1.21.1 auxiliaryClassPlans at 2 (ClientLevel is primary)");
         check(idHeadless.unresolvedRequired().isEmpty() && idHeadless.unresolvedOptional().isEmpty(),
             "oldLighting keeps identity 1.21.1 unresolved lists empty");
         byte[] synthIdentityCl = buildSyntheticShadeStraight(
@@ -5798,6 +5799,540 @@ public final class PatcherV2Test {
             }
         }
         return found;
+    }
+
+    /** Live javac-compiled fixture exercising RebuildTask doTask/cancel lifecycle instrumentation. */
+    public static final class RebuildTaskFixture {
+        public RebuildTaskFixture() {}
+
+        public java.util.concurrent.CompletableFuture<String> doTask(Object pack) {
+            if (pack == null) {
+                return null;
+            }
+            if ("done".equals(pack)) {
+                return java.util.concurrent.CompletableFuture.completedFuture("DONE");
+            }
+            if ("caught".equals(pack)) {
+                try {
+                    throw new IllegalArgumentException("inner");
+                } catch (IllegalArgumentException ignored) {
+                    return java.util.concurrent.CompletableFuture.completedFuture("RECOVERED");
+                }
+            }
+            if ("throw".equals(pack)) {
+                throw new IllegalStateException("sync-boom");
+            }
+            if (pack instanceof java.util.concurrent.CompletableFuture<?>) {
+                @SuppressWarnings("unchecked")
+                java.util.concurrent.CompletableFuture<String> fut =
+                    (java.util.concurrent.CompletableFuture<String>) pack;
+                return fut;
+            }
+            return java.util.concurrent.CompletableFuture.completedFuture("OTHER");
+        }
+
+        public void cancel() {
+            if (Sink.throwInHead) {
+                throw new IllegalStateException("cancel-boom");
+            }
+        }
+    }
+
+    private static void testSectionRebuildTaskCompletionHook() throws Exception {
+        final String mojangRebuild = Mc21PatchPlan.MOJANG_SECTION_REBUILD_TASK;
+        final String mojangPack = Mc21PatchPlan.MOJANG_SECTION_BUFFER_BUILDER_PACK;
+        final String mojangDoDesc = "(L" + mojangPack + ";)Ljava/util/concurrent/CompletableFuture;";
+        final String objDoDesc = "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;";
+
+        // 1. Guardrails and invalid inputs.
+        byte[] fixtureRaw = readClassBytes(RebuildTaskFixture.class);
+        check(Mc21PatchPlan.patchSectionRebuildTask(null, "doTask", objDoDesc, "cancel") == null,
+            "rebuild patch rejects null bytes");
+        check(Mc21PatchPlan.patchSectionRebuildTask(new byte[12], "doTask", objDoDesc, "cancel") == null,
+            "rebuild patch rejects short bytes");
+        byte[] badMagic = Arrays.copyOf(fixtureRaw, fixtureRaw.length);
+        badMagic[0] = 0;
+        check(Mc21PatchPlan.patchSectionRebuildTask(badMagic, "doTask", objDoDesc, "cancel") == null,
+            "rebuild patch rejects bad magic");
+        check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, "", objDoDesc, "cancel") == null,
+            "rebuild patch rejects empty doTask name");
+        check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, "doTask", "()Ljava/util/concurrent/CompletableFuture;", "cancel") == null,
+            "rebuild patch rejects 0-arg doTask descriptor");
+        check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, "doTask", "(Ljava/lang/Object;I)Ljava/util/concurrent/CompletableFuture;", "cancel") == null,
+            "rebuild patch rejects 2-arg doTask descriptor");
+        check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, "doTask", "(L;)Ljava/util/concurrent/CompletableFuture;", "cancel") == null,
+            "rebuild patch rejects empty class doTask descriptor");
+        check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, "doTask", "(Ljava/lang/Object;)V", "cancel") == null,
+            "rebuild patch rejects void doTask descriptor");
+        check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, "missingDoTask", objDoDesc, "cancel") == null,
+            "rebuild patch declines cancel-only when doTask is absent");
+
+        // 2. MVMAP resolution (empty, cancel-only, identity, minimal with remapDescriptorStrict, dedicated server).
+        SymbolTable emptySym = SymbolTable.parse(buildMvmapForTest(MC_1_21_1, new String[0][], new String[0][]));
+        check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, emptySym) == null,
+            "rebuild patch returns null for empty MVMAP");
+        String fixtureInternal = RebuildTaskFixture.class.getName().replace('.', '/');
+        SymbolTable cancelOnlySym = SymbolTable.parse(buildMvmapForTest(
+            MC_1_21_1,
+            new String[][] { { mojangRebuild, fixtureInternal } },
+            new String[][] { { mojangRebuild, "cancel", "()V", "cancel", "()V" } }
+        ));
+        Mc21PatchPlan cancelOnlyPlan = Mc21PatchPlan.resolve(cancelOnlySym, false, false, null);
+        check(cancelOnlyPlan.auxiliaryClassPlans().isEmpty(),
+            "cancel-only MVMAP does not attach RebuildTask auxiliary plan");
+
+        SymbolTable idSym = SymbolTable.identity(MC_26_1_2);
+        Mc21PatchPlan idClient = Mc21PatchPlan.resolve(idSym, true, false, null);
+        Mc21PatchPlan idServer = Mc21PatchPlan.resolve(idSym, false, true, null);
+        check(idClient.targetClassCount() == 24 && idClient.totalHooks() == 61
+            && idClient.unresolvedRequired().isEmpty() && idClient.unresolvedOptional().isEmpty(),
+            "identity plan keeps 24 primary classes, 61 hooks, 0 unresolved");
+        check(idClient.auxiliaryClassPlanByMojang(mojangRebuild) != null,
+            "identity client plan attaches RebuildTask auxiliary plan");
+        check(idServer.auxiliaryClassPlanByMojang(mojangRebuild) == null,
+            "identity dedicated-server plan omits RebuildTask auxiliary plan");
+
+        // Empty runtime descriptor exercises remapDescriptorStrict with SectionBufferBuilderPack.
+        SymbolTable minSym = SymbolTable.parse(buildMvmapForTest(
+            MC_1_21_1,
+            new String[][] {
+                { mojangRebuild, fixtureInternal },
+                { mojangPack, "java/lang/Object" }
+            },
+            new String[][] {
+                { mojangRebuild, "doTask", mojangDoDesc, "doTask", "" },
+                { mojangRebuild, "cancel", "()V", "cancel", "" }
+            }
+        ));
+        Mc21PatchPlan minClient = Mc21PatchPlan.resolve(minSym, false, false, null);
+        Mc21PatchPlan minServer = Mc21PatchPlan.resolve(minSym, false, true, null);
+        check(minClient.targetClassCount() == 0 && minClient.auxiliaryClassPlans().size() == 1,
+            "minimal RebuildTask MVMAP exposes 0 primary and 1 auxiliary plan");
+        check(minServer.auxiliaryClassPlans().isEmpty(),
+            "minimal dedicated-server RebuildTask MVMAP exposes 0 auxiliary plans");
+
+        // Verify PlanTransformer on a non-excluded internal class name (com/marrow/ is excluded by HostCoreAgent).
+        String txName = "test/GenRebuildTx";
+        byte[] txRaw = buildSynthRebuildTask(52, txName, false, false, false);
+        SymbolTable txSym = SymbolTable.parse(buildMvmapForTest(
+            MC_1_21_1,
+            new String[][] { { mojangRebuild, txName }, { mojangPack, "java/lang/Object" } },
+            new String[][] {
+                { mojangRebuild, "doTask", mojangDoDesc, "doTask", "" },
+                { mojangRebuild, "cancel", "()V", "cancel", "" }
+            }
+        ));
+        Mc21PatchPlan txClient = Mc21PatchPlan.resolve(txSym, false, false, null);
+        Mc21PatchPlan txServer = Mc21PatchPlan.resolve(txSym, false, true, null);
+        byte[] txPatched = txClient.toClassFileTransformer(null, null)
+            .transform(null, txName, null, null, txRaw);
+        check(txPatched != null
+            && Arrays.equals(txPatched, txClient.patch(txName, txRaw))
+            && Arrays.equals(txPatched, Mc21PatchPlan.patchSectionRebuildTask(txRaw, txSym)),
+            "PlanTransformer, plan.patch, and helper match for non-excluded RebuildTask");
+        check(txServer.toClassFileTransformer(null, null)
+            .transform(null, txName, null, null, txRaw) == null,
+            "dedicated-server PlanTransformer skips non-excluded RebuildTask");
+        verify25(txPatched, "synthetic PlanTransformer RebuildTask");
+
+        // 3. Live execution on javac-compiled RebuildTaskFixture (via plan.patch since com/marrow/ is excluded).
+        byte[] patchedFixture = minClient.patch(fixtureInternal, fixtureRaw);
+        check(patchedFixture != null, "RebuildTaskFixture patched via plan.patch");
+        check(patchedFixture != null
+            && Arrays.equals(patchedFixture, Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, minSym)),
+            "RebuildTaskFixture plan.patch and helper outputs match");
+        check(minServer.patch(fixtureInternal, fixtureRaw) == null,
+            "dedicated-server plan.patch skips RebuildTaskFixture");
+        check(Mc21PatchPlan.patchSectionRebuildTask(patchedFixture, minSym) == null
+            && minClient.patch(fixtureInternal, patchedFixture) == null,
+            "RebuildTaskFixture patching is idempotent");
+        verify25(patchedFixture, "patched RebuildTaskFixture");
+
+        CodeInfo origDo = inspectCode(fixtureRaw, "doTask", objDoDesc);
+        CodeInfo patchedDo = inspectCode(patchedFixture, "doTask", objDoDesc);
+        check(patchedDo.exStartPcs.length == origDo.exStartPcs.length + 1,
+            "RebuildTaskFixture.doTask appended 1 catch-all exception handler");
+
+        Sink.reset();
+        final List<String> log = new ArrayList<String>();
+        final Object[] instRef = new Object[1];
+        com.marrow.bridge.VesselRuntime.SectionTaskCompletionListener listener =
+            new com.marrow.bridge.VesselRuntime.SectionTaskCompletionListener() {
+                @Override
+                public void onSectionTaskStarted(Object task) {
+                    log.add("start:" + (task == instRef[0]));
+                }
+
+                @Override
+                public void onSectionTaskCancelled(Object task) {
+                    log.add("cancel:" + (task == instRef[0]));
+                }
+
+                @Override
+                public void onSectionTaskCompleted(Object task) {
+                    log.add("done:" + (task == instRef[0]));
+                }
+            };
+        com.marrow.bridge.VesselRuntime.registerSectionTaskCompletionListener(listener);
+        try {
+            Class<?> cls = defineIsolated(RebuildTaskFixture.class.getName(), patchedFixture);
+            Object inst = cls.getDeclaredConstructor().newInstance();
+            instRef[0] = inst;
+            Method mDo = cls.getMethod("doTask", Object.class);
+            Method mCancel = cls.getMethod("cancel");
+
+            // Already-completed return.
+            log.clear();
+            java.util.concurrent.CompletableFuture<?> rDone =
+                (java.util.concurrent.CompletableFuture<?>) mDo.invoke(inst, "done");
+            check("DONE".equals(rDone.getNow(null)), "fixture already-done future value preserved");
+            check(Arrays.asList("start:true", "done:true").equals(log),
+                "fixture already-done fires start then done: " + log);
+
+            // Null return.
+            log.clear();
+            check(mDo.invoke(inst, new Object[] { null }) == null, "fixture null return preserved");
+            check(Arrays.asList("start:true", "done:true").equals(log),
+                "fixture null return fires start then done: " + log);
+
+            // Inner caught exception does not prematurely double-fire.
+            log.clear();
+            java.util.concurrent.CompletableFuture<?> rCaught =
+                (java.util.concurrent.CompletableFuture<?>) mDo.invoke(inst, "caught");
+            check("RECOVERED".equals(rCaught.getNow(null)), "fixture caught inner exception preserved");
+            check(Arrays.asList("start:true", "done:true").equals(log),
+                "fixture caught inner exception fires start then single done: " + log);
+
+            // Pending async future waits until complete().
+            log.clear();
+            java.util.concurrent.CompletableFuture<String> pending =
+                new java.util.concurrent.CompletableFuture<String>();
+            java.util.concurrent.CompletableFuture<?> wrapped =
+                (java.util.concurrent.CompletableFuture<?>) mDo.invoke(inst, pending);
+            check(Arrays.asList("start:true").equals(log),
+                "fixture pending future fires only start before completion: " + log);
+            pending.complete("ASYNC");
+            check("ASYNC".equals(wrapped.getNow(null)), "fixture pending future value preserved");
+            check(Arrays.asList("start:true", "done:true").equals(log),
+                "fixture pending future fires done on complete: " + log);
+
+            // Pending async future completing exceptionally.
+            log.clear();
+            java.util.concurrent.CompletableFuture<String> pendingFail =
+                new java.util.concurrent.CompletableFuture<String>();
+            java.util.concurrent.CompletableFuture<?> wrappedFail =
+                (java.util.concurrent.CompletableFuture<?>) mDo.invoke(inst, pendingFail);
+            pendingFail.completeExceptionally(new RuntimeException("async-boom"));
+            check(wrappedFail.isCompletedExceptionally(), "fixture failing future exception preserved");
+            check(Arrays.asList("start:true", "done:true").equals(log),
+                "fixture failing future fires done: " + log);
+
+            // Synchronous throw invokes catch-all and rethrows original exception.
+            log.clear();
+            Throwable caughtSync = null;
+            try {
+                mDo.invoke(inst, "throw");
+            } catch (InvocationTargetException ite) {
+                caughtSync = ite.getTargetException();
+            }
+            check(caughtSync instanceof IllegalStateException && "sync-boom".equals(caughtSync.getMessage()),
+                "fixture sync throw rethrows original exception");
+            check(Arrays.asList("start:true", "done:true").equals(log),
+                "fixture sync throw fires start then done: " + log);
+
+            // cancel() normal return.
+            log.clear();
+            mCancel.invoke(inst);
+            check(Arrays.asList("cancel:true").equals(log), "fixture cancel fires cancel: " + log);
+
+            // cancel() throw invokes catch-all and rethrows original exception.
+            log.clear();
+            Sink.throwInHead = true;
+            Throwable caughtCancel = null;
+            try {
+                mCancel.invoke(inst);
+            } catch (InvocationTargetException ite) {
+                caughtCancel = ite.getTargetException();
+            } finally {
+                Sink.throwInHead = false;
+            }
+            check(caughtCancel instanceof IllegalStateException && "cancel-boom".equals(caughtCancel.getMessage()),
+                "fixture cancel throw rethrows original exception");
+            check(Arrays.asList("cancel:true").equals(log), "fixture cancel throw fires cancel: " + log);
+        } finally {
+            Sink.reset();
+            com.marrow.bridge.VesselRuntime.unregisterSectionTaskCompletionListener(listener);
+        }
+
+        // 4. Synthetic major-49 frameless, always-throwing doTask, cancel chop frame, doTask-only, and local-0 store.
+        byte[] raw49 = buildSynthRebuildTask(49, "com/marrow/hostcore/GenRebuild49", false, false, false);
+        byte[] patched49 = Mc21PatchPlan.patchSectionRebuildTask(raw49, "doTask", objDoDesc, "cancel");
+        check(patched49 != null && !inspectCode(patched49, "doTask", objDoDesc).hasSmt,
+            "major-49 RebuildTask patches without emitting StackMapTable");
+
+        byte[] rawThrowOnly = buildSynthRebuildTask(52, "com/marrow/hostcore/GenRebuildThrow", true, false, false);
+        byte[] patchedThrowOnly = Mc21PatchPlan.patchSectionRebuildTask(rawThrowOnly, "doTask", objDoDesc, null);
+        check(patchedThrowOnly != null, "always-throwing doTask (no areturn) patches cleanly");
+        verify25(patchedThrowOnly, "always-throwing synthetic RebuildTask");
+        check(Mc21PatchPlan.patchSectionRebuildTask(patchedThrowOnly, "doTask", objDoDesc, null) == null,
+            "always-throwing doTask re-patch is idempotent");
+
+        byte[] rawChop = buildSynthRebuildTask(65, "com/marrow/hostcore/GenRebuildChop", false, true, false);
+        byte[] patchedChop = Mc21PatchPlan.patchSectionRebuildTask(rawChop, "doTask", objDoDesc, "cancel");
+        check(patchedChop != null, "major-65 cancel chop-frame RebuildTask patches cleanly");
+        verify25(patchedChop, "major-65 cancel chop-frame RebuildTask");
+
+        byte[] rawStore0 = buildSynthRebuildTask(52, "com/marrow/hostcore/GenRebuildStore0", false, false, true);
+        check(Mc21PatchPlan.patchSectionRebuildTask(rawStore0, "doTask", objDoDesc, "cancel") == null,
+            "doTask writing local slot 0 fails closed with null");
+
+        byte[] doOnly = Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, "doTask", objDoDesc, null);
+        check(doOnly != null
+            && inspectCode(doOnly, "cancel", "()V").codeLen == inspectCode(fixtureRaw, "cancel", "()V").codeLen,
+            "doTask-only patch leaves cancel untouched");
+        // Follow-up pass with cancel patches cancel while leaving already-patched doTask untouched.
+        byte[] thenCancel = Mc21PatchPlan.patchSectionRebuildTask(doOnly, "doTask", objDoDesc, "cancel");
+        check(thenCancel != null
+            && inspectCode(thenCancel, "doTask", objDoDesc).codeLen == inspectCode(doOnly, "doTask", objDoDesc).codeLen
+            && inspectCode(thenCancel, "cancel", "()V").codeLen > inspectCode(doOnly, "cancel", "()V").codeLen,
+            "follow-up cancel patch leaves already-patched doTask intact and patches cancel");
+        verify25(thenCancel, "two-pass RebuildTaskFixture (doTask then cancel)");
+
+        // 5. Real minecraft-1.21.1-client.jar RebuildTask verification (read-only, zero obfuscated literals).
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism == null) {
+            return;
+        }
+        Path libsRoot = prism.resolve("libraries");
+        Path jar21 = libsRoot.resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (!Files.isRegularFile(jar21)) {
+            return;
+        }
+        try (JarFile jf = new JarFile(jar21.toFile())) {
+            String[] target = locateSectionRebuildTask121(jf);
+            check(target != null, "located real 1.21.1 RebuildTask without obfuscated literals");
+            if (target != null) {
+                // target = [rtClass, doName, doDesc, cancelName]
+                SymbolTable realSym = SymbolTable.parse(buildMvmapForTest(
+                    MC_1_21_1,
+                    new String[][] { { mojangRebuild, target[0] } },
+                    new String[][] {
+                        { mojangRebuild, "doTask", mojangDoDesc, target[1], target[2] },
+                        { mojangRebuild, "cancel", "()V", target[3], "()V" }
+                    }
+                ));
+                Mc21PatchPlan realPlan = Mc21PatchPlan.resolve(realSym, false, false, null);
+                Mc21PatchPlan realSrv = Mc21PatchPlan.resolve(realSym, false, true, null);
+                byte[] rawReal = readJarEntryBytes(jf, jf.getJarEntry(target[0] + ".class"));
+                CodeInfo realDoOrig = inspectCode(rawReal, target[1], target[2]);
+                CodeInfo realCancelOrig = inspectCode(rawReal, target[3], "()V");
+                byte[] byHelper = Mc21PatchPlan.patchSectionRebuildTask(rawReal, realSym);
+                byte[] byPlan = realPlan.patch(target[0], rawReal);
+                byte[] byTx = realPlan.toClassFileTransformer(null, null)
+                    .transform(null, target[0], null, null, rawReal);
+                check(byHelper != null, "real 1.21.1 RebuildTask patched");
+                if (byHelper != null) {
+                    check(Arrays.equals(byHelper, byPlan) && Arrays.equals(byHelper, byTx),
+                        "real 1.21.1 RebuildTask helper, plan.patch, and PlanTransformer match");
+                    check(realSrv.toClassFileTransformer(null, null)
+                        .transform(null, target[0], null, null, rawReal) == null,
+                        "real 1.21.1 dedicated-server PlanTransformer skips RebuildTask");
+                    CodeInfo realDoNew = inspectCode(byHelper, target[1], target[2]);
+                    CodeInfo realCancelNew = inspectCode(byHelper, target[3], "()V");
+                    check(realDoNew.codeLen > realDoOrig.codeLen
+                        && realDoNew.exStartPcs.length == realDoOrig.exStartPcs.length + 1,
+                        "real 1.21.1 RebuildTask.doTask instrumented with catch-all handler");
+                    check(realCancelNew.codeLen > realCancelOrig.codeLen
+                        && realCancelNew.exStartPcs.length == realCancelOrig.exStartPcs.length + 1,
+                        "real 1.21.1 RebuildTask.cancel instrumented with tail and catch-all handler");
+                    check(realDoNew.hasSmt && realDoNew.smtNumEntries >= realDoOrig.smtNumEntries + 1,
+                        "real 1.21.1 RebuildTask.doTask appended StackMapTable frame for catch handler");
+                    check(Mc21PatchPlan.patchSectionRebuildTask(byHelper, realSym) == null
+                        && realPlan.patch(target[0], byHelper) == null,
+                        "real 1.21.1 RebuildTask re-patch is idempotent");
+                    verify25WithJarFallback(byHelper, "real 1.21.1 RebuildTask completion hook", jar21, libsRoot);
+                }
+            }
+        }
+    }
+
+    private static byte[] buildSynthRebuildTask(
+        int major,
+        String internalName,
+        boolean alwaysThrow,
+        boolean cancelChopFrame,
+        boolean storeLocal0
+    ) throws IOException {
+        MiniClassBuilder b = new MiniClassBuilder(major, internalName);
+        int objInit = b.cpMethodref("java/lang/Object", "<init>", "()V");
+        b.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1, new byte[] {
+            0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit, (byte) 0xB1
+        }, null, null, null);
+
+        String doDesc = "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;";
+        if (alwaysThrow) {
+            int rtCls = b.cpClass("java/lang/RuntimeException");
+            int rtInit = b.cpMethodref("java/lang/RuntimeException", "<init>", "()V");
+            b.addMethod(ACC_PUBLIC, "doTask", doDesc, 2, 2, new byte[] {
+                (byte) 0xBB, (byte) (rtCls >>> 8), (byte) rtCls,
+                0x59,
+                (byte) 0xB7, (byte) (rtInit >>> 8), (byte) rtInit,
+                (byte) 0xBF
+            }, null, null, null);
+        } else if (storeLocal0) {
+            b.addMethod(ACC_PUBLIC, "doTask", doDesc, 1, 2, new byte[] {
+                0x2A, 0x4B, 0x01, (byte) 0xB0
+            }, null, null, null);
+        } else {
+            b.addMethod(ACC_PUBLIC, "doTask", doDesc, 1, 2, new byte[] {
+                0x01, (byte) 0xB0
+            }, null, null, null);
+        }
+
+        if (cancelChopFrame) {
+            // PC 0: aload_0, PC 1: ifnull +3 -> PC 4, PC 4: return (chop 1 frame matching 1.21.1 javac output).
+            byte[] cancelCode = new byte[] {
+                0x2A, (byte) 0xC6, 0x00, 0x03, (byte) 0xB1
+            };
+            byte[] smt = new byte[] { 0, 1, (byte) 250, 0, 4 };
+            b.addMethod(ACC_PUBLIC, "cancel", "()V", 1, 1, cancelCode, null,
+                new String[] { "StackMapTable" }, new byte[][] { smt });
+        } else {
+            b.addMethod(ACC_PUBLIC, "cancel", "()V", 0, 1, new byte[] { (byte) 0xB1 }, null, null, null);
+        }
+        return b.toBytes();
+    }
+
+    private static String[] locateSectionRebuildTask121(JarFile jf) throws IOException {
+        java.util.Enumeration<JarEntry> en = jf.entries();
+        while (en.hasMoreElements()) {
+            JarEntry je = en.nextElement();
+            String name = je.getName();
+            if (!name.endsWith(".class") || name.indexOf('/') >= 0 || name.indexOf('$') < 0) {
+                continue;
+            }
+            byte[] raw = readJarEntryBytes(jf, je);
+            String[] utf8 = parseUtf8Pool(raw);
+            if (utf8 == null) {
+                continue;
+            }
+            boolean hasTaskName = false;
+            boolean hasCrashMsg = false;
+            for (int i = 1; i < utf8.length; i++) {
+                if ("rend_chk_rebuild".equals(utf8[i])) {
+                    hasTaskName = true;
+                } else if ("Rendering section".equals(utf8[i])) {
+                    hasCrashMsg = true;
+                }
+            }
+            if (!hasTaskName || !hasCrashMsg) {
+                continue;
+            }
+            String[] doMethod = findSingleRefCompletableFutureMethod(raw, utf8);
+            String cancelName = findPublicVoidNoArgMethod(raw, utf8);
+            if (doMethod != null && cancelName != null) {
+                return new String[] {
+                    name.substring(0, name.length() - 6),
+                    doMethod[0],
+                    doMethod[1],
+                    cancelName
+                };
+            }
+        }
+        return null;
+    }
+
+    private static String[] findSingleRefCompletableFutureMethod(byte[] raw, String[] utf8) {
+        int p = skipToMethods(raw);
+        int mc = u16(raw, p);
+        p += 2;
+        String suffix = ";)Ljava/util/concurrent/CompletableFuture;";
+        String[] found = null;
+        for (int i = 0; i < mc; i++) {
+            int mf = u16(raw, p);
+            String mn = utf8[u16(raw, p + 2)];
+            String md = utf8[u16(raw, p + 4)];
+            int ac = u16(raw, p + 6);
+            p += 8;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(raw, p + 2);
+            }
+            if ((mf & (ACC_STATIC | ACC_SYNTHETIC)) != 0 || mn == null || md == null) {
+                continue;
+            }
+            if (md.startsWith("(L") && md.endsWith(suffix)
+                && md.indexOf(';') == md.length() - suffix.length()) {
+                if (found != null) {
+                    return null;
+                }
+                found = new String[] { mn, md };
+            }
+        }
+        return found;
+    }
+
+    private static String findPublicVoidNoArgMethod(byte[] raw, String[] utf8) {
+        int p = skipToMethods(raw);
+        int mc = u16(raw, p);
+        p += 2;
+        String found = null;
+        for (int i = 0; i < mc; i++) {
+            int mf = u16(raw, p);
+            String mn = utf8[u16(raw, p + 2)];
+            String md = utf8[u16(raw, p + 4)];
+            int ac = u16(raw, p + 6);
+            p += 8;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(raw, p + 2);
+            }
+            if ((mf & ACC_PUBLIC) == 0 || (mf & (ACC_STATIC | ACC_SYNTHETIC)) != 0) {
+                continue;
+            }
+            if (mn != null && !"<init>".equals(mn) && "()V".equals(md)) {
+                if (found != null) {
+                    return null;
+                }
+                found = mn;
+            }
+        }
+        return found;
+    }
+
+    private static int skipToMethods(byte[] raw) {
+        int cpCount = u16(raw, 8);
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = raw[p++] & 0xFF;
+            if (tag == 1) {
+                p += 2 + u16(raw, p);
+            } else if (tag == 5 || tag == 6) {
+                p += 8;
+                i++;
+            } else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) {
+                p += 2;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 4;
+            }
+        }
+        p += 6;
+        p += 2 + u16(raw, p) * 2;
+        int fc = u16(raw, p);
+        p += 2;
+        for (int i = 0; i < fc; i++) {
+            int ac = u16(raw, p + 6);
+            p += 8;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(raw, p + 2);
+            }
+        }
+        return p;
     }
 
     private static int u32(byte[] b, int p) {

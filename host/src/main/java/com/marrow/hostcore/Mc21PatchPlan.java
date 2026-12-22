@@ -62,6 +62,10 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_KEYBOARD_HANDLER = "net/minecraft/client/KeyboardHandler";
     public static final String MOJANG_MOUSE_HANDLER = "net/minecraft/client/MouseHandler";
     public static final String MOJANG_FOG_RENDERER = "net/minecraft/client/renderer/FogRenderer";
+    public static final String MOJANG_SECTION_REBUILD_TASK =
+        "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$RebuildTask";
+    public static final String MOJANG_SECTION_BUFFER_BUILDER_PACK =
+        "net/minecraft/client/renderer/SectionBufferBuilderPack";
     public static final String MOJANG_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
     public static final String MOJANG_MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String MOJANG_SERVER_LEVEL = "net/minecraft/server/level/ServerLevel";
@@ -156,6 +160,19 @@ public final class Mc21PatchPlan {
     private static final String OLD_LIGHTING_METHOD = "isShaderDisableOldLighting";
     private static final String OLD_LIGHTING_DESC = "()Z";
     private static final int SHADE_PROLOGUE_LEN = 8;
+    private static final String REBUILD_DO_TASK_METHOD = "doTask";
+    private static final String DESC_REBUILD_DO_TASK =
+        "(L" + MOJANG_SECTION_BUFFER_BUILDER_PACK + ";)Ljava/util/concurrent/CompletableFuture;";
+    private static final String REBUILD_CANCEL_METHOD = "cancel";
+    private static final String DESC_REBUILD_CANCEL = "()V";
+    private static final String DESC_COMPLETABLE_FUTURE_RET = ";)Ljava/util/concurrent/CompletableFuture;";
+    private static final String SECTION_TASK_STARTED_METHOD = "notifySectionTaskStarted";
+    private static final String SECTION_TASK_CANCELLED_METHOD = "notifySectionTaskCancelled";
+    private static final String SECTION_TASK_COMPLETED_METHOD = "notifySectionTaskCompleted";
+    private static final String SECTION_TASK_NOTIFY_DESC = "(Ljava/lang/Object;)V";
+    private static final String SECTION_TASK_RETURN_METHOD = "onSectionTaskReturn";
+    private static final String SECTION_TASK_RETURN_DESC =
+        "(Ljava/util/concurrent/CompletableFuture;Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;";
     private static final String DESC_MODEL_RELOAD =
         "(L" + MOJANG_PREPARATION_BARRIER + ";L" + MOJANG_RESOURCE_MANAGER
             + ";L" + MOJANG_PROFILER_FILLER + ";L" + MOJANG_PROFILER_FILLER
@@ -294,6 +311,9 @@ public final class Mc21PatchPlan {
         private final String skyMoonField;
         private final String shadeRuntimeName;
         private final String shadeRuntimeDesc;
+        private final String rebuildDoTaskName;
+        private final String rebuildDoTaskDesc;
+        private final String rebuildCancelName;
 
         ClassPlan(
             String mojangOwner,
@@ -301,7 +321,7 @@ public final class Mc21PatchPlan {
             List<ResolvedHook> hooks,
             List<InjectField> injectedFields
         ) {
-            this(mojangOwner, runtimeOwner, hooks, injectedFields, null, null, null, null);
+            this(mojangOwner, runtimeOwner, hooks, injectedFields, null, null, null, null, null, null, null);
         }
 
         ClassPlan(
@@ -312,7 +332,8 @@ public final class Mc21PatchPlan {
             String skySunField,
             String skyMoonField
         ) {
-            this(mojangOwner, runtimeOwner, hooks, injectedFields, skySunField, skyMoonField, null, null);
+            this(mojangOwner, runtimeOwner, hooks, injectedFields, skySunField, skyMoonField,
+                null, null, null, null, null);
         }
 
         ClassPlan(
@@ -324,6 +345,23 @@ public final class Mc21PatchPlan {
             String skyMoonField,
             String shadeRuntimeName,
             String shadeRuntimeDesc
+        ) {
+            this(mojangOwner, runtimeOwner, hooks, injectedFields, skySunField, skyMoonField,
+                shadeRuntimeName, shadeRuntimeDesc, null, null, null);
+        }
+
+        ClassPlan(
+            String mojangOwner,
+            String runtimeOwner,
+            List<ResolvedHook> hooks,
+            List<InjectField> injectedFields,
+            String skySunField,
+            String skyMoonField,
+            String shadeRuntimeName,
+            String shadeRuntimeDesc,
+            String rebuildDoTaskName,
+            String rebuildDoTaskDesc,
+            String rebuildCancelName
         ) {
             this.mojangOwner = mojangOwner;
             this.runtimeOwner = runtimeOwner;
@@ -340,6 +378,9 @@ public final class Mc21PatchPlan {
             this.skyMoonField = skyMoonField;
             this.shadeRuntimeName = shadeRuntimeName;
             this.shadeRuntimeDesc = shadeRuntimeDesc;
+            this.rebuildDoTaskName = rebuildDoTaskName;
+            this.rebuildDoTaskDesc = rebuildDoTaskDesc;
+            this.rebuildCancelName = rebuildCancelName;
         }
 
         public String mojangOwner() { return mojangOwner; }
@@ -352,6 +393,11 @@ public final class Mc21PatchPlan {
         public byte[] patch(byte[] classBytes) {
             if (classBytes == null) {
                 return null;
+            }
+            if (MOJANG_SECTION_REBUILD_TASK.equals(mojangOwner)
+                && rebuildDoTaskName != null && rebuildDoTaskDesc != null) {
+                return patchSectionRebuildTask(
+                    classBytes, rebuildDoTaskName, rebuildDoTaskDesc, rebuildCancelName);
             }
             if (MOJANG_PACK_REPOSITORY.equals(mojangOwner)) {
                 String initDesc = null;
@@ -1018,6 +1064,1083 @@ public final class Mc21PatchPlan {
             && desc.startsWith("(L")
             && desc.endsWith(";Z)F")
             && desc.indexOf(';') == desc.length() - 4;
+    }
+
+    private static boolean isSingleRefCompletableFutureDesc(String desc) {
+        if (desc == null || !desc.startsWith("(L") || !desc.endsWith(DESC_COMPLETABLE_FUTURE_RET)) {
+            return false;
+        }
+        int semi = desc.indexOf(';');
+        return semi > 2 && semi == desc.length() - DESC_COMPLETABLE_FUTURE_RET.length();
+    }
+
+    /**
+     * Resolves an optional idempotent client-only auxiliary {@link ClassPlan} for
+     * {@code SectionRenderDispatcher$RenderSection$RebuildTask} lifecycle notifications
+     * ({@code doTask} start, {@code CompletableFuture} return completion, synchronous throw
+     * completion, and optional {@code cancel} exit), or {@code null} when {@code doTask} is
+     * unmapped.
+     */
+    static ClassPlan resolveRebuildTaskPlan(SymbolTable symbols) {
+        if (symbols == null) {
+            return null;
+        }
+        String rtOwner = symbols.findClass(MOJANG_SECTION_REBUILD_TASK);
+        if (rtOwner == null || rtOwner.isEmpty()) {
+            return null;
+        }
+        SymbolTable.Entry doEntry = symbols.findMethod(
+            MOJANG_SECTION_REBUILD_TASK, REBUILD_DO_TASK_METHOD, DESC_REBUILD_DO_TASK);
+        if (doEntry == null || doEntry.name() == null || doEntry.name().isEmpty()) {
+            return null;
+        }
+        String doRtDesc = (doEntry.desc() != null && !doEntry.desc().isEmpty())
+            ? doEntry.desc()
+            : remapDescriptorStrict(DESC_REBUILD_DO_TASK, symbols);
+        if (!isSingleRefCompletableFutureDesc(doRtDesc)) {
+            return null;
+        }
+        String cancelRtName = null;
+        SymbolTable.Entry cancelEntry = symbols.findMethod(
+            MOJANG_SECTION_REBUILD_TASK, REBUILD_CANCEL_METHOD, DESC_REBUILD_CANCEL);
+        if (cancelEntry != null && cancelEntry.name() != null && !cancelEntry.name().isEmpty()) {
+            String cancelRtDesc = (cancelEntry.desc() != null && !cancelEntry.desc().isEmpty())
+                ? cancelEntry.desc()
+                : DESC_REBUILD_CANCEL;
+            if (DESC_REBUILD_CANCEL.equals(cancelRtDesc)) {
+                cancelRtName = cancelEntry.name();
+            }
+        }
+        return new ClassPlan(
+            MOJANG_SECTION_REBUILD_TASK,
+            rtOwner,
+            Collections.<ResolvedHook>emptyList(),
+            Collections.<InjectField>emptyList(),
+            null, null, null, null,
+            doEntry.name(), doRtDesc, cancelRtName
+        );
+    }
+
+    /**
+     * Idempotently instruments {@code SectionRenderDispatcher$RenderSection$RebuildTask} resolved
+     * via {@code symbols} to notify {@link com.marrow.bridge.VesselRuntime} on {@code doTask}
+     * entry, terminal {@code CompletableFuture} completion, synchronous exception, and optional
+     * {@code cancel} exit.
+     *
+     * @return patched classfile bytes, or {@code null} when unmapped, unmatched, invalid, or
+     *     already patched.
+     */
+    public static byte[] patchSectionRebuildTask(byte[] classBytes, SymbolTable symbols) {
+        if (classBytes == null || symbols == null) {
+            return null;
+        }
+        ClassPlan cp = resolveRebuildTaskPlan(symbols);
+        return cp == null ? null : cp.patch(classBytes);
+    }
+
+    /**
+     * Idempotently instruments {@code RebuildTask.doTask} (and optionally {@code cancel()V}) for
+     * explicit runtime names and a {@code (L...;)Ljava/util/concurrent/CompletableFuture;}
+     * {@code doTask} descriptor. Never instruments {@code cancel} unless {@code doTask} is also
+     * present and instrumented (so pre-start cancellation cannot unblock an active worker).
+     *
+     * @return patched classfile bytes, or {@code null} when invalid, unmatched, or already patched.
+     */
+    public static byte[] patchSectionRebuildTask(
+        byte[] classBytes,
+        String doTaskName,
+        String doTaskDesc,
+        String cancelName
+    ) {
+        if (classBytes == null || classBytes.length < 24 || readU32(classBytes, 0) != 0xCAFEBABE) {
+            return null;
+        }
+        if (doTaskName == null || doTaskName.isEmpty() || !isSingleRefCompletableFutureDesc(doTaskDesc)) {
+            return null;
+        }
+        String resolvedCancel = (cancelName != null && !cancelName.isEmpty()) ? cancelName : null;
+        if (!hasSafeInstanceMethodCode(classBytes, doTaskName, doTaskDesc)) {
+            return null;
+        }
+        if (resolvedCancel != null && !hasSafeInstanceMethodCode(classBytes, resolvedCancel, DESC_REBUILD_CANCEL)) {
+            resolvedCancel = null;
+        }
+        boolean doHasStarted = methodInvokesStatic(
+            classBytes, doTaskName, doTaskDesc,
+            VESSEL_RUNTIME_CLASS, SECTION_TASK_STARTED_METHOD, SECTION_TASK_NOTIFY_DESC);
+        boolean doHasReturn = methodInvokesStatic(
+            classBytes, doTaskName, doTaskDesc,
+            VESSEL_RUNTIME_CLASS, SECTION_TASK_RETURN_METHOD, SECTION_TASK_RETURN_DESC);
+        boolean doHasCompleted = methodInvokesStatic(
+            classBytes, doTaskName, doTaskDesc,
+            VESSEL_RUNTIME_CLASS, SECTION_TASK_COMPLETED_METHOD, SECTION_TASK_NOTIFY_DESC);
+        boolean doAlready = doHasStarted || doHasReturn || doHasCompleted;
+        if (doAlready && !doHasStarted) {
+            return null;
+        }
+        boolean cancelAlready = resolvedCancel != null && methodInvokesStatic(
+            classBytes, resolvedCancel, DESC_REBUILD_CANCEL,
+            VESSEL_RUNTIME_CLASS, SECTION_TASK_CANCELLED_METHOD, SECTION_TASK_NOTIFY_DESC);
+        boolean patchDo = !doAlready;
+        boolean patchCancel = resolvedCancel != null && !cancelAlready;
+        if (!patchDo && !patchCancel) {
+            return null;
+        }
+
+        List<MethodHook> hooks = new ArrayList<MethodHook>(3);
+        if (patchDo) {
+            hooks.add(MethodHook.head(
+                doTaskName, doTaskDesc,
+                VESSEL_RUNTIME_CLASS, SECTION_TASK_STARTED_METHOD, SECTION_TASK_NOTIFY_DESC,
+                Arg.ALOAD_0));
+            // Insert an equal-width (4 B) TAIL snippet before every areturn so ClassFilePatcherV2
+            // handles branch/switch remapping, max_stack, and local-0 StackMapTable pinning;
+            // finalizeSectionRebuildTaskBytecode retargets each TAIL invokestatic in place to
+            // onSectionTaskReturn(CompletableFuture, Object)CompletableFuture and appends the
+            // catch-all exception handler.
+            hooks.add(MethodHook.tail(
+                doTaskName, doTaskDesc,
+                VESSEL_RUNTIME_CLASS, SECTION_TASK_COMPLETED_METHOD, SECTION_TASK_NOTIFY_DESC,
+                Arg.ALOAD_0));
+        }
+        if (patchCancel) {
+            hooks.add(MethodHook.tail(
+                resolvedCancel, DESC_REBUILD_CANCEL,
+                VESSEL_RUNTIME_CLASS, SECTION_TASK_CANCELLED_METHOD, SECTION_TASK_NOTIFY_DESC,
+                Arg.ALOAD_0));
+        }
+
+        final byte[] step1;
+        try {
+            step1 = ClassFilePatcherV2.patch(classBytes, hooks);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (step1 == null) {
+            return null;
+        }
+        return finalizeSectionRebuildTaskBytecode(
+            step1,
+            patchDo ? doTaskName : null,
+            doTaskDesc,
+            patchCancel ? resolvedCancel : null
+        );
+    }
+
+    private static boolean hasSafeInstanceMethodCode(byte[] b, String methodName, String methodDesc) {
+        int cpCount = readU16(b, 8);
+        if (cpCount < 1) {
+            return false;
+        }
+        String[] utf8ByIdx = new String[cpCount];
+        int pos = 10;
+        for (int i = 1; i < cpCount; i++) {
+            if (pos >= b.length) {
+                return false;
+            }
+            int tag = b[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    if (pos + 2 > b.length) {
+                        return false;
+                    }
+                    int len = readU16(b, pos);
+                    pos += 2;
+                    if (len > b.length - pos) {
+                        return false;
+                    }
+                    utf8ByIdx[i] = new String(b, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                case 9:
+                case 10:
+                case 11:
+                case 12:
+                case 17:
+                case 18:
+                    if (pos + 4 > b.length) {
+                        return false;
+                    }
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    if (i + 1 >= cpCount || pos + 8 > b.length) {
+                        return false;
+                    }
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    if (pos + 2 > b.length) {
+                        return false;
+                    }
+                    pos += 2;
+                    break;
+                case 15:
+                    if (pos + 3 > b.length) {
+                        return false;
+                    }
+                    pos += 3;
+                    break;
+                default:
+                    return false;
+            }
+        }
+        if (pos + 8 > b.length) {
+            return false;
+        }
+        pos += 6;
+        int ifCount = readU16(b, pos);
+        pos += 2;
+        if (ifCount * 2 > b.length - pos) {
+            return false;
+        }
+        pos += ifCount * 2;
+        if (pos + 2 > b.length) {
+            return false;
+        }
+        int fieldCount = readU16(b, pos);
+        pos += 2;
+        for (int i = 0; i < fieldCount; i++) {
+            if (pos + 8 > b.length) {
+                return false;
+            }
+            pos = skipClassAttributesChecked(b, pos + 6);
+            if (pos < 0) {
+                return false;
+            }
+        }
+        if (pos + 2 > b.length) {
+            return false;
+        }
+        int methodCount = readU16(b, pos);
+        pos += 2;
+        for (int i = 0; i < methodCount; i++) {
+            if (pos + 8 > b.length) {
+                return false;
+            }
+            int flags = readU16(b, pos);
+            int nameIdx = readU16(b, pos + 2);
+            int descIdx = readU16(b, pos + 4);
+            int attrCount = readU16(b, pos + 6);
+            String mn = (nameIdx > 0 && nameIdx < cpCount) ? utf8ByIdx[nameIdx] : null;
+            String md = (descIdx > 0 && descIdx < cpCount) ? utf8ByIdx[descIdx] : null;
+            if ((flags & 0x0508) == 0 && methodName.equals(mn) && methodDesc.equals(md)) {
+                int ap = pos + 8;
+                for (int a = 0; a < attrCount; a++) {
+                    if (ap + 6 > b.length) {
+                        return false;
+                    }
+                    int aNameIdx = readU16(b, ap);
+                    int aLen = readU32(b, ap + 2);
+                    int aBody = ap + 6;
+                    if (aLen < 0 || aLen > b.length - aBody) {
+                        return false;
+                    }
+                    String an = (aNameIdx > 0 && aNameIdx < cpCount) ? utf8ByIdx[aNameIdx] : null;
+                    if ("Code".equals(an)) {
+                        if (aLen < 12) {
+                            return false;
+                        }
+                        int codeLen = readU32(b, aBody + 4);
+                        int codeOff = aBody + 8;
+                        if (codeLen <= 0 || codeLen > aLen - 12 || codeLen > MAX_U2) {
+                            return false;
+                        }
+                        for (int pc = 0; pc < codeLen; ) {
+                            int op = b[codeOff + pc] & 0xFF;
+                            int step = skyInstrLength(b, codeOff, pc, codeLen);
+                            if (step <= 0 || step > codeLen - pc || writesLocalZero(b, codeOff, pc, op)) {
+                                return false;
+                            }
+                            pc += step;
+                        }
+                        return true;
+                    }
+                    ap = aBody + aLen;
+                }
+                return false;
+            }
+            pos = skipClassAttributesChecked(b, pos + 6);
+            if (pos < 0) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static boolean writesLocalZero(byte[] b, int codeOff, int pc, int op) {
+        if (op == 0x3B || op == 0x3F || op == 0x43 || op == 0x47 || op == 0x4B) {
+            return true;
+        }
+        if ((op >= 0x36 && op <= 0x3A) || op == 0x84) {
+            return (b[codeOff + pc + 1] & 0xFF) == 0;
+        }
+        if (op == 0xC4) {
+            int sub = b[codeOff + pc + 1] & 0xFF;
+            if ((sub >= 0x36 && sub <= 0x3A) || sub == 0x84) {
+                return readU16(b, codeOff + pc + 2) == 0;
+            }
+        }
+        return false;
+    }
+
+    private static final class CpAppender {
+        final String[] utf8ByIdx;
+        final int[] classNameByIdx;
+        final int[] refTagByIdx;
+        final int[] refClassByIdx;
+        final int[] refNatByIdx;
+        final int[] natNameByIdx;
+        final int[] natDescByIdx;
+        final int origCpCount;
+        final java.io.ByteArrayOutputStream extra = new java.io.ByteArrayOutputStream(96);
+        final Map<String, Integer> utf8Added = new java.util.HashMap<String, Integer>(8);
+        final Map<String, Integer> classAdded = new java.util.HashMap<String, Integer>(4);
+        final Map<String, Integer> natAdded = new java.util.HashMap<String, Integer>(8);
+        final Map<String, Integer> mrefAdded = new java.util.HashMap<String, Integer>(8);
+        int nextIdx;
+
+        CpAppender(
+            int origCpCount,
+            String[] utf8ByIdx,
+            int[] classNameByIdx,
+            int[] refTagByIdx,
+            int[] refClassByIdx,
+            int[] refNatByIdx,
+            int[] natNameByIdx,
+            int[] natDescByIdx
+        ) {
+            this.origCpCount = origCpCount;
+            this.nextIdx = origCpCount;
+            this.utf8ByIdx = utf8ByIdx;
+            this.classNameByIdx = classNameByIdx;
+            this.refTagByIdx = refTagByIdx;
+            this.refClassByIdx = refClassByIdx;
+            this.refNatByIdx = refNatByIdx;
+            this.natNameByIdx = natNameByIdx;
+            this.natDescByIdx = natDescByIdx;
+        }
+
+        int ensureUtf8(String value) {
+            for (int i = 1; i < origCpCount; i++) {
+                if (value.equals(utf8ByIdx[i])) {
+                    return i;
+                }
+            }
+            Integer ex = utf8Added.get(value);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            if (nextIdx >= MAX_U2) {
+                return -1;
+            }
+            int idx = nextIdx++;
+            writeUtf8Cp(extra, value);
+            utf8Added.put(value, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int ensureClass(String internalName) {
+            for (int i = 1; i < origCpCount; i++) {
+                int ni = classNameByIdx[i];
+                if (ni > 0 && ni < origCpCount && internalName.equals(utf8ByIdx[ni])) {
+                    return i;
+                }
+            }
+            Integer ex = classAdded.get(internalName);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            int ui = ensureUtf8(internalName);
+            if (ui < 0 || nextIdx >= MAX_U2) {
+                return -1;
+            }
+            int idx = nextIdx++;
+            extra.write(7);
+            writeU16(extra, ui);
+            classAdded.put(internalName, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int ensureNameAndType(String name, String desc) {
+            for (int i = 1; i < origCpCount; i++) {
+                int ni = natNameByIdx[i];
+                int di = natDescByIdx[i];
+                if (ni > 0 && ni < origCpCount && di > 0 && di < origCpCount
+                    && name.equals(utf8ByIdx[ni]) && desc.equals(utf8ByIdx[di])) {
+                    return i;
+                }
+            }
+            String key = name + '\0' + desc;
+            Integer ex = natAdded.get(key);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            int ni = ensureUtf8(name);
+            int di = ensureUtf8(desc);
+            if (ni < 0 || di < 0 || nextIdx >= MAX_U2) {
+                return -1;
+            }
+            int idx = nextIdx++;
+            extra.write(12);
+            writeU16(extra, ni);
+            writeU16(extra, di);
+            natAdded.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int ensureMethodRef(String owner, String name, String desc) {
+            for (int i = 1; i < origCpCount; i++) {
+                if (refTagByIdx[i] == 10) {
+                    String own = cpClassName(refClassByIdx[i], classNameByIdx, utf8ByIdx);
+                    int nat = refNatByIdx[i];
+                    if (nat > 0 && nat < origCpCount) {
+                        int ni = natNameByIdx[nat];
+                        int di = natDescByIdx[nat];
+                        if (ni > 0 && ni < origCpCount && di > 0 && di < origCpCount
+                            && owner.equals(own) && name.equals(utf8ByIdx[ni]) && desc.equals(utf8ByIdx[di])) {
+                            return i;
+                        }
+                    }
+                }
+            }
+            String key = owner + '\0' + name + '\0' + desc;
+            Integer ex = mrefAdded.get(key);
+            if (ex != null) {
+                return ex.intValue();
+            }
+            int ci = ensureClass(owner);
+            int nat = ensureNameAndType(name, desc);
+            if (ci < 0 || nat < 0 || nextIdx >= MAX_U2) {
+                return -1;
+            }
+            int idx = nextIdx++;
+            extra.write(10);
+            writeU16(extra, ci);
+            writeU16(extra, nat);
+            mrefAdded.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+    }
+
+    private static byte[] finalizeSectionRebuildTaskBytecode(
+        byte[] b,
+        String doTaskName,
+        String doTaskDesc,
+        String cancelName
+    ) {
+        if (b == null || b.length < 24 || readU32(b, 0) != 0xCAFEBABE) {
+            return null;
+        }
+        int major = readU16(b, 6);
+        int origCpCount = readU16(b, 8);
+        if (origCpCount < 1) {
+            return null;
+        }
+        String[] utf8ByIdx = new String[origCpCount];
+        int[] classNameByIdx = new int[origCpCount];
+        int[] refTagByIdx = new int[origCpCount];
+        int[] refClassByIdx = new int[origCpCount];
+        int[] refNatByIdx = new int[origCpCount];
+        int[] natNameByIdx = new int[origCpCount];
+        int[] natDescByIdx = new int[origCpCount];
+        int pos = 10;
+        for (int i = 1; i < origCpCount; i++) {
+            if (pos >= b.length) {
+                return null;
+            }
+            int tag = b[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    if (pos + 2 > b.length) {
+                        return null;
+                    }
+                    int len = readU16(b, pos);
+                    pos += 2;
+                    if (len > b.length - pos) {
+                        return null;
+                    }
+                    utf8ByIdx[i] = new String(b, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                case 17:
+                case 18:
+                    if (pos + 4 > b.length) {
+                        return null;
+                    }
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    if (i + 1 >= origCpCount || pos + 8 > b.length) {
+                        return null;
+                    }
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                    if (pos + 2 > b.length) {
+                        return null;
+                    }
+                    classNameByIdx[i] = readU16(b, pos);
+                    pos += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    if (pos + 2 > b.length) {
+                        return null;
+                    }
+                    pos += 2;
+                    break;
+                case 9:
+                case 10:
+                case 11:
+                    if (pos + 4 > b.length) {
+                        return null;
+                    }
+                    refTagByIdx[i] = tag;
+                    refClassByIdx[i] = readU16(b, pos);
+                    refNatByIdx[i] = readU16(b, pos + 2);
+                    pos += 4;
+                    break;
+                case 12:
+                    if (pos + 4 > b.length) {
+                        return null;
+                    }
+                    natNameByIdx[i] = readU16(b, pos);
+                    natDescByIdx[i] = readU16(b, pos + 2);
+                    pos += 4;
+                    break;
+                case 15:
+                    if (pos + 3 > b.length) {
+                        return null;
+                    }
+                    pos += 3;
+                    break;
+                default:
+                    return null;
+            }
+        }
+        int cpEnd = pos;
+        if (pos + 8 > b.length) {
+            return null;
+        }
+        int headerAndFieldsStart = pos;
+        int thisClassIdx = readU16(b, pos + 2);
+        String thisClassName = cpClassName(thisClassIdx, classNameByIdx, utf8ByIdx);
+        if (thisClassName == null || thisClassName.isEmpty()) {
+            return null;
+        }
+        pos += 6;
+        int ifCount = readU16(b, pos);
+        pos += 2;
+        if (ifCount * 2 > b.length - pos) {
+            return null;
+        }
+        pos += ifCount * 2;
+        if (pos + 2 > b.length) {
+            return null;
+        }
+        int fieldCount = readU16(b, pos);
+        pos += 2;
+        for (int i = 0; i < fieldCount; i++) {
+            if (pos + 8 > b.length) {
+                return null;
+            }
+            pos = skipClassAttributesChecked(b, pos + 6);
+            if (pos < 0) {
+                return null;
+            }
+        }
+        if (pos + 2 > b.length) {
+            return null;
+        }
+        int methodsStart = pos;
+        int methodCount = readU16(b, pos);
+        pos += 2;
+
+        CpAppender cp = new CpAppender(
+            origCpCount, utf8ByIdx, classNameByIdx, refTagByIdx, refClassByIdx, refNatByIdx,
+            natNameByIdx, natDescByIdx);
+        boolean needStackMap = major >= 50;
+        java.io.ByteArrayOutputStream methodsOut =
+            new java.io.ByteArrayOutputStream(b.length - methodsStart + 96);
+        writeU16(methodsOut, methodCount);
+
+        boolean doRewritten = false;
+        boolean cancelRewritten = false;
+        for (int i = 0; i < methodCount; i++) {
+            if (pos + 8 > b.length) {
+                return null;
+            }
+            int mStart = pos;
+            int mFlags = readU16(b, pos);
+            int mNameIdx = readU16(b, pos + 2);
+            int mDescIdx = readU16(b, pos + 4);
+            int attrCount = readU16(b, pos + 6);
+            String mn = (mNameIdx > 0 && mNameIdx < origCpCount) ? utf8ByIdx[mNameIdx] : null;
+            String md = (mDescIdx > 0 && mDescIdx < origCpCount) ? utf8ByIdx[mDescIdx] : null;
+            boolean isDo = (mFlags & 0x0508) == 0 && doTaskName != null
+                && doTaskName.equals(mn) && doTaskDesc.equals(md);
+            boolean isCancel = (mFlags & 0x0508) == 0 && cancelName != null
+                && cancelName.equals(mn) && DESC_REBUILD_CANCEL.equals(md);
+            if (!isDo && !isCancel) {
+                int nextPos = skipClassAttributesChecked(b, pos + 6);
+                if (nextPos < 0) {
+                    return null;
+                }
+                methodsOut.write(b, mStart, nextPos - mStart);
+                pos = nextPos;
+                continue;
+            }
+            methodsOut.write(b, mStart, 8);
+            pos += 8;
+            for (int a = 0; a < attrCount; a++) {
+                if (pos + 6 > b.length) {
+                    return null;
+                }
+                int aNameIdx = readU16(b, pos);
+                int aLen = readU32(b, pos + 2);
+                int aBody = pos + 6;
+                if (aLen < 0 || aLen > b.length - aBody) {
+                    return null;
+                }
+                String an = (aNameIdx > 0 && aNameIdx < origCpCount) ? utf8ByIdx[aNameIdx] : null;
+                if ("Code".equals(an)) {
+                    byte[] rewritten = rewriteSectionRebuildTaskCode(
+                        b, aBody, aLen, isDo, needStackMap, thisClassIdx, thisClassName, cp);
+                    if (rewritten == null) {
+                        if (isDo) {
+                            return null;
+                        }
+                        methodsOut.write(b, pos, 6 + aLen);
+                    } else {
+                        writeU16(methodsOut, aNameIdx);
+                        writeU32(methodsOut, rewritten.length);
+                        methodsOut.write(rewritten, 0, rewritten.length);
+                        if (isDo) {
+                            doRewritten = true;
+                        } else {
+                            cancelRewritten = true;
+                        }
+                    }
+                } else {
+                    methodsOut.write(b, pos, 6 + aLen);
+                }
+                pos = aBody + aLen;
+            }
+        }
+        if (doTaskName != null && !doRewritten) {
+            return null;
+        }
+        if (!doRewritten && !cancelRewritten) {
+            return null;
+        }
+        int classAttrsStart = pos;
+        byte[] cpExtraBytes = cp.extra.toByteArray();
+        byte[] methodsBytes = methodsOut.toByteArray();
+        java.io.ByteArrayOutputStream out =
+            new java.io.ByteArrayOutputStream(b.length + cpExtraBytes.length + 96);
+        out.write(b, 0, 8);
+        writeU16(out, cp.nextIdx);
+        out.write(b, 10, cpEnd - 10);
+        out.write(cpExtraBytes, 0, cpExtraBytes.length);
+        out.write(b, headerAndFieldsStart, methodsStart - headerAndFieldsStart);
+        out.write(methodsBytes, 0, methodsBytes.length);
+        out.write(b, classAttrsStart, b.length - classAttrsStart);
+        return out.toByteArray();
+    }
+
+    private static byte[] rewriteSectionRebuildTaskCode(
+        byte[] b,
+        int body,
+        int bodyLen,
+        boolean isDoTask,
+        boolean needStackMap,
+        int thisClassIdx,
+        String thisClassName,
+        CpAppender cp
+    ) {
+        if (bodyLen < 12) {
+            return null;
+        }
+        int maxStack = readU16(b, body);
+        int maxLocals = readU16(b, body + 2);
+        int codeLen = readU32(b, body + 4);
+        int codeOff = body + 8;
+        int tryStart = isDoTask ? 4 : 0;
+        int initialLocals = isDoTask ? 2 : 1;
+        if (codeLen <= tryStart || codeLen > bodyLen - 12) {
+            return null;
+        }
+        if (isDoTask) {
+            if ((b[codeOff] & 0xFF) != 0x2A || (b[codeOff + 1] & 0xFF) != 0xB8
+                || !isMethodRef(b, codeOff + 2, VESSEL_RUNTIME_CLASS,
+                    SECTION_TASK_STARTED_METHOD, SECTION_TASK_NOTIFY_DESC,
+                    cp.refTagByIdx, cp.refClassByIdx, cp.refNatByIdx,
+                    cp.classNameByIdx, cp.natNameByIdx, cp.natDescByIdx, cp.utf8ByIdx)) {
+                return null;
+            }
+        }
+        List<Integer> returnPatchPcs = isDoTask ? new ArrayList<Integer>(8) : null;
+        int prev2Op = -1;
+        int prevOp = -1;
+        int prevPc = -1;
+        for (int pc = 0; pc < codeLen; ) {
+            int op = b[codeOff + pc] & 0xFF;
+            int step = skyInstrLength(b, codeOff, pc, codeLen);
+            if (step <= 0 || step > codeLen - pc || writesLocalZero(b, codeOff, pc, op)) {
+                return null;
+            }
+            if (isDoTask && op == 0xB0) {
+                if (prev2Op != 0x2A || prevOp != 0xB8 || prevPc < 0
+                    || !isMethodRef(b, codeOff + prevPc + 1, VESSEL_RUNTIME_CLASS,
+                        SECTION_TASK_COMPLETED_METHOD, SECTION_TASK_NOTIFY_DESC,
+                        cp.refTagByIdx, cp.refClassByIdx, cp.refNatByIdx,
+                        cp.classNameByIdx, cp.natNameByIdx, cp.natDescByIdx, cp.utf8ByIdx)) {
+                    return null;
+                }
+                returnPatchPcs.add(Integer.valueOf(prevPc));
+            }
+            prev2Op = prevOp;
+            prevOp = op;
+            prevPc = pc;
+            pc += step;
+        }
+
+        int exSlot = Math.max(maxLocals, initialLocals);
+        if (exSlot >= MAX_U2) {
+            return null;
+        }
+        int handlerLen = exSlot <= 255 ? 9 : 13;
+        if (codeLen > MAX_U2 - handlerLen) {
+            return null;
+        }
+        int exPos = codeOff + codeLen;
+        if (exPos + 2 > body + bodyLen) {
+            return null;
+        }
+        int exCount = readU16(b, exPos);
+        if (exCount >= MAX_U2 || exPos + 2 + exCount * 8 + 2 > body + bodyLen) {
+            return null;
+        }
+        int subPos = exPos + 2 + exCount * 8;
+        int subCount = readU16(b, subPos);
+        int handlerPc = codeLen;
+
+        // Validate existing sub-attributes and locate StackMapTable before mutating CP.
+        int smtAttrOffset = -1;
+        int smtAttrLen = -1;
+        int smtLastPc = -2;
+        int smtOrigCount = 0;
+        int scan = subPos + 2;
+        int bodyEnd = body + bodyLen;
+        for (int s = 0; s < subCount; s++) {
+            if (scan + 6 > bodyEnd) {
+                return null;
+            }
+            int sNameIdx = readU16(b, scan);
+            int sLen = readU32(b, scan + 2);
+            int sBody = scan + 6;
+            if (sLen < 0 || sLen > bodyEnd - sBody) {
+                return null;
+            }
+            String sName = (sNameIdx > 0 && sNameIdx < cp.origCpCount) ? cp.utf8ByIdx[sNameIdx] : null;
+            if (needStackMap && "StackMapTable".equals(sName)) {
+                if (smtAttrOffset >= 0 || sLen < 2) {
+                    return null;
+                }
+                smtOrigCount = readU16(b, sBody);
+                if (smtOrigCount >= MAX_U2) {
+                    return null;
+                }
+                smtLastPc = inspectStackMapTableForThis(
+                    b, sBody, sLen, thisClassName, cp.classNameByIdx, cp.utf8ByIdx,
+                    initialLocals, handlerPc);
+                if (smtLastPc == -1) {
+                    return null;
+                }
+                smtAttrOffset = scan;
+                smtAttrLen = sLen;
+            }
+            scan = sBody + sLen;
+        }
+        if (scan != bodyEnd) {
+            return null;
+        }
+        if (needStackMap && smtAttrOffset < 0 && subCount >= MAX_U2) {
+            return null;
+        }
+        int frameDelta = smtLastPc == -2 ? handlerPc : (handlerPc - smtLastPc - 1);
+        if (needStackMap && (frameDelta < 0 || frameDelta > MAX_U2)) {
+            return null;
+        }
+
+        int handlerMrIdx = cp.ensureMethodRef(
+            VESSEL_RUNTIME_CLASS,
+            isDoTask ? SECTION_TASK_COMPLETED_METHOD : SECTION_TASK_CANCELLED_METHOD,
+            SECTION_TASK_NOTIFY_DESC);
+        if (handlerMrIdx < 0) {
+            return null;
+        }
+        int returnMrIdx = -1;
+        if (isDoTask && !returnPatchPcs.isEmpty()) {
+            returnMrIdx = cp.ensureMethodRef(
+                VESSEL_RUNTIME_CLASS, SECTION_TASK_RETURN_METHOD, SECTION_TASK_RETURN_DESC);
+            if (returnMrIdx < 0) {
+                return null;
+            }
+        }
+        int throwableClsIdx = -1;
+        int smtUtfIdx = -1;
+        if (needStackMap) {
+            throwableClsIdx = cp.ensureClass(JAVA_LANG_THROWABLE);
+            if (throwableClsIdx < 0) {
+                return null;
+            }
+            if (smtAttrOffset < 0) {
+                smtUtfIdx = cp.ensureUtf8("StackMapTable");
+                if (smtUtfIdx < 0) {
+                    return null;
+                }
+            }
+        }
+
+        byte[] patchedCode = new byte[codeLen];
+        System.arraycopy(b, codeOff, patchedCode, 0, codeLen);
+        if (returnPatchPcs != null) {
+            for (int i = 0; i < returnPatchPcs.size(); i++) {
+                int rpc = returnPatchPcs.get(i).intValue();
+                patchedCode[rpc + 1] = (byte) ((returnMrIdx >>> 8) & 0xFF);
+                patchedCode[rpc + 2] = (byte) (returnMrIdx & 0xFF);
+            }
+        }
+
+        byte[] handler;
+        if (exSlot <= 255) {
+            handler = new byte[] {
+                (byte) 0x3A, (byte) exSlot,
+                (byte) 0x2A,
+                (byte) 0xB8, (byte) ((handlerMrIdx >>> 8) & 0xFF), (byte) (handlerMrIdx & 0xFF),
+                (byte) 0x19, (byte) exSlot,
+                (byte) 0xBF
+            };
+        } else {
+            handler = new byte[] {
+                (byte) 0xC4, (byte) 0x3A, (byte) ((exSlot >>> 8) & 0xFF), (byte) (exSlot & 0xFF),
+                (byte) 0x2A,
+                (byte) 0xB8, (byte) ((handlerMrIdx >>> 8) & 0xFF), (byte) (handlerMrIdx & 0xFF),
+                (byte) 0xC4, (byte) 0x19, (byte) ((exSlot >>> 8) & 0xFF), (byte) (exSlot & 0xFF),
+                (byte) 0xBF
+            };
+        }
+
+        // full_frame (1 + 2 + 2 + 3 + 2 + 3 = 13 B): locals=[this], stack=[Throwable].
+        java.io.ByteArrayOutputStream out =
+            new java.io.ByteArrayOutputStream(bodyLen + handler.length + 32);
+        writeU16(out, Math.max(maxStack, 1));
+        writeU16(out, exSlot + 1);
+        writeU32(out, codeLen + handler.length);
+        out.write(patchedCode, 0, codeLen);
+        out.write(handler, 0, handler.length);
+
+        writeU16(out, exCount + 1);
+        if (exCount > 0) {
+            out.write(b, exPos + 2, exCount * 8);
+        }
+        writeU16(out, tryStart);
+        writeU16(out, codeLen);
+        writeU16(out, handlerPc);
+        writeU16(out, 0);
+
+        boolean appendNewSmt = needStackMap && smtAttrOffset < 0;
+        writeU16(out, subCount + (appendNewSmt ? 1 : 0));
+        scan = subPos + 2;
+        for (int s = 0; s < subCount; s++) {
+            int sLen = readU32(b, scan + 2);
+            if (scan == smtAttrOffset) {
+                writeU16(out, readU16(b, scan));
+                writeU32(out, smtAttrLen + 13);
+                writeU16(out, smtOrigCount + 1);
+                if (smtAttrLen > 2) {
+                    out.write(b, scan + 8, smtAttrLen - 2);
+                }
+                writeFullCatchThisFrame(out, frameDelta, thisClassIdx, throwableClsIdx);
+            } else {
+                out.write(b, scan, 6 + sLen);
+            }
+            scan += 6 + sLen;
+        }
+        if (appendNewSmt) {
+            writeU16(out, smtUtfIdx);
+            writeU32(out, 15);
+            writeU16(out, 1);
+            writeFullCatchThisFrame(out, frameDelta, thisClassIdx, throwableClsIdx);
+        }
+        return out.toByteArray();
+    }
+
+    private static void writeFullCatchThisFrame(
+        java.io.ByteArrayOutputStream out,
+        int offsetDelta,
+        int thisClassIdx,
+        int throwableClsIdx
+    ) {
+        out.write(255);
+        writeU16(out, offsetDelta);
+        writeU16(out, 1);
+        out.write(7);
+        writeU16(out, thisClassIdx);
+        writeU16(out, 1);
+        out.write(7);
+        writeU16(out, throwableClsIdx);
+    }
+
+    private static int inspectStackMapTableForThis(
+        byte[] b,
+        int aBody,
+        int aLen,
+        String thisClassName,
+        int[] classNameByIdx,
+        String[] utf8ByIdx,
+        int initialLocals,
+        int handlerPc
+    ) {
+        if (aLen < 2) {
+            return -1;
+        }
+        int end = aBody + aLen;
+        int n = readU16(b, aBody);
+        if (n == 0) {
+            return aLen == 2 ? -2 : -1;
+        }
+        int p = aBody + 2;
+        int curOffset = -1;
+        int numLocals = initialLocals;
+        for (int i = 0; i < n; i++) {
+            if (p >= end) {
+                return -1;
+            }
+            int tag = b[p++] & 0xFF;
+            int delta;
+            if (tag <= 63) {
+                delta = tag;
+            } else if (tag <= 127) {
+                delta = tag - 64;
+                p = skipVerificationTypeChecked(b, p, end);
+                if (p < 0) {
+                    return -1;
+                }
+            } else if (tag == 247) {
+                if (end - p < 2) {
+                    return -1;
+                }
+                delta = readU16(b, p);
+                p += 2;
+                p = skipVerificationTypeChecked(b, p, end);
+                if (p < 0) {
+                    return -1;
+                }
+            } else if (tag >= 248 && tag <= 250) {
+                if (end - p < 2) {
+                    return -1;
+                }
+                delta = readU16(b, p);
+                p += 2;
+                numLocals -= (251 - tag);
+                if (numLocals < 1) {
+                    return -1;
+                }
+            } else if (tag == 251) {
+                if (end - p < 2) {
+                    return -1;
+                }
+                delta = readU16(b, p);
+                p += 2;
+            } else if (tag >= 252 && tag <= 254) {
+                if (end - p < 2) {
+                    return -1;
+                }
+                delta = readU16(b, p);
+                p += 2;
+                int k = tag - 251;
+                for (int j = 0; j < k; j++) {
+                    p = skipVerificationTypeChecked(b, p, end);
+                    if (p < 0) {
+                        return -1;
+                    }
+                }
+                numLocals += k;
+            } else if (tag == 255) {
+                if (end - p < 4) {
+                    return -1;
+                }
+                delta = readU16(b, p);
+                int nl = readU16(b, p + 2);
+                p += 4;
+                if (nl < 1 || end - p < 3 || (b[p] & 0xFF) != 7) {
+                    return -1;
+                }
+                int loc0Cls = readU16(b, p + 1);
+                if (!thisClassName.equals(cpClassName(loc0Cls, classNameByIdx, utf8ByIdx))) {
+                    return -1;
+                }
+                p += 3;
+                for (int j = 1; j < nl; j++) {
+                    p = skipVerificationTypeChecked(b, p, end);
+                    if (p < 0) {
+                        return -1;
+                    }
+                }
+                if (end - p < 2) {
+                    return -1;
+                }
+                int ns = readU16(b, p);
+                p += 2;
+                for (int j = 0; j < ns; j++) {
+                    p = skipVerificationTypeChecked(b, p, end);
+                    if (p < 0) {
+                        return -1;
+                    }
+                }
+                numLocals = nl;
+            } else {
+                return -1;
+            }
+            curOffset = (i == 0) ? delta : (curOffset + delta + 1);
+            if (curOffset < 0 || curOffset >= handlerPc) {
+                return -1;
+            }
+        }
+        return p == end ? curOffset : -1;
+    }
+
+    private static int skipVerificationTypeChecked(byte[] b, int p, int end) {
+        if (p >= end) {
+            return -1;
+        }
+        int vt = b[p++] & 0xFF;
+        if (vt <= 6) {
+            return p;
+        }
+        if (vt == 7 || vt == 8) {
+            return (end - p >= 2) ? (p + 2) : -1;
+        }
+        return -1;
     }
 
     /**
@@ -4198,6 +5321,14 @@ public final class Mc21PatchPlan {
                     null, null, shadeName, shadeDesc);
                 auxByRt.put(clientShade.runtimeOwner(), clientShade);
                 auxByMj.put(clientShade.mojangOwner(), clientShade);
+            }
+            if (!dedicatedServer) {
+                ClassPlan rebuildTask = resolveRebuildTaskPlan(symbols);
+                if (rebuildTask != null && !byRt.containsKey(rebuildTask.runtimeOwner())
+                    && !auxByRt.containsKey(rebuildTask.runtimeOwner())) {
+                    auxByRt.put(rebuildTask.runtimeOwner(), rebuildTask);
+                    auxByMj.put(rebuildTask.mojangOwner(), rebuildTask);
+                }
             }
             return new Mc21PatchPlan(
                 headless, dedicatedServer, byRt, byMj, auxByRt, auxByMj, unresolvedReq, unresolvedOpt, totalHooks);
