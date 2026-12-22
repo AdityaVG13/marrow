@@ -4,14 +4,20 @@ import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ProxyBlockFactory.ClassWriter8;
 import com.marrow.hostcore.ProxyBlockFactory.CodeBuilder8;
 import com.marrow.hostcore.ProxyBlockFactory.Label;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.marrow.hostcore.ProxyBlockFactory.FIELD_DEF_ID;
 import static com.marrow.hostcore.ProxyBlockFactory.GENERATED_PACKAGE;
@@ -63,14 +69,47 @@ public final class ProxyItemFactory {
     public static final String ATTR_KNOCKBACK_RESISTANCE = "knockback_resistance";
 
     private static final String INTERNAL_ITEM_FACTORY = "com/marrow/hostcore/ProxyItemFactory";
+    private static final String MOJANG_WORLD_17 = "net/minecraft/world/World";
+    private static final String MOJANG_LEVEL = "net/minecraft/world/level/Level";
+    private static final String MOJANG_USE_ON_CONTEXT = "net/minecraft/world/item/context/UseOnContext";
+    private static final MethodType MT_IS_CLIENT = MethodType.methodType(boolean.class, Object.class);
+    private static final MethodType MT_GET_LEVEL = MethodType.methodType(Object.class, Object.class);
+    private static final MethodHandle NO_HANDLE = MethodHandles.constant(Object.class, null);
     private static final String[] ARMOR_SLOT_NAMES = { null, "HEAD", "CHEST", "LEGS", "FEET" };
     private static final String[] ARMOR_SUFFIXES = { "_helmet", "_chestplate", "_leggings", "_boots" };
     private static final String[] RARITY_NAMES = { "COMMON", "UNCOMMON", "RARE", "EPIC" };
 
     private static final ConcurrentHashMap<Integer, ItemDef88> ITEM_DEFS =
             new ConcurrentHashMap<Integer, ItemDef88>();
+    private static final ConcurrentHashMap<Integer, SymbolTable> SYMBOLS_BY_VERSION =
+            new ConcurrentHashMap<Integer, SymbolTable>();
+    private static final AtomicInteger SYMBOLS_GEN = new AtomicInteger(1);
+    private static final ClassValue<ConcurrentHashMap<Integer, CachedHandle>> CLIENT_SIDE_HANDLES =
+            new ClassValue<ConcurrentHashMap<Integer, CachedHandle>>() {
+                @Override
+                protected ConcurrentHashMap<Integer, CachedHandle> computeValue(Class<?> type) {
+                    return new ConcurrentHashMap<Integer, CachedHandle>();
+                }
+            };
+    private static final ClassValue<ConcurrentHashMap<Integer, CachedHandle>> CONTEXT_LEVEL_HANDLES =
+            new ClassValue<ConcurrentHashMap<Integer, CachedHandle>>() {
+                @Override
+                protected ConcurrentHashMap<Integer, CachedHandle> computeValue(Class<?> type) {
+                    return new ConcurrentHashMap<Integer, CachedHandle>();
+                }
+            };
     private static volatile EnergyProvider energyProvider;
     private static volatile ItemActionHandler itemActionHandler;
+
+    private static final class CachedHandle {
+        final int generation;
+        final MethodHandle handle;
+
+        CachedHandle(int generation, MethodHandle handle) {
+            this.generation = generation;
+            this.handle = handle;
+        }
+    }
 
     private ProxyItemFactory() {}
 
@@ -96,6 +135,9 @@ public final class ProxyItemFactory {
 
     /** Generates {@code ProxyItem_<ver>} resolving symbols through {@code symbols}. */
     public static byte[] generate(int mcCode, SymbolTable symbols) {
+        if (symbols != null) {
+            setSymbols(mcCode, symbols);
+        }
         return generate(ItemSpec.builder(mcCode).symbols(ItemSymbols.forVersion(mcCode, symbols)).build());
     }
 
@@ -130,6 +172,9 @@ public final class ProxyItemFactory {
 
     /** Generates {@code ProxyBlockItem_<ver>} extending {@code BlockItem} / {@code ItemBlock}. */
     public static byte[] generateBlockItem(int mcCode, SymbolTable symbols) {
+        if (symbols != null) {
+            setSymbols(mcCode, symbols);
+        }
         return generate(ItemSpec.builder(mcCode)
                 .kind(ItemKind.BLOCK_ITEM)
                 .className(defaultBlockItemClassName(mcCode))
@@ -143,6 +188,9 @@ public final class ProxyItemFactory {
      * {@code Item} subclass meant to be configured with {@code DataComponents.EQUIPPABLE}.
      */
     public static byte[] generateArmorItem(int mcCode, SymbolTable symbols) {
+        if (symbols != null) {
+            setSymbols(mcCode, symbols);
+        }
         return generate(ItemSpec.builder(mcCode)
                 .kind(ItemKind.ARMOR)
                 .className(mcCode == MC_26_1_2 ? defaultClassName(mcCode) : defaultArmorClassName(mcCode))
@@ -785,9 +833,25 @@ public final class ProxyItemFactory {
         itemActionHandler = handler;
     }
 
+    /**
+     * Installs or clears the {@link SymbolTable} used to bind logical-side ({@code isClientSide} /
+     * {@code isRemote} and {@code UseOnContext.getLevel}) {@link MethodHandle} lookups for {@code mcCode}.
+     */
+    public static void setSymbols(int mcCode, SymbolTable symbols) {
+        Integer key = Integer.valueOf(mcCode);
+        if (symbols == null) {
+            SYMBOLS_BY_VERSION.remove(key);
+        } else {
+            SYMBOLS_BY_VERSION.put(key, symbols);
+        }
+        SYMBOLS_GEN.incrementAndGet();
+    }
+
     /** Clears all mutable item registries and callbacks (intended for unit tests). */
     public static void resetRuntimeStateForTest() {
         ITEM_DEFS.clear();
+        SYMBOLS_BY_VERSION.clear();
+        SYMBOLS_GEN.incrementAndGet();
         energyProvider = null;
         itemActionHandler = null;
     }
@@ -857,9 +921,36 @@ public final class ProxyItemFactory {
         return def.armorToughness;
     }
 
+    /**
+     * Returns {@code true} when {@code level} represents a logical client world ({@code Level.isClientSide}
+     * on 1.21.1/26.1.2 or {@code World.isRemote} on 1.7.10), using a cached {@link SymbolTable}-bound
+     * {@link MethodHandle}. Returns {@code false} when {@code level} is {@code null} or exposes no side flag.
+     */
+    public static boolean isClientSide(Object level, int tag) {
+        if (level == null) {
+            return false;
+        }
+        MethodHandle mh = lookupClientSideHandle(level.getClass(), tag);
+        if (mh == NO_HANDLE) {
+            return false;
+        }
+        try {
+            return (boolean) mh.invokeExact(level);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn("isClientSide", t);
+            return false;
+        }
+    }
+
     /** Trampoline invoked by 1.21.1 / 26.1.2 {@code Item.use}. */
     public static Object dispatchItemUse(
             int defId, Object level, Object player, Object hand, int tag, Class<?> expectedType) {
+        if (isClientSide(level, tag)) {
+            return null;
+        }
         Object stack = readHeldStack(player, hand, tag);
         int flags = invokeItemAction(defId, ACTION_USE, level, player, hand, stack, null, 0, 0, 0, -1, tag);
         if ((flags & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT)) == 0) {
@@ -875,7 +966,11 @@ public final class ProxyItemFactory {
 
     /** Trampoline invoked by 1.21.1 / 26.1.2 {@code Item.useOn}. */
     public static Object dispatchItemUseOn(int defId, Object useOnContext, int tag, Class<?> expectedType) {
-        int flags = invokeItemAction(defId, ACTION_USE_ON, null, null, null, null, useOnContext, 0, 0, 0, -1, tag);
+        Object level = resolveContextLevel(useOnContext, tag);
+        if (isClientSide(level, tag)) {
+            return null;
+        }
+        int flags = invokeItemAction(defId, ACTION_USE_ON, level, null, null, null, useOnContext, 0, 0, 0, -1, tag);
         if ((flags & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT)) == 0) {
             return null;
         }
@@ -886,6 +981,9 @@ public final class ProxyItemFactory {
 
     /** Trampoline invoked by 1.7.10 {@code Item.onItemRightClick}. */
     public static boolean dispatchItemUse17(int defId, Object stack, Object world, Object player) {
+        if (isClientSide(world, MC_1_7_10)) {
+            return false;
+        }
         int flags = invokeItemAction(defId, ACTION_USE, world, player, null, stack, null, 0, 0, 0, -1, MC_1_7_10);
         return MarrowBridge.isInteractCancelled(flags);
     }
@@ -893,8 +991,236 @@ public final class ProxyItemFactory {
     /** Trampoline invoked by 1.7.10 {@code Item.onItemUse}. */
     public static boolean dispatchItemUseOn17(
             int defId, Object stack, Object player, Object world, int x, int y, int z, int side) {
+        if (isClientSide(world, MC_1_7_10)) {
+            return false;
+        }
         int flags = invokeItemAction(defId, ACTION_USE_ON, world, player, null, stack, null, x, y, z, side, MC_1_7_10);
         return MarrowBridge.isInteractCancelled(flags);
+    }
+
+    private static Object resolveContextLevel(Object useOnContext, int tag) {
+        if (useOnContext == null) {
+            return null;
+        }
+        MethodHandle mh = lookupContextLevelHandle(useOnContext.getClass(), tag);
+        if (mh == NO_HANDLE) {
+            return null;
+        }
+        try {
+            return mh.invokeExact(useOnContext);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn("resolveContextLevel", t);
+            return null;
+        }
+    }
+
+    private static MethodHandle lookupClientSideHandle(Class<?> levelCls, int tag) {
+        int gen = SYMBOLS_GEN.get();
+        Integer key = Integer.valueOf(tag);
+        ConcurrentHashMap<Integer, CachedHandle> perTag = CLIENT_SIDE_HANDLES.get(levelCls);
+        CachedHandle cached = perTag.get(key);
+        if (cached != null && cached.generation == gen) {
+            return cached.handle;
+        }
+        MethodHandle resolved = bindClientSideHandle(levelCls, tag, SYMBOLS_BY_VERSION.get(key));
+        MethodHandle toStore = resolved != null ? resolved : NO_HANDLE;
+        perTag.put(key, new CachedHandle(gen, toStore));
+        return toStore;
+    }
+
+    private static MethodHandle lookupContextLevelHandle(Class<?> ctxCls, int tag) {
+        int gen = SYMBOLS_GEN.get();
+        Integer key = Integer.valueOf(tag);
+        ConcurrentHashMap<Integer, CachedHandle> perTag = CONTEXT_LEVEL_HANDLES.get(ctxCls);
+        CachedHandle cached = perTag.get(key);
+        if (cached != null && cached.generation == gen) {
+            return cached.handle;
+        }
+        MethodHandle resolved = bindContextLevelHandle(ctxCls, tag, SYMBOLS_BY_VERSION.get(key));
+        MethodHandle toStore = resolved != null ? resolved : NO_HANDLE;
+        perTag.put(key, new CachedHandle(gen, toStore));
+        return toStore;
+    }
+
+    private static MethodHandle bindClientSideHandle(Class<?> levelCls, int tag, SymbolTable st) {
+        boolean strictMapped = (st != null && !st.isIdentityMode());
+        if (tag == MC_1_7_10) {
+            Class<?> owner = resolveMappedSuper(levelCls, st, MOJANG_WORLD_17, "ahb");
+            Class<?> target = owner != null ? owner : levelCls;
+            String mappedField = findFieldName(st, MOJANG_WORLD_17, "isRemote");
+            if (mappedField != null) {
+                MethodHandle mh = bindBooleanFieldGetter(target, mappedField);
+                if (mh != null || (strictMapped && owner != null)) {
+                    return mh;
+                }
+            }
+            MethodHandle mh = bindBooleanFieldGetter(target, "E");
+            return mh != null ? mh : bindBooleanFieldGetter(target, "isRemote");
+        }
+        boolean is121 = (tag == MC_1_21_1);
+        Class<?> owner = resolveMappedSuper(levelCls, st, MOJANG_LEVEL, is121 ? "dcw" : MOJANG_LEVEL);
+        Class<?> target = owner != null ? owner : levelCls;
+        String mappedField = findFieldName(st, MOJANG_LEVEL, "isClientSide");
+        String mappedMethod = findMethodName(st, MOJANG_LEVEL, "isClientSide", "()Z");
+        if (is121) {
+            if (mappedField != null) {
+                MethodHandle mh = bindBooleanFieldGetter(target, mappedField);
+                if (mh != null) {
+                    return mh;
+                }
+            } else {
+                MethodHandle mh = bindBooleanFieldGetter(target, "B");
+                if (mh != null) {
+                    return mh;
+                }
+            }
+            if (mappedMethod != null) {
+                MethodHandle mh = bindNoArgMethod(target, mappedMethod, boolean.class, MT_IS_CLIENT);
+                if (mh != null) {
+                    return mh;
+                }
+            }
+            if (strictMapped && owner != null && (mappedField != null || mappedMethod != null)) {
+                return null;
+            }
+            MethodHandle mh = bindBooleanFieldGetter(target, "isClientSide");
+            return mh != null ? mh : bindNoArgMethod(target, "isClientSide", boolean.class, MT_IS_CLIENT);
+        }
+        if (mappedMethod != null) {
+            MethodHandle mh = bindNoArgMethod(target, mappedMethod, boolean.class, MT_IS_CLIENT);
+            if (mh != null) {
+                return mh;
+            }
+        } else {
+            MethodHandle mh = bindNoArgMethod(target, "isClientSide", boolean.class, MT_IS_CLIENT);
+            if (mh != null) {
+                return mh;
+            }
+        }
+        if (mappedField != null) {
+            return bindBooleanFieldGetter(target, mappedField);
+        }
+        return bindBooleanFieldGetter(target, "isClientSide");
+    }
+
+    private static MethodHandle bindContextLevelHandle(Class<?> ctxCls, int tag, SymbolTable st) {
+        boolean is121 = (tag == MC_1_21_1);
+        Class<?> owner = resolveMappedSuper(ctxCls, st, MOJANG_USE_ON_CONTEXT, is121 ? "cyf" : MOJANG_USE_ON_CONTEXT);
+        Class<?> target = owner != null ? owner : ctxCls;
+        String mapped = findMethodName(st, MOJANG_USE_ON_CONTEXT, "getLevel", "()L" + MOJANG_LEVEL + ";");
+        if (mapped != null) {
+            MethodHandle mh = bindNoArgMethod(target, mapped, null, MT_GET_LEVEL);
+            if (mh != null || (st != null && !st.isIdentityMode() && owner != null)) {
+                return mh;
+            }
+        }
+        if (is121) {
+            MethodHandle mh = bindNoArgMethod(target, "q", null, MT_GET_LEVEL);
+            if (mh != null) {
+                return mh;
+            }
+        }
+        return bindNoArgMethod(target, "getLevel", null, MT_GET_LEVEL);
+    }
+
+    private static Class<?> resolveMappedSuper(Class<?> runtimeCls, SymbolTable st, String mojang, String fallback) {
+        String internal = symClass(st, mojang, fallback);
+        if (internal == null || internal.isEmpty()) {
+            return null;
+        }
+        String binary = internal.replace('/', '.');
+        try {
+            Class<?> candidate = Class.forName(binary, false, runtimeCls.getClassLoader());
+            return candidate.isAssignableFrom(runtimeCls) ? candidate : null;
+        } catch (ClassNotFoundException ignoredMissing) {
+            return null;
+        } catch (LinkageError e) {
+            logWarn("resolveMappedSuper(" + binary + ")", e);
+            return null;
+        }
+    }
+
+    private static String findFieldName(SymbolTable st, String owner, String mojang) {
+        if (st == null) {
+            return null;
+        }
+        SymbolTable.Entry e = st.findField(owner, mojang);
+        return (e != null && !e.name().isEmpty()) ? e.name() : null;
+    }
+
+    private static String findMethodName(SymbolTable st, String owner, String mojang, String desc) {
+        if (st == null) {
+            return null;
+        }
+        SymbolTable.Entry e = st.findMethod(owner, mojang, desc);
+        return (e != null && !e.name().isEmpty()) ? e.name() : null;
+    }
+
+    private static MethodHandle bindBooleanFieldGetter(Class<?> target, String name) {
+        Field f = findDeclaredField(target, name);
+        if (f == null || f.getType() != boolean.class || Modifier.isStatic(f.getModifiers())) {
+            return null;
+        }
+        try {
+            if (Modifier.isPublic(f.getModifiers()) && Modifier.isPublic(f.getDeclaringClass().getModifiers())) {
+                return MethodHandles.publicLookup().unreflectGetter(f).asType(MT_IS_CLIENT);
+            }
+            f.setAccessible(true);
+            return MethodHandles.lookup().unreflectGetter(f).asType(MT_IS_CLIENT);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn("bindBooleanFieldGetter(" + target.getName() + "." + name + ")", t);
+            return null;
+        }
+    }
+
+    private static MethodHandle bindNoArgMethod(
+            Class<?> target, String name, Class<?> requiredReturn, MethodType adaptedType) {
+        Method m = findPublicMethod(target, name);
+        if (m == null) {
+            m = findDeclaredMethod(target, name);
+        }
+        if (m == null || Modifier.isStatic(m.getModifiers())) {
+            return null;
+        }
+        Class<?> rt = m.getReturnType();
+        if (requiredReturn != null) {
+            if (rt != requiredReturn) {
+                return null;
+            }
+        } else if (rt == void.class || rt.isPrimitive()) {
+            return null;
+        }
+        try {
+            if (Modifier.isPublic(m.getModifiers()) && Modifier.isPublic(m.getDeclaringClass().getModifiers())) {
+                return MethodHandles.publicLookup().unreflect(m).asType(adaptedType);
+            }
+            m.setAccessible(true);
+            return MethodHandles.lookup().unreflect(m).asType(adaptedType);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn("bindNoArgMethod(" + target.getName() + "." + name + ")", t);
+            return null;
+        }
+    }
+
+    private static Field findDeclaredField(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                return c.getDeclaredField(name);
+            } catch (NoSuchFieldException ignoredMissing) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
     }
 
     private static int invokeItemAction(

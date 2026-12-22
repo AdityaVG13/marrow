@@ -32,6 +32,7 @@ public final class MarrowBridge {
 
     public static volatile ByteBuffer frameView;
     public static volatile Dispatcher dispatcher;
+    public static volatile ExtraDispatcher extraDispatcher;
     public static volatile Hooks17 hooks17;
     public static volatile ErrorSink errorSink;
 
@@ -127,6 +128,34 @@ public final class MarrowBridge {
         }
     }
 
+    /**
+     * Optional callback interface for Minecraft 1.21.1 section-dirty, GUI render, and raw input
+     * hooks, kept separate from {@link Dispatcher} for full Java 8 binary and source compatibility.
+     */
+    public interface ExtraDispatcher {
+        default void onSectionDirty(Object levelRenderer, int sx, int sy, int sz, int versionTag) {}
+
+        default void onGuiRender(Object gui, Object guiGraphics, Object deltaTracker, int versionTag) {}
+
+        default boolean onKey(long window, int key, int scancode, int action, int mods) {
+            return false;
+        }
+
+        default boolean onChar(long window, int codepoint, int mods) {
+            return false;
+        }
+
+        default void onMouseMove(long window, double xpos, double ypos) {}
+
+        default boolean onMouseButton(long window, int button, int action, int mods) {
+            return false;
+        }
+
+        default boolean onScroll(long window, double dx, double dy) {
+            return false;
+        }
+    }
+
     /** Legacy Minecraft 1.7.10 callback interface folded directly into {@link MarrowBridge}. */
     public interface Hooks17 {
         void onReloadResources(Object resourceManager, Object packList);
@@ -160,6 +189,127 @@ public final class MarrowBridge {
     public static void resetErrorsForTest() {
         ERROR_COUNT.set(0L);
         lastError = null;
+    }
+
+    /** Installs or clears the optional {@link ExtraDispatcher} for render and input callbacks. */
+    public static void setExtraDispatcher(ExtraDispatcher listener) {
+        extraDispatcher = listener;
+    }
+
+    /** Bootstrap delegate for {@code LevelRenderer.setSectionDirty(int, int, int)}. */
+    public static void onSectionDirty(Object levelRenderer, int sx, int sy, int sz, int versionTag) {
+        ExtraDispatcher d = extraDispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onSectionDirty(levelRenderer, sx, sy, sz, versionTag);
+        } catch (Throwable t) {
+            reportError("onSectionDirty", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Bootstrap delegate for {@code Gui.render(GuiGraphics, DeltaTracker)}. */
+    public static void onGuiRender(Object gui, Object guiGraphics, Object deltaTracker, int versionTag) {
+        ExtraDispatcher d = extraDispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onGuiRender(gui, guiGraphics, deltaTracker, versionTag);
+        } catch (Throwable t) {
+            reportError("onGuiRender", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Bootstrap head-veto delegate for {@code KeyboardHandler.keyPress(long, int, int, int, int)}. */
+    public static boolean onKey(long window, int key, int scancode, int action, int mods) {
+        ExtraDispatcher d = extraDispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onKey(window, key, scancode, action, mods);
+        } catch (Throwable t) {
+            reportError("onKey", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    /** Bootstrap head-veto delegate for {@code KeyboardHandler.charTyped(long, int, int)}. */
+    public static boolean onChar(long window, int codepoint, int mods) {
+        ExtraDispatcher d = extraDispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onChar(window, codepoint, mods);
+        } catch (Throwable t) {
+            reportError("onChar", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    /** Bootstrap delegate for {@code MouseHandler.onMove(long, double, double)}. */
+    public static void onMouseMove(long window, double xpos, double ypos) {
+        ExtraDispatcher d = extraDispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onMouseMove(window, xpos, ypos);
+        } catch (Throwable t) {
+            reportError("onMouseMove", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Bootstrap head-veto delegate for {@code MouseHandler.onPress(long, int, int, int)}. */
+    public static boolean onMouseButton(long window, int button, int action, int mods) {
+        ExtraDispatcher d = extraDispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onMouseButton(window, button, action, mods);
+        } catch (Throwable t) {
+            reportError("onMouseButton", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    /** Bootstrap head-veto delegate for {@code MouseHandler.onScroll(long, double, double)}. */
+    public static boolean onScroll(long window, double dx, double dy) {
+        ExtraDispatcher d = extraDispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onScroll(window, dx, dy);
+        } catch (Throwable t) {
+            reportError("onScroll", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
     }
 
     public static int onHook(long hookBit) {

@@ -4,6 +4,7 @@ import com.marrow.bridge.MarrowBridge;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
@@ -20,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -129,8 +131,10 @@ public final class ProxyBlockFactory {
             new ConcurrentHashMap<Integer, BlockStateSpec>();
     private static final ConcurrentHashMap<Integer, Boolean> ANALOG_SIGNALS =
             new ConcurrentHashMap<Integer, Boolean>();
-    private static final ConcurrentHashMap<String, Class<?>> ENUM_CACHE =
-            new ConcurrentHashMap<String, Class<?>>();
+    // Scoped by defining parent ClassLoader with WeakReference values so generated child loaders
+    // never retain their parent loader and distinct loaders never share StringRepresentable enums.
+    private static final Map<ClassLoader, ConcurrentHashMap<String, WeakReference<Class<?>>>> ENUM_CACHE =
+            new WeakHashMap<ClassLoader, ConcurrentHashMap<String, WeakReference<Class<?>>>>();
     private static final ConcurrentHashMap<Long, Object> SHAPE_CACHE =
             new ConcurrentHashMap<Long, Object>();
     private static final AtomicInteger MSH2_GENERATION = new AtomicInteger(1);
@@ -210,15 +214,15 @@ public final class ProxyBlockFactory {
                 ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
         cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL, FIELD_DEF_ID, "I");
 
-        // public <init>()V -> super(); this.marrowDefId = 0;
+        // public <init>()V -> this.marrowDefId = 0; super();
         CodeBuilder8 c0 = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V");
-        c0.aload(0).invokespecial(s.tileEntity17, "<init>", "()V")
-                .aload(0).iconst(0).putfield(self, FIELD_DEF_ID, "I").vreturn().finish();
+        c0.aload(0).iconst(0).putfield(self, FIELD_DEF_ID, "I")
+                .aload(0).invokespecial(s.tileEntity17, "<init>", "()V").vreturn().finish();
 
-        // public <init>(I)V -> super(); this.marrowDefId = defId;
+        // public <init>(I)V -> this.marrowDefId = defId; super();
         CodeBuilder8 c1 = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(I)V");
-        c1.aload(0).invokespecial(s.tileEntity17, "<init>", "()V")
-                .aload(0).iload(1).putfield(self, FIELD_DEF_ID, "I").vreturn().finish();
+        c1.aload(0).iload(1).putfield(self, FIELD_DEF_ID, "I")
+                .aload(0).invokespecial(s.tileEntity17, "<init>", "()V").vreturn().finish();
 
         // public void updateEntity() -> no-op passive tile
         CodeBuilder8 upd = cw.method(ClassWriter8.ACC_PUBLIC, s.mTileUpdate17, "()V");
@@ -470,9 +474,12 @@ public final class ProxyBlockFactory {
         String iirD = "L" + s.itemInteractionResult + ";";
 
         // public <init>(BlockBehaviour$Properties, int)
+        // Assign declared marrowDefId before super.<init> (valid in JVMS 4.10.1.9.putfield on
+        // uninitializedThis for fields of the current class) so vanilla Block.<init> calling
+        // createBlockStateDefinition sees the real defId without requiring beginBlockInit().
         CodeBuilder8 ctor = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + propD + "I)V");
-        ctor.aload(0).aload(1).invokespecial(s.block, "<init>", "(" + propD + ")V")
-                .aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
+        ctor.aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
+                .aload(0).aload(1).invokespecial(s.block, "<init>", "(" + propD + ")V")
                 .vreturn().finish();
 
         // protected void createBlockStateDefinition(StateDefinition$Builder)
@@ -715,11 +722,13 @@ public final class ProxyBlockFactory {
                 .vreturn().finish();
 
         // public <init>(Material, int, boolean, int)
+        // Assign declared proxy fields before super.<init> so 1.7.10 Block.<init> sees the true
+        // marrowOpaque value via isOpaqueCube() when caching opaque and lightOpacity (aji.r).
         cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + matD + "IZI)V")
-                .aload(0).aload(1).invokespecial(s.block, "<init>", "(" + matD + ")V")
                 .aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
                 .aload(0).iload(3).putfield(self, "marrowOpaque", "Z")
                 .aload(0).iload(4).putfield(self, "marrowRenderPass", "I")
+                .aload(0).aload(1).invokespecial(s.block, "<init>", "(" + matD + ")V")
                 .vreturn().finish();
 
         // isOpaqueCube / renderAsNormalBlock / getRenderBlockPass
@@ -1024,7 +1033,11 @@ public final class ProxyBlockFactory {
     // Runtime registration and configuration API
     // -----------------------------------------------------------------------
 
-    /** Sets the thread-local pending {@code defId} visible during {@code Block.<init>}. */
+    /**
+     * Sets an optional thread-local pending {@code defId} override visible during {@code Block.<init>}.
+     * Generated {@code ProxyBlock_*} constructors assign {@code marrowDefId} before calling
+     * {@code super.<init>}, so callers only need this to override {@code defId} explicitly.
+     */
     public static void beginBlockInit(int defId) {
         PENDING_DEF_ID.set(Integer.valueOf(defId));
     }
@@ -1135,7 +1148,9 @@ public final class ProxyBlockFactory {
         PENDING_DEF_ID.remove();
         BLOCK_STATES.clear();
         ANALOG_SIGNALS.clear();
-        ENUM_CACHE.clear();
+        synchronized (ENUM_CACHE) {
+            ENUM_CACHE.clear();
+        }
         SHAPE_CACHE.clear();
         shapeReader = null;
         portStore = null;
@@ -1845,15 +1860,7 @@ public final class ProxyBlockFactory {
                 String srIface = is121 ? "azk" : "net/minecraft/util/StringRepresentable";
                 String srMethod = is121 ? "c" : "getSerializedName";
                 String cacheKey = tag + "|" + def.propertyName + "|" + joinCsv(def.enumValues);
-                Class<?> enumCls = ENUM_CACHE.get(cacheKey);
-                if (enumCls == null) {
-                    long h = Xxh64.hash(cacheKey, 0L);
-                    String ename = GENERATED_PACKAGE + "PropEnum_" + Long.toHexString(h);
-                    byte[] bytes = generateStringRepresentableEnum(ename, srIface, srMethod, def.enumValues);
-                    Class<?> created = defineClass(cl, ename, bytes);
-                    Class<?> prev = ENUM_CACHE.putIfAbsent(cacheKey, created);
-                    enumCls = prev != null ? prev : created;
-                }
+                Class<?> enumCls = getOrDefineEnum(cl, cacheKey, srIface, srMethod, def.enumValues);
                 Class<?> epC = Class.forName(
                         is121 ? "dua" : "net.minecraft.world.level.block.state.properties.EnumProperty", true, cl);
                 return epC.getMethod(is121 ? "a" : "create", String.class, Class.class)
@@ -1863,6 +1870,41 @@ public final class ProxyBlockFactory {
             logWarn("resolveRuntimeProperty(" + def.propertyName + ")", e);
         }
         return null;
+    }
+
+    private static ConcurrentHashMap<String, WeakReference<Class<?>>> enumCacheFor(ClassLoader loader) {
+        ClassLoader key = loader != null ? loader : ProxyBlockFactory.class.getClassLoader();
+        synchronized (ENUM_CACHE) {
+            ConcurrentHashMap<String, WeakReference<Class<?>>> perLoader = ENUM_CACHE.get(key);
+            if (perLoader == null) {
+                perLoader = new ConcurrentHashMap<String, WeakReference<Class<?>>>();
+                ENUM_CACHE.put(key, perLoader);
+            }
+            return perLoader;
+        }
+    }
+
+    private static Class<?> getOrDefineEnum(
+            ClassLoader cl, String cacheKey, String srIface, String srMethod, String[] values) {
+        ConcurrentHashMap<String, WeakReference<Class<?>>> loaderCache = enumCacheFor(cl);
+        WeakReference<Class<?>> existingRef = loaderCache.get(cacheKey);
+        Class<?> existing = existingRef != null ? existingRef.get() : null;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (loaderCache) {
+            existingRef = loaderCache.get(cacheKey);
+            existing = existingRef != null ? existingRef.get() : null;
+            if (existing != null) {
+                return existing;
+            }
+            long h = Xxh64.hash(cacheKey, 0L);
+            String ename = GENERATED_PACKAGE + "PropEnum_" + Long.toHexString(h);
+            byte[] bytes = generateStringRepresentableEnum(ename, srIface, srMethod, values);
+            Class<?> created = defineClass(cl, ename, bytes);
+            loaderCache.put(cacheKey, new WeakReference<Class<?>>(created));
+            return created;
+        }
     }
 
     private static void addPropertiesToBuilder(Object builder, List<Object> props, int tag) {

@@ -3,9 +3,11 @@ package com.marrow.hostcore;
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.PortMirrorContainer.Slot;
 import com.marrow.hostcore.PortMirrorContainer.Store;
+import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
 import com.marrow.hostcore.ProxyBlockFactory.BlockSpec;
 import com.marrow.hostcore.ProxyBlockFactory.BlockStateSpec;
 import com.marrow.hostcore.ProxyBlockFactory.BlockSymbols;
+import com.marrow.hostcore.ProxyBlockFactory.ClassWriter8;
 import com.marrow.hostcore.ProxyBlockFactory.FluidHandler;
 import com.marrow.hostcore.ProxyBlockFactory.PlacementHandler;
 import com.marrow.hostcore.ProxyBlockFactory.PosResolver;
@@ -31,6 +33,7 @@ import com.marrow.hostcore.ProxyItemFactory.ToolSpec;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
@@ -41,6 +44,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -84,6 +88,10 @@ public final class ProxyFactoryTest {
             testItemDef88All88BytesBinding();
             testSyntheticItem26Runtime(verifier);
             testSyntheticItem121And17Runtime(verifier);
+            testMarrowBridgePatchPlanLinkageAndExtraDispatcher();
+            testProxyBlockPreSuperFieldInit(verifier);
+            testItemActionLogicalSideGuard(verifier);
+            testEnumCacheScopedByClassLoader();
         } finally {
             resetAll();
         }
@@ -102,7 +110,9 @@ public final class ProxyFactoryTest {
         ProxyBlockFactory.resetRuntimeStateForTest();
         ProxyItemFactory.resetRuntimeStateForTest();
         MarrowBridge.dispatcher = null;
+        MarrowBridge.extraDispatcher = null;
         MarrowBridge.hooks17 = null;
+        MarrowBridge.errorSink = null;
         MarrowBridge.activeHooksMask = 0L;
         MarrowBridge.clearBlockShapes();
         MarrowBridge.resetErrorsForTest();
@@ -1063,6 +1073,704 @@ public final class ProxyFactoryTest {
     }
 
     // -----------------------------------------------------------------------
+    // 10. MarrowBridge patch-plan linkage & ExtraDispatcher dispatch/error handling
+    // -----------------------------------------------------------------------
+
+    private static void testMarrowBridgePatchPlanLinkageAndExtraDispatcher() {
+        resetAll();
+        Set<String> bridgeMethods = new HashSet<String>();
+        Method[] declared = MarrowBridge.class.getDeclaredMethods();
+        for (int i = 0; i < declared.length; i++) {
+            Method m = declared[i];
+            int mod = m.getModifiers();
+            if (Modifier.isPublic(mod) && Modifier.isStatic(mod)) {
+                bridgeMethods.add(m.getName() + jvmMethodDescriptor(m));
+            }
+        }
+
+        String[] requiredSeven = new String[] {
+            "onSectionDirty(Ljava/lang/Object;IIII)V",
+            "onGuiRender(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)V",
+            "onKey(JIIII)Z",
+            "onChar(JII)Z",
+            "onMouseMove(JDD)V",
+            "onMouseButton(JIII)Z",
+            "onScroll(JDD)Z"
+        };
+        for (int i = 0; i < requiredSeven.length; i++) {
+            check(bridgeMethods.contains(requiredSeven[i]),
+                    "MarrowBridge exposes public static " + requiredSeven[i]);
+        }
+
+        SymbolTable id = SymbolTable.identity(MC_26_1_2);
+        int mc21Refs = 0;
+        int mc17Refs = 0;
+        boolean[] flags = new boolean[] { false, true };
+        for (int hi = 0; hi < flags.length; hi++) {
+            for (int di = 0; di < flags.length; di++) {
+                boolean headless = flags[hi];
+                boolean dedicated = flags[di];
+                Mc21PatchPlan plan21 = Mc21PatchPlan.resolve(id, headless, dedicated, null);
+                check(plan21.totalHooks() > 0, "Mc21PatchPlan resolves hooks (headless=" + headless + ", ded=" + dedicated + ")");
+                check(plan21.unresolvedRequired().isEmpty(), "Mc21PatchPlan has zero unresolved required hooks");
+                check(plan21.unresolvedOptional().isEmpty(), "Mc21PatchPlan has zero unresolved optional hooks");
+                List<Mc21PatchPlan.ClassPlan> cps = plan21.classPlans();
+                for (int ci = 0; ci < cps.size(); ci++) {
+                    List<MethodHook> hooks = cps.get(ci).methodHooks();
+                    for (int ki = 0; ki < hooks.size(); ki++) {
+                        MethodHook h = hooks.get(ki);
+                        if (Mc21PatchPlan.BRIDGE_CLASS.equals(h.targetOwner)) {
+                            String sig = h.targetName + h.targetDesc;
+                            check(bridgeMethods.contains(sig), "Mc21PatchPlan target exists on MarrowBridge: " + sig);
+                            mc21Refs++;
+                        }
+                    }
+                }
+
+                Mc17PatchPlan plan17 = Mc17PatchPlan.resolve(id, headless, dedicated);
+                check(plan17.totalResolvedHooks() > 0, "Mc17PatchPlan resolves hooks (headless=" + headless + ", ded=" + dedicated + ")");
+                check(plan17.requiredUnresolved().isEmpty(), "Mc17PatchPlan has zero unresolved required hooks");
+                check(plan17.optionalUnresolved().isEmpty(), "Mc17PatchPlan has zero unresolved optional hooks");
+                List<Mc17PatchPlan.HookSpec> specs = plan17.allSpecs();
+                for (int si = 0; si < specs.size(); si++) {
+                    MethodHook h = specs.get(si).methodHook;
+                    if (h != null && Mc17PatchPlan.BRIDGE_CLASS.equals(h.targetOwner)) {
+                        String sig = h.targetName + h.targetDesc;
+                        check(bridgeMethods.contains(sig), "Mc17PatchPlan target exists on MarrowBridge: " + sig);
+                        mc17Refs++;
+                    }
+                }
+            }
+        }
+        check(mc21Refs >= 60, "expected >= 60 Mc21PatchPlan MarrowBridge references across modes, got " + mc21Refs);
+        check(mc17Refs >= 40, "expected >= 40 Mc17PatchPlan MarrowBridge references across modes, got " + mc17Refs);
+
+        // Null extraDispatcher: safe no-op returning false with zero errors.
+        MarrowBridge.setExtraDispatcher(null);
+        MarrowBridge.onSectionDirty("lr", 1, 2, 3, MC_1_21_1);
+        MarrowBridge.onGuiRender("gui", "gfx", "dt", MC_1_21_1);
+        check(!MarrowBridge.onKey(1L, 65, 30, 1, 2), "onKey null extraDispatcher -> false");
+        check(!MarrowBridge.onChar(1L, 'A', 2), "onChar null extraDispatcher -> false");
+        MarrowBridge.onMouseMove(1L, 12.5d, 34.5d);
+        check(!MarrowBridge.onMouseButton(1L, 0, 1, 0), "onMouseButton null extraDispatcher -> false");
+        check(!MarrowBridge.onScroll(1L, 0.25d, -1.0d), "onScroll null extraDispatcher -> false");
+        eq(0L, MarrowBridge.errorCount(), "null extraDispatcher emits zero errors");
+
+        // Default ExtraDispatcher interface methods compile and act as no-ops returning false.
+        MarrowBridge.setExtraDispatcher(new MarrowBridge.ExtraDispatcher() {});
+        MarrowBridge.onSectionDirty("lr", 0, 0, 0, MC_1_21_1);
+        MarrowBridge.onGuiRender("gui", "gfx", "dt", MC_1_21_1);
+        check(!MarrowBridge.onKey(1L, 65, 30, 1, 0), "default ExtraDispatcher.onKey -> false");
+        check(!MarrowBridge.onChar(1L, 'B', 0), "default ExtraDispatcher.onChar -> false");
+        MarrowBridge.onMouseMove(1L, 0.0d, 0.0d);
+        check(!MarrowBridge.onMouseButton(1L, 0, 1, 0), "default ExtraDispatcher.onMouseButton -> false");
+        check(!MarrowBridge.onScroll(1L, 0.0d, 1.0d), "default ExtraDispatcher.onScroll -> false");
+
+        // Forwarding with exact arguments even when activeHooksMask == 0.
+        final List<String> calls = new ArrayList<String>();
+        final boolean[] veto = new boolean[] { true };
+        MarrowBridge.activeHooksMask = 0L;
+        MarrowBridge.setExtraDispatcher(new MarrowBridge.ExtraDispatcher() {
+            @Override
+            public void onSectionDirty(Object lr, int sx, int sy, int sz, int tag) {
+                calls.add("dirty:" + lr + ":" + sx + "," + sy + "," + sz + ":" + tag);
+            }
+            @Override
+            public void onGuiRender(Object gui, Object gfx, Object dt, int tag) {
+                calls.add("gui:" + gui + ":" + gfx + ":" + dt + ":" + tag);
+            }
+            @Override
+            public boolean onKey(long w, int k, int sc, int a, int m) {
+                calls.add("key:" + w + ":" + k + ":" + sc + ":" + a + ":" + m);
+                return veto[0];
+            }
+            @Override
+            public boolean onChar(long w, int cp, int m) {
+                calls.add("char:" + w + ":" + cp + ":" + m);
+                return veto[0];
+            }
+            @Override
+            public void onMouseMove(long w, double x, double y) {
+                calls.add("move:" + w + ":" + x + ":" + y);
+            }
+            @Override
+            public boolean onMouseButton(long w, int b, int a, int m) {
+                calls.add("btn:" + w + ":" + b + ":" + a + ":" + m);
+                return veto[0];
+            }
+            @Override
+            public boolean onScroll(long w, double dx, double dy) {
+                calls.add("scroll:" + w + ":" + dx + ":" + dy);
+                return veto[0];
+            }
+        });
+        MarrowBridge.onSectionDirty("LR", 3, -1, 5, MC_1_21_1);
+        MarrowBridge.onGuiRender("G", "X", "D", MC_1_21_1);
+        check(MarrowBridge.onKey(99L, 256, 1, 1, 4), "onKey forwards true");
+        veto[0] = false;
+        check(!MarrowBridge.onChar(99L, 66, 1), "onChar forwards false");
+        MarrowBridge.onMouseMove(99L, 10.5d, 20.5d);
+        veto[0] = true;
+        check(MarrowBridge.onMouseButton(99L, 1, 1, 2), "onMouseButton forwards true");
+        check(MarrowBridge.onScroll(99L, 0.5d, -2.5d), "onScroll forwards true");
+        eq(7, calls.size(), "all 7 ExtraDispatcher callbacks received");
+        eq("dirty:LR:3,-1,5:" + MC_1_21_1, calls.get(0), "onSectionDirty args");
+        eq("gui:G:X:D:" + MC_1_21_1, calls.get(1), "onGuiRender args");
+        eq("key:99:256:1:1:4", calls.get(2), "onKey args");
+        eq("char:99:66:1", calls.get(3), "onChar args");
+        eq("move:99:10.5:20.5", calls.get(4), "onMouseMove args");
+        eq("btn:99:1:1:2", calls.get(5), "onMouseButton args");
+        eq("scroll:99:0.5:-2.5", calls.get(6), "onScroll args");
+
+        // Error reporting and VirtualMachineError rethrow across all 7 delegates.
+        final List<String> errHooks = new ArrayList<String>();
+        MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+            @Override
+            public void onHookError(String hook, Throwable error) {
+                errHooks.add(hook + ":" + error.getClass().getSimpleName());
+            }
+        };
+        final Throwable[] toThrow = new Throwable[1];
+        MarrowBridge.setExtraDispatcher(new MarrowBridge.ExtraDispatcher() {
+            private RuntimeException boom() {
+                if (toThrow[0] instanceof RuntimeException) throw (RuntimeException) toThrow[0];
+                if (toThrow[0] instanceof Error) throw (Error) toThrow[0];
+                throw new RuntimeException(toThrow[0]);
+            }
+            @Override public void onSectionDirty(Object lr, int sx, int sy, int sz, int tag) { throw boom(); }
+            @Override public void onGuiRender(Object gui, Object gfx, Object dt, int tag) { throw boom(); }
+            @Override public boolean onKey(long w, int k, int sc, int a, int m) { throw boom(); }
+            @Override public boolean onChar(long w, int cp, int m) { throw boom(); }
+            @Override public void onMouseMove(long w, double x, double y) { throw boom(); }
+            @Override public boolean onMouseButton(long w, int b, int a, int m) { throw boom(); }
+            @Override public boolean onScroll(long w, double dx, double dy) { throw boom(); }
+        });
+        toThrow[0] = new IllegalStateException("expected-test-failure");
+        MarrowBridge.onSectionDirty(null, 0, 0, 0, MC_1_21_1);
+        MarrowBridge.onGuiRender(null, null, null, MC_1_21_1);
+        check(!MarrowBridge.onKey(1L, 0, 0, 0, 0), "onKey returns false on exception");
+        check(!MarrowBridge.onChar(1L, 0, 0), "onChar returns false on exception");
+        MarrowBridge.onMouseMove(1L, 0d, 0d);
+        check(!MarrowBridge.onMouseButton(1L, 0, 0, 0), "onMouseButton returns false on exception");
+        check(!MarrowBridge.onScroll(1L, 0d, 0d), "onScroll returns false on exception");
+        eq(7L, MarrowBridge.errorCount(), "7 non-fatal hook errors counted");
+        eq(7, errHooks.size(), "7 non-fatal hook errors sent to errorSink");
+
+        toThrow[0] = new UnknownError("expected-vme");
+        int vmeCaught = 0;
+        for (int i = 0; i < 7; i++) {
+            try {
+                switch (i) {
+                    case 0: MarrowBridge.onSectionDirty(null, 0, 0, 0, MC_1_21_1); break;
+                    case 1: MarrowBridge.onGuiRender(null, null, null, MC_1_21_1); break;
+                    case 2: MarrowBridge.onKey(1L, 0, 0, 0, 0); break;
+                    case 3: MarrowBridge.onChar(1L, 0, 0); break;
+                    case 4: MarrowBridge.onMouseMove(1L, 0d, 0d); break;
+                    case 5: MarrowBridge.onMouseButton(1L, 0, 0, 0); break;
+                    default: MarrowBridge.onScroll(1L, 0d, 0d); break;
+                }
+            } catch (VirtualMachineError e) {
+                vmeCaught++;
+            }
+        }
+        eq(7, vmeCaught, "all 7 ExtraDispatcher delegates rethrow VirtualMachineError");
+        eq(14, errHooks.size(), "VirtualMachineError also reported to errorSink before rethrow");
+    }
+
+    private static String jvmMethodDescriptor(Method m) {
+        StringBuilder sb = new StringBuilder("(");
+        Class<?>[] pt = m.getParameterTypes();
+        for (int i = 0; i < pt.length; i++) {
+            appendJvmType(sb, pt[i]);
+        }
+        sb.append(')');
+        appendJvmType(sb, m.getReturnType());
+        return sb.toString();
+    }
+
+    private static void appendJvmType(StringBuilder sb, Class<?> c) {
+        if (c == void.class) sb.append('V');
+        else if (c == boolean.class) sb.append('Z');
+        else if (c == byte.class) sb.append('B');
+        else if (c == char.class) sb.append('C');
+        else if (c == short.class) sb.append('S');
+        else if (c == int.class) sb.append('I');
+        else if (c == long.class) sb.append('J');
+        else if (c == float.class) sb.append('F');
+        else if (c == double.class) sb.append('D');
+        else if (c.isArray()) sb.append(c.getName().replace('.', '/'));
+        else sb.append('L').append(c.getName().replace('.', '/')).append(';');
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. Pre-super field initialization in generated ProxyBlock_* constructors
+    // -----------------------------------------------------------------------
+
+    private static void testProxyBlockPreSuperFieldInit(Verifier24 verifier) throws Exception {
+        resetAll();
+        ProxyBlockFactory.setPropertyResolver(new PropertyResolver() {
+            @Override
+            public Object resolve(StatePropDef def, int versionTag) {
+                return new FakeProperty(def.propertyName, def.kind);
+            }
+        });
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(17, ProxyBlockFactory.STATE_LIT, 0, null));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(23, ProxyBlockFactory.STATE_POWERED, 0, null));
+
+        // 26.1.2: construct WITHOUT beginBlockInit(); createBlockStateDefinition must see marrowDefId == 17.
+        byte[] b26 = ProxyBlockFactory.generate(BlockSpec.builder(MC_26_1_2)
+                .className("com/marrow/generated/PreSuperBlock_26")
+                .symbols(syntheticBlockSymbols(MC_26_1_2))
+                .build());
+        verify(verifier, "PreSuperBlock_26", b26);
+        Class<?> c26 = ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.PreSuperBlock_26", b26);
+        FakeBlock blk17 = (FakeBlock) c26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(17));
+        check(blk17.recordedProps.contains("lit"), "26.1.2 pre-super marrowDefId 17 populates lit without beginBlockInit");
+        eq(1, blk17.recordedProps.size(), "26.1.2 pre-super marrowDefId 17 has exact 1 prop");
+        FakeBlock blk0 = (FakeBlock) c26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(0));
+        eq(0, blk0.recordedProps.size(), "26.1.2 pre-super marrowDefId 0 does not inherit def 17 props");
+
+        // Explicit beginBlockInit override remains compatible.
+        ProxyBlockFactory.beginBlockInit(23);
+        FakeBlock blkOverride;
+        try {
+            blkOverride = (FakeBlock) c26.getConstructor(FakeBlockProps.class, int.class)
+                    .newInstance(new FakeBlockProps(), Integer.valueOf(0));
+        } finally {
+            ProxyBlockFactory.endBlockInit();
+        }
+        check(blkOverride.recordedProps.contains("powered"), "explicit beginBlockInit override still works");
+
+        // 1.21.1: construct WITHOUT beginBlockInit(); createBlockStateDefinition (a) must see marrowDefId == 23.
+        byte[] b121 = ProxyBlockFactory.generate(BlockSpec.builder(MC_1_21_1)
+                .className("com/marrow/generated/PreSuperBlock_121")
+                .symbols(syntheticBlockSymbols(MC_1_21_1))
+                .build());
+        verify(verifier, "PreSuperBlock_121", b121);
+        Class<?> c121 = ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.PreSuperBlock_121", b121);
+        FakeBlock121 blk23 = (FakeBlock121) c121.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(23));
+        check(blk23.recordedProps.contains("powered"), "1.21.1 pre-super marrowDefId 23 populates powered without beginBlockInit");
+        eq(1, blk23.recordedProps.size(), "1.21.1 pre-super marrowDefId 23 has exact 1 prop");
+
+        // 1.7.10: super.<init> calls isOpaqueCube() (c), renderAsNormalBlock() (d), getRenderBlockPass() (w).
+        BlockSymbols syms17 = BlockSymbols.forVersion(MC_1_7_10, null).toBuilder()
+                .block(FakeBlock17.class.getName())
+                .material17(FakeMaterial17.class.getName())
+                .world17(FakeLevel.class.getName())
+                .blockAccess17(FakeBlockGetter.class.getName())
+                .aabb17(FakeAabb17.class.getName())
+                .tileEntity17(FakeTile17.class.getName())
+                .tileEntityProvider17(FakeTileProvider17.class.getName())
+                .sidedInventory17(FakeSidedInv17.class.getName())
+                .player(FakePlayer.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .build();
+        byte[] b17 = ProxyBlockFactory.generate(BlockSpec.builder(MC_1_7_10)
+                .className("com/marrow/generated/PreSuperBlock_17")
+                .symbols(syms17)
+                .build());
+        verify(verifier, "PreSuperBlock_17", b17);
+        Class<?> c17 = ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.PreSuperBlock_17", b17);
+
+        FakeBlock17 opaque4 = (FakeBlock17) c17.getConstructor(FakeMaterial17.class, int.class, boolean.class, int.class)
+                .newInstance(new FakeMaterial17(), Integer.valueOf(41), Boolean.TRUE, Integer.valueOf(0));
+        check(opaque4.cachedOpaque, "1.7.10 opaque=true visible during super.<init>");
+        eq(255, opaque4.cachedLightOpacity, "1.7.10 opaque=true caches lightOpacity 255 in super.<init>");
+        check(opaque4.cachedNormal, "1.7.10 opaque=true renderAsNormalBlock visible during super.<init>");
+        eq(0, opaque4.cachedRenderPass, "1.7.10 renderPass 0 visible during super.<init>");
+
+        FakeBlock17 trans4 = (FakeBlock17) c17.getConstructor(FakeMaterial17.class, int.class, boolean.class, int.class)
+                .newInstance(new FakeMaterial17(), Integer.valueOf(42), Boolean.FALSE, Integer.valueOf(1));
+        check(!trans4.cachedOpaque, "1.7.10 opaque=false visible during super.<init>");
+        eq(0, trans4.cachedLightOpacity, "1.7.10 opaque=false caches lightOpacity 0 in super.<init>");
+        check(!trans4.cachedNormal, "1.7.10 opaque=false renderAsNormalBlock visible during super.<init>");
+        eq(1, trans4.cachedRenderPass, "1.7.10 renderPass 1 visible during super.<init>");
+
+        FakeBlock17 opaque2 = (FakeBlock17) c17.getConstructor(FakeMaterial17.class, int.class)
+                .newInstance(new FakeMaterial17(), Integer.valueOf(43));
+        check(opaque2.cachedOpaque, "1.7.10 2-arg ctor defaults opaque=true during super.<init>");
+        eq(255, opaque2.cachedLightOpacity, "1.7.10 2-arg ctor caches lightOpacity 255 in super.<init>");
+
+        // Verify ProxyTile_1_7_10 also assigns marrowDefId before super.<init>.
+        byte[] t17 = ProxyBlockFactory.generatePassiveTile17("com/marrow/generated/PreSuperTile_17", syms17);
+        verify(verifier, "PreSuperTile_17", t17);
+        Class<?> tc17 = ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.PreSuperTile_17", t17);
+        FakeTile17 tile55 = (FakeTile17) tc17.getConstructor(int.class).newInstance(Integer.valueOf(55));
+        eq(55, tc17.getField("marrowDefId").getInt(tile55), "1.7.10 tile marrowDefId == 55");
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. ProxyItemFactory logical-side guard for server-only HOOK_ITEM_ACTION
+    // -----------------------------------------------------------------------
+
+    private static void testItemActionLogicalSideGuard(Verifier24 verifier) throws Exception {
+        resetAll();
+        final int[] hookHits = new int[1];
+        final int[] handlerHits = new int[1];
+        MarrowBridge.activeHooksMask = HOOK_ITEM_ACTION;
+        MarrowBridge.dispatcher = new StubDispatcher() {
+            @Override
+            public int onHook(long bit) {
+                if (bit == HOOK_ITEM_ACTION) {
+                    hookHits[0]++;
+                }
+                return 0;
+            }
+        };
+        ProxyItemFactory.setItemActionHandler(new ItemActionHandler() {
+            @Override
+            public int onItemAction(ItemActionEvent ev) {
+                handlerHits[0]++;
+                return OUT_CANCEL_INTERACT;
+            }
+        });
+
+        check(!ProxyItemFactory.isClientSide(null, MC_26_1_2), "null level is not client side");
+        check(!ProxyItemFactory.isClientSide(new FakeLevel(), MC_26_1_2), "bare FakeLevel defaults to server side");
+
+        // 26.1.2: Level.isClientSide() method and UseOnContext.getLevel().
+        ItemSymbols s26 = ItemSymbols.forVersion(MC_26_1_2, null).toBuilder()
+                .item(FakeItem.class.getName())
+                .itemProperties(FakeItemProps.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .blockState(FakeBlockState.class.getName())
+                .level(FakeLevel.class.getName())
+                .player(FakePlayer.class.getName())
+                .interactionHand(FakeInteractionHand.class.getName())
+                .useOnContext(FakeUseOnContext.class.getName())
+                .interactionResult(FakeInteractionResult.class.getName())
+                .build();
+        byte[] b26 = ProxyItemFactory.generate(ItemSpec.builder(MC_26_1_2)
+                .className("com/marrow/generated/SideItem_26")
+                .symbols(s26)
+                .build());
+        verify(verifier, "SideItem_26", b26);
+        FakeItem item26 = (FakeItem) ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.SideItem_26", b26)
+                .getConstructor(FakeItemProps.class, int.class)
+                .newInstance(new FakeItemProps(), Integer.valueOf(1));
+        FakeItemStack st = new FakeItemStack(1L, 1);
+        FakePlayer pl = new FakePlayer(st);
+
+        check(item26.use(new FakeSideLevel26(true), pl, FakeInteractionHand.MAIN_HAND) == FakeInteractionResult.PASS,
+                "26.1.2 client use skips HOOK_ITEM_ACTION");
+        check(item26.useOn(new FakeSideUseOnContext26(new FakeSideLevel26(true))) == FakeInteractionResult.PASS,
+                "26.1.2 client useOn skips HOOK_ITEM_ACTION");
+        eq(0, hookHits[0], "26.1.2 client side produces 0 HOOK_ITEM_ACTION dispatches");
+        eq(0, handlerHits[0], "26.1.2 client side produces 0 ItemActionHandler calls");
+
+        check(item26.use(new FakeSideLevel26(false), pl, FakeInteractionHand.MAIN_HAND) == FakeInteractionResult.SUCCESS,
+                "26.1.2 server use dispatches HOOK_ITEM_ACTION");
+        check(item26.useOn(new FakeSideUseOnContext26(new FakeSideLevel26(false))) == FakeInteractionResult.SUCCESS,
+                "26.1.2 server useOn dispatches HOOK_ITEM_ACTION");
+        eq(2, hookHits[0], "26.1.2 server side dispatches 2 HOOK_ITEM_ACTION calls");
+        eq(2, handlerHits[0], "26.1.2 server side invokes handler twice");
+
+        // 1.21.1: default obfuscated field B and UseOnContext.q().
+        ItemSymbols s121 = ItemSymbols.forVersion(MC_1_21_1, null).toBuilder()
+                .armorItem121(FakeArmor121.class.getName())
+                .holder121(FakeHolder121.class.getName())
+                .armorType121(FakeArmorType121.class.getName())
+                .itemProperties(FakeItemProps.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .blockState(FakeBlockState.class.getName())
+                .level(FakeLevel.class.getName())
+                .player(FakePlayer.class.getName())
+                .interactionHand(FakeInteractionHand.class.getName())
+                .useOnContext(FakeUseOnContext.class.getName())
+                .interactionResult(FakeInteractionResult.class.getName())
+                .interactionResultHolder121(FakeResultHolder121.class.getName())
+                .build();
+        byte[] b121 = ProxyItemFactory.generate(ItemSpec.builder(MC_1_21_1)
+                .kind(ItemKind.ARMOR)
+                .className("com/marrow/generated/SideItem_121")
+                .symbols(s121)
+                .build());
+        verify(verifier, "SideItem_121", b121);
+        FakeArmor121 item121 = (FakeArmor121) ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.SideItem_121", b121)
+                .getConstructor(FakeHolder121.class, FakeArmorType121.class, FakeItemProps.class, int.class)
+                .newInstance(new FakeHolder121(), new FakeArmorType121(), new FakeItemProps(), Integer.valueOf(2));
+
+        eq("PASS", item121.a(new FakeSideLevel121(true), pl, FakeInteractionHand.MAIN_HAND).kind,
+                "1.21.1 client use skips HOOK_ITEM_ACTION");
+        check(item121.a(new FakeSideUseOnContext121(new FakeSideLevel121(true))) == FakeInteractionResult.PASS,
+                "1.21.1 client useOn skips HOOK_ITEM_ACTION");
+        eq(2, hookHits[0], "1.21.1 client side does not increment hookHits");
+
+        eq("SUCCESS", item121.a(new FakeSideLevel121(false), pl, FakeInteractionHand.MAIN_HAND).kind,
+                "1.21.1 server use dispatches HOOK_ITEM_ACTION");
+        check(item121.a(new FakeSideUseOnContext121(new FakeSideLevel121(false))) == FakeInteractionResult.SUCCESS,
+                "1.21.1 server useOn dispatches HOOK_ITEM_ACTION");
+        eq(4, hookHits[0], "1.21.1 server side dispatches 2 HOOK_ITEM_ACTION calls");
+
+        // 1.21.1: SymbolTable-mapped custom field & UseOnContext.getLevel (plus subclass shadowing base field).
+        String customLvlInt = FakeSideLevel121Custom.class.getName().replace('.', '/');
+        String customUocInt = FakeSideUseOnContext121Custom.class.getName().replace('.', '/');
+        SymbolTable custom121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/level/Level", customLvlInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD),
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", customUocInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetLevel\t()Lnet/minecraft/world/level/Level;",
+                        "fetchWorld", "()L" + customLvlInt + ";", SymbolTable.KIND_METHOD)
+        )));
+        ProxyItemFactory.setSymbols(MC_1_21_1, custom121);
+        eq("PASS", item121.a(new FakeSideLevel121Custom(true), pl, FakeInteractionHand.MAIN_HAND).kind,
+                "1.21.1 SymbolTable-mapped client use skipped");
+        check(item121.a(new FakeSideUseOnContext121Custom(new FakeSideLevel121Custom(true))) == FakeInteractionResult.PASS,
+                "1.21.1 SymbolTable-mapped client useOn skipped");
+        eq(4, hookHits[0], "1.21.1 mapped client side does not increment hookHits");
+        // Subclass shadows customClient=true while base Level.customClient=false -> must read base (server).
+        eq("SUCCESS", item121.a(new FakeSideLevel121ShadowSub(false, true), pl, FakeInteractionHand.MAIN_HAND).kind,
+                "1.21.1 SymbolTable-mapped base field ignores shadowed subclass field");
+        eq(5, hookHits[0], "1.21.1 mapped server shadow sub increments hookHits");
+
+        // 1.7.10: World.isRemote field (E) and SymbolTable-mapped customRemote.
+        ItemSymbols s17 = ItemSymbols.forVersion(MC_1_7_10, null).toBuilder()
+                .item(FakeItem17.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .block(FakeBlock17.class.getName())
+                .world17(FakeLevel.class.getName())
+                .player(FakePlayer.class.getName())
+                .build();
+        byte[] b17 = ProxyItemFactory.generate(ItemSpec.builder(MC_1_7_10)
+                .className("com/marrow/generated/SideItem_17")
+                .symbols(s17)
+                .build());
+        verify(verifier, "SideItem_17", b17);
+        FakeItem17 item17 = (FakeItem17) ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.SideItem_17", b17)
+                .getConstructor(int.class)
+                .newInstance(Integer.valueOf(3));
+        item17.a(st, new FakeSideWorld17(true), pl);
+        check(!item17.a(st, pl, new FakeSideWorld17(true), 0, 64, 0, 1, 0f, 0f, 0f),
+                "1.7.10 client onItemUse skips HOOK_ITEM_ACTION");
+        eq(5, hookHits[0], "1.7.10 client side does not increment hookHits");
+        item17.a(st, new FakeSideWorld17(false), pl);
+        check(item17.a(st, pl, new FakeSideWorld17(false), 0, 64, 0, 1, 0f, 0f, 0f),
+                "1.7.10 server onItemUse dispatches HOOK_ITEM_ACTION");
+        eq(7, hookHits[0], "1.7.10 server side increments hookHits twice");
+
+        String customW17Int = FakeSideWorld17Custom.class.getName().replace('.', '/');
+        SymbolTable custom17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/World", customW17Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/world/World\tisRemote", "customRemote", "Z", SymbolTable.KIND_FIELD)
+        )));
+        ProxyItemFactory.setSymbols(MC_1_7_10, custom17);
+        check(!item17.a(st, pl, new FakeSideWorld17Custom(true), 0, 64, 0, 1, 0f, 0f, 0f),
+                "1.7.10 SymbolTable-mapped client onItemUse skipped");
+        eq(7, hookHits[0], "1.7.10 mapped client does not increment hookHits");
+        check(item17.a(st, pl, new FakeSideWorld17Custom(false), 0, 64, 0, 1, 0f, 0f, 0f),
+                "1.7.10 SymbolTable-mapped server onItemUse dispatched");
+        eq(8, hookHits[0], "1.7.10 mapped server increments hookHits");
+    }
+
+    private static final class MvEntry {
+        final long hash;
+        final String key;
+        final String obfName;
+        final String obfDesc;
+        final int flags;
+
+        MvEntry(String key, String obfName, String obfDesc, int flags) {
+            this.hash = Xxh64.hash(key);
+            this.key = key;
+            this.obfName = obfName;
+            this.obfDesc = obfDesc;
+            this.flags = flags;
+        }
+    }
+
+    private static byte[] buildTestMvmap(int mcCode, List<MvEntry> input) throws IOException {
+        List<MvEntry> list = new ArrayList<MvEntry>(input);
+        Collections.sort(list, new Comparator<MvEntry>() {
+            @Override
+            public int compare(MvEntry a, MvEntry b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                return c != 0 ? c : a.key.compareTo(b.key);
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = list.size();
+        int[] ko = new int[n];
+        int[] kl = new int[n];
+        int[] no = new int[n];
+        int[] nl = new int[n];
+        int[] doff = new int[n];
+        int[] dl = new int[n];
+        int cc = 0;
+        int fc = 0;
+        int mc = 0;
+        for (int i = 0; i < n; i++) {
+            MvEntry e = list.get(i);
+            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
+            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
+            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
+            ko[i] = pool.size();
+            kl[i] = kb.length;
+            pool.write(kb);
+            no[i] = pool.size();
+            nl[i] = nb.length;
+            pool.write(nb);
+            if (db.length > 0) {
+                doff[i] = pool.size();
+                dl[i] = db.length;
+                pool.write(db);
+            }
+            int kind = e.flags & SymbolTable.KIND_MASK;
+            if (kind == SymbolTable.KIND_CLASS) cc++;
+            else if (kind == SymbolTable.KIND_FIELD) fc++;
+            else mc++;
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+        System.arraycopy(magic, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, mcCode);
+        Xxh64.putLe32(out, 12, cc);
+        Xxh64.putLe32(out, 16, fc);
+        Xxh64.putLe32(out, 20, mc);
+        Xxh64.putLe32(out, 24, poolBytes.length);
+        for (int i = 0; i < n; i++) {
+            MvEntry e = list.get(i);
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            Xxh64.putLe32(out, off, (int) e.hash);
+            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
+            Xxh64.putLe32(out, off + 8, ko[i]);
+            Xxh64.putLe32(out, off + 12, kl[i]);
+            Xxh64.putLe32(out, off + 16, no[i]);
+            Xxh64.putLe32(out, off + 20, nl[i]);
+            Xxh64.putLe32(out, off + 24, doff[i]);
+            Xxh64.putLe32(out, off + 28, dl[i]);
+            Xxh64.putLe32(out, off + 32, e.flags);
+        }
+        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
+        byte[] digest = Blake3.hash(out, 0, bodyLen);
+        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+        return out;
+    }
+
+    // -----------------------------------------------------------------------
+    // 13. StringRepresentable enum cache scoped per defining ClassLoader
+    // -----------------------------------------------------------------------
+
+    private static void testEnumCacheScopedByClassLoader() throws Exception {
+        resetAll();
+        StatePropDef modeProp = new StatePropDef(
+                0, 1L, "marrow:mode", "mode", ProxyBlockFactory.PROP_ENUM, 1, 2, (short) 0, 0,
+                new String[] { "idle", "run" });
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(77, 0, 0, new StatePropDef[] { modeProp }));
+
+        IsolatedEnumLoader loaderA = new IsolatedEnumLoader();
+        IsolatedEnumLoader loaderB = new IsolatedEnumLoader();
+        Class<?> srA = loaderA.loadClass("net.minecraft.util.StringRepresentable");
+        Class<?> srB = loaderB.loadClass("net.minecraft.util.StringRepresentable");
+        check(srA != srB, "isolated loaders define distinct StringRepresentable interfaces");
+
+        Class<?> builderClsA = loaderA.loadClass("net.minecraft.world.level.block.state.StateDefinition$Builder");
+        Class<?> builderClsB = loaderB.loadClass("net.minecraft.world.level.block.state.StateDefinition$Builder");
+
+        Object bA1 = builderClsA.getDeclaredConstructor().newInstance();
+        ProxyBlockFactory.initBlockState(null, 77, bA1, MC_26_1_2);
+        Class<?> enumA1 = (Class<?>) ((Object[]) builderClsA.getField("last").get(bA1))[0];
+
+        Object bA2 = builderClsA.getDeclaredConstructor().newInstance();
+        ProxyBlockFactory.initBlockState(null, 77, bA2, MC_26_1_2);
+        Class<?> enumA2 = (Class<?>) ((Object[]) builderClsA.getField("last").get(bA2))[0];
+
+        check(enumA1 != null && enumA1.isEnum(), "loaderA enum generated");
+        check(enumA1 == enumA2, "same loader reuses cached StringRepresentable enum");
+        check(srA.isAssignableFrom(enumA1), "loaderA enum implements loaderA StringRepresentable");
+        check(enumA1.getClassLoader().getParent() == loaderA, "loaderA enum child loader parents loaderA");
+
+        Object bB = builderClsB.getDeclaredConstructor().newInstance();
+        ProxyBlockFactory.initBlockState(null, 77, bB, MC_26_1_2);
+        Class<?> enumB = (Class<?>) ((Object[]) builderClsB.getField("last").get(bB))[0];
+
+        check(enumB != null && enumB.isEnum(), "loaderB enum generated");
+        check(enumB != enumA1, "distinct loaders never share generated StringRepresentable enum");
+        check(srB.isAssignableFrom(enumB), "loaderB enum implements loaderB StringRepresentable");
+        check(!srA.isAssignableFrom(enumB), "loaderB enum does not implement loaderA StringRepresentable");
+        check(!srB.isAssignableFrom(enumA1), "loaderA enum does not implement loaderB StringRepresentable");
+        check(enumB.getClassLoader().getParent() == loaderB, "loaderB enum child loader parents loaderB");
+    }
+
+    private static final class IsolatedEnumLoader extends ClassLoader {
+        private final Map<String, byte[]> defs = new HashMap<String, byte[]>();
+
+        IsolatedEnumLoader() throws IOException {
+            super(null);
+            defs.put("net.minecraft.util.StringRepresentable", buildStringRepInterface());
+            defs.put("net.minecraft.world.level.block.state.properties.BlockStateProperties",
+                    buildEmptyClass("net/minecraft/world/level/block/state/properties/BlockStateProperties"));
+            defs.put("net.minecraft.world.level.block.state.properties.EnumProperty",
+                    buildEnumPropertyStub());
+            defs.put("net.minecraft.world.level.block.state.StateDefinition$Builder",
+                    buildStateBuilderStub());
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            byte[] raw = defs.get(name);
+            if (raw != null) {
+                return defineClass(name, raw, 0, raw.length);
+            }
+            throw new ClassNotFoundException(name);
+        }
+
+        private static byte[] buildStringRepInterface() throws IOException {
+            ClassWriter8 cw = new ClassWriter8("net/minecraft/util/StringRepresentable",
+                    "java/lang/Object", null, 0x0601); // ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+            ByteArrayOutputStream rec = new ByteArrayOutputStream(8);
+            DataOutputStream d = new DataOutputStream(rec);
+            d.writeShort(0x0401); // ACC_PUBLIC | ACC_ABSTRACT
+            d.writeShort(cw.cpUtf8("getSerializedName"));
+            d.writeShort(cw.cpUtf8("()Ljava/lang/String;"));
+            d.writeShort(0);
+            cw.finishMethod(rec.toByteArray());
+            return cw.toByteArray();
+        }
+
+        private static byte[] buildEmptyClass(String internal) {
+            ClassWriter8 cw = new ClassWriter8(internal, "java/lang/Object", null,
+                    ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+            cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                    .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+            return cw.toByteArray();
+        }
+
+        private static byte[] buildEnumPropertyStub() {
+            String self = "net/minecraft/world/level/block/state/properties/EnumProperty";
+            ClassWriter8 cw = new ClassWriter8(self, "java/lang/Object", null,
+                    ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+            cw.method(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_STATIC, "create",
+                    "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;")
+                    .aload(1).areturn().finish();
+            return cw.toByteArray();
+        }
+
+        private static byte[] buildStateBuilderStub() {
+            String self = "net/minecraft/world/level/block/state/StateDefinition$Builder";
+            ClassWriter8 cw = new ClassWriter8(self, "java/lang/Object", null,
+                    ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+            cw.addField(ClassWriter8.ACC_PUBLIC, "last", "[Ljava/lang/Object;");
+            cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                    .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+            cw.method(ClassWriter8.ACC_PUBLIC, "add", "([Ljava/lang/Object;)V")
+                    .aload(0).aload(1).putfield(self, "last", "[Ljava/lang/Object;").vreturn().finish();
+            return cw.toByteArray();
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Helpers: synthetic symbol wiring, MCNT/MSH2 builders, minimal classfile reader, Verifier24
     // -----------------------------------------------------------------------
 
@@ -1608,8 +2316,13 @@ public final class ProxyFactoryTest {
         protected void affectNeighborsAfterRemoval(FakeBlockState s, FakeServerLevel l, FakeBlockPos p, boolean m) {}
     }
     public static class FakeBlock121 {
+        public final List<String> recordedProps;
         @SuppressWarnings("this-escape")
-        public FakeBlock121(FakeBlockProps props) { a(new FakeStateBuilder121()); }
+        public FakeBlock121(FakeBlockProps props) {
+            FakeStateBuilder121 b = new FakeStateBuilder121();
+            a(b);
+            this.recordedProps = b.names;
+        }
         protected void a(FakeStateBuilder121 b) {}
         public FakeBlockState a(FakePlaceContext ctx) { return new FakeBlockState(this, 2, false); }
         protected FakeVoxelShape a(FakeBlockState s, FakeBlockGetter g, FakeBlockPos p, FakeCollisionContext c) { return null; }
@@ -1654,7 +2367,18 @@ public final class ProxyFactoryTest {
         boolean b(int slot, FakeItemStack s);
     }
     public static class FakeBlock17 {
-        public FakeBlock17(FakeMaterial17 m) {}
+        public final boolean cachedOpaque;
+        public final int cachedLightOpacity;
+        public final boolean cachedNormal;
+        public final int cachedRenderPass;
+        @SuppressWarnings("this-escape")
+        public FakeBlock17(FakeMaterial17 m) {
+            boolean op = this.c();
+            this.cachedOpaque = op;
+            this.cachedLightOpacity = op ? 255 : 0;
+            this.cachedNormal = this.d();
+            this.cachedRenderPass = this.w();
+        }
         public boolean c() { return true; }
         public boolean d() { return true; }
         public int w() { return 0; }
@@ -1669,6 +2393,49 @@ public final class ProxyFactoryTest {
     }
     public static class FakeItemProps {}
     public static class FakeUseOnContext {}
+    public static class FakeSideLevel26 extends FakeLevel {
+        private final boolean client;
+        public FakeSideLevel26(boolean client) { this.client = client; }
+        public boolean isClientSide() { return client; }
+    }
+    public static class FakeSideUseOnContext26 extends FakeUseOnContext {
+        private final FakeLevel level;
+        public FakeSideUseOnContext26(FakeLevel level) { this.level = level; }
+        public FakeLevel getLevel() { return level; }
+    }
+    public static class FakeSideLevel121 extends FakeLevel {
+        public final boolean B;
+        public FakeSideLevel121(boolean client) { this.B = client; }
+    }
+    public static class FakeSideUseOnContext121 extends FakeUseOnContext {
+        private final FakeLevel level;
+        public FakeSideUseOnContext121(FakeLevel level) { this.level = level; }
+        public FakeLevel q() { return level; }
+    }
+    public static class FakeSideLevel121Custom extends FakeLevel {
+        public final boolean customClient;
+        public FakeSideLevel121Custom(boolean client) { this.customClient = client; }
+    }
+    public static class FakeSideLevel121ShadowSub extends FakeSideLevel121Custom {
+        public final boolean customClient;
+        public FakeSideLevel121ShadowSub(boolean baseClient, boolean subClient) {
+            super(baseClient);
+            this.customClient = subClient;
+        }
+    }
+    public static class FakeSideUseOnContext121Custom extends FakeUseOnContext {
+        private final FakeLevel level;
+        public FakeSideUseOnContext121Custom(FakeLevel level) { this.level = level; }
+        public FakeLevel fetchWorld() { return level; }
+    }
+    public static class FakeSideWorld17 extends FakeLevel {
+        public final boolean E;
+        public FakeSideWorld17(boolean remote) { this.E = remote; }
+    }
+    public static class FakeSideWorld17Custom extends FakeLevel {
+        public final boolean customRemote;
+        public FakeSideWorld17Custom(boolean remote) { this.customRemote = remote; }
+    }
     public static class FakeItem {
         public FakeItem(FakeItemProps p) {}
         public boolean isFoil(FakeItemStack s) { return false; }
