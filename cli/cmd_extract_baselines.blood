@@ -844,22 +844,43 @@ priv fn eb_is_path_inside(root: str, candidate: str) -> bool needs { std.sys.Env
     rel.len() > 0u64 && rel != ".." && !rel.starts_with("../") && !eb_is_abs_posix(rel)
 }
 
-priv fn eb_safe_stat_size(p: str) -> Option<u64> needs { std.sys.Fs } {
+priv fn eb_stat_resolved(p: str) -> Option<(std.sys.FileKind, u64)> needs { std.sys.Fs } {
     try {
         let st: std.sys.Stat = std.sys.Fs.stat(p)?
         if st.kind == std.sys.FileKind.Symlink {
             let resolved: str = std.path.resolve(p)?
             let st2: std.sys.Stat = std.sys.Fs.stat(resolved)?
-            .Some(st2.len)
+            .Some((st2.kind, st2.len))
         } else {
-            .Some(st.len)
+            .Some((st.kind, st.len))
         }
     } catch {
         std.sys.IoError { .. } => .None,
     }
 }
 
+priv fn eb_is_regular_file_kind(kind: std.sys.FileKind) -> bool {
+    kind == std.sys.FileKind.File
+}
+
+priv fn eb_is_regular_file(p: str) -> bool needs { std.sys.Fs } {
+    match eb_stat_resolved(p) {
+        .Some((kind, _)) => eb_is_regular_file_kind(kind),
+        .None => false,
+    }
+}
+
+priv fn eb_safe_stat_size(p: str) -> Option<u64> needs { std.sys.Fs } {
+    match eb_stat_resolved(p) {
+        .Some((_, sz)) => .Some(sz),
+        .None => .None,
+    }
+}
+
 priv fn eb_safe_sha256(abs_path: str) -> Option<str> needs { std.sys.Fs } {
+    if !eb_is_regular_file(abs_path) {
+        return .None
+    }
     match fs_read_bytes(abs_path) {
         .Some(data) => {
             let digest: [u8; 32] = std.crypto.sha256(data.view_of())
@@ -3011,12 +3032,18 @@ priv fn eb_resolve_artifact_override(
     flag: str,
     raw_path: str,
 ) -> Result<EbFoundArtifact, str> needs { std.sys.Fs, std.sys.Env } {
-    let abs: str = resolve_abs_path(raw_path)
-    if fs_is_dir(abs) {
-        return .Err("${flag} points to a directory, expected a file: ${raw_path}")
+    if eb_has_nul(raw_path) {
+        return .Err("${flag} must point to a regular file: ${raw_path}")
     }
-    let .Some(sz) = eb_safe_stat_size(abs) else {
+    let abs: str = resolve_abs_path(raw_path)
+    let .Some((kind, sz)) = eb_stat_resolved(abs) else {
         return .Err("${flag} file not found: ${raw_path}")
+    }
+    if kind == std.sys.FileKind.Dir {
+        return .Err("${flag} points to a directory, expected a regular file: ${raw_path}")
+    }
+    if !eb_is_regular_file_kind(kind) {
+        return .Err("${flag} must point to a regular file: ${raw_path}")
     }
     let home: str = std.sys.home_dir() ?? "."
     let disp: str = if eb_is_path_inside(repo_root, abs) {
@@ -3035,8 +3062,10 @@ priv fn eb_find_first_existing(repo_root: str, candidates: Vec<str>) -> Option<E
     while i < candidates.len() {
         let rel: str = candidates[i].clone()
         let abs: str = pjoin(repo_root, rel)
-        match eb_safe_stat_size(abs) {
-            .Some(sz) => return .Some(EbFoundArtifact { path: move rel, abs: move abs, bytes: sz }),
+        match eb_stat_resolved(abs) {
+            .Some((kind, sz)) => if eb_is_regular_file_kind(kind) {
+                return .Some(EbFoundArtifact { path: move rel, abs: move abs, bytes: sz })
+            },
             .None => (),
         }
         i += 1u64
@@ -3052,6 +3081,9 @@ priv fn eb_artifact_entry_raw(
 ) -> (str, Option<u64>) needs { std.sys.Fs } {
     match found {
         .Some(f) => {
+            if !eb_is_regular_file(f.abs) {
+                return (r#"{"status":"pending_build","path":null,"bytes":null}"#, .None)
+            }
             let o: EbObj = eb_obj_new()
             eb_obj_set_str(mut o, "status", "measured")
             eb_obj_set_str(mut o, "path", f.path)
@@ -4428,6 +4460,36 @@ test "cli_extract_baselines_artifact_overrides" {
             bridge_jar_path: "",
         }
         assert run_extract_baselines_at_with_overrides(repo, prism, out, false, bad_dir) is .Err
+
+        // Only regular files satisfy override and hashing checks; non-regular devices are rejected.
+        assert eb_is_regular_file_kind(std.sys.FileKind.File)
+        assert !eb_is_regular_file_kind(std.sys.FileKind.Dir)
+        assert !eb_is_regular_file_kind(std.sys.FileKind.Symlink)
+        assert !eb_is_regular_file_kind(std.sys.FileKind.Other)
+        assert eb_is_regular_file(dll_f)
+        assert !eb_is_regular_file(stage)
+        assert eb_safe_sha256(stage) is .None
+        let dev_null: str = if platform_name() == "win32" { r#"\\.\NUL"# } else { "/dev/null" }
+        assert !eb_is_regular_file(dev_null)
+        assert eb_safe_sha256(dev_null) is .None
+        let bad_dev_dll: EbArtifactOverrides = EbArtifactOverrides {
+            dll_path: dev_null.clone(),
+            agent_jar_path: "",
+            bridge_jar_path: "",
+        }
+        assert run_extract_baselines_at_with_overrides(repo, prism, out, false, bad_dev_dll) is .Err
+        let bad_dev_agent: EbArtifactOverrides = EbArtifactOverrides {
+            dll_path: "",
+            agent_jar_path: dev_null.clone(),
+            bridge_jar_path: "",
+        }
+        assert run_extract_baselines_at_with_overrides(repo, prism, out, false, bad_dev_agent) is .Err
+        let bad_dev_bridge: EbArtifactOverrides = EbArtifactOverrides {
+            dll_path: "",
+            agent_jar_path: "",
+            bridge_jar_path: dev_null,
+        }
+        assert run_extract_baselines_at_with_overrides(repo, prism, out, false, bad_dev_bridge) is .Err
         assert cmd_extract_baselines(["extract-baselines", "--help"]) == 0u8
     }
 }

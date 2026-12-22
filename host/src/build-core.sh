@@ -277,7 +277,7 @@ HOSTCORE_TEST_DIR="$SRC_DIR/test/com/marrow/hostcore"
 if [ -d "$HOSTCORE_TEST_DIR" ]; then
     find "$HOSTCORE_TEST_DIR" -maxdepth 1 -type f -name '*Test.java' | sort > "$SRC_LIST_TMP"
     while IFS= read -r f; do
-        if grep -Eq '(^|[^A-Za-z0-9_])public[[:space:]]+static[[:space:]]+void[[:space:]]+main[[:space:]]*\(' "$f"; then
+        if tr '\r\n' '  ' < "$f" | grep -E '(^|[^A-Za-z0-9_])public[[:space:]]+static[[:space:]]+void[[:space:]]+main[[:space:]]*\(' >/dev/null; then
             base="$(basename "$f")"
             cls="com.marrow.hostcore.${base%.java}"
             found=0
