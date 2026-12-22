@@ -4920,7 +4920,7 @@ test "worker_pool_lifecycle_clamp_and_obs03_legacy_config_rejection" {
             assert test_set_cfg(0u64, CFG_VESSEL_WORKER_THREADS, "99") == 0i32
             assert worker_pool_count() == MAX_WORKER_THREADS
 
-            // OBS-03: removed legacy keys demo.hud and ember.scene warn and are not stored.
+            // OBS-03: removed legacy key demo.hud warns and is not stored; ember.scene is accepted again.
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
             let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
             let logs0: u64 = c0.agent.logs.len()
@@ -4931,20 +4931,18 @@ test "worker_pool_lifecycle_clamp_and_obs03_legacy_config_rejection" {
             assert c1.last_error.contains("demo.hud")
             assert c1.agent.logs.len() >= logs0 + 1u64
             assert c1.agent.logs[c1.agent.logs.len() - 1u64].level == 1u8
-            let logs1: u64 = c1.agent.logs.len()
             std.hot.box_put<RuntimeCore>(ch, move c1)
 
-            assert test_set_cfg(0u64, "ember.scene", "cave") == -2i32
-            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
-            assert c2.last_error.contains("ember.scene")
-            assert c2.agent.logs.len() >= logs1 + 1u64
-            assert c2.agent.logs[c2.agent.logs.len() - 1u64].level == 1u8
-            std.hot.box_put<RuntimeCore>(ch, move c2)
+            assert test_set_cfg(0u64, "ember.scene", "relic") == 0i32
 
             let bh: u64 = bridge_handle()
             let b: HostBridge = std.hot.box_take<HostBridge>(bh)
             assert b.config.lookup("demo.hud").is_none()
-            assert b.config.lookup("ember.scene").is_none()
+            if b.config.lookup("ember.scene") is .Some(sc) {
+                assert sc == "relic"
+            } else {
+                assert false
+            }
             std.hot.box_put<HostBridge>(bh, move b)
 
             // QUERY_ABI_SCHEMA_HASH matches wire.ABI_SCHEMA_HASH.
@@ -9938,6 +9936,249 @@ test "v17_rt_server_event_resolves_block_hash" {
             assert s3.seen[0u64].ev.item_hash == 0xABCD_1234_5678_9999u64
             assert s3.seen[1u64].ev.item_hash == 0x1111_2222_3333_4444u64
             std.hot.box_put<W8MockEventDynState>(sh, move s3)
+        }
+    }
+}
+
+test "v23_mc_font_include_clear_and_replace_invalidates_glyph_atlas_and_keeps_ascii" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let uh: u64 = ui_handle()
+        let prev_ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+        let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let prev_json: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_default_json, Vec.new<u8>())
+        let prev_ascii: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_ascii_rgba, Vec.new<u8>())
+        let prev_ascii_w: u32 = core.mc_font_ascii_w
+        let prev_ascii_h: u32 = core.mc_font_ascii_h
+        core.mc_font_ascii_w = 0u32
+        core.mc_font_ascii_h = 0u32
+        let mods: BuiltinMods = BuiltinMods.new()
+
+        // Stage a valid legacy 128x128 ascii.png sheet so we can verify it stays intact when use_unicode_atlas is false.
+        let ascii_px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
+        let a_off: u64 = (34u64 * 128u64 + 10u64) * 4u64
+        ascii_px[a_off] = 255u8
+        ascii_px[a_off + 1u64] = 255u8
+        ascii_px[a_off + 2u64] = 255u8
+        ascii_px[a_off + 3u64] = 255u8
+        let ascii_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 128u32, ascii_px.view_of(), false)
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_ascii_hex", test_encode_hex(ascii_png.view_of(), false)) == 0i32
+        let ctx_a0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_a0.mc_font_loaded && !ctx_a0.use_unicode_atlas && ctx_a0.font_dirty
+        let saved_adv_a: f32 = ctx_a0.glyph_advances[33u64]
+        let saved_pending_len: u64 = ctx_a0.font_pixels_pending.len()
+        let saved_pending_w: i32 = ctx_a0.font_pending_w
+        let saved_pending_h: i32 = ctx_a0.font_pending_h
+        std.hot.box_put<ui.UiContext>(uh, move ctx_a0)
+
+        let root_json: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
+        let inc4: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":4}}]}"
+        let inc9: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":9}}]}"
+        let inc11: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":11}}]}"
+        let inc4_b: [u8] = inc4
+        let inc9_b: [u8] = inc9
+        let inc11_b: [u8] = inc11
+
+        // 1. Register U+E000 advance 4 and resolve root -> measures 4.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc4_b, false)) == 0i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", root_json.clone()) == 0i32
+        let ctx4: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx4.use_unicode_atlas
+        assert ui.measure_utf8(ctx4.font_bridge, "\u{E000}", false) == 4i32
+        if ui.lookup_glyph_uv(ctx4.font_bridge, 0xE000u32) is .Some(g4) {
+            assert g4.advance == 4u16
+        } else {
+            assert false
+        }
+        std.hot.box_put<ui.UiContext>(uh, move ctx4)
+
+        // 2. Clear include ("") -> U+E000 is unmapped (tofu fallback advance 6) and ascii.png stays intact.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
+        let ctx_clr: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !ctx_clr.use_unicode_atlas
+        assert ctx_clr.font_bridge.system.providers.len() == 0u64
+        assert ui.lookup_glyph_uv(ctx_clr.font_bridge, 0xE000u32) is .None
+        assert ui.measure_utf8(ctx_clr.font_bridge, "\u{E000}", false) == 6i32
+        assert ctx_clr.mc_font_loaded && ctx_clr.font_dirty
+        assert ctx_clr.glyph_advances[33u64] == saved_adv_a
+        assert ctx_clr.font_pixels_pending.len() == saved_pending_len
+        assert ctx_clr.font_pending_w == saved_pending_w && ctx_clr.font_pending_h == saved_pending_h
+        std.hot.box_put<ui.UiContext>(uh, move ctx_clr)
+
+        // 3. Re-register U+E000 advance 9 and reload root -> measures 9.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc9_b, false)) == 0i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", root_json.clone()) == 0i32
+        let ctx9: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx9.use_unicode_atlas
+        assert ui.measure_utf8(ctx9.font_bridge, "\u{E000}", false) == 9i32
+        if ui.lookup_glyph_uv(ctx9.font_bridge, 0xE000u32) is .Some(g9) {
+            assert g9.advance == 9u16
+        } else {
+            assert false
+        }
+        std.hot.box_put<ui.UiContext>(uh, move ctx9)
+
+        // 4. Invalid replacement is rejected (-2) and leaves cached advance 9 intact.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "7b626164") == -2i32
+        let ctx_bad: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_bad.use_unicode_atlas
+        assert ui.measure_utf8(ctx_bad.font_bridge, "\u{E000}", false) == 9i32
+        std.hot.box_put<ui.UiContext>(uh, move ctx_bad)
+
+        // 5. Direct replacement without clearing invalidates cache, reloads root, and deduplicates include/default defs.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc11_b, false)) == 0i32
+        let ctx11: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx11.use_unicode_atlas
+        assert ui.measure_utf8(ctx11.font_bridge, "\u{E000}", false) == 11i32
+        let inc_defs: u64 = 0u64
+        let di: u64 = 0u64
+        while di < ctx11.font_bridge.system.defs.len() {
+            if std.bytes.eq(rt_norm_mc_font_id(ctx11.font_bridge.system.defs[di].id), "minecraft:include/default") {
+                inc_defs += 1u64
+            }
+            di += 1u64
+        }
+        assert inc_defs == 1u64
+        std.hot.box_put<ui.UiContext>(uh, move ctx11)
+
+        // 6. Clearing while absent is a no-op and preserves ascii.png when use_unicode_atlas is false.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
+        let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !ctx_end.use_unicode_atlas && ctx_end.mc_font_loaded
+        assert ctx_end.glyph_advances[33u64] == saved_adv_a
+        assert ctx_end.font_pixels_pending.len() == saved_pending_len
+        std.hot.box_put<ui.UiContext>(uh, move prev_ctx)
+
+        core.mc_font_default_json = move prev_json
+        core.mc_font_ascii_rgba = move prev_ascii
+        core.mc_font_ascii_w = prev_ascii_w
+        core.mc_font_ascii_h = prev_ascii_h
+        std.hot.box_put<RuntimeCore>(ch, move core)
+    }
+}
+
+test "v23_agent_mouse_mirror_in_world_and_panel_suppression" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let bh: u64 = bridge_handle()
+
+            // 1. In-world right-click tap (DOWN + UP) mirrors bit 1 into HF_MOUSE_BUTTONS on tick 1, clears on tick 2.
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 1u8, action: agent.MOUSE_ACTION_DOWN })
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 1u8, action: agent.MOUSE_ACTION_UP })
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let out1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out1 & wire.OUT_MOVEMENT_OVERRIDE) != 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 2u32) == 2u32
+
+            let out2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out2 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 3u32) == 0u32
+
+            // 2. Open Marrow panel (active_screen_id != 0 or drawer_open) blocks in-world mirroring.
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b0.active_screen_id = 7u32
+            std.hot.box_put<HostBridge>(bh, move b0)
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c1.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 1u8, action: agent.MOUSE_ACTION_DOWN })
+            c1.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 1u8, action: agent.MOUSE_ACTION_UP })
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            let out3: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out3 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 3u32) == 0u32
+
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b1.active_screen_id = 0u32
+            std.hot.box_put<HostBridge>(bh, move b1)
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m0.bloodstream.drawer_open = true
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c2.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            c2.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 0u8, action: agent.MOUSE_ACTION_UP })
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+
+            let out4: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out4 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 3u32) == 0u32
+
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m1.bloodstream.drawer_open = false
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+
+            // 3. Vanilla screen open (HF_MC_SCREEN_OPEN == 1) does not mirror into HF_MOUSE_BUTTONS.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+            let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c3.agent.pending_mouse.push(agent.PendingMouse { x: 100.0f32, y: 100.0f32, button: 1u8, action: agent.MOUSE_ACTION_DOWN })
+            c3.agent.pending_mouse.push(agent.PendingMouse { x: 100.0f32, y: 100.0f32, button: 1u8, action: agent.MOUSE_ACTION_UP })
+            std.hot.box_put<RuntimeCore>(ch, move c3)
+
+            let out5: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out5 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 3u32) == 0u32
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+
+            // 4. Held button persists while in-world, releases cleanly if UP arrives while a panel is open.
+            let c4: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c4.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 1u8, action: agent.MOUSE_ACTION_DOWN })
+            std.hot.box_put<RuntimeCore>(ch, move c4)
+            let out6: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out6 & wire.OUT_MOVEMENT_OVERRIDE) != 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 2u32) == 2u32
+
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b2.active_screen_id = 9u32
+            std.hot.box_put<HostBridge>(bh, move b2)
+            let out7: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out7 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 2u32) == 0u32
+
+            let c5: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c5.agent.pending_mouse.push(agent.PendingMouse { x: 640.0f32, y: 360.0f32, button: 1u8, action: agent.MOUSE_ACTION_UP })
+            std.hot.box_put<RuntimeCore>(ch, move c5)
+            let _out8: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+
+            let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b3.active_screen_id = 0u32
+            std.hot.box_put<HostBridge>(bh, move b3)
+            let out9: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out9 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 2u32) == 0u32
+
+            // 5. Middle-click, mouse_move, and non-finite coordinates are ignored by the mirror.
+            let c6: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c6.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: 10.0f32, button: 2u8, action: agent.MOUSE_ACTION_DOWN })
+            c6.agent.pending_mouse.push(agent.PendingMouse { x: 20.0f32, y: 20.0f32, button: 0u8, action: agent.MOUSE_ACTION_MOVE })
+            c6.agent.pending_mouse.push(agent.PendingMouse { x: std.f32.NAN, y: 10.0f32, button: 1u8, action: agent.MOUSE_ACTION_DOWN })
+            std.hot.box_put<RuntimeCore>(ch, move c6)
+            let out10: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (out10 & wire.OUT_MOVEMENT_OVERRIDE) == 0u32
+            assert (raw_read_u32(f_addr + wire.HF_MOUSE_BUTTONS) & 7u32) == 0u32
+
+            // 6. Misaligned and wrapping chunk ingest ring addresses fail closed via acquire header guard.
+            let cm: world_mirror.ChunkMirror = world_mirror.ChunkMirror.new()
+            assert drain_chunk_ingest_ring(mut cm, 1u64, 4u32) == 0u32
+            assert drain_chunk_ingest_ring(mut cm, 7u64, 4u32) == 0u32
+            assert drain_chunk_ingest_ring(mut cm, std.u64.MAX - 7u64, 4u32) == 0u32
         }
     }
 }

@@ -337,15 +337,15 @@ pub fn drain_chunk_ingest_ring(
     ring_addr: u64,
     max_records: u32,
 ) -> u32 needs { sys.SysC } {
-    if ring_addr == 0u64 || max_records == 0u32 {
+    if !dual_ring_hdr_valid_addr(ring_addr) || max_records == 0u32 {
         return 0u32
     }
-    let cap: u64 = raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
     if cap < ING_HDR_BYTES || cap > ING_MAX_RING_CAP || (cap & 7u64) != 0u64 {
         return 0u32
     }
-    let head: u64 = raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
-    let tail: u64 = raw_read_u64(ring_addr + wire.RING_OFF_TAIL)
+    let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
+    let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
     if head <= tail || (head & 7u64) != 0u64 || (tail & 7u64) != 0u64 || (head - tail) > cap {
         return 0u32
     }
@@ -372,7 +372,7 @@ pub fn drain_chunk_ingest_ring(
             tail += rem
             wrapped = true
             if tail == head {
-                raw_write_u64(ring_addr + wire.RING_OFF_TAIL, tail)
+                sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
                 break
             }
             continue
@@ -394,7 +394,7 @@ pub fn drain_chunk_ingest_ring(
             break
         }
         tail += rec_len
-        raw_write_u64(ring_addr + wire.RING_OFF_TAIL, tail)
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
         drained += 1u32
     }
     drained
@@ -2042,6 +2042,91 @@ priv fn apply_pack_and_knobs(
     }
 }
 
+// Packed u64 agent mouse-button mirror state in unused g_mrt_slots[4] (0..3 are state.blood,
+// 6 is SLOT_GL_AUX, 7 is SLOT_WORKER_POOL): held:8 | tap:8 | last_mirrored:8 | active:1.
+priv const SLOT_AGENT_MOUSE_MIRROR: u32 = 4u32
+priv const RT_AGENT_MOUSE_BTN_MASK: u32 = 3u32
+
+priv fn rt_reset_agent_mouse_mirror() needs { RtC } {
+    RtC.mrt_slot_set(SLOT_AGENT_MOUSE_MIRROR, 0u64)
+}
+
+priv fn rt_record_agent_mouse_mirror(events: [agent.PendingMouse], allow_down: bool) needs { RtC } {
+    let raw: u64 = RtC.mrt_slot_get(SLOT_AGENT_MOUSE_MIRROR)
+    let held: u32 = (raw & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
+    let tap: u32 = ((raw >> 8u64) & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
+    let upper: u64 = raw & (~0xFFFFu64)
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev: agent.PendingMouse = events[i]
+        if ev.button <= 1u8 {
+            let bit: u32 = 1u32 << ev.button.to_u32()
+            if ev.action == agent.MOUSE_ACTION_DOWN {
+                if allow_down && std.f32.is_finite(ev.x) && std.f32.is_finite(ev.y) {
+                    held = held | bit
+                    tap = tap | bit
+                }
+            } else if ev.action == agent.MOUSE_ACTION_UP {
+                held = held & (~bit)
+            }
+        }
+        i += 1u64
+    }
+    let next_raw: u64 = held.to_u64() | (tap.to_u64() << 8u64) | upper
+    if next_raw != raw {
+        RtC.mrt_slot_set(SLOT_AGENT_MOUSE_MIRROR, next_raw)
+    }
+}
+
+priv fn rt_apply_agent_mouse_mirror(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    suppressed: bool,
+    consume_taps: bool,
+) -> u32 needs { sys.SysC, RtC } {
+    let raw: u64 = RtC.mrt_slot_get(SLOT_AGENT_MOUSE_MIRROR)
+    if raw == 0u64 {
+        return 0u32
+    }
+    let held: u32 = (raw & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
+    let tap: u32 = ((raw >> 8u64) & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
+    let last_mirrored: u32 = ((raw >> 16u64) & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
+    let was_active: bool = ((raw >> 24u64) & 1u64) != 0u64
+    let mc_screen_open: bool = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32
+    let desired: u32 = if !suppressed && !mc_screen_open {
+        (held | tap) & RT_AGENT_MOUSE_BTN_MASK
+    } else {
+        0u32
+    }
+    let next_tap: u32 = if consume_taps { 0u32 } else { tap }
+    if desired == 0u32 && !was_active {
+        let idle_raw: u64 = held.to_u64() | (next_tap.to_u64() << 8u64)
+        if idle_raw != raw {
+            RtC.mrt_slot_set(SLOT_AGENT_MOUSE_MIRROR, idle_raw)
+        }
+        return 0u32
+    }
+    let cur: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS)
+    let keep_bot: u32 = if core.bot_driving {
+        core.prev_mouse_buttons & RT_AGENT_MOUSE_BTN_MASK
+    } else {
+        0u32
+    }
+    let clear_mask: u32 = last_mirrored & (~keep_bot)
+    let next_btns: u32 = (cur & (~clear_mask)) | desired
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MOUSE_BUTTONS, next_btns)
+    if frame_addr != 0u64 {
+        raw_write_u32(frame_addr + wire.HF_MOUSE_BUTTONS, next_btns)
+    }
+    let next_active: u64 = if desired != 0u32 { 1u64 } else { 0u64 }
+    let next_raw: u64 = held.to_u64()
+        | (next_tap.to_u64() << 8u64)
+        | (desired.to_u64() << 16u64)
+        | (next_active << 24u64)
+    RtC.mrt_slot_set(SLOT_AGENT_MOUSE_MIRROR, next_raw)
+    if desired != 0u32 { wire.OUT_MOVEMENT_OVERRIDE } else { 0u32 }
+}
+
 priv fn drain_agent_actions(
     mut core: RuntimeCore,
     mut mods: BuiltinMods,
@@ -2078,7 +2163,9 @@ priv fn drain_agent_actions(
             routes.legacy_cmd != 0u64
         }
         let mc_screen_open: bool = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32
-        if has_client_cmd_ring && mc_screen_open && !rt_has_open_marrow_panel(core, mods) {
+        let panel_open: bool = rt_has_open_marrow_panel(core, mods)
+        rt_record_agent_mouse_mirror(mouse_events.view_of(), !mc_screen_open && !panel_open)
+        if has_client_cmd_ring && mc_screen_open && !panel_open {
             let payload: [u8; 16] = [0u8; 16]
             let mi: u64 = 0u64
             while mi < mouse_events.len() {
@@ -2844,10 +2931,11 @@ priv fn rt_norm_mc_font_id(id: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => id.clone() }
 }
 
-priv fn clear_registered_mc_font_json(mut ctx: ui.UiContext, id: str) -> bool {
+priv fn clear_registered_mc_font_json_range(mut ctx: ui.UiContext, id: str, end_excl: u64) -> bool {
     let target: str = rt_norm_mc_font_id(id)
     let removed: bool = false
-    let i: u64 = ctx.font_bridge.system.defs.len()
+    let n: u64 = ctx.font_bridge.system.defs.len()
+    let i: u64 = if end_excl < n { end_excl } else { n }
     while i > 0u64 {
         let idx: u64 = i - 1u64
         if std.bytes.eq(rt_norm_mc_font_id(ctx.font_bridge.system.defs[idx].id), target) {
@@ -2862,6 +2950,21 @@ priv fn clear_registered_mc_font_json(mut ctx: ui.UiContext, id: str) -> bool {
         i = idx
     }
     removed
+}
+
+priv fn clear_registered_mc_font_json(mut ctx: ui.UiContext, id: str) -> bool {
+    clear_registered_mc_font_json_range(mut ctx, id, ctx.font_bridge.system.defs.len())
+}
+
+priv fn reset_mc_font_atlas_and_reload(core: RuntimeCore, mut ctx: ui.UiContext) {
+    ui.clear_resolved_atlas(mut ctx.font_bridge)
+    ctx.use_unicode_atlas = false
+    if core.mc_font_default_json.len() > 0u64 {
+        let _reloaded: bool = try_load_mc_default_font_json(
+            mut ctx,
+            core.mc_font_default_json.view_of(),
+        )
+    }
 }
 
 priv fn rt_mc_font_json_active_ref_ids(
@@ -4383,7 +4486,9 @@ priv fn poll_control_inner(
     }
     let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
     let key_suppressed: bool = marrow_screen_consuming_keys(core, mods, 0u32)
+    let mouse_suppressed: bool = key_suppressed || rt_has_open_marrow_panel(core, mods)
     let key_out: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, key_suppressed, false)
+        | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, false)
     if frame_addr != 0u64 {
         let cur_out: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_FLAGS) | key_out
         let final_out: u32 = if core.agent.quit_requested { cur_out | wire.OUT_QUIT } else { cur_out }
@@ -4463,6 +4568,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core.prev_mouse_buttons = 0u32
     core.mouse_clicked = false
     core.mouse_right_clicked = false
+    rt_reset_agent_mouse_mirror()
     core.key_mods = 0u8
     core.typed_chars.clear()
     core.scroll_y = 0.0f32
@@ -4689,6 +4795,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.mod_count = BUILTIN_MOD_COUNT
     core.bot_driving = false
     core.bot_hotbar_key = 0u32
+    rt_reset_agent_mouse_mirror()
     core.prev_target_block_id = 0u32
     core.frame_begin_ns = 0u64
     core.ui_icons_dirty = false
@@ -4860,6 +4967,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, false)
         }
         let screen_consumed_before: bool = marrow_screen_consuming_keys(core, mods, 0u32)
+        let panel_open_before: bool = rt_has_open_marrow_panel(core, mods)
         let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
         write_fog_override(mut core, frame_addr)
         let _world_ok: bool = drain_world_actions(mut core)
@@ -4920,7 +5028,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         let screen_consumed: bool = screen_consumed_before || marrow_screen_consuming_keys(core, mods, out_flags)
+        let mouse_suppressed: bool = screen_consumed || panel_open_before || rt_has_open_marrow_panel(core, mods)
         out_flags = out_flags | rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, screen_consumed, true)
+        out_flags = out_flags | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, true)
         core.keys_tapped_tick = [0u64; 8]
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_SERVER_TICK {
@@ -6677,14 +6787,7 @@ priv fn apply_config_inner(
                 let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
                 let removed: bool = clear_registered_mc_font_json(mut ctx_f, "minecraft:include/default")
                 if removed {
-                    ctx_f.font_bridge.system.providers.clear()
-                    ctx_f.use_unicode_atlas = false
-                    if core.mc_font_default_json.len() > 0u64 {
-                        let _reloaded: bool = try_load_mc_default_font_json(
-                            mut ctx_f,
-                            core.mc_font_default_json.view_of(),
-                        )
-                    }
+                    reset_mc_font_atlas_and_reload(core, mut ctx_f)
                 }
                 std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
             }
@@ -6695,11 +6798,15 @@ priv fn apply_config_inner(
             let uh_f: u64 = ui_handle()
             if uh_f != 0u64 {
                 let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
+                let prev_defs: u64 = ctx_f.font_bridge.system.defs.len()
                 let ok_inc: bool = try_register_mc_font_json(
                     mut ctx_f,
                     "minecraft:include/default",
                     json_bytes.view_of(),
                 )
+                if ok_inc && clear_registered_mc_font_json_range(mut ctx_f, "minecraft:include/default", prev_defs) {
+                    reset_mc_font_atlas_and_reload(core, mut ctx_f)
+                }
                 std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
                 if !ok_inc {
                     return -2i32
@@ -6749,7 +6856,7 @@ priv fn apply_config_inner(
         if core.initialized {
             let _wp_ok: bool = worker_pool_init(clamped)
         }
-    } else if key == "demo.hud" || key == "ember.scene" {
+    } else if key == "demo.hud" {
         let warn_msg: str = "removed legacy config key '${key}' ignored"
         core.last_error = warn_msg.clone()
         agent.record_log(mut core.agent, 1u8, "runtime", warn_msg, "")
