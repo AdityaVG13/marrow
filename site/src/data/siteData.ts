@@ -150,7 +150,7 @@ test "draws coordinates" {
     let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
         sim,
         |mut st: marrow.SimState| -> bool {
-            st.tree.len() == 2u64
+            st.surfaces.len() == 1u64 && st.tree.len() == 1u64
         },
     )
     assert ok
@@ -804,8 +804,8 @@ public class CompassClient implements ClientModInitializer {
     bloodCode: `namespace compass
 
 /// Draws the compass header directly in the Hud2d hook.
-pub fn on_hud_2d() needs { marrow.Ui } {
-    marrow.Ui.text("compass.title", "Compass", 16.0f32, 16.0f32, 0xF2F2EFFFu32)
+pub fn on_hud_2d() needs { marrow.UiV2 } {
+    marrow.UiV2.glyph_run("compass.title", "Compass", 16.0f32, 16.0f32, 0u8, 1.0f32, 0xF2F2EFFFu32, marrow.GLYPH_FLAG_SHADOW)
 }
 
 Mod {
@@ -852,10 +852,11 @@ Mod {
     side: .Both
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Assets, .Machine]
-    hooks: [.RegisterContent, .ServerTick]
+    hooks: [.ServerTick]
 }
 
-pub fn on_register_content(mut b: content.ContentPackBuilder) {
+/// Registers the kiln block into a ContentPackBuilder.
+pub fn register_kiln(mut b: content.ContentPackBuilder) {
     let def: content.BlockDef = content.BlockDef {
         id_hash: 0u64
         name_off: 0u32
@@ -873,6 +874,16 @@ pub fn on_register_content(mut b: content.ContentPackBuilder) {
         map_color: 0xFF707070u32
     }
     b.add_block("ember", "kiln", def)
+}
+
+/// Build-time exporter called by marrow fuse --compile to pack MCNT defs.
+pub fn build_ember_mcnt_clot() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_kiln(mut b)
+    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move b)
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    clot.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt.view_of())
+    pack.ClotBuilder.finish(move clot)
 }`,
     delta: "No Forge · no TileEntity subclasses",
     summary: "Attach to unmodified vanilla 1.7.10 on Java 8 + LWJGL 2 without subclassing legacy Block or TileEntity internals.",
