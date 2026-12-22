@@ -3,7 +3,7 @@ import type { DocPage } from "../docsTypes";
 export const DEEP_DIVE_GUIDES: DocPage[] = [
   {
     slug: "architecture",
-    group: "Deep dive",
+    group: "Test & ship",
     title: "Architecture",
     short: "Architecture",
     readTime: "4 min",
@@ -24,14 +24,14 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
         rows: [
           ["MC 26.1.2 (Java 25)", "Verified standalone vanilla client bridge (direct Mojang JAR, zero fallbacks)."],
           ["MC 1.21.1 (Java 25)", "Verified standalone vanilla client bridge (Java 25 + official LWJGL 3.4.1)."],
-          ["MC 1.7.10", "Planned: pure vanilla standalone bridge without legacy loader shims."],
+          ["MC 1.7.10 (Java 8)", "Vanilla 1.7.10 title-screen boot verified live; GL init and full mod parity in progress."],
           ["Dedicated Server", "Headless tick, player lifecycle, and binary mod messaging channel."],
         ],
       },
       { type: "h2", id: "clot", text: "16-slot .clot binary image" },
       {
         type: "p",
-        text: "`marrow fuse` compiles manifests, dependency order, hook tables, assets, and content tables into one immutable `pack.clot` file. It starts with a 64-byte `CLOTIMG1` header (including a BLAKE3-256 digest) followed by a 256-byte directory pointing to **16** 64-byte-aligned section slots:",
+        text: "`marrow fuse` packs manifests, dependency order, hook tables, capability bitmaps, and `assets/` from a pack directory into one immutable, BLAKE3-verified `pack.clot` file (compiling external Blood mods into dynamic `.bmod`s and emitting content tables directly inside `marrow fuse` is in progress; today `pack.ClotBuilder` builds content sections). It starts with a 64-byte `CLOTIMG1` header (including a BLAKE3-256 digest) followed by a 256-byte directory pointing to **16** 64-byte-aligned section slots:",
       },
       {
         type: "table",
@@ -41,7 +41,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
           ["1", "`SECT_TOPO_ORDER`", "Pre-sorted deterministic initialization order."],
           ["2", "`SECT_HOOK_TABLES`", "64-slot lifecycle and frame dispatch tables."],
           ["3", "`SECT_CAP_BITMAP`", "Resolved deny-by-default capability masks."],
-          ["4", "`SECT_ASSET_VFS`", "Sorted `xxh64` asset index (`11.2 ns` lookup)."],
+          ["4", "`SECT_ASSET_VFS`", "Sorted `xxh64` asset index (`12.26 ns` lookup)."],
           ["5", "`SECT_BIN_TABLES`", "Mod-defined read-only binary lookup tables."],
           ["6", "`SECT_CLASS_PATCHES`", "Version-specific host bridge patch metadata."],
           ["7", "`SECT_TEX_ATLAS`", "Packed texture atlas pages and UV coordinates."],
@@ -57,7 +57,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
       },
       {
         type: "p",
-        text: "Readers are verified with `@budget(max_heap_allocs: 0)` and map directly into memory via `mmap`. Warm 200-mod pack load was measured at **51.2 µs** (50.8 µs mmap + 0.4 µs header; +21.3 µs BLAKE3 verification).",
+        text: "Readers are verified with `@budget(max_heap_allocs: 0)` and map directly into memory via `mmap`. Warm 200-mod synthetic pack load was measured at **56.1 µs** (55.6 µs mmap + 0.5 µs header; +22.1 µs BLAKE3 verification, median run in `marrow_200mod.json`).",
       },
       { type: "h2", id: "hostframe", text: "Shared 4,096-byte HostFrame" },
       {
@@ -77,13 +77,13 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
           ["0xD00..0xFFF", "768 B", "UTF-8 status and overlay scratch exchange."],
         ],
       },
-      { type: "h2", id: "dag", text: "Strict Tier 0–6 DAG & zero Java ticking" },
+      { type: "h2", id: "dag", text: "Strict Tier 0..6 DAG & zero Java ticking" },
       {
         type: "list",
         items: [
-          "Every Marrow package obeys `Tier(dep) < Tier(pkg)` across Tiers `0..6` (verified by `marrow check`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies.",
+          "All 75 workspace packages obey `Tier(dep) < Tier(pkg)` across Tiers `0..6` (verified by `marrow check`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies.",
           "Custom machines, cables, and chests use `BLK_TICKLESS`, so zero Java `BlockEntity` objects tick on the JVM heap. Simulation runs in flat SoA and CSR arrays inside Blood.",
-          "On Windows x64, a 10,000-node flat-array tick ran in **29.48 µs** (`0 B` allocated, 7,500 edges) compared with OpenJDK 25 `HashMap<Long, BlockEntity>` at **181.44 µs** (`180.0 KB/tick`) and cached direct-ref OOP at **80.03 µs**, all with the same 7,500-edge topology and bit-exact checksum `62670352`.",
+          "On Windows x64, a 10,000-node flat-array tick ran in **35.56 µs** (`0 B` allocated, 7,500 edges, **5.10x** faster than OpenJDK 25 `HashMap<Long, BlockEntity>` at **181.44 µs** / `180.0 KB/tick`, and **2.25x** faster than cached direct-ref OOP at **80.03 µs**), all with the same 7,500-edge topology and bit-exact checksum `62670352`.",
         ],
       },
     ],

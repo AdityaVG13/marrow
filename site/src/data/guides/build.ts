@@ -4,7 +4,7 @@ const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood library, headless tests, standalone block and item proxy, and video recorder all work today. Some sample media slots are still being captured.",
+  text: "The Blood libraries, `SimHost` tests, standalone `1.21.1` / `26.1.2` block and item proxy, and loopback agent server (including `/record/*`) work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
 };
 
 export const BUILD_GUIDES: DocPage[] = [
@@ -13,7 +13,7 @@ export const BUILD_GUIDES: DocPage[] = [
   // -------------------------------------------------------------------------
   {
     slug: "first-block",
-    group: "Build one thing",
+    group: "Tutorials",
     title: "Your first block",
     short: "Your first block",
     readTime: "4 min",
@@ -79,11 +79,11 @@ pub fn pedestal_def() -> content.BlockDef {
 
 /// Registers \`ember:ember_pedestal\` into a fused content table.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
-    pack.add_block("ember", "ember_pedestal", pedestal_def())
+    content.ContentPackBuilder.add_block(mut pack, "ember", "ember_pedestal", pedestal_def())
 }`,
         disclosureLabel: "Show model, blockstate, lang JSON & manifest",
         disclosureCode: {
-          lang: "json",
+          lang: "text",
           label: "assets/ember/ JSON files",
           code: `// assets/ember/models/block/ember_pedestal.json
 {
@@ -109,14 +109,15 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
       { type: "h2", id: "bundle", text: "3. Bundle into pack.clot" },
       {
         type: "p",
-        text: "Verify your tests, fuse `ember/` into `pack.clot` (which packs the content table into slot 10 `SECT_CONTENT_DEFS` and the PNG into slot 4 `SECT_ASSET_VFS`), and inspect the result.",
+        text: "Verify your tests, fuse the parent `mods/` directory containing `ember/` into `pack.clot` (today `marrow fuse` packs manifests, hook tables, and `assets/` into slot 4 `SECT_ASSET_VFS`; use `pack.ClotBuilder` for slot 10 `SECT_CONTENT_DEFS` until external mod compilation lands in `marrow fuse`), and inspect the result.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "place", text: "4. Place and photograph headlessly" },
@@ -131,10 +132,10 @@ marrow inspect pack.clot`,
         code: `marrow drive goto 0,64,0
 marrow drive look at 0,64.5,2
 marrow drive place 0,64,2 --block ember:ember_pedestal
-marrow drive act '{"cmd":"/time set 6000"}'
+marrow drive act '{"type":"cmd","text":"/time set 6000"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o pedestal-day.png
-marrow drive act '{"cmd":"/time set 18000"}'
+marrow drive act '{"type":"cmd","text":"/time set 18000"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o pedestal-night.png`,
       },
@@ -161,7 +162,7 @@ marrow drive shot --stage final -o pedestal-night.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-weapon",
-    group: "Build one thing",
+    group: "Tutorials",
     title: "Your first weapon",
     short: "Your first weapon",
     readTime: "6 min",
@@ -274,6 +275,7 @@ Mod {
 Package {
     name: "ember"
     caps: []
+    unloaded: ["marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
         Dep { name: "content", caps: [] },
@@ -309,27 +311,29 @@ test "crit deals 1.5x and burst spawns 36 deterministic sparks" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "record", text: "4. Spawn a zombie and record headlessly" },
       {
         type: "p",
-        text: "Launch the client headlessly with `--seed 0x6D6172726F77 --agent --headless`, give yourself the blade, spawn a zombie three blocks ahead, lock recording to `--fixed-step`, look at the zombie, and swing. Because `--fixed-step` ties the simulation clock to the video frame counter, the clip is reproducible down to the exact tick.",
+        text: "Launch the client headlessly with `--seed 0x6D6172726F77 --agent --headless`, give yourself the blade, spawn a zombie three blocks ahead, start recording via `POST /record/start` with `pace: \"fixed_step\"`, look at the zombie, and swing. Because `fixed_step` ties the simulation clock to the video frame counter, the clip is reproducible down to the exact tick.",
       },
       {
         type: "code",
         lang: "shell",
         label: "test-blade.sh",
         code: `# Launch headless client with fixed seed 0x6D6172726F77 (once per run)
-marrow drive act '{"cmd":"/give @p ember:ember_blade 1"}'
-marrow drive act '{"cmd":"/summon minecraft:zombie 0 64 3"}'
+# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow drive act '{"type":"cmd","text":"/give @p ember:ember_blade 1"}'
+marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
 marrow drive look at 0,65,3
-marrow drive record start slash-crimson.mp4 --fixed-step --fps 60
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"slash-crimson.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
-marrow drive attack
+marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 40
 marrow drive shot --stage final -o impact-crimson.png
-marrow drive record stop`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
       },
       { type: "h2", id: "watch-first", text: "5. Watch your first clip" },
       {
@@ -345,7 +349,7 @@ marrow drive record stop`,
           pending: false,
           label: "Ember Blade: crimson slash",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 30 frames",
-          command: "marrow drive record start slash-crimson.mp4 --fixed-step && marrow drive look at 0,65,3 && marrow drive attack && marrow drive record stop",
+          command: "marrow drive look at 0,65,3 && marrow drive act '{\"type\":\"attack\",\"target\":[0.0,65.0,3.0]}' && marrow drive shot --stage final -o impact-crimson.png",
           src: "/media/docs/first-weapon-crimson.webm",
           poster: "/media/docs/first-weapon-crimson-poster.webp",
           caption: "Fixed-step crimson slash burst recorded headlessly on vanilla 26.1.2.",
@@ -354,7 +358,7 @@ marrow drive record stop`,
       { type: "h2", id: "tweak", text: "6. Change one line: crimson → ice blue" },
       {
         type: "p",
-        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save (`marrow dev` rebuilds in **~292 ms**), and re-run the exact same script with `--seed 0x6D6172726F77`:",
+        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save (fast native reload via `marrow dev`; live E2E timing benchmark in progress), and re-run the exact same script with `--seed 0x6D6172726F77`:",
       },
       {
         type: "code",
@@ -370,12 +374,13 @@ pub const SLASH_COLOR: u32 = 0x38BDF8FFu32`,
         lang: "shell",
         label: "Terminal",
         code: `# Re-run the exact same sequence with --seed 0x6D6172726F77
-marrow drive record start slash-ice.mp4 --fixed-step --fps 60
+# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"slash-ice.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
-marrow drive attack
+marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 40
 marrow drive shot --stage final -o impact-ice.png
-marrow drive record stop
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"
 
 # Quantify the pixel diff and render a 5x highlight PNG
 marrow diff-png impact-crimson.png impact-ice.png --out-diff impact-diff.png`,
@@ -418,7 +423,7 @@ marrow diff-png impact-crimson.png impact-ice.png --out-diff impact-diff.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-entity",
-    group: "Build one thing",
+    group: "Tutorials",
     title: "Your first entity",
     short: "Your first entity",
     readTime: "5 min",
@@ -525,18 +530,19 @@ pub fn make_wisp_rig() -> (anim.Skeleton, anim.AnimClip) {
       { type: "h2", id: "capture", text: "3. Spawn headlessly and walk away" },
       {
         type: "p",
-        text: "Summon the wisp right behind you, start a `--fixed-step` recording, walk 10 blocks away with `marrow drive goto`, turn around with `look at`, and watch it glide along the `AStar3D` waypoints.",
+        text: "Summon the wisp right behind you, start a `fixed_step` recording via `POST /record/start`, walk 10 blocks away with `marrow drive goto`, turn around with `look at`, and watch it glide along the `AStar3D` waypoints.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive act '{"cmd":"/summon ember:cinder_wisp 0 65 1"}'
-marrow drive record start wisp-follow.mp4 --fixed-step --fps 60
+        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow drive act '{"type":"cmd","text":"/summon ember:cinder_wisp 0 65 1"}'
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"wisp-follow.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive goto 10,64,1
 marrow drive look at 4,65,1
 marrow drive wait --frames 90
-marrow drive record stop`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
       },
       {
         type: "demo",
@@ -547,7 +553,7 @@ marrow drive record stop`,
           pending: false,
           label: "Cinder Wisp: warm ember vs. sky cyan",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 60 frames",
-          command: "marrow drive goto 10,64,1 && marrow drive wait --frames 90 && marrow drive record stop",
+          command: "marrow drive goto 10,64,1 && marrow drive look at 4,65,1 && marrow drive wait --frames 90",
           before: { label: "Warm ember", note: "0xFF8A3DFF", src: "/media/docs/first-entity-compare-before.webm", poster: "/media/docs/first-entity-compare-before-poster.webp" },
           after: { label: "Sky cyan", note: "0x38BDF8FF", src: "/media/docs/first-entity-compare-after.webm", poster: "/media/docs/first-entity-compare-after-poster.webp" },
           caption: "2-bone animated Cinder Wisp mesh with orbiting shards and rising embers, comparing warm ember versus sky cyan tint. Bobbing height and AStar3D pathing are verified in SimHost tests.",
@@ -561,7 +567,7 @@ marrow drive record stop`,
   // -------------------------------------------------------------------------
   {
     slug: "first-machine",
-    group: "Build one thing",
+    group: "Tutorials",
     title: "Your first machine & network",
     short: "Your first machine",
     readTime: "5 min",
@@ -664,14 +670,16 @@ test "forge connects to neighbor and accepts raw iron" {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow fuse ember -o pack.clot
+        code: `# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow fuse ./mods -o pack.clot
 marrow drive place 0,64,2 --block ember:ember_forge
 marrow drive place 1,64,2 --block minecraft:chest
 marrow drive interact 0,64,2
-marrow drive inspect 0,64,2
-marrow drive record start forge-200t.mp4 --fixed-step --fps 60
+marrow drive state
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"forge-200t.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 120
-marrow drive record stop`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
       },
       { type: "h2", id: "tweak", text: "4. Tweak processing speed and compare" },
       {
@@ -687,7 +695,7 @@ marrow drive record stop`,
           pending: false,
           label: "Ember Forge: 200 ticks vs. 80 ticks",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 60 frames",
-          command: "marrow drive inspect 0,64,2 && marrow drive record start forge-80t.mp4 --fixed-step",
+          command: "marrow drive interact 0,64,2 && marrow drive state && marrow drive wait --frames 120",
           before: { label: "Before · 200 ticks", note: "10.0 s / ingot", src: "/media/docs/first-machine-compare-before.webm", poster: "/media/docs/first-machine-compare-before-poster.webp" },
           after: { label: "After · 80 ticks", note: "4.0 s / ingot", src: "/media/docs/first-machine-compare-after.webm", poster: "/media/docs/first-machine-compare-after-poster.webp" },
           caption: "Same seed, placement, and input stack. Only FORGE_DURATION_TICKS changed.",
@@ -701,7 +709,7 @@ marrow drive record stop`,
   // -------------------------------------------------------------------------
   {
     slug: "first-ui",
-    group: "Build one thing",
+    group: "Tutorials",
     title: "Your first custom UI",
     short: "Your first custom UI",
     readTime: "4 min",
@@ -727,8 +735,8 @@ marrow drive record stop`,
         type: "table",
         headers: ["Kit package / style", "Look & feel", "Best for"],
         rows: [
-          ["marrow/kits/vanilla", "Classic Minecraft 9-slice beveled stone (`Light`) or dark slate (`Dark`), recessed wells, notched corners (`KitStyle.Vanilla`).", "Default for machines, inventories, crafting screens, and survival HUDs."],
-          ["marrow/kits/studio", "High-density dark charcoal palette with crisp edges and `HighContrast` option (`KitStyle.Studio`).", "Optional technical monitors and developer overlays."],
+          ["kit_vanilla (marrow/kits/vanilla)", "Classic Minecraft 9-slice beveled stone (`Light`) or dark slate (`Dark`), recessed wells, notched corners (`KitStyle.Vanilla`).", "Default for machines, inventories, crafting screens, and survival HUDs."],
+          ["kit_studio (marrow/kits/studio)", "High-density dark charcoal palette with crisp edges and `HighContrast` option (`KitStyle.Studio`).", "Optional technical monitors and developer overlays."],
         ],
       },
       { type: "h2", id: "code", text: "2. Lay out the panel and resolve the theme" },
@@ -791,10 +799,10 @@ pub fn draw_forge_screen(dark: bool, stored_energy: i64) -> bool needs { marrow.
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive act '{"key":"K"}'
+        code: `marrow drive act '{"type":"key","key":"K"}'
 marrow drive tree
 marrow drive shot --stage ui -o forge-ui-light.png
-marrow drive act '{"click":"ember:dark"}'
+marrow drive act '{"type":"click","id":"ember:dark"}'
 marrow drive wait --frames 2
 marrow drive shot --stage ui -o forge-ui-dark.png`,
       },
@@ -807,7 +815,7 @@ marrow drive shot --stage ui -o forge-ui-dark.png`,
           pending: false,
           label: "Ember Forge UI: Light vs. Dark slate",
           badge: "seed 0x6D6172726F77 · identical layout",
-          command: "marrow drive act '{\"click\":\"ember:dark\"}' && marrow drive shot --stage ui -o forge-ui-dark.png",
+          command: "marrow drive act '{\"type\":\"click\",\"id\":\"ember:dark\"}' && marrow drive shot --stage ui -o forge-ui-dark.png",
           before: { label: "Light stone", note: "ThemeMode.Light", src: "/media/docs/first-ui-compare-before.webp" },
           after: { label: "Dark slate", note: "ThemeMode.Dark", src: "/media/docs/first-ui-compare-after.webp" },
           caption: "Same pixel-aligned Minecraft layout in light stone and dark slate.",
@@ -821,7 +829,7 @@ marrow drive shot --stage ui -o forge-ui-dark.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-command",
-    group: "Build one thing",
+    group: "Tutorials",
     title: "Your first command",
     short: "Your first command",
     readTime: "4 min",
@@ -941,7 +949,7 @@ marrow drive logs --since 0`,
   // -------------------------------------------------------------------------
   {
     slug: "first-worldgen",
-    group: "Build one thing",
+    group: "World",
     title: "Biomes & ores",
     short: "Biomes & ores",
     readTime: "4 min",
@@ -1047,12 +1055,13 @@ test "vein graph matches bit-for-bit across two independent runs" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o run1.clot && marrow fuse ember -o run2.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o run1.clot && marrow fuse ./mods -o run2.clot
 marrow inspect run1.clot --json
 marrow inspect run2.clot --json
 
 # Carve a clean slice headlessly and snapshot it
-marrow drive act '{"cmd":"/fill 0 -48 0 15 24 0 minecraft:air"}'
+marrow drive act '{"type":"cmd","text":"/fill 0 -48 0 15 24 0 minecraft:air"}'
 marrow drive look at 8,-12,1
 marrow drive shot --stage final -o ore-slice-062.png`,
       },
@@ -1065,7 +1074,7 @@ marrow drive shot --stage final -o ore-slice-062.png`,
           pending: false,
           label: "Emberite ore cross-section: default vs. rich",
           badge: "seed 0x6D6172726F77 · chunk (0, 0) · y = -48..24",
-          command: "marrow drive act '{\"cmd\":\"/fill 0 -48 0 15 24 0 minecraft:air\"}' && marrow drive shot -o ore-slice.png",
+          command: "marrow drive act '{\"type\":\"cmd\",\"text\":\"/fill 0 -48 0 15 24 0 minecraft:air\"}' && marrow drive shot -o ore-slice.png",
           before: { label: "Before · threshold 0.62", note: "7 ore blocks", src: "/media/docs/first-worldgen-compare-before.webp" },
           after: { label: "After · threshold 0.48", note: "18 ore blocks", src: "/media/docs/first-worldgen-compare-after.webp" },
           caption: "Same chunk seed and slice. Lowering VEIN_THRESHOLD grows the same ore pockets.",

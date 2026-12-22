@@ -1,7 +1,6 @@
-import type { DocPage } from "../docsTypes";
+import type { DocGroup, DocPage } from "../docsTypes";
 
-// Remove the type assertion once "Coming from" is added to DocGroup in ../docsTypes.ts.
-const COMING_FROM_GROUP = "Coming from" as DocPage["group"];
+const COMING_FROM_GROUP: DocGroup = "Coming from";
 
 export const COMING_FROM_LIBS: DocPage[] = [
   // -------------------------------------------------------------------------
@@ -23,8 +22,8 @@ export const COMING_FROM_LIBS: DocPage[] = [
       {
         type: "callout",
         tone: "status",
-        title: "What ships today vs. planned modular UI core",
-        text: "**Shipping today:** `layout` (`LayoutTree`, `ExclusionSet`, `compute_virtual_grid`, `scrollbar_thumb`, `Spring`), `ui` (single instanced draw call over `40 B` `UiInstance` records, `5` Z-layers, `uClips[32]` shader-side scissor table, `draw_sprite_subrect`, `draw_nine_slice`, `item_slot`, `begin_tooltip`, automatic `UiNode` JSON tree), `kit_vanilla`, `theme` (`ThemeTokens`, `decode_theme_bcfg`, `48` procedural sprites), `net` (`BitWriter`, `DirtyFields`, `PacketRouter`, `ScreenTable`), and `expr` (replaces `134` vendored EvalEx Java files). **Planned (3-phase clean-room blueprint, zero LGPL-3.0 code or assets copied):** `layout.Constraint`, Tier-4 `mui` (`MuiFrame`, `ScrollState`, `DragState`, `PopupState`, `Drawable`, `SlotGroupDef`, `route_quick_move`, `ghost_slot`), `net.SyncSchema` typed handles, `theme` JSON inheritance overrides (`marrow_themes.json`), and the `F3+U` widget-bounds overlay.",
+        title: "What ships today vs. actively finishing",
+        text: "**Recommended long-term API:** build on `layout` (including `packages/engine/layout/constraint.blood` with `Constraint`, `solve_constraint`, `FlexSpec`, `GridSpec`, `ScrollState`, `DraggablePanel`, and `PagedState`), `ui` (`Drawable`, `DragPayload`, `ghost_drop_target`, `emit_debug_bounds_overlay`, `draw_sprite_subrect`, `draw_nine_slice`, `draw_tiled_rect`, `item_slot`, `begin_tooltip`, single instanced draw call over `40 B` `UiInstance` records, `5` Z-layers, `uClips[32]` scissor table, and automatic `UiNode` tree), and `kits/vanilla` (`kit_vanilla`) over `needs { marrow.Ui }`. Typed sync (`net.SyncSchema`, `SyncState`, `SyncBool`, `SyncI64`, `SyncF32`, `SyncStr`, `SyncStack`, `SyncAccess.ServerOnly` / `ClientWritable`), JSON theme inheritance (`theme.ThemeRegistry`), container routing (`storage.SlotGroupRule`, `apply_container_click`), and `expr` are all implemented in Blood with unit tests. Note: `packages/engine/mui` is being consolidated into `layout` and `kits/vanilla`, so target `layout` + `kit_vanilla` on `needs { marrow.Ui }` for new mods. **Actively finishing:** compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse`, full live `marrow.World` host mirroring, and live `/marrow reload themes` wiring.",
       },
       { type: "h2", id: "mui-map", text: "1. Concept and API map" },
       {
@@ -33,65 +32,65 @@ export const COMING_FROM_LIBS: DocPage[] = [
         rows: [
           [
             "ModularPanel / SecondaryPanel",
-            "`kit_vanilla.container_panel` / `marrow.Ui.panel` (planned: `mui.MuiFrame.panel`, `PopupState`, `DragState`)",
+            "`kit_vanilla.container_panel`, `marrow.Ui.panel`, `layout.DraggablePanel`, `layout.PagedState`",
             "No mutable `CLOSED`/`WAIT_DISPOSING`/`DISPOSED` enum or `dispose()` double-free. Panels snap to the integer pixel grid.",
           ],
           [
             "resizer().leftRel().center().coverChildren()",
-            "`layout.center_in`, `split_*`, `LayoutTree` (planned: `layout.Constraint` + `resolve_constraint`)",
-            "Single-pass deterministic `measure -> arrange -> emit` with `snap_pixels`. No recursive `anotherResize` retries.",
+            "`layout.Constraint`, `layout.solve_constraint`, `layout.cover_children`, `layout.center_in`",
+            "Single-pass deterministic `measure -> arrange -> emit` in `packages/engine/layout/constraint.blood`. No recursive `anotherResize` retries.",
           ],
           [
             "Flow.row() / Flow.column()",
-            "`layout.style_row()` / `layout.style_col()` on `layout.LayoutTree` (planned: `mui` `.row()` / `.col()`)",
+            "`layout.FlexSpec`, `layout.solve_flex_row` / `solve_flex_col`, or `layout.LayoutTree` (`style_row` / `style_col`)",
             "Flat SoA arena reused across frames via `clear()`. Retains heap capacity with zero per-frame allocations.",
           ],
           [
             "Grid / ListWidget",
-            "`layout.compute_virtual_grid`, `grid_cell_rect`, `fit_columns` (planned: `mui.grid`, `virtual_grid`)",
+            "`layout.GridSpec` (`GridSpec.cell_rect`), `layout.compute_virtual_grid`, `grid_cell_rect`, `fit_columns`",
             "`O(1)` `f64` visible-range math handles 1M+ rows without building off-screen widgets.",
           ],
           [
             "ScrollData",
-            "`layout.scrollbar_thumb`, `layout.Spring`, `marrow.Ui.push_clip` (planned: `ScrollState` with `cancel_edge`)",
+            "`layout.ScrollState`, `kit_vanilla.mc_scrollbar`, `layout.Spring`, `marrow.Ui.push_clip`",
             "Clipping uses a `uClips[32]` shader table instead of clearing `GL_STENCIL_BUFFER_BIT`.",
           ],
           [
             "IDrawable / UITexture / GuiTextures",
-            "`ui.draw_sprite_subrect`, `ui.draw_nine_slice`, `ui.draw_tiled_rect`, `theme.SPR_*`, `kit_vanilla` (planned: `mui.Drawable` enum)",
-            "All `48` procedural sprites live in one `256x256` atlas; imported mod sheets share the owned `2048x2048` `uItem` shelf atlas.",
+            "`ui.Drawable` (`draw_drawable`, `draw_drawable_stack`), `ui.draw_sprite_subrect`, `ui.draw_nine_slice`, `ui.draw_tiled_rect`, `kit_vanilla`",
+            "Value-type drawable enum (`None`, `Color`, `Border`, `NineSlice`, `Sprite`, `Item`). Procedural sprites live in one `256x256` atlas; imported mod sheets share the `2048x2048` `uItem` atlas.",
           ],
           [
             "RichTooltip / RichText",
-            "`ui.begin_tooltip` / `push_tooltip_line` / `end_tooltip`, `kit_vanilla.mc_tooltip`, `layout.place_tooltip`",
-            "Renders unclipped on `LAYER_TOOLTIP`. Planned `mui.tooltip` adds dwell delay and inline `Drawable` icons.",
+            "`ui.draw_rich_text`, `ui.begin_tooltip` / `push_tooltip_line` / `end_tooltip`, `kit_vanilla.mc_tooltip`, `layout.place_tooltip`",
+            "Renders unclipped on `LAYER_TOOLTIP` with screen-clamped placement.",
           ],
           [
             "IntSyncValue / ItemSlotSH / SlotGroup",
-            "`net.BitWriter`, `DirtyFields`, `ScreenTable` + `kit_vanilla.mc_slot` (planned: `net.SyncSchema`, `SlotGroupDef`, `route_quick_move`)",
-            "No string sync keys on the wire. Planned `SyncSchema` sends typed 2-byte monomorphic handles (`BoolKey`, `I64Key`, `F32Key`, `ItemKey`, `FluidKey`, `EnergyKey`), `schema_hash`, and monotonic `screen_rev`.",
+            "`net.SyncSchema`, `net.SyncState`, `storage.SlotGroupRule`, `storage.apply_container_click`, `kit_vanilla.mc_slot`",
+            "No string sync keys on the wire. `SyncSchema` returns typed 2-byte handles (`SyncBool`, `SyncI64`, `SyncF32`, `SyncStr`, `SyncStack`), checks `schema_hash`, and tracks `screen_rev`.",
           ],
           [
             "ThemeAPI JSON overrides",
-            "`theme.decode_theme_bcfg` (planned: `assets/<ns>/marrow_themes.json` via `std.json.Cursor`)",
-            "Planned JSON loader resolves `\"parent\"` DAG chains with Kahn sort, rejects cycles cleanly, and supports per-screen maps and `/marrow reload themes`.",
+            "`theme.ThemeRegistry` (`register_json`, `resolve_screen`, `parse_theme_override`, `parse_theme_index`) + `theme.decode_theme_bcfg`",
+            "Resolves `\"parent\"` DAG chains (depth limit 8), rejects cycles cleanly, and supports `tokens`, `widgets`, `sprites`, and per-screen `screens` maps.",
           ],
           [
             "RecipeViewerGhostIngredientSlot",
-            "`marrow.Ui.hovered_ingredient()`, `ui.register_exclusion` (planned: `DragPayload` + `mui.ghost_slot`)",
-            "Panels auto-register exclusion rects so JEI carves around them. Ghost drops emit `C2SPolicy.PhantomFilter` without touching real inventory.",
+            "`marrow.Ui.hovered_ingredient()`, `ui.register_exclusion`, `ui.DragPayload`, `ui.ghost_drop_target`",
+            "Panels register exclusion rects so JEI carves around them. `ghost_drop_target` inspects `DragPayload` without mutating real inventory.",
           ],
           [
             "Debug mode (Ctrl+Shift+Alt+C)",
-            "Automatic semantic `UiNode` tree (`GET /tree`, `POST /act`, `marrow drive`, `marrow mcp`) + planned `F3+U` overlay",
+            "Semantic `UiNode` tree (`GET /tree`, `POST /act`, `marrow drive`, `marrow mcp`) + `ui.emit_debug_bounds_overlay`",
             "Every widget emits `id`, `role`, `label`, `value`, and `bounds` automatically with no manual `.name(...)` calls.",
           ],
         ],
       },
-      { type: "h2", id: "mui-panel", text: "2. Panels, layout, and sprites (shipping today)" },
+      { type: "h2", id: "mui-panel", text: "2. Panels, layout, and sprites" },
       {
         type: "p",
-        text: "Switch between a classic ModularUI2 builder pyramid and Marrow's reusable `layout.LayoutTree` paired with `kit_vanilla` and `ui.draw_sprite_subrect`. Call `tree.clear()` each frame to keep heap allocations at zero.",
+        text: "Switch between a classic ModularUI2 builder pyramid and Marrow's reusable `layout.LayoutTree` paired with `kit_vanilla` and `ui.draw_sprite_subrect` (for anchor-based positioning, use `layout.Constraint` and `layout.solve_constraint` in `packages/engine/layout/constraint.blood`). Call `tree.clear()` each frame to keep heap allocations at zero.",
       },
       {
         type: "code",
@@ -172,10 +171,10 @@ pub fn draw_crusher(
           },
         ],
       },
-      { type: "h2", id: "mui-sync", text: "3. Typed sync instead of string keys (planned blueprint)" },
+      { type: "h2", id: "mui-sync", text: "3. Typed sync instead of string keys" },
       {
         type: "p",
-        text: "ModularUI2 sends two strings (`panel` and `key`) inside `PacketSyncHandler` on every update and skips revision checks. The planned `net.SyncSchema` extension (built on shipping `net.BitWriter`, `net.DirtyFields`, and `net.ScreenTable`) checks `schema_hash` once on open, verifies monotonic `screen_rev` and `can_interact` before decoding any client write, and uses distinct 2-byte monomorphic handles so mixing a `BoolKey` and `F32Key` fails at compile time.",
+        text: "ModularUI2 sends two strings (`panel` and `key`) inside `PacketSyncHandler` on every update. `net.SyncSchema` and `net.SyncState` (`packages/game/net/ui_sync.blood`, up to `256` fields with a 256-bit dirty mask) pair an `xxh64` `schema_hash` with `screen_id` and monotonic `screen_rev`. Default `add_*` helpers enforce `SyncAccess.ServerOnly`; use `add_*_with(..., SyncAccess.ClientWritable)` for fields a client may modify (after `net.ScreenTable` validates `can_interact` and revision). Distinct 2-byte handles (`SyncBool`, `SyncI64`, `SyncF32`, `SyncStr`, `SyncStack`) prevent mixing field types at compile time.",
       },
       {
         type: "code",
@@ -195,30 +194,36 @@ syncManager.syncValue("redstone", new IntSyncValue(
 syncManager.syncValue("filter", new PhantomItemSlotSH(filterInv, 0));`,
           },
           {
-            label: "In Marrow (planned blueprint)",
+            label: "In Marrow (packages/game/net/ui_sync.blood)",
             lang: "blood",
             code: `namespace my_mod
 
 /// Monomorphic 2-byte handles shared by client UI and server handler.
 @derive(Copy, Eq)
 pub struct CrusherKeys {
-    pub progress: net.F32Key
-    pub redstone: net.I64Key
-    pub filter_item: net.ItemKey
-    pub input_slot: net.ItemKey
+    pub active: net.SyncBool
+    pub progress: net.SyncF32
+    pub redstone: net.SyncI64
+    pub label: net.SyncStr
+    pub input_slot: net.SyncStack
 }
 
-/// Builds the schema once on both sides; S2C_OPEN checks schema_hash.
-pub fn build_crusher_schema() -> (net.SyncSchema, CrusherKeys) {
-    let s: net.SyncSchema = net.SyncSchema.new(0x0104u16)
+/// Builds the schema once on both sides; default access is SyncAccess.ServerOnly.
+pub fn build_crusher_schema() -> (net.SyncSchema, CrusherKeys) fails { net.SyncErr } {
+    let s: net.SyncSchema = net.SyncSchema.new()
     let keys: CrusherKeys = CrusherKeys {
-        progress: s.f32_quant(0.0f32, 1.0f32, 10u8, net.C2SPolicy.ServerOnly)
-        redstone: s.i64_field(net.C2SPolicy.PlayerWrite)
-        filter_item: s.item_slot(true, net.C2SPolicy.PhantomFilter)
-        input_slot: s.item_slot(false, net.C2SPolicy.ContainerClick)
+        active: net.SyncSchema.add_bool(mut s, "active")?
+        progress: net.SyncSchema.add_f32(mut s, "progress")?
+        redstone: net.SyncSchema.add_i64_with(mut s, "redstone", net.SyncAccess.ClientWritable)?
+        label: net.SyncSchema.add_str(mut s, "label")?
+        input_slot: net.SyncSchema.add_stack_with(mut s, "input_slot", net.SyncAccess.ClientWritable)?
     }
-    s.finalize()
     (s, keys)
+}
+
+/// Allocates per-screen sync state (encode deltas with net.encode_s2c_delta).
+pub fn open_crusher_state(schema: net.SyncSchema, screen_id: u32) -> net.SyncState {
+    net.SyncState.new(schema, screen_id, 1u32)
 }`,
           },
         ],
@@ -226,7 +231,7 @@ pub fn build_crusher_schema() -> (net.SyncSchema, CrusherKeys) {
       { type: "h2", id: "mui-theme", text: "4. Theme overrides and live inspection" },
       {
         type: "p",
-        text: "Today `theme.resolve_theme` picks `Light`, `Dark`, or `HighContrast` across `Vanilla` and `Studio` kits, and `theme.decode_theme_bcfg` overrides individual `ThemeTokens`. Phase 3 adds JSON inheritance overlays (`assets/<ns>/marrow_themes.json`) and the `F3+U` bounds overlay on top of the existing `GET /tree` JSON endpoint.",
+        text: "`theme.resolve_theme` picks `Light`, `Dark`, or `HighContrast` across `Vanilla` and `Studio` kits, and `theme.decode_theme_bcfg` overrides individual `ThemeTokens`. For JSON skinning, `theme.ThemeRegistry` (`packages/engine/theme/json.blood`) parses `parent`, `tokens`, `widgets`, `sprites`, and per-screen `screens` maps via `register_json` and `resolve_screen`. For live debugging, pair `ui.emit_debug_bounds_overlay` with the `GET /tree` JSON endpoint.",
       },
       {
         type: "code",
@@ -245,7 +250,7 @@ pub fn build_crusher_schema() -> (net.SyncSchema, CrusherKeys) {
 // Debug overlay: Ctrl+Shift+Alt+C`,
           },
           {
-            label: "In Marrow (planned JSON)",
+            label: "In Marrow (ThemeRegistry JSON)",
             lang: "json",
             code: `{
   "parent": "marrow:vanilla_dark",
@@ -274,7 +279,7 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
         items: [
           "**One instanced draw call:** Every 9-slice panel, glyph, item icon, tiled fluid, and tooltip packs into `40 B` `UiInstance` records sorted across `5` Z-layers. `uClips[32]` replaces `GL_STENCIL_BUFFER_BIT` clears.",
           "**Zero CRTP or GC churn:** No `IWidget` -> `AbstractWidget` -> `Widget<W extends Widget<W>>` chain, no unchecked `getThis()` casts, and no `ArrayList` or `PacketBuffer` allocation per frame or update.",
-          "**Zero Mixins or ASM:** Marrow attaches with a single generated cursor screen on `1.21.1` and `26.1.2` (`1.7.10` standalone launcher is tracked separately). The same Blood UI code runs across every version.",
+          "**Zero Mixins or ASM:** Marrow attaches directly on vanilla `1.21.1` and `26.1.2` (vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress). The same Blood UI code runs across every version.",
           "**Native Minecraft look:** Keep `GL_NEAREST` pixel snapping, stepped 9-slice bevels, recessed inset wells, and hard `1px` drop shadows. Reserve rounded web cards for `marrowmc.com`, not inside the game.",
           "**Built-in automation:** `UiNode` emission powers `GET /tree`, `POST /act`, `marrow drive`, `marrow mcp`, and fast `< 10 ms` in-memory `SimHost` tests via `marrow test`.",
         ],
@@ -293,7 +298,7 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
           },
           {
             title: "Replace string sync keys with binary deltas",
-            text: "Pack state with `net.BitWriter`, `net.DirtyFields`, and `net.ScreenTable` (`bump_revision` + `validate_click`) today, keeping field indexes fixed so moving to `net.SyncSchema` is a one-file change.",
+            text: "Define typed fields with `net.SyncSchema` and `net.SyncState` (default `SyncAccess.ServerOnly`, opting into `SyncAccess.ClientWritable` per field), encode deltas with `net.encode_s2c_delta`, and validate client clicks with `net.ScreenTable` (`bump_revision` + `validate_click`).",
           },
           {
             title: "Verify with SimHost and marrow drive",
@@ -805,17 +810,17 @@ pub fn search_and_save_profile(
     short: "Coming from Sodium & Iris",
     readTime: "6 min",
     summary:
-      "Replace the multi-mod Sodium, ImmediatelyFast, FerriteCore, ModernFix, Lithium, and Iris stack with two first-party Marrow packs: Vessel (10 modules) and Bloodstream (31 live-switchable presets).",
+      "Replace the multi-mod Sodium, ImmediatelyFast, FerriteCore, ModernFix, Lithium, and Iris stack with two first-party Marrow packs: Vessel (10 modules, in active build) and Bloodstream (30 built-in native grading presets plus a clean-room OptiFine/Iris .zip GLSL compiler in active build).",
     blocks: [
       {
         type: "p",
-        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules) and **Bloodstream** (`31` instant-swap presets driven by a single `#version 330 core` pass graph).",
+        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, with a clean-room OptiFine/Iris `.zip` GLSL compiler in active build).",
       },
       {
         type: "callout",
         tone: "status",
         title: "Honest current status",
-        text: "All `10` **Vessel** modules compile and pass unit tests today. **Live JVM/GL hookup and matched idle 3-machine A/B benchmarks** (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **in progress** (`pending` in `tests/bench/receipts/vessel_ab_parity.json`). Earlier **Bloodstream** `1.21.1` FPS receipts ran inside NeoForge alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not yet standalone Marrow without Sodium.",
+        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade Intel Iris Xe Graphics, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** ships `30` built-in native grading presets today (plus `Off`); its clean-room OptiFine/Iris `.zip` GLSL compiler is in active build. Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
       },
       { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
       {
@@ -881,7 +886,7 @@ pub fn search_and_save_profile(
       { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
       {
         type: "p",
-        text: "**Bloodstream** (`mods/bloodstream`) ships **`31` live-switchable presets** (`0 = Off` plus `30` ranked packs) compiled into a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the exact same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6.",
+        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. A clean-room OptiFine/Iris `.zip` GLSL compiler is in active build.",
       },
       {
         type: "table",
@@ -900,12 +905,12 @@ pub fn search_and_save_profile(
           [
             "Disk footprint",
             "`74.2 MiB` for top-30 shaderpack ZIPs; `10.53 MiB` (Fabric + API + Iris + Sodium) or `18.27 MiB` (NeoForge + Iris + Sodium).",
-            "`58.7 KiB` for the Bloodstream 30-pack ZIP (`1,294x` smaller).",
+            "`58.7 KiB` for the Bloodstream 30-preset parameter bundle (parameter structs rather than 30 standalone GLSL shaderpack ZIPs).",
           ],
           [
             "Custom external shaderpacks",
             "Loads arbitrary OptiFine/Iris `.zip` packs with custom `.fsh`/`.vsh` programs.",
-            "Uses parameterized `PackParams` presets over the shared pass graph. Arbitrary OptiFine/Iris `.fsh`/`.vsh` compatibility is not a goal.",
+            "Ships `30` built-in native grading presets (`PackParams`) over the shared pass graph today; a clean-room OptiFine/Iris `.zip` GLSL compiler is in active build.",
           ],
         ],
       },
@@ -1013,7 +1018,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
           },
           {
             title: "Keep third-party shader expectations clear",
-            text: "If your pack requires loading an external OptiFine/Iris `.zip` with bespoke `.fsh`/`.vsh` shaders, note that Bloodstream targets its shared `31`-preset pass graph rather than arbitrary Iris ZIPs.",
+            text: "Bloodstream ships `30` built-in native grading presets (plus `Off`) today. If your pack relies on external OptiFine/Iris `.zip` files with bespoke `.fsh`/`.vsh` shaders, the clean-room OptiFine/Iris `.zip` GLSL compiler is in active build.",
           },
         ],
       },

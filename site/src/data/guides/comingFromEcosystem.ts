@@ -1,7 +1,6 @@
-import type { DocPage } from "../docsTypes";
+import type { DocGroup, DocPage } from "../docsTypes";
 
-// Drop this double assertion once "Coming from" is added to DocGroup in ../docsTypes.ts.
-const COMING_FROM_GROUP = "Coming from" as unknown as DocPage["group"];
+const COMING_FROM_GROUP: DocGroup = "Coming from";
 
 export const COMING_FROM_ECOSYSTEM: DocPage[] = [
   // -------------------------------------------------------------------------
@@ -22,13 +21,13 @@ export const COMING_FROM_ECOSYSTEM: DocPage[] = [
       },
       {
         type: "p",
-        text: "In Marrow, you write **one** Blood implementation that runs across `1.7.10`, `1.21.1`, and `26.1.2`. Extra accessory slots live in a flat `storage.MirrorSlot` slice indexed right after the 41 vanilla player slots in `storage.PlayerInvMirror`. Shift-click routing is a plain `storage.SlotGroupRule` slice, passive stats live in `combat.AttributeMap` and `combat.EffectMap`, and saves serialize into a single authenticated `save.WorldSaveEnvelope`.",
+        text: "In Marrow, you write **one** Blood implementation targeting `1.21.1` and `26.1.2` (vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress). Extra accessory slots live in a flat `storage.MirrorSlot` slice indexed right after the 41 vanilla player slots in `storage.PlayerInvMirror`. Shift-click routing is a plain `storage.SlotGroupRule` slice, passive stats live in `combat.AttributeMap` and `combat.EffectMap`, and saves serialize into a single authenticated `save.WorldSaveEnvelope`.",
       },
       {
         type: "callout",
         tone: "info",
         title: "One API across 1.7.10, 1.21.1, and 26.1.2",
-        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.7.10`, `1.21.1`, and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer. Declare all three versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`). When a rule depends on the running game version, branch on `marrow.Host.mc_version()` (`10710`, `12101`, or `260102`).",
+        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.21.1` and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer (vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress). Declare target versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`) and branch on `marrow.Host.mc_version()` (`10710`, `12101`, or `260102`). Note: compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` and full live `marrow.World` host mirroring are actively finishing.",
       },
       { type: "h2", id: "curios-map", text: "At a glance" },
       {
@@ -324,6 +323,7 @@ pub fn sync_player_passives(
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Assets, .WorldRead, .WorldWrite, .Net, .Hud]
     hooks: [.Init, .ServerTick, .PlayerJoin, .PlayerLeave, .WorldSave, .Hud2d]
+    // Kit manifest id from kits/vanilla/marrow.blood; in package.blood use Dep { name: "kit_vanilla", caps: [] }.
     deps: ["marrow/kits/vanilla"]
 }`,
         },
@@ -421,7 +421,7 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
     short: "Coming from Patchouli",
     readTime: "6 min",
     summary:
-      "Move from Patchouli book.json, entry JSON, and formatting macros to ui.draw_rich_text, layout.PagedState, layout.ScrollState, kit_vanilla.mc_tooltip, live marrow.World multiblock checks, MLOC localization, and 292 ms reload on save.",
+      "Move from Patchouli book.json, entry JSON, and formatting macros to ui.draw_rich_text, layout.PagedState, layout.ScrollState, kit_vanilla.mc_tooltip, marrow.World multiblock checks, MLOC localization, and fast native reload via marrow dev.",
     blocks: [
       {
         type: "p",
@@ -429,7 +429,7 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
       },
       {
         type: "p",
-        text: "In Marrow, your guidebook is a normal pixel-native screen built from `ui.draw_rich_text`, `layout.PagedState`, `layout.ScrollState`, and `kit_vanilla.mc_tooltip`. Prose lives in standard `lang/en_us.json` compiled into `.clot` `MLOC` tables, multiblock validation runs against the **exact same** `marrow.World` + `graph.MultiblockSolver` code your machine uses, and `marrow docs` keeps your external API reference generated from `///` comments. Best of all, `marrow dev` reloads your edits in roughly **292 ms** on save instead of forcing a full client restart.",
+        text: "In Marrow, your guidebook is a normal pixel-native screen built from `ui.draw_rich_text`, `layout.PagedState`, `layout.ScrollState`, and `kit_vanilla.mc_tooltip`. Prose lives in standard `lang/en_us.json` compiled into `.clot` `MLOC` tables, multiblock validation runs against the **exact same** `marrow.World` + `graph.MultiblockSolver` code your machine uses, and `marrow docs` keeps your external API reference generated from `///` comments. Best of all, `marrow dev` reloads your edits quickly on save (fast native reload via `marrow dev`; live E2E timing benchmark in progress) instead of forcing a full client restart.",
       },
       {
         type: "callout",
@@ -484,7 +484,7 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
           ],
           [
             "/reload or full client restart",
-            "`marrow dev` (~292 ms native reload on save)",
+            "`marrow dev` (fast native reload on save)",
             "Tweak layout, text, or colors and view them live without closing Minecraft.",
           ],
         ],
@@ -713,16 +713,16 @@ pub fn check_kiln_in_world(
           },
         ],
       },
-      { type: "h2", id: "patchouli-l10n-reload", text: "4. MLOC localization, marrow docs, and 292 ms reload" },
+      { type: "h2", id: "patchouli-l10n-reload", text: "4. MLOC localization, marrow docs, and live reload" },
       {
         type: "p",
-        text: "During `marrow pack`, `text.parse_mc_lang_json` (for `en_us.json`) and `text.parse_mc_lang_17` (for `1.7.10` `en_US.lang`) compile translations into a deterministic, sorted binary `MLOC` table in `.clot` section 13. At runtime, read entries with `marrow.Data.localize(key_hash, mut out)` or inspect raw `MLOC` blobs with `text.locale_get` and `text.format_template`. For external API docs, run `marrow docs` to extract `///` comments straight into plain text or JSON. While editing your guide UI or copy, keep `marrow dev` running: on Windows x64, saving a file triggers an incremental rebuild and live reload in roughly **292 ms** with no Minecraft restart.",
+        text: "Use `text.parse_mc_lang_json` (for `en_us.json`) and `text.parse_mc_lang_17` (for `1.7.10` `en_US.lang`) with `pack.ClotBuilder` to compile translations into a deterministic, sorted binary `MLOC` table in `.clot` section 13 (today `marrow fuse` copies raw `assets/` into section 4; automated `MLOC` emission during `marrow fuse` is in progress). At runtime, read entries with `marrow.Data.localize(key_hash, mut out)` or inspect raw `MLOC` blobs with `text.locale_get` and `text.format_template`. For external API docs, run `marrow docs` to extract `///` comments straight into plain text or JSON. While editing your guide UI or copy, keep `marrow dev` running for fast native reload on save (live E2E timing benchmark in progress).",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Live-reload your guide UI and copy on save (~292 ms on Windows x64)
+        code: `# Live-reload your guide UI and copy on save (fast native reload via marrow dev)
 marrow dev ./ember_guide --game-dir ./run
 
 # Extract /// API docs for your website or wiki as plain text or JSON
@@ -735,7 +735,7 @@ marrow docs --root packages --symbol layout.PagedState`,
         steps: [
           {
             title: "Move prose into standard lang JSON",
-            text: "Extract text from Patchouli entry JSONs into `assets/<mod>/lang/en_us.json` so `marrow pack` emits a sorted `MLOC` table. Swap `$(l)`/`$(#HEX)` macros for `§` and `§x§R§R§G§G§B§B` codes.",
+            text: "Extract text from Patchouli entry JSONs into `assets/<mod>/lang/en_us.json` so `text.parse_mc_lang_json` (or `marrow fuse` once wired) compiles a sorted `MLOC` table. Swap `$(l)`/`$(#HEX)` macros for `§` and `§x§R§R§G§G§B§B` codes.",
           },
           {
             title: "Replace page files with PagedState and ScrollState",
@@ -747,7 +747,7 @@ marrow docs --root packages --symbol layout.PagedState`,
           },
           {
             title: "Iterate live with marrow dev and generate web docs",
-            text: "Run `marrow dev` for ~292 ms reloads on save instead of restarting Minecraft, and run `marrow docs --json` to publish matching API docs.",
+            text: "Run `marrow dev` for fast native reloads on save instead of restarting Minecraft (live E2E timing benchmark in progress), and run `marrow docs --json` to publish matching API docs.",
           },
         ],
       },
@@ -903,7 +903,7 @@ pub fn format_readout(energy_e: i64, fluid_units: i64) -> (str, str) {
       { type: "h2", id: "tech-graph", text: "2. Flat CSR networks instead of pointer graphs" },
       {
         type: "p",
-        text: "Java cable networks typically keep `HashMap<BlockPos, BlockEntity>` lookups and `Set<Transmitter>` object graphs that chase pointers and allocate per tick. Marrow's `graph.GridManager` stores nodes in flat SoA vectors and rebuilds a compressed sparse row (`graph.CsrGraph`) index only when topology changes (`rebuild_if_dirty`). On Marrow's measured 10,000-node SoA tick benchmark (7,500 edges), a full tick takes **29.48 us** with **0 B** allocated, compared to **181.44 us** (180.0 KB/tick, **6.15x** slower) for an OpenJDK 25 `HashMap<Long, BlockEntity>` baseline.",
+        text: "Java cable networks typically keep `HashMap<BlockPos, BlockEntity>` lookups and `Set<Transmitter>` object graphs that chase pointers and allocate per tick. Marrow's `graph.GridManager` stores nodes in flat SoA vectors and rebuilds a compressed sparse row (`graph.CsrGraph`) index only when topology changes (`rebuild_if_dirty`). On Marrow's measured 10,000-node SoA tick benchmark (7,500 edges), a full tick takes **35.56 us** with **0 B** allocated, compared to **181.44 us** (180.0 KB/tick, **5.10x** slower) for an OpenJDK 25 `HashMap<Long, BlockEntity>` baseline.",
       },
       {
         type: "code",
@@ -1106,7 +1106,7 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
           [
             "Listener + @EventHandler",
             "`hooks: [...]` (`HOOK_BLOCK_INTERACT`, etc.)",
-            "Static dispatch across 40 typed hooks; crashing mods are quarantined.",
+            "Static dispatch across 45 typed hooks; crashing mods are quarantined.",
           ],
           [
             "CommandExecutor + TabCompleter",
@@ -1135,8 +1135,8 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
           ],
           [
             "/reload confirm (leaks classloaders)",
-            "`marrow dev` (~292 ms native reload on save)",
-            "Shadow-copied native reload with state preserved and crash isolation.",
+            "`marrow dev` (fast native reload on save)",
+            "Shadow-copied native reload with state preserved and crash isolation (live E2E timing benchmark in progress).",
           ],
         ],
       },

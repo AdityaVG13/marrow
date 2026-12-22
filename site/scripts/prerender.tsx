@@ -2,18 +2,30 @@
 /**
  * Prerenders static HTML routes from dist-ssr/entry-server.js into dist/,
  * emits dist/llms.txt and dist/sitemap.xml, cleans up dist-ssr/,
+ * verifies all referenced /media/* assets exist with zero forbidden legacy files,
  * and enforces the Cloudflare Workers Assets < 25 MiB per-file limit.
  */
-import { rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { rm, stat } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
-import { API_ITEMS, API_PACKAGES } from "../src/generated/apiDocs";
+import { API_ITEMS, API_PACKAGES, WORKSPACE_PACKAGE_COUNT } from "../src/generated/apiDocs";
+import { RECEIPT_SUMMARY } from "../src/generated/receipts";
 
 const SITE_DIR = resolve(import.meta.dir, "..");
+const SRC_DIR = join(SITE_DIR, "src");
 const DIST_DIR = join(SITE_DIR, "dist");
 const SSR_DIR = join(SITE_DIR, "dist-ssr");
 const ORIGIN = "https://marrowmc.com";
+const DEFAULT_OG_IMAGE = "/media/standalone-sunset-comp.webp";
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
+const CLI_COMMAND_COUNT = 25;
+
+const FORBIDDEN_MEDIA_NAMES = new Set(["bloodstream-demo.mp4", "bloodstream-poster.webp"]);
+const FORBIDDEN_MEDIA_PATTERNS = [/^rtx-.*\.webp$/i];
+
+// Matches comments (skipped) or literal strings / CSS url(...) tokens so JSDoc examples do not trigger false positives.
+const SOURCE_TOKEN_RE =
+  /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|url\(\s*(\/media\/[^)\s'"]+)\s*\)/g;
 
 interface RouteSpec {
   url: string;
@@ -31,22 +43,22 @@ const ROUTES: RouteSpec[] = [
     outFile: "index.html",
     title: "Marrow",
     description:
-      "Instant startup, higher frame rates, and live reload on save. Built in Blood. Write a mod once and run it on vanilla 1.21.1 and 26.1.2 (1.7.10 planned).",
-    ogImage: "/media/bloodstream-poster.webp",
+      "Standalone native mod loader for unmodified vanilla Minecraft 26.1.2 and 1.21.1 (1.7.10 host in progress). Built in Blood with capability-based mods.",
+    ogImage: DEFAULT_OG_IMAGE,
   },
   {
     url: "/docs",
     outFile: "docs/index.html",
     title: "Docs | Marrow",
-    description: "Build, test, and run fast Minecraft mods written in Blood.",
-    ogImage: "/media/bloodstream-poster.webp",
+    description: "Build, test, and run Minecraft mods written in Blood.",
+    ogImage: DEFAULT_OG_IMAGE,
   },
   ...DOC_PAGES.map((doc) => ({
     url: `/docs/${doc.slug}`,
     outFile: `docs/${doc.slug}/index.html`,
     title: `${doc.title} | Marrow Docs`,
     description: doc.summary,
-    ogImage: "/media/bloodstream-poster.webp",
+    ogImage: DEFAULT_OG_IMAGE,
   })),
   ...Object.entries(DOC_ALIASES).map(([alias, target]) => {
     const doc = DOC_BY_SLUG[target] ?? DOC_PAGES[0];
@@ -55,7 +67,7 @@ const ROUTES: RouteSpec[] = [
       outFile: `docs/${alias}/index.html`,
       title: `${doc.title} | Marrow Docs`,
       description: doc.summary,
-      ogImage: "/media/bloodstream-poster.webp",
+      ogImage: DEFAULT_OG_IMAGE,
       canonicalPath: `/docs/${target}`,
       noSitemap: true,
     };
@@ -64,7 +76,7 @@ const ROUTES: RouteSpec[] = [
     url: "/api",
     outFile: "api/index.html",
     title: "API Reference | Marrow",
-    description: "Searchable API reference for Marrow's Blood SDK and runtime packages.",
+    description: "Searchable API reference for Marrow's Blood SDK and workspace packages.",
     ogImage: "/media/standalone-drawer.webp",
   },
   {
@@ -72,7 +84,7 @@ const ROUTES: RouteSpec[] = [
     outFile: "playground/index.html",
     title: "Playground | Marrow",
     description: "Inspect .clot sections and edit marrow.blood manifests.",
-    ogImage: "/media/standalone-sunset-comp.webp",
+    ogImage: DEFAULT_OG_IMAGE,
   },
   {
     url: "/404",
@@ -87,36 +99,87 @@ function escapeAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+function fmtNum(value: number | null | undefined, digits: number, suffix: string): string {
+  return typeof value === "number" ? `${value.toFixed(digits)}${suffix}` : "pending";
+}
+
+function fmtMiB(bytes: number | null | undefined): string {
+  return typeof bytes === "number" ? `${(bytes / (1024 * 1024)).toFixed(2)} MiB` : "pending";
+}
+
+function fmtKiB(bytes: number | null | undefined): string {
+  return typeof bytes === "number" ? `${(bytes / 1024).toFixed(1)} KiB` : "pending";
+}
+
 function buildLlmsTxt(): string {
   const docGroups = [...new Set(DOC_PAGES.map((d) => d.group))];
   const docsList = DOC_PAGES.map((d) => `- [${d.title}](${ORIGIN}/docs/${d.slug}): ${d.summary}`).join("\n");
-  const pkgList = API_PACKAGES.map((p) => `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols): ${p.summary}`).join("\n");
+  const pkgList = API_PACKAGES.map((p) =>
+    p.summary
+      ? `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols): ${p.summary}`
+      : `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols)`
+  ).join("\n");
+
+  const m200 = RECEIPT_SUMMARY.marrow200;
+  const siphon = RECEIPT_SUMMARY.siphon10k;
+  const java10k = RECEIPT_SUMMARY.java10k;
+  const artifacts = RECEIPT_SUMMARY.marrowArtifacts;
+  const comparisons = RECEIPT_SUMMARY.comparisons;
+  const loaders = RECEIPT_SUMMARY.loaders;
+  const toolchain = RECEIPT_SUMMARY.toolchainBaselines;
+  const vessel = RECEIPT_SUMMARY.vesselParity;
+
+  const speedupHash =
+    typeof siphon?.avgUs === "number" && typeof java10k?.avgUs === "number" && siphon.avgUs > 0
+      ? `${(java10k.avgUs / siphon.avgUs).toFixed(2)}x`
+      : "pending";
+  const speedupDirect =
+    typeof siphon?.avgUs === "number" && typeof java10k?.directRefAvgUs === "number" && siphon.avgUs > 0
+      ? `${(java10k.directRefAvgUs / siphon.avgUs).toFixed(2)}x`
+      : "pending";
+
+  const pkgHeading =
+    API_PACKAGES.length === WORKSPACE_PACKAGE_COUNT
+      ? `${WORKSPACE_PACKAGE_COUNT} packages, ${API_ITEMS.length} documented items`
+      : `${WORKSPACE_PACKAGE_COUNT} workspace packages, ${API_PACKAGES.length} documented, ${API_ITEMS.length} documented items`;
+
   return `# Marrow (${ORIGIN})
 
-> Standalone mod loader for vanilla Minecraft 26.1.2 and 1.21.1 (1.7.10 planned). No other mod loaders required. Instant startup, higher frame rates, and native live reload on save (292 ms with \`marrow dev\`; neither Fabric nor NeoForge ships live reload on save natively, relying on IDE hotswapping and manual reloads).
+> Standalone native mod loader for unmodified vanilla Minecraft 26.1.2 and 1.21.1 (1.7.10 standalone Java 8 host in progress). No Forge, Fabric, NeoForge, ASM, or Mixin required. Mods are written in Blood with deny-by-default capabilities, packed into BLAKE3-256 verified \`.clot\` images (integrity hash, not an asymmetric signature), and quarantined automatically after 3 traps in 60 seconds.
 
-## Public SDK (\`marrow/sdk\`)
-Four runtime services plus the \`SimHost\` test layer:
-1. \`Host\`, frame, time, position (\`Vec3d\`), input, commands, messaging, assets, config, logging, mod lifecycle.
-2. \`Ui\`. 8 immediate-mode widgets (panel, tab, button, slider, toggle, text, input, plot) emitting a semantic UI tree.
-3. \`Gpu\`, viewport, FOV, camera override, shader pack switching, uniform knobs, rain, time01.
-4. \`Sim\`, seed, block read/write, and chunk column & ore emission (pair with domain-neutral \`marrow/resource\`, \`marrow/craft\`, and \`marrow/graph\` for machines and networks).
-5. \`SimHost\`, deterministic in-memory test layer implementing Host, Ui, Gpu, and Sim without a JVM.
+## Public SDK v2 (\`packages/sdk\`, package \`marrow\`)
+Five runtime services plus the \`marrow.SimHost\` test layer:
+1. \`marrow.Host\`: frame timing, Minecraft version, player pose (\`Vec3d\`), input, commands, messaging, assets, config, logging, and mod lifecycle.
+2. \`marrow.Ui\`: 8 starter immediate-mode widgets (panel, tab, button, slider, toggle, text, input, plot) plus 12 composition primitives for Minecraft-native, integer-snapped UIs emitting a semantic UI tree.
+3. \`marrow.World\`: dimension-aware blocks, raycasts, redstone, forced chunks, weather, worldgen, storage and player inventory ports, players, entities, blobs, audio, and particles.
+4. \`marrow.Data\`: read-only \`.clot\` content definitions, tag checks, recipe counts, localization, and tagged binary subtables.
+5. \`marrow.Gpu\`: viewport, FOV, camera override, textures, instanced meshes, 3D beams, dirty chunks, and material hints.
+6. \`marrow.SimHost\`: deterministic in-memory test layer implementing the SDK services without a JVM.
+
+## Platform & Bundled Modules
+- **Minecraft 1.21.1 and 26.1.2:** attach directly to unmodified vanilla via the Java 25 \`-javaagent\` and FFM host (\`host/\`).
+- **Minecraft 1.7.10:** standalone Java 8 host (\`host/agent17/\`) is in progress (zero Forge or ASM; Windows Java 8 live boot and macOS arm64 JNI exports are pending).
+- **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** \`new\`, \`check\`, \`test\`, \`prop\`, \`build\`, \`fuse\`, \`inspect\`, \`import-assets\`, \`dev\`, \`install\`, \`drive\`, \`mcp\`, \`skill\`, \`bench\`, \`audit-legacy\`, \`audit-mods\`, \`diff-png\`, \`docs\`, \`arena-init\`, \`launch-plan\`, \`capture-docs\`, \`encode-web\`, \`gen-pack\`, \`doctor\`, \`tree\`.
+- **Bloodstream (\`mods/bloodstream\`):** shader module with 30 built-in grading presets (\`Off\` plus 30 procedural parameter presets on a unified post-process pipeline) and instant live switching. A third-party \`.zip\` GLSL shaderpack compiler is in progress.
+- **Vessel (\`mods/vessel\`):** 10-module performance suite (\`ferrite\`, \`dynamicfps\`, \`badopt\`, \`entitycull\`, \`hudcache\`, \`perf_terrain\`, \`perf_batch\`, \`perf_startup\`, \`perf_sim\`, \`c2me\`) in active build; live JVM/GL hookup and hardware A/B benchmarks are pending (${vessel.measuredArmCount}/${vessel.armCount} cells measured).
+- **Mod ports (\`mods/*\`):** unofficial clean-room Blood ports of \`LaserIO\`, \`JEI\`, \`Refined Storage\`, \`Ender IO\`, and \`Mekanism\` in active development toward parity. \`LaserIO\` is linked into the default runtime; the other four ports and \`Vessel\` are not yet linked, and 3D isometric item icon baking is in progress.
 
 ## Guides (${DOC_PAGES.length} guides across ${docGroups.length} groups: ${docGroups.join(", ")})
-All 45/45 standalone 26.1.2 docs captures (30 WebP stills and 15 VP9 WebM videos, with Opus audio on \`first-effects\`) use canonical seed \`0x6D6172726F77\` (\`120265299357559\`, ASCII "marrow").
+Guides use canonical seed \`0x6D6172726F77\` (\`120265299357559\`, ASCII "marrow").
 ${docsList}
 
-## Packages (${API_ITEMS.length} documented items)
+## Workspace Packages (${pkgHeading})
 ${pkgList}
 
 ## Verified Measurements
-- Native CLI (\`marrow.exe\`, 1.79 MiB, Windows x64): 200-mod fuse 0.57 ms (36.0 KiB \`.clot\`), warm \`.clot\` load 51.2 us (+21.3 us BLAKE3), native live reload on save 292 ms (\`marrow dev\`; neither Fabric nor NeoForge ships it natively), 10k-node SoA tick 29.48 us (0 B alloc, 7,500 edges, checksum 62670352) vs OpenJDK 25 HashMap<Long, BlockEntity> 181.44 us (180.0 KB/tick, 6.15x faster; direct-ref OOP 80.03 us, 2.71x faster).
-- RTX 5070 Ti 1080p rd=12 (prior Bloodstream vs Iris baseline on NeoForge 1.21.1 + Sodium, ImmediatelyFast, FerriteCore, and ModernFix; blood_bench): MakeUp UltraFast 1,212.3 vs 750.9 FPS (1.61x), Complementary Reimagined 910.3 vs 400.8 FPS (2.27x), Complementary Unbound 892.2 vs 365.4 FPS (2.44x), BSL 807.2 vs 441.6 FPS (1.83x).
-- RTX 5070 Ti 3440x1440 rd=12 (3440x1421 actual framebuffer, same NeoForge 1.21.1 + Sodium stack): MakeUp UltraFast 665.7 vs 271.4 FPS (2.45x), Complementary Reimagined 473.9 vs 174.2 FPS (2.72x), Complementary Unbound 463.7 vs 166.9 FPS (2.78x), BSL 430.8 vs 196.2 FPS (2.20x).
-- Apple M4 Air 1080p rd=12 (fanless, cool idle, same NeoForge 1.21.1 + Sodium stack): Complementary Reimagined 158.4 vs 57.2 FPS (2.77x); 30/30 top packs run vs Iris 15/30 on macOS OpenGL 4.1. Caveat: on sustained 2560x1664 Mellow, Iris led 77.6 vs 59.9 FPS (0.77x).
-- PrismLauncher startup logs: Bloodstream 1.21.1 (5 JARs) 15.19 s title; Distantly Optimized 26.1.2 (24 JARs + 179 nested) 24.00 s; IE-Expert-GTNH 1.7.10 (146 JARs) 40.19 s FML; ATM10: Sky 1.21.1 (329 JARs) 45.80 s title / 79.36 s in-game; Enigmatica 2: Expert 1.12.2 (271 JARs) 96.12 s.
-- Windows runtime core (\`marrow.dll\` + \`marrow-agent.jar\` + \`marrow-bridge.jar\`): 1.42 MiB (1,487,993 B) vs Fabric + API 6.10 MiB (4.30x smaller) vs NeoForge 14.84 MiB (10.46x smaller).
+Derived directly from \`tests/bench/receipts/*.json\`. Unmeasured fields remain \`pending\`.
+- Native CLI (\`marrow.exe\`, Windows x64, \`--opt=2\`): ${fmtMiB(artifacts?.marrowExeBytes)} (${artifacts?.marrowExeBytes?.toLocaleString("en-US") ?? "pending"} B).
+- Windows runtime core (\`marrow.dll\` + \`marrow-agent.jar\` + \`marrow-bridge.jar\`): ${fmtMiB(artifacts?.runtimeCoreWinBytes)} (${artifacts?.runtimeCoreWinBytes?.toLocaleString("en-US") ?? "pending"} B) vs Fabric + API ${fmtMiB(loaders?.fabricPlusApiBytes)} (${fmtNum(comparisons?.fabricLoaderPlusApiOverMarrowCore, 2, "x")} smaller) vs NeoForge ${fmtMiB(loaders?.neoforgeBytes)} (${fmtNum(comparisons?.neoforgeLoaderOverMarrowCore, 2, "x")} smaller). macOS \`libmarrow.dylib\`: ${artifacts?.libmarrowDylibStatus ?? "pending_build"}; fused \`pack.clot\`: ${artifacts?.packClotStatus ?? "pending_build"}.
+- Offline 200-mod manifest fuse (\`marrow bench --mods 200\`): ${fmtNum(m200?.fuseColdMs, 3, " ms")} to ${fmtKiB(m200?.clotBytes)} \`.clot\` (packs manifests and assets only; does not compile Blood code or launch a JVM). Warm \`.clot\` \`mmap\` + header check: ${fmtNum(m200?.warmBootUs, 1, " us")} (+ ${fmtNum(m200?.clotVerifyBlake3Us, 1, " us")} BLAKE3-256 verify); asset lookup: ${fmtNum(m200?.assetLookupNs, 2, " ns/op")}.
+- 10,000-node SoA factory tick (${siphon?.edgeCount?.toLocaleString("en-US") ?? "pending"} edges, ${siphon?.bytesAllocated ?? "pending"} B alloc): ${fmtNum(siphon?.avgUs, 2, " us/tick")} vs OpenJDK 25 \`HashMap<Long, BlockEntity>\` ${fmtNum(java10k?.avgUs, 2, " us/tick")} (${speedupHash} faster) and cached direct-ref OOP ${fmtNum(java10k?.directRefAvgUs, 2, " us/tick")} (${speedupDirect} faster), bit-exact checksum ${siphon?.checksum ?? "pending"}.
+- End-to-end live reload (\`marrow dev\`): pending (no receipt records an end-to-end save-to-reload measurement; the incremental \`--dev\` DLL compile-only baseline is ${fmtNum(toolchain?.dllBuildIncrementalDevMs, 0, " ms")}, excluding file watching, shadow copy, and HTTP dispatch).
+- Standalone Minecraft FPS and \`Vessel\` A/B parity: ${vessel.status} (prior NeoForge + Sodium + Iris shader FPS receipts are excluded from standalone Marrow claims).
+- PrismLauncher startup reference logs (full JVM + OpenGL + modpack cold launch to title screen; not comparable to offline \`.clot\` fuse): 15.2 s (5 JARs, NeoForge 1.21.1) to 45.8 s (329 JARs, ATM10SKY 1.21.1) and 96.1 s (271 JARs, E2E 1.12.2).
 
 ## Routes
 - ${ORIGIN}/
@@ -138,6 +201,121 @@ ${urls}
 `;
 }
 
+function normalizeMediaRef(raw: string): string | null {
+  if (!raw.startsWith("/media/")) return null;
+  if (raw.includes("${")) return null;
+  const clean = raw.split(/[?#]/, 1)[0];
+  if (clean === "/media/" || clean.length <= "/media/".length) return null;
+  return clean;
+}
+
+function recordRef(refs: Map<string, Set<string>>, mediaPath: string, source: string): void {
+  let set = refs.get(mediaPath);
+  if (!set) {
+    set = new Set<string>();
+    refs.set(mediaPath, set);
+  }
+  set.add(source);
+}
+
+function isForbiddenMedia(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  if (FORBIDDEN_MEDIA_NAMES.has(lower)) return true;
+  return FORBIDDEN_MEDIA_PATTERNS.some((re) => re.test(lower));
+}
+
+async function dirExists(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function verifyMediaIntegrity(): Promise<{ checkedRefs: number; distMediaFiles: number }> {
+  const referenced = new Map<string, Set<string>>();
+
+  recordRef(referenced, DEFAULT_OG_IMAGE, "scripts/prerender.tsx (DEFAULT_OG_IMAGE)");
+  for (const route of ROUTES) {
+    if (route.ogImage) {
+      const normalized = normalizeMediaRef(route.ogImage);
+      if (normalized) {
+        recordRef(referenced, normalized, `scripts/prerender.tsx (route ${route.url})`);
+      }
+    }
+  }
+
+  const srcGlob = new Bun.Glob("**/*.{ts,tsx,css}");
+  for await (const rel of srcGlob.scan({ cwd: SRC_DIR })) {
+    const posixRel = rel.replace(/\\/g, "/");
+    if (posixRel.startsWith("generated/")) continue;
+    const content = await Bun.file(join(SRC_DIR, rel)).text();
+    SOURCE_TOKEN_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = SOURCE_TOKEN_RE.exec(content)) !== null) {
+      const token = match[0];
+      let candidate: string | null = null;
+      if (token.startsWith("/*") || token.startsWith("//")) {
+        continue;
+      } else if (match[1]) {
+        candidate = match[1];
+      } else if (
+        (token.startsWith('"') && token.endsWith('"')) ||
+        (token.startsWith("'") && token.endsWith("'")) ||
+        (token.startsWith("`") && token.endsWith("`"))
+      ) {
+        candidate = token.slice(1, -1);
+      }
+      if (!candidate) continue;
+      const normalized = normalizeMediaRef(candidate);
+      if (normalized) {
+        recordRef(referenced, normalized, `src/${posixRel}`);
+      }
+    }
+  }
+
+  const missingRefs: string[] = [];
+  for (const [mediaPath, sources] of [...referenced.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (mediaPath.includes("..")) {
+      missingRefs.push(`${mediaPath} (invalid path traversal, referenced by ${[...sources].sort().join(", ")})`);
+      continue;
+    }
+    const relFromDist = mediaPath.slice(1);
+    const target = join(DIST_DIR, relFromDist);
+    if (!(await Bun.file(target).exists())) {
+      missingRefs.push(`${mediaPath} (referenced by ${[...sources].sort().join(", ")})`);
+    }
+  }
+
+  const distMediaDir = join(DIST_DIR, "media");
+  const forbiddenFound: string[] = [];
+  let distMediaFiles = 0;
+  if (await dirExists(distMediaDir)) {
+    const mediaGlob = new Bun.Glob("**/*");
+    for await (const rel of mediaGlob.scan({ cwd: distMediaDir })) {
+      const posixRel = rel.replace(/\\/g, "/");
+      distMediaFiles++;
+      if (isForbiddenMedia(basename(posixRel))) {
+        forbiddenFound.push(`dist/media/${posixRel}`);
+      }
+    }
+    forbiddenFound.sort();
+  }
+
+  if (missingRefs.length > 0 || forbiddenFound.length > 0) {
+    const parts: string[] = ["Media integrity check failed:"];
+    if (missingRefs.length > 0) {
+      parts.push(`Missing referenced media files in dist/media/ (${missingRefs.length}):\n  - ${missingRefs.join("\n  - ")}`);
+    }
+    if (forbiddenFound.length > 0) {
+      parts.push(`Forbidden legacy media files found in dist/media/ (${forbiddenFound.length}):\n  - ${forbiddenFound.join("\n  - ")}`);
+    }
+    throw new Error(parts.join("\n"));
+  }
+
+  return { checkedRefs: referenced.size, distMediaFiles };
+}
+
 async function main() {
   const template = await Bun.file(join(DIST_DIR, "index.html")).text();
   const ssrEntry = await import(join(SSR_DIR, "entry-server.js"));
@@ -146,7 +324,7 @@ async function main() {
   for (const route of ROUTES) {
     const appHtml = render(route.url);
     const canonical = route.url === "/404" ? ORIGIN + "/" : ORIGIN + (route.canonicalPath ?? route.url);
-    const ogImg = ORIGIN + (route.ogImage ?? "/media/bloodstream-poster.webp");
+    const ogImg = ORIGIN + (route.ogImage ?? DEFAULT_OG_IMAGE);
     const metaTags = [
       `<link rel="canonical" href="${escapeAttr(canonical)}" />`,
       `<meta property="og:type" content="website" />`,
@@ -175,10 +353,7 @@ async function main() {
 
   await rm(SSR_DIR, { recursive: true, force: true });
 
-  const demo = Bun.file(join(DIST_DIR, "media", "bloodstream-demo.mp4"));
-  if (!(await demo.exists())) {
-    throw new Error("Missing required dist/media/bloodstream-demo.mp4!");
-  }
+  const mediaStats = await verifyMediaIntegrity();
 
   let totalBytes = 0;
   let fileCount = 0;
@@ -199,6 +374,7 @@ async function main() {
   }
 
   console.log(`[prerender] rendered ${ROUTES.length} routes + llms.txt + sitemap.xml.`);
+  console.log(`[prerender] media check passed: ${mediaStats.checkedRefs} referenced assets verified, 0 forbidden legacy files.`);
   console.log(`[prerender] dist/: ${fileCount} files, ${(totalBytes / 1024 / 1024).toFixed(2)} MiB total. All files < 25 MiB.`);
 }
 

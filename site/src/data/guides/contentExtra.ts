@@ -1,13 +1,12 @@
 import type { DocBlock, DocPage } from "../docsTypes";
 
-// Keeps strict compilation clean until docsTypes.ts widens DocPage["group"] to include "Content".
 const CONTENT_GROUP = "Content" as const;
 
 const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, unit tests, pack builder, and standalone host bridge all work today. Remaining live sample captures are being recorded.",
+  text: "The Blood libraries, unit tests, `pack.ClotBuilder`, and standalone `1.21.1` / `26.1.2` host bridge work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
 };
 
 export const CONTENT_EXTRA_GUIDES: DocPage[] = [
@@ -26,7 +25,7 @@ export const CONTENT_EXTRA_GUIDES: DocPage[] = [
       HOST_BRIDGE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Add two items to `ember`: the **Ember Pickaxe** (`ember:ember_pickaxe`) with diamond harvest tier and `9.0` mining speed, and the **Ember Chestplate** (`ember:ember_chestplate`) with `8.0` armor, `2.0` toughness, and a `100,000 E` shield. Test mining and shield absorption headlessly on standalone vanilla Minecraft (`1.21.1` or `26.1.2`; `1.7.10` planned), raise `SHIELD_RATIO` from `0.5` to `0.75`, and compare.",
+        text: "**Goal:** Add two items to `ember`: the **Ember Pickaxe** (`ember:ember_pickaxe`) with diamond harvest tier and `9.0` mining speed, and the **Ember Chestplate** (`ember:ember_chestplate`) with `8.0` armor, `2.0` toughness, and a `100,000 E` shield. Test mining and shield absorption headlessly on standalone vanilla Minecraft (`1.21.1` or `26.1.2`; vanilla `1.7.10` title-screen boot is verified live, with GL init and full mod parity in progress), raise `SHIELD_RATIO` from `0.5` to `0.75`, and compare.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -322,7 +321,8 @@ test "chestplate shield splits post-armor damage and falls back cleanly at 0 E" 
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "drive", text: "4. Verify headlessly with CLI or MCP" },
@@ -336,11 +336,11 @@ marrow inspect pack.clot`,
           {
             label: "CLI (marrow drive)",
             lang: "shell",
-            code: `marrow drive act '{"type":"command","text":"/give @p ember:ember_pickaxe 1"}'
-marrow drive act '{"type":"command","text":"/item replace entity @p armor.chest with ember:ember_chestplate"}'
+            code: `marrow drive act '{"type":"cmd","text":"/give @p ember:ember_pickaxe 1"}'
+marrow drive act '{"type":"cmd","text":"/item replace entity @p armor.chest with ember:ember_chestplate"}'
 marrow drive place 0,64,2 --block minecraft:obsidian
-marrow drive dig 0,64,2
-marrow drive act '{"type":"command","text":"/summon minecraft:zombie 0 64 2"}'
+marrow drive act '{"type":"dig","pos":[0,64,2],"face":"up"}'
+marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 2"}'
 marrow drive wait --frames 30
 marrow drive state
 marrow drive shot --stage final -o gear-shield-50.png`,
@@ -349,8 +349,8 @@ marrow drive shot --stage final -o gear-shield-50.png`,
             label: "MCP (marrow mcp)",
             lang: "json",
             code: `[
-  { "tool": "mc_act", "arguments": { "type": "command", "text": "/item replace entity @p armor.chest with ember:ember_chestplate" } },
-  { "tool": "mc_act", "arguments": { "type": "command", "text": "/summon minecraft:zombie 0 64 2" } },
+  { "tool": "mc_act", "arguments": { "type": "cmd", "text": "/item replace entity @p armor.chest with ember:ember_chestplate" } },
+  { "tool": "mc_act", "arguments": { "type": "cmd", "text": "/summon minecraft:zombie 0 64 2" } },
   { "tool": "mc_wait", "arguments": { "frames": 30 } },
   { "tool": "mc_state", "arguments": {} },
   { "tool": "mc_screenshot", "arguments": { "stage": "final" } }
@@ -631,7 +631,8 @@ test "simulate does not mutate and fluid and gas stay isolated" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "drive", text: "4. Fill, drain, and shoot headlessly" },
@@ -647,9 +648,9 @@ marrow inspect pack.clot`,
             lang: "shell",
             code: `marrow drive place 0,64,2 --block ember:ember_tank
 marrow drive look at 0,64.5,2
-marrow drive act '{"type":"command","text":"/give @p ember:molten_ember_bucket 8"}'
+marrow drive act '{"type":"cmd","text":"/give @p ember:molten_ember_bucket 8"}'
 marrow drive interact 0,64,2
-marrow drive inspect 0,64,2
+marrow drive state
 marrow drive wait --frames 6
 marrow drive shot --stage final -o tank-orange.png`,
           },
@@ -657,7 +658,7 @@ marrow drive shot --stage final -o tank-orange.png`,
             label: "MCP (marrow mcp)",
             lang: "json",
             code: `[
-  { "tool": "mc_act", "arguments": { "type": "command", "text": "/give @p ember:molten_ember_bucket 8" } },
+  { "tool": "mc_act", "arguments": { "type": "cmd", "text": "/give @p ember:molten_ember_bucket 8" } },
   { "tool": "mc_wait", "arguments": { "frames": 6 } },
   { "tool": "mc_state", "arguments": {} },
   { "tool": "mc_screenshot", "arguments": { "stage": "final" } }
@@ -929,12 +930,13 @@ test "ashen burn pulses for 120 ticks and expires cleanly" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "drive", text: "4. Attack a zombie and record headlessly" },
       {
         type: "p",
-        text: "Spawn a zombie three blocks ahead at `--seed 0x6D6172726F77`, lock the recorder with `--fixed-step --fps 60`, swing the enchanted blade, and wait 120 frames to capture the burn ticks.",
+        text: "Spawn a zombie three blocks ahead at `--seed 0x6D6172726F77`, start recording via `POST /record/start` with `pace: \"fixed_step\"` and `fps: 60`, swing the enchanted blade, and wait 120 frames to capture the burn ticks.",
       },
       {
         type: "code",
@@ -942,23 +944,24 @@ marrow fuse ember -o pack.clot`,
           {
             label: "CLI (marrow drive)",
             lang: "shell",
-            code: `marrow drive act '{"type":"command","text":"/give @p ember:ember_blade 1"}'
-marrow drive act '{"type":"command","text":"/enchant @p ember:scorching 2"}'
-marrow drive act '{"type":"command","text":"/summon minecraft:zombie 0 64 3"}'
+            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow drive act '{"type":"cmd","text":"/give @p ember:ember_blade 1"}'
+marrow drive act '{"type":"cmd","text":"/enchant @p ember:scorching 2"}'
+marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
 marrow drive look at 0,65,3
-marrow drive record start scorch-amp0.mp4 --fixed-step --fps 60
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"scorch-amp0.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
-marrow drive attack
+marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 120
 marrow drive shot --stage final -o scorch-amp0.png
-marrow drive record stop`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
           },
           {
             label: "MCP (marrow mcp)",
             lang: "json",
             code: `[
-  { "tool": "mc_act", "arguments": { "type": "command", "text": "/enchant @p ember:scorching 2" } },
-  { "tool": "mc_act", "arguments": { "type": "command", "text": "/summon minecraft:zombie 0 64 3" } },
+  { "tool": "mc_act", "arguments": { "type": "cmd", "text": "/enchant @p ember:scorching 2" } },
+  { "tool": "mc_act", "arguments": { "type": "cmd", "text": "/summon minecraft:zombie 0 64 3" } },
   { "tool": "mc_wait", "arguments": { "frames": 8 } },
   { "tool": "mc_logs", "arguments": { "since": 0 } },
   { "tool": "mc_screenshot", "arguments": { "stage": "final" } }
@@ -984,12 +987,13 @@ pub const BURN_AMPLIFIER: u8 = 2u8`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive record start scorch-amp2.mp4 --fixed-step --fps 60
+        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"scorch-amp2.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
-marrow drive attack
+marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 120
 marrow drive shot --stage final -o scorch-amp2.png
-marrow drive record stop
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"
 marrow diff-png scorch-amp0.png scorch-amp2.png --out-diff scorch-diff.png`,
       },
       {
@@ -1002,7 +1006,7 @@ marrow diff-png scorch-amp0.png scorch-amp2.png --out-diff scorch-diff.png`,
           label: "Ashen Burn: level I vs. level III",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
           command:
-            "marrow drive record start scorch-amp2.mp4 --fixed-step --fps 60 && marrow drive attack && marrow drive wait --frames 120 && marrow drive record stop",
+            "marrow drive act '{\"type\":\"attack\",\"target\":[0.0,65.0,3.0]}' && marrow drive wait --frames 120 && marrow drive shot --stage final -o scorch-amp2.png",
           before: { label: "Before · Level I (amp 0)", note: "16 embers", src: "/media/docs/first-enchant-effect-compare-before.webm", poster: "/media/docs/first-enchant-effect-compare-before-poster.webp" },
           after: { label: "After · Level III (amp 2)", note: "40 embers", src: "/media/docs/first-enchant-effect-compare-after.webm", poster: "/media/docs/first-enchant-effect-compare-after-poster.webp" },
           caption:
@@ -1309,7 +1313,8 @@ test "1,000 loot rolls are deterministic with Fortune and Silk Touch" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "drive", text: "5. Inspect in-game with JEI R and U" },
       {
@@ -1330,9 +1335,9 @@ marrow drive shot --stage ui -o jei-recipes.png
 marrow drive act '{"type":"key","key":"U"}'
 marrow drive wait --frames 4
 marrow drive shot --stage ui -o jei-uses.png
-marrow drive act '{"type":"key","key":"ESCAPE"}'
+marrow drive act '{"type":"key","key":"Escape"}'
 marrow drive place 0,64,2 --block ember:emberite_ore
-marrow drive dig 0,64,2
+marrow drive act '{"type":"dig","pos":[0,64,2],"face":"up"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o loot-base.png`,
           },
@@ -1369,7 +1374,7 @@ pub const BONUS_CORE_CHANCE_BPS: u16 = 2500u16`,
         label: "Terminal",
         code: `marrow test ember
 marrow drive place 0,64,2 --block ember:emberite_ore
-marrow drive dig 0,64,2
+marrow drive act '{"type":"dig","pos":[0,64,2],"face":"up"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o loot-bonus.png
 marrow diff-png loot-base.png loot-bonus.png --out-diff loot-diff.png`,

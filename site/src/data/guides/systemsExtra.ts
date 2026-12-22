@@ -1,11 +1,10 @@
 import type { DocBlock, DocPage } from "../docsTypes";
 
-// Remove the type assertions once "Systems" is added to DocPage["group"] in ../docsTypes.ts.
 const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood packages, headless tests, and standalone host bridge below all work today. Remaining live sample captures are being recorded.",
+  text: "The Blood packages, `SimHost` tests, and standalone `1.21.1` / `26.1.2` host bridge below work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
 };
 
 export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
@@ -14,7 +13,7 @@ export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
   // -------------------------------------------------------------------------
   {
     slug: "first-multiblock",
-    group: "Systems" as DocPage["group"],
+    group: "Systems",
     title: "Multiblocks",
     short: "Multiblocks",
     readTime: "5 min",
@@ -24,7 +23,7 @@ export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
       HOST_BRIDGE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Turn a hollow framed shell of **Ember Bricks** into an **Ember Kiln** sized anywhere from `3x3x3` to `18x18x18`. Then place it headlessly on vanilla Minecraft (`1.21.1` or `26.1.2`; `1.7.10` planned), break one corner to highlight the exact `(x, y, z)` error, and put it back to watch it form.",
+        text: "**Goal:** Turn a hollow framed shell of **Ember Bricks** into an **Ember Kiln** sized anywhere from `3x3x3` to `18x18x18`. Then place it headlessly on vanilla Minecraft (`1.21.1` or `26.1.2`; vanilla `1.7.10` title-screen boot is verified live, with GL init and full mod parity in progress), break one corner to highlight the exact `(x, y, z)` error, and put it back to watch it form.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -230,7 +229,8 @@ test "kiln forms, pinpoints broken corner, and reforms" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload a rule with marrow dev" },
       {
@@ -259,9 +259,9 @@ pub const KILN_MIN_VALVES: u32 = 1u32`,
             lang: "shell",
             code: `marrow drive goto -1,64,1
 marrow drive look at 1,65,3
-marrow drive fill_blocks 0,64,2 2,66,4 --block ember:ember_bricks
-marrow drive fill_blocks 1,65,3 1,65,3 --block minecraft:air
-marrow drive dig 2,66,4
+marrow drive act '{"type":"fill_blocks","min":[0,64,2],"max":[2,66,4],"id":"ember:ember_bricks"}'
+marrow drive act '{"type":"fill_blocks","min":[1,65,3],"max":[1,65,3],"id":"minecraft:air"}'
+marrow drive act '{"type":"dig","pos":[2,66,4],"face":"up"}'
 marrow drive wait --frames 4
 marrow drive shot --stage final -o kiln-broken.png
 marrow drive place 2,66,4 --block ember:ember_bricks
@@ -294,7 +294,7 @@ marrow drive shot --stage final -o kiln-formed.png`,
           label: "Ember Kiln: broken corner vs. formed",
           badge: "seed 0x6D6172726F77 · identical camera",
           command:
-            "marrow drive fill_blocks 0,64,2 2,66,4 --block ember:ember_bricks && marrow drive dig 2,66,4 && marrow drive shot --stage final -o kiln-broken.png",
+            "marrow drive act '{\"type\":\"fill_blocks\",\"min\":[0,64,2],\"max\":[2,66,4],\"id\":\"ember:ember_bricks\"}' && marrow drive act '{\"type\":\"dig\",\"pos\":[2,66,4],\"face\":\"up\"}' && marrow drive shot --stage final -o kiln-broken.png",
           before: { label: "Broken corner", note: "unlit controller", src: "/media/docs/first-multiblock-compare-before.webp" },
           after: { label: "Corner restored", note: "formed · lit forge", src: "/media/docs/first-multiblock-compare-after.webp" },
           caption: "Both shots share seed 0x6D6172726F77 and the same camera pose. Only the corner brick at (2, 66, 4) changed.",
@@ -308,7 +308,7 @@ marrow drive shot --stage final -o kiln-formed.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-redstone",
-    group: "Systems" as DocPage["group"],
+    group: "Systems",
     title: "Redstone",
     short: "Redstone",
     readTime: "4 min",
@@ -437,7 +437,8 @@ test "closed loop terminates, clamps at 15, and isolates channels" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload a NOT gate with marrow dev" },
       {
@@ -464,7 +465,7 @@ pub const RELAY_INVERT: bool = true`,
           {
             label: "CLI",
             lang: "shell",
-            code: `marrow drive fill_blocks 0,64,2 1,64,3 --block ember:ember_relay
+            code: `marrow drive act '{"type":"fill_blocks","min":[0,64,2],"max":[1,64,3],"id":"ember:ember_relay"}'
 marrow drive place -1,64,2 --block minecraft:lever
 marrow drive place 2,64,3 --block minecraft:redstone_lamp
 marrow drive look at 0.5,64.5,2.5
@@ -510,7 +511,7 @@ marrow drive shot --stage final -o redstone-on.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-keybind-config",
-    group: "Systems" as DocPage["group"],
+    group: "Systems",
     title: "Keybinds & config",
     short: "Keybinds & config",
     readTime: "5 min",
@@ -704,7 +705,8 @@ test "keybind conflict check, config round-trip, and server-only sync" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Edit live without restarting" },
       {
@@ -779,7 +781,7 @@ marrow drive shot --stage ui -o config-after.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-advancement",
-    group: "Systems" as DocPage["group"],
+    group: "Systems",
     title: "Advancements & quests",
     short: "Advancements & quests",
     readTime: "4 min",
@@ -789,7 +791,7 @@ marrow drive shot --stage ui -o config-after.png`,
       HOST_BRIDGE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Unlock **First Spark** when a player crafts an **Ember Blade** (`ember:blade`), reveal a follow-up quest (**Kiln Master**), show a native toast plate, and claim the XP reward at most once. Then trigger the craft headlessly with `marrow drive craft`.",
+        text: "**Goal:** Unlock **First Spark** when a player crafts an **Ember Blade** (`ember:blade`), reveal a follow-up quest (**Kiln Master**), show a native toast plate, and claim the XP reward at most once. Then trigger the craft headlessly with `marrow drive act` (`click_slot`).",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -924,7 +926,8 @@ test "crafting Ember Blade unlocks First Spark, queues toast, and claims once" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload the reward with marrow dev" },
       {
@@ -943,7 +946,7 @@ pub const FIRST_SPARK_XP: u32 = 100u32`,
       { type: "h2", id: "drive", text: "5. Craft headlessly and capture the toast" },
       {
         type: "p",
-        text: "Grant the ingredients, trigger the craft with `marrow drive craft ember:blade`, inspect `marrow drive tree` for `ember:toast`, and save a UI-stage screenshot. Over MCP, use `mc_act` with `give` and `click_slot`.",
+        text: "Grant the ingredients, take the crafted blade via `marrow drive act` (`click_slot`), inspect `marrow drive tree` for `ember:toast`, and save a UI-stage screenshot. Over MCP, send the same `give` and `click_slot` calls through `mc_act`.",
       },
       {
         type: "code",
@@ -953,7 +956,7 @@ pub const FIRST_SPARK_XP: u32 = 100u32`,
             lang: "shell",
             code: `marrow drive act '{"type":"give","id":"ember:ingot","count":2}'
 marrow drive act '{"type":"give","id":"minecraft:stick","count":1}'
-marrow drive craft ember:blade
+marrow drive act '{"type":"click_slot","screen_id":1,"rev":1,"region":"result","index":0,"action":"quick_move"}'
 marrow drive wait --frames 4
 marrow drive tree
 marrow drive shot --stage ui -o first-spark-toast.png`,
@@ -982,7 +985,7 @@ marrow drive shot --stage ui -o first-spark-toast.png`,
           label: "First Spark advancement toast",
           badge: "seed 0x6D6172726F77 · ui stage",
           command:
-            "marrow drive craft ember:blade && marrow drive wait --frames 4 && marrow drive shot --stage ui -o first-spark-toast.png",
+            "marrow drive act '{\"type\":\"click_slot\",\"screen_id\":1,\"rev\":1,\"region\":\"result\",\"index\":0,\"action\":\"quick_move\"}' && marrow drive wait --frames 4 && marrow drive shot --stage ui -o first-spark-toast.png",
           src: "/media/docs/first-advancement-toast.webp",
           caption: "Integer-aligned First Spark advancement toast rendered over vanilla 26.1.2.",
         },
@@ -995,7 +998,7 @@ marrow drive shot --stage ui -o first-spark-toast.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-save-data",
-    group: "Systems" as DocPage["group"],
+    group: "Systems",
     title: "Saved world data",
     short: "Saved world data",
     readTime: "5 min",
@@ -1005,7 +1008,7 @@ marrow drive shot --stage ui -o first-spark-toast.png`,
       HOST_BRIDGE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Save per-world kiln counters and per-player spark totals with `marrow/save`. Every snapshot carries a 72-byte `BlobFrame` header (CRC-32 + BLAKE3-256), incremental edits go through a crash-safe `WalLog`, and `SchemaPlan` upgrades older versions cleanly with zero NBT chunk limits. Run `marrow drive save_world` and `reload_world` to confirm every bit survives.",
+        text: "**Goal:** Save per-world kiln counters and per-player spark totals with `marrow/save`. Every snapshot carries a 72-byte `BlobFrame` header (CRC-32 + BLAKE3-256), incremental edits go through a crash-safe `WalLog`, and `SchemaPlan` upgrades older versions cleanly with zero NBT chunk limits. Send `save_world` and `reload_world` via `marrow drive act` to confirm every bit survives.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -1201,7 +1204,8 @@ test "blob round-trip, tamper rejection, torn WAL recovery, and v1 migration" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload compression with marrow dev" },
       {
@@ -1220,7 +1224,7 @@ pub const COMPRESS_SNAPSHOTS: bool = true`,
       { type: "h2", id: "drive", text: "5. Save and reload the world headlessly" },
       {
         type: "p",
-        text: "Update the kiln counter, dump state, run `marrow drive save_world` and `marrow drive reload_world`, and assert the reloaded counter and HUD match bit-for-bit.",
+        text: "Update the kiln counter, dump state, send `save_world` and `reload_world` via `marrow drive act`, and assert the reloaded counter and HUD match bit-for-bit.",
       },
       {
         type: "code",
@@ -1231,8 +1235,8 @@ pub const COMPRESS_SNAPSHOTS: bool = true`,
             code: `marrow drive act cmd "/ember smelt 12"
 marrow drive state --json > state-before.json
 marrow drive shot --stage final -o save-before.png
-marrow drive save_world
-marrow drive reload_world
+marrow drive act '{"type":"save_world","flush":true}'
+marrow drive act '{"type":"reload_world"}'
 marrow drive wait --frames 10
 marrow drive state --json > state-after.json
 marrow drive shot --stage final -o save-after.png`,
@@ -1261,7 +1265,7 @@ marrow drive shot --stage final -o save-after.png`,
           label: "World save and reload: bit-for-bit match",
           badge: "seed 0x6D6172726F77 · BLAKE3 verified",
           command:
-            "marrow drive save_world && marrow drive reload_world && marrow drive shot --stage final -o save-after.png",
+            "marrow drive act '{\"type\":\"save_world\",\"flush\":true}' && marrow drive act '{\"type\":\"reload_world\"}' && marrow drive shot --stage final -o save-after.png",
           before: { label: "Schema v1", note: "before migration", src: "/media/docs/first-save-data-compare-before.webp" },
           after: { label: "Schema v2", note: "migrated · ok", src: "/media/docs/first-save-data-compare-after.webp" },
           caption: "Both frames show identical world and player counters after a full save and reload cycle.",
@@ -1275,7 +1279,7 @@ marrow drive shot --stage final -o save-after.png`,
   // -------------------------------------------------------------------------
   {
     slug: "first-multiplayer-sync",
-    group: "Systems" as DocPage["group"],
+    group: "Systems",
     title: "Multiplayer sync",
     short: "Multiplayer sync",
     readTime: "5 min",
@@ -1470,7 +1474,9 @@ pub fn flush_kiln_sync(mut srv: KilnNetServer) -> u32 needs { marrow.Host } {
         return 0u32
     }
     let pkt: Vec<u8> = encode_kiln_sync(srv.state)
-    let _: bool = marrow.Host.send(net.channel_hash(CHAN_KILN_SYNC), pkt.view_of())
+    // Multicast server-to-client to players tracking chunk (0, 0) in dim 0.
+    // Clients send clicks via marrow.Host.send_server(ch, bytes) and poll replies via marrow.Host.recv(ch, mut buf).
+    let _: bool = marrow.Host.send_tracking(0i32, 0i32, 0i32, net.channel_hash(CHAN_KILN_SYNC), pkt.view_of())
     srv.dirty.clear()
     count
 }`,
@@ -1538,7 +1544,8 @@ test "syncs counter to chunk viewers and rejects spoofed out-of-range clicks" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload reach distance with marrow dev" },
       {

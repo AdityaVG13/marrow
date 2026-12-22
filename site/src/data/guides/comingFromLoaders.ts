@@ -1,7 +1,6 @@
-import type { DocPage } from "../docsTypes";
+import type { DocGroup, DocPage } from "../docsTypes";
 
-// Remove this assertion once "Coming from" is added to DocPage["group"] in ../docsTypes.ts.
-const COMING_FROM_GROUP = "Coming from" as DocPage["group"];
+const COMING_FROM_GROUP: DocGroup = "Coming from";
 
 export const COMING_FROM_LOADERS: DocPage[] = [
   // -------------------------------------------------------------------------
@@ -20,6 +19,12 @@ export const COMING_FROM_LOADERS: DocPage[] = [
         type: "p",
         text: "Your NeoForge instincts carry straight over to Marrow. You still separate content registration from runtime hooks, simulate transfers before mutating storage, and use typed payloads between client and server. What disappears is the ceremony: no `IEventBus` wiring, no reflection-scanned annotations, no Gradle restarts, and no per-block ticking Java objects.",
       },
+      {
+        type: "callout",
+        tone: "status",
+        title: "Shipping today vs. actively finishing",
+        text: "All 5 SDK service definitions, `marrow.SimHost` in-memory tests, `content.ContentPackBuilder`, `resource.Inventory`, `net`, `kit_vanilla`, and the standalone `1.21.1` / `26.1.2` host bridge ship today. Compiling external Blood mods into dynamic `.bmod` libraries inside `marrow fuse` and full live `marrow.World` host mirroring are actively finishing.",
+      },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
         type: "table",
@@ -27,12 +32,12 @@ export const COMING_FROM_LOADERS: DocPage[] = [
         rows: [
           ["neoforge.mods.toml", "`marrow.blood` (+ `package.blood`)", "Declares `caps` and `hooks` up front, checked at fuse time."],
           ["DeferredRegister", "`content.ContentPackBuilder`", "Packs 16 fixed-stride tables into an `MCNT` blob in `.clot` slot 10."],
-          ["@SubscribeEvent / IEventBus", "`hooks: [...]` + `on_*` functions", "Static topological dispatch across 40 typed hooks; zero reflection."],
+          ["@SubscribeEvent / IEventBus", "`hooks: [...]` + `on_*` functions", "Static topological dispatch across 45 typed hooks; zero reflection."],
           ["RegisterMenuScreensEvent", "`kit_vanilla` + `marrow.Ui`", "Immediate-mode, pixel-snapped screens; open with `World.open_screen`."],
           ["IItemHandler / IEnergyStorage", "`resource.Inventory`", "One flat SoA container for items, fluids, and energy with `simulate: bool`."],
           ["DataComponentType", "`StackHandle.aux_val` + `resource.MetaStore`", "64-bit inline scalar for hot fields; interned TLV bytes for structured data."],
           ["PayloadRegistrar", "`net.PacketRouter` + `net.BitWriter` / `BitReader`", "Explicit direction masks, per-player rate limits, and `DirtyFields` deltas."],
-          ["Gradle runClient restart", "`marrow dev` (~292 ms reload)", "Rebuilds one shadow-copied mod library on save and restores state."],
+          ["Gradle runClient restart", "`marrow dev` (fast native reload)", "Rebuilds one shadow-copied mod library on save and restores state."],
           ["GameTest / JUnit", "`marrow.SimHost` (`marrow test`)", "Runs all 5 SDK services in memory in under 10 ms with no JVM."],
         ],
       },
@@ -343,7 +348,7 @@ pub fn send_toggle(machine_id: u32) -> bool needs { marrow.Host } {
       { type: "h2", id: "reload-and-test", text: "8. Reload and test: Gradle vs. marrow dev and SimHost" },
       {
         type: "p",
-        text: "Run unit tests directly in memory with `marrow.SimHost` in under 10 ms (no JVM or client launch). When tuning a running world, start `marrow dev` to recompile only the changed mod and swap it live in roughly **292 ms** on save, with zero restart.",
+        text: "Run unit tests directly in memory with `marrow.SimHost` in under 10 ms (no JVM or client launch). When tuning a running world, start `marrow dev` for fast native reload via `marrow dev` (live E2E timing benchmark in progress). Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.",
       },
       {
         type: "code",
@@ -397,7 +402,7 @@ test "send_toggle queues payload in SimHost" {
           ["ClientTickEvents.END_CLIENT_TICK", "`hooks: [.ClientTick]` + `on_client_tick`", "Read keys with `marrow.Host.tapped` and world state via `marrow.World`."],
           ["Fabric Transfer API", "`resource.Inventory` + `World.storage_transfer`", "Uses the exact same **81,000** units/bucket (`1 mB = 81`, `1 bottle = 27,000`)."],
           ["ServerPlayNetworking", "`marrow.Host.send_server` / `recv`", "Framed binary channels keyed by `marrow.channel_hash(\"ns:id\")`."],
-          ["Loom + IDE hotswap", "`marrow dev` (~292 ms)", "Swaps structural edits too, carrying serialized state across reloads."],
+          ["Loom + IDE hotswap", "`marrow dev` (fast native reload)", "Rebuilds one shadow-copied mod library on save and restores serialized state."],
         ],
       },
       { type: "h2", id: "five-services", text: "1. The five services in marrow" },
@@ -636,7 +641,7 @@ pub fn on_net_c2s() needs { marrow.Host } {
       { type: "h2", id: "dev-loop", text: "7. Dev loop: Fabric Loom vs. marrow dev" },
       {
         type: "p",
-        text: "With Fabric Loom, standard JVM debugger hotswap only handles edits inside existing method bodies; adding a field, method, or registry entry forces a full restart. `marrow dev` compiles only your changed mod into a shadow-copied `--dev --cdylib`, transfers its serialized state, and swaps it between frames in roughly **292 ms**. Pair it with `marrow.SimHost` tests for sub-10 ms feedback on logic and UI.",
+        text: "With Fabric Loom, standard JVM debugger hotswap only handles edits inside existing method bodies. `marrow dev` compiles only your changed mod into a shadow-copied `--dev --cdylib`, transfers its serialized state, and swaps it between frames for fast native reload via `marrow dev` (live E2E timing benchmark in progress). Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup. Pair it with `marrow.SimHost` tests for fast in-memory feedback on logic and UI.",
       },
       {
         type: "code",
@@ -662,13 +667,13 @@ marrow dev compass --game-dir ./run --slot 0`,
     blocks: [
       {
         type: "p",
-        text: "Marrow ships a standalone vanilla `1.7.10` host (`host/agent17`) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. You write one Blood codebase and run it across `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
+        text: "Marrow builds a standalone vanilla `1.7.10` host (`host/agent17`) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress. Once complete, one Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
       },
       {
         type: "callout",
         tone: "status",
         title: "1.7.10 standalone host status",
-        text: "`host/agent17` compiles to Java 8 bytecode (classfile major `52`, `java.base` and `java.instrument` only) into `marrow-agent17.jar` and passes `728/728` automated self-tests and offline bytecode verification checks against the real `1.7.10` JARs. It is currently undergoing live-boot parity testing. `marrow launch-plan --version 1.7.10` and `marrow arena-init --version 1.7.10` work today; the one-command `marrow install --prism 1.7.10` shortcut is waiting on live-boot sign-off (currently `marrow install --prism` supports `1.21.1` and `26.1.2`).",
+        text: "`host/agent17` compiles to Java 8 bytecode (classfile major `52`, `java.base` and `java.instrument` only) into `marrow-agent17.jar` and passes automated self-tests and offline bytecode verification against the real `1.7.10` JARs. **Vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress.** `marrow launch-plan --version 1.7.10`, `marrow arena-init --version 1.7.10`, and experimental `marrow install --prism 1.7.10` are available in the CLI today.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -766,7 +771,7 @@ pub fn kiln_def() -> content.BlockDef {
       { type: "h2", id: "tile-entities", text: "3. TileEntity to flat SoA arrays" },
       {
         type: "p",
-        text: "Large `1.7.10` tech bases stall because thousands of `TileEntity` objects sit scattered across the JVM heap and run `updateEntity()` one pointer chase at a time. In Marrow, custom machines store state in flat Structure-of-Arrays (SoA) vectors and link via `graph.GridManager`. On Windows x64, ticking 10,000 flat-array nodes (7,500 edges) took **29.48 µs** with `0 B` allocated, versus **181.44 µs** (`180.0 KB/tick`) for OpenJDK 25 `HashMap<Long, BlockEntity>` on the exact same topology.",
+        text: "Large `1.7.10` tech bases stall because thousands of `TileEntity` objects sit scattered across the JVM heap and run `updateEntity()` one pointer chase at a time. In Marrow, custom machines store state in flat Structure-of-Arrays (SoA) vectors and link via `graph.GridManager`. On Windows x64, ticking 10,000 flat-array nodes (7,500 edges) took **35.56 µs** with `0 B` allocated (**5.10x** faster), versus **181.44 µs** (`180.0 KB/tick`) for OpenJDK 25 `HashMap<Long, BlockEntity>` on the exact same topology.",
       },
       {
         type: "code",
@@ -878,16 +883,15 @@ pub fn send_kiln_toggle(slot_id: u32) -> bool needs { marrow.Host } {
         type: "code",
         lang: "shell",
         label: "Terminal (current 1.7.10 commands)",
-        code: `# Build and verify marrow-agent17.jar (728/728 checks, Java 8 bytecode)
+        code: `# Build and verify marrow-agent17.jar (Java 8 bytecode)
 pwsh -NoProfile -File host/agent17/build.ps1
 
 # Resolve Java 8 + LWJGL 2.9.4 launch plan and create a deterministic arena
 marrow launch-plan --version 1.7.10 --game-dir ./run17 --json
 marrow arena-init --version 1.7.10 --game-dir ./run17 --write-options
 
-# Planned one-command PrismLauncher shortcut (enabled once live-boot parity finishes;
-# works today for 1.21.1 and 26.1.2):
-# marrow install --prism 1.7.10`,
+# Experimental PrismLauncher patch (title-screen boot verified; GL init in progress):
+marrow install --prism 1.7.10 --dry-run`,
       },
     ],
   },
@@ -902,18 +906,18 @@ marrow arena-init --version 1.7.10 --game-dir ./run17 --write-options
     short: "Coming from Mixin",
     readTime: "5 min",
     summary:
-      "Replace fragile @Inject, @Redirect, @ModifyVariable, and @Accessor patches with 40 typed engine hooks, explicit capabilities, proxy classes, and per-mod trap isolation.",
+      "Replace fragile @Inject, @Redirect, @ModifyVariable, and @Accessor patches with 45 typed engine hooks, explicit capabilities, proxy classes, and per-mod trap isolation.",
     blocks: [
       {
         type: "p",
-        text: "Mixin lets any mod rewrite any Minecraft method at launch. That power comes with a steep tax: `refmap.json` drift, `InjectionPoint` breakage on minor Minecraft releases, and two mods in a 300-mod pack fighting over the same `@Redirect`. In Marrow, **mods never patch bytecode**. One tiny host agent (`host/`) exposes 40 typed hooks, proxy classes, and a virtual pack backed by explicit, deny-by-default capabilities.",
+        text: "Mixin lets any mod rewrite any Minecraft method at launch. That power comes with a steep tax: `refmap.json` drift, `InjectionPoint` breakage on minor Minecraft releases, and two mods in a 300-mod pack fighting over the same `@Redirect`. In Marrow, **mods never patch bytecode**. One tiny host agent (`host/`) exposes 45 typed hooks, proxy classes, and a virtual pack backed by explicit, deny-by-default capabilities.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
         type: "table",
         headers: ["In Mixin", "In Marrow", "Key difference"],
         rows: [
-          ["@Mixin + @Inject", "40 typed engine hooks (`hooks: [...]`)", "Shared contract across all mods; `0.3 ns` skip when unused."],
+          ["@Mixin + @Inject", "45 typed engine hooks (`hooks: [...]`)", "Shared contract across all mods; `0.3 ns` skip when unused."],
           ["@Inject(..., cancellable = true)", "`OUT_CANCEL_EVENT` on vetoable hooks", "Supported on `BlockPlace`, `BlockBreak`, and `BlockInteract`."],
           ["@Redirect / @ModifyVariable", "Typed overrides & runtime config", "Use `Gpu.set_fov`, `Gpu.set_camera`, `World.player_set_move`, or `fog.rgba`."],
           ["@Accessor / @Invoker", "`needs { ... }` + `caps: [...]`", "Explicit, audited access through the 5 SDK services."],
@@ -923,10 +927,10 @@ marrow arena-init --version 1.7.10 --game-dir ./run17 --write-options
           ["Crash taking down the JVM", "3-in-60 trap firewall", "Quarantines only the failing mod slot; reload brings it back."],
         ],
       },
-      { type: "h2", id: "typed-hooks", text: "1. The 40 typed engine hooks" },
+      { type: "h2", id: "typed-hooks", text: "1. The 45 typed engine hooks" },
       {
         type: "p",
-        text: "Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame`, with **40 canonical hooks** assigned today (bits `0..39`) and 24 slots open for future canonical hooks. When no mod subscribes to a bit, Java does not even cross the native boundary.",
+        text: "Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame`, with **45 canonical hooks** assigned today (bits `0..44`) and 19 slots open for future canonical hooks. When no mod subscribes to a bit, Java does not even cross the native boundary.",
       },
       {
         type: "table",
@@ -938,6 +942,7 @@ marrow arena-init --version 1.7.10 --game-dir ./run17 --write-options
           ["World & blocks", "`.RegisterContent`, `.BlockPlace`, `.BlockBreak`, `.BlockInteract`, `.ChunkLoad`, `.ChunkUnload`, `.WorldLoad`, `.WorldSave`"],
           ["Worldgen & portals", "`.ChunkGen`, `.ChunkNoise`, `.ChunkSurface`, `.ChunkCarve`, `.ChunkDecorate`, `.PortalIgnite`"],
           ["Gameplay & I/O", "`.EntityTick`, `.CombatDamage`, `.ItemAction`, `.EffectTick`, `.LootModify`, `.NetC2s`, `.NetS2c`, `.ConfigReload`, `.CommandExec`"],
+          ["Performance (Vessel)", "`.VesselTerrainRebuild`, `.VesselTerrainDraw`, `.VesselEntityCull`, `.VesselHudCache`, `.VesselStateDedup`"],
         ],
       },
       { type: "h2", id: "inject-and-cancel", text: "2. @Inject and cancellation" },
@@ -1034,7 +1039,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
         type: "list",
         items: [
           "`MarrowProxyBlock`, `MarrowProxyItem`, and `MarrowProxyBlockItem` are generated at boot by `ContentBridge` using Java 25's built-in `java.lang.classfile.ClassFile` (and by `ClassFilePatcher` on `1.7.10`) from your `MCNT` table. Multi-state blocks (`STATE_FACING`, `STATE_LIT`) register cleanly without a `BlockEntity`.",
-          "`VirtualPack` attaches to vanilla's `PackRepository` and serves `assets/<ns>/...` and `data/<ns>/...` straight out of `SECT_ASSET_VFS` in your memory-mapped `.clot` image (`11.2 ns` lookup) with path-traversal guards.",
+          "`VirtualPack` attaches to vanilla's `PackRepository` and serves `assets/<ns>/...` and `data/<ns>/...` straight out of `SECT_ASSET_VFS` in your memory-mapped `.clot` image (`12.26 ns` lookup) with path-traversal guards.",
         ],
       },
       { type: "h2", id: "trap-isolation", text: "6. Per-mod trap isolation" },
@@ -1047,7 +1052,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
         type: "callout",
         tone: "warn",
         title: "Add one canonical hook instead of monkey-patching",
-        text: "If your mod genuinely needs a Minecraft touchpoint outside the 40 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to `host/` (`host/agent/com/marrow/host/MarrowAgent.java` for `1.21.1` and `26.1.2`, and `host/agent17/` for `1.7.10`), assign the next free bit (`40..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 5-service SDK. Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.",
+        text: "If your mod genuinely needs a Minecraft touchpoint outside the 45 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to `host/` (`host/agent/com/marrow/host/MarrowAgent.java` for `1.21.1` and `26.1.2`, and `host/agent17/` for `1.7.10`), assign the next free bit (`45..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 5-service SDK. Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.",
       },
     ],
   },
@@ -1066,7 +1071,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
     blocks: [
       {
         type: "p",
-        text: "Architectury exists to bridge Fabric and NeoForge when you want one codebase. Because Marrow is a single standalone loader across unmodified vanilla `1.7.10`, `1.21.1`, and `26.1.2`, the entire multiloader split goes away: one folder, one manifest, one build command, and zero `@ExpectPlatform` stubs.",
+        text: "Architectury exists to bridge Fabric and NeoForge when you want one codebase. Because Marrow is a single standalone loader across unmodified vanilla `1.21.1` and `26.1.2` (with vanilla `1.7.10` title-screen boot verified live; GL init and full mod parity in progress), the entire multiloader split goes away: one folder, one manifest, one build command, and zero `@ExpectPlatform` stubs.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -1238,7 +1243,7 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
       { type: "h2", id: "one-manifest", text: "5. One manifest for all three versions" },
       {
         type: "p",
-        text: "List every target Minecraft version in `marrow.blood` and fuse once. `1.21.1` and `26.1.2` are live-verified on the standalone Java 25 host; `1.7.10` runs on the standalone Java 8 host (`host/agent17`, currently undergoing live-boot parity testing).",
+        text: "List every target Minecraft version in `marrow.blood` and fuse once. `1.21.1` and `26.1.2` are live-verified on the standalone Java 25 host; on `1.7.10` (`host/agent17`), vanilla `1.7.10` title-screen boot is verified live while GL init and full mod parity are in progress.",
       },
       {
         type: "code",
@@ -1260,7 +1265,8 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot`,
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot`,
       },
     ],
   },
@@ -1275,11 +1281,11 @@ marrow fuse ember -o pack.clot`,
     short: "Coming from KubeJS & datapacks",
     readTime: "5 min",
     summary:
-      "Move from KubeJS scripts, JSON datapacks, and slow /reload stalls to typed Blood recipes, tags, loot tables, ~292 ms live reload, and in-memory marrow test checks.",
+      "Move from KubeJS scripts, JSON datapacks, and slow /reload stalls to typed Blood recipes, tags, loot tables, fast native reload via marrow dev, and in-memory marrow test checks.",
     blocks: [
       {
         type: "p",
-        text: "Modpack authors reach for KubeJS and datapacks because they want fast edits without setting up Gradle. Marrow gives you that same speed with compile-time checking and zero `/reload` freezes: edit a Blood recipe, tag, or loot table, hit save, reload in roughly **292 ms**, and verify 1,000 loot rolls or reverse recipe lookups with `marrow test` in milliseconds.",
+        text: "Modpack authors reach for KubeJS and datapacks because they want fast edits without setting up Gradle. Marrow gives you that same speed with compile-time checking and zero `/reload` freezes: edit a Blood recipe, tag, or loot table, hit save, use fast native reload via `marrow dev` (live E2E timing benchmark in progress), and verify 1,000 loot rolls or reverse recipe lookups with `marrow test` in milliseconds.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -1291,7 +1297,7 @@ marrow fuse ember -o pack.clot`,
           ["data/<ns>/recipes/*.json", "`RecipeIndex.add_simple` / `add_recipe`", "Supports shaped, shapeless, smelting, processing, smithing, and brewing."],
           ["data/<ns>/tags/ & data/c/tags/", "`craft.TagStore` + `content.id_hash`", "Cycle-safe nested subtags using the `#c:` convention; JSON also supported in `VirtualPack`."],
           ["data/<ns>/loot_table/*.json", "`content.LootTable` + `LootEntry`", "Deterministic SplitMix64 rolls with Fortune, Silk Touch, and basis-point chances."],
-          ["/reload stalls", "`marrow dev` (~292 ms)", "Rebuilds and swaps only the changed mod without freezing the server."],
+          ["/reload stalls", "`marrow dev` (fast native reload)", "Rebuilds and swaps only the changed mod without freezing the server."],
           ["Manual testing in-game", "`marrow test`", "Assert tags, recipes, and 1,000 deterministic loot rolls before launching."],
         ],
       },
@@ -1527,7 +1533,7 @@ pub fn build_ore_loot() -> content.LootTable {
       { type: "h2", id: "reload-and-test", text: "5. Skip /reload stalls with marrow dev and marrow test" },
       {
         type: "p",
-        text: "On a large modpack, `/reload` can freeze the server for several seconds while re-parsing thousands of JSON files and JS scripts. In Marrow, `marrow dev` reloads your edited pack mod in roughly **292 ms** on save, and `marrow test` checks your tags, recipes, and deterministic loot tables in memory before you ever open Minecraft.",
+        text: "On a large modpack, `/reload` can freeze the server for several seconds while re-parsing thousands of JSON files and JS scripts. In Marrow, `marrow dev` provides fast native reload on save (live E2E timing benchmark in progress), and `marrow test` checks your tags, recipes, and deterministic loot tables in memory before you ever open Minecraft. Pass `--include-c-tags` to `marrow fuse` to embed all `284` built-in `#c:` conventional tags.",
       },
       {
         type: "code",

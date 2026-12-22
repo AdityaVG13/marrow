@@ -102,7 +102,7 @@ pub fn format_summary() -> (str, str, str) {
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "Headless control, PNG diffing, MCP, the block and item proxy, and fixed-step video recording all work today.",
+        text: "Headless loopback HTTP control (`/state`, `/tree`, `/act`, `/wait`, `/screenshot`, `/bench`, `/logs`, `/record/*`), PNG diffing, `marrow mcp`, and the block and item proxy all work today. Extended `marrow drive` shortcuts (`cmd`, `goto`, `look`, `place`, `interact`, `shot -o`, `wait --frames`) wrap those routes; all other actions go through `marrow drive act '<json>'` or direct HTTP requests.",
       },
       {
         type: "p",
@@ -120,20 +120,23 @@ pub fn format_summary() -> (str, str, str) {
       },
       {
         type: "table",
-        headers: ["Verb", "What it does"],
+        headers: ["Verb / endpoint", "What it does"],
         rows: [
+          ["state", "Reads live game, camera, clock, and loaded mod state (`GET /state`)."],
+          ["tree", "Reads the live semantic `UiNode` tree emitted by Marrow mods (`GET /tree`)."],
+          ["act <json|shorthand>", "Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `reload`)."],
+          ["cmd <text>", "Submits a slash command or chat message via `POST /act` (`\"type\":\"cmd\"`)."],
           ["goto <x,y,z>", "Pathfinds to a block coordinate using `ai.AStar3D` with stuck detection."],
           ["look at <x,y,z>", "Turns smoothly toward a world point or target entity."],
-          ["dig <x,y,z>", "Breaks the block at the given coordinates."],
-          ["place <x,y,z>", "Places the held block onto the target face."],
+          ["place <x,y,z>", "Places a block onto the target coordinate and face."],
           ["interact <x,y,z>", "Right-clicks a block or entity (opens screens, toggles switches)."],
-          ["attack [ticks]", "Swings the active weapon (or attacks toward target coordinates)."],
-          ["inspect <x,y,z>", "Returns block state, inventory contents, and network metadata."],
-          ["wait --frames <n>", "Pauses wall time and advances an exact number of rendered frames."],
-          ["events --since <seq>", "Streams structured bot events (job done, chat, damage, stuck)."],
-          ["shot -o <file.png>", "Captures a PNG (`--stage final|world|ui`)."],
-          ["record start|stop", "Records `.mp4` or lossless `.mvid` in `realtime` or `--fixed-step` mode."],
-          ["trace -o <file.json>", "Exports a Perfetto-compatible timing trace for profiling."],
+          ["wait --frames <n>", "Pauses wall time and advances an exact number of rendered frames (`POST /wait`)."],
+          ["shot -o <file.png>", "Captures a PNG (`--stage final|world|ui`, optional `--region x,y,w,h`)."],
+          ["bench / logs", "Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`)."],
+          ["POST /act (JSON)", "Covers additional verbs: `dig`, `attack`, `fill_blocks`, `click_slot`, `teleport`, `give`, `spawn_entity`, `save_world`, `reload_world`, `set_time`, `set_weather`, and more."],
+          ["GET /events", "Reads structured bot events (job done, chat, damage, stuck) via loopback HTTP."],
+          ["POST /record/start|stop", "Records `.mp4`, `.webm`, or lossless `.mvid` in `realtime` or `fixed_step` pacing (`GET /record/status`)."],
+          ["GET /trace/export", "Exports a Perfetto-compatible timing trace after `POST /trace/start` and `POST /trace/stop`."],
         ],
       },
       { type: "h2", id: "recording", text: "Realtime vs. fixed-step video" },
@@ -144,8 +147,8 @@ pub fn format_summary() -> (str, str, str) {
       {
         type: "list",
         items: [
-          "`--realtime` drops or skips frames if the GPU falls behind, matching what a live player sees.",
-          "`--fixed-step` locks simulation time to the recording framerate (for example 60 fps = 1 frame per step) so two runs with the same `--seed` produce frame-identical video even on different machines.",
+          "`pace: \"realtime\"` drops or skips frames if the GPU falls behind, matching what a live player sees.",
+          "`pace: \"fixed_step\"` locks simulation time to the recording framerate (for example 60 fps = 1 frame per step) so two runs with the same `--seed` produce frame-identical video even on different machines.",
           "`.mp4` streams to `ffmpeg` for compact shareable clips; `.mvid` is Marrow's built-in pure-Blood RLE RGBA8 container with zero external encoder dependency. Convert PNG, MP4, or `.mvid` outputs to WebP or VP9 WebM with `marrow encode-web`, or run the full docs manifest with `marrow capture-docs`.",
         ],
       },
@@ -154,12 +157,13 @@ pub fn format_summary() -> (str, str, str) {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive goto 0,64,0
+        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow drive goto 0,64,0
 marrow drive look at 0,65,3
-marrow drive record start clip.mp4 --fixed-step --fps 60
-marrow drive attack
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"clip.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
+marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 30
-marrow drive record stop
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"
 marrow drive shot --stage final -o after.png
 marrow diff-png before.png after.png --out-diff diff.png --json`,
       },
@@ -193,7 +197,7 @@ marrow diff-png before.png after.png --out-diff diff.png --json`,
     blocks: [
       {
         type: "p",
-        text: "Every shareable package uses one `marrow.blood` manifest tagged with a `manifest.PkgKind`. Packs never ship precompiled binaries. They ship as source-only `.marrow` archives and compile locally into one `.clot` image.",
+        text: "Every shareable package uses one `marrow.blood` manifest tagged with a `manifest.PkgKind`. Packs never ship precompiled binaries; they distribute source-only `.marrow` archives alongside a BLAKE3-verified `.clot` pack image.",
       },
       { type: "h2", id: "kinds", text: "Four package kinds" },
       {
@@ -260,13 +264,13 @@ marrow diff-png before.png after.png --out-diff diff.png --json`,
         items: [
           "Every archive begins with the `MRWPKG01` magic header and is bounded to 4,096 entries, 64 MiB uncompressed, and a 100:1 expansion ratio (rejecting zip bombs and path traversal).",
           "`manifest.validate_marrow_archive` rejects forbidden precompiled binary extensions (`.dll`, `.so`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`).",
-          "Because only Blood source and static assets are distributed, every mod compiles natively for the player's OS and CPU during `marrow fuse`.",
+          "Only Blood source and static assets are distributed. Today `marrow fuse` packs manifests, topology order, hook tables, capability bitmaps, and `assets/` from a pack directory; compiling external Blood mods into dynamic `.bmod` libraries directly inside `marrow fuse` is in active build.",
         ],
       },
       { type: "h2", id: "inspect-tree", text: "Fuse, inspect the tree, and lock" },
       {
         type: "p",
-        text: "Use `marrow tree` to review the resolved dependency graph, `marrow fuse` to build the immutable `pack.clot`, and `marrow inspect` to verify the BLAKE3-256 digest.",
+        text: "Use `marrow tree` to review the resolved dependency graph, `marrow fuse` to pack a parent directory of mod folders (such as `./mods`) into a BLAKE3-verified `pack.clot`, and `marrow inspect` to verify the digest.",
       },
       {
         type: "code",

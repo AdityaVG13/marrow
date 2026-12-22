@@ -11,7 +11,7 @@ export const START_GUIDES: DocPage[] = [
     blocks: [
       {
         type: "p",
-        text: "Marrow attaches straight to vanilla Minecraft `1.21.1` and `26.1.2`. It needs no other mod loader, Gradle wrapper, or mapping cache. Standalone `1.7.10` is planned. You only need Git, Java 25, and Blood (`0.0.12` or `0.0.13`).",
+        text: "Marrow attaches straight to vanilla Minecraft `1.21.1` and `26.1.2` (no other mod loader, Gradle wrapper, or mapping cache). Standalone `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress. You need Git, Java 25, and Blood (`0.0.12` or `0.0.13`).",
       },
       { type: "h2", id: "install-cli", text: "1. Install the CLI" },
       {
@@ -77,7 +77,7 @@ marrow install --prism 26.1.2`,
       { type: "h2", id: "scaffold", text: "4. Scaffold and test a mod" },
       {
         type: "p",
-        text: "Create a starter mod with `marrow new`, run its unit tests directly in memory using `SimHost` (no Minecraft launch required), and check the workspace dependency order.",
+        text: "Create a starter mod inside a Marrow workspace checkout with `marrow new`, run its unit tests directly in memory using `SimHost` (no Minecraft launch required), and check the workspace dependency order.",
       },
       {
         type: "code",
@@ -116,7 +116,7 @@ marrow check`,
           caption: "Unmodified vanilla Minecraft 26.1.2 title screen with the standalone Marrow overlay.",
         },
       },
-      { type: "h2", id: "commands", text: "All 24 CLI commands" },
+      { type: "h2", id: "commands", text: "All 25 CLI commands" },
       {
         type: "p",
         text: "Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `-V` for the version.",
@@ -130,16 +130,17 @@ marrow check`,
           ["marrow test [dir]", "Runs `blood test` using an isolated temporary `--db` path."],
           ["marrow prop", "Runs deterministic property-based test suites (`--seed`, `--cases`, `--json`)."],
           ["marrow build <dir>", "Compiles one mod into a hot-reloadable `--cdylib` module."],
-          ["marrow fuse <dir>", "Packs manifests, tables, and assets into one `.clot` image."],
+          ["marrow fuse <mods-dir>", "Packs mod manifests, hook tables, and `assets/` from child mod folders into one `.clot` image (optional `--include-c-tags`)."],
           ["marrow inspect <file>", "Maps a `.clot` file, verifies BLAKE3-256, and prints sections."],
           ["marrow import-assets <mod> <zip>", "Imports allowed upstream assets (`jei`, `refinedstorage`, `enderio`, `mekanism`, `laserio`) into `.clot`."],
           ["marrow dev <dir>", "Watches files, rebuilds on save, and hot-reloads via `/act`."],
-          ["marrow install --prism", "Writes a standalone agent patch for `26.1.2` or `1.21.1`."],
+          ["marrow install --prism", "Writes a standalone agent patch for `26.1.2`, `1.21.1`, or experimental `1.7.10`."],
           ["marrow drive <verb>", "Controls a running `--agent` instance over loopback HTTP."],
           ["marrow mcp", "Starts the stdio JSON-RPC 2.0 MCP server for coding agents."],
           ["marrow skill", "Prints the self-contained `SKILL.md` guide for agents."],
           ["marrow bench", "Runs the native fuse, mmap, and flat-array benchmarks."],
           ["marrow audit-legacy <dir>", "Scans a legacy `mods/` folder for JAR count and byte weight."],
+          ["marrow audit-mods --dir <l>=<p>", "Audits mod JAR directories for loaders, Mixins, and jar-in-jar entries."],
           ["marrow diff-png <a> <b>", "Compares two PNGs (MAE %, RMSE, and optional 5x diff image)."],
           ["marrow docs", "Extracts `///` doc comments as plain text or JSON."],
           ["marrow arena-init", "Creates a deterministic superflat arena world (default seed `0x6D6172726F77`)."],
@@ -161,6 +162,12 @@ marrow check`,
     readTime: "4 min",
     summary: "Build a 12-line HUD coordinates mod, test it in under 10 ms with SimHost, fuse it into a .clot image, and capture a headless screenshot.",
     blocks: [
+      {
+        type: "callout",
+        tone: "status",
+        title: "Shipping today vs. actively finishing",
+        text: "**Shipping today:** `marrow new`, `marrow test` (`SimHost` in-memory tests), `marrow check`, `marrow build`, `marrow dev`, `marrow inspect`, and `marrow drive` on vanilla `1.21.1` and `26.1.2`. **Actively finishing:** compiling external Blood mods into dynamic `.bmod` libraries inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring.",
+      },
       {
         type: "p",
         text: "**Goal:** Put a clean coordinates readout in the top-left corner of your Minecraft HUD. Along the way you will see where every file lives, how Blood declares capabilities, how to test without opening Minecraft, and how to grab a screenshot from the CLI.",
@@ -220,6 +227,7 @@ Mod {
 Package {
     name: "coords"
     caps: []
+    unloaded: ["marrow.blood"]
     deps: [
         Dep { name: "marrow", caps: [] },
     ]
@@ -261,14 +269,15 @@ test "draws position panel and label" {
       { type: "h2", id: "bundle", text: "4. Test, fuse, and inspect" },
       {
         type: "p",
-        text: "Run your unit test, fuse the folder into a single BLAKE3-verified `.clot` image, and confirm the manifest shows up in the fused mod table.",
+        text: "Run your unit test, fuse the parent `mods/` directory containing `coords/` into a single BLAKE3-verified `.clot` image, and confirm the manifest appears in the mod table. (Today `marrow fuse` expects a parent directory of mod subfolders and packs manifests, hook tables, and `assets/`; passing a single mod folder directly and compiling external Blood code into `.bmod`s are in progress.)",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow test coords
-marrow fuse coords -o pack.clot
+# Pass the parent folder holding coords/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "capture", text: "5. Capture a screenshot headlessly" },
@@ -298,16 +307,16 @@ marrow inspect pack.clot`,
     title: "Live reload on save",
     short: "Live reload on save",
     readTime: "3 min",
-    summary: "Edit code, press save, and see changes in ~292 ms without closing Minecraft. Crashing mods are quarantined automatically.",
+    summary: "Edit code, press save, and reload mod logic live via marrow dev without closing Minecraft. Crashing mods are quarantined automatically.",
     blocks: [
       {
         type: "p",
-        text: "Neither Fabric nor NeoForge ships a built-in save-to-reload mod loader workflow: both rely on IDE debugger hotswapping for code and manual vanilla reloads for assets and data. Marrow builds it straight in. `marrow dev` watches your mod folder, rebuilds only the changed mod, and swaps it live while your world stays open.",
+        text: "Neither Fabric nor NeoForge ships a built-in save-to-reload mod loader workflow: both rely on IDE debugger hotswapping for code and manual vanilla reloads for assets and data. Marrow builds it straight in. `marrow dev` watches your mod folder, rebuilds only the changed dynamic `--dev --cdylib` mod, and swaps its logic live while your world stays open. Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.",
       },
       { type: "h2", id: "run-dev", text: "1. Start the watcher" },
       {
         type: "p",
-        text: "Launch Minecraft with `--agent`, then point `marrow dev` at your mod directory and game directory. On Windows x64, incremental rebuilds finish in roughly **292 ms**.",
+        text: "Launch Minecraft with `--agent`, then point `marrow dev` at your mod directory and game directory for fast native reload via `marrow dev` (live E2E timing benchmark in progress).",
       },
       {
         type: "code",

@@ -1,13 +1,12 @@
 import type { DocBlock, DocPage } from "../docsTypes";
 
-// Keeps the "World" sidebar group until docsTypes.ts adds it to DocPage["group"].
 const WORLD_GROUP = "World" as const;
 
 const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, unit tests, headless agent endpoints, and video recorder below all work today. Remaining in-world captures are being recorded.",
+  text: "The Blood libraries, unit tests, loopback agent endpoints (including `POST /record/start` and `/record/stop`), and standalone `1.21.1` / `26.1.2` host bridge work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
 };
 
 export const WORLD_EXTRA_GUIDES: DocPage[] = [
@@ -255,13 +254,14 @@ test "shrine rotates cleanly and rolls deterministic chest loot" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "capture", text: "4. Capture an aerial shot headlessly" },
       {
         type: "p",
-        text: "Launch standalone vanilla Minecraft (`1.21.1` or `26.1.2`; `1.7.10` is planned) with `--seed 0x6D6172726F77 --agent --headless`. Fly above the shrine, aim down at its center, and save `shrine-before.png` using either the CLI or `marrow mcp`.",
+        text: "Launch standalone vanilla Minecraft (`1.21.1` or `26.1.2`; vanilla `1.7.10` title-screen boot is verified live, with GL init and full mod parity in progress) with `--seed 0x6D6172726F77 --agent --headless`. Fly above the shrine, aim down at its center, and save `shrine-before.png` using either the CLI or `marrow mcp`.",
       },
       {
         type: "code",
@@ -269,20 +269,21 @@ marrow inspect pack.clot`,
           {
             label: "marrow drive",
             lang: "shell",
-            code: `marrow drive act '{"cmd":"/time set 14000"}'
-marrow drive act '{"cmd":"/place structure ember:ember_shrine 0 64 0"}'
+            code: `marrow drive act '{"type":"cmd","text":"/time set 14000"}'
+marrow drive act '{"type":"cmd","text":"/place structure ember:ember_shrine 0 64 0"}'
 marrow drive goto 12,80,12
 marrow drive look at 2,66,2
 marrow drive wait --frames 10
 marrow drive shot --stage final -o shrine-before.png`,
           },
           {
-            label: "marrow mcp",
+            label: "marrow mcp (stdio JSON-RPC)",
             lang: "json",
-            code: `// Call via stdio JSON-RPC against marrow mcp --game-dir <dir>
-{ "name": "mc_act", "arguments": { "type": "cmd", "text": "/time set 14000" } }
-{ "name": "mc_wait", "arguments": { "frames": 10 } }
-{ "name": "mc_screenshot", "arguments": { "stage": "final" } }`,
+            code: `[
+  { "name": "mc_act", "arguments": { "type": "cmd", "text": "/time set 14000" } },
+  { "name": "mc_wait", "arguments": { "frames": 10 } },
+  { "name": "mc_screenshot", "arguments": { "stage": "final" } }
+]`,
           },
         ],
       },
@@ -311,7 +312,7 @@ pub const SHRINE_LANTERN_ID: u32 = STATE_SOUL_LANTERN`,
 marrow dev ember
 
 # Re-run the exact same capture at --seed 0x6D6172726F77:
-marrow drive act '{"cmd":"/place structure ember:ember_shrine 0 64 0"}'
+marrow drive act '{"type":"cmd","text":"/place structure ember:ember_shrine 0 64 0"}'
 marrow drive goto 12,80,12
 marrow drive look at 2,66,2
 marrow drive wait --frames 10
@@ -570,20 +571,21 @@ test "cinder portal matches 2x3 frame, scales 4:1, and triggers after 60 ticks" 
       { type: "h2", id: "bundle", text: "3. Test and bundle into pack.clot" },
       {
         type: "p",
-        text: "Verify frame matching, scaling, and the charge timer. Then fuse `ember` into `pack.clot` so `DimensionDef` and `BiomeDef` land in slot 10 (`SECT_CONTENT_DEFS`).",
+        text: "Verify frame matching, scaling, and the charge timer, then fuse the parent `mods/` directory containing `ember/` into `pack.clot` (today `marrow fuse` packs manifests, hook tables, and `assets/`; use `pack.ClotBuilder` for slot 10 `SECT_CONTENT_DEFS` until external mod compilation lands in `marrow fuse`).",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "capture", text: "4. Ignite and step through headlessly" },
       {
         type: "p",
-        text: "Start standalone vanilla Minecraft (`1.21.1` or `26.1.2`) with `--seed 0x6D6172726F77 --agent --headless`. Build a 4x5 blackstone frame, ignite it, start a `--fixed-step` clip, and walk inside.",
+        text: "Start standalone vanilla Minecraft (`1.21.1` or `26.1.2`) with `--seed 0x6D6172726F77 --agent --headless`. Build a 4x5 blackstone frame, ignite it, start a `fixed_step` clip via `POST /record/start`, and walk inside.",
       },
       {
         type: "code",
@@ -591,23 +593,25 @@ marrow inspect pack.clot`,
           {
             label: "marrow drive",
             lang: "shell",
-            code: `marrow drive act '{"cmd":"/fill -1 64 4 2 68 4 minecraft:polished_blackstone hollow"}'
+            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow drive act '{"type":"cmd","text":"/fill -1 64 4 2 68 4 minecraft:polished_blackstone hollow"}'
 marrow drive goto 0,64,1
 marrow drive look at 0,66,4
 marrow drive interact 0,65,4
-marrow drive record start portal-rust.mp4 --fixed-step --fps 60
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"portal-rust.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive goto 0,64,4
 marrow drive wait --frames 180
 marrow drive shot --stage final -o portal-rust.png
-marrow drive record stop`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
           },
           {
-            label: "marrow mcp",
+            label: "marrow mcp (stdio JSON-RPC)",
             lang: "json",
-            code: `// Call via stdio JSON-RPC against marrow mcp --game-dir <dir>
-{ "name": "mc_act", "arguments": { "type": "cmd", "text": "/execute in ember:cinder_wastes run tp @p 0 72 0" } }
-{ "name": "mc_wait", "arguments": { "frames": 30 } }
-{ "name": "mc_screenshot", "arguments": { "stage": "final" } }`,
+            code: `[
+  { "name": "mc_act", "arguments": { "type": "cmd", "text": "/execute in ember:cinder_wastes run tp @p 0 72 0" } },
+  { "name": "mc_wait", "arguments": { "frames": 30 } },
+  { "name": "mc_screenshot", "arguments": { "stage": "final" } }
+]`,
           },
         ],
       },
@@ -630,17 +634,18 @@ pub const CINDER_FOG_RGBA: u32 = 0x4B1D52FFu32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive record start portal-violet.mp4 --fixed-step --fps 60
+        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"portal-violet.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive goto 0,64,4
 marrow drive wait --frames 180
 marrow drive shot --stage final -o portal-violet.png
-marrow drive record stop
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"
 marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
       },
       { type: "h2", id: "compare", text: "6. Compare both transition clips" },
       {
         type: "p",
-        text: "Both clips share `--seed 0x6D6172726F77`, `--fixed-step`, and the exact same floating island layout. Only the Cinder Wastes fog tint changes.",
+        text: "Both clips share `--seed 0x6D6172726F77`, `fixed_step` pacing, and the exact same floating island layout. Only the Cinder Wastes fog tint changes.",
       },
       {
         type: "demo",
@@ -651,11 +656,11 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
           pending: false,
           label: "Cinder Wastes portal: rust red vs. ash violet fog",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
-          command: "marrow drive record start portal-violet.mp4 --fixed-step --fps 60 && marrow drive goto 0,64,4 && marrow drive wait --frames 180 && marrow drive record stop",
+          command: "POST /record/start {\"path\":\"portal-violet.mp4\",\"pace\":\"fixed_step\",\"fps\":60} -> marrow drive goto 0,64,4 && marrow drive wait --frames 180 -> POST /record/stop",
           before: {
             label: "Before · Rust red fog",
             note: "0x8F2D1AFF",
-            command: "marrow drive record start portal-rust.mp4 --fixed-step --fps 60",
+            command: "POST /record/start {\"path\":\"portal-rust.mp4\",\"pace\":\"fixed_step\",\"fps\":60}",
             pending: false,
             src: "/media/docs/first-dimension-compare-before.webm",
             poster: "/media/docs/first-dimension-compare-before-poster.webp",
@@ -663,7 +668,7 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
           after: {
             label: "After · Ash violet fog",
             note: "0x4B1D52FF",
-            command: "marrow drive record start portal-violet.mp4 --fixed-step --fps 60",
+            command: "POST /record/start {\"path\":\"portal-violet.mp4\",\"pace\":\"fixed_step\",\"fps\":60}",
             pending: false,
             src: "/media/docs/first-dimension-compare-after.webm",
             poster: "/media/docs/first-dimension-compare-after-poster.webp",
@@ -898,13 +903,14 @@ test "skeleton is valid and Molang peaks at +15 deg at t = 0.25 s" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "capture", text: "4. Record a fixed-step 2-second loop" },
       {
         type: "p",
-        text: "Spawn the relic on a flat world with `--seed 0x6D6172726F77 --agent --headless`. Record 120 frames at 60 fps with `--fixed-step` so one clip matches the exact 2.0-second cycle.",
+        text: "Spawn the relic on a flat world with `--seed 0x6D6172726F77 --agent --headless`. Record 120 frames at 60 fps via `POST /record/start` (`pace: \"fixed_step\"`) so one clip matches the exact 2.0-second cycle.",
       },
       {
         type: "code",
@@ -912,22 +918,24 @@ marrow inspect pack.clot`,
           {
             label: "marrow drive",
             lang: "shell",
-            code: `marrow drive act '{"cmd":"/summon ember:ember_relic 0 65 3"}'
+            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow drive act '{"type":"cmd","text":"/summon ember:ember_relic 0 65 3"}'
 marrow drive goto 0,64,0
 marrow drive look at 0,65.5,3
-marrow drive record start relic-1x.mp4 --fixed-step --fps 60
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"relic-1x.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 30
 marrow drive shot --stage final -o relic-1x-f30.png
 marrow drive wait --frames 90
-marrow drive record stop`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
           },
           {
-            label: "marrow mcp",
+            label: "marrow mcp (frame 30)",
             lang: "json",
-            code: `// Inspect frame 30 (0.5 s) from an MCP client
-{ "name": "mc_act", "arguments": { "type": "cmd", "text": "/summon ember:ember_relic 0 65 3" } }
-{ "name": "mc_wait", "arguments": { "frames": 30 } }
-{ "name": "mc_screenshot", "arguments": { "stage": "final" } }`,
+            code: `[
+  { "name": "mc_act", "arguments": { "type": "cmd", "text": "/summon ember:ember_relic 0 65 3" } },
+  { "name": "mc_wait", "arguments": { "frames": 30 } },
+  { "name": "mc_screenshot", "arguments": { "stage": "final" } }
+]`,
           },
         ],
       },
@@ -950,11 +958,12 @@ pub const RING_SPEED: f32 = 2.0f32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive record start relic-2x.mp4 --fixed-step --fps 60
+        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"relic-2x.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 30
 marrow drive shot --stage final -o relic-2x-f30.png
 marrow drive wait --frames 90
-marrow drive record stop
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"
 marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
       },
       { type: "h2", id: "compare", text: "6. Compare 1x vs. 2x side by side" },
@@ -971,11 +980,11 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
           pending: false,
           label: "Ember Relic: 1.0x vs. 2.0x rotation speed",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 60 frames",
-          command: "marrow drive record start relic-2x.mp4 --fixed-step --fps 60 && marrow drive wait --frames 120 && marrow drive record stop",
+          command: "POST /record/start {\"path\":\"relic-2x.mp4\",\"pace\":\"fixed_step\",\"fps\":60} -> marrow drive wait --frames 120 -> POST /record/stop",
           before: {
             label: "Before · 1.0x speed",
             note: "RING_SPEED = 1.0",
-            command: "marrow drive record start relic-1x.mp4 --fixed-step --fps 60",
+            command: "POST /record/start {\"path\":\"relic-1x.mp4\",\"pace\":\"fixed_step\",\"fps\":60}",
             pending: false,
             src: "/media/docs/first-animation-compare-before.webm",
             poster: "/media/docs/first-animation-compare-before-poster.webp",
@@ -983,7 +992,7 @@ marrow diff-png relic-1x-f30.png relic-2x-f30.png --out-diff relic-diff.png`,
           after: {
             label: "After · 2.0x speed",
             note: "RING_SPEED = 2.0",
-            command: "marrow drive record start relic-2x.mp4 --fixed-step --fps 60",
+            command: "POST /record/start {\"path\":\"relic-2x.mp4\",\"pace\":\"fixed_step\",\"fps\":60}",
             pending: false,
             src: "/media/docs/first-animation-compare-after.webm",
             poster: "/media/docs/first-animation-compare-after-poster.webp",
@@ -1197,7 +1206,8 @@ test "burst packs 40 additive instances and clang encodes valid PCM16 WAV" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow fuse ember -o pack.clot
+# Pass the parent folder holding ember/marrow.blood (for example ./mods)
+marrow fuse ./mods -o pack.clot
 marrow inspect pack.clot`,
       },
       { type: "h2", id: "capture", text: "4. Record a fixed-step burst clip" },
@@ -1211,24 +1221,26 @@ marrow inspect pack.clot`,
           {
             label: "marrow drive",
             lang: "shell",
-            code: `marrow drive act '{"cmd":"/time set 18000"}'
+            code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow drive act '{"type":"cmd","text":"/time set 18000"}'
 marrow drive place 0,64,2 --block ember:ember_forge
 marrow drive goto 0,64,0
 marrow drive look at 0,64.8,2
-marrow drive record start effects-amber.mp4 --fixed-step --fps 60
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"effects-amber.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive interact 0,64,2
 marrow drive wait --frames 12
 marrow drive shot --stage final -o effects-amber-f12.png
 marrow drive wait --frames 48
-marrow drive record stop`,
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
           },
           {
-            label: "marrow mcp",
+            label: "marrow mcp (frame 12)",
             lang: "json",
-            code: `// Capture the peak spark frame (frame 12) from an MCP client
-{ "name": "mc_act", "arguments": { "type": "cmd", "text": "/time set 18000" } }
-{ "name": "mc_wait", "arguments": { "frames": 12 } }
-{ "name": "mc_screenshot", "arguments": { "stage": "final" } }`,
+            code: `[
+  { "name": "mc_act", "arguments": { "type": "cmd", "text": "/time set 18000" } },
+  { "name": "mc_wait", "arguments": { "frames": 12 } },
+  { "name": "mc_screenshot", "arguments": { "stage": "final" } }
+]`,
           },
         ],
       },
@@ -1257,18 +1269,19 @@ pub const HUM_BASE_HZ: f32 = 90.0f32`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive record start effects-jade.mp4 --fixed-step --fps 60
+        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"effects-jade.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive interact 0,64,2
 marrow drive wait --frames 12
 marrow drive shot --stage final -o effects-jade-f12.png
 marrow drive wait --frames 48
-marrow drive record stop
+curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"
 marrow diff-png effects-amber-f12.png effects-jade-f12.png --out-diff effects-diff.png`,
       },
       { type: "h2", id: "compare", text: "6. Compare amber vs. jade side by side" },
       {
         type: "p",
-        text: "Because both runs share `--seed 0x6D6172726F77` and `--fixed-step`, every spark follows the exact same arc. Only the burst palette and synthesized clang and hum pitches change.",
+        text: "Because both runs share `--seed 0x6D6172726F77` and `fixed_step` pacing, every spark follows the exact same arc. Only the burst palette and synthesized clang and hum pitches change.",
       },
       {
         type: "demo",
@@ -1280,11 +1293,11 @@ marrow diff-png effects-amber-f12.png effects-jade-f12.png --out-diff effects-di
           hasAudio: true,
           label: "Ember Forge burst: amber (620 Hz) vs. jade (980 Hz)",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
-          command: "marrow drive record start effects-jade.mp4 --fixed-step --fps 60 && marrow drive interact 0,64,2 && marrow drive wait --frames 60 && marrow drive record stop",
+          command: "POST /record/start {\"path\":\"effects-jade.mp4\",\"pace\":\"fixed_step\",\"fps\":60} -> marrow drive interact 0,64,2 && marrow drive wait --frames 60 -> POST /record/stop",
           before: {
             label: "Before · Amber · 620 Hz",
             note: "0xFF6B2BFF · hum 60 Hz",
-            command: "marrow drive record start effects-amber.mp4 --fixed-step --fps 60",
+            command: "POST /record/start {\"path\":\"effects-amber.mp4\",\"pace\":\"fixed_step\",\"fps\":60}",
             pending: false,
             src: "/media/docs/first-effects-compare-before.webm",
             poster: "/media/docs/first-effects-compare-before-poster.webp",
@@ -1292,7 +1305,7 @@ marrow diff-png effects-amber-f12.png effects-jade-f12.png --out-diff effects-di
           after: {
             label: "After · Jade · 980 Hz",
             note: "0x4ADE80FF · hum 90 Hz",
-            command: "marrow drive record start effects-jade.mp4 --fixed-step --fps 60",
+            command: "POST /record/start {\"path\":\"effects-jade.mp4\",\"pace\":\"fixed_step\",\"fps\":60}",
             pending: false,
             src: "/media/docs/first-effects-compare-after.webm",
             poster: "/media/docs/first-effects-compare-after-poster.webp",
