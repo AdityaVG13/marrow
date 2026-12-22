@@ -2,15 +2,27 @@ package com.marrow.hostcore;
 
 import com.marrow.hostcore.ProxyBlockFactory.ClassWriter8;
 import com.marrow.hostcore.ProxyBlockFactory.CodeBuilder8;
+import com.marrow.hostcore.ProxyBlockFactory.ProxyChildClassLoader;
+import java.lang.reflect.AccessibleObject;
+import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 import static com.marrow.hostcore.ProxyBlockFactory.FIELD_DEF_ID;
 import static com.marrow.hostcore.ProxyBlockFactory.GENERATED_PACKAGE;
@@ -62,6 +74,11 @@ public final class ProxyEntityFactory {
     public static final int EFFECT_WIRE_ID_BASE = 1000;
     /** Maximum unsigned 16-bit effect wire ID supported by {@code CMD_EFFECT_SYNC}. */
     public static final int EFFECT_WIRE_ID_MAX = 0xFFFF;
+
+    /** First reserved 1.7.10 {@code EntityList} numeric ID for Marrow entities (inclusive). */
+    public static final int ENTITY_17_MIN_ID = 201;
+    /** Last 1.7.10 {@code EntityList} numeric ID fitting in vanilla unsigned-byte mob packets (inclusive). */
+    public static final int ENTITY_17_MAX_ID = 255;
 
     /** First free vanilla 1.7.10 {@code Potion} registry array slot (inclusive). */
     public static final int POTION_17_MIN_SLOT = 24;
@@ -156,6 +173,43 @@ public final class ProxyEntityFactory {
             "net/minecraft/enchantment/EnumEnchantmentType";
     /** Canonical Mojang internal name for modern {@code KnownPack}. */
     public static final String MOJANG_KNOWN_PACK = "net/minecraft/server/packs/repository/KnownPack";
+    /** Canonical Mojang internal name for modern {@code EntityType$Builder}. */
+    public static final String MOJANG_ENTITY_TYPE_BUILDER = MOJANG_ENTITY_TYPE + "$Builder";
+    /** Canonical Mojang internal name for modern {@code EntityType$EntityFactory}. */
+    public static final String MOJANG_ENTITY_TYPE_FACTORY = MOJANG_ENTITY_TYPE + "$EntityFactory";
+    /** Canonical Mojang internal name for modern {@code MobCategory}. */
+    public static final String MOJANG_MOB_CATEGORY = "net/minecraft/world/entity/MobCategory";
+    /** Canonical Mojang internal name for modern {@code Registry}. */
+    public static final String MOJANG_REGISTRY = "net/minecraft/core/Registry";
+    /** Canonical Mojang internal name for modern {@code Registries}. */
+    public static final String MOJANG_REGISTRIES = "net/minecraft/core/registries/Registries";
+    /** Canonical Mojang internal name for modern {@code BuiltInRegistries}. */
+    public static final String MOJANG_BUILT_IN_REGISTRIES = "net/minecraft/core/registries/BuiltInRegistries";
+    /** Canonical Mojang internal name for 1.21.1 {@code ResourceLocation}. */
+    public static final String MOJANG_RESOURCE_LOCATION = "net/minecraft/resources/ResourceLocation";
+    /** Canonical Mojang internal name for 26.1.2 {@code Identifier}. */
+    public static final String MOJANG_IDENTIFIER = "net/minecraft/resources/Identifier";
+    /** Canonical Mojang internal name for modern {@code ResourceKey}. */
+    public static final String MOJANG_RESOURCE_KEY = "net/minecraft/resources/ResourceKey";
+    /** Canonical Mojang internal name for modern {@code DefaultAttributes}. */
+    public static final String MOJANG_DEFAULT_ATTRIBUTES =
+            "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
+    /** Canonical Mojang internal name for modern {@code AttributeSupplier}. */
+    public static final String MOJANG_ATTRIBUTE_SUPPLIER =
+            "net/minecraft/world/entity/ai/attributes/AttributeSupplier";
+    /** Canonical Mojang internal name for modern {@code AttributeSupplier$Builder}. */
+    public static final String MOJANG_ATTRIBUTE_SUPPLIER_BUILDER = MOJANG_ATTRIBUTE_SUPPLIER + "$Builder";
+    /** Canonical Mojang internal name for modern {@code Attributes}. */
+    public static final String MOJANG_ATTRIBUTES =
+            "net/minecraft/world/entity/ai/attributes/Attributes";
+    /** Canonical Mojang internal name for modern {@code EntityRenderers}. */
+    public static final String MOJANG_ENTITY_RENDERERS =
+            "net/minecraft/client/renderer/entity/EntityRenderers";
+    /** Canonical MCP/Mojang internal name for 1.7.10 {@code EntityList}. */
+    public static final String MOJANG_ENTITY_LIST_17 = "net/minecraft/entity/EntityList";
+    /** Canonical MCP/Mojang internal name for 1.7.10 {@code RenderManager}. */
+    public static final String MOJANG_RENDER_MANAGER_17 =
+            "net/minecraft/client/renderer/entity/RenderManager";
 
     private static final String DESC_DO_RENDER_17 =
             "(L" + MOJANG_ENTITY_17 + ";DDDFF)V";
@@ -163,14 +217,64 @@ public final class ProxyEntityFactory {
             "(L" + MOJANG_ENTITY_17 + ";)L" + MOJANG_RESOURCE_LOC_17 + ";";
     private static final String DESC_CREATE_RENDERER =
             "(L" + MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT + ";)L" + MOJANG_ENTITY_RENDERER + ";";
+    private static final String DESC_CREATE_ENTITY =
+            "(L" + MOJANG_ENTITY_TYPE + ";L" + MOJANG_LEVEL + ";)Lnet/minecraft/world/entity/Entity;";
+    private static final String DESC_CREATE_MOB_ATTRS =
+            "()L" + MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";";
+    private static final String DESC_BUILDER_OF =
+            "(L" + MOJANG_ENTITY_TYPE_FACTORY + ";L" + MOJANG_MOB_CATEGORY + ";)L"
+                    + MOJANG_ENTITY_TYPE_BUILDER + ";";
+    private static final String DESC_BUILDER_SIZED =
+            "(FF)L" + MOJANG_ENTITY_TYPE_BUILDER + ";";
+    private static final String DESC_BUILDER_FLOAT =
+            "(F)L" + MOJANG_ENTITY_TYPE_BUILDER + ";";
+    private static final String DESC_BUILDER_INT =
+            "(I)L" + MOJANG_ENTITY_TYPE_BUILDER + ";";
+    private static final String DESC_BUILDER_NOARG =
+            "()L" + MOJANG_ENTITY_TYPE_BUILDER + ";";
+    private static final String DESC_BUILDER_BUILD_121 =
+            "(Ljava/lang/String;)L" + MOJANG_ENTITY_TYPE + ";";
+    private static final String DESC_BUILDER_BUILD_26 =
+            "(L" + MOJANG_RESOURCE_KEY + ";)L" + MOJANG_ENTITY_TYPE + ";";
+    private static final String DESC_ATTR_BUILD =
+            "()L" + MOJANG_ATTRIBUTE_SUPPLIER + ";";
+    private static final String DESC_ADD_MAPPING_17 =
+            "(Ljava/lang/Class;Ljava/lang/String;I)V";
+    private static final String GENERATED_TAG_PREFIX = "#marrow:";
+    private static final String GENERATED_TAG_PATH_PREFIX = "enchantable/mask_";
 
     private static final int MAX_RECORDS = 1_000_000;
+    private static final int MAX_DIAGNOSTICS = 256;
     private static final int ENCHANT_MIN_WEIGHT = 1;
     private static final int ENCHANT_MAX_WEIGHT = 1024;
     private static final int ENCHANT_MIN_LEVEL = 1;
     private static final int ENCHANT_MAX_LEVEL = 255;
-    private static final int MINING_TOOL_MASK = TOOL_PICKAXE | TOOL_AXE | TOOL_SHOVEL | TOOL_HOE | TOOL_SHEARS;
+    private static final int MINING_LOOT_MASK = TOOL_PICKAXE | TOOL_AXE | TOOL_SHOVEL | TOOL_HOE;
+    private static final int MINING_TOOL_MASK = MINING_LOOT_MASK | TOOL_SHEARS;
+    private static final int ALL_TOOL_MASK = MINING_TOOL_MASK | TOOL_SWORD;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+
+    private static final RegisteredEntity[] EMPTY_ENTITIES = new RegisteredEntity[0];
+    private static final RegisteredEffect[] EMPTY_EFFECTS = new RegisteredEffect[0];
+    private static final RegisteredEnchantment[] EMPTY_ENCHANTMENTS = new RegisteredEnchantment[0];
+
+    private static final Object STATE_LOCK = new Object();
+    private static final Map<String, RegisteredEntity> REGISTERED_ENTITIES_BY_ID =
+            new LinkedHashMap<String, RegisteredEntity>();
+    private static final Map<Object, EntityDef> REGISTERED_ENTITIES_BY_TYPE =
+            new LinkedHashMap<Object, EntityDef>();
+    private static final Map<String, RegisteredEffect> REGISTERED_EFFECTS_BY_ID =
+            new LinkedHashMap<String, RegisteredEffect>();
+    private static final Map<Integer, Object> REGISTERED_EFFECTS_BY_WIRE_ID =
+            new LinkedHashMap<Integer, Object>();
+    private static final Map<String, RegisteredEnchantment> REGISTERED_ENCHANTS_17_BY_ID =
+            new LinkedHashMap<String, RegisteredEnchantment>();
+    private static final Set<String> USED_PROXY_CLASS_NAMES_17 = new HashSet<String>();
+    private static final WeakHashMap<ClassLoader, Map<String, Class<?>>> PROXY_CLASS_CACHE =
+            new WeakHashMap<ClassLoader, Map<String, Class<?>>>();
+    private static final List<String> REGISTRATION_DIAGS = new ArrayList<String>();
+    private static int nextEntityId17 = ENTITY_17_MIN_ID;
+    private static int nextUniqueMobSuffix17 = 0;
 
     private ProxyEntityFactory() {}
 
@@ -334,14 +438,14 @@ public final class ProxyEntityFactory {
      */
     public static Object createNoopRendererProvider(SymbolTable symbols, ClassLoader loader) {
         Objects.requireNonNull(symbols, "symbols");
-        String providerName = requireClass(symbols, MOJANG_ENTITY_RENDERER_PROVIDER);
         String contextName = requireClass(symbols, MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT);
         String noopName = requireClass(symbols, MOJANG_NOOP_RENDERER);
 
         ClassLoader effectiveLoader = loader != null ? loader : ProxyEntityFactory.class.getClassLoader();
-        final Class<?> providerCls = loadRequiredClass(effectiveLoader, MOJANG_ENTITY_RENDERER_PROVIDER, providerName);
         final Class<?> contextCls = loadRequiredClass(
                 effectiveLoader, MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT, contextName);
+        final Class<?> providerCls = resolveRendererProviderClass(
+                symbols, effectiveLoader, contextName, contextCls);
         final Class<?> noopCls = loadRequiredClass(effectiveLoader, MOJANG_NOOP_RENDERER, noopName);
 
         if (!providerCls.isInterface()) {
@@ -362,7 +466,8 @@ public final class ProxyEntityFactory {
         String mappedName = (mappedCreate != null && !mappedCreate.name().isEmpty())
                 ? mappedCreate.name()
                 : null;
-        final Method samMethod = resolveRendererCreateMethod(providerCls, contextCls, mappedName);
+        boolean identityCreate = mappedCreate != null && mappedCreate.isIdentity();
+        final Method samMethod = resolveRendererCreateMethod(providerCls, contextCls, mappedName, identityCreate);
         final String createName = samMethod.getName();
         final String label = "MarrowNoopRendererProvider[" + noopCls.getName() + "]";
 
@@ -638,6 +743,760 @@ public final class ProxyEntityFactory {
     }
 
     /**
+     * Registers custom {@link EntityDef} definitions on Minecraft 1.21.1 or 26.1.2 using
+     * {@link SymbolTable}-resolved {@code EntityType$Builder}, {@code BuiltInRegistries.ENTITY_TYPE},
+     * and {@code DefaultAttributes.SUPPLIERS}.
+     *
+     * <p>Builds each entity via {@code of -> sized -> eyeHeight -> clientTrackingRange -> updateInterval}
+     * (plus optional {@code fireImmune} when {@link #ENT_FIRE_IMMUNE} is set) and finishes with
+     * {@code build(String)} on 1.21.1 or {@code build(ResourceKey)} on 26.1.2. Fails closed and
+     * returns an empty array without throwing when required symbols or classes are absent.
+     */
+    public static RegisteredEntity[] registerEntitiesModern(
+            int mcVersion, SymbolTable sym, ClassLoader loader, List<EntityDef> defs) {
+        requireModernMcCode(mcVersion);
+        if (sym == null || defs == null || defs.isEmpty()) {
+            return EMPTY_ENTITIES;
+        }
+        ClassLoader effectiveLoader = loader != null ? loader : ProxyEntityFactory.class.getClassLoader();
+        boolean is26 = (mcVersion == MC_26_1_2);
+        String idMojang = is26 ? MOJANG_IDENTIFIER : MOJANG_RESOURCE_LOCATION;
+
+        Class<?> mobCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB);
+        Class<?> entityTypeCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE);
+        Class<?> builderCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE_BUILDER);
+        Class<?> factoryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE_FACTORY);
+        Class<?> categoryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB_CATEGORY);
+        Class<?> levelCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_LEVEL);
+        Class<?> registryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_REGISTRY);
+        Class<?> builtInCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_BUILT_IN_REGISTRIES);
+        Class<?> idCls = resolveOptionalClass(sym, effectiveLoader, idMojang);
+        Class<?> defaultAttrsCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_DEFAULT_ATTRIBUTES);
+        Class<?> attrBuilderCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ATTRIBUTE_SUPPLIER_BUILDER);
+        if (mobCls == null || entityTypeCls == null || builderCls == null || factoryCls == null
+                || !factoryCls.isInterface() || categoryCls == null || levelCls == null
+                || registryCls == null || builtInCls == null || idCls == null
+                || defaultAttrsCls == null || attrBuilderCls == null) {
+            recordDiag("REG_ENT_MISSING_CLASS", "Skipping modern entity registration: required classes absent", null);
+            return EMPTY_ENTITIES;
+        }
+
+        Object entityTypeReg = readOptionalStaticField(sym, builtInCls, MOJANG_BUILT_IN_REGISTRIES, "ENTITY_TYPE");
+        Field suppliersField = resolveOptionalStaticField(sym, defaultAttrsCls, MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS");
+        if (entityTypeReg == null || suppliersField == null) {
+            recordDiag("REG_ENT_MISSING_FIELD",
+                    "Skipping modern entity registration: ENTITY_TYPE registry or SUPPLIERS field absent", null);
+            return EMPTY_ENTITIES;
+        }
+
+        IdParser idParser = resolveIdParser(sym, idCls, idMojang);
+        if (idParser == null) {
+            recordDiag("REG_ENT_MISSING_ID_PARSER",
+                    "Skipping modern entity registration: missing " + idMojang + " parser", null);
+            return EMPTY_ENTITIES;
+        }
+
+        RegistryTarget regTarget = resolveRegistryTarget(
+                sym, effectiveLoader, registryCls, entityTypeReg, idCls, idMojang, "ENTITY_TYPE", is26, is26);
+        if (regTarget == null) {
+            recordDiag("REG_ENT_MISSING_REG_METHOD",
+                    "Skipping modern entity registration: missing Registry.register or ResourceKey binding", null);
+            return EMPTY_ENTITIES;
+        }
+
+        Method mOf = resolveOptionalStaticMethod(
+                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "of", DESC_BUILDER_OF, factoryCls, categoryCls);
+        Method mSized = resolveOptionalInstanceMethod(
+                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "sized", DESC_BUILDER_SIZED, float.class, float.class);
+        Method mEyeHeight = resolveOptionalInstanceMethod(
+                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "eyeHeight", DESC_BUILDER_FLOAT, float.class);
+        Method mTracking = resolveOptionalInstanceMethod(
+                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "clientTrackingRange", DESC_BUILDER_INT, int.class);
+        Method mUpdate = resolveOptionalInstanceMethod(
+                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "updateInterval", DESC_BUILDER_INT, int.class);
+        Method mFireImmune = resolveOptionalInstanceMethod(
+                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "fireImmune", DESC_BUILDER_NOARG);
+        Method mBuild = is26
+                ? resolveOptionalInstanceMethod(sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "build",
+                        DESC_BUILDER_BUILD_26, regTarget.resourceKeyCls)
+                : resolveOptionalInstanceMethod(sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "build",
+                        DESC_BUILDER_BUILD_121, String.class);
+        Method mCreateMobAttrs = resolveOptionalStaticMethod(
+                sym, mobCls, MOJANG_MOB, "createMobAttributes", DESC_CREATE_MOB_ATTRS);
+        Method mAttrBuild = resolveAttrBuilderBuildMethod(sym, attrBuilderCls);
+        if (mOf == null || mSized == null || mBuild == null || mCreateMobAttrs == null || mAttrBuild == null) {
+            recordDiag("REG_ENT_MISSING_BUILDER",
+                    "Skipping modern entity registration: missing builder or createMobAttributes method", null);
+            return EMPTY_ENTITIES;
+        }
+
+        Method factoryCreate = resolveEntityFactoryCreateMethod(sym, factoryCls, entityTypeCls, levelCls);
+        if (factoryCreate == null) {
+            recordDiag("REG_ENT_MISSING_FACTORY_SAM",
+                    "Skipping modern entity registration: missing EntityFactory abstract create method", null);
+            return EMPTY_ENTITIES;
+        }
+
+        final Class<?> proxyMobCls = getOrDefineModernProxyMob(
+                mcVersion, sym, effectiveLoader, mobCls, entityTypeCls, levelCls);
+        if (proxyMobCls == null) {
+            return EMPTY_ENTITIES;
+        }
+        final Constructor<?> proxyMobCtor;
+        try {
+            proxyMobCtor = proxyMobCls.getConstructor(entityTypeCls, levelCls, int.class);
+        } catch (NoSuchMethodException e) {
+            recordDiag("REG_ENT_PROXY_CTOR_FAIL", "Missing ProxyMob 3-arg constructor", e);
+            return EMPTY_ENTITIES;
+        }
+
+        Method mAttrAdd = resolveAttrBuilderAddMethod(sym, attrBuilderCls);
+        Class<?> attrsCls = mAttrAdd != null ? resolveOptionalClass(sym, effectiveLoader, MOJANG_ATTRIBUTES) : null;
+        Object attrMaxHp = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MAX_HEALTH") : null;
+        Object attrSpeed = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MOVEMENT_SPEED") : null;
+        Object attrDmg = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ATTACK_DAMAGE") : null;
+        Object attrArmor = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ARMOR") : null;
+
+        List<PendingEntity> pending = new ArrayList<PendingEntity>(defs.size());
+        Map<Object, Object> pendingAttrs = new LinkedHashMap<Object, Object>(defs.size());
+        Set<String> seenInBatch = new HashSet<String>();
+        for (int i = 0; i < defs.size(); i++) {
+            EntityDef def = defs.get(i);
+            if (def == null) {
+                continue;
+            }
+            String normId = normalizeResourceId(def.id);
+            if (normId == null || !seenInBatch.add(normId) || isEntityIdRegistered(normId)) {
+                if (normId == null) {
+                    recordDiag("REG_ENT_BAD_ID", "Skipping entity with invalid id: " + def.id, null);
+                }
+                continue;
+            }
+            Object category = resolveMobCategory(sym, categoryCls, def.spawnGroup);
+            if (category == null) {
+                recordDiag("REG_ENT_BAD_CATEGORY",
+                        "Skipping entity " + normId + ": unresolved MobCategory for group " + def.spawnGroup, null);
+                continue;
+            }
+            try {
+                Object idObj = idParser.parse(normId);
+                if (idObj == null) {
+                    recordDiag("REG_ENT_ID_PARSE_NULL", "Skipping entity " + normId + ": id parser returned null", null);
+                    continue;
+                }
+                if (regTarget.containsKey(idObj)) {
+                    continue;
+                }
+                Object factoryProxy = createEntityFactoryProxy(
+                        factoryCls, factoryCreate, proxyMobCtor, def.defId, effectiveLoader);
+                Object builder = mOf.invoke(null, factoryProxy, category);
+                if (builder == null) {
+                    recordDiag("REG_ENT_BUILDER_NULL", "Skipping entity " + normId + ": Builder.of returned null", null);
+                    continue;
+                }
+                builder = invokeFluent(mSized, builder, Float.valueOf(def.width), Float.valueOf(def.height));
+                if (mEyeHeight != null && def.eyeHeight > 0.0f) {
+                    builder = invokeFluent(mEyeHeight, builder, Float.valueOf(def.eyeHeight));
+                }
+                if (mTracking != null && def.trackingRange > 0) {
+                    builder = invokeFluent(mTracking, builder, Integer.valueOf(def.trackingRange));
+                }
+                if (mUpdate != null && def.updateInterval > 0) {
+                    builder = invokeFluent(mUpdate, builder, Integer.valueOf(def.updateInterval));
+                }
+                if (mFireImmune != null && (def.flags & ENT_FIRE_IMMUNE) != 0) {
+                    builder = invokeFluent(mFireImmune, builder);
+                }
+                Object resKey = is26 ? regTarget.createKey(idObj) : null;
+                if (is26 && resKey == null) {
+                    recordDiag("REG_ENT_KEY_NULL", "Skipping entity " + normId + ": ResourceKey.create returned null", null);
+                    continue;
+                }
+                Object built = is26 ? mBuild.invoke(builder, resKey) : mBuild.invoke(builder, normId);
+                if (built == null) {
+                    recordDiag("REG_ENT_BUILD_NULL", "Skipping entity " + normId + ": Builder.build returned null", null);
+                    continue;
+                }
+                Object registered = regTarget.register(idObj, resKey, built);
+                Object finalType = registered != null ? registered : built;
+                Object supplier = buildEntityAttributes(
+                        mCreateMobAttrs, mAttrBuild, mAttrAdd, attrMaxHp, attrSpeed, attrDmg, attrArmor, def);
+                if (supplier != null) {
+                    pendingAttrs.put(finalType, supplier);
+                }
+                pending.add(new PendingEntity(def, normId, finalType, proxyMobCls, supplier != null));
+            } catch (InvocationTargetException e) {
+                rethrowIfError(e.getCause());
+                recordDiag("REG_ENT_INVOKE_FAIL", "Failed registering entity " + normId, e.getCause() != null ? e.getCause() : e);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                recordDiag("REG_ENT_FAIL", "Failed registering entity " + normId, e);
+            }
+        }
+
+        if (pending.isEmpty()) {
+            return EMPTY_ENTITIES;
+        }
+        boolean attrsUpdated = true;
+        if (!pendingAttrs.isEmpty()) {
+            MapPutResult putRes = putStaticMapEntries(suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
+            attrsUpdated = putRes.ok;
+        }
+
+        RegisteredEntity[] out = new RegisteredEntity[pending.size()];
+        synchronized (STATE_LOCK) {
+            for (int i = 0; i < pending.size(); i++) {
+                PendingEntity pe = pending.get(i);
+                RegisteredEntity re = new RegisteredEntity(
+                        pe.def, pe.id, pe.entityType, pe.proxyClass, -1, pe.hasSupplier && attrsUpdated);
+                out[i] = re;
+                REGISTERED_ENTITIES_BY_ID.put(re.id, re);
+                REGISTERED_ENTITIES_BY_TYPE.put(re.entityType, re.def);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Registers a {@code NoopRenderer} {@code EntityRendererProvider} into
+     * {@code EntityRenderers.PROVIDERS} for each modern entity type in {@code registered} that does
+     * not already have a renderer provider.
+     *
+     * <p>Fails closed and returns {@code 0} without throwing when required symbols or classes are
+     * absent (including on dedicated servers where client renderer classes are not present).
+     */
+    public static int registerNoopClientRenderersModern(
+            int mcVersion, SymbolTable sym, ClassLoader loader, Map<Object, EntityDef> registered) {
+        requireModernMcCode(mcVersion);
+        if (sym == null || registered == null || registered.isEmpty()) {
+            return 0;
+        }
+        ClassLoader effectiveLoader = loader != null ? loader : ProxyEntityFactory.class.getClassLoader();
+        Class<?> renderersCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_RENDERERS);
+        if (renderersCls == null) {
+            recordDiag("REG_REND_MISSING_CLASS", "Skipping client entity renderers: EntityRenderers absent", null);
+            return 0;
+        }
+        Field providersField = resolveOptionalStaticField(sym, renderersCls, MOJANG_ENTITY_RENDERERS, "PROVIDERS");
+        if (providersField == null) {
+            recordDiag("REG_REND_MISSING_FIELD", "Skipping client entity renderers: PROVIDERS field absent", null);
+            return 0;
+        }
+        Object provider;
+        try {
+            provider = createNoopRendererProvider(sym, effectiveLoader);
+        } catch (IllegalStateException | LinkageError | SecurityException e) {
+            recordDiag("REG_REND_PROVIDER_UNAVAILABLE",
+                    "Skipping client entity renderers: NoopRenderer provider unavailable", e);
+            return 0;
+        }
+        Map<Object, Object> toAdd = new LinkedHashMap<Object, Object>(registered.size());
+        for (Object entityType : registered.keySet()) {
+            if (entityType != null) {
+                toAdd.put(entityType, provider);
+            }
+        }
+        if (toAdd.isEmpty()) {
+            return 0;
+        }
+        MapPutResult res = putStaticMapEntries(providersField, toAdd, "EntityRenderers.PROVIDERS");
+        return res.ok ? res.added : 0;
+    }
+
+    /**
+     * Registers custom {@link EffectDef} definitions as {@code ProxyMobEffect} subclasses into
+     * {@code BuiltInRegistries.MOB_EFFECT} on Minecraft 1.21.1 or 26.1.2.
+     *
+     * <p>Returns an unmodifiable map from Marrow wire effect ID ({@code 1000 + idx}) to the
+     * registered {@code MobEffect} instance. Fails closed and returns an empty map without throwing
+     * when required symbols or classes are absent.
+     */
+    public static Map<Integer, Object> registerMobEffectsModern(
+            int mcVersion, SymbolTable sym, ClassLoader loader, List<EffectDef> defs) {
+        requireModernMcCode(mcVersion);
+        if (sym == null || defs == null || defs.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        ClassLoader effectiveLoader = loader != null ? loader : ProxyEntityFactory.class.getClassLoader();
+        boolean is26 = (mcVersion == MC_26_1_2);
+        String idMojang = is26 ? MOJANG_IDENTIFIER : MOJANG_RESOURCE_LOCATION;
+
+        Class<?> effectCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB_EFFECT);
+        Class<?> categoryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB_EFFECT_CATEGORY);
+        Class<?> registryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_REGISTRY);
+        Class<?> builtInCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_BUILT_IN_REGISTRIES);
+        Class<?> idCls = resolveOptionalClass(sym, effectiveLoader, idMojang);
+        if (effectCls == null || categoryCls == null || registryCls == null || builtInCls == null || idCls == null) {
+            recordDiag("REG_EFF_MISSING_CLASS", "Skipping modern mob effects: required classes absent", null);
+            return Collections.emptyMap();
+        }
+
+        Object effectReg = readOptionalStaticField(sym, builtInCls, MOJANG_BUILT_IN_REGISTRIES, "MOB_EFFECT");
+        if (effectReg == null) {
+            recordDiag("REG_EFF_MISSING_FIELD", "Skipping modern mob effects: MOB_EFFECT registry absent", null);
+            return Collections.emptyMap();
+        }
+        IdParser idParser = resolveIdParser(sym, idCls, idMojang);
+        if (idParser == null) {
+            recordDiag("REG_EFF_MISSING_ID_PARSER",
+                    "Skipping modern mob effects: missing " + idMojang + " parser", null);
+            return Collections.emptyMap();
+        }
+        RegistryTarget regTarget = resolveRegistryTarget(
+                sym, effectiveLoader, registryCls, effectReg, idCls, idMojang, "MOB_EFFECT", is26, false);
+        if (regTarget == null) {
+            recordDiag("REG_EFF_MISSING_REG_METHOD",
+                    "Skipping modern mob effects: missing Registry.register method", null);
+            return Collections.emptyMap();
+        }
+
+        Class<?> proxyEffectCls = getOrDefineModernProxyMobEffect(
+                mcVersion, sym, effectiveLoader, effectCls, categoryCls);
+        if (proxyEffectCls == null) {
+            return Collections.emptyMap();
+        }
+
+        int baseIndex;
+        synchronized (STATE_LOCK) {
+            baseIndex = REGISTERED_EFFECTS_BY_ID.size();
+        }
+        Map<Integer, Object> out = new LinkedHashMap<Integer, Object>(defs.size());
+        List<RegisteredEffect> batch = new ArrayList<RegisteredEffect>(defs.size());
+        Set<String> seenInBatch = new HashSet<String>();
+        for (int i = 0; i < defs.size(); i++) {
+            EffectDef def = defs.get(i);
+            if (def == null) {
+                continue;
+            }
+            String normId = normalizeResourceId(def.id);
+            if (normId == null || !seenInBatch.add(normId) || isEffectIdRegistered(normId)) {
+                if (normId == null) {
+                    recordDiag("REG_EFF_BAD_ID", "Skipping effect with invalid id: " + def.id, null);
+                }
+                continue;
+            }
+            int idx = baseIndex + i;
+            if (idx < 0 || idx > EFFECT_WIRE_ID_MAX - EFFECT_WIRE_ID_BASE) {
+                recordDiag("REG_EFF_WIRE_OVERFLOW", "Skipping effect " + normId + ": wire ID range exhausted", null);
+                break;
+            }
+            Object category = resolveMobEffectCategory(sym, categoryCls, def.category);
+            if (category == null) {
+                recordDiag("REG_EFF_BAD_CATEGORY",
+                        "Skipping effect " + normId + ": unresolved MobEffectCategory " + def.category, null);
+                continue;
+            }
+            try {
+                Object idObj = idParser.parse(normId);
+                if (idObj == null) {
+                    recordDiag("REG_EFF_ID_PARSE_NULL", "Skipping effect " + normId + ": id parser returned null", null);
+                    continue;
+                }
+                if (regTarget.containsKey(idObj)) {
+                    continue;
+                }
+                Object instance = newProxyMobEffect(proxyEffectCls, category, def.colorRgba, def.defId);
+                Object registered = regTarget.register(idObj, null, instance);
+                Object finalEffect = registered != null ? registered : instance;
+                int wireId = effectWireId(idx);
+                out.put(Integer.valueOf(wireId), finalEffect);
+                batch.add(new RegisteredEffect(def, normId, wireId, -1, finalEffect));
+            } catch (InvocationTargetException e) {
+                rethrowIfError(e.getCause());
+                recordDiag("REG_EFF_INVOKE_FAIL", "Failed registering effect " + normId, e.getCause() != null ? e.getCause() : e);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                recordDiag("REG_EFF_FAIL", "Failed registering effect " + normId, e);
+            }
+        }
+
+        if (!batch.isEmpty()) {
+            synchronized (STATE_LOCK) {
+                for (int i = 0; i < batch.size(); i++) {
+                    RegisteredEffect re = batch.get(i);
+                    REGISTERED_EFFECTS_BY_ID.put(re.id, re);
+                    REGISTERED_EFFECTS_BY_WIRE_ID.put(Integer.valueOf(re.wireEffectId), re.effect);
+                }
+            }
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    /**
+     * Registers custom entities, effects (potions), and enchantments on Minecraft 1.7.10.
+     *
+     * <p>Entities are registered into {@code EntityList} via {@code addMapping(Class, String, int)}
+     * starting at ID {@value #ENTITY_17_MIN_ID} (up to {@value #ENTITY_17_MAX_ID}), potions into
+     * free slots of {@code Potion.potionTypes[24..31]}, and enchantments into free slots of
+     * {@code Enchantment.enchantmentsList[100..255]}. Already-occupied slots are skipped without
+     * overwriting. Each section fails closed independently when its symbols or classes are absent.
+     *
+     * <p>Does not touch {@code RenderManager} so dedicated servers and pre-GL bootstrap stay safe;
+     * call {@link #registerNoopClientRenderers17(SymbolTable, ClassLoader, List)} during client init.
+     */
+    public static Legacy17Registration registerLegacy17(
+            SymbolTable sym,
+            ClassLoader loader,
+            List<EntityDef> entities,
+            List<EffectDef> effects,
+            List<EnchantmentDef> enchants) {
+        if (sym == null) {
+            return Legacy17Registration.EMPTY;
+        }
+        ClassLoader effectiveLoader = loader != null ? loader : ProxyEntityFactory.class.getClassLoader();
+        RegisteredEntity[] regEntities = registerLegacyEntities17(sym, effectiveLoader, entities);
+        RegisteredEffect[] regEffects = registerLegacyPotions17(sym, effectiveLoader, effects);
+        RegisteredEnchantment[] regEnchants = registerLegacyEnchantments17(sym, effectiveLoader, enchants);
+        if (regEntities.length == 0 && regEffects.length == 0 && regEnchants.length == 0) {
+            return Legacy17Registration.EMPTY;
+        }
+        return new Legacy17Registration(regEntities, regEffects, regEnchants);
+    }
+
+    /**
+     * Inserts a generated {@code ProxyNoopRender_1_7_10} instance into
+     * {@code RenderManager.instance.entityRenderMap} for each 1.7.10 {@link RegisteredEntity} whose
+     * {@link RegisteredEntity#proxyClass} is not yet mapped. Fails closed and returns {@code 0}
+     * without throwing when symbols, classes, or {@code RenderManager.instance} are absent.
+     */
+    public static int registerNoopClientRenderers17(
+            SymbolTable sym, ClassLoader loader, List<RegisteredEntity> registered) {
+        if (sym == null || registered == null || registered.isEmpty()) {
+            return 0;
+        }
+        ClassLoader effectiveLoader = loader != null ? loader : ProxyEntityFactory.class.getClassLoader();
+        Class<?> mgrCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_RENDER_MANAGER_17);
+        Class<?> renderCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_RENDER_17);
+        if (mgrCls == null || renderCls == null) {
+            recordDiag("REG_REND17_MISSING_CLASS", "Skipping 1.7.10 entity renderers: RenderManager or Render absent", null);
+            return 0;
+        }
+        Object mgr = readOptionalStaticField(sym, mgrCls, MOJANG_RENDER_MANAGER_17, "instance");
+        if (mgr == null) {
+            return 0;
+        }
+        Field mapField = resolveOptionalInstanceField(sym, mgrCls, MOJANG_RENDER_MANAGER_17, "entityRenderMap");
+        if (mapField == null) {
+            recordDiag("REG_REND17_MISSING_FIELD", "Skipping 1.7.10 entity renderers: entityRenderMap absent", null);
+            return 0;
+        }
+        Class<?> noopCls = getOrDefineNoopRender17(sym, effectiveLoader, renderCls);
+        if (noopCls == null) {
+            return 0;
+        }
+        Object noopRender;
+        try {
+            noopRender = noopCls.getConstructor().newInstance();
+        } catch (InvocationTargetException e) {
+            rethrowIfError(e.getCause());
+            recordDiag("REG_REND17_CTOR_FAIL", "Failed constructing ProxyNoopRender_1_7_10", e.getCause() != null ? e.getCause() : e);
+            return 0;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            recordDiag("REG_REND17_CTOR_FAIL", "Failed constructing ProxyNoopRender_1_7_10", e);
+            return 0;
+        }
+        Map<Object, Object> toAdd = new LinkedHashMap<Object, Object>(registered.size());
+        for (int i = 0; i < registered.size(); i++) {
+            RegisteredEntity re = registered.get(i);
+            if (re != null && re.proxyClass != null && re.legacyId >= 0) {
+                toAdd.put(re.proxyClass, noopRender);
+            }
+        }
+        if (toAdd.isEmpty()) {
+            return 0;
+        }
+        MapPutResult res = putInstanceMapEntries(mgr, mapField, toAdd, "RenderManager.entityRenderMap");
+        return res.ok ? res.added : 0;
+    }
+
+    /** Returns a defensive snapshot of all registered entities (modern and legacy 1.7.10). */
+    public static RegisteredEntity[] registeredEntities() {
+        synchronized (STATE_LOCK) {
+            if (REGISTERED_ENTITIES_BY_ID.isEmpty()) {
+                return EMPTY_ENTITIES;
+            }
+            return REGISTERED_ENTITIES_BY_ID.values().toArray(new RegisteredEntity[REGISTERED_ENTITIES_BY_ID.size()]);
+        }
+    }
+
+    /**
+     * Returns an unmodifiable snapshot mapping registered modern {@code EntityType} objects to
+     * their {@link EntityDef}, ready to pass to
+     * {@link #registerNoopClientRenderersModern(int, SymbolTable, ClassLoader, Map)}.
+     */
+    public static Map<Object, EntityDef> registeredEntityMap() {
+        synchronized (STATE_LOCK) {
+            if (REGISTERED_ENTITIES_BY_TYPE.isEmpty()) {
+                return Collections.emptyMap();
+            }
+            return Collections.unmodifiableMap(new LinkedHashMap<Object, EntityDef>(REGISTERED_ENTITIES_BY_TYPE));
+        }
+    }
+
+    /** Returns a defensive snapshot of all registered effects (modern and legacy 1.7.10). */
+    public static RegisteredEffect[] registeredEffects() {
+        synchronized (STATE_LOCK) {
+            if (REGISTERED_EFFECTS_BY_ID.isEmpty()) {
+                return EMPTY_EFFECTS;
+            }
+            return REGISTERED_EFFECTS_BY_ID.values().toArray(new RegisteredEffect[REGISTERED_EFFECTS_BY_ID.size()]);
+        }
+    }
+
+    /** Returns an unmodifiable snapshot mapping wire effect ID ({@code 1000 + idx}) to effect instance. */
+    public static Map<Integer, Object> registeredEffectByWireId() {
+        synchronized (STATE_LOCK) {
+            if (REGISTERED_EFFECTS_BY_WIRE_ID.isEmpty()) {
+                return Collections.emptyMap();
+            }
+            return Collections.unmodifiableMap(new LinkedHashMap<Integer, Object>(REGISTERED_EFFECTS_BY_WIRE_ID));
+        }
+    }
+
+    /** Looks up a registered effect ({@code MobEffect} or {@code Potion}) by wire ID, or {@code null}. */
+    public static Object registeredEffect(int wireEffectId) {
+        synchronized (STATE_LOCK) {
+            return REGISTERED_EFFECTS_BY_WIRE_ID.get(Integer.valueOf(wireEffectId));
+        }
+    }
+
+    /** Returns a defensive snapshot of all registered legacy 1.7.10 enchantments. */
+    public static RegisteredEnchantment[] registeredEnchantments17() {
+        synchronized (STATE_LOCK) {
+            if (REGISTERED_ENCHANTS_17_BY_ID.isEmpty()) {
+                return EMPTY_ENCHANTMENTS;
+            }
+            return REGISTERED_ENCHANTS_17_BY_ID.values().toArray(
+                    new RegisteredEnchantment[REGISTERED_ENCHANTS_17_BY_ID.size()]);
+        }
+    }
+
+    /** Returns a bounded, unmodifiable snapshot of diagnostic messages recorded during registration. */
+    public static List<String> registrationDiagnostics() {
+        synchronized (STATE_LOCK) {
+            if (REGISTRATION_DIAGS.isEmpty()) {
+                return Collections.emptyList();
+            }
+            return Collections.unmodifiableList(new ArrayList<String>(REGISTRATION_DIAGS));
+        }
+    }
+
+    /** Clears all cached proxy classes, recorded registrations, counters, and diagnostics for tests. */
+    public static void resetForTest() {
+        synchronized (STATE_LOCK) {
+            REGISTERED_ENTITIES_BY_ID.clear();
+            REGISTERED_ENTITIES_BY_TYPE.clear();
+            REGISTERED_EFFECTS_BY_ID.clear();
+            REGISTERED_EFFECTS_BY_WIRE_ID.clear();
+            REGISTERED_ENCHANTS_17_BY_ID.clear();
+            USED_PROXY_CLASS_NAMES_17.clear();
+            PROXY_CLASS_CACHE.clear();
+            REGISTRATION_DIAGS.clear();
+            nextEntityId17 = ENTITY_17_MIN_ID;
+            nextUniqueMobSuffix17 = 0;
+        }
+    }
+
+    /** Immutable descriptor for one registered custom entity (modern or 1.7.10). */
+    public static final class RegisteredEntity {
+        public final EntityDef def;
+        public final String id;
+        public final Object entityType;
+        public final Class<?> proxyClass;
+        public final int legacyId;
+        public final boolean attributesRegistered;
+
+        /** Constructs an immutable {@code RegisteredEntity}. */
+        public RegisteredEntity(
+                EntityDef def,
+                String id,
+                Object entityType,
+                Class<?> proxyClass,
+                int legacyId,
+                boolean attributesRegistered) {
+            this.def = Objects.requireNonNull(def, "def");
+            this.id = Objects.requireNonNull(id, "id");
+            this.entityType = entityType;
+            this.proxyClass = Objects.requireNonNull(proxyClass, "proxyClass");
+            this.legacyId = legacyId;
+            this.attributesRegistered = attributesRegistered;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof RegisteredEntity)) {
+                return false;
+            }
+            RegisteredEntity o = (RegisteredEntity) obj;
+            return legacyId == o.legacyId
+                    && attributesRegistered == o.attributesRegistered
+                    && def.equals(o.def)
+                    && id.equals(o.id)
+                    && entityType == o.entityType
+                    && proxyClass == o.proxyClass;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(
+                    def, id, Integer.valueOf(System.identityHashCode(entityType)),
+                    proxyClass, Integer.valueOf(legacyId), Boolean.valueOf(attributesRegistered));
+        }
+
+        @Override
+        public String toString() {
+            return "RegisteredEntity(id=" + id + ", legacyId=" + legacyId
+                    + ", attrs=" + attributesRegistered + ", proxy=" + proxyClass.getName() + ")";
+        }
+    }
+
+    /** Immutable descriptor for one registered custom mob effect (modern) or potion (1.7.10). */
+    public static final class RegisteredEffect {
+        public final EffectDef def;
+        public final String id;
+        public final int wireEffectId;
+        public final int legacySlot;
+        public final Object effect;
+
+        /** Constructs an immutable {@code RegisteredEffect}. */
+        public RegisteredEffect(EffectDef def, String id, int wireEffectId, int legacySlot, Object effect) {
+            this.def = Objects.requireNonNull(def, "def");
+            this.id = Objects.requireNonNull(id, "id");
+            this.wireEffectId = wireEffectId;
+            this.legacySlot = legacySlot;
+            this.effect = Objects.requireNonNull(effect, "effect");
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof RegisteredEffect)) {
+                return false;
+            }
+            RegisteredEffect o = (RegisteredEffect) obj;
+            return wireEffectId == o.wireEffectId
+                    && legacySlot == o.legacySlot
+                    && def.equals(o.def)
+                    && id.equals(o.id)
+                    && effect == o.effect;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(
+                    def, id, Integer.valueOf(wireEffectId), Integer.valueOf(legacySlot),
+                    Integer.valueOf(System.identityHashCode(effect)));
+        }
+
+        @Override
+        public String toString() {
+            return "RegisteredEffect(id=" + id + ", wireId=" + wireEffectId
+                    + ", legacySlot=" + legacySlot + ")";
+        }
+    }
+
+    /** Immutable descriptor for one registered legacy 1.7.10 {@code Enchantment}. */
+    public static final class RegisteredEnchantment {
+        public final EnchantmentDef def;
+        public final String id;
+        public final int legacySlot;
+        public final Object enchantment;
+
+        /** Constructs an immutable {@code RegisteredEnchantment}. */
+        public RegisteredEnchantment(EnchantmentDef def, String id, int legacySlot, Object enchantment) {
+            this.def = Objects.requireNonNull(def, "def");
+            this.id = Objects.requireNonNull(id, "id");
+            this.legacySlot = legacySlot;
+            this.enchantment = Objects.requireNonNull(enchantment, "enchantment");
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof RegisteredEnchantment)) {
+                return false;
+            }
+            RegisteredEnchantment o = (RegisteredEnchantment) obj;
+            return legacySlot == o.legacySlot
+                    && def.equals(o.def)
+                    && id.equals(o.id)
+                    && enchantment == o.enchantment;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(
+                    def, id, Integer.valueOf(legacySlot),
+                    Integer.valueOf(System.identityHashCode(enchantment)));
+        }
+
+        @Override
+        public String toString() {
+            return "RegisteredEnchantment(id=" + id + ", legacySlot=" + legacySlot + ")";
+        }
+    }
+
+    /** Immutable summary returned by {@link #registerLegacy17(SymbolTable, ClassLoader, List, List, List)}. */
+    public static final class Legacy17Registration {
+        /** Shared empty registration result. */
+        public static final Legacy17Registration EMPTY =
+                new Legacy17Registration(EMPTY_ENTITIES, EMPTY_EFFECTS, EMPTY_ENCHANTMENTS);
+
+        public final int entityCount;
+        public final int effectCount;
+        public final int enchantmentCount;
+        private final RegisteredEntity[] entities;
+        private final RegisteredEffect[] effects;
+        private final RegisteredEnchantment[] enchantments;
+
+        /** Constructs an immutable {@code Legacy17Registration} with defensive array copies. */
+        public Legacy17Registration(
+                RegisteredEntity[] entities,
+                RegisteredEffect[] effects,
+                RegisteredEnchantment[] enchantments) {
+            this.entities = entities == null || entities.length == 0 ? EMPTY_ENTITIES : entities.clone();
+            this.effects = effects == null || effects.length == 0 ? EMPTY_EFFECTS : effects.clone();
+            this.enchantments = enchantments == null || enchantments.length == 0
+                    ? EMPTY_ENCHANTMENTS
+                    : enchantments.clone();
+            this.entityCount = this.entities.length;
+            this.effectCount = this.effects.length;
+            this.enchantmentCount = this.enchantments.length;
+        }
+
+        /** Returns the total number of registered entities, potions, and enchantments. */
+        public int totalCount() {
+            return entityCount + effectCount + enchantmentCount;
+        }
+
+        /** Returns a defensive copy of the registered entities. */
+        public RegisteredEntity[] entities() {
+            return entities.length == 0 ? EMPTY_ENTITIES : entities.clone();
+        }
+
+        /** Returns a defensive copy of the registered effects (potions). */
+        public RegisteredEffect[] effects() {
+            return effects.length == 0 ? EMPTY_EFFECTS : effects.clone();
+        }
+
+        /** Returns a defensive copy of the registered enchantments. */
+        public RegisteredEnchantment[] enchantments() {
+            return enchantments.length == 0 ? EMPTY_ENCHANTMENTS : enchantments.clone();
+        }
+
+        @Override
+        public String toString() {
+            return "Legacy17Registration(entities=" + entityCount
+                    + ", effects=" + effectCount + ", enchantments=" + enchantmentCount + ")";
+        }
+    }
+
+    /**
      * Synthesizes a vanilla {@code fire_aspect.json}-compatible
      * {@code data/<ns>/enchantment/<path>.json} payload for 1.21.1 or 26.1.2 with empty
      * {@code "effects": {}} and strict RFC 8259 JSON escaping on all string fields.
@@ -696,28 +1555,133 @@ public final class ProxyEntityFactory {
     }
 
     /**
-     * Maps an {@link EnchantmentDef#targetMask} bitmask to a vanilla {@code #minecraft:enchantable/*}
-     * item tag present in {@code mcVersion}.
+     * Maps an {@link EnchantmentDef#targetMask} bitmask to an exact item tag for {@code mcVersion}.
      *
-     * <p>Note: vanilla 26.1.2 removed {@code #minecraft:enchantable/sword} in favor of
-     * {@code #minecraft:enchantable/melee_weapon}, while {@code #minecraft:enchantable/fire_aspect}
-     * exists in both 1.21.1 and 26.1.2.
+     * <p>Uses vanilla tags only when their item set matches the mask exactly (for example
+     * {@code #minecraft:swords} and {@code #minecraft:pickaxes} on both 1.21.1 and 26.1.2, and
+     * {@code #minecraft:enchantable/sharp_weapon} only on 1.21.1 where it excludes spears). Masks
+     * without an exact vanilla tag return a deterministic {@code #marrow:enchantable/mask_XX} tag;
+     * emit its JSON with {@link #synthesizeSupportedItemsTagJson(int, int)} at
+     * {@link #supportedItemsTagResourcePath(int, int)}.
      */
     public static String supportedItemsTag(int targetMask, int mcVersion) {
         requireModernMcCode(mcVersion);
-        int mask = targetMask & 0xFFFF;
-        if (mask == 0 || ((mask & TOOL_SWORD) != 0 && (mask & MINING_TOOL_MASK) == 0)) {
-            return mcVersion == MC_1_21_1
-                    ? "#minecraft:enchantable/sword"
-                    : "#minecraft:enchantable/fire_aspect";
+        int raw = targetMask & 0xFFFF;
+        int mask = raw & ALL_TOOL_MASK;
+        if (raw == 0 || mask == TOOL_SWORD) {
+            return "#minecraft:swords";
         }
-        if ((mask & TOOL_SWORD) != 0 && (mask & ~TOOL_SWORD) == TOOL_AXE) {
-            return "#minecraft:enchantable/sharp_weapon";
+        if (mask == 0) {
+            return "#minecraft:enchantable/durability";
         }
-        if ((mask & TOOL_SWORD) == 0 && (mask & MINING_TOOL_MASK) != 0) {
-            return "#minecraft:enchantable/mining";
+        switch (mask) {
+            case TOOL_PICKAXE:
+                return "#minecraft:pickaxes";
+            case TOOL_AXE:
+                return "#minecraft:axes";
+            case TOOL_SHOVEL:
+                return "#minecraft:shovels";
+            case TOOL_HOE:
+                return "#minecraft:hoes";
+            case MINING_LOOT_MASK:
+                return "#minecraft:enchantable/mining_loot";
+            case MINING_TOOL_MASK:
+                return "#minecraft:enchantable/mining";
+            case TOOL_SWORD | TOOL_AXE:
+                if (mcVersion == MC_1_21_1) {
+                    return "#minecraft:enchantable/sharp_weapon";
+                }
+                break;
+            default:
+                break;
         }
-        return "#minecraft:enchantable/durability";
+        return GENERATED_TAG_PREFIX + GENERATED_TAG_PATH_PREFIX + hex2(mask);
+    }
+
+    /**
+     * Returns the data-pack resource path ({@code data/marrow/tags/item/enchantable/mask_XX.json})
+     * when {@link #supportedItemsTag(int, int)} requires a generated exact-union tag, or
+     * {@link Optional#empty()} when a vanilla tag matches directly.
+     */
+    public static Optional<String> supportedItemsTagResourcePath(int targetMask, int mcVersion) {
+        String tag = supportedItemsTag(targetMask, mcVersion);
+        if (!tag.startsWith(GENERATED_TAG_PREFIX)) {
+            return Optional.empty();
+        }
+        return Optional.of("data/marrow/tags/item/" + tag.substring(GENERATED_TAG_PREFIX.length()) + ".json");
+    }
+
+    /**
+     * Synthesizes the JSON payload for a generated {@code #marrow:enchantable/mask_XX} item tag
+     * containing the exact union of tool classes in {@code targetMask}, or {@link Optional#empty()}
+     * when {@link #supportedItemsTag(int, int)} resolves to a vanilla tag.
+     */
+    public static Optional<String> synthesizeSupportedItemsTagJson(int targetMask, int mcVersion) {
+        String tag = supportedItemsTag(targetMask, mcVersion);
+        if (!tag.startsWith(GENERATED_TAG_PREFIX)) {
+            return Optional.empty();
+        }
+        int mask = targetMask & ALL_TOOL_MASK;
+        List<String> values = new ArrayList<String>(6);
+        if ((mask & TOOL_PICKAXE) != 0) {
+            values.add("#minecraft:pickaxes");
+        }
+        if ((mask & TOOL_AXE) != 0) {
+            values.add("#minecraft:axes");
+        }
+        if ((mask & TOOL_SHOVEL) != 0) {
+            values.add("#minecraft:shovels");
+        }
+        if ((mask & TOOL_HOE) != 0) {
+            values.add("#minecraft:hoes");
+        }
+        if ((mask & TOOL_SHEARS) != 0) {
+            values.add("minecraft:shears");
+        }
+        if ((mask & TOOL_SWORD) != 0) {
+            values.add("#minecraft:swords");
+        }
+        StringBuilder sb = new StringBuilder(160);
+        sb.append("{\n");
+        sb.append("  \"replace\": false,\n");
+        sb.append("  \"values\": [\n");
+        for (int i = 0; i < values.size(); i++) {
+            sb.append("    ");
+            appendJsonString(sb, values.get(i));
+            if (i + 1 < values.size()) {
+                sb.append(',');
+            }
+            sb.append('\n');
+        }
+        sb.append("  ]\n");
+        sb.append("}\n");
+        return Optional.of(sb.toString());
+    }
+
+    /**
+     * Synthesizes all deduplicated {@code data/marrow/tags/item/enchantable/mask_XX.json} entries
+     * needed by {@code defs} for {@code mcVersion}.
+     */
+    public static Map<String, String> synthesizeSupportedItemsTags(List<EnchantmentDef> defs, int mcVersion) {
+        requireModernMcCode(mcVersion);
+        if (defs == null || defs.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        for (int i = 0; i < defs.size(); i++) {
+            EnchantmentDef def = defs.get(i);
+            if (def == null) {
+                continue;
+            }
+            Optional<String> path = supportedItemsTagResourcePath(def.targetMask, mcVersion);
+            if (path.isPresent() && !out.containsKey(path.get())) {
+                Optional<String> json = synthesizeSupportedItemsTagJson(def.targetMask, mcVersion);
+                if (json.isPresent()) {
+                    out.put(path.get(), json.get());
+                }
+            }
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     /**
@@ -1301,8 +2265,44 @@ public final class ProxyEntityFactory {
         }
     }
 
-    private static Method resolveRendererCreateMethod(Class<?> providerCls, Class<?> contextCls, String mappedName) {
+    private static Class<?> resolveRendererProviderClass(
+            SymbolTable symbols, ClassLoader loader, String contextName, Class<?> contextCls) {
+        String providerName = symbols.findClass(MOJANG_ENTITY_RENDERER_PROVIDER);
+        if (providerName != null && !providerName.isEmpty()) {
+            return loadRequiredClass(loader, MOJANG_ENTITY_RENDERER_PROVIDER, providerName);
+        }
+        // Built-in 1.21.1 MVMAP maps EntityRendererProvider$Context without a separate outer entry.
+        try {
+            Class<?> declaring = contextCls.getDeclaringClass();
+            if (declaring != null && declaring.isInterface()) {
+                return declaring;
+            }
+        } catch (IncompatibleClassChangeError | NoClassDefFoundError | SecurityException | TypeNotPresentException e) {
+            recordDiag("RENDERER_PROVIDER_DECLARING_FAIL",
+                    "Could not inspect declaring class of " + contextCls.getName(), e);
+        }
+        int dollar = contextName.lastIndexOf('$');
+        if (dollar > 0) {
+            String outerInternal = contextName.substring(0, dollar);
+            try {
+                Class<?> outer = Class.forName(outerInternal.replace('/', '.'), false, loader);
+                if (outer.isInterface()) {
+                    return outer;
+                }
+            } catch (ClassNotFoundException | LinkageError | SecurityException e) {
+                recordDiag("RENDERER_PROVIDER_OUTER_FAIL",
+                        "Could not load enclosing interface " + outerInternal + " from " + contextName, e);
+            }
+        }
+        throw new IllegalStateException(
+                "missing SymbolTable class mapping for " + MOJANG_ENTITY_RENDERER_PROVIDER
+                        + " (mcCode=" + symbols.mcCode() + ")");
+    }
+
+    private static Method resolveRendererCreateMethod(
+            Class<?> providerCls, Class<?> contextCls, String mappedName, boolean identity) {
         Method matched = null;
+        int matchCount = 0;
         Method[] methods = providerCls.getMethods();
         for (int i = 0; i < methods.length; i++) {
             Method m = methods[i];
@@ -1319,21 +2319,24 @@ public final class ProxyEntityFactory {
             if (mappedName != null && m.getName().equals(mappedName)) {
                 return m;
             }
-            if (matched != null) {
-                if (mappedName == null) {
-                    throw new IllegalStateException(
-                            "ambiguous abstract 1-arg methods on " + providerCls.getName());
-                }
-            } else {
-                matched = m;
-            }
+            matched = m;
+            matchCount++;
         }
-        if (mappedName != null) {
+        if (mappedName != null && !identity) {
             throw new IllegalStateException(
                     "missing abstract method " + mappedName + "(" + contextCls.getName() + ") on "
                             + providerCls.getName());
         }
+        if (matchCount > 1) {
+            throw new IllegalStateException(
+                    "ambiguous abstract 1-arg methods on " + providerCls.getName());
+        }
         if (matched == null) {
+            if (mappedName != null) {
+                throw new IllegalStateException(
+                        "missing abstract method " + mappedName + "(" + contextCls.getName() + ") on "
+                                + providerCls.getName());
+            }
             throw new IllegalStateException(
                     "no abstract 1-arg method accepting " + contextCls.getName() + " on "
                             + providerCls.getName());
@@ -1401,6 +2404,1155 @@ public final class ProxyEntityFactory {
         return found;
     }
 
+    private static final class PendingEntity {
+        final EntityDef def;
+        final String id;
+        final Object entityType;
+        final Class<?> proxyClass;
+        final boolean hasSupplier;
+
+        PendingEntity(EntityDef def, String id, Object entityType, Class<?> proxyClass, boolean hasSupplier) {
+            this.def = def;
+            this.id = id;
+            this.entityType = entityType;
+            this.proxyClass = proxyClass;
+            this.hasSupplier = hasSupplier;
+        }
+    }
+
+    private static final class MapPutResult {
+        final boolean ok;
+        final int added;
+
+        MapPutResult(boolean ok, int added) {
+            this.ok = ok;
+            this.added = added;
+        }
+    }
+
+    private static final class IdParser {
+        private final Method method;
+        private final boolean twoArg;
+
+        IdParser(Method method, boolean twoArg) {
+            this.method = method;
+            this.twoArg = twoArg;
+        }
+
+        Object parse(String normId) throws InvocationTargetException, IllegalAccessException {
+            if (!twoArg) {
+                return method.invoke(null, normId);
+            }
+            int colon = normId.indexOf(':');
+            String ns = colon >= 0 ? normId.substring(0, colon) : "minecraft";
+            String path = colon >= 0 ? normId.substring(colon + 1) : normId;
+            return method.invoke(null, ns, path);
+        }
+    }
+
+    private static final class RegistryTarget {
+        private final Object registry;
+        private final Method mContainsKey;
+        private final Method mRegister;
+        private final boolean registerTakesKey;
+        final Class<?> resourceKeyCls;
+        private final Object registryKey;
+        private final Method mCreateKey;
+
+        RegistryTarget(
+                Object registry,
+                Method mContainsKey,
+                Method mRegister,
+                boolean registerTakesKey,
+                Class<?> resourceKeyCls,
+                Object registryKey,
+                Method mCreateKey) {
+            this.registry = registry;
+            this.mContainsKey = mContainsKey;
+            this.mRegister = mRegister;
+            this.registerTakesKey = registerTakesKey;
+            this.resourceKeyCls = resourceKeyCls;
+            this.registryKey = registryKey;
+            this.mCreateKey = mCreateKey;
+        }
+
+        boolean containsKey(Object idObj) throws InvocationTargetException, IllegalAccessException {
+            if (mContainsKey == null) {
+                return false;
+            }
+            Object res = mContainsKey.invoke(registry, idObj);
+            return Boolean.TRUE.equals(res);
+        }
+
+        Object createKey(Object idObj) throws InvocationTargetException, IllegalAccessException {
+            if (mCreateKey == null || registryKey == null) {
+                return null;
+            }
+            return mCreateKey.invoke(null, registryKey, idObj);
+        }
+
+        Object register(Object idObj, Object prebuiltKey, Object value)
+                throws InvocationTargetException, IllegalAccessException {
+            if (registerTakesKey) {
+                Object key = prebuiltKey != null ? prebuiltKey : createKey(idObj);
+                if (key == null) {
+                    throw new IllegalStateException("ResourceKey.create returned null");
+                }
+                return mRegister.invoke(null, registry, key, value);
+            }
+            return mRegister.invoke(null, registry, idObj, value);
+        }
+    }
+
+    private static RegisteredEntity[] registerLegacyEntities17(
+            SymbolTable sym, ClassLoader loader, List<EntityDef> entities) {
+        if (entities == null || entities.isEmpty()) {
+            return EMPTY_ENTITIES;
+        }
+        Class<?> livingCls = resolveOptionalClass(sym, loader, MOJANG_ENTITY_LIVING_17);
+        Class<?> worldCls = resolveOptionalClass(sym, loader, MOJANG_WORLD_17);
+        Class<?> listCls = resolveOptionalClass(sym, loader, MOJANG_ENTITY_LIST_17);
+        if (livingCls == null || worldCls == null || listCls == null) {
+            recordDiag("REG_ENT17_MISSING_CLASS", "Skipping 1.7.10 entities: EntityLiving/World/EntityList absent", null);
+            return EMPTY_ENTITIES;
+        }
+        Method mAddMapping = resolveOptionalStaticMethod(
+                sym, listCls, MOJANG_ENTITY_LIST_17, "addMapping", DESC_ADD_MAPPING_17,
+                Class.class, String.class, int.class);
+        if (mAddMapping == null) {
+            recordDiag("REG_ENT17_MISSING_METHOD", "Skipping 1.7.10 entities: EntityList.addMapping absent", null);
+            return EMPTY_ENTITIES;
+        }
+        int cursor;
+        synchronized (STATE_LOCK) {
+            cursor = nextEntityId17;
+        }
+        List<RegisteredEntity> batch = new ArrayList<RegisteredEntity>(entities.size());
+        Set<String> seenInBatch = new HashSet<String>();
+        for (int i = 0; i < entities.size(); i++) {
+            EntityDef def = entities.get(i);
+            if (def == null) {
+                continue;
+            }
+            String normId = normalizeResourceId(def.id);
+            if (normId == null || !seenInBatch.add(normId) || isEntityIdRegistered(normId)) {
+                if (normId == null) {
+                    recordDiag("REG_ENT17_BAD_ID", "Skipping 1.7.10 entity with invalid id: " + def.id, null);
+                }
+                continue;
+            }
+            if (cursor > ENTITY_17_MAX_ID) {
+                recordDiag("REG_ENT17_NO_IDS", "Skipping 1.7.10 entity " + normId + ": IDs 201..255 exhausted", null);
+                break;
+            }
+            String mobClassName = allocateLegacyMobClassName(def.defId);
+            Class<?> mobCls;
+            try {
+                byte[] bytecode = generateProxyMob(MC_1_7_10, sym, mobClassName, def.defId);
+                mobCls = defineClass(loader, mobClassName, bytecode);
+            } catch (RuntimeException | LinkageError e) {
+                recordDiag("REG_ENT17_GEN_FAIL", "Failed generating 1.7.10 proxy mob for " + normId, e);
+                continue;
+            }
+            int assigned = -1;
+            int candidate = cursor;
+            while (candidate <= ENTITY_17_MAX_ID) {
+                try {
+                    mAddMapping.invoke(null, mobCls, normId, Integer.valueOf(candidate));
+                    assigned = candidate;
+                    cursor = candidate + 1;
+                    break;
+                } catch (InvocationTargetException e) {
+                    Throwable cause = e.getCause();
+                    rethrowIfError(cause);
+                    if (cause instanceof IllegalArgumentException) {
+                        String msg = cause.getMessage();
+                        if (msg != null && (msg.endsWith(": " + normId) || msg.contains(normId))) {
+                            recordDiag("REG_ENT17_DUP_NAME", "Skipping 1.7.10 entity " + normId + ": already mapped", null);
+                            break;
+                        }
+                        candidate++;
+                        continue;
+                    }
+                    recordDiag("REG_ENT17_ADD_FAIL", "EntityList.addMapping failed for " + normId,
+                            cause != null ? cause : e);
+                    break;
+                } catch (IllegalAccessException | RuntimeException e) {
+                    recordDiag("REG_ENT17_ADD_FAIL", "EntityList.addMapping failed for " + normId, e);
+                    break;
+                }
+            }
+            if (assigned >= ENTITY_17_MIN_ID) {
+                batch.add(new RegisteredEntity(def, normId, null, mobCls, assigned, false));
+            } else if (candidate > ENTITY_17_MAX_ID) {
+                cursor = ENTITY_17_MAX_ID + 1;
+                recordDiag("REG_ENT17_NO_IDS", "Skipping 1.7.10 entity " + normId + ": IDs 201..255 exhausted", null);
+                break;
+            }
+        }
+        synchronized (STATE_LOCK) {
+            if (cursor > nextEntityId17) {
+                nextEntityId17 = cursor;
+            }
+            for (int i = 0; i < batch.size(); i++) {
+                RegisteredEntity re = batch.get(i);
+                REGISTERED_ENTITIES_BY_ID.put(re.id, re);
+            }
+        }
+        return batch.isEmpty() ? EMPTY_ENTITIES : batch.toArray(new RegisteredEntity[batch.size()]);
+    }
+
+    private static RegisteredEffect[] registerLegacyPotions17(
+            SymbolTable sym, ClassLoader loader, List<EffectDef> effects) {
+        if (effects == null || effects.isEmpty()) {
+            return EMPTY_EFFECTS;
+        }
+        Class<?> potionCls = resolveOptionalClass(sym, loader, MOJANG_POTION_17);
+        if (potionCls == null) {
+            recordDiag("REG_POT17_MISSING_CLASS", "Skipping 1.7.10 potions: Potion absent", null);
+            return EMPTY_EFFECTS;
+        }
+        Object rawArr = readOptionalStaticField(sym, potionCls, MOJANG_POTION_17, "potionTypes");
+        if (rawArr == null || !rawArr.getClass().isArray()) {
+            recordDiag("REG_POT17_MISSING_ARRAY", "Skipping 1.7.10 potions: Potion.potionTypes absent", null);
+            return EMPTY_EFFECTS;
+        }
+        int arrLen = Array.getLength(rawArr);
+        Class<?> proxyPotionCls = getOrDefineLegacyProxyPotion17(sym, loader, potionCls);
+        if (proxyPotionCls == null) {
+            return EMPTY_EFFECTS;
+        }
+        int baseIndex;
+        synchronized (STATE_LOCK) {
+            baseIndex = REGISTERED_EFFECTS_BY_ID.size();
+        }
+        List<RegisteredEffect> batch = new ArrayList<RegisteredEffect>(effects.size());
+        Set<String> seenInBatch = new HashSet<String>();
+        int slot = POTION_17_MIN_SLOT;
+        for (int i = 0; i < effects.size(); i++) {
+            EffectDef def = effects.get(i);
+            if (def == null) {
+                continue;
+            }
+            String normId = normalizeResourceId(def.id);
+            if (normId == null || !seenInBatch.add(normId) || isEffectIdRegistered(normId)) {
+                if (normId == null) {
+                    recordDiag("REG_POT17_BAD_ID", "Skipping 1.7.10 potion with invalid id: " + def.id, null);
+                }
+                continue;
+            }
+            while (slot <= POTION_17_MAX_SLOT && slot < arrLen && Array.get(rawArr, slot) != null) {
+                slot++;
+            }
+            if (slot > POTION_17_MAX_SLOT || slot >= arrLen) {
+                recordDiag("REG_POT17_NO_SLOTS", "Skipping 1.7.10 potion " + normId + ": slots 24..31 full", null);
+                break;
+            }
+            int idx = baseIndex + i;
+            if (idx < 0 || idx > EFFECT_WIRE_ID_MAX - EFFECT_WIRE_ID_BASE) {
+                recordDiag("REG_POT17_WIRE_OVERFLOW", "Skipping 1.7.10 potion " + normId + ": wire ID exhausted", null);
+                break;
+            }
+            try {
+                Object potion = newProxyPotion17(proxyPotionCls, slot, def.isHarmful(), def.colorRgba, def.defId);
+                if (Array.get(rawArr, slot) == null) {
+                    Array.set(rawArr, slot, potion);
+                }
+                batch.add(new RegisteredEffect(def, normId, effectWireId(idx), slot, potion));
+                slot++;
+            } catch (RuntimeException e) {
+                recordDiag("REG_POT17_FAIL", "Failed registering 1.7.10 potion " + normId + " at slot " + slot, e);
+            }
+        }
+        if (!batch.isEmpty()) {
+            synchronized (STATE_LOCK) {
+                for (int i = 0; i < batch.size(); i++) {
+                    RegisteredEffect re = batch.get(i);
+                    REGISTERED_EFFECTS_BY_ID.put(re.id, re);
+                    REGISTERED_EFFECTS_BY_WIRE_ID.put(Integer.valueOf(re.wireEffectId), re.effect);
+                }
+            }
+        }
+        return batch.isEmpty() ? EMPTY_EFFECTS : batch.toArray(new RegisteredEffect[batch.size()]);
+    }
+
+    private static RegisteredEnchantment[] registerLegacyEnchantments17(
+            SymbolTable sym, ClassLoader loader, List<EnchantmentDef> enchants) {
+        if (enchants == null || enchants.isEmpty()) {
+            return EMPTY_ENCHANTMENTS;
+        }
+        Class<?> enchantCls = resolveOptionalClass(sym, loader, MOJANG_ENCHANTMENT_17);
+        Class<?> typeCls = resolveOptionalClass(sym, loader, MOJANG_ENUM_ENCHANTMENT_TYPE_17);
+        if (enchantCls == null || typeCls == null) {
+            recordDiag("REG_ENCH17_MISSING_CLASS", "Skipping 1.7.10 enchantments: Enchantment classes absent", null);
+            return EMPTY_ENCHANTMENTS;
+        }
+        Object rawArr = readOptionalStaticField(sym, enchantCls, MOJANG_ENCHANTMENT_17, "enchantmentsList");
+        if (rawArr == null || !rawArr.getClass().isArray()) {
+            recordDiag("REG_ENCH17_MISSING_ARRAY", "Skipping 1.7.10 enchantments: enchantmentsList absent", null);
+            return EMPTY_ENCHANTMENTS;
+        }
+        int arrLen = Array.getLength(rawArr);
+        Class<?> proxyEnchCls = getOrDefineLegacyProxyEnchant17(sym, loader, enchantCls, typeCls);
+        if (proxyEnchCls == null) {
+            return EMPTY_ENCHANTMENTS;
+        }
+        List<RegisteredEnchantment> batch = new ArrayList<RegisteredEnchantment>(enchants.size());
+        Set<String> seenInBatch = new HashSet<String>();
+        int slot = ENCHANT_17_MIN_SLOT;
+        for (int i = 0; i < enchants.size(); i++) {
+            EnchantmentDef def = enchants.get(i);
+            if (def == null) {
+                continue;
+            }
+            String normId = normalizeResourceId(def.id);
+            if (normId == null || !seenInBatch.add(normId) || isEnchantIdRegistered(normId)) {
+                if (normId == null) {
+                    recordDiag("REG_ENCH17_BAD_ID", "Skipping 1.7.10 enchantment with invalid id: " + def.id, null);
+                }
+                continue;
+            }
+            while (slot <= ENCHANT_17_MAX_SLOT && slot < arrLen && Array.get(rawArr, slot) != null) {
+                slot++;
+            }
+            if (slot > ENCHANT_17_MAX_SLOT || slot >= arrLen) {
+                recordDiag("REG_ENCH17_NO_SLOTS", "Skipping 1.7.10 enchantment " + normId + ": slots 100..255 full", null);
+                break;
+            }
+            Object enumType = resolveEnchantmentType17(sym, typeCls, def.targetMask);
+            if (enumType == null) {
+                recordDiag("REG_ENCH17_NO_TYPE", "Skipping 1.7.10 enchantment " + normId + ": EnumEnchantmentType empty", null);
+                continue;
+            }
+            int weight = clamp(def.weight, ENCHANT_MIN_WEIGHT, ENCHANT_MAX_WEIGHT);
+            try {
+                Object ench = newProxyEnchant17(proxyEnchCls, slot, weight, enumType, def.defId);
+                if (Array.get(rawArr, slot) == null) {
+                    Array.set(rawArr, slot, ench);
+                }
+                batch.add(new RegisteredEnchantment(def, normId, slot, ench));
+                slot++;
+            } catch (RuntimeException e) {
+                recordDiag("REG_ENCH17_FAIL", "Failed registering 1.7.10 enchantment " + normId + " at slot " + slot, e);
+            }
+        }
+        if (!batch.isEmpty()) {
+            synchronized (STATE_LOCK) {
+                for (int i = 0; i < batch.size(); i++) {
+                    RegisteredEnchantment re = batch.get(i);
+                    REGISTERED_ENCHANTS_17_BY_ID.put(re.id, re);
+                }
+            }
+        }
+        return batch.isEmpty() ? EMPTY_ENCHANTMENTS : batch.toArray(new RegisteredEnchantment[batch.size()]);
+    }
+
+    private static String allocateLegacyMobClassName(int defId) {
+        synchronized (STATE_LOCK) {
+            if (defId >= 0) {
+                String preferred = defaultMobClassName(MC_1_7_10, defId);
+                if (USED_PROXY_CLASS_NAMES_17.add(preferred)) {
+                    return preferred;
+                }
+            }
+            while (true) {
+                String candidate = GENERATED_PACKAGE + "ProxyMob_" + versionSuffix(MC_1_7_10)
+                        + "_u" + (nextUniqueMobSuffix17++);
+                if (USED_PROXY_CLASS_NAMES_17.add(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    private static Class<?> getOrDefineModernProxyMob(
+            int mcVersion, SymbolTable sym, ClassLoader loader,
+            Class<?> mobCls, Class<?> entityTypeCls, Class<?> levelCls) {
+        String key = "mob:" + mcVersion + ":" + mobCls.getName() + ":" + entityTypeCls.getName() + ":" + levelCls.getName();
+        Class<?> cached = getCachedProxyClass(loader, key);
+        if (cached != null) {
+            return cached;
+        }
+        String internalName = defaultMobClassName(mcVersion);
+        try {
+            byte[] bytes = generateProxyMob(mcVersion, sym, internalName, 0);
+            Class<?> defined = new ProxyChildClassLoader(loader, ProxyEntityFactory.class.getClassLoader())
+                    .define(internalName.replace('/', '.'), bytes);
+            putCachedProxyClass(loader, key, defined);
+            return defined;
+        } catch (RuntimeException | LinkageError e) {
+            recordDiag("REG_ENT_GEN_FAIL", "Failed generating ProxyMob for mc=" + mcVersion, e);
+            return null;
+        }
+    }
+
+    private static Class<?> getOrDefineModernProxyMobEffect(
+            int mcVersion, SymbolTable sym, ClassLoader loader, Class<?> effectCls, Class<?> categoryCls) {
+        String key = "eff:" + mcVersion + ":" + effectCls.getName() + ":" + categoryCls.getName();
+        Class<?> cached = getCachedProxyClass(loader, key);
+        if (cached != null) {
+            return cached;
+        }
+        String internalName = defaultMobEffectClassName(mcVersion);
+        try {
+            byte[] bytes = generateProxyMobEffect(mcVersion, sym, internalName, 0);
+            Class<?> defined = new ProxyChildClassLoader(loader, ProxyEntityFactory.class.getClassLoader())
+                    .define(internalName.replace('/', '.'), bytes);
+            putCachedProxyClass(loader, key, defined);
+            return defined;
+        } catch (RuntimeException | LinkageError e) {
+            recordDiag("REG_EFF_GEN_FAIL", "Failed generating ProxyMobEffect for mc=" + mcVersion, e);
+            return null;
+        }
+    }
+
+    private static Class<?> getOrDefineLegacyProxyPotion17(SymbolTable sym, ClassLoader loader, Class<?> potionCls) {
+        String key = "pot17:" + potionCls.getName();
+        Class<?> cached = getCachedProxyClass(loader, key);
+        if (cached != null) {
+            return cached;
+        }
+        String internalName = defaultPotionClassName17();
+        try {
+            byte[] bytes = generateProxyPotion17(sym, internalName);
+            Class<?> defined = new ProxyChildClassLoader(loader, ProxyEntityFactory.class.getClassLoader())
+                    .define(internalName.replace('/', '.'), bytes);
+            putCachedProxyClass(loader, key, defined);
+            return defined;
+        } catch (RuntimeException | LinkageError e) {
+            recordDiag("REG_POT17_GEN_FAIL", "Failed generating ProxyPotion_1_7_10", e);
+            return null;
+        }
+    }
+
+    private static Class<?> getOrDefineLegacyProxyEnchant17(
+            SymbolTable sym, ClassLoader loader, Class<?> enchantCls, Class<?> typeCls) {
+        String key = "ench17:" + enchantCls.getName() + ":" + typeCls.getName();
+        Class<?> cached = getCachedProxyClass(loader, key);
+        if (cached != null) {
+            return cached;
+        }
+        String internalName = defaultEnchantClassName17();
+        try {
+            byte[] bytes = generateProxyEnchant17(sym, internalName);
+            Class<?> defined = new ProxyChildClassLoader(loader, ProxyEntityFactory.class.getClassLoader())
+                    .define(internalName.replace('/', '.'), bytes);
+            putCachedProxyClass(loader, key, defined);
+            return defined;
+        } catch (RuntimeException | LinkageError e) {
+            recordDiag("REG_ENCH17_GEN_FAIL", "Failed generating ProxyEnchant_1_7_10", e);
+            return null;
+        }
+    }
+
+    private static Class<?> getOrDefineNoopRender17(SymbolTable sym, ClassLoader loader, Class<?> renderCls) {
+        String key = "rend17:" + renderCls.getName();
+        Class<?> cached = getCachedProxyClass(loader, key);
+        if (cached != null) {
+            return cached;
+        }
+        String internalName = defaultNoopRenderClassName17();
+        try {
+            byte[] bytes = generateProxyNoopRender17(sym, internalName);
+            Class<?> defined = new ProxyChildClassLoader(loader, ProxyEntityFactory.class.getClassLoader())
+                    .define(internalName.replace('/', '.'), bytes);
+            putCachedProxyClass(loader, key, defined);
+            return defined;
+        } catch (RuntimeException | LinkageError e) {
+            recordDiag("REG_REND17_GEN_FAIL", "Failed generating ProxyNoopRender_1_7_10", e);
+            return null;
+        }
+    }
+
+    private static Class<?> getCachedProxyClass(ClassLoader loader, String key) {
+        synchronized (STATE_LOCK) {
+            Map<String, Class<?>> perLoader = PROXY_CLASS_CACHE.get(loader);
+            return perLoader != null ? perLoader.get(key) : null;
+        }
+    }
+
+    private static void putCachedProxyClass(ClassLoader loader, String key, Class<?> cls) {
+        synchronized (STATE_LOCK) {
+            Map<String, Class<?>> perLoader = PROXY_CLASS_CACHE.get(loader);
+            if (perLoader == null) {
+                perLoader = new LinkedHashMap<String, Class<?>>();
+                PROXY_CLASS_CACHE.put(loader, perLoader);
+            }
+            perLoader.put(key, cls);
+        }
+    }
+
+    private static boolean isEntityIdRegistered(String normId) {
+        synchronized (STATE_LOCK) {
+            return REGISTERED_ENTITIES_BY_ID.containsKey(normId);
+        }
+    }
+
+    private static boolean isEffectIdRegistered(String normId) {
+        synchronized (STATE_LOCK) {
+            return REGISTERED_EFFECTS_BY_ID.containsKey(normId);
+        }
+    }
+
+    private static boolean isEnchantIdRegistered(String normId) {
+        synchronized (STATE_LOCK) {
+            return REGISTERED_ENCHANTS_17_BY_ID.containsKey(normId);
+        }
+    }
+
+    private static Object createEntityFactoryProxy(
+            Class<?> factoryCls,
+            Method createMethod,
+            final Constructor<?> proxyMobCtor,
+            final int defId,
+            ClassLoader fallbackLoader) {
+        final String createName = createMethod.getName();
+        final String label = "MarrowEntityFactory[" + proxyMobCtor.getDeclaringClass().getName() + "#" + defId + "]";
+        ClassLoader proxyLoader = factoryCls.getClassLoader() != null ? factoryCls.getClassLoader() : fallbackLoader;
+        return Proxy.newProxyInstance(proxyLoader, new Class<?>[] { factoryCls }, new InvocationHandler() {
+            @Override
+            public Object invoke(Object proxy, Method method, Object[] args) {
+                if (method.getDeclaringClass() == Object.class) {
+                    return invokeObjectMethod(proxy, method, args, label);
+                }
+                if (method.getName().equals(createName) && method.getParameterCount() == 2) {
+                    Object typeArg = (args != null && args.length >= 1) ? args[0] : null;
+                    Object levelArg = (args != null && args.length >= 2) ? args[1] : null;
+                    try {
+                        return proxyMobCtor.newInstance(typeArg, levelArg, Integer.valueOf(defId));
+                    } catch (InvocationTargetException e) {
+                        rethrowTarget("ProxyMob.<init>", e);
+                        return null;
+                    } catch (ReflectiveOperationException e) {
+                        throw new IllegalStateException("failed to instantiate ProxyMob", e);
+                    }
+                }
+                throw new UnsupportedOperationException("unexpected EntityFactory method: " + method);
+            }
+        });
+    }
+
+    private static Method resolveEntityFactoryCreateMethod(
+            SymbolTable sym, Class<?> factoryCls, Class<?> entityTypeCls, Class<?> levelCls) {
+        SymbolTable.Entry mapped = sym.findMethod(MOJANG_ENTITY_TYPE_FACTORY, "create", DESC_CREATE_ENTITY);
+        String mappedName = (mapped != null && !mapped.name().isEmpty()) ? mapped.name() : null;
+        boolean identity = mapped != null && mapped.isIdentity();
+        Method matched = null;
+        int matchCount = 0;
+        Method[] methods = factoryCls.getMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!Modifier.isAbstract(m.getModifiers()) || m.getDeclaringClass() == Object.class || isObjectMethod(m)) {
+                continue;
+            }
+            Class<?>[] params = m.getParameterTypes();
+            if (params.length != 2
+                    || !params[0].isAssignableFrom(entityTypeCls)
+                    || !params[1].isAssignableFrom(levelCls)) {
+                continue;
+            }
+            if (mappedName != null && m.getName().equals(mappedName)) {
+                return m;
+            }
+            matched = m;
+            matchCount++;
+        }
+        if (mappedName != null && !identity) {
+            return null;
+        }
+        return matchCount == 1 ? matched : null;
+    }
+
+    private static Method resolveAttrBuilderBuildMethod(SymbolTable sym, Class<?> attrBuilderCls) {
+        SymbolTable.Entry mapped = sym.findMethod(MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, "build", DESC_ATTR_BUILD);
+        if (mapped != null && !mapped.name().isEmpty()) {
+            Method direct = findInstanceMethod(attrBuilderCls, mapped.name());
+            if (direct != null && direct.getReturnType() != void.class && !direct.getReturnType().isPrimitive()) {
+                return direct;
+            }
+            if (!mapped.isIdentity()) {
+                return null;
+            }
+        }
+        Method matched = null;
+        int count = 0;
+        Method[] methods = attrBuilderCls.getDeclaredMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            int mods = m.getModifiers();
+            if (Modifier.isStatic(mods) || m.isSynthetic() || m.isBridge() || m.getParameterCount() != 0) {
+                continue;
+            }
+            if (isObjectMethod(m)) {
+                continue;
+            }
+            Class<?> ret = m.getReturnType();
+            if (ret == void.class || ret.isPrimitive() || ret == Object.class
+                    || ret == attrBuilderCls || ret == String.class) {
+                continue;
+            }
+            matched = m;
+            count++;
+        }
+        if (count == 1 && matched != null) {
+            ensureAccessible(matched, matched.getModifiers(), matched.getDeclaringClass());
+            return matched;
+        }
+        return null;
+    }
+
+    private static Method resolveAttrBuilderAddMethod(SymbolTable sym, Class<?> attrBuilderCls) {
+        String desc = "(Lnet/minecraft/core/Holder;D)L" + MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";";
+        SymbolTable.Entry mapped = sym.findMethod(MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, "add", desc);
+        String mappedName = (mapped != null && !mapped.name().isEmpty()) ? mapped.name() : null;
+        boolean identity = mapped != null && mapped.isIdentity();
+        Method matched = null;
+        int count = 0;
+        Method[] methods = attrBuilderCls.getDeclaredMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            int mods = m.getModifiers();
+            if (Modifier.isStatic(mods) || m.isSynthetic() || m.isBridge() || m.getParameterCount() != 2) {
+                continue;
+            }
+            Class<?>[] params = m.getParameterTypes();
+            if (params[0].isPrimitive() || params[1] != double.class) {
+                continue;
+            }
+            if (!attrBuilderCls.isAssignableFrom(m.getReturnType())) {
+                continue;
+            }
+            if (mappedName != null && m.getName().equals(mappedName)) {
+                ensureAccessible(m, mods, m.getDeclaringClass());
+                return m;
+            }
+            matched = m;
+            count++;
+        }
+        if (mappedName != null && !identity) {
+            return null;
+        }
+        if (count == 1 && matched != null) {
+            ensureAccessible(matched, matched.getModifiers(), matched.getDeclaringClass());
+            return matched;
+        }
+        return null;
+    }
+
+    private static Object buildEntityAttributes(
+            Method mCreateMobAttrs,
+            Method mAttrBuild,
+            Method mAttrAdd,
+            Object attrMaxHp,
+            Object attrSpeed,
+            Object attrDmg,
+            Object attrArmor,
+            EntityDef def) throws InvocationTargetException, IllegalAccessException {
+        Object builder = mCreateMobAttrs.invoke(null);
+        if (builder == null) {
+            return null;
+        }
+        if (mAttrAdd != null) {
+            Class<?> attrParam = mAttrAdd.getParameterTypes()[0];
+            builder = applyOptionalAttribute(mAttrAdd, attrParam, builder, attrMaxHp, def.maxHp);
+            builder = applyOptionalAttribute(mAttrAdd, attrParam, builder, attrSpeed, def.moveSpeed);
+            builder = applyOptionalAttribute(mAttrAdd, attrParam, builder, attrDmg, def.attackDmg);
+            builder = applyOptionalAttribute(mAttrAdd, attrParam, builder, attrArmor, def.armor);
+        }
+        return mAttrBuild.invoke(builder);
+    }
+
+    private static Object applyOptionalAttribute(
+            Method mAdd, Class<?> attrParam, Object builder, Object attrHolder, float value)
+            throws InvocationTargetException, IllegalAccessException {
+        if (attrHolder == null || value <= 0.0f || !attrParam.isInstance(attrHolder)) {
+            return builder;
+        }
+        return invokeFluent(mAdd, builder, attrHolder, Double.valueOf(value));
+    }
+
+    private static Object invokeFluent(Method method, Object target, Object... args)
+            throws InvocationTargetException, IllegalAccessException {
+        Object next = method.invoke(target, args);
+        return next != null ? next : target;
+    }
+
+    private static IdParser resolveIdParser(SymbolTable sym, Class<?> idCls, String idMojang) {
+        String oneArgDesc = "(Ljava/lang/String;)L" + idMojang + ";";
+        Method mParse = resolveOptionalStaticMethod(sym, idCls, idMojang, "parse", oneArgDesc, String.class);
+        if (mParse != null) {
+            return new IdParser(mParse, false);
+        }
+        Method mTryParse = resolveOptionalStaticMethod(sym, idCls, idMojang, "tryParse", oneArgDesc, String.class);
+        if (mTryParse != null) {
+            return new IdParser(mTryParse, false);
+        }
+        String twoArgDesc = "(Ljava/lang/String;Ljava/lang/String;)L" + idMojang + ";";
+        Method mFrom = resolveOptionalStaticMethod(
+                sym, idCls, idMojang, "fromNamespaceAndPath", twoArgDesc, String.class, String.class);
+        return mFrom != null ? new IdParser(mFrom, true) : null;
+    }
+
+    private static RegistryTarget resolveRegistryTarget(
+            SymbolTable sym,
+            ClassLoader loader,
+            Class<?> registryCls,
+            Object registry,
+            Class<?> idCls,
+            String idMojang,
+            String registriesFieldName,
+            boolean preferResourceKey,
+            boolean requireResourceKey) {
+        Method mContains = resolveOptionalInstanceMethod(
+                sym, registryCls, MOJANG_REGISTRY, "containsKey", "(L" + idMojang + ";)Z", idCls);
+
+        Class<?> rkCls = resolveOptionalClass(sym, loader, MOJANG_RESOURCE_KEY);
+        Method mRkCreate = null;
+        Object regKey = null;
+        if (rkCls != null) {
+            String rkCreateDesc = "(L" + MOJANG_RESOURCE_KEY + ";L" + idMojang + ";)L" + MOJANG_RESOURCE_KEY + ";";
+            mRkCreate = resolveOptionalStaticMethod(sym, rkCls, MOJANG_RESOURCE_KEY, "create", rkCreateDesc, rkCls, idCls);
+            Class<?> regsCls = resolveOptionalClass(sym, loader, MOJANG_REGISTRIES);
+            if (regsCls != null) {
+                regKey = readOptionalStaticField(sym, regsCls, MOJANG_REGISTRIES, registriesFieldName);
+            }
+            if (regKey == null) {
+                Method mKey = resolveOptionalInstanceMethod(
+                        sym, registryCls, MOJANG_REGISTRY, "key", "()L" + MOJANG_RESOURCE_KEY + ";");
+                if (mKey == null) {
+                    mKey = resolveOptionalInstanceMethod(
+                            sym, registry.getClass(), MOJANG_REGISTRY, "key", "()L" + MOJANG_RESOURCE_KEY + ";");
+                }
+                if (mKey != null) {
+                    try {
+                        regKey = mKey.invoke(registry);
+                    } catch (InvocationTargetException e) {
+                        rethrowIfError(e.getCause());
+                        recordDiag("REG_KEY_FAIL", "Registry.key() failed for " + registriesFieldName,
+                                e.getCause() != null ? e.getCause() : e);
+                    } catch (IllegalAccessException | RuntimeException e) {
+                        recordDiag("REG_KEY_FAIL", "Registry.key() failed for " + registriesFieldName, e);
+                    }
+                }
+            }
+        }
+        boolean hasKey = (rkCls != null && mRkCreate != null && regKey != null);
+        if (requireResourceKey && !hasKey) {
+            return null;
+        }
+
+        Method mRegId = resolveOptionalStaticMethod(
+                sym, registryCls, MOJANG_REGISTRY, "register",
+                "(L" + MOJANG_REGISTRY + ";L" + idMojang + ";Ljava/lang/Object;)Ljava/lang/Object;",
+                registryCls, idCls, Object.class);
+        Method mRegKey = hasKey
+                ? resolveOptionalStaticMethod(
+                        sym, registryCls, MOJANG_REGISTRY, "register",
+                        "(L" + MOJANG_REGISTRY + ";L" + MOJANG_RESOURCE_KEY + ";Ljava/lang/Object;)Ljava/lang/Object;",
+                        registryCls, rkCls, Object.class)
+                : null;
+
+        if (preferResourceKey && mRegKey != null) {
+            return new RegistryTarget(registry, mContains, mRegKey, true, rkCls, regKey, mRkCreate);
+        }
+        if (mRegId != null) {
+            return new RegistryTarget(registry, mContains, mRegId, false, rkCls, regKey, mRkCreate);
+        }
+        if (mRegKey != null) {
+            return new RegistryTarget(registry, mContains, mRegKey, true, rkCls, regKey, mRkCreate);
+        }
+        return null;
+    }
+
+    private static Object resolveMobCategory(SymbolTable sym, Class<?> categoryCls, int spawnGroup) {
+        String name;
+        int ordinal;
+        switch (spawnGroup) {
+            case SPAWN_MONSTER:
+                name = "MONSTER";
+                ordinal = 0;
+                break;
+            case SPAWN_CREATURE:
+                name = "CREATURE";
+                ordinal = 1;
+                break;
+            case SPAWN_AMBIENT:
+                name = "AMBIENT";
+                ordinal = 2;
+                break;
+            case SPAWN_WATER:
+                name = "WATER_CREATURE";
+                ordinal = 5;
+                break;
+            case SPAWN_MISC:
+            default:
+                name = "MISC";
+                ordinal = 7;
+                break;
+        }
+        return resolveEnumConstant(sym, MOJANG_MOB_CATEGORY, categoryCls, name, ordinal);
+    }
+
+    private static Object resolveMobEffectCategory(SymbolTable sym, Class<?> categoryCls, int category) {
+        String name;
+        int ordinal;
+        switch (category) {
+            case EFF_BENEFICIAL:
+                name = "BENEFICIAL";
+                ordinal = 0;
+                break;
+            case EFF_HARMFUL:
+                name = "HARMFUL";
+                ordinal = 1;
+                break;
+            case EFF_NEUTRAL:
+            default:
+                name = "NEUTRAL";
+                ordinal = 2;
+                break;
+        }
+        return resolveEnumConstant(sym, MOJANG_MOB_EFFECT_CATEGORY, categoryCls, name, ordinal);
+    }
+
+    private static Object resolveEnchantmentType17(SymbolTable sym, Class<?> typeCls, int targetMask) {
+        int mask = targetMask & ALL_TOOL_MASK;
+        Object resolved = null;
+        if (mask == TOOL_SWORD) {
+            resolved = resolveEnumConstant(sym, MOJANG_ENUM_ENCHANTMENT_TYPE_17, typeCls, "weapon", -1);
+        } else if (mask != 0 && (mask & ~MINING_LOOT_MASK) == 0) {
+            resolved = resolveEnumConstant(sym, MOJANG_ENUM_ENCHANTMENT_TYPE_17, typeCls, "digger", -1);
+        } else if (mask != 0) {
+            resolved = resolveEnumConstant(sym, MOJANG_ENUM_ENCHANTMENT_TYPE_17, typeCls, "breakable", -1);
+        }
+        if (resolved == null) {
+            resolved = resolveEnumConstant(sym, MOJANG_ENUM_ENCHANTMENT_TYPE_17, typeCls, "all", 0);
+        }
+        return resolved;
+    }
+
+    private static Object resolveEnumConstant(
+            SymbolTable sym, String mojangOwner, Class<?> enumCls, String canonicalName, int vanillaOrdinal) {
+        Object mapped = readOptionalStaticField(sym, enumCls, mojangOwner, canonicalName);
+        if (mapped != null) {
+            return mapped;
+        }
+        Object[] constants = enumCls.getEnumConstants();
+        if (constants == null || constants.length == 0) {
+            return null;
+        }
+        for (int i = 0; i < constants.length; i++) {
+            Object c = constants[i];
+            if (c instanceof Enum<?> && ((Enum<?>) c).name().equalsIgnoreCase(canonicalName)) {
+                return c;
+            }
+        }
+        if (vanillaOrdinal >= 0 && vanillaOrdinal < constants.length) {
+            return constants[vanillaOrdinal];
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MapPutResult putStaticMapEntries(Field field, Map<Object, Object> entries, String label) {
+        synchronized (field.getDeclaringClass()) {
+            try {
+                ensureAccessible(field, field.getModifiers(), field.getDeclaringClass());
+                Object raw = field.get(null);
+                if (!(raw instanceof Map<?, ?>)) {
+                    recordDiag("MAP_NOT_MAP", label + " is not a Map", null);
+                    return new MapPutResult(false, 0);
+                }
+                Map<Object, Object> existing = (Map<Object, Object>) raw;
+                Map<Object, Object> toAdd = new LinkedHashMap<Object, Object>();
+                for (Map.Entry<Object, Object> e : entries.entrySet()) {
+                    if (!existing.containsKey(e.getKey())) {
+                        toAdd.put(e.getKey(), e.getValue());
+                    }
+                }
+                if (toAdd.isEmpty()) {
+                    return new MapPutResult(true, 0);
+                }
+                try {
+                    existing.putAll(toAdd);
+                    return new MapPutResult(true, toAdd.size());
+                } catch (UnsupportedOperationException immutable) {
+                    Map<Object, Object> merged = new LinkedHashMap<Object, Object>(existing.size() + toAdd.size());
+                    merged.putAll(existing);
+                    merged.putAll(toAdd);
+                    if (!Modifier.isFinal(field.getModifiers())) {
+                        field.set(null, merged);
+                        return new MapPutResult(true, toAdd.size());
+                    }
+                    boolean ok = replaceStaticFinalField(field, merged, label);
+                    return new MapPutResult(ok, ok ? toAdd.size() : 0);
+                }
+            } catch (IllegalAccessException | RuntimeException | LinkageError e) {
+                recordDiag("MAP_PUT_FAIL", "Failed updating " + label, e);
+                return new MapPutResult(false, 0);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MapPutResult putInstanceMapEntries(
+            Object owner, Field field, Map<Object, Object> entries, String label) {
+        synchronized (owner) {
+            try {
+                ensureAccessible(field, field.getModifiers(), field.getDeclaringClass());
+                Object raw = field.get(owner);
+                if (!(raw instanceof Map<?, ?>)) {
+                    recordDiag("MAP_NOT_MAP", label + " is not a Map", null);
+                    return new MapPutResult(false, 0);
+                }
+                Map<Object, Object> existing = (Map<Object, Object>) raw;
+                Map<Object, Object> toAdd = new LinkedHashMap<Object, Object>();
+                for (Map.Entry<Object, Object> e : entries.entrySet()) {
+                    if (!existing.containsKey(e.getKey())) {
+                        toAdd.put(e.getKey(), e.getValue());
+                    }
+                }
+                if (toAdd.isEmpty()) {
+                    return new MapPutResult(true, 0);
+                }
+                try {
+                    existing.putAll(toAdd);
+                    return new MapPutResult(true, toAdd.size());
+                } catch (UnsupportedOperationException immutable) {
+                    if (Modifier.isFinal(field.getModifiers())) {
+                        recordDiag("MAP_IMMUTABLE", label + " is an unmodifiable final Map", immutable);
+                        return new MapPutResult(false, 0);
+                    }
+                    Map<Object, Object> merged = new LinkedHashMap<Object, Object>(existing.size() + toAdd.size());
+                    merged.putAll(existing);
+                    merged.putAll(toAdd);
+                    field.set(owner, merged);
+                    return new MapPutResult(true, toAdd.size());
+                }
+            } catch (IllegalAccessException | RuntimeException | LinkageError e) {
+                recordDiag("MAP_PUT_FAIL", "Failed updating " + label, e);
+                return new MapPutResult(false, 0);
+            }
+        }
+    }
+
+    private static boolean replaceStaticFinalField(Field field, Object value, String label) {
+        // Vanilla DefaultAttributes.SUPPLIERS is a private static final ImmutableMap on 1.21.1 and 26.1.2.
+        try {
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+            theUnsafe.setAccessible(true);
+            Object unsafe = theUnsafe.get(null);
+            Method mBase = unsafeCls.getMethod("staticFieldBase", Field.class);
+            Method mOffset = unsafeCls.getMethod("staticFieldOffset", Field.class);
+            Method mPut = unsafeCls.getMethod("putObjectVolatile", Object.class, long.class, Object.class);
+            Object base = mBase.invoke(unsafe, field);
+            Long offset = (Long) mOffset.invoke(unsafe, field);
+            mPut.invoke(unsafe, base, offset, value);
+            return true;
+        } catch (InvocationTargetException e) {
+            rethrowIfError(e.getCause());
+            recordDiag("STATIC_FINAL_WRITE_FAIL", "Failed replacing static final " + label,
+                    e.getCause() != null ? e.getCause() : e);
+            return false;
+        } catch (ReflectiveOperationException | SecurityException | UnsupportedOperationException | LinkageError e) {
+            recordDiag("STATIC_FINAL_WRITE_FAIL", "Failed replacing static final " + label, e);
+            return false;
+        }
+    }
+
+    private static Class<?> resolveOptionalClass(SymbolTable sym, ClassLoader loader, String mojang) {
+        String mapped = sym.findClass(mojang);
+        if (mapped == null || mapped.isEmpty()) {
+            return null;
+        }
+        try {
+            return Class.forName(mapped.replace('/', '.'), false, loader);
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static Field resolveOptionalStaticField(
+            SymbolTable sym, Class<?> ownerCls, String ownerMojang, String mojangName) {
+        SymbolTable.Entry entry = sym.findField(ownerMojang, mojangName);
+        if (entry == null || entry.name().isEmpty()) {
+            return null;
+        }
+        return findStaticField(ownerCls, entry.name());
+    }
+
+    private static Field resolveOptionalInstanceField(
+            SymbolTable sym, Class<?> ownerCls, String ownerMojang, String mojangName) {
+        SymbolTable.Entry entry = sym.findField(ownerMojang, mojangName);
+        if (entry == null || entry.name().isEmpty()) {
+            return null;
+        }
+        Class<?> c = ownerCls;
+        while (c != null) {
+            try {
+                Field f = c.getDeclaredField(entry.name());
+                if (!Modifier.isStatic(f.getModifiers())) {
+                    return f;
+                }
+            } catch (NoSuchFieldException ignored) {
+                // Walk superclass chain when field is declared on a parent class.
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Object readOptionalStaticField(
+            SymbolTable sym, Class<?> ownerCls, String ownerMojang, String mojangName) {
+        Field f = resolveOptionalStaticField(sym, ownerCls, ownerMojang, mojangName);
+        if (f == null) {
+            return null;
+        }
+        try {
+            ensureAccessible(f, f.getModifiers(), f.getDeclaringClass());
+            return f.get(null);
+        } catch (IllegalAccessException | RuntimeException | LinkageError e) {
+            recordDiag("FIELD_READ_FAIL", "Failed reading " + ownerMojang + "." + mojangName, e);
+            return null;
+        }
+    }
+
+    private static Field findStaticField(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                Field f = c.getDeclaredField(name);
+                if (Modifier.isStatic(f.getModifiers())) {
+                    return f;
+                }
+            } catch (NoSuchFieldException ignored) {
+                // Walk superclass chain when field is declared on a parent class.
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method resolveOptionalStaticMethod(
+            SymbolTable sym, Class<?> ownerCls, String ownerMojang, String mojangName,
+            String mojangDesc, Class<?>... params) {
+        SymbolTable.Entry entry = sym.findMethod(ownerMojang, mojangName, mojangDesc);
+        if (entry == null || entry.name().isEmpty()) {
+            return null;
+        }
+        Class<?> c = ownerCls;
+        while (c != null) {
+            try {
+                Method m = c.getDeclaredMethod(entry.name(), params);
+                if (Modifier.isStatic(m.getModifiers())) {
+                    ensureAccessible(m, m.getModifiers(), m.getDeclaringClass());
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Walk superclass chain when method is declared on a parent class.
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method resolveOptionalInstanceMethod(
+            SymbolTable sym, Class<?> ownerCls, String ownerMojang, String mojangName,
+            String mojangDesc, Class<?>... params) {
+        SymbolTable.Entry entry = sym.findMethod(ownerMojang, mojangName, mojangDesc);
+        if (entry == null || entry.name().isEmpty()) {
+            return null;
+        }
+        return findInstanceMethod(ownerCls, entry.name(), params);
+    }
+
+    private static Method findInstanceMethod(Class<?> cls, String name, Class<?>... params) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                Method m = c.getDeclaredMethod(name, params);
+                if (!Modifier.isStatic(m.getModifiers())) {
+                    ensureAccessible(m, m.getModifiers(), m.getDeclaringClass());
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Walk superclass chain when method is declared on a parent class.
+            }
+            c = c.getSuperclass();
+        }
+        try {
+            Method m = cls.getMethod(name, params);
+            if (!Modifier.isStatic(m.getModifiers())) {
+                ensureAccessible(m, m.getModifiers(), m.getDeclaringClass());
+                return m;
+            }
+        } catch (NoSuchMethodException ignored) {
+            // Method absent on public hierarchy.
+        }
+        return null;
+    }
+
+    private static void ensureAccessible(AccessibleObject obj, int modifiers, Class<?> owner) {
+        if (!Modifier.isPublic(modifiers) || !Modifier.isPublic(owner.getModifiers())) {
+            obj.setAccessible(true);
+        }
+    }
+
+    private static String normalizeResourceId(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        int colon = raw.indexOf(':');
+        String ns;
+        String path;
+        if (colon < 0) {
+            ns = "minecraft";
+            path = raw;
+        } else {
+            if (colon == 0 || colon == raw.length() - 1 || raw.indexOf(':', colon + 1) >= 0) {
+                return null;
+            }
+            ns = raw.substring(0, colon);
+            path = raw.substring(colon + 1);
+            for (int i = 0; i < ns.length(); i++) {
+                if (!isNamespaceChar(ns.charAt(i))) {
+                    return null;
+                }
+            }
+        }
+        if (path.isEmpty() || path.startsWith("/") || path.endsWith("/") || path.contains("//")) {
+            return null;
+        }
+        int segStart = 0;
+        for (int i = 0; i <= path.length(); i++) {
+            if (i == path.length() || path.charAt(i) == '/') {
+                String seg = path.substring(segStart, i);
+                if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                    return null;
+                }
+                segStart = i + 1;
+            } else if (!isPathChar(path.charAt(i))) {
+                return null;
+            }
+        }
+        return ns + ":" + path;
+    }
+
+    private static void rethrowIfError(Throwable t) {
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+    }
+
+    private static void recordDiag(String code, String message, Throwable err) {
+        String entry = err != null ? (code + ": " + message + " (" + err + ")") : (code + ": " + message);
+        synchronized (STATE_LOCK) {
+            if (REGISTRATION_DIAGS.size() < MAX_DIAGNOSTICS) {
+                REGISTRATION_DIAGS.add(entry);
+            }
+        }
+    }
+
     private static void rethrowTarget(String op, InvocationTargetException e) {
         Throwable cause = e.getCause();
         if (cause instanceof RuntimeException) {
@@ -1421,6 +3573,10 @@ public final class ProxyEntityFactory {
 
     private static int clamp(int value, int min, int max) {
         return value < min ? min : (value > max ? max : value);
+    }
+
+    private static String hex2(int value) {
+        return new String(new char[] { HEX[(value >>> 4) & 0xF], HEX[value & 0xF] });
     }
 
     private static boolean isNamespaceChar(char c) {

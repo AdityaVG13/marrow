@@ -3,22 +3,34 @@ package com.marrow.hostcore;
 import com.marrow.hostcore.ProxyEntityFactory.EffectDef;
 import com.marrow.hostcore.ProxyEntityFactory.EnchantmentDef;
 import com.marrow.hostcore.ProxyEntityFactory.EntityDef;
+import com.marrow.hostcore.ProxyEntityFactory.Legacy17Registration;
+import com.marrow.hostcore.ProxyEntityFactory.RegisteredEffect;
+import com.marrow.hostcore.ProxyEntityFactory.RegisteredEnchantment;
+import com.marrow.hostcore.ProxyEntityFactory.RegisteredEntity;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -193,7 +205,371 @@ public final class ProxyEntityFactoryTest {
         }
     }
 
+    // Synthetic reflection fakes for high-level registration tests (1.21.1, 26.1.2, 1.7.10).
+    public interface FakeNestedRendererProvider {
+        FakeEntityRenderer create(Context ctx);
+
+        final class Context {
+            final String tag;
+            Context(String tag) { this.tag = tag; }
+        }
+    }
+
+    public static final class FakeNestedNoopRenderer extends FakeEntityRenderer {
+        public final FakeNestedRendererProvider.Context ctx;
+        public FakeNestedNoopRenderer(FakeNestedRendererProvider.Context ctx) { this.ctx = ctx; }
+    }
+
+    public interface FakeNestedObfProvider {
+        FakeEntityRenderer q(Context ctx);
+
+        final class Context {
+            final String tag;
+            Context(String tag) { this.tag = tag; }
+        }
+    }
+
+    public static final class FakeNestedObfNoopRenderer extends FakeEntityRenderer {
+        public final FakeNestedObfProvider.Context ctx;
+        public FakeNestedObfNoopRenderer(FakeNestedObfProvider.Context ctx) { this.ctx = ctx; }
+    }
+
+    public static final class FakeAttrSupplier {
+        public final Map<Object, Double> values;
+        FakeAttrSupplier(Map<Object, Double> values) { this.values = values; }
+    }
+
+    public static final class FakeAttrBuilder {
+        final Map<Object, Double> values = new LinkedHashMap<Object, Double>();
+
+        public FakeAttrBuilder putAttr(Object holder, double val) {
+            values.put(holder, Double.valueOf(val));
+            return this;
+        }
+
+        public FakeAttrSupplier finish() {
+            return new FakeAttrSupplier(new LinkedHashMap<Object, Double>(values));
+        }
+    }
+
+    public static final class FakeAttributes {
+        public static final Object MAX_HEALTH = "attr:max_health";
+        public static final Object MOVEMENT_SPEED = "attr:movement_speed";
+        public static final Object ATTACK_DAMAGE = "attr:attack_damage";
+        public static final Object ARMOR = "attr:armor";
+    }
+
+    public abstract static class FakeRegMob extends FakeMob {
+        public static int createMobAttributesCalls;
+
+        protected FakeRegMob(FakeEntityType type, FakeLevel level) {
+            super(type, level);
+        }
+
+        public static FakeAttrBuilder makeAttrs() {
+            createMobAttributesCalls++;
+            FakeAttrBuilder b = new FakeAttrBuilder();
+            b.values.put("attr:follow_range", Double.valueOf(16.0d));
+            return b;
+        }
+    }
+
+    public enum FakeMobCategory {
+        MONSTER,
+        CREATURE,
+        AMBIENT,
+        AXOLOTLS,
+        UNDERGROUND_WATER_CREATURE,
+        WATER_CREATURE,
+        WATER_AMBIENT,
+        MISC
+    }
+
+    public interface FakeEntityFactory {
+        Object spawn(FakeEntityType type, FakeLevel level);
+    }
+
+    public static final class FakeBuiltEntityType {
+        public final FakeEntityFactory factory;
+        public final FakeMobCategory category;
+        public final float width;
+        public final float height;
+        public final float eyeHeight;
+        public final int trackingRange;
+        public final int updateInterval;
+        public final boolean fireImmune;
+        public final Object buildArg;
+
+        FakeBuiltEntityType(
+                FakeEntityFactory factory,
+                FakeMobCategory category,
+                float width,
+                float height,
+                float eyeHeight,
+                int trackingRange,
+                int updateInterval,
+                boolean fireImmune,
+                Object buildArg) {
+            this.factory = factory;
+            this.category = category;
+            this.width = width;
+            this.height = height;
+            this.eyeHeight = eyeHeight;
+            this.trackingRange = trackingRange;
+            this.updateInterval = updateInterval;
+            this.fireImmune = fireImmune;
+            this.buildArg = buildArg;
+        }
+    }
+
+    public static final class FakeResLoc {
+        public final String value;
+        private FakeResLoc(String value) { this.value = value; }
+
+        public static FakeResLoc parseLoc(String s) {
+            return new FakeResLoc(s);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return (o instanceof FakeResLoc) && value.equals(((FakeResLoc) o).value);
+        }
+
+        @Override
+        public int hashCode() {
+            return value.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+    }
+
+    public static final class FakeResKey {
+        public final FakeResKey parent;
+        public final FakeResLoc location;
+
+        FakeResKey(FakeResKey parent, FakeResLoc location) {
+            this.parent = parent;
+            this.location = location;
+        }
+
+        public static FakeResKey make(FakeResKey parent, FakeResLoc loc) {
+            return new FakeResKey(parent, loc);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof FakeResKey)) {
+                return false;
+            }
+            FakeResKey k = (FakeResKey) o;
+            return (parent == null ? k.parent == null : parent.equals(k.parent)) && location.equals(k.location);
+        }
+
+        @Override
+        public int hashCode() {
+            return (parent == null ? 0 : parent.hashCode() * 31) + location.hashCode();
+        }
+    }
+
+    public static final class FakeRegistries {
+        public static FakeResKey ENTITY_TYPE = new FakeResKey(null, FakeResLoc.parseLoc("minecraft:entity_type"));
+        public static FakeResKey MOB_EFFECT = new FakeResKey(null, FakeResLoc.parseLoc("minecraft:mob_effect"));
+    }
+
+    public interface FakeRegistry {
+        boolean hasId(FakeResLoc id);
+        FakeResKey regKey();
+        void putEntry(Object key, Object value);
+        Map<Object, Object> entries();
+
+        static Object putById(FakeRegistry reg, FakeResLoc id, Object value) {
+            reg.putEntry(id, value);
+            return value;
+        }
+
+        static Object putByKey(FakeRegistry reg, FakeResKey key, Object value) {
+            reg.putEntry(key, value);
+            return value;
+        }
+    }
+
+    public static final class FakeRegistryImpl implements FakeRegistry {
+        private final FakeResKey key;
+        private final Map<Object, Object> map = new LinkedHashMap<Object, Object>();
+
+        FakeRegistryImpl(FakeResKey key) { this.key = key; }
+
+        @Override
+        public boolean hasId(FakeResLoc id) {
+            if (map.containsKey(id)) {
+                return true;
+            }
+            return key != null && map.containsKey(new FakeResKey(key, id));
+        }
+
+        @Override
+        public FakeResKey regKey() { return key; }
+
+        @Override
+        public void putEntry(Object k, Object v) { map.put(k, v); }
+
+        @Override
+        public Map<Object, Object> entries() { return map; }
+    }
+
+    public static final class FakeEntityBuilder {
+        private final FakeEntityFactory factory;
+        private final FakeMobCategory category;
+        private float width;
+        private float height;
+        private float eyeHeight = -1.0f;
+        private int trackingRange = -1;
+        private int updateInterval = -1;
+        private boolean fireImmune;
+
+        private FakeEntityBuilder(FakeEntityFactory factory, FakeMobCategory category) {
+            this.factory = factory;
+            this.category = category;
+        }
+
+        public static FakeEntityBuilder createOf(FakeEntityFactory f, FakeMobCategory c) {
+            return new FakeEntityBuilder(f, c);
+        }
+
+        public FakeEntityBuilder withSize(float w, float h) { this.width = w; this.height = h; return this; }
+        public FakeEntityBuilder withEye(float e) { this.eyeHeight = e; return this; }
+        public FakeEntityBuilder withTrack(int t) { this.trackingRange = t; return this; }
+        public FakeEntityBuilder withInterval(int u) { this.updateInterval = u; return this; }
+        public FakeEntityBuilder makeFireImmune() { this.fireImmune = true; return this; }
+
+        public FakeBuiltEntityType buildStr(String id) {
+            return new FakeBuiltEntityType(
+                    factory, category, width, height, eyeHeight, trackingRange, updateInterval, fireImmune, id);
+        }
+
+        public FakeBuiltEntityType buildKey(FakeResKey key) {
+            return new FakeBuiltEntityType(
+                    factory, category, width, height, eyeHeight, trackingRange, updateInterval, fireImmune, key);
+        }
+    }
+
+    public static final class FakeBuiltInRegistries {
+        public static FakeRegistryImpl ENTITIES = new FakeRegistryImpl(FakeRegistries.ENTITY_TYPE);
+        public static FakeRegistryImpl EFFECTS = new FakeRegistryImpl(FakeRegistries.MOB_EFFECT);
+
+        static void reset() {
+            ENTITIES = new FakeRegistryImpl(FakeRegistries.ENTITY_TYPE);
+            EFFECTS = new FakeRegistryImpl(FakeRegistries.MOB_EFFECT);
+        }
+    }
+
+    public static final class FakeDefaultAttributesMutable {
+        @SuppressWarnings("unused")
+        private static final Map<Object, Object> SUPPLIERS = new LinkedHashMap<Object, Object>();
+    }
+
+    public static final class FakeDefaultAttributesNonFinalImmutable {
+        private static Map<Object, Object> suppliers =
+                Collections.<Object, Object>unmodifiableMap(Collections.<Object, Object>singletonMap("vanilla:pig", "pig_attrs"));
+    }
+
+    public static final class FakeDefaultAttributesFinalImmutable {
+        private static final Map<Object, Object> SUPPLIERS =
+                Collections.<Object, Object>unmodifiableMap(Collections.<Object, Object>singletonMap("vanilla:cow", "cow_attrs"));
+    }
+
+    public static final class FakeEntityRenderers {
+        @SuppressWarnings("unused")
+        private static final Map<Object, Object> PROVIDERS = new LinkedHashMap<Object, Object>();
+    }
+
+    public static final class FakeEntityList17 {
+        static final Map<Integer, Class<?>> byId = new LinkedHashMap<Integer, Class<?>>();
+        static final Map<String, Integer> byName = new LinkedHashMap<String, Integer>();
+
+        static void reset() {
+            byId.clear();
+            byName.clear();
+        }
+
+        @SuppressWarnings("unused")
+        private static void add(Class<?> cls, String name, int id) {
+            if (byName.containsKey(name)) {
+                throw new IllegalArgumentException("ID is already registered: " + name);
+            }
+            if (byId.containsKey(Integer.valueOf(id))) {
+                throw new IllegalArgumentException("ID is already registered: " + id);
+            }
+            byId.put(Integer.valueOf(id), cls);
+            byName.put(name, Integer.valueOf(id));
+        }
+    }
+
+    public static class FakeSelfInsertingPotion17 {
+        public static final FakeSelfInsertingPotion17[] TYPES = new FakeSelfInsertingPotion17[32];
+        public final int id;
+        public final boolean bad;
+        public final int color;
+
+        protected FakeSelfInsertingPotion17(int id, boolean bad, int color) {
+            this.id = id;
+            this.bad = bad;
+            this.color = color;
+            TYPES[id] = this;
+        }
+
+        static void reset() {
+            for (int i = 0; i < TYPES.length; i++) {
+                TYPES[i] = null;
+            }
+        }
+    }
+
+    public enum FakeFullEnchantType17 {
+        all,
+        weapon,
+        digger,
+        breakable
+    }
+
+    public static class FakeSelfInsertingEnchant17 {
+        public static final FakeSelfInsertingEnchant17[] LIST = new FakeSelfInsertingEnchant17[256];
+        public final int id;
+        public final int weight;
+        public final FakeFullEnchantType17 type;
+
+        protected FakeSelfInsertingEnchant17(int id, int weight, FakeFullEnchantType17 type) {
+            this.id = id;
+            this.weight = weight;
+            this.type = type;
+            if (LIST[id] != null) {
+                throw new IllegalArgumentException("Duplicate enchantment id!");
+            }
+            LIST[id] = this;
+        }
+
+        static void reset() {
+            for (int i = 0; i < LIST.length; i++) {
+                LIST[i] = null;
+            }
+        }
+    }
+
+    public static final class FakeRenderManager17 {
+        public static FakeRenderManager17 instance;
+        @SuppressWarnings("unused")
+        private final Map<Object, Object> renderMap = new LinkedHashMap<Object, Object>();
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args != null && args.length == 1 && "--test-final-suppliers".equals(args[0])) {
+            testFinalSuppliersReplacementInline();
+            System.out.println("[ProxyEntityFactoryTest] PASS_FINAL_SUPPLIERS: " + passed + " checks");
+            return;
+        }
         Verifier24 verifier = Verifier24.create();
         testProxyMobModernAnd17(verifier);
         testProxyNoopRender17AndModernProvider(verifier);
@@ -204,6 +580,13 @@ public final class ProxyEntityFactoryTest {
         testSynthesizeEnchantmentJsonAndEscaping();
         testMcntParsersValidAndAdversarial();
         testValueRecordsAndHelpers();
+        testEnclosingRendererProviderDiscovery();
+        testRegisterEntitiesModern121And26();
+        testRegisterEntitiesFinalSuppliers();
+        testRegisterNoopClientRenderersModern();
+        testRegisterMobEffectsModern121And26();
+        testRegisterLegacy17AndSlotSkipping();
+        testRegistrationMissingSymbolsFailClosed();
 
         String spec = System.getProperty("java.specification.version", "8");
         if (verifier != null) {
@@ -526,7 +909,7 @@ public final class ProxyEntityFactoryTest {
         eq(Long.valueOf(4), parsed21.get("anvil_cost"), "anvil_cost");
         eq(Long.valueOf(3), parsed21.get("max_level"), "max_level");
         eq(Long.valueOf(4), parsed21.get("weight"), "weight");
-        eq("#minecraft:enchantable/sword", parsed21.get("supported_items"), "1.21.1 sword tag");
+        eq("#minecraft:swords", parsed21.get("supported_items"), "1.21.1 sword tag");
         Map<String, Object> desc21 = (Map<String, Object>) parsed21.get("description");
         eq("enchantment.ember.scorching", desc21.get("translate"), "description.translate");
         Map<String, Object> effects21 = (Map<String, Object>) parsed21.get("effects");
@@ -541,23 +924,83 @@ public final class ProxyEntityFactoryTest {
         eq(1, slots.size(), "slots len");
         eq("mainhand", slots.get(0), "slots[0]");
 
-        // 26.1.2 uses #minecraft:enchantable/fire_aspect (sword tag was removed in 26.1.2)
+        // 26.1.2 also uses #minecraft:swords (excluding spears and mace)
         String json26 = ProxyEntityFactory.synthesizeEnchantmentJson(scorching, MC_26_1_2, "ember:sub/scorching");
         Map<String, Object> parsed26 = (Map<String, Object>) parseJson(json26);
-        eq("#minecraft:enchantable/fire_aspect", parsed26.get("supported_items"), "26.1.2 fire_aspect tag");
+        eq("#minecraft:swords", parsed26.get("supported_items"), "26.1.2 sword tag");
         Map<String, Object> desc26 = (Map<String, Object>) parsed26.get("description");
         eq("enchantment.ember.sub.scorching", desc26.get("translate"), "sub-path translated with dot");
 
-        // Other target masks and clamping
+        // Exact vanilla single-tool and exact-union masks
+        eq("#minecraft:pickaxes",
+                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_PICKAXE, MC_1_21_1),
+                "1.21.1 pickaxe -> pickaxes");
+        eq("#minecraft:pickaxes",
+                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_PICKAXE, MC_26_1_2),
+                "26.1.2 pickaxe -> pickaxes");
+        eq("#minecraft:axes",
+                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_AXE, MC_26_1_2),
+                "axe -> axes");
+        eq("#minecraft:shovels",
+                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_SHOVEL, MC_26_1_2),
+                "shovel -> shovels");
+        eq("#minecraft:hoes",
+                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_HOE, MC_26_1_2),
+                "hoe -> hoes");
         eq("#minecraft:enchantable/sharp_weapon",
                 ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_AXE, MC_1_21_1),
-                "sword+axe -> sharp_weapon");
+                "1.21.1 sword+axe -> sharp_weapon");
+        eq("#marrow:enchantable/mask_22",
+                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_AXE, MC_26_1_2),
+                "26.1.2 sword+axe -> exact generated tag (no spears)");
+        eq("#minecraft:enchantable/mining_loot",
+                ProxyEntityFactory.supportedItemsTag(
+                        ProxyEntityFactory.TOOL_PICKAXE | ProxyEntityFactory.TOOL_AXE
+                                | ProxyEntityFactory.TOOL_SHOVEL | ProxyEntityFactory.TOOL_HOE,
+                        MC_26_1_2),
+                "4 mining tools -> mining_loot");
         eq("#minecraft:enchantable/mining",
-                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_PICKAXE, MC_26_1_2),
-                "pickaxe -> mining");
-        eq("#minecraft:enchantable/durability",
-                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_PICKAXE, MC_1_21_1),
-                "mixed -> durability");
+                ProxyEntityFactory.supportedItemsTag(
+                        ProxyEntityFactory.TOOL_PICKAXE | ProxyEntityFactory.TOOL_AXE
+                                | ProxyEntityFactory.TOOL_SHOVEL | ProxyEntityFactory.TOOL_HOE
+                                | ProxyEntityFactory.TOOL_SHEARS,
+                        MC_26_1_2),
+                "5 mining tools -> mining");
+        eq("#marrow:enchantable/mask_10",
+                ProxyEntityFactory.supportedItemsTag(ProxyEntityFactory.TOOL_SHEARS, MC_1_21_1),
+                "shears -> generated tag");
+        int swordPick = ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_PICKAXE;
+        eq("#marrow:enchantable/mask_21",
+                ProxyEntityFactory.supportedItemsTag(swordPick, MC_1_21_1),
+                "mixed sword+pickaxe -> generated exact-union tag");
+        check(!ProxyEntityFactory.supportedItemsTagResourcePath(ProxyEntityFactory.TOOL_SWORD, MC_26_1_2).isPresent(),
+                "vanilla tag needs no generated path");
+        check(!ProxyEntityFactory.synthesizeSupportedItemsTagJson(ProxyEntityFactory.TOOL_PICKAXE, MC_26_1_2).isPresent(),
+                "vanilla tag needs no generated json");
+        eq("data/marrow/tags/item/enchantable/mask_21.json",
+                ProxyEntityFactory.supportedItemsTagResourcePath(swordPick, MC_1_21_1).get(),
+                "generated tag path");
+        Map<String, Object> parsedTag = (Map<String, Object>) parseJson(
+                ProxyEntityFactory.synthesizeSupportedItemsTagJson(swordPick, MC_1_21_1).get());
+        eq(Boolean.FALSE, parsedTag.get("replace"), "generated tag replace=false");
+        eq(Arrays.<Object>asList("#minecraft:pickaxes", "#minecraft:swords"),
+                parsedTag.get("values"), "generated sword+pickaxe tag values");
+        Map<String, Object> parsedTag26Sa = (Map<String, Object>) parseJson(
+                ProxyEntityFactory.synthesizeSupportedItemsTagJson(
+                        ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_AXE, MC_26_1_2).get());
+        eq(Arrays.<Object>asList("#minecraft:axes", "#minecraft:swords"),
+                parsedTag26Sa.get("values"), "26.1.2 sword+axe tag excludes spears");
+        Map<String, Object> parsedShearsTag = (Map<String, Object>) parseJson(
+                ProxyEntityFactory.synthesizeSupportedItemsTagJson(ProxyEntityFactory.TOOL_SHEARS, MC_26_1_2).get());
+        eq(Arrays.<Object>asList("minecraft:shears"),
+                parsedShearsTag.get("values"), "shears tag uses minecraft:shears item");
+        EnchantmentDef pickEnch = new EnchantmentDef(1, "ember:vein", 0L, 0, 0, 1, 1, 2, 1, 1, 2, 2, 1, swordPick, 0, 0);
+        EnchantmentDef pickEnchDup = new EnchantmentDef(2, "ember:vein2", 0L, 0, 0, 1, 1, 2, 1, 1, 2, 2, 1, swordPick, 0, 0);
+        Map<String, String> batchTags = ProxyEntityFactory.synthesizeSupportedItemsTags(
+                Arrays.asList(scorching, pickEnch, pickEnchDup), MC_26_1_2);
+        eq(1, batchTags.size(), "synthesizeSupportedItemsTags deduplicates and skips vanilla");
+        check(batchTags.containsKey("data/marrow/tags/item/enchantable/mask_21.json"),
+                "synthesizeSupportedItemsTags contains mixed tag path");
 
         EnchantmentDef extreme = new EnchantmentDef(
                 0, "m:e", 0L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -827,6 +1270,665 @@ public final class ProxyEntityFactoryTest {
                 ProxyEntityFactory.defaultMobClassName(MC_1_21_1, 4), "per-def mob name");
     }
 
+    private static void testEnclosingRendererProviderDiscovery() throws Exception {
+        ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+
+        // 1. Omitted EntityRendererProvider resolved via EntityRendererProvider$Context declaring interface.
+        List<RawEntry> nested = new ArrayList<RawEntry>();
+        addClass(nested, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
+                internalName(FakeNestedRendererProvider.Context.class));
+        addClass(nested, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
+                internalName(FakeNestedNoopRenderer.class));
+        SymbolTable symNested = SymbolTable.parse(buildMvmap(MC_1_21_1, nested));
+        Object pObj = ProxyEntityFactory.createNoopRendererProvider(symNested, cl);
+        check(pObj instanceof FakeNestedRendererProvider, "enclosing interface resolved when Provider unmapped");
+        FakeNestedRendererProvider.Context ctx = new FakeNestedRendererProvider.Context("nested");
+        FakeEntityRenderer r = ((FakeNestedRendererProvider) pObj).create(ctx);
+        check(r instanceof FakeNestedNoopRenderer && ((FakeNestedNoopRenderer) r).ctx == ctx,
+                "enclosing provider constructs NoopRenderer");
+
+        // 2. Omitted EntityRendererProvider with obfuscated SAM method name.
+        List<RawEntry> obf = new ArrayList<RawEntry>();
+        addClass(obf, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
+                internalName(FakeNestedObfProvider.Context.class));
+        addClass(obf, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
+                internalName(FakeNestedObfNoopRenderer.class));
+        SymbolTable symObf = SymbolTable.parse(buildMvmap(MC_1_21_1, obf));
+        FakeNestedObfProvider obfProv = (FakeNestedObfProvider) ProxyEntityFactory.createNoopRendererProvider(symObf, cl);
+        FakeNestedObfProvider.Context octx = new FakeNestedObfProvider.Context("obf");
+        FakeEntityRenderer or = obfProv.q(octx);
+        check(or instanceof FakeNestedObfNoopRenderer && ((FakeNestedObfNoopRenderer) or).ctx == octx,
+                "enclosing obfuscated provider constructs NoopRenderer");
+
+        // 3. Omitted EntityRendererProvider with non-interface enclosing class still fails cleanly.
+        List<RawEntry> nonIface = new ArrayList<RawEntry>();
+        addClass(nonIface, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
+                internalName(FakeRendererContext.class));
+        addClass(nonIface, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
+                internalName(FakeNoopRenderer.class));
+        final SymbolTable symNonIface = SymbolTable.parse(buildMvmap(MC_1_21_1, nonIface));
+        final ClassLoader finalCl = cl;
+        expectThrows(IllegalStateException.class, "non-interface outer class rejected", new Runnable() {
+            @Override
+            public void run() { ProxyEntityFactory.createNoopRendererProvider(symNonIface, finalCl); }
+        });
+
+        // 4. Outer '$' name fallback when Context bytecode has no InnerClasses attribute.
+        final String outerInternal = "com/marrow/generated/FakeStrippedProvider";
+        final String ctxInternal = outerInternal + "$a";
+        final String noopInternal = "com/marrow/generated/FakeStrippedNoop";
+        ProxyBlockFactory.ClassWriter8 cwCtx = new ProxyBlockFactory.ClassWriter8(
+                ctxInternal, "java/lang/Object", null,
+                ProxyBlockFactory.ClassWriter8.ACC_PUBLIC | ProxyBlockFactory.ClassWriter8.ACC_SUPER);
+        cwCtx.method(ProxyBlockFactory.ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+        ProxyBlockFactory.ClassWriter8 cwOuter = new ProxyBlockFactory.ClassWriter8(
+                outerInternal, "java/lang/Object", null,
+                Modifier.PUBLIC | Modifier.INTERFACE | Modifier.ABSTRACT);
+        int mFlags = Modifier.PUBLIC | Modifier.ABSTRACT;
+        int mName = cwOuter.cpUtf8("m");
+        int mDesc = cwOuter.cpUtf8("(L" + ctxInternal + ";)Ljava/lang/Object;");
+        cwOuter.finishMethod(new byte[] {
+                (byte) (mFlags >>> 8), (byte) mFlags,
+                (byte) (mName >>> 8), (byte) mName,
+                (byte) (mDesc >>> 8), (byte) mDesc,
+                0, 0
+        });
+        ProxyBlockFactory.ClassWriter8 cwNoop = new ProxyBlockFactory.ClassWriter8(
+                noopInternal, "java/lang/Object", null,
+                ProxyBlockFactory.ClassWriter8.ACC_PUBLIC | ProxyBlockFactory.ClassWriter8.ACC_SUPER);
+        cwNoop.method(ProxyBlockFactory.ClassWriter8.ACC_PUBLIC, "<init>", "(L" + ctxInternal + ";)V")
+                .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+        ProxyBlockFactory.ProxyChildClassLoader child = new ProxyBlockFactory.ProxyChildClassLoader(cl, cl);
+        Class<?> strippedCtxCls = child.define(ctxInternal.replace('/', '.'), cwCtx.toByteArray());
+        Class<?> strippedOuterCls = child.define(outerInternal.replace('/', '.'), cwOuter.toByteArray());
+        Class<?> strippedNoopCls = child.define(noopInternal.replace('/', '.'), cwNoop.toByteArray());
+        List<RawEntry> stripped = new ArrayList<RawEntry>();
+        addClass(stripped, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT, ctxInternal);
+        addClass(stripped, ProxyEntityFactory.MOJANG_NOOP_RENDERER, noopInternal);
+        SymbolTable symStripped = SymbolTable.parse(buildMvmap(MC_1_21_1, stripped));
+        Object sp = ProxyEntityFactory.createNoopRendererProvider(symStripped, child);
+        check(strippedOuterCls.isInstance(sp), "stripped InnerClasses falls back to outer '$' interface");
+        Object sInst = strippedOuterCls.getMethod("m", strippedCtxCls).invoke(sp, strippedCtxCls.getConstructor().newInstance());
+        check(strippedNoopCls.isInstance(sInst), "stripped provider constructs NoopRenderer");
+    }
+
+    private static SymbolTable buildRegModernSymbols(
+            int mcCode, Class<?> defaultAttrsCls, String suppliersFieldName,
+            boolean includeAttributesFields, boolean includeRegistriesField) throws IOException {
+        boolean is26 = (mcCode == MC_26_1_2);
+        String idMojang = is26 ? ProxyEntityFactory.MOJANG_IDENTIFIER : ProxyEntityFactory.MOJANG_RESOURCE_LOCATION;
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        addClass(e, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMob.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_FACTORY, internalName(FakeEntityFactory.class));
+        addClass(e, ProxyEntityFactory.MOJANG_MOB_CATEGORY, internalName(FakeMobCategory.class));
+        addClass(e, ProxyEntityFactory.MOJANG_LEVEL, internalName(FakeLevel.class));
+        addClass(e, ProxyEntityFactory.MOJANG_REGISTRY, internalName(FakeRegistry.class));
+        addClass(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, internalName(FakeBuiltInRegistries.class));
+        addClass(e, idMojang, internalName(FakeResLoc.class));
+        addClass(e, ProxyEntityFactory.MOJANG_RESOURCE_KEY, internalName(FakeResKey.class));
+        addClass(e, ProxyEntityFactory.MOJANG_REGISTRIES, internalName(FakeRegistries.class));
+        addClass(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, internalName(defaultAttrsCls));
+        addClass(e, ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, internalName(FakeAttrBuilder.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, internalName(FakeAttributes.class));
+        addClass(e, ProxyEntityFactory.MOJANG_MOB_EFFECT, internalName(FakeMobEffect.class));
+        addClass(e, ProxyEntityFactory.MOJANG_MOB_EFFECT_CATEGORY, internalName(FakeMobEffectCategory.class));
+
+        addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ENTITY_TYPE", "ENTITIES", "");
+        addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "MOB_EFFECT", "EFFECTS", "");
+        addField(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", suppliersFieldName, "Ljava/util/Map;");
+        if (includeRegistriesField) {
+            addField(e, ProxyEntityFactory.MOJANG_REGISTRIES, "ENTITY_TYPE", "ENTITY_TYPE", "");
+            addField(e, ProxyEntityFactory.MOJANG_REGISTRIES, "MOB_EFFECT", "MOB_EFFECT", "");
+        } else {
+            addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "key",
+                    "()L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";", "regKey", "");
+        }
+        if (includeAttributesFields) {
+            addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "MAX_HEALTH", "MAX_HEALTH", "");
+            addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "MOVEMENT_SPEED", "MOVEMENT_SPEED", "");
+            addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "ATTACK_DAMAGE", "ATTACK_DAMAGE", "");
+            addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "ARMOR", "ARMOR", "");
+        }
+
+        addMethod(e, idMojang, "parse", "(Ljava/lang/String;)L" + idMojang + ";", "parseLoc", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_RESOURCE_KEY, "create",
+                "(L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";L" + idMojang + ";)L"
+                        + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";",
+                "make", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "containsKey", "(L" + idMojang + ";)Z", "hasId", "");
+        if (is26) {
+            addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "register",
+                    "(L" + ProxyEntityFactory.MOJANG_REGISTRY + ";L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY
+                            + ";Ljava/lang/Object;)Ljava/lang/Object;",
+                    "putByKey", "");
+            addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "build",
+                    "(L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE + ";",
+                    "buildKey", "");
+            addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "fireImmune",
+                    "()L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "makeFireImmune", "");
+        } else {
+            addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "register",
+                    "(L" + ProxyEntityFactory.MOJANG_REGISTRY + ";L" + idMojang
+                            + ";Ljava/lang/Object;)Ljava/lang/Object;",
+                    "putById", "");
+            addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "build",
+                    "(Ljava/lang/String;)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE + ";",
+                    "buildStr", "");
+        }
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "of",
+                "(L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_FACTORY + ";L"
+                        + ProxyEntityFactory.MOJANG_MOB_CATEGORY + ";)L"
+                        + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";",
+                "createOf", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "sized",
+                "(FF)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withSize", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "eyeHeight",
+                "(F)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withEye", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "clientTrackingRange",
+                "(I)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withTrack", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "updateInterval",
+                "(I)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withInterval", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_MOB, "createMobAttributes",
+                "()L" + ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";", "makeAttrs", "");
+        return SymbolTable.parse(buildMvmap(mcCode, e));
+    }
+
+    private static void testRegisterEntitiesModern121And26() throws Exception {
+        ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+        FakeDefaultAttributesMutable.SUPPLIERS.clear();
+        FakeRegMob.createMobAttributesCalls = 0;
+
+        // 1.21.1: unmapped EntityFactory.create, unmapped AttributeSupplier$Builder.build, no Attributes.* fields.
+        SymbolTable sym21 = buildRegModernSymbols(
+                MC_1_21_1, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, false);
+        EntityDef wisp = new EntityDef(
+                7, "ember:cinder_wisp", Xxh64.hash("ember:cinder_wisp"), 0, 17,
+                0.5f, 0.75f, 0.4f, 16.0f, 0.35f, 3.0f, 2.0f,
+                48, 2, ProxyEntityFactory.SPAWN_CREATURE, ProxyEntityFactory.ENT_FIRE_IMMUNE, 1);
+        EntityDef fish = new EntityDef(
+                8, "ember:ash_koi", Xxh64.hash("ember:ash_koi"), 0, 13,
+                0.4f, 0.3f, 0.0f, 8.0f, 0.25f, 0.0f, 0.0f,
+                0, 0, ProxyEntityFactory.SPAWN_WATER, 0, 2);
+        EntityDef bad = new EntityDef(
+                9, "Bad:Id", 0L, 0, 0, 1.0f, 1.0f, 0.5f, 10.0f, 0.2f, 0.0f, 0.0f, 8, 1, 0, 0, 0);
+
+        RegisteredEntity[] reg21 = ProxyEntityFactory.registerEntitiesModern(
+                MC_1_21_1, sym21, cl, Arrays.asList(wisp, fish, bad, wisp, null));
+        eq(2, reg21.length, "1.21.1 registered 2 valid unique entities");
+        eq("ember:cinder_wisp", reg21[0].id, "reg21[0].id");
+        eq(-1, reg21[0].legacyId, "reg21[0].legacyId is -1 on modern");
+        check(reg21[0].attributesRegistered, "reg21[0] attributesRegistered");
+        FakeBuiltEntityType built0 = (FakeBuiltEntityType) reg21[0].entityType;
+        eq(FakeMobCategory.CREATURE, built0.category, "SPAWN_CREATURE -> CREATURE");
+        check(built0.width == 0.5f && built0.height == 0.75f, "1.21.1 sized");
+        check(built0.eyeHeight == 0.4f, "1.21.1 eyeHeight");
+        eq(48, built0.trackingRange, "1.21.1 clientTrackingRange");
+        eq(2, built0.updateInterval, "1.21.1 updateInterval");
+        eq("ember:cinder_wisp", built0.buildArg, "1.21.1 build(String) arg");
+        check(FakeBuiltInRegistries.ENTITIES.entries().get(FakeResLoc.parseLoc("ember:cinder_wisp")) == built0,
+                "1.21.1 registered in BuiltInRegistries.ENTITY_TYPE");
+
+        // Verify SPAWN_WATER -> WATER_CREATURE (not AXOLOTLS) and zero eyeHeight/tracking/interval skipped.
+        FakeBuiltEntityType built1 = (FakeBuiltEntityType) reg21[1].entityType;
+        eq(FakeMobCategory.WATER_CREATURE, built1.category, "SPAWN_WATER -> WATER_CREATURE");
+        check(built1.eyeHeight == -1.0f, "zero eyeHeight skipped");
+        eq(-1, built1.trackingRange, "zero trackingRange skipped");
+        eq(-1, built1.updateInterval, "zero updateInterval skipped");
+
+        // Verify EntityFactory dynamic proxy instantiates ProxyMob with exact marrowDefId.
+        FakeEntityType runtimeType = new FakeEntityType("ember:cinder_wisp");
+        FakeLevel runtimeLevel = new FakeLevel("minecraft:overworld");
+        Object spawned = built0.factory.spawn(runtimeType, runtimeLevel);
+        check(reg21[0].proxyClass.isInstance(spawned), "factory spawns generated ProxyMob");
+        eq(7, ((FakeRegMob) spawned).observedDefIdDuringSuper, "factory sets marrowDefId=7 before super");
+        check(built0.factory.equals(built0.factory), "factory reflexive equals");
+        check(built0.factory.toString().contains("#7"), "factory toString includes defId");
+
+        // Verify DefaultAttributes.SUPPLIERS updated with createMobAttributes().
+        eq(2, FakeRegMob.createMobAttributesCalls, "createMobAttributes called twice");
+        FakeAttrSupplier sup0 = (FakeAttrSupplier) FakeDefaultAttributesMutable.SUPPLIERS.get(built0);
+        check(sup0 != null && Double.valueOf(16.0d).equals(sup0.values.get("attr:follow_range")),
+                "1.21.1 DefaultAttributes.SUPPLIERS holds Mob attributes");
+
+        // Idempotent re-call registers 0.
+        eq(0, ProxyEntityFactory.registerEntitiesModern(MC_1_21_1, sym21, cl, Collections.singletonList(wisp)).length,
+                "duplicate modern entity registration skipped");
+        eq(2, ProxyEntityFactory.registeredEntities().length, "registeredEntities snapshot size");
+        eq(2, ProxyEntityFactory.registeredEntityMap().size(), "registeredEntityMap snapshot size");
+        check(ProxyEntityFactory.registeredEntityMap().get(built0).equals(wisp), "registeredEntityMap entry matches");
+
+        // Reset clears state.
+        ProxyEntityFactory.resetForTest();
+        eq(0, ProxyEntityFactory.registeredEntities().length, "resetForTest clears entities");
+        eq(0, ProxyEntityFactory.registeredEntityMap().size(), "resetForTest clears entityMap");
+
+        // 26.1.2: ResourceKey build, non-final unmodifiable SUPPLIERS replacement, Attributes.*, fireImmune.
+        FakeBuiltInRegistries.reset();
+        FakeDefaultAttributesNonFinalImmutable.suppliers = Collections.<Object, Object>unmodifiableMap(
+                Collections.<Object, Object>singletonMap("vanilla:pig", "pig_attrs"));
+        SymbolTable sym26 = buildRegModernSymbols(
+                MC_26_1_2, FakeDefaultAttributesNonFinalImmutable.class, "suppliers", true, true);
+        RegisteredEntity[] reg26 = ProxyEntityFactory.registerEntitiesModern(
+                MC_26_1_2, sym26, cl, Collections.singletonList(wisp));
+        eq(1, reg26.length, "26.1.2 registered 1 entity");
+        check(reg26[0].attributesRegistered, "26.1.2 non-final immutable SUPPLIERS replaced");
+        FakeBuiltEntityType b26 = (FakeBuiltEntityType) reg26[0].entityType;
+        FakeResKey expectedKey = FakeResKey.make(FakeRegistries.ENTITY_TYPE, FakeResLoc.parseLoc("ember:cinder_wisp"));
+        eq(expectedKey, b26.buildArg, "26.1.2 build(ResourceKey) arg");
+        check(b26.fireImmune, "26.1.2 fireImmune applied");
+        check(FakeBuiltInRegistries.ENTITIES.entries().get(expectedKey) == b26,
+                "26.1.2 registered by ResourceKey");
+        check("pig_attrs".equals(FakeDefaultAttributesNonFinalImmutable.suppliers.get("vanilla:pig")),
+                "26.1.2 immutable SUPPLIERS replacement preserves existing entry");
+        FakeAttrSupplier sup26 = (FakeAttrSupplier) FakeDefaultAttributesNonFinalImmutable.suppliers.get(b26);
+        check(sup26 != null, "26.1.2 supplier inserted");
+        eq(Double.valueOf(16.0d), sup26.values.get(FakeAttributes.MAX_HEALTH), "26.1.2 MAX_HEALTH");
+        eq(Double.valueOf(0.35f), sup26.values.get(FakeAttributes.MOVEMENT_SPEED), "26.1.2 MOVEMENT_SPEED");
+        eq(Double.valueOf(3.0d), sup26.values.get(FakeAttributes.ATTACK_DAMAGE), "26.1.2 ATTACK_DAMAGE");
+        eq(Double.valueOf(2.0d), sup26.values.get(FakeAttributes.ARMOR), "26.1.2 ARMOR");
+
+        // 26.1.2 Registry.key() fallback when Registries.ENTITY_TYPE is absent (null).
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+        FakeResKey savedRegKey = FakeRegistries.ENTITY_TYPE;
+        try {
+            FakeRegistries.ENTITY_TYPE = null;
+            FakeDefaultAttributesMutable.SUPPLIERS.clear();
+            SymbolTable sym26Fallback = buildRegModernSymbols(
+                    MC_26_1_2, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, false);
+            // Supply registry key directly via FakeRegistryImpl.
+            FakeBuiltInRegistries.ENTITIES = new FakeRegistryImpl(savedRegKey);
+            RegisteredEntity[] regFb = ProxyEntityFactory.registerEntitiesModern(
+                    MC_26_1_2, sym26Fallback, cl, Collections.singletonList(fish));
+            eq(1, regFb.length, "26.1.2 Registry.key() fallback registers entity");
+        } finally {
+            FakeRegistries.ENTITY_TYPE = savedRegKey;
+            ProxyEntityFactory.resetForTest();
+        }
+    }
+
+    private static void testRegisterEntitiesFinalSuppliers() throws Exception {
+        if (javaFeatureVersion() < 24) {
+            testFinalSuppliersReplacementInline();
+            return;
+        }
+        String javaHome = System.getProperty("java.home");
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        Path javaBin = Paths.get(javaHome, "bin", os.contains("win") ? "java.exe" : "java");
+        check(Files.isRegularFile(javaBin), "java binary exists for final-suppliers subprocess check");
+        String cp = System.getProperty("java.class.path");
+        ProcessBuilder pb = new ProcessBuilder(
+                javaBin.toString(), "-ea", "-cp", cp, ProxyEntityFactoryTest.class.getName(), "--test-final-suppliers");
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        StringBuilder out = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                out.append(line).append('\n');
+            }
+        }
+        int exit = proc.waitFor();
+        check(exit == 0 && out.toString().contains("PASS_FINAL_SUPPLIERS"),
+                "final immutable SUPPLIERS subprocess passed (exit=" + exit + "): " + out);
+    }
+
+    private static void testFinalSuppliersReplacementInline() throws Exception {
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+        SymbolTable sym21 = buildRegModernSymbols(
+                MC_1_21_1, FakeDefaultAttributesFinalImmutable.class, "SUPPLIERS", false, false);
+        EntityDef wisp = new EntityDef(
+                0, "ember:final_wisp", 0L, 0, 0, 0.5f, 0.5f, 0.25f, 20.0f, 0.3f, 0.0f, 0.0f, 32, 1, 1, 0, 0);
+        RegisteredEntity[] reg = ProxyEntityFactory.registerEntitiesModern(
+                MC_1_21_1, sym21, ProxyEntityFactoryTest.class.getClassLoader(), Collections.singletonList(wisp));
+        eq(1, reg.length, "final immutable SUPPLIERS entity registered");
+        check(reg[0].attributesRegistered, "final immutable SUPPLIERS replaced via volatile write");
+        Field f = FakeDefaultAttributesFinalImmutable.class.getDeclaredField("SUPPLIERS");
+        f.setAccessible(true);
+        Map<?, ?> map = (Map<?, ?>) f.get(null);
+        check("cow_attrs".equals(map.get("vanilla:cow")), "final SUPPLIERS preserves existing vanilla entry");
+        check(map.containsKey(reg[0].entityType), "final SUPPLIERS contains registered entity");
+        ProxyEntityFactory.resetForTest();
+    }
+
+    private static int javaFeatureVersion() {
+        String spec = System.getProperty("java.specification.version", "8");
+        if (spec.startsWith("1.")) {
+            spec = spec.substring(2);
+        }
+        int dot = spec.indexOf('.');
+        if (dot >= 0) {
+            spec = spec.substring(0, dot);
+        }
+        return Integer.parseInt(spec);
+    }
+
+    private static void testRegisterNoopClientRenderersModern() throws Exception {
+        ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        ProxyEntityFactory.resetForTest();
+        FakeEntityRenderers.PROVIDERS.clear();
+
+        // Exact built-in 1.21.1 shape: EntityRendererProvider omitted, only Context + NoopRenderer + EntityRenderers mapped.
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_RENDERERS, internalName(FakeEntityRenderers.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
+                internalName(FakeNestedRendererProvider.Context.class));
+        addClass(e, ProxyEntityFactory.MOJANG_NOOP_RENDERER, internalName(FakeNestedNoopRenderer.class));
+        addField(e, ProxyEntityFactory.MOJANG_ENTITY_RENDERERS, "PROVIDERS", "PROVIDERS", "Ljava/util/Map;");
+        SymbolTable sym21 = SymbolTable.parse(buildMvmap(MC_1_21_1, e));
+
+        FakeEntityType t1 = new FakeEntityType("ember:a");
+        FakeEntityType t2 = new FakeEntityType("ember:b");
+        FakeEntityType existing = new FakeEntityType("ember:existing");
+        Object customProvider = new Object();
+        FakeEntityRenderers.PROVIDERS.put(existing, customProvider);
+
+        EntityDef def = new EntityDef(0, "ember:a", 0L, 0, 0, 1.0f, 1.0f, 0.5f, 10.0f, 0.2f, 0.0f, 0.0f, 16, 1, 0, 0, 0);
+        Map<Object, EntityDef> regMap = new LinkedHashMap<Object, EntityDef>();
+        regMap.put(t1, def);
+        regMap.put(t2, def);
+        regMap.put(existing, def);
+        regMap.put(null, def);
+
+        int added = ProxyEntityFactory.registerNoopClientRenderersModern(MC_1_21_1, sym21, cl, regMap);
+        eq(2, added, "2 new noop renderer providers registered");
+        check(FakeEntityRenderers.PROVIDERS.get(existing) == customProvider, "existing renderer not overwritten");
+        Object p1 = FakeEntityRenderers.PROVIDERS.get(t1);
+        check(p1 instanceof FakeNestedRendererProvider, "provider implements enclosing interface");
+        FakeNestedRendererProvider.Context ctx = new FakeNestedRendererProvider.Context("c");
+        check(((FakeNestedRendererProvider) p1).create(ctx) instanceof FakeNestedNoopRenderer,
+                "provider builds NoopRenderer");
+
+        // Re-running registers 0.
+        eq(0, ProxyEntityFactory.registerNoopClientRenderersModern(MC_1_21_1, sym21, cl, regMap),
+                "re-registering client renderers adds 0");
+        ProxyEntityFactory.resetForTest();
+    }
+
+    private static void testRegisterMobEffectsModern121And26() throws Exception {
+        ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+
+        // Pre-populate an existing vanilla/mod effect to verify skip without overwrite.
+        Object preExisting = new Object();
+        FakeBuiltInRegistries.EFFECTS.putEntry(FakeResLoc.parseLoc("ember:existing"), preExisting);
+
+        SymbolTable sym21 = buildRegModernSymbols(
+                MC_1_21_1, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, false);
+        EffectDef burn = new EffectDef(
+                0, "ember:ashen_burn", 0L, 0, 0, 0xDC1F3AFF, ProxyEntityFactory.EFF_HARMFUL, false, 20, 0);
+        EffectDef heal = new EffectDef(
+                1, "ember:flash_heal", 0L, 0, 0, 0x00FF88CC, ProxyEntityFactory.EFF_BENEFICIAL, true, 0, 0);
+        EffectDef dup = new EffectDef(
+                2, "ember:existing", 0L, 0, 0, 0x112233FF, ProxyEntityFactory.EFF_NEUTRAL, false, 10, 0);
+
+        Map<Integer, Object> map21 = ProxyEntityFactory.registerMobEffectsModern(
+                MC_1_21_1, sym21, cl, Arrays.asList(burn, heal, dup));
+        eq(2, map21.size(), "1.21.1 registered 2 new effects");
+        FakeMobEffect e0 = (FakeMobEffect) map21.get(Integer.valueOf(1000));
+        FakeMobEffect e1 = (FakeMobEffect) map21.get(Integer.valueOf(1001));
+        check(e0 != null && e0.category == FakeMobEffectCategory.HARMFUL && e0.colorRgb == 0x00DC1F3A,
+                "1.21.1 effect 1000 category and RGB color");
+        check(e1 != null && e1.category == FakeMobEffectCategory.BENEFICIAL && e1.colorRgb == 0x0000FF88,
+                "1.21.1 effect 1001 category and RGB color");
+        check(FakeBuiltInRegistries.EFFECTS.entries().get(FakeResLoc.parseLoc("ember:existing")) == preExisting,
+                "existing effect not overwritten");
+        check(ProxyEntityFactory.registeredEffect(1000) == e0, "registeredEffect(1000) lookup");
+        eq(2, ProxyEntityFactory.registeredEffects().length, "registeredEffects() size");
+        eq(2, ProxyEntityFactory.registeredEffectByWireId().size(), "registeredEffectByWireId() size");
+        final Map<Integer, Object> finalMap21 = map21;
+        expectThrows(UnsupportedOperationException.class, "returned effect map is unmodifiable", new Runnable() {
+            @Override
+            public void run() { finalMap21.put(Integer.valueOf(9999), new Object()); }
+        });
+
+        // 26.1.2 ResourceKey path
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+        SymbolTable sym26 = buildRegModernSymbols(
+                MC_26_1_2, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, true);
+        EffectDef neutral = new EffectDef(
+                0, "ember:calm", 0L, 0, 0, 0xAABBCCFF, ProxyEntityFactory.EFF_NEUTRAL, false, 40, 0);
+        Map<Integer, Object> map26 = ProxyEntityFactory.registerMobEffectsModern(
+                MC_26_1_2, sym26, cl, Collections.singletonList(neutral));
+        eq(1, map26.size(), "26.1.2 registered 1 effect");
+        FakeMobEffect e26 = (FakeMobEffect) map26.get(Integer.valueOf(1000));
+        check(e26 != null && e26.category == FakeMobEffectCategory.NEUTRAL && e26.colorRgb == 0x00AABBCC,
+                "26.1.2 effect 1000 category and RGB");
+        ProxyEntityFactory.resetForTest();
+    }
+
+    private static SymbolTable buildRegLegacy17Symbols(boolean includePotions, boolean includeEnchants, boolean includeRender)
+            throws IOException {
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_LIVING_17, internalName(FakeEntityLiving17.class));
+        addClass(e, ProxyEntityFactory.MOJANG_WORLD_17, internalName(FakeWorld17.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_LIST_17, internalName(FakeEntityList17.class));
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_LIST_17, "addMapping",
+                "(Ljava/lang/Class;Ljava/lang/String;I)V", "add", "");
+        if (includePotions) {
+            addClass(e, ProxyEntityFactory.MOJANG_POTION_17, internalName(FakeSelfInsertingPotion17.class));
+            addField(e, ProxyEntityFactory.MOJANG_POTION_17, "potionTypes", "TYPES", "");
+        }
+        if (includeEnchants) {
+            addClass(e, ProxyEntityFactory.MOJANG_ENCHANTMENT_17, internalName(FakeSelfInsertingEnchant17.class));
+            addClass(e, ProxyEntityFactory.MOJANG_ENUM_ENCHANTMENT_TYPE_17, internalName(FakeFullEnchantType17.class));
+            addField(e, ProxyEntityFactory.MOJANG_ENCHANTMENT_17, "enchantmentsList", "LIST", "");
+        }
+        if (includeRender) {
+            addClass(e, ProxyEntityFactory.MOJANG_RENDER_MANAGER_17, internalName(FakeRenderManager17.class));
+            addClass(e, ProxyEntityFactory.MOJANG_RENDER_17, internalName(FakeRender17.class));
+            addClass(e, ProxyEntityFactory.MOJANG_ENTITY_17, internalName(FakeEntity17.class));
+            addClass(e, ProxyEntityFactory.MOJANG_RESOURCE_LOC_17, internalName(FakeResourceLocation17.class));
+            addField(e, ProxyEntityFactory.MOJANG_RENDER_MANAGER_17, "instance", "instance", "");
+            addField(e, ProxyEntityFactory.MOJANG_RENDER_MANAGER_17, "entityRenderMap", "renderMap", "Ljava/util/Map;");
+            addMethod(e, ProxyEntityFactory.MOJANG_RENDER_17, "doRender",
+                    "(L" + ProxyEntityFactory.MOJANG_ENTITY_17 + ";DDDFF)V",
+                    "renderEntity",
+                    "(L" + internalName(FakeEntity17.class) + ";DDDFF)V");
+            addMethod(e, ProxyEntityFactory.MOJANG_RENDER_17, "getEntityTexture",
+                    "(L" + ProxyEntityFactory.MOJANG_ENTITY_17 + ";)L"
+                            + ProxyEntityFactory.MOJANG_RESOURCE_LOC_17 + ";",
+                    "entityTex",
+                    "(L" + internalName(FakeEntity17.class) + ";)L"
+                            + internalName(FakeResourceLocation17.class) + ";");
+        }
+        return SymbolTable.parse(buildMvmap(MC_1_7_10, e));
+    }
+
+    private static void testRegisterLegacy17AndSlotSkipping() throws Exception {
+        ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        ProxyEntityFactory.resetForTest();
+        FakeEntityList17.reset();
+        FakeSelfInsertingPotion17.reset();
+        FakeSelfInsertingEnchant17.reset();
+        FakeRenderManager17.instance = null;
+
+        // Pre-occupy EntityList ID 201, name "ember:taken", Potion slots 24 & 26, Enchant slots 100 & 101.
+        FakeEntityList17.byId.put(Integer.valueOf(201), FakeEntityLiving17.class);
+        FakeEntityList17.byName.put("ember:taken", Integer.valueOf(201));
+        FakeSelfInsertingPotion17 occP24 = new FakeSelfInsertingPotion17(24, false, 1);
+        FakeSelfInsertingPotion17 occP26 = new FakeSelfInsertingPotion17(26, false, 2);
+        FakeSelfInsertingEnchant17 occE100 = new FakeSelfInsertingEnchant17(100, 1, FakeFullEnchantType17.all);
+        FakeSelfInsertingEnchant17 occE101 = new FakeSelfInsertingEnchant17(101, 1, FakeFullEnchantType17.all);
+
+        List<EntityDef> ents = Arrays.asList(
+                new EntityDef(0, "ember:wisp_a", 0L, 0, 0, 0.5f, 0.5f, 0.25f, 10.0f, 0.3f, 0.0f, 0.0f, 32, 2, 1, 0, 0),
+                new EntityDef(1, "ember:taken", 0L, 0, 0, 0.5f, 0.5f, 0.25f, 10.0f, 0.3f, 0.0f, 0.0f, 32, 2, 1, 0, 0),
+                new EntityDef(0, "ember:wisp_b", 0L, 0, 0, 0.5f, 0.5f, 0.25f, 10.0f, 0.3f, 0.0f, 0.0f, 32, 2, 1, 0, 0));
+        List<EffectDef> effs = Arrays.asList(
+                new EffectDef(0, "ember:burn", 0L, 0, 0, 0xFF0000FF, ProxyEntityFactory.EFF_HARMFUL, false, 20, 0),
+                new EffectDef(1, "ember:regen", 0L, 0, 0, 0x00FF00FF, ProxyEntityFactory.EFF_BENEFICIAL, false, 20, 0));
+        List<EnchantmentDef> enchs = Arrays.asList(
+                new EnchantmentDef(0, "ember:flame_edge", 0L, 0, 0, 1, 3, 5, 10, 5, 30, 5, 2,
+                        ProxyEntityFactory.TOOL_SWORD, 0, 0),
+                new EnchantmentDef(1, "ember:tunnel", 0L, 0, 0, 1, 2, 9999, 10, 5, 30, 5, 2,
+                        ProxyEntityFactory.TOOL_PICKAXE, 0, 0),
+                new EnchantmentDef(2, "ember:multi", 0L, 0, 0, 1, 1, 0, 10, 5, 30, 5, 2,
+                        ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_PICKAXE, 0, 0));
+
+        SymbolTable sym17 = buildRegLegacy17Symbols(true, true, true);
+        Legacy17Registration reg = ProxyEntityFactory.registerLegacy17(sym17, cl, ents, effs, enchs);
+        eq(2, reg.entityCount, "1.7.10 registered 2 entities (skipped duplicate name)");
+        eq(2, reg.effectCount, "1.7.10 registered 2 potions");
+        eq(3, reg.enchantmentCount, "1.7.10 registered 3 enchantments");
+        eq(7, reg.totalCount(), "1.7.10 total count");
+
+        RegisteredEntity[] re = reg.entities();
+        eq(202, re[0].legacyId, "1.7.10 entity 0 skipped occupied 201 -> 202");
+        eq(203, re[1].legacyId, "1.7.10 entity 1 -> 203");
+        check(re[0].proxyClass != re[1].proxyClass, "1.7.10 distinct proxy classes even with duplicate defId");
+        Object m0 = re[0].proxyClass.getConstructor(FakeWorld17.class).newInstance(new FakeWorld17("overworld"));
+        check(m0 instanceof FakeEntityLiving17, "1.7.10 proxy mob instantiable with World");
+
+        RegisteredEffect[] rf = reg.effects();
+        eq(25, rf[0].legacySlot, "potion 0 skipped occupied 24 -> 25");
+        eq(27, rf[1].legacySlot, "potion 1 skipped occupied 26 -> 27");
+        check(FakeSelfInsertingPotion17.TYPES[24] == occP24, "occupied potion slot 24 preserved");
+        check(FakeSelfInsertingPotion17.TYPES[26] == occP26, "occupied potion slot 26 preserved");
+        check(FakeSelfInsertingPotion17.TYPES[25] == rf[0].effect, "potion 0 installed at slot 25");
+        eq(0x00FF0000, ((FakeSelfInsertingPotion17) rf[0].effect).color, "potion 0 RGB color");
+
+        RegisteredEnchantment[] rn = reg.enchantments();
+        eq(102, rn[0].legacySlot, "enchant 0 skipped occupied 100..101 -> 102");
+        eq(103, rn[1].legacySlot, "enchant 1 -> 103");
+        eq(104, rn[2].legacySlot, "enchant 2 -> 104");
+        check(FakeSelfInsertingEnchant17.LIST[100] == occE100, "occupied enchant slot 100 preserved");
+        check(FakeSelfInsertingEnchant17.LIST[101] == occE101, "occupied enchant slot 101 preserved");
+        eq(FakeFullEnchantType17.weapon, ((FakeSelfInsertingEnchant17) rn[0].enchantment).type, "sword -> weapon");
+        eq(FakeFullEnchantType17.digger, ((FakeSelfInsertingEnchant17) rn[1].enchantment).type, "pickaxe -> digger");
+        eq(1024, ((FakeSelfInsertingEnchant17) rn[1].enchantment).weight, "weight clamped to 1024");
+        eq(FakeFullEnchantType17.breakable, ((FakeSelfInsertingEnchant17) rn[2].enchantment).type, "mixed -> breakable");
+        eq(1, ((FakeSelfInsertingEnchant17) rn[2].enchantment).weight, "weight clamped to 1");
+
+        // 1.7.10 client noop renderer registration
+        eq(0, ProxyEntityFactory.registerNoopClientRenderers17(sym17, cl, Arrays.asList(re)),
+                "null RenderManager.instance returns 0");
+        FakeRenderManager17.instance = new FakeRenderManager17();
+        eq(2, ProxyEntityFactory.registerNoopClientRenderers17(sym17, cl, Arrays.asList(re)),
+                "2 legacy noop renderers registered");
+        eq(0, ProxyEntityFactory.registerNoopClientRenderers17(sym17, cl, Arrays.asList(re)),
+                "duplicate legacy noop renderers returns 0");
+        check(FakeRenderManager17.instance.renderMap.get(re[0].proxyClass) instanceof FakeRender17,
+                "renderMap maps proxyClass to FakeRender17");
+
+        // Full potion slots (24..31) stop cleanly without throwing or overwriting vanilla slots.
+        for (int s = 24; s <= 31; s++) {
+            if (FakeSelfInsertingPotion17.TYPES[s] == null) {
+                new FakeSelfInsertingPotion17(s, false, s);
+            }
+        }
+        Legacy17Registration fullPot = ProxyEntityFactory.registerLegacy17(
+                sym17, cl, null,
+                Collections.singletonList(new EffectDef(9, "ember:overflow", 0L, 0, 0, 0x112233FF, 0, false, 1, 0)),
+                null);
+        eq(0, fullPot.effectCount, "full potion slots 24..31 return 0 without throwing");
+
+        // Full enchantment slots (100..255) stop cleanly without throwing.
+        for (int s = 100; s <= 255; s++) {
+            if (FakeSelfInsertingEnchant17.LIST[s] == null) {
+                new FakeSelfInsertingEnchant17(s, 1, FakeFullEnchantType17.all);
+            }
+        }
+        Legacy17Registration fullEnch = ProxyEntityFactory.registerLegacy17(
+                sym17, cl, null, null,
+                Collections.singletonList(new EnchantmentDef(9, "ember:overflow", 0L, 0, 0, 1, 1, 1, 1, 1, 2, 2, 1, 1, 0, 0)));
+        eq(0, fullEnch.enchantmentCount, "full enchantment slots 100..255 return 0 without throwing");
+        ProxyEntityFactory.resetForTest();
+    }
+
+    private static void testRegistrationMissingSymbolsFailClosed() throws Exception {
+        ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        ProxyEntityFactory.resetForTest();
+        SymbolTable empty21 = SymbolTable.parse(buildMvmap(MC_1_21_1, Collections.<RawEntry>emptyList()));
+        SymbolTable id26 = SymbolTable.identity(MC_26_1_2);
+        SymbolTable empty17 = SymbolTable.parse(buildMvmap(MC_1_7_10, Collections.<RawEntry>emptyList()));
+
+        EntityDef ed = new EntityDef(0, "ember:x", 0L, 0, 0, 1.0f, 1.0f, 0.5f, 10.0f, 0.2f, 0.0f, 0.0f, 16, 1, 0, 0, 0);
+        EffectDef fd = new EffectDef(0, "ember:y", 0L, 0, 0, 0xFFFFFF00, 0, false, 10, 0);
+        EnchantmentDef nd = new EnchantmentDef(0, "ember:z", 0L, 0, 0, 1, 1, 1, 1, 1, 2, 2, 1, 1, 0, 0);
+        Map<Object, EntityDef> oneMap = Collections.<Object, EntityDef>singletonMap(new Object(), ed);
+
+        // Null / empty symbol tables return 0/empty without throwing.
+        eq(0, ProxyEntityFactory.registerEntitiesModern(MC_1_21_1, null, cl, Collections.singletonList(ed)).length,
+                "null sym entities -> 0");
+        eq(0, ProxyEntityFactory.registerEntitiesModern(MC_1_21_1, empty21, cl, Collections.singletonList(ed)).length,
+                "empty 1.21.1 sym entities -> 0");
+        eq(0, ProxyEntityFactory.registerEntitiesModern(MC_26_1_2, id26, cl, Collections.singletonList(ed)).length,
+                "unloadable 26.1.2 identity sym entities -> 0");
+        eq(0, ProxyEntityFactory.registerNoopClientRenderersModern(MC_1_21_1, null, cl, oneMap),
+                "null sym renderers -> 0");
+        eq(0, ProxyEntityFactory.registerNoopClientRenderersModern(MC_1_21_1, empty21, cl, oneMap),
+                "empty 1.21.1 sym renderers -> 0");
+        eq(0, ProxyEntityFactory.registerNoopClientRenderersModern(MC_26_1_2, id26, cl, oneMap),
+                "unloadable 26.1.2 sym renderers -> 0");
+        eq(0, ProxyEntityFactory.registerMobEffectsModern(MC_1_21_1, null, cl, Collections.singletonList(fd)).size(),
+                "null sym effects -> 0");
+        eq(0, ProxyEntityFactory.registerMobEffectsModern(MC_1_21_1, empty21, cl, Collections.singletonList(fd)).size(),
+                "empty 1.21.1 sym effects -> 0");
+        eq(0, ProxyEntityFactory.registerMobEffectsModern(MC_26_1_2, id26, cl, Collections.singletonList(fd)).size(),
+                "unloadable 26.1.2 sym effects -> 0");
+        eq(0, ProxyEntityFactory.registerLegacy17(null, cl, Collections.singletonList(ed),
+                Collections.singletonList(fd), Collections.singletonList(nd)).totalCount(),
+                "null sym legacy17 -> 0");
+        eq(0, ProxyEntityFactory.registerLegacy17(empty17, cl, Collections.singletonList(ed),
+                Collections.singletonList(fd), Collections.singletonList(nd)).totalCount(),
+                "empty 1.7.10 sym legacy17 -> 0");
+        check(!ProxyEntityFactory.registrationDiagnostics().isEmpty(), "diagnostics recorded on fail-closed calls");
+
+        // Partial 1.21.1 table missing DefaultAttributes leaves BuiltInRegistries untouched.
+        FakeBuiltInRegistries.reset();
+        List<RawEntry> partial = new ArrayList<RawEntry>();
+        addClass(partial, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMob.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_ENTITY_TYPE_FACTORY, internalName(FakeEntityFactory.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_MOB_CATEGORY, internalName(FakeMobCategory.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_LEVEL, internalName(FakeLevel.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_REGISTRY, internalName(FakeRegistry.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, internalName(FakeBuiltInRegistries.class));
+        addClass(partial, ProxyEntityFactory.MOJANG_RESOURCE_LOCATION, internalName(FakeResLoc.class));
+        SymbolTable symPartial = SymbolTable.parse(buildMvmap(MC_1_21_1, partial));
+        eq(0, ProxyEntityFactory.registerEntitiesModern(MC_1_21_1, symPartial, cl, Collections.singletonList(ed)).length,
+                "partial 1.21.1 sym missing DefaultAttributes -> 0");
+        eq(0, FakeBuiltInRegistries.ENTITIES.entries().size(), "BuiltInRegistries untouched when failing closed");
+
+        // Partial 1.7.10 table: EntityList mapped, Potion & Enchantment missing -> only entities register.
+        ProxyEntityFactory.resetForTest();
+        FakeEntityList17.reset();
+        SymbolTable sym17EntOnly = buildRegLegacy17Symbols(false, false, false);
+        Legacy17Registration partial17 = ProxyEntityFactory.registerLegacy17(
+                sym17EntOnly, cl,
+                Collections.singletonList(ed), Collections.singletonList(fd), Collections.singletonList(nd));
+        eq(1, partial17.entityCount, "partial 1.7.10 registers entity");
+        eq(0, partial17.effectCount, "partial 1.7.10 skips missing Potion");
+        eq(0, partial17.enchantmentCount, "partial 1.7.10 skips missing Enchantment");
+
+        // Invalid version code for modern helpers throws IllegalArgumentException.
+        expectThrows(IllegalArgumentException.class, "1.7.10 rejected for registerEntitiesModern", new Runnable() {
+            @Override
+            public void run() { ProxyEntityFactory.registerEntitiesModern(MC_1_7_10, null, null, null); }
+        });
+        expectThrows(IllegalArgumentException.class, "1.7.10 rejected for registerMobEffectsModern", new Runnable() {
+            @Override
+            public void run() { ProxyEntityFactory.registerMobEffectsModern(MC_1_7_10, null, null, null); }
+        });
+        expectThrows(IllegalArgumentException.class, "1.7.10 rejected for registerNoopClientRenderersModern", new Runnable() {
+            @Override
+            public void run() { ProxyEntityFactory.registerNoopClientRenderersModern(MC_1_7_10, null, null, null); }
+        });
+
+        ProxyEntityFactory.resetForTest();
+        eq(0, ProxyEntityFactory.registrationDiagnostics().size(), "resetForTest clears diagnostics");
+    }
+
     private static SymbolTable buildModernSymbols(int mcCode) throws IOException {
         List<RawEntry> entries = new ArrayList<RawEntry>();
         addClass(entries, ProxyEntityFactory.MOJANG_MOB, internalName(FakeMob.class));
@@ -880,6 +1982,10 @@ public final class ProxyEntityFactoryTest {
 
     private static void addClass(List<RawEntry> out, String mojang, String mapped) {
         out.add(new RawEntry("C\t" + mojang, mapped, "", SymbolTable.KIND_CLASS));
+    }
+
+    private static void addField(List<RawEntry> out, String owner, String mojang, String mapped, String mappedDesc) {
+        out.add(new RawEntry("F\t" + owner + "\t" + mojang, mapped, mappedDesc, SymbolTable.KIND_FIELD));
     }
 
     private static void addMethod(
@@ -1266,6 +2372,9 @@ public final class ProxyEntityFactoryTest {
             if (c == '[') return parseArray();
             if (c == '"') return parseString();
             if (c == '-' || (c >= '0' && c <= '9')) return parseLong();
+            if (s.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+            if (s.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+            if (s.startsWith("null", pos)) { pos += 4; return null; }
             throw new AssertionError("unexpected JSON char '" + c + "' at " + pos);
         }
 
