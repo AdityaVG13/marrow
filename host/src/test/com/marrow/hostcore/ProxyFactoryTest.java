@@ -1816,10 +1816,22 @@ public final class ProxyFactoryTest {
     }
 
     public static final class SharedPayloadBuf {
-        public int readableBytes() { return 0; }
-        public void readBytes(byte[] dst) {}
-        public void writeBytes(byte[] src) {}
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        private byte[] readable = new byte[0];
+        private int pos;
+
+        public int readableBytes() { return readable.length - pos; }
+        public void readBytes(byte[] dst) {
+            System.arraycopy(readable, pos, dst, 0, dst.length);
+            pos += dst.length;
+        }
+        public void writeBytes(byte[] src) {
+            out.write(src, 0, src.length);
+            readable = out.toByteArray();
+        }
     }
+
+    private static volatile Object loaderKeepAlive;
 
     private static final class DisposablePayloadLoader extends ClassLoader {
         private final String bufBinaryName;
@@ -2000,6 +2012,222 @@ public final class ProxyFactoryTest {
         return new DisposablePayloadRefs(empty, SharedPayloadBuf.class, first);
     }
 
+    private static void awaitUnanchoredPayloadCollected(WeakReference<?> ref, int expectedEntries) {
+        for (int i = 0; i < 120; i++) {
+            if (ref.get() == null
+                    && MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class) == expectedEntries) {
+                return;
+            }
+            pulseGc(1, 15L);
+        }
+    }
+
+    private static void awaitLoaderCollected(WeakReference<ClassLoader> loaderRef) {
+        for (int i = 0; i < 120; i++) {
+            if (loaderRef.get() == null
+                    && MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class) == 0
+                    && !MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class)) {
+                return;
+            }
+            pulseGc(1, 15L);
+        }
+    }
+
+    private static void assertRoundTrip(
+            ClassLoader expectedParent, SharedPayloadType token, byte[] sample,
+            SharedStreamCodec codec, Object payload, String label) {
+        check(codec.getClass().getClassLoader().getParent() == expectedParent,
+                label + ": recreated codec loader parents live EmptyChildLoader");
+        check(payload.getClass().getClassLoader() == codec.getClass().getClassLoader(),
+                label + ": payload and codec share recreated PayloadClassLoader");
+        check(((SharedPayloadIface) payload).type() == token, label + ": payload.type() identity");
+        check(MarrowPayloadFactory.extractType(payload) == token, label + ": extractType identity");
+        check(Arrays.equals(sample, MarrowPayloadFactory.extractData(payload)), label + ": extractData bytes");
+
+        SharedPayloadBuf buf = new SharedPayloadBuf();
+        codec.encode(buf, payload);
+        eq(sample.length, buf.readableBytes(), label + ": encoded byte count");
+        Object decoded = codec.decode(buf);
+        eq(0, buf.readableBytes(), label + ": buffer fully drained");
+        check(decoded.getClass() == payload.getClass(), label + ": decoded class matches payload class");
+        check(((SharedPayloadIface) decoded).type() == token, label + ": decoded.type() identity");
+        check(MarrowPayloadFactory.extractType(decoded) == token, label + ": decoded extractType identity");
+        check(Arrays.equals(sample, MarrowPayloadFactory.extractData(decoded)), label + ": decoded extractData bytes");
+    }
+
+    private static WeakReference<ClassLoader> verifyRecreatedCodecFirst(
+            EmptyChildLoader empty, SharedPayloadType token, byte[] sample) {
+        SharedStreamCodec codec = (SharedStreamCodec) MarrowPayloadFactory.newCodec(token);
+        Object payload = MarrowPayloadFactory.newPayload(token, sample);
+        assertRoundTrip(empty, token, sample, codec, payload, "codec-first");
+        eq(1, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                "recreated entry cached while codec is live");
+        eq(1, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                "recreated bucket cached while codec is live");
+        check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                "latest set after codec-first recreation");
+        return new WeakReference<ClassLoader>(codec.getClass().getClassLoader());
+    }
+
+    private static DisposablePayloadRefs verifyRecreatedPayloadFirst(
+            EmptyChildLoader empty, String sharedBufName, SharedPayloadType token, byte[] sample) {
+        Object payload = MarrowPayloadFactory.newPayload(token, sample);
+        SharedStreamCodec codec = (SharedStreamCodec) MarrowPayloadFactory.newCodec(token);
+        assertRoundTrip(empty, token, sample, codec, payload, "payload-first");
+        PayloadClasses cached = defineSharedPayload(empty, sharedBufName);
+        check(cached.payloadClass == payload.getClass(),
+                "definePayloadClasses hits entry recreated by newPayload");
+        check(cached.codecClass == codec.getClass(),
+                "definePayloadClasses codecClass matches entry recreated by newPayload");
+        eq(1, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                "recreated payload-first entry count is 1");
+        return new DisposablePayloadRefs(empty, SharedPayloadBuf.class, cached);
+    }
+
+    private static DisposablePayloadRefs exerciseLiveEmptyChildLoaderAndDrop() {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        String sharedBufName = SharedPayloadBuf.class.getName().replace('.', '/');
+        EmptyChildLoader empty = new EmptyChildLoader(parent);
+        loaderKeepAlive = empty;
+        try {
+            WeakReference<PayloadClasses> pcRef = defineAndDropPayloadRef(empty, sharedBufName);
+            awaitUnanchoredPayloadCollected(pcRef, 0);
+            check(pcRef.get() == null, "unanchored PayloadClasses collected while EmptyChildLoader stays live");
+            check(empty.getParent() == parent, "EmptyChildLoader remains strongly reachable");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "byKey entry count drops to 0 after unanchored PayloadClasses GC");
+            eq(0, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                    "byKey bucket count drops to 0 after unanchored PayloadClasses GC");
+            check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "latest recipe remains registered while EmptyChildLoader stays live");
+
+            SharedPayloadType token = new SharedPayloadType();
+            byte[] sampleA = new byte[] { 0, 1, 42, -1, 127, -128 };
+            WeakReference<ClassLoader> recreatedLoaderRef = verifyRecreatedCodecFirst(empty, token, sampleA);
+
+            awaitUnanchoredPayloadCollected(recreatedLoaderRef, 0);
+            check(recreatedLoaderRef.get() == null,
+                    "recreated PayloadClassLoader collected once codec and payload are dropped");
+            check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "latest recipe survives repeated unanchored GC while EmptyChildLoader stays live");
+
+            byte[] sampleB = new byte[] { 9, 8, 7, 6 };
+            return verifyRecreatedPayloadFirst(empty, sharedBufName, token, sampleB);
+        } finally {
+            loaderKeepAlive = null;
+        }
+    }
+
+    private static WeakReference<ClassLoader> exerciseRecipeOnlyEmptyChildDrop() {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        String sharedBufName = SharedPayloadBuf.class.getName().replace('.', '/');
+        EmptyChildLoader empty = new EmptyChildLoader(parent);
+        loaderKeepAlive = empty;
+        try {
+            WeakReference<PayloadClasses> pcRef = defineAndDropPayloadRef(empty, sharedBufName);
+            awaitUnanchoredPayloadCollected(pcRef, 0);
+            check(pcRef.get() == null, "recipe-only test: unanchored PayloadClasses collected");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "recipe-only test: byKey entry count is 0 before loader drop");
+            check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "recipe-only test: latest recipe retained before loader drop");
+            return new WeakReference<ClassLoader>(empty);
+        } finally {
+            loaderKeepAlive = null;
+        }
+    }
+
+    private static WeakReference<PayloadClasses> defineCachedUnanchoredAndSwitch(
+            EmptyChildLoader empty, String sharedBufName, DisposablePayloadLoader other, String otherBufName) {
+        PayloadClasses emptyPc = defineSharedPayload(empty, sharedBufName);
+        PayloadClasses otherPc = defineSharedPayload(other, otherBufName);
+        check(otherPc != emptyPc, "distinct loader takes latest before cache-hit switch back");
+        PayloadClasses emptyAgain = defineSharedPayload(empty, sharedBufName);
+        check(emptyAgain == emptyPc, "cache hit returns retained unanchored PayloadClasses");
+        return new WeakReference<PayloadClasses>(emptyPc);
+    }
+
+    private static WeakReference<ClassLoader> exerciseCacheHitRestoreAndCrossLoaderExtract(
+            String otherBufName) {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        String sharedBufName = SharedPayloadBuf.class.getName().replace('.', '/');
+        EmptyChildLoader empty = new EmptyChildLoader(parent);
+        DisposablePayloadLoader other = new DisposablePayloadLoader(parent, otherBufName);
+        SharedPayloadType token = new SharedPayloadType();
+        byte[] priorBytes = new byte[] { 11, 22, 33 };
+        loaderKeepAlive = empty;
+        try {
+            defineSharedPayload(other, otherBufName);
+            Object priorPayload = MarrowPayloadFactory.newPayload(token, priorBytes);
+            WeakReference<PayloadClasses> emptyPcRef =
+                    defineCachedUnanchoredAndSwitch(empty, sharedBufName, other, otherBufName);
+
+            awaitUnanchoredPayloadCollected(emptyPcRef, 1);
+            check(emptyPcRef.get() == null, "unanchored PayloadClasses collected after cache-hit switch back");
+            check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "cache hit restored unanchored recipe as latest");
+
+            byte[] nextBytes = new byte[] { 44, 55 };
+            Object recreatedPayload = MarrowPayloadFactory.newPayload(token, nextBytes);
+            check(recreatedPayload.getClass().getClassLoader().getParent() == empty,
+                    "recreated payload after cache-hit switch uses EmptyChildLoader");
+            check(recreatedPayload.getClass() != priorPayload.getClass(),
+                    "recreated payload class differs from prior loader payload class");
+            check(Arrays.equals(nextBytes, MarrowPayloadFactory.extractData(recreatedPayload)),
+                    "extractData reads recreated payload bytes");
+            check(Arrays.equals(priorBytes, MarrowPayloadFactory.extractData(priorPayload)),
+                    "extractData still reads prior loader payload bytes after recreation");
+            check(MarrowPayloadFactory.extractType(priorPayload) == token,
+                    "extractType still reads prior loader payload type after recreation");
+            return new WeakReference<ClassLoader>(empty);
+        } finally {
+            loaderKeepAlive = null;
+        }
+    }
+
+    private static WeakReference<ClassLoader> exerciseAnchoredSupersedesUnanchored(String bufName)
+            throws Exception {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        String sharedBufName = SharedPayloadBuf.class.getName().replace('.', '/');
+        EmptyChildLoader staleEmpty = new EmptyChildLoader(parent);
+        loaderKeepAlive = staleEmpty;
+        try {
+            WeakReference<PayloadClasses> pcRef = defineAndDropPayloadRef(staleEmpty, sharedBufName);
+            awaitUnanchoredPayloadCollected(pcRef, 0);
+            check(pcRef.get() == null, "superseded unanchored PayloadClasses collected");
+            check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "unanchored recipe active before anchored replacement");
+
+            DisposablePayloadRefs anchoredRefs = exerciseAndDropDisposableLoader(bufName);
+            awaitClearedAndCount(anchoredRefs, 0, true);
+            check(anchoredRefs.allCleared(), "superseding anchored loader collected");
+            check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "retiring superseding anchored loader does not resurrect stale unanchored recipe");
+            assertStaticLookupThrows();
+            return new WeakReference<ClassLoader>(staleEmpty);
+        } finally {
+            loaderKeepAlive = null;
+        }
+    }
+
+    private static void assertStaticLookupThrows() {
+        boolean payloadThrew = false;
+        try {
+            MarrowPayloadFactory.newPayload(new SharedPayloadType(), new byte[0]);
+        } catch (IllegalStateException expected) {
+            payloadThrew = true;
+        }
+        check(payloadThrew, "newPayload throws IllegalStateException when no latest registration is active");
+
+        boolean codecThrew = false;
+        try {
+            MarrowPayloadFactory.newCodec(new SharedPayloadType());
+        } catch (IllegalStateException expected) {
+            codecThrew = true;
+        }
+        check(codecThrew, "newCodec throws IllegalStateException when no latest registration is active");
+    }
+
     private static DisposablePayloadRefs exerciseCrossBucketLoader(
             String bufInternalName, int expectedEntries, int expectedBuckets) throws Exception {
         ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
@@ -2134,7 +2362,56 @@ public final class ProxyFactoryTest {
             check(parentPc.payloadClass.isInstance(
                             MarrowPayloadFactory.newPayload(new SharedPayloadType(), new byte[] { 7 })),
                     "parent-loader newPayload remains usable after GC");
+
+            // 6. Live EmptyChildLoader recreates unanchored registration after PayloadClasses GC,
+            // then collects and evicts to 0 once dropped.
+            MarrowPayloadFactory.clearForTest(SharedPayloadType.class, SharedPayloadBuf.class);
+            DisposablePayloadRefs liveEmptyRefs = exerciseLiveEmptyChildLoaderAndDrop();
+            awaitClearedAndCount(liveEmptyRefs, 0, false);
+            awaitLoaderCollected(liveEmptyRefs.loaderRef);
+            check(liveEmptyRefs.loaderRef.get() == null, "live EmptyChildLoader collected after drop");
+            check(liveEmptyRefs.pcRef.get() == null, "recreated PayloadClasses collected after drop");
+            check(liveEmptyRefs.definingLoaderRef.get() == null,
+                    "recreated PayloadClassLoader collected after drop");
+            check(liveEmptyRefs.payloadClassRef.get() == null,
+                    "recreated generated payloadClass collected after drop");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "entry count drops to 0 after EmptyChildLoader drop");
+            eq(0, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                    "bucket count drops to 0 after EmptyChildLoader drop");
+            check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "latest cleared after EmptyChildLoader drop");
+            assertStaticLookupThrows();
+
+            // 7. Dropping EmptyChildLoader while only its unanchored recipe remains clears latest.
+            WeakReference<ClassLoader> recipeOnlyLoaderRef = exerciseRecipeOnlyEmptyChildDrop();
+            awaitLoaderCollected(recipeOnlyLoaderRef);
+            check(recipeOnlyLoaderRef.get() == null, "recipe-only EmptyChildLoader collected");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "recipe-only drop leaves 0 entries");
+            eq(0, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                    "recipe-only drop leaves 0 buckets");
+            check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "recipe-only drop clears latest");
+            assertStaticLookupThrows();
+
+            // 8. Cache hit restores unanchored recipe, and extractData handles payloads from prior loaders.
+            WeakReference<ClassLoader> restoredLoaderRef =
+                    exerciseCacheHitRestoreAndCrossLoaderExtract("com/marrow/test/DisposablePayloadBufC");
+            awaitLoaderCollected(restoredLoaderRef);
+            check(restoredLoaderRef.get() == null, "cache-hit restored EmptyChildLoader collected");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "cache-hit restore test leaves 0 entries");
+            check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "cache-hit restore test clears latest");
+
+            // 9. Anchored registration clears prior unanchored recipe when it retires.
+            WeakReference<ClassLoader> supersededLoaderRef =
+                    exerciseAnchoredSupersedesUnanchored("com/marrow/test/DisposablePayloadBufD");
+            awaitLoaderCollected(supersededLoaderRef);
+            check(supersededLoaderRef.get() == null, "superseded EmptyChildLoader collected");
         } finally {
+            loaderKeepAlive = null;
             MarrowPayloadFactory.clearForTest(SharedPayloadType.class, SharedPayloadBuf.class);
         }
     }

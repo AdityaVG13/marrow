@@ -201,20 +201,29 @@ public final class MarrowPayloadFactory {
             String readableBytesName,
             String readBytesName,
             String writeBytesName) {
-        String pIface = requireInternalName(payloadIfaceInternal, "payloadIfaceInternal");
-        String tClass = requireInternalName(typeClassInternal, "typeClassInternal");
-        String cIface = requireInternalName(streamCodecIfaceInternal, "streamCodecIfaceInternal");
-        String bClass = requireInternalName(bufClassInternal, "bufClassInternal");
-        String mType = requireIdentifier(typeMethodName, "typeMethodName");
-        String mDecode = requireIdentifier(decodeMethodName, "decodeMethodName");
-        String mEncode = requireIdentifier(encodeMethodName, "encodeMethodName");
-        String mReadable = requireIdentifier(readableBytesName, "readableBytesName");
-        String mRead = requireIdentifier(readBytesName, "readBytesName");
-        String mWrite = requireIdentifier(writeBytesName, "writeBytesName");
+        ContractDescriptor contract = new ContractDescriptor(
+                requireInternalName(payloadIfaceInternal, "payloadIfaceInternal"),
+                requireInternalName(typeClassInternal, "typeClassInternal"),
+                requireInternalName(streamCodecIfaceInternal, "streamCodecIfaceInternal"),
+                requireInternalName(bufClassInternal, "bufClassInternal"),
+                requireIdentifier(typeMethodName, "typeMethodName"),
+                requireIdentifier(decodeMethodName, "decodeMethodName"),
+                requireIdentifier(encodeMethodName, "encodeMethodName"),
+                requireIdentifier(readableBytesName, "readableBytesName"),
+                requireIdentifier(readBytesName, "readBytesName"),
+                requireIdentifier(writeBytesName, "writeBytesName"));
 
         ClassLoader factoryLoader = MarrowPayloadFactory.class.getClassLoader();
         ClassLoader effectiveParent = loader != null ? loader : factoryLoader;
+        ResolvedContract resolved = resolveContract(effectiveParent, contract);
 
+        TypeRegistry registry = REGISTRY_BY_TYPE.get(resolved.typeCls);
+        synchronized (registry) {
+            return getOrCreateLocked(registry, effectiveParent, factoryLoader, contract, resolved, null);
+        }
+    }
+
+    private static ResolvedContract resolveContract(ClassLoader effectiveParent, ContractDescriptor contract) {
         final Class<?> payloadIfaceCls;
         final Class<?> typeCls;
         final Class<?> codecIfaceCls;
@@ -223,24 +232,27 @@ public final class MarrowPayloadFactory {
         final String readRetDesc;
         final String writeRetDesc;
         try {
-            payloadIfaceCls = loadInternal(effectiveParent, pIface);
-            typeCls = loadInternal(effectiveParent, tClass);
-            codecIfaceCls = loadInternal(effectiveParent, cIface);
-            bufCls = loadInternal(effectiveParent, bClass);
+            payloadIfaceCls = loadInternal(effectiveParent, contract.payloadIface);
+            typeCls = loadInternal(effectiveParent, contract.typeClass);
+            codecIfaceCls = loadInternal(effectiveParent, contract.codecIface);
+            bufCls = loadInternal(effectiveParent, contract.bufClass);
             if (!payloadIfaceCls.isInterface()) {
-                throw new IllegalArgumentException("payload type is not an interface: " + pIface);
+                throw new IllegalArgumentException(
+                        "payload type is not an interface: " + contract.payloadIface);
             }
             if (!codecIfaceCls.isInterface()) {
-                throw new IllegalArgumentException("stream codec type is not an interface: " + cIface);
+                throw new IllegalArgumentException(
+                        "stream codec type is not an interface: " + contract.codecIface);
             }
             bufIsInterface = bufCls.isInterface();
-            Method readableMethod = bufCls.getMethod(mReadable);
+            Method readableMethod = bufCls.getMethod(contract.readableBytes);
             if (readableMethod.getReturnType() != int.class) {
                 throw new IllegalArgumentException(
-                        "readableBytes method must return int: " + bClass + "." + mReadable);
+                        "readableBytes method must return int: "
+                                + contract.bufClass + "." + contract.readableBytes);
             }
-            Method readMethod = bufCls.getMethod(mRead, byte[].class);
-            Method writeMethod = bufCls.getMethod(mWrite, byte[].class);
+            Method readMethod = bufCls.getMethod(contract.readBytes, byte[].class);
+            Method writeMethod = bufCls.getMethod(contract.writeBytes, byte[].class);
             readRetDesc = descriptorOf(readMethod.getReturnType());
             writeRetDesc = descriptorOf(writeMethod.getReturnType());
         } catch (ReflectiveOperationException e) {
@@ -249,83 +261,126 @@ public final class MarrowPayloadFactory {
         }
 
         String cacheKey = buildCacheKey(
-                pIface, tClass, cIface, bClass, mType, mDecode, mEncode, mReadable, mRead, mWrite,
-                bufIsInterface, readRetDesc, writeRetDesc);
+                contract.payloadIface,
+                contract.typeClass,
+                contract.codecIface,
+                contract.bufClass,
+                contract.typeMethod,
+                contract.decodeMethod,
+                contract.encodeMethod,
+                contract.readableBytes,
+                contract.readBytes,
+                contract.writeBytes,
+                bufIsInterface,
+                readRetDesc,
+                writeRetDesc);
+        return new ResolvedContract(
+                payloadIfaceCls, typeCls, codecIfaceCls, bufCls,
+                bufIsInterface, readRetDesc, writeRetDesc, cacheKey);
+    }
 
-        TypeRegistry registry = REGISTRY_BY_TYPE.get(typeCls);
-        synchronized (registry) {
-            registry.expungeStaleEntries();
-            List<EntryRef> bucket = registry.byKey.get(cacheKey);
-            if (bucket != null) {
-                for (int i = bucket.size() - 1; i >= 0; i--) {
-                    EntryRef ref = bucket.get(i);
-                    PayloadClasses existing = ref.get();
-                    if (existing == null) {
-                        bucket.remove(i);
+    private static PayloadClasses getOrCreateLocked(
+            TypeRegistry registry,
+            ClassLoader effectiveParent,
+            ClassLoader factoryLoader,
+            ContractDescriptor contract,
+            ResolvedContract resolved,
+            RecipeRef reusableRecipe) {
+        registry.expungeStaleEntries();
+        List<EntryRef> bucket = registry.byKey.get(resolved.cacheKey);
+        if (bucket != null) {
+            for (int i = bucket.size() - 1; i >= 0; i--) {
+                EntryRef ref = bucket.get(i);
+                PayloadClasses existing = ref.get();
+                if (existing == null) {
+                    bucket.remove(i);
+                    if (ref.isExpired()) {
                         registry.latest.compareAndSet(ref, null);
-                        continue;
                     }
-                    if (existing.matches(effectiveParent, payloadIfaceCls, typeCls, codecIfaceCls, bufCls)) {
-                        registry.latest.set(ref);
-                        return existing;
-                    }
+                    continue;
                 }
-                if (bucket.isEmpty()) {
-                    registry.byKey.remove(cacheKey);
-                    bucket = null;
+                if (existing.matches(
+                        effectiveParent,
+                        resolved.payloadIfaceCls,
+                        resolved.typeCls,
+                        resolved.codecIfaceCls,
+                        resolved.bufCls)) {
+                    registry.latest.set(ref);
+                    return existing;
                 }
             }
-
-            byte[] payloadBytes = emitPayloadClass(DEFAULT_PAYLOAD_CLASS_NAME, pIface, tClass, mType);
-            byte[] codecBytes = emitCodecClass(
-                    DEFAULT_CODEC_CLASS_NAME,
-                    DEFAULT_PAYLOAD_CLASS_NAME,
-                    tClass,
-                    cIface,
-                    bClass,
-                    bufIsInterface,
-                    mDecode,
-                    mEncode,
-                    mReadable,
-                    mRead,
-                    readRetDesc,
-                    mWrite,
-                    writeRetDesc);
-
-            PayloadClassLoader childLoader = new PayloadClassLoader(effectiveParent, factoryLoader);
-            Class<?> payloadCls = childLoader.define(DEFAULT_PAYLOAD_CLASS_NAME.replace('/', '.'), payloadBytes);
-            Class<?> codecCls = childLoader.define(DEFAULT_CODEC_CLASS_NAME.replace('/', '.'), codecBytes);
-
-            PayloadClasses created = new PayloadClasses(
-                    effectiveParent,
-                    payloadIfaceCls,
-                    typeCls,
-                    codecIfaceCls,
-                    bufCls,
-                    childLoader,
-                    DEFAULT_PAYLOAD_CLASS_NAME,
-                    DEFAULT_CODEC_CLASS_NAME,
-                    payloadCls,
-                    codecCls,
-                    payloadBytes,
-                    codecBytes);
-            childLoader.owner = created;
-
-            Class<?> pinAnchor = selectPinAnchor(
-                    effectiveParent, payloadIfaceCls, typeCls, codecIfaceCls, bufCls);
-            if (pinAnchor != null) {
-                pinToAnchor(pinAnchor, created);
+            if (bucket.isEmpty()) {
+                registry.byKey.remove(resolved.cacheKey);
+                bucket = null;
             }
-
-            if (bucket == null) {
-                bucket = new ArrayList<EntryRef>(1);
-                registry.byKey.put(cacheKey, bucket);
-            }
-            EntryRef createdRef = new EntryRef(cacheKey, created, registry.queue);
-            bucket.add(createdRef);
-            registry.latest.set(createdRef);
-            return created;
         }
+
+        byte[] payloadBytes = emitPayloadClass(
+                DEFAULT_PAYLOAD_CLASS_NAME, contract.payloadIface, contract.typeClass, contract.typeMethod);
+        byte[] codecBytes = emitCodecClass(
+                DEFAULT_CODEC_CLASS_NAME,
+                DEFAULT_PAYLOAD_CLASS_NAME,
+                contract.typeClass,
+                contract.codecIface,
+                contract.bufClass,
+                resolved.bufIsInterface,
+                contract.decodeMethod,
+                contract.encodeMethod,
+                contract.readableBytes,
+                contract.readBytes,
+                resolved.readRetDesc,
+                contract.writeBytes,
+                resolved.writeRetDesc);
+
+        PayloadClassLoader childLoader = new PayloadClassLoader(effectiveParent, factoryLoader);
+        Class<?> payloadCls = childLoader.define(DEFAULT_PAYLOAD_CLASS_NAME.replace('/', '.'), payloadBytes);
+        Class<?> codecCls = childLoader.define(DEFAULT_CODEC_CLASS_NAME.replace('/', '.'), codecBytes);
+
+        PayloadClasses created = new PayloadClasses(
+                effectiveParent,
+                resolved.payloadIfaceCls,
+                resolved.typeCls,
+                resolved.codecIfaceCls,
+                resolved.bufCls,
+                childLoader,
+                DEFAULT_PAYLOAD_CLASS_NAME,
+                DEFAULT_CODEC_CLASS_NAME,
+                payloadCls,
+                codecCls,
+                payloadBytes,
+                codecBytes);
+        childLoader.owner = created;
+
+        Class<?> pinAnchor = selectPinAnchor(
+                effectiveParent,
+                resolved.payloadIfaceCls,
+                resolved.typeCls,
+                resolved.codecIfaceCls,
+                resolved.bufCls);
+        final RecipeRef recipe;
+        if (pinAnchor != null) {
+            pinToAnchor(pinAnchor, created);
+            recipe = null;
+        } else if (effectiveParent != null) {
+            // Unanchored loaders (for example a delegating child loader whose contract classes all
+            // live in a parent loader) are never pinned to a parent class; keep only the 10 mapping
+            // strings beside a WeakReference to effectiveParent so static lookup can recreate the
+            // latest pair while effectiveParent stays alive and evict it once collected.
+            recipe = (reusableRecipe != null && reusableRecipe.get() == effectiveParent)
+                    ? reusableRecipe
+                    : new RecipeRef(effectiveParent, contract, registry.loaderQueue);
+        } else {
+            recipe = null;
+        }
+
+        if (bucket == null) {
+            bucket = new ArrayList<EntryRef>(1);
+            registry.byKey.put(resolved.cacheKey, bucket);
+        }
+        EntryRef createdRef = new EntryRef(resolved.cacheKey, created, registry.queue, recipe);
+        bucket.add(createdRef);
+        registry.latest.set(createdRef);
+        return created;
     }
 
     /**
@@ -701,18 +756,104 @@ public final class MarrowPayloadFactory {
         }
     }
 
-    private static final class EntryRef extends WeakReference<PayloadClasses> {
+    private static final class ContractDescriptor {
+        final String payloadIface;
+        final String typeClass;
+        final String codecIface;
+        final String bufClass;
+        final String typeMethod;
+        final String decodeMethod;
+        final String encodeMethod;
+        final String readableBytes;
+        final String readBytes;
+        final String writeBytes;
+
+        ContractDescriptor(
+                String payloadIface,
+                String typeClass,
+                String codecIface,
+                String bufClass,
+                String typeMethod,
+                String decodeMethod,
+                String encodeMethod,
+                String readableBytes,
+                String readBytes,
+                String writeBytes) {
+            this.payloadIface = payloadIface;
+            this.typeClass = typeClass;
+            this.codecIface = codecIface;
+            this.bufClass = bufClass;
+            this.typeMethod = typeMethod;
+            this.decodeMethod = decodeMethod;
+            this.encodeMethod = encodeMethod;
+            this.readableBytes = readableBytes;
+            this.readBytes = readBytes;
+            this.writeBytes = writeBytes;
+        }
+    }
+
+    private static final class ResolvedContract {
+        final Class<?> payloadIfaceCls;
+        final Class<?> typeCls;
+        final Class<?> codecIfaceCls;
+        final Class<?> bufCls;
+        final boolean bufIsInterface;
+        final String readRetDesc;
+        final String writeRetDesc;
         final String cacheKey;
 
-        EntryRef(String cacheKey, PayloadClasses referent, ReferenceQueue<PayloadClasses> queue) {
+        ResolvedContract(
+                Class<?> payloadIfaceCls,
+                Class<?> typeCls,
+                Class<?> codecIfaceCls,
+                Class<?> bufCls,
+                boolean bufIsInterface,
+                String readRetDesc,
+                String writeRetDesc,
+                String cacheKey) {
+            this.payloadIfaceCls = payloadIfaceCls;
+            this.typeCls = typeCls;
+            this.codecIfaceCls = codecIfaceCls;
+            this.bufCls = bufCls;
+            this.bufIsInterface = bufIsInterface;
+            this.readRetDesc = readRetDesc;
+            this.writeRetDesc = writeRetDesc;
+            this.cacheKey = cacheKey;
+        }
+    }
+
+    private static final class RecipeRef extends WeakReference<ClassLoader> {
+        final ContractDescriptor contract;
+
+        RecipeRef(ClassLoader effectiveParent, ContractDescriptor contract, ReferenceQueue<ClassLoader> queue) {
+            super(effectiveParent, queue);
+            this.contract = contract;
+        }
+    }
+
+    private static final class EntryRef extends WeakReference<PayloadClasses> {
+        final String cacheKey;
+        final RecipeRef recipe;
+
+        EntryRef(
+                String cacheKey,
+                PayloadClasses referent,
+                ReferenceQueue<PayloadClasses> queue,
+                RecipeRef recipe) {
             super(referent, queue);
             this.cacheKey = cacheKey;
+            this.recipe = recipe;
+        }
+
+        boolean isExpired() {
+            return get() == null && (recipe == null || recipe.get() == null);
         }
     }
 
     private static final class TypeRegistry {
         final Map<String, List<EntryRef>> byKey = new HashMap<String, List<EntryRef>>();
         final ReferenceQueue<PayloadClasses> queue = new ReferenceQueue<PayloadClasses>();
+        final ReferenceQueue<ClassLoader> loaderQueue = new ReferenceQueue<ClassLoader>();
         final AtomicReference<EntryRef> latest = new AtomicReference<EntryRef>();
 
         void expungeStaleEntries() {
@@ -720,8 +861,15 @@ public final class MarrowPayloadFactory {
             while ((ref = (EntryRef) queue.poll()) != null) {
                 removeRef(ref);
             }
+            RecipeRef staleRecipe;
+            while ((staleRecipe = (RecipeRef) loaderQueue.poll()) != null) {
+                EntryRef curLatest = latest.get();
+                if (curLatest != null && curLatest.recipe == staleRecipe) {
+                    latest.compareAndSet(curLatest, null);
+                }
+            }
             EntryRef curLatest = latest.get();
-            if (curLatest != null && curLatest.get() == null) {
+            if (curLatest != null && curLatest.isExpired()) {
                 latest.compareAndSet(curLatest, null);
             }
         }
@@ -733,14 +881,18 @@ public final class MarrowPayloadFactory {
                     EntryRef cur = bucket.get(i);
                     if (cur == ref || cur.get() == null) {
                         bucket.remove(i);
-                        latest.compareAndSet(cur, null);
+                        if (cur.isExpired()) {
+                            latest.compareAndSet(cur, null);
+                        }
                     }
                 }
                 if (bucket.isEmpty()) {
                     byKey.remove(ref.cacheKey);
                 }
             }
-            latest.compareAndSet(ref, null);
+            if (ref.isExpired()) {
+                latest.compareAndSet(ref, null);
+            }
         }
     }
 
@@ -870,12 +1022,53 @@ public final class MarrowPayloadFactory {
                 if (pc != null) {
                     return pc;
                 }
-                registry.latest.compareAndSet(ref, null);
+                if (ref.recipe != null) {
+                    PayloadClasses recreated = recreateLatestLocked(registry, c);
+                    if (recreated != null) {
+                        return recreated;
+                    }
+                } else {
+                    registry.latest.compareAndSet(ref, null);
+                }
             }
         }
         throw new IllegalStateException(
                 "no payload classes defined for type " + runtimeType.getName()
                         + "; call MarrowPayloadFactory.definePayloadClasses first");
+    }
+
+    private static PayloadClasses recreateLatestLocked(TypeRegistry registry, Class<?> expectedType) {
+        synchronized (registry) {
+            registry.expungeStaleEntries();
+            EntryRef curRef = registry.latest.get();
+            if (curRef == null) {
+                return null;
+            }
+            PayloadClasses existing = curRef.get();
+            if (existing != null) {
+                return existing;
+            }
+            RecipeRef recipe = curRef.recipe;
+            if (recipe == null) {
+                registry.latest.compareAndSet(curRef, null);
+                return null;
+            }
+            ClassLoader parent = recipe.get();
+            if (parent == null) {
+                registry.latest.compareAndSet(curRef, null);
+                return null;
+            }
+            ResolvedContract resolved = resolveContract(parent, recipe.contract);
+            if (resolved.typeCls != expectedType) {
+                throw new IllegalStateException(
+                        "payload type class changed while recreating registration for "
+                                + expectedType.getName() + " on ClassLoader " + parent
+                                + ": resolved " + resolved.typeCls.getName());
+            }
+            return getOrCreateLocked(
+                    registry, parent, MarrowPayloadFactory.class.getClassLoader(),
+                    recipe.contract, resolved, recipe);
+        }
     }
 
     private static RuntimeException rethrowUnchecked(Throwable cause) {
