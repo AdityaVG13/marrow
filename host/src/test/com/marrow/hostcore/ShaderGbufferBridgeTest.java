@@ -64,6 +64,7 @@ public final class ShaderGbufferBridgeTest {
         testPendingRenderLevelReplacementTempOwnerAndRollbackRegressions();
         testFullyResolvedStageTableSkipsParentFallbackAndBindings();
         testUniformCacheInvalidationOnProgramIdReuseAndCrossPackReset();
+        testShadowGeometryFlagSeparationAndRecycledFboAndUnwind();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1708,29 +1709,36 @@ public final class ShaderGbufferBridgeTest {
 
         bridge.beginFrame();
         check(!bridge.isGeometryDrawnThisFrame(), "fresh frame geometryDrawn == false");
+        check(!bridge.isShadowDrawnThisFrame(), "fresh frame shadowDrawn == false");
         check(bridge.beginShadowPass(), "shadow pass started");
         bridge.interceptUseProgram(33);
         bridge.endShadowPass();
-        check(bridge.isGeometryDrawnThisFrame(), "geometryDrawn == true after shadow redirect");
-        check(bridge.consumeGeometryDrawnThisFrame(), "consume returns true once");
-        check(!bridge.consumeGeometryDrawnThisFrame(), "second consume returns false");
+        check(!bridge.isGeometryDrawnThisFrame(), "shadow redirect does not mark geometryDrawn");
+        check(!bridge.consumeGeometryDrawnThisFrame(), "consume geometry returns false after shadow-only redirect");
+        check(bridge.isShadowDrawnThisFrame(), "shadow redirect marks shadowDrawnThisFrame");
+        check(bridge.consumeShadowDrawnThisFrame(), "consume shadow returns true once");
+        check(!bridge.consumeShadowDrawnThisFrame(), "second consume shadow returns false");
 
         bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
         bridge.interceptUseProgram(44);
         bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 5);
         bridge.endPhase();
-        check(bridge.isGeometryDrawnThisFrame(), "geometryDrawn == true before next frame");
+        check(bridge.isGeometryDrawnThisFrame(), "geometryDrawn == true after terrain redirect");
+        check(bridge.consumeGeometryDrawnThisFrame(), "consume geometry returns true once");
+        check(!bridge.consumeGeometryDrawnThisFrame(), "second consume geometry returns false");
         bridge.endFrame();
 
-        // beginFrame resets geometryDrawnThisFrame.
+        // beginFrame resets geometryDrawnThisFrame and shadowDrawnThisFrame.
         bridge.beginFrame();
         check(!bridge.isGeometryDrawnThisFrame(), "beginFrame resets geometryDrawnThisFrame");
+        check(!bridge.isShadowDrawnThisFrame(), "beginFrame resets shadowDrawnThisFrame");
         bridge.beginPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
         bridge.interceptUseProgram(45);
         bridge.endPhase();
         check(bridge.isGeometryDrawnThisFrame(), "geometryDrawn set before applyDisabled");
         bridge.applyDisabled();
         check(!bridge.isGeometryDrawnThisFrame(), "applyDisabled resets geometryDrawnThisFrame");
+        check(!bridge.isShadowDrawnThisFrame(), "applyDisabled resets shadowDrawnThisFrame");
 
         InterceptStats snap = bridge.getInterceptStats();
         checkEq(3L, snap.redirectedPrograms, "snap.redirectedPrograms == 3");
@@ -4833,14 +4841,17 @@ public final class ShaderGbufferBridgeTest {
         checkEq(3, gl.boundProgram, "in-frame fullyResolved entities keeps program 3");
         bridge.endStage();
 
-        // Populated terrain enters normally; direct transition to skipped water does not blit depthtex1 or bind.
+        // Populated terrain enters normally; direct transition to skipped water unwinds terrain's private FBO
+        // without blitting depthtex1 or binding water's FBO/program.
         checkEq(104, bridge.beginStage(terrain), "in-frame fullyResolved terrain returns 104");
         check(bridge.isRenderLevelFboLocked(), "populated terrain activates renderLevel FBO lock");
+        checkEq(15, gl.boundFbo, "terrain bound private FBO 15");
         gl.log.clear();
         int blitsBefore = gl.blitCount;
         checkEq(0, bridge.beginStage(water), "direct transition to skipped water returns 0");
         checkEq(blitsBefore, gl.blitCount, "skipped water does not blit depthtex1");
-        checkEq(0, gl.log.size(), "skipped water emits no bind/useProgram");
+        checkEq(10, gl.boundFbo, "skipped water unwound private FBO 15 back to frame gbuffer FBO 10");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getCurrentStage(), "skipped water leaves STAGE_NONE");
         checkEq(0, bridge.getActiveStageProgram(), "skipped water clears activeStageProgram");
         checkEq(0, bridge.getActiveStageFbo(), "skipped water clears activeStageFbo");
         check(!bridge.isInterceptActive(), "skipped water disables interceptActive");
@@ -5106,6 +5117,236 @@ public final class ShaderGbufferBridgeTest {
         bridge.endStage();
         bridge.endFrame();
         bridge.setEnabled(false);
+    }
+
+    private static void testShadowGeometryFlagSeparationAndRecycledFboAndUnwind() {
+        int terrain = ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN;
+        int water = ShaderGbufferBridge.STAGE_GBUFFERS_WATER;
+        int shadow = ShaderGbufferBridge.STAGE_SHADOW;
+        int shadowSolid = ShaderGbufferBridge.STAGE_SHADOW_SOLID;
+        int shadowEntities = ShaderGbufferBridge.STAGE_SHADOW_ENTITIES;
+
+        // 1. Shadow-only redirects/draws keep geometryDrawnThisFrame false in both swap modes.
+        FakeExtendedGl gl = new FakeExtendedGl();
+        gl.attachedColors.add(Integer.valueOf(0));
+        gl.hasDepthAttachment = true;
+        gl.boundFbo = 7;
+        gl.boundProgram = 0;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.configureFramebuffers(10, 0, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        progs[shadow] = 50;
+        progs[shadowSolid] = 51;
+        progs[terrain] = 104;
+        bridge.setStagePrograms(progs);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        check(bridge.isGbufferClearedThisFrame(), "gbuffer cleared on non-draw-scoped frame");
+        check(bridge.beginShadowPass(), "beginShadowPass enters");
+        checkEq(50, bridge.interceptUseProgram(31), "shadow root redirect");
+        bridge.beginStage(shadowSolid);
+        checkEq(51, bridge.interceptUseProgram(32), "shadow_solid redirect");
+        bridge.endStage();
+        bridge.endShadowPass();
+        check(!bridge.isGeometryDrawnThisFrame(), "non-draw-scoped shadow-only frame leaves geometryDrawn false");
+        check(bridge.isShadowDrawnThisFrame(), "non-draw-scoped shadow-only frame sets shadowDrawn true");
+        check(!bridge.hasRenderedGbufferThisFrame(), "non-draw-scoped shadow-only frame hasRenderedGbuffer false");
+        bridge.beginStage(terrain);
+        checkEq(104, bridge.interceptUseProgram(33), "terrain redirect");
+        bridge.endStage();
+        check(bridge.isGeometryDrawnThisFrame(), "non-draw-scoped terrain redirect sets geometryDrawn true");
+        bridge.endFrame();
+
+        // Draw-scoped shadow-only frame keeps both geometryDrawn and hasRenderedGbuffer false.
+        bridge.setDrawScopedSwap(true);
+        bridge.beginFrame();
+        check(!bridge.isGeometryDrawnThisFrame(), "beginFrame clears geometryDrawn");
+        check(!bridge.isShadowDrawnThisFrame(), "beginFrame clears shadowDrawn");
+        check(bridge.beginShadowPass(), "draw-scoped shadow pass enters");
+        bridge.interceptUseProgram(41);
+        gl.boundProgram = 41;
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        bridge.endShadowPass();
+        check(!bridge.isGeometryDrawnThisFrame(), "draw-scoped shadow draw leaves geometryDrawn false");
+        check(bridge.isShadowDrawnThisFrame(), "draw-scoped shadow draw sets shadowDrawn true");
+        check(!bridge.hasRenderedGbufferThisFrame(), "draw-scoped shadow draw leaves hasRenderedGbuffer false");
+        bridge.beginStage(terrain);
+        bridge.interceptUseProgram(42);
+        gl.boundProgram = 42;
+        bridge.onBeforeDraw();
+        bridge.onAfterDraw();
+        bridge.endStage();
+        check(bridge.isGeometryDrawnThisFrame(), "draw-scoped terrain draw sets geometryDrawn true");
+        check(bridge.hasRenderedGbufferThisFrame(), "draw-scoped terrain draw sets hasRenderedGbuffer true");
+        bridge.applyDisabled();
+        check(!bridge.isGeometryDrawnThisFrame(), "applyDisabled clears geometryDrawn");
+        check(!bridge.isShadowDrawnThisFrame(), "applyDisabled clears shadowDrawn");
+
+        // 2. Recycled gbufferFbo integer ID re-probes updated attachments across pack switches.
+        bridge.setDrawScopedSwap(false);
+        bridge.configureFramebuffers(10, 0, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        bridge.setStagePrograms(progs);
+        bridge.setEnabled(true);
+        bridge.beginFrame();
+        int[] probed1 = bridge.getProbedGbufferDrawBuffers();
+        check(probed1 != null && probed1.length == 1
+                && probed1[0] == ShaderGbufferBridge.GL_COLOR_ATTACHMENT0,
+                "pack A probed single color attachment [CA0]");
+        bridge.endFrame();
+
+        // GL deletes the 1-attachment FBO 10 and reallocates a 4-attachment FBO with the same ID 10.
+        gl.attachedColors.add(Integer.valueOf(1));
+        gl.attachedColors.add(Integer.valueOf(2));
+        gl.attachedColors.add(Integer.valueOf(3));
+        bridge.configureFramebuffers(10, 0, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        check(bridge.getProbedGbufferDrawBuffers() == null,
+                "configureFramebuffers with recycled same FBO ID invalidates attachment cache");
+        bridge.setStagePrograms(progs);
+        bridge.beginFrame();
+        int[] probed4 = bridge.getProbedGbufferDrawBuffers();
+        check(probed4 != null && probed4.length == 4
+                && probed4[0] == ShaderGbufferBridge.GL_COLOR_ATTACHMENT0
+                && probed4[1] == ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1
+                && probed4[2] == ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 2
+                && probed4[3] == ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 3,
+                "pack B re-probed all 4 color attachments on recycled FBO ID 10");
+        bridge.beginStage(terrain);
+        check(gl.lastDrawBuffers != null && gl.lastDrawBuffers.length == 4,
+                "beginStage applied all 4 re-probed draw buffers on recycled FBO ID 10");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // Unchanged setStagePrograms, setGbufferFbo, and invalidateAllPackCaches all clear attachment cache.
+        bridge.setStagePrograms(progs.clone());
+        check(bridge.getProbedGbufferDrawBuffers() == null,
+                "setStagePrograms with unchanged table invalidates attachment cache");
+        bridge.beginFrame();
+        check(bridge.getProbedGbufferDrawBuffers() != null, "re-probed after unchanged setStagePrograms");
+        bridge.endFrame();
+        bridge.setGbufferFbo(10);
+        check(bridge.getProbedGbufferDrawBuffers() == null,
+                "setGbufferFbo with recycled same FBO ID invalidates attachment cache");
+        bridge.beginFrame();
+        check(bridge.getProbedGbufferDrawBuffers() != null, "re-probed after setGbufferFbo");
+        bridge.endFrame();
+        bridge.invalidateAllPackCaches();
+        check(bridge.getProbedGbufferDrawBuffers() == null,
+                "invalidateAllPackCaches invalidates attachment cache");
+        bridge.setEnabled(false);
+
+        // 3. Direct transition to a resolved-zero stage unwinds prior stage's program and FBO without
+        // applying the skipped stage's draw buffers (both in-frame and standalone).
+        FakeGl glUnwind = new FakeGl();
+        glUnwind.boundFbo = 7;
+        glUnwind.boundReadFbo = 7;
+        glUnwind.boundProgram = 0;
+        ShaderGbufferBridge bUnwind = new ShaderGbufferBridge(glUnwind);
+        bUnwind.setDrawScopedSwap(false);
+        bUnwind.configureFramebuffers(10, 11, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        bUnwind.setStageFbo(terrain, 15);
+        bUnwind.setStageDrawBuffers(water, new int[] {
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0,
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1
+        });
+        int[] resolved = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        resolved[terrain] = 104;
+        resolved[shadow] = 50;
+        resolved[water] = 0;
+        resolved[shadowEntities] = 0;
+        bUnwind.setStagePrograms(resolved, true);
+        bUnwind.setEnabled(true);
+
+        // In-frame direct transition terrain (prog 104, FBO 15) -> water (prog 0).
+        bUnwind.beginFrame();
+        checkEq(104, bUnwind.beginStage(terrain), "in-frame terrain binds 104");
+        checkEq(104, glUnwind.boundProgram, "in-frame terrain GL program is 104");
+        checkEq(15, glUnwind.boundFbo, "in-frame terrain GL FBO is 15");
+        glUnwind.lastDrawBuffers = null;
+        int blits = glUnwind.blitCount;
+        checkEq(0, bUnwind.beginStage(water), "direct transition to resolved-zero water returns 0");
+        checkEq(0, glUnwind.boundProgram, "direct transition to resolved-zero water restores saved program 0");
+        checkEq(10, glUnwind.boundFbo, "direct transition to resolved-zero water restores frame FBO 10");
+        check(glUnwind.lastDrawBuffers == null, "skipped water did not apply draw buffers");
+        checkEq(blits, glUnwind.blitCount, "skipped water did not blit depthtex1");
+        check(!bUnwind.isInterceptActive(), "skipped water leaves interceptActive false");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bUnwind.getCurrentStage(), "skipped water leaves STAGE_NONE");
+        bUnwind.endStage();
+        bUnwind.endFrame();
+
+        // Standalone direct transition terrain (prog 104, FBO 15) -> water (prog 0).
+        glUnwind.boundFbo = 7;
+        glUnwind.boundReadFbo = 7;
+        glUnwind.boundProgram = 0;
+        glUnwind.lastDrawBuffers = null;
+        checkEq(104, bUnwind.beginStage(terrain), "standalone terrain binds 104");
+        checkEq(104, glUnwind.boundProgram, "standalone terrain GL program is 104");
+        checkEq(15, glUnwind.boundFbo, "standalone terrain GL FBO is 15");
+        checkEq(0, bUnwind.beginStage(water), "standalone direct transition to water returns 0");
+        checkEq(0, glUnwind.boundProgram, "standalone direct transition restores saved program 0");
+        checkEq(7, glUnwind.boundFbo, "standalone direct transition restores saved FBO 7");
+        check(glUnwind.lastDrawBuffers == null, "standalone skipped water did not apply draw buffers");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bUnwind.getCurrentStage(), "standalone skipped water leaves STAGE_NONE");
+        bUnwind.endStage();
+
+        // Shadow pass direct transition to resolved-zero shadow sub-stage restores savedShadowProgram.
+        glUnwind.boundProgram = 0;
+        check(bUnwind.beginShadowPass(), "shadow pass enters");
+        checkEq(50, glUnwind.boundProgram, "shadow pass binds 50");
+        checkEq(0, bUnwind.beginStage(shadowEntities), "resolved-zero shadowEntities returns 0");
+        checkEq(0, glUnwind.boundProgram, "resolved-zero shadowEntities restores savedShadowProgram 0");
+        bUnwind.endStage();
+        bUnwind.endShadowPass();
+
+        // 4. clearStagePrograms() mid-stage (and after off-thread disable) marks bound program unknown
+        // so endStage() still restores GL program 0 instead of skipping glUseProgram(0).
+        FakeGl glReset = new FakeGl();
+        glReset.boundFbo = 7;
+        glReset.boundReadFbo = 7;
+        glReset.boundProgram = 0;
+        final ShaderGbufferBridge bReset = new ShaderGbufferBridge(glReset);
+        bReset.setDrawScopedSwap(false);
+        bReset.configureFramebuffers(10, 0, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        int[] resetProgs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        resetProgs[terrain] = 42;
+        bReset.setStagePrograms(resetProgs);
+        bReset.setEnabled(true);
+
+        checkEq(42, bReset.beginStage(terrain), "standalone terrain binds 42");
+        checkEq(42, glReset.boundProgram, "GL program is 42 before clearStagePrograms");
+        bReset.clearStagePrograms();
+        bReset.endStage();
+        checkEq(0, glReset.boundProgram, "endStage restores GL program 0 after clearStagePrograms");
+        checkEq(7, glReset.boundFbo, "endStage restores GL FBO 7 after clearStagePrograms");
+
+        // Off-thread setEnabled(false) followed by clearStagePrograms() before render thread endStage().
+        bReset.setStagePrograms(resetProgs);
+        bReset.setEnabled(true);
+        glReset.boundProgram = 0;
+        checkEq(42, bReset.beginStage(terrain), "standalone terrain binds 42 before off-thread disable");
+        checkEq(42, glReset.boundProgram, "GL program is 42");
+        Thread off = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                bReset.setEnabled(false);
+            }
+        });
+        off.start();
+        try {
+            off.join(5000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted waiting for off-thread disable", e);
+        }
+        bReset.clearStagePrograms();
+        bReset.endStage();
+        checkEq(0, glReset.boundProgram,
+                "endStage restores GL program 0 after off-thread disable and clearStagePrograms");
+        checkEq(7, glReset.boundFbo,
+                "endStage restores GL FBO 7 after off-thread disable and clearStagePrograms");
     }
 
     private static class FakeExtendedGl extends FakeGl {

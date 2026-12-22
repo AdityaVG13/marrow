@@ -246,6 +246,7 @@ public final class HostWorldActionsTest {
         public final StubModResKey dimKey;
         public final List<StubModEntity> spawned = new ArrayList<StubModEntity>();
         public boolean rejectSpawn;
+        public boolean throwOnAddEntity;
         public int rejectOnAddCall = -1;
         public int addCalls;
         public Runnable onAddEntity;
@@ -290,6 +291,9 @@ public final class HostWorldActionsTest {
             addCalls++;
             if (onAddEntity != null) {
                 onAddEntity.run();
+            }
+            if (throwOnAddEntity) {
+                throw new IllegalStateException("simulated addEntity failure");
             }
             if (rejectSpawn || (rejectOnAddCall > 0 && addCalls == rejectOnAddCall)) {
                 return false;
@@ -2197,6 +2201,81 @@ public final class HostWorldActionsTest {
                 actBatch.spawnWorldItemBatchDetailed(srvLive, mixedCapBatch),
                 "[unloaded 1, loaded 262145] batch rejected with REJECTED_INVALID");
         checkEq(0, actBatch.pendingDropCount(), "mixed over-cap batch enqueued 0 commands");
+
+        // Null-server batch [1, 262145] stone with cached server handles rejects at admission.
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                actBatch.spawnWorldItemBatchDetailed(null, capBreachBatch, true),
+                "null-server [1, 262145] batch rejected at admission when cached stack limits exist");
+        checkEq(0, actBatch.pendingDropCount(), "rejected null-server batch enqueued 0 commands");
+        checkEq(0, owLive.addCalls, "rejected null-server batch never invoked addEntity");
+
+        // Fresh instance with no cached server handles (stack limits unavailable when server == null):
+        // [1, 262145] stone queues atomically with shared batchId and is rejected in full on flush
+        // before spawning entity 1.
+        HostWorldActions actFreshNull = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        checkEq(DropEnqueueResult.QUEUED,
+                actFreshNull.spawnWorldItemBatchDetailed(null, capBreachBatch, true),
+                "fresh null-server [1, 262145] batch queues while stack limits unavailable");
+        checkEq(2, actFreshNull.pendingDropCount(), "fresh null-server batch occupies 2 pending slots");
+        checkEq(0, actFreshNull.flushPendingDrops(srvLive),
+                "flush rejects entire over-cap null-server batch with 0 completed");
+        checkEq(0, owLive.addCalls, "flush never invoked addEntity for leading entry of over-cap batch");
+        checkEq(0, owLive.spawned.size(), "flush spawned 0 entities for over-cap batch");
+        checkEq(0, actFreshNull.pendingDropCount(), "flush discarded both entries of over-cap batch");
+        checkEq(2L, actFreshNull.failedFlushCount(), "failedFlushCount incremented for both rejected entries");
+
+        // Mixed [unloaded 1, loaded 262145] batch queued on a fresh instance with server == null also
+        // rejects atomically on flush without leaving entry 1 queued or spawning either entry.
+        HostWorldActions actFreshMixed = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        checkEq(DropEnqueueResult.QUEUED,
+                actFreshMixed.spawnWorldItemBatchDetailed(null, mixedCapBatch, true),
+                "fresh null-server mixed over-cap batch queues");
+        checkEq(0, actFreshMixed.flushPendingDrops(srvLive),
+                "flush rejects mixed over-cap null-server batch with 0 completed");
+        checkEq(0, actFreshMixed.pendingDropCount(),
+                "flush discarded unloaded head of over-cap null-server batch");
+        checkEq(2L, actFreshMixed.failedFlushCount(),
+                "mixed over-cap batch incremented failedFlushCount by 2");
+
+        // Valid [1, 5000] stone batch (1 + 79 entities <= 4096) queued on a fresh instance with
+        // server == null passes atomic flush validation and spawns all 80 entities alongside a
+        // standalone drop.
+        HostWorldActions actFreshValid = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        byte[] validLargeRaw = HostWorldActions.encodeDropItems(0, 0, 12, 64, 12, stoneKey, 5_000L);
+        List<DropItemsCommand> validLargeBatch = Arrays.asList(
+                HostWorldActions.decodeDropItems(oneStoneRaw, 0, oneStoneRaw.length),
+                HostWorldActions.decodeDropItems(validLargeRaw, 0, validLargeRaw.length));
+        owLive.spawned.clear();
+        checkEq(DropEnqueueResult.QUEUED,
+                actFreshValid.spawnWorldItemBatchDetailed(null, validLargeBatch, true),
+                "fresh null-server valid [1, 5000] batch queues");
+        checkEq(2, actFreshValid.flushPendingDrops(srvLive),
+                "valid null-server [1, 5000] batch passes flush validation and completes 2 commands");
+        checkEq(80, owLive.spawned.size(), "valid null-server [1, 5000] batch spawned 1 + 79 entities");
+        checkEq(0L, actFreshValid.failedFlushCount(), "valid null-server batch had 0 failed flushes");
+
+        // Custom resolver supplying explicit maxStackSize while server == null rejects at admission.
+        HostWorldActions.ItemStackResolver sizedRes = new HostWorldActions.ItemStackResolver() {
+            @Override
+            public Object resolveItemStack(long resourceKeyBits, int id28, int count, int metaId) {
+                return res21.resolveItemStack(resourceKeyBits, id28, count, metaId);
+            }
+
+            @Override
+            public int maxStackSize(Object stack) {
+                return 64;
+            }
+        };
+        HostWorldActions actSizedNull = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), sizedRes, null);
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                actSizedNull.spawnWorldItemBatchDetailed(null, capBreachBatch, true),
+                "resolver-provided maxStackSize rejects [1, 262145] batch at admission when server == null");
+        checkEq(0, actSizedNull.pendingDropCount(), "resolver-rejected batch enqueued 0 commands");
+
         actBatch.clearPendingDrops();
 
         // 5. Unloaded-chunk retention during enqueue and flushPendingDrops (1.21.1 + 1.7.10).
@@ -2285,6 +2364,59 @@ public final class HostWorldActionsTest {
         checkEq(0, actNoProbe.pendingDropCount(), "queue empty after retry flush");
         checkEq(1, owNoProbe.spawned.size(), "exact 1 entity spawned after retry");
         checkEq(8, ((StubModItemEntity) owNoProbe.spawned.get(0)).stack.count, "retained count == 8");
+
+        // Under unknown chunk load state, spawn exceptions (throwing IllegalStateException) must be
+        // distinguished from explicit addEntity() == false refusals so they release queue capacity
+        // instead of permanently clogging all 256 slots.
+        HostWorldActions actExc = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        StubModServer srvExc = new StubModServer();
+        StubModServerLevel owExc = new StubModServerLevel(StubModLevel.OW);
+        srvExc.putLevel(owExc);
+        for (int i = 0; i < HostWorldActions.MAX_PENDING_DROPS; i++) {
+            checkEq(DropEnqueueResult.QUEUED,
+                    actExc.spawnWorldItemDetailed(null, 0, 0, i, 64, 0, stoneKey, 1L, true),
+                    "queue drop #" + i + " before throwing flush");
+        }
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actExc.pendingDropCount(), "queue full at 256");
+        owExc.throwOnAddEntity = true;
+        checkEq(0, actExc.flushPendingDrops(srvExc), "throwing flush completes 0 drops");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, owExc.addCalls, "addEntity called for all 256 drops");
+        checkEq(0, owExc.spawned.size(), "throwing flush spawned 0 entities");
+        checkEq(0, actExc.pendingDropCount(), "throwing drops discarded and released all 256 slots");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actExc.pendingDropRemaining(), "remaining capacity restored to 256");
+        checkEq((long) HostWorldActions.MAX_PENDING_DROPS, actExc.failedFlushCount(),
+                "all 256 throwing drops counted as failedFlush");
+        checkEq(DropEnqueueResult.QUEUED,
+                actExc.spawnWorldItemDetailed(null, 1, 0, 999, 64, 0, stoneKey, 3L, true),
+                "new unloaded drop accepted after throwing flush released capacity");
+        checkEq(1, actExc.pendingDropCount(), "only new unloaded drop remains queued");
+        actExc.clearPendingDrops();
+
+        // Mixed explicit refusal and throwing exception under unknown chunk state: only refusal stays.
+        owExc.throwOnAddEntity = false;
+        owExc.addCalls = 0;
+        owExc.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (owExc.addCalls == 1) {
+                    throw new IllegalStateException("first drop throws");
+                }
+            }
+        };
+        owExc.rejectOnAddCall = 2;
+        checkEq(DropEnqueueResult.QUEUED,
+                actExc.spawnWorldItemDetailed(null, 0, 0, 1, 64, 0, stoneKey, 2L, true),
+                "queue throwing drop");
+        checkEq(DropEnqueueResult.QUEUED,
+                actExc.spawnWorldItemDetailed(null, 0, 0, 2, 64, 0, stoneKey, 5L, true),
+                "queue refused drop");
+        checkEq(0, actExc.flushPendingDrops(srvExc), "mixed throw/refuse flush completes 0");
+        checkEq(1, actExc.pendingDropCount(), "only explicitly refused drop retained");
+        owExc.onAddEntity = null;
+        owExc.rejectOnAddCall = -1;
+        checkEq(1, actExc.flushPendingDrops(srvExc), "retained refused drop spawns on retry");
+        checkEq(1, owExc.spawned.size(), "exact 1 entity spawned from retained refusal");
+        checkEq(5, ((StubModItemEntity) owExc.spawned.get(0)).stack.count, "retained refusal count == 5");
 
         // 1.7.10 chunkExists probe (negative coordinates (-1, -1) -> chunk (-1, -1)).
         Stub17Item stone17 = new Stub17Item("minecraft:stone", 64);

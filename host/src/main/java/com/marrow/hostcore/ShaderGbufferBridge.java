@@ -509,7 +509,7 @@ public final class ShaderGbufferBridge {
     private volatile boolean inFrame;
     private volatile boolean inShadowPass;
     private volatile int currentStage = STAGE_NONE;
-    private int currentProgram;
+    private volatile int currentProgram;
     private boolean sawOpaqueStageThisFrame;
     private boolean depthtex1CopiedThisFrame;
     private int depthtex1BlitFailuresThisFrame;
@@ -547,6 +547,7 @@ public final class ShaderGbufferBridge {
     private int bypassDepth;
     private int uniformsReappliedProgram;
     private boolean geometryDrawnThisFrame;
+    private boolean shadowDrawnThisFrame;
     private boolean gbufferClearedThisFrame;
     private long drawsInGbuffer;
     private long redirectedPrograms;
@@ -1338,8 +1339,8 @@ public final class ShaderGbufferBridge {
 
     /**
      * Disables the bridge, restores any active frame/shadow/stage OpenGL bindings on the
-     * owning render thread, clears {@code interceptActive}, and resets
-     * {@code geometryDrawnThisFrame}.
+     * owning render thread, clears {@code interceptActive}, and resets per-frame
+     * {@code geometryDrawnThisFrame} and {@code shadowDrawnThisFrame} flags.
      */
     public void applyDisabled() {
         setEnabled(false);
@@ -1378,6 +1379,7 @@ public final class ShaderGbufferBridge {
                         activeStageResolved = STAGE_NONE;
                         uniformsReappliedProgram = 0;
                         geometryDrawnThisFrame = false;
+                        shadowDrawnThisFrame = false;
                         needUnwind = !enteringScope;
                         shouldDetach = !needUnwind;
                         if (shouldDetach) {
@@ -1485,6 +1487,7 @@ public final class ShaderGbufferBridge {
         hasPrevShadowCapturedMainFbo = false;
         uniformsReappliedProgram = 0;
         geometryDrawnThisFrame = false;
+        shadowDrawnThisFrame = false;
         gbufferClearedThisFrame = false;
         drawsInGbuffer = 0L;
         drawSwapped = false;
@@ -1523,9 +1526,9 @@ public final class ShaderGbufferBridge {
             throw new IllegalArgumentException("Framebuffer IDs must be non-negative");
         }
         setShadowResolution(shadowResolution);
-        if (this.gbufferFbo != gbufferFbo) {
-            invalidateGbufferAttachmentCache();
-        }
+        // Always invalidate cached attachment probes because OpenGL may recycle an integer
+        // framebuffer handle with a different attachment layout across pack switches.
+        invalidateGbufferAttachmentCache();
         this.gbufferFbo = gbufferFbo;
         this.depthtex1Fbo = depthtex1Fbo;
         this.shadowFbo = shadowFbo;
@@ -1536,9 +1539,7 @@ public final class ShaderGbufferBridge {
         if (gbufferFbo < 0) {
             throw new IllegalArgumentException("gbufferFbo must be non-negative: " + gbufferFbo);
         }
-        if (this.gbufferFbo != gbufferFbo) {
-            invalidateGbufferAttachmentCache();
-        }
+        invalidateGbufferAttachmentCache();
         this.gbufferFbo = gbufferFbo;
     }
 
@@ -1746,6 +1747,7 @@ public final class ShaderGbufferBridge {
             }
         }
         this.stageProgramsFullyResolved = fullyResolved;
+        invalidateGbufferAttachmentCache();
         if (changed) {
             if (hadAnyProgram) {
                 resetCrossPackState();
@@ -1809,6 +1811,15 @@ public final class ShaderGbufferBridge {
         Arrays.fill(this.cachedVanillaProgId, 0);
     }
 
+    /**
+     * Clears both cached G-buffer FBO attachment probes and cached program uniform locations
+     * so recycled OpenGL framebuffer and program IDs are re-queried on next use.
+     */
+    public void invalidateAllPackCaches() {
+        invalidateGbufferAttachmentCache();
+        invalidateUniformLocationCache();
+    }
+
     private void clearDisabledPackState() {
         Arrays.fill(this.stageAlphaTestRef, Float.NaN);
         this.entityId = -1;
@@ -1826,7 +1837,10 @@ public final class ShaderGbufferBridge {
         synchronized (lifecycleLock) {
             int prevActive = this.activeStageProgram;
             if (prevActive > 0 && this.currentProgram == prevActive) {
-                this.currentProgram = 0;
+                // Mark the bound GL program unknown without issuing a GL call so the owning
+                // render thread still restores savedStageProgram during endStage() cleanup
+                // and re-binds on any subsequent stage reusing the same integer program ID.
+                this.currentProgram = -1;
             }
             this.activeStageProgram = 0;
             this.activeStageFbo = 0;
@@ -2599,7 +2613,10 @@ public final class ShaderGbufferBridge {
         return drawsInGbuffer > 0L && (gbufferClearedThisFrame || gbufferFbo <= 0);
     }
 
-    /** Returns {@code true} if at least one vanilla program bind or draw was redirected this frame. */
+    /**
+     * Returns {@code true} if at least one non-shadow {@code gbuffers_*} program redirect
+     * (legacy swap mode) or draw (draw-scoped swap mode) executed this frame.
+     */
     public boolean isGeometryDrawnThisFrame() {
         return geometryDrawnThisFrame;
     }
@@ -2608,6 +2625,21 @@ public final class ShaderGbufferBridge {
     public boolean consumeGeometryDrawnThisFrame() {
         boolean drawn = geometryDrawnThisFrame;
         geometryDrawnThisFrame = false;
+        return drawn;
+    }
+
+    /**
+     * Returns {@code true} if at least one shadow-pass program redirect (legacy swap mode)
+     * or draw (draw-scoped swap mode) executed this frame.
+     */
+    public boolean isShadowDrawnThisFrame() {
+        return shadowDrawnThisFrame;
+    }
+
+    /** Returns {@link #isShadowDrawnThisFrame()} and clears the flag to {@code false}. */
+    public boolean consumeShadowDrawnThisFrame() {
+        boolean drawn = shadowDrawnThisFrame;
+        shadowDrawnThisFrame = false;
         return drawn;
     }
 
@@ -2670,7 +2702,13 @@ public final class ShaderGbufferBridge {
             return vanillaProgram;
         }
         redirectedPrograms++;
-        geometryDrawnThisFrame = true;
+        int stage = currentStage;
+        int resolved = activeStageResolved;
+        if (inShadowPass || isShadowStage(stage) || isShadowStage(resolved)) {
+            shadowDrawnThisFrame = true;
+        } else if (isGbufferStage(stage)) {
+            geometryDrawnThisFrame = true;
+        }
         reapplyUniformsIfNeeded(target);
         return target;
     }
@@ -2877,8 +2915,10 @@ public final class ShaderGbufferBridge {
                 return;
             }
             redirectedPrograms++;
-            geometryDrawnThisFrame = true;
-            if (!inShadowPass && isGbufferStage(stage)) {
+            if (inShadowPass || isShadowStage(stage) || isShadowStage(resolvedStage)) {
+                shadowDrawnThisFrame = true;
+            } else if (isGbufferStage(stage)) {
+                geometryDrawnThisFrame = true;
                 drawsInGbuffer++;
                 if (!warnedUnpopulatedUniforms && !uniforms.hasPopulatedMatrices() && !hasCapturedMv) {
                     warnedUnpopulatedUniforms = true;
@@ -3543,6 +3583,7 @@ public final class ShaderGbufferBridge {
                 depthtex1BlitFailuresThisFrame = 0;
                 depthtex1BlitWarnedThisFrame = false;
                 geometryDrawnThisFrame = false;
+                shadowDrawnThisFrame = false;
                 gbufferClearedThisFrame = false;
                 drawsInGbuffer = 0L;
                 drawSwapped = false;
@@ -3983,15 +4024,18 @@ public final class ShaderGbufferBridge {
         boolean claimedStandalone = false;
         boolean committedStandalone = false;
         boolean reentrant = false;
+        boolean unwindToSkip = false;
         synchronized (lifecycleLock) {
             if (!enabled) {
                 return 0;
             }
             if (enteringScope) {
                 reentrant = true;
-            } else if (!inShadowPass && stageProgramsFullyResolved
-                    && stagePrograms[stage] <= 0 && currentStage == STAGE_NONE) {
-                return 0;
+            } else if (!inShadowPass && stageProgramsFullyResolved && stagePrograms[stage] <= 0) {
+                if (currentStage == STAGE_NONE) {
+                    return 0;
+                }
+                unwindToSkip = true;
             } else if (!inFrame && !inShadowPass && currentStage == STAGE_NONE) {
                 if (frameThread == null) {
                     frameThread = self;
@@ -4002,6 +4046,10 @@ public final class ShaderGbufferBridge {
         }
         if (reentrant) {
             logWarn(diag, "GBUFFER_STAGE_REENTRANT", "beginStage called while another scope is entering");
+            return 0;
+        }
+        if (unwindToSkip) {
+            endStage();
             return 0;
         }
 
@@ -4173,6 +4221,10 @@ public final class ShaderGbufferBridge {
                 if (prog > 0 && !drawScoped && prog != currentProgram) {
                     useProgramInternal(prog, false);
                     changedProgram = true;
+                } else if (inShadowPass && stageProgramsFullyResolved && prog <= 0 && !drawScoped
+                        && currentProgram != savedShadowProgram) {
+                    useProgramInternal(savedShadowProgram, true);
+                    changedProgram = true;
                 }
 
                 if (stage == STAGE_SHADOW_ENTITIES
@@ -4196,8 +4248,9 @@ public final class ShaderGbufferBridge {
                     uploadGbufferUniforms(prog, stage, resolvedStage);
                 }
 
-                int[] bufs = stageDrawBuffers[stage];
-                if (bufs == null && resolvedStage > STAGE_NONE) {
+                boolean skipResolvedZero = stageProgramsFullyResolved && prog <= 0;
+                int[] bufs = skipResolvedZero ? null : stageDrawBuffers[stage];
+                if (!skipResolvedZero && bufs == null && resolvedStage > STAGE_NONE) {
                     bufs = stageDrawBuffers[resolvedStage];
                 }
                 if (bufs != null) {
@@ -4272,9 +4325,10 @@ public final class ShaderGbufferBridge {
                 if (wasStageNone) {
                     savedStageProgram = prevSavedStageProgram;
                 }
-                if (changedProgram || (!isEffectiveDrawScopedSwap() && currentProgram != prevProgram)) {
+                int restoreProg = prevProgram >= 0 ? prevProgram : savedStageProgram;
+                if (changedProgram || (!isEffectiveDrawScopedSwap() && currentProgram != restoreProg)) {
                     try {
-                        useProgramInternal(prevProgram, true);
+                        useProgramInternal(restoreProg, true);
                     } catch (Throwable rt) {
                         recordRestoreFailure("beginStage.useProgram", t, rt);
                     }
