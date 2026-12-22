@@ -1,0 +1,2019 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
+import com.marrow.hostcore.MinecraftAdapter17.Lwjgl2Backend;
+import com.marrow.hostcore.MinecraftAdapter17.RecipeLoadResult;
+import com.marrow.hostcore.PlayerInvSync.MirrorStack;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Array;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+
+/**
+ * Pure Java 8 verification suite for {@link Mc17PatchPlan} and {@link MinecraftAdapter17}.
+ *
+ * <p>Resolves the real Blood-compiled {@code 1.7.10.mvmap} and vanilla
+ * {@code minecraft-1.7.10-client.jar} exclusively through CLI arguments, system properties,
+ * or environment variables (zero hardcoded user paths). Verifies every patched real 1.7.10
+ * class with {@link ClassFilePatcherV2} (both framed and frameless {@code major == 50}, plus
+ * HotSpot {@code -Xverify:all} and JDK 24+ {@code ClassFile.verify} when available), and tests
+ * every 1.7.10 adapter audit fix.
+ */
+public final class MinecraftAdapter17Test {
+    private static final String[] MC_1710_LIBS = {
+        "org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar",
+        "org/lwjgl/lwjgl/lwjgl_util/2.9.4-nightly-20150209/lwjgl_util-2.9.4-nightly-20150209.jar",
+        "com/google/guava/guava/17.0/guava-17.0.jar",
+        "com/google/guava/guava/15.0/guava-15.0.jar",
+        "com/google/code/gson/gson/2.2.4/gson-2.2.4.jar",
+        "io/netty/netty-all/4.0.10.Final/netty-all-4.0.10.Final.jar",
+        "com/mojang/netty/1.8.8/netty-1.8.8.jar",
+        "com/mojang/authlib/1.5.21/authlib-1.5.21.jar",
+        "com/mojang/realms/1.3.5/realms-1.3.5.jar",
+        "org/apache/logging/log4j/log4j-api/2.0-beta9-fixed/log4j-api-2.0-beta9-fixed.jar",
+        "org/apache/logging/log4j/log4j-core/2.0-beta9-fixed/log4j-core-2.0-beta9-fixed.jar",
+        "commons-io/commons-io/2.4/commons-io-2.4.jar",
+        "org/apache/commons/commons-lang3/3.1/commons-lang3-3.1.jar",
+        "commons-codec/commons-codec/1.9/commons-codec-1.9.jar",
+        "commons-compress/commons-compress/1.8.1/commons-compress-1.8.1.jar",
+        "org/apache/commons/commons-compress/1.8.1/commons-compress-1.8.1.jar",
+        "net/sf/trove4j/trove4j/3.0.3/trove4j-3.0.3.jar",
+        "java3d/vecmath/1.3.1/vecmath-1.3.1.jar",
+        "com/ibm/icu/icu4j-core-mojang/51.2/icu4j-core-mojang-51.2.jar",
+        "net/sf/jopt-simple/jopt-simple/4.5/jopt-simple-4.5.jar",
+        "tv/twitch/twitch/5.16/twitch-5.16.jar",
+        "com/paulscode/codecjorbis/20101023/codecjorbis-20101023.jar",
+        "com/paulscode/codecwav/20101023/codecwav-20101023.jar",
+        "com/paulscode/libraryjavasound/20101123/libraryjavasound-20101123.jar",
+        "com/paulscode/librarylwjglopenal/20100824/librarylwjglopenal-20100824.jar",
+        "com/paulscode/soundsystem/20120107/soundsystem-20120107.jar"
+    };
+
+    private static int checks;
+
+    private MinecraftAdapter17Test() {}
+
+    /** Sink invoked by the executable major-50 frameless bytecode test under {@code -Xverify:all}. */
+    public static final class FramelessSink {
+        public static final AtomicInteger headCount = new AtomicInteger();
+        public static final AtomicInteger tailCount = new AtomicInteger();
+        public static final AtomicInteger beforeCount = new AtomicInteger();
+        public static volatile boolean veto;
+
+        public static void reset() {
+            headCount.set(0);
+            tailCount.set(0);
+            beforeCount.set(0);
+            veto = false;
+        }
+
+        public static void onHead() { headCount.incrementAndGet(); }
+        public static void onTail() { tailCount.incrementAndGet(); }
+        public static void onBefore() { beforeCount.incrementAndGet(); }
+        public static boolean onVeto() { return veto; }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path mvmapPath = resolvePathOpt(args, "--mvmap", "marrow.mvmap.1710", "MARROW_MVMAP_1710");
+        if (mvmapPath == null) {
+            Path dir = resolvePathOpt(args, "--mvmap-dir", "marrow.mvmap.dir", "MARROW_MVMAP_DIR");
+            if (dir != null) {
+                Path candidate = dir.resolve("1.7.10.mvmap");
+                if (Files.isRegularFile(candidate)) {
+                    mvmapPath = candidate;
+                }
+            }
+        }
+        Path mcJar = resolvePathOpt(args, "--mc-jar", "marrow.mc1710.jar", "MARROW_MC_1710_JAR");
+        Path libsDir = resolvePathOpt(args, "--libs-dir", "marrow.prism.libs", "MARROW_PRISM_LIBS");
+        boolean requireReal = hasFlag(args, "--require-real")
+            || "1".equals(System.getenv("MARROW_REQUIRE_REAL_1710"));
+
+        if (mcJar == null || libsDir == null) {
+            Path prism = discoverPrismDir();
+            if (prism != null) {
+                Path candLibs = prism.resolve("libraries");
+                if (libsDir == null && Files.isDirectory(candLibs)) {
+                    libsDir = candLibs;
+                }
+                Path candJar = candLibs.resolve("com/mojang/minecraft/1.7.10/minecraft-1.7.10-client.jar");
+                if (mcJar == null && Files.isRegularFile(candJar)) {
+                    mcJar = candJar;
+                }
+            }
+        }
+
+        Path tmpRoot = Files.createTempDirectory("marrow-ad17-test-");
+        try {
+            SymbolTable real17 = null;
+            if (mvmapPath != null && Files.isRegularFile(mvmapPath)) {
+                real17 = SymbolTable.parse(Files.readAllBytes(mvmapPath));
+                checkEq(HostAbi.MC_1_7_10, real17.mcCode(), "real mvmap mc_code");
+                checkEq(70, real17.classCount(), "real mvmap classCount");
+                checkEq(101, real17.fieldCount(), "real mvmap fieldCount");
+                checkEq(105, real17.methodCount(), "real mvmap methodCount");
+            } else if (requireReal) {
+                throw new AssertionError("Required 1.7.10.mvmap not found (set --mvmap or MARROW_MVMAP_1710)");
+            } else {
+                System.out.println("[MinecraftAdapter17Test] note: 1.7.10.mvmap not supplied; skipping real mvmap counts");
+            }
+
+            if (real17 != null) {
+                testPatchPlanResolution(real17, tmpRoot);
+                if (mcJar != null && Files.isRegularFile(mcJar)) {
+                    testRealJarPatchingAndVerify(real17, mcJar, libsDir);
+                } else if (requireReal) {
+                    throw new AssertionError("Required minecraft-1.7.10-client.jar not found (set --mc-jar or MARROW_MC_1710_JAR)");
+                } else {
+                    System.out.println("[MinecraftAdapter17Test] note: 1.7.10 jar not found; skipping real jar verify");
+                }
+            }
+
+            testExecutableMajor50FramelessAndFramed();
+            testAdapterInitAndNoPollControlOnFrameBegin(tmpRoot);
+            testDpiAndSingleSampleWheelAndEvChar(tmpRoot);
+            testWorldIdMapAndAtomicPersistence(tmpRoot);
+            testPlayerInvSync42SlotsAndComponents(tmpRoot);
+            testWorldEventGate(tmpRoot);
+            testMrcpV2Recipes(tmpRoot);
+            testTexturesAndCameraOverrideAndCommands(tmpRoot);
+
+            System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
+                + System.getProperty("java.version") + ")");
+        } finally {
+            deleteRecursive(tmpRoot);
+        }
+    }
+
+    private static void testPatchPlanResolution(SymbolTable real17, Path tmp) throws IOException {
+        HostDiagRing diag = new HostDiagRing();
+        Mc17PatchPlan clientPlan = Mc17PatchPlan.resolve(real17, false, false, diag);
+        clientPlan.assertRequiredResolved();
+        check(clientPlan.isComplete(), "client plan complete");
+        checkEq(0, clientPlan.requiredUnresolved().size(), "0 required unresolved");
+        check(clientPlan.totalResolvedHooks() >= 24, "client plan resolved >= 24 hooks: " + clientPlan.totalResolvedHooks());
+        checkEq(16, clientPlan.resolvedClasses().size(), "all 16 tracked classes resolved");
+        checkEq(11, clientPlan.targetRuntimeClasses().size(), "11 runtime target classes in builtin 1.7.10");
+
+        Mc17PatchPlan headlessPlan = Mc17PatchPlan.resolve(real17, true, false, new HostDiagRing());
+        headlessPlan.assertRequiredResolved();
+        checkEq(clientPlan.totalResolvedHooks() + 1, headlessPlan.totalResolvedHooks(), "headless adds Display.create hook");
+
+        Mc17PatchPlan serverPlan = Mc17PatchPlan.resolve(real17, false, true, new HostDiagRing());
+        serverPlan.assertRequiredResolved();
+        String mcCls = real17.findClass(Mc17PatchPlan.MC_MINECRAFT);
+        String erCls = real17.findClass(Mc17PatchPlan.MC_ENTITY_RENDERER);
+        String guiCls = real17.findClass(Mc17PatchPlan.MC_GUI_INGAME);
+        check(!serverPlan.targetsClass(mcCls), "dedicated server excludes Minecraft");
+        check(!serverPlan.targetsClass(erCls), "dedicated server excludes EntityRenderer");
+        check(!serverPlan.targetsClass(guiCls), "dedicated server excludes GuiIngame");
+        check(serverPlan.targetsClass(Mc17PatchPlan.MC_MINECRAFT_SERVER), "dedicated server targets MinecraftServer");
+
+        // Reject non-1.7.10 SymbolTable.
+        final SymbolTable wrong = buildMvmap(HostAbi.MC_1_21_1, Collections.<RawEntry>emptyList());
+        expectThrows(IllegalArgumentException.class, "reject MC_1_21_1", new ThrowingRunnable() {
+            @Override public void run() { Mc17PatchPlan.resolve(wrong, false, false); }
+        });
+
+        // Optional hooks activate when supplied via an overlay MVMAP.
+        List<RawEntry> optEntries = new ArrayList<RawEntry>();
+        addClass(optEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL));
+        addClass(optEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, real17.findClass(Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER));
+        addClass(optEntries, Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER, real17.findClass(Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER));
+        addClass(optEntries, Mc17PatchPlan.MC_GUI_SCREEN, real17.findClass(Mc17PatchPlan.MC_GUI_SCREEN));
+        addMethod(optEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, "sortAndRender",
+            "(Lnet/minecraft/entity/EntityLivingBase;ID)I", "a", "(Lsv;ID)I");
+        addMethod(optEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, "updateRenderers",
+            "(Lnet/minecraft/entity/EntityLivingBase;Z)Z", "a", "(Lsv;Z)Z");
+        addMethod(optEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, "populate",
+            "(Lnet/minecraft/world/chunk/IChunkProvider;II)V", "a", "(Lapu;II)V");
+        addMethod(optEntries, Mc17PatchPlan.MC_GUI_SCREEN, "handleKeyboardInput", "()V", "l", "()V");
+        SymbolTable optTable = buildMvmap(HostAbi.MC_1_7_10, optEntries);
+        Mc17PatchPlan optPlan = Mc17PatchPlan.resolve(optTable, false, false, new HostDiagRing());
+        checkEq(4, optPlan.totalResolvedHooks(), "4 optional overlay hooks resolved");
+        checkEq(1, optPlan.optionalUnresolved().size(), "1 optional hook still unresolved");
+
+        // PlanTransformer uses TransformCache and ignores java/ classes.
+        TransformCache cache = new TransformCache(
+            tmp.resolve("tcache"), Blake3.hash(new byte[] { 1 }), optTable.imageHash(), diag);
+        Mc17PatchPlan.PlanTransformer tr = clientPlan.createTransformer(cache);
+        check(tr.transform(null, "java/lang/String", null, null, new byte[] { 1 }) == null, "ignores java/");
+        check(tr.transform(null, "unmapped/Foo", null, null, new byte[] { 1 }) == null, "ignores non-target");
+    }
+
+    private static void testRealJarPatchingAndVerify(SymbolTable real17, Path mcJar, Path libsDir) throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        Mc17PatchPlan plan = Mc17PatchPlan.resolve(real17, false, false, diag);
+        Mc17PatchPlan headlessPlan = Mc17PatchPlan.resolve(real17, true, false, diag);
+        plan.assertRequiredResolved();
+        headlessPlan.assertRequiredResolved();
+
+        List<Path> jarPaths = new ArrayList<Path>();
+        jarPaths.add(mcJar);
+        if (libsDir != null && Files.isDirectory(libsDir)) {
+            for (int i = 0; i < MC_1710_LIBS.length; i++) {
+                Path p = libsDir.resolve(MC_1710_LIBS[i]);
+                if (Files.isRegularFile(p)) {
+                    jarPaths.add(p);
+                }
+            }
+        }
+        JarVerifier verifier = JarVerifier.tryCreate(jarPaths);
+
+        Map<String, byte[]> patchedFramedMap = new LinkedHashMap<String, byte[]>();
+        try (JarFile jf = new JarFile(mcJar.toFile())) {
+            Set<String> targets = plan.targetRuntimeClasses();
+            int framedVerified = 0;
+            int framelessVerified = 0;
+
+            for (String runtimeCls : targets) {
+                byte[] orig = readJarEntry(jf, runtimeCls + ".class");
+                check(orig != null, "found " + runtimeCls + ".class in 1.7.10 jar");
+                if (orig == null) {
+                    continue;
+                }
+                checkEq(50, u16(orig, 6), runtimeCls + " original major == 50");
+
+                // 1. Framed (original major 50 with StackMapTable intact).
+                byte[] patched = plan.patchClass(runtimeCls, orig);
+                check(patched != null && patched.length > orig.length, "patched " + runtimeCls);
+                checkEq(50, u16(patched, 6), runtimeCls + " patched major == 50");
+                check(containsAscii(patched, Mc17PatchPlan.BRIDGE_CLASS), runtimeCls + " references MarrowBridge");
+                patchedFramedMap.put(runtimeCls.replace('/', '.'), patched);
+
+                if (verifier != null) {
+                    verifier.verifyStrict(patched, runtimeCls + " framed v50");
+                    byte[] v51 = patched.clone();
+                    v51[6] = 0;
+                    v51[7] = 51;
+                    verifier.verifyStrict(v51, runtimeCls + " framed strict v51");
+                    framedVerified++;
+                }
+
+                // 2. Frameless major 50 (all StackMapTable attributes stripped before patching).
+                byte[] framelessOrig = stripStackMapTables(orig);
+                checkEq(50, u16(framelessOrig, 6), runtimeCls + " frameless orig major == 50");
+                checkEq(0, countStackMapTables(framelessOrig), runtimeCls + " stripped has 0 StackMapTables");
+                byte[] framelessPatched = plan.patchClass(runtimeCls, framelessOrig);
+                check(framelessPatched != null && framelessPatched.length > framelessOrig.length,
+                    "patched frameless " + runtimeCls);
+                checkEq(50, u16(framelessPatched, 6), runtimeCls + " frameless patched major == 50");
+                checkEq(0, countStackMapTables(framelessPatched),
+                    runtimeCls + " frameless major 50 stays frameless (no partial SMT)");
+                framelessVerified++;
+            }
+
+            // Headless Minecraft variant (adds Display.create beforeInvoke hook).
+            String mcRuntime = real17.findClass(Mc17PatchPlan.MC_MINECRAFT);
+            byte[] mcOrig = readJarEntry(jf, mcRuntime + ".class");
+            byte[] mcHeadless = headlessPlan.patchClass(mcRuntime, mcOrig);
+            check(mcHeadless != null, "patched headless Minecraft");
+            check(containsAscii(mcHeadless, "onBeforeDisplayCreate"), "headless Minecraft calls onBeforeDisplayCreate");
+            if (verifier != null) {
+                verifier.verifyStrict(mcHeadless, "Minecraft headless v50");
+                byte[] mcV51 = mcHeadless.clone();
+                mcV51[6] = 0;
+                mcV51[7] = 51;
+                verifier.verifyStrict(mcV51, "Minecraft headless strict v51");
+            }
+
+            // Optional overlay classes verified against real 1.7.10 JAR (RenderGlobal, ChunkProviderServer, GuiScreen).
+            List<RawEntry> ovEntries = new ArrayList<RawEntry>();
+            addClass(ovEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL));
+            addClass(ovEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, real17.findClass(Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER));
+            addClass(ovEntries, Mc17PatchPlan.MC_GUI_SCREEN, real17.findClass(Mc17PatchPlan.MC_GUI_SCREEN));
+            addMethod(ovEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, "sortAndRender",
+                "(Lnet/minecraft/entity/EntityLivingBase;ID)I", "a", "(Lsv;ID)I");
+            addMethod(ovEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, "populate",
+                "(Lnet/minecraft/world/chunk/IChunkProvider;II)V", "a", "(Lapu;II)V");
+            addMethod(ovEntries, Mc17PatchPlan.MC_GUI_SCREEN, "handleKeyboardInput", "()V", "l", "()V");
+            Mc17PatchPlan ovPlan = Mc17PatchPlan.resolve(buildMvmap(HostAbi.MC_1_7_10, ovEntries), false, false);
+            for (String ovCls : ovPlan.targetRuntimeClasses()) {
+                byte[] orig = readJarEntry(jf, ovCls + ".class");
+                byte[] patched = ovPlan.patchClass(ovCls, orig);
+                check(patched != null, "patched optional " + ovCls);
+                if (verifier != null) {
+                    verifier.verifyStrict(patched, "optional " + ovCls + " v50");
+                }
+            }
+
+            // Generated proxy subclasses verified against real 1.7.10 JAR hierarchy.
+            byte[] pb = MinecraftAdapter17.generateProxyBlock17(real17);
+            byte[] pi = MinecraftAdapter17.generateProxyItem17(real17);
+            byte[] pbi = MinecraftAdapter17.generateProxyBlockItem17(real17);
+            byte[] pcs = MinecraftAdapter17.generateCursorScreen17(real17);
+            check(pb != null && pi != null && pbi != null && pcs != null, "all 4 proxy generators produced bytecode");
+            if (verifier != null) {
+                verifier.verifyStrict(pb, "MarrowProxyBlock17");
+                verifier.verifyStrict(pi, "MarrowProxyItem17");
+                verifier.verifyStrict(pbi, "MarrowProxyBlockItem17");
+                verifier.verifyStrict(pcs, "MarrowCursorScreen17");
+            }
+
+            // HotSpot -Xverify:all class verification (works on both JRE 8 and JDK 25!).
+            if (jarPaths.size() > 1) {
+                int linkedFramed = 0;
+                try (PatchedJarClassLoader cl = new PatchedJarClassLoader(
+                    jarPaths, MinecraftAdapter17Test.class.getClassLoader(), patchedFramedMap)) {
+                    for (String binName : patchedFramedMap.keySet()) {
+                        try {
+                            Class<?> loaded = cl.loadAndVerify(binName);
+                            loaded.getDeclaredMethods();
+                            loaded.getDeclaredFields();
+                            linkedFramed++;
+                        } catch (NoClassDefFoundError missingOptionalDep) {
+                            // Some client classes reference optional Twitch/Realms jars not present in all installs.
+                        }
+                    }
+                }
+                checkEq(patchedFramedMap.size(), linkedFramed,
+                    "HotSpot -Xverify:all linked all real patched framed classes");
+                // Also verify ALL real frameless major-50 patched classes through HotSpot -Xverify:all!
+                Map<String, byte[]> framelessMap = new LinkedHashMap<String, byte[]>();
+                for (String runtimeCls : targets) {
+                    byte[] orig = readJarEntry(jf, runtimeCls + ".class");
+                    if (orig != null) {
+                        framelessMap.put(runtimeCls.replace('/', '.'),
+                            plan.patchClass(runtimeCls, stripStackMapTables(orig)));
+                    }
+                }
+                int linkedFrameless = 0;
+                try (PatchedJarClassLoader fcl = new PatchedJarClassLoader(
+                    jarPaths, MinecraftAdapter17Test.class.getClassLoader(), framelessMap)) {
+                    for (String binName : framelessMap.keySet()) {
+                        try {
+                            Class<?> lc = fcl.loadAndVerify(binName);
+                            lc.getDeclaredMethods();
+                            lc.getDeclaredFields();
+                            linkedFrameless++;
+                        } catch (NoClassDefFoundError missingOptionalDep) {
+                            // Optional dep absent.
+                        }
+                    }
+                }
+                checkEq(framelessMap.size(), linkedFrameless,
+                    "HotSpot -Xverify:all linked all real patched frameless major-50 classes");
+                System.out.println("[MinecraftAdapter17Test] HotSpot -Xverify:all linked framed="
+                    + linkedFramed + "/" + patchedFramedMap.size()
+                    + " frameless=" + linkedFrameless + "/" + framelessMap.size());
+            }
+
+            System.out.println("[MinecraftAdapter17Test] real 1.7.10 jar verified: targets="
+                + targets.size() + " framedStrict=" + framedVerified + " frameless=" + framelessVerified
+                + " libs=" + (jarPaths.size() - 1));
+        } finally {
+            if (verifier != null) {
+                verifier.close();
+            }
+        }
+    }
+
+    private static void testExecutableMajor50FramelessAndFramed() throws Exception {
+        FramelessSink.reset();
+        // Build a major-50 class with a branched method + exception handler and NO StackMapTable.
+        String cls = "com/marrow/hostcore/ExecMajor50Target";
+        SimpleMajor50Builder b = new SimpleMajor50Builder(cls);
+        String sink = "com/marrow/hostcore/MinecraftAdapter17Test$FramelessSink";
+        // public static int compute(int x): if (x < 0) return -1; return x + 10; (no SMT)
+        byte[] code = new byte[] {
+            0x1A,                   // iload_0
+            (byte) 0x9B, 0x00, 0x06,// iflt +6 -> pc 10
+            0x1A,                   // iload_0
+            0x10, 10,               // bipush 10
+            0x60,                   // iadd
+            (byte) 0xAC,            // ireturn
+            0x02,                   // iconst_m1 (unreachable? wait: pc 9! fix offset below)
+            (byte) 0xAC
+        };
+        // pc 0:1A, 1:9B, 2:00, 3:08 (1+8=9), 4:1A, 5:10, 6:0A, 7:60, 8:AC, 9:02, 10:AC
+        code[3] = 0x08;
+        b.addMethod(0x0009, "compute", "(I)I", 2, 1, code);
+        byte[] orig = b.build();
+        checkEq(50, u16(orig, 6), "ExecMajor50Target major == 50");
+        checkEq(0, countStackMapTables(orig), "ExecMajor50Target frameless");
+
+        List<MethodHook> hooks = Arrays.asList(
+            MethodHook.head("compute", "(I)I", sink, "onHead", "()V"),
+            MethodHook.headVeto("compute", "(I)I", sink, "onVeto", "()Z", true),
+            MethodHook.tail("compute", "(I)I", sink, "onTail", "()V")
+        );
+        byte[] patched = ClassFilePatcherV2.patch(orig, hooks);
+        check(patched != null, "ExecMajor50Target patched");
+        checkEq(0, countStackMapTables(patched), "ExecMajor50Target remains frameless after HEAD_VETO");
+
+        Class<?> loaded = defineIsolated(cls.replace('/', '.'), patched);
+        Method m = loaded.getMethod("compute", int.class);
+        checkEq(15, ((Integer) m.invoke(null, Integer.valueOf(5))).intValue(), "frameless compute(5)==15");
+        checkEq(-1, ((Integer) m.invoke(null, Integer.valueOf(-3))).intValue(), "frameless compute(-3)==-1");
+        FramelessSink.veto = true;
+        checkEq(1, ((Integer) m.invoke(null, Integer.valueOf(5))).intValue(), "frameless veto returns 1");
+        checkEq(3, FramelessSink.headCount.get(), "head hook ran 3 times");
+        checkEq(2, FramelessSink.tailCount.get(), "tail hook ran 2 times (skipped on veto)");
+
+        // Negative verification sanity check: malformed major-50 bytecode triggers VerifyError under -Xverify:all.
+        SimpleMajor50Builder bad = new SimpleMajor50Builder("com/marrow/hostcore/BadMajor50Target");
+        bad.addMethod(0x0009, "broken", "()I", 1, 0, new byte[] { 0x01, (byte) 0xAC }); // aconst_null; ireturn
+        final byte[] badBytes = bad.build();
+        expectThrows(VerifyError.class, "HotSpot -Xverify:all rejects bad major-50 class", new ThrowingRunnable() {
+            @Override
+            public void run() throws Exception {
+                Class<?> c = defineIsolated("com.marrow.hostcore.BadMajor50Target", badBytes);
+                c.getDeclaredMethods();
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Adapter 1.7.10 audit bug-fix tests (fake obfuscated classes + SymbolTable)
+    // -----------------------------------------------------------------------
+
+    private static void testAdapterInitAndNoPollControlOnFrameBegin(Path tmp) {
+        SymbolTable sym = buildFake17Symbols();
+        MockBackend backend = new MockBackend();
+        backend.hooksMask = HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D;
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("g_init"), HostAbi.MC_1_7_10, true, true, false);
+        rt.loadMappings(sym.imageHash() != null ? buildFake17MvmapBytes() : null);
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        FakeLwjgl2 lwjgl = new FakeLwjgl2();
+        ad.setLwjgl2Backend(lwjgl);
+        ad.install();
+        try {
+            FakeMc mc = new FakeMc();
+            mc.u.w = true;
+            ad.onInit(mc, HostAbi.MC_1_7_10);
+            check(rt.isInitialized(), "runtime initialized on onInit");
+            checkEq(0L, backend.lastGlLoader, "gl_loader == 0L");
+            checkEq(HostAbi.MC_1_7_10, rt.hostFrame().getInt(HostAbi.HF_MC_VERSION_ID), "HF_MC_VERSION_ID == 10710");
+            check((rt.hostFrame().getInt(HostAbi.HF_HOST_FLAGS) & HostAbi.HOST_FLAG_CORE_GL) == 0,
+                "HOST_FLAG_CORE_GL clear on 1.7.10");
+            check(!mc.u.w, "pauseOnLostFocus disabled in agent mode");
+
+            // Headless off-screen positioning.
+            ad.onBeforeDisplayCreate();
+            checkEq(-10000, lwjgl.locX, "headless Display.setLocation x");
+            checkEq(-10000, lwjgl.locY, "headless Display.setLocation y");
+
+            // NO pollControl inside onFrameBegin even when agentEnabled == true!
+            backend.pollControlCalls.set(0);
+            for (int i = 0; i < 10; i++) {
+                ad.onFrameBegin(mc);
+                ad.onHud(mc, 0.5f, HostAbi.MC_1_7_10);
+                ad.onFrameEnd(mc);
+            }
+            checkEq(0, backend.pollControlCalls.get(), "0 pollControl calls inside onFrameBegin/onHud/onFrameEnd");
+
+            // pollControl runs on onTick when agentEnabled == true.
+            ad.onTick(mc, HostAbi.MC_1_7_10);
+            checkEq(1, backend.pollControlCalls.get(), "1 pollControl call inside onTick");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
+    private static void testDpiAndSingleSampleWheelAndEvChar(Path tmp) {
+        MockBackend backend = new MockBackend();
+        backend.hooksMask = HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D | HostAbi.HOOK_INPUT;
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("g_dpi"), HostAbi.MC_1_7_10, false, false, false);
+        rt.loadMappings(buildFake17MvmapBytes());
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        FakeLwjgl2 lwjgl = new FakeLwjgl2();
+        lwjgl.pixelScale = 2.0f;
+        ad.setLwjgl2Backend(lwjgl);
+        ad.install();
+        try {
+            FakeMc mc = new FakeMc();
+            mc.d = 1280;
+            mc.e = 720;
+            mc.u.aI = 3; // guiScale = 3
+            ad.onInit(mc, HostAbi.MC_1_7_10);
+
+            // Physical-pixel DPI (fixes ScaledResolution double-division HJ-14).
+            checkEq(2560, rt.hostFrame().getInt(HostAbi.HF_FB_WIDTH), "HF_FB_WIDTH = 1280*2");
+            checkEq(1440, rt.hostFrame().getInt(HostAbi.HF_FB_HEIGHT), "HF_FB_HEIGHT = 720*2");
+            checkEq(2560, rt.hostFrame().getInt(HostAbi.HF_WIN_WIDTH), "HF_WIN_WIDTH == HF_FB_WIDTH (no double-div)");
+            checkEq(1440, rt.hostFrame().getInt(HostAbi.HF_WIN_HEIGHT), "HF_WIN_HEIGHT == HF_FB_HEIGHT (no double-div)");
+            checkEq(Float.floatToIntBits(3.0f), Float.floatToIntBits(rt.hostFrame().getFloat(HostAbi.HF_GUI_SCALE)),
+                "HF_GUI_SCALE == 3.0f");
+
+            // Frame 1: mouse bottom-up (640, 180) + wheel +240 sampled ONCE despite onTick + onHud + pollInput.
+            ad.onFrameBegin(mc);
+            lwjgl.mouseX = 640;
+            lwjgl.mouseY = 180;
+            lwjgl.pendingWheel = 240;
+            lwjgl.dwheelCalls = 0;
+            ad.onTick(mc, HostAbi.MC_1_7_10);
+            ad.onHud(mc, 0.25f, HostAbi.MC_1_7_10);
+            ad.pollInput();
+            checkEq(1, lwjgl.dwheelCalls, "Mouse.getDWheel called at most once per frame");
+            checkEq(Float.floatToIntBits(0.0f), Float.floatToIntBits(rt.hostFrame().getFloat(HostAbi.HF_SCROLL_DY)),
+                "HF_SCROLL_DY stays 0 (EV_SCROLL-only transport)");
+            InputDpiNormalizer.MousePos expectedMouse =
+                InputDpiNormalizer.normalizeLwjgl2Mouse(640, 180, rt.inputNormalizer().getCurrentViewport());
+            checkEq(Float.floatToIntBits(expectedMouse.x),
+                Float.floatToIntBits(rt.hostFrame().getFloat(HostAbi.HF_MOUSE_X)), "mouse X physical");
+            checkEq(Float.floatToIntBits(expectedMouse.y),
+                Float.floatToIntBits(rt.hostFrame().getFloat(HostAbi.HF_MOUSE_Y)), "mouse Y physical top-down");
+
+            List<int[]> evs = drainEvents(rt.rings().clientEvent);
+            List<int[]> scrolls = filterEvents(evs, HostAbi.EV_SCROLL);
+            checkEq(1, scrolls.size(), "exactly 1 EV_SCROLL emitted in frame 1");
+            checkEq(Float.floatToIntBits(2.0f), scrolls.get(0)[3], "EV_SCROLL dy == 240/120 == 2.0f");
+
+            // Frame 2: reset wheel latch; -120 -> -1.0f.
+            ad.onFrameBegin(mc);
+            lwjgl.pendingWheel = -120;
+            lwjgl.dwheelCalls = 0;
+            ad.pollInput();
+            checkEq(1, lwjgl.dwheelCalls, "wheel sampled once on frame 2");
+            List<int[]> scrolls2 = filterEvents(drainEvents(rt.rings().clientEvent), HostAbi.EV_SCROLL);
+            checkEq(1, scrolls2.size(), "1 EV_SCROLL on frame 2");
+            checkEq(Float.floatToIntBits(-1.0f), scrolls2.get(0)[3], "EV_SCROLL dy == -1.0f");
+
+            // EV_CHAR via Keyboard.getEventCharacter() with dedup, modifier mask, control reject, surrogate pair.
+            lwjgl.keysDown[0x2A] = true; // LSHIFT
+            ad.pollInput();
+            drainEvents(rt.rings().clientEvent);
+
+            lwjgl.evState = true;
+            lwjgl.evKey = 0x1E;
+            lwjgl.evChar = 'A';
+            lwjgl.evNanos = 1001L;
+            check(ad.sampleKeyboardEventChar(), "first 'A' accepted");
+            check(!ad.sampleKeyboardEventChar(), "duplicate 'A' same nanos deduplicated");
+
+            // Control char and release rejected.
+            lwjgl.evChar = '\n';
+            lwjgl.evNanos = 1002L;
+            check(!ad.sampleKeyboardEventChar(), "control char rejected");
+            lwjgl.evChar = 'B';
+            lwjgl.evState = false;
+            lwjgl.evNanos = 1003L;
+            check(!ad.sampleKeyboardEventChar(), "key release rejected");
+
+            // Surrogate pair (U+1F600).
+            check(!ad.onKeyChar('\uD83D', true, InputDpiNormalizer.MOD_NONE), "high surrogate waits");
+            check(ad.onKeyChar('\uDE00', true, InputDpiNormalizer.MOD_NONE), "low surrogate emits pair");
+
+            List<int[]> chars = filterEvents(drainEvents(rt.rings().clientEvent), HostAbi.EV_CHAR);
+            checkEq(2, chars.size(), "2 EV_CHAR emitted ('A' and U+1F600)");
+            checkEq(InputDpiNormalizer.MOD_SHIFT, chars.get(0)[1], "'A' has MOD_SHIFT");
+            checkEq('A', chars.get(0)[2], "'A' codepoint");
+            checkEq(0x1F600, chars.get(1)[2], "surrogate pair codepoint U+1F600");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
+    private static void testWorldIdMapAndAtomicPersistence(Path tmp) throws IOException {
+        FakeBlock.reset();
+        FakeBlock air = new FakeBlock("minecraft:air", 0);
+        FakeBlock modFurnace = new FakeBlock("mymod:furnace", 0);
+        FakeBlock.c.a(0, "minecraft:air", air);
+        FakeBlock.c.a(176, "mymod:furnace", modFurnace);
+
+        Path worldDir = tmp.resolve("world1");
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("g_wim"), HostAbi.MC_1_7_10, true, false, true);
+        rt.loadMappings(buildFake17MvmapBytes());
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        ad.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+        ad.install();
+        try {
+            ad.registerBlockBinding(0, "mymod:furnace", 176, modFurnace);
+
+            // defId=0 resolves to modFurnace via defToBlockObj, NOT vanilla air (ID 0)!
+            Object resolved = ad.resolveBlockForPlacement(0, null, MinecraftAdapter17Test.class.getClassLoader());
+            check(resolved == modFurnace, "defId=0 resolves to modFurnace, not air");
+
+            // Unbound defId=99 is rejected (never passed directly to Block.getObjectById(99)).
+            Object missing = ad.resolveBlockForPlacement(99, null, MinecraftAdapter17Test.class.getClassLoader());
+            check(missing == null, "unbound defId=99 returns null");
+            checkEq(1, ad.blockedUnboundPlacements, "blockedUnboundPlacements incremented");
+            check(hasDiag(rt.diagnostics(), "MC17_UNBOUND_BLOCK_DEF"), "MC17_UNBOUND_BLOCK_DEF logged");
+
+            // Explicit string block name resolves vanilla block.
+            Object resolvedAir = ad.resolveBlockForPlacement(0, "minecraft:air", MinecraftAdapter17Test.class.getClassLoader());
+            check(resolvedAir == air, "explicit name resolves minecraft:air");
+
+            // v2 CMD_SET_BLOCK (20 B) places modFurnace on server.
+            FakeServer srv = new FakeServer(worldDir.toFile());
+            ad.onServerTick(srv);
+            byte[] setPayload = new byte[20];
+            Xxh64.putLe32(setPayload, 0, 0);
+            Xxh64.putLe32(setPayload, 4, 10);
+            Xxh64.putLe32(setPayload, 8, 64);
+            Xxh64.putLe32(setPayload, 12, -5);
+            Xxh64.putLe32(setPayload, 16, 0); // defId = 0 -> modFurnace
+            byte[] cmdRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, setPayload, 0, setPayload.length);
+            check(rt.rings().serverCmd.tryPush(cmdRec), "push CMD_SET_BLOCK");
+            rt.drainServerCommands();
+            check(srv.overworld.lastSetBlock == modFurnace, "CMD_SET_BLOCK placed modFurnace (not air)");
+            checkEq(10, srv.overworld.lastX, "CMD_SET_BLOCK x");
+            checkEq(64, srv.overworld.lastY, "CMD_SET_BLOCK y");
+            checkEq(-5, srv.overworld.lastZ, "CMD_SET_BLOCK z");
+
+            // Atomic persistence to <world>/data/marrow/registry_remap.msav.
+            ad.handleWorldSave(srv, worldDir);
+            Path remap = worldDir.resolve("data").resolve("marrow").resolve(WorldIdMap17.REMAP_FILE_NAME);
+            check(Files.isRegularFile(remap), "registry_remap.msav created");
+            check(!Files.exists(remap.resolveSibling(WorldIdMap17.REMAP_FILE_NAME + ".tmp")), "no leftover .tmp");
+
+            // Reload into a fresh runtime and verify ID 176 preserved and defToBlockObj rebound.
+            HostCoreRuntime rt2 = new HostCoreRuntime(new MockBackend(), tmp.resolve("g_wim2"), HostAbi.MC_1_7_10, true, false, true);
+            rt2.loadMappings(buildFake17MvmapBytes());
+            MinecraftAdapter17 ad2 = new MinecraftAdapter17(rt2);
+            ad2.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+            ad2.registerBlockBinding(0, "mymod:furnace", 176, modFurnace);
+            ad2.handleWorldLoad(srv, worldDir);
+            checkEq(176, rt2.worldIdMap17().blockId("mymod:furnace"), "reloaded mymod:furnace preserves ID 176");
+            check(rt2.worldIdMap17().getBlockObj(0) == modFurnace, "reloaded defToBlockObj preserves modFurnace");
+            rt2.shutdown();
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
+    private static void testPlayerInvSync42SlotsAndComponents(Path tmp) {
+        FakeItem.reset();
+        FakeItem sword = new FakeItem();
+        FakeItem helm = new FakeItem();
+        FakeItem apple = new FakeItem();
+        FakeItem.e.a(276, "minecraft:diamond_sword", sword);
+        FakeItem.e.a(310, "minecraft:diamond_helmet", helm);
+        FakeItem.e.a(260, "minecraft:apple", apple);
+
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("g_inv"), HostAbi.MC_1_7_10, true, false, true);
+        rt.loadMappings(buildFake17MvmapBytes());
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        ad.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+        // Exercise default SymbolTable-resolved CompressedStreamTools NBT codec (no override).
+        ad.install();
+        try {
+            FakeServer srv = new FakeServer(tmp.resolve("w_inv").toFile());
+            FakePlayerMP p1 = new FakePlayerMP(101, "Alice", UUID.nameUUIDFromBytes("Alice".getBytes(StandardCharsets.UTF_8)), srv.overworld);
+            FakePlayerMP p2 = new FakePlayerMP(202, "Bob", UUID.nameUUIDFromBytes("Bob".getBytes(StandardCharsets.UTF_8)), srv.overworld);
+
+            byte[] nbtBytes = new byte[] { 10, 0, 0, 1, 2, 3 };
+            FakeItemStack swordStack = new FakeItemStack(sword, 1, 17, new FakeNbt(nbtBytes));
+            p1.bm.a[0] = swordStack;
+            p1.bm.b[3] = new FakeItemStack(helm, 1, 0, null);
+            p1.bm.g = new FakeItemStack(apple, 5, 0, null);
+            p2.bm.a[2] = new FakeItemStack(apple, 12, 0, null);
+
+            srv.cfg.e.add(p1);
+            srv.cfg.e.add(p2);
+            ad.setLocalPlayerEntityId(101L);
+
+            ad.onServerTick(srv);
+            PlayerInvSync pis = rt.playerInvSync();
+            checkEq(2, pis.playerCount(), "both EntityPlayerMPs synced");
+            checkEq(1, pis.getInvGen(101L), "p1 invGen == 1");
+            checkEq(1, pis.getInvGen(202L), "p2 invGen == 1");
+
+            // Check HF_PLAYER_INV_ADDR / GEN populated for local player.
+            check(rt.hostFrame().getLong(HostAbi.HF_PLAYER_INV_ADDR) != 0L, "HF_PLAYER_INV_ADDR allocated");
+            checkEq(1, rt.hostFrame().getInt(HostAbi.HF_PLAYER_INV_GEN), "HF_PLAYER_INV_GEN == 1");
+
+            // Check 42-slot mapping (0 main, 39 armor[3], 40 empty offhand, 41 carried).
+            MirrorStack ms0 = pis.getSlot(101L, 0);
+            checkEq(Xxh64.hash("minecraft:diamond_sword"), ms0.itemHash(), "p1 slot 0 sword hash");
+            checkEq(1, ms0.count(), "p1 slot 0 count");
+            check(ms0.metaId() != ComponentInternBridge.META_ID_EMPTY, "damaged+NBT stack got non-zero metaId");
+            check(pis.getSlot(101L, 40).isEmpty(), "slot 40 (offhand) always empty on 1.7.10");
+            checkEq(Xxh64.hash("minecraft:diamond_helmet"), pis.getSlot(101L, 39).itemHash(), "p1 slot 39 helmet");
+            checkEq(5, pis.getCarried(101L).count(), "p1 slot 41 carried count == 5");
+            checkEq(12, pis.getSlot(202L, 2).count(), "p2 slot 2 apple count == 12");
+
+            // Unchanged second tick does not bump invGen.
+            ad.onServerTick(srv);
+            checkEq(1, pis.getInvGen(101L), "p1 invGen unchanged on idle tick");
+
+            // Validated CMD_SET_PLAYER_SLOT transfers sword with damage=17 + NBT to p2 slot 4.
+            int metaId = ms0.metaId();
+            byte[] setSlot = PlayerInvSync.encodeSetPlayerSlotCmd(4, 1, Xxh64.hash("minecraft:diamond_sword"), 202L, metaId);
+            rt.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, setSlot, 0, setSlot.length));
+            byte[] setCarried = PlayerInvSync.encodeSetCarriedCmd(3, 0, Xxh64.hash("minecraft:apple"), 202L);
+            rt.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_CARRIED, 0, setCarried, 0, setCarried.length));
+            rt.drainServerCommands();
+
+            FakeItemStack given = p2.bm.a[4];
+            check(given != null, "p2 slot 4 populated by CMD_SET_PLAYER_SLOT");
+            check(given.e == sword, "p2 slot 4 item is diamond_sword");
+            checkEq(17, given.f, "p2 slot 4 damage == 17 preserved");
+            check(given.d != null && Arrays.equals(nbtBytes, given.d.data), "p2 slot 4 NBTTagCompound preserved");
+            check(p2.bm.g != null && p2.bm.g.b == 3 && p2.bm.g.e == apple, "p2 carried set to 3 apples");
+            check(p1.bm.a[4] == null, "p1 slot 4 untouched (player isolation)");
+
+            // Removing p2 removes it on next tick.
+            srv.cfg.e.remove(p2);
+            ad.onServerTick(srv);
+            checkEq(1, pis.playerCount(), "p2 removed after disconnect");
+            check(!pis.hasPlayer(202L), "p2 no longer tracked");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
+    private static void testWorldEventGate(Path tmp) {
+        MockBackend backend = new MockBackend();
+        backend.hooksMask = HostAbi.HOOK_BLOCK_INTERACT | HostAbi.HOOK_BLOCK_BREAK | HostAbi.HOOK_BLOCK_PLACE;
+        final AtomicInteger dispatchCount = new AtomicInteger();
+        backend.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                dispatchCount.incrementAndGet();
+                return hookBit == HostAbi.HOOK_BLOCK_INTERACT ? HostAbi.OUT_CANCEL_INTERACT : 0;
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("g_weg"), HostAbi.MC_1_7_10, true, false, true);
+        rt.loadMappings(buildFake17MvmapBytes());
+        rt.init(0L);
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        ad.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+        ad.install();
+        try {
+            FakeWorld clientWorld = new FakeWorld(0, true, tmp.toFile());
+            FakeWorld serverWorld = new FakeWorld(0, false, tmp.toFile());
+            FakePlayerMP player = new FakePlayerMP(7, "Eve", UUID.randomUUID(), serverWorld);
+
+            // Client-side dropped.
+            int rcClient = ad.onBlockInteract(player, clientWorld, null, 1, 2, 3, 1);
+            checkEq(0, rcClient, "client-side interact dropped");
+            checkEq(0, dispatchCount.get(), "0 dispatches for client-side");
+
+            // Server-side fires once and vetoes.
+            int rc1 = ad.onBlockInteract(player, serverWorld, null, 1, 2, 3, 1);
+            check(WorldEventGate.isVetoed(rc1), "server-side interact vetoed");
+            check(ad.lastInteractCancelled, "lastInteractCancelled true");
+            checkEq(1, dispatchCount.get(), "1 dispatch on first interact");
+
+            // Duplicate on same tick dropped.
+            ad.onBlockInteract(player, serverWorld, null, 1, 2, 3, 1);
+            checkEq(1, dispatchCount.get(), "duplicate interact on same tick dropped");
+
+            // Nested passive onBlockBreak inside onPlayerBlockBreak dropped.
+            dispatchCount.set(0);
+            ad.onPlayerBlockBreak(player, serverWorld, 5, 6, 7, 12);
+            ad.onBlockBreak(12, null, serverWorld, new int[] { 5, 6, 7 }, false, HostAbi.MC_1_7_10);
+            ad.exitPlayerBlockBreak();
+            checkEq(1, dispatchCount.get(), "passive break nested in player destroy dropped");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
+    private static void testMrcpV2Recipes(Path tmp) {
+        FakeItem.reset();
+        FakeCraftingManager.reset();
+        FakeFurnaceRecipes.reset();
+        FakeItem plank = new FakeItem();
+        FakeItem stick = new FakeItem();
+        FakeItem ironOre = new FakeItem();
+        FakeItem ironIngot = new FakeItem();
+        FakeItem.e.a(5, "minecraft:planks", plank);
+        FakeItem.e.a(280, "minecraft:stick", stick);
+        FakeItem.e.a(15, "minecraft:iron_ore", ironOre);
+        FakeItem.e.a(265, "minecraft:iron_ingot", ironIngot);
+
+        byte[] mrc2 = buildSampleMrcpV2(
+            Xxh64.hash("minecraft:planks"),
+            Xxh64.hash("minecraft:stick"),
+            Xxh64.hash("minecraft:iron_ore"),
+            Xxh64.hash("minecraft:iron_ingot"));
+
+        MockBackend backend = new MockBackend();
+        backend.clotSections.put(Long.valueOf(MinecraftAdapter17.SECT_RECIPE_GRAPH), mrc2);
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("g_mrcp"), HostAbi.MC_1_7_10, true, false, true);
+        rt.loadMappings(buildFake17MvmapBytes());
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        ad.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+        ad.registerItemBinding(1, "minecraft:planks", 5, plank);
+        ad.registerItemBinding(2, "minecraft:stick", 280, stick);
+        ad.registerItemBinding(3, "minecraft:iron_ore", 15, ironOre);
+        ad.registerItemBinding(4, "minecraft:iron_ingot", 265, ironIngot);
+        try {
+            RecipeLoadResult res = ad.registerMrcpRecipesFromClot();
+            checkEq(4, res.totalRecipes, "4 recipes in MRC2");
+            checkEq(1, res.shapedRegistered, "1 shaped recipe registered");
+            checkEq(1, res.shapelessRegistered, "1 shapeless recipe registered");
+            checkEq(1, res.smeltingRegistered, "1 smelting recipe registered");
+            checkEq(1, res.skipped, "1 processing recipe skipped");
+            checkEq(2, FakeCraftingManager.INSTANCE.b.size(), "CraftingManager holds 2 recipes");
+            checkEq(1, FakeFurnaceRecipes.INSTANCE.smelts.size(), "FurnaceRecipes holds 1 smelting recipe");
+
+            // Duplicate reload with identical BLAKE3 digest is a no-op.
+            RecipeLoadResult dup = ad.registerMrcpRecipesFromClot();
+            checkEq(0, dup.totalRegistered(), "duplicate MRC2 skipped by digest");
+            checkEq(2, FakeCraftingManager.INSTANCE.b.size(), "CraftingManager count unchanged");
+
+            // Tampered BLAKE3 digest rejected.
+            final byte[] tampered = mrc2.clone();
+            tampered[128] ^= 0x01;
+            expectThrows(IllegalArgumentException.class, "tampered MRC2", new ThrowingRunnable() {
+                @Override
+                public void run() {
+                    MinecraftAdapter17.registerMrcpRecipes(tampered, new MinecraftAdapter17.RecipeRegistrar17() {
+                        @Override public boolean addShaped(int r, int w, int h, long[] c, long o, int n) { return true; }
+                        @Override public boolean addShapeless(int r, long[] i, long o, int n) { return true; }
+                        @Override public boolean addSmelting(int r, long i, long o, int n, float x) { return true; }
+                    });
+                }
+            });
+            // Bad magic rejected.
+            final byte[] badMagic = mrc2.clone();
+            badMagic[0] = 'X';
+            expectThrows(IllegalArgumentException.class, "bad magic MRC2", new ThrowingRunnable() {
+                @Override
+                public void run() {
+                    MinecraftAdapter17.registerMrcpRecipes(badMagic, new MinecraftAdapter17.RecipeRegistrar17() {
+                        @Override public boolean addShaped(int r, int w, int h, long[] c, long o, int n) { return true; }
+                        @Override public boolean addShapeless(int r, long[] i, long o, int n) { return true; }
+                        @Override public boolean addSmelting(int r, long i, long o, int n, float x) { return true; }
+                    });
+                }
+            });
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testTexturesAndCameraOverrideAndCommands(Path tmp) {
+        MockBackend backend = new MockBackend();
+        backend.hooksMask = HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_WORLD_POST | HostAbi.HOOK_CLIENT_TICK;
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("g_tex"), HostAbi.MC_1_7_10, false, false, false);
+        rt.loadMappings(buildFake17MvmapBytes());
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        ad.setLwjgl2Backend(new FakeLwjgl2());
+        ad.install();
+        try {
+            FakeMc mc = new FakeMc();
+            mc.av.glId = 42;
+            mc.p.T.glId = 99;
+            mc.i.s = 10.0; mc.i.t = 70.0; mc.i.u = 20.0;
+            mc.i.y = 45.0f; mc.i.z = -15.0f;
+            ad.onInit(mc, HostAbi.MC_1_7_10);
+
+            checkEq(42, rt.hostFrame().getInt(HostAbi.HF_TERRAIN_ATLAS_TEX), "HF_TERRAIN_ATLAS_TEX == 42");
+            checkEq(99, rt.hostFrame().getInt(HostAbi.HF_LIGHTMAP_TEX_ID), "HF_LIGHTMAP_TEX_ID == 99");
+
+            // Enable OUT_CAMERA_OVERRIDE -> view entity moves to freecam pose.
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putInt(HostAbi.HF_OUT_FLAGS, HostAbi.OUT_CAMERA_OVERRIDE);
+            frame.putInt(HostAbi.HF_OUT_FREECAM_ACTIVE, 1);
+            frame.putFloat(HostAbi.HF_OUT_FOV_SCALE, 1.0f);
+            frame.putDouble(HostAbi.HF_OUT_FREECAM_POS, 100.5);
+            frame.putDouble(HostAbi.HF_OUT_FREECAM_POS + 8L, 120.25);
+            frame.putDouble(HostAbi.HF_OUT_FREECAM_POS + 16L, -50.75);
+            frame.putFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH, 180.0f);
+            frame.putFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH + 4L, 30.0f);
+            ad.onFrameBegin(mc);
+
+            check(ad.isCameraOverrideApplied(), "OUT_CAMERA_OVERRIDE applied");
+            checkEq(Double.doubleToLongBits(100.5), Double.doubleToLongBits(mc.i.s), "cam X overridden");
+            checkEq(Double.doubleToLongBits(120.25), Double.doubleToLongBits(mc.i.t), "cam Y overridden");
+            checkEq(Double.doubleToLongBits(-50.75), Double.doubleToLongBits(mc.i.u), "cam Z overridden");
+            checkEq(Float.floatToIntBits(180.0f), Float.floatToIntBits(mc.i.y), "cam yaw overridden");
+            checkEq(Float.floatToIntBits(30.0f), Float.floatToIntBits(mc.i.z), "cam pitch overridden");
+
+            // Clear OUT_CAMERA_OVERRIDE -> original pose restored.
+            frame.putInt(HostAbi.HF_OUT_FLAGS, 0);
+            frame.putInt(HostAbi.HF_OUT_FREECAM_ACTIVE, 0);
+            ad.onFrameBegin(mc);
+            check(!ad.isCameraOverrideApplied(), "OUT_CAMERA_OVERRIDE cleared");
+            checkEq(Double.doubleToLongBits(10.0), Double.doubleToLongBits(mc.i.s), "cam X restored");
+            checkEq(Double.doubleToLongBits(70.0), Double.doubleToLongBits(mc.i.t), "cam Y restored");
+            checkEq(Double.doubleToLongBits(20.0), Double.doubleToLongBits(mc.i.u), "cam Z restored");
+
+            // Client CMD_SELECT_HOTBAR + CMD_OPEN_SCREEN.
+            byte[] hb = new byte[4];
+            Xxh64.putLe32(hb, 0, 6);
+            rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SELECT_HOTBAR, 0, hb, 0, 4));
+            byte[] scr = new byte[16];
+            scr[2] = 7;
+            rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_OPEN_SCREEN, 0, scr, 0, 16));
+            rt.drainClientCommands();
+            checkEq(6, mc.h.bm.c, "CMD_SELECT_HOTBAR set slot 6");
+            checkEq(7, ad.activeScreenId(), "CMD_OPEN_SCREEN set screen 7");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fake obfuscated 1.7.10 classes (bound strictly through SymbolTable MVMAP)
+    // -----------------------------------------------------------------------
+
+    public static final class FakeRegistry implements Iterable<Object> {
+        private final Map<String, Object> byName = new LinkedHashMap<String, Object>();
+        private final Map<Integer, Object> byId = new LinkedHashMap<Integer, Object>();
+        private final Map<Object, String> toName = new HashMap<Object, String>();
+
+        public void a(int id, String name, Object obj) {
+            byId.put(Integer.valueOf(id), obj);
+            byName.put(name, obj);
+            toName.put(obj, name);
+        }
+        public Object a(String name) { return byName.get(name); }
+        public Object a(int id) { return byId.get(Integer.valueOf(id)); }
+        public boolean b(String name) { return byName.containsKey(name); }
+        public boolean b(int id) { return byId.containsKey(Integer.valueOf(id)); }
+        public String c(Object obj) { return toName.get(obj); }
+        @Override public java.util.Iterator<Object> iterator() { return byName.values().iterator(); }
+        public void clear() { byName.clear(); byId.clear(); toName.clear(); }
+    }
+
+    public static final class FakeBlock {
+        public static final FakeRegistry c = new FakeRegistry();
+        public final String name;
+        public final int marrowDefId;
+        public FakeBlock(String name, int defId) { this.name = name; this.marrowDefId = defId; }
+        public static void reset() { c.clear(); }
+    }
+
+    public static final class FakeItem {
+        public static final FakeRegistry e = new FakeRegistry();
+        public static void reset() { e.clear(); }
+    }
+
+    public static final class FakeNbt {
+        public final byte[] data;
+        public FakeNbt(byte[] data) { this.data = data; }
+    }
+
+    public static final class FakeItemStack {
+        public int b;
+        public FakeItem e;
+        public FakeNbt d;
+        public int f;
+        public FakeItemStack(FakeItem item, int count, int damage) { this(item, count, damage, null); }
+        public FakeItemStack(FakeItem item, int count, int damage, FakeNbt tag) {
+            this.e = item; this.b = count; this.f = damage; this.d = tag;
+        }
+        public FakeItem b() { return e; }
+    }
+
+    public static final class FakeInv {
+        public FakeItemStack[] a = new FakeItemStack[36];
+        public FakeItemStack[] b = new FakeItemStack[4];
+        public int c;
+        public FakeItemStack g;
+        public FakeItemStack h() { return (c >= 0 && c < a.length) ? a[c] : null; }
+    }
+
+    public static final class FakeProvider {
+        public int i;
+        public FakeProvider(int dim) { this.i = dim; }
+    }
+
+    public static final class FakeSaveHandler {
+        private final File dir;
+        public FakeSaveHandler(File dir) { this.dir = dir; }
+        public File b() { return dir; }
+    }
+
+    public static final class FakeWorld {
+        public final FakeProvider t;
+        public final boolean E;
+        private final FakeSaveHandler w;
+        public FakeBlock lastSetBlock;
+        public int lastX, lastY, lastZ;
+        public FakeWorld(int dim, boolean remote, File dir) {
+            this.t = new FakeProvider(dim); this.E = remote; this.w = new FakeSaveHandler(dir);
+        }
+        public FakeBlock a(int x, int y, int z) { return lastSetBlock; }
+        public boolean d(int x, int y, int z, FakeBlock blk, int meta, int flags) {
+            lastX = x; lastY = y; lastZ = z; lastSetBlock = blk; return true;
+        }
+        public FakeSaveHandler M() { return w; }
+        public long J() { return 6000L; }
+        public float j(float pt) { return 0.0f; }
+        public float h(float pt) { return 0.0f; }
+    }
+
+    public static final class FakePlayerMP {
+        public final FakeWorld o;
+        public double p, q, r, s, t, u, v, w, x;
+        public float y, z, A, B;
+        public final FakeInv bm = new FakeInv();
+        private final int id;
+        private final String name;
+        private final UUID uuid;
+        public boolean sneaking;
+        public FakePlayerMP(int id, String name, UUID uuid, FakeWorld world) {
+            this.id = id; this.name = name; this.uuid = uuid; this.o = world;
+        }
+        public int y() { return id; }
+        public boolean an() { return sneaking; }
+        public UUID aB() { return uuid; }
+        public String b_() { return name; }
+        public float aS() { return 20.0f; }
+    }
+
+    public static final class FakeScm {
+        public final List<Object> e = new ArrayList<Object>();
+    }
+
+    public static final class FakeServer {
+        public final FakeWorld overworld;
+        public final FakeScm cfg = new FakeScm();
+        public boolean shutdownCalled;
+        public FakeServer(File dir) { this.overworld = new FakeWorld(0, false, dir); }
+        public FakeWorld a(int dim) { return overworld; }
+        public FakeScm ah() { return cfg; }
+        public void r() { shutdownCalled = true; }
+    }
+
+    public static final class FakeTexture {
+        public int glId;
+        public int b() { return glId; }
+    }
+
+    public static final class FakeFbo {
+        public int c = 854, d = 480, f = 1, g = 2, h = 3;
+        public boolean e = true;
+    }
+
+    public static final class FakeTimer {
+        public float c = 0.5f;
+    }
+
+    public static final class FakeOptions {
+        public boolean w = true;
+        public float aF = 70.0f;
+        public int aI = 2;
+        public int c = 12;
+    }
+
+    public static final class FakeEntityRenderer {
+        private final FakeTexture T = new FakeTexture();
+        float m, n, o;
+    }
+
+    public static final class FakeMc {
+        public int d = 854, e = 480;
+        public FakeWorld f;
+        public FakePlayerMP h = new FakePlayerMP(1, "Local", UUID.randomUUID(), null);
+        public FakePlayerMP i = h;
+        public Object n;
+        public final FakeEntityRenderer p = new FakeEntityRenderer();
+        public final FakeOptions u = new FakeOptions();
+        public boolean x = true;
+        private final FakeTimer Q = new FakeTimer();
+        private final FakeFbo au = new FakeFbo();
+        private final FakeTexture av = new FakeTexture();
+        public boolean shutdownCalled;
+        public void k() { shutdownCalled = true; }
+    }
+
+    public static final class FakeShapedRecipe {
+        public final int w, h;
+        public final FakeItemStack[] grid;
+        public final FakeItemStack out;
+        public FakeShapedRecipe(int w, int h, FakeItemStack[] grid, FakeItemStack out) {
+            this.w = w; this.h = h; this.grid = grid; this.out = out;
+        }
+    }
+
+    public static final class FakeShapelessRecipe {
+        public final FakeItemStack out;
+        public final List<?> inputs;
+        public FakeShapelessRecipe(FakeItemStack out, List<?> inputs) {
+            this.out = out; this.inputs = inputs;
+        }
+    }
+
+    public static final class FakeCraftingManager {
+        public static final FakeCraftingManager INSTANCE = new FakeCraftingManager();
+        public final List<Object> b = new ArrayList<Object>();
+        public static FakeCraftingManager a() { return INSTANCE; }
+        public List<Object> b() { return b; }
+        public static void reset() { INSTANCE.b.clear(); }
+    }
+
+    public static final class FakeFurnaceRecipes {
+        public static final FakeFurnaceRecipes INSTANCE = new FakeFurnaceRecipes();
+        public final List<Object[]> smelts = new ArrayList<Object[]>();
+        public static FakeFurnaceRecipes a() { return INSTANCE; }
+        public void a(FakeItemStack in, FakeItemStack out, float xp) {
+            smelts.add(new Object[] { in, out, Float.valueOf(xp) });
+        }
+        public static void reset() { INSTANCE.smelts.clear(); }
+    }
+
+    public static final class FakeNbtTools {
+        public static void a(FakeNbt tag, DataOutput out) throws IOException {
+            out.writeInt(tag.data.length);
+            out.write(tag.data);
+        }
+        public static FakeNbt a(DataInput in, FakeNbtTracker tr) throws IOException {
+            int n = in.readInt();
+            byte[] b = new byte[n];
+            in.readFully(b);
+            return new FakeNbt(b);
+        }
+    }
+
+    public static final class FakeNbtTracker {
+        public FakeNbtTracker(long max) {}
+    }
+
+    private static final class FakeLwjgl2 implements Lwjgl2Backend {
+        boolean displayCreated = true;
+        float pixelScale = 1.0f;
+        int locX, locY;
+        boolean mouseCreated = true;
+        int mouseX, mouseY, pendingWheel, dwheelCalls;
+        final boolean[] mouseDown = new boolean[5];
+        boolean mouseGrabbed;
+        boolean kbCreated = true;
+        final boolean[] keysDown = new boolean[256];
+        boolean evState;
+        int evKey;
+        char evChar;
+        long evNanos;
+
+        @Override public boolean isDisplayCreated() { return displayCreated; }
+        @Override public float getPixelScaleFactor() { return pixelScale; }
+        @Override public void setDisplayLocation(int x, int y) { locX = x; locY = y; }
+        @Override public boolean isMouseCreated() { return mouseCreated; }
+        @Override public int getMouseX() { return mouseX; }
+        @Override public int getMouseY() { return mouseY; }
+        @Override public int getDWheel() {
+            dwheelCalls++;
+            int v = pendingWheel;
+            pendingWheel = 0;
+            return v;
+        }
+        @Override public boolean isMouseButtonDown(int b) { return b >= 0 && b < mouseDown.length && mouseDown[b]; }
+        @Override public boolean isMouseGrabbed() { return mouseGrabbed; }
+        @Override public void setMouseGrabbed(boolean g) { mouseGrabbed = g; }
+        @Override public boolean isKeyboardCreated() { return kbCreated; }
+        @Override public boolean isKeyDown(int k) { return k >= 0 && k < keysDown.length && keysDown[k]; }
+        @Override public boolean getEventKeyState() { return evState; }
+        @Override public int getEventKey() { return evKey; }
+        @Override public char getEventCharacter() { return evChar; }
+        @Override public long getEventNanoseconds() { return evNanos; }
+    }
+
+    private static String iname(Class<?> c) {
+        return c.getName().replace('.', '/');
+    }
+
+    private static byte[] buildFake17MvmapBytes() {
+        String cMc = iname(FakeMc.class);
+        String cEr = iname(FakeEntityRenderer.class);
+        String cTex = iname(FakeTexture.class);
+        String cFbo = iname(FakeFbo.class);
+        String cTimer = iname(FakeTimer.class);
+        String cOpt = iname(FakeOptions.class);
+        String cBlk = iname(FakeBlock.class);
+        String cItm = iname(FakeItem.class);
+        String cStk = iname(FakeItemStack.class);
+        String cReg = iname(FakeRegistry.class);
+        String cW = iname(FakeWorld.class);
+        String cP = iname(FakeProvider.class);
+        String cSh = iname(FakeSaveHandler.class);
+        String cSrv = iname(FakeServer.class);
+        String cScm = iname(FakeScm.class);
+        String cPl = iname(FakePlayerMP.class);
+        String cInv = iname(FakeInv.class);
+        String cNbt = iname(FakeNbt.class);
+        String cNbtT = iname(FakeNbtTools.class);
+        String cNbtTr = iname(FakeNbtTracker.class);
+        String cCm = iname(FakeCraftingManager.class);
+        String cFr = iname(FakeFurnaceRecipes.class);
+        String cSr = iname(FakeShapedRecipe.class);
+        String cSlr = iname(FakeShapelessRecipe.class);
+
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        addClass(e, "net/minecraft/client/Minecraft", cMc);
+        addClass(e, "net/minecraft/client/renderer/EntityRenderer", cEr);
+        addClass(e, "net/minecraft/client/renderer/texture/TextureMap", cTex);
+        addClass(e, "net/minecraft/client/renderer/texture/AbstractTexture", cTex);
+        addClass(e, "net/minecraft/client/renderer/texture/DynamicTexture", cTex);
+        addClass(e, "net/minecraft/client/shader/Framebuffer", cFbo);
+        addClass(e, "net/minecraft/util/Timer", cTimer);
+        addClass(e, "net/minecraft/client/settings/GameSettings", cOpt);
+        addClass(e, "net/minecraft/block/Block", cBlk);
+        addClass(e, "net/minecraft/item/Item", cItm);
+        addClass(e, "net/minecraft/item/ItemStack", cStk);
+        addClass(e, "net/minecraft/util/RegistryNamespaced", cReg);
+        addClass(e, "net/minecraft/world/World", cW);
+        addClass(e, "net/minecraft/world/WorldServer", cW);
+        addClass(e, "net/minecraft/world/WorldProvider", cP);
+        addClass(e, "net/minecraft/world/storage/ISaveHandler", cSh);
+        addClass(e, "net/minecraft/server/MinecraftServer", cSrv);
+        addClass(e, "net/minecraft/server/management/ServerConfigurationManager", cScm);
+        addClass(e, "net/minecraft/entity/Entity", cPl);
+        addClass(e, "net/minecraft/entity/EntityLivingBase", cPl);
+        addClass(e, "net/minecraft/entity/player/EntityPlayer", cPl);
+        addClass(e, "net/minecraft/entity/player/EntityPlayerMP", cPl);
+        addClass(e, "net/minecraft/entity/player/InventoryPlayer", cInv);
+        addClass(e, "net/minecraft/nbt/NBTTagCompound", cNbt);
+        addClass(e, "net/minecraft/nbt/CompressedStreamTools", cNbtT);
+        addClass(e, "net/minecraft/nbt/NBTSizeTracker", cNbtTr);
+        addClass(e, "net/minecraft/item/crafting/CraftingManager", cCm);
+        addClass(e, "net/minecraft/item/crafting/FurnaceRecipes", cFr);
+        addClass(e, "net/minecraft/item/crafting/ShapedRecipes", cSr);
+        addClass(e, "net/minecraft/item/crafting/ShapelessRecipes", cSlr);
+
+        addField(e, "net/minecraft/client/Minecraft", "displayWidth", "d", "I");
+        addField(e, "net/minecraft/client/Minecraft", "displayHeight", "e", "I");
+        addField(e, "net/minecraft/client/Minecraft", "theWorld", "f", "L" + cW + ";");
+        addField(e, "net/minecraft/client/Minecraft", "thePlayer", "h", "L" + cPl + ";");
+        addField(e, "net/minecraft/client/Minecraft", "renderViewEntity", "i", "L" + cPl + ";");
+        addField(e, "net/minecraft/client/Minecraft", "currentScreen", "n", "Ljava/lang/Object;");
+        addField(e, "net/minecraft/client/Minecraft", "entityRenderer", "p", "L" + cEr + ";");
+        addField(e, "net/minecraft/client/Minecraft", "gameSettings", "u", "L" + cOpt + ";");
+        addField(e, "net/minecraft/client/Minecraft", "inGameHasFocus", "x", "Z");
+        addField(e, "net/minecraft/client/Minecraft", "timer", "Q", "L" + cTimer + ";");
+        addField(e, "net/minecraft/client/Minecraft", "framebufferMc", "au", "L" + cFbo + ";");
+        addField(e, "net/minecraft/client/Minecraft", "textureMapBlocks", "av", "L" + cTex + ";");
+        addMethod(e, "net/minecraft/client/Minecraft", "shutdown", "()V", "k", "()V");
+
+        addField(e, "net/minecraft/util/Timer", "renderPartialTicks", "c", "F");
+        addField(e, "net/minecraft/client/shader/Framebuffer", "framebufferWidth", "c", "I");
+        addField(e, "net/minecraft/client/shader/Framebuffer", "framebufferHeight", "d", "I");
+        addField(e, "net/minecraft/client/shader/Framebuffer", "useDepth", "e", "Z");
+        addField(e, "net/minecraft/client/shader/Framebuffer", "framebufferObject", "f", "I");
+        addField(e, "net/minecraft/client/shader/Framebuffer", "framebufferTexture", "g", "I");
+        addField(e, "net/minecraft/client/shader/Framebuffer", "depthBuffer", "h", "I");
+        addField(e, "net/minecraft/client/renderer/EntityRenderer", "lightmapTexture", "T", "L" + cTex + ";");
+        addField(e, "net/minecraft/client/renderer/EntityRenderer", "fogColorRed", "m", "F");
+        addField(e, "net/minecraft/client/renderer/EntityRenderer", "fogColorGreen", "n", "F");
+        addField(e, "net/minecraft/client/renderer/EntityRenderer", "fogColorBlue", "o", "F");
+        addMethod(e, "net/minecraft/client/renderer/texture/AbstractTexture", "getGlTextureId", "()I", "b", "()I");
+
+        addField(e, "net/minecraft/client/settings/GameSettings", "pauseOnLostFocus", "w", "Z");
+        addField(e, "net/minecraft/client/settings/GameSettings", "fovSetting", "aF", "F");
+        addField(e, "net/minecraft/client/settings/GameSettings", "guiScale", "aI", "I");
+        addField(e, "net/minecraft/client/settings/GameSettings", "renderDistanceChunks", "c", "I");
+
+        addField(e, "net/minecraft/block/Block", "blockRegistry", "c", "L" + cReg + ";");
+        addField(e, "net/minecraft/item/Item", "itemRegistry", "e", "L" + cReg + ";");
+        addMethod(e, "net/minecraft/util/RegistryNamespaced", "addObject", "(ILjava/lang/String;Ljava/lang/Object;)V", "a", "(ILjava/lang/String;Ljava/lang/Object;)V");
+        addMethod(e, "net/minecraft/util/RegistryNamespaced", "getObject", "(Ljava/lang/String;)Ljava/lang/Object;", "a", "(Ljava/lang/String;)Ljava/lang/Object;");
+        addMethod(e, "net/minecraft/util/RegistryNamespaced", "getObjectById", "(I)Ljava/lang/Object;", "a", "(I)Ljava/lang/Object;");
+        addMethod(e, "net/minecraft/util/RegistryNamespaced", "containsKey", "(Ljava/lang/String;)Z", "b", "(Ljava/lang/String;)Z");
+        addMethod(e, "net/minecraft/util/RegistryNamespaced", "containsId", "(I)Z", "b", "(I)Z");
+        addMethod(e, "net/minecraft/util/RegistryNamespaced", "getNameForObject", "(Ljava/lang/Object;)Ljava/lang/String;", "c", "(Ljava/lang/Object;)Ljava/lang/String;");
+
+        addField(e, "net/minecraft/item/ItemStack", "stackSize", "b", "I");
+        addField(e, "net/minecraft/item/ItemStack", "stackTagCompound", "d", "L" + cNbt + ";");
+        addField(e, "net/minecraft/item/ItemStack", "field_151002_e", "e", "L" + cItm + ";");
+        addField(e, "net/minecraft/item/ItemStack", "itemDamage", "f", "I");
+        addMethod(e, "net/minecraft/item/ItemStack", "getItem", "()Lnet/minecraft/item/Item;", "b", "()L" + cItm + ";");
+
+        addField(e, "net/minecraft/world/World", "provider", "t", "L" + cP + ";");
+        addField(e, "net/minecraft/world/World", "isRemote", "E", "Z");
+        addField(e, "net/minecraft/world/WorldProvider", "dimensionId", "i", "I");
+        addMethod(e, "net/minecraft/world/World", "getBlock", "(III)Lnet/minecraft/block/Block;", "a", "(III)L" + cBlk + ";");
+        addMethod(e, "net/minecraft/world/World", "setBlock", "(IIILnet/minecraft/block/Block;II)Z", "d", "(IIIL" + cBlk + ";II)Z");
+        addMethod(e, "net/minecraft/world/World", "getSaveHandler", "()Lnet/minecraft/world/storage/ISaveHandler;", "M", "()L" + cSh + ";");
+        addMethod(e, "net/minecraft/world/World", "getWorldTime", "()J", "J", "()J");
+        addMethod(e, "net/minecraft/world/World", "getRainStrength", "(F)F", "j", "(F)F");
+        addMethod(e, "net/minecraft/world/World", "getWeightedThunderStrength", "(F)F", "h", "(F)F");
+        addMethod(e, "net/minecraft/world/storage/ISaveHandler", "getWorldDirectory", "()Ljava/io/File;", "b", "()Ljava/io/File;");
+
+        addMethod(e, "net/minecraft/server/MinecraftServer", "worldServerForDimension", "(I)Lnet/minecraft/world/WorldServer;", "a", "(I)L" + cW + ";");
+        addMethod(e, "net/minecraft/server/MinecraftServer", "getConfigurationManager", "()Lnet/minecraft/server/management/ServerConfigurationManager;", "ah", "()L" + cScm + ";");
+        addMethod(e, "net/minecraft/server/MinecraftServer", "initiateShutdown", "()V", "r", "()V");
+        addField(e, "net/minecraft/server/management/ServerConfigurationManager", "playerEntityList", "e", "Ljava/util/List;");
+
+        addField(e, "net/minecraft/entity/Entity", "worldObj", "o", "L" + cW + ";");
+        addField(e, "net/minecraft/entity/Entity", "prevPosX", "p", "D");
+        addField(e, "net/minecraft/entity/Entity", "prevPosY", "q", "D");
+        addField(e, "net/minecraft/entity/Entity", "prevPosZ", "r", "D");
+        addField(e, "net/minecraft/entity/Entity", "posX", "s", "D");
+        addField(e, "net/minecraft/entity/Entity", "posY", "t", "D");
+        addField(e, "net/minecraft/entity/Entity", "posZ", "u", "D");
+        addField(e, "net/minecraft/entity/Entity", "rotationYaw", "y", "F");
+        addField(e, "net/minecraft/entity/Entity", "rotationPitch", "z", "F");
+        addField(e, "net/minecraft/entity/Entity", "prevRotationYaw", "A", "F");
+        addField(e, "net/minecraft/entity/Entity", "prevRotationPitch", "B", "F");
+        addMethod(e, "net/minecraft/entity/Entity", "getEntityId", "()I", "y", "()I");
+        addMethod(e, "net/minecraft/entity/Entity", "isSneaking", "()Z", "an", "()Z");
+        addMethod(e, "net/minecraft/entity/Entity", "getUniqueID", "()Ljava/util/UUID;", "aB", "()Ljava/util/UUID;");
+        addMethod(e, "net/minecraft/entity/EntityLivingBase", "getHealth", "()F", "aS", "()F");
+        addMethod(e, "net/minecraft/entity/player/EntityPlayer", "getCommandSenderName", "()Ljava/lang/String;", "b_", "()Ljava/lang/String;");
+        addField(e, "net/minecraft/entity/player/EntityPlayer", "inventory", "bm", "L" + cInv + ";");
+        addField(e, "net/minecraft/entity/player/InventoryPlayer", "mainInventory", "a", "[L" + cStk + ";");
+        addField(e, "net/minecraft/entity/player/InventoryPlayer", "armorInventory", "b", "[L" + cStk + ";");
+        addField(e, "net/minecraft/entity/player/InventoryPlayer", "currentItem", "c", "I");
+        addField(e, "net/minecraft/entity/player/InventoryPlayer", "itemStack", "g", "L" + cStk + ";");
+        addMethod(e, "net/minecraft/entity/player/InventoryPlayer", "getCurrentItem", "()Lnet/minecraft/item/ItemStack;", "h", "()L" + cStk + ";");
+
+        addMethod(e, "net/minecraft/nbt/CompressedStreamTools", "write", "(Lnet/minecraft/nbt/NBTTagCompound;Ljava/io/DataOutput;)V", "a", "(L" + cNbt + ";Ljava/io/DataOutput;)V");
+        addMethod(e, "net/minecraft/nbt/CompressedStreamTools", "func_152456_a", "(Ljava/io/DataInput;Lnet/minecraft/nbt/NBTSizeTracker;)Lnet/minecraft/nbt/NBTTagCompound;", "a", "(Ljava/io/DataInput;L" + cNbtTr + ";)L" + cNbt + ";");
+        addMethod(e, "net/minecraft/item/crafting/CraftingManager", "getInstance", "()Lnet/minecraft/item/crafting/CraftingManager;", "a", "()L" + cCm + ";");
+        addMethod(e, "net/minecraft/item/crafting/CraftingManager", "getRecipeList", "()Ljava/util/List;", "b", "()Ljava/util/List;");
+        addMethod(e, "net/minecraft/item/crafting/FurnaceRecipes", "smelting", "()Lnet/minecraft/item/crafting/FurnaceRecipes;", "a", "()L" + cFr + ";");
+        addMethod(e, "net/minecraft/item/crafting/FurnaceRecipes", "addSmelting", "(Lnet/minecraft/item/ItemStack;Lnet/minecraft/item/ItemStack;F)V", "a", "(L" + cStk + ";L" + cStk + ";F)V");
+        return encodeMvmap(HostAbi.MC_1_7_10, e);
+    }
+
+    private static SymbolTable buildFake17Symbols() {
+        return SymbolTable.parse(buildFake17MvmapBytes());
+    }
+
+    // -----------------------------------------------------------------------
+    // Sample MRCP v2 ("MRC2") blob builder matching mrcp_loader.blood
+    // -----------------------------------------------------------------------
+
+    private static byte[] buildSampleMrcpV2(long plank, long stick, long ore, long ingot) {
+        int recOff = 128;      // 4 * 64 = 256
+        int ingOff = 384;      // 3 * 32 = 96 -> pad to 512
+        int outOff = 512;      // 4 * 24 = 96 -> pad to 640
+        int patOff = 640;      // 1 * 80 = 80 -> pad to 768
+        int total = 768;
+        byte[] buf = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, MinecraftAdapter17.MRCP_MAGIC);
+        bb.putInt(4, MinecraftAdapter17.MRCP_VERSION);
+        bb.putInt(8, 4);
+        bb.putInt(12, MinecraftAdapter17.MRCP_FLAG_BLAKE3);
+        bb.putLong(16, total);
+        bb.putInt(24, 3);
+        bb.putInt(28, 4);
+        bb.putInt(32, recOff);
+        bb.putInt(36, ingOff);
+        bb.putInt(40, outOff);
+        bb.putInt(44, patOff);
+        bb.putInt(48, 1);
+
+        // Recipe 0: shaped 1x2 planks -> 4 sticks (pattern 0)
+        bb.putInt(recOff, 1);
+        buf[recOff + 14] = (byte) MinecraftAdapter17.MRCP_TYPE_SHAPED;
+        bb.putInt(recOff + 32, 0); bb.putShort(recOff + 36, (short) 0);
+        bb.putShort(recOff + 38, (short) 1); bb.putInt(recOff + 40, 0);
+        bb.putInt(recOff + 44, 0);
+
+        // Recipe 1: shapeless 1 plank -> 2 sticks (ing 0)
+        int r1 = recOff + 64;
+        bb.putInt(r1, 2);
+        buf[r1 + 14] = (byte) MinecraftAdapter17.MRCP_TYPE_SHAPELESS;
+        bb.putInt(r1 + 32, 0); bb.putShort(r1 + 36, (short) 1);
+        bb.putShort(r1 + 38, (short) 1); bb.putInt(r1 + 40, 1);
+        bb.putInt(r1 + 44, MinecraftAdapter17.MRCP_NO_PATTERN);
+
+        // Recipe 2: smelting iron_ore -> iron_ingot, 0.7 xp (ing 1)
+        int r2 = recOff + 128;
+        bb.putInt(r2, 3);
+        buf[r2 + 14] = (byte) MinecraftAdapter17.MRCP_TYPE_SMELTING;
+        bb.putInt(r2 + 32, 1); bb.putShort(r2 + 36, (short) 1);
+        bb.putShort(r2 + 38, (short) 1); bb.putInt(r2 + 40, 2);
+        bb.putInt(r2 + 44, MinecraftAdapter17.MRCP_NO_PATTERN);
+        bb.putInt(r2 + 56, 700);
+
+        // Recipe 3: processing (type 9, skipped)
+        int r3 = recOff + 192;
+        bb.putInt(r3, 4);
+        buf[r3 + 14] = 9;
+        bb.putInt(r3 + 32, 2); bb.putShort(r3 + 36, (short) 1);
+        bb.putShort(r3 + 38, (short) 1); bb.putInt(r3 + 40, 3);
+        bb.putInt(r3 + 44, MinecraftAdapter17.MRCP_NO_PATTERN);
+
+        // Ingredients
+        bb.putLong(ingOff, plank); bb.putLong(ingOff + 8, 1L);
+        bb.putLong(ingOff + 32, ore); bb.putLong(ingOff + 40, 1L);
+        bb.putLong(ingOff + 64, ironOreOr(ingot)); bb.putLong(ingOff + 72, 1L);
+
+        // Outputs
+        bb.putLong(outOff, stick); bb.putLong(outOff + 8, 4L); bb.putShort(outOff + 16, (short) 10000);
+        bb.putLong(outOff + 24, stick); bb.putLong(outOff + 32, 2L); bb.putShort(outOff + 40, (short) 10000);
+        bb.putLong(outOff + 48, ingot); bb.putLong(outOff + 56, 1L); bb.putShort(outOff + 64, (short) 10000);
+        bb.putLong(outOff + 72, stick); bb.putLong(outOff + 80, 1L); bb.putShort(outOff + 88, (short) 10000);
+
+        // Pattern 0: 1x2 planks
+        buf[patOff] = 1; buf[patOff + 1] = 2; buf[patOff + 2] = 0;
+        bb.putLong(patOff + 8, plank);
+        bb.putLong(patOff + 16, plank);
+
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(buf, 0, MinecraftAdapter17.MRCP_DIGEST_OFF);
+        h.update(buf, MinecraftAdapter17.MRCP_HEADER_BYTES, total - MinecraftAdapter17.MRCP_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, buf, MinecraftAdapter17.MRCP_DIGEST_OFF, Blake3.DIGEST_LEN);
+        return buf;
+    }
+
+    private static long ironOreOr(long v) { return v; }
+
+    // -----------------------------------------------------------------------
+    // MVMAP v1 binary encoder helper (matching SymbolTableTest)
+    // -----------------------------------------------------------------------
+
+    private static final class RawEntry {
+        final long hash;
+        final String key, obfName, obfDesc;
+        final int flags;
+        RawEntry(String key, String obfName, String obfDesc, int flags) {
+            this.hash = Xxh64.hash(key);
+            this.key = key; this.obfName = obfName; this.obfDesc = obfDesc; this.flags = flags;
+        }
+    }
+
+    private static void addClass(List<RawEntry> e, String moj, String obf) {
+        e.add(new RawEntry("C\t" + moj, obf, "", SymbolTable.KIND_CLASS));
+    }
+    private static void addField(List<RawEntry> e, String own, String moj, String obf, String desc) {
+        e.add(new RawEntry("F\t" + own + "\t" + moj, obf, desc, SymbolTable.KIND_FIELD));
+    }
+    private static void addMethod(List<RawEntry> e, String own, String moj, String mojDesc, String obf, String obfDesc) {
+        e.add(new RawEntry("M\t" + own + "\t" + moj + "\t" + mojDesc, obf, obfDesc, SymbolTable.KIND_METHOD));
+    }
+
+    private static SymbolTable buildMvmap(int mcCode, List<RawEntry> entries) {
+        return SymbolTable.parse(encodeMvmap(mcCode, entries));
+    }
+
+    private static byte[] encodeMvmap(int mcCode, List<RawEntry> raw) {
+        List<RawEntry> sorted = new ArrayList<RawEntry>(raw);
+        Collections.sort(sorted, new Comparator<RawEntry>() {
+            @Override
+            public int compare(RawEntry a, RawEntry b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                return c != 0 ? c : a.key.compareTo(b.key);
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream(2048);
+        Map<String, Integer> poolOff = new HashMap<String, Integer>();
+        int cc = 0, fc = 0, mc = 0;
+        int[][] meta = new int[sorted.size()][6];
+        for (int i = 0; i < sorted.size(); i++) {
+            RawEntry r = sorted.get(i);
+            int kind = r.flags & SymbolTable.KIND_MASK;
+            if (kind == 0) { cc++; } else if (kind == 1) { fc++; } else { mc++; }
+            byte[] kb = r.key.getBytes(StandardCharsets.UTF_8);
+            byte[] nb = r.obfName.getBytes(StandardCharsets.UTF_8);
+            byte[] db = r.obfDesc.getBytes(StandardCharsets.UTF_8);
+            meta[i][0] = internPool(pool, poolOff, r.key, kb); meta[i][1] = kb.length;
+            meta[i][2] = internPool(pool, poolOff, r.obfName, nb); meta[i][3] = nb.length;
+            meta[i][4] = db.length == 0 ? 0 : internPool(pool, poolOff, r.obfDesc, db); meta[i][5] = db.length;
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int bodyLen = 32 + sorted.size() * 36 + poolBytes.length;
+        byte[] out = new byte[bodyLen + 32];
+        ByteBuffer bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        out[0] = 'M'; out[1] = 'V'; out[2] = 'M'; out[3] = 'A'; out[4] = 'P'; out[7] = 1;
+        bb.putInt(8, mcCode); bb.putInt(12, cc); bb.putInt(16, fc); bb.putInt(20, mc); bb.putInt(24, poolBytes.length);
+        for (int i = 0; i < sorted.size(); i++) {
+            RawEntry r = sorted.get(i);
+            int o = 32 + i * 36;
+            bb.putLong(o, r.hash);
+            bb.putInt(o + 8, meta[i][0]); bb.putInt(o + 12, meta[i][1]);
+            bb.putInt(o + 16, meta[i][2]); bb.putInt(o + 20, meta[i][3]);
+            bb.putInt(o + 24, meta[i][4]); bb.putInt(o + 28, meta[i][5]);
+            bb.putInt(o + 32, r.flags);
+        }
+        System.arraycopy(poolBytes, 0, out, 32 + sorted.size() * 36, poolBytes.length);
+        System.arraycopy(Blake3.hash(out, 0, bodyLen), 0, out, bodyLen, 32);
+        return out;
+    }
+
+    private static int internPool(ByteArrayOutputStream pool, Map<String, Integer> map, String s, byte[] bytes) {
+        Integer cur = map.get(s);
+        if (cur != null) { return cur.intValue(); }
+        int off = pool.size();
+        pool.write(bytes, 0, bytes.length);
+        map.put(s, Integer.valueOf(off));
+        return off;
+    }
+
+    // -----------------------------------------------------------------------
+    // Bytecode helpers: StackMapTable strip/count, major-50 builder, JAR verifier
+    // -----------------------------------------------------------------------
+
+    private static byte[] stripStackMapTables(byte[] cls) throws IOException {
+        return transformCodeAttributes(cls, true, null);
+    }
+
+    private static int countStackMapTables(byte[] cls) throws IOException {
+        int[] count = new int[1];
+        transformCodeAttributes(cls, false, count);
+        return count[0];
+    }
+
+    private static byte[] transformCodeAttributes(byte[] b, boolean strip, int[] smtCount) throws IOException {
+        int cpCount = u16(b, 8);
+        String[] utf8 = new String[cpCount];
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = b[p++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    int len = u16(b, p); p += 2;
+                    utf8[i] = new String(b, p, len, StandardCharsets.UTF_8);
+                    p += len;
+                    break;
+                }
+                case 3: case 4: case 9: case 10: case 11: case 12: case 18: p += 4; break;
+                case 5: case 6: p += 8; i++; break;
+                case 7: case 8: case 16: p += 2; break;
+                case 15: p += 3; break;
+                default: throw new IllegalArgumentException("bad cp tag " + tag);
+            }
+        }
+        p += 6; // access, this, super
+        int ifaces = u16(b, p); p += 2 + ifaces * 2;
+        int fields = u16(b, p); p += 2;
+        for (int i = 0; i < fields; i++) {
+            p += 6;
+            int ac = u16(b, p); p += 2;
+            for (int j = 0; j < ac; j++) {
+                int al = i32be(b, p + 2); p += 6 + al;
+            }
+        }
+        ByteArrayOutputStream out = strip ? new ByteArrayOutputStream(b.length) : null;
+        DataOutputStream dos = strip ? new DataOutputStream(out) : null;
+        if (strip) {
+            out.write(b, 0, p);
+        }
+        int methods = u16(b, p); p += 2;
+        if (strip) {
+            dos.writeShort(methods);
+        }
+        for (int i = 0; i < methods; i++) {
+            if (strip) { out.write(b, p, 6); }
+            p += 6;
+            int ac = u16(b, p); p += 2;
+            if (strip) { dos.writeShort(ac); }
+            for (int j = 0; j < ac; j++) {
+                int nameIdx = u16(b, p);
+                int al = i32be(b, p + 2);
+                int bodyStart = p + 6;
+                if ("Code".equals(utf8[nameIdx])) {
+                    int codeLen = i32be(b, bodyStart + 4);
+                    int excStart = bodyStart + 8 + codeLen;
+                    int excCnt = u16(b, excStart);
+                    int subStart = excStart + 2 + excCnt * 8;
+                    int subCnt = u16(b, subStart);
+                    int sp = subStart + 2;
+                    ByteArrayOutputStream newSub = strip ? new ByteArrayOutputStream(al) : null;
+                    int kept = 0;
+                    for (int k = 0; k < subCnt; k++) {
+                        int sName = u16(b, sp);
+                        int sLen = i32be(b, sp + 2);
+                        boolean isSmt = "StackMapTable".equals(utf8[sName]);
+                        if (isSmt && smtCount != null) { smtCount[0]++; }
+                        if (strip && !isSmt) {
+                            newSub.write(b, sp, 6 + sLen);
+                            kept++;
+                        }
+                        sp += 6 + sLen;
+                    }
+                    if (strip) {
+                        byte[] subBytes = newSub.toByteArray();
+                        int prefixLen = subStart - bodyStart;
+                        dos.writeShort(nameIdx);
+                        dos.writeInt(prefixLen + 2 + subBytes.length);
+                        out.write(b, bodyStart, prefixLen);
+                        dos.writeShort(kept);
+                        out.write(subBytes);
+                    }
+                } else if (strip) {
+                    out.write(b, p, 6 + al);
+                }
+                p = bodyStart + al;
+            }
+        }
+        if (strip) {
+            out.write(b, p, b.length - p);
+            return out.toByteArray();
+        }
+        return b;
+    }
+
+    private static final class SimpleMajor50Builder {
+        private final ByteArrayOutputStream cp = new ByteArrayOutputStream(128);
+        private final DataOutputStream cpd = new DataOutputStream(cp);
+        private int cpN = 1;
+        private final int thisIdx, superIdx, codeIdx;
+        private final List<byte[]> methods = new ArrayList<byte[]>();
+        SimpleMajor50Builder(String name) throws IOException {
+            thisIdx = addCls(name);
+            superIdx = addCls("java/lang/Object");
+            codeIdx = addUtf("Code");
+        }
+        private int addUtf(String s) throws IOException { cpd.writeByte(1); cpd.writeUTF(s); return cpN++; }
+        private int addCls(String s) throws IOException { int u = addUtf(s); cpd.writeByte(7); cpd.writeShort(u); return cpN++; }
+        void addMethod(int flags, String name, String desc, int ms, int ml, byte[] code) throws IOException {
+            int n = addUtf(name), d = addUtf(desc);
+            ByteArrayOutputStream mb = new ByteArrayOutputStream(64);
+            DataOutputStream md = new DataOutputStream(mb);
+            md.writeShort(flags); md.writeShort(n); md.writeShort(d); md.writeShort(1);
+            md.writeShort(codeIdx); md.writeInt(12 + code.length);
+            md.writeShort(ms); md.writeShort(ml); md.writeInt(code.length);
+            md.write(code); md.writeShort(0); md.writeShort(0);
+            methods.add(mb.toByteArray());
+        }
+        byte[] build() throws IOException {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+            DataOutputStream d = new DataOutputStream(out);
+            d.writeInt(0xCAFEBABE); d.writeShort(0); d.writeShort(50);
+            d.writeShort(cpN); d.write(cp.toByteArray());
+            d.writeShort(0x0021); d.writeShort(thisIdx); d.writeShort(superIdx);
+            d.writeShort(0); d.writeShort(0);
+            d.writeShort(methods.size());
+            for (int i = 0; i < methods.size(); i++) { d.write(methods.get(i)); }
+            d.writeShort(0);
+            return out.toByteArray();
+        }
+    }
+
+    private static final class PatchedJarClassLoader extends URLClassLoader {
+        private final Map<String, byte[]> overrides;
+        private final List<JarFile> jars;
+
+        PatchedJarClassLoader(List<Path> jarPaths, ClassLoader parent, Map<String, byte[]> overrides) throws IOException {
+            super(new URL[0], parent);
+            this.overrides = overrides;
+            this.jars = new ArrayList<JarFile>(jarPaths.size());
+            for (int i = 0; i < jarPaths.size(); i++) {
+                this.jars.add(new JarFile(jarPaths.get(i).toFile(), false));
+            }
+        }
+
+        Class<?> loadAndVerify(String name) throws ClassNotFoundException {
+            Class<?> c = loadClass(name, true);
+            resolveClass(c);
+            return c;
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            byte[] ov = overrides.get(name);
+            if (ov != null) {
+                return defineClass(name, ov, 0, ov.length);
+            }
+            String entryName = name.replace('.', '/') + ".class";
+            for (int i = 0; i < jars.size(); i++) {
+                try {
+                    byte[] raw = readJarEntry(jars.get(i), entryName);
+                    if (raw != null) {
+                        return defineClass(name, raw, 0, raw.length);
+                    }
+                } catch (IOException e) {
+                    throw new ClassNotFoundException("Failed reading " + entryName, e);
+                }
+            }
+            throw new ClassNotFoundException(name);
+        }
+
+        @Override
+        public void close() throws IOException {
+            IOException first = null;
+            for (int i = 0; i < jars.size(); i++) {
+                try {
+                    jars.get(i).close();
+                } catch (IOException e) {
+                    if (first == null) { first = e; }
+                }
+            }
+            super.close();
+            if (first != null) { throw first; }
+        }
+    }
+
+    private static final class JarVerifier implements AutoCloseable {
+        private final URLClassLoader ucl;
+        private final Object classFile;
+        private final Method verifyMethod;
+
+        private JarVerifier(URLClassLoader ucl, Object classFile, Method verifyMethod) {
+            this.ucl = ucl; this.classFile = classFile; this.verifyMethod = verifyMethod;
+        }
+
+        static JarVerifier tryCreate(List<Path> jars) throws Exception {
+            Class<?> cfCls;
+            try {
+                cfCls = Class.forName("java.lang.classfile.ClassFile");
+            } catch (ClassNotFoundException olderJdk) {
+                return null;
+            }
+            URL[] urls = new URL[jars.size()];
+            for (int i = 0; i < jars.size(); i++) {
+                urls[i] = jars.get(i).toUri().toURL();
+            }
+            URLClassLoader ucl = new URLClassLoader(urls, MinecraftAdapter17Test.class.getClassLoader());
+            Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+            Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+            Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+            Object def = chrCls.getMethod("defaultResolver").invoke(null);
+            Object res = chrCls.getMethod("ofResourceParsing", ClassLoader.class).invoke(null, ucl);
+            Object combined = chrCls.getMethod("orElse", chrCls).invoke(def, res);
+            Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+            Object arr = Array.newInstance(optCls, 1);
+            Array.set(arr, 0, opt);
+            Object cf = cfCls.getMethod("of", arr.getClass()).invoke(null, arr);
+            Method vm = cfCls.getMethod("verify", byte[].class);
+            return new JarVerifier(ucl, cf, vm);
+        }
+
+        @SuppressWarnings("unchecked")
+        void verifyStrict(byte[] bytes, String label) throws Exception {
+            List<VerifyError> errs = (List<VerifyError>) verifyMethod.invoke(classFile, new Object[] { bytes });
+            checks++;
+            if (!errs.isEmpty()) {
+                throw new AssertionError("ClassFile.verify(" + label + ") failed (" + errs.size() + "): " + errs.get(0));
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            ucl.close();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Mock NativeBackend & HeapRegion
+    // -----------------------------------------------------------------------
+
+    private static final class HeapRegion implements OffHeapRegion {
+        private final long addr;
+        private final byte[] data;
+        private final ByteBuffer bb;
+        HeapRegion(long addr, int size) {
+            this.addr = addr; this.data = new byte[size];
+            this.bb = ByteBuffer.wrap(this.data).order(ByteOrder.LITTLE_ENDIAN);
+        }
+        @Override public long address() { return addr; }
+        @Override public long byteSize() { return data.length; }
+        @Override public byte getByte(long o) { return data[(int) o]; }
+        @Override public short getShort(long o) { return bb.getShort((int) o); }
+        @Override public int getInt(long o) { return bb.getInt((int) o); }
+        @Override public long getLong(long o) { return bb.getLong((int) o); }
+        @Override public float getFloat(long o) { return bb.getFloat((int) o); }
+        @Override public double getDouble(long o) { return bb.getDouble((int) o); }
+        @Override public void putByte(long o, byte v) { data[(int) o] = v; }
+        @Override public void putShort(long o, short v) { bb.putShort((int) o, v); }
+        @Override public void putInt(long o, int v) { bb.putInt((int) o, v); }
+        @Override public void putLong(long o, long v) { bb.putLong((int) o, v); }
+        @Override public void putFloat(long o, float v) { bb.putFloat((int) o, v); }
+        @Override public void putDouble(long o, double v) { bb.putDouble((int) o, v); }
+        @Override public void getBytes(long o, byte[] dst, int doff, int len) { System.arraycopy(data, (int) o, dst, doff, len); }
+        @Override public void putBytes(long o, byte[] src, int soff, int len) { System.arraycopy(src, soff, data, (int) o, len); }
+        @Override public synchronized long loadLongAcquire(long o) { return bb.getLong((int) o); }
+        @Override public synchronized void storeLongRelease(long o, long v) { bb.putLong((int) o, v); }
+        @Override public void fillZero(long o, long len) { Arrays.fill(data, (int) o, (int) (o + len), (byte) 0); }
+    }
+
+    private static final class MockBackend implements NativeBackend {
+        interface DispatchCallback { int onDispatch(OffHeapRegion frame, long hookBit); }
+        private long nextAddr = 0x20000000L;
+        private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
+        final Map<Long, byte[]> clotSections = new HashMap<Long, byte[]>();
+        final List<String> mounted = new CopyOnWriteArrayList<String>();
+        final AtomicInteger pollControlCalls = new AtomicInteger();
+        long hooksMask;
+        long lastGlLoader = -1L;
+        DispatchCallback onDispatch;
+
+        @Override public String backendName() { return "mock-17"; }
+        @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
+        @Override public boolean bind(String p) { return true; }
+        @Override public boolean isBound() { return true; }
+        @Override public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+            long rem = nextAddr % align;
+            if (rem != 0L) { nextAddr += (align - rem); }
+            long a = nextAddr;
+            nextAddr += ((bytes + align - 1L) / align) * align;
+            HeapRegion r = new HeapRegion(a, (int) bytes);
+            regions.put(Long.valueOf(a), r);
+            return r;
+        }
+        @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+        @Override public int init(long frameAddr, long glLoaderAddr) {
+            lastGlLoader = glLoaderAddr;
+            HeapRegion f = regions.get(Long.valueOf(frameAddr));
+            if (f != null) { f.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, hooksMask); }
+            return 0;
+        }
+        @Override public void shutdown() {}
+        @Override public int dispatch(long frameAddr, long hookBit) {
+            HeapRegion f = regions.get(Long.valueOf(frameAddr));
+            return (onDispatch != null && f != null) ? onDispatch.onDispatch(f, hookBit) : 0;
+        }
+        @Override public int pollControl(long frameAddr) { pollControlCalls.incrementAndGet(); return 0; }
+        @Override public void onResize(long frameAddr, int w, int h) {}
+        @Override public long mmapClot(long slot, String path) { mounted.add(path); return 4096L; }
+        @Override public int reloadMod(long slot, String dll, String shadow) { return 0; }
+        @Override public int setConfig(long flags, String k, String v) { return 0; }
+        @Override public long query(long kind, long arg, long outAddr, long outCap) {
+            if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
+                if (outAddr != 0L && outCap >= 8L) {
+                    HeapRegion r = regions.get(Long.valueOf(outAddr));
+                    if (r != null) { r.putLong(0L, HostAbi.ABI_SCHEMA_HASH); }
+                }
+                return 8L;
+            }
+            if (kind == HostAbi.QUERY_CLOT_SECTION) {
+                byte[] sec = clotSections.get(Long.valueOf(arg));
+                if (sec == null) { return -1L; }
+                if (outAddr != 0L && outCap >= sec.length) {
+                    HeapRegion r = regions.get(Long.valueOf(outAddr));
+                    if (r != null) { r.putBytes(0L, sec, 0, sec.length); }
+                }
+                return sec.length;
+            }
+            return -1L;
+        }
+        @Override public int threadEnter() { return 0; }
+        @Override public void threadLeave() {}
+        @Override public int lastTrap() { return 0; }
+        @Override public void releaseFence() {}
+        @Override public void acquireFence() {}
+        @Override public long loadLongAcquire(long addr) { return 0L; }
+        @Override public void storeLongRelease(long addr, long value) {}
+    }
+
+    // -----------------------------------------------------------------------
+    // Utility helpers
+    // -----------------------------------------------------------------------
+
+    private interface ThrowingRunnable { void run() throws Exception; }
+
+    private static List<int[]> drainEvents(DualSpscRing ring) {
+        List<int[]> out = new ArrayList<int[]>();
+        byte[] buf = new byte[16];
+        int n;
+        while ((n = ring.tryPop(buf, 0, buf.length)) == 16) {
+            int kind = (buf[0] & 0xFF) | ((buf[1] & 0xFF) << 8);
+            int mods = (buf[2] & 0xFF) | ((buf[3] & 0xFF) << 8);
+            out.add(new int[] { kind, mods, Xxh64.le32(buf, 4), Xxh64.le32(buf, 8), Xxh64.le32(buf, 12) });
+        }
+        return out;
+    }
+
+    private static List<int[]> filterEvents(List<int[]> all, int kind) {
+        List<int[]> out = new ArrayList<int[]>();
+        for (int i = 0; i < all.size(); i++) {
+            if (all.get(i)[0] == kind) { out.add(all.get(i)); }
+        }
+        return out;
+    }
+
+    private static boolean hasDiag(HostDiagRing ring, String code) {
+        List<HostDiagRing.Entry> entries = ring.snapshot();
+        for (int i = 0; i < entries.size(); i++) {
+            if (code.equals(entries.get(i).code())) { return true; }
+        }
+        return false;
+    }
+
+    private static Path resolvePathOpt(String[] args, String flag, String sysProp, String envVar) {
+        for (int i = 0; i + 1 < args.length; i++) {
+            if (flag.equals(args[i]) && args[i + 1] != null && !args[i + 1].trim().isEmpty()) {
+                return Paths.get(args[i + 1].trim());
+            }
+        }
+        String sp = System.getProperty(sysProp);
+        if (sp != null && !sp.trim().isEmpty()) { return Paths.get(sp.trim()); }
+        String ev = System.getenv(envVar);
+        if (ev != null && !ev.trim().isEmpty()) { return Paths.get(ev.trim()); }
+        return null;
+    }
+
+    private static boolean hasFlag(String[] args, String flag) {
+        for (int i = 0; i < args.length; i++) {
+            if (flag.equals(args[i])) { return true; }
+        }
+        return false;
+    }
+
+    private static Path discoverPrismDir() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.trim().isEmpty()) { return Paths.get(env.trim()); }
+        String appData = System.getenv("APPDATA");
+        if (appData != null && !appData.trim().isEmpty()) {
+            Path p = Paths.get(appData.trim()).resolve("PrismLauncher");
+            if (Files.isDirectory(p)) { return p; }
+        }
+        String home = System.getProperty("user.home", "");
+        if (!home.isEmpty()) {
+            String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            Path p = os.contains("mac")
+                ? Paths.get(home, "Library", "Application Support", "PrismLauncher")
+                : Paths.get(home, ".local", "share", "PrismLauncher");
+            if (Files.isDirectory(p)) { return p; }
+        }
+        return null;
+    }
+
+    private static byte[] readJarEntry(JarFile jf, String entryName) throws IOException {
+        JarEntry je = jf.getJarEntry(entryName);
+        if (je == null) { return null; }
+        try (InputStream in = jf.getInputStream(je)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) { out.write(buf, 0, n); }
+            return out.toByteArray();
+        }
+    }
+
+    private static boolean containsAscii(byte[] hay, String needle) {
+        byte[] n = needle.getBytes(StandardCharsets.UTF_8);
+        outer:
+        for (int i = 0; i <= hay.length - n.length; i++) {
+            for (int j = 0; j < n.length; j++) {
+                if (hay[i + j] != n[j]) { continue outer; }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static Class<?> defineIsolated(final String binaryName, final byte[] bytes) throws ClassNotFoundException {
+        ClassLoader cl = new ClassLoader(MinecraftAdapter17Test.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (binaryName.equals(name)) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) { c = defineClass(name, bytes, 0, bytes.length); }
+                    resolveClass(c);
+                    return c;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        return cl.loadClass(binaryName);
+    }
+
+    private static int u16(byte[] b, int o) { return ((b[o] & 0xFF) << 8) | (b[o + 1] & 0xFF); }
+    private static int i32be(byte[] b, int o) {
+        return ((b[o] & 0xFF) << 24) | ((b[o + 1] & 0xFF) << 16) | ((b[o + 2] & 0xFF) << 8) | (b[o + 3] & 0xFF);
+    }
+
+    private static void check(boolean cond, String msg) {
+        checks++;
+        if (!cond) { throw new AssertionError("FAIL: " + msg); }
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        checks++;
+        if (expected != actual) {
+            throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void expectThrows(Class<? extends Throwable> expected, String label, ThrowingRunnable r) {
+        checks++;
+        try {
+            r.run();
+        } catch (Throwable t) {
+            if (expected.isInstance(t)) { return; }
+            throw new AssertionError(label + ": expected " + expected.getName() + ", got " + t, t);
+        }
+        throw new AssertionError(label + ": expected " + expected.getName() + " but nothing thrown");
+    }
+
+    private static void deleteRecursive(Path root) throws IOException {
+        if (!Files.exists(root)) { return; }
+        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) throws IOException {
+                Files.deleteIfExists(f); return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult postVisitDirectory(Path d, IOException e) throws IOException {
+                Files.deleteIfExists(d); return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+}
