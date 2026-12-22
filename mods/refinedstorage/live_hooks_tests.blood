@@ -2053,3 +2053,244 @@ test "rs_handle_jei_transfer_bytes_rejects_trailing_bytes" {
     }
     assert st_v1.last_jei_transfer_status == .Some(res_v1.status)
 }
+
+test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
+    // 1. PortableGrid failed slot write keeps old refcount alive and releases new refcount (zero leak).
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+
+    let pg_ck: content.CanonicalKey = rs_canonical_block_item_key(RS_PORTABLE_GRID, 0u8)
+    let pg_hash: u64 = pg_ck.id_hash
+    let pst: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut pst, 0i32, 2i32, 64i32, 2i32, RS_CONTROLLER, RS_COLOR_GRAY)
+    assert rs_handle_block_place(mut pst, 0i32, 4i32, 64i32, 2i32, RS_CONTROLLER, RS_COLOR_GRAY)
+    let c0: RsPortableGridComponent = RsPortableGridComponent.new(false)
+    c0.energy = 100i64
+    let .Some(old_id) = rs_intern_portable_grid(mut pst.components, c0) else { assert false; return }
+    assert component.ComponentInternTable.refcount(pst.components, old_id) == 1u32
+    assert component.ComponentInternTable.len(pst.components) == 1u64
+    RsPortableGridComponent.apply_to_state(c0, mut pst.portable_grid_state)
+
+    let pg_key_old: resource.ResourceKey = rs_canonical_to_resource_key(pg_ck, old_id)
+    let live_box: RhkLiveBox = RhkLiveBox {
+        tag: RHK_LIVE_BOX_TAG
+        generation: 1u64
+        state: move pst
+        ui_state: RsGuiSdkUiState.new()
+        render_cache: RsRenderCache.new()
+        render_atlas: RsAtlasUvs.new()
+        atlas_loaded: false
+        last_render_stats: RsRenderStats.zero()
+        chunk_loads: 0u64
+        chunk_unloads: 0u64
+        loaded_chunks: Vec.new<(i32, i32, i32)>()
+        has_world: true
+        world_checked: true
+        dirty: false
+        portbus: RsPortBusSync.new()
+        recipes_loaded: false
+        tags_loaded: false
+        prev_esc_down: false
+        active_handheld_pid: 1u32
+        active_handheld_hand: 0u8
+        active_handheld_item_hash: pg_hash
+        active_handheld_meta_id: old_id
+        active_handheld_is_portable: true
+    }
+
+    provide { marrow.SimHostV2(sim) } {
+        // Item moved to slot 20 (outside hotbar 0..9): slot write fails.
+        assert marrow.WorldWrite.set_player_slot(1u32, 20u16, marrow.StackHandle {
+            key: pg_key_old
+            amount: 1i64
+            aux_val: old_id.to_u64()
+        })
+        live_box.state.portable_grid_state.energy = 250i64
+        rhk_save_active_handheld_if_portable(mut live_box)
+        assert component.ComponentInternTable.refcount(live_box.state.components, old_id) == 1u32
+        assert component.ComponentInternTable.len(live_box.state.components) == 1u64
+        assert live_box.active_handheld_meta_id == old_id
+        assert !live_box.dirty
+        assert !live_box.active_handheld_is_portable
+
+        // Move item into hotbar slot 0: slot write succeeds, old_id is released, new_id is live.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle {
+            key: pg_key_old
+            amount: 1i64
+            aux_val: old_id.to_u64()
+        })
+        live_box.active_handheld_is_portable = true
+        live_box.state.portable_grid_state.energy = 300i64
+        rhk_save_active_handheld_if_portable(mut live_box)
+        let new_id: u32 = live_box.active_handheld_meta_id
+        assert new_id != old_id && new_id != component.META_ID_EMPTY
+        assert component.ComponentInternTable.refcount(live_box.state.components, old_id) == 0u32
+        assert component.ComponentInternTable.refcount(live_box.state.components, new_id) == 1u32
+        assert component.ComponentInternTable.len(live_box.state.components) == 1u64
+        assert resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 0u16).key) == new_id
+        assert live_box.dirty
+
+        // Direct PortableGrid dispatch with meta_changed == true retains both refs until caller commits.
+        let frame: [u8; 1600] = [0u8; 1600]
+        wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_ACTOR, 1u64)
+        wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, pg_hash)
+        wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_POS64, marrow.pack_block_pos(4i32, 64i32, 2i32))
+        frame[wire.HF_COMBAT_LOOT_FLAGS] = RS_ITEM_ACT_FLAG_SNEAK | RS_ITEM_ACT_FLAG_HAS_BLOCK
+        let dres: RsHandheldMetaActionResult = rs_dispatch_hook_item_action_with_meta(mut live_box.state, mut frame, new_id)
+        assert dres.base.handled && dres.meta_changed && dres.new_meta_id != new_id
+        assert component.ComponentInternTable.refcount(live_box.state.components, new_id) == 1u32
+        assert component.ComponentInternTable.refcount(live_box.state.components, dres.new_meta_id) == 1u32
+        // Simulate failed write: release dres.new_meta_id, keep new_id alive.
+        assert component.ComponentInternTable.release(mut live_box.state.components, dres.new_meta_id)
+        assert component.ComponentInternTable.refcount(live_box.state.components, new_id) == 1u32
+        assert component.ComponentInternTable.len(live_box.state.components) == 1u64
+    }
+
+    // Also verify on_item_action hook path: failed slot write keeps old_id live with zero leak.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    let _peid2 = marrow.sim_add_player(sim2, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { marrow.SimHostV2(sim2) } {
+        reset_rs_live_state()
+        let seed_st: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed_st, 0i32, 2i32, 64i32, 2i32, RS_CONTROLLER, RS_COLOR_GRAY)
+        assert rs_handle_block_place(mut seed_st, 0i32, 4i32, 64i32, 2i32, RS_CONTROLLER, RS_COLOR_GRAY)
+        let .Some(pg0) = rs_intern_portable_grid(mut seed_st.components, RsPortableGridComponent.new(false)) else { assert false; return }
+        assert rs_hooks_world_save(seed_st)
+        assert on_world_load()
+        // Leave hotbar empty -> rhk_update_player_handheld_meta fails on sneak-bind.
+        marrow.sim_set_event_context(sim2, marrow.EventContext {
+            hook_id: 35u16
+            face: world_pool.FACE_UP
+            hand: 0u8
+            flags: RHK_EV_FLAG_SNEAK
+            dim: 0i32
+            x: 2i32
+            y: 64i32
+            z: 2i32
+            cx: 0i32
+            cz: 0i32
+            player_id: 1u32
+            block_state_id: 0u32
+            meta_id: pg0
+            damage: 0.0f32
+            block_hash: 0u64
+            item_hash: pg_hash
+        })
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert on_world_save()
+        let check_st: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut check_st)
+        assert component.ComponentInternTable.refcount(check_st.components, pg0) == 1u32
+        assert component.ComponentInternTable.len(check_st.components) == 1u64
+
+        // Now place item in hotbar slot 0 -> sneak-bind succeeds and replaces pg0.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle {
+            key: rs_canonical_to_resource_key(pg_ck, pg0)
+            amount: 1i64
+            aux_val: pg0.to_u64()
+        })
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let pg1: u32 = resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 0u16).key)
+        assert pg1 != pg0 && pg1 != component.META_ID_EMPTY
+        assert on_world_save()
+        let check_st2: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut check_st2)
+        assert component.ComponentInternTable.refcount(check_st2.components, pg0) == 0u32
+        assert component.ComponentInternTable.refcount(check_st2.components, pg1) == 1u32
+        assert component.ComponentInternTable.len(check_st2.components) == 1u64
+        on_shutdown()
+    }
+
+    // 2. Relay output-face exception matches RsNetworkGraph in compute_connect_mask and cached masks.
+    let pool: RsNodePool = RsNodePool.new()
+    let ctrl: u32 = RsNodePool.add_controller(mut pool, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 1000i64, 1000i64)
+    let rel: u32 = RsNodePool.add_simple_node(mut pool, RsNodeKind.Relay, 0i32, 1i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let east_c: u32 = RsNodePool.add_cable(mut pool, 0i32, 2i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let south_c: u32 = RsNodePool.add_cable(mut pool, 0i32, 1i32, 64i32, 1i32, RS_COLOR_LIGHT_BLUE)
+    assert RsNodePool.set_node_facing(mut pool, rel, world_pool.FACE_EAST)
+    let g: RsNetworkGraph = RsNetworkGraph.new()
+    RsNetworkGraph.rebuild(mut g, pool)
+    assert g.node_comp[rel.to_u64()] == g.node_comp[ctrl.to_u64()]
+    assert g.node_comp[rel.to_u64()] == g.node_comp[south_c.to_u64()]
+    assert g.node_comp[rel.to_u64()] != g.node_comp[east_c.to_u64()]
+    let mr: u8 = RsNodePool.compute_connect_mask(pool, rel)
+    assert (mr & RS_CABLE_MASK_WEST) != 0u8
+    assert (mr & RS_CABLE_MASK_SOUTH) != 0u8
+    assert (mr & RS_CABLE_MASK_EAST) == 0u8
+    assert RsNodePool.connect_mask_for(pool, rel) == mr
+    assert RsNodePool.compute_connect_mask(pool, east_c) == 0u8
+    assert RsNodePool.connect_mask_for(pool, east_c) == 0u8
+    // Rotate Relay to FACE_SOUTH: cached masks update so east connects and south disconnects.
+    assert RsNodePool.set_node_facing(mut pool, rel, world_pool.FACE_SOUTH)
+    let mr2: u8 = RsNodePool.compute_connect_mask(pool, rel)
+    assert (mr2 & RS_CABLE_MASK_WEST) != 0u8
+    assert (mr2 & RS_CABLE_MASK_EAST) != 0u8
+    assert (mr2 & RS_CABLE_MASK_SOUTH) == 0u8
+    assert RsNodePool.connect_mask_for(pool, rel) == mr2
+    assert RsNodePool.connect_mask_for(pool, east_c) == RS_CABLE_MASK_WEST
+    assert RsNodePool.connect_mask_for(pool, south_c) == 0u8
+
+    // 3. decode_ghost_set_c2s rejects trailing bytes in both rs_drain_jei_c2s_channels and on_net_c2s.
+    let gst: RsLiveState = RsLiveState.new()
+    let gpid: u64 = gst.local_session_player_id
+    gst.grid_kind = RsGridKind.Pattern
+    let gpos: world_pool.DimPos = world_pool.DimPos.new(0i32, 1i32, 64i32, 0i32)
+    let _: Option<u32> = RsLiveState.open_screen_for_player(
+        mut gst, gpid, RsActiveScreen.Grid, gpos, 0i32, 0.5f64, 64.5f64, 0.5f64,
+    )
+    assert RsLiveState.ensure_active_binding(mut gst)
+    let gsid: u32 = match gst.active_core_binding {
+        .Some(b) => b.session.screen_id,
+        .None => 0u32,
+    }
+    let gsrev: u32 = match gst.active_core_binding {
+        .Some(b) => b.session.screen_rev,
+        .None => 0u32,
+    }
+    let gslot: u16 = RS_PG_SLOT_IN_BASE
+    let gw: net.BitWriter = net.BitWriter.with_capacity(64u64)
+    let gpkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: gpid
+        screen_id: gsid
+        screen_rev: gsrev
+        slot_id: gslot
+        item_hash: content.CanonicalKey.item("minecraft", "stone").id_hash
+        count: 1i32
+        meta_id: 0u32
+    }
+    let _enc_ok: Result<(), net.NetError> = try { net.encode_ghost_set_c2s(gpkt, mut gw)? }
+    assert _enc_ok is .Ok(_)
+    let gbytes: Vec<u8> = net.BitWriter.finish(move gw)
+    let gpad: Vec<u8> = Vec.with_capacity<u8>(gbytes.len() + 1u64)
+    let gi: u64 = 0u64
+    while gi < gbytes.len() {
+        gpad.push(gbytes[gi])
+        gi += 1u64
+    }
+    gpad.push(0xAAu8)
+    let ch_ghost: u64 = marrow.channel_hash(RS_CHANNEL_GHOST_SET)
+    let gsim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move gsim)
+    marrow.sim_push_packet(gsim, ch_ghost, gpid.to_u32(), gpad.view_of())
+    provide { marrow.SimHostV2(gsim) } {
+        assert rs_drain_jei_c2s_channels(mut gst, 0i32, 0.5f64, 64.5f64, 0.5f64) == 0u32
+    }
+    // Also verify on_net_c2s rejects the trailing-byte GhostSetC2s packet, while exact-length works.
+    let gsim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move gsim2)
+    let _gpeid = marrow.sim_add_player(gsim2, gpid.to_u32(), 0i32, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 })
+    provide { marrow.SimHostV2(gsim2) } {
+        reset_rs_live_state()
+        assert rs_hooks_world_save(gst)
+        assert on_world_load()
+        marrow.sim_push_packet(gsim2, ch_ghost, gpid.to_u32(), gpad.view_of())
+        assert on_net_c2s() == 0u32
+        on_shutdown()
+    }
+    marrow.sim_push_packet(gsim, ch_ghost, gpid.to_u32(), gbytes.view_of())
+    provide { marrow.SimHostV2(gsim) } {
+        assert rs_drain_jei_c2s_channels(mut gst, 0i32, 0.5f64, 64.5f64, 0.5f64) == 1u32
+    }
+}

@@ -1194,6 +1194,9 @@ pub struct RsNodePool {
     pub ext_sync_gen: Vec<u32>
     /// Whether this External Storage has performed its initial synchronization.
     pub ext_synced: Vec<bool>
+    priv ext_last_snapshot: Vec<Vec<(u64, i64)>>
+    priv ext_snapshot_gen: Vec<u32>
+    priv ext_snapshot_valid: Vec<bool>
 
     // --- Crafter sidecar columns ---
     /// Owning node ID for each Crafter record.
@@ -1324,6 +1327,9 @@ pub fn RsNodePool.new() -> RsNodePool {
         ext_last_rev: Vec.new<u64>()
         ext_sync_gen: Vec.new<u32>()
         ext_synced: Vec.new<bool>()
+        ext_last_snapshot: Vec.new<Vec<(u64, i64)>>()
+        ext_snapshot_gen: Vec.new<u32>()
+        ext_snapshot_valid: Vec.new<bool>()
 
         crafter_node: Vec.new<u32>()
         crafter_patterns: Vec.new<[Option<u32>; 9]>()
@@ -1683,6 +1689,9 @@ pub fn RsNodePool.add_external_storage(
     pool.ext_last_rev.push(0u64)
     pool.ext_sync_gen.push(0u32)
     pool.ext_synced.push(false)
+    pool.ext_last_snapshot.push(Vec.new<(u64, i64)>())
+    pool.ext_snapshot_gen.push(0u32)
+    pool.ext_snapshot_valid.push(false)
     nid
 }
 
@@ -1881,8 +1890,9 @@ pub fn RsNodePool.node_drop_color(pool: RsNodePool, node_id: u32) -> u8 {
 }
 
 /// Computes the 6-bit `prim.FACE_BIT_*` dye-isolated connectivity mask for `node_id` in `O(1)`
-/// using `pool.spatial` (`neighbors_6`), `rs_nodes_connect_colors`, and `pool.ports` (port mode
-/// and wrench-disabled flags), matching `RsNetworkGraph`. Performs zero heap allocations.
+/// using `pool.spatial` (`neighbors_6`), `rs_nodes_connect_colors`, relay output-face isolation,
+/// solid covers, and `pool.ports` (port mode and wrench-disabled flags), matching
+/// `RsNetworkGraph`. Performs zero heap allocations.
 pub fn RsNodePool.compute_connect_mask(pool: RsNodePool, node_id: u32) -> u8 {
     let idx: u64 = node_id.to_u64()
     if idx >= pool.alive.len() || !pool.alive[idx] {
@@ -1901,8 +1911,10 @@ pub fn RsNodePool.compute_connect_mask(pool: RsNodePool, node_id: u32) -> u8 {
     let mask: u8 = 0u8
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
+        let my_relay_out: bool = kind == RsNodeKind.Relay && idx < pool.facings.len() && pool.facings[idx] == f
         let my_solid: bool = idx < pool.cover_kinds.len() && pool.cover_kinds[idx][f.to_u64()] == RS_COVER_SOLID
-        if !my_solid
+        if !my_relay_out
+            && !my_solid
             && world_pool.SidePortTable.get_mode(pool.ports, my_d, f) != world_pool.PortMode.Disabled
             && !world_pool.SidePortTable.is_wrench_disabled(pool.ports, my_d, f)
         {
@@ -1915,6 +1927,7 @@ pub fn RsNodePool.compute_connect_mask(pool: RsNodePool, node_id: u32) -> u8 {
                         let nb_solid: bool = nb_u < pool.cover_kinds.len() && pool.cover_kinds[nb_u][opp.to_u64()] == RS_COVER_SOLID
                         if nb_u < pool.alive.len()
                             && pool.alive[nb_u]
+                            && !(pool.kinds[nb_u] == RsNodeKind.Relay && nb_u < pool.facings.len() && pool.facings[nb_u] == opp)
                             && !nb_solid
                             && rs_nodes_connect_colors(kind, col, pool.kinds[nb_u], pool.color[nb_u])
                             && world_pool.SidePortTable.get_mode(pool.ports, nb_d, opp) != world_pool.PortMode.Disabled
@@ -2458,6 +2471,8 @@ pub fn RsNodePool.set_node_facing(mut pool: RsNodePool, node_id: u32, facing: u8
     pool.graph_dirty = true
     if pool.kinds[idx] == RsNodeKind.Crafter {
         pool.patterns_dirty = true
+    } else if pool.kinds[idx] == RsNodeKind.Relay {
+        let _: u8 = RsNodePool.update_neighbor_masks(mut pool, pool.dim[idx], pool.x[idx], pool.y[idx], pool.z[idx])
     }
     true
 }

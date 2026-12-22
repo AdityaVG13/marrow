@@ -1854,6 +1854,56 @@ priv fn rsw_step_controller_energy_graph(mut world: RsWorld) -> bool {
 // Step 2: External Storage Sync + Importer / Exporter / Interface IO
 // ---------------------------------------------------------------------------
 
+priv fn ensure_ext_snapshot_slot(mut nodes: RsNodePool, ei: u64) {
+    while nodes.ext_last_snapshot.len() <= ei {
+        nodes.ext_last_snapshot.push(Vec.new<(u64, i64)>())
+    }
+    while nodes.ext_snapshot_gen.len() <= ei {
+        nodes.ext_snapshot_gen.push(0u32)
+    }
+    while nodes.ext_snapshot_valid.len() <= ei {
+        nodes.ext_snapshot_valid.push(false)
+    }
+}
+
+priv fn rsw_bag_get(bag: [(u64, i64)], key_bits: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < bag.len() {
+        if bag[i].0 == key_bits {
+            return bag[i].1
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+priv fn rsw_push_unique_u64(mut out: Vec<u64>, v: u64) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == v {
+            return
+        }
+        i += 1u64
+    }
+    out.push(v)
+}
+
+priv fn snapshot_inventory_bag(inv: resource.Inventory) -> (Vec<(u64, i64)>, i64) {
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let phys: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(slots)
+    let cap_sum: i64 = 0i64
+    let s: u64 = 0u64
+    while s < slots {
+        cap_sum = resource.sat_add_i64(cap_sum, resource.Inventory.get_slot_limit(inv, s))
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        if !resource.stack_is_empty(st) && st.amount > 0i64 && resource.key_is_valid(st.key) {
+            add_bag(mut phys, st.key.bits, st.amount)
+        }
+        s += 1u64
+    }
+    (move phys, cap_sum)
+}
+
 priv fn sync_external_record(
     mut net: storage.StorageNetwork,
     mut nodes: RsNodePool,
@@ -1868,27 +1918,81 @@ priv fn sync_external_record(
     if nodes.ext_synced[ei] && nodes.ext_last_rev[ei] == rev {
         return false
     }
-    let slots: u64 = resource.Inventory.slot_count(inv)
-    let entries: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(slots)
-    let cap_sum: i64 = 0i64
-    let s: u64 = 0u64
-    while s < slots {
-        cap_sum = resource.sat_add_i64(cap_sum, resource.Inventory.get_slot_limit(inv, s))
-        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
-        if !resource.stack_is_empty(st) {
-            entries.push((st.key.bits, st.amount))
-        }
-        s += 1u64
-    }
+    ensure_ext_snapshot_slot(mut nodes, ei)
+    let (phys, cap_sum): (Vec<(u64, i64)>, i64) = snapshot_inventory_bag(inv)
     let sid: u32 = nodes.ext_source_id[ei]
+    let prev_gen: u32 = nodes.ext_sync_gen[ei]
+    let gen: u32 = wrap_inc_u32(prev_gen)
+    let has_src: bool = false
+    let src_idx: u64 = 0u64
+    let prev_seen_match: bool = false
     if find_ext_source_idx(net, sid) is .Some(si) {
+        has_src = true
+        src_idx = si
         net.ext_sources[si].capacity = cap_sum
+        prev_seen_match = net.ext_sources[si].last_seen_gen == prev_gen
+        if gen == net.ext_sources[si].last_seen_gen {
+            gen = wrap_inc_u32(gen)
+        }
     }
-    let gen: u32 = wrap_inc_u32(nodes.ext_sync_gen[ei])
     nodes.ext_sync_gen[ei] = gen
-    let _: bool = storage.StorageNetwork.sync_external(mut net, sid, gen, entries.view_of())
+    let has_snap: bool = has_src
+        && nodes.ext_synced[ei]
+        && nodes.ext_snapshot_valid[ei]
+        && nodes.ext_snapshot_gen[ei] == prev_gen
+        && prev_seen_match
+    if has_snap {
+        // Reconcile pending network deltas (`ledger - last_snapshot`) onto the new physical
+        // snapshot so concurrent physical edits preserve both unrelated additions and unflushed
+        // network extractions/deposits (clamping extractions at 0).
+        let all_keys: Vec<u64> = Vec.with_capacity<u64>(phys.len() + nodes.ext_last_snapshot[ei].len() + 4u64)
+        let pi: u64 = 0u64
+        while pi < phys.len() {
+            rsw_push_unique_u64(mut all_keys, phys[pi].0)
+            pi += 1u64
+        }
+        let sn_i: u64 = 0u64
+        while sn_i < nodes.ext_last_snapshot[ei].len() {
+            rsw_push_unique_u64(mut all_keys, nodes.ext_last_snapshot[ei][sn_i].0)
+            sn_i += 1u64
+        }
+        let lcap: u64 = net.ext_sources[src_idx].ledger.keys.len()
+        let li: u64 = 0u64
+        while li < lcap {
+            let kb: u64 = net.ext_sources[src_idx].ledger.keys[li]
+            if ledger_slot_is_live(kb) {
+                rsw_push_unique_u64(mut all_keys, kb)
+            }
+            li += 1u64
+        }
+        let reconciled: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(all_keys.len())
+        let ki: u64 = 0u64
+        while ki < all_keys.len() {
+            let kb: u64 = all_keys[ki]
+            let rk: resource.ResourceKey = resource.key_from_bits(kb)
+            let p_amt: i64 = rsw_bag_get(phys.view_of(), kb)
+            let s_amt: i64 = rsw_bag_get(nodes.ext_last_snapshot[ei].view_of(), kb)
+            let l_amt: i64 = resource.StorageLedger.get(net.ext_sources[src_idx].ledger, rk)
+            let next_amt: i64 = if l_amt >= s_amt {
+                resource.sat_add_i64(p_amt, l_amt - s_amt)
+            } else {
+                let drop_n: i64 = s_amt - l_amt
+                if p_amt > drop_n { p_amt - drop_n } else { 0i64 }
+            }
+            if next_amt > 0i64 {
+                reconciled.push((kb, next_amt))
+            }
+            ki += 1u64
+        }
+        let _: bool = storage.StorageNetwork.sync_external(mut net, sid, gen, reconciled.view_of())
+    } else {
+        let _: bool = storage.StorageNetwork.sync_external(mut net, sid, gen, phys.view_of())
+    }
     nodes.ext_last_rev[ei] = rev
     nodes.ext_synced[ei] = true
+    nodes.ext_last_snapshot[ei] = move phys
+    nodes.ext_snapshot_gen[ei] = gen
+    nodes.ext_snapshot_valid[ei] = has_src
     true
 }
 
@@ -1899,6 +2003,9 @@ priv fn force_sync_external_record(
     inv: resource.Inventory,
 ) {
     nodes.ext_synced[ei] = false
+    if ei < nodes.ext_snapshot_valid.len() {
+        nodes.ext_snapshot_valid[ei] = false
+    }
     let _: bool = sync_external_record(mut net, mut nodes, ei, inv)
 }
 
@@ -1938,6 +2045,9 @@ priv fn flush_external_record(
     let nid: u32 = nodes.ext_node[ei]
     if !RsNodePool.node_is_enabled(nodes, nid) || !nodes.ext_synced[ei] {
         return
+    }
+    if nodes.ext_last_rev[ei] != inv.revision {
+        let _: bool = sync_external_record(mut net, mut nodes, ei, inv)
     }
     let sid: u32 = nodes.ext_source_id[ei]
     let .Some(si) = find_ext_source_idx(net, sid) else {
@@ -2033,8 +2143,13 @@ priv fn flush_external_record(
             ji += 1u64
         }
     } else if removals.len() > 0u64 || additions.len() > 0u64 {
+        ensure_ext_snapshot_slot(mut nodes, ei)
+        let (post_phys, _): (Vec<(u64, i64)>, i64) = snapshot_inventory_bag(inv)
         nodes.ext_last_rev[ei] = inv.revision
         nodes.ext_synced[ei] = true
+        nodes.ext_last_snapshot[ei] = move post_phys
+        nodes.ext_snapshot_gen[ei] = nodes.ext_sync_gen[ei]
+        nodes.ext_snapshot_valid[ei] = true
     }
 }
 
@@ -2086,6 +2201,72 @@ pub fn RsWorld.sync_external_storages(
         i += 1u64
     }
     changed
+}
+
+priv fn rs_access_can_extract(mode: u8) -> bool {
+    mode == storage.ACCESS_BOTH || mode == storage.ACCESS_EXTRACT_ONLY
+}
+
+priv fn rs_push_unique_key(mut out: Vec<resource.ResourceKey>, rk: resource.ResourceKey) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].bits == rk.bits {
+            return
+        }
+        i += 1u64
+    }
+    out.push(rk)
+}
+
+priv fn rs_collect_fuzzy_storage_keys(
+    net: storage.StorageNetwork,
+    key: resource.ResourceKey,
+    mut out: Vec<resource.ResourceKey>,
+) {
+    out.clear()
+    if !resource.key_is_valid(key) {
+        return
+    }
+    rs_push_unique_key(mut out, key)
+    let base: u64 = resource.key_base(key).bits
+    let use_lowest: bool = match net.extract_policy {
+        .LowestPriorityFirst => true,
+        .HighestPriorityFirst => false,
+    }
+    let count: u64 = if use_lowest { net.extract_order.len() } else { net.insert_order.len() }
+    let oi: u64 = 0u64
+    while oi < count {
+        let mr: storage.MountRef = if use_lowest { net.extract_order[oi] } else { net.insert_order[oi] }
+        let idx: u64 = mr.index.to_u64()
+        let can_ext: bool = if mr.is_external {
+            rs_access_can_extract(net.ext_sources[idx].access_mode)
+        } else {
+            rs_access_can_extract(net.disks[idx].access_mode)
+        }
+        if can_ext {
+            let cap: u64 = if mr.is_external {
+                net.ext_sources[idx].ledger.keys.len()
+            } else {
+                net.disks[idx].ledger.keys.len()
+            }
+            let s: u64 = 0u64
+            while s < cap {
+                let kb: u64 = if mr.is_external {
+                    net.ext_sources[idx].ledger.keys[s]
+                } else {
+                    net.disks[idx].ledger.keys[s]
+                }
+                if ledger_slot_is_live(kb) {
+                    let rk: resource.ResourceKey = resource.key_from_bits(kb)
+                    if resource.key_is_valid(rk) && resource.key_base(rk).bits == base {
+                        rs_push_unique_key(mut out, rk)
+                    }
+                }
+                s += 1u64
+            }
+        }
+        oi += 1u64
+    }
 }
 
 priv fn has_active_task_for(world: RsWorld, key_bits: u64) -> bool {
@@ -2300,52 +2481,37 @@ pub fn RsWorld.step_io_nodes(
                                 }
                             }
                             if want > 0i64 {
-                                let room: i64 = resource.Inventory.insert(
-                                    mut ext_invs[inv_idx],
-                                    key,
-                                    want,
-                                    true,
-                                )
-                                if room > 0i64 {
-                                    let avail: i64 = storage.StorageNetwork.extract(
-                                        mut world.storage,
-                                        key,
-                                        room,
-                                        match_meta,
+                                let exp_keys: Vec<resource.ResourceKey> = Vec.with_capacity<resource.ResourceKey>(4u64)
+                                if match_meta {
+                                    exp_keys.push(key)
+                                } else {
+                                    rs_collect_fuzzy_storage_keys(world.storage, key, mut exp_keys)
+                                }
+                                let rem_want: i64 = want
+                                let eki: u64 = 0u64
+                                while eki < exp_keys.len() && rem_want > 0i64 {
+                                    let ek: resource.ResourceKey = exp_keys[eki]
+                                    let room: i64 = resource.Inventory.insert(
+                                        mut ext_invs[inv_idx],
+                                        ek,
+                                        rem_want,
                                         true,
                                     )
-                                    if avail > 0i64 {
-                                        let taken: i64 = storage.StorageNetwork.extract(
+                                    if room > 0i64 {
+                                        let avail: i64 = storage.StorageNetwork.extract(
                                             mut world.storage,
-                                            key,
-                                            avail,
-                                            match_meta,
-                                            false,
+                                            ek,
+                                            room,
+                                            true,
+                                            true,
                                         )
-                                        flush_all_external(
-                                            mut world.storage,
-                                            mut world.nodes,
-                                            mut world.overflow_items,
-                                            mut ext_invs,
-                                        )
-                                        let put: i64 = resource.Inventory.insert(
-                                            mut ext_invs[inv_idx],
-                                            key,
-                                            taken,
-                                            false,
-                                        )
-                                        sync_external_for_inv(
-                                            mut world.storage,
-                                            mut world.nodes,
-                                            inv_idx_u32,
-                                            ext_invs[inv_idx],
-                                        )
-                                        if put < taken {
-                                            insert_or_overflow_no_void(
+                                        if avail > 0i64 {
+                                            let taken: i64 = storage.StorageNetwork.extract(
                                                 mut world.storage,
-                                                mut world.overflow_items,
-                                                key,
-                                                taken - put,
+                                                ek,
+                                                avail,
+                                                true,
+                                                false,
                                             )
                                             flush_all_external(
                                                 mut world.storage,
@@ -2353,27 +2519,72 @@ pub fn RsWorld.step_io_nodes(
                                                 mut world.overflow_items,
                                                 mut ext_invs,
                                             )
-                                        }
-                                        moved = resource.sat_add_i64(moved, put)
-                                        total_moved = resource.sat_add_i64(total_moved, put)
-                                        budget -= put
-                                    }
-                                    if avail < room
-                                        && up.autocraft
-                                        && !has_active_task_for(world, key.bits)
-                                    {
-                                        let shortfall: i64 = room - avail
-                                        let plan: craft.CraftPlan = RsWorld.request_autocraft(
-                                            mut world,
-                                            key,
-                                            shortfall,
-                                            craft.DEFAULT_MAX_STEPS,
-                                        )
-                                        if plan.ok {
-                                            let _: Option<u32> = RsWorld.start_autocraft(
-                                                mut world,
-                                                plan,
+                                            let put: i64 = resource.Inventory.insert(
+                                                mut ext_invs[inv_idx],
+                                                ek,
+                                                taken,
+                                                false,
                                             )
+                                            sync_external_for_inv(
+                                                mut world.storage,
+                                                mut world.nodes,
+                                                inv_idx_u32,
+                                                ext_invs[inv_idx],
+                                            )
+                                            if put < taken {
+                                                insert_or_overflow_no_void(
+                                                    mut world.storage,
+                                                    mut world.overflow_items,
+                                                    ek,
+                                                    taken - put,
+                                                )
+                                                flush_all_external(
+                                                    mut world.storage,
+                                                    mut world.nodes,
+                                                    mut world.overflow_items,
+                                                    mut ext_invs,
+                                                )
+                                            }
+                                            moved = resource.sat_add_i64(moved, put)
+                                            total_moved = resource.sat_add_i64(total_moved, put)
+                                            budget -= put
+                                            rem_want -= put
+                                        }
+                                    }
+                                    eki += 1u64
+                                }
+                                if rem_want > 0i64
+                                    && up.autocraft
+                                    && !has_active_task_for(world, key.bits)
+                                {
+                                    let key_room: i64 = resource.Inventory.insert(
+                                        mut ext_invs[inv_idx],
+                                        key,
+                                        rem_want,
+                                        true,
+                                    )
+                                    if key_room > 0i64 {
+                                        let key_avail: i64 = storage.StorageNetwork.extract(
+                                            mut world.storage,
+                                            key,
+                                            key_room,
+                                            true,
+                                            true,
+                                        )
+                                        if key_avail < key_room {
+                                            let shortfall: i64 = key_room - key_avail
+                                            let plan: craft.CraftPlan = RsWorld.request_autocraft(
+                                                mut world,
+                                                key,
+                                                shortfall,
+                                                craft.DEFAULT_MAX_STEPS,
+                                            )
+                                            if plan.ok {
+                                                let _: Option<u32> = RsWorld.start_autocraft(
+                                                    mut world,
+                                                    plan,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -2808,6 +3019,193 @@ priv fn rsw_clamp_prio_i16(p: i32) -> i16 {
     }
 }
 
+priv const RSW_PAT_HASH_SEED: u64 = 0x5253_5041_5448_4153u64
+
+priv fn rsw_recipe_kind_u8(kind: craft.RecipeKind) -> u8 {
+    match kind {
+        .Shaped => 0u8,
+        .Shapeless => 1u8,
+        .Smelting => 2u8,
+        .Processing => 3u8,
+        .Smithing => 4u8,
+        .Brewing => 5u8,
+        .Custom => 6u8,
+    }
+}
+
+priv fn rsw_hash_u8(mut h: std.hash.Xxh64, v: u8) {
+    let buf: [u8; 1] = [v]
+    std.hash.Xxh64.update(mut h, buf)
+}
+
+priv fn rsw_hash_u16(mut h: std.hash.Xxh64, v: u16) {
+    let buf: [u8; 2] = [0u8; 2]
+    wire.put_u16_le(mut buf, 0u64, v)
+    std.hash.Xxh64.update(mut h, buf)
+}
+
+priv fn rsw_hash_u32(mut h: std.hash.Xxh64, v: u32) {
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut buf, 0u64, v)
+    std.hash.Xxh64.update(mut h, buf)
+}
+
+priv fn rsw_hash_u64(mut h: std.hash.Xxh64, v: u64) {
+    let buf: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut buf, 0u64, v)
+    std.hash.Xxh64.update(mut h, buf)
+}
+
+priv fn rsw_hash_i64(mut h: std.hash.Xxh64, v: i64) {
+    let buf: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut buf, 0u64, v)
+    std.hash.Xxh64.update(mut h, buf)
+}
+
+priv fn rsw_hash_synthetic_pattern_id(
+    ci: u64,
+    s: u64,
+    spec: RsPatternSpec,
+    kind: craft.RecipeKind,
+    mtype: u32,
+    ins: [craft.Ingredient],
+    outs: [craft.Output],
+) -> u32 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(RSW_PAT_HASH_SEED)
+    rsw_hash_u64(mut h, ci)
+    rsw_hash_u64(mut h, s)
+    rsw_hash_u8(mut h, rs_pattern_tab_to_u8(spec.tab))
+    rsw_hash_u8(mut h, rsw_recipe_kind_u8(kind))
+    rsw_hash_u32(mut h, mtype)
+    rsw_hash_u8(mut h, if craft.is_processing_kind(kind) { 1u8 } else { 0u8 })
+    rsw_hash_u8(mut h, if spec.fuzzy { 1u8 } else { 0u8 })
+    rsw_hash_u64(mut h, spec.outputs.len())
+    rsw_hash_u64(mut h, spec.byproducts.len())
+    rsw_hash_u64(mut h, ins.len())
+    let ii: u64 = 0u64
+    while ii < ins.len() {
+        let ing: craft.Ingredient = ins[ii]
+        let flags: u8 = (if ing.is_tag { 1u8 } else { 0u8 })
+            | (if ing.match_meta { 2u8 } else { 0u8 })
+            | (if ing.reusable { 4u8 } else { 0u8 })
+        rsw_hash_u64(mut h, ing.key_or_tag)
+        rsw_hash_u8(mut h, flags)
+        rsw_hash_i64(mut h, ing.count)
+        ii += 1u64
+    }
+    rsw_hash_u64(mut h, outs.len())
+    let oi: u64 = 0u64
+    while oi < outs.len() {
+        let o: craft.Output = outs[oi]
+        rsw_hash_u64(mut h, o.key)
+        rsw_hash_i64(mut h, o.count)
+        rsw_hash_u16(mut h, o.chance_bps)
+        oi += 1u64
+    }
+    let digest: u64 = std.hash.Xxh64.finish(h)
+    let raw: u32 = ((digest ^ (digest >> 32u64)).to_u32()) | 0x8000_0000u32
+    if raw == 0u32 || raw == RS_NO_PAYLOAD { 0x8000_0001u32 } else { raw }
+}
+
+priv fn rsw_next_syn_rid(cur: u32) -> u32 {
+    if cur >= 0xFFFF_FFFEu32 || cur < 0x8000_0000u32 {
+        0x8000_0000u32
+    } else {
+        cur + 1u32
+    }
+}
+
+priv fn rsw_find_seen_id(seen_ids: [u32], rid: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < seen_ids.len() {
+        if seen_ids[i] == rid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rsw_recipe_def_equals(
+    idx: craft.RecipeIndex,
+    ri: u64,
+    kind: craft.RecipeKind,
+    mtype: u32,
+    ins: [craft.Ingredient],
+    outs: [craft.Output],
+) -> bool {
+    if ri >= idx.recipes.len() {
+        return false
+    }
+    let r: craft.RecipeDef = idx.recipes[ri]
+    if r.kind != kind || r.machine_type != mtype {
+        return false
+    }
+    if r.in_len.to_u64() != ins.len() || r.out_len.to_u64() != outs.len() {
+        return false
+    }
+    let ilo: u64 = r.in_off.to_u64()
+    if ilo + ins.len() > idx.ingredients.len() {
+        return false
+    }
+    let ii: u64 = 0u64
+    while ii < ins.len() {
+        if idx.ingredients[ilo + ii] != ins[ii] {
+            return false
+        }
+        ii += 1u64
+    }
+    let olo: u64 = r.out_off.to_u64()
+    if olo + outs.len() > idx.outputs.len() {
+        return false
+    }
+    let oi: u64 = 0u64
+    while oi < outs.len() {
+        if idx.outputs[olo + oi] != outs[oi] {
+            return false
+        }
+        oi += 1u64
+    }
+    true
+}
+
+priv fn rsw_resolve_pattern_rid(
+    idx: craft.RecipeIndex,
+    seen_ids: [u32],
+    ci: u64,
+    s: u64,
+    spec: RsPatternSpec,
+    kind: craft.RecipeKind,
+    mtype: u32,
+    ins: [craft.Ingredient],
+    outs: [craft.Output],
+) -> u32 {
+    if spec.recipe_id != 0u32 && spec.recipe_id != RS_NO_PAYLOAD {
+        if rsw_find_seen_id(seen_ids, spec.recipe_id) is .Some(fi) {
+            if rsw_recipe_def_equals(idx, fi, kind, mtype, ins, outs) {
+                return spec.recipe_id
+            }
+        } else {
+            return spec.recipe_id
+        }
+    }
+    let cand: u32 = rsw_hash_synthetic_pattern_id(ci, s, spec, kind, mtype, ins, outs)
+    let probes: u64 = 0u64
+    let limit: u64 = seen_ids.len() + 2u64
+    while probes < limit {
+        if rsw_find_seen_id(seen_ids, cand) is .Some(fi) {
+            if rsw_recipe_def_equals(idx, fi, kind, mtype, ins, outs) {
+                return cand
+            }
+            cand = rsw_next_syn_rid(cand)
+        } else {
+            return cand
+        }
+        probes += 1u64
+    }
+    cand
+}
+
 priv fn rsw_add_or_merge_pattern(
     mut idx: craft.RecipeIndex,
     mut seen_ids: Vec<u32>,
@@ -2967,11 +3365,17 @@ priv fn rsw_build_network_patterns_index(
                                     bi += 1u64
                                 }
                                 if valid && ins_buf.len() > 0u64 && outs_buf.len() > 0u64 {
-                                    let rid: u32 = if spec.recipe_id != 0u32 {
-                                        spec.recipe_id
-                                    } else {
-                                        0x8000_0000u32 | ((ci.to_u32() & 0x07FF_FFFFu32) << 4u32) | s.to_u32()
-                                    }
+                                    let rid: u32 = rsw_resolve_pattern_rid(
+                                        idx,
+                                        seen_ids.view_of(),
+                                        ci,
+                                        s,
+                                        spec,
+                                        kind,
+                                        mtype,
+                                        ins_buf.view_of(),
+                                        outs_buf.view_of(),
+                                    )
                                     rids[s] = rid
                                     let nm: str = if cname.len() > 0u64 { cname.clone() } else { "pattern" }
                                     rsw_add_or_merge_pattern(
@@ -3055,7 +3459,19 @@ priv fn rsw_remap_task_recipe_indices(mut world: RsWorld) {
         while si < world.active_tasks[ti].steps.len() {
             let stp: craft.CraftStep = world.active_tasks[ti].steps[si]
             if craft.RecipeIndex.find_by_id(world.network_patterns, stp.recipe_id) is .Some(new_idx) {
-                stp.recipe_idx = new_idx
+                if world.active_tasks[ti].step_state[si] == STEP_QUEUED
+                    && !rsw_step_matches_active_recipe(
+                        world.network_patterns,
+                        world.tags,
+                        new_idx,
+                        stp,
+                        world.active_tasks[ti].step_inputs.view_of(),
+                    )
+                {
+                    stp.recipe_idx = RS_NO_PAYLOAD
+                } else {
+                    stp.recipe_idx = new_idx
+                }
                 world.active_tasks[ti].steps[si] = stp
             } else {
                 stp.recipe_idx = RS_NO_PAYLOAD
@@ -3363,15 +3779,253 @@ priv fn rsw_find_active_recipe_idx(world: RsWorld, recipe_id: u32) -> Option<u32
     }
 }
 
-priv fn rsw_active_step_matches(world: RsWorld, stp: craft.CraftStep) -> bool {
-    if stp.count <= 0i64 || stp.recipe_idx == RS_NO_PAYLOAD {
+priv fn rsw_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > resource.I64_MAX - b {
+        .None
+    } else if b < 0i64 && a < resource.I64_MIN - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+priv fn rsw_checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a == 0i64 || b == 0i64 {
+        return .Some(0i64)
+    }
+    if a < 0i64 || b < 0i64 {
+        return .None
+    }
+    if a > resource.I64_MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn recipe_guaranteed_out_per_exact(recipes: craft.RecipeIndex, recipe_idx: u32, key: u64) -> i64 {
+    let ri: u64 = recipe_idx.to_u64()
+    if ri >= recipes.recipes.len() {
+        return 0i64
+    }
+    let r: craft.RecipeDef = recipes.recipes[ri]
+    let lo: u64 = r.out_off.to_u64()
+    let hi: u64 = lo + r.out_len.to_u64()
+    if hi > recipes.outputs.len() {
+        return 0i64
+    }
+    let total: i64 = 0i64
+    let oi: u64 = lo
+    while oi < hi {
+        let o: craft.Output = recipes.outputs[oi]
+        if o.key == key && o.chance_bps == craft.CHANCE_FULL_BPS && o.count > 0i64 {
+            total = resource.sat_add_i64(total, o.count)
+        }
+        oi += 1u64
+    }
+    total
+}
+
+priv fn rsw_tag_matches_key(tags: craft.TagStore, tag_id: u64, key_bits: u64, match_meta: bool) -> bool {
+    if craft.TagStore.has(tags, tag_id, key_bits) {
+        return true
+    }
+    if !match_meta {
+        let base_bits: u64 = resource.key_base(resource.key_from_bits(key_bits)).bits
+        if craft.TagStore.has(tags, tag_id, base_bits) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rsw_step_matches_active_recipe(
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    recipe_idx: u32,
+    stp: craft.CraftStep,
+    step_inputs: [(u64, i64)],
+) -> bool {
+    if stp.count <= 0i64 || recipe_idx == RS_NO_PAYLOAD {
         return false
     }
-    let ri: u64 = stp.recipe_idx.to_u64()
+    let ri: u64 = recipe_idx.to_u64()
+    if ri >= recipes.recipes.len() {
+        return false
+    }
+    let r: craft.RecipeDef = recipes.recipes[ri]
+    if r.id != stp.recipe_id || craft.is_processing_kind(r.kind) != stp.is_processing {
+        return false
+    }
+    if recipe_guaranteed_out_per_exact(recipes, recipe_idx, stp.output_key) <= 0i64 {
+        return false
+    }
+    let sio: u64 = stp.in_off.to_u64()
+    let sil: u64 = stp.in_len.to_u64()
+    if sio + sil > step_inputs.len() {
+        return false
+    }
+    let rem_in: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(sil)
+    let actual_total: i64 = 0i64
+    let si: u64 = 0u64
+    while si < sil {
+        let p: (u64, i64) = step_inputs[sio + si]
+        if p.1 <= 0i64 {
+            return false
+        }
+        let .Some(nt) = rsw_checked_add_i64(actual_total, p.1) else {
+            return false
+        }
+        actual_total = nt
+        rem_in.push(p)
+        si += 1u64
+    }
+    let ilo: u64 = r.in_off.to_u64()
+    let ihi: u64 = ilo + r.in_len.to_u64()
+    if ihi > recipes.ingredients.len() {
+        return false
+    }
+    let req_total: i64 = 0i64
+    let tag_count: u64 = 0u64
+    let ii: u64 = ilo
+    while ii < ihi {
+        let ing: craft.Ingredient = recipes.ingredients[ii]
+        if ing.count < 0i64 {
+            return false
+        }
+        if !ing.reusable && ing.count > 0i64 {
+            let .Some(need) = rsw_checked_mul_i64(ing.count, stp.count) else {
+                return false
+            }
+            let .Some(nr) = rsw_checked_add_i64(req_total, need) else {
+                return false
+            }
+            req_total = nr
+            if ing.is_tag {
+                tag_count += 1u64
+            } else if ing.match_meta {
+                let left: i64 = need
+                let j: u64 = 0u64
+                while j < rem_in.len() && left > 0i64 {
+                    if rem_in[j].1 > 0i64 && rem_in[j].0 == ing.key_or_tag {
+                        let take: i64 = min_i64(left, rem_in[j].1)
+                        rem_in[j] = (rem_in[j].0, rem_in[j].1 - take)
+                        left -= take
+                    }
+                    j += 1u64
+                }
+                if left > 0i64 {
+                    return false
+                }
+            }
+        }
+        ii += 1u64
+    }
+    if actual_total != req_total {
+        return false
+    }
+    // Pass 2: fuzzy non-tag ingredients.
+    ii = ilo
+    while ii < ihi {
+        let ing: craft.Ingredient = recipes.ingredients[ii]
+        if !ing.reusable && !ing.is_tag && !ing.match_meta && ing.count > 0i64 {
+            let .Some(need) = rsw_checked_mul_i64(ing.count, stp.count) else {
+                return false
+            }
+            let base: u64 = resource.key_base(resource.key_from_bits(ing.key_or_tag)).bits
+            let left: i64 = need
+            let j: u64 = 0u64
+            while j < rem_in.len() && left > 0i64 {
+                if rem_in[j].1 > 0i64 && resource.key_base(resource.key_from_bits(rem_in[j].0)).bits == base {
+                    let take: i64 = min_i64(left, rem_in[j].1)
+                    rem_in[j] = (rem_in[j].0, rem_in[j].1 - take)
+                    left -= take
+                }
+                j += 1u64
+            }
+            if left > 0i64 {
+                return false
+            }
+        }
+        ii += 1u64
+    }
+    // Pass 3: tag ingredients.
+    if tag_count == 1u64 {
+        ii = ilo
+        while ii < ihi {
+            let ing: craft.Ingredient = recipes.ingredients[ii]
+            if !ing.reusable && ing.is_tag && ing.count > 0i64 {
+                let .Some(need) = rsw_checked_mul_i64(ing.count, stp.count) else {
+                    return false
+                }
+                let left: i64 = need
+                let j: u64 = 0u64
+                while j < rem_in.len() && left > 0i64 {
+                    if rem_in[j].1 > 0i64 && rsw_tag_matches_key(tags, ing.key_or_tag, rem_in[j].0, ing.match_meta) {
+                        let take: i64 = min_i64(left, rem_in[j].1)
+                        rem_in[j] = (rem_in[j].0, rem_in[j].1 - take)
+                        left -= take
+                    }
+                    j += 1u64
+                }
+                if left > 0i64 {
+                    return false
+                }
+            }
+            ii += 1u64
+        }
+    } else if tag_count > 1u64 {
+        let j: u64 = 0u64
+        while j < rem_in.len() {
+            if rem_in[j].1 > 0i64 {
+                let any_tag: bool = false
+                ii = ilo
+                while ii < ihi {
+                    let ing: craft.Ingredient = recipes.ingredients[ii]
+                    if !ing.reusable && ing.is_tag && ing.count > 0i64
+                        && rsw_tag_matches_key(tags, ing.key_or_tag, rem_in[j].0, ing.match_meta)
+                    {
+                        any_tag = true
+                        break
+                    }
+                    ii += 1u64
+                }
+                if !any_tag {
+                    return false
+                }
+            }
+            j += 1u64
+        }
+        ii = ilo
+        while ii < ihi {
+            let ing: craft.Ingredient = recipes.ingredients[ii]
+            if !ing.reusable && ing.is_tag && ing.count > 0i64 {
+                let .Some(need) = rsw_checked_mul_i64(ing.count, stp.count) else {
+                    return false
+                }
+                let avail_t: i64 = 0i64
+                let k: u64 = 0u64
+                while k < rem_in.len() {
+                    if rem_in[k].1 > 0i64 && rsw_tag_matches_key(tags, ing.key_or_tag, rem_in[k].0, ing.match_meta) {
+                        avail_t = resource.sat_add_i64(avail_t, rem_in[k].1)
+                    }
+                    k += 1u64
+                }
+                if avail_t < need {
+                    return false
+                }
+            }
+            ii += 1u64
+        }
+    }
+    true
+}
+
+priv fn rsw_active_step_matches(world: RsWorld, task: craft.CraftTask, stp: craft.CraftStep) -> bool {
     if world.network_patterns_ready {
-        ri < world.network_patterns.recipes.len() && world.network_patterns.recipes[ri].id == stp.recipe_id
+        rsw_step_matches_active_recipe(world.network_patterns, world.tags, stp.recipe_idx, stp, task.step_inputs.view_of())
     } else {
-        ri < world.recipes.recipes.len() && world.recipes.recipes[ri].id == stp.recipe_id
+        rsw_step_matches_active_recipe(world.recipes, world.tags, stp.recipe_idx, stp, task.step_inputs.view_of())
     }
 }
 
@@ -3439,6 +4093,15 @@ priv fn start_autocraft_inner(
             return .None
         }
         let .Some(mapped_idx) = rsw_find_active_recipe_idx(world, stp.recipe_id) else {
+            let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+            return .None
+        }
+        let def_ok: bool = if world.network_patterns_ready {
+            rsw_step_matches_active_recipe(world.network_patterns, world.tags, mapped_idx, stp, task.step_inputs.view_of())
+        } else {
+            rsw_step_matches_active_recipe(world.recipes, world.tags, mapped_idx, stp, task.step_inputs.view_of())
+        }
+        if !def_ok {
             let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
             return .None
         }
@@ -3990,6 +4653,42 @@ priv fn finalize_completed_task(mut world: RsWorld, ti: u64) {
     RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
 }
 
+priv fn finalize_failed_task(mut world: RsWorld, ti: u64) {
+    if ti >= world.active_tasks.len() || ti >= world.task_ids.len() {
+        return
+    }
+    let tid: u32 = world.task_ids[ti]
+    remove_from_task_queue(mut world.task_queue, tid)
+    let refund: Vec<(u64, i64)> = craft.CraftTask.cancel(mut world.active_tasks[ti])
+    world.active_tasks[ti].state = craft.TaskState.Failed
+    remove_inflight_for_task(mut world, tid)
+    unlock_crafters_for_task(mut world.nodes, world.crafter_inflight.view_of(), tid)
+    let ri: u64 = 0u64
+    while ri < refund.len() {
+        insert_or_overflow_no_void(
+            mut world.storage,
+            mut world.overflow_items,
+            resource.key_from_bits(refund[ri].0),
+            refund[ri].1,
+        )
+        ri += 1u64
+    }
+    RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
+}
+
+priv fn rsw_task_has_stale_queued_step(world: RsWorld, task: craft.CraftTask) -> bool {
+    let si: u64 = 0u64
+    while si < task.steps.len() && si < task.step_state.len() {
+        if task.step_state[si] == STEP_QUEUED {
+            if !rsw_active_step_matches(world, task, task.steps[si]) {
+                return true
+            }
+        }
+        si += 1u64
+    }
+    false
+}
+
 priv fn step_autocrafts_core(
     mut world: RsWorld,
     use_invs: bool,
@@ -4041,7 +4740,12 @@ priv fn step_autocrafts_core(
     let tn: u64 = world.active_tasks.len()
     let ti: u64 = 0u64
     while ti < tn {
-        if world.active_tasks[ti].state == craft.TaskState.Running {
+        let cur_state: craft.TaskState = world.active_tasks[ti].state
+        if (cur_state == craft.TaskState.Running || cur_state == craft.TaskState.Pending)
+            && rsw_task_has_stale_queued_step(world, world.active_tasks[ti])
+        {
+            finalize_failed_task(mut world, ti)
+        } else if cur_state == craft.TaskState.Running {
             let tid: u32 = world.task_ids[ti]
             let sn: u64 = world.active_tasks[ti].steps.len()
             let held: Vec<bool> = Vec.filled<bool>(sn, false)
@@ -4054,7 +4758,9 @@ priv fn step_autocrafts_core(
                 if world.active_tasks[ti].step_state[si] == STEP_QUEUED {
                     let stp: craft.CraftStep = world.active_tasks[ti].steps[si]
                     let picked: Option<u32> = .None
-                    if rsw_active_step_matches(world, stp) && step_inputs_ready(world.active_tasks[ti], stp) {
+                    if rsw_active_step_matches(world, world.active_tasks[ti], stp)
+                        && step_inputs_ready(world.active_tasks[ti], stp)
+                    {
                         let best_prio: i32 = std.i32.MIN
                         let has_best: bool = false
                         let best_ci: u64 = 0u64
@@ -4253,7 +4959,11 @@ priv fn step_autocrafts_core(
                 }
             }
 
-            finalize_completed_task(mut world, ti)
+            if world.active_tasks[ti].state == craft.TaskState.Failed {
+                finalize_failed_task(mut world, ti)
+            } else {
+                finalize_completed_task(mut world, ti)
+            }
         }
         ti += 1u64
     }

@@ -1130,6 +1130,82 @@ priv fn add_bag_grid(mut bag: Vec<(u64, i64)>, key_bits: u64, amount: i64) {
     bag.push((key_bits, amount))
 }
 
+priv fn rgr_append_fuzzy_candidates(
+    net: storage.StorageNetwork,
+    player_inv: resource.Inventory,
+    rk: resource.ResourceKey,
+    mut out: Vec<resource.ResourceKey>,
+) {
+    if !resource.key_is_valid(rk) {
+        return
+    }
+    let tmp: Vec<resource.ResourceKey> = Vec.with_capacity<resource.ResourceKey>(4u64)
+    rs_collect_fuzzy_storage_keys(net, rk, mut tmp)
+    let ti: u64 = 0u64
+    while ti < tmp.len() {
+        rs_push_unique_key(mut out, tmp[ti])
+        ti += 1u64
+    }
+    let base: u64 = resource.key_base(rk).bits
+    let slots: u64 = resource.Inventory.slot_count(player_inv)
+    let s: u64 = 0u64
+    while s < slots {
+        let st: resource.ResourceStack = resource.Inventory.get(player_inv, s)
+        if !resource.stack_is_empty(st) && resource.key_is_valid(st.key) && resource.key_base(st.key).bits == base {
+            rs_push_unique_key(mut out, st.key)
+        }
+        s += 1u64
+    }
+}
+
+priv fn rgr_exact_free_for_key(
+    mut net: storage.StorageNetwork,
+    player_inv: resource.Inventory,
+    rk: resource.ResourceKey,
+    reusable: bool,
+    claimed: [(u64, i64)],
+) -> i64 {
+    if !resource.key_is_valid(rk) {
+        return 0i64
+    }
+    let s_avail: i64 = storage.StorageNetwork.extract(mut net, rk, resource.I64_MAX, true, true)
+    let p_avail: i64 = resource.Inventory.count_of(player_inv, rk, true)
+    let total: i64 = resource.sat_add_i64(s_avail, p_avail)
+    let used: i64 = if reusable { 0i64 } else { count_bag(claimed, rk.bits) }
+    if total > used { total - used } else { 0i64 }
+}
+
+priv fn find_exact_variant_for_key(
+    mut net: storage.StorageNetwork,
+    player_inv: resource.Inventory,
+    rk: resource.ResourceKey,
+    match_meta: bool,
+    need: i64,
+    reusable: bool,
+    claimed: [(u64, i64)],
+) -> Option<resource.ResourceKey> {
+    if !resource.key_is_valid(rk) || need <= 0i64 {
+        return .None
+    }
+    if match_meta {
+        if rgr_exact_free_for_key(mut net, player_inv, rk, reusable, claimed) >= need {
+            return .Some(rk)
+        }
+        return .None
+    }
+    let cands: Vec<resource.ResourceKey> = Vec.with_capacity<resource.ResourceKey>(4u64)
+    rgr_append_fuzzy_candidates(net, player_inv, rk, mut cands)
+    let ci: u64 = 0u64
+    while ci < cands.len() {
+        let cand: resource.ResourceKey = cands[ci]
+        if rgr_exact_free_for_key(mut net, player_inv, cand, reusable, claimed) >= need {
+            return .Some(cand)
+        }
+        ci += 1u64
+    }
+    .None
+}
+
 priv fn find_key_for_ingredient(
     mut net: storage.StorageNetwork,
     tags: craft.TagStore,
@@ -1142,17 +1218,7 @@ priv fn find_key_for_ingredient(
     }
     if !ing.is_tag {
         let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
-        if !resource.key_is_valid(rk) {
-            return .None
-        }
-        let s_avail: i64 = storage.StorageNetwork.extract(mut net, rk, resource.I64_MAX, ing.match_meta, true)
-        let p_avail: i64 = resource.Inventory.count_of(player_inv, rk, ing.match_meta)
-        let total: i64 = resource.sat_add_i64(s_avail, p_avail)
-        let used: i64 = if ing.reusable { 0i64 } else { count_bag(claimed, rk.bits) }
-        if total - used >= ing.count {
-            return .Some(rk)
-        }
-        return .None
+        return find_exact_variant_for_key(mut net, player_inv, rk, ing.match_meta, ing.count, ing.reusable, claimed)
     }
 
     let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, ing.key_or_tag)
@@ -1160,18 +1226,77 @@ priv fn find_key_for_ingredient(
     while mi < hi {
         let mk: u64 = craft.TagStore.member_at(tags, mi)
         let rk: resource.ResourceKey = resource.key_from_bits(mk)
-        if resource.key_is_valid(rk) {
-            let s_avail: i64 = storage.StorageNetwork.extract(mut net, rk, resource.I64_MAX, ing.match_meta, true)
-            let p_avail: i64 = resource.Inventory.count_of(player_inv, rk, ing.match_meta)
-            let total: i64 = resource.sat_add_i64(s_avail, p_avail)
-            let used: i64 = if ing.reusable { 0i64 } else { count_bag(claimed, mk) }
-            if total - used >= ing.count {
-                return .Some(rk)
-            }
+        if find_exact_variant_for_key(mut net, player_inv, rk, ing.match_meta, ing.count, ing.reusable, claimed) is .Some(exact_rk) {
+            return .Some(exact_rk)
         }
         mi += 1u32
     }
     .None
+}
+
+priv fn resolve_ingredient_exact_variants(
+    mut net: storage.StorageNetwork,
+    tags: craft.TagStore,
+    player_inv: resource.Inventory,
+    ing: craft.Ingredient,
+    mut claimed: Vec<(u64, i64)>,
+    mut out: Vec<(resource.ResourceKey, i64, bool)>,
+) -> bool {
+    if find_key_for_ingredient(mut net, tags, player_inv, ing, claimed.view_of()) is .Some(rk) {
+        if !ing.reusable {
+            add_bag_grid(mut claimed, rk.bits, ing.count)
+            out.push((rk, ing.count, true))
+        }
+        return true
+    }
+    if ing.count <= 0i64 || (!ing.is_tag && ing.match_meta) {
+        return false
+    }
+    let cands: Vec<resource.ResourceKey> = Vec.with_capacity<resource.ResourceKey>(8u64)
+    if !ing.is_tag {
+        let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+        rgr_append_fuzzy_candidates(net, player_inv, rk, mut cands)
+    } else {
+        let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, ing.key_or_tag)
+        let mi: u32 = lo
+        while mi < hi {
+            let rk: resource.ResourceKey = resource.key_from_bits(craft.TagStore.member_at(tags, mi))
+            if resource.key_is_valid(rk) {
+                if ing.match_meta {
+                    rs_push_unique_key(mut cands, rk)
+                } else {
+                    rgr_append_fuzzy_candidates(net, player_inv, rk, mut cands)
+                }
+            }
+            mi += 1u32
+        }
+    }
+    let rem: i64 = ing.count
+    let picks: Vec<(resource.ResourceKey, i64)> = Vec.with_capacity<(resource.ResourceKey, i64)>(cands.len())
+    let ci: u64 = 0u64
+    while ci < cands.len() && rem > 0i64 {
+        let cand: resource.ResourceKey = cands[ci]
+        let free: i64 = rgr_exact_free_for_key(mut net, player_inv, cand, ing.reusable, claimed.view_of())
+        if free > 0i64 {
+            let take: i64 = if free < rem { free } else { rem }
+            picks.push((cand, take))
+            rem -= take
+        }
+        ci += 1u64
+    }
+    if rem > 0i64 {
+        return false
+    }
+    if !ing.reusable {
+        let pi: u64 = 0u64
+        while pi < picks.len() {
+            let (pk, pa): (resource.ResourceKey, i64) = picks[pi]
+            add_bag_grid(mut claimed, pk.bits, pa)
+            out.push((pk, pa, true))
+            pi += 1u64
+        }
+    }
+    true
 }
 
 priv fn clone_inventory(inv: resource.Inventory) -> resource.Inventory {
@@ -1363,10 +1488,10 @@ pub fn try_fill_crafting_grid(
             return false
         }
         let need: i64 = ing.count
-        let got_s: i64 = storage.StorageNetwork.extract(mut world.storage, rk, need, ing.match_meta, false)
+        let got_s: i64 = storage.StorageNetwork.extract(mut world.storage, rk, need, true, false)
         let rem: i64 = need - got_s
         let got_p: i64 = if rem > 0i64 {
-            resource.Inventory.extract(mut player_inv, rk, rem, ing.match_meta, false)
+            resource.Inventory.extract(mut player_inv, rk, rem, true, false)
         } else {
             0i64
         }
@@ -1437,24 +1562,16 @@ pub fn craft_from_grid(
         let i: u64 = 0u64
         while i < in_len {
             let ing: craft.Ingredient = world.recipes.ingredients[in_off + i]
-            let picked: Option<resource.ResourceKey> = find_key_for_ingredient(
+            if !resolve_ingredient_exact_variants(
                 mut world.storage,
                 world.tags,
                 player_inv,
                 ing,
-                claimed.view_of(),
-            )
-            match picked {
-                .Some(rk) => {
-                    if !ing.reusable {
-                        add_bag_grid(mut claimed, rk.bits, ing.count)
-                        resolved.push((rk, ing.count, ing.match_meta))
-                    }
-                },
-                .None => {
-                    ok = false
-                    break
-                },
+                mut claimed,
+                mut resolved,
+            ) {
+                ok = false
+                break
             }
             i += 1u64
         }

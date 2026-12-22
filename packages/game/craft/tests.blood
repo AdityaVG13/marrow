@@ -3264,3 +3264,74 @@ test "craft_task_step_fails_on_recipe_id_mismatch" {
     assert CraftTask.pending_total(tp) == 0i64
     assert CraftTask.buffer_of(tp, raw) == 2i64
 }
+
+test "autocraft_catalyst_unlock_overflow_backtracks_to_alternate_recipe" {
+    let ore: u64 = 101u64
+    let fuel: u64 = 102u64
+    let cat: u64 = 103u64
+    let cat_stock: u64 = 104u64
+    let mid: u64 = 105u64
+    let cheap: u64 = 106u64
+    let target: u64 = 107u64
+    let only_target: u64 = 108u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    // Crafted catalyst: 1 ore -> 1 cat.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 200u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 0i16,
+        [Ingredient.item(ore, 1i64)],
+        [Output.guaranteed(cat, 1i64)],
+        "make_cat",
+    )
+    // Later ingredient produces 1 mid plus I64_MAX cat surplus, overflowing release_unlocks.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 201u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 0i16,
+        [Ingredient.item(fuel, 1i64)],
+        [Output.guaranteed(mid, 1i64), Output.guaranteed(cat, I64_MAX)],
+        "make_mid_and_huge_cat",
+    )
+    // High-priority recipe locks a stocked catalyst and the crafted catalyst, then crafts mid.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 202u32, RecipeKind.Shaped, 0u32, 0u32, 500i64, 20i16,
+        [
+            Ingredient.catalyst(cat_stock, 1i64),
+            Ingredient.catalyst(cat, 1i64),
+            Ingredient.item(mid, 1i64),
+        ],
+        [Output.guaranteed(target, 1i64)],
+        "target_catalyst_unlock_ov",
+    )
+    // Low-priority alternate recipe uses cheap directly (plus reuses cat_stock cleanly).
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 203u32, RecipeKind.Shaped, 0u32, 0u32, 10i64, 5i16,
+        [Ingredient.catalyst(cat_stock, 1i64), Ingredient.item(cheap, 1i64)],
+        [Output.guaranteed(target, 1i64)],
+        "target_alt",
+    )
+    // No-alternate target hits the same catalyst unlock overflow and reports CRAFT_ERR_OVERFLOW.
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 204u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 20i16,
+        [Ingredient.catalyst(cat, 1i64), Ingredient.item(mid, 1i64)],
+        [Output.guaranteed(only_target, 1i64)],
+        "only_target_ov",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let avail: [(u64, i64); 4] = [(ore, 1i64), (fuel, 1i64), (cat_stock, 1i64), (cheap, 1i64)]
+    let plan: CraftPlan = AutocraftSolver.plan(solver, idx, tags, avail, target, 1i64)
+    assert plan.ok
+    assert plan.steps.len() == 1u64
+    assert plan.steps[0u64].recipe_id == 203u32
+    assert plan.total_energy == 10i64
+    // Only consumed cheap is reserved (reusable cat_stock is unlocked, and ore/fuel rolled back).
+    assert plan.reserved_base.len() == 1u64
+    assert plan.reserved_base[0u64].0 == cheap && plan.reserved_base[0u64].1 == 1i64
+
+    let plan_only: CraftPlan = AutocraftSolver.plan(solver, idx, tags, avail, only_target, 1i64)
+    assert !plan_only.ok
+    assert plan_only.err_code == CRAFT_ERR_OVERFLOW
+}

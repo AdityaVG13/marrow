@@ -1620,19 +1620,27 @@ priv fn rhk_save_active_handheld_if_portable(mut box_val: RhkLiveBox) needs { ma
         }
     }
     if rs_intern_portable_grid(mut box_val.state.components, comp) is .Some(next_id) {
-        if prev != component.META_ID_EMPTY {
-            let _: bool = component.ComponentInternTable.release(mut box_val.state.components, prev)
-        }
-        if next_id != prev {
-            let _: bool = rhk_update_player_handheld_meta(
+        if next_id == prev {
+            if next_id != component.META_ID_EMPTY {
+                let _: bool = component.ComponentInternTable.release(mut box_val.state.components, next_id)
+            }
+        } else {
+            let wrote: bool = rhk_update_player_handheld_meta(
                 box_val.active_handheld_pid,
                 box_val.active_handheld_hand,
                 box_val.active_handheld_item_hash,
                 prev,
                 next_id,
             )
-            box_val.active_handheld_meta_id = next_id
-            box_val.dirty = true
+            if wrote {
+                if prev != component.META_ID_EMPTY {
+                    let _: bool = component.ComponentInternTable.release(mut box_val.state.components, prev)
+                }
+                box_val.active_handheld_meta_id = next_id
+                box_val.dirty = true
+            } else if next_id != component.META_ID_EMPTY {
+                let _: bool = component.ComponentInternTable.release(mut box_val.state.components, next_id)
+            }
         }
     }
     box_val.active_handheld_is_portable = false
@@ -2233,7 +2241,8 @@ pub fn on_net_c2s() -> u32 needs {
                         let r: net.BitReader = net.BitReader.new(ghost_buf[0u64..gn])
                         let dec: Result<net.GhostSetC2s, net.NetError> = try { net.decode_ghost_set_c2s(mut r)? }
                         if dec is .Ok(pkt) {
-                            if pkt.player_entity_id == gsender.to_u64()
+                            if r.is_eof()
+                                && pkt.player_entity_id == gsender.to_u64()
                                 && rs_handle_ghost_set(mut box_val.state, pkt, pdim, px, py, pz)
                             {
                                 accepted += 1u32
@@ -2653,14 +2662,29 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                     mut frame,
                     live.meta_id,
                 )
+                let effective_meta: u32 = if mres.meta_changed { mres.new_meta_id } else { live.meta_id }
+                let meta_committed: bool = false
                 if mres.meta_changed {
-                    let _: bool = rhk_update_player_handheld_meta(
+                    let is_pg: bool = mres.base.item_id == RS_PORTABLE_GRID
+                        || mres.base.item_id == RS_CREATIVE_PORTABLE_GRID
+                    let wrote: bool = rhk_update_player_handheld_meta(
                         actor.to_u32(),
                         live.hand,
                         live.item_hash,
                         live.meta_id,
                         mres.new_meta_id,
                     )
+                    if wrote {
+                        meta_committed = true
+                        if is_pg && live.meta_id != component.META_ID_EMPTY {
+                            let _: bool = component.ComponentInternTable.release(mut box_val.state.components, live.meta_id)
+                        }
+                    } else if is_pg {
+                        effective_meta = live.meta_id
+                        if mres.new_meta_id != component.META_ID_EMPTY && mres.new_meta_id != live.meta_id {
+                            let _: bool = component.ComponentInternTable.release(mut box_val.state.components, mres.new_meta_id)
+                        }
+                    }
                 }
                 if mres.base.opened_screen_id != 0u32 {
                     box_val.ui_state.overlay = RsGuiSdkOverlay.None
@@ -2669,7 +2693,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                         box_val.active_handheld_pid = actor.to_u32()
                         box_val.active_handheld_hand = live.hand
                         box_val.active_handheld_item_hash = live.item_hash
-                        box_val.active_handheld_meta_id = mres.new_meta_id
+                        box_val.active_handheld_meta_id = effective_meta
                         box_val.active_handheld_is_portable = true
                     } else {
                         box_val.active_handheld_is_portable = false
@@ -2683,7 +2707,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                         pz.to_i32(),
                     )
                 }
-                if mres.base.handled && (mres.base.action_res != RS_ACTION_RES_PASS || mres.meta_changed || mres.base.opened_screen_id != 0u32) {
+                if mres.base.handled && (mres.base.action_res != RS_ACTION_RES_PASS || meta_committed || mres.base.opened_screen_id != 0u32) {
                     box_val.has_world = true
                     box_val.dirty = true
                     marrow.Save.mark_dirty()
