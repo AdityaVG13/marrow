@@ -406,6 +406,14 @@ pub struct HostBridge {
     pub pending_mesh_unregisters: Vec<u32>
     /// Optional lookup map from packed resource key bits or canonical `xxh64("ns:path", 0)` hash to UTF-8 `"ns:path"` name.
     pub item_id_names: Map<u64, str>
+    /// Frame interpolation fraction within the active tick (`0.0..1.0`).
+    pub partial_tick: f32
+    /// Active lifecycle or interaction event snapshot for the currently executing hook.
+    pub current_event: marrow.EventContext
+    /// `true` when a Minecraft vanilla GUI screen or active Marrow mod screen is open.
+    pub screen_open: bool
+    /// Identifier of the currently open GUI screen (`0` when closed or unspecified).
+    pub active_screen_id: u32
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -825,6 +833,10 @@ pub fn HostBridge.new() -> HostBridge {
         pending_mesh_uploads: Vec.new<marrow.MeshUploadV32>(),
         pending_mesh_unregisters: Vec.new<u32>(),
         item_id_names: Map.new<u64, str>(),
+        partial_tick: 0.0f32,
+        current_event: marrow.event_context_empty(),
+        screen_open: false,
+        active_screen_id: 0u32,
     }
 }
 
@@ -2985,19 +2997,22 @@ priv fn clot_copy_bin_subtable_slot_mmap(
     CLOT_COPY_MISS
 }
 
-/// Scans mounted `.clot` slots `0..15` in order and returns the recipe count from the
-/// first `SECT_RECIPE_GRAPH` section (directory `elem_count` when non-zero, otherwise the
-/// `"MRCP"` header count at offset `+8`).
+/// Scans mounted `.clot` slots `0..15` in order and returns the saturating sum of recipe
+/// counts across every valid `SECT_RECIPE_GRAPH` section (directory `elem_count` when
+/// non-zero, otherwise the `"MRCP"` header count at offset `+8`), clamped to `u32.MAX`.
 ///
 /// For active `msys_mmap`-backed slots (`gens[slot] != 0`), every header and section-prefix
 /// read runs through generation-checked `sys.SysC.msys_mmap_copy` under the C read lock,
-/// failing closed with `CLOT_COPY_STALE` if the slot was closed or remapped. Returns
-/// `CLOT_COPY_MISS` when absent across all live slots.
+/// failing closed with `CLOT_COPY_STALE` if any tracked slot was closed or remapped. Returns
+/// `CLOT_COPY_MISS` only when no slot carried a recipe section.
 pub fn clot_slots_recipe_count(
     addrs: [u64; 16],
     lens: [u64; 16],
     gens: [u64; 16],
 ) -> i64 needs { sys.SysC } {
+    let max_u32: u64 = 0xFFFF_FFFFu64
+    let found: bool = false
+    let total: u64 = 0u64
     let s: u64 = 0u64
     while s < MAX_MMAP_SLOTS.to_u64() {
         let addr: u64 = addrs[s]
@@ -3005,26 +3020,34 @@ pub fn clot_slots_recipe_count(
         let gen: u64 = gens[s]
         if gen != 0u64 {
             let rc: i64 = clot_recipe_count_slot_mmap(s.to_u32(), gen, len)
-            if rc != CLOT_COPY_MISS {
-                return rc
+            if rc == CLOT_COPY_STALE {
+                return CLOT_COPY_STALE
+            }
+            if rc >= 0i64 {
+                let add: u64 = rc.to_u64()
+                total = if add >= max_u32 - total { max_u32 } else { total + add }
+                found = true
             }
         } else if addr != 0u64 && len != 0u64 {
             if clot_section_bounds(addr, len, pack.SECT_RECIPE_GRAPH) is .Some((sec_off, elem_count, byte_len)) {
                 if elem_count > 0u64 {
-                    return elem_count.to_u32().to_i64()
-                }
-                if byte_len >= 12u64 {
+                    let add: u64 = elem_count.to_u32().to_u64()
+                    total = if add >= max_u32 - total { max_u32 } else { total + add }
+                    found = true
+                } else if byte_len >= 12u64 {
                     let mhdr: [u8; 12] = [0u8; 12]
                     sys.SysC.msys_mem_copy(addr + sec_off, mut mhdr)
                     if std.bytes.load_u32_le(mhdr, 0u64) == RT_MRCP_MAGIC {
-                        return std.bytes.load_u32_le(mhdr, 8u64).to_i64()
+                        let add: u64 = std.bytes.load_u32_le(mhdr, 8u64).to_u64()
+                        total = if add >= max_u32 - total { max_u32 } else { total + add }
+                        found = true
                     }
                 }
             }
         }
         s += 1u64
     }
-    CLOT_COPY_MISS
+    if found { total.to_i64() } else { CLOT_COPY_MISS }
 }
 
 /// Scans mounted `.clot` slots `0..15` in order and copies binary subtable `fourcc` into `out`.

@@ -692,6 +692,37 @@ pub fn dispatch_hook(
     if hook_bit == 0u64 || (ldr.active_hooks_mask & hook_bit) == 0u64 {
         return 0u32
     }
+    let bh: u64 = bridge_handle()
+    let saved_ev: Option<marrow.EventContext> = if bh != 0u64 && frame_addr != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev: marrow.EventContext = b.current_event
+        if prev.hook_id == 0u16 {
+            let filled: marrow.EventContext = loader_fill_event_from_frame(
+                prev,
+                frame_addr,
+                b.dim,
+                b.local_player_entity_id,
+                loader_hook_bit_id(hook_bit),
+            )
+            b.current_event = filled
+            std.hot.box_put<HostBridge>(bh, move b)
+            .Some(prev)
+        } else {
+            std.hot.box_put<HostBridge>(bh, move b)
+            .None
+        }
+    } else {
+        .None
+    }
+    defer {
+        if saved_ev is .Some(prev) {
+            if bh != 0u64 {
+                let b_rest: HostBridge = std.hot.box_take<HostBridge>(bh)
+                b_rest.current_event = prev
+                std.hot.box_put<HostBridge>(bh, move b_rest)
+            }
+        }
+    }
     let out_flags: u32 = 0u32
     let trap_buf: [u8; 256] = [0u8; 256]
     let n: u64 = ldr.slots.len()
@@ -1257,41 +1288,6 @@ priv fn svc_ensure_dim_idx(mut st: marrow.SimState, dim: i32) -> u64 {
     st.dims.len() - 1u64
 }
 
-priv fn svc_find_player_idx(st: marrow.SimState, player_id: u32) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < st.players.len() {
-        if st.players[i].id == player_id {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn svc_find_port_idx(st: marrow.SimState, dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < st.storage_ports.len() {
-        let mask: u8 = st.storage_ports[i].face_mask
-        let face_ok: bool = if face == mesh.FACE_NONE {
-            mask != 0u8
-        } else if face < 6u8 {
-            (mask & (1u8 << face)) != 0u8
-        } else {
-            false
-        }
-        if st.storage_ports[i].dim == dim
-            && st.storage_ports[i].x == x
-            && st.storage_ports[i].y == y
-            && st.storage_ports[i].z == z
-            && face_ok
-        {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
 @overflow(wrap)
 priv fn svc_def_lookup_key(table_idx: u8, id_hash: u64) -> u64 {
     let mixed: u64 = id_hash ^ (table_idx.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
@@ -1338,6 +1334,91 @@ priv fn svc_mcnt_id_hash(raw: [u8], table_idx: u8, def_id: u32) -> Option<u64> {
     } else {
         .None
     }
+}
+
+priv fn loader_hook_bit_id(hook_bit: u64) -> u16 {
+    if hook_bit == 0u64 {
+        return 0u16
+    }
+    let idx: u64 = 0u64
+    while idx < 64u64 && ((hook_bit >> idx) & 1u64) == 0u64 {
+        idx += 1u64
+    }
+    idx.to_u16()
+}
+
+priv fn loader_mem_u8(addr: u64) -> u8 needs { sys.SysC } {
+    let tmp: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    tmp[0u64]
+}
+
+priv fn loader_mem_i32(addr: u64) -> i32 needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    wire.get_i32_le(tmp, 0u64)
+}
+
+priv fn loader_mem_f32(addr: u64) -> f32 needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    wire.get_f32_le(tmp, 0u64)
+}
+
+priv fn loader_fill_event_from_frame(
+    base: marrow.EventContext,
+    frame_addr: u64,
+    bridge_dim: i32,
+    bridge_player_entity: u64,
+    hook_id: u16,
+) -> marrow.EventContext needs { sys.SysC } {
+    let ev: marrow.EventContext = base
+    ev.hook_id = hook_id
+    if ev.dim == 0i32 {
+        let f_dim: i32 = loader_mem_i32(frame_addr + wire.HF_DIMENSION_ID)
+        ev.dim = if f_dim != 0i32 { f_dim } else { bridge_dim }
+    }
+    if ev.x == 0i32 && ev.y == 0i32 && ev.z == 0i32 {
+        ev.x = loader_mem_i32(frame_addr + wire.HF_PLAYER_BLOCK_POS)
+        ev.y = loader_mem_i32(frame_addr + wire.HF_PLAYER_BLOCK_POS + 4u64)
+        ev.z = loader_mem_i32(frame_addr + wire.HF_PLAYER_BLOCK_POS + 8u64)
+    }
+    if ev.cx == 0i32 && ev.cz == 0i32 {
+        ev.cx = ev.x >> 4i32
+        ev.cz = ev.z >> 4i32
+    }
+    if ev.face == 0u8 {
+        let clicked: i32 = loader_mem_i32(frame_addr + wire.HF_CLICKED_FACE)
+        if clicked >= 0i32 && clicked <= 5i32 {
+            ev.face = clicked.to_u8()
+        } else {
+            let target_face: u8 = loader_mem_u8(frame_addr + wire.HF_TARGET_BLOCK_FACE)
+            if target_face <= 5u8 {
+                ev.face = target_face
+            }
+        }
+    }
+    if ev.flags == 0u32 {
+        ev.flags = raw_read_u32(frame_addr + wire.HF_INTERACT_FLAGS)
+    }
+    if ev.hand == 0u8 && (ev.flags & 2u32) != 0u32 {
+        ev.hand = 1u8
+    }
+    if ev.player_id == 0u32 {
+        let ent: u64 = if bridge_player_entity != 0u64 {
+            bridge_player_entity
+        } else {
+            raw_read_u64(frame_addr + wire.HF_LOCAL_PLAYER_ENTITY)
+        }
+        ev.player_id = (ent & BMOD_U32_MAX_U64).to_u32()
+    }
+    if ev.block_state_id == 0u32 {
+        ev.block_state_id = raw_read_u32(frame_addr + wire.HF_TARGET_BLOCK_ID)
+    }
+    if ev.item_hash == 0u64 {
+        ev.item_hash = raw_read_u64(frame_addr + wire.HF_HELD_ITEM_HASH)
+    }
+    ev
 }
 
 priv fn svc_dispatch_core(
@@ -1436,6 +1517,81 @@ priv fn svc_dispatch_core(
         rt_state_handle_set(mut b, mod_slot, handle)
         std.hot.box_put<HostBridge>(bh, move b)
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_CORE_EVENT_CONTEXT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.EVENT_CONTEXT_WIRE_BYTES.to_u32() {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ev: marrow.EventContext = b.current_event
+        let frame_addr: u64 = b.frame_addr
+        let b_dim: i32 = b.dim
+        let b_player_ent: u64 = b.local_player_entity_id
+        std.hot.box_put<HostBridge>(bh, move b)
+        let resolved: marrow.EventContext = if ev.hook_id == 0u16 && frame_addr != 0u64 {
+            loader_fill_event_from_frame(ev, frame_addr, b_dim, b_player_ent, 0u16)
+        } else {
+            ev
+        }
+        let out_buf: [u8; 64] = [0u8; 64]
+        if !marrow.encode_event_context(mut out_buf, resolved) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_CORE_GUI_SCREEN_OPEN {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let open: bool = b.screen_open || b.active_screen_id != 0u32
+        let frame_addr: u64 = b.frame_addr
+        std.hot.box_put<HostBridge>(bh, move b)
+        let resolved: bool = if !open && frame_addr != 0u64 {
+            raw_read_u32(frame_addr + wire.HF_MC_SCREEN_OPEN) != 0u32
+        } else {
+            open
+        }
+        svc_reply_bool(out_ptr, out_cap, resolved)
+    } else if op == marrow.OP_CORE_GUI_SCREEN_ID {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let sid: u32 = b.active_screen_id
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, sid)
+    } else if op == marrow.OP_CORE_CAMERA_POSE {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.CAMERA_POSE_WIRE_BYTES.to_u32() {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let cam_x: f64 = b.cam_x
+        let cam_y: f64 = b.cam_y
+        let cam_z: f64 = b.cam_z
+        let cam_yaw: f32 = b.cam_yaw
+        let cam_pitch: f32 = b.cam_pitch
+        let partial_tick: f32 = b.partial_tick
+        let dim: i32 = b.dim
+        let frame_addr: u64 = b.frame_addr
+        std.hot.box_put<HostBridge>(bh, move b)
+        let resolved_pt: f32 = if partial_tick == 0.0f32 && frame_addr != 0u64 {
+            let fpt: f32 = loader_mem_f32(frame_addr + wire.HF_PARTIAL_TICK)
+            if std.f32.is_finite(fpt) { fpt } else { 0.0f32 }
+        } else {
+            partial_tick
+        }
+        let pose: marrow.CameraPose = marrow.CameraPose {
+            x: cam_x
+            y: cam_y
+            z: cam_z
+            yaw: cam_yaw
+            pitch: cam_pitch
+            partial_tick: resolved_pt
+            dim: dim
+            pad: 0u64
+        }
+        let out_buf: [u8; 48] = [0u8; 48]
+        if !marrow.encode_camera_pose(mut out_buf, pose) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -2354,15 +2510,26 @@ priv fn svc_dispatch_world_read(
         let .Some((dim, cx, cz)) = marrow.decode_chunk_pos_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let loaded: bool = if svc_find_dim_idx(b.sim, dim) is .Some(idx) {
-            let key: u64 = marrow.pack_chunk_pos(cx, cz)
-            b.sim.dims[idx].loaded_chunks.contains(key) || b.sim.dims[idx].forced_chunks.contains(key)
-        } else {
-            false
+        let loaded: bool = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.is_loaded(dim, cx, cz)
         }
-        std.hot.box_put<HostBridge>(bh, move b)
-        svc_reply_bool(out_ptr, out_cap, loaded)
+        let resolved: bool = if loaded {
+            true
+        } else {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let offline_loaded: bool = if !rt_bridge_uses_live_world(b) {
+                if svc_find_dim_idx(b.sim, dim) is .Some(idx) {
+                    b.sim.dims[idx].loaded_chunks.contains(marrow.pack_chunk_pos(cx, cz))
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            std.hot.box_put<HostBridge>(bh, move b)
+            offline_loaded
+        }
+        svc_reply_bool(out_ptr, out_cap, resolved)
     } else if op == marrow.OP_WR_RAYCAST {
         if in_bytes.len() != marrow.RAYCAST_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some((dim, origin, dir, max_dist)) = marrow.decode_raycast_req(in_bytes) else {
@@ -2460,19 +2627,9 @@ priv fn svc_dispatch_world_read(
         }
         let face: u8 = in_bytes[16u64]
         let slot: u16 = wire.get_u16_le(in_bytes, 18u64)
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let sh: marrow.StackHandle = if svc_find_port_idx(b.sim, dim, x, y, z, face) is .Some(idx) {
-            let si: u64 = slot.to_u64()
-            if si < resource.Inventory.slot_count(b.sim.storage_ports[idx].inv) {
-                let rs: resource.ResourceStack = resource.Inventory.get(b.sim.storage_ports[idx].inv, si)
-                marrow.StackHandle { key: rs.key, amount: rs.amount, aux_val: 0u64 }
-            } else {
-                marrow.stack_handle_empty()
-            }
-        } else {
-            marrow.stack_handle_empty()
+        let sh: marrow.StackHandle = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.port_slot_get(dim, x, y, z, face, slot)
         }
-        std.hot.box_put<HostBridge>(bh, move b)
         let out_buf: [u8; 24] = [0u8; 24]
         let _ok: bool = marrow.encode_stack_handle(mut out_buf, sh)
         svc_reply_bytes(out_ptr, out_cap, out_buf)
@@ -2626,35 +2783,9 @@ priv fn svc_dispatch_world_write(
         let .Some(stack) = marrow.decode_stack_handle(in_bytes[8u64..32u64]) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = if svc_find_player_idx(b.sim, player_id) is .Some(idx) {
-            let si: u64 = slot.to_u64()
-            if si < b.sim.players[idx].inv.len() {
-                b.sim.players[idx].inv[si] = stack
-                let ring: u64 = b.cmd_ring_addr
-                if ring != 0u64 {
-                    let safe_amt: i32 = if stack.amount <= 0i64 {
-                        0i32
-                    } else if stack.amount > std.i32.MAX.to_i64() {
-                        std.i32.MAX
-                    } else {
-                        stack.amount.to_i32()
-                    }
-                    let safe_hash: u64 = if safe_amt == 0i32 { 0u64 } else { stack.key.bits }
-                    let payload: [u8; 16] = [0u8; 16]
-                    wire.put_i32_le(mut payload, 0u64, slot.to_i32())
-                    wire.put_i32_le(mut payload, 4u64, safe_amt)
-                    wire.put_u64_le(mut payload, 8u64, safe_hash)
-                    let _pushed: bool = raw_cmd_push(ring, wire.CMD_SET_PLAYER_SLOT, 0u16, payload)
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
+        let ok: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_player_slot(player_id, slot, stack)
         }
-        std.hot.box_put<HostBridge>(bh, move b)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_SET_CARRIED {
         if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -2662,29 +2793,9 @@ priv fn svc_dispatch_world_write(
         let .Some(stack) = marrow.decode_stack_handle(in_bytes[4u64..28u64]) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let ok: bool = if svc_find_player_idx(b.sim, player_id) is .Some(idx) {
-            b.sim.players[idx].cursor = stack
-            let ring: u64 = b.cmd_ring_addr
-            if ring != 0u64 {
-                let safe_amt: i32 = if stack.amount <= 0i64 {
-                    0i32
-                } else if stack.amount > std.i32.MAX.to_i64() {
-                    std.i32.MAX
-                } else {
-                    stack.amount.to_i32()
-                }
-                let safe_hash: u64 = if safe_amt == 0i32 { 0u64 } else { stack.key.bits }
-                let payload: [u8; 12] = [0u8; 12]
-                wire.put_i32_le(mut payload, 0u64, safe_amt)
-                wire.put_u64_le(mut payload, 4u64, safe_hash)
-                let _pushed: bool = raw_cmd_push(ring, wire.CMD_SET_CARRIED, 0u16, payload)
-            }
-            true
-        } else {
-            false
+        let ok: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_carried(player_id, stack)
         }
-        std.hot.box_put<HostBridge>(bh, move b)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_DROP_ITEM {
         if in_bytes.len() != 44u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -2723,19 +2834,12 @@ priv fn svc_dispatch_world_write(
         let .Some((dim, sx, sy, sz)) = marrow.decode_block_pos_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b.sim.dirty_chunks.push((dim, sx, sy, sz))
-        b.out_flags = b.out_flags | wire.OUT_DIRTY_CHUNKS
-        let ring: u64 = b.cmd_ring_addr
-        std.hot.box_put<HostBridge>(bh, move b)
-        if ring != 0u64 {
-            let payload: [u8; 16] = [0u8; 16]
-            wire.put_i32_le(mut payload, 0u64, dim)
-            wire.put_i32_le(mut payload, 4u64, sx)
-            wire.put_i32_le(mut payload, 8u64, sy)
-            wire.put_i32_le(mut payload, 12u64, sz)
-            let _ok: bool = raw_cmd_push(ring, wire.CMD_MARK_SECTION_DIRTY, 0u16, payload)
+        provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz)
         }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.out_flags = b.out_flags | wire.OUT_DIRTY_CHUNKS
+        std.hot.box_put<HostBridge>(bh, move b)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_WW_OPEN_SCREEN {
         if in_bytes.len() != marrow.OPEN_SCREEN_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -2909,8 +3013,13 @@ priv fn svc_dispatch_save(
         svc_reply_bytes(out_ptr, out_cap, resp.view_of())
     } else if op == marrow.OP_SAVE_MARK_DIRTY {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        provide { RuntimeSave(bh) } {
+            marrow.Save.mark_dirty()
+        }
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        b.sim.save_dirty = true
+        if !rt_bridge_uses_live_world(b) {
+            b.sim.save_dirty = true
+        }
         std.hot.box_put<HostBridge>(bh, move b)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_SAVE_CFG_GET {
@@ -3063,6 +3172,21 @@ priv fn svc_dispatch_decoded(
     }
 }
 
+priv fn svc_find_mod_meta_idx(mods: Vec<ModMeta>, mod_slot: u32) -> Option<u64> {
+    let su: u64 = mod_slot.to_u64()
+    if su < mods.len() && mods[su].slot == mod_slot {
+        return .Some(su)
+    }
+    let i: u64 = 0u64
+    while i < mods.len() {
+        if mods[i].slot == mod_slot {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn svc_dispatch_with_handles(
     svc_id: u32,
     granted_caps: u64,
@@ -3088,6 +3212,32 @@ priv fn svc_dispatch_with_handles(
     }
     if (granted_caps & req_cap) == 0u64 {
         return abi_vtable.SVC_ERR_DENIED
+    }
+    let has_saved_mod: bool = false
+    let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT
+    let prev_mod_id: Option<str> = .None
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        prev_mod_slot = b.active_mod_slot
+        has_saved_mod = true
+        b.active_mod_slot = mod_slot
+        if svc_find_mod_meta_idx(b.mods, mod_slot) is .Some(mi) {
+            if b.mods[mi].id.len() > 0u64 && b.active_mod_id != b.mods[mi].id {
+                let next_id: str = b.mods[mi].id.clone()
+                prev_mod_id = .Some(std.mem.replace<str>(mut b.active_mod_id, move next_id))
+            }
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+    }
+    defer {
+        if has_saved_mod {
+            let b_rest: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_rest.active_mod_slot = prev_mod_slot
+            if std.mem.take<Option<str>>(mut prev_mod_id) is .Some(old_id) {
+                b_rest.active_mod_id = move old_id
+            }
+            std.hot.box_put<HostBridge>(bh, move b_rest)
+        }
     }
     if in_len == 0u32 {
         let empty: [u8; 0] = []
