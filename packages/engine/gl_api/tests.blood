@@ -68,7 +68,9 @@ test "gl_api_constants_match_opengl_spec" {
     assert GL_CAP_BUFFER_STORAGE == 4u32
     assert GL_CAP_SYNC_OBJECTS == 8u32
     assert GL_CAP_MULTI_DRAW_ARRAYS == 16u32
-    assert GL_CAP_ALL == 31u32
+    assert GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT == 256u32
+    assert GL_CAP_COPY_BUFFER_SUB_DATA == 1024u32
+    assert GL_CAP_ALL == 1311u32
 }
 
 test "gl_api_provide_zero_ffi_and_lifecycle" {
@@ -1204,6 +1206,179 @@ test "gl_api_mock_helpers_and_depth_state_zero_alloc" {
     provide { MockGlDispatch(s) } {
         let caps: u32 = check_zero_alloc_depth_and_noop_uniforms(empty_i, empty_f)
         assert caps == GL_CAP_ALL
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+test "gl_api_multi_draw_elements_indirect_and_copy_buffer_sub_data" {
+    // Unready context rejects both calls and buffer allocation.
+    let su: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(GL_CAP_ALL)
+    provide { MockGlDispatch(su) } {
+        assert GlDispatch.copy_buffer_sub_data(1u32, 2u32, 0u64, 0u64, 4u64) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(1u32, 2u32, 3u32, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 1i32, 20i32) == 0i32
+    }
+    mock_gl_close(move su)
+
+    // macOS GL 4.1 cap mask (no MDEI): multi_draw_elements_indirect returns 0 while copy_buffer_sub_data works.
+    let s41: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_with_caps(GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX)
+    provide { MockGlDispatch(s41) } {
+        let vao: u32 = GlDispatch.create_vao()
+        let ebo: u32 = GlDispatch.create_buffer(32u64, GL_STATIC_DRAW)
+        let ind: u32 = GlDispatch.create_indirect_buffer(40u64)
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 2i32, 20i32) == 0i32
+        GlDispatch.delete_buffer(ind)
+        GlDispatch.delete_buffer(ebo)
+        GlDispatch.delete_vao(vao)
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s41, |mut st: MockGlState| {
+        assert MockGlState.is_clean(st)
+        assert st.indirect_buffers.len() == 0u64
+        assert st.indirect_draw_count == 0u64
+        assert st.draw_count == 0u64
+    })
+    mock_gl_close(move s41)
+
+    // GL 4.6 cap mask: indirect buffer tracking, byte-exact copy, overlap rejection, and MDEI validation.
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        let vao: u32 = GlDispatch.create_vao()
+        let ebo: u32 = GlDispatch.create_buffer(64u64, GL_STATIC_DRAW)
+        let src: u32 = GlDispatch.create_buffer(32u64, GL_DYNAMIC_DRAW)
+        let dst: u32 = GlDispatch.create_buffer(32u64, GL_DYNAMIC_DRAW)
+        let ind: u32 = GlDispatch.create_indirect_buffer(64u64)
+        assert GlDispatch.create_buffer(0x8000_0000_0000_0000u64, GL_DYNAMIC_DRAW) == 0u32
+        assert GlDispatch.create_indirect_buffer(0x8000_0000_0000_0000u64) == 0u32
+        assert mock_gl_buffer_size(s, src) == 32u64
+        assert mock_gl_buffer_size(s, ind) == 64u64
+
+        let payload: [u8; 8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+        GlDispatch.update_buffer(src, GL_ARRAY_BUFFER, 4u64, payload)
+        GlDispatch.update_indirect_buffer(ind, payload)
+        let ind_bytes: Vec<u8> = mock_gl_read_buffer(s, ind, 0u64, 8u64)
+        assert ind_bytes.len() == 8u64 && ind_bytes[0u64] == 10u8 && ind_bytes[7u64] == 80u8
+
+        // Cross-buffer byte-exact copy.
+        assert GlDispatch.copy_buffer_sub_data(src, dst, 4u64, 12u64, 8u64) == 1i32
+        let dst_bytes: Vec<u8> = mock_gl_read_buffer(s, dst, 11u64, 10u64)
+        assert dst_bytes.len() == 10u64
+        assert dst_bytes[0u64] == 0u8
+        assert dst_bytes[1u64] == 10u8 && dst_bytes[4u64] == 40u8 && dst_bytes[8u64] == 80u8
+        assert dst_bytes[9u64] == 0u8
+
+        // Same-buffer adjacent non-overlapping copies (forward and backward) succeed.
+        assert GlDispatch.copy_buffer_sub_data(dst, dst, 12u64, 20u64, 8u64) == 1i32
+        let fwd: Vec<u8> = mock_gl_read_buffer(s, dst, 20u64, 8u64)
+        assert fwd[0u64] == 10u8 && fwd[7u64] == 80u8
+        assert GlDispatch.copy_buffer_sub_data(dst, dst, 12u64, 4u64, 8u64) == 1i32
+        let bwd: Vec<u8> = mock_gl_read_buffer(s, dst, 4u64, 8u64)
+        assert bwd[0u64] == 10u8 && bwd[7u64] == 80u8
+
+        // Same-buffer overlapping copies are rejected without mutating dst.
+        assert GlDispatch.copy_buffer_sub_data(dst, dst, 12u64, 19u64, 8u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(dst, dst, 19u64, 12u64, 8u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(dst, dst, 12u64, 12u64, 1u64) == 0i32
+        let intact: Vec<u8> = mock_gl_read_buffer(s, dst, 12u64, 8u64)
+        assert intact[0u64] == 10u8 && intact[7u64] == 80u8
+
+        // Invalid handles, zero size, overflow, and out-of-bounds rejected.
+        assert GlDispatch.copy_buffer_sub_data(0u32, dst, 0u64, 0u64, 4u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(src, 0u32, 0u64, 0u64, 4u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(src, dst, 0u64, 0u64, 0u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(9999u32, dst, 0u64, 0u64, 4u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(src, dst, 0x7FFF_FFFF_FFFF_FFFFu64, 0u64, 1u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(src, dst, 0u64, std.u64.MAX, 1u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(src, dst, 28u64, 0u64, 8u64) == 0i32
+        assert GlDispatch.copy_buffer_sub_data(src, dst, 0u64, 28u64, 8u64) == 0i32
+
+        // Copy from unwritten source zeroes destination bytes.
+        assert GlDispatch.copy_buffer_sub_data(src, dst, 0u64, 12u64, 4u64) == 1i32
+        let zeroed: Vec<u8> = mock_gl_read_buffer(s, dst, 12u64, 5u64)
+        assert zeroed[0u64] == 0u8 && zeroed[3u64] == 0u8 && zeroed[4u64] == 50u8
+
+        // Valid multi_draw_elements_indirect calls (with ebo, ebo=0, u8/u16/u32, stride=0/20/24).
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 2i32, 20i32) == 2i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, 0u32, ind, GL_TRIANGLES, GL_UNSIGNED_SHORT, 4u64, 1i32, 0i32) == 1i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_BYTE, 0u64, 3i32, 24i32) == 3i32
+
+        // Invalid multi_draw_elements_indirect calls rejected.
+        assert GlDispatch.multi_draw_elements_indirect(0u32, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 1i32, 0i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, 0u32, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 1i32, 0i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 0i32, 0i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, -1i32, 0i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, 0x9999u32, 0u64, 1i32, 0i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 2u64, 1i32, 0i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 1i32, 16i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0u64, 1i32, 22i32) == 0i32
+        assert GlDispatch.multi_draw_elements_indirect(vao, ebo, ind, GL_TRIANGLES, GL_UNSIGNED_INT, 0x7FFF_FFFF_FFFF_FFF0u64, 2i32, 20i32) == 0i32
+
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.indirect_buffers.len() == 1u64
+            assert st.indirect_buffers.contains(ind)
+            assert st.draw_count == 3u64
+            assert st.indirect_draw_count == 3u64
+            assert st.indirect_draw_commands == 6u64
+            assert st.buffer_copy_count == 4u64
+            let last_d: Option<MockMultiDrawElementsIndirectRecord> = st.last_indirect_element_draw
+            if last_d is .Some(rec) {
+                assert rec.vao == vao && rec.ebo == ebo && rec.indirect_buf == ind
+                assert rec.index_type == GL_UNSIGNED_BYTE && rec.draw_count == 3i32 && rec.stride == 24i32
+            } else {
+                assert false
+            }
+            let last_c: Option<MockBufferCopyRecord> = st.last_buffer_copy
+            if last_c is .Some(crec) {
+                assert crec.src_buf == src && crec.dst_buf == dst && crec.size == 4u64
+            } else {
+                assert false
+            }
+        })
+
+        GlDispatch.delete_buffer(ind)
+        GlDispatch.delete_buffer(dst)
+        GlDispatch.delete_buffer(src)
+        GlDispatch.delete_buffer(ebo)
+        GlDispatch.delete_vao(vao)
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        assert MockGlState.is_clean(st)
+        assert st.indirect_buffers.len() == 0u64
+    })
+    assert mock_gl_buffer_size(s, 1u32) == 0u64
+    mock_gl_close(move s)
+}
+
+test "gl_api_create_terrain_vertex20_vao_tracks_and_validates" {
+    let su: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(GL_CAP_ALL)
+    provide { MockGlDispatch(su) } {
+        assert GlDispatch.create_terrain_vertex20_vao(1u32, 2u32) == 0u32
+    }
+    assert mock_gl_is_clean(su)
+    mock_gl_close(move su)
+
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        let vbo: u32 = GlDispatch.create_buffer(160u64, GL_STATIC_DRAW)
+        let ebo: u32 = GlDispatch.create_buffer(48u64, GL_STATIC_DRAW)
+        mock_gl_fail_next_alloc(s)
+        // Zero handles return 0 without consuming fail_next_alloc.
+        assert GlDispatch.create_terrain_vertex20_vao(0u32, ebo) == 0u32
+        assert GlDispatch.create_terrain_vertex20_vao(vbo, 0u32) == 0u32
+        assert GlDispatch.create_terrain_vertex20_vao(vbo, ebo) == 0u32
+
+        let vao: u32 = GlDispatch.create_terrain_vertex20_vao(vbo, ebo)
+        assert vao != 0u32
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.live_vaos.contains(vao)
+            assert st.terrain_vertex20_vaos.len() == 1u64
+            assert st.terrain_region_vaos.len() == 0u64
+            assert st.terrain_vertex20_vaos[0u64].vao == vao
+            assert st.terrain_vertex20_vaos[0u64].vbo == vbo
+            assert st.terrain_vertex20_vaos[0u64].ebo == ebo
+        })
+        GlDispatch.delete_vao(vao)
+        GlDispatch.delete_buffer(ebo)
+        GlDispatch.delete_buffer(vbo)
     }
     assert mock_gl_is_clean(s)
     mock_gl_close(move s)

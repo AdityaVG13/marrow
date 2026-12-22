@@ -27,6 +27,9 @@ priv const MOCK_MAX_TEX_UNITS: u32 = 1024u32
 priv const MOCK_TRACKED_SAMPLER_UNITS: u64 = 16u64
 priv const MOCK_MAX_SAMPLER_UNITS: u32 = 1024u32
 priv const MOCK_MAX_IDENT_LEN: u64 = 255u64
+priv const MOCK_PTRDIFF_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+priv const MOCK_EAGER_BUF_CAP: u64 = 1_048_576u64
+priv const MOCK_MAX_TRACKED_BUF_BYTES: u64 = 16_777_216u64
 
 /// Ordered tag identifying each `GlDispatch` method recorded in `MockGlState.call_log`.
 @derive(Copy, Eq)
@@ -167,6 +170,8 @@ pub enum GlCallTag {
     UnmapBuffer,
     /// `GlDispatch.flush_mapped_buffer_range`
     FlushMappedBufferRange,
+    /// `GlDispatch.copy_buffer_sub_data`
+    CopyBufferSubData,
     /// `GlDispatch.create_vao`
     CreateVao,
     /// `GlDispatch.delete_vao`
@@ -185,6 +190,8 @@ pub enum GlCallTag {
     CreateChunkVao,
     /// `GlDispatch.create_terrain_region_vao`
     CreateTerrainRegionVao,
+    /// `GlDispatch.create_terrain_vertex20_vao`
+    CreateTerrainVertex20Vao,
     /// `GlDispatch.draw_fullscreen`
     DrawFullscreen,
     /// `GlDispatch.draw_fullscreen_blended`
@@ -201,6 +208,8 @@ pub enum GlCallTag {
     DrawChunkQuads,
     /// `GlDispatch.multi_draw_arrays_indirect`
     MultiDrawArraysIndirect,
+    /// `GlDispatch.multi_draw_elements_indirect`
+    MultiDrawElementsIndirect,
     /// `GlDispatch.multi_draw_arrays_fallback`
     MultiDrawArraysFallback,
     /// `GlDispatch.multi_draw_elements_base_vertex`
@@ -451,6 +460,49 @@ pub struct MockTerrainVaoRecord {
     pub ebo: u32,
 }
 
+/// Recorded accepted call to `GlDispatch.multi_draw_elements_indirect`.
+@derive(Copy, Eq)
+pub struct MockMultiDrawElementsIndirectRecord {
+    /// Vertex array object handle.
+    pub vao: u32,
+    /// Element buffer handle (`0` keeps `vao`'s current EBO).
+    pub ebo: u32,
+    /// Indirect command buffer handle.
+    pub indirect_buf: u32,
+    /// Primitive topology mode (`GL_TRIANGLES`, etc.).
+    pub mode: u32,
+    /// Index element type (`GL_UNSIGNED_BYTE`, `GL_UNSIGNED_SHORT`, or `GL_UNSIGNED_INT`).
+    pub index_type: u32,
+    /// Byte offset into `indirect_buf`.
+    pub offset_bytes: u64,
+    /// Number of indirect draw commands submitted.
+    pub draw_count: i32,
+    /// Byte stride between commands (`0` for tightly packed 20-byte records).
+    pub stride: i32,
+}
+
+/// Recorded accepted call to `GlDispatch.copy_buffer_sub_data`.
+@derive(Copy, Eq)
+pub struct MockBufferCopyRecord {
+    /// Source buffer handle.
+    pub src_buf: u32,
+    /// Destination buffer handle.
+    pub dst_buf: u32,
+    /// Source byte offset.
+    pub src_off: u64,
+    /// Destination byte offset.
+    pub dst_off: u64,
+    /// Number of bytes copied.
+    pub size: u64,
+}
+
+priv struct MockBufferStore {
+    priv buf: u32,
+    priv size: u64,
+    priv is_indirect: bool,
+    priv bytes: Vec<u8>,
+}
+
 /// Mutable state recorded and enforced by `MockGlDispatch`.
 pub struct MockGlState {
     /// Currently allocated shader program handles.
@@ -465,6 +517,8 @@ pub struct MockGlState {
     pub live_rbos: Set<u32>,
     /// Currently allocated buffer handles (generic, indirect, storage, PBO).
     pub live_buffers: Set<u32>,
+    /// Currently allocated indirect draw buffer handles (subset of `live_buffers`).
+    pub indirect_buffers: Set<u32>,
     /// Currently allocated vertex array object handles.
     pub live_vaos: Set<u32>,
     /// Currently allocated fence sync handles.
@@ -475,6 +529,16 @@ pub struct MockGlState {
     pub call_log: Vec<GlCallTag>,
     /// Total number of accepted draw calls issued while ready.
     pub draw_count: u64,
+    /// Total number of accepted indirect draw calls (`multi_draw_arrays_indirect` and `multi_draw_elements_indirect`).
+    pub indirect_draw_count: u64,
+    /// Cumulative command count submitted across accepted indirect draw calls.
+    pub indirect_draw_commands: u64,
+    /// Most recent accepted `multi_draw_elements_indirect` call, if any.
+    pub last_indirect_element_draw: Option<MockMultiDrawElementsIndirectRecord>,
+    /// Total number of accepted `copy_buffer_sub_data` calls.
+    pub buffer_copy_count: u64,
+    /// Most recent accepted `copy_buffer_sub_data` call, if any.
+    pub last_buffer_copy: Option<MockBufferCopyRecord>,
     /// Current `save_state` / `restore_state` nesting depth (`0` when balanced).
     pub state_depth: u32,
     /// Peak `state_depth` reached during the session.
@@ -565,6 +629,10 @@ pub struct MockGlState {
     pub compiled_geom_programs: Vec<MockProgramGeomRecord>,
     /// Recorded successful `create_terrain_region_vao` creations.
     pub terrain_region_vaos: Vec<MockTerrainVaoRecord>,
+    /// Recorded successful `create_terrain_vertex20_vao` creations.
+    pub terrain_vertex20_vaos: Vec<MockTerrainVaoRecord>,
+    /// Backing size and byte storage for live buffers.
+    priv buffer_stores: Vec<MockBufferStore>,
     /// Internal stack of saved state snapshots.
     priv state_stack: Vec<SavedGlState>,
     /// Internal stack of saved tracked `GL_TEXTURE_2D_ARRAY` bindings (`0..15`) paired with `state_stack`.
@@ -592,11 +660,17 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         live_fbos: Set.new<u32>(),
         live_rbos: Set.new<u32>(),
         live_buffers: Set.new<u32>(),
+        indirect_buffers: Set.new<u32>(),
         live_vaos: Set.new<u32>(),
         live_fences: Set.new<u64>(),
         mapped_buffers: Set.new<u32>(),
         call_log: Vec.new<GlCallTag>(),
         draw_count: 0u64,
+        indirect_draw_count: 0u64,
+        indirect_draw_commands: 0u64,
+        last_indirect_element_draw: .None,
+        buffer_copy_count: 0u64,
+        last_buffer_copy: .None,
         state_depth: 0u32,
         max_state_depth: 0u32,
         state_underflows: 0u64,
@@ -642,6 +716,8 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         generated_mipmaps: Vec.new<u32>(),
         compiled_geom_programs: Vec.new<MockProgramGeomRecord>(),
         terrain_region_vaos: Vec.new<MockTerrainVaoRecord>(),
+        terrain_vertex20_vaos: Vec.new<MockTerrainVaoRecord>(),
+        buffer_stores: Vec.new<MockBufferStore>(),
         state_stack: Vec.new<SavedGlState>(),
         tex2d_array_stack: Vec.new<[u32; 16]>(),
         sampler_stack: Vec.new<[u32; 16]>(),
@@ -708,6 +784,50 @@ pub fn mock_gl_uninitialized(caps_mask: u32) -> std.sync.Shared<std.sync.Mutex<M
 /// or `mock_gl_uninitialized`.
 pub fn mock_gl_close(move s: std.sync.Shared<std.sync.Mutex<MockGlState>>) {
     std.sync.Shared.release_mutex<MockGlState>(move s)
+}
+
+/// Returns the declared byte size of live buffer `buf`, or `0` if not live.
+pub fn mock_gl_buffer_size(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>, buf: u32) -> u64 {
+    std.sync.Shared.with_mutex<MockGlState, u64>(s, |mut st: MockGlState| -> u64 {
+        if mock_buf_find(st.buffer_stores.view_of(), buf) is .Some(idx) {
+            st.buffer_stores[idx].size
+        } else {
+            0u64
+        }
+    })
+}
+
+/// Reads `len` bytes starting at `off` from live buffer `buf` into a new `Vec<u8>`.
+/// Returns an empty `Vec<u8>` if `buf` is not live, `len == 0`, the range falls
+/// outside the buffer's declared size, or `off + len` exceeds tracked storage.
+pub fn mock_gl_read_buffer(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    buf: u32,
+    off: u64,
+    len: u64,
+) -> Vec<u8> {
+    std.sync.Shared.with_mutex<MockGlState, Vec<u8>>(s, |mut st: MockGlState| -> Vec<u8> {
+        if buf == 0u32 || len == 0u64 {
+            return Vec.new<u8>()
+        }
+        let .Some(idx) = mock_buf_find(st.buffer_stores.view_of(), buf) else {
+            return Vec.new<u8>()
+        }
+        let sz: u64 = st.buffer_stores[idx].size
+        if off > sz || len > sz - off || off + len > MOCK_MAX_TRACKED_BUF_BYTES {
+            return Vec.new<u8>()
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(len)
+        let blen: u64 = st.buffer_stores[idx].bytes.len()
+        let i: u64 = 0u64
+        while i < len {
+            let pos: u64 = off + i
+            let b: u8 = if pos < blen { st.buffer_stores[idx].bytes[pos] } else { 0u8 }
+            out.push(b)
+            i += 1u64
+        }
+        out
+    })
 }
 
 /// Returns `MockGlState.draw_count` for the shared mock state `s`.
@@ -1028,6 +1148,77 @@ priv fn check_all_non_negative(counts: [i32], n: u64) -> bool {
         i += 1u64
     }
     true
+}
+
+priv fn mock_buf_find(stores: [MockBufferStore], buf: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < stores.len() {
+        if stores[i].buf == buf {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mock_buf_alloc_store(mut st: MockGlState, id: u32, size: u64, is_indirect: bool) {
+    let bytes: Vec<u8> = if size <= MOCK_EAGER_BUF_CAP {
+        Vec.filled<u8>(size, 0u8)
+    } else {
+        Vec.new<u8>()
+    }
+    st.buffer_stores.push(MockBufferStore {
+        buf: id,
+        size: size,
+        is_indirect: is_indirect,
+        bytes: move bytes,
+    })
+}
+
+priv fn mock_buf_remove(mut stores: Vec<MockBufferStore>, buf: u32) {
+    if mock_buf_find(stores.view_of(), buf) is .Some(idx) {
+        let _ok: bool = try {
+            let _removed: MockBufferStore = stores.swap_remove(idx)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+    }
+}
+
+priv fn mock_buf_ensure_len(mut bytes: Vec<u8>, need: u64) {
+    let cur: u64 = bytes.len()
+    if cur < need {
+        bytes.reserve(need - cur)
+        let i: u64 = cur
+        while i < need {
+            bytes.push(0u8)
+            i += 1u64
+        }
+    }
+}
+
+priv fn mock_buf_write(mut st: MockGlState, buf: u32, off: u64, data: [u8]) {
+    if !st.is_ready || buf == 0u32 || data.len() == 0u64 {
+        return
+    }
+    if mock_buf_find(st.buffer_stores.view_of(), buf) is .Some(idx) {
+        let sz: u64 = st.buffer_stores[idx].size
+        let n: u64 = data.len()
+        if off > sz || n > sz - off {
+            return
+        }
+        let end: u64 = off + n
+        if end > MOCK_MAX_TRACKED_BUF_BYTES {
+            return
+        }
+        mock_buf_ensure_len(mut st.buffer_stores[idx].bytes, end)
+        let i: u64 = 0u64
+        while i < n {
+            st.buffer_stores[idx].bytes[off + i] = data[i]
+            i += 1u64
+        }
+    }
 }
 
 priv fn remove_u32(mut set: Set<u32>, id: u32) -> bool {
@@ -1830,20 +2021,22 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
     fn create_buffer(size: u64, _usage: u32) -> u32 {
         std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
             st.call_log.push(GlCallTag.CreateBuffer)
-            if size == 0u64 {
+            if size == 0u64 || size > MOCK_PTRDIFF_MAX_U64 {
                 return 0u32
             }
             let id: u32 = alloc_handle_u32(mut st)
             if id != 0u32 {
                 let _: bool = st.live_buffers.insert(id)
+                mock_buf_alloc_store(mut st, id, size, false)
             }
             id
         })
     }
 
-    fn update_buffer(_buf: u32, _target: u32, _off: u64, _data: [u8]) {
+    fn update_buffer(buf: u32, _target: u32, off: u64, data: [u8]) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.UpdateBuffer)
+            mock_buf_write(mut st, buf, off, data)
         })
     }
 
@@ -1856,32 +2049,39 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
     fn create_indirect_buffer(size_bytes: u64) -> u32 {
         std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
             st.call_log.push(GlCallTag.CreateIndirectBuffer)
-            if size_bytes == 0u64 {
+            if size_bytes == 0u64 || size_bytes > MOCK_PTRDIFF_MAX_U64 {
                 return 0u32
             }
             let id: u32 = alloc_handle_u32(mut st)
             if id != 0u32 {
                 let _: bool = st.live_buffers.insert(id)
+                let _: bool = st.indirect_buffers.insert(id)
+                mock_buf_alloc_store(mut st, id, size_bytes, true)
             }
             id
         })
     }
 
-    fn update_indirect_buffer(_buf: u32, _data: [u8]) {
+    fn update_indirect_buffer(buf: u32, data: [u8]) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.UpdateIndirectBuffer)
+            mock_buf_write(mut st, buf, 0u64, data)
         })
     }
 
     fn create_storage_buffer(size_bytes: u64, _flags: u32) -> u32 {
         std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
             st.call_log.push(GlCallTag.CreateStorageBuffer)
-            if (st.caps_mask & GL_CAP_BUFFER_STORAGE) == 0u32 || size_bytes == 0u64 {
+            if (st.caps_mask & GL_CAP_BUFFER_STORAGE) == 0u32
+                || size_bytes == 0u64
+                || size_bytes > MOCK_PTRDIFF_MAX_U64
+            {
                 return 0u32
             }
             let id: u32 = alloc_handle_u32(mut st)
             if id != 0u32 {
                 let _: bool = st.live_buffers.insert(id)
+                mock_buf_alloc_store(mut st, id, size_bytes, false)
             }
             id
         })
@@ -1896,7 +2096,9 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             if !remove_u32(mut st.live_buffers, buf) {
                 st.double_deletes += 1u64
             } else {
+                let _: bool = remove_u32(mut st.indirect_buffers, buf)
                 let _: bool = remove_u32(mut st.mapped_buffers, buf)
+                mock_buf_remove(mut st.buffer_stores, buf)
                 if st.pending_pbo == buf {
                     st.pending_pbo = 0u32
                     st.pending_pbo_bytes = 0u64
@@ -1935,6 +2137,66 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
     fn flush_mapped_buffer_range(_buf: u32, _target: u32, _offset: u64, _length: u64) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.FlushMappedBufferRange)
+        })
+    }
+
+    fn copy_buffer_sub_data(
+        src_buf: u32,
+        dst_buf: u32,
+        src_off: u64,
+        dst_off: u64,
+        size: u64,
+    ) -> i32 {
+        std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+            st.call_log.push(GlCallTag.CopyBufferSubData)
+            if !st.is_ready || src_buf == 0u32 || dst_buf == 0u32 || size == 0u64 {
+                return 0i32
+            }
+            if src_off > MOCK_PTRDIFF_MAX_U64
+                || dst_off > MOCK_PTRDIFF_MAX_U64
+                || size > MOCK_PTRDIFF_MAX_U64
+                || src_off > MOCK_PTRDIFF_MAX_U64 - size
+                || dst_off > MOCK_PTRDIFF_MAX_U64 - size
+            {
+                return 0i32
+            }
+            if src_buf == dst_buf {
+                if src_off < dst_off + size && dst_off < src_off + size {
+                    return 0i32
+                }
+            }
+            let .Some(src_idx) = mock_buf_find(st.buffer_stores.view_of(), src_buf) else {
+                return 0i32
+            }
+            let .Some(dst_idx) = mock_buf_find(st.buffer_stores.view_of(), dst_buf) else {
+                return 0i32
+            }
+            let src_sz: u64 = st.buffer_stores[src_idx].size
+            let dst_sz: u64 = st.buffer_stores[dst_idx].size
+            if src_off > src_sz || size > src_sz - src_off || dst_off > dst_sz || size > dst_sz - dst_off {
+                return 0i32
+            }
+            let dst_end: u64 = dst_off + size
+            if dst_end <= MOCK_MAX_TRACKED_BUF_BYTES {
+                mock_buf_ensure_len(mut st.buffer_stores[dst_idx].bytes, dst_end)
+                let src_blen: u64 = st.buffer_stores[src_idx].bytes.len()
+                let k: u64 = 0u64
+                while k < size {
+                    let sp: u64 = src_off + k
+                    let b: u8 = if sp < src_blen { st.buffer_stores[src_idx].bytes[sp] } else { 0u8 }
+                    st.buffer_stores[dst_idx].bytes[dst_off + k] = b
+                    k += 1u64
+                }
+            }
+            st.buffer_copy_count += 1u64
+            st.last_buffer_copy = .Some(MockBufferCopyRecord {
+                src_buf: src_buf,
+                dst_buf: dst_buf,
+                src_off: src_off,
+                dst_off: dst_off,
+                size: size,
+            })
+            1i32
         })
     }
 
@@ -2057,6 +2319,25 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             if id != 0u32 {
                 let _: bool = st.live_vaos.insert(id)
                 st.terrain_region_vaos.push(MockTerrainVaoRecord {
+                    vao: id,
+                    vbo: vbo,
+                    ebo: ebo,
+                })
+            }
+            id
+        })
+    }
+
+    fn create_terrain_vertex20_vao(vbo: u32, ebo: u32) -> u32 {
+        std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
+            st.call_log.push(GlCallTag.CreateTerrainVertex20Vao)
+            if vbo == 0u32 || ebo == 0u32 {
+                return 0u32
+            }
+            let id: u32 = alloc_handle_u32(mut st)
+            if id != 0u32 {
+                let _: bool = st.live_vaos.insert(id)
+                st.terrain_vertex20_vaos.push(MockTerrainVaoRecord {
                     vao: id,
                     vbo: vbo,
                     ebo: ebo,
@@ -2204,6 +2485,59 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 return 0i32
             }
             st.draw_count += 1u64
+            st.indirect_draw_count += 1u64
+            st.indirect_draw_commands += draw_count.to_u64()
+            draw_count
+        })
+    }
+
+    fn multi_draw_elements_indirect(
+        vao: u32,
+        ebo: u32,
+        indirect_buf: u32,
+        mode: u32,
+        index_type: u32,
+        offset_bytes: u64,
+        draw_count: i32,
+        stride: i32,
+    ) -> i32 {
+        let type_ok: bool = index_type == GL_UNSIGNED_BYTE
+            || index_type == GL_UNSIGNED_SHORT
+            || index_type == GL_UNSIGNED_INT
+        let stride_ok: bool = stride == 0i32 || (stride >= 20i32 && (stride & 3i32) == 0i32)
+        let span_ok: bool = if draw_count > 0i32 && stride_ok {
+            let eff_stride: u64 = if stride == 0i32 { 20u64 } else { stride.to_u64() }
+            let limit: u64 = MOCK_PTRDIFF_MAX_U64 - 20u64
+            let span: u64 = (draw_count - 1i32).to_u64() * eff_stride
+            offset_bytes <= limit && span <= limit - offset_bytes
+        } else {
+            false
+        }
+        let args_ok: bool = vao != 0u32
+            && indirect_buf != 0u32
+            && draw_count > 0i32
+            && type_ok
+            && stride_ok
+            && (offset_bytes & 3u64) == 0u64
+            && span_ok
+        std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+            st.call_log.push(GlCallTag.MultiDrawElementsIndirect)
+            if !st.is_ready || !args_ok || (st.caps_mask & GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT) == 0u32 {
+                return 0i32
+            }
+            st.draw_count += 1u64
+            st.indirect_draw_count += 1u64
+            st.indirect_draw_commands += draw_count.to_u64()
+            st.last_indirect_element_draw = .Some(MockMultiDrawElementsIndirectRecord {
+                vao: vao,
+                ebo: ebo,
+                indirect_buf: indirect_buf,
+                mode: mode,
+                index_type: index_type,
+                offset_bytes: offset_bytes,
+                draw_count: draw_count,
+                stride: stride,
+            })
             draw_count
         })
     }

@@ -1517,24 +1517,41 @@ priv fn rt_bloodstream_shader_handles(bs: bloodstream.BloodstreamState) -> (bool
 
 priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
     let out: [u8; 124] = bloodstream.bs_export_shader_state_wire(bs)
-    if out[0u64] != 0u8 && bs.pass_rt.gbuffers_enabled && bs.pass_rt.gbuffer_ready {
-        out[wire.SHADER_STATE_OFF_FLAGS] = out[wire.SHADER_STATE_OFF_FLAGS] | bs.pass_rt.gbuffer_flags
-        if bs.pass_rt.gbuffer_fbo != 0u32 && bs.pass_rt.gbuffer_fbo <= I32_MAX_U32 {
-            wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_GBUFFER_FBO, bs.pass_rt.gbuffer_fbo.to_i32())
-        }
-        if bs.pass_rt.shadow_fbo != 0u32 && bs.pass_rt.shadow_fbo <= I32_MAX_U32 {
-            wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_SHADOW_FBO, bs.pass_rt.shadow_fbo.to_i32())
-        }
-        if bs.pass_rt.depthtex1 != 0u32 && bs.pass_rt.depthtex1 <= I32_MAX_U32 {
-            wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_DEPTHTEX1, bs.pass_rt.depthtex1.to_i32())
-        }
-        let i: u64 = 1u64
-        while i < wire.SHADER_STATE_STAGE_COUNT {
-            let p: u32 = bs.pass_rt.stage_programs[i]
-            if p != 0u32 && p <= I32_MAX_U32 {
-                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_STAGE_PROGRAMS + i * 4u64, p.to_i32())
+    if out[wire.SHADER_STATE_OFF_ENABLED] != 0u8 {
+        let gbuf_mask: u8 = wire.SHADER_STATE_FLAG_SHADOW
+            | wire.SHADER_STATE_FLAG_GBUFFERS
+            | wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT
+        if bs.pass_rt.gbuffers_enabled && bs.pass_rt.gbuffer_ready {
+            out[wire.SHADER_STATE_OFF_FLAGS] = out[wire.SHADER_STATE_OFF_FLAGS]
+                | (bs.pass_rt.gbuffer_flags & gbuf_mask)
+            if bs.pass_rt.gbuffer_fbo != 0u32 && bs.pass_rt.gbuffer_fbo <= I32_MAX_U32 {
+                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_GBUFFER_FBO, bs.pass_rt.gbuffer_fbo.to_i32())
             }
-            i += 1u64
+            if bs.pass_rt.shadow_fbo != 0u32 && bs.pass_rt.shadow_fbo <= I32_MAX_U32 {
+                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_SHADOW_FBO, bs.pass_rt.shadow_fbo.to_i32())
+            }
+            if bs.pass_rt.depthtex1 != 0u32 && bs.pass_rt.depthtex1 <= I32_MAX_U32 {
+                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_DEPTHTEX1, bs.pass_rt.depthtex1.to_i32())
+            }
+            let i: u64 = 1u64
+            while i < wire.SHADER_STATE_STAGE_COUNT {
+                let p: u32 = bs.pass_rt.stage_programs[i]
+                if p != 0u32 && p <= I32_MAX_U32 {
+                    wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_STAGE_PROGRAMS + i * 4u64, p.to_i32())
+                }
+                i += 1u64
+            }
+        } else {
+            out[wire.SHADER_STATE_OFF_FLAGS] = out[wire.SHADER_STATE_OFF_FLAGS]
+                & wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS
+            wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_GBUFFER_FBO, 0i32)
+            wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_SHADOW_FBO, 0i32)
+            wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_DEPTHTEX1, 0i32)
+            let i: u64 = 0u64
+            while i < wire.SHADER_STATE_STAGE_COUNT {
+                wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_STAGE_PROGRAMS + i * 4u64, 0i32)
+                i += 1u64
+            }
         }
     }
     out
@@ -2778,12 +2795,19 @@ priv fn try_load_mc_default_font_json(mut ctx: ui.UiContext, json_bytes: [u8]) -
     if json_bytes.len() == 0u64 || json_bytes.len() > MAX_MC_FONT_JSON_BYTES {
         return false
     }
+    // Minecraft 1.20+ default.json delegates to include/* via "reference" providers
+    // whose target JSONs are not always streamed yet. Accept valid descriptors whose
+    // only error is MissingReference (load_default_font_json already rolls back defs
+    // and keeps ctx.use_unicode_atlas unchanged so ascii.png remains active).
     let res = try {
         ui.load_default_font_json(mut ctx, json_bytes)?
     }
     match res {
         .Ok { .. } => true,
-        .Err { .. } => false,
+        .Err(err) => match err {
+            .MissingReference => ui.is_valid_mc_font_json_with_references(json_bytes),
+            _ => false,
+        },
     }
 }
 
@@ -4892,6 +4916,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     } else if hook_bit == wire.HOOK_WORLD_GBUFFER {
         if mods.bloodstream.active_zip_pack.is_some()
             && mods.bloodstream.pass_rt.ready
+            && mods.bloodstream.pass_rt.gbuffers_enabled
+            && mods.bloodstream.pass_rt.gbuffer_ready
             && core.gl_ready
             && builtin_active(core, 0u32)
         {
