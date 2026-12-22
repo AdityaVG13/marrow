@@ -40,6 +40,277 @@ priv fn ascii_lower_str(s: str) -> str {
     bytes_to_str_lossy(b)
 }
 
+priv fn cli_is_case_insensitive_fs() -> bool {
+    let os: u8 = std.os.target_os()
+    os == 2u8 || os == 1u8
+}
+
+priv fn cli_is_win_drive_root_str(p: str) -> bool {
+    let n: u64 = p.len()
+    if n < 3u64 || !cli_ascii_is_alpha(p.byte(0u64)) || p.byte(1u64) != ':' {
+        return false
+    }
+    let i: u64 = 2u64
+    while i < n {
+        if !cli_path_is_sep(p.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cli_canonical_path_key(raw: str, case_insensitive: bool) -> str {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let fb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let fi: u64 = 0u64
+    while fi < raw.len() {
+        let c: u8 = raw.byte(fi)
+        fb.push_byte(if c == '\\' { '/' } else { c })
+        fi += 1u64
+    }
+    let fwd: str = bytes_to_str_lossy(fb)
+    let fn_len: u64 = fwd.len()
+    let body_start: u64 = 0u64
+    let is_unc: bool = false
+    if fn_len >= 8u64 && fwd.byte(0u64) == '/' && fwd.byte(1u64) == '/' && fwd.byte(2u64) == '?' && fwd.byte(3u64) == '/' {
+        let u0: u8 = fwd.byte(4u64)
+        let u1: u8 = fwd.byte(5u64)
+        let u2: u8 = fwd.byte(6u64)
+        if (u0 == 'U' || u0 == 'u') && (u1 == 'N' || u1 == 'n') && (u2 == 'C' || u2 == 'c') && fwd.byte(7u64) == '/' {
+            is_unc = true
+            body_start = 8u64
+        } else {
+            body_start = 4u64
+        }
+    } else if fn_len >= 4u64
+        && fwd.byte(0u64) == '/'
+        && fwd.byte(1u64) == '/'
+        && (fwd.byte(2u64) == '?' || fwd.byte(2u64) == '.')
+        && fwd.byte(3u64) == '/'
+    {
+        body_start = 4u64
+    }
+
+    let prefix: str = ""
+    let seg_scan: u64 = body_start
+    if is_unc {
+        prefix = "//"
+    } else if body_start + 2u64 <= fn_len && fwd.byte(body_start) == '/' && fwd.byte(body_start + 1u64) == '/' {
+        prefix = "//"
+        seg_scan = body_start + 2u64
+    } else if body_start + 2u64 <= fn_len && cli_ascii_is_alpha(fwd.byte(body_start)) && fwd.byte(body_start + 1u64) == ':' {
+        let drv_b: u8 = fwd.byte(body_start)
+        let drv: u8 = if case_insensitive && drv_b >= 'A' && drv_b <= 'Z' { drv_b + 32u8 } else { drv_b }
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+        pb.push_byte(drv)
+        pb.push_byte(':')
+        if body_start + 2u64 < fn_len && fwd.byte(body_start + 2u64) == '/' {
+            pb.push_byte('/')
+            seg_scan = body_start + 3u64
+        } else {
+            seg_scan = body_start + 2u64
+        }
+        prefix = bytes_to_str_lossy(pb)
+    } else if body_start < fn_len && fwd.byte(body_start) == '/' {
+        prefix = "/"
+        seg_scan = body_start + 1u64
+    }
+
+    let rooted: bool = prefix.len() > 0u64
+    let segs: Vec<str> = Vec.new<str>()
+    let cur_start: u64 = seg_scan
+    let si: u64 = seg_scan
+    while si <= fn_len {
+        let at_sep: bool = si == fn_len || fwd.byte(si) == '/'
+        if at_sep {
+            let slen: u64 = si - cur_start
+            if slen > 0u64 {
+                let seg_raw: str = fwd[cur_start..si].clone()
+                if seg_raw == ".." {
+                    if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                        segs.truncate(segs.len() - 1u64)
+                    } else if !rooted {
+                        segs.push("..")
+                    }
+                } else if seg_raw != "." {
+                    if case_insensitive {
+                        segs.push(ascii_lower_str(seg_raw))
+                    } else {
+                        segs.push(move seg_raw)
+                    }
+                }
+            }
+            cur_start = si + 1u64
+        }
+        si += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fn_len)
+    out.push_str(prefix)
+    let oi: u64 = 0u64
+    while oi < segs.len() {
+        if oi > 0u64 {
+            out.push_byte('/')
+        }
+        out.push_str(segs[oi])
+        oi += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn cli_resolve_canonical_path_key(raw: str, case_insensitive: bool) -> str needs { std.sys.Fs } {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let resolved: Option<str> = try {
+        .Some(std.path.resolve(raw)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if resolved is .Some(abs_p) {
+        return cli_canonical_path_key(abs_p, case_insensitive)
+    }
+    let tail: Vec<str> = Vec.new<str>()
+    let cur: str = raw.clone()
+    let base_abs: str = ""
+    let steps: u32 = 0u32
+    while steps < 512u32 {
+        if cur.len() == 0u64 || cur == "." {
+            base_abs = try { std.path.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+            break
+        }
+        let hit: Option<str> = try {
+            .Some(std.path.resolve(cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if hit is .Some(found) {
+            base_abs = move found
+            break
+        }
+        if cur == "/" || cli_is_win_drive_root_str(cur) {
+            base_abs = cur.clone()
+            break
+        }
+        let bname: str = pbase(cur)
+        let parent_raw: str = pparent(cur)
+        let parent: str = if parent_raw.len() == 2u64
+            && cli_ascii_is_alpha(parent_raw.byte(0u64))
+            && parent_raw.byte(1u64) == ':'
+            && cur.len() >= 3u64
+            && cli_path_is_sep(cur.byte(2u64))
+        {
+            "${parent_raw}/"
+        } else {
+            move parent_raw
+        }
+        if parent == cur {
+            base_abs = cur.clone()
+            break
+        }
+        if bname.len() > 0u64 {
+            tail.push(move bname)
+        }
+        cur = move parent
+        steps += 1u32
+    }
+    let acc: str = if base_abs.len() > 0u64 { base_abs } else { cur }
+    let ti: u64 = tail.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        acc = pjoin(acc, tail[ti])
+    }
+    cli_canonical_path_key(acc, case_insensitive)
+}
+
+priv struct ImportResolvedPath {
+    /// Human-readable role label used in conflict diagnostics.
+    pub label: str
+    /// Original CLI-supplied or derived path string.
+    pub path: str
+    /// Normalized canonical absolute comparison key.
+    pub key: str
+}
+
+priv fn import_make_resolved_path(label: str, path: str, case_insensitive: bool) -> ImportResolvedPath {
+    ImportResolvedPath {
+        label: label.clone()
+        path: path.clone()
+        key: cli_canonical_path_key(path, case_insensitive)
+    }
+}
+
+priv fn import_check_path_keys_conflict(
+    out_dest: ImportResolvedPath,
+    license_dest: ImportResolvedPath,
+    inputs: Vec<ImportResolvedPath>,
+) -> Result<(), str> {
+    if out_dest.key.len() > 0u64 && out_dest.key == license_dest.key {
+        return .Err("output path '${out_dest.path}' conflicts with sibling license path '${license_dest.path}'")
+    }
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let inp: ImportResolvedPath = inputs[i]
+        if inp.key.len() > 0u64 {
+            if out_dest.key == inp.key {
+                return .Err("output path '${out_dest.path}' conflicts with ${inp.label} '${inp.path}'")
+            }
+            if license_dest.key == inp.key {
+                return .Err("sibling license path '${license_dest.path}' conflicts with ${inp.label} '${inp.path}'")
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn import_check_output_conflicts(
+    out_path: str,
+    archive_path: str,
+    policy_path: str,
+    extra_jars: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let ci: bool = cli_is_case_insensitive_fs()
+    let license_path: str = import_license_sibling_path(out_path)
+    let out_dest: ImportResolvedPath = ImportResolvedPath {
+        label: "output path"
+        path: out_path.clone()
+        key: cli_resolve_canonical_path_key(out_path, ci)
+    }
+    let license_dest: ImportResolvedPath = ImportResolvedPath {
+        label: "sibling license path"
+        path: license_path.clone()
+        key: cli_resolve_canonical_path_key(license_path, ci)
+    }
+
+    let inputs: Vec<ImportResolvedPath> = Vec.with_capacity<ImportResolvedPath>(2u64 + extra_jars.len())
+    inputs.push(ImportResolvedPath {
+        label: "input archive"
+        path: archive_path.clone()
+        key: cli_resolve_canonical_path_key(archive_path, ci)
+    })
+    if policy_path.len() > 0u64 {
+        inputs.push(ImportResolvedPath {
+            label: "policy file"
+            path: policy_path.clone()
+            key: cli_resolve_canonical_path_key(policy_path, ci)
+        })
+    }
+    let ei: u64 = 0u64
+    while ei < extra_jars.len() {
+        inputs.push(ImportResolvedPath {
+            label: "extra jar"
+            path: extra_jars[ei].clone()
+            key: cli_resolve_canonical_path_key(extra_jars[ei], ci)
+        })
+        ei += 1u64
+    }
+    import_check_path_keys_conflict(out_dest, license_dest, inputs)
+}
+
 /// Formats a `zip.ZipError` into a concise human-readable diagnostic string.
 pub fn format_zip_err(err: zip.ZipError) -> str {
     match err {
@@ -572,6 +843,16 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
     let extra_jars: Vec<str> = move opts.extra_jars
     let inspect_only: bool = opts.inspect_only
     let as_json: bool = opts.as_json
+
+    if !inspect_only {
+        match import_check_output_conflicts(out_path, archive_path, policy_path, extra_jars) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                import_emit_error(as_json, error)
+                return 2u8
+            },
+        }
+    }
 
     let raw_zip: Vec<u8> = match fs_read_bytes(archive_path) {
         .Some(data) => move data,
@@ -1210,5 +1491,104 @@ test "cli_import_policy_multi_jar_and_section_counts_round_trip" {
             scan_strict_wiring_blood("cli/cmd_import.blood", self_src, mut vs)
             assert vs.is_empty()
         }
+    }
+}
+
+test "cli_import_rejects_conflicting_output_and_input_paths" {
+    // Pure canonicalization: slashes, extended-length prefixes, dot segments, and case rules.
+    assert cli_canonical_path_key("\\\\?\\C:\\Work\\Sub\\.\\..\\Out\\THIRD_PARTY_LICENSES.md", true)
+        == "c:/work/out/third_party_licenses.md"
+    assert cli_canonical_path_key("c:/work/out/third_party_licenses.md", true)
+        == cli_canonical_path_key("C:\\WORK\\OUT\\THIRD_PARTY_LICENSES.md", true)
+    assert cli_canonical_path_key("/tmp/Out/Pack.clot", false)
+        != cli_canonical_path_key("/tmp/out/pack.clot", false)
+    assert cli_canonical_path_key("/tmp/Out/Pack.clot", true)
+        == cli_canonical_path_key("/tmp/out/pack.clot", true)
+    assert cli_canonical_path_key("\\\\?\\UNC\\srv\\share\\dir\\..\\a.clot", true)
+        == "//srv/share/a.clot"
+
+    // Pure conflict detector rejects case-insensitive matches when enabled, preserves distinct case when disabled.
+    assert import_check_path_keys_conflict(
+        import_make_resolved_path("output path", "/tmp/out/third_party_licenses.md", true),
+        import_make_resolved_path("sibling license path", "/tmp/out/THIRD_PARTY_LICENSES.md", true),
+        [import_make_resolved_path("input archive", "/tmp/in/jei.jar", true)],
+    ) is .Err
+    assert import_check_path_keys_conflict(
+        import_make_resolved_path("output path", "/tmp/out/third_party_licenses.md", false),
+        import_make_resolved_path("sibling license path", "/tmp/out/THIRD_PARTY_LICENSES.md", false),
+        [import_make_resolved_path("input archive", "/tmp/in/jei.jar", false)],
+    ) is .Ok
+
+    // Filesystem-level checks via cmd_import_assets leave inputs and existing files untouched.
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin_os(std.sys.temp_dir(), "marrow-import-conflict-regression")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        let in_dir: str = pjoin_os(base, "in")
+        let out_dir: str = pjoin_os(base, "out")
+        assert fs_mkdir_all(in_dir)
+        assert fs_mkdir_all(out_dir)
+
+        let zw: zip.ZipWriter = zip.ZipWriter.new()
+        let zip_ok: bool = try {
+            zw.add_file("assets/jei/lang/en_us.json", "{\"jei.ok\":\"ok\"}", false)?
+            true
+        } catch {
+            e => { let _ = format_zip_err(e); false },
+        }
+        assert zip_ok
+        let jar_bytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+        let jar_path: str = pjoin_os(in_dir, "jei.jar")
+        let extra_path: str = pjoin_os(in_dir, "extra.jar")
+        let policy_path: str = pjoin_os(in_dir, "import.bcfg")
+        let policy_txt: str = "mod_id = jei\nlicense = MIT\n"
+        assert fs_write_bytes(jar_path, jar_bytes.view_of())
+        assert fs_write_bytes(extra_path, jar_bytes.view_of())
+        assert fs_write_text(policy_path, policy_txt)
+
+        // 1. -o naming sibling THIRD_PARTY_LICENSES.md is rejected before writing.
+        let lic_out: str = pjoin_os(out_dir, importer.LICENSE_ASSET_PATH)
+        assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", lic_out.clone(), "--json"]) != 0u8
+        assert !fs_exists(lic_out)
+
+        // 2. -o naming the input JAR is rejected without modifying it.
+        assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", jar_path.clone(), "--json"]) != 0u8
+        let after_jar: Vec<u8> = fs_read_bytes(jar_path) ?? Vec.new<u8>()
+        assert std.bytes.eq(after_jar.view_of(), jar_bytes.view_of())
+
+        // 3. -o naming an extra JAR or policy file is rejected without modifying either.
+        assert cmd_import_assets([
+            "import-assets", jar_path.clone(), "--policy", policy_path.clone(),
+            "--extra-jar", extra_path.clone(), "-o", extra_path.clone(), "--json",
+        ]) != 0u8
+        assert cmd_import_assets([
+            "import-assets", jar_path.clone(), "--policy", policy_path.clone(),
+            "-o", policy_path.clone(), "--json",
+        ]) != 0u8
+        assert (fs_read_text(policy_path) ?? "") == policy_txt
+
+        // 4. Sibling license colliding with input policy or archive is rejected before writing -o.
+        let lic_policy: str = pjoin_os(in_dir, importer.LICENSE_ASSET_PATH)
+        assert fs_write_text(lic_policy, policy_txt)
+        let coll_out: str = pjoin_os(in_dir, "pack.clot")
+        assert cmd_import_assets([
+            "import-assets", jar_path.clone(), "--policy", lic_policy.clone(),
+            "-o", coll_out.clone(), "--json",
+        ]) != 0u8
+        assert !fs_exists(coll_out)
+        assert (fs_read_text(lic_policy) ?? "") == policy_txt
+
+        // 5. Case-insensitive collision is rejected on Windows and macOS before writing.
+        if cli_is_case_insensitive_fs() {
+            let lower_lic: str = pjoin_os(out_dir, "third_party_licenses.md")
+            assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", lower_lic.clone(), "--json"]) != 0u8
+            assert !fs_exists(lower_lic)
+            let upper_jar: str = pjoin_os(in_dir, "JEI.JAR")
+            assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", upper_jar, "--json"]) != 0u8
+            assert std.bytes.eq((fs_read_bytes(jar_path) ?? Vec.new<u8>()).view_of(), jar_bytes.view_of())
+        }
+
+        // 6. --inspect does not write and still succeeds even when -o matches the input archive.
+        assert cmd_import_assets(["import-assets", "jei", jar_path.clone(), "-o", jar_path.clone(), "--inspect", "--json"]) == 0u8
     }
 }

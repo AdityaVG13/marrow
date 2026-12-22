@@ -341,46 +341,77 @@ priv fn push_provide_binding(mut b: std.bytes.Bytes, mut first: bool, binding: s
     first = false
 }
 
-/// Appends the comma-separated `Service = Layer(...)` bindings for `caps_mask`
-/// inside a `provide { ... }` clause.
-priv fn push_runtime_provide_list(mut b: std.bytes.Bytes, caps_mask: u64) {
-    let svc: u64 = caps_to_svc_mask(caps_mask)
-    let first: bool = true
-    if (svc & SVC_BIT_CORE) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.Core = RuntimeCoreLayer(bh)")
-    }
-    if (svc & SVC_BIT_INPUT) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.Input = RuntimeInput(bh)")
-    }
-    if (svc & SVC_BIT_ASSETS) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.Assets = RuntimeAssets(bh)")
-    }
-    if (svc & SVC_BIT_NET) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.Net = RuntimeNet(bh)")
-    }
-    if (svc & SVC_BIT_ADMIN) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.Admin = RuntimeAdmin(bh)")
-    }
-    if (svc & SVC_BIT_UI) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.UiV2 = RuntimeUi(uh)")
-    }
-    if (svc & SVC_BIT_GPU) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.GpuV2 = RuntimeGpu(bh)")
-    }
-    if (svc & SVC_BIT_WORLD_READ) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.WorldRead = RuntimeWorldRead(bh)")
-    }
-    if (svc & SVC_BIT_WORLD_WRITE) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.WorldWrite = RuntimeWorldWrite(bh)")
-    }
-    if (svc & SVC_BIT_SAVE) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.Save = RuntimeSave(bh)")
-    }
-    if (svc & SVC_BIT_DATA) != 0u64 {
-        push_provide_binding(mut b, mut first, "marrow.DataV2 = RuntimeData(bh)")
-    }
+/// Emits `FusedRuntimeInvoker` and `dispatch_hot_slot` helpers in `namespace runtime`
+/// backing `dispatch_hook_v2` against `svc_dispatch_with_handles` and `msys_dyn_call`.
+priv fn push_runtime_v2_helpers(mut b: std.bytes.Bytes) {
+    b.push_str("priv layer FusedRuntimeInvoker(bh: u64, uh: u64): marrow.VtableInvoker needs { sys.SysC, RtC } {\n")
+    b.push_str("    fn call(ctx: marrow.VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {\n")
+    b.push_str("        if in_bytes.len() > 0xFFFF_FFFFu64 || out_buf.len() > 0xFFFF_FFFFu64 {\n")
+    b.push_str("            return abi_vtable.SVC_ERR_BAD_ARG\n")
+    b.push_str("        }\n")
+    b.push_str("        let in_addr: u64 = if in_bytes.len() > 0u64 {\n")
+    b.push_str("            let p: u64 = RtC.mrt_alloc_zero(in_bytes.len())\n")
+    b.push_str("            if p == 0u64 {\n")
+    b.push_str("                return abi_vtable.SVC_ERR_TRAP\n")
+    b.push_str("            }\n")
+    b.push_str("            sys.SysC.msys_mem_write(p, in_bytes)\n")
+    b.push_str("            p\n")
+    b.push_str("        } else {\n")
+    b.push_str("            0u64\n")
+    b.push_str("        }\n")
+    b.push_str("        defer RtC.mrt_free(in_addr)\n")
+    b.push_str("        let out_addr: u64 = if out_buf.len() > 0u64 {\n")
+    b.push_str("            let p: u64 = RtC.mrt_alloc_zero(out_buf.len())\n")
+    b.push_str("            if p == 0u64 {\n")
+    b.push_str("                return abi_vtable.SVC_ERR_TRAP\n")
+    b.push_str("            }\n")
+    b.push_str("            p\n")
+    b.push_str("        } else {\n")
+    b.push_str("            0u64\n")
+    b.push_str("        }\n")
+    b.push_str("        defer RtC.mrt_free(out_addr)\n")
+    b.push_str("        let rc: i32 = svc_dispatch_with_handles(\n")
+    b.push_str("            svc_id,\n")
+    b.push_str("            ctx.granted_caps,\n")
+    b.push_str("            BMOD_SLOT_FLAG_ACTIVE,\n")
+    b.push_str("            ctx.host_ctx,\n")
+    b.push_str("            ctx.mod_slot,\n")
+    b.push_str("            op,\n")
+    b.push_str("            in_addr,\n")
+    b.push_str("            in_bytes.len().to_u32(),\n")
+    b.push_str("            out_addr,\n")
+    b.push_str("            out_buf.len().to_u32(),\n")
+    b.push_str("            uh,\n")
+    b.push_str("            bh,\n")
+    b.push_str("        )\n")
+    b.push_str("        if out_addr != 0u64 {\n")
+    b.push_str("            if rc > 0i32 {\n")
+    b.push_str("                let n: u64 = rc.to_u64()\n")
+    b.push_str("                if n <= out_buf.len() {\n")
+    b.push_str("                    sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..n])\n")
+    b.push_str("                }\n")
+    b.push_str("            } else if rc == 0i32 {\n")
+    b.push_str("                sys.SysC.msys_mem_copy(out_addr, mut out_buf)\n")
+    b.push_str("            }\n")
+    b.push_str("        }\n")
+    b.push_str("        rc\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str("priv fn dispatch_hot_slot(slot: u32, frame_addr: u64, hook_bit: u64) -> u32 needs { sys.SysC } {\n")
+    b.push_str("    if slot >= MAX_MOD_SLOTS || sys.SysC.msys_dyn_is_loaded(slot) == 0i32 {\n")
+    b.push_str("        return 0u32\n")
+    b.push_str("    }\n")
+    b.push_str("    let trap_buf: [u8; 256] = [0u8; 256]\n")
+    b.push_str("    let rc: i64 = sys.SysC.msys_dyn_call(slot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)\n")
+    b.push_str("    if trap_buf[0u64] != 0u8 || rc <= 0i64 {\n")
+    b.push_str("        return 0u32\n")
+    b.push_str("    }\n")
+    b.push_str("    (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()\n")
+    b.push_str("}\n\n")
 }
 
+/// Appends the comma-separated `marrow.<Service> = marrow.Bmod<Service>Layer(ctx)` bindings
+/// for `caps_mask` inside a `provide { ... }` clause.
 priv fn push_bmod_provide_list(mut b: std.bytes.Bytes, caps_mask: u64) {
     let svc: u64 = caps_to_svc_mask(caps_mask)
     let first: bool = true
@@ -456,12 +487,13 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
             valid_slots.push(order[i])
             let cm: u64 = mods[idx].caps_mask & CAP_VALID_MASK
             let hm: u64 = mods[idx].hooks_mask & HOOK_VALID_MASK
+            let sm: u64 = caps_to_svc_mask(cm)
             caps_arr.push(cm)
-            svc_arr.push(caps_to_svc_mask(cm))
+            svc_arr.push(sm)
             hooks_arr.push(hm)
             union_caps = union_caps | cm
             union_hooks = union_hooks | hm
-            if hm != 0u64 && (cm & CAP_HUD) != 0u64 {
+            if hm != 0u64 && (sm & SVC_BIT_UI) != 0u64 {
                 any_ui_hook = true
             }
         }
@@ -538,12 +570,17 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
     }
     b.push_str("        _ => \"\",\n    }\n}\n\n")
 
+    if union_hooks != 0u64 {
+        push_runtime_v2_helpers(mut b)
+    }
+
     b.push_str("/// Dispatches `hook_bit` across all subscribed mods in topological order.\n")
     b.push_str("///\n")
     b.push_str("/// Non-zero entries in `hot_slots` divert execution to `dispatch_hot_slot`.\n")
     b.push_str("/// Static mods run as 0-argument calls inside a strict lexical `provide`\n")
-    b.push_str("/// sandbox scoped only to that slot's declared capabilities.\n")
-    b.push_str("pub fn dispatch_hook_v2(hook_bit: u64, frame_addr: u64, bh: u64, uh: u64, hot_slots: [u64]) -> u32 needs { sys.SysC } {\n")
+    b.push_str("/// sandbox backed by `marrow.Bmod*Layer` and scoped only to that slot's\n")
+    b.push_str("/// declared capabilities.\n")
+    b.push_str("pub fn dispatch_hook_v2(hook_bit: u64, frame_addr: u64, bh: u64, uh: u64, hot_slots: [u64]) -> u32 needs { sys.SysC, RtC } {\n")
 
     if union_hooks == 0u64 {
         b.push_str("    let _hook: u64 = hook_bit\n")
@@ -561,19 +598,24 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
     }
     b.push_str("    let out_flags: u32 = 0u32\n")
     b.push_str("    let hot_len: u64 = hot_slots.len()\n")
+    if any_ui_hook {
+        b.push_str("    provide { FusedRuntimeInvoker(bh, uh) } {\n")
+    } else {
+        b.push_str("    provide { FusedRuntimeInvoker(bh, 0u64) } {\n")
+    }
 
     let bit: u32 = 0u32
     while bit < HOOK_COUNT {
         let hmask: u64 = 1u64 << bit.to_u64()
         if (union_hooks & hmask) != 0u64 {
-            b.push_str("    if (hook_bit & ")
+            b.push_str("        if (hook_bit & ")
             push_hex_u64(mut b, hmask)
             b.push_str("u64) != 0u64 {\n")
             let s: u64 = 0u64
             while s < count {
                 let mod_idx: u64 = valid_slots[s].to_u64()
                 if (mods[mod_idx].hooks_mask & hmask) != 0u64 {
-                    b.push_str("        // slot ")
+                    b.push_str("            // slot ")
                     push_dec_u64(mut b, s)
                     b.push_str(": ")
                     push_ident(mut b, mods[mod_idx].id)
@@ -583,33 +625,39 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
                     b.push_str(hook_name(bit))
                     b.push_byte('\n')
 
-                    b.push_str("        if hot_len > ")
+                    b.push_str("            if hot_len > ")
                     push_dec_u64(mut b, s)
                     b.push_str("u64 && hot_slots[")
                     push_dec_u64(mut b, s)
                     b.push_str("u64] != 0u64 {\n")
-                    b.push_str("            out_flags = out_flags | dispatch_hot_slot(")
+                    b.push_str("                out_flags = out_flags | dispatch_hot_slot(")
                     push_dec_u64(mut b, s)
                     b.push_str("u32, frame_addr, hook_bit)\n")
-                    b.push_str("        } else {\n")
-                    b.push_str("            provide { ")
-                    push_runtime_provide_list(mut b, mods[mod_idx].caps_mask)
+                    b.push_str("            } else {\n")
+                    b.push_str("                let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx { vtable_addr: 1u64, host_ctx: frame_addr, mod_slot: ")
+                    push_dec_u64(mut b, s)
+                    b.push_str("u32, granted_caps: ")
+                    push_hex_u64(mut b, svc_arr[s])
+                    b.push_str("u64 }\n")
+                    b.push_str("                provide { ")
+                    push_bmod_provide_list(mut b, caps_arr[s])
                     b.push_str(" } {\n")
-                    b.push_str("                let _ = ")
+                    b.push_str("                    let _ = ")
                     push_ident(mut b, mods[mod_idx].id)
                     b.push_byte('.')
                     b.push_str(hook_fn_name(bit))
                     b.push_str("()\n")
+                    b.push_str("                }\n")
                     b.push_str("            }\n")
-                    b.push_str("        }\n")
                 }
                 s += 1u64
             }
-            b.push_str("    }\n")
+            b.push_str("        }\n")
         }
         bit += 1u32
     }
 
+    b.push_str("    }\n")
     b.push_str("    out_flags\n}\n")
     finish_utf8(b)
 }

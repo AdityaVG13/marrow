@@ -399,11 +399,17 @@ test "emit_fused_dispatch_v2 emits 0-arg calls inside strict lexical provide san
         mk_v2("vitals", "0.1.0", ["1.21.1"], CAP_HUD, HOOK_CLIENT_TICK | HOOK_HUD_2D, []),
     ]
     let hud_code: str = emit_fused_dispatch_v2(hud_only)
-    assert hud_code.contains("pub fn dispatch_hook_v2(")
-    assert hud_code.contains("provide { marrow.Core = RuntimeCoreLayer(bh), marrow.UiV2 = RuntimeUi(uh) }")
+    assert hud_code.contains("priv layer FusedRuntimeInvoker(bh: u64, uh: u64): marrow.VtableInvoker needs { sys.SysC, RtC }")
+    assert hud_code.contains("priv fn dispatch_hot_slot(slot: u32, frame_addr: u64, hook_bit: u64) -> u32 needs { sys.SysC }")
+    assert hud_code.contains("pub fn dispatch_hook_v2(hook_bit: u64, frame_addr: u64, bh: u64, uh: u64, hot_slots: [u64]) -> u32 needs { sys.SysC, RtC }")
+    assert hud_code.contains("provide { FusedRuntimeInvoker(bh, uh) }")
+    assert hud_code.contains("provide { marrow.Core = marrow.BmodCoreLayer(ctx), marrow.UiV2 = marrow.BmodUiLayer(ctx) }")
     assert hud_code.contains("vitals.on_client_tick()")
     assert hud_code.contains("vitals.on_hud_2d()")
     assert !hud_code.contains("vitals.on_client_tick(frame_addr)")
+    assert !hud_code.contains("RuntimeCoreLayer")
+    assert !hud_code.contains("RuntimeInput")
+    assert !hud_code.contains("RuntimeUi")
     assert !hud_code.contains("WorldWrite")
     assert !hud_code.contains("WorldRead")
     assert !hud_code.contains("Admin")
@@ -419,22 +425,51 @@ test "emit_fused_dispatch_v2 emits 0-arg calls inside strict lexical provide san
         mk_v2("ui-mod", "1.0.0", ["1.21.1"], CAP_HUD, HOOK_HUD_2D, [dep("admin_lib", "*")]),
     ]
     let mixed_code: str = emit_fused_dispatch_v2(mixed)
-    assert mixed_code.contains("marrow.Admin = RuntimeAdmin(bh)")
-    assert mixed_code.contains("marrow.WorldWrite = RuntimeWorldWrite(bh)")
-    assert mixed_code.contains("marrow.Save = RuntimeSave(bh)")
+    assert mixed_code.contains("marrow.Admin = marrow.BmodAdminLayer(ctx)")
+    assert mixed_code.contains("marrow.WorldWrite = marrow.BmodWorldWriteLayer(ctx)")
+    assert mixed_code.contains("marrow.Save = marrow.BmodSaveLayer(ctx)")
     assert mixed_code.contains("admin_lib.on_init()")
     assert mixed_code.contains("ui_mod.on_hud_2d()")
     let ui_call_pos: u64 = mixed_code.find("ui_mod.on_hud_2d()")?
-    let ui_block: str = mixed_code[(ui_call_pos - 120u64)..ui_call_pos]
-    assert ui_block.contains("marrow.Core = RuntimeCoreLayer(bh), marrow.UiV2 = RuntimeUi(uh)")
+    let ui_block: str = mixed_code[(ui_call_pos - 160u64)..ui_call_pos]
+    assert ui_block.contains("marrow.Core = marrow.BmodCoreLayer(ctx), marrow.UiV2 = marrow.BmodUiLayer(ctx)")
     assert !ui_block.contains("WorldWrite")
     assert !ui_block.contains("Admin")
     assert mixed_code.contains("MOD_SVC_CAPS")
 
-    // Empty pack emits valid dispatch stub with MOD_COUNT == 0.
+    // Full 11-service capability set binds every SDK v2 layer with matching Bmod*Layer and zero stale Runtime*Layer names.
+    let all_caps_code: str = emit_fused_dispatch_v2([
+        mk_v2("probe", "0.1.0", ["1.21.1"], CAP_ENGINE_MASK, HOOK_HUD_2D, []),
+    ])
+    assert all_caps_code.contains("marrow.Core = marrow.BmodCoreLayer(ctx)")
+    assert all_caps_code.contains("marrow.Input = marrow.BmodInputLayer(ctx)")
+    assert all_caps_code.contains("marrow.Assets = marrow.BmodAssetsLayer(ctx)")
+    assert all_caps_code.contains("marrow.Net = marrow.BmodNetLayer(ctx)")
+    assert all_caps_code.contains("marrow.Admin = marrow.BmodAdminLayer(ctx)")
+    assert all_caps_code.contains("marrow.UiV2 = marrow.BmodUiLayer(ctx)")
+    assert all_caps_code.contains("marrow.GpuV2 = marrow.BmodGpuLayer(ctx)")
+    assert all_caps_code.contains("marrow.WorldRead = marrow.BmodWorldReadLayer(ctx)")
+    assert all_caps_code.contains("marrow.WorldWrite = marrow.BmodWorldWriteLayer(ctx)")
+    assert all_caps_code.contains("marrow.Save = marrow.BmodSaveLayer(ctx)")
+    assert all_caps_code.contains("marrow.DataV2 = marrow.BmodDataLayer(ctx)")
+    assert !all_caps_code.contains("RuntimeCoreLayer")
+    assert !all_caps_code.contains("RuntimeInput")
+    assert !all_caps_code.contains("RuntimeAssets")
+    assert !all_caps_code.contains("RuntimeNet")
+    assert !all_caps_code.contains("RuntimeAdmin")
+    assert !all_caps_code.contains("RuntimeUi")
+    assert !all_caps_code.contains("RuntimeGpu")
+    assert !all_caps_code.contains("RuntimeData")
+    assert all_caps_code.contains("vtable_addr: 1u64")
+    assert all_caps_code.contains("svc_dispatch_with_handles(")
+    assert all_caps_code.contains("wire.BMOD_OP_DISPATCH")
+
+    // Empty pack emits valid dispatch stub with MOD_COUNT == 0 and no unused helper defs.
     let empty_code: str = emit_fused_dispatch_v2([])
     assert empty_code.contains("pub const MOD_COUNT: u32 = 0u32")
     assert empty_code.contains("pub fn dispatch_hook_v2(")
+    assert !empty_code.contains("priv layer FusedRuntimeInvoker")
+    assert !empty_code.contains("priv fn dispatch_hot_slot")
 }
 
 test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
@@ -571,9 +606,32 @@ test "solve_pack_v2 edge cases: mc ranges, multi-cap gate, unknown bits, ordered
     // `emit_fused_dispatch_v2` with `caps: []` emits Core-only sandbox and suppresses unused `uh`.
     let minimal: str = emit_fused_dispatch_v2([mk_v2("min", "0.1.0", ["1.21.1"], 0u64, HOOK_CLIENT_TICK, [])])
     assert minimal.contains("let _uh: u64 = uh")
-    assert minimal.contains("provide { marrow.Core = RuntimeCoreLayer(bh) }")
+    assert minimal.contains("provide { FusedRuntimeInvoker(bh, 0u64) }")
+    assert minimal.contains("provide { marrow.Core = marrow.BmodCoreLayer(ctx) }")
     assert !minimal.contains("marrow.Ui")
     assert !minimal.contains("WorldWrite")
+
+    // `check_hook_caps` rejects hooks missing required capabilities and accepts matching grants.
+    let bad_hud: ModManifest = mk_v2("bad_hud", "1.0.0", ["1.21.1"], 0u64, HOOK_HUD_2D, [])
+    match check_hook_caps(bad_hud) {
+        .Err { error } => match error {
+            SolveError.MissingHookCap { mod_id, hook_name, required_cap } => {
+                assert mod_id == "bad_hud" && hook_name == "Hud2d" && required_cap == "Hud"
+            },
+            _ => assert false,
+        },
+        .Ok { .. } => assert false,
+    }
+    let ok_hud: ModManifest = mk_v2("ok_hud", "1.0.0", ["1.21.1"], CAP_HUD, HOOK_HUD_2D, [])
+    assert check_hook_caps(ok_hud) is .Ok
+    let partial_cache: ModManifest = mk_v2("pc", "1.0.0", ["1.21.1"], CAP_HUD, HOOK_VESSEL_HUD_CACHE, [])
+    match check_hook_caps(partial_cache) {
+        .Err { error } => match error {
+            SolveError.MissingHookCap { required_cap, .. } => assert required_cap == "Render",
+            _ => assert false,
+        },
+        .Ok { .. } => assert false,
+    }
 
     // `emit_fused_dispatch_v2_ordered` respects explicit order and deduplicates repeated indices.
     let pair: Vec<ModManifest> = [

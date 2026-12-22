@@ -856,6 +856,15 @@ priv fn fuse_mods_from_dir_with_opts(
     } catch {
         e => return empty_fuse_run_err("dependency solve failed: ${format_manifest_err(e)}"),
     }
+    let cap_i: u64 = 0u64
+    while cap_i < order.len() {
+        let orig_idx: u64 = order[cap_i].to_u64()
+        match manifest.check_hook_caps(mods[orig_idx]) {
+            .Ok { .. } => (),
+            .Err { error } => return empty_fuse_run_err("pack solve failed: ${manifest.format_solve_error(error)}"),
+        }
+        cap_i += 1u64
+    }
     let solve_ns: u64 = std.sys.Clock.now() - t_solve0
 
     let t_build0: u64 = std.sys.Clock.now()
@@ -3529,8 +3538,13 @@ priv struct FusedBuildOutput {
     pub bmod_bytes: Vec<u8>
     /// Mod identifiers whose canonical content-clot builder succeeded and passed verification.
     pub exported_mods: Vec<str>
-    /// Absolute paths to validated `auto-mcnt-<slug>.clot` files written under `export_dir`.
+    /// Absolute paths to validated `auto-mcnt-<index>-<slug>.clot` files written under `export_dir`.
     pub exported_clot_paths: Vec<str>
+}
+
+priv fn fuse_mcnt_export_filename(stage_idx: u64, mod_id: str) -> str {
+    let slug: str = sanitize_ident(mod_id)
+    "auto-mcnt-${stage_idx}-${slug}.clot"
 }
 
 priv fn fuse_cex_is_ident_start(c: u8) -> bool {
@@ -4006,7 +4020,6 @@ priv fn emit_and_build_fused_bmod(
     let builders: Vec<FuseContentBuilderSpec> = Vec.new<FuseContentBuilderSpec>()
     let out_files: Vec<str> = Vec.new<str>()
     if !no_export_content {
-        let used_slugs: Vec<str> = Vec.new<str>()
         let bi: u64 = 0u64
         while bi < staged.mods.len() {
             if bi < stage_mod_orig_idx.len() {
@@ -4016,13 +4029,7 @@ priv fn emit_and_build_fused_bmod(
                     let pname: str = staged.mods[bi].pkg_name.clone()
                     let sdir: str = staged.mods[bi].staged_dir.clone()
                     if fuse_cex_scan_mod_dir(sdir, mid, pname) is .Some(hit) {
-                        let base_slug: str = sanitize_ident(mid)
-                        let slug: str = base_slug.clone()
-                        if str_vec_contains(used_slugs, slug) {
-                            slug = "${base_slug}_${bi}"
-                        }
-                        used_slugs.push(slug.clone())
-                        out_files.push("auto-mcnt-${slug}.clot")
+                        out_files.push(fuse_mcnt_export_filename(bi, mid))
                         builders.push(FuseContentBuilderSpec {
                             mod_id: move mid
                             pkg_name: move pname
@@ -4206,8 +4213,93 @@ pub fn assemble_compiled_clot(
     assemble_compiled_clot_with_sdk(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes)
 }
 
-priv fn fuse_entry_blake3_hex(mod_dir: str, fallback_b3: str) -> str needs { std.sys.Fs } {
-    let mod_b3: str = compute_mod_dir_blake3_hex(mod_dir)
+priv fn fuse_push_excluded_output_key(mut keys: Vec<str>, p: str, case_insensitive: bool) needs { std.sys.Fs } {
+    if p.len() == 0u64 {
+        return
+    }
+    let k: str = cli_resolve_canonical_path_key(p, case_insensitive)
+    if k.len() > 0u64 && !str_vec_contains(keys, k) {
+        keys.push(move k)
+    }
+}
+
+priv fn fuse_build_excluded_output_keys(out_clot: str, lock_path: str, dispatch_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let ci: bool = cli_is_case_insensitive_fs()
+    let keys: Vec<str> = Vec.with_capacity<str>(3u64)
+    fuse_push_excluded_output_key(mut keys, out_clot, ci)
+    fuse_push_excluded_output_key(mut keys, lock_path, ci)
+    fuse_push_excluded_output_key(mut keys, dispatch_path, ci)
+    keys
+}
+
+priv fn fuse_collect_excluded_rels(mod_dir: str, excluded_keys: Vec<str>, case_insensitive: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if excluded_keys.len() == 0u64 {
+        return out
+    }
+    let mod_key: str = cli_resolve_canonical_path_key(mod_dir, case_insensitive)
+    if mod_key.len() == 0u64 {
+        return out
+    }
+    let is_root: bool = mod_key == "/" || cli_is_win_drive_root_str(mod_key)
+    let i: u64 = 0u64
+    while i < excluded_keys.len() {
+        let ek: str = excluded_keys[i]
+        if is_root {
+            if ek.len() > mod_key.len() && ek.starts_with(mod_key) {
+                let rel: str = ek[mod_key.len()..ek.len()].clone()
+                if !str_vec_contains(out, rel) {
+                    out.push(move rel)
+                }
+            }
+        } else if ek.len() > mod_key.len() + 1u64 && ek.starts_with(mod_key) && ek.byte(mod_key.len()) == '/' {
+            let rel: str = ek[mod_key.len() + 1u64..ek.len()].clone()
+            if !str_vec_contains(out, rel) {
+                out.push(move rel)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fuse_compute_mod_dir_blake3_hex(mod_dir: str, excluded_keys: Vec<str>) -> str needs { std.sys.Fs } {
+    let ci: bool = cli_is_case_insensitive_fs()
+    let excluded_rels: Vec<str> = fuse_collect_excluded_rels(mod_dir, excluded_keys, ci)
+    if excluded_rels.len() == 0u64 {
+        return compute_mod_dir_blake3_hex(mod_dir)
+    }
+    let rels: Vec<str> = Vec.new<str>()
+    collect_files_rec(mod_dir, "", mut rels)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = rels[i]
+        if !rel.starts_with("build/") && !rel.starts_with("target/") {
+            let rel_key: str = cli_canonical_path_key(rel, ci)
+            if !str_vec_contains(excluded_rels, rel_key) {
+                if fs_read_bytes(pjoin(mod_dir, rel)) is .Some(data) {
+                    buf.push_str(rel)
+                    buf.push_byte(0u8)
+                    buf.push_u64_le(data.len())
+                    buf.push_bytes(data.view_of())
+                    buf.push_byte(0u8)
+                    count += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        return ""
+    }
+    let digest: [u8; 32] = std.hash.blake3(buf.view_of())
+    fmt_hex_bytes(digest)
+}
+
+priv fn fuse_entry_blake3_hex(mod_dir: str, fallback_b3: str, excluded_keys: Vec<str>) -> str needs { std.sys.Fs } {
+    let mod_b3: str = fuse_compute_mod_dir_blake3_hex(mod_dir, excluded_keys)
     if mod_b3.len() == 64u64 { mod_b3 } else { fallback_b3.clone() }
 }
 
@@ -4230,6 +4322,19 @@ priv fn assemble_compiled_clot_with_opts(
     include_c_tags: bool,
     bmod_bytes: [u8],
     extra: FuseExtraOptions,
+) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    assemble_compiled_clot_with_outputs(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes, extra, Vec.new<str>())
+}
+
+priv fn assemble_compiled_clot_with_outputs(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_root: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    bmod_bytes: [u8],
+    extra: FuseExtraOptions,
+    excluded_keys: Vec<str>,
 ) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(mc_code) = fuse_mc_code(mc_ver) else {
         return .Err("unsupported --mc version '${mc_ver}' (expected 1.7.10, 1.21.1, or 26.1.2)")
@@ -4376,7 +4481,7 @@ priv fn assemble_compiled_clot_with_opts(
     while li < solved.entries.len() {
         let entry: manifest.LockEntryV2 = manifest.clone_lock_entry_v2(solved.entries[li])
         let orig_idx: u64 = solved.order[li].to_u64()
-        entry.blake3_hex = fuse_entry_blake3_hex(mod_dirs[orig_idx], b3_hex)
+        entry.blake3_hex = fuse_entry_blake3_hex(mod_dirs[orig_idx], b3_hex, excluded_keys)
         locked_entries.push(move entry)
         li += 1u64
     }
@@ -4429,6 +4534,19 @@ priv fn fuse_compile_mods_dir_opts(
     include_c_tags: bool,
     release: bool,
     extra: FuseExtraOptions,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    fuse_compile_mods_dir_with_outputs(mods_dir, mc_ver, sdk_dir, allow_host_caps, include_c_tags, release, extra, Vec.new<str>())
+}
+
+priv fn fuse_compile_mods_dir_with_outputs(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_dir: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    release: bool,
+    extra: FuseExtraOptions,
+    excluded_keys: Vec<str>,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let t_fuse0: u64 = std.sys.Clock.now()
     if fuse_mc_code(mc_ver) is .None {
@@ -4531,10 +4649,11 @@ priv fn fuse_compile_mods_dir_opts(
         && fuse_extra_opts_is_empty(merged_extra)
         && !merged_extra.no_export_content
         && !merged_extra.no_vessel_patches
+        && excluded_keys.len() == 0u64
     let assembled: Result<FuseRunResult, str> = if use_default_assemble {
         assemble_compiled_clot(mods_dir, mc_ver, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of())
     } else {
-        assemble_compiled_clot_with_opts(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra)
+        assemble_compiled_clot_with_outputs(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra, excluded_keys)
     }
     match assembled {
         .Ok { value } => {
@@ -4931,7 +5050,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let run: FuseRunResult = if c_tags_only {
         build_c_tags_only_clot()
     } else if compile_mode {
-        fuse_compile_mods_dir_opts(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra)
+        let excluded_keys: Vec<str> = fuse_build_excluded_output_keys(out_clot, lock_path, dispatch_path)
+        fuse_compile_mods_dir_with_outputs(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra, excluded_keys)
     } else {
         let opt_sdk: str = if sdk_dir.len() > 0u64 {
             match resolve_sdk_root(sdk_dir, mods_dir) {
@@ -6966,5 +7086,106 @@ test "cli_fuse_no_vessel_patches_and_world_hooks" {
         assert (nc_run.summary.union_hooks & expected_hooks) == expected_hooks
         let nc_json: str = format_fuse_json(non_compile_out, "marrow.lock", "", nc_run.summary, nc_run.c_tag_count, false, 1.0f64, 0.001f64)
         assert nc_json.contains("\"vessel_patches_embedded\":false")
+    }
+}
+
+test "cli_fuse_plain_hook_caps_digest_exclusions_and_mcnt_filenames" {
+    // 1. MCNT export filenames prefix the unique staging index so normalized IDs never collide.
+    let f0: str = fuse_mcnt_export_filename(0u64, "foo-bar")
+    let f1: str = fuse_mcnt_export_filename(1u64, "foo-bar_2")
+    let f2: str = fuse_mcnt_export_filename(2u64, "foo_bar")
+    assert f0 == "auto-mcnt-0-foo_bar.clot"
+    assert f1 == "auto-mcnt-1-foo_bar_2.clot"
+    assert f2 == "auto-mcnt-2-foo_bar.clot"
+    assert f0 != f1 && f0 != f2 && f1 != f2
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-regressions-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        // 2. Plain fuse rejects a hook missing its required capability, matching compiled fuse.
+        let bad_cap_dir: str = pjoin(base, "bad_cap")
+        assert fs_mkdir_all(bad_cap_dir)
+        assert fs_write_text(
+            pjoin(bad_cap_dir, "marrow.blood"),
+            "Mod {\n    id: \"bad_cap\"\n    name: \"Bad\"\n    version: \"1.0.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: [.Hud2d]\n    deps: []\n}\n",
+        )
+        let plain_bad: FusedPackSummary = fuse_mods_from_dir(bad_cap_dir, false)
+        assert plain_bad.err.len() > 0u64
+        assert plain_bad.err.contains("Hud2d") && plain_bad.err.contains("Hud")
+        let bad_out: str = pjoin(base, "bad_cap.clot")
+        assert cmd_fuse(["fuse", bad_cap_dir, "-o", bad_out.clone()]) == 1u8
+        assert !fs_exists(bad_out)
+
+        // 3. Compiled lockfile digest stays stable when pack, lock, and dispatch outputs sit inside the mod dir.
+        let demo_dir: str = pjoin(base, "demo")
+        assert fs_mkdir_all(demo_dir)
+        assert fs_write_text(
+            pjoin(demo_dir, "marrow.blood"),
+            "Mod {\n    id: \"demo\"\n    name: \"Demo\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let out_clot: str = pjoin(demo_dir, "pack.clot")
+        let out_lock: str = pjoin(demo_dir, "marrow.lock")
+        let out_disp: str = pjoin(demo_dir, "generated_dispatch.blood")
+        let excluded: Vec<str> = fuse_build_excluded_output_keys(out_clot, out_lock, out_disp)
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        let r1: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            demo_dir, "1.21.1", "", false, false, fake_bmod, fuse_extra_opts_empty(), excluded,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert fs_write_bytes(out_clot, r1.summary.image.view_of())
+        assert fs_write_text(out_lock, r1.summary.lock_text)
+        assert fs_write_text(out_disp, r1.summary.dispatch_text)
+
+        let r2: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            demo_dir, "1.21.1", "", false, false, fake_bmod, fuse_extra_opts_empty(), excluded,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert r1.summary.lock_text == r2.summary.lock_text
+
+        // Equivalent non-canonical output path spellings (dot segment / alternate separators) also stay excluded.
+        let excl_alt: Vec<str> = fuse_build_excluded_output_keys(
+            pjoin(demo_dir, "./pack.clot"),
+            pjoin(demo_dir, "./marrow.lock"),
+            pjoin(demo_dir, "./generated_dispatch.blood"),
+        )
+        let r2_alt: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            demo_dir, "1.21.1", "", false, false, fake_bmod, fuse_extra_opts_empty(), excl_alt,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert r1.summary.lock_text == r2_alt.summary.lock_text
+
+        // Modifying an actual source file inside the mod dir still changes the digest.
+        assert fs_write_text(pjoin(demo_dir, "extra.txt"), "changed")
+        let r3: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            demo_dir, "1.21.1", "", false, false, fake_bmod, fuse_extra_opts_empty(), excluded,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert r3.summary.lock_text != r1.summary.lock_text
     }
 }
