@@ -187,3 +187,402 @@ test "shader_host in-memory zip compile, wire export, stage fbos, msfu, and dest
         let _ = sync_out.set_old_lighting_disabled
     }
 }
+
+test "shader_pass_runtime eye_smooth_seeded flag lifecycle and MSFU zero-light seeding" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    sh_t_add_zip_file(mut w, "shaders/final.vsh", "#version 120\nvoid main() { gl_Position = ftransform(); }\n")
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/final.fsh",
+        "#version 120\nuniform ivec2 eyeBrightnessSmooth;\nvoid main() { gl_FragColor = vec4(vec2(eyeBrightnessSmooth) / 240.0, 0.0, 1.0); }\n",
+    )
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack(
+        "EyeSeedFlag",
+        "shaderpacks/EyeSeedFlag.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        CoreUpgradeConfig.default_330(),
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let rt: ShaderPassRuntime = ShaderPassRuntime.new()
+    assert !rt.eye_smooth_seeded
+
+    let mv: math.M4 = math.m4_translate(math.v3(0.0f32, 0.0f32, -2.0f32))
+    let proj: math.M4 = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+    provide { gl_api.MockGlDispatch(mock) } {
+        assert ShaderPassRuntime.init(mut rt, cp, 128u32, 72u32) is .Ok(_)
+        assert !rt.eye_smooth_seeded
+
+        // Unpopulated [0, 0] Frame 0 must not seed the 10s smoother.
+        let u0: IrisUniformBlock = IrisUniformBlock.defaults()
+        u0.gbuffer_model_view = mv
+        u0.gbuffer_projection = proj
+        u0.eye_brightness = [0i32, 0i32]
+        u0.eye_brightness_smooth = [0i32, 0i32]
+        u0.frame_time = 1.0f32
+        assert ShaderPassRuntime.execute_with_targets(mut rt, u0, 1u32, 0u32, 0u32, false)
+        assert rt.has_prev_frame
+        assert !rt.eye_smooth_seeded
+        assert std.f32.abs(rt.smooth_eye_block) < 1.0e-3f32
+        assert std.f32.abs(rt.smooth_eye_sky) < 1.0e-3f32
+
+        // Frame 1 with [0, 240] snaps immediately to 240 and latches eye_smooth_seeded.
+        let u1: IrisUniformBlock = IrisUniformBlock.defaults()
+        u1.gbuffer_model_view = mv
+        u1.gbuffer_projection = proj
+        u1.eye_brightness = [0i32, 240i32]
+        u1.eye_brightness_smooth = [0i32, 240i32]
+        u1.frame_time = 1.0f32
+        assert ShaderPassRuntime.execute_with_targets(mut rt, u1, 1u32, 0u32, 0u32, false)
+        assert rt.eye_smooth_seeded
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+
+        // Subsequent [0, 0] frame now smooths instead of snapping.
+        assert ShaderPassRuntime.execute_with_targets(mut rt, u0, 1u32, 0u32, 0u32, false)
+        assert rt.eye_smooth_seeded
+        assert rt.smooth_eye_sky > 200.0f32 && rt.smooth_eye_sky < 240.0f32
+
+        // destroy resets eye_smooth_seeded to false.
+        ShaderPassRuntime.destroy(mut rt)
+        assert !rt.eye_smooth_seeded
+
+        // init also clears a pre-set eye_smooth_seeded flag.
+        rt.eye_smooth_seeded = true
+        assert ShaderPassRuntime.init(mut rt, cp, 128u32, 72u32) is .Ok(_)
+        assert !rt.eye_smooth_seeded
+
+        // Explicit MSFU Frame 0 with [0, 0] (preserve_eye_smooth == true) seeds at [0, 0].
+        let pkt: [u8; 992] = [0u8; 992]
+        wire.put_u32_le(mut pkt, MSFU_OFF_MAGIC, MSFU_MAGIC)
+        wire.put_u16_le(mut pkt, MSFU_OFF_VERSION, MSFU_VERSION)
+        wire.put_u16_le(mut pkt, MSFU_OFF_FIELD_COUNT, MSFU_FIELD_COUNT)
+        wire.put_u32_le(mut pkt, MSFU_OFF_TOTAL_BYTES, MSFU_TOTAL_BYTES.to_u32())
+        let sf0: StdUniformFrame = StdUniformFrame.defaults()
+        sf0.gbuffer_model_view = mv
+        sf0.gbuffer_projection = proj
+        sf0.eye_brightness = [0i32, 0i32]
+        sf0.eye_brightness_smooth = [0i32, 0i32]
+        sf0.frame_time = 1.0f32
+        assert pack_std_uniform_frame_std140(sf0, mut pkt[MSFU_OFF_STD_UBO..MSFU_OFF_EXT_BASE])
+        assert pr_apply_msfu_bytes(mut rt, pkt)
+        assert ShaderPassRuntime.execute_with_targets(mut rt, u0, 1u32, 0u32, 0u32, false)
+        assert rt.eye_smooth_seeded
+        assert std.f32.abs(rt.smooth_eye_sky) < 1.0e-3f32
+
+        ShaderPassRuntime.destroy(mut rt)
+        assert !rt.eye_smooth_seeded
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "shaderpack options codec round-trips Java properties escapes cleanly" {
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    ShaderPackOptions.set_profile(mut opts, "HIGH")
+    ShaderPackOptions.set_value(mut opts, "SLASH", "a\\b\\c")
+    ShaderPackOptions.set_value(mut opts, "MULTILINE", "line1\nline2\ttab")
+    ShaderPackOptions.set_value(mut opts, "QUOTED", "\"literal\"")
+    ShaderPackOptions.set_value(mut opts, "URL", "https://example.invalid/a:b=c")
+
+    let encoded: str = encode_shaderpack_options_bcfg(opts)
+    assert encoded.contains("profile=HIGH\n")
+    assert encoded.contains("SLASH=a\\\\b\\\\c\n")
+    assert encoded.contains("MULTILINE=line1\\nline2\\ttab\n")
+    assert encoded.contains("QUOTED=\"literal\"\n")
+
+    let empty_known: Vec<glsl.ShaderOption> = Vec.new<glsl.ShaderOption>()
+    let parsed: ShaderPackOptions = parse_shaderpack_options_bcfg(encoded, empty_known.view_of())
+    assert parsed.profile == "HIGH"
+    assert ShaderPackOptions.get(parsed, "SLASH") == .Some(glsl.OptionOverride.set("SLASH", "a\\b\\c"))
+    assert ShaderPackOptions.get(parsed, "MULTILINE") == .Some(glsl.OptionOverride.set("MULTILINE", "line1\nline2\ttab"))
+    assert ShaderPackOptions.get(parsed, "QUOTED") == .Some(glsl.OptionOverride.set("QUOTED", "\"literal\""))
+    assert ShaderPackOptions.get(parsed, "URL") == .Some(glsl.OptionOverride.set("URL", "https://example.invalid/a:b=c"))
+    assert encode_shaderpack_options_bcfg(parsed) == encoded
+
+    // Also accepts Java properties colon escapes, ! comments, [options] header, and options. prefix.
+    let java_src: str = "! header\r\n[options]\r\noptions.PREFIXED=42\r\nESCAPED_COLON=https\\://example.invalid\r\n"
+    let parsed_java: ShaderPackOptions = parse_shaderpack_options_bcfg(java_src, empty_known.view_of())
+    assert ShaderPackOptions.get(parsed_java, "PREFIXED") == .Some(glsl.OptionOverride.set("PREFIXED", "42"))
+    assert ShaderPackOptions.get(parsed_java, "ESCAPED_COLON") == .Some(glsl.OptionOverride.set("ESCAPED_COLON", "https://example.invalid"))
+    assert ShaderPackOptions.get(parsed_java, "[options]").is_none()
+}
+
+priv fn sh_t_mat4_max_diff(a: math.M4, b: math.M4) -> f32 {
+    let best: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let d: f32 = std.f32.abs(a.m[i] - b.m[i])
+        if d > best {
+            best = d
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn sh_t_last_mat4_upload(
+    mock: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    loc: i32,
+) -> Option<math.M4> {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, Option<math.M4>>(mock, |mut ms: gl_api.MockGlState| -> Option<math.M4> {
+        let found: Option<math.M4> = .None
+        let i: u64 = 0u64
+        while i < ms.uniform_uploads.len() {
+            if ms.uniform_uploads[i].loc == loc && ms.uniform_uploads[i].floats.len() >= 16u64 {
+                let m: math.M4 = math.m4_identity()
+                let k: u64 = 0u64
+                while k < 16u64 {
+                    m.m[k] = ms.uniform_uploads[i].floats[k]
+                    k += 1u64
+                }
+                found = .Some(m)
+            }
+            i += 1u64
+        }
+        found
+    })
+}
+
+test "pr_bind_stage_pass_with_pool uses supplied pool shadow_res when rt.pool is empty" {
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    sh_t_add_zip_file(mut w, "shaders/shadow.vsh", v_fs)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/shadow.fsh",
+        "#version 120\nconst int shadowMapResolution = 2048;\nvoid main() { gl_FragData[0] = vec4(1.0); }\n",
+    )
+    sh_t_add_zip_file(mut w, "shaders/prepare.vsh", v_fs)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/prepare.fsh",
+        "#version 120\nuniform mat4 shadowProjection;\nvoid main() { gl_FragData[0] = shadowProjection[3]; }\n",
+    )
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.vsh", v_fs)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.fsh", "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")
+    sh_t_add_zip_file(mut w, "shaders/final.vsh", v_fs)
+    sh_t_add_zip_file(mut w, "shaders/final.fsh", "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n")
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack(
+        "ShadowResPool",
+        "shaderpacks/ShadowResPool.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        CoreUpgradeConfig.default_330(),
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let pid: u32 = 1u32
+    while pid <= 64u32 {
+        gl_api.mock_gl_set_uniform_loc(mock, pid, "shadowProjection", 700i32 + pid.to_i32())
+        pid += 1u32
+    }
+
+    let rt: ShaderPassRuntime = ShaderPassRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    let mv: math.M4 = math.m4_translate(math.v3(0.0f32, -64.0f32, 0.0f32))
+    let proj: math.M4 = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+    let hi: IrisUniformBlock = IrisUniformBlock.defaults()
+    hi.gbuffer_model_view = mv
+    hi.gbuffer_projection = proj
+    hi.world_time = 6000i32
+    hi.camera_position = math.v3(0.14f32, 0.0f32, 0.14f32)
+    hi.shadow_model_view = math.m4_identity()
+    hi.shadow_projection = math.m4_identity()
+
+    provide { gl_api.MockGlDispatch(mock) } {
+        assert ShaderPassRuntime.init(mut rt, cp, 128u32, 72u32) is .Ok(_)
+        assert pr_ensure_gbuffer_targets(mut rt)
+        assert rt.pool.shadow_res == 2048u32
+        let prep_prog: u32 = ShaderPassRuntime.find_pass_program(rt, "prepare")
+        assert prep_prog != 0u32
+
+        // Expected 2048 vs 1024 snapped shadowProjection for the exact same frame.
+        let exp_2048: StdUniformFrame = StdUniformFrame.from_iris(hi)
+        let _ = pr_finalize_std_frame_preview(rt, 2048u32, false, false, false, mut exp_2048)
+        let exp_1024: StdUniformFrame = StdUniformFrame.from_iris(hi)
+        let _ = pr_finalize_std_frame_preview(rt, 1024u32, false, false, false, mut exp_1024)
+        assert sh_t_mat4_max_diff(exp_2048.shadow_projection, exp_1024.shadow_projection) > 1.0e-4f32
+        rt.last_host_iris = .Some(move hi)
+
+        // Move the live pool out of rt (leaving rt.pool.shadow_res == 0) before read-only binding.
+        let live_pool: TargetPool = std.mem.replace<TargetPool>(mut rt.pool, TargetPool.new())
+        assert rt.pool.shadow_res == 0u32
+        assert live_pool.shadow_res == 2048u32
+
+        let .Some(resolved) = pr_resolve_pregeom_frame(rt, live_pool.shadow_res) else {
+            rt.pool = move live_pool
+            assert false
+            return
+        }
+        assert sh_t_mat4_max_diff(resolved.shadow_projection, exp_2048.shadow_projection) < 1.0e-6f32
+
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(mock, |mut ms: gl_api.MockGlState| {
+            ms.uniform_uploads.clear()
+        })
+        let r: ShaderPassReadiness = ShaderPassReadiness {
+            ready: rt.ready,
+            gbuffers_enabled: rt.gbuffers_enabled,
+            gbuffer_ready: rt.gbuffer_ready,
+        }
+        assert pr_bind_stage_pass_with_pool(rt, live_pool, r, rt.gbuffer_fbo, rt.view_w, rt.view_h, "gbuffers_terrain")
+        let uploaded: Option<math.M4> = sh_t_last_mat4_upload(mock, 700i32 + prep_prog.to_i32())
+        rt.pool = move live_pool
+        let .Some(got_proj) = uploaded else {
+            assert false
+            return
+        }
+        assert sh_t_mat4_max_diff(got_proj, exp_2048.shadow_projection) < 1.0e-6f32
+        assert sh_t_mat4_max_diff(got_proj, exp_1024.shadow_projection) > 1.0e-4f32
+
+        // Also verify the fallback default-frame preview uses the explicit shadow_res argument.
+        let empty_pool: TargetPool = std.mem.replace<TargetPool>(mut rt.pool, TargetPool.new())
+        let d_2048: StdUniformFrame = StdUniformFrame.defaults()
+        d_2048.world_time = 6000i32
+        d_2048.camera_position = math.v3(0.14f32, 0.0f32, 0.14f32)
+        d_2048.gbuffer_model_view = mv
+        d_2048.shadow_model_view = math.m4_identity()
+        let _ = pr_finalize_std_frame_preview(rt, empty_pool.shadow_res, false, false, false, mut d_2048)
+        assert sh_t_mat4_max_diff(d_2048.shadow_projection, exp_2048.shadow_projection) < 1.0e-6f32
+        rt.pool = move empty_pool
+
+        ShaderPassRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "custom texture unit allocation caps at unit 30 to preserve unit 31 specular fallback" {
+    assert UNIT_CUSTOM_BASE == 26u32
+    assert UNIT_CUSTOM_MAX == 30u32
+    assert UNIT_TEARDOWN_MAX == 31u32
+    // Declare 6 valid 1x1 PNG custom textures; only 5 fit in units 26..=30, leaving unit 31 free.
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: str = "texture.composite.ct0 = tex/lut.png\n"
+        .concat("texture.composite.ct1 = tex/lut.png\n")
+        .concat("texture.composite.ct2 = tex/lut.png\n")
+        .concat("texture.composite.ct3 = tex/lut.png\n")
+        .concat("texture.composite.ct4 = tex/lut.png\n")
+        .concat("texture.composite.ct5 = tex/lut.png\n")
+    sh_t_add_zip_file(mut w, "shaders/shaders.properties", props)
+    let lut_png: Vec<u8> = image.encode_png_rgba8(1u32, 1u32, [64u8, 128u8, 192u8, 255u8], false)
+    try {
+        w.add_file("shaders/tex/lut.png", lut_png.view_of(), false)?
+    } catch {
+        _e => assert false,
+    }
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    sh_t_add_zip_file(mut w, "shaders/composite.vsh", v_fs)
+    let comp_fsh: str = "#version 120\n"
+        .concat("uniform sampler2D ct0; uniform sampler2D ct1; uniform sampler2D ct2;\n")
+        .concat("uniform sampler2D ct3; uniform sampler2D ct4; uniform sampler2D ct5;\n")
+        .concat("void main() { gl_FragData[0] = texture2D(ct0, vec2(0.0)) + texture2D(ct1, vec2(0.0)) + texture2D(ct2, vec2(0.0)) + texture2D(ct3, vec2(0.0)) + texture2D(ct4, vec2(0.0)) + texture2D(ct5, vec2(0.0)); }\n")
+    sh_t_add_zip_file(mut w, "shaders/composite.fsh", comp_fsh)
+    sh_t_add_zip_file(mut w, "shaders/final.vsh", v_fs)
+    sh_t_add_zip_file(mut w, "shaders/final.fsh", "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.0)); }\n")
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack(
+        "SixCustomTex",
+        "shaderpacks/SixCustomTex.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        CoreUpgradeConfig.default_330(),
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let rt: ShaderPassRuntime = ShaderPassRuntime.new()
+    provide { gl_api.MockGlDispatch(mock) } {
+        assert ShaderPassRuntime.init(mut rt, cp, 64u32, 64u32) is .Ok(_)
+        assert rt.passes.len() == 2u64
+        let binds: [(u32, u32)] = rt.passes[0u64].custom_binds.view_of()
+        assert binds.len() == 5u64
+        let i: u64 = 0u64
+        while i < binds.len() {
+            assert binds[i].0 == 26u32 + i.to_u32()
+            i += 1u64
+        }
+        ShaderPassRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "compile_zip_pack_with_env resolves profile from conditionally filtered properties" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: str = "#ifdef MC_OS_WINDOWS\nprofile.HIGH = QUALITY=2\n#else\nprofile.HIGH = QUALITY=1\n#endif\n"
+    sh_t_add_zip_file(mut w, "shaders/shaders.properties", props)
+    sh_t_add_zip_file(mut w, "shaders/final.vsh", "#version 120\nvoid main() { gl_Position = ftransform(); }\n")
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/final.fsh",
+        "#version 120\n#define QUALITY 0 // [0 1 2]\n#if QUALITY == 2\nconst float Q = 2.0;\n#else\nconst float Q = 1.0;\n#endif\nvoid main() { gl_FragColor = vec4(Q); }\n",
+    )
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp_win: CompiledZipPack = match compile_zip_pack_with_env(
+        "CondProfileWin",
+        "shaderpacks/CondProfileWin.zip",
+        raw.view_of(),
+        0i32,
+        "HIGH",
+        no_ov.view_of(),
+        CoreUpgradeConfig.default_330(),
+        12101u32,
+        .Windows,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_win.passes.len() == 1u64
+    assert cp_win.passes[0u64].fragment.source.contains("Q = 2.0")
+
+    let cp_lin: CompiledZipPack = match compile_zip_pack_with_env(
+        "CondProfileLin",
+        "shaderpacks/CondProfileLin.zip",
+        raw.view_of(),
+        0i32,
+        "HIGH",
+        no_ov.view_of(),
+        CoreUpgradeConfig.default_330(),
+        12101u32,
+        .Linux,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_lin.passes.len() == 1u64
+    assert cp_lin.passes[0u64].fragment.source.contains("Q = 1.0")
+}

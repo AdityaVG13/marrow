@@ -10,7 +10,9 @@ priv const UNIT_SHADOWCOLOR_BASE: u32 = 21u32
 priv const UNIT_SHADOWTEX_PCF_BASE: u32 = 23u32
 priv const UNIT_NOISETEX: u32 = 25u32
 priv const UNIT_CUSTOM_BASE: u32 = 26u32
-priv const UNIT_CUSTOM_MAX: u32 = 31u32
+// Unit 31 is reserved for the host's neutral 1x1 specular fallback sampler.
+priv const UNIT_CUSTOM_MAX: u32 = 30u32
+priv const UNIT_TEARDOWN_MAX: u32 = 31u32
 priv const PR_GL_UNIFORM_BUFFER: u32 = 0x8A11u32
 priv const PR_GL_DYNAMIC_DRAW: u32 = 0x88E8u32
 priv const PR_GL_NEAREST: i32 = 0x2600i32
@@ -2700,6 +2702,8 @@ pub struct ShaderPassRuntime {
     pub smooth_eye_block: f32
     /// Shader-host field `smooth_eye_sky`.
     pub smooth_eye_sky: f32
+    /// `true` once a frame with explicit MSFU smoothing or non-zero `eyeBrightness` seeds the smoother.
+    priv eye_smooth_seeded: bool
     /// Shader-host field `elapsed_time_sec`.
     pub elapsed_time_sec: f32
     /// Shader-host field `has_final_pass`.
@@ -2874,6 +2878,7 @@ pub fn ShaderPassRuntime.new() -> ShaderPassRuntime {
         smooth_wetness: 0.0f32,
         smooth_eye_block: 240.0f32,
         smooth_eye_sky: 240.0f32,
+        eye_smooth_seeded: false,
         elapsed_time_sec: 0.0f32,
         has_final_pass: false,
         last_flip_state: 0u16,
@@ -2953,7 +2958,7 @@ priv fn pr_contains_u32(xs: [u32], val: u32) -> bool {
 }
 
 /// Unbinds active shaderpack GL bindings (shadow samplers, Iris/Std UBO slots, auxiliary
-/// texture units `16..=31`, indexed draw-buffer blend and color masks `0..7` plus global color
+/// texture units `4..=31`, indexed draw-buffer blend and color masks `0..7` plus global color
 /// mask and scalar blend, active texture unit `0`, program `0`, and framebuffer `0` without
 /// altering the viewport) when GPU
 /// resources were allocated, deletes all owned OpenGL
@@ -2994,13 +2999,15 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
         if rt.std_ubo != 0u32 {
             gl_api.GlDispatch.bind_ubo_base(STD_UNIFORM_UBO_SLOT, 0u32, 0u64, 0u64)
         }
-        if rt.pool.allocated_depth_mask != 0u8
+        if rt.pool.allocated_main_mask != 0u16
+            || rt.pool.allocated_alt_mask != 0u16
+            || rt.pool.allocated_depth_mask != 0u8
             || rt.pool.allocated_shadow_mask != 0u8
             || rt.noise_tex != 0u32
             || rt.custom_textures.len() > 0u64
         {
-            let tu: u32 = UNIT_DEPTHTEX_BASE
-            while tu <= UNIT_CUSTOM_MAX {
+            let tu: u32 = 4u32
+            while tu <= UNIT_TEARDOWN_MAX {
                 gl_api.GlDispatch.bind_tex2d(tu, 0u32)
                 tu += 1u32
             }
@@ -3123,6 +3130,7 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
     rt.smooth_wetness = 0.0f32
     rt.smooth_eye_block = 240.0f32
     rt.smooth_eye_sky = 240.0f32
+    rt.eye_smooth_seeded = false
     rt.elapsed_time_sec = 0.0f32
     rt.has_final_pass = false
     rt.last_flip_state = 0u16
@@ -5027,6 +5035,7 @@ pub fn ShaderPassRuntime.init(
     rt.wetness_halflife = pr_sanitize_pos_f32(pack.graph.consts.wetness_halflife, 600.0f32)
     rt.dryness_halflife = pr_sanitize_pos_f32(pack.graph.consts.dryness_halflife, 200.0f32)
     rt.eye_brightness_halflife = pr_sanitize_pos_f32(pack.graph.consts.eye_brightness_halflife, 10.0f32)
+    rt.eye_smooth_seeded = false
     rt.has_final_pass = has_final_pass
     rt.last_flip_state = last_flip_state
     rt.colortex_clear = clear_specs
@@ -5514,7 +5523,7 @@ priv fn pr_run_phase_passes(
         .None => {
             let d0: StdUniformFrame = StdUniformFrame.defaults()
             d0.dimension_id = rt.dimension_id
-            let _ = pr_finalize_std_frame_preview(rt, false, false, false, mut d0)
+            let _ = pr_finalize_std_frame_preview(rt, pool.shadow_res, false, false, false, mut d0)
             d0
         },
     }
@@ -5719,7 +5728,7 @@ priv fn pr_run_bind_preamble(
         && !gate.pre_gbuf_done
         && !(rt.stage_gate_handle == 0u64 && rt.host_gbuffers_bound)
     let pre_frame: Option<StdUniformFrame> = if need_msfu_upload || need_pre_gbuf {
-        pr_resolve_pregeom_frame(rt)
+        pr_resolve_pregeom_frame(rt, pool.shadow_res)
     } else {
         .None
     }
@@ -5920,7 +5929,7 @@ pub fn pr_run_deferred_before_water(mut rt: ShaderPassRuntime) -> bool needs { g
         di += 1u64
     }
     if has_def {
-        let pre_frame: Option<StdUniformFrame> = pr_resolve_pregeom_frame(rt)
+        let pre_frame: Option<StdUniformFrame> = pr_resolve_pregeom_frame(rt, rt.pool.shadow_res)
         gl_api.GlDispatch.save_state()
         if !gate.depthtex1_copied {
             if ShaderPassRuntime.copy_depthtex1(rt) {
@@ -6561,7 +6570,7 @@ pub fn pr_upload_geometry_frame_uniforms(
     let has_f64_cam: bool = safe_frame.camera_position_f64[0] != 0.0f64
         || safe_frame.camera_position_f64[1] != 0.0f64
         || safe_frame.camera_position_f64[2] != 0.0f64
-    let _ = pr_finalize_std_frame_preview(rt, true, has_f64_cam, false, mut safe_frame)
+    let _ = pr_finalize_std_frame_preview(rt, rt.pool.shadow_res, true, has_f64_cam, false, mut safe_frame)
     let updated: u32 = pr_upload_geometry_frame_uniforms_inner(mut rt, safe_frame, tex_matrices, true)
     rt.geom_uploaded_frame = .Some(pr_copy_std_frame(safe_frame))
     rt.geom_uploaded_frame_gen = pr_gate_read(rt.stage_gate_handle).frame_gen
@@ -6697,7 +6706,7 @@ priv fn pr_merge_host_frame_over_unpopulated_msfu(
     }
 }
 
-priv fn pr_resolve_pregeom_frame(rt: ShaderPassRuntime) -> Option<StdUniformFrame> {
+priv fn pr_resolve_pregeom_frame(rt: ShaderPassRuntime, shadow_res: u32) -> Option<StdUniformFrame> {
     let from_msfu: bool = false
     let mf: StdUniformFrame = StdUniformFrame.defaults()
     let has_base: bool = false
@@ -6736,17 +6745,18 @@ priv fn pr_resolve_pregeom_frame(rt: ShaderPassRuntime) -> Option<StdUniformFram
             return .None
         }
     }
-    let _ = pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, from_msfu, mut mf)
+    let _ = pr_finalize_std_frame_preview(rt, shadow_res, from_msfu, from_msfu, from_msfu, mut mf)
     .Some(mf)
 }
 
 priv fn pr_finalize_std_frame_preview(
     rt: ShaderPassRuntime,
+    shadow_res: u32,
     preserve_explicit_angles: bool,
     use_f64_cam: bool,
     preserve_eye_smooth: bool,
     mut std_frame: StdUniformFrame,
-) -> (f32, f32, f32, f32) {
+) -> (f32, f32, f32, f32, bool) {
     pr_sanitize_std_frame(mut std_frame, rt.view_w, rt.view_h)
     let base_elapsed: f32 = if !std.f32.is_finite(rt.elapsed_time_sec) || rt.elapsed_time_sec < 0.0f32 {
         0.0f32
@@ -6773,6 +6783,11 @@ priv fn pr_finalize_std_frame_preview(
     } else {
         std_frame.eye_brightness[1].to_f32()
     }
+    let next_eye_seeded: bool = rt.eye_smooth_seeded
+        || preserve_eye_smooth
+        || std_frame.eye_brightness[0] != 0i32
+        || std_frame.eye_brightness[1] != 0i32
+    let dt_s: f32 = std_frame.frame_time
     if rt.has_prev_frame {
         if pr_is_identity_mat4(std_frame.gbuffer_previous_model_view) {
             std_frame.gbuffer_previous_model_view = rt.prev_mv
@@ -6780,12 +6795,13 @@ priv fn pr_finalize_std_frame_preview(
         if pr_is_identity_mat4(std_frame.gbuffer_previous_projection) {
             std_frame.gbuffer_previous_projection = rt.prev_proj
         }
-        let dt_s: f32 = std_frame.frame_time
         let wet_hl: f32 = if std_frame.rain_strength > rt.smooth_wetness { rt.wetness_halflife } else { rt.dryness_halflife }
         next_wet = pr_smooth_toward(rt.smooth_wetness, std_frame.rain_strength, dt_s, wet_hl)
         if std.f32.abs(std_frame.wetness - std_frame.rain_strength) < 1.0e-5f32 {
             std_frame.wetness = next_wet
         }
+    }
+    if rt.has_prev_frame && rt.eye_smooth_seeded {
         if !preserve_eye_smooth {
             next_eye_b = pr_smooth_toward(rt.smooth_eye_block, std_frame.eye_brightness[0].to_f32(), dt_s, rt.eye_brightness_halflife)
             next_eye_s = pr_smooth_toward(rt.smooth_eye_sky, std_frame.eye_brightness[1].to_f32(), dt_s, rt.eye_brightness_halflife)
@@ -6830,7 +6846,7 @@ priv fn pr_finalize_std_frame_preview(
             mut std_frame,
             rt.sun_path_rotation,
             rt.shadow_distance,
-            rt.pool.shadow_res,
+            shadow_res,
             cam_x64,
             cam_y64,
             cam_z64,
@@ -6863,7 +6879,7 @@ priv fn pr_finalize_std_frame_preview(
     std_frame.shadow_projection = pr_sanitize_m4(std_frame.shadow_projection)
     std_frame.shadow_model_view_inverse = pr_sanitize_m4(std_frame.shadow_model_view_inverse)
     std_frame.shadow_projection_inverse = pr_sanitize_m4(std_frame.shadow_projection_inverse)
-    (next_elapsed_out, next_wet, next_eye_b, next_eye_s)
+    (next_elapsed_out, next_wet, next_eye_b, next_eye_s, next_eye_seeded)
 }
 
 /// Decodes a \`992\`-byte \`"MSFU"\` binary frame-uniform packet via
@@ -6899,7 +6915,7 @@ pub fn pr_apply_msfu_bytes_gpu(
         return false
     }
     if rt.ready && gl_api.GlDispatch.ready() {
-        if pr_resolve_pregeom_frame(rt) is .Some(mf) {
+        if pr_resolve_pregeom_frame(rt, rt.pool.shadow_res) is .Some(mf) {
             if rt.gbuffer_ready {
                 let _ = pr_upload_geometry_frame_uniforms_inner(mut rt, mf, rt.tex_matrices, true)
                 rt.msfu_geom_uploaded = true
@@ -7006,12 +7022,14 @@ pub fn ShaderPassRuntime.execute_with_targets(
     let prev_wet: f32 = rt.smooth_wetness
     let prev_eye_b: f32 = rt.smooth_eye_block
     let prev_eye_s: f32 = rt.smooth_eye_sky
-    let (next_elapsed, next_wet, next_eye_b, next_eye_s): (f32, f32, f32, f32) =
-        pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, from_msfu, mut std_frame)
+    let prev_eye_seeded: bool = rt.eye_smooth_seeded
+    let (next_elapsed, next_wet, next_eye_b, next_eye_s, next_eye_seeded): (f32, f32, f32, f32, bool) =
+        pr_finalize_std_frame_preview(rt, rt.pool.shadow_res, from_msfu, from_msfu, from_msfu, mut std_frame)
     rt.elapsed_time_sec = next_elapsed
     rt.smooth_wetness = next_wet
     rt.smooth_eye_block = next_eye_b
     rt.smooth_eye_sky = next_eye_s
+    rt.eye_smooth_seeded = next_eye_seeded
     if rt.custom_uniforms.len() > 0u64 {
         pr_ensure_cu_eval_mut(mut rt, std_frame)
     }
@@ -7022,6 +7040,7 @@ pub fn ShaderPassRuntime.execute_with_targets(
         rt.smooth_wetness = prev_wet
         rt.smooth_eye_block = prev_eye_b
         rt.smooth_eye_sky = prev_eye_s
+        rt.eye_smooth_seeded = prev_eye_seeded
         pr_clear_per_frame_rt_state(mut rt, false)
         return false
     }
@@ -7063,6 +7082,7 @@ pub fn ShaderPassRuntime.execute_with_targets(
             rt.smooth_wetness = prev_wet
             rt.smooth_eye_block = prev_eye_b
             rt.smooth_eye_sky = prev_eye_s
+            rt.eye_smooth_seeded = prev_eye_seeded
             pr_clear_per_frame_rt_state(mut rt, false)
             return false
         }
@@ -7169,6 +7189,7 @@ pub fn ShaderPassRuntime.execute_with_targets(
                         rt.smooth_wetness = prev_wet
                         rt.smooth_eye_block = prev_eye_b
                         rt.smooth_eye_sky = prev_eye_s
+                        rt.eye_smooth_seeded = prev_eye_seeded
                         pr_clear_per_frame_rt_state(mut rt, false)
                         return false
                     }

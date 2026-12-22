@@ -4038,6 +4038,7 @@ priv const PL_SPY_BLIT_DEPTH: u8 = 8u8
 priv const PL_SPY_ACTIVE_TEX: u8 = 9u8
 priv const PL_SPY_COLOR_MASK: u8 = 10u8
 priv const PL_SPY_RESET_DB_BLEND_MASK: u8 = 11u8
+priv const PL_SPY_DELETE_TEX2D: u8 = 12u8
 
 @derive(Copy, Eq)
 priv struct PlSpyEvent {
@@ -4286,7 +4287,10 @@ priv layer PlSpyGl(
         provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_tex2d(unit, tex) }
     }
     fn bind_tex2d_array(unit: u32, tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_tex2d_array(unit, tex) } }
-    fn delete_tex2d(tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_tex2d(tex) } }
+    fn delete_tex2d(tex: u32) {
+        pl_spy_push(spy, PL_SPY_DELETE_TEX2D, tex, 0u32)
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_tex2d(tex) }
+    }
     fn create_shadow_sampler(compare_pcf: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_shadow_sampler(compare_pcf) } }
     fn delete_sampler(sampler: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_sampler(sampler) } }
     fn bind_sampler_unit(unit: u32, sampler: u32) {
@@ -5938,7 +5942,165 @@ test "eye_brightness_smooth seeds from eye_brightness on first frame and preserv
         let .Some(gmc) = gpu.unpack_iris_uniforms_std140(ubo_mc.view_of()) else { assert false; return }
         assert gmc.eye_brightness_smooth[0] == 0i32 && gmc.eye_brightness_smooth[1] == 0i32
 
+        // Case D: unpopulated [0, 0] Frame 0 followed by [0, 240] Frame 1 snaps immediately to 240
+        // (both when eye_brightness_smooth mirrors eye_brightness and when it is [0, 0]).
         gpu.ShaderPassRuntime.destroy(mut rt)
+        assert gpu.ShaderPassRuntime.init(mut rt, cp, 160u32, 90u32) is .Ok(_)
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        assert std.f32.abs(rt.smooth_eye_sky) < 1.0e-3f32
+        let u_day_eq: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u_day_eq.gbuffer_model_view = mv
+        u_day_eq.gbuffer_projection = proj
+        u_day_eq.eye_brightness = [0i32, 240i32]
+        u_day_eq.eye_brightness_smooth = [0i32, 240i32]
+        u_day_eq.frame_time = 1.0f32
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u_day_eq, 1u32, 0u32, 0u32, false)
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+        let ubo_d1: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(gd1) = gpu.unpack_iris_uniforms_std140(ubo_d1.view_of()) else { assert false; return }
+        assert gd1.eye_brightness_smooth[0] == 0i32 && gd1.eye_brightness_smooth[1] == 240i32
+
+        // Frame 2 after seeding smooths down toward [0, 0] instead of snapping.
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        let ubo_d2: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(gd2) = gpu.unpack_iris_uniforms_std140(ubo_d2.view_of()) else { assert false; return }
+        assert gd2.eye_brightness_smooth[1] > 0i32 && gd2.eye_brightness_smooth[1] < 240i32
+
+        // Case E: composite-only cold start across multiple [0, 0] frames then [16, 240] with [0, 0] smooth.
+        gpu.ShaderPassRuntime.destroy(mut rt)
+        assert gpu.ShaderPassRuntime.init(mut rt, cp, 160u32, 90u32) is .Ok(_)
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u1, 1u32, 0u32, 0u32, false)
+        assert std.f32.abs(rt.smooth_eye_block - 16.0f32) < 1.0e-3f32
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+        let ubo_e: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(ge) = gpu.unpack_iris_uniforms_std140(ubo_e.view_of()) else { assert false; return }
+        assert ge.eye_brightness_smooth[0] == 16i32 && ge.eye_brightness_smooth[1] == 240i32
+
+        // Case F: non-MSFU [0, 0] Frame 0 followed by MSFU [0, 240] with [0, 0] smooth seeds smooth_eye_sky = 240.
+        gpu.ShaderPassRuntime.destroy(mut rt)
+        assert gpu.ShaderPassRuntime.init(mut rt, cp, 160u32, 90u32) is .Ok(_)
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        assert gpu.pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf_cold))
+        assert gpu.ShaderPassRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+        let ubo_f: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(gf) = gpu.unpack_iris_uniforms_std140(ubo_f.view_of()) else { assert false; return }
+        assert gf.eye_brightness_smooth[0] == 0i32 && gf.eye_brightness_smooth[1] == 0i32
+
+        gpu.ShaderPassRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "ShaderPassRuntime destroy unbinds texture units 4..=31 before deleting TargetPool textures" {
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    let db4: str = pl_block_comment("DRAWBUFFERS:4")
+
+    // Color-only pack with colortex0 and colortex4 (no depth, shadow, noise, or custom textures).
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w, "shaders/composite.vsh", v_fs, false)
+    pl_add_text(
+        mut w,
+        "shaders/composite.fsh",
+        "#version 120\n${db4}\nuniform sampler2D colortex0;\nuniform sampler2D colortex4;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)) + texture2D(colortex4, vec2(0.5)); }\n",
+        false,
+    )
+    pl_add_text(mut w, "shaders/final.vsh", v_fs, false)
+    pl_add_text(
+        mut w,
+        "shaders/final.fsh",
+        "#version 120\n${db0}\nuniform sampler2D colortex4;\nvoid main() { gl_FragColor = texture2D(colortex4, vec2(0.5)); }\n",
+        false,
+    )
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: gpu.CompiledZipPack = match gpu.compile_zip_pack(
+        "ColorOnlyUnbind",
+        "shaderpacks/ColorOnlyUnbind.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        gpu.CoreUpgradeConfig.default_330(),
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let spy = pl_spy_new()
+    defer std.sync.Shared.release_mutex<PlSpyState>(move spy)
+    let rt: gpu.ShaderPassRuntime = gpu.ShaderPassRuntime.new()
+
+    provide { PlSpyGl(s, spy) } {
+        assert gpu.ShaderPassRuntime.init(mut rt, cp, 128u32, 72u32) is .Ok(_)
+        assert rt.pool.allocated_main_mask != 0u16
+        assert rt.pool.allocated_depth_mask == 0u8
+        assert rt.pool.allocated_shadow_mask == 0u8
+        assert rt.noise_tex == 0u32
+        assert rt.custom_textures.len() == 0u64
+
+        // Leave colortex4 bound on unit 4 and clear spy events before destroy.
+        if rt.pool.main_tex[4u64] != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(4u32, rt.pool.main_tex[4u64])
+        }
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.events.clear() })
+        gpu.ShaderPassRuntime.destroy(mut rt)
+
+        let first_del: Option<u64> = std.sync.Shared.with_mutex<PlSpyState, Option<u64>>(spy, |mut ps: PlSpyState| -> Option<u64> {
+            let i: u64 = 0u64
+            while i < ps.events.len() {
+                if ps.events[i].tag == PL_SPY_DELETE_TEX2D {
+                    return .Some(i)
+                }
+                i += 1u64
+            }
+            .None
+        })
+        let .Some(del_idx) = first_del else {
+            assert false
+            return
+        }
+        // Units 4..=31 and unit 0 must be unbound to 0 strictly before any delete_tex2d.
+        let tu: u32 = 4u32
+        while tu <= 31u32 {
+            let .Some(uidx) = pl_spy_find_pair_idx(spy, PL_SPY_BIND_TEX2D, tu, 0u32) else {
+                assert false
+                return
+            }
+            assert uidx < del_idx
+            tu += 1u32
+        }
+        let .Some(u0_idx) = pl_spy_find_pair_idx(spy, PL_SPY_BIND_TEX2D, 0u32, 0u32) else {
+            assert false
+            return
+        }
+        assert u0_idx < del_idx
+
+        // Vanilla units 1..=3 must not be rebound by destroy.
+        let vu: u32 = 1u32
+        while vu <= 3u32 {
+            assert pl_spy_find_pair_idx(spy, PL_SPY_BIND_TEX2D, vu, 0u32).is_none()
+            vu += 1u32
+        }
+        assert gl_api.mock_gl_is_clean(s)
+
+        // Alt-only allocated mask also triggers unbinding units 4..=31.
+        rt.pool.allocated_alt_mask = 1u16 << 5u16
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.events.clear() })
+        gpu.ShaderPassRuntime.destroy(mut rt)
+        let au: u32 = 4u32
+        while au <= 31u32 {
+            assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, au, 0u32)
+            au += 1u32
+        }
     }
     assert gl_api.mock_gl_is_clean(s)
 }
