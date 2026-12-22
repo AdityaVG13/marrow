@@ -105,6 +105,47 @@ priv fn wrap_inc_u32(v: u32) -> u32 {
     v + 1u32
 }
 
+priv fn ensure_monotonic_mount_seq(
+    mut net: storage.StorageNetwork,
+    is_external: bool,
+    idx: u64,
+    assigned: u32,
+) {
+    let has_other: bool = false
+    let max_seq: u32 = 0u32
+    let i: u64 = 0u64
+    while i < net.disks.len() {
+        if is_external || i != idx {
+            let s: u32 = net.disks[i].mount_seq
+            if !has_other || s > max_seq {
+                max_seq = s
+                has_other = true
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < net.ext_sources.len() {
+        if !is_external || i != idx {
+            let s: u32 = net.ext_sources[i].mount_seq
+            if !has_other || s > max_seq {
+                max_seq = s
+                has_other = true
+            }
+        }
+        i += 1u64
+    }
+    if has_other && assigned <= max_seq {
+        let next_seq: u32 = wrap_inc_u32(max_seq)
+        if is_external {
+            net.ext_sources[idx].mount_seq = next_seq
+        } else {
+            net.disks[idx].mount_seq = next_seq
+        }
+        storage.StorageNetwork.rebuild_mount_order(mut net)
+    }
+}
+
 priv fn add_bag(mut bag: Vec<(u64, i64)>, key_bits: u64, amount: i64) {
     if amount <= 0i64 {
         return
@@ -260,8 +301,10 @@ pub fn RsWorld.mount_drive_disk(
     if arr[slot].is_some() {
         return false
     }
-    let _: u32 = storage.StorageNetwork.mount_disk(mut world.storage, move disk)
-    let disk_idx: u32 = (world.storage.disks.len() - 1u64).to_u32()
+    let assigned: u32 = storage.StorageNetwork.mount_disk(mut world.storage, move disk)
+    let disk_idx_u64: u64 = world.storage.disks.len() - 1u64
+    ensure_monotonic_mount_seq(mut world.storage, false, disk_idx_u64, assigned)
+    let disk_idx: u32 = disk_idx_u64.to_u32()
     arr[slot] = .Some(disk_idx)
     world.nodes.drive_slots[di] = arr
     RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
@@ -369,7 +412,13 @@ pub fn RsWorld.mount_external_storage(
         cap,
         slots,
     )
-    let _: u32 = storage.StorageNetwork.mount_external_source(mut world.storage, move src)
+    let assigned: u32 = storage.StorageNetwork.mount_external_source(mut world.storage, move src)
+    ensure_monotonic_mount_seq(
+        mut world.storage,
+        true,
+        world.storage.ext_sources.len() - 1u64,
+        assigned,
+    )
     let nid: u32 = RsNodePool.add_external_storage(
         mut world.nodes,
         dim,
@@ -630,7 +679,7 @@ priv fn flush_external_record(
     mut inv: resource.Inventory,
 ) {
     let nid: u32 = nodes.ext_node[ei]
-    if !RsNodePool.node_is_enabled(nodes, nid) {
+    if !RsNodePool.node_is_enabled(nodes, nid) || !nodes.ext_synced[ei] {
         return
     }
     let sid: u32 = nodes.ext_source_id[ei]
@@ -2203,7 +2252,7 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
         fail save.SaveError.BadHeader
     }
 
-    // Mounted disks
+    // Mounted disks (preserve serialized `mount_seq` for exact routing order and re-encoding).
     let dn: u64 = read_u32_le(p, mut pos)?.to_u64()
     let i: u64 = 0u64
     while i < dn {
@@ -2211,8 +2260,12 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
         need_bytes(p, pos, dlen)?
         let disk: storage.StorageDisk = storage.decode_disk_mrsd1(p[pos..pos + dlen], max_bytes)?
         pos += dlen
-        let _: u32 = storage.StorageNetwork.mount_disk(mut world.storage, move disk)
+        world.storage.disks.push(move disk)
         i += 1u64
+    }
+    if dn > 0u64 {
+        storage.StorageNetwork.rebuild_mount_order(mut world.storage)
+        storage.StorageNetwork.reconcile_view(mut world.storage)
     }
 
     // Common node columns
@@ -2361,7 +2414,13 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
         world.nodes.ext_last_rev.push(0u64)
         world.nodes.ext_sync_gen.push(0u32)
         world.nodes.ext_synced.push(false)
-        let _: u32 = storage.StorageNetwork.mount_external(mut world.storage, sid, prio, mode)
+        let assigned: u32 = storage.StorageNetwork.mount_external(mut world.storage, sid, prio, mode)
+        ensure_monotonic_mount_seq(
+            mut world.storage,
+            true,
+            world.storage.ext_sources.len() - 1u64,
+            assigned,
+        )
         i += 1u64
     }
 

@@ -78,8 +78,24 @@ pub fn skeleton_find_bone(skel: Skeleton, name_hash: u64) -> Option<u32> {
     .None
 }
 
+/// Linearly interpolates `a` to `b` at `u in [0.0, 1.0]` in `f64`, replacing non-finite
+/// endpoints or results with `fallback` and normalizing `-0.0` to `+0.0`.
+priv fn lerp_finite_f32(a: f32, b: f32, u: f64, fallback: f32) -> f32 {
+    let fa: f32 = finite_f32_or(a, fallback)
+    let fb: f32 = finite_f32_or(b, fallback)
+    if !(u > 0.0f64) {
+        return fa
+    }
+    if u >= 1.0f64 {
+        return fb
+    }
+    let fa64: f64 = fa.to_f64()
+    let r: f32 = (fa64 + (fb.to_f64() - fa64) * u).to_f32()
+    if std.f32.is_finite(r) { no_neg_zero(r) } else { fallback }
+}
+
 /// Allocates a `Pose` sized to `skel.bones.len()` and initialized to its bind transforms
-/// (`pos = [0, 0, 0]`, `rot = bind_rot`, `scale = bind_scale`).
+/// (`pos = [0, 0, 0]`, normalized `bind_rot`, and `bind_scale` with non-finite entries set to `1.0`).
 pub fn pose_bind(skel: Skeleton) -> Pose {
     let n: u64 = skel.bones.len()
     let pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
@@ -89,45 +105,33 @@ pub fn pose_bind(skel: Skeleton) -> Pose {
     while i < n {
         let b: BoneDef = skel.bones[i]
         pos.push([0.0f32, 0.0f32, 0.0f32])
-        rot.push(b.bind_rot)
-        scale.push([b.bind_scale.0, b.bind_scale.1, b.bind_scale.2])
+        rot.push(quat_norm(b.bind_rot))
+        scale.push([
+            finite_f32_or(b.bind_scale.0, 1.0f32),
+            finite_f32_or(b.bind_scale.1, 1.0f32),
+            finite_f32_or(b.bind_scale.2, 1.0f32),
+        ])
         i += 1u64
     }
     Pose { pos: pos, rot: rot, scale: scale }
 }
 
 /// Resets an existing `Pose` in place to `skel`'s bind transforms with zero heap allocations.
+/// Normalizes `bind_rot` (falling back to identity) and replaces non-finite `bind_scale` entries with `1.0`.
 pub fn pose_reset_bind(skel: Skeleton, mut out: Pose) {
     let n: u64 = min_u64(skel.bones.len(), pose_len(out))
     let i: u64 = 0u64
     while i < n {
         let b: BoneDef = skel.bones[i]
         out.pos[i] = [0.0f32, 0.0f32, 0.0f32]
-        out.rot[i] = b.bind_rot
-        out.scale[i] = [b.bind_scale.0, b.bind_scale.1, b.bind_scale.2]
+        out.rot[i] = quat_norm(b.bind_rot)
+        out.scale[i] = [
+            finite_f32_or(b.bind_scale.0, 1.0f32),
+            finite_f32_or(b.bind_scale.1, 1.0f32),
+            finite_f32_or(b.bind_scale.2, 1.0f32),
+        ]
         i += 1u64
     }
-}
-
-/// Returns `v` when finite, or `fallback` when `v` is `NaN` or infinite.
-priv fn finite_f32_or(v: f32, fallback: f32) -> f32 {
-    if std.f32.is_finite(v) { v } else { fallback }
-}
-
-/// Returns `true` when all 12 entries of `m` are finite.
-priv fn mat3x4_all_finite(m: Mat3x4) -> bool {
-    std.f32.is_finite(m.r0[0])
-        && std.f32.is_finite(m.r0[1])
-        && std.f32.is_finite(m.r0[2])
-        && std.f32.is_finite(m.r0[3])
-        && std.f32.is_finite(m.r1[0])
-        && std.f32.is_finite(m.r1[1])
-        && std.f32.is_finite(m.r1[2])
-        && std.f32.is_finite(m.r1[3])
-        && std.f32.is_finite(m.r2[0])
-        && std.f32.is_finite(m.r2[1])
-        && std.f32.is_finite(m.r2[2])
-        && std.f32.is_finite(m.r2[3])
 }
 
 /// Evaluates world/model-space skinning matrices for `skel` under `pose` into `out_mats`
@@ -139,9 +143,9 @@ priv fn mat3x4_all_finite(m: Mat3x4) -> bool {
 /// `parent` is negative or `>= i` (including self-links, cycles, and out-of-order parents)
 /// is treated as a root using its local matrix. Non-finite translation or pivot components
 /// default to `0.0`, non-finite scales default to `1.0`, quaternions are normalized (falling
-/// back to identity), and any matrix that overflows to non-finite is replaced with identity.
-/// Populate `pose` via `pose_bind` or `pose_reset_bind` when starting from `bind_rot` and
-/// `bind_scale`.
+/// back to identity), `-0.0` entries become `+0.0`, and any matrix that overflows to
+/// non-finite is replaced with identity. Populate `pose` via `pose_bind` or
+/// `pose_reset_bind` when starting from `bind_rot` and `bind_scale`.
 pub fn solve_world_palette(skel: Skeleton, pose: Pose, mut out_mats: [Mat3x4]) -> u32 {
     let count: u64 = min_u64(
         min_u64(skel.bones.len(), pose_len(pose)),
@@ -152,29 +156,27 @@ pub fn solve_world_palette(skel: Skeleton, pose: Pose, mut out_mats: [Mat3x4]) -
         let b: BoneDef = skel.bones[i]
         let t: [f32; 3] = pose.pos[i]
         let s: [f32; 3] = pose.scale[i]
-        let ox: f32 = finite_f32_or(t[0], 0.0f32)
-        let oy: f32 = finite_f32_or(t[1], 0.0f32)
-        let oz: f32 = finite_f32_or(t[2], 0.0f32)
+        let ox: f64 = finite_f32_or(t[0], 0.0f32).to_f64()
+        let oy: f64 = finite_f32_or(t[1], 0.0f32).to_f64()
+        let oz: f64 = finite_f32_or(t[2], 0.0f32).to_f64()
         let sx: f32 = finite_f32_or(s[0], 1.0f32)
         let sy: f32 = finite_f32_or(s[1], 1.0f32)
         let sz: f32 = finite_f32_or(s[2], 1.0f32)
         let rs: Mat3x4 = mat3x4_from_trs(0.0f32, 0.0f32, 0.0f32, pose.rot[i], sx, sy, sz)
-        let px: f32 = finite_f32_or(b.pivot_x, 0.0f32)
-        let py: f32 = finite_f32_or(b.pivot_y, 0.0f32)
-        let pz: f32 = finite_f32_or(b.pivot_z, 0.0f32)
-        let tx: f32 = px + ox - (rs.r0[0] * px + rs.r0[1] * py + rs.r0[2] * pz)
-        let ty: f32 = py + oy - (rs.r1[0] * px + rs.r1[1] * py + rs.r1[2] * pz)
-        let tz: f32 = pz + oz - (rs.r2[0] * px + rs.r2[1] * py + rs.r2[2] * pz)
-        let raw_local: Mat3x4 = Mat3x4 {
+        let px: f64 = finite_f32_or(b.pivot_x, 0.0f32).to_f64()
+        let py: f64 = finite_f32_or(b.pivot_y, 0.0f32).to_f64()
+        let pz: f64 = finite_f32_or(b.pivot_z, 0.0f32).to_f64()
+        let tx: f32 = (px + ox - (rs.r0[0].to_f64() * px + rs.r0[1].to_f64() * py + rs.r0[2].to_f64() * pz)).to_f32()
+        let ty: f32 = (py + oy - (rs.r1[0].to_f64() * px + rs.r1[1].to_f64() * py + rs.r1[2].to_f64() * pz)).to_f32()
+        let tz: f32 = (pz + oz - (rs.r2[0].to_f64() * px + rs.r2[1].to_f64() * py + rs.r2[2].to_f64() * pz)).to_f32()
+        let local: Mat3x4 = mat3x4_clean_or_identity(Mat3x4 {
             r0: [rs.r0[0], rs.r0[1], rs.r0[2], tx]
             r1: [rs.r1[0], rs.r1[1], rs.r1[2], ty]
             r2: [rs.r2[0], rs.r2[1], rs.r2[2], tz]
-        }
-        let local: Mat3x4 = if mat3x4_all_finite(raw_local) { raw_local } else { mat3x4_identity() }
+        })
         let parent: i16 = b.parent
         if parent >= 0i16 && parent.to_u64() < i {
-            let world: Mat3x4 = mat3x4_mul(out_mats[parent.to_u64()], local)
-            out_mats[i] = if mat3x4_all_finite(world) { world } else { mat3x4_identity() }
+            out_mats[i] = mat3x4_mul(out_mats[parent.to_u64()], local)
         } else {
             out_mats[i] = local
         }
@@ -184,10 +186,12 @@ pub fn solve_world_palette(skel: Skeleton, pose: Pose, mut out_mats: [Mat3x4]) -
 }
 
 /// Blends poses `a` (`alpha = 0`) and `b` (`alpha = 1`) into `out` in place with zero heap
-/// allocations, using linear interpolation for position/scale and shortest-arc `quat_slerp`
-/// for rotation. Clamps `alpha` to `[0.0, 1.0]`.
+/// allocations, using overflow-safe `f64` linear interpolation for position/scale and
+/// shortest-arc `quat_slerp` for rotation. Clamps `alpha` to `[0.0, 1.0]` (mapping `NaN`
+/// to `0.0`), defaults non-finite positions to `0.0` and scales to `1.0`, and maps `-0.0` to `+0.0`.
 pub fn blend_poses(a: Pose, b: Pose, alpha: f32, mut out: Pose) {
     let t: f32 = math.clamp01(alpha)
+    let u: f64 = t.to_f64()
     let count: u64 = min_u64(pose_len(a), min_u64(pose_len(b), pose_len(out)))
     let i: u64 = 0u64
     while i < count {
@@ -196,15 +200,15 @@ pub fn blend_poses(a: Pose, b: Pose, alpha: f32, mut out: Pose) {
         let sa: [f32; 3] = a.scale[i]
         let sb: [f32; 3] = b.scale[i]
         out.pos[i] = [
-            math.lerp(pa[0], pb[0], t),
-            math.lerp(pa[1], pb[1], t),
-            math.lerp(pa[2], pb[2], t),
+            lerp_finite_f32(pa[0], pb[0], u, 0.0f32),
+            lerp_finite_f32(pa[1], pb[1], u, 0.0f32),
+            lerp_finite_f32(pa[2], pb[2], u, 0.0f32),
         ]
         out.rot[i] = quat_slerp(a.rot[i], b.rot[i], t)
         out.scale[i] = [
-            math.lerp(sa[0], sb[0], t),
-            math.lerp(sa[1], sb[1], t),
-            math.lerp(sa[2], sb[2], t),
+            lerp_finite_f32(sa[0], sb[0], u, 1.0f32),
+            lerp_finite_f32(sa[1], sb[1], u, 1.0f32),
+            lerp_finite_f32(sa[2], sb[2], u, 1.0f32),
         ]
         i += 1u64
     }

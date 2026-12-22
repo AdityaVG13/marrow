@@ -1,0 +1,2409 @@
+namespace cli
+
+// Subcommand:
+//   marrow audit-mods --dir <label>=<path> [--dir ...] [--out <file>] [--json]
+//
+// Pure-Blood mod-directory auditor mirroring `tests/bench/audit_mods_dir.ts`.
+// Walks each configured directory read-only up to depth 32, parses `.jar`
+// archives strictly as untrusted static data through `zip` and `std.json`
+// without extracting or executing anything, caps inflated metadata entries at
+// 4 MiB, records `read_failed` warnings on corrupt or bomb archives instead of
+// failing, and never leaks absolute home-directory usernames in `source_ref`.
+
+/// Maximum recursive directory walk depth (root is depth `0`).
+pub const AUDIT_MODS_MAX_WALK_DEPTH: u32 = 32u32
+
+/// Maximum on-disk byte size read for a single `.jar` file (`512 MiB`).
+pub const AUDIT_MODS_MAX_JAR_BYTES: u64 = 536_870_912u64
+
+/// Maximum Central Directory entries accepted in one `.jar` archive.
+pub const AUDIT_MODS_MAX_ZIP_ENTRIES: u32 = 65534u32
+
+/// Maximum declared total uncompressed bytes accepted in one `.jar` (`1 GiB`).
+pub const AUDIT_MODS_MAX_TOTAL_UNCOMP: u64 = 1_073_741_824u64
+
+/// Maximum decompressed byte length for a single metadata entry (`4 MiB`).
+pub const AUDIT_MODS_MAX_META_BYTES: u64 = 4_194_304u64
+
+/// Maximum decompression expansion ratio permitted when reading metadata entries.
+pub const AUDIT_MODS_MAX_INFLATE_RATIO: u32 = 200u32
+
+/// Maximum `.jar` files collected per target directory.
+pub const AUDIT_MODS_MAX_JARS_PER_DIR: u64 = 16_384u64
+
+priv const AUDIT_MAX_MIXIN_CONFIGS: u64 = 256u64
+priv const AUDIT_MAX_WARNINGS: u64 = 64u64
+priv const AUDIT_MAX_MIXIN_ARRAY_ITEMS: u64 = 65_536u64
+
+/// One labeled `--dir <label>=<path>` audit target.
+pub struct AuditModsTarget {
+    /// Human-readable target label (the substring before `=`).
+    pub label: str,
+    /// Validated filesystem directory path (never emitted verbatim in JSON).
+    pub dir: str,
+    /// Portable, username-scrubbed reference emitted as `source_ref`.
+    pub source_ref: str,
+}
+
+/// Parsed CLI options for `marrow audit-mods`.
+pub struct AuditModsOptions {
+    /// Ordered list of `--dir <label>=<path>` targets to scan.
+    pub targets: Vec<AuditModsTarget>,
+    /// Optional validated destination path for writing the JSON report (empty if unset).
+    pub out_path: str,
+    /// Emit compact deterministic RFC 8259 JSON to stdout when `true`.
+    pub as_json: bool,
+    /// Print subcommand usage and exit `0` when `true`.
+    pub show_help: bool,
+}
+
+/// Aggregated file, byte, loader, and Mixin counters for one directory or the full run.
+@derive(Copy, Eq)
+pub struct AuditModsTotals {
+    /// Number of `.jar` files inspected (including ones with `read_failed` warnings).
+    pub active_jar_count: u64,
+    /// Number of `.jar.disabled` or `.disabled` files encountered.
+    pub disabled_jar_count: u64,
+    /// Total on-disk `.jar` bytes (saturating).
+    pub jar_bytes: u64,
+    /// Total declared uncompressed entry bytes across top-level JARs (saturating).
+    pub uncompressed_bytes: u64,
+    /// Total non-directory entries inside top-level JARs.
+    pub total_files: u64,
+    /// Total `.class` bytecode entries.
+    pub class_files: u64,
+    /// Total declared uncompressed bytes of `.class` entries.
+    pub class_bytes: u64,
+    /// Total `.json` entries.
+    pub json_files: u64,
+    /// Total declared uncompressed bytes of `.json` entries.
+    pub json_bytes: u64,
+    /// Count of JSON entries under `/recipe/` or `/recipes/`.
+    pub recipe_json_files: u64,
+    /// Count of JSON entries under `/lang/`.
+    pub lang_json_files: u64,
+    /// Count of JSON entries under `/models/`.
+    pub model_json_files: u64,
+    /// Count of `.png` and `.png.mcmeta` texture entries.
+    pub texture_files: u64,
+    /// Total declared uncompressed bytes of texture entries.
+    pub texture_bytes: u64,
+    /// Count of `.ogg` and `.wav` audio entries.
+    pub audio_files: u64,
+    /// Total declared uncompressed bytes of audio entries.
+    pub audio_bytes: u64,
+    /// Count of `.glsl`, `.vsh`, `.fsh`, `.gsh`, and `.csh` shader entries.
+    pub shader_files: u64,
+    /// Total declared uncompressed bytes of shader entries.
+    pub shader_bytes: u64,
+    /// Count of embedded `.dll`, `.so`, and `.dylib` native libraries.
+    pub native_libs: u64,
+    /// Total declared uncompressed bytes of embedded native libraries.
+    pub native_bytes: u64,
+    /// Count of nested `.jar` (Jar-in-Jar) entries.
+    pub nested_jars: u64,
+    /// Total declared uncompressed bytes of nested `.jar` entries.
+    pub nested_jar_bytes: u64,
+    /// Total distinct existing Mixin config JSON files across JARs.
+    pub mixin_config_count: u64,
+    /// Total Mixin classes declared across `mixins`, `client`, and `server` arrays.
+    pub mixin_class_count: u64,
+    /// Number of JARs declaring or shipping at least one Mixin config.
+    pub mods_with_mixins: u64,
+    /// Total `.accesswidener` entries.
+    pub access_wideners: u64,
+    /// Total `accesstransformer.cfg` and `_at.cfg` entries.
+    pub access_transformers: u64,
+    /// Total `*refmap.json` entries.
+    pub refmaps: u64,
+    /// Number of JARs containing `fabric.mod.json`.
+    pub fabric_mods: u64,
+    /// Number of JARs containing `META-INF/neoforge.mods.toml`.
+    pub neoforge_mods: u64,
+    /// Number of JARs containing `META-INF/mods.toml` or `mcmod.info`.
+    pub forge_mods: u64,
+    /// Number of JARs containing `quilt.mod.json`.
+    pub quilt_mods: u64,
+    /// Number of JARs with none of the four loader metadata markers.
+    pub unknown_mods: u64,
+    /// Number of JARs bundling Kotlin classes or `kotlin-*` nested JARs.
+    pub jars_bundling_kotlin: u64,
+    /// Number of JARs bundling `org/objectweb/asm/` classes or `asm-*.jar`.
+    pub jars_bundling_asm: u64,
+    /// Total warnings recorded across all JARs.
+    pub parse_warning_count: u64,
+}
+
+/// Audit summary for a single scanned `.jar` file.
+pub struct AuditModsJar {
+    /// Relative POSIX path of the `.jar` inside its target directory.
+    pub file: str,
+    /// Extracted mod identifier (empty when absent; serialized as JSON `null`).
+    pub mod_id: str,
+    /// Extracted mod version (empty when absent; serialized as JSON `null`).
+    pub mod_version: str,
+    /// Detected loader tag (for example `fabric`, `quilt`, `neoforge`, `forge`, `unknown`).
+    pub loader_format: str,
+    /// True when `fabric.mod.json` is present.
+    pub has_fabric: bool,
+    /// True when `META-INF/neoforge.mods.toml` is present.
+    pub has_neoforge: bool,
+    /// True when `META-INF/mods.toml` or `mcmod.info` is present.
+    pub has_forge: bool,
+    /// True when `quilt.mod.json` is present.
+    pub has_quilt: bool,
+    /// On-disk byte length of the `.jar` file.
+    pub jar_bytes: u64,
+    /// Sum of declared uncompressed sizes across top-level non-directory entries.
+    pub uncompressed_bytes: u64,
+    /// Count of top-level non-directory entries.
+    pub total_files: u64,
+    /// Count of `.class` entries.
+    pub class_files: u64,
+    /// Sum of uncompressed bytes of `.class` entries.
+    pub class_bytes: u64,
+    /// Count of `.json` entries.
+    pub json_files: u64,
+    /// Sum of uncompressed bytes of `.json` entries.
+    pub json_bytes: u64,
+    /// Count of JSON entries under `/recipe/` or `/recipes/`.
+    pub recipe_json_files: u64,
+    /// Count of JSON entries under `/lang/`.
+    pub lang_json_files: u64,
+    /// Count of JSON entries under `/models/`.
+    pub model_json_files: u64,
+    /// Count of `.png` and `.png.mcmeta` entries.
+    pub texture_files: u64,
+    /// Sum of uncompressed bytes of texture entries.
+    pub texture_bytes: u64,
+    /// Count of `.ogg` and `.wav` entries.
+    pub audio_files: u64,
+    /// Sum of uncompressed bytes of audio entries.
+    pub audio_bytes: u64,
+    /// Count of shader entries (`.glsl`, `.vsh`, `.fsh`, `.gsh`, `.csh`).
+    pub shader_files: u64,
+    /// Sum of uncompressed bytes of shader entries.
+    pub shader_bytes: u64,
+    /// Count of `.dll`, `.so`, and `.dylib` entries.
+    pub native_libs: u64,
+    /// Sum of uncompressed bytes of native library entries.
+    pub native_bytes: u64,
+    /// Count of nested `.jar` entries.
+    pub nested_jars: u64,
+    /// Sum of uncompressed bytes of nested `.jar` entries.
+    pub nested_jar_bytes: u64,
+    /// Sorted, deduplicated list of existing Mixin config paths inside the JAR.
+    pub mixin_configs: Vec<str>,
+    /// Mixin class entries listed under `mixins`.
+    pub mixin_common: u64,
+    /// Mixin class entries listed under `client`.
+    pub mixin_client: u64,
+    /// Mixin class entries listed under `server`.
+    pub mixin_server: u64,
+    /// Sum of `mixin_common + mixin_client + mixin_server`.
+    pub mixin_class_count: u64,
+    /// Count of `.accesswidener` entries.
+    pub access_wideners: u64,
+    /// Count of `accesstransformer.cfg` and `_at.cfg` entries.
+    pub access_transformers: u64,
+    /// Count of `*refmap.json` entries.
+    pub refmaps: u64,
+    /// True when Kotlin runtime classes or nested JARs are detected.
+    pub kotlin_runtime_bundled: bool,
+    /// True when ASM classes or nested JARs are detected.
+    pub asm_bundled: bool,
+    /// Bounded list of non-fatal warnings (including `read_failed:*`).
+    pub parse_warnings: Vec<str>,
+}
+
+/// Audit result for a single `--dir` target.
+pub struct AuditModsDirReport {
+    /// Target label supplied on the command line.
+    pub label: str,
+    /// Portable, username-scrubbed reference (never a raw absolute home path).
+    pub source_ref: str,
+    /// True when the target directory exists and is a real directory.
+    pub present: bool,
+    /// Aggregated totals across all `.jar` files found in this directory.
+    pub totals: AuditModsTotals,
+    /// Sorted per-JAR audit entries for this directory.
+    pub jars: Vec<AuditModsJar>,
+}
+
+/// Top-level report produced by `marrow audit-mods`.
+pub struct AuditModsReport {
+    /// True when the audit command finished cleanly.
+    pub ok: bool,
+    /// Per-directory audit results in argument order.
+    pub dirs: Vec<AuditModsDirReport>,
+    /// Combined totals summed across every entry in `dirs`.
+    pub totals: AuditModsTotals,
+}
+
+priv struct AmTomlInfo {
+    pub mod_id: str,
+    pub version: str,
+    pub mixins: Vec<str>,
+}
+
+priv struct AmManifestInfo {
+    pub mixins: Vec<str>,
+    pub impl_version: str,
+    pub is_library: bool,
+}
+
+priv struct AmMetaLimits {
+    pub max_entries: u32,
+    pub max_total_uncomp: u64,
+    pub max_meta_bytes: u64,
+    pub max_ratio: u32,
+}
+
+/// Returns a zero-initialized `AuditModsTotals`.
+pub fn audit_mods_empty_totals() -> AuditModsTotals {
+    AuditModsTotals {
+        active_jar_count: 0u64,
+        disabled_jar_count: 0u64,
+        jar_bytes: 0u64,
+        uncompressed_bytes: 0u64,
+        total_files: 0u64,
+        class_files: 0u64,
+        class_bytes: 0u64,
+        json_files: 0u64,
+        json_bytes: 0u64,
+        recipe_json_files: 0u64,
+        lang_json_files: 0u64,
+        model_json_files: 0u64,
+        texture_files: 0u64,
+        texture_bytes: 0u64,
+        audio_files: 0u64,
+        audio_bytes: 0u64,
+        shader_files: 0u64,
+        shader_bytes: 0u64,
+        native_libs: 0u64,
+        native_bytes: 0u64,
+        nested_jars: 0u64,
+        nested_jar_bytes: 0u64,
+        mixin_config_count: 0u64,
+        mixin_class_count: 0u64,
+        mods_with_mixins: 0u64,
+        access_wideners: 0u64,
+        access_transformers: 0u64,
+        refmaps: 0u64,
+        fabric_mods: 0u64,
+        neoforge_mods: 0u64,
+        forge_mods: 0u64,
+        quilt_mods: 0u64,
+        unknown_mods: 0u64,
+        jars_bundling_kotlin: 0u64,
+        jars_bundling_asm: 0u64,
+        parse_warning_count: 0u64,
+    }
+}
+
+priv fn am_empty_jar(file: str, jar_bytes: u64) -> AuditModsJar {
+    AuditModsJar {
+        file: file.clone(),
+        mod_id: "",
+        mod_version: "",
+        loader_format: "unknown",
+        has_fabric: false,
+        has_neoforge: false,
+        has_forge: false,
+        has_quilt: false,
+        jar_bytes: jar_bytes,
+        uncompressed_bytes: 0u64,
+        total_files: 0u64,
+        class_files: 0u64,
+        class_bytes: 0u64,
+        json_files: 0u64,
+        json_bytes: 0u64,
+        recipe_json_files: 0u64,
+        lang_json_files: 0u64,
+        model_json_files: 0u64,
+        texture_files: 0u64,
+        texture_bytes: 0u64,
+        audio_files: 0u64,
+        audio_bytes: 0u64,
+        shader_files: 0u64,
+        shader_bytes: 0u64,
+        native_libs: 0u64,
+        native_bytes: 0u64,
+        nested_jars: 0u64,
+        nested_jar_bytes: 0u64,
+        mixin_configs: Vec.new<str>(),
+        mixin_common: 0u64,
+        mixin_client: 0u64,
+        mixin_server: 0u64,
+        mixin_class_count: 0u64,
+        access_wideners: 0u64,
+        access_transformers: 0u64,
+        refmaps: 0u64,
+        kotlin_runtime_bundled: false,
+        asm_bundled: false,
+        parse_warnings: Vec.new<str>(),
+    }
+}
+
+priv fn am_sadd(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+/// Accumulates one `AuditModsJar` into `tot` using saturating arithmetic.
+pub fn audit_mods_add_jar_to_totals(mut tot: AuditModsTotals, j: AuditModsJar) {
+    tot.active_jar_count = am_sadd(tot.active_jar_count, 1u64)
+    tot.jar_bytes = am_sadd(tot.jar_bytes, j.jar_bytes)
+    tot.uncompressed_bytes = am_sadd(tot.uncompressed_bytes, j.uncompressed_bytes)
+    tot.total_files = am_sadd(tot.total_files, j.total_files)
+    tot.class_files = am_sadd(tot.class_files, j.class_files)
+    tot.class_bytes = am_sadd(tot.class_bytes, j.class_bytes)
+    tot.json_files = am_sadd(tot.json_files, j.json_files)
+    tot.json_bytes = am_sadd(tot.json_bytes, j.json_bytes)
+    tot.recipe_json_files = am_sadd(tot.recipe_json_files, j.recipe_json_files)
+    tot.lang_json_files = am_sadd(tot.lang_json_files, j.lang_json_files)
+    tot.model_json_files = am_sadd(tot.model_json_files, j.model_json_files)
+    tot.texture_files = am_sadd(tot.texture_files, j.texture_files)
+    tot.texture_bytes = am_sadd(tot.texture_bytes, j.texture_bytes)
+    tot.audio_files = am_sadd(tot.audio_files, j.audio_files)
+    tot.audio_bytes = am_sadd(tot.audio_bytes, j.audio_bytes)
+    tot.shader_files = am_sadd(tot.shader_files, j.shader_files)
+    tot.shader_bytes = am_sadd(tot.shader_bytes, j.shader_bytes)
+    tot.native_libs = am_sadd(tot.native_libs, j.native_libs)
+    tot.native_bytes = am_sadd(tot.native_bytes, j.native_bytes)
+    tot.nested_jars = am_sadd(tot.nested_jars, j.nested_jars)
+    tot.nested_jar_bytes = am_sadd(tot.nested_jar_bytes, j.nested_jar_bytes)
+    let mc: u64 = j.mixin_configs.len()
+    tot.mixin_config_count = am_sadd(tot.mixin_config_count, mc)
+    tot.mixin_class_count = am_sadd(tot.mixin_class_count, j.mixin_class_count)
+    if mc > 0u64 {
+        tot.mods_with_mixins = am_sadd(tot.mods_with_mixins, 1u64)
+    }
+    tot.access_wideners = am_sadd(tot.access_wideners, j.access_wideners)
+    tot.access_transformers = am_sadd(tot.access_transformers, j.access_transformers)
+    tot.refmaps = am_sadd(tot.refmaps, j.refmaps)
+    if j.has_fabric {
+        tot.fabric_mods = am_sadd(tot.fabric_mods, 1u64)
+    }
+    if j.has_neoforge {
+        tot.neoforge_mods = am_sadd(tot.neoforge_mods, 1u64)
+    }
+    if j.has_forge {
+        tot.forge_mods = am_sadd(tot.forge_mods, 1u64)
+    }
+    if j.has_quilt {
+        tot.quilt_mods = am_sadd(tot.quilt_mods, 1u64)
+    }
+    if !j.has_fabric && !j.has_neoforge && !j.has_forge && !j.has_quilt {
+        tot.unknown_mods = am_sadd(tot.unknown_mods, 1u64)
+    }
+    if j.kotlin_runtime_bundled {
+        tot.jars_bundling_kotlin = am_sadd(tot.jars_bundling_kotlin, 1u64)
+    }
+    if j.asm_bundled {
+        tot.jars_bundling_asm = am_sadd(tot.jars_bundling_asm, 1u64)
+    }
+    tot.parse_warning_count = am_sadd(tot.parse_warning_count, j.parse_warnings.len())
+}
+
+/// Adds `rhs` into `tot` using saturating arithmetic.
+pub fn audit_mods_add_totals(mut tot: AuditModsTotals, rhs: AuditModsTotals) {
+    tot.active_jar_count = am_sadd(tot.active_jar_count, rhs.active_jar_count)
+    tot.disabled_jar_count = am_sadd(tot.disabled_jar_count, rhs.disabled_jar_count)
+    tot.jar_bytes = am_sadd(tot.jar_bytes, rhs.jar_bytes)
+    tot.uncompressed_bytes = am_sadd(tot.uncompressed_bytes, rhs.uncompressed_bytes)
+    tot.total_files = am_sadd(tot.total_files, rhs.total_files)
+    tot.class_files = am_sadd(tot.class_files, rhs.class_files)
+    tot.class_bytes = am_sadd(tot.class_bytes, rhs.class_bytes)
+    tot.json_files = am_sadd(tot.json_files, rhs.json_files)
+    tot.json_bytes = am_sadd(tot.json_bytes, rhs.json_bytes)
+    tot.recipe_json_files = am_sadd(tot.recipe_json_files, rhs.recipe_json_files)
+    tot.lang_json_files = am_sadd(tot.lang_json_files, rhs.lang_json_files)
+    tot.model_json_files = am_sadd(tot.model_json_files, rhs.model_json_files)
+    tot.texture_files = am_sadd(tot.texture_files, rhs.texture_files)
+    tot.texture_bytes = am_sadd(tot.texture_bytes, rhs.texture_bytes)
+    tot.audio_files = am_sadd(tot.audio_files, rhs.audio_files)
+    tot.audio_bytes = am_sadd(tot.audio_bytes, rhs.audio_bytes)
+    tot.shader_files = am_sadd(tot.shader_files, rhs.shader_files)
+    tot.shader_bytes = am_sadd(tot.shader_bytes, rhs.shader_bytes)
+    tot.native_libs = am_sadd(tot.native_libs, rhs.native_libs)
+    tot.native_bytes = am_sadd(tot.native_bytes, rhs.native_bytes)
+    tot.nested_jars = am_sadd(tot.nested_jars, rhs.nested_jars)
+    tot.nested_jar_bytes = am_sadd(tot.nested_jar_bytes, rhs.nested_jar_bytes)
+    tot.mixin_config_count = am_sadd(tot.mixin_config_count, rhs.mixin_config_count)
+    tot.mixin_class_count = am_sadd(tot.mixin_class_count, rhs.mixin_class_count)
+    tot.mods_with_mixins = am_sadd(tot.mods_with_mixins, rhs.mods_with_mixins)
+    tot.access_wideners = am_sadd(tot.access_wideners, rhs.access_wideners)
+    tot.access_transformers = am_sadd(tot.access_transformers, rhs.access_transformers)
+    tot.refmaps = am_sadd(tot.refmaps, rhs.refmaps)
+    tot.fabric_mods = am_sadd(tot.fabric_mods, rhs.fabric_mods)
+    tot.neoforge_mods = am_sadd(tot.neoforge_mods, rhs.neoforge_mods)
+    tot.forge_mods = am_sadd(tot.forge_mods, rhs.forge_mods)
+    tot.quilt_mods = am_sadd(tot.quilt_mods, rhs.quilt_mods)
+    tot.unknown_mods = am_sadd(tot.unknown_mods, rhs.unknown_mods)
+    tot.jars_bundling_kotlin = am_sadd(tot.jars_bundling_kotlin, rhs.jars_bundling_kotlin)
+    tot.jars_bundling_asm = am_sadd(tot.jars_bundling_asm, rhs.jars_bundling_asm)
+    tot.parse_warning_count = am_sadd(tot.parse_warning_count, rhs.parse_warning_count)
+}
+
+// ---------------------------------------------------------------------------
+// Path, label, and source_ref safety helpers
+// ---------------------------------------------------------------------------
+
+priv fn am_is_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn am_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn am_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn am_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn am_is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn am_bytes_eq_str(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn am_bytes_eq_ci(a: [u8], lower_b: str) -> bool {
+    let bb: [u8] = lower_b
+    if a.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if am_is_ascii_lower_byte(a[i]) != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn am_starts_with_ci(a: [u8], lower_prefix: str) -> bool {
+    let pb: [u8] = lower_prefix
+    if pb.len() > a.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pb.len() {
+        if am_is_ascii_lower_byte(a[i]) != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn am_bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn am_to_posix_slashes(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '\\' {
+            b.push_byte('/')
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn am_is_safe_label(label: str) -> bool {
+    let n: u64 = label.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    if label.byte(0u64) == '-' {
+        return false
+    }
+    let has_non_space: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = label.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 || c == '/' || c == '\\' || c == ':' {
+            return false
+        }
+        if c != ' ' {
+            has_non_space = true
+        }
+        i += 1u64
+    }
+    has_non_space
+}
+
+priv fn am_is_abs_path(posix_path: str) -> bool {
+    let n: u64 = posix_path.len()
+    if n == 0u64 {
+        return false
+    }
+    if posix_path.byte(0u64) == '/' {
+        return true
+    }
+    n >= 3u64 && am_is_ascii_alpha(posix_path.byte(0u64)) && posix_path.byte(1u64) == ':' && posix_path.byte(2u64) == '/'
+}
+
+priv fn am_strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn am_strip_home_prefix(norm_path: str, norm_home: str) -> Option<str> {
+    if norm_home.len() == 0u64 || norm_path.len() < norm_home.len() {
+        return .None
+    }
+    let hp: [u8] = norm_home
+    let pp: [u8] = norm_path
+    let i: u64 = 0u64
+    while i < hp.len() {
+        if am_is_ascii_lower_byte(pp[i]) != am_is_ascii_lower_byte(hp[i]) {
+            return .None
+        }
+        i += 1u64
+    }
+    if norm_path.len() == norm_home.len() {
+        return .Some("~")
+    }
+    if norm_path.byte(norm_home.len()) == '/' {
+        let rest: str = norm_path[norm_home.len() + 1u64..norm_path.len()].clone()
+        if rest.len() == 0u64 {
+            return .Some("~")
+        }
+        let out: str = "~/"
+        out.push(rest)
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn am_is_home_root_path(posix_path: str) -> bool {
+    let p: str = am_strip_trailing_slashes(posix_path)
+    let raw: [u8] = p
+    // Matches `/home/<user>` or `/Users/<user>` (no further segment).
+    let rest_start: u64 = if am_starts_with_ci(raw, "/home/") {
+        6u64
+    } else if am_starts_with_ci(raw, "/users/") {
+        7u64
+    } else if raw.len() > 9u64
+        && am_is_ascii_alpha(raw[0u64])
+        && raw[1u64] == ':'
+        && am_starts_with_ci(raw[2u64..raw.len()], "/users/")
+    {
+        9u64
+    } else {
+        0u64
+    }
+    if rest_start == 0u64 || rest_start >= raw.len() {
+        return false
+    }
+    let i: u64 = rest_start
+    while i < raw.len() {
+        if raw[i] == '/' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Builds a portable, username-free `source_ref` for a `--dir` target.
+///
+/// When `label` is non-empty, returns `diag.scrub_secrets(label)` so the raw
+/// filesystem path is never exposed. When `label` is empty, rewrites any prefix
+/// matching `home` to `~`, scrubs standard home-directory and secret patterns,
+/// and falls back to the final path component (or `~` for a bare home root).
+pub fn format_audit_source_ref(label: str, path: str, home: str) -> str {
+    let trimmed_label: str = label.trim()
+    if trimmed_label.len() > 0u64 {
+        return diag.scrub_secrets(trimmed_label)
+    }
+    let norm_path: str = am_strip_trailing_slashes(am_to_posix_slashes(path.trim()))
+    if norm_path.len() == 0u64 {
+        return "."
+    }
+    let norm_home: str = am_strip_trailing_slashes(am_to_posix_slashes(home.trim()))
+    match am_strip_home_prefix(norm_path, norm_home) {
+        .Some(rel) => return diag.scrub_secrets(rel),
+        .None => (),
+    }
+    if am_is_home_root_path(norm_path) {
+        return "~"
+    }
+    let scrubbed: str = diag.scrub_secrets(norm_path)
+    if am_is_abs_path(scrubbed) {
+        let base: str = pbase(scrubbed)
+        if base.len() > 0u64 {
+            return base
+        }
+        return "."
+    }
+    scrubbed
+}
+
+priv fn am_find_eq(s: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '=' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn am_parse_dir_target(raw: str) -> Result<AuditModsTarget, str> {
+    let eq_idx: u64 = match am_find_eq(raw) {
+        .Some(idx) => idx,
+        .None => return .Err("invalid --dir '${diag.scrub_secrets(raw)}' (expected <label>=<path>)"),
+    }
+    let raw_label: str = raw[0u64..eq_idx].trim()
+    let raw_path: str = raw[eq_idx + 1u64..raw.len()].clone()
+    if !am_is_safe_label(raw_label) {
+        return .Err("invalid --dir label '${diag.scrub_secrets(raw_label)}' (must be non-empty, <= 128 chars, no '/', '\\\\', ':', control bytes, or leading '-')")
+    }
+    if !is_safe_launch_path(raw_path) {
+        return .Err("unsafe --dir path for label '${raw_label}'")
+    }
+    let source_ref: str = format_audit_source_ref(raw_label, raw_path, "")
+    .Ok(AuditModsTarget {
+        label: move raw_label,
+        dir: move raw_path,
+        source_ref: move source_ref,
+    })
+}
+
+/// Parses and validates `marrow audit-mods` arguments (`args[0]` is `"audit-mods"`).
+pub fn parse_audit_mods_args(args: Vec<str>) -> Result<AuditModsOptions, str> {
+    let targets: Vec<AuditModsTarget> = Vec.new<AuditModsTarget>()
+    let out_path: str = ""
+    let has_out: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(AuditModsOptions {
+                targets: Vec.new<AuditModsTarget>(),
+                out_path: "",
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --dir (expected <label>=<path>)")
+            }
+            i += 1u64
+            match am_parse_dir_target(args[i]) {
+                .Ok { value } => targets.push(move value),
+                .Err { error } => return .Err(move error),
+            }
+        } else if a == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --out")
+            }
+            i += 1u64
+            out_path = args[i].clone()
+            has_out = true
+        } else {
+            return .Err("unknown option '${diag.scrub_secrets(a)}' (run `marrow audit-mods --help`)")
+        }
+        i += 1u64
+    }
+
+    if targets.is_empty() {
+        return .Err("missing required option --dir <label>=<path>")
+    }
+    if has_out {
+        if !is_safe_launch_path(out_path) || am_is_sep(out_path.byte(out_path.len() - 1u64)) {
+            return .Err("unsafe --out path '${diag.scrub_secrets(out_path)}'")
+        }
+    }
+
+    .Ok(AuditModsOptions {
+        targets: move targets,
+        out_path: move out_path,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Untrusted metadata parsers (ZIP, JSONC -> std.json, TOML, MANIFEST.MF)
+// ---------------------------------------------------------------------------
+
+priv fn am_zip_err_tag(err: zip.ZipError) -> str {
+    match err {
+        .Truncated => "truncated",
+        .BadEocd => "bad_eocd",
+        .BadCentralDir => "bad_central_dir",
+        .BadLocalHeader => "bad_local_header",
+        .UnsupportedMethod => "unsupported_method",
+        .Zip64Unsupported => "zip64_unsupported",
+        .ZipBomb => "zip_bomb",
+        .UnsafePath => "unsafe_path",
+        .SymlinkRejected => "symlink_rejected",
+        .BadCrc => "bad_crc",
+        .TooManyEntries => "too_many_entries",
+        .DuplicateEntry => "duplicate_entry",
+        .BadName => "bad_name",
+        .CompressFailed => "compress_failed",
+    }
+}
+
+priv fn am_io_err_tag(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .IsDir => "is_dir",
+        .NotDir => "not_dir",
+        .Invalid => "too_large_or_invalid",
+        .TimedOut => "timed_out",
+        .UnexpectedEof => "unexpected_eof",
+        _ => "io",
+    }
+}
+
+priv fn am_push_warning(mut warnings: Vec<str>, msg: str) {
+    if warnings.len() < AUDIT_MAX_WARNINGS {
+        warnings.push(msg.clone())
+    }
+}
+
+priv fn am_push_unique_str(mut xs: Vec<str>, val: str, cap: u64) {
+    if val.len() == 0u64 || xs.len() >= cap {
+        return
+    }
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == val {
+            return
+        }
+        i += 1u64
+    }
+    xs.push(val.clone())
+}
+
+// Strips an optional UTF-8 BOM, line/block comments outside strings, and
+// trailing commas before `}` or `]` outside strings in O(N) time so strict
+// `std.json.Cursor` can parse real-world mod metadata without altering URLs.
+priv fn am_normalize_json_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let n: u64 = raw.len()
+    let start: u64 = if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+
+    let pass1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - start)
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = start
+    while i < n {
+        let c: u8 = raw[i]
+        if in_str {
+            pass1.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+            i += 1u64
+        } else if c == '"' {
+            in_str = true
+            pass1.push_byte(c)
+            i += 1u64
+        } else if c == '/' && i + 1u64 < n && raw[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && raw[i] != '\n' {
+                i += 1u64
+            }
+            if i < n {
+                pass1.push_byte('\n')
+                i += 1u64
+            }
+        } else if c == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            i += 2u64
+            let closed: bool = false
+            while i + 1u64 < n {
+                if raw[i] == '*' && raw[i + 1u64] == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                pass1.push_byte('/')
+                break
+            }
+            pass1.push_byte(' ')
+        } else {
+            pass1.push_byte(c)
+            i += 1u64
+        }
+    }
+
+    let s: [u8] = pass1.view_of()
+    let m: u64 = s.len()
+    let pass2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m)
+    in_str = false
+    escaped = false
+    let j: u64 = 0u64
+    while j < m {
+        let c: u8 = s[j]
+        if in_str {
+            pass2.push_byte(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_str = false
+            }
+            j += 1u64
+        } else if c == '"' {
+            in_str = true
+            pass2.push_byte(c)
+            j += 1u64
+        } else if c == ',' {
+            let k: u64 = j + 1u64
+            while k < m && am_is_ws(s[k]) {
+                k += 1u64
+            }
+            if !(k < m && (s[k] == '}' || s[k] == ']')) {
+                pass2.push_byte(',')
+            }
+            j += 1u64
+        } else {
+            pass2.push_byte(c)
+            j += 1u64
+        }
+    }
+    pass2
+}
+
+priv fn am_json_has_only_trailing_ws(raw: [u8], consumed_end: u64) -> bool {
+    let i: u64 = consumed_end
+    while i < raw.len() {
+        if !am_is_ws(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn am_json_opt_string(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .Some(fc) => {
+            if fc.kind()? == .Str {
+                fc.as_str()?
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+}
+
+priv fn am_json_collect_mixin_field(
+    obj: std.json.Cursor,
+    key: str,
+    allow_obj_config: bool,
+    allow_bare_str: bool,
+    mut out: Vec<str>,
+) fails { std.json.Bad } {
+    let fc: std.json.Cursor = match obj.opt_field(key)? {
+        .Some(c) => c,
+        .None => return,
+    }
+    let k: std.json.Kind = fc.kind()?
+    if allow_bare_str && k == .Str {
+        let s: str = fc.as_str()?.trim()
+        am_push_unique_str(mut out, s, AUDIT_MAX_MIXIN_CONFIGS)
+        return
+    }
+    if k != .Array {
+        return
+    }
+    let it: std.json.Cursor = fc
+    let steps: u64 = 0u64
+    let max_steps: u64 = AUDIT_MAX_MIXIN_CONFIGS * 4u64
+    while steps < max_steps {
+        match it.next_elem()? {
+            .None => break,
+            .Some(el) => {
+                let ek: std.json.Kind = el.kind()?
+                if ek == .Str {
+                    let s: str = el.as_str()?.trim()
+                    am_push_unique_str(mut out, s, AUDIT_MAX_MIXIN_CONFIGS)
+                } else if allow_obj_config && ek == .Object {
+                    let cfg: str = am_json_opt_string(el, "config")?.trim()
+                    am_push_unique_str(mut out, cfg, AUDIT_MAX_MIXIN_CONFIGS)
+                }
+            },
+        }
+        steps += 1u64
+    }
+}
+
+priv fn am_json_count_array(obj: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let fc: std.json.Cursor = match obj.opt_field(key)? {
+        .Some(c) => c,
+        .None => return 0u64,
+    }
+    if fc.kind()? != .Array {
+        return 0u64
+    }
+    let it: std.json.Cursor = fc
+    let count: u64 = 0u64
+    while count < AUDIT_MAX_MIXIN_ARRAY_ITEMS {
+        match it.next_elem()? {
+            .None => break,
+            .Some(_el) => {
+                count += 1u64
+            },
+        }
+    }
+    count
+}
+
+priv fn am_parse_fabric_json(
+    raw: [u8],
+    mut mod_id: str,
+    mut mod_version: str,
+    mut mixins: Vec<str>,
+) -> bool {
+    let norm: std.bytes.Bytes = am_normalize_json_bytes(raw)
+    let buf: [u8] = norm.view_of()
+    try {
+        let chk: std.json.Cursor = std.json.Cursor.new(buf)
+        let _raw_span: [u8] = chk.raw()?
+        let root: std.json.Cursor = std.json.Cursor.new(buf)
+        let skip_c: std.json.Cursor = std.json.Cursor.new(buf)
+        skip_c.skip_value()?
+        if !am_json_has_only_trailing_ws(buf, skip_c.offset()) {
+            return false
+        }
+        if root.kind()? != .Object {
+            return false
+        }
+        let id: str = am_json_opt_string(root, "id")?
+        if id.len() > 0u64 && mod_id.len() == 0u64 {
+            mod_id = move id
+        }
+        let ver: str = am_json_opt_string(root, "version")?
+        if ver.len() > 0u64 && mod_version.len() == 0u64 {
+            mod_version = move ver
+        }
+        am_json_collect_mixin_field(root, "mixins", true, false, mut mixins)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn am_parse_quilt_json(
+    raw: [u8],
+    mut mod_id: str,
+    mut mod_version: str,
+    mut mixins: Vec<str>,
+) -> bool {
+    let norm: std.bytes.Bytes = am_normalize_json_bytes(raw)
+    let buf: [u8] = norm.view_of()
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(buf)
+        let skip_c: std.json.Cursor = std.json.Cursor.new(buf)
+        skip_c.skip_value()?
+        if !am_json_has_only_trailing_ws(buf, skip_c.offset()) {
+            return false
+        }
+        if root.kind()? != .Object {
+            return false
+        }
+        match root.opt_field("quilt_loader")? {
+            .Some(ql) => {
+                if ql.kind()? == .Object {
+                    let id: str = am_json_opt_string(ql, "id")?
+                    if id.len() > 0u64 && mod_id.len() == 0u64 {
+                        mod_id = move id
+                    }
+                    let ver: str = am_json_opt_string(ql, "version")?
+                    if ver.len() > 0u64 && mod_version.len() == 0u64 {
+                        mod_version = move ver
+                    }
+                }
+            },
+            .None => (),
+        }
+        am_json_collect_mixin_field(root, "mixin", false, true, mut mixins)?
+        am_json_collect_mixin_field(root, "mixins", true, true, mut mixins)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn am_parse_mcmod_info(raw: [u8], mut mod_id: str, mut mod_version: str) -> bool {
+    let norm: std.bytes.Bytes = am_normalize_json_bytes(raw)
+    let buf: [u8] = norm.view_of()
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(buf)
+        let skip_c: std.json.Cursor = std.json.Cursor.new(buf)
+        skip_c.skip_value()?
+        if !am_json_has_only_trailing_ws(buf, skip_c.offset()) {
+            return false
+        }
+        let rk: std.json.Kind = root.kind()?
+        let arr_opt: Option<std.json.Cursor> = if rk == .Array {
+            .Some(root)
+        } else if rk == .Object {
+            match root.opt_field("modList")? {
+                .Some(ml) => if ml.kind()? == .Array { .Some(ml) } else { .None },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        match arr_opt {
+            .Some(arr) => {
+                let it: std.json.Cursor = arr
+                match it.next_elem()? {
+                    .Some(first) => {
+                        if first.kind()? == .Object {
+                            let id: str = am_json_opt_string(first, "modid")?
+                            if id.len() > 0u64 && mod_id.len() == 0u64 {
+                                mod_id = move id
+                            }
+                            let ver: str = am_json_opt_string(first, "version")?
+                            if ver.len() > 0u64 && mod_version.len() == 0u64 {
+                                mod_version = move ver
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn am_parse_mixin_config_json(
+    raw: [u8],
+    mut common: u64,
+    mut client: u64,
+    mut server: u64,
+) -> bool {
+    let norm: std.bytes.Bytes = am_normalize_json_bytes(raw)
+    let buf: [u8] = norm.view_of()
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(buf)
+        let skip_c: std.json.Cursor = std.json.Cursor.new(buf)
+        skip_c.skip_value()?
+        if !am_json_has_only_trailing_ws(buf, skip_c.offset()) {
+            return false
+        }
+        if root.kind()? != .Object {
+            return false
+        }
+        common = am_json_count_array(root, "mixins")?
+        client = am_json_count_array(root, "client")?
+        server = am_json_count_array(root, "server")?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn am_strip_toml_comment(line: str) -> str {
+    let in_dq: bool = false
+    let in_sq: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        if in_dq {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_dq = false
+            }
+        } else if in_sq {
+            if c == '\'' {
+                in_sq = false
+            }
+        } else if c == '"' {
+            in_dq = true
+        } else if c == '\'' {
+            in_sq = true
+        } else if c == '#' {
+            return line[0u64..i].trim()
+        }
+        i += 1u64
+    }
+    line.trim()
+}
+
+priv fn am_toml_quoted_value(line: str, want_key: str) -> Option<str> {
+    let eq: u64 = match am_find_eq(line) {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    let key: str = line[0u64..eq].trim()
+    if key != want_key {
+        return .None
+    }
+    let rhs: str = line[eq + 1u64..line.len()].trim()
+    if rhs.len() < 2u64 {
+        return .None
+    }
+    let q: u8 = rhs.byte(0u64)
+    if q != '"' && q != '\'' {
+        return .None
+    }
+    let i: u64 = 1u64
+    while i < rhs.len() {
+        let c: u8 = rhs.byte(i)
+        if q == '"' && c == '\\' && i + 1u64 < rhs.len() {
+            i += 2u64
+            continue
+        }
+        if c == q {
+            return .Some(rhs[1u64..i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn am_parse_toml_mods(text: str) -> AmTomlInfo {
+    let mod_id: str = ""
+    let version: str = ""
+    let mixins: Vec<str> = Vec.new<str>()
+    let in_mods: bool = false
+    let in_mixins: bool = false
+
+    let n: u64 = text.len()
+    let start: u64 = 0u64
+    while start <= n {
+        let end: u64 = start
+        while end < n && text.byte(end) != '\n' {
+            end += 1u64
+        }
+        let line: str = am_strip_toml_comment(text[start..end].clone())
+        if line.len() >= 2u64 && line.byte(0u64) == '[' && line.byte(1u64) == '[' {
+            let lb: [u8] = line
+            in_mods = am_bytes_eq_ci(lb, "[[mods]]")
+            in_mixins = am_bytes_eq_ci(lb, "[[mixins]]")
+        } else if line.len() >= 1u64 && line.byte(0u64) == '[' {
+            in_mods = false
+            in_mixins = false
+        } else if in_mods {
+            if mod_id.len() == 0u64 {
+                match am_toml_quoted_value(line, "modId") {
+                    .Some(v) => mod_id = move v,
+                    .None => (),
+                }
+            }
+            if version.len() == 0u64 {
+                match am_toml_quoted_value(line, "version") {
+                    .Some(v) => version = move v,
+                    .None => (),
+                }
+            }
+        } else if in_mixins {
+            match am_toml_quoted_value(line, "config") {
+                .Some(v) => am_push_unique_str(mut mixins, v.trim(), AUDIT_MAX_MIXIN_CONFIGS),
+                .None => (),
+            }
+        }
+        if end == n {
+            break
+        }
+        start = end + 1u64
+    }
+    AmTomlInfo {
+        mod_id: move mod_id,
+        version: move version,
+        mixins: move mixins,
+    }
+}
+
+priv fn am_unfold_manifest(text: str) -> str {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '\r' && i + 2u64 < n && raw[i + 1u64] == '\n' && raw[i + 2u64] == ' ' {
+            i += 3u64
+        } else if raw[i] == '\n' && i + 1u64 < n && raw[i + 1u64] == ' ' {
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn am_parse_manifest(text: str) -> AmManifestInfo {
+    let unfolded: str = am_unfold_manifest(text)
+    let mixins: Vec<str> = Vec.new<str>()
+    let impl_version: str = ""
+    let is_library: bool = false
+
+    let n: u64 = unfolded.len()
+    let start: u64 = 0u64
+    while start <= n {
+        let end: u64 = start
+        while end < n && unfolded.byte(end) != '\n' {
+            end += 1u64
+        }
+        let line: str = unfolded[start..end].trim()
+        let colon: u64 = 0u64
+        let found: bool = false
+        while colon < line.len() {
+            if line.byte(colon) == ':' {
+                found = true
+                break
+            }
+            colon += 1u64
+        }
+        if found && colon > 0u64 {
+            let k: str = line[0u64..colon].trim()
+            let v: str = line[colon + 1u64..line.len()].trim()
+            if k == "MixinConfigs" {
+                let ps: u64 = 0u64
+                while ps <= v.len() {
+                    let pe: u64 = ps
+                    while pe < v.len() && v.byte(pe) != ',' {
+                        pe += 1u64
+                    }
+                    let part: str = v[ps..pe].trim()
+                    am_push_unique_str(mut mixins, part, AUDIT_MAX_MIXIN_CONFIGS)
+                    if pe == v.len() {
+                        break
+                    }
+                    ps = pe + 1u64
+                }
+            } else if k == "Implementation-Version" && impl_version.len() == 0u64 {
+                impl_version = move v
+            } else if k == "FMLModType" && v == "LIBRARY" {
+                is_library = true
+            }
+        }
+        if end == n {
+            break
+        }
+        start = end + 1u64
+    }
+    AmManifestInfo {
+        mixins: move mixins,
+        impl_version: move impl_version,
+        is_library: is_library,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry classification and sorted HashDoS-free lookup
+// ---------------------------------------------------------------------------
+
+priv fn am_entry_basename(name: [u8]) -> [u8] from { name } {
+    let i: u64 = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name[i] == '/' {
+            return name[i + 1u64..name.len()]
+        }
+    }
+    name
+}
+
+priv fn am_is_heuristic_mixin(name: [u8]) -> bool {
+    if contains_ci(name, "refmap") {
+        return false
+    }
+    if ends_with_ci(name, ".mixins.json") || ends_with_ci(name, "-mixins.json") {
+        return true
+    }
+    if name.len() == 11u64 && am_bytes_eq_ci(name, "mixins.json") {
+        return true
+    }
+    if name.len() > 12u64 && am_starts_with_ci(name, "mixins.") && ends_with_ci(name, ".json") {
+        let i: u64 = 7u64
+        let mid_end: u64 = name.len() - 5u64
+        while i < mid_end {
+            if name[i] == '/' {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+priv fn am_is_asm_jar_base(base: [u8]) -> bool {
+    if base.len() < 5u64 || !am_starts_with_ci(base, "asm-") {
+        return false
+    }
+    if am_is_ascii_digit(base[4u64]) {
+        return true
+    }
+    let i: u64 = 4u64
+    let letters: u64 = 0u64
+    while i < base.len() && am_is_ascii_alpha(base[i]) {
+        i += 1u64
+        letters += 1u64
+    }
+    letters > 0u64 && i + 1u64 < base.len() && base[i] == '-' && am_is_ascii_digit(base[i + 1u64])
+}
+
+priv fn am_sift_down_entries(
+    raw: [u8],
+    entries: [zip.ZipEntry],
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = root
+        let name_swap: [u8] = zip.entry_name(raw, entries[order[swap_idx]])
+        let name_left: [u8] = zip.entry_name(raw, entries[order[left]])
+        if am_bytes_cmp(name_swap, name_left) < 0i32 {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end {
+            let ns2: [u8] = zip.entry_name(raw, entries[order[swap_idx]])
+            let name_right: [u8] = zip.entry_name(raw, entries[order[right]])
+            if am_bytes_cmp(ns2, name_right) < 0i32 {
+                swap_idx = right
+            }
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn am_build_sorted_entry_index(raw: [u8], entries: [zip.ZipEntry]) -> Vec<u64> {
+    let n: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if !entries[i].is_dir {
+            order.push(i)
+        }
+        i += 1u64
+    }
+    let m: u64 = order.len()
+    if m < 2u64 {
+        return order
+    }
+    let start: u64 = m / 2u64
+    loop {
+        start -= 1u64
+        am_sift_down_entries(raw, entries, mut order, start, m)
+        if start == 0u64 {
+            break
+        }
+    }
+    let end: u64 = m - 1u64
+    while end > 0u64 {
+        let tmp: u64 = order[end]
+        order[end] = order[0u64]
+        order[0u64] = tmp
+        am_sift_down_entries(raw, entries, mut order, 0u64, end)
+        end -= 1u64
+    }
+    order
+}
+
+priv fn am_bsearch_entry(raw: [u8], entries: [zip.ZipEntry], sorted: [u64], target: [u8]) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = sorted[mid]
+        let name: [u8] = zip.entry_name(raw, entries[idx])
+        let c: i32 = am_bytes_cmp(name, target)
+        if c == 0i32 {
+            return .Some(idx)
+        } else if c < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn am_read_meta_entry(
+    raw: [u8],
+    entry: zip.ZipEntry,
+    label: str,
+    limits: AmMetaLimits,
+    mut warnings: Vec<str>,
+) -> Option<Vec<u8>> {
+    try {
+        .Some(zip.read_entry(raw, entry, limits.max_meta_bytes, limits.max_ratio)?)
+    } catch {
+        e => {
+            am_push_warning(mut warnings, "read_failed:${am_zip_err_tag(e)}:${label}")
+            .None
+        },
+    }
+}
+
+priv fn am_audit_jar_bytes_with_limits(file: str, raw: [u8], limits: AmMetaLimits) -> AuditModsJar {
+    let out: AuditModsJar = am_empty_jar(file, raw.len())
+    let arch: zip.ZipArchive = try {
+        zip.open_zip(raw, limits.max_entries, limits.max_total_uncomp)?
+    } catch {
+        e => {
+            am_push_warning(mut out.parse_warnings, "read_failed:${am_zip_err_tag(e)}")
+            return out
+        },
+    }
+
+    let entries: [zip.ZipEntry] = arch.entries.view_of()
+    let fabric_idx: Option<u64> = .None
+    let quilt_idx: Option<u64> = .None
+    let neo_idx: Option<u64> = .None
+    let forge_idx: Option<u64> = .None
+    let legacy_idx: Option<u64> = .None
+    let mf_idx: Option<u64> = .None
+    let candidate_mixins: Vec<str> = Vec.new<str>()
+    let saw_unsafe_path: bool = false
+    let saw_symlink: bool = false
+
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: zip.ZipEntry = entries[i]
+        let name: [u8] = zip.entry_name(raw, e)
+        if !zip.is_safe_rel_path(name) && !saw_unsafe_path {
+            saw_unsafe_path = true
+            am_push_warning(mut out.parse_warnings, "unsafe_path_entry")
+        }
+        if e.is_symlink && !saw_symlink {
+            saw_symlink = true
+            am_push_warning(mut out.parse_warnings, "symlink_entry")
+        }
+        if e.is_dir {
+            i += 1u64
+            continue
+        }
+
+        out.total_files = am_sadd(out.total_files, 1u64)
+        out.uncompressed_bytes = am_sadd(out.uncompressed_bytes, e.uncomp_size)
+
+        if am_bytes_eq_str(name, "fabric.mod.json") && fabric_idx is .None {
+            fabric_idx = .Some(i)
+        } else if am_bytes_eq_str(name, "quilt.mod.json") && quilt_idx is .None {
+            quilt_idx = .Some(i)
+        } else if am_bytes_eq_str(name, "META-INF/neoforge.mods.toml") && neo_idx is .None {
+            neo_idx = .Some(i)
+        } else if am_bytes_eq_str(name, "META-INF/mods.toml") && forge_idx is .None {
+            forge_idx = .Some(i)
+        } else if am_bytes_eq_str(name, "mcmod.info") && legacy_idx is .None {
+            legacy_idx = .Some(i)
+        } else if am_bytes_eq_str(name, "META-INF/MANIFEST.MF") && mf_idx is .None {
+            mf_idx = .Some(i)
+        }
+
+        if ends_with_ci(name, ".class") {
+            out.class_files = am_sadd(out.class_files, 1u64)
+            out.class_bytes = am_sadd(out.class_bytes, e.uncomp_size)
+            if am_starts_with_ci(name, "kotlin/") || am_starts_with_ci(name, "kotlinx/") {
+                out.kotlin_runtime_bundled = true
+            }
+            if am_starts_with_ci(name, "org/objectweb/asm/") {
+                out.asm_bundled = true
+            }
+        } else if ends_with_ci(name, ".json") {
+            out.json_files = am_sadd(out.json_files, 1u64)
+            out.json_bytes = am_sadd(out.json_bytes, e.uncomp_size)
+            if contains_ci(name, "/recipe/") || contains_ci(name, "/recipes/") {
+                out.recipe_json_files = am_sadd(out.recipe_json_files, 1u64)
+            } else if contains_ci(name, "/lang/") {
+                out.lang_json_files = am_sadd(out.lang_json_files, 1u64)
+            } else if contains_ci(name, "/models/") {
+                out.model_json_files = am_sadd(out.model_json_files, 1u64)
+            }
+            if ends_with_ci(name, "refmap.json") || contains_ci(name, ".refmap.json") {
+                out.refmaps = am_sadd(out.refmaps, 1u64)
+            } else if am_is_heuristic_mixin(name) && zip.is_safe_rel_path(name) && !e.is_symlink {
+                am_push_unique_str(mut candidate_mixins, slice_to_str_lossy(name), AUDIT_MAX_MIXIN_CONFIGS)
+            }
+        } else if ends_with_ci(name, ".png") || ends_with_ci(name, ".png.mcmeta") {
+            out.texture_files = am_sadd(out.texture_files, 1u64)
+            out.texture_bytes = am_sadd(out.texture_bytes, e.uncomp_size)
+        } else if ends_with_ci(name, ".ogg") || ends_with_ci(name, ".wav") {
+            out.audio_files = am_sadd(out.audio_files, 1u64)
+            out.audio_bytes = am_sadd(out.audio_bytes, e.uncomp_size)
+        } else if ends_with_ci(name, ".glsl")
+            || ends_with_ci(name, ".vsh")
+            || ends_with_ci(name, ".fsh")
+            || ends_with_ci(name, ".gsh")
+            || ends_with_ci(name, ".csh")
+        {
+            out.shader_files = am_sadd(out.shader_files, 1u64)
+            out.shader_bytes = am_sadd(out.shader_bytes, e.uncomp_size)
+        } else if ends_with_ci(name, ".dll") || ends_with_ci(name, ".so") || ends_with_ci(name, ".dylib") {
+            out.native_libs = am_sadd(out.native_libs, 1u64)
+            out.native_bytes = am_sadd(out.native_bytes, e.uncomp_size)
+        } else if ends_with_ci(name, ".jar") {
+            out.nested_jars = am_sadd(out.nested_jars, 1u64)
+            out.nested_jar_bytes = am_sadd(out.nested_jar_bytes, e.uncomp_size)
+            let base: [u8] = am_entry_basename(name)
+            if am_starts_with_ci(base, "kotlin-stdlib")
+                || am_starts_with_ci(base, "kotlin-reflect")
+                || am_starts_with_ci(base, "kotlinx-")
+            {
+                out.kotlin_runtime_bundled = true
+            }
+            if am_is_asm_jar_base(base) {
+                out.asm_bundled = true
+            }
+        } else if ends_with_ci(name, ".accesswidener") {
+            out.access_wideners = am_sadd(out.access_wideners, 1u64)
+        } else if ends_with_ci(name, "accesstransformer.cfg") || ends_with_ci(name, "_at.cfg") {
+            out.access_transformers = am_sadd(out.access_transformers, 1u64)
+        }
+
+        i += 1u64
+    }
+
+    let has_forge_toml: bool = false
+    let has_forge_legacy: bool = false
+    let is_library: bool = false
+
+    match fabric_idx {
+        .Some(idx) => {
+            out.has_fabric = true
+            match am_read_meta_entry(raw, entries[idx], "fabric.mod.json", limits, mut out.parse_warnings) {
+                .Some(bytes) => {
+                    if !am_parse_fabric_json(bytes.view_of(), mut out.mod_id, mut out.mod_version, mut candidate_mixins) {
+                        am_push_warning(mut out.parse_warnings, "fabric_mod_json_parse_failed")
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    match quilt_idx {
+        .Some(idx) => {
+            out.has_quilt = true
+            match am_read_meta_entry(raw, entries[idx], "quilt.mod.json", limits, mut out.parse_warnings) {
+                .Some(bytes) => {
+                    if !am_parse_quilt_json(bytes.view_of(), mut out.mod_id, mut out.mod_version, mut candidate_mixins) {
+                        am_push_warning(mut out.parse_warnings, "quilt_mod_json_parse_failed")
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    match neo_idx {
+        .Some(idx) => {
+            out.has_neoforge = true
+            match am_read_meta_entry(raw, entries[idx], "META-INF/neoforge.mods.toml", limits, mut out.parse_warnings) {
+                .Some(bytes) => {
+                    let info: AmTomlInfo = am_parse_toml_mods(slice_to_str_lossy(bytes.view_of()))
+                    if out.mod_id.len() == 0u64 && info.mod_id.len() > 0u64 {
+                        out.mod_id = move info.mod_id
+                    }
+                    if out.mod_version.len() == 0u64 && info.version.len() > 0u64 {
+                        out.mod_version = move info.version
+                    }
+                    let mi: u64 = 0u64
+                    while mi < info.mixins.len() {
+                        am_push_unique_str(mut candidate_mixins, info.mixins[mi], AUDIT_MAX_MIXIN_CONFIGS)
+                        mi += 1u64
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    match forge_idx {
+        .Some(idx) => {
+            has_forge_toml = true
+            out.has_forge = true
+            match am_read_meta_entry(raw, entries[idx], "META-INF/mods.toml", limits, mut out.parse_warnings) {
+                .Some(bytes) => {
+                    let info: AmTomlInfo = am_parse_toml_mods(slice_to_str_lossy(bytes.view_of()))
+                    if out.mod_id.len() == 0u64 && info.mod_id.len() > 0u64 {
+                        out.mod_id = move info.mod_id
+                    }
+                    if out.mod_version.len() == 0u64 && info.version.len() > 0u64 {
+                        out.mod_version = move info.version
+                    }
+                    let mi: u64 = 0u64
+                    while mi < info.mixins.len() {
+                        am_push_unique_str(mut candidate_mixins, info.mixins[mi], AUDIT_MAX_MIXIN_CONFIGS)
+                        mi += 1u64
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    match legacy_idx {
+        .Some(idx) => {
+            has_forge_legacy = true
+            out.has_forge = true
+            match am_read_meta_entry(raw, entries[idx], "mcmod.info", limits, mut out.parse_warnings) {
+                .Some(bytes) => {
+                    if !am_parse_mcmod_info(bytes.view_of(), mut out.mod_id, mut out.mod_version) {
+                        am_push_warning(mut out.parse_warnings, "mcmod_info_parse_failed")
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    match mf_idx {
+        .Some(idx) => {
+            match am_read_meta_entry(raw, entries[idx], "META-INF/MANIFEST.MF", limits, mut out.parse_warnings) {
+                .Some(bytes) => {
+                    let mf: AmManifestInfo = am_parse_manifest(slice_to_str_lossy(bytes.view_of()))
+                    let mi: u64 = 0u64
+                    while mi < mf.mixins.len() {
+                        am_push_unique_str(mut candidate_mixins, mf.mixins[mi], AUDIT_MAX_MIXIN_CONFIGS)
+                        mi += 1u64
+                    }
+                    if out.mod_version == r"${file.jarVersion}" && mf.impl_version.len() > 0u64 {
+                        out.mod_version = move mf.impl_version
+                    }
+                    if mf.is_library {
+                        is_library = true
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    let fmt: str = ""
+    if out.has_fabric {
+        fmt.push("fabric")
+    }
+    if out.has_quilt {
+        if fmt.len() > 0u64 { fmt.push("+") }
+        fmt.push("quilt")
+    }
+    if out.has_neoforge {
+        if fmt.len() > 0u64 { fmt.push("+") }
+        fmt.push("neoforge")
+    }
+    if has_forge_toml && !out.has_neoforge {
+        if fmt.len() > 0u64 { fmt.push("+") }
+        fmt.push("forge")
+    }
+    if has_forge_legacy && fmt.len() == 0u64 {
+        fmt.push("forge_legacy")
+    }
+    if is_library && fmt.len() == 0u64 {
+        fmt.push("library")
+    }
+    if fmt.len() == 0u64 {
+        fmt = "unknown"
+    }
+    out.loader_format = move fmt
+
+    if !candidate_mixins.is_empty() {
+        candidate_mixins.sort()
+        let sorted_idx: Vec<u64> = am_build_sorted_entry_index(raw, entries)
+        let sorted_view: [u64] = sorted_idx.view_of()
+        let ci: u64 = 0u64
+        while ci < candidate_mixins.len() {
+            let cfg_name: str = candidate_mixins[ci].clone()
+            let cfg_bytes: [u8] = cfg_name
+            if !zip.is_safe_rel_path(cfg_bytes) {
+                ci += 1u64
+                continue
+            }
+            match am_bsearch_entry(raw, entries, sorted_view, cfg_bytes) {
+                .Some(eidx) => {
+                    out.mixin_configs.push(cfg_name.clone())
+                    match am_read_meta_entry(raw, entries[eidx], cfg_name, limits, mut out.parse_warnings) {
+                        .Some(bytes) => {
+                            let mc_common: u64 = 0u64
+                            let mc_client: u64 = 0u64
+                            let mc_server: u64 = 0u64
+                            if am_parse_mixin_config_json(bytes.view_of(), mut mc_common, mut mc_client, mut mc_server) {
+                                out.mixin_common = am_sadd(out.mixin_common, mc_common)
+                                out.mixin_client = am_sadd(out.mixin_client, mc_client)
+                                out.mixin_server = am_sadd(out.mixin_server, mc_server)
+                                out.mixin_class_count = am_sadd(
+                                    out.mixin_class_count,
+                                    am_sadd(mc_common, am_sadd(mc_client, mc_server)),
+                                )
+                            } else {
+                                am_push_warning(mut out.parse_warnings, "mixin_json_parse_failed:${cfg_name}")
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            ci += 1u64
+        }
+    }
+
+    out
+}
+
+/// Audits an in-memory `.jar` byte buffer using the default bounded safety limits.
+///
+/// Pure and capability-free: never touches the filesystem, never extracts payloads,
+/// and records `read_failed:*` warnings on corrupt or oversized archives.
+pub fn audit_mods_jar_bytes(file: str, raw: [u8]) -> AuditModsJar {
+    am_audit_jar_bytes_with_limits(
+        file,
+        raw,
+        AmMetaLimits {
+            max_entries: AUDIT_MODS_MAX_ZIP_ENTRIES,
+            max_total_uncomp: AUDIT_MODS_MAX_TOTAL_UNCOMP,
+            max_meta_bytes: AUDIT_MODS_MAX_META_BYTES,
+            max_ratio: AUDIT_MODS_MAX_INFLATE_RATIO,
+        },
+    )
+}
+
+/// Audits an in-memory `.jar` byte buffer with a custom per-metadata byte cap and ratio.
+pub fn audit_mods_jar_bytes_bounded(file: str, raw: [u8], max_meta_bytes: u64, max_ratio: u32) -> AuditModsJar {
+    am_audit_jar_bytes_with_limits(
+        file,
+        raw,
+        AmMetaLimits {
+            max_entries: AUDIT_MODS_MAX_ZIP_ENTRIES,
+            max_total_uncomp: AUDIT_MODS_MAX_TOTAL_UNCOMP,
+            max_meta_bytes: max_meta_bytes,
+            max_ratio: max_ratio,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Bounded read-only directory walker
+// ---------------------------------------------------------------------------
+
+priv fn am_walk_dir(
+    root: str,
+    rel_prefix: str,
+    depth: u32,
+    mut jar_rels: Vec<str>,
+    mut disabled: u64,
+    mut truncated: bool,
+) needs { std.sys.Fs } {
+    if depth > AUDIT_MODS_MAX_WALK_DEPTH {
+        return
+    }
+    let cur: str = if rel_prefix.len() == 0u64 { root.clone() } else { pjoin(root, rel_prefix) }
+    let names: Vec<str> = fs_list_sorted_names(cur)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i].clone()
+        if nm.len() == 0u64 || nm == "." || nm == ".." {
+            i += 1u64
+            continue
+        }
+        let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { pjoin(rel_prefix, nm) }
+        let full: str = pjoin(root, rel)
+        let kind: Option<std.sys.FileKind> = try {
+            let st: std.sys.Stat = std.sys.Fs.lstat(full)?
+            .Some(st.kind)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match kind {
+            .Some(k) => {
+                if k == std.sys.FileKind.Dir {
+                    if depth < AUDIT_MODS_MAX_WALK_DEPTH {
+                        am_walk_dir(root, rel, depth + 1u32, mut jar_rels, mut disabled, mut truncated)
+                    }
+                } else if k == std.sys.FileKind.File || k == std.sys.FileKind.Symlink {
+                    let nb: [u8] = nm
+                    if ends_with_ci(nb, ".jar") {
+                        if jar_rels.len() < AUDIT_MODS_MAX_JARS_PER_DIR {
+                            jar_rels.push(move rel)
+                        } else {
+                            truncated = true
+                        }
+                    } else if k == std.sys.FileKind.File
+                        && (ends_with_ci(nb, ".jar.disabled") || ends_with_ci(nb, ".disabled"))
+                    {
+                        disabled = am_sadd(disabled, 1u64)
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn am_audit_jar_file(root: str, rel: str) -> AuditModsJar needs { std.sys.Fs } {
+    let full: str = pjoin(root, rel)
+    let clean_rel: str = diag.scrub_secrets(am_to_posix_slashes(rel))
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(full)?
+    } catch {
+        e => {
+            let j: AuditModsJar = am_empty_jar(clean_rel, 0u64)
+            am_push_warning(mut j.parse_warnings, "read_failed:${am_io_err_tag(e.kind)}")
+            return j
+        },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        let j: AuditModsJar = am_empty_jar(clean_rel, 0u64)
+        am_push_warning(mut j.parse_warnings, "read_failed:symlink")
+        return j
+    }
+    if st.kind != std.sys.FileKind.File {
+        let j: AuditModsJar = am_empty_jar(clean_rel, 0u64)
+        am_push_warning(mut j.parse_warnings, "read_failed:not_regular_file")
+        return j
+    }
+    if st.len > AUDIT_MODS_MAX_JAR_BYTES {
+        let j: AuditModsJar = am_empty_jar(clean_rel, st.len)
+        am_push_warning(mut j.parse_warnings, "read_failed:too_large")
+        return j
+    }
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(full, AUDIT_MODS_MAX_JAR_BYTES)?
+    } catch {
+        e => {
+            let j: AuditModsJar = am_empty_jar(clean_rel, st.len)
+            am_push_warning(mut j.parse_warnings, "read_failed:${am_io_err_tag(e.kind)}")
+            return j
+        },
+    }
+    audit_mods_jar_bytes(clean_rel, data.view_of())
+}
+
+/// Scans a single `AuditModsTarget` directory read-only up to depth `32`.
+pub fn audit_mods_dir(target: AuditModsTarget) -> AuditModsDirReport needs { std.sys.Fs } {
+    if !fs_is_dir(target.dir) {
+        return AuditModsDirReport {
+            label: target.label.clone(),
+            source_ref: target.source_ref.clone(),
+            present: false,
+            totals: audit_mods_empty_totals(),
+            jars: Vec.new<AuditModsJar>(),
+        }
+    }
+    let jar_rels: Vec<str> = Vec.new<str>()
+    let disabled: u64 = 0u64
+    let truncated: bool = false
+    am_walk_dir(target.dir, "", 0u32, mut jar_rels, mut disabled, mut truncated)
+    jar_rels.sort()
+
+    let totals: AuditModsTotals = audit_mods_empty_totals()
+    totals.disabled_jar_count = disabled
+    let jars: Vec<AuditModsJar> = Vec.with_capacity<AuditModsJar>(jar_rels.len())
+    let i: u64 = 0u64
+    while i < jar_rels.len() {
+        let j: AuditModsJar = am_audit_jar_file(target.dir, jar_rels[i])
+        audit_mods_add_jar_to_totals(mut totals, j)
+        jars.push(move j)
+        i += 1u64
+    }
+    let _truncated: bool = truncated
+
+    AuditModsDirReport {
+        label: target.label.clone(),
+        source_ref: target.source_ref.clone(),
+        present: true,
+        totals: totals,
+        jars: move jars,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic RFC 8259 JSON and human table formatters
+// ---------------------------------------------------------------------------
+
+priv fn am_json_push_opt_str(mut jb: std.bytes.Bytes, s: str) {
+    if s.len() == 0u64 {
+        jb.push_str("null")
+    } else {
+        json_push_str(mut jb, s)
+    }
+}
+
+priv fn am_json_push_totals(mut jb: std.bytes.Bytes, t: AuditModsTotals) {
+    jb.push_str("{\"active_jar_count\":")
+    jb.push_u64(t.active_jar_count)
+    jb.push_str(",\"disabled_jar_count\":")
+    jb.push_u64(t.disabled_jar_count)
+    jb.push_str(",\"jar_bytes\":")
+    jb.push_u64(t.jar_bytes)
+    jb.push_str(",\"uncompressed_bytes\":")
+    jb.push_u64(t.uncompressed_bytes)
+    jb.push_str(",\"compression_ratio\":")
+    if t.jar_bytes > 0u64 {
+        let ratio: f64 = t.uncompressed_bytes.to_f64() / t.jar_bytes.to_f64()
+        json_push_f64(mut jb, ratio, 2u8)
+    } else {
+        jb.push_str("null")
+    }
+    jb.push_str(",\"total_files\":")
+    jb.push_u64(t.total_files)
+    jb.push_str(",\"class_files\":")
+    jb.push_u64(t.class_files)
+    jb.push_str(",\"class_bytes\":")
+    jb.push_u64(t.class_bytes)
+    jb.push_str(",\"json_files\":")
+    jb.push_u64(t.json_files)
+    jb.push_str(",\"json_bytes\":")
+    jb.push_u64(t.json_bytes)
+    jb.push_str(",\"recipe_json_files\":")
+    jb.push_u64(t.recipe_json_files)
+    jb.push_str(",\"lang_json_files\":")
+    jb.push_u64(t.lang_json_files)
+    jb.push_str(",\"model_json_files\":")
+    jb.push_u64(t.model_json_files)
+    jb.push_str(",\"texture_files\":")
+    jb.push_u64(t.texture_files)
+    jb.push_str(",\"texture_bytes\":")
+    jb.push_u64(t.texture_bytes)
+    jb.push_str(",\"audio_files\":")
+    jb.push_u64(t.audio_files)
+    jb.push_str(",\"audio_bytes\":")
+    jb.push_u64(t.audio_bytes)
+    jb.push_str(",\"shader_files\":")
+    jb.push_u64(t.shader_files)
+    jb.push_str(",\"shader_bytes\":")
+    jb.push_u64(t.shader_bytes)
+    jb.push_str(",\"native_libs\":")
+    jb.push_u64(t.native_libs)
+    jb.push_str(",\"native_bytes\":")
+    jb.push_u64(t.native_bytes)
+    jb.push_str(",\"nested_jars\":")
+    jb.push_u64(t.nested_jars)
+    jb.push_str(",\"nested_jar_bytes\":")
+    jb.push_u64(t.nested_jar_bytes)
+    jb.push_str(",\"mixin_config_count\":")
+    jb.push_u64(t.mixin_config_count)
+    jb.push_str(",\"mixin_class_count\":")
+    jb.push_u64(t.mixin_class_count)
+    jb.push_str(",\"mods_with_mixins\":")
+    jb.push_u64(t.mods_with_mixins)
+    jb.push_str(",\"access_wideners\":")
+    jb.push_u64(t.access_wideners)
+    jb.push_str(",\"access_transformers\":")
+    jb.push_u64(t.access_transformers)
+    jb.push_str(",\"refmaps\":")
+    jb.push_u64(t.refmaps)
+    jb.push_str(",\"fabric_mods\":")
+    jb.push_u64(t.fabric_mods)
+    jb.push_str(",\"neoforge_mods\":")
+    jb.push_u64(t.neoforge_mods)
+    jb.push_str(",\"forge_mods\":")
+    jb.push_u64(t.forge_mods)
+    jb.push_str(",\"quilt_mods\":")
+    jb.push_u64(t.quilt_mods)
+    jb.push_str(",\"unknown_mods\":")
+    jb.push_u64(t.unknown_mods)
+    jb.push_str(",\"jars_bundling_kotlin\":")
+    jb.push_u64(t.jars_bundling_kotlin)
+    jb.push_str(",\"jars_bundling_asm\":")
+    jb.push_u64(t.jars_bundling_asm)
+    jb.push_str(",\"parse_warning_count\":")
+    jb.push_u64(t.parse_warning_count)
+    jb.push_byte('}')
+}
+
+priv fn am_json_push_jar(mut jb: std.bytes.Bytes, j: AuditModsJar) {
+    jb.push_str("{\"file\":")
+    json_push_str(mut jb, j.file)
+    jb.push_str(",\"mod_id\":")
+    am_json_push_opt_str(mut jb, j.mod_id)
+    jb.push_str(",\"mod_version\":")
+    am_json_push_opt_str(mut jb, j.mod_version)
+    jb.push_str(",\"loader_format\":")
+    json_push_str(mut jb, j.loader_format)
+    jb.push_str(",\"jar_bytes\":")
+    jb.push_u64(j.jar_bytes)
+    jb.push_str(",\"uncompressed_bytes\":")
+    jb.push_u64(j.uncompressed_bytes)
+    jb.push_str(",\"total_files\":")
+    jb.push_u64(j.total_files)
+    jb.push_str(",\"class_files\":")
+    jb.push_u64(j.class_files)
+    jb.push_str(",\"class_bytes\":")
+    jb.push_u64(j.class_bytes)
+    jb.push_str(",\"json_files\":")
+    jb.push_u64(j.json_files)
+    jb.push_str(",\"json_bytes\":")
+    jb.push_u64(j.json_bytes)
+    jb.push_str(",\"recipe_json_files\":")
+    jb.push_u64(j.recipe_json_files)
+    jb.push_str(",\"lang_json_files\":")
+    jb.push_u64(j.lang_json_files)
+    jb.push_str(",\"model_json_files\":")
+    jb.push_u64(j.model_json_files)
+    jb.push_str(",\"texture_files\":")
+    jb.push_u64(j.texture_files)
+    jb.push_str(",\"texture_bytes\":")
+    jb.push_u64(j.texture_bytes)
+    jb.push_str(",\"audio_files\":")
+    jb.push_u64(j.audio_files)
+    jb.push_str(",\"audio_bytes\":")
+    jb.push_u64(j.audio_bytes)
+    jb.push_str(",\"shader_files\":")
+    jb.push_u64(j.shader_files)
+    jb.push_str(",\"shader_bytes\":")
+    jb.push_u64(j.shader_bytes)
+    jb.push_str(",\"native_libs\":")
+    jb.push_u64(j.native_libs)
+    jb.push_str(",\"native_bytes\":")
+    jb.push_u64(j.native_bytes)
+    jb.push_str(",\"nested_jars\":")
+    jb.push_u64(j.nested_jars)
+    jb.push_str(",\"nested_jar_bytes\":")
+    jb.push_u64(j.nested_jar_bytes)
+    jb.push_str(",\"mixin_config_count\":")
+    jb.push_u64(j.mixin_configs.len())
+    jb.push_str(",\"mixin_configs\":[")
+    let mi: u64 = 0u64
+    while mi < j.mixin_configs.len() {
+        if mi > 0u64 { jb.push_byte(',') }
+        json_push_str(mut jb, j.mixin_configs[mi])
+        mi += 1u64
+    }
+    jb.push_str("],\"mixin_class_count\":")
+    jb.push_u64(j.mixin_class_count)
+    jb.push_str(",\"mixin_breakdown\":{\"common\":")
+    jb.push_u64(j.mixin_common)
+    jb.push_str(",\"client\":")
+    jb.push_u64(j.mixin_client)
+    jb.push_str(",\"server\":")
+    jb.push_u64(j.mixin_server)
+    jb.push_str("},\"access_wideners\":")
+    jb.push_u64(j.access_wideners)
+    jb.push_str(",\"access_transformers\":")
+    jb.push_u64(j.access_transformers)
+    jb.push_str(",\"refmaps\":")
+    jb.push_u64(j.refmaps)
+    jb.push_str(",\"kotlin_runtime_bundled\":")
+    jb.push_str(if j.kotlin_runtime_bundled { "true" } else { "false" })
+    jb.push_str(",\"asm_bundled\":")
+    jb.push_str(if j.asm_bundled { "true" } else { "false" })
+    jb.push_str(",\"parse_warnings\":[")
+    let wi: u64 = 0u64
+    while wi < j.parse_warnings.len() {
+        if wi > 0u64 { jb.push_byte(',') }
+        json_push_str(mut jb, j.parse_warnings[wi])
+        wi += 1u64
+    }
+    jb.push_str("]}")
+}
+
+priv fn am_json_push_dir(mut jb: std.bytes.Bytes, d: AuditModsDirReport) {
+    jb.push_str("{\"label\":")
+    json_push_str(mut jb, d.label)
+    jb.push_str(",\"source_ref\":")
+    json_push_str(mut jb, d.source_ref)
+    jb.push_str(",\"present\":")
+    jb.push_str(if d.present { "true" } else { "false" })
+    jb.push_str(",\"totals\":")
+    am_json_push_totals(mut jb, d.totals)
+    jb.push_str(",\"jars\":[")
+    let ji: u64 = 0u64
+    while ji < d.jars.len() {
+        if ji > 0u64 { jb.push_byte(',') }
+        am_json_push_jar(mut jb, d.jars[ji])
+        ji += 1u64
+    }
+    jb.push_str("]}")
+}
+
+/// Formats `report` as compact deterministic RFC 8259 JSON (`ok`, `dirs`, `totals`).
+pub fn format_audit_mods_json(report: AuditModsReport) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + report.dirs.len() * 512u64)
+    jb.push_str("{\"ok\":")
+    jb.push_str(if report.ok { "true" } else { "false" })
+    jb.push_str(",\"dirs\":[")
+    let di: u64 = 0u64
+    while di < report.dirs.len() {
+        if di > 0u64 { jb.push_byte(',') }
+        am_json_push_dir(mut jb, report.dirs[di])
+        di += 1u64
+    }
+    jb.push_str("],\"totals\":")
+    am_json_push_totals(mut jb, report.totals)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+priv fn am_push_pad_right(mut b: std.bytes.Bytes, s: str, width: u64) {
+    b.push_str(s)
+    let n: u64 = s.len()
+    let pad: u64 = if n < width { width - n } else { 1u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        b.push_byte(' ')
+        i += 1u64
+    }
+}
+
+priv fn am_push_pad_left(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let n: u64 = s.len()
+    if n < width {
+        let i: u64 = 0u64
+        while i < width - n {
+            b.push_byte(' ')
+            i += 1u64
+        }
+    }
+    b.push_str(s)
+}
+
+priv fn am_fmt_bytes(n: u64) -> str {
+    if n < 1024u64 {
+        "${n} B"
+    } else if n < 1_048_576u64 {
+        "${fmt_f64_2(n.to_f64() / 1024.0f64)} KiB"
+    } else if n < 1_073_741_824u64 {
+        "${fmt_f64_2(n.to_f64() / 1_048_576.0f64)} MiB"
+    } else {
+        "${fmt_f64_2(n.to_f64() / 1_073_741_824.0f64)} GiB"
+    }
+}
+
+priv fn am_push_table_row(mut b: std.bytes.Bytes, label: str, status: str, t: AuditModsTotals, label_w: u64) {
+    am_push_pad_right(mut b, label, label_w)
+    am_push_pad_right(mut b, status, 9u64)
+    am_push_pad_left(mut b, fmt_u64(t.active_jar_count), 6u64)
+    b.push_str("  ")
+    am_push_pad_left(mut b, fmt_u64(t.nested_jars), 5u64)
+    b.push_str("  ")
+    am_push_pad_left(mut b, am_fmt_bytes(t.jar_bytes), 11u64)
+    b.push_str("  ")
+    am_push_pad_left(mut b, fmt_u64(t.mixin_config_count), 6u64)
+    b.push_str("  ")
+    let loaders: str = "F:${t.fabric_mods} N:${t.neoforge_mods} G:${t.forge_mods} Q:${t.quilt_mods}"
+    am_push_pad_right(mut b, loaders, 20u64)
+    am_push_pad_left(mut b, fmt_u64(t.parse_warning_count), 5u64)
+    b.push_byte('\n')
+}
+
+/// Formats `report` as a concise ASCII human-readable summary table.
+pub fn format_audit_mods_text(report: AuditModsReport) -> str {
+    let label_w: u64 = 16u64
+    let i: u64 = 0u64
+    while i < report.dirs.len() {
+        let len_plus: u64 = report.dirs[i].label.len() + 2u64
+        if len_plus > label_w {
+            label_w = len_plus
+        }
+        i += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + report.dirs.len() * 128u64)
+    b.push_str("marrow audit-mods\n")
+    am_push_pad_right(mut b, "label", label_w)
+    am_push_pad_right(mut b, "status", 9u64)
+    am_push_pad_left(mut b, "jars", 6u64)
+    b.push_str("  ")
+    am_push_pad_left(mut b, "jij", 5u64)
+    b.push_str("  ")
+    am_push_pad_left(mut b, "jar_bytes", 11u64)
+    b.push_str("  ")
+    am_push_pad_left(mut b, "mixins", 6u64)
+    b.push_str("  ")
+    am_push_pad_right(mut b, "loaders", 20u64)
+    am_push_pad_left(mut b, "warns", 5u64)
+    b.push_byte('\n')
+
+    let di: u64 = 0u64
+    while di < report.dirs.len() {
+        let status: str = if report.dirs[di].present { "ok" } else { "missing" }
+        am_push_table_row(mut b, report.dirs[di].label, status, report.dirs[di].totals, label_w)
+        di += 1u64
+    }
+    am_push_table_row(mut b, "TOTAL", "-", report.totals, label_w)
+    bytes_to_str_lossy(b)
+}
+
+// ---------------------------------------------------------------------------
+// Safe output writing and subcommand entry point
+// ---------------------------------------------------------------------------
+
+priv fn am_write_out_safe(out_path: str, json_text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let existing: Option<std.sys.FileKind> = try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(out_path)?
+        .Some(st.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match existing {
+        .Some(k) => {
+            if k == std.sys.FileKind.Dir {
+                return .Err("output path is a directory")
+            }
+            if k == std.sys.FileKind.Symlink {
+                return .Err("refusing to overwrite symlink output path")
+            }
+            if k != std.sys.FileKind.File {
+                return .Err("output path is not a regular file")
+            }
+        },
+        .None => (),
+    }
+    let parent: str = pparent(out_path)
+    if parent.len() > 0u64 && fs_exists(parent) && !fs_is_dir(parent) {
+        return .Err("output parent path is not a directory")
+    }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(json_text.len() + 1u64)
+    payload.push_str(json_text)
+    payload.push_byte('\n')
+    if !fs_write_bytes(out_path, payload.view_of()) {
+        return .Err("failed to write output file")
+    }
+    .Ok(())
+}
+
+priv fn am_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow audit-mods --dir <label>=<path> [--dir ...] [--out <file>] [--json]")
+    out_line("  --dir <label>=<path>  labeled mod directory to audit (repeatable, required)")
+    out_line("  --out <file>          write the RFC 8259 JSON report safely to <file>")
+    out_line("  --json                emit compact deterministic RFC 8259 JSON to stdout")
+    out_line("  -h, --help            show this help message")
+}
+
+priv fn cmd_audit_mods(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts: AuditModsOptions = match parse_audit_mods_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        am_print_usage()
+        return 0u8
+    }
+
+    let dirs: Vec<AuditModsDirReport> = Vec.with_capacity<AuditModsDirReport>(opts.targets.len())
+    let totals: AuditModsTotals = audit_mods_empty_totals()
+    let i: u64 = 0u64
+    while i < opts.targets.len() {
+        let rep: AuditModsDirReport = audit_mods_dir(opts.targets[i])
+        audit_mods_add_totals(mut totals, rep.totals)
+        dirs.push(move rep)
+        i += 1u64
+    }
+
+    let report: AuditModsReport = AuditModsReport {
+        ok: true,
+        dirs: move dirs,
+        totals: totals,
+    }
+
+    let need_json: bool = opts.as_json || opts.out_path.len() > 0u64
+    let json_text: str = if need_json { format_audit_mods_json(report) } else { "" }
+
+    if opts.out_path.len() > 0u64 {
+        match am_write_out_safe(opts.out_path, json_text) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                err_line("error: ${error} ('${diag.scrub_secrets(opts.out_path)}')")
+                return 1u8
+            },
+        }
+    }
+
+    if opts.as_json {
+        out_line(json_text)
+    } else {
+        out_str(format_audit_mods_text(report))
+        if opts.out_path.len() > 0u64 {
+            out_line("wrote: ${diag.scrub_secrets(opts.out_path)}")
+        }
+    }
+    0u8
+}

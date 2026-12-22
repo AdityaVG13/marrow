@@ -814,3 +814,690 @@ test "solve_world_palette zero heap allocations on 256+, cyclic, and NaN inputs"
     assert test_mat_is_finite(cyc_mats[0])
     assert test_mat_is_finite(cyc_mats[1])
 }
+
+priv const NEG_ZERO_BITS: u32 = 0x8000_0000u32
+priv const F32_MAX_VAL: f32 = 3.4028234663852886e38f32
+
+priv fn is_clean_f32(v: f32) -> bool {
+    std.f32.is_finite(v) && v.to_bits() != NEG_ZERO_BITS
+}
+
+priv fn is_unit_clean_quat(q: Quat) -> bool {
+    if !is_clean_f32(q.x) || !is_clean_f32(q.y) || !is_clean_f32(q.z) || !is_clean_f32(q.w) {
+        return false
+    }
+    let x: f64 = q.x.to_f64()
+    let y: f64 = q.y.to_f64()
+    let z: f64 = q.z.to_f64()
+    let w: f64 = q.w.to_f64()
+    let len: f64 = std.f64.sqrt(x * x + y * y + z * z + w * w)
+    std.f64.is_finite(len) && std.f64.abs(len - 1.0f64) <= 1.0e-5f64
+}
+
+priv fn is_exact_identity_quat(q: Quat) -> bool {
+    q.x.to_bits() == 0u32
+        && q.y.to_bits() == 0u32
+        && q.z.to_bits() == 0u32
+        && q.w.to_bits() == 0x3F80_0000u32
+}
+
+priv fn is_clean_v3(v: math.V3) -> bool {
+    is_clean_f32(v.x) && is_clean_f32(v.y) && is_clean_f32(v.z)
+}
+
+priv fn is_clean_arr3(a: [f32; 3]) -> bool {
+    is_clean_f32(a[0]) && is_clean_f32(a[1]) && is_clean_f32(a[2])
+}
+
+priv fn is_clean_mat3x4(m: Mat3x4) -> bool {
+    is_clean_f32(m.r0[0])
+        && is_clean_f32(m.r0[1])
+        && is_clean_f32(m.r0[2])
+        && is_clean_f32(m.r0[3])
+        && is_clean_f32(m.r1[0])
+        && is_clean_f32(m.r1[1])
+        && is_clean_f32(m.r1[2])
+        && is_clean_f32(m.r1[3])
+        && is_clean_f32(m.r2[0])
+        && is_clean_f32(m.r2[1])
+        && is_clean_f32(m.r2[2])
+        && is_clean_f32(m.r2[3])
+}
+
+test "quat norm mul slerp nlerp and axis-angle extreme scale, -0.0, and non-finite guards" {
+    let nan: f32 = std.f32.NAN
+    let inf: f32 = std.f32.INFINITY
+    let ninf: f32 = std.f32.NEG_INFINITY
+    let nz: f32 = -0.0f32
+    let sub: f32 = std.f32.from_bits(0x0000_0001u32)
+    let nsub: f32 = std.f32.from_bits(0x8000_0001u32)
+
+    // quat_norm avoids overflow at 1e25 / F32_MAX and underflow at 1e-30 / min subnormal.
+    let q_hi: Quat = quat_norm(Quat { x: 1.0e25f32, y: nz, z: 0.0f32, w: nz })
+    assert is_unit_clean_quat(q_hi) && approx(q_hi.x, 1.0f32, 1.0e-6f32)
+    let q_max: Quat = quat_norm(Quat { x: F32_MAX_VAL, y: F32_MAX_VAL, z: F32_MAX_VAL, w: F32_MAX_VAL })
+    assert is_unit_clean_quat(q_max) && approx(q_max.x, 0.5f32, 1.0e-6f32)
+    let q_lo: Quat = quat_norm(Quat { x: 0.0f32, y: 1.0e-30f32, z: nz, w: 0.0f32 })
+    assert is_unit_clean_quat(q_lo) && approx(q_lo.y, 1.0f32, 1.0e-6f32)
+    let q_lo2: Quat = quat_norm(Quat { x: 3.0e-30f32, y: 4.0e-30f32, z: 0.0f32, w: 0.0f32 })
+    assert is_unit_clean_quat(q_lo2) && approx(q_lo2.x, 0.6f32, 1.0e-6f32) && approx(q_lo2.y, 0.8f32, 1.0e-6f32)
+    let q_sub: Quat = quat_norm(Quat { x: 0.0f32, y: 0.0f32, z: sub, w: 0.0f32 })
+    assert is_unit_clean_quat(q_sub) && approx(q_sub.z, 1.0f32, 1.0e-6f32)
+
+    // Negative zero and underflowing negative component normalize to +0.0.
+    let q_nz: Quat = quat_norm(Quat { x: nz, y: nz, z: nz, w: 1.0f32 })
+    assert is_exact_identity_quat(q_nz)
+    let q_uf: Quat = quat_norm(Quat { x: nsub, y: 1.0e38f32, z: nz, w: nz })
+    assert is_unit_clean_quat(q_uf) && approx(q_uf.y, 1.0f32, 1.0e-6f32)
+
+    // Zero, -0.0, NaN, and Inf map to exact identity (0, 0, 0, 1).
+    assert is_exact_identity_quat(quat_norm(Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: nz }))
+    assert is_exact_identity_quat(quat_norm(Quat { x: nan, y: 0.0f32, z: 0.0f32, w: 1.0f32 }))
+    assert is_exact_identity_quat(quat_norm(Quat { x: 0.0f32, y: inf, z: 0.0f32, w: 1.0f32 }))
+    assert is_exact_identity_quat(quat_norm(Quat { x: 0.0f32, y: 0.0f32, z: ninf, w: 1.0f32 }))
+    assert is_exact_identity_quat(quat_norm(Quat { x: 1.0f32, y: 1.0f32, z: 1.0f32, w: nan }))
+
+    // quat_from_axis_angle handles 1e-30 axes, F32_MAX axes, -0.0, huge angles, and non-finite inputs.
+    let qa_lo: Quat = quat_from_axis_angle(math.v3(1.0e-30f32, 0.0f32, 0.0f32), math.HALF_PI)
+    assert is_unit_clean_quat(qa_lo)
+    assert approx_quat_same_rot(qa_lo, quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), math.HALF_PI), 1.0e-6f32)
+    let qa_nz: Quat = quat_from_axis_angle(math.v3(-1.0f32, -1.0f32, -1.0f32), 0.0f32)
+    assert is_exact_identity_quat(qa_nz)
+    let qa_huge: Quat = quat_from_axis_angle(math.v3(0.0f32, 1.0f32, 0.0f32), 1.0e30f32)
+    assert is_unit_clean_quat(qa_huge)
+    assert is_exact_identity_quat(quat_from_axis_angle(math.v3(nan, 1.0f32, 0.0f32), 1.0f32))
+    assert is_exact_identity_quat(quat_from_axis_angle(math.v3(1.0f32, 0.0f32, 0.0f32), inf))
+
+    // quat_from_euler_zyx cleans -0.0 and guards non-finite and huge angles.
+    assert is_exact_identity_quat(quat_from_euler_zyx(nz, nz, nz))
+    assert is_exact_identity_quat(quat_from_euler_zyx(nan, 0.0f32, 0.0f32))
+    assert is_exact_identity_quat(quat_from_euler_zyx(0.0f32, ninf, 0.0f32))
+    assert is_unit_clean_quat(quat_from_euler_zyx(1.0e30f32, -1.0e30f32, 1.0e20f32))
+
+    // quat_dot widens to f64 (avoids Inf - Inf = NaN) and normalizes -0.0.
+    let d_cancel: f32 = quat_dot(
+        Quat { x: 1.0e25f32, y: 1.0e25f32, z: 0.0f32, w: 0.0f32 },
+        Quat { x: 1.0e25f32, y: -1.0e25f32, z: 0.0f32, w: 0.0f32 },
+    )
+    assert d_cancel.to_bits() == 0u32
+    let d_nz: f32 = quat_dot(
+        Quat { x: nz, y: nz, z: nz, w: nz },
+        Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 },
+    )
+    assert d_nz.to_bits() == 0u32
+
+    // quat_mul avoids overflow/underflow, stays unit-length, and maps non-finite/zero to identity.
+    let qm_hi: Quat = quat_mul(
+        Quat { x: F32_MAX_VAL, y: 0.0f32, z: 0.0f32, w: 0.0f32 },
+        Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: F32_MAX_VAL },
+    )
+    assert is_unit_clean_quat(qm_hi) && approx(qm_hi.x, 1.0f32, 1.0e-6f32)
+    let qm_lo: Quat = quat_mul(
+        Quat { x: 0.0f32, y: 1.0e-30f32, z: 0.0f32, w: 0.0f32 },
+        Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0e-30f32 },
+    )
+    assert is_unit_clean_quat(qm_lo) && approx(qm_lo.y, 1.0f32, 1.0e-6f32)
+    let qm_sub: Quat = quat_mul(
+        Quat { x: 0.0f32, y: 0.0f32, z: sub, w: 0.0f32 },
+        Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: sub },
+    )
+    assert is_unit_clean_quat(qm_sub) && approx(qm_sub.z, 1.0f32, 1.0e-6f32)
+    assert is_exact_identity_quat(quat_mul(Quat { x: nan, y: 0.0f32, z: 0.0f32, w: 1.0f32 }, quat_identity()))
+    assert is_exact_identity_quat(quat_mul(quat_identity(), Quat { x: inf, y: 0.0f32, z: 0.0f32, w: 0.0f32 }))
+    assert is_exact_identity_quat(quat_mul(Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }, quat_identity()))
+
+    // quat_nlerp and quat_slerp handle exact antipodal, 1e-30, 1e38, and NaN/Inf t.
+    let qy180: Quat = Quat { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: 0.0f32 }
+    let qy180_neg: Quat = Quat { x: 0.0f32, y: -1.0f32, z: 0.0f32, w: 0.0f32 }
+    let nl_anti: Quat = quat_nlerp(qy180, qy180_neg, 0.5f32)
+    assert is_unit_clean_quat(nl_anti) && approx_quat_same_rot(nl_anti, qy180, 1.0e-6f32)
+    let nl_big: Quat = quat_nlerp(
+        Quat { x: 3.0e38f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 },
+        Quat { x: -3.0e38f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 },
+        0.0f32,
+    )
+    assert is_unit_clean_quat(nl_big) && approx(nl_big.x, 1.0f32, 1.0e-6f32)
+    let sl_anti_lo: Quat = quat_slerp(
+        Quat { x: 0.0f32, y: 1.0e-30f32, z: 0.0f32, w: 0.0f32 },
+        Quat { x: 0.0f32, y: -1.0e-30f32, z: 0.0f32, w: 0.0f32 },
+        0.5f32,
+    )
+    assert is_unit_clean_quat(sl_anti_lo) && approx_quat_same_rot(sl_anti_lo, qy180, 1.0e-6f32)
+    assert is_unit_clean_quat(quat_slerp(Quat { x: nan, y: 0.0f32, z: 0.0f32, w: 1.0f32 }, qy180, 0.5f32))
+    assert is_unit_clean_quat(quat_slerp(qy180, Quat { x: inf, y: 0.0f32, z: 0.0f32, w: 0.0f32 }, nan))
+    assert is_unit_clean_quat(quat_slerp(qy180, quat_identity(), inf))
+    assert is_unit_clean_quat(quat_slerp(qy180, quat_identity(), ninf))
+
+    // quat_rotate_vec and mat3x4 helpers sanitize non-finite, overflow, and -0.0.
+    assert is_clean_v3(quat_rotate_vec(qy180, math.v3(2.5e38f32, 0.0f32, 0.0f32)))
+    assert is_clean_v3(quat_rotate_vec(qy180, math.v3(nan, inf, nz)))
+    let m_trs: Mat3x4 = mat3x4_from_trs(nan, inf, nz, Quat { x: nan, y: 0.0f32, z: 0.0f32, w: 1.0f32 }, F32_MAX_VAL, nan, -1.0f32)
+    assert is_clean_mat3x4(m_trs)
+    assert approx(m_trs.r0[0], F32_MAX_VAL, 1.0e32f32)
+    assert approx(m_trs.r1[1], 1.0f32, 1.0e-6f32)
+    assert approx(m_trs.r2[2], -1.0f32, 1.0e-6f32)
+    let m_ov: Mat3x4 = mat3x4_mul(
+        mat3x4_from_trs(0.0f32, 0.0f32, 0.0f32, quat_identity(), 1.0e30f32, 1.0e30f32, 1.0e30f32),
+        mat3x4_from_trs(0.0f32, 0.0f32, 0.0f32, quat_identity(), 1.0e30f32, 1.0e30f32, 1.0e30f32),
+    )
+    assert is_clean_mat3x4(m_ov) && approx(m_ov.r0[0], 1.0f32, 1.0e-6f32)
+    let m_bad: Mat3x4 = Mat3x4 {
+        r0: [nan, nz, 0.0f32, 0.0f32]
+        r1: [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+        r2: [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    }
+    assert is_clean_mat3x4(mat3x4_mul(m_bad, mat3x4_identity()))
+    assert is_clean_v3(mat3x4_transform_point(m_bad, math.v3(1.0f32, 2.0f32, 3.0f32)))
+    let raw_ubo: [u8; 48] = [0xFFu8; 48]
+    mat3x4_write_le(m_bad, mut raw_ubo, 0u64)
+    assert read_f32_le(raw_ubo, 0u64).to_bits() == 0x3F80_0000u32
+    assert read_f32_le(raw_ubo, 4u64).to_bits() == 0u32
+}
+
+test "anim rig and clip sanitize bind poses, unsorted keyframes, lerp overflow, and clocks" {
+    let nan: f32 = std.f32.NAN
+    let inf: f32 = std.f32.INFINITY
+    let nz: f32 = -0.0f32
+
+    // pose_bind / pose_reset_bind sanitize bind_rot and bind_scale.
+    let bones: Vec<BoneDef> = Vec.new<BoneDef>()
+    bones.push(BoneDef {
+        name_hash: hash_name("root")
+        parent: -1i16
+        pivot_x: 2.0e38f32
+        pivot_y: 0.0f32
+        pivot_z: 0.0f32
+        bind_rot: Quat { x: nan, y: inf, z: nz, w: 0.0f32 }
+        bind_scale: (nan, inf, nz)
+    })
+    bones.push(BoneDef {
+        name_hash: hash_name("child")
+        parent: 0i16
+        pivot_x: 0.0f32
+        pivot_y: 0.0f32
+        pivot_z: 0.0f32
+        bind_rot: Quat { x: 0.0f32, y: 1.0e-30f32, z: 0.0f32, w: 0.0f32 }
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    let skel: Skeleton = Skeleton { bones: move bones }
+    let pose: Pose = pose_bind(skel)
+    assert is_exact_identity_quat(pose.rot[0])
+    assert is_clean_arr3(pose.scale[0])
+    assert approx_arr3(pose.scale[0], [1.0f32, 1.0f32, 0.0f32], 1.0e-6f32)
+    assert is_unit_clean_quat(pose.rot[1]) && approx(pose.rot[1].y, 1.0f32, 1.0e-6f32)
+
+    // solve_world_palette handles px + ox - sx * px cancellation in f64 without NaN.
+    pose.pos[0] = [2.0e38f32, 0.0f32, 0.0f32]
+    pose.scale[0] = [2.0f32, 1.0f32, 1.0f32]
+    let mats: [Mat3x4; 2] = [mat3x4_identity(); 2]
+    assert solve_world_palette(skel, pose, mut mats) == 2u32
+    assert is_clean_mat3x4(mats[0])
+    assert mats[0].r0[3].to_bits() == 0u32
+
+    // blend_poses resists -3e38..3e38 overflow at t = 0.0, 0.5, 1.0, and NaN/Inf alpha.
+    let pa: Pose = pose_bind(skel)
+    let pb: Pose = pose_bind(skel)
+    let pout: Pose = pose_bind(skel)
+    pa.pos[0] = [-3.0e38f32, nan, inf]
+    pb.pos[0] = [3.0e38f32, 10.0f32, -4.0f32]
+    pa.scale[0] = [-3.0e38f32, nan, nz]
+    pb.scale[0] = [3.0e38f32, 5.0f32, inf]
+    blend_poses(pa, pb, 0.0f32, mut pout)
+    assert is_clean_arr3(pout.pos[0]) && approx(pout.pos[0][0], -3.0e38f32, 1.0e32f32)
+    blend_poses(pa, pb, 0.5f32, mut pout)
+    assert is_clean_arr3(pout.pos[0]) && pout.pos[0][0].to_bits() == 0u32
+    assert approx(pout.pos[0][1], 5.0f32, 1.0e-5f32)
+    assert is_clean_arr3(pout.scale[0]) && pout.scale[0][0].to_bits() == 0u32
+    assert approx(pout.scale[0][1], 3.0f32, 1.0e-5f32)
+    blend_poses(pa, pb, nan, mut pout)
+    assert is_clean_arr3(pout.pos[0]) && approx(pout.pos[0][0], -3.0e38f32, 1.0e32f32)
+    blend_poses(pa, pb, inf, mut pout)
+    assert is_clean_arr3(pout.pos[0]) && approx(pout.pos[0][0], 3.0e38f32, 1.0e32f32)
+
+    // Unsorted keyframes with non-finite times and values match stably sorted finite evaluation.
+    let arm: Skeleton = make_arm_skeleton()
+    let k_uns: Vec<Keyframe> = Vec.new<Keyframe>()
+    // Track 0 (shoulder pos): unsorted Linear + NaN/Inf timestamps + non-finite value.
+    k_uns.push(Keyframe { time_s: 2.0f32, x: 20.0f32, y: inf, z: nz, interp: InterpMode.Linear })
+    k_uns.push(Keyframe { time_s: nan, x: 999.0f32, y: 999.0f32, z: 999.0f32, interp: InterpMode.Step })
+    k_uns.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    k_uns.push(Keyframe { time_s: inf, x: -999.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Step })
+    k_uns.push(Keyframe { time_s: 1.0f32, x: 10.0f32, y: 4.0f32, z: nan, interp: InterpMode.Linear })
+    // Track 1 (elbow pos): unsorted CatmullRom [0, 0, 1, 0] at t=[0, 1, 2, 3].
+    k_uns.push(Keyframe { time_s: 3.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    k_uns.push(Keyframe { time_s: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    k_uns.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    k_uns.push(Keyframe { time_s: 2.0f32, x: 1.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    // Track 2 (hand pos): CatmullRom overshoot past F32_MAX stays finite.
+    k_uns.push(Keyframe { time_s: 0.0f32, x: -3.4e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    k_uns.push(Keyframe { time_s: 1.0f32, x: 3.4e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    k_uns.push(Keyframe { time_s: 2.0f32, x: 3.4e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    k_uns.push(Keyframe { time_s: 3.0f32, x: -3.4e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.CatmullRom })
+    // Track 3 (hand scale): all non-finite timestamps -> ignored, keeps bind scale [1, 1, 1].
+    k_uns.push(Keyframe { time_s: nan, x: 99.0f32, y: 99.0f32, z: 99.0f32, interp: InterpMode.Step })
+    k_uns.push(Keyframe { time_s: -inf, x: 88.0f32, y: 88.0f32, z: 88.0f32, interp: InterpMode.Step })
+    // Track 4 (elbow scale): non-finite scale values fall back to 1.0.
+    k_uns.push(Keyframe { time_s: 0.0f32, x: nan, y: inf, z: 2.0f32, interp: InterpMode.Step })
+    let trs: Vec<Track> = Vec.new<Track>()
+    trs.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Position, kf_off: 0u32, kf_len: 5u32 })
+    trs.push(Track { bone_hash: hash_name("elbow"), kind: ChannelKind.Position, kf_off: 5u32, kf_len: 4u32 })
+    trs.push(Track { bone_hash: hash_name("hand"), kind: ChannelKind.Position, kf_off: 9u32, kf_len: 4u32 })
+    trs.push(Track { bone_hash: hash_name("hand"), kind: ChannelKind.Scale, kf_off: 13u32, kf_len: 2u32 })
+    trs.push(Track { bone_hash: hash_name("elbow"), kind: ChannelKind.Scale, kf_off: 15u32, kf_len: 1u32 })
+    let clip: AnimClip = AnimClip {
+        name_hash: hash_name("unsorted")
+        length_s: 3.0f32
+        loop_mode: LoopMode.Hold
+        tracks: move trs
+        keyframes: move k_uns
+    }
+    let out: Pose = pose_bind(arm)
+    sample_clip(arm, clip, 0.5f32, mut out)
+    assert is_clean_arr3(out.pos[0])
+    assert approx(out.pos[0][0], 5.0f32, 1.0e-5f32)
+    assert approx(out.pos[0][1], 2.0f32, 1.0e-5f32)
+    assert out.pos[0][2].to_bits() == 0u32
+    assert approx_arr3(out.scale[2], [1.0f32, 1.0f32, 1.0f32], 1.0e-6f32)
+    assert approx_arr3(out.scale[1], [1.0f32, 1.0f32, 2.0f32], 1.0e-6f32)
+    sample_clip(arm, clip, 1.5f32, mut out)
+    assert approx(out.pos[1][0], 0.5625f32, 1.0e-5f32)
+    assert is_clean_arr3(out.pos[2])
+    assert approx(out.pos[2][0], 3.4e38f32, 1.0e32f32)
+
+    // Tiny positive timestamp span (1e-30) interpolates cleanly in f64.
+    let k_tiny: Vec<Keyframe> = Vec.new<Keyframe>()
+    k_tiny.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    k_tiny.push(Keyframe { time_s: 1.0e-30f32, x: 10.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    let t_tiny: Vec<Track> = Vec.new<Track>()
+    t_tiny.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Position, kf_off: 0u32, kf_len: 2u32 })
+    let c_tiny: AnimClip = AnimClip {
+        name_hash: hash_name("tiny")
+        length_s: 1.0e-30f32
+        loop_mode: LoopMode.Hold
+        tracks: move t_tiny
+        keyframes: move k_tiny
+    }
+    sample_clip(arm, c_tiny, 5.0e-31f32, mut out)
+    assert approx(out.pos[0][0], 5.0f32, 1.0e-4f32)
+
+    // Unsorted duplicate timestamps match stable-sort ordering, and sample_player resists -3e38..3e38 lerp overflow.
+    let k_dup: Vec<Keyframe> = Vec.new<Keyframe>()
+    k_dup.push(Keyframe { time_s: 1.0f32, x: 3.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    k_dup.push(Keyframe { time_s: 0.0f32, x: 1.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    k_dup.push(Keyframe { time_s: 0.0f32, x: 2.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    let t_dup: Vec<Track> = Vec.new<Track>()
+    t_dup.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Position, kf_off: 0u32, kf_len: 3u32 })
+    let c_dup: AnimClip = AnimClip {
+        name_hash: hash_name("dup")
+        length_s: 1.0f32
+        loop_mode: LoopMode.Hold
+        tracks: move t_dup
+        keyframes: move k_dup
+    }
+    sample_clip(arm, c_dup, 0.0f32, mut out)
+    assert approx(out.pos[0][0], 1.0f32, 1.0e-6f32)
+    sample_clip(arm, c_dup, 0.5f32, mut out)
+    assert approx(out.pos[0][0], 2.5f32, 1.0e-5f32)
+
+    let k_lo: Vec<Keyframe> = Vec.new<Keyframe>()
+    k_lo.push(Keyframe { time_s: 0.0f32, x: -3.0e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Step })
+    let t_lo: Vec<Track> = Vec.new<Track>()
+    t_lo.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Position, kf_off: 0u32, kf_len: 1u32 })
+    let k_hi: Vec<Keyframe> = Vec.new<Keyframe>()
+    k_hi.push(Keyframe { time_s: 0.0f32, x: 3.0e38f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Step })
+    let t_hi: Vec<Track> = Vec.new<Track>()
+    t_hi.push(Track { bone_hash: hash_name("shoulder"), kind: ChannelKind.Position, kf_off: 0u32, kf_len: 1u32 })
+    let pair: Vec<AnimClip> = Vec.new<AnimClip>()
+    pair.push(AnimClip { name_hash: 1u64, length_s: 0.0f32, loop_mode: LoopMode.Hold, tracks: move t_lo, keyframes: move k_lo })
+    pair.push(AnimClip { name_hash: 2u64, length_s: 0.0f32, loop_mode: LoopMode.Hold, tracks: move t_hi, keyframes: move k_hi })
+    let xf: AnimPlayer = AnimPlayer.new()
+    xf.play(0i32, 0.0f32)
+    xf.play(1i32, 1.0f32)
+    xf.advance(0.5f32)
+    let scr: Pose = pose_bind(arm)
+    sample_player(arm, pair.view_of(), xf, mut scr, mut out)
+    assert is_clean_arr3(out.pos[0]) && out.pos[0][0].to_bits() == 0u32
+    xf.blend_t = 0.0f32
+    sample_player(arm, pair.view_of(), xf, mut scr, mut out)
+    assert is_clean_arr3(out.pos[0]) && approx(out.pos[0][0], -3.0e38f32, 1.0e32f32)
+
+    // AnimPlayer clock addition overflow and pre-existing NaN recovery.
+    let pl: AnimPlayer = AnimPlayer.new()
+    pl.play(-99i32, 0.5f32)
+    assert pl.cur_clip == -1i32 && pl.prev_clip == -1i32
+    pl.play(0i32, 0.0f32)
+    pl.cur_time = 3.0e38f32
+    pl.advance(2.0e38f32)
+    assert is_clean_f32(pl.cur_time) && approx(pl.cur_time, 3.0e38f32, 1.0e32f32)
+    pl.cur_time = nan
+    pl.play(1i32, 1.0f32)
+    assert pl.prev_time.to_bits() == 0u32
+    pl.prev_time = nan
+    pl.cur_time = inf
+    pl.advance(0.25f32)
+    assert approx(pl.cur_time, 0.25f32, 1.0e-6f32)
+    assert approx(pl.prev_time, 0.25f32, 1.0e-6f32)
+    pl.advance(0.0f32)
+    pl.advance(-1.0f32)
+    pl.advance(nan)
+    pl.advance(inf)
+    assert approx(pl.cur_time, 0.25f32, 1.0e-6f32)
+}
+
+priv fn fuzz_f32(mut rng: std.rand.Rng) -> f32 {
+    let pick: u64 = rng.below(24u64)
+    if pick == 0u64 { return 0.0f32 }
+    if pick == 1u64 { return -0.0f32 }
+    if pick == 2u64 { return 1.0f32 }
+    if pick == 3u64 { return -1.0f32 }
+    if pick == 4u64 { return 0.5f32 }
+    if pick == 5u64 { return -0.5f32 }
+    if pick == 6u64 { return 1.0e25f32 }
+    if pick == 7u64 { return -1.0e25f32 }
+    if pick == 8u64 { return 1.0e38f32 }
+    if pick == 9u64 { return F32_MAX_VAL }
+    if pick == 10u64 { return -F32_MAX_VAL }
+    if pick == 11u64 { return 1.0e-30f32 }
+    if pick == 12u64 { return -1.0e-30f32 }
+    if pick == 13u64 { return std.f32.from_bits(0x0000_0001u32) }
+    if pick == 14u64 { return std.f32.from_bits(0x8000_0001u32) }
+    if pick == 15u64 { return std.f32.NAN }
+    if pick == 16u64 { return std.f32.from_bits(0xFFC0_0000u32) }
+    if pick == 17u64 { return std.f32.INFINITY }
+    if pick == 18u64 { return std.f32.NEG_INFINITY }
+    if pick == 19u64 { return 1.0e-4f32 }
+    if pick <= 21u64 {
+        return (rng.unit() * 8.0f64 - 4.0f64).to_f32()
+    }
+    std.f32.from_bits((rng.next() & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn fuzz_quat(mut rng: std.rand.Rng) -> Quat {
+    Quat {
+        x: fuzz_f32(mut rng)
+        y: fuzz_f32(mut rng)
+        z: fuzz_f32(mut rng)
+        w: fuzz_f32(mut rng)
+    }
+}
+
+priv fn fuzz_interp(mut rng: std.rand.Rng) -> InterpMode {
+    let k: u64 = rng.below(3u64)
+    if k == 0u64 { InterpMode.Step } else if k == 1u64 { InterpMode.Linear } else { InterpMode.CatmullRom }
+}
+
+priv fn fuzz_loop(mut rng: std.rand.Rng) -> LoopMode {
+    let k: u64 = rng.below(3u64)
+    if k == 0u64 { LoopMode.Once } else if k == 1u64 { LoopMode.Loop } else { LoopMode.Hold }
+}
+
+priv fn fuzz_parent(mut rng: std.rand.Rng) -> i16 {
+    let k: u64 = rng.below(6u64)
+    if k == 0u64 { return -1i16 }
+    if k == 1u64 { return -2i16 }
+    if k == 2u64 { return -32768i16 }
+    if k == 3u64 { return 500i16 }
+    rng.below(8u64).to_i16()
+}
+
+priv fn read_f32_le_bits(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fuzz_256(
+    seed: u64,
+    mut skel: Skeleton,
+    mut clips: Vec<AnimClip>,
+    mut pose_a: Pose,
+    mut pose_b: Pose,
+    mut scratch: Pose,
+    mut out_pose: Pose,
+    mut mats: [Mat3x4],
+    mut ubo: [u8],
+) -> u64 {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let pl: AnimPlayer = AnimPlayer.new()
+    let case_idx: u64 = 0u64
+    while case_idx < 256u64 {
+        let qa: Quat = fuzz_quat(mut rng)
+        let qb: Quat = if rng.below(5u64) == 0u64 {
+            Quat { x: -qa.x, y: -qa.y, z: -qa.z, w: -qa.w }
+        } else {
+            fuzz_quat(mut rng)
+        }
+        let t: f32 = fuzz_f32(mut rng)
+        let axis: math.V3 = math.v3(fuzz_f32(mut rng), fuzz_f32(mut rng), fuzz_f32(mut rng))
+        let angle: f32 = fuzz_f32(mut rng)
+        let rx: f32 = fuzz_f32(mut rng)
+        let ry: f32 = fuzz_f32(mut rng)
+        let rz: f32 = fuzz_f32(mut rng)
+        let vec: math.V3 = math.v3(fuzz_f32(mut rng), fuzz_f32(mut rng), fuzz_f32(mut rng))
+
+        let qn: Quat = quat_norm(qa)
+        let qm: Quat = quat_mul(qa, qb)
+        let qs: Quat = quat_slerp(qa, qb, t)
+        let qnl: Quat = quat_nlerp(qa, qb, t)
+        let qaa: Quat = quat_from_axis_angle(axis, angle)
+        let qe: Quat = quat_from_euler_zyx(rx, ry, rz)
+        if !is_unit_clean_quat(qn)
+            || !is_unit_clean_quat(qm)
+            || !is_unit_clean_quat(qs)
+            || !is_unit_clean_quat(qnl)
+            || !is_unit_clean_quat(qaa)
+            || !is_unit_clean_quat(qe)
+        {
+            return 1000u64 + case_idx
+        }
+
+        let rv: math.V3 = quat_rotate_vec(qa, vec)
+        if !is_clean_v3(rv) {
+            return 2000u64 + case_idx
+        }
+
+        let ma: Mat3x4 = mat3x4_from_trs(
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+            qa,
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+        )
+        let mb: Mat3x4 = mat3x4_from_trs(
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+            qb,
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+            fuzz_f32(mut rng),
+        )
+        let mc: Mat3x4 = mat3x4_mul(ma, mb)
+        if !is_clean_mat3x4(ma) || !is_clean_mat3x4(mb) || !is_clean_mat3x4(mc) {
+            return 3000u64 + case_idx
+        }
+        if !is_clean_v3(mat3x4_transform_point(mc, vec)) {
+            return 4000u64 + case_idx
+        }
+        mat3x4_write_le(mc, mut ubo, 0u64)
+        for fi in 0..12u64 {
+            let bits: u32 = read_f32_le_bits(ubo, fi * 4u64)
+            if bits == NEG_ZERO_BITS || !std.f32.is_finite(std.f32.from_bits(bits)) {
+                return 5000u64 + case_idx
+            }
+        }
+
+        // Mutate 8-bone rig, poses, and clips with adversarial values (cycles, OOB, unsorted, NaN).
+        for bi in 0..8u64 {
+            skel.bones[bi] = BoneDef {
+                name_hash: bi + 1u64
+                parent: fuzz_parent(mut rng)
+                pivot_x: fuzz_f32(mut rng)
+                pivot_y: fuzz_f32(mut rng)
+                pivot_z: fuzz_f32(mut rng)
+                bind_rot: fuzz_quat(mut rng)
+                bind_scale: (fuzz_f32(mut rng), fuzz_f32(mut rng), fuzz_f32(mut rng))
+            }
+            pose_a.pos[bi] = [fuzz_f32(mut rng), fuzz_f32(mut rng), fuzz_f32(mut rng)]
+            pose_a.rot[bi] = fuzz_quat(mut rng)
+            pose_a.scale[bi] = [fuzz_f32(mut rng), fuzz_f32(mut rng), fuzz_f32(mut rng)]
+            pose_b.pos[bi] = [fuzz_f32(mut rng), fuzz_f32(mut rng), fuzz_f32(mut rng)]
+            pose_b.rot[bi] = fuzz_quat(mut rng)
+            pose_b.scale[bi] = [fuzz_f32(mut rng), fuzz_f32(mut rng), fuzz_f32(mut rng)]
+        }
+
+        pose_reset_bind(skel, mut out_pose)
+        for bi in 0..8u64 {
+            if !is_unit_clean_quat(out_pose.rot[bi])
+                || !is_clean_arr3(out_pose.pos[bi])
+                || !is_clean_arr3(out_pose.scale[bi])
+            {
+                return 6000u64 + case_idx
+            }
+        }
+
+        for ci in 0..2u64 {
+            clips[ci].length_s = fuzz_f32(mut rng)
+            clips[ci].loop_mode = fuzz_loop(mut rng)
+            for ki in 0..8u64 {
+                clips[ci].keyframes[ki] = Keyframe {
+                    time_s: fuzz_f32(mut rng)
+                    x: fuzz_f32(mut rng)
+                    y: fuzz_f32(mut rng)
+                    z: fuzz_f32(mut rng)
+                    interp: fuzz_interp(mut rng)
+                }
+            }
+            clips[ci].tracks[0] = Track {
+                bone_hash: rng.below(10u64)
+                kind: ChannelKind.Position
+                kf_off: 0u32
+                kf_len: 4u32
+            }
+            clips[ci].tracks[1] = Track {
+                bone_hash: rng.below(10u64)
+                kind: ChannelKind.Rotation
+                kf_off: 4u32
+                kf_len: 4u32
+            }
+            clips[ci].tracks[2] = Track {
+                bone_hash: rng.below(10u64)
+                kind: ChannelKind.Scale
+                kf_off: rng.below(12u64).to_u32()
+                kf_len: rng.below(6u64).to_u32()
+            }
+        }
+
+        sample_clip(skel, clips[0], fuzz_f32(mut rng), mut out_pose)
+        for bi in 0..8u64 {
+            if !is_unit_clean_quat(out_pose.rot[bi])
+                || !is_clean_arr3(out_pose.pos[bi])
+                || !is_clean_arr3(out_pose.scale[bi])
+            {
+                return 7000u64 + case_idx
+            }
+        }
+
+        pl.speed = fuzz_f32(mut rng)
+        pl.play(rng.below(4u64).to_i32() - 1i32, fuzz_f32(mut rng))
+        pl.advance(fuzz_f32(mut rng))
+        let alpha: f32 = pl.blend_alpha()
+        if !is_clean_f32(pl.cur_time)
+            || !is_clean_f32(pl.prev_time)
+            || !is_clean_f32(pl.blend_t)
+            || !is_clean_f32(alpha)
+            || alpha < 0.0f32
+            || alpha > 1.0f32
+        {
+            return 8000u64 + case_idx
+        }
+
+        sample_player(skel, clips.view_of(), pl, mut scratch, mut out_pose)
+        for bi in 0..8u64 {
+            if !is_unit_clean_quat(out_pose.rot[bi])
+                || !is_clean_arr3(out_pose.pos[bi])
+                || !is_clean_arr3(out_pose.scale[bi])
+            {
+                return 8500u64 + case_idx
+            }
+        }
+        let w_pl: u32 = solve_world_palette(skel, out_pose, mut mats)
+        if w_pl != 8u32 {
+            return 8750u64 + case_idx
+        }
+        for bi in 0..8u64 {
+            if !is_clean_mat3x4(mats[bi]) {
+                return 8900u64 + case_idx
+            }
+        }
+
+        blend_poses(pose_a, pose_b, fuzz_f32(mut rng), mut out_pose)
+        let written: u32 = solve_world_palette(skel, out_pose, mut mats)
+        if written != 8u32 {
+            return 9000u64 + case_idx
+        }
+        for bi in 0..8u64 {
+            if !is_unit_clean_quat(out_pose.rot[bi])
+                || !is_clean_arr3(out_pose.pos[bi])
+                || !is_clean_arr3(out_pose.scale[bi])
+                || !is_clean_mat3x4(mats[bi])
+            {
+                return 10000u64 + case_idx
+            }
+            mat3x4_write_le(mats[bi], mut ubo, bi * BONE_MAT_BYTES)
+        }
+        case_idx += 1u64
+    }
+    0u64
+}
+
+priv fn make_fuzz_clip(name_hash: u64) -> AnimClip {
+    let kfs: Vec<Keyframe> = Vec.with_capacity<Keyframe>(8u64)
+    for _ in 0..8u64 {
+        kfs.push(Keyframe { time_s: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, interp: InterpMode.Linear })
+    }
+    let trs: Vec<Track> = Vec.with_capacity<Track>(3u64)
+    trs.push(Track { bone_hash: 1u64, kind: ChannelKind.Position, kf_off: 0u32, kf_len: 4u32 })
+    trs.push(Track { bone_hash: 2u64, kind: ChannelKind.Rotation, kf_off: 4u32, kf_len: 4u32 })
+    trs.push(Track { bone_hash: 3u64, kind: ChannelKind.Scale, kf_off: 0u32, kf_len: 4u32 })
+    AnimClip {
+        name_hash: name_hash
+        length_s: 1.0f32
+        loop_mode: LoopMode.Loop
+        tracks: move trs
+        keyframes: move kfs
+    }
+}
+
+test "seeded 256-case adversarial fuzz with zero heap allocations" {
+    let bones: Vec<BoneDef> = Vec.with_capacity<BoneDef>(8u64)
+    for bi in 0..8u64 {
+        bones.push(make_bone(bi + 1u64, -1i16, 0.0f32, 0.0f32, 0.0f32))
+    }
+    let skel: Skeleton = Skeleton { bones: move bones }
+    let clips: Vec<AnimClip> = Vec.with_capacity<AnimClip>(2u64)
+    clips.push(make_fuzz_clip(101u64))
+    clips.push(make_fuzz_clip(102u64))
+    let pose_a: Pose = pose_bind(skel)
+    let pose_b: Pose = pose_bind(skel)
+    let scratch: Pose = pose_bind(skel)
+    let out_pose: Pose = pose_bind(skel)
+    let mats: [Mat3x4; 8] = [mat3x4_identity(); 8]
+    let ubo: [u8; 384] = [0u8; 384]
+    let rc: u64 = zero_alloc_fuzz_256(
+        0x6D6172726F77u64,
+        mut skel,
+        mut clips,
+        mut pose_a,
+        mut pose_b,
+        mut scratch,
+        mut out_pose,
+        mut mats,
+        mut ubo,
+    )
+    assert rc == 0u64
+}

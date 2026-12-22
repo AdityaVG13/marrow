@@ -462,8 +462,10 @@ test "heat_unit_capacity_conduction_and_zero_sum_saturation" {
     let ec0: i64 = HeatGrid.total_energy_j(g_ceil)
     HeatGrid.step(mut g_ceil, 5u32)
     assert HeatGrid.total_energy_j(g_ceil) == ec0
-    assert g_ceil.temp_mk[0u64] <= TEMP_MAX_MK && g_ceil.temp_mk[1u64] <= TEMP_MAX_MK
-    assert g_ceil.temp_mk[1u64] == TEMP_MAX_MK && g_ceil.rem_mj[1u64] == 0i64
+    assert g_ceil.temp_mk[0u64] == TEMP_MAX_MK - 1i64 && g_ceil.temp_mk[1u64] == TEMP_MAX_MK - 1i64
+    assert g_ceil.rem_mj[0u64] == 999_500_000_000i64 && g_ceil.rem_mj[1u64] == 999_500_000_000i64
+    HeatGrid.step(mut g_ceil, 1u32)
+    assert g_ceil.temp_mk[0u64] == TEMP_MAX_MK - 1i64 && g_ceil.temp_mk[1u64] == TEMP_MAX_MK - 1i64
 
     // Direct public field mutation safety: no traps and mK always clamped into [0, TEMP_MAX_MK].
     let g_bad: HeatGrid = HeatGrid.new()
@@ -732,4 +734,641 @@ test "zero_alloc_hot_paths_extended" {
     let _: i64 = ChemicalMix.insert(mut mb, 3u32, 25i64)
     let out: i64 = zero_alloc_extended_step(mut hg, mut ev, mut rf, mut ma, mut mb)
     assert out > 0i64
+}
+
+priv const FUZZ_SEED_256: u64 = 0x6D6172726F77u64
+
+priv fn exact_heat_mj(g: HeatGrid) -> U128 {
+    let acc: U128 = U128 { hi: 0u64, lo: 0u64 }
+    let n: u64 = g.temp_mk.len()
+    let i: u64 = 0u64
+    while i < n {
+        let raw_t: i64 = g.temp_mk[i]
+        let t: i64 = clamp_temp_mk(raw_t)
+        let c: u64 = max_i64(1i64, g.capacity_j_per_k[i]).to_u64()
+        let r: u64 = node_rem_u64(raw_t, t, g.rem_mj[i], c)
+        acc = add_u128(acc, add_u128_u64(mul_u64_wide(t.to_u64(), c), r))
+        i += 1u64
+    }
+    acc
+}
+
+priv fn exact_fluid_total(p: FluidPool, fid: u32) -> U128 {
+    let acc: U128 = U128 { hi: 0u64, lo: 0u64 }
+    let n: u64 = p.amount.len()
+    let i: u64 = 0u64
+    while i < n {
+        if fid == FLUID_EMPTY || p.fluid_id[i] == fid {
+            assert p.amount[i] >= 0i64
+            acc = add_u128_u64(acc, p.amount[i].to_u64())
+        }
+        i += 1u64
+    }
+    acc
+}
+
+priv fn pick_adv_temp(mut rng: [u64; 1]) -> i64 {
+    let mode: u64 = rng_range(mut rng, 12u64)
+    if mode == 0u64 {
+        TEMP_ZERO_MK
+    } else if mode == 1u64 {
+        TEMP_MAX_MK
+    } else if mode == 2u64 {
+        1i64
+    } else if mode == 3u64 {
+        2i64
+    } else if mode == 4u64 {
+        TEMP_MAX_MK - 1i64
+    } else if mode == 5u64 {
+        -1i64
+    } else if mode == 6u64 {
+        I64_MIN
+    } else if mode == 7u64 {
+        I64_MAX
+    } else if mode == 8u64 {
+        TEMP_AMBIENT_MK
+    } else if mode == 9u64 {
+        TEMP_AMBIENT_MK - 1i64
+    } else if mode == 10u64 {
+        rng_range(mut rng, 100u64).to_i64()
+    } else {
+        rng_range(mut rng, (TEMP_MAX_MK + 1i64).to_u64()).to_i64()
+    }
+}
+
+priv fn pick_adv_cap(mut rng: [u64; 1]) -> i64 {
+    let mode: u64 = rng_range(mut rng, 10u64)
+    if mode == 0u64 {
+        0i64
+    } else if mode == 1u64 {
+        -1i64
+    } else if mode == 2u64 {
+        I64_MIN
+    } else if mode == 3u64 {
+        1i64
+    } else if mode == 4u64 {
+        1_000i64
+    } else if mode == 5u64 {
+        1_000_000i64
+    } else if mode == 6u64 {
+        1_000_000_000_000i64
+    } else if mode == 7u64 {
+        I64_MAX - 1i64
+    } else if mode == 8u64 {
+        I64_MAX
+    } else {
+        (rng_next(mut rng) & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+    }
+}
+
+priv fn pick_adv_i64(mut rng: [u64; 1]) -> i64 {
+    let mode: u64 = rng_range(mut rng, 8u64)
+    if mode == 0u64 {
+        0i64
+    } else if mode == 1u64 {
+        1i64
+    } else if mode == 2u64 {
+        -1i64
+    } else if mode == 3u64 {
+        I64_MAX
+    } else if mode == 4u64 {
+        I64_MIN
+    } else if mode == 5u64 {
+        900_000i64
+    } else if mode == 6u64 {
+        1_000_000_000i64
+    } else {
+        let raw: u64 = rng_next(mut rng) & 0x7FFF_FFFF_FFFF_FFFFu64
+        if rng_range(mut rng, 2u64) == 0u64 { raw.to_i64() } else { -(raw.to_i64()) }
+    }
+}
+
+priv fn pick_adv_rem(mut rng: [u64; 1], t: i64, cap: i64) -> i64 {
+    if t >= TEMP_MAX_MK || cap <= 1i64 {
+        return 0i64
+    }
+    let cu: u64 = cap.to_u64()
+    let mode: u64 = rng_range(mut rng, 5u64)
+    if mode == 0u64 {
+        0i64
+    } else if mode == 1u64 {
+        (cu - 1u64).to_i64()
+    } else if mode == 2u64 {
+        1i64
+    } else if mode == 3u64 {
+        (cu / 2u64).to_i64()
+    } else {
+        (rng_next(mut rng) % cu).to_i64()
+    }
+}
+
+priv fn abs_diff_i64(a: i64, b: i64) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_thermo_adversarial_step(
+    mut hg_empty: HeatGrid,
+    mut hg: HeatGrid,
+    mut fp: FluidPool,
+    mut rx: FissionReactor,
+    mut bl: Boiler,
+    mut tb: Turbine,
+    mut ev: EvapTower,
+    mut rf: RadiationField,
+    mut ma: ChemicalMix,
+    mut mb: ChemicalMix,
+) -> i64 {
+    HeatGrid.step(mut hg_empty, 4u32)
+    HeatGrid.step(mut hg, 8u32)
+    FluidPool.step_network(mut fp, 4u32)
+    FissionReactor.step(mut rx)
+    Boiler.step(mut bl)
+    let te: i64 = Turbine.step(mut tb)
+    let eo: i64 = EvapTower.step(mut ev)
+    RadiationField.step_decay(mut rf, 999_000i64, 16u32)
+    let _: i64 = ChemicalMix.phase_change(mut ma, 1u32, 2u32, TEMP_MAX_MK, TEMP_BOIL_WATER_MK, true, 10i64)
+    ChemicalMix.merge(mut ma, mut mb)
+    sat_add_i64(HeatGrid.total_energy_j(hg), sat_add_i64(FluidPool.total_of(fp, FLUID_EMPTY), sat_add_i64(te, eo)))
+}
+
+test "heat_no_ping_pong_oscillation_regression" {
+    // Regression: finite conductance pair (2 mK, 0 mK) with cap 1_000_000 and cond 900_000
+    // previously crossed 1.0 mK on tick 2 (0.65 vs 1.35) and oscillated forever.
+    let g: HeatGrid = HeatGrid.new()
+    let a: u32 = HeatGrid.add_node(mut g, 2i64, 1_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let b: u32 = HeatGrid.add_node(mut g, 0i64, 1_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut g, a, b, 900_000i64)
+    let mj0: U128 = exact_heat_mj(g)
+    let prev_a: i64 = g.temp_mk[0u64]
+    let prev_b: i64 = g.temp_mk[1u64]
+    let t: u32 = 0u32
+    while t < 50u32 {
+        HeatGrid.step(mut g, 1u32)
+        let ta: i64 = g.temp_mk[0u64]
+        let tb: i64 = g.temp_mk[1u64]
+        assert ta <= prev_a && tb >= prev_b && ta >= tb
+        assert exact_heat_mj(g) == mj0
+        prev_a = ta
+        prev_b = tb
+        t += 1u32
+    }
+    assert prev_a == 1i64 && prev_b == 1i64
+    assert g.rem_mj[0u64] == 0i64 && g.rem_mj[1u64] == 0i64
+
+    // Ambient equilibrium respects sub-mK remainders without overshooting ambient_mk.
+    let ga: HeatGrid = HeatGrid.new()
+    let _: u32 = HeatGrid.add_node(mut ga, 299_999i64, 1_000_000i64, 1i64, 0i64, 300_000i64)
+    ga.rem_mj[0u64] = 900_000i64
+    HeatGrid.step(mut ga, 5u32)
+    assert ga.temp_mk[0u64] == 299_999i64 || (ga.temp_mk[0u64] == 300_000i64 && ga.rem_mj[0u64] == 0i64)
+
+    // total_energy_j matches apply_node_delta when rem_mj is tampered at TEMP_MAX_MK.
+    let gt: HeatGrid = HeatGrid.new()
+    let _: u32 = HeatGrid.add_node(mut gt, TEMP_MAX_MK, 1_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    gt.rem_mj[0u64] = 999i64
+    let e_before: i64 = HeatGrid.total_energy_j(gt)
+    HeatGrid.step(mut gt, 1u32)
+    assert gt.rem_mj[0u64] == 0i64
+    assert HeatGrid.total_energy_j(gt) == e_before
+
+    // Empty HeatGrid step with large tick count is a no-op.
+    let ge: HeatGrid = HeatGrid.new()
+    HeatGrid.step(mut ge, 100u32)
+    assert HeatGrid.total_energy_j(ge) == 0i64
+
+    // FissionReactor with tampered damage_bps >= DAMAGE_MAX_BPS latches melted_down immediately.
+    let rx: FissionReactor = FissionReactor.new(2u32, COOLANT_WATER)
+    rx.fuel = 1_000i64
+    rx.burn_rate_target = 100i64
+    rx.active = true
+    rx.damage_bps = DAMAGE_MAX_BPS + 50i64
+    FissionReactor.step(mut rx)
+    assert rx.melted_down && !rx.active && rx.scram && rx.fuel == 1_000i64
+    assert rx.damage_bps == DAMAGE_MAX_BPS
+
+    // FluidPool with truncated edge_rate does not trap.
+    let fp: FluidPool = FluidPool.new()
+    let f0: u32 = FluidPool.add_tank(mut fp, 1_000i64, 500i64, 1u32, 100i64)
+    let f1: u32 = FluidPool.add_tank(mut fp, 1_000i64, 0i64, FLUID_EMPTY, 100i64)
+    FluidPool.add_link(mut fp, f0, f1, 0i64)
+    let _: i64 = try { fp.edge_rate.pop()? } catch { std.NotFound { .. } => 0i64 }
+    FluidPool.step_network(mut fp, 2u32)
+    assert fp.amount[0u64] == 500i64
+}
+
+test "thermo_seeded_256_adversarial_fuzz" {
+    let rng: [u64; 1] = [FUZZ_SEED_256]
+
+    let case_idx: u32 = 0u32
+    while case_idx < 256u32 {
+        // A. Isolated HeatGrid pair: exact 128-bit enthalpy conservation, monotonicity,
+        //    zero oscillation, |dT| <= |T_a - T_b|, 0 mK / I64_MAX / negative clamping, determinism.
+        let ta_in: i64 = pick_adv_temp(mut rng)
+        let tb_in: i64 = pick_adv_temp(mut rng)
+        let ca_in: i64 = pick_adv_cap(mut rng)
+        let cb_in: i64 = pick_adv_cap(mut rng)
+        let ia_in: i64 = pick_adv_i64(mut rng)
+        let ib_in: i64 = pick_adv_i64(mut rng)
+
+        let gp: HeatGrid = HeatGrid.with_capacity(2u64, 6u64)
+        let gp_det: HeatGrid = HeatGrid.with_capacity(2u64, 6u64)
+        let pa: u32 = HeatGrid.add_node(mut gp, ta_in, ca_in, ia_in, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+        let pb: u32 = HeatGrid.add_node(mut gp, tb_in, cb_in, ib_in, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+        let da: u32 = HeatGrid.add_node(mut gp_det, ta_in, ca_in, ia_in, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+        let db: u32 = HeatGrid.add_node(mut gp_det, tb_in, cb_in, ib_in, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+        assert gp.temp_mk[0u64] >= TEMP_ZERO_MK && gp.temp_mk[0u64] <= TEMP_MAX_MK
+        assert gp.temp_mk[1u64] >= TEMP_ZERO_MK && gp.temp_mk[1u64] <= TEMP_MAX_MK
+        assert gp.capacity_j_per_k[0u64] >= 1i64 && gp.capacity_j_per_k[1u64] >= 1i64
+        assert gp.inv_conduction[0u64] >= 1i64 && gp.inv_conduction[1u64] >= 1i64
+
+        let ra0: i64 = pick_adv_rem(mut rng, gp.temp_mk[0u64], gp.capacity_j_per_k[0u64])
+        let rb0: i64 = pick_adv_rem(mut rng, gp.temp_mk[1u64], gp.capacity_j_per_k[1u64])
+        gp.rem_mj[0u64] = ra0
+        gp.rem_mj[1u64] = rb0
+        gp_det.rem_mj[0u64] = ra0
+        gp_det.rem_mj[1u64] = rb0
+
+        // Attempt duplicate links, self-loops, and OOB links.
+        let dup_n: u32 = 1u32 + rng_range(mut rng, 4u64).to_u32()
+        let di: u32 = 0u32
+        while di < dup_n {
+            let cond: i64 = pick_adv_i64(mut rng)
+            if di % 2u32 == 0u32 {
+                HeatGrid.add_link(mut gp, pa, pb, cond)
+                HeatGrid.add_link(mut gp_det, da, db, cond)
+            } else {
+                HeatGrid.add_link(mut gp, pb, pa, cond)
+                HeatGrid.add_link(mut gp_det, db, da, cond)
+            }
+            di += 1u32
+        }
+        HeatGrid.add_link(mut gp, pa, pa, I64_MAX)
+        HeatGrid.add_link(mut gp, pa, 0xFFFFFFFFu32, I64_MAX)
+        HeatGrid.add_link(mut gp, 99u32, pb, I64_MAX)
+        HeatGrid.inject_heat_j(mut gp, 0xFFFFFFFFu32, I64_MAX)
+        HeatGrid.set_temp_mk(mut gp, 0xFFFFFFFFu32, 500_000i64)
+
+        let init_mj: U128 = exact_heat_mj(gp)
+        let init_ej: i64 = HeatGrid.total_energy_j(gp)
+        let prev_ta: i64 = gp.temp_mk[0u64]
+        let prev_tb: i64 = gp.temp_mk[1u64]
+        let init_dir: i64 = if prev_ta > prev_tb { 1i64 } else if prev_ta < prev_tb { -1i64 } else { 0i64 }
+
+        let tk: u32 = 0u32
+        while tk < 12u32 {
+            HeatGrid.step(mut gp, 1u32)
+            let cur_ta: i64 = gp.temp_mk[0u64]
+            let cur_tb: i64 = gp.temp_mk[1u64]
+            assert cur_ta >= TEMP_ZERO_MK && cur_ta <= TEMP_MAX_MK
+            assert cur_tb >= TEMP_ZERO_MK && cur_tb <= TEMP_MAX_MK
+            assert gp.rem_mj[0u64] >= 0i64 && gp.rem_mj[0u64] < gp.capacity_j_per_k[0u64]
+            assert gp.rem_mj[1u64] >= 0i64 && gp.rem_mj[1u64] < gp.capacity_j_per_k[1u64]
+            if cur_ta == TEMP_MAX_MK { assert gp.rem_mj[0u64] == 0i64 }
+            if cur_tb == TEMP_MAX_MK { assert gp.rem_mj[1u64] == 0i64 }
+            assert exact_heat_mj(gp) == init_mj
+            assert HeatGrid.total_energy_j(gp) == init_ej
+
+            let gap_before: u64 = abs_diff_i64(prev_ta, prev_tb)
+            let gap_after: u64 = abs_diff_i64(cur_ta, cur_tb)
+            assert gap_after <= gap_before
+            assert abs_diff_i64(cur_ta, prev_ta) <= gap_before
+            assert abs_diff_i64(cur_tb, prev_tb) <= gap_before
+            if init_dir > 0i64 {
+                assert cur_ta <= prev_ta && cur_tb >= prev_tb && cur_ta >= cur_tb
+            } else if init_dir < 0i64 {
+                assert cur_ta >= prev_ta && cur_tb <= prev_tb && cur_ta <= cur_tb
+            } else {
+                assert cur_ta == prev_ta && cur_tb == prev_tb
+            }
+            prev_ta = cur_ta
+            prev_tb = cur_tb
+            tk += 1u32
+        }
+        HeatGrid.step(mut gp_det, 12u32)
+        assert gp.temp_mk[0u64] == gp_det.temp_mk[0u64]
+        assert gp.temp_mk[1u64] == gp_det.temp_mk[1u64]
+        assert gp.rem_mj[0u64] == gp_det.rem_mj[0u64]
+        assert gp.rem_mj[1u64] == gp_det.rem_mj[1u64]
+
+        // B. Multi-node isolated HeatGrid (including n = 0 and n = 1) + extreme injection safety.
+        let gn_n: u32 = if case_idx % 32u32 == 0u32 {
+            0u32
+        } else if case_idx % 32u32 == 1u32 {
+            1u32
+        } else {
+            (2u64 + rng_range(mut rng, 7u64)).to_u32()
+        }
+        let gm: HeatGrid = HeatGrid.with_capacity(gn_n.to_u64(), 16u64)
+        let lo_t: i64 = TEMP_MAX_MK
+        let hi_t: i64 = TEMP_ZERO_MK
+        let ni: u32 = 0u32
+        while ni < gn_n {
+            let tv: i64 = pick_adv_temp(mut rng)
+            let cv: i64 = pick_adv_cap(mut rng)
+            let iv: i64 = pick_adv_i64(mut rng)
+            let idx: u32 = HeatGrid.add_node(mut gm, tv, cv, iv, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+            let ct: i64 = gm.temp_mk[idx.to_u64()]
+            gm.rem_mj[idx.to_u64()] = pick_adv_rem(mut rng, ct, gm.capacity_j_per_k[idx.to_u64()])
+            if ct < lo_t { lo_t = ct }
+            if ct > hi_t { hi_t = ct }
+            ni += 1u32
+        }
+        let gm_m: u32 = rng_range(mut rng, 17u64).to_u32()
+        let ei: u32 = 0u32
+        while ei < gm_m {
+            let u: u32 = if gn_n == 0u32 { 0u32 } else { rng_range(mut rng, gn_n.to_u64() + 1u64).to_u32() }
+            let v: u32 = if gn_n == 0u32 { 1u32 } else { rng_range(mut rng, gn_n.to_u64() + 1u64).to_u32() }
+            HeatGrid.add_link(mut gm, u, v, pick_adv_i64(mut rng))
+            ei += 1u32
+        }
+        let gm_mj0: U128 = exact_heat_mj(gm)
+        HeatGrid.step(mut gm, 8u32)
+        assert exact_heat_mj(gm) == gm_mj0
+        let vi: u32 = 0u32
+        while vi < gn_n {
+            let tv: i64 = gm.temp_mk[vi.to_u64()]
+            assert tv >= lo_t && tv <= hi_t
+            assert tv >= TEMP_ZERO_MK && tv <= TEMP_MAX_MK
+            vi += 1u32
+        }
+        // Separate non-conservative extreme injection pass: zero traps and valid [0, TEMP_MAX_MK].
+        let ii: u32 = 0u32
+        while ii < gn_n {
+            HeatGrid.inject_heat_j(mut gm, ii, pick_adv_i64(mut rng))
+            ii += 1u32
+        }
+        let _: i64 = HeatGrid.total_energy_j(gm)
+        HeatGrid.step(mut gm, 2u32)
+        let ji: u32 = 0u32
+        while ji < gn_n {
+            let tv: i64 = gm.temp_mk[ji.to_u64()]
+            assert tv >= TEMP_ZERO_MK && tv <= TEMP_MAX_MK
+            assert gm.rem_mj[ji.to_u64()] >= 0i64 && gm.rem_mj[ji.to_u64()] < gm.capacity_j_per_k[ji.to_u64()]
+            ji += 1u32
+        }
+
+        // Single-node monotonic ambient exchange without overshoot.
+        let amb_g: HeatGrid = HeatGrid.new()
+        let amb_t: i64 = pick_adv_temp(mut rng)
+        let node_t: i64 = pick_adv_temp(mut rng)
+        let node_c: i64 = pick_adv_cap(mut rng)
+        let node_ins: i64 = pick_adv_i64(mut rng)
+        let _: u32 = HeatGrid.add_node(mut amb_g, node_t, node_c, pick_adv_i64(mut rng), node_ins, amb_t)
+        let clamped_amb: i64 = amb_g.ambient_mk[0u64]
+        let a_prev: i64 = amb_g.temp_mk[0u64]
+        let at: u32 = 0u32
+        while at < 6u32 {
+            HeatGrid.step(mut amb_g, 1u32)
+            let a_cur: i64 = amb_g.temp_mk[0u64]
+            assert a_cur >= TEMP_ZERO_MK && a_cur <= TEMP_MAX_MK
+            assert abs_diff_i64(a_cur, clamped_amb) <= abs_diff_i64(a_prev, clamped_amb)
+            if a_prev >= clamped_amb {
+                assert a_cur >= clamped_amb && a_cur <= a_prev
+            } else {
+                assert a_cur <= clamped_amb && a_cur >= a_prev
+            }
+            a_prev = a_cur
+            at += 1u32
+        }
+
+        // C. FluidPool exact 128-bit conservation, zero cross-mixing, zero/I64_MAX caps, OOB links.
+        let fp: FluidPool = FluidPool.with_capacity(6u64, 10u64)
+        let fn_n: u32 = rng_range(mut rng, 7u64).to_u32()
+        let fi: u32 = 0u32
+        while fi < fn_n {
+            let fcap: i64 = pick_adv_cap(mut rng)
+            let famt: i64 = pick_adv_i64(mut rng)
+            let ffid: u32 = rng_range(mut rng, 4u64).to_u32()
+            let frate: i64 = pick_adv_i64(mut rng)
+            let _: u32 = FluidPool.add_tank(mut fp, fcap, famt, ffid, frate)
+            fi += 1u32
+        }
+        let fe: u32 = 0u32
+        while fe < 10u32 {
+            let fa: u32 = if fn_n == 0u32 { 0u32 } else { rng_range(mut rng, fn_n.to_u64() + 1u64).to_u32() }
+            let fb: u32 = if fn_n == 0u32 { 1u32 } else { rng_range(mut rng, fn_n.to_u64() + 1u64).to_u32() }
+            FluidPool.add_link(mut fp, fa, fb, pick_adv_i64(mut rng))
+            fe += 1u32
+        }
+        let f_tot1: U128 = exact_fluid_total(fp, 1u32)
+        let f_tot2: U128 = exact_fluid_total(fp, 2u32)
+        let f_tot3: U128 = exact_fluid_total(fp, 3u32)
+        FluidPool.step_network(mut fp, 4u32)
+        assert exact_fluid_total(fp, 1u32) == f_tot1
+        assert exact_fluid_total(fp, 2u32) == f_tot2
+        assert exact_fluid_total(fp, 3u32) == f_tot3
+        let fk: u32 = 0u32
+        while fk < fn_n {
+            let am: i64 = fp.amount[fk.to_u64()]
+            assert am >= 0i64 && am <= fp.capacity[fk.to_u64()]
+            if am == 0i64 {
+                assert fp.fluid_id[fk.to_u64()] == FLUID_EMPTY
+            } else {
+                assert fp.fluid_id[fk.to_u64()] != FLUID_EMPTY
+            }
+            fk += 1u32
+        }
+
+        // ChemicalMix merge and phase_change conservation.
+        let cm_a: ChemicalMix = ChemicalMix.empty()
+        let cm_b: ChemicalMix = ChemicalMix.empty()
+        let ci: u32 = 0u32
+        let cm_sum: U128 = U128 { hi: 0u64, lo: 0u64 }
+        while ci < 6u32 {
+            let sp: u32 = rng_range(mut rng, 10u64).to_u32()
+            let qa: i64 = pick_adv_i64(mut rng)
+            let ins_a: i64 = ChemicalMix.insert(mut cm_a, sp, qa)
+            assert ins_a >= 0i64
+            cm_sum = add_u128_u64(cm_sum, ins_a.to_u64())
+            let qb: i64 = pick_adv_i64(mut rng)
+            let ins_b: i64 = ChemicalMix.insert(mut cm_b, sp, qb)
+            assert ins_b >= 0i64
+            cm_sum = add_u128_u64(cm_sum, ins_b.to_u64())
+            ci += 1u32
+        }
+        ChemicalMix.merge(mut cm_a, mut cm_b)
+        let _: i64 = ChemicalMix.phase_change(
+            mut cm_a,
+            rng_range(mut rng, 10u64).to_u32(),
+            rng_range(mut rng, 10u64).to_u32(),
+            pick_adv_temp(mut rng),
+            pick_adv_temp(mut rng),
+            rng_range(mut rng, 2u64) == 0u64,
+            pick_adv_i64(mut rng),
+        )
+        let cm_after: U128 = U128 { hi: 0u64, lo: 0u64 }
+        let cs: u64 = 0u64
+        while cs < CHEM_SLOTS {
+            if cm_a.ids[cs] != FLUID_EMPTY {
+                assert cm_a.amounts[cs] > 0i64
+                cm_after = add_u128_u64(cm_after, cm_a.amounts[cs].to_u64())
+            }
+            if cm_b.ids[cs] != FLUID_EMPTY {
+                assert cm_b.amounts[cs] > 0i64
+                cm_after = add_u128_u64(cm_after, cm_b.amounts[cs].to_u64())
+            }
+            cs += 1u64
+        }
+        assert cm_after == cm_sum
+
+        // Reactor, Boiler, Turbine, EvapTower conservation and clamping.
+        let rx: FissionReactor = FissionReactor.new(rng_range(mut rng, 100u64).to_u32(), rng_range(mut rng, 3u64).to_u8())
+        rx.temp_mk = pick_adv_temp(mut rng)
+        rx.heat_capacity = pick_adv_cap(mut rng)
+        rx.fuel = max_i64(0i64, pick_adv_cap(mut rng))
+        rx.waste = max_i64(0i64, pick_adv_cap(mut rng))
+        rx.waste_cap = max_i64(0i64, pick_adv_cap(mut rng))
+        rx.coolant = max_i64(0i64, pick_adv_cap(mut rng))
+        rx.heated_coolant = max_i64(0i64, pick_adv_cap(mut rng))
+        rx.heated_cap = max_i64(0i64, pick_adv_cap(mut rng))
+        rx.burn_rate_target = pick_adv_i64(mut rng)
+        rx.scram_temp_mk = pick_adv_temp(mut rng)
+        rx.damage_bps = pick_adv_i64(mut rng)
+        rx.active = rng_range(mut rng, 2u64) == 0u64
+        let fw0: U128 = add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, rx.fuel.to_u64()), rx.waste.to_u64())
+        let ch0: U128 = add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, rx.coolant.to_u64()), rx.heated_coolant.to_u64())
+        FissionReactor.step(mut rx)
+        assert rx.temp_mk >= TEMP_ZERO_MK && rx.temp_mk <= TEMP_MAX_MK
+        assert rx.damage_bps >= 0i64 && rx.damage_bps <= DAMAGE_MAX_BPS
+        assert add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, rx.fuel.to_u64()), rx.waste.to_u64()) == fw0
+        assert add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, rx.coolant.to_u64()), rx.heated_coolant.to_u64()) == ch0
+
+        let bl: Boiler = Boiler.new(rng_range(mut rng, 10u64).to_u32())
+        bl.heat_capacity = pick_adv_cap(mut rng)
+        bl.stored_heat_j = pick_adv_i64(mut rng)
+        Boiler.inject_heat_j(mut bl, pick_adv_i64(mut rng))
+        bl.water = max_i64(0i64, pick_adv_cap(mut rng))
+        bl.steam = max_i64(0i64, pick_adv_cap(mut rng))
+        bl.steam_cap = max_i64(0i64, pick_adv_cap(mut rng))
+        bl.superheated_sodium = max_i64(0i64, pick_adv_cap(mut rng))
+        bl.cooled_sodium = max_i64(0i64, pick_adv_cap(mut rng))
+        bl.cooled_sodium_cap = max_i64(0i64, pick_adv_cap(mut rng))
+        let ws0: U128 = add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, bl.water.to_u64()), bl.steam.to_u64())
+        let na0: U128 = add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, bl.superheated_sodium.to_u64()), bl.cooled_sodium.to_u64())
+        Boiler.step(mut bl)
+        assert bl.temp_mk >= TEMP_ZERO_MK && bl.temp_mk <= TEMP_MAX_MK
+        assert add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, bl.water.to_u64()), bl.steam.to_u64()) == ws0
+        assert add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, bl.superheated_sodium.to_u64()), bl.cooled_sodium.to_u64()) == na0
+
+        let tb: Turbine = Turbine.new(
+            rng_range(mut rng, 16u64).to_u32(),
+            rng_range(mut rng, 8u64).to_u32(),
+            rng_range(mut rng, 8u64).to_u32(),
+            rng_range(mut rng, 8u64).to_u32(),
+            rng_range(mut rng, 8u64).to_u32(),
+        )
+        tb.steam = max_i64(0i64, pick_adv_cap(mut rng))
+        tb.condensed_water = max_i64(0i64, pick_adv_cap(mut rng))
+        tb.water_cap = max_i64(0i64, pick_adv_cap(mut rng))
+        tb.rpm = pick_adv_i64(mut rng)
+        tb.vent_excess = false
+        let sw0: U128 = add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, tb.steam.to_u64()), tb.condensed_water.to_u64())
+        let te: i64 = Turbine.step(mut tb)
+        assert te >= 0i64 && tb.rpm >= 0i64 && tb.rpm <= 10_000i64
+        assert add_u128_u64(add_u128_u64(U128 { hi: 0u64, lo: 0u64 }, tb.steam.to_u64()), tb.condensed_water.to_u64()) == sw0
+
+        let ev: EvapTower = EvapTower.new(rng_range(mut rng, 25u64).to_u32(), pick_adv_temp(mut rng))
+        ev.temp_mk = pick_adv_temp(mut rng)
+        ev.heater_j_per_tick = pick_adv_i64(mut rng)
+        ev.input = max_i64(0i64, pick_adv_cap(mut rng))
+        ev.output = max_i64(0i64, pick_adv_cap(mut rng))
+        ev.output_cap = max_i64(0i64, pick_adv_cap(mut rng))
+        ev.ratio = pick_adv_i64(mut rng)
+        let eff_r: u64 = max_i64(1i64, ev.ratio).to_u64()
+        let ev0: U128 = add_u128_u64(mul_u64_wide(ev.output.to_u64(), eff_r), ev.input.to_u64())
+        let _: i64 = EvapTower.step(mut ev)
+        assert ev.height >= EVAP_MIN_HEIGHT && ev.height <= EVAP_MAX_HEIGHT
+        assert ev.temp_mk >= TEMP_ZERO_MK && ev.temp_mk <= EVAP_TEMP_MAX_MK
+        assert add_u128_u64(mul_u64_wide(ev.output.to_u64(), eff_r), ev.input.to_u64()) == ev0
+
+        // D. RadiationField and scalar saturation primitives.
+        let rf: RadiationField = RadiationField.new()
+        let emit_v: i64 = pick_adv_i64(mut rng)
+        RadiationField.emit(mut rf, 0i32, -1i32, 2i32, emit_v)
+        let r_before: i64 = RadiationField.get_chunk(rf, 0i32, -1i32, 2i32)
+        assert r_before >= 0i64
+        RadiationField.step_decay(mut rf, pick_adv_i64(mut rng), rng_range(mut rng, 128u64).to_u32())
+        let r_after: i64 = RadiationField.get_chunk(rf, 0i32, -1i32, 2i32)
+        assert r_after >= 0i64 && r_after <= r_before
+        let dose: i64 = RadiationField.expose_entity(mut rf, 1u64, 0i32, -1i32, 2i32, rng_range(mut rng, 1000u64).to_u32())
+        assert dose >= 0i64
+
+        let xa: i64 = pick_adv_i64(mut rng)
+        let xb: i64 = pick_adv_i64(mut rng)
+        let xc: i64 = pick_adv_i64(mut rng)
+        let _: i64 = sat_add_i64(xa, xb)
+        let _: i64 = sat_sub_i64(xa, xb)
+        let _: i64 = sat_mul_i64(xa, xb)
+        let _: i64 = mul_div_i64(xa, xb, xc)
+        let ct_x: i64 = clamp_temp_mk(xa)
+        assert ct_x >= TEMP_ZERO_MK && ct_x <= TEMP_MAX_MK
+        let ct_c: i64 = celsius_to_mk(xa)
+        assert ct_c >= TEMP_ZERO_MK && ct_c <= TEMP_MAX_MK
+        let _: i64 = mk_to_celsius(xa)
+
+        case_idx += 1u32
+    }
+    assert case_idx == 256u32
+}
+
+test "thermo_zero_alloc_adversarial_step_budget" {
+    let hg_empty: HeatGrid = HeatGrid.new()
+    let hg: HeatGrid = HeatGrid.with_capacity(8u64, 12u64)
+    let n0: u32 = HeatGrid.add_node(mut hg, TEMP_ZERO_MK, 0i64, 0i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let n1: u32 = HeatGrid.add_node(mut hg, TEMP_MAX_MK, I64_MAX, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let n2: u32 = HeatGrid.add_node(mut hg, 2i64, 1_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let n3: u32 = HeatGrid.add_node(mut hg, 0i64, 1_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let n4: u32 = HeatGrid.add_node(mut hg, 299_999i64, 1_000_000i64, 1i64, 0i64, TEMP_AMBIENT_MK)
+    let n5: u32 = HeatGrid.add_node(mut hg, 500_000i64, 1i64, I64_MAX, 5i64, TEMP_ZERO_MK)
+    let n6: u32 = HeatGrid.add_node(mut hg, TEMP_MAX_MK - 1i64, 1_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let n7: u32 = HeatGrid.add_node(mut hg, TEMP_MAX_MK, 1_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    hg.rem_mj[n4.to_u64()] = 900_000i64
+    hg.rem_mj[n6.to_u64()] = 999_000_000_000i64
+    HeatGrid.add_link(mut hg, n0, n1, I64_MAX)
+    HeatGrid.add_link(mut hg, n2, n3, 900_000i64)
+    HeatGrid.add_link(mut hg, n6, n7, I64_MAX)
+    HeatGrid.add_link(mut hg, n4, n5, 1_000i64)
+
+    let fp: FluidPool = FluidPool.with_capacity(3u64, 2u64)
+    let t0: u32 = FluidPool.add_tank(mut fp, 0i64, 0i64, FLUID_EMPTY, 0i64)
+    let t1: u32 = FluidPool.add_tank(mut fp, I64_MAX, I64_MAX, 1u32, I64_MAX)
+    let t2: u32 = FluidPool.add_tank(mut fp, I64_MAX, 0i64, FLUID_EMPTY, I64_MAX)
+    FluidPool.add_link(mut fp, t0, t1, 0i64)
+    FluidPool.add_link(mut fp, t1, t2, 0i64)
+
+    let rx: FissionReactor = FissionReactor.new(2u32, COOLANT_WATER)
+    rx.heat_capacity = 0i64
+    rx.fuel = 1_000i64
+    rx.burn_rate_target = 100i64
+    rx.coolant = I64_MAX
+    rx.heated_cap = I64_MAX
+    rx.active = true
+
+    let bl: Boiler = Boiler.new(2u32)
+    bl.heat_capacity = I64_MAX
+    bl.water = 10_000i64
+    bl.superheated_sodium = 10_000i64
+    Boiler.inject_heat_j(mut bl, I64_MAX)
+
+    let tb: Turbine = Turbine.new(4u32, 2u32, 2u32, 2u32, 1u32)
+    tb.steam = 10_000i64
+
+    let ev: EvapTower = EvapTower.new(10u32, TEMP_AMBIENT_MK)
+    ev.input = 10_000i64
+    ev.heater_j_per_tick = I64_MAX
+
+    let rf: RadiationField = RadiationField.new()
+    RadiationField.emit(mut rf, 0i32, 0i32, 0i32, 1_000_000i64)
+
+    let ma: ChemicalMix = ChemicalMix.empty()
+    let _: i64 = ChemicalMix.insert(mut ma, 1u32, 100i64)
+    let mb: ChemicalMix = ChemicalMix.empty()
+    let _: i64 = ChemicalMix.insert(mut mb, 2u32, 50i64)
+
+    let _: i64 = zero_alloc_thermo_adversarial_step(
+        mut hg_empty, mut hg, mut fp, mut rx, mut bl, mut tb, mut ev, mut rf, mut ma, mut mb,
+    )
+    assert hg.temp_mk[n2.to_u64()] == 1i64 && hg.temp_mk[n3.to_u64()] == 1i64
+    assert hg.temp_mk[n6.to_u64()] == TEMP_MAX_MK - 1i64 && hg.temp_mk[n7.to_u64()] == TEMP_MAX_MK - 1i64
 }

@@ -40,6 +40,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  skill                                         print self-contained SKILL.md for agents\n")
     b.push_str("  bench [--mods 200] [--nodes 10000] [--json]   run native fuse/mmap/SoA/trigram benchmark\n")
     b.push_str("  audit-legacy <mods-dir> [--json]              pure-Blood ZIP Central Directory JAR audit\n")
+    b.push_str("  audit-mods --dir <l>=<p> [--out <f>] [--json] audit mod JAR dirs for loaders, mixins & JiJ\n")
     b.push_str("  diff-png <a> <b> [--out-diff <p>] [--json]    compare PNGs (MAE %, RMSE, 5x crimson diff)\n")
     b.push_str("  docs [--root <d>] [--symbol <s>] [--json]     extract /// API docs as text or JSON\n")
     b.push_str("  arena-init --version <V> --game-dir <d>       create deterministic superflat arena world\n")
@@ -107,6 +108,8 @@ priv fn run_cli() -> u8 needs {
         return cmd_bench(args)
     } else if cmd == "audit-legacy" {
         return cmd_audit_legacy(args)
+    } else if cmd == "audit-mods" {
+        return cmd_audit_mods(args)
     } else if cmd == "diff-png" {
         return cmd_diff_png(args)
     } else if cmd == "docs" {
@@ -1596,4 +1599,422 @@ test "cli_launch_plan_resolve_lwjgl_audio_and_json" {
     assert null_opts_txt.contains("soundCategory_master:0.0\n")
     assert null_opts_txt.contains("narrator:0\n")
     assert null_opts_txt.contains("tutorialStep:none\n")
+}
+
+priv fn am_test_make_zip(names: Vec<str>, bodies: Vec<str>, compress: bool) -> Vec<u8> {
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let i: u64 = 0u64
+    let ok: bool = try {
+        while i < names.len() {
+            let body_bytes: [u8] = bodies[i]
+            zw.add_file(names[i], body_bytes, compress)?
+            i += 1u64
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    assert ok
+    zip.ZipWriter.finish(move zw)
+}
+
+priv fn am_test_has_warning_prefix(warnings: Vec<str>, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    let i: u64 = 0u64
+    while i < warnings.len() {
+        let wb: [u8] = warnings[i]
+        if wb.len() >= pb.len() {
+            let j: u64 = 0u64
+            let same: bool = true
+            while j < pb.len() {
+                if wb[j] != pb[j] {
+                    same = false
+                    break
+                }
+                j += 1u64
+            }
+            if same {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "cli_audit_mods_arg_parsing" {
+    assert AUDIT_MODS_MAX_WALK_DEPTH == 32u32
+    assert AUDIT_MODS_MAX_META_BYTES == 4_194_304u64
+
+    match parse_audit_mods_args(["audit-mods", "--dir", "pack=tmp/mods"]) {
+        .Ok { value } => {
+            assert !value.show_help
+            assert !value.as_json
+            assert value.out_path == ""
+            assert value.targets.len() == 1u64
+            assert value.targets[0u64].label == "pack"
+            assert value.targets[0u64].dir == "tmp/mods"
+            assert value.targets[0u64].source_ref == "pack"
+        },
+        .Err { .. } => assert false,
+    }
+
+    match parse_audit_mods_args([
+        "audit-mods",
+        "--dir", "ATM 10=C:\\Users\\alice\\AppData\\Roaming\\PrismLauncher\\mods",
+        "--dir", "extra=/opt/mods",
+        "--out", "tmp/out.json",
+        "--json",
+    ]) {
+        .Ok { value } => {
+            assert !value.show_help
+            assert value.as_json
+            assert value.out_path == "tmp/out.json"
+            assert value.targets.len() == 2u64
+            assert value.targets[0u64].label == "ATM 10"
+            assert value.targets[0u64].source_ref == "ATM 10"
+            assert !value.targets[0u64].source_ref.contains("alice")
+            assert value.targets[1u64].label == "extra"
+            assert value.targets[1u64].source_ref == "extra"
+        },
+        .Err { .. } => assert false,
+    }
+
+    match parse_audit_mods_args(["audit-mods", "--help"]) {
+        .Ok { value } => assert value.show_help,
+        .Err { .. } => assert false,
+    }
+    match parse_audit_mods_args(["audit-mods", "-h"]) {
+        .Ok { value } => assert value.show_help,
+        .Err { .. } => assert false,
+    }
+
+    // Bad argument combinations must all return Err (exit code 2 in cmd_audit_mods).
+    assert parse_audit_mods_args(["audit-mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--json"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "tmp/mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "=tmp/mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "   =tmp/mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "bad/lbl=tmp/mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "bad\\lbl=tmp/mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "bad:lbl=tmp/mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "-flag=tmp/mods"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack="]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=../evil"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=a/../b"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=-flag"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=\\\\.\\COM1"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=\\\\?\\C:\\x"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=C:rel"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=/"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=C:\\"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=tmp/m", "--out"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=tmp/m", "--out", ""]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=tmp/m", "--out", "../o.json"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=tmp/m", "--out", "tmp/dir/"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=tmp/m", "--out", "-o.json"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "--dir", "pack=tmp/m", "--bogus"]) is .Err
+    assert parse_audit_mods_args(["audit-mods", "positional"]) is .Err
+
+    // Portable source_ref must never leak absolute home-directory usernames.
+    let sr1: str = format_audit_source_ref("my-pack", "C:\\Users\\alice\\mods", "C:\\Users\\alice")
+    assert sr1 == "my-pack"
+    let sr2: str = format_audit_source_ref("", "C:\\Users\\alice\\mods", "C:\\Users\\alice")
+    assert !sr2.contains("alice")
+    let sr3: str = format_audit_source_ref("", "/home/bob/mods", "")
+    assert !sr3.contains("bob")
+    let sr4: str = format_audit_source_ref("", "/Users/carol", "")
+    assert !sr4.contains("carol")
+    let sr5: str = format_audit_source_ref("", "D:\\dev-dave\\mods", "D:\\dev-dave")
+    assert !sr5.contains("dev-dave")
+}
+
+test "cli_audit_mods_corrupt_and_bomb_tolerance" {
+    // Empty buffer -> read_failed:truncated.
+    let empty: Vec<u8> = Vec.new<u8>()
+    let j_empty: AuditModsJar = audit_mods_jar_bytes("empty.jar", empty.view_of())
+    assert j_empty.loader_format == "unknown"
+    assert j_empty.total_files == 0u64
+    assert am_test_has_warning_prefix(j_empty.parse_warnings, "read_failed:")
+
+    // Arbitrary garbage bytes -> read_failed:bad_eocd.
+    let junk: [u8] = "not a zip archive at all 0123456789abcdef"
+    let j_junk: AuditModsJar = audit_mods_jar_bytes("junk.jar", junk)
+    assert j_junk.loader_format == "unknown"
+    assert am_test_has_warning_prefix(j_junk.parse_warnings, "read_failed:bad_eocd")
+
+    // Truncated valid ZIP -> read_failed warning.
+    let good: Vec<u8> = am_test_make_zip(["fabric.mod.json"], ["{\"id\":\"ok\"}"], false)
+    let good_v: [u8] = good.view_of()
+    let j_trunc: AuditModsJar = audit_mods_jar_bytes("trunc.jar", good_v[0u64..good_v.len() / 2u64])
+    assert am_test_has_warning_prefix(j_trunc.parse_warnings, "read_failed:")
+
+    // High-ratio DEFLATE bomb in fabric.mod.json -> blocked without crashing.
+    let bomb_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    let bi: u64 = 0u64
+    while bi < 262_144u64 {
+        bomb_buf.push_byte(' ')
+        bi += 1u64
+    }
+    let bomb_str: str = bytes_to_str_lossy(bomb_buf)
+    let bomb_zip: Vec<u8> = am_test_make_zip(["fabric.mod.json"], [bomb_str], true)
+    let j_bomb: AuditModsJar = audit_mods_jar_bytes("bomb.jar", bomb_zip.view_of())
+    assert j_bomb.has_fabric
+    assert am_test_has_warning_prefix(j_bomb.parse_warnings, "read_failed:zip_bomb:fabric.mod.json")
+
+    // Metadata entry exceeding byte cap -> blocked with zip_bomb warning.
+    let j_cap: AuditModsJar = audit_mods_jar_bytes_bounded("cap.jar", good.view_of(), 4u64, 200u32)
+    assert am_test_has_warning_prefix(j_cap.parse_warnings, "read_failed:zip_bomb:fabric.mod.json")
+
+    // Corrupted payload byte (CRC-32 mismatch) -> read_failed:bad_crc.
+    let bad_crc: Vec<u8> = good.clone()
+    let payload_off: u64 = 30u64 + 15u64
+    if payload_off < bad_crc.len() {
+        bad_crc[payload_off] = bad_crc[payload_off] ^ 0x01u8
+    }
+    let j_crc: AuditModsJar = audit_mods_jar_bytes("badcrc.jar", bad_crc.view_of())
+    assert am_test_has_warning_prefix(j_crc.parse_warnings, "read_failed:bad_crc:fabric.mod.json")
+
+    // Malformed JSON in fabric.mod.json and mixins.json -> non-fatal parse warnings.
+    let bad_json_zip: Vec<u8> = am_test_make_zip(
+        ["fabric.mod.json", "mixins.json"],
+        ["{broken json", "[not an object]"],
+        false,
+    )
+    let j_bj: AuditModsJar = audit_mods_jar_bytes("badjson.jar", bad_json_zip.view_of())
+    assert j_bj.has_fabric
+    assert j_bj.loader_format == "fabric"
+    assert am_test_has_warning_prefix(j_bj.parse_warnings, "fabric_mod_json_parse_failed")
+    assert am_test_has_warning_prefix(j_bj.parse_warnings, "mixin_json_parse_failed:mixins.json")
+}
+
+test "cli_audit_mods_synthetic_jar_and_loaders" {
+    let inner_jar: Vec<u8> = am_test_make_zip(["inner.txt"], ["hi"], false)
+    let fabric_json: str = "// leading comment\n{\"id\":\"demo\",\"version\":\"1.2.3\",\"homepage\":\"https://example.com\",\"mixins\":[\"mixins.json\",],}"
+    let mixins_json: str = "{\"mixins\":[\"CommonMixin\"],\"client\":[\"ClientA\",\"ClientB\"],\"server\":[]}"
+
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let build_ok: bool = try {
+        zw.add_file("fabric.mod.json", fabric_json, true)?
+        zw.add_file("mixins.json", mixins_json, false)?
+        zw.add_file("META-INF/jars/foo.jar", inner_jar.view_of(), false)?
+        zw.add_file("com/example/Demo.class", "CAFEBABE", false)?
+        zw.add_file("assets/demo/textures/item/icon.png", "PNG", false)?
+        zw.add_file("assets/demo/lang/en_us.json", "{\"k\":\"v\"}", false)?
+        zw.add_file("data/demo/recipes/ingot.json", "{}", false)?
+        zw.add_file("assets/demo/models/item/icon.json", "{}", false)?
+        zw.add_file("demo.accesswidener", "accessWidener v2 named", false)?
+        zw.add_file("demo-refmap.json", "{}", false)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert build_ok
+    let fabric_bytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+
+    let jf: AuditModsJar = audit_mods_jar_bytes("demo.jar", fabric_bytes.view_of())
+    assert jf.mod_id == "demo"
+    assert jf.mod_version == "1.2.3"
+    assert jf.loader_format == "fabric"
+    assert jf.has_fabric
+    assert !jf.has_quilt
+    assert !jf.has_neoforge
+    assert !jf.has_forge
+    assert jf.nested_jars == 1u64
+    assert jf.nested_jar_bytes == inner_jar.len()
+    assert jf.mixin_configs.len() == 1u64
+    assert jf.mixin_configs[0u64] == "mixins.json"
+    assert jf.mixin_common == 1u64
+    assert jf.mixin_client == 2u64
+    assert jf.mixin_server == 0u64
+    assert jf.mixin_class_count == 3u64
+    assert jf.class_files == 1u64
+    assert jf.texture_files == 1u64
+    assert jf.lang_json_files == 1u64
+    assert jf.recipe_json_files == 1u64
+    assert jf.model_json_files == 1u64
+    assert jf.access_wideners == 1u64
+    assert jf.refmaps == 1u64
+    assert jf.parse_warnings.is_empty()
+
+    // Quilt JAR
+    let quilt_bytes: Vec<u8> = am_test_make_zip(
+        ["quilt.mod.json", "q.mixins.json"],
+        [
+            "{\"schema_version\":1,\"quilt_loader\":{\"id\":\"qmod\",\"version\":\"0.4.0\"},\"mixin\":\"q.mixins.json\"}",
+            "{\"mixins\":[\"QM1\"]}",
+        ],
+        false,
+    )
+    let jq: AuditModsJar = audit_mods_jar_bytes("qmod.jar", quilt_bytes.view_of())
+    assert jq.mod_id == "qmod"
+    assert jq.mod_version == "0.4.0"
+    assert jq.loader_format == "quilt"
+    assert jq.has_quilt
+    assert jq.mixin_configs.len() == 1u64
+    assert jq.mixin_class_count == 1u64
+
+    // NeoForge JAR
+    let neo_bytes: Vec<u8> = am_test_make_zip(
+        ["META-INF/neoforge.mods.toml", "nf.mixins.json"],
+        [
+            "[[mods]]\nmodId=\"nfmod\" # inline comment\nversion='2.0.1'\n[[mixins]]\nconfig=\"nf.mixins.json\"\n",
+            "{\"server\":[\"S1\"]}",
+        ],
+        false,
+    )
+    let jn: AuditModsJar = audit_mods_jar_bytes("nfmod.jar", neo_bytes.view_of())
+    assert jn.mod_id == "nfmod"
+    assert jn.mod_version == "2.0.1"
+    assert jn.loader_format == "neoforge"
+    assert jn.has_neoforge
+    assert jn.mixin_server == 1u64
+
+    // Forge JAR with ${file.jarVersion} substitution and folded MANIFEST.MF MixinConfigs
+    let forge_bytes: Vec<u8> = am_test_make_zip(
+        ["META-INF/mods.toml", "META-INF/MANIFEST.MF", "fg.mixins.json"],
+        [
+            r#"[[mods]]
+modId = "fgmod"
+version = "${file.jarVersion}"
+"#,
+            "Manifest-Version: 1.0\r\nImplementation-Version: 3.1.4\r\nMixinConfigs: fg.mix\r\n ins.json\r\n",
+            "{\"mixins\":[\"F1\",\"F2\"]}",
+        ],
+        false,
+    )
+    let jg: AuditModsJar = audit_mods_jar_bytes("fgmod.jar", forge_bytes.view_of())
+    assert jg.mod_id == "fgmod"
+    assert jg.mod_version == "3.1.4"
+    assert jg.loader_format == "forge"
+    assert jg.has_forge
+    assert jg.mixin_class_count == 2u64
+
+    // Legacy Forge mcmod.info JAR
+    let legacy_bytes: Vec<u8> = am_test_make_zip(
+        ["mcmod.info"],
+        ["[{\"modid\":\"oldmod\",\"version\":\"1.0\"}]"],
+        false,
+    )
+    let jl: AuditModsJar = audit_mods_jar_bytes("oldmod.jar", legacy_bytes.view_of())
+    assert jl.mod_id == "oldmod"
+    assert jl.mod_version == "1.0"
+    assert jl.loader_format == "forge_legacy"
+    assert jl.has_forge
+
+    // Aggregate into a report and verify deterministic valid RFC 8259 JSON + table.
+    let dtot: AuditModsTotals = audit_mods_empty_totals()
+    audit_mods_add_jar_to_totals(mut dtot, jf)
+    audit_mods_add_jar_to_totals(mut dtot, jq)
+    audit_mods_add_jar_to_totals(mut dtot, jn)
+    audit_mods_add_jar_to_totals(mut dtot, jg)
+    audit_mods_add_jar_to_totals(mut dtot, jl)
+    assert dtot.active_jar_count == 5u64
+    assert dtot.fabric_mods == 1u64
+    assert dtot.quilt_mods == 1u64
+    assert dtot.neoforge_mods == 1u64
+    assert dtot.forge_mods == 2u64
+    assert dtot.nested_jars == 1u64
+    assert dtot.mixin_config_count == 4u64
+    assert dtot.mixin_class_count == 7u64
+    assert dtot.mods_with_mixins == 4u64
+
+    let jars_vec: Vec<AuditModsJar> = Vec.new<AuditModsJar>()
+    jars_vec.push(move jf)
+    jars_vec.push(move jq)
+    jars_vec.push(move jn)
+    jars_vec.push(move jg)
+    jars_vec.push(move jl)
+    let dirs_vec: Vec<AuditModsDirReport> = Vec.new<AuditModsDirReport>()
+    dirs_vec.push(AuditModsDirReport {
+        label: "pack",
+        source_ref: "pack",
+        present: true,
+        totals: dtot,
+        jars: move jars_vec,
+    })
+    let rep: AuditModsReport = AuditModsReport {
+        ok: true,
+        dirs: move dirs_vec,
+        totals: dtot,
+    }
+    let js1: str = format_audit_mods_json(rep)
+    let js2: str = format_audit_mods_json(rep)
+    assert js1 == js2
+    assert js1.contains("\"ok\":true")
+    assert js1.contains("\"dirs\":[")
+    assert js1.contains("\"totals\":{")
+    assert js1.contains("\"fabric_mods\":1")
+    assert js1.contains("\"quilt_mods\":1")
+    assert js1.contains("\"neoforge_mods\":1")
+    assert js1.contains("\"forge_mods\":2")
+    assert js1.contains("\"nested_jars\":1")
+
+    let cur: std.json.Cursor = std.json.Cursor.new(js1)
+    let valid_json: bool = try {
+        let _r: [u8] = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid_json
+
+    let txt: str = format_audit_mods_text(rep)
+    assert txt.contains("marrow audit-mods")
+    assert txt.contains("pack")
+    assert txt.contains("TOTAL")
+    assert txt.contains("F:1 N:1 G:2 Q:1")
+}
+
+test "cli_audit_mods_temp_dir_walk_and_missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-am-unit-tmp")
+        try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+        defer {
+            try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+        }
+        let sub: str = pjoin(base, "sub")
+        assert fs_mkdir_all(sub)
+
+        let inner: Vec<u8> = am_test_make_zip(["a.txt"], ["x"], false)
+        let zw: zip.ZipWriter = zip.ZipWriter.new()
+        let ok: bool = try {
+            zw.add_file("fabric.mod.json", "{\"id\":\"tmod\",\"version\":\"1.0.0\",\"mixins\":[\"mixins.json\"]}", false)?
+            zw.add_file("mixins.json", "{\"mixins\":[\"M1\"]}", false)?
+            zw.add_file("META-INF/jars/foo.jar", inner.view_of(), false)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert ok
+        let jar_bytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+        assert fs_write_bytes(pjoin(base, "tmod.jar"), jar_bytes.view_of())
+        let bad_bytes: [u8] = "corrupt-jar-bytes"
+        assert fs_write_bytes(pjoin(sub, "broken.jar"), bad_bytes)
+        assert fs_write_text(pjoin(base, "off.jar.disabled"), "disabled")
+
+        let rep: AuditModsDirReport = audit_mods_dir(AuditModsTarget {
+            label: "unit",
+            dir: base.clone(),
+            source_ref: "unit",
+        })
+        assert rep.present
+        assert rep.source_ref == "unit"
+        assert rep.totals.active_jar_count == 2u64
+        assert rep.totals.disabled_jar_count == 1u64
+        assert rep.totals.fabric_mods == 1u64
+        assert rep.totals.nested_jars == 1u64
+        assert rep.totals.mixin_config_count == 1u64
+        assert rep.totals.parse_warning_count == 1u64
+        assert rep.jars.len() == 2u64
+
+        let miss: AuditModsDirReport = audit_mods_dir(AuditModsTarget {
+            label: "nope",
+            dir: pjoin(base, "does-not-exist"),
+            source_ref: "nope",
+        })
+        assert !miss.present
+        assert miss.totals.active_jar_count == 0u64
+    }
 }

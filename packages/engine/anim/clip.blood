@@ -108,18 +108,19 @@ pub fn AnimPlayer.new() -> AnimPlayer {
     }
 }
 
-/// Transitions playback to `clip` starting at `0.0` seconds.
+/// Transitions playback to `clip` starting at `0.0` seconds (negative values normalize to `-1`).
 /// When `crossfade_s > 0` and a different clip is already playing (`cur_clip >= 0`),
 /// retains the previous clip as `prev_clip` for a linear crossfade of `crossfade_s` seconds.
 pub fn AnimPlayer.play(mut p: AnimPlayer, clip: i32, crossfade_s: f32) {
-    if clip >= 0i32
+    let target: i32 = if clip < 0i32 { -1i32 } else { clip }
+    if target >= 0i32
         && crossfade_s > 0.0f32
         && std.f32.is_finite(crossfade_s)
         && p.cur_clip >= 0i32
-        && clip != p.cur_clip
+        && target != p.cur_clip
     {
         p.prev_clip = p.cur_clip
-        p.prev_time = p.cur_time
+        p.prev_time = finite_f32_or(p.cur_time, 0.0f32)
         p.blend_t = 0.0f32
         p.blend_dur = crossfade_s
     } else {
@@ -128,24 +129,39 @@ pub fn AnimPlayer.play(mut p: AnimPlayer, clip: i32, crossfade_s: f32) {
         p.blend_t = 0.0f32
         p.blend_dur = 0.0f32
     }
-    p.cur_clip = clip
+    p.cur_clip = target
     p.cur_time = 0.0f32
 }
 
+priv fn advance_clock(cur: f32, delta: f32) -> f32 {
+    let base: f32 = finite_f32_or(cur, 0.0f32)
+    let next: f32 = (base.to_f64() + delta.to_f64()).to_f32()
+    if std.f32.is_finite(next) { no_neg_zero(next) } else { base }
+}
+
 /// Advances playback clocks by `dt_s * speed` and any active crossfade by `dt_s` seconds.
-/// Clears `prev_clip` once the crossfade completes. Ignores non-positive or non-finite `dt_s`.
+/// Clears `prev_clip` once the crossfade completes. Ignores non-positive or non-finite `dt_s`,
+/// and keeps playback clocks finite on extreme `speed` or overflow.
 pub fn AnimPlayer.advance(mut p: AnimPlayer, dt_s: f32) {
     if !(dt_s > 0.0f32) || !std.f32.is_finite(dt_s) {
         return
     }
-    let raw_scaled: f32 = if std.f32.is_finite(p.speed) { dt_s * p.speed } else { 0.0f32 }
-    let scaled: f32 = if std.f32.is_finite(raw_scaled) { raw_scaled } else { 0.0f32 }
+    let scaled: f32 = if std.f32.is_finite(p.speed) {
+        let raw: f32 = (dt_s.to_f64() * p.speed.to_f64()).to_f32()
+        if std.f32.is_finite(raw) { no_neg_zero(raw) } else { 0.0f32 }
+    } else {
+        0.0f32
+    }
     if p.cur_clip >= 0i32 {
-        p.cur_time += scaled
+        p.cur_time = advance_clock(p.cur_time, scaled)
     }
     if p.prev_clip >= 0i32 {
-        p.prev_time += scaled
-        p.blend_t += dt_s
+        p.prev_time = advance_clock(p.prev_time, scaled)
+        p.blend_t = if std.f32.is_finite(p.blend_t) {
+            (p.blend_t.to_f64() + dt_s.to_f64()).to_f32()
+        } else {
+            p.blend_dur
+        }
         if !(p.blend_dur > 0.0f32)
             || !std.f32.is_finite(p.blend_dur)
             || !std.f32.is_finite(p.blend_t)
@@ -155,6 +171,8 @@ pub fn AnimPlayer.advance(mut p: AnimPlayer, dt_s: f32) {
             p.prev_time = 0.0f32
             p.blend_t = 0.0f32
             p.blend_dur = 0.0f32
+        } else {
+            p.blend_t = no_neg_zero(p.blend_t)
         }
     }
 }
@@ -164,20 +182,47 @@ pub fn AnimPlayer.blend_alpha(p: AnimPlayer) -> f32 {
     if p.prev_clip < 0i32 || !(p.blend_dur > 0.0f32) || !std.f32.is_finite(p.blend_dur) {
         1.0f32
     } else {
-        math.clamp01(p.blend_t / p.blend_dur)
+        let ratio: f64 = p.blend_t.to_f64() / p.blend_dur.to_f64()
+        math.clamp_f64(ratio, 0.0f64, 1.0f64).to_f32()
     }
 }
 
-priv fn lerp_f32_via_f64(a: f32, b: f32, u: f64) -> f32 {
-    let a64: f64 = a.to_f64()
-    (a64 + (b.to_f64() - a64) * u).to_f32()
+priv fn kf_clean_val(kf: Keyframe, fallback: f32) -> (f32, f32, f32) {
+    (
+        finite_f32_or(kf.x, fallback),
+        finite_f32_or(kf.y, fallback),
+        finite_f32_or(kf.z, fallback),
+    )
 }
 
-priv fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f64) -> f32 {
-    let q0: f64 = p0.to_f64()
-    let q1: f64 = p1.to_f64()
-    let q2: f64 = p2.to_f64()
-    let q3: f64 = p3.to_f64()
+priv fn kf_before(kfs: [Keyframe], off: u64, a: u64, b: u64) -> bool {
+    let ta: f32 = kfs[off + a].time_s
+    let tb: f32 = kfs[off + b].time_s
+    ta < tb || (ta == tb && a < b)
+}
+
+priv fn track_is_sorted_finite(kfs: [Keyframe], off: u64, klen: u64) -> bool {
+    let prev: f32 = kfs[off].time_s
+    if !std.f32.is_finite(prev) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < klen {
+        let cur: f32 = kfs[off + i].time_s
+        if !std.f32.is_finite(cur) || cur < prev {
+            return false
+        }
+        prev = cur
+        i += 1u64
+    }
+    true
+}
+
+priv fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f64, fallback: f32) -> f32 {
+    let q0: f64 = finite_f32_or(p0, fallback).to_f64()
+    let q1: f64 = finite_f32_or(p1, fallback).to_f64()
+    let q2: f64 = finite_f32_or(p2, fallback).to_f64()
+    let q3: f64 = finite_f32_or(p3, fallback).to_f64()
     let t2: f64 = t * t
     let t3: f64 = t2 * t
     let v: f64 = 0.5f64 * (
@@ -186,17 +231,140 @@ priv fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f64) -> f32 {
         + (2.0f64 * q0 - 5.0f64 * q1 + 4.0f64 * q2 - q3) * t2
         + (-q0 + 3.0f64 * q1 - 3.0f64 * q2 + q3) * t3
     )
-    v.to_f32()
+    let r: f32 = v.to_f32()
+    if std.f32.is_finite(r) {
+        no_neg_zero(r)
+    } else {
+        lerp_finite_f32(p1, p2, t, fallback)
+    }
 }
 
-priv fn eval_track(kfs: [Keyframe], off: u64, klen: u64, t: f32) -> (f32, f32, f32) {
+priv fn eval_segment(
+    k0: Keyframe,
+    k1: Keyframe,
+    k2: Keyframe,
+    k3: Keyframe,
+    t: f32,
+    fallback: f32,
+) -> (f32, f32, f32) {
+    let t1: f64 = k1.time_s.to_f64()
+    let span: f64 = k2.time_s.to_f64() - t1
+    let u: f64 = if span > 0.0f64 && std.f64.is_finite(span) {
+        math.clamp_f64((t.to_f64() - t1) / span, 0.0f64, 1.0f64)
+    } else {
+        0.0f64
+    }
+    match k1.interp {
+        .Step => kf_clean_val(k1, fallback),
+        .Linear => (
+            lerp_finite_f32(k1.x, k2.x, u, fallback),
+            lerp_finite_f32(k1.y, k2.y, u, fallback),
+            lerp_finite_f32(k1.z, k2.z, u, fallback),
+        ),
+        .CatmullRom => (
+            catmull_rom(k0.x, k1.x, k2.x, k3.x, u, fallback),
+            catmull_rom(k0.y, k1.y, k2.y, k3.y, u, fallback),
+            catmull_rom(k0.z, k1.z, k2.z, k3.z, u, fallback),
+        ),
+    }
+}
+
+priv fn eval_track_unsorted(
+    kfs: [Keyframe],
+    off: u64,
+    klen: u64,
+    t: f32,
+    fallback: f32,
+) -> Option<(f32, f32, f32)> {
+    let has_any: bool = false
+    let min_i: u64 = 0u64
+    let max_i: u64 = 0u64
+    let has_le: bool = false
+    let k1_i: u64 = 0u64
+    let has_gt: bool = false
+    let k2_i: u64 = 0u64
+    let i: u64 = 0u64
+    while i < klen {
+        let ts: f32 = kfs[off + i].time_s
+        if std.f32.is_finite(ts) {
+            if !has_any {
+                has_any = true
+                min_i = i
+                max_i = i
+            } else {
+                if kf_before(kfs, off, i, min_i) {
+                    min_i = i
+                }
+                if kf_before(kfs, off, max_i, i) {
+                    max_i = i
+                }
+            }
+            if ts <= t {
+                if !has_le || kf_before(kfs, off, k1_i, i) {
+                    has_le = true
+                    k1_i = i
+                }
+            } else if !has_gt || kf_before(kfs, off, i, k2_i) {
+                has_gt = true
+                k2_i = i
+            }
+        }
+        i += 1u64
+    }
+    if !has_any {
+        return .None
+    }
+    let first: Keyframe = kfs[off + min_i]
+    if t <= first.time_s {
+        return .Some(kf_clean_val(first, fallback))
+    }
+    let last: Keyframe = kfs[off + max_i]
+    if t >= last.time_s || !has_le || !has_gt {
+        return .Some(kf_clean_val(last, fallback))
+    }
+    let k1: Keyframe = kfs[off + k1_i]
+    let k2: Keyframe = kfs[off + k2_i]
+    if !(k1.interp is .CatmullRom) {
+        return .Some(eval_segment(k1, k1, k2, k2, t, fallback))
+    }
+    let has_k0: bool = false
+    let k0_i: u64 = k1_i
+    let has_k3: bool = false
+    let k3_i: u64 = k2_i
+    let j: u64 = 0u64
+    while j < klen {
+        if std.f32.is_finite(kfs[off + j].time_s) {
+            if kf_before(kfs, off, j, k1_i) && (!has_k0 || kf_before(kfs, off, k0_i, j)) {
+                has_k0 = true
+                k0_i = j
+            }
+            if kf_before(kfs, off, k2_i, j) && (!has_k3 || kf_before(kfs, off, j, k3_i)) {
+                has_k3 = true
+                k3_i = j
+            }
+        }
+        j += 1u64
+    }
+    .Some(eval_segment(kfs[off + k0_i], k1, k2, kfs[off + k3_i], t, fallback))
+}
+
+priv fn eval_track(
+    kfs: [Keyframe],
+    off: u64,
+    klen: u64,
+    t: f32,
+    fallback: f32,
+) -> Option<(f32, f32, f32)> {
+    if !track_is_sorted_finite(kfs, off, klen) {
+        return eval_track_unsorted(kfs, off, klen, t, fallback)
+    }
     let first: Keyframe = kfs[off]
     if klen == 1u64 || t <= first.time_s {
-        return (first.x, first.y, first.z)
+        return .Some(kf_clean_val(first, fallback))
     }
     let last: Keyframe = kfs[off + klen - 1u64]
     if t >= last.time_s {
-        return (last.x, last.y, last.z)
+        return .Some(kf_clean_val(last, fallback))
     }
     let lo: u64 = 0u64
     let hi: u64 = klen - 1u64
@@ -210,40 +378,22 @@ priv fn eval_track(kfs: [Keyframe], off: u64, klen: u64, t: f32) -> (f32, f32, f
     }
     let k1: Keyframe = kfs[off + lo]
     let k2: Keyframe = kfs[off + lo + 1u64]
-    let t1: f64 = k1.time_s.to_f64()
-    let span: f64 = k2.time_s.to_f64() - t1
-    let u: f64 = if span > 1.0e-12f64 && std.f64.is_finite(span) {
-        math.clamp_f64((t.to_f64() - t1) / span, 0.0f64, 1.0f64)
-    } else {
-        0.0f64
-    }
-    match k1.interp {
-        .Step => (k1.x, k1.y, k1.z),
-        .Linear => (
-            lerp_f32_via_f64(k1.x, k2.x, u),
-            lerp_f32_via_f64(k1.y, k2.y, u),
-            lerp_f32_via_f64(k1.z, k2.z, u),
-        ),
-        .CatmullRom => {
-            let k0: Keyframe = if lo > 0u64 { kfs[off + lo - 1u64] } else { k1 }
-            let k3: Keyframe = if lo + 2u64 < klen { kfs[off + lo + 2u64] } else { k2 }
-            (
-                catmull_rom(k0.x, k1.x, k2.x, k3.x, u),
-                catmull_rom(k0.y, k1.y, k2.y, k3.y, u),
-                catmull_rom(k0.z, k1.z, k2.z, k3.z, u),
-            )
-        },
-    }
+    let k0: Keyframe = if lo > 0u64 { kfs[off + lo - 1u64] } else { k1 }
+    let k3: Keyframe = if lo + 2u64 < klen { kfs[off + lo + 2u64] } else { k2 }
+    .Some(eval_segment(k0, k1, k2, k3, t, fallback))
 }
 
 /// Samples `clip` at `time_s` seconds into `out_pose` for `skel` with zero heap allocations.
 ///
 /// Resets `out_pose` to `skel`'s bind pose first, applies `clip.loop_mode` (`Once` leaves
-/// the bind pose when `length_s > 0` and `time_s > length_s`), binary-searches each track's
-/// bracketing keyframes, and converts `Rotation` keyframes (radians) via `quat_from_euler_zyx`.
+/// the bind pose when `length_s > 0` and `time_s > length_s`), searches each track's
+/// bracketing keyframes (falling back to a zero-allocation linear scan matching stable order
+/// if keyframes are unsorted or contain non-finite timestamps), skips tracks with only
+/// non-finite timestamps, replaces non-finite keyframe values with `0.0` (position/rotation)
+/// or `1.0` (scale), and converts `Rotation` keyframes (radians) via `quat_from_euler_zyx`.
 pub fn sample_clip(skel: Skeleton, clip: AnimClip, time_s: f32, mut out_pose: Pose) {
     pose_reset_bind(skel, mut out_pose)
-    let raw_t: f32 = if std.f32.is_finite(time_s) { time_s } else { 0.0f32 }
+    let raw_t: f32 = finite_f32_or(time_s, 0.0f32)
     let len: f32 = if std.f32.is_finite(clip.length_s) && clip.length_s > 0.0f32 {
         clip.length_s
     } else {
@@ -291,17 +441,20 @@ pub fn sample_clip(skel: Skeleton, clip: AnimClip, time_s: f32, mut out_pose: Po
                 .Some(bi_u32) => {
                     let bi: u64 = bi_u32.to_u64()
                     if bi < max_pose {
-                        let val: (f32, f32, f32) = eval_track(kfs, off, klen, eff_t)
-                        match tr.kind {
-                            .Position => {
-                                out_pose.pos[bi] = [val.0, val.1, val.2]
-                            },
-                            .Rotation => {
-                                out_pose.rot[bi] = quat_from_euler_zyx(val.0, val.1, val.2)
-                            },
-                            .Scale => {
-                                out_pose.scale[bi] = [val.0, val.1, val.2]
-                            },
+                        let fallback: f32 = if tr.kind is .Scale { 1.0f32 } else { 0.0f32 }
+                        let val_opt: Option<(f32, f32, f32)> = eval_track(kfs, off, klen, eff_t, fallback)
+                        if val_opt is .Some(val) {
+                            match tr.kind {
+                                .Position => {
+                                    out_pose.pos[bi] = [val.0, val.1, val.2]
+                                },
+                                .Rotation => {
+                                    out_pose.rot[bi] = quat_from_euler_zyx(val.0, val.1, val.2)
+                                },
+                                .Scale => {
+                                    out_pose.scale[bi] = [val.0, val.1, val.2]
+                                },
+                            }
                         }
                     }
                 },
@@ -331,6 +484,7 @@ pub fn sample_player(skel: Skeleton, clips: [AnimClip], player: AnimPlayer, mut 
         sample_clip(skel, clips[pi], player.prev_time, mut scratch)
         sample_clip(skel, clips[ci], player.cur_time, mut out_pose)
         let alpha: f32 = player.blend_alpha()
+        let alpha64: f64 = alpha.to_f64()
         let count: u64 = min_u64(pose_len(scratch), pose_len(out_pose))
         let i: u64 = 0u64
         while i < count {
@@ -339,15 +493,15 @@ pub fn sample_player(skel: Skeleton, clips: [AnimClip], player: AnimPlayer, mut 
             let sa: [f32; 3] = scratch.scale[i]
             let sb: [f32; 3] = out_pose.scale[i]
             out_pose.pos[i] = [
-                math.lerp(pa[0], pb[0], alpha),
-                math.lerp(pa[1], pb[1], alpha),
-                math.lerp(pa[2], pb[2], alpha),
+                lerp_finite_f32(pa[0], pb[0], alpha64, 0.0f32),
+                lerp_finite_f32(pa[1], pb[1], alpha64, 0.0f32),
+                lerp_finite_f32(pa[2], pb[2], alpha64, 0.0f32),
             ]
             out_pose.rot[i] = quat_slerp(scratch.rot[i], out_pose.rot[i], alpha)
             out_pose.scale[i] = [
-                math.lerp(sa[0], sb[0], alpha),
-                math.lerp(sa[1], sb[1], alpha),
-                math.lerp(sa[2], sb[2], alpha),
+                lerp_finite_f32(sa[0], sb[0], alpha64, 1.0f32),
+                lerp_finite_f32(sa[1], sb[1], alpha64, 1.0f32),
+                lerp_finite_f32(sa[2], sb[2], alpha64, 1.0f32),
             ]
             i += 1u64
         }
@@ -409,7 +563,7 @@ priv fn parse_vec3_array(c: std.json.Cursor) -> (f32, f32, f32) fails { AnimErro
                 if !std.f32.is_finite(f) {
                     fail AnimError.InvalidValue { offset: ec.offset() }
                 }
-                vals[idx] = f
+                vals[idx] = no_neg_zero(f)
                 idx += 1u64
             },
         }
@@ -431,7 +585,8 @@ priv fn parse_vec3_or_scale(c: std.json.Cursor, kind: ChannelKind) -> (f32, f32,
                 if !std.f32.is_finite(f) {
                     fail AnimError.InvalidValue { offset: c.offset() }
                 }
-                (f, f, f)
+                let fc: f32 = no_neg_zero(f)
+                (fc, fc, fc)
             } else {
                 fail AnimError.InvalidType { offset: c.offset() }
             }
@@ -519,7 +674,7 @@ priv fn sort_keyframes_range(mut kfs: Vec<Keyframe>, start: u64, count: u64) {
 }
 
 priv fn scale_channel(v: (f32, f32, f32), factor: f32) -> (f32, f32, f32) {
-    (v.0 * factor, v.1 * factor, v.2 * factor)
+    (no_neg_zero(v.0 * factor), no_neg_zero(v.1 * factor), no_neg_zero(v.2 * factor))
 }
 
 priv fn parse_channel(

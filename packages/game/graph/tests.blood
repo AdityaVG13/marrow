@@ -1475,3 +1475,678 @@ test "zero_alloc_hot_paths_extended" {
     )
     assert acc == 5832u64 + 1u64 + 0u64 + 3u64 + 15u64 + 1u64
 }
+
+priv const FUZZ_SEED_256: u64 = 0x6D6172726F77u64
+priv const GRAPH_I64_MAX: i64 = 9_223_372_036_854_775_807i64
+priv const GRAPH_U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+@derive(Copy, Eq)
+priv struct SumU128 {
+    /// Upper 64 bits of the exact unsigned 128-bit sum.
+    pub hi: u64
+    /// Lower 64 bits of the exact unsigned 128-bit sum.
+    pub lo: u64
+}
+
+priv fn sum_u128_zero() -> SumU128 {
+    SumU128 { hi: 0u64, lo: 0u64 }
+}
+
+priv fn sum_u128_add_u64(acc: SumU128, x: u64) -> SumU128 {
+    if x > GRAPH_U64_MAX - acc.lo {
+        let lo: u64 = x - (GRAPH_U64_MAX - acc.lo) - 1u64
+        SumU128 { hi: acc.hi + 1u64, lo: lo }
+    } else {
+        SumU128 { hi: acc.hi, lo: acc.lo + x }
+    }
+}
+
+priv fn sum_i64_slice_u128(xs: [i64]) -> SumU128 {
+    let acc: SumU128 = sum_u128_zero()
+    let i: u64 = 0u64
+    let n: u64 = xs.len()
+    while i < n {
+        assert xs[i] >= 0i64
+        acc = sum_u128_add_u64(acc, xs[i].to_u64())
+        i += 1u64
+    }
+    acc
+}
+
+priv fn pick_edge_weight(mut rng: [u64; 1]) -> u32 {
+    let mode: u64 = rng_range(mut rng, 5u64)
+    if mode == 0u64 {
+        0u32
+    } else if mode == 1u64 {
+        1u32
+    } else if mode == 2u64 {
+        0xFFFFFFFFu32
+    } else if mode == 3u64 {
+        (rng_next(mut rng) & 0xFFFFu64).to_u32()
+    } else {
+        (rng_next(mut rng) & 0xFFFFFFFFu64).to_u32()
+    }
+}
+
+priv fn pick_node_cap(mut rng: [u64; 1]) -> i64 {
+    let mode: u64 = rng_range(mut rng, 6u64)
+    if mode == 0u64 {
+        0i64
+    } else if mode == 1u64 {
+        1i64
+    } else if mode == 2u64 {
+        GRAPH_I64_MAX
+    } else if mode == 3u64 {
+        GRAPH_I64_MAX - 1i64
+    } else if mode == 4u64 {
+        rng_range(mut rng, 10_000u64).to_i64()
+    } else {
+        (rng_next(mut rng) & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+    }
+}
+
+priv fn pick_node_amount(mut rng: [u64; 1], cap: i64) -> i64 {
+    if cap <= 0i64 {
+        return 0i64
+    }
+    let mode: u64 = rng_range(mut rng, 5u64)
+    if mode == 0u64 {
+        0i64
+    } else if mode == 1u64 {
+        cap
+    } else if mode == 2u64 {
+        cap - 1i64
+    } else if mode == 3u64 {
+        1i64
+    } else {
+        (rng_next(mut rng) % (cap.to_u64() + 1u64)).to_i64()
+    }
+}
+
+priv fn flow_transfer_edge(
+    mut amounts: Vec<i64>,
+    caps: [i64],
+    src: u64,
+    dst: u64,
+    w: u32,
+) {
+    if src == dst || w == 0u32 {
+        return
+    }
+    let avail: i64 = amounts[src]
+    let dst_cap: i64 = caps[dst]
+    let dst_amt: i64 = amounts[dst]
+    if avail <= 0i64 || dst_amt >= dst_cap {
+        return
+    }
+    let space: i64 = dst_cap - dst_amt
+    let lim: i64 = w.to_i64()
+    let m1: i64 = if avail < space { avail } else { space }
+    let moved: i64 = if m1 < lim { m1 } else { lim }
+    if moved > 0i64 {
+        amounts[src] = avail - moved
+        amounts[dst] = dst_amt + moved
+    }
+}
+
+priv fn compiled_csr_flow_step(g: CsrGraph, mut amounts: Vec<i64>, caps: [i64]) {
+    let n: u32 = CsrGraph.node_count(g)
+    let u: u32 = 0u32
+    while u < n {
+        let (lo, hi) = CsrGraph.neighbors_range(g, u)
+        let ei: u64 = lo.to_u64()
+        let end: u64 = hi.to_u64()
+        let uu: u64 = u.to_u64()
+        while ei < end {
+            let v: u64 = g.col_idx[ei].to_u64()
+            if v < amounts.len() && v < caps.len() {
+                flow_transfer_edge(mut amounts, caps, uu, v, g.edge_w[ei])
+            }
+            ei += 1u64
+        }
+        u += 1u32
+    }
+}
+
+priv fn uncompiled_edge_flow_step(
+    n: u32,
+    edges: [CsrEdge],
+    mut amounts: Vec<i64>,
+    caps: [i64],
+) {
+    let m: u64 = edges.len()
+    let u: u32 = 0u32
+    while u < n {
+        let uu: u64 = u.to_u64()
+        let k: u64 = 0u64
+        while k < m {
+            let e: CsrEdge = edges[k]
+            if e.src == u && e.dst < n {
+                flow_transfer_edge(mut amounts, caps, uu, e.dst.to_u64(), e.w)
+            }
+            k += 1u64
+        }
+        u += 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_csr_tick_step(
+    mut g: CsrGraph,
+    node_count: u32,
+    edges: [CsrEdge],
+    active: [u8],
+    mut cursor: Vec<u32>,
+    mut queue: Vec<u32>,
+    mut dist: Vec<i32>,
+    mut amounts: Vec<i64>,
+    caps: [i64],
+    mut gm: GridManager,
+    mut router: ChannelRouter,
+    ext_idx: u32,
+    mut route_out: [u32],
+    mut rn: RedstoneNet,
+) -> u64 {
+    let acc: u64 = 0u64
+    let tick: u32 = 0u32
+    while tick < 16u32 {
+        CsrGraph.rebuild_with_scratch(mut g, node_count, edges, mut cursor)
+        CsrGraph.compute_components_masked(mut g, active, mut queue)
+        CsrGraph.bfs_distances_with_queue(g, 0u32, 8i32, mut dist, mut queue)
+        let (_, _) = CsrGraph.neighbors_range(g, 0xFFFFFFFFu32)
+        compiled_csr_flow_step(g, mut amounts, caps)
+        let clean: bool = GridManager.rebuild_if_dirty(mut gm)
+        GridManager.mark_dirty(mut gm)
+        let dirty: bool = GridManager.rebuild_if_dirty(mut gm)
+        let rw: u32 = ChannelRouter.plan_routes(mut router, ext_idx, mut route_out)
+        RedstoneNet.evaluate(mut rn, g)
+        acc += g.comp_count.to_u64() + rw.to_u64()
+        if !clean && dirty {
+            acc += 1u64
+        }
+        tick += 1u32
+    }
+    acc
+}
+
+test "graph_adversarial_edge_cases_and_uncompiled_csr" {
+    // Empty CsrGraph with only OOB edges.
+    let oob_edges: Vec<CsrEdge> = Vec.new<CsrEdge>()
+    oob_edges.push(CsrEdge { src: 0u32, dst: 0u32, w: 0u32, flags: 0u16 })
+    oob_edges.push(CsrEdge { src: 0xFFFFFFFFu32, dst: 0u32, w: 0xFFFFFFFFu32, flags: 1u16 })
+    let g0: CsrGraph = CsrGraph.from_edges(0u32, oob_edges.view_of())
+    assert CsrGraph.node_count(g0) == 0u32
+    assert CsrGraph.edge_count(g0) == 0u32
+    assert CsrGraph.neighbors_range(g0, 0u32) == (0u32, 0u32)
+    assert CsrGraph.neighbors_range(g0, 0xFFFFFFFFu32) == (0u32, 0u32)
+    CsrGraph.compute_components(mut g0)
+    assert g0.comp_count == 0u32
+    let dist0: Vec<i32> = Vec.new<i32>()
+    CsrGraph.bfs_distances(g0, 0u32, 10i32, mut dist0)
+    assert dist0.len() == 0u64
+
+    // Empty GridManager and OOB operations.
+    let gm0: GridManager = GridManager.new(0u64)
+    assert GridManager.node_count(gm0) == 0u32
+    assert !GridManager.rebuild_if_dirty(mut gm0)
+    assert GridManager.component_of(gm0, 0u32) == COMP_NONE
+    assert GridManager.component_of(gm0, COMP_NONE) == COMP_NONE
+    assert !GridManager.same_component(gm0, 0u32, 0u32)
+    assert GridManager.remove_node(mut gm0, 0u32).is_none()
+    assert !GridManager.add_edge(mut gm0, 0u32, 1u32, 1u32, 0u16)
+    assert !GridManager.remove_edge(mut gm0, 0u32, 0u32)
+    assert !GridManager.set_node_data(mut gm0, 0xFFFFFFFFu32, 7u32)
+    assert GridManager.node_data(gm0, 0xFFFFFFFFu32).is_none()
+
+    // Single-node CsrGraph with self-loops (0 and u32.MAX weights) and OOB edges.
+    let e1: Vec<CsrEdge> = Vec.new<CsrEdge>()
+    e1.push(CsrEdge { src: 0u32, dst: 0u32, w: 0u32, flags: 0u16 })
+    e1.push(CsrEdge { src: 0u32, dst: 0u32, w: 0xFFFFFFFFu32, flags: 3u16 })
+    e1.push(CsrEdge { src: 0u32, dst: 1u32, w: 99u32, flags: 0u16 })
+    e1.push(CsrEdge { src: 0xFFFFFFFFu32, dst: 0u32, w: 99u32, flags: 0u16 })
+    let g1: CsrGraph = CsrGraph.from_edges(1u32, e1.view_of())
+    assert CsrGraph.node_count(g1) == 1u32
+    assert CsrGraph.edge_count(g1) == 2u32
+    assert CsrGraph.neighbors_range(g1, 0u32) == (0u32, 2u32)
+    assert CsrGraph.neighbors_range(g1, 1u32) == (0u32, 0u32)
+    // Uncompiled components remain empty/COMP_NONE before compute_components.
+    assert g1.comp_count == 0u32 && g1.comp_id[0u64] == COMP_NONE
+    let rn1: RedstoneNet = RedstoneNet.new(1u32, 1u32)
+    RedstoneNet.set_input(mut rn1, 0u32, 0u8, 12u8)
+    RedstoneNet.evaluate(mut rn1, g1)
+    assert RedstoneNet.read_node(rn1, g1, 0u32, 0u8) == 0u8
+    CsrGraph.compute_components(mut g1)
+    assert g1.comp_count == 1u32 && g1.comp_id[0u64] == 0u32
+    RedstoneNet.evaluate(mut rn1, g1)
+    assert RedstoneNet.read_node(rn1, g1, 0u32, 0u8) == 12u8
+    let dist1: Vec<i32> = Vec.new<i32>()
+    CsrGraph.bfs_distances(g1, 0u32, 0i32, mut dist1)
+    assert dist1.len() == 1u64 && dist1[0u64] == 0i32
+    CsrGraph.bfs_distances(g1, 0u32, -1i32, mut dist1)
+    assert dist1[0u64] == -1i32
+    CsrGraph.bfs_distances(g1, 1u32, 10i32, mut dist1)
+    assert dist1[0u64] == -1i32
+
+    // Regression: GridManager recycled slot must not inherit stale comp_id before rebuild_if_dirty.
+    let gm: GridManager = GridManager.new(4u64)
+    let a: u32 = GridManager.add_node(mut gm, 0i32, pack_pos(0i32, 0i32, 0i32), 1u32)
+    let b: u32 = GridManager.add_node(mut gm, 0i32, pack_pos(1i32, 0i32, 0i32), 2u32)
+    assert GridManager.add_edge(mut gm, a, b, 10u32, 0u16)
+    assert GridManager.add_edge(mut gm, a, b, 0u32, 1u16)
+    assert GridManager.rebuild_if_dirty(mut gm)
+    assert GridManager.same_component(gm, a, b)
+    assert GridManager.remove_node(mut gm, a) == .Some(1u32)
+    assert gm.csr.comp_id[a.to_u64()] == COMP_NONE
+    let c: u32 = GridManager.add_node(mut gm, 0i32, pack_pos(50i32, 0i32, 50i32), 3u32)
+    assert c == a
+    assert GridManager.is_dirty(gm)
+    assert GridManager.component_of(gm, c) == COMP_NONE
+    assert !GridManager.same_component(gm, c, b)
+    let rnm: RedstoneNet = RedstoneNet.new(2u32, 2u32)
+    RedstoneNet.set_input(mut rnm, c, 2u8, 15u8)
+    RedstoneNet.evaluate(mut rnm, gm.csr)
+    assert RedstoneNet.read_node(rnm, gm.csr, b, 2u8) == 0u8
+    // Generation counter wraps cleanly at u64.MAX without overflow trap.
+    gm.generation = GRAPH_U64_MAX
+    assert GridManager.rebuild_if_dirty(mut gm)
+    assert GridManager.generation(gm) == 0u64
+    assert !GridManager.same_component(gm, c, b)
+    assert GridManager.component_count(gm) == 2u32
+
+    // Malformed row_ptr bounds are clamped safely without OOB trap (e1 has 3 edges for 2 nodes).
+    let g_bad: CsrGraph = CsrGraph.from_edges(2u32, e1.view_of())
+    assert CsrGraph.edge_count(g_bad) == 3u32
+    g_bad.row_ptr[0u64] = 999u32
+    g_bad.row_ptr[1u64] = 500u32
+    g_bad.row_ptr[2u64] = 1000u32
+    assert CsrGraph.neighbors_range(g_bad, 0u32) == (3u32, 3u32)
+    assert CsrGraph.neighbors_range(g_bad, 1u32) == (3u32, 3u32)
+    g_bad.row_ptr[0u64] = 2u32
+    g_bad.row_ptr[1u64] = 1u32
+    g_bad.row_ptr[2u64] = 3u32
+    assert CsrGraph.neighbors_range(g_bad, 0u32) == (1u32, 1u32)
+    assert CsrGraph.neighbors_range(g_bad, 1u32) == (1u32, 3u32)
+    CsrGraph.compute_components(mut g_bad)
+    let d_bad: Vec<i32> = Vec.new<i32>()
+    CsrGraph.bfs_distances(g_bad, 0u32, 4i32, mut d_bad)
+    assert d_bad.len() == 2u64 && d_bad[0u64] == 0i32 && d_bad[1u64] == -1i32
+
+    // DisjointSet empty, single-node, self-union, and OOB probes.
+    let d0: DisjointSet = DisjointSet.new(0u32)
+    assert DisjointSet.len(d0) == 0u32 && DisjointSet.set_count(d0) == 0u32
+    assert DisjointSet.find(mut d0, 0xFFFFFFFFu32) == 0xFFFFFFFFu32
+    assert DisjointSet.find_ro(d0, 0u32) == 0u32
+    assert !DisjointSet.union(mut d0, 0u32, 0u32)
+    assert !DisjointSet.connected(mut d0, 0xFFFFFFFFu32, 0xFFFFFFFFu32)
+    let d1: DisjointSet = DisjointSet.new(1u32)
+    assert !DisjointSet.union(mut d1, 0u32, 0u32)
+    assert DisjointSet.connected(mut d1, 0u32, 0u32)
+    assert !DisjointSet.connected(mut d1, 0u32, 1u32)
+
+    // Uncompiled vs compiled ChannelRouter.
+    let r: ChannelRouter = ChannelRouter.new()
+    let ex: u32 = ChannelRouter.add_endpoint(mut r, make_ep(0u32, DIR_UP, 0u8, MODE_BOTH, 0i16, true, false, true))
+    let in_lo: u32 = ChannelRouter.add_endpoint(mut r, make_ep(1u32, DIR_DOWN, 0u8, MODE_IN, -32768i16, false, false, true))
+    let in_hi: u32 = ChannelRouter.add_endpoint(mut r, make_ep(2u32, DIR_DOWN, 0u8, MODE_IN, 32767i16, false, false, true))
+    let _: u32 = ChannelRouter.add_endpoint(mut r, make_ep(3u32, DIR_DOWN, 16u8, MODE_IN, 32767i16, false, false, true))
+    let rout: [u32; 4] = [0u32; 4]
+    assert ChannelRouter.plan_routes(mut r, ex, mut rout) == 0u32
+    assert ChannelRouter.plan_routes(mut r, 0xFFFFFFFFu32, mut rout) == 0u32
+    ChannelRouter.rebuild(mut r)
+    assert ChannelRouter.plan_routes(mut r, ex, mut rout) == 2u32
+    assert rout[0u64] == in_hi && rout[1u64] == in_lo
+}
+
+test "graph_seeded_256_adversarial_csr_conservation_and_determinism" {
+    let rng: [u64; 1] = [FUZZ_SEED_256]
+    let g_a: CsrGraph = CsrGraph.new()
+    let g_b: CsrGraph = CsrGraph.new()
+    let scratch_a: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let scratch_b: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let queue_a: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let queue_b: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let dist_a: Vec<i32> = Vec.with_capacity<i32>(32u64)
+    let dist_b: Vec<i32> = Vec.with_capacity<i32>(32u64)
+    let edges: Vec<CsrEdge> = Vec.with_capacity<CsrEdge>(96u64)
+    let caps: Vec<i64> = Vec.with_capacity<i64>(32u64)
+    let amt_csr: Vec<i64> = Vec.with_capacity<i64>(32u64)
+    let amt_ref: Vec<i64> = Vec.with_capacity<i64>(32u64)
+    let amt_det: Vec<i64> = Vec.with_capacity<i64>(32u64)
+    let active: Vec<u8> = Vec.with_capacity<u8>(32u64)
+
+    let case_idx: u32 = 0u32
+    while case_idx < 256u32 {
+        let n: u32 = if case_idx == 0u32 || (case_idx % 32u32 == 0u32) {
+            0u32
+        } else if case_idx == 1u32 || (case_idx % 32u32 == 1u32) {
+            1u32
+        } else {
+            (2u64 + rng_range(mut rng, 23u64)).to_u32()
+        }
+        let nu: u64 = n.to_u64()
+        edges.clear()
+        let m: u32 = if case_idx % 16u32 == 2u32 {
+            0u32
+        } else {
+            rng_range(mut rng, 65u64).to_u32()
+        }
+        let ei: u32 = 0u32
+        let valid_edges: u32 = 0u32
+        while ei < m {
+            let emode: u64 = rng_range(mut rng, 6u64)
+            let s: u32 = if n == 0u32 || emode == 0u64 {
+                n + rng_range(mut rng, 3u64).to_u32()
+            } else if emode == 1u64 {
+                0xFFFFFFFFu32
+            } else {
+                rng_range(mut rng, nu).to_u32()
+            }
+            let d: u32 = if n == 0u32 || emode == 0u64 {
+                n
+            } else if emode == 2u64 && s < n {
+                s
+            } else if emode == 3u64 {
+                0xFFFFFFFFu32
+            } else if emode == 4u64 && edges.len() > 0u64 {
+                edges[rng_range(mut rng, edges.len())].dst
+            } else {
+                rng_range(mut rng, nu).to_u32()
+            }
+            let w: u32 = pick_edge_weight(mut rng)
+            let fl: u16 = (rng_next(mut rng) & 0xFFFFu64).to_u16()
+            edges.push(CsrEdge { src: s, dst: d, w: w, flags: fl })
+            if s < n && d < n {
+                valid_edges += 1u32
+            }
+            ei += 1u32
+        }
+
+        CsrGraph.rebuild_with_scratch(mut g_a, n, edges.view_of(), mut scratch_a)
+        CsrGraph.rebuild_with_scratch(mut g_b, n, edges.view_of(), mut scratch_b)
+        assert CsrGraph.node_count(g_a) == n
+        assert CsrGraph.edge_count(g_a) == valid_edges
+        // Uncompiled components are reset on rebuild.
+        assert g_a.comp_count == 0u32
+        assert g_a.row_ptr.len() == g_b.row_ptr.len()
+        assert g_a.col_idx.len() == g_b.col_idx.len()
+
+        active.clear()
+        let use_mask: bool = rng_range(mut rng, 2u64) == 0u64
+        if use_mask {
+            let mask_len: u64 = rng_range(mut rng, nu + 2u64)
+            let mi: u64 = 0u64
+            while mi < mask_len {
+                active.push(if rng_range(mut rng, 3u64) != 0u64 { 1u8 } else { 0u8 })
+                mi += 1u64
+            }
+        }
+        CsrGraph.compute_components_masked(mut g_a, active.view_of(), mut queue_a)
+        CsrGraph.compute_components_masked(mut g_b, active.view_of(), mut queue_b)
+        assert g_a.comp_count == g_b.comp_count
+        let ci: u64 = 0u64
+        while ci < nu {
+            assert g_a.comp_id[ci] == g_b.comp_id[ci]
+            if g_a.comp_id[ci] != COMP_NONE {
+                assert g_a.comp_id[ci] < g_a.comp_count
+            }
+            ci += 1u64
+        }
+
+        let start_node: u32 = if n == 0u32 || rng_range(mut rng, 5u64) == 0u64 {
+            n + 5u32
+        } else {
+            rng_range(mut rng, nu).to_u32()
+        }
+        let max_hops: i32 = if rng_range(mut rng, 5u64) == 0u64 {
+            -3i32
+        } else {
+            rng_range(mut rng, 10u64).to_i32()
+        }
+        CsrGraph.bfs_distances_with_queue(g_a, start_node, max_hops, mut dist_a, mut queue_a)
+        CsrGraph.bfs_distances_with_queue(g_b, start_node, max_hops, mut dist_b, mut queue_b)
+        assert dist_a.len() == nu && dist_b.len() == nu
+        let di: u64 = 0u64
+        while di < nu {
+            assert dist_a[di] == dist_b[di]
+            if start_node >= n || max_hops < 0i32 {
+                assert dist_a[di] == -1i32
+            } else if dist_a[di] != -1i32 {
+                assert dist_a[di] >= 0i32 && dist_a[di] <= max_hops
+            }
+            di += 1u64
+        }
+
+        // Strict conservation + uncompiled-vs-compiled step equivalence with i64.MAX and 0 caps.
+        caps.clear()
+        amt_csr.clear()
+        amt_ref.clear()
+        amt_det.clear()
+        let ni: u64 = 0u64
+        while ni < nu {
+            let cp: i64 = pick_node_cap(mut rng)
+            let am: i64 = pick_node_amount(mut rng, cp)
+            caps.push(cp)
+            amt_csr.push(am)
+            amt_ref.push(am)
+            amt_det.push(am)
+            ni += 1u64
+        }
+        let total_before: SumU128 = sum_i64_slice_u128(amt_csr.view_of())
+        let total_source: SumU128 = sum_u128_zero()
+        let total_sink: SumU128 = sum_u128_zero()
+
+        let step: u32 = 0u32
+        while step < 3u32 {
+            // Explicit source injection on step 1 for one node when n > 0.
+            if step == 1u32 && n > 0u32 {
+                let s_idx: u64 = rng_range(mut rng, nu)
+                let req_in: i64 = pick_node_cap(mut rng)
+                let space: i64 = caps[s_idx] - amt_csr[s_idx]
+                let added: i64 = if req_in < space { req_in } else { space }
+                if added > 0i64 {
+                    amt_csr[s_idx] = amt_csr[s_idx] + added
+                    amt_ref[s_idx] = amt_ref[s_idx] + added
+                    amt_det[s_idx] = amt_det[s_idx] + added
+                    total_source = sum_u128_add_u64(total_source, added.to_u64())
+                }
+            }
+            compiled_csr_flow_step(g_a, mut amt_csr, caps.view_of())
+            uncompiled_edge_flow_step(n, edges.view_of(), mut amt_ref, caps.view_of())
+            compiled_csr_flow_step(g_b, mut amt_det, caps.view_of())
+            // Explicit sink extraction on step 2 for one node when n > 0.
+            if step == 2u32 && n > 0u32 {
+                let k_idx: u64 = rng_range(mut rng, nu)
+                let req_out: i64 = pick_node_cap(mut rng)
+                let taken: i64 = if req_out < amt_csr[k_idx] { req_out } else { amt_csr[k_idx] }
+                if taken > 0i64 {
+                    amt_csr[k_idx] = amt_csr[k_idx] - taken
+                    amt_ref[k_idx] = amt_ref[k_idx] - taken
+                    amt_det[k_idx] = amt_det[k_idx] - taken
+                    total_sink = sum_u128_add_u64(total_sink, taken.to_u64())
+                }
+            }
+            let vi: u64 = 0u64
+            while vi < nu {
+                assert amt_csr[vi] >= 0i64 && amt_csr[vi] <= caps[vi]
+                assert amt_csr[vi] == amt_ref[vi]
+                assert amt_csr[vi] == amt_det[vi]
+                vi += 1u64
+            }
+            let cur_sum: SumU128 = sum_i64_slice_u128(amt_csr.view_of())
+            let lhs: SumU128 = SumU128 { hi: 0u64, lo: 0u64 }
+            let lhs1: SumU128 = sum_u128_add_u64(sum_u128_add_u64(lhs, cur_sum.lo), total_sink.lo)
+            let lhs_hi: u64 = cur_sum.hi + total_sink.hi + lhs1.hi
+            let rhs1: SumU128 = sum_u128_add_u64(sum_u128_add_u64(sum_u128_zero(), total_before.lo), total_source.lo)
+            let rhs_hi: u64 = total_before.hi + total_source.hi + rhs1.hi
+            assert lhs_hi == rhs_hi && lhs1.lo == rhs1.lo
+            step += 1u32
+        }
+
+        // Dynamic GridManager uncompiled slot-reuse + determinism check (two identical managers).
+        let gm1: GridManager = GridManager.new(12u64)
+        let gm2: GridManager = GridManager.new(12u64)
+        let slots1: [u32; 8] = [COMP_NONE; 8]
+        let alive_g: [u8; 8] = [0u8; 8]
+        let op_i: u32 = 0u32
+        while op_i < 24u32 {
+            let op: u64 = rng_range(mut rng, 5u64)
+            let u: u64 = rng_range(mut rng, 8u64)
+            let p: u64 = pack_pos(u.to_i32() * 5i32 - 20i32, 0i32, 0i32)
+            if op == 0u64 && alive_g[u] == 0u8 {
+                let id1: u32 = GridManager.add_node(mut gm1, 0i32, p, op_i)
+                let id2: u32 = GridManager.add_node(mut gm2, 0i32, p, op_i)
+                assert id1 == id2
+                assert GridManager.component_of(gm1, id1) == COMP_NONE
+                slots1[u] = id1
+                alive_g[u] = 1u8
+            } else if op == 1u64 && alive_g[u] != 0u8 {
+                let r1: Option<u32> = GridManager.remove_node(mut gm1, slots1[u])
+                let r2: Option<u32> = GridManager.remove_node(mut gm2, slots1[u])
+                assert r1 == r2
+                assert GridManager.component_of(gm1, slots1[u]) == COMP_NONE
+                alive_g[u] = 0u8
+                slots1[u] = COMP_NONE
+            } else if op == 2u64 {
+                let v: u64 = rng_range(mut rng, 8u64)
+                let sa: u32 = if alive_g[u] != 0u8 { slots1[u] } else { 0xFFFFFFFFu32 }
+                let sb: u32 = if alive_g[v] != 0u8 { slots1[v] } else { 99u32 }
+                let ew: u32 = pick_edge_weight(mut rng)
+                assert GridManager.add_edge(mut gm1, sa, sb, ew, 0u16) == GridManager.add_edge(mut gm2, sa, sb, ew, 0u16)
+                if sa == sb || alive_g[u] == 0u8 || alive_g[v] == 0u8 {
+                    assert !GridManager.add_edge(mut gm1, sa, sb, ew, 0u16)
+                }
+            } else if op == 3u64 {
+                let cx: i32 = -2i32 + rng_range(mut rng, 4u64).to_i32()
+                let ld: bool = rng_range(mut rng, 2u64) == 0u64
+                GridManager.set_chunk_loaded(mut gm1, 0i32, cx, 0i32, ld)
+                GridManager.set_chunk_loaded(mut gm2, 0i32, cx, 0i32, ld)
+            } else {
+                assert GridManager.rebuild_if_dirty(mut gm1) == GridManager.rebuild_if_dirty(mut gm2)
+                assert !GridManager.is_dirty(gm1)
+                assert GridManager.component_count(gm1) == GridManager.component_count(gm2)
+                assert GridManager.component_of(gm1, 0xFFFFFFFFu32) == COMP_NONE
+            }
+            op_i += 1u32
+        }
+        assert GridManager.rebuild_if_dirty(mut gm1) == GridManager.rebuild_if_dirty(mut gm2)
+        assert GridManager.component_count(gm1) == GridManager.component_count(gm2)
+
+        // ChannelRouter + RedstoneNet deterministic evaluation per case.
+        let r1: ChannelRouter = ChannelRouter.new()
+        let r2: ChannelRouter = ChannelRouter.new()
+        let ep_n: u32 = rng_range(mut rng, 10u64).to_u32()
+        let pi: u32 = 0u32
+        while pi < ep_n {
+            let ep: Endpoint = make_ep(
+                if n == 0u32 { 0u32 } else { rng_range(mut rng, nu + 1u64).to_u32() },
+                rng_range(mut rng, 8u64).to_u8(),
+                rng_range(mut rng, 18u64).to_u8(),
+                rng_range(mut rng, 5u64).to_u8(),
+                (rng_range(mut rng, 65536u64).to_i32() - 32768i32).to_i16(),
+                rng_range(mut rng, 2u64) == 0u64,
+                rng_range(mut rng, 2u64) == 0u64,
+                rng_range(mut rng, 3u64) != 0u64,
+            )
+            let _: u32 = ChannelRouter.add_endpoint(mut r1, ep)
+            let _: u32 = ChannelRouter.add_endpoint(mut r2, ep)
+            pi += 1u32
+        }
+        ChannelRouter.rebuild(mut r1)
+        ChannelRouter.rebuild(mut r2)
+        let o1: [u32; 10] = [0u32; 10]
+        let o2: [u32; 10] = [0u32; 10]
+        let q_ext: u32 = rng_range(mut rng, (ep_n + 2u32).to_u64()).to_u32()
+        let w1: u32 = ChannelRouter.plan_routes(mut r1, q_ext, mut o1)
+        let w2: u32 = ChannelRouter.plan_routes(mut r2, q_ext, mut o2)
+        assert w1 == w2
+        let wi: u64 = 0u64
+        while wi < w1.to_u64() {
+            assert o1[wi] == o2[wi]
+            let wj: u64 = wi + 1u64
+            while wj < w1.to_u64() {
+                assert o1[wi] != o1[wj]
+                wj += 1u64
+            }
+            wi += 1u64
+        }
+
+        let rn_a: RedstoneNet = RedstoneNet.new(n, g_a.comp_count)
+        let rn_b: RedstoneNet = RedstoneNet.new(n, g_b.comp_count)
+        let ri: u32 = 0u32
+        while ri < n {
+            let ch: u8 = rng_range(mut rng, 18u64).to_u8()
+            let st: u8 = (rng_next(mut rng) & 0xFFu64).to_u8()
+            RedstoneNet.set_input(mut rn_a, ri, ch, st)
+            RedstoneNet.set_input(mut rn_b, ri, ch, st)
+            ri += 1u32
+        }
+        RedstoneNet.evaluate(mut rn_a, g_a)
+        RedstoneNet.evaluate(mut rn_b, g_b)
+        let rj: u32 = 0u32
+        while rj < n {
+            let ch: u8 = 0u8
+            while ch < 16u8 {
+                let va: u8 = RedstoneNet.read_node(rn_a, g_a, rj, ch)
+                let vb: u8 = RedstoneNet.read_node(rn_b, g_b, rj, ch)
+                assert va == vb && va <= REDSTONE_MAX
+                ch += 1u8
+            }
+            rj += 1u32
+        }
+
+        case_idx += 1u32
+    }
+    assert case_idx == 256u32
+}
+
+test "graph_zero_alloc_csr_tick_step_budget" {
+    let edges: Vec<CsrEdge> = Vec.with_capacity<CsrEdge>(8u64)
+    edges.push(CsrEdge { src: 0u32, dst: 1u32, w: 0xFFFFFFFFu32, flags: 0u16 })
+    edges.push(CsrEdge { src: 0u32, dst: 1u32, w: 0u32, flags: 1u16 })
+    edges.push(CsrEdge { src: 0u32, dst: 0u32, w: 100u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 1u32, dst: 2u32, w: 50u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 99u32, dst: 0u32, w: 10u32, flags: 0u16 })
+
+    let g: CsrGraph = CsrGraph.new()
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let queue: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    let dist: Vec<i32> = Vec.with_capacity<i32>(8u64)
+    let active: [u8; 4] = [1u8, 1u8, 1u8, 0u8]
+    // Warm up CSR internal vectors once before entering the zero-alloc budget.
+    CsrGraph.rebuild_with_scratch(mut g, 4u32, edges.view_of(), mut cursor)
+    CsrGraph.compute_components_masked(mut g, active, mut queue)
+    CsrGraph.bfs_distances_with_queue(g, 0u32, 8i32, mut dist, mut queue)
+
+    let caps: [i64; 4] = [GRAPH_I64_MAX, GRAPH_I64_MAX, 0i64, GRAPH_I64_MAX]
+    let amounts: Vec<i64> = Vec.with_capacity<i64>(4u64)
+    amounts.push(GRAPH_I64_MAX)
+    amounts.push(0i64)
+    amounts.push(0i64)
+    amounts.push(42i64)
+    let before: SumU128 = sum_i64_slice_u128(amounts.view_of())
+
+    let gm: GridManager = GridManager.new(8u64)
+    let n0: u32 = GridManager.add_node(mut gm, 0i32, pack_pos(0i32, 0i32, 0i32), 1u32)
+    let n1: u32 = GridManager.add_node(mut gm, 0i32, pack_pos(1i32, 0i32, 0i32), 2u32)
+    assert GridManager.add_edge(mut gm, n0, n1, 10u32, 0u16)
+    assert GridManager.rebuild_if_dirty(mut gm)
+
+    let router: ChannelRouter = ChannelRouter.new()
+    let ext: u32 = ChannelRouter.add_endpoint(mut router, make_ep(0u32, DIR_UP, 0u8, MODE_OUT, 0i16, true, false, true))
+    let _: u32 = ChannelRouter.add_endpoint(mut router, make_ep(1u32, DIR_DOWN, 0u8, MODE_IN, 0i16, false, false, true))
+    ChannelRouter.rebuild(mut router)
+    let route_out: [u32; 4] = [0u32; 4]
+
+    let rn: RedstoneNet = RedstoneNet.new(4u32, 4u32)
+    RedstoneNet.set_input(mut rn, 0u32, 0u8, 11u8)
+
+    let acc: u64 = zero_alloc_csr_tick_step(
+        mut g, 4u32, edges.view_of(), active,
+        mut cursor, mut queue, mut dist,
+        mut amounts, caps,
+        mut gm, mut router, ext, mut route_out, mut rn,
+    )
+    assert acc == 16u64 * (1u64 + 1u64 + 1u64)
+    assert amounts[2u64] == 0i64
+    assert sum_i64_slice_u128(amounts.view_of()) == before
+}
