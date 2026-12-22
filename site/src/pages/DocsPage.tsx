@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DemoStage } from "../components/DemoStage";
 import { collectDocHeadings, DocsToc, useActiveHeading } from "../components/DocsToc";
 import { IconChevron, IconFile, IconFolder, IconMenu } from "../components/Icons";
@@ -48,22 +48,8 @@ function normalizeInternalHref(raw: string): string {
 }
 
 function DocInlineLink({ href, children }: { href: string; children: ReactNode }) {
-  const { navigate } = useRoute();
-  const qIdx = href.indexOf("/?");
-  const hashIdx = href.indexOf("#");
-  const hasTrailingSlashBeforeQuery = qIdx >= 0 && (hashIdx < 0 || qIdx < hashIdx);
-  const handleClick = hasTrailingSlashBeforeQuery
-    ? (e: MouseEvent<HTMLAnchorElement>) => {
-        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
-          return;
-        }
-        e.preventDefault();
-        // router.normalizePath trims trailing slashes only before "#", not "?".
-        navigate(href.slice(0, qIdx) + href.slice(qIdx + 1));
-      }
-    : undefined;
   return (
-    <Link href={href} onClick={handleClick} className="doc-inline-link">
+    <Link href={href} className="doc-inline-link">
       {children}
     </Link>
   );

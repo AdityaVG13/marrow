@@ -932,7 +932,7 @@ pub fn search_and_save_profile(
           [
             "Disk footprint",
             "`74.2 MiB` for top-30 shaderpack ZIPs; `10.53 MiB` (Fabric + API + Iris + Sodium) or `18.27 MiB` (NeoForge + Iris + Sodium).",
-            "`58.7 KiB` for the Bloodstream 30-preset parameter bundle (parameter structs rather than 30 standalone GLSL shaderpack ZIPs). Measured runtime libraries: `3.63 MiB` Win x64 `marrow.dll` (`3,804,672 B`), `3.57 MiB` macOS ARM64 `libmarrow.dylib` (`3,744,176 B`, `blood 0.0.13`, `cfb58fa`); `pack_clot` pending.",
+            "`58.7 KiB` for the Bloodstream 30-preset parameter bundle (parameter structs rather than 30 standalone GLSL shaderpack ZIPs). Measured runtime libraries: `3.70 MiB` Win x64 `marrow.dll` (`3,875,840 B`), `3.59 MiB` macOS ARM64 `libmarrow.dylib` (`3,760,704 B`, `blood 0.0.13`, `d006aaf`); `pack_clot` pending.",
           ],
           [
             "Custom external shaderpacks",
