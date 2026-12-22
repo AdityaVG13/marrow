@@ -412,3 +412,423 @@ pub fn place_avoiding(screen: Rect, preferred: Rect, exclusions: ExclusionSet) -
 
     if st.has_clear { st.best_clear } else { st.best_fallback }
 }
+
+// ---------------------------------------------------------------------------
+// Nine-point Alignment, shrink-to-fit clamping, and per-slot exclusion bands
+// ---------------------------------------------------------------------------
+
+/// Nine-point alignment inside a container rectangle.
+@derive(Copy, Eq)
+pub enum Alignment {
+    /// Align to the top-left corner.
+    TopLeft
+    /// Center horizontally along the top edge.
+    TopCenter
+    /// Align to the top-right corner.
+    TopRight
+    /// Center vertically along the left edge.
+    MiddleLeft
+    /// Center both horizontally and vertically.
+    Center
+    /// Center vertically along the right edge.
+    MiddleRight
+    /// Align to the bottom-left corner.
+    BottomLeft
+    /// Center horizontally along the bottom edge.
+    BottomCenter
+    /// Align to the bottom-right corner.
+    BottomRight
+}
+
+/// Converts an `Alignment` value into its equivalent `Anchor` point.
+pub fn Alignment.to_anchor(a: Alignment) -> Anchor {
+    match a {
+        Alignment.TopLeft => Anchor.TopLeft
+        Alignment.TopCenter => Anchor.TopCenter
+        Alignment.TopRight => Anchor.TopRight
+        Alignment.MiddleLeft => Anchor.MidLeft
+        Alignment.Center => Anchor.Center
+        Alignment.MiddleRight => Anchor.MidRight
+        Alignment.BottomLeft => Anchor.BottomLeft
+        Alignment.BottomCenter => Anchor.BottomCenter
+        Alignment.BottomRight => Anchor.BottomRight
+    }
+}
+
+/// Converts an `Anchor` point into its equivalent `Alignment` value.
+pub fn Alignment.from_anchor(a: Anchor) -> Alignment {
+    match a {
+        Anchor.TopLeft => Alignment.TopLeft
+        Anchor.TopCenter => Alignment.TopCenter
+        Anchor.TopRight => Alignment.TopRight
+        Anchor.MidLeft => Alignment.MiddleLeft
+        Anchor.Center => Alignment.Center
+        Anchor.MidRight => Alignment.MiddleRight
+        Anchor.BottomLeft => Alignment.BottomLeft
+        Anchor.BottomCenter => Alignment.BottomCenter
+        Anchor.BottomRight => Alignment.BottomRight
+    }
+}
+
+/// Converts `align` into a row-major ordinal in `0..=8`.
+pub fn Alignment.to_u32(align: Alignment) -> u32 {
+    match align {
+        Alignment.TopLeft => 0u32
+        Alignment.TopCenter => 1u32
+        Alignment.TopRight => 2u32
+        Alignment.MiddleLeft => 3u32
+        Alignment.Center => 4u32
+        Alignment.MiddleRight => 5u32
+        Alignment.BottomLeft => 6u32
+        Alignment.BottomCenter => 7u32
+        Alignment.BottomRight => 8u32
+    }
+}
+
+/// Converts a row-major ordinal in `0..=8` into an `Alignment` (clamping `>= 8` to `BottomRight`).
+pub fn Alignment.from_u32(v: u32) -> Alignment {
+    match v {
+        0u32 => Alignment.TopLeft
+        1u32 => Alignment.TopCenter
+        2u32 => Alignment.TopRight
+        3u32 => Alignment.MiddleLeft
+        4u32 => Alignment.Center
+        5u32 => Alignment.MiddleRight
+        6u32 => Alignment.BottomLeft
+        7u32 => Alignment.BottomCenter
+        _ => Alignment.BottomRight
+    }
+}
+
+/// Places a `(w, h)` box at one of the nine `Alignment` points inside `screen`.
+/// Margins inset edge-aligned axes and leave centered axes untouched.
+pub fn place_aligned(
+    screen: Rect,
+    align: Alignment,
+    w: f32,
+    h: f32,
+    margin_x: f32,
+    margin_y: f32,
+) -> Rect {
+    place_anchored(screen, Alignment.to_anchor(align), w, h, margin_x, margin_y)
+}
+
+/// Clamps `(content_w, content_h)` so it fits within `bounds` without exceeding it,
+/// then positions the resulting rectangle inside `bounds` according to `align`.
+///
+/// Returns `rect_zero()` when `bounds` is empty or non-finite, or when either content
+/// dimension is zero, negative, or non-finite.
+pub fn shrink_to_fit(
+    bounds: Rect,
+    content_w: f32,
+    content_h: f32,
+    align: Alignment,
+) -> Rect {
+    if !is_valid_viewport(bounds) {
+        return rect_zero()
+    }
+    let cw: f32 = nonneg_f32(finite_or_f32(content_w, 0.0f32))
+    let ch: f32 = nonneg_f32(finite_or_f32(content_h, 0.0f32))
+    if !(cw > 0.0f32) || !(ch > 0.0f32) {
+        return rect_zero()
+    }
+    let fw: f32 = min_f32(cw, bounds.w)
+    let fh: f32 = min_f32(ch, bounds.h)
+    let placed: Rect = place_anchored(bounds, Alignment.to_anchor(align), fw, fh, 0.0f32, 0.0f32)
+    clamp_inside(placed, bounds)
+}
+
+/// Primary band axis used when decomposing a region around exclusion rectangles.
+@derive(Copy, Eq)
+pub enum BandAxis {
+    /// Row-major horizontal bands (Y sweep with vertical coalescing of matching X spans).
+    Horizontal
+    /// Column-major vertical bands (X sweep with horizontal coalescing of matching Y spans).
+    Vertical
+}
+
+priv struct BandFrontier {
+    pub idx: [u64; 65]
+    pub x0: [f32; 65]
+    pub x1: [f32; 65]
+    pub len: u64
+}
+
+priv fn band_frontier_empty() -> BandFrontier {
+    BandFrontier {
+        idx: [0u64; 65]
+        x0: [0.0f32; 65]
+        x1: [0.0f32; 65]
+        len: 0u64
+    }
+}
+
+priv fn transpose_rect(r: Rect) -> Rect {
+    Rect { x: r.y, y: r.x, w: r.h, h: r.w }
+}
+
+priv fn is_finite_nonempty_rect(r: Rect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+        && r.w > 0.0f32
+        && r.h > 0.0f32
+}
+
+priv fn norm_zero_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn sort_and_dedup_f32(mut vals: [f32; 130], len: u64) -> u64 {
+    if len <= 1u64 {
+        return len
+    }
+    let i: u64 = 1u64
+    while i < len {
+        let key: f32 = vals[i]
+        let j: u64 = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+        i += 1u64
+    }
+    let w: u64 = 1u64
+    i = 1u64
+    while i < len {
+        if vals[i] > vals[w - 1u64] {
+            vals[w] = vals[i]
+            w += 1u64
+        }
+        i += 1u64
+    }
+    w
+}
+
+priv fn sort_intervals_f32(mut lo: [f32; 64], mut hi: [f32; 64], len: u64) {
+    if len <= 1u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < len {
+        let klo: f32 = lo[i]
+        let khi: f32 = hi[i]
+        let j: u64 = i
+        while j > 0u64 && (lo[j - 1u64] > klo || (lo[j - 1u64] == klo && hi[j - 1u64] > khi)) {
+            lo[j] = lo[j - 1u64]
+            hi[j] = hi[j - 1u64]
+            j -= 1u64
+        }
+        lo[j] = klo
+        hi[j] = khi
+        i += 1u64
+    }
+}
+
+priv fn emit_strip_span(
+    mut out: Vec<Rect>,
+    fx0: f32,
+    fx1: f32,
+    y0: f32,
+    y1: f32,
+    prev: BandFrontier,
+    mut ai: u64,
+    mut next: BandFrontier,
+) {
+    let nx0: f32 = norm_zero_f32(fx0)
+    let nx1: f32 = norm_zero_f32(fx1)
+    let ny0: f32 = norm_zero_f32(y0)
+    let ny1: f32 = norm_zero_f32(y1)
+    let fw: f32 = nx1 - nx0
+    let fh: f32 = ny1 - ny0
+    if !(fw > 0.0f32) || !(fh > 0.0f32) {
+        return
+    }
+    while ai < prev.len && prev.x0[ai] < nx0 {
+        ai += 1u64
+    }
+    let oi: u64 = if ai < prev.len && prev.x0[ai] == nx0 && prev.x1[ai] == nx1 {
+        let existing: u64 = prev.idx[ai]
+        out[existing].h = ny1 - out[existing].y
+        ai += 1u64
+        existing
+    } else {
+        let idx: u64 = out.len()
+        out.push(Rect { x: nx0, y: ny0, w: fw, h: fh })
+        idx
+    }
+    if next.len < 65u64 {
+        let nl: u64 = next.len
+        next.idx[nl] = oi
+        next.x0[nl] = nx0
+        next.x1[nl] = nx1
+        next.len = nl + 1u64
+    }
+}
+
+/// Clears `out` and writes the exact disjoint available bands covering `bounds` minus every
+/// non-empty finite rectangle in `exclusions` (each expanded outward by `margin`), sliced
+/// along `axis` and coalesced across adjacent strips sharing identical perpendicular spans.
+///
+/// Leaves `out` empty when `bounds` is empty, non-finite, or completely covered. Performs zero
+/// heap allocations when `out` already has enough capacity for the emitted bands.
+pub fn carve_slot_exclusions_into(
+    bounds: Rect,
+    margin: f32,
+    exclusions: ExclusionSet,
+    axis: BandAxis,
+    mut out: Vec<Rect>,
+) {
+    out.clear()
+    if !is_valid_viewport(bounds) {
+        return
+    }
+    let m: f32 = nonneg_f32(finite_or_f32(margin, 0.0f32))
+    let vertical: bool = axis == BandAxis.Vertical
+    let work: Rect = if vertical { transpose_rect(bounds) } else { bounds }
+    let rx0: f32 = work.x
+    let ry0: f32 = work.y
+    let rx1: f32 = work.x + work.w
+    let ry1: f32 = work.y + work.h
+    let rx0_64: f64 = rx0.to_f64()
+    let ry0_64: f64 = ry0.to_f64()
+    let rx1_64: f64 = rx1.to_f64()
+    let ry1_64: f64 = ry1.to_f64()
+    let m64: f64 = m.to_f64()
+
+    let ex_x0: [f32; 64] = [0.0f32; 64]
+    let ex_y0: [f32; 64] = [0.0f32; 64]
+    let ex_x1: [f32; 64] = [0.0f32; 64]
+    let ex_y1: [f32; 64] = [0.0f32; 64]
+    let ex_len: u64 = 0u64
+
+    let ys: [f32; 130] = [0.0f32; 130]
+    ys[0u64] = ry0
+    ys[1u64] = ry1
+    let y_len: u64 = 2u64
+
+    let n: u64 = ExclusionSet.len(exclusions).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let raw_ex: Rect = exclusions.rects[i]
+        if is_finite_nonempty_rect(raw_ex) {
+            let ex: Rect = if vertical { transpose_rect(raw_ex) } else { raw_ex }
+            let ex_x64: f64 = ex.x.to_f64()
+            let ex_y64: f64 = ex.y.to_f64()
+            let cx0: f32 = math.clamp_f64(ex_x64 - m64, rx0_64, rx1_64).to_f32()
+            let cy0: f32 = math.clamp_f64(ex_y64 - m64, ry0_64, ry1_64).to_f32()
+            let cx1: f32 = math.clamp_f64(ex_x64 + ex.w.to_f64() + m64, rx0_64, rx1_64).to_f32()
+            let cy1: f32 = math.clamp_f64(ex_y64 + ex.h.to_f64() + m64, ry0_64, ry1_64).to_f32()
+            if cx1 > cx0 && cy1 > cy0 {
+                ex_x0[ex_len] = cx0
+                ex_y0[ex_len] = cy0
+                ex_x1[ex_len] = cx1
+                ex_y1[ex_len] = cy1
+                ex_len += 1u64
+                ys[y_len] = cy0
+                ys[y_len + 1u64] = cy1
+                y_len += 2u64
+            }
+        }
+        i += 1u64
+    }
+
+    if ex_len == 0u64 {
+        out.push(bounds)
+        return
+    }
+
+    let uniq_y: u64 = sort_and_dedup_f32(mut ys, y_len)
+    if uniq_y < 2u64 {
+        return
+    }
+
+    let iv_lo: [f32; 64] = [0.0f32; 64]
+    let iv_hi: [f32; 64] = [0.0f32; 64]
+    let prev: BandFrontier = band_frontier_empty()
+    let next: BandFrontier = band_frontier_empty()
+
+    let s: u64 = 0u64
+    while s + 1u64 < uniq_y {
+        let y0: f32 = ys[s]
+        let y1: f32 = ys[s + 1u64]
+        let iv_len: u64 = 0u64
+        let k: u64 = 0u64
+        while k < ex_len {
+            if ex_y0[k] <= y0 && ex_y1[k] >= y1 {
+                iv_lo[iv_len] = ex_x0[k]
+                iv_hi[iv_len] = ex_x1[k]
+                iv_len += 1u64
+            }
+            k += 1u64
+        }
+        sort_intervals_f32(mut iv_lo, mut iv_hi, iv_len)
+
+        next.len = 0u64
+        let ai: u64 = 0u64
+        let cursor: f32 = rx0
+        k = 0u64
+        while k < iv_len {
+            let blo: f32 = iv_lo[k]
+            let bhi: f32 = iv_hi[k]
+            if blo > cursor {
+                emit_strip_span(mut out, cursor, blo, y0, y1, prev, mut ai, mut next)
+            }
+            if bhi > cursor {
+                cursor = bhi
+            }
+            k += 1u64
+        }
+        if cursor < rx1 {
+            emit_strip_span(mut out, cursor, rx1, y0, y1, prev, mut ai, mut next)
+        }
+
+        prev.len = next.len
+        k = 0u64
+        while k < next.len {
+            prev.idx[k] = next.idx[k]
+            prev.x0[k] = next.x0[k]
+            prev.x1[k] = next.x1[k]
+            k += 1u64
+        }
+        s += 1u64
+    }
+
+    if vertical {
+        let oi: u64 = 0u64
+        while oi < out.len() {
+            out[oi] = transpose_rect(out[oi])
+            oi += 1u64
+        }
+    }
+}
+
+/// Returns the disjoint available bands covering `bounds` minus every rectangle in `exclusions`
+/// (expanded outward by `margin`), decomposed along `axis`.
+pub fn carve_slot_exclusions_along(
+    bounds: Rect,
+    margin: f32,
+    exclusions: ExclusionSet,
+    axis: BandAxis,
+) -> Vec<Rect> {
+    if !is_valid_viewport(bounds) {
+        return Vec.new<Rect>()
+    }
+    let init_cap: u64 = if ExclusionSet.len(exclusions) == 0u32 { 1u64 } else { 8u64 }
+    let out: Vec<Rect> = Vec.with_capacity<Rect>(init_cap)
+    carve_slot_exclusions_into(bounds, margin, exclusions, axis, mut out)
+    out
+}
+
+/// Returns the disjoint available horizontal bands covering `bounds` minus every rectangle in
+/// `exclusions` (expanded outward by `margin`), preserving usable slot rows around protruding
+/// UI such as vanilla potion effects, Recipe Book, toast notifications, and machine tabs.
+pub fn carve_slot_exclusions(
+    bounds: Rect,
+    margin: f32,
+    exclusions: ExclusionSet,
+) -> Vec<Rect> {
+    carve_slot_exclusions_along(bounds, margin, exclusions, BandAxis.Horizontal)
+}

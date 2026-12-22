@@ -274,6 +274,7 @@ test "rs_recipes_autocraft_solver_end_to_end_and_no_cycles" {
     rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_UPGRADE_FORTUNE_3), 1i64)
     rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_UPGRADE_SILK_TOUCH), 1i64)
     rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_WIRELESS_GRID), 1i64)
+    // Retained legacy subset only; live `load_refinedstorage_mrcp_into` does not synthesize covers.
     rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_HOLLOW_COVER), 1i64)
 
     // Verify cable recipe yields 12 and processor smelting uses Smelting kind + 200 ticks.
@@ -771,7 +772,8 @@ test "rs_recipes_all_families_tools_and_key_disjointness" {
         ci += 1u64
     }
 
-    // Tools, cards, handheld wireless terminals, and cable covers all have recipes.
+    // Tools, cards, handheld wireless terminals, and legacy-subset cable covers all have recipes
+    // in `build_rs_core_recipes()` (live `load_refinedstorage_mrcp_into` never synthesizes covers).
     let tools: [u32; 10] = [
         RS_WRENCH, RS_CONFIGURATION_CARD, RS_NETWORK_CARD, RS_SECURITY_CARD,
         RS_FALLBACK_SECURITY_CARD, RS_WIRELESS_GRID, RS_WIRELESS_AUTOCRAFTING_MONITOR,
@@ -1197,4 +1199,352 @@ test "rs_live_save_mtlv_forward_compat_and_rejection" {
         .Ok { .. } => assert false,
         .Err { error } => assert error == save.SaveError.BadHeader,
     }
+}
+
+priv fn rrs_t_make_mcp1(key: str, payload: [u8]) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, key, payload)
+    component.encode_patch(p)
+}
+
+priv fn rrs_t_has_top_tag(mtlv: [u8], tag: u16) -> bool {
+    let .Some(sr_in) = save.SaveReader.open(mtlv) else {
+        assert false
+        return false
+    }
+    let sr: save.SaveReader = sr_in
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut sr) else { break }
+        if f.tag == tag {
+            return true
+        }
+        save.SaveReader.skip_field(mut sr, f)
+    }
+    false
+}
+
+priv fn rrs_t_build_compact_mrc2_single(in_key: u64, out_key: u64, out_count: u32) -> Vec<u8> {
+    let rid: u64 = content.id_hash("refinedstorage", "cable")
+    let ty: u64 = content.id_hash("minecraft", "crafting_shaped")
+    let payload: str = "{\"type\":\"minecraft:crafting_shaped\"}"
+    let pln: u64 = payload.len()
+    let payload_off: u64 = 64u64 + 56u64 + 8u64 + 16u64 + 16u64 + 40u64 + 20u64 + 20u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_off + pln)
+    out.push_u32_le(craft.MRCP_MAGIC)
+    out.push_u32_le(craft.MRCP_VERSION)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(pln.to_u32())
+    out.push_u32_le(3u32)
+    out.push_u32_le(121001u32)
+    out.push_u32_le(64u32)
+    out.push_u32_le(payload_off.to_u32())
+    // RecipeRecord (56 B)
+    out.push_u64_le(rid)
+    out.push_u64_le(ty)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(pln.to_u32())
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_byte(3u8)
+    out.push_u32_le(0u32)
+    // Slot (8 B)
+    out.push_u32_le(0u32)
+    out.push_u16_le(1u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    // Atom (16 B)
+    out.push_u64_le(in_key)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    // Output (16 B)
+    out.push_u64_le(out_key)
+    out.push_u32_le(out_count)
+    out.push_u16_le(65535u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    // Shaped (40 B): 1x1 slot 0
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    let k: u64 = 1u64
+    while k < 9u64 {
+        out.push_u32_le(craft.MRCP_NO_PATTERN)
+        k += 1u64
+    }
+    // Output CSR (20 B)
+    out.push_u64_le(out_key)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    // Input CSR (20 B)
+    out.push_u64_le(in_key)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "rs_load_refinedstorage_mrcp_into_strict_and_error_paths" {
+    let qei: u64 = rs_recipe_item_key(RS_QUARTZ_ENRICHED_IRON)
+    let silicon: u64 = rs_recipe_item_key(RS_SILICON)
+    let iron: u64 = rs_recipe_vanilla_key(RS_VANILLA_IRON_INGOT)
+    let quartz: u64 = rs_recipe_vanilla_key(RS_VANILLA_QUARTZ)
+    let scratch: Vec<u32> = Vec.new<u32>()
+
+    // Valid empty signed MRC2 loads 0 recipes and synthesizes nothing.
+    let empty_mb: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let empty_blob: Vec<u8> = craft.MrcpBuilder.finish(move empty_mb)
+    assert rs_mrcp_is_valid(empty_blob.view_of())
+    let empty_idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    assert load_refinedstorage_mrcp_into(empty_blob.view_of(), mut empty_idx) == .Ok(0u32)
+    assert craft.RecipeIndex.recipe_count(empty_idx) == 0u32
+    assert craft.RecipeIndex.recipes_producing(empty_idx, rs_recipe_item_key(RS_COVER), mut scratch) == 0u32
+    assert craft.RecipeIndex.recipes_producing(empty_idx, rs_recipe_item_key(RS_HOLLOW_COVER), mut scratch) == 0u32
+
+    // Signed 128-byte MRC2 loads only encoded recipes (no fabricated covers/upgrades).
+    let mb: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let _: u32 = craft.MrcpBuilder.add_shapeless(
+        mut mb,
+        101u32,
+        [craft.Ingredient.item(iron, 3i64), craft.Ingredient.item(quartz, 1i64)],
+        [craft.Output.guaranteed(qei, 4i64)],
+        "refinedstorage:quartz_enriched_iron",
+    )
+    let _: u32 = craft.MrcpBuilder.add_cooking(
+        mut mb,
+        102u32,
+        craft.MRCP_TYPE_SMELTING,
+        craft.Ingredient.item(quartz, 1i64),
+        craft.Output.guaranteed(silicon, 1i64),
+        RS_SMELT_DURATION_TICKS,
+        500u32,
+        "refinedstorage:silicon",
+    )
+    let signed: Vec<u8> = craft.MrcpBuilder.finish(move mb)
+    assert rs_mrcp_is_valid(signed.view_of())
+    let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    assert load_refinedstorage_mrcp_into(signed.view_of(), mut idx) == .Ok(2u32)
+    assert craft.RecipeIndex.recipe_count(idx) == 2u32
+    assert craft.RecipeIndex.recipes_producing(idx, qei, mut scratch) == 1u32
+    assert craft.RecipeIndex.recipes_producing(idx, silicon, mut scratch) == 1u32
+    assert craft.RecipeIndex.recipes_producing(idx, rs_recipe_item_key(RS_COVER), mut scratch) == 0u32
+    assert craft.RecipeIndex.recipes_producing(idx, rs_recipe_item_key(RS_HOLLOW_COVER), mut scratch) == 0u32
+    assert craft.RecipeIndex.recipes_producing(idx, rs_recipe_item_key(RS_UPGRADE_SILK_TOUCH), mut scratch) == 0u32
+    assert craft.RecipeIndex.recipes_producing(idx, rs_recipe_item_key(RS_UPGRADE_FORTUNE_3), mut scratch) == 0u32
+    assert craft.RecipeIndex.recipes_producing(idx, rs_recipe_item_key(RS_UPGRADE_CREATIVE_RANGE), mut scratch) == 0u32
+
+    // Compact 64-byte datapack MRC2 loads cleanly into a fresh index.
+    let compact: Vec<u8> = rrs_t_build_compact_mrc2_single(qei, rs_recipe_block_key(RS_CABLE, RS_COLOR_DEFAULT_CABLE), 12u32)
+    assert rs_mrcp_is_valid(compact.view_of())
+    let c_idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    assert load_refinedstorage_mrcp_into(compact.view_of(), mut c_idx) == .Ok(1u32)
+    assert craft.RecipeIndex.recipe_count(c_idx) == 1u32
+
+    // Empty, truncated, bad-magic, and BLAKE3-tampered blobs are rejected without altering `idx`.
+    let empty_slice: [u8; 0] = []
+    assert load_refinedstorage_mrcp_into(empty_slice, mut idx) is .Err(_)
+    assert load_refinedstorage_mrcp_into(signed.view_of()[0u64..32u64], mut idx) is .Err(_)
+    assert load_refinedstorage_mrcp_into([0xFFu8; 128], mut idx) is .Err(_)
+    let tampered: Vec<u8> = signed.clone()
+    tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 0x55u8
+    assert !rs_mrcp_is_valid(tampered.view_of())
+    assert load_refinedstorage_mrcp_into(tampered.view_of(), mut idx) is .Err(_)
+    assert craft.RecipeIndex.recipe_count(idx) == 2u32
+
+    // Clot wrapper rejects invalid header and loads valid SECT_RECIPE_GRAPH.
+    assert load_refinedstorage_mrcp_clot_into([0u8; 16], mut idx).is_none()
+    let clot: Vec<u8> = build_refinedstorage_mcnt_clot_with_recipes(signed.view_of(), 0u32)
+    let clot_idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    assert load_refinedstorage_mrcp_clot_into(clot.view_of(), mut clot_idx) == .Some(2u32)
+}
+
+test "rs_mtlv_tag_components_omission_ordering_high_id_and_validation" {
+    assert RS_MTLV_TAG_COMPONENTS == 19u16
+
+    // Empty state omits tag 19, including after interning and releasing back to empty.
+    let empty_st: RsLiveState = RsLiveState.new()
+    let empty_mtlv_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(empty_st)
+    let .Ok { value: empty_mtlv } = empty_mtlv_res else { assert false; return }
+    assert !rrs_t_has_top_tag(empty_mtlv.view_of(), RS_MTLV_TAG_COMPONENTS)
+
+    let tmp_raw: Vec<u8> = rrs_t_make_mcp1("refinedstorage:storage_reference", [1u8, 2u8, 3u8, 4u8])
+    let .Some(tmp_id) = component.ComponentInternTable.intern_canonical(mut empty_st.components, tmp_raw.view_of()) else {
+        assert false
+        return
+    }
+    assert component.ComponentInternTable.release(mut empty_st.components, tmp_id)
+    let after_rel_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(empty_st)
+    let .Ok { value: after_rel } = after_rel_res else { assert false; return }
+    assert !rrs_t_has_top_tag(after_rel.view_of(), RS_MTLV_TAG_COMPONENTS)
+
+    // Populate in unsorted order, including a high ID (> 1_048_576) referenced by player_inv
+    // and a multi-refcount entry; verify tag 19 wire ordering, sub-tag 3 omission for rc == 1,
+    // and exact insertion-order-independent byte determinism.
+    let raw_a: Vec<u8> = rrs_t_make_mcp1("refinedstorage:storage_reference", [0xAAu8, 0x01u8])
+    let raw_b: Vec<u8> = rrs_t_make_mcp1("refinedstorage:security_permissions", [0x0Fu8, 0x00u8, 0x00u8, 0x00u8])
+    let raw_c: Vec<u8> = rrs_t_make_mcp1("refinedstorage:network_bound_pos", [0u8, 0u8, 0u8, 7u8])
+    let high_mid: u32 = 2_500_000u32
+
+    let st1: RsLiveState = RsLiveState.new()
+    assert component.ComponentInternTable.insert_with_id(mut st1.components, high_mid, raw_c.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut st1.components, 12u32, raw_b.view_of())
+    assert component.ComponentInternTable.retain(mut st1.components, 12u32)
+    assert component.ComponentInternTable.retain(mut st1.components, 12u32)
+    assert component.ComponentInternTable.insert_with_id(mut st1.components, 2u32, raw_a.view_of())
+    let high_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_ITEM_DISK_1K, high_mid)
+    let _: i64 = resource.Inventory.insert(mut st1.player_inv, high_key, 1i64, false)
+
+    let st2: RsLiveState = RsLiveState.new()
+    assert component.ComponentInternTable.insert_with_id(mut st2.components, 2u32, raw_a.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut st2.components, 12u32, raw_b.view_of())
+    assert component.ComponentInternTable.retain(mut st2.components, 12u32)
+    assert component.ComponentInternTable.retain(mut st2.components, 12u32)
+    assert component.ComponentInternTable.insert_with_id(mut st2.components, high_mid, raw_c.view_of())
+    let _: i64 = resource.Inventory.insert(mut st2.player_inv, high_key, 1i64, false)
+
+    let m1_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(st1)
+    let .Ok { value: m1 } = m1_res else { assert false; return }
+    let m2_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(st2)
+    let .Ok { value: m2 } = m2_res else { assert false; return }
+    rrs_t_assert_bytes_eq(m1.view_of(), m2.view_of())
+    assert rrs_t_has_top_tag(m1.view_of(), RS_MTLV_TAG_COMPONENTS)
+
+    // Inspect tag 19 directly: strictly ascending IDs [2, 12, 2_500_000], rc tag 3 only on 12.
+    let .Some(sr_top_in) = save.SaveReader.open(m1.view_of()) else { assert false; return }
+    let .Some(cr_in) = save.SaveReader.get_optional_nested(sr_top_in, RS_MTLV_TAG_COMPONENTS) else {
+        assert false
+        return
+    }
+    let cr: save.SaveReader = cr_in
+    let seen_ids: Vec<u32> = Vec.new<u32>()
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut cr) else { break }
+        assert f.tag == 1u16
+        let .Some(er) = save.SaveReader.read_nested(cr, f) else { assert false; return }
+        let .Some(mid) = save.SaveReader.get_optional_u32(er, 1u16) else { assert false; return }
+        let rc_opt: Option<u32> = save.SaveReader.get_optional_u32(er, 3u16)
+        if mid == 12u32 {
+            assert rc_opt == .Some(3u32)
+        } else {
+            assert rc_opt.is_none()
+        }
+        seen_ids.push(mid)
+    }
+    assert seen_ids.len() == 3u64
+    assert seen_ids[0u64] == 2u32 && seen_ids[1u64] == 12u32 && seen_ids[2u64] == high_mid
+
+    // Round-trip restores all three entries and their refcounts (including `high_mid`).
+    let dec_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(m1.view_of())
+    let .Ok { value: dec } = dec_res else { assert false; return }
+    assert component.ComponentInternTable.len(dec.components) == 3u64
+    assert component.ComponentInternTable.refcount(dec.components, 2u32) == 1u32
+    assert component.ComponentInternTable.refcount(dec.components, 12u32) == 3u32
+    assert component.ComponentInternTable.refcount(dec.components, high_mid) == 1u32
+
+    // Empty nested tag 19 and unknown future sub-tags inside tag 19 are accepted cleanly.
+    let w_fwd: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_fwd, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.put_u32(mut w_fwd, 999u16, 77u32)
+    save.SaveWriter.end_nested(mut w_fwd)
+    let fwd_raw: Vec<u8> = save.SaveWriter.finish(move w_fwd)
+    let fwd_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(fwd_raw.view_of())
+    let .Ok { value: fwd_dec } = fwd_res else { assert false; return }
+    assert component.ComponentInternTable.is_empty(fwd_dec.components)
+
+    // Validation rejections inside tag 19.
+    // 1. Sentinel meta_id 0xFFFF_FFFF -> BadHeader.
+    let w_max: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_max, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_max, 1u16)
+    save.SaveWriter.put_u32(mut w_max, 1u16, 0xFFFF_FFFFu32)
+    save.SaveWriter.put_bytes(mut w_max, 2u16, raw_a.view_of())
+    save.SaveWriter.end_nested(mut w_max)
+    save.SaveWriter.end_nested(mut w_max)
+    let r_max: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_max).view_of())
+    assert r_max is .Err { error: save.SaveError.BadHeader }
+
+    // 2. Explicit refcount 0 -> BadHeader.
+    let w_rc0: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_rc0, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_rc0, 1u16)
+    save.SaveWriter.put_u32(mut w_rc0, 1u16, 5u32)
+    save.SaveWriter.put_bytes(mut w_rc0, 2u16, raw_a.view_of())
+    save.SaveWriter.put_u32(mut w_rc0, 3u16, 0u32)
+    save.SaveWriter.end_nested(mut w_rc0)
+    save.SaveWriter.end_nested(mut w_rc0)
+    let r_rc0: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_rc0).view_of())
+    assert r_rc0 is .Err { error: save.SaveError.BadHeader }
+
+    // 3. Refcount exceeding RRS_MAX_COMPONENT_REFCOUNT (65_537) -> BadHeader.
+    let w_rc_hi: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_rc_hi, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_rc_hi, 1u16)
+    save.SaveWriter.put_u32(mut w_rc_hi, 1u16, 5u32)
+    save.SaveWriter.put_bytes(mut w_rc_hi, 2u16, raw_a.view_of())
+    save.SaveWriter.put_u32(mut w_rc_hi, 3u16, RRS_MAX_COMPONENT_REFCOUNT + 1u32)
+    save.SaveWriter.end_nested(mut w_rc_hi)
+    save.SaveWriter.end_nested(mut w_rc_hi)
+    let r_rc_hi: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_rc_hi).view_of())
+    assert r_rc_hi is .Err { error: save.SaveError.BadHeader }
+
+    // 4. Invalid MCP1 payload bytes -> BadHeader.
+    let w_bad_bytes: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_bad_bytes, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_bad_bytes, 1u16)
+    save.SaveWriter.put_u32(mut w_bad_bytes, 1u16, 5u32)
+    save.SaveWriter.put_bytes(mut w_bad_bytes, 2u16, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    save.SaveWriter.end_nested(mut w_bad_bytes)
+    save.SaveWriter.end_nested(mut w_bad_bytes)
+    let r_bad_bytes: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_bad_bytes).view_of())
+    assert r_bad_bytes is .Err { error: save.SaveError.BadHeader }
+
+    // 5. Missing payload (tag 2) -> BadHeader.
+    let w_no_raw: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_no_raw, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_no_raw, 1u16)
+    save.SaveWriter.put_u32(mut w_no_raw, 1u16, 5u32)
+    save.SaveWriter.end_nested(mut w_no_raw)
+    save.SaveWriter.end_nested(mut w_no_raw)
+    let r_no_raw: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_no_raw).view_of())
+    assert r_no_raw is .Err { error: save.SaveError.BadHeader }
+
+    // 6. Duplicate canonical bytes under two distinct meta_ids (bijectivity) -> BadHeader.
+    let w_dup_val: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_dup_val, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_dup_val, 1u16)
+    save.SaveWriter.put_u32(mut w_dup_val, 1u16, 5u32)
+    save.SaveWriter.put_bytes(mut w_dup_val, 2u16, raw_a.view_of())
+    save.SaveWriter.end_nested(mut w_dup_val)
+    save.SaveWriter.begin_nested(mut w_dup_val, 1u16)
+    save.SaveWriter.put_u32(mut w_dup_val, 1u16, 6u32)
+    save.SaveWriter.put_bytes(mut w_dup_val, 2u16, raw_a.view_of())
+    save.SaveWriter.end_nested(mut w_dup_val)
+    save.SaveWriter.end_nested(mut w_dup_val)
+    let r_dup_val: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_dup_val).view_of())
+    assert r_dup_val is .Err { error: save.SaveError.BadHeader }
+
+    // 7. Non-nested scalar wire type for tag 19 -> BadHeader.
+    let w_scalar: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u32(mut w_scalar, RS_MTLV_TAG_COMPONENTS, 1u32)
+    let r_scalar: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_scalar).view_of())
+    assert r_scalar is .Err { error: save.SaveError.BadHeader }
 }

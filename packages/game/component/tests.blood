@@ -1076,3 +1076,97 @@ test "intern table bounds free_ids on repeated insert_with_id release churn and 
     assert tbl.free_ids.len() == 0u64
     assert tbl.refcount(1u32) == 1u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_collect_live_ids(t: ComponentInternTable, mut out: Vec<u32>) -> u64 {
+    collect_live_ids(t, mut out)
+    out.len()
+}
+
+priv fn ct_damage_bytes(dmg: i32) -> Vec<u8> {
+    let p: ComponentPatch = ComponentPatch.new()
+    p.set(.Damage, encode_i32_payload(dmg).view_of())
+    encode_patch(p)
+}
+
+test "intern table iter_ids_sorted and collect_live_ids cover empty sparse evicted and sorted order" {
+    let tbl: ComponentInternTable = ComponentInternTable.with_limits(32u64, 16_384u64)
+
+    // Empty table yields empty Vec and clears pre-populated scratch buffer.
+    assert tbl.iter_ids_sorted().len() == 0u64
+    let scratch: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    scratch.push(999u32)
+    scratch.push(42u32)
+    collect_live_ids(tbl, mut scratch)
+    assert scratch.len() == 0u64
+
+    // Empty canonical patch (`META_ID_EMPTY = 0`) is never emitted.
+    let empty_raw: Vec<u8> = encode_patch(ComponentPatch.new())
+    assert tbl.intern_canonical(empty_raw.view_of()) == .Some(META_ID_EMPTY)
+    assert tbl.iter_ids_sorted().len() == 0u64
+
+    // Insert sparse high IDs (far beyond 1_048_576) in unsorted order.
+    let b1: Vec<u8> = ct_damage_bytes(1i32)
+    let b2: Vec<u8> = ct_damage_bytes(2i32)
+    let b3: Vec<u8> = ct_damage_bytes(3i32)
+    let b4: Vec<u8> = ct_damage_bytes(4i32)
+    let b5: Vec<u8> = ct_damage_bytes(5i32)
+    let b6: Vec<u8> = ct_damage_bytes(6i32)
+    assert tbl.insert_with_id(0xFFFF_FFFEu32, b1.view_of())
+    assert tbl.insert_with_id(50_000_000u32, b2.view_of())
+    assert tbl.insert_with_id(3u32, b3.view_of())
+    assert tbl.insert_with_id(2_000_000u32, b4.view_of())
+    assert tbl.insert_with_id(1u32, b5.view_of())
+    assert tbl.retain(2_000_000u32)
+    assert tbl.retain(2_000_000u32)
+    assert tbl.refcount(2_000_000u32) == 3u32
+
+    let ids0: Vec<u32> = ComponentInternTable.iter_ids_sorted(tbl)
+    assert ids0.len() == 5u64
+    assert ids0[0u64] == 1u32
+    assert ids0[1u64] == 3u32
+    assert ids0[2u64] == 2_000_000u32
+    assert ids0[3u64] == 50_000_000u32
+    assert ids0[4u64] == 0xFFFF_FFFEu32
+
+    // Partial release keeps entry live; release to refcount 0 evicts it.
+    assert tbl.release(2_000_000u32)
+    assert tbl.refcount(2_000_000u32) == 2u32
+    assert tbl.release(50_000_000u32)
+    assert tbl.release(1u32)
+    assert tbl.refcount(50_000_000u32) == 0u32
+    assert tbl.refcount(1u32) == 0u32
+
+    let ids1: Vec<u32> = tbl.iter_ids_sorted()
+    assert ids1.len() == 3u64
+    assert ids1[0u64] == 3u32
+    assert ids1[1u64] == 2_000_000u32
+    assert ids1[2u64] == 0xFFFF_FFFEu32
+
+    // Reuse a freed entry slot via `intern_canonical` (allocates ID 1, below 3).
+    assert tbl.intern_canonical(b6.view_of()) == .Some(1u32)
+    assert zero_alloc_collect_live_ids(tbl, mut scratch) == 4u64
+    assert scratch[0u64] == 1u32
+    assert scratch[1u64] == 3u32
+    assert scratch[2u64] == 2_000_000u32
+    assert scratch[3u64] == 0xFFFF_FFFEu32
+
+    // Compaction preserves the sorted ID set.
+    tbl.compact()
+    let ids2: Vec<u32> = tbl.iter_ids_sorted()
+    assert ids2.len() == 4u64
+    assert ids2[0u64] == 1u32
+    assert ids2[1u64] == 3u32
+    assert ids2[2u64] == 2_000_000u32
+    assert ids2[3u64] == 0xFFFF_FFFEu32
+
+    // Evicting every remaining entry yields an empty list even with backing slots allocated.
+    assert tbl.release(1u32)
+    assert tbl.release(3u32)
+    assert tbl.release(2_000_000u32)
+    assert tbl.release(2_000_000u32)
+    assert tbl.release(0xFFFF_FFFEu32)
+    assert tbl.is_empty()
+    assert tbl.iter_ids_sorted().len() == 0u64
+    assert zero_alloc_collect_live_ids(tbl, mut scratch) == 0u64
+}
