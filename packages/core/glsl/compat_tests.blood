@@ -240,7 +240,9 @@ test "compat vertex fullscreen pass bridge" {
     let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Vertex, tc_opts(410u16, true, true))
 
     assert res.changed
-    assert res.source.contains("layout(location = 0) in vec2 marrow_QuadPos;")
+    assert !res.source.contains("in vec2 marrow_QuadPos")
+    assert !res.source.contains("layout(location = 0) in")
+    assert res.source.contains("#define marrow_QuadPos vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2))\n")
     assert res.source.contains("uniform mat4 marrow_mvp;")
     assert res.source.contains("texcoord = vec4(marrow_QuadPos, 0.0, 1.0).xy;")
     assert res.source.contains("tint = vec4(1.0);")
@@ -439,4 +441,77 @@ test "compat avoids illegal line continuations below glsl 420" {
     assert res.source.contains("// trailing slash \\ \n")
     assert res.source.contains("#define ADD_ONE(x)")
     assert res.source.contains("((x) + 1.0)")
+}
+
+test "compat fullscreen composite and final use gl_VertexID on 330 and 410" {
+    let comp_src: str = "#version 120\nvarying vec2 texCoord;\nvoid main() {\n    texCoord = gl_MultiTexCoord0.xy;\n    gl_Position = ftransform();\n}\n"
+    let fin_src: str = "#version 120\nvarying vec2 texcoord;\nvoid main() {\n    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n    texcoord = gl_MultiTexCoord0.xy;\n}\n"
+    let texmat_src: str = "#version 120\nvarying vec2 texCoord;\nvoid main() {\n    gl_Position = ftransform();\n    texCoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;\n}\n"
+
+    let vers: [u16; 2] = [330u16, 410u16]
+    let vi: u64 = 0u64
+    while vi < 2u64 {
+        let v: u16 = vers[vi]
+        let opts: UpgradeOpts = tc_opts(v, true, true)
+        let c: UpgradeResult = upgrade_to_core(comp_src, .Vertex, opts)
+        let f: UpgradeResult = upgrade_to_core(fin_src, .Vertex, opts)
+        let tm: UpgradeResult = upgrade_to_core(texmat_src, .Vertex, opts)
+
+        assert c.changed && f.changed && tm.changed
+        assert !c.source.contains("in vec2 marrow_QuadPos")
+        assert !f.source.contains("in vec2 marrow_QuadPos")
+        assert !tm.source.contains("in vec2 marrow_QuadPos")
+        assert c.source.contains("gl_VertexID")
+        assert f.source.contains("gl_VertexID")
+        assert tm.source.contains("const mat4 marrow_TextureMatrix[8]")
+        assert !tm.source.contains("uniform mat4 marrow_TextureMatrix")
+
+        // Idempotent on second upgrade pass.
+        let c2: UpgradeResult = upgrade_to_core(c.source, .Vertex, opts)
+        assert !c2.changed
+        assert c2.source == c.source
+
+        vi += 1u64
+    }
+
+    // Verify the exact emitted formula ((vid & 1) * 2, vid & 2) under ortho(0, 1, 0, 1, -1, 1):
+    // maps (x, y) -> (2x - 1, 2y - 1), covers [-1, 1]^2 NDC and [0, 1]^2 UV, and winds CCW.
+    let ux: [i32; 3] = [(0i32 & 1i32) * 2i32, (1i32 & 1i32) * 2i32, (2i32 & 1i32) * 2i32]
+    let uy: [i32; 3] = [0i32 & 2i32, 1i32 & 2i32, 2i32 & 2i32]
+    assert ux[0] == 0i32 && uy[0] == 0i32
+    assert ux[1] == 2i32 && uy[1] == 0i32
+    assert ux[2] == 0i32 && uy[2] == 2i32
+
+    let nx0: i32 = ux[0] * 2i32 - 1i32
+    let ny0: i32 = uy[0] * 2i32 - 1i32
+    let nx1: i32 = ux[1] * 2i32 - 1i32
+    let ny1: i32 = uy[1] * 2i32 - 1i32
+    let nx2: i32 = ux[2] * 2i32 - 1i32
+    let ny2: i32 = uy[2] * 2i32 - 1i32
+    assert nx0 == -1i32 && ny0 == -1i32
+    assert nx1 == 3i32 && ny1 == -1i32
+    assert nx2 == -1i32 && ny2 == 3i32
+
+    let cross_z: i32 = (nx1 - nx0) * (ny2 - ny0) - (ny1 - ny0) * (nx2 - nx0)
+    assert cross_z > 0i32
+}
+
+test "compat geometry passes gbuffers_terrain and shadow keep vertex attributes" {
+    let gbuf: str = "#version 120\nattribute vec4 mc_Entity;\nvarying vec2 uv;\nvarying vec2 lm;\nvarying vec4 col;\nvarying vec3 nrm;\nvoid main() {\n    uv = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;\n    lm = (gl_TextureMatrix[1] * gl_MultiTexCoord1).xy;\n    col = gl_Color;\n    nrm = gl_Normal + mc_Entity.xyz;\n    gl_Position = ftransform();\n}\n"
+    let sh: str = "#version 120\nvoid main() {\n    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n}\n"
+
+    let rg: UpgradeResult = upgrade_to_core(gbuf, .Vertex, tc_opts(330u16, true, false))
+    assert rg.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rg.source.contains("layout(location = 1) in vec2 aUv;")
+    assert rg.source.contains("layout(location = 2) in vec2 aLightmap;")
+    assert rg.source.contains("layout(location = 3) in vec4 aColor;")
+    assert rg.source.contains("layout(location = 4) in vec3 aNormal;")
+    assert rg.source.contains("uniform mat4 marrow_TextureMatrix[8];")
+    assert !rg.source.contains("gl_VertexID")
+    assert !rg.source.contains("marrow_QuadPos")
+
+    let rs: UpgradeResult = upgrade_to_core(sh, .Vertex, tc_opts(410u16, true, false))
+    assert rs.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert !rs.source.contains("gl_VertexID")
+    assert !rs.source.contains("marrow_QuadPos")
 }
