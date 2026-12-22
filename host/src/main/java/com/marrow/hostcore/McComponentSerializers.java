@@ -1238,7 +1238,17 @@ public final class McComponentSerializers {
                 return null;
             }
             Object type = typeResolver.typeForKey(keyId);
-            return type == null ? null : dfuCodec.decode(type, keyId, tag, diag);
+            if (type == null) {
+                return null;
+            }
+            Tag hostTag = tag;
+            if (isEnchantmentsKey(keyId) && tag instanceof ListTag) {
+                hostTag = enchantmentListToHostCompound((ListTag) tag, isModern26);
+                if (hostTag == null) {
+                    return null;
+                }
+            }
+            return dfuCodec.decode(type, keyId, hostTag, diag);
         }
 
         Tag encodeHostValue(String keyId, Object value) {
@@ -2679,6 +2689,59 @@ public final class McComponentSerializers {
             lines.add(((StringTag) item).value());
         }
         return ComponentInternBridge.encodeLorePayload(lines);
+    }
+
+    private static boolean isEnchantmentsKey(String keyId) {
+        return ComponentInternBridge.KEY_ENCHANTMENTS.equals(keyId)
+                || ComponentInternBridge.KEY_STORED_ENCHANTMENTS.equals(keyId);
+    }
+
+    private static CompoundTag enchantmentListToHostCompound(ListTag list, boolean isModern26) {
+        int count = list.size();
+        if (count > ComponentInternBridge.MAX_ENCHANTMENTS) {
+            return null;
+        }
+        int etag = list.elementTag();
+        if (count > 0 && etag != JavaNbtMutf8.TAG_COMPOUND) {
+            return null;
+        }
+        if (count == 0 && etag != JavaNbtMutf8.TAG_END && etag != JavaNbtMutf8.TAG_COMPOUND) {
+            return null;
+        }
+        CompoundTag levels = new CompoundTag();
+        for (int i = 0; i < count; i++) {
+            Tag elem = list.get(i);
+            if (!(elem instanceof CompoundTag)) {
+                return null;
+            }
+            CompoundTag ec = (CompoundTag) elem;
+            if (ec.size() != 2) {
+                return null;
+            }
+            Tag idNode = ec.get("id");
+            Tag lvlNode = ec.get("lvl");
+            if (!(idNode instanceof StringTag) || lvlNode == null) {
+                return null;
+            }
+            String id = ((StringTag) idNode).value();
+            if (id.isEmpty() || ComponentInternBridge.hasLoneSurrogate(id)) {
+                return null;
+            }
+            if (id.getBytes(StandardCharsets.UTF_8).length > ComponentInternBridge.MAX_KEY_BYTES) {
+                return null;
+            }
+            Integer lvl = tagAsI32OrNull(lvlNode);
+            if (lvl == null || levels.containsKey(id)) {
+                return null;
+            }
+            levels.putInt(id, lvl.intValue());
+        }
+        if (isModern26) {
+            return levels;
+        }
+        CompoundTag wrapped = new CompoundTag();
+        wrapped.put("levels", levels);
+        return wrapped;
     }
 
     private static byte[] tryParseLegacyEnchList(Tag node) {

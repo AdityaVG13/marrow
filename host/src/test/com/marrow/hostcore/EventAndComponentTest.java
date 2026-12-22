@@ -14,14 +14,31 @@ import com.marrow.hostcore.PlayerInvSync.SlotReader;
 import com.marrow.hostcore.PlayerInvSync.ValidatedCommand;
 import com.marrow.hostcore.WorldEventGate.DefIdResolver;
 import com.marrow.hostcore.WorldEventGate.EventSink;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Standalone pure-Java-8 verification suite for {@link WorldEventGate},
@@ -65,6 +82,8 @@ public final class EventAndComponentTest {
         testPlayerInvSyncTwoPlayerIsolationAndCommands();
         testPlayerInvSyncCommandValidationEdgeCases();
         testHostDiagRingOverflowGuards();
+        testJniConcurrentShutdownRetainsAllocations();
+        testModernDfuEnchantmentsDecodeAndRoundTrip();
 
         System.out.println("[EventAndComponentTest] PASS (" + checks + " checks)");
     }
@@ -3349,6 +3368,970 @@ public final class EventAndComponentTest {
         byte[] unknownItem = PlayerInvSync.encodeSetPlayerSlotCmd(0, 5, 0xCAFEBABEL, pid, 0);
         check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, unknownItem, 0, 28, bridge, 0)
                 .rejectReason() == RejectReason.UNKNOWN_ITEM, "unknown item rejected");
+    }
+
+    // -----------------------------------------------------------------------
+    // JniNativeBackend concurrent shutdown regression test
+    // -----------------------------------------------------------------------
+
+    private static void testJniConcurrentShutdownRetainsAllocations() {
+        try {
+            runJniConcurrentShutdownCase(false);
+            runJniConcurrentShutdownCase(true);
+
+            // Unbound shutdown skips nativeShutdownHookForTest and clears tracked buffers once.
+            final AtomicInteger unboundCalls = new AtomicInteger();
+            JniNativeBackend unbound = new JniNativeBackend();
+            unbound.nativeShutdownHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    unboundCalls.incrementAndGet();
+                }
+            };
+            OffHeapRegion r = unbound.allocAligned(64L, 64L);
+            check(r != null && unbound.trackedAllocationCount() == 1, "unbound jni tracked allocation == 1");
+            unbound.shutdown();
+            eq(unboundCalls.get(), 0, "unbound shutdown does not invoke native shutdown hook");
+            eq(unbound.trackedAllocationCount(), 0, "unbound shutdown clears tracked allocations");
+            unbound.shutdown();
+            eq(unboundCalls.get(), 0, "second unbound shutdown is a no-op");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted during JNI shutdown test", e);
+        }
+    }
+
+    private static void runJniConcurrentShutdownCase(final boolean throwInHook) throws InterruptedException {
+        final String label = throwInHook ? "throwing" : "normal";
+        final AtomicBoolean loaded = new AtomicBoolean();
+        final JniNativeBackend jni = new JniNativeBackend();
+        jni.libraryLoaderForTest = new JniNativeBackend.LibraryLoaderForTest() {
+            @Override
+            public boolean load(String absDllPath) {
+                loaded.set(true);
+                return true;
+            }
+
+            @Override
+            public boolean isLoaded() {
+                return loaded.get();
+            }
+        };
+        check(jni.bind("synthetic-marrow-test.dll"), label + ": bind succeeds");
+        check(jni.isBound(), label + ": backend reports bound");
+
+        OffHeapRegion first = jni.allocAligned(128L, 64L);
+        OffHeapRegion second = jni.allocAligned(256L, 64L);
+        check(first != null && second != null, label + ": allocations non-null");
+        eq(jni.trackedAllocationCount(), 2, label + ": 2 tracked allocations before shutdown");
+
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger shutdownCalls = new AtomicInteger();
+        final AtomicReference<Throwable> threadAFail = new AtomicReference<Throwable>();
+        final AtomicReference<Throwable> threadBFail = new AtomicReference<Throwable>();
+
+        jni.nativeShutdownHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                shutdownCalls.incrementAndGet();
+                entered.countDown();
+                try {
+                    if (!release.await(5L, TimeUnit.SECONDS)) {
+                        threadAFail.set(new AssertionError(label + ": timed out waiting to release shutdown"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    threadAFail.set(e);
+                }
+                if (throwInHook) {
+                    throw new IllegalStateException("synthetic native shutdown failure");
+                }
+            }
+        };
+
+        Thread threadA = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    jni.shutdown();
+                } catch (Throwable t) {
+                    threadAFail.set(t);
+                }
+            }
+        }, "jni-shutdown-a-" + label);
+        threadA.start();
+
+        try {
+            check(entered.await(5L, TimeUnit.SECONDS), label + ": thread A entered native shutdown");
+            check(!jni.isBound(), label + ": bound cleared before native shutdown finishes");
+            eq(jni.trackedAllocationCount(), 2, label + ": allocations retained while thread A shuts down");
+
+            boolean allocRejected = false;
+            try {
+                jni.allocAligned(64L, 64L);
+            } catch (IllegalStateException expected) {
+                allocRejected = true;
+            }
+            check(allocRejected, label + ": allocAligned rejected during shutdown");
+            check(!jni.bind("synthetic-marrow-test.dll"), label + ": bind rejected during shutdown");
+
+            Thread threadB = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        jni.shutdown();
+                    } catch (Throwable t) {
+                        threadBFail.set(t);
+                    }
+                }
+            }, "jni-shutdown-b-" + label);
+            threadB.start();
+            threadB.join(5_000L);
+            check(!threadB.isAlive(), label + ": thread B returned without blocking on thread A");
+            check(threadBFail.get() == null, label + ": thread B threw " + threadBFail.get());
+            eq(shutdownCalls.get(), 1, label + ": native shutdown invoked once");
+            eq(jni.trackedAllocationCount(), 2, label + ": thread B did not clear allocations early");
+
+            jni.shutdown();
+            eq(shutdownCalls.get(), 1, label + ": third shutdown did not re-enter native shutdown");
+            eq(jni.trackedAllocationCount(), 2, label + ": third shutdown kept allocations retained");
+        } finally {
+            release.countDown();
+        }
+
+        threadA.join(5_000L);
+        check(!threadA.isAlive(), label + ": thread A exited");
+        check(threadAFail.get() == null, label + ": thread A threw " + threadAFail.get());
+        eq(jni.trackedAllocationCount(), 0, label + ": thread A cleared allocations after native shutdown");
+        eq(jni.pendingAddressCount(), 0, label + ": pending addresses cleared after native shutdown");
+        eq(shutdownCalls.get(), 1, label + ": total native shutdown calls == 1");
+
+        jni.shutdown();
+        eq(shutdownCalls.get(), 1, label + ": post-shutdown call is a no-op");
+    }
+
+    // -----------------------------------------------------------------------
+    // Modern DFU enchantment decode regression test (1.21.1 and 26.1.2)
+    // -----------------------------------------------------------------------
+
+    private static volatile DfuTestHarness activeDfuHarness;
+
+    public static Object newDfuJavaOpsForTest() {
+        return Objects.requireNonNull(activeDfuHarness, "activeDfuHarness").javaOpsProxy;
+    }
+
+    public static Object newDfuEmptyPatchForTest() {
+        return Objects.requireNonNull(activeDfuHarness, "activeDfuHarness").newPatchProxy(
+                Collections.<Object, Optional<Object>>emptyMap());
+    }
+
+    public static Object newDfuPatchBuilderForTest() {
+        return Objects.requireNonNull(activeDfuHarness, "activeDfuHarness").newBuilderProxy();
+    }
+
+    public static final class DfuStubResLoc {
+        public final String value;
+
+        private DfuStubResLoc(String value) {
+            this.value = value;
+        }
+
+        public static DfuStubResLoc tryParse(String s) {
+            return (s == null || s.indexOf(':') <= 0) ? null : new DfuStubResLoc(s);
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return (o instanceof DfuStubResLoc) && value.equals(((DfuStubResLoc) o).value);
+        }
+
+        @Override
+        public int hashCode() {
+            return value.hashCode();
+        }
+    }
+
+    public static final class DfuStubRegistry {
+        private final Map<Object, DfuStubResLoc> toKey = new HashMap<Object, DfuStubResLoc>();
+        private final Map<DfuStubResLoc, Object> toType = new HashMap<DfuStubResLoc, Object>();
+
+        void register(String key, Object type) {
+            DfuStubResLoc rl = DfuStubResLoc.tryParse(key);
+            toKey.put(type, rl);
+            toType.put(rl, type);
+        }
+
+        public DfuStubResLoc getKey(Object type) {
+            return toKey.get(type);
+        }
+
+        public Object get(DfuStubResLoc id) {
+            return toType.get(id);
+        }
+
+        public Object getValue(DfuStubResLoc id) {
+            return toType.get(id);
+        }
+    }
+
+    private static final class DecodedEnchantments {
+        final Map<String, Integer> levels;
+
+        DecodedEnchantments(Map<String, Integer> levels) {
+            this.levels = Collections.unmodifiableMap(new LinkedHashMap<String, Integer>(levels));
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return (o instanceof DecodedEnchantments) && levels.equals(((DecodedEnchantments) o).levels);
+        }
+
+        @Override
+        public int hashCode() {
+            return levels.hashCode();
+        }
+    }
+
+    private static final class MiniInterfaceWriter {
+        private final ByteArrayOutputStream cpBytes = new ByteArrayOutputStream();
+        private final DataOutputStream cp = new DataOutputStream(cpBytes);
+        private final Map<String, Integer> cpIndex = new HashMap<String, Integer>();
+        private int cpCount = 1;
+        private final String thisName;
+        private final List<String> interfaces = new ArrayList<String>();
+        private final List<String[]> fields = new ArrayList<String[]>();
+        private final List<String[]> abstractMethods = new ArrayList<String[]>();
+        private String clinitField;
+        private String clinitDesc;
+        private String clinitType;
+        private String clinitHelper;
+        private String staticMethodName;
+        private String staticMethodDesc;
+        private String staticMethodType;
+        private String staticMethodHelper;
+
+        MiniInterfaceWriter(String thisName) {
+            this.thisName = thisName;
+        }
+
+        MiniInterfaceWriter addInterface(String iface) {
+            interfaces.add(iface);
+            return this;
+        }
+
+        MiniInterfaceWriter addAbstractMethod(String name, String desc) {
+            abstractMethods.add(new String[] { name, desc });
+            return this;
+        }
+
+        MiniInterfaceWriter addStaticFinalFromHelper(String name, String typeInternal, String helperName) {
+            String desc = "L" + typeInternal + ";";
+            fields.add(new String[] { name, desc });
+            this.clinitField = name;
+            this.clinitDesc = desc;
+            this.clinitType = typeInternal;
+            this.clinitHelper = helperName;
+            return this;
+        }
+
+        MiniInterfaceWriter addStaticMethodFromHelper(String name, String typeInternal, String helperName) {
+            this.staticMethodName = name;
+            this.staticMethodDesc = "()L" + typeInternal + ";";
+            this.staticMethodType = typeInternal;
+            this.staticMethodHelper = helperName;
+            return this;
+        }
+
+        private int utf8(String s) throws IOException {
+            String k = "U:" + s;
+            Integer existing = cpIndex.get(k);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int idx = cpCount++;
+            cp.writeByte(1);
+            cp.writeUTF(s);
+            cpIndex.put(k, Integer.valueOf(idx));
+            return idx;
+        }
+
+        private int cls(String internal) throws IOException {
+            String k = "C:" + internal;
+            Integer existing = cpIndex.get(k);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int u = utf8(internal);
+            int idx = cpCount++;
+            cp.writeByte(7);
+            cp.writeShort(u);
+            cpIndex.put(k, Integer.valueOf(idx));
+            return idx;
+        }
+
+        private int nat(String name, String desc) throws IOException {
+            String k = "N:" + name + ":" + desc;
+            Integer existing = cpIndex.get(k);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int n = utf8(name);
+            int d = utf8(desc);
+            int idx = cpCount++;
+            cp.writeByte(12);
+            cp.writeShort(n);
+            cp.writeShort(d);
+            cpIndex.put(k, Integer.valueOf(idx));
+            return idx;
+        }
+
+        private int ref(int tag, String owner, String name, String desc) throws IOException {
+            String k = tag + ":" + owner + ":" + name + ":" + desc;
+            Integer existing = cpIndex.get(k);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int c = cls(owner);
+            int nt = nat(name, desc);
+            int idx = cpCount++;
+            cp.writeByte(tag);
+            cp.writeShort(c);
+            cp.writeShort(nt);
+            cpIndex.put(k, Integer.valueOf(idx));
+            return idx;
+        }
+
+        byte[] toByteArray() throws IOException {
+            String owner = EventAndComponentTest.class.getName().replace('.', '/');
+            int thisIdx = cls(thisName);
+            int superIdx = cls("java/lang/Object");
+            int[] ifaceIdx = new int[interfaces.size()];
+            for (int i = 0; i < interfaces.size(); i++) {
+                ifaceIdx[i] = cls(interfaces.get(i));
+            }
+            int[][] fieldIdx = new int[fields.size()][2];
+            for (int i = 0; i < fields.size(); i++) {
+                fieldIdx[i][0] = utf8(fields.get(i)[0]);
+                fieldIdx[i][1] = utf8(fields.get(i)[1]);
+            }
+            int[][] absIdx = new int[abstractMethods.size()][2];
+            for (int i = 0; i < abstractMethods.size(); i++) {
+                absIdx[i][0] = utf8(abstractMethods.get(i)[0]);
+                absIdx[i][1] = utf8(abstractMethods.get(i)[1]);
+            }
+            int codeAttrIdx = (clinitField != null || staticMethodName != null) ? utf8("Code") : 0;
+            int clinitNameIdx = 0;
+            int clinitDescIdx = 0;
+            int clinitCallIdx = 0;
+            int clinitCastIdx = 0;
+            int clinitPutIdx = 0;
+            if (clinitField != null) {
+                clinitNameIdx = utf8("<clinit>");
+                clinitDescIdx = utf8("()V");
+                clinitCallIdx = ref(10, owner, clinitHelper, "()Ljava/lang/Object;");
+                clinitCastIdx = cls(clinitType);
+                clinitPutIdx = ref(9, thisName, clinitField, clinitDesc);
+            }
+            int smNameIdx = 0;
+            int smDescIdx = 0;
+            int smCallIdx = 0;
+            int smCastIdx = 0;
+            if (staticMethodName != null) {
+                smNameIdx = utf8(staticMethodName);
+                smDescIdx = utf8(staticMethodDesc);
+                smCallIdx = ref(10, owner, staticMethodHelper, "()Ljava/lang/Object;");
+                smCastIdx = cls(staticMethodType);
+            }
+
+            cp.flush();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            DataOutputStream dos = new DataOutputStream(out);
+            dos.writeInt(0xCAFEBABE);
+            dos.writeShort(0);
+            dos.writeShort(52);
+            dos.writeShort(cpCount);
+            dos.write(cpBytes.toByteArray());
+            dos.writeShort(0x0601);
+            dos.writeShort(thisIdx);
+            dos.writeShort(superIdx);
+            dos.writeShort(ifaceIdx.length);
+            for (int i = 0; i < ifaceIdx.length; i++) {
+                dos.writeShort(ifaceIdx[i]);
+            }
+            dos.writeShort(fieldIdx.length);
+            for (int i = 0; i < fieldIdx.length; i++) {
+                dos.writeShort(0x0019);
+                dos.writeShort(fieldIdx[i][0]);
+                dos.writeShort(fieldIdx[i][1]);
+                dos.writeShort(0);
+            }
+            int methodCount = absIdx.length + (clinitField != null ? 1 : 0) + (staticMethodName != null ? 1 : 0);
+            dos.writeShort(methodCount);
+            for (int i = 0; i < absIdx.length; i++) {
+                dos.writeShort(0x0401);
+                dos.writeShort(absIdx[i][0]);
+                dos.writeShort(absIdx[i][1]);
+                dos.writeShort(0);
+            }
+            if (clinitField != null) {
+                dos.writeShort(0x0008);
+                dos.writeShort(clinitNameIdx);
+                dos.writeShort(clinitDescIdx);
+                dos.writeShort(1);
+                dos.writeShort(codeAttrIdx);
+                dos.writeInt(22);
+                dos.writeShort(1);
+                dos.writeShort(0);
+                dos.writeInt(10);
+                dos.writeByte(0xB8);
+                dos.writeShort(clinitCallIdx);
+                dos.writeByte(0xC0);
+                dos.writeShort(clinitCastIdx);
+                dos.writeByte(0xB3);
+                dos.writeShort(clinitPutIdx);
+                dos.writeByte(0xB1);
+                dos.writeShort(0);
+                dos.writeShort(0);
+            }
+            if (staticMethodName != null) {
+                dos.writeShort(0x0009);
+                dos.writeShort(smNameIdx);
+                dos.writeShort(smDescIdx);
+                dos.writeShort(1);
+                dos.writeShort(codeAttrIdx);
+                dos.writeInt(19);
+                dos.writeShort(1);
+                dos.writeShort(0);
+                dos.writeInt(7);
+                dos.writeByte(0xB8);
+                dos.writeShort(smCallIdx);
+                dos.writeByte(0xC0);
+                dos.writeShort(smCastIdx);
+                dos.writeByte(0xB0);
+                dos.writeShort(0);
+                dos.writeShort(0);
+            }
+            dos.writeShort(0);
+            dos.flush();
+            return out.toByteArray();
+        }
+    }
+
+    private static final class DfuTestHarness {
+        private static final String I_OPS = "com/mojang/serialization/DynamicOps";
+        private static final String I_DR = "com/mojang/serialization/DataResult";
+        private static final String I_CODEC = "com/mojang/serialization/Codec";
+        private static final String I_JAVA_OPS = "com/mojang/serialization/JavaOps";
+        private static final String I_TYPE = "com/marrow/hostcore/DfuStubCompType";
+        private static final String I_PATCH = "com/marrow/hostcore/DfuStubPatch";
+        private static final String I_BUILDER = "com/marrow/hostcore/DfuStubBuilder";
+        private static final String I_STACK = "com/marrow/hostcore/DfuStubStack";
+
+        final ClassLoader loader;
+        final Class<?> drCls;
+        final Class<?> codecCls;
+        final Class<?> typeCls;
+        final Class<?> patchCls;
+        final Class<?> builderCls;
+        final Class<?> stackCls;
+        final Object javaOpsProxy;
+        final DfuStubRegistry registry = new DfuStubRegistry();
+        final Map<Object, Map<Object, Optional<Object>>> patchMaps =
+                new java.util.IdentityHashMap<Object, Map<Object, Optional<Object>>>();
+        final AtomicInteger parseCalls = new AtomicInteger();
+        final AtomicReference<Object> lastParsedInput = new AtomicReference<Object>();
+        final boolean isModern26;
+
+        DfuTestHarness(boolean isModern26, DfuTestHarness shared) throws Exception {
+            this.isModern26 = isModern26;
+            if (shared != null) {
+                this.loader = shared.loader;
+                this.drCls = shared.drCls;
+                this.codecCls = shared.codecCls;
+                this.typeCls = shared.typeCls;
+                this.patchCls = shared.patchCls;
+                this.builderCls = shared.builderCls;
+                this.stackCls = shared.stackCls;
+                this.javaOpsProxy = shared.javaOpsProxy;
+                this.patchMaps.putAll(shared.patchMaps);
+                return;
+            }
+            final Map<String, byte[]> defs = new HashMap<String, byte[]>();
+            defs.put(I_OPS.replace('/', '.'), new MiniInterfaceWriter(I_OPS).toByteArray());
+            defs.put(I_DR.replace('/', '.'), new MiniInterfaceWriter(I_DR)
+                    .addAbstractMethod("result", "()Ljava/util/Optional;")
+                    .toByteArray());
+            defs.put(I_CODEC.replace('/', '.'), new MiniInterfaceWriter(I_CODEC)
+                    .addAbstractMethod("parse", "(L" + I_OPS + ";Ljava/lang/Object;)L" + I_DR + ";")
+                    .addAbstractMethod("encodeStart", "(L" + I_OPS + ";Ljava/lang/Object;)L" + I_DR + ";")
+                    .toByteArray());
+            defs.put(I_JAVA_OPS.replace('/', '.'), new MiniInterfaceWriter(I_JAVA_OPS)
+                    .addInterface(I_OPS)
+                    .addStaticFinalFromHelper("INSTANCE", I_OPS, "newDfuJavaOpsForTest")
+                    .toByteArray());
+            defs.put(I_TYPE.replace('/', '.'), new MiniInterfaceWriter(I_TYPE)
+                    .addAbstractMethod("codec", "()L" + I_CODEC + ";")
+                    .toByteArray());
+            defs.put(I_PATCH.replace('/', '.'), new MiniInterfaceWriter(I_PATCH)
+                    .addStaticFinalFromHelper("EMPTY", I_PATCH, "newDfuEmptyPatchForTest")
+                    .addStaticMethodFromHelper("builder", I_BUILDER, "newDfuPatchBuilderForTest")
+                    .addAbstractMethod("isEmpty", "()Z")
+                    .addAbstractMethod("entrySet", "()Ljava/util/Set;")
+                    .toByteArray());
+            defs.put(I_BUILDER.replace('/', '.'), new MiniInterfaceWriter(I_BUILDER)
+                    .addAbstractMethod("set", "(L" + I_TYPE + ";Ljava/lang/Object;)L" + I_BUILDER + ";")
+                    .addAbstractMethod("remove", "(L" + I_TYPE + ";)L" + I_BUILDER + ";")
+                    .addAbstractMethod("build", "()L" + I_PATCH + ";")
+                    .toByteArray());
+            defs.put(I_STACK.replace('/', '.'), new MiniInterfaceWriter(I_STACK)
+                    .addAbstractMethod("getComponentsPatch", "()L" + I_PATCH + ";")
+                    .toByteArray());
+
+            this.loader = new ClassLoader(EventAndComponentTest.class.getClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    byte[] raw = defs.get(name);
+                    if (raw == null) {
+                        throw new ClassNotFoundException(name);
+                    }
+                    return defineClass(name, raw, 0, raw.length);
+                }
+            };
+            Class<?> opsCls = Class.forName(I_OPS.replace('/', '.'), false, loader);
+            this.drCls = Class.forName(I_DR.replace('/', '.'), false, loader);
+            this.codecCls = Class.forName(I_CODEC.replace('/', '.'), false, loader);
+            this.typeCls = Class.forName(I_TYPE.replace('/', '.'), false, loader);
+            this.patchCls = Class.forName(I_PATCH.replace('/', '.'), false, loader);
+            this.builderCls = Class.forName(I_BUILDER.replace('/', '.'), false, loader);
+            this.stackCls = Class.forName(I_STACK.replace('/', '.'), false, loader);
+            this.javaOpsProxy = newProxy(opsCls, "JavaOps", null);
+        }
+
+        private Object newProxy(Class<?> iface, final String label, final InvocationHandler body) {
+            return Proxy.newProxyInstance(loader, new Class<?>[] { iface }, new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                    String name = method.getName();
+                    if ("hashCode".equals(name) && method.getParameterCount() == 0) {
+                        return Integer.valueOf(System.identityHashCode(proxy));
+                    }
+                    if ("equals".equals(name) && method.getParameterCount() == 1) {
+                        return Boolean.valueOf(proxy == args[0]);
+                    }
+                    if ("toString".equals(name) && method.getParameterCount() == 0) {
+                        return label;
+                    }
+                    if (body == null) {
+                        throw new UnsupportedOperationException(label + "." + name);
+                    }
+                    return body.invoke(proxy, method, args);
+                }
+            });
+        }
+
+        private Object dataResult(final Optional<Object> opt, String desc) {
+            return newProxy(drCls, desc, new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    return opt;
+                }
+            });
+        }
+
+        Object registerEnchantmentType(final String key) {
+            final Object codec = newProxy(codecCls, "Codec(" + key + ")", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if (args[0] != javaOpsProxy) {
+                        return dataResult(Optional.empty(), "DataResult.error(wrong ops)");
+                    }
+                    if ("parse".equals(method.getName())) {
+                        parseCalls.incrementAndGet();
+                        Object input = args[1];
+                        lastParsedInput.set(input);
+                        if (!(input instanceof Map<?, ?>)) {
+                            return dataResult(Optional.empty(), "DataResult.error(expected map)");
+                        }
+                        Map<?, ?> top = (Map<?, ?>) input;
+                        Map<?, ?> levelsRaw;
+                        if (isModern26) {
+                            if (top.containsKey("levels")) {
+                                return dataResult(Optional.empty(), "DataResult.error(26.1.2 expects flat map)");
+                            }
+                            levelsRaw = top;
+                        } else {
+                            if (top.size() != 1 || !(top.get("levels") instanceof Map<?, ?>)) {
+                                return dataResult(Optional.empty(), "DataResult.error(1.21.1 expects levels map)");
+                            }
+                            levelsRaw = (Map<?, ?>) top.get("levels");
+                        }
+                        Map<String, Integer> parsed = new LinkedHashMap<String, Integer>();
+                        for (Map.Entry<?, ?> e : levelsRaw.entrySet()) {
+                            if (!(e.getKey() instanceof String) || !(e.getValue() instanceof Integer)) {
+                                return dataResult(Optional.empty(), "DataResult.error(expected string->int)");
+                            }
+                            parsed.put((String) e.getKey(), (Integer) e.getValue());
+                        }
+                        return dataResult(Optional.<Object>of(new DecodedEnchantments(parsed)), "DataResult.success");
+                    }
+                    if ("encodeStart".equals(method.getName())) {
+                        if (!(args[1] instanceof DecodedEnchantments)) {
+                            return dataResult(Optional.empty(), "DataResult.error(expected DecodedEnchantments)");
+                        }
+                        DecodedEnchantments de = (DecodedEnchantments) args[1];
+                        if (isModern26) {
+                            return dataResult(Optional.<Object>of(new LinkedHashMap<String, Integer>(de.levels)),
+                                    "DataResult.success");
+                        }
+                        Map<String, Object> wrapped = new LinkedHashMap<String, Object>();
+                        wrapped.put("levels", new LinkedHashMap<String, Integer>(de.levels));
+                        wrapped.put("show_in_tooltip", Boolean.TRUE);
+                        return dataResult(Optional.<Object>of(wrapped), "DataResult.success");
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                }
+            });
+            Object type = newProxy(typeCls, "CompType(" + key + ")", new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    return codec;
+                }
+            });
+            registry.register(key, type);
+            return type;
+        }
+
+        Object newPatchProxy(Map<Object, Optional<Object>> entries) {
+            final Map<Object, Optional<Object>> copy = new LinkedHashMap<Object, Optional<Object>>(entries);
+            Object proxy = newProxy(patchCls, "Patch", new InvocationHandler() {
+                @Override
+                public Object invoke(Object p, Method method, Object[] args) {
+                    if ("isEmpty".equals(method.getName())) {
+                        return Boolean.valueOf(copy.isEmpty());
+                    }
+                    if ("entrySet".equals(method.getName())) {
+                        return copy.entrySet();
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                }
+            });
+            patchMaps.put(proxy, copy);
+            return proxy;
+        }
+
+        Object newBuilderProxy() {
+            final Map<Object, Optional<Object>> map = new LinkedHashMap<Object, Optional<Object>>();
+            return newProxy(builderCls, "Builder", new InvocationHandler() {
+                @Override
+                public Object invoke(Object p, Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("set".equals(name)) {
+                        map.put(args[0], Optional.of(args[1]));
+                        return p;
+                    }
+                    if ("remove".equals(name)) {
+                        map.put(args[0], Optional.<Object>empty());
+                        return p;
+                    }
+                    if ("build".equals(name)) {
+                        return newPatchProxy(map);
+                    }
+                    throw new UnsupportedOperationException(name);
+                }
+            });
+        }
+
+        Object newStackProxy(final Object patch) {
+            return newProxy(stackCls, "Stack", new InvocationHandler() {
+                @Override
+                public Object invoke(Object p, Method method, Object[] args) {
+                    return patch;
+                }
+            });
+        }
+
+        SymbolTable buildSymbols(int mcCode) throws IOException {
+            String pRes = DfuStubResLoc.class.getName().replace('.', '/');
+            String pReg = DfuStubRegistry.class.getName().replace('.', '/');
+            String idMojang = isModern26
+                    ? McComponentSerializers.MOJANG_IDENTIFIER
+                    : McComponentSerializers.MOJANG_RESOURCE_LOCATION;
+            String lookupMethod = isModern26 ? "getValue" : "get";
+            List<String[]> rows = new ArrayList<String[]>();
+            rows.add(new String[] { "C\t" + idMojang, pRes, "", String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE, I_TYPE, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_REGISTRY, pReg, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH, I_PATCH, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER, I_BUILDER, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_ITEM_STACK, I_STACK, "",
+                    String.valueOf(SymbolTable.KIND_CLASS) });
+            rows.add(new String[] { "F\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tEMPTY", "EMPTY",
+                    "L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_FIELD | SymbolTable.FLAG_STATIC) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + "\tcodec\t()L" + I_CODEC + ";",
+                    "codec", "()L" + I_CODEC + ";", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_ITEM_STACK + "\tgetComponentsPatch\t()L"
+                            + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";",
+                    "getComponentsPatch", "()L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tisEmpty\t()Z",
+                    "isEmpty", "()Z", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tentrySet\t()Ljava/util/Set;",
+                    "entrySet", "()Ljava/util/Set;", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tbuilder\t()L"
+                            + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
+                    "builder", "()L" + I_BUILDER + ";",
+                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tset\t(L"
+                            + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";Ljava/lang/Object;)L"
+                            + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
+                    "set", "(L" + I_TYPE + ";Ljava/lang/Object;)L" + I_BUILDER + ";",
+                    String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tremove\t(L"
+                            + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";)L"
+                            + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
+                    "remove", "(L" + I_TYPE + ";)L" + I_BUILDER + ";", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tbuild\t()L"
+                            + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";",
+                    "build", "()L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_REGISTRY + "\tgetKey\t(Ljava/lang/Object;)L" + idMojang + ";",
+                    "getKey", "(Ljava/lang/Object;)L" + pRes + ";", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + McComponentSerializers.MOJANG_REGISTRY + "\t" + lookupMethod + "\t(L" + idMojang
+                            + ";)Ljava/lang/Object;",
+                    lookupMethod, "(L" + pRes + ";)Ljava/lang/Object;", String.valueOf(SymbolTable.KIND_METHOD) });
+            rows.add(new String[] {
+                    "M\t" + idMojang + "\ttryParse\t(Ljava/lang/String;)L" + idMojang + ";",
+                    "tryParse", "(Ljava/lang/String;)L" + pRes + ";",
+                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
+            Collections.sort(rows, new Comparator<String[]>() {
+                @Override
+                public int compare(String[] a, String[] b) {
+                    int c = Long.compareUnsigned(Xxh64.hash(a[0]), Xxh64.hash(b[0]));
+                    return c != 0 ? c : a[0].compareTo(b[0]);
+                }
+            });
+            ByteArrayOutputStream pool = new ByteArrayOutputStream();
+            int n = rows.size();
+            int[] ko = new int[n];
+            int[] kl = new int[n];
+            int[] no = new int[n];
+            int[] nl = new int[n];
+            int[] doff = new int[n];
+            int[] dl = new int[n];
+            int cc = 0;
+            int fc = 0;
+            int mc = 0;
+            for (int i = 0; i < n; i++) {
+                String[] r = rows.get(i);
+                byte[] kb = r[0].getBytes(StandardCharsets.UTF_8);
+                byte[] nb = r[1].getBytes(StandardCharsets.UTF_8);
+                byte[] db = r[2].getBytes(StandardCharsets.UTF_8);
+                ko[i] = pool.size();
+                kl[i] = kb.length;
+                pool.write(kb);
+                no[i] = pool.size();
+                nl[i] = nb.length;
+                pool.write(nb);
+                if (db.length > 0) {
+                    doff[i] = pool.size();
+                    dl[i] = db.length;
+                    pool.write(db);
+                }
+                int kind = Integer.parseInt(r[3]) & SymbolTable.KIND_MASK;
+                if (kind == SymbolTable.KIND_CLASS) {
+                    cc++;
+                } else if (kind == SymbolTable.KIND_FIELD) {
+                    fc++;
+                } else {
+                    mc++;
+                }
+            }
+            byte[] poolBytes = pool.toByteArray();
+            int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+            byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+            byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+            System.arraycopy(magic, 0, out, 0, 8);
+            Xxh64.putLe32(out, 8, mcCode);
+            Xxh64.putLe32(out, 12, cc);
+            Xxh64.putLe32(out, 16, fc);
+            Xxh64.putLe32(out, 20, mc);
+            Xxh64.putLe32(out, 24, poolBytes.length);
+            for (int i = 0; i < n; i++) {
+                String[] r = rows.get(i);
+                long h = Xxh64.hash(r[0]);
+                int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+                Xxh64.putLe32(out, off, (int) h);
+                Xxh64.putLe32(out, off + 4, (int) (h >>> 32));
+                Xxh64.putLe32(out, off + 8, ko[i]);
+                Xxh64.putLe32(out, off + 12, kl[i]);
+                Xxh64.putLe32(out, off + 16, no[i]);
+                Xxh64.putLe32(out, off + 20, nl[i]);
+                Xxh64.putLe32(out, off + 24, doff[i]);
+                Xxh64.putLe32(out, off + 28, dl[i]);
+                Xxh64.putLe32(out, off + 32, Integer.parseInt(r[3]));
+            }
+            System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES,
+                    poolBytes.length);
+            byte[] digest = Blake3.hash(out, 0, bodyLen);
+            System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+            return SymbolTable.parse(out);
+        }
+    }
+
+    private static void testModernDfuEnchantmentsDecodeAndRoundTrip() {
+        try {
+            // Share one child ClassLoader so Java 8 publicLookup loader constraints stay consistent across versions.
+            DfuTestHarness shared = new DfuTestHarness(false, null);
+            runModernDfuEnchantmentsCase(SymbolTable.MC_1_21_1, false, shared);
+            runModernDfuEnchantmentsCase(SymbolTable.MC_26_1_2, true, shared);
+        } catch (Exception e) {
+            throw new AssertionError("Modern DFU enchantment test failed", e);
+        }
+    }
+
+    private static void runModernDfuEnchantmentsCase(int mcCode, boolean isModern26, DfuTestHarness shared)
+            throws Exception {
+        final String tag = isModern26 ? "26.1.2" : "1.21.1";
+        final DfuTestHarness h = new DfuTestHarness(isModern26, shared);
+        Object tEnch = h.registerEnchantmentType(ComponentInternBridge.KEY_ENCHANTMENTS);
+        Object tStored = h.registerEnchantmentType(ComponentInternBridge.KEY_STORED_ENCHANTMENTS);
+        HostDiagRing diag = new HostDiagRing();
+        MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+        SymbolTable sym = h.buildSymbols(mcCode);
+
+        activeDfuHarness = h;
+        try {
+            McComponentSerializers.ComponentTypeResolver resolver = isModern26
+                    ? McComponentSerializers.SymbolTableComponentTypeResolver.bind26(
+                            sym, h.loader, lookup, h.registry, diag)
+                    : McComponentSerializers.SymbolTableComponentTypeResolver.bind121(
+                            sym, h.loader, lookup, h.registry, diag);
+            McComponentSerializers.SymbolTablePatchBridge bridge =
+                    McComponentSerializers.SymbolTablePatchBridge.bind(
+                            sym, h.loader, lookup, resolver,
+                            new McComponentSerializers.HostStackFactory() {
+                                @Override
+                                public Object createStack(long itemHash, int count, Object hostPatch) {
+                                    return h.newStackProxy(hostPatch);
+                                }
+                            },
+                            diag);
+            check(bridge.hasDfuCodec(), tag + ": DFU codec bound");
+            McComponentSerializers.ModernComponentSerializer ser =
+                    new McComponentSerializers.ModernComponentSerializer(
+                            McComponentSerializers.NbtOpsCodec.DEFAULT, bridge, diag);
+
+            // 1. Named minecraft:enchantments (sharpness 3) decodes and round-trips to identical MCP1.
+            byte[] mcpSharp = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(Collections.singletonList(
+                                    EnchantmentEntry.named("minecraft:sharpness", 3))))));
+            McComponentSerializers.ModernStack decSharp = ser.decodeStack(42L, 1, 1, mcpSharp);
+            check(decSharp != null && decSharp.hostPatch() != null && decSharp.hostStack() != null,
+                    tag + ": sharpness 3 decoded into host stack");
+            Map<Object, Optional<Object>> patchSharp = h.patchMaps.get(decSharp.hostPatch());
+            DecodedEnchantments expectedSharp = new DecodedEnchantments(
+                    Collections.singletonMap("minecraft:sharpness", Integer.valueOf(3)));
+            check(expectedSharp.equals(patchSharp.get(tEnch).get()), tag + ": host patch retains sharpness 3");
+            check(h.lastParsedInput.get() instanceof Map<?, ?>
+                    && ((Map<?, ?>) h.lastParsedInput.get()).containsKey("levels") != isModern26,
+                    tag + ": DFU codec received target version map shape");
+            check(expectedSharp.equals(decSharp.getEntry(ComponentInternBridge.KEY_ENCHANTMENTS).get()),
+                    tag + ": ModernStack entry retains sharpness 3");
+            byte[] reencSharp = ser.encodeComponents(McComponentSerializers.ModernStack.ofHostStack(
+                    42L, 1, decSharp.hostStack()));
+            check(Arrays.equals(mcpSharp, reencSharp), tag + ": sharpness 3 MCP1 wire format unchanged");
+
+            // Unbound decodeEntries keeps returning the ListTag representation.
+            Map<String, Optional<Object>> unbound = McComponentSerializers.ModernComponentSerializer.INSTANCE
+                    .decodeEntries(mcpSharp);
+            check(unbound != null && unbound.get(ComponentInternBridge.KEY_ENCHANTMENTS).get()
+                    instanceof JavaNbtMutf8.ListTag, tag + ": unbound decodeEntries retains ListTag");
+
+            // 2. Named minecraft:stored_enchantments (multiple entries) decodes and round-trips.
+            byte[] mcpStored = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_STORED_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(Arrays.asList(
+                                    EnchantmentEntry.named("minecraft:unbreaking", 2),
+                                    EnchantmentEntry.named("minecraft:sharpness", 3))))));
+            McComponentSerializers.ModernStack decStored = ser.decodeStack(43L, 1, 2, mcpStored);
+            check(decStored != null && decStored.hostPatch() != null,
+                    tag + ": stored_enchantments decoded into host stack");
+            Map<String, Integer> expectedStoredMap = new LinkedHashMap<String, Integer>();
+            expectedStoredMap.put("minecraft:sharpness", Integer.valueOf(3));
+            expectedStoredMap.put("minecraft:unbreaking", Integer.valueOf(2));
+            DecodedEnchantments expectedStored = new DecodedEnchantments(expectedStoredMap);
+            check(expectedStored.equals(h.patchMaps.get(decStored.hostPatch()).get(tStored).get()),
+                    tag + ": host patch retains stored_enchantments");
+            byte[] reencStored = ser.encodeComponents(McComponentSerializers.ModernStack.ofHostStack(
+                    43L, 1, decStored.hostStack()));
+            check(Arrays.equals(mcpStored, reencStored), tag + ": stored_enchantments MCP1 wire format unchanged");
+
+            // 3. Empty enchantment list maps to {"levels":{}} on 1.21.1 and {} on 26.1.2.
+            byte[] mcpEmpty = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(
+                                    Collections.<EnchantmentEntry>emptyList()))));
+            McComponentSerializers.ModernStack decEmpty = ser.decodeStack(44L, 1, 3, mcpEmpty);
+            check(decEmpty != null && new DecodedEnchantments(Collections.<String, Integer>emptyMap())
+                    .equals(h.patchMaps.get(decEmpty.hostPatch()).get(tEnch).get()),
+                    tag + ": empty enchantments decoded to empty map");
+            check(bridge.decodeHostTag(ComponentInternBridge.KEY_ENCHANTMENTS,
+                    JavaNbtMutf8.ListTag.empty(JavaNbtMutf8.TAG_END)) instanceof DecodedEnchantments,
+                    tag + ": empty TAG_END enchantment list decoded");
+
+            // 4. Already-mapped CompoundTag passed directly to decodeHostTag still succeeds.
+            JavaNbtMutf8.CompoundTag levels = new JavaNbtMutf8.CompoundTag().putInt("minecraft:mending", 1);
+            JavaNbtMutf8.CompoundTag direct = isModern26
+                    ? levels
+                    : new JavaNbtMutf8.CompoundTag().put("levels", levels);
+            check(new DecodedEnchantments(Collections.singletonMap("minecraft:mending", Integer.valueOf(1)))
+                    .equals(bridge.decodeHostTag(ComponentInternBridge.KEY_ENCHANTMENTS, direct)),
+                    tag + ": direct map CompoundTag passes through decodeHostTag");
+
+            // 5. Numeric, mixed, and duplicate named entries fail closed before DFU parse.
+            int callsBefore = h.parseCalls.get();
+            byte[] mcpNumeric = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(Collections.singletonList(
+                                    EnchantmentEntry.numeric(16, 3))))));
+            check(ser.decodeStack(45L, 1, 4, mcpNumeric) == null, tag + ": numeric enchantment fails closed");
+
+            byte[] mcpMixed = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_STORED_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(Arrays.asList(
+                                    EnchantmentEntry.numeric(16, 3),
+                                    EnchantmentEntry.named("minecraft:sharpness", 3))))));
+            check(ser.decodeStack(46L, 1, 5, mcpMixed) == null, tag + ": mixed enchantments fail closed");
+
+            byte[] mcpDup = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentEntry.present(ComponentInternBridge.KEY_ENCHANTMENTS,
+                            ComponentInternBridge.encodeEnchantmentsPayload(Arrays.asList(
+                                    EnchantmentEntry.named("minecraft:sharpness", 1),
+                                    EnchantmentEntry.named("minecraft:sharpness", 3))))));
+            check(ser.decodeStack(47L, 1, 6, mcpDup) == null, tag + ": duplicate named enchantments fail closed");
+            eq(h.parseCalls.get(), callsBefore, tag + ": invalid enchantment lists rejected before DFU parse");
+        } finally {
+            activeDfuHarness = null;
+        }
     }
 
     // -----------------------------------------------------------------------

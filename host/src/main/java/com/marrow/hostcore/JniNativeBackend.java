@@ -245,6 +245,7 @@ public final class JniNativeBackend implements NativeBackend {
     volatile Runnable beforeRelocateHookForTest;
     volatile Runnable beforePreloadLockHookForTest;
     volatile Runnable beforePreloadAccessHookForTest;
+    volatile Runnable nativeShutdownHookForTest;
     volatile DirectAddressResolverForTest directAddressResolverForTest;
     volatile LibraryLoaderForTest libraryLoaderForTest;
     private volatile long fallbackFenceWord;
@@ -398,15 +399,23 @@ public final class JniNativeBackend implements NativeBackend {
 
     @Override
     public void shutdown() {
-        final boolean wasBound;
+        final boolean callNativeShutdown;
+        final Runnable shutdownHook;
         synchronized (allocations) {
+            if (closed) {
+                return;
+            }
             lifecycleGeneration++;
             shuttingDown = true;
             closed = true;
-            wasBound = bound.getAndSet(false) && (this.libraryLoaderForTest == null) && MarrowNative.loaded;
+            boolean wasBound = bound.getAndSet(false);
+            shutdownHook = wasBound ? this.nativeShutdownHookForTest : null;
+            callNativeShutdown = wasBound && (this.libraryLoaderForTest == null) && MarrowNative.loaded;
         }
         try {
-            if (wasBound) {
+            if (shutdownHook != null) {
+                shutdownHook.run();
+            } else if (callNativeShutdown) {
                 MarrowNative.shutdown();
             }
         } catch (Throwable t) {
