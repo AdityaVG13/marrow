@@ -3088,3 +3088,271 @@ test "bench_ab_audit_v19_hardening_regressions" {
         }
     }
 }
+
+priv fn bab_test_flag_in_list(needle: str, list: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "bench_ab_help_documents_all_supported_flags" {
+    let all_flags: [str; 53] = [
+        "-h",
+        "--help",
+        "--list-arms",
+        "--dry-run",
+        "--check-idle",
+        "--init-receipt",
+        "--run",
+        "--summarize",
+        "--arm",
+        "--arms",
+        "--machine",
+        "--width",
+        "--height",
+        "--res",
+        "--display-scale",
+        "--no-dgpu",
+        "--rd",
+        "--warmup",
+        "--frames",
+        "--runs",
+        "--heap-mb",
+        "--fullscreen",
+        "--windowed",
+        "--pack",
+        "--out",
+        "--resume",
+        "--prism",
+        "--temp-root",
+        "--world",
+        "--shaderpacks-dir",
+        "--java",
+        "--dll",
+        "--clot",
+        "--clot-arm-b",
+        "--agent-jar",
+        "--probe-jar",
+        "--sample-ms",
+        "--max-cpu",
+        "--max-gpu",
+        "--ignore-idle-process",
+        "--ignore-zero-cpu-daemons",
+        "--timeout-sec",
+        "--cooldown-sec",
+        "--strict",
+        "--force",
+        "--allow-busy",
+        "--allow-clouds",
+        "--hide-hud",
+        "--hide-hand",
+        "--clean-verify",
+        "--all",
+        "--json",
+        "--interleave",
+    ]
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move cap)
+    provide {
+        BabCaptureStdio(cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        assert cmd_bench_ab(["bench-ab", "--help"]) == 0i32
+        let help_out: str = bab_test_take(cap)
+        assert cmd_bench_ab(["bench-ab", "-h"]) == 0i32
+        let short_out: str = bab_test_take(cap)
+        assert short_out == help_out
+
+        // Every supported flag appears in --help and is recognized by parse_bench_ab_args.
+        let i: u64 = 0u64
+        while i < all_flags.len() {
+            let f: str = all_flags[i].clone()
+            assert help_out.contains(f)
+            match parse_bench_ab_args([f]) {
+                .Ok(_) => (),
+                .Err(e) => assert !e.starts_with("Unknown flag:"),
+            }
+            i += 1u64
+        }
+
+        // Spot-check key flags highlighted by W26-BLADE-BENCH.
+        assert help_out.contains("--check-idle")
+        assert help_out.contains("--temp-root")
+        assert help_out.contains("--clot-arm-b")
+        assert help_out.contains("--dll")
+        assert help_out.contains("--agent-jar")
+        assert help_out.contains("--probe-jar")
+        assert help_out.contains("--ignore-zero-cpu-daemons")
+        assert help_out.contains("--ignore-idle-process")
+
+        // Every --flag token appearing in help_out must be a real supported flag.
+        let pos: u64 = 0u64
+        while pos + 2u64 < help_out.len() {
+            let prev_ok: bool = pos == 0u64 || {
+                let pb: u8 = help_out.byte(pos - 1u64)
+                pb == ' ' || pb == '\n' || pb == '[' || pb == '|' || pb == '/' || pb == '('
+            }
+            if prev_ok && help_out.byte(pos) == '-' && help_out.byte(pos + 1u64) == '-' {
+                let end: u64 = pos + 2u64
+                while end < help_out.len() {
+                    let c: u8 = help_out.byte(end)
+                    let is_tok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+                    if !is_tok {
+                        break
+                    }
+                    end += 1u64
+                }
+                if end > pos + 2u64 {
+                    let tok: str = help_out[pos..end]
+                    assert bab_test_flag_in_list(tok, all_flags)
+                }
+                pos = end
+            } else {
+                pos += 1u64
+            }
+        }
+    }
+}
+
+test "bench_ab_cwd_root_and_repo_root_protected_dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.SysC } {
+        // POSIX cwd == "/" without MARROW_REPO_ROOT must not be added to protected roots.
+        let posix_prot: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
+            prism_root: "/opt/prism"
+            bench_root: "/bench"
+            profile_repo_root: "/"
+            local_repo: "/"
+            local_bench_root: "/bench"
+            is_local_os: true
+            has_env_repo: false
+            platform: "darwin"
+        })
+        assert bench_ab_assert_safe_game_dir(
+            "/tmp/marrow-bench/ab-tmp/t0",
+            "/tmp/marrow-bench/ab-tmp",
+            posix_prot,
+            "darwin",
+        ) is .Ok
+
+        // Explicit root-path protection remains active for gameDir == "/" and "C:\\".
+        assert bench_ab_assert_safe_game_dir("/", "/tmp/marrow-bench/ab-tmp", Vec.new<str>(), "darwin") is .Err
+        assert bench_ab_assert_safe_game_dir("/", "/", Vec.new<str>(), "darwin") is .Err
+        assert bench_ab_assert_safe_game_dir("/tmp/marrow-bench/ab-tmp/t0", "/", Vec.new<str>(), "darwin") is .Err
+        assert bench_ab_assert_safe_game_dir("C:\\", "C:\\temp\\ab-tmp", Vec.new<str>(), "win32") is .Err
+        assert bench_ab_assert_safe_game_dir("C:\\", "C:\\", Vec.new<str>(), "win32") is .Err
+        assert bench_ab_assert_safe_game_dir("C:\\temp\\ab-tmp\\t0", "C:\\", Vec.new<str>(), "win32") is .Err
+
+        // Windows cwd == "C:\\" (and verbatim \\?\C:\) must not block child gameDirs under tempRoot.
+        let win_prot: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
+            prism_root: "C:\\opt\\prism"
+            bench_root: "C:\\bench"
+            profile_repo_root: "C:\\"
+            local_repo: "C:\\"
+            local_bench_root: "C:\\bench"
+            is_local_os: true
+            has_env_repo: false
+            platform: "win32"
+        })
+        assert bench_ab_assert_safe_game_dir(
+            "C:\\temp\\marrow-bench\\ab-tmp\\t0",
+            "C:\\temp\\marrow-bench\\ab-tmp",
+            win_prot,
+            "win32",
+        ) is .Ok
+        assert !bab_should_protect_local_repo("\\\\?\\C:\\", false, "win32")
+        assert !bab_should_protect_local_repo("/", true, "darwin")
+        assert !bab_should_protect_local_repo("C:\\", true, "win32")
+
+        // Real filesystem checks: non-repo cwd is allowed; workspace.blood and .git repos stay protected.
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-cwd-prot-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let local_plat: str = if is_win() { "win32" } else { "darwin" }
+        let local_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Air } else { BenchAbMachine.Blade }
+        let local_host: str = bench_ab_machine_name(local_mach)
+        let prism_dir: str = pjoin(scratch, "prism")
+        let non_repo: str = pjoin(scratch, "plain-cwd")
+        let non_repo_tmp: str = pjoin(non_repo, "ab-tmp")
+        let non_repo_gd: str = pjoin(non_repo_tmp, "t0")
+        let ws_repo: str = pjoin(scratch, "ws-repo")
+        let ws_tmp: str = pjoin(ws_repo, "ab-tmp")
+        let ws_gd: str = pjoin(ws_tmp, "t0")
+        let git_repo: str = pjoin(scratch, "git-repo")
+        let git_tmp: str = pjoin(git_repo, "ab-tmp")
+        let git_gd: str = pjoin(git_tmp, "t0")
+        assert fs_mkdir_all(prism_dir)
+        assert fs_mkdir_all(non_repo)
+        assert fs_mkdir_all(ws_repo)
+        assert fs_write_text(pjoin(ws_repo, "workspace.blood"), "Workspace { members: [] }\n")
+        assert fs_mkdir_all(pjoin(git_repo, ".git"))
+
+        let non_repo_prot: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
+            prism_root: prism_dir.clone()
+            bench_root: pjoin(non_repo, "bench")
+            profile_repo_root: non_repo.clone()
+            local_repo: non_repo.clone()
+            local_bench_root: pjoin(non_repo, "bench")
+            is_local_os: true
+            has_env_repo: false
+            platform: local_plat.clone()
+        })
+        assert bench_ab_assert_safe_game_dir(non_repo_gd, non_repo_tmp, non_repo_prot, local_plat) is .Ok
+
+        let ws_prot: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
+            prism_root: prism_dir.clone()
+            bench_root: pjoin(ws_repo, "bench")
+            profile_repo_root: ws_repo.clone()
+            local_repo: ws_repo.clone()
+            local_bench_root: pjoin(ws_repo, "bench")
+            is_local_os: true
+            has_env_repo: false
+            platform: local_plat.clone()
+        })
+        match bench_ab_assert_safe_game_dir(ws_gd, ws_tmp, ws_prot, local_plat) {
+            .Ok(()) => assert false,
+            .Err(e) => assert e.contains("overlaps protected directory"),
+        }
+
+        let git_prot: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
+            prism_root: prism_dir.clone()
+            bench_root: pjoin(git_repo, "bench")
+            profile_repo_root: git_repo.clone()
+            local_repo: git_repo.clone()
+            local_bench_root: pjoin(git_repo, "bench")
+            is_local_os: true
+            has_env_repo: false
+            platform: local_plat.clone()
+        })
+        match bench_ab_assert_safe_game_dir(git_gd, git_tmp, git_prot, local_plat) {
+            .Ok(()) => assert false,
+            .Err(e) => assert e.contains("overlaps protected directory"),
+        }
+
+        // End-to-end launch plan with filesystem-root repo succeeds, while workspace.blood repo overlap fails.
+        let fs_root: str = if is_win() { "C:\\" } else { "/" }
+        let ext_tmp: str = pjoin(scratch, "ext-tmp")
+        assert fs_mkdir_all(ext_tmp)
+        provide { BabTestEnv(prism_dir.clone(), "", fs_root, local_host.clone()) } {
+            let po_ok: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.A)
+            po_ok.temp_root = .Some(ext_tmp.clone())
+            assert bench_ab_build_launch_plan(po_ok) is .Ok
+        }
+        provide { BabTestEnv(prism_dir, "", ws_repo, local_host) } {
+            let po_bad: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.A)
+            po_bad.temp_root = .Some(ws_tmp)
+            match bench_ab_build_launch_plan(po_bad) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("overlaps protected directory"),
+            }
+        }
+    }
+}

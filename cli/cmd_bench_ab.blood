@@ -2826,6 +2826,101 @@ pub fn bench_ab_assert_safe_game_dir(
     .Ok(())
 }
 
+/// Returns `true` when `path` normalizes to a filesystem root on `platform` (for example `/` or `C:\`).
+priv fn bab_is_fs_root_path(path: str, platform: str) -> bool {
+    let cleaned: str = bab_strip_win_verbatim(path)
+    if cleaned.len() == 0u64 {
+        return false
+    }
+    match bab_norm_path_plat(cleaned, platform) {
+        .Ok(norm) => bab_is_fs_root_norm(norm, platform),
+        .Err(_) => false,
+    }
+}
+
+/// Returns `true` when `candidate` should be protected as a local repository root during `gameDir`
+/// overlap checks. Filesystem roots (`/` or `C:\`) are always excluded here because they would reject
+/// every child `gameDir`; `bench_ab_assert_safe_game_dir` still rejects filesystem-root `gameDir` and
+/// `tempRoot` directly. When `MARROW_REPO_ROOT` is unset (`has_env_repo == false`), `candidate` must
+/// contain `workspace.blood` or `.git` so an arbitrary non-repo working directory is not protected.
+priv fn bab_should_protect_local_repo(
+    candidate: str,
+    has_env_repo: bool,
+    platform: str,
+) -> bool needs { std.sys.Fs } {
+    let cleaned: str = bab_strip_win_verbatim(candidate)
+    if cleaned.len() == 0u64 || bab_is_fs_root_path(cleaned, platform) {
+        return false
+    }
+    if has_env_repo {
+        return true
+    }
+    fs_exists(pjoin(cleaned, "workspace.blood")) || fs_exists(pjoin(cleaned, ".git"))
+}
+
+priv struct BabProtectedRootsInput {
+    pub prism_root: str
+    pub bench_root: str
+    pub profile_repo_root: str
+    pub local_repo: str
+    pub local_bench_root: str
+    pub is_local_os: bool
+    pub has_env_repo: bool
+    pub platform: str
+}
+
+/// Builds the protected directory list checked against `gameDir` for launch planning and trial cleanup.
+/// Omits filesystem roots and unverified non-repo working-directory fallbacks, including the matching
+/// `profile_repo_root` and `bench_root` derived from `local_repo` on the local OS.
+priv fn bab_collect_protected_roots(inp: BabProtectedRootsInput) -> Vec<str> needs { std.sys.Fs } {
+    let protected: Vec<str> = [inp.prism_root.clone()]
+    let clean_local: str = bab_strip_win_verbatim(inp.local_repo)
+    let clean_prof: str = bab_strip_win_verbatim(inp.profile_repo_root)
+    let clean_bench: str = bab_strip_win_verbatim(inp.bench_root)
+    let protect_local: bool = inp.is_local_os && bab_should_protect_local_repo(clean_local, inp.has_env_repo, inp.platform)
+    let norm_local: str = if clean_local.len() > 0u64 {
+        match bab_norm_path_plat(clean_local, inp.platform) { .Ok(v) => v, .Err(_) => "" }
+    } else {
+        ""
+    }
+    let norm_local_derived_bench: str = if clean_local.len() > 0u64 {
+        match bab_norm_path_plat(bab_pjoin_plat(inp.platform, clean_local, "bench"), inp.platform) { .Ok(v) => v, .Err(_) => "" }
+    } else {
+        ""
+    }
+    let norm_prof: str = if clean_prof.len() > 0u64 {
+        match bab_norm_path_plat(clean_prof, inp.platform) { .Ok(v) => v, .Err(_) => "" }
+    } else {
+        ""
+    }
+    let norm_bench: str = if clean_bench.len() > 0u64 {
+        match bab_norm_path_plat(clean_bench, inp.platform) { .Ok(v) => v, .Err(_) => "" }
+    } else {
+        ""
+    }
+    let prof_is_unprotected_local: bool = inp.is_local_os
+        && !protect_local
+        && norm_local.len() > 0u64
+        && norm_prof == norm_local
+    let bench_is_unprotected_local: bool = inp.is_local_os
+        && !protect_local
+        && norm_local_derived_bench.len() > 0u64
+        && norm_bench == norm_local_derived_bench
+    if clean_bench.len() > 0u64 && !bench_is_unprotected_local && !bab_is_fs_root_path(clean_bench, inp.platform) {
+        protected.push(clean_bench)
+    }
+    if clean_prof.len() > 0u64 && !prof_is_unprotected_local && !bab_is_fs_root_path(clean_prof, inp.platform) {
+        protected.push(clean_prof)
+    }
+    if protect_local {
+        protected.push(clean_local)
+        let clean_local_bench: str = bab_strip_win_verbatim(inp.local_bench_root)
+        if clean_local_bench.len() > 0u64 && !bab_is_fs_root_path(clean_local_bench, inp.platform) {
+            protected.push(clean_local_bench)
+        }
+    }
+    protected
+}
 /// Validates that `name` is a single safe world save directory name.
 pub fn bench_ab_assert_safe_world_name(name: str) -> Result<(), str> {
     if name.len() == 0u64 || name.len() > 128u64 {
@@ -4137,13 +4232,16 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         .None => bab_pjoin_plat(plat, run_dir, "${mname}-${aname}-${opts.width}x${opts.height}"),
     }
 
-    let protected: Vec<str> = [prism_root.clone(), bench_root.clone(), profile.repo_root.clone()]
-    if is_local_os {
-        protected.push(local_repo.clone())
-        if local_bench_root.len() > 0u64 {
-            protected.push(local_bench_root)
-        }
-    }
+    let protected: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
+        prism_root: prism_root.clone()
+        bench_root: bench_root.clone()
+        profile_repo_root: profile.repo_root.clone()
+        local_repo: local_repo.clone()
+        local_bench_root: local_bench_root.clone()
+        is_local_os: is_local_os
+        has_env_repo: env_repo.len() > 0u64
+        platform: plat.clone()
+    })
     match bench_ab_assert_safe_game_dir(game_dir, temp_root, protected, plat) {
         .Ok(()) => (),
         .Err(e) => return .Err(e),
@@ -8829,13 +8927,17 @@ priv fn bab_run_single_trial_pinned(
         },
     }
 
-    let protected: Vec<str> = [
-        plan.prism_root.clone(),
-        profile.bench_root.clone(),
-        profile.repo_root.clone(),
-        local_repo.clone(),
-        pjoin(local_repo, "bench"),
-    ]
+    let env_repo: str = std.sys.Env.var("MARROW_REPO_ROOT") ?? ""
+    let protected: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
+        prism_root: plan.prism_root.clone()
+        bench_root: profile.bench_root.clone()
+        profile_repo_root: profile.repo_root.clone()
+        local_repo: local_repo.clone()
+        local_bench_root: pjoin(local_repo, "bench")
+        is_local_os: true
+        has_env_repo: env_repo.len() > 0u64
+        platform: plat.clone()
+    })
     defer {
         match bench_ab_assert_safe_game_dir(game_dir, temp_root, protected, plat) {
             .Ok(()) => fs_remove_tree_quiet(game_dir),
@@ -10975,11 +11077,75 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
 priv fn bab_print_usage() needs { std.sys.Stdio } {
     out_line("Usage:")
     out_line("  marrow bench-ab --list-arms [--json]")
-    out_line("  marrow bench-ab --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--res <WxH>] [--display-scale <n>] [--rd 12] [--pack <name>] [--shaderpacks-dir <dir>] [--clot-arm-b <path>] [--hide-hud] [--hide-hand] [--no-dgpu] [--fullscreen] [--allow-clouds] [--json]")
-    out_line("  marrow bench-ab --check-idle [--sample-ms 5000] [--max-cpu 10] [--max-gpu 5] [--ignore-idle-process <name>] [--ignore-zero-cpu-daemons] [--strict] [--json]")
+    out_line("  marrow bench-ab --dry-run --arm <A..K>|--arms <A,B,...> [--machine <adais|blade|air>] [options]")
+    out_line("  marrow bench-ab --check-idle [options]")
     out_line("  marrow bench-ab --summarize <receipt.json> [--all]")
     out_line("  marrow bench-ab --init-receipt [--out <receipt.json>] [--force]")
-    out_line("  marrow bench-ab --run --arms A,B,C,D --runs 3 --out <receipt.json> [--resume <partial.json>] [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--cooldown-sec <n>] [--pack <name>] [--shaderpacks-dir <dir>] [--clot-arm-b <path>] [--hide-hud] [--hide-hand] [--no-dgpu] [--fullscreen] [--allow-clouds] [--ignore-idle-process <name>] [--ignore-zero-cpu-daemons] [--clean-verify] [--force] [--allow-busy] [--json]")
+    out_line("  marrow bench-ab --run --arms <A,B,...> --out <receipt.json> [options]")
+    out_line("")
+    out_line("Modes:")
+    out_line("  --list-arms                   print all benchmark arms (A..K) and machine profiles")
+    out_line("  --dry-run                     print resolved launch plan(s) without spawning Minecraft")
+    out_line("  --check-idle                  sample host CPU, RAM, GPU, thermal pressure, and processes")
+    out_line("  --init-receipt                emit a pending receipt JSON template (stdout or --out)")
+    out_line("  --summarize <receipt.json>    validate and print a Markdown summary for a receipt JSON")
+    out_line("  --run                         run interleaved benchmark trials and write a receipt JSON")
+    out_line("")
+    out_line("Selection and display:")
+    out_line("  --arm <A..K>                  select a single benchmark arm")
+    out_line("  --arms <A,B,...>              select comma-separated benchmark arms")
+    out_line("  --machine <adais|blade|air>   target machine profile (default: detect from hostname)")
+    out_line("  --width <px>                  physical width in 320..=15360 (default: 1920)")
+    out_line("  --height <px>                 physical height in 240..=8640 (default: 1080)")
+    out_line("  --res <WxH,...>               comma-separated resolutions (overrides --width/--height)")
+    out_line("  --display-scale <n>           display scale factor in 1..=16 (default: 2 on air, else 1)")
+    out_line("  --fullscreen                  force fullscreen launch (default on Windows at 3440x1440)")
+    out_line("  --windowed                    force windowed launch")
+    out_line("  --no-dgpu                     disable Windows SHIM_MCCOMPAT dGPU routing hint")
+    out_line("")
+    out_line("Protocol and timing:")
+    out_line("  --rd <n>                      render and simulation distance in 1..=64 (default: 12)")
+    out_line("  --warmup <n>                  warmup frames discarded before timing (default: 120)")
+    out_line("  --frames <n>                  measured frames per trial, >= 1 (default: 300)")
+    out_line("  --runs <n>                    interleaved trials per cell in 1..=100 (default: 3)")
+    out_line("  --heap-mb <n>                 JVM -Xms/-Xmx heap in MiB, >= 256 (default: 4096)")
+    out_line("  --pack <name>                 filter to a single shader pack name")
+    out_line("  --timeout-sec <sec>           per-trial timeout in seconds, >= 1 (default: 240)")
+    out_line("  --cooldown-sec <sec>          override inter-trial cooldown (default: 180 on air, else 0)")
+    out_line("  --interleave                  accepted for compatibility (interleaving is always on)")
+    out_line("  --allow-clouds                leave clouds enabled instead of locking renderClouds off")
+    out_line("  --hide-hud                    pass -Dbench.probe.hideHud=true to bench-probe.jar")
+    out_line("  --hide-hand                   pass -Dbench.probe.hideHand=true to bench-probe.jar")
+    out_line("")
+    out_line("Paths and overrides:")
+    out_line("  --out <path>                  output receipt JSON path (required for --run)")
+    out_line("  --resume <path>               resume --run from a partial checkpoint (no --allow-busy)")
+    out_line("  --prism <dir>                 override PrismLauncher root directory")
+    out_line("  --temp-root <dir>             override temp trial root (must not be a filesystem root)")
+    out_line("  --world <dir>                 override benchmark world save directory")
+    out_line("  --shaderpacks-dir <dir>       override shader packs directory")
+    out_line("  --java <path>                 override Java executable path")
+    out_line("  --dll <path>                  override native Marrow library (marrow.dll/libmarrow.dylib)")
+    out_line("  --clot <path>                 override fused .clot pack path for Marrow arms")
+    out_line("  --clot-arm-b <path>           override bare .clot pack path for Arm B only")
+    out_line("  --agent-jar <path>            override marrow-agent-core.jar path")
+    out_line("  --probe-jar <path>            override bench-probe.jar path")
+    out_line("")
+    out_line("Idle gate and safety:")
+    out_line("  --sample-ms <ms>              idle sample window in ms, >= 1 (clamped 50..=30000; default: 5000)")
+    out_line("  --max-cpu <pct>               idle gate max CPU busy percent, 0..=100 (default: 10)")
+    out_line("  --max-gpu <pct>               idle gate max GPU util percent, 0..=100 (default: 5)")
+    out_line("  --ignore-idle-process <name>  repeatable; ignore process only when CPU <= 0.5%")
+    out_line("  --ignore-zero-cpu-daemons     ignore bun, node, and deno only when CPU <= 0.5%")
+    out_line("  --strict                      exit 1 from --check-idle when warnings are present")
+    out_line("  --allow-busy                  continue --run despite idle warnings (no --resume)")
+    out_line("")
+    out_line("Output and misc:")
+    out_line("  --force                       overwrite an existing --out receipt file")
+    out_line("  --clean-verify                delete archived verify PNGs after receipt generation")
+    out_line("  --all                         show additional arms (B, E, F, G, H) in --summarize")
+    out_line("  --json                        emit machine-readable JSON output")
+    out_line("  -h, --help                    show this help message and exit 0")
 }
 
 priv fn bab_print_list_arms(as_json: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
