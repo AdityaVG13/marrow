@@ -18,12 +18,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 
 /**
@@ -101,12 +103,28 @@ public final class VirtualPackV2 {
     private static final String PFX_DATA_MAPS = "data_maps/";
     private static final String PFX_NEOFORGE = "neoforge/";
     private static final String PFX_FORGE = "forge/";
+    private static final String PFX_TRIM = "trim_";
+    private static final String PFX_MODELS = "models/";
+    private static final String PFX_MODELS_FALLBACK = "models/marrow_fallback/";
     private static final String SFX_JSON = ".json";
     private static final String NS_MINECRAFT = "minecraft";
     private static final String NS_NEOFORGE = "neoforge";
     private static final String NS_FORGE = "forge";
     private static final String NS_COMMON = "c";
     private static final int MAX_REGISTRY_JSON_DEPTH = 128;
+    private static final int MAX_MODEL_JSON_DEPTH = 64;
+    private static final int MAX_MODEL_FLATTEN_DEPTH = 8;
+    private static final int MAX_MODEL_CACHE_ENTRIES = 16384;
+    private static final String LOADER_NEOFORGE_COMPOSITE = "neoforge:composite";
+    private static final String LOADER_ENDERCORE_MODLOADED = "endercore:modloaded";
+    private static final String PARENT_MEK_NOTHING = "mekanism:block/nothing";
+    private static final String PARENT_BUILTIN_ENTITY = "builtin/entity";
+    private static final String PARENT_BLOCK_BASE = "block/block";
+    private static final String PARENT_MC_BLOCK_BASE = "minecraft:block/block";
+    private static final String[] PREFERRED_TEXTURE_KEYS = {
+        "particle", "all", "frame", "base", "front", "side"
+    };
+    private static final byte[] MODEL_UNMODIFIED = new byte[0];
 
     private static final Set<String> REGISTRY_DATA_DIRS = Collections.unmodifiableSet(
         new HashSet<String>(Arrays.asList(
@@ -157,10 +175,12 @@ public final class VirtualPackV2 {
     private final Set<String> extraClientNs = new LinkedHashSet<String>();
     private final Set<String> extraServerNs = new LinkedHashSet<String>();
     private int lastLoggedDeferredTotal;
+    private int lastLoggedDeferredRegistry;
     private int lastLoggedDeferredCodec;
     private int lastLoggedDeferredTransitive;
 
     private volatile Slot[] slotsSnapshot = new Slot[MAX_SLOTS];
+    private volatile PublishedSlots publishedSlots = new PublishedSlots(slotsSnapshot);
     private volatile IndexSnapshot indexSnapshot;
 
     /** Creates an empty pack targeting Minecraft 1.21.1 with default description {@code "Marrow"}. */
@@ -373,12 +393,17 @@ public final class VirtualPackV2 {
      *
      * <p>Rejects loader-only namespaces and paths ({@code data/neoforge/**},
      * {@code data/forge/**}, {@code data/c/data_maps/**}, {@code data/<ns>/neoforge/**},
-     * {@code data/<ns>/forge/**}), plus any JSON inside a vanilla {@code RegistryDataLoader}
-     * directory (such as {@code worldgen/**}, {@code damage_type/**}, {@code enchantment/**})
+     * {@code data/<ns>/forge/**}), ALL non-{@code minecraft:} entries inside any vanilla
+     * {@code RegistryDataLoader} directory (such as {@code damage_type/**}, {@code worldgen/**},
+     * {@code dimension/**}, {@code dimension_type/**}, {@code enchantment/**}, {@code trim_*},
+     * {@code painting_variant/**}, {@code wolf_variant/**}, {@code jukebox_song/**},
+     * {@code banner_pattern/**}, {@code chat_type/**}) because any non-{@code minecraft:} entry in
+     * vanilla dynamic registries marks the world {@code Lifecycle.experimental()} and opens
+     * {@code BackupConfirmScreen}, plus any {@code minecraft:} {@code RegistryDataLoader} JSON
      * that is malformed UTF-8/JSON or references a non-{@code minecraft:} codec/serializer type
-     * (or custom enchantment effect/predicate component key). Standard vanilla-schema
-     * {@code damage_type}, {@code worldgen}, {@code tags}, {@code loot_table}, {@code recipe},
-     * and {@code marrow_recipe} entries return {@code true}.
+     * (or custom enchantment effect/predicate component key). Standard {@code tags},
+     * {@code loot_table}, {@code recipe}, {@code advancement}, and {@code marrow_recipe} entries
+     * return {@code true}.
      */
     public static boolean isSafeVanillaServerData(String path, byte[] bytes) {
         if (path == null || path.isEmpty()) {
@@ -393,7 +418,7 @@ public final class VirtualPackV2 {
         }
         String ns = path.substring(PFX_DATA.length(), sep);
         String rel = path.substring(sep + 1);
-        if (isUnconditionallyExcludedServerData(ns, rel)) {
+        if (isUnconditionallyExcludedServerData(ns, rel) || isNonMinecraftRegistryData(ns, rel)) {
             return false;
         }
         if (!isRegistryDataLoaderPath(rel)) {
@@ -552,9 +577,12 @@ public final class VirtualPackV2 {
     public void clear() {
         synchronized (lock) {
             Arrays.fill(slots, null);
-            slotsSnapshot = new Slot[MAX_SLOTS];
+            Slot[] empty = new Slot[MAX_SLOTS];
+            slotsSnapshot = empty;
+            publishedSlots = new PublishedSlots(empty);
             indexSnapshot = null;
             lastLoggedDeferredTotal = 0;
+            lastLoggedDeferredRegistry = 0;
             lastLoggedDeferredCodec = 0;
             lastLoggedDeferredTransitive = 0;
         }
@@ -583,6 +611,7 @@ public final class VirtualPackV2 {
     /** Invalidates the lazily rebuilt namespace and prefix listing index. */
     public void invalidateIndex() {
         synchronized (lock) {
+            publishedSlots = new PublishedSlots(slotsSnapshot);
             indexSnapshot = null;
         }
     }
@@ -640,10 +669,20 @@ public final class VirtualPackV2 {
             return null;
         }
         String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
-        Slot[] snap = resolveSlotsForRead(isServerData, namespace, path, primaryKey);
-        if (snap == null) {
-            return null;
+        Slot[] snap;
+        ConcurrentHashMap<String, byte[]> cache;
+        if (isServerData) {
+            snap = resolveSlotsForRead(true, namespace, path, primaryKey);
+            if (snap == null) {
+                return null;
+            }
+            cache = null;
+        } else {
+            PublishedSlots pub = publishedSlots;
+            snap = pub.slots;
+            cache = pub.modelCache;
         }
+        boolean cacheMatches = cache != null;
         byte[] primaryUtf8 = utf8(primaryKey);
         long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
 
@@ -677,12 +716,12 @@ public final class VirtualPackV2 {
             }
             byte[] hit = s.lookup(primaryUtf8, primaryHash);
             if (hit != null) {
-                return hit;
+                return isServerData ? hit : maybeNormalizeClientModel(snap, cacheMatches ? cache : null, namespace, path, hit);
             }
             if (!isServerData) {
                 hit = s.lookup(colonUtf8, colonHash);
                 if (hit != null) {
-                    return hit;
+                    return maybeNormalizeClientModel(snap, cacheMatches ? cache : null, namespace, path, hit);
                 }
                 if (tryMapped) {
                     hit = s.lookup(mappedUtf8, mappedHash);
@@ -860,10 +899,15 @@ public final class VirtualPackV2 {
         String dirPrefix = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/";
         String colonPrefix = isServerData ? null : (namespace + ":");
         Slot[] snap = idx.slots;
+        PublishedSlots pub = isServerData ? null : publishedSlots;
+        ConcurrentHashMap<String, byte[]> cache = (pub != null && pub.slots == snap) ? pub.modelCache : null;
         for (int i = 0; i < matches.size(); i++) {
             String rel = matches.get(i);
             byte[] data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
             if (data != null) {
+                if (!isServerData) {
+                    data = maybeNormalizeClientModel(snap, cache, namespace, rel, data);
+                }
                 out.accept(rel, data);
             }
         }
@@ -886,7 +930,8 @@ public final class VirtualPackV2 {
 
     /**
      * Returns the number of unique {@code SERVER_DATA} entries deferred to native Marrow hooks
-     * (loader-only namespaces/paths, custom-codec {@code RegistryDataLoader} JSONs, and
+     * (loader-only namespaces/paths, non-{@code minecraft:} {@code RegistryDataLoader} entries,
+     * custom-codec {@code minecraft:} {@code RegistryDataLoader} JSONs, and
      * {@code placed_feature} JSONs referencing excluded {@code configured_feature} entries).
      */
     public int deferredServerDataCount() {
@@ -897,7 +942,7 @@ public final class VirtualPackV2 {
         if (!isServerData) {
             return slotsSnapshot;
         }
-        if (isUnconditionallyExcludedServerData(namespace, path)) {
+        if (isUnconditionallyExcludedServerData(namespace, path) || isNonMinecraftRegistryData(namespace, path)) {
             return null;
         }
         if (!isRegistryDataLoaderPath(path)) {
@@ -910,7 +955,9 @@ public final class VirtualPackV2 {
     private void installSlot(int slot, Slot mounted) {
         synchronized (lock) {
             slots[slot] = mounted;
-            slotsSnapshot = slots.clone();
+            Slot[] next = slots.clone();
+            slotsSnapshot = next;
+            publishedSlots = new PublishedSlots(next);
             indexSnapshot = null;
         }
     }
@@ -945,6 +992,7 @@ public final class VirtualPackV2 {
                 .onUnmappableCharacter(CodingErrorAction.REPORT);
             int skipped = 0;
             int deferredLoader = 0;
+            int deferredRegistry = 0;
             int deferredCodec = 0;
             int deferredTransitive = 0;
 
@@ -1000,6 +1048,16 @@ public final class VirtualPackV2 {
                         if (isUnconditionallyExcludedServerData(ns, rel)) {
                             if (excludedServerKeys.add(key)) {
                                 deferredLoader++;
+                            }
+                            continue;
+                        }
+                        if (isNonMinecraftRegistryData(ns, rel)) {
+                            if (excludedServerKeys.add(key)) {
+                                deferredRegistry++;
+                                String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                                if (cfgId != null) {
+                                    excludedConfiguredFeatures.add(cfgId);
+                                }
                             }
                             continue;
                         }
@@ -1072,17 +1130,20 @@ public final class VirtualPackV2 {
             }
 
             serverNs.addAll(serverMap.keySet());
-            int deferredTotal = deferredLoader + deferredCodec + deferredTransitive;
+            int deferredTotal = deferredLoader + deferredRegistry + deferredCodec + deferredTransitive;
             if (deferredTotal > 0
                 && (deferredTotal != lastLoggedDeferredTotal
+                    || deferredRegistry != lastLoggedDeferredRegistry
                     || deferredCodec != lastLoggedDeferredCodec
                     || deferredTransitive != lastLoggedDeferredTransitive)) {
                 lastLoggedDeferredTotal = deferredTotal;
+                lastLoggedDeferredRegistry = deferredRegistry;
                 lastLoggedDeferredCodec = deferredCodec;
                 lastLoggedDeferredTransitive = deferredTransitive;
                 deferredLogMsg = "[Marrow] [INFO] VirtualPackV2: deferred " + deferredTotal
-                    + " custom-codec SERVER_DATA entries to native Marrow hooks"
+                    + " non-vanilla SERVER_DATA entries to native Marrow hooks"
                     + " (loader=" + deferredLoader
+                    + ", registry=" + deferredRegistry
                     + ", custom_codec=" + deferredCodec
                     + ", transitive=" + deferredTransitive + ")";
             }
@@ -1352,15 +1413,24 @@ public final class VirtualPackV2 {
             || rel.startsWith(PFX_FORGE) || NS_FORGE.equals(rel);
     }
 
-    private static boolean isRegistryDataLoaderPath(String rel) {
-        if (rel == null || !rel.endsWith(SFX_JSON)) {
+    private static boolean isRegistryDataLoaderDir(String rel) {
+        if (rel == null || rel.isEmpty()) {
             return false;
         }
         int slash = rel.indexOf('/');
         if (slash <= 0) {
             return false;
         }
-        return REGISTRY_DATA_DIRS.contains(rel.substring(0, slash + 1));
+        String dir = rel.substring(0, slash + 1);
+        return REGISTRY_DATA_DIRS.contains(dir) || dir.startsWith(PFX_TRIM);
+    }
+
+    private static boolean isNonMinecraftRegistryData(String namespace, String rel) {
+        return !NS_MINECRAFT.equals(namespace) && isRegistryDataLoaderDir(rel);
+    }
+
+    private static boolean isRegistryDataLoaderPath(String rel) {
+        return rel != null && rel.endsWith(SFX_JSON) && isRegistryDataLoaderDir(rel);
     }
 
     private static String extractRegistryId(String namespace, String rel, String dirPrefix) {
@@ -1414,11 +1484,9 @@ public final class VirtualPackV2 {
         return true;
     }
 
-    private static RegistryJsonScan scanRegistryJson(byte[] bytes, boolean checkEnchantmentMaps) {
-        RegistryJsonScan out = new RegistryJsonScan();
+    private static String decodeStrictUtf8(byte[] bytes) {
         if (bytes == null || bytes.length == 0) {
-            out.invalid = true;
-            return out;
+            return null;
         }
         int offset = 0;
         if (bytes.length >= 3
@@ -1427,13 +1495,20 @@ public final class VirtualPackV2 {
             && (bytes[2] & 0xFF) == 0xBF) {
             offset = 3;
         }
-        String text;
         try {
             CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT);
-            text = decoder.decode(ByteBuffer.wrap(bytes, offset, bytes.length - offset)).toString();
+            return decoder.decode(ByteBuffer.wrap(bytes, offset, bytes.length - offset)).toString();
         } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    private static RegistryJsonScan scanRegistryJson(byte[] bytes, boolean checkEnchantmentMaps) {
+        RegistryJsonScan out = new RegistryJsonScan();
+        String text = decodeStrictUtf8(bytes);
+        if (text == null) {
             out.invalid = true;
             return out;
         }
@@ -1723,6 +1798,975 @@ public final class VirtualPackV2 {
 
         private static boolean isDigit(char c) {
             return c >= '0' && c <= '9';
+        }
+
+        private void skipWs() {
+            while (pos < len) {
+                char c = s.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                    pos++;
+                } else {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static final class PublishedSlots {
+        final Slot[] slots;
+        final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
+
+        PublishedSlots(Slot[] slots) {
+            this.slots = slots;
+        }
+    }
+
+    private static byte[] maybeNormalizeClientModel(
+        Slot[] snap,
+        ConcurrentHashMap<String, byte[]> cache,
+        String namespace,
+        String path,
+        byte[] raw
+    ) {
+        if (raw == null || raw.length == 0
+            || !path.startsWith(PFX_MODELS)
+            || !path.endsWith(SFX_JSON)
+            || path.startsWith(PFX_MODELS_FALLBACK)) {
+            return raw;
+        }
+        if (!mightNeedModelNormalization(raw)) {
+            return raw;
+        }
+        String cacheKey = namespace + ":" + path;
+        if (cache != null) {
+            byte[] cached = cache.get(cacheKey);
+            if (cached != null) {
+                return cached == MODEL_UNMODIFIED ? raw : cached.clone();
+            }
+        }
+        byte[] normalized = normalizeClientModel(snap, namespace, path, raw);
+        if (cache != null && cache.size() < MAX_MODEL_CACHE_ENTRIES) {
+            cache.putIfAbsent(cacheKey, normalized != null ? normalized : MODEL_UNMODIFIED);
+        }
+        return normalized != null ? normalized.clone() : raw;
+    }
+
+    private static boolean mightNeedModelNormalization(byte[] raw) {
+        return containsAscii(raw, "loader")
+            || containsAscii(raw, "children")
+            || containsAscii(raw, "nothing")
+            || containsAscii(raw, "builtin/entity")
+            || containsAscii(raw, "\\u");
+    }
+
+    private static boolean containsAscii(byte[] hay, String needle) {
+        int n = needle.length();
+        if (n == 0 || hay.length < n) {
+            return false;
+        }
+        byte first = (byte) needle.charAt(0);
+        int lim = hay.length - n;
+        for (int i = 0; i <= lim; i++) {
+            if (hay[i] != first) {
+                continue;
+            }
+            boolean match = true;
+            for (int j = 1; j < n; j++) {
+                if (hay[i + j] != (byte) needle.charAt(j)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static byte[] normalizeClientModel(Slot[] snap, String namespace, String path, byte[] raw) {
+        String text = decodeStrictUtf8(raw);
+        if (text == null) {
+            return null;
+        }
+        JsonVal parsed = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
+        if (!(parsed instanceof JsonObj)) {
+            return null;
+        }
+        JsonObj root = (JsonObj) parsed;
+        String rel = path.substring(PFX_MODELS.length());
+        String loader = root.getString("loader");
+        boolean hasCustomLoader = loader != null && isNonMinecraftNamespaced(loader);
+        String parent = root.getString("parent");
+        boolean hasNoParent = parent == null || parent.isEmpty();
+        boolean isEmptyParent = PARENT_MEK_NOTHING.equals(parent) || PARENT_BUILTIN_ENTITY.equals(parent);
+        boolean hasElements = root.getArray("elements") != null;
+        boolean hasChildren = root.getObject("children") != null;
+        boolean hasGeometryParent = !hasNoParent
+            && !isEmptyParent
+            && !PARENT_BLOCK_BASE.equals(parent)
+            && !PARENT_MC_BLOCK_BASE.equals(parent);
+
+        boolean needsFallback = hasCustomLoader
+            || isEmptyParent
+            || (hasChildren && !hasElements && hasNoParent);
+
+        // 1. Prefer explicit marrow_fallback JSON whenever present in the mounted VFS.
+        if (needsFallback) {
+            byte[] fallback = lookupCanonicalAcrossSlots(
+                snap,
+                PFX_ASSETS + namespace + "/",
+                namespace + ":",
+                PFX_MODELS_FALLBACK + rel
+            );
+            if (fallback != null && fallback.length > 0 && decodeStrictUtf8(fallback) != null) {
+                return fallback;
+            }
+        }
+
+        // 2. Recursively resolve and flatten neoforge:composite / endercore:modloaded (depth <= 8).
+        boolean isComposite = LOADER_NEOFORGE_COMPOSITE.equals(loader) && hasChildren;
+        boolean isModLoaded = LOADER_ENDERCORE_MODLOADED.equals(loader)
+            && (root.get("else") != null || root.get("model") != null || root.get("if") != null || hasChildren);
+        if (isComposite || isModLoaded) {
+            Set<String> visiting = new HashSet<String>();
+            visiting.add(namespace + ":" + path);
+            JsonObj flattened = flattenCustomModel(snap, root, namespace, visiting);
+            if (flattened != null) {
+                return serializeJson(flattened);
+            }
+        }
+
+        // 3. Remaining custom loader with a textures map (and no elements or geometry parent):
+        //    synthesize a clean vanilla cube_all (block) or generated (item) model.
+        if (hasCustomLoader && !hasElements && !hasGeometryParent) {
+            String best = pickBestTexture(root.getObject("textures"));
+            if (best != null) {
+                JsonObj synth = new JsonObj();
+                JsonObj tex = new JsonObj();
+                if (rel.startsWith("item/")) {
+                    synth.put("parent", new JsonStr("minecraft:item/generated"));
+                    tex.put("layer0", new JsonStr(best));
+                } else {
+                    synth.put("parent", new JsonStr("minecraft:block/cube_all"));
+                    tex.put("all", new JsonStr(best));
+                }
+                synth.put("textures", tex);
+                return serializeJson(synth);
+            }
+        }
+        return null;
+    }
+
+    private static JsonObj flattenCustomModel(Slot[] snap, JsonObj root, String namespace, Set<String> visiting) {
+        ResolvedModel rm = resolveModelNode(snap, root, namespace, visiting, 0);
+        if (rm == null || (rm.elements.isEmpty() && rm.parentRef == null)) {
+            return null;
+        }
+        JsonObj out = new JsonObj();
+        if (rm.parentRef != null) {
+            out.put("parent", new JsonStr(rm.parentRef));
+        } else {
+            String rootParent = root.getString("parent");
+            if (PARENT_BLOCK_BASE.equals(rootParent) || PARENT_MC_BLOCK_BASE.equals(rootParent)) {
+                out.put("parent", new JsonStr(rootParent));
+            }
+        }
+        copyIfPresent(root, out, "ambientocclusion");
+        copyIfPresent(root, out, "gui_light");
+        copyIfPresent(root, out, "display");
+        copyIfPresent(root, out, "render_type");
+        if (!rm.textures.isEmpty()) {
+            JsonObj texOut = new JsonObj();
+            for (Map.Entry<String, String> e : rm.textures.entrySet()) {
+                texOut.put(e.getKey(), new JsonStr(e.getValue()));
+            }
+            out.put("textures", texOut);
+        }
+        if (!rm.elements.isEmpty()) {
+            JsonArr elemsOut = new JsonArr();
+            for (int i = 0; i < rm.elements.size(); i++) {
+                elemsOut.add(rm.elements.get(i));
+            }
+            out.put("elements", elemsOut);
+        }
+        return out;
+    }
+
+    private static ResolvedModel resolveModelNode(
+        Slot[] snap,
+        JsonObj node,
+        String currentNs,
+        Set<String> visiting,
+        int depth
+    ) {
+        if (depth > MAX_MODEL_FLATTEN_DEPTH) {
+            return null;
+        }
+        String loader = node.getString("loader");
+        if (LOADER_ENDERCORE_MODLOADED.equals(loader)) {
+            // Optional compatibility mods (such as athena) are absent in standalone Marrow; prefer "else".
+            JsonVal branch = node.get("else");
+            if (branch == null) {
+                branch = node.get("model");
+            }
+            if (branch == null) {
+                branch = node.get("if");
+            }
+            if (branch instanceof JsonObj) {
+                return resolveModelNode(snap, (JsonObj) branch, currentNs, visiting, depth + 1);
+            }
+            if (branch instanceof JsonStr) {
+                return loadAndResolveRef(snap, ((JsonStr) branch).value, currentNs, visiting, depth + 1, false);
+            }
+            if (node.getObject("children") != null) {
+                return resolveCompositeChildren(snap, node, currentNs, visiting, depth);
+            }
+            return null;
+        }
+        if (LOADER_NEOFORGE_COMPOSITE.equals(loader) && node.getObject("children") != null) {
+            return resolveCompositeChildren(snap, node, currentNs, visiting, depth);
+        }
+        if (loader != null && isNonMinecraftNamespaced(loader)) {
+            JsonArr elems = node.getArray("elements");
+            if (elems == null || elems.items.isEmpty()) {
+                return null;
+            }
+            return new ResolvedModel(null, extractTextures(node.getObject("textures")), extractElements(elems));
+        }
+
+        LinkedHashMap<String, String> ownTex = extractTextures(node.getObject("textures"));
+        List<JsonObj> ownElems = extractElements(node.getArray("elements"));
+        String parent = node.getString("parent");
+        String parentRef = null;
+        LinkedHashMap<String, String> mergedTex = new LinkedHashMap<String, String>();
+        List<JsonObj> mergedElems = ownElems;
+
+        if (parent != null && !parent.isEmpty()) {
+            if (PARENT_MEK_NOTHING.equals(parent) || PARENT_BUILTIN_ENTITY.equals(parent)) {
+                return null;
+            }
+            if (!PARENT_BLOCK_BASE.equals(parent) && !PARENT_MC_BLOCK_BASE.equals(parent)) {
+                ResolvedModel base = loadAndResolveRef(snap, parent, currentNs, visiting, depth + 1, true);
+                if (base == null) {
+                    return null;
+                }
+                mergedTex.putAll(base.textures);
+                if (mergedElems.isEmpty()) {
+                    mergedElems = base.elements;
+                    parentRef = base.parentRef;
+                }
+            }
+        }
+        mergedTex.putAll(ownTex);
+        resolveTextureAliases(mergedTex);
+        if (mergedElems.isEmpty() && parentRef == null) {
+            return null;
+        }
+        return new ResolvedModel(parentRef, mergedTex, mergedElems);
+    }
+
+    private static ResolvedModel resolveCompositeChildren(
+        Slot[] snap,
+        JsonObj node,
+        String currentNs,
+        Set<String> visiting,
+        int depth
+    ) {
+        JsonObj children = node.getObject("children");
+        if (children == null || children.fields.isEmpty()) {
+            return null;
+        }
+        LinkedHashMap<String, String> rootTex = extractTextures(node.getObject("textures"));
+        List<String> order = new ArrayList<String>(children.fields.size());
+        Set<String> seen = new HashSet<String>();
+        JsonArr renderOrder = node.getArray("item_render_order");
+        if (renderOrder != null) {
+            for (int i = 0; i < renderOrder.items.size(); i++) {
+                JsonVal v = renderOrder.items.get(i);
+                if (v instanceof JsonStr) {
+                    String name = ((JsonStr) v).value;
+                    if (children.fields.containsKey(name) && seen.add(name)) {
+                        order.add(name);
+                    }
+                }
+            }
+        }
+        for (String name : children.fields.keySet()) {
+            if (seen.add(name)) {
+                order.add(name);
+            }
+        }
+
+        List<ResolvedModel> parts = new ArrayList<ResolvedModel>(order.size());
+        for (int i = 0; i < order.size(); i++) {
+            JsonVal childVal = children.get(order.get(i));
+            if (!(childVal instanceof JsonObj)) {
+                continue;
+            }
+            ResolvedModel part = resolveModelNode(snap, (JsonObj) childVal, currentNs, visiting, depth + 1);
+            if (part != null && (!part.elements.isEmpty() || part.parentRef != null)) {
+                parts.add(part);
+            }
+        }
+        if (parts.isEmpty()) {
+            return null;
+        }
+        if (parts.size() == 1) {
+            ResolvedModel only = parts.get(0);
+            LinkedHashMap<String, String> merged = new LinkedHashMap<String, String>(rootTex);
+            merged.putAll(only.textures);
+            resolveTextureAliases(merged);
+            return new ResolvedModel(only.parentRef, merged, only.elements);
+        }
+
+        LinkedHashMap<String, String> mergedTex = new LinkedHashMap<String, String>();
+        List<JsonObj> mergedElems = new ArrayList<JsonObj>();
+        String particle = resolveConcreteTexture(rootTex, "particle");
+        for (int i = 0; i < parts.size(); i++) {
+            ResolvedModel part = parts.get(i);
+            List<JsonObj> partElems = part.elements;
+            if (partElems.isEmpty() && part.parentRef != null) {
+                partElems = expandVanillaCubeParent(part.parentRef);
+            }
+            if (partElems.isEmpty()) {
+                continue;
+            }
+            String prefix = "c" + i + "_";
+            LinkedHashMap<String, String> effTex = new LinkedHashMap<String, String>(rootTex);
+            effTex.putAll(part.textures);
+            resolveTextureAliases(effTex);
+            for (Map.Entry<String, String> e : effTex.entrySet()) {
+                mergedTex.put(prefix + e.getKey(), e.getValue());
+                if (particle == null && "particle".equals(e.getKey()) && !e.getValue().startsWith("#")) {
+                    particle = e.getValue();
+                }
+            }
+            for (int ei = 0; ei < partElems.size(); ei++) {
+                mergedElems.add(rewriteElementTextures(partElems.get(ei), prefix));
+            }
+        }
+        if (mergedElems.isEmpty()) {
+            return null;
+        }
+        if (particle == null) {
+            for (String v : mergedTex.values()) {
+                if (v != null && !v.isEmpty() && !v.startsWith("#")) {
+                    particle = v;
+                    break;
+                }
+            }
+        }
+        if (particle != null) {
+            mergedTex.put("particle", particle);
+        }
+        return new ResolvedModel(null, mergedTex, mergedElems);
+    }
+
+    private static ResolvedModel loadAndResolveRef(
+        Slot[] snap,
+        String ref,
+        String currentNs,
+        Set<String> visiting,
+        int depth,
+        boolean allowExternalVanilla
+    ) {
+        if (ref == null || ref.isEmpty() || depth > MAX_MODEL_FLATTEN_DEPTH) {
+            return null;
+        }
+        String ns;
+        String sub;
+        int colon = ref.indexOf(':');
+        if (colon < 0) {
+            ns = NS_MINECRAFT;
+            sub = ref;
+        } else {
+            ns = ref.substring(0, colon);
+            sub = ref.substring(colon + 1);
+        }
+        if (!isSafeNamespace(ns) || !isSafePath(sub)) {
+            return null;
+        }
+        String targetPath = PFX_MODELS + sub + SFX_JSON;
+        byte[] bytes = lookupCanonicalAcrossSlots(snap, PFX_ASSETS + ns + "/", ns + ":", targetPath);
+        if (bytes == null) {
+            if (allowExternalVanilla && NS_MINECRAFT.equals(ns)) {
+                return new ResolvedModel(ref, new LinkedHashMap<String, String>(), Collections.<JsonObj>emptyList());
+            }
+            return null;
+        }
+        String visitKey = ns + ":" + targetPath;
+        if (!visiting.add(visitKey)) {
+            return null;
+        }
+        try {
+            String text = decodeStrictUtf8(bytes);
+            if (text == null) {
+                return null;
+            }
+            JsonVal parsed = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
+            if (!(parsed instanceof JsonObj)) {
+                return null;
+            }
+            return resolveModelNode(snap, (JsonObj) parsed, ns, visiting, depth);
+        } finally {
+            visiting.remove(visitKey);
+        }
+    }
+
+    private static List<JsonObj> expandVanillaCubeParent(String parentRef) {
+        String p = parentRef.startsWith("minecraft:") ? parentRef.substring("minecraft:".length()) : parentRef;
+        String down;
+        String up;
+        String north;
+        String south;
+        String west;
+        String east;
+        if ("block/cube_all".equals(p)) {
+            down = up = north = south = west = east = "#all";
+        } else if ("block/cube".equals(p)) {
+            down = "#down";
+            up = "#up";
+            north = "#north";
+            south = "#south";
+            west = "#west";
+            east = "#east";
+        } else if ("block/cube_column".equals(p)) {
+            down = up = "#end";
+            north = south = west = east = "#side";
+        } else if ("block/orientable".equals(p)) {
+            down = up = "#top";
+            north = "#front";
+            south = west = east = "#side";
+        } else {
+            return Collections.emptyList();
+        }
+        JsonObj elem = new JsonObj();
+        elem.put("from", numArray3(0, 0, 0));
+        elem.put("to", numArray3(16, 16, 16));
+        JsonObj faces = new JsonObj();
+        faces.put("down", cubeFace(down, "down"));
+        faces.put("up", cubeFace(up, "up"));
+        faces.put("north", cubeFace(north, "north"));
+        faces.put("south", cubeFace(south, "south"));
+        faces.put("west", cubeFace(west, "west"));
+        faces.put("east", cubeFace(east, "east"));
+        elem.put("faces", faces);
+        return Collections.singletonList(elem);
+    }
+
+    private static JsonArr numArray3(int a, int b, int c) {
+        JsonArr arr = new JsonArr();
+        arr.add(new JsonNum(Integer.toString(a)));
+        arr.add(new JsonNum(Integer.toString(b)));
+        arr.add(new JsonNum(Integer.toString(c)));
+        return arr;
+    }
+
+    private static JsonObj cubeFace(String texture, String cullface) {
+        JsonObj f = new JsonObj();
+        f.put("texture", new JsonStr(texture));
+        f.put("cullface", new JsonStr(cullface));
+        return f;
+    }
+
+    private static JsonObj rewriteElementTextures(JsonObj elem, String prefix) {
+        JsonObj copy = new JsonObj();
+        for (Map.Entry<String, JsonVal> e : elem.fields.entrySet()) {
+            String k = e.getKey();
+            if ("neoforge_data".equals(k)) {
+                continue;
+            }
+            if ("faces".equals(k) && e.getValue() instanceof JsonObj) {
+                JsonObj srcFaces = (JsonObj) e.getValue();
+                JsonObj dstFaces = new JsonObj();
+                for (Map.Entry<String, JsonVal> fe : srcFaces.fields.entrySet()) {
+                    if (fe.getValue() instanceof JsonObj) {
+                        JsonObj srcFace = (JsonObj) fe.getValue();
+                        JsonObj dstFace = new JsonObj();
+                        for (Map.Entry<String, JsonVal> ffe : srcFace.fields.entrySet()) {
+                            if ("texture".equals(ffe.getKey()) && ffe.getValue() instanceof JsonStr) {
+                                String tv = ((JsonStr) ffe.getValue()).value;
+                                if (tv.startsWith("#") && tv.length() > 1) {
+                                    dstFace.put("texture", new JsonStr("#" + prefix + tv.substring(1)));
+                                } else {
+                                    dstFace.put("texture", ffe.getValue());
+                                }
+                            } else if (!"neoforge_data".equals(ffe.getKey())) {
+                                dstFace.put(ffe.getKey(), ffe.getValue());
+                            }
+                        }
+                        dstFaces.put(fe.getKey(), dstFace);
+                    }
+                }
+                copy.put("faces", dstFaces);
+            } else {
+                copy.put(k, e.getValue());
+            }
+        }
+        return copy;
+    }
+
+    private static LinkedHashMap<String, String> extractTextures(JsonObj texObj) {
+        LinkedHashMap<String, String> out = new LinkedHashMap<String, String>();
+        if (texObj == null) {
+            return out;
+        }
+        for (Map.Entry<String, JsonVal> e : texObj.fields.entrySet()) {
+            if (e.getValue() instanceof JsonStr) {
+                String v = ((JsonStr) e.getValue()).value;
+                if (!v.isEmpty()) {
+                    out.put(e.getKey(), v);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static List<JsonObj> extractElements(JsonArr elems) {
+        if (elems == null || elems.items.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<JsonObj> out = new ArrayList<JsonObj>(elems.items.size());
+        for (int i = 0; i < elems.items.size(); i++) {
+            JsonVal v = elems.items.get(i);
+            if (v instanceof JsonObj) {
+                out.add((JsonObj) v);
+            }
+        }
+        return out;
+    }
+
+    private static void resolveTextureAliases(LinkedHashMap<String, String> tex) {
+        for (Map.Entry<String, String> e : tex.entrySet()) {
+            String cur = e.getValue();
+            int hops = 0;
+            while (cur != null && cur.startsWith("#") && cur.length() > 1 && hops < MAX_MODEL_FLATTEN_DEPTH) {
+                String next = tex.get(cur.substring(1));
+                if (next == null || next.equals(cur)) {
+                    break;
+                }
+                cur = next;
+                hops++;
+            }
+            if (cur != null && !cur.equals(e.getValue())) {
+                e.setValue(cur);
+            }
+        }
+    }
+
+    private static String resolveConcreteTexture(Map<String, String> tex, String key) {
+        String cur = tex.get(key);
+        int hops = 0;
+        while (cur != null && cur.startsWith("#") && cur.length() > 1 && hops < MAX_MODEL_FLATTEN_DEPTH) {
+            cur = tex.get(cur.substring(1));
+            hops++;
+        }
+        return (cur != null && !cur.isEmpty() && !cur.startsWith("#")) ? cur : null;
+    }
+
+    private static String pickBestTexture(JsonObj texObj) {
+        if (texObj == null || texObj.fields.isEmpty()) {
+            return null;
+        }
+        LinkedHashMap<String, String> map = extractTextures(texObj);
+        for (int i = 0; i < PREFERRED_TEXTURE_KEYS.length; i++) {
+            String hit = resolveConcreteTexture(map, PREFERRED_TEXTURE_KEYS[i]);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        for (String key : map.keySet()) {
+            String hit = resolveConcreteTexture(map, key);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    private static void copyIfPresent(JsonObj src, JsonObj dst, String key) {
+        JsonVal v = src.get(key);
+        if (v != null) {
+            dst.put(key, v);
+        }
+    }
+
+    private static byte[] serializeJson(JsonVal val) {
+        StringBuilder sb = new StringBuilder(256);
+        writeJson(sb, val);
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void writeJson(StringBuilder sb, JsonVal val) {
+        if (val instanceof JsonObj) {
+            JsonObj obj = (JsonObj) val;
+            sb.append('{');
+            boolean first = true;
+            for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append('"');
+                appendJsonEscaped(sb, e.getKey());
+                sb.append("\":");
+                writeJson(sb, e.getValue());
+            }
+            sb.append('}');
+        } else if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            sb.append('[');
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                writeJson(sb, arr.items.get(i));
+            }
+            sb.append(']');
+        } else if (val instanceof JsonStr) {
+            sb.append('"');
+            appendJsonEscaped(sb, ((JsonStr) val).value);
+            sb.append('"');
+        } else if (val instanceof JsonNum) {
+            sb.append(((JsonNum) val).raw);
+        } else if (val instanceof JsonBool) {
+            sb.append(((JsonBool) val).value ? "true" : "false");
+        } else {
+            sb.append("null");
+        }
+    }
+
+    private static final class ResolvedModel {
+        final String parentRef;
+        final LinkedHashMap<String, String> textures;
+        final List<JsonObj> elements;
+
+        ResolvedModel(String parentRef, LinkedHashMap<String, String> textures, List<JsonObj> elements) {
+            this.parentRef = parentRef;
+            this.textures = textures;
+            this.elements = elements;
+        }
+    }
+
+    private abstract static class JsonVal {
+    }
+
+    private static final class JsonNull extends JsonVal {
+        static final JsonNull INSTANCE = new JsonNull();
+    }
+
+    private static final class JsonBool extends JsonVal {
+        static final JsonBool TRUE = new JsonBool(true);
+        static final JsonBool FALSE = new JsonBool(false);
+        final boolean value;
+
+        private JsonBool(boolean value) {
+            this.value = value;
+        }
+    }
+
+    private static final class JsonNum extends JsonVal {
+        final String raw;
+
+        JsonNum(String raw) {
+            this.raw = raw;
+        }
+    }
+
+    private static final class JsonStr extends JsonVal {
+        final String value;
+
+        JsonStr(String value) {
+            this.value = value;
+        }
+    }
+
+    private static final class JsonArr extends JsonVal {
+        final List<JsonVal> items = new ArrayList<JsonVal>();
+
+        void add(JsonVal v) {
+            items.add(v);
+        }
+    }
+
+    private static final class JsonObj extends JsonVal {
+        final LinkedHashMap<String, JsonVal> fields = new LinkedHashMap<String, JsonVal>();
+
+        void put(String k, JsonVal v) {
+            fields.put(k, v);
+        }
+
+        JsonVal get(String k) {
+            return fields.get(k);
+        }
+
+        String getString(String k) {
+            JsonVal v = fields.get(k);
+            return v instanceof JsonStr ? ((JsonStr) v).value : null;
+        }
+
+        JsonObj getObject(String k) {
+            JsonVal v = fields.get(k);
+            return v instanceof JsonObj ? (JsonObj) v : null;
+        }
+
+        JsonArr getArray(String k) {
+            JsonVal v = fields.get(k);
+            return v instanceof JsonArr ? (JsonArr) v : null;
+        }
+    }
+
+    /** Strict RFC 8259 recursive-descent JSON parser with bounded depth for model normalization. */
+    private static final class StrictJsonParser {
+        private final String s;
+        private final int len;
+        private final int maxDepth;
+        private int pos;
+        private boolean invalid;
+
+        StrictJsonParser(String s, int maxDepth) {
+            this.s = s;
+            this.len = s.length();
+            this.maxDepth = maxDepth;
+        }
+
+        JsonVal parse() {
+            skipWs();
+            if (pos >= len) {
+                return null;
+            }
+            JsonVal v = parseValue(0);
+            if (invalid) {
+                return null;
+            }
+            skipWs();
+            return pos == len ? v : null;
+        }
+
+        private JsonVal parseValue(int depth) {
+            if (depth > maxDepth || pos >= len) {
+                invalid = true;
+                return null;
+            }
+            char c = s.charAt(pos);
+            if (c == '{') {
+                return parseObject(depth);
+            }
+            if (c == '[') {
+                return parseArray(depth);
+            }
+            if (c == '"') {
+                String str = readString();
+                if (str == null) {
+                    invalid = true;
+                    return null;
+                }
+                return new JsonStr(str);
+            }
+            if (c == 't' && s.startsWith("true", pos)) {
+                pos += 4;
+                return JsonBool.TRUE;
+            }
+            if (c == 'f' && s.startsWith("false", pos)) {
+                pos += 5;
+                return JsonBool.FALSE;
+            }
+            if (c == 'n' && s.startsWith("null", pos)) {
+                pos += 4;
+                return JsonNull.INSTANCE;
+            }
+            if (c == '-' || (c >= '0' && c <= '9')) {
+                return readNumber();
+            }
+            invalid = true;
+            return null;
+        }
+
+        private JsonObj parseObject(int depth) {
+            pos++;
+            skipWs();
+            JsonObj obj = new JsonObj();
+            if (pos < len && s.charAt(pos) == '}') {
+                pos++;
+                return obj;
+            }
+            while (pos < len) {
+                if (s.charAt(pos) != '"') {
+                    invalid = true;
+                    return null;
+                }
+                String key = readString();
+                if (key == null) {
+                    invalid = true;
+                    return null;
+                }
+                skipWs();
+                if (pos >= len || s.charAt(pos) != ':') {
+                    invalid = true;
+                    return null;
+                }
+                pos++;
+                skipWs();
+                JsonVal val = parseValue(depth + 1);
+                if (invalid) {
+                    return null;
+                }
+                obj.put(key, val);
+                skipWs();
+                if (pos >= len) {
+                    invalid = true;
+                    return null;
+                }
+                char c = s.charAt(pos);
+                if (c == ',') {
+                    pos++;
+                    skipWs();
+                } else if (c == '}') {
+                    pos++;
+                    return obj;
+                } else {
+                    invalid = true;
+                    return null;
+                }
+            }
+            invalid = true;
+            return null;
+        }
+
+        private JsonArr parseArray(int depth) {
+            pos++;
+            skipWs();
+            JsonArr arr = new JsonArr();
+            if (pos < len && s.charAt(pos) == ']') {
+                pos++;
+                return arr;
+            }
+            while (pos < len) {
+                JsonVal val = parseValue(depth + 1);
+                if (invalid) {
+                    return null;
+                }
+                arr.add(val);
+                skipWs();
+                if (pos >= len) {
+                    invalid = true;
+                    return null;
+                }
+                char c = s.charAt(pos);
+                if (c == ',') {
+                    pos++;
+                    skipWs();
+                } else if (c == ']') {
+                    pos++;
+                    return arr;
+                } else {
+                    invalid = true;
+                    return null;
+                }
+            }
+            invalid = true;
+            return null;
+        }
+
+        private String readString() {
+            pos++;
+            int start = pos;
+            StringBuilder sb = null;
+            while (pos < len) {
+                char c = s.charAt(pos++);
+                if (c == '"') {
+                    return sb != null ? sb.toString() : s.substring(start, pos - 1);
+                }
+                if (c == '\\') {
+                    if (pos >= len) {
+                        return null;
+                    }
+                    if (sb == null) {
+                        sb = new StringBuilder(pos - start + 16);
+                        sb.append(s, start, pos - 1);
+                    }
+                    char esc = s.charAt(pos++);
+                    switch (esc) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > len) {
+                                return null;
+                            }
+                            int code = 0;
+                            for (int i = 0; i < 4; i++) {
+                                int d = Character.digit(s.charAt(pos++), 16);
+                                if (d < 0) {
+                                    return null;
+                                }
+                                code = (code << 4) | d;
+                            }
+                            sb.append((char) code);
+                            break;
+                        default:
+                            return null;
+                    }
+                } else if (c < 0x20) {
+                    return null;
+                } else if (sb != null) {
+                    sb.append(c);
+                }
+            }
+            return null;
+        }
+
+        private JsonNum readNumber() {
+            int start = pos;
+            if (s.charAt(pos) == '-') {
+                pos++;
+                if (pos >= len) {
+                    invalid = true;
+                    return null;
+                }
+            }
+            char c = s.charAt(pos);
+            if (c == '0') {
+                pos++;
+            } else if (c >= '1' && c <= '9') {
+                pos++;
+                while (pos < len && s.charAt(pos) >= '0' && s.charAt(pos) <= '9') {
+                    pos++;
+                }
+            } else {
+                invalid = true;
+                return null;
+            }
+            if (pos < len && s.charAt(pos) == '.') {
+                pos++;
+                if (pos >= len || s.charAt(pos) < '0' || s.charAt(pos) > '9') {
+                    invalid = true;
+                    return null;
+                }
+                while (pos < len && s.charAt(pos) >= '0' && s.charAt(pos) <= '9') {
+                    pos++;
+                }
+            }
+            if (pos < len && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+                pos++;
+                if (pos < len && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) {
+                    pos++;
+                }
+                if (pos >= len || s.charAt(pos) < '0' || s.charAt(pos) > '9') {
+                    invalid = true;
+                    return null;
+                }
+                while (pos < len && s.charAt(pos) >= '0' && s.charAt(pos) <= '9') {
+                    pos++;
+                }
+            }
+            return new JsonNum(s.substring(start, pos));
         }
 
         private void skipWs() {

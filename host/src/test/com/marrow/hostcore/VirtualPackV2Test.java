@@ -46,6 +46,8 @@ public final class VirtualPackV2Test {
             testBinarySearchScaleAndHashCollision();
             testOffHeapSlotAndClotFileMount(backend);
             testVanillaServerDataCompatibilityGuard();
+            testClientModelNormalizationAndFallbacks();
+            testProxyBlockNoOcclusion();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -591,17 +593,38 @@ public final class VirtualPackV2Test {
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/r.json", customRuleTest.getBytes(StandardCharsets.UTF_8)), "custom predicate_type rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/broken.json", "{not-json".getBytes(StandardCharsets.UTF_8)), "malformed registry json rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/null.json", null), "null registry json bytes rejected");
-        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/ore_tin_vanilla.json", vanillaConfiguredTin.getBytes(StandardCharsets.UTF_8)), "vanilla minecraft:ore kept");
-        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/placed_feature/ore_tin_vanilla.json", vanillaPlacedTin.getBytes(StandardCharsets.UTF_8)), "vanilla placed_feature kept");
-        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/radiation.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "vanilla-schema damage_type kept");
+        // Non-minecraft: dynamic RegistryDataLoader entries are ALL deferred (avoid Lifecycle.experimental()).
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/ore_tin_vanilla.json", vanillaConfiguredTin.getBytes(StandardCharsets.UTF_8)), "non-mc worldgen configured deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/placed_feature/ore_tin_vanilla.json", vanillaPlacedTin.getBytes(StandardCharsets.UTF_8)), "non-mc worldgen placed deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/radiation.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type radiation deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/flamethrower.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type flamethrower deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/laser.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type laser deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/sps.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type sps deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanismgenerators/damage_type/fusion.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type fusion deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/dimension/mars.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc dimension deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/dimension_type/mars.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc dimension_type deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/sharp.json", vanillaEnchant.getBytes(StandardCharsets.UTF_8)), "non-mc enchantment deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/trim_material/osmium.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc trim_material deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/trim_pattern/spire.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc trim_pattern deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/painting_variant/art.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc painting_variant deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/wolf_variant/frost.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc wolf_variant deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/jukebox_song/chime.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc jukebox_song deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/banner_pattern/gear.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc banner_pattern deferred");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/chat_type/radio.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc chat_type deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/damage_type/zap.json", customDamage.getBytes(StandardCharsets.UTF_8)), "custom damage_type codec rejected");
-        check(VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/sharp.json", vanillaEnchant.getBytes(StandardCharsets.UTF_8)), "vanilla enchantment kept");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/leech.json", customEnchantKey.getBytes(StandardCharsets.UTF_8)), "custom enchantment effect map key rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/zap.json", customEnchantCodec.getBytes(StandardCharsets.UTF_8)), "custom enchantment effect codec rejected");
+        // minecraft: namespace dynamic registry overrides stay allowed when pure vanilla schema.
+        check(VirtualPackV2.isSafeVanillaServerData("data/minecraft/damage_type/on_fire.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "mc vanilla damage_type kept");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/damage_type/on_fire.json", customDamage.getBytes(StandardCharsets.UTF_8)), "mc custom damage_type rejected");
+        check(VirtualPackV2.isSafeVanillaServerData("data/minecraft/enchantment/sharpness.json", vanillaEnchant.getBytes(StandardCharsets.UTF_8)), "mc vanilla enchantment kept");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/enchantment/sharpness.json", customEnchantKey.getBytes(StandardCharsets.UTF_8)), "mc custom enchantment key rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/worldgen/configured_feature/bad.json", "{not-json".getBytes(StandardCharsets.UTF_8)), "mc malformed registry json rejected");
         check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/marrow_recipe/enriching/lead.json", marrowRecipe.getBytes(StandardCharsets.UTF_8)), "marrow_recipe untouched by RegistryDataLoader guard");
         check(VirtualPackV2.isSafeVanillaServerData("assets/mekanism/models/block/cube.json", clientModel.getBytes(StandardCharsets.UTF_8)), "assets/ never filtered");
 
         VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_21_1);
+        String mcPlacedVanilla = "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}";
         VfsSection slot0 = buildVfs(
             entry("assets/mekanism/models/block/cube.json", clientModel),
             entry("assets/neoforge/textures/icon.png", "nf-client-icon"),
@@ -612,9 +635,12 @@ public final class VirtualPackV2Test {
             entry("data/mekanism/worldgen/configured_feature/ore_tin_vanilla.json", vanillaConfiguredTin),
             entry("data/mekanism/worldgen/placed_feature/ore_tin_vanilla.json", vanillaPlacedTin),
             entry("data/mekanism/damage_type/radiation.json", vanillaDamage),
-            entry("data/mekanism/damage_type/custom.json", customDamage),
+            entry("data/mekanismgenerators/damage_type/fusion.json", vanillaDamage),
             entry("data/mekanism/enchantment/sharp.json", vanillaEnchant),
-            entry("data/mekanism/enchantment/leech.json", customEnchantKey),
+            entry("data/minecraft/damage_type/on_fire.json", vanillaDamage),
+            entry("data/minecraft/worldgen/placed_feature/ore_iron.json", mcPlacedVanilla),
+            entry("data/minecraft/worldgen/placed_feature/dangling_mek.json", danglingPlacedLead),
+            entry("data/minecraft/enchantment/bad.json", customEnchantKey),
             entry("data/mekanism/neoforge/biome_modifier/lead.json", biomeMod),
             entry("data/mekanism/marrow_recipe/enriching/lead.json", marrowRecipe),
             entry("data/mekanism/recipe/ingot_lead.json", vanillaRecipe),
@@ -627,45 +653,31 @@ public final class VirtualPackV2Test {
         );
         vp.mountSlot(0, slot0.vfs, slot0.arena);
 
-        // (a) Mekanism custom-codec ore_lead_normal and dependent placed_features excluded from SERVER_DATA.
+        // (a) ALL non-minecraft: dynamic registry entries (worldgen, damage_type, enchantment) excluded from SERVER_DATA.
         check(vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json") == null, "ore_lead_normal configured excluded");
         check(!vp.resourceExists(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json"), "ore_lead_normal configured resourceExists false");
-        check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_normal.json") == null, "ore_lead_normal placed excluded");
-        check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_dangling.json") == null, "dangling placed_feature excluded transitively");
-        check(vp.getResource(true, "other", "worldgen/placed_feature/ore_lead_ref.json") == null, "cross-ns dangling placed_feature excluded transitively");
-        checkEq(
-            Collections.singletonList("worldgen/configured_feature/ore_tin_vanilla.json"),
-            vp.listPaths(true, "mekanism", "worldgen/configured_feature"),
-            "listPaths configured_feature keeps only vanilla"
-        );
-        final Map<String, String> placedListed = new LinkedHashMap<String, String>();
-        vp.listResources(true, "mekanism", "worldgen/placed_feature", new BiConsumer<String, byte[]>() {
-            @Override
-            public void accept(String rel, byte[] data) {
-                placedListed.put(rel, new String(data, StandardCharsets.UTF_8));
-            }
-        });
-        checkEq(
-            Collections.singletonList("worldgen/placed_feature/ore_tin_vanilla.json"),
-            new ArrayList<String>(placedListed.keySet()),
-            "listResources placed_feature keeps only vanilla"
-        );
+        check(vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin_vanilla.json") == null, "non-mc vanilla-schema worldgen deferred");
+        check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin_vanilla.json") == null, "non-mc vanilla-schema placed deferred");
+        check(vp.getResource(true, "mekanism", "damage_type/radiation.json") == null, "mekanism damage_type radiation deferred");
+        check(vp.getResource(true, "mekanismgenerators", "damage_type/fusion.json") == null, "mekanismgenerators damage_type fusion deferred");
+        check(vp.getResource(true, "mekanism", "enchantment/sharp.json") == null, "non-mc enchantment deferred");
+        check(vp.getResource(true, "minecraft", "worldgen/placed_feature/dangling_mek.json") == null, "mc placed_feature referencing deferred non-mc configured_feature excluded");
+        check(vp.getResource(true, "minecraft", "enchantment/bad.json") == null, "mc custom enchantment excluded");
+        checkEq(Collections.emptyList(), vp.listPaths(true, "mekanism", "worldgen"), "mekanism worldgen listing empty");
+        checkEq(Collections.emptyList(), vp.listPaths(true, "mekanism", "damage_type"), "mekanism damage_type listing empty");
+        checkEq(Collections.emptyList(), vp.listPaths(true, "mekanismgenerators", "damage_type"), "mekanismgenerators damage_type listing empty");
         checkEq(Collections.emptyList(), vp.listPaths(true, "other", "worldgen"), "cross-ns listPaths empty");
 
-        // (b) Pure vanilla-schema worldgen, damage_type, enchantment, tags, loot_table, recipe kept.
-        checkStr(vanillaConfiguredTin, vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin_vanilla.json"), "vanilla configured_feature served");
-        checkStr(vanillaPlacedTin, vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin_vanilla.json"), "vanilla placed_feature served");
-        checkStr(vanillaDamage, vp.getResource(true, "mekanism", "damage_type/radiation.json"), "vanilla damage_type served");
-        check(vp.getResource(true, "mekanism", "damage_type/custom.json") == null, "custom damage_type excluded");
-        checkStr(vanillaEnchant, vp.getResource(true, "mekanism", "enchantment/sharp.json"), "vanilla enchantment served");
-        check(vp.getResource(true, "mekanism", "enchantment/leech.json") == null, "custom enchantment excluded");
+        // (b) Pure vanilla-schema minecraft: overrides + tags, loot_table, recipe kept.
+        checkStr(vanillaDamage, vp.getResource(true, "minecraft", "damage_type/on_fire.json"), "mc vanilla damage_type served");
+        checkStr(mcPlacedVanilla, vp.getResource(true, "minecraft", "worldgen/placed_feature/ore_iron.json"), "mc vanilla placed_feature served");
         checkStr(tagJson, vp.getResource(true, "mekanism", "tags/item/ingots.json"), "tags served");
         checkStr(tagJson, vp.getResource(true, "c", "tags/item/ingots.json"), "c tags served");
         checkStr(lootJson, vp.getResource(true, "mekanism", "loot_table/blocks/lead_ore.json"), "loot_table served");
         checkStr(vanillaRecipe, vp.getResource(true, "mekanism", "recipe/ingot_lead.json"), "vanilla recipe served");
 
-        // (c) CLIENT_RESOURCES assets/* completely untouched (including neoforge namespace and custom JSON fields).
-        checkStr(clientModel, vp.getResource(false, "mekanism", "models/block/cube.json"), "client model untouched");
+        // (c) CLIENT_RESOURCES assets/* untouched when non-custom geometry parent (and neoforge namespace preserved).
+        checkStr(clientModel, vp.getResource(false, "mekanism", "models/block/cube.json"), "client model with geometry parent untouched");
         checkStr("nf-client-icon", vp.getResource(false, "neoforge", "textures/icon.png"), "client neoforge asset untouched");
         check(vp.getNamespaces(false).contains("neoforge"), "client namespaces keep neoforge");
 
@@ -675,41 +687,280 @@ public final class VirtualPackV2Test {
         check(vp.getResource(true, "c", "data_maps/item/furnace_fuels.json") == null, "data/c/data_maps excluded");
         check(vp.getResource(true, "mekanism", "neoforge/biome_modifier/lead.json") == null, "data/mekanism/neoforge excluded");
         checkEq(Collections.emptyList(), vp.listPaths(true, "neoforge", ""), "neoforge server listing empty");
-        checkEq(setOf("c", "mekanism"), vp.getNamespaces(true), "server namespaces drop neoforge, forge, and emptied other");
-        checkEq(10, vp.deferredServerDataCount(), "deferred count = 4 loader + 4 custom codec + 2 transitive");
+        checkEq(setOf("c", "mekanism", "minecraft"), vp.getNamespaces(true), "server namespaces drop neoforge, forge, mekanismgenerators, and emptied other");
+        checkEq(15, vp.deferredServerDataCount(), "deferred count = 4 loader + 9 non-mc registry + 1 mc custom codec + 1 transitive");
 
-        // (e) data/mekanism/marrow_recipe/** and raw entries remain accessible to Blood/raw callers,
-        // and never leak into vanilla RegistryDataLoader or recipe prefixes.
+        // (e) getRaw() stays completely untouched for Blood hooks.
         checkStr(marrowRecipe, vp.getRaw("data/mekanism/marrow_recipe/enriching/lead.json"), "marrow_recipe accessible via getRaw");
         checkStr(marrowRecipe, vp.getResource(true, "mekanism", "marrow_recipe/enriching/lead.json"), "marrow_recipe accessible via explicit prefix");
         checkStr(mekConfiguredLead, vp.getRaw("data/mekanism/worldgen/configured_feature/ore_lead_normal.json"), "raw VFS keeps deferred worldgen");
+        checkStr(vanillaDamage, vp.getRaw("data/mekanism/damage_type/radiation.json"), "raw VFS keeps deferred damage_type");
         checkStr(nfLootMod, vp.getRaw("data/neoforge/loot_modifiers/global_loot_modifiers.json"), "raw VFS keeps neoforge data");
         checkEq(
             Collections.singletonList("recipe/ingot_lead.json"),
             vp.listPaths(true, "mekanism", "recipe"),
             "recipe prefix excludes marrow_recipe"
         );
-        checkEq(
-            Collections.singletonList("damage_type/radiation.json"),
-            vp.listPaths(true, "mekanism", "damage_type"),
-            "damage_type prefix keeps only radiation"
-        );
 
-        // Slot-0 precedence: overriding an unsafe configured_feature with a valid vanilla one re-enables both it and its placed_feature.
+        // Slot-0 precedence for minecraft: namespace: overriding an unsafe configured_feature with a valid vanilla one re-enables both it and its placed_feature.
+        String mcDangling = "{\"feature\":\"minecraft:ore_iron_custom\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}";
         VirtualPackV2 vpPrec = new VirtualPackV2(HostAbi.MC_1_21_1);
         VfsSection low = buildVfs(
-            entry("data/mekanism/worldgen/configured_feature/ore_lead_normal.json", mekConfiguredLead),
-            entry("data/mekanism/worldgen/placed_feature/ore_lead_dangling.json", danglingPlacedLead)
+            entry("data/minecraft/worldgen/configured_feature/ore_iron_custom.json", mekConfiguredLead),
+            entry("data/minecraft/worldgen/placed_feature/ore_iron_custom.json", mcDangling)
         );
         VfsSection high = buildVfs(
-            entry("data/mekanism/worldgen/configured_feature/ore_lead_normal.json", vanillaConfiguredTin)
+            entry("data/minecraft/worldgen/configured_feature/ore_iron_custom.json", vanillaConfiguredTin)
         );
         vpPrec.mountSlot(1, low.vfs, low.arena);
-        check(vpPrec.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_dangling.json") == null, "low slot dangling excluded");
+        check(vpPrec.getResource(true, "minecraft", "worldgen/placed_feature/ore_iron_custom.json") == null, "low slot dangling excluded");
         vpPrec.mountSlot(0, high.vfs, high.arena);
-        checkStr(vanillaConfiguredTin, vpPrec.getResource(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json"), "slot 0 override restores configured_feature");
-        checkStr(danglingPlacedLead, vpPrec.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_dangling.json"), "slot 0 override restores dependent placed_feature");
+        checkStr(vanillaConfiguredTin, vpPrec.getResource(true, "minecraft", "worldgen/configured_feature/ore_iron_custom.json"), "slot 0 override restores configured_feature");
+        checkStr(mcDangling, vpPrec.getResource(true, "minecraft", "worldgen/placed_feature/ore_iron_custom.json"), "slot 0 override restores dependent placed_feature");
         checkEq(0, vpPrec.deferredServerDataCount(), "deferred count drops to 0 after override");
+    }
+
+    private static void testClientModelNormalizationAndFallbacks() throws IOException {
+        String plainModel = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"mymod:block/stone\"}}";
+        String rsDriveRaw = "{\"__comment\":\"Forge-only\",\"loader\":\"refinedstorage:disk_drive\"}";
+        String rsDriveFb = "{\"parent\":\"minecraft:block/cube\",\"textures\":{\"north\":\"refinedstorage:block/disk_drive/front\"}}";
+        String nothingRaw = "{\"parent\":\"mekanism:block/nothing\"}";
+        String nothingFb = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"mekanism:block/chest\"}}";
+        String builtinRaw = "{\"parent\":\"builtin/entity\",\"textures\":{\"particle\":\"enderio:block/fluid_tank\"}}";
+        String builtinFb = "{\"parent\":\"enderio:block/fluid_tank_body\"}";
+        String childrenNoParent = "{\"children\":{\"a\":{\"parent\":\"minecraft:block/stone\"}}}";
+        String childrenFb = "{\"parent\":\"minecraft:block/stone\"}";
+        String ioOverlay = "{\"loader\":\"enderio:io_overlay\"}";
+        String capPart = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"enderio:block/basic_capacitor_bank\"}}";
+        String capComposite = "{\"parent\":\"minecraft:block/block\",\"loader\":\"neoforge:composite\",\"children\":{"
+            + "\"overlay\":{\"parent\":\"enderio:block/io_overlay\"},"
+            + "\"block\":{\"loader\":\"endercore:modloaded\",\"mod\":\"athena\","
+            + "\"if\":{\"parent\":\"enderio:block/athena/basic\"},"
+            + "\"else\":{\"parent\":\"enderio:block/basic_capacitor_bank_part\"}}},"
+            + "\"textures\":{\"particle\":\"enderio:block/basic_capacitor_bank\"}}";
+        String partA = "{\"textures\":{\"t\":\"mekanism:block/base\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"north\":{\"texture\":\"#t\"}}}]}";
+        String partB = "{\"textures\":{\"t\":\"mekanism:block/led\"},\"elements\":[{\"from\":[4,14,0],\"to\":[12,16,1],\"faces\":{\"north\":{\"texture\":\"#t\"}}}]}";
+        String multiComposite = "{\"parent\":\"block/block\",\"loader\":\"neoforge:composite\",\"textures\":{\"particle\":\"mekanism:block/p\"},"
+            + "\"children\":{\"a\":{\"parent\":\"mekanism:block/part_a\"},\"b\":{\"parent\":\"mekanism:block/part_b\"}}}";
+        String energyCube = "{\"parent\":\"block/block\",\"loader\":\"mekanism:energy_cube\","
+            + "\"textures\":{\"1\":\"mekanism:block/ec\",\"particle\":\"mekanism:block/ec_particle\"}}";
+        String customItem = "{\"loader\":\"mymod:special_item\",\"textures\":{\"all\":\"#alias\",\"alias\":\"mymod:item/wand\"}}";
+        String cycleA = "{\"loader\":\"endercore:modloaded\",\"model\":{\"parent\":\"mymod:block/cycle_b\"}}";
+        String cycleB = "{\"loader\":\"endercore:modloaded\",\"model\":{\"parent\":\"mymod:block/cycle_a\"}}";
+        String modLoadedModel = "{\"loader\":\"endercore:modloaded\",\"model\":{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"mymod:block/ok\"}}}";
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VfsSection slot0 = buildVfs(
+            entry("assets/mymod/models/block/plain.json", plainModel),
+            entry("assets/refinedstorage/models/block/disk_drive.json", rsDriveRaw),
+            entry("assets/refinedstorage/models/marrow_fallback/block/disk_drive.json", rsDriveFb),
+            entry("assets/mekanism/models/block/personal_chest.json", nothingRaw),
+            entry("assets/mekanism/models/marrow_fallback/block/personal_chest.json", nothingFb),
+            entry("assets/enderio/models/item/fluid_tank.json", builtinRaw),
+            entry("assets/enderio/models/marrow_fallback/item/fluid_tank.json", builtinFb),
+            entry("assets/mymod/models/block/children_only.json", childrenNoParent),
+            entry("assets/mymod/models/marrow_fallback/block/children_only.json", childrenFb),
+            entry("assets/enderio/models/block/io_overlay.json", ioOverlay),
+            entry("assets/enderio/models/block/basic_capacitor_bank_part.json", capPart),
+            entry("assets/enderio/models/block/basic_capacitor_bank.json", capComposite),
+            entry("assets/mekanism/models/block/part_a.json", partA),
+            entry("assets/mekanism/models/block/part_b.json", partB),
+            entry("assets/mekanism/models/block/factory.json", multiComposite),
+            entry("assets/mekanism/models/block/energy_cube/base.json", energyCube),
+            entry("assets/mymod/models/item/wand.json", customItem),
+            entry("assets/mymod/models/block/cycle_a.json", cycleA),
+            entry("assets/mymod/models/block/cycle_b.json", cycleB),
+            entry("assets/mymod/models/block/modloaded.json", modLoadedModel)
+        );
+        vp.mountSlot(0, slot0.vfs, slot0.arena);
+
+        // Plain vanilla model untouched.
+        checkStr(plainModel, vp.getResource(false, "mymod", "models/block/plain.json"), "plain model untouched");
+        // marrow_fallback wins verbatim over custom loader, nothing, builtin/entity, and children-only.
+        checkStr(rsDriveFb, vp.getResource(false, "refinedstorage", "models/block/disk_drive.json"), "disk_drive marrow_fallback via getResource");
+        checkStr(rsDriveRaw, vp.getRaw("assets/refinedstorage/models/block/disk_drive.json"), "getRaw keeps original disk_drive");
+        checkStr(nothingFb, vp.getResource(false, "mekanism", "models/block/personal_chest.json"), "nothing parent marrow_fallback");
+        checkStr(builtinFb, vp.getResource(false, "enderio", "models/item/fluid_tank.json"), "builtin/entity marrow_fallback");
+        checkStr(childrenFb, vp.getResource(false, "mymod", "models/block/children_only.json"), "children-only marrow_fallback");
+
+        // Also verified through listResources (used by vanilla ModelManager) and openResource.
+        final Map<String, String> rsListed = new LinkedHashMap<String, String>();
+        vp.listResources(false, "refinedstorage", "models/block", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String rel, byte[] data) {
+                rsListed.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq(rsDriveFb, rsListed.get("models/block/disk_drive.json"), "disk_drive marrow_fallback via listResources");
+        try (InputStream in = vp.openResource(false, "refinedstorage", "models/block/disk_drive.json")) {
+            check(in != null, "openResource disk_drive non-null");
+            byte[] buf = new byte[rsDriveFb.length()];
+            int got = in.read(buf);
+            checkEq(rsDriveFb.length(), got, "openResource disk_drive len");
+            checkStr(rsDriveFb, buf, "openResource disk_drive content");
+        }
+
+        // neoforge:composite + endercore:modloaded (prefers "else", skips empty io_overlay).
+        String capOut = new String(vp.getResource(false, "enderio", "models/block/basic_capacitor_bank.json"), StandardCharsets.UTF_8);
+        check(!capOut.contains("\"loader\""), "composite stripped loader: " + capOut);
+        check(capOut.contains("minecraft:block/cube_all"), "composite unwrapped cube_all: " + capOut);
+        check(capOut.contains("enderio:block/basic_capacitor_bank"), "composite kept real texture: " + capOut);
+
+        // endercore:modloaded with "model" field.
+        String mlOut = new String(vp.getResource(false, "mymod", "models/block/modloaded.json"), StandardCharsets.UTF_8);
+        check(!mlOut.contains("\"loader\""), "modloaded stripped loader: " + mlOut);
+        check(mlOut.contains("mymod:block/ok"), "modloaded unwrapped model texture: " + mlOut);
+
+        // Multi-child composite namespaces conflicting #t texture keys and merges elements.
+        String facOut = new String(vp.getResource(false, "mekanism", "models/block/factory.json"), StandardCharsets.UTF_8);
+        check(!facOut.contains("\"loader\""), "multi composite stripped loader: " + facOut);
+        check(facOut.contains("#c0_t") && facOut.contains("#c1_t"), "multi composite prefixed conflicting textures: " + facOut);
+        check(facOut.contains("mekanism:block/base") && facOut.contains("mekanism:block/led"), "multi composite merged textures: " + facOut);
+        check(facOut.contains("\"particle\":\"mekanism:block/p\""), "multi composite kept particle: " + facOut);
+
+        // Remaining custom loaders synthesize cube_all (block) / generated (item) with alias resolution.
+        String ecOut = new String(vp.getResource(false, "mekanism", "models/block/energy_cube/base.json"), StandardCharsets.UTF_8);
+        checkEq("{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"mekanism:block/ec_particle\"}}", ecOut, "energy_cube synthesized cube_all");
+        String wandOut = new String(vp.getResource(false, "mymod", "models/item/wand.json"), StandardCharsets.UTF_8);
+        checkEq("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/wand\"}}", wandOut, "custom item synthesized generated");
+
+        // Cycle terminates safely without stack overflow and cache invalidates on remount.
+        String cycOut = new String(vp.getResource(false, "mymod", "models/block/cycle_a.json"), StandardCharsets.UTF_8);
+        checkEq(cycleA, cycOut, "cycle returns raw safely");
+        byte[] cachedCopy = vp.getResource(false, "mekanism", "models/item/wand.json");
+        check(cachedCopy == null, "wrong namespace still null");
+        VfsSection override = buildVfs(entry("assets/mymod/models/block/plain.json", "{\"parent\":\"minecraft:block/dirt\"}"));
+        vp.mountSlot(0, override.vfs, override.arena);
+        checkStr("{\"parent\":\"minecraft:block/dirt\"}", vp.getResource(false, "mymod", "models/block/plain.json"), "remount invalidates cache");
+    }
+
+    public static class TestOccProps {
+        public boolean canOcclude = true;
+        public TestOccProps noOcclusion() {
+            this.canOcclude = false;
+            return this;
+        }
+    }
+
+    public static class TestOccBlock {
+        public final TestOccProps props;
+        public TestOccBlock(TestOccProps props) {
+            this.props = props;
+        }
+    }
+
+    public interface TestWch {}
+
+    public static class TestState {}
+    public static class TestPos {}
+    public static class TestGetter {}
+    public static class TestAccessor {}
+    public static class TestLevel {}
+    public static class TestServerLevel {}
+    public static class TestColCtx {}
+    public static class TestShape {}
+    public static class TestStateBuilder {}
+    public static class TestPlaceCtx {}
+    public static class TestFluidState {}
+    public static class TestContainer {}
+    public static class TestDir {}
+    public static class TestPlayer {}
+    public static class TestLiving {}
+    public static class TestStack {}
+    public static class TestHand {}
+    public static class TestHit {}
+    public static class TestResult {}
+
+    private static void testProxyBlockNoOcclusion() throws Exception {
+        ProxyBlockFactory.resetRuntimeStateForTest();
+        try {
+            check(ProxyBlockFactory.isNonOccludingBlockId("refinedstorage:disk_drive"), "disk_drive non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("refinedstorage:cyan_cable"), "cable non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("refinedstorage:importer"), "importer non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("refinedstorage:exporter"), "exporter non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("refinedstorage:external_storage"), "external_storage non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("enderio:fluid_tank"), "fluid_tank non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("enderio:basic_capacitor_bank"), "capacitor_bank non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("mekanism:basic_energy_cube"), "energy_cube non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("mekanismgenerators:wind_generator"), "wind_generator non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("laserio:laser_node"), "laser_node non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("laserio:laser_connector"), "laser_connector non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("enderio:conduit_bundle"), "conduit non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("enderio:clear_glass"), "glass non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("enderio:fused_quartz"), "quartz non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("enderio:dark_steel_bars"), "bars non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("mekanism:basic_mechanical_pipe"), "pipe non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("mekanism:basic_pressurized_tube"), "tube non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("mekanism:basic_logistical_transporter"), "transporter non-occluding");
+            check(ProxyBlockFactory.isNonOccludingBlockId("mekanismgenerators:solar_generator"), "solar non-occluding");
+            check(!ProxyBlockFactory.isNonOccludingBlockId("enderio:dark_steel_block"), "solid alloy block stays occluding");
+
+            // Even when BLK_OPAQUE is set, disk_drive / sub-box / cutout / custom loader disable occlusion.
+            int opaque = ProxyBlockFactory.BLK_OPAQUE | ProxyBlockFactory.BLK_REQUIRES_TOOL;
+            check(ProxyBlockFactory.requiresNoOcclusion(opaque, ProxyBlockFactory.RENDER_SOLID, "refinedstorage:disk_drive", false, false), "opaque disk_drive requires noOcclusion");
+            check(ProxyBlockFactory.requiresNoOcclusion(opaque, ProxyBlockFactory.RENDER_CUTOUT, "mymod:solid", false, false), "cutout requires noOcclusion");
+            check(ProxyBlockFactory.requiresNoOcclusion(opaque, ProxyBlockFactory.RENDER_TRANSLUCENT, "mymod:solid", false, false), "translucent requires noOcclusion");
+            check(ProxyBlockFactory.requiresNoOcclusion(opaque | ProxyBlockFactory.BLK_SUB_BOX_SHAPE, ProxyBlockFactory.RENDER_SOLID, "mymod:solid", false, false), "sub-box requires noOcclusion");
+            check(ProxyBlockFactory.requiresNoOcclusion(opaque, ProxyBlockFactory.RENDER_SOLID, "mymod:solid", true, false), "non-full shape requires noOcclusion");
+            check(ProxyBlockFactory.requiresNoOcclusion(opaque, ProxyBlockFactory.RENDER_SOLID, "mymod:solid", false, true), "custom loader requires noOcclusion");
+            check(!ProxyBlockFactory.requiresNoOcclusion(opaque, ProxyBlockFactory.RENDER_SOLID, "mymod:solid", false, false), "plain solid opaque occludes");
+
+            // Generated proxy block constructor invokes noOcclusion() on Properties before super(props).
+            ProxyBlockFactory.registerBlockState(new ProxyBlockFactory.BlockStateSpec(
+                10, 0, opaque, null, "refinedstorage:disk_drive", ProxyBlockFactory.RENDER_SOLID));
+            ProxyBlockFactory.registerBlockState(new ProxyBlockFactory.BlockStateSpec(
+                11, 0, opaque, null, "enderio:dark_steel_block", ProxyBlockFactory.RENDER_SOLID));
+            ProxyBlockFactory.registerCustomLoaderBlock(12);
+            ProxyBlockFactory.registerBlockState(new ProxyBlockFactory.BlockStateSpec(
+                12, 0, opaque, null, "mymod:custom_cube", ProxyBlockFactory.RENDER_SOLID));
+
+            ProxyBlockFactory.BlockSymbols syms = ProxyBlockFactory.BlockSymbols.forVersion(HostAbi.MC_26_1_2, null).toBuilder()
+                .block(TestOccBlock.class.getName())
+                .blockProperties(TestOccProps.class.getName())
+                .blockState(TestState.class.getName())
+                .blockPos(TestPos.class.getName())
+                .blockGetter(TestGetter.class.getName())
+                .levelAccessor(TestAccessor.class.getName())
+                .level(TestLevel.class.getName())
+                .serverLevel(TestServerLevel.class.getName())
+                .collisionContext(TestColCtx.class.getName())
+                .voxelShape(TestShape.class.getName())
+                .stateBuilder(TestStateBuilder.class.getName())
+                .blockPlaceContext(TestPlaceCtx.class.getName())
+                .fluidState(TestFluidState.class.getName())
+                .worldlyContainer(TestContainer.class.getName())
+                .worldlyContainerHolder(TestWch.class.getName())
+                .direction(TestDir.class.getName())
+                .player(TestPlayer.class.getName())
+                .livingEntity(TestLiving.class.getName())
+                .itemStack(TestStack.class.getName())
+                .interactionHand(TestHand.class.getName())
+                .blockHitResult(TestHit.class.getName())
+                .interactionResult(TestResult.class.getName())
+                .itemInteractionResult(TestResult.class.getName())
+                .mNoOcclusion("noOcclusion")
+                .build();
+            byte[] clsBytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_26_1_2)
+                .className("com/marrow/generated/VptOccBlock_26")
+                .symbols(syms)
+                .build());
+            Class<?> blkCls = ProxyBlockFactory.defineClass(
+                VirtualPackV2Test.class.getClassLoader(), "com.marrow.generated.VptOccBlock_26", clsBytes);
+
+            TestOccProps pDrive = new TestOccProps();
+            TestOccBlock bDrive = (TestOccBlock) blkCls.getConstructor(TestOccProps.class, int.class).newInstance(pDrive, Integer.valueOf(10));
+            check(!bDrive.props.canOcclude, "disk_drive ctor invoked noOcclusion()");
+
+            TestOccProps pSolid = new TestOccProps();
+            TestOccBlock bSolid = (TestOccBlock) blkCls.getConstructor(TestOccProps.class, int.class).newInstance(pSolid, Integer.valueOf(11));
+            check(bSolid.props.canOcclude, "solid dark_steel_block ctor kept canOcclude=true");
+
+            TestOccProps pCustom = new TestOccProps();
+            TestOccBlock bCustom = (TestOccBlock) blkCls.getConstructor(TestOccProps.class, int.class).newInstance(pCustom, Integer.valueOf(12));
+            check(!bCustom.props.canOcclude, "custom-loader block ctor invoked noOcclusion()");
+        } finally {
+            ProxyBlockFactory.resetRuntimeStateForTest();
+        }
     }
 
     private static void testChunkIngestHeaderAndLayout(NativeBackend backend) {

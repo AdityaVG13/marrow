@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
@@ -76,6 +77,11 @@ public final class ProxyBlockFactory {
     public static final int BLK_SUB_BOX_SHAPE = 1 << 5;
     public static final int BLK_EMITS_REDSTONE = 1 << 6;
 
+    // BlockDef.render_layer (packages/game/content/defs.blood)
+    public static final int RENDER_SOLID = 0;
+    public static final int RENDER_CUTOUT = 1;
+    public static final int RENDER_TRANSLUCENT = 2;
+
     // BlockDef.state_bits (packages/game/content/defs.blood)
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;
@@ -131,6 +137,17 @@ public final class ProxyBlockFactory {
             new ConcurrentHashMap<Integer, BlockStateSpec>();
     private static final ConcurrentHashMap<Integer, Boolean> ANALOG_SIGNALS =
             new ConcurrentHashMap<Integer, Boolean>();
+    private static final ConcurrentHashMap<Integer, Boolean> CUSTOM_LOADER_BLOCKS =
+            new ConcurrentHashMap<Integer, Boolean>();
+    private static final Object NO_METHOD_SENTINEL = new Object();
+    private static final Map<Class<?>, ConcurrentHashMap<String, Object>> NO_OCCLUSION_METHOD_CACHE =
+            new WeakHashMap<Class<?>, ConcurrentHashMap<String, Object>>();
+    private static final String[] NON_OCCLUDING_ID_TOKENS = {
+        "disk_drive", "cable", "importer", "exporter", "external_storage",
+        "fluid_tank", "capacitor_bank", "energy_cube", "wind_generator",
+        "laser_node", "laser_connector", "conduit", "glass", "quartz",
+        "bars", "pipe", "tube", "transporter", "solar"
+    };
     // Scoped by defining parent ClassLoader with WeakReference values so generated child loaders
     // never retain their parent loader and distinct loaders never share StringRepresentable enums.
     private static final Map<ClassLoader, ConcurrentHashMap<String, WeakReference<Class<?>>>> ENUM_CACHE =
@@ -479,7 +496,16 @@ public final class ProxyBlockFactory {
         // createBlockStateDefinition sees the real defId without requiring beginBlockInit().
         CodeBuilder8 ctor = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + propD + "I)V");
         ctor.aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
-                .aload(0).aload(1).invokespecial(s.block, "<init>", "(" + propD + ")V")
+                .aload(0).aload(1).iload(2);
+        if (s.mNoOcclusion != null) {
+            ctor.ldcString(s.mNoOcclusion);
+        } else {
+            ctor.aconstNull();
+        }
+        ctor.invokestatic(INTERNAL_FACTORY, "applyNoOcclusion",
+                        "(Ljava/lang/Object;ILjava/lang/String;)Ljava/lang/Object;")
+                .checkcast(s.blockProperties)
+                .invokespecial(s.block, "<init>", "(" + propD + ")V")
                 .vreturn().finish();
 
         // protected void createBlockStateDefinition(StateDefinition$Builder)
@@ -726,7 +752,9 @@ public final class ProxyBlockFactory {
         // marrowOpaque value via isOpaqueCube() when caching opaque and lightOpacity (aji.r).
         cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + matD + "IZI)V")
                 .aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
-                .aload(0).iload(3).putfield(self, "marrowOpaque", "Z")
+                .aload(0).iload(2).iload(3)
+                .invokestatic(INTERNAL_FACTORY, "resolveOpaque17", "(IZ)Z")
+                .putfield(self, "marrowOpaque", "Z")
                 .aload(0).iload(4).putfield(self, "marrowRenderPass", "I")
                 .aload(0).aload(1).invokespecial(s.block, "<init>", "(" + matD + ")V")
                 .vreturn().finish();
@@ -938,8 +966,19 @@ public final class ProxyBlockFactory {
         int blockCount = (int) blkCnt;
         int[] blockStateBits = new int[blockCount];
         int[] blockFlags = new int[blockCount];
+        String[] blockIds = new String[blockCount];
+        int[] blockRenderLayers = new int[blockCount];
         for (int bi = 0; bi < blockCount; bi++) {
             int at = (int) blkOff + bi * STRIDE_BLOCK;
+            int nameOff = le32(raw, at + 8);
+            int nameLen = le32(raw, at + 12);
+            if (nameLen > 0 && nameOff >= 0 && nameOff <= pl && nameLen <= pl - nameOff
+                    && isValidUtf8(raw, po + nameOff, nameLen)) {
+                blockIds[bi] = new String(raw, po + nameOff, nameLen, StandardCharsets.UTF_8);
+            } else {
+                blockIds[bi] = "";
+            }
+            blockRenderLayers[bi] = raw[at + 26] & 0xFF;
             blockStateBits[bi] = le16u(raw, at + 30);
             blockFlags[bi] = le32(raw, at + 32);
         }
@@ -1026,7 +1065,7 @@ public final class ProxyBlockFactory {
             }
         }
 
-        return new StatePropTable(props, blockStateBits, blockFlags, blockProps);
+        return new StatePropTable(props, blockStateBits, blockFlags, blockIds, blockRenderLayers, blockProps);
     }
 
     // -----------------------------------------------------------------------
@@ -1061,18 +1100,146 @@ public final class ProxyBlockFactory {
         return BLOCK_STATES.get(Integer.valueOf(defId));
     }
 
-    /** Parses and registers every block's state bits, flags, and {@code MBSP} properties from {@code mcntRaw}. */
+    /** Parses and registers every block's state bits, flags, ID, render layer, and {@code MBSP} properties from {@code mcntRaw}. */
     public static StatePropTable registerStatePropsFromMcnt(byte[] mcntRaw) {
         StatePropTable table = parseStatePropsFromMcnt(mcntRaw);
         for (int bi = 0; bi < table.blockCount(); bi++) {
             int sb = table.blockStateBits(bi);
             int fl = table.blockFlags(bi);
+            String id = table.blockId(bi);
+            int rl = table.blockRenderLayer(bi);
             StatePropDef[] props = table.propertiesForBlock(bi);
-            if (sb != 0 || fl != 0 || props.length > 0) {
-                registerBlockState(new BlockStateSpec(bi, sb, fl, props));
+            if (sb != 0 || fl != 0 || props.length > 0 || !id.isEmpty() || rl != RENDER_SOLID) {
+                registerBlockState(new BlockStateSpec(bi, sb, fl, props, id, rl));
             }
         }
         return table;
+    }
+
+    /** Marks {@code defId} as backed by a custom model loader so {@code noOcclusion()} is enforced. */
+    public static void registerCustomLoaderBlock(int defId) {
+        CUSTOM_LOADER_BLOCKS.put(Integer.valueOf(defId), Boolean.TRUE);
+    }
+
+    /**
+     * Returns {@code true} when {@code blockId} matches a known non-occluding block family
+     * (such as {@code disk_drive}, {@code cable}, {@code fluid_tank}, {@code capacitor_bank},
+     * {@code energy_cube}, {@code wind_generator}, {@code conduit}, {@code glass}, or {@code bars}).
+     */
+    public static boolean isNonOccludingBlockId(String blockId) {
+        if (blockId == null || blockId.isEmpty()) {
+            return false;
+        }
+        int col = blockId.indexOf(':');
+        String path = (col >= 0 ? blockId.substring(col + 1) : blockId).toLowerCase(Locale.ROOT);
+        for (int i = 0; i < NON_OCCLUDING_ID_TOKENS.length; i++) {
+            if (path.contains(NON_OCCLUDING_ID_TOKENS[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when a block definition must disable occlusion ({@code noOcclusion()})
+     * to prevent culling adjacent faces and causing X-ray holes.
+     */
+    public static boolean requiresNoOcclusion(
+            int flags, int renderLayer, String blockId, boolean nonFullShape, boolean customLoader) {
+        return (flags & BLK_OPAQUE) == 0
+                || (flags & BLK_SUB_BOX_SHAPE) != 0
+                || renderLayer == RENDER_CUTOUT
+                || renderLayer == RENDER_TRANSLUCENT
+                || nonFullShape
+                || customLoader
+                || isNonOccludingBlockId(blockId);
+    }
+
+    /**
+     * Returns {@code true} when the registered metadata or {@code MSH2} shape for {@code defId}
+     * requires {@code BlockBehaviour.Properties.noOcclusion()}.
+     */
+    public static boolean requiresNoOcclusion(int defId) {
+        Integer key = Integer.valueOf(defId);
+        boolean customLoader = CUSTOM_LOADER_BLOCKS.containsKey(key);
+        Msh2ShapeReader sr = shapeReader;
+        boolean hasMsh2 = sr != null && sr.hasShape(defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE);
+        BlockStateSpec spec = BLOCK_STATES.get(key);
+        if (spec != null) {
+            return requiresNoOcclusion(spec.flags, spec.renderLayer, spec.blockId, hasMsh2, customLoader);
+        }
+        return customLoader || hasMsh2;
+    }
+
+    /**
+     * Called from generated modern proxy block constructors immediately before {@code super(props)}.
+     * Invokes the mapped {@code BlockBehaviour.Properties.noOcclusion()} method when {@code defId}
+     * requires non-occluding rendering, returning {@code props} (or its returned instance).
+     */
+    public static Object applyNoOcclusion(Object props, int defId, String methodName) {
+        if (props == null || methodName == null || methodName.isEmpty() || !requiresNoOcclusion(defId)) {
+            return props;
+        }
+        Method m = resolveNoOcclusionMethod(props.getClass(), methodName);
+        if (m == null) {
+            return props;
+        }
+        try {
+            Object updated = m.invoke(props);
+            return updated != null ? updated : props;
+        } catch (ReflectiveOperationException e) {
+            logWarn("applyNoOcclusion(" + methodName + ")", e);
+            return props;
+        }
+    }
+
+    /**
+     * Called from generated 1.7.10 proxy block constructors to clear {@code isOpaqueCube()} for
+     * blocks whose registered metadata marks them non-occluding.
+     */
+    public static boolean resolveOpaque17(int defId, boolean requestedOpaque) {
+        if (!requestedOpaque) {
+            return false;
+        }
+        Integer key = Integer.valueOf(defId);
+        if (CUSTOM_LOADER_BLOCKS.containsKey(key)) {
+            return false;
+        }
+        BlockStateSpec spec = BLOCK_STATES.get(key);
+        if (spec != null && ((spec.flags & BLK_SUB_BOX_SHAPE) != 0
+                || spec.renderLayer == RENDER_CUTOUT
+                || spec.renderLayer == RENDER_TRANSLUCENT
+                || isNonOccludingBlockId(spec.blockId))) {
+            return false;
+        }
+        return true;
+    }
+
+    private static Method resolveNoOcclusionMethod(Class<?> cls, String methodName) {
+        ConcurrentHashMap<String, Object> byName;
+        synchronized (NO_OCCLUSION_METHOD_CACHE) {
+            byName = NO_OCCLUSION_METHOD_CACHE.get(cls);
+            if (byName == null) {
+                byName = new ConcurrentHashMap<String, Object>();
+                NO_OCCLUSION_METHOD_CACHE.put(cls, byName);
+            }
+        }
+        Object cached = byName.get(methodName);
+        if (cached != null) {
+            return cached == NO_METHOD_SENTINEL ? null : (Method) cached;
+        }
+        Method found = null;
+        try {
+            Method candidate = cls.getMethod(methodName);
+            Class<?> rt = candidate.getReturnType();
+            if (rt == void.class || rt.isAssignableFrom(cls) || cls.isAssignableFrom(rt)) {
+                found = candidate;
+            }
+        } catch (NoSuchMethodException e) {
+            found = null;
+        }
+        byName.put(methodName, found != null ? found : NO_METHOD_SENTINEL);
+        return found;
     }
 
     /** Enables or disables redstone comparator output reporting for {@code defId}. */
@@ -1148,6 +1315,10 @@ public final class ProxyBlockFactory {
         PENDING_DEF_ID.remove();
         BLOCK_STATES.clear();
         ANALOG_SIGNALS.clear();
+        CUSTOM_LOADER_BLOCKS.clear();
+        synchronized (NO_OCCLUSION_METHOD_CACHE) {
+            NO_OCCLUSION_METHOD_CACHE.clear();
+        }
         synchronized (ENUM_CACHE) {
             ENUM_CACHE.clear();
         }
@@ -2664,16 +2835,22 @@ public final class ProxyBlockFactory {
         private final StatePropDef[] properties;
         private final int[] blockStateBits;
         private final int[] blockFlags;
+        private final String[] blockIds;
+        private final int[] blockRenderLayers;
         private final Map<Integer, StatePropDef[]> blockProps;
 
         StatePropTable(
                 StatePropDef[] properties,
                 int[] blockStateBits,
                 int[] blockFlags,
+                String[] blockIds,
+                int[] blockRenderLayers,
                 Map<Integer, StatePropDef[]> blockProps) {
             this.properties = properties;
             this.blockStateBits = blockStateBits;
             this.blockFlags = blockFlags;
+            this.blockIds = blockIds;
+            this.blockRenderLayers = blockRenderLayers;
             this.blockProps = blockProps;
         }
 
@@ -2697,6 +2874,14 @@ public final class ProxyBlockFactory {
             return blockFlags[blockIdx];
         }
 
+        public String blockId(int blockIdx) {
+            return blockIds[blockIdx];
+        }
+
+        public int blockRenderLayer(int blockIdx) {
+            return blockRenderLayers[blockIdx];
+        }
+
         public int linkedBlockCount() {
             return blockProps.size();
         }
@@ -2707,18 +2892,27 @@ public final class ProxyBlockFactory {
         }
     }
 
-    /** Registered state bits, flags, and linked {@code MBSP} properties for one block {@code defId}. */
+    /** Registered state bits, flags, ID, render layer, and linked {@code MBSP} properties for one block {@code defId}. */
     public static final class BlockStateSpec {
         public final int defId;
         public final int stateBits;
         public final int flags;
         public final StatePropDef[] props;
+        public final String blockId;
+        public final int renderLayer;
 
         public BlockStateSpec(int defId, int stateBits, int flags, StatePropDef[] props) {
+            this(defId, stateBits, flags, props, "", RENDER_SOLID);
+        }
+
+        public BlockStateSpec(
+                int defId, int stateBits, int flags, StatePropDef[] props, String blockId, int renderLayer) {
             this.defId = defId;
             this.stateBits = stateBits;
             this.flags = flags;
             this.props = props == null ? EMPTY_PROPS : props.clone();
+            this.blockId = blockId != null ? blockId : "";
+            this.renderLayer = renderLayer;
         }
 
         /** Returns true when this block should carry {@code SimpleWaterloggedBlock} and {@code getFluidState}. */
@@ -2845,6 +3039,7 @@ public final class ProxyBlockFactory {
         public final String mSetPlacedBy;
         public final String mOnRemove;
         public final String mStateGetBlock;
+        public final String mNoOcclusion;
 
         // 1.7.10 method names
         public final String mOpaque17;
@@ -2920,6 +3115,7 @@ public final class ProxyBlockFactory {
             this.mSetPlacedBy = b.mSetPlacedBy;
             this.mOnRemove = b.mOnRemove;
             this.mStateGetBlock = b.mStateGetBlock;
+            this.mNoOcclusion = b.mNoOcclusion;
             this.mOpaque17 = b.mOpaque17;
             this.mNormal17 = b.mNormal17;
             this.mRenderPass17 = b.mRenderPass17;
@@ -3093,6 +3289,9 @@ public final class ProxyBlockFactory {
             b.mStateGetBlock = symMethod(st, mBh + "$BlockStateBase", "getBlock",
                     "()Lnet/minecraft/world/level/block/Block;",
                     is121 ? "b" : "getBlock");
+            b.mNoOcclusion = symMethod(st, mBh + "$Properties", "noOcclusion",
+                    "()L" + mBh + "$Properties;",
+                    is121 ? null : "noOcclusion");
             return new BlockSymbols(b);
         }
 
@@ -3116,6 +3315,7 @@ public final class ProxyBlockFactory {
             b.mGetAnalogOutput = mGetAnalogOutput; b.mGetFluidState = mGetFluidState;
             b.mUseItemOn = mUseItemOn; b.mUseWithoutItem = mUseWithoutItem;
             b.mSetPlacedBy = mSetPlacedBy; b.mOnRemove = mOnRemove; b.mStateGetBlock = mStateGetBlock;
+            b.mNoOcclusion = mNoOcclusion;
             b.mOpaque17 = mOpaque17; b.mNormal17 = mNormal17; b.mRenderPass17 = mRenderPass17;
             b.mCreateTile17 = mCreateTile17; b.mOnBlockPlaced17 = mOnBlockPlaced17;
             b.mSetBounds17 = mSetBounds17; b.mGetCollision17 = mGetCollision17;
@@ -3139,7 +3339,7 @@ public final class ProxyBlockFactory {
             String material17, world17, blockAccess17, aabb17, tileEntity17, tileEntityProvider17, sidedInventory17;
             String mCreateStateDef, mGetStateForPlacement, mGetShape, mGetCollisionShape;
             String mGetContainer, mHasAnalogOutput, mGetAnalogOutput, mGetFluidState;
-            String mUseItemOn, mUseWithoutItem, mSetPlacedBy, mOnRemove, mStateGetBlock;
+            String mUseItemOn, mUseWithoutItem, mSetPlacedBy, mOnRemove, mStateGetBlock, mNoOcclusion;
             String mOpaque17, mNormal17, mRenderPass17, mCreateTile17, mOnBlockPlaced17;
             String mSetBounds17, mGetCollision17, mOnActivated17, mOnAdded17, mBreakBlock17;
             String mTileUpdate17, mSidedSlots17, mSidedCanInsert17, mSidedCanExtract17;
@@ -3191,6 +3391,7 @@ public final class ProxyBlockFactory {
             public Builder mSetPlacedBy(String v) { this.mSetPlacedBy = v; return this; }
             public Builder mOnRemove(String v) { this.mOnRemove = v; return this; }
             public Builder mStateGetBlock(String v) { this.mStateGetBlock = v; return this; }
+            public Builder mNoOcclusion(String v) { this.mNoOcclusion = v; return this; }
 
             public BlockSymbols build() {
                 return new BlockSymbols(this);
