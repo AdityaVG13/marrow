@@ -1763,6 +1763,9 @@ priv fn svc_validate_call(
 }
 
 priv fn svc_reply_bytes(out_ptr: u64, out_cap: u32, data: [u8]) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
     if out_cap.to_u64() < data.len() {
         return abi_vtable.SVC_ERR_TOO_SMALL
     }
@@ -1817,6 +1820,129 @@ priv fn svc_reply_f32_pair(out_ptr: u64, out_cap: u32, a: f32, b: f32) -> i32 ne
     let buf: [u8; 8] = [0u8; 8]
     let _ok: bool = marrow.encode_f32_pair(mut buf, a, b)
     svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+// Writes `tag` + `u32_le(payload.len())` + `payload` directly into `out_ptr` without allocating.
+// Matches `marrow.encode_opt_str_resp(.Some(...))` (with `tag = 1`) and `marrow.encode_input_result`
+// (with `tag = flags`) byte-for-byte. Writes nothing when `out_cap` is too small.
+@budget(max_heap_allocs: 0)
+priv fn svc_reply_tagged_bytes(out_ptr: u64, out_cap: u32, tag: u8, payload: [u8]) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let max_payload: u64 = std.i32.MAX.to_u64() - 5u64
+    if payload.len() > max_payload {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let need: u64 = 5u64 + payload.len()
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr > std.u64.MAX - need {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 5] = [0u8; 5]
+    hdr[0u64] = tag
+    wire.put_u32_le(mut hdr, 1u64, payload.len().to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if payload.len() > 0u64 {
+        sys.SysC.msys_mem_write(out_ptr + 5u64, payload)
+    }
+    need.to_i32()
+}
+
+// Writes `1` + `ItemView` directly into `out_ptr` without allocating or cloning `item.id`.
+// Matches `marrow.encode_opt_item_view_resp(.Some(item))` byte-for-byte.
+@budget(max_heap_allocs: 0)
+priv fn svc_reply_some_item_view(out_ptr: u64, out_cap: u32, item: marrow.ItemView) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let id_raw: [u8] = item.id
+    let fixed_bytes: u64 = 47u64
+    let max_id: u64 = std.i32.MAX.to_u64() - fixed_bytes
+    if id_raw.len() > max_id {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let need: u64 = fixed_bytes + id_raw.len()
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr > std.u64.MAX - need {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let tail_off: u64 = 5u64 + id_raw.len()
+    let hdr: [u8; 5] = [0u8; 5]
+    hdr[0u64] = 1u8
+    wire.put_u32_le(mut hdr, 1u64, id_raw.len().to_u32())
+    let tail: [u8; 42] = [0u8; 42]
+    wire.put_u64_le(mut tail, 0u64, item.nbt_hash)
+    wire.put_u32_le(mut tail, 8u64, item.count)
+    wire.put_u32_le(mut tail, 12u64, item.max_damage)
+    wire.put_u32_le(mut tail, 16u64, item.damage)
+    wire.put_f32_le(mut tail, 20u64, item.cooldown01)
+    tail[24u64] = if item.glint { 1u8 } else { 0u8 }
+    tail[25u64] = if item.is_fluid { 1u8 } else { 0u8 }
+    wire.put_u64_le(mut tail, 26u64, item.key)
+    wire.put_i64_le(mut tail, 34u64, item.count_i64)
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if id_raw.len() > 0u64 {
+        sys.SysC.msys_mem_write(out_ptr + 5u64, id_raw)
+    }
+    sys.SysC.msys_mem_write(out_ptr + tail_off, tail)
+    need.to_i32()
+}
+
+// Validates a length-prefixed UTF-8 `(key, fallback)` request matching `marrow.decode_str_pair_req`
+// and returns `key`'s `(start, end)` byte range inside `src` without allocating.
+@budget(max_heap_allocs: 0)
+priv fn svc_decode_str_pair_key_span(src: [u8]) -> Option<(u64, u64)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(key_n) = r.read_u32_le() else { return .None }
+    let key_len: u64 = key_n.to_u64()
+    let .Some(key_raw) = r.take(key_len) else { return .None }
+    if !std.bytes.is_valid_utf8(key_raw) {
+        return .None
+    }
+    let .Some(fb_n) = r.read_u32_le() else { return .None }
+    let .Some(fb_raw) = r.take(fb_n.to_u64()) else { return .None }
+    if !std.bytes.is_valid_utf8(fb_raw) {
+        return .None
+    }
+    .Some((4u64, 4u64 + key_len))
+}
+
+// Probes `cfg` by borrowed UTF-8 bytes without copying key or value, matching `std.Map`'s `str` hash.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn svc_config_find_idx(cfg: Map<str, str>, key_raw: [u8]) -> Option<u64> {
+    try {
+        .Some(cfg.find(key_raw.hash(), |k: str| -> bool { std.bytes.eq(k, key_raw) })?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+// Dispatches `OP_CORE_CFG_GET_STR` and `OP_SAVE_CFG_GET` without copying key, fallback, value, or reply.
+@budget(max_heap_allocs: 0)
+priv fn svc_dispatch_cfg_get(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let .Some((key_start, key_end)) = svc_decode_str_pair_key_span(in_bytes) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let key_raw: [u8] = in_bytes[key_start..key_end]
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let rc: i32 = match svc_config_find_idx(b.config, key_raw) {
+        .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+        .Some(idx) => {
+            let vals: [str] = b.config.values_view()
+            svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, vals[idx])
+        },
+    }
+    std.hot.box_put<HostBridge>(bh, move b)
+    rc
 }
 
 priv fn svc_take_str(mut r: prim.ByteReader) -> Option<str> {
@@ -1939,6 +2065,44 @@ priv fn svc_reply_u32_slice(out_ptr: u64, out_cap: u32, vals: [u32], count: u64)
             }
             let bytes_n: u64 = batch * 4u64
             sys.SysC.msys_mem_write(out_ptr + 4u64 + i * 4u64, chunk[0u64..bytes_n])
+            i += batch
+        }
+    }
+    need.to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_reply_entity_id_slice(out_ptr: u64, out_cap: u32, vals: [ai.EntityId], count: u64) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let max_count: u64 = (std.i32.MAX.to_u64() - 4u64) / 8u64
+    if count > max_count || count > vals.len() {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let need: u64 = 4u64 + count * 8u64
+    if out_cap.to_u64() < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr > std.u64.MAX - need {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut hdr, 0u64, count.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if count > 0u64 {
+        let chunk: [u8; 256] = [0u8; 256]
+        let i: u64 = 0u64
+        while i < count {
+            let rem: u64 = count - i
+            let batch: u64 = if rem < 32u64 { rem } else { 32u64 }
+            let j: u64 = 0u64
+            while j < batch {
+                wire.put_u64_le(mut chunk, j * 8u64, vals[i + j].bits)
+                j += 1u64
+            }
+            let bytes_n: u64 = batch * 8u64
+            sys.SysC.msys_mem_write(out_ptr + 4u64 + i * 8u64, chunk[0u64..bytes_n])
             i += batch
         }
     }
@@ -2180,14 +2344,7 @@ priv fn svc_dispatch_core(
         std.hot.box_put<HostBridge>(bh, move b)
         svc_reply_u64(out_ptr, out_cap, seed)
     } else if op == marrow.OP_CORE_CFG_GET_STR {
-        let .Some((key, _default_val)) = marrow.decode_str_pair_req(in_bytes) else {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let found: Option<str> = b.config.lookup(key)
-        std.hot.box_put<HostBridge>(bh, move b)
-        let resp: Vec<u8> = marrow.encode_opt_str_resp(found)
-        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+        svc_dispatch_cfg_get(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_CORE_STATE_HANDLE_GET {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
@@ -2303,10 +2460,9 @@ priv fn svc_dispatch_core(
             std.hot.box_put<HostBridge>(bh, move b)
             svc_reply_u8(out_ptr, out_cap, 0u8)
         } else {
-            let cmd: str = b.sim.current_command_text.clone()
+            let rc: i32 = svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, b.sim.current_command_text)
             std.hot.box_put<HostBridge>(bh, move b)
-            let resp: Vec<u8> = marrow.encode_opt_str_resp(.Some(cmd))
-            svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+            rc
         }
     } else if op == marrow.OP_CORE_CANCEL_EVENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -2433,6 +2589,11 @@ priv fn svc_dispatch_input(
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 4u64
         let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if req_cap <= 64u64 {
+            let tmp: [u32; 64] = [0u32; 64]
+            let n_u32: u32 = provide { RuntimeHost(bh) } { marrow.Host.chars(mut tmp[0u64..req_cap]) }
+            return svc_reply_u32_slice(out_ptr, out_cap, tmp, n_u32.to_u64())
+        }
         let tmp: Vec<u32> = Vec.filled<u32>(req_cap, 0u32)
         let n_u32: u32 = provide { RuntimeHost(bh) } { marrow.Host.chars(mut tmp.view_of_mut()) }
         svc_reply_u32_slice(out_ptr, out_cap, tmp.view_of(), n_u32.to_u64())
@@ -2849,8 +3010,14 @@ priv fn svc_dispatch_ui_bytes(
                 double_clicked: ev.hovered && ctx.mouse_double_clicked,
             }
         }
-        let resp: Vec<u8> = marrow.encode_input_result(res)
-        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+        let flags: u8 = 0u8
+        if res.changed { flags = flags | 1u8 }
+        if res.submitted { flags = flags | 2u8 }
+        if res.focused { flags = flags | 4u8 }
+        if res.hovered { flags = flags | 8u8 }
+        if res.right_clicked { flags = flags | 16u8 }
+        if res.double_clicked { flags = flags | 32u8 }
+        svc_reply_tagged_bytes(out_ptr, out_cap, flags, res.value)
     } else if op == marrow.OP_UI_SENSE {
         let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
         let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -2932,11 +3099,11 @@ priv fn svc_dispatch_ui_bytes(
         svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else if op == marrow.OP_UI_HOVERED_INGREDIENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        if ctx.hovered_item.is_none() {
-            return svc_reply_u8(out_ptr, out_cap, 0u8)
+        if ctx.hovered_item is .Some(item) {
+            svc_reply_some_item_view(out_ptr, out_cap, item)
+        } else {
+            svc_reply_u8(out_ptr, out_cap, 0u8)
         }
-        let resp: Vec<u8> = marrow.encode_opt_item_view_resp(ui.hovered_ingredient(ctx))
-        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
     } else if op == marrow.OP_UI_EXCLUSIONS {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -3359,28 +3526,29 @@ priv fn svc_dispatch_world_read(
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 8u64
         let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if req_cap <= 32u64 {
+            let tmp: [ai.EntityId; 32] = [ai.ENTITY_NULL; 32]
+            let n_u32: u32 = provide { RuntimeWorld(bh) } {
+                marrow.World.entity_query_box(dim, min_p, max_p, mut tmp[0u64..req_cap])
+            }
+            return svc_reply_entity_id_slice(out_ptr, out_cap, tmp, n_u32.to_u64())
+        }
         let tmp: Vec<ai.EntityId> = Vec.filled<ai.EntityId>(req_cap, ai.ENTITY_NULL)
         let n_u32: u32 = provide { RuntimeWorld(bh) } {
             marrow.World.entity_query_box(dim, min_p, max_p, mut tmp.view_of_mut())
         }
-        let n: u64 = n_u32.to_u64()
-        let need: u64 = 4u64 + n * 8u64
-        if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
-        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(need)
-        w.push_u32_le(n_u32)
-        let i: u64 = 0u64
-        while i < n {
-            w.push_u64_le(tmp[i].bits)
-            i += 1u64
-        }
-        let resp: Vec<u8> = w.into_vec()
-        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+        svc_reply_entity_id_slice(out_ptr, out_cap, tmp.view_of(), n_u32.to_u64())
     } else if op == marrow.OP_WR_PLAYER_LIST {
         if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some(max_u32) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let hard: u64 = (marrow.BMOD_MAX_RESP_BYTES - 4u64) / 4u64
         let req_cap: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+        if req_cap <= 64u64 {
+            let tmp: [u32; 64] = [0u32; 64]
+            let n_u32: u32 = provide { RuntimeWorld(bh) } { marrow.World.player_list(mut tmp[0u64..req_cap]) }
+            return svc_reply_u32_slice(out_ptr, out_cap, tmp, n_u32.to_u64())
+        }
         let tmp: Vec<u32> = Vec.filled<u32>(req_cap, 0u32)
         let n_u32: u32 = provide { RuntimeWorld(bh) } { marrow.World.player_list(mut tmp.view_of_mut()) }
         svc_reply_u32_slice(out_ptr, out_cap, tmp.view_of(), n_u32.to_u64())
@@ -3837,14 +4005,7 @@ priv fn svc_dispatch_save(
         std.hot.box_put<HostBridge>(bh, move b)
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_SAVE_CFG_GET {
-        let .Some((key, _fallback)) = marrow.decode_str_pair_req(in_bytes) else {
-            return abi_vtable.SVC_ERR_BAD_ARG
-        }
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        let found: Option<str> = b.config.lookup(key)
-        std.hot.box_put<HostBridge>(bh, move b)
-        let resp: Vec<u8> = marrow.encode_opt_str_resp(found)
-        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+        svc_dispatch_cfg_get(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_SAVE_CFG_SET {
         let .Some((key, val)) = marrow.decode_str_pair_req(in_bytes) else {
             return abi_vtable.SVC_ERR_BAD_ARG

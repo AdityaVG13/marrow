@@ -4225,3 +4225,361 @@ test "op_core_command_text_utf8_truncation_matrix" {
         }
     }
 }
+
+priv fn lt_assert_cfg_matches_ref(
+    svc_id: u32,
+    slot: u32,
+    op: u32,
+    key: str,
+    fallback: str,
+    expected: Option<str>,
+) needs { sys.SysC, RtC } {
+    let req: Vec<u8> = marrow.encode_str_pair_req(key, fallback)
+    let want: Vec<u8> = marrow.encode_opt_str_resp(expected)
+    let need: u64 = want.len()
+    let buf_cap: u64 = need + 16u64
+    let in_addr: u64 = RtC.mrt_alloc_zero(req.len())
+    let out_addr: u64 = RtC.mrt_alloc_zero(buf_cap)
+    defer RtC.mrt_free(in_addr)
+    defer RtC.mrt_free(out_addr)
+    sys.SysC.msys_mem_write(in_addr, req.view_of())
+
+    let sentinel: Vec<u8> = Vec.filled<u8>(buf_cap, 0xCDu8)
+    let read_back: Vec<u8> = Vec.filled<u8>(buf_cap, 0u8)
+    let caps: u64 = abi_vtable.SVC_ALL_MASK
+    let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let bh: u64 = bridge_handle()
+    let uh: u64 = ui_handle()
+
+    // Exact out_cap fit: byte-for-byte match with encode_opt_str_resp, trailing sentinels untouched.
+    sys.SysC.msys_mem_write(out_addr, sentinel.view_of())
+    let rc_exact: i32 = svc_dispatch_with_handles(svc_id, caps, flags, 0u64, slot, op, in_addr, req.len().to_u32(), out_addr, need.to_u32(), uh, bh)
+    assert rc_exact == need.to_i32()
+    sys.SysC.msys_mem_copy(out_addr, mut read_back.view_of_mut())
+    assert std.bytes.eq(read_back.view_of()[0u64..need], want.view_of())
+    let si: u64 = need
+    while si < buf_cap {
+        assert read_back[si] == 0xCDu8
+        si += 1u64
+    }
+
+    // Oversized out_cap: still returns exact `need` and leaves bytes past `need` untouched.
+    sys.SysC.msys_mem_write(out_addr, sentinel.view_of())
+    let rc_wide: i32 = svc_dispatch_with_handles(svc_id, caps, flags, 0u64, slot, op, in_addr, req.len().to_u32(), out_addr, buf_cap.to_u32(), uh, bh)
+    assert rc_wide == need.to_i32()
+    sys.SysC.msys_mem_copy(out_addr, mut read_back.view_of_mut())
+    assert std.bytes.eq(read_back.view_of()[0u64..need], want.view_of())
+    si = need
+    while si < buf_cap {
+        assert read_back[si] == 0xCDu8
+        si += 1u64
+    }
+
+    // Undersized out_cap (0, 1, needed - 1): returns SVC_ERR_TOO_SMALL and writes zero bytes.
+    let small_caps: [u64; 3] = [0u64, 1u64, need - 1u64]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let cap: u64 = small_caps[ci]
+        if cap < need {
+            sys.SysC.msys_mem_write(out_addr, sentinel.view_of())
+            let rc_sm: i32 = svc_dispatch_with_handles(svc_id, caps, flags, 0u64, slot, op, in_addr, req.len().to_u32(), out_addr, cap.to_u32(), uh, bh)
+            assert rc_sm == abi_vtable.SVC_ERR_TOO_SMALL
+            sys.SysC.msys_mem_copy(out_addr, mut read_back.view_of_mut())
+            let bi: u64 = 0u64
+            while bi < buf_cap {
+                assert read_back[bi] == 0xCDu8
+                bi += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    // Null output pointer: out_cap == 0 -> SVC_ERR_TOO_SMALL, out_cap > 0 -> SVC_ERR_BAD_ARG.
+    assert svc_dispatch_with_handles(svc_id, caps, flags, 0u64, slot, op, in_addr, req.len().to_u32(), 0u64, 0u32, uh, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+    assert svc_dispatch_with_handles(svc_id, caps, flags, 0u64, slot, op, in_addr, req.len().to_u32(), 0u64, need.to_u32(), uh, bh) == abi_vtable.SVC_ERR_BAD_ARG
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_cfg_and_getters(
+    slot: u32,
+    in_short_hit: u64,
+    in_short_hit_len: u32,
+    in_long_hit: u64,
+    in_long_hit_len: u32,
+    in_empty_hit: u64,
+    in_empty_hit_len: u32,
+    in_utf8_hit: u64,
+    in_utf8_hit_len: u32,
+    in_miss: u64,
+    in_miss_len: u32,
+    in_bad: u64,
+    in_bad_len: u32,
+    in_u32_16: u64,
+    in_box: u64,
+    out_addr: u64,
+    uh: u64,
+    bh: u64,
+) -> bool needs { sys.SysC } {
+    let caps: u64 = abi_vtable.SVC_ALL_MASK
+    let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let r_short: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_short_hit, in_short_hit_len, out_addr, 1024u32, uh, bh)
+    let r_long: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_long_hit, in_long_hit_len, out_addr, 1024u32, uh, bh)
+    let r_empty: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_empty_hit, in_empty_hit_len, out_addr, 1024u32, uh, bh)
+    let r_utf8: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_utf8_hit, in_utf8_hit_len, out_addr, 1024u32, uh, bh)
+    let r_miss: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_miss, in_miss_len, out_addr, 1024u32, uh, bh)
+    let r_small: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_long_hit, in_long_hit_len, out_addr, 604u32, uh, bh)
+    let r_null: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_short_hit, in_short_hit_len, 0u64, 64u32, uh, bh)
+    let r_bad: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_CFG_GET_STR, in_bad, in_bad_len, out_addr, 64u32, uh, bh)
+    let r_save_hit: i32 = svc_dispatch_with_handles(abi_vtable.SVC_SAVE, caps, flags, 0u64, slot, marrow.OP_SAVE_CFG_GET, in_long_hit, in_long_hit_len, out_addr, 1024u32, uh, bh)
+    let r_save_miss: i32 = svc_dispatch_with_handles(abi_vtable.SVC_SAVE, caps, flags, 0u64, slot, marrow.OP_SAVE_CFG_GET, in_miss, in_miss_len, out_addr, 1024u32, uh, bh)
+    let r_cmd: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, flags, 0u64, slot, marrow.OP_CORE_COMMAND_TEXT, 0u64, 0u32, out_addr, 1024u32, uh, bh)
+    let r_hov: i32 = svc_dispatch_with_handles(abi_vtable.SVC_UI, caps, flags, 0u64, slot, marrow.OP_UI_HOVERED_INGREDIENT, 0u64, 0u32, out_addr, 1024u32, uh, bh)
+    let r_chars: i32 = svc_dispatch_with_handles(abi_vtable.SVC_INPUT, caps, flags, 0u64, slot, marrow.OP_INPUT_TYPED_CHARS, in_u32_16, 4u32, out_addr, 1024u32, uh, bh)
+    let r_players: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_PLAYER_LIST, in_u32_16, 4u32, out_addr, 1024u32, uh, bh)
+    let r_ents: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, caps, flags, 0u64, slot, marrow.OP_WR_ENTITY_QUERY_BOX, in_box, 56u32, out_addr, 1024u32, uh, bh)
+    let r_ovf: i32 = svc_reply_tagged_bytes(std.u64.MAX - 2u64, 16u32, 1u8, "hi")
+    r_short == 9i32
+        && r_long == 605i32
+        && r_empty == 5i32
+        && r_utf8 == 16i32
+        && r_miss == 1i32
+        && r_small == abi_vtable.SVC_ERR_TOO_SMALL
+        && r_null == abi_vtable.SVC_ERR_BAD_ARG
+        && r_bad == abi_vtable.SVC_ERR_BAD_ARG
+        && r_save_hit == 605i32
+        && r_save_miss == 1i32
+        && r_cmd == 42i32
+        && r_hov == 82i32
+        && r_chars == 8i32
+        && r_players == 8i32
+        && r_ents == 12i32
+        && r_ovf == abi_vtable.SVC_ERR_BAD_ARG
+}
+
+test "svc_cfg_get_str_zero_alloc_wire_parity_and_bounds" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+            let _drop_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 4u32
+        let caps: u64 = abi_vtable.SVC_ALL_MASK
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+        RtC.mrt_slot_caps_set(slot, caps, flags)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        // Empty config map: missing key matches encode_opt_str_resp(.None).
+        let empty_b: HostBridge = HostBridge.new()
+        std.hot.box_put<HostBridge>(bh, move empty_b)
+        let empty_u: ui.UiContext = ui.UiContext.new()
+        std.hot.box_put<ui.UiContext>(uh, move empty_u)
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "absent", "fb", .None)
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "", "", .None)
+
+        // Populate keys across all std.slice.hash<u8> length buckets (0, 1, 2, 3, 4..7, 8..16, 17+, >23 B, UTF-8).
+        let long_key: str = "com.example.shader.very_long_config_key_01"
+        assert long_key.len() == 42u64
+        let long_fb: str = "fallback_value_exceeding_twenty_three_bytes"
+        assert long_fb.len() == 43u64
+        let long_val: str = lt_make_pattern_str(600u64)
+        assert long_val.len() == 600u64
+        let utf8_key: str = "cfg.caf\u{00E9}.\u{65E5}\u{672C}"
+        let utf8_val: str = "a\u{00E9}\u{26A1}\u{1F525}!"
+        let utf8_raw: [u8] = utf8_val
+        assert utf8_raw.len() == 11u64
+        let spill_key: str = lt_make_pattern_str(280u64)
+        let spill_val: str = "spilled_ok"
+        let sim_cmd: str = "/marrow reload very_long_command_text"
+        assert sim_cmd.len() == 37u64
+        let hov_id: str = "minecraft:very_long_netherite_sword"
+        assert hov_id.len() == 35u64
+        let hov_item: marrow.ItemView = marrow.ItemView {
+            id: hov_id.clone(),
+            nbt_hash: 0x0102_0304_0506_0708u64,
+            count: 17u32,
+            max_damage: 2031u32,
+            damage: 42u32,
+            cooldown01: 0.25f32,
+            glint: true,
+            is_fluid: false,
+            key: 0xDEAD_BEEF_CAFE_BABEu64,
+            count_i64: 999_000_000_001i64,
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        nb.config.insert("", "root")
+        nb.config.insert("a", "0")
+        nb.config.insert("ab", "1")
+        nb.config.insert("abc", "true")
+        nb.config.insert("flag", "false")
+        nb.config.insert("rt.empty", "")
+        nb.config.insert("rt.mode", "fast")
+        nb.config.insert("medium.length.key", "mid")
+        nb.config.insert(long_key.clone(), long_val.clone())
+        nb.config.insert(utf8_key.clone(), utf8_val.clone())
+        nb.config.insert(spill_key.clone(), spill_val.clone())
+        nb.sim.current_command_text = sim_cmd.clone()
+        nb.typed_chars.push(0x41u32)
+        let _di: u64 = svc_ensure_dim_idx(mut nb.sim, 0i32)
+        let _eid: ai.EntityId = ai.EntityWorld.spawn(mut nb.sim.entities, 1u32, 0i32, 1.0, 64.0, 1.0, 0.5f32, 1.0f32, 20.0f32)
+        let pl: marrow.SimPlayer = marrow.SimPlayer.new(9u32, 0i32, marrow.Vec3d { x: 1.0, y: 64.0, z: 1.0 }, _eid)
+        nb.sim.players.push(move pl)
+        let _drop_empty_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, move nb)
+
+        let nu: ui.UiContext = ui.UiContext.new()
+        nu.hovered_item = .Some(marrow.item_view_clone(hov_item))
+        let _drop_empty_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        std.hot.box_put<ui.UiContext>(uh, move nu)
+
+        // Byte-for-byte parity vs encode_opt_str_resp on OP_CORE_CFG_GET_STR and OP_SAVE_CFG_GET.
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "missing.key", "fb", .None)
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "", "fb", .Some("root"))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "a", "fb", .Some("0"))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "ab", "fb", .Some("1"))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "abc", "fb", .Some("true"))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "flag", "fb", .Some("false"))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "rt.empty", "fb", .Some(""))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "rt.mode", "slow", .Some("fast"))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, "medium.length.key", "fb", .Some("mid"))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, long_key, long_fb, .Some(long_val.clone()))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, utf8_key, long_fb, .Some(utf8_val.clone()))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, spill_key, "fb", .Some(spill_val))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_SAVE, slot, marrow.OP_SAVE_CFG_GET, long_key, long_fb, .Some(long_val))
+        lt_assert_cfg_matches_ref(abi_vtable.SVC_SAVE, slot, marrow.OP_SAVE_CFG_GET, "missing.save", long_fb, .None)
+
+        // Malformed request parity with marrow.decode_str_pair_req.
+        let bad_cases: Vec<Vec<u8>> = [
+            [],
+            [1u8, 0u8],
+            [4u8, 0u8, 0u8, 0u8, 65u8, 66u8],
+            [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8],
+            [1u8, 0u8, 0u8, 0u8, 0xFFu8, 0u8, 0u8, 0u8, 0u8],
+            [1u8, 0u8, 0u8, 0u8, 97u8, 1u8, 0u8, 0u8, 0u8, 0x80u8],
+            [1u8, 0u8, 0u8, 0u8, 97u8, 2u8, 0u8],
+            [1u8, 0u8, 0u8, 0u8, 97u8, 4u8, 0u8, 0u8, 0u8, 98u8],
+            [1u8, 0u8, 0u8, 0u8, 97u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        ]
+        let out_scratch: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        let bi: u64 = 0u64
+        while bi < bad_cases.len() {
+            let bad: [u8] = bad_cases[bi].view_of()
+            assert marrow.decode_str_pair_req(bad).is_none()
+            assert svc_decode_str_pair_key_span(bad).is_none()
+            assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, bad, mut out_scratch.view_of_mut()) == abi_vtable.SVC_ERR_BAD_ARG
+            assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, slot, marrow.OP_SAVE_CFG_GET, bad, mut out_scratch.view_of_mut()) == abi_vtable.SVC_ERR_BAD_ARG
+            bi += 1u64
+        }
+
+        // Trailing byte after fallback stays accepted, matching marrow.decode_str_pair_req.
+        let with_trail: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 97u8, 0u8, 0u8, 0u8, 0u8, 0x99u8]
+        assert marrow.decode_str_pair_req(with_trail.view_of()).is_some()
+        let rc_trail: i32 = lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_CFG_GET_STR, with_trail.view_of(), mut out_scratch.view_of_mut())
+        let want_a: Vec<u8> = marrow.encode_opt_str_resp(.Some("0"))
+        assert rc_trail == want_a.len().to_i32()
+        assert std.bytes.eq(out_scratch.view_of()[0u64..want_a.len()], want_a.view_of())
+
+        // OP_UI_HOVERED_INGREDIENT .Some byte-for-byte parity vs encode_opt_item_view_resp.
+        let want_hov: Vec<u8> = marrow.encode_opt_item_view_resp(.Some(marrow.item_view_clone(hov_item)))
+        let hov_out: Vec<u8> = Vec.filled<u8>(want_hov.len() + 8u64, 0xCDu8)
+        let empty_in: [u8; 0] = []
+        let rc_hov: i32 = lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_HOVERED_INGREDIENT, empty_in, mut hov_out.view_of_mut())
+        assert rc_hov == want_hov.len().to_i32()
+        assert std.bytes.eq(hov_out.view_of()[0u64..want_hov.len()], want_hov.view_of())
+        let hov_small: Vec<u8> = Vec.filled<u8>(want_hov.len() - 1u64, 0u8)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_HOVERED_INGREDIENT, empty_in, mut hov_small.view_of_mut()) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_reply_some_item_view(0u64, 128u32, hov_item) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_reply_some_item_view(std.u64.MAX - 8u64, 128u32, hov_item) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_reply_tagged_bytes(0u64, 16u32, 1u8, "x") == abi_vtable.SVC_ERR_BAD_ARG
+        let dummy_ents: [ai.EntityId; 1] = [ai.ENTITY_NULL]
+        assert svc_reply_entity_id_slice(0u64, 16u32, dummy_ents, 1u64) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_reply_entity_id_slice(4096u64, 16u32, dummy_ents, 2u64) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_reply_entity_id_slice(4096u64, 16u32, dummy_ents, std.u64.MAX) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_reply_entity_id_slice(std.u64.MAX - 4u64, 16u32, dummy_ents, 1u64) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // OP_CORE_COMMAND_TEXT sim (frame_addr == 0) non-empty parity vs encode_opt_str_resp.
+        let want_cmd: Vec<u8> = marrow.encode_opt_str_resp(.Some(sim_cmd))
+        let cmd_out: Vec<u8> = Vec.filled<u8>(want_cmd.len() + 4u64, 0xCDu8)
+        let rc_cmd: i32 = lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_COMMAND_TEXT, empty_in, mut cmd_out.view_of_mut())
+        assert rc_cmd == want_cmd.len().to_i32()
+        assert std.bytes.eq(cmd_out.view_of()[0u64..want_cmd.len()], want_cmd.view_of())
+        let cmd_small: Vec<u8> = Vec.filled<u8>(want_cmd.len() - 1u64, 0u8)
+        assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_COMMAND_TEXT, empty_in, mut cmd_small.view_of_mut()) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // @budget(max_heap_allocs: 0) end-to-end dispatch across hit, miss, >23 B keys, >256 B value, and small getters.
+        let r_short_v: Vec<u8> = marrow.encode_str_pair_req("rt.mode", "slow")
+        let r_long_v: Vec<u8> = marrow.encode_str_pair_req(long_key, long_fb)
+        let r_empty_v: Vec<u8> = marrow.encode_str_pair_req("rt.empty", long_fb)
+        let r_utf8_v: Vec<u8> = marrow.encode_str_pair_req(utf8_key, long_fb)
+        let r_miss_v: Vec<u8> = marrow.encode_str_pair_req("com.example.missing_long_config_key_99", long_fb)
+        let r_bad_v: [u8; 9] = [1u8, 0u8, 0u8, 0u8, 0xFFu8, 0u8, 0u8, 0u8, 0u8]
+        let b_u32_16: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut b_u32_16, 0u64, 16u32)
+        let b_box: [u8; 56] = [0u8; 56]
+        wire.put_i32_le(mut b_box, 0u64, 0i32)
+        wire.put_f64_le(mut b_box, 4u64, -10.0f64)
+        wire.put_f64_le(mut b_box, 12u64, 0.0f64)
+        wire.put_f64_le(mut b_box, 20u64, -10.0f64)
+        wire.put_f64_le(mut b_box, 28u64, 10.0f64)
+        wire.put_f64_le(mut b_box, 36u64, 128.0f64)
+        wire.put_f64_le(mut b_box, 44u64, 10.0f64)
+        wire.put_u32_le(mut b_box, 52u64, 16u32)
+
+        let p_short: u64 = RtC.mrt_alloc_zero(r_short_v.len())
+        let p_long: u64 = RtC.mrt_alloc_zero(r_long_v.len())
+        let p_empty: u64 = RtC.mrt_alloc_zero(r_empty_v.len())
+        let p_utf8: u64 = RtC.mrt_alloc_zero(r_utf8_v.len())
+        let p_miss: u64 = RtC.mrt_alloc_zero(r_miss_v.len())
+        let p_bad: u64 = RtC.mrt_alloc_zero(9u64)
+        let p_u32: u64 = RtC.mrt_alloc_zero(4u64)
+        let p_box: u64 = RtC.mrt_alloc_zero(56u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(1024u64)
+        defer RtC.mrt_free(p_short)
+        defer RtC.mrt_free(p_long)
+        defer RtC.mrt_free(p_empty)
+        defer RtC.mrt_free(p_utf8)
+        defer RtC.mrt_free(p_miss)
+        defer RtC.mrt_free(p_bad)
+        defer RtC.mrt_free(p_u32)
+        defer RtC.mrt_free(p_box)
+        defer RtC.mrt_free(p_out)
+
+        sys.SysC.msys_mem_write(p_short, r_short_v.view_of())
+        sys.SysC.msys_mem_write(p_long, r_long_v.view_of())
+        sys.SysC.msys_mem_write(p_empty, r_empty_v.view_of())
+        sys.SysC.msys_mem_write(p_utf8, r_utf8_v.view_of())
+        sys.SysC.msys_mem_write(p_miss, r_miss_v.view_of())
+        sys.SysC.msys_mem_write(p_bad, r_bad_v)
+        sys.SysC.msys_mem_write(p_u32, b_u32_16)
+        sys.SysC.msys_mem_write(p_box, b_box)
+
+        assert lt_zero_alloc_cfg_and_getters(
+            slot,
+            p_short,
+            r_short_v.len().to_u32(),
+            p_long,
+            r_long_v.len().to_u32(),
+            p_empty,
+            r_empty_v.len().to_u32(),
+            p_utf8,
+            r_utf8_v.len().to_u32(),
+            p_miss,
+            r_miss_v.len().to_u32(),
+            p_bad,
+            9u32,
+            p_u32,
+            p_box,
+            p_out,
+            uh,
+            bh,
+        )
+    }
+}
