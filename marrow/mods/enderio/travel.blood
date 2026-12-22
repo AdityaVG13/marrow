@@ -1,0 +1,541 @@
+namespace enderio
+
+// Clean-room Travel Anchors and Staff of Travelling targeting, blink clamping,
+// energy-cost evaluation, and `save.BlobFrame` persistence (inspired by
+// `Team-EnderIO/EnderIO`, Unlicense / CC0 1.0).
+
+/// Maximum UTF-8 byte length accepted for a `TravelAnchor.label` when serialized.
+pub const TRAVEL_MAX_LABEL_BYTES: u64 = 128u64
+
+/// Maximum anchor count accepted by `decode_travel_anchors_blob`.
+pub const TRAVEL_MAX_ANCHORS: u64 = 65_536u64
+
+/// Default Staff of Travelling anchor-to-anchor range in blocks.
+pub const TRAVEL_DEFAULT_STAFF_RANGE: f64 = 128.0f64
+
+/// Default Travel Anchor standing-to-anchor range in blocks.
+pub const TRAVEL_DEFAULT_BLOCK_RANGE: f64 = 96.0f64
+
+/// Default Staff of Travelling blink distance in blocks.
+pub const TRAVEL_DEFAULT_BLINK_RANGE: f64 = 16.0f64
+
+/// Default energy cost per block travelled in FE.
+pub const TRAVEL_DEFAULT_BASE_COST_PER_BLOCK: i64 = 250i64
+
+/// Safety backoff (in blocks) applied before an obstacle hit during `compute_blink_target`.
+pub const TRAVEL_BLINK_BACKOFF: f64 = 0.5f64
+
+/// Schema version embedded in `save.BlobFrame` headers for Travel Anchor lists.
+pub const TRAVEL_SCHEMA_VERSION: u32 = 1u32
+
+/// 64-bit schema fingerprint embedded in `save.BlobFrame` headers (`"EIO_TRV1"`).
+pub const TRAVEL_SCHEMA_HASH: u64 = 0x4549_4F5F_5452_5631u64
+
+/// Maximum uncompressed payload bytes accepted by `decode_travel_anchors_blob` (16 MiB).
+pub const TRAVEL_MAX_RAW_BYTES: u32 = 16_777_216u32
+
+priv const TRV_DIR_EPS_SQ: f64 = 1.0e-18f64
+priv const TRV_DIST_EPS_SQ: f64 = 1.0e-12f64
+priv const TRV_COS_TIE_EPS: f64 = 1.0e-12f64
+priv const TRV_MAX_SAFE_I64_F64: f64 = 9223372036854774784.0f64
+
+/// Access-control visibility mode for a `TravelAnchor`.
+@derive(Copy, Eq)
+pub enum TravelAccess {
+    /// Any player may view and teleport to this anchor.
+    Public,
+    /// Only the owner or a player supplying the configured passcode may access this anchor.
+    Protected,
+    /// Only the owning player (`owner_hi`, `owner_lo`) may access this anchor.
+    Private,
+}
+
+/// Converts a `TravelAccess` variant into its compact byte discriminant (`0..2`).
+pub fn travel_access_to_u8(access: TravelAccess) -> u8 {
+    match access {
+        .Public => 0u8,
+        .Protected => 1u8,
+        .Private => 2u8,
+    }
+}
+
+/// Decodes a `TravelAccess` variant from its byte discriminant (`0..2`).
+pub fn travel_access_from_u8(raw: u8) -> Option<TravelAccess> {
+    match raw {
+        0u8 => .Some(.Public),
+        1u8 => .Some(.Protected),
+        2u8 => .Some(.Private),
+        _ => .None,
+    }
+}
+
+/// Placed Travel Anchor waypoint block for Staff of Travelling and anchor-to-anchor travel.
+pub struct TravelAnchor {
+    /// Unique anchor identifier (`0` reserved as unset sentinel).
+    pub id: u32
+    /// Dimension identifier where the anchor resides.
+    pub dim: i32
+    /// Anchor block X coordinate (targeting aims at center `x + 0.5`).
+    pub x: i32
+    /// Anchor block Y coordinate (targeting aims at center `y + 0.5`).
+    pub y: i32
+    /// Anchor block Z coordinate (targeting aims at center `z + 0.5`).
+    pub z: i32
+    /// Display label rendered over the waypoint (UTF-8, capped at `TRAVEL_MAX_LABEL_BYTES` on save).
+    pub label: str
+    /// `true` when the anchor is visible for waypoint selection.
+    pub visible: bool
+    /// Upper 64 bits of the owning player's UUID (`0` when unowned).
+    pub owner_hi: u64
+    /// Lower 64 bits of the owning player's UUID (`0` when unowned).
+    pub owner_lo: u64
+    /// Access control mode governing who may teleport to this anchor.
+    pub access: TravelAccess
+}
+
+/// Constructs a visible `TravelAnchor` at `(dim, x, y, z)`.
+pub fn TravelAnchor.new(
+    id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    label: str,
+    owner_hi: u64,
+    owner_lo: u64,
+    access: TravelAccess,
+) -> TravelAnchor {
+    TravelAnchor {
+        id: id,
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        label: label.clone(),
+        visible: true,
+        owner_hi: owner_hi,
+        owner_lo: owner_lo,
+        access: access,
+    }
+}
+
+/// Returns `true` when the player `(player_hi, player_lo)` is permitted to use `anchor`.
+pub fn TravelAnchor.can_access(
+    anchor: TravelAnchor,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> bool {
+    match anchor.access {
+        .Public => true,
+        .Protected => (anchor.owner_hi == player_hi && anchor.owner_lo == player_lo) || has_passcode,
+        .Private => anchor.owner_hi == player_hi && anchor.owner_lo == player_lo,
+    }
+}
+
+/// Returns the Euclidean distance between anchor centers `a` and `b`, or `.None` if in
+/// different dimensions.
+pub fn TravelAnchor.distance_to(a: TravelAnchor, b: TravelAnchor) -> Option<f64> {
+    if a.dim != b.dim {
+        return .None
+    }
+    let dx: f64 = b.x.to_f64() - a.x.to_f64()
+    let dy: f64 = b.y.to_f64() - a.y.to_f64()
+    let dz: f64 = b.z.to_f64() - a.z.to_f64()
+    .Some(std.f64.sqrt(dx * dx + dy * dy + dz * dz))
+}
+
+priv fn trv_find_aimed_impl(
+    anchors: [TravelAnchor],
+    dim: i32,
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    dir_x: f64,
+    dir_y: f64,
+    dir_z: f64,
+    max_dist: f64,
+    max_angle_cos: f64,
+    check_access: bool,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> Option<u32> {
+    if !std.f64.is_finite(eye_x)
+        || !std.f64.is_finite(eye_y)
+        || !std.f64.is_finite(eye_z)
+        || !std.f64.is_finite(dir_x)
+        || !std.f64.is_finite(dir_y)
+        || !std.f64.is_finite(dir_z)
+        || !std.f64.is_finite(max_dist)
+        || !std.f64.is_finite(max_angle_cos)
+    {
+        return .None
+    }
+    if max_dist <= 0.0f64 || max_angle_cos > 1.0f64 {
+        return .None
+    }
+    let dir_len_sq: f64 = dir_x * dir_x + dir_y * dir_y + dir_z * dir_z
+    if !std.f64.is_finite(dir_len_sq) || dir_len_sq <= TRV_DIR_EPS_SQ {
+        return .None
+    }
+    let inv_dir_len: f64 = 1.0f64 / std.f64.sqrt(dir_len_sq)
+    let ndx: f64 = dir_x * inv_dir_len
+    let ndy: f64 = dir_y * inv_dir_len
+    let ndz: f64 = dir_z * inv_dir_len
+    let max_dist_sq: f64 = max_dist * max_dist
+
+    let found: bool = false
+    let best_id: u32 = 0u32
+    let best_cos: f64 = -2.0f64
+    let best_dist_sq: f64 = max_dist_sq
+
+    let i: u64 = 0u64
+    let n: u64 = anchors.len()
+    while i < n {
+        if anchors[i].dim == dim && anchors[i].visible {
+            let allowed: bool = if !check_access {
+                true
+            } else {
+                match anchors[i].access {
+                    .Public => true,
+                    .Protected => (anchors[i].owner_hi == player_hi && anchors[i].owner_lo == player_lo) || has_passcode,
+                    .Private => anchors[i].owner_hi == player_hi && anchors[i].owner_lo == player_lo,
+                }
+            }
+            if allowed {
+                let vx: f64 = (anchors[i].x.to_f64() + 0.5f64) - eye_x
+                let vy: f64 = (anchors[i].y.to_f64() + 0.5f64) - eye_y
+                let vz: f64 = (anchors[i].z.to_f64() + 0.5f64) - eye_z
+                let dist_sq: f64 = vx * vx + vy * vy + vz * vz
+                if std.f64.is_finite(dist_sq) && dist_sq > TRV_DIST_EPS_SQ && dist_sq <= max_dist_sq {
+                    let dot: f64 = vx * ndx + vy * ndy + vz * ndz
+                    if !(max_angle_cos >= 0.0f64 && dot < 0.0f64) {
+                        let raw_cos: f64 = dot / std.f64.sqrt(dist_sq)
+                        let cos_val: f64 = if raw_cos > 1.0f64 {
+                            1.0f64
+                        } else if raw_cos < -1.0f64 {
+                            -1.0f64
+                        } else {
+                            raw_cos
+                        }
+                        if cos_val >= max_angle_cos {
+                            let aid: u32 = anchors[i].id
+                            let better: bool = if !found {
+                                true
+                            } else if cos_val > best_cos + TRV_COS_TIE_EPS {
+                                true
+                            } else if std.f64.abs(cos_val - best_cos) <= TRV_COS_TIE_EPS {
+                                dist_sq < best_dist_sq || (dist_sq == best_dist_sq && aid < best_id)
+                            } else {
+                                false
+                            }
+                            if better {
+                                found = true
+                                best_id = aid
+                                best_cos = cos_val
+                                best_dist_sq = dist_sq
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if found {
+        .Some(best_id)
+    } else {
+        .None
+    }
+}
+
+/// Finds the visible `TravelAnchor` in `dim` with the closest angular alignment to
+/// `(dir_x, dir_y, dir_z)` from `(eye_x, eye_y, eye_z)` within `max_dist` blocks and
+/// `cos(angle) >= max_angle_cos`.
+///
+/// Zero-allocation and `NaN`/non-finite-safe. Ties within `1e-12` cosine are broken by
+/// shorter squared distance and then smaller anchor `id`.
+pub fn find_aimed_anchor(
+    anchors: [TravelAnchor],
+    dim: i32,
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    dir_x: f64,
+    dir_y: f64,
+    dir_z: f64,
+    max_dist: f64,
+    max_angle_cos: f64,
+) -> Option<u32> {
+    trv_find_aimed_impl(
+        anchors,
+        dim,
+        eye_x,
+        eye_y,
+        eye_z,
+        dir_x,
+        dir_y,
+        dir_z,
+        max_dist,
+        max_angle_cos,
+        false,
+        0u64,
+        0u64,
+        false,
+    )
+}
+
+/// Zero-allocation variant of `find_aimed_anchor` that also enforces `TravelAnchor.can_access`
+/// for `(player_hi, player_lo)` with optional passcode authorization.
+pub fn find_aimed_anchor_for_player(
+    anchors: [TravelAnchor],
+    dim: i32,
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    dir_x: f64,
+    dir_y: f64,
+    dir_z: f64,
+    max_dist: f64,
+    max_angle_cos: f64,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> Option<u32> {
+    trv_find_aimed_impl(
+        anchors,
+        dim,
+        eye_x,
+        eye_y,
+        eye_z,
+        dir_x,
+        dir_y,
+        dir_z,
+        max_dist,
+        max_angle_cos,
+        true,
+        player_hi,
+        player_lo,
+        has_passcode,
+    )
+}
+
+/// Computes the Staff of Travelling blink destination along `(dx, dy, dz)` from `(eye_x, eye_y, eye_z)`.
+///
+/// - When `hit_dist >= max_dist` (including `+inf`), blinks the full `max_dist` blocks.
+/// - When `0 <= hit_dist < max_dist`, stops `TRAVEL_BLINK_BACKOFF` (`0.5`) blocks before the hit
+///   surface (clamped to `>= 0.0`) so the player does not clip into solid blocks.
+/// - Returns `(eye_x, eye_y, eye_z)` for non-positive, zero-length, or `NaN` inputs.
+pub fn compute_blink_target(
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    max_dist: f64,
+    hit_dist: f64,
+) -> (f64, f64, f64) {
+    if !std.f64.is_finite(eye_x)
+        || !std.f64.is_finite(eye_y)
+        || !std.f64.is_finite(eye_z)
+        || !std.f64.is_finite(dx)
+        || !std.f64.is_finite(dy)
+        || !std.f64.is_finite(dz)
+        || !std.f64.is_finite(max_dist)
+        || std.f64.is_nan(hit_dist)
+    {
+        return (eye_x, eye_y, eye_z)
+    }
+    if max_dist <= 0.0f64 || hit_dist <= 0.0f64 {
+        return (eye_x, eye_y, eye_z)
+    }
+    let len_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(len_sq) || len_sq <= TRV_DIR_EPS_SQ {
+        return (eye_x, eye_y, eye_z)
+    }
+    let travel: f64 = if hit_dist < max_dist {
+        if hit_dist > TRAVEL_BLINK_BACKOFF {
+            hit_dist - TRAVEL_BLINK_BACKOFF
+        } else {
+            0.0f64
+        }
+    } else {
+        max_dist
+    }
+    let inv_len: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+    (
+        eye_x + dx * inv_len * travel,
+        eye_y + dy * inv_len * travel,
+        eye_z + dz * inv_len * travel,
+    )
+}
+
+/// Computes the Forge Energy cost to travel `dist` blocks at `base_per_block` FE/block,
+/// rounded up via `ceil` and saturating at `resource.I64_MAX`.
+///
+/// Returns `0` when `dist` is non-finite or `<= 0.0`, or when `base_per_block <= 0`.
+pub fn travel_energy_cost(dist: f64, base_per_block: i64) -> i64 {
+    if !std.f64.is_finite(dist) || dist <= 0.0f64 || base_per_block <= 0i64 {
+        return 0i64
+    }
+    let raw: f64 = std.f64.ceil(dist * base_per_block.to_f64())
+    if !std.f64.is_finite(raw) || raw >= TRV_MAX_SAFE_I64_F64 {
+        return resource.I64_MAX
+    }
+    if raw <= 0.0f64 {
+        0i64
+    } else {
+        raw.to_i64()
+    }
+}
+
+priv fn trv_read_u8(raw: [u8], mut pos: u64) -> u8 fails { save.SaveError } {
+    if pos >= raw.len() {
+        fail save.SaveError.Truncated
+    }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    v
+}
+
+priv fn trv_read_u32_le(raw: [u8], mut pos: u64) -> u32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u32 = wire.get_u32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+priv fn trv_read_i32_le(raw: [u8], mut pos: u64) -> i32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: i32 = wire.get_i32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+priv fn trv_read_u64_le(raw: [u8], mut pos: u64) -> u64 fails { save.SaveError } {
+    if raw.len() - pos < 8u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u64 = wire.get_u64_le(raw, pos)
+    pos += 8u64
+    v
+}
+
+/// Encodes `anchors` into a checksummed `save.BlobFrame` (`TRAVEL_SCHEMA_HASH`).
+///
+/// Fails with `save.SaveError.TooLarge` if `anchors.len() > TRAVEL_MAX_ANCHORS` or any
+/// label exceeds `TRAVEL_MAX_LABEL_BYTES`.
+pub fn encode_travel_anchors_blob(
+    anchors: [TravelAnchor],
+    compress: bool,
+) -> Vec<u8> fails { save.SaveError } {
+    let n: u64 = anchors.len()
+    if n > TRAVEL_MAX_ANCHORS {
+        fail save.SaveError.TooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n * 48u64)
+    out.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let lbl_bytes: [u8] = anchors[i].label
+        if lbl_bytes.len() > TRAVEL_MAX_LABEL_BYTES {
+            fail save.SaveError.TooLarge
+        }
+        out.push_u32_le(anchors[i].id)
+        out.push_u32_le(anchors[i].dim.to_u32())
+        out.push_u32_le(anchors[i].x.to_u32())
+        out.push_u32_le(anchors[i].y.to_u32())
+        out.push_u32_le(anchors[i].z.to_u32())
+        out.push_byte(if anchors[i].visible { 1u8 } else { 0u8 })
+        out.push_byte(travel_access_to_u8(anchors[i].access))
+        out.push_u64_le(anchors[i].owner_hi)
+        out.push_u64_le(anchors[i].owner_lo)
+        out.push_u32_le(lbl_bytes.len().to_u32())
+        if lbl_bytes.len() > 0u64 {
+            out.push_bytes(lbl_bytes)
+        }
+        i += 1u64
+    }
+    save.try_encode_blob(TRAVEL_SCHEMA_HASH, TRAVEL_SCHEMA_VERSION, out.view_of(), compress)?
+}
+
+/// Decodes and validates a `TravelAnchor` list from a `save.BlobFrame`.
+pub fn decode_travel_anchors_blob(raw: [u8]) -> Vec<TravelAnchor> fails { save.SaveError } {
+    let decoded: save.DecodedBlob = save.decode_blob(raw, TRAVEL_MAX_RAW_BYTES)?
+    if decoded.schema_hash != TRAVEL_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if decoded.schema_version != TRAVEL_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let buf: [u8] = decoded.payload.view_of()
+    let pos: u64 = 0u64
+    let count: u64 = trv_read_u32_le(buf, mut pos)?.to_u64()
+    if count > TRAVEL_MAX_ANCHORS {
+        fail save.SaveError.TooLarge
+    }
+    let out: Vec<TravelAnchor> = Vec.with_capacity<TravelAnchor>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let id: u32 = trv_read_u32_le(buf, mut pos)?
+        let dim: i32 = trv_read_i32_le(buf, mut pos)?
+        let x: i32 = trv_read_i32_le(buf, mut pos)?
+        let y: i32 = trv_read_i32_le(buf, mut pos)?
+        let z: i32 = trv_read_i32_le(buf, mut pos)?
+        let vis_b: u8 = trv_read_u8(buf, mut pos)?
+        let visible: bool = if vis_b == 0u8 {
+            false
+        } else if vis_b == 1u8 {
+            true
+        } else {
+            fail save.SaveError.BadHeader
+        }
+        let access: TravelAccess = match travel_access_from_u8(trv_read_u8(buf, mut pos)?) {
+            .Some(a) => a,
+            .None => fail save.SaveError.BadHeader,
+        }
+        let owner_hi: u64 = trv_read_u64_le(buf, mut pos)?
+        let owner_lo: u64 = trv_read_u64_le(buf, mut pos)?
+        let lbl_len: u64 = trv_read_u32_le(buf, mut pos)?.to_u64()
+        if lbl_len > TRAVEL_MAX_LABEL_BYTES {
+            fail save.SaveError.TooLarge
+        }
+        if buf.len() - pos < lbl_len {
+            fail save.SaveError.Truncated
+        }
+        let label: str = if lbl_len == 0u64 {
+            ""
+        } else {
+            let s_res: Result<str, std.Malformed> = try std.bytes.to_str(buf[pos..pos + lbl_len])
+            match s_res {
+                .Ok { value } => move value,
+                .Err { error: _ } => fail save.SaveError.BadHeader,
+            }
+        }
+        pos += lbl_len
+        out.push(TravelAnchor {
+            id: id,
+            dim: dim,
+            x: x,
+            y: y,
+            z: z,
+            label: move label,
+            visible: visible,
+            owner_hi: owner_hi,
+            owner_lo: owner_lo,
+            access: access,
+        })
+        i += 1u64
+    }
+    if pos != buf.len() {
+        fail save.SaveError.BadHeader
+    }
+    move out
+}

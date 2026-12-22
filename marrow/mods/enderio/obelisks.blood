@@ -1,0 +1,685 @@
+namespace enderio
+
+// Clean-room Obelisks (Weather, Aversion, Inhibitor, Relocator, Attractor, Experience),
+// 6-slot atomic lockstep `ImpulseHopper`, and `SoulVial` (inspired by
+// `Team-EnderIO/EnderIO`, Unlicense / CC0 1.0).
+
+/// Number of input, ghost-filter, and output lanes in an `ImpulseHopper`.
+pub const IMPULSE_HOPPER_SLOTS: u64 = 6u64
+
+/// Default per-slot stack limit for `ImpulseHopper` input and output buffers.
+pub const IMPULSE_HOPPER_SLOT_LIMIT: i64 = 64i64
+
+/// Default Forge Energy storage capacity for an `ImpulseHopper`.
+pub const IMPULSE_HOPPER_DEFAULT_ENERGY_CAP: i64 = 100_000i64
+
+/// Default Forge Energy consumed per atomic lockstep batch transfer.
+pub const IMPULSE_HOPPER_DEFAULT_FE_PER_BATCH: i64 = 160i64
+
+/// Schema version embedded in `save.BlobFrame` headers for Phase-2 obelisk state.
+pub const OBELISK_SCHEMA_VERSION: u32 = 1u32
+
+/// 64-bit schema fingerprint embedded in `save.BlobFrame` headers (`"EIO_OBL1"`).
+pub const OBELISK_SCHEMA_HASH: u64 = 0x4549_4F5F_4F42_4C31u64
+
+/// Maximum uncompressed payload bytes accepted by `decode_obelisk_state_blob` (16 MiB).
+pub const OBELISK_MAX_RAW_BYTES: u32 = 16_777_216u32
+
+priv const OB_MAX_LIST_LEN: u64 = 65_536u64
+
+/// Functional variant of a placed `Obelisk`.
+@derive(Copy, Eq)
+pub enum ObeliskKind {
+    /// Changes active world weather (clear, rain, or thunder) when fueled.
+    Weather,
+    /// Blocks spawning of mobs matching `mob_filter_mask` within range.
+    Aversion,
+    /// Blocks entity teleportation (e.g., Endermen and blink) within range.
+    Inhibitor,
+    /// Relocates matching mobs within range toward its target point.
+    Relocator,
+    /// Attracts matching mobs within range toward the obelisk.
+    Attractor,
+    /// Stores and dispenses player experience points.
+    Experience,
+}
+
+/// Converts an `ObeliskKind` to its compact byte discriminant (`0..5`).
+pub fn obelisk_kind_to_u8(kind: ObeliskKind) -> u8 {
+    match kind {
+        .Weather => 0u8,
+        .Aversion => 1u8,
+        .Inhibitor => 2u8,
+        .Relocator => 3u8,
+        .Attractor => 4u8,
+        .Experience => 5u8,
+    }
+}
+
+/// Decodes an `ObeliskKind` from its byte discriminant (`0..5`).
+pub fn obelisk_kind_from_u8(raw: u8) -> Option<ObeliskKind> {
+    match raw {
+        0u8 => .Some(.Weather),
+        1u8 => .Some(.Aversion),
+        2u8 => .Some(.Inhibitor),
+        3u8 => .Some(.Relocator),
+        4u8 => .Some(.Attractor),
+        5u8 => .Some(.Experience),
+        _ => .None,
+    }
+}
+
+/// Returns the default passive upkeep draw in FE/t for `kind`.
+pub fn obelisk_upkeep_fe_t(kind: ObeliskKind) -> i64 {
+    match kind {
+        .Weather => 0i64,
+        .Aversion => 80i64,
+        .Inhibitor => 80i64,
+        .Relocator => 120i64,
+        .Attractor => 40i64,
+        .Experience => 0i64,
+    }
+}
+
+/// Placed Ender IO obelisk block covering a cubic Chebyshev radius `range` around `(x, y, z)`.
+@derive(Copy, Eq)
+pub struct Obelisk {
+    /// Functional obelisk kind.
+    pub kind: ObeliskKind
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Inclusive Chebyshev radius in blocks (`|dx|, |dy|, |dz| <= range`).
+    pub range: u8
+    /// Stored Forge Energy (FE).
+    pub energy: i64
+    /// `true` when enabled and operating (e.g., redstone-allowed).
+    pub active: bool
+    /// 64-bit mob filter bitmask (`bit mob_type_id` set when that mob type is targeted).
+    /// A mask of `0` matches no mobs.
+    pub mob_filter_mask: u64
+}
+
+priv fn ob_abs_diff_i32(a: i32, b: i32) -> i64 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    if d < 0i64 { -d } else { d }
+}
+
+/// Returns `true` when `(dim, x, y, z)` lies within `ob`'s inclusive Chebyshev cube `range`.
+pub fn Obelisk.in_range(ob: Obelisk, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if ob.dim != dim {
+        return false
+    }
+    let r: i64 = ob.range.to_i64()
+    ob_abs_diff_i32(x, ob.x) <= r
+        && ob_abs_diff_i32(y, ob.y) <= r
+        && ob_abs_diff_i32(z, ob.z) <= r
+}
+
+/// Deducts one tick of passive upkeep from `ob` when active, returning `true` if `ob` remains
+/// active and powered (otherwise setting `ob.active = false` and returning `false`).
+pub fn Obelisk.tick_upkeep(mut ob: Obelisk) -> bool {
+    if !ob.active {
+        return false
+    }
+    let upkeep: i64 = obelisk_upkeep_fe_t(ob.kind)
+    if upkeep <= 0i64 {
+        return true
+    }
+    if ob.energy < upkeep {
+        ob.active = false
+        return false
+    }
+    ob.energy -= upkeep
+    true
+}
+
+/// Returns `true` when any active, powered `ObeliskKind.Aversion` obelisk in `obelisks` covers
+/// `(dim, x, y, z)` and matches `mob_type_id` (`0..63`) in its `mob_filter_mask`.
+///
+/// Zero-allocation.
+pub fn is_spawn_blocked(
+    obelisks: [Obelisk],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mob_type_id: u32,
+) -> bool {
+    if mob_type_id >= 64u32 {
+        return false
+    }
+    let bit: u64 = 1u64 << mob_type_id.to_u64()
+    let i: u64 = 0u64
+    let n: u64 = obelisks.len()
+    while i < n {
+        let ob: Obelisk = obelisks[i]
+        if ob.active
+            && ob.energy > 0i64
+            && ob.kind == ObeliskKind.Aversion
+            && (ob.mob_filter_mask & bit) != 0u64
+            && Obelisk.in_range(ob, dim, x, y, z)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when any active, powered `ObeliskKind.Inhibitor` obelisk in `obelisks` covers
+/// `(dim, x, y, z)` (blocking Endermen, chorus fruit, and Staff of Travelling teleports).
+///
+/// Zero-allocation.
+pub fn is_teleport_blocked(
+    obelisks: [Obelisk],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = obelisks.len()
+    while i < n {
+        let ob: Obelisk = obelisks[i]
+        if ob.active
+            && ob.energy > 0i64
+            && ob.kind == ObeliskKind.Inhibitor
+            && Obelisk.in_range(ob, dim, x, y, z)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// 6-slot ghost-filtered atomic lockstep transfer hopper.
+///
+/// `ImpulseHopper.step` only transfers a batch when **every** configured non-empty ghost lane
+/// has at least its required input quantity, matching key, sufficient output capacity in its
+/// paired output lane, and enough stored FE — eliminating partial-batch deadlocks.
+pub struct ImpulseHopper {
+    /// 6 buffered input lanes (`resource.Inventory`).
+    pub input: resource.Inventory
+    /// 6 ghost-filter templates (`stack_is_empty` marks an inactive lane).
+    pub ghost: [resource.ResourceStack; 6]
+    /// 6 paired output lanes receiving completed atomic batches.
+    pub output: resource.Inventory
+    /// Stored Forge Energy (FE).
+    pub energy: i64
+    /// Maximum Forge Energy capacity (FE).
+    pub energy_cap: i64
+    /// Forge Energy consumed per atomic batch transfer.
+    pub energy_per_batch: i64
+    /// When `true`, input keys must match ghost metadata hash exactly; otherwise base key matches.
+    pub match_meta: bool
+}
+
+/// Constructs an empty `ImpulseHopper` with 6 input/output slots (limit `64`) and default FE limits.
+pub fn ImpulseHopper.new() -> ImpulseHopper {
+    ImpulseHopper {
+        input: resource.Inventory.new(IMPULSE_HOPPER_SLOTS, IMPULSE_HOPPER_SLOT_LIMIT),
+        ghost: [resource.stack_empty(); 6],
+        output: resource.Inventory.new(IMPULSE_HOPPER_SLOTS, IMPULSE_HOPPER_SLOT_LIMIT),
+        energy: 0i64,
+        energy_cap: IMPULSE_HOPPER_DEFAULT_ENERGY_CAP,
+        energy_per_batch: IMPULSE_HOPPER_DEFAULT_FE_PER_BATCH,
+        match_meta: true,
+    }
+}
+
+/// Configures ghost-filter lane `slot` (`0..5`) to require `count` of `key`.
+///
+/// Returns `false` if `slot >= 6`, `key` is invalid, or `count <= 0` or exceeds slot limit.
+pub fn ImpulseHopper.set_ghost(
+    mut h: ImpulseHopper,
+    slot: u64,
+    key: resource.ResourceKey,
+    count: i64,
+) -> bool {
+    if slot >= IMPULSE_HOPPER_SLOTS || !resource.key_is_valid(key) || count <= 0i64 {
+        return false
+    }
+    let lim: i64 = resource.Inventory.get_slot_limit(h.input, slot)
+    if count > lim {
+        return false
+    }
+    h.ghost[slot] = resource.stack_new(key, count)
+    true
+}
+
+/// Clears ghost-filter lane `slot` (`0..5`), marking it inactive.
+pub fn ImpulseHopper.clear_ghost(mut h: ImpulseHopper, slot: u64) {
+    if slot < IMPULSE_HOPPER_SLOTS {
+        h.ghost[slot] = resource.stack_empty()
+    }
+}
+
+/// Inserts up to `amount` of `key` into input lane `slot`, respecting the lane's ghost filter
+/// when configured. Returns the accepted quantity (`0` if rejected).
+pub fn ImpulseHopper.insert_input(
+    mut h: ImpulseHopper,
+    slot: u64,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if slot >= IMPULSE_HOPPER_SLOTS || amount <= 0i64 {
+        return 0i64
+    }
+    let g: resource.ResourceStack = h.ghost[slot]
+    if !resource.stack_is_empty(g) && !resource.key_matches(key, g.key, h.match_meta) {
+        return 0i64
+    }
+    resource.Inventory.insert_at(mut h.input, slot, key, amount, simulate)
+}
+
+/// Extracts up to `amount` items from output lane `slot`.
+pub fn ImpulseHopper.extract_output(
+    mut h: ImpulseHopper,
+    slot: u64,
+    amount: i64,
+    simulate: bool,
+) -> resource.ResourceStack {
+    if slot >= IMPULSE_HOPPER_SLOTS || amount <= 0i64 {
+        return resource.stack_empty()
+    }
+    resource.Inventory.extract_at(mut h.output, slot, amount, simulate)
+}
+
+/// Returns `true` when at least one ghost lane is configured and **all** configured lanes
+/// can transfer a full batch simultaneously without blocking, with sufficient FE.
+pub fn ImpulseHopper.can_transfer(h: ImpulseHopper) -> bool {
+    if h.energy_per_batch > 0i64 && h.energy < h.energy_per_batch {
+        return false
+    }
+    let configured: u64 = 0u64
+    let i: u64 = 0u64
+    while i < IMPULSE_HOPPER_SLOTS {
+        let g: resource.ResourceStack = h.ghost[i]
+        if !resource.stack_is_empty(g) {
+            configured += 1u64
+            let inp: resource.ResourceStack = resource.Inventory.get(h.input, i)
+            if resource.stack_is_empty(inp)
+                || !resource.key_matches(inp.key, g.key, h.match_meta)
+                || inp.amount < g.amount
+            {
+                return false
+            }
+            let out_s: resource.ResourceStack = resource.Inventory.get(h.output, i)
+            let out_lim: i64 = resource.Inventory.get_slot_limit(h.output, i)
+            if resource.stack_is_empty(out_s) {
+                if out_lim < g.amount {
+                    return false
+                }
+            } else {
+                if out_s.key.bits != inp.key.bits || out_lim - out_s.amount < g.amount {
+                    return false
+                }
+            }
+        }
+        i += 1u64
+    }
+    configured > 0u64
+}
+
+/// Executes one atomic all-or-nothing lockstep batch transfer across all configured ghost lanes.
+///
+/// Returns `true` if a full batch was moved and `energy_per_batch` deducted; otherwise leaves
+/// all inputs, outputs, and energy untouched and returns `false`.
+pub fn ImpulseHopper.step(mut h: ImpulseHopper) -> bool {
+    if !ImpulseHopper.can_transfer(h) {
+        return false
+    }
+    if h.energy_per_batch > 0i64 {
+        h.energy -= h.energy_per_batch
+    }
+    let i: u64 = 0u64
+    while i < IMPULSE_HOPPER_SLOTS {
+        let g: resource.ResourceStack = h.ghost[i]
+        if !resource.stack_is_empty(g) {
+            let moved: resource.ResourceStack = resource.Inventory.extract_at(mut h.input, i, g.amount, false)
+            let _: i64 = resource.Inventory.insert_at(mut h.output, i, moved.key, moved.amount, false)
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Portable Soul Vial capable of capturing and releasing a single living entity's soul.
+@derive(Copy)
+pub struct SoulVial {
+    /// 32-bit entity type identifier or hash (`0` when empty).
+    pub entity_id_hash: u32
+    /// Captured entity health points (`0.0` when empty).
+    pub hp: f32
+    /// `true` when a soul is currently stored inside the vial.
+    pub captured: bool
+}
+
+/// Constructs an empty `SoulVial`.
+pub fn SoulVial.empty() -> SoulVial {
+    SoulVial {
+        entity_id_hash: 0u32,
+        hp: 0.0f32,
+        captured: false,
+    }
+}
+
+/// Returns `true` when `v` does not currently hold a captured soul.
+pub fn SoulVial.is_empty(v: SoulVial) -> bool {
+    !v.captured
+}
+
+/// Captures `(entity_id_hash, hp)` into an empty `SoulVial`.
+///
+/// Returns `false` if already occupied, `entity_id_hash == 0`, or `hp` is non-finite or `<= 0`.
+pub fn SoulVial.capture(mut v: SoulVial, entity_id_hash: u32, hp: f32) -> bool {
+    if v.captured || entity_id_hash == 0u32 || !std.f32.is_finite(hp) || hp <= 0.0f32 {
+        return false
+    }
+    v.entity_id_hash = entity_id_hash
+    v.hp = hp
+    v.captured = true
+    true
+}
+
+/// Releases and returns the captured `(entity_id_hash, hp)` pair, emptying `v`.
+/// Returns `.None` when `v` is already empty.
+pub fn SoulVial.release(mut v: SoulVial) -> Option<(u32, f32)> {
+    if !v.captured {
+        return .None
+    }
+    let out: (u32, f32) = (v.entity_id_hash, v.hp)
+    v.entity_id_hash = 0u32
+    v.hp = 0.0f32
+    v.captured = false
+    .Some(out)
+}
+
+/// Returns the single-bit `Obelisk.mob_filter_mask` corresponding to `v` when captured and
+/// `entity_id_hash < 64`, or `0` otherwise.
+pub fn SoulVial.filter_bit(v: SoulVial) -> u64 {
+    if !v.captured || v.entity_id_hash >= 64u32 {
+        return 0u64
+    }
+    1u64 << v.entity_id_hash.to_u64()
+}
+
+/// Bundled persistence state for obelisks, an optional/list of impulse hoppers, and soul vials.
+pub struct ObeliskState {
+    /// Placed obelisks.
+    pub obelisks: Vec<Obelisk>
+    /// Impulse hoppers.
+    pub hoppers: Vec<ImpulseHopper>
+    /// Soul vials.
+    pub vials: Vec<SoulVial>
+}
+
+priv fn ob_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_f32_le(mut tmp, 0u64, v)
+    out.push_bytes(tmp)
+}
+
+priv fn ob_read_u8(raw: [u8], mut pos: u64) -> u8 fails { save.SaveError } {
+    if pos >= raw.len() {
+        fail save.SaveError.Truncated
+    }
+    let v: u8 = raw[pos]
+    pos += 1u64
+    v
+}
+
+priv fn ob_read_bool(raw: [u8], mut pos: u64) -> bool fails { save.SaveError } {
+    let b: u8 = ob_read_u8(raw, mut pos)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail save.SaveError.BadHeader
+    }
+}
+
+priv fn ob_read_u32_le(raw: [u8], mut pos: u64) -> u32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u32 = wire.get_u32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+priv fn ob_read_i32_le(raw: [u8], mut pos: u64) -> i32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: i32 = wire.get_i32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+priv fn ob_read_u64_le(raw: [u8], mut pos: u64) -> u64 fails { save.SaveError } {
+    if raw.len() - pos < 8u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: u64 = wire.get_u64_le(raw, pos)
+    pos += 8u64
+    v
+}
+
+priv fn ob_read_i64_le(raw: [u8], mut pos: u64) -> i64 fails { save.SaveError } {
+    if raw.len() - pos < 8u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: i64 = wire.get_i64_le(raw, pos)
+    pos += 8u64
+    v
+}
+
+priv fn ob_read_f32_le(raw: [u8], mut pos: u64) -> f32 fails { save.SaveError } {
+    if raw.len() - pos < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    let v: f32 = wire.get_f32_le(raw, pos)
+    pos += 4u64
+    v
+}
+
+/// Encodes `state` into a checksummed `save.BlobFrame` (`OBELISK_SCHEMA_HASH`).
+pub fn encode_obelisk_state_blob(
+    state: ObeliskState,
+    compress: bool,
+) -> Vec<u8> fails { save.SaveError } {
+    if state.obelisks.len() > OB_MAX_LIST_LEN
+        || state.hoppers.len() > OB_MAX_LIST_LEN
+        || state.vials.len() > OB_MAX_LIST_LEN
+    {
+        fail save.SaveError.TooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_u32_le(state.obelisks.len().to_u32())
+    let i: u64 = 0u64
+    while i < state.obelisks.len() {
+        let ob: Obelisk = state.obelisks[i]
+        out.push_byte(obelisk_kind_to_u8(ob.kind))
+        out.push_u32_le(ob.dim.to_u32())
+        out.push_u32_le(ob.x.to_u32())
+        out.push_u32_le(ob.y.to_u32())
+        out.push_u32_le(ob.z.to_u32())
+        out.push_byte(ob.range)
+        out.push_u64_le(ob.energy.to_u64())
+        out.push_byte(if ob.active { 1u8 } else { 0u8 })
+        out.push_u64_le(ob.mob_filter_mask)
+        i += 1u64
+    }
+
+    out.push_u32_le(state.hoppers.len().to_u32())
+    i = 0u64
+    while i < state.hoppers.len() {
+        let in_bin: Vec<u8> = resource.Inventory.serialize_bin(state.hoppers[i].input)
+        let out_bin: Vec<u8> = resource.Inventory.serialize_bin(state.hoppers[i].output)
+        out.push_u32_le(in_bin.len().to_u32())
+        out.push_bytes(in_bin.view_of())
+        out.push_u32_le(out_bin.len().to_u32())
+        out.push_bytes(out_bin.view_of())
+        let g: u64 = 0u64
+        while g < IMPULSE_HOPPER_SLOTS {
+            out.push_u64_le(state.hoppers[i].ghost[g].key.bits)
+            out.push_u64_le(state.hoppers[i].ghost[g].amount.to_u64())
+            g += 1u64
+        }
+        out.push_u64_le(state.hoppers[i].energy.to_u64())
+        out.push_u64_le(state.hoppers[i].energy_cap.to_u64())
+        out.push_u64_le(state.hoppers[i].energy_per_batch.to_u64())
+        out.push_byte(if state.hoppers[i].match_meta { 1u8 } else { 0u8 })
+        i += 1u64
+    }
+
+    out.push_u32_le(state.vials.len().to_u32())
+    i = 0u64
+    while i < state.vials.len() {
+        let v: SoulVial = state.vials[i]
+        out.push_u32_le(v.entity_id_hash)
+        ob_push_f32_le(mut out, v.hp)
+        out.push_byte(if v.captured { 1u8 } else { 0u8 })
+        i += 1u64
+    }
+    save.try_encode_blob(OBELISK_SCHEMA_HASH, OBELISK_SCHEMA_VERSION, out.view_of(), compress)?
+}
+
+/// Decodes and validates an `ObeliskState` from a `save.BlobFrame`.
+pub fn decode_obelisk_state_blob(raw: [u8]) -> ObeliskState fails { save.SaveError } {
+    let decoded: save.DecodedBlob = save.decode_blob(raw, OBELISK_MAX_RAW_BYTES)?
+    if decoded.schema_hash != OBELISK_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if decoded.schema_version != OBELISK_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let buf: [u8] = decoded.payload.view_of()
+    let pos: u64 = 0u64
+
+    let oc: u64 = ob_read_u32_le(buf, mut pos)?.to_u64()
+    if oc > OB_MAX_LIST_LEN {
+        fail save.SaveError.TooLarge
+    }
+    let obelisks: Vec<Obelisk> = Vec.with_capacity<Obelisk>(oc)
+    let i: u64 = 0u64
+    while i < oc {
+        let kind: ObeliskKind = match obelisk_kind_from_u8(ob_read_u8(buf, mut pos)?) {
+            .Some(k) => k,
+            .None => fail save.SaveError.BadHeader,
+        }
+        let dim: i32 = ob_read_i32_le(buf, mut pos)?
+        let x: i32 = ob_read_i32_le(buf, mut pos)?
+        let y: i32 = ob_read_i32_le(buf, mut pos)?
+        let z: i32 = ob_read_i32_le(buf, mut pos)?
+        let range: u8 = ob_read_u8(buf, mut pos)?
+        let energy: i64 = ob_read_i64_le(buf, mut pos)?
+        let active: bool = ob_read_bool(buf, mut pos)?
+        let mask: u64 = ob_read_u64_le(buf, mut pos)?
+        obelisks.push(Obelisk {
+            kind: kind,
+            dim: dim,
+            x: x,
+            y: y,
+            z: z,
+            range: range,
+            energy: if energy < 0i64 { 0i64 } else { energy },
+            active: active,
+            mob_filter_mask: mask,
+        })
+        i += 1u64
+    }
+
+    let hc: u64 = ob_read_u32_le(buf, mut pos)?.to_u64()
+    if hc > OB_MAX_LIST_LEN {
+        fail save.SaveError.TooLarge
+    }
+    let hoppers: Vec<ImpulseHopper> = Vec.with_capacity<ImpulseHopper>(hc)
+    i = 0u64
+    while i < hc {
+        let in_len: u64 = ob_read_u32_le(buf, mut pos)?.to_u64()
+        if buf.len() - pos < in_len {
+            fail save.SaveError.Truncated
+        }
+        let in_inv: resource.Inventory = match resource.Inventory.deserialize_bin(buf[pos..pos + in_len]) {
+            .Some(inv) => move inv,
+            .None => fail save.SaveError.BadChecksum,
+        }
+        pos += in_len
+        if resource.Inventory.slot_count(in_inv) != IMPULSE_HOPPER_SLOTS {
+            fail save.SaveError.BadHeader
+        }
+        let out_len: u64 = ob_read_u32_le(buf, mut pos)?.to_u64()
+        if buf.len() - pos < out_len {
+            fail save.SaveError.Truncated
+        }
+        let out_inv: resource.Inventory = match resource.Inventory.deserialize_bin(buf[pos..pos + out_len]) {
+            .Some(inv) => move inv,
+            .None => fail save.SaveError.BadChecksum,
+        }
+        pos += out_len
+        if resource.Inventory.slot_count(out_inv) != IMPULSE_HOPPER_SLOTS {
+            fail save.SaveError.BadHeader
+        }
+        let ghost: [resource.ResourceStack; 6] = [resource.stack_empty(); 6]
+        let g: u64 = 0u64
+        while g < IMPULSE_HOPPER_SLOTS {
+            let kbits: u64 = ob_read_u64_le(buf, mut pos)?
+            let amt: i64 = ob_read_i64_le(buf, mut pos)?
+            ghost[g] = resource.stack_clamp_nonneg(resource.stack_new(resource.key_from_bits(kbits), amt))
+            g += 1u64
+        }
+        let energy: i64 = ob_read_i64_le(buf, mut pos)?
+        let cap: i64 = ob_read_i64_le(buf, mut pos)?
+        let per: i64 = ob_read_i64_le(buf, mut pos)?
+        let mm: bool = ob_read_bool(buf, mut pos)?
+        hoppers.push(ImpulseHopper {
+            input: move in_inv,
+            ghost: ghost,
+            output: move out_inv,
+            energy: if energy < 0i64 { 0i64 } else { energy },
+            energy_cap: if cap < 0i64 { 0i64 } else { cap },
+            energy_per_batch: if per < 0i64 { 0i64 } else { per },
+            match_meta: mm,
+        })
+        i += 1u64
+    }
+
+    let vc: u64 = ob_read_u32_le(buf, mut pos)?.to_u64()
+    if vc > OB_MAX_LIST_LEN {
+        fail save.SaveError.TooLarge
+    }
+    let vials: Vec<SoulVial> = Vec.with_capacity<SoulVial>(vc)
+    i = 0u64
+    while i < vc {
+        let eid: u32 = ob_read_u32_le(buf, mut pos)?
+        let hp: f32 = ob_read_f32_le(buf, mut pos)?
+        let cap_b: bool = ob_read_bool(buf, mut pos)?
+        let vial: SoulVial = if cap_b && eid != 0u32 && std.f32.is_finite(hp) && hp > 0.0f32 {
+            SoulVial { entity_id_hash: eid, hp: hp, captured: true }
+        } else {
+            SoulVial.empty()
+        }
+        vials.push(vial)
+        i += 1u64
+    }
+
+    if pos != buf.len() {
+        fail save.SaveError.BadHeader
+    }
+    ObeliskState {
+        obelisks: move obelisks,
+        hoppers: move hoppers,
+        vials: move vials,
+    }
+}

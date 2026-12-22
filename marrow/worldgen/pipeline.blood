@@ -1,0 +1,1551 @@
+namespace worldgen
+
+// ---------------------------------------------------------------------------
+// Demo preset block states & biome IDs
+// ---------------------------------------------------------------------------
+
+/// Demo preset state ID for air.
+pub const STATE_AIR: u32 = 0u32
+/// Demo preset state ID for stone.
+pub const STATE_STONE: u32 = 1u32
+/// Demo preset state ID for deepslate (generated below `Y = 0` when distinct from air).
+pub const STATE_DEEPSLATE: u32 = 2u32
+/// Demo preset state ID for water.
+pub const STATE_WATER: u32 = 3u32
+/// Demo preset state ID for bedrock.
+pub const STATE_BEDROCK: u32 = 4u32
+/// Demo preset state ID for grass block.
+pub const STATE_GRASS: u32 = 5u32
+/// Demo preset state ID for dirt.
+pub const STATE_DIRT: u32 = 6u32
+/// Demo preset state ID for sand.
+pub const STATE_SAND: u32 = 7u32
+/// Demo preset state ID for oak log.
+pub const STATE_OAK_LOG: u32 = 8u32
+/// Demo preset state ID for oak leaves.
+pub const STATE_OAK_LEAVES: u32 = 9u32
+/// Demo preset state ID for gravel.
+pub const STATE_GRAVEL: u32 = 10u32
+/// Demo preset state ID for floating-isles stone.
+pub const STATE_ISLE_STONE: u32 = 11u32
+/// Demo preset state ID for baseline coal ore.
+pub const STATE_COAL_ORE: u32 = 12u32
+/// Demo preset state ID for baseline iron ore.
+pub const STATE_IRON_ORE: u32 = 13u32
+
+/// Demo preset biome ID for plains.
+pub const BIOME_PLAINS: u16 = 1u16
+/// Demo preset biome ID for forest.
+pub const BIOME_FOREST: u16 = 2u16
+/// Demo preset biome ID for desert.
+pub const BIOME_DESERT: u16 = 3u16
+/// Demo preset biome ID for ocean.
+pub const BIOME_OCEAN: u16 = 4u16
+/// Demo preset biome ID for floating sky isles.
+pub const BIOME_SKY_ISLES: u16 = 5u16
+
+/// Maximum `DensityGraph` node count evaluated on the stack with zero heap allocations.
+pub const MAX_INLINE_DENSITY_NODES: u64 = 256u64
+
+/// Maximum vertical span using the fast stack-allocated `depth_below` pass in `stage_surface`.
+priv const MAX_INLINE_SURFACE_HEIGHT: u64 = 512u64
+
+priv const SALT_ORE: u64 = 0x4F524553_9E3779B9u64
+priv const SALT_TREE: u64 = 0x54524545_6A09E667u64
+priv const SALT_STRUCT: u64 = 0x53545255_BB67AE85u64
+priv const SALT_BEDROCK: u64 = 0x42454452_3C6EF372u64
+priv const SALT_OW_CONT: u64 = 0xA1B2C3D4_11112222u64
+priv const SALT_OW_DETAIL: u64 = 0xA1B2C3D4_33334444u64
+priv const SALT_OW_CAVE: u64 = 0xA1B2C3D4_55556666u64
+priv const SALT_ISLE_3D: u64 = 0x51C0FFEE_12345678u64
+priv const SALT_ISLE_CAVE: u64 = 0x51C0FFEE_87654321u64
+
+// ---------------------------------------------------------------------------
+// Height-agnostic anchors & declarative generation rules
+// ---------------------------------------------------------------------------
+
+/// Height-agnostic vertical anchor resolving cleanly across `1.7.10` (`0..256`),
+/// `1.21.1`/`26.1.2` (`-64..320`), and arbitrary custom dimension bounds.
+@derive(Copy, Eq)
+pub enum YAnchor {
+    /// Absolute world Y coordinate, clamped to `[min_y, min_y + height - 1]`.
+    Absolute(i16),
+    /// Offset upward from `min_y` (`min_y + dy`, clamped to the dimension span).
+    AboveBottom(u16),
+    /// Offset downward from `min_y + height - 1` (`top - dy`, clamped to the dimension span).
+    BelowTop(u16),
+}
+
+/// Resolves `anchor` inside `[min_y, min_y + height - 1]`.
+/// Returns `min_y` when `height == 0`.
+pub fn resolve_y_anchor(anchor: YAnchor, min_y: i16, height: u16) -> i32 {
+    let lo: i32 = min_y.to_i32()
+    if height == 0u16 {
+        return lo
+    }
+    let hi: i32 = lo + height.to_i32() - 1i32
+    let raw: i32 = match anchor {
+        .Absolute(y) => y.to_i32(),
+        .AboveBottom(dy) => lo + dy.to_i32(),
+        .BelowTop(dy) => hi - dy.to_i32(),
+    }
+    if raw < lo {
+        lo
+    } else if raw > hi {
+        hi
+    } else {
+        raw
+    }
+}
+
+/// Converts a `content.DimensionDef`'s `(min_y, height)` into `(i16, u16)` clamped
+/// safely for `ChunkWork.new`.
+pub fn dimension_bounds(dim: content.DimensionDef) -> (i16, u16) {
+    let my: i16 = if dim.min_y < -32768i32 {
+        -32768i16
+    } else if dim.min_y > 32767i32 {
+        32767i16
+    } else {
+        dim.min_y.to_i16()
+    }
+    let ht: u16 = if dim.height > 65535u32 {
+        65535u16
+    } else {
+        dim.height.to_u16()
+    }
+    (my, ht)
+}
+
+/// Returns the default heightmap classification table for the built-in demo state IDs.
+pub fn default_preset_solid_table() -> [u8; 16] {
+    let t: [u8; 16] = [BLOCK_MASK_SOLID; 16]
+    t[STATE_AIR.to_u64()] = 0u8
+    t[STATE_WATER.to_u64()] = BLOCK_MASK_FLUID
+    t[STATE_OAK_LEAVES.to_u64()] = BLOCK_MASK_LEAF
+    t[14u64] = 0u8
+    t[15u64] = 0u8
+    t
+}
+
+/// Declarative scattered ore-vein placement rule executed during `stage_decorate`.
+@derive(Copy, Eq)
+pub struct OreRule {
+    /// Block state ID written for each placed ore voxel.
+    pub block_state: u32
+    /// Existing host block state ID eligible to be replaced (for example `STATE_STONE`).
+    pub replace_state: u32
+    /// Lower vertical placement bound.
+    pub min_y: YAnchor
+    /// Upper vertical placement bound.
+    pub max_y: YAnchor
+    /// Number of vein spawn attempts per chunk.
+    pub count_per_chunk: u8
+    /// Target maximum number of voxels placed per vein.
+    pub vein_size: u8
+    /// When `true`, samples `Y` from a symmetric triangle peaking midway between `min_y` and `max_y`.
+    pub triangle_peak: bool
+    /// Required biome ID, or `< 0` to match every biome.
+    pub biome_filter: i32
+    /// Unique deterministic salt mixed into the chunk RNG stream.
+    pub salt: u64
+}
+
+/// Declarative tree placement rule executed during `stage_decorate`.
+@derive(Copy, Eq)
+pub struct TreeRule {
+    /// Trunk block state ID.
+    pub log_state: u32
+    /// Canopy leaf block state ID.
+    pub leaf_state: u32
+    /// Minimum trunk height in blocks (clamped to `>= 2`).
+    pub min_h: u8
+    /// Maximum trunk height in blocks (clamped to `>= min_h`).
+    pub max_h: u8
+    /// Number of tree spawn attempts per chunk.
+    pub count_per_chunk: u8
+    /// Required biome ID, or `< 0` to match every biome.
+    pub biome_filter: i32
+    /// Unique deterministic salt mixed into the chunk RNG stream.
+    pub salt: u64
+}
+
+/// Additive, conflict-free biome modification merged deterministically into `GenConfig`.
+pub struct BiomePatch {
+    /// Unique stable patch identifier used as a tie-breaker and Kahn dependency key.
+    pub id: u32
+    /// Ordering priority (lower values execute earlier).
+    pub priority: i16
+    /// Target biome ID (`< 0` targets all biomes; `>= 0` restricts rules with `biome_filter < 0`).
+    pub biome_id: i32
+    /// Ore rules appended without overwriting existing rules.
+    pub add_ores: Vec<OreRule>
+    /// Tree rules appended without overwriting existing rules.
+    pub add_trees: Vec<TreeRule>
+}
+
+/// Grid-jittered placement entry pairing a decoded `schematic.Schematic` with a runtime palette map.
+pub struct StructurePlacement {
+    /// Decoded Sponge, vanilla structure, or Litematica schematic.
+    pub schem: schematic.Schematic
+    /// Maps each index of `schem.palette` to a runtime `u32` block state ID.
+    pub palette_map: Vec<u32>
+    /// Average grid cell spacing in chunks (`spacing_chunks > separation_chunks >= 0`).
+    pub spacing_chunks: i32
+    /// Minimum separation in chunks inside each spacing cell.
+    pub separation_chunks: i32
+    /// Required biome ID at the placement origin, or `< 0` for any biome.
+    pub biome_filter: i32
+    /// Vertical offset added to the surface height (or absolute Y when `anchor_surface` is `false`).
+    pub y_offset: i16
+    /// When `true`, anchors placement Y directly above the column's topmost solid voxel.
+    pub anchor_surface: bool
+    /// When `true`, skips writing schematic voxels equal to `GenConfig.air_state`.
+    pub skip_air: bool
+    /// Unique deterministic salt mixed with seed and spacing cell coordinates.
+    pub salt: u64
+}
+
+/// Complete deterministic configuration driving the four-stage chunk generator.
+pub struct GenConfig {
+    /// Minimum block Y coordinate.
+    pub min_y: i16
+    /// Total vertical height in blocks.
+    pub height: u16
+    /// Nominal fluid sea-level Y coordinate.
+    pub sea_level: i16
+    /// Primary solid terrain block state ID.
+    pub stone_state: u32
+    /// Deep-strata solid block state ID (used at `Y < 0` when distinct from `air_state`).
+    pub deepslate_state: u32
+    /// Default ocean/basin fluid block state ID (set to `air_state` for dry dimensions).
+    pub water_state: u32
+    /// Bedrock floor block state ID (set to `air_state` to omit the bedrock floor).
+    pub bedrock_state: u32
+    /// Empty air block state ID.
+    pub air_state: u32
+    /// Dimension hash (`xxh64("namespace:id")`) mixed into stage RNGs and `MCHK` headers.
+    pub dim_hash: u64
+    /// Flat-AST 3D terrain density function (`> 0` is solid).
+    pub density: noise.DensityGraph
+    /// 6D multi-noise biome nearest-neighbor index.
+    pub biomes: noise.BiomeIndex
+    /// Ordered surface replacement rule set applied during `stage_surface`.
+    pub surface: noise.SurfaceRuleSet
+    /// Ore placement rules executed during `stage_decorate`.
+    pub ores: Vec<OreRule>
+    /// Tree placement rules executed during `stage_decorate`.
+    pub trees: Vec<TreeRule>
+    /// Grid-jittered schematic structure placements executed during `stage_decorate`.
+    pub structures: Vec<StructurePlacement>
+    /// Double-Perlin 3D cave field sampled during `stage_carve`.
+    pub cave_noise: noise.NormalNoise
+    /// Carving threshold (solid stone/deepslate is carved when `cave_noise > cave_thresh`).
+    pub cave_thresh: f64
+}
+
+// ---------------------------------------------------------------------------
+// Internal deterministic math & RNG helpers
+// ---------------------------------------------------------------------------
+
+priv fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+priv fn floor_div_i32(a: i32, b: i32) -> i32 {
+    let q: i32 = a / b
+    let r: i32 = a % b
+    if r != 0i32 && ((r < 0i32) != (b < 0i32)) {
+        q - 1i32
+    } else {
+        q
+    }
+}
+
+priv fn fork_feature_rng(seed: u64, dim_hash: u64, cx: i32, cz: i32, salt: u64) -> noise.Xoroshiro128pp {
+    noise.Xoroshiro128pp.from_seed(seed)
+        .fork_hash(dim_hash)
+        .fork_pos(cx, 0i32, cz)
+        .fork_hash(salt)
+}
+
+priv fn bedrock_rolls(seed: u64, wx: i32, wy: i32, wz: i32, denom: u64) -> bool {
+    let h: u64 = noise.mix_stafford_13(seed ^ SALT_BEDROCK ^ noise.hash_block_pos(wx, wy, wz))
+    (h % denom) == 0u64
+}
+
+priv fn find_patch_by_id(patches: [BiomePatch], id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = patches.len()
+    while i < n {
+        if patches[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn patch_precedes(a: BiomePatch, b: BiomePatch) -> bool {
+    if a.priority != b.priority {
+        return a.priority < b.priority
+    }
+    if a.id != b.id {
+        return a.id < b.id
+    }
+    if a.biome_id != b.biome_id {
+        return a.biome_id < b.biome_id
+    }
+    if a.add_ores.len() != b.add_ores.len() {
+        return a.add_ores.len() < b.add_ores.len()
+    }
+    a.add_trees.len() < b.add_trees.len()
+}
+
+// ---------------------------------------------------------------------------
+// Conflict-free BiomePatch ordering (Kahn topological sort + priority tie-break)
+// ---------------------------------------------------------------------------
+
+/// Computes a deterministic execution order of indices into `patches` obeying every
+/// `(before_id, after_id)` dependency edge via Kahn's algorithm and breaking ties
+/// by ascending `(priority, id)`.
+///
+/// Edges referencing unknown patch IDs or self-edges are ignored. Returns `.None`
+/// if `after_edges` contains a dependency cycle among `patches`.
+pub fn order_biome_patches_dag(
+    patches: [BiomePatch],
+    after_edges: [(u32, u32)],
+) -> Option<Vec<u64>> {
+    let n: u64 = patches.len()
+    if n == 0u64 {
+        return .Some(Vec.new<u64>())
+    }
+    let indeg: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let used: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let edge_u: Vec<u64> = Vec.with_capacity<u64>(after_edges.len())
+    let edge_v: Vec<u64> = Vec.with_capacity<u64>(after_edges.len())
+
+    let ei: u64 = 0u64
+    while ei < after_edges.len() {
+        let pair: (u32, u32) = after_edges[ei]
+        if pair.0 != pair.1 {
+            if find_patch_by_id(patches, pair.0) is .Some(ui) {
+                if find_patch_by_id(patches, pair.1) is .Some(vi) {
+                    edge_u.push(ui)
+                    edge_v.push(vi)
+                    indeg[vi] += 1u64
+                }
+            }
+        }
+        ei += 1u64
+    }
+
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let emitted: u64 = 0u64
+    while emitted < n {
+        let found: bool = false
+        let best: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            if used[i] == 0u8 && indeg[i] == 0u64 {
+                if !found || patch_precedes(patches[i], patches[best]) {
+                    best = i
+                    found = true
+                }
+            }
+            i += 1u64
+        }
+        if !found {
+            return .None
+        }
+        used[best] = 1u8
+        order.push(best)
+        let k: u64 = 0u64
+        while k < edge_u.len() {
+            if edge_u[k] == best {
+                indeg[edge_v[k]] -= 1u64
+            }
+            k += 1u64
+        }
+        emitted += 1u64
+    }
+    .Some(move order)
+}
+
+/// Returns indices into `patches` sorted strictly by ascending `(priority, id)`,
+/// independent of registration order.
+pub fn order_biome_patches(patches: [BiomePatch]) -> Vec<u64> {
+    let n: u64 = patches.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    // Insertion sort over indices (stable, zero extra allocations).
+    let a: u64 = 1u64
+    while a < n {
+        let key: u64 = order[a]
+        let b: u64 = a
+        while b > 0u64 && patch_precedes(patches[key], patches[order[b - 1u64]]) {
+            order[b] = order[b - 1u64]
+            b -= 1u64
+        }
+        order[b] = key
+        a += 1u64
+    }
+    order
+}
+
+priv fn append_patch_rules(mut cfg: GenConfig, patches: [BiomePatch], order: [u64]) {
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let pi: u64 = order[oi]
+        let p_biome: i32 = patches[pi].biome_id
+        let ri: u64 = 0u64
+        while ri < patches[pi].add_ores.len() {
+            let r: OreRule = patches[pi].add_ores[ri]
+            let eff_biome: i32 = if r.biome_filter < 0i32 && p_biome >= 0i32 {
+                p_biome
+            } else {
+                r.biome_filter
+            }
+            cfg.ores.push(OreRule {
+                block_state: r.block_state,
+                replace_state: r.replace_state,
+                min_y: r.min_y,
+                max_y: r.max_y,
+                count_per_chunk: r.count_per_chunk,
+                vein_size: r.vein_size,
+                triangle_peak: r.triangle_peak,
+                biome_filter: eff_biome,
+                salt: r.salt,
+            })
+            ri += 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < patches[pi].add_trees.len() {
+            let t: TreeRule = patches[pi].add_trees[ti]
+            let eff_biome: i32 = if t.biome_filter < 0i32 && p_biome >= 0i32 {
+                p_biome
+            } else {
+                t.biome_filter
+            }
+            cfg.trees.push(TreeRule {
+                log_state: t.log_state,
+                leaf_state: t.leaf_state,
+                min_h: t.min_h,
+                max_h: t.max_h,
+                count_per_chunk: t.count_per_chunk,
+                biome_filter: eff_biome,
+                salt: t.salt,
+            })
+            ti += 1u64
+        }
+        oi += 1u64
+    }
+}
+
+/// Applies `patches` additively to `cfg` in deterministic `(priority, id)` order
+/// without overwriting existing rules or depending on input registration order.
+pub fn apply_biome_patches(mut cfg: GenConfig, patches: [BiomePatch]) {
+    let order: Vec<u64> = order_biome_patches(patches)
+    append_patch_rules(mut cfg, patches, order.view_of())
+}
+
+/// Applies `patches` additively to `cfg` in Kahn topological + `(priority, id)` order
+/// respecting `(before_id, after_id)` dependency edges.
+///
+/// Returns `false` without mutating `cfg` when `after_edges` contains a cycle.
+pub fn apply_biome_patches_dag(
+    mut cfg: GenConfig,
+    patches: [BiomePatch],
+    after_edges: [(u32, u32)],
+) -> bool {
+    if order_biome_patches_dag(patches, after_edges) is .Some(order) {
+        append_patch_rules(mut cfg, patches, order.view_of())
+        true
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: NOISE (trilinear 4x4x4 density + 4x4x4 biome quarts + fluid fill)
+// ---------------------------------------------------------------------------
+
+priv fn eval_density_slab(
+    cfg: GenConfig,
+    wx0: i32,
+    wz0: i32,
+    wy: f64,
+    mut slab: [f64; 25],
+    mut scratch: [f64],
+) {
+    let cz: i32 = 0i32
+    while cz < 5i32 {
+        let wz: f64 = (wz0 + cz * 4i32).to_f64()
+        let cx: i32 = 0i32
+        while cx < 5i32 {
+            let wx: f64 = (wx0 + cx * 4i32).to_f64()
+            let idx: u64 = cz.to_u64() * 5u64 + cx.to_u64()
+            slab[idx] = cfg.density.eval_point(wx, wy, wz, mut scratch)
+            cx += 1i32
+        }
+        cz += 1i32
+    }
+}
+
+priv fn fill_biome_quarts(mut work: ChunkWork, cfg: GenConfig, wx0: i32, wz0: i32) {
+    let layers: u64 = quart_layers_for(work.height)
+    if layers == 0u64 {
+        return
+    }
+    let has_density_noise: bool = cfg.density.noises.len() > 0u64
+    let h_f: f64 = if work.height > 0u16 { work.height.to_f64() } else { 1.0f64 }
+    let min_y_f: f64 = work.min_y.to_f64()
+    let sea_f: f64 = cfg.sea_level.to_f64()
+    let qz: i32 = 0i32
+    while qz < 4i32 {
+        let wz: f64 = (wz0 + qz * 4i32 + 2i32).to_f64()
+        let qx: i32 = 0i32
+        while qx < 4i32 {
+            let wx: f64 = (wx0 + qx * 4i32 + 2i32).to_f64()
+            let temp: f64 = cfg.cave_noise.sample2((wx + 1137.0f64) * 0.12f64, (wz - 2741.0f64) * 0.12f64)
+            let humid: f64 = cfg.cave_noise.sample2((wx - 3917.0f64) * 0.12f64, (wz + 1861.0f64) * 0.12f64)
+            let cont: f64 = if has_density_noise {
+                cfg.density.noises[0u64].sample2(wx, wz)
+            } else {
+                cfg.cave_noise.sample2((wx + 503.0f64) * 0.08f64, (wz + 911.0f64) * 0.08f64)
+            }
+            let erosion: f64 = cfg.cave_noise.sample2((wx + 7129.0f64) * 0.09f64, (wz + 421.0f64) * 0.09f64)
+            let weird: f64 = cfg.cave_noise.sample2((wx - 823.0f64) * 0.15f64, (wz - 6311.0f64) * 0.15f64)
+            let qy: u64 = 0u64
+            while qy < layers {
+                let wy: f64 = min_y_f + (qy.to_f64() * 4.0f64) + 2.0f64
+                let depth: f64 = (sea_f - wy) / h_f
+                let pt: noise.ClimatePoint = noise.ClimatePoint.from_f64(
+                    temp, humid, cont, erosion, depth, weird, 0.0f64,
+                )
+                let bid: u16 = cfg.biomes.find(pt)
+                work.set_biome_quart(qx, qy.to_i32(), qz, bid)
+                qy += 1u64
+            }
+            qx += 1i32
+        }
+        qz += 1i32
+    }
+}
+
+priv fn stage_noise_inner(mut work: ChunkWork, cfg: GenConfig, mut scratch: [f64]) {
+    let h: i32 = work.height.to_i32()
+    if h <= 0i32 || work.voxels.len() == 0u64 {
+        return
+    }
+    work.dim_hash = cfg.dim_hash
+    work.sea_level = cfg.sea_level
+    let wx0: i32 = work.cx * 16i32
+    let wz0: i32 = work.cz * 16i32
+    let min_y: i32 = work.min_y.to_i32()
+    let sea_y: i32 = cfg.sea_level.to_i32()
+    let has_water: bool = cfg.water_state != cfg.air_state
+    let has_deepslate: bool = cfg.deepslate_state != cfg.air_state
+
+    fill_biome_quarts(mut work, cfg, wx0, wz0)
+
+    let bot: [f64; 25] = [0.0f64; 25]
+    let top: [f64; 25] = [0.0f64; 25]
+    eval_density_slab(cfg, wx0, wz0, min_y.to_f64(), mut bot, mut scratch)
+
+    let vlen: u64 = work.voxels.len()
+    let y0: i32 = 0i32
+    while y0 < h {
+        eval_density_slab(cfg, wx0, wz0, (min_y + y0 + 4i32).to_f64(), mut top, mut scratch)
+        let cy: i32 = 0i32
+        while cy < 4i32 && (y0 + cy) < h {
+            let ry: i32 = y0 + cy
+            let wy: i32 = min_y + ry
+            let ty: f64 = cy.to_f64() * 0.25f64
+            let solid_state: u32 = if wy < 0i32 && has_deepslate {
+                cfg.deepslate_state
+            } else {
+                cfg.stone_state
+            }
+            let open_state: u32 = if has_water && wy < sea_y {
+                cfg.water_state
+            } else {
+                cfg.air_state
+            }
+            let y_base: u64 = ry.to_u64() * CHUNK_COLUMNS
+            let gz: i32 = 0i32
+            while gz < 4i32 {
+                let gzu: u64 = gz.to_u64()
+                let gx: i32 = 0i32
+                while gx < 4i32 {
+                    let gxu: u64 = gx.to_u64()
+                    let c00: u64 = gzu * 5u64 + gxu
+                    let c10: u64 = c00 + 1u64
+                    let c01: u64 = c00 + 5u64
+                    let c11: u64 = c01 + 1u64
+                    let d00: f64 = lerp_f64(bot[c00], top[c00], ty)
+                    let d10: f64 = lerp_f64(bot[c10], top[c10], ty)
+                    let d01: f64 = lerp_f64(bot[c01], top[c01], ty)
+                    let d11: f64 = lerp_f64(bot[c11], top[c11], ty)
+                    let dz: i32 = 0i32
+                    while dz < 4i32 {
+                        let tz: f64 = dz.to_f64() * 0.25f64
+                        let dx0: f64 = lerp_f64(d00, d01, tz)
+                        let dx1: f64 = lerp_f64(d10, d11, tz)
+                        let row_base: u64 = y_base + (gz * 4i32 + dz).to_u64() * CHUNK_SIZE_X + (gx * 4i32).to_u64()
+                        let dx: i32 = 0i32
+                        while dx < 4i32 {
+                            let d: f64 = lerp_f64(dx0, dx1, dx.to_f64() * 0.25f64)
+                            let idx: u64 = row_base + dx.to_u64()
+                            if idx < vlen {
+                                work.voxels[idx] = if d > 0.0f64 { solid_state } else { open_state }
+                            }
+                            dx += 1i32
+                        }
+                        dz += 1i32
+                    }
+                    gx += 1i32
+                }
+                gz += 1i32
+            }
+            cy += 1i32
+        }
+        let s: u64 = 0u64
+        while s < 25u64 {
+            bot[s] = top[s]
+            s += 1u64
+        }
+        y0 += 4i32
+    }
+    work.flags = work.flags | CHUNK_FLAG_OWNS_GEN | CHUNK_FLAG_DIRTY_VOXELS | CHUNK_FLAG_DIRTY_BIOMES
+}
+
+/// Stage 1 (`NOISE`): evaluates 6D biome quarts, trilinearly interpolated `4x4x4`
+/// `cfg.density` terrain, and below-sea-level fluid fill into `work`.
+///
+/// Performs zero heap allocations when `cfg.density.node_count() <= MAX_INLINE_DENSITY_NODES`.
+pub fn stage_noise(mut work: ChunkWork, cfg: GenConfig) {
+    let n: u64 = cfg.density.node_count()
+    if n <= MAX_INLINE_DENSITY_NODES {
+        let scratch: [f64; 256] = [0.0f64; 256]
+        stage_noise_inner(mut work, cfg, mut scratch)
+    } else {
+        let scratch_vec: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+        stage_noise_inner(mut work, cfg, mut scratch_vec.view_of_mut())
+    }
+}
+
+/// Stage 1 variant using a caller-supplied `scratch` buffer (`len >= cfg.density.node_count()`).
+/// Performs zero heap allocations regardless of density graph size.
+pub fn stage_noise_with_scratch(mut work: ChunkWork, cfg: GenConfig, mut scratch: [f64]) {
+    stage_noise_inner(mut work, cfg, mut scratch)
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: SURFACE (column state machine + bedrock gradient)
+// ---------------------------------------------------------------------------
+
+/// Stage 2 (`SURFACE`): applies `cfg.surface` rules per column and writes a deterministic
+/// bedrock floor when `cfg.bedrock_state != cfg.air_state`. Performs zero heap allocations.
+pub fn stage_surface(mut work: ChunkWork, cfg: GenConfig) {
+    let h: u64 = work.height.to_u64()
+    if h == 0u64 || work.voxels.len() == 0u64 {
+        return
+    }
+    let min_y: i32 = work.min_y.to_i32()
+    let wx0: i32 = work.cx * 16i32
+    let wz0: i32 = work.cz * 16i32
+    let sea_y: i32 = cfg.sea_level.to_i32()
+    let has_bedrock: bool = cfg.bedrock_state != cfg.air_state
+    let has_rules: bool = cfg.surface.roots.len() > 0u64
+    let vlen: u64 = work.voxels.len()
+    let depth_below_buf: [i16; 512] = [0i16; 512]
+    let below_cap: u64 = if h < MAX_INLINE_SURFACE_HEIGHT { h } else { MAX_INLINE_SURFACE_HEIGHT }
+
+    let lz: i32 = 0i32
+    while lz < 16i32 {
+        let wz: i32 = wz0 + lz
+        let lx: i32 = 0i32
+        while lx < 16i32 {
+            let wx: i32 = wx0 + lx
+            let col: u64 = lz.to_u64() * CHUNK_SIZE_X + lx.to_u64()
+
+            // Upward pass for ceiling/underside `depth_below`.
+            if has_rules {
+                let d_up: i32 = 0i32
+                let yu: u64 = 0u64
+                while yu < below_cap {
+                    let idx: u64 = yu * CHUNK_COLUMNS + col
+                    let st: u32 = if idx < vlen { work.voxels[idx] } else { cfg.air_state }
+                    if st == cfg.air_state || st == cfg.water_state {
+                        depth_below_buf[yu] = 0i16
+                        d_up = 0i32
+                    } else {
+                        depth_below_buf[yu] = if d_up > 32767i32 { 32767i16 } else { d_up.to_i16() }
+                        d_up += 1i32
+                    }
+                    yu += 1u64
+                }
+            }
+
+            let surf_noise: f64 = if has_rules {
+                cfg.cave_noise.sample2(wx.to_f64() * 0.5f64, wz.to_f64() * 0.5f64)
+            } else {
+                0.0f64
+            }
+
+            let surface_y: i32 = min_y
+            let saw_surface: bool = false
+            let d_down: i32 = 0i32
+            let y_off: u64 = h
+            while y_off > 0u64 {
+                y_off -= 1u64
+                let idx: u64 = y_off * CHUNK_COLUMNS + col
+                if idx >= vlen {
+                    continue
+                }
+                let wy: i32 = min_y + y_off.to_i32()
+                if has_bedrock && y_off == 0u64 {
+                    work.voxels[idx] = cfg.bedrock_state
+                    d_down += 1i32
+                    continue
+                }
+                if has_bedrock && y_off < 4u64 && bedrock_rolls(work.seed, wx, wy, wz, y_off + 1u64) {
+                    work.voxels[idx] = cfg.bedrock_state
+                    d_down += 1i32
+                    continue
+                }
+                let cur: u32 = work.voxels[idx]
+                if cur == cfg.air_state || cur == cfg.water_state {
+                    d_down = 0i32
+                    continue
+                }
+                if !saw_surface {
+                    surface_y = wy
+                    saw_surface = true
+                }
+                if has_rules {
+                    let db: i32 = if y_off < below_cap { depth_below_buf[y_off].to_i32() } else { 0i32 }
+                    let bid: u16 = work.biome_at_block(lx, wy, lz)
+                    let scol: noise.SurfaceColumn = noise.SurfaceColumn {
+                        y: wy,
+                        surface_y: surface_y,
+                        depth_above: d_down,
+                        depth_below: db,
+                        biome: bid,
+                        water_y: sea_y,
+                        noise: surf_noise,
+                    }
+                    if cfg.surface.eval(scol) is .Some(repl) {
+                        work.voxels[idx] = repl
+                    }
+                }
+                d_down += 1i32
+            }
+            lx += 1i32
+        }
+        lz += 1i32
+    }
+    work.flags = work.flags | CHUNK_FLAG_DIRTY_VOXELS
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: CARVE (trilinear 4x4x4 3D cave noise with fluid-wall guard)
+// ---------------------------------------------------------------------------
+
+priv fn eval_cave_slab(cfg: GenConfig, wx0: i32, wz0: i32, wy: f64, mut slab: [f64; 25]) {
+    let sy: f64 = wy * 1.35f64
+    let cz: i32 = 0i32
+    while cz < 5i32 {
+        let wz: f64 = (wz0 + cz * 4i32).to_f64()
+        let cx: i32 = 0i32
+        while cx < 5i32 {
+            let wx: f64 = (wx0 + cx * 4i32).to_f64()
+            slab[cz.to_u64() * 5u64 + cx.to_u64()] = cfg.cave_noise.sample3(wx, sy, wz)
+            cx += 1i32
+        }
+        cz += 1i32
+    }
+}
+
+priv fn touches_fluid(work: ChunkWork, lx: i32, ry: i32, h: i32, lz: i32, water: u32) -> bool {
+    if ry + 1i32 < h {
+        let up: u64 = (ry + 1i32).to_u64() * CHUNK_COLUMNS + lz.to_u64() * CHUNK_SIZE_X + lx.to_u64()
+        if work.voxels[up] == water { return true }
+    }
+    let base: u64 = ry.to_u64() * CHUNK_COLUMNS + lz.to_u64() * CHUNK_SIZE_X + lx.to_u64()
+    if lx > 0i32 && work.voxels[base - 1u64] == water { return true }
+    if lx < 15i32 && work.voxels[base + 1u64] == water { return true }
+    if lz > 0i32 && work.voxels[base - CHUNK_SIZE_X] == water { return true }
+    if lz < 15i32 && work.voxels[base + CHUNK_SIZE_X] == water { return true }
+    false
+}
+
+/// Stage 3 (`CARVE`): carves 3D caves where `cfg.cave_noise > cfg.cave_thresh`,
+/// preserving bedrock and guarding against raw fluid walls. Performs zero heap allocations.
+pub fn stage_carve(mut work: ChunkWork, cfg: GenConfig) {
+    let h: i32 = work.height.to_i32()
+    if h <= 0i32 || work.voxels.len() == 0u64 || cfg.cave_noise.value_factor == 0.0f64 {
+        return
+    }
+    let wx0: i32 = work.cx * 16i32
+    let wz0: i32 = work.cz * 16i32
+    let min_y: i32 = work.min_y.to_i32()
+    let has_water: bool = cfg.water_state != cfg.air_state
+    let has_bedrock: bool = cfg.bedrock_state != cfg.air_state
+    let vlen: u64 = work.voxels.len()
+
+    let bot: [f64; 25] = [0.0f64; 25]
+    let top: [f64; 25] = [0.0f64; 25]
+    eval_cave_slab(cfg, wx0, wz0, min_y.to_f64(), mut bot)
+
+    let y0: i32 = 0i32
+    while y0 < h {
+        eval_cave_slab(cfg, wx0, wz0, (min_y + y0 + 4i32).to_f64(), mut top)
+        let cy: i32 = 0i32
+        while cy < 4i32 && (y0 + cy) < h {
+            let ry: i32 = y0 + cy
+            if !(has_bedrock && ry == 0i32) {
+                let ty: f64 = cy.to_f64() * 0.25f64
+                let y_base: u64 = ry.to_u64() * CHUNK_COLUMNS
+                let gz: i32 = 0i32
+                while gz < 4i32 {
+                    let gzu: u64 = gz.to_u64()
+                    let gx: i32 = 0i32
+                    while gx < 4i32 {
+                        let gxu: u64 = gx.to_u64()
+                        let c00: u64 = gzu * 5u64 + gxu
+                        let d00: f64 = lerp_f64(bot[c00], top[c00], ty)
+                        let d10: f64 = lerp_f64(bot[c00 + 1u64], top[c00 + 1u64], ty)
+                        let d01: f64 = lerp_f64(bot[c00 + 5u64], top[c00 + 5u64], ty)
+                        let d11: f64 = lerp_f64(bot[c00 + 6u64], top[c00 + 6u64], ty)
+                        let dz: i32 = 0i32
+                        while dz < 4i32 {
+                            let lz: i32 = gz * 4i32 + dz
+                            let tz: f64 = dz.to_f64() * 0.25f64
+                            let dx0: f64 = lerp_f64(d00, d01, tz)
+                            let dx1: f64 = lerp_f64(d10, d11, tz)
+                            let row_base: u64 = y_base + lz.to_u64() * CHUNK_SIZE_X
+                            let dx: i32 = 0i32
+                            while dx < 4i32 {
+                                let v: f64 = lerp_f64(dx0, dx1, dx.to_f64() * 0.25f64)
+                                if v > cfg.cave_thresh {
+                                    let lx: i32 = gx * 4i32 + dx
+                                    let idx: u64 = row_base + lx.to_u64()
+                                    if idx < vlen {
+                                        let cur: u32 = work.voxels[idx]
+                                        let carvable: bool = cur == cfg.stone_state || cur == cfg.deepslate_state
+                                        if carvable && cur != cfg.bedrock_state {
+                                            if !has_water || !touches_fluid(work, lx, ry, h, lz, cfg.water_state) {
+                                                work.voxels[idx] = cfg.air_state
+                                            }
+                                        }
+                                    }
+                                }
+                                dx += 1i32
+                            }
+                            dz += 1i32
+                        }
+                        gx += 1i32
+                    }
+                    gz += 1i32
+                }
+            }
+            cy += 1i32
+        }
+        let s: u64 = 0u64
+        while s < 25u64 {
+            bot[s] = top[s]
+            s += 1u64
+        }
+        y0 += 4i32
+    }
+    work.flags = work.flags | CHUNK_FLAG_DIRTY_VOXELS
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: DECORATE (ores, trees, schematic structure stamping)
+// ---------------------------------------------------------------------------
+
+/// Stamps `schem` into `work` at chunk-local origin `(origin_lx, origin_y, origin_lz)`
+/// (shifted by `schem.offset_{x,y,z}`), mapping palette indices through `palette_map`.
+///
+/// Voxels inside `0..16` write directly to `work.voxels`; voxels in the `+-16`-block
+/// neighbor halo append `OverflowVoxel` entries; anything further outside or outside
+/// the vertical chunk span is clipped safely. Returns the count of recorded voxels.
+pub fn stamp_schematic(
+    mut work: ChunkWork,
+    schem: schematic.Schematic,
+    palette_map: [u32],
+    origin_lx: i32,
+    origin_y: i32,
+    origin_lz: i32,
+    skip_air: bool,
+    air_state: u32,
+) -> u64 {
+    let placed: u64 = 0u64
+    let sy: u16 = 0u16
+    while sy < schem.height {
+        let wy: i32 = origin_y + schem.offset_y + sy.to_i32()
+        let sz: u16 = 0u16
+        while sz < schem.length {
+            let lz: i32 = origin_lz + schem.offset_z + sz.to_i32()
+            let sx: u16 = 0u16
+            while sx < schem.width {
+                let pal_idx: u64 = schem.get(sx, sy, sz).to_u64()
+                let st: u32 = if pal_idx < palette_map.len() {
+                    palette_map[pal_idx]
+                } else {
+                    air_state
+                }
+                if !(skip_air && st == air_state) {
+                    let lx: i32 = origin_lx + schem.offset_x + sx.to_i32()
+                    if work.set_or_overflow(lx, wy, lz, st, OVERFLOW_FLAG_STRUCTURE) {
+                        placed += 1u64
+                    }
+                }
+                sx += 1u16
+            }
+            sz += 1u16
+        }
+        sy += 1u16
+    }
+    placed
+}
+
+priv fn top_solid_y(work: ChunkWork, lx: i32, lz: i32, air: u32, water: u32) -> Option<i32> {
+    let h: i32 = work.height.to_i32()
+    let min_y: i32 = work.min_y.to_i32()
+    let col: u64 = lz.to_u64() * CHUNK_SIZE_X + lx.to_u64()
+    let vlen: u64 = work.voxels.len()
+    let ry: i32 = h
+    while ry > 0i32 {
+        ry -= 1i32
+        let idx: u64 = ry.to_u64() * CHUNK_COLUMNS + col
+        if idx < vlen {
+            let st: u32 = work.voxels[idx]
+            if st != air && st != water {
+                return .Some(min_y + ry)
+            }
+        }
+    }
+    .None
+}
+
+priv fn place_ore_vein(mut work: ChunkWork, rule: OreRule, mut rng: noise.Xoroshiro128pp, ox: i32, oy: i32, oz: i32) {
+    let vx: i32 = ox
+    let vy: i32 = oy
+    let vz: i32 = oz
+    let placed: u8 = 0u8
+    let attempts: u32 = 0u32
+    let max_attempts: u32 = rule.vein_size.to_u32() * 3u32 + 2u32
+    while placed < rule.vein_size && attempts < max_attempts {
+        if work.voxel_index(vx, vy, vz) is .Some(idx) {
+            if work.voxels[idx] == rule.replace_state {
+                work.voxels[idx] = rule.block_state
+                placed += 1u8
+            }
+        }
+        let dir: i32 = rng.next_i32_bound(6i32)
+        if dir == 0i32 { vx += 1i32 }
+        else if dir == 1i32 { vx -= 1i32 }
+        else if dir == 2i32 { vy += 1i32 }
+        else if dir == 3i32 { vy -= 1i32 }
+        else if dir == 4i32 { vz += 1i32 }
+        else { vz -= 1i32 }
+        // Keep the vein compact around its anchor.
+        if vx - ox > 3i32 { vx = ox }
+        else if ox - vx > 3i32 { vx = ox }
+        if vy - oy > 3i32 { vy = oy }
+        else if oy - vy > 3i32 { vy = oy }
+        if vz - oz > 3i32 { vz = oz }
+        else if oz - vz > 3i32 { vz = oz }
+        attempts += 1u32
+    }
+}
+
+priv fn place_tree_canopy(
+    mut work: ChunkWork,
+    tx: i32,
+    top_y: i32,
+    tz: i32,
+    rule: TreeRule,
+    air: u32,
+    mut rng: noise.Xoroshiro128pp,
+) {
+    let dy: i32 = -2i32
+    while dy <= 1i32 {
+        let rad: i32 = if dy <= -1i32 { 2i32 } else { 1i32 }
+        let ly: i32 = top_y + dy
+        let dz: i32 = -rad
+        while dz <= rad {
+            let adz: i32 = if dz < 0i32 { -dz } else { dz }
+            let dx: i32 = -rad
+            while dx <= rad {
+                let adx: i32 = if dx < 0i32 { -dx } else { dx }
+                let skip_corner: bool = if adx == rad && adz == rad {
+                    dy == 1i32 || rng.next_bool()
+                } else {
+                    false
+                }
+                let is_trunk_axis: bool = dx == 0i32 && dz == 0i32 && dy < 1i32
+                if !skip_corner && !is_trunk_axis {
+                    let lx: i32 = tx + dx
+                    let lz: i32 = tz + dz
+                    if lx >= 0i32 && lx < 16i32 && lz >= 0i32 && lz < 16i32 {
+                        if work.voxel_index(lx, ly, lz) is .Some(idx) {
+                            if work.voxels[idx] == air {
+                                work.voxels[idx] = rule.leaf_state
+                            }
+                        }
+                    } else {
+                        let _ = work.set_or_overflow(lx, ly, lz, rule.leaf_state, OVERFLOW_FLAG_TREE_LEAF)
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+}
+
+priv fn decorate_ores(mut work: ChunkWork, cfg: GenConfig) {
+    let oi: u64 = 0u64
+    while oi < cfg.ores.len() {
+        let rule: OreRule = cfg.ores[oi]
+        if rule.count_per_chunk > 0u8 && rule.vein_size > 0u8 {
+            let y0: i32 = resolve_y_anchor(rule.min_y, work.min_y, work.height)
+            let y1: i32 = resolve_y_anchor(rule.max_y, work.min_y, work.height)
+            let lo: i32 = if y0 <= y1 { y0 } else { y1 }
+            let hi: i32 = if y0 <= y1 { y1 } else { y0 }
+            let span: i32 = hi - lo
+            let rng: noise.Xoroshiro128pp = fork_feature_rng(
+                work.seed, cfg.dim_hash, work.cx, work.cz, rule.salt ^ SALT_ORE,
+            )
+            let c: u8 = 0u8
+            while c < rule.count_per_chunk {
+                let ox: i32 = rng.next_i32_bound(16i32)
+                let oz: i32 = rng.next_i32_bound(16i32)
+                let oy: i32 = if span <= 0i32 {
+                    lo
+                } else if rule.triangle_peak {
+                    let a: i32 = rng.next_i32_bound(span + 1i32)
+                    let b: i32 = rng.next_i32_bound(span + 1i32)
+                    lo + (a + b) / 2i32
+                } else {
+                    lo + rng.next_i32_bound(span + 1i32)
+                }
+                let ok_biome: bool = rule.biome_filter < 0i32
+                    || work.biome_at_block(ox, oy, oz).to_i32() == rule.biome_filter
+                if ok_biome {
+                    place_ore_vein(mut work, rule, mut rng, ox, oy, oz)
+                }
+                c += 1u8
+            }
+        }
+        oi += 1u64
+    }
+}
+
+priv fn decorate_trees(mut work: ChunkWork, cfg: GenConfig) {
+    let max_y: i32 = work.min_y.to_i32() + work.height.to_i32() - 1i32
+    let has_water: bool = cfg.water_state != cfg.air_state
+    let sea_y: i32 = cfg.sea_level.to_i32()
+    let ti: u64 = 0u64
+    while ti < cfg.trees.len() {
+        let rule: TreeRule = cfg.trees[ti]
+        if rule.count_per_chunk > 0u8 {
+            let min_h: i32 = if rule.min_h < 2u8 { 2i32 } else { rule.min_h.to_i32() }
+            let max_h: i32 = if rule.max_h.to_i32() < min_h { min_h } else { rule.max_h.to_i32() }
+            let rng: noise.Xoroshiro128pp = fork_feature_rng(
+                work.seed, cfg.dim_hash, work.cx, work.cz, rule.salt ^ SALT_TREE,
+            )
+            let c: u8 = 0u8
+            while c < rule.count_per_chunk {
+                let tx: i32 = rng.next_i32_bound(16i32)
+                let tz: i32 = rng.next_i32_bound(16i32)
+                let trunk_h: i32 = min_h + rng.next_i32_bound(max_h - min_h + 1i32)
+                if top_solid_y(work, tx, tz, cfg.air_state, cfg.water_state) is .Some(gy) {
+                    let above_sea: bool = !has_water || gy >= sea_y
+                    let fits: bool = gy + trunk_h + 1i32 <= max_y
+                    let ground: u32 = work.get(tx, gy, tz)
+                    let valid_ground: bool = ground != cfg.bedrock_state
+                        && ground != rule.log_state
+                        && ground != rule.leaf_state
+                    let ok_biome: bool = rule.biome_filter < 0i32
+                        || work.biome_at_block(tx, gy, tz).to_i32() == rule.biome_filter
+                    if above_sea && fits && valid_ground && ok_biome {
+                        let above: u32 = work.get(tx, gy + 1i32, tz)
+                        if above == cfg.air_state {
+                            let dy: i32 = 1i32
+                            while dy <= trunk_h {
+                                work.set(tx, gy + dy, tz, rule.log_state)
+                                dy += 1i32
+                            }
+                            place_tree_canopy(mut work, tx, gy + trunk_h, tz, rule, cfg.air_state, mut rng)
+                        }
+                    }
+                }
+                c += 1u8
+            }
+        }
+        ti += 1u64
+    }
+}
+
+priv fn decorate_structures(mut work: ChunkWork, cfg: GenConfig) {
+    let si: u64 = 0u64
+    while si < cfg.structures.len() {
+        let spacing: i32 = cfg.structures[si].spacing_chunks
+        if spacing > 0i32 {
+            let raw_sep: i32 = cfg.structures[si].separation_chunks
+            let sep: i32 = if raw_sep < 0i32 {
+                0i32
+            } else if raw_sep >= spacing {
+                spacing - 1i32
+            } else {
+                raw_sep
+            }
+            let jitter: i32 = spacing - sep
+            let cell_x: i32 = floor_div_i32(work.cx, spacing)
+            let cell_z: i32 = floor_div_i32(work.cz, spacing)
+            let rng: noise.Xoroshiro128pp = fork_feature_rng(
+                work.seed, cfg.dim_hash, cell_x, cell_z, cfg.structures[si].salt ^ SALT_STRUCT,
+            )
+            let target_cx: i32 = cell_x * spacing + rng.next_i32_bound(jitter)
+            let target_cz: i32 = cell_z * spacing + rng.next_i32_bound(jitter)
+            if target_cx == work.cx && target_cz == work.cz {
+                let ox: i32 = rng.next_i32_bound(16i32)
+                let oz: i32 = rng.next_i32_bound(16i32)
+                let anchor_opt: Option<i32> = if cfg.structures[si].anchor_surface {
+                    if top_solid_y(work, ox, oz, cfg.air_state, cfg.water_state) is .Some(gy) {
+                        .Some(gy + 1i32 + cfg.structures[si].y_offset.to_i32())
+                    } else {
+                        .None
+                    }
+                } else {
+                    .Some(cfg.structures[si].y_offset.to_i32())
+                }
+                if anchor_opt is .Some(oy) {
+                    let bf: i32 = cfg.structures[si].biome_filter
+                    let ok_biome: bool = bf < 0i32 || work.biome_at_block(ox, oy, oz).to_i32() == bf
+                    if ok_biome {
+                        let _ = stamp_schematic(
+                            mut work,
+                            cfg.structures[si].schem,
+                            cfg.structures[si].palette_map.view_of(),
+                            ox,
+                            oy,
+                            oz,
+                            cfg.structures[si].skip_air,
+                            cfg.air_state,
+                        )
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+}
+
+/// Stage 4 (`DECORATE`): scatters ores, trees, and grid-jittered schematic structures
+/// deterministically into `work` (and `work.overflow` for cross-border blocks).
+pub fn stage_decorate(mut work: ChunkWork, cfg: GenConfig) {
+    if work.height == 0u16 || work.voxels.len() == 0u64 {
+        return
+    }
+    decorate_ores(mut work, cfg)
+    decorate_trees(mut work, cfg)
+    decorate_structures(mut work, cfg)
+    work.flags = work.flags | CHUNK_FLAG_DIRTY_VOXELS
+}
+
+priv fn classify_state_for_cfg(st: u32, cfg: GenConfig) -> u8 {
+    if st == cfg.air_state {
+        return 0u8
+    }
+    if cfg.water_state != cfg.air_state && st == cfg.water_state {
+        return BLOCK_MASK_FLUID
+    }
+    let ti: u64 = 0u64
+    while ti < cfg.trees.len() {
+        if st == cfg.trees[ti].leaf_state {
+            return BLOCK_MASK_LEAF
+        }
+        ti += 1u64
+    }
+    BLOCK_MASK_SOLID
+}
+
+priv fn recompute_heightmaps_for_cfg(mut work: ChunkWork, cfg: GenConfig) {
+    let h: u64 = work.height.to_u64()
+    let base: i32 = work.min_y.to_i32()
+    let base16: i16 = work.min_y
+    let vlen: u64 = work.voxels.len()
+    let col: u64 = 0u64
+    while col < CHUNK_COLUMNS {
+        let ws: i16 = base16
+        let of: i16 = base16
+        let mb: i16 = base16
+        let nl: i16 = base16
+        let found: u8 = 0u8
+        let y_off: u64 = h
+        while y_off > 0u64 && found != 0x0Fu8 {
+            y_off -= 1u64
+            let idx: u64 = y_off * CHUNK_COLUMNS + col
+            let st: u32 = if idx < vlen { work.voxels[idx] } else { cfg.air_state }
+            let mask: u8 = classify_state_for_cfg(st, cfg)
+            if mask != 0u8 {
+                let top_y: i16 = (base + y_off.to_i32() + 1i32).to_i16()
+                let is_solid: bool = (mask & BLOCK_MASK_SOLID) != 0u8
+                let is_fluid: bool = (mask & BLOCK_MASK_FLUID) != 0u8
+                let is_leaf: bool = (mask & BLOCK_MASK_LEAF) != 0u8
+                if (found & 1u8) == 0u8 {
+                    ws = top_y
+                    found = found | 1u8
+                }
+                if (found & 2u8) == 0u8 && is_solid && !is_fluid {
+                    of = top_y
+                    found = found | 2u8
+                }
+                if (found & 4u8) == 0u8 && (is_solid || is_fluid || is_leaf) {
+                    mb = top_y
+                    found = found | 4u8
+                }
+                if (found & 8u8) == 0u8 && !is_leaf && (is_solid || is_fluid) {
+                    nl = top_y
+                    found = found | 8u8
+                }
+            }
+        }
+        work.hm_world_surface[col] = ws
+        work.hm_ocean_floor[col] = of
+        work.hm_motion_blocking[col] = mb
+        work.hm_motion_blocking_no_leaves[col] = nl
+        col += 1u64
+    }
+}
+
+/// Executes the complete `NOISE -> SURFACE -> CARVE -> DECORATE` pipeline and updates
+/// all four heightmaps on `work`.
+///
+/// The result depends solely on `(work.cx, work.cz, work.seed, cfg)` and is strictly
+/// invariant to chunk-generation order.
+pub fn generate_chunk_full(mut work: ChunkWork, cfg: GenConfig) {
+    stage_noise(mut work, cfg)
+    stage_surface(mut work, cfg)
+    stage_carve(mut work, cfg)
+    stage_decorate(mut work, cfg)
+    recompute_heightmaps_for_cfg(mut work, cfg)
+}
+
+/// Executes the complete four-stage pipeline and recomputes heightmaps via `is_solid_table`.
+pub fn generate_chunk_with_table(mut work: ChunkWork, cfg: GenConfig, is_solid_table: [u8]) {
+    stage_noise(mut work, cfg)
+    stage_surface(mut work, cfg)
+    stage_carve(mut work, cfg)
+    stage_decorate(mut work, cfg)
+    work.recompute_heightmaps(is_solid_table)
+}
+
+// ---------------------------------------------------------------------------
+// Portal integration helper (delegates to `portal.match_frame_slice`)
+// ---------------------------------------------------------------------------
+
+/// Scans a vertical 2D slice of `work` along `axis` around `(seed_lx, seed_y, seed_lz)`
+/// for a valid planar portal frame matching `spec`, returning chunk-local `min_u` and
+/// world-space `min_y` on success. Zero heap allocations.
+pub fn match_portal_in_chunk(
+    work: ChunkWork,
+    seed_lx: i32,
+    seed_y: i32,
+    seed_lz: i32,
+    frame_state: u32,
+    air_state: u32,
+    spec: portal.PortalSpec,
+    axis: portal.Axis,
+) -> portal.PortalMatch {
+    if seed_lx < 0i32 || seed_lx >= 16i32 || seed_lz < 0i32 || seed_lz >= 16i32 {
+        return portal.PortalMatch.invalid(axis)
+    }
+    let min_y: i32 = work.min_y.to_i32()
+    let max_y: i32 = min_y + work.height.to_i32()
+    if seed_y < min_y || seed_y >= max_y {
+        return portal.PortalMatch.invalid(axis)
+    }
+    // Extract a bounded `16 x gh` window (`gh <= 47`, `16 * 47 = 752` bytes) on the stack.
+    let win_lo: i32 = if seed_y - 23i32 < min_y { min_y } else { seed_y - 23i32 }
+    let win_hi: i32 = if seed_y + 24i32 > max_y { max_y } else { seed_y + 24i32 }
+    let gh: u32 = (win_hi - win_lo).to_u32()
+    let grid: [u8; 768] = [portal.CELL_OTHER; 768]
+    let gy: u32 = 0u32
+    while gy < gh {
+        let wy: i32 = win_lo + gy.to_i32()
+        let gu: u32 = 0u32
+        while gu < 16u32 {
+            let st: u32 = match axis {
+                .X => work.get(gu.to_i32(), wy, seed_lz),
+                .Z => work.get(seed_lx, wy, gu.to_i32()),
+            }
+            let cell: u8 = if st == air_state {
+                portal.CELL_AIR
+            } else if st == frame_state {
+                portal.CELL_FRAME
+            } else {
+                portal.CELL_OTHER
+            }
+            grid[portal.slice_index(gu, gy, 16u32)] = cell
+            gu += 1u32
+        }
+        gy += 1u32
+    }
+    let seed_u: u32 = match axis {
+        .X => seed_lx.to_u32(),
+        .Z => seed_lz.to_u32(),
+    }
+    let seed_gy: u32 = (seed_y - win_lo).to_u32()
+    let m: portal.PortalMatch = portal.match_frame_slice(grid, 16u32, gh, seed_u, seed_gy, spec, axis)
+    if !m.valid {
+        return m
+    }
+    portal.PortalMatch {
+        valid: true,
+        axis: m.axis,
+        min_u: m.min_u,
+        min_y: win_lo + m.min_y,
+        width: m.width,
+        height: m.height,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ready-to-test demo presets
+// ---------------------------------------------------------------------------
+
+priv fn full_span() -> noise.ClimateSpan {
+    noise.ClimateSpan.new(-10000i32, 10000i32)
+}
+
+/// Builds a ready-to-test `16x16x128` (`Y in 0..128`, `sea_level = 60`) overworld
+/// demo configuration with bedrock, stone, lakes/oceans, grass/dirt/sand surface rules,
+/// 3D caves, baseline coal/iron ores, and oak trees.
+pub fn preset_overworld_demo(seed: u64) -> GenConfig {
+    let g: noise.DensityGraph = noise.DensityGraph.new()
+    let amps_cont: [f64; 3] = [1.0f64, 0.5f64, 0.25f64]
+    let amps_det: [f64; 2] = [1.0f64, 0.5f64]
+    let nid_cont: u32 = g.add_noise(noise.NormalNoise.from_seed(seed ^ SALT_OW_CONT, -5i32, amps_cont))
+    let nid_det: u32 = g.add_noise(noise.NormalNoise.from_seed(seed ^ SALT_OW_DETAIL, -4i32, amps_det))
+
+    let yg: u32 = g.op_y_grad(24.0f64, 96.0f64, 1.5f64, -1.5f64)
+    let n2: u32 = g.op_noise2d(nid_cont, 1.0f64)
+    let c_cont: u32 = g.op_const(0.85f64)
+    let n2s: u32 = g.op_mul(n2, c_cont)
+    let n3: u32 = g.op_noise3d(nid_det, 1.0f64, 1.0f64)
+    let c_det: u32 = g.op_const(0.22f64)
+    let n3s: u32 = g.op_mul(n3, c_det)
+    let base: u32 = g.op_add(yg, n2s)
+    let root: u32 = g.op_add(base, n3s)
+    g.set_root(root)
+
+    let biomes: noise.BiomeIndex = noise.BiomeIndex.new(BIOME_PLAINS)
+    biomes.add(
+        noise.ClimateRange {
+            temp: full_span(),
+            humid: full_span(),
+            cont: noise.ClimateSpan.new(-10000i32, -1500i32),
+            erosion: full_span(),
+            depth: full_span(),
+            weird: full_span(),
+            offset: 0i32,
+        },
+        BIOME_OCEAN,
+    )
+    biomes.add(
+        noise.ClimateRange {
+            temp: noise.ClimateSpan.new(2500i32, 10000i32),
+            humid: noise.ClimateSpan.new(-10000i32, -1000i32),
+            cont: noise.ClimateSpan.new(-1500i32, 10000i32),
+            erosion: full_span(),
+            depth: full_span(),
+            weird: full_span(),
+            offset: 0i32,
+        },
+        BIOME_DESERT,
+    )
+    biomes.add(
+        noise.ClimateRange {
+            temp: noise.ClimateSpan.new(-10000i32, 5000i32),
+            humid: noise.ClimateSpan.new(1000i32, 10000i32),
+            cont: noise.ClimateSpan.new(-1500i32, 10000i32),
+            erosion: full_span(),
+            depth: full_span(),
+            weird: full_span(),
+            offset: 0i32,
+        },
+        BIOME_FOREST,
+    )
+    biomes.add(
+        noise.ClimateRange {
+            temp: full_span(),
+            humid: full_span(),
+            cont: noise.ClimateSpan.new(-1500i32, 10000i32),
+            erosion: full_span(),
+            depth: full_span(),
+            weird: full_span(),
+            offset: 500i32,
+        },
+        BIOME_PLAINS,
+    )
+
+    let surf: noise.SurfaceRuleSet = noise.SurfaceRuleSet.new()
+    let st_sand: u32 = surf.state(STATE_SAND)
+    let st_grass: u32 = surf.state(STATE_GRASS)
+    let st_dirt: u32 = surf.state(STATE_DIRT)
+    let d_sand3: u32 = surf.stone_depth(3i32, false, st_sand)
+    let d_sand2: u32 = surf.stone_depth(2i32, false, st_sand)
+    let d_grass0: u32 = surf.stone_depth(0i32, false, st_grass)
+    let r_desert_sand: u32 = surf.biome_is(BIOME_DESERT, d_sand3)
+    let r_underwater_sand: u32 = surf.below_y(0i32, .Water, d_sand2)
+    let r_top_grass: u32 = surf.above_y(0i32, .Water, d_grass0)
+    let r_sub_dirt: u32 = surf.stone_depth(3i32, false, st_dirt)
+    surf.push_root(r_desert_sand)
+    surf.push_root(r_underwater_sand)
+    surf.push_root(r_top_grass)
+    surf.push_root(r_sub_dirt)
+
+    let ores: Vec<OreRule> = Vec.with_capacity<OreRule>(4u64)
+    ores.push(OreRule {
+        block_state: STATE_COAL_ORE,
+        replace_state: STATE_STONE,
+        min_y: .AboveBottom(8u16),
+        max_y: .BelowTop(20u16),
+        count_per_chunk: 8u8,
+        vein_size: 8u8,
+        triangle_peak: true,
+        biome_filter: -1i32,
+        salt: 0xC0A10001u64,
+    })
+    ores.push(OreRule {
+        block_state: STATE_IRON_ORE,
+        replace_state: STATE_STONE,
+        min_y: .AboveBottom(4u16),
+        max_y: .Absolute(64i16),
+        count_per_chunk: 6u8,
+        vein_size: 6u8,
+        triangle_peak: false,
+        biome_filter: -1i32,
+        salt: 0x120A0002u64,
+    })
+
+    let trees: Vec<TreeRule> = Vec.with_capacity<TreeRule>(2u64)
+    trees.push(TreeRule {
+        log_state: STATE_OAK_LOG,
+        leaf_state: STATE_OAK_LEAVES,
+        min_h: 4u8,
+        max_h: 6u8,
+        count_per_chunk: 5u8,
+        biome_filter: -1i32,
+        salt: 0x72EE0001u64,
+    })
+
+    let amps_cave: [f64; 2] = [1.0f64, 0.5f64]
+    let cave: noise.NormalNoise = noise.NormalNoise.from_seed(seed ^ SALT_OW_CAVE, -4i32, amps_cave)
+
+    GenConfig {
+        min_y: 0i16,
+        height: 128u16,
+        sea_level: 60i16,
+        stone_state: STATE_STONE,
+        deepslate_state: STATE_DEEPSLATE,
+        water_state: STATE_WATER,
+        bedrock_state: STATE_BEDROCK,
+        air_state: STATE_AIR,
+        dim_hash: std.hash.xxh64(b"marrow:overworld_demo", 0u64),
+        density: move g,
+        biomes: move biomes,
+        surface: move surf,
+        ores: move ores,
+        trees: move trees,
+        structures: Vec.new<StructurePlacement>(),
+        cave_noise: move cave,
+        cave_thresh: 0.25f64,
+    }
+}
+
+/// Builds a ready-to-test `16x16x128` (`Y in 0..128`) floating-isles demo configuration
+/// with open void at the bottom and top, suspended sculpted islands, grass/dirt caps,
+/// and sparse caves.
+pub fn preset_floating_isles_demo(seed: u64) -> GenConfig {
+    let g: noise.DensityGraph = noise.DensityGraph.new()
+    let amps_isle: [f64; 3] = [1.0f64, 0.5f64, 0.25f64]
+    let nid: u32 = g.add_noise(noise.NormalNoise.from_seed(seed ^ SALT_ISLE_3D, -4i32, amps_isle))
+
+    let bot: u32 = g.op_y_grad(20.0f64, 52.0f64, -1.8f64, 0.45f64)
+    let top: u32 = g.op_y_grad(76.0f64, 108.0f64, 0.45f64, -1.8f64)
+    let env: u32 = g.op_min(bot, top)
+    let n3: u32 = g.op_noise3d(nid, 1.0f64, 0.75f64)
+    let scale: u32 = g.op_const(1.1f64)
+    let n3s: u32 = g.op_mul(n3, scale)
+    let root: u32 = g.op_add(env, n3s)
+    g.set_root(root)
+
+    let biomes: noise.BiomeIndex = noise.BiomeIndex.new(BIOME_SKY_ISLES)
+    biomes.add(
+        noise.ClimateRange {
+            temp: full_span(),
+            humid: full_span(),
+            cont: full_span(),
+            erosion: full_span(),
+            depth: full_span(),
+            weird: full_span(),
+            offset: 0i32,
+        },
+        BIOME_SKY_ISLES,
+    )
+
+    let surf: noise.SurfaceRuleSet = noise.SurfaceRuleSet.new()
+    let st_grass: u32 = surf.state(STATE_GRASS)
+    let st_dirt: u32 = surf.state(STATE_DIRT)
+    let r_isle_grass: u32 = surf.stone_depth(0i32, false, st_grass)
+    let r_isle_dirt: u32 = surf.stone_depth(2i32, false, st_dirt)
+    surf.push_root(r_isle_grass)
+    surf.push_root(r_isle_dirt)
+
+    let trees: Vec<TreeRule> = Vec.with_capacity<TreeRule>(1u64)
+    trees.push(TreeRule {
+        log_state: STATE_OAK_LOG,
+        leaf_state: STATE_OAK_LEAVES,
+        min_h: 3u8,
+        max_h: 5u8,
+        count_per_chunk: 3u8,
+        biome_filter: -1i32,
+        salt: 0x72EE0099u64,
+    })
+
+    let amps_cave: [f64; 1] = [1.0f64]
+    let cave: noise.NormalNoise = noise.NormalNoise.from_seed(seed ^ SALT_ISLE_CAVE, -4i32, amps_cave)
+
+    GenConfig {
+        min_y: 0i16,
+        height: 128u16,
+        sea_level: 0i16,
+        stone_state: STATE_ISLE_STONE,
+        deepslate_state: STATE_ISLE_STONE,
+        water_state: STATE_AIR,
+        bedrock_state: STATE_AIR,
+        air_state: STATE_AIR,
+        dim_hash: std.hash.xxh64(b"marrow:floating_isles_demo", 0u64),
+        density: move g,
+        biomes: move biomes,
+        surface: move surf,
+        ores: Vec.new<OreRule>(),
+        trees: move trees,
+        structures: Vec.new<StructurePlacement>(),
+        cave_noise: move cave,
+        cave_thresh: 0.45f64,
+    }
+}

@@ -1,0 +1,608 @@
+namespace enderio
+
+// Clean-room Dark Steel, End Steel, and Stellar modular gear upgrades, packed `u64`
+// upgrade bitfield, Empowered I-IV energy wear absorption, solar charging, and
+// `marrow/combat` integration (inspired by `Team-EnderIO/EnderIO`, Unlicense / CC0 1.0).
+
+/// Upgrade slot 0: Empowered (`1..=4`), unlocks FE storage and `50/75/85/95%` wear absorption.
+pub const UPG_EMPOWERED: u8 = 0u8
+/// Upgrade slot 1: Spoon (`1`), grants shovel harvesting capability on a Dark Steel pickaxe.
+pub const UPG_SPOON: u8 = 1u8
+/// Upgrade slot 2: Direct (`1`), teleports mined/dropped items directly into inventory.
+pub const UPG_DIRECT: u8 = 2u8
+/// Upgrade slot 3: Glider (`1`), enables hang-glider flight on chestplates.
+pub const UPG_GLIDER: u8 = 3u8
+/// Upgrade slot 4: Jump (`1..=3`), adds `+1` mid-air jump per level when powered.
+pub const UPG_JUMP: u8 = 4u8
+/// Upgrade slot 5: Speed (`1..=3`), increases movement speed when powered.
+pub const UPG_SPEED: u8 = 5u8
+/// Upgrade slot 6: Step Assist (`1`), enables 1-block step-up on boots.
+pub const UPG_STEP_ASSIST: u8 = 6u8
+/// Upgrade slot 7: Night Vision (`1`), grants toggled night vision on helmets.
+pub const UPG_NIGHT_VISION: u8 = 7u8
+/// Upgrade slot 8: Solar (`1..=4`), recharges stored FE under open daytime sky.
+pub const UPG_SOLAR: u8 = 8u8
+/// Upgrade slot 9: Travel (`1`), enables Staff of Travelling blink/anchor teleport.
+pub const UPG_TRAVEL: u8 = 9u8
+/// Upgrade slot 10: Sound Locator (`1`), highlights nearby sound sources on helmets.
+pub const UPG_SOUND_LOCATOR: u8 = 10u8
+/// Upgrade slot 11: Explosive (`1..=5`), adds AoE mining blast radius on picks.
+pub const UPG_EXPLOSIVE: u8 = 11u8
+
+/// Total number of packed 4-bit upgrade slots in `DarkSteelItem.upgrades`.
+pub const UPG_COUNT: u8 = 12u8
+
+/// Forge Energy consumed per absorbed durability point (`750 FE`).
+pub const DARKSTEEL_ENERGY_PER_DURABILITY: i64 = 750i64
+
+/// Default Forge Energy consumed per absorbed HP damage point in `mitigate_hit`.
+pub const DARKSTEEL_SHIELD_FE_PER_DMG: u64 = 750u64
+
+/// Bit flag for `DarkSteelItem.mitigate_hit`: damage bypasses armor.
+pub const DS_BYPASS_ARMOR: u8 = 1u8 << 0u8
+/// Bit flag for `DarkSteelItem.mitigate_hit`: damage bypasses invulnerability and shields.
+pub const DS_BYPASS_INVULN: u8 = 1u8 << 1u8
+/// Bit flag for `DarkSteelItem.mitigate_hit`: damage bypasses magic resistance and EPF.
+pub const DS_BYPASS_MAGIC: u8 = 1u8 << 2u8
+
+/// Schema version embedded in `save.BlobFrame` headers for `DarkSteelItem`.
+pub const DARKSTEEL_SCHEMA_VERSION: u32 = 1u32
+
+/// 64-bit schema fingerprint embedded in `save.BlobFrame` headers (`"EIO_DST1"`).
+pub const DARKSTEEL_SCHEMA_HASH: u64 = 0x4549_4F5F_4453_5431u64
+
+/// Maximum uncompressed payload bytes accepted by `decode_darksteel_blob` (4 KiB).
+pub const DARKSTEEL_MAX_RAW_BYTES: u32 = 4096u32
+
+priv const DS_NIBBLE_MASK: u64 = 0xFu64
+priv const DS_RECORD_BYTES: u64 = 25u64
+
+/// Alloy tier for `DarkSteelItem` equipment.
+@derive(Copy, Eq)
+pub enum DarkSteelTier {
+    /// Base Dark Steel alloy (`1x` Empowered capacity, diamond harvest tier).
+    DarkSteel,
+    /// End Steel alloy (`2x` Empowered capacity, netherite harvest tier).
+    EndSteel,
+    /// Stellar alloy (`10x` Empowered capacity, `netherite + 1` harvest tier).
+    Stellar,
+}
+
+/// Converts a `DarkSteelTier` into its byte discriminant (`0..2`).
+pub fn dark_steel_tier_to_u8(tier: DarkSteelTier) -> u8 {
+    match tier {
+        .DarkSteel => 0u8,
+        .EndSteel => 1u8,
+        .Stellar => 2u8,
+    }
+}
+
+/// Decodes a `DarkSteelTier` from its byte discriminant (`0..2`).
+pub fn dark_steel_tier_from_u8(raw: u8) -> Option<DarkSteelTier> {
+    match raw {
+        0u8 => .Some(.DarkSteel),
+        1u8 => .Some(.EndSteel),
+        2u8 => .Some(.Stellar),
+        _ => .None,
+    }
+}
+
+/// Returns the default base durability for `tier`.
+pub fn dark_steel_tier_durability(tier: DarkSteelTier) -> u32 {
+    match tier {
+        .DarkSteel => 1561u32,
+        .EndSteel => 2000u32,
+        .Stellar => 5000u32,
+    }
+}
+
+/// Returns the energy capacity multiplier for `tier`.
+pub fn dark_steel_tier_energy_mul(tier: DarkSteelTier) -> i64 {
+    match tier {
+        .DarkSteel => 1i64,
+        .EndSteel => 2i64,
+        .Stellar => 10i64,
+    }
+}
+
+/// Returns the canonical `combat` harvest tier for `tier`.
+pub fn dark_steel_tier_harvest(tier: DarkSteelTier) -> u8 {
+    match tier {
+        .DarkSteel => combat.TIER_DIAMOND,
+        .EndSteel => combat.TIER_NETHERITE,
+        .Stellar => combat.TIER_NETHERITE + 1u8,
+    }
+}
+
+/// Returns a `combat.MaterialPart` representing `tier` for modular tool composition.
+pub fn dark_steel_material_part(tier: DarkSteelTier) -> combat.MaterialPart {
+    match tier {
+        .DarkSteel => combat.MaterialPart {
+            id: 1u32,
+            durability: 1561u32,
+            mining_speed: 8.0f32,
+            attack_dmg: 7.0f32,
+            harvest_tier: combat.TIER_DIAMOND,
+            handle_dur_mul: 1.0f32,
+            handle_spd_mul: 1.0f32,
+            handle_atk_mul: 1.0f32,
+            head_trait: 0u32,
+            handle_trait: 0u32,
+            extra_dur: 0i32,
+            extra_trait: 0u32,
+        },
+        .EndSteel => combat.MaterialPart {
+            id: 2u32,
+            durability: 2000u32,
+            mining_speed: 10.0f32,
+            attack_dmg: 8.5f32,
+            harvest_tier: combat.TIER_NETHERITE,
+            handle_dur_mul: 1.0f32,
+            handle_spd_mul: 1.0f32,
+            handle_atk_mul: 1.0f32,
+            head_trait: 0u32,
+            handle_trait: 0u32,
+            extra_dur: 0i32,
+            extra_trait: 0u32,
+        },
+        .Stellar => combat.MaterialPart {
+            id: 3u32,
+            durability: 5000u32,
+            mining_speed: 16.0f32,
+            attack_dmg: 12.0f32,
+            harvest_tier: combat.TIER_NETHERITE + 1u8,
+            handle_dur_mul: 1.0f32,
+            handle_spd_mul: 1.0f32,
+            handle_atk_mul: 1.0f32,
+            head_trait: 0u32,
+            handle_trait: 0u32,
+            extra_dur: 0i32,
+            extra_trait: 0u32,
+        },
+    }
+}
+
+/// Returns the maximum valid level for upgrade slot `upg` (`0` for unknown slots).
+pub fn darksteel_upgrade_max_level(upg: u8) -> u8 {
+    match upg {
+        UPG_EMPOWERED => 4u8,
+        UPG_SPOON => 1u8,
+        UPG_DIRECT => 1u8,
+        UPG_GLIDER => 1u8,
+        UPG_JUMP => 3u8,
+        UPG_SPEED => 3u8,
+        UPG_STEP_ASSIST => 1u8,
+        UPG_NIGHT_VISION => 1u8,
+        UPG_SOLAR => 4u8,
+        UPG_TRAVEL => 1u8,
+        UPG_SOUND_LOCATOR => 1u8,
+        UPG_EXPLOSIVE => 5u8,
+        _ => 0u8,
+    }
+}
+
+/// Reads the installed level of upgrade `upg` from the packed `upgrades: u64` bitfield,
+/// clamped to `darksteel_upgrade_max_level(upg)`.
+pub fn darksteel_upgrade_level(upgrades: u64, upg: u8) -> u8 {
+    let max_lvl: u8 = darksteel_upgrade_max_level(upg)
+    if max_lvl == 0u8 {
+        return 0u8
+    }
+    let shift: u64 = upg.to_u64() * 4u64
+    let raw: u8 = ((upgrades >> shift) & DS_NIBBLE_MASK).to_u8()
+    if raw > max_lvl { max_lvl } else { raw }
+}
+
+/// Returns `upgrades` with slot `upg` set to `level` (clamped to its maximum valid level).
+/// Unknown slots return `upgrades` unchanged.
+pub fn darksteel_upgrade_set(upgrades: u64, upg: u8, level: u8) -> u64 {
+    let max_lvl: u8 = darksteel_upgrade_max_level(upg)
+    if max_lvl == 0u8 {
+        return upgrades
+    }
+    let clamped: u64 = if level > max_lvl { max_lvl.to_u64() } else { level.to_u64() }
+    let shift: u64 = upg.to_u64() * 4u64
+    let mask: u64 = ~(DS_NIBBLE_MASK << shift)
+    (upgrades & mask) | ((clamped & DS_NIBBLE_MASK) << shift)
+}
+
+/// Returns `true` when upgrade `upg` is installed at level `>= 1` in `upgrades`.
+pub fn darksteel_upgrade_has(upgrades: u64, upg: u8) -> bool {
+    darksteel_upgrade_level(upgrades, upg) > 0u8
+}
+
+/// Result returned by `DarkSteelItem.apply_wear` and `DarkSteelItem.apply_wear_unbreaking`.
+@derive(Copy, Eq)
+pub struct WearResult {
+    /// Durability points actually deducted from `item.durability`.
+    pub durability_lost: u32
+    /// Durability points absorbed by stored FE instead of wearing the item.
+    pub durability_absorbed: u32
+    /// Exact Forge Energy deducted from `item.energy`.
+    pub energy_consumed: i64
+}
+
+/// Compact `Copy` representation of an upgradeable Dark Steel, End Steel, or Stellar item.
+@derive(Copy, Eq)
+pub struct DarkSteelItem {
+    /// Alloy tier of the item.
+    pub tier: DarkSteelTier
+    /// Currently stored Forge Energy (`[0, max_energy]`).
+    pub energy: i64
+    /// Remaining durability points (`[0, max_durability]`).
+    pub durability: u32
+    /// Maximum durability points of the item.
+    pub max_durability: u32
+    /// Packed 4-bit-per-upgrade bitfield storing levels for `UPG_EMPOWERED..=UPG_EXPLOSIVE`.
+    pub upgrades: u64
+}
+
+/// Constructs an un-upgraded, full-durability `DarkSteelItem` of `tier`.
+pub fn DarkSteelItem.new(tier: DarkSteelTier) -> DarkSteelItem {
+    let dur: u32 = dark_steel_tier_durability(tier)
+    DarkSteelItem {
+        tier: tier,
+        energy: 0i64,
+        durability: dur,
+        max_durability: dur,
+        upgrades: 0u64,
+    }
+}
+
+/// Constructs an un-upgraded, full-durability `DarkSteelItem` with an explicit `max_durability`.
+pub fn DarkSteelItem.with_durability(tier: DarkSteelTier, max_durability: u32) -> DarkSteelItem {
+    DarkSteelItem {
+        tier: tier,
+        energy: 0i64,
+        durability: max_durability,
+        max_durability: max_durability,
+        upgrades: 0u64,
+    }
+}
+
+/// Returns the installed level of upgrade `upg` on `item`.
+pub fn DarkSteelItem.upgrade_level(item: DarkSteelItem, upg: u8) -> u8 {
+    darksteel_upgrade_level(item.upgrades, upg)
+}
+
+/// Returns `true` when upgrade `upg` is installed at level `>= 1` on `item`.
+pub fn DarkSteelItem.has_upgrade(item: DarkSteelItem, upg: u8) -> bool {
+    darksteel_upgrade_has(item.upgrades, upg)
+}
+
+/// Sets upgrade `upg` to `level` (clamped to its valid maximum) and clamps `item.energy`
+/// if the new maximum energy capacity is lower.
+pub fn DarkSteelItem.set_upgrade(mut item: DarkSteelItem, upg: u8, level: u8) {
+    item.upgrades = darksteel_upgrade_set(item.upgrades, upg, level)
+    let cap: i64 = DarkSteelItem.max_energy(item)
+    if item.energy > cap {
+        item.energy = cap
+    } else if item.energy < 0i64 {
+        item.energy = 0i64
+    }
+}
+
+/// Returns the maximum Forge Energy capacity of `item` based on `tier` and `UPG_EMPOWERED`
+/// (`0`, `100k`, `150k`, `250k`, `1M` FE base for Empowered `0..=4`, multiplied by tier).
+pub fn DarkSteelItem.max_energy(item: DarkSteelItem) -> i64 {
+    let emp: u8 = darksteel_upgrade_level(item.upgrades, UPG_EMPOWERED)
+    let base: i64 = match emp {
+        0u8 => 0i64,
+        1u8 => 100_000i64,
+        2u8 => 150_000i64,
+        3u8 => 250_000i64,
+        _ => 1_000_000i64,
+    }
+    base * dark_steel_tier_energy_mul(item.tier)
+}
+
+/// Returns the integer Empowered durability-absorption percentage (`0`, `50`, `75`, `85`, `95`).
+pub fn DarkSteelItem.absorption_pct(item: DarkSteelItem) -> u32 {
+    match darksteel_upgrade_level(item.upgrades, UPG_EMPOWERED) {
+        0u8 => 0u32,
+        1u8 => 50u32,
+        2u8 => 75u32,
+        3u8 => 85u32,
+        _ => 95u32,
+    }
+}
+
+/// Returns the Empowered durability-absorption ratio (`0.0`, `0.50`, `0.75`, `0.85`, `0.95`).
+pub fn DarkSteelItem.absorption_ratio(item: DarkSteelItem) -> f32 {
+    match darksteel_upgrade_level(item.upgrades, UPG_EMPOWERED) {
+        0u8 => 0.0f32,
+        1u8 => 0.50f32,
+        2u8 => 0.75f32,
+        3u8 => 0.85f32,
+        _ => 0.95f32,
+    }
+}
+
+/// Inserts up to `amount` FE into `item`, clamped to `max_energy`, and returns accepted FE.
+pub fn DarkSteelItem.charge(mut item: DarkSteelItem, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let cap: i64 = DarkSteelItem.max_energy(item)
+    if item.energy >= cap {
+        return 0i64
+    }
+    let cur: i64 = if item.energy < 0i64 { 0i64 } else { item.energy }
+    let space: i64 = cap - cur
+    let take: i64 = if amount < space { amount } else { space }
+    item.energy = cur + take
+    take
+}
+
+/// Applies `dmg` points of durability wear to `item`, diverting `absorption_pct(item)%`
+/// (rounded half-up) into Forge Energy at `DARKSTEEL_ENERGY_PER_DURABILITY` (`750`) FE/point.
+///
+/// Any portion that cannot be paid from `item.energy` is deducted from `item.durability`
+/// (saturating at `0`). Zero-allocation, deterministic, and overflow-safe.
+pub fn DarkSteelItem.apply_wear(mut item: DarkSteelItem, dmg: u32) -> WearResult {
+    if dmg == 0u32 {
+        return WearResult {
+            durability_lost: 0u32,
+            durability_absorbed: 0u32,
+            energy_consumed: 0i64,
+        }
+    }
+    let dmg64: u64 = dmg.to_u64()
+    let pct: u64 = DarkSteelItem.absorption_pct(item).to_u64()
+    let want_absorb: u64 = if pct == 0u64 {
+        0u64
+    } else {
+        let rounded: u64 = (dmg64 * pct + 50u64) / 100u64
+        if rounded > dmg64 { dmg64 } else { rounded }
+    }
+    let avail_fe: u64 = if item.energy > 0i64 { item.energy.to_u64() } else { 0u64 }
+    let cost_per: u64 = DARKSTEEL_ENERGY_PER_DURABILITY.to_u64()
+    let affordable: u64 = avail_fe / cost_per
+    let absorbed: u64 = if want_absorb < affordable { want_absorb } else { affordable }
+    let fe_used: i64 = (absorbed * cost_per).to_i64()
+    if fe_used > 0i64 {
+        item.energy -= fe_used
+    }
+    let rem: u64 = dmg64 - absorbed
+    let lost: u32 = if rem >= item.durability.to_u64() {
+        item.durability
+    } else {
+        rem.to_u32()
+    }
+    item.durability -= lost
+    WearResult {
+        durability_lost: lost,
+        durability_absorbed: absorbed.to_u32(),
+        energy_consumed: fe_used,
+    }
+}
+
+/// Filters `dmg` through vanilla Unbreaking (`combat.durability_cost`) and then applies
+/// Empowered wear absorption via `DarkSteelItem.apply_wear`.
+pub fn DarkSteelItem.apply_wear_unbreaking(
+    mut item: DarkSteelItem,
+    dmg: u32,
+    unbreaking_lvl: u32,
+    is_armor: bool,
+    rng_u64: u64,
+) -> WearResult {
+    let effective: u32 = combat.durability_cost(dmg, unbreaking_lvl, is_armor, rng_u64)
+    DarkSteelItem.apply_wear(mut item, effective)
+}
+
+/// Repairs missing durability on `item` using `combat.mending_repair` (2 durability per XP),
+/// returning `(repaired, remaining_xp)`.
+pub fn DarkSteelItem.apply_mending(mut item: DarkSteelItem, xp_orbs: u32) -> (u32, u32) {
+    let missing: u32 = if item.durability >= item.max_durability {
+        0u32
+    } else {
+        item.max_durability - item.durability
+    }
+    let (repaired, rem_xp) = combat.mending_repair(xp_orbs, missing)
+    item.durability += repaired
+    if item.durability > item.max_durability {
+        item.durability = item.max_durability
+    }
+    (repaired, rem_xp)
+}
+
+/// Advances one tick of `UPG_SOLAR` charging (`10`, `40`, `160`, `320` FE/t for Solar I-IV)
+/// when `sees_sky` and `is_day` are both `true`, returning FE actually stored.
+pub fn DarkSteelItem.solar_charge_tick(
+    mut item: DarkSteelItem,
+    sees_sky: bool,
+    is_day: bool,
+) -> i64 {
+    if !sees_sky || !is_day {
+        return 0i64
+    }
+    let rate: i64 = match darksteel_upgrade_level(item.upgrades, UPG_SOLAR) {
+        0u8 => 0i64,
+        1u8 => 10i64,
+        2u8 => 40i64,
+        3u8 => 160i64,
+        _ => 320i64,
+    }
+    if rate <= 0i64 {
+        return 0i64
+    }
+    DarkSteelItem.charge(mut item, rate)
+}
+
+/// Returns the additive movement-speed bonus (`0.0`, `0.15`, `0.30`, `0.45`) for `UPG_SPEED`
+/// when `item` holds positive energy (`0.0` when unpowered or absent).
+priv fn ds_speed_bonus(item: DarkSteelItem) -> f64 {
+    if item.energy <= 0i64 {
+        return 0.0f64
+    }
+    match darksteel_upgrade_level(item.upgrades, UPG_SPEED) {
+        0u8 => 0.0f64,
+        1u8 => 0.15f64,
+        2u8 => 0.30f64,
+        _ => 0.45f64,
+    }
+}
+
+/// Returns the active movement speed multiplier (`1.0`, `1.15`, `1.30`, `1.45` when powered;
+/// `1.0` when unpowered or without `UPG_SPEED`).
+pub fn DarkSteelItem.move_speed_mul(item: DarkSteelItem) -> f32 {
+    if item.energy <= 0i64 {
+        return 1.0f32
+    }
+    match darksteel_upgrade_level(item.upgrades, UPG_SPEED) {
+        0u8 => 1.0f32,
+        1u8 => 1.15f32,
+        2u8 => 1.30f32,
+        _ => 1.45f32,
+    }
+}
+
+/// Synchronizes `item`'s active `UPG_SPEED` modifier into a `combat.AttributeSet` under `mod_id`
+/// using `combat.AttrOp.MultiplyBase`, removing it when unpowered or absent.
+pub fn DarkSteelItem.sync_speed_attribute(
+    item: DarkSteelItem,
+    mut attr: combat.AttributeSet,
+    mod_id: u32,
+) -> bool {
+    let bonus: f64 = ds_speed_bonus(item)
+    if bonus <= 0.0f64 {
+        combat.AttributeSet.remove_modifier(mut attr, mod_id)
+    } else {
+        combat.AttributeSet.add_modifier(mut attr, mod_id, combat.AttrOp.MultiplyBase, bonus)
+    }
+}
+
+/// Returns the total available jump count (`1` base jump plus `UPG_JUMP` level `1..=3` when
+/// powered, yielding `1..=4`).
+pub fn DarkSteelItem.jump_count(item: DarkSteelItem) -> u32 {
+    if item.energy <= 0i64 {
+        return 1u32
+    }
+    1u32 + darksteel_upgrade_level(item.upgrades, UPG_JUMP).to_u32()
+}
+
+/// Returns the effective `combat` tool-kind bitmask, adding `combat.TOOL_SHOVEL` when
+/// `UPG_SPOON` is installed and `item` holds positive energy.
+pub fn DarkSteelItem.tool_kind_mask(item: DarkSteelItem, base_mask: u32) -> u32 {
+    if item.energy > 0i64 && darksteel_upgrade_has(item.upgrades, UPG_SPOON) {
+        base_mask | combat.TOOL_SHOVEL
+    } else {
+        base_mask
+    }
+}
+
+/// Evaluates whether `item` can harvest a block using `combat.can_harvest`, honoring
+/// `UPG_SPOON` (shovel capability) and `dark_steel_tier_harvest(item.tier)`.
+pub fn DarkSteelItem.can_harvest_block(
+    item: DarkSteelItem,
+    base_mask: u32,
+    block_tool_mask: u32,
+    block_min_tier: u8,
+    requires_tool: bool,
+) -> bool {
+    let mask: u32 = DarkSteelItem.tool_kind_mask(item, base_mask)
+    combat.can_harvest(mask, dark_steel_tier_harvest(item.tier), block_tool_mask, block_min_tier, requires_tool)
+}
+
+/// Mitigates incoming `raw_dmg` via `combat.mitigate_damage` using `item`'s stored FE and
+/// Empowered `absorption_ratio`, deducting consumed shield energy from `item.energy`.
+///
+/// `bypass_flags` is a bitmask of `DS_BYPASS_ARMOR`, `DS_BYPASS_INVULN`, and `DS_BYPASS_MAGIC`.
+pub fn DarkSteelItem.mitigate_hit(
+    mut item: DarkSteelItem,
+    raw_dmg: f32,
+    armor: f32,
+    toughness: f32,
+    epf: u32,
+    resistance_lvl: u32,
+    bypass_flags: u8,
+) -> combat.MitigationResult {
+    let avail: u64 = if item.energy > 0i64 { item.energy.to_u64() } else { 0u64 }
+    let res: combat.MitigationResult = combat.mitigate_damage(
+        raw_dmg,
+        armor,
+        toughness,
+        epf,
+        resistance_lvl,
+        avail,
+        DARKSTEEL_SHIELD_FE_PER_DMG,
+        DarkSteelItem.absorption_ratio(item),
+        (bypass_flags & DS_BYPASS_ARMOR) != 0u8,
+        (bypass_flags & DS_BYPASS_INVULN) != 0u8,
+        (bypass_flags & DS_BYPASS_MAGIC) != 0u8,
+    )
+    let used: i64 = if res.energy_consumed_fe >= avail {
+        avail.to_i64()
+    } else {
+        res.energy_consumed_fe.to_i64()
+    }
+    if item.energy > 0i64 && used > 0i64 {
+        item.energy -= used
+    }
+    res
+}
+
+/// Builds a `combat.ModularToolStats` snapshot from `item`'s tier and `UPG_EMPOWERED` level.
+pub fn DarkSteelItem.to_modular_stats(item: DarkSteelItem) -> combat.ModularToolStats {
+    let part: combat.MaterialPart = dark_steel_material_part(item.tier)
+    let base: combat.ModularToolStats = combat.combine_tool(part, part, part)
+    let emp: u32 = darksteel_upgrade_level(item.upgrades, UPG_EMPOWERED).to_u32()
+    combat.apply_reinforce(base, emp)
+}
+
+/// Encodes `item` into a checksummed `save.BlobFrame` (`DARKSTEEL_SCHEMA_HASH`).
+pub fn encode_darksteel_blob(item: DarkSteelItem, compress: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DS_RECORD_BYTES)
+    out.push_byte(dark_steel_tier_to_u8(item.tier))
+    out.push_u64_le(item.energy.to_u64())
+    out.push_u32_le(item.durability)
+    out.push_u32_le(item.max_durability)
+    out.push_u64_le(item.upgrades)
+    save.encode_blob(DARKSTEEL_SCHEMA_HASH, DARKSTEEL_SCHEMA_VERSION, out.view_of(), compress)
+}
+
+/// Decodes and validates a `DarkSteelItem` from a `save.BlobFrame`.
+pub fn decode_darksteel_blob(raw: [u8]) -> DarkSteelItem fails { save.SaveError } {
+    let decoded: save.DecodedBlob = save.decode_blob(raw, DARKSTEEL_MAX_RAW_BYTES)?
+    if decoded.schema_hash != DARKSTEEL_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if decoded.schema_version != DARKSTEEL_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let buf: [u8] = decoded.payload.view_of()
+    if buf.len() != DS_RECORD_BYTES {
+        fail save.SaveError.BadHeader
+    }
+    let tier: DarkSteelTier = match dark_steel_tier_from_u8(buf[0u64]) {
+        .Some(t) => t,
+        .None => fail save.SaveError.BadHeader,
+    }
+    let raw_energy: i64 = wire.get_i64_le(buf, 1u64)
+    let raw_dur: u32 = wire.get_u32_le(buf, 9u64)
+    let max_dur: u32 = wire.get_u32_le(buf, 13u64)
+    let raw_upgs: u64 = wire.get_u64_le(buf, 17u64)
+
+    let item: DarkSteelItem = DarkSteelItem {
+        tier: tier,
+        energy: 0i64,
+        durability: if raw_dur > max_dur { max_dur } else { raw_dur },
+        max_durability: max_dur,
+        upgrades: 0u64,
+    }
+    let u: u8 = 0u8
+    while u < UPG_COUNT {
+        let lvl: u8 = darksteel_upgrade_level(raw_upgs, u)
+        item.upgrades = darksteel_upgrade_set(item.upgrades, u, lvl)
+        u += 1u8
+    }
+    let cap: i64 = DarkSteelItem.max_energy(item)
+    item.energy = if raw_energy < 0i64 {
+        0i64
+    } else if raw_energy > cap {
+        cap
+    } else {
+        raw_energy
+    }
+    item
+}

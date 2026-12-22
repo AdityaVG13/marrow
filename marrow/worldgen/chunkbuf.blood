@@ -1,0 +1,778 @@
+namespace worldgen
+
+// ---------------------------------------------------------------------------
+// Chunk dimensions & MCHK wire ABI constants (docs/specs/WAVE5_WORLDGEN_DIMS.md §2.2)
+// ---------------------------------------------------------------------------
+
+/// Horizontal chunk width along X in blocks.
+pub const CHUNK_SIZE_X: u64 = 16u64
+
+/// Horizontal chunk depth along Z in blocks.
+pub const CHUNK_SIZE_Z: u64 = 16u64
+
+/// Number of vertical columns in one chunk (`16 * 16`).
+pub const CHUNK_COLUMNS: u64 = 256u64
+
+/// Vertical height of one Minecraft chunk section in blocks.
+pub const SECTION_HEIGHT: u64 = 16u64
+
+/// Voxel count of one `16x16x16` chunk section.
+pub const SECTION_VOXELS: u64 = 4096u64
+
+/// Maximum number of vertical sections tracked inline in an `MCHK` header (`24 * 16 = 384`).
+pub const MAX_SECTIONS: u64 = 24u64
+
+/// Biome quart cell edge length in blocks (`4x4x4`).
+pub const QUART_SIZE: u64 = 4u64
+
+/// Number of biome quarts per vertical quart slice (`4 * 4`).
+pub const QUARTS_PER_LAYER: u64 = 16u64
+
+/// Maximum horizontal distance outside a chunk stored in `OverflowVoxel` (`+-16` blocks).
+pub const OVERFLOW_HALO: i32 = 16i32
+
+/// Maximum `OverflowVoxel` entries in an `MCHK` sideband (`2,048 x 12 B`).
+pub const MAX_OVERFLOW_VOXELS: u64 = 2048u64
+
+/// Maximum `BlockEntityStamp` entries in an `MCHK` sideband (`512 x 24 B`).
+pub const MAX_BLOCK_ENTITY_STAMPS: u64 = 512u64
+
+/// Maximum `SpawnStamp` entries in an `MCHK` sideband (`880 x 16 B`).
+pub const MAX_SPAWN_STAMPS: u64 = 880u64
+
+/// `MCHK` chunk-buffer magic word (`"MCHK"`, little-endian at offset `0x000`).
+pub const MCHK_MAGIC: u32 = 0x4D43484Bu32
+
+/// `MCHK` wire ABI version written at offset `0x004`.
+pub const MCHK_ABI_VERSION: u32 = 1u32
+
+/// Byte size of the `MCHK` header region (`0x000..0x0FF`).
+pub const MCHK_HEADER_BYTES: u64 = 256u64
+
+/// Total byte size of a full 128-byte-aligned off-heap `ChunkBuf` (`256 KiB`).
+pub const MCHK_TOTAL_BYTES: u64 = 262144u64
+
+/// `MCHK` header offset: `magic: u32`.
+pub const MCHK_OFF_MAGIC: u64 = 0x000u64
+/// `MCHK` header offset: `abi_ver: u32`.
+pub const MCHK_OFF_ABI_VER: u64 = 0x004u64
+/// `MCHK` header offset: `mc_version_id: u32`.
+pub const MCHK_OFF_MC_VERSION_ID: u64 = 0x008u64
+/// `MCHK` header offset: `worker_slot: u32`.
+pub const MCHK_OFF_WORKER_SLOT: u64 = 0x00Cu64
+/// `MCHK` header offset: `world_seed: u64`.
+pub const MCHK_OFF_WORLD_SEED: u64 = 0x010u64
+/// `MCHK` header offset: `dim_hash: u64`.
+pub const MCHK_OFF_DIM_HASH: u64 = 0x018u64
+/// `MCHK` header offset: `chunk_x: i32`.
+pub const MCHK_OFF_CHUNK_X: u64 = 0x020u64
+/// `MCHK` header offset: `chunk_z: i32`.
+pub const MCHK_OFF_CHUNK_Z: u64 = 0x024u64
+/// `MCHK` header offset: `min_y: i32`.
+pub const MCHK_OFF_MIN_Y: u64 = 0x028u64
+/// `MCHK` header offset: `height: u32`.
+pub const MCHK_OFF_HEIGHT: u64 = 0x02Cu64
+/// `MCHK` header offset: `sea_level: i32`.
+pub const MCHK_OFF_SEA_LEVEL: u64 = 0x030u64
+/// `MCHK` header offset: `flags: u32`.
+pub const MCHK_OFF_FLAGS: u64 = 0x034u64
+/// `MCHK` header offset: `block_pal_len: u16`.
+pub const MCHK_OFF_BLOCK_PAL_LEN: u64 = 0x038u64
+/// `MCHK` header offset: `biome_pal_len: u16`.
+pub const MCHK_OFF_BIOME_PAL_LEN: u64 = 0x03Au64
+/// `MCHK` header offset: `overflow_count: u16`.
+pub const MCHK_OFF_OVERFLOW_COUNT: u64 = 0x03Cu64
+/// `MCHK` header offset: `be_count: u16`.
+pub const MCHK_OFF_BE_COUNT: u64 = 0x03Eu64
+/// `MCHK` header offset: `spawn_count: u16`.
+pub const MCHK_OFF_SPAWN_COUNT: u64 = 0x040u64
+/// `MCHK` header offset: `section_non_empty: [u16; 24]`.
+pub const MCHK_OFF_SECTION_NON_EMPTY: u64 = 0x050u64
+/// `MCHK` header offset: `stage_ns: [u64; 4]`.
+pub const MCHK_OFF_STAGE_NS: u64 = 0x080u64
+
+/// `ChunkWork.flags` bit: generator owns full terrain synthesis for this chunk.
+pub const CHUNK_FLAG_OWNS_GEN: u32 = 1u32 << 0u32
+/// `ChunkWork.flags` bit: a read-only `3x3` neighbor chunk halo is bound.
+pub const CHUNK_FLAG_HAS_HALO: u32 = 1u32 << 1u32
+/// `ChunkWork.flags` bit: at least one voxel was written since `reset`.
+pub const CHUNK_FLAG_DIRTY_VOXELS: u32 = 1u32 << 2u32
+/// `ChunkWork.flags` bit: at least one biome quart was written since `reset`.
+pub const CHUNK_FLAG_DIRTY_BIOMES: u32 = 1u32 << 3u32
+
+/// `is_solid_table` bitflag: block is solid (counts toward all four heightmaps unless `LEAF`).
+pub const BLOCK_MASK_SOLID: u8 = 1u8 << 0u8
+/// `is_solid_table` bitflag: block is a fluid (counts toward world surface and motion blocking, not ocean floor).
+pub const BLOCK_MASK_FLUID: u8 = 1u8 << 1u8
+/// `is_solid_table` bitflag: block is foliage (excluded from `hm_motion_blocking_no_leaves`).
+pub const BLOCK_MASK_LEAF: u8 = 1u8 << 2u8
+
+/// `OverflowVoxel.flags` value: generic cross-chunk block write.
+pub const OVERFLOW_FLAG_NONE: u32 = 0u32
+/// `OverflowVoxel.flags` value: tree canopy leaf crossing a chunk border.
+pub const OVERFLOW_FLAG_TREE_LEAF: u32 = 1u32
+/// `OverflowVoxel.flags` value: stamped structure voxel crossing a chunk border.
+pub const OVERFLOW_FLAG_STRUCTURE: u32 = 2u32
+
+/// Cross-chunk voxel write deferred into a `ChunkWork`'s overflow sideband.
+///
+/// `dx` and `dz` are chunk-local coordinates outside `0..16` (within `[-16, 32)`).
+@derive(Copy, Eq)
+pub struct OverflowVoxel {
+    /// Chunk-local X offset (`world_x - cx * 16`).
+    pub dx: i16
+    /// World block Y coordinate.
+    pub y: i16
+    /// Chunk-local Z offset (`world_z - cz * 16`).
+    pub dz: i16
+    /// Block state identifier to apply once the neighbor chunk is writable.
+    pub state_id: u32
+    /// Producer-defined flags (`OVERFLOW_FLAG_*`).
+    pub flags: u32
+}
+
+/// Deferred block-entity NBT stamp referencing a slice inside `.clot`'s data arena.
+@derive(Copy, Eq)
+pub struct BlockEntityStamp {
+    /// World block X coordinate.
+    pub x: i32
+    /// World block Y coordinate.
+    pub y: i32
+    /// World block Z coordinate.
+    pub z: i32
+    /// Byte offset of the normalized `MNBT` payload inside `.clot` `SECT_DATA_ARENA`.
+    pub clot_nbt_off: u32
+    /// Byte length of the normalized `MNBT` payload.
+    pub clot_nbt_len: u32
+    /// Chunk-local block palette index for the block entity.
+    pub state_pal: u16
+    /// Reserved alignment padding (must be `0`).
+    pub pad: u16
+}
+
+/// Initial entity spawn emitted during chunk generation.
+@derive(Copy)
+pub struct SpawnStamp {
+    /// Interned entity key identifier (for example `xxh32("namespace:entity")`).
+    pub entity_key_id: u32
+    /// Spawn X coordinate in world space.
+    pub x: f32
+    /// Spawn Y coordinate in world space.
+    pub y: f32
+    /// Spawn Z coordinate in world space.
+    pub z: f32
+}
+
+/// Decoded 256-byte `MCHK` chunk-buffer header.
+@derive(Eq)
+pub struct MchkHeader {
+    /// Magic word (`MCHK_MAGIC`).
+    pub magic: u32
+    /// Wire ABI version (`MCHK_ABI_VERSION`).
+    pub abi_ver: u32
+    /// Host Minecraft version identifier (`wire.MC_*`).
+    pub mc_version_id: u32
+    /// Worker thread TLS slot index (`0..63`).
+    pub worker_slot: u32
+    /// 64-bit world generation seed.
+    pub world_seed: u64
+    /// `xxh64("namespace:dimension")` identifier.
+    pub dim_hash: u64
+    /// Chunk X coordinate.
+    pub chunk_x: i32
+    /// Chunk Z coordinate.
+    pub chunk_z: i32
+    /// Minimum block Y coordinate (for example `0` or `-64`).
+    pub min_y: i32
+    /// Total vertical block span (for example `128`, `256`, or `384`).
+    pub height: u32
+    /// Nominal fluid sea-level Y coordinate.
+    pub sea_level: i32
+    /// Status and ownership bitmask (`CHUNK_FLAG_*`).
+    pub flags: u32
+    /// Number of queued `OverflowVoxel` records.
+    pub overflow_count: u16
+    /// Number of queued `BlockEntityStamp` records.
+    pub be_count: u16
+    /// Number of queued `SpawnStamp` records.
+    pub spawn_count: u16
+    /// Non-zero voxel counts for up to 24 vertical `16x16x16` sections.
+    pub section_non_empty: [u16; 24]
+}
+
+/// Reusable flat `16x16xH` chunk generation workspace.
+///
+/// Allocate once via `ChunkWork.new(min_y, height)` and reuse across chunks via
+/// `ChunkWork.reset(cx, cz, seed)` with zero heap allocations. Voxels are stored
+/// in flat YZX order `((y - min_y) * 256) + (lz * 16) + lx` (matching contiguous
+/// `16x16x16` Minecraft section slices), and biome quarts in `((qy * 4 + qz) * 4 + qx)`.
+/// All four heightmaps store the Y coordinate of the first block strictly above
+/// the highest matching block (equal to `min_y` when a column is empty).
+pub struct ChunkWork {
+    /// Minimum block Y coordinate covered by this workspace.
+    pub min_y: i16
+    /// Total vertical height in blocks.
+    pub height: u16
+    /// Active chunk X coordinate.
+    pub cx: i32
+    /// Active chunk Z coordinate.
+    pub cz: i32
+    /// Active 64-bit world generation seed.
+    pub seed: u64
+    /// Dimension hash (`xxh64("namespace:id")`) tagged onto `MCHK` headers.
+    pub dim_hash: u64
+    /// Nominal sea level tagged onto `MCHK` headers.
+    pub sea_level: i16
+    /// Ownership and dirty flags (`CHUNK_FLAG_*`).
+    pub flags: u32
+    /// Flat YZX-ordered voxel state IDs (`256 * height` entries).
+    pub voxels: Vec<u32>
+    /// Flat `4x4xceil(height / 4)` biome quart IDs.
+    pub biomes: Vec<u16>
+    /// `WORLD_SURFACE_WG` heightmap indexed `lz * 16 + lx`.
+    pub hm_world_surface: [i16; 256]
+    /// `OCEAN_FLOOR_WG` heightmap indexed `lz * 16 + lx`.
+    pub hm_ocean_floor: [i16; 256]
+    /// `MOTION_BLOCKING` heightmap indexed `lz * 16 + lx`.
+    pub hm_motion_blocking: [i16; 256]
+    /// `MOTION_BLOCKING_NO_LEAVES` heightmap indexed `lz * 16 + lx`.
+    pub hm_motion_blocking_no_leaves: [i16; 256]
+    /// Deferred cross-chunk voxel writes within the `+-16`-block neighbor halo.
+    pub overflow: Vec<OverflowVoxel>
+    /// Deferred initial entity spawns emitted for this chunk.
+    pub spawn_stamps: Vec<SpawnStamp>
+    /// Deferred block-entity NBT stamps emitted for this chunk.
+    pub block_entities: Vec<BlockEntityStamp>
+}
+
+priv fn i16_to_le_u16(v: i16) -> u16 {
+    (v.to_i32() & 0xFFFFi32).to_u16()
+}
+
+priv fn canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 {
+        0.0f32
+    } else if !(v == v) {
+        std.f32.from_bits(0x7FC00000u32)
+    } else {
+        v
+    }
+}
+
+priv fn clamp_u16_len(n: u64) -> u16 {
+    if n > 65535u64 { 65535u16 } else { n.to_u16() }
+}
+
+priv fn fill_heightmap(mut hm: [i16; 256], val: i16) -> [i16; 256] {
+    let i: u64 = 0u64
+    while i < CHUNK_COLUMNS {
+        hm[i] = val
+        i += 1u64
+    }
+    hm
+}
+
+priv fn reset_heightmaps(mut w: ChunkWork) {
+    let base: i16 = w.min_y
+    let i: u64 = 0u64
+    while i < CHUNK_COLUMNS {
+        w.hm_world_surface[i] = base
+        w.hm_ocean_floor[i] = base
+        w.hm_motion_blocking[i] = base
+        w.hm_motion_blocking_no_leaves[i] = base
+        i += 1u64
+    }
+}
+
+/// Returns the number of vertical `4x4x4` biome quart slices for `height`.
+pub fn quart_layers_for(height: u16) -> u64 {
+    let h: u64 = height.to_u64()
+    if h == 0u64 {
+        0u64
+    } else {
+        (h + QUART_SIZE - 1u64) / QUART_SIZE
+    }
+}
+
+/// Allocates a new reusable `ChunkWork` covering `Y in [min_y, min_y + height)`.
+///
+/// Pre-allocates the voxel, biome quart, and sideband buffers so subsequent calls
+/// to `reset`, `stage_noise`, `stage_surface`, `stage_carve`, and `recompute_heightmaps`
+/// perform zero heap allocations.
+pub fn ChunkWork.new(min_y: i16, height: u16) -> ChunkWork {
+    let total_voxels: u64 = CHUNK_COLUMNS * height.to_u64()
+    let total_biomes: u64 = QUARTS_PER_LAYER * quart_layers_for(height)
+    let hm_ws: [i16; 256] = fill_heightmap(mut [0i16; 256], min_y)
+    let hm_of: [i16; 256] = fill_heightmap(mut [0i16; 256], min_y)
+    let hm_mb: [i16; 256] = fill_heightmap(mut [0i16; 256], min_y)
+    let hm_nl: [i16; 256] = fill_heightmap(mut [0i16; 256], min_y)
+    ChunkWork {
+        min_y: min_y,
+        height: height,
+        cx: 0i32,
+        cz: 0i32,
+        seed: 0u64,
+        dim_hash: 0u64,
+        sea_level: 0i16,
+        flags: 0u32,
+        voxels: Vec.filled<u32>(total_voxels, 0u32),
+        biomes: Vec.filled<u16>(total_biomes, 0u16),
+        hm_world_surface: hm_ws,
+        hm_ocean_floor: hm_of,
+        hm_motion_blocking: hm_mb,
+        hm_motion_blocking_no_leaves: hm_nl,
+        overflow: Vec.with_capacity<OverflowVoxel>(MAX_OVERFLOW_VOXELS),
+        spawn_stamps: Vec.with_capacity<SpawnStamp>(MAX_SPAWN_STAMPS),
+        block_entities: Vec.with_capacity<BlockEntityStamp>(64u64),
+    }
+}
+
+/// Clears `w` in place for chunk `(cx, cz)` and `seed` with zero heap allocations.
+pub fn ChunkWork.reset(mut w: ChunkWork, cx: i32, cz: i32, seed: u64) {
+    w.cx = cx
+    w.cz = cz
+    w.seed = seed
+    w.flags = 0u32
+    let vn: u64 = w.voxels.len()
+    let vi: u64 = 0u64
+    while vi < vn {
+        w.voxels[vi] = 0u32
+        vi += 1u64
+    }
+    let bn: u64 = w.biomes.len()
+    let bi: u64 = 0u64
+    while bi < bn {
+        w.biomes[bi] = 0u16
+        bi += 1u64
+    }
+    reset_heightmaps(mut w)
+    w.overflow.clear()
+    w.spawn_stamps.clear()
+    w.block_entities.clear()
+}
+
+/// Returns the flat YZX index for `(lx, y, lz)`, or `.None` if out of bounds.
+pub fn ChunkWork.voxel_index(w: ChunkWork, lx: i32, y: i32, lz: i32) -> Option<u64> {
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 {
+        return .None
+    }
+    let ry: i32 = y - w.min_y.to_i32()
+    if ry < 0i32 || ry >= w.height.to_i32() {
+        return .None
+    }
+    let idx: u64 = ry.to_u64() * CHUNK_COLUMNS + lz.to_u64() * CHUNK_SIZE_X + lx.to_u64()
+    if idx < w.voxels.len() {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+/// Reads the voxel state ID at chunk-local `(lx, y, lz)`, or `0` when out of bounds.
+pub fn ChunkWork.get(w: ChunkWork, lx: i32, y: i32, lz: i32) -> u32 {
+    if w.voxel_index(lx, y, lz) is .Some(idx) {
+        w.voxels[idx]
+    } else {
+        0u32
+    }
+}
+
+/// Writes `state` at chunk-local `(lx, y, lz)`. Ignores out-of-bounds coordinates safely.
+pub fn ChunkWork.set(mut w: ChunkWork, lx: i32, y: i32, lz: i32, state: u32) {
+    if w.voxel_index(lx, y, lz) is .Some(idx) {
+        w.voxels[idx] = state
+        w.flags = w.flags | CHUNK_FLAG_DIRTY_VOXELS
+    }
+}
+
+/// Writes `state` into `w.voxels` when `(lx, lz)` is inside `0..16`, or appends an
+/// `OverflowVoxel` when `(lx, lz)` lies in the `+-16`-block neighbor halo.
+///
+/// Returns `true` if the voxel was recorded, or `false` if clipped vertically,
+/// outside the `+-16` halo, or if `w.overflow` already reached `MAX_OVERFLOW_VOXELS`.
+pub fn ChunkWork.set_or_overflow(
+    mut w: ChunkWork,
+    lx: i32,
+    y: i32,
+    lz: i32,
+    state: u32,
+    flags: u32,
+) -> bool {
+    let ry: i32 = y - w.min_y.to_i32()
+    if ry < 0i32 || ry >= w.height.to_i32() {
+        return false
+    }
+    if lx >= 0i32 && lx < 16i32 && lz >= 0i32 && lz < 16i32 {
+        let idx: u64 = ry.to_u64() * CHUNK_COLUMNS + lz.to_u64() * CHUNK_SIZE_X + lx.to_u64()
+        if idx < w.voxels.len() {
+            w.voxels[idx] = state
+            w.flags = w.flags | CHUNK_FLAG_DIRTY_VOXELS
+            return true
+        }
+        return false
+    }
+    let lo_xz: i32 = -OVERFLOW_HALO
+    let hi_xz: i32 = 16i32 + OVERFLOW_HALO
+    if lx < lo_xz || lx >= hi_xz || lz < lo_xz || lz >= hi_xz {
+        return false
+    }
+    if y < -32768i32 || y > 32767i32 {
+        return false
+    }
+    if w.overflow.len() >= MAX_OVERFLOW_VOXELS {
+        return false
+    }
+    w.overflow.push(OverflowVoxel {
+        dx: lx.to_i16(),
+        y: y.to_i16(),
+        dz: lz.to_i16(),
+        state_id: state,
+        flags: flags,
+    })
+    true
+}
+
+/// Appends a deferred `SpawnStamp` when `w.spawn_stamps` is below `MAX_SPAWN_STAMPS`.
+pub fn ChunkWork.push_spawn(mut w: ChunkWork, stamp: SpawnStamp) -> bool {
+    if w.spawn_stamps.len() >= MAX_SPAWN_STAMPS {
+        return false
+    }
+    w.spawn_stamps.push(stamp)
+    true
+}
+
+/// Writes `biome_id` into the `4x4x4` biome quart at `(qx, qy, qz)`.
+/// Ignores out-of-bounds quart coordinates safely.
+pub fn ChunkWork.set_biome_quart(mut w: ChunkWork, qx: i32, qy: i32, qz: i32, biome_id: u16) {
+    if qx < 0i32 || qx >= 4i32 || qz < 0i32 || qz >= 4i32 || qy < 0i32 {
+        return
+    }
+    let layers: u64 = quart_layers_for(w.height)
+    let qyu: u64 = qy.to_u64()
+    if qyu >= layers {
+        return
+    }
+    let idx: u64 = (qyu * QUART_SIZE + qz.to_u64()) * QUART_SIZE + qx.to_u64()
+    if idx < w.biomes.len() {
+        w.biomes[idx] = biome_id
+        w.flags = w.flags | CHUNK_FLAG_DIRTY_BIOMES
+    }
+}
+
+/// Reads the `4x4x4` biome quart at `(qx, qy, qz)`, or `0` when out of bounds.
+pub fn ChunkWork.get_biome_quart(w: ChunkWork, qx: i32, qy: i32, qz: i32) -> u16 {
+    if qx < 0i32 || qx >= 4i32 || qz < 0i32 || qz >= 4i32 || qy < 0i32 {
+        return 0u16
+    }
+    let layers: u64 = quart_layers_for(w.height)
+    let qyu: u64 = qy.to_u64()
+    if qyu >= layers {
+        return 0u16
+    }
+    let idx: u64 = (qyu * QUART_SIZE + qz.to_u64()) * QUART_SIZE + qx.to_u64()
+    if idx < w.biomes.len() {
+        w.biomes[idx]
+    } else {
+        0u16
+    }
+}
+
+/// Reads the biome ID covering chunk-local block `(lx, y, lz)` (clamped to valid quarts).
+pub fn ChunkWork.biome_at_block(w: ChunkWork, lx: i32, y: i32, lz: i32) -> u16 {
+    let layers: u64 = quart_layers_for(w.height)
+    if layers == 0u64 || w.biomes.len() == 0u64 {
+        return 0u16
+    }
+    let cx_i: i32 = if lx < 0i32 { 0i32 } else if lx > 15i32 { 15i32 } else { lx }
+    let cz_i: i32 = if lz < 0i32 { 0i32 } else if lz > 15i32 { 15i32 } else { lz }
+    let max_ry: i32 = w.height.to_i32() - 1i32
+    let ry: i32 = y - w.min_y.to_i32()
+    let cy_i: i32 = if ry < 0i32 { 0i32 } else if ry > max_ry { max_ry } else { ry }
+    w.get_biome_quart(cx_i / 4i32, cy_i / 4i32, cz_i / 4i32)
+}
+
+/// Recomputes all four heightmaps from `w.voxels` using `is_solid_table`.
+///
+/// Each entry of `is_solid_table` holds either `0` (air/transparent), `1` (solid,
+/// equivalent to `BLOCK_MASK_SOLID`), or a bitwise combination of `BLOCK_MASK_SOLID`,
+/// `BLOCK_MASK_FLUID`, and `BLOCK_MASK_LEAF`. States outside `is_solid_table` are
+/// treated as `0`. Performs zero heap allocations.
+pub fn ChunkWork.recompute_heightmaps(mut w: ChunkWork, is_solid_table: [u8]) {
+    let h: u64 = w.height.to_u64()
+    let base: i32 = w.min_y.to_i32()
+    let base16: i16 = w.min_y
+    let tlen: u64 = is_solid_table.len()
+    let vlen: u64 = w.voxels.len()
+    let col: u64 = 0u64
+    while col < CHUNK_COLUMNS {
+        let ws: i16 = base16
+        let of: i16 = base16
+        let mb: i16 = base16
+        let nl: i16 = base16
+        let found: u8 = 0u8
+        let y_off: u64 = h
+        while y_off > 0u64 && found != 0x0Fu8 {
+            y_off -= 1u64
+            let idx: u64 = y_off * CHUNK_COLUMNS + col
+            let st: u32 = if idx < vlen { w.voxels[idx] } else { 0u32 }
+            let stu: u64 = st.to_u64()
+            let mask: u8 = if stu < tlen { is_solid_table[stu] } else { 0u8 }
+            if mask != 0u8 {
+                let top_y: i16 = (base + y_off.to_i32() + 1i32).to_i16()
+                let is_solid: bool = (mask & BLOCK_MASK_SOLID) != 0u8
+                let is_fluid: bool = (mask & BLOCK_MASK_FLUID) != 0u8
+                let is_leaf: bool = (mask & BLOCK_MASK_LEAF) != 0u8
+                if (found & 1u8) == 0u8 {
+                    ws = top_y
+                    found = found | 1u8
+                }
+                if (found & 2u8) == 0u8 && is_solid && !is_fluid {
+                    of = top_y
+                    found = found | 2u8
+                }
+                if (found & 4u8) == 0u8 && (is_solid || is_fluid || is_leaf) {
+                    mb = top_y
+                    found = found | 4u8
+                }
+                if (found & 8u8) == 0u8 && !is_leaf && (is_solid || is_fluid) {
+                    nl = top_y
+                    found = found | 8u8
+                }
+            }
+        }
+        w.hm_world_surface[col] = ws
+        w.hm_ocean_floor[col] = of
+        w.hm_motion_blocking[col] = mb
+        w.hm_motion_blocking_no_leaves[col] = nl
+        col += 1u64
+    }
+}
+
+/// Counts non-zero voxels in each vertical `16x16x16` section (up to `MAX_SECTIONS = 24`).
+pub fn ChunkWork.section_non_empty_counts(w: ChunkWork) -> [u16; 24] {
+    let counts: [u16; 24] = [0u16; 24]
+    let total_secs: u64 = (w.height.to_u64() + SECTION_HEIGHT - 1u64) / SECTION_HEIGHT
+    let secs: u64 = if total_secs > MAX_SECTIONS { MAX_SECTIONS } else { total_secs }
+    let vlen: u64 = w.voxels.len()
+    let s: u64 = 0u64
+    while s < secs {
+        let start: u64 = s * SECTION_VOXELS
+        let end_raw: u64 = start + SECTION_VOXELS
+        let end: u64 = if end_raw > vlen { vlen } else { end_raw }
+        let c: u16 = 0u16
+        let i: u64 = start
+        while i < end {
+            if w.voxels[i] != 0u32 {
+                c += 1u16
+            }
+            i += 1u64
+        }
+        counts[s] = c
+        s += 1u64
+    }
+    counts
+}
+
+/// Serializes the 256-byte little-endian `MCHK` header for `w` into `out[0..256]`.
+///
+/// Returns `false` if `out.len() < MCHK_HEADER_BYTES`. Performs zero heap allocations.
+pub fn ChunkWork.write_mchk_header(
+    w: ChunkWork,
+    mc_version_id: u32,
+    worker_slot: u32,
+    mut out: [u8],
+) -> bool {
+    if out.len() < MCHK_HEADER_BYTES {
+        return false
+    }
+    let z: u64 = 0u64
+    while z < MCHK_HEADER_BYTES {
+        out[z] = 0u8
+        z += 1u64
+    }
+    wire.put_u32_le(mut out, MCHK_OFF_MAGIC, MCHK_MAGIC)
+    wire.put_u32_le(mut out, MCHK_OFF_ABI_VER, MCHK_ABI_VERSION)
+    wire.put_u32_le(mut out, MCHK_OFF_MC_VERSION_ID, mc_version_id)
+    wire.put_u32_le(mut out, MCHK_OFF_WORKER_SLOT, worker_slot)
+    wire.put_u64_le(mut out, MCHK_OFF_WORLD_SEED, w.seed)
+    wire.put_u64_le(mut out, MCHK_OFF_DIM_HASH, w.dim_hash)
+    wire.put_i32_le(mut out, MCHK_OFF_CHUNK_X, w.cx)
+    wire.put_i32_le(mut out, MCHK_OFF_CHUNK_Z, w.cz)
+    wire.put_i32_le(mut out, MCHK_OFF_MIN_Y, w.min_y.to_i32())
+    wire.put_u32_le(mut out, MCHK_OFF_HEIGHT, w.height.to_u32())
+    wire.put_i32_le(mut out, MCHK_OFF_SEA_LEVEL, w.sea_level.to_i32())
+    wire.put_u32_le(mut out, MCHK_OFF_FLAGS, w.flags)
+    wire.put_u16_le(mut out, MCHK_OFF_OVERFLOW_COUNT, clamp_u16_len(w.overflow.len()))
+    wire.put_u16_le(mut out, MCHK_OFF_BE_COUNT, clamp_u16_len(w.block_entities.len()))
+    wire.put_u16_le(mut out, MCHK_OFF_SPAWN_COUNT, clamp_u16_len(w.spawn_stamps.len()))
+    let counts: [u16; 24] = w.section_non_empty_counts()
+    let s: u64 = 0u64
+    while s < MAX_SECTIONS {
+        wire.put_u16_le(mut out, MCHK_OFF_SECTION_NON_EMPTY + s * 2u64, counts[s])
+        s += 1u64
+    }
+    true
+}
+
+/// Decodes and validates a 256-byte little-endian `MCHK` header from `src`.
+///
+/// Returns `.None` if `src` is shorter than `MCHK_HEADER_BYTES`, has the wrong
+/// magic word, or declares an unsupported ABI version.
+pub fn read_mchk_header(src: [u8]) -> Option<MchkHeader> {
+    if src.len() < MCHK_HEADER_BYTES {
+        return .None
+    }
+    let magic: u32 = wire.get_u32_le(src, MCHK_OFF_MAGIC)
+    let abi_ver: u32 = wire.get_u32_le(src, MCHK_OFF_ABI_VER)
+    if magic != MCHK_MAGIC || abi_ver != MCHK_ABI_VERSION {
+        return .None
+    }
+    let counts: [u16; 24] = [0u16; 24]
+    let s: u64 = 0u64
+    while s < MAX_SECTIONS {
+        counts[s] = wire.get_u16_le(src, MCHK_OFF_SECTION_NON_EMPTY + s * 2u64)
+        s += 1u64
+    }
+    .Some(MchkHeader {
+        magic: magic,
+        abi_ver: abi_ver,
+        mc_version_id: wire.get_u32_le(src, MCHK_OFF_MC_VERSION_ID),
+        worker_slot: wire.get_u32_le(src, MCHK_OFF_WORKER_SLOT),
+        world_seed: wire.get_u64_le(src, MCHK_OFF_WORLD_SEED),
+        dim_hash: wire.get_u64_le(src, MCHK_OFF_DIM_HASH),
+        chunk_x: wire.get_i32_le(src, MCHK_OFF_CHUNK_X),
+        chunk_z: wire.get_i32_le(src, MCHK_OFF_CHUNK_Z),
+        min_y: wire.get_i32_le(src, MCHK_OFF_MIN_Y),
+        height: wire.get_u32_le(src, MCHK_OFF_HEIGHT),
+        sea_level: wire.get_i32_le(src, MCHK_OFF_SEA_LEVEL),
+        flags: wire.get_u32_le(src, MCHK_OFF_FLAGS),
+        overflow_count: wire.get_u16_le(src, MCHK_OFF_OVERFLOW_COUNT),
+        be_count: wire.get_u16_le(src, MCHK_OFF_BE_COUNT),
+        spawn_count: wire.get_u16_le(src, MCHK_OFF_SPAWN_COUNT),
+        section_non_empty: counts,
+    })
+}
+
+priv fn hash_heightmap(mut h: std.hash.Blake3, hm: [i16; 256], mut buf: [u8; 256]) {
+    let i: u64 = 0u64
+    while i < CHUNK_COLUMNS {
+        let j: u64 = 0u64
+        while j < 128u64 {
+            wire.put_u16_le(mut buf, j * 2u64, i16_to_le_u16(hm[i + j]))
+            j += 1u64
+        }
+        h.update(buf[0u64..256u64])
+        i += 128u64
+    }
+}
+
+/// Computes a canonical little-endian BLAKE3-256 digest over `w`'s coordinates,
+/// seed, dimension metadata, voxels, biome quarts, all four heightmaps, overflow
+/// voxels, spawn stamps, and block-entity stamps.
+///
+/// Streaming and zero-heap-allocation for cross-OS determinism verification.
+pub fn ChunkWork.blake3_digest(w: ChunkWork) -> [u8; 32] {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    let buf: [u8; 256] = [0u8; 256]
+
+    // Header frame (38 bytes).
+    wire.put_u32_le(mut buf, 0u64, MCHK_MAGIC)
+    wire.put_u32_le(mut buf, 4u64, MCHK_ABI_VERSION)
+    wire.put_u16_le(mut buf, 8u64, i16_to_le_u16(w.min_y))
+    wire.put_u16_le(mut buf, 10u64, w.height)
+    wire.put_i32_le(mut buf, 12u64, w.cx)
+    wire.put_i32_le(mut buf, 16u64, w.cz)
+    wire.put_u64_le(mut buf, 20u64, w.seed)
+    wire.put_u64_le(mut buf, 28u64, w.dim_hash)
+    wire.put_u16_le(mut buf, 36u64, i16_to_le_u16(w.sea_level))
+    h.update(buf[0u64..38u64])
+
+    // Voxels (length-prefixed, 64 x u32 per 256-byte chunk).
+    let vn: u64 = w.voxels.len()
+    wire.put_u64_le(mut buf, 0u64, vn)
+    h.update(buf[0u64..8u64])
+    let vi: u64 = 0u64
+    while vi < vn {
+        let take: u64 = if vn - vi < 64u64 { vn - vi } else { 64u64 }
+        let k: u64 = 0u64
+        while k < take {
+            wire.put_u32_le(mut buf, k * 4u64, w.voxels[vi + k])
+            k += 1u64
+        }
+        h.update(buf[0u64..take * 4u64])
+        vi += take
+    }
+
+    // Biome quarts (length-prefixed, 128 x u16 per 256-byte chunk).
+    let bn: u64 = w.biomes.len()
+    wire.put_u64_le(mut buf, 0u64, bn)
+    h.update(buf[0u64..8u64])
+    let bi: u64 = 0u64
+    while bi < bn {
+        let take: u64 = if bn - bi < 128u64 { bn - bi } else { 128u64 }
+        let k: u64 = 0u64
+        while k < take {
+            wire.put_u16_le(mut buf, k * 2u64, w.biomes[bi + k])
+            k += 1u64
+        }
+        h.update(buf[0u64..take * 2u64])
+        bi += take
+    }
+
+    // All four heightmaps (4 x 512 bytes).
+    hash_heightmap(mut h, w.hm_world_surface, mut buf)
+    hash_heightmap(mut h, w.hm_ocean_floor, mut buf)
+    hash_heightmap(mut h, w.hm_motion_blocking, mut buf)
+    hash_heightmap(mut h, w.hm_motion_blocking_no_leaves, mut buf)
+
+    // OverflowVoxel sideband (14 bytes per entry).
+    let on: u64 = w.overflow.len()
+    wire.put_u64_le(mut buf, 0u64, on)
+    h.update(buf[0u64..8u64])
+    let oi: u64 = 0u64
+    while oi < on {
+        let ov: OverflowVoxel = w.overflow[oi]
+        wire.put_u16_le(mut buf, 0u64, i16_to_le_u16(ov.dx))
+        wire.put_u16_le(mut buf, 2u64, i16_to_le_u16(ov.y))
+        wire.put_u16_le(mut buf, 4u64, i16_to_le_u16(ov.dz))
+        wire.put_u32_le(mut buf, 6u64, ov.state_id)
+        wire.put_u32_le(mut buf, 10u64, ov.flags)
+        h.update(buf[0u64..14u64])
+        oi += 1u64
+    }
+
+    // SpawnStamp sideband (16 bytes per entry, canonicalizing -0.0 and NaN).
+    let sn: u64 = w.spawn_stamps.len()
+    wire.put_u64_le(mut buf, 0u64, sn)
+    h.update(buf[0u64..8u64])
+    let si: u64 = 0u64
+    while si < sn {
+        let sp: SpawnStamp = w.spawn_stamps[si]
+        wire.put_u32_le(mut buf, 0u64, sp.entity_key_id)
+        wire.put_f32_le(mut buf, 4u64, canon_f32(sp.x))
+        wire.put_f32_le(mut buf, 8u64, canon_f32(sp.y))
+        wire.put_f32_le(mut buf, 12u64, canon_f32(sp.z))
+        h.update(buf[0u64..16u64])
+        si += 1u64
+    }
+
+    // BlockEntityStamp sideband (24 bytes per entry).
+    let en: u64 = w.block_entities.len()
+    wire.put_u64_le(mut buf, 0u64, en)
+    h.update(buf[0u64..8u64])
+    let ei: u64 = 0u64
+    while ei < en {
+        let be: BlockEntityStamp = w.block_entities[ei]
+        wire.put_i32_le(mut buf, 0u64, be.x)
+        wire.put_i32_le(mut buf, 4u64, be.y)
+        wire.put_i32_le(mut buf, 8u64, be.z)
+        wire.put_u32_le(mut buf, 12u64, be.clot_nbt_off)
+        wire.put_u32_le(mut buf, 16u64, be.clot_nbt_len)
+        wire.put_u16_le(mut buf, 20u64, be.state_pal)
+        wire.put_u16_le(mut buf, 22u64, be.pad)
+        h.update(buf[0u64..24u64])
+        ei += 1u64
+    }
+
+    h.finish()
+}
