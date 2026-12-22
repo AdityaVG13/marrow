@@ -66,6 +66,7 @@ public final class HostAbi {
     public static final long HF_OUT_MOVE_FLAGS = 0x388L, HF_OUT_MOVE_FLY_SPEED = 0x38CL, HF_OUT_MOVE_WALK_MULT = 0x390L;
     public static final long HF_OUT_MOVE_STEP_H = 0x394L, HF_OUT_MOVE_THRUST = 0x398L, HF_OUT_MOVE_GRAV_MULT = 0x3A4L;
     public static final long HF_OUT_BREAK_SPEED = 0x3B0L, HF_HELD_SLOT_FLAGS = 0x3B4L, HF_HELD_STACK = 0x3B8L, HF_HELD_STACK_BYTES = 16L;
+    public static final long HF_OUT_FOG_RGBA = 0x3C8L;
 
     // Telemetry & Combat/Loot Mailbox (0x400..0x5FF)
     public static final long OFF_BOOT_US = 0x400L, OFF_CLOT_MMAP_US = 0x408L, OFF_DISPATCH_NS = 0x410L, OFF_GPU_PASS_NS = 0x418L;

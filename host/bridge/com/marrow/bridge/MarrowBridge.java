@@ -10,7 +10,7 @@ public final class MarrowBridge {
     private static volatile boolean errorLogged;
     private static final double[] FULL_CUBE = { 0d, 0d, 0d, 16d, 16d, 16d };
     private static volatile double[][] shapeBoxes = new double[0][];
-    public static volatile int shapeGeneration;
+    public static volatile int shapeGeneration, fogOverrideRgba;
 
     public interface Dispatcher {
         int onHook(long hookBit);
@@ -118,5 +118,7 @@ public final class MarrowBridge {
         return FULL_CUBE;
     }
 
+    public static void setFogOverride(int rgba) { fogOverrideRgba = rgba; }
+    public static float blendFog(float base, int rgba, int shift) { float a = (rgba & 0xFF) / 255f; return base * (1f - a) + (((rgba >>> shift) & 0xFF) / 255f) * a; }
     private static void logOnce(Throwable t) { if (!errorLogged) { errorLogged = true; System.err.println("[Marrow] hook error: " + t); } }
 }

@@ -81,6 +81,8 @@ public final class MarrowAgent {
         private static final MethodTypeDesc MTD_IRES = MethodTypeDesc.of(CD_Object, CD_int, CD_int);
         private static final MethodTypeDesc MTD_WRAP = MethodTypeDesc.of(CD_Object.arrayType(), CD_Object.arrayType(), CD_int);
         private static final MethodTypeDesc MTD_II = MethodTypeDesc.of(CD_void, CD_int, CD_int);
+        private static final MethodTypeDesc MTD_FOG = MethodTypeDesc.of(CD_float, CD_float, CD_int, CD_int);
+        private static final MethodTypeDesc MTD_FFFF = MethodTypeDesc.of(CD_void, CD_float, CD_float, CD_float, CD_float);
 
         private final Instrumentation inst;
         private final NativeRuntime rt;
@@ -138,8 +140,8 @@ public final class MarrowAgent {
                      "net/minecraft/server/packs/repository/PackRepository", "net/minecraft/server/level/ServerLevel",
                      "net/minecraft/client/multiplayer/ClientLevel", "net/minecraft/server/level/ServerPlayerGameMode",
                      "net/minecraft/world/item/BlockItem", "net/minecraft/commands/Commands",
-                     "net/minecraft/client/gui/screens/Screen",
-                     "fgo", "ezv", "gex", "lt", "atp", "aqu", "fzf", "aqw", "cso", "eu", "fod",
+                     "net/minecraft/client/gui/screens/Screen", "net/minecraft/client/renderer/fog/FogRenderer",
+                     "fgo", "ezv", "ger", "gex", "lt", "atp", "aqu", "fzf", "aqw", "cso", "eu", "fod",
                      "net/minecraft/server/MinecraftServer", "net/minecraft/server/players/PlayerList",
                      "net/minecraft/server/network/ServerCommonPacketListenerImpl" -> true;
                 case "com/mojang/blaze3d/platform/Window", "fam" -> headless;
@@ -211,6 +213,8 @@ public final class MarrowAgent {
                 case "eu" -> (m.equals("a") && d.equals("(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V")) ? atHead(b -> b.aload(1).aload(2).loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onCommandExec", MTD_OSI)) : null;
                 case "net/minecraft/client/gui/screens/Screen" -> (m.equals("extractRenderStateWithTooltipAndSubtitles") && d.endsWith(";IIF)V")) ? atRet(b -> callScr(b, MC_26_1_2)) : null;
                 case "fod" -> (m.equals("c") && d.equals("(Lfhz;IIF)V")) ? atRet(b -> callScr(b, MC_1_21_1)) : null;
+                case "net/minecraft/client/renderer/fog/FogRenderer" -> (m.equals("computeFogColor") && d.equals("(Lnet/minecraft/client/Camera;FLnet/minecraft/client/multiplayer/ClientLevel;IFLorg/joml/Vector4f;)V")) ? tintFog(false) : null;
+                case "ger" -> (m.equals("a") && d.equals("(Lffy;FLfzf;IF)V")) ? tintFog(true) : null;
                 case "com/mojang/blaze3d/platform/Window", "fam" -> (headless && (m.equals("<init>") || m.equals("createGlfwWindow")))
                     ? beforeInvoke(Opcode.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwCreateWindow",
                         b -> b.loadConstant(0x00020004).iconst_0().invokestatic(CD_GLFW, "glfwWindowHint", MTD_II)) : null;
@@ -237,6 +241,22 @@ public final class MarrowAgent {
         private static CodeTransform vetoBreak(int t) { return atHead(b -> { Label c = b.newLabel(); b.loadConstant(EV_BLOCK_BREAK).aload(0).aload(1).aconst_null().aconst_null().loadConstant(t).invokestatic(CD_BRIDGE, "onBlockEvent", MTD_BLOCK).iconst_1().iand().ifeq(c).iconst_0().ireturn().labelBinding(c); }); }
         private static CodeTransform vetoInteract(String r, int t) { return atHead(b -> { Label c = b.newLabel(); b.loadConstant(EV_BLOCK_INTERACT).aload(2).aload(5).aload(1).aload(4).loadConstant(t).invokestatic(CD_BRIDGE, "onBlockEvent", MTD_BLOCK).iconst_1().iand().ifeq(c).iconst_0().loadConstant(t).invokestatic(CD_BRIDGE, "interactionResult", MTD_IRES).checkcast(ClassDesc.ofInternalName(r)).areturn().labelBinding(c); }); }
         private static CodeTransform vetoPlace(String r, int t) { return atHead(b -> { Label c = b.newLabel(); b.loadConstant(EV_BLOCK_PLACE).aload(0).aload(1).aconst_null().aconst_null().loadConstant(t).invokestatic(CD_BRIDGE, "onBlockEvent", MTD_BLOCK).iconst_1().iand().ifeq(c).iconst_1().loadConstant(t).invokestatic(CD_BRIDGE, "interactionResult", MTD_IRES).checkcast(ClassDesc.ofInternalName(r)).areturn().labelBinding(c); }); }
+        private static CodeTransform tintFog(boolean is121) {
+            ClassDesc own = ClassDesc.ofInternalName(is121 ? "ger" : "org/joml/Vector4f");
+            String[] ch = is121 ? new String[] { "d", "e", "f" } : new String[] { "x", "y", "z" };
+            return atRet(b -> {
+                Label done = b.newLabel(); int rgba = b.allocateLocal(TypeKind.INT);
+                b.getstatic(CD_BRIDGE, "fogOverrideRgba", CD_int).dup().istore(rgba).sipush(0xFF).iand().ifeq(done);
+                for (int i = 0; i < 3; i++) {
+                    if (!is121) b.aload(6).aload(6).getfield(own, ch[i], CD_float); else b.getstatic(own, ch[i], CD_float);
+                    b.iload(rgba).loadConstant(24 - i * 8).invokestatic(CD_BRIDGE, "blendFog", MTD_FOG);
+                    if (!is121) b.putfield(own, ch[i], CD_float); else b.putstatic(own, ch[i], CD_float);
+                }
+                if (is121) b.getstatic(own, "d", CD_float).getstatic(own, "e", CD_float).getstatic(own, "f", CD_float).fconst_0()
+                    .invokestatic(ClassDesc.ofInternalName("com/mojang/blaze3d/systems/RenderSystem"), "clearColor", MTD_FFFF);
+                b.labelBinding(done);
+            });
+        }
         private static CodeTransform atRet(Consumer<CodeBuilder> fn) { return (b, e) -> { if (e instanceof ReturnInstruction r && r.opcode() == Opcode.RETURN) fn.accept(b); b.with(e); }; }
         private static CodeTransform atHead(Consumer<CodeBuilder> fn) { return atBoth(fn, null); }
         private static CodeTransform atBoth(Consumer<CodeBuilder> h, Consumer<CodeBuilder> r) {

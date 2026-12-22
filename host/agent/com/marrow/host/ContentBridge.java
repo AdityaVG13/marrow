@@ -83,6 +83,11 @@ public final class ContentBridge {
             Object[] bspProps = new Object[STATE_ORDER.length];
             Object north = c(cl, is121, "ji", "net.minecraft.core.Direction").getField(is121 ? "c" : "NORTH").get(null);
             for (BlockEntry b : loaded.blocks()) {
+                double[] sh = b.shapeBox();
+                if (sh != null && sh.length >= 6 && !b.id().isEmpty() && !(boolean) mHas.invoke(blkReg, mId.invoke(null, b.id())))
+                    com.marrow.bridge.MarrowBridge.registerBlockShape(b.defId(), sh[0], sh[1], sh[2], sh[3], sh[4], sh[5]);
+            }
+            for (BlockEntry b : loaded.blocks()) {
                 if (b.id().isEmpty()) continue;
                 Object rid = mId.invoke(null, b.id()); if ((boolean) mHas.invoke(blkReg, rid)) continue;
                 Object props = mOf.invoke(null); mStr.invoke(props, b.hardness(), b.blastRes());

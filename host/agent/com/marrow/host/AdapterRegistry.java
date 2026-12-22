@@ -18,7 +18,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private final float[] matBuf = new float[16];
     private final double[] mxBuf = new double[1], myBuf = new double[1];
     private final long[] prevKeys = new long[8];
-    private int prevButtons, mcVer, readyFrames;
+    private int prevButtons, mcVer, readyFrames, lastFrameFog;
     public int lastMoveFlags, lastBotKeys; public float lastBotYaw, lastBotPitch;
     private Object mc, cursorScreen, resConsume, resFail, invMat;
     private ClassLoader loader;
@@ -445,6 +445,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
 
     public boolean isVirtualInputActive() { return virtualInputActive; }
     public int applyOut(int flags) {
+        int fog = rt.frame.get(INT_LE, HF_OUT_FOG_RGBA); if (fog != lastFrameFog) { lastFrameFog = fog; MarrowBridge.fogOverrideRgba = fog; }
         if ((flags & OUT_BAKE_ICONS) != 0) content.flushIconBakes(loader, mc, is121);
         if ((flags & OUT_UNGRAB_CURSOR) != 0) setCursorGrab(false); else if ((flags & OUT_GRAB_CURSOR) != 0) setCursorGrab(true);
         boolean moveOvr = (flags & OUT_MOVEMENT_OVERRIDE) != 0; int mf = moveOvr ? rt.frame.get(INT_LE, HF_OUT_MOVE_FLAGS) : 0;

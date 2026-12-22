@@ -37,6 +37,7 @@ public final class HostSelfTest {
             testXxh64();
             testNativeRuntimeNoDllAndRings(tmp);
             testClotContentReader();
+            testMshpAndFogHooks(tmp);
             testVirtualPack();
             testContentBridgeCommandsAndEvents(tmp);
             testStorageAndVirtualPackProxies(tmp);
@@ -451,6 +452,7 @@ public final class HostSelfTest {
         eq(HF_OUT_BREAK_SPEED, 0x3B0, "HF_OUT_BREAK_SPEED");
         eq(HF_HELD_SLOT_FLAGS, 0x3B4, "HF_HELD_SLOT_FLAGS");
         eq(HF_HELD_STACK, 0x3B8, "HF_HELD_STACK");
+        eq(HF_OUT_FOG_RGBA, 0x3C8, "HF_OUT_FOG_RGBA");
         eq(HF_COMBAT_LOOT_MAILBOX, 0x540, "HF_COMBAT_LOOT_MAILBOX");
         eq(HF_COMBAT_LOOT_DROPS, 0x570, "HF_COMBAT_LOOT_DROPS");
 
@@ -465,7 +467,7 @@ public final class HostSelfTest {
             {0x100, 224}, {HF_LOCAL_PLAYER_ENTITY, 8}, {HF_TARGET_ENTITY_ID, 8},
             {HF_TARGET_BLOCK_FACE, 1}, {HF_KEY_MODS_MASK, 1}, {HF_PERM_LEVEL, 1},
             {0x200, 352}, {0x360, 40}, {HF_OUT_MOVE_BLOCK, 40}, {HF_OUT_BREAK_SPEED, 4},
-            {HF_HELD_SLOT_FLAGS, 4}, {HF_HELD_STACK, 16},
+            {HF_HELD_SLOT_FLAGS, 4}, {HF_HELD_STACK, 16}, {HF_OUT_FOG_RGBA, 4},
             {0x400, 320}, {HF_COMBAT_LOOT_MAILBOX, 192}, {0x600, 1792}, {0xD00, 768}
         };
         boolean[] used = new boolean[(int) HOST_FRAME_BYTES];
@@ -558,6 +560,144 @@ public final class HostSelfTest {
     private static void expectBadMcnt(byte[] b, String label) {
         try { ClotContentReader.parse(b); throw new AssertionError("expected rejection: " + label); }
         catch (IllegalArgumentException ok) { passed++; }
+    }
+
+    private static byte[] withMshp(byte[] base, int[] blockIdxs, long[] packed) {
+        int extOff = (base.length + 7) & ~7;
+        int total = extOff + 16 + blockIdxs.length * 16;
+        byte[] out = Arrays.copyOf(base, total);
+        var bb = java.nio.ByteBuffer.wrap(out).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(8, bb.getInt(8) | ClotContentReader.CONTENT_FLAG_BLOCK_SHAPES);
+        bb.putLong(16, total);
+        bb.putInt(0x4C, extOff);
+        bb.putInt(extOff, ClotContentReader.MSHP_MAGIC).putInt(extOff + 4, blockIdxs.length).putInt(extOff + 8, 16).putInt(extOff + 12, 0);
+        for (int i = 0; i < blockIdxs.length; i++) {
+            int e = extOff + 16 + i * 16;
+            bb.putInt(e, blockIdxs[i]).putInt(e + 4, 0).putLong(e + 8, packed[i]);
+        }
+        return out;
+    }
+
+    private static void testMshpAndFogHooks(Path tmp) throws Throwable {
+        // 1. Valid sparse MSHP: node 3..13, absent block -> null, explicit full cube 0, empty box 0x101010000000, slab + clamp/invert/high-bits
+        byte[] base = buildBlocksMcnt(
+            new String[] { "laserio:laser_node", "marrow:cube", "marrow:explicit_full", "marrow:no_col", "marrow:slab" },
+            new int[5], new int[5]);
+        long slab = 0x000800000000L; // [0,0,0, 16-16, 16-8, 16-16]
+        byte[] shaped = withMshp(base, new int[] { 0, 2, 3, 4 }, new long[] { 0x030303030303L, 0L, 0x101010000000L, slab });
+        var pk = ClotContentReader.parse(shaped);
+        check(Arrays.equals(pk.blocks()[0].shapeBox(), new double[] { 3, 3, 3, 13, 13, 13 }), "MSHP sparse node 3..13");
+        check(pk.blocks()[1].shapeBox() == null, "MSHP omitted block stays null");
+        check(Arrays.equals(pk.blocks()[2].shapeBox(), new double[] { 0, 0, 0, 16, 16, 16 }), "MSHP explicit 0 -> full cube");
+        check(Arrays.equals(pk.blocks()[3].shapeBox(), new double[] { 0, 0, 0, 0, 0, 0 }), "MSHP 0x101010000000 -> empty box");
+        check(Arrays.equals(pk.blocks()[4].shapeBox(), new double[] { 0, 0, 0, 16, 8, 16 }), "MSHP slab 0..16,0..8,0..16");
+        // Clamp >16, inverted axis ordering, ignored high 16 bits
+        long messy = 0xFFFF_04_02_FF_02_0C_14L; // x: min(20,16)=16 vs 16-16=0 -> 0..16; y: 12 vs 14 -> 12..14; z: 2 vs 12 -> 2..12
+        check(Arrays.equals(ClotContentReader.unpackShapeU48(messy), new double[] { 0, 12, 2, 16, 14, 12 }), "MSHP clamp/order/high16");
+        // Empty MSHP table (scnt == 0) is valid
+        var pkEmpty = ClotContentReader.parse(withMshp(base, new int[0], new long[0]));
+        check(pkEmpty.blocks()[0].shapeBox() == null, "MSHP scnt=0 leaves null");
+        // Cleared flag ignores trailing MSHP
+        byte[] cleared = shaped.clone();
+        java.nio.ByteBuffer.wrap(cleared).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(8, ClotContentReader.CONTENT_FLAG_BLAKE3);
+        check(ClotContentReader.parse(cleared).blocks()[0].shapeBox() == null, "MSHP ignored when flag cleared");
+
+        // 2. Corrupt MSHP rejection
+        int extOff = java.nio.ByteBuffer.wrap(shaped).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(0x4C);
+        int poolOff = java.nio.ByteBuffer.wrap(shaped).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(24);
+        byte[] bZeroExt = shaped.clone(); java.nio.ByteBuffer.wrap(bZeroExt).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x4C, 0);
+        expectBadMcnt(bZeroExt, "MSHP ext_off=0");
+        byte[] bOverlap = shaped.clone(); java.nio.ByteBuffer.wrap(bOverlap).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x4C, poolOff);
+        expectBadMcnt(bOverlap, "MSHP overlaps pool");
+        byte[] bOobExt = shaped.clone(); java.nio.ByteBuffer.wrap(bOobExt).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x4C, shaped.length - 8);
+        expectBadMcnt(bOobExt, "MSHP header OOB");
+        byte[] bMagic = shaped.clone(); bMagic[extOff] ^= (byte) 0xFF;
+        expectBadMcnt(bMagic, "MSHP bad magic");
+        byte[] bStride = shaped.clone(); java.nio.ByteBuffer.wrap(bStride).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(extOff + 8, 12);
+        expectBadMcnt(bStride, "MSHP bad stride");
+        byte[] bCnt = shaped.clone(); java.nio.ByteBuffer.wrap(bCnt).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(extOff + 4, 5);
+        expectBadMcnt(bCnt, "MSHP body OOB with scnt==blocks");
+        byte[] bCntHi = shaped.clone(); java.nio.ByteBuffer.wrap(bCntHi).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(extOff + 4, 6);
+        expectBadMcnt(bCntHi, "MSHP scnt > blocks");
+        expectBadMcnt(Arrays.copyOf(shaped, shaped.length - 1), "MSHP truncated");
+        expectBadMcnt(withMshp(base, new int[] { 5 }, new long[] { 0x030303030303L }), "MSHP block_idx >= blocks");
+        expectBadMcnt(withMshp(base, new int[] { 1, 1 }, new long[] { 1L, 2L }), "MSHP duplicate block_idx");
+        expectBadMcnt(withMshp(base, new int[] { 2, 1 }, new long[] { 1L, 2L }), "MSHP unsorted block_idx");
+
+        // 3. Fog override: HostFrame HF_OUT_FOG_RGBA sync + FogRenderer (26.1.2) & ger (1.21.1) bytecode execution
+        MarrowBridge.setFogOverride(0);
+        try {
+            NativeRuntime rt = new NativeRuntime(tmp, tmp, null, null, false, false);
+            AdapterRegistry ar = new AdapterRegistry(rt);
+            rt.frame.set(INT_LE, HF_OUT_FOG_RGBA, 0x8F2D1AFF);
+            ar.applyOut(0);
+            eq(MarrowBridge.fogOverrideRgba, 0x8F2D1AFF, "applyOut syncs HF_OUT_FOG_RGBA rust-red");
+            rt.frame.set(INT_LE, HF_OUT_FOG_RGBA, 0x4B1D52FF);
+            ar.applyOut(0);
+            eq(MarrowBridge.fogOverrideRgba, 0x4B1D52FF, "applyOut syncs HF_OUT_FOG_RGBA ash-violet");
+            rt.frame.set(INT_LE, HF_OUT_FOG_RGBA, 0);
+            ar.applyOut(0);
+            eq(MarrowBridge.fogOverrideRgba, 0, "applyOut clears fog override");
+            MarrowBridge.setFogOverride(0x8F2D1AFF);
+            ar.applyOut(0);
+            eq(MarrowBridge.fogOverrideRgba, 0x8F2D1AFF, "unchanged HF_OUT_FOG_RGBA preserves direct setFogOverride");
+            MarrowBridge.setFogOverride(0);
+
+            MarrowAgent.Transformer tr = new MarrowAgent.Transformer(null, null, null, false);
+            Map<String, String> fs = new LinkedHashMap<>();
+            fs.put("org/joml/Vector4f.java", "package org.joml; public class Vector4f { public float x, y, z, w; public Vector4f set(float a, float b, float c, float d) { x=a; y=b; z=c; w=d; return this; } }");
+            fs.put("net/minecraft/client/Camera.java", "package net.minecraft.client; public class Camera {}");
+            fs.put("net/minecraft/client/multiplayer/ClientLevel.java", "package net.minecraft.client.multiplayer; public class ClientLevel {}");
+            fs.put("net/minecraft/client/renderer/fog/FogRenderer.java", "package net.minecraft.client.renderer.fog; import net.minecraft.client.Camera; import net.minecraft.client.multiplayer.ClientLevel; import org.joml.Vector4f; public class FogRenderer { private void computeFogColor(Camera c, float pt, ClientLevel l, int rd, float d, Vector4f out) { out.set(0.2f, 0.4f, 0.6f, 1.0f); } public void run(Vector4f out) { computeFogColor(null, 0f, null, 8, 0f, out); } }");
+            fs.put("ffy.java", "public class ffy {}");
+            fs.put("fzf.java", "public class fzf {}");
+            fs.put("com/mojang/blaze3d/systems/RenderSystem.java", "package com.mojang.blaze3d.systems; public class RenderSystem { public static float r, g, b, a; public static int calls; public static void clearColor(float x, float y, float z, float w) { r=x; g=y; b=z; a=w; calls++; } }");
+            fs.put("ger.java", "import com.mojang.blaze3d.systems.RenderSystem; public class ger { private static float d, e, f; public static void a(ffy c, float pt, fzf l, int rd, float dk) { d=0.2f; e=0.4f; f=0.6f; RenderSystem.clearColor(d, e, f, 0f); } public static float[] rgb() { return new float[] { d, e, f }; } }");
+            try (var baseCl = compileStubs(tmp.resolve("fog-stubs"), fs)) {
+                byte[] frOrig = Files.readAllBytes(tmp.resolve("fog-stubs").resolve("net/minecraft/client/renderer/fog/FogRenderer.class"));
+                byte[] gerOrig = Files.readAllBytes(tmp.resolve("fog-stubs").resolve("ger.class"));
+                byte[] frOut = tr.transform(null, baseCl, "net/minecraft/client/renderer/fog/FogRenderer", null, null, frOrig);
+                byte[] gerOut = tr.transform(null, baseCl, "ger", null, null, gerOrig);
+                check(frOut != null && verifyWithDummyHierarchy(frOut), "FogRenderer 26.1.2 transformed & verified");
+                check(gerOut != null && verifyWithDummyHierarchy(gerOut), "ger 1.21.1 transformed & verified");
+                var tCl = new ClassLoader(baseCl) {
+                    @Override protected Class<?> loadClass(String n, boolean r) throws ClassNotFoundException {
+                        if ("net.minecraft.client.renderer.fog.FogRenderer".equals(n)) return defineClass(n, frOut, 0, frOut.length);
+                        if ("ger".equals(n)) return defineClass(n, gerOut, 0, gerOut.length);
+                        return super.loadClass(n, r);
+                    }
+                };
+                Class<?> cV4 = baseCl.loadClass("org.joml.Vector4f"), cFr = tCl.loadClass("net.minecraft.client.renderer.fog.FogRenderer");
+                Object fr = cFr.getConstructor().newInstance(), v4 = cV4.getConstructor().newInstance();
+                var mRun = cFr.getMethod("run", cV4);
+                mRun.invoke(fr, v4);
+                check(Math.abs(cV4.getField("x").getFloat(v4) - 0.2f) < 1e-6f && cV4.getField("w").getFloat(v4) == 1.0f, "26 fog off keeps base");
+                MarrowBridge.setFogOverride(0xFF000000);
+                mRun.invoke(fr, v4);
+                check(Math.abs(cV4.getField("x").getFloat(v4) - 0.2f) < 1e-6f, "26 fog alpha=0 keeps base");
+                MarrowBridge.setFogOverride(0x8F2D1AFF);
+                mRun.invoke(fr, v4);
+                check(Math.abs(cV4.getField("x").getFloat(v4) - 0x8F / 255f) < 1e-6f && Math.abs(cV4.getField("y").getFloat(v4) - 0x2D / 255f) < 1e-6f && Math.abs(cV4.getField("z").getFloat(v4) - 0x1A / 255f) < 1e-6f && cV4.getField("w").getFloat(v4) == 1.0f, "26 fog rust-red full blend");
+                MarrowBridge.setFogOverride(0xFF000080);
+                mRun.invoke(fr, v4);
+                float aHalf = 128f / 255f;
+                check(Math.abs(cV4.getField("x").getFloat(v4) - (0.2f * (1f - aHalf) + aHalf)) < 1e-5f && Math.abs(cV4.getField("y").getFloat(v4) - 0.4f * (1f - aHalf)) < 1e-5f, "26 fog partial alpha blend");
+
+                Class<?> cGer = tCl.loadClass("ger"), cRs = baseCl.loadClass("com.mojang.blaze3d.systems.RenderSystem");
+                var mGerA = cGer.getMethod("a", baseCl.loadClass("ffy"), float.class, baseCl.loadClass("fzf"), int.class, float.class);
+                var mGerRgb = cGer.getMethod("rgb");
+                MarrowBridge.setFogOverride(0); cRs.getField("calls").setInt(null, 0);
+                mGerA.invoke(null, null, 0f, null, 8, 0f);
+                float[] rgb0 = (float[]) mGerRgb.invoke(null);
+                check(Math.abs(rgb0[0] - 0.2f) < 1e-6f && cRs.getField("calls").getInt(null) == 1, "121 fog off keeps base and 1 clearColor");
+                MarrowBridge.setFogOverride(0x4B1D52FF);
+                mGerA.invoke(null, null, 0f, null, 8, 0f);
+                float[] rgb1 = (float[]) mGerRgb.invoke(null);
+                check(Math.abs(rgb1[0] - 0x4B / 255f) < 1e-6f && Math.abs(rgb1[1] - 0x1D / 255f) < 1e-6f && Math.abs(rgb1[2] - 0x52 / 255f) < 1e-6f && Math.abs(cRs.getField("r").getFloat(null) - 0x4B / 255f) < 1e-6f && cRs.getField("a").getFloat(null) == 0f, "121 fog ash-violet updates d/e/f and clearColor");
+            }
+        } finally {
+            MarrowBridge.setFogOverride(0);
+        }
     }
 
     private static byte[] buildSyntheticMcnt() {
@@ -1056,9 +1196,10 @@ public final class HostSelfTest {
                 "net/minecraft/core/registries/BuiltInRegistries", "net/minecraft/server/packs/repository/PackRepository",
                 "net/minecraft/server/MinecraftServer", "net/minecraft/server/level/ServerLevel", "net/minecraft/client/multiplayer/ClientLevel",
                 "net/minecraft/server/level/ServerPlayerGameMode", "net/minecraft/world/item/BlockItem", "net/minecraft/commands/Commands",
-                "net/minecraft/client/gui/screens/Screen", "net/minecraft/server/players/PlayerList", "net/minecraft/server/network/ServerCommonPacketListenerImpl" });
+                "net/minecraft/client/gui/screens/Screen", "net/minecraft/client/renderer/fog/FogRenderer",
+                "net/minecraft/server/players/PlayerList", "net/minecraft/server/network/ServerCommonPacketListenerImpl" });
         verifyRealJar(trHeadless, Path.of("C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\libraries\\com\\mojang\\minecraft\\1.21.1\\minecraft-1.21.1-client.jar"),
-            new String[] { "fam", "fgo", "ezv", "gex", "lt", "atp", "aqu", "fzf", "aqw", "cso", "eu", "fod", "net/minecraft/server/MinecraftServer" });
+            new String[] { "fam", "fgo", "ezv", "ger", "gex", "lt", "atp", "aqu", "fzf", "aqw", "cso", "eu", "fod", "net/minecraft/server/MinecraftServer" });
     }
 
     private static void verifyRealJar(MarrowAgent.Transformer tr, Path jar, String[] targets) throws Exception {
@@ -1266,13 +1407,14 @@ public final class HostSelfTest {
             MarrowBridge.clearBlockShapes();
             MarrowBridge.activeHooksMask = 0L;
             MarrowBridge.registerBlockShape(2, 4, 4, 4, 12, 12, 12);
-            byte[] mcnt = buildBlocksMcnt(
+            byte[] mcnt = withMshp(buildBlocksMcnt(
                 new String[] { "ember:pedestal", "ember:forge", "ember:node", "ember:valve" },
                 new int[] { 0, ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT,
                     ClotContentReader.STATE_FACING_6 | ClotContentReader.STATE_WATERLOGGED | ClotContentReader.STATE_POWERED,
                     ClotContentReader.STATE_FACING | ClotContentReader.STATE_FACING_6 },
                 new int[] { ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE,
-                    ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE });
+                    ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE }),
+                new int[] { 3 }, new long[] { 0x030303030303L });
             NativeRuntime rt = mockClotRuntime(tmp, mcnt);
             AdapterRegistry ar = new AdapterRegistry(rt);
             MarrowBridge.dispatcher = ar;
@@ -1313,6 +1455,8 @@ public final class HostSelfTest {
             for (Object rs : allReg) eq(cSt.getField("initCacheCount").getInt(rs), 1, "26 initCache called once per registered state");
             Object initShape = cSt.getField("cachedShape").get(nodeDef);
             check("VoxelShape[x0=4.0, y0=4.0, z0=4.0, x1=12.0, y1=12.0, z1=12.0]".equals(String.valueOf(initShape)), "26 initCache saw pre-registered non-cube shape: " + initShape);
+            Object valveDef = cBlk.getMethod("defaultBlockState").invoke(valve);
+            check("VoxelShape[x0=3.0, y0=3.0, z0=3.0, x1=13.0, y1=13.0, z1=13.0]".equals(String.valueOf(cSt.getField("cachedShape").get(valveDef))), "26 initCache saw MSHP shape before initCache");
             int boxesBefore = cBlk.getField("boxCalls").getInt(null);
             Object sh1 = cBlk.getMethod("probeShape", cSt).invoke(node, nodeDef);
             Object sh2 = cBlk.getMethod("probeShape", cSt).invoke(node, nodeDef);
@@ -1594,12 +1738,13 @@ public final class HostSelfTest {
             MarrowBridge.clearBlockShapes();
             MarrowBridge.activeHooksMask = 0L;
             MarrowBridge.registerBlockShape(1, 4, 4, 4, 12, 12, 12);
-            byte[] mcnt = buildBlocksMcnt(
+            byte[] mcnt = withMshp(buildBlocksMcnt(
                 new String[] { "ember:forge", "ember:node", "ember:valve" },
                 new int[] { ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT,
                     ClotContentReader.STATE_FACING_6 | ClotContentReader.STATE_WATERLOGGED | ClotContentReader.STATE_POWERED,
                     ClotContentReader.STATE_FACING | ClotContentReader.STATE_FACING_6 },
-                new int[] { ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE });
+                new int[] { ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE }),
+                new int[] { 2 }, new long[] { 0x101010000000L });
             NativeRuntime rt = mockClotRuntime(tmp, mcnt);
             AdapterRegistry ar = new AdapterRegistry(rt);
             MarrowBridge.dispatcher = ar;
@@ -1634,6 +1779,8 @@ public final class HostSelfTest {
             for (Object rs : allReg) eq(cDtc.getField("initCacheCount").getInt(rs), 1, "121 dtc.a() initCache called once per state");
             Object initShape = cDtc.getField("cachedShape").get(nodeDef);
             check("exv[x0=4.0, y0=4.0, z0=4.0, x1=12.0, y1=12.0, z1=12.0]".equals(String.valueOf(initShape)), "121 initCache saw pre-registered non-cube shape: " + initShape);
+            Object valveDef = cBlk.getMethod("o").invoke(valve);
+            check("exv[x0=0.0, y0=0.0, z0=0.0, x1=0.0, y1=0.0, z1=0.0]".equals(String.valueOf(cDtc.getField("cachedShape").get(valveDef))), "121 initCache saw MSHP empty box before initCache");
             int boxesBefore = cBlk.getField("boxCalls").getInt(null);
             Object sh1 = cBlk.getMethod("probeShape", cDtc).invoke(node, nodeDef);
             Object sh2 = cBlk.getMethod("probeShape", cDtc).invoke(node, nodeDef);

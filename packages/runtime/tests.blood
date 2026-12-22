@@ -535,6 +535,12 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         // Verify opt-in showcase (slot 6), laserio (slot 7), and headless mesh/particle clearing.
         test_verify_showcase_and_laserio_singleton(f_addr)
 
+        // Verify queued POST /config updates drain on HOOK_CLIENT_TICK and update active hooks.
+        test_verify_pending_config_drain_singleton(f_addr)
+
+        // Verify multi-slot .clot mounting (0..15), slot-0 tie precedence, and config keys.
+        test_verify_multi_slot_clot_singleton(base_dir)?
+
         // Mark pack change post-init, then verify shutdown saves `marrow.bcfg` and removes `control.json`.
         assert test_set_cfg(1u64, "pack", "3") == 0i32
         let cfg_file: str = bcfg_path(base_dir)
@@ -544,7 +550,22 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert queued_particle_count(core_shut) == 0u32
         assert core_shut.particles.staging.len() == 0u64
         assert !core_shut.meshes.ready && !core_shut.particles.ready
+        assert core_shut.clot_addr == 0u64 && core_shut.clot_len == 0u64
+        let csi: u64 = 0u64
+        while csi < MAX_MMAP_SLOTS.to_u64() {
+            assert core_shut.clot_addrs[csi] == 0u64 && core_shut.clot_lens[csi] == 0u64
+            csi += 1u64
+        }
         std.hot.box_put<RuntimeCore>(core_h, move core_shut)
+        let b_shut: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_shut.clot_addr == 0u64 && b_shut.clot_len == 0u64
+        assert b_shut.extra_content_packs.len() == 0u64
+        let bsi: u64 = 0u64
+        while bsi < MAX_MMAP_SLOTS.to_u64() {
+            assert b_shut.clot_addrs[bsi] == 0u64 && b_shut.clot_lens[bsi] == 0u64
+            bsi += 1u64
+        }
+        std.hot.box_put<HostBridge>(bh, move b_shut)
 
         let ctrl_after: bool = std.sys.Fs.exists(ctrl_path)?
         assert !ctrl_after
@@ -1308,5 +1329,335 @@ test "mesh_particle_renderer_lifecycle_and_laserio_demo_beams" {
         assert !core.particles.ready && core.particles.atlas_cols == 4u32 && core.particles.atlas_rows == 2u32
         gpu.ParticleRenderer.destroy(mut core.particles)
         assert core.particles.staging.len() == 0u64
+    }
+}
+
+priv fn test_verify_pending_config_drain_singleton(f_addr: u64) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+    let bh: u64 = bridge_handle()
+
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+
+    let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert c0.agent.pending_configs.is_empty()
+    c0.agent.pending_configs.push(agent.ConfigUpdate { key: "laserio.enabled", value: "1" })
+    c0.agent.pending_configs.push(agent.ConfigUpdate { key: "laserio.demo", value: "1" })
+    c0.agent.pending_configs.push(agent.ConfigUpdate { key: "showcase.enabled", value: "1" })
+    c0.agent.pending_configs.push(agent.ConfigUpdate { key: "showcase.theme", value: "dark" })
+    c0.agent.pending_configs.push(agent.ConfigUpdate { key: "showcase.tab", value: "1" })
+    // Invalid value in the middle must not halt draining or overwrite prior valid value.
+    c0.agent.pending_configs.push(agent.ConfigUpdate { key: "showcase.tab", value: "99" })
+    c0.agent.pending_configs.push(agent.ConfigUpdate { key: "custom.drained", value: "live-ok" })
+    std.hot.box_put<RuntimeCore>(ch, move c0)
+
+    let _t1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+    let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert c1.agent.pending_configs.is_empty()
+    assert c1.laserio_enabled && c1.laserio_demo
+    assert c1.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()]
+    assert c1.showcase_enabled
+    assert c1.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()]
+    assert (c1.active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+    std.hot.box_put<RuntimeCore>(ch, move c1)
+
+    let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+    assert m1.showcase.open
+    assert m1.showcase.mode == kit_vanilla.VanillaTheme.dark().mode
+    assert m1.showcase.tab == showcase.TAB_IO
+    std.hot.box_put<BuiltinMods>(mh, move m1)
+
+    provide { RuntimeHost(bh) } {
+        assert marrow.Host.cfg("custom.drained", "") == "live-ok"
+    }
+
+    // Disabling laserio.demo via pending_configs clears HOOK_WORLD_RENDER_INSTANCED on next tick.
+    let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    c2.agent.pending_configs.push(agent.ConfigUpdate { key: "laserio.demo", value: "0" })
+    c2.agent.pending_configs.push(agent.ConfigUpdate { key: "laserio.enabled", value: "0" })
+    c2.agent.pending_configs.push(agent.ConfigUpdate { key: "showcase.enabled", value: "0" })
+    c2.agent.pending_configs.push(agent.ConfigUpdate { key: "showcase.theme", value: "light" })
+    c2.agent.pending_configs.push(agent.ConfigUpdate { key: "showcase.tab", value: "0" })
+    std.hot.box_put<RuntimeCore>(ch, move c2)
+
+    let _t2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+    let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+    assert !m2.showcase.open
+    assert m2.showcase.mode == kit_vanilla.VanillaTheme.light().mode
+    assert m2.showcase.tab == showcase.TAB_SMELT
+    std.hot.box_put<BuiltinMods>(mh, move m2)
+}
+
+priv fn test_verify_multi_slot_clot_singleton(base_dir: str) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { std.sys.IoError } {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let bh: u64 = bridge_handle()
+
+    // Build slot-1 `.clot` with colliding key, unique keys, content def, locale, model, and class patch.
+    let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.add_asset(mut cb1, "marrow:hello.txt", "from-slot-1")
+    pack.ClotBuilder.add_asset(mut cb1, "marrow:alpha.txt", "alpha-slot-1")
+    pack.ClotBuilder.add_asset(mut cb1, "marrow:zeta.txt", "zeta-slot-1")
+    pack.ClotBuilder.add_asset(mut cb1, "extra:item.txt", "extra-ns")
+    pack.ClotBuilder.add_class_patch(mut cb1, "net/minecraft/client/Minecraft", 0xBEEFu64, "SHADOWED")
+    pack.ClotBuilder.add_class_patch(mut cb1, "com/example/Extra", 0x1234u64, "DEADBEEF")
+
+    let cpb1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let sap_hash: u64 = content.id_hash("extra", "sapphire_ore")
+    content.ContentPackBuilder.add_block(mut cpb1, "extra", "sapphire_ore", content.BlockDef {
+        id_hash: sap_hash
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 4.0f32
+        blast_res: 8.0f32
+        light_level: 2u8
+        min_tool_tier: 2u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_SOLID
+        flags: content.BLK_OPAQUE
+        state_bits: 0u16
+        model_id: 0u32
+        loot_table_id: 0u32
+        map_color: 0x2244EEFFu32
+    })
+    let content1: Vec<u8> = content.ContentPackBuilder.finish(move cpb1)
+    pack.ClotBuilder.set_section_bytes(mut cb1, pack.SECT_CONTENT_DEFS, 1u32, content1.view_of())
+
+    // MLOC v1 entries sorted ascending by key_hash.
+    let lk_a: u64 = std.hash.xxh64("block.demo.ruby_ore", 0u64)
+    let lv_a: str = "Shadowed"
+    let lk_b: u64 = std.hash.xxh64("block.extra.sapphire_ore", 0u64)
+    let lv_b: str = "Sapphire Ore"
+    let loc1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    loc1.push_u32_le(0x434F4C4Du32)
+    loc1.push_u32_le(1u32)
+    loc1.push_u32_le(2u32)
+    loc1.push_u32_le((lv_a.len() + lv_b.len()).to_u32())
+    if lk_a < lk_b {
+        loc1.push_u64_le(lk_a)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(lv_a.len().to_u32())
+        loc1.push_u64_le(lk_b)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(lv_a.len().to_u32())
+        loc1.push_u32_le(lv_b.len().to_u32())
+        loc1.push_str(lv_a)
+        loc1.push_str(lv_b)
+    } else {
+        loc1.push_u64_le(lk_b)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(lv_b.len().to_u32())
+        loc1.push_u64_le(lk_a)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(0u32)
+        loc1.push_u32_le(lv_b.len().to_u32())
+        loc1.push_u32_le(lv_a.len().to_u32())
+        loc1.push_str(lv_b)
+        loc1.push_str(lv_a)
+    }
+    pack.ClotBuilder.set_section_bytes(mut cb1, pack.SECT_LOCALIZATION, 2u32, loc1.view_of())
+
+    // MMDL v1 section with 1 entry (1 quad = 32 B) only in slot 1.
+    let mkey: u64 = (9u64 << 16u64) | 1u64
+    let mmdl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    mmdl.push_u32_le(0x4C444D4Du32)
+    mmdl.push_u32_le(1u32)
+    mmdl.push_u32_le(1u32)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u64_le(mkey)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u16_le(1u16)
+    mmdl.push_u16_le(0xFFFFu16)
+    mmdl.push_u16_le(0u16)
+    mmdl.push_byte(0u8)
+    mmdl.push_byte(0u8)
+    let qi: u64 = 0u64
+    while qi < 32u64 {
+        mmdl.push_byte(0x5Au8)
+        qi += 1u64
+    }
+    pack.ClotBuilder.set_section_bytes(mut cb1, pack.SECT_MODELS_PACK, 1u32, mmdl.view_of())
+
+    // Tagged binary subtable only in slot 1.
+    let bt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    bt.push_u32_le(1u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0x54414731u32)
+    bt.push_u32_le(32u32)
+    bt.push_u32_le(4u32)
+    bt.push_u32_le(0u32)
+    bt.push_str("BIN1")
+    pack.ClotBuilder.set_bin_tables(mut cb1, bt.view_of())
+
+    let extra1_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb1)
+    let extra1_path: str = path_join(base_dir, "extra1.clot")
+    std.sys.Fs.write_atomic(extra1_path, extra1_bytes.view_of())?
+
+    assert test_mmap(1u64, extra1_path) == extra1_bytes.len().to_i64()
+
+    let cm: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert cm.clot_addrs[0u64] == cm.clot_addr && cm.clot_lens[0u64] == cm.clot_len
+    assert cm.clot_addrs[1u64] != 0u64 && cm.clot_lens[1u64] == extra1_bytes.len()
+    std.hot.box_put<RuntimeCore>(ch, move cm)
+
+    // Slot 0 wins on collision; slot 1 serves unique keys.
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("marrow:hello.txt", 0u64)) == "hello-clot"
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("marrow:alpha.txt", 0u64)) == "alpha-slot-1"
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("marrow:zeta.txt", 0u64)) == "zeta-slot-1"
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("extra:item.txt", 0u64)) == "extra-ns"
+    assert rt_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("marrow:nope.txt", 0u64), 0u64, 0u64) == 0i64
+
+    // QUERY_ASSET_LIST merges, sorts, and deduplicates across slots 0..15.
+    let all_raw: Vec<u8> = test_bytes_query(wire.QUERY_ASSET_LIST, 0u64)
+    let all_paths: Vec<str> = split_nul_paths(all_raw.view_of())
+    assert all_paths.len() == 4u64
+    assert all_paths[0u64] == "extra:item.txt"
+    assert all_paths[1u64] == "marrow:alpha.txt"
+    assert all_paths[2u64] == "marrow:hello.txt"
+    assert all_paths[3u64] == "marrow:zeta.txt"
+
+    let m_raw: Vec<u8> = test_bytes_query(wire.QUERY_ASSET_LIST, std.hash.xxh64("marrow", 0u64))
+    let m_paths: Vec<str> = split_nul_paths(m_raw.view_of())
+    assert m_paths.len() == 3u64
+    assert m_paths[0u64] == "marrow:alpha.txt"
+    assert m_paths[1u64] == "marrow:hello.txt"
+    assert m_paths[2u64] == "marrow:zeta.txt"
+
+    // Class patches, raw sections, and baked model quads scan slots in order.
+    assert test_str_query(wire.QUERY_CLASS_PATCH, std.hash.xxh64("net/minecraft/client/Minecraft", 0u64)) == "CAFEBABE"
+    assert test_str_query(wire.QUERY_CLASS_PATCH, std.hash.xxh64("com/example/Extra", 0u64)) == "DEADBEEF"
+    assert test_str_query(wire.QUERY_CLOT_SECTION, pack.SECT_RECIPE_GRAPH) == "MRCP-DATA"
+    assert rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_MODELS_PACK, 0u64, 0u64) == mmdl.len().to_i64()
+    let qbuf: Vec<u8> = test_bytes_query(wire.QUERY_MODEL_QUADS, mkey)
+    assert qbuf.len() == 32u64 && qbuf[0u64] == 0x5Au8
+
+    // RuntimeHost.asset and RuntimeData scan slots 0..15 with slot 0 precedence.
+    let ruby_hash: u64 = content.id_hash("demo", "ruby_ore")
+    provide { RuntimeHost(bh), RuntimeData(bh) } {
+        let abuf: [u8; 32] = [0u8; 32]
+        let n0: i64 = marrow.Host.asset(std.hash.xxh64("marrow:hello.txt", 0u64), mut abuf)
+        assert n0 == 10i64 && bytes_to_str(abuf[0u64..10u64]) == "hello-clot"
+        let n1: i64 = marrow.Host.asset(std.hash.xxh64("marrow:alpha.txt", 0u64), mut abuf)
+        assert n1 == 12i64 && bytes_to_str(abuf[0u64..12u64]) == "alpha-slot-1"
+        assert marrow.Host.asset(0x13572468u64, mut abuf) == -1i64
+
+        assert marrow.Data.find_block(ruby_hash) is .Some(_)
+        assert marrow.Data.find_block(sap_hash) is .Some(_)
+        assert marrow.Data.recipe_count() == 7u32
+
+        let lbuf: [u8; 32] = [0u8; 32]
+        let ln0: u32 = marrow.Data.localize(lk_a, mut lbuf)
+        assert ln0 == 8u32 && bytes_to_str(lbuf[0u64..8u64]) == "Ruby Ore"
+        let ln1: u32 = marrow.Data.localize(lk_b, mut lbuf)
+        assert ln1 == 12u32 && bytes_to_str(lbuf[0u64..12u64]) == "Sapphire Ore"
+
+        let bbuf: [u8; 16] = [0u8; 16]
+        let bn: i64 = marrow.Data.read_bin_subtable(0x54414731u32, mut bbuf)
+        assert bn == 4i64 && bytes_to_str(bbuf[0u64..4u64]) == "BIN1"
+    }
+
+    // Config-driven extra slots (`clot_path.<1..15>` and `clot_path_<1..15>`) and bounds checks.
+    assert test_set_cfg(0u64, "clot_path.0", extra1_path) == -2i32
+    assert test_set_cfg(0u64, "clot_path.16", extra1_path) == -2i32
+    assert test_set_cfg(0u64, "clot_path_abc", extra1_path) == -2i32
+    assert test_set_cfg(0u64, "clot_path.", extra1_path) == -2i32
+
+    let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.add_asset(mut cb2, "slot2:only.txt", "two")
+    let extra2_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb2)
+    let extra2_path: str = path_join(base_dir, "extra2.clot")
+    std.sys.Fs.write_atomic(extra2_path, extra2_bytes.view_of())?
+
+    let cb3: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.add_asset(mut cb3, "slot3:only.txt", "three")
+    let extra3_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb3)
+    let extra3_path: str = path_join(base_dir, "extra3.clot")
+    std.sys.Fs.write_atomic(extra3_path, extra3_bytes.view_of())?
+
+    assert test_set_cfg(0u64, "clot_path.2", extra2_path) == 0i32
+    assert test_set_cfg(0u64, "clot_path_3", extra3_path) == 0i32
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64)) == "two"
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot3:only.txt", 0u64)) == "three"
+
+    // Empty value unmounts the configured slot cleanly.
+    assert test_set_cfg(0u64, "clot_path.2", "") == 0i32
+    assert rt_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot2:only.txt", 0u64), 0u64, 0u64) == 0i64
+    assert test_str_query(wire.QUERY_ASSET_BYTES, std.hash.xxh64("slot3:only.txt", 0u64)) == "three"
+}
+
+test "multi_slot_clot_helpers_precedence_and_dedup" {
+    provide { sys.SysC, RtC } {
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb0, "assets/m/b.txt", "s0-b")
+        pack.ClotBuilder.add_asset(mut cb0, "assets/m/shared.txt", "s0-shared")
+        let img0: Vec<u8> = pack.ClotBuilder.finish(move cb0)
+
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb1, "assets/m/a.txt", "s1-a")
+        pack.ClotBuilder.add_asset(mut cb1, "assets/m/shared.txt", "s1-shared")
+        pack.ClotBuilder.add_asset(mut cb1, "assets/other/c.txt", "s1-c")
+        let img1: Vec<u8> = pack.ClotBuilder.finish(move cb1)
+
+        let a0: u64 = test_alloc_copy(img0.view_of())
+        defer RtC.mrt_free(a0)
+        let a1: u64 = test_alloc_copy(img1.view_of())
+        defer RtC.mrt_free(a1)
+
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        addrs[0u64] = a0
+        lens[0u64] = img0.len()
+        addrs[15u64] = a1
+        lens[15u64] = img1.len()
+
+        let merged: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
+        let paths: Vec<str> = split_nul_paths(merged.view_of())
+        assert paths.len() == 4u64
+        assert paths[0u64] == "assets/m/a.txt"
+        assert paths[1u64] == "assets/m/b.txt"
+        assert paths[2u64] == "assets/m/shared.txt"
+        assert paths[3u64] == "assets/other/c.txt"
+
+        let filtered: Vec<u8> = clot_slots_build_asset_list(addrs, lens, std.hash.xxh64("m", 0u64))
+        let fpaths: Vec<str> = split_nul_paths(filtered.view_of())
+        assert fpaths.len() == 3u64
+        assert fpaths[2u64] == "assets/m/shared.txt"
+
+        match clot_slots_locate_asset(addrs, lens, std.hash.xxh64("assets/m/shared.txt", 0u64)) {
+            .Some((src, dlen)) => {
+                let buf: Vec<u8> = Vec.filled<u8>(dlen, 0u8)
+                sys.SysC.msys_mem_copy(src, mut buf.view_of_mut())
+                assert bytes_to_str(buf.view_of()) == "s0-shared"
+            },
+            .None => assert false,
+        }
+        match clot_slots_locate_asset(addrs, lens, std.hash.xxh64("assets/other/c.txt", 0u64)) {
+            .Some((src, dlen)) => {
+                let buf: Vec<u8> = Vec.filled<u8>(dlen, 0u8)
+                sys.SysC.msys_mem_copy(src, mut buf.view_of_mut())
+                assert bytes_to_str(buf.view_of()) == "s1-c"
+            },
+            .None => assert false,
+        }
     }
 }

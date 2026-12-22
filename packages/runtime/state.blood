@@ -160,6 +160,10 @@ pub struct HostBridge {
     pub clot_addr: u64
     /// Mapped byte length of the mounted `.clot` image in slot 0.
     pub clot_len: u64
+    /// Raw base addresses of mounted `.clot` images across slots `0..15` (`0` if unmounted).
+    pub clot_addrs: [u64; 16]
+    /// Mapped byte lengths of mounted `.clot` images across slots `0..15`.
+    pub clot_lens: [u64; 16]
     /// Active output flags accumulated during the current hook (`wire.OUT_*`).
     pub out_flags: u32
     /// `true` when `Gpu.set_fov` was called during the current hook.
@@ -198,10 +202,16 @@ pub struct HostBridge {
     pub sim: marrow.SimState
     /// Map from SDK v2 texture handle to live OpenGL texture name (when `gl_ready`).
     pub gpu_gl_textures: Map<u32, u32>
-    /// Mounted `.clot` base address matching `sim.content_pack` cache.
+    /// Mounted `.clot` base address matching `sim.content_pack` cache (slot 0 mirror).
     pub cached_clot_addr: u64
-    /// Mounted `.clot` byte length matching `sim.content_pack` cache.
+    /// Mounted `.clot` byte length matching `sim.content_pack` cache (slot 0 mirror).
     pub cached_clot_len: u64
+    /// Mounted `.clot` base addresses across slots `0..15` matching the cached content packs.
+    pub cached_clot_addrs: [u64; 16]
+    /// Mounted `.clot` byte lengths across slots `0..15` matching the cached content packs.
+    pub cached_clot_lens: [u64; 16]
+    /// Additional cached `SECT_CONTENT_DEFS` payloads from later mounted slots in slot order.
+    pub extra_content_packs: Vec<Vec<u8>>
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -254,8 +264,10 @@ pub struct RuntimeCore {
     pub host_flags: u32
     /// Absolute path to the Minecraft game directory.
     pub game_dir: str
-    /// Configured `.clot` path (may be set before `marrow_init`).
+    /// Configured `.clot` path for slot 0 (may be set before `marrow_init`).
     pub clot_path: str
+    /// Configured `.clot` paths across slots `0..15` (slot `0` mirrors `clot_path`).
+    pub clot_paths: Vec<str>
     /// Optional loopback port hint for `marrow/agent` (`0` = ephemeral).
     pub agent_port_hint: u32
     /// Active `.clot` mmap slot (`0`).
@@ -264,6 +276,10 @@ pub struct RuntimeCore {
     pub clot_addr: u64
     /// Mapped byte length of mounted `.clot` in slot 0.
     pub clot_len: u64
+    /// Base addresses of mounted `.clot` images across slots `0..15` (`0` if unmounted).
+    pub clot_addrs: [u64; 16]
+    /// Mapped byte lengths of mounted `.clot` images across slots `0..15`.
+    pub clot_lens: [u64; 16]
     /// Elapsed `.clot` mount + verify time in microseconds.
     pub clot_mmap_us: u64
     /// Elapsed `marrow_init` time in microseconds (`>= 1` after init).
@@ -521,6 +537,8 @@ pub fn HostBridge.new() -> HostBridge {
         is_server_hook: false,
         clot_addr: 0u64,
         clot_len: 0u64,
+        clot_addrs: [0u64; 16],
+        clot_lens: [0u64; 16],
         out_flags: 0u32,
         fov_dirty: false,
         out_fov_scale: 1.0f32,
@@ -542,12 +560,25 @@ pub fn HostBridge.new() -> HostBridge {
         gpu_gl_textures: Map.new<u32, u32>(),
         cached_clot_addr: 0u64,
         cached_clot_len: 0u64,
+        cached_clot_addrs: [0u64; 16],
+        cached_clot_lens: [0u64; 16],
+        extra_content_packs: Vec.new<Vec<u8>>(),
     }
 }
 
 /// Constructs an uninitialized offline `GpuPipeline` via `gpu.init_gpu(0, "")`.
 pub fn offline_gpu() -> gpu.GpuPipeline needs { sys.SysC } {
     gpu.init_gpu(0u64, "")
+}
+
+priv fn empty_clot_paths() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(MAX_MMAP_SLOTS.to_u64())
+    let i: u32 = 0u32
+    while i < MAX_MMAP_SLOTS {
+        out.push("")
+        i += 1u32
+    }
+    out
 }
 
 /// Constructs an uninitialized `RuntimeCore`.
@@ -558,10 +589,13 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         host_flags: 0u32,
         game_dir: "",
         clot_path: "",
+        clot_paths: empty_clot_paths(),
         agent_port_hint: 0u32,
         clot_slot: 0u32,
         clot_addr: 0u64,
         clot_len: 0u64,
+        clot_addrs: [0u64; 16],
+        clot_lens: [0u64; 16],
         clot_mmap_us: 0u64,
         boot_us: 0u64,
         mc_version: wire.MC_26_1_2,
@@ -1123,25 +1157,25 @@ priv fn asset_path_namespace(path: str) -> str {
     ""
 }
 
-/// Builds the lexicographically sorted, NUL-delimited UTF-8 asset path index from
-/// `mmap`'d `.clot` `SECT_ASSET_VFS` (matching `VirtualPack.java`).
-/// When `ns_hash != 0`, keeps only entries whose namespace has `xxh64(ns, 0) == ns_hash`.
-pub fn clot_build_asset_list(clot_addr: u64, clot_len: u64, ns_hash: u64) -> Vec<u8> needs { sys.SysC } {
+priv fn clot_collect_asset_paths(
+    clot_addr: u64,
+    clot_len: u64,
+    ns_hash: u64,
+    mut paths: Vec<str>,
+) needs { sys.SysC } {
     let (sec_off, n, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_ASSET_VFS) {
         .Some(v) => v,
-        .None => return Vec.new<u8>(),
+        .None => return,
     }
     if n == 0u64 || n > sec_len / CLOT_ASSET_STRIDE {
-        return Vec.new<u8>()
+        return
     }
     let (arena_off, _an, arena_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_DATA_ARENA) {
         .Some(v) => v,
-        .None => return Vec.new<u8>(),
+        .None => return,
     }
     let sec_addr: u64 = clot_addr + sec_off
     let arena_addr: u64 = clot_addr + arena_off
-    let paths: Vec<str> = Vec.with_capacity<str>(if n < 256u64 { n } else { 256u64 })
-    let total_bytes: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
         let path_off: u64 = raw_read_u32(sec_addr + 8u64 * n + i * 4u64).to_u64()
@@ -1158,27 +1192,65 @@ pub fn clot_build_asset_list(clot_addr: u64, clot_len: u64, ns_hash: u64) -> Vec
                     ns.len() > 0u64 && std.hash.xxh64(ns, 0u64) == ns_hash
                 }
                 if keep {
-                    total_bytes += pstr.len() + 1u64
                     paths.push(move pstr)
                 }
             }
         }
         i += 1u64
     }
+}
+
+priv fn clot_encode_sorted_unique_paths(mut paths: Vec<str>) -> Vec<u8> {
     if paths.len() == 0u64 {
         return Vec.new<u8>()
     }
     std.slice.sort<str>(mut paths.view_of_mut())
+    let total_bytes: u64 = 0u64
+    let k: u64 = 0u64
+    while k < paths.len() {
+        if k == 0u64 || paths[k] != paths[k - 1u64] {
+            total_bytes += paths[k].len() + 1u64
+        }
+        k += 1u64
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let wrote_any: bool = false
     let j: u64 = 0u64
     while j < paths.len() {
-        if j > 0u64 {
-            out.push_byte(0u8)
+        if j == 0u64 || paths[j] != paths[j - 1u64] {
+            if wrote_any {
+                out.push_byte(0u8)
+            }
+            out.push_str(paths[j])
+            wrote_any = true
         }
-        out.push_str(paths[j])
         j += 1u64
     }
     out.into_vec()
+}
+
+/// Builds the lexicographically sorted, NUL-delimited UTF-8 asset path index from
+/// `mmap`'d `.clot` `SECT_ASSET_VFS` (matching `VirtualPack.java`).
+/// When `ns_hash != 0`, keeps only entries whose namespace has `xxh64(ns, 0) == ns_hash`.
+pub fn clot_build_asset_list(clot_addr: u64, clot_len: u64, ns_hash: u64) -> Vec<u8> needs { sys.SysC } {
+    let paths: Vec<str> = Vec.new<str>()
+    clot_collect_asset_paths(clot_addr, clot_len, ns_hash, mut paths)
+    clot_encode_sorted_unique_paths(mut paths)
+}
+
+/// Merges, deduplicates, and sorts the NUL-delimited UTF-8 asset path index across
+/// mounted `.clot` slots `0..15` (filtered by `xxh64(ns, 0) == ns_hash` when non-zero).
+/// Slot order `0..15` preserves slot 0 precedence on ties.
+pub fn clot_slots_build_asset_list(addrs: [u64; 16], lens: [u64; 16], ns_hash: u64) -> Vec<u8> needs { sys.SysC } {
+    let paths: Vec<str> = Vec.new<str>()
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            clot_collect_asset_paths(addrs[s], lens[s], ns_hash, mut paths)
+        }
+        s += 1u64
+    }
+    clot_encode_sorted_unique_paths(mut paths)
 }
 
 /// Resolves pre-flattened static `BakedQuad` (`32 B`) bytes keyed by `model_key`
@@ -1257,31 +1329,49 @@ pub fn clot_locate_class_patch(clot_addr: u64, clot_len: u64, name_hash: u64) ->
 }
 
 
-/// Synchronizes `b.sim.content_pack` with the mounted `.clot` `SECT_CONTENT_DEFS` section
-/// whenever the mapped `.clot` pointer or length changes.
+/// Synchronizes `b.sim.content_pack` and `b.extra_content_packs` with mounted `.clot`
+/// `SECT_CONTENT_DEFS` sections across slots `0..15` whenever any slot mapping changes.
+/// The first slot containing `SECT_CONTENT_DEFS` fills `b.sim.content_pack`; later slots
+/// append to `b.extra_content_packs` in slot order.
 pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
-    if b.cached_clot_addr == b.clot_addr && b.cached_clot_len == b.clot_len {
+    let same: bool = true
+    let ci: u64 = 0u64
+    while ci < MAX_MMAP_SLOTS.to_u64() {
+        if b.cached_clot_addrs[ci] != b.clot_addrs[ci] || b.cached_clot_lens[ci] != b.clot_lens[ci] {
+            same = false
+            break
+        }
+        ci += 1u64
+    }
+    if same {
         return
     }
+    b.cached_clot_addrs = b.clot_addrs
+    b.cached_clot_lens = b.clot_lens
     b.cached_clot_addr = b.clot_addr
     b.cached_clot_len = b.clot_len
-    if b.clot_addr == 0u64 || b.clot_len == 0u64 {
-        b.sim.content_pack = Vec.new<u8>()
-        return
-    }
-    match clot_section_bounds(b.clot_addr, b.clot_len, pack.SECT_CONTENT_DEFS) {
-        .None => {
-            b.sim.content_pack = Vec.new<u8>()
-        },
-        .Some((sec_off, _elem, byte_len)) => {
-            if byte_len == 0u64 || byte_len > MAX_CLOT_VERIFY_BYTES {
-                b.sim.content_pack = Vec.new<u8>()
-            } else {
-                let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-                sys.SysC.msys_mem_copy(b.clot_addr + sec_off, mut buf.view_of_mut())
-                b.sim.content_pack = move buf
+    b.sim.content_pack = Vec.new<u8>()
+    b.extra_content_packs.clear()
+    let have_primary: bool = false
+    let si: u64 = 0u64
+    while si < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = b.clot_addrs[si]
+        let len: u64 = b.clot_lens[si]
+        if addr != 0u64 && len != 0u64 {
+            if clot_section_bounds(addr, len, pack.SECT_CONTENT_DEFS) is .Some((sec_off, _elem, byte_len)) {
+                if byte_len > 0u64 && byte_len <= MAX_CLOT_VERIFY_BYTES {
+                    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+                    sys.SysC.msys_mem_copy(addr + sec_off, mut buf.view_of_mut())
+                    if !have_primary {
+                        b.sim.content_pack = move buf
+                        have_primary = true
+                    } else {
+                        b.extra_content_packs.push(move buf)
+                    }
+                }
             }
-        },
+        }
+        si += 1u64
     }
 }
 
@@ -1358,6 +1448,96 @@ pub fn clot_locate_bin_subtable(clot_addr: u64, clot_len: u64, fourcc: u32) -> O
             }
             i += 1u64
         }
+    }
+    .None
+}
+
+/// Scans mounted `.clot` slots `0..15` in order and returns `(raw_sec_addr, elem_count, byte_len)`
+/// for the first slot containing `sect_idx`.
+pub fn clot_slots_locate_section(addrs: [u64; 16], lens: [u64; 16], sect_idx: u64) -> Option<(u64, u64, u64)> needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            if clot_section_bounds(addrs[s], lens[s], sect_idx) is .Some((sec_off, elem_count, byte_len)) {
+                return .Some((addrs[s] + sec_off, elem_count, byte_len))
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+/// Scans mounted `.clot` slots `0..15` in order and returns `(raw_addr, byte_len)`
+/// for the first slot containing asset `path_hash`.
+pub fn clot_slots_locate_asset(addrs: [u64; 16], lens: [u64; 16], path_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            if clot_locate_asset(addrs[s], lens[s], path_hash) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+/// Scans mounted `.clot` slots `0..15` in order and returns `(raw_addr, byte_len)`
+/// for the first slot containing static baked quads for `model_key`.
+pub fn clot_slots_locate_model_quads(addrs: [u64; 16], lens: [u64; 16], model_key: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            if clot_locate_model_quads(addrs[s], lens[s], model_key) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+/// Scans mounted `.clot` slots `0..15` in order and returns `(raw_addr, byte_len)`
+/// for the first slot containing class patch `name_hash`.
+pub fn clot_slots_locate_class_patch(addrs: [u64; 16], lens: [u64; 16], name_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            if clot_locate_class_patch(addrs[s], lens[s], name_hash) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+/// Scans mounted `.clot` slots `0..15` in order and returns `(raw_addr, byte_len)`
+/// for the first slot containing localization entry `key_hash`.
+pub fn clot_slots_locate_locale(addrs: [u64; 16], lens: [u64; 16], key_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            if clot_locate_locale(addrs[s], lens[s], key_hash) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+/// Scans mounted `.clot` slots `0..15` in order and returns `(raw_addr, byte_len)`
+/// for the first slot containing binary subtable `fourcc`.
+pub fn clot_slots_locate_bin_subtable(addrs: [u64; 16], lens: [u64; 16], fourcc: u32) -> Option<(u64, u64)> needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            if clot_locate_bin_subtable(addrs[s], lens[s], fourcc) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        s += 1u64
     }
     .None
 }
