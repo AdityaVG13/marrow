@@ -1,7 +1,12 @@
 package com.marrow.hostcore;
 
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
+import com.marrow.hostcore.HostWorldActions.ChunkForceCommand;
 import com.marrow.hostcore.HostWorldActions.DropEnqueueResult;
+import com.marrow.hostcore.HostWorldActions.EntityDespawnCommand;
+import com.marrow.hostcore.HostWorldActions.EntitySpawnCommand;
+import com.marrow.hostcore.HostWorldActions.EntitySyncCommand;
+import com.marrow.hostcore.HostWorldActions.EntityTypeResolver;
 import com.marrow.hostcore.HostWorldActions.DropItemsCommand;
 import com.marrow.hostcore.HostWorldActions.DropOutcome;
 import com.marrow.hostcore.HostWorldActions.DropStack;
@@ -18,6 +23,8 @@ import com.marrow.hostcore.McComponentSerializers.NbtOpsCodec;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -177,6 +184,9 @@ public final class HostWorldActionsTest {
         public StubModEntity() {}
 
         public int entityId() {
+            if (throwOnGetId != null) {
+                throw throwOnGetId;
+            }
             return id;
         }
 
@@ -185,6 +195,9 @@ public final class HostWorldActionsTest {
         }
 
         public void setVel(double vx, double vy, double vz) {
+            if (throwOnVel != null) {
+                throw throwOnVel;
+            }
             this.vx = vx;
             this.vy = vy;
             this.vz = vz;
@@ -195,13 +208,155 @@ public final class HostWorldActionsTest {
             this.headYaw = y;
         }
 
+        public boolean discarded;
+        public int discardCalls;
+        public int setPosCalls;
+        public int setYRotCalls;
+        public int setXRotCalls;
+        public int moveToCalls;
+        public int snapToCalls;
+        public float yRot;
+        public float xRot;
+        public boolean movedBeforeAdd;
+        public Error throwOnMove;
+        public Error throwOnVel;
+        public Error throwOnDiscard;
+        public Error throwOnGetId;
+
         public void moveAbs(double x, double y, double z, float yaw, float pitch) {
+            if (throwOnMove != null) {
+                throw throwOnMove;
+            }
             this.absX = x;
             this.absY = y;
             this.absZ = z;
             this.absYaw = yaw;
             this.absPitch = pitch;
+            this.yRot = yaw;
+            this.xRot = pitch;
             this.absMoveCalls++;
+        }
+
+        public void moveToStub(double x, double y, double z, float yaw, float pitch) {
+            moveToCalls++;
+            moveAbs(x, y, z, yaw, pitch);
+        }
+
+        public void snapToStub(double x, double y, double z, float yaw, float pitch) {
+            snapToCalls++;
+            moveAbs(x, y, z, yaw, pitch);
+        }
+
+        public void setPosStub(double x, double y, double z) {
+            if (throwOnMove != null) {
+                throw throwOnMove;
+            }
+            this.absX = x;
+            this.absY = y;
+            this.absZ = z;
+            this.setPosCalls++;
+        }
+
+        public float getYRotStub() {
+            return yRot;
+        }
+
+        public float getXRotStub() {
+            return xRot;
+        }
+
+        public void setYRotStub(float y) {
+            this.yRot = y;
+            this.absYaw = y;
+            this.setYRotCalls++;
+        }
+
+        public void setXRotStub(float p) {
+            this.xRot = p;
+            this.absPitch = p;
+            this.setXRotCalls++;
+        }
+
+        public void discardStub() {
+            if (throwOnDiscard != null) {
+                throw throwOnDiscard;
+            }
+            this.discarded = true;
+            this.discardCalls++;
+        }
+    }
+
+    public enum StubSpawnReason {
+        COMMAND,
+        EVENT
+    }
+
+    public enum StubSpawnReasonEventOnly {
+        EVENT
+    }
+
+    public enum StubSpawnReasonOther {
+        NATURAL
+    }
+
+    public static final class StubEntityType {
+        public final int nextId;
+        public boolean returnNull;
+        public Error throwOnCreate;
+        public int create1Calls;
+        public int create2Calls;
+        public Object lastReason;
+        public StubModEntity lastCreated;
+
+        public StubEntityType(int nextId) {
+            this.nextId = nextId;
+        }
+
+        public StubModEntity create1(StubModLevel lvl) {
+            create1Calls++;
+            if (throwOnCreate != null) {
+                throw throwOnCreate;
+            }
+            if (returnNull) {
+                return null;
+            }
+            StubModEntity e = new StubModEntity();
+            e.id = nextId;
+            e.level = lvl;
+            lastCreated = e;
+            return e;
+        }
+
+        public StubModEntity create2(StubModLevel lvl, StubSpawnReason reason) {
+            create2Calls++;
+            lastReason = reason;
+            return make(lvl);
+        }
+
+        public StubModEntity create2Event(StubModLevel lvl, StubSpawnReasonEventOnly reason) {
+            create2Calls++;
+            lastReason = reason;
+            return make(lvl);
+        }
+
+        public StubModEntity create2Other(StubModLevel lvl, StubSpawnReasonOther reason) {
+            create2Calls++;
+            lastReason = reason;
+            return make(lvl);
+        }
+
+        private StubModEntity make(StubModLevel lvl) {
+            if (throwOnCreate != null) {
+                throw throwOnCreate;
+            }
+            if (returnNull) {
+                return null;
+            }
+            StubModEntity e = new StubModEntity();
+            e.id = nextId;
+            e.level = lvl;
+            lastCreated = e;
+            return e;
         }
     }
 
@@ -287,10 +442,32 @@ public final class HostWorldActionsTest {
             return dimKey;
         }
 
+        public final Map<Integer, StubModEntity> byId = new HashMap<Integer, StubModEntity>();
+        public Error errorOnAddEntity;
+        public Error errorOnGetEntity;
+
+        public void registerEntity(StubModEntity e) {
+            byId.put(Integer.valueOf(e.id), e);
+        }
+
+        public StubModEntity entityById(int id) {
+            if (errorOnGetEntity != null) {
+                throw errorOnGetEntity;
+            }
+            StubModEntity e = byId.get(Integer.valueOf(id));
+            return (e != null && !e.discarded) ? e : null;
+        }
+
         public boolean addEntity(StubModEntity e) {
             addCalls++;
+            if (e != null && (e.absMoveCalls > 0 || e.setPosCalls > 0)) {
+                e.movedBeforeAdd = true;
+            }
             if (onAddEntity != null) {
                 onAddEntity.run();
+            }
+            if (errorOnAddEntity != null) {
+                throw errorOnAddEntity;
             }
             if (throwOnAddEntity) {
                 throw new IllegalStateException("simulated addEntity failure");
@@ -299,13 +476,39 @@ public final class HostWorldActionsTest {
                 return false;
             }
             spawned.add(e);
+            if (e != null && e.id > 0) {
+                byId.put(Integer.valueOf(e.id), e);
+            }
             return true;
         }
     }
 
     public static final class StubModServerLevel extends StubModLevel {
+        public final Set<Long> forcedChunks = new HashSet<Long>();
+        public final List<ChunkForceCommand> forceHistory = new ArrayList<ChunkForceCommand>();
+        public int forceCalls;
+        public int throwOnForceCx = Integer.MIN_VALUE;
+        public Error errorOnForce;
+        public Runnable onForceChunk;
+
         public StubModServerLevel(StubModResKey dimKey) {
             super(dimKey);
+        }
+
+        public boolean forceChunk(int cx, int cz, boolean force) {
+            forceCalls++;
+            if (onForceChunk != null) {
+                onForceChunk.run();
+            }
+            if (errorOnForce != null) {
+                throw errorOnForce;
+            }
+            if (cx == throwOnForceCx) {
+                throw new IllegalStateException("simulated setChunkForced failure cx=" + cx);
+            }
+            forceHistory.add(ChunkForceCommand.of(0, cx, cz, force));
+            Long key = Long.valueOf(chunkKey(cx, cz));
+            return force ? forcedChunks.add(key) : forcedChunks.remove(key);
         }
     }
 
@@ -595,16 +798,24 @@ public final class HostWorldActionsTest {
     public static class Stub17Entity {
         public int entityId;
         public Stub17World worldObj;
+        public double posX;
+        public double posY;
+        public double posZ;
         public double motionX = 0.02;
         public double motionY = 0.20;
         public double motionZ = -0.02;
         public float yaw;
         public float pitch;
+        public boolean dead;
 
         public Stub17Entity() {}
 
         public int getEid() {
             return entityId;
+        }
+
+        public void setDeadStub() {
+            this.dead = true;
         }
     }
 
@@ -651,8 +862,18 @@ public final class HostWorldActionsTest {
             this.provider = new Stub17Provider(dimId);
         }
 
+        public final Map<Integer, Stub17Entity> byId = new HashMap<Integer, Stub17Entity>();
+
+        public Stub17Entity entityById(int id) {
+            Stub17Entity e = byId.get(Integer.valueOf(id));
+            return (e != null && !e.dead) ? e : null;
+        }
+
         public boolean spawnEnt(Stub17Entity e) {
             spawned.add(e);
+            if (e != null && e.entityId > 0) {
+                byId.put(Integer.valueOf(e.entityId), e);
+            }
             return true;
         }
     }
@@ -816,6 +1037,9 @@ public final class HostWorldActionsTest {
         testSynthMouse17();
         testSynthMouseValidationAndReentrancy();
         testUnifiedDispatch();
+        testDropBatchUnresolvedCapRetention();
+        testChunkForce();
+        testEntityLifecycle();
 
         System.out.println("[HostWorldActionsTest] passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -2917,6 +3141,758 @@ public final class HostWorldActionsTest {
         byte[] mv = HostWorldActions.encodeSynthMouse(5, 5, 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE, 0);
         check(act.dispatchClientCommand(mc, HostAbi.CMD_SYNTH_MOUSE, 0, mv, 0, 16), "dispatch CMD_SYNTH_MOUSE");
         check(!act.dispatchClientCommand(mc, HostAbi.CMD_TELEPORT, 0, tp, 0, 40), "client rejects tp");
+    }
+
+    private static void testDropBatchUnresolvedCapRetention() throws Exception {
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        StubModItem stone = new StubModItem("minecraft:stone", 64);
+        long stoneKey = HostWorldActions.packItemKey(Xxh64.hash("minecraft:stone"), 0);
+        long otherKey = HostWorldActions.packItemKey(Xxh64.hash("minecraft:cobblestone"), 0);
+
+        byte[] oneStoneRaw = HostWorldActions.encodeDropItems(0, 0, 12, 64, 12, stoneKey, 1L);
+        byte[] capBreachRaw = HostWorldActions.encodeDropItems(0, 0, 12, 64, 12, stoneKey, 262_145L);
+        byte[] validLargeRaw = HostWorldActions.encodeDropItems(0, 0, 12, 64, 12, stoneKey, 5_000L);
+        byte[] unresolvedMidRaw = HostWorldActions.encodeDropItems(0, 0, 12, 64, 12, otherKey, 5_000L);
+
+        // 1. Unvalidated [1, 262145] batch: if entry 1 lookup returns null during flush 1 preflight
+        // and would succeed immediately afterward, neither entry spawns on flush 1; both are
+        // retained with their shared unvalidatedBatchId, and flush 2 confirms EXCEEDS_CAP and
+        // discards the entire batch with 0 spawns.
+        final AtomicInteger probeCount64Calls = new AtomicInteger();
+        HostWorldActions.ItemStackResolver flakyRes = new HostWorldActions.ItemStackResolver() {
+            @Override
+            public Object resolveItemStack(long resourceKeyBits, int id28, int count, int metaId) {
+                if (count == 64 && probeCount64Calls.incrementAndGet() <= 1) {
+                    return null;
+                }
+                if (resourceKeyBits == stoneKey) {
+                    return new StubModStack(stone, count);
+                }
+                return null;
+            }
+        };
+        HostWorldActions actOver = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), flakyRes, null);
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        srv.putLevel(ow);
+        List<DropItemsCommand> overBatch = Arrays.asList(
+                HostWorldActions.decodeDropItems(oneStoneRaw, 0, oneStoneRaw.length),
+                HostWorldActions.decodeDropItems(capBreachRaw, 0, capBreachRaw.length));
+        checkEq(DropEnqueueResult.QUEUED, actOver.spawnWorldItemBatchDetailed(null, overBatch, true),
+                "unresolved [1, 262145] batch queues while server == null");
+        checkEq(2, actOver.pendingDropCount(), "unresolved [1, 262145] occupies 2 slots");
+        // Reset counter so flush 1 preflight sees null for 262145 while any immediate spawn call
+        // would have returned a valid stack if UNKNOWN had been collapsed to false.
+        probeCount64Calls.set(0);
+        checkEq(0, actOver.flushPendingDrops(srv),
+                "flush 1 retains unresolved [1, 262145] batch without spawning entry 1");
+        checkEq(0, ow.addCalls, "flush 1 never called addEntity for unresolved batch");
+        checkEq(0, ow.spawned.size(), "flush 1 spawned 0 entities for unresolved batch");
+        checkEq(2, actOver.pendingDropCount(), "flush 1 retained both entries with unvalidatedBatchId");
+        checkEq(0L, actOver.failedFlushCount(), "flush 1 did not increment failedFlushCount for UNKNOWN");
+        // Flush 2: lookup now succeeds with maxStack=64 -> 4097 > 4096 -> discard whole batch.
+        checkEq(0, actOver.flushPendingDrops(srv),
+                "flush 2 rejects confirmed over-cap [1, 262145] batch");
+        checkEq(0, ow.addCalls, "flush 2 never called addEntity for over-cap batch");
+        checkEq(0, ow.spawned.size(), "flush 2 spawned 0 entities");
+        checkEq(0, actOver.pendingDropCount(), "flush 2 discarded both entries of over-cap batch");
+        checkEq(2L, actOver.failedFlushCount(), "flush 2 incremented failedFlushCount by 2");
+
+        // 2. Unvalidated [1, 5000] batch: retained when UNKNOWN on flush 1, spawns all 80 on flush 2
+        // once resolved as WITHIN_CAP.
+        probeCount64Calls.set(0);
+        HostWorldActions actValid = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), flakyRes, null);
+        List<DropItemsCommand> validBatch = Arrays.asList(
+                HostWorldActions.decodeDropItems(oneStoneRaw, 0, oneStoneRaw.length),
+                HostWorldActions.decodeDropItems(validLargeRaw, 0, validLargeRaw.length));
+        checkEq(DropEnqueueResult.QUEUED, actValid.spawnWorldItemBatchDetailed(null, validBatch, true),
+                "unresolved [1, 5000] batch queues");
+        probeCount64Calls.set(0);
+        checkEq(0, actValid.flushPendingDrops(srv), "flush 1 retains unresolved [1, 5000] batch");
+        checkEq(2, actValid.pendingDropCount(), "flush 1 kept both [1, 5000] entries");
+        checkEq(0, ow.spawned.size(), "flush 1 spawned 0 for [1, 5000]");
+        checkEq(2, actValid.flushPendingDrops(srv), "flush 2 spawns resolved [1, 5000] batch");
+        checkEq(80, ow.spawned.size(), "flush 2 spawned 1 + 79 entities");
+        checkEq(0, actValid.pendingDropCount(), "flush 2 emptied queue");
+        checkEq(0L, actValid.failedFlushCount(), "flush 2 recorded 0 failures");
+
+        // 3. [1, unknown 5000, 262145]: UNKNOWN member does not mask later EXCEEDS_CAP breach.
+        ow.spawned.clear();
+        ow.addCalls = 0;
+        HostWorldActions.ItemStackResolver stoneOnlyRes = new HostWorldActions.ItemStackResolver() {
+            @Override
+            public Object resolveItemStack(long resourceKeyBits, int id28, int count, int metaId) {
+                return resourceKeyBits == stoneKey ? new StubModStack(stone, count) : null;
+            }
+        };
+        HostWorldActions actMix = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), stoneOnlyRes, null);
+        List<DropItemsCommand> mixBatch = Arrays.asList(
+                HostWorldActions.decodeDropItems(oneStoneRaw, 0, oneStoneRaw.length),
+                HostWorldActions.decodeDropItems(unresolvedMidRaw, 0, unresolvedMidRaw.length),
+                HostWorldActions.decodeDropItems(capBreachRaw, 0, capBreachRaw.length));
+        checkEq(DropEnqueueResult.QUEUED, actMix.spawnWorldItemBatchDetailed(null, mixBatch, true),
+                "[1, unknown 5000, 262145] queues on fresh null-server instance");
+        checkEq(0, actMix.flushPendingDrops(srv),
+                "UNKNOWN middle member does not prevent EXCEEDS_CAP discard of entire 3-entry batch");
+        checkEq(0, ow.addCalls, "0 addEntity calls for mixed UNKNOWN + EXCEEDS_CAP batch");
+        checkEq(0, actMix.pendingDropCount(), "all 3 entries discarded");
+        checkEq(3L, actMix.failedFlushCount(), "failedFlushCount == 3");
+    }
+
+    private static void testChunkForce() throws Exception {
+        // 1. Codec roundtrip & validation (16-byte LE wire layout, pad ignored).
+        byte[] enc = ChunkForceCommand.encode(-1, -42, 999, true);
+        checkEq(16, enc.length, "ChunkForceCommand wire bytes == 16");
+        enc[13] = (byte) 0xAA;
+        enc[14] = (byte) 0x55;
+        enc[15] = (byte) 0xFF;
+        byte[] padded = new byte[20];
+        System.arraycopy(enc, 0, padded, 3, 16);
+        ChunkForceCommand dec = ChunkForceCommand.decode(padded, 3, 16);
+        check(dec != null, "decode chunk force slice");
+        checkEq(-1, dec.dim, "chunk force dim");
+        checkEq(-42, dec.cx, "chunk force cx");
+        checkEq(999, dec.cz, "chunk force cz");
+        check(dec.force, "chunk force true");
+
+        byte[] encFalse = ChunkForceCommand.encode(0, 7, -8, false);
+        ByteBuffer bb = ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN);
+        bb.position(4);
+        bb.put(encFalse);
+        bb.flip();
+        bb.position(4);
+        ChunkForceCommand decBb = ChunkForceCommand.decode(bb);
+        check(decBb != null && !decBb.force && decBb.cx == 7 && decBb.cz == -8, "decode chunk force ByteBuffer");
+        checkEq(4, bb.position(), "ByteBuffer position preserved");
+        checkEq(20, bb.limit(), "ByteBuffer limit preserved");
+        checkEq(ByteOrder.BIG_ENDIAN, bb.order(), "ByteBuffer order preserved");
+
+        encFalse[12] = 0x7F;
+        check(ChunkForceCommand.decode(encFalse).force, "non-zero force byte decodes true");
+        check(ChunkForceCommand.decode((byte[]) null) == null, "null byte[] rejected");
+        check(ChunkForceCommand.decode((ByteBuffer) null) == null, "null ByteBuffer rejected");
+        check(ChunkForceCommand.decode(new byte[15], 0, 15) == null, "short 15-byte payload rejected");
+        check(ChunkForceCommand.decode(new byte[17], 0, 17) == null, "long 17-byte payload rejected");
+        check(ChunkForceCommand.decode(padded, -1, 16) == null, "negative offset rejected");
+        check(ChunkForceCommand.decode(padded, 5, 16) == null, "overflow offset rejected");
+
+        // 2. Live dispatch on 1.21.1 and 26.1.2 (including idempotent repeat returning false from vanilla).
+        SymbolTable sym21 = buildSym21WithWorldOps(true, true, true);
+        StubModServer srv21 = new StubModServer();
+        StubModServerLevel ow21 = new StubModServerLevel(StubModLevel.OW);
+        StubModServerLevel nether21 = new StubModServerLevel(StubModLevel.NETHER);
+        srv21.putLevel(ow21);
+        srv21.putLevel(nether21);
+        HostWorldActions act21 = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), null);
+        check(!act21.executeChunkForce(null, ChunkForceCommand.of(0, 1, 1, true)), "null server returns false");
+        check(!act21.executeChunkForce(srv21, null), "null cmd returns false");
+        check(act21.executeChunkForce(srv21, ChunkForceCommand.of(0, 3, -5, true)), "1.21.1 force succeeds");
+        check(ow21.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(3, -5))), "chunk marked forced");
+        check(act21.executeChunkForce(srv21, ChunkForceCommand.of(0, 3, -5, true)),
+                "1.21.1 idempotent re-force returns true");
+        check(act21.executeChunkForce(srv21, ChunkForceCommand.of(0, 3, -5, false)), "1.21.1 unforce succeeds");
+        check(!ow21.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(3, -5))), "chunk unmarked forced");
+        check(act21.executeChunkForce(srv21, ChunkForceCommand.of(-1, 2, 4, true)), "1.21.1 nether force succeeds");
+        check(!act21.executeChunkForce(srv21, ChunkForceCommand.of(1, 0, 0, true)), "unloaded end returns false");
+
+        SymbolTable sym26 = buildSym26WithWorldOps(true, true, StubSpawnReason.class, "create2");
+        StubModServer srv26 = new StubModServer();
+        StubModServerLevel ow26 = new StubModServerLevel(StubModLevel.OW);
+        srv26.putLevel(ow26);
+        HostWorldActions act26 = new HostWorldActions(HostAbi.MC_26_1_2, sym26, loader(), null);
+        check(act26.executeChunkForce(srv26, ChunkForceCommand.of(0, -1, 9, true)), "26.1.2 force succeeds");
+        check(ow26.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(-1, 9))), "26.1.2 chunk marked forced");
+
+        // 3. Coalescing by (dim, cx, cz) and 4096 cap.
+        HostDiagRing capRing = new HostDiagRing();
+        HostWorldActions actQ = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), capRing);
+        check(!actQ.enqueueChunkForce(null), "enqueue null rejected");
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(0, 1, 2, true)), "enqueue true");
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(0, 1, 2, false)), "coalesce toggle to false");
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(-1, 1, 2, true)), "distinct dim does not coalesce");
+        checkEq(2, actQ.pendingChunkForceCount(), "2 distinct pending entries after coalesce");
+        ow21.forceHistory.clear();
+        nether21.forceHistory.clear();
+        checkEq(0, actQ.flushPendingChunkForces(null), "flush(null) returns 0 and keeps queue");
+        checkEq(2, actQ.pendingChunkForceCount(), "queue intact after flush(null)");
+        checkEq(2, actQ.flushPendingChunkForces(srv21), "flush applies 2 entries");
+        checkEq(0, actQ.pendingChunkForceCount(), "queue empty after flush");
+        checkEq(1, ow21.forceHistory.size(), "coalesced key invoked once on overworld");
+        check(!ow21.forceHistory.get(0).force, "coalesced key delivered latest force=false");
+        checkEq(1, nether21.forceHistory.size(), "nether key invoked once");
+
+        for (int i = 0; i < HostWorldActions.MAX_PENDING_CHUNK_FORCES; i++) {
+            if (!actQ.enqueueChunkForce(ChunkForceCommand.of(0, i, 0, true))) {
+                check(false, "enqueue failed before cap at i=" + i);
+                break;
+            }
+        }
+        checkEq(4096, actQ.pendingChunkForceCount(), "exact 4096 cap reached");
+        check(!actQ.enqueueChunkForce(ChunkForceCommand.of(0, 4096, 0, true)), "4097th distinct entry rejected");
+        checkEq(4096, actQ.pendingChunkForceCount(), "count remains 4096");
+        checkEq(1L, actQ.pendingChunkForceOverflowCount(), "overflow counter incremented");
+        boolean sawFullWarn = false;
+        for (HostDiagRing.Entry e : capRing.snapshot()) {
+            if ("HWA_CHUNK_FORCE_QUEUE_FULL".equals(e.code())) {
+                sawFullWarn = true;
+            }
+        }
+        check(sawFullWarn, "HWA_CHUNK_FORCE_QUEUE_FULL warning recorded");
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(0, 0, 0, false)),
+                "in-place coalesce allowed while at 4096 cap");
+        checkEq(4096, actQ.pendingChunkForceCount(), "count stays 4096 after in-place coalesce");
+        actQ.clearPendingChunkForces();
+        checkEq(0, actQ.pendingChunkForceCount(), "clearPendingChunkForces empties queue");
+
+        // 4. Unloaded dimension retention vs exception discard vs concurrent overwrite & onWorldUnload.
+        ow21.throwOnForceCx = 10;
+        long errsBefore = actQ.errorCount();
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(0, 10, 0, true)), "enqueue throwing entry");
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(0, 11, 0, true)), "enqueue ok entry");
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(1, 12, 0, true)), "enqueue unloaded end entry");
+        ow21.onForceChunk = new Runnable() {
+            @Override
+            public void run() {
+                if (ow21.forceCalls == 2) {
+                    // Newer update for unloaded dim 1 must not be overwritten by older retained entry.
+                    actQ.enqueueChunkForce(ChunkForceCommand.of(1, 12, 0, false));
+                }
+            }
+        };
+        ow21.forceCalls = 0;
+        checkEq(1, actQ.flushPendingChunkForces(srv21), "only non-throwing loaded entry flushed");
+        ow21.onForceChunk = null;
+        ow21.throwOnForceCx = Integer.MIN_VALUE;
+        checkEq(errsBefore + 1L, actQ.errorCount(), "throwing entry recorded error");
+        checkEq(1, actQ.pendingChunkForceCount(), "only unloaded entry retained (throwing entry discarded)");
+        StubModServerLevel end21 = new StubModServerLevel(StubModLevel.END);
+        srv21.putLevel(end21);
+        checkEq(1, actQ.flushPendingChunkForces(srv21), "unloaded entry flushed after dim loads");
+        checkEq(1, end21.forceHistory.size(), "end received 1 force call");
+        check(!end21.forceHistory.get(0).force, "concurrent newer force=false won over older retained true");
+
+        check(actQ.enqueueChunkForce(ChunkForceCommand.of(99, 1, 1, true)), "enqueue for onWorldUnload");
+        actQ.onWorldUnload();
+        checkEq(0, actQ.pendingChunkForceCount(), "onWorldUnload clears pending chunk forces");
+
+        // 5. Missing-symbol fail-closed (1.21.1 and 26.1.2) and 1.7.10 fail-closed.
+        SymbolTable sym21NoCf = buildSym21(true, true, true, true);
+        HostWorldActions actNoCf21 = new HostWorldActions(HostAbi.MC_1_21_1, sym21NoCf, loader(), null);
+        check(!actNoCf21.executeChunkForce(srv21, ChunkForceCommand.of(0, 1, 1, true)),
+                "1.21.1 missing setChunkForced fails closed");
+        actNoCf21.enqueueChunkForce(ChunkForceCommand.of(0, 1, 1, true));
+        checkEq(0, actNoCf21.flushPendingChunkForces(srv21), "1.21.1 missing symbol flush returns 0");
+        checkEq(0, actNoCf21.pendingChunkForceCount(), "1.21.1 missing symbol discards queued entries");
+
+        SymbolTable sym26NoCf = buildSym26(true);
+        HostWorldActions actNoCf26 = new HostWorldActions(HostAbi.MC_26_1_2, sym26NoCf, loader(), null);
+        check(!actNoCf26.executeChunkForce(srv26, ChunkForceCommand.of(0, 1, 1, true)),
+                "26.1.2 missing setChunkForced fails closed");
+
+        SymbolTable sym17 = buildSym17(true, true);
+        Stub17Server srv17 = new Stub17Server();
+        srv17.worlds.put(Integer.valueOf(0), new Stub17WorldServer(0));
+        HostWorldActions act17 = new HostWorldActions(HostAbi.MC_1_7_10, sym17, loader(), null);
+        check(!act17.executeChunkForce(srv17, ChunkForceCommand.of(0, 1, 1, true)), "1.7.10 chunk force returns false");
+        act17.enqueueChunkForce(ChunkForceCommand.of(0, 1, 1, true));
+        checkEq(0, act17.flushPendingChunkForces(srv17), "1.7.10 flush returns 0");
+        checkEq(0, act17.pendingChunkForceCount(), "1.7.10 flush discards queued entries");
+
+        // 6. VirtualMachineError propagation on execute and flush.
+        ow21.errorOnForce = new OutOfMemoryError("sim chunk force oom");
+        boolean caughtExecVme = false;
+        try {
+            act21.executeChunkForce(srv21, ChunkForceCommand.of(0, 5, 5, true));
+        } catch (OutOfMemoryError e) {
+            caughtExecVme = true;
+        }
+        check(caughtExecVme, "executeChunkForce propagates VirtualMachineError");
+        actQ.enqueueChunkForce(ChunkForceCommand.of(0, 6, 6, true));
+        actQ.enqueueChunkForce(ChunkForceCommand.of(0, 7, 7, true));
+        boolean caughtFlushVme = false;
+        try {
+            actQ.flushPendingChunkForces(srv21);
+        } catch (OutOfMemoryError e) {
+            caughtFlushVme = true;
+        }
+        ow21.errorOnForce = null;
+        check(caughtFlushVme, "flushPendingChunkForces propagates VirtualMachineError");
+        checkEq(2, actQ.pendingChunkForceCount(), "unprocessed entries retained after VME in flush");
+        actQ.clearPendingChunkForces();
+    }
+
+    private static void testEntityLifecycle() throws Exception {
+        // 1. EntitySpawnCommand codec (40 B: def_id:u32, dim:i32, x:f64, y:f64, z:f64, entity_id:u64).
+        long genEid = (0x8000_0000L << 32) | 7L;
+        byte[] spRaw = EntitySpawnCommand.encode(0x8000_0005, -1, 12.5, -32.25, 30_000_000.0, genEid);
+        checkEq(40, spRaw.length, "CMD_ENTITY_SPAWN wire bytes == 40");
+        EntitySpawnCommand sp = EntitySpawnCommand.decode(spRaw);
+        check(sp != null, "decode EntitySpawnCommand");
+        checkEq(0x8000_0005, sp.defId, "spawn defId");
+        checkEq(-1, sp.dim, "spawn dim");
+        checkNear(12.5, sp.x, 1e-9, "spawn x");
+        checkNear(-32.25, sp.y, 1e-9, "spawn y");
+        checkNear(30_000_000.0, sp.z, 1e-9, "spawn z at exact horizontal max");
+        checkEq(genEid, sp.entityId, "spawn entityId");
+        ByteBuffer spBb = ByteBuffer.wrap(spRaw).order(ByteOrder.BIG_ENDIAN);
+        check(EntitySpawnCommand.decode(spBb) != null, "spawn ByteBuffer decode ignores caller byte order");
+        checkEq(0, spBb.position(), "spawn ByteBuffer position preserved");
+        checkEq(ByteOrder.BIG_ENDIAN, spBb.order(), "spawn ByteBuffer order preserved");
+
+        check(EntitySpawnCommand.decode(new byte[39]) == null, "spawn 39 B rejected");
+        check(EntitySpawnCommand.decode(new byte[41]) == null, "spawn 41 B rejected");
+        check(EntitySpawnCommand.decode((ByteBuffer) null) == null, "spawn null ByteBuffer rejected");
+        check(EntitySpawnCommand.decode(EntitySpawnCommand.encode(1, 0, Double.NaN, 0, 0, 0)) == null, "spawn NaN x");
+        check(EntitySpawnCommand.decode(EntitySpawnCommand.encode(1, 0, 0, Double.POSITIVE_INFINITY, 0, 0)) == null, "spawn +Inf y");
+        check(EntitySpawnCommand.decode(EntitySpawnCommand.encode(1, 0, 0, 0, Double.NEGATIVE_INFINITY, 0)) == null, "spawn -Inf z");
+        check(EntitySpawnCommand.decode(EntitySpawnCommand.encode(1, 0, 30_000_000.1, 0, 0, 0)) == null, "spawn OOB x");
+        check(EntitySpawnCommand.decode(EntitySpawnCommand.encode(1, 0, 0, 0, -30_000_000.1, 0)) == null, "spawn OOB z");
+        check(EntitySpawnCommand.decode(EntitySpawnCommand.encode(1, 0, 0, 10_000.1, 0, 0)) == null, "spawn OOB y");
+        check(EntitySpawnCommand.decode(EntitySpawnCommand.encode(1, 0, 0, -10_000.1, 0, 0)) == null, "spawn OOB -y");
+
+        // 2. EntityDespawnCommand codec (8 B: entity_id:u64).
+        byte[] dsRaw = EntityDespawnCommand.encode(genEid);
+        checkEq(8, dsRaw.length, "CMD_ENTITY_DESPAWN wire bytes == 8");
+        EntityDespawnCommand ds = EntityDespawnCommand.decode(ByteBuffer.wrap(dsRaw));
+        check(ds != null && ds.entityId == genEid && ds.entityIndex() == 7 && ds.entityGen() == 0x8000_0000,
+                "despawn ByteBuffer decode");
+        check(EntityDespawnCommand.decode(new byte[7]) == null, "despawn 7 B rejected");
+        check(EntityDespawnCommand.decode(new byte[9]) == null, "despawn 9 B rejected");
+
+        // 3. EntitySyncCommand codec (6 B header + dirty fields).
+        byte[] sy0 = EntitySyncCommand.encode(42, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        checkEq(6, sy0.length, "sync mask=0 is 6 B");
+        byte[] syPos = EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_DIRTY_POS, 1, 2, 3, 0, 0, 0, 0, 0);
+        checkEq(30, syPos.length, "sync POS is 30 B");
+        byte[] syVel = EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_DIRTY_VEL, 0, 0, 0, 1.5f, -0.5f, 2.0f, 0, 0);
+        checkEq(18, syVel.length, "sync VEL is 18 B");
+        byte[] syRot = EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_DIRTY_ROT, 0, 0, 0, 0, 0, 0, 90.0f, -15.0f);
+        checkEq(14, syRot.length, "sync ROT is 14 B");
+        byte[] syAll = EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_SUPPORTED_MASK,
+                10.0, 64.0, -5.0, 0.25f, 0.5f, -0.25f, 45.0f, 120.0f);
+        checkEq(50, syAll.length, "sync POS|VEL|ROT is 50 B");
+        EntitySyncCommand decAll = EntitySyncCommand.decode(ByteBuffer.wrap(syAll).order(ByteOrder.BIG_ENDIAN));
+        check(decAll != null && decAll.entityId == 42 && decAll.hasPosition() && decAll.hasVelocity() && decAll.hasRotation(),
+                "sync all ByteBuffer decode");
+        checkNear(10.0, decAll.x, 1e-9, "sync x");
+        checkNear(0.5, decAll.vy, 1e-6, "sync vy");
+        checkNear(45.0, decAll.yaw, 1e-6, "sync yaw");
+        check(EntitySyncCommand.decode(syPos, 0, 29) == null, "sync truncated POS rejected");
+        byte[] syExtra = Arrays.copyOf(syPos, 31);
+        check(EntitySyncCommand.decode(syExtra) == null, "sync trailing byte rejected");
+        byte[] badMask = Arrays.copyOf(sy0, 6);
+        badMask[4] = 8; // unsupported DIRTY_HP bit
+        check(EntitySyncCommand.decode(badMask) == null, "sync unsupported mask bit rejected");
+        check(EntitySyncCommand.decode(EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_DIRTY_VEL,
+                0, 0, 0, Float.NaN, 0, 0, 0, 0)) == null, "sync NaN vel rejected");
+        check(EntitySyncCommand.decode(EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_DIRTY_VEL,
+                0, 0, 0, 1025.0f, 0, 0, 0, 0)) == null, "sync OOB vel rejected");
+        check(EntitySyncCommand.decode(EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_DIRTY_ROT,
+                0, 0, 0, 0, 0, 0, Float.POSITIVE_INFINITY, 0)) == null, "sync Inf rot rejected");
+        check(EntitySyncCommand.decode(EntitySyncCommand.encode(42, HostWorldActions.ENTITY_SYNC_DIRTY_POS,
+                30_000_001.0, 0, 0, 0, 0, 0, 0, 0)) == null, "sync OOB pos rejected");
+
+        // 4. 1.21.1 spawn (1-arg EntityType.create(Level)), sync, despawn (direct + generational).
+        SymbolTable sym21 = buildSym21WithWorldOps(true, true, false);
+        StubModServer srv21 = new StubModServer();
+        StubModServerLevel ow21 = new StubModServerLevel(StubModLevel.OW);
+        StubModServerLevel nether21 = new StubModServerLevel(StubModLevel.NETHER);
+        srv21.putLevel(ow21);
+        srv21.putLevel(nether21);
+        final StubEntityType zombieType = new StubEntityType(55);
+        EntityTypeResolver resolver = new EntityTypeResolver() {
+            @Override
+            public Object resolveEntityType(int defId) {
+                return defId == 10 ? zombieType : null;
+            }
+        };
+        HostWorldActions act21 = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), null);
+        EntitySpawnCommand spawn21 = new EntitySpawnCommand(10, 0, 4.5, 65.0, -9.5, genEid, 135.0f, 110.0f);
+        int assigned = act21.executeEntitySpawn(srv21, spawn21, resolver);
+        checkEq(55, assigned, "1.21.1 spawn returns assigned id 55");
+        checkEq(1, zombieType.create1Calls, "1.21.1 called 1-arg EntityType.create");
+        checkEq(0, zombieType.create2Calls, "1.21.1 did not call 2-arg create");
+        StubModEntity spawned = zombieType.lastCreated;
+        check(spawned.movedBeforeAdd, "entity positioned before addFreshEntity");
+        checkEq(1, spawned.moveToCalls, "1.21.1 used moveTo");
+        checkNear(4.5, spawned.absX, 1e-9, "spawned x");
+        checkNear(65.0, spawned.absY, 1e-9, "spawned y");
+        checkNear(-9.5, spawned.absZ, 1e-9, "spawned z");
+        checkNear(135.0, spawned.absYaw, 1e-6, "spawned yaw");
+        checkNear(90.0, spawned.absPitch, 1e-6, "spawned pitch clamped to 90");
+
+        // Sync POS only (without setPos mapped -> preserves existing yaw/pitch via getYRot/getXRot).
+        check(act21.executeEntitySync(srv21, EntitySyncCommand.decode(
+                EntitySyncCommand.encode(55, HostWorldActions.ENTITY_SYNC_DIRTY_POS, 20.0, 70.0, 30.0, 0, 0, 0, 0, 0))),
+                "1.21.1 sync POS only succeeds");
+        checkNear(20.0, spawned.absX, 1e-9, "synced x");
+        checkNear(135.0, spawned.yRot, 1e-6, "POS-only sync preserved yaw");
+        checkNear(90.0, spawned.xRot, 1e-6, "POS-only sync preserved pitch");
+
+        // Sync ROT only and VEL only.
+        int movesBeforeRot = spawned.moveToCalls;
+        check(act21.executeEntitySync(srv21, EntitySyncCommand.decode(
+                EntitySyncCommand.encode(55, HostWorldActions.ENTITY_SYNC_DIRTY_ROT, 0, 0, 0, 0, 0, 0, -45.0f, -120.0f))),
+                "1.21.1 sync ROT only succeeds");
+        checkEq(movesBeforeRot, spawned.moveToCalls, "ROT-only sync did not call moveTo");
+        checkNear(-45.0, spawned.yRot, 1e-6, "ROT-only yaw");
+        checkNear(-90.0, spawned.xRot, 1e-6, "ROT-only pitch clamped");
+        checkNear(-45.0, spawned.headYaw, 1e-6, "ROT-only head yaw updated");
+
+        check(act21.executeEntitySync(srv21, EntitySyncCommand.decode(
+                EntitySyncCommand.encode(55, HostWorldActions.ENTITY_SYNC_DIRTY_VEL, 0, 0, 0, 1.0f, 0.5f, -2.0f, 0, 0))),
+                "1.21.1 sync VEL only succeeds");
+        checkNear(1.0, spawned.vx, 1e-6, "VEL vx");
+        checkNear(0.5, spawned.vy, 1e-6, "VEL vy");
+        checkNear(-2.0, spawned.vz, 1e-6, "VEL vz");
+
+        // Sync combined POS|VEL|ROT.
+        check(act21.executeEntitySync(srv21, EntitySyncCommand.decode(
+                EntitySyncCommand.encode(55, HostWorldActions.ENTITY_SYNC_SUPPORTED_MASK,
+                        1.0, 2.0, 3.0, -1.0f, 0.0f, 1.0f, 15.0f, 30.0f))),
+                "1.21.1 sync combined succeeds");
+        checkNear(1.0, spawned.absX, 1e-9, "combined x");
+        checkNear(15.0, spawned.yRot, 1e-6, "combined yaw");
+        checkNear(-1.0, spawned.vx, 1e-6, "combined vx");
+
+        // Sync mask=0 (no-op) and missing entity.
+        check(act21.executeEntitySync(srv21, new EntitySyncCommand(55, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+                "sync mask=0 on existing entity returns true");
+        check(!act21.executeEntitySync(srv21, new EntitySyncCommand(999, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+                "sync on missing entity returns false");
+        check(!act21.executeEntitySync(srv21, new EntitySyncCommand(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+                "sync entityId=0 returns false");
+        check(!act21.executeEntitySync(srv21, new EntitySyncCommand(55, HostWorldActions.ENTITY_SYNC_DIRTY_POS,
+                Double.NaN, 0, 0, 0, 0, 0, 0, 0)), "sync direct NaN rejected");
+
+        // Sync with setPos mapped uses setPos directly.
+        SymbolTable sym21SetPos = buildSym21WithWorldOps(true, true, true);
+        HostWorldActions act21SetPos = new HostWorldActions(HostAbi.MC_1_21_1, sym21SetPos, loader(), null);
+        check(act21SetPos.executeEntitySync(srv21, EntitySyncCommand.decode(
+                EntitySyncCommand.encode(55, HostWorldActions.ENTITY_SYNC_DIRTY_POS, 7.0, 8.0, 9.0, 0, 0, 0, 0, 0))),
+                "sync POS with setPos bound succeeds");
+        checkEq(1, spawned.setPosCalls, "setPos invoked directly");
+
+        // Generational despawn safety: register bystander entity id=7 (matching low 32 bits of genEid).
+        StubModEntity bystander = new StubModEntity();
+        bystander.id = 7;
+        ow21.registerEntity(bystander);
+        long unknownGen = (2L << 32) | 7L;
+        check(!act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(unknownGen)),
+                "unknown generational id fails closed");
+        check(!bystander.discarded, "unknown generational id did NOT discard bystander entity 7");
+        check(act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(genEid)),
+                "tracked generational id despawns entity 55");
+        check(spawned.discarded, "entity 55 discarded");
+        check(!bystander.discarded, "bystander entity 7 untouched");
+        check(!act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(genEid)),
+                "second despawn of same generational id returns false");
+
+        // Direct Minecraft id despawn in Nether + invalid ids.
+        StubModEntity netherMob = new StubModEntity();
+        netherMob.id = 88;
+        nether21.registerEntity(netherMob);
+        check(act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(88L)), "direct id despawns nether entity");
+        check(netherMob.discarded, "nether entity discarded");
+        check(!act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(0L)), "despawn 0L rejected");
+        check(!act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(0x0000_0000_FFFF_FFFFL)),
+                "despawn > Integer.MAX_VALUE rejected");
+
+        // onWorldUnload clears tracked generational id mapping.
+        long genEid2 = (3L << 32) | 7L;
+        final StubEntityType t2 = new StubEntityType(56);
+        int id56 = act21.executeEntitySpawn(srv21, new EntitySpawnCommand(1, 0, 0, 64, 0, genEid2),
+                new EntityTypeResolver() {
+                    @Override
+                    public Object resolveEntityType(int defId) {
+                        return t2;
+                    }
+                });
+        checkEq(56, id56, "spawn entity 56");
+        act21.onWorldUnload();
+        check(!act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(genEid2)),
+                "onWorldUnload cleared tracked generational mapping");
+        check(!t2.lastCreated.discarded && !bystander.discarded, "neither entity 56 nor 7 discarded after unload");
+
+        // Spawn failure paths: unknown type, addFreshEntity==false, null create, non-positive id, unloaded dim, NaN/OOB.
+        checkEq(-1, act21.executeEntitySpawn(srv21, new EntitySpawnCommand(999, 0, 0, 64, 0, 0), resolver),
+                "unknown entity type fails closed");
+        checkEq(-1, act21.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 1, 0, 64, 0, 0), resolver),
+                "unloaded dim spawn returns -1");
+        checkEq(-1, act21.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 0, 0, 64, 0, 0, Float.NaN, 0), resolver),
+                "non-finite yaw spawn returns -1");
+        ow21.rejectSpawn = true;
+        checkEq(-1, act21.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 0, 0, 64, 0, 0), resolver),
+                "addFreshEntity == false returns -1");
+        ow21.rejectSpawn = false;
+        zombieType.returnNull = true;
+        checkEq(-1, act21.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 0, 0, 64, 0, 0), resolver),
+                "EntityType.create returning null returns -1");
+        zombieType.returnNull = false;
+        final StubEntityType zeroIdType = new StubEntityType(0);
+        checkEq(-1, act21.executeEntitySpawn(srv21, new EntitySpawnCommand(1, 0, 0, 64, 0, 0),
+                new EntityTypeResolver() {
+                    @Override
+                    public Object resolveEntityType(int defId) {
+                        return zeroIdType;
+                    }
+                }), "non-positive assigned id returns -1");
+
+        // 5. 26.1.2 spawn (2-arg EntityType.create(Level, EntitySpawnReason) -> COMMAND, EVENT, missing).
+        SymbolTable sym26Cmd = buildSym26WithWorldOps(true, true, StubSpawnReason.class, "create2");
+        StubModServer srv26 = new StubModServer();
+        StubModServerLevel ow26 = new StubModServerLevel(StubModLevel.OW);
+        srv26.putLevel(ow26);
+        HostWorldActions act26Cmd = new HostWorldActions(HostAbi.MC_26_1_2, sym26Cmd, loader(), null);
+        final StubEntityType type26 = new StubEntityType(77);
+        int id77 = act26Cmd.executeEntitySpawn(srv26, new EntitySpawnCommand(2, 0, 1, 70, 2, 0),
+                new EntityTypeResolver() {
+                    @Override
+                    public Object resolveEntityType(int defId) {
+                        return type26;
+                    }
+                });
+        checkEq(77, id77, "26.1.2 spawn returns assigned id 77");
+        checkEq(1, type26.create2Calls, "26.1.2 called 2-arg create");
+        checkEq(StubSpawnReason.COMMAND, type26.lastReason, "26.1.2 passed EntitySpawnReason.COMMAND");
+        checkEq(1, type26.lastCreated.snapToCalls, "26.1.2 used snapTo");
+
+        SymbolTable sym26Ev = buildSym26WithWorldOps(true, true, StubSpawnReasonEventOnly.class, "create2Event");
+        HostWorldActions act26Ev = new HostWorldActions(HostAbi.MC_26_1_2, sym26Ev, loader(), null);
+        final StubEntityType type26Ev = new StubEntityType(78);
+        checkEq(78, act26Ev.executeEntitySpawn(srv26, new EntitySpawnCommand(2, 0, 1, 70, 2, 0),
+                new EntityTypeResolver() {
+                    @Override
+                    public Object resolveEntityType(int defId) {
+                        return type26Ev;
+                    }
+                }), "26.1.2 EVENT fallback spawn succeeds");
+        checkEq(StubSpawnReasonEventOnly.EVENT, type26Ev.lastReason, "26.1.2 passed EntitySpawnReason.EVENT");
+
+        SymbolTable sym26NoReason = buildSym26WithWorldOps(true, true, StubSpawnReasonOther.class, "create2Other");
+        HostWorldActions act26NoReason = new HostWorldActions(HostAbi.MC_26_1_2, sym26NoReason, loader(), null);
+        checkEq(-1, act26NoReason.executeEntitySpawn(srv26, new EntitySpawnCommand(2, 0, 1, 70, 2, 0),
+                new EntityTypeResolver() {
+                    @Override
+                    public Object resolveEntityType(int defId) {
+                        return type26Ev;
+                    }
+                }), "26.1.2 fails closed when neither COMMAND nor EVENT exists");
+
+        // 6. 1.7.10 despawn (setDead) + sync (posX/Y/Z, yaw/pitch, motionX/Y/Z) + spawn fail-closed.
+        SymbolTable sym17 = buildSym17WithEntityOps();
+        Stub17Server srv17 = new Stub17Server();
+        Stub17WorldServer w17 = new Stub17WorldServer(0);
+        Stub17Entity e17 = new Stub17Entity();
+        e17.entityId = 31;
+        w17.byId.put(Integer.valueOf(31), e17);
+        srv17.worlds.put(Integer.valueOf(0), w17);
+        HostWorldActions act17 = new HostWorldActions(HostAbi.MC_1_7_10, sym17, loader(), null);
+        checkEq(-1, act17.executeEntitySpawn(srv17, new EntitySpawnCommand(1, 0, 0, 64, 0, 0), resolver),
+                "1.7.10 spawn fails closed");
+        check(act17.executeEntitySync(srv17, EntitySyncCommand.decode(
+                EntitySyncCommand.encode(31, HostWorldActions.ENTITY_SYNC_SUPPORTED_MASK,
+                        3.0, 60.0, -4.0, 0.5f, -0.25f, 0.75f, 60.0f, 15.0f))),
+                "1.7.10 sync succeeds");
+        checkNear(3.0, e17.posX, 1e-9, "1.7.10 posX");
+        checkNear(60.0, e17.posY, 1e-9, "1.7.10 posY");
+        checkNear(-4.0, e17.posZ, 1e-9, "1.7.10 posZ");
+        checkNear(0.5, e17.motionX, 1e-6, "1.7.10 motionX");
+        checkNear(60.0, e17.yaw, 1e-6, "1.7.10 yaw");
+        check(act17.executeEntityDespawn(srv17, EntityDespawnCommand.of(31L)), "1.7.10 despawn succeeds");
+        check(e17.dead, "1.7.10 setDead called");
+
+        // 7. Missing entity symbols fail-closed.
+        SymbolTable sym21Bare = buildSym21(true, true, true, true);
+        HostWorldActions actBare = new HostWorldActions(HostAbi.MC_1_21_1, sym21Bare, loader(), null);
+        checkEq(-1, actBare.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 0, 0, 64, 0, 0), resolver),
+                "missing EntityType.create fails closed");
+        check(!actBare.executeEntityDespawn(srv21, EntityDespawnCommand.of(7L)),
+                "missing getEntity/discard fails closed");
+        check(!actBare.executeEntitySync(srv21, new EntitySyncCommand(7, HostWorldActions.ENTITY_SYNC_DIRTY_VEL,
+                0, 0, 0, 1, 0, 0, 0, 0)), "missing getEntity fails closed on sync");
+
+        // 8. VirtualMachineError propagation across spawn, despawn, and sync.
+        boolean vme;
+        vme = false;
+        try {
+            act21.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 0, 0, 64, 0, 0),
+                    new EntityTypeResolver() {
+                        @Override
+                        public Object resolveEntityType(int defId) {
+                            throw new OutOfMemoryError("sim resolver oom");
+                        }
+                    });
+        } catch (OutOfMemoryError e) {
+            vme = true;
+        }
+        check(vme, "spawn propagates resolver VirtualMachineError");
+
+        zombieType.throwOnCreate = new OutOfMemoryError("sim create oom");
+        vme = false;
+        try {
+            act21.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 0, 0, 64, 0, 0), resolver);
+        } catch (OutOfMemoryError e) {
+            vme = true;
+        }
+        zombieType.throwOnCreate = null;
+        check(vme, "spawn propagates create VirtualMachineError");
+
+        ow21.errorOnAddEntity = new OutOfMemoryError("sim add oom");
+        vme = false;
+        try {
+            act21.executeEntitySpawn(srv21, new EntitySpawnCommand(10, 0, 0, 64, 0, 0), resolver);
+        } catch (OutOfMemoryError e) {
+            vme = true;
+        }
+        ow21.errorOnAddEntity = null;
+        check(vme, "spawn propagates addFreshEntity VirtualMachineError");
+
+        bystander.throwOnDiscard = new OutOfMemoryError("sim discard oom");
+        vme = false;
+        try {
+            act21.executeEntityDespawn(srv21, EntityDespawnCommand.of(7L));
+        } catch (OutOfMemoryError e) {
+            vme = true;
+        }
+        bystander.throwOnDiscard = null;
+        check(vme, "despawn propagates discard VirtualMachineError");
+
+        bystander.throwOnVel = new OutOfMemoryError("sim vel oom");
+        vme = false;
+        try {
+            act21.executeEntitySync(srv21, new EntitySyncCommand(7, HostWorldActions.ENTITY_SYNC_DIRTY_VEL,
+                    0, 0, 0, 1, 0, 0, 0, 0));
+        } catch (OutOfMemoryError e) {
+            vme = true;
+        }
+        bystander.throwOnVel = null;
+        check(vme, "sync propagates setDeltaMovement VirtualMachineError");
+
+        ow21.errorOnGetEntity = new OutOfMemoryError("sim getEntity oom");
+        vme = false;
+        try {
+            act21.executeEntitySync(srv21, new EntitySyncCommand(7, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        } catch (OutOfMemoryError e) {
+            vme = true;
+        }
+        ow21.errorOnGetEntity = null;
+        check(vme, "sync propagates getEntity VirtualMachineError");
+    }
+
+    private static SymbolTable buildSym21WithWorldOps(
+            boolean includeChunkForce, boolean includeEntityOps, boolean includeSetPos) throws IOException {
+        MapBuilder b = new MapBuilder(HostAbi.MC_1_21_1);
+        b.cls("net/minecraft/server/MinecraftServer", StubModServer.class);
+        b.cls("net/minecraft/server/level/ServerLevel", StubModServerLevel.class);
+        b.cls("net/minecraft/world/level/Level", StubModLevel.class);
+        b.cls("net/minecraft/resources/ResourceKey", StubModResKey.class);
+        b.cls("net/minecraft/resources/ResourceLocation", StubModLoc.class);
+        b.cls("net/minecraft/world/entity/Entity", StubModEntity.class);
+        b.cls("net/minecraft/world/entity/EntityType", StubEntityType.class);
+        b.mtd("net/minecraft/server/MinecraftServer", "overworld", "()Lnet/minecraft/server/level/ServerLevel;", "getOw");
+        b.mtd("net/minecraft/server/MinecraftServer", "getLevel",
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;", "levelFor");
+        b.mtd("net/minecraft/server/MinecraftServer", "getAllLevels", "()Ljava/lang/Iterable;", "levels");
+        b.mtd("net/minecraft/world/level/Level", "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dim");
+        b.mtd("net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", "getLoc");
+        b.fld("net/minecraft/world/level/Level", "OVERWORLD", "OW", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "NETHER", "NETHER", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "END", "END", StubModResKey.class);
+        if (includeChunkForce) {
+            b.mtd("net/minecraft/server/level/ServerLevel", "setChunkForced", "(IIZ)Z", "forceChunk");
+        }
+        if (includeEntityOps) {
+            b.mtd("net/minecraft/world/entity/EntityType", "create",
+                    "(Lnet/minecraft/world/level/Level;)Lnet/minecraft/world/entity/Entity;", "create1");
+            b.mtd("net/minecraft/server/level/ServerLevel", "addFreshEntity",
+                    "(Lnet/minecraft/world/entity/Entity;)Z", "addEntity");
+            b.mtd("net/minecraft/server/level/ServerLevel", "getEntity",
+                    "(I)Lnet/minecraft/world/entity/Entity;", "entityById");
+            b.mtd("net/minecraft/world/entity/Entity", "getId", "()I", "entityId");
+            b.mtd("net/minecraft/world/entity/Entity", "moveTo", "(DDDFF)V", "moveToStub");
+            if (includeSetPos) {
+                b.mtd("net/minecraft/world/entity/Entity", "setPos", "(DDD)V", "setPosStub");
+            }
+            b.mtd("net/minecraft/world/entity/Entity", "getYRot", "()F", "getYRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "getXRot", "()F", "getXRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "setYRot", "(F)V", "setYRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "setXRot", "(F)V", "setXRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "setYHeadRot", "(F)V", "setHeadYaw");
+            b.mtd("net/minecraft/world/entity/Entity", "setDeltaMovement", "(DDD)V", "setVel");
+            b.mtd("net/minecraft/world/entity/Entity", "discard", "()V", "discardStub");
+        }
+        return b.build();
+    }
+
+    private static SymbolTable buildSym26WithWorldOps(
+            boolean includeChunkForce, boolean includeEntityOps, Class<?> reasonCls, String create2Name)
+            throws IOException {
+        MapBuilder b = new MapBuilder(HostAbi.MC_26_1_2);
+        b.cls("net/minecraft/server/MinecraftServer", StubModServer.class);
+        b.cls("net/minecraft/server/level/ServerLevel", StubModServerLevel.class);
+        b.cls("net/minecraft/world/level/Level", StubModLevel.class);
+        b.cls("net/minecraft/resources/ResourceKey", StubModResKey.class);
+        b.cls("net/minecraft/resources/Identifier", StubModLoc.class);
+        b.cls("net/minecraft/world/entity/Entity", StubModEntity.class);
+        b.cls("net/minecraft/world/entity/EntityType", StubEntityType.class);
+        b.cls("net/minecraft/world/entity/EntitySpawnReason", reasonCls);
+        b.mtd("net/minecraft/server/MinecraftServer", "overworld", "()Lnet/minecraft/server/level/ServerLevel;", "getOw");
+        b.mtd("net/minecraft/server/MinecraftServer", "getLevel",
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;", "levelFor");
+        b.mtd("net/minecraft/server/MinecraftServer", "getAllLevels", "()Ljava/lang/Iterable;", "levels");
+        b.mtd("net/minecraft/world/level/Level", "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dim");
+        b.mtd("net/minecraft/resources/ResourceKey", "identifier", "()Lnet/minecraft/resources/Identifier;", "getLoc");
+        b.fld("net/minecraft/world/level/Level", "OVERWORLD", "OW", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "NETHER", "NETHER", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "END", "END", StubModResKey.class);
+        if (includeChunkForce) {
+            b.mtd("net/minecraft/server/level/ServerLevel", "setChunkForced", "(IIZ)Z", "forceChunk");
+        }
+        if (includeEntityOps) {
+            b.mtd("net/minecraft/world/entity/EntityType", "create",
+                    "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/EntitySpawnReason;)Lnet/minecraft/world/entity/Entity;",
+                    create2Name);
+            b.mtd("net/minecraft/server/level/ServerLevel", "addFreshEntity",
+                    "(Lnet/minecraft/world/entity/Entity;)Z", "addEntity");
+            b.mtd("net/minecraft/server/level/ServerLevel", "getEntity",
+                    "(I)Lnet/minecraft/world/entity/Entity;", "entityById");
+            b.mtd("net/minecraft/world/entity/Entity", "getId", "()I", "entityId");
+            b.mtd("net/minecraft/world/entity/Entity", "snapTo", "(DDDFF)V", "snapToStub");
+            b.mtd("net/minecraft/world/entity/Entity", "getYRot", "()F", "getYRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "getXRot", "()F", "getXRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "setYRot", "(F)V", "setYRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "setXRot", "(F)V", "setXRotStub");
+            b.mtd("net/minecraft/world/entity/Entity", "setYHeadRot", "(F)V", "setHeadYaw");
+            b.mtd("net/minecraft/world/entity/Entity", "setDeltaMovement", "(DDD)V", "setVel");
+            b.mtd("net/minecraft/world/entity/Entity", "discard", "()V", "discardStub");
+        }
+        return b.build();
+    }
+
+    private static SymbolTable buildSym17WithEntityOps() throws IOException {
+        MapBuilder b = new MapBuilder(HostAbi.MC_1_7_10);
+        b.cls("net/minecraft/server/MinecraftServer", Stub17Server.class);
+        b.cls("net/minecraft/world/World", Stub17World.class);
+        b.cls("net/minecraft/world/WorldServer", Stub17WorldServer.class);
+        b.cls("net/minecraft/world/WorldProvider", Stub17Provider.class);
+        b.cls("net/minecraft/entity/Entity", Stub17Entity.class);
+        b.mtd("net/minecraft/server/MinecraftServer", "worldServerForDimension",
+                "(I)Lnet/minecraft/world/WorldServer;", "worldFor");
+        b.fld("net/minecraft/world/World", "provider", "provider", Stub17Provider.class);
+        b.fldRaw("net/minecraft/world/WorldProvider", "dimensionId", "dimId", "I");
+        b.mtd("net/minecraft/world/World", "getEntityByID", "(I)Lnet/minecraft/entity/Entity;", "entityById");
+        b.mtd("net/minecraft/entity/Entity", "getEntityId", "()I", "getEid");
+        b.mtd("net/minecraft/entity/Entity", "setDead", "()V", "setDeadStub");
+        b.fldRaw("net/minecraft/entity/Entity", "posX", "posX", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "posY", "posY", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "posZ", "posZ", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "motionX", "motionX", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "motionY", "motionY", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "motionZ", "motionZ", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "rotationYaw", "yaw", "F");
+        b.fldRaw("net/minecraft/entity/Entity", "rotationPitch", "pitch", "F");
+        return b.build();
     }
 
     // =========================================================================

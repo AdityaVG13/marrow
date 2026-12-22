@@ -16,8 +16,12 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -48,9 +52,34 @@ public final class HostWorldActions {
     public static final int CMD_TELEPORT_BYTES = 40;
     /** Fixed 16-byte payload length of {@link HostAbi#CMD_SYNTH_MOUSE} (opcode 36). */
     public static final int CMD_SYNTH_MOUSE_BYTES = HostAbi.CMD_SYNTH_MOUSE_BYTES;
+    /** Fixed 16-byte wire length of {@code WorldWrite.chunk_force} ({@code dim:i32, cx:i32, cz:i32, force:u8, pad:[u8;3]}). */
+    public static final int CHUNK_FORCE_WIRE_BYTES = 16;
+    /** Fixed 40-byte payload length of {@link HostAbi#CMD_ENTITY_SPAWN} (opcode 16). */
+    public static final int CMD_ENTITY_SPAWN_BYTES = 40;
+    /** Fixed 8-byte payload length of {@link HostAbi#CMD_ENTITY_DESPAWN} (opcode 17). */
+    public static final int CMD_ENTITY_DESPAWN_BYTES = 8;
+    /** Minimum 6-byte record header length of {@link HostAbi#CMD_ENTITY_SYNC} (opcode 18: {@code mc_id:i32, mask:u16}). */
+    public static final int CMD_ENTITY_SYNC_MIN_BYTES = 6;
+    /** Dirty-mask bit for world position ({@code x:f64, y:f64, z:f64}) in {@link HostAbi#CMD_ENTITY_SYNC}. */
+    public static final int ENTITY_SYNC_DIRTY_POS = 1;
+    /** Dirty-mask bit for linear velocity ({@code vx:f32, vy:f32, vz:f32}) in {@link HostAbi#CMD_ENTITY_SYNC}. */
+    public static final int ENTITY_SYNC_DIRTY_VEL = 1 << 1;
+    /** Dirty-mask bit for facing rotation ({@code yaw:f32, pitch:f32}) in {@link HostAbi#CMD_ENTITY_SYNC}. */
+    public static final int ENTITY_SYNC_DIRTY_ROT = 1 << 2;
+    /** Bitmask of dirty fields accepted by {@link EntitySyncCommand}. */
+    public static final int ENTITY_SYNC_SUPPORTED_MASK =
+            ENTITY_SYNC_DIRTY_POS | ENTITY_SYNC_DIRTY_VEL | ENTITY_SYNC_DIRTY_ROT;
+    /** Maximum accepted absolute horizontal entity coordinate ({@code |x|}, {@code |z|}). */
+    public static final double MAX_ENTITY_HORIZONTAL_COORD = 30_000_000.0;
+    /** Maximum accepted absolute vertical entity coordinate ({@code |y|}). */
+    public static final double MAX_ENTITY_VERTICAL_COORD = 10_000.0;
+    /** Maximum accepted absolute entity velocity component in blocks per tick. */
+    public static final float MAX_ENTITY_VELOCITY = 1024.0f;
 
     /** Maximum number of queued {@link HostAbi#CMD_DROP_ITEMS} commands awaiting level load. */
     public static final int MAX_PENDING_DROPS = 256;
+    /** Maximum number of distinct pending chunk force requests across dimensions. */
+    public static final int MAX_PENDING_CHUNK_FORCES = 4096;
     /** Upper bound on item entities spawned by a single {@link HostAbi#CMD_DROP_ITEMS} command. */
     public static final int MAX_ENTITIES_PER_DROP = 4096;
     /** Default stack size cap when {@code ItemStack.getMaxStackSize()} is unbound. */
@@ -97,6 +126,8 @@ public final class HostWorldActions {
     private static final String M_SERVER_PLAYER = "net/minecraft/server/level/ServerPlayer";
     private static final String M_SERVER_NET = "net/minecraft/server/network/ServerGamePacketListenerImpl";
     private static final String M_ENTITY = "net/minecraft/world/entity/Entity";
+    private static final String M_ENTITY_TYPE = "net/minecraft/world/entity/EntityType";
+    private static final String M_ENTITY_SPAWN_REASON = "net/minecraft/world/entity/EntitySpawnReason";
     private static final String M_ITEM_ENTITY = "net/minecraft/world/entity/item/ItemEntity";
     private static final String M_ITEM_STACK = "net/minecraft/world/item/ItemStack";
     private static final String M_ITEM = "net/minecraft/world/item/Item";
@@ -156,6 +187,25 @@ public final class HostWorldActions {
     private boolean hasLoggedOverflowWarn;
     private long lastOverflowWarnMs;
     private long suppressedOverflowWarns;
+
+    private final Object chunkForceLock = new Object();
+    private final LinkedHashMap<ChunkForceKey, ChunkForceCommand> pendingChunkForces =
+            new LinkedHashMap<ChunkForceKey, ChunkForceCommand>();
+    private int inFlightChunkForces;
+    private long pendingChunkForceClearEpoch;
+    private final Object chunkForceOverflowWarnLock = new Object();
+    private boolean hasLoggedChunkForceOverflowWarn;
+    private long lastChunkForceOverflowWarnMs;
+    private long suppressedChunkForceOverflowWarns;
+    private final AtomicLong pendingChunkForceOverflowCount = new AtomicLong();
+
+    private static final int MAX_TRACKED_ENTITY_IDS = 16_384;
+    private static final int ENTITY_SYNC_POS_BYTES = 24;
+    private static final int ENTITY_SYNC_VEL_BYTES = 12;
+    private static final int ENTITY_SYNC_ROT_BYTES = 8;
+    private final Object entityIdLock = new Object();
+    private final LinkedHashMap<Long, Integer> trackedWireToMc = new LinkedHashMap<Long, Integer>();
+    private final Map<Integer, Long> trackedMcToWire = new HashMap<Integer, Long>();
 
     private final AtomicLong pendingOverflowCount = new AtomicLong();
     private final AtomicLong failedFlushCount = new AtomicLong();
@@ -566,6 +616,523 @@ public final class HostWorldActions {
     }
 
     /**
+     * Resolves a wire {@code def_id} from {@link HostAbi#CMD_ENTITY_SPAWN} into a host
+     * {@code EntityType} instance, returning {@code null} when unknown.
+     */
+    public interface EntityTypeResolver {
+        /** Resolves unsigned 32-bit {@code defId} to a host {@code EntityType}, or {@code null}. */
+        Object resolveEntityType(int defId);
+    }
+
+    /** Decoded 16-byte {@code WorldWrite.chunk_force} request ({@code dim:i32, cx:i32, cz:i32, force:u8, pad:[u8;3]}). */
+    public static final class ChunkForceCommand {
+        /** Target dimension id ({@code 0} overworld, {@code -1} nether, {@code 1} end, or custom hash). */
+        public final int dim;
+        /** Chunk X coordinate ({@code blockX >> 4}). */
+        public final int cx;
+        /** Chunk Z coordinate ({@code blockZ >> 4}). */
+        public final int cz;
+        /** {@code true} to force-load the chunk; {@code false} to release it. */
+        public final boolean force;
+
+        /** Creates one immutable {@code ChunkForceCommand}. */
+        public ChunkForceCommand(int dim, int cx, int cz, boolean force) {
+            this.dim = dim;
+            this.cx = cx;
+            this.cz = cz;
+            this.force = force;
+        }
+
+        /** Factory returning one immutable {@code ChunkForceCommand}. */
+        public static ChunkForceCommand of(int dim, int cx, int cz, boolean force) {
+            return new ChunkForceCommand(dim, cx, cz, force);
+        }
+
+        /**
+         * Decodes an exact 16-byte little-endian {@code WorldWrite.chunk_force} payload, returning
+         * {@code null} on invalid bounds or length. Trailing padding bytes {@code 13..15} are ignored.
+         */
+        public static ChunkForceCommand decode(byte[] payload, int offset, int length) {
+            if (!isValidSlice(payload, offset, length) || length != CHUNK_FORCE_WIRE_BYTES) {
+                return null;
+            }
+            int dim = Xxh64.le32(payload, offset);
+            int cx = Xxh64.le32(payload, offset + 4);
+            int cz = Xxh64.le32(payload, offset + 8);
+            boolean force = payload[offset + 12] != 0;
+            return new ChunkForceCommand(dim, cx, cz, force);
+        }
+
+        /** Decodes an exact 16-byte little-endian {@code WorldWrite.chunk_force} payload. */
+        public static ChunkForceCommand decode(byte[] payload) {
+            return payload == null ? null : decode(payload, 0, payload.length);
+        }
+
+        /**
+         * Decodes an exact 16-byte little-endian {@code WorldWrite.chunk_force} payload from
+         * {@code buffer} without mutating its position, limit, or byte order.
+         */
+        public static ChunkForceCommand decode(ByteBuffer buffer) {
+            if (buffer == null || buffer.remaining() != CHUNK_FORCE_WIRE_BYTES) {
+                return null;
+            }
+            ByteBuffer dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+            int base = dup.position();
+            return new ChunkForceCommand(
+                    dup.getInt(base),
+                    dup.getInt(base + 4),
+                    dup.getInt(base + 8),
+                    dup.get(base + 12) != 0);
+        }
+
+        /** Encodes a 16-byte little-endian {@code WorldWrite.chunk_force} payload. */
+        public static byte[] encode(int dim, int cx, int cz, boolean force) {
+            byte[] out = new byte[CHUNK_FORCE_WIRE_BYTES];
+            Xxh64.putLe32(out, 0, dim);
+            Xxh64.putLe32(out, 4, cx);
+            Xxh64.putLe32(out, 8, cz);
+            out[12] = (byte) (force ? 1 : 0);
+            return out;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ChunkForceCommand)) {
+                return false;
+            }
+            ChunkForceCommand other = (ChunkForceCommand) obj;
+            return dim == other.dim && cx == other.cx && cz == other.cz && force == other.force;
+        }
+
+        @Override
+        public int hashCode() {
+            int h = dim;
+            h = 31 * h + cx;
+            h = 31 * h + cz;
+            h = 31 * h + (force ? 1 : 0);
+            return h;
+        }
+
+        @Override
+        public String toString() {
+            return "ChunkForceCommand{dim=" + dim + ", cx=" + cx + ", cz=" + cz + ", force=" + force + "}";
+        }
+    }
+
+    private static final class ChunkForceKey {
+        final int dim;
+        final int cx;
+        final int cz;
+
+        ChunkForceKey(int dim, int cx, int cz) {
+            this.dim = dim;
+            this.cx = cx;
+            this.cz = cz;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ChunkForceKey)) {
+                return false;
+            }
+            ChunkForceKey other = (ChunkForceKey) obj;
+            return dim == other.dim && cx == other.cx && cz == other.cz;
+        }
+
+        @Override
+        public int hashCode() {
+            int h = dim;
+            h = 31 * h + cx;
+            h = 31 * h + cz;
+            return h;
+        }
+    }
+
+    private enum ChunkForceOutcome {
+        APPLIED,
+        UNCHANGED,
+        UNLOADED,
+        EXCEPTION
+    }
+
+    /**
+     * Decoded 40-byte {@link HostAbi#CMD_ENTITY_SPAWN} (opcode 16) command
+     * ({@code def_id:u32, dim:i32, x:f64, y:f64, z:f64, entity_id:u64}).
+     */
+    public static final class EntitySpawnCommand {
+        /** Unsigned 32-bit entity definition identifier. */
+        public final int defId;
+        /** Target dimension id ({@code 0} overworld, {@code -1} nether, {@code 1} end, or custom hash). */
+        public final int dim;
+        /** Finite X coordinate within {@code [-MAX_ENTITY_HORIZONTAL_COORD, MAX_ENTITY_HORIZONTAL_COORD]}. */
+        public final double x;
+        /** Finite Y coordinate within {@code [-MAX_ENTITY_VERTICAL_COORD, MAX_ENTITY_VERTICAL_COORD]}. */
+        public final double y;
+        /** Finite Z coordinate within {@code [-MAX_ENTITY_HORIZONTAL_COORD, MAX_ENTITY_HORIZONTAL_COORD]}. */
+        public final double z;
+        /** Raw 64-bit runtime generational {@code EntityId} bits (or {@code 0}). */
+        public final long entityId;
+        /** Initial yaw in degrees ({@code 0} on the 40-byte wire payload). */
+        public final float yaw;
+        /** Initial pitch in degrees ({@code 0} on the 40-byte wire payload). */
+        public final float pitch;
+
+        /** Creates one immutable {@code EntitySpawnCommand} with zero initial yaw and pitch. */
+        public EntitySpawnCommand(int defId, int dim, double x, double y, double z, long entityId) {
+            this(defId, dim, x, y, z, entityId, 0.0f, 0.0f);
+        }
+
+        /** Creates one immutable {@code EntitySpawnCommand} with explicit initial yaw and pitch. */
+        public EntitySpawnCommand(
+                int defId, int dim, double x, double y, double z, long entityId, float yaw, float pitch) {
+            this.defId = defId;
+            this.dim = dim;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.entityId = entityId;
+            this.yaw = yaw;
+            this.pitch = pitch;
+        }
+
+        /** Decodes and validates an exact 40-byte little-endian {@link HostAbi#CMD_ENTITY_SPAWN} payload. */
+        public static EntitySpawnCommand decode(byte[] payload) {
+            return payload == null ? null : decode(payload, 0, payload.length);
+        }
+
+        /** Decodes and validates an exact 40-byte little-endian {@link HostAbi#CMD_ENTITY_SPAWN} payload. */
+        public static EntitySpawnCommand decode(byte[] payload, int offset, int length) {
+            if (!isValidSlice(payload, offset, length) || length != CMD_ENTITY_SPAWN_BYTES) {
+                return null;
+            }
+            int defId = Xxh64.le32(payload, offset);
+            int dim = Xxh64.le32(payload, offset + 4);
+            double x = Double.longBitsToDouble(Xxh64.le64(payload, offset + 8));
+            double y = Double.longBitsToDouble(Xxh64.le64(payload, offset + 16));
+            double z = Double.longBitsToDouble(Xxh64.le64(payload, offset + 24));
+            long entityId = Xxh64.le64(payload, offset + 32);
+            if (!isValidEntityCoords(x, y, z)) {
+                return null;
+            }
+            return new EntitySpawnCommand(defId, dim, x, y, z, entityId);
+        }
+
+        /**
+         * Decodes and validates an exact 40-byte little-endian {@link HostAbi#CMD_ENTITY_SPAWN}
+         * payload from {@code buffer} without mutating its position, limit, or byte order.
+         */
+        public static EntitySpawnCommand decode(ByteBuffer buffer) {
+            if (buffer == null || buffer.remaining() != CMD_ENTITY_SPAWN_BYTES) {
+                return null;
+            }
+            ByteBuffer dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+            int base = dup.position();
+            int defId = dup.getInt(base);
+            int dim = dup.getInt(base + 4);
+            double x = Double.longBitsToDouble(dup.getLong(base + 8));
+            double y = Double.longBitsToDouble(dup.getLong(base + 16));
+            double z = Double.longBitsToDouble(dup.getLong(base + 24));
+            long entityId = dup.getLong(base + 32);
+            if (!isValidEntityCoords(x, y, z)) {
+                return null;
+            }
+            return new EntitySpawnCommand(defId, dim, x, y, z, entityId);
+        }
+
+        /** Encodes an exact 40-byte little-endian {@link HostAbi#CMD_ENTITY_SPAWN} payload. */
+        public static byte[] encode(int defId, int dim, double x, double y, double z, long entityId) {
+            byte[] out = new byte[CMD_ENTITY_SPAWN_BYTES];
+            Xxh64.putLe32(out, 0, defId);
+            Xxh64.putLe32(out, 4, dim);
+            putLe64(out, 8, Double.doubleToRawLongBits(x));
+            putLe64(out, 16, Double.doubleToRawLongBits(y));
+            putLe64(out, 24, Double.doubleToRawLongBits(z));
+            putLe64(out, 32, entityId);
+            return out;
+        }
+    }
+
+    /** Decoded 8-byte {@link HostAbi#CMD_ENTITY_DESPAWN} (opcode 17) command ({@code entity_id:u64}). */
+    public static final class EntityDespawnCommand {
+        /** Raw 64-bit entity identifier (generational {@code EntityId} or zero-extended positive Minecraft id). */
+        public final long entityId;
+
+        /** Creates one immutable {@code EntityDespawnCommand}. */
+        public EntityDespawnCommand(long entityId) {
+            this.entityId = entityId;
+        }
+
+        /** Factory returning one immutable {@code EntityDespawnCommand}. */
+        public static EntityDespawnCommand of(long entityId) {
+            return new EntityDespawnCommand(entityId);
+        }
+
+        /** Returns the low 32-bit slot index or Minecraft entity id. */
+        public int entityIndex() {
+            return (int) entityId;
+        }
+
+        /** Returns the high 32-bit generation counter ({@code 0} for a raw zero-extended Minecraft id). */
+        public int entityGen() {
+            return (int) (entityId >>> 32);
+        }
+
+        /** Decodes an exact 8-byte little-endian {@link HostAbi#CMD_ENTITY_DESPAWN} payload. */
+        public static EntityDespawnCommand decode(byte[] payload) {
+            return payload == null ? null : decode(payload, 0, payload.length);
+        }
+
+        /** Decodes an exact 8-byte little-endian {@link HostAbi#CMD_ENTITY_DESPAWN} payload. */
+        public static EntityDespawnCommand decode(byte[] payload, int offset, int length) {
+            if (!isValidSlice(payload, offset, length) || length != CMD_ENTITY_DESPAWN_BYTES) {
+                return null;
+            }
+            return new EntityDespawnCommand(Xxh64.le64(payload, offset));
+        }
+
+        /**
+         * Decodes an exact 8-byte little-endian {@link HostAbi#CMD_ENTITY_DESPAWN} payload from
+         * {@code buffer} without mutating its position, limit, or byte order.
+         */
+        public static EntityDespawnCommand decode(ByteBuffer buffer) {
+            if (buffer == null || buffer.remaining() != CMD_ENTITY_DESPAWN_BYTES) {
+                return null;
+            }
+            ByteBuffer dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+            return new EntityDespawnCommand(dup.getLong(dup.position()));
+        }
+
+        /** Encodes an exact 8-byte little-endian {@link HostAbi#CMD_ENTITY_DESPAWN} payload. */
+        public static byte[] encode(long entityId) {
+            byte[] out = new byte[CMD_ENTITY_DESPAWN_BYTES];
+            putLe64(out, 0, entityId);
+            return out;
+        }
+    }
+
+    /**
+     * Decoded {@link HostAbi#CMD_ENTITY_SYNC} (opcode 18) record
+     * ({@code mc_id:i32, mask:u16} followed by dirty fields in ascending bit order:
+     * {@link #ENTITY_SYNC_DIRTY_POS} {@code (x:f64, y:f64, z:f64)},
+     * {@link #ENTITY_SYNC_DIRTY_VEL} {@code (vx:f32, vy:f32, vz:f32)},
+     * {@link #ENTITY_SYNC_DIRTY_ROT} {@code (yaw:f32, pitch:f32)}).
+     */
+    public static final class EntitySyncCommand {
+        /** Target Minecraft entity id ({@code mc_id:i32}). */
+        public final int entityId;
+        /** Unsigned 16-bit dirty-field bitmask. */
+        public final int dirtyMask;
+        /** World X coordinate (valid when {@link #hasPosition()}). */
+        public final double x;
+        /** World Y coordinate (valid when {@link #hasPosition()}). */
+        public final double y;
+        /** World Z coordinate (valid when {@link #hasPosition()}). */
+        public final double z;
+        /** Velocity X component in blocks per tick (valid when {@link #hasVelocity()}). */
+        public final float vx;
+        /** Velocity Y component in blocks per tick (valid when {@link #hasVelocity()}). */
+        public final float vy;
+        /** Velocity Z component in blocks per tick (valid when {@link #hasVelocity()}). */
+        public final float vz;
+        /** Facing yaw in degrees (valid when {@link #hasRotation()}). */
+        public final float yaw;
+        /** Facing pitch in degrees (valid when {@link #hasRotation()}). */
+        public final float pitch;
+
+        /** Creates one immutable {@code EntitySyncCommand}. */
+        public EntitySyncCommand(
+                int entityId,
+                int dirtyMask,
+                double x,
+                double y,
+                double z,
+                float vx,
+                float vy,
+                float vz,
+                float yaw,
+                float pitch) {
+            this.entityId = entityId;
+            this.dirtyMask = dirtyMask & 0xFFFF;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.vx = vx;
+            this.vy = vy;
+            this.vz = vz;
+            this.yaw = yaw;
+            this.pitch = pitch;
+        }
+
+        /** Returns {@code true} when {@link #ENTITY_SYNC_DIRTY_POS} is set. */
+        public boolean hasPosition() {
+            return (dirtyMask & ENTITY_SYNC_DIRTY_POS) != 0;
+        }
+
+        /** Returns {@code true} when {@link #ENTITY_SYNC_DIRTY_VEL} is set. */
+        public boolean hasVelocity() {
+            return (dirtyMask & ENTITY_SYNC_DIRTY_VEL) != 0;
+        }
+
+        /** Returns {@code true} when {@link #ENTITY_SYNC_DIRTY_ROT} is set. */
+        public boolean hasRotation() {
+            return (dirtyMask & ENTITY_SYNC_DIRTY_ROT) != 0;
+        }
+
+        /** Decodes and validates one exact-length {@link HostAbi#CMD_ENTITY_SYNC} record. */
+        public static EntitySyncCommand decode(byte[] payload) {
+            return payload == null ? null : decode(payload, 0, payload.length);
+        }
+
+        /** Decodes and validates one exact-length {@link HostAbi#CMD_ENTITY_SYNC} record. */
+        public static EntitySyncCommand decode(byte[] payload, int offset, int length) {
+            if (!isValidSlice(payload, offset, length) || length < CMD_ENTITY_SYNC_MIN_BYTES) {
+                return null;
+            }
+            int entityId = Xxh64.le32(payload, offset);
+            int mask = getLe16u(payload, offset + 4);
+            int expected = expectedEntitySyncBytes(mask);
+            if (expected < 0 || length != expected) {
+                return null;
+            }
+            int cursor = offset + CMD_ENTITY_SYNC_MIN_BYTES;
+            double x = 0.0;
+            double y = 0.0;
+            double z = 0.0;
+            if ((mask & ENTITY_SYNC_DIRTY_POS) != 0) {
+                x = Double.longBitsToDouble(Xxh64.le64(payload, cursor));
+                y = Double.longBitsToDouble(Xxh64.le64(payload, cursor + 8));
+                z = Double.longBitsToDouble(Xxh64.le64(payload, cursor + 16));
+                if (!isValidEntityCoords(x, y, z)) {
+                    return null;
+                }
+                cursor += ENTITY_SYNC_POS_BYTES;
+            }
+            float vx = 0.0f;
+            float vy = 0.0f;
+            float vz = 0.0f;
+            if ((mask & ENTITY_SYNC_DIRTY_VEL) != 0) {
+                vx = Float.intBitsToFloat(Xxh64.le32(payload, cursor));
+                vy = Float.intBitsToFloat(Xxh64.le32(payload, cursor + 4));
+                vz = Float.intBitsToFloat(Xxh64.le32(payload, cursor + 8));
+                if (!isValidEntityVelocity(vx, vy, vz)) {
+                    return null;
+                }
+                cursor += ENTITY_SYNC_VEL_BYTES;
+            }
+            float yaw = 0.0f;
+            float pitch = 0.0f;
+            if ((mask & ENTITY_SYNC_DIRTY_ROT) != 0) {
+                yaw = Float.intBitsToFloat(Xxh64.le32(payload, cursor));
+                pitch = Float.intBitsToFloat(Xxh64.le32(payload, cursor + 4));
+                if (!Float.isFinite(yaw) || !Float.isFinite(pitch)) {
+                    return null;
+                }
+            }
+            return new EntitySyncCommand(entityId, mask, x, y, z, vx, vy, vz, yaw, pitch);
+        }
+
+        /**
+         * Decodes and validates one exact-length {@link HostAbi#CMD_ENTITY_SYNC} record from
+         * {@code buffer} without mutating its position, limit, or byte order.
+         */
+        public static EntitySyncCommand decode(ByteBuffer buffer) {
+            if (buffer == null || buffer.remaining() < CMD_ENTITY_SYNC_MIN_BYTES) {
+                return null;
+            }
+            ByteBuffer dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+            int base = dup.position();
+            int remaining = dup.remaining();
+            int entityId = dup.getInt(base);
+            int mask = dup.getShort(base + 4) & 0xFFFF;
+            int expected = expectedEntitySyncBytes(mask);
+            if (expected < 0 || remaining != expected) {
+                return null;
+            }
+            int cursor = base + CMD_ENTITY_SYNC_MIN_BYTES;
+            double x = 0.0;
+            double y = 0.0;
+            double z = 0.0;
+            if ((mask & ENTITY_SYNC_DIRTY_POS) != 0) {
+                x = Double.longBitsToDouble(dup.getLong(cursor));
+                y = Double.longBitsToDouble(dup.getLong(cursor + 8));
+                z = Double.longBitsToDouble(dup.getLong(cursor + 16));
+                if (!isValidEntityCoords(x, y, z)) {
+                    return null;
+                }
+                cursor += ENTITY_SYNC_POS_BYTES;
+            }
+            float vx = 0.0f;
+            float vy = 0.0f;
+            float vz = 0.0f;
+            if ((mask & ENTITY_SYNC_DIRTY_VEL) != 0) {
+                vx = Float.intBitsToFloat(dup.getInt(cursor));
+                vy = Float.intBitsToFloat(dup.getInt(cursor + 4));
+                vz = Float.intBitsToFloat(dup.getInt(cursor + 8));
+                if (!isValidEntityVelocity(vx, vy, vz)) {
+                    return null;
+                }
+                cursor += ENTITY_SYNC_VEL_BYTES;
+            }
+            float yaw = 0.0f;
+            float pitch = 0.0f;
+            if ((mask & ENTITY_SYNC_DIRTY_ROT) != 0) {
+                yaw = Float.intBitsToFloat(dup.getInt(cursor));
+                pitch = Float.intBitsToFloat(dup.getInt(cursor + 4));
+                if (!Float.isFinite(yaw) || !Float.isFinite(pitch)) {
+                    return null;
+                }
+            }
+            return new EntitySyncCommand(entityId, mask, x, y, z, vx, vy, vz, yaw, pitch);
+        }
+
+        /** Encodes a little-endian {@link HostAbi#CMD_ENTITY_SYNC} record containing only flagged fields. */
+        public static byte[] encode(
+                int entityId,
+                int dirtyMask,
+                double x,
+                double y,
+                double z,
+                float vx,
+                float vy,
+                float vz,
+                float yaw,
+                float pitch) {
+            int mask = dirtyMask & 0xFFFF;
+            int total = expectedEntitySyncBytes(mask);
+            if (total < 0) {
+                throw new IllegalArgumentException("Unsupported entity sync dirtyMask: 0x" + Integer.toHexString(mask));
+            }
+            byte[] out = new byte[total];
+            Xxh64.putLe32(out, 0, entityId);
+            putLe16(out, 4, mask);
+            int cursor = CMD_ENTITY_SYNC_MIN_BYTES;
+            if ((mask & ENTITY_SYNC_DIRTY_POS) != 0) {
+                putLe64(out, cursor, Double.doubleToRawLongBits(x));
+                putLe64(out, cursor + 8, Double.doubleToRawLongBits(y));
+                putLe64(out, cursor + 16, Double.doubleToRawLongBits(z));
+                cursor += ENTITY_SYNC_POS_BYTES;
+            }
+            if ((mask & ENTITY_SYNC_DIRTY_VEL) != 0) {
+                Xxh64.putLe32(out, cursor, Float.floatToRawIntBits(vx));
+                Xxh64.putLe32(out, cursor + 4, Float.floatToRawIntBits(vy));
+                Xxh64.putLe32(out, cursor + 8, Float.floatToRawIntBits(vz));
+                cursor += ENTITY_SYNC_VEL_BYTES;
+            }
+            if ((mask & ENTITY_SYNC_DIRTY_ROT) != 0) {
+                Xxh64.putLe32(out, cursor, Float.floatToRawIntBits(yaw));
+                Xxh64.putLe32(out, cursor + 4, Float.floatToRawIntBits(pitch));
+            }
+            return out;
+        }
+    }
+
+    /**
      * Creates a {@code HostWorldActions} backed by a default {@link ReflectiveItemStackResolver}
      * (without a {@link ComponentInternBridge}, so non-zero {@code metaId} fails closed).
      */
@@ -645,12 +1212,35 @@ public final class HostWorldActions {
         }
     }
 
+    /** Returns the number of queued (including in-flight flush) distinct chunk force requests. */
+    public int pendingChunkForceCount() {
+        synchronized (chunkForceLock) {
+            return pendingChunkForces.size() + inFlightChunkForces;
+        }
+    }
+
+    /** Removes all queued chunk force requests and prevents in-flight flushes from requeuing them. */
+    public void clearPendingChunkForces() {
+        synchronized (chunkForceLock) {
+            pendingChunkForces.clear();
+            pendingChunkForceClearEpoch++;
+        }
+    }
+
+    /** Returns the total number of distinct chunk force requests rejected because the queue was full. */
+    public long pendingChunkForceOverflowCount() {
+        return pendingChunkForceOverflowCount.get();
+    }
+
     /**
-     * Clears pending drop commands when a world unloads so queued items from the departing world
-     * are never spawned into a later world or requeued by an in-flight flush.
+     * Clears pending drop commands, pending chunk force requests, and tracked generational entity
+     * id mappings when a world unloads so state from the departing world is never applied to a
+     * later world or requeued by an in-flight flush.
      */
     public void onWorldUnload() {
         clearPendingDrops();
+        clearPendingChunkForces();
+        clearTrackedEntityIds();
     }
 
     /** Returns the total number of drop commands rejected because the pending queue was full. */
@@ -1707,6 +2297,7 @@ public final class HostWorldActions {
         int processed = 0;
         List<PendingDrop> stillPending = null;
         Set<Long> rejectedBatchIds = null;
+        Set<Long> unresolvedBatchIds = null;
         Set<Long> validatedBatchIds = null;
         DropProgress activeProgress = new DropProgress();
         int batchPartialCount = 0;
@@ -1741,20 +2332,32 @@ public final class HostWorldActions {
                                 "Discarded pending CMD_DROP_ITEMS batch entry after entity cap failure dim=" + cmd.dim);
                         continue;
                     }
+                    if (unresolvedBatchIds != null && unresolvedBatchIds.contains(batchKey)) {
+                        if (stillPending == null) {
+                            stillPending = new ArrayList<PendingDrop>();
+                        }
+                        stillPending.add(pending);
+                        processed = i + 1;
+                        continue;
+                    }
                     if (validatedBatchIds == null || !validatedBatchIds.contains(batchKey)) {
-                        boolean rejected = false;
+                        CapCheckResult batchCap = CapCheckResult.WITHIN_CAP;
                         int memberIndex = 0;
                         for (int j = i; j < batchSize; j++) {
                             PendingDrop candidate = batch.get(j);
                             if (candidate.unvalidatedBatchId == batchId) {
-                                if (exceedsDropEntityCap(sh, candidate.cmd, memberIndex)) {
-                                    rejected = true;
+                                CapCheckResult res = checkDropEntityCap(sh, candidate.cmd, memberIndex);
+                                if (res == CapCheckResult.EXCEEDS_CAP) {
+                                    batchCap = CapCheckResult.EXCEEDS_CAP;
                                     break;
+                                }
+                                if (res == CapCheckResult.UNKNOWN) {
+                                    batchCap = CapCheckResult.UNKNOWN;
                                 }
                                 memberIndex++;
                             }
                         }
-                        if (rejected) {
+                        if (batchCap == CapCheckResult.EXCEEDS_CAP) {
                             if (rejectedBatchIds == null) {
                                 rejectedBatchIds = new HashSet<Long>();
                             }
@@ -1764,6 +2367,20 @@ public final class HostWorldActions {
                             diag.warn("HWA_DROP_FLUSH_FAIL",
                                     "Discarded pending CMD_DROP_ITEMS batch entry after entity cap failure dim="
                                             + cmd.dim);
+                            continue;
+                        }
+                        if (batchCap == CapCheckResult.UNKNOWN) {
+                            if (unresolvedBatchIds == null) {
+                                unresolvedBatchIds = new HashSet<Long>();
+                            }
+                            unresolvedBatchIds.add(batchKey);
+                            if (stillPending == null) {
+                                stillPending = new ArrayList<PendingDrop>();
+                            }
+                            stillPending.add(pending);
+                            processed = i + 1;
+                            logOnceWarn("HWA_DROP_FLUSH_RETAIN_UNVALIDATED",
+                                    "Retained pending CMD_DROP_ITEMS batch with unresolved entity cap dim=" + cmd.dim);
                             continue;
                         }
                         if (validatedBatchIds == null) {
@@ -2294,10 +2911,6 @@ public final class HostWorldActions {
             totalEntities += needed;
         }
         return unknown ? CapCheckResult.UNKNOWN : CapCheckResult.WITHIN_CAP;
-    }
-
-    private boolean exceedsDropEntityCap(ServerHandles sh, DropItemsCommand cmd, int batchIndex) {
-        return checkDropEntityCap(sh, cmd, batchIndex) == CapCheckResult.EXCEEDS_CAP;
     }
 
     private static DropItemsCommand buildRemainderCommand(DropItemsCommand cmd, long[] failedByEntry) {
@@ -2920,6 +3533,873 @@ public final class HostWorldActions {
             }
         }
         return -1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Chunk forcing (WorldWrite.chunk_force)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Executes a single {@link ChunkForceCommand} against {@code server} via
+     * {@code ServerLevel.setChunkForced(cx, cz, force)} on {@code 1.21.1} and {@code 26.1.2}.
+     *
+     * <p>Returns {@code true} when the call succeeds (including when the chunk was already in the
+     * requested forced state, where vanilla returns {@code false}). Returns {@code false} cleanly
+     * when {@code server} or {@code cmd} is {@code null}, on {@code 1.7.10}, when the symbol is
+     * unbound, when the dimension is not loaded, or when invocation throws a non-VM error.
+     */
+    public boolean executeChunkForce(Object server, ChunkForceCommand cmd) {
+        if (server == null || cmd == null) {
+            return false;
+        }
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            logOnceWarn("HWA_CHUNK_FORCE_UNSUPPORTED",
+                    "ServerLevel.setChunkForced is unavailable on Minecraft 1.7.10");
+            return false;
+        }
+        ServerHandles sh = ensureServerHandles(server);
+        if (sh.levelSetChunkForced == null) {
+            logOnceWarn("HWA_CHUNK_FORCE_UNBOUND",
+                    "ServerLevel.setChunkForced symbol unbound for mc=" + mcVersion);
+            return false;
+        }
+        ChunkForceOutcome outcome = applyChunkForce(sh, server, cmd, true);
+        return outcome == ChunkForceOutcome.APPLIED || outcome == ChunkForceOutcome.UNCHANGED;
+    }
+
+    /**
+     * Enqueues a {@link ChunkForceCommand} for deferred execution, coalescing in place by
+     * {@code (dim, cx, cz)} so toggling the same chunk overwrites its latest {@code force} flag
+     * without consuming an extra slot. Rejects new distinct entries once
+     * {@link #MAX_PENDING_CHUNK_FORCES} ({@code 4096}) distinct entries are queued (or in flight)
+     * and logs a warning to {@link #diagnostics()}.
+     */
+    public boolean enqueueChunkForce(ChunkForceCommand cmd) {
+        if (cmd == null) {
+            diag.warn("HWA_CHUNK_FORCE_INVALID", "Rejected null ChunkForceCommand");
+            return false;
+        }
+        ChunkForceKey key = new ChunkForceKey(cmd.dim, cmd.cx, cmd.cz);
+        boolean full = false;
+        int pendingNow = 0;
+        int inFlightNow = 0;
+        long totalOverflow = 0L;
+        synchronized (chunkForceLock) {
+            if (pendingChunkForces.containsKey(key)) {
+                pendingChunkForces.put(key, cmd);
+                return true;
+            }
+            pendingNow = pendingChunkForces.size();
+            inFlightNow = inFlightChunkForces;
+            if (pendingNow + inFlightNow >= MAX_PENDING_CHUNK_FORCES) {
+                full = true;
+                totalOverflow = pendingChunkForceOverflowCount.incrementAndGet();
+            } else {
+                pendingChunkForces.put(key, cmd);
+            }
+        }
+        if (full) {
+            warnChunkForceOverflowThrottled(
+                    "queue_full", cmd.dim, cmd.cx, cmd.cz, 1, pendingNow, inFlightNow, totalOverflow);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Flushes coalesced pending chunk force requests against {@code server}. Entries targeting
+     * currently unloaded dimensions are retained for a later flush; entries that throw a non-VM
+     * exception or cannot execute because {@code ServerLevel.setChunkForced} is unavailable are
+     * discarded. Concurrent {@link #enqueueChunkForce} updates for the same {@code (dim, cx, cz)}
+     * take precedence over older retained entries, and a mid-flush
+     * {@link #clearPendingChunkForces()} or {@link #onWorldUnload()} prevents requeuing.
+     *
+     * @return number of queued chunk force requests applied without error.
+     */
+    public int flushPendingChunkForces(Object server) {
+        if (server == null) {
+            return 0;
+        }
+        List<ChunkForceCommand> batch;
+        int batchSize;
+        long clearEpoch;
+        synchronized (chunkForceLock) {
+            if (pendingChunkForces.isEmpty()) {
+                return 0;
+            }
+            batchSize = pendingChunkForces.size();
+            batch = new ArrayList<ChunkForceCommand>(batchSize);
+            batch.addAll(pendingChunkForces.values());
+            pendingChunkForces.clear();
+            inFlightChunkForces += batchSize;
+            clearEpoch = pendingChunkForceClearEpoch;
+        }
+        int flushed = 0;
+        int processed = 0;
+        List<ChunkForceCommand> stillPending = null;
+        int overflowCount = 0;
+        int overflowDim = 0;
+        int overflowCx = 0;
+        int overflowCz = 0;
+        int pendingAfterRequeue = 0;
+        int inFlightAfterRequeue = 0;
+        long totalOverflowAfterRequeue = 0L;
+        try {
+            if (mcVersion == HostAbi.MC_1_7_10) {
+                processed = batchSize;
+                logOnceWarn("HWA_CHUNK_FORCE_UNSUPPORTED",
+                        "ServerLevel.setChunkForced is unavailable on Minecraft 1.7.10; discarded "
+                                + batchSize + " pending chunk force requests");
+                return 0;
+            }
+            ServerHandles sh = ensureServerHandles(server);
+            if (sh.levelSetChunkForced == null) {
+                processed = batchSize;
+                logOnceWarn("HWA_CHUNK_FORCE_UNBOUND",
+                        "ServerLevel.setChunkForced symbol unbound for mc=" + mcVersion + "; discarded "
+                                + batchSize + " pending chunk force requests");
+                return 0;
+            }
+            for (int i = 0; i < batchSize; i++) {
+                ChunkForceCommand cmd = batch.get(i);
+                ChunkForceOutcome outcome = applyChunkForce(sh, server, cmd, false);
+                if (outcome == ChunkForceOutcome.APPLIED || outcome == ChunkForceOutcome.UNCHANGED) {
+                    flushed++;
+                    processed = i + 1;
+                } else if (outcome == ChunkForceOutcome.UNLOADED) {
+                    if (stillPending == null) {
+                        stillPending = new ArrayList<ChunkForceCommand>();
+                    }
+                    stillPending.add(cmd);
+                    processed = i + 1;
+                } else {
+                    processed = i + 1;
+                }
+            }
+        } finally {
+            synchronized (chunkForceLock) {
+                inFlightChunkForces -= batchSize;
+                if (pendingChunkForceClearEpoch == clearEpoch) {
+                    int remainingUnprocessed = batchSize - processed;
+                    int retainedCount = (stillPending != null ? stillPending.size() : 0) + remainingUnprocessed;
+                    if (retainedCount > 0) {
+                        LinkedHashMap<ChunkForceKey, ChunkForceCommand> merged =
+                                new LinkedHashMap<ChunkForceKey, ChunkForceCommand>();
+                        int newerDistinct = pendingChunkForces.size();
+                        int maxOlder = Math.max(0, MAX_PENDING_CHUNK_FORCES - (newerDistinct + inFlightChunkForces));
+                        int keptOlder = 0;
+                        if (stillPending != null) {
+                            for (int i = 0; i < stillPending.size(); i++) {
+                                ChunkForceCommand cmd = stillPending.get(i);
+                                ChunkForceKey key = new ChunkForceKey(cmd.dim, cmd.cx, cmd.cz);
+                                if (pendingChunkForces.containsKey(key) || merged.containsKey(key)) {
+                                    continue;
+                                }
+                                if (keptOlder < maxOlder) {
+                                    merged.put(key, cmd);
+                                    keptOlder++;
+                                } else {
+                                    overflowDim = cmd.dim;
+                                    overflowCx = cmd.cx;
+                                    overflowCz = cmd.cz;
+                                    totalOverflowAfterRequeue = pendingChunkForceOverflowCount.incrementAndGet();
+                                    overflowCount++;
+                                }
+                            }
+                        }
+                        for (int i = processed; i < batchSize; i++) {
+                            ChunkForceCommand cmd = batch.get(i);
+                            ChunkForceKey key = new ChunkForceKey(cmd.dim, cmd.cx, cmd.cz);
+                            if (pendingChunkForces.containsKey(key) || merged.containsKey(key)) {
+                                continue;
+                            }
+                            if (keptOlder < maxOlder) {
+                                merged.put(key, cmd);
+                                keptOlder++;
+                            } else {
+                                overflowDim = cmd.dim;
+                                overflowCx = cmd.cx;
+                                overflowCz = cmd.cz;
+                                totalOverflowAfterRequeue = pendingChunkForceOverflowCount.incrementAndGet();
+                                overflowCount++;
+                            }
+                        }
+                        if (!merged.isEmpty()) {
+                            merged.putAll(pendingChunkForces);
+                            pendingChunkForces.clear();
+                            pendingChunkForces.putAll(merged);
+                        }
+                        if (overflowCount > 0) {
+                            pendingAfterRequeue = pendingChunkForces.size();
+                            inFlightAfterRequeue = inFlightChunkForces;
+                        }
+                    }
+                }
+            }
+            if (overflowCount > 0) {
+                warnChunkForceOverflowThrottled(
+                        "requeue_overflow",
+                        overflowDim,
+                        overflowCx,
+                        overflowCz,
+                        overflowCount,
+                        pendingAfterRequeue,
+                        inFlightAfterRequeue,
+                        totalOverflowAfterRequeue);
+            }
+        }
+        return flushed;
+    }
+
+    private ChunkForceOutcome applyChunkForce(
+            ServerHandles sh, Object server, ChunkForceCommand cmd, boolean warnOnUnloaded) {
+        Object level = resolveServerLevel(sh, server, cmd.dim);
+        if (level == null) {
+            if (warnOnUnloaded) {
+                diag.warn("HWA_CHUNK_FORCE_NODIM",
+                        "Chunk force target dimension not loaded dim=" + cmd.dim
+                                + " cx=" + cmd.cx + " cz=" + cmd.cz);
+            }
+            return ChunkForceOutcome.UNLOADED;
+        }
+        try {
+            boolean changed = (boolean) sh.levelSetChunkForced.invoke(level, cmd.cx, cmd.cz, cmd.force);
+            return changed ? ChunkForceOutcome.APPLIED : ChunkForceOutcome.UNCHANGED;
+        } catch (Throwable t) {
+            recordThrowable("HWA_CHUNK_FORCE_ERR", "ServerLevel.setChunkForced", t);
+            return ChunkForceOutcome.EXCEPTION;
+        }
+    }
+
+    private void warnChunkForceOverflowThrottled(
+            String reason,
+            int dim,
+            int cx,
+            int cz,
+            int needed,
+            int pendingNow,
+            int inFlightNow,
+            long totalOverflow) {
+        long nowMs = readClockMillisSafe();
+        String msg = null;
+        synchronized (chunkForceOverflowWarnLock) {
+            long elapsed = nowMs - lastChunkForceOverflowWarnMs;
+            if (hasLoggedChunkForceOverflowWarn && elapsed >= 0L && elapsed < OVERFLOW_WARN_INTERVAL_MS) {
+                suppressedChunkForceOverflowWarns++;
+            } else {
+                long suppressed = suppressedChunkForceOverflowWarns;
+                suppressedChunkForceOverflowWarns = 0L;
+                lastChunkForceOverflowWarnMs = nowMs;
+                hasLoggedChunkForceOverflowWarn = true;
+                msg = "Rejected chunk force reason=" + reason
+                        + " dim=" + dim
+                        + " cx=" + cx
+                        + " cz=" + cz
+                        + " needed=" + needed
+                        + " pending=" + pendingNow
+                        + " inFlight=" + inFlightNow
+                        + " cap=" + MAX_PENDING_CHUNK_FORCES
+                        + " droppedTotal=" + totalOverflow
+                        + " suppressed=" + suppressed;
+            }
+        }
+        if (msg != null) {
+            diag.warn("HWA_CHUNK_FORCE_QUEUE_FULL", msg);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity lifecycle (CMD_ENTITY_SPAWN=16, CMD_ENTITY_DESPAWN=17, CMD_ENTITY_SYNC=18)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Spawns an entity described by {@code cmd} into the resolved server dimension using
+     * {@code EntityType.create(Level)} ({@code 1.21.1}) or
+     * {@code EntityType.create(Level, EntitySpawnReason)} ({@code 26.1.2}, passing
+     * {@code EntitySpawnReason.COMMAND} or {@code EVENT}), moves it to {@code (x, y, z, yaw, pitch)},
+     * and adds it via {@code ServerLevel.addFreshEntity(entity)}.
+     *
+     * <p>When {@code cmd.entityId} carries a non-zero upper 32-bit generation (a runtime
+     * generational {@code EntityId}), the assigned Minecraft entity id is recorded in a bounded
+     * table cleared on {@link #onWorldUnload()} so subsequent {@link #executeEntityDespawn} calls
+     * resolve the exact spawned entity without truncating the 64-bit id.
+     *
+     * @return the assigned positive Minecraft entity id ({@code > 0}), or {@code -1} on failure or refusal.
+     */
+    public int executeEntitySpawn(Object server, EntitySpawnCommand cmd, EntityTypeResolver typeResolver) {
+        if (server == null || cmd == null || typeResolver == null) {
+            return -1;
+        }
+        if (!isValidEntityCoords(cmd.x, cmd.y, cmd.z)
+                || !Float.isFinite(cmd.yaw)
+                || !Float.isFinite(cmd.pitch)) {
+            diag.warn("HWA_ENTITY_SPAWN_INVALID",
+                    "Rejected CMD_ENTITY_SPAWN with non-finite or out-of-bounds transform defId="
+                            + Integer.toUnsignedString(cmd.defId));
+            return -1;
+        }
+        ServerHandles sh = ensureServerHandles(server);
+        if (!canCreateEntity(sh)) {
+            logOnceWarn("HWA_ENTITY_SPAWN_UNBOUND",
+                    "EntityType.create symbol unavailable for mc=" + mcVersion);
+            return -1;
+        }
+        if (sh.entityMoveTo == null && sh.entitySetPos == null) {
+            logOnceWarn("HWA_ENTITY_SPAWN_UNBOUND",
+                    "Entity positioning symbol (moveTo/snapTo/setPos) unbound for mc=" + mcVersion);
+            return -1;
+        }
+        if (sh.levelSpawnEntity == null || sh.entityGetId == null) {
+            logOnceWarn("HWA_ENTITY_SPAWN_UNBOUND",
+                    "ServerLevel.addFreshEntity or Entity.getId unbound for mc=" + mcVersion);
+            return -1;
+        }
+        Object level = resolveServerLevel(sh, server, cmd.dim);
+        if (level == null) {
+            diag.warn("HWA_ENTITY_SPAWN_NODIM",
+                    "CMD_ENTITY_SPAWN target dimension not loaded dim=" + cmd.dim
+                            + " defId=" + Integer.toUnsignedString(cmd.defId));
+            return -1;
+        }
+        Object entityType;
+        try {
+            entityType = typeResolver.resolveEntityType(cmd.defId);
+        } catch (Throwable t) {
+            recordThrowable("HWA_ENTITY_TYPE_ERR", "EntityTypeResolver.resolveEntityType", t);
+            return -1;
+        }
+        if (entityType == null) {
+            diag.warn("HWA_ENTITY_TYPE_UNKNOWN",
+                    "Unknown entity defId=" + Integer.toUnsignedString(cmd.defId));
+            return -1;
+        }
+        Object entity = createEntityInstance(sh, entityType, level);
+        if (entity == null) {
+            return -1;
+        }
+        float pitch = clampEntityPitch(cmd.pitch);
+        if (!positionEntityOnSpawn(sh, entity, cmd.x, cmd.y, cmd.z, cmd.yaw, pitch)) {
+            return -1;
+        }
+        boolean added;
+        try {
+            added = (boolean) sh.levelSpawnEntity.invoke(level, entity);
+        } catch (Throwable t) {
+            recordThrowable("HWA_ENTITY_SPAWN_ERR", "ServerLevel.addFreshEntity", t);
+            return -1;
+        }
+        if (!added) {
+            diag.warn("HWA_ENTITY_SPAWN_FALSE",
+                    "ServerLevel.addFreshEntity returned false defId="
+                            + Integer.toUnsignedString(cmd.defId) + " dim=" + cmd.dim);
+            return -1;
+        }
+        int assignedId = readInt0(sh.entityGetId, entity, -1, "Entity.getId");
+        if (assignedId <= 0) {
+            diag.warn("HWA_ENTITY_ID_INVALID",
+                    "Spawned entity returned non-positive id=" + assignedId
+                            + " defId=" + Integer.toUnsignedString(cmd.defId));
+            return -1;
+        }
+        if ((cmd.entityId >>> 32) != 0L) {
+            recordTrackedEntityId(cmd.entityId, assignedId);
+        }
+        return assignedId;
+    }
+
+    /**
+     * Despawns the entity referenced by {@code cmd} across loaded server levels by invoking
+     * {@code ServerLevel.getEntity(int)} plus {@code Entity.discard()} on {@code 1.21.1}/{@code 26.1.2},
+     * or {@code World.getEntityByID(int)} plus {@code Entity.setDead()} on {@code 1.7.10}.
+     *
+     * <p>When {@code cmd.entityId} has a zero upper 32-bit word it is treated as a positive Minecraft
+     * entity id ({@code 1..Integer.MAX_VALUE}). When the upper 32-bit generation is non-zero it is
+     * looked up in the table recorded by {@link #executeEntitySpawn} and fails closed if absent.
+     */
+    public boolean executeEntityDespawn(Object server, EntityDespawnCommand cmd) {
+        if (server == null || cmd == null) {
+            return false;
+        }
+        if (cmd.entityId == 0L) {
+            diag.warn("HWA_ENTITY_DESPAWN_INVALID", "Rejected CMD_ENTITY_DESPAWN with null entityId=0");
+            return false;
+        }
+        int mcId;
+        boolean generational = (cmd.entityId >>> 32) != 0L;
+        if (!generational) {
+            if (cmd.entityId > Integer.MAX_VALUE) {
+                diag.warn("HWA_ENTITY_DESPAWN_INVALID",
+                        "Rejected CMD_ENTITY_DESPAWN with out-of-range entityId="
+                                + Long.toUnsignedString(cmd.entityId));
+                return false;
+            }
+            mcId = (int) cmd.entityId;
+        } else {
+            Integer mapped = lookupTrackedEntityId(cmd.entityId);
+            if (mapped == null) {
+                diag.warn("HWA_ENTITY_DESPAWN_UNKNOWN",
+                        "Unknown generational entityId=0x" + Long.toHexString(cmd.entityId));
+                return false;
+            }
+            mcId = mapped.intValue();
+        }
+        ServerHandles sh = ensureServerHandles(server);
+        if (sh.levelGetEntity == null || sh.entityDiscard == null) {
+            logOnceWarn("HWA_ENTITY_DESPAWN_UNBOUND",
+                    "Entity lookup or discard symbol unbound for mc=" + mcVersion);
+            return false;
+        }
+        Object entity = findEntityById(sh, server, mcId);
+        if (entity == null) {
+            if (generational) {
+                removeTrackedEntityId(cmd.entityId, mcId);
+            }
+            return false;
+        }
+        try {
+            sh.entityDiscard.invoke(entity);
+        } catch (Throwable t) {
+            recordThrowable("HWA_ENTITY_DESPAWN_ERR",
+                    mcVersion == HostAbi.MC_1_7_10 ? "Entity.setDead" : "Entity.discard", t);
+            return false;
+        }
+        if (generational) {
+            removeTrackedEntityId(cmd.entityId, mcId);
+        } else {
+            removeTrackedMcEntityId(mcId);
+        }
+        return true;
+    }
+
+    /**
+     * Applies flagged position, velocity, and rotation updates from {@code cmd} to the live entity
+     * matching {@code cmd.entityId} across loaded server levels. Returns {@code false} cleanly when
+     * {@code server} or {@code cmd} is {@code null}, the payload is invalid, required symbols are
+     * unbound, the entity is not found, or a non-VM invocation error occurs.
+     */
+    public boolean executeEntitySync(Object server, EntitySyncCommand cmd) {
+        if (server == null || cmd == null) {
+            return false;
+        }
+        if (cmd.entityId <= 0 || (cmd.dirtyMask & ~ENTITY_SYNC_SUPPORTED_MASK) != 0) {
+            diag.warn("HWA_ENTITY_SYNC_INVALID",
+                    "Rejected CMD_ENTITY_SYNC entityId=" + cmd.entityId
+                            + " mask=0x" + Integer.toHexString(cmd.dirtyMask));
+            return false;
+        }
+        boolean hasPos = cmd.hasPosition();
+        boolean hasVel = cmd.hasVelocity();
+        boolean hasRot = cmd.hasRotation();
+        if ((hasPos && !isValidEntityCoords(cmd.x, cmd.y, cmd.z))
+                || (hasVel && !isValidEntityVelocity(cmd.vx, cmd.vy, cmd.vz))
+                || (hasRot && (!Float.isFinite(cmd.yaw) || !Float.isFinite(cmd.pitch)))) {
+            diag.warn("HWA_ENTITY_SYNC_INVALID",
+                    "Rejected CMD_ENTITY_SYNC with non-finite or out-of-bounds field entityId=" + cmd.entityId);
+            return false;
+        }
+        ServerHandles sh = ensureServerHandles(server);
+        if (sh.levelGetEntity == null) {
+            logOnceWarn("HWA_ENTITY_GET_UNBOUND", "Entity lookup symbol unbound for mc=" + mcVersion);
+            return false;
+        }
+        if (!canApplyEntitySync(sh, hasPos, hasVel, hasRot)) {
+            logOnceWarn("HWA_ENTITY_SYNC_UNBOUND",
+                    "Required entity sync symbol unbound for mc=" + mcVersion
+                            + " mask=0x" + Integer.toHexString(cmd.dirtyMask));
+            return false;
+        }
+        Object entity = findEntityById(sh, server, cmd.entityId);
+        if (entity == null) {
+            return false;
+        }
+        float pitch = hasRot ? clampEntityPitch(cmd.pitch) : 0.0f;
+        if (hasPos && hasRot) {
+            if (!applyEntityPosAndRot(sh, entity, cmd.x, cmd.y, cmd.z, cmd.yaw, pitch)) {
+                return false;
+            }
+        } else if (hasPos) {
+            if (!applyEntityPositionOnly(sh, entity, cmd.x, cmd.y, cmd.z)) {
+                return false;
+            }
+        } else if (hasRot) {
+            if (!applyEntityRotationOnly(sh, entity, cmd.yaw, pitch)) {
+                return false;
+            }
+        }
+        if (hasVel) {
+            if (!applyEntityVelocityStrict(sh, entity, cmd.vx, cmd.vy, cmd.vz)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean canCreateEntity(ServerHandles sh) {
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            return false;
+        }
+        boolean has1 = sh.entityTypeCreate1 != null;
+        boolean has2 = sh.entityTypeCreate2 != null && sh.entitySpawnReason != null;
+        return has1 || has2;
+    }
+
+    private Object createEntityInstance(ServerHandles sh, Object entityType, Object level) {
+        boolean prefer2 = mcVersion >= HostAbi.MC_26_1_2;
+        if (prefer2) {
+            if (sh.entityTypeCreate2 != null && sh.entitySpawnReason != null) {
+                return invokeCreateEntity2(sh, entityType, level);
+            }
+            if (sh.entityTypeCreate1 != null) {
+                return invokeCreateEntity1(sh, entityType, level);
+            }
+        } else {
+            if (sh.entityTypeCreate1 != null) {
+                return invokeCreateEntity1(sh, entityType, level);
+            }
+            if (sh.entityTypeCreate2 != null && sh.entitySpawnReason != null) {
+                return invokeCreateEntity2(sh, entityType, level);
+            }
+        }
+        return null;
+    }
+
+    private Object invokeCreateEntity1(ServerHandles sh, Object entityType, Object level) {
+        try {
+            Object created = sh.entityTypeCreate1.invoke(entityType, level);
+            if (created == null) {
+                diag.warn("HWA_ENTITY_CREATE_NULL", "EntityType.create(Level) returned null");
+            }
+            return created;
+        } catch (Throwable t) {
+            recordThrowable("HWA_ENTITY_CREATE_ERR", "EntityType.create(Level)", t);
+            return null;
+        }
+    }
+
+    private Object invokeCreateEntity2(ServerHandles sh, Object entityType, Object level) {
+        try {
+            Object created = sh.entityTypeCreate2.invoke(entityType, level, sh.entitySpawnReason);
+            if (created == null) {
+                diag.warn("HWA_ENTITY_CREATE_NULL", "EntityType.create(Level, EntitySpawnReason) returned null");
+            }
+            return created;
+        } catch (Throwable t) {
+            recordThrowable("HWA_ENTITY_CREATE_ERR", "EntityType.create(Level, EntitySpawnReason)", t);
+            return null;
+        }
+    }
+
+    private boolean positionEntityOnSpawn(
+            ServerHandles sh, Object entity, double x, double y, double z, float yaw, float pitch) {
+        if (sh.entityMoveTo != null) {
+            try {
+                sh.entityMoveTo.invoke(entity, x, y, z, yaw, pitch);
+                if (sh.entitySetYHeadRot != null) {
+                    sh.entitySetYHeadRot.invoke(entity, yaw);
+                }
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_MOVE_ERR", "Entity.moveTo", t);
+                return false;
+            }
+        }
+        if (sh.entitySetPos != null) {
+            try {
+                sh.entitySetPos.invoke(entity, x, y, z);
+                if (sh.entityYawSet != null) {
+                    sh.entityYawSet.invoke(entity, yaw);
+                }
+                if (sh.entityPitchSet != null) {
+                    sh.entityPitchSet.invoke(entity, pitch);
+                }
+                if (sh.entitySetYHeadRot != null) {
+                    sh.entitySetYHeadRot.invoke(entity, yaw);
+                }
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_MOVE_ERR", "Entity.setPos", t);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private boolean canApplyEntitySync(ServerHandles sh, boolean hasPos, boolean hasVel, boolean hasRot) {
+        boolean hasPosField17 = sh.entityPosXSet != null && sh.entityPosYSet != null && sh.entityPosZSet != null;
+        boolean hasPosOnly = sh.entitySetPos != null || sh.entityMoveTo != null || hasPosField17;
+        boolean hasRotOnly = sh.entityYawSet != null && sh.entityPitchSet != null;
+        if (hasPos && hasRot) {
+            if (sh.entityMoveTo == null && !(hasPosOnly && hasRotOnly)) {
+                return false;
+            }
+        } else if (hasPos && !hasPosOnly) {
+            return false;
+        } else if (hasRot && !hasRotOnly) {
+            return false;
+        }
+        if (hasVel) {
+            boolean hasVelModern = sh.entitySetDeltaMovement != null;
+            boolean hasVel17 = sh.entityMotionXSet != null && sh.entityMotionYSet != null && sh.entityMotionZSet != null;
+            if (!hasVelModern && !hasVel17) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean applyEntityPosAndRot(
+            ServerHandles sh, Object entity, double x, double y, double z, float yaw, float pitch) {
+        if (sh.entityMoveTo != null) {
+            try {
+                sh.entityMoveTo.invoke(entity, x, y, z, yaw, pitch);
+                if (sh.entitySetYHeadRot != null) {
+                    sh.entitySetYHeadRot.invoke(entity, yaw);
+                }
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_SYNC_ERR", "Entity.moveTo", t);
+                return false;
+            }
+        }
+        return applyEntityPositionOnly(sh, entity, x, y, z) && applyEntityRotationOnly(sh, entity, yaw, pitch);
+    }
+
+    private boolean applyEntityPositionOnly(ServerHandles sh, Object entity, double x, double y, double z) {
+        if (sh.entitySetPos != null) {
+            try {
+                sh.entitySetPos.invoke(entity, x, y, z);
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_SYNC_ERR", "Entity.setPos", t);
+                return false;
+            }
+        }
+        if (sh.entityMoveTo != null) {
+            float curYaw = readFloat0(sh.entityGetYRot, entity, 0.0f, "Entity.getYRot");
+            if (!Float.isFinite(curYaw)) {
+                curYaw = 0.0f;
+            }
+            float curPitch = clampEntityPitch(readFloat0(sh.entityGetXRot, entity, 0.0f, "Entity.getXRot"));
+            try {
+                sh.entityMoveTo.invoke(entity, x, y, z, curYaw, curPitch);
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_SYNC_ERR", "Entity.moveTo", t);
+                return false;
+            }
+        }
+        if (sh.entityPosXSet != null && sh.entityPosYSet != null && sh.entityPosZSet != null) {
+            try {
+                sh.entityPosXSet.invoke(entity, x);
+                sh.entityPosYSet.invoke(entity, y);
+                sh.entityPosZSet.invoke(entity, z);
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_SYNC_ERR", "Entity.posXYZ", t);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private boolean applyEntityRotationOnly(ServerHandles sh, Object entity, float yaw, float pitch) {
+        if (sh.entityYawSet == null || sh.entityPitchSet == null) {
+            return false;
+        }
+        try {
+            sh.entityYawSet.invoke(entity, yaw);
+            sh.entityPitchSet.invoke(entity, pitch);
+            if (sh.entitySetYHeadRot != null) {
+                sh.entitySetYHeadRot.invoke(entity, yaw);
+            }
+            return true;
+        } catch (Throwable t) {
+            recordThrowable("HWA_ENTITY_SYNC_ERR", "Entity.setRot", t);
+            return false;
+        }
+    }
+
+    private boolean applyEntityVelocityStrict(ServerHandles sh, Object entity, double vx, double vy, double vz) {
+        if (sh.entitySetDeltaMovement != null) {
+            try {
+                sh.entitySetDeltaMovement.invoke(entity, vx, vy, vz);
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_SYNC_ERR", "Entity.setDeltaMovement", t);
+                return false;
+            }
+        }
+        if (sh.entityMotionXSet != null && sh.entityMotionYSet != null && sh.entityMotionZSet != null) {
+            try {
+                sh.entityMotionXSet.invoke(entity, vx);
+                sh.entityMotionYSet.invoke(entity, vy);
+                sh.entityMotionZSet.invoke(entity, vz);
+                return true;
+            } catch (Throwable t) {
+                recordThrowable("HWA_ENTITY_SYNC_ERR", "Entity.motionXYZ", t);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private Object findEntityById(ServerHandles sh, Object server, int mcEntityId) {
+        if (sh == null || server == null || sh.levelGetEntity == null || mcEntityId <= 0) {
+            return null;
+        }
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            Object arr = invokeObj0(sh.serverWorldServers, server, "MinecraftServer.worldServers");
+            if (arr != null && arr.getClass().isArray()) {
+                int n = Array.getLength(arr);
+                for (int i = 0; i < n; i++) {
+                    Object found = invokeGetEntity(sh.levelGetEntity, Array.get(arr, i), mcEntityId);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+                return null;
+            }
+            if (sh.serverWorldForDim != null) {
+                int[] dims = { 0, -1, 1 };
+                for (int i = 0; i < dims.length; i++) {
+                    try {
+                        Object w = sh.serverWorldForDim.invoke(server, dims[i]);
+                        Object found = invokeGetEntity(sh.levelGetEntity, w, mcEntityId);
+                        if (found != null) {
+                            return found;
+                        }
+                    } catch (Throwable t) {
+                        recordThrowable("HWA_LEVEL_17_ERR", "MinecraftServer.worldServerForDimension", t);
+                    }
+                }
+            }
+            return null;
+        }
+        Object all = invokeObj0(sh.serverGetAllLevels, server, "MinecraftServer.getAllLevels");
+        if (all instanceof Iterable<?>) {
+            for (Object lvl : (Iterable<?>) all) {
+                Object found = invokeGetEntity(sh.levelGetEntity, lvl, mcEntityId);
+                if (found != null) {
+                    return found;
+                }
+            }
+            return null;
+        }
+        int[] dims = { 0, -1, 1 };
+        for (int i = 0; i < dims.length; i++) {
+            Object lvl = resolveServerLevel(sh, server, dims[i]);
+            Object found = invokeGetEntity(sh.levelGetEntity, lvl, mcEntityId);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private Object invokeGetEntity(MethodHandle mh, Object level, int mcEntityId) {
+        if (mh == null || level == null) {
+            return null;
+        }
+        try {
+            return mh.invoke(level, mcEntityId);
+        } catch (Throwable t) {
+            recordThrowable("HWA_ENTITY_GET_ERR",
+                    mcVersion == HostAbi.MC_1_7_10 ? "World.getEntityByID" : "ServerLevel.getEntity", t);
+            return null;
+        }
+    }
+
+    private void recordTrackedEntityId(long wireEntityId, int mcEntityId) {
+        Long wireKey = Long.valueOf(wireEntityId);
+        Integer mcKey = Integer.valueOf(mcEntityId);
+        synchronized (entityIdLock) {
+            Long prevWire = trackedMcToWire.remove(mcKey);
+            if (prevWire != null && !prevWire.equals(wireKey)) {
+                trackedWireToMc.remove(prevWire);
+            }
+            Integer prevMc = trackedWireToMc.remove(wireKey);
+            if (prevMc != null && !prevMc.equals(mcKey)) {
+                trackedMcToWire.remove(prevMc);
+            }
+            while (trackedWireToMc.size() >= MAX_TRACKED_ENTITY_IDS) {
+                Map.Entry<Long, Integer> eldest = trackedWireToMc.entrySet().iterator().next();
+                trackedWireToMc.remove(eldest.getKey());
+                trackedMcToWire.remove(eldest.getValue());
+            }
+            trackedWireToMc.put(wireKey, mcKey);
+            trackedMcToWire.put(mcKey, wireKey);
+        }
+    }
+
+    private Integer lookupTrackedEntityId(long wireEntityId) {
+        synchronized (entityIdLock) {
+            return trackedWireToMc.get(Long.valueOf(wireEntityId));
+        }
+    }
+
+    private void removeTrackedEntityId(long wireEntityId, int mcEntityId) {
+        synchronized (entityIdLock) {
+            trackedWireToMc.remove(Long.valueOf(wireEntityId));
+            trackedMcToWire.remove(Integer.valueOf(mcEntityId));
+        }
+    }
+
+    private void removeTrackedMcEntityId(int mcEntityId) {
+        synchronized (entityIdLock) {
+            Long wireKey = trackedMcToWire.remove(Integer.valueOf(mcEntityId));
+            if (wireKey != null) {
+                trackedWireToMc.remove(wireKey);
+            }
+        }
+    }
+
+    private void clearTrackedEntityIds() {
+        synchronized (entityIdLock) {
+            trackedWireToMc.clear();
+            trackedMcToWire.clear();
+        }
+    }
+
+    private static int expectedEntitySyncBytes(int mask) {
+        if ((mask & ~ENTITY_SYNC_SUPPORTED_MASK) != 0) {
+            return -1;
+        }
+        int total = CMD_ENTITY_SYNC_MIN_BYTES;
+        if ((mask & ENTITY_SYNC_DIRTY_POS) != 0) {
+            total += ENTITY_SYNC_POS_BYTES;
+        }
+        if ((mask & ENTITY_SYNC_DIRTY_VEL) != 0) {
+            total += ENTITY_SYNC_VEL_BYTES;
+        }
+        if ((mask & ENTITY_SYNC_DIRTY_ROT) != 0) {
+            total += ENTITY_SYNC_ROT_BYTES;
+        }
+        return total;
+    }
+
+    private static boolean isValidEntityCoords(double x, double y, double z) {
+        return Double.isFinite(x)
+                && Double.isFinite(y)
+                && Double.isFinite(z)
+                && Math.abs(x) <= MAX_ENTITY_HORIZONTAL_COORD
+                && Math.abs(z) <= MAX_ENTITY_HORIZONTAL_COORD
+                && Math.abs(y) <= MAX_ENTITY_VERTICAL_COORD;
+    }
+
+    private static boolean isValidEntityVelocity(float vx, float vy, float vz) {
+        return Float.isFinite(vx)
+                && Float.isFinite(vy)
+                && Float.isFinite(vz)
+                && Math.abs(vx) <= MAX_ENTITY_VELOCITY
+                && Math.abs(vy) <= MAX_ENTITY_VELOCITY
+                && Math.abs(vz) <= MAX_ENTITY_VELOCITY;
+    }
+
+    private static float clampEntityPitch(float pitch) {
+        if (!Float.isFinite(pitch)) {
+            return 0.0f;
+        }
+        return Math.max(-90.0f, Math.min(90.0f, pitch));
     }
 
     // -------------------------------------------------------------------------
@@ -3748,6 +5228,19 @@ public final class HostWorldActions {
         final MethodHandle levelHasChunk;
         final MethodHandle stackGetMaxStackSize;
         final MethodHandle stackSetCount;
+        final MethodHandle levelSetChunkForced;
+        final MethodHandle levelGetEntity;
+        final MethodHandle entityTypeCreate1;
+        final MethodHandle entityTypeCreate2;
+        final Object entitySpawnReason;
+        final MethodHandle entityMoveTo;
+        final MethodHandle entitySetPos;
+        final MethodHandle entityPosXSet;
+        final MethodHandle entityPosYSet;
+        final MethodHandle entityPosZSet;
+        final MethodHandle entityGetYRot;
+        final MethodHandle entityGetXRot;
+        final MethodHandle entityDiscard;
 
         ServerHandles(int mcVersion, SymbolTable sym, ClassLoader cl, HostDiagRing diag, Set<String> once) {
             this.loader = cl;
@@ -3823,6 +5316,27 @@ public final class HostWorldActions {
                 this.stackGetMaxStackSize = bindMethodOpt(sym, cl, L_ITEM_STACK, "getMaxStackSize",
                         "()I", false, diag, once);
                 this.stackSetCount = bindFieldSetterOpt(sym, cl, L_ITEM_STACK, "stackSize", false, diag, once);
+                this.levelSetChunkForced = null;
+                MethodHandle getEnt17 = bindMethodOpt(sym, cl, L_WORLD, "getEntityByID",
+                        "(I)L" + L_ENTITY + ";", false, diag, once);
+                if (getEnt17 == null) {
+                    getEnt17 = bindMethodOpt(sym, cl, L_WORLD_SERVER, "getEntityByID",
+                            "(I)L" + L_ENTITY + ";", false, diag, once);
+                }
+                this.levelGetEntity = getEnt17;
+                this.entityTypeCreate1 = null;
+                this.entityTypeCreate2 = null;
+                this.entitySpawnReason = null;
+                this.entityMoveTo = bindMethodOpt(sym, cl, L_ENTITY, "setLocationAndAngles",
+                        "(DDDFF)V", false, diag, once);
+                this.entitySetPos = bindMethodOpt(sym, cl, L_ENTITY, "setPosition",
+                        "(DDD)V", false, diag, once);
+                this.entityPosXSet = bindFieldSetterOpt(sym, cl, L_ENTITY, "posX", false, diag, once);
+                this.entityPosYSet = bindFieldSetterOpt(sym, cl, L_ENTITY, "posY", false, diag, once);
+                this.entityPosZSet = bindFieldSetterOpt(sym, cl, L_ENTITY, "posZ", false, diag, once);
+                this.entityGetYRot = bindFieldGetterOpt(sym, cl, L_ENTITY, "rotationYaw", false, diag, once);
+                this.entityGetXRot = bindFieldGetterOpt(sym, cl, L_ENTITY, "rotationPitch", false, diag, once);
+                this.entityDiscard = bindMethodOpt(sym, cl, L_ENTITY, "setDead", "()V", false, diag, once);
             } else {
                 this.serverOverworld = bindMethodOpt(sym, cl, M_SERVER, "overworld",
                         "()L" + M_SERVER_LEVEL + ";", false, diag, once);
@@ -3869,8 +5383,8 @@ public final class HostWorldActions {
                     absMove = bindMethodOpt(sym, cl, M_ENTITY, "moveTo", "(DDDFF)V", false, diag, once);
                 }
                 this.entityAbsMoveTo = absMove;
-                this.entityYawSet = null;
-                this.entityPitchSet = null;
+                this.entityYawSet = bindMethodOpt(sym, cl, M_ENTITY, "setYRot", "(F)V", false, diag, once);
+                this.entityPitchSet = bindMethodOpt(sym, cl, M_ENTITY, "setXRot", "(F)V", false, diag, once);
                 this.playerConnection = bindFieldGetterOpt(sym, cl, M_SERVER_PLAYER, "connection",
                         false, diag, once);
                 this.connTeleport = bindMethodOpt(sym, cl, M_SERVER_NET, "teleport",
@@ -3927,6 +5441,43 @@ public final class HostWorldActions {
                         "()I", false, diag, once);
                 this.stackSetCount = bindMethodOpt(sym, cl, M_ITEM_STACK, "setCount",
                         "(I)V", false, diag, once);
+                this.levelSetChunkForced = bindMethodOpt(sym, cl, M_SERVER_LEVEL, "setChunkForced",
+                        "(IIZ)Z", false, diag, once);
+                MethodHandle getEnt = bindMethodOpt(sym, cl, M_SERVER_LEVEL, "getEntity",
+                        "(I)L" + M_ENTITY + ";", false, diag, once);
+                if (getEnt == null) {
+                    getEnt = bindMethodOpt(sym, cl, M_LEVEL, "getEntity",
+                            "(I)L" + M_ENTITY + ";", false, diag, once);
+                }
+                this.levelGetEntity = getEnt;
+                this.entityTypeCreate1 = bindMethodOpt(sym, cl, M_ENTITY_TYPE, "create",
+                        "(L" + M_LEVEL + ";)L" + M_ENTITY + ";", false, diag, once);
+                this.entityTypeCreate2 = bindMethodOpt(sym, cl, M_ENTITY_TYPE, "create",
+                        "(L" + M_LEVEL + ";L" + M_ENTITY_SPAWN_REASON + ";)L" + M_ENTITY + ";", false, diag, once);
+                Object spawnReason = readStaticFieldOpt(sym, cl, M_ENTITY_SPAWN_REASON, "COMMAND", diag, once);
+                if (spawnReason == null) {
+                    spawnReason = readStaticFieldOpt(sym, cl, M_ENTITY_SPAWN_REASON, "EVENT", diag, once);
+                }
+                this.entitySpawnReason = spawnReason;
+                MethodHandle move = mcVersion >= HostAbi.MC_26_1_2
+                        ? bindMethodOpt(sym, cl, M_ENTITY, "snapTo", "(DDDFF)V", false, diag, once)
+                        : bindMethodOpt(sym, cl, M_ENTITY, "moveTo", "(DDDFF)V", false, diag, once);
+                if (move == null) {
+                    move = mcVersion >= HostAbi.MC_26_1_2
+                            ? bindMethodOpt(sym, cl, M_ENTITY, "moveTo", "(DDDFF)V", false, diag, once)
+                            : bindMethodOpt(sym, cl, M_ENTITY, "snapTo", "(DDDFF)V", false, diag, once);
+                }
+                if (move == null) {
+                    move = absMove;
+                }
+                this.entityMoveTo = move;
+                this.entitySetPos = bindMethodOpt(sym, cl, M_ENTITY, "setPos", "(DDD)V", false, diag, once);
+                this.entityPosXSet = null;
+                this.entityPosYSet = null;
+                this.entityPosZSet = null;
+                this.entityGetYRot = bindMethodOpt(sym, cl, M_ENTITY, "getYRot", "()F", false, diag, once);
+                this.entityGetXRot = bindMethodOpt(sym, cl, M_ENTITY, "getXRot", "()F", false, diag, once);
+                this.entityDiscard = bindMethodOpt(sym, cl, M_ENTITY, "discard", "()V", false, diag, once);
             }
         }
     }
@@ -4466,6 +6017,19 @@ public final class HostWorldActions {
         try {
             Object v = mh.invoke(target);
             return v instanceof Number ? ((Number) v).intValue() : fallback;
+        } catch (Throwable t) {
+            recordThrowable("HWA_INVOKE_ERR", site, t);
+            return fallback;
+        }
+    }
+
+    private float readFloat0(MethodHandle mh, Object target, float fallback, String site) {
+        if (mh == null || target == null) {
+            return fallback;
+        }
+        try {
+            Object v = mh.invoke(target);
+            return v instanceof Number ? ((Number) v).floatValue() : fallback;
         } catch (Throwable t) {
             recordThrowable("HWA_INVOKE_ERR", site, t);
             return fallback;
