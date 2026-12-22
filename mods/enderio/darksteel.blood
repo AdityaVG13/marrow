@@ -1172,3 +1172,1391 @@ pub fn on_darksteel_item_action(
         DS_ACTION_PASS
     }
 }
+
+// ---------------------------------------------------------------------------
+// The Ender (beheading), Electromagnet, Glider/GliderWing, CoordinateSelector,
+// ExperienceRod, VoidVial, and full Dark Steel upgrade hooks (EIO-P1-1)
+// ---------------------------------------------------------------------------
+
+/// Canonical item path for The Ender (`enderio:dark_steel_sword`).
+pub const THE_ENDER_ITEM_PATH: str = "dark_steel_sword"
+
+/// Upstream 8.2.12 base durability for The Ender (`2,000`).
+pub const THE_ENDER_BASE_DURABILITY: u32 = 2000u32
+
+/// Upstream 8.2.12 enchantability for The Ender (`25`).
+pub const THE_ENDER_ENCHANTABILITY: u32 = 25u32
+
+/// Base mob skull drop probability on kill with The Ender in basis points (`700` = `7%`).
+pub const THE_ENDER_SKULL_BASE_BPS: u32 = 700u32
+
+/// Additional skull drop probability per Looting enchantment level in basis points (`200` = `+2%`).
+pub const THE_ENDER_SKULL_LOOTING_BPS: u32 = 200u32
+
+/// Additional skull drop probability per powered `UPG_EMPOWERED` tier in basis points (`100` = `+1%`).
+pub const THE_ENDER_SKULL_EMPOWERED_BPS: u32 = 100u32
+
+/// Forge Energy consumed by a powered The Ender when boosting a kill skull roll (`750 FE`).
+pub const THE_ENDER_SKULL_FE_COST: i64 = 750i64
+
+/// Maximum Looting level counted by `the_ender_skull_chance_bps`.
+pub const THE_ENDER_MAX_LOOTING: u8 = 10u8
+
+priv const DS_BPS_FULL: u32 = 10_000u32
+
+/// Constructs a fresh `The Ender` (`dark_steel_sword`) with upstream 8.2.12 durability (`2,000`).
+pub fn the_ender_new() -> DarkSteelItem {
+    DarkSteelItem.with_durability(.DarkSteel, THE_ENDER_BASE_DURABILITY)
+}
+
+/// Maps a slain entity's canonical `content.id_hash_full` (`xxh64("ns:path", 0)`) to the skull
+/// item dropped by `The Ender`, or `.None` for mobs without a skull drop.
+/// Zero heap allocations.
+pub fn the_ender_skull_for_entity(entity_hash: u64) -> Option<content.CanonicalKey> {
+    if entity_hash == content.id_hash_full("minecraft:skeleton") {
+        .Some(content.CanonicalKey.item("minecraft", "skeleton_skull"))
+    } else if entity_hash == content.id_hash_full("minecraft:zombie") {
+        .Some(content.CanonicalKey.item("minecraft", "zombie_head"))
+    } else if entity_hash == content.id_hash_full("minecraft:wither_skeleton") {
+        .Some(content.CanonicalKey.item("minecraft", "wither_skeleton_skull"))
+    } else if entity_hash == content.id_hash_full("minecraft:creeper") {
+        .Some(content.CanonicalKey.item("minecraft", "creeper_head"))
+    } else if entity_hash == content.id_hash_full("minecraft:ender_dragon") {
+        .Some(content.CanonicalKey.item("minecraft", "dragon_head"))
+    } else if entity_hash == content.id_hash_full("minecraft:enderman") {
+        .Some(content.CanonicalKey.item("enderio", "enderman_head"))
+    } else if entity_hash == content.id_hash_full("minecraft:piglin") {
+        .Some(content.CanonicalKey.item("minecraft", "piglin_head"))
+    } else if entity_hash == content.id_hash_full("minecraft:player") {
+        .Some(content.CanonicalKey.item("minecraft", "player_head"))
+    } else {
+        .None
+    }
+}
+
+/// Computes `The Ender` skull drop probability in basis points (`0..=10000`) for `sword` and
+/// `looting_level`: `7%` base + `2%` per Looting level + `1%` per powered `UPG_EMPOWERED` tier.
+/// Zero heap allocations.
+pub fn the_ender_skull_chance_bps(sword: DarkSteelItem, looting_level: u8) -> u32 {
+    let loot_clamped: u32 = if looting_level > THE_ENDER_MAX_LOOTING {
+        THE_ENDER_MAX_LOOTING.to_u32()
+    } else {
+        looting_level.to_u32()
+    }
+    let emp: u32 = if sword.energy > 0i64 {
+        darksteel_upgrade_level(sword.upgrades, UPG_EMPOWERED).to_u32()
+    } else {
+        0u32
+    }
+    let total: u32 = THE_ENDER_SKULL_BASE_BPS
+        + loot_clamped * THE_ENDER_SKULL_LOOTING_BPS
+        + emp * THE_ENDER_SKULL_EMPOWERED_BPS
+    if total > DS_BPS_FULL { DS_BPS_FULL } else { total }
+}
+
+/// Outcome returned by `roll_the_ender_skull_drop` and `on_the_ender_kill`.
+@derive(Copy, Eq)
+pub struct TheEnderKillResult {
+    /// Dropped skull item key when the roll succeeded, or `.None`.
+    pub dropped_skull: Option<content.CanonicalKey>
+    /// Evaluated drop probability in basis points (`0..=10000`).
+    pub chance_bps: u32
+    /// Deterministic uniform roll in `[0, 10000)`.
+    pub roll_bps: u32
+    /// Forge Energy deducted from `sword` (when called via `on_the_ender_kill`).
+    pub energy_consumed: i64
+}
+
+/// Rolls a deterministic skull drop for killing `entity_hash` with `The Ender`.
+/// Zero heap allocations; advances `rng` via `splitmix64_next`.
+pub fn roll_the_ender_skull_drop(
+    entity_hash: u64,
+    sword: DarkSteelItem,
+    looting_level: u8,
+    mut rng: u64,
+) -> TheEnderKillResult {
+    let .Some(skull) = the_ender_skull_for_entity(entity_hash) else {
+        return TheEnderKillResult { dropped_skull: .None, chance_bps: 0u32, roll_bps: 0u32, energy_consumed: 0i64 }
+    }
+    let chance: u32 = the_ender_skull_chance_bps(sword, looting_level)
+    let roll: u32 = (splitmix64_next(mut rng) % DS_BPS_FULL.to_u64()).to_u32()
+    let dropped: Option<content.CanonicalKey> = if roll < chance { .Some(skull) } else { .None }
+    TheEnderKillResult { dropped_skull: dropped, chance_bps: chance, roll_bps: roll, energy_consumed: 0i64 }
+}
+
+/// Resolves a kill with `The Ender`, rolling a skull drop and consuming `THE_ENDER_SKULL_FE_COST`
+/// when a powered `UPG_EMPOWERED` tier contributed to the roll.
+pub fn on_the_ender_kill(
+    entity_hash: u64,
+    mut sword: DarkSteelItem,
+    looting_level: u8,
+    mut rng: u64,
+) -> TheEnderKillResult {
+    let has_emp_boost: bool = darksteel_upgrade_level(sword.upgrades, UPG_EMPOWERED) > 0u8
+        && sword.energy >= THE_ENDER_SKULL_FE_COST
+    let res: TheEnderKillResult = roll_the_ender_skull_drop(entity_hash, sword, looting_level, mut rng)
+    let fe: i64 = if has_emp_boost && res.chance_bps > 0u32 {
+        sword.energy -= THE_ENDER_SKULL_FE_COST
+        THE_ENDER_SKULL_FE_COST
+    } else {
+        0i64
+    }
+    TheEnderKillResult {
+        dropped_skull: res.dropped_skull,
+        chance_bps: res.chance_bps,
+        roll_bps: res.roll_bps,
+        energy_consumed: fe,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Electromagnet (`enderio:electromagnet`)
+// ---------------------------------------------------------------------------
+
+/// Canonical item path for the Electromagnet (`enderio:electromagnet`).
+pub const ELECTROMAGNET_ITEM_PATH: str = "electromagnet"
+
+/// Internal Forge Energy capacity of the Electromagnet (`100,000 FE`).
+pub const ELECTROMAGNET_ENERGY_CAP: i64 = 100_000i64
+
+/// Forge Energy consumed per active tick while attracting items (`1 FE/t`).
+pub const ELECTROMAGNET_FE_PER_TICK: i64 = 1i64
+
+/// Default Electromagnet attraction radius in blocks (`5.0`).
+pub const ELECTROMAGNET_DEFAULT_RANGE: f64 = 5.0f64
+
+/// Maximum configurable Electromagnet attraction radius in blocks (`16.0`).
+pub const ELECTROMAGNET_MAX_RANGE: f64 = 16.0f64
+
+/// Maximum item and XP entities pulled per server tick (`20`).
+pub const ELECTROMAGNET_MAX_PULL_PER_TICK: u32 = 20u32
+
+/// Minimum attraction step speed at the outer edge of the radius (blocks/tick).
+pub const ELECTROMAGNET_SPEED_MIN: f64 = 0.035f64
+
+/// Maximum attraction step speed near the player (blocks/tick).
+pub const ELECTROMAGNET_SPEED_MAX: f64 = 0.14f64
+
+/// Distance threshold at which an attracted entity counts as collected by the player.
+pub const ELECTROMAGNET_COLLECT_DIST: f64 = 0.75f64
+
+/// Runtime state for a toggled `Electromagnet`.
+@derive(Copy)
+pub struct ElectromagnetState {
+    /// Currently stored Forge Energy (`[0, energy_cap]`).
+    pub energy: i64
+    /// Maximum Forge Energy capacity.
+    pub energy_cap: i64
+    /// `true` when the magnet is toggled on.
+    pub enabled: bool
+    /// Configured attraction radius in blocks (`[0.5, ELECTROMAGNET_MAX_RANGE]`).
+    pub range: f64
+    /// Forge Energy consumed per active tick (`>= 0`).
+    pub fe_per_tick: i64
+}
+
+priv fn ds_clamp_magnet_range(r: f64) -> f64 {
+    if !std.f64.is_finite(r) || r <= 0.5f64 {
+        0.5f64
+    } else if r > ELECTROMAGNET_MAX_RANGE {
+        ELECTROMAGNET_MAX_RANGE
+    } else {
+        r
+    }
+}
+
+/// Constructs an `ElectromagnetState` (enabled, default `5.0`-block range, `1 FE/t`).
+pub fn ElectromagnetState.new(energy: i64) -> ElectromagnetState {
+    ElectromagnetState.with_range(energy, ELECTROMAGNET_DEFAULT_RANGE)
+}
+
+/// Constructs an `ElectromagnetState` with an explicit attraction `range`.
+pub fn ElectromagnetState.with_range(energy: i64, range: f64) -> ElectromagnetState {
+    let e: i64 = if energy < 0i64 {
+        0i64
+    } else if energy > ELECTROMAGNET_ENERGY_CAP {
+        ELECTROMAGNET_ENERGY_CAP
+    } else {
+        energy
+    }
+    ElectromagnetState {
+        energy: e,
+        energy_cap: ELECTROMAGNET_ENERGY_CAP,
+        enabled: true,
+        range: ds_clamp_magnet_range(range),
+        fe_per_tick: ELECTROMAGNET_FE_PER_TICK,
+    }
+}
+
+/// Toggles `m.enabled` and returns the new toggle state.
+pub fn ElectromagnetState.toggle(mut m: ElectromagnetState) -> bool {
+    m.enabled = !m.enabled
+    m.enabled
+}
+
+/// Charges `m` by up to `amount` FE and returns accepted FE.
+pub fn ElectromagnetState.charge(mut m: ElectromagnetState, amount: i64) -> i64 {
+    if amount <= 0i64 || m.energy >= m.energy_cap {
+        return 0i64
+    }
+    let space: i64 = m.energy_cap - m.energy
+    let take: i64 = if amount < space { amount } else { space }
+    m.energy += take
+    take
+}
+
+/// Summary returned by one tick of `electromagnet_step_entities` or `electromagnet_step_grid`.
+@derive(Copy, Eq)
+pub struct MagnetPullResult {
+    /// `true` when the magnet ran this tick (enabled, not sneaking, powered).
+    pub active: bool
+    /// Number of dropped item or XP orb entities attracted this tick.
+    pub pulled_count: u32
+    /// Number of attracted entities now within `ELECTROMAGNET_COLLECT_DIST`.
+    pub collected_count: u32
+    /// Forge Energy deducted from `ElectromagnetState.energy`.
+    pub energy_consumed: i64
+}
+
+priv fn ds_u64_in_slice(items: [u64], needle: u64) -> bool {
+    if needle == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ds_magnet_try_pull_entity(
+    mut world: ai.EntityWorld,
+    eid: ai.EntityId,
+    dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    range: f64,
+    range_sq: f64,
+    blacklist: [u64],
+    entity_keys: [u64],
+) -> (bool, bool) {
+    let .Some(eidx_u32) = ai.EntityWorld.index_of(world, eid) else {
+        return (false, false)
+    }
+    let eidx: u64 = eidx_u32.to_u64()
+    if world.alive[eidx] == 0u8 || world.dim[eidx] != dim {
+        return (false, false)
+    }
+    let def: u32 = world.def_id[eidx]
+    let is_item: bool = def == ID_ENTITY_ITEM_DROP
+    let is_xp: bool = def == ID_ENTITY_XP_ORB
+    if !is_item && !is_xp {
+        return (false, false)
+    }
+    if is_item {
+        if eidx < entity_keys.len() && ds_u64_in_slice(blacklist, entity_keys[eidx]) {
+            return (false, false)
+        }
+    }
+    let ex: f64 = world.px[eidx]
+    let ey: f64 = world.py[eidx]
+    let ez: f64 = world.pz[eidx]
+    let dx: f64 = px - ex
+    let dy: f64 = py - ey
+    let dz: f64 = pz - ez
+    let dsq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(dsq) || dsq > range_sq {
+        return (false, false)
+    }
+    if dsq <= 1.0e-12f64 {
+        return (true, true)
+    }
+    let dist: f64 = std.f64.sqrt(dsq)
+    let t: f64 = std.num.clamp<f64>(1.0f64 - dist / range, 0.0f64, 1.0f64)
+    let speed: f64 = ELECTROMAGNET_SPEED_MIN + t * (ELECTROMAGNET_SPEED_MAX - ELECTROMAGNET_SPEED_MIN)
+    let step: f64 = if speed > dist { dist } else { speed }
+    let inv: f64 = 1.0f64 / dist
+    let vx: f64 = dx * inv * step
+    let vy: f64 = dy * inv * step
+    let vz: f64 = dz * inv * step
+    let _: bool = ai.EntityWorld.set_pos(mut world, eid, ex + vx, ey + vy, ez + vz)
+    let _: bool = ai.EntityWorld.set_vel(mut world, eid, vx.to_f32(), vy.to_f32(), vz.to_f32())
+    let rem: f64 = dist - step
+    (true, rem <= ELECTROMAGNET_COLLECT_DIST)
+}
+
+/// Steps one tick of `Electromagnet` attraction over `world` using `grid.query_box`.
+/// Skips execution when disabled, when `sneaking == true`, when FE is insufficient, or for
+/// item drops whose key appears in `blacklist`. Zero heap allocations.
+pub fn electromagnet_step_grid(
+    mut magnet: ElectromagnetState,
+    dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    sneaking: bool,
+    blacklist: [u64],
+    grid: ai.SpatialGrid3D,
+    mut world: ai.EntityWorld,
+    entity_keys: [u64],
+    mut pulled_out: [ai.EntityId],
+) -> MagnetPullResult {
+    let cost: i64 = if magnet.fe_per_tick > 0i64 { magnet.fe_per_tick } else { 0i64 }
+    if !magnet.enabled
+        || sneaking
+        || magnet.energy < cost
+        || !std.f64.is_finite(px)
+        || !std.f64.is_finite(py)
+        || !std.f64.is_finite(pz)
+    {
+        return MagnetPullResult { active: false, pulled_count: 0u32, collected_count: 0u32, energy_consumed: 0i64 }
+    }
+    let range: f64 = ds_clamp_magnet_range(magnet.range)
+    let range_sq: f64 = range * range
+    magnet.energy -= cost
+    let scratch: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let hits: u32 = ai.SpatialGrid3D.query_box(
+        grid,
+        px - range,
+        py - range,
+        pz - range,
+        px + range,
+        py + range,
+        pz + range,
+        dim,
+        mut scratch,
+    )
+    let h_end: u64 = if hits.to_u64() > 64u64 { 64u64 } else { hits.to_u64() }
+    let pulled: u32 = 0u32
+    let collected: u32 = 0u32
+    let i: u64 = 0u64
+    while i < h_end && pulled < ELECTROMAGNET_MAX_PULL_PER_TICK {
+        let eid: ai.EntityId = scratch[i]
+        let (ok, is_col): (bool, bool) = ds_magnet_try_pull_entity(
+            mut world, eid, dim, px, py, pz, range, range_sq, blacklist, entity_keys,
+        )
+        if ok {
+            if pulled.to_u64() < pulled_out.len() {
+                pulled_out[pulled.to_u64()] = eid
+            }
+            pulled += 1u32
+            if is_col {
+                collected += 1u32
+            }
+        }
+        i += 1u64
+    }
+    MagnetPullResult { active: true, pulled_count: pulled, collected_count: collected, energy_consumed: cost }
+}
+
+/// Steps one tick of `Electromagnet` attraction directly across all live entities in `world`
+/// without requiring a prebuilt `SpatialGrid3D`. Zero heap allocations.
+pub fn electromagnet_step_entities(
+    mut magnet: ElectromagnetState,
+    dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    sneaking: bool,
+    blacklist: [u64],
+    mut world: ai.EntityWorld,
+    entity_keys: [u64],
+    mut pulled_out: [ai.EntityId],
+) -> MagnetPullResult {
+    let cost: i64 = if magnet.fe_per_tick > 0i64 { magnet.fe_per_tick } else { 0i64 }
+    if !magnet.enabled
+        || sneaking
+        || magnet.energy < cost
+        || !std.f64.is_finite(px)
+        || !std.f64.is_finite(py)
+        || !std.f64.is_finite(pz)
+    {
+        return MagnetPullResult { active: false, pulled_count: 0u32, collected_count: 0u32, energy_consumed: 0i64 }
+    }
+    let range: f64 = ds_clamp_magnet_range(magnet.range)
+    let range_sq: f64 = range * range
+    magnet.energy -= cost
+    let pulled: u32 = 0u32
+    let collected: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = world.def_id.len()
+    while i < n && pulled < ELECTROMAGNET_MAX_PULL_PER_TICK {
+        if world.alive[i] != 0u8 {
+            if ai.EntityWorld.id_at(world, i.to_u32()) is .Some(eid) {
+                let (ok, is_col): (bool, bool) = ds_magnet_try_pull_entity(
+                    mut world, eid, dim, px, py, pz, range, range_sq, blacklist, entity_keys,
+                )
+                if ok {
+                    if pulled.to_u64() < pulled_out.len() {
+                        pulled_out[pulled.to_u64()] = eid
+                    }
+                    pulled += 1u32
+                    if is_col {
+                        collected += 1u32
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    MagnetPullResult { active: true, pulled_count: pulled, collected_count: collected, energy_consumed: cost }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Glider / GliderWing with Shift fast-dive
+// ---------------------------------------------------------------------------
+
+/// Canonical item path for the standalone Hang Glider (`enderio:glider`).
+pub const GLIDER_ITEM_PATH: str = "glider"
+
+/// Canonical item path for the Glider Wing (`enderio:glider_wing`).
+pub const GLIDER_WING_ITEM_PATH: str = "glider_wing"
+
+/// Consecutive falling ticks required before standalone glider physics engage (`3`).
+pub const GLIDER_MIN_FALL_TICKS: u32 = 3u32
+
+/// Maximum downward fall speed while gliding with Shift fast-dive held (blocks/tick).
+pub const GLIDER_FAST_DIVE_FALL_SPEED: f32 = -0.45f32
+
+/// Forward horizontal speed while gliding with Shift fast-dive held (blocks/tick).
+pub const GLIDER_FAST_DIVE_FORWARD_SPEED: f32 = 0.18f32
+
+/// Per-player state tracking standalone `Glider` deployment and airborne fall duration.
+@derive(Copy, Eq)
+pub struct GliderState {
+    /// `true` when the player has armed the glider for deployment.
+    pub deployed: bool
+    /// Consecutive airborne falling ticks (`cur_vy < 0`).
+    pub fall_ticks: u32
+}
+
+/// Constructs a stowed `GliderState`.
+pub fn GliderState.new() -> GliderState {
+    GliderState { deployed: false, fall_ticks: 0u32 }
+}
+
+/// Toggles standalone glider deployment and returns the resulting `deployed` flag.
+pub fn GliderState.toggle(mut g: GliderState) -> bool {
+    g.deployed = !g.deployed
+    if !g.deployed {
+        g.fall_ticks = 0u32
+    }
+    g.deployed
+}
+
+priv fn ds_compute_glide_vector(
+    sneaking: bool,
+    sprinting: bool,
+    yaw_deg: f32,
+    sy: f32,
+) -> GlideStepResult {
+    let yr: f32 = yaw_deg * DS_DEG_TO_RAD
+    let fx: f32 = -std.f32.sin(yr)
+    let fz: f32 = std.f32.cos(yr)
+    let (max_fall, fwd): (f32, f32) = if sneaking {
+        (GLIDER_FAST_DIVE_FALL_SPEED, GLIDER_FAST_DIVE_FORWARD_SPEED)
+    } else if sprinting {
+        (DS_GLIDER_MAX_FALL_SPEED, DS_GLIDER_SPRINT_FORWARD_SPEED)
+    } else {
+        (DS_GLIDER_MAX_FALL_SPEED, DS_GLIDER_FORWARD_SPEED)
+    }
+    let ny: f32 = if sy < max_fall { max_fall } else { sy }
+    GlideStepResult {
+        gliding: true,
+        vx: fx * fwd,
+        vy: ny,
+        vz: fz * fwd,
+        suppress_fall_damage: true,
+    }
+}
+
+/// Computes one tick of Dark Steel chestplate Glider physics with Shift fast-dive support.
+/// Zero heap allocations.
+pub fn step_darksteel_glider_ex(
+    chest: DarkSteelItem,
+    active: bool,
+    on_ground: bool,
+    sneaking: bool,
+    sprinting: bool,
+    yaw_deg: f32,
+    cur_vx: f32,
+    cur_vy: f32,
+    cur_vz: f32,
+) -> GlideStepResult {
+    let sx: f32 = ds_finite_f32(cur_vx)
+    let sy: f32 = ds_finite_f32(cur_vy)
+    let sz: f32 = ds_finite_f32(cur_vz)
+    if !active || on_ground || !DarkSteelItem.has_upgrade(chest, UPG_GLIDER) || !std.f32.is_finite(yaw_deg) {
+        return GlideStepResult { gliding: false, vx: sx, vy: sy, vz: sz, suppress_fall_damage: false }
+    }
+    ds_compute_glide_vector(sneaking, sprinting, yaw_deg, sy)
+}
+
+/// Computes one tick of standalone `Glider` physics, engaging after `GLIDER_MIN_FALL_TICKS` (`3`)
+/// airborne falling ticks with vertical fall-speed clamp, forward glide along `yaw_deg`, and
+/// Shift fast-dive. Zero heap allocations.
+pub fn step_glider_physics(
+    mut st: GliderState,
+    has_glider: bool,
+    on_ground: bool,
+    in_water: bool,
+    sneaking: bool,
+    sprinting: bool,
+    yaw_deg: f32,
+    cur_vx: f32,
+    cur_vy: f32,
+    cur_vz: f32,
+) -> GlideStepResult {
+    let sx: f32 = ds_finite_f32(cur_vx)
+    let sy: f32 = ds_finite_f32(cur_vy)
+    let sz: f32 = ds_finite_f32(cur_vz)
+    if !has_glider || !st.deployed || on_ground || in_water || sy >= 0.0f32 || !std.f32.is_finite(yaw_deg) {
+        st.fall_ticks = 0u32
+        return GlideStepResult { gliding: false, vx: sx, vy: sy, vz: sz, suppress_fall_damage: false }
+    }
+    if st.fall_ticks < 1_000_000u32 {
+        st.fall_ticks += 1u32
+    }
+    if st.fall_ticks < GLIDER_MIN_FALL_TICKS {
+        return GlideStepResult { gliding: false, vx: sx, vy: sy, vz: sz, suppress_fall_damage: false }
+    }
+    ds_compute_glide_vector(sneaking, sprinting, yaw_deg, sy)
+}
+
+// ---------------------------------------------------------------------------
+// CoordinateSelector & LocationPrintout (`MCP1` codec)
+// ---------------------------------------------------------------------------
+
+/// Canonical item path for the Coordinate Selector (`enderio:coordinate_selector`).
+pub const COORDINATE_SELECTOR_ITEM_PATH: str = "coordinate_selector"
+
+/// Canonical item path for the Location Printout (`enderio:location_printout`).
+pub const LOCATION_PRINTOUT_ITEM_PATH: str = "location_printout"
+
+/// Maximum raycast reach for the Coordinate Selector in blocks (`64`).
+pub const COORDINATE_SELECTOR_MAX_RANGE: f32 = 64.0f32
+
+/// Maximum UTF-8 byte length stored for a `LocationPrintout.label` (`128`).
+pub const LOCATION_PRINTOUT_MAX_LABEL_BYTES: u64 = 128u64
+
+/// Canonical `MCP1` component patch key storing a `LocationPrintout` `(dim, x, y, z, label)`.
+pub const MCP1_KEY_LOCATION_PRINTOUT: str = "enderio:location_printout"
+
+/// Canonical `MCP1` component patch key storing `VoidVial` XP data.
+pub const MCP1_KEY_VOID_VIAL_XP: str = "enderio:void_vial_xp"
+
+/// Canonical `MCP1` component patch key storing full `DarkSteelItem` state (including extended upgrades).
+pub const MCP1_KEY_DARKSTEEL_DATA: str = "enderio:dark_steel"
+
+priv const DS_LOC_MCP1_VERSION: u8 = 1u8
+priv const DS_LOC_HEADER_BYTES: u64 = 19u64
+priv const DS_ITEM_MCP1_VERSION: u8 = 1u8
+priv const DS_ITEM_MCP1_BYTES: u64 = 26u64
+
+/// Captured world coordinate record stored inside a `LocationPrintout` item's `MCP1` patch.
+@derive(Eq)
+pub struct LocationPrintout {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Human-readable UTF-8 label (`<= LOCATION_PRINTOUT_MAX_LABEL_BYTES`).
+    pub label: str
+}
+
+/// Constructs a `LocationPrintout` at `(dim, x, y, z)` with `label`.
+pub fn LocationPrintout.new(dim: i32, x: i32, y: i32, z: i32, label: str) -> LocationPrintout {
+    LocationPrintout { dim: dim, x: x, y: y, z: z, label: label.clone() }
+}
+
+/// Encodes `loc` into a canonical `MCP1` component patch under `MCP1_KEY_LOCATION_PRINTOUT`.
+/// Returns `.None` if `loc.label` exceeds `LOCATION_PRINTOUT_MAX_LABEL_BYTES`.
+pub fn encode_location_printout_mcp1(loc: LocationPrintout) -> Option<Vec<u8>> {
+    let lbl: [u8] = loc.label
+    if lbl.len() > LOCATION_PRINTOUT_MAX_LABEL_BYTES {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DS_LOC_HEADER_BYTES + lbl.len())
+    out.push_byte(DS_LOC_MCP1_VERSION)
+    out.push_u32_le(loc.dim.to_u32())
+    out.push_u32_le(loc.x.to_u32())
+    out.push_u32_le(loc.y.to_u32())
+    out.push_u32_le(loc.z.to_u32())
+    let llen: u16 = lbl.len().to_u16()
+    out.push_byte((llen & 0xFFu16).to_u8())
+    out.push_byte(((llen >> 8u16) & 0xFFu16).to_u8())
+    if lbl.len() > 0u64 {
+        out.push_bytes(lbl)
+    }
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, MCP1_KEY_LOCATION_PRINTOUT, out.view_of())
+    component.encode_patch_checked(patch)
+}
+
+/// Decodes and validates a `LocationPrintout` from a canonical `MCP1` component patch.
+pub fn decode_location_printout_mcp1(raw: [u8]) -> Option<LocationPrintout> {
+    let .Some(patch) = component.decode_patch(raw) else { return .None }
+    let .Some(payload) = component.ComponentPatch.get_payload(patch, MCP1_KEY_LOCATION_PRINTOUT) else {
+        return .None
+    }
+    if payload.len() < DS_LOC_HEADER_BYTES || payload[0u64] != DS_LOC_MCP1_VERSION {
+        return .None
+    }
+    let dim: i32 = wire.get_i32_le(payload, 1u64)
+    let x: i32 = wire.get_i32_le(payload, 5u64)
+    let y: i32 = wire.get_i32_le(payload, 9u64)
+    let z: i32 = wire.get_i32_le(payload, 13u64)
+    let llen: u64 = payload[17u64].to_u64() | (payload[18u64].to_u64() << 8u64)
+    if llen > LOCATION_PRINTOUT_MAX_LABEL_BYTES || payload.len() != DS_LOC_HEADER_BYTES + llen {
+        return .None
+    }
+    let label: str = if llen == 0u64 {
+        ""
+    } else {
+        let s_res: Result<str, std.Malformed> = try std.bytes.to_str(payload[DS_LOC_HEADER_BYTES..DS_LOC_HEADER_BYTES + llen])
+        match s_res {
+            .Ok { value } => move value,
+            .Err { error: _ } => return .None,
+        }
+    }
+    .Some(LocationPrintout { dim: dim, x: x, y: y, z: z, label: move label })
+}
+
+/// Raycasts up to `COORDINATE_SELECTOR_MAX_RANGE` (`64`) blocks along `dir` from `eye` in `dim`.
+/// Requires `has_paper == true` and returns the captured `LocationPrintout` on block hit.
+pub fn coordinate_selector_raycast(
+    dim: i32,
+    eye: marrow.Vec3d,
+    dir: marrow.Vec3d,
+    label: str,
+    has_paper: bool,
+) -> Option<LocationPrintout> needs { marrow.World } {
+    if !has_paper
+        || !std.f64.is_finite(eye.x)
+        || !std.f64.is_finite(eye.y)
+        || !std.f64.is_finite(eye.z)
+        || !std.f64.is_finite(dir.x)
+        || !std.f64.is_finite(dir.y)
+        || !std.f64.is_finite(dir.z)
+    {
+        return .None
+    }
+    let lbl: [u8] = label
+    if lbl.len() > LOCATION_PRINTOUT_MAX_LABEL_BYTES {
+        return .None
+    }
+    match marrow.World.raycast(dim, eye, dir, COORDINATE_SELECTOR_MAX_RANGE) {
+        .Some(hit) => .Some(LocationPrintout.new(dim, hit.x, hit.y, hit.z, label)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ExperienceRod (`enderio:experience_rod`) & VoidVial (`enderio:void_vial`)
+// ---------------------------------------------------------------------------
+
+/// Canonical item path for the Experience Rod (`enderio:experience_rod`).
+pub const EXPERIENCE_ROD_ITEM_PATH: str = "experience_rod"
+
+/// Canonical item path for the Void Vial (`enderio:void_vial`).
+pub const VOID_VIAL_ITEM_PATH: str = "void_vial"
+
+/// Quantity selector for `experience_rod_transfer_machine`.
+@derive(Copy, Eq)
+pub enum XpRodMode {
+    /// Transfer a single experience level.
+    OneLevel,
+    /// Transfer all available experience points.
+    AllLevels,
+}
+
+/// Direction selector for `experience_rod_transfer_machine`.
+@derive(Copy, Eq)
+pub enum XpRodDirection {
+    /// Withdraw XP from the block into the player (right-click).
+    BlockToPlayer,
+    /// Deposit XP from the player into the block (shift-right-click).
+    PlayerToBlock,
+}
+
+/// Result returned by `experience_rod_transfer_machine`.
+@derive(Copy, Eq)
+pub struct XpRodResult {
+    /// Raw XP points transferred (`>= 0`).
+    pub moved_points: i64
+    /// Fluid millibuckets transferred when targeting a `FluidTank` (`0` for XP blocks).
+    pub moved_fluid_mb: i64
+    /// Resulting player total XP points.
+    pub player_xp_after: i64
+    /// Resulting block XP points (or `fluid_amount / XP_MB_PER_POINT` for `FluidTank`).
+    pub block_xp_after: i64
+    /// `true` when at least 1 XP point moved.
+    pub changed: bool
+}
+
+/// Transfers `1` level or `all` levels between a player (`player_xp_points`) and an
+/// `XpObelisk`, `XpVacuum`, `SoulBinder`, `Enchanter`, or `FluidTank` (`ID_FLUID_XP_JUICE`,
+/// `20 mB/XP`) inside `pool`.
+pub fn experience_rod_transfer_machine(
+    mut pool: MachinePool,
+    idx: u64,
+    player_xp_points: i64,
+    dir: XpRodDirection,
+    mode: XpRodMode,
+) -> XpRodResult {
+    let p_xp: i64 = if player_xp_points < 0i64 { 0i64 } else { player_xp_points }
+    if idx >= pool.kind.len() {
+        return XpRodResult { moved_points: 0i64, moved_fluid_mb: 0i64, player_xp_after: p_xp, block_xp_after: 0i64, changed: false }
+    }
+    let kind: MachineKind = pool.kind[idx]
+    if kind == .XpObelisk || kind == .XpVacuum || kind == .SoulBinder || kind == .Enchanter {
+        let moved: i64 = match dir {
+            .BlockToPlayer => match mode {
+                .OneLevel => MachinePool.xp_retrieve_levels(mut pool, idx, p_xp, 1i32),
+                .AllLevels => MachinePool.xp_retrieve_points(mut pool, idx, pool.xp_points[idx]),
+            },
+            .PlayerToBlock => match mode {
+                .OneLevel => MachinePool.xp_store_levels(mut pool, idx, p_xp, 1i32),
+                .AllLevels => MachinePool.xp_store_points(mut pool, idx, p_xp),
+            },
+        }
+        let next_p: i64 = match dir {
+            .BlockToPlayer => resource.sat_add_i64(p_xp, moved),
+            .PlayerToBlock => if moved >= p_xp { 0i64 } else { p_xp - moved },
+        }
+        return XpRodResult {
+            moved_points: moved,
+            moved_fluid_mb: 0i64,
+            player_xp_after: next_p,
+            block_xp_after: pool.xp_points[idx],
+            changed: moved > 0i64,
+        }
+    }
+    if kind == .FluidTank {
+        let xp_key: resource.ResourceKey = resource.key_new(.Fluid, ID_FLUID_XP_JUICE, 0u32)
+        let cur_key: u64 = pool.fluid_key[idx]
+        let cur_amt: i64 = pool.fluid_amount[idx]
+        if cur_amt > 0i64 && cur_key != xp_key.bits {
+            return XpRodResult { moved_points: 0i64, moved_fluid_mb: 0i64, player_xp_after: p_xp, block_xp_after: 0i64, changed: false }
+        }
+        match dir {
+            .BlockToPlayer => {
+                let avail_pts: i64 = xp_juice_mb_to_points(cur_amt)
+                let want_pts: i64 = match mode {
+                    .OneLevel => {
+                        let cur_lvl: i32 = xp_level_from_points(p_xp)
+                        let next_lvl_pts: i64 = xp_points_for_level(cur_lvl + 1i32)
+                        let need: i64 = if next_lvl_pts > p_xp { next_lvl_pts - p_xp } else { 0i64 }
+                        if need > avail_pts { avail_pts } else { need }
+                    },
+                    .AllLevels => avail_pts,
+                }
+                let want_mb: i64 = xp_points_to_juice_mb(want_pts)
+                let drained: resource.ResourceStack = MachinePool.tank_drain(mut pool, idx, want_mb, false)
+                let moved_pts: i64 = xp_juice_mb_to_points(drained.amount)
+                let next_p: i64 = resource.sat_add_i64(p_xp, moved_pts)
+                XpRodResult {
+                    moved_points: moved_pts,
+                    moved_fluid_mb: drained.amount,
+                    player_xp_after: next_p,
+                    block_xp_after: xp_juice_mb_to_points(pool.fluid_amount[idx]),
+                    changed: moved_pts > 0i64,
+                }
+            },
+            .PlayerToBlock => {
+                let want_pts: i64 = match mode {
+                    .OneLevel => {
+                        let cur_lvl: i32 = xp_level_from_points(p_xp)
+                        let floor_cur: i64 = xp_points_for_level(cur_lvl)
+                        if p_xp > floor_cur {
+                            p_xp - floor_cur
+                        } else if cur_lvl > 0i32 {
+                            p_xp - xp_points_for_level(cur_lvl - 1i32)
+                        } else {
+                            0i64
+                        }
+                    },
+                    .AllLevels => p_xp,
+                }
+                let space_mb: i64 = if pool.fluid_cap[idx] > cur_amt { pool.fluid_cap[idx] - cur_amt } else { 0i64 }
+                let space_pts: i64 = xp_juice_mb_to_points(space_mb)
+                let send_pts: i64 = if want_pts > space_pts { space_pts } else { want_pts }
+                let send_mb: i64 = xp_points_to_juice_mb(send_pts)
+                let filled_mb: i64 = MachinePool.tank_fill(mut pool, idx, xp_key, send_mb, false)
+                let moved_pts: i64 = xp_juice_mb_to_points(filled_mb)
+                let next_p: i64 = if moved_pts >= p_xp { 0i64 } else { p_xp - moved_pts }
+                XpRodResult {
+                    moved_points: moved_pts,
+                    moved_fluid_mb: filled_mb,
+                    player_xp_after: next_p,
+                    block_xp_after: xp_juice_mb_to_points(pool.fluid_amount[idx]),
+                    changed: moved_pts > 0i64,
+                }
+            },
+        }
+    } else {
+        XpRodResult { moved_points: 0i64, moved_fluid_mb: 0i64, player_xp_after: p_xp, block_xp_after: 0i64, changed: false }
+    }
+}
+
+/// Summary returned by `void_vial_discard_all`.
+@derive(Copy, Eq)
+pub struct VoidVialDiscardResult {
+    /// `true` when a captured soul was purged from `SoulVial`.
+    pub discarded_soul: bool
+    /// Fluid millibuckets voided from the target machine tank.
+    pub discarded_fluid_mb: i64
+    /// Experience points voided from the target machine XP store.
+    pub discarded_xp: i64
+}
+
+/// Discards any captured entity soul inside `vial`, returning `true` if a soul was cleared.
+pub fn void_vial_discard_soul(mut vial: SoulVial) -> bool {
+    if SoulVial.is_empty(vial) {
+        return false
+    }
+    let _: Option<(u32, f32)> = SoulVial.release(mut vial)
+    vial = SoulVial.empty()
+    true
+}
+
+/// Voids all fluid stored in `pool` machine `idx`, returning discarded millibuckets.
+pub fn void_vial_discard_machine_fluid(mut pool: MachinePool, idx: u64) -> i64 {
+    if idx >= pool.kind.len() || pool.fluid_amount[idx] <= 0i64 {
+        return 0i64
+    }
+    let amt: i64 = pool.fluid_amount[idx]
+    MachinePool.tank_drain(mut pool, idx, amt, false).amount
+}
+
+/// Voids all XP points stored in `pool` machine `idx`, returning discarded XP points.
+pub fn void_vial_discard_machine_xp(mut pool: MachinePool, idx: u64) -> i64 {
+    if idx >= pool.kind.len() || pool.xp_points[idx] <= 0i64 {
+        return 0i64
+    }
+    let amt: i64 = pool.xp_points[idx]
+    MachinePool.xp_retrieve_points(mut pool, idx, amt)
+}
+
+/// Strips captured soul, fluid, and XP component keys from a canonical `MCP1` component patch.
+/// Returns `(cleaned_patch_bytes, any_removed)`.
+pub fn void_vial_discard_mcp1(raw: [u8]) -> (Vec<u8>, bool) {
+    if raw.len() == 0u64 {
+        return (component.empty_patch_bytes(), false)
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return (component.empty_patch_bytes(), false)
+    }
+    let r1: bool = component.ComponentPatch.clear_key(mut patch, SOUL_KEY_ENTITY)
+    let r2: bool = component.ComponentPatch.clear_key(mut patch, SOUL_KEY_HP)
+    let r3: bool = component.ComponentPatch.clear_key(mut patch, SOUL_KEY_CUSTOM_NAME)
+    let r4: bool = component.ComponentPatch.clear_key(mut patch, component.KEY_FLUID)
+    let r5: bool = component.ComponentPatch.clear_key(mut patch, MCP1_KEY_VOID_VIAL_XP)
+    let changed: bool = r1 || r2 || r3 || r4 || r5
+    let encoded: Vec<u8> = match component.encode_patch_checked(patch) {
+        .Some(bytes) => move bytes,
+        .None => component.empty_patch_bytes(),
+    }
+    (move encoded, changed)
+}
+
+/// Discards captured soul from `vial` plus fluid and XP from `pool[idx]`.
+pub fn void_vial_discard_all(mut vial: SoulVial, mut pool: MachinePool, idx: u64) -> VoidVialDiscardResult {
+    VoidVialDiscardResult {
+        discarded_soul: void_vial_discard_soul(mut vial),
+        discarded_fluid_mb: void_vial_discard_machine_fluid(mut pool, idx),
+        discarded_xp: void_vial_discard_machine_xp(mut pool, idx),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended Dark Steel upgrade slots (`Swim`, `Flippers`) & full upgrade hooks
+// ---------------------------------------------------------------------------
+
+/// Extended upgrade slot 12: Swim (`1`), boosts underwater swimming speed on helmets/leggings.
+pub const UPG_SWIM: u8 = 12u8
+
+/// Extended upgrade slot 13: Flippers (`1`), strongly boosts underwater speed on boots.
+pub const UPG_FLIPPERS: u8 = 13u8
+
+/// Total upgrade slots including core (`0..12`) and extended (`UPG_SWIM`, `UPG_FLIPPERS`).
+pub const UPG_EXT_COUNT: u8 = 14u8
+
+/// Forge Energy consumed per extra mid-air jump (`UPG_JUMP`).
+pub const DS_JUMP_FE_PER_AIR_JUMP: i64 = 250i64
+
+/// Forge Energy consumed per mined/dropped stack teleported directly (`UPG_DIRECT`).
+pub const DS_DIRECT_FE_PER_DROP: i64 = 100i64
+
+/// Forge Energy consumed per moving tick for `UPG_SPEED`.
+pub const DS_SPEED_FE_PER_TICK: i64 = 10i64
+
+/// Forge Energy consumed per assisted step-up for `UPG_STEP_ASSIST`.
+pub const DS_STEP_ASSIST_FE_PER_STEP: i64 = 10i64
+
+/// Forge Energy consumed per active tick for `UPG_SOUND_LOCATOR`.
+pub const DS_SOUND_LOCATOR_FE_PER_TICK: i64 = 2i64
+
+/// Detection radius in blocks for `UPG_SOUND_LOCATOR`.
+pub const DS_SOUND_LOCATOR_RANGE: f64 = 24.0f64
+
+/// Forge Energy consumed per submerged tick for `UPG_SWIM`.
+pub const DS_SWIM_FE_T: i64 = 5i64
+
+/// Forge Energy consumed per submerged tick for `UPG_FLIPPERS`.
+pub const DS_FLIPPERS_FE_T: i64 = 5i64
+
+/// Minimum Forge Energy required on a tool with `UPG_TRAVEL` to blink or teleport.
+pub const DS_TRAVEL_FE_MIN: i64 = 250i64
+
+/// Underwater speed multiplier granted by powered `UPG_SWIM`.
+pub const DS_SWIM_SPEED_MUL: f32 = 1.35f32
+
+/// Underwater speed multiplier granted by powered `UPG_FLIPPERS`.
+pub const DS_FLIPPERS_SPEED_MUL: f32 = 1.65f32
+
+/// Returns the maximum valid level for core (`0..12`) and extended (`UPG_SWIM`, `UPG_FLIPPERS`) slots.
+pub fn darksteel_ext_upgrade_max_level(upg: u8) -> u8 {
+    if upg == UPG_SWIM || upg == UPG_FLIPPERS {
+        1u8
+    } else {
+        darksteel_upgrade_max_level(upg)
+    }
+}
+
+/// Reads the installed level of core or extended upgrade `upg` from `upgrades`.
+pub fn darksteel_ext_upgrade_level(upgrades: u64, upg: u8) -> u8 {
+    let max_lvl: u8 = darksteel_ext_upgrade_max_level(upg)
+    if max_lvl == 0u8 || upg >= 16u8 {
+        return 0u8
+    }
+    let shift: u64 = upg.to_u64() * 4u64
+    let raw: u8 = ((upgrades >> shift) & DS_NIBBLE_MASK).to_u8()
+    if raw > max_lvl { max_lvl } else { raw }
+}
+
+/// Sets core or extended upgrade `upg` to `level` (clamped) in the packed `upgrades` bitfield.
+pub fn darksteel_ext_upgrade_set(upgrades: u64, upg: u8, level: u8) -> u64 {
+    let max_lvl: u8 = darksteel_ext_upgrade_max_level(upg)
+    if max_lvl == 0u8 || upg >= 16u8 {
+        return upgrades
+    }
+    let clamped: u64 = if level > max_lvl { max_lvl.to_u64() } else { level.to_u64() }
+    let shift: u64 = upg.to_u64() * 4u64
+    let mask: u64 = ~(DS_NIBBLE_MASK << shift)
+    (upgrades & mask) | ((clamped & DS_NIBBLE_MASK) << shift)
+}
+
+/// Returns `true` when core or extended upgrade `upg` is installed at level `>= 1`.
+pub fn darksteel_ext_upgrade_has(upgrades: u64, upg: u8) -> bool {
+    darksteel_ext_upgrade_level(upgrades, upg) > 0u8
+}
+
+/// Returns `true` when core or extended upgrade `upg` may be installed on `slot`.
+pub fn darksteel_ext_upgrade_allowed_on(upg: u8, slot: DarkSteelSlot) -> bool {
+    if upg == UPG_SWIM {
+        slot == .Helmet || slot == .Leggings
+    } else if upg == UPG_FLIPPERS {
+        slot == .Boots
+    } else {
+        darksteel_upgrade_allowed_on(upg, slot)
+    }
+}
+
+/// Returns the anvil XP level cost for core or extended upgrade `upg` at `next_level`.
+pub fn darksteel_ext_upgrade_xp_cost(upg: u8, next_level: u8) -> i32 {
+    if upg == UPG_SWIM || upg == UPG_FLIPPERS {
+        if next_level == 1u8 { 4i32 } else { 0i32 }
+    } else {
+        darksteel_upgrade_xp_cost(upg, next_level)
+    }
+}
+
+/// Resolves core or extended (`swim`, `flippers`) Dark Steel upgrade reagent item keys.
+pub fn darksteel_ext_upgrade_from_item_key(key: content.CanonicalKey) -> Option<(u8, u8)> {
+    if key.kind != content.RES_KIND_ITEM || !content.CanonicalKey.is_valid(key) {
+        return .None
+    }
+    let h: u64 = key.id_hash
+    if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_swim").id_hash {
+        .Some((UPG_SWIM, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_flippers").id_hash {
+        .Some((UPG_FLIPPERS, 1u8))
+    } else {
+        darksteel_upgrade_from_item_key(key)
+    }
+}
+
+/// Validates and applies a core or extended (`UPG_SWIM`, `UPG_FLIPPERS`) upgrade in an anvil.
+pub fn apply_darksteel_ext_anvil_upgrade(
+    item: DarkSteelItem,
+    slot: DarkSteelSlot,
+    upg: u8,
+    target_level: u8,
+    player_xp_levels: i32,
+) -> AnvilUpgradeResult {
+    if upg < UPG_COUNT {
+        return apply_darksteel_anvil_upgrade(item, slot, upg, target_level, player_xp_levels)
+    }
+    let max_lvl: u8 = darksteel_ext_upgrade_max_level(upg)
+    if max_lvl == 0u8 {
+        return AnvilUpgradeResult { status: .UnknownUpgrade, item: item, xp_cost: 0i32, new_level: 0u8 }
+    }
+    if !darksteel_ext_upgrade_allowed_on(upg, slot) {
+        return AnvilUpgradeResult {
+            status: .IncompatibleSlot,
+            item: item,
+            xp_cost: 0i32,
+            new_level: darksteel_ext_upgrade_level(item.upgrades, upg),
+        }
+    }
+    let cur: u8 = darksteel_ext_upgrade_level(item.upgrades, upg)
+    if cur >= max_lvl {
+        return AnvilUpgradeResult { status: .AlreadyAtMax, item: item, xp_cost: 0i32, new_level: cur }
+    }
+    if target_level != cur + 1u8 {
+        return AnvilUpgradeResult { status: .LevelMismatch, item: item, xp_cost: 0i32, new_level: cur }
+    }
+    let cost: i32 = darksteel_ext_upgrade_xp_cost(upg, target_level)
+    if player_xp_levels < cost {
+        return AnvilUpgradeResult { status: .InsufficientXp, item: item, xp_cost: cost, new_level: cur }
+    }
+    let next: DarkSteelItem = item
+    next.upgrades = darksteel_ext_upgrade_set(next.upgrades, upg, target_level)
+    AnvilUpgradeResult { status: .Applied, item: next, xp_cost: cost, new_level: target_level }
+}
+
+/// Drains `fe_cost` from `item.energy` when `item.energy >= fe_cost`.
+/// Returns `(paid, energy_consumed)`.
+pub fn darksteel_absorb_energy_cost(mut item: DarkSteelItem, fe_cost: i64) -> (bool, i64) {
+    if fe_cost <= 0i64 {
+        return (true, 0i64)
+    }
+    if item.energy < fe_cost {
+        return (false, 0i64)
+    }
+    item.energy -= fe_cost
+    (true, fe_cost)
+}
+
+/// `UPG_DIRECT` hook: inserts `amount` of `key` directly into `inv` when `tool` has `UPG_DIRECT`
+/// and at least `DS_DIRECT_FE_PER_DROP` FE, returning the accepted count.
+pub fn darksteel_direct_capture(
+    mut tool: DarkSteelItem,
+    mut inv: resource.Inventory,
+    key: resource.ResourceKey,
+    amount: i64,
+) -> i64 {
+    if amount <= 0i64
+        || !resource.key_is_valid(key)
+        || !DarkSteelItem.has_upgrade(tool, UPG_DIRECT)
+        || tool.energy < DS_DIRECT_FE_PER_DROP
+    {
+        return 0i64
+    }
+    let accepted: i64 = resource.Inventory.insert(mut inv, key, amount, false)
+    if accepted > 0i64 {
+        tool.energy -= DS_DIRECT_FE_PER_DROP
+    }
+    accepted
+}
+
+/// `UPG_SPOON` hook: returns `true` when `tool` has powered shovel-mining capability.
+pub fn darksteel_spoon_can_mine_shovel(tool: DarkSteelItem) -> bool {
+    tool.energy > 0i64 && DarkSteelItem.has_upgrade(tool, UPG_SPOON)
+}
+
+/// `UPG_TRAVEL` hook: returns `true` when `tool` has `UPG_TRAVEL` and sufficient FE to travel.
+pub fn darksteel_travel_enabled(tool: DarkSteelItem) -> bool {
+    tool.energy >= DS_TRAVEL_FE_MIN && DarkSteelItem.has_upgrade(tool, UPG_TRAVEL)
+}
+
+/// `UPG_JUMP` hook: attempts one mid-air jump given `used_air_jumps` already spent since leaving ground.
+/// Returns `(allowed, energy_consumed)`.
+pub fn darksteel_consume_air_jump(mut boots: DarkSteelItem, used_air_jumps: u32) -> (bool, i64) {
+    let extra: u32 = darksteel_upgrade_level(boots.upgrades, UPG_JUMP).to_u32()
+    if used_air_jumps >= extra {
+        return (false, 0i64)
+    }
+    darksteel_absorb_energy_cost(mut boots, DS_JUMP_FE_PER_AIR_JUMP)
+}
+
+/// `UPG_STEP_ASSIST` hook: returns active step height (`1.0` when powered, else `0.6`) and
+/// drains `DS_STEP_ASSIST_FE_PER_STEP` when `stepped == true`.
+pub fn darksteel_step_assist_height(mut boots: DarkSteelItem, stepped: bool) -> (f32, i64) {
+    if !DarkSteelItem.has_upgrade(boots, UPG_STEP_ASSIST) || boots.energy <= 0i64 {
+        return (DS_BASE_STEP_HEIGHT, 0i64)
+    }
+    if stepped {
+        let (ok, fe): (bool, i64) = darksteel_absorb_energy_cost(mut boots, DS_STEP_ASSIST_FE_PER_STEP)
+        if ok { (DS_STEP_ASSIST_HEIGHT, fe) } else { (DS_BASE_STEP_HEIGHT, 0i64) }
+    } else {
+        (DS_STEP_ASSIST_HEIGHT, 0i64)
+    }
+}
+
+/// `UPG_SPEED` hook: returns active walk speed multiplier and drains `DS_SPEED_FE_PER_TICK` when `moving`.
+pub fn darksteel_tick_speed(mut legs: DarkSteelItem, moving: bool) -> (f32, i64) {
+    if darksteel_upgrade_level(legs.upgrades, UPG_SPEED) == 0u8 || legs.energy <= 0i64 {
+        return (1.0f32, 0i64)
+    }
+    if moving {
+        let (ok, fe): (bool, i64) = darksteel_absorb_energy_cost(mut legs, DS_SPEED_FE_PER_TICK)
+        if !ok {
+            return (1.0f32, 0i64)
+        }
+        let lvl: u8 = darksteel_upgrade_level(legs.upgrades, UPG_SPEED)
+        let mul: f32 = match lvl {
+            1u8 => 1.15f32,
+            2u8 => 1.30f32,
+            _ => 1.45f32,
+        }
+        (mul, fe)
+    } else {
+        (DarkSteelItem.move_speed_mul(legs), 0i64)
+    }
+}
+
+/// `UPG_SWIM` + `UPG_FLIPPERS` hook: returns underwater swim speed multiplier and total FE drained.
+pub fn darksteel_tick_swim_flippers(
+    mut helm_or_legs: DarkSteelItem,
+    mut boots: DarkSteelItem,
+    in_water: bool,
+) -> (f32, i64) {
+    if !in_water {
+        return (1.0f32, 0i64)
+    }
+    let mul: f32 = 1.0f32
+    let drained: i64 = 0i64
+    if darksteel_ext_upgrade_has(helm_or_legs.upgrades, UPG_SWIM) {
+        let (ok, fe): (bool, i64) = darksteel_absorb_energy_cost(mut helm_or_legs, DS_SWIM_FE_T)
+        if ok {
+            mul = DS_SWIM_SPEED_MUL
+            drained += fe
+        }
+    }
+    if darksteel_ext_upgrade_has(boots.upgrades, UPG_FLIPPERS) {
+        let (ok, fe): (bool, i64) = darksteel_absorb_energy_cost(mut boots, DS_FLIPPERS_FE_T)
+        if ok {
+            if DS_FLIPPERS_SPEED_MUL > mul {
+                mul = DS_FLIPPERS_SPEED_MUL
+            }
+            drained += fe
+        }
+    }
+    (mul, drained)
+}
+
+/// Nearby sound event descriptor inspected by `darksteel_sound_locator_filter`.
+@derive(Copy)
+pub struct SoundLocatorPing {
+    /// World X position of the sound source.
+    pub x: f64
+    /// World Y position of the sound source.
+    pub y: f64
+    /// World Z position of the sound source.
+    pub z: f64
+    /// Sound volume (`> 0`).
+    pub volume: f32
+    /// Canonical sound event hash.
+    pub sound_hash: u64
+}
+
+/// `UPG_SOUND_LOCATOR` hook: copies sound pings within `DS_SOUND_LOCATOR_RANGE` (`24` blocks)
+/// into `out` when enabled and powered, returning `(count_written, energy_consumed)`.
+pub fn darksteel_sound_locator_filter(
+    mut helm: DarkSteelItem,
+    enabled: bool,
+    px: f64,
+    py: f64,
+    pz: f64,
+    sounds: [SoundLocatorPing],
+    mut out: [SoundLocatorPing],
+) -> (u32, i64) {
+    if !enabled
+        || !DarkSteelItem.has_upgrade(helm, UPG_SOUND_LOCATOR)
+        || !std.f64.is_finite(px)
+        || !std.f64.is_finite(py)
+        || !std.f64.is_finite(pz)
+    {
+        return (0u32, 0i64)
+    }
+    let (ok, fe): (bool, i64) = darksteel_absorb_energy_cost(mut helm, DS_SOUND_LOCATOR_FE_PER_TICK)
+    if !ok {
+        return (0u32, 0i64)
+    }
+    let r_sq: f64 = DS_SOUND_LOCATOR_RANGE * DS_SOUND_LOCATOR_RANGE
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sounds.len() && written < out.len() {
+        let s: SoundLocatorPing = sounds[i]
+        let dx: f64 = s.x - px
+        let dy: f64 = s.y - py
+        let dz: f64 = s.z - pz
+        let dsq: f64 = dx * dx + dy * dy + dz * dz
+        if std.f64.is_finite(dsq) && dsq <= r_sq && std.f32.is_finite(s.volume) && s.volume > 0.0f32 {
+            out[written] = s
+            written += 1u64
+        }
+        i += 1u64
+    }
+    (written.to_u32(), fe)
+}
+
+/// Per-tick environmental and locomotion inputs for `tick_darksteel_armor_set`.
+@derive(Copy)
+pub struct DarkSteelArmorTickInput {
+    /// `true` when the player can see open sky.
+    pub sees_sky: bool
+    /// `true` during daytime.
+    pub is_day: bool
+    /// `true` when submerged in water.
+    pub in_water: bool
+    /// `true` when standing on solid ground.
+    pub on_ground: bool
+    /// `true` when the player is actively moving horizontally.
+    pub moving: bool
+    /// `true` when sprinting.
+    pub sprinting: bool
+    /// `true` when sneaking (Shift fast-dive while gliding).
+    pub sneaking: bool
+    /// `true` when the player has stepped up onto a higher block this tick.
+    pub stepped: bool
+    /// `true` when the helmet Sound Locator toggle is enabled.
+    pub sound_locator_enabled: bool
+    /// Player yaw angle in degrees.
+    pub yaw_deg: f32
+    /// Current X velocity (blocks/tick).
+    pub vx: f32
+    /// Current Y velocity (blocks/tick).
+    pub vy: f32
+    /// Current Z velocity (blocks/tick).
+    pub vz: f32
+}
+
+/// Summary returned by `tick_darksteel_armor_set`.
+@derive(Copy)
+pub struct DarkSteelArmorTickResult {
+    /// Forge Energy gained from helmet `UPG_SOLAR`.
+    pub solar_gained: i64
+    /// Total Forge Energy drained by active armor upgrades this tick.
+    pub energy_drained: i64
+    /// Active walk speed multiplier from `UPG_SPEED`.
+    pub move_speed_mul: f32
+    /// Active underwater speed multiplier from `UPG_SWIM` / `UPG_FLIPPERS`.
+    pub swim_speed_mul: f32
+    /// Active step-assist height from `UPG_STEP_ASSIST`.
+    pub step_height: f32
+    /// `true` while helmet `UPG_NIGHT_VISION` is actively powered.
+    pub night_vision_active: bool
+    /// `true` while helmet `UPG_SOUND_LOCATOR` is actively powered.
+    pub sound_locator_active: bool
+    /// Chestplate `UPG_GLIDER` velocity result.
+    pub glide: GlideStepResult
+}
+
+/// Advances one tick of all passive and toggled Dark Steel armor upgrades across a 4-piece set
+/// (Solar, Night Vision, Sound Locator, Glider with Shift fast-dive, Speed, Swim, Flippers, Step Assist).
+pub fn tick_darksteel_armor_set(
+    mut helm: DarkSteelItem,
+    chest: DarkSteelItem,
+    mut legs: DarkSteelItem,
+    mut boots: DarkSteelItem,
+    mut toggle: DarkSteelToggleState,
+    input: DarkSteelArmorTickInput,
+) -> DarkSteelArmorTickResult {
+    let solar: i64 = DarkSteelItem.solar_charge_tick(mut helm, input.sees_sky, input.is_day)
+    let nv_fe: i64 = tick_darksteel_night_vision(mut toggle.night_vision, mut helm)
+    let empty_pings: [SoundLocatorPing; 0] = []
+    let out_pings: [SoundLocatorPing; 0] = []
+    let (_, sl_fe): (u32, i64) = darksteel_sound_locator_filter(
+        mut helm, input.sound_locator_enabled, 0.0f64, 0.0f64, 0.0f64, empty_pings, mut out_pings,
+    )
+    let sl_active: bool = sl_fe > 0i64
+    let (speed_mul, speed_fe): (f32, i64) = darksteel_tick_speed(mut legs, input.moving)
+    let (swim_mul, swim_fe): (f32, i64) = darksteel_tick_swim_flippers(mut legs, mut boots, input.in_water)
+    let (step_h, step_fe): (f32, i64) = darksteel_step_assist_height(mut boots, input.stepped)
+    let glide: GlideStepResult = step_darksteel_glider_ex(
+        chest,
+        toggle.glider_enabled,
+        input.on_ground,
+        input.sneaking,
+        input.sprinting,
+        input.yaw_deg,
+        input.vx,
+        input.vy,
+        input.vz,
+    )
+    DarkSteelArmorTickResult {
+        solar_gained: solar,
+        energy_drained: nv_fe + sl_fe + speed_fe + swim_fe + step_fe,
+        move_speed_mul: speed_mul,
+        swim_speed_mul: swim_mul,
+        step_height: step_h,
+        night_vision_active: toggle.night_vision.active,
+        sound_locator_active: sl_active,
+        glide: glide,
+    }
+}
+
+/// Encodes `item` (including extended upgrade nibbles `UPG_SWIM` and `UPG_FLIPPERS`) into a
+/// canonical `MCP1` component patch under `MCP1_KEY_DARKSTEEL_DATA`.
+pub fn encode_darksteel_mcp1(item: DarkSteelItem) -> Option<Vec<u8>> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DS_ITEM_MCP1_BYTES)
+    out.push_byte(DS_ITEM_MCP1_VERSION)
+    out.push_byte(dark_steel_tier_to_u8(item.tier))
+    out.push_u64_le(item.energy.to_u64())
+    out.push_u32_le(item.durability)
+    out.push_u32_le(item.max_durability)
+    out.push_u64_le(item.upgrades)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, MCP1_KEY_DARKSTEEL_DATA, out.view_of())
+    component.encode_patch_checked(patch)
+}
+
+/// Decodes a `DarkSteelItem` (including extended upgrades `UPG_SWIM` and `UPG_FLIPPERS`) from
+/// a canonical `MCP1` component patch under `MCP1_KEY_DARKSTEEL_DATA`.
+pub fn decode_darksteel_mcp1(raw: [u8]) -> Option<DarkSteelItem> {
+    let .Some(patch) = component.decode_patch(raw) else { return .None }
+    let .Some(buf) = component.ComponentPatch.get_payload(patch, MCP1_KEY_DARKSTEEL_DATA) else {
+        return .None
+    }
+    if buf.len() != DS_ITEM_MCP1_BYTES || buf[0u64] != DS_ITEM_MCP1_VERSION {
+        return .None
+    }
+    let .Some(tier) = dark_steel_tier_from_u8(buf[1u64]) else { return .None }
+    let raw_energy: i64 = wire.get_i64_le(buf, 2u64)
+    let raw_dur: u32 = wire.get_u32_le(buf, 10u64)
+    let max_dur: u32 = wire.get_u32_le(buf, 14u64)
+    let raw_upgs: u64 = wire.get_u64_le(buf, 18u64)
+    let clean_upgs: u64 = 0u64
+    let u: u8 = 0u8
+    while u < UPG_EXT_COUNT {
+        clean_upgs = darksteel_ext_upgrade_set(clean_upgs, u, darksteel_ext_upgrade_level(raw_upgs, u))
+        u += 1u8
+    }
+    let item: DarkSteelItem = DarkSteelItem {
+        tier: tier,
+        energy: 0i64,
+        durability: if raw_dur > max_dur { max_dur } else { raw_dur },
+        max_durability: max_dur,
+        upgrades: clean_upgs,
+    }
+    let cap: i64 = DarkSteelItem.max_energy(item)
+    item.energy = if raw_energy < 0i64 {
+        0i64
+    } else if raw_energy > cap {
+        cap
+    } else {
+        raw_energy
+    }
+    .Some(item)
+}

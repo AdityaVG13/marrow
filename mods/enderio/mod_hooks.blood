@@ -487,6 +487,253 @@ pub fn eio_step_server_tick(mut st: EnderIoModState) {
     st.last_transceiver_stats = TransceiverNetwork.tick(mut st.transceivers)
 }
 
+/// Number of overflow storage slots per `VacuumChest` (`27 - MACHINE_IN_STRIDE = 18`).
+pub const EIO_VACUUM_OVERFLOW_SLOTS: u64 = 18u64
+
+/// Total accessible storage slots per `VacuumChest` (`9` in `MachinePool.in_inv` + `18` overflow = `27`).
+pub const EIO_VACUUM_TOTAL_SLOTS: u64 = 27u64
+
+/// Companion 18-slot overflow inventory keyed by `(dim, packed_pos)` giving each `VacuumChest`
+/// a full `27` lossless storage slots (`0..9` in `MachinePool.in_inv`, `9..27` in `overflow`).
+pub struct EioVacuumStorageEntry {
+    /// Dimension identifier of the `VacuumChest`.
+    pub dim: i32
+    /// Bit-packed block coordinate (`graph.pack_pos`).
+    pub packed_pos: u64
+    /// Overflow slots `9..27` (`EIO_VACUUM_OVERFLOW_SLOTS` = `18`, stack limit `64`).
+    pub overflow: resource.Inventory
+}
+
+/// Creates a new `EioVacuumStorageEntry` for `(dim, packed_pos)` with `18` empty overflow slots.
+pub fn EioVacuumStorageEntry.new(dim: i32, packed_pos: u64) -> EioVacuumStorageEntry {
+    EioVacuumStorageEntry {
+        dim: dim,
+        packed_pos: packed_pos,
+        overflow: resource.Inventory.new(EIO_VACUUM_OVERFLOW_SLOTS, 64i64),
+    }
+}
+
+/// Finds the index of `EioVacuumStorageEntry` matching `(dim, packed_pos)` in `entries`.
+pub fn eio_find_vacuum_storage(entries: [EioVacuumStorageEntry], dim: i32, packed_pos: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].dim == dim && entries[i].packed_pos == packed_pos {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds or inserts an `EioVacuumStorageEntry` for `(dim, packed_pos)` in `entries`.
+pub fn eio_get_or_create_vacuum_storage(
+    mut entries: Vec<EioVacuumStorageEntry>,
+    dim: i32,
+    packed_pos: u64,
+) -> u64 {
+    if eio_find_vacuum_storage(entries.view_of(), dim, packed_pos) is .Some(idx) {
+        return idx
+    }
+    let idx: u64 = entries.len()
+    entries.push(EioVacuumStorageEntry.new(dim, packed_pos))
+    idx
+}
+
+priv fn emh_flush_vacuum_in_to_overflow(
+    mut pool: MachinePool,
+    midx: u64,
+    mut overflow: resource.Inventory,
+) -> bool {
+    let base: u64 = midx * MACHINE_IN_STRIDE
+    let has_empty: bool = false
+    let s: u64 = 0u64
+    while s < MACHINE_IN_STRIDE {
+        if resource.stack_is_empty(resource.Inventory.get(pool.in_inv, base + s)) {
+            has_empty = true
+            break
+        }
+        s += 1u64
+    }
+    if has_empty {
+        return false
+    }
+    let moved_any: bool = false
+    let i: u64 = 0u64
+    while i < MACHINE_IN_STRIDE {
+        let stk: resource.ResourceStack = resource.Inventory.get(pool.in_inv, base + i)
+        if !resource.stack_is_empty(stk) {
+            let acc: i64 = resource.Inventory.insert(mut overflow, stk.key, stk.amount, false)
+            if acc > 0i64 {
+                moved_any = true
+                if acc >= stk.amount {
+                    resource.Inventory.set(mut pool.in_inv, base + i, resource.stack_empty())
+                } else {
+                    resource.Inventory.set(mut pool.in_inv, base + i, resource.stack_new(stk.key, stk.amount - acc))
+                }
+            }
+        }
+        i += 1u64
+    }
+    moved_any
+}
+
+/// Counts total items of `key` stored across all `27` slots (`0..9` primary + `9..27` overflow)
+/// of `VacuumChest` machine `midx`.
+pub fn eio_vacuum_count_27(
+    pool: MachinePool,
+    midx: u64,
+    entries: [EioVacuumStorageEntry],
+    key: resource.ResourceKey,
+) -> i64 {
+    if midx >= pool.kind.len() {
+        return 0i64
+    }
+    let sum: i64 = 0i64
+    let s: u64 = 0u64
+    while s < MACHINE_IN_STRIDE {
+        let stk: resource.ResourceStack = MachinePool.get_input(pool, midx, s)
+        if stk.key.bits == key.bits && stk.amount > 0i64 {
+            sum = resource.sat_add_i64(sum, stk.amount)
+        }
+        s += 1u64
+    }
+    let pos: u64 = graph.pack_pos(pool.pos_x[midx], pool.pos_y[midx], pool.pos_z[midx])
+    if eio_find_vacuum_storage(entries, pool.dim[midx], pos) is .Some(ei) {
+        let o: u64 = 0u64
+        while o < EIO_VACUUM_OVERFLOW_SLOTS {
+            let stk: resource.ResourceStack = resource.Inventory.get(entries[ei].overflow, o)
+            if stk.key.bits == key.bits && stk.amount > 0i64 {
+                sum = resource.sat_add_i64(sum, stk.amount)
+            }
+            o += 1u64
+        }
+    }
+    sum
+}
+
+/// Counts total non-empty slots across all `27` slots (`0..9` primary + `9..27` overflow)
+/// of `VacuumChest` machine `midx`.
+pub fn eio_vacuum_occupied_slots_27(
+    pool: MachinePool,
+    midx: u64,
+    entries: [EioVacuumStorageEntry],
+) -> u64 {
+    if midx >= pool.kind.len() {
+        return 0u64
+    }
+    let used: u64 = 0u64
+    let s: u64 = 0u64
+    while s < MACHINE_IN_STRIDE {
+        if !resource.stack_is_empty(MachinePool.get_input(pool, midx, s)) {
+            used += 1u64
+        }
+        s += 1u64
+    }
+    let pos: u64 = graph.pack_pos(pool.pos_x[midx], pool.pos_y[midx], pool.pos_z[midx])
+    if eio_find_vacuum_storage(entries, pool.dim[midx], pos) is .Some(ei) {
+        let o: u64 = 0u64
+        while o < EIO_VACUUM_OVERFLOW_SLOTS {
+            if !resource.stack_is_empty(resource.Inventory.get(entries[ei].overflow, o)) {
+                used += 1u64
+            }
+            o += 1u64
+        }
+    }
+    used
+}
+
+/// Advances `eio_step_server_tick(mut st)` and then runs `step_vacuums` for all placed
+/// `VacuumChest` and `XpVacuum` machines against `(grid, world, entity_keys, entity_amounts)`.
+/// Returns the number of collected entity handles written to `collected_out`.
+pub fn eio_step_server_tick_vacuums(
+    mut st: EnderIoModState,
+    grid: ai.SpatialGrid3D,
+    world: ai.EntityWorld,
+    entity_keys: [u64],
+    entity_amounts: [i64],
+    mut collected_out: [ai.EntityId],
+) -> u32 {
+    eio_step_server_tick(mut st)
+    step_vacuums(mut st.world.machines, grid, world, entity_keys, entity_amounts, mut collected_out)
+}
+
+/// Runs `step_vacuums` with `27`-slot `VacuumChest` overflow support (`9` primary + `18` overflow).
+/// Spills full `9`-slot primary buffers into `vac_storage` before invoking `step_vacuums` so each
+/// `VacuumChest` stores up to `27` distinct stacks before rejecting additional items.
+pub fn eio_step_vacuums_27(
+    mut st: EnderIoModState,
+    grid: ai.SpatialGrid3D,
+    world: ai.EntityWorld,
+    entity_keys: [u64],
+    entity_amounts: [i64],
+    mut collected_out: [ai.EntityId],
+    mut vac_storage: Vec<EioVacuumStorageEntry>,
+) -> u32 {
+    let n: u64 = st.world.machines.kind.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.world.machines.kind[i] == .VacuumChest {
+            let pos: u64 = graph.pack_pos(
+                st.world.machines.pos_x[i],
+                st.world.machines.pos_y[i],
+                st.world.machines.pos_z[i],
+            )
+            let ei: u64 = eio_get_or_create_vacuum_storage(mut vac_storage, st.world.machines.dim[i], pos)
+            let _: bool = emh_flush_vacuum_in_to_overflow(mut st.world.machines, i, mut vac_storage[ei].overflow)
+        }
+        i += 1u64
+    }
+    step_vacuums(mut st.world.machines, grid, world, entity_keys, entity_amounts, mut collected_out)
+}
+
+/// Advances `eio_step_server_tick(mut st)` and then executes `eio_step_vacuums_27`.
+pub fn eio_step_server_tick_with_vacuums_27(
+    mut st: EnderIoModState,
+    grid: ai.SpatialGrid3D,
+    world: ai.EntityWorld,
+    entity_keys: [u64],
+    entity_amounts: [i64],
+    mut collected_out: [ai.EntityId],
+    mut vac_storage: Vec<EioVacuumStorageEntry>,
+) -> u32 {
+    eio_step_server_tick(mut st)
+    eio_step_vacuums_27(mut st, grid, world, entity_keys, entity_amounts, mut collected_out, mut vac_storage)
+}
+
+/// Loads compiled `MRCP` v2 recipes, `MTAG` tags, and `eio_soul` definitions from `clot_raw`
+/// via `load_enderio_clot_recipes`, binds Soul Binder XP costs onto `st.world.machines`, and
+/// installs the loaded `craft.RecipeIndex` into `st.recipes` when at least 1 recipe was loaded.
+///
+/// Returns `(loaded_count, tables)`. When `loaded_count == 0`, `st.recipes` is left unchanged.
+pub fn eio_load_clot_recipes_into_state(
+    mut st: EnderIoModState,
+    clot_raw: [u8],
+) -> (u32, EioRecipeTables) {
+    let tables: EioRecipeTables = EioRecipeTables.new()
+    let loaded: u32 = load_enderio_clot_recipes(clot_raw, mut tables)
+    if loaded > 0u32 {
+        EioRecipeTables.apply_to_machine_pool(tables, mut st.world.machines)
+        let idx: craft.RecipeIndex = std.mem.replace<craft.RecipeIndex>(mut tables.index, craft.RecipeIndex.new())
+        st.recipes = move idx
+    }
+    (loaded, move tables)
+}
+
+/// Computes the signed player XP point delta (`+` when player gains XP, `-` when player deposits XP)
+/// from an applied `EioC2sPacket` and its `EioC2sOutcome`.
+pub fn eio_xp_transfer_signed_delta(pkt: EioC2sPacket, outcome: EioC2sOutcome) -> i64 {
+    if outcome.xp_moved <= 0i64 {
+        return 0i64
+    }
+    match pkt {
+        .XpObeliskTransfer { op, .. } => match op {
+            .Add1 | .Add10 | .AddAll => -outcome.xp_moved,
+            .Sub1 | .Sub10 | .SubAll => outcome.xp_moved,
+        },
+        _ => 0i64,
+    }
+}
+
 /// Handles per-tick client input via `marrow.Host`:
 /// - `KEY_ESCAPE` closes any active screen and regrabs the cursor.
 /// - `YETA_TOGGLE_KEY` (`KEY_Y`, with `Shift` to reverse) cycles `st.yeta_wrench_mask`

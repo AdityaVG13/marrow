@@ -17,6 +17,667 @@ pub enum GridViewMode {
     Fluids,
 }
 
+/// Autocraftability filter applied alongside `GridViewMode` (`All`, `Items`, `Fluids`).
+@derive(Copy, Eq)
+pub enum GridCraftViewMode {
+    /// Display both stored entries (`count > 0`) and craftable entries (including `count == 0`).
+    All,
+    /// Display only craftable entries (including `count == 0`).
+    Craftables,
+    /// Display only non-craftable stored entries (`count > 0`).
+    NonCraftables,
+}
+
+/// Resolved metadata record for a canonical item, block, fluid, or chemical inside `RsGridMetaTable`.
+pub struct RsGridMetaRecord {
+    /// Full 64-bit canonical key (`RES_KIND_*` + `xxh64("ns:path", 0)`).
+    pub key: content.CanonicalKey
+    /// Packed `resource.ResourceKey` base bits (`meta_hash == 0`, `0` if unmapped).
+    pub base_bits: u64
+    /// Canonical namespaced registry identifier (for example `"minecraft:iron_ingot"`).
+    pub full_id: str
+    /// Localized display name (or humanized registry path when absent from `MLOC2`).
+    pub name: str
+    /// Owning mod namespace (for example `"minecraft"` or `"refinedstorage"`).
+    pub mod_id: str
+    /// Attached tag strings (for `#tag` search).
+    pub tags: Vec<str>
+    /// Tooltip or lore text (for `$tooltip` search).
+    pub tooltip: str
+}
+
+/// Metadata resolver table hydrated from `MCNT`, `MLOC2`, and `MTAG` binary sections so
+/// `GridView.apply_deltas` and `rs_grid_item_view` resolve real localized names, `@mod`,
+/// `#tag`, `$tooltip`, canonical registry IDs, and full 64-bit hashes without placeholders.
+pub struct RsGridMetaTable {
+    /// Active lowercase locale tag used for `MLOC2` lookups (defaults to `"en_us"`).
+    pub locale: str
+    priv records: Vec<RsGridMetaRecord>
+    priv by_base_bits: Map<u64, u32>
+    priv by_id_hash: Map<u64, u32>
+    priv tag_names: Vec<str>
+    priv tag_hash_to_idx: Map<u64, u32>
+}
+
+priv const RGR_MTAG_MAGIC: u32 = 0x4741_544Du32
+priv const RGR_MTAG_VERSION: u32 = 1u32
+priv const RGR_MTAG_HEADER_BYTES: u64 = 48u64
+priv const RGR_MTAG_DEF_BYTES: u64 = 16u64
+
+priv fn rgr_clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn rgr_clone_meta_record(r: RsGridMetaRecord) -> RsGridMetaRecord {
+    RsGridMetaRecord {
+        key: r.key
+        base_bits: r.base_bits
+        full_id: r.full_id.clone()
+        name: r.name.clone()
+        mod_id: r.mod_id.clone()
+        tags: rgr_clone_str_vec(r.tags.view_of())
+        tooltip: r.tooltip.clone()
+    }
+}
+
+priv fn rgr_split_ns_path(full: [u8]) -> (str, str, str) {
+    let n: u64 = full.len()
+    let colon: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if full[i] == ':' {
+            colon = i
+            break
+        }
+        i += 1u64
+    }
+    let full_s: str = std.text.from_utf8_lossy(full)
+    if colon > 0u64 && colon < n {
+        (
+            std.text.from_utf8_lossy(full[0u64..colon]),
+            std.text.from_utf8_lossy(full[colon + 1u64..n]),
+            move full_s,
+        )
+    } else if colon == 0u64 && n > 1u64 {
+        (content.CANONICAL_DEFAULT_NS, std.text.from_utf8_lossy(full[1u64..n]), move full_s)
+    } else {
+        let path_s: str = full_s.clone()
+        (content.CANONICAL_DEFAULT_NS, move path_s, move full_s)
+    }
+}
+
+priv fn rgr_humanize_path(path: str) -> str {
+    let raw: [u8] = path
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let cap_next: bool = true
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '_' || b == '/' || b == '.' || b == '-' {
+            out.push_byte(' ')
+            cap_next = true
+        } else if cap_next && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(b)
+            cap_next = false
+        }
+        i += 1u64
+    }
+    let conv: Result<str, std.Malformed> = try { out.to_str()? }
+    match conv {
+        .Ok(s) => s,
+        .Err(_) => path.clone(),
+    }
+}
+
+priv fn rgr_lookup_mloc(mloc_raw: [u8], locale: str, key: str) -> Option<str> {
+    if mloc_raw.len() < text.MLOC2_HEADER_BYTES {
+        return .None
+    }
+    if text.Mloc2Reader.open(mloc_raw) is .Some(rd) {
+        if text.Mloc2Reader.get_str(rd, locale, key) is .Some(s) {
+            if s.len() > 0u64 {
+                return .Some(move s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn rgr_resolve_mloc_name(mloc_raw: [u8], locale: str, kind: u8, ns: str, path: str) -> str {
+    let primary: str = if kind == content.RES_KIND_BLOCK {
+        "block.${ns}.${path}"
+    } else if kind == content.RES_KIND_FLUID {
+        "fluid_type.${ns}.${path}"
+    } else if kind == content.RES_KIND_CHEMICAL {
+        "chemical.${ns}.${path}"
+    } else {
+        "item.${ns}.${path}"
+    }
+    if rgr_lookup_mloc(mloc_raw, locale, primary) is .Some(s) {
+        return s
+    }
+    if kind == content.RES_KIND_ITEM {
+        if rgr_lookup_mloc(mloc_raw, locale, "block.${ns}.${path}") is .Some(s) {
+            return s
+        }
+    } else if kind == content.RES_KIND_BLOCK {
+        if rgr_lookup_mloc(mloc_raw, locale, "item.${ns}.${path}") is .Some(s) {
+            return s
+        }
+    } else if kind == content.RES_KIND_FLUID {
+        if rgr_lookup_mloc(mloc_raw, locale, "fluid.${ns}.${path}") is .Some(s) {
+            return s
+        }
+    }
+    rgr_humanize_path(path)
+}
+
+priv fn rgr_resolve_mloc_tooltip(mloc_raw: [u8], locale: str, kind: u8, ns: str, path: str, fallback: str) -> str {
+    let pfx: str = if kind == content.RES_KIND_BLOCK {
+        "block"
+    } else if kind == content.RES_KIND_FLUID {
+        "fluid_type"
+    } else if kind == content.RES_KIND_CHEMICAL {
+        "chemical"
+    } else {
+        "item"
+    }
+    if rgr_lookup_mloc(mloc_raw, locale, "tooltip.${pfx}.${ns}.${path}") is .Some(s) {
+        return s
+    }
+    if rgr_lookup_mloc(mloc_raw, locale, "${pfx}.${ns}.${path}.tooltip") is .Some(s) {
+        return s
+    }
+    fallback.clone()
+}
+
+priv fn rgr_has_tag(tags: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if tags[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rgr_strip_hash_prefix(raw: str) -> str {
+    let b: [u8] = raw
+    if b.len() > 0u64 && b[0u64] == '#' {
+        std.text.from_utf8_lossy(b[1u64..b.len()])
+    } else {
+        raw.clone()
+    }
+}
+
+/// Creates an empty `RsGridMetaTable` using the default `"en_us"` locale.
+pub fn RsGridMetaTable.new() -> RsGridMetaTable {
+    RsGridMetaTable {
+        locale: text.MLOC2_DEFAULT_LOCALE
+        records: Vec.new<RsGridMetaRecord>()
+        by_base_bits: Map.new<u64, u32>()
+        by_id_hash: Map.new<u64, u32>()
+        tag_names: Vec.new<str>()
+        tag_hash_to_idx: Map.new<u64, u32>()
+    }
+}
+
+/// Returns the number of canonical metadata records stored in `tbl`.
+pub fn RsGridMetaTable.len(tbl: RsGridMetaTable) -> u64 {
+    tbl.records.len()
+}
+
+/// Clears all records and registered tag names from `tbl`.
+pub fn RsGridMetaTable.clear(mut tbl: RsGridMetaTable) {
+    tbl.records.clear()
+    tbl.by_base_bits = Map.new<u64, u32>()
+    tbl.by_id_hash = Map.new<u64, u32>()
+    tbl.tag_names.clear()
+    tbl.tag_hash_to_idx = Map.new<u64, u32>()
+}
+
+/// Registers a human-readable tag name (for example `"c:ingots/iron"` or `"minecraft:planks"`)
+/// so `load_mtag` maps matching 64-bit `MTAG` tag hashes onto searchable `#tag` strings.
+pub fn RsGridMetaTable.register_tag_name(mut tbl: RsGridMetaTable, tag_name: str) {
+    let clean: str = rgr_strip_hash_prefix(tag_name)
+    if clean.len() == 0u64 {
+        return
+    }
+    let h_full: u64 = content.id_hash_full(clean)
+    let h_canon: u64 = content.canonical_parse_hash(clean)
+    let idx: u32 = match tbl.tag_hash_to_idx.get_cloned(h_full) {
+        .Some(existing) => existing,
+        .None => {
+            let next: u32 = tbl.tag_names.len().to_u32()
+            tbl.tag_names.push(move clean)
+            tbl.tag_hash_to_idx.insert(h_full, next)
+            next
+        },
+    }
+    if h_canon != 0u64 && h_canon != h_full {
+        tbl.tag_hash_to_idx.insert(h_canon, idx)
+    }
+}
+
+/// Inserts or updates a metadata record in `tbl`, indexing it by both `key.id_hash` and its
+/// packed `resource.ResourceKey` base bits. Returns the record index inside `tbl`.
+pub fn RsGridMetaTable.upsert(
+    mut tbl: RsGridMetaTable,
+    key: content.CanonicalKey,
+    full_id: str,
+    name: str,
+    mod_id: str,
+    tags: [str],
+    tooltip: str,
+) -> u32 {
+    let mapped_key: content.CanonicalKey = if key.kind == content.RES_KIND_BLOCK {
+        content.CanonicalKey.new(content.RES_KIND_ITEM, key.id_hash)
+    } else {
+        key
+    }
+    let base_bits: u64 = content.canonical_to_resource_key_bits(mapped_key, 0u32) ?? 0u64
+    let rec: RsGridMetaRecord = RsGridMetaRecord {
+        key: key
+        base_bits: base_bits
+        full_id: full_id.clone()
+        name: name.clone()
+        mod_id: mod_id.clone()
+        tags: rgr_clone_str_vec(tags)
+        tooltip: tooltip.clone()
+    }
+    let existing: Option<u32> = if base_bits != 0u64 {
+        tbl.by_base_bits.get_cloned(base_bits)
+    } else {
+        .None
+    }
+    let idx: u32 = match existing {
+        .Some(r) => {
+            let ru: u64 = r.to_u64()
+            let i: u64 = 0u64
+            while i < tbl.records[ru].tags.len() {
+                if !rgr_has_tag(rec.tags.view_of(), tbl.records[ru].tags[i]) {
+                    rec.tags.push(tbl.records[ru].tags[i].clone())
+                }
+                i += 1u64
+            }
+            tbl.records[ru] = move rec
+            r
+        },
+        .None => {
+            let r: u32 = tbl.records.len().to_u32()
+            tbl.records.push(move rec)
+            r
+        },
+    }
+    if base_bits != 0u64 {
+        tbl.by_base_bits.insert(base_bits, idx)
+    }
+    if key.id_hash != 0u64 && tbl.by_id_hash.get_cloned(key.id_hash).is_none() {
+        tbl.by_id_hash.insert(key.id_hash, idx)
+    } else if key.id_hash != 0u64 && key.kind != content.RES_KIND_BLOCK {
+        tbl.by_id_hash.insert(key.id_hash, idx)
+    }
+    idx
+}
+
+/// Attaches a deduplicated tag string to the record indexed by `id_hash_or_base_bits`.
+pub fn RsGridMetaTable.add_tag(mut tbl: RsGridMetaTable, id_hash_or_base_bits: u64, tag: str) -> bool {
+    let clean: str = rgr_strip_hash_prefix(tag)
+    if clean.len() == 0u64 {
+        return false
+    }
+    let idx_opt: Option<u32> = match tbl.by_id_hash.get_cloned(id_hash_or_base_bits) {
+        .Some(r) => .Some(r),
+        .None => tbl.by_base_bits.get_cloned(id_hash_or_base_bits),
+    }
+    let .Some(r) = idx_opt else {
+        return false
+    }
+    let ru: u64 = r.to_u64()
+    if !rgr_has_tag(tbl.records[ru].tags.view_of(), clean) {
+        tbl.records[ru].tags.push(move clean)
+    }
+    true
+}
+
+/// Sets or replaces the searchable `$tooltip` string for the record indexed by `id_hash_or_base_bits`.
+pub fn RsGridMetaTable.set_tooltip(mut tbl: RsGridMetaTable, id_hash_or_base_bits: u64, tooltip: str) -> bool {
+    let idx_opt: Option<u32> = match tbl.by_id_hash.get_cloned(id_hash_or_base_bits) {
+        .Some(r) => .Some(r),
+        .None => tbl.by_base_bits.get_cloned(id_hash_or_base_bits),
+    }
+    let .Some(r) = idx_opt else {
+        return false
+    }
+    tbl.records[r.to_u64()].tooltip = tooltip.clone()
+    true
+}
+
+priv fn rgr_ingest_mcnt_entry(
+    mut tbl: RsGridMetaTable,
+    kind: u8,
+    id_hash: u64,
+    raw_name: [u8],
+    mloc_raw: [u8],
+    locale: str,
+) -> bool {
+    if id_hash == 0u64 || raw_name.len() == 0u64 || !std.bytes.is_valid_utf8(raw_name) {
+        return false
+    }
+    let (ns, path, full_s): (str, str, str) = rgr_split_ns_path(raw_name)
+    let disp: str = rgr_resolve_mloc_name(mloc_raw, locale, kind, ns, path)
+    let tip: str = rgr_resolve_mloc_tooltip(mloc_raw, locale, kind, ns, path, full_s)
+    let empty_tags: [str; 1] = [""]
+    let _: u32 = RsGridMetaTable.upsert(
+        mut tbl,
+        content.CanonicalKey.new(kind, id_hash),
+        full_s,
+        disp,
+        ns,
+        empty_tags[0u64..0u64],
+        tip,
+    )
+    true
+}
+
+/// Loads all items, deduplicated blocks, fluids, and chemicals from a validated `MCNT` v1 blob,
+/// resolving localized display names and optional tooltip strings from `mloc_raw` (`MLC2` v2).
+/// Returns the number of entries ingested (`0` on invalid `MCNT` input).
+pub fn RsGridMetaTable.load_mcnt(
+    mut tbl: RsGridMetaTable,
+    mcnt_raw: [u8],
+    mloc_raw: [u8],
+    locale: str,
+) -> u32 {
+    let view: content.ContentPackView = match content.ContentPackView.open(mcnt_raw) {
+        .Ok(v) => v,
+        .Err(_) => return 0u32,
+    }
+    let eff_locale: str = if locale.len() > 0u64 { locale.clone() } else { tbl.locale.clone() }
+    tbl.locale = eff_locale.clone()
+    let added: u32 = 0u32
+
+    let item_n: u32 = content.ContentPackView.count(view, content.TBL_ITEM)
+    let i: u32 = 0u32
+    while i < item_n {
+        if content.item_at(mcnt_raw, i) is .Some(def) {
+            let rn: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+            if rgr_ingest_mcnt_entry(mut tbl, content.RES_KIND_ITEM, def.id_hash, rn, mloc_raw, eff_locale) {
+                added += 1u32
+            }
+        }
+        i += 1u32
+    }
+
+    let blk_n: u32 = content.ContentPackView.count(view, content.TBL_BLOCK)
+    i = 0u32
+    while i < blk_n {
+        if content.block_at(mcnt_raw, i) is .Some(def) {
+            if content.find_item(mcnt_raw, def.id_hash).is_none() {
+                let rn: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+                if rgr_ingest_mcnt_entry(mut tbl, content.RES_KIND_BLOCK, def.id_hash, rn, mloc_raw, eff_locale) {
+                    added += 1u32
+                }
+            }
+        }
+        i += 1u32
+    }
+
+    let fld_n: u32 = content.ContentPackView.count(view, content.TBL_FLUID)
+    i = 0u32
+    while i < fld_n {
+        if content.fluid_at(mcnt_raw, i) is .Some(def) {
+            let rn: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+            if rgr_ingest_mcnt_entry(mut tbl, content.RES_KIND_FLUID, def.id_hash, rn, mloc_raw, eff_locale) {
+                added += 1u32
+            }
+        }
+        i += 1u32
+    }
+
+    let chm_n: u32 = content.ContentPackView.count(view, content.TBL_CHEMICAL)
+    i = 0u32
+    while i < chm_n {
+        if content.chemical_at(mcnt_raw, i) is .Some(def) {
+            let rn: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+            if rgr_ingest_mcnt_entry(mut tbl, content.RES_KIND_CHEMICAL, def.id_hash, rn, mloc_raw, eff_locale) {
+                added += 1u32
+            }
+        }
+        i += 1u32
+    }
+    added
+}
+
+/// Re-resolves localized display names and optional tooltip strings for every existing record
+/// in `tbl` using a validated `MLC2` v2 blob and `locale`. Returns updated record count.
+pub fn RsGridMetaTable.load_mloc2(mut tbl: RsGridMetaTable, mloc_raw: [u8], locale: str) -> u32 {
+    if text.Mloc2Reader.open(mloc_raw).is_none() {
+        return 0u32
+    }
+    let eff_locale: str = if locale.len() > 0u64 { locale.clone() } else { tbl.locale.clone() }
+    tbl.locale = eff_locale.clone()
+    let updated: u32 = 0u32
+    let i: u64 = 0u64
+    while i < tbl.records.len() {
+        let full_b: [u8] = tbl.records[i].full_id
+        let (ns, path, _): (str, str, str) = rgr_split_ns_path(full_b)
+        let next_name: str = rgr_resolve_mloc_name(mloc_raw, eff_locale, tbl.records[i].key.kind, ns, path)
+        let cur_tip: str = tbl.records[i].tooltip.clone()
+        let next_tip: str = rgr_resolve_mloc_tooltip(mloc_raw, eff_locale, tbl.records[i].key.kind, ns, path, cur_tip)
+        if next_name != tbl.records[i].name || next_tip != tbl.records[i].tooltip {
+            tbl.records[i].name = move next_name
+            tbl.records[i].tooltip = move next_tip
+            updated += 1u32
+        }
+        i += 1u64
+    }
+    updated
+}
+
+priv fn rgr_validate_mtag_header(raw: [u8]) -> Option<(u64, u64, u64)> {
+    let n: u64 = raw.len()
+    if n < RGR_MTAG_HEADER_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != RGR_MTAG_MAGIC || wire.get_u32_le(raw, 4u64) != RGR_MTAG_VERSION {
+        return .None
+    }
+    let tag_n: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    let mem_n: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    let avail: u64 = n - RGR_MTAG_HEADER_BYTES
+    if tag_n > avail / RGR_MTAG_DEF_BYTES {
+        return .None
+    }
+    let mem_base: u64 = RGR_MTAG_HEADER_BYTES + tag_n * RGR_MTAG_DEF_BYTES
+    let rem: u64 = n - mem_base
+    if mem_n > rem / 8u64 || mem_n * 8u64 != rem {
+        return .None
+    }
+    let prev_off: u64 = 0u64
+    let ki: u64 = 0u64
+    while ki < 6u64 {
+        let ko: u64 = wire.get_u32_le(raw, 16u64 + ki * 4u64).to_u64()
+        if ko < prev_off || ko > tag_n {
+            return .None
+        }
+        prev_off = ko
+        ki += 1u64
+    }
+    .Some((tag_n, mem_n, mem_base))
+}
+
+/// Strictly validates a binary `MTAG` v1 CSR tag table (block, item, and fluid kinds `0..=2`)
+/// and attaches matching tag names from `tag_names` (and previously registered names) onto
+/// corresponding records in `tbl`. Returns the number of tag definitions processed.
+pub fn RsGridMetaTable.load_mtag(mut tbl: RsGridMetaTable, mtag_raw: [u8], tag_names: [str]) -> u32 {
+    let ti: u64 = 0u64
+    while ti < tag_names.len() {
+        RsGridMetaTable.register_tag_name(mut tbl, tag_names[ti])
+        ti += 1u64
+    }
+    let .Some((tag_n, mem_n, mem_base)) = rgr_validate_mtag_header(mtag_raw) else {
+        return 0u32
+    }
+    let start: u64 = wire.get_u32_le(mtag_raw, 16u64).to_u64()
+    let end: u64 = wire.get_u32_le(mtag_raw, 28u64).to_u64()
+    let processed: u32 = 0u32
+    let i: u64 = start
+    while i < end && i < tag_n {
+        let off: u64 = RGR_MTAG_HEADER_BYTES + i * RGR_MTAG_DEF_BYTES
+        let thash: u64 = wire.get_u64_le(mtag_raw, off)
+        let m_off: u64 = wire.get_u32_le(mtag_raw, off + 8u64).to_u64()
+        let m_len: u64 = wire.get_u32_le(mtag_raw, off + 12u64).to_u64()
+        if m_off <= mem_n && m_len <= mem_n - m_off {
+            if tbl.tag_hash_to_idx.get_cloned(thash) is .Some(nidx) {
+                let nu: u64 = nidx.to_u64()
+                if nu < tbl.tag_names.len() {
+                    let tname: str = tbl.tag_names[nu].clone()
+                    let mi: u64 = 0u64
+                    while mi < m_len {
+                        let member: u64 = wire.get_u64_le(mtag_raw, mem_base + (m_off + mi) * 8u64)
+                        let _: bool = RsGridMetaTable.add_tag(mut tbl, member, tname)
+                        mi += 1u64
+                    }
+                }
+            }
+            processed += 1u32
+        }
+        i += 1u64
+    }
+    processed
+}
+
+/// Resolves a cloned `RsGridMetaRecord` for packed `resource.ResourceKey` bits (ignoring `meta_id`).
+pub fn RsGridMetaTable.resolve_by_key_bits(tbl: RsGridMetaTable, key_bits: u64) -> Option<RsGridMetaRecord> {
+    if key_bits == 0u64 {
+        return .None
+    }
+    let base: u64 = resource.key_base(resource.key_from_bits(key_bits)).bits
+    let .Some(r) = tbl.by_base_bits.get_cloned(base) else {
+        return .None
+    }
+    .Some(rgr_clone_meta_record(tbl.records[r.to_u64()]))
+}
+
+/// Resolves the canonical full `"ns:path"` identifier for a 64-bit `id_hash` (`xxh64("ns:path", 0)`).
+pub fn RsGridMetaTable.resolve_id_by_hash(tbl: RsGridMetaTable, id_hash: u64) -> Option<str> {
+    if id_hash == 0u64 {
+        return .None
+    }
+    let .Some(r) = tbl.by_id_hash.get_cloned(id_hash) else {
+        return .None
+    }
+    .Some(tbl.records[r.to_u64()].full_id.clone())
+}
+
+/// Resolves the full 64-bit `content.CanonicalKey` for a packed `resource.ResourceKey` bit pattern.
+pub fn RsGridMetaTable.resolve_key_by_bits(tbl: RsGridMetaTable, key_bits: u64) -> Option<content.CanonicalKey> {
+    if key_bits == 0u64 {
+        return .None
+    }
+    let base: u64 = resource.key_base(resource.key_from_bits(key_bits)).bits
+    let .Some(r) = tbl.by_base_bits.get_cloned(base) else {
+        return .None
+    }
+    .Some(tbl.records[r.to_u64()].key)
+}
+
+/// Resolves the full 64-bit `content.CanonicalKey` for a 64-bit `id_hash`.
+pub fn RsGridMetaTable.resolve_key_by_hash(tbl: RsGridMetaTable, id_hash: u64) -> Option<content.CanonicalKey> {
+    if id_hash == 0u64 {
+        return .None
+    }
+    let .Some(r) = tbl.by_id_hash.get_cloned(id_hash) else {
+        return .None
+    }
+    .Some(tbl.records[r.to_u64()].key)
+}
+
+/// Display domain and craftability flags for `rs_grid_item_view`.
+@derive(Copy, Eq)
+pub struct RsItemViewFlags {
+    /// `true` when the entry represents a fluid sprite rather than an item/block icon.
+    pub is_fluid: bool
+    /// `true` when a `count == 0` entry should still render as an autocraftable preview.
+    pub craftable: bool
+}
+
+/// Builds a canonical `marrow.ItemView` for a Grid or device slot carrying real `key`,
+/// `nbt_hash` (`meta_id`), `count_i64`, and canonical registry `id` resolved from `meta`
+/// (empty string when unresolved; never emits synthetic `"item:${hash}"` placeholders).
+///
+/// When `flags.craftable` is `true` and `amount == 0`, returns an occupied craftable preview
+/// view with `count = 0` and `count_i64 = 0` so the renderer displays the icon with a badge.
+pub fn rs_grid_item_view(
+    meta: RsGridMetaTable,
+    key_bits: u64,
+    id_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    flags: RsItemViewFlags,
+) -> marrow.ItemView {
+    if (key_bits == 0u64 && id_hash == 0u64) || (amount <= 0i64 && !flags.craftable) {
+        return marrow.item_view_empty()
+    }
+    let resolved_id: str = match RsGridMetaTable.resolve_id_by_hash(meta, id_hash) {
+        .Some(s) => move s,
+        .None => match RsGridMetaTable.resolve_by_key_bits(meta, key_bits) {
+            .Some(rec) => move rec.full_id,
+            .None => "",
+        },
+    }
+    let kind: u8 = if flags.is_fluid { content.RES_KIND_FLUID } else { content.RES_KIND_ITEM }
+    let packed_key: u64 = if key_bits != 0u64 {
+        if meta_id != 0u32 && resource.key_meta_hash(resource.key_from_bits(key_bits)) == 0u32 {
+            resource.key_with_meta(resource.key_from_bits(key_bits), meta_id).bits
+        } else {
+            key_bits
+        }
+    } else if id_hash != 0u64 {
+        content.canonical_to_resource_key_bits(content.CanonicalKey.new(kind, id_hash), meta_id) ?? id_hash
+    } else {
+        0u64
+    }
+    let clamped_amt: i64 = if amount < 0i64 { 0i64 } else { amount }
+    let cnt: u32 = if clamped_amt > 0xFFFF_FFFFi64 {
+        0xFFFF_FFFFu32
+    } else {
+        clamped_amt.to_u32()
+    }
+    marrow.ItemView {
+        id: move resolved_id
+        nbt_hash: meta_id.to_u64()
+        count: cnt
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: meta_id != 0u32 && !flags.is_fluid
+        is_fluid: flags.is_fluid
+        key: packed_key
+        count_i64: clamped_amt
+    }
+}
+
+/// Builds a canonical `marrow.ItemView` from a `storage.SlotStack` using `meta` for icon lookup.
+pub fn rs_grid_slot_item_view(meta: RsGridMetaTable, stack: storage.SlotStack, is_fluid: bool) -> marrow.ItemView {
+    if storage.SlotStack.is_empty(stack) {
+        return marrow.item_view_empty()
+    }
+    let flags: RsItemViewFlags = RsItemViewFlags { is_fluid: is_fluid, craftable: false }
+    rs_grid_item_view(meta, 0u64, stack.item_hash, stack.meta_id, stack.count.to_i64(), flags)
+}
+
 /// Pattern encoding category for the Pattern Grid.
 @derive(Copy, Eq)
 pub enum PatternMode {
@@ -36,8 +697,14 @@ pub struct GridView {
     pub sort_dir: storage.SortDir
     /// Active resource-domain view filter (`All`, `Items`, or `Fluids`).
     pub view_mode: GridViewMode
+    /// Active autocraftability view filter (`All`, `Craftables`, or `NonCraftables`).
+    pub craft_view_mode: GridCraftViewMode
+    /// Metadata resolver populated from `MCNT` + `MLOC2` + `MTAG` used by `apply_deltas`.
+    pub meta: RsGridMetaTable
     /// Backing catalog of known entries updated incrementally by `apply_deltas`.
     pub entries: Vec<storage.GridEntry>
+    /// Parallel craftable marker (`true` when `entries[i]` has an autocrafting pattern).
+    pub craftable_flags: Vec<bool>
     /// Filtered and sorted dense row indices into `entries`.
     pub visible_rows: Vec<u32>
     /// Precomputed trigram index over `entries[i].name`.
@@ -46,6 +713,7 @@ pub struct GridView {
     pub page_size: u32
     priv index_dirty: bool
     priv key_to_row: Map<u64, u32>
+    priv craftable_keys: Map<u64, bool>
 }
 
 /// Creates an empty `GridView` sorted by `Count` descending with `GridViewMode.All`.
@@ -56,12 +724,16 @@ pub fn GridView.new() -> GridView {
         sort_key: storage.SortKey.Count
         sort_dir: storage.SortDir.Desc
         view_mode: GridViewMode.All
+        craft_view_mode: GridCraftViewMode.All
+        meta: RsGridMetaTable.new()
         entries: Vec.new<storage.GridEntry>()
+        craftable_flags: Vec.new<bool>()
         visible_rows: Vec.new<u32>()
         name_index: text.TrigramIndex.build(empty_names[0u64..0u64])
         page_size: RS_GRID_DEFAULT_PAGE_SIZE
         index_dirty: false
         key_to_row: Map.new<u64, u32>()
+        craftable_keys: Map.new<u64, bool>()
     }
 }
 
@@ -81,20 +753,155 @@ pub fn GridView.set_view_mode(mut view: GridView, mode: GridViewMode) {
     view.view_mode = mode
 }
 
+/// Updates the autocraftability view filter (`All`, `Craftables`, or `NonCraftables`).
+pub fn GridView.set_craft_view_mode(mut view: GridView, mode: GridCraftViewMode) {
+    view.craft_view_mode = mode
+}
+
+priv fn rgr_build_grid_entry(meta: RsGridMetaTable, kb: u64, count: i64, tick: u64) -> storage.GridEntry {
+    let rk: resource.ResourceKey = resource.key_from_bits(kb)
+    let id: u32 = resource.key_id(rk)
+    match RsGridMetaTable.resolve_by_key_bits(meta, kb) {
+        .Some(rec) => storage.GridEntry {
+            key_bits: kb
+            id: id
+            count: count
+            recent_tick: tick
+            name: move rec.name
+            mod_id: move rec.mod_id
+            tags: move rec.tags
+            tooltip: move rec.tooltip
+        },
+        .None => storage.GridEntry {
+            key_bits: kb
+            id: id
+            count: count
+            recent_tick: tick
+            name: "item_${id}"
+            mod_id: ""
+            tags: Vec.new<str>()
+            tooltip: ""
+        },
+    }
+}
+
+/// Re-hydrates existing rows in `view.entries` from `view.meta` (updating display names,
+/// `mod_id`, `tags`, and `tooltip` for any key present in the resolver table).
+pub fn GridView.hydrate_entries(mut view: GridView) -> u32 {
+    let updated: u32 = 0u32
+    let i: u64 = 0u64
+    while i < view.entries.len() {
+        let kb: u64 = view.entries[i].key_bits
+        if RsGridMetaTable.resolve_by_key_bits(view.meta, kb) is .Some(rec) {
+            let need_name: bool = view.entries[i].name != rec.name
+            view.entries[i].name = move rec.name
+            view.entries[i].mod_id = move rec.mod_id
+            view.entries[i].tags = move rec.tags
+            view.entries[i].tooltip = move rec.tooltip
+            if need_name {
+                view.index_dirty = true
+            }
+            updated += 1u32
+        }
+        i += 1u64
+    }
+    updated
+}
+
+/// Loads `MCNT`, `MLOC2`, and `MTAG` data into `view.meta` and immediately hydrates existing
+/// rows in `view.entries`. Returns the number of `MCNT` records ingested.
+pub fn GridView.load_meta(
+    mut view: GridView,
+    mcnt_raw: [u8],
+    mloc_raw: [u8],
+    mtag_raw: [u8],
+    tag_names: [str],
+    locale: str,
+) -> u32 {
+    let n: u32 = if mcnt_raw.len() > 0u64 {
+        RsGridMetaTable.load_mcnt(mut view.meta, mcnt_raw, mloc_raw, locale)
+    } else if mloc_raw.len() > 0u64 {
+        RsGridMetaTable.load_mloc2(mut view.meta, mloc_raw, locale)
+    } else {
+        0u32
+    }
+    if mtag_raw.len() > 0u64 {
+        let _: u32 = RsGridMetaTable.load_mtag(mut view.meta, mtag_raw, tag_names)
+    }
+    let _: u32 = GridView.hydrate_entries(mut view)
+    n
+}
+
+/// Enriches `tooltip` on entries carrying non-zero `meta_id` using `components`
+/// (`minecraft:lore` and `minecraft:custom_name`) so `$tooltip` search finds component text.
+pub fn GridView.enrich_tooltips_from_components(
+    mut view: GridView,
+    components: component.ComponentInternTable,
+) -> u32 {
+    let updated: u32 = 0u32
+    let i: u64 = 0u64
+    while i < view.entries.len() {
+        let mid: u32 = resource.key_meta_hash(resource.key_from_bits(view.entries[i].key_bits))
+        if mid != 0u32 {
+            if component.ComponentInternTable.lookup_patch(components, mid) is .Some(patch) {
+                let extra: std.bytes.Bytes = std.bytes.Bytes.new()
+                if component.ComponentPatch.get_payload(patch, component.KEY_CUSTOM_NAME) is .Some(cn) {
+                    if std.bytes.is_valid_utf8(cn) && cn.len() > 0u64 {
+                        extra.push_str(std.text.from_utf8_lossy(cn))
+                    }
+                }
+                if component.ComponentPatch.get_payload(patch, component.KEY_LORE) is .Some(lr) {
+                    if component.decode_lore_payload(lr) is .Some(lines) {
+                        let li: u64 = 0u64
+                        while li < lines.len() {
+                            if extra.len() > 0u64 {
+                                extra.push_byte('\n')
+                            }
+                            extra.push_str(lines[li])
+                            li += 1u64
+                        }
+                    }
+                }
+                if extra.len() > 0u64 {
+                    let conv: Result<str, std.Malformed> = try { extra.to_str()? }
+                    if conv is .Ok(add_s) {
+                        if view.entries[i].tooltip.len() > 0u64 {
+                            let cur: str = view.entries[i].tooltip.clone()
+                            view.entries[i].tooltip = "${cur}\n${add_s}"
+                        } else {
+                            view.entries[i].tooltip = move add_s
+                        }
+                        updated += 1u32
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    updated
+}
+
 /// Inserts or replaces a catalog entry (preserving its metadata for `@mod`/`#tag`/`$tooltip`).
 /// Returns the row index inside `view.entries`.
 pub fn GridView.upsert_entry(mut view: GridView, move entry: storage.GridEntry) -> u32 {
     let kb: u64 = entry.key_bits
+    let is_craft: bool = view.craftable_keys.get_cloned(kb) ?? false
     let existing: Option<u32> = view.key_to_row.get_cloned(kb)
     match existing {
         .Some(r) => {
-            view.entries[r.to_u64()] = move entry
+            let ru: u64 = r.to_u64()
+            view.entries[ru] = move entry
+            while view.craftable_flags.len() <= ru {
+                view.craftable_flags.push(false)
+            }
+            view.craftable_flags[ru] = is_craft
             view.index_dirty = true
             r
         },
         .None => {
             let r: u32 = view.entries.len().to_u32()
             view.entries.push(move entry)
+            view.craftable_flags.push(is_craft)
             view.key_to_row.insert(kb, r)
             view.index_dirty = true
             r
@@ -102,11 +909,72 @@ pub fn GridView.upsert_entry(mut view: GridView, move entry: storage.GridEntry) 
     }
 }
 
+/// Marks `key_bits` as autocraftable (`craftable = true`) or not (`false`).
+/// When `craftable` is `true` and no row exists yet, inserts a hydrated `count == 0` row so
+/// it remains visible when `craft_view_mode` is `All` or `Craftables`.
+pub fn GridView.set_craftable(mut view: GridView, key_bits: u64, craftable: bool) {
+    if key_bits == 0u64 {
+        return
+    }
+    view.craftable_keys.insert(key_bits, craftable)
+    match view.key_to_row.get_cloned(key_bits) {
+        .Some(r) => {
+            let ru: u64 = r.to_u64()
+            while view.craftable_flags.len() <= ru {
+                view.craftable_flags.push(false)
+            }
+            view.craftable_flags[ru] = craftable
+        },
+        .None => {
+            if craftable {
+                let r: u32 = view.entries.len().to_u32()
+                view.entries.push(rgr_build_grid_entry(view.meta, key_bits, 0i64, 0u64))
+                view.craftable_flags.push(true)
+                view.key_to_row.insert(key_bits, r)
+                view.index_dirty = true
+            }
+        },
+    }
+}
+
+/// Returns `true` when `key_bits` is marked autocraftable in `view`.
+pub fn GridView.is_craftable(view: GridView, key_bits: u64) -> bool {
+    view.craftable_keys.get_cloned(key_bits) ?? false
+}
+
+/// Returns `true` when row index `row_idx` inside `view.entries` is marked autocraftable.
+pub fn GridView.row_is_craftable(view: GridView, row_idx: u32) -> bool {
+    let ru: u64 = row_idx.to_u64()
+    ru < view.craftable_flags.len() && view.craftable_flags[ru]
+}
+
+/// Replaces the set of craftable keys in `view` with every non-zero key in `keys`.
+pub fn GridView.sync_craftables_from_keys(mut view: GridView, keys: [u64]) -> u32 {
+    view.craftable_keys = Map.new<u64, bool>()
+    let i: u64 = 0u64
+    while i < view.craftable_flags.len() {
+        view.craftable_flags[i] = false
+        i += 1u64
+    }
+    let count: u32 = 0u32
+    let k: u64 = 0u64
+    while k < keys.len() {
+        if keys[k] != 0u64 {
+            if !(view.craftable_keys.get_cloned(keys[k]) ?? false) {
+                count += 1u32
+            }
+            GridView.set_craftable(mut view, keys[k], true)
+        }
+        k += 1u64
+    }
+    count
+}
+
 /// Applies incremental `(key_bits, new_total)` deltas from `StorageNetwork.drain_page_deltas`.
 ///
 /// Updates existing rows in `O(1)` without invalidating `name_index`, and lazily creates
-/// placeholder entries when a previously unseen key arrives with `new_total > 0`.
-/// Returns the number of delta records applied.
+/// metadata-hydrated entries from `view.meta` when a previously unseen key arrives with
+/// `new_total > 0` (or `new_total == 0` while marked craftable). Returns applied record count.
 pub fn GridView.apply_deltas(
     mut view: GridView,
     deltas: [(u64, i64)],
@@ -127,20 +995,11 @@ pub fn GridView.apply_deltas(
                 applied += 1u32
             },
             .None => {
-                if clamped > 0i64 {
-                    let rk: resource.ResourceKey = resource.key_from_bits(kb)
-                    let id: u32 = resource.key_id(rk)
+                let is_craft: bool = view.craftable_keys.get_cloned(kb) ?? false
+                if clamped > 0i64 || is_craft {
                     let row: u32 = view.entries.len().to_u32()
-                    view.entries.push(storage.GridEntry {
-                        key_bits: kb
-                        id: id
-                        count: clamped
-                        recent_tick: tick
-                        name: "item_${id}"
-                        mod_id: ""
-                        tags: Vec.new<str>()
-                        tooltip: ""
-                    })
+                    view.entries.push(rgr_build_grid_entry(view.meta, kb, clamped, tick))
+                    view.craftable_flags.push(is_craft)
                     view.key_to_row.insert(kb, row)
                     view.index_dirty = true
                     applied += 1u32
@@ -162,8 +1021,8 @@ priv fn mode_accepts_key(mode: GridViewMode, key_bits: u64) -> bool {
 }
 
 /// Rebuilds `name_index` if dirty, parses `query`, delegates filtering/sorting to
-/// `storage.sort_and_filter_into`, and compacts `visible_rows` to exclude zero-count entries
-/// and entries outside `view_mode`.
+/// `storage.sort_and_filter_into`, and compacts `visible_rows` according to `view_mode` and
+/// `craft_view_mode` (keeping `count == 0` craftable rows visible in `All` and `Craftables`).
 pub fn GridView.search_and_sort(mut view: GridView) {
     if view.index_dirty {
         view.name_index = storage.build_name_index(view.entries.view_of())
@@ -183,9 +1042,14 @@ pub fn GridView.search_and_sort(mut view: GridView) {
     while r < view.visible_rows.len() {
         let row: u32 = view.visible_rows[r]
         let ru: u64 = row.to_u64()
-        if view.entries[ru].count > 0i64
-            && mode_accepts_key(view.view_mode, view.entries[ru].key_bits)
-        {
+        let cnt: i64 = view.entries[ru].count
+        let is_craft: bool = ru < view.craftable_flags.len() && view.craftable_flags[ru]
+        let vis_ok: bool = match view.craft_view_mode {
+            .All => cnt > 0i64 || is_craft,
+            .Craftables => is_craft,
+            .NonCraftables => cnt > 0i64 && !is_craft,
+        }
+        if vis_ok && mode_accepts_key(view.view_mode, view.entries[ru].key_bits) {
             view.visible_rows[w] = row
             w += 1u64
         }
@@ -194,6 +1058,24 @@ pub fn GridView.search_and_sort(mut view: GridView) {
     while view.visible_rows.len() > w {
         let _: u32 = try { view.visible_rows.pop()? } catch { std.NotFound { .. } => 0u32 }
     }
+}
+
+/// Returns a canonical `marrow.ItemView` for entry `row_idx` inside `view` using `view.meta`.
+pub fn GridView.item_view_at(view: GridView, row_idx: u32) -> marrow.ItemView {
+    let ru: u64 = row_idx.to_u64()
+    if ru >= view.entries.len() {
+        return marrow.item_view_empty()
+    }
+    let kb: u64 = view.entries[ru].key_bits
+    let rk: resource.ResourceKey = resource.key_from_bits(kb)
+    let is_fluid: bool = resource.key_kind(rk) is .Some(resource.ResourceKind.Fluid)
+    let meta_id: u32 = resource.key_meta_hash(rk)
+    let id_hash: u64 = match RsGridMetaTable.resolve_key_by_bits(view.meta, kb) {
+        .Some(ck) => ck.id_hash,
+        .None => 0u64,
+    }
+    let craftable: bool = GridView.row_is_craftable(view, row_idx)
+    rs_grid_item_view(view.meta, kb, id_hash, meta_id, view.entries[ru].count, RsItemViewFlags { is_fluid: is_fluid, craftable: craftable })
 }
 
 /// Returns the total number of pages for the current `visible_rows` and `page_size`.
@@ -1611,6 +2493,175 @@ pub fn RsPatternTemplate.clear(mut tpl: RsPatternTemplate) {
     }
     tpl.byproducts.clear()
     tpl.recipe_id = 0u32
+}
+
+/// Clears `tpl` and empties every `GhostFilter` input/output slot (`36..54`) in `session`.
+pub fn rs_pattern_clear_session(mut tpl: RsPatternTemplate, mut session: storage.ContainerSession) -> bool {
+    RsPatternTemplate.clear(mut tpl)
+    let changed: bool = false
+    let s: u64 = 0u64
+    while s < RS_PATTERN_SLOTS {
+        let in_sid: u16 = RS_PG_SLOT_IN_BASE + s.to_u16()
+        let out_sid: u16 = RS_PG_SLOT_OUT_BASE + s.to_u16()
+        if in_sid.to_u64() < session.slots.len() && !storage.SlotStack.is_empty(session.slots[in_sid.to_u64()]) {
+            let _: bool = rgr_write_ghost_slot(mut session, in_sid, RsPatternEntry.empty())
+            changed = true
+        }
+        if out_sid.to_u64() < session.slots.len() && !storage.SlotStack.is_empty(session.slots[out_sid.to_u64()]) {
+            let _: bool = rgr_write_ghost_slot(mut session, out_sid, RsPatternEntry.empty())
+            changed = true
+        }
+        s += 1u64
+    }
+    if changed {
+        session.screen_rev = rgr_wrap_inc_u32(session.screen_rev)
+    }
+    changed
+}
+
+/// Selects the canonical `RsPatternTab` from an optional JEI `category_hash`, falling back
+/// to `(kind, machine_type, in_len, out_len)`.
+pub fn rs_pattern_tab_for_recipe(
+    kind: craft.RecipeKind,
+    machine_type: u32,
+    category_hash: u64,
+    in_len: u64,
+    out_len: u64,
+) -> RsPatternTab {
+    if category_hash != 0u64 {
+        if category_hash == content.canonical_parse_hash("minecraft:stonecutting")
+            || category_hash == content.canonical_parse_hash("refinedstorage:stonecutter")
+        {
+            return RsPatternTab.Stonecutter
+        }
+        if category_hash == content.canonical_parse_hash("minecraft:smithing_transform")
+            || category_hash == content.canonical_parse_hash("minecraft:smithing_trim")
+            || category_hash == content.canonical_parse_hash("refinedstorage:smithing")
+        {
+            return RsPatternTab.Smithing
+        }
+        if category_hash == content.canonical_parse_hash("minecraft:crafting") {
+            return RsPatternTab.Crafting
+        }
+        if category_hash == content.canonical_parse_hash("minecraft:smelting")
+            || category_hash == content.canonical_parse_hash("minecraft:blasting")
+            || category_hash == content.canonical_parse_hash("minecraft:smoking")
+            || category_hash == content.canonical_parse_hash("minecraft:campfire_cooking")
+            || category_hash == content.canonical_parse_hash("minecraft:brewing")
+        {
+            return RsPatternTab.Processing
+        }
+    }
+    if machine_type == RS_MACHINE_STONECUTTER {
+        return RsPatternTab.Stonecutter
+    }
+    match kind {
+        .Shaped => RsPatternTab.Crafting,
+        .Shapeless => RsPatternTab.Crafting,
+        .Processing => RsPatternTab.Processing,
+        .Smelting => RsPatternTab.Processing,
+        .Brewing => RsPatternTab.Processing,
+        .Smithing => RsPatternTab.Smithing,
+        .Custom => if in_len == 1u64 && out_len == 1u64 { RsPatternTab.Stonecutter } else { RsPatternTab.Processing },
+    }
+}
+
+/// Applies a `net.JeiTransferC2sV2` packet against `recipes` and `meta`, populating Pattern Grid
+/// `GhostFilter` slots `36..44` (inputs) and `45..53` (outputs), auto-switching `tpl.tab`
+/// (`Crafting`, `Processing`, `Stonecutter`, `Smithing`), and preserving items, fluids, and
+/// chemicals without consuming real inventory stacks.
+pub fn rs_pattern_apply_jei_transfer_v2(
+    recipes: craft.RecipeIndex,
+    meta: RsGridMetaTable,
+    pkt: net.JeiTransferC2sV2,
+    mut session: storage.ContainerSession,
+    mut tpl: RsPatternTemplate,
+    can_reach: bool,
+) -> bool {
+    if !can_reach
+        || pkt.player_entity_id != session.player_entity_id
+        || pkt.screen_id != session.screen_id
+        || pkt.screen_rev != session.screen_rev
+    {
+        return false
+    }
+    let .Some(ridx) = craft.RecipeIndex.find_by_id(recipes, pkt.recipe_id) else {
+        return false
+    }
+    let ru: u64 = ridx.to_u64()
+    if ru >= recipes.recipes.len() {
+        return false
+    }
+    let rdef: craft.RecipeDef = recipes.recipes[ru]
+    let in_off: u64 = rdef.in_off.to_u64()
+    let in_len: u64 = rdef.in_len.to_u64()
+    let out_off: u64 = rdef.out_off.to_u64()
+    let out_len: u64 = rdef.out_len.to_u64()
+    if in_len == 0u64 || in_len > RS_PATTERN_SLOTS || out_len == 0u64 || out_len > RS_PATTERN_SLOTS {
+        return false
+    }
+    if in_off + in_len > recipes.ingredients.len() || out_off + out_len > recipes.outputs.len() {
+        return false
+    }
+    let has_non_item: bool = false
+    let spec: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Crafting)
+    spec.recipe_id = rdef.id
+    let i: u64 = 0u64
+    while i < in_len {
+        let ing: craft.Ingredient = recipes.ingredients[in_off + i]
+        if ing.count <= 0i64 {
+            return false
+        }
+        if ing.is_tag {
+            spec.inputs.push(RsPatternEntry.tag(i.to_u8(), content.RES_KIND_ITEM, ing.key_or_tag, ing.count))
+        } else {
+            let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            let meta_id: u32 = resource.key_meta_hash(rk)
+            let ck_opt: Option<content.CanonicalKey> = match RsGridMetaTable.resolve_key_by_bits(meta, ing.key_or_tag) {
+                .Some(c) => .Some(c),
+                .None => content.canonical_from_resource_key_bridge(ing.key_or_tag),
+            }
+            let .Some(ck) = ck_opt else {
+                return false
+            }
+            if ck.kind == content.RES_KIND_FLUID || ck.kind == content.RES_KIND_CHEMICAL {
+                has_non_item = true
+            }
+            spec.inputs.push(RsPatternEntry.resource(i.to_u8(), ck, meta_id, ing.count))
+        }
+        if !ing.match_meta {
+            spec.fuzzy = true
+        }
+        i += 1u64
+    }
+    let o: u64 = 0u64
+    while o < out_len {
+        let out: craft.Output = recipes.outputs[out_off + o]
+        if out.count <= 0i64 {
+            return false
+        }
+        let rk: resource.ResourceKey = resource.key_from_bits(out.key)
+        let meta_id: u32 = resource.key_meta_hash(rk)
+        let ck_opt: Option<content.CanonicalKey> = match RsGridMetaTable.resolve_key_by_bits(meta, out.key) {
+            .Some(c) => .Some(c),
+            .None => content.canonical_from_resource_key_bridge(out.key),
+        }
+        let .Some(ck) = ck_opt else {
+            return false
+        }
+        if ck.kind == content.RES_KIND_FLUID || ck.kind == content.RES_KIND_CHEMICAL {
+            has_non_item = true
+        }
+        spec.outputs.push(RsPatternEntry.resource(o.to_u8(), ck, meta_id, out.count))
+        o += 1u64
+    }
+    let chosen_tab: RsPatternTab = rs_pattern_tab_for_recipe(rdef.kind, rdef.machine_type, pkt.category_hash, in_len, out_len)
+    spec.tab = if has_non_item && chosen_tab == RsPatternTab.Crafting {
+        RsPatternTab.Processing
+    } else {
+        chosen_tab
+    }
+    rs_pattern_apply_jei_transfer_spec(net.JeiTransferC2sV2.to_v1(pkt), spec, mut session, mut tpl, can_reach)
 }
 
 /// Converts `tpl` into a compact `RsPatternSpec` containing only non-empty entries.

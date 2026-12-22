@@ -1097,3 +1097,554 @@ pub fn on_staff_item_action(
     st.highlighted_anchor_id = hl.anchor_id
     staff_teleport_to_anchor(mut st, player_id, anchors, obelisks, hl.anchor_id, has_passcode, now_tick)
 }
+
+// ---------------------------------------------------------------------------
+// Standing TravelAnchor elevator, aim-cone travel, and Staff of Levity
+// ---------------------------------------------------------------------------
+
+/// Cooldown in server ticks enforced between standing `TravelAnchor` teleports.
+pub const ANCHOR_ELEVATOR_COOLDOWN_TICKS: u64 = 4u64
+
+/// Aim-cone cosine threshold for standing anchor-to-anchor travel (`cos(10 deg)`).
+pub const ANCHOR_STANDING_CONE_COS: f64 = 0.984807753012208f64
+
+/// Upstream 8.2.12 Staff of Travelling anchor range in blocks (`192`).
+pub const STAFF_V8_ANCHOR_RANGE: f64 = 192.0f64
+
+/// Upstream 8.2.12 Staff of Travelling blink range in blocks (`24`).
+pub const STAFF_V8_BLINK_RANGE: f64 = 24.0f64
+
+/// Upstream 8.2.12 Staff of Travelling blink cooldown in ticks (`5`).
+pub const STAFF_V8_COOLDOWN_TICKS: u64 = 5u64
+
+/// Upstream 8.2.12 Staff of Travelling flat energy cost per use (`1,000 FE`).
+pub const STAFF_V8_ENERGY_USE: i64 = 1_000i64
+
+/// Constructs a `StaffState` with explicit `anchor_range` and `blink_range`.
+pub fn StaffState.with_ranges(energy: i64, anchor_range: f64, blink_range: f64) -> StaffState {
+    let st: StaffState = StaffState.new(energy)
+    if std.f64.is_finite(anchor_range) && anchor_range > 0.0f64 {
+        st.anchor_range = anchor_range
+    }
+    if std.f64.is_finite(blink_range) && blink_range > 0.0f64 {
+        st.blink_range = blink_range
+    }
+    st
+}
+
+/// Inserts (`delta > 0`) or drains (`delta < 0`) FE on `st`, clamped to `[0, st.energy_cap]`.
+/// Returns the signed change applied.
+pub fn StaffState.adjust_energy(mut st: StaffState, delta: i64) -> i64 {
+    let prev: i64 = st.energy
+    let next: i64 = if delta > 0i64 {
+        let space: i64 = if st.energy_cap > prev { st.energy_cap - prev } else { 0i64 }
+        if delta > space { prev + space } else { prev + delta }
+    } else if delta < 0i64 {
+        let want: i64 = -delta
+        if want >= prev { 0i64 } else { prev - want }
+    } else {
+        prev
+    }
+    st.energy = next
+    next - prev
+}
+
+/// Vertical direction for `TravelAnchor` standing elevator travel.
+@derive(Copy, Eq)
+pub enum AnchorElevatorDir {
+    /// Ascend to the nearest `TravelAnchor` directly above (`Jump`).
+    Up,
+    /// Descend to the nearest `TravelAnchor` directly below (`Sneak`).
+    Down,
+}
+
+/// Lightweight per-player cooldown tracker for standing `TravelAnchor` teleports.
+@derive(Copy, Eq)
+pub struct AnchorTravelCooldown {
+    /// Server tick of the most recent completed standing anchor teleport.
+    pub last_use_tick: u64
+    /// `true` once the player has performed at least one standing teleport.
+    pub has_used: bool
+}
+
+/// Creates a ready (off-cooldown) `AnchorTravelCooldown`.
+pub fn AnchorTravelCooldown.new() -> AnchorTravelCooldown {
+    AnchorTravelCooldown { last_use_tick: 0u64, has_used: false }
+}
+
+/// Returns remaining cooldown ticks for a standing `TravelAnchor` teleport at `now_tick`.
+pub fn anchor_cooldown_remaining(cd: AnchorTravelCooldown, now_tick: u64) -> u64 {
+    if !cd.has_used {
+        return 0u64
+    }
+    if now_tick < cd.last_use_tick {
+        return ANCHOR_ELEVATOR_COOLDOWN_TICKS
+    }
+    let elapsed: u64 = now_tick - cd.last_use_tick
+    if elapsed >= ANCHOR_ELEVATOR_COOLDOWN_TICKS {
+        0u64
+    } else {
+        ANCHOR_ELEVATOR_COOLDOWN_TICKS - elapsed
+    }
+}
+
+/// Finds the `TravelAnchor.id` directly beneath a standing player's feet `(feet_x, feet_y, feet_z)`
+/// in `dim` (`bx == floor(feet_x)`, `by == floor(feet_y) - 1`, `bz == floor(feet_z)`).
+/// Zero heap allocations.
+pub fn find_standing_anchor(
+    anchors: [TravelAnchor],
+    dim: i32,
+    feet_x: f64,
+    feet_y: f64,
+    feet_z: f64,
+) -> Option<u32> {
+    if !std.f64.is_finite(feet_x) || !std.f64.is_finite(feet_y) || !std.f64.is_finite(feet_z) {
+        return .None
+    }
+    let bx: i32 = std.f64.floor(feet_x).to_i32()
+    let by: i32 = std.f64.floor(feet_y + 1.0e-4f64).to_i32() - 1i32
+    let bz: i32 = std.f64.floor(feet_z).to_i32()
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        if anchors[i].dim == dim
+            && anchors[i].x == bx
+            && anchors[i].y == by
+            && anchors[i].z == bz
+            && anchors[i].id != 0u32
+        {
+            return .Some(anchors[i].id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the nearest visible, accessible `TravelAnchor.id` aligned vertically with `source_anchor_id`
+/// in direction `dir` (`Up` = `y > src.y`, `Down` = `y < src.y`) within `max_dist` blocks.
+/// Zero heap allocations.
+pub fn find_elevator_anchor(
+    anchors: [TravelAnchor],
+    source_anchor_id: u32,
+    dir: AnchorElevatorDir,
+    max_dist: f64,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> Option<u32> {
+    if !std.f64.is_finite(max_dist) || max_dist <= 0.0f64 {
+        return .None
+    }
+    let .Some(sidx) = trv_find_anchor_idx(anchors, source_anchor_id) else {
+        return .None
+    }
+    let sdim: i32 = anchors[sidx].dim
+    let sx: i32 = anchors[sidx].x
+    let sy: i32 = anchors[sidx].y
+    let sz: i32 = anchors[sidx].z
+    let found: bool = false
+    let best_id: u32 = 0u32
+    let best_dy: i64 = 0i64
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        let aid: u32 = anchors[i].id
+        if aid != 0u32
+            && aid != source_anchor_id
+            && anchors[i].dim == sdim
+            && anchors[i].x == sx
+            && anchors[i].z == sz
+            && anchors[i].visible
+            && TravelAnchor.can_access(anchors[i], player_hi, player_lo, has_passcode)
+        {
+            let dy_signed: i64 = anchors[i].y.to_i64() - sy.to_i64()
+            let matches_dir: bool = match dir {
+                .Up => dy_signed > 0i64,
+                .Down => dy_signed < 0i64,
+            }
+            if matches_dir {
+                let abs_dy: i64 = if dy_signed < 0i64 { -dy_signed } else { dy_signed }
+                if abs_dy.to_f64() <= max_dist && (!found || abs_dy < best_dy || (abs_dy == best_dy && aid < best_id)) {
+                    found = true
+                    best_dy = abs_dy
+                    best_id = aid
+                }
+            }
+        }
+        i += 1u64
+    }
+    if found { .Some(best_id) } else { .None }
+}
+
+priv fn trv_commit_standing_teleport(
+    mut cd: AnchorTravelCooldown,
+    player_id: u32,
+    dim: i32,
+    pos: marrow.Vec3d,
+    yaw: f32,
+    pitch: f32,
+    anchors: [TravelAnchor],
+    tidx: u64,
+    obelisks: [Obelisk],
+    now_tick: u64,
+) -> StaffActionResult needs { marrow.World } {
+    let dest: marrow.Vec3d = marrow.Vec3d {
+        x: anchors[tidx].x.to_f64() + 0.5f64,
+        y: anchors[tidx].y.to_f64() + 1.0f64,
+        z: anchors[tidx].z.to_f64() + 0.5f64,
+    }
+    let sx: i32 = std.f64.floor(pos.x).to_i32()
+    let sy: i32 = std.f64.floor(pos.y).to_i32()
+    let sz: i32 = std.f64.floor(pos.z).to_i32()
+    if is_teleport_blocked(obelisks, dim, sx, sy, sz)
+        || is_teleport_blocked(obelisks, dim, anchors[tidx].x, anchors[tidx].y + 1i32, anchors[tidx].z)
+    {
+        return trv_action_fail(.BlockedByInhibitor, STAFF_ACTION_FAIL, 0u64)
+    }
+    if !is_safe_stand_pos(dim, dest.x, dest.y, dest.z) {
+        return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64)
+    }
+    let dx: f64 = dest.x - pos.x
+    let dy: f64 = dest.y - pos.y
+    let dz: f64 = dest.z - pos.z
+    let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if !marrow.World.player_teleport(player_id, dim, dest, yaw, pitch) {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    cd.last_use_tick = now_tick
+    cd.has_used = true
+    StaffActionResult {
+        status: .TeleportedAnchor,
+        action_res: STAFF_ACTION_SUCCESS,
+        anchor_id: anchors[tidx].id,
+        dest: dest,
+        distance: dist,
+        energy_consumed: 0i64,
+        cooldown_remaining: ANCHOR_ELEVATOR_COOLDOWN_TICKS,
+    }
+}
+
+/// Teleports a player standing on a `TravelAnchor` vertically to the nearest accessible anchor
+/// in direction `dir` (`Up` on `Jump`, `Down` on `Sneak`) within `TRAVEL_DEFAULT_BLOCK_RANGE` (`96`).
+/// Costs `0` FE and validates cooldown, access, Inhibitor Obelisks, and safe 2-block headspace.
+pub fn anchor_elevator_teleport(
+    mut cd: AnchorTravelCooldown,
+    player_id: u32,
+    anchors: [TravelAnchor],
+    obelisks: [Obelisk],
+    dir: AnchorElevatorDir,
+    has_passcode: bool,
+    now_tick: u64,
+) -> StaffActionResult needs { marrow.World } {
+    let rem: u64 = anchor_cooldown_remaining(cd, now_tick)
+    if rem > 0u64 {
+        return trv_action_fail(.OnCooldown, STAFF_ACTION_FAIL, rem)
+    }
+    let .Some((pos, yaw, pitch)) = marrow.World.player_pose(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(dim) = marrow.World.player_dim(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(src_id) = find_standing_anchor(anchors, dim, pos.x, pos.y, pos.z) else {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_PASS, 0u64)
+    }
+    let (p_hi, p_lo): (u64, u64) = marrow.World.player_uuid(player_id) ?? (0u64, 0u64)
+    let .Some(dst_id) = find_elevator_anchor(anchors, src_id, dir, TRAVEL_DEFAULT_BLOCK_RANGE, p_hi, p_lo, has_passcode) else {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_PASS, 0u64)
+    }
+    let .Some(tidx) = trv_find_anchor_idx(anchors, dst_id) else {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_PASS, 0u64)
+    }
+    trv_commit_standing_teleport(mut cd, player_id, dim, pos, yaw, pitch, anchors, tidx, obelisks, now_tick)
+}
+
+/// Teleports a player standing on a `TravelAnchor` to the aimed visible, accessible anchor
+/// within `max_range` (default `96` blocks) and `cone_cos` without requiring a Staff (`0` FE).
+pub fn anchor_standing_aim_teleport(
+    mut cd: AnchorTravelCooldown,
+    player_id: u32,
+    anchors: [TravelAnchor],
+    obelisks: [Obelisk],
+    has_passcode: bool,
+    max_range: f64,
+    cone_cos: f64,
+    now_tick: u64,
+) -> StaffActionResult needs { marrow.World } {
+    let rem: u64 = anchor_cooldown_remaining(cd, now_tick)
+    if rem > 0u64 {
+        return trv_action_fail(.OnCooldown, STAFF_ACTION_FAIL, rem)
+    }
+    let .Some((pos, yaw, pitch)) = marrow.World.player_pose(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(dim) = marrow.World.player_dim(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(src_id) = find_standing_anchor(anchors, dim, pos.x, pos.y, pos.z) else {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_PASS, 0u64)
+    }
+    let .Some(dir) = staff_look_dir(yaw.to_f64(), pitch.to_f64()) else {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
+    if !std.f64.is_finite(max_range) || max_range <= 0.0f64 || !std.f64.is_finite(cone_cos) || cone_cos > 1.0f64 {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
+    let (p_hi, p_lo): (u64, u64) = marrow.World.player_uuid(player_id) ?? (0u64, 0u64)
+    let eye: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + STAFF_PLAYER_EYE_HEIGHT, z: pos.z }
+    let max_sq: f64 = max_range * max_range
+    let found: bool = false
+    let best_idx: u64 = 0u64
+    let best_id: u32 = 0u32
+    let best_cos: f64 = -2.0f64
+    let best_dist_sq: f64 = max_sq
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        let aid: u32 = anchors[i].id
+        if aid != 0u32
+            && aid != src_id
+            && anchors[i].dim == dim
+            && anchors[i].visible
+            && TravelAnchor.can_access(anchors[i], p_hi, p_lo, has_passcode)
+        {
+            let vx: f64 = (anchors[i].x.to_f64() + 0.5f64) - eye.x
+            let vy: f64 = (anchors[i].y.to_f64() + 0.5f64) - eye.y
+            let vz: f64 = (anchors[i].z.to_f64() + 0.5f64) - eye.z
+            let dsq: f64 = vx * vx + vy * vy + vz * vz
+            if std.f64.is_finite(dsq) && dsq > TRV_DIST_EPS_SQ && dsq <= max_sq {
+                let cos_val: f64 = (vx * dir.x + vy * dir.y + vz * dir.z) / std.f64.sqrt(dsq)
+                if cos_val >= cone_cos {
+                    let better: bool = !found
+                        || cos_val > best_cos + TRV_COS_TIE_EPS
+                        || (std.f64.abs(cos_val - best_cos) <= TRV_COS_TIE_EPS
+                            && (dsq < best_dist_sq || (dsq == best_dist_sq && aid < best_id)))
+                    if better {
+                        found = true
+                        best_idx = i
+                        best_id = aid
+                        best_cos = cos_val
+                        best_dist_sq = dsq
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_PASS, 0u64)
+    }
+    trv_commit_standing_teleport(mut cd, player_id, dim, pos, yaw, pitch, anchors, best_idx, obelisks, now_tick)
+}
+
+/// Combined standing `TravelAnchor` handler:
+/// - `jump == true`: ascends via vertical elevator (`Up`), falling back to aim-cone anchor travel (`96` blocks).
+/// - `sneak == true`: descends via vertical elevator (`Down`).
+pub fn anchor_standing_travel_action(
+    mut cd: AnchorTravelCooldown,
+    player_id: u32,
+    anchors: [TravelAnchor],
+    obelisks: [Obelisk],
+    jump: bool,
+    sneak: bool,
+    has_passcode: bool,
+    now_tick: u64,
+) -> StaffActionResult needs { marrow.World } {
+    if jump {
+        let up: StaffActionResult = anchor_elevator_teleport(mut cd, player_id, anchors, obelisks, .Up, has_passcode, now_tick)
+        if up.status == .NoTarget {
+            anchor_standing_aim_teleport(
+                mut cd,
+                player_id,
+                anchors,
+                obelisks,
+                has_passcode,
+                TRAVEL_DEFAULT_BLOCK_RANGE,
+                ANCHOR_STANDING_CONE_COS,
+                now_tick,
+            )
+        } else {
+            up
+        }
+    } else if sneak {
+        anchor_elevator_teleport(mut cd, player_id, anchors, obelisks, .Down, has_passcode, now_tick)
+    } else {
+        trv_action_fail(.NoTarget, STAFF_ACTION_PASS, 0u64)
+    }
+}
+
+/// Canonical item path for the Staff of Levity (`enderio:staff_of_levity`).
+pub const STAFF_OF_LEVITY_ITEM_PATH: str = "staff_of_levity"
+
+/// Internal Forge Energy capacity of the Staff of Levity (`10,000 FE`).
+pub const STAFF_OF_LEVITY_ENERGY_CAP: i64 = 10_000i64
+
+/// Forge Energy drained per active levitation tick (`1 FE/t`).
+pub const STAFF_OF_LEVITY_FE_PER_TICK: i64 = 1i64
+
+/// Internal Vapor of Levity fluid tank capacity in millibuckets (`1,000 mB`).
+pub const STAFF_OF_LEVITY_FLUID_CAP_MB: i64 = 1_000i64
+
+/// Vapor of Levity consumed per active levitation tick (`1 mB/t`).
+pub const STAFF_OF_LEVITY_FLUID_PER_TICK_MB: i64 = 1i64
+
+/// Upward acceleration applied per active levitation tick in blocks/tick.
+pub const STAFF_OF_LEVITY_UPWARD_VY: f32 = 0.08f32
+
+/// Maximum upward levitation velocity in blocks/tick.
+pub const STAFF_OF_LEVITY_MAX_VY: f32 = 0.25f32
+
+/// Maximum downward velocity while sneaking with the Staff of Levity active (slow-fall).
+pub const STAFF_OF_LEVITY_SLOW_FALL_VY: f32 = -0.05f32
+
+/// Canonical Minecraft numeric status effect ID for Levitation (`25`).
+pub const STAFF_OF_LEVITY_EFFECT_ID: u16 = 25u16
+
+/// Duration in ticks applied when refreshing Levitation on the player.
+pub const STAFF_OF_LEVITY_EFFECT_TICKS: i32 = 40i32
+
+/// Runtime state for a `StaffOfLevity` (FE buffer + Vapor of Levity fluid tank + active toggle).
+@derive(Copy, Eq)
+pub struct StaffOfLevityState {
+    /// Stored Forge Energy (`[0, energy_cap]`).
+    pub energy: i64
+    /// Maximum Forge Energy capacity.
+    pub energy_cap: i64
+    /// Stored Vapor of Levity in millibuckets (`[0, fluid_cap_mb]`).
+    pub fluid_mb: i64
+    /// Maximum fluid tank capacity in millibuckets.
+    pub fluid_cap_mb: i64
+    /// `true` while levitation is toggled on.
+    pub active: bool
+    /// Total ticks spent actively levitating.
+    pub ticks_active: u64
+}
+
+/// Constructs a `StaffOfLevityState` with `energy` and `fluid_mb` clamped to canonical capacities.
+pub fn StaffOfLevityState.new(energy: i64, fluid_mb: i64) -> StaffOfLevityState {
+    let e: i64 = if energy < 0i64 {
+        0i64
+    } else if energy > STAFF_OF_LEVITY_ENERGY_CAP {
+        STAFF_OF_LEVITY_ENERGY_CAP
+    } else {
+        energy
+    }
+    let f: i64 = if fluid_mb < 0i64 {
+        0i64
+    } else if fluid_mb > STAFF_OF_LEVITY_FLUID_CAP_MB {
+        STAFF_OF_LEVITY_FLUID_CAP_MB
+    } else {
+        fluid_mb
+    }
+    StaffOfLevityState {
+        energy: e,
+        energy_cap: STAFF_OF_LEVITY_ENERGY_CAP,
+        fluid_mb: f,
+        fluid_cap_mb: STAFF_OF_LEVITY_FLUID_CAP_MB,
+        active: false,
+        ticks_active: 0u64,
+    }
+}
+
+/// Toggles the Staff of Levity on or off. Enabling requires at least one tick of FE and Vapor of Levity.
+pub fn StaffOfLevityState.toggle(mut st: StaffOfLevityState) -> bool {
+    if st.active {
+        st.active = false
+        return false
+    }
+    if st.energy >= STAFF_OF_LEVITY_FE_PER_TICK && st.fluid_mb >= STAFF_OF_LEVITY_FLUID_PER_TICK_MB {
+        st.active = true
+    }
+    st.active
+}
+
+/// Charges `st` by up to `amount` FE and returns accepted FE.
+pub fn StaffOfLevityState.charge(mut st: StaffOfLevityState, amount: i64) -> i64 {
+    if amount <= 0i64 || st.energy >= st.energy_cap {
+        return 0i64
+    }
+    let space: i64 = st.energy_cap - st.energy
+    let take: i64 = if amount < space { amount } else { space }
+    st.energy += take
+    take
+}
+
+/// Fills `st` with `ID_FLUID_VAPOR_OF_LEVITY`, returning accepted millibuckets (`0` for other fluids).
+pub fn StaffOfLevityState.fill_fluid(mut st: StaffOfLevityState, fluid_id: u32, amount_mb: i64) -> i64 {
+    if fluid_id != ID_FLUID_VAPOR_OF_LEVITY || amount_mb <= 0i64 || st.fluid_mb >= st.fluid_cap_mb {
+        return 0i64
+    }
+    let space: i64 = st.fluid_cap_mb - st.fluid_mb
+    let take: i64 = if amount_mb < space { amount_mb } else { space }
+    st.fluid_mb += take
+    take
+}
+
+/// Output produced by one tick of `step_staff_of_levity`.
+@derive(Copy)
+pub struct LevityStepResult {
+    /// `true` when upward levitation or slow-fall is active this tick.
+    pub levitating: bool
+    /// Resulting vertical Y velocity in blocks/tick.
+    pub vy: f32
+    /// Forge Energy deducted this tick.
+    pub energy_consumed: i64
+    /// Vapor of Levity millibuckets deducted this tick.
+    pub fluid_consumed_mb: i64
+    /// `true` when fall damage should be suppressed.
+    pub suppress_fall_damage: bool
+}
+
+/// Advances one tick of `StaffOfLevity` physics. Zero heap allocations.
+/// When `sneaking` is `false`, accelerates upward up to `STAFF_OF_LEVITY_MAX_VY`;
+/// when `sneaking` is `true`, holds a gentle slow-fall descent clamped at `STAFF_OF_LEVITY_SLOW_FALL_VY`.
+pub fn step_staff_of_levity(mut st: StaffOfLevityState, sneaking: bool, cur_vy: f32) -> LevityStepResult {
+    let sy: f32 = if std.f32.is_finite(cur_vy) { cur_vy } else { 0.0f32 }
+    if !st.active || st.energy < STAFF_OF_LEVITY_FE_PER_TICK || st.fluid_mb < STAFF_OF_LEVITY_FLUID_PER_TICK_MB {
+        st.active = false
+        return LevityStepResult {
+            levitating: false,
+            vy: sy,
+            energy_consumed: 0i64,
+            fluid_consumed_mb: 0i64,
+            suppress_fall_damage: false,
+        }
+    }
+    st.energy -= STAFF_OF_LEVITY_FE_PER_TICK
+    st.fluid_mb -= STAFF_OF_LEVITY_FLUID_PER_TICK_MB
+    st.ticks_active += 1u64
+    let ny: f32 = if sneaking {
+        if sy < STAFF_OF_LEVITY_SLOW_FALL_VY { STAFF_OF_LEVITY_SLOW_FALL_VY } else { sy }
+    } else {
+        let base_y: f32 = if sy < 0.0f32 { 0.0f32 } else { sy }
+        let lifted: f32 = base_y + STAFF_OF_LEVITY_UPWARD_VY
+        if lifted > STAFF_OF_LEVITY_MAX_VY { STAFF_OF_LEVITY_MAX_VY } else { lifted }
+    }
+    LevityStepResult {
+        levitating: true,
+        vy: ny,
+        energy_consumed: STAFF_OF_LEVITY_FE_PER_TICK,
+        fluid_consumed_mb: STAFF_OF_LEVITY_FLUID_PER_TICK_MB,
+        suppress_fall_damage: true,
+    }
+}
+
+/// Applies one tick of `StaffOfLevity` physics and status effect to `player_id` via `marrow.World`.
+pub fn tick_staff_of_levity_world(
+    player_id: u32,
+    mut st: StaffOfLevityState,
+    sneaking: bool,
+    cur_vx: f32,
+    cur_vy: f32,
+    cur_vz: f32,
+) -> LevityStepResult needs { marrow.World } {
+    let was_active: bool = st.active
+    let res: LevityStepResult = step_staff_of_levity(mut st, sneaking, cur_vy)
+    let sx: f32 = if std.f32.is_finite(cur_vx) { cur_vx } else { 0.0f32 }
+    let sz: f32 = if std.f32.is_finite(cur_vz) { cur_vz } else { 0.0f32 }
+    if res.levitating {
+        let flags: u32 = marrow.MOVE_SET_THRUST | marrow.MOVE_NO_FALL_DAMAGE
+        let _: bool = marrow.World.player_set_move(player_id, flags, 0.05f32, 1.0f32, 0.6f32, sx, res.vy, sz)
+        let _: bool = marrow.World.player_effect(player_id, STAFF_OF_LEVITY_EFFECT_ID, 0u8, STAFF_OF_LEVITY_EFFECT_TICKS)
+    } else if was_active {
+        let _: bool = marrow.World.player_effect(player_id, STAFF_OF_LEVITY_EFFECT_ID, 0u8, 0i32)
+    }
+    res
+}

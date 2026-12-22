@@ -1272,3 +1272,977 @@ pub fn rs_handle_hook_item_action(
         opened_screen_id: open_id
     }
 }
+
+// ---------------------------------------------------------------------------
+// Per-Stack Canonical `MCP1` Codecs (Wireless, PortableGrid, Cards, Disks, Blocks)
+// ---------------------------------------------------------------------------
+
+/// Canonical `MCP1` component patch key for `WirelessGrid` / `WirelessAutocraftingMonitor` /
+/// `WirelessNetworkMonitor` item stacks.
+pub const RS_MCP1_KEY_WIRELESS_TERMINAL: str = "marrow:rs_wireless_terminal"
+
+/// Canonical `MCP1` component patch key for `NetworkCard` item stacks.
+pub const RS_MCP1_KEY_NETWORK_CARD: str = "marrow:rs_network_card"
+
+/// Canonical `MCP1` component patch key for `PortableGrid` item stacks.
+pub const RS_MCP1_KEY_PORTABLE_GRID: str = "marrow:rs_portable_grid"
+
+/// Canonical `MCP1` component patch key preserving a `StorageDisk`'s 128-bit UUID and tier.
+pub const RS_MCP1_KEY_STORAGE_DISK: str = "marrow:rs_storage_disk"
+
+/// Canonical `MCP1` component patch key preserving a Wrench-dismantled block's contents.
+pub const RS_MCP1_KEY_DISMANTLED_BLOCK: str = "marrow:rs_dismantled_block"
+
+priv const WL_MAGIC_TERM: u32 = 0x3154_5752u32
+priv const WL_MAGIC_NC: u32 = 0x3143_4E52u32
+priv const WL_MAGIC_PG: u32 = 0x3147_5052u32
+priv const WL_MAGIC_DISK: u32 = 0x3144_5352u32
+priv const WL_MAGIC_DISM: u32 = 0x3142_4452u32
+priv const WL_PAYLOAD_VER: u16 = 1u16
+
+priv const WL_TERM_BYTES: u64 = 40u64
+priv const WL_NC_BYTES: u64 = 24u64
+priv const WL_PG_BYTES: u64 = 76u64
+priv const WL_DISK_BYTES: u64 = 40u64
+priv const WL_DISM_HDR_BYTES: u64 = 32u64
+priv const WL_DISM_DISK_BYTES: u64 = 32u64
+priv const WL_DISM_PAT_BYTES: u64 = 12u64
+priv const WL_DISM_CARD_BYTES: u64 = 20u64
+priv const WL_DISM_MAX_DISKS: u64 = 16u64
+priv const WL_DISM_MAX_PATTERNS: u64 = 9u64
+priv const WL_DISM_MAX_CARDS: u64 = 18u64
+
+priv fn wl_term_kind_to_u8(k: WirelessTerminalKind) -> u8 {
+    match k {
+        .Grid => 0u8,
+        .AutocraftingMonitor => 1u8,
+        .NetworkMonitor => 2u8,
+    }
+}
+
+priv fn wl_term_kind_from_u8(raw: u8) -> Option<WirelessTerminalKind> {
+    if raw == 0u8 {
+        .Some(WirelessTerminalKind.Grid)
+    } else if raw == 1u8 {
+        .Some(WirelessTerminalKind.AutocraftingMonitor)
+    } else if raw == 2u8 {
+        .Some(WirelessTerminalKind.NetworkMonitor)
+    } else {
+        .None
+    }
+}
+
+/// Encodes `term` into canonical `MCP1` v1 bytes (carrying both `RS_MCP1_KEY_WIRELESS_TERMINAL`
+/// and `component.KEY_ENERGY`).
+pub fn rs_encode_wireless_terminal_mcp1(term: WirelessTerminal) -> Option<Vec<u8>> {
+    let buf: [u8; 40] = [0u8; 40]
+    wire.put_u32_le(mut buf, 0u64, WL_MAGIC_TERM)
+    wire.put_u16_le(mut buf, 4u64, WL_PAYLOAD_VER)
+    buf[6u64] = wl_term_kind_to_u8(term.kind)
+    buf[7u64] = (if term.creative { 1u8 } else { 0u8 })
+        | (if term.bound { 2u8 } else { 0u8 })
+        | (if term.infinity_booster { 4u8 } else { 0u8 })
+    wire.put_i32_le(mut buf, 8u64, term.target_dim)
+    wire.put_i32_le(mut buf, 12u64, term.target_x)
+    wire.put_i32_le(mut buf, 16u64, term.target_y)
+    wire.put_i32_le(mut buf, 20u64, term.target_z)
+    let energy: i64 = if term.energy < 0i64 { 0i64 } else { term.energy }
+    let cap: i64 = if term.capacity < 0i64 { 0i64 } else { term.capacity }
+    wire.put_i64_le(mut buf, 24u64, energy)
+    wire.put_i64_le(mut buf, 32u64, cap)
+    rs_mcp1_encode_with_energy(RS_MCP1_KEY_WIRELESS_TERMINAL, buf, energy)
+}
+
+/// Decodes a `WirelessTerminal` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_wireless_terminal_mcp1(raw: [u8]) -> Option<WirelessTerminal> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_WIRELESS_TERMINAL) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() != WL_TERM_BYTES
+        || wire.get_u32_le(p, 0u64) != WL_MAGIC_TERM
+        || wire.get_u16_le(p, 4u64) != WL_PAYLOAD_VER
+    {
+        return .None
+    }
+    let .Some(kind) = wl_term_kind_from_u8(p[6u64]) else {
+        return .None
+    }
+    let flags: u8 = p[7u64]
+    if (flags & 0xF8u8) != 0u8 {
+        return .None
+    }
+    let energy: i64 = wire.get_i64_le(p, 24u64)
+    let cap: i64 = wire.get_i64_le(p, 32u64)
+    if energy < 0i64 || cap < 0i64 {
+        return .None
+    }
+    let clamped_e: i64 = if energy > cap && cap > 0i64 { cap } else { energy }
+    .Some(WirelessTerminal {
+        kind: kind
+        creative: (flags & 1u8) != 0u8
+        bound: (flags & 2u8) != 0u8
+        target_dim: wire.get_i32_le(p, 8u64)
+        target_x: wire.get_i32_le(p, 12u64)
+        target_y: wire.get_i32_le(p, 16u64)
+        target_z: wire.get_i32_le(p, 20u64)
+        energy: clamped_e
+        capacity: cap
+        infinity_booster: (flags & 4u8) != 0u8
+    })
+}
+
+/// Interns `term` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_wireless_terminal(mut tbl: component.ComponentInternTable, term: WirelessTerminal) -> Option<u32> {
+    let .Some(raw) = rs_encode_wireless_terminal_mcp1(term) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `WirelessTerminal` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_wireless_terminal(tbl: component.ComponentInternTable, meta_id: u32) -> Option<WirelessTerminal> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_wireless_terminal_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Encodes `card` into canonical `MCP1` v1 bytes under `RS_MCP1_KEY_NETWORK_CARD`.
+pub fn rs_encode_network_card_mcp1(card: NetworkCard) -> Option<Vec<u8>> {
+    let buf: [u8; 24] = [0u8; 24]
+    wire.put_u32_le(mut buf, 0u64, WL_MAGIC_NC)
+    wire.put_u16_le(mut buf, 4u64, WL_PAYLOAD_VER)
+    buf[6u64] = if card.bound { 1u8 } else { 0u8 }
+    buf[7u64] = 0u8
+    wire.put_i32_le(mut buf, 8u64, card.dim)
+    wire.put_i32_le(mut buf, 12u64, card.x)
+    wire.put_i32_le(mut buf, 16u64, card.y)
+    wire.put_i32_le(mut buf, 20u64, card.z)
+    rs_mcp1_encode_single(RS_MCP1_KEY_NETWORK_CARD, buf)
+}
+
+/// Decodes a `NetworkCard` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_network_card_mcp1(raw: [u8]) -> Option<NetworkCard> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_NETWORK_CARD) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() != WL_NC_BYTES
+        || wire.get_u32_le(p, 0u64) != WL_MAGIC_NC
+        || wire.get_u16_le(p, 4u64) != WL_PAYLOAD_VER
+        || p[7u64] != 0u8
+    {
+        return .None
+    }
+    let b: u8 = p[6u64]
+    if (b & 0xFEu8) != 0u8 {
+        return .None
+    }
+    if b == 0u8 {
+        return .Some(NetworkCard.unbound())
+    }
+    .Some(NetworkCard {
+        dim: wire.get_i32_le(p, 8u64)
+        x: wire.get_i32_le(p, 12u64)
+        y: wire.get_i32_le(p, 16u64)
+        z: wire.get_i32_le(p, 20u64)
+        bound: true
+    })
+}
+
+/// Interns `card` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_network_card(mut tbl: component.ComponentInternTable, card: NetworkCard) -> Option<u32> {
+    let .Some(raw) = rs_encode_network_card_mcp1(card) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `NetworkCard` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_network_card(tbl: component.ComponentInternTable, meta_id: u32) -> Option<NetworkCard> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_network_card_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Per-stack `MCP1` component payload for a `StorageDisk` preserving its 128-bit UUID and tier.
+@derive(Copy, Eq)
+pub struct RsDiskRefComponent {
+    /// Canonical `RS_*_DISK_*` item ID.
+    pub disk_item_id: u32
+    /// Upper 64 bits of the persistent disk UUID.
+    pub uuid_hi: u64
+    /// Lower 64 bits of the persistent disk UUID.
+    pub uuid_lo: u64
+    /// Accepted resource domain bitmask (`storage.KIND_MASK_*`).
+    pub kind_mask: u8
+    /// Disk capacity (`storage.DISK_CREATIVE` for unbounded).
+    pub capacity: i64
+}
+
+/// Creates a `RsDiskRefComponent` referencing `disk` with item ID `disk_item_id`.
+pub fn RsDiskRefComponent.from_disk(disk: storage.StorageDisk, disk_item_id: u32) -> RsDiskRefComponent {
+    RsDiskRefComponent {
+        disk_item_id: disk_item_id
+        uuid_hi: disk.uuid_hi
+        uuid_lo: disk.uuid_lo
+        kind_mask: disk.kind_mask
+        capacity: disk.capacity
+    }
+}
+
+/// Encodes `dref` into canonical `MCP1` v1 bytes under `RS_MCP1_KEY_STORAGE_DISK`.
+pub fn rs_encode_disk_ref_mcp1(dref: RsDiskRefComponent) -> Option<Vec<u8>> {
+    if dref.disk_item_id == 0u32 || dref.kind_mask == 0u8 {
+        return .None
+    }
+    let buf: [u8; 40] = [0u8; 40]
+    wire.put_u32_le(mut buf, 0u64, WL_MAGIC_DISK)
+    wire.put_u16_le(mut buf, 4u64, WL_PAYLOAD_VER)
+    buf[6u64] = dref.kind_mask
+    buf[7u64] = 0u8
+    wire.put_u32_le(mut buf, 8u64, dref.disk_item_id)
+    wire.put_u32_le(mut buf, 12u64, 0u32)
+    wire.put_u64_le(mut buf, 16u64, dref.uuid_hi)
+    wire.put_u64_le(mut buf, 24u64, dref.uuid_lo)
+    wire.put_i64_le(mut buf, 32u64, dref.capacity)
+    rs_mcp1_encode_single(RS_MCP1_KEY_STORAGE_DISK, buf)
+}
+
+/// Decodes a `RsDiskRefComponent` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_disk_ref_mcp1(raw: [u8]) -> Option<RsDiskRefComponent> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_STORAGE_DISK) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() != WL_DISK_BYTES
+        || wire.get_u32_le(p, 0u64) != WL_MAGIC_DISK
+        || wire.get_u16_le(p, 4u64) != WL_PAYLOAD_VER
+        || p[7u64] != 0u8
+        || wire.get_u32_le(p, 12u64) != 0u32
+    {
+        return .None
+    }
+    let km: u8 = p[6u64]
+    let did: u32 = wire.get_u32_le(p, 8u64)
+    if did == 0u32 || km == 0u8 {
+        return .None
+    }
+    .Some(RsDiskRefComponent {
+        disk_item_id: did
+        uuid_hi: wire.get_u64_le(p, 16u64)
+        uuid_lo: wire.get_u64_le(p, 24u64)
+        kind_mask: km
+        capacity: wire.get_i64_le(p, 32u64)
+    })
+}
+
+/// Interns `dref` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_disk_ref(mut tbl: component.ComponentInternTable, dref: RsDiskRefComponent) -> Option<u32> {
+    let .Some(raw) = rs_encode_disk_ref_mcp1(dref) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `RsDiskRefComponent` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_disk_ref(tbl: component.ComponentInternTable, meta_id: u32) -> Option<RsDiskRefComponent> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_disk_ref_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Per-stack `MCP1` component payload for a `PortableGrid` or `CreativePortableGrid` item stack
+/// (battery energy, optional bound transmitter coordinate/dimension, and internal storage disk).
+@derive(Eq)
+pub struct RsPortableGridComponent {
+    /// Stored FE in the portable grid battery (`0..=capacity`).
+    pub energy: i64
+    /// Maximum battery FE capacity.
+    pub capacity: i64
+    /// When `true`, grid actions do not drain FE.
+    pub creative: bool
+    /// `true` when bound to a wireless transmitter/network anchor.
+    pub bound: bool
+    /// Dimension of the bound transmitter (`0` when unbound).
+    pub target_dim: i32
+    /// Block X coordinate of the bound transmitter.
+    pub target_x: i32
+    /// Block Y coordinate of the bound transmitter.
+    pub target_y: i32
+    /// Block Z coordinate of the bound transmitter.
+    pub target_z: i32
+    /// `true` when an internal `StorageDisk` is mounted inside the portable grid.
+    pub has_disk: bool
+    /// Canonical `RS_*_DISK_*` item ID of the internal disk (`0` when absent).
+    pub disk_item_id: u32
+    /// Upper 64 bits of the internal disk's persistent 128-bit UUID.
+    pub disk_uuid_hi: u64
+    /// Lower 64 bits of the internal disk's persistent 128-bit UUID.
+    pub disk_uuid_lo: u64
+    /// Resource domain bitmask of the internal disk.
+    pub disk_kind_mask: u8
+    /// Capacity of the internal disk.
+    pub disk_capacity: i64
+    /// Optional interned `meta_id` referencing the internal disk stack's own `MCP1` patch.
+    pub disk_meta_id: u32
+    /// Redstone control mode ordinal (`0..=2`).
+    pub redstone_mode: u8
+}
+
+/// Creates a fresh empty `RsPortableGridComponent`.
+pub fn RsPortableGridComponent.new(creative: bool) -> RsPortableGridComponent {
+    RsPortableGridComponent {
+        energy: if creative { RS_PORTABLE_GRID_CAPACITY } else { 0i64 }
+        capacity: RS_PORTABLE_GRID_CAPACITY
+        creative: creative
+        bound: false
+        target_dim: 0i32
+        target_x: 0i32
+        target_y: 0i32
+        target_z: 0i32
+        has_disk: false
+        disk_item_id: 0u32
+        disk_uuid_hi: 0u64
+        disk_uuid_lo: 0u64
+        disk_kind_mask: 0u8
+        disk_capacity: 0i64
+        disk_meta_id: 0u32
+        redstone_mode: 0u8
+    }
+}
+
+/// Captures a `RsPortableGridComponent` snapshot from live `RsPortableGridState`.
+pub fn RsPortableGridComponent.from_state(st: RsPortableGridState) -> RsPortableGridComponent {
+    let out: RsPortableGridComponent = RsPortableGridComponent.new(st.creative)
+    out.energy = st.energy
+    out.capacity = st.capacity
+    out.redstone_mode = redstone_mode_to_u8(st.redstone_mode)
+    if st.disk_mounted {
+        if st.disk is .Some(d) {
+            out.has_disk = true
+            out.disk_item_id = st.disk_item_id
+            out.disk_uuid_hi = d.uuid_hi
+            out.disk_uuid_lo = d.uuid_lo
+            out.disk_kind_mask = d.kind_mask
+            out.disk_capacity = d.capacity
+        }
+    }
+    out
+}
+
+/// Applies `comp` (energy, creative flag, redstone mode, and internal disk reference) onto `st`.
+pub fn RsPortableGridComponent.apply_to_state(comp: RsPortableGridComponent, mut st: RsPortableGridState) {
+    st.creative = comp.creative
+    st.capacity = if comp.capacity > 0i64 { comp.capacity } else { RS_PORTABLE_GRID_CAPACITY }
+    st.energy = if comp.energy < 0i64 {
+        0i64
+    } else if comp.energy > st.capacity {
+        st.capacity
+    } else {
+        comp.energy
+    }
+    if redstone_mode_from_u8(comp.redstone_mode) is .Some(rm) {
+        st.redstone_mode = rm
+    }
+    if comp.has_disk && comp.disk_item_id != 0u32 {
+        let already_same: bool = if st.disk_mounted && st.disk_item_id == comp.disk_item_id {
+            match st.disk {
+                .Some(cur) => cur.uuid_hi == comp.disk_uuid_hi && cur.uuid_lo == comp.disk_uuid_lo,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if !already_same {
+            if make_disk_for_id(comp.disk_item_id, comp.disk_uuid_hi, comp.disk_uuid_lo) is .Some(d) {
+                st.disk = .Some(move d)
+                st.disk_mounted = true
+                st.disk_item_id = comp.disk_item_id
+                st.disk_capacity = if comp.disk_capacity > 0i64 { comp.disk_capacity } else { disk_capacity_for_id(comp.disk_item_id) }
+                st.disk_used = 0i64
+            }
+        }
+    } else {
+        st.disk = .None
+        st.disk_mounted = false
+        st.disk_item_id = 0u32
+        st.disk_capacity = 0i64
+        st.disk_used = 0i64
+    }
+}
+
+/// Encodes `comp` into canonical `MCP1` v1 bytes (carrying `RS_MCP1_KEY_PORTABLE_GRID` and
+/// `component.KEY_ENERGY`).
+pub fn rs_encode_portable_grid_mcp1(comp: RsPortableGridComponent) -> Option<Vec<u8>> {
+    let buf: [u8; 76] = [0u8; 76]
+    wire.put_u32_le(mut buf, 0u64, WL_MAGIC_PG)
+    wire.put_u16_le(mut buf, 4u64, WL_PAYLOAD_VER)
+    buf[6u64] = (if comp.creative { 1u8 } else { 0u8 })
+        | (if comp.bound { 2u8 } else { 0u8 })
+        | (if comp.has_disk { 4u8 } else { 0u8 })
+    buf[7u64] = comp.redstone_mode
+    let energy: i64 = if comp.energy < 0i64 { 0i64 } else { comp.energy }
+    let cap: i64 = if comp.capacity < 0i64 { 0i64 } else { comp.capacity }
+    wire.put_i64_le(mut buf, 8u64, energy)
+    wire.put_i64_le(mut buf, 16u64, cap)
+    wire.put_i32_le(mut buf, 24u64, comp.target_dim)
+    wire.put_i32_le(mut buf, 28u64, comp.target_x)
+    wire.put_i32_le(mut buf, 32u64, comp.target_y)
+    wire.put_i32_le(mut buf, 36u64, comp.target_z)
+    wire.put_u32_le(mut buf, 40u64, comp.disk_item_id)
+    buf[44u64] = comp.disk_kind_mask
+    buf[45u64] = 0u8
+    buf[46u64] = 0u8
+    buf[47u64] = 0u8
+    wire.put_u64_le(mut buf, 48u64, comp.disk_uuid_hi)
+    wire.put_u64_le(mut buf, 56u64, comp.disk_uuid_lo)
+    wire.put_i64_le(mut buf, 64u64, comp.disk_capacity)
+    wire.put_u32_le(mut buf, 72u64, comp.disk_meta_id)
+    rs_mcp1_encode_with_energy(RS_MCP1_KEY_PORTABLE_GRID, buf, energy)
+}
+
+/// Decodes a `RsPortableGridComponent` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_portable_grid_mcp1(raw: [u8]) -> Option<RsPortableGridComponent> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_PORTABLE_GRID) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() != WL_PG_BYTES
+        || wire.get_u32_le(p, 0u64) != WL_MAGIC_PG
+        || wire.get_u16_le(p, 4u64) != WL_PAYLOAD_VER
+        || p[45u64] != 0u8
+        || p[46u64] != 0u8
+        || p[47u64] != 0u8
+    {
+        return .None
+    }
+    let flags: u8 = p[6u64]
+    if (flags & 0xF8u8) != 0u8 {
+        return .None
+    }
+    let energy: i64 = wire.get_i64_le(p, 8u64)
+    let cap: i64 = wire.get_i64_le(p, 16u64)
+    if energy < 0i64 || cap < 0i64 {
+        return .None
+    }
+    .Some(RsPortableGridComponent {
+        energy: energy
+        capacity: cap
+        creative: (flags & 1u8) != 0u8
+        bound: (flags & 2u8) != 0u8
+        target_dim: wire.get_i32_le(p, 24u64)
+        target_x: wire.get_i32_le(p, 28u64)
+        target_y: wire.get_i32_le(p, 32u64)
+        target_z: wire.get_i32_le(p, 36u64)
+        has_disk: (flags & 4u8) != 0u8
+        disk_item_id: wire.get_u32_le(p, 40u64)
+        disk_uuid_hi: wire.get_u64_le(p, 48u64)
+        disk_uuid_lo: wire.get_u64_le(p, 56u64)
+        disk_kind_mask: p[44u64]
+        disk_capacity: wire.get_i64_le(p, 64u64)
+        disk_meta_id: wire.get_u32_le(p, 72u64)
+        redstone_mode: p[7u64]
+    })
+}
+
+/// Interns `comp` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_portable_grid(
+    mut tbl: component.ComponentInternTable,
+    comp: RsPortableGridComponent,
+) -> Option<u32> {
+    let .Some(raw) = rs_encode_portable_grid_mcp1(comp) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `RsPortableGridComponent` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_portable_grid(
+    tbl: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<RsPortableGridComponent> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_portable_grid_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Interns an encoded `RsPatternSpec` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_pattern_spec(mut tbl: component.ComponentInternTable, spec: RsPatternSpec) -> Option<u32> {
+    let .Some(raw) = rs_encode_pattern_mcp1(spec) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `RsPatternSpec` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_pattern_spec(tbl: component.ComponentInternTable, meta_id: u32) -> Option<RsPatternSpec> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_pattern_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Encodes stored Controller FE into canonical `MCP1` v1 bytes under `component.KEY_ENERGY`.
+pub fn rs_encode_controller_energy_mcp1(energy: i64) -> Option<Vec<u8>> {
+    let clamped: i64 = if energy < 0i64 { 0i64 } else { energy }
+    let ebytes: Vec<u8> = component.encode_energy_i64(clamped)
+    rs_mcp1_encode_single(component.KEY_ENERGY, ebytes.view_of())
+}
+
+/// Decodes stored Controller FE from canonical `MCP1` v1 bytes `raw` (`component.KEY_ENERGY`).
+pub fn rs_decode_controller_energy_mcp1(raw: [u8]) -> Option<i64> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, component.KEY_ENERGY) else {
+        return .None
+    }
+    component.decode_energy_i64(pv.view_of())
+}
+
+/// Interns Controller FE (`energy > 0`) into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_controller_energy(mut tbl: component.ComponentInternTable, energy: i64) -> Option<u32> {
+    let .Some(raw) = rs_encode_controller_energy_mcp1(energy) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes Controller FE stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_controller_energy(tbl: component.ComponentInternTable, meta_id: u32) -> Option<i64> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_controller_energy_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Encoded pattern reference preserved inside a Wrench-dismantled `Crafter` block item.
+@derive(Copy, Eq)
+pub struct RsPatternRefEntry {
+    /// Crafter slot index (`0..=8`).
+    pub slot: u8
+    /// Indexed recipe identifier (`0` if manual/unset).
+    pub recipe_id: u32
+    /// Interned `MCP1` `meta_id` for the encoded `RsPatternSpec` (`0` if unset).
+    pub meta_id: u32
+}
+
+/// Full preserved payload stored in a Wrench-dismantled RS2 block item's canonical `MCP1` `meta_id`.
+@derive(Eq)
+pub struct RsDismantledBlockData {
+    /// Dismantled node family.
+    pub kind: RsNodeKind
+    /// Preserved Controller FE (`0` for non-controllers).
+    pub stored_energy: i64
+    /// Preserved `SecurityManager` fallback card permission mask (`0` when none).
+    pub fallback_mask: u8
+    /// Installed upgrade set preserved from the dismantled node.
+    pub upgrades: UpgradeSet
+    /// Preserved persistent disk UUIDs and tiers (from `DiskDrive`, `DiskInterface`, `StorageBlock`).
+    pub disks: Vec<RsDiskRefComponent>
+    /// Preserved encoded pattern slot references (from `Crafter`).
+    pub patterns: Vec<RsPatternRefEntry>
+    /// Preserved per-player `SecurityCard`s (from `SecurityManager`).
+    pub security_cards: Vec<SecurityCard>
+}
+
+/// Creates an empty `RsDismantledBlockData` for `kind`.
+pub fn RsDismantledBlockData.new(kind: RsNodeKind) -> RsDismantledBlockData {
+    RsDismantledBlockData {
+        kind: kind
+        stored_energy: 0i64
+        fallback_mask: 0u8
+        upgrades: UpgradeSet.empty()
+        disks: Vec.new<RsDiskRefComponent>()
+        patterns: Vec.new<RsPatternRefEntry>()
+        security_cards: Vec.new<SecurityCard>()
+    }
+}
+
+/// Encodes `data` into canonical `MCP1` v1 bytes under `RS_MCP1_KEY_DISMANTLED_BLOCK`
+/// (plus `component.KEY_ENERGY` when `data.stored_energy > 0`).
+pub fn rs_encode_dismantled_block_mcp1(data: RsDismantledBlockData) -> Option<Vec<u8>> {
+    let dn: u64 = if data.disks.len() > WL_DISM_MAX_DISKS { WL_DISM_MAX_DISKS } else { data.disks.len() }
+    let pn: u64 = if data.patterns.len() > WL_DISM_MAX_PATTERNS { WL_DISM_MAX_PATTERNS } else { data.patterns.len() }
+    let cn: u64 = if data.security_cards.len() > WL_DISM_MAX_CARDS { WL_DISM_MAX_CARDS } else { data.security_cards.len() }
+    let total: u64 = WL_DISM_HDR_BYTES + dn * WL_DISM_DISK_BYTES + pn * WL_DISM_PAT_BYTES + cn * WL_DISM_CARD_BYTES
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, WL_MAGIC_DISM)
+    wire.put_u16_le(mut out.view_of_mut(), 4u64, WL_PAYLOAD_VER)
+    out[6u64] = node_kind_to_u8(data.kind)
+    out[7u64] = data.fallback_mask & PERM_ALL
+    let energy: i64 = if data.stored_energy < 0i64 { 0i64 } else { data.stored_energy }
+    wire.put_i64_le(mut out.view_of_mut(), 8u64, energy)
+    out[16u64] = dn.to_u8()
+    out[17u64] = pn.to_u8()
+    out[18u64] = cn.to_u8()
+    out[19u64] = 0u8
+    out[20u64] = data.upgrades.speed
+    out[21u64] = data.upgrades.range
+    out[22u64] = data.upgrades.fortune
+    out[23u64] = (if data.upgrades.stack { 1u8 } else { 0u8 })
+        | (if data.upgrades.regulator { 2u8 } else { 0u8 })
+        | (if data.upgrades.autocraft { 4u8 } else { 0u8 })
+        | (if data.upgrades.creative_range { 8u8 } else { 0u8 })
+        | (if data.upgrades.silk { 16u8 } else { 0u8 })
+    let pos: u64 = WL_DISM_HDR_BYTES
+    let i: u64 = 0u64
+    while i < dn {
+        let d: RsDiskRefComponent = data.disks[i]
+        wire.put_u32_le(mut out.view_of_mut(), pos, d.disk_item_id)
+        out[pos + 4u64] = d.kind_mask
+        wire.put_u64_le(mut out.view_of_mut(), pos + 8u64, d.uuid_hi)
+        wire.put_u64_le(mut out.view_of_mut(), pos + 16u64, d.uuid_lo)
+        wire.put_i64_le(mut out.view_of_mut(), pos + 24u64, d.capacity)
+        pos += WL_DISM_DISK_BYTES
+        i += 1u64
+    }
+    i = 0u64
+    while i < pn {
+        let pe: RsPatternRefEntry = data.patterns[i]
+        out[pos] = pe.slot
+        wire.put_u32_le(mut out.view_of_mut(), pos + 4u64, pe.recipe_id)
+        wire.put_u32_le(mut out.view_of_mut(), pos + 8u64, pe.meta_id)
+        pos += WL_DISM_PAT_BYTES
+        i += 1u64
+    }
+    i = 0u64
+    while i < cn {
+        let sc: SecurityCard = data.security_cards[i]
+        out[pos] = sc.perm_mask & PERM_ALL
+        wire.put_u64_le(mut out.view_of_mut(), pos + 4u64, sc.uuid_hi)
+        wire.put_u64_le(mut out.view_of_mut(), pos + 12u64, sc.uuid_lo)
+        pos += WL_DISM_CARD_BYTES
+        i += 1u64
+    }
+    if energy > 0i64 {
+        rs_mcp1_encode_with_energy(RS_MCP1_KEY_DISMANTLED_BLOCK, out.view_of(), energy)
+    } else {
+        rs_mcp1_encode_single(RS_MCP1_KEY_DISMANTLED_BLOCK, out.view_of())
+    }
+}
+
+/// Decodes a `RsDismantledBlockData` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_dismantled_block_mcp1(raw: [u8]) -> Option<RsDismantledBlockData> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_DISMANTLED_BLOCK) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() < WL_DISM_HDR_BYTES
+        || wire.get_u32_le(p, 0u64) != WL_MAGIC_DISM
+        || wire.get_u16_le(p, 4u64) != WL_PAYLOAD_VER
+        || p[19u64] != 0u8
+    {
+        return .None
+    }
+    let .Some(kind) = node_kind_from_u8(p[6u64]) else {
+        return .None
+    }
+    let dn: u64 = p[16u64].to_u64()
+    let pn: u64 = p[17u64].to_u64()
+    let cn: u64 = p[18u64].to_u64()
+    if dn > WL_DISM_MAX_DISKS || pn > WL_DISM_MAX_PATTERNS || cn > WL_DISM_MAX_CARDS {
+        return .None
+    }
+    let need: u64 = WL_DISM_HDR_BYTES + dn * WL_DISM_DISK_BYTES + pn * WL_DISM_PAT_BYTES + cn * WL_DISM_CARD_BYTES
+    if p.len() != need {
+        return .None
+    }
+    let energy: i64 = wire.get_i64_le(p, 8u64)
+    if energy < 0i64 {
+        return .None
+    }
+    let uflags: u8 = p[23u64]
+    if (uflags & 0xE0u8) != 0u8 {
+        return .None
+    }
+    let up: UpgradeSet = UpgradeSet.empty()
+    up.speed = p[20u64]
+    up.range = p[21u64]
+    up.fortune = p[22u64]
+    up.stack = (uflags & 1u8) != 0u8
+    up.regulator = (uflags & 2u8) != 0u8
+    up.autocraft = (uflags & 4u8) != 0u8
+    up.creative_range = (uflags & 8u8) != 0u8
+    up.silk = (uflags & 16u8) != 0u8
+
+    let disks: Vec<RsDiskRefComponent> = Vec.with_capacity<RsDiskRefComponent>(dn)
+    let pos: u64 = WL_DISM_HDR_BYTES
+    let i: u64 = 0u64
+    while i < dn {
+        disks.push(RsDiskRefComponent {
+            disk_item_id: wire.get_u32_le(p, pos)
+            kind_mask: p[pos + 4u64]
+            uuid_hi: wire.get_u64_le(p, pos + 8u64)
+            uuid_lo: wire.get_u64_le(p, pos + 16u64)
+            capacity: wire.get_i64_le(p, pos + 24u64)
+        })
+        pos += WL_DISM_DISK_BYTES
+        i += 1u64
+    }
+    let pats: Vec<RsPatternRefEntry> = Vec.with_capacity<RsPatternRefEntry>(pn)
+    i = 0u64
+    while i < pn {
+        let sl: u8 = p[pos]
+        if sl >= 9u8 {
+            return .None
+        }
+        pats.push(RsPatternRefEntry {
+            slot: sl
+            recipe_id: wire.get_u32_le(p, pos + 4u64)
+            meta_id: wire.get_u32_le(p, pos + 8u64)
+        })
+        pos += WL_DISM_PAT_BYTES
+        i += 1u64
+    }
+    let cards: Vec<SecurityCard> = Vec.with_capacity<SecurityCard>(cn)
+    i = 0u64
+    while i < cn {
+        cards.push(SecurityCard {
+            uuid_hi: wire.get_u64_le(p, pos + 4u64)
+            uuid_lo: wire.get_u64_le(p, pos + 12u64)
+            perm_mask: p[pos] & PERM_ALL
+        })
+        pos += WL_DISM_CARD_BYTES
+        i += 1u64
+    }
+    .Some(RsDismantledBlockData {
+        kind: kind
+        stored_energy: energy
+        fallback_mask: p[7u64] & PERM_ALL
+        upgrades: up
+        disks: move disks
+        patterns: move pats
+        security_cards: move cards
+    })
+}
+
+/// Interns `data` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_dismantled_block(
+    mut tbl: component.ComponentInternTable,
+    data: RsDismantledBlockData,
+) -> Option<u32> {
+    let .Some(raw) = rs_encode_dismantled_block_mcp1(data) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `RsDismantledBlockData` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_dismantled_block(
+    tbl: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<RsDismantledBlockData> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_dismantled_block_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Result returned by per-stack `rs_handle_handheld_action_with_meta`, pairing the standard
+/// `RsHookItemActionResult` with the updated canonical `MCP1` `meta_id` for the held stack.
+@derive(Copy, Eq)
+pub struct RsHandheldMetaActionResult {
+    /// Standard `HOOK_ITEM_ACTION` dispatch outcome.
+    pub base: RsHookItemActionResult
+    /// Updated canonical `MCP1` `meta_id` for the held item stack (`0` when plain/cleared).
+    pub new_meta_id: u32
+    /// `true` when the held stack's `meta_id` changed and should be written back to the slot.
+    pub meta_changed: bool
+}
+
+/// Extended handheld item-hash matcher covering wireless terminals, `NetworkCard`,
+/// `ConfigurationCard`, `SecurityCard`, `FallbackSecurityCard`, and `Pattern`.
+pub fn rs_match_handheld_item_id_meta(item_hash: u64) -> Option<u32> {
+    if rs_match_handheld_item_id(item_hash) is .Some(id) {
+        return .Some(id)
+    }
+    if item_hash == rs_canonical_item_key(RS_FALLBACK_SECURITY_CARD).id_hash {
+        return .Some(RS_FALLBACK_SECURITY_CARD)
+    }
+    if item_hash == rs_canonical_item_key(RS_PATTERN).id_hash {
+        return .Some(RS_PATTERN)
+    }
+    .None
+}
+
+/// Dispatches a `HOOK_ITEM_ACTION` `HostFrame` using per-stack canonical `MCP1` state interned
+/// inside `components` at `stack_meta_id` (instead of a single global `RsHandheldActionState`).
+/// Releases `stack_meta_id` when replaced with a different interned `meta_id`.
+pub fn rs_handle_handheld_action_with_meta(
+    mut frame: [u8],
+    mut pool: RsNodePool,
+    mut p2: Phase2State,
+    mut components: component.ComponentInternTable,
+    stack_meta_id: u32,
+    actor_hi: u64,
+    actor_lo: u64,
+    network_active: bool,
+) -> RsHandheldMetaActionResult {
+    let pass: RsHandheldMetaActionResult = RsHandheldMetaActionResult {
+        base: RsHookItemActionResult {
+            handled: false
+            action_res: RS_ACTION_RES_PASS
+            item_id: 0u32
+            opened_screen_id: 0u32
+        }
+        new_meta_id: stack_meta_id
+        meta_changed: false
+    }
+    let .Some(ctx) = rs_read_item_action_mailbox(frame) else {
+        return pass
+    }
+    let .Some(item_id) = rs_match_handheld_item_id_meta(ctx.item_hash) else {
+        return pass
+    }
+    if item_id == RS_PATTERN {
+        if ctx.sneaking && !ctx.has_target_block && stack_meta_id != component.META_ID_EMPTY {
+            let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
+            let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
+            return RsHandheldMetaActionResult {
+                base: RsHookItemActionResult {
+                    handled: true
+                    action_res: RS_ACTION_RES_SUCCESS
+                    item_id: RS_PATTERN
+                    opened_screen_id: 0u32
+                }
+                new_meta_id: component.META_ID_EMPTY
+                meta_changed: true
+            }
+        }
+        return pass
+    }
+    if item_id == RS_FALLBACK_SECURITY_CARD {
+        let fb: FallbackSecurityCard = rs_lookup_fallback_security_card(components, stack_meta_id)
+            ?? FallbackSecurityCard.new(PERM_NONE)
+        if ctx.sneaking && ctx.has_target_block {
+            if !has_network_perm(p2.security_managers.view_of(), actor_hi, actor_lo, PERM_SECURITY) {
+                let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_DENIED)
+                return RsHandheldMetaActionResult {
+                    base: RsHookItemActionResult {
+                        handled: true
+                        action_res: RS_ACTION_RES_DENIED
+                        item_id: RS_FALLBACK_SECURITY_CARD
+                        opened_screen_id: 0u32
+                    }
+                    new_meta_id: stack_meta_id
+                    meta_changed: false
+                }
+            }
+            if RsNodePool.find_at(pool, ctx.target_dim, ctx.tx, ctx.ty, ctx.tz) is .Some(nid) {
+                let nu: u64 = nid.to_u64()
+                if nu < pool.kinds.len() && pool.alive[nu] && pool.kinds[nu] == RsNodeKind.SecurityManager {
+                    let pi: u64 = pool.payload_idx[nu].to_u64()
+                    if pi < p2.security_managers.len() {
+                        SecurityManager.apply_fallback_card(mut p2.security_managers[pi], .Some(fb))
+                        let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
+                        return RsHandheldMetaActionResult {
+                            base: RsHookItemActionResult {
+                                handled: true
+                                action_res: RS_ACTION_RES_SUCCESS
+                                item_id: RS_FALLBACK_SECURITY_CARD
+                                opened_screen_id: 0u32
+                            }
+                            new_meta_id: stack_meta_id
+                            meta_changed: false
+                        }
+                    }
+                }
+            }
+        }
+        if ctx.sneaking && !ctx.has_target_block && fb.perm_mask != PERM_NONE {
+            let next_fb: FallbackSecurityCard = FallbackSecurityCard.new(PERM_NONE)
+            let next_id: u32 = rs_intern_fallback_security_card(mut components, next_fb) ?? component.META_ID_EMPTY
+            if stack_meta_id != component.META_ID_EMPTY && next_id != stack_meta_id {
+                let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
+            }
+            let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
+            return RsHandheldMetaActionResult {
+                base: RsHookItemActionResult {
+                    handled: true
+                    action_res: RS_ACTION_RES_SUCCESS
+                    item_id: RS_FALLBACK_SECURITY_CARD
+                    opened_screen_id: 0u32
+                }
+                new_meta_id: next_id
+                meta_changed: next_id != stack_meta_id
+            }
+        }
+        return RsHandheldMetaActionResult {
+            base: RsHookItemActionResult {
+                handled: true
+                action_res: RS_ACTION_RES_PASS
+                item_id: RS_FALLBACK_SECURITY_CARD
+                opened_screen_id: 0u32
+            }
+            new_meta_id: stack_meta_id
+            meta_changed: false
+        }
+    }
+
+    let default_term: WirelessTerminal = WirelessTerminal.from_item_id(item_id) ?? WirelessTerminal.new(.Grid, false)
+    let held: RsHandheldActionState = RsHandheldActionState {
+        terminal: rs_lookup_wireless_terminal(components, stack_meta_id) ?? default_term
+        network_card: rs_lookup_network_card(components, stack_meta_id) ?? NetworkCard.unbound()
+        config_card: rs_lookup_config_card(components, stack_meta_id) ?? ConfigurationCard.empty()
+        security_card: rs_lookup_security_card(components, stack_meta_id) ?? SecurityCard.unbound()
+    }
+    let base: RsHookItemActionResult = rs_handle_hook_item_action(
+        mut frame,
+        mut pool,
+        mut p2,
+        actor_hi,
+        actor_lo,
+        network_active,
+        mut held,
+    )
+    if base.action_res != RS_ACTION_RES_SUCCESS {
+        return RsHandheldMetaActionResult {
+            base: base
+            new_meta_id: stack_meta_id
+            meta_changed: false
+        }
+    }
+    let next_opt: Option<u32> = if item_id == RS_NETWORK_CARD {
+        rs_intern_network_card(mut components, held.network_card)
+    } else if item_id == RS_CONFIGURATION_CARD {
+        rs_intern_config_card(mut components, held.config_card)
+    } else if item_id == RS_SECURITY_CARD {
+        rs_intern_security_card(mut components, held.security_card)
+    } else {
+        rs_intern_wireless_terminal(mut components, held.terminal)
+    }
+    let next_id: u32 = next_opt ?? stack_meta_id
+    let changed: bool = next_id != stack_meta_id
+    if changed && stack_meta_id != component.META_ID_EMPTY {
+        let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
+    }
+    RsHandheldMetaActionResult {
+        base: base
+        new_meta_id: next_id
+        meta_changed: changed
+    }
+}

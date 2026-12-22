@@ -1029,3 +1029,365 @@ pub fn handle_configuration_card_config_action(
     }
     ConfigurationCard.paste_into(card, mut target_cfg)
 }
+
+// ---------------------------------------------------------------------------
+// Fallback Security Card & Canonical Per-Stack `MCP1` Card Codecs
+// ---------------------------------------------------------------------------
+
+/// Handheld or installed `FallbackSecurityCard` specifying the permission mask granted to
+/// non-owner players without a dedicated `SecurityCard`.
+@derive(Copy, Eq)
+pub struct FallbackSecurityCard {
+    /// Permission bitmask (bits `0..5`, masked to `PERM_ALL`).
+    pub perm_mask: u8
+}
+
+/// Creates a `FallbackSecurityCard` with `perm_mask` masked to `PERM_ALL`.
+pub fn FallbackSecurityCard.new(perm_mask: u8) -> FallbackSecurityCard {
+    FallbackSecurityCard { perm_mask: perm_mask & PERM_ALL }
+}
+
+/// Installs or removes a `FallbackSecurityCard` on `mgr` (removing resets `default_mask` to
+/// `PERM_NONE`).
+pub fn SecurityManager.apply_fallback_card(mut mgr: SecurityManager, card: Option<FallbackSecurityCard>) {
+    match card {
+        .Some(c) => mgr.default_mask = c.perm_mask & PERM_ALL,
+        .None => mgr.default_mask = PERM_NONE,
+    }
+}
+
+/// Returns a `FallbackSecurityCard` snapshot of `mgr.default_mask`.
+pub fn SecurityManager.fallback_card(mgr: SecurityManager) -> FallbackSecurityCard {
+    FallbackSecurityCard.new(mgr.default_mask)
+}
+
+/// Computes the effective permission bitmask across the subset of active `SecurityManager`
+/// entries selected by `indices` (out-of-range indices are ignored). Zero heap allocations.
+pub fn effective_network_perms_for_indices(
+    managers: [SecurityManager],
+    indices: [u64],
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> u8 {
+    let mask: u8 = PERM_ALL
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let idx: u64 = indices[i]
+        if idx < managers.len() && managers[idx].active {
+            mask = mask & effective_perms(managers[idx], uuid_hi, uuid_lo)
+            if mask == PERM_NONE {
+                return PERM_NONE
+            }
+        }
+        i += 1u64
+    }
+    mask & PERM_ALL
+}
+
+/// Returns `true` when `(uuid_hi, uuid_lo)` holds every requested bit in `bit` across all
+/// active `SecurityManager` entries indexed by `indices`. Zero heap allocations.
+pub fn has_network_perm_for_indices(
+    managers: [SecurityManager],
+    indices: [u64],
+    uuid_hi: u64,
+    uuid_lo: u64,
+    bit: u8,
+) -> bool {
+    let req: u8 = bit & PERM_ALL
+    if req == PERM_NONE {
+        return true
+    }
+    (effective_network_perms_for_indices(managers, indices, uuid_hi, uuid_lo) & req) == req
+}
+
+/// Canonical `MCP1` component patch key for a per-stack `SecurityCard`.
+pub const RS_MCP1_KEY_SECURITY_CARD: str = "marrow:rs_security_card"
+
+/// Canonical `MCP1` component patch key for a per-stack `FallbackSecurityCard`.
+pub const RS_MCP1_KEY_FALLBACK_SECURITY_CARD: str = "marrow:rs_fallback_security_card"
+
+/// Canonical `MCP1` component patch key for a per-stack `ConfigurationCard`.
+pub const RS_MCP1_KEY_CONFIG_CARD: str = "marrow:rs_configuration_card"
+
+priv const SEC_MAGIC_SC: u32 = 0x3143_5352u32
+priv const SEC_MAGIC_FB: u32 = 0x3146_5352u32
+priv const SEC_MAGIC_CC: u32 = 0x3143_4352u32
+priv const SEC_PAYLOAD_VER: u16 = 1u16
+priv const SEC_SC_BYTES: u64 = 24u64
+priv const SEC_FB_BYTES: u64 = 8u64
+priv const SEC_CC_HDR_BYTES: u64 = 36u64
+
+priv fn sec_copy_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Encodes a single `(key, payload)` entry into canonical `MCP1` v1 bytes validated by
+/// `component.encode_patch_checked`.
+pub fn rs_mcp1_encode_single(key: str, payload: [u8]) -> Option<Vec<u8>> {
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, key, payload)
+    component.encode_patch_checked(patch)
+}
+
+/// Encodes `(key, payload)` plus a companion `marrow:energy` entry into canonical `MCP1` v1 bytes.
+pub fn rs_mcp1_encode_with_energy(key: str, payload: [u8], energy: i64) -> Option<Vec<u8>> {
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, key, payload)
+    let ebytes: Vec<u8> = component.encode_energy_i64(if energy < 0i64 { 0i64 } else { energy })
+    component.ComponentPatch.set_key(mut patch, component.KEY_ENERGY, ebytes.view_of())
+    component.encode_patch_checked(patch)
+}
+
+/// Strictly validates canonical `MCP1` v1 bytes `raw` and extracts the owned payload stored
+/// under `key`, returning `.None` if `raw` is invalid or `key` is absent/removed.
+pub fn rs_mcp1_decode_key(raw: [u8], key: str) -> Option<Vec<u8>> {
+    if !component.is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    match component.ComponentPatch.get_payload(patch, key) {
+        .Some(slice) => .Some(sec_copy_slice(slice)),
+        .None => .None,
+    }
+}
+
+/// Encodes `card` into canonical `MCP1` v1 bytes under `RS_MCP1_KEY_SECURITY_CARD`.
+pub fn rs_encode_security_card_mcp1(card: SecurityCard) -> Option<Vec<u8>> {
+    let buf: [u8; 24] = [0u8; 24]
+    wire.put_u32_le(mut buf, 0u64, SEC_MAGIC_SC)
+    wire.put_u16_le(mut buf, 4u64, SEC_PAYLOAD_VER)
+    buf[6u64] = if SecurityCard.is_bound(card) { 1u8 } else { 0u8 }
+    buf[7u64] = card.perm_mask & PERM_ALL
+    wire.put_u64_le(mut buf, 8u64, card.uuid_hi)
+    wire.put_u64_le(mut buf, 16u64, card.uuid_lo)
+    rs_mcp1_encode_single(RS_MCP1_KEY_SECURITY_CARD, buf)
+}
+
+/// Decodes a `SecurityCard` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_security_card_mcp1(raw: [u8]) -> Option<SecurityCard> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_SECURITY_CARD) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() != SEC_SC_BYTES
+        || wire.get_u32_le(p, 0u64) != SEC_MAGIC_SC
+        || wire.get_u16_le(p, 4u64) != SEC_PAYLOAD_VER
+    {
+        return .None
+    }
+    let flags: u8 = p[6u64]
+    if (flags & 0xFEu8) != 0u8 {
+        return .None
+    }
+    let mask: u8 = p[7u64] & PERM_ALL
+    let hi: u64 = wire.get_u64_le(p, 8u64)
+    let lo: u64 = wire.get_u64_le(p, 16u64)
+    if (flags & 1u8) == 0u8 {
+        return .Some(SecurityCard { uuid_hi: 0u64, uuid_lo: 0u64, perm_mask: mask })
+    }
+    .Some(SecurityCard { uuid_hi: hi, uuid_lo: lo, perm_mask: mask })
+}
+
+/// Interns `card` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_security_card(mut tbl: component.ComponentInternTable, card: SecurityCard) -> Option<u32> {
+    let .Some(raw) = rs_encode_security_card_mcp1(card) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `SecurityCard` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_security_card(tbl: component.ComponentInternTable, meta_id: u32) -> Option<SecurityCard> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_security_card_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Encodes `card` into canonical `MCP1` v1 bytes under `RS_MCP1_KEY_FALLBACK_SECURITY_CARD`.
+pub fn rs_encode_fallback_security_card_mcp1(card: FallbackSecurityCard) -> Option<Vec<u8>> {
+    let buf: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut buf, 0u64, SEC_MAGIC_FB)
+    wire.put_u16_le(mut buf, 4u64, SEC_PAYLOAD_VER)
+    buf[6u64] = card.perm_mask & PERM_ALL
+    buf[7u64] = 0u8
+    rs_mcp1_encode_single(RS_MCP1_KEY_FALLBACK_SECURITY_CARD, buf)
+}
+
+/// Decodes a `FallbackSecurityCard` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_fallback_security_card_mcp1(raw: [u8]) -> Option<FallbackSecurityCard> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_FALLBACK_SECURITY_CARD) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() != SEC_FB_BYTES
+        || wire.get_u32_le(p, 0u64) != SEC_MAGIC_FB
+        || wire.get_u16_le(p, 4u64) != SEC_PAYLOAD_VER
+        || p[7u64] != 0u8
+    {
+        return .None
+    }
+    .Some(FallbackSecurityCard.new(p[6u64]))
+}
+
+/// Interns `card` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_fallback_security_card(
+    mut tbl: component.ComponentInternTable,
+    card: FallbackSecurityCard,
+) -> Option<u32> {
+    let .Some(raw) = rs_encode_fallback_security_card_mcp1(card) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `FallbackSecurityCard` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_fallback_security_card(
+    tbl: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<FallbackSecurityCard> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_fallback_security_card_mcp1(raw),
+        .None => .None,
+    }
+}
+
+/// Encodes `card` into canonical `MCP1` v1 bytes under `RS_MCP1_KEY_CONFIG_CARD`.
+pub fn rs_encode_config_card_mcp1(card: ConfigurationCard) -> Option<Vec<u8>> {
+    let fc: u64 = if card.snapshot.filter_count.to_u64() > CONFIG_CARD_MAX_FILTERS {
+        CONFIG_CARD_MAX_FILTERS
+    } else {
+        card.snapshot.filter_count.to_u64()
+    }
+    let total: u64 = SEC_CC_HDR_BYTES + fc * 8u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let s: RsDeviceConfig = card.snapshot
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, SEC_MAGIC_CC)
+    wire.put_u16_le(mut out.view_of_mut(), 4u64, SEC_PAYLOAD_VER)
+    out[6u64] = if card.has_config { 1u8 } else { 0u8 }
+    out[7u64] = 0u8
+    wire.put_u32_le(mut out.view_of_mut(), 8u64, card.field_mask)
+    out[12u64] = node_kind_to_u8(s.kind)
+    out[13u64] = redstone_mode_to_u8(s.redstone_mode)
+    let bflags: u8 = (if s.whitelist { 1u8 } else { 0u8 })
+        | (if s.exact_mode { 2u8 } else { 0u8 })
+        | (if s.inverted { 4u8 } else { 0u8 })
+        | (if s.drop_or_pickup { 8u8 } else { 0u8 })
+        | (if s.visible_in_manager { 16u8 } else { 0u8 })
+    out[14u64] = bflags
+    out[15u64] = s.domain_mask
+    wire.put_i32_le(mut out.view_of_mut(), 16u64, rs_clamp_priority(s.priority))
+    out[20u64] = rs_normalize_access_mode(s.access_mode)
+    out[21u64] = s.device_mode
+    out[22u64] = s.scheduling_mode
+    out[23u64] = s.relay_pass_mask & RS_RELAY_PASS_ALL_EXT
+    out[24u64] = s.crafter_lock_mode
+    out[25u64] = fc.to_u8()
+    out[26u64] = 0u8
+    out[27u64] = 0u8
+    wire.put_i64_le(mut out.view_of_mut(), 28u64, s.threshold)
+    let i: u64 = 0u64
+    while i < fc {
+        wire.put_u64_le(mut out.view_of_mut(), SEC_CC_HDR_BYTES + i * 8u64, s.filters[i].bits)
+        i += 1u64
+    }
+    rs_mcp1_encode_single(RS_MCP1_KEY_CONFIG_CARD, out.view_of())
+}
+
+/// Decodes a `ConfigurationCard` from canonical `MCP1` v1 bytes `raw`, or `.None` if invalid.
+pub fn rs_decode_config_card_mcp1(raw: [u8]) -> Option<ConfigurationCard> {
+    let .Some(pv) = rs_mcp1_decode_key(raw, RS_MCP1_KEY_CONFIG_CARD) else {
+        return .None
+    }
+    let p: [u8] = pv.view_of()
+    if p.len() < SEC_CC_HDR_BYTES
+        || wire.get_u32_le(p, 0u64) != SEC_MAGIC_CC
+        || wire.get_u16_le(p, 4u64) != SEC_PAYLOAD_VER
+        || p[7u64] != 0u8
+        || p[26u64] != 0u8
+        || p[27u64] != 0u8
+    {
+        return .None
+    }
+    let has_raw: u8 = p[6u64]
+    if (has_raw & 0xFEu8) != 0u8 {
+        return .None
+    }
+    let fc: u64 = p[25u64].to_u64()
+    if fc > CONFIG_CARD_MAX_FILTERS || p.len() != SEC_CC_HDR_BYTES + fc * 8u64 {
+        return .None
+    }
+    let .Some(kind) = node_kind_from_u8(p[12u64]) else {
+        return .None
+    }
+    let .Some(rmode) = redstone_mode_from_u8(p[13u64]) else {
+        return .None
+    }
+    let bflags: u8 = p[14u64]
+    if (bflags & 0xE0u8) != 0u8 {
+        return .None
+    }
+    let filters: [resource.ResourceKey; 18] = [resource.key_empty(); 18]
+    let i: u64 = 0u64
+    while i < fc {
+        filters[i] = resource.key_from_bits(wire.get_u64_le(p, SEC_CC_HDR_BYTES + i * 8u64))
+        i += 1u64
+    }
+    let snap: RsDeviceConfig = RsDeviceConfig {
+        kind: kind
+        redstone_mode: rmode
+        whitelist: (bflags & 1u8) != 0u8
+        exact_mode: (bflags & 2u8) != 0u8
+        domain_mask: p[15u64]
+        priority: rs_clamp_priority(wire.get_i32_le(p, 16u64))
+        access_mode: rs_normalize_access_mode(p[20u64])
+        device_mode: p[21u64]
+        scheduling_mode: p[22u64]
+        threshold: wire.get_i64_le(p, 28u64)
+        inverted: (bflags & 4u8) != 0u8
+        relay_pass_mask: p[23u64] & RS_RELAY_PASS_ALL_EXT
+        drop_or_pickup: (bflags & 8u8) != 0u8
+        crafter_lock_mode: p[24u64]
+        visible_in_manager: (bflags & 16u8) != 0u8
+        filter_count: fc.to_u8()
+        filters: filters
+    }
+    .Some(ConfigurationCard {
+        has_config: has_raw == 1u8
+        field_mask: wire.get_u32_le(p, 8u64)
+        snapshot: move snap
+    })
+}
+
+/// Interns `card` into `tbl` and returns its canonical `meta_id`.
+pub fn rs_intern_config_card(mut tbl: component.ComponentInternTable, card: ConfigurationCard) -> Option<u32> {
+    let .Some(raw) = rs_encode_config_card_mcp1(card) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, raw.view_of())
+}
+
+/// Looks up and decodes the `ConfigurationCard` stored at `meta_id` inside `tbl`.
+pub fn rs_lookup_config_card(tbl: component.ComponentInternTable, meta_id: u32) -> Option<ConfigurationCard> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    match component.ComponentInternTable.lookup_by_id(tbl, meta_id) {
+        .Some(raw) => rs_decode_config_card_mcp1(raw),
+        .None => .None,
+    }
+}

@@ -2152,6 +2152,23 @@ pub struct EioPlayerDarkSteelEntry {
     pub toggle: DarkSteelToggleState
 }
 
+/// Persisted `3x3` ghost recipe pattern and preview output for a placed `Crafter` block.
+@derive(Eq)
+pub struct EioCrafterPatternEntry {
+    /// Dimension identifier of the `Crafter`.
+    pub dim: i32
+    /// Bit-packed block coordinate (`graph.pack_pos`).
+    pub packed_pos: u64
+    /// `3x3` ghost template entries `(item_hash, meta_id)` matching `CRAFTER_SLOT_GHOST_START..+9`.
+    pub pattern: [(u64, u32); 9]
+    /// Ghost preview output item hash (`0` when unset).
+    pub preview_key: u64
+    /// Ghost preview output stack count.
+    pub preview_count: i32
+    /// Ghost preview output `MCP1` `meta_id`.
+    pub preview_meta: u32
+}
+
 /// Unified interactive screen and item-action controller covering all 26 Ender IO screens (`0..=25`).
 ///
 /// Pairs `EioScreenHost` (`0..=11`, rendered via `on_hud_2d_host` into `ui.UiContext`) with the
@@ -2197,6 +2214,12 @@ pub struct EioLiveScreenHost {
     pub staff_states: Vec<EioPlayerStaffEntry>
     /// Per-player Dark Steel active toggle states keyed by `player_id`.
     pub darksteel_toggles: Vec<EioPlayerDarkSteelEntry>
+    /// Loaded compiled `.clot` recipe metadata, tag store, and `eio_soul` tables.
+    pub recipe_tables: EioRecipeTables
+    /// Per-`VacuumChest` 18-slot overflow inventories (`9` primary + `18` overflow = `27` slots).
+    pub vacuum_storage: Vec<EioVacuumStorageEntry>
+    /// Per-`Crafter` persisted `3x3` ghost recipe patterns and preview outputs.
+    pub crafter_patterns: Vec<EioCrafterPatternEntry>
 }
 
 priv fn elh_empty_ext_event() -> ExtScreenEvent {
@@ -2245,6 +2268,9 @@ pub fn EioLiveScreenHost.new() -> EioLiveScreenHost {
         closed_players_scratch: Vec.with_capacity<u64>(16u64),
         staff_states: Vec.new<EioPlayerStaffEntry>(),
         darksteel_toggles: Vec.new<EioPlayerDarkSteelEntry>(),
+        recipe_tables: EioRecipeTables.new(),
+        vacuum_storage: Vec.new<EioVacuumStorageEntry>(),
+        crafter_patterns: Vec.new<EioCrafterPatternEntry>(),
     }
 }
 
@@ -2471,12 +2497,43 @@ priv fn elh_ext_pull_from_state(
                 }
                 host.fluid_tank.io_config = st.world.machines.io_config[idx]
                 host.fluid_tank.redstone = st.world.machines.redstone_mode[idx]
+                if sync_slots && sess.defs.len() >= FT_TOTAL_SLOTS.to_u64() {
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_FILL_IN, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_FILL_OUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_DRAIN_IN, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 1u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_DRAIN_OUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 1u64), 64i32))
+                }
             }
         },
         .VacuumChest => {
             if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
                 host.vacuum_chest.range = ext_clamp_vacuum_range(st.world.machines.range[idx].to_i64())
                 host.vacuum_chest.redstone = st.world.machines.redstone_mode[idx]
+                if sync_slots && sess.defs.len() >= VACUUM_CHEST_TOTAL_SLOTS.to_u64() {
+                    let s: u64 = 0u64
+                    while s < MACHINE_IN_STRIDE {
+                        elh_set_slot_if_diff(mut sess, s.to_u16(), elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, s), 64i32))
+                        s += 1u64
+                    }
+                    let pos: u64 = graph.pack_pos(x, y, z)
+                    if eio_find_vacuum_storage(host.vacuum_storage.view_of(), dim, pos) is .Some(ei) {
+                        let o: u64 = 0u64
+                        while o < EIO_VACUUM_OVERFLOW_SLOTS {
+                            elh_set_slot_if_diff(
+                                mut sess,
+                                (MACHINE_IN_STRIDE + o).to_u16(),
+                                elh_rstack_to_slot(resource.Inventory.get(host.vacuum_storage[ei].overflow, o), 64i32),
+                            )
+                            o += 1u64
+                        }
+                    } else {
+                        let o: u64 = 0u64
+                        while o < EIO_VACUUM_OVERFLOW_SLOTS {
+                            elh_set_slot_if_diff(mut sess, (MACHINE_IN_STRIDE + o).to_u16(), storage.SlotStack.empty())
+                            o += 1u64
+                        }
+                    }
+                }
             }
         },
         .XpVacuum => {
@@ -2508,6 +2565,44 @@ priv fn elh_ext_pull_from_state(
                 host.crafter.energy_cap = st.world.machines.energy_cap[idx]
                 host.crafter.io_config = st.world.machines.io_config[idx]
                 host.crafter.redstone = st.world.machines.redstone_mode[idx]
+                if sync_slots && sess.defs.len() >= CRAFTER_TOTAL_SLOTS.to_u64() {
+                    let s: u64 = 0u64
+                    while s < 9u64 {
+                        elh_set_slot_if_diff(
+                            mut sess,
+                            CRAFTER_SLOT_INPUT_START + s.to_u16(),
+                            elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, s), 64i32),
+                        )
+                        s += 1u64
+                    }
+                    elh_set_slot_if_diff(mut sess, CRAFTER_SLOT_OUTPUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
+                    let pos: u64 = graph.pack_pos(x, y, z)
+                    if elh_find_crafter_pattern(host.crafter_patterns.view_of(), dim, pos) is .Some(pi) {
+                        let g: u64 = 0u64
+                        let any_g: bool = false
+                        while g < 9u64 {
+                            let (ih, mid): (u64, u32) = host.crafter_patterns[pi].pattern[g]
+                            let gst: storage.SlotStack = if ih == 0u64 {
+                                storage.SlotStack.empty()
+                            } else {
+                                any_g = true
+                                storage.SlotStack.new(ih, 1i32, 64i32, mid)
+                            }
+                            elh_set_slot_if_diff(mut sess, CRAFTER_SLOT_GHOST_START + g.to_u16(), gst)
+                            g += 1u64
+                        }
+                        let pk: u64 = host.crafter_patterns[pi].preview_key
+                        let pc: i32 = host.crafter_patterns[pi].preview_count
+                        let pm: u32 = host.crafter_patterns[pi].preview_meta
+                        let pst: storage.SlotStack = if pk == 0u64 || pc <= 0i32 {
+                            storage.SlotStack.empty()
+                        } else {
+                            storage.SlotStack.new(pk, pc, 64i32, pm)
+                        }
+                        elh_set_slot_if_diff(mut sess, CRAFTER_SLOT_PREVIEW, pst)
+                        host.crafter.recipe_valid = any_g && pk != 0u64
+                    }
+                }
             }
         },
         .PaintingMachine => {
@@ -2518,6 +2613,11 @@ priv fn elh_ext_pull_from_state(
                 host.painting_machine.progress_max = st.world.machines.progress_max[idx]
                 host.painting_machine.io_config = st.world.machines.io_config[idx]
                 host.painting_machine.redstone = st.world.machines.redstone_mode[idx]
+                if sync_slots && sess.defs.len() >= PM_TOTAL_SLOTS.to_u64() {
+                    elh_set_slot_if_diff(mut sess, PM_SLOT_PAINT_SOURCE, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, PM_SLOT_TARGET, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 1u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, PM_SLOT_OUTPUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
+                }
             }
         },
         .ImpulseHopper => {
@@ -2572,6 +2672,14 @@ priv fn elh_ext_push_to_state(
             if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
                 st.world.machines.io_config[idx] = host.fluid_tank.io_config
                 MachinePool.set_redstone_mode(mut st.world.machines, idx, host.fluid_tank.redstone)
+                if sync_slots && sess.defs.len() >= FT_TOTAL_SLOTS.to_u64() {
+                    let in_base: u64 = idx * MACHINE_IN_STRIDE
+                    let out_base: u64 = idx * MACHINE_OUT_STRIDE
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 0u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_FILL_IN)))
+                    resource.Inventory.set(mut st.world.machines.out_inv, out_base + 0u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_FILL_OUT)))
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 1u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_DRAIN_IN)))
+                    resource.Inventory.set(mut st.world.machines.out_inv, out_base + 1u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_DRAIN_OUT)))
+                }
                 elh_mirror_io_to_world_ports(mut st, dim, x, y, z, host.fluid_tank.io_config, resource.kind_mask_bit(.Fluid))
             }
         },
@@ -2579,6 +2687,18 @@ priv fn elh_ext_push_to_state(
             if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
                 st.world.machines.range[idx] = ext_clamp_vacuum_range(host.vacuum_chest.range.to_i64())
                 MachinePool.set_redstone_mode(mut st.world.machines, idx, host.vacuum_chest.redstone)
+                if sync_slots && sess.defs.len() >= VACUUM_CHEST_TOTAL_SLOTS.to_u64() {
+                    let in_base: u64 = idx * MACHINE_IN_STRIDE
+                    let s: u64 = 0u64
+                    while s < MACHINE_IN_STRIDE {
+                        resource.Inventory.set(
+                            mut st.world.machines.in_inv,
+                            in_base + s,
+                            elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, s.to_u16())),
+                        )
+                        s += 1u64
+                    }
+                }
             }
         },
         .XpVacuum => {
@@ -2598,6 +2718,23 @@ priv fn elh_ext_push_to_state(
             if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
                 st.world.machines.io_config[idx] = host.crafter.io_config
                 MachinePool.set_redstone_mode(mut st.world.machines, idx, host.crafter.redstone)
+                if sync_slots && sess.defs.len() >= CRAFTER_TOTAL_SLOTS.to_u64() {
+                    let in_base: u64 = idx * MACHINE_IN_STRIDE
+                    let s: u64 = 0u64
+                    while s < 9u64 {
+                        resource.Inventory.set(
+                            mut st.world.machines.in_inv,
+                            in_base + s,
+                            elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, CRAFTER_SLOT_INPUT_START + s.to_u16())),
+                        )
+                        s += 1u64
+                    }
+                    resource.Inventory.set(
+                        mut st.world.machines.out_inv,
+                        idx * MACHINE_OUT_STRIDE,
+                        elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, CRAFTER_SLOT_OUTPUT)),
+                    )
+                }
                 elh_mirror_io_to_world_ports(mut st, dim, x, y, z, host.crafter.io_config, resource.kind_mask_bit(.Item) | resource.kind_mask_bit(.Energy))
             }
         },
@@ -2605,6 +2742,12 @@ priv fn elh_ext_push_to_state(
             if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
                 st.world.machines.io_config[idx] = host.painting_machine.io_config
                 MachinePool.set_redstone_mode(mut st.world.machines, idx, host.painting_machine.redstone)
+                if sync_slots && sess.defs.len() >= PM_TOTAL_SLOTS.to_u64() {
+                    let in_base: u64 = idx * MACHINE_IN_STRIDE
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 0u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, PM_SLOT_PAINT_SOURCE)))
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 1u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, PM_SLOT_TARGET)))
+                    resource.Inventory.set(mut st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, PM_SLOT_OUTPUT)))
+                }
                 elh_mirror_io_to_world_ports(mut st, dim, x, y, z, host.painting_machine.io_config, resource.kind_mask_bit(.Item) | resource.kind_mask_bit(.Energy))
             }
         },
@@ -2879,6 +3022,25 @@ pub fn eio_live_break_block(
     z: i32,
 ) -> (Vec<(u64, i32)>, u32) {
     let drops: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, x, y, z)
+    let pos: u64 = graph.pack_pos(x, y, z)
+    if eio_find_vacuum_storage(host.vacuum_storage.view_of(), dim, pos) is .Some(vi) {
+        let o: u64 = 0u64
+        while o < EIO_VACUUM_OVERFLOW_SLOTS {
+            let stk: resource.ResourceStack = resource.Inventory.get(host.vacuum_storage[vi].overflow, o)
+            if !resource.stack_is_empty(stk) {
+                elh_push_drop_i64(mut drops, stk.key.bits, stk.amount)
+            }
+            o += 1u64
+        }
+        if (try host.vacuum_storage.swap_remove(vi)) is .Err(_) {
+            // Already removed; unreachable while vi < len.
+        }
+    }
+    if elh_find_crafter_pattern(host.crafter_patterns.view_of(), dim, pos) is .Some(pi) {
+        if (try host.crafter_patterns.swap_remove(pi)) is .Err(_) {
+            // Already removed; unreachable while pi < len.
+        }
+    }
     let evicted: u32 = eio_live_evict_block(mut host, mut st, dim, x, y, z)
     (move drops, evicted)
 }
@@ -3023,6 +3185,7 @@ pub fn eio_live_apply_click(
                 host.base.container,
                 true,
             )
+            elh_ext_sync_host_buffers(mut host, kind)
         }
         r
     } else {
@@ -3409,4 +3572,704 @@ pub fn eio_live_tick_darksteel_night_vision(
     let drained: i64 = tick_darksteel_night_vision_world(player_id, mut toggle.night_vision, mut helm)
     elh_set_darksteel_toggle(mut host, player_id, toggle)
     drained
+}
+
+// ---------------------------------------------------------------------------
+// `.clot` EioRecipeTables loading, 27-slot VacuumChest stepping, C2S outcome
+// forwarding (teleport & xp_moved), and JEI recipe-transfer / ghost draining
+// ---------------------------------------------------------------------------
+
+/// Canonical JEI recipe-transfer C2S channel name (`"marrow:recipe_transfer"`).
+pub const EIO_JEI_RECIPE_TRANSFER_CHANNEL: str = "marrow:recipe_transfer"
+
+/// Canonical JEI ghost-slot assignment C2S channel name (`"marrow:ghost_set"`).
+pub const EIO_JEI_GHOST_SET_CHANNEL: str = "marrow:ghost_set"
+
+/// Canonical JEI recipe-transfer result S2C channel name (`"marrow:jei_transfer_result"`).
+pub const EIO_JEI_TRANSFER_RESULT_CHANNEL: str = "marrow:jei_transfer_result"
+
+priv const ELH_JEI_MAX_PKT_BYTES: u64 = 128u64
+
+priv fn elh_find_crafter_pattern(entries: [EioCrafterPatternEntry], dim: i32, packed_pos: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].dim == dim && entries[i].packed_pos == packed_pos {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn elh_ext_sync_host_buffers(mut host: EioLiveScreenHost, kind: EioExtScreenKind) {
+    let dim: i32 = host.base.container.dim
+    let pos: u64 = graph.pack_pos(host.base.container.bx, host.base.container.by, host.base.container.bz)
+    if kind == .VacuumChest && host.base.container.defs.len() >= VACUUM_CHEST_TOTAL_SLOTS.to_u64() {
+        let ei: u64 = eio_get_or_create_vacuum_storage(mut host.vacuum_storage, dim, pos)
+        let o: u64 = 0u64
+        while o < EIO_VACUUM_OVERFLOW_SLOTS {
+            let stk: storage.SlotStack = storage.ContainerSession.get_slot(
+                host.base.container,
+                (MACHINE_IN_STRIDE + o).to_u16(),
+            )
+            resource.Inventory.set(mut host.vacuum_storage[ei].overflow, o, elh_slot_to_rstack(stk))
+            o += 1u64
+        }
+    } else if kind == .Crafter && host.base.container.defs.len() >= CRAFTER_TOTAL_SLOTS.to_u64() {
+        let pat: [(u64, u32); 9] = [(0u64, 0u32); 9]
+        let g: u64 = 0u64
+        while g < 9u64 {
+            let gst: storage.SlotStack = storage.ContainerSession.get_slot(
+                host.base.container,
+                CRAFTER_SLOT_GHOST_START + g.to_u16(),
+            )
+            if !storage.SlotStack.is_empty(gst) {
+                pat[g] = (gst.item_hash, gst.meta_id)
+            }
+            g += 1u64
+        }
+        let pst: storage.SlotStack = storage.ContainerSession.get_slot(host.base.container, CRAFTER_SLOT_PREVIEW)
+        let entry: EioCrafterPatternEntry = EioCrafterPatternEntry {
+            dim: dim,
+            packed_pos: pos,
+            pattern: pat,
+            preview_key: if storage.SlotStack.is_empty(pst) { 0u64 } else { pst.item_hash },
+            preview_count: if storage.SlotStack.is_empty(pst) { 0i32 } else { pst.count },
+            preview_meta: if storage.SlotStack.is_empty(pst) { 0u32 } else { pst.meta_id },
+        }
+        if elh_find_crafter_pattern(host.crafter_patterns.view_of(), dim, pos) is .Some(pi) {
+            host.crafter_patterns[pi] = move entry
+        } else {
+            host.crafter_patterns.push(move entry)
+        }
+    }
+}
+
+/// Populates `st.recipes` from compiled `.clot` `MRCP` v2 recipes via `load_enderio_clot_recipes`,
+/// falling back to `eio_ensure_recipes` (`53` core recipes) when `clot_raw` yields `0` recipes.
+/// Returns the resulting indexed recipe count in `st.recipes`.
+pub fn eio_ensure_recipes_from_clot(mut st: EnderIoModState, clot_raw: [u8]) -> u32 {
+    let (loaded, _): (u32, EioRecipeTables) = eio_load_clot_recipes_into_state(mut st, clot_raw)
+    if loaded > 0u32 {
+        loaded
+    } else {
+        eio_ensure_recipes(mut st)
+    }
+}
+
+/// Loads compiled `.clot` `MRCP` v2 recipes, `MTAG` tags, and `eio_soul` tables via
+/// `load_enderio_clot_recipes`, stores the typed `EioRecipeTables` on `host.recipe_tables`,
+/// binds Soul Binder XP costs onto `st.world.machines`, and installs the compiled
+/// `craft.RecipeIndex` into `st.recipes`.
+///
+/// Falls back to `eio_ensure_recipes(mut st)` when `clot_raw` contains `0` recipes.
+/// Returns the number of recipes loaded from `clot_raw`.
+pub fn eio_live_load_clot(mut host: EioLiveScreenHost, mut st: EnderIoModState, clot_raw: [u8]) -> u32 {
+    let (loaded, tables): (u32, EioRecipeTables) = eio_load_clot_recipes_into_state(mut st, clot_raw)
+    if loaded > 0u32 {
+        host.recipe_tables = move tables
+    } else {
+        let _: u32 = eio_ensure_recipes(mut st)
+    }
+    loaded
+}
+
+/// Creates a fresh `(EnderIoModState, EioLiveScreenHost)` initialized from `clot_raw` via
+/// `eio_live_load_clot`, returning `(state, host, clot_recipe_count)`.
+pub fn eio_live_state_from_clot(clot_raw: [u8]) -> (EnderIoModState, EioLiveScreenHost, u32) {
+    let st: EnderIoModState = EnderIoModState.new()
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let loaded: u32 = eio_live_load_clot(mut host, mut st, clot_raw)
+    (move st, move host, loaded)
+}
+
+/// Runs `VacuumChest` (`27`-slot overflow via `host.vacuum_storage`) and `XpVacuum` collection
+/// using `eio_step_vacuums_27`.
+pub fn eio_live_step_vacuums(
+    mut host: EioLiveScreenHost,
+    mut st: EnderIoModState,
+    grid: ai.SpatialGrid3D,
+    world: ai.EntityWorld,
+    entity_keys: [u64],
+    entity_amounts: [i64],
+    mut collected_out: [ai.EntityId],
+) -> u32 {
+    eio_step_vacuums_27(mut st, grid, world, entity_keys, entity_amounts, mut collected_out, mut host.vacuum_storage)
+}
+
+/// Advances one server tick (`eio_step_server_tick`) and steps all `VacuumChest` (`27` slots)
+/// and `XpVacuum` machines via `step_vacuums` / `eio_step_vacuums_27`.
+pub fn eio_live_step_server_tick_with_vacuums(
+    mut host: EioLiveScreenHost,
+    mut st: EnderIoModState,
+    grid: ai.SpatialGrid3D,
+    world: ai.EntityWorld,
+    entity_keys: [u64],
+    entity_amounts: [i64],
+    mut collected_out: [ai.EntityId],
+) -> u32 {
+    eio_step_server_tick_with_vacuums_27(
+        mut st,
+        grid,
+        world,
+        entity_keys,
+        entity_amounts,
+        mut collected_out,
+        mut host.vacuum_storage,
+    )
+}
+
+/// Outcome returned after applying an `EioC2sPacket` and forwarding its `teleport` and
+/// `xp_moved` side effects to `marrow.World`.
+pub struct EioForwardedC2sOutcome {
+    /// Raw `EioC2sOutcome` produced by `apply_eio_c2s`.
+    pub outcome: EioC2sOutcome
+    /// `true` when `outcome.teleport` was forwarded to `marrow.World.player_teleport` and succeeded.
+    pub teleport_applied: bool
+    /// Signed XP point delta applied via `marrow.World.player_add_xp` (`+` withdraw, `-` deposit).
+    pub xp_delta_applied: i32
+    /// Resulting player total XP points reported by `marrow.World.player_add_xp`.
+    pub player_xp_after: i32
+}
+
+priv fn elh_clamp_i32_i64(v: i64) -> i32 {
+    if v > ELH_I32_MAX_I64 {
+        ELH_I32_MAX_I64.to_i32()
+    } else if v < -ELH_I32_MAX_I64 {
+        (-ELH_I32_MAX_I64).to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Forwards validated `outcome.teleport` and `outcome.xp_moved` from `apply_eio_c2s` to
+/// `marrow.World` (`player_teleport` and `player_add_xp`) instead of discarding them.
+pub fn eio_live_forward_c2s_outcome(
+    player_id: u32,
+    pkt: EioC2sPacket,
+    move outcome: EioC2sOutcome,
+) -> EioForwardedC2sOutcome needs { marrow.World } {
+    let tp_ok: bool = if outcome.teleport is .Some(tp) {
+        let (yaw, pitch): (f32, f32) = match marrow.World.player_pose(player_id) {
+            .Some((_, y, p)) => (y, p),
+            .None => (0.0f32, 0.0f32),
+        }
+        let dest: marrow.Vec3d = marrow.Vec3d { x: tp.dest_x, y: tp.dest_y, z: tp.dest_z }
+        marrow.World.player_teleport(player_id, tp.dim, dest, yaw, pitch)
+    } else {
+        false
+    }
+    let signed_xp: i64 = eio_xp_transfer_signed_delta(pkt, outcome)
+    let (xp_delta, xp_after): (i32, i32) = if signed_xp != 0i64 {
+        let d: i32 = elh_clamp_i32_i64(signed_xp)
+        let after: i32 = marrow.World.player_add_xp(player_id, d)
+        (d, after)
+    } else {
+        (0i32, 0i32)
+    }
+    EioForwardedC2sOutcome {
+        outcome: move outcome,
+        teleport_applied: tp_ok,
+        xp_delta_applied: xp_delta,
+        player_xp_after: xp_after,
+    }
+}
+
+/// Applies `pkt` via `apply_eio_c2s` (synchronizing `st.player_xp_points` with `marrow.World`
+/// on `XpObeliskTransfer` packets) and forwards `outcome.teleport` and `outcome.xp_moved` to
+/// `marrow.World` via `eio_live_forward_c2s_outcome`.
+pub fn eio_live_apply_c2s_world(
+    mut st: EnderIoModState,
+    player_id: u32,
+    pkt: EioC2sPacket,
+    sender: EioSenderContext,
+    mut screen_rev: u32,
+) -> EioForwardedC2sOutcome needs { marrow.World } fails { EioNetError } {
+    if pkt is .XpObeliskTransfer { .. } {
+        let (_, _, world_xp): (i32, f32, i32) = marrow.World.player_xp(player_id)
+        if world_xp >= 0i32 {
+            st.player_xp_points = world_xp.to_i64()
+        }
+    }
+    let outcome: EioC2sOutcome = apply_eio_c2s(mut st, pkt, sender, mut screen_rev)?
+    eio_live_forward_c2s_outcome(player_id, pkt, move outcome)
+}
+
+/// Drains queued `EIO_CHANNEL_C2S` packets via `marrow.Net.recv`, decodes each via
+/// `decode_eio_c2s`, applies it via `eio_live_apply_c2s_world` (forwarding `teleport` and
+/// `xp_moved`), and writes accepted outcomes into `out`. Returns the count of accepted packets.
+pub fn eio_live_drain_c2s_world(
+    mut st: EnderIoModState,
+    sender: EioSenderContext,
+    mut screen_rev: u32,
+    mut out: Vec<EioForwardedC2sOutcome>,
+) -> u32 needs { marrow.Net, marrow.World } {
+    let ch: u64 = eio_c2s_channel_hash()
+    let buf: [u8; 152] = [0u8; 152]
+    let accepted: u32 = 0u32
+    loop {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch, mut buf) else { break }
+        if plen > 0u32 && plen.to_u64() <= EIO_C2S_MAX_BYTES {
+            let dec: Result<EioC2sPacket, EioNetError> = try decode_eio_c2s(buf[0u64..plen.to_u64()])
+            if dec is .Ok(pkt) {
+                let app: Result<EioForwardedC2sOutcome, EioNetError> = try eio_live_apply_c2s_world(
+                    mut st,
+                    sender_id,
+                    pkt,
+                    sender,
+                    mut screen_rev,
+                )
+                if app is .Ok(fwd) {
+                    out.push(move fwd)
+                    accepted += 1u32
+                }
+            }
+        }
+    }
+    accepted
+}
+
+/// Uses an `ExperienceRod` on the machine at `(dim, x, y, z)`, syncing player XP with `marrow.World`.
+pub fn eio_live_use_experience_rod(
+    mut st: EnderIoModState,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    dir: XpRodDirection,
+    mode: XpRodMode,
+) -> XpRodResult needs { marrow.World } {
+    let (_, _, world_xp): (i32, f32, i32) = marrow.World.player_xp(player_id)
+    let p_xp: i64 = if world_xp > 0i32 { world_xp.to_i64() } else { 0i64 }
+    let .Some(idx) = eio_machine_index_at(st, dim, x, y, z) else {
+        return XpRodResult { moved_points: 0i64, moved_fluid_mb: 0i64, player_xp_after: p_xp, block_xp_after: 0i64, changed: false }
+    }
+    let res: XpRodResult = experience_rod_transfer_machine(mut st.world.machines, idx, p_xp, dir, mode)
+    if res.changed {
+        let delta: i64 = match dir {
+            .BlockToPlayer => res.moved_points,
+            .PlayerToBlock => -res.moved_points,
+        }
+        let after: i32 = marrow.World.player_add_xp(player_id, elh_clamp_i32_i64(delta))
+        st.player_xp_points = after.to_i64()
+    }
+    res
+}
+
+/// Maps a canonical JEI recipe category hash (`xxh64("ns:path", 0)`) to its Ender IO or
+/// vanilla `RecipeDef.machine_type` across all 10 Ender IO machine categories plus crafting/smelting.
+pub fn eio_jei_category_machine_type(category_hash: u64) -> Option<u32> {
+    if category_hash == content.canonical_parse_hash("enderio:alloy_smelting") {
+        .Some(RECIPE_ALLOY_SMELTER)
+    } else if category_hash == content.canonical_parse_hash("enderio:sag_milling") {
+        .Some(RECIPE_SAG_MILL)
+    } else if category_hash == content.canonical_parse_hash("enderio:slicing") {
+        .Some(RECIPE_SLICE_N_SPLICE)
+    } else if category_hash == content.canonical_parse_hash("enderio:soul_binding") {
+        .Some(RECIPE_SOUL_BINDER)
+    } else if category_hash == content.canonical_parse_hash("enderio:enchanting") {
+        .Some(RECIPE_ENCHANTER)
+    } else if category_hash == content.canonical_parse_hash("enderio:painting") {
+        .Some(RECIPE_PAINTING)
+    } else if category_hash == content.canonical_parse_hash("enderio:tank") {
+        .Some(RECIPE_TANK)
+    } else if category_hash == content.canonical_parse_hash("enderio:fermenting")
+        || category_hash == content.canonical_parse_hash("enderio:vat_fermenting")
+    {
+        .Some(RECIPE_VAT)
+    } else if category_hash == content.canonical_parse_hash("enderio:fire_crafting") {
+        .Some(RECIPE_FIRE_CRAFTING)
+    } else if category_hash == content.canonical_parse_hash("enderio:weather_change") {
+        .Some(RECIPE_WEATHER_CHANGE)
+    } else if category_hash == content.canonical_parse_hash("minecraft:crafting")
+        || category_hash == content.canonical_parse_hash("minecraft:crafting_shaped")
+        || category_hash == content.canonical_parse_hash("minecraft:crafting_shapeless")
+    {
+        .Some(RECIPE_CRAFTER)
+    } else if category_hash == content.canonical_parse_hash("minecraft:smelting") {
+        .Some(RECIPE_FURNACE)
+    } else {
+        .None
+    }
+}
+
+priv fn elh_screen_accepts_machine_type(screen_id: u8, machine_type: u32) -> bool {
+    if screen_id == EIO_SCREEN_ALLOY_SMELTER {
+        machine_type == RECIPE_ALLOY_SMELTER || machine_type == RECIPE_FURNACE || machine_type == craft.MRCP_MACHINE_FURNACE
+    } else if screen_id == EIO_SCREEN_SAG_MILL {
+        machine_type == RECIPE_SAG_MILL
+    } else if screen_id == EIO_SCREEN_SLICE_N_SPLICE {
+        machine_type == RECIPE_SLICE_N_SPLICE
+    } else if screen_id == EIO_SCREEN_SOUL_BINDER {
+        machine_type == RECIPE_SOUL_BINDER
+    } else if screen_id == EIO_SCREEN_ENCHANTER {
+        machine_type == RECIPE_ENCHANTER
+    } else if screen_id == EIO_SCREEN_PAINTING_MACHINE {
+        machine_type == RECIPE_PAINTING
+    } else if screen_id == EIO_SCREEN_FLUID_TANK || screen_id == EIO_SCREEN_PRESSURIZED_FLUID_TANK {
+        machine_type == RECIPE_TANK
+    } else if screen_id == EIO_SCREEN_CRAFTER {
+        machine_type == RECIPE_CRAFTER
+            || machine_type == craft.MRCP_MACHINE_CRAFTING
+            || machine_type == 0u32
+            || machine_type == RECIPE_SHAPED_ENTITY
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when open Ender IO screen `screen_id` accepts a recipe with `machine_type`
+/// and optional JEI `category_hash` (`0` = unspecified, matches by `machine_type` alone).
+pub fn eio_jei_screen_matches_recipe(screen_id: u8, machine_type: u32, category_hash: u64) -> bool {
+    if !elh_screen_accepts_machine_type(screen_id, machine_type) {
+        return false
+    }
+    if category_hash == 0u64 {
+        return true
+    }
+    match eio_jei_category_machine_type(category_hash) {
+        .Some(cat_mt) => elh_screen_accepts_machine_type(screen_id, cat_mt),
+        .None => false,
+    }
+}
+
+/// Writes the target input (or `Crafter` ghost when `ghost_mode == true`) container slot IDs
+/// for Ender IO screen `screen_id` into `out`, returning the count written.
+pub fn eio_jei_target_slots_for_screen(screen_id: u8, ghost_mode: bool, mut out: [u16]) -> u64 {
+    if screen_id == EIO_SCREEN_ALLOY_SMELTER {
+        if out.len() < 3u64 { return 0u64 }
+        out[0u64] = 1u16; out[1u64] = 2u16; out[2u64] = 3u16
+        3u64
+    } else if screen_id == EIO_SCREEN_SAG_MILL {
+        if out.len() < 1u64 { return 0u64 }
+        out[0u64] = 1u16
+        1u64
+    } else if screen_id == EIO_SCREEN_SLICE_N_SPLICE {
+        if out.len() < 6u64 { return 0u64 }
+        let i: u64 = 0u64
+        while i < 6u64 { out[i] = (3u64 + i).to_u16(); i += 1u64 }
+        6u64
+    } else if screen_id == EIO_SCREEN_SOUL_BINDER {
+        if out.len() < 2u64 { return 0u64 }
+        out[0u64] = 1u16; out[1u64] = 2u16
+        2u64
+    } else if screen_id == EIO_SCREEN_ENCHANTER {
+        if out.len() < 3u64 { return 0u64 }
+        out[0u64] = 0u16; out[1u64] = 1u16; out[2u64] = 2u16
+        3u64
+    } else if screen_id == EIO_SCREEN_PAINTING_MACHINE {
+        if out.len() < 2u64 { return 0u64 }
+        out[0u64] = PM_SLOT_PAINT_SOURCE; out[1u64] = PM_SLOT_TARGET
+        2u64
+    } else if screen_id == EIO_SCREEN_FLUID_TANK || screen_id == EIO_SCREEN_PRESSURIZED_FLUID_TANK {
+        if out.len() < 2u64 { return 0u64 }
+        out[0u64] = FT_SLOT_FILL_IN; out[1u64] = FT_SLOT_DRAIN_IN
+        2u64
+    } else if screen_id == EIO_SCREEN_CRAFTER {
+        if out.len() < 9u64 { return 0u64 }
+        let base: u16 = if ghost_mode { CRAFTER_SLOT_GHOST_START } else { CRAFTER_SLOT_INPUT_START }
+        let i: u64 = 0u64
+        while i < 9u64 { out[i] = base + i.to_u16(); i += 1u64 }
+        9u64
+    } else {
+        0u64
+    }
+}
+
+priv fn elh_mode_net_to_storage(mode: net.TransferMode) -> storage.TransferMode {
+    match mode {
+        .CraftOne => .CraftOne,
+        .CraftStack => .CraftStack,
+        .CraftAll => .CraftAll,
+        .FillGhostPattern => .FillGhostPattern,
+    }
+}
+
+priv fn elh_status_storage_to_net(status: storage.TransferStatus) -> net.JeiTransferStatus {
+    match status {
+        .Ok => .Ok,
+        .NoChange => .NoChange,
+        .OutOfReach => .OutOfReach,
+        .StaleRevision => .StaleRevision,
+        .InvalidRequest => .InvalidRequest,
+        .InvalidTarget => .InvalidTarget,
+        .InventoryFull => .InventoryFull,
+        .MissingIngredients => .MissingIngredients,
+        .TooLargeForGrid => .TooLargeForGrid,
+        .PartialGhost => .PartialGhost,
+    }
+}
+
+priv fn elh_jei_result(
+    pkt: net.JeiTransferC2sV2,
+    status: net.JeiTransferStatus,
+    changed: bool,
+    craft_count: u32,
+    dirty_count: u32,
+    missing_mask: u64,
+    ghost_mask: u64,
+    missing_count: u8,
+    rev: u32,
+) -> net.JeiTransferResultS2c {
+    net.JeiTransferResultS2c {
+        player_entity_id: pkt.player_entity_id,
+        screen_id: pkt.screen_id,
+        screen_rev: rev,
+        recipe_id: pkt.recipe_id,
+        status: status,
+        mode: pkt.mode,
+        changed: changed,
+        craft_count: craft_count,
+        dirty_count: dirty_count,
+        missing_mask: missing_mask,
+        ghost_mask: ghost_mask,
+        missing_count: missing_count,
+    }
+}
+
+priv fn elh_sync_active_screen_back(mut host: EioLiveScreenHost, mut st: EnderIoModState, sid: u8) {
+    if sid < EIO_SCREEN_COUNT {
+        eio_push_session_to_state(mut st, sid, host.base.container)
+    } else if host.active_ext_kind is .Some(kind) {
+        elh_ext_push_to_state(
+            mut st,
+            kind,
+            host.base.container.dim,
+            host.base.container.bx,
+            host.base.container.by,
+            host.base.container.bz,
+            host,
+            host.base.container,
+            true,
+        )
+        elh_ext_sync_host_buffers(mut host, kind)
+    }
+}
+
+/// Applies a decoded `net.JeiTransferC2sV2` (from v1 or v2 via `net.decode_jei_transfer_c2s_compat`)
+/// against the player's currently open Ender IO screen (`Crafter` `3x3` ghost template + preview
+/// and all supported Ender IO machine categories).
+pub fn eio_live_apply_jei_transfer(
+    mut host: EioLiveScreenHost,
+    mut st: EnderIoModState,
+    pkt: net.JeiTransferC2sV2,
+    can_reach: bool,
+) -> net.JeiTransferResultS2c {
+    let cur_rev: u32 = host.base.container.screen_rev
+    if !can_reach {
+        return elh_jei_result(pkt, .OutOfReach, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    let .Some(sess) = net.ScreenSessionTable.get(host.base.sessions, pkt.player_entity_id) else {
+        return elh_jei_result(pkt, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    if host.base.player_id != pkt.player_entity_id || sess.screen_id != pkt.screen_id {
+        return elh_jei_result(pkt, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    if pkt.screen_rev != cur_rev {
+        return elh_jei_result(pkt, .StaleRevision, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    let .Some(sid) = host.base.active_screen_id else {
+        return elh_jei_result(pkt, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    let .Some(ridx_u32) = craft.RecipeIndex.find_by_id(st.recipes, pkt.recipe_id) else {
+        return elh_jei_result(pkt, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    let rdef: craft.RecipeDef = st.recipes.recipes[ridx_u32.to_u64()]
+    if !eio_jei_screen_matches_recipe(sid, rdef.machine_type, pkt.category_hash) {
+        return elh_jei_result(pkt, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    let in_len: u64 = rdef.in_len.to_u64()
+    if sid == EIO_SCREEN_CRAFTER {
+        if in_len > 9u64 {
+            return elh_jei_result(pkt, .TooLargeForGrid, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+        }
+        let pattern: [(u64, u32); 9] = [(0u64, 0u32); 9]
+        let gmask: u64 = 0u64
+        let dirty: u32 = 0u32
+        let i: u64 = 0u64
+        while i < in_len {
+            let ing: craft.Ingredient = st.recipes.ingredients[rdef.in_off.to_u64() + i]
+            if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+                pattern[i] = (ing.key_or_tag, 0u32)
+                gmask = gmask | (1u64 << i)
+                dirty += 1u32
+            }
+            i += 1u64
+        }
+        let (prev_k, prev_c): (u64, i32) = if rdef.out_len > 0u16 {
+            let out0: craft.Output = st.recipes.outputs[rdef.out_off.to_u64()]
+            (out0.key, elh_clamp_i32_i64(out0.count))
+        } else {
+            (0u64, 0i32)
+        }
+        let changed: bool = crafter_apply_jei_ghost_fill(mut host.base.container, pattern, prev_k, prev_c, 0u32)
+        host.crafter.recipe_valid = gmask != 0u64 && prev_k != 0u64
+        if changed {
+            elh_sync_active_screen_back(mut host, mut st, sid)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut host.base.sessions, pkt.player_entity_id)
+        }
+        let next_rev: u32 = host.base.container.screen_rev
+        let status: net.JeiTransferStatus = if changed { .Ok } else { .NoChange }
+        return elh_jei_result(pkt, status, changed, 0u32, if changed { dirty } else { 0u32 }, 0u64, gmask, 0u8, next_rev)
+    }
+
+    let slot_buf: [u16; 9] = [0u16; 9]
+    let slot_cap: u64 = eio_jei_target_slots_for_screen(sid, pkt.mode == .FillGhostPattern, mut slot_buf)
+    if slot_cap == 0u64 {
+        return elh_jei_result(pkt, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    if in_len > slot_cap {
+        return elh_jei_result(pkt, .TooLargeForGrid, false, 0u32, 0u32, 0u64, 0u64, 0u8, cur_rev)
+    }
+    let req: Vec<(u64, i32, bool)> = Vec.with_capacity<(u64, i32, bool)>(slot_cap)
+    let i: u64 = 0u64
+    while i < slot_cap {
+        if i < in_len {
+            let ing: craft.Ingredient = st.recipes.ingredients[rdef.in_off.to_u64() + i]
+            req.push((ing.key_or_tag, elh_clamp_i32_i64(ing.count), ing.is_tag))
+        } else {
+            req.push((0u64, 0i32, false))
+        }
+        i += 1u64
+    }
+    let empty_ghosts: [u16; 0] = []
+    let empty_caps: [(u64, i32); 0] = []
+    let base_opts: storage.TransferOptions = storage.TransferOptions.default(elh_mode_net_to_storage(pkt.mode), true)
+    let opts: storage.TransferOptions = storage.TransferOptions.with_partial_ghost(base_opts, pkt.allow_partial_ghost)
+    let res: storage.TransferResultExt = storage.apply_jei_recipe_transfer_ext(
+        mut host.base.container,
+        pkt.screen_rev,
+        req.view_of(),
+        slot_buf[0u64..slot_cap],
+        empty_ghosts,
+        empty_caps,
+        opts,
+    )
+    if res.changed {
+        elh_sync_active_screen_back(mut host, mut st, sid)
+        let _: u32 = net.ScreenSessionTable.bump_rev(mut host.base.sessions, pkt.player_entity_id)
+    }
+    elh_jei_result(
+        pkt,
+        elh_status_storage_to_net(res.status),
+        res.changed,
+        res.craft_count,
+        res.dirty_count,
+        res.missing_mask,
+        res.ghost_mask,
+        res.missing_count,
+        res.new_rev,
+    )
+}
+
+/// Applies a decoded `net.GhostSetC2s` packet to a `SlotKind.GhostFilter` slot on the active
+/// Ender IO screen (`Crafter`, `ImpulseHopper`, `VacuumChest`, `ConduitFilter`), preserving `meta_id`.
+/// Returns `true` when accepted and applied.
+@overflow(wrap)
+pub fn eio_live_apply_ghost_set(
+    mut host: EioLiveScreenHost,
+    mut st: EnderIoModState,
+    pkt: net.GhostSetC2s,
+    can_reach: bool,
+) -> bool {
+    if !can_reach {
+        return false
+    }
+    let .Some(sess) = net.ScreenSessionTable.get(host.base.sessions, pkt.player_entity_id) else {
+        return false
+    }
+    if host.base.player_id != pkt.player_entity_id
+        || sess.screen_id != pkt.screen_id
+        || pkt.screen_rev != host.base.container.screen_rev
+    {
+        return false
+    }
+    let .Some(sid) = host.base.active_screen_id else {
+        return false
+    }
+    let slot_idx: u64 = pkt.slot_id.to_u64()
+    if slot_idx >= host.base.container.defs.len() || host.base.container.defs[slot_idx].kind != .GhostFilter {
+        return false
+    }
+    let next: storage.SlotStack = if pkt.item_hash == 0u64 {
+        storage.SlotStack.empty()
+    } else {
+        let cnt: i32 = if pkt.count > 0i32 { pkt.count } else { 1i32 }
+        storage.SlotStack.new(pkt.item_hash, cnt, 64i32, pkt.meta_id)
+    }
+    let changed: bool = storage.ContainerSession.get_slot(host.base.container, pkt.slot_id) != next
+    if changed {
+        let _: bool = storage.ContainerSession.set_slot(mut host.base.container, pkt.slot_id, next)
+        host.base.container.dirty_slots.push(pkt.slot_id)
+        host.base.container.screen_rev = host.base.container.screen_rev + 1u32
+        elh_sync_active_screen_back(mut host, mut st, sid)
+        let _: u32 = net.ScreenSessionTable.bump_rev(mut host.base.sessions, pkt.player_entity_id)
+    }
+    true
+}
+
+/// Drains queued packets on `EIO_JEI_RECIPE_TRANSFER_CHANNEL` (`"marrow:recipe_transfer"`,
+/// decoded via `net.decode_jei_transfer_c2s_compat`) and `EIO_JEI_GHOST_SET_CHANNEL`
+/// (`"marrow:ghost_set"`), applying them to the active Ender IO screen and sending
+/// `JeiTransferResultS2c` responses back on `EIO_JEI_TRANSFER_RESULT_CHANNEL`.
+///
+/// Returns `(transfers_processed, ghost_sets_applied)`.
+pub fn eio_live_drain_jei_channels(
+    mut host: EioLiveScreenHost,
+    mut st: EnderIoModState,
+    can_reach: bool,
+) -> (u32, u32) needs { marrow.Net } {
+    let buf: [u8; 128] = [0u8; 128]
+    let xfer_ok: u32 = 0u32
+    let ch_xfer: u64 = marrow.channel_hash(EIO_JEI_RECIPE_TRANSFER_CHANNEL)
+    let ch_res: u64 = marrow.channel_hash(EIO_JEI_TRANSFER_RESULT_CHANNEL)
+    loop {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch_xfer, mut buf) else { break }
+        if plen > 0u32 && plen.to_u64() <= ELH_JEI_MAX_PKT_BYTES {
+            let r: net.BitReader = net.BitReader.new(buf[0u64..plen.to_u64()])
+            let dec: Result<net.JeiTransferC2sV2, net.NetError> = try net.decode_jei_transfer_c2s_compat(mut r)
+            if dec is .Ok(pkt) {
+                let res: net.JeiTransferResultS2c = eio_live_apply_jei_transfer(mut host, mut st, pkt, can_reach)
+                let w: net.BitWriter = net.BitWriter.new()
+                net.encode_jei_transfer_result_s2c(res, mut w)
+                let raw_res: Vec<u8> = net.BitWriter.finish(move w)
+                let _: bool = marrow.Net.send_player(sender_id, ch_res, raw_res.view_of())
+                if res.status == .Ok || res.status == .PartialGhost || res.status == .NoChange {
+                    xfer_ok += 1u32
+                }
+            }
+        }
+    }
+    let ghost_ok: u32 = 0u32
+    let ch_ghost: u64 = marrow.channel_hash(EIO_JEI_GHOST_SET_CHANNEL)
+    loop {
+        let .Some((_, plen)) = marrow.Net.recv(ch_ghost, mut buf) else { break }
+        if plen > 0u32 && plen.to_u64() <= ELH_JEI_MAX_PKT_BYTES {
+            let r: net.BitReader = net.BitReader.new(buf[0u64..plen.to_u64()])
+            let dec: Result<net.GhostSetC2s, net.NetError> = try net.decode_ghost_set_c2s(mut r)
+            if dec is .Ok(pkt) {
+                if eio_live_apply_ghost_set(mut host, mut st, pkt, can_reach) {
+                    ghost_ok += 1u32
+                }
+            }
+        }
+    }
+    (xfer_ok, ghost_ok)
+}
+
+/// Drains `EIO_CHANNEL_C2S` (forwarding `teleport` and `xp_moved` to `marrow.World`),
+/// `EIO_JEI_RECIPE_TRANSFER_CHANNEL`, and `EIO_JEI_GHOST_SET_CHANNEL` in one pass.
+/// Returns `(eio_c2s_accepted, jei_transfers_processed, jei_ghost_sets_applied)`.
+pub fn eio_live_process_net_c2s(
+    mut host: EioLiveScreenHost,
+    mut st: EnderIoModState,
+    sender: EioSenderContext,
+    mut screen_rev: u32,
+    can_reach: bool,
+    mut out: Vec<EioForwardedC2sOutcome>,
+) -> (u32, u32, u32) needs { marrow.Net, marrow.World } {
+    let eio_cnt: u32 = eio_live_drain_c2s_world(mut st, sender, mut screen_rev, mut out)
+    let (xfers, ghosts): (u32, u32) = eio_live_drain_jei_channels(mut host, mut st, can_reach)
+    (eio_cnt, xfers, ghosts)
 }
