@@ -3572,12 +3572,31 @@ priv fn pgr_t_spy_bound_fbo_at_clear_depth(
     })
 }
 
+@derive(Copy, Eq)
+priv struct PgrTFaults {
+    priv fail_fbo_tex: u32,
+    priv unready_calls: u32,
+}
+
 priv layer PgrSpyGl(
     s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
     log: std.sync.Shared<std.sync.Mutex<Vec<PgrTSpyEvent>>>,
+    faults: std.sync.Shared<std.sync.Mutex<PgrTFaults>>,
 ): gl_api.GlDispatch {
     fn init(loader_fn: u64) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.init(loader_fn) } }
-    fn ready() -> bool { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.ready() } }
+    fn ready() -> bool {
+        let suppress: bool = std.sync.Shared.with_mutex<PgrTFaults, bool>(faults, |mut f: PgrTFaults| -> bool {
+            if f.unready_calls > 0u32 {
+                f.unready_calls -= 1u32
+                return true
+            }
+            false
+        })
+        if suppress {
+            return false
+        }
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.ready() }
+    }
     fn caps_mask() -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.caps_mask() } }
     fn get_error() -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.get_error() } }
     fn vendor_info(mut out: [u8]) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.vendor_info(mut out) } }
@@ -3640,7 +3659,20 @@ priv layer PgrSpyGl(
     fn delete_sampler(sampler: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_sampler(sampler) } }
     fn bind_sampler_unit(unit: u32, sampler: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_sampler_unit(unit, sampler) } }
     fn create_fbo(color0: u32, color1: u32, color2: u32, depth: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_fbo(color0, color1, color2, depth) } }
-    fn create_mrt_fbo(color_tex: [u32], depth_tex: u32, is_depth_stencil: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_mrt_fbo(color_tex, depth_tex, is_depth_stencil) } }
+    fn create_mrt_fbo(color_tex: [u32], depth_tex: u32, is_depth_stencil: i32) -> u32 {
+        let first_tex: u32 = if color_tex.len() == 1u64 { color_tex[0u64] } else { 0u32 }
+        let fail_it: bool = std.sync.Shared.with_mutex<PgrTFaults, bool>(faults, |mut f: PgrTFaults| -> bool {
+            if f.fail_fbo_tex != 0u32 && first_tex == f.fail_fbo_tex {
+                f.fail_fbo_tex = 0u32
+                return true
+            }
+            false
+        })
+        if fail_it {
+            return 0u32
+        }
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_mrt_fbo(color_tex, depth_tex, is_depth_stencil) }
+    }
     fn bind_fbo(fbo: u32, w: i32, h: i32) {
         pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_BIND_FBO, a: fbo, b: w, c: h, d: 0u32, e: 0u32, f: 0u32, g: 0u32 })
         provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_fbo(fbo, w, h) }
@@ -3706,7 +3738,8 @@ priv layer PgrSpyGl(
 test "TargetPool clears newly allocated depthtex0..2 and shadowtex0..1 to 1.0 without viewport writes" {
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         let prev_tex: u32 = gl_api.GlDispatch.create_tex2d(
             320i32,
             240i32,
@@ -3806,6 +3839,7 @@ test "TargetPool clears newly allocated depthtex0..2 and shadowtex0..1 to 1.0 wi
         gl_api.GlDispatch.delete_fbo(prev_fbo)
         gl_api.GlDispatch.delete_tex2d(prev_tex)
     }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -3853,7 +3887,8 @@ test "PassGraphRuntime half-res size.buffer viewport, full-res restore, resize, 
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let rt: PassGraphRuntime = PassGraphRuntime.new()
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         assert PassGraphRuntime.compile_graph(mut rt, g, 1280u32, 720u32, CompileGraphOpts.core_330())
         assert rt.pool.widths[3] == 640u32 && rt.pool.heights[3] == 360u32
         assert rt.pool.widths[0] == 1280u32 && rt.pool.heights[0] == 720u32
@@ -3957,6 +3992,7 @@ test "PassGraphRuntime half-res size.buffer viewport, full-res restore, resize, 
 
         PassGraphRuntime.destroy(mut rt)
     }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -4195,7 +4231,8 @@ test "TargetPool allocates exact GL internal formats for all 4 shaderpacks and n
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let pool: TargetPool = TargetPool.new()
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         assert TargetPool.allocate_gpu(mut pool, plan)
         i = 0u64
         while i < 16u64 {
@@ -4225,6 +4262,7 @@ test "TargetPool allocates exact GL internal formats for all 4 shaderpacks and n
 
         TargetPool.destroy_gpu(mut pool)
     }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -4348,7 +4386,8 @@ test "clear_aux_colortex honors clear flag, clear color, and skip_mask across al
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let pool: TargetPool = TargetPool.new()
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         assert TargetPool.allocate_gpu(mut pool, plan)
 
         // First call with force_all = true and skip_mask = 0 clears all 16 slots (including colortex0 main + alt).
@@ -4392,6 +4431,7 @@ test "clear_aux_colortex honors clear flag, clear color, and skip_mask across al
 
         TargetPool.destroy_gpu(mut pool)
     }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -4454,7 +4494,8 @@ test "execute_frame MRT clear preserves prior colortex0, honors mixed clear flag
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let rt: PassGraphRuntime = PassGraphRuntime.new()
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         assert PassGraphRuntime.compile_graph(mut rt, g, 160u32, 90u32, CompileGraphOpts.core_330())
         PassGraphRuntime.set_colortex_clear(mut rt, 0u8, true, 0.1f32, 0.2f32, 0.3f32, 1.0f32)
         PassGraphRuntime.set_colortex_clear(mut rt, 1u8, false, 0.9f32, 0.0f32, 0.0f32, 1.0f32)
@@ -4529,6 +4570,7 @@ test "execute_frame MRT clear preserves prior colortex0, honors mixed clear flag
 
         PassGraphRuntime.destroy(mut rt)
     }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -4561,7 +4603,8 @@ test "execute_frame MRT pass with mixed clear=true and clear=false clears only t
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let rt: PassGraphRuntime = PassGraphRuntime.new()
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         assert PassGraphRuntime.compile_graph(mut rt, g, 200u32, 100u32, CompileGraphOpts.core_330())
         PassGraphRuntime.set_colortex_clear(mut rt, 0u8, true, 0.125f32, 0.25f32, 0.375f32, 1.0f32)
         PassGraphRuntime.set_colortex_clear(mut rt, 6u8, true, 0.5f32, 0.625f32, 0.75f32, 0.5f32)
@@ -4587,6 +4630,7 @@ test "execute_frame MRT pass with mixed clear=true and clear=false clears only t
 
         PassGraphRuntime.destroy(mut rt)
     }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -4667,7 +4711,8 @@ test "execute_frame initializes both auxiliary sides once before scaled prepare 
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let rt: PassGraphRuntime = PassGraphRuntime.new()
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         assert PassGraphRuntime.compile_graph(mut rt, g, 160u32, 90u32, CompileGraphOpts.core_330())
         PassGraphRuntime.set_colortex_clear(mut rt, 1u8, false, 0.25f32, 0.5f32, 0.75f32, 1.0f32)
         PassGraphRuntime.set_colortex_clear(mut rt, 2u8, false, 0.5f32, 0.25f32, 0.125f32, 0.75f32)
@@ -4750,6 +4795,7 @@ test "execute_frame initializes both auxiliary sides once before scaled prepare 
 
         PassGraphRuntime.destroy(mut rt)
     }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -4787,7 +4833,8 @@ test "execute_frame initializes both auxiliary sides once before begin-only scal
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let rt: PassGraphRuntime = PassGraphRuntime.new()
-    provide { PgrSpyGl(s, log) } {
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
         assert PassGraphRuntime.compile_graph(mut rt, g, 128u32, 64u32, CompileGraphOpts.core_330())
         PassGraphRuntime.set_colortex_clear(mut rt, 1u8, false, 0.2f32, 0.4f32, 0.6f32, 0.8f32)
         let begin_i: u64 = rt.find_pass("begin") ?? 99u64
@@ -4810,6 +4857,311 @@ test "execute_frame initializes both auxiliary sides once before begin-only scal
 
         PassGraphRuntime.destroy(mut rt)
     }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+priv fn pgr_t_faults_new() -> std.sync.Shared<std.sync.Mutex<PgrTFaults>> {
+    std.sync.Shared.new_mutex<PgrTFaults>(PgrTFaults { fail_fbo_tex: 0u32, unready_calls: 0u32 })
+}
+
+priv fn pgr_t_faults_set(
+    faults: view std.sync.Shared<std.sync.Mutex<PgrTFaults>>,
+    fail_fbo_tex: u32,
+    unready_calls: u32,
+) {
+    std.sync.Shared.with_mutex<PgrTFaults, ()>(faults, |mut f: PgrTFaults| {
+        f.fail_fbo_tex = fail_fbo_tex
+        f.unready_calls = unready_calls
+    })
+}
+
+priv fn pgr_t_all_samplers_unbound(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+) -> bool {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+        let u: u64 = 0u64
+        while u < 16u64 {
+            if st.bound_samplers[u] != 0u32 {
+                return false
+            }
+            u += 1u64
+        }
+        true
+    })
+}
+
+test "clear_aux_colortex omits slot bit when either allocated side FBO fails" {
+    let plan: TargetAllocPlan = TargetAllocPlan.empty()
+    plan.view_w = 64u32
+    plan.view_h = 32u32
+    plan.main_mask = 0x0007u16
+    plan.alt_mask = 0x0006u16
+    let i: u64 = 0u64
+    while i < 3u64 {
+        plan.widths[i] = 64u32
+        plan.heights[i] = 32u32
+        i += 1u64
+    }
+    let specs: [BufferClearSpec; 16] = [BufferClearSpec.default_colortex(); 16]
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        let pool: TargetPool = TargetPool.new()
+        assert TargetPool.allocate_gpu(mut pool, plan)
+        assert pool.main_tex[1] != 0u32 && pool.alt_tex[1] != 0u32
+        assert pool.main_tex[2] != 0u32 && pool.alt_tex[2] != 0u32
+
+        // Fail lazy alt FBO creation once for colortex1; main FBO succeeds, yet bit 1 stays clear.
+        pgr_t_faults_set(faults, pool.alt_tex[1], 0u32)
+        pgr_t_spy_clear(log)
+        let m_alt_fail: u16 = TargetPool.clear_aux_colortex(mut pool, specs, 1u16, true)
+        assert m_alt_fail == 0x0004u16
+        assert gl_api.mock_gl_is_balanced(s)
+        let c1_main: u32 = TargetPool.ensure_colortex_fbo(mut pool, 1u8, false)
+        let c2_main: u32 = TargetPool.ensure_colortex_fbo(mut pool, 2u8, false)
+        let c2_alt: u32 = TargetPool.ensure_colortex_fbo(mut pool, 2u8, true)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c2_main).0 == 1u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c2_alt).0 == 1u32
+
+        // Retry succeeds and clears both sides of colortex1.
+        pgr_t_spy_clear(log)
+        let m_retry: u16 = TargetPool.clear_aux_colortex(mut pool, specs, 1u16, true)
+        assert m_retry == 0x0006u16
+        let c1_alt: u32 = TargetPool.ensure_colortex_fbo(mut pool, 1u8, true)
+        assert c1_alt != 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 1u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt).0 == 1u32
+        TargetPool.destroy_gpu(mut pool)
+
+        // Fresh pool: fail lazy main FBO creation once for colortex1; bit 1 stays clear.
+        let pool2: TargetPool = TargetPool.new()
+        assert TargetPool.allocate_gpu(mut pool2, plan)
+        pgr_t_faults_set(faults, pool2.main_tex[1], 0u32)
+        pgr_t_spy_clear(log)
+        let m_main_fail: u16 = TargetPool.clear_aux_colortex(mut pool2, specs, 1u16, true)
+        assert m_main_fail == 0x0004u16
+        assert gl_api.mock_gl_is_balanced(s)
+        let m_main_retry: u16 = TargetPool.clear_aux_colortex(mut pool2, specs, 1u16, true)
+        assert m_main_retry == 0x0006u16
+        TargetPool.destroy_gpu(mut pool2)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "execute_frame aborts and retries when lazy alt FBO creation fails during aux init" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let fsh_comp: str = "#version 330 core\nuniform sampler2D colortex1;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex1, vec2(0.5)); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "prepare", .Prepare, vsh, fsh,
+        [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0002u16, 0x0002u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, fsh_comp,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x0003u16, 0x0001u16, 0u16, 0u8, 0u8,
+    ))
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.parse_shader_properties("scale.prepare = 0.5\n"),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x0003u16,
+        any_flipped_mask: 0x0002u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { PgrSpyGl(s, log, faults) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 160u32, 90u32, CompileGraphOpts.core_330())
+        PassGraphRuntime.set_colortex_clear(mut rt, 1u8, false, 0.25f32, 0.5f32, 0.75f32, 1.0f32)
+        let prep_i: u64 = rt.find_pass("prepare") ?? 99u64
+        let prep_fbo: u32 = rt.passes[prep_i].fbo
+        let prev_cols: [u32; 1] = [rt.pool.main_tex[0]]
+        let prev_fbo: u32 = gl_api.GlDispatch.create_mrt_fbo(prev_cols, 0u32, 0i32)
+        assert prev_fbo != 0u32
+        gl_api.GlDispatch.bind_fbo(prev_fbo, 320i32, 240i32)
+        gl_api.GlDispatch.set_depth_state(1i32, 0i32)
+
+        // Frame 1: GL is ready, lazy main FBO succeeds, lazy alt FBO creation fails once.
+        pgr_t_faults_set(faults, rt.pool.alt_tex[1], 0u32)
+        let fin: FrameInputs = FrameInputs.new(0u32)
+        fin.main_color_tex = 800u32
+        pgr_t_spy_clear(log)
+        let st1: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert st1.passes_executed == 0u32 && st1.fullscreen_draws == 0u32
+        assert rt.frames_executed == 0u64
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+
+        // Frame 2: without resizing, retry initializes both sides before prepare draws.
+        pgr_t_spy_clear(log)
+        let st2: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert st2.passes_executed == 2u32 && st2.fullscreen_draws == 2u32
+        assert rt.frames_executed == 1u64
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+        let c1_main: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        let c1_alt: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, true)
+        assert c1_main != 0u32 && c1_alt != 0u32
+        assert pgr_t_spy_clears_around_draw(log, c1_main, prep_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c1_alt, prep_fbo) == (1u32, 0u32)
+
+        // Frame 3: once both sides are initialized, clear=false buffer is preserved.
+        pgr_t_spy_clear(log)
+        let st3: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert st3.passes_executed == 2u32 && st3.fullscreen_draws == 2u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt).0 == 0u32
+
+        gl_api.GlDispatch.delete_fbo(prev_fbo)
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "execute_frame host-seed aux clear and post-shadow abort restore state and retry" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let fsh_comp: str = "#version 330 core\nuniform sampler2D colortex1;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex1, vec2(0.5)); }\n"
+    let fsh_sc: str = "#version 330 core\nuniform sampler2DShadow shadowtex0;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(texture(shadowtex0, vec3(0.5))); }\n"
+
+    // 1. Force the first aux clear into the host-seed (rank >= 5) site by returning ready=false
+    //    once at the rank >= 2 guard, then fail lazy alt FBO creation once.
+    let passes1: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes1.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, fsh_comp,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x0003u16, 0x0001u16, 0u16, 0u8, 0u8,
+    ))
+    let g1: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes1,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x0003u16,
+        any_flipped_mask: 0x0002u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        let rt1: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt1, g1, 128u32, 64u32, CompileGraphOpts.core_330())
+        PassGraphRuntime.set_colortex_clear(mut rt1, 1u8, false, 0.1f32, 0.2f32, 0.3f32, 1.0f32)
+        let comp_i: u64 = rt1.find_pass("composite") ?? 99u64
+        let comp_fbo: u32 = rt1.passes[comp_i].fbo
+        let prev_cols: [u32; 1] = [rt1.pool.main_tex[0]]
+        let prev_fbo: u32 = gl_api.GlDispatch.create_mrt_fbo(prev_cols, 0u32, 0i32)
+        gl_api.GlDispatch.bind_fbo(prev_fbo, 200i32, 150i32)
+        gl_api.GlDispatch.set_depth_state(1i32, 0i32)
+
+        let fin: FrameInputs = FrameInputs.new(0u32)
+        fin.main_color_tex = 801u32
+        pgr_t_faults_set(faults, rt1.pool.alt_tex[1], 1u32)
+        pgr_t_spy_clear(log)
+        let st1: FrameExecStats = PassGraphRuntime.execute_frame(mut rt1, StdUniformFrame.defaults(), fin)
+        assert rt1.last_seeded_color
+        assert st1.passes_executed == 0u32 && st1.fullscreen_draws == 0u32
+        assert rt1.frames_executed == 0u64
+        assert pgr_t_state_matches(s, prev_fbo, 200i32, 150i32, true, false, 0u32)
+
+        // Next frame retries both sides before composite draws and then preserves clear=false.
+        pgr_t_spy_clear(log)
+        let st2: FrameExecStats = PassGraphRuntime.execute_frame(mut rt1, StdUniformFrame.defaults(), fin)
+        assert st2.passes_executed == 1u32 && st2.fullscreen_draws == 1u32
+        assert rt1.frames_executed == 1u64
+        let c1_main: u32 = TargetPool.ensure_colortex_fbo(mut rt1.pool, 1u8, false)
+        let c1_alt: u32 = TargetPool.ensure_colortex_fbo(mut rt1.pool, 1u8, true)
+        assert pgr_t_spy_clears_around_draw(log, c1_main, comp_fbo) == (1u32, 0u32)
+        assert pgr_t_spy_clears_around_draw(log, c1_alt, comp_fbo) == (1u32, 0u32)
+
+        pgr_t_spy_clear(log)
+        let _ = PassGraphRuntime.execute_frame(mut rt1, StdUniformFrame.defaults(), fin)
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_main).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_alt).0 == 0u32
+        gl_api.GlDispatch.delete_fbo(prev_fbo)
+        PassGraphRuntime.destroy(mut rt1)
+
+        // 2. Abort after shadow and shadowcomp unbinds active samplers and skips prepare/composite.
+        let passes2: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        passes2.push(pgr_t_make_pass_src(
+            "shadow", .Shadow, vsh, fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0u16, 0u16, glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+        ))
+        passes2.push(pgr_t_make_pass_src(
+            "shadowcomp", .ShadowComp, vsh, fsh_sc,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0u16, 0u16, glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+        ))
+        passes2.push(pgr_t_make_pass_src(
+            "prepare", .Prepare, vsh, fsh,
+            [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0002u16, 0x0002u16, 0u8, 0u8,
+        ))
+        passes2.push(pgr_t_make_pass_src(
+            "composite", .Composite, vsh, fsh_comp,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0x0003u16, 0x0001u16, 0u16, 0u8, 0u8,
+        ))
+        let g2: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move passes2,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.parse_shader_properties("scale.prepare = 0.5\n"),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: glsl.ConstDirectives.defaults(),
+            used_colortex_mask: 0x0003u16,
+            any_flipped_mask: 0x0002u16,
+            used_shadow_mask: glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+        let rt2: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt2, g2, 128u32, 64u32, CompileGraphOpts.core_330())
+        PassGraphRuntime.set_colortex_clear(mut rt2, 1u8, false, 0.4f32, 0.5f32, 0.6f32, 1.0f32)
+        pgr_t_faults_set(faults, rt2.pool.alt_tex[1], 0u32)
+        let st_sh: FrameExecStats = PassGraphRuntime.execute_frame(mut rt2, StdUniformFrame.defaults(), fin)
+        assert st_sh.passes_executed == 2u32 && st_sh.fullscreen_draws == 1u32
+        assert rt2.frames_executed == 0u64
+        assert gl_api.mock_gl_is_balanced(s)
+        assert pgr_t_all_samplers_unbound(s)
+
+        let st_sh2: FrameExecStats = PassGraphRuntime.execute_frame(mut rt2, StdUniformFrame.defaults(), fin)
+        assert st_sh2.passes_executed == 4u32 && st_sh2.fullscreen_draws == 3u32
+        assert rt2.frames_executed == 1u64
+        PassGraphRuntime.destroy(mut rt2)
+    }
+    std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)

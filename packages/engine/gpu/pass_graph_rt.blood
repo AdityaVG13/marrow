@@ -2049,7 +2049,8 @@ pub fn TargetPool.blit_colortex_to_fbo(
 /// clears both `main` and `alt` sides whenever `specs[i].clear` is `true` (so flipped
 /// partial-viewport or blended buffers never retain stale pixels from the prior frame) and
 /// skips `specs[i].clear = false` buffers so temporal/TAA history persists. Returns the
-/// bitmask of `colortex` indices cleared.
+/// bitmask of `colortex` indices for which every allocated side (`main`, and `alt` when
+/// present) was cleared.
 pub fn TargetPool.clear_aux_colortex(
     mut pool: TargetPool,
     specs: [BufferClearSpec; 16],
@@ -2059,6 +2060,59 @@ pub fn TargetPool.clear_aux_colortex(
     if !gl_api.GlDispatch.ready() {
         return 0u16
     }
+    let todo_mask: u16 = pgr_aux_clear_todo_mask(pool, specs, skip_mask, force_all)
+    if todo_mask == 0u16 {
+        return 0u16
+    }
+    gl_api.GlDispatch.save_state()
+    defer gl_api.GlDispatch.restore_state()
+    let cleared_mask: u16 = 0u16
+    let idx: u8 = 0u8
+    while idx < 16u8 {
+        let bit: u16 = 1u16 << idx.to_u16()
+        if (todo_mask & bit) != 0u16 {
+            let i: u64 = idx.to_u64()
+            let w: i32 = if pool.widths[i] > 0u32 { pool.widths[i].to_i32() } else { pool.view_w.to_i32() }
+            let h: i32 = if pool.heights[i] > 0u32 { pool.heights[i].to_i32() } else { pool.view_h.to_i32() }
+            if w > 0i32 && h > 0i32 {
+                let sp: BufferClearSpec = specs[i]
+                let has_main: bool = pool.main_tex[i] != 0u32
+                let has_alt: bool = pool.alt_tex[i] != 0u32
+                let main_fbo: u32 = if has_main {
+                    TargetPool.ensure_colortex_fbo(mut pool, idx, false)
+                } else {
+                    0u32
+                }
+                let alt_fbo: u32 = if has_alt && (!has_main || main_fbo != 0u32) {
+                    TargetPool.ensure_colortex_fbo(mut pool, idx, true)
+                } else {
+                    0u32
+                }
+                if (!has_main || main_fbo != 0u32) && (!has_alt || alt_fbo != 0u32) {
+                    // glClear ignores glViewport; pass (0, 0) to leave the viewport untouched.
+                    if has_main {
+                        gl_api.GlDispatch.bind_fbo(main_fbo, 0i32, 0i32)
+                        gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
+                    }
+                    if has_alt {
+                        gl_api.GlDispatch.bind_fbo(alt_fbo, 0i32, 0i32)
+                        gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
+                    }
+                    cleared_mask = cleared_mask | bit
+                }
+            }
+        }
+        idx += 1u8
+    }
+    cleared_mask
+}
+
+priv fn pgr_aux_clear_todo_mask(
+    pool: TargetPool,
+    specs: [BufferClearSpec; 16],
+    skip_mask: u16,
+    force_all: bool,
+) -> u16 {
     let todo_mask: u16 = 0u16
     let idx: u8 = 0u8
     while idx < 16u8 {
@@ -2072,43 +2126,7 @@ pub fn TargetPool.clear_aux_colortex(
         }
         idx += 1u8
     }
-    if todo_mask == 0u16 {
-        return 0u16
-    }
-    gl_api.GlDispatch.save_state()
-    defer gl_api.GlDispatch.restore_state()
-    let cleared_mask: u16 = 0u16
-    idx = 0u8
-    while idx < 16u8 {
-        let bit: u16 = 1u16 << idx.to_u16()
-        if (todo_mask & bit) != 0u16 {
-            let i: u64 = idx.to_u64()
-            let w: i32 = if pool.widths[i] > 0u32 { pool.widths[i].to_i32() } else { pool.view_w.to_i32() }
-            let h: i32 = if pool.heights[i] > 0u32 { pool.heights[i].to_i32() } else { pool.view_h.to_i32() }
-            if w > 0i32 && h > 0i32 {
-                let sp: BufferClearSpec = specs[i]
-                if pool.main_tex[i] != 0u32 {
-                    let fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, false)
-                    if fbo != 0u32 {
-                        // glClear ignores glViewport; pass (0, 0) to leave the viewport untouched.
-                        gl_api.GlDispatch.bind_fbo(fbo, 0i32, 0i32)
-                        gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
-                        cleared_mask = cleared_mask | bit
-                    }
-                }
-                if pool.alt_tex[i] != 0u32 {
-                    let afbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, true)
-                    if afbo != 0u32 {
-                        gl_api.GlDispatch.bind_fbo(afbo, 0i32, 0i32)
-                        gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
-                        cleared_mask = cleared_mask | bit
-                    }
-                }
-            }
-        }
-        idx += 1u8
-    }
-    cleared_mask
+    todo_mask
 }
 
 /// Scans `graph.props.extras` and every shader stage source for `colortexNClear` and
@@ -8122,9 +8140,15 @@ pub fn PassGraphRuntime.execute_frame(
         // the first `.Prepare`/`.Begin` (or later) pass on a host-seeded frame so partial-viewport
         // writes leave no undefined pixels and remain intact when host seeding runs.
         if host_seed_enabled && !rt.aux_cleared_once && rank >= 2u8 && gl_api.GlDispatch.ready() {
-            let init_aux: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, cleared_color | 1u16, true)
+            let init_expected: u16 = pgr_aux_clear_todo_mask(rt.pool, rt.colortex_clear, 1u16, true)
+            let init_aux: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, 1u16, true)
             cleared_color = cleared_color | init_aux
             stats.clears_issued += pgr_popcount_u16(init_aux)
+            if (init_aux & init_expected) != init_expected {
+                pgr_unbind_sampler_mask(mut active_samplers)
+                gl_api.GlDispatch.restore_state()
+                return move stats
+            }
             rt.aux_cleared_once = true
         }
         // Seed live host color/depth into `colortex0` / `depthtex0` before `.Deferred`/`.Composite`/`.Final`
@@ -8152,11 +8176,21 @@ pub fn PassGraphRuntime.execute_frame(
                 did_depth2_blit = true
                 stats.scene_depth_blits += d_blits
             }
-            let aux_cleared: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, cleared_color | written_color | 1u16, !rt.aux_cleared_once)
-            cleared_color = cleared_color | aux_cleared
-            stats.clears_issued += pgr_popcount_u16(aux_cleared)
             if gl_api.GlDispatch.ready() {
-                rt.aux_cleared_once = true
+                let force_aux: bool = !rt.aux_cleared_once
+                let aux_skip: u16 = if force_aux { 1u16 } else { cleared_color | written_color | 1u16 }
+                let aux_expected: u16 = pgr_aux_clear_todo_mask(rt.pool, rt.colortex_clear, aux_skip, force_aux)
+                let aux_cleared: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, aux_skip, force_aux)
+                cleared_color = cleared_color | aux_cleared
+                stats.clears_issued += pgr_popcount_u16(aux_cleared)
+                if (aux_cleared & aux_expected) != aux_expected {
+                    pgr_unbind_sampler_mask(mut active_samplers)
+                    gl_api.GlDispatch.restore_state()
+                    return move stats
+                }
+                if force_aux {
+                    rt.aux_cleared_once = true
+                }
             }
             did_host_seed = true
         }

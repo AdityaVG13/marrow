@@ -42,6 +42,7 @@ public final class EventAndComponentTest {
         testWorldEventGateStateMetaReentry();
         testWorldEventGateClientDropAndNonDedup();
         testWorldEventGateRingWraparound256();
+        testWorldEventGateReleasedSlotReuseAndFifo();
         testWorldEventGatePassiveDestroyAndHelpers();
 
         testXxh64Vectors();
@@ -1316,6 +1317,233 @@ public final class EventAndComponentTest {
         eq(sink.count, 258, "evicted entry 0 fires again");
     }
 
+    private static void testWorldEventGateReleasedSlotReuseAndFifo() {
+        // 1. Released interior slot is reused before evicting A, preserving a 256-entry FIFO window.
+        final WorldEventGate gate = new WorldEventGate();
+        final RecordingSink sink = new RecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final long posA = WorldEventGate.packBlockPos(10, 64, 0);
+        final long posB = WorldEventGate.packBlockPos(11, 64, 0);
+        final long posC = WorldEventGate.packBlockPos(12, 64, 0);
+
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posA, 0, 1, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "A accepted at slot 0");
+        DefIdResolver acceptCThenDestroy = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 2;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                        1L, 0, posC, 0, 3, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "C accepted while passive B is reserved");
+                gate.enterPlayerDestroy();
+                return 1;
+            }
+        };
+        eq(gate.fire(sink, acceptCThenDestroy, false, true, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posB, 0, "stateB", 0, false, null), 0,
+                "passive B dropped after entering player destroy");
+        eq(gate.ringCount(), 2, "only A and C remain occupied after B drops");
+        eq(gate.droppedPassiveCount(), 1L, "passive B drop counted");
+        gate.exitPlayerDestroy();
+
+        for (int i = 0; i < 254; i++) {
+            long posD = WorldEventGate.packBlockPos(100 + i, 64, 0);
+            eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                    1L, 0, posD, 0, 100 + i, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                    "distinct break D_" + i + " accepted");
+        }
+        eq(gate.ringCount(), 256, "256 live keys occupy the ring after reusing B's slot");
+        eq(sink.count, 256, "256 distinct breaks dispatched");
+
+        // A, C, D_0 (reused slot 1), and D_253 must all remain deduplicated.
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posA, 0, 1, 0, 0, false, null), 0,
+                "A remains suppressed at full 256-key capacity");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posC, 0, 3, 0, 0, false, null), 0,
+                "C remains suppressed at full capacity");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, WorldEventGate.packBlockPos(100, 64, 0), 0, 100, 0, 0, false, null), 0,
+                "D_0 (reused slot) remains suppressed");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, WorldEventGate.packBlockPos(353, 64, 0), 0, 353, 0, 0, false, null), 0,
+                "D_253 remains suppressed");
+        eq(gate.droppedDedupCount(), 4L, "all four retries counted as dedup drops");
+
+        // 257th key evicts A (oldest), 258th evicts C (not D_0 which reused slot 1).
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posB, 0, 2, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "retried B accepted and evicts A");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posC, 0, 3, 0, 0, false, null), 0,
+                "C still deduplicated after only A was evicted");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posA, 0, 1, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "evicted A fires again and evicts C");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, WorldEventGate.packBlockPos(100, 64, 0), 0, 100, 0, 0, false, null), 0,
+                "D_0 stays deduplicated after C is evicted (FIFO preserved)");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posC, 0, 3, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "evicted C fires again and evicts D_0");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, WorldEventGate.packBlockPos(101, 64, 0), 0, 101, 0, 0, false, null), 0,
+                "D_1 stays deduplicated after D_0 is evicted");
+        eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, WorldEventGate.packBlockPos(100, 64, 0), 0, 100, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT,
+                "evicted D_0 fires again");
+
+        // 2. Nested passive reservation stays pinned while an inner slot is released and reused.
+        final WorldEventGate gate2 = new WorldEventGate();
+        final RecordingSink sink2 = new RecordingSink();
+        sink2.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final long nA = WorldEventGate.packBlockPos(1, 70, 0);
+        final long nB = WorldEventGate.packBlockPos(2, 70, 0);
+        final long nC = WorldEventGate.packBlockPos(3, 70, 0);
+        final long nD = WorldEventGate.packBlockPos(4, 70, 0);
+        final long nE = WorldEventGate.packBlockPos(5, 70, 0);
+        final long nF = WorldEventGate.packBlockPos(6, 70, 0);
+        gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, nA, 0, 1, 0, 0, false, null);
+        final DefIdResolver innerD = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 4;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                        1L, 0, nE, 0, 5, 0, 0, false, null);
+                gate2.enterPlayerDestroy();
+                return 2;
+            }
+        };
+        DefIdResolver outerB = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 2;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                        1L, 0, nC, 0, 3, 0, 0, false, null);
+                eq(gate2.fire(sink2, innerD, false, true, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                        1L, 0, nD, 0, "stateD", 0, false, null), 0,
+                        "inner passive D dropped");
+                gate2.exitPlayerDestroy();
+                // F reuses D's released slot while outer B's reservation remains live.
+                eq(gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                        1L, 0, nF, 0, 6, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "F accepted while outer B is reserved");
+                gate2.enterPlayerDestroy();
+                return 3;
+            }
+        };
+        eq(gate2.fire(sink2, outerB, false, true, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, nB, 0, "stateB", 0, false, null), 0,
+                "outer passive B dropped");
+        gate2.exitPlayerDestroy();
+        eq(gate2.ringCount(), 4, "A, C, E, F remain occupied after D and B drop");
+        for (int i = 0; i < 252; i++) {
+            gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                    1L, 0, WorldEventGate.packBlockPos(1000 + i, 70, 0), 0, 1000 + i, 0, 0, false, null);
+        }
+        eq(gate2.ringCount(), 256, "all 256 slots filled including reused B and D slots");
+        eq(gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, nA, 0, 1, 0, 0, false, null), 0, "nA still suppressed");
+        eq(gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, nC, 0, 3, 0, 0, false, null), 0, "nC still suppressed");
+        eq(gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, nE, 0, 5, 0, 0, false, null), 0, "nE still suppressed");
+        eq(gate2.fireWithDefId(sink2, false, false, 2L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, nF, 0, 6, 0, 0, false, null), 0, "nF still suppressed");
+
+        // 3. Full-ring non-tail release reuses the freed slot without evicting the next oldest live key.
+        final WorldEventGate gate3 = new WorldEventGate();
+        final RecordingSink sink3 = new RecordingSink();
+        sink3.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        for (int i = 0; i < 256; i++) {
+            gate3.fireWithDefId(sink3, false, false, 3L, WorldEventGate.EV_BLOCK_INTERACT,
+                    1L, 0, WorldEventGate.packBlockPos(2000 + i, 64, 0), 0, i + 1, 0, 0, false, null);
+        }
+        final long fB = WorldEventGate.packBlockPos(3000, 64, 0);
+        final long fC = WorldEventGate.packBlockPos(3001, 64, 0);
+        final long fD = WorldEventGate.packBlockPos(3002, 64, 0);
+        final long fE = WorldEventGate.packBlockPos(3003, 64, 0);
+        DefIdResolver fullRingInterior = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 50;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                // Evicts K_1 (slot 1) while B occupies K_0's old slot (slot 0).
+                gate3.fireWithDefId(sink3, false, false, 3L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, fC, 0, 51, 0, 0, false, null);
+                gate3.enterPlayerDestroy();
+                return 1;
+            }
+        };
+        eq(gate3.fire(sink3, fullRingInterior, false, true, 3L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, fB, 0, "stateFB", 0, false, null), 0,
+                "full-ring passive B dropped after fC evicts K_1");
+        eq(gate3.ringCount(), 255, "255 live entries remain after dropping fB");
+        gate3.exitPlayerDestroy();
+        eq(gate3.fireWithDefId(sink3, false, false, 3L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, fD, 0, 52, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "fD reuses fB's freed slot");
+        eq(gate3.ringCount(), 256, "ring back to 256 live entries");
+        eq(gate3.fireWithDefId(sink3, false, false, 3L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, WorldEventGate.packBlockPos(2002, 64, 0), 0, 3, 0, 0, false, null), 0,
+                "K_2 was not evicted when fD reused fB's freed slot");
+        eq(gate3.fireWithDefId(sink3, false, false, 3L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, fE, 0, 53, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "fE evicts K_2 as the oldest remaining entry");
+        eq(gate3.fireWithDefId(sink3, false, false, 3L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, fD, 0, 52, 0, 0, false, null), 0,
+                "fD remains suppressed after fE evicts K_2");
+        eq(gate3.fireWithDefId(sink3, false, false, 3L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, WorldEventGate.packBlockPos(2002, 64, 0), 0, 3, 0, 0, false, null),
+                WorldEventGate.OUT_CANCEL_EVENT,
+                "evicted K_2 fires again");
+
+        // 4. In-place EV_BLOCK_PLACE 0 -> defId upgrade preserves original FIFO eviction position.
+        final WorldEventGate gate4 = new WorldEventGate();
+        final RecordingSink sink4 = new RecordingSink();
+        sink4.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final long uA = WorldEventGate.packBlockPos(4000, 64, 0);
+        final long uB = WorldEventGate.packBlockPos(4001, 64, 0);
+        gate4.fireWithDefId(sink4, false, false, 4L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, uA, 0, 0, 0, 0, false, null);
+        gate4.fireWithDefId(sink4, false, false, 4L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, uB, 0, 7, 0, 0, false, null);
+        eq(gate4.fireWithDefId(sink4, false, false, 4L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, uA, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "uA upgraded 0 -> 42 in place");
+        for (int i = 0; i < 254; i++) {
+            gate4.fireWithDefId(sink4, false, false, 4L, WorldEventGate.EV_BLOCK_BREAK,
+                    1L, 0, WorldEventGate.packBlockPos(4100 + i, 64, 0), 0, 10 + i, 0, 0, false, null);
+        }
+        eq(gate4.ringCount(), 256, "gate4 full with 256 entries");
+        // 257th key evicts uA (original oldest), keeping uB suppressed.
+        gate4.fireWithDefId(sink4, false, false, 4L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, WorldEventGate.packBlockPos(4999, 64, 0), 0, 99, 0, 0, false, null);
+        eq(gate4.fireWithDefId(sink4, false, false, 4L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, uB, 0, 7, 0, 0, false, null), 0,
+                "uB stays suppressed because upgraded uA kept its original FIFO position");
+        eq(gate4.fireWithDefId(sink4, false, false, 4L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, uA, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "evicted uA fires again");
+    }
     private static void testWorldEventGatePassiveDestroyAndHelpers() {
         WorldEventGate gate = new WorldEventGate();
         RecordingSink sink = new RecordingSink();

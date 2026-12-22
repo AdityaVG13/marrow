@@ -18,7 +18,6 @@ import java.util.Objects;
 public final class WorldEventGate {
     /** Fixed capacity of the zero-allocation deduplication ring buffer (power of two). */
     public static final int DEDUP_SLOTS = 256;
-    private static final int DEDUP_MASK = DEDUP_SLOTS - 1;
     private static final int ACQUIRE_UPGRADED_FLAG = 1 << 30;
     private static final int ACQUIRE_SLOT_MASK = ACQUIRE_UPGRADED_FLAG - 1;
 
@@ -67,8 +66,8 @@ public final class WorldEventGate {
     private final long[] ringPos = new long[DEDUP_SLOTS];
     private final int[] ringDefId = new int[DEDUP_SLOTS];
     private final long[] ringSeq = new long[DEDUP_SLOTS];
+    private final long[] ringInsertSeq = new long[DEDUP_SLOTS];
     private final boolean[] ringOccupied = new boolean[DEDUP_SLOTS];
-    private int cursor;
     private int filled;
     private int occupied;
     // Monotonic across reset() so re-populated slots never alias a prior reservation.
@@ -156,22 +155,41 @@ public final class WorldEventGate {
         return -1;
     }
 
+    // Reuses released slots before evicting live entries and evicts the oldest live key (FIFO)
+    // when all 256 slots are occupied, keeping every other live slot index stable.
     private int insertDedupSlot(long serverTick, int eventKind, long playerEntityId, long blockPos64, int defId) {
-        int slot = cursor & DEDUP_MASK;
-        cursor++;
-        if (filled < DEDUP_SLOTS) {
-            filled++;
-        }
-        if (!ringOccupied[slot]) {
+        int slot = -1;
+        if (occupied < filled) {
+            for (int i = 0; i < filled; i++) {
+                if (!ringOccupied[i]) {
+                    slot = i;
+                    break;
+                }
+            }
             ringOccupied[slot] = true;
             occupied++;
+        } else if (filled < DEDUP_SLOTS) {
+            slot = filled++;
+            ringOccupied[slot] = true;
+            occupied++;
+        } else {
+            slot = 0;
+            long oldestSeq = ringInsertSeq[0];
+            for (int i = 1; i < DEDUP_SLOTS; i++) {
+                if (ringInsertSeq[i] - oldestSeq < 0L) {
+                    oldestSeq = ringInsertSeq[i];
+                    slot = i;
+                }
+            }
         }
+        long seq = ++nextSeq;
         ringTick[slot] = serverTick;
         ringKind[slot] = eventKind;
         ringPlayer[slot] = playerEntityId;
         ringPos[slot] = blockPos64;
         ringDefId[slot] = defId;
-        ringSeq[slot] = ++nextSeq;
+        ringSeq[slot] = seq;
+        ringInsertSeq[slot] = seq;
         return slot;
     }
 
@@ -232,11 +250,8 @@ public final class WorldEventGate {
         ringOccupied[slot] = false;
         ringSeq[slot] = ++nextSeq;
         occupied--;
-        if (((cursor - 1) & DEDUP_MASK) == slot) {
-            cursor--;
-            if (filled < DEDUP_SLOTS && slot == filled - 1) {
-                filled--;
-            }
+        while (filled > 0 && !ringOccupied[filled - 1]) {
+            filled--;
         }
     }
 
@@ -482,7 +497,6 @@ public final class WorldEventGate {
         for (int i = 0; i < filled; i++) {
             ringOccupied[i] = false;
         }
-        cursor = 0;
         filled = 0;
         occupied = 0;
         activeDestroyDepth = 0;
