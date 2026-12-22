@@ -11,7 +11,7 @@ priv fn v2t_budget_client_tick(mut st: EmberV2State) needs { marrow.Core, marrow
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     on_server_tick_v2()
 }
 
@@ -5798,7 +5798,6 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
 
     let ing_bits: u64 = ingot_key().bits
     let meta_id: u32 = 0x55u32
-    let want_meta_bits: u64 = resource.key_with_meta(ingot_key(), meta_id).bits
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim1, |mut s: marrow.SimState| {
         let _ = s.config.insert("world_dir", "/worlds/alpha")
     })
@@ -5885,8 +5884,11 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
                 assert v2t_count_session_player_item(box_val.state.screen.session, ing_bits, 0u32) == 1i64
-                assert v2t_count_session_player_item(box_val.state.screen.session, ing_bits, meta_id) == 2i64
-                assert box_val.state.screen.pending_returns.len() == 0u64
+                assert v2t_count_session_player_item(box_val.state.screen.session, ing_bits, meta_id) == 0i64
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].meta_unresolved
+                assert !box_val.state.screen.pending_returns[0u64].retry_drop
+                assert box_val.state.screen.pending_returns[0u64].stack == storage.SlotStack.new(ing_bits, 2i32, 64i32, meta_id)
                 ehk_release_live_box(handle, persisted, move box_val)
             }
             _ => assert false,
@@ -5945,7 +5947,7 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
                 box_val.state.screen.session.player_entity_id = 1u64
-                box_val.state.screen.session.carried = storage.SlotStack.new(ing_bits, 4i32, 64i32, meta_id)
+                box_val.state.screen.session.carried = storage.SlotStack.new(ing_bits, 4i32, 64i32, 0u32)
                 ehk_release_live_box(handle, persisted, move box_val)
             }
             _ => assert false,
@@ -5959,7 +5961,7 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
         let _: u64 = on_server_tick()
         let _: u64 = on_server_tick()
     }
-    assert v2t_count_dropped_item(sim5, want_meta_bits) == 4i64
+    assert v2t_count_dropped_item(sim5, ing_bits) == 4i64
 
     // 5. Corrupt pending-returns blob is ignored cleanly with a warning log.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim5, |mut s: marrow.SimState| {
@@ -6116,5 +6118,665 @@ test "ember_v2_sparks_dense_and_wisp_respect_slash_color_cfg" {
         s.particle_draws[0u64].instances_32b.clone()
     })
     assert std.slice.eq<u8>(sparks_bytes.view_of()[0u64..particle.PARTICLE_INSTANCE_BYTES], dense_default_bytes.view_of()[0u64..particle.PARTICLE_INSTANCE_BYTES])
+}
+
+priv fn v2t_glyph_rgba(s: marrow.SimState, id: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < s.glyphs.len() {
+        if s.glyphs[i].id == id {
+            return .Some(s.glyphs[i].rgba)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn v2t_take_save_blob(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(sim, |mut s: marrow.SimState| -> Option<Vec<u8>> {
+        match s.save_blobs.get_view(key) {
+            .Some(v) => {
+                let out: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                let i: u64 = 0u64
+                while i < v.len() {
+                    out.push(v[i])
+                    i += 1u64
+                }
+                .Some(move out)
+            }
+            .None => .None,
+        }
+    })
+}
+
+priv fn v2t_put_opt_save_blob(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+    data: Option<Vec<u8>>,
+) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        match data {
+            .Some(bytes) => {
+                let _ = s.save_blobs.insert(key, bytes.clone())
+            }
+            .None => {
+                let _ = s.save_blobs.remove(key)
+            }
+        }
+        s.save_dirty = false
+    })
+}
+
+@derive(Copy)
+priv struct V2tSaveGate {
+    pub reject_save: bool = false
+    pub save_calls: u64 = 0u64
+}
+
+priv layer V2tGatedSave(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    gate: std.sync.Shared<std.sync.Mutex<V2tSaveGate>>,
+): marrow.Save {
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        let should_reject: bool = std.sync.Shared.with_mutex<V2tSaveGate, bool>(gate, |mut g: V2tSaveGate| -> bool {
+            g.save_calls += 1u64
+            g.reject_save
+        })
+        if should_reject {
+            return false
+        }
+        provide { marrow.SimHostV2(sim) } { marrow.Save.save_blob(key, data) }
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        provide { marrow.SimHostV2(sim) } { marrow.Save.load_blob(key, mut out) }
+    }
+    fn mark_dirty() {
+        provide { marrow.SimHostV2(sim) } { marrow.Save.mark_dirty() }
+    }
+    fn cfg_get(key: str, fallback: str) -> str {
+        provide { marrow.SimHostV2(sim) } { marrow.Save.cfg_get(key, fallback) }
+    }
+    fn cfg_set(key: str, val: str) {
+        provide { marrow.SimHostV2(sim) } { marrow.Save.cfg_set(key, val) }
+    }
+}
+
+test "ember_v2_inspector_sync_out_of_range_and_default" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } {
+            on_shutdown()
+            reset_live_state()
+        }
+        marrow.sim_close(move sim)
+    }
+
+    // Hidden on hud.hidden = 1 with 0 allocs for sync_out_of_range.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "sync_out_of_range")
+    })
+    provide { marrow.SimHostV2(sim) } { v2t_budget_hud_2d_suppressed() }
+    let hidden_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert hidden_ok
+
+    // Unset inspector stays empty with 0 allocs when idle.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+        let _ = s.config.remove(EMBER_INSPECTOR_CFG_KEY)
+    })
+    provide { marrow.SimHostV2(sim) } { v2t_budget_hud_2d_suppressed() }
+    let idle_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert idle_ok
+
+    // sync_out_of_range works before on_init (no live box) and renders a sharp rejected 403 plate.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "  Sync_Out_Of_Range  ")
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let pre_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        if !v2t_nodes_unique_non_empty(s) { return false }
+        let si: u64 = 0u64
+        while si < s.surfaces.len() {
+            let (_l, r, st) = s.surfaces[si]
+            if st.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            si += 1u64
+        }
+        let saw_plate: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "ember.inspector.plate" { saw_plate = true }
+            ti += 1u64
+        }
+        let ttl: str = v2t_glyph_text(s, "ember.inspector.title") ?? ""
+        let bdg: str = v2t_glyph_text(s, "ember.inspector.badge") ?? ""
+        let l0: str = v2t_glyph_text(s, "ember.inspector.line0") ?? ""
+        let l1: str = v2t_glyph_text(s, "ember.inspector.line1") ?? ""
+        let l2: str = v2t_glyph_text(s, "ember.inspector.line2") ?? ""
+        let bcol: u32 = v2t_glyph_rgba(s, "ember.inspector.badge") ?? 0u32
+        let l2col: u32 = v2t_glyph_rgba(s, "ember.inspector.line2") ?? 0u32
+        saw_plate
+            && ttl == "Ember \u{00B7} Sync Reject"
+            && bdg == "403"
+            && bcol == V2_INSP_COL_ERR
+            && l2col == V2_INSP_COL_ERR
+            && l0.contains("403")
+            && !l0.contains("200 OK")
+            && l1.contains("Out of range")
+            && l2.contains("rejected (403)")
+            && l2.contains("0 smelt")
+    })
+    assert pre_ok
+
+    // Default "sync" mode stays unchanged (combined 200 OK + stale replay 403) and is distinct.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "sync")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        on_hud_2d()
+    }
+    let def_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let ttl: str = v2t_glyph_text(s, "ember.inspector.title") ?? ""
+        let bdg: str = v2t_glyph_text(s, "ember.inspector.badge") ?? ""
+        let l0: str = v2t_glyph_text(s, "ember.inspector.line0") ?? ""
+        let l1: str = v2t_glyph_text(s, "ember.inspector.line1") ?? ""
+        let l2: str = v2t_glyph_text(s, "ember.inspector.line2") ?? ""
+        let bcol: u32 = v2t_glyph_rgba(s, "ember.inspector.badge") ?? 0u32
+        v2t_nodes_unique_non_empty(s)
+            && ttl == "Ember \u{00B7} Sync"
+            && bdg == "net"
+            && bcol == V2_INSP_COL_CYAN
+            && l0.contains("200 OK")
+            && l1.contains("Replay")
+            && l1.contains("403")
+            && l2.contains("Viewers 1")
+    })
+    assert def_ok
+
+    // sync_out_of_range with live smelted_total reports the unchanged counter (rejected click does not increment).
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_INSPECTOR_CFG_KEY.clone(), "sync_out_of_range")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                box_val.state.smelted_total = 5u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        on_hud_2d()
+    }
+    let live_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let l0: str = v2t_glyph_text(s, "ember.inspector.line0") ?? ""
+        let l2: str = v2t_glyph_text(s, "ember.inspector.line2") ?? ""
+        l0.contains("403") && !l0.contains("200 OK") && l2.contains("5 smelt")
+    })
+    assert live_ok
+}
+
+test "ember_v2_pending_returns_survive_world_switch_and_update_on_delivery" {
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let gate: std.sync.Shared<std.sync.Mutex<V2tCloseGate>> = std.sync.Shared.new_mutex<V2tCloseGate>(V2tCloseGate {
+        reject_close: false
+        close_calls: 0u64
+        reject_drop: true
+    })
+    let sgate: std.sync.Shared<std.sync.Mutex<V2tSaveGate>> = std.sync.Shared.new_mutex<V2tSaveGate>(V2tSaveGate {})
+    defer {
+        std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+            g.reject_drop = false
+            g.transient_drop = false
+        })
+        std.sync.Shared.with_mutex<V2tSaveGate, ()>(sgate, |mut g: V2tSaveGate| {
+            g.reject_save = false
+        })
+        provide { marrow.SimHostV2(sim1) } {
+            on_shutdown()
+            reset_live_state()
+        }
+        provide { marrow.SimHostV2(sim2) } {
+            on_shutdown()
+            reset_live_state()
+        }
+        std.sync.Shared.release_mutex(move gate)
+        std.sync.Shared.release_mutex(move sgate)
+        marrow.sim_close(move sim1)
+        marrow.sim_close(move sim2)
+    }
+
+    let ing_bits: u64 = ingot_key().bits
+    let unconv: storage.SlotStack = storage.SlotStack.new(energy_key().bits, 1i32, 64i32, 0u32)
+
+    // 1. World A shuts down while drops fail with 3 plain ingots and 1 unconvertible stack.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim1, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/sw_alpha")
+    })
+    provide { marrow.SimHostV2(sim1) } {
+        on_init()
+        assert on_world_load()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                box_val.state.screen.session.player_entity_id = 1u64
+                box_val.state.screen.session.carried = storage.SlotStack.new(ing_bits, 3i32, 64i32, 0u32)
+                let _: bool = ehk_push_pending_entry(
+                    mut box_val.state.screen.pending_returns,
+                    EmberPendingReturn {
+                        owner_id: 2u64
+                        dim: 0i32
+                        bx: 4i32
+                        by: 64i32
+                        bz: 8i32
+                        slot_id: -1i32
+                        stack: unconv
+                        retry_drop: false
+                    },
+                    EHK_PENDING_RETURNS_MAX,
+                )
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim1, gate) } { on_shutdown() }
+    }
+    let disk_a0: Option<Vec<u8>> = v2t_take_save_blob(sim1, EMBER_PENDING_RETURNS_SAVE_KEY)
+    assert disk_a0.is_some()
+
+    // 2. Load World A in fresh runtime: blob stays intact on load, and repeated reload replaces (no dupes).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/sw_alpha")
+    })
+    v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, disk_a0)
+    provide { marrow.SimHostV2(sim2) } {
+        on_init()
+        assert on_world_load()
+        assert on_world_load()
+        // Failed drops leave the blob intact without dirtying the save store.
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } {
+            let _: u64 = on_server_tick()
+        }
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 2u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    let dirty_after_load: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim2, |mut s: marrow.SimState| -> bool {
+        s.save_dirty
+    })
+    assert !dirty_after_load
+
+    // 3. Switch A -> B -> A while owner is absent and drops failed: World A recovers both entries.
+    let disk_a1: Option<Vec<u8>> = v2t_take_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY)
+    assert disk_a1.is_some()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/sw_beta")
+    })
+    v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, .None)
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 0u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/sw_alpha")
+    })
+    v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, disk_a1)
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 2u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // 4. Partial delivery drops the 3 plain ingots and updates the saved remainder to only the unconvertible stack.
+    provide { marrow.SimHostV2(sim2) } {
+        let _: u64 = on_server_tick()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].stack == unconv
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    assert v2t_count_dropped_item(sim2, ing_bits) == 3i64
+    let disk_a2: Option<Vec<u8>> = v2t_take_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY)
+    assert disk_a2.is_some()
+
+    // Reloading A via A -> B -> A restores only the 1 unconvertible remainder (no duplicate drop of the 3 ingots).
+    v2t_clear_dropped(sim2)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/sw_beta")
+    })
+    v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, .None)
+    provide { marrow.SimHostV2(sim2) } { assert on_world_load() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/sw_alpha")
+    })
+    v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, disk_a2)
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+        let _: u64 = on_server_tick()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].stack == unconv
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    assert v2t_count_dropped_item(sim2, ing_bits) == 0i64
+
+    // 5. Same-world reload replaces the in-memory queue when the saved blob is cleared externally.
+    v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, .None)
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 0u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // 6. Save failure marks pending_save_failed, retains unsaved items on same-world absent reload, and retries cleanly.
+    std.sync.Shared.with_mutex<V2tSaveGate, ()>(sgate, |mut g: V2tSaveGate| {
+        g.reject_save = true
+        g.save_calls = 0u64
+    })
+    provide { marrow.SimHostV2(sim2) } {
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                let _: bool = ehk_push_pending_entry(
+                    mut box_val.state.screen.pending_returns,
+                    EmberPendingReturn {
+                        owner_id: 1u64
+                        dim: 0i32
+                        bx: 4i32
+                        by: 64i32
+                        bz: 8i32
+                        slot_id: -1i32
+                        stack: storage.SlotStack.new(ing_bits, 2i32, 64i32, 0u32)
+                        retry_drop: false
+                    },
+                    EHK_PENDING_RETURNS_MAX,
+                )
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        provide { marrow.Save = V2tGatedSave(sim2, sgate) } {
+            match ehk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let box_val: EmberLiveBox = move slot
+                    ehk_sync_pending_returns_blob(mut box_val, false)
+                    assert box_val.pending_save_failed
+                    ehk_release_live_box(handle, persisted, move box_val)
+                }
+                _ => assert false,
+            }
+        }
+        assert on_world_load()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        let _: u64 = on_server_tick()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert !box_val.pending_save_failed
+                assert box_val.has_saved_pending_blob
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    assert v2t_take_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY).is_some()
+}
+
+test "ember_v2_pending_returns_defer_persisted_nonzero_meta_id_across_restart" {
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let gate: std.sync.Shared<std.sync.Mutex<V2tCloseGate>> = std.sync.Shared.new_mutex<V2tCloseGate>(V2tCloseGate {
+        reject_close: false
+        close_calls: 0u64
+        reject_drop: true
+    })
+    defer {
+        std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+            g.reject_drop = false
+            g.transient_drop = false
+        })
+        provide { marrow.SimHostV2(sim1) } {
+            on_shutdown()
+            reset_live_state()
+        }
+        provide { marrow.SimHostV2(sim2) } {
+            on_shutdown()
+            reset_live_state()
+        }
+        std.sync.Shared.release_mutex(move gate)
+        marrow.sim_close(move sim1)
+        marrow.sim_close(move sim2)
+    }
+
+    let ing_bits: u64 = ingot_key().bits
+    let emb_meta_bits: u64 = resource.key_with_meta(ingot_key(), 7u32).bits
+    let want_meta1_bits: u64 = resource.key_with_meta(ingot_key(), 1u32).bits
+    let _: ai.EntityId = marrow.sim_add_player(sim2, 1u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 })
+    let _: ai.EntityId = marrow.sim_add_player(sim2, 2u32, 0i32, marrow.Vec3d { x: 5.0f64, y: 64.0f64, z: 8.0f64 })
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim1, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/meta_restart")
+    })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/meta_restart")
+    })
+
+    // 1. Save plain ingot (meta 0), meta_id=1 ingot, and embedded-meta ingot (key meta 7, stack meta 0).
+    provide { marrow.SimHostV2(sim1) } {
+        on_init()
+        assert on_world_load()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                let _: bool = ehk_push_pending_entry(
+                    mut box_val.state.screen.pending_returns,
+                    EmberPendingReturn {
+                        owner_id: 1u64, dim: 0i32, bx: 4i32, by: 64i32, bz: 8i32, slot_id: -1i32,
+                        stack: storage.SlotStack.new(ing_bits, 1i32, 64i32, 0u32),
+                        retry_drop: true,
+                    },
+                    EHK_PENDING_RETURNS_MAX,
+                )
+                let _: bool = ehk_push_pending_entry(
+                    mut box_val.state.screen.pending_returns,
+                    EmberPendingReturn {
+                        owner_id: 1u64, dim: 0i32, bx: 4i32, by: 64i32, bz: 8i32, slot_id: -1i32,
+                        stack: storage.SlotStack.new(ing_bits, 2i32, 64i32, 1u32),
+                        retry_drop: true,
+                    },
+                    EHK_PENDING_RETURNS_MAX,
+                )
+                let _: bool = ehk_push_pending_entry(
+                    mut box_val.state.screen.pending_returns,
+                    EmberPendingReturn {
+                        owner_id: 1u64, dim: 0i32, bx: 4i32, by: 64i32, bz: 8i32, slot_id: -1i32,
+                        stack: storage.SlotStack.new(emb_meta_bits, 1i32, 64i32, 0u32),
+                        retry_drop: true,
+                    },
+                    EHK_PENDING_RETURNS_MAX,
+                )
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim1, gate) } { on_shutdown() }
+    }
+    assert v2t_copy_save_blob(sim1, sim2, EMBER_PENDING_RETURNS_SAVE_KEY)
+
+    // 2. Fresh runtime loads blob: plain ingot drops; both meta stacks remain deferred and are never dropped.
+    provide { marrow.SimHostV2(sim2) } {
+        on_init()
+        assert on_world_load()
+        let _: u64 = on_server_tick()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 2u64
+                assert box_val.state.screen.pending_returns[0u64].meta_unresolved
+                assert !box_val.state.screen.pending_returns[0u64].retry_drop
+                assert box_val.state.screen.pending_returns[0u64].stack.meta_id == 1u32
+                assert box_val.state.screen.pending_returns[1u64].meta_unresolved
+                assert !box_val.state.screen.pending_returns[1u64].retry_drop
+                assert box_val.state.screen.pending_returns[1u64].stack.item_hash == emb_meta_bits
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    assert v2t_count_dropped_item(sim2, ing_bits) == 1i64
+    assert v2t_count_dropped_item(sim2, want_meta1_bits) == 0i64
+    assert v2t_count_dropped_item(sim2, emb_meta_bits) == 0i64
+    let saw_defer_log: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim2, |mut s: marrow.SimState| -> bool {
+        v2t_has_log(s, "ember: keeping 2 pending forge return(s) deferred; persisted non-zero metadata IDs require canonical component bytes")
+    })
+    assert saw_defer_log
+
+    // 3. Owner 1 opening the forge does not pull deferred meta stacks into the live session, and a fresh live
+    //    meta_id=1 stack never merges with the deferred meta_id=1 stack.
+    marrow.sim_set_event_context(sim2, v2t_forge_place_event(1u32, 0i32, 4i32, 64i32, 8i32))
+    provide { marrow.SimHostV2(sim2) } { assert on_block_place() }
+    marrow.sim_set_event_context(sim2, v2t_forge_interact_event(1u32, 0i32, 4i32, 64i32, 8i32))
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_block_interact()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert v2t_count_session_player_item(box_val.state.screen.session, ing_bits, 1u32) == 0i64
+                assert v2t_count_session_player_item(box_val.state.screen.session, emb_meta_bits, 0u32) == 0i64
+                assert box_val.state.screen.pending_returns.len() == 2u64
+                box_val.state.screen.session.carried = storage.SlotStack.new(ing_bits, 1i32, 64i32, 1u32)
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    marrow.sim_set_event_context(sim2, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
+    provide { marrow.SimHostV2(sim2) } {
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } { assert on_block_interact() }
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                // 2 deferred + 1 distinct live entry (not merged with deferred meta_id=1).
+                assert box_val.state.screen.pending_returns.len() == 3u64
+                assert !box_val.state.screen.pending_returns[2u64].meta_unresolved
+                assert box_val.state.screen.pending_returns[2u64].retry_drop
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        // Re-enabling drops releases only the fresh live meta_id=1 stack (count 1).
+        let _: u64 = on_server_tick()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 2u64
+                assert box_val.state.screen.pending_returns[0u64].meta_unresolved
+                assert box_val.state.screen.pending_returns[0u64].stack.count == 2i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    assert v2t_count_dropped_item(sim2, want_meta1_bits) == 1i64
+
+    // 4. Legacy v1 blob with only RETRY_DROP (bit 0) and two separate meta_id=1 records decodes both as
+    //    deferred without merging them together, and neither drops.
+    let wh: [u8; 32] = std.hash.blake3("/worlds/meta_restart")
+    let raw_len: u64 = EHK_PENDING_SAVE_HDR_BYTES + EHK_CMD_WORLD_HASH_BYTES + 2u64 * EHK_PENDING_SAVE_REC_BYTES
+    let raw: Vec<u8> = Vec.with_capacity<u8>(raw_len)
+    while raw.len() < raw_len { raw.push(0u8) }
+    wire.put_u32_le(mut raw.view_of_mut(), 0u64, EHK_PENDING_SAVE_FLAG_WORLD_HASH)
+    wire.put_u32_le(mut raw.view_of_mut(), 4u64, 2u32)
+    let wi: u64 = 0u64
+    while wi < EHK_CMD_WORLD_HASH_BYTES {
+        raw[EHK_PENDING_SAVE_HDR_BYTES + wi] = wh[wi]
+        wi += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < 2u64 {
+        let off: u64 = EHK_PENDING_SAVE_HDR_BYTES + EHK_CMD_WORLD_HASH_BYTES + ri * EHK_PENDING_SAVE_REC_BYTES
+        wire.put_u64_le(mut raw.view_of_mut(), off + 0u64, 1u64)
+        wire.put_u64_le(mut raw.view_of_mut(), off + 24u64, ing_bits)
+        wire.put_i32_le(mut raw.view_of_mut(), off + 32u64, 1i32)
+        wire.put_i32_le(mut raw.view_of_mut(), off + 36u64, 64i32)
+        wire.put_u32_le(mut raw.view_of_mut(), off + 40u64, 1u32)
+        wire.put_u32_le(mut raw.view_of_mut(), off + 44u64, EHK_PENDING_REC_FLAG_RETRY_DROP)
+        ri += 1u64
+    }
+    let legacy_blob: Vec<u8> = save.encode_blob(EMBER_PENDING_RETURNS_SAVE_KEY, EHK_PENDING_SAVE_VERSION, raw.view_of(), false)
+    v2t_clear_dropped(sim2)
+    v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, .Some(move legacy_blob))
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+        let _: u64 = on_server_tick()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 2u64
+                assert box_val.state.screen.pending_returns[0u64].meta_unresolved
+                assert !box_val.state.screen.pending_returns[0u64].retry_drop
+                assert box_val.state.screen.pending_returns[1u64].meta_unresolved
+                assert !box_val.state.screen.pending_returns[1u64].retry_drop
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    assert v2t_count_dropped_item(sim2, want_meta1_bits) == 0i64
 }
 

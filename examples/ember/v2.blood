@@ -97,7 +97,8 @@ pub const EMBER_SPEED_CFG_KEY: str = "ember.speed"
 pub const EMBER_RATE_CFG_KEY: str = "ember.rate"
 
 /// `marrow.Core` config key selecting an optional Minecraft-native HUD inspector plate
-/// (`"config"`, `"sync"`, `"save_v1"`, `"save_v2"`, or empty/unset when disabled).
+/// (`"config"`, `"sync"`, `"sync_out_of_range"`, `"save_v1"`, `"save_v2"`, or empty/unset
+/// when disabled).
 pub const EMBER_INSPECTOR_CFG_KEY: str = "ember.inspector"
 
 priv const V2_SCENE_NONE: u8 = 0u8
@@ -127,6 +128,7 @@ priv const V2_INSP_CONFIG: u8 = 1u8
 priv const V2_INSP_SYNC: u8 = 2u8
 priv const V2_INSP_SAVE_V1: u8 = 3u8
 priv const V2_INSP_SAVE_V2: u8 = 4u8
+priv const V2_INSP_SYNC_OUT_OF_RANGE: u8 = 5u8
 
 // `GpuV2.particles_draw` blend mode selector (`0` = alpha, `1` = additive, `2` = cutout).
 // Distinct from `particle.BLEND_ADDITIVE` (`2`), which is the `ParticlePool` filter discriminant.
@@ -157,7 +159,7 @@ priv const EHK_HOOK_BLOCK_BREAK: u16 = 21u16
 priv const EHK_HOOK_BLOCK_INTERACT: u16 = 22u16
 priv const EHK_HOOK_ITEM_ACTION: u16 = 35u16
 priv const EHK_LIVE_BOX_TAG: u64 = 0x454D_4252_4C49_5631u64
-priv const EHK_LIVE_BOX_GEN: u64 = 4u64
+priv const EHK_LIVE_BOX_GEN: u64 = 5u64
 priv const EHK_PALETTE_RETRY_INTERVAL: u32 = 60u32
 
 priv const V2_COL_BG: u32 = 0x100A12E0u32
@@ -888,6 +890,8 @@ priv fn v2_parse_inspector_mode(raw: str) -> u8 {
         V2_INSP_CONFIG
     } else if eq_ascii_icase(b, "sync") {
         V2_INSP_SYNC
+    } else if eq_ascii_icase(b, "sync_out_of_range") {
+        V2_INSP_SYNC_OUT_OF_RANGE
     } else if eq_ascii_icase(b, "save_v1") {
         V2_INSP_SAVE_V1
     } else if eq_ascii_icase(b, "save_v2") {
@@ -1000,7 +1004,7 @@ priv fn v2_render_inspector_config() needs { marrow.Core, marrow.Save, marrow.Ui
     )
 }
 
-priv fn v2_render_inspector_sync(live_smelted: u64) needs { marrow.UiV2 } {
+priv fn v2_render_inspector_sync(mode: u8, live_smelted: u64) needs { marrow.UiV2 } {
     let srv: KilnNetServer = KilnNetServer.new()
     srv.state.smelted = live_smelted
     let entered: Vec<net.ChunkPos> = Vec.new<net.ChunkPos>()
@@ -1014,6 +1018,30 @@ priv fn v2_render_inspector_sync(live_smelted: u64) needs { marrow.UiV2 } {
         revision: rev1
     }
     let wire_req: Vec<u8> = encode_kiln_click(req)
+    if mode == V2_INSP_SYNC_OUT_OF_RANGE {
+        let far_ok: bool = match (try decode_kiln_click(wire_req.view_of())) {
+            .Ok { value } => validate_kiln_click(srv, 1u32, value, 90.0f64, 64.0f64, 2.0f64, 0i32),
+            .Err { .. } => false,
+        }
+        let rev_now: u32 = match srv.screens.get(1u32) {
+            .Some(sess) => sess.revision,
+            .None => rev1,
+        }
+        let far_lbl: str = if far_ok { "200 OK" } else { "403" }
+        let badge: str = if far_ok { "net" } else { "403" }
+        let accent: u32 = if far_ok { V2_INSP_COL_AMBER } else { V2_INSP_COL_ERR }
+        let status_lbl: str = if far_ok { "accepted" } else { "rejected" }
+        v2_render_inspector_plate(
+            "Ember \u{00B7} Sync Reject",
+            badge,
+            accent,
+            "Click #${KILN_CONTAINER_ID} \u{00B7} ${far_lbl} \u{00B7} rev ${rev_now}",
+            "Out of range \u{00B7} 90 > 8 blocks",
+            "Status ${status_lbl} (${far_lbl}) \u{00B7} ${srv.state.smelted} smelt",
+            accent,
+        )
+        return
+    }
     let ok_accepted: bool = match (try decode_kiln_click(wire_req.view_of())) {
         .Ok { value } => apply_kiln_click(mut srv, 1u32, value, 1.5f64, 64.5f64, 2.0f64, 0i32),
         .Err { .. } => false,
@@ -1123,8 +1151,8 @@ priv fn v2_render_inspector_save(mode: u8, live_smelted: u64, live_energy: i64) 
 priv fn v2_render_inspector(mode: u8, live_smelted: u64, live_energy: i64) needs { marrow.Core, marrow.Save, marrow.UiV2 } {
     if mode == V2_INSP_CONFIG {
         v2_render_inspector_config()
-    } else if mode == V2_INSP_SYNC {
-        v2_render_inspector_sync(live_smelted)
+    } else if mode == V2_INSP_SYNC || mode == V2_INSP_SYNC_OUT_OF_RANGE {
+        v2_render_inspector_sync(mode, live_smelted)
     } else if mode == V2_INSP_SAVE_V1 || mode == V2_INSP_SAVE_V2 {
         v2_render_inspector_save(mode, live_smelted, live_energy)
     }
@@ -1543,6 +1571,8 @@ priv const EHK_PENDING_SAVE_MAX_PAYLOAD_BYTES: u32 = 24616u32
 priv const EHK_PENDING_SAVE_MAX_BYTES: u64 = 24688u64
 priv const EHK_PENDING_SAVE_FLAG_WORLD_HASH: u32 = 1u32 << 0u32
 priv const EHK_PENDING_REC_FLAG_RETRY_DROP: u32 = 1u32 << 0u32
+priv const EHK_PENDING_REC_FLAG_UNRESOLVED_META: u32 = 1u32 << 1u32
+priv const EHK_PENDING_REC_FLAGS_MASK: u32 = EHK_PENDING_REC_FLAG_RETRY_DROP | EHK_PENDING_REC_FLAG_UNRESOLVED_META
 
 priv fn ehk_forge_fuel_hash() -> u64 {
     content.id_hash("minecraft", "coal")
@@ -1576,6 +1606,10 @@ pub struct EmberPendingReturn {
     pub stack: storage.SlotStack
     /// `true` when this entry holds overflow awaiting a retry of `marrow.WorldWrite.drop_item`.
     pub retry_drop: bool
+    /// `true` when this entry carries a persisted non-zero `meta_id` whose canonical
+    /// component bytes cannot be re-interned in the current runtime session. Deferred
+    /// entries remain pending verbatim and are never dropped or merged into live sessions.
+    pub meta_unresolved: bool = false
 }
 
 /// Per-frame player permissions passed to `render_forge_gui_v2` for `storage.apply_click`.
@@ -1867,7 +1901,7 @@ pub fn open_ember_forge_screen(
     bz: i32,
 ) -> bool needs { marrow.WorldWrite } {
     if screen.session.dropped_items.len() > 0u64 || screen.pending_returns.len() > 0u64 {
-        ehk_pump_pending_drops(mut screen)
+        let _: bool = ehk_pump_pending_drops(mut screen)
     }
     if !marrow.WorldWrite.open_screen(player_id, EMBER_FORGE_SCREEN_ID, dim, bx, by, bz) {
         return false
@@ -2054,6 +2088,25 @@ priv fn ehk_can_drop_stack(stack: storage.SlotStack) -> bool {
     ehk_slot_stack_to_drop_res(stack).is_some()
 }
 
+priv fn ehk_stack_has_nonzero_meta(ss: storage.SlotStack) -> bool {
+    if ss.meta_id != 0u32 {
+        return true
+    }
+    match ehk_slot_stack_to_drop_res(ss) {
+        .Some(rs) => resource.key_meta_hash(rs.key) != 0u32,
+        .None => {
+            if ehk_is_known_canonical_item_hash(ss.item_hash) {
+                false
+            } else {
+                let raw: resource.ResourceKey = resource.key_from_bits(ss.item_hash)
+                let base_bits: u64 = resource.key_base(raw).bits
+                (base_bits == ingot_key().bits || base_bits == emberite_ore_key().bits)
+                    && resource.key_meta_hash(raw) != 0u32
+            }
+        }
+    }
+}
+
 priv fn ehk_try_drop_stack_ex(dim: i32, bx: i32, by: i32, bz: i32, stack: storage.SlotStack) -> u8 needs { marrow.WorldWrite } {
     if storage.SlotStack.is_empty(stack) {
         return EHK_DROP_SETTLED
@@ -2116,6 +2169,8 @@ priv fn ehk_can_push_pending_entry(dst: [EmberPendingReturn], entry: EmberPendin
             && cur.bz == entry.bz
             && cur.slot_id == entry.slot_id
             && cur.retry_drop == entry.retry_drop
+            && !cur.meta_unresolved
+            && !entry.meta_unresolved
             && storage.SlotStack.can_merge(cur.stack, entry.stack)
             && cur.stack.count < lim
         {
@@ -2152,6 +2207,8 @@ priv fn ehk_push_pending_entry(mut dst: Vec<EmberPendingReturn>, entry: EmberPen
             && cur.bz == entry.bz
             && cur.slot_id == entry.slot_id
             && cur.retry_drop == entry.retry_drop
+            && !cur.meta_unresolved
+            && !entry.meta_unresolved
             && storage.SlotStack.can_merge(cur.stack, entry.stack)
             && cur.stack.count < lim
         {
@@ -2172,6 +2229,7 @@ priv fn ehk_push_pending_entry(mut dst: Vec<EmberPendingReturn>, entry: EmberPen
                 slot_id: cur.slot_id
                 stack: merged
                 retry_drop: cur.retry_drop
+                meta_unresolved: false
             }
             left -= add
         }
@@ -2194,6 +2252,7 @@ priv fn ehk_push_pending_entry(mut dst: Vec<EmberPendingReturn>, entry: EmberPen
             slot_id: entry.slot_id
             stack: part
             retry_drop: entry.retry_drop
+            meta_unresolved: entry.meta_unresolved
         })
         left -= chunk
     }
@@ -2588,7 +2647,7 @@ priv fn ehk_flush_pending_drops_ex(
         let entry: EmberPendingReturn = screen.pending_returns[ri]
         if !storage.SlotStack.is_empty(entry.stack) {
             let can_drop: bool = ehk_can_drop_stack(entry.stack)
-            if !skip_drops && (entry.retry_drop || include_returns) && (include_returns || attempts < EHK_DROP_ATTEMPTS_MAX) && can_drop {
+            if !entry.meta_unresolved && !skip_drops && (entry.retry_drop || include_returns) && (include_returns || attempts < EHK_DROP_ATTEMPTS_MAX) && can_drop {
                 attempts += 1u32
                 let rc: u8 = ehk_try_drop_stack_ex(entry.dim, entry.bx, entry.by, entry.bz, entry.stack)
                 let ok: bool = if require_settled { rc == EHK_DROP_SETTLED } else { rc != EHK_DROP_FAILED }
@@ -2605,7 +2664,9 @@ priv fn ehk_flush_pending_drops_ex(
                     wi += 1u64
                 }
             } else {
-                if include_returns {
+                if entry.meta_unresolved {
+                    entry.retry_drop = false
+                } else if include_returns {
                     entry.retry_drop = can_drop
                 } else if !can_drop {
                     entry.retry_drop = false
@@ -2625,17 +2686,26 @@ priv fn ehk_flush_pending_drops(mut screen: EmberForgeScreen, include_returns: b
     ehk_flush_pending_drops_ex(mut screen, include_returns, false, mut skip)
 }
 
-priv fn ehk_pump_pending_drops(mut screen: EmberForgeScreen) needs { marrow.WorldWrite } {
-    if screen.session.dropped_items.len() > 0u64 {
+priv fn ehk_pump_pending_drops(mut screen: EmberForgeScreen) -> bool needs { marrow.WorldWrite } {
+    let changed: bool = false
+    let had_dropped: u64 = screen.session.dropped_items.len()
+    if had_dropped > 0u64 {
         let _: bool = ehk_drain_session_dropped(mut screen)
+        if screen.session.dropped_items.len() != had_dropped {
+            changed = true
+        }
     }
     if screen.pending_returns.len() > 0u64 {
         let dropped: u32 = ehk_flush_pending_drops(mut screen, false)
-        if dropped > 0u32 && screen.session.dropped_items.len() > 0u64 {
-            let _: bool = ehk_drain_session_dropped(mut screen)
-            let _: u32 = ehk_flush_pending_drops(mut screen, false)
+        if dropped > 0u32 {
+            changed = true
+            if screen.session.dropped_items.len() > 0u64 {
+                let _: bool = ehk_drain_session_dropped(mut screen)
+                let _: u32 = ehk_flush_pending_drops(mut screen, false)
+            }
         }
     }
+    changed
 }
 
 priv fn ehk_restore_pending_returns_for_player(mut screen: EmberForgeScreen, player_id: u64) {
@@ -2647,7 +2717,7 @@ priv fn ehk_restore_pending_returns_for_player(mut screen: EmberForgeScreen, pla
     while ri < screen.pending_returns.len() {
         let entry: EmberPendingReturn = screen.pending_returns[ri]
         if !storage.SlotStack.is_empty(entry.stack) {
-            if entry.owner_id != player_id {
+            if entry.owner_id != player_id || entry.meta_unresolved {
                 screen.pending_returns[wi] = entry
                 wi += 1u64
             } else {
@@ -2839,7 +2909,16 @@ priv enum EmberPendingBlobLoad {
     Empty,
     WrongWorld,
     Invalid,
-    Matching { entries: Vec<EmberPendingReturn> },
+    Matching { entries: Vec<EmberPendingReturn>, raw_hash: [u8; 32] },
+}
+
+@derive(Copy)
+priv enum EmberPendingRestoreOutcome {
+    Loaded { raw_hash: [u8; 32] },
+    Empty,
+    Absent,
+    WrongWorld,
+    Invalid,
 }
 
 priv fn ehk_pending_world_matches(has_wh: bool, wh: [u8; 32], cur_world: Option<[u8; 32]>) -> bool {
@@ -2873,7 +2952,17 @@ priv fn ehk_encode_pending_returns(entries: [EmberPendingReturn], world_hash: Op
         let e: EmberPendingReturn = entries[i]
         let off: u64 = base_off + i * EHK_PENDING_SAVE_REC_BYTES
         let eff_max: i32 = storage.SlotStack.effective_max(e.stack)
-        let rflags: u32 = if e.retry_drop { EHK_PENDING_REC_FLAG_RETRY_DROP } else { 0u32 }
+        // Ember does not own a component intern table and SDK v2 has no lookup for host
+        // component bytes, so tag persisted non-zero metadata IDs as unresolved to avoid
+        // aliasing numeric IDs against a fresh JVM intern space after restart.
+        let unresolved_meta: bool = e.meta_unresolved || ehk_stack_has_nonzero_meta(e.stack)
+        let rflags: u32 = if unresolved_meta {
+            EHK_PENDING_REC_FLAG_UNRESOLVED_META
+        } else if e.retry_drop {
+            EHK_PENDING_REC_FLAG_RETRY_DROP
+        } else {
+            0u32
+        }
         wire.put_u64_le(mut raw.view_of_mut(), off + 0u64, e.owner_id)
         wire.put_i32_le(mut raw.view_of_mut(), off + 8u64, e.dim)
         wire.put_i32_le(mut raw.view_of_mut(), off + 12u64, e.bx)
@@ -2936,13 +3025,19 @@ priv fn ehk_decode_pending_returns(raw: [u8]) -> Option<EmberDecodedPendingRetur
         let max_st: i32 = wire.get_i32_le(p, off + 36u64)
         let meta_id: u32 = wire.get_u32_le(p, off + 40u64)
         let rflags: u32 = wire.get_u32_le(p, off + 44u64)
-        if (rflags & (~EHK_PENDING_REC_FLAG_RETRY_DROP)) != 0u32
+        if (rflags & (~EHK_PENDING_REC_FLAGS_MASK)) != 0u32
             || item_hash == 0u64
             || cnt <= 0i32
             || max_st <= 0i32
         {
             return .None
         }
+        let stack: storage.SlotStack = storage.SlotStack.new(item_hash, cnt, max_st, meta_id)
+        let meta_unresolved: bool = (rflags & EHK_PENDING_REC_FLAG_UNRESOLVED_META) != 0u32
+            || ehk_stack_has_nonzero_meta(stack)
+        let retry_drop: bool = !meta_unresolved
+            && (rflags & EHK_PENDING_REC_FLAG_RETRY_DROP) != 0u32
+            && ehk_can_drop_stack(stack)
         entries.push(EmberPendingReturn {
             owner_id: owner_id
             dim: dim
@@ -2950,8 +3045,9 @@ priv fn ehk_decode_pending_returns(raw: [u8]) -> Option<EmberDecodedPendingRetur
             by: by
             bz: bz
             slot_id: -1i32
-            stack: storage.SlotStack.new(item_hash, cnt, max_st, meta_id)
-            retry_drop: (rflags & EHK_PENDING_REC_FLAG_RETRY_DROP) != 0u32
+            stack: stack
+            retry_drop: retry_drop
+            meta_unresolved: meta_unresolved
         })
         i += 1u64
     }
@@ -2989,16 +3085,127 @@ priv fn ehk_read_pending_returns_blob(cur_world: Option<[u8; 32]>) -> EmberPendi
     if dec.entries.len() == 0u64 {
         .Empty
     } else {
-        .Matching { entries: move dec.entries }
+        .Matching { entries: move dec.entries, raw_hash: std.hash.blake3(buf.view_of()) }
     }
 }
 
-priv fn ehk_write_empty_pending_returns_blob(cur_world: Option<[u8; 32]>) needs { marrow.Save } {
+priv fn ehk_write_empty_pending_returns_blob(cur_world: Option<[u8; 32]>) -> bool needs { marrow.Save } {
     let empty_entries: [EmberPendingReturn] = []
     let encoded: Vec<u8> = ehk_encode_pending_returns(empty_entries, cur_world)
     if marrow.Save.save_blob(EMBER_PENDING_RETURNS_SAVE_KEY, encoded.view_of()) {
         marrow.Save.mark_dirty()
+        true
+    } else {
+        false
     }
+}
+
+priv fn ehk_screen_has_unresolved(screen: EmberForgeScreen) -> bool {
+    screen.pending_returns.len() > 0u64
+        || screen.session.dropped_items.len() > 0u64
+        || !storage.SlotStack.is_empty(screen.session.carried)
+        || ehk_session_has_fuel(screen.session)
+        || screen.session_returns.len() > 0u64
+}
+
+priv fn ehk_fp_mix(acc: u64, v: u64) -> u64 {
+    let x: u64 = acc ^ v ^ 0x9E37_79B9_7F4A_7C15u64
+    let r: u64 = (x << 13u32) | (x >> 51u32)
+    r ^ (x >> 7u32)
+}
+
+priv fn ehk_i32_bits(v: i32) -> u64 {
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut buf, 0u64, v)
+    wire.get_u32_le(buf, 0u64).to_u64()
+}
+
+priv fn ehk_fp_mix_stack(acc: u64, st: storage.SlotStack) -> u64 {
+    let h: u64 = ehk_fp_mix(acc, st.item_hash)
+    h = ehk_fp_mix(h, ehk_i32_bits(st.count))
+    h = ehk_fp_mix(h, ehk_i32_bits(st.max_stack))
+    ehk_fp_mix(h, st.meta_id.to_u64())
+}
+
+priv fn ehk_fp_mix_pending(acc: u64, e: EmberPendingReturn) -> u64 {
+    let h: u64 = ehk_fp_mix(acc, e.owner_id)
+    h = ehk_fp_mix(h, ehk_i32_bits(e.dim))
+    h = ehk_fp_mix(h, ehk_i32_bits(e.bx))
+    h = ehk_fp_mix(h, ehk_i32_bits(e.by))
+    h = ehk_fp_mix(h, ehk_i32_bits(e.bz))
+    h = ehk_fp_mix(h, ehk_i32_bits(e.slot_id))
+    let flags: u64 = (if e.retry_drop { 1u64 } else { 0u64 }) | (if e.meta_unresolved { 2u64 } else { 0u64 })
+    h = ehk_fp_mix(h, flags)
+    ehk_fp_mix_stack(h, e.stack)
+}
+
+priv fn ehk_screen_unresolved_fp(screen: EmberForgeScreen) -> (u64, u64, i64) {
+    let h: u64 = 0x517C_C1B7_2722_0A95u64
+    let n: u64 = 0u64
+    let total: i64 = 0i64
+    let pi: u64 = 0u64
+    while pi < screen.pending_returns.len() {
+        let e: EmberPendingReturn = screen.pending_returns[pi]
+        if !storage.SlotStack.is_empty(e.stack) {
+            h = ehk_fp_mix_pending(h, e)
+            n += 1u64
+            total = std.i64.saturating_add(total, e.stack.count.to_i64())
+        }
+        pi += 1u64
+    }
+    let di: u64 = 0u64
+    while di < screen.session.dropped_items.len() {
+        let ds: storage.SlotStack = screen.session.dropped_items[di]
+        if !storage.SlotStack.is_empty(ds) {
+            h = ehk_fp_mix(h, 0xD101u64)
+            h = ehk_fp_mix_stack(h, ds)
+            n += 1u64
+            total = std.i64.saturating_add(total, ds.count.to_i64())
+        }
+        di += 1u64
+    }
+    if !storage.SlotStack.is_empty(screen.session.carried) {
+        h = ehk_fp_mix(h, 0xCA01u64)
+        h = ehk_fp_mix_stack(h, screen.session.carried)
+        n += 1u64
+        total = std.i64.saturating_add(total, screen.session.carried.count.to_i64())
+    }
+    if ehk_session_is_forge_layout(screen.session) {
+        let fuel: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL)
+        if !storage.SlotStack.is_empty(fuel) {
+            h = ehk_fp_mix(h, 0xF001u64)
+            h = ehk_fp_mix_stack(h, fuel)
+            n += 1u64
+            total = std.i64.saturating_add(total, fuel.count.to_i64())
+        }
+    }
+    let si: u64 = 0u64
+    while si < screen.session_returns.len() {
+        let e: EmberPendingReturn = screen.session_returns[si]
+        if !storage.SlotStack.is_empty(e.stack) {
+            let slot_cnt: i32 = if e.slot_id >= FORGE_GUI_SLOT_INV_START.to_i32()
+                && e.slot_id < FORGE_GUI_TOTAL_SLOTS.to_i32()
+            {
+                let cur_s: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, e.slot_id.to_u16())
+                if !storage.SlotStack.is_empty(cur_s) && storage.SlotStack.can_merge(cur_s, e.stack) {
+                    if cur_s.count < e.stack.count { cur_s.count } else { e.stack.count }
+                } else {
+                    0i32
+                }
+            } else {
+                0i32
+            }
+            if slot_cnt > 0i32 {
+                h = ehk_fp_mix(h, 0x5E01u64)
+                h = ehk_fp_mix_pending(h, e)
+                h = ehk_fp_mix(h, slot_cnt.to_u64())
+                n += 1u64
+                total = std.i64.saturating_add(total, slot_cnt.to_i64())
+            }
+        }
+        si += 1u64
+    }
+    (h, n, total)
 }
 
 priv fn ehk_collect_unresolved_screen_returns(screen: EmberForgeScreen) -> Vec<EmberPendingReturn> {
@@ -3097,40 +3304,108 @@ priv fn ehk_collect_unresolved_screen_returns(screen: EmberForgeScreen) -> Vec<E
     out
 }
 
-priv fn ehk_sync_pending_returns_blob_on_shutdown(screen: EmberForgeScreen) needs { marrow.Core, marrow.Save } {
+priv fn ehk_sync_pending_returns_blob(mut box_val: EmberLiveBox, on_shutdown_flag: bool) needs { marrow.Core, marrow.Save } {
+    if !on_shutdown_flag
+        && !box_val.has_saved_pending_blob
+        && !box_val.pending_save_failed
+        && !ehk_screen_has_unresolved(box_val.state.screen)
+    {
+        return
+    }
     let cur_world: Option<[u8; 32]> = ehk_current_world_hash()
-    let unresolved: Vec<EmberPendingReturn> = ehk_collect_unresolved_screen_returns(screen)
+    if box_val.has_pending_world_hash {
+        match cur_world {
+            .Some(cw) => {
+                if !ehk_hash32_eq(box_val.pending_world_hash, cw) {
+                    return
+                }
+            }
+            .None => return,
+        }
+    }
+    ehk_reconcile_session_returns(box_val.state.screen.session, mut box_val.state.screen.session_returns)
+    let unresolved: Vec<EmberPendingReturn> = ehk_collect_unresolved_screen_returns(box_val.state.screen)
     if unresolved.len() > 0u64 {
         let encoded: Vec<u8> = ehk_encode_pending_returns(unresolved.view_of(), cur_world)
+        let digest: [u8; 32] = std.hash.blake3(encoded.view_of())
+        if !box_val.pending_save_failed
+            && box_val.has_saved_pending_blob
+            && box_val.has_saved_pending_hash
+            && ehk_hash32_eq(box_val.saved_pending_hash, digest)
+        {
+            return
+        }
         if marrow.Save.save_blob(EMBER_PENDING_RETURNS_SAVE_KEY, encoded.view_of()) {
             marrow.Save.mark_dirty()
+            box_val.has_saved_pending_blob = true
+            box_val.has_saved_pending_hash = true
+            box_val.saved_pending_hash = digest
+            box_val.pending_save_failed = false
         } else {
-            marrow.Core.log(marrow.LogLevel.Warn, "ember: failed to persist unresolved forge returns on shutdown")
+            box_val.pending_save_failed = true
+            if on_shutdown_flag {
+                marrow.Core.log(marrow.LogLevel.Warn, "ember: failed to persist unresolved forge returns on shutdown")
+            }
         }
         return
     }
+    if !on_shutdown_flag && !box_val.has_saved_pending_blob && !box_val.pending_save_failed {
+        return
+    }
     match ehk_read_pending_returns_blob(cur_world) {
-        .Matching { entries: _ } => ehk_write_empty_pending_returns_blob(cur_world),
-        _ => {},
+        .Matching { .. } => {
+            if ehk_write_empty_pending_returns_blob(cur_world) {
+                box_val.has_saved_pending_blob = false
+                box_val.has_saved_pending_hash = false
+                box_val.saved_pending_hash = [0u8; 32]
+                box_val.pending_save_failed = false
+            } else {
+                box_val.pending_save_failed = true
+            }
+        }
+        _ => {
+            box_val.has_saved_pending_blob = false
+            box_val.has_saved_pending_hash = false
+            box_val.saved_pending_hash = [0u8; 32]
+            box_val.pending_save_failed = false
+        }
     }
 }
 
-priv fn ehk_restore_persisted_pending_returns(mut screen: EmberForgeScreen, cur_world: Option<[u8; 32]>) -> bool needs { marrow.Core, marrow.Save } {
+priv fn ehk_restore_persisted_pending_returns(
+    mut screen: EmberForgeScreen,
+    cur_world: Option<[u8; 32]>,
+) -> EmberPendingRestoreOutcome needs { marrow.Core, marrow.Save } {
     match ehk_read_pending_returns_blob(cur_world) {
-        .Matching { entries } => {
+        .Matching { entries, raw_hash } => {
+            let unresolved_meta_cnt: u64 = 0u64
             let i: u64 = 0u64
             while i < entries.len() {
-                let _: bool = ehk_push_pending_entry(mut screen.pending_returns, entries[i], EHK_PENDING_SAVE_MAX_ENTRIES)
+                let e: EmberPendingReturn = entries[i]
+                if ehk_push_pending_entry(mut screen.pending_returns, e, EHK_PENDING_SAVE_MAX_ENTRIES)
+                    && e.meta_unresolved
+                {
+                    unresolved_meta_cnt += 1u64
+                }
                 i += 1u64
             }
-            ehk_write_empty_pending_returns_blob(cur_world)
-            true
+            if unresolved_meta_cnt > 0u64 {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "ember: keeping ${unresolved_meta_cnt} pending forge return(s) deferred; persisted non-zero metadata IDs require canonical component bytes",
+                )
+            }
+            // Keep the saved blob intact until delivery or ownership changes; reload replaces
+            // the in-memory queue so repeated loads never duplicate and world switches never lose items.
+            .Loaded { raw_hash: raw_hash }
         }
+        .Empty => .Empty,
+        .Absent => .Absent,
+        .WrongWorld => .WrongWorld,
         .Invalid => {
             marrow.Core.log(marrow.LogLevel.Warn, "ember: ignoring corrupt pending forge returns save blob")
-            false
+            .Invalid
         }
-        _ => false,
     }
 }
 
@@ -4202,6 +4477,10 @@ priv struct EmberLiveBox {
     pub legacy_cmd_blob: EmberLegacyBlobRef
     pub has_pending_world_hash: bool = false
     pub pending_world_hash: [u8; 32] = [0u8; 32]
+    pub has_saved_pending_blob: bool = false
+    pub has_saved_pending_hash: bool = false
+    pub saved_pending_hash: [u8; 32] = [0u8; 32]
+    pub pending_save_failed: bool = false
     pub state: EmberLiveState
 }
 
@@ -4251,6 +4530,10 @@ priv fn ehk_fresh_box() -> EmberLiveBox {
         legacy_cmd_blob: EmberLegacyBlobRef {}
         has_pending_world_hash: false
         pending_world_hash: [0u8; 32]
+        has_saved_pending_blob: false
+        has_saved_pending_hash: false
+        saved_pending_hash: [0u8; 32]
+        pending_save_failed: false
         state: EmberLiveState.new()
     }
 }
@@ -4738,16 +5021,37 @@ pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite, marrow
             }
             let fresh_screen: EmberForgeScreen = EmberForgeScreen.new()
             fresh_screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
-            let restored_from_blob: bool = ehk_restore_persisted_pending_returns(mut fresh_screen, cur_world)
-            if !restored_from_blob && same_world_pending {
-                let pi: u64 = 0u64
-                while pi < box_val.state.screen.pending_returns.len() {
-                    let _: bool = ehk_push_pending_entry(
-                        mut fresh_screen.pending_returns,
-                        box_val.state.screen.pending_returns[pi],
-                        EHK_PENDING_SAVE_MAX_ENTRIES,
-                    )
-                    pi += 1u64
+            let restore: EmberPendingRestoreOutcome = ehk_restore_persisted_pending_returns(mut fresh_screen, cur_world)
+            match restore {
+                .Loaded { raw_hash } => {
+                    box_val.has_saved_pending_blob = true
+                    box_val.has_saved_pending_hash = true
+                    box_val.saved_pending_hash = raw_hash
+                    box_val.pending_save_failed = false
+                }
+                .Absent => {
+                    box_val.has_saved_pending_blob = false
+                    box_val.has_saved_pending_hash = false
+                    box_val.saved_pending_hash = [0u8; 32]
+                    if same_world_pending && box_val.pending_save_failed {
+                        let pi: u64 = 0u64
+                        while pi < box_val.state.screen.pending_returns.len() {
+                            let _: bool = ehk_push_pending_entry(
+                                mut fresh_screen.pending_returns,
+                                box_val.state.screen.pending_returns[pi],
+                                EHK_PENDING_SAVE_MAX_ENTRIES,
+                            )
+                            pi += 1u64
+                        }
+                    } else {
+                        box_val.pending_save_failed = false
+                    }
+                }
+                _ => {
+                    box_val.has_saved_pending_blob = false
+                    box_val.has_saved_pending_hash = false
+                    box_val.saved_pending_hash = [0u8; 32]
+                    box_val.pending_save_failed = false
                 }
             }
             match cur_world {
@@ -4815,7 +5119,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldWrite, marro
             }
             box_val.palette_retry_cooldown = 0u32
             let flushed_all: bool = ehk_flush_screen_items_on_shutdown(mut box_val.state.screen)
-            ehk_sync_pending_returns_blob_on_shutdown(box_val.state.screen)
+            ehk_sync_pending_returns_blob(mut box_val, true)
             keep_box = persisted && !flushed_all
             if keep_box {
                 marrow.Core.log(
@@ -4918,7 +5222,7 @@ pub fn on_block_place_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
 /// Unregisters `EmberForge` `PortBus` endpoints and closes its screen when the tracked
 /// `ember:forge` block is broken, or clears a tracked `ember:pedestal` relic showcase.
 /// Returns `true` when matched.
-pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let allow_forge: bool = ev.block_hash == 0u64 || ev.block_hash == forge_id()
     let allow_pedestal: bool = ev.block_hash == 0u64 || ev.block_hash == pedestal_id()
@@ -4963,8 +5267,9 @@ pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
                     }
                 }
                 if box_val.state.screen.session.dropped_items.len() > 0u64 || box_val.state.screen.pending_returns.len() > 0u64 {
-                    ehk_pump_pending_drops(mut box_val.state.screen)
+                    let _: bool = ehk_pump_pending_drops(mut box_val.state.screen)
                 }
+                ehk_sync_pending_returns_blob(mut box_val, false)
                 box_val.state.blocks_broken += 1u64
                 box_val.state.last_event_hook = ev.hook_id
                 box_val.state.last_player_id = ev.player_id
@@ -4997,7 +5302,7 @@ priv fn ehk_interact_box(
     is_pedestal: bool,
     allow_forge: bool,
     allow_pedestal: bool,
-) -> bool needs { marrow.Core, marrow.WorldWrite } {
+) -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let forge_match: bool = allow_forge
         && box_val.state.forge_placed
         && box_val.state.forge_dim == ev.dim
@@ -5005,8 +5310,10 @@ priv fn ehk_interact_box(
         && box_val.state.forge_y == ev.y
         && box_val.state.forge_z == ev.z
     if forge_match || is_forge {
-        if box_val.state.screen.session.dropped_items.len() > 0u64 || box_val.state.screen.pending_returns.len() > 0u64 {
+        let pumped: bool = if box_val.state.screen.session.dropped_items.len() > 0u64 || box_val.state.screen.pending_returns.len() > 0u64 {
             ehk_pump_pending_drops(mut box_val.state.screen)
+        } else {
+            false
         }
         if !forge_match
             && box_val.state.forge_placed
@@ -5019,12 +5326,21 @@ priv fn ehk_interact_box(
                 box_val.forge_ports_mask,
             )
         {
+            if pumped {
+                ehk_sync_pending_returns_blob(mut box_val, false)
+            }
             return false
         }
         if !marrow.WorldWrite.open_screen(ev.player_id, EMBER_FORGE_SCREEN_ID, ev.dim, ev.x, ev.y, ev.z) {
+            if pumped {
+                ehk_sync_pending_returns_blob(mut box_val, false)
+            }
             return false
         }
         if !forge_match && !ehk_register_forge_at(mut box_val, ev.dim, ev.x, ev.y, ev.z) {
+            if pumped {
+                ehk_sync_pending_returns_blob(mut box_val, false)
+            }
             return false
         }
         ehk_apply_forge_smelt_ticks(mut box_val.state)
@@ -5049,6 +5365,7 @@ priv fn ehk_interact_box(
             if !ehk_finalize_replace_session_items(mut box_val.state.screen, ev.player_id.to_u64(), prev_same_forge) {
                 box_val.state.screen.open = false
                 ehk_try_close_host_forge_screen(mut box_val)
+                ehk_sync_pending_returns_blob(mut box_val, false)
                 return false
             }
         }
@@ -5061,6 +5378,7 @@ priv fn ehk_interact_box(
             ev.y,
             ev.z,
         )
+        ehk_sync_pending_returns_blob(mut box_val, false)
         box_val.pending_host_close_screen = false
         box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
         box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
@@ -5100,7 +5418,7 @@ priv fn ehk_interact_box(
 /// relic showcase above a placed `ember:pedestal`. When `ev.block_hash` explicitly names
 /// `ember:forge` or `ember:pedestal` at an untracked coordinate (such as `/setblock`),
 /// lazily registers the block before completing the interaction. Returns `true` when handled.
-pub fn on_block_interact_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+pub fn on_block_interact_v2() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let is_forge: bool = ev.block_hash == forge_id()
     let is_pedestal: bool = ev.block_hash == pedestal_id()
@@ -5718,7 +6036,7 @@ pub fn on_world_render_v2() -> u32 needs { marrow.Core, marrow.GpuV2 } {
 /// Advances `server_ticks`, synchronizes `EmberForge` `PortBus` IO when placed, burns
 /// fuel or Molten Ember when needed, steps `EmberForge.tick`, and unlocks
 /// `ADV_FIRST_SPARK` (queueing its toast) on the first completed smelt.
-pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let tick: u64 = marrow.Core.tick()
     match ehk_acquire_live_box() {
         .Busy => {}
@@ -5727,8 +6045,11 @@ pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.
             defer ehk_release_live_box(handle, persisted, move box_val)
             server_tick_v2(mut box_val.state.state)
             ehk_apply_forge_smelt_ticks(mut box_val.state)
+            let pending_changed: bool = box_val.pending_save_failed
             if box_val.state.screen.session.dropped_items.len() > 0u64 || box_val.state.screen.pending_returns.len() > 0u64 {
-                ehk_pump_pending_drops(mut box_val.state.screen)
+                if ehk_pump_pending_drops(mut box_val.state.screen) {
+                    pending_changed = true
+                }
             }
             if box_val.state.forge_placed {
                 let (_, _, _): (i64, i64, i64) = ember_forge_sync_ports(
@@ -5741,7 +6062,9 @@ pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.
                     box_val.state.forge_fluid_cap_mb,
                     !box_val.state.screen.open,
                 )
-                let _: bool = consume_forge_fuel_tick(mut box_val.state.screen, mut box_val.state.forge)
+                if consume_forge_fuel_tick(mut box_val.state.screen, mut box_val.state.forge) {
+                    pending_changed = true
+                }
                 let next_need: i64 = forge_next_tick_energy_need(mut box_val.state.forge, box_val.state.recipes)
                 let stored_e: i64 = EmberForge.energy_stored(box_val.state.forge)
                 if next_need > 0i64
@@ -5793,6 +6116,9 @@ pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.
                     box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
                     box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
                 }
+            }
+            if pending_changed {
+                ehk_sync_pending_returns_blob(mut box_val, false)
             }
         }
     }
@@ -5862,6 +6188,12 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
         .Ready { handle, persisted, slot } => {
             let box_val: EmberLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
+            let track_fp: bool = box_val.has_saved_pending_blob || box_val.state.screen.open || ehk_screen_has_unresolved(box_val.state.screen)
+            let fp_before: (u64, u64, i64) = if track_fp {
+                ehk_screen_unresolved_fp(box_val.state.screen)
+            } else {
+                (0u64, 0u64, 0i64)
+            }
             let _: bool = ehk_poll_escape_close(mut box_val)
             if box_val.pending_host_close_screen && !ehk_host_owns_forge_screen() {
                 box_val.pending_host_close_screen = false
@@ -5898,6 +6230,9 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
                     th,
                     ForgeGuiOptions {},
                 )
+            }
+            if box_val.pending_save_failed || (track_fp && ehk_screen_unresolved_fp(box_val.state.screen) != fp_before) {
+                ehk_sync_pending_returns_blob(mut box_val, false)
             }
             if box_val.state.active_toast_ticks == 0u32 && box_val.state.adv_progress.toasts.len() > 0u64 {
                 if ehk_pop_next_toast_node(box_val.state.adv_tree, mut box_val.state.adv_progress) is .Some(nidx) {
@@ -6091,12 +6426,12 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite } {
 }
 
 /// Canonical 0-argument `.BlockBreak` entrypoint forwarding to `on_block_break_v2`.
-pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite } {
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     on_block_break_v2()
 }
 
 /// Canonical 0-argument `.BlockInteract` entrypoint forwarding to `on_block_interact_v2`.
-pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite } {
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     on_block_interact_v2()
 }
 
@@ -6147,7 +6482,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
 }
 
 /// Canonical 0-argument `.ServerTick` entrypoint forwarding to `on_server_tick_v2`.
-pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     on_server_tick_v2()
 }
 
