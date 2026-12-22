@@ -715,6 +715,16 @@ priv struct EhkLiveBox {
     pub render_cache: EioRenderCache
     /// Resolved atlas sprite table paired with `render_cache`.
     pub render_atlas: EioRenderAtlas
+    /// Tracked `PortBus` endpoints registered by this instance (avoids redundant calls).
+    pub port_eps: Vec<EhkPortEntry>
+    /// Parallel per-endpoint staging and echo-guard runtime state (lockstep with `port_eps`).
+    pub port_rt: Vec<EhkPortRuntime>
+    /// Open-addressed index mapping `PortEndpointKey` hash to dense index in `port_eps`.
+    pub port_buckets: Vec<u32>
+    /// Monotonic mark-and-sweep epoch used during `PortBus` endpoint reconciliation.
+    pub port_sync_epoch: u64
+    /// Cached `owner_mod_slot` observed on this instance's registered endpoints.
+    pub port_owner_slot: u16
 }
 
 priv enum EhkLiveClaim {
@@ -749,6 +759,11 @@ priv fn ehk_fresh_box(gen: u64) -> EhkLiveBox {
         gui_sdk: EioGuiSdkState.new()
         render_cache: EioRenderCache.new()
         render_atlas: EioRenderAtlas.full()
+        port_eps: Vec.new<EhkPortEntry>()
+        port_rt: Vec.new<EhkPortRuntime>()
+        port_buckets: Vec.new<u32>()
+        port_sync_epoch: 0u64
+        port_owner_slot: EHK_PORT_OWNER_UNKNOWN
     }
 }
 
@@ -957,6 +972,11 @@ priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u
                     gui_sdk: EioGuiSdkState.new()
                     render_cache: EioRenderCache.new()
                     render_atlas: EioRenderAtlas.full()
+                    port_eps: Vec.new<EhkPortEntry>()
+                    port_rt: Vec.new<EhkPortRuntime>()
+                    port_buckets: Vec.new<u32>()
+                    port_sync_epoch: 0u64
+                    port_owner_slot: EHK_PORT_OWNER_UNKNOWN
                 }
                 let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h, move updated)
                 return next_gen
@@ -978,6 +998,11 @@ priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u
         gui_sdk: EioGuiSdkState.new()
         render_cache: EioRenderCache.new()
         render_atlas: EioRenderAtlas.full()
+        port_eps: Vec.new<EhkPortEntry>()
+        port_rt: Vec.new<EhkPortRuntime>()
+        port_buckets: Vec.new<u32>()
+        port_sync_epoch: 0u64
+        port_owner_slot: EHK_PORT_OWNER_UNKNOWN
     }
     let new_h: u64 = match std.hot.try_box_new_shared<EhkLiveBox>(move fresh) {
         .Ok(val) => val,
@@ -1206,6 +1231,2013 @@ priv fn ehk_handle_chunk_event(expected_op: u32, loaded: bool) -> bool needs { m
 }
 
 // ---------------------------------------------------------------------------
+// Cross-Mod `PortBus` Registration, Reclaim, Transfer, Relay & Staging
+// ---------------------------------------------------------------------------
+
+priv const EHK_PORT_SRC_MACHINE: u8 = 1u8
+priv const EHK_PORT_SRC_CAPBANK: u8 = 2u8
+priv const EHK_PORT_SRC_CONDUIT: u8 = 3u8
+priv const EHK_PORT_SRC_HOPPER: u8 = 4u8
+
+priv const EHK_PORT_FLAG_PUSH: u8 = 1u8 << 0u8
+priv const EHK_PORT_FLAG_PULL: u8 = 1u8 << 1u8
+priv const EHK_PORT_FLAG_ACTIVE_PUSH: u8 = 1u8 << 2u8
+priv const EHK_PORT_FLAG_ACTIVE_PULL: u8 = 1u8 << 3u8
+priv const EHK_PORT_FLAG_GENERATOR: u8 = 1u8 << 4u8
+priv const EHK_PORT_FLAG_CONSUMER: u8 = 1u8 << 5u8
+priv const EHK_PORT_FLAG_AUTO_COND: u8 = 1u8 << 6u8
+
+priv const EHK_PORT_BUCKET_EMPTY: u32 = 0xFFFF_FFFFu32
+priv const EHK_PORT_OWNER_UNKNOWN: u16 = 0xFFFFu16
+priv const EHK_PORT_ENERGY_ID: u32 = 1u32
+priv const EHK_PORT_DIRECT_FLUID_UNITS: i64 = 1_000i64 * resource.FLUID_UNITS_PER_MB
+priv const EHK_PORT_XP_UNITS_PER_PT: i64 = XP_MB_PER_POINT * resource.FLUID_UNITS_PER_MB
+priv const EHK_PORT_ITEM_CAP: i64 = 64i64
+priv const EHK_PLAYER_MAIN_SLOTS: u16 = 27u16
+priv const EHK_PLAYER_HOTBAR_SLOTS: u16 = 9u16
+
+/// Returns the canonical packed `resource.ResourceKey.bits` used for `PORT_DOMAIN_ENERGY`
+/// (`resource.key_new(.Energy, 1, 0)`), matching Mekanism and LaserIO conventions.
+pub fn eio_port_energy_key() -> u64 {
+    resource.key_new(.Energy, EHK_PORT_ENERGY_ID, 0u32).bits
+}
+
+@derive(Copy, Eq)
+priv struct EhkPortEntry {
+    /// Canonical `PortBus` endpoint key `(dim, x, y, z, face, domain)`.
+    pub key: marrow.PortEndpointKey
+    /// Registered `marrow.PORT_ACCESS_*` bitmask currently on the host bus.
+    pub access: u8
+    /// Owning Ender IO subsystem (`EHK_PORT_SRC_*`).
+    pub src_kind: u8
+    /// Direction and role flags (`EHK_PORT_FLAG_*`).
+    pub role_flags: u8
+    /// Conduit type (`0..7`) when `src_kind == EHK_PORT_SRC_CONDUIT`, else `0`.
+    pub cond_type: u8
+    /// Registered buffer capacity currently on the host bus.
+    pub capacity: i64
+    /// Per-tick transfer rate cap for this endpoint.
+    pub rate: i64
+    /// Cached subsystem index (`bidx` for conduits; re-validated via spatial lookup on access).
+    pub src_idx: u32
+    /// Mark-and-sweep epoch matched against `EhkLiveBox.port_sync_epoch`.
+    pub seen_epoch: u64
+}
+
+@derive(Copy, Eq)
+priv struct EhkPortRuntime {
+    /// Resource hash staged into this endpoint by Ender IO (`0` when nothing is staged).
+    pub staged_hash: u64
+    /// Amount staged into this endpoint by Ender IO to distinguish external withdrawals/inserts.
+    pub staged_amt: i64
+    /// Neighbor `PortView.generation` recorded immediately after our last push (blocks echo pull).
+    pub last_push_nb_gen: u64
+    /// Neighbor `PortView.generation` recorded immediately after our last pull (blocks echo push).
+    pub last_pull_nb_gen: u64
+    /// Metadata ID staged into this endpoint by Ender IO (`0` when nothing is staged).
+    pub staged_meta: u32
+}
+
+@overflow(wrap)
+priv fn ehk_port_hash_key(key: marrow.PortEndpointKey) -> u64 {
+    let h0: u64 = std.rand.splitmix_mix(key.dim.to_i64().to_u64() ^ 0x9E37_79B9_7F4A_7C15u64)
+    let h1: u64 = std.rand.splitmix_mix(key.x.to_i64().to_u64() ^ h0)
+    let h2: u64 = std.rand.splitmix_mix(key.y.to_i64().to_u64() ^ h1)
+    let h3: u64 = std.rand.splitmix_mix(key.z.to_i64().to_u64() ^ h2)
+    let fd: u64 = key.face.to_u64() | (key.domain.to_u64() << 8u64)
+    std.rand.splitmix_mix(fd ^ h3)
+}
+
+priv fn ehk_port_find(box_val: EhkLiveBox, key: marrow.PortEndpointKey) -> Option<u64> {
+    let cap: u64 = box_val.port_buckets.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = ehk_port_hash_key(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let dense: u32 = box_val.port_buckets[idx]
+        if dense == EHK_PORT_BUCKET_EMPTY {
+            return .None
+        }
+        let du: u64 = dense.to_u64()
+        if du < box_val.port_eps.len() && box_val.port_eps[du].key == key {
+            return .Some(du)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn ehk_port_find_bucket(box_val: EhkLiveBox, key: marrow.PortEndpointKey) -> Option<u64> {
+    let cap: u64 = box_val.port_buckets.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = ehk_port_hash_key(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let dense: u32 = box_val.port_buckets[idx]
+        if dense == EHK_PORT_BUCKET_EMPTY {
+            return .None
+        }
+        let du: u64 = dense.to_u64()
+        if du < box_val.port_eps.len() && box_val.port_eps[du].key == key {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn ehk_port_rehash(mut box_val: EhkLiveBox, new_cap: u64) {
+    let next: Vec<u32> = Vec.filled<u32>(new_cap, EHK_PORT_BUCKET_EMPTY)
+    let mask: u64 = new_cap - 1u64
+    let i: u64 = 0u64
+    while i < box_val.port_eps.len() {
+        let idx: u64 = ehk_port_hash_key(box_val.port_eps[i].key) & mask
+        while next[idx] != EHK_PORT_BUCKET_EMPTY {
+            idx = (idx + 1u64) & mask
+        }
+        next[idx] = i.to_u32()
+        i += 1u64
+    }
+    box_val.port_buckets = move next
+}
+
+priv fn ehk_port_insert_entry(mut box_val: EhkLiveBox, entry: EhkPortEntry) -> u64 {
+    let cur_cap: u64 = box_val.port_buckets.len()
+    if cur_cap == 0u64 {
+        ehk_port_rehash(mut box_val, 32u64)
+    } else if (box_val.port_eps.len() + 1u64) * 10u64 >= cur_cap * 7u64 {
+        ehk_port_rehash(mut box_val, cur_cap * 2u64)
+    }
+    let du: u64 = box_val.port_eps.len()
+    box_val.port_eps.push(entry)
+    box_val.port_rt.push(EhkPortRuntime {
+        staged_hash: 0u64,
+        staged_amt: 0i64,
+        last_push_nb_gen: 0u64,
+        last_pull_nb_gen: 0u64,
+        staged_meta: 0u32,
+    })
+    let mask: u64 = box_val.port_buckets.len() - 1u64
+    let idx: u64 = ehk_port_hash_key(entry.key) & mask
+    while box_val.port_buckets[idx] != EHK_PORT_BUCKET_EMPTY {
+        idx = (idx + 1u64) & mask
+    }
+    box_val.port_buckets[idx] = du.to_u32()
+    du
+}
+
+priv fn ehk_port_remove_bucket(mut box_val: EhkLiveBox, hole_in: u64) {
+    let cap: u64 = box_val.port_buckets.len()
+    let mask: u64 = cap - 1u64
+    let hole: u64 = hole_in
+    let next: u64 = (hole + 1u64) & mask
+    while box_val.port_buckets[next] != EHK_PORT_BUCKET_EMPTY {
+        let dense: u32 = box_val.port_buckets[next]
+        let ideal: u64 = ehk_port_hash_key(box_val.port_eps[dense.to_u64()].key) & mask
+        let dist_next: u64 = (next + cap - ideal) & mask
+        let dist_hole: u64 = (hole + cap - ideal) & mask
+        if dist_hole < dist_next {
+            box_val.port_buckets[hole] = dense
+            hole = next
+        }
+        next = (next + 1u64) & mask
+    }
+    box_val.port_buckets[hole] = EHK_PORT_BUCKET_EMPTY
+}
+
+priv fn ehk_port_remove_dense(mut box_val: EhkLiveBox, du: u64) {
+    if du >= box_val.port_eps.len() {
+        return
+    }
+    let key: marrow.PortEndpointKey = box_val.port_eps[du].key
+    if ehk_port_find_bucket(box_val, key) is .Some(bi) {
+        ehk_port_remove_bucket(mut box_val, bi)
+    }
+    let last: u64 = box_val.port_eps.len() - 1u64
+    if du != last {
+        let moved: EhkPortEntry = box_val.port_eps[last]
+        let moved_rt: EhkPortRuntime = box_val.port_rt[last]
+        let moved_b: Option<u64> = ehk_port_find_bucket(box_val, moved.key)
+        box_val.port_eps[du] = moved
+        box_val.port_rt[du] = moved_rt
+        if moved_b is .Some(mbi) {
+            box_val.port_buckets[mbi] = du.to_u32()
+        }
+    }
+    let _: Option<EhkPortEntry> = try {
+        .Some(box_val.port_eps.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let _: Option<EhkPortRuntime> = try {
+        .Some(box_val.port_rt.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn ehk_port_view_self(key: marrow.PortEndpointKey) -> marrow.PortView needs { marrow.WorldRead } {
+    if key.face >= FACE_COUNT {
+        return marrow.port_view_empty()
+    }
+    let dp: world_pool.DimPos = world_pool.DimPos.new(key.dim, key.x, key.y, key.z)
+    let .Some(np) = world_pool.DimPos.offset(dp, key.face) else {
+        return marrow.port_view_empty()
+    }
+    let v: marrow.PortView = marrow.WorldRead.port_query_neighbor(np.dim, np.x, np.y, np.z, key.face ^ 1u8, key.domain)
+    if v.present && v.face == key.face {
+        v
+    } else {
+        marrow.port_view_empty()
+    }
+}
+
+priv fn ehk_port_upsert(
+    mut box_val: EhkLiveBox,
+    key: marrow.PortEndpointKey,
+    capacity: i64,
+    src_kind: u8,
+    role_flags: u8,
+    cond_type: u8,
+    rate: i64,
+    src_idx: u32,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if capacity < 0i64 || role_flags == 0u8 {
+        return
+    }
+    // Active endpoints register `PORT_ACCESS_BOTH` on the underlying `PortBus` slot because
+    // `WorldWrite.port_insert` and `port_extract` enforce `access` against the owning mod as
+    // well (with no owner-bypass set primitive). Logical Push/Pull/Both directionality is
+    // strictly enforced via `role_flags` below; Disabled and wrench-disabled faces are omitted.
+    let desired_access: u8 = marrow.PORT_ACCESS_BOTH
+    let epoch: u64 = box_val.port_sync_epoch
+    if ehk_port_find(box_val, key) is .Some(du) {
+        box_val.port_eps[du].seen_epoch = epoch
+        box_val.port_eps[du].src_kind = src_kind
+        box_val.port_eps[du].role_flags = role_flags
+        box_val.port_eps[du].cond_type = cond_type
+        box_val.port_eps[du].rate = rate
+        box_val.port_eps[du].src_idx = src_idx
+        if box_val.port_eps[du].access == desired_access && box_val.port_eps[du].capacity == capacity {
+            return
+        }
+        // Never call `port_register` while the slot holds buffered mass (it resets amount to 0).
+        let cur: marrow.PortView = ehk_port_view_self(key)
+        if cur.present && cur.amount > 0i64 {
+            return
+        }
+        if marrow.WorldWrite.port_register(key.dim, key.x, key.y, key.z, key.face, key.domain, desired_access, capacity) {
+            box_val.port_eps[du].access = desired_access
+            box_val.port_eps[du].capacity = capacity
+            box_val.port_rt[du].staged_hash = 0u64
+            box_val.port_rt[du].staged_meta = 0u32
+            box_val.port_rt[du].staged_amt = 0i64
+        }
+        return
+    }
+    if marrow.WorldWrite.port_register(key.dim, key.x, key.y, key.z, key.face, key.domain, desired_access, capacity) {
+        let entry: EhkPortEntry = EhkPortEntry {
+            key: key,
+            access: desired_access,
+            src_kind: src_kind,
+            role_flags: role_flags,
+            cond_type: cond_type,
+            capacity: capacity,
+            rate: rate,
+            src_idx: src_idx,
+            seen_epoch: epoch,
+        }
+        let _: u64 = ehk_port_insert_entry(mut box_val, entry)
+        if box_val.port_owner_slot == EHK_PORT_OWNER_UNKNOWN {
+            let v: marrow.PortView = ehk_port_view_self(key)
+            if v.present {
+                box_val.port_owner_slot = v.owner_mod_slot
+            }
+        }
+    }
+}
+
+priv fn ehk_machine_in_count(kind: MachineKind) -> u64 {
+    match kind {
+        .AlloySmelter => 3u64,
+        .SagMill => 1u64,
+        .StirlingGenerator => 1u64,
+        .PhotovoltaicCell => 0u64,
+        .SliceNSplice => 6u64,
+        .SoulBinder => 2u64,
+        .Enchanter => 3u64,
+        .PoweredSpawner => 1u64,
+        .FluidTank => 2u64,
+        .XpObelisk => 0u64,
+        .VacuumChest => 9u64,
+        .XpVacuum => 0u64,
+        .WiredCharger => 1u64,
+        .Crafter => 9u64,
+        .PaintingMachine => 2u64,
+    }
+}
+
+priv fn ehk_machine_out_count(kind: MachineKind) -> u64 {
+    match kind {
+        .AlloySmelter => 1u64,
+        .SagMill => 4u64,
+        .StirlingGenerator => 0u64,
+        .PhotovoltaicCell => 0u64,
+        .SliceNSplice => 1u64,
+        .SoulBinder => 2u64,
+        .Enchanter => 1u64,
+        .PoweredSpawner => 1u64,
+        .FluidTank => 2u64,
+        .XpObelisk => 0u64,
+        .VacuumChest => 0u64,
+        .XpVacuum => 0u64,
+        .WiredCharger => 1u64,
+        .Crafter => 1u64,
+        .PaintingMachine => 1u64,
+    }
+}
+
+priv fn ehk_machine_is_generator(kind: MachineKind) -> bool {
+    kind == .StirlingGenerator || kind == .PhotovoltaicCell
+}
+
+priv fn ehk_machine_energy_rate(mp: MachinePool, idx: u64) -> i64 {
+    let rate: i64 = MachinePool.intake_per_tick(mp, idx)
+    if rate > 0i64 {
+        return rate
+    }
+    if mp.energy_cap[idx] > 0i64 && mp.base_max_io[idx] > 0i64 {
+        return mp.base_max_io[idx]
+    }
+    0i64
+}
+
+priv fn ehk_port_role_from_mode(pm: world_pool.PortMode, is_default_io: bool) -> u8 {
+    let can_in: bool = world_pool.PortMode.can_input(pm)
+    let can_out: bool = world_pool.PortMode.can_output(pm)
+    if !can_in && !can_out {
+        return 0u8
+    }
+    let flags: u8 = 0u8
+    if can_out {
+        flags = flags | EHK_PORT_FLAG_PUSH
+    }
+    if can_in {
+        flags = flags | EHK_PORT_FLAG_PULL
+    }
+    if can_out && !can_in {
+        flags = flags | EHK_PORT_FLAG_ACTIVE_PUSH
+    } else if can_in && !can_out {
+        flags = flags | EHK_PORT_FLAG_ACTIVE_PULL
+    } else if !is_default_io {
+        flags = flags | EHK_PORT_FLAG_ACTIVE_PUSH | EHK_PORT_FLAG_ACTIVE_PULL
+    }
+    flags
+}
+
+priv fn ehk_cond_type_to_domain(ct: u8) -> Option<u8> {
+    if ct == COND_ITEM {
+        .Some(marrow.PORT_DOMAIN_ITEM)
+    } else if ct == COND_FLUID {
+        .Some(marrow.PORT_DOMAIN_FLUID)
+    } else if ct == COND_ENERGY {
+        .Some(marrow.PORT_DOMAIN_ENERGY)
+    } else if ct == COND_CHEMICAL {
+        .Some(marrow.PORT_DOMAIN_CHEMICAL)
+    } else {
+        .None
+    }
+}
+
+priv fn ehk_cond_ep_redstone_allows(cw: ConduitWorld, ep: FaceConduitEndpoint) -> bool {
+    let mode: u8 = ep_rs_mode(ep)
+    if mode == EP_RS_ALWAYS {
+        return true
+    }
+    if mode == EP_RS_NEVER {
+        return false
+    }
+    let sig: u8 = ConduitWorld.redstone_signal_at(cw, ep.bundle_idx, ep_rs_channel(ep))
+    ep_rs_allows(ep, sig)
+}
+
+priv fn ehk_cond_find_ep_target(cw: ConduitWorld, bidx: u32, face: u8, ct: u8) -> Option<(u32, world_pool.WorldHandle)> {
+    let bu: u64 = bidx.to_u64()
+    if bu >= cw.ep_head.len() {
+        return .None
+    }
+    let cur: u32 = cw.ep_head[bu]
+    while cur != COND_EP_NONE {
+        let cu: u64 = cur.to_u64()
+        if cu < cw.endpoint_alive.len() && cw.endpoint_alive[cu] != 0u8 {
+            let ep: FaceConduitEndpoint = cw.endpoints[cu]
+            if ep.face == face && ep.cond_type == ct {
+                return .Some((cw.endpoint_targets[cu], cw.endpoint_target_handles[cu]))
+            }
+        }
+        cur = cw.ep_next[cu]
+    }
+    .None
+}
+
+priv fn ehk_find_hopper_index_at(st: EnderIoModState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let dp: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    let .Some(h) = world_pool.WorldPool.get_at(st.world.spatial, dp) else {
+        return .None
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(st.world.spatial, h) else {
+        return .None
+    }
+    let du: u64 = d.to_u64()
+    if du >= st.world.spatial.dense_kind.len() || du >= st.world.spatial_sub_idx.len() {
+        return .None
+    }
+    if st.world.spatial.dense_kind[du] != EIO_SPATIAL_IMPULSE_HOPPER {
+        return .None
+    }
+    let hi: u64 = st.world.spatial_sub_idx[du].to_u64()
+    if hi < st.obelisks.hoppers.len() { .Some(hi) } else { .None }
+}
+
+priv fn ehk_rk_from_port(res_hash: u64, meta_id: u32) -> resource.ResourceKey {
+    let rk: resource.ResourceKey = resource.key_from_bits(res_hash)
+    if meta_id != 0u32 && resource.key_meta_hash(rk) == 0u32 {
+        resource.key_with_meta(rk, meta_id)
+    } else {
+        rk
+    }
+}
+
+priv fn ehk_is_xp_fluid_hash(res_hash: u64) -> bool {
+    res_hash == eio_fluid_key(ID_FLUID_XP_JUICE).bits
+        || res_hash == eio_canonical_fluid_key(EIO_MOD_ID, "xp_juice").bits
+}
+
+priv fn ehk_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn ehk_inv_insert_range(
+    mut inv: resource.Inventory,
+    base: u64,
+    count: u64,
+    rk: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if count == 0u64 || amount <= 0i64 || !resource.key_is_valid(rk) {
+        return 0i64
+    }
+    let rem: i64 = amount
+    let total: i64 = 0i64
+    let s: u64 = 0u64
+    while s < count && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(inv, base + s)
+        if !resource.stack_is_empty(cur) && cur.key.bits == rk.bits {
+            let put: i64 = resource.Inventory.insert_at(mut inv, base + s, rk, rem, simulate)
+            total += put
+            rem -= put
+        }
+        s += 1u64
+    }
+    s = 0u64
+    while s < count && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(inv, base + s)
+        if resource.stack_is_empty(cur) {
+            let put: i64 = resource.Inventory.insert_at(mut inv, base + s, rk, rem, simulate)
+            total += put
+            rem -= put
+        }
+        s += 1u64
+    }
+    total
+}
+
+priv fn ehk_inv_peek_first(inv: resource.Inventory, base: u64, count: u64) -> resource.ResourceStack {
+    let s: u64 = 0u64
+    while s < count {
+        let cur: resource.ResourceStack = resource.Inventory.get(inv, base + s)
+        if !resource.stack_is_empty(cur) {
+            return cur
+        }
+        s += 1u64
+    }
+    resource.stack_empty()
+}
+
+priv fn ehk_inv_extract_matching_range(
+    mut inv: resource.Inventory,
+    base: u64,
+    count: u64,
+    key_bits: u64,
+    amount: i64,
+) -> i64 {
+    if count == 0u64 || amount <= 0i64 || key_bits == 0u64 {
+        return 0i64
+    }
+    let rem: i64 = amount
+    let total: i64 = 0i64
+    let s: u64 = 0u64
+    while s < count && rem > 0i64 {
+        let cur: resource.ResourceStack = resource.Inventory.get(inv, base + s)
+        if !resource.stack_is_empty(cur) && cur.key.bits == key_bits {
+            let got: resource.ResourceStack = resource.Inventory.extract_at(mut inv, base + s, rem, false)
+            total += got.amount
+            rem -= got.amount
+        }
+        s += 1u64
+    }
+    total
+}
+
+priv fn ehk_extract_bundle_fluid(mut cw: ConduitWorld, bidx: u32, key_bits: u64, amount: i64) -> i64 {
+    let bu: u64 = bidx.to_u64()
+    if bu >= cw.bundles.len() || amount <= 0i64 || key_bits == 0u64 {
+        return 0i64
+    }
+    if !bundle_is_alive(cw.bundles[bu]) || !bundle_has_type(cw.bundles[bu], COND_FLUID) {
+        return 0i64
+    }
+    if cw.bundles[bu].fluid_key != key_bits || cw.bundles[bu].fluid_amt <= 0i64 {
+        return 0i64
+    }
+    let take: i64 = ehk_min_i64(amount, cw.bundles[bu].fluid_amt)
+    let left: i64 = cw.bundles[bu].fluid_amt - take
+    cw.bundles[bu].fluid_amt = left
+    if left == 0i64 && (cw.bundles[bu].flags & BUNDLE_FLAG_FLUID_LOCKED) == 0u8 {
+        cw.bundles[bu].fluid_key = 0u64
+    }
+    take
+}
+
+priv fn ehk_signal_at(dim: i32, x: i32, y: i32, z: i32) -> SignalState needs { marrow.WorldRead } {
+    if marrow.WorldRead.redstone_get(dim, x, y, z) > 0u8 {
+        SignalState.High
+    } else {
+        SignalState.Low
+    }
+}
+
+priv fn ehk_deposit_internal(
+    mut st: EnderIoModState,
+    rec: EhkPortEntry,
+    res_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    is_own_reclaim: bool,
+    signal: SignalState,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || res_hash == 0u64 {
+        return 0i64
+    }
+    let k: marrow.PortEndpointKey = rec.key
+    if rec.src_kind == EHK_PORT_SRC_MACHINE {
+        let .Some(idx) = eio_machine_index_at(st, k.dim, k.x, k.y, k.z) else {
+            return 0i64
+        }
+        let kind: MachineKind = st.world.machines.kind[idx]
+        if k.domain == marrow.PORT_DOMAIN_ITEM {
+            let rk: resource.ResourceKey = ehk_rk_from_port(res_hash, meta_id)
+            if resource.key_kind_raw(rk) != resource.kind_to_u8(.Item) {
+                return 0i64
+            }
+            if is_own_reclaim && kind != .VacuumChest {
+                let oc: u64 = ehk_machine_out_count(kind)
+                if oc > 0u64 {
+                    return ehk_inv_insert_range(mut st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, oc, rk, amount, simulate)
+                }
+            }
+            let ic: u64 = ehk_machine_in_count(kind)
+            return ehk_inv_insert_range(mut st.world.machines.in_inv, idx * MACHINE_IN_STRIDE, ic, rk, amount, simulate)
+        }
+        if k.domain == marrow.PORT_DOMAIN_ENERGY {
+            return MachinePool.insert_energy(mut st.world.machines, idx, amount, simulate)
+        }
+        if k.domain == marrow.PORT_DOMAIN_FLUID {
+            let rk: resource.ResourceKey = ehk_rk_from_port(res_hash, meta_id)
+            if kind == .FluidTank {
+                if resource.key_kind_raw(rk) != resource.kind_to_u8(.Fluid) {
+                    return 0i64
+                }
+                let mb: i64 = amount / resource.FLUID_UNITS_PER_MB
+                if mb <= 0i64 {
+                    return 0i64
+                }
+                let put_mb: i64 = MachinePool.tank_fill(mut st.world.machines, idx, rk, mb, simulate)
+                return put_mb * resource.FLUID_UNITS_PER_MB
+            }
+            if kind == .XpObelisk || kind == .SoulBinder || (kind == .XpVacuum && is_own_reclaim) {
+                if !ehk_is_xp_fluid_hash(res_hash) {
+                    return 0i64
+                }
+                let pts: i64 = amount / EHK_PORT_XP_UNITS_PER_PT
+                if pts <= 0i64 {
+                    return 0i64
+                }
+                if simulate {
+                    let cur: i64 = st.world.machines.xp_points[idx]
+                    let next: i64 = resource.sat_add_i64(cur, pts)
+                    return (next - cur) * EHK_PORT_XP_UNITS_PER_PT
+                }
+                let stored: i64 = MachinePool.xp_store_points(mut st.world.machines, idx, pts)
+                return stored * EHK_PORT_XP_UNITS_PER_PT
+            }
+        }
+        return 0i64
+    }
+    if rec.src_kind == EHK_PORT_SRC_HOPPER {
+        let .Some(hi) = ehk_find_hopper_index_at(st, k.dim, k.x, k.y, k.z) else {
+            return 0i64
+        }
+        if k.domain == marrow.PORT_DOMAIN_ITEM {
+            let rk: resource.ResourceKey = ehk_rk_from_port(res_hash, meta_id)
+            if resource.key_kind_raw(rk) != resource.kind_to_u8(.Item) {
+                return 0i64
+            }
+            if is_own_reclaim {
+                return ehk_inv_insert_range(mut st.obelisks.hoppers[hi].output, 0u64, IMPULSE_HOPPER_SLOTS, rk, amount, simulate)
+            }
+            return ehk_inv_insert_range(mut st.obelisks.hoppers[hi].input, 0u64, IMPULSE_HOPPER_SLOTS, rk, amount, simulate)
+        }
+        if k.domain == marrow.PORT_DOMAIN_ENERGY {
+            let cur: i64 = st.obelisks.hoppers[hi].energy
+            let cap: i64 = st.obelisks.hoppers[hi].energy_cap
+            if cur >= cap {
+                return 0i64
+            }
+            let take: i64 = ehk_min_i64(amount, cap - cur)
+            if !simulate && take > 0i64 {
+                st.obelisks.hoppers[hi].energy = cur + take
+            }
+            return take
+        }
+        return 0i64
+    }
+    if rec.src_kind == EHK_PORT_SRC_CAPBANK && k.domain == marrow.PORT_DOMAIN_ENERGY {
+        let dp: world_pool.DimPos = world_pool.DimPos.new(k.dim, k.x, k.y, k.z)
+        if is_own_reclaim {
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(st.world.banks, dp) else {
+                return 0i64
+            }
+            let cur: i64 = st.world.banks.clusters[cidx].energy
+            let cap: i64 = st.world.banks.clusters[cidx].capacity
+            if cur >= cap {
+                return 0i64
+            }
+            let take: i64 = ehk_min_i64(amount, cap - cur)
+            if !simulate && take > 0i64 {
+                st.world.banks.clusters[cidx].energy = cur + take
+            }
+            return take
+        }
+        return CapacitorBankPool.insert_energy_face(mut st.world.banks, dp, k.face, amount, signal, simulate)
+    }
+    if rec.src_kind == EHK_PORT_SRC_CONDUIT {
+        let pos: u64 = graph.pack_pos(k.x, k.y, k.z)
+        let .Some(bidx) = ConduitWorld.bundle_index_at(st.conduits, k.dim, pos) else {
+            return 0i64
+        }
+        let bu: u64 = bidx.to_u64()
+        if bu >= st.conduits.bundles.len() || !bundle_is_alive(st.conduits.bundles[bu]) {
+            return 0i64
+        }
+        if k.domain == marrow.PORT_DOMAIN_ENERGY && bundle_has_type(st.conduits.bundles[bu], COND_ENERGY) {
+            let cap: i64 = energy_conduit_capacity(bundle_get_tier(st.conduits.bundles[bu], COND_ENERGY))
+            let cur: i64 = st.conduits.bundles[bu].energy_buf
+            if cur >= cap {
+                return 0i64
+            }
+            let take: i64 = ehk_min_i64(amount, cap - cur)
+            if simulate {
+                return take
+            }
+            return ConduitWorld.insert_bundle_energy(mut st.conduits, bidx, take)
+        }
+        if k.domain == marrow.PORT_DOMAIN_FLUID && bundle_has_type(st.conduits.bundles[bu], COND_FLUID) {
+            let rk: resource.ResourceKey = ehk_rk_from_port(res_hash, meta_id)
+            if resource.key_kind_raw(rk) != resource.kind_to_u8(.Fluid) {
+                return 0i64
+            }
+            let cur_k: u64 = st.conduits.bundles[bu].fluid_key
+            if cur_k != 0u64 && cur_k != rk.bits {
+                return 0i64
+            }
+            let cap: i64 = fluid_conduit_capacity(bundle_get_tier(st.conduits.bundles[bu], COND_FLUID))
+            let cur: i64 = st.conduits.bundles[bu].fluid_amt
+            if cur >= cap {
+                return 0i64
+            }
+            let take: i64 = ehk_min_i64(amount, cap - cur)
+            if simulate {
+                return take
+            }
+            return ConduitWorld.insert_bundle_fluid(mut st.conduits, bidx, rk.bits, take)
+        }
+        if k.domain == marrow.PORT_DOMAIN_ITEM && bundle_has_type(st.conduits.bundles[bu], COND_ITEM) {
+            if ehk_cond_find_ep_target(st.conduits, bidx, k.face, COND_ITEM) is .Some((tidx, th)) {
+                let tu: u64 = tidx.to_u64()
+                if !world_pool.WorldHandle.is_valid(th) && tu < st.conduit_item_invs.len() {
+                    let rk: resource.ResourceKey = ehk_rk_from_port(res_hash, meta_id)
+                    if resource.key_kind_raw(rk) == resource.kind_to_u8(.Item) {
+                        return resource.Inventory.insert(mut st.conduit_item_invs[tu], rk, amount, simulate)
+                    }
+                }
+            }
+        }
+    }
+    0i64
+}
+
+priv fn ehk_peek_outgoing(
+    st: EnderIoModState,
+    rec: EhkPortEntry,
+) -> (u64, u32, i64, i64) {
+    let k: marrow.PortEndpointKey = rec.key
+    if rec.src_kind == EHK_PORT_SRC_MACHINE {
+        let .Some(idx) = eio_machine_index_at(st, k.dim, k.x, k.y, k.z) else {
+            return (0u64, 0u32, 0i64, 1i64)
+        }
+        let kind: MachineKind = st.world.machines.kind[idx]
+        if k.domain == marrow.PORT_DOMAIN_ITEM {
+            if kind == .VacuumChest {
+                let stk: resource.ResourceStack = ehk_inv_peek_first(st.world.machines.in_inv, idx * MACHINE_IN_STRIDE, 9u64)
+                if !resource.stack_is_empty(stk) {
+                    return (stk.key.bits, resource.key_meta_hash(stk.key), ehk_min_i64(stk.amount, rec.rate), 1i64)
+                }
+                let ostk: resource.ResourceStack = ehk_inv_peek_first(st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, MACHINE_OUT_STRIDE)
+                if !resource.stack_is_empty(ostk) {
+                    return (ostk.key.bits, resource.key_meta_hash(ostk.key), ehk_min_i64(ostk.amount, rec.rate), 1i64)
+                }
+                return (0u64, 0u32, 0i64, 1i64)
+            }
+            let oc: u64 = ehk_machine_out_count(kind)
+            let stk: resource.ResourceStack = ehk_inv_peek_first(st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, oc)
+            if !resource.stack_is_empty(stk) {
+                return (stk.key.bits, resource.key_meta_hash(stk.key), ehk_min_i64(stk.amount, rec.rate), 1i64)
+            }
+            return (0u64, 0u32, 0i64, 1i64)
+        }
+        if k.domain == marrow.PORT_DOMAIN_ENERGY {
+            let avail: i64 = ehk_min_i64(st.world.machines.energy[idx], rec.rate)
+            if avail > 0i64 {
+                return (eio_port_energy_key(), 0u32, avail, 1i64)
+            }
+            return (0u64, 0u32, 0i64, 1i64)
+        }
+        if k.domain == marrow.PORT_DOMAIN_FLUID {
+            if kind == .FluidTank {
+                let fk: u64 = st.world.machines.fluid_key[idx]
+                let fa: i64 = st.world.machines.fluid_amount[idx]
+                if fk != 0u64 && fa > 0i64 {
+                    let units: i64 = resource.mb_to_units_sat(fa)
+                    let cap_u: i64 = ehk_min_i64(units, rec.rate)
+                    let aligned: i64 = (cap_u / resource.FLUID_UNITS_PER_MB) * resource.FLUID_UNITS_PER_MB
+                    if aligned > 0i64 {
+                        return (fk, resource.key_meta_hash(resource.key_from_bits(fk)), aligned, resource.FLUID_UNITS_PER_MB)
+                    }
+                }
+            } else if kind == .XpVacuum || kind == .XpObelisk {
+                let pts: i64 = st.world.machines.xp_points[idx]
+                if pts > 0i64 {
+                    let max_pts: i64 = rec.rate / EHK_PORT_XP_UNITS_PER_PT
+                    let send_pts: i64 = ehk_min_i64(pts, max_pts)
+                    if send_pts > 0i64 {
+                        let xp_k: u64 = eio_fluid_key(ID_FLUID_XP_JUICE).bits
+                        return (xp_k, 0u32, send_pts * EHK_PORT_XP_UNITS_PER_PT, EHK_PORT_XP_UNITS_PER_PT)
+                    }
+                }
+            }
+        }
+        return (0u64, 0u32, 0i64, 1i64)
+    }
+    if rec.src_kind == EHK_PORT_SRC_HOPPER && k.domain == marrow.PORT_DOMAIN_ITEM {
+        let .Some(hi) = ehk_find_hopper_index_at(st, k.dim, k.x, k.y, k.z) else {
+            return (0u64, 0u32, 0i64, 1i64)
+        }
+        let stk: resource.ResourceStack = ehk_inv_peek_first(st.obelisks.hoppers[hi].output, 0u64, IMPULSE_HOPPER_SLOTS)
+        if !resource.stack_is_empty(stk) {
+            return (stk.key.bits, resource.key_meta_hash(stk.key), ehk_min_i64(stk.amount, rec.rate), 1i64)
+        }
+        return (0u64, 0u32, 0i64, 1i64)
+    }
+    if rec.src_kind == EHK_PORT_SRC_CAPBANK && k.domain == marrow.PORT_DOMAIN_ENERGY {
+        let dp: world_pool.DimPos = world_pool.DimPos.new(k.dim, k.x, k.y, k.z)
+        let .Some(cidx) = CapacitorBankPool.cluster_index_at(st.world.banks, dp) else {
+            return (0u64, 0u32, 0i64, 1i64)
+        }
+        let avail: i64 = ehk_min_i64(st.world.banks.clusters[cidx].energy, CapacitorBankCluster.remaining_out(st.world.banks.clusters[cidx]))
+        if avail > 0i64 {
+            return (eio_port_energy_key(), 0u32, ehk_min_i64(avail, rec.rate), 1i64)
+        }
+        return (0u64, 0u32, 0i64, 1i64)
+    }
+    if rec.src_kind == EHK_PORT_SRC_CONDUIT {
+        let pos: u64 = graph.pack_pos(k.x, k.y, k.z)
+        let .Some(bidx) = ConduitWorld.bundle_index_at(st.conduits, k.dim, pos) else {
+            return (0u64, 0u32, 0i64, 1i64)
+        }
+        let bu: u64 = bidx.to_u64()
+        if bu >= st.conduits.bundles.len() || !bundle_is_alive(st.conduits.bundles[bu]) {
+            return (0u64, 0u32, 0i64, 1i64)
+        }
+        if k.domain == marrow.PORT_DOMAIN_ENERGY && bundle_has_type(st.conduits.bundles[bu], COND_ENERGY) {
+            let avail: i64 = ehk_min_i64(st.conduits.bundles[bu].energy_buf, rec.rate)
+            if avail > 0i64 {
+                return (eio_port_energy_key(), 0u32, avail, 1i64)
+            }
+        } else if k.domain == marrow.PORT_DOMAIN_FLUID && bundle_has_type(st.conduits.bundles[bu], COND_FLUID) {
+            let fk: u64 = st.conduits.bundles[bu].fluid_key
+            let fa: i64 = st.conduits.bundles[bu].fluid_amt
+            if fk != 0u64 && fa > 0i64 {
+                return (fk, resource.key_meta_hash(resource.key_from_bits(fk)), ehk_min_i64(fa, rec.rate), 1i64)
+            }
+        } else if k.domain == marrow.PORT_DOMAIN_ITEM && bundle_has_type(st.conduits.bundles[bu], COND_ITEM) {
+            if ehk_cond_find_ep_target(st.conduits, bidx, k.face, COND_ITEM) is .Some((tidx, th)) {
+                let tu: u64 = tidx.to_u64()
+                if !world_pool.WorldHandle.is_valid(th) && tu < st.conduit_item_invs.len() {
+                    let sc: u64 = resource.Inventory.slot_count(st.conduit_item_invs[tu])
+                    let stk: resource.ResourceStack = ehk_inv_peek_first(st.conduit_item_invs[tu], 0u64, sc)
+                    if !resource.stack_is_empty(stk) {
+                        return (stk.key.bits, resource.key_meta_hash(stk.key), ehk_min_i64(stk.amount, rec.rate), 1i64)
+                    }
+                }
+            }
+        }
+    }
+    (0u64, 0u32, 0i64, 1i64)
+}
+
+priv fn ehk_withdraw_internal(
+    mut st: EnderIoModState,
+    rec: EhkPortEntry,
+    key_bits: u64,
+    amount: i64,
+    signal: SignalState,
+) -> i64 {
+    if amount <= 0i64 || key_bits == 0u64 {
+        return 0i64
+    }
+    let k: marrow.PortEndpointKey = rec.key
+    if rec.src_kind == EHK_PORT_SRC_MACHINE {
+        let .Some(idx) = eio_machine_index_at(st, k.dim, k.x, k.y, k.z) else {
+            return 0i64
+        }
+        let kind: MachineKind = st.world.machines.kind[idx]
+        if k.domain == marrow.PORT_DOMAIN_ITEM {
+            if kind == .VacuumChest {
+                let got_in: i64 = ehk_inv_extract_matching_range(mut st.world.machines.in_inv, idx * MACHINE_IN_STRIDE, 9u64, key_bits, amount)
+                if got_in < amount {
+                    let got_out: i64 = ehk_inv_extract_matching_range(mut st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, MACHINE_OUT_STRIDE, key_bits, amount - got_in)
+                    return got_in + got_out
+                }
+                return got_in
+            }
+            let oc: u64 = ehk_machine_out_count(kind)
+            return ehk_inv_extract_matching_range(mut st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, oc, key_bits, amount)
+        }
+        if k.domain == marrow.PORT_DOMAIN_ENERGY {
+            return MachinePool.extract_energy(mut st.world.machines, idx, amount, false)
+        }
+        if k.domain == marrow.PORT_DOMAIN_FLUID {
+            if kind == .FluidTank {
+                if st.world.machines.fluid_key[idx] != key_bits {
+                    return 0i64
+                }
+                let mb: i64 = amount / resource.FLUID_UNITS_PER_MB
+                if mb <= 0i64 {
+                    return 0i64
+                }
+                let drained: resource.ResourceStack = MachinePool.tank_drain(mut st.world.machines, idx, mb, false)
+                return drained.amount * resource.FLUID_UNITS_PER_MB
+            }
+            if kind == .XpVacuum || kind == .XpObelisk {
+                let pts: i64 = amount / EHK_PORT_XP_UNITS_PER_PT
+                if pts <= 0i64 {
+                    return 0i64
+                }
+                let taken_pts: i64 = MachinePool.xp_retrieve_points(mut st.world.machines, idx, pts)
+                return taken_pts * EHK_PORT_XP_UNITS_PER_PT
+            }
+        }
+        return 0i64
+    }
+    if rec.src_kind == EHK_PORT_SRC_HOPPER && k.domain == marrow.PORT_DOMAIN_ITEM {
+        let .Some(hi) = ehk_find_hopper_index_at(st, k.dim, k.x, k.y, k.z) else {
+            return 0i64
+        }
+        return ehk_inv_extract_matching_range(mut st.obelisks.hoppers[hi].output, 0u64, IMPULSE_HOPPER_SLOTS, key_bits, amount)
+    }
+    if rec.src_kind == EHK_PORT_SRC_CAPBANK && k.domain == marrow.PORT_DOMAIN_ENERGY {
+        let dp: world_pool.DimPos = world_pool.DimPos.new(k.dim, k.x, k.y, k.z)
+        return CapacitorBankPool.extract_energy_face(mut st.world.banks, dp, k.face, amount, signal, false)
+    }
+    if rec.src_kind == EHK_PORT_SRC_CONDUIT {
+        let pos: u64 = graph.pack_pos(k.x, k.y, k.z)
+        let .Some(bidx) = ConduitWorld.bundle_index_at(st.conduits, k.dim, pos) else {
+            return 0i64
+        }
+        if k.domain == marrow.PORT_DOMAIN_ENERGY {
+            return ConduitWorld.extract_bundle_energy(mut st.conduits, bidx, amount)
+        }
+        if k.domain == marrow.PORT_DOMAIN_FLUID {
+            return ehk_extract_bundle_fluid(mut st.conduits, bidx, key_bits, amount)
+        }
+        if k.domain == marrow.PORT_DOMAIN_ITEM {
+            if ehk_cond_find_ep_target(st.conduits, bidx, k.face, COND_ITEM) is .Some((tidx, th)) {
+                let tu: u64 = tidx.to_u64()
+                if !world_pool.WorldHandle.is_valid(th) && tu < st.conduit_item_invs.len() {
+                    let sc: u64 = resource.Inventory.slot_count(st.conduit_item_invs[tu])
+                    return ehk_inv_extract_matching_range(mut st.conduit_item_invs[tu], 0u64, sc, key_bits, amount)
+                }
+            }
+        }
+    }
+    0i64
+}
+
+priv fn ehk_portbus_reclaim_one(mut box_val: EhkLiveBox, du: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if du >= box_val.port_eps.len() {
+        return false
+    }
+    let rec: EhkPortEntry = box_val.port_eps[du]
+    let rt: EhkPortRuntime = box_val.port_rt[du]
+    let k: marrow.PortEndpointKey = rec.key
+    let cur: marrow.PortView = ehk_port_view_self(k)
+    if !cur.present {
+        let changed: bool = rt.staged_amt > 0i64
+        box_val.port_rt[du].staged_hash = 0u64
+        box_val.port_rt[du].staged_meta = 0u32
+        box_val.port_rt[du].staged_amt = 0i64
+        return changed
+    }
+    if cur.amount <= 0i64 || cur.resource_hash == 0u64 {
+        let changed: bool = rt.staged_amt > 0i64
+        box_val.port_rt[du].staged_hash = 0u64
+        box_val.port_rt[du].staged_meta = 0u32
+        box_val.port_rt[du].staged_amt = 0i64
+        return changed
+    }
+
+    let same_staged: bool = rt.staged_amt > 0i64
+        && cur.resource_hash == rt.staged_hash
+        && cur.meta_id == rt.staged_meta
+    let own_amt: i64 = if same_staged { ehk_min_i64(cur.amount, rt.staged_amt) } else { 0i64 }
+    let ext_amt: i64 = cur.amount - own_amt
+    let ext_changed: bool = (rt.staged_amt > 0i64 && own_amt < rt.staged_amt)
+    let sig: SignalState = ehk_signal_at(k.dim, k.x, k.y, k.z)
+
+    let own_left: i64 = own_amt
+    if own_amt > 0i64 {
+        let fit: i64 = ehk_deposit_internal(mut box_val.live.state, rec, cur.resource_hash, cur.meta_id, own_amt, true, sig, true)
+        if fit > 0i64 {
+            let got: i64 = marrow.WorldWrite.port_extract(k.dim, k.x, k.y, k.z, k.face, k.domain, cur.resource_hash, cur.meta_id, fit, false)
+            if got > 0i64 {
+                let put: i64 = ehk_deposit_internal(mut box_val.live.state, rec, cur.resource_hash, cur.meta_id, got, true, sig, false)
+                if put < got {
+                    let _: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, cur.resource_hash, cur.meta_id, got - put, false)
+                }
+                own_left = own_amt - put
+            }
+        }
+    }
+
+    if ext_amt > 0i64 && (rec.role_flags & EHK_PORT_FLAG_PULL) != 0u8 {
+        let fit_e: i64 = ehk_deposit_internal(mut box_val.live.state, rec, cur.resource_hash, cur.meta_id, ext_amt, false, sig, true)
+        if fit_e > 0i64 {
+            let got_e: i64 = marrow.WorldWrite.port_extract(k.dim, k.x, k.y, k.z, k.face, k.domain, cur.resource_hash, cur.meta_id, fit_e, false)
+            if got_e > 0i64 {
+                let put_e: i64 = ehk_deposit_internal(mut box_val.live.state, rec, cur.resource_hash, cur.meta_id, got_e, false, sig, false)
+                if put_e < got_e {
+                    let _: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, cur.resource_hash, cur.meta_id, got_e - put_e, false)
+                }
+                if put_e > 0i64 {
+                    ext_changed = true
+                }
+            }
+        }
+    }
+
+    if own_left > 0i64 {
+        box_val.port_rt[du].staged_hash = cur.resource_hash
+        box_val.port_rt[du].staged_meta = cur.meta_id
+        box_val.port_rt[du].staged_amt = own_left
+    } else {
+        box_val.port_rt[du].staged_hash = 0u64
+        box_val.port_rt[du].staged_meta = 0u32
+        box_val.port_rt[du].staged_amt = 0i64
+    }
+    ext_changed
+}
+
+priv fn ehk_portbus_reclaim_all(mut box_val: EhkLiveBox) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let any_ext: bool = false
+    let i: u64 = 0u64
+    while i < box_val.port_eps.len() {
+        if ehk_portbus_reclaim_one(mut box_val, i) {
+            any_ext = true
+        }
+        i += 1u64
+    }
+    any_ext
+}
+
+priv fn ehk_portbus_reclaim_at(mut box_val: EhkLiveBox, dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let d: u8 = 0u8
+        while d < marrow.PORT_DOMAIN_COUNT {
+            let k: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, f, d)
+            if ehk_port_find(box_val, k) is .Some(du) {
+                let _: bool = ehk_portbus_reclaim_one(mut box_val, du)
+            }
+            d += 1u8
+        }
+        f += 1u8
+    }
+}
+
+priv fn ehk_portbus_reclaim_neighbors(mut box_val: EhkLiveBox, dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dp: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        if world_pool.DimPos.offset(dp, f) is .Some(np) {
+            ehk_portbus_reclaim_at(mut box_val, np.dim, np.x, np.y, np.z)
+        }
+        f += 1u8
+    }
+}
+
+priv fn ehk_portbus_reclaim_and_unregister_at(
+    mut box_val: EhkLiveBox,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Vec<(u64, i32)> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let extra_drops: Vec<(u64, i32)> = Vec.new<(u64, i32)>()
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let d: u8 = 0u8
+        while d < marrow.PORT_DOMAIN_COUNT {
+            let k: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, f, d)
+            if ehk_port_find(box_val, k) is .Some(du) {
+                let _: bool = ehk_portbus_reclaim_one(mut box_val, du)
+                let cur: marrow.PortView = ehk_port_view_self(k)
+                if cur.present && cur.amount > 0i64 && cur.resource_hash != 0u64 && d == marrow.PORT_DOMAIN_ITEM {
+                    let got: i64 = marrow.WorldWrite.port_extract(k.dim, k.x, k.y, k.z, k.face, k.domain, cur.resource_hash, cur.meta_id, cur.amount, false)
+                    let rem: i64 = got
+                    while rem > 0i64 {
+                        let chunk: i64 = if rem > 2_147_483_647i64 { 2_147_483_647i64 } else { rem }
+                        extra_drops.push((cur.resource_hash, chunk.to_i32()))
+                        rem -= chunk
+                    }
+                }
+                let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
+                ehk_port_remove_dense(mut box_val, du)
+            }
+            d += 1u8
+        }
+        f += 1u8
+    }
+    extra_drops
+}
+
+priv fn ehk_portbus_unregister_all(mut box_val: EhkLiveBox) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < box_val.port_eps.len() {
+        let k: marrow.PortEndpointKey = box_val.port_eps[i].key
+        let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
+        i += 1u64
+    }
+    box_val.port_eps.clear()
+    box_val.port_rt.clear()
+    box_val.port_buckets.clear()
+}
+
+priv fn ehk_portbus_sync_endpoints(mut box_val: EhkLiveBox) needs { marrow.WorldRead, marrow.WorldWrite } {
+    box_val.port_sync_epoch = ehk_next_gen(box_val.port_sync_epoch)
+    let epoch: u64 = box_val.port_sync_epoch
+    let km_item: u8 = resource.kind_mask_bit(.Item)
+    let km_fluid: u8 = resource.kind_mask_bit(.Fluid)
+    let km_energy: u8 = resource.kind_mask_bit(.Energy)
+
+    // 1. MachinePool machines.
+    let mn: u64 = box_val.live.state.world.machines.kind.len()
+    let mi: u64 = 0u64
+    while mi < mn {
+        let kind: MachineKind = box_val.live.state.world.machines.kind[mi]
+        let dim: i32 = box_val.live.state.world.machines.dim[mi]
+        let x: i32 = box_val.live.state.world.machines.pos_x[mi]
+        let y: i32 = box_val.live.state.world.machines.pos_y[mi]
+        let z: i32 = box_val.live.state.world.machines.pos_z[mi]
+        let io_cfg: u32 = box_val.live.state.world.machines.io_config[mi]
+        let ecap: i64 = box_val.live.state.world.machines.energy_cap[mi]
+        let base_ecap: i64 = box_val.live.state.world.machines.base_energy_cap[mi]
+        let erate: i64 = ehk_machine_energy_rate(box_val.live.state.world.machines, mi)
+        let fcap_mb: i64 = box_val.live.state.world.machines.fluid_cap[mi]
+        let dp: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+        if world_pool.WorldPool.get_at(box_val.live.state.world.machines.spatial, dp) is .Some(mh) {
+            if world_pool.WorldPool.dense_of(box_val.live.state.world.machines.spatial, mh) is .Some(md) {
+                let in_cnt: u64 = ehk_machine_in_count(kind)
+                let out_cnt: u64 = ehk_machine_out_count(kind)
+                let has_item: bool = in_cnt > 0u64 || out_cnt > 0u64
+                let is_gen: bool = ehk_machine_is_generator(kind)
+                let f: u8 = 0u8
+                while f < FACE_COUNT {
+                    if !world_pool.SidePortTable.is_wrench_disabled(box_val.live.state.world.machines.ports, md, f) {
+                        let pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(box_val.live.state.world.machines.ports, md, f)
+                        let km: u8 = world_pool.SidePortTable.get_kind_mask(box_val.live.state.world.machines.ports, md, f)
+                        let is_def: bool = io_config_get(io_cfg, f) == .Default
+                        let base_r: u8 = ehk_port_role_from_mode(pm, is_def)
+                        if base_r != 0u8 && km != 0u8 {
+                            if has_item && (km & km_item) != 0u8 {
+                                let ir: u8 = if kind == .StirlingGenerator {
+                                    base_r & (EHK_PORT_FLAG_PULL | EHK_PORT_FLAG_ACTIVE_PULL)
+                                } else {
+                                    base_r
+                                }
+                                if ir != 0u8 {
+                                    let ik: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, f, marrow.PORT_DOMAIN_ITEM)
+                                    ehk_port_upsert(mut box_val, ik, EHK_PORT_ITEM_CAP, EHK_PORT_SRC_MACHINE, ir, 0u8, EHK_PORT_ITEM_CAP, mi.to_u32())
+                                }
+                            }
+                            if (km & km_fluid) != 0u8 {
+                                let (fr, fcap_u): (u8, i64) = match kind {
+                                    .FluidTank => (base_r, resource.mb_to_units_sat(fcap_mb)),
+                                    .XpVacuum => (base_r & (EHK_PORT_FLAG_PUSH | EHK_PORT_FLAG_ACTIVE_PUSH), resource.mb_to_units_sat(TANK_CAP_BASIC_MB)),
+                                    .XpObelisk => (base_r, resource.mb_to_units_sat(TANK_CAP_PRESSURIZED_MB)),
+                                    .SoulBinder => (base_r & (EHK_PORT_FLAG_PULL | EHK_PORT_FLAG_ACTIVE_PULL), resource.mb_to_units_sat(TANK_CAP_BASIC_MB)),
+                                    _ => (0u8, 0i64),
+                                }
+                                if fr != 0u8 {
+                                    let fk: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, f, marrow.PORT_DOMAIN_FLUID)
+                                    ehk_port_upsert(mut box_val, fk, fcap_u, EHK_PORT_SRC_MACHINE, fr, 0u8, EHK_PORT_DIRECT_FLUID_UNITS, mi.to_u32())
+                                }
+                            }
+                            if (base_ecap > 0i64 || ecap > 0i64) && (km & km_energy) != 0u8 {
+                                let er: u8 = if is_gen {
+                                    if (base_r & EHK_PORT_FLAG_PUSH) != 0u8 {
+                                        EHK_PORT_FLAG_PUSH | EHK_PORT_FLAG_ACTIVE_PUSH | EHK_PORT_FLAG_GENERATOR
+                                    } else {
+                                        0u8
+                                    }
+                                } else {
+                                    if (base_r & EHK_PORT_FLAG_PULL) != 0u8 {
+                                        EHK_PORT_FLAG_PULL | EHK_PORT_FLAG_ACTIVE_PULL | EHK_PORT_FLAG_CONSUMER
+                                    } else {
+                                        0u8
+                                    }
+                                }
+                                if er != 0u8 {
+                                    let ek: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, f, marrow.PORT_DOMAIN_ENERGY)
+                                    ehk_port_upsert(mut box_val, ek, if ecap > 0i64 { ecap } else { 0i64 }, EHK_PORT_SRC_MACHINE, er, 0u8, erate, mi.to_u32())
+                                }
+                            }
+                        }
+                    }
+                    f += 1u8
+                }
+            }
+        }
+        mi += 1u64
+    }
+
+    // 2. ImpulseHoppers (stored in `st.obelisks.hoppers`, positioned via `st.world.spatial`).
+    let sp_n: u64 = world_pool.WorldPool.count(box_val.live.state.world.spatial).to_u64()
+    let si: u64 = 0u64
+    while si < sp_n {
+        if si < box_val.live.state.world.spatial.dense_kind.len()
+            && box_val.live.state.world.spatial.dense_kind[si] == EIO_SPATIAL_IMPULSE_HOPPER
+            && si < box_val.live.state.world.spatial_sub_idx.len()
+        {
+            let hi: u64 = box_val.live.state.world.spatial_sub_idx[si].to_u64()
+            if hi < box_val.live.state.obelisks.hoppers.len() {
+                let dp: world_pool.DimPos = box_val.live.state.world.spatial.dense_pos[si]
+                let h_ecap: i64 = box_val.live.state.obelisks.hoppers[hi].energy_cap
+                let sd: u32 = si.to_u32()
+                let f: u8 = 0u8
+                while f < FACE_COUNT {
+                    if !world_pool.SidePortTable.is_wrench_disabled(box_val.live.state.world.ports, sd, f) {
+                        let raw_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(box_val.live.state.world.ports, sd, f)
+                        let raw_km: u8 = world_pool.SidePortTable.get_kind_mask(box_val.live.state.world.ports, sd, f)
+                        let is_unset: bool = raw_pm == .Disabled && raw_km == 0u8
+                        let pm: world_pool.PortMode = if is_unset { .InputOutput } else { raw_pm }
+                        let km: u8 = if is_unset { km_item | km_energy } else { raw_km }
+                        let base_r: u8 = ehk_port_role_from_mode(pm, is_unset)
+                        if base_r != 0u8 {
+                            if (km & km_item) != 0u8 {
+                                let ik: marrow.PortEndpointKey = marrow.port_endpoint_key(dp.dim, dp.x, dp.y, dp.z, f, marrow.PORT_DOMAIN_ITEM)
+                                ehk_port_upsert(mut box_val, ik, EHK_PORT_ITEM_CAP, EHK_PORT_SRC_HOPPER, base_r, 0u8, EHK_PORT_ITEM_CAP, hi.to_u32())
+                            }
+                            if (km & km_energy) != 0u8 && (base_r & EHK_PORT_FLAG_PULL) != 0u8 {
+                                let er: u8 = EHK_PORT_FLAG_PULL | EHK_PORT_FLAG_ACTIVE_PULL | EHK_PORT_FLAG_CONSUMER
+                                let ek: marrow.PortEndpointKey = marrow.port_endpoint_key(dp.dim, dp.x, dp.y, dp.z, f, marrow.PORT_DOMAIN_ENERGY)
+                                ehk_port_upsert(mut box_val, ek, h_ecap, EHK_PORT_SRC_HOPPER, er, 0u8, DEFAULT_MACHINE_MAX_IO, hi.to_u32())
+                            }
+                        }
+                    }
+                    f += 1u8
+                }
+            }
+        }
+        si += 1u64
+    }
+
+    // 3. CapacitorBankPool member blocks.
+    let cb_n: u64 = world_pool.WorldPool.count(box_val.live.state.world.banks.spatial).to_u64()
+    let ci: u64 = 0u64
+    while ci < cb_n {
+        let dp: world_pool.DimPos = box_val.live.state.world.banks.spatial.dense_pos[ci]
+        if CapacitorBankPool.cluster_id_at(box_val.live.state.world.banks, dp) is .Some(cid) {
+            if CapacitorBankPool.find_cluster(box_val.live.state.world.banks, cid) is .Some(cidx) {
+                let ccap: i64 = box_val.live.state.world.banks.clusters[cidx].capacity
+                let max_in: i64 = box_val.live.state.world.banks.clusters[cidx].max_in
+                let max_out: i64 = box_val.live.state.world.banks.clusters[cidx].max_out
+                let c_io: u32 = box_val.live.state.world.banks.clusters[cidx].io_config
+                let crate: i64 = if max_out > max_in { max_out } else { max_in }
+                let cd: u32 = ci.to_u32()
+                let f: u8 = 0u8
+                while f < FACE_COUNT {
+                    let same_cluster: bool = match world_pool.DimPos.offset(dp, f) {
+                        .Some(np) => CapacitorBankPool.cluster_id_at(box_val.live.state.world.banks, np) == .Some(cid),
+                        .None => false,
+                    }
+                    if !same_cluster && !world_pool.SidePortTable.is_wrench_disabled(box_val.live.state.world.banks.ports, cd, f) {
+                        let raw_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(box_val.live.state.world.banks.ports, cd, f)
+                        let (pm, is_def): (world_pool.PortMode, bool) = if raw_pm == .Energy {
+                            match io_config_get(c_io, f) {
+                                .None | .Disabled => (.Disabled, false),
+                                .Pull => (.Input, false),
+                                .Push => (.Output, false),
+                                .PullPush => (.InputOutput, false),
+                                .Default => (.Energy, true),
+                            }
+                        } else {
+                            (raw_pm, false)
+                        }
+                        let br: u8 = ehk_port_role_from_mode(pm, is_def)
+                        if br != 0u8 {
+                            let ek: marrow.PortEndpointKey = marrow.port_endpoint_key(dp.dim, dp.x, dp.y, dp.z, f, marrow.PORT_DOMAIN_ENERGY)
+                            ehk_port_upsert(mut box_val, ek, ccap, EHK_PORT_SRC_CAPBANK, br, 0u8, crate, cidx.to_u32())
+                        }
+                    }
+                    f += 1u8
+                }
+            }
+        }
+        ci += 1u64
+    }
+
+    // 4. ConduitWorld external endpoints (Item, Fluid, Energy, Chemical).
+    let bn: u64 = box_val.live.state.conduits.bundles.len()
+    let bu: u64 = 0u64
+    while bu < bn {
+        let b: ConduitBundle = box_val.live.state.conduits.bundles[bu]
+        if bundle_is_alive(b) && b.type_mask != 0u8 {
+            let bidx: u32 = bu.to_u32()
+            let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(b.pos)
+            let bdim: i32 = b.dim
+            let bdp: world_pool.DimPos = world_pool.DimPos.new(bdim, bx, by, bz)
+            let b_dense: Option<u32> = if bu < box_val.live.state.conduits.bundle_handles.len() {
+                world_pool.WorldPool.dense_of(box_val.live.state.conduits.pool, box_val.live.state.conduits.bundle_handles[bu])
+            } else {
+                .None
+            }
+            let ct_list: [u8; 4] = [COND_ITEM, COND_FLUID, COND_ENERGY, COND_CHEMICAL]
+            let ti: u64 = 0u64
+            while ti < 4u64 {
+                let ct: u8 = ct_list[ti]
+                if bundle_has_type(b, ct) {
+                    if ehk_cond_type_to_domain(ct) is .Some(dom) {
+                        let tier: u8 = bundle_get_tier(b, ct)
+                        let conn_m: u8 = b.conn_masks[ct.to_u64()]
+                        let f: u8 = 0u8
+                        while f < FACE_COUNT {
+                            let fbit: u8 = 1u8 << f
+                            if (conn_m & fbit) == 0u8 && !ConduitWorld.is_face_wrench_disabled(box_val.live.state.conduits, bidx, f, ct) {
+                                let role: u8 = 0u8
+                                let rate: i64 = if ct == COND_ENERGY {
+                                    energy_conduit_rate(tier)
+                                } else if ct == COND_FLUID || ct == COND_CHEMICAL {
+                                    fluid_conduit_rate(tier)
+                                } else {
+                                    item_conduit_rate(tier, 0u8)
+                                }
+                                match ConduitWorld.get_endpoint(box_val.live.state.conduits, bidx, f, ct) {
+                                    .Some(ep) => {
+                                        if ep.mode != EP_MODE_NONE && ehk_cond_ep_redstone_allows(box_val.live.state.conduits, ep) {
+                                            if ct == COND_ITEM {
+                                                rate = item_conduit_rate(tier, ep.speed_upg)
+                                            }
+                                            if ep.mode == EP_MODE_IN {
+                                                role = EHK_PORT_FLAG_PUSH | EHK_PORT_FLAG_ACTIVE_PUSH
+                                            } else if ep.mode == EP_MODE_OUT {
+                                                role = EHK_PORT_FLAG_PULL | EHK_PORT_FLAG_ACTIVE_PULL
+                                            } else if ep.mode == EP_MODE_BOTH {
+                                                role = EHK_PORT_FLAG_PUSH | EHK_PORT_FLAG_PULL | EHK_PORT_FLAG_ACTIVE_PUSH | EHK_PORT_FLAG_ACTIVE_PULL
+                                            }
+                                        }
+                                    },
+                                    .None => {
+                                        let sp_pm: world_pool.PortMode = match b_dense {
+                                            .Some(bd) => world_pool.SidePortTable.get_mode(box_val.live.state.conduits.type_ports[ct.to_u64()], bd, f),
+                                            .None => .Disabled,
+                                        }
+                                        if sp_pm != .Disabled {
+                                            role = ehk_port_role_from_mode(sp_pm, false)
+                                        } else {
+                                            // Auto-connect to adjacent matching PortBus endpoints, unless the neighbor
+                                            // is another conduit bundle of the same type (wrench-disconnected seam).
+                                            let nb_is_same_cond: bool = match world_pool.DimPos.offset(bdp, f) {
+                                                .Some(np) => match ConduitWorld.bundle_at(box_val.live.state.conduits, np.dim, graph.pack_pos(np.x, np.y, np.z)) {
+                                                    .Some(nb_b) => bundle_is_alive(nb_b) && bundle_has_type(nb_b, ct),
+                                                    .None => false,
+                                                },
+                                                .None => false,
+                                            }
+                                            if !nb_is_same_cond {
+                                                let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(bdim, bx, by, bz, f, dom)
+                                                if nb.present {
+                                                    role = EHK_PORT_FLAG_PUSH | EHK_PORT_FLAG_PULL | EHK_PORT_FLAG_ACTIVE_PUSH | EHK_PORT_FLAG_ACTIVE_PULL | EHK_PORT_FLAG_AUTO_COND
+                                                }
+                                            }
+                                        }
+                                    },
+                                }
+                                if role != 0u8 {
+                                    let cap: i64 = if ct == COND_ENERGY {
+                                        energy_conduit_capacity(tier)
+                                    } else if ct == COND_FLUID || ct == COND_CHEMICAL {
+                                        fluid_conduit_capacity(tier)
+                                    } else {
+                                        EHK_PORT_ITEM_CAP
+                                    }
+                                    let ck: marrow.PortEndpointKey = marrow.port_endpoint_key(bdim, bx, by, bz, f, dom)
+                                    ehk_port_upsert(mut box_val, ck, cap, EHK_PORT_SRC_CONDUIT, role, ct, rate, bidx)
+                                }
+                            }
+                            f += 1u8
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+        }
+        bu += 1u64
+    }
+
+    // 5. Sweep stale/disabled/wrench-disabled endpoints (preserving any that still hold mass).
+    let si2: u64 = 0u64
+    while si2 < box_val.port_eps.len() {
+        if box_val.port_eps[si2].seen_epoch != epoch {
+            let k: marrow.PortEndpointKey = box_val.port_eps[si2].key
+            let cur: marrow.PortView = ehk_port_view_self(k)
+            if cur.present && cur.amount > 0i64 {
+                si2 += 1u64
+            } else {
+                let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
+                ehk_port_remove_dense(mut box_val, si2)
+            }
+        } else {
+            si2 += 1u64
+        }
+    }
+}
+
+priv fn ehk_push_to_neighbor(
+    mut box_val: EhkLiveBox,
+    du: u64,
+    nb_pos: world_pool.DimPos,
+    nb: marrow.PortView,
+) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !nb.present || (nb.access & marrow.PORT_ACCESS_INSERT) == 0u8 || (nb.flags & marrow.PORT_FLAG_LOCKED) != 0u32 {
+        return 0i64
+    }
+    let rec: EhkPortEntry = box_val.port_eps[du]
+    if rec.rate <= 0i64 {
+        return 0i64
+    }
+    let k: marrow.PortEndpointKey = rec.key
+    let (internal_key, internal_meta, avail, quantum): (u64, u32, i64, i64) = ehk_peek_outgoing(box_val.live.state, rec)
+    if internal_key == 0u64 || avail <= 0i64 {
+        return 0i64
+    }
+    let (bus_hash, bus_meta): (u64, u32) = if k.domain == marrow.PORT_DOMAIN_ENERGY
+        && nb.resource_hash != 0u64
+        && (nb.amount > 0i64 || (nb.flags & marrow.PORT_FLAG_FILTERED) != 0u32)
+    {
+        (nb.resource_hash, nb.meta_id)
+    } else {
+        (internal_key, internal_meta)
+    }
+    let sim_dst: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, k.domain, bus_hash, bus_meta, avail, true)
+    let want: i64 = if quantum > 1i64 { (sim_dst / quantum) * quantum } else { sim_dst }
+    if want <= 0i64 {
+        return 0i64
+    }
+    let sig: SignalState = ehk_signal_at(k.dim, k.x, k.y, k.z)
+    let sim_src: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, bus_hash, bus_meta, want, true)
+    let via_self: i64 = if quantum > 1i64 { (sim_src / quantum) * quantum } else { sim_src }
+    if via_self > 0i64 {
+        let taken: i64 = ehk_withdraw_internal(mut box_val.live.state, rec, internal_key, via_self, sig)
+        if taken <= 0i64 {
+            return 0i64
+        }
+        let put_src: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, bus_hash, bus_meta, taken, false)
+        if put_src < taken {
+            let _: i64 = ehk_deposit_internal(mut box_val.live.state, rec, internal_key, internal_meta, taken - put_src, true, sig, false)
+        }
+        if put_src <= 0i64 {
+            return 0i64
+        }
+        let moved: i64 = marrow.WorldWrite.port_transfer(
+            k.dim, k.x, k.y, k.z, k.face,
+            nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face,
+            k.domain, bus_hash, bus_meta, put_src,
+        )
+        let rem: i64 = put_src - moved
+        if rem > 0i64 {
+            let back: i64 = marrow.WorldWrite.port_extract(k.dim, k.x, k.y, k.z, k.face, k.domain, bus_hash, bus_meta, rem, false)
+            if back > 0i64 {
+                let restored: i64 = ehk_deposit_internal(mut box_val.live.state, rec, internal_key, internal_meta, back, true, sig, false)
+                if restored < back {
+                    let _: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, bus_hash, bus_meta, back - restored, false)
+                    box_val.port_rt[du].staged_hash = bus_hash
+                    box_val.port_rt[du].staged_meta = bus_meta
+                    box_val.port_rt[du].staged_amt = back - restored
+                }
+            }
+        }
+        if moved > 0i64 {
+            let after_nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+            box_val.port_rt[du].last_push_nb_gen = after_nb.generation
+            box_val.port_rt[du].last_pull_nb_gen = 0u64
+        }
+        return moved
+    }
+    // Fallback if our own staging buffer is currently occupied by a different resource.
+    let taken2: i64 = ehk_withdraw_internal(mut box_val.live.state, rec, internal_key, want, sig)
+    if taken2 <= 0i64 {
+        return 0i64
+    }
+    let moved2: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, k.domain, bus_hash, bus_meta, taken2, false)
+    if moved2 < taken2 {
+        let _: i64 = ehk_deposit_internal(mut box_val.live.state, rec, internal_key, internal_meta, taken2 - moved2, true, sig, false)
+    }
+    if moved2 > 0i64 {
+        let after_nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+        box_val.port_rt[du].last_push_nb_gen = after_nb.generation
+        box_val.port_rt[du].last_pull_nb_gen = 0u64
+    }
+    moved2
+}
+
+priv fn ehk_pull_from_neighbor(
+    mut box_val: EhkLiveBox,
+    du: u64,
+    nb_pos: world_pool.DimPos,
+    nb: marrow.PortView,
+) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !nb.present || (nb.access & marrow.PORT_ACCESS_EXTRACT) == 0u8 || (nb.flags & marrow.PORT_FLAG_LOCKED) != 0u32 {
+        return 0i64
+    }
+    if nb.amount <= 0i64 || nb.resource_hash == 0u64 {
+        return 0i64
+    }
+    let rec: EhkPortEntry = box_val.port_eps[du]
+    if rec.rate <= 0i64 {
+        return 0i64
+    }
+    let k: marrow.PortEndpointKey = rec.key
+    let sig: SignalState = ehk_signal_at(k.dim, k.x, k.y, k.z)
+    let want: i64 = ehk_min_i64(nb.amount, rec.rate)
+    let fit: i64 = ehk_deposit_internal(mut box_val.live.state, rec, nb.resource_hash, nb.meta_id, want, false, sig, true)
+    if fit <= 0i64 {
+        return 0i64
+    }
+    let sim_in: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, nb.resource_hash, nb.meta_id, fit, true)
+    let via_self: i64 = if sim_in > 0i64 {
+        ehk_deposit_internal(mut box_val.live.state, rec, nb.resource_hash, nb.meta_id, sim_in, false, sig, true)
+    } else {
+        0i64
+    }
+    if via_self > 0i64 {
+        let moved: i64 = marrow.WorldWrite.port_transfer(
+            nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face,
+            k.dim, k.x, k.y, k.z, k.face,
+            k.domain, nb.resource_hash, nb.meta_id, via_self,
+        )
+        if moved <= 0i64 {
+            return 0i64
+        }
+        let got: i64 = marrow.WorldWrite.port_extract(k.dim, k.x, k.y, k.z, k.face, k.domain, nb.resource_hash, nb.meta_id, moved, false)
+        let put: i64 = if got > 0i64 {
+            ehk_deposit_internal(mut box_val.live.state, rec, nb.resource_hash, nb.meta_id, got, false, sig, false)
+        } else {
+            0i64
+        }
+        if put < got {
+            let _: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, nb.resource_hash, nb.meta_id, got - put, false)
+        }
+        let after_nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+        box_val.port_rt[du].last_pull_nb_gen = after_nb.generation
+        box_val.port_rt[du].last_push_nb_gen = 0u64
+        return put
+    }
+    let got2: i64 = marrow.WorldWrite.port_extract(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, k.domain, nb.resource_hash, nb.meta_id, fit, false)
+    if got2 <= 0i64 {
+        return 0i64
+    }
+    let put2: i64 = ehk_deposit_internal(mut box_val.live.state, rec, nb.resource_hash, nb.meta_id, got2, false, sig, false)
+    if put2 < got2 {
+        let _: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, k.domain, nb.resource_hash, nb.meta_id, got2 - put2, false)
+    }
+    let after_nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+    box_val.port_rt[du].last_pull_nb_gen = after_nb.generation
+    box_val.port_rt[du].last_push_nb_gen = 0u64
+    put2
+}
+
+priv fn ehk_conduits_connected(cw: ConduitWorld, start_bidx: u32, target_bidx: u32, ct: u8) -> bool {
+    if start_bidx == target_bidx {
+        return true
+    }
+    let n: u64 = cw.bundles.len()
+    let su: u64 = start_bidx.to_u64()
+    let tu: u64 = target_bidx.to_u64()
+    if su >= n || tu >= n || ct >= COND_TYPE_COUNT {
+        return false
+    }
+    if !bundle_is_alive(cw.bundles[su]) || !bundle_is_alive(cw.bundles[tu]) {
+        return false
+    }
+    let visited: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let queue: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    visited[su] = 1u8
+    queue.push(start_bidx)
+    let head: u64 = 0u64
+    let ctu: u64 = ct.to_u64()
+    while head < queue.len() {
+        let cur: u32 = queue[head]
+        head += 1u64
+        let cu: u64 = cur.to_u64()
+        let b: ConduitBundle = cw.bundles[cu]
+        let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(b.pos)
+        let dp: world_pool.DimPos = world_pool.DimPos.new(b.dim, bx, by, bz)
+        let cm: u8 = b.conn_masks[ctu]
+        let f: u8 = 0u8
+        while f < FACE_COUNT {
+            if (cm & (1u8 << f)) != 0u8 {
+                if world_pool.DimPos.offset(dp, f) is .Some(np) {
+                    if ConduitWorld.bundle_index_at(cw, np.dim, graph.pack_pos(np.x, np.y, np.z)) is .Some(nb_idx) {
+                        if nb_idx == target_bidx {
+                            return true
+                        }
+                        let nbu: u64 = nb_idx.to_u64()
+                        if nbu < n && visited[nbu] == 0u8 && bundle_is_alive(cw.bundles[nbu]) {
+                            visited[nbu] = 1u8
+                            queue.push(nb_idx)
+                        }
+                    }
+                }
+            }
+            f += 1u8
+        }
+    }
+    false
+}
+
+priv fn ehk_portbus_conduit_relay(mut box_val: EhkLiveBox, domain: u8, ct: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let n: u64 = box_val.port_eps.len()
+    if n < 2u64 {
+        return
+    }
+    let si: u64 = 0u64
+    while si < n {
+        let srec: EhkPortEntry = box_val.port_eps[si]
+        if srec.src_kind == EHK_PORT_SRC_CONDUIT
+            && srec.key.domain == domain
+            && srec.cond_type == ct
+            && srec.rate > 0i64
+            && (srec.role_flags & EHK_PORT_FLAG_ACTIVE_PULL) != 0u8
+        {
+            let sk: marrow.PortEndpointKey = srec.key
+            let sdp: world_pool.DimPos = world_pool.DimPos.new(sk.dim, sk.x, sk.y, sk.z)
+            if world_pool.DimPos.offset(sdp, sk.face) is .Some(snp) {
+                let sv_self: marrow.PortView = ehk_port_view_self(sk)
+                let use_self: bool = sv_self.present && sv_self.amount > 0i64 && sv_self.resource_hash != 0u64
+                let sv: marrow.PortView = if use_self {
+                    sv_self
+                } else {
+                    marrow.WorldRead.port_query_neighbor(sk.dim, sk.x, sk.y, sk.z, sk.face, domain)
+                }
+                let src_ok: bool = if use_self {
+                    true
+                } else {
+                    sv.present
+                        && (sv.access & marrow.PORT_ACCESS_EXTRACT) != 0u8
+                        && sv.amount > 0i64
+                        && sv.resource_hash != 0u64
+                        && (box_val.port_rt[si].last_push_nb_gen == 0u64 || sv.generation != box_val.port_rt[si].last_push_nb_gen)
+                }
+                if src_ok {
+                    let src_key: marrow.PortEndpointKey = if use_self {
+                        sk
+                    } else {
+                        marrow.port_endpoint_key(snp.dim, snp.x, snp.y, snp.z, sv.face, domain)
+                    }
+                    let src_owner_ok: bool = if use_self {
+                        true
+                    } else {
+                        match ehk_port_find(box_val, src_key) {
+                            .Some(sdu) => (box_val.port_eps[sdu].role_flags & EHK_PORT_FLAG_PUSH) != 0u8,
+                            .None => true,
+                        }
+                    }
+                    let rem: i64 = if src_owner_ok { ehk_min_i64(sv.amount, srec.rate) } else { 0i64 }
+                    let di: u64 = 0u64
+                    while di < n && rem > 0i64 {
+                        if di != si {
+                            let drec: EhkPortEntry = box_val.port_eps[di]
+                            if drec.src_kind == EHK_PORT_SRC_CONDUIT
+                                && drec.key.domain == domain
+                                && drec.cond_type == ct
+                                && drec.rate > 0i64
+                                && (drec.role_flags & EHK_PORT_FLAG_ACTIVE_PUSH) != 0u8
+                                && ehk_conduits_connected(box_val.live.state.conduits, srec.src_idx, drec.src_idx, ct)
+                            {
+                                let dk: marrow.PortEndpointKey = drec.key
+                                let ddp: world_pool.DimPos = world_pool.DimPos.new(dk.dim, dk.x, dk.y, dk.z)
+                                if world_pool.DimPos.offset(ddp, dk.face) is .Some(dnp) {
+                                    let dv: marrow.PortView = marrow.WorldRead.port_query_neighbor(dk.dim, dk.x, dk.y, dk.z, dk.face, domain)
+                                    if dv.present
+                                        && (dv.access & marrow.PORT_ACCESS_INSERT) != 0u8
+                                        && (box_val.port_rt[di].last_pull_nb_gen == 0u64 || dv.generation != box_val.port_rt[di].last_pull_nb_gen)
+                                    {
+                                        let dst_key: marrow.PortEndpointKey = marrow.port_endpoint_key(dnp.dim, dnp.x, dnp.y, dnp.z, dv.face, domain)
+                                        let dst_owner_ok: bool = match ehk_port_find(box_val, dst_key) {
+                                            .Some(ddu) => (box_val.port_eps[ddu].role_flags & EHK_PORT_FLAG_PULL) != 0u8,
+                                            .None => true,
+                                        }
+                                        let want: i64 = if dst_owner_ok { ehk_min_i64(rem, drec.rate) } else { 0i64 }
+                                        let moved: i64 = marrow.WorldWrite.port_transfer(
+                                            src_key.dim, src_key.x, src_key.y, src_key.z, src_key.face,
+                                            dst_key.dim, dst_key.x, dst_key.y, dst_key.z, dst_key.face,
+                                            domain, sv.resource_hash, sv.meta_id, want,
+                                        )
+                                        if moved > 0i64 {
+                                            rem -= moved
+                                            let after_d: marrow.PortView = marrow.WorldRead.port_query_neighbor(dk.dim, dk.x, dk.y, dk.z, dk.face, domain)
+                                            box_val.port_rt[di].last_push_nb_gen = after_d.generation
+                                            box_val.port_rt[di].last_pull_nb_gen = 0u64
+                                            if !use_self {
+                                                let after_s: marrow.PortView = marrow.WorldRead.port_query_neighbor(sk.dim, sk.x, sk.y, sk.z, sk.face, domain)
+                                                box_val.port_rt[si].last_pull_nb_gen = after_s.generation
+                                                box_val.port_rt[si].last_push_nb_gen = 0u64
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        di += 1u64
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+}
+
+priv fn ehk_same_owner_push_allowed(self_rec: EhkPortEntry, nb_rec: EhkPortEntry) -> bool {
+    if (nb_rec.role_flags & EHK_PORT_FLAG_PULL) == 0u8 || (nb_rec.role_flags & EHK_PORT_FLAG_GENERATOR) != 0u8 {
+        return false
+    }
+    if (self_rec.role_flags & EHK_PORT_FLAG_GENERATOR) != 0u8 {
+        return true
+    }
+    if (self_rec.role_flags & EHK_PORT_FLAG_PULL) == 0u8 || (nb_rec.role_flags & EHK_PORT_FLAG_PUSH) == 0u8 {
+        return true
+    }
+    if (nb_rec.role_flags & EHK_PORT_FLAG_CONSUMER) != 0u8 {
+        return true
+    }
+    if self_rec.src_kind == EHK_PORT_SRC_CAPBANK && nb_rec.src_kind == EHK_PORT_SRC_CONDUIT {
+        return true
+    }
+    false
+}
+
+priv fn ehk_same_owner_pull_allowed(self_rec: EhkPortEntry, nb_rec: EhkPortEntry) -> bool {
+    if (nb_rec.role_flags & EHK_PORT_FLAG_PUSH) == 0u8 || (nb_rec.role_flags & EHK_PORT_FLAG_CONSUMER) != 0u8 {
+        return false
+    }
+    if (nb_rec.role_flags & EHK_PORT_FLAG_GENERATOR) != 0u8 {
+        return true
+    }
+    if (self_rec.role_flags & EHK_PORT_FLAG_PUSH) == 0u8 {
+        return true
+    }
+    if (nb_rec.role_flags & EHK_PORT_FLAG_PULL) == 0u8 {
+        return true
+    }
+    false
+}
+
+priv fn ehk_portbus_transfer_all(mut box_val: EhkLiveBox) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let n: u64 = box_val.port_eps.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rec: EhkPortEntry = box_val.port_eps[i]
+        if rec.key.domain != marrow.PORT_DOMAIN_CHEMICAL {
+            let k: marrow.PortEndpointKey = rec.key
+            let dp: world_pool.DimPos = world_pool.DimPos.new(k.dim, k.x, k.y, k.z)
+            if world_pool.DimPos.offset(dp, k.face) is .Some(np) {
+                let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+                if nb.present {
+                    let nb_key: marrow.PortEndpointKey = marrow.port_endpoint_key(np.dim, np.x, np.y, np.z, nb.face, k.domain)
+                    let self_nb_opt: Option<u64> = ehk_port_find(box_val, nb_key)
+                    let is_same_owner: bool = self_nb_opt.is_some()
+                    let pushed: i64 = 0i64
+
+                    let want_push: bool = (rec.role_flags & EHK_PORT_FLAG_ACTIVE_PUSH) != 0u8
+                        || ((rec.role_flags & EHK_PORT_FLAG_PUSH) != 0u8 && nb.access == marrow.PORT_ACCESS_INSERT)
+                    if want_push && (box_val.port_rt[i].last_pull_nb_gen == 0u64 || nb.generation != box_val.port_rt[i].last_pull_nb_gen) {
+                        let ok_push: bool = match self_nb_opt {
+                            .Some(nb_du) => ehk_same_owner_push_allowed(rec, box_val.port_eps[nb_du]),
+                            .None => true,
+                        }
+                        if ok_push {
+                            pushed = ehk_push_to_neighbor(mut box_val, i, np, nb)
+                        }
+                    }
+
+                    if pushed == 0i64 {
+                        let nb2: marrow.PortView = if is_same_owner {
+                            nb
+                        } else {
+                            marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+                        }
+                        let rec2: EhkPortEntry = box_val.port_eps[i]
+                        let want_pull: bool = (rec2.role_flags & EHK_PORT_FLAG_ACTIVE_PULL) != 0u8
+                            || ((rec2.role_flags & EHK_PORT_FLAG_PULL) != 0u8 && nb2.access == marrow.PORT_ACCESS_EXTRACT)
+                        if want_pull && nb2.present && (box_val.port_rt[i].last_push_nb_gen == 0u64 || nb2.generation != box_val.port_rt[i].last_push_nb_gen) {
+                            let ok_pull: bool = match self_nb_opt {
+                                .Some(nb_du) => ehk_same_owner_pull_allowed(rec2, box_val.port_eps[nb_du]),
+                                .None => true,
+                            }
+                            if ok_pull {
+                                let _: i64 = ehk_pull_from_neighbor(mut box_val, i, np, nb2)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn ehk_portbus_conduit_pull_staged(mut box_val: EhkLiveBox) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let n: u64 = box_val.port_eps.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rec: EhkPortEntry = box_val.port_eps[i]
+        if rec.src_kind == EHK_PORT_SRC_CONDUIT
+            && (rec.key.domain == marrow.PORT_DOMAIN_ENERGY || rec.key.domain == marrow.PORT_DOMAIN_FLUID)
+            && (rec.role_flags & EHK_PORT_FLAG_ACTIVE_PULL) != 0u8
+        {
+            let k: marrow.PortEndpointKey = rec.key
+            let dp: world_pool.DimPos = world_pool.DimPos.new(k.dim, k.x, k.y, k.z)
+            if world_pool.DimPos.offset(dp, k.face) is .Some(np) {
+                let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+                if nb.present && nb.amount > 0i64 && (box_val.port_rt[i].last_push_nb_gen == 0u64 || nb.generation != box_val.port_rt[i].last_push_nb_gen) {
+                    let nb_key: marrow.PortEndpointKey = marrow.port_endpoint_key(np.dim, np.x, np.y, np.z, nb.face, k.domain)
+                    if ehk_port_find(box_val, nb_key) is .Some(nb_du) {
+                        if ehk_same_owner_pull_allowed(rec, box_val.port_eps[nb_du]) {
+                            let _: i64 = ehk_pull_from_neighbor(mut box_val, i, np, nb)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn ehk_port_stage_prio(box_val: EhkLiveBox, rec: EhkPortEntry) -> u8 needs { marrow.WorldRead } {
+    let k: marrow.PortEndpointKey = rec.key
+    let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(k.dim, k.x, k.y, k.z, k.face, k.domain)
+    if nb.present {
+        let has_ext_nb: bool = box_val.port_owner_slot == EHK_PORT_OWNER_UNKNOWN || nb.owner_mod_slot != box_val.port_owner_slot
+        if has_ext_nb {
+            return 4u8
+        }
+        return 2u8
+    }
+    if (rec.role_flags & EHK_PORT_FLAG_PUSH) != 0u8 && (rec.role_flags & EHK_PORT_FLAG_PULL) == 0u8 {
+        return 3u8
+    }
+    if rec.src_kind == EHK_PORT_SRC_CONDUIT {
+        return 0u8
+    }
+    1u8
+}
+
+priv fn ehk_port_face_rank(face: u8) -> u8 {
+    if face == FACE_EAST {
+        6u8
+    } else if face == FACE_WEST {
+        5u8
+    } else if face == FACE_NORTH {
+        4u8
+    } else if face == FACE_SOUTH {
+        3u8
+    } else if face == FACE_UP {
+        2u8
+    } else {
+        1u8
+    }
+}
+
+priv fn ehk_portbus_stage_all(mut box_val: EhkLiveBox) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let n: u64 = box_val.port_eps.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rec: EhkPortEntry = box_val.port_eps[i]
+        let can_stage: bool = (rec.role_flags & EHK_PORT_FLAG_PUSH) != 0u8
+            && rec.rate > 0i64
+            && rec.capacity > 0i64
+            && rec.key.domain != marrow.PORT_DOMAIN_CHEMICAL
+        if can_stage {
+            let k: marrow.PortEndpointKey = rec.key
+            let my_prio: u8 = ehk_port_stage_prio(box_val, rec)
+            if my_prio > 0u8 {
+                let my_rank: u8 = ehk_port_face_rank(k.face)
+                // Only stage onto the highest-priority open face for `(dim, x, y, z, domain)`
+                // so a single-stack output is presented intact to the best-matching neighbor.
+                let is_best: bool = true
+                let f: u8 = 0u8
+                while f < FACE_COUNT {
+                    if f != k.face {
+                        let ok_key: marrow.PortEndpointKey = marrow.port_endpoint_key(k.dim, k.x, k.y, k.z, f, k.domain)
+                        if ehk_port_find(box_val, ok_key) is .Some(odu) {
+                            let orec: EhkPortEntry = box_val.port_eps[odu]
+                            if (orec.role_flags & EHK_PORT_FLAG_PUSH) != 0u8 && orec.rate > 0i64 && orec.capacity > 0i64 {
+                                let op: u8 = ehk_port_stage_prio(box_val, orec)
+                                if op > my_prio || (op == my_prio && ehk_port_face_rank(f) > my_rank) {
+                                    is_best = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    f += 1u8
+                }
+                if is_best {
+                    let cur: marrow.PortView = ehk_port_view_self(k)
+                    if cur.present && cur.amount == 0i64 {
+                        let (internal_key, internal_meta, avail, quantum): (u64, u32, i64, i64) = ehk_peek_outgoing(box_val.live.state, rec)
+                        if internal_key != 0u64 && avail > 0i64 {
+                            let sim: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, internal_key, internal_meta, avail, true)
+                            let want: i64 = if quantum > 1i64 { (sim / quantum) * quantum } else { sim }
+                            if want > 0i64 {
+                                let sig: SignalState = ehk_signal_at(k.dim, k.x, k.y, k.z)
+                                let taken: i64 = ehk_withdraw_internal(mut box_val.live.state, rec, internal_key, want, sig)
+                                if taken > 0i64 {
+                                    let put: i64 = marrow.WorldWrite.port_insert(k.dim, k.x, k.y, k.z, k.face, k.domain, internal_key, internal_meta, taken, false)
+                                    if put < taken {
+                                        let _: i64 = ehk_deposit_internal(mut box_val.live.state, rec, internal_key, internal_meta, taken - put, true, sig, false)
+                                    }
+                                    if put > 0i64 {
+                                        box_val.port_rt[i].staged_hash = internal_key
+                                        box_val.port_rt[i].staged_meta = internal_meta
+                                        box_val.port_rt[i].staged_amt = put
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn ehk_default_player_camera() -> EioRenderCamera needs { marrow.WorldRead } {
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos()
+    EioRenderCamera {
+        dim: marrow.WorldRead.player_dim(),
+        x: if std.f64.is_finite(pp.x) { pp.x } else { 0.0f64 },
+        y: if std.f64.is_finite(pp.y) { pp.y } else { 0.0f64 },
+        z: if std.f64.is_finite(pp.z) { pp.z } else { 0.0f64 },
+    }
+}
+
+priv fn ehk_stack_handle_to_slot(sh: marrow.StackHandle) -> storage.SlotStack {
+    if marrow.stack_handle_is_empty(sh) {
+        return storage.SlotStack.empty()
+    }
+    let cnt: i32 = if sh.amount > 2_147_483_647i64 { 2_147_483_647i32 } else { sh.amount.to_i32() }
+    let meta_id: u32 = if sh.aux_val != 0u64 {
+        (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    } else {
+        resource.key_meta_hash(sh.key)
+    }
+    storage.SlotStack.new(sh.key.bits, cnt, 64i32, meta_id)
+}
+
+priv fn ehk_slot_to_stack_handle(stk: storage.SlotStack) -> marrow.StackHandle {
+    if storage.SlotStack.is_empty(stk) {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: resource.key_from_bits(stk.item_hash),
+        amount: stk.count.to_i64(),
+        aux_val: stk.meta_id.to_u64(),
+    }
+}
+
+/// Returns the number of `PortBus` endpoints currently tracked in the cached live state box
+/// (`0` when uninitialized or busy).
+pub fn eio_tracked_port_count() -> u64 needs { marrow.Save } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            let n: u64 = box_val.port_eps.len()
+            ehk_release_live_box(handle, persisted, move box_val)
+            n
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
+    }
+}
+
+/// Synchronizes all 36 vanilla player inventory slots (`0..=8` hotbar, `9..=35` main backpack)
+/// between the host (`marrow.WorldRead.player_slot_get` / `marrow.WorldWrite.set_player_slot` /
+/// `marrow.WorldWrite.set_carried`) and `session` (matching `gui_sdk` `.PlayerMain` and
+/// `.PlayerHotbar` slot definitions across all 26 screens).
+///
+/// When `write_back` is `false`, pulls host slots into `session` without altering `session.carried`.
+/// When `write_back` is `true`, writes all 36 slots plus `session.carried` back to the host.
+/// Returns the number of player slots synced.
+pub fn eio_sync_player_inv(
+    player_id: u32,
+    mut session: storage.ContainerSession,
+    write_back: bool,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let synced: u32 = 0u32
+    let main_i: u16 = 0u16
+    let hot_i: u16 = 0u16
+    let n: u64 = session.defs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let def: storage.SlotDef = session.defs[i]
+        let inv_slot_opt: Option<u16> = if def.kind == .PlayerMain && main_i < EHK_PLAYER_MAIN_SLOTS {
+            let s: u16 = EHK_PLAYER_HOTBAR_SLOTS + main_i
+            main_i += 1u16
+            .Some(s)
+        } else if def.kind == .PlayerHotbar && hot_i < EHK_PLAYER_HOTBAR_SLOTS {
+            let s: u16 = hot_i
+            hot_i += 1u16
+            .Some(s)
+        } else {
+            .None
+        }
+        if inv_slot_opt is .Some(inv_slot) {
+            if write_back {
+                let stk: storage.SlotStack = storage.ContainerSession.get_slot(session, def.id)
+                let sh: marrow.StackHandle = ehk_slot_to_stack_handle(stk)
+                if marrow.WorldWrite.set_player_slot(player_id, inv_slot, sh) {
+                    synced += 1u32
+                }
+            } else {
+                let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, inv_slot)
+                let next_stk: storage.SlotStack = ehk_stack_handle_to_slot(sh)
+                if storage.ContainerSession.get_slot(session, def.id) != next_stk {
+                    let _: bool = storage.ContainerSession.set_slot(mut session, def.id, next_stk)
+                }
+                synced += 1u32
+            }
+        }
+        i += 1u64
+    }
+    if write_back {
+        let _: bool = marrow.WorldWrite.set_carried(player_id, ehk_slot_to_stack_handle(session.carried))
+    }
+    synced
+}
+// ---------------------------------------------------------------------------
 // Canonical 0-Argument SDK v2 Entrypoints for `manifest.emit_fused_bmod_shim`
 // ---------------------------------------------------------------------------
 
@@ -1243,7 +3275,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
 /// Canonical 0-argument entrypoint for `HOOK_SHUTDOWN`.
 /// Clears the ephemeral active screen session, flushes dirty cached `EioLiveState` and client
 /// input state to `marrow.Save`, and drops the cached shared box cleanly.
-pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     ehk_clear_active_session()
     let had_world: bool = false
@@ -1253,6 +3285,9 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
             .Claimed { value } => {
                 let box_val: EhkLiveBox = move value
                 if box_val.tag == EHK_LIVE_BOX_TAG {
+                    if ehk_portbus_reclaim_all(mut box_val) {
+                        box_val.live.dirty = true
+                    }
                     if box_val.input_loaded {
                         ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
                     }
@@ -1262,6 +3297,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
                     } else if box_val.has_world {
                         had_world = true
                     }
+                    ehk_portbus_unregister_all(mut box_val)
                 }
                 let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h, move box_val)
                 reset_eio_live_state()
@@ -1332,7 +3368,7 @@ pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Save }
 /// Advances the RAM-cached `EioLiveState` one deterministic tick via
 /// `EioLiveState.tick_server` (`eio_step_server_tick`) without serializing `MTLV`.
 /// Returns `live.state.tick` (or `marrow.Core.tick()` when no world state exists yet).
-pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
+pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let host_tick: u64 = marrow.Core.tick()
     match ehk_acquire_live_box() {
         .Busy => host_tick,
@@ -1344,7 +3380,15 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
             if !box_val.has_world {
                 return host_tick
             }
+            let _: bool = ehk_portbus_reclaim_all(mut box_val)
             EioLiveState.tick_server(mut box_val.live)
+            ehk_portbus_sync_endpoints(mut box_val)
+            ehk_portbus_transfer_all(mut box_val)
+            ehk_portbus_stage_all(mut box_val)
+            ehk_portbus_conduit_pull_staged(mut box_val)
+            ehk_portbus_conduit_relay(mut box_val, marrow.PORT_DOMAIN_ITEM, COND_ITEM)
+            ehk_portbus_conduit_relay(mut box_val, marrow.PORT_DOMAIN_CHEMICAL, COND_CHEMICAL)
+            ehk_portbus_stage_all(mut box_val)
             box_val.live.state.tick
         }
     }
@@ -1355,7 +3399,7 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
 /// `EIO_SAVE_KEY_ACTIVE_SESSION` when open, renders it directly through `gui_sdk.blood`
 /// (`eio_gui_sdk_render_live`), and applies the returned `EioGuiSdkAction` to the cached
 /// `EioLiveState`. Returns the `(width, height)` viewport.
-pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let (vp_w, vp_h): (f32, f32) = marrow.UiV2.viewport()
     let .Some(sess) = ehk_read_active_session() else {
@@ -1401,6 +3445,8 @@ pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input,
             }
             box_val.prev_keys = next_keys
 
+            let sync_pid: u32 = if sess.player_id != 0u64 { sess.player_id.to_u32() } else { 1u32 }
+            let _: u32 = eio_sync_player_inv(sync_pid, mut box_val.live.host.base.container, false)
             let iw: i32 = if vp_w > 0.0f32 && std.f32.is_finite(vp_w) { vp_w.to_i32() } else { 0i32 }
             let ih: i32 = if vp_h > 0.0f32 && std.f32.is_finite(vp_h) { vp_h.to_i32() } else { 0i32 }
             let (rendered, action): (bool, EioGuiSdkAction) = eio_gui_sdk_render_live(
@@ -1422,6 +3468,9 @@ pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input,
                     sess.z,
                     action,
                 )
+                if action is .SlotClick { .. } && changed {
+                    let _: u32 = eio_sync_player_inv(sync_pid, mut box_val.live.host.base.container, true)
+                }
                 match action {
                     .OpenJeiCategory { category_hash } => {
                         if category_hash != 0u64 {
@@ -1600,7 +3649,7 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_PLACE`.
 /// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_PLACE`), delegates to
 /// `EioLiveState.place_block` on the RAM-cached state, and marks the save dirty.
-pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_PLACE) else {
         return false
@@ -1624,6 +3673,8 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
             if ok {
                 box_val.has_world = true
                 box_val.live.dirty = true
+                ehk_portbus_reclaim_neighbors(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+                ehk_portbus_sync_endpoints(mut box_val)
                 marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
                 marrow.Save.mark_dirty()
             }
@@ -1636,7 +3687,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
 /// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_BREAK`), delegates to
 /// `EioLiveState.break_block` on the RAM-cached state, spawns lossless drops via
 /// `marrow.WorldWrite.drop_item`, and clears any evicted active screen session.
-pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_BREAK) else {
         return false
@@ -1652,6 +3703,7 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
             if !box_val.has_world {
                 return false
             }
+            let extra_drops: Vec<(u64, i32)> = ehk_portbus_reclaim_and_unregister_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
             let (drops, evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
             let pos: marrow.Vec3d = marrow.Vec3d {
                 x: ev.x.to_f64() + 0.5f64,
@@ -1670,6 +3722,18 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
                 }
                 di += 1u64
             }
+            let ei: u64 = 0u64
+            while ei < extra_drops.len() {
+                let (kbits, cnt): (u64, i32) = extra_drops[ei]
+                if kbits != 0u64 && cnt > 0i32 {
+                    let stack: resource.ResourceStack = resource.ResourceStack {
+                        key: resource.key_from_bits(kbits),
+                        amount: cnt.to_i64(),
+                    }
+                    let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, stack)
+                }
+                ei += 1u64
+            }
             if ehk_read_active_session() is .Some(sess) {
                 if sess.dim == ev.dim && sess.x == ev.x && sess.y == ev.y && sess.z == ev.z {
                     ehk_clear_active_session()
@@ -1680,9 +3744,11 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
                 ehk_clear_active_session()
                 box_val.sess_synced = false
             }
-            let broke: bool = drops.len() > 0u64 || evicted > 0u32
+            let broke: bool = drops.len() > 0u64 || evicted > 0u32 || extra_drops.len() > 0u64
             if broke {
                 box_val.live.dirty = true
+                ehk_portbus_reclaim_neighbors(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+                ehk_portbus_sync_endpoints(mut box_val)
                 marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
                 marrow.Save.mark_dirty()
             }
@@ -1695,7 +3761,7 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
 /// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_INTERACT`), delegates to
 /// `EioLiveState.interact_block` on the RAM-cached state, emits refunds via
 /// `marrow.WorldWrite.drop_item`, and notifies `marrow.WorldWrite.open_screen` when opened.
-pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_INTERACT) else {
         return false
@@ -1756,6 +3822,8 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
                 let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid.to_u16(), ev.dim, ev.x, ev.y, ev.z)
             }
             if out.dirty_bundle {
+                ehk_portbus_reclaim_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+                ehk_portbus_sync_endpoints(mut box_val)
                 marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
             }
             if out.dirty_bundle || out.handled || opened.is_some() {
@@ -1783,35 +3851,73 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.S
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_LOAD`.
 /// Reloads the stored `WorldSaveEnvelope` into the cached `EioLiveState` shared box
 /// (invalidating any stale box when absent or invalid) and clears any stale screen session.
-pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     ehk_clear_active_session()
+    // Unregister any endpoints tracked by the outgoing box while keeping the shared box
+    // handle intact so `ehk_replace_live_box` still increments its generation counter.
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let old_box: EhkLiveBox = move slot
+            ehk_portbus_unregister_all(mut old_box)
+            ehk_release_live_box(handle, persisted, move old_box)
+        }
+        .Busy => {}
+        .Missing => {}
+    }
     let next_live: EioLiveState = EioLiveState.new()
     if !ehk_load_world_blob(mut next_live) {
         reset_eio_live_state()
         return false
     }
     let _gen: u64 = ehk_replace_live_box(move next_live, true)
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            ehk_portbus_sync_endpoints(mut box_val)
+            ehk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => {}
+        .Missing => {}
+    }
     true
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_SAVE`.
 /// Flushes the cached `EioLiveState` `MTLV` blob and client input edge state when dirty or
 /// absent, or marks an already-current world save blob dirty.
-pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match ehk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
+            let had_staged: bool = false
+            let si: u64 = 0u64
+            while si < box_val.port_eps.len() {
+                if box_val.port_rt[si].staged_amt > 0i64 {
+                    had_staged = true
+                    break
+                }
+                si += 1u64
+            }
+            if ehk_portbus_reclaim_all(mut box_val) {
+                box_val.live.dirty = true
+            }
             if box_val.input_loaded {
                 ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
             }
             if !box_val.live.dirty && ehk_world_blob_exists() {
+                if had_staged {
+                    ehk_portbus_stage_all(mut box_val)
+                }
                 marrow.Save.mark_dirty()
                 return true
             }
             let ok: bool = ehk_save_world_blob(mut box_val.live)
+            if had_staged {
+                ehk_portbus_stage_all(mut box_val)
+            }
             if ok {
                 box_val.has_world = true
                 box_val.world_checked = true
@@ -1841,7 +3947,7 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
 /// Enchanter floating books, Fluid Tanks, Obelisks, range overlays, and Staff beams)
 /// with zero per-frame mesh rebuilds on steady frames. Returns the total submitted
 /// instance count across opaque, cutout, translucent, and Yeta ghost buckets.
-pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.Save } {
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match ehk_acquire_live_box() {
         .Busy => 0u32,
@@ -1860,10 +3966,10 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             {
                 match eio_decode_render_camera(cam_raw) {
                     .Some(c) => c,
-                    .None => EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+                    .None => ehk_default_player_camera(),
                 }
             } else {
-                EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+                ehk_default_player_camera()
             }
             let frame: EioRenderFrame = EioRenderFrame.new(cam.dim, cam.x, cam.y, cam.z)
             frame.time_sec = marrow.Core.wall_time_ns().to_f64() * 0.000_000_001f64
