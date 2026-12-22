@@ -358,3 +358,76 @@ test "hash_keyed_tlv_rejections_unknown_tags_and_trigger_dedup" {
     assert match_triggers(t, rules, mut p, 1u16, 10u64, 999u64) == 0u32
     assert p.criteria_mask[0u64] == 3u64 && p.completed_tick[0u64] == 120u64 && p.toasts.len() == 1u64
 }
+
+test "hash_keyed_tlv_rejects_duplicate_tree_hashes" {
+    let dup_hash: u64 = 0xCAFE_BABEu64
+    let st: StatTable = StatTable.new()
+
+    // Two distinct numeric IDs sharing id_hash, with only index 1 completed and claimed.
+    let dup: AdvTree = AdvTree.new()
+    assert dup.add(AdvNode.task(1u32, dup_hash, 1u8)) == 0u32
+    assert dup.add(AdvNode.task(2u32, dup_hash, 1u8)) == 1u32
+    let p_one: PlayerProgress = PlayerProgress.new(2u64)
+    assert p_one.grant_all(dup, 1u32, 42u64)
+    assert p_one.claim_reward(1u32)
+
+    assert (try encode_progress_tlv_keyed_checked(dup, p_one, st)) is .Err(.DuplicateKey)
+
+    // Checked write leaves the SaveWriter untouched on failure.
+    let w_dup: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    assert (try write_progress_tlv_keyed_checked(mut w_dup, dup, p_one, st)) is .Err(.DuplicateKey)
+    let w_empty: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    assert std.bytes.eq(w_dup.finish().view_of(), w_empty.finish().view_of())
+
+    // Decoding a valid keyed snapshot (even with one entry for dup_hash) fails against dup tree.
+    let single: AdvTree = AdvTree.new()
+    assert single.add(AdvNode.task(2u32, dup_hash, 1u8)) == 0u32
+    let p_single: PlayerProgress = PlayerProgress.new(1u64)
+    assert p_single.grant_all(single, 0u32, 42u64)
+    assert p_single.claim_reward(0u32)
+    let enc_res: Result<Vec<u8>, save.SaveError> = try encode_progress_tlv_keyed_checked(single, p_single, st)
+    let raw_single: Vec<u8> = match enc_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    assert (try decode_progress_tlv_keyed(raw_single.view_of(), dup)) is .Err(.DuplicateKey)
+
+    // Rejects duplicate hashes even when all progress is empty or duplicates lie past prog.len().
+    let p_empty: PlayerProgress = PlayerProgress.new(2u64)
+    assert (try encode_progress_tlv_keyed_checked(dup, p_empty, st)) is .Err(.DuplicateKey)
+    let empty_raw: Vec<u8> = encode_progress_tlv_keyed(single, PlayerProgress.new(1u64), st)
+    assert (try decode_progress_tlv_keyed(empty_raw.view_of(), dup)) is .Err(.DuplicateKey)
+
+    let tail_dup: AdvTree = AdvTree.new()
+    assert tail_dup.add(AdvNode.task(10u32, 0x1111u64, 1u8)) == 0u32
+    assert tail_dup.add(AdvNode.task(11u32, 0x2222u64, 1u8)) == 1u32
+    assert tail_dup.add(AdvNode.task(12u32, 0x2222u64, 1u8)) == 2u32
+    let p_short: PlayerProgress = PlayerProgress.new(1u64)
+    assert p_short.grant_all(tail_dup, 0u32, 9u64)
+    assert (try encode_progress_tlv_keyed_checked(tail_dup, p_short, st)) is .Err(.DuplicateKey)
+    assert (try decode_progress_tlv_keyed(empty_raw.view_of(), tail_dup)) is .Err(.DuplicateKey)
+
+    // Rejects duplicate zero hashes.
+    let zero_dup: AdvTree = AdvTree.new()
+    assert zero_dup.add(AdvNode.task(20u32, 0u64, 1u8)) == 0u32
+    assert zero_dup.add(AdvNode.task(21u32, 0u64, 1u8)) == 1u32
+    assert (try encode_progress_tlv_keyed_checked(zero_dup, PlayerProgress.new(2u64), st)) is .Err(.DuplicateKey)
+    assert (try decode_progress_tlv_keyed(empty_raw.view_of(), zero_dup)) is .Err(.DuplicateKey)
+
+    // Rejects duplicate hashes created via direct tree.nodes mutation without rebuild_index.
+    let mutated: AdvTree = AdvTree.new()
+    assert mutated.add(AdvNode.task(30u32, 0xAAAAu64, 1u8)) == 0u32
+    assert mutated.add(AdvNode.task(31u32, 0xBBBBu64, 1u8)) == 1u32
+    mutated.nodes[1u64].id_hash = 0xAAAAu64
+    assert (try encode_progress_tlv_keyed_checked(mutated, PlayerProgress.new(2u64), st)) is .Err(.DuplicateKey)
+    assert (try decode_progress_tlv_keyed(empty_raw.view_of(), mutated)) is .Err(.DuplicateKey)
+
+    // Plain index-keyed encode/decode still works for trees without unique hashes.
+    let plain_raw: Vec<u8> = encode_progress_tlv(p_one, st)
+    let (plain_p, _): (PlayerProgress, StatTable) = snap_must_decode_tlv(plain_raw.view_of(), 8u32)
+    assert !plain_p.is_reward_claimed(0u32) && plain_p.is_reward_claimed(1u32)
+}

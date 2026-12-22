@@ -516,6 +516,139 @@ priv fn empty_record() -> PortalRecord {
     }
 }
 
+priv fn exp_add(mut e: [f64; 16], len: u64, b: f64) -> u64 {
+    let q: f64 = b
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let cur: f64 = e[i]
+        let sum: f64 = q + cur
+        let bv: f64 = sum - q
+        let err: f64 = (q - (sum - bv)) + (cur - bv)
+        q = sum
+        if err != 0.0f64 {
+            e[out] = err
+            out += 1u64
+        }
+        i += 1u64
+    }
+    if q != 0.0f64 {
+        e[out] = q
+        out += 1u64
+    }
+    out
+}
+
+priv fn exp_add_prod(mut e: [f64; 16], len: u64, a: f64, b: f64) -> u64 {
+    if a == 0.0f64 || b == 0.0f64 {
+        return len
+    }
+    let split: f64 = 134217729.0f64
+    let p: f64 = a * b
+    let ca: f64 = split * a
+    let ah: f64 = ca - (ca - a)
+    let al: f64 = a - ah
+    let cb: f64 = split * b
+    let bh: f64 = cb - (cb - b)
+    let bl: f64 = b - bh
+    let err: f64 = ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    let next: u64 = exp_add(mut e, len, err)
+    exp_add(mut e, next, p)
+}
+
+priv fn exp_sign(e: [f64; 16], len: u64) -> i32 {
+    if len == 0u64 {
+        return 0i32
+    }
+    if e[len - 1u64] < 0.0f64 { -1i32 } else { 1i32 }
+}
+
+// Returns the exact sign (-1, 0, +1) of d^2(cand, t) - d^2(best, t) for integer i32 anchors and
+// finite f64 target t, using exact power-of-two scaling and a stack-allocated Shewchuk expansion.
+priv fn exact_dist_diff_sign(
+    cand: PortalRecord,
+    best: PortalRecord,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> i32 {
+    let dcx_i: i64 = cand.x.to_i64() - best.x.to_i64()
+    let dcy_i: i64 = cand.y.to_i64() - best.y.to_i64()
+    let dcz_i: i64 = cand.z.to_i64() - best.z.to_i64()
+    if dcx_i == 0i64 && dcy_i == 0i64 && dcz_i == 0i64 {
+        return 0i32
+    }
+    let ax: f64 = if dcx_i != 0i64 { std.f64.abs(tx) } else { 0.0f64 }
+    let ay: f64 = if dcy_i != 0i64 { std.f64.abs(ty) } else { 0.0f64 }
+    let az: f64 = if dcz_i != 0i64 { std.f64.abs(tz) } else { 0.0f64 }
+    let scale_xy: f64 = if ax > ay { ax } else { ay }
+    let scale: f64 = if scale_xy > az { scale_xy } else { az }
+    if !std.f64.is_finite(scale) {
+        return 0i32
+    }
+
+    let dcx: f64 = dcx_i.to_f64()
+    let dcy: f64 = dcy_i.to_f64()
+    let dcz: f64 = dcz_i.to_f64()
+    let scx: f64 = (cand.x.to_i64() + best.x.to_i64()).to_f64()
+    let scy: f64 = (cand.y.to_i64() + best.y.to_i64()).to_f64()
+    let scz: f64 = (cand.z.to_i64() + best.z.to_i64()).to_f64()
+
+    let pow2_pos512: f64 = std.f64.from_bits(1535u64 << 52u64)
+    let pow2_neg512: f64 = std.f64.from_bits(511u64 << 52u64)
+    let pow2_neg400: f64 = std.f64.from_bits(623u64 << 52u64)
+    let pow2_neg900: f64 = std.f64.from_bits(123u64 << 52u64)
+
+    let e: [f64; 16] = [0.0f64; 16]
+    let len: u64 = 0u64
+    if scale > pow2_pos512 {
+        len = exp_add_prod(mut e, len, dcx, scx * pow2_neg512)
+        len = exp_add_prod(mut e, len, dcy, scy * pow2_neg512)
+        len = exp_add_prod(mut e, len, dcz, scz * pow2_neg512)
+        if ax >= pow2_neg400 { len = exp_add_prod(mut e, len, -2.0f64 * dcx, tx * pow2_neg512) }
+        if ay >= pow2_neg400 { len = exp_add_prod(mut e, len, -2.0f64 * dcy, ty * pow2_neg512) }
+        if az >= pow2_neg400 { len = exp_add_prod(mut e, len, -2.0f64 * dcz, tz * pow2_neg512) }
+        let sg: i32 = exp_sign(e, len)
+        if sg != 0i32 {
+            return sg
+        }
+        len = 0u64
+        if ax > 0.0f64 && ax < pow2_neg400 { len = exp_add_prod(mut e, len, -2.0f64 * dcx, tx * pow2_pos512) }
+        if ay > 0.0f64 && ay < pow2_neg400 { len = exp_add_prod(mut e, len, -2.0f64 * dcy, ty * pow2_pos512) }
+        if az > 0.0f64 && az < pow2_neg400 { len = exp_add_prod(mut e, len, -2.0f64 * dcz, tz * pow2_pos512) }
+        return exp_sign(e, len)
+    }
+    if scale >= pow2_neg400 {
+        len = exp_add_prod(mut e, len, dcx, scx)
+        len = exp_add_prod(mut e, len, dcy, scy)
+        len = exp_add_prod(mut e, len, dcz, scz)
+        if ax >= pow2_neg900 { len = exp_add_prod(mut e, len, -2.0f64 * dcx, tx) }
+        if ay >= pow2_neg900 { len = exp_add_prod(mut e, len, -2.0f64 * dcy, ty) }
+        if az >= pow2_neg900 { len = exp_add_prod(mut e, len, -2.0f64 * dcz, tz) }
+        let sg: i32 = exp_sign(e, len)
+        if sg != 0i32 {
+            return sg
+        }
+        len = 0u64
+        if ax > 0.0f64 && ax < pow2_neg900 { len = exp_add_prod(mut e, len, -2.0f64 * dcx, tx * pow2_pos512) }
+        if ay > 0.0f64 && ay < pow2_neg900 { len = exp_add_prod(mut e, len, -2.0f64 * dcy, ty * pow2_pos512) }
+        if az > 0.0f64 && az < pow2_neg900 { len = exp_add_prod(mut e, len, -2.0f64 * dcz, tz * pow2_pos512) }
+        return exp_sign(e, len)
+    }
+    len = exp_add_prod(mut e, len, dcx, scx)
+    len = exp_add_prod(mut e, len, dcy, scy)
+    len = exp_add_prod(mut e, len, dcz, scz)
+    let sg: i32 = exp_sign(e, len)
+    if sg != 0i32 || scale == 0.0f64 {
+        return sg
+    }
+    len = 0u64
+    if ax > 0.0f64 { len = exp_add_prod(mut e, len, -2.0f64 * dcx, tx * pow2_pos512) }
+    if ay > 0.0f64 { len = exp_add_prod(mut e, len, -2.0f64 * dcy, ty * pow2_pos512) }
+    if az > 0.0f64 { len = exp_add_prod(mut e, len, -2.0f64 * dcz, tz * pow2_pos512) }
+    exp_sign(e, len)
+}
+
 priv fn is_better_candidate(
     cand: PortalRecord,
     tx: f64,
@@ -540,29 +673,9 @@ priv fn is_better_candidate(
         return (true, d2)
     }
     if d2 == best_d2 {
-        if !std.f64.is_finite(d2) {
-            // Compare d^2(cand) - d^2(best) = sum((c-b)*(c+b)) - 2 * scale * sum((c-b)*(t/scale))
-            // without assuming which axis caused f64 squared-distance overflow.
-            let ax: f64 = std.f64.abs(tx)
-            let ay: f64 = std.f64.abs(ty)
-            let az: f64 = std.f64.abs(tz)
-            let scale_xy: f64 = if ax > ay { ax } else { ay }
-            let scale: f64 = if scale_xy > az { scale_xy } else { az }
-            let dcx: f64 = (cand.x.to_i64() - best.x.to_i64()).to_f64()
-            let dcy: f64 = (cand.y.to_i64() - best.y.to_i64()).to_f64()
-            let dcz: f64 = (cand.z.to_i64() - best.z.to_i64()).to_f64()
-            let scx: f64 = (cand.x.to_i64() + best.x.to_i64()).to_f64()
-            let scy: f64 = (cand.y.to_i64() + best.y.to_i64()).to_f64()
-            let scz: f64 = (cand.z.to_i64() + best.z.to_i64()).to_f64()
-            let quad: f64 = dcx * scx + dcy * scy + dcz * scz
-            let lin: f64 = dcx * (tx / scale) + dcy * (ty / scale) + dcz * (tz / scale)
-            let quad_half_scaled: f64 = (quad * 0.5f64) / scale
-            if quad_half_scaled != lin {
-                return (quad_half_scaled < lin, best_d2)
-            }
-            if lin == 0.0f64 && quad != 0.0f64 {
-                return (quad < 0.0f64, best_d2)
-            }
+        let cmp: i32 = exact_dist_diff_sign(cand, best, tx, ty, tz)
+        if cmp != 0i32 {
+            return (cmp < 0i32, best_d2)
         }
         return (is_tie_better(cand, best), d2)
     }

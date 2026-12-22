@@ -607,23 +607,63 @@ pub fn decode_progress_tlv(raw: [u8], max_nodes: u32) -> (PlayerProgress, StatTa
     read_progress_tlv(reader, max_nodes)?
 }
 
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn tree_has_unique_hashes(tree: AdvTree) -> bool {
+    let n: u64 = tree.nodes.len()
+    if n <= 1u64 {
+        return true
+    }
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        hashes.push(tree.nodes[i].id_hash)
+        i += 1u64
+    }
+    let slice = hashes.items.slice_mut(0u64, n)
+    std.slice.sort_by(mut slice, |a: u64, b: u64| -> Ordering {
+        cmp_u64(a, b)
+    })
+    i = 1u64
+    while i < n {
+        if hashes[i] == hashes[i - 1u64] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 /// Writes `prog` and `stats` into `w` tagged with each node's `AdvNode.id_hash` (`xxh64(id, 0)`),
 /// sorted by ascending `id_hash` so snapshots are reorder-safe across `AdvTree` changes.
 ///
 /// Also emits dense `node_idx` and `toast` fields so older `read_progress_tlv` readers can still
-/// decode the snapshot against an unchanged tree.
-pub fn write_progress_tlv_keyed(
+/// decode the snapshot against an unchanged tree. Fails with `SaveError.DuplicateKey` without
+/// writing to `w` if any two nodes in `tree` share the same `id_hash`, even when neither or only
+/// one node carries saved state.
+pub fn write_progress_tlv_keyed_checked(
     mut w: save.SaveWriter,
     tree: AdvTree,
     prog: PlayerProgress,
     stats: StatTable,
-) {
+) fails { save.SaveError } {
     let n: u64 = prog.done.len()
     assert prog.criteria_mask.len() == n
     assert prog.completed_tick.len() == n
     assert prog.reward_claimed.len() == n
     assert n <= tree.nodes.len()
     assert n <= U32_MAX_U64
+    if !tree_has_unique_hashes(tree) {
+        fail save.SaveError.DuplicateKey
+    }
 
     w.put_u32(TLV_TAG_NODE_COUNT, n.to_u32())
     let order: Vec<KeyedNodeOrder> = Vec.new<KeyedNodeOrder>()
@@ -662,17 +702,37 @@ pub fn write_progress_tlv_keyed(
     write_tlv_stats(mut w, stats)
 }
 
+/// Writes `prog` and `stats` into `w` tagged with each node's `AdvNode.id_hash` (`xxh64(id, 0)`),
+/// sorted by ascending `id_hash` so snapshots are reorder-safe across `AdvTree` changes.
+///
+/// Also emits dense `node_idx` and `toast` fields so older `read_progress_tlv` readers can still
+/// decode the snapshot against an unchanged tree. Traps before writing if `tree` contains
+/// duplicate `id_hash` values; use `write_progress_tlv_keyed_checked` to handle duplicates
+/// without trapping.
+pub fn write_progress_tlv_keyed(
+    mut w: save.SaveWriter,
+    tree: AdvTree,
+    prog: PlayerProgress,
+    stats: StatTable,
+) {
+    let res: Result<(), save.SaveError> = try write_progress_tlv_keyed_checked(mut w, tree, prog, stats)
+    assert res.is_ok()
+}
+
 /// Reads a hash-keyed progression snapshot written by `write_progress_tlv_keyed` and remaps
 /// each record into `tree` via `O(1)` `AdvTree.find_by_hash` lookup.
 ///
 /// Entries and pending toast hashes absent from `tree` (for example after removing a mod) are
-/// skipped cleanly; newly added nodes start incomplete. Fails with `SaveError.BadHeader` if a
-/// node record omits `id_hash` or has wrong wire types, and `DuplicateKey` if two node records
-/// resolve to the same `node_idx`.
+/// skipped cleanly; newly added nodes start incomplete. Fails with `SaveError.DuplicateKey` if
+/// any two nodes in `tree` share the same `id_hash` or if two node records resolve to the same
+/// `node_idx`, and `BadHeader` if a node record omits `id_hash` or has wrong wire types.
 pub fn read_progress_tlv_keyed(
     r: save.SaveReader,
     tree: AdvTree,
 ) -> (PlayerProgress, StatTable) fails { save.SaveError } {
+    if !tree_has_unique_hashes(tree) {
+        fail save.SaveError.DuplicateKey
+    }
     let n: u64 = tree.nodes.len()
     let prog: PlayerProgress = PlayerProgress.new(n)
     let seen_node: Vec<u8> = Vec.filled<u8>(n, 0u8)
@@ -740,6 +800,22 @@ pub fn read_progress_tlv_keyed(
 }
 
 /// Encodes `prog` and `stats` into a standalone, reorder-safe, hash-keyed `MTLV` snapshot frame.
+///
+/// Fails with `SaveError.DuplicateKey` if any two nodes in `tree` share the same `id_hash`.
+pub fn encode_progress_tlv_keyed_checked(
+    tree: AdvTree,
+    prog: PlayerProgress,
+    stats: StatTable,
+) -> Vec<u8> fails { save.SaveError } {
+    let w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    write_progress_tlv_keyed_checked(mut w, tree, prog, stats)?
+    w.finish()
+}
+
+/// Encodes `prog` and `stats` into a standalone, reorder-safe, hash-keyed `MTLV` snapshot frame.
+///
+/// Traps if `tree` contains duplicate `id_hash` values; use `encode_progress_tlv_keyed_checked`
+/// to handle duplicates without trapping.
 pub fn encode_progress_tlv_keyed(tree: AdvTree, prog: PlayerProgress, stats: StatTable) -> Vec<u8> {
     let w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
     write_progress_tlv_keyed(mut w, tree, prog, stats)
