@@ -24,6 +24,10 @@ A task is **not done** until all applicable items below pass against the real co
   - `marrow/host` and JVM-side FFM/comparator tests (`NativeE2eTest.java`, `JavaBlockEntityBench.java`) that must execute inside Minecraft's JVM.
   - `marrow/sys/c/*.c` thin C11 OS/OpenGL/JNI shim (shrink as Blood gains native equivalents; log gaps in `docs/ledgers/BLOOD_FEEDBACK.md`).
 
+## Standalone Ecosystem Only (Zero Fallbacks)
+- **No other mod loaders:** Marrow is a **100% standalone** mod loader that attaches directly to unmodified vanilla Minecraft. Never add compatibility layers, fallbacks, or hooks for Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify inside Marrow packages or `marrow/host`. (Only reference other loaders as apples-to-apples benchmark comparison baselines.)
+- **No silent fallbacks:** Follow `anomaly-design` simplicity — implement one clean, canonical path per primitive. If a target version lacks a clean standalone primitive (for example pure vanilla `1.7.10` without Forge), log it in `docs/ledgers/BLOCKERS.md` instead of bolting on a legacy loader shim.
+
 ## Hard Constraints
 - **Private Blood `--db`:** Pass a unique `--db` path under your temp directory on concurrent `blood` runs to avoid database lock contention.
 - **Portability (`blood 0.0.12` + `0.0.13`):** Follow Section 0 of `docs/specs/MARROW_ARCHITECTURE.md` (no `let mut`, no `/* */`, no `as` casts, no `@derive(Clone)`, explicit `pub`/`priv` on top-level items and struct fields, `.len()`, `unloaded` for declarative `marrow.blood` manifests).

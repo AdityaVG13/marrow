@@ -1,0 +1,1499 @@
+namespace mesh
+
+// Minecraft JSON block/item model parser, `#var` texture resolver with cycle detection,
+// `parent` inheritance merger, `blockstates/*.json` (`variants` + `multipart`) parser and
+// evaluator, and `BakedMesh` baker (element rotation + rescale, face UV rotation, and
+// blockstate `(x, y)` rotation with `uvlock`).
+
+priv const MAX_PARENT_DEPTH: u64 = 128u64
+priv const MAX_WHEN_DEPTH: u64 = 32u64
+priv const WHITE_RGBA: u32 = 0xFFFFFFFFu32
+
+/// Optional rotation applied to a single cuboid element around `origin` (in `[0, 16]` units).
+@derive(Copy)
+pub struct ElementRotation {
+    /// Pivot point `[x, y, z]` in Minecraft model coordinates (`[0, 16]` = 1 block).
+    pub origin: [f32; 3],
+    /// Rotation axis (`AXIS_X`, `AXIS_Y`, or `AXIS_Z`).
+    pub axis: u8,
+    /// Right-handed rotation angle in degrees.
+    pub angle: f32,
+    /// When `true`, scales the two perpendicular axes by `1 / |cos(angle)|` to preserve block span.
+    pub rescale: bool,
+}
+
+/// Face definition attached to one side of a `ModelElement`.
+pub struct ModelFace {
+    /// Canonical face index (`FACE_DOWN..FACE_EAST`).
+    pub face: u8,
+    /// Explicit `[u0, v0, u1, v1]` in `[0, 16]` texels, or `.None` to auto-generate default UVs.
+    pub uv: Option<[f32; 4]>,
+    /// Raw texture reference (either `#variable` or a concrete resource path).
+    pub texture: str,
+    /// Neighbor culling face (`FACE_DOWN..FACE_EAST`), or `FACE_NONE` when omitted.
+    pub cullface: u8,
+    /// Clockwise UV rotation in degrees (`0`, `90`, `180`, or `270`).
+    pub rotation: u16,
+    /// Biome or item tint layer index (`-1` when omitted).
+    pub tintindex: i16,
+}
+
+/// Single cuboid element inside a Minecraft JSON block/item model.
+pub struct ModelElement {
+    /// Starting corner `[x, y, z]` in Minecraft model coordinates (`[0, 16]` = 1 block).
+    pub from: [f32; 3],
+    /// Ending corner `[x, y, z]` in Minecraft model coordinates (`[0, 16]` = 1 block).
+    pub to: [f32; 3],
+    /// Optional element rotation around `origin`.
+    pub rotation: Option<ElementRotation>,
+    /// Whether directional diffuse shading is enabled for this element (defaults to `true`).
+    pub shade: bool,
+    /// Defined faces (at most one entry per canonical `FACE_*` index).
+    pub faces: Vec<ModelFace>,
+}
+
+/// Parsed Minecraft `models/{block,item}/*.json` definition (before or after parent merging).
+pub struct BlockModel {
+    /// Optional parent model identifier (for example `"minecraft:block/cube_all"`).
+    pub parent: Option<str>,
+    /// Optional ambient occlusion override (`true` by default when omitted in the whole chain).
+    pub ambient_occlusion: Option<bool>,
+    /// Texture slot mapping (keys are slot names without `#`; values may be `#var` references).
+    pub textures: Map<str, str>,
+    /// `true` if this JSON explicitly declared an `"elements"` array (even if empty).
+    pub has_elements: bool,
+    /// Cuboid elements declared by this model (or inherited after `merge_model_parent`).
+    pub elements: Vec<ModelElement>,
+}
+
+/// One model entry emitted by a matching blockstate `variant` or `multipart` rule.
+pub struct VariantApply {
+    /// Model resource identifier.
+    pub model: str,
+    /// Clockwise X-axis blockstate rotation in degrees (typically `0`, `90`, `180`, `270`).
+    pub x: i32,
+    /// Clockwise Y-axis blockstate rotation in degrees (typically `0`, `90`, `180`, `270`).
+    pub y: i32,
+    /// Keeps face textures aligned to world orientation when `true`.
+    pub uvlock: bool,
+    /// Relative selection weight (defaults to `1`).
+    pub weight: u32,
+}
+
+/// One entry in a blockstate `"variants"` map.
+pub struct BlockstateVariant {
+    /// Comma-separated `key=value` predicate string (`""` matches every blockstate).
+    pub key: str,
+    /// One or more weighted model applications.
+    pub applies: Vec<VariantApply>,
+}
+
+/// Single `key=v1|v2|...` clause inside a `multipart` `"when"` predicate.
+pub struct PropClause {
+    /// Blockstate property name.
+    pub key: str,
+    /// Accepted values split on `|`.
+    pub values: Vec<str>,
+}
+
+/// Recursive boolean predicate for a `multipart` blockstate `"when"` condition.
+pub enum WhenPredicate {
+    /// Matches every blockstate (used when `"when"` is omitted or `{}`).
+    Always,
+    /// Matches when `clause.key` equals at least one entry in `clause.values`.
+    Prop {
+        /// Property name and accepted value alternatives.
+        clause: PropClause,
+    },
+    /// Matches when every predicate in `items` matches (`AND` array or multi-key object).
+    And {
+        /// Child predicates joined by logical AND.
+        items: Vec<WhenPredicate>,
+    },
+    /// Matches when at least one predicate in `items` matches (`OR` array).
+    Or {
+        /// Child predicates joined by logical OR.
+        items: Vec<WhenPredicate>,
+    },
+}
+
+/// One rule in a blockstate `"multipart"` array.
+pub struct MultipartCase {
+    /// Condition controlling whether this case applies (`Always` when omitted).
+    pub when: WhenPredicate,
+    /// One or more weighted model applications.
+    pub applies: Vec<VariantApply>,
+}
+
+/// Parsed Minecraft `blockstates/*.json` definition.
+pub struct Blockstate {
+    /// `true` when loaded from `"multipart"`, `false` when loaded from `"variants"`.
+    pub is_multipart: bool,
+    /// Variant entries when `is_multipart == false`.
+    pub variants: Vec<BlockstateVariant>,
+    /// Multipart rules when `is_multipart == true`.
+    pub multipart: Vec<MultipartCase>,
+}
+
+// ---------------------------------------------------------------------------
+// JSON cursor helpers
+// ---------------------------------------------------------------------------
+
+priv fn advance_doc(mut c: std.json.Cursor) -> bool fails { MeshError } {
+    let opt: Option<std.json.Cursor> = try {
+        c.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail MeshError.InvalidJson,
+    }
+    match opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn open_single_json_object(src: str) -> std.json.Cursor fails { MeshError } {
+    let raw: [u8] = src
+    let check: std.json.Cursor = std.json.Cursor.new(raw)
+    if !advance_doc(mut check)? {
+        fail MeshError.InvalidJson
+    }
+    if advance_doc(mut check)? || !check.at_end() {
+        fail MeshError.InvalidJson
+    }
+    let doc: std.json.Cursor = std.json.Cursor.new(raw)
+    let k: std.json.Kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => fail MeshError.InvalidJson,
+    }
+    match k {
+        .Object => doc,
+        _ => fail MeshError.InvalidJson,
+    }
+}
+
+priv fn cursor_kind(c: std.json.Cursor) -> std.json.Kind fails { MeshError } {
+    try { c.kind()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }
+}
+
+priv fn cursor_str(c: std.json.Cursor) -> str fails { MeshError } {
+    try { c.as_str()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }
+}
+
+priv fn cursor_bool(c: std.json.Cursor) -> bool fails { MeshError } {
+    try { c.as_bool()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }
+}
+
+priv fn cursor_f32(c: std.json.Cursor) -> f32 fails { MeshError } {
+    let v: f64 = try { c.as_f64()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }
+    let f: f32 = v.to_f32()
+    if !std.f32.is_finite(f) {
+        fail MeshError.InvalidJson
+    }
+    f
+}
+
+priv fn cursor_i64(c: std.json.Cursor) -> i64 fails { MeshError } {
+    try { c.as_i64()? } catch { std.json.Bad { .. } => fail MeshError.InvalidJson }
+}
+
+priv fn parse_vec3(c: std.json.Cursor) -> [f32; 3] fails { MeshError } {
+    match cursor_kind(c)? {
+        .Array => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let it: std.json.Cursor = c
+    let out: [f32; 3] = [0.0f32; 3]
+    let count: u64 = 0u64
+    while true {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(ec) = elem_opt else {
+            break
+        }
+        if count >= 3u64 {
+            fail MeshError.InvalidModel
+        }
+        out[count] = cursor_f32(ec)?
+        count += 1u64
+    }
+    if count != 3u64 {
+        fail MeshError.InvalidModel
+    }
+    out
+}
+
+priv fn parse_vec4(c: std.json.Cursor) -> [f32; 4] fails { MeshError } {
+    match cursor_kind(c)? {
+        .Array => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let it: std.json.Cursor = c
+    let out: [f32; 4] = [0.0f32; 4]
+    let count: u64 = 0u64
+    while true {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(ec) = elem_opt else {
+            break
+        }
+        if count >= 4u64 {
+            fail MeshError.InvalidModel
+        }
+        out[count] = cursor_f32(ec)?
+        count += 1u64
+    }
+    if count != 4u64 {
+        fail MeshError.InvalidModel
+    }
+    out
+}
+
+priv fn parse_axis(name: str) -> u8 fails { MeshError } {
+    if name == "x" {
+        AXIS_X
+    } else if name == "y" {
+        AXIS_Y
+    } else if name == "z" {
+        AXIS_Z
+    } else {
+        fail MeshError.InvalidModel
+    }
+}
+
+priv fn parse_uv_rot(v: i64) -> u16 fails { MeshError } {
+    if v == 0i64 {
+        0u16
+    } else if v == 90i64 {
+        90u16
+    } else if v == 180i64 {
+        180u16
+    } else if v == 270i64 {
+        270u16
+    } else {
+        fail MeshError.InvalidModel
+    }
+}
+
+priv fn parse_element_rotation(c: std.json.Cursor) -> ElementRotation fails { MeshError } {
+    match cursor_kind(c)? {
+        .Object => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let origin: [f32; 3] = [0.0f32; 3]
+    let has_origin: bool = false
+    let axis: u8 = AXIS_Y
+    let has_axis: bool = false
+    let angle: f32 = 0.0f32
+    let has_angle: bool = false
+    let rescale: bool = false
+
+    let it: std.json.Cursor = c
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(fld) = f_opt else {
+            break
+        }
+        if fld.key_eq("origin") {
+            origin = parse_vec3(fld.value)?
+            has_origin = true
+        } else if fld.key_eq("axis") {
+            axis = parse_axis(cursor_str(fld.value)?)?
+            has_axis = true
+        } else if fld.key_eq("angle") {
+            angle = cursor_f32(fld.value)?
+            if angle < -360.0f32 || angle > 360.0f32 {
+                fail MeshError.InvalidModel
+            }
+            has_angle = true
+        } else if fld.key_eq("rescale") {
+            rescale = cursor_bool(fld.value)?
+        }
+    }
+    if !has_origin || !has_axis || !has_angle {
+        fail MeshError.InvalidModel
+    }
+    ElementRotation {
+        origin: origin,
+        axis: axis,
+        angle: angle,
+        rescale: rescale,
+    }
+}
+
+priv fn parse_model_face(face_idx: u8, c: std.json.Cursor) -> ModelFace fails { MeshError } {
+    match cursor_kind(c)? {
+        .Object => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let uv: Option<[f32; 4]> = .None
+    let texture: str = ""
+    let has_tex: bool = false
+    let cullface: u8 = FACE_NONE
+    let rotation: u16 = 0u16
+    let tintindex: i16 = -1i16
+
+    let it: std.json.Cursor = c
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(fld) = f_opt else {
+            break
+        }
+        if fld.key_eq("uv") {
+            uv = .Some(parse_vec4(fld.value)?)
+        } else if fld.key_eq("texture") {
+            texture = cursor_str(fld.value)?
+            has_tex = true
+        } else if fld.key_eq("cullface") {
+            let cf_name: str = cursor_str(fld.value)?
+            let .Some(cf) = face_from_name(cf_name) else {
+                fail MeshError.InvalidModel
+            }
+            cullface = cf
+        } else if fld.key_eq("rotation") {
+            rotation = parse_uv_rot(cursor_i64(fld.value)?)?
+        } else if fld.key_eq("tintindex") {
+            let ti: i64 = cursor_i64(fld.value)?
+            if ti < std.i16.MIN.to_i64() || ti > std.i16.MAX.to_i64() {
+                fail MeshError.InvalidModel
+            }
+            tintindex = ti.to_i16()
+        }
+    }
+    if !has_tex {
+        fail MeshError.InvalidModel
+    }
+    ModelFace {
+        face: face_idx,
+        uv: uv,
+        texture: move texture,
+        cullface: cullface,
+        rotation: rotation,
+        tintindex: tintindex,
+    }
+}
+
+priv fn upsert_face(mut faces: Vec<ModelFace>, move nf: ModelFace) {
+    let i: u64 = 0u64
+    while i < faces.len() {
+        if faces[i].face == nf.face {
+            faces[i] = move nf
+            return
+        }
+        i += 1u64
+    }
+    faces.push(move nf)
+}
+
+priv fn parse_element(c: std.json.Cursor) -> ModelElement fails { MeshError } {
+    match cursor_kind(c)? {
+        .Object => (),
+        _ => fail MeshError.InvalidModel,
+    }
+    let from_v: [f32; 3] = [0.0f32; 3]
+    let to_v: [f32; 3] = [0.0f32; 3]
+    let has_from: bool = false
+    let has_to: bool = false
+    let rot: Option<ElementRotation> = .None
+    let shade: bool = true
+    let faces: Vec<ModelFace> = Vec.new<ModelFace>()
+
+    let it: std.json.Cursor = c
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(fld) = f_opt else {
+            break
+        }
+        if fld.key_eq("from") {
+            from_v = parse_vec3(fld.value)?
+            has_from = true
+        } else if fld.key_eq("to") {
+            to_v = parse_vec3(fld.value)?
+            has_to = true
+        } else if fld.key_eq("rotation") {
+            rot = .Some(parse_element_rotation(fld.value)?)
+        } else if fld.key_eq("shade") {
+            shade = cursor_bool(fld.value)?
+        } else if fld.key_eq("faces") {
+            match cursor_kind(fld.value)? {
+                .Object => (),
+                _ => fail MeshError.InvalidModel,
+            }
+            let fit: std.json.Cursor = fld.value
+            while true {
+                let ff_opt: Option<std.json.Field> = try {
+                    fit.next_field()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let .Some(ff) = ff_opt else {
+                    break
+                }
+                let fname: str = try {
+                    ff.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let .Some(fidx) = face_from_name(fname) else {
+                    fail MeshError.InvalidModel
+                }
+                let parsed_face: ModelFace = parse_model_face(fidx, ff.value)?
+                upsert_face(mut faces, move parsed_face)
+            }
+        }
+    }
+    if !has_from || !has_to {
+        fail MeshError.InvalidModel
+    }
+    ModelElement {
+        from: from_v,
+        to: to_v,
+        rotation: rot,
+        shade: shade,
+        faces: move faces,
+    }
+}
+
+/// Parses a Minecraft `models/{block,item}/*.json` document using `std.json.Cursor`.
+/// Unknown top-level keys (such as `"display"`, `"gui_light"`, or `"overrides"`) are skipped
+/// after full RFC 8259 validation.
+pub fn parse_model(src: str) -> BlockModel fails { MeshError } {
+    let doc: std.json.Cursor = open_single_json_object(src)?
+    let parent: Option<str> = .None
+    let ao: Option<bool> = .None
+    let textures: Map<str, str> = Map.new<str, str>()
+    let has_elements: bool = false
+    let elements: Vec<ModelElement> = Vec.new<ModelElement>()
+
+    let it: std.json.Cursor = doc
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(fld) = f_opt else {
+            break
+        }
+        if fld.key_eq("parent") {
+            parent = .Some(cursor_str(fld.value)?)
+        } else if fld.key_eq("ambientocclusion") {
+            ao = .Some(cursor_bool(fld.value)?)
+        } else if fld.key_eq("textures") {
+            match cursor_kind(fld.value)? {
+                .Object => (),
+                _ => fail MeshError.InvalidModel,
+            }
+            let tit: std.json.Cursor = fld.value
+            while true {
+                let tf_opt: Option<std.json.Field> = try {
+                    tit.next_field()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let .Some(tf) = tf_opt else {
+                    break
+                }
+                let tk: str = try {
+                    tf.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let tv: str = cursor_str(tf.value)?
+                textures.insert(move tk, move tv)
+            }
+        } else if fld.key_eq("elements") {
+            match cursor_kind(fld.value)? {
+                .Array => (),
+                _ => fail MeshError.InvalidModel,
+            }
+            has_elements = true
+            let eit: std.json.Cursor = fld.value
+            while true {
+                let ec_opt: Option<std.json.Cursor> = try {
+                    eit.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let .Some(ec) = ec_opt else {
+                    break
+                }
+                let el: ModelElement = parse_element(ec)?
+                elements.push(move el)
+            }
+        }
+    }
+
+    BlockModel {
+        parent: move parent,
+        ambient_occlusion: ao,
+        textures: move textures,
+        has_elements: has_elements,
+        elements: move elements,
+    }
+}
+
+/// Returns the effective ambient occlusion flag for `model` (`true` when unspecified).
+pub fn effective_ambient_occlusion(model: BlockModel) -> bool {
+    match model.ambient_occlusion {
+        .Some(v) => v,
+        .None => true,
+    }
+}
+
+priv fn clone_face(f: ModelFace) -> ModelFace {
+    ModelFace {
+        face: f.face,
+        uv: f.uv,
+        texture: f.texture.clone(),
+        cullface: f.cullface,
+        rotation: f.rotation,
+        tintindex: f.tintindex,
+    }
+}
+
+priv fn clone_elements(src: [ModelElement]) -> Vec<ModelElement> {
+    let out: Vec<ModelElement> = Vec.with_capacity<ModelElement>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let faces: Vec<ModelFace> = Vec.with_capacity<ModelFace>(src[i].faces.len())
+        let j: u64 = 0u64
+        while j < src[i].faces.len() {
+            faces.push(clone_face(src[i].faces[j]))
+            j += 1u64
+        }
+        out.push(ModelElement {
+            from: src[i].from,
+            to: src[i].to,
+            rotation: src[i].rotation,
+            shade: src[i].shade,
+            faces: move faces,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Merges `parent` underneath `child` using Minecraft model inheritance semantics:
+/// `child` overrides `textures` entries, keeps its own `ambient_occlusion` when set,
+/// and replaces `elements` whenever `child.has_elements` is `true`.
+pub fn merge_model_parent(child: BlockModel, parent: BlockModel) -> BlockModel {
+    let textures: Map<str, str> = Map.new<str, str>()
+    let pkeys: [str] = parent.textures.keys_view()
+    let pi: u64 = 0u64
+    while pi < pkeys.len() {
+        let k: str = pkeys[pi].clone()
+        match parent.textures.lookup(k.clone()) {
+            .Some(v) => textures.insert(move k, move v),
+            .None => (),
+        }
+        pi += 1u64
+    }
+    let ckeys: [str] = child.textures.keys_view()
+    let ci: u64 = 0u64
+    while ci < ckeys.len() {
+        let k: str = ckeys[ci].clone()
+        match child.textures.lookup(k.clone()) {
+            .Some(v) => textures.insert(move k, move v),
+            .None => (),
+        }
+        ci += 1u64
+    }
+    let ao: Option<bool> = match child.ambient_occlusion {
+        .Some(v) => .Some(v),
+        .None => parent.ambient_occlusion,
+    }
+    let has_el: bool = child.has_elements || parent.has_elements
+    let elements: Vec<ModelElement> = if child.has_elements {
+        clone_elements(child.elements.view_of())
+    } else {
+        clone_elements(parent.elements.view_of())
+    }
+    let next_parent: Option<str> = match parent.parent {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    BlockModel {
+        parent: move next_parent,
+        ambient_occlusion: ao,
+        textures: move textures,
+        has_elements: has_el,
+        elements: move elements,
+    }
+}
+
+priv fn strip_mc_ns(id: str) -> str {
+    if id.starts_with("minecraft:") {
+        id[10u64..id.len()].clone()
+    } else {
+        id.clone()
+    }
+}
+
+priv fn lookup_model_json(sources: Map<str, str>, id: str) -> Option<str> {
+    match sources.lookup(id.clone()) {
+        .Some(v) => .Some(move v),
+        .None => {
+            let bare: str = strip_mc_ns(id)
+            match sources.lookup(bare.clone()) {
+                .Some(v2) => .Some(move v2),
+                .None => {
+                    let prefixed: str = "minecraft:"
+                    prefixed.push(bare)
+                    sources.lookup(prefixed)
+                },
+            }
+        },
+    }
+}
+
+/// Parses `root_id` from a map of model ID -> JSON source and resolves its full `"parent"` chain.
+/// Fails with `MeshError.InvalidModel` if any referenced model is missing, or
+/// `MeshError.TextureCycle` if the parent chain cycles or exceeds depth `128`.
+pub fn resolve_model(sources: Map<str, str>, root_id: str) -> BlockModel fails { MeshError } {
+    let visited: Vec<str> = Vec.new<str>()
+    let .Some(root_src) = lookup_model_json(sources, root_id) else {
+        fail MeshError.InvalidModel
+    }
+    visited.push(strip_mc_ns(root_id))
+    let cur: BlockModel = parse_model(root_src)?
+    let depth: u64 = 0u64
+    while true {
+        let next_id_opt: Option<str> = match cur.parent {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        }
+        let .Some(pid) = next_id_opt else {
+            return cur
+        }
+        depth += 1u64
+        if depth > MAX_PARENT_DEPTH {
+            fail MeshError.TextureCycle
+        }
+        let norm: str = strip_mc_ns(pid)
+        if visited.contains(norm.clone()) {
+            fail MeshError.TextureCycle
+        }
+        visited.push(move norm)
+        let .Some(psrc) = lookup_model_json(sources, pid) else {
+            fail MeshError.InvalidModel
+        }
+        let pmod: BlockModel = parse_model(psrc)?
+        cur = merge_model_parent(cur, pmod)
+    }
+    cur
+}
+
+/// Resolves a texture reference (following chained `#var` indirections in `textures`).
+/// Returns `.Some(path)` for a concrete texture identifier, `.None` if an intermediate
+/// variable key is missing, or fails with `MeshError.TextureCycle` when a cycle is detected.
+pub fn resolve_texture(textures: Map<str, str>, tex_ref: str) -> Option<str> fails { MeshError } {
+    let cur: str = tex_ref.clone()
+    let visited: Vec<str> = Vec.new<str>()
+    let limit: u64 = textures.len() + 2u64
+    let steps: u64 = 0u64
+    while cur.len() > 0u64 && cur.byte(0u64) == '#' {
+        if steps >= limit {
+            fail MeshError.TextureCycle
+        }
+        let key: str = cur[1u64..cur.len()].clone()
+        if visited.contains(key.clone()) {
+            fail MeshError.TextureCycle
+        }
+        visited.push(key.clone())
+        match textures.lookup(key) {
+            .Some(next_val) => cur = move next_val,
+            .None => return .None,
+        }
+        steps += 1u64
+    }
+    .Some(move cur)
+}
+
+/// Resolves every entry in `textures`, failing with `MeshError.TextureCycle` on any cycle.
+/// Entries that reference an undefined `#var` are omitted from the returned map.
+pub fn resolve_all_textures(textures: Map<str, str>) -> Map<str, str> fails { MeshError } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let keys: [str] = textures.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: str = keys[i].clone()
+        match textures.lookup(k.clone()) {
+            .Some(raw_val) => {
+                match resolve_texture(textures, raw_val)? {
+                    .Some(res) => out.insert(move k, move res),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Blockstate parsing & evaluation
+// ---------------------------------------------------------------------------
+
+priv fn clone_apply(a: VariantApply) -> VariantApply {
+    VariantApply {
+        model: a.model.clone(),
+        x: a.x,
+        y: a.y,
+        uvlock: a.uvlock,
+        weight: a.weight,
+    }
+}
+
+priv fn parse_apply_obj(c: std.json.Cursor) -> VariantApply fails { MeshError } {
+    match cursor_kind(c)? {
+        .Object => (),
+        _ => fail MeshError.InvalidBlockstate,
+    }
+    let model: str = ""
+    let has_model: bool = false
+    let rx: i32 = 0i32
+    let ry: i32 = 0i32
+    let uvlock: bool = false
+    let weight: u32 = 1u32
+
+    let it: std.json.Cursor = c
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(fld) = f_opt else {
+            break
+        }
+        if fld.key_eq("model") {
+            model = cursor_str(fld.value)?
+            has_model = true
+        } else if fld.key_eq("x") {
+            let v: i64 = cursor_i64(fld.value)?
+            if v < -3600i64 || v > 3600i64 {
+                fail MeshError.InvalidBlockstate
+            }
+            rx = v.to_i32()
+        } else if fld.key_eq("y") {
+            let v: i64 = cursor_i64(fld.value)?
+            if v < -3600i64 || v > 3600i64 {
+                fail MeshError.InvalidBlockstate
+            }
+            ry = v.to_i32()
+        } else if fld.key_eq("uvlock") {
+            uvlock = cursor_bool(fld.value)?
+        } else if fld.key_eq("weight") {
+            let v: i64 = cursor_i64(fld.value)?
+            if v < 1i64 || v > std.u32.MAX.to_i64() {
+                fail MeshError.InvalidBlockstate
+            }
+            weight = v.to_u32()
+        }
+    }
+    if !has_model {
+        fail MeshError.InvalidBlockstate
+    }
+    VariantApply {
+        model: move model,
+        x: rx,
+        y: ry,
+        uvlock: uvlock,
+        weight: weight,
+    }
+}
+
+priv fn parse_apply_list(c: std.json.Cursor) -> Vec<VariantApply> fails { MeshError } {
+    let out: Vec<VariantApply> = Vec.new<VariantApply>()
+    match cursor_kind(c)? {
+        .Object => {
+            out.push(parse_apply_obj(c)?)
+            out
+        },
+        .Array => {
+            let it: std.json.Cursor = c
+            while true {
+                let ec_opt: Option<std.json.Cursor> = try {
+                    it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let .Some(ec) = ec_opt else {
+                    break
+                }
+                out.push(parse_apply_obj(ec)?)
+            }
+            if out.len() == 0u64 {
+                fail MeshError.InvalidBlockstate
+            }
+            out
+        },
+        _ => fail MeshError.InvalidBlockstate,
+    }
+}
+
+priv fn parse_when_value(c: std.json.Cursor) -> Vec<str> fails { MeshError } {
+    match cursor_kind(c)? {
+        .Str => {
+            let s: str = cursor_str(c)?
+            s.split("|")
+        },
+        .Bool => {
+            let b: bool = cursor_bool(c)?
+            let out: Vec<str> = Vec.new<str>()
+            out.push(if b { "true" } else { "false" })
+            out
+        },
+        .Number => {
+            let v: i64 = cursor_i64(c)?
+            let out: Vec<str> = Vec.new<str>()
+            out.push(std.text.show<i64>(v))
+            out
+        },
+        _ => fail MeshError.InvalidBlockstate,
+    }
+}
+
+priv fn parse_when_array(c: std.json.Cursor, depth: u64) -> Vec<WhenPredicate> fails { MeshError } {
+    match cursor_kind(c)? {
+        .Array => (),
+        _ => fail MeshError.InvalidBlockstate,
+    }
+    let items: Vec<WhenPredicate> = Vec.new<WhenPredicate>()
+    let it: std.json.Cursor = c
+    while true {
+        let ec_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(ec) = ec_opt else {
+            break
+        }
+        items.push(parse_when(ec, depth + 1u64)?)
+    }
+    items
+}
+
+priv fn parse_when(c: std.json.Cursor, depth: u64) -> WhenPredicate fails { MeshError } {
+    if depth > MAX_WHEN_DEPTH {
+        fail MeshError.InvalidBlockstate
+    }
+    match cursor_kind(c)? {
+        .Object => (),
+        _ => fail MeshError.InvalidBlockstate,
+    }
+    let parts: Vec<WhenPredicate> = Vec.new<WhenPredicate>()
+    let it: std.json.Cursor = c
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(fld) = f_opt else {
+            break
+        }
+        if fld.key_eq("OR") {
+            let subs: Vec<WhenPredicate> = parse_when_array(fld.value, depth)?
+            parts.push(WhenPredicate.Or { items: move subs })
+        } else if fld.key_eq("AND") {
+            let subs: Vec<WhenPredicate> = parse_when_array(fld.value, depth)?
+            parts.push(WhenPredicate.And { items: move subs })
+        } else {
+            let k: str = try {
+                fld.key_str()?
+            } catch {
+                std.json.Bad { .. } => fail MeshError.InvalidJson,
+            }
+            let vals: Vec<str> = parse_when_value(fld.value)?
+            parts.push(WhenPredicate.Prop { clause: PropClause { key: move k, values: move vals } })
+        }
+    }
+    if parts.len() == 0u64 {
+        WhenPredicate.Always
+    } else if parts.len() == 1u64 {
+        try {
+            parts.pop()?
+        } catch {
+            std.NotFound { .. } => WhenPredicate.Always,
+        }
+    } else {
+        WhenPredicate.And { items: move parts }
+    }
+}
+
+priv fn validate_variant_key(key: str) fails { MeshError } {
+    if key.len() == 0u64 {
+        return
+    }
+    let pairs: Vec<str> = key.split(",")
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let eq: u64 = try {
+            pairs[i].find("=")?
+        } catch {
+            std.NotFound { .. } => fail MeshError.InvalidBlockstate,
+        }
+        if eq == 0u64 {
+            fail MeshError.InvalidBlockstate
+        }
+        i += 1u64
+    }
+}
+
+/// Parses a Minecraft `blockstates/*.json` file supporting both `"variants"` and `"multipart"`
+/// (including `when`, `OR`, `AND`, pipe-separated values, and single-object or array `apply`).
+pub fn parse_blockstate(src: str) -> Blockstate fails { MeshError } {
+    let doc: std.json.Cursor = open_single_json_object(src)?
+    let has_variants: bool = false
+    let has_multipart: bool = false
+    let variants: Vec<BlockstateVariant> = Vec.new<BlockstateVariant>()
+    let multipart: Vec<MultipartCase> = Vec.new<MultipartCase>()
+
+    let it: std.json.Cursor = doc
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail MeshError.InvalidJson,
+        }
+        let .Some(fld) = f_opt else {
+            break
+        }
+        if fld.key_eq("variants") {
+            if has_variants || has_multipart {
+                fail MeshError.InvalidBlockstate
+            }
+            match cursor_kind(fld.value)? {
+                .Object => (),
+                _ => fail MeshError.InvalidBlockstate,
+            }
+            has_variants = true
+            let vit: std.json.Cursor = fld.value
+            while true {
+                let vf_opt: Option<std.json.Field> = try {
+                    vit.next_field()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let .Some(vf) = vf_opt else {
+                    break
+                }
+                let vkey: str = try {
+                    vf.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                validate_variant_key(vkey)?
+                let applies: Vec<VariantApply> = parse_apply_list(vf.value)?
+                variants.push(BlockstateVariant { key: move vkey, applies: move applies })
+            }
+        } else if fld.key_eq("multipart") {
+            if has_variants || has_multipart {
+                fail MeshError.InvalidBlockstate
+            }
+            match cursor_kind(fld.value)? {
+                .Array => (),
+                _ => fail MeshError.InvalidBlockstate,
+            }
+            has_multipart = true
+            let mit: std.json.Cursor = fld.value
+            while true {
+                let mc_opt: Option<std.json.Cursor> = try {
+                    mit.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail MeshError.InvalidJson,
+                }
+                let .Some(mc) = mc_opt else {
+                    break
+                }
+                match cursor_kind(mc)? {
+                    .Object => (),
+                    _ => fail MeshError.InvalidBlockstate,
+                }
+                let when_pred: WhenPredicate = WhenPredicate.Always
+                let has_apply: bool = false
+                let applies: Vec<VariantApply> = Vec.new<VariantApply>()
+                let cit: std.json.Cursor = mc
+                while true {
+                    let cf_opt: Option<std.json.Field> = try {
+                        cit.next_field()?
+                    } catch {
+                        std.json.Bad { .. } => fail MeshError.InvalidJson,
+                    }
+                    let .Some(cf) = cf_opt else {
+                        break
+                    }
+                    if cf.key_eq("when") {
+                        when_pred = parse_when(cf.value, 0u64)?
+                    } else if cf.key_eq("apply") {
+                        applies = parse_apply_list(cf.value)?
+                        has_apply = true
+                    }
+                }
+                if !has_apply {
+                    fail MeshError.InvalidBlockstate
+                }
+                multipart.push(MultipartCase { when: move when_pred, applies: move applies })
+            }
+        }
+    }
+
+    if !has_variants && !has_multipart {
+        fail MeshError.InvalidBlockstate
+    }
+    Blockstate {
+        is_multipart: has_multipart,
+        variants: move variants,
+        multipart: move multipart,
+    }
+}
+
+/// Evaluates a `multipart` `WhenPredicate` against a blockstate property map.
+pub fn eval_when(pred: WhenPredicate, props: Map<str, str>) -> bool {
+    match pred {
+        .Always => true,
+        .Prop { clause } => {
+            let .Some(actual) = props.lookup(clause.key.clone()) else {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < clause.values.len() {
+                if clause.values[i] == actual {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        .And { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if !eval_when(items[i], props) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Or { items } => {
+            if items.len() == 0u64 {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                if eval_when(items[i], props) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+    }
+}
+
+priv fn match_variant_key(key: str, props: Map<str, str>) -> i64 {
+    if key.len() == 0u64 {
+        return 0i64
+    }
+    let pairs: Vec<str> = key.split(",")
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let eq: u64 = try {
+            pairs[i].find("=")?
+        } catch {
+            std.NotFound { .. } => return -1i64,
+        }
+        let pk: str = pairs[i][0u64..eq].clone()
+        let pv: str = pairs[i][eq + 1u64..pairs[i].len()].clone()
+        match props.lookup(pk) {
+            .Some(actual) => {
+                if actual != pv {
+                    return -1i64
+                }
+            },
+            .None => return -1i64,
+        }
+        i += 1u64
+    }
+    pairs.len().to_i64()
+}
+
+priv fn pick_weighted(applies: [VariantApply], seed: u64) -> Option<VariantApply> {
+    if applies.len() == 0u64 {
+        return .None
+    }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < applies.len() {
+        total += applies[i].weight.to_u64()
+        i += 1u64
+    }
+    if total == 0u64 {
+        return .Some(clone_apply(applies[0u64]))
+    }
+    let rem: u64 = seed % total
+    let k: u64 = 0u64
+    while k < applies.len() {
+        let w: u64 = applies[k].weight.to_u64()
+        if rem < w {
+            return .Some(clone_apply(applies[k]))
+        }
+        rem -= w
+        k += 1u64
+    }
+    .Some(clone_apply(applies[applies.len() - 1u64]))
+}
+
+/// Evaluates `bs` against `props`, picking one weighted `VariantApply` per matching variant
+/// or multipart case deterministically from `seed`.
+pub fn eval_blockstate_seeded(bs: Blockstate, props: Map<str, str>, seed: u64) -> Vec<VariantApply> {
+    let out: Vec<VariantApply> = Vec.new<VariantApply>()
+    if bs.is_multipart {
+        let i: u64 = 0u64
+        while i < bs.multipart.len() {
+            if eval_when(bs.multipart[i].when, props) {
+                match pick_weighted(bs.multipart[i].applies.view_of(), seed) {
+                    .Some(a) => out.push(move a),
+                    .None => (),
+                }
+            }
+            i += 1u64
+        }
+        return out
+    }
+    let best_idx: i64 = -1i64
+    let best_score: i64 = -1i64
+    let i: u64 = 0u64
+    while i < bs.variants.len() {
+        let sc: i64 = match_variant_key(bs.variants[i].key, props)
+        if sc > best_score {
+            best_score = sc
+            best_idx = i.to_i64()
+        }
+        i += 1u64
+    }
+    if best_idx >= 0i64 {
+        match pick_weighted(bs.variants[best_idx.to_u64()].applies.view_of(), seed) {
+            .Some(a) => out.push(move a),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Evaluates `bs` against `props` using default `seed = 0` (selecting the first weighted apply).
+pub fn eval_blockstate(bs: Blockstate, props: Map<str, str>) -> Vec<VariantApply> {
+    eval_blockstate_seeded(bs, props, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Model baker
+// ---------------------------------------------------------------------------
+
+priv fn default_face_uv(from_v: [f32; 3], to_v: [f32; 3], face: u8) -> [f32; 4] {
+    if face == FACE_DOWN {
+        [from_v[0], 16.0f32 - to_v[2], to_v[0], 16.0f32 - from_v[2]]
+    } else if face == FACE_UP {
+        [from_v[0], from_v[2], to_v[0], to_v[2]]
+    } else if face == FACE_NORTH {
+        [16.0f32 - to_v[0], 16.0f32 - to_v[1], 16.0f32 - from_v[0], 16.0f32 - from_v[1]]
+    } else if face == FACE_SOUTH {
+        [from_v[0], 16.0f32 - to_v[1], to_v[0], 16.0f32 - from_v[1]]
+    } else if face == FACE_WEST {
+        [from_v[2], 16.0f32 - to_v[1], to_v[2], 16.0f32 - from_v[1]]
+    } else {
+        [16.0f32 - to_v[2], 16.0f32 - to_v[1], 16.0f32 - from_v[2], 16.0f32 - from_v[1]]
+    }
+}
+
+priv fn face_quad_positions(from_v: [f32; 3], to_v: [f32; 3], face: u8) -> [math.V3; 4] {
+    let inv16: f32 = 1.0f32 / 16.0f32
+    let x0: f32 = from_v[0] * inv16
+    let y0: f32 = from_v[1] * inv16
+    let z0: f32 = from_v[2] * inv16
+    let x1: f32 = to_v[0] * inv16
+    let y1: f32 = to_v[1] * inv16
+    let z1: f32 = to_v[2] * inv16
+    // CCW when viewed from outside: [TL, BL, BR, TR].
+    if face == FACE_DOWN {
+        [math.v3(x0, y0, z1), math.v3(x0, y0, z0), math.v3(x1, y0, z0), math.v3(x1, y0, z1)]
+    } else if face == FACE_UP {
+        [math.v3(x0, y1, z0), math.v3(x0, y1, z1), math.v3(x1, y1, z1), math.v3(x1, y1, z0)]
+    } else if face == FACE_NORTH {
+        [math.v3(x1, y1, z0), math.v3(x1, y0, z0), math.v3(x0, y0, z0), math.v3(x0, y1, z0)]
+    } else if face == FACE_SOUTH {
+        [math.v3(x0, y1, z1), math.v3(x0, y0, z1), math.v3(x1, y0, z1), math.v3(x1, y1, z1)]
+    } else if face == FACE_WEST {
+        [math.v3(x0, y1, z0), math.v3(x0, y0, z0), math.v3(x0, y0, z1), math.v3(x0, y1, z1)]
+    } else {
+        [math.v3(x1, y1, z1), math.v3(x1, y0, z1), math.v3(x1, y0, z0), math.v3(x1, y1, z0)]
+    }
+}
+
+priv fn face_uv_axes(face: u8) -> (math.V3, math.V3) {
+    if face == FACE_DOWN {
+        (math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, -1.0f32))
+    } else if face == FACE_UP {
+        (math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, 1.0f32))
+    } else if face == FACE_NORTH {
+        (math.v3(-1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, -1.0f32, 0.0f32))
+    } else if face == FACE_SOUTH {
+        (math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, -1.0f32, 0.0f32))
+    } else if face == FACE_WEST {
+        (math.v3(0.0f32, 0.0f32, 1.0f32), math.v3(0.0f32, -1.0f32, 0.0f32))
+    } else {
+        (math.v3(0.0f32, 0.0f32, -1.0f32), math.v3(0.0f32, -1.0f32, 0.0f32))
+    }
+}
+
+priv fn rot_axis_matrix(axis: u8, angle_rad: f32) -> math.M4 {
+    if axis == AXIS_X {
+        math.m4_rotate_x(angle_rad)
+    } else if axis == AXIS_Y {
+        math.m4_rotate_y(angle_rad)
+    } else {
+        math.m4_rotate_z(angle_rad)
+    }
+}
+
+priv fn transform_dir(m: math.M4, v: math.V3) -> math.V3 {
+    let r: math.V4 = math.m4_mul_v4(m, math.v4(v.x, v.y, v.z, 0.0f32))
+    math.v3(r.x, r.y, r.z)
+}
+
+priv fn rotate_vec_blockstate_exact(v: math.V3, sx: i32, sy: i32) -> math.V3 {
+    let x: f32 = v.x
+    let y: f32 = v.y
+    let z: f32 = v.z
+    let ix: i32 = 0i32
+    while ix < sx {
+        let ny: f32 = z
+        let nz: f32 = -y
+        y = ny
+        z = nz
+        ix += 1i32
+    }
+    let iy: i32 = 0i32
+    while iy < sy {
+        let nx: f32 = -z
+        let nz: f32 = x
+        x = nx
+        z = nz
+        iy += 1i32
+    }
+    math.v3(x, y, z)
+}
+
+priv fn rotate_vec_blockstate(v: math.V3, exact: bool, sx: i32, sy: i32, mat: math.M4) -> math.V3 {
+    if exact {
+        rotate_vec_blockstate_exact(v, sx, sy)
+    } else {
+        transform_dir(mat, v)
+    }
+}
+
+priv fn norm_quad_steps(deg: i32) -> i32 {
+    let q: i32 = (deg / 90i32) % 4i32
+    if q < 0i32 { q + 4i32 } else { q }
+}
+
+/// Bakes `model` into a flat indexed `BakedMesh`, applying element rotations (with optional
+/// `rescale`), face UV rotations, blockstate `(rot_x, rot_y)` rotations, optional `uvlock`,
+/// and remapping resolved texture names found in `uv_map` into their atlas `[u0, u1] x [v0, v1]`.
+///
+/// Fails with `MeshError.TextureCycle` if any referenced face texture contains a `#var` cycle.
+pub fn bake_model_atlased(
+    model: BlockModel,
+    rot_x: i32,
+    rot_y: i32,
+    uvlock: bool,
+    uv_map: Map<str, AtlasRect>,
+) -> BakedMesh fails { MeshError } {
+    let mesh_out: BakedMesh = empty_mesh()
+    let exact: bool = (rot_x % 90i32 == 0i32) && (rot_y % 90i32 == 0i32)
+    let sx: i32 = if exact { norm_quad_steps(rot_x) } else { 0i32 }
+    let sy: i32 = if exact { norm_quad_steps(rot_y) } else { 0i32 }
+    let bs_mat: math.M4 = if exact {
+        math.m4_identity()
+    } else {
+        // Minecraft applies X rotation first, then Y, with negated clockwise angles.
+        math.m4_mul(
+            math.m4_rotate_y((-rot_y.to_f32()) * math.DEG_TO_RAD),
+            math.m4_rotate_x((-rot_x.to_f32()) * math.DEG_TO_RAD),
+        )
+    }
+    let center: math.V3 = math.v3(0.5f32, 0.5f32, 0.5f32)
+    let inv16: f32 = 1.0f32 / 16.0f32
+
+    let ei: u64 = 0u64
+    while ei < model.elements.len() {
+        let shade_byte: u8 = if model.elements[ei].shade { 1u8 } else { 0u8 }
+        let has_erot: bool = false
+        let erot_origin: math.V3 = math.v3(0.0f32, 0.0f32, 0.0f32)
+        let erot_mat: math.M4 = math.m4_identity()
+        let erot_scale: math.V3 = math.v3(1.0f32, 1.0f32, 1.0f32)
+        match model.elements[ei].rotation {
+            .Some(er) => {
+                has_erot = true
+                erot_origin = math.v3(er.origin[0] * inv16, er.origin[1] * inv16, er.origin[2] * inv16)
+                let rad: f32 = er.angle * math.DEG_TO_RAD
+                erot_mat = rot_axis_matrix(er.axis, rad)
+                if er.rescale {
+                    let ac: f32 = std.f32.abs(std.f32.cos(rad))
+                    let sc: f32 = if ac > 1.0e-4f32 { 1.0f32 / ac } else { 1.0f32 }
+                    if er.axis == AXIS_X {
+                        erot_scale = math.v3(1.0f32, sc, sc)
+                    } else if er.axis == AXIS_Y {
+                        erot_scale = math.v3(sc, 1.0f32, sc)
+                    } else {
+                        erot_scale = math.v3(sc, sc, 1.0f32)
+                    }
+                }
+            },
+            .None => (),
+        }
+
+        let fi: u64 = 0u64
+        while fi < model.elements[ei].faces.len() {
+            let f_idx: u8 = model.elements[ei].faces[fi].face
+            let uv_rect: [f32; 4] = match model.elements[ei].faces[fi].uv {
+                .Some(u) => u,
+                .None => default_face_uv(model.elements[ei].from, model.elements[ei].to, f_idx),
+            }
+            let rot_steps: u64 = (model.elements[ei].faces[fi].rotation / 90u16).to_u64() % 4u64
+            let tint: i16 = model.elements[ei].faces[fi].tintindex
+            let resolved_tex: Option<str> = resolve_texture(model.textures, model.elements[ei].faces[fi].texture)?
+
+            let raw_uvs: [math.V2; 4] = [
+                math.v2(uv_rect[0] * inv16, uv_rect[1] * inv16),
+                math.v2(uv_rect[0] * inv16, uv_rect[3] * inv16),
+                math.v2(uv_rect[2] * inv16, uv_rect[3] * inv16),
+                math.v2(uv_rect[2] * inv16, uv_rect[1] * inv16),
+            ]
+            let corners: [math.V3; 4] = face_quad_positions(model.elements[ei].from, model.elements[ei].to, f_idx)
+            let n: math.V3 = face_normal(f_idx)
+            let base_face_bs: u8 = nearest_face(rotate_vec_blockstate(n, exact, sx, sy, bs_mat))
+
+            // Apply element rotation (and optional rescale) around `erot_origin`.
+            if has_erot {
+                let ci: u64 = 0u64
+                while ci < 4u64 {
+                    let rel: math.V3 = math.v3_sub(corners[ci], erot_origin)
+                    let scaled: math.V3 = math.v3(rel.x * erot_scale.x, rel.y * erot_scale.y, rel.z * erot_scale.z)
+                    corners[ci] = math.v3_add(transform_dir(erot_mat, scaled), erot_origin)
+                    ci += 1u64
+                }
+                n = math.v3_norm(transform_dir(erot_mat, n))
+            }
+
+            // Apply blockstate (x, y) rotation around block center (0.5, 0.5, 0.5).
+            if rot_x != 0i32 || rot_y != 0i32 {
+                let ci: u64 = 0u64
+                while ci < 4u64 {
+                    let rel: math.V3 = math.v3_sub(corners[ci], center)
+                    corners[ci] = math.v3_add(rotate_vec_blockstate(rel, exact, sx, sy, bs_mat), center)
+                    ci += 1u64
+                }
+                n = math.v3_norm(rotate_vec_blockstate(n, exact, sx, sy, bs_mat))
+            }
+
+            let out_face: u8 = nearest_face(n)
+            let (ou_axis, ov_axis): (math.V3, math.V3) = face_uv_axes(f_idx)
+            let (nu_axis, nv_axis): (math.V3, math.V3) = face_uv_axes(if base_face_bs < 6u8 { base_face_bs } else { f_idx })
+            let rot_ou: math.V3 = rotate_vec_blockstate(ou_axis, exact, sx, sy, bs_mat)
+            let rot_ov: math.V3 = rotate_vec_blockstate(ov_axis, exact, sx, sy, bs_mat)
+
+            let atlas_u0: f32 = 0.0f32
+            let atlas_v0: f32 = 0.0f32
+            let atlas_du: f32 = 1.0f32
+            let atlas_dv: f32 = 1.0f32
+            match resolved_tex {
+                .Some(tname) => {
+                    match uv_map.get_view(tname) {
+                        .Some(ar) => {
+                            atlas_u0 = ar.u0
+                            atlas_v0 = ar.v0
+                            atlas_du = ar.u1 - ar.u0
+                            atlas_dv = ar.v1 - ar.v0
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+
+            let base_v: u32 = mesh_out.verts.len().to_u32()
+            let vi: u64 = 0u64
+            while vi < 4u64 {
+                let uv: math.V2 = raw_uvs[(vi + rot_steps) % 4u64]
+                let lu: f32 = uv.x
+                let lv: f32 = uv.y
+                if uvlock && (rot_x != 0i32 || rot_y != 0i32) {
+                    let du: f32 = lu - 0.5f32
+                    let dv: f32 = lv - 0.5f32
+                    let world_t: math.V3 = math.v3_add(math.v3_scale(rot_ou, du), math.v3_scale(rot_ov, dv))
+                    lu = math.v3_dot(world_t, nu_axis) + 0.5f32
+                    lv = math.v3_dot(world_t, nv_axis) + 0.5f32
+                }
+                let p: math.V3 = corners[vi]
+                mesh_out.verts.push(BakedVertex {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    u: atlas_u0 + lu * atlas_du,
+                    v: atlas_v0 + lv * atlas_dv,
+                    nx: n.x,
+                    ny: n.y,
+                    nz: n.z,
+                    rgba: WHITE_RGBA,
+                    tint: tint,
+                    face: out_face,
+                    shade: shade_byte,
+                })
+                vi += 1u64
+            }
+
+            mesh_out.indices.push(base_v)
+            mesh_out.indices.push(base_v + 1u32)
+            mesh_out.indices.push(base_v + 2u32)
+            mesh_out.indices.push(base_v)
+            mesh_out.indices.push(base_v + 2u32)
+            mesh_out.indices.push(base_v + 3u32)
+
+            fi += 1u64
+        }
+        ei += 1u64
+    }
+
+    mesh_out.bounds = compute_bounds(mesh_out.verts.view_of())
+    mesh_out
+}
+
+/// Bakes `model` into a flat indexed `BakedMesh` using normalized `[0, 1]` sprite UVs
+/// (no atlas remapping). Fails with `MeshError.TextureCycle` on cyclic `#var` textures.
+pub fn bake_model(model: BlockModel, rot_x: i32, rot_y: i32, uvlock: bool) -> BakedMesh fails { MeshError } {
+    let empty_map: Map<str, AtlasRect> = Map.new<str, AtlasRect>()
+    bake_model_atlased(model, rot_x, rot_y, uvlock, empty_map)?
+}

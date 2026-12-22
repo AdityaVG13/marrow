@@ -1,0 +1,577 @@
+namespace mesh
+
+// Dynamic zero-allocation composite `VoxelShape` (up to `MAX_VOXEL_BOXES` tagged sub-boxes),
+// 90-degree block-space rotation, IEEE slab raycast, overlap tests, and exact swept axis collision.
+
+/// Maximum number of axis-aligned sub-boxes stored inline inside a `VoxelShape`.
+pub const MAX_VOXEL_BOXES: u64 = 64u64
+
+priv const COLLIDE_EPS: f32 = 1.0e-6f32
+
+/// Axis-aligned bounding box carrying a `u16` sub-part tag (for example to identify each
+/// individual conduit inside a multi-conduit bundle or slot inside a storage drawer).
+@derive(Copy)
+pub struct Aabb {
+    /// Minimum X coordinate.
+    pub min_x: f32,
+    /// Minimum Y coordinate.
+    pub min_y: f32,
+    /// Minimum Z coordinate.
+    pub min_z: f32,
+    /// Maximum X coordinate.
+    pub max_x: f32,
+    /// Maximum Y coordinate.
+    pub max_y: f32,
+    /// Maximum Z coordinate.
+    pub max_z: f32,
+    /// Caller-assigned part tag returned on `VoxelHit`.
+    pub tag: u16,
+}
+
+/// Composite block collision and selection shape holding up to `MAX_VOXEL_BOXES` sub-boxes
+/// inline with zero heap allocation. Values borrow by default to avoid copying the 64-box array.
+pub struct VoxelShape {
+    /// Inline storage of sub-boxes; indices `0..count` are active.
+    pub boxes: [Aabb; 64],
+    /// Number of active sub-boxes (`<= MAX_VOXEL_BOXES`).
+    pub count: u32,
+}
+
+/// Closest ray intersection against a `VoxelShape`.
+/// `hit_u` and `hit_v` are normalized to `[0, 1]` over the struck sub-box face following
+/// Minecraft's canonical face tangent orientation (left-to-right `u`, top-to-bottom `v`).
+@derive(Copy)
+pub struct VoxelHit {
+    /// Ray parameter `t` in `[0, max_t]` where the hit point is `origin + dir * t`.
+    pub t: f32,
+    /// Struck canonical face index (`FACE_DOWN..FACE_EAST`).
+    pub face: u8,
+    /// `Aabb.tag` of the sub-box struck by the ray.
+    pub tag: u16,
+    /// Local U coordinate on the struck face in `[0, 1]`.
+    pub hit_u: f32,
+    /// Local V coordinate on the struck face in `[0, 1]`.
+    pub hit_v: f32,
+}
+
+/// Returns a zeroed `Aabb` with `tag = 0`.
+pub fn zero_aabb() -> Aabb {
+    Aabb {
+        min_x: 0.0f32,
+        min_y: 0.0f32,
+        min_z: 0.0f32,
+        max_x: 0.0f32,
+        max_y: 0.0f32,
+        max_z: 0.0f32,
+        tag: 0u16,
+    }
+}
+
+priv fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Constructs an `Aabb` from two corners and a part `tag`, ordering coordinates so `min <= max`.
+pub fn aabb(x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, tag: u16) -> Aabb {
+    Aabb {
+        min_x: fmin(x0, x1),
+        min_y: fmin(y0, y1),
+        min_z: fmin(z0, z1),
+        max_x: fmax(x0, x1),
+        max_y: fmax(y0, y1),
+        max_z: fmax(z0, z1),
+        tag: tag,
+    }
+}
+
+/// Constructs an `Aabb` from Minecraft `[0, 16]` pixel coordinates divided by `16.0`.
+pub fn aabb_pixels(x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, tag: u16) -> Aabb {
+    let inv16: f32 = 1.0f32 / 16.0f32
+    aabb(x0 * inv16, y0 * inv16, z0 * inv16, x1 * inv16, y1 * inv16, z1 * inv16, tag)
+}
+
+/// Returns `b` translated by `(dx, dy, dz)`.
+pub fn aabb_offset(b: Aabb, dx: f32, dy: f32, dz: f32) -> Aabb {
+    Aabb {
+        min_x: b.min_x + dx,
+        min_y: b.min_y + dy,
+        min_z: b.min_z + dz,
+        max_x: b.max_x + dx,
+        max_y: b.max_y + dy,
+        max_z: b.max_z + dz,
+        tag: b.tag,
+    }
+}
+
+/// Returns `true` when `a` and `b` strictly overlap (touching faces alone do not overlap).
+pub fn aabb_overlaps(a: Aabb, b: Aabb) -> bool {
+    a.min_x < b.max_x
+        && a.max_x > b.min_x
+        && a.min_y < b.max_y
+        && a.max_y > b.min_y
+        && a.min_z < b.max_z
+        && a.max_z > b.min_z
+}
+
+priv fn aabb_rotate_y_once(b: Aabb) -> Aabb {
+    // Clockwise 90 deg around +Y viewed from above: (x, y, z) -> (1 - z, y, x).
+    // Maps NORTH (0,0,-1) -> EAST (1,0,0) -> SOUTH (0,0,1) -> WEST (-1,0,0).
+    Aabb {
+        min_x: 1.0f32 - b.max_z,
+        min_y: b.min_y,
+        min_z: b.min_x,
+        max_x: 1.0f32 - b.min_z,
+        max_y: b.max_y,
+        max_z: b.max_x,
+        tag: b.tag,
+    }
+}
+
+priv fn aabb_rotate_x_once(b: Aabb) -> Aabb {
+    // Clockwise 90 deg around +X viewed from +X (Minecraft x=90): (x, y, z) -> (x, z, 1 - y).
+    // Maps NORTH (0,0,-1) -> DOWN (0,-1,0) and UP (0,1,0) -> NORTH (0,0,-1).
+    Aabb {
+        min_x: b.min_x,
+        min_y: b.min_z,
+        min_z: 1.0f32 - b.max_y,
+        max_x: b.max_x,
+        max_y: b.max_z,
+        max_z: 1.0f32 - b.min_y,
+        tag: b.tag,
+    }
+}
+
+priv fn norm_steps_4(steps: i32) -> i32 {
+    let r: i32 = steps % 4i32
+    if r < 0i32 { r + 4i32 } else { r }
+}
+
+priv fn aabb_rotate_y(b: Aabb, steps_90: i32) -> Aabb {
+    let k: i32 = norm_steps_4(steps_90)
+    let cur: Aabb = b
+    let i: i32 = 0i32
+    while i < k {
+        cur = aabb_rotate_y_once(cur)
+        i += 1i32
+    }
+    cur
+}
+
+priv fn aabb_rotate_dir(b: Aabb, dir: u8) -> Aabb {
+    if dir == FACE_EAST {
+        aabb_rotate_y(b, 1i32)
+    } else if dir == FACE_SOUTH {
+        aabb_rotate_y(b, 2i32)
+    } else if dir == FACE_WEST {
+        aabb_rotate_y(b, 3i32)
+    } else if dir == FACE_DOWN {
+        aabb_rotate_x_once(b)
+    } else if dir == FACE_UP {
+        aabb_rotate_x_once(aabb_rotate_x_once(aabb_rotate_x_once(b)))
+    } else {
+        b
+    }
+}
+
+/// Returns an empty `VoxelShape` containing zero sub-boxes.
+pub fn VoxelShape.empty() -> VoxelShape {
+    VoxelShape {
+        boxes: [zero_aabb(); 64],
+        count: 0u32,
+    }
+}
+
+/// Returns a full unit-cube `VoxelShape` spanning `[0, 1]^3` with `tag = 0`.
+pub fn VoxelShape.full_cube() -> VoxelShape {
+    VoxelShape.from_box(Aabb {
+        min_x: 0.0f32,
+        min_y: 0.0f32,
+        min_z: 0.0f32,
+        max_x: 1.0f32,
+        max_y: 1.0f32,
+        max_z: 1.0f32,
+        tag: 0u16,
+    })
+}
+
+/// Returns a `VoxelShape` containing a single sub-box `b`.
+pub fn VoxelShape.from_box(b: Aabb) -> VoxelShape {
+    let s: VoxelShape = VoxelShape.empty()
+    s.boxes[0u64] = b
+    s.count = 1u32
+    s
+}
+
+/// Returns the number of active sub-boxes in `shape`.
+pub fn VoxelShape.len(shape: VoxelShape) -> u32 {
+    shape.count
+}
+
+/// Appends `b` to `shape` if space remains (`count < MAX_VOXEL_BOXES`).
+/// Returns `true` on success or `false` when `shape` is already full.
+pub fn VoxelShape.push(mut shape: VoxelShape, b: Aabb) -> bool {
+    let n: u64 = shape.count.to_u64()
+    if n >= MAX_VOXEL_BOXES {
+        return false
+    }
+    shape.boxes[n] = b
+    shape.count = (n + 1u64).to_u32()
+    true
+}
+
+/// Returns an explicit copy of `shape`.
+pub fn VoxelShape.duplicate(shape: VoxelShape) -> VoxelShape {
+    let out: VoxelShape = VoxelShape.empty()
+    let i: u64 = 0u64
+    let n: u64 = shape.count.to_u64()
+    while i < n {
+        out.boxes[i] = shape.boxes[i]
+        i += 1u64
+    }
+    out.count = shape.count
+    out
+}
+
+/// Returns a new `VoxelShape` combining all sub-boxes of `a` and `b`.
+/// Returns `.None` if `a.count + b.count > MAX_VOXEL_BOXES`.
+pub fn VoxelShape.try_union(a: VoxelShape, b: VoxelShape) -> Option<VoxelShape> {
+    let total: u64 = a.count.to_u64() + b.count.to_u64()
+    if total > MAX_VOXEL_BOXES {
+        return .None
+    }
+    let out: VoxelShape = a.duplicate()
+    let i: u64 = 0u64
+    let bn: u64 = b.count.to_u64()
+    while i < bn {
+        out.boxes[out.count.to_u64()] = b.boxes[i]
+        out.count += 1u32
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Returns a new `VoxelShape` combining sub-boxes of `a` and `b`, saturating at `MAX_VOXEL_BOXES`.
+pub fn VoxelShape.union(a: VoxelShape, b: VoxelShape) -> VoxelShape {
+    let out: VoxelShape = a.duplicate()
+    let i: u64 = 0u64
+    let bn: u64 = b.count.to_u64()
+    while i < bn && out.count.to_u64() < MAX_VOXEL_BOXES {
+        out.boxes[out.count.to_u64()] = b.boxes[i]
+        out.count += 1u32
+        i += 1u64
+    }
+    out
+}
+
+/// Rotates every sub-box in `shape` by `steps_90` clockwise 90-degree turns around `+Y`
+/// (matching Minecraft blockstate `y` rotation) centered at `(0.5, 0.5, 0.5)`.
+pub fn VoxelShape.rotate_y(shape: VoxelShape, steps_90: i32) -> VoxelShape {
+    let out: VoxelShape = VoxelShape.empty()
+    let i: u64 = 0u64
+    let n: u64 = shape.count.to_u64()
+    while i < n {
+        out.boxes[i] = aabb_rotate_y(shape.boxes[i], steps_90)
+        i += 1u64
+    }
+    out.count = shape.count
+    out
+}
+
+/// Rotates a canonical `FACE_NORTH`-facing `shape` so its front faces `dir` (`FACE_DOWN..FACE_EAST`)
+/// around `(0.5, 0.5, 0.5)`. Unknown directions leave `shape` unchanged.
+pub fn VoxelShape.rotate_dir(shape: VoxelShape, dir: u8) -> VoxelShape {
+    let out: VoxelShape = VoxelShape.empty()
+    let i: u64 = 0u64
+    let n: u64 = shape.count.to_u64()
+    while i < n {
+        out.boxes[i] = aabb_rotate_dir(shape.boxes[i], dir)
+        i += 1u64
+    }
+    out.count = shape.count
+    out
+}
+
+/// Returns the tight enclosing `Aabb` across all sub-boxes in `shape` (zero box when empty).
+pub fn VoxelShape.bounds(shape: VoxelShape) -> Aabb {
+    if shape.count == 0u32 {
+        return zero_aabb()
+    }
+    let first: Aabb = shape.boxes[0u64]
+    let out: Aabb = Aabb {
+        min_x: first.min_x,
+        min_y: first.min_y,
+        min_z: first.min_z,
+        max_x: first.max_x,
+        max_y: first.max_y,
+        max_z: first.max_z,
+        tag: 0u16,
+    }
+    let i: u64 = 1u64
+    let n: u64 = shape.count.to_u64()
+    while i < n {
+        let b: Aabb = shape.boxes[i]
+        if b.min_x < out.min_x { out.min_x = b.min_x }
+        if b.min_y < out.min_y { out.min_y = b.min_y }
+        if b.min_z < out.min_z { out.min_z = b.min_z }
+        if b.max_x > out.max_x { out.max_x = b.max_x }
+        if b.max_y > out.max_y { out.max_y = b.max_y }
+        if b.max_z > out.max_z { out.max_z = b.max_z }
+        i += 1u64
+    }
+    out
+}
+
+priv fn safe_norm01(num: f32, span: f32) -> f32 {
+    if span > 1.0e-12f32 {
+        math.clamp01(num / span)
+    } else {
+        0.0f32
+    }
+}
+
+priv fn compute_face_uv(b: Aabb, face: u8, px: f32, py: f32, pz: f32) -> (f32, f32) {
+    let sx: f32 = b.max_x - b.min_x
+    let sy: f32 = b.max_y - b.min_y
+    let sz: f32 = b.max_z - b.min_z
+    if face == FACE_DOWN {
+        (safe_norm01(px - b.min_x, sx), safe_norm01(b.max_z - pz, sz))
+    } else if face == FACE_UP {
+        (safe_norm01(px - b.min_x, sx), safe_norm01(pz - b.min_z, sz))
+    } else if face == FACE_NORTH {
+        (safe_norm01(b.max_x - px, sx), safe_norm01(b.max_y - py, sy))
+    } else if face == FACE_SOUTH {
+        (safe_norm01(px - b.min_x, sx), safe_norm01(b.max_y - py, sy))
+    } else if face == FACE_WEST {
+        (safe_norm01(pz - b.min_z, sz), safe_norm01(b.max_y - py, sy))
+    } else {
+        (safe_norm01(b.max_z - pz, sz), safe_norm01(b.max_y - py, sy))
+    }
+}
+
+/// Intersects a ray `origin + dir * t` (`0 <= t <= max_t`) against every sub-box in `shape`
+/// using an IEEE-safe slab test, returning the closest hit with its struck face, sub-box `tag`,
+/// and local `[0, 1]` face coordinates. Performs zero heap allocations.
+pub fn raycast_shape(
+    shape: VoxelShape,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    max_t: f32,
+) -> Option<VoxelHit> {
+    if shape.count == 0u32 || !(max_t >= 0.0f32) {
+        return .None
+    }
+    if !(ox == ox && oy == oy && oz == oz && dx == dx && dy == dy && dz == dz) {
+        return .None
+    }
+    if dx == 0.0f32 && dy == 0.0f32 && dz == 0.0f32 {
+        return .None
+    }
+
+    let inv_x: f32 = 1.0f32 / dx
+    let inv_y: f32 = 1.0f32 / dy
+    let inv_z: f32 = 1.0f32 / dz
+
+    let best_t: f32 = max_t
+    let best_face: u8 = FACE_NONE
+    let best_box: Aabb = zero_aabb()
+    let has_hit: bool = false
+
+    let i: u64 = 0u64
+    let n: u64 = shape.count.to_u64()
+    while i < n {
+        let b: Aabb = shape.boxes[i]
+        i += 1u64
+
+        let t_enter: f32 = -std.f32.INFINITY
+        let t_exit: f32 = best_t
+        let hit_face: u8 = FACE_NONE
+        let missed: bool = false
+
+        // X slab
+        if dx == 0.0f32 {
+            if ox < b.min_x || ox > b.max_x {
+                missed = true
+            }
+        } else {
+            let tx0: f32 = (b.min_x - ox) * inv_x
+            let tx1: f32 = (b.max_x - ox) * inv_x
+            let tmin_x: f32 = if dx > 0.0f32 { tx0 } else { tx1 }
+            let tmax_x: f32 = if dx > 0.0f32 { tx1 } else { tx0 }
+            let face_x: u8 = if dx > 0.0f32 { FACE_WEST } else { FACE_EAST }
+            if tmin_x > t_enter {
+                t_enter = tmin_x
+                hit_face = face_x
+            }
+            if tmax_x < t_exit {
+                t_exit = tmax_x
+            }
+            if t_exit < 0.0f32 || t_enter > t_exit {
+                missed = true
+            }
+        }
+
+        // Y slab
+        if !missed {
+            if dy == 0.0f32 {
+                if oy < b.min_y || oy > b.max_y {
+                    missed = true
+                }
+            } else {
+                let ty0: f32 = (b.min_y - oy) * inv_y
+                let ty1: f32 = (b.max_y - oy) * inv_y
+                let tmin_y: f32 = if dy > 0.0f32 { ty0 } else { ty1 }
+                let tmax_y: f32 = if dy > 0.0f32 { ty1 } else { ty0 }
+                let face_y: u8 = if dy > 0.0f32 { FACE_DOWN } else { FACE_UP }
+                if tmin_y > t_enter {
+                    t_enter = tmin_y
+                    hit_face = face_y
+                }
+                if tmax_y < t_exit {
+                    t_exit = tmax_y
+                }
+                if t_exit < 0.0f32 || t_enter > t_exit {
+                    missed = true
+                }
+            }
+        }
+
+        // Z slab
+        if !missed {
+            if dz == 0.0f32 {
+                if oz < b.min_z || oz > b.max_z {
+                    missed = true
+                }
+            } else {
+                let tz0: f32 = (b.min_z - oz) * inv_z
+                let tz1: f32 = (b.max_z - oz) * inv_z
+                let tmin_z: f32 = if dz > 0.0f32 { tz0 } else { tz1 }
+                let tmax_z: f32 = if dz > 0.0f32 { tz1 } else { tz0 }
+                let face_z: u8 = if dz > 0.0f32 { FACE_NORTH } else { FACE_SOUTH }
+                if tmin_z > t_enter {
+                    t_enter = tmin_z
+                    hit_face = face_z
+                }
+                if tmax_z < t_exit {
+                    t_exit = tmax_z
+                }
+                if t_exit < 0.0f32 || t_enter > t_exit {
+                    missed = true
+                }
+            }
+        }
+
+        if !missed && hit_face != FACE_NONE {
+            let t_hit: f32 = if t_enter > 0.0f32 { t_enter } else { 0.0f32 }
+            if !has_hit || t_hit < best_t {
+                best_t = t_hit
+                best_face = hit_face
+                best_box = b
+                has_hit = true
+            }
+        }
+    }
+
+    if !has_hit {
+        return .None
+    }
+    let hx: f32 = ox + dx * best_t
+    let hy: f32 = oy + dy * best_t
+    let hz: f32 = oz + dz * best_t
+    let (u, v): (f32, f32) = compute_face_uv(best_box, best_face, hx, hy, hz)
+    .Some(VoxelHit {
+        t: best_t,
+        face: best_face,
+        tag: best_box.tag,
+        hit_u: u,
+        hit_v: v,
+    })
+}
+
+/// Returns `true` if any active sub-box in `shape` strictly overlaps `query`.
+/// Performs zero heap allocations.
+pub fn overlaps_aabb(shape: VoxelShape, query: Aabb) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = shape.count.to_u64()
+    while i < n {
+        if aabb_overlaps(shape.boxes[i], query) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Resolves swept movement of `mover` along `axis` (`AXIS_X`, `AXIS_Y`, or `AXIS_Z`) by `delta`
+/// against every sub-box in `shape`, returning the clamped displacement that stops flush against
+/// the nearest obstacle without penetrating or snagging on adjacent coplanar faces.
+/// Performs zero heap allocations.
+pub fn collide_axis(shape: VoxelShape, mover: Aabb, axis: u8, delta: f32) -> f32 {
+    if shape.count == 0u32 || !std.f32.is_finite(delta) || std.f32.abs(delta) < COLLIDE_EPS {
+        return delta
+    }
+    let d: f32 = delta
+    let i: u64 = 0u64
+    let n: u64 = shape.count.to_u64()
+    while i < n {
+        let b: Aabb = shape.boxes[i]
+        i += 1u64
+        if axis == AXIS_X {
+            if b.max_y - COLLIDE_EPS > mover.min_y && b.min_y + COLLIDE_EPS < mover.max_y
+                && b.max_z - COLLIDE_EPS > mover.min_z && b.min_z + COLLIDE_EPS < mover.max_z
+            {
+                if d > 0.0f32 && mover.max_x <= b.min_x + COLLIDE_EPS {
+                    let gap: f32 = b.min_x - mover.max_x
+                    if gap < d {
+                        d = if gap < 0.0f32 { 0.0f32 } else { gap }
+                    }
+                } else if d < 0.0f32 && mover.min_x >= b.max_x - COLLIDE_EPS {
+                    let gap: f32 = b.max_x - mover.min_x
+                    if gap > d {
+                        d = if gap > 0.0f32 { 0.0f32 } else { gap }
+                    }
+                }
+            }
+        } else if axis == AXIS_Y {
+            if b.max_x - COLLIDE_EPS > mover.min_x && b.min_x + COLLIDE_EPS < mover.max_x
+                && b.max_z - COLLIDE_EPS > mover.min_z && b.min_z + COLLIDE_EPS < mover.max_z
+            {
+                if d > 0.0f32 && mover.max_y <= b.min_y + COLLIDE_EPS {
+                    let gap: f32 = b.min_y - mover.max_y
+                    if gap < d {
+                        d = if gap < 0.0f32 { 0.0f32 } else { gap }
+                    }
+                } else if d < 0.0f32 && mover.min_y >= b.max_y - COLLIDE_EPS {
+                    let gap: f32 = b.max_y - mover.min_y
+                    if gap > d {
+                        d = if gap > 0.0f32 { 0.0f32 } else { gap }
+                    }
+                }
+            }
+        } else if axis == AXIS_Z {
+            if b.max_x - COLLIDE_EPS > mover.min_x && b.min_x + COLLIDE_EPS < mover.max_x
+                && b.max_y - COLLIDE_EPS > mover.min_y && b.min_y + COLLIDE_EPS < mover.max_y
+            {
+                if d > 0.0f32 && mover.max_z <= b.min_z + COLLIDE_EPS {
+                    let gap: f32 = b.min_z - mover.max_z
+                    if gap < d {
+                        d = if gap < 0.0f32 { 0.0f32 } else { gap }
+                    }
+                } else if d < 0.0f32 && mover.min_z >= b.max_z - COLLIDE_EPS {
+                    let gap: f32 = b.max_z - mover.min_z
+                    if gap > d {
+                        d = if gap > 0.0f32 { 0.0f32 } else { gap }
+                    }
+                }
+            }
+        }
+    }
+    d
+}

@@ -1,0 +1,697 @@
+namespace mesh
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@overflow(wrap)
+priv fn xorshift64(state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+priv fn is_pow2(v: u32) -> bool {
+    v > 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// MaxRects atlas tests
+// ---------------------------------------------------------------------------
+
+test "atlas auto_pack 500 mixed sprites zero overlap and in bounds" {
+    let sprites: Vec<SpriteSpec> = Vec.with_capacity<SpriteSpec>(500u64)
+    let rng: u64 = 0x5EED_1234_ABCD_9876u64
+    let i: u32 = 0u32
+    while i < 500u32 {
+        rng = xorshift64(rng)
+        let bucket: u64 = rng % 10u64
+        let side: u32 = if bucket == 0u64 {
+            64u32
+        } else if bucket <= 3u64 {
+            32u32
+        } else {
+            16u32
+        }
+        sprites.push(SpriteSpec { id: i + 100u32, w: side, h: side })
+        i += 1u32
+    }
+
+    let padding: u32 = 2u32
+    let extrude: u32 = 1u32
+    let atlas: PackedAtlas = auto_pack(sprites.view_of(), padding, extrude, 4096u32)?
+
+    assert atlas.rects.len() == 500u64
+    assert is_pow2(atlas.width)
+    assert is_pow2(atlas.height)
+    assert atlas.width <= 4096u32 && atlas.height <= 4096u32
+
+    let seen: [bool; 500] = [false; 500]
+    let a: u64 = 0u64
+    while a < atlas.rects.len() {
+        let ra: AtlasRect = atlas.rects[a]
+        let idx: u64 = (ra.id - 100u32).to_u64()
+        assert idx < 500u64
+        assert !seen[idx]
+        seen[idx] = true
+        assert ra.w == sprites[idx].w && ra.h == sprites[idx].h
+
+        // Content AND extruded border stay strictly inside [0, atlas_w) x [0, atlas_h).
+        assert ra.x >= extrude
+        assert ra.y >= extrude
+        assert ra.x + ra.w + extrude <= atlas.width
+        assert ra.y + ra.h + extrude <= atlas.height
+        assert approx(ra.u0, ra.x.to_f32() / atlas.width.to_f32(), 1.0e-6f32)
+        assert approx(ra.v0, ra.y.to_f32() / atlas.height.to_f32(), 1.0e-6f32)
+        assert approx(ra.u1, (ra.x + ra.w).to_f32() / atlas.width.to_f32(), 1.0e-6f32)
+        assert approx(ra.v1, (ra.y + ra.h).to_f32() / atlas.height.to_f32(), 1.0e-6f32)
+
+        // Pairwise check including extruded borders + required gutter padding.
+        let ax0: u32 = ra.x - extrude
+        let ay0: u32 = ra.y - extrude
+        let ax1: u32 = ra.x + ra.w + extrude + padding
+        let ay1: u32 = ra.y + ra.h + extrude + padding
+        let b: u64 = a + 1u64
+        while b < atlas.rects.len() {
+            let rb: AtlasRect = atlas.rects[b]
+            let bx0: u32 = rb.x - extrude
+            let by0: u32 = rb.y - extrude
+            let bx1: u32 = rb.x + rb.w + extrude + padding
+            let by1: u32 = rb.y + rb.h + extrude + padding
+            let sep: bool = ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0
+            assert sep
+            b += 1u64
+        }
+        a += 1u64
+    }
+}
+
+test "atlas overflow and empty edge cases" {
+    let empty_sp: [SpriteSpec; 0] = []
+    let empty_a: PackedAtlas = auto_pack(empty_sp, 1u32, 1u32, 256u32)?
+    assert empty_a.width == 1u32 && empty_a.height == 1u32 && empty_a.rects.len() == 0u64
+
+    let huge: [SpriteSpec; 1] = [SpriteSpec { id: 1u32, w: 64u32, h: 64u32 }]
+    let overflowed: bool = match (try auto_pack(huge, 0u32, 1u32, 64u32)) {
+        .Err(MeshError.AtlasOverflow) => true,
+        _ => false,
+    }
+    assert overflowed
+
+    let fixed: [SpriteSpec; 2] = [
+        SpriteSpec { id: 1u32, w: 16u32, h: 16u32 },
+        SpriteSpec { id: 2u32, w: 16u32, h: 16u32 },
+    ]
+    let packed: PackedAtlas = pack_atlas(fixed, 32u32, 16u32, 0u32, 0u32)?
+    assert packed.rects.len() == 2u64
+}
+
+test "atlas blit_with_extrude_rgba8 replicates edges and corners" {
+    // 2x2 distinct RGBA pixels:
+    // (0,0)=R, (1,0)=G, (0,1)=B, (1,1)=W
+    let src: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 128u8,
+    ]
+    let dst: [u8; 256] = [0u8; 256] // 8x8 atlas
+    let rect: AtlasRect = AtlasRect {
+        id: 7u32,
+        x: 3u32,
+        y: 2u32,
+        w: 2u32,
+        h: 2u32,
+        u0: 0.375f32,
+        v0: 0.25f32,
+        u1: 0.625f32,
+        v1: 0.5f32,
+    }
+    blit_with_extrude_rgba8(mut dst, 8u32, 8u32, src, rect, 2u32)?
+
+    // Top-left extruded corner (1, 0) copies (0, 0) = red.
+    let tl: u64 = (0u64 * 8u64 + 1u64) * 4u64
+    assert dst[tl] == 255u8 && dst[tl + 1u64] == 0u8 && dst[tl + 2u64] == 0u8 && dst[tl + 3u64] == 255u8
+
+    // Top edge above (1, 0) at (4, 0) copies green.
+    let te: u64 = (0u64 * 8u64 + 4u64) * 4u64
+    assert dst[te] == 0u8 && dst[te + 1u64] == 255u8 && dst[te + 2u64] == 0u8
+
+    // Bottom-right extruded corner (6, 5) copies (1, 1) = white alpha 128.
+    let br: u64 = (5u64 * 8u64 + 6u64) * 4u64
+    assert dst[br] == 255u8 && dst[br + 1u64] == 255u8 && dst[br + 2u64] == 255u8 && dst[br + 3u64] == 128u8
+
+    // Bottom-left extruded corner (1, 5) copies (0, 1) = blue.
+    let bl: u64 = (5u64 * 8u64 + 1u64) * 4u64
+    assert dst[bl] == 0u8 && dst[bl + 1u64] == 0u8 && dst[bl + 2u64] == 255u8
+
+    // Pixel immediately outside extruded box (0, 0) stays untouched zero.
+    assert dst[0u64] == 0u8 && dst[1u64] == 0u8 && dst[2u64] == 0u8 && dst[3u64] == 0u8
+
+    // Extrude overflowing left edge fails cleanly.
+    let bad: bool = match (try blit_with_extrude_rgba8(mut dst, 8u32, 8u32, src, rect, 4u32)) {
+        .Err(MeshError.InvalidInput) => true,
+        _ => false,
+    }
+    assert bad
+}
+
+// ---------------------------------------------------------------------------
+// VoxelShape tests
+// ---------------------------------------------------------------------------
+
+test "voxel full cube and rotated slab" {
+    let cube: VoxelShape = VoxelShape.full_cube()
+    assert cube.len() == 1u32
+
+    let .Some(hit_w) = raycast_shape(cube, -2.0f32, 0.25f32, 0.75f32, 1.0f32, 0.0f32, 0.0f32, 10.0f32) else {
+        assert false
+        return
+    }
+    assert approx(hit_w.t, 2.0f32, 1.0e-5f32)
+    assert hit_w.face == FACE_WEST
+    assert hit_w.tag == 0u16
+    assert approx(hit_w.hit_u, 0.75f32, 1.0e-5f32)
+    assert approx(hit_w.hit_v, 0.75f32, 1.0e-5f32)
+
+    let .Some(hit_u) = raycast_shape(cube, 0.25f32, 3.0f32, 0.5f32, 0.0f32, -1.0f32, 0.0f32, 10.0f32) else {
+        assert false
+        return
+    }
+    assert approx(hit_u.t, 2.0f32, 1.0e-5f32)
+    assert hit_u.face == FACE_UP
+    assert approx(hit_u.hit_u, 0.25f32, 1.0e-5f32)
+    assert approx(hit_u.hit_v, 0.5f32, 1.0e-5f32)
+
+    // North-facing vertical slab [0,1] x [0,1] x [0, 0.5].
+    let north_slab: VoxelShape = VoxelShape.from_box(aabb(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32, 42u16))
+    let east_slab: VoxelShape = north_slab.rotate_y(1i32)
+    let eb: Aabb = east_slab.bounds()
+    assert approx(eb.min_x, 0.5f32, 1.0e-5f32) && approx(eb.max_x, 1.0f32, 1.0e-5f32)
+    assert approx(eb.min_z, 0.0f32, 1.0e-5f32) && approx(eb.max_z, 1.0f32, 1.0e-5f32)
+
+    let south_slab: VoxelShape = north_slab.rotate_dir(FACE_SOUTH)
+    let sb: Aabb = south_slab.bounds()
+    assert approx(sb.min_z, 0.5f32, 1.0e-5f32) && approx(sb.max_z, 1.0f32, 1.0e-5f32)
+
+    let up_slab: VoxelShape = north_slab.rotate_dir(FACE_UP)
+    let ub: Aabb = up_slab.bounds()
+    assert approx(ub.min_y, 0.5f32, 1.0e-5f32) && approx(ub.max_y, 1.0f32, 1.0e-5f32)
+
+    let down_slab: VoxelShape = north_slab.rotate_dir(FACE_DOWN)
+    let db: Aabb = down_slab.bounds()
+    assert approx(db.min_y, 0.0f32, 1.0e-5f32) && approx(db.max_y, 0.5f32, 1.0e-5f32)
+}
+
+priv fn build_four_conduit_bundle() -> VoxelShape {
+    // 4 parallel conduits running along Z in the 4 quadrants, tagged 1..4.
+    let c1: Aabb = aabb_pixels(2.0f32, 2.0f32, 0.0f32, 6.0f32, 6.0f32, 16.0f32, 1u16)
+    let c2: Aabb = aabb_pixels(10.0f32, 2.0f32, 0.0f32, 14.0f32, 6.0f32, 16.0f32, 2u16)
+    let c3: Aabb = aabb_pixels(2.0f32, 10.0f32, 0.0f32, 6.0f32, 14.0f32, 16.0f32, 3u16)
+    let c4: Aabb = aabb_pixels(10.0f32, 10.0f32, 0.0f32, 14.0f32, 14.0f32, 16.0f32, 4u16)
+    let s12: VoxelShape = VoxelShape.union(VoxelShape.from_box(c1), VoxelShape.from_box(c2))
+    let s34: VoxelShape = VoxelShape.union(VoxelShape.from_box(c3), VoxelShape.from_box(c4))
+    VoxelShape.union(s12, s34)
+}
+
+test "voxel 4-conduit bundle picks exact nearest conduit across 200 seeded rays" {
+    let bundle: VoxelShape = build_four_conduit_bundle()
+    assert bundle.len() == 4u32
+
+    let rng: u64 = 0xCAFE_BABE_1357_2468u64
+    let hit_counts: [u32; 5] = [0u32; 5]
+    let total_hits: u32 = 0u32
+
+    let r: u32 = 0u32
+    while r < 200u32 {
+        rng = xorshift64(rng)
+        let angle: f32 = ((rng % 10000u64).to_f32() / 10000.0f32) * math.TAU
+        rng = xorshift64(rng)
+        let elev: f32 = ((rng % 10000u64).to_f32() / 10000.0f32) * 2.0f32 - 1.0f32
+        let ox: f32 = 0.5f32 + std.f32.cos(angle) * 2.5f32
+        let oy: f32 = 0.5f32 + elev * 2.5f32
+        let oz: f32 = 0.5f32 + std.f32.sin(angle) * 2.5f32
+
+        rng = xorshift64(rng)
+        let target_idx: u64 = rng % 4u64
+        let tb: Aabb = bundle.boxes[target_idx]
+        let tx: f32 = (tb.min_x + tb.max_x) * 0.5f32
+        let ty: f32 = (tb.min_y + tb.max_y) * 0.5f32
+        let tz: f32 = (tb.min_z + tb.max_z) * 0.5f32
+        let dir: math.V3 = math.v3_norm(math.v3(tx - ox, ty - oy, tz - oz))
+
+        let got: Option<VoxelHit> = raycast_shape(bundle, ox, oy, oz, dir.x, dir.y, dir.z, 20.0f32)
+        // Cross-check against individual single-box raycasts to guarantee exact nearest hit.
+        let exp_has: bool = false
+        let exp_t: f32 = 20.0f32
+        let exp_tag: u16 = 0u16
+        let exp_face: u8 = FACE_NONE
+        let exp_u: f32 = 0.0f32
+        let exp_v: f32 = 0.0f32
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            let single: VoxelShape = VoxelShape.from_box(bundle.boxes[bi])
+            match raycast_shape(single, ox, oy, oz, dir.x, dir.y, dir.z, 20.0f32) {
+                .Some(sh) => {
+                    if !exp_has || sh.t < exp_t {
+                        exp_has = true
+                        exp_t = sh.t
+                        exp_tag = sh.tag
+                        exp_face = sh.face
+                        exp_u = sh.hit_u
+                        exp_v = sh.hit_v
+                    }
+                },
+                .None => (),
+            }
+            bi += 1u64
+        }
+
+        assert exp_has
+        let .Some(h) = got else {
+            assert false
+            return
+        }
+        assert approx(h.t, exp_t, 1.0e-5f32)
+        assert h.tag == exp_tag
+        assert h.face == exp_face
+        assert approx(h.hit_u, exp_u, 1.0e-5f32)
+        assert approx(h.hit_v, exp_v, 1.0e-5f32)
+        assert h.hit_u >= 0.0f32 && h.hit_u <= 1.0f32
+        assert h.hit_v >= 0.0f32 && h.hit_v <= 1.0f32
+        hit_counts[h.tag.to_u64()] += 1u32
+        total_hits += 1u32
+        r += 1u32
+    }
+
+    assert total_hits == 200u32
+    assert hit_counts[1u64] > 0u32 && hit_counts[2u64] > 0u32 && hit_counts[3u64] > 0u32 && hit_counts[4u64] > 0u32
+}
+
+test "voxel collide_axis exact clamping and flush sliding" {
+    let cube: VoxelShape = VoxelShape.full_cube()
+    // Mover to the left of the cube, sweeping right past it.
+    let m_left: Aabb = aabb(-1.5f32, 0.2f32, 0.2f32, -0.25f32, 0.8f32, 0.8f32, 0u16)
+    assert approx(collide_axis(cube, m_left, AXIS_X, 5.0f32), 0.25f32, 1.0e-5f32)
+    assert approx(collide_axis(cube, m_left, AXIS_X, 0.1f32), 0.1f32, 1.0e-5f32)
+
+    // Mover above the cube, sweeping down.
+    let m_top: Aabb = aabb(0.1f32, 1.4f32, 0.1f32, 0.9f32, 2.4f32, 0.9f32, 0u16)
+    assert approx(collide_axis(cube, m_top, AXIS_Y, -3.0f32), -0.4f32, 1.0e-5f32)
+
+    // Mover resting flush on top (min_y == 1.0) must NOT snag when sliding along X or Z.
+    let m_flush: Aabb = aabb(-0.5f32, 1.0f32, 0.2f32, 0.0f32, 2.0f32, 0.8f32, 0u16)
+    assert approx(collide_axis(cube, m_flush, AXIS_X, 2.0f32), 2.0f32, 1.0e-5f32)
+    assert !overlaps_aabb(cube, m_flush)
+
+    // Mover sweeping along Z toward a half-slab.
+    let slab: VoxelShape = VoxelShape.from_box(aabb(0.0f32, 0.0f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, 0u16))
+    let m_front: Aabb = aabb(0.2f32, 0.2f32, 0.0f32, 0.8f32, 0.8f32, 0.2f32, 0u16)
+    assert approx(collide_axis(slab, m_front, AXIS_Z, 1.0f32), 0.3f32, 1.0e-5f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_voxel_kernel(bundle: VoxelShape, query: Aabb) -> f32 {
+    let acc: f32 = 0.0f32
+    let i: i32 = 0i32
+    while i < 16i32 {
+        let oy: f32 = 0.1f32 + i.to_f32() * 0.05f32
+        match raycast_shape(bundle, -1.0f32, oy, 0.5f32, 1.0f32, 0.0f32, 0.0f32, 5.0f32) {
+            .Some(h) => acc += h.t + h.hit_u + h.hit_v + h.tag.to_f32(),
+            .None => (),
+        }
+        i += 1i32
+    }
+    if overlaps_aabb(bundle, query) {
+        acc += 1.0f32
+    }
+    acc += collide_axis(bundle, query, AXIS_X, 0.5f32)
+    let rot: VoxelShape = bundle.rotate_y(1i32)
+    if overlaps_aabb(rot, query) {
+        acc += 2.0f32
+    }
+    acc
+}
+
+test "voxel raycast_shape and overlaps_aabb perform zero heap allocations" {
+    let bundle: VoxelShape = build_four_conduit_bundle()
+    let query: Aabb = aabb(0.15f32, 0.15f32, 0.15f32, 0.35f32, 0.35f32, 0.35f32, 0u16)
+    let sum: f32 = zero_alloc_voxel_kernel(bundle, query)
+    assert sum > 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Minecraft JSON model & blockstate tests
+// ---------------------------------------------------------------------------
+
+priv fn cube_all_json() -> str {
+    "{\"parent\":\"minecraft:block/cube\",\"textures\":{\"down\":\"#all\",\"up\":\"#all\",\"north\":\"#all\",\"south\":\"#all\",\"west\":\"#all\",\"east\":\"#all\"}}"
+}
+
+priv fn cube_json() -> str {
+    "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"down\":{\"texture\":\"#down\",\"cullface\":\"down\"},\"up\":{\"texture\":\"#up\",\"cullface\":\"up\"},\"north\":{\"texture\":\"#north\",\"cullface\":\"north\"},\"south\":{\"texture\":\"#south\",\"cullface\":\"south\"},\"west\":{\"texture\":\"#west\",\"cullface\":\"west\"},\"east\":{\"texture\":\"#east\",\"cullface\":\"east\"}}}]}"
+}
+
+test "model parent inheritance texture resolution and cycle detection" {
+    let sources: Map<str, str> = Map.new<str, str>()
+    sources.insert("block/cube", cube_json())
+    sources.insert("block/cube_all", cube_all_json())
+    sources.insert("block/stone", "{\"parent\":\"block/cube_all\",\"textures\":{\"all\":\"#base\",\"base\":\"minecraft:block/stone\"}}")
+
+    let stone: BlockModel = resolve_model(sources, "minecraft:block/stone")?
+    assert effective_ambient_occlusion(stone)
+    assert stone.elements.len() == 1u64
+    assert stone.elements[0u64].faces.len() == 6u64
+
+    let resolved: Option<str> = resolve_texture(stone.textures, "#north")?
+    match resolved {
+        .Some(t) => assert t == "minecraft:block/stone",
+        .None => assert false,
+    }
+
+    // Atlas remapping during bake.
+    let uv_map: Map<str, AtlasRect> = Map.new<str, AtlasRect>()
+    uv_map.insert("minecraft:block/stone", AtlasRect {
+        id: 1u32, x: 16u32, y: 32u32, w: 16u32, h: 16u32,
+        u0: 0.25f32, v0: 0.5f32, u1: 0.5f32, v1: 0.75f32,
+    })
+    let baked: BakedMesh = bake_model_atlased(stone, 0i32, 0i32, false, uv_map)?
+    assert baked.verts.len() == 24u64
+    assert baked.indices.len() == 36u64
+    assert approx(baked.bounds.min_x, 0.0f32, 1.0e-5f32) && approx(baked.bounds.max_x, 1.0f32, 1.0e-5f32)
+    let vi: u64 = 0u64
+    while vi < baked.verts.len() {
+        let v: BakedVertex = baked.verts[vi]
+        assert v.u >= 0.25f32 - 1.0e-5f32 && v.u <= 0.5f32 + 1.0e-5f32
+        assert v.v >= 0.5f32 - 1.0e-5f32 && v.v <= 0.75f32 + 1.0e-5f32
+        vi += 1u64
+    }
+
+    // Cycle detection on `#a -> #b -> #a`.
+    let cyc: Map<str, str> = Map.new<str, str>()
+    cyc.insert("a", "#b")
+    cyc.insert("b", "#a")
+    let caught_cycle: bool = match (try resolve_texture(cyc, "#a")) {
+        .Err(MeshError.TextureCycle) => true,
+        _ => false,
+    }
+    assert caught_cycle
+
+    // Parent cycle detection.
+    let ps: Map<str, str> = Map.new<str, str>()
+    ps.insert("a", "{\"parent\":\"b\"}")
+    ps.insert("b", "{\"parent\":\"a\"}")
+    let caught_pcycle: bool = match (try resolve_model(ps, "a")) {
+        .Err(MeshError.TextureCycle) => true,
+        _ => false,
+    }
+    assert caught_pcycle
+}
+
+test "model rotated element rescale and uvlock" {
+    let cross_src: str = "{\"ambientocclusion\":false,\"textures\":{\"t\":\"block/sapling\"},\"elements\":[{\"from\":[0.0,0.0,8.0],\"to\":[16.0,16.0,8.0],\"rotation\":{\"origin\":[8,8,8],\"axis\":\"y\",\"angle\":45,\"rescale\":true},\"shade\":false,\"faces\":{\"north\":{\"texture\":\"#t\",\"tintindex\":2,\"rotation\":90}}}]}"
+    let m: BlockModel = parse_model(cross_src)?
+    assert !effective_ambient_occlusion(m)
+    let bm: BakedMesh = bake_model(m, 0i32, 0i32, false)?
+    assert bm.verts.len() == 4u64
+    assert bm.verts[0u64].tint == 2i16
+    assert bm.verts[0u64].shade == 0u8
+    // Rescaled 45-degree diagonal spans the full [0, 1] block in X and Z.
+    assert approx(bm.bounds.min_x, 0.0f32, 1.0e-4f32) && approx(bm.bounds.max_x, 1.0f32, 1.0e-4f32)
+    assert approx(bm.bounds.min_z, 0.0f32, 1.0e-4f32) && approx(bm.bounds.max_z, 1.0f32, 1.0e-4f32)
+
+    // uvlock keeps UP-face UVs equal to world (x, z) after y=90 blockstate rotation.
+    let top_src: str = "{\"textures\":{\"t\":\"block/planks\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"up\":{\"texture\":\"#t\"}}}]}"
+    let tm: BlockModel = parse_model(top_src)?
+    let locked: BakedMesh = bake_model(tm, 0i32, 90i32, true)?
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let v: BakedVertex = locked.verts[i]
+        assert approx(v.u, v.x, 1.0e-5f32)
+        assert approx(v.v, v.z, 1.0e-5f32)
+        assert v.face == FACE_UP
+        i += 1u64
+    }
+}
+
+test "blockstate variants and multipart evaluation" {
+    let var_src: str = "{\"variants\":{\"facing=north,lit=false\":{\"model\":\"block/furnace\"},\"facing=east,lit=true\":{\"model\":\"block/furnace_on\",\"y\":90,\"uvlock\":true}}}"
+    let bs_v: Blockstate = parse_blockstate(var_src)?
+    let props: Map<str, str> = Map.new<str, str>()
+    props.insert("lit", "true")
+    props.insert("facing", "east")
+    let res: Vec<VariantApply> = eval_blockstate(bs_v, props)
+    assert res.len() == 1u64
+    assert res[0u64].model == "block/furnace_on"
+    assert res[0u64].y == 90i32
+    assert res[0u64].uvlock
+
+    let mp_src: str = "{\"multipart\":[{\"apply\":{\"model\":\"block/post\"}},{\"when\":{\"north\":\"true\"},\"apply\":[{\"model\":\"block/side_a\",\"weight\":2},{\"model\":\"block/side_b\",\"weight\":1}]},{\"when\":{\"OR\":[{\"east\":\"low|tall\"},{\"AND\":[{\"west\":true},{\"up\":true}]}]},\"apply\":{\"model\":\"block/side_e\",\"y\":90}}]}"
+    let bs_m: Blockstate = parse_blockstate(mp_src)?
+    let mp_props: Map<str, str> = Map.new<str, str>()
+    mp_props.insert("north", "true")
+    mp_props.insert("east", "tall")
+    let m0: Vec<VariantApply> = eval_blockstate_seeded(bs_m, mp_props, 0u64)
+    assert m0.len() == 3u64
+    assert m0[0u64].model == "block/post"
+    assert m0[1u64].model == "block/side_a"
+    assert m0[2u64].model == "block/side_e"
+
+    let m2: Vec<VariantApply> = eval_blockstate_seeded(bs_m, mp_props, 2u64)
+    assert m2[1u64].model == "block/side_b"
+
+    // Test nested AND inside OR.
+    let mp_props2: Map<str, str> = Map.new<str, str>()
+    mp_props2.insert("west", "true")
+    mp_props2.insert("up", "true")
+    let m3: Vec<VariantApply> = eval_blockstate(bs_m, mp_props2)
+    assert m3.len() == 2u64
+    assert m3[1u64].model == "block/side_e"
+}
+
+test "MMSH binary round-trip and malformed inputs" {
+    let sources: Map<str, str> = Map.new<str, str>()
+    sources.insert("cube", cube_json())
+    let m: BlockModel = resolve_model(sources, "cube")?
+    let baked: BakedMesh = bake_model(m, 90i32, 180i32, false)?
+    let encoded: Vec<u8> = encode_mesh(baked)
+    assert encoded.len() == 40u64 + 24u64 * 40u64 + 36u64 * 4u64
+    assert encoded[0u64] == 'M' && encoded[1u64] == 'M' && encoded[2u64] == 'S' && encoded[3u64] == 'H'
+
+    let decoded: BakedMesh = decode_mesh(encoded.view_of())?
+    assert decoded.verts.len() == baked.verts.len()
+    assert decoded.indices.len() == baked.indices.len()
+    let i: u64 = 0u64
+    while i < baked.verts.len() {
+        let a: BakedVertex = baked.verts[i]
+        let b: BakedVertex = decoded.verts[i]
+        assert a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+        assert a.u.to_bits() == b.u.to_bits() && a.v.to_bits() == b.v.to_bits()
+        assert a.nx.to_bits() == b.nx.to_bits() && a.ny.to_bits() == b.ny.to_bits() && a.nz.to_bits() == b.nz.to_bits()
+        assert a.rgba == b.rgba && a.tint == b.tint && a.face == b.face && a.shade == b.shade
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < baked.indices.len() {
+        assert baked.indices[k] == decoded.indices[k]
+        k += 1u64
+    }
+
+    // Corrupt magic & truncated payload rejected.
+    let bad_magic: Vec<u8> = encode_mesh(baked)
+    bad_magic[0u64] = 'X'
+    let rej_magic: bool = match (try decode_mesh(bad_magic.view_of())) {
+        .Err(MeshError.InvalidBinary) => true,
+        _ => false,
+    }
+    assert rej_magic
+
+    let rej_trunc: bool = match (try decode_mesh(encoded[0u64..encoded.len() - 1u64])) {
+        .Err(MeshError.InvalidBinary) => true,
+        _ => false,
+    }
+    assert rej_trunc
+
+    // Malformed JSON resilience.
+    let bad_jsons: [str; 5] = [
+        "",
+        "{",
+        "{} trailing",
+        "{\"elements\":[{\"from\":[1,2],\"to\":[3,4,5]}]}",
+        "{\"elements\":[{\"from\":[0,0,0],\"to\":[1,1,1],\"faces\":{\"north\":{\"texture\":123}}}]}",
+    ]
+    let bi: u64 = 0u64
+    while bi < 5u64 {
+        let failed: bool = match (try parse_model(bad_jsons[bi])) {
+            .Err(MeshError.InvalidJson) => true,
+            .Err(MeshError.InvalidModel) => true,
+            _ => false,
+        }
+        assert failed
+        bi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wavefront `.obj` tests
+// ---------------------------------------------------------------------------
+
+test "obj cube quads negative indices and flat normal autogen" {
+    let cube_obj: str = "# unit cube\no CubeObj\ng Body\nusemtl iron\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\nf 5 6 7 8\nf -8 -7 -3 -4\nf 4 8 7 3\nf 1 5 8 4\nf 2 3 7 6\n"
+    let scene: ObjScene = parse_obj_scene(cube_obj)?
+    assert scene.mesh.verts.len() == 24u64
+    assert scene.mesh.indices.len() == 36u64
+    assert scene.groups.len() == 1u64
+    assert scene.groups[0u64].object == "CubeObj"
+    assert scene.groups[0u64].group == "Body"
+    assert scene.groups[0u64].material == "iron"
+    assert scene.groups[0u64].first_index == 0u32 && scene.groups[0u64].index_count == 36u32
+    // First face (1,4,3,2) lies on z=0 facing -Z.
+    assert approx(scene.mesh.verts[0u64].nz, -1.0f32, 1.0e-5f32)
+    // Second face (5,6,7,8) lies on z=1 facing +Z.
+    assert approx(scene.mesh.verts[4u64].nz, 1.0f32, 1.0e-5f32)
+    // Third face (-8,-7,-3,-4) = (v1,v2,v6,v5) lies on y=0 facing -Y.
+    assert approx(scene.mesh.verts[8u64].ny, -1.0f32, 1.0e-5f32)
+    assert approx(scene.mesh.bounds.max_x, 1.0f32, 1.0e-5f32)
+}
+
+test "obj textured triangle v/vt/vn v//vn and n-gon fan" {
+    let src: str = "v 0 0 0\r\nv 2 0 0\r\nv 1 2 0\r\nvt 0.0 0.0\r\nvt 1.0 0.0\r\nvt 0.5 1.0\r\nvn 0 0 1\r\nusemtl mat_a\r\nf 1/1/1 2/2/1 3/3/1\r\nusemtl mat_b\r\nf 1//1 2//1 3//1\r\n"
+    let scene: ObjScene = parse_obj_scene(src)?
+    assert scene.mesh.indices.len() == 6u64
+    assert scene.groups.len() == 2u64
+    assert scene.groups[0u64].material == "mat_a" && scene.groups[1u64].material == "mat_b"
+    assert approx(scene.mesh.verts[2u64].u, 0.5f32, 1.0e-5f32)
+    assert approx(scene.mesh.verts[2u64].v, 1.0f32, 1.0e-5f32)
+    assert approx(scene.mesh.verts[3u64].u, 0.0f32, 1.0e-5f32)
+    assert approx(scene.mesh.verts[3u64].nz, 1.0f32, 1.0e-5f32)
+
+    // Pentagon (5 vertices -> 3 fan triangles = 9 indices), auto-generated +Y normal.
+    let pent: str = "v 0 0 0\nv 0 0 1\nv 1 0 1.5\nv 2 0 1\nv 1 0 0\nf 1 2 3 4 5\n"
+    let pm: BakedMesh = parse_obj(pent)?
+    assert pm.verts.len() == 5u64
+    assert pm.indices.len() == 9u64
+    assert pm.indices[0u64] == 0u32 && pm.indices[1u64] == 1u32 && pm.indices[2u64] == 2u32
+    assert pm.indices[3u64] == 0u32 && pm.indices[4u64] == 2u32 && pm.indices[5u64] == 3u32
+    assert pm.indices[6u64] == 0u32 && pm.indices[7u64] == 3u32 && pm.indices[8u64] == 4u32
+    assert approx(pm.verts[0u64].ny, 1.0f32, 1.0e-5f32)
+
+    // Out-of-range and zero indices rejected.
+    let oob: bool = match (try parse_obj("v 0 0 0\nf 1 2 3\n")) {
+        .Err(MeshError.IndexOutOfRange { .. }) => true,
+        _ => false,
+    }
+    assert oob
+
+    let zero_idx: bool = match (try parse_obj("v 0 0 0\nf 0 1 1\n")) {
+        .Err(MeshError.IndexOutOfRange { .. }) => true,
+        _ => false,
+    }
+    assert zero_idx
+}
+
+test "edge cases across voxel atlas model blockstate obj and binary" {
+    // Ray starting inside a box returns t=0 and a valid face; zero/NaN ray returns None.
+    let cube: VoxelShape = VoxelShape.full_cube()
+    match raycast_shape(cube, 0.5f32, 0.5f32, 0.5f32, 1.0f32, 0.0f32, 0.0f32, 5.0f32) {
+        .Some(h) => assert h.t == 0.0f32 && h.face == FACE_WEST,
+        .None => assert false,
+    }
+    assert raycast_shape(cube, 0.5f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 5.0f32).is_none()
+    let nan_v: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    assert raycast_shape(cube, nan_v, 0.5f32, 0.5f32, 1.0f32, 0.0f32, 0.0f32, 5.0f32).is_none()
+    assert raycast_shape(cube, -1.0f32, 0.5f32, 0.5f32, 1.0f32, 0.0f32, 0.0f32, -1.0f32).is_none()
+
+    // VoxelShape capacity 64 and try_union overflow.
+    let full64: VoxelShape = VoxelShape.empty()
+    let k: u16 = 0u16
+    while k < 64u16 {
+        assert full64.push(aabb(0.0f32, 0.0f32, 0.0f32, 0.1f32, 0.1f32, 0.1f32, k))
+        k += 1u16
+    }
+    assert !full64.push(zero_aabb())
+    assert VoxelShape.try_union(full64, VoxelShape.full_cube()).is_none()
+    assert VoxelShape.union(full64, VoxelShape.full_cube()).len() == 64u32
+
+    // Negative rotate_y wraps cleanly (-1 == +3).
+    let slab: VoxelShape = VoxelShape.from_box(aabb(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32, 9u16))
+    let r_neg: Aabb = slab.rotate_y(-1i32).bounds()
+    let r_pos: Aabb = slab.rotate_y(3i32).bounds()
+    assert approx(r_neg.min_x, r_pos.min_x, 1.0e-5f32) && approx(r_neg.max_x, r_pos.max_x, 1.0e-5f32)
+
+    // Atlas 256x256 + fixed pack_atlas overflow.
+    let big: [SpriteSpec; 2] = [
+        SpriteSpec { id: 10u32, w: 256u32, h: 256u32 },
+        SpriteSpec { id: 11u32, w: 64u32, h: 64u32 },
+    ]
+    let big_a: PackedAtlas = auto_pack(big, 1u32, 1u32, 1024u32)?
+    assert is_pow2(big_a.width) && is_pow2(big_a.height)
+    let fixed_fail: bool = match (try pack_atlas(big, 256u32, 256u32, 0u32, 0u32)) {
+        .Err(MeshError.AtlasOverflow) => true,
+        _ => false,
+    }
+    assert fixed_fail
+
+    // uvlock on EAST face with rot_x = 90 keeps texture world-aligned.
+    let east_src: str = "{\"textures\":{\"t\":\"block/oak\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"east\":{\"texture\":\"#t\"}}}]}"
+    let em: BlockModel = parse_model(east_src)?
+    let eb: BakedMesh = bake_model(em, 90i32, 0i32, true)?
+    let ei: u64 = 0u64
+    while ei < 4u64 {
+        let v: BakedVertex = eb.verts[ei]
+        assert approx(v.u, 1.0f32 - v.z, 1.0e-5f32)
+        assert approx(v.v, 1.0f32 - v.y, 1.0e-5f32)
+        assert v.face == FACE_EAST
+        ei += 1u64
+    }
+
+    // resolve_all_textures resolves chains and omits undefined refs.
+    let tmap: Map<str, str> = Map.new<str, str>()
+    tmap.insert("a", "#b")
+    tmap.insert("b", "block/dirt")
+    tmap.insert("c", "#missing")
+    let resolved_all: Map<str, str> = resolve_all_textures(tmap)?
+    assert resolved_all.lookup("a") == .Some("block/dirt")
+    assert resolved_all.lookup("c").is_none()
+
+    // Blockstate empty-key fallback, AND false branch, and invalid combined variants+multipart.
+    let bs_empty: Blockstate = parse_blockstate("{\"variants\":{\"\":{\"model\":\"block/air\"},\"lit=true\":{\"model\":\"block/lit\"}}}")?
+    let p_none: Map<str, str> = Map.new<str, str>()
+    assert eval_blockstate(bs_empty, p_none)[0u64].model == "block/air"
+    let p_lit: Map<str, str> = Map.new<str, str>()
+    p_lit.insert("lit", "true")
+    assert eval_blockstate(bs_empty, p_lit)[0u64].model == "block/lit"
+
+    let bs_and: Blockstate = parse_blockstate("{\"multipart\":[{\"when\":{\"AND\":[{\"a\":\"1\"},{\"b\":\"2\"}]},\"apply\":{\"model\":\"m\"}}]}")?
+    let p_a: Map<str, str> = Map.new<str, str>()
+    p_a.insert("a", "1")
+    assert eval_blockstate(bs_and, p_a).len() == 0u64
+
+    let bad_bs: bool = match (try parse_blockstate("{\"variants\":{},\"multipart\":[]}")) {
+        .Err(MeshError.InvalidBlockstate) => true,
+        _ => false,
+    }
+    assert bad_bs
+
+    // OBJ v/vt 2-part face, homogeneous v x y z w, and inline comment.
+    let obj_vt: str = "v 0 0 0 1\nv 1 0 0 1 # inline\nv 0 1 0\nvt 0.25 0.75\nf 1/1 2/1 3/1\n"
+    let om: BakedMesh = parse_obj(obj_vt)?
+    assert om.verts.len() == 3u64 && om.indices.len() == 3u64
+    assert approx(om.verts[1u64].u, 0.25f32, 1.0e-5f32) && approx(om.verts[1u64].v, 0.75f32, 1.0e-5f32)
+    assert approx(om.verts[0u64].nz, 1.0f32, 1.0e-5f32)
+
+    // MMSH rejects bad version and out-of-range vertex index.
+    let enc: Vec<u8> = encode_mesh(om)
+    let bad_ver: Vec<u8> = encode_mesh(om)
+    bad_ver[4u64] = 99u8
+    let rej_ver: bool = match (try decode_mesh(bad_ver.view_of())) { .Err(MeshError.InvalidBinary) => true, _ => false }
+    assert rej_ver
+
+    let bad_idx: Vec<u8> = encode_mesh(om)
+    bad_idx[bad_idx.len() - 4u64] = 77u8
+    let rej_idx: bool = match (try decode_mesh(bad_idx.view_of())) { .Err(MeshError.InvalidBinary) => true, _ => false }
+    assert rej_idx
+    assert enc.len() == 40u64 + 3u64 * 40u64 + 3u64 * 4u64
+}

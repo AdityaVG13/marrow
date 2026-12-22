@@ -1,0 +1,498 @@
+namespace mesh
+
+// MaxRects (BestShortSideFit) 2D texture atlas packer with configurable padding,
+// border extrusion, power-of-two `auto_pack`, and RGBA8 extruded blitting.
+
+/// Input sprite specification submitted to the `MaxRects` atlas packer.
+@derive(Copy, Eq)
+pub struct SpriteSpec {
+    /// Caller-assigned sprite identifier copied verbatim into the resulting `AtlasRect`.
+    pub id: u32,
+    /// Sprite content width in pixels (excluding extrusion and padding).
+    pub w: u32,
+    /// Sprite content height in pixels (excluding extrusion and padding).
+    pub h: u32,
+}
+
+/// Placed sprite rectangle inside a packed texture atlas.
+/// `(x, y, w, h)` identifies the inner content pixels; extruded borders extend `extrude` pixels outward.
+@derive(Copy)
+pub struct AtlasRect {
+    /// Caller-assigned sprite identifier matching `SpriteSpec.id`.
+    pub id: u32,
+    /// Inner sprite left coordinate in atlas pixels.
+    pub x: u32,
+    /// Inner sprite top coordinate in atlas pixels.
+    pub y: u32,
+    /// Inner sprite width in pixels.
+    pub w: u32,
+    /// Inner sprite height in pixels.
+    pub h: u32,
+    /// Normalized left UV coordinate (`x / atlas_w`).
+    pub u0: f32,
+    /// Normalized top UV coordinate (`y / atlas_h`).
+    pub v0: f32,
+    /// Normalized right UV coordinate (`(x + w) / atlas_w`).
+    pub u1: f32,
+    /// Normalized bottom UV coordinate (`(y + h) / atlas_h`).
+    pub v1: f32,
+}
+
+/// Completed batch atlas packing output.
+pub struct PackedAtlas {
+    /// Packed atlas width in pixels.
+    pub width: u32,
+    /// Packed atlas height in pixels.
+    pub height: u32,
+    /// Placed sprite rectangles (one entry per input `SpriteSpec`).
+    pub rects: Vec<AtlasRect>,
+}
+
+@derive(Copy, Eq)
+priv struct FreeRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Incremental `MaxRects` (BestShortSideFit) 2D rectangle bin packer.
+pub struct MaxRectsBin {
+    /// Outer atlas width in pixels.
+    pub width: u32,
+    /// Outer atlas height in pixels.
+    pub height: u32,
+    /// Empty gutter pixels reserved between adjacent extruded sprites.
+    pub padding: u32,
+    /// Border pixels extruded outward on all four sides of each sprite.
+    pub extrude: u32,
+    priv free_rects: Vec<FreeRect>,
+}
+
+priv fn u32_min(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn u32_max(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn next_pow2_u32(v: u32) -> u32 {
+    if v <= 1u32 {
+        return 1u32
+    }
+    let p: u64 = 1u64
+    let target: u64 = v.to_u64()
+    while p < target && p < 0x8000_0000u64 {
+        p = p << 1u64
+    }
+    if p < target {
+        0u32
+    } else {
+        p.to_u32()
+    }
+}
+
+priv fn rect_contains(outer: FreeRect, inner: FreeRect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+priv fn rect_intersects(a: FreeRect, b: FreeRect) -> bool {
+    a.x < b.x + b.w
+        && a.x + a.w > b.x
+        && a.y < b.y + b.h
+        && a.y + a.h > b.y
+}
+
+priv fn swap_remove_rect(mut list: Vec<FreeRect>, idx: u64) {
+    let _ = try { list.swap_remove(idx)? } catch { std.NotFound { .. } => FreeRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32 } }
+}
+
+/// Creates a new `MaxRectsBin` of `width x height` pixels with the given `padding` and `extrude`.
+/// Fails with `MeshError.InvalidInput` if `width` or `height` is zero or if `dim + padding` overflows `u32`.
+pub fn MaxRectsBin.new(width: u32, height: u32, padding: u32, extrude: u32) -> MaxRectsBin fails { MeshError } {
+    if width == 0u32 || height == 0u32 {
+        fail MeshError.InvalidInput
+    }
+    let bw: u64 = width.to_u64() + padding.to_u64()
+    let bh: u64 = height.to_u64() + padding.to_u64()
+    if bw > std.u32.MAX.to_u64() || bh > std.u32.MAX.to_u64() {
+        fail MeshError.InvalidInput
+    }
+    let free: Vec<FreeRect> = Vec.new<FreeRect>()
+    free.push(FreeRect { x: 0u32, y: 0u32, w: bw.to_u32(), h: bh.to_u32() })
+    MaxRectsBin {
+        width: width,
+        height: height,
+        padding: padding,
+        extrude: extrude,
+        free_rects: move free,
+    }
+}
+
+priv fn make_atlas_rect(bin_w: u32, bin_h: u32, id: u32, x: u32, y: u32, w: u32, h: u32) -> AtlasRect {
+    let inv_w: f32 = 1.0f32 / bin_w.to_f32()
+    let inv_h: f32 = 1.0f32 / bin_h.to_f32()
+    AtlasRect {
+        id: id,
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        u0: x.to_f32() * inv_w,
+        v0: y.to_f32() * inv_h,
+        u1: (x + w).to_f32() * inv_w,
+        v1: (y + h).to_f32() * inv_h,
+    }
+}
+
+/// Inserts a single sprite `(id, w, h)` using the BestShortSideFit heuristic, splitting and
+/// pruning intersecting free rectangles. Returns `.None` when the sprite does not fit.
+pub fn MaxRectsBin.insert(mut bin: MaxRectsBin, id: u32, w: u32, h: u32) -> Option<AtlasRect> {
+    if w == 0u32 || h == 0u32 {
+        return .Some(make_atlas_rect(bin.width, bin.height, id, 0u32, 0u32, w, h))
+    }
+    let ext2: u64 = bin.extrude.to_u64() * 2u64
+    let slot_w64: u64 = w.to_u64() + ext2 + bin.padding.to_u64()
+    let slot_h64: u64 = h.to_u64() + ext2 + bin.padding.to_u64()
+    let lim_w: u64 = bin.width.to_u64() + bin.padding.to_u64()
+    let lim_h: u64 = bin.height.to_u64() + bin.padding.to_u64()
+    if slot_w64 > lim_w || slot_h64 > lim_h {
+        return .None
+    }
+    let slot_w: u32 = slot_w64.to_u32()
+    let slot_h: u32 = slot_h64.to_u32()
+
+    let best_short: u32 = std.u32.MAX
+    let best_long: u32 = std.u32.MAX
+    let best_x: u32 = std.u32.MAX
+    let best_y: u32 = std.u32.MAX
+    let found: bool = false
+
+    let i: u64 = 0u64
+    while i < bin.free_rects.len() {
+        let f: FreeRect = bin.free_rects[i]
+        if f.w >= slot_w && f.h >= slot_h {
+            let rem_h: u32 = f.w - slot_w
+            let rem_v: u32 = f.h - slot_h
+            let short_s: u32 = u32_min(rem_h, rem_v)
+            let long_s: u32 = u32_max(rem_h, rem_v)
+            let better: bool = !found
+                || short_s < best_short
+                || (short_s == best_short && long_s < best_long)
+                || (short_s == best_short && long_s == best_long && f.y < best_y)
+                || (short_s == best_short && long_s == best_long && f.y == best_y && f.x < best_x)
+            if better {
+                best_short = short_s
+                best_long = long_s
+                best_x = f.x
+                best_y = f.y
+                found = true
+            }
+        }
+        i += 1u64
+    }
+
+    if !found {
+        return .None
+    }
+
+    let used: FreeRect = FreeRect { x: best_x, y: best_y, w: slot_w, h: slot_h }
+    let added: Vec<FreeRect> = Vec.new<FreeRect>()
+
+    // Split every intersecting free rectangle and collect candidate fragments in `added`.
+    let scan: u64 = 0u64
+    while scan < bin.free_rects.len() {
+        let f: FreeRect = bin.free_rects[scan]
+        if rect_intersects(f, used) {
+            if used.y > f.y {
+                added.push(FreeRect { x: f.x, y: f.y, w: f.w, h: used.y - f.y })
+            }
+            if used.y + used.h < f.y + f.h {
+                added.push(FreeRect {
+                    x: f.x,
+                    y: used.y + used.h,
+                    w: f.w,
+                    h: (f.y + f.h) - (used.y + used.h),
+                })
+            }
+            if used.x > f.x {
+                added.push(FreeRect { x: f.x, y: f.y, w: used.x - f.x, h: f.h })
+            }
+            if used.x + used.w < f.x + f.w {
+                added.push(FreeRect {
+                    x: used.x + used.w,
+                    y: f.y,
+                    w: (f.x + f.w) - (used.x + used.w),
+                    h: f.h,
+                })
+            }
+            swap_remove_rect(mut bin.free_rects, scan)
+        } else {
+            scan += 1u64
+        }
+    }
+
+    // Prune `added` against surviving free rects (no new fragment can strictly contain a survivor).
+    let ai: u64 = 0u64
+    while ai < added.len() {
+        let cand: FreeRect = added[ai]
+        let covered: bool = false
+        let fi: u64 = 0u64
+        while fi < bin.free_rects.len() {
+            if rect_contains(bin.free_rects[fi], cand) {
+                covered = true
+                break
+            }
+            fi += 1u64
+        }
+        if covered {
+            swap_remove_rect(mut added, ai)
+        } else {
+            ai += 1u64
+        }
+    }
+
+    // Prune `added` against itself to remove redundant fragments generated by different splits.
+    let p: u64 = 0u64
+    while p < added.len() {
+        let q: u64 = p + 1u64
+        let drop_p: bool = false
+        while q < added.len() {
+            if rect_contains(added[q], added[p]) {
+                drop_p = true
+                break
+            }
+            if rect_contains(added[p], added[q]) {
+                swap_remove_rect(mut added, q)
+            } else {
+                q += 1u64
+            }
+        }
+        if drop_p {
+            swap_remove_rect(mut added, p)
+        } else {
+            p += 1u64
+        }
+    }
+
+    let push_i: u64 = 0u64
+    while push_i < added.len() {
+        bin.free_rects.push(added[push_i])
+        push_i += 1u64
+    }
+
+    .Some(make_atlas_rect(bin.width, bin.height, id, best_x + bin.extrude, best_y + bin.extrude, w, h))
+}
+
+priv fn sort_sprites_desc(sprites: [SpriteSpec]) -> Vec<SpriteSpec> {
+    let sorted: Vec<SpriteSpec> = Vec.with_capacity<SpriteSpec>(sprites.len())
+    let i: u64 = 0u64
+    while i < sprites.len() {
+        sorted.push(sprites[i])
+        i += 1u64
+    }
+    std.slice.sort_by(mut sorted, |a: SpriteSpec, b: SpriteSpec| -> Ordering {
+        let ma: u32 = u32_max(a.w, a.h)
+        let mb: u32 = u32_max(b.w, b.h)
+        if ma > mb {
+            return Ordering.Less
+        }
+        if ma < mb {
+            return Ordering.Greater
+        }
+        let aa: u64 = a.w.to_u64() * a.h.to_u64()
+        let ab: u64 = b.w.to_u64() * b.h.to_u64()
+        if aa > ab {
+            return Ordering.Less
+        }
+        if aa < ab {
+            return Ordering.Greater
+        }
+        if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    sorted
+}
+
+priv fn try_pack_sorted(sorted: [SpriteSpec], width: u32, height: u32, padding: u32, extrude: u32) -> Option<PackedAtlas> fails { MeshError } {
+    let bin: MaxRectsBin = MaxRectsBin.new(width, height, padding, extrude)?
+    let rects: Vec<AtlasRect> = Vec.with_capacity<AtlasRect>(sorted.len())
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let sp: SpriteSpec = sorted[i]
+        match bin.insert(sp.id, sp.w, sp.h) {
+            .Some(r) => rects.push(r),
+            .None => return .None,
+        }
+        i += 1u64
+    }
+    .Some(PackedAtlas {
+        width: width,
+        height: height,
+        rects: move rects,
+    })
+}
+
+/// Packs `sprites` into a fixed `width x height` bin using `MaxRects` BestShortSideFit.
+/// Fails with `MeshError.AtlasOverflow` if all sprites cannot fit.
+pub fn pack_atlas(sprites: [SpriteSpec], width: u32, height: u32, padding: u32, extrude: u32) -> PackedAtlas fails { MeshError } {
+    if width == 0u32 || height == 0u32 {
+        fail MeshError.InvalidInput
+    }
+    let sorted: Vec<SpriteSpec> = sort_sprites_desc(sprites)
+    match try_pack_sorted(sorted.view_of(), width, height, padding, extrude)? {
+        .Some(atlas) => atlas,
+        .None => fail MeshError.AtlasOverflow,
+    }
+}
+
+/// Packs `sprites` into the smallest power-of-two bin `(width, height)` with both sides `<= max_dim`.
+/// Grows smoothly across power-of-two steps (`w <= h` doubles `w`, else doubles `h`).
+/// Fails with `MeshError.AtlasOverflow` if the sprites cannot fit inside `max_dim x max_dim`.
+pub fn auto_pack(sprites: [SpriteSpec], padding: u32, extrude: u32, max_dim: u32) -> PackedAtlas fails { MeshError } {
+    if max_dim == 0u32 {
+        fail MeshError.InvalidInput
+    }
+    if sprites.len() == 0u64 {
+        return PackedAtlas {
+            width: 1u32,
+            height: 1u32,
+            rects: Vec.new<AtlasRect>(),
+        }
+    }
+
+    let ext2: u64 = extrude.to_u64() * 2u64
+    let pad64: u64 = padding.to_u64()
+    let max64: u64 = max_dim.to_u64()
+    let req_w: u64 = 1u64
+    let req_h: u64 = 1u64
+    let total_area: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < sprites.len() {
+        let sp: SpriteSpec = sprites[i]
+        if sp.w > 0u32 && sp.h > 0u32 {
+            let ew: u64 = sp.w.to_u64() + ext2
+            let eh: u64 = sp.h.to_u64() + ext2
+            if ew > max64 || eh > max64 {
+                fail MeshError.AtlasOverflow
+            }
+            if ew > req_w { req_w = ew }
+            if eh > req_h { req_h = eh }
+            let sw: u64 = ew + pad64
+            let sh: u64 = eh + pad64
+            total_area += sw * sh
+        }
+        i += 1u64
+    }
+
+    let bw: u32 = next_pow2_u32(req_w.to_u32())
+    let bh: u32 = next_pow2_u32(req_h.to_u32())
+    if bw == 0u32 || bh == 0u32 || bw > max_dim || bh > max_dim {
+        fail MeshError.AtlasOverflow
+    }
+
+    // Advance initial power-of-two size until bin area can hold total slot area.
+    while (bw.to_u64() + pad64) * (bh.to_u64() + pad64) < total_area {
+        if bw <= bh && bw.to_u64() * 2u64 <= max64 {
+            bw *= 2u32
+        } else if bh.to_u64() * 2u64 <= max64 {
+            bh *= 2u32
+        } else if bw.to_u64() * 2u64 <= max64 {
+            bw *= 2u32
+        } else {
+            fail MeshError.AtlasOverflow
+        }
+    }
+
+    let sorted: Vec<SpriteSpec> = sort_sprites_desc(sprites)
+    while true {
+        match try_pack_sorted(sorted.view_of(), bw, bh, padding, extrude)? {
+            .Some(atlas) => return atlas,
+            .None => (),
+        }
+        if bw <= bh && bw.to_u64() * 2u64 <= max64 {
+            bw *= 2u32
+        } else if bh.to_u64() * 2u64 <= max64 {
+            bh *= 2u32
+        } else if bw.to_u64() * 2u64 <= max64 {
+            bw *= 2u32
+        } else {
+            fail MeshError.AtlasOverflow
+        }
+    }
+    fail MeshError.AtlasOverflow
+}
+
+priv fn clamp_sub_u64(v: u64, sub: u64, max_v: u64) -> u64 {
+    if v <= sub {
+        0u64
+    } else {
+        let d: u64 = v - sub
+        if d > max_v { max_v } else { d }
+    }
+}
+
+/// Blits a tightly packed row-major `RGBA8` sprite (`src`, `rect.w * rect.h * 4` bytes)
+/// into `dst` (`dst_w * dst_h * 4` bytes) at `(rect.x, rect.y)`, replicating edge and corner
+/// texels outward by `extrude` pixels on all four sides.
+pub fn blit_with_extrude_rgba8(
+    mut dst: [u8],
+    dst_w: u32,
+    dst_h: u32,
+    src: [u8],
+    rect: AtlasRect,
+    extrude: u32,
+) fails { MeshError } {
+    if rect.w == 0u32 || rect.h == 0u32 {
+        return
+    }
+    let dw: u64 = dst_w.to_u64()
+    let dh: u64 = dst_h.to_u64()
+    let sw: u64 = rect.w.to_u64()
+    let sh: u64 = rect.h.to_u64()
+    let rx: u64 = rect.x.to_u64()
+    let ry: u64 = rect.y.to_u64()
+    let ext: u64 = extrude.to_u64()
+
+    if dw == 0u64 || dh == 0u64 {
+        fail MeshError.InvalidInput
+    }
+    if dst.len() < dw * dh * 4u64 || src.len() < sw * sh * 4u64 {
+        fail MeshError.InvalidInput
+    }
+    if rx < ext || ry < ext || rx + sw + ext > dw || ry + sh + ext > dh {
+        fail MeshError.InvalidInput
+    }
+
+    let x0: u64 = rx - ext
+    let y0: u64 = ry - ext
+    let span_w: u64 = sw + ext * 2u64
+    let span_h: u64 = sh + ext * 2u64
+
+    let dy: u64 = 0u64
+    while dy < span_h {
+        let sy: u64 = clamp_sub_u64(dy, ext, sh - 1u64)
+        let dx: u64 = 0u64
+        while dx < span_w {
+            let sx: u64 = clamp_sub_u64(dx, ext, sw - 1u64)
+            let si: u64 = (sy * sw + sx) * 4u64
+            let di: u64 = ((y0 + dy) * dw + (x0 + dx)) * 4u64
+            dst[di] = src[si]
+            dst[di + 1u64] = src[si + 1u64]
+            dst[di + 2u64] = src[si + 2u64]
+            dst[di + 3u64] = src[si + 3u64]
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+}
