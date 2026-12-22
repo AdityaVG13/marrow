@@ -104,10 +104,10 @@ public final class ProxyEntityFactory {
     /** Last reserved 1.7.10 {@code Enchantment} registry array slot for Marrow (inclusive). */
     public static final int ENCHANT_17_MAX_SLOT = 255;
 
-    /** Default {@code KnownPack} namespace for Marrow's virtual pack. */
-    public static final String KNOWN_PACK_NAMESPACE = "marrow";
-    /** Default {@code KnownPack} identifier for Marrow's virtual pack. */
-    public static final String KNOWN_PACK_ID = "virtual";
+    /** Default {@code KnownPack} namespace for Marrow's virtual pack ({@code isVanilla()} requires {@code "minecraft"}). */
+    public static final String KNOWN_PACK_NAMESPACE = "minecraft";
+    /** Default {@code KnownPack} identifier for Marrow's virtual pack (distinct from {@code "core"}). */
+    public static final String KNOWN_PACK_ID = "marrow_virtual";
     /** Default {@code KnownPack} version for Marrow's virtual pack. */
     public static final String KNOWN_PACK_VERSION = "1.0";
 
@@ -262,6 +262,8 @@ public final class ProxyEntityFactory {
     private static final String LEGACY_DEFAULT_ATTRIBUTES_OWNER =
             ProxyEntityFactory.class.getName().replace('.', '/');
     private static final String MOJANG_MAPPED_REGISTRY = "net/minecraft/core/MappedRegistry";
+    private static final String MOJANG_SHARED_CONSTANTS = "net/minecraft/SharedConstants";
+    private static final String FIELD_CHECK_DATA_FIXER_SCHEMA = "CHECK_DATA_FIXER_SCHEMA";
     private static final String METHOD_WRAP_DEFAULT_ATTRIBUTES = "wrapDefaultAttributes";
     private static final String DESC_WRAP_DEFAULT_ATTRIBUTES = "(Ljava/util/Map;)Ljava/util/Map;";
     private static final MarrowBridge.DefaultAttributesWrapper DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER =
@@ -290,6 +292,7 @@ public final class ProxyEntityFactory {
     private static final RegisteredEnchantment[] EMPTY_ENCHANTMENTS = new RegisteredEnchantment[0];
 
     private static final Object STATE_LOCK = new Object();
+    private static final Object DATA_FIXER_CHECK_LOCK = new Object();
     private static final Map<String, RegisteredEntity> REGISTERED_ENTITIES_BY_ID =
             new LinkedHashMap<String, RegisteredEntity>();
     private static final Map<Object, EntityDef> REGISTERED_ENTITIES_BY_TYPE =
@@ -1167,9 +1170,10 @@ public final class ProxyEntityFactory {
     }
 
     /**
-     * Returns {@code Optional.of(new KnownPack("marrow", "virtual", "1.0"))} so Minecraft's
-     * {@code RegistryDataLoader} assigns {@code Lifecycle.stable()} instead of
-     * {@code Lifecycle.experimental()}, or {@link Optional#empty()} if {@code KnownPack} is absent.
+     * Returns {@code Optional.of(new KnownPack("minecraft", "marrow_virtual", "1.0"))} so
+     * {@code KnownPack.isVanilla()} returns {@code true} and Minecraft's {@code RegistryDataLoader}
+     * assigns {@code Lifecycle.stable()} instead of {@code Lifecycle.experimental()}, or
+     * {@link Optional#empty()} if {@code KnownPack} is absent.
      */
     public static Optional<Object> createKnownPack(SymbolTable symbols, ClassLoader loader) {
         return createKnownPack(symbols, loader, KNOWN_PACK_NAMESPACE, KNOWN_PACK_ID, KNOWN_PACK_VERSION);
@@ -1390,6 +1394,7 @@ public final class ProxyEntityFactory {
             AttributeHolders attrHolders = (!deferAttributes && mAttrAdd != null)
                     ? resolveAttributeHolders(sym, effectiveLoader)
                     : AttributeHolders.EMPTY;
+            Field checkDataFixerField = resolveDataFixerCheckField(sym, effectiveLoader);
 
             List<PendingEntity> pending = new ArrayList<PendingEntity>(defs.size());
             Map<Object, Object> pendingAttrs = new LinkedHashMap<Object, Object>(defs.size());
@@ -1446,7 +1451,8 @@ public final class ProxyEntityFactory {
                         recordDiag("REG_ENT_KEY_NULL", "Skipping entity " + normId + ": ResourceKey.create returned null", null);
                         continue;
                     }
-                    Object built = is26 ? mBuild.invoke(builder, resKey) : mBuild.invoke(builder, normId);
+                    Object built = invokeEntityBuilderBuild(
+                            mBuild, builder, is26 ? resKey : normId, checkDataFixerField);
                     if (built == null) {
                         recordDiag("REG_ENT_BUILD_NULL", "Skipping entity " + normId + ": Builder.build returned null", null);
                         continue;
@@ -5778,6 +5784,63 @@ public final class ProxyEntityFactory {
             return Class.forName(mapped.replace('/', '.'), false, loader);
         } catch (ClassNotFoundException | LinkageError e) {
             return null;
+        }
+    }
+
+    private static Field resolveDataFixerCheckField(SymbolTable sym, ClassLoader loader) {
+        Class<?> sharedCls = resolveOptionalClass(sym, loader, MOJANG_SHARED_CONSTANTS);
+        if (sharedCls == null) {
+            return null;
+        }
+        Field field = resolveOptionalStaticField(
+                sym, sharedCls, MOJANG_SHARED_CONSTANTS, FIELD_CHECK_DATA_FIXER_SCHEMA);
+        if (field == null
+                || field.getType() != boolean.class
+                || Modifier.isFinal(field.getModifiers())) {
+            return null;
+        }
+        try {
+            ensureAccessible(field, field.getModifiers(), field.getDeclaringClass());
+            return field;
+        } catch (RuntimeException e) {
+            recordDiag("REG_ENT_DATA_FIXER_FLAG_FAIL",
+                    "Failed accessing SharedConstants.CHECK_DATA_FIXER_SCHEMA", e);
+            return null;
+        }
+    }
+
+    private static Object invokeEntityBuilderBuild(
+            Method mBuild, Object builder, Object arg, Field checkDataFixerField)
+            throws InvocationTargetException, IllegalAccessException {
+        if (checkDataFixerField == null) {
+            return mBuild.invoke(builder, arg);
+        }
+        synchronized (DATA_FIXER_CHECK_LOCK) {
+            boolean previous;
+            boolean changed = false;
+            try {
+                previous = checkDataFixerField.getBoolean(null);
+                if (previous) {
+                    checkDataFixerField.setBoolean(null, false);
+                    changed = true;
+                }
+            } catch (IllegalAccessException | RuntimeException | LinkageError e) {
+                recordDiag("REG_ENT_DATA_FIXER_FLAG_FAIL",
+                        "Failed toggling SharedConstants.CHECK_DATA_FIXER_SCHEMA", e);
+                return mBuild.invoke(builder, arg);
+            }
+            try {
+                return mBuild.invoke(builder, arg);
+            } finally {
+                if (changed) {
+                    try {
+                        checkDataFixerField.setBoolean(null, previous);
+                    } catch (IllegalAccessException | RuntimeException e) {
+                        recordDiag("REG_ENT_DATA_FIXER_FLAG_FAIL",
+                                "Failed restoring SharedConstants.CHECK_DATA_FIXER_SCHEMA", e);
+                    }
+                }
+            }
         }
     }
 

@@ -249,6 +249,10 @@ public final class ProxyEntityFactoryTest {
             this.id = id;
             this.version = version;
         }
+
+        public boolean isVanilla() {
+            return "minecraft".equals(namespace);
+        }
     }
 
     public static final class ThrowingKnownPack {
@@ -571,6 +575,7 @@ public final class ProxyEntityFactoryTest {
     }
 
     public static final class FakeEntityBuilder {
+        static volatile Runnable onBuild;
         private final FakeEntityFactory factory;
         private final FakeMobCategory category;
         private float width;
@@ -596,14 +601,53 @@ public final class ProxyEntityFactoryTest {
         public FakeEntityBuilder makeFireImmune() { this.fireImmune = true; return this; }
 
         public FakeBuiltEntityType buildStr(String id) {
+            Runnable hook = onBuild;
+            if (hook != null) {
+                hook.run();
+            }
             return new FakeBuiltEntityType(
                     factory, category, width, height, eyeHeight, trackingRange, updateInterval, fireImmune, id);
         }
 
         public FakeBuiltEntityType buildKey(FakeResKey key) {
+            Runnable hook = onBuild;
+            if (hook != null) {
+                hook.run();
+            }
             return new FakeBuiltEntityType(
                     factory, category, width, height, eyeHeight, trackingRange, updateInterval, fireImmune, key);
         }
+    }
+
+    public static final class FakeSharedConstantsMutable {
+        public static volatile boolean aU = true;
+        public static volatile boolean CHECK_DATA_FIXER_SCHEMA = true;
+    }
+
+    public static final class FakeSharedConstantsFinal {
+        public static final boolean CHECK_DATA_FIXER_SCHEMA = Boolean.TRUE.booleanValue();
+    }
+
+    public static final class FakeSharedConstantsWrongType {
+        public static volatile Boolean CHECK_DATA_FIXER_SCHEMA = Boolean.TRUE;
+    }
+
+    public static final class FakeSharedConstantsInstance {
+        public boolean CHECK_DATA_FIXER_SCHEMA = true;
+    }
+
+    public static final class FakeSharedConstantsPrivate {
+        private static volatile boolean hiddenFlag = true;
+
+        static boolean read() { return hiddenFlag; }
+
+        static void write(boolean value) { hiddenFlag = value; }
+    }
+
+    private static final class SentinelBuildError extends Error {
+        private static final long serialVersionUID = 1L;
+
+        SentinelBuildError(String message) { super(message); }
     }
 
     public static final class FakeBuiltInRegistries {
@@ -1049,6 +1093,7 @@ public final class ProxyEntityFactoryTest {
         testValueRecordsAndHelpers();
         testEnclosingRendererProviderDiscovery();
         testRegisterEntitiesModern121And26();
+        testEntityBuildDataFixerSchemaGuard();
         testRegisterEntitiesFinalSuppliers(verifier);
         testDefaultAttributesIsolatedLoaderViaBridge(verifier);
         testStockAgentAutoInstallsDefaultAttributesTransformer();
@@ -1308,9 +1353,20 @@ public final class ProxyEntityFactoryTest {
         Optional<Object> kpOpt = ProxyEntityFactory.createKnownPack(sym21, cl);
         check(kpOpt.isPresent(), "createKnownPack returns present Optional");
         FakeKnownPack kp = (FakeKnownPack) kpOpt.get();
-        eq("marrow", kp.namespace, "KnownPack namespace");
-        eq("virtual", kp.id, "KnownPack id");
+        eq("minecraft", ProxyEntityFactory.KNOWN_PACK_NAMESPACE, "KNOWN_PACK_NAMESPACE constant");
+        eq("marrow_virtual", ProxyEntityFactory.KNOWN_PACK_ID, "KNOWN_PACK_ID constant");
+        eq("1.0", ProxyEntityFactory.KNOWN_PACK_VERSION, "KNOWN_PACK_VERSION constant");
+        eq("minecraft", kp.namespace, "KnownPack namespace");
+        eq("marrow_virtual", kp.id, "KnownPack id");
         eq("1.0", kp.version, "KnownPack version");
+        check(kp.isVanilla(), "default KnownPack satisfies isVanilla()");
+
+        Optional<Object> customOpt = ProxyEntityFactory.createKnownPack(sym21, cl, "marrow", "custom", "2.0");
+        check(customOpt.isPresent(), "explicit createKnownPack returns present Optional");
+        FakeKnownPack customKp = (FakeKnownPack) customOpt.get();
+        eq("marrow", customKp.namespace, "explicit KnownPack namespace");
+        eq("custom", customKp.id, "explicit KnownPack id");
+        eq("2.0", customKp.version, "explicit KnownPack version");
 
         // Unmapped KnownPack (1.7.10) returns Optional.empty()
         SymbolTable sym17 = buildLegacy17Symbols();
@@ -1832,6 +1888,13 @@ public final class ProxyEntityFactoryTest {
     private static SymbolTable buildRegModernSymbols(
             int mcCode, Class<?> defaultAttrsCls, String suppliersFieldName,
             boolean includeAttributesFields, boolean includeRegistriesField) throws IOException {
+        return SymbolTable.parse(buildMvmap(mcCode, buildRegModernEntries(
+                mcCode, defaultAttrsCls, suppliersFieldName, includeAttributesFields, includeRegistriesField)));
+    }
+
+    private static List<RawEntry> buildRegModernEntries(
+            int mcCode, Class<?> defaultAttrsCls, String suppliersFieldName,
+            boolean includeAttributesFields, boolean includeRegistriesField) {
         boolean is26 = (mcCode == MC_26_1_2);
         String idMojang = is26 ? ProxyEntityFactory.MOJANG_IDENTIFIER : ProxyEntityFactory.MOJANG_RESOURCE_LOCATION;
         List<RawEntry> e = new ArrayList<RawEntry>();
@@ -1911,7 +1974,288 @@ public final class ProxyEntityFactoryTest {
                 "(I)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withInterval", "");
         addMethod(e, ProxyEntityFactory.MOJANG_MOB, "createMobAttributes",
                 "()L" + ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";", "makeAttrs", "");
+        return e;
+    }
+
+    private static SymbolTable buildRegModernSymbolsWithSharedConstants(
+            int mcCode, String sharedClsInternal, String flagFieldName) throws IOException {
+        List<RawEntry> e = buildRegModernEntries(
+                mcCode, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, false);
+        if (sharedClsInternal != null) {
+            addClass(e, "net/minecraft/SharedConstants", sharedClsInternal);
+            if (flagFieldName != null) {
+                addField(e, "net/minecraft/SharedConstants", "CHECK_DATA_FIXER_SCHEMA", flagFieldName, "Z");
+            }
+        }
         return SymbolTable.parse(buildMvmap(mcCode, e));
+    }
+
+    private static EntityDef sampleEntityDef(int defId, String id) {
+        return new EntityDef(
+                defId, id, Xxh64.hash(id), 0, 17,
+                0.5f, 0.75f, 0.4f, 16.0f, 0.35f, 3.0f, 2.0f,
+                48, 2, ProxyEntityFactory.SPAWN_CREATURE, 0, 1);
+    }
+
+    private static void resetDataFixerTestState() {
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+        FakeDefaultAttributesMutable.SUPPLIERS.clear();
+        FakeEntityBuilder.onBuild = null;
+        FakeSharedConstantsMutable.aU = true;
+        FakeSharedConstantsMutable.CHECK_DATA_FIXER_SCHEMA = true;
+        FakeSharedConstantsWrongType.CHECK_DATA_FIXER_SCHEMA = Boolean.TRUE;
+        FakeSharedConstantsPrivate.write(true);
+    }
+
+    private static void testEntityBuildDataFixerSchemaGuard() throws Exception {
+        final ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        try {
+            // 1.21.1: obfuscated mutable static boolean toggled false during build(String) and restored.
+            resetDataFixerTestState();
+            final SymbolTable sym21 = buildRegModernSymbolsWithSharedConstants(
+                    MC_1_21_1, internalName(FakeSharedConstantsMutable.class), "aU");
+            final AtomicReference<Boolean> observed = new AtomicReference<Boolean>();
+            final AtomicInteger buildCalls = new AtomicInteger();
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    buildCalls.incrementAndGet();
+                    observed.set(Boolean.valueOf(FakeSharedConstantsMutable.aU));
+                }
+            };
+            RegisteredEntity[] reg21 = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(101, "ember:cinder_wisp")));
+            eq(1, reg21.length, "1.21.1 data fixer guard registers entity");
+            eq(1, buildCalls.get(), "1.21.1 build hook invoked once");
+            eq(Boolean.FALSE, observed.get(), "1.21.1 CHECK_DATA_FIXER_SCHEMA is false inside build");
+            check(FakeSharedConstantsMutable.aU, "1.21.1 CHECK_DATA_FIXER_SCHEMA restored to true");
+            check(!hasDiag("REG_ENT_DATA_FIXER_FLAG_FAIL"), "1.21.1 data fixer guard emits no failure diag");
+
+            // 26.1.2: identity mutable static boolean toggled false during build(ResourceKey) and restored.
+            resetDataFixerTestState();
+            SymbolTable sym26 = buildRegModernSymbolsWithSharedConstants(
+                    MC_26_1_2, internalName(FakeSharedConstantsMutable.class), "CHECK_DATA_FIXER_SCHEMA");
+            observed.set(null);
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    observed.set(Boolean.valueOf(FakeSharedConstantsMutable.CHECK_DATA_FIXER_SCHEMA));
+                }
+            };
+            RegisteredEntity[] reg26 = ProxyEntityFactory.registerEntitiesModern(
+                    MC_26_1_2, sym26, cl, Collections.singletonList(sampleEntityDef(102, "mekanism:robit")));
+            eq(1, reg26.length, "26.1.2 data fixer guard registers entity");
+            eq(Boolean.FALSE, observed.get(), "26.1.2 CHECK_DATA_FIXER_SCHEMA is false inside build");
+            check(FakeSharedConstantsMutable.CHECK_DATA_FIXER_SCHEMA, "26.1.2 CHECK_DATA_FIXER_SCHEMA restored to true");
+            check(!hasDiag("REG_ENT_DATA_FIXER_FLAG_FAIL"), "26.1.2 data fixer guard emits no failure diag");
+
+            // Already false stays false (not flipped back to true).
+            resetDataFixerTestState();
+            FakeSharedConstantsMutable.aU = false;
+            observed.set(null);
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    observed.set(Boolean.valueOf(FakeSharedConstantsMutable.aU));
+                }
+            };
+            RegisteredEntity[] regAlreadyFalse = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(103, "ember:ash_koi")));
+            eq(1, regAlreadyFalse.length, "already-false flag still registers entity");
+            eq(Boolean.FALSE, observed.get(), "already-false flag remains false inside build");
+            check(!FakeSharedConstantsMutable.aU, "already-false flag stays false after build");
+
+            // RuntimeException from build restores flag in finally and skips only the failing entity.
+            resetDataFixerTestState();
+            observed.set(null);
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    observed.set(Boolean.valueOf(FakeSharedConstantsMutable.aU));
+                    throw new IllegalStateException("synthetic build failure");
+                }
+            };
+            RegisteredEntity[] regFail = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(104, "ember:broken_mob")));
+            eq(0, regFail.length, "throwing build yields 0 registered entities");
+            eq(Boolean.FALSE, observed.get(), "flag was false before throwing build");
+            check(FakeSharedConstantsMutable.aU, "flag restored to true after RuntimeException in build");
+            check(hasDiag("REG_ENT_INVOKE_FAIL"), "throwing build records REG_ENT_INVOKE_FAIL");
+
+            // Error from build restores flag in finally and propagates out.
+            resetDataFixerTestState();
+            observed.set(null);
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    observed.set(Boolean.valueOf(FakeSharedConstantsMutable.aU));
+                    throw new SentinelBuildError("synthetic build error");
+                }
+            };
+            boolean caughtSentinel = false;
+            try {
+                ProxyEntityFactory.registerEntitiesModern(
+                        MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(105, "ember:error_mob")));
+            } catch (SentinelBuildError expected) {
+                caughtSentinel = true;
+            }
+            check(caughtSentinel, "Error from build propagates out");
+            eq(Boolean.FALSE, observed.get(), "flag was false before Error in build");
+            check(FakeSharedConstantsMutable.aU, "flag restored to true after Error in build");
+
+            // Private non-final static boolean field is toggled and restored via ensureAccessible.
+            resetDataFixerTestState();
+            SymbolTable symPrivate = buildRegModernSymbolsWithSharedConstants(
+                    MC_1_21_1, internalName(FakeSharedConstantsPrivate.class), "hiddenFlag");
+            observed.set(null);
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    observed.set(Boolean.valueOf(FakeSharedConstantsPrivate.read()));
+                }
+            };
+            RegisteredEntity[] regPriv = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symPrivate, cl, Collections.singletonList(sampleEntityDef(106, "ember:priv_mob")));
+            eq(1, regPriv.length, "private flag registers entity");
+            eq(Boolean.FALSE, observed.get(), "private flag is false inside build");
+            check(FakeSharedConstantsPrivate.read(), "private flag restored to true");
+
+            // Re-entrant registration keeps flag false until outermost build exits.
+            resetDataFixerTestState();
+            final AtomicBoolean innerRan = new AtomicBoolean();
+            final AtomicReference<Boolean> afterInner = new AtomicReference<Boolean>();
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    if (innerRan.compareAndSet(false, true)) {
+                        check(!FakeSharedConstantsMutable.aU, "outer build sees false before re-entrant call");
+                        ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(107, "ember:inner_mob")));
+                        afterInner.set(Boolean.valueOf(FakeSharedConstantsMutable.aU));
+                    } else {
+                        check(!FakeSharedConstantsMutable.aU, "inner re-entrant build sees false");
+                    }
+                }
+            };
+            RegisteredEntity[] regOuter = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(108, "ember:outer_mob")));
+            eq(1, regOuter.length, "outer re-entrant build registers entity");
+            eq(Boolean.FALSE, afterInner.get(), "flag remains false until outermost build completes");
+            check(FakeSharedConstantsMutable.aU, "flag restored to true after outermost build completes");
+
+            // Absent, unmapped, final, wrong-type, and instance fields fail cleanly as no-ops.
+            String[][] noopCases = new String[][] {
+                { "unmapped class", null, null },
+                { "missing class", "com/marrow/does/NotExistSharedConstants", "aU" },
+                { "unmapped field", internalName(FakeSharedConstantsMutable.class), null },
+                { "missing field", internalName(FakeSharedConstantsMutable.class), "doesNotExist" },
+                { "final field", internalName(FakeSharedConstantsFinal.class), "CHECK_DATA_FIXER_SCHEMA" },
+                { "boxed Boolean field", internalName(FakeSharedConstantsWrongType.class), "CHECK_DATA_FIXER_SCHEMA" },
+                { "instance field", internalName(FakeSharedConstantsInstance.class), "CHECK_DATA_FIXER_SCHEMA" },
+            };
+            for (int i = 0; i < noopCases.length; i++) {
+                String label = noopCases[i][0];
+                resetDataFixerTestState();
+                SymbolTable symNoop = buildRegModernSymbolsWithSharedConstants(
+                        MC_1_21_1, noopCases[i][1], noopCases[i][2]);
+                RegisteredEntity[] regNoop = ProxyEntityFactory.registerEntitiesModern(
+                        MC_1_21_1, symNoop, cl, Collections.singletonList(sampleEntityDef(110 + i, "ember:noop_" + i)));
+                eq(1, regNoop.length, "data fixer no-op (" + label + ") registers entity");
+                check(FakeSharedConstantsMutable.aU, "data fixer no-op (" + label + ") leaves mutable flag unchanged");
+                check(!hasDiag("REG_ENT_DATA_FIXER_FLAG_FAIL"),
+                        "data fixer no-op (" + label + ") records no failure diag");
+            }
+
+            // Concurrent builds serialize on the dedicated lock without blocking STATE_LOCK readers.
+            resetDataFixerTestState();
+            final CountDownLatch t1Entered = new CountDownLatch(1);
+            final CountDownLatch releaseT1 = new CountDownLatch(1);
+            final CountDownLatch t2Started = new CountDownLatch(1);
+            final AtomicInteger activeInBuild = new AtomicInteger();
+            final AtomicInteger maxConcurrent = new AtomicInteger();
+            final AtomicBoolean sawTrueInBuild = new AtomicBoolean();
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            FakeEntityBuilder.onBuild = new Runnable() {
+                @Override
+                public void run() {
+                    int now = activeInBuild.incrementAndGet();
+                    int prevMax = maxConcurrent.get();
+                    while (now > prevMax && !maxConcurrent.compareAndSet(prevMax, now)) {
+                        prevMax = maxConcurrent.get();
+                    }
+                    if (FakeSharedConstantsMutable.aU) {
+                        sawTrueInBuild.set(true);
+                    }
+                    try {
+                        if (t1Entered.getCount() > 0L) {
+                            t1Entered.countDown();
+                            if (!releaseT1.await(5L, TimeUnit.SECONDS)) {
+                                throw new AssertionError("timed out waiting to release t1");
+                            }
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(ie);
+                    } finally {
+                        activeInBuild.decrementAndGet();
+                    }
+                }
+            };
+            Thread t1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(130, "ember:conc_1")));
+                    } catch (Throwable t) {
+                        workerErr.compareAndSet(null, t);
+                    }
+                }
+            }, "pef-datafixer-t1");
+            Thread t2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        t2Started.countDown();
+                        ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, sym21, cl, Collections.singletonList(sampleEntityDef(131, "ember:conc_2")));
+                    } catch (Throwable t) {
+                        workerErr.compareAndSet(null, t);
+                    }
+                }
+            }, "pef-datafixer-t2");
+            t1.setDaemon(true);
+            t2.setDaemon(true);
+            t1.start();
+            try {
+                check(t1Entered.await(5L, TimeUnit.SECONDS), "t1 entered EntityType.Builder.build");
+                check(!FakeSharedConstantsMutable.aU, "flag is false while t1 is inside build");
+                eq(0, ProxyEntityFactory.registeredEntities().length,
+                        "STATE_LOCK reader stays unblocked while t1 holds data fixer guard lock");
+                t2.start();
+                check(t2Started.await(5L, TimeUnit.SECONDS), "t2 started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                while (t2.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                check(t2.getState() == Thread.State.BLOCKED, "t2 blocks on guard lock while t1 is inside build");
+                eq(1, activeInBuild.get(), "only one thread active inside build while t2 is blocked");
+            } finally {
+                releaseT1.countDown();
+            }
+            t1.join(5000L);
+            t2.join(5000L);
+            check(!t1.isAlive() && !t2.isAlive(), "concurrent builder threads exited cleanly");
+            if (workerErr.get() != null) {
+                throw new AssertionError("concurrent builder thread failed", workerErr.get());
+            }
+            eq(1, maxConcurrent.get(), "concurrent builds never overlapped");
+            check(!sawTrueInBuild.get(), "neither concurrent build ever observed flag true");
+            check(FakeSharedConstantsMutable.aU, "flag restored to true after both concurrent builds");
+        } finally {
+            resetDataFixerTestState();
+        }
     }
 
     private static void testRegisterEntitiesModern121And26() throws Exception {
