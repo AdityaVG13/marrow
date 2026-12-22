@@ -1032,3 +1032,645 @@ test "rs_live_hooks_world_pool_all_families_swap_remove_and_wrench" {
     assert world_pool.SidePortTable.len(st.world.nodes.ports) == 39u32
     assert world_pool.WorldPool.is_alive(st.world.nodes.spatial, h_last)
 }
+
+priv fn rlh_t_sim_new(vw: i32, vh: i32) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = vw
+        s.viewport_h = vh
+    })
+    sim
+}
+
+priv fn rlh_t_sim_check_sharp_v2(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    want_panel: marrow.Rect,
+) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        if s.surfaces.len() + s.glyphs.len() + s.tree.len() == 0u64 {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
+            if style.radius_px != 0u8
+                || !rlh_t_is_whole_px(r.x)
+                || !rlh_t_is_whole_px(r.y)
+                || !rlh_t_is_whole_px(r.w)
+                || !rlh_t_is_whole_px(r.h)
+            {
+                return false
+            }
+            i += 1u64
+        }
+        let has_panel: bool = false
+        let ei: u64 = 0u64
+        while ei < s.exclusions.len() {
+            let (id, r): (str, marrow.Rect) = s.exclusions[ei]
+            if id == "refinedstorage.panel" {
+                if std.f32.abs(r.x - want_panel.x) > 0.01f32
+                    || std.f32.abs(r.y - want_panel.y) > 0.01f32
+                    || std.f32.abs(r.w - want_panel.w) > 0.01f32
+                    || std.f32.abs(r.h - want_panel.h) > 0.01f32
+                {
+                    return false
+                }
+                has_panel = true
+            }
+            ei += 1u64
+        }
+        has_panel && s.current_layer == marrow.UiLayer.Base && s.clip_stack.len() == 0u64
+    })
+}
+
+priv fn rlh_t_render_sdk_one_theme(mut st: RsLiveState, dark: bool, expected_full_id: u32) {
+    let (ew, eh): (u16, u16) = rs_screen_panel_size(st)
+    assert ew > 0u16 && eh > 0u16
+    st.dark = dark
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    let res: RsActiveSdkRenderResult = provide { marrow.SimHostV2(sim) } {
+        render_active_rs_screen_sdk(mut st)
+    }
+    let sharp: bool = rlh_t_sim_check_sharp_v2(sim, res.panel_rect)
+    marrow.sim_close(move sim)
+    assert res.rendered
+    assert res.screen_id == expected_full_id
+    assert res.panel_rect.w == ew.to_f32() && res.panel_rect.h == eh.to_f32()
+    assert sharp
+}
+
+priv fn rlh_t_render_sdk_both_themes(mut st: RsLiveState, expected_full_id: u32) {
+    rlh_t_render_sdk_one_theme(mut st, false, expected_full_id)
+    rlh_t_render_sdk_one_theme(mut st, true, expected_full_id)
+    st.dark = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rlh_t_screen_id_lookup_budget(st: RsLiveState) -> u64 {
+    let acc: u64 = rs_active_screen_full_id(st).to_u64()
+    let id: u16 = 0u16
+    while id <= 25u16 {
+        if rs_screen_from_id(id) is .Some(scr) {
+            acc += rs_screen_id(scr).to_u64()
+        }
+        id += 1u16
+    }
+    let (w, h): (u16, u16) = rs_screen_panel_size(st)
+    acc + w.to_u64() + h.to_u64()
+}
+
+test "rs_wire_all_19_screen_variants_ids_and_panel_sizes" {
+    let all: [RsActiveScreen; 19] = [
+        RsActiveScreen.None,
+        RsActiveScreen.Grid,
+        RsActiveScreen.Drive,
+        RsActiveScreen.Io,
+        RsActiveScreen.Monitor,
+        RsActiveScreen.Controller,
+        RsActiveScreen.Security,
+        RsActiveScreen.DiskInterface,
+        RsActiveScreen.StorageMonitor,
+        RsActiveScreen.Detector,
+        RsActiveScreen.Relay,
+        RsActiveScreen.Constructor,
+        RsActiveScreen.Destructor,
+        RsActiveScreen.ExternalStorage,
+        RsActiveScreen.Crafter,
+        RsActiveScreen.AutocrafterManager,
+        RsActiveScreen.WirelessTransmitter,
+        RsActiveScreen.NetworkTransmitter,
+        RsActiveScreen.PortableGrid,
+    ]
+    let i: u64 = 0u64
+    while i < 19u64 {
+        let sid: u16 = rs_screen_id(all[i])
+        assert rs_screen_from_id(sid) == .Some(all[i])
+        let j: u64 = i + 1u64
+        while j < 19u64 {
+            assert sid != rs_screen_id(all[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert rs_screen_from_id(21u16).is_none()
+    assert rs_screen_from_id(999u16).is_none()
+
+    let st: RsLiveState = RsLiveState.new()
+    assert rlh_t_screen_id_lookup_budget(st) > 0u64
+    assert !rs_has_active_container_session(st)
+    assert rs_active_container_slot_count(st) == 0u64
+    assert rs_active_sync_schema_hash(st) == 0u64
+
+    // Closed screen emits zero surfaces on SimHostV2.
+    let sim0: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim0)
+    provide { marrow.SimHostV2(sim0) } {
+        let r0: RsActiveSdkRenderResult = render_active_rs_screen_sdk(mut st)
+        assert !r0.rendered && r0.screen_id == 0u32
+    }
+    let surf0: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim0, |mut s: marrow.SimState| -> u64 {
+        s.surfaces.len()
+    })
+    assert surf0 == 0u64
+
+    // Verify canonical ComponentInternTable works without retired MetaStore.
+    assert component.ComponentInternTable.is_empty(st.components)
+}
+
+test "rs_wire_all_20_screens_open_render_click_reach_evict_and_28_families" {
+    let st: RsLiveState = RsLiveState.new()
+    // Seed a creative controller (powered network), a 1k disk with iron, an autocraft task,
+    // and one item in player inventory so every screen can execute a real click.
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 60i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let disk: storage.StorageDisk = storage.StorageDisk.new(1u64, 1u64, storage.KIND_MASK_ITEM, storage.DISK_ITEM_1K)
+    let _: u32 = storage.StorageNetwork.mount_disk(mut st.world.storage, move disk)
+    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, iron, 128i64, false)
+    let _: i64 = resource.Inventory.insert(mut st.player_inv, iron, 16i64, false)
+    // Add one dummy autocraft task so Monitor click can select/cancel.
+    let log_k: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_LOG, 0u32)
+    let plank_k: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_PLANK, 0u32)
+    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, log_k, 16i64, false)
+    let c_nid: u32 = RsNodePool.add_crafter(mut st.world.nodes, 0i32, 0i32, 60i32, 2i32, RS_COLOR_LIGHT_BLUE)
+    assert encode_pattern_to_crafter(
+        mut st.world,
+        c_nid,
+        0u64,
+        1u32,
+        PatternMode.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        "oak planks",
+    )
+    let plan: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, plank_k, 4i64, 0u32)
+    assert plan.ok
+    assert RsWorld.start_autocraft(mut st.world, plan).is_some()
+    step_rs_server_tick(mut st)
+    assert st.world.network_active
+
+    // All 20 canonical interactive screens (10 core + 10 device) placed at distinct coordinates.
+    let blk_ids: [u32; 20] = [
+        RS_GRID,
+        RS_CRAFTING_GRID,
+        RS_PATTERN_GRID,
+        RS_DISK_DRIVE,
+        RS_IMPORTER,
+        RS_AUTOCRAFTING_MONITOR,
+        RS_CONTROLLER,
+        RS_SECURITY_MANAGER,
+        RS_DISK_INTERFACE,
+        RS_STORAGE_MONITOR,
+        RS_DETECTOR,
+        RS_RELAY,
+        RS_CONSTRUCTOR,
+        RS_DESTRUCTOR,
+        RS_EXTERNAL_STORAGE,
+        RS_CRAFTER,
+        RS_AUTOCRAFTER_MANAGER,
+        RS_WIRELESS_TRANSMITTER,
+        RS_NETWORK_TRANSMITTER,
+        RS_PORTABLE_GRID,
+    ]
+    let want_screens: [RsActiveScreen; 20] = [
+        RsActiveScreen.Grid,
+        RsActiveScreen.Grid,
+        RsActiveScreen.Grid,
+        RsActiveScreen.Drive,
+        RsActiveScreen.Io,
+        RsActiveScreen.Monitor,
+        RsActiveScreen.Controller,
+        RsActiveScreen.Security,
+        RsActiveScreen.DiskInterface,
+        RsActiveScreen.StorageMonitor,
+        RsActiveScreen.Detector,
+        RsActiveScreen.Relay,
+        RsActiveScreen.Constructor,
+        RsActiveScreen.Destructor,
+        RsActiveScreen.ExternalStorage,
+        RsActiveScreen.Crafter,
+        RsActiveScreen.AutocrafterManager,
+        RsActiveScreen.WirelessTransmitter,
+        RsActiveScreen.NetworkTransmitter,
+        RsActiveScreen.PortableGrid,
+    ]
+    let want_full_ids: [u32; 20] = [
+        RS_SCREEN_GRID,
+        RS_SCREEN_CRAFTING_GRID,
+        RS_SCREEN_PATTERN_GRID,
+        RS_SCREEN_DISK_DRIVE,
+        RS_SCREEN_IO_ID.to_u32(),
+        RS_SCREEN_AUTOCRAFTING_MONITOR,
+        RS_SCREEN_CONTROLLER_ID.to_u32(),
+        RS_SCREEN_SECURITY_ID.to_u32(),
+        RS_SCREEN_DISK_INTERFACE_ID.to_u32(),
+        RS_SCREEN_STORAGE_MONITOR_ID.to_u32(),
+        RS_SCREEN_DETECTOR,
+        RS_SCREEN_RELAY,
+        RS_SCREEN_CONSTRUCTOR,
+        RS_SCREEN_DESTRUCTOR,
+        RS_SCREEN_EXTERNAL_STORAGE,
+        RS_SCREEN_CRAFTER,
+        RS_SCREEN_AUTOCRAFTER_MANAGER,
+        RS_SCREEN_WIRELESS_TRANSMITTER,
+        RS_SCREEN_NETWORK_TRANSMITTER,
+        RS_SCREEN_PORTABLE_GRID,
+    ]
+    let click_slots: [u16; 20] = [
+        0u16,
+        0u16,
+        0u16,
+        0u16,
+        RS_IO_SLOT_REDSTONE,
+        0u16,
+        RS_CTRL_SLOT_REDSTONE,
+        RS_SEC_SLOT_ACTIVE,
+        RS_DISK_IFACE_SLOT_REDSTONE,
+        RS_STOR_MON_SLOT_REDSTONE,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+        RS_DEV_ACTION_PRIMARY,
+    ]
+
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let bx: i32 = 20i32 + (i * 4u64).to_i32()
+        let by: i32 = 64i32
+        let bz: i32 = 0i32
+        assert rs_handle_block_place(mut st, 0i32, bx, by, bz, blk_ids[i], RS_COLOR_LIGHT_BLUE)
+        // Put a spare disk in st.held_disks so clicking empty Drive slot 0 mounts it cleanly.
+        if blk_ids[i] == RS_DISK_DRIVE {
+            st.held_disks.push(storage.StorageDisk.new(9u64, 9u64, storage.KIND_MASK_ITEM, storage.DISK_ITEM_1K))
+        }
+        // Keep one autocraft task alive when testing Monitor.
+        if blk_ids[i] == RS_AUTOCRAFTING_MONITOR && st.world.active_tasks.len() == 0u64 {
+            let p2: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, plank_k, 4i64, 0u32)
+            assert p2.ok
+            assert RsWorld.start_autocraft(mut st.world, p2).is_some()
+        }
+
+        let px: f64 = bx.to_f64() + 1.5f64
+        let py: f64 = by.to_f64() + 0.5f64
+        let pz: f64 = bz.to_f64() + 0.5f64
+
+        // Out-of-reach, wrong-dim, and NaN open attempts rejected.
+        assert rs_handle_block_interact_from(mut st, 1u64, 0i32, bx, by, bz, 0i32, px + 20.0f64, py, pz).is_none()
+        assert rs_handle_block_interact_from(mut st, 1u64, 0i32, bx, by, bz, -1i32, px, py, pz).is_none()
+        let nan: f64 = 0.0f64 / 0.0f64
+        assert rs_handle_block_interact_from(mut st, 1u64, 0i32, bx, by, bz, 0i32, nan, py, pz).is_none()
+
+        // Local player opens screen within reach.
+        let .Some((scr, rev)) = rs_handle_block_interact_from(mut st, 1u64, 0i32, bx, by, bz, 0i32, px, py, pz) else {
+            assert false
+            return
+        }
+        assert scr == want_screens[i]
+        assert st.active_screen == want_screens[i]
+        assert rs_active_screen_full_id(st) == want_full_ids[i]
+        assert rs_has_active_container_session(st)
+        if scr == RsActiveScreen.Monitor {
+            assert rs_active_container_slot_count(st) == 0u64
+        } else {
+            assert rs_active_container_slot_count(st) >= RS_PLAYER_INV_SLOTS.to_u64()
+        }
+        assert rs_active_sync_schema_hash(st) != 0u64
+
+        // Session table entry is anchored to exact block coords with block schema.
+        let .Some(sess) = net.ScreenSessionTable.get(st.sessions, 1u64) else {
+            assert false
+            return
+        }
+        assert sess.dim == 0i32 && sess.bx == bx && sess.by == by && sess.bz == bz
+        assert sess.schema_hash == RS_SCREEN_SCHEMA_BLOCK
+
+        // Render via SimHostV2 in both Light and Dark themes (radius_px == 0, integer-snapped).
+        rlh_t_render_sdk_both_themes(mut st, want_full_ids[i])
+
+        // Second watcher joins the same block.
+        let .Some((scr2, _)) = rs_handle_block_interact_from(mut st, 2u64, 0i32, bx, by, bz, 0i32, px, py, pz) else {
+            assert false
+            return
+        }
+        assert scr2 == want_screens[i]
+        assert net.ScreenSessionTable.len(st.sessions) == 2u64
+
+        // Out-of-reach & stale clicks rejected.
+        let sid: u16 = rs_screen_id(scr)
+        assert !handle_rs_screen_click_from(mut st, 1u64, sid, rev, click_slots[i], false, 0i32, px + 30.0f64, py, pz)
+        assert !handle_rs_screen_click_from(mut st, 1u64, sid, rev + 77u32, click_slots[i], false, 0i32, px, py, pz)
+
+        // Valid click succeeds and bumps revision.
+        assert handle_rs_screen_click_from(mut st, 1u64, sid, rev, click_slots[i], false, 0i32, px, py, pz)
+        assert st.screen_rev != rev
+
+        // Also verify full typed ContainerSession click + OutOfReach guard on device screens.
+        if rs_is_device_screen(scr) {
+            let pslot0: i32 = (rs_active_container_slot_count(st) - RS_PLAYER_INV_SLOTS.to_u64()).to_i32()
+            assert handle_rs_container_click(mut st, 1u64, pslot0, storage.SlotAction.PickupLeft, 0i32, false, 0i32, px + 40.0f64, py, pz) == storage.ClickStatus.OutOfReach
+            assert handle_rs_container_click(mut st, 1u64, pslot0, storage.SlotAction.PickupLeft, 0i32, false, 0i32, px, py, pz) == storage.ClickStatus.Applied
+        }
+
+        // Breaking the block evicts BOTH watchers and clears the active binding.
+        let br: RsBlockBreakResult = rs_handle_block_break(mut st, 0i32, bx, by, bz)
+        assert br.broken
+        assert net.ScreenSessionTable.len(st.sessions) == 0u64
+        assert st.active_screen == RsActiveScreen.None
+        assert !rs_has_active_container_session(st)
+        assert !handle_rs_screen_click_from(mut st, 1u64, sid, st.screen_rev, click_slots[i], false, 0i32, px, py, pz)
+        i += 1u64
+    }
+
+    // Also verify Exporter, Interface, CreativePortableGrid open their expected screens.
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 20i32, RS_EXPORTER, RS_COLOR_GRAY)
+    assert rs_handle_block_interact(mut st, 0i32, 0i32, 64i32, 20i32) == .Some(RsScreenKind.Io)
+    assert rs_handle_block_place(mut st, 0i32, 2i32, 64i32, 20i32, RS_INTERFACE, 0u8)
+    assert rs_handle_block_interact(mut st, 0i32, 2i32, 64i32, 20i32) == .Some(RsScreenKind.Io)
+    assert rs_handle_block_place(mut st, 0i32, 4i32, 64i32, 20i32, RS_CREATIVE_PORTABLE_GRID, 0u8)
+    assert rs_handle_block_interact(mut st, 0i32, 4i32, 64i32, 20i32) == .Some(RsScreenKind.PortableGrid)
+    assert st.portable_grid_state.creative && st.portable_grid_state.energy == RS_PORTABLE_GRID_CAPACITY
+    let _: u32 = RsLiveState.close_screen(mut st)
+
+    // Verify the 5 non-GUI RsNodeKind families return None without opening a session.
+    let passive: [u32; 5] = [
+        RS_CABLE,
+        RS_MACHINE_CASING,
+        RS_NETWORK_RECEIVER,
+        RS_ITEM_STORAGE_BLOCK_1K,
+        RS_NETWORK_MONITOR,
+    ]
+    let pi: u64 = 0u64
+    while pi < 5u64 {
+        let bx: i32 = 20i32 + (pi * 4u64).to_i32()
+        assert rs_handle_block_place(mut st, 0i32, bx, 64i32, 20i32, passive[pi], 0u8)
+        assert rs_handle_block_interact(mut st, 0i32, bx, 64i32, 20i32).is_none()
+        assert st.active_screen == RsActiveScreen.None
+        assert net.ScreenSessionTable.len(st.sessions) == 0u64
+        pi += 1u64
+    }
+}
+
+priv fn rlh_t_make_item_frame(
+    actor: u64,
+    item_hash: u64,
+    dim: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    flags: u8,
+) -> [u8; 1600] {
+    let f: [u8; 1600] = [0u8; 1600]
+    wire.put_u64_le(mut f, wire.HF_COMBAT_LOOT_ACTOR, actor)
+    wire.put_u64_le(mut f, wire.HF_COMBAT_LOOT_HASH, item_hash)
+    wire.put_u64_le(mut f, wire.HF_COMBAT_LOOT_POS64, marrow.pack_block_pos(tx, ty, tz))
+    f[wire.HF_COMBAT_LOOT_FLAGS] = flags
+    wire.put_i32_le(mut f, wire.HF_DIMENSION_ID, dim)
+    wire.put_u64_le(mut f, wire.HF_PLAYER_BLOCK_POS, marrow.pack_block_pos(px, py, pz))
+    f
+}
+
+test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
+    // 13 hook callbacks match the 13 set bits of RS_BMOD_HOOKS_MASK.
+    let fns: Vec<str> = rs_bmod_hook_fns()
+    assert fns.len() == 13u64
+    assert std.u64.popcount(RS_BMOD_HOOKS_MASK) == 13u64
+    assert (RS_BMOD_HOOKS_MASK & wire.HOOK_ITEM_ACTION) != 0u64
+    assert (RS_BMOD_CAPS_MASK & (1u64 << 1u64)) != 0u64
+    assert (RS_BMOD_CAPS_MASK & (1u64 << 2u64)) != 0u64
+
+    // Block event & handheld state codec round-trips + corrupt rejection.
+    let ev: RsBlockEvent = RsBlockEvent {
+        op: RS_BLOCK_OP_INTERACT, player_id: 1u64, block_hash: 0x1234u64,
+        dim: -1i32, x: 10i32, y: 64i32, z: -5i32, player_dim: -1i32,
+        px: 10.5f64, py: 64.5f64, pz: -5.5f64,
+    }
+    let ebuf: [u8; 72] = [0u8; 72]
+    assert !rs_encode_block_event(ev, mut ebuf[0u64..16u64])
+    assert rs_encode_block_event(ev, mut ebuf)
+    assert rs_decode_block_event(ebuf) == .Some(ev)
+    ebuf[0u64] = 0u8
+    assert rs_decode_block_event(ebuf).is_none()
+
+    let h0: RsHandheldActionState = rs_default_handheld_state()
+    h0.network_card = NetworkCard.bind(0i32, 7i32, 64i32, -2i32)
+    h0.terminal.bound = true
+    h0.terminal.energy = 1500i64
+    let hblob: Vec<u8> = rs_encode_handheld_state(h0)
+    assert rs_decode_handheld_state(hblob.view_of()) == .Some(h0)
+    let bad_h: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    assert rs_decode_handheld_state(bad_h).is_none()
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.5f64, z: 0.5f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.loopback = true
+    })
+
+    // Seed world via 0-arg SDK v2 entrypoints.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "0"
+        assert !on_hud_2d_v2()
+        assert on_item_action() == RS_ACTION_RES_PASS
+        assert !on_block_place()
+        assert !on_block_interact()
+        assert !on_block_break()
+        assert on_net_c2s_v2() == 0u32
+        assert !on_net_s2c_v2()
+        assert on_world_save()
+        assert on_world_load()
+
+        // Place CreativeController, WirelessTransmitter, NetworkReceiver, and two Importers.
+        let place_blocks: [(u32, i32); 5] = [
+            (RS_CREATIVE_CONTROLLER, 0i32),
+            (RS_WIRELESS_TRANSMITTER, 1i32),
+            (RS_NETWORK_RECEIVER, 5i32),
+            (RS_IMPORTER, 10i32),
+            (RS_IMPORTER, 11i32),
+        ]
+        let bi: u64 = 0u64
+        while bi < 5u64 {
+            let (bid, bx): (u32, i32) = place_blocks[bi]
+            let pev: RsBlockEvent = RsBlockEvent {
+                op: RS_BLOCK_OP_PLACE, player_id: 1u64,
+                block_hash: rs_canonical_block_key(bid, RS_COLOR_LIGHT_BLUE).id_hash,
+                dim: 0i32, x: bx, y: 64i32, z: 0i32, player_dim: 0i32,
+                px: 2.5f64, py: 64.5f64, pz: 0.5f64,
+            }
+            let pb: [u8; 72] = [0u8; 72]
+            assert rs_encode_block_event(pev, mut pb)
+            assert marrow.Save.save_blob(RS_SAVE_KEY_BLOCK_EVENT, pb)
+            assert on_block_place()
+            bi += 1u64
+        }
+
+        // Tick 20 times to power the network and emit an RsSyncMsg snapshot.
+        let t: u32 = 0u32
+        while t < 20u32 {
+            let _: u64 = on_server_tick_v2()
+            t += 1u32
+        }
+        assert on_client_tick_v2()
+
+        // 1. Bind NetworkCard to NetworkReceiver at (5, 64, 0) via 0-arg on_item_action().
+        let f_nc: [u8; 1600] = rlh_t_make_item_frame(
+            1u64, rs_canonical_item_key(RS_NETWORK_CARD).id_hash,
+            0i32, 4i32, 64i32, 0i32, 5i32, 64i32, 0i32,
+            RS_ITEM_ACT_FLAG_SNEAK | RS_ITEM_ACT_FLAG_HAS_BLOCK,
+        )
+        assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_nc)
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let loaded_nc: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut loaded_nc)
+        assert loaded_nc.handheld.network_card.bound
+        assert loaded_nc.handheld.network_card.x == 5i32
+
+        // 2. ConfigurationCard copy from Importer #1 (10, 64, 0) -> paste to Importer #2 (11, 64, 0).
+        if rs_find_node_at(loaded_nc.world.nodes, 0i32, 10i32, 64i32, 0i32) is .Some(imp1) {
+            let _: bool = RsNodePool.set_redstone_mode(mut loaded_nc.world.nodes, imp1, RedstoneMode.High)
+        } else {
+            assert false
+        }
+        assert rs_hooks_world_save(loaded_nc)
+        let f_cc_cp: [u8; 1600] = rlh_t_make_item_frame(
+            1u64, rs_canonical_item_key(RS_CONFIGURATION_CARD).id_hash,
+            0i32, 10i32, 64i32, 1i32, 10i32, 64i32, 0i32,
+            RS_ITEM_ACT_FLAG_SNEAK | RS_ITEM_ACT_FLAG_HAS_BLOCK,
+        )
+        assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_cc_cp)
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let f_cc_ps: [u8; 1600] = rlh_t_make_item_frame(
+            1u64, rs_canonical_item_key(RS_CONFIGURATION_CARD).id_hash,
+            0i32, 11i32, 64i32, 1i32, 11i32, 64i32, 0i32,
+            RS_ITEM_ACT_FLAG_HAS_BLOCK,
+        )
+        assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_cc_ps)
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let loaded_cc: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut loaded_cc)
+        if rs_find_node_at(loaded_cc.world.nodes, 0i32, 11i32, 64i32, 0i32) is .Some(imp2) {
+            assert loaded_cc.world.nodes.redstone_mode[imp2.to_u64()] == RedstoneMode.High
+        } else {
+            assert false
+        }
+
+        // 3. WirelessGrid: bind + charge + open wirelessly via 0-arg on_item_action().
+        WirelessTerminal.bind(mut loaded_cc.handheld.terminal, 0i32, 1i32, 64i32, 0i32)
+        let _: i64 = WirelessTerminal.charge(mut loaded_cc.handheld.terminal, 1000i64)
+        assert rs_hooks_world_save(loaded_cc)
+        let f_wg: [u8; 1600] = rlh_t_make_item_frame(
+            1u64, rs_canonical_item_key(RS_WIRELESS_GRID).id_hash,
+            0i32, 4i32, 64i32, 0i32, 0i32, 0i32, 0i32, 0u8,
+        )
+        assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_wg)
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let loaded_wg: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut loaded_wg)
+        assert loaded_wg.active_screen == RsActiveScreen.Grid
+        assert loaded_wg.active_screen_wireless
+        assert rs_has_active_container_session(loaded_wg)
+        if net.ScreenSessionTable.get(loaded_wg.sessions, 1u64) is .Some(ws) {
+            assert ws.schema_hash == RS_SCREEN_SCHEMA_WIRELESS
+        } else {
+            assert false
+        }
+        assert on_hud_2d_v2()
+
+        // 4. WirelessAutocraftingMonitor opens RsActiveScreen.Monitor wirelessly.
+        let f_wm: [u8; 1600] = rlh_t_make_item_frame(
+            1u64, rs_canonical_item_key(RS_CREATIVE_WIRELESS_AUTOCRAFTING_MONITOR).id_hash,
+            0i32, 4i32, 64i32, 0i32, 0i32, 0i32, 0i32, 0u8,
+        )
+        assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_wm)
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let loaded_wm: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut loaded_wm)
+        assert loaded_wm.active_screen == RsActiveScreen.Monitor
+        assert rs_has_active_container_session(loaded_wm)
+
+        // 5. PortableGrid opens RsActiveScreen.PortableGrid wirelessly (74 slots + sharp render).
+        let f_pg: [u8; 1600] = rlh_t_make_item_frame(
+            1u64, rs_canonical_block_item_key(RS_PORTABLE_GRID, 0u8).id_hash,
+            0i32, 4i32, 64i32, 0i32, 0i32, 0i32, 0i32, 0u8,
+        )
+        assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_pg)
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let loaded_pg: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut loaded_pg)
+        assert loaded_pg.active_screen == RsActiveScreen.PortableGrid
+        assert rs_active_container_slot_count(loaded_pg) == RS_PORTABLE_TOTAL_SLOTS.to_u64()
+        assert rs_active_sync_schema_hash(loaded_pg) != 0u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.surfaces.clear()
+            s.exclusions.clear()
+        })
+        assert on_hud_2d_v2()
+
+        // 6. 0-arg on_block_interact + C2S click packet + on_block_break eviction.
+        let iev: RsBlockEvent = RsBlockEvent {
+            op: RS_BLOCK_OP_INTERACT, player_id: 1u64, block_hash: 0u64,
+            dim: 0i32, x: 10i32, y: 64i32, z: 0i32, player_dim: 0i32,
+            px: 10.5f64, py: 64.5f64, pz: 1.5f64,
+        }
+        let ib: [u8; 72] = [0u8; 72]
+        assert rs_encode_block_event(iev, mut ib)
+        assert marrow.Save.save_blob(RS_SAVE_KEY_BLOCK_EVENT, ib)
+        assert on_block_interact()
+        let loaded_io: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut loaded_io)
+        assert loaded_io.active_screen == RsActiveScreen.Io
+        let c2s_pkt: [u8; 40] = [0u8; 40]
+        wire.put_u32_le(mut c2s_pkt, 0u64, RS_SCREEN_IO_ID.to_u32())
+        wire.put_u32_le(mut c2s_pkt, 4u64, RS_IO_SLOT_REDSTONE.to_u32())
+        wire.put_u32_le(mut c2s_pkt, 8u64, loaded_io.screen_rev)
+        wire.put_i32_le(mut c2s_pkt, 12u64, 0i32)
+        wire.put_f64_le(mut c2s_pkt, 16u64, 10.5f64)
+        wire.put_f64_le(mut c2s_pkt, 24u64, 64.5f64)
+        wire.put_f64_le(mut c2s_pkt, 32u64, 1.5f64)
+        // Inject with authenticated player_id = 1 (SimHost loopback sends with sender_id = 0).
+        let pkt_vec: Vec<u8> = Vec.with_capacity<u8>(RS_CLICK_MSG_BYTES)
+        let pi: u64 = 0u64
+        while pi < RS_CLICK_MSG_BYTES {
+            pkt_vec.push(c2s_pkt[pi])
+            pi += 1u64
+        }
+        let act_ch: u64 = marrow.channel_hash(RS_CHANNEL_ACTION)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.inbox.push((act_ch, 1u32, move pkt_vec))
+        })
+        assert on_net_c2s_v2() == 1u32
+
+        let bev: RsBlockEvent = RsBlockEvent {
+            op: RS_BLOCK_OP_BREAK, player_id: 1u64, block_hash: 0u64,
+            dim: 0i32, x: 10i32, y: 64i32, z: 0i32, player_dim: 0i32,
+            px: 10.5f64, py: 64.5f64, pz: 1.5f64,
+        }
+        let bb: [u8; 72] = [0u8; 72]
+        assert rs_encode_block_event(bev, mut bb)
+        assert marrow.Save.save_blob(RS_SAVE_KEY_BLOCK_EVENT, bb)
+        assert on_block_break()
+        assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "0"
+        on_shutdown()
+    }
+    let all_sharp: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            let (_, _, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
+            if style.radius_px != 0u8 {
+                return false
+            }
+            i += 1u64
+        }
+        (s.surfaces.len() + s.glyphs.len() + s.tree.len()) > 0u64 && s.screens.len() >= 4u64
+    })
+    assert all_sharp
+}

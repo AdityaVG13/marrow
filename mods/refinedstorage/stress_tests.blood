@@ -1190,6 +1190,7 @@ test "rs_stress_500_ticks_randomized_clicks_mass_and_save_roundtrip" {
                 .DiskInterface => rst_rng_range(mut rng, 10u64).to_u16(),
                 .StorageMonitor => rst_rng_range(mut rng, 3u64).to_u16(),
                 .None => 0u16,
+                _ => RS_DEV_ACTION_PRIMARY,
             }
 
             // Occasionally simulate non-owner (lo = 2) on Grid extract.
@@ -2050,4 +2051,88 @@ test "rs_stress_external_storage_click_and_save_conservation" {
     step_rs_server_tick(mut dec2)
     assert resource.Inventory.count_of(dec2.player_inv, k_dia, true)
         + resource.Inventory.count_of(dec2.ext_invs[0u64], k_dia, true) == 10i64
+}
+
+test "rs_stress_all_20_screens_sdk_v2_and_wireless_fuzz" {
+    let st: RsLiveState = RsLiveState.with_demo()
+    let screens: [RsActiveScreen; 18] = [
+        RsActiveScreen.Grid,
+        RsActiveScreen.Drive,
+        RsActiveScreen.Io,
+        RsActiveScreen.Monitor,
+        RsActiveScreen.Controller,
+        RsActiveScreen.Security,
+        RsActiveScreen.DiskInterface,
+        RsActiveScreen.StorageMonitor,
+        RsActiveScreen.Detector,
+        RsActiveScreen.Relay,
+        RsActiveScreen.Constructor,
+        RsActiveScreen.Destructor,
+        RsActiveScreen.ExternalStorage,
+        RsActiveScreen.Crafter,
+        RsActiveScreen.AutocrafterManager,
+        RsActiveScreen.WirelessTransmitter,
+        RsActiveScreen.NetworkTransmitter,
+        RsActiveScreen.PortableGrid,
+    ]
+    let step: u64 = 0u64
+    while step < 72u64 {
+        let scr: RsActiveScreen = screens[step % 18u64]
+        if scr == RsActiveScreen.Grid {
+            let gk: u64 = (step / 18u64) % 3u64
+            st.grid_kind = if gk == 0u64 { RsGridKind.Normal } else if gk == 1u64 { RsGridKind.Crafting } else { RsGridKind.Pattern }
+        }
+        st.dark = (step & 1u64) != 0u64
+        let rev: u32 = RsLiveState.open_screen(mut st, scr)
+        assert rev > 0u32
+        assert rs_has_active_container_session(st)
+        assert rs_active_sync_schema_hash(st) != 0u64
+
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 800i32
+            s.viewport_h = 450i32
+        })
+        provide { marrow.SimHostV2(sim) } {
+            let r: RsActiveSdkRenderResult = render_active_rs_screen_sdk(mut st)
+            assert r.rendered
+            assert r.panel_rect.w > 0.0f32 && r.panel_rect.h > 0.0f32
+        }
+        let sharp: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            let i: u64 = 0u64
+            while i < s.surfaces.len() {
+                let (_, _, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
+                if style.radius_px != 0u8 {
+                    return false
+                }
+                i += 1u64
+            }
+            (s.surfaces.len() + s.glyphs.len() + s.tree.len()) > 0u64 && s.current_layer == marrow.UiLayer.Base && s.clip_stack.len() == 0u64
+        })
+        assert sharp
+        marrow.sim_close(move sim)
+
+        // Stale rev rejected on every single screen.
+        let sid: u16 = rs_screen_id(scr)
+        assert !handle_rs_screen_click(mut st, sid, rev + 123u32, RS_DEV_ACTION_PRIMARY, false)
+        // Device screen action click succeeds on every device screen.
+        if rs_is_device_screen(scr) {
+            assert handle_rs_screen_click(mut st, sid, st.screen_rev, RS_DEV_ACTION_PRIMARY, false)
+        }
+        step += 1u64
+    }
+    let _: u32 = RsLiveState.close_screen(mut st)
+    assert !rs_has_active_container_session(st)
+
+    // Save/load round-trip while a device screen is open preserves screen and restores binding.
+    assert rs_handle_block_place(mut st, 0i32, 30i32, 64i32, 30i32, RS_DETECTOR, RS_COLOR_RED)
+    assert rs_handle_block_interact(mut st, 0i32, 30i32, 64i32, 30i32) == .Some(RsScreenKind.Detector)
+    let blob: Vec<u8> = encode_rs_live_save(st)
+    let dec: RsLiveState = rst_must_decode(blob.view_of())
+    assert dec.active_screen == RsActiveScreen.Detector
+    assert RsLiveState.ensure_active_binding(mut dec)
+    assert rs_active_container_slot_count(dec) == RS_DETECTOR_TOTAL_SLOTS.to_u64()
+    assert rs_handle_block_break(mut dec, 0i32, 30i32, 64i32, 30i32).broken
+    assert dec.active_screen == RsActiveScreen.None
+    assert !rs_has_active_container_session(dec)
 }

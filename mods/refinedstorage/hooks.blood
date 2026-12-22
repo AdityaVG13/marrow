@@ -1,0 +1,907 @@
+namespace refinedstorage
+
+// SDK v2 lifecycle hook dispatchers and canonical 0-argument `bmod_entry` entrypoints
+// for Refined Storage (`mods/refinedstorage`), matching `mods/refinedstorage/marrow.blood`:
+//   caps:  [.Machine, .WorldRead, .WorldWrite, .Hud, .Input, .Net]
+//   hooks: [.Init, .Shutdown, .ClientTick, .ServerTick, .Hud2d, .NetC2s, .NetS2c,
+//           .BlockPlace, .BlockBreak, .BlockInteract, .WorldLoad, .WorldSave, .ItemAction]
+//
+// Keeps `caps: []` in `package.blood` and zero global mutable state. Every 0-argument
+// entrypoint declares only the narrow `marrow.*` SDK v2 services granted by `marrow.blood`
+// (`manifest.caps_to_svc_mask`), and `rs_bmod_hook_fns()` supplies the matching function
+// list in ascending hook-bit order for `manifest.emit_bmod_entry_shim`.
+//
+// Note on `_v2` suffixes: `mods/refinedstorage/lib.blood` retains the legacy arity-1/3/4
+// `on_server_tick`, `on_client_tick`, `on_hud_2d`, `on_net_c2s`, and `on_net_s2c` wrappers
+// called by `mods/refinedstorage/tests.blood`. Because Blood 0.0.12 forbids duplicate
+// function names across arities in one namespace, those five 0-argument entrypoints carry
+// the `_v2` suffix (matching `examples/siphon/v2.blood` and `examples/ember/v2.blood`)
+// until `tests.blood` drops the legacy `RsModState` calls.
+//
+// All private items use the `rhk_` / `RHK_` prefix.
+
+/// Subscribed `wire.HOOK_*` bitmask matching `mods/refinedstorage/marrow.blood`.
+pub const RS_BMOD_HOOKS_MASK: u64 = wire.HOOK_INIT
+    | wire.HOOK_SHUTDOWN
+    | wire.HOOK_CLIENT_TICK
+    | wire.HOOK_SERVER_TICK
+    | wire.HOOK_HUD_2D
+    | wire.HOOK_NET_C2S
+    | wire.HOOK_NET_S2C
+    | wire.HOOK_BLOCK_PLACE
+    | wire.HOOK_BLOCK_BREAK
+    | wire.HOOK_BLOCK_INTERACT
+    | wire.HOOK_WORLD_LOAD
+    | wire.HOOK_WORLD_SAVE
+    | wire.HOOK_ITEM_ACTION
+
+/// Declared `manifest.CAP_*` bitmask matching `mods/refinedstorage/marrow.blood`
+/// (`WorldRead | WorldWrite | Input | Hud | Net | Machine`).
+pub const RS_BMOD_CAPS_MASK: u64 = (1u64 << 1u64)
+    | (1u64 << 2u64)
+    | (1u64 << 3u64)
+    | (1u64 << 4u64)
+    | (1u64 << 6u64)
+    | (1u64 << 8u64)
+
+/// `marrow.Save` blob key staging a compact 72-byte `RsBlockEvent` for 0-arg block hooks.
+pub const RS_SAVE_KEY_BLOCK_EVENT: u64 = 0x5253_484B_424C_4B31u64
+
+/// `marrow.Save` blob key staging a `HostFrame` mailbox buffer for 0-arg `on_item_action`.
+pub const RS_SAVE_KEY_ITEM_ACTION: u64 = 0x5253_484B_4941_4331u64
+
+/// `marrow.Save` blob key storing the encoded `RsHandheldActionState` (`MTLV` payload).
+pub const RS_SAVE_KEY_HANDHELD: u64 = 0x5253_484B_484E_4431u64
+
+/// `marrow.Save` blob key caching the most recent 24-byte `RsSyncMsg` received on the client.
+pub const RS_SAVE_KEY_CLIENT_SYNC: u64 = 0x5253_484B_5359_4E31u64
+
+/// `marrow.Save` config key storing the active numeric screen ID (`"0"` when closed).
+pub const RS_CFG_ACTIVE_SCREEN: str = "refinedstorage.active_screen"
+
+/// Exact encoded byte length of `RsBlockEvent` (`72` bytes, little-endian).
+pub const RS_BLOCK_EVENT_BYTES: u64 = 72u64
+
+/// `RsBlockEvent.op` code for `HOOK_BLOCK_PLACE`.
+pub const RS_BLOCK_OP_PLACE: u32 = 1u32
+
+/// `RsBlockEvent.op` code for `HOOK_BLOCK_BREAK`.
+pub const RS_BLOCK_OP_BREAK: u32 = 2u32
+
+/// `RsBlockEvent.op` code for `HOOK_BLOCK_INTERACT`.
+pub const RS_BLOCK_OP_INTERACT: u32 = 3u32
+
+priv const RHK_BLOCK_EVENT_MAGIC: u32 = 0x3145_4252u32
+priv const RHK_INITIAL_LOAD_BUF: u64 = 65_536u64
+priv const RHK_HANDHELD_BUF_MAX: u64 = 4_096u64
+priv const RHK_ITEM_FRAME_BUF: u64 = 1_600u64
+priv const RHK_HANDHELD_SCHEMA_VER: u16 = 1u16
+
+/// Returns the 13 hook callback names in ascending `wire.HOOK_*` bit order for
+/// `manifest.emit_bmod_entry_shim("refinedstorage", RS_BMOD_HOOKS_MASK, RS_BMOD_CAPS_MASK, ...)`.
+pub fn rs_bmod_hook_fns() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(13u64)
+    out.push("on_init")
+    out.push("on_shutdown")
+    out.push("on_client_tick_v2")
+    out.push("on_server_tick_v2")
+    out.push("on_hud_2d_v2")
+    out.push("on_net_c2s_v2")
+    out.push("on_net_s2c_v2")
+    out.push("on_block_place")
+    out.push("on_block_break")
+    out.push("on_block_interact")
+    out.push("on_world_load")
+    out.push("on_world_save")
+    out.push("on_item_action")
+    out
+}
+
+/// Compact 72-byte staged block lifecycle event passed to 0-arg `on_block_*` entrypoints.
+@derive(Eq)
+pub struct RsBlockEvent {
+    /// Operation code (`RS_BLOCK_OP_PLACE`, `RS_BLOCK_OP_BREAK`, or `RS_BLOCK_OP_INTERACT`).
+    pub op: u32
+    /// Acting player entity ID (`0` defaults to `st.local_session_player_id`).
+    pub player_id: u64
+    /// Canonical `xxh64("refinedstorage:<block>", 0)` block hash (used by `RS_BLOCK_OP_PLACE`).
+    pub block_hash: u64
+    /// Target block dimension identifier.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Acting player dimension identifier (used by reach validation on interact).
+    pub player_dim: i32
+    /// Acting player X coordinate.
+    pub px: f64
+    /// Acting player Y coordinate.
+    pub py: f64
+    /// Acting player Z coordinate.
+    pub pz: f64
+}
+
+/// Encodes `ev` into the first `72` bytes of `out` in little-endian order using `wire.put_*_le`.
+/// Returns `false` if `out` is too short.
+pub fn rs_encode_block_event(ev: RsBlockEvent, mut out: [u8]) -> bool {
+    if out.len() < RS_BLOCK_EVENT_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, RHK_BLOCK_EVENT_MAGIC)
+    wire.put_u32_le(mut out, 4u64, ev.op)
+    wire.put_u64_le(mut out, 8u64, ev.player_id)
+    wire.put_u64_le(mut out, 16u64, ev.block_hash)
+    wire.put_i32_le(mut out, 24u64, ev.dim)
+    wire.put_i32_le(mut out, 28u64, ev.x)
+    wire.put_i32_le(mut out, 32u64, ev.y)
+    wire.put_i32_le(mut out, 36u64, ev.z)
+    wire.put_f64_le(mut out, 40u64, ev.px)
+    wire.put_f64_le(mut out, 48u64, ev.py)
+    wire.put_f64_le(mut out, 56u64, ev.pz)
+    wire.put_i32_le(mut out, 64u64, ev.player_dim)
+    wire.put_u32_le(mut out, 68u64, 0u32)
+    true
+}
+
+/// Decodes a `72`-byte little-endian `RsBlockEvent` from `raw`, returning `.None` if truncated
+/// or magic-mismatched.
+pub fn rs_decode_block_event(raw: [u8]) -> Option<RsBlockEvent> {
+    if raw.len() < RS_BLOCK_EVENT_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != RHK_BLOCK_EVENT_MAGIC {
+        return .None
+    }
+    .Some(RsBlockEvent {
+        op: wire.get_u32_le(raw, 4u64)
+        player_id: wire.get_u64_le(raw, 8u64)
+        block_hash: wire.get_u64_le(raw, 16u64)
+        dim: wire.get_i32_le(raw, 24u64)
+        x: wire.get_i32_le(raw, 28u64)
+        y: wire.get_i32_le(raw, 32u64)
+        z: wire.get_i32_le(raw, 36u64)
+        px: wire.get_f64_le(raw, 40u64)
+        py: wire.get_f64_le(raw, 48u64)
+        pz: wire.get_f64_le(raw, 56u64)
+        player_dim: wire.get_i32_le(raw, 64u64)
+    })
+}
+
+priv fn rhk_term_kind_to_u8(k: WirelessTerminalKind) -> u8 {
+    match k {
+        .Grid => 0u8,
+        .AutocraftingMonitor => 1u8,
+        .NetworkMonitor => 2u8,
+    }
+}
+
+priv fn rhk_term_kind_from_u8(v: u8) -> WirelessTerminalKind {
+    if v == 1u8 { WirelessTerminalKind.AutocraftingMonitor }
+    else if v == 2u8 { WirelessTerminalKind.NetworkMonitor }
+    else { WirelessTerminalKind.Grid }
+}
+
+/// Encodes `held` (`WirelessTerminal`, `NetworkCard`, `ConfigurationCard`, `SecurityCard`)
+/// into a canonical `MTLV` payload via `save.SaveWriter`.
+pub fn rs_encode_handheld_state(held: RsHandheldActionState) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(RHK_HANDHELD_SCHEMA_VER, 256u64)
+    save.SaveWriter.begin_nested(mut w, 1u16)
+    save.SaveWriter.put_u8(mut w, 1u16, rhk_term_kind_to_u8(held.terminal.kind))
+    save.SaveWriter.put_bool(mut w, 2u16, held.terminal.creative)
+    save.SaveWriter.put_bool(mut w, 3u16, held.terminal.bound)
+    save.SaveWriter.put_i64(mut w, 4u16, held.terminal.target_dim.to_i64())
+    save.SaveWriter.put_i64(mut w, 5u16, held.terminal.target_x.to_i64())
+    save.SaveWriter.put_i64(mut w, 6u16, held.terminal.target_y.to_i64())
+    save.SaveWriter.put_i64(mut w, 7u16, held.terminal.target_z.to_i64())
+    save.SaveWriter.put_i64(mut w, 8u16, held.terminal.energy)
+    save.SaveWriter.put_i64(mut w, 9u16, held.terminal.capacity)
+    save.SaveWriter.put_bool(mut w, 10u16, held.terminal.infinity_booster)
+    save.SaveWriter.end_nested(mut w)
+
+    save.SaveWriter.begin_nested(mut w, 2u16)
+    save.SaveWriter.put_bool(mut w, 1u16, held.network_card.bound)
+    save.SaveWriter.put_i64(mut w, 2u16, held.network_card.dim.to_i64())
+    save.SaveWriter.put_i64(mut w, 3u16, held.network_card.x.to_i64())
+    save.SaveWriter.put_i64(mut w, 4u16, held.network_card.y.to_i64())
+    save.SaveWriter.put_i64(mut w, 5u16, held.network_card.z.to_i64())
+    save.SaveWriter.end_nested(mut w)
+
+    save.SaveWriter.begin_nested(mut w, 3u16)
+    save.SaveWriter.put_u64(mut w, 1u16, held.security_card.uuid_hi)
+    save.SaveWriter.put_u64(mut w, 2u16, held.security_card.uuid_lo)
+    save.SaveWriter.put_u8(mut w, 3u16, held.security_card.perm_mask)
+    save.SaveWriter.end_nested(mut w)
+
+    save.SaveWriter.begin_nested(mut w, 4u16)
+    save.SaveWriter.put_bool(mut w, 1u16, held.config_card.has_config)
+    save.SaveWriter.put_u32(mut w, 2u16, held.config_card.field_mask)
+    if held.config_card.has_config {
+        let s: RsDeviceConfig = held.config_card.snapshot
+        save.SaveWriter.put_u8(mut w, 3u16, node_kind_to_u8(s.kind))
+        save.SaveWriter.put_u8(mut w, 4u16, redstone_mode_to_u8(s.redstone_mode))
+        save.SaveWriter.put_bool(mut w, 5u16, s.whitelist)
+        save.SaveWriter.put_bool(mut w, 6u16, s.exact_mode)
+        save.SaveWriter.put_u8(mut w, 7u16, s.domain_mask)
+        save.SaveWriter.put_i64(mut w, 8u16, s.priority.to_i64())
+        save.SaveWriter.put_u8(mut w, 9u16, s.access_mode)
+        save.SaveWriter.put_u8(mut w, 10u16, s.device_mode)
+        save.SaveWriter.put_u8(mut w, 11u16, s.scheduling_mode)
+        save.SaveWriter.put_i64(mut w, 12u16, s.threshold)
+        save.SaveWriter.put_bool(mut w, 13u16, s.inverted)
+        save.SaveWriter.put_u8(mut w, 14u16, s.relay_pass_mask)
+        save.SaveWriter.put_bool(mut w, 15u16, s.drop_or_pickup)
+        save.SaveWriter.put_u8(mut w, 16u16, s.crafter_lock_mode)
+        save.SaveWriter.put_bool(mut w, 17u16, s.visible_in_manager)
+        let fc: u64 = if s.filter_count.to_u64() < CONFIG_CARD_MAX_FILTERS {
+            s.filter_count.to_u64()
+        } else {
+            CONFIG_CARD_MAX_FILTERS
+        }
+        save.SaveWriter.put_u8(mut w, 18u16, fc.to_u8())
+        let fi: u64 = 0u64
+        while fi < fc {
+            save.SaveWriter.put_u64(mut w, (100u64 + fi).to_u16(), s.filters[fi].bits)
+            fi += 1u64
+        }
+    }
+    save.SaveWriter.end_nested(mut w)
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a canonical `MTLV` `RsHandheldActionState` written by `rs_encode_handheld_state`.
+/// Returns `.None` if `raw` is not a valid `MTLV` envelope.
+pub fn rs_decode_handheld_state(raw: [u8]) -> Option<RsHandheldActionState> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let out: RsHandheldActionState = rs_default_handheld_state()
+    if save.SaveReader.get_optional_nested(r, 1u16) is .Some(tr) {
+        out.terminal.kind = rhk_term_kind_from_u8(save.SaveReader.get_optional_u8(tr, 1u16) ?? 0u8)
+        out.terminal.creative = save.SaveReader.get_optional_bool(tr, 2u16) ?? false
+        out.terminal.bound = save.SaveReader.get_optional_bool(tr, 3u16) ?? false
+        out.terminal.target_dim = (save.SaveReader.get_optional_i64(tr, 4u16) ?? 0i64).to_i32()
+        out.terminal.target_x = (save.SaveReader.get_optional_i64(tr, 5u16) ?? 0i64).to_i32()
+        out.terminal.target_y = (save.SaveReader.get_optional_i64(tr, 6u16) ?? 0i64).to_i32()
+        out.terminal.target_z = (save.SaveReader.get_optional_i64(tr, 7u16) ?? 0i64).to_i32()
+        out.terminal.energy = save.SaveReader.get_optional_i64(tr, 8u16) ?? 0i64
+        out.terminal.capacity = save.SaveReader.get_optional_i64(tr, 9u16) ?? WIRELESS_TERMINAL_CAPACITY
+        out.terminal.infinity_booster = save.SaveReader.get_optional_bool(tr, 10u16) ?? false
+    }
+    if save.SaveReader.get_optional_nested(r, 2u16) is .Some(nr) {
+        out.network_card.bound = save.SaveReader.get_optional_bool(nr, 1u16) ?? false
+        out.network_card.dim = (save.SaveReader.get_optional_i64(nr, 2u16) ?? 0i64).to_i32()
+        out.network_card.x = (save.SaveReader.get_optional_i64(nr, 3u16) ?? 0i64).to_i32()
+        out.network_card.y = (save.SaveReader.get_optional_i64(nr, 4u16) ?? 0i64).to_i32()
+        out.network_card.z = (save.SaveReader.get_optional_i64(nr, 5u16) ?? 0i64).to_i32()
+    }
+    if save.SaveReader.get_optional_nested(r, 3u16) is .Some(sr) {
+        out.security_card.uuid_hi = save.SaveReader.get_optional_u64(sr, 1u16) ?? 0u64
+        out.security_card.uuid_lo = save.SaveReader.get_optional_u64(sr, 2u16) ?? 0u64
+        out.security_card.perm_mask = save.SaveReader.get_optional_u8(sr, 3u16) ?? 0u8
+    }
+    if save.SaveReader.get_optional_nested(r, 4u16) is .Some(cr) {
+        let has_cfg: bool = save.SaveReader.get_optional_bool(cr, 1u16) ?? false
+        out.config_card.has_config = has_cfg
+        out.config_card.field_mask = save.SaveReader.get_optional_u32(cr, 2u16) ?? 0u32
+        if has_cfg {
+            let kind: RsNodeKind = node_kind_from_u8(save.SaveReader.get_optional_u8(cr, 3u16) ?? 0u8) ?? RsNodeKind.Cable
+            let s: RsDeviceConfig = RsDeviceConfig.default_for(kind)
+            s.redstone_mode = redstone_mode_from_u8(save.SaveReader.get_optional_u8(cr, 4u16) ?? 0u8) ?? RedstoneMode.Ignore
+            s.whitelist = save.SaveReader.get_optional_bool(cr, 5u16) ?? false
+            s.exact_mode = save.SaveReader.get_optional_bool(cr, 6u16) ?? true
+            s.domain_mask = save.SaveReader.get_optional_u8(cr, 7u16) ?? s.domain_mask
+            s.priority = (save.SaveReader.get_optional_i64(cr, 8u16) ?? 0i64).to_i32()
+            s.access_mode = save.SaveReader.get_optional_u8(cr, 9u16) ?? s.access_mode
+            s.device_mode = save.SaveReader.get_optional_u8(cr, 10u16) ?? 0u8
+            s.scheduling_mode = save.SaveReader.get_optional_u8(cr, 11u16) ?? 0u8
+            s.threshold = save.SaveReader.get_optional_i64(cr, 12u16) ?? 0i64
+            s.inverted = save.SaveReader.get_optional_bool(cr, 13u16) ?? false
+            s.relay_pass_mask = save.SaveReader.get_optional_u8(cr, 14u16) ?? 0u8
+            s.drop_or_pickup = save.SaveReader.get_optional_bool(cr, 15u16) ?? false
+            s.crafter_lock_mode = save.SaveReader.get_optional_u8(cr, 16u16) ?? 0u8
+            s.visible_in_manager = save.SaveReader.get_optional_bool(cr, 17u16) ?? true
+            let fc_raw: u8 = save.SaveReader.get_optional_u8(cr, 18u16) ?? 0u8
+            let fc: u64 = if fc_raw.to_u64() < CONFIG_CARD_MAX_FILTERS {
+                fc_raw.to_u64()
+            } else {
+                CONFIG_CARD_MAX_FILTERS
+            }
+            s.filter_count = fc.to_u8()
+            let fi: u64 = 0u64
+            while fi < fc {
+                let bits: u64 = save.SaveReader.get_optional_u64(cr, (100u64 + fi).to_u16()) ?? 0u64
+                s.filters[fi] = resource.key_from_bits(bits)
+                fi += 1u64
+            }
+            out.config_card.snapshot = s
+        }
+    }
+    .Some(move out)
+}
+
+priv fn rhk_world_blob_key() -> u64 {
+    save.world_save_schema_hash(RS_MOD_ID)
+}
+
+priv fn rhk_chunk_coord(block: i32) -> i32 {
+    let v: i64 = block.to_i64()
+    if v >= 0i64 { (v / 16i64).to_i32() } else { ((v - 15i64) / 16i64).to_i32() }
+}
+
+priv fn rhk_primary_controller_chunk(st: RsLiveState) -> (i32, i32, i32) {
+    let i: u64 = 0u64
+    while i < st.world.nodes.ctrl_node.len() {
+        let nid: u64 = st.world.nodes.ctrl_node[i].to_u64()
+        if nid < st.world.nodes.alive.len() && st.world.nodes.alive[nid] {
+            return (
+                st.world.nodes.dim[nid],
+                rhk_chunk_coord(st.world.nodes.x[nid]),
+                rhk_chunk_coord(st.world.nodes.z[nid]),
+            )
+        }
+        i += 1u64
+    }
+    (0i32, 0i32, 0i32)
+}
+
+priv fn rhk_save_handheld(held: RsHandheldActionState) needs { marrow.Save } {
+    let blob: Vec<u8> = rs_encode_handheld_state(held)
+    if blob.len() > 0u64 {
+        let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_HANDHELD, blob.view_of())
+    }
+}
+
+priv fn rhk_load_handheld() -> RsHandheldActionState needs { marrow.Save } {
+    let buf: Vec<u8> = Vec.filled<u8>(RHK_HANDHELD_BUF_MAX, 0u8)
+    let got: i64 = marrow.Save.load_blob(RS_SAVE_KEY_HANDHELD, mut buf.view_of_mut())
+    if got <= 0i64 || got.to_u64() > RHK_HANDHELD_BUF_MAX {
+        return rs_default_handheld_state()
+    }
+    rs_decode_handheld_state(buf.view_of()[0u64..got.to_u64()]) ?? rs_default_handheld_state()
+}
+
+// ---------------------------------------------------------------------------
+// Stateful SDK v2 Hook Dispatchers
+// ---------------------------------------------------------------------------
+
+/// Persists `st` via `encode_rs_live_save` into `marrow.Save` under the canonical world-save key
+/// for `refinedstorage` and updates `RS_CFG_ACTIVE_SCREEN`. Returns `true` on success.
+pub fn rs_hooks_world_save(st: RsLiveState) -> bool needs { marrow.Save } {
+    let blob: Vec<u8> = encode_rs_live_save(st)
+    if blob.len() == 0u64 {
+        return false
+    }
+    let ok: bool = marrow.Save.save_blob(rhk_world_blob_key(), blob.view_of())
+    if ok {
+        let sid: u16 = rs_active_screen_id(st)
+        marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
+        rhk_save_handheld(st.handheld)
+    }
+    ok
+}
+
+/// Loads `st` from `marrow.Save` using `decode_rs_live_save`, resizes the read buffer when the
+/// stored blob exceeds `64 KiB` (capped at `RS_LIVE_SAVE_DEFAULT_MAX_BYTES`), restores the
+/// active screen's `ContainerSession` + `SyncSchema` binding, and returns `true` on success.
+pub fn rs_hooks_world_load(mut st: RsLiveState) -> bool needs { marrow.Save } {
+    let key: u64 = rhk_world_blob_key()
+    let buf: Vec<u8> = Vec.filled<u8>(RHK_INITIAL_LOAD_BUF, 0u8)
+    let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if total <= 0i64 {
+        return false
+    }
+    let need: u64 = total.to_u64()
+    if need > RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64() {
+        return false
+    }
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Save.load_blob(key, mut big.view_of_mut())
+        if got != total {
+            return false
+        }
+        buf = move big
+    }
+    let res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(buf.view_of()[0u64..need])
+    match res {
+        .Ok(decoded) => {
+            let next: RsLiveState = move decoded
+            next.handheld = rhk_load_handheld()
+            let _: bool = RsLiveState.ensure_active_binding(mut next)
+            let sid: u16 = rs_active_screen_id(next)
+            st = move next
+            marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Advances `st` by one server tick, marks persistence dirty, and broadcasts a 24-byte
+/// `RsSyncMsg` on `RS_CHANNEL_SYNC` every 20 ticks. Returns the new `st.world.tick`.
+pub fn rs_hooks_server_tick(mut st: RsLiveState) -> u64 needs { marrow.Core, marrow.Net, marrow.Save } {
+    let _host_tick: u64 = marrow.Core.tick()
+    step_rs_server_tick(mut st)
+    marrow.Save.mark_dirty()
+    if st.world.tick % 20u64 == 0u64 {
+        let pkt: [u8; 24] = [0u8; 24]
+        if encode_sync_msg(st.last_sync, mut pkt) {
+            let (dim, cx, cz): (i32, i32, i32) = rhk_primary_controller_chunk(st)
+            let _: bool = marrow.Net.send_tracking(dim, cx, cz, marrow.channel_hash(RS_CHANNEL_SYNC), pkt)
+        }
+    }
+    st.world.tick
+}
+
+/// Drains queued S2C `RsSyncMsg` snapshots on `RS_CHANNEL_SYNC` into `st.last_sync`.
+/// Returns the number of valid snapshots applied.
+pub fn rs_hooks_client_tick(mut st: RsLiveState) -> u32 needs { marrow.Core, marrow.Input, marrow.Net } {
+    let _tick: u64 = marrow.Core.tick()
+    let _mods: u8 = marrow.Input.mods_mask()
+    let ch: u64 = marrow.channel_hash(RS_CHANNEL_SYNC)
+    let buf: [u8; 24] = [0u8; 24]
+    let applied: u32 = 0u32
+    loop {
+        match marrow.Net.recv(ch, mut buf) {
+            .Some((_sender, plen)) => {
+                if plen.to_u64() == RS_SYNC_MSG_BYTES {
+                    if decode_sync_msg(buf) is .Some(msg) {
+                        st.last_sync = msg
+                        applied += 1u32
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    applied
+}
+
+/// Renders the currently open Refined Storage screen (all 20/20 screens) onto `marrow.UiV2`.
+pub fn rs_hooks_hud_2d(mut st: RsLiveState) -> RsActiveSdkRenderResult needs { marrow.UiV2 } {
+    render_active_rs_screen_sdk(mut st)
+}
+
+/// Places a Refined Storage block identified by canonical `xxh64` `block_hash` at `(dim, x, y, z)`,
+/// marking the chunk section and world save dirty on success.
+pub fn rs_hooks_block_place(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+) -> bool needs { marrow.WorldWrite, marrow.Save } {
+    let .Some((base_id, color)) = rs_block_from_hash(block_hash) else {
+        return false
+    }
+    if !rs_handle_block_place(mut st, dim, x, y, z, base_id, color) {
+        return false
+    }
+    marrow.WorldWrite.mark_section_dirty(dim, rhk_chunk_coord(x), rhk_chunk_coord(y), rhk_chunk_coord(z))
+    marrow.Save.mark_dirty()
+    true
+}
+
+/// Breaks the Refined Storage block at `(dim, x, y, z)`, drops all returned items and unmounted
+/// storage disks into the world via `marrow.WorldWrite.drop_item`, evicts open screen watchers,
+/// and marks the chunk section and world save dirty on success.
+pub fn rs_hooks_block_break(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> RsBlockBreakResult needs { marrow.WorldWrite, marrow.Save } {
+    let res: RsBlockBreakResult = rs_handle_block_break(mut st, dim, x, y, z)
+    if res.broken {
+        let drop_pos: marrow.Vec3d = marrow.Vec3d {
+            x: x.to_f64() + 0.5f64
+            y: y.to_f64() + 0.5f64
+            z: z.to_f64() + 0.5f64
+        }
+        let i: u64 = 0u64
+        while i < res.items.len() {
+            let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, drop_pos, res.items[i])
+            i += 1u64
+        }
+        let di: u64 = 0u64
+        while di < res.disks.len() {
+            let dk: resource.ResourceKey = rs_disk_drop_key(res.disks[di])
+            let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, drop_pos, resource.stack_new(dk, 1i64))
+            di += 1u64
+        }
+        marrow.WorldWrite.mark_section_dirty(dim, rhk_chunk_coord(x), rhk_chunk_coord(y), rhk_chunk_coord(z))
+        marrow.Save.mark_dirty()
+    }
+    res
+}
+
+/// Handles a reach-checked player right-click on `(dim, x, y, z)`, opening the matching screen
+/// session and notifying `marrow.WorldWrite.open_screen` on success.
+pub fn rs_hooks_block_interact(
+    mut st: RsLiveState,
+    player_id: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> Option<(RsActiveScreen, u32)> needs { marrow.WorldWrite } {
+    let res: Option<(RsActiveScreen, u32)> = rs_handle_block_interact_from(
+        mut st,
+        player_id,
+        dim,
+        x,
+        y,
+        z,
+        player_dim,
+        px,
+        py,
+        pz,
+    )
+    if res is .Some((screen, _rev)) {
+        let sid: u16 = rs_screen_id(screen)
+        let _: bool = marrow.WorldWrite.open_screen(player_id.to_u32(), sid, dim, x, y, z)
+    }
+    res
+}
+
+/// Dispatches a `HOOK_ITEM_ACTION` `HostFrame` mailbox against `st` and explicit `held` payload,
+/// forwarding any opened screen (`PortableGrid`, `WirelessGrid`, `WirelessAutocraftingMonitor`)
+/// to `marrow.WorldWrite.open_screen` and marking `marrow.Save` dirty when handled.
+pub fn rs_hooks_item_action_with(
+    mut st: RsLiveState,
+    mut frame: [u8],
+    mut held: RsHandheldActionState,
+) -> RsHookItemActionResult needs { marrow.WorldWrite, marrow.Save } {
+    let res: RsHookItemActionResult = rs_dispatch_hook_item_action(mut st, mut frame, mut held)
+    if res.opened_screen_id != 0u32 {
+        let pid: u64 = st.local_session_player_id
+        let pdim: i32 = st.local_player_dim
+        let px: i32 = st.local_player_x.to_i32()
+        let py: i32 = st.local_player_y.to_i32()
+        let pz: i32 = st.local_player_z.to_i32()
+        if rs_read_item_action_mailbox(frame) is .Some(ctx) {
+            if ctx.actor_entity != 0u64 {
+                pid = ctx.actor_entity
+            }
+            pdim = ctx.player_dim
+            px = ctx.px
+            py = ctx.py
+            pz = ctx.pz
+        }
+        let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), res.opened_screen_id.to_u16(), pdim, px, py, pz)
+    }
+    if res.handled && res.action_res != RS_ACTION_RES_PASS {
+        marrow.Save.mark_dirty()
+    }
+    res
+}
+
+/// Dispatches a `HOOK_ITEM_ACTION` `HostFrame` mailbox using `st.handheld`.
+pub fn rs_hooks_item_action(
+    mut st: RsLiveState,
+    mut frame: [u8],
+) -> RsHookItemActionResult needs { marrow.WorldWrite, marrow.Save } {
+    let held: RsHandheldActionState = std.mem.replace(mut st.handheld, rs_default_handheld_state())
+    let res: RsHookItemActionResult = rs_hooks_item_action_with(mut st, mut frame, mut held)
+    st.handheld = move held
+    res
+}
+
+/// Drains queued 40-byte C2S click packets on `RS_CHANNEL_ACTION` and validates each against
+/// `st.sessions` via `handle_rs_screen_click_from`. Returns the count of accepted clicks.
+pub fn rs_hooks_net_c2s(mut st: RsLiveState) -> u32 needs { marrow.Net } {
+    let ch: u64 = marrow.channel_hash(RS_CHANNEL_ACTION)
+    let buf: [u8; 40] = [0u8; 40]
+    let accepted: u32 = 0u32
+    loop {
+        match marrow.Net.recv(ch, mut buf) {
+            .Some((sender_id, plen)) => {
+                if plen.to_u64() == RS_CLICK_MSG_BYTES {
+                    let screen_id: u16 = wire.get_u32_le(buf, 0u64).to_u16()
+                    let raw_slot: u32 = wire.get_u32_le(buf, 4u64)
+                    let rev: u32 = wire.get_u32_le(buf, 8u64)
+                    let pdim: i32 = wire.get_i32_le(buf, 12u64)
+                    let px: f64 = wire.get_f64_le(buf, 16u64)
+                    let py: f64 = wire.get_f64_le(buf, 24u64)
+                    let pz: f64 = wire.get_f64_le(buf, 32u64)
+                    let shift: bool = (raw_slot & 0x8000_0000u32) != 0u32
+                    let slot: u16 = (raw_slot & 0xFFFFu32).to_u16()
+                    if handle_rs_screen_click_from(mut st, sender_id.to_u64(), screen_id, rev, slot, shift, pdim, px, py, pz) {
+                        accepted += 1u32
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    accepted
+}
+
+/// Receives one 24-byte S2C `RsSyncMsg` snapshot on `RS_CHANNEL_SYNC` into `st.last_sync`.
+/// Returns `true` when a valid snapshot was decoded and applied.
+pub fn rs_hooks_net_s2c(mut st: RsLiveState) -> bool needs { marrow.Net } {
+    let buf: [u8; 24] = [0u8; 24]
+    match marrow.Net.recv(marrow.channel_hash(RS_CHANNEL_SYNC), mut buf) {
+        .Some((_sender, plen)) => {
+            if plen.to_u64() == RS_SYNC_MSG_BYTES {
+                if decode_sync_msg(buf) is .Some(msg) {
+                    st.last_sync = msg
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 0-Argument SDK v2 `bmod_entry` Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Hook entrypoint for `HOOK_INIT` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    marrow.Core.log(marrow.LogLevel.Info, "refinedstorage: SDK v2 init (20 screens)")
+    let probe: [u8; 4] = [0u8; 4]
+    let existing: i64 = marrow.Save.load_blob(rhk_world_blob_key(), mut probe)
+    if existing <= 0i64 {
+        marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "0")
+    }
+}
+
+/// Hook entrypoint for `HOOK_SHUTDOWN` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    marrow.Save.mark_dirty()
+}
+
+/// 0-argument SDK v2 entrypoint for `HOOK_CLIENT_TICK` (see module header for `_v2` suffix).
+/// Drains `RS_CHANNEL_SYNC` and caches the newest 24-byte `RsSyncMsg` under `RS_SAVE_KEY_CLIENT_SYNC`.
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input, marrow.Net, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let _mods: u8 = marrow.Input.mods_mask()
+    let ch: u64 = marrow.channel_hash(RS_CHANNEL_SYNC)
+    let buf: [u8; 24] = [0u8; 24]
+    let latest: [u8; 24] = [0u8; 24]
+    let got_any: bool = false
+    loop {
+        match marrow.Net.recv(ch, mut buf) {
+            .Some((_sender, plen)) => {
+                if plen.to_u64() == RS_SYNC_MSG_BYTES && decode_sync_msg(buf).is_some() {
+                    let i: u64 = 0u64
+                    while i < RS_SYNC_MSG_BYTES {
+                        latest[i] = buf[i]
+                        i += 1u64
+                    }
+                    got_any = true
+                }
+            },
+            .None => break,
+        }
+    }
+    if got_any {
+        let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_CLIENT_SYNC, latest)
+    }
+    got_any
+}
+
+/// 0-argument SDK v2 entrypoint for `HOOK_SERVER_TICK` (see module header for `_v2` suffix).
+/// Loads the persisted `RsLiveState` when present, ticks it via `rs_hooks_server_tick`, and saves
+/// it back. Returns `st.world.tick` (or `marrow.Core.tick()` when no world blob exists yet).
+pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.Net, marrow.Save } {
+    let host_tick: u64 = marrow.Core.tick()
+    let probe: [u8; 4] = [0u8; 4]
+    if marrow.Save.load_blob(rhk_world_blob_key(), mut probe) <= 0i64 {
+        return host_tick
+    }
+    let st: RsLiveState = RsLiveState.new()
+    if !rs_hooks_world_load(mut st) {
+        return host_tick
+    }
+    let next_tick: u64 = rs_hooks_server_tick(mut st)
+    let _: bool = rs_hooks_world_save(st)
+    next_tick
+}
+
+/// 0-argument SDK v2 entrypoint for `HOOK_HUD_2D` (see module header for `_v2` suffix).
+/// Renders the active Refined Storage screen via `render_active_rs_screen_sdk` when
+/// `RS_CFG_ACTIVE_SCREEN` is non-zero. Returns `true` if a screen was rendered.
+pub fn on_hud_2d_v2() -> bool needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let _mods: u8 = marrow.Input.mods_mask()
+    let cfg: str = marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "0")
+    if cfg.len() == 0u64 || cfg == "0" {
+        return false
+    }
+    let st: RsLiveState = RsLiveState.new()
+    if !rs_hooks_world_load(mut st) {
+        return false
+    }
+    let res: RsActiveSdkRenderResult = rs_hooks_hud_2d(mut st)
+    if res.changed || res.applied_clicks > 0u32 {
+        let _: bool = rs_hooks_world_save(st)
+    }
+    res.rendered
+}
+
+/// 0-argument SDK v2 entrypoint for `HOOK_NET_C2S` (see module header for `_v2` suffix).
+/// Drains and validates queued `RS_CHANNEL_ACTION` click packets against persisted `RsLiveState`.
+pub fn on_net_c2s_v2() -> u32 needs { marrow.Core, marrow.Net, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let st: RsLiveState = RsLiveState.new()
+    let ch: u64 = marrow.channel_hash(RS_CHANNEL_ACTION)
+    let buf: [u8; 40] = [0u8; 40]
+    let .Some((first_sender, first_len)) = marrow.Net.recv(ch, mut buf) else {
+        return 0u32
+    }
+    if !rs_hooks_world_load(mut st) {
+        return 0u32
+    }
+    let accepted: u32 = 0u32
+    if first_len.to_u64() == RS_CLICK_MSG_BYTES {
+        let sid: u16 = wire.get_u32_le(buf, 0u64).to_u16()
+        let raw_slot: u32 = wire.get_u32_le(buf, 4u64)
+        let rev: u32 = wire.get_u32_le(buf, 8u64)
+        let pdim: i32 = wire.get_i32_le(buf, 12u64)
+        let px: f64 = wire.get_f64_le(buf, 16u64)
+        let py: f64 = wire.get_f64_le(buf, 24u64)
+        let pz: f64 = wire.get_f64_le(buf, 32u64)
+        if handle_rs_screen_click_from(mut st, first_sender.to_u64(), sid, rev, (raw_slot & 0xFFFFu32).to_u16(), (raw_slot & 0x8000_0000u32) != 0u32, pdim, px, py, pz) {
+            accepted += 1u32
+        }
+    }
+    accepted += rs_hooks_net_c2s(mut st)
+    if accepted > 0u32 {
+        let _: bool = rs_hooks_world_save(st)
+    }
+    accepted
+}
+
+/// 0-argument SDK v2 entrypoint for `HOOK_NET_S2C` (see module header for `_v2` suffix).
+/// Reads one `RsSyncMsg` from `RS_CHANNEL_SYNC` and caches it under `RS_SAVE_KEY_CLIENT_SYNC`.
+pub fn on_net_s2c_v2() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let buf: [u8; 24] = [0u8; 24]
+    match marrow.Net.recv(marrow.channel_hash(RS_CHANNEL_SYNC), mut buf) {
+        .Some((_sender, plen)) => {
+            if plen.to_u64() == RS_SYNC_MSG_BYTES && decode_sync_msg(buf).is_some() {
+                return marrow.Save.save_blob(RS_SAVE_KEY_CLIENT_SYNC, buf)
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn rhk_read_staged_block_event(expected_op: u32) -> Option<RsBlockEvent> needs { marrow.Save } {
+    let raw: [u8; 72] = [0u8; 72]
+    let got: i64 = marrow.Save.load_blob(RS_SAVE_KEY_BLOCK_EVENT, mut raw)
+    if got < RS_BLOCK_EVENT_BYTES.to_i64() {
+        return .None
+    }
+    let .Some(ev) = rs_decode_block_event(raw) else {
+        return .None
+    }
+    if ev.op != expected_op {
+        return .None
+    }
+    .Some(ev)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_BLOCK_PLACE`.
+/// Reads the staged `RsBlockEvent` (when present) and delegates to `rs_hooks_block_place`.
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_PLACE) else {
+        return false
+    }
+    let st: RsLiveState = RsLiveState.new()
+    let _: bool = rs_hooks_world_load(mut st)
+    let ok: bool = rs_hooks_block_place(mut st, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+    if ok {
+        let _: bool = rs_hooks_world_save(st)
+    }
+    ok
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_BLOCK_BREAK`.
+/// Reads the staged `RsBlockEvent` (when present) and delegates to `rs_hooks_block_break`.
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_BREAK) else {
+        return false
+    }
+    let st: RsLiveState = RsLiveState.new()
+    let _: bool = rs_hooks_world_load(mut st)
+    let res: RsBlockBreakResult = rs_hooks_block_break(mut st, ev.dim, ev.x, ev.y, ev.z)
+    if res.broken {
+        let _: bool = rs_hooks_world_save(st)
+    }
+    res.broken
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_BLOCK_INTERACT`.
+/// Reads the staged `RsBlockEvent` (when present) and delegates to `rs_hooks_block_interact`.
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_INTERACT) else {
+        return false
+    }
+    let st: RsLiveState = RsLiveState.new()
+    if !rs_hooks_world_load(mut st) {
+        return false
+    }
+    let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { st.local_session_player_id }
+    let opened: Option<(RsActiveScreen, u32)> = rs_hooks_block_interact(
+        mut st,
+        pid,
+        ev.dim,
+        ev.x,
+        ev.y,
+        ev.z,
+        ev.player_dim,
+        ev.px,
+        ev.py,
+        ev.pz,
+    )
+    if opened.is_some() {
+        let _: bool = rs_hooks_world_save(st)
+        return true
+    }
+    false
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_WORLD_LOAD`.
+/// Validates the stored world save envelope and synchronizes `RS_CFG_ACTIVE_SCREEN`.
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let st: RsLiveState = RsLiveState.new()
+    rs_hooks_world_load(mut st)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_WORLD_SAVE`.
+/// Persists a fresh empty `RsLiveState` when no blob exists yet, or marks the existing blob dirty.
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let probe: [u8; 4] = [0u8; 4]
+    if marrow.Save.load_blob(rhk_world_blob_key(), mut probe) > 0i64 {
+        marrow.Save.mark_dirty()
+        return true
+    }
+    let empty: RsLiveState = RsLiveState.new()
+    rs_hooks_world_save(empty)
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_ITEM_ACTION`.
+/// Reads the staged `HostFrame` mailbox under `RS_SAVE_KEY_ITEM_ACTION`, dispatches through
+/// `rs_hooks_item_action` (which calls `rs_handle_hook_item_action` and handles `PortableGrid`),
+/// writes the updated mailbox result back, and persists state when handled.
+/// Returns the resulting `RS_ACTION_RES_*` discriminant (`RS_ACTION_RES_PASS` when idle).
+pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let frame: [u8; 1600] = [0u8; 1600]
+    let got: i64 = marrow.Save.load_blob(RS_SAVE_KEY_ITEM_ACTION, mut frame)
+    let need: u64 = wire.HF_COMBAT_LOOT_MAILBOX + wire.HF_COMBAT_LOOT_HEADER_BYTES
+    if got < need.to_i64() {
+        return RS_ACTION_RES_PASS
+    }
+    let used: u64 = if got.to_u64() < RHK_ITEM_FRAME_BUF { got.to_u64() } else { RHK_ITEM_FRAME_BUF }
+    let st: RsLiveState = RsLiveState.new()
+    let _: bool = rs_hooks_world_load(mut st)
+    st.handheld = rhk_load_handheld()
+    let res: RsHookItemActionResult = rs_hooks_item_action(mut st, mut frame[0u64..used])
+    if res.handled {
+        let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, frame[0u64..used])
+        let _: bool = rs_hooks_world_save(st)
+    }
+    res.action_res
+}
