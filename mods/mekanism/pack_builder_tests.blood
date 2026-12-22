@@ -551,12 +551,13 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
     let raw = clot.view_of()
     let mcnt = content.clot_content_defs(raw)
 
-    // 11 energy cube + 46 transmitter + 1 bucket_drip.png + 414 items + 38 item models
+    // 11 energy cube + 46 transmitter + 1 bucket_drip.png + 22 per-fluid bucket overlay PNGs + 414 items + 38 item models
     // + 1 blocks atlas + 5 fallback 16x16 PNGs + 6 fluid_tank models + 5 legacy item models
     // + 27 marrow_fallback static models (6 energy_cube block + 5 energy_cube item + 2 wind_generator + 1 atomic_disassembler + 9 gear/robit/meka_tool items + 2 personal_chest + 2 qio_redstone_adapter)
-    // + 22 pure-vanilla worldgen JSONs (11 configured_feature + 11 placed_feature) = 576.
+    // + 22 marrow_fallback bucket item models
+    // + 22 pure-vanilla worldgen JSONs (11 configured_feature + 11 placed_feature) = 620.
     let asset_n = pack.asset_count(raw).to_u64()
-    assert asset_n == 554u64 + (MEK_WORLDGEN_FEATURE_COUNT.to_u64() * 2u64)
+    assert asset_n == 554u64 + (MEK_FLUID_DEF_COUNT.to_u64() * 2u64) + (MEK_WORLDGEN_FEATURE_COUNT.to_u64() * 2u64)
 
     // Standard machines are NOT shadowed (upstream `active=`/`facing=` blockstates bind directly).
     assert pack.lookup_asset(raw, "assets/mekanism/blockstates/enrichment_chamber.json").is_none()
@@ -602,7 +603,7 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
     let .Some(drip_png) = pack.lookup_asset(raw, MEK_BUCKET_DRIP_TEX_PATH) else { assert false; return }
     mpb_t_assert_valid_png_16x16(drip_png)
 
-    // Verify all 22 tinted fluid buckets (`minecraft:constant` tints + 2-layer model).
+    // Verify all 22 precolored fluid buckets (per-fluid overlay PNG, primary + fallback 2-layer models, untinted item def).
     let bucket_count: u32 = 0u32
     let item_n = content.count_of(mcnt, content.TBL_ITEM)
     let ii: u32 = 0u32
@@ -618,7 +619,15 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
                 let path = std.text.from_utf8_lossy(full[col + 1u64..])
                 let fluid_path = std.text.from_utf8_lossy(full[col + 1u64..full.len() - 7u64])
                 let .Some(fdef) = content.find_fluid(mcnt, content.id_hash(ns, fluid_path)) else { assert false; break }
-                let want_rgb: i64 = (fdef.color_rgba >> 8u32).to_i64()
+                let want_rgba: u32 = ((fdef.color_rgba >> 8u32) << 8u32) | 0xFFu32
+                let want_model_ref = mpb_t_join3(ns, ":item/", path)
+                let want_tex_ref = mpb_t_join2(want_model_ref, "_overlay")
+
+                let tp = mpb_t_join3(mpb_t_join2("assets/", ns), "/textures/item/", mpb_t_join2(path, "_overlay.png"))
+                let .Some(tdata) = pack.lookup_asset(raw, tp) else { assert false; break }
+                mpb_t_assert_valid_png_16x16(tdata)
+                let want_ov = mek_bucket_overlay_rgba8(want_rgba)
+                mpb_t_assert_stored_png_rgba_16x16(tdata, want_ov.view_of())
 
                 let ip = mpb_t_join3(mpb_t_join2("assets/", ns), "/items/", mpb_t_join2(path, ".json"))
                 let .Some(idata) = pack.lookup_asset(raw, ip) else { assert false; break }
@@ -626,24 +635,33 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
                     let cur = std.json.Cursor.new(idata)
                     let mdl = cur.field("model")?
                     assert std.bytes.eq(mdl.field("type")?.as_str()?, "minecraft:model")
-                    let tints = mdl.field("tints")?
-                    let t0 = tints.index(0u64)?
-                    let t1 = tints.index(1u64)?
-                    assert std.bytes.eq(t0.field("type")?.as_str()?, "minecraft:constant")
-                    assert t0.field("value")?.as_i64()? == 16_777_215i64
-                    assert std.bytes.eq(t1.field("type")?.as_str()?, "minecraft:constant")
-                    assert t1.field("value")?.as_i64()? == want_rgb
+                    assert std.bytes.eq(mdl.field("model")?.as_str()?, want_model_ref)
+                    let has_tints: bool = try {
+                        let _ = mdl.field("tints")?
+                        true
+                    } catch {
+                        std.json.Bad { .. } => false,
+                    }
+                    assert !has_tints
                     true
                 } catch {
                     std.json.Bad { .. } => false,
                 }
                 assert ok
 
+                let want_model = mpb_t_join3(
+                    "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/bucket\",\"layer1\":\"",
+                    want_tex_ref,
+                    "\"}}",
+                )
                 let mp = mpb_t_join3(mpb_t_join2("assets/", ns), "/models/item/", mpb_t_join2(path, ".json"))
                 let .Some(mdata) = pack.lookup_asset(raw, mp) else { assert false; break }
-                assert mpb_t_bytes_contains(mdata, "minecraft:item/generated")
-                assert mpb_t_bytes_contains(mdata, "minecraft:item/bucket")
-                assert mpb_t_bytes_contains(mdata, "mekanism:item/bucket_drip")
+                assert std.bytes.eq(mdata, want_model)
+                assert !mpb_t_bytes_contains(mdata, "mekanism:item/bucket_drip")
+
+                let fbp = mpb_t_join3(mpb_t_join2("assets/", ns), "/models/marrow_fallback/item/", mpb_t_join2(path, ".json"))
+                let .Some(fbdata) = pack.lookup_asset(raw, fbp) else { assert false; break }
+                assert std.bytes.eq(fbdata, want_model)
                 bucket_count += 1u32
             }
         }
@@ -670,6 +688,7 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
 
     let seen: Map<str, bool> = Map.new()
     let item_def_count: u32 = 0u32
+    let bucket_overlay_png_count: u32 = 0u32
     let idx: u64 = 0u64
     while idx < asset_n {
         let p_off = std.bytes.load_u32_le(sec, 8u64 * asset_n + idx * 4u64).to_u64()
@@ -687,12 +706,19 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
             || mpb_t_starts_with(path_bytes, "data/mekanism/worldgen/")
         assert !mpb_t_bytes_contains(path_bytes, "/lang/")
         if mpb_t_ends_with(path_bytes, ".png") {
-            assert std.bytes.eq(path_bytes, MEK_BUCKET_DRIP_TEX_PATH)
-                || std.bytes.eq(path_bytes, MEK_FALLBACK_ENERGY_TEX_PATH)
-                || std.bytes.eq(path_bytes, MEK_FALLBACK_LIQUID_TEX_PATH)
-                || std.bytes.eq(path_bytes, MEK_FALLBACK_STEAM_TEX_PATH)
-                || std.bytes.eq(path_bytes, MEK_FALLBACK_ROBIT_TEX_PATH)
-                || std.bytes.eq(path_bytes, MEK_FALLBACK_XP_UPGRADE_TEX_PATH)
+            let is_bucket_overlay = mpb_t_ends_with(path_bytes, "_bucket_overlay.png")
+                && (mpb_t_starts_with(path_bytes, "assets/mekanism/textures/item/")
+                    || mpb_t_starts_with(path_bytes, "assets/mekanismgenerators/textures/item/"))
+            if is_bucket_overlay {
+                bucket_overlay_png_count += 1u32
+            } else {
+                assert std.bytes.eq(path_bytes, MEK_BUCKET_DRIP_TEX_PATH)
+                    || std.bytes.eq(path_bytes, MEK_FALLBACK_ENERGY_TEX_PATH)
+                    || std.bytes.eq(path_bytes, MEK_FALLBACK_LIQUID_TEX_PATH)
+                    || std.bytes.eq(path_bytes, MEK_FALLBACK_STEAM_TEX_PATH)
+                    || std.bytes.eq(path_bytes, MEK_FALLBACK_ROBIT_TEX_PATH)
+                    || std.bytes.eq(path_bytes, MEK_FALLBACK_XP_UPGRADE_TEX_PATH)
+            }
             mpb_t_assert_valid_png_16x16(data)
         } else {
             mpb_t_assert_valid_json(data)
@@ -718,6 +744,7 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
         idx += 1u64
     }
     assert item_def_count == MEK_UPSTREAM_ITEM_DEF_COUNT
+    assert bucket_overlay_png_count == MEK_FLUID_DEF_COUNT
 
     // Verify blocks atlas overlay, fallback textures, and all 10 legacy/fluid_tank models exist.
     let .Some(atlas) = pack.lookup_asset(raw, MEK_BLOCKS_ATLAS_PATH) else { assert false; return }
@@ -1398,4 +1425,102 @@ test "build_mekanism_mcnt_clot emits 11 pure-vanilla worldgen ore and salt featu
     assert pack.lookup_asset(dp_clot.view_of(), "data/mekanism/worldgen/configured_feature/ore_tin_small.json").is_some()
     assert pack.lookup_asset(dp_clot.view_of(), "data/mekanism/worldgen/placed_feature/salt.json").is_some()
     assert pack.lookup_asset(dp_clot.view_of(), "data/mekanism/worldgen/configured_feature/ore_tin_small_retrogen.json").is_none()
+}
+
+priv fn mpb_t_assert_stored_png_rgba_16x16(data: [u8], want_rgba: [u8]) {
+    assert want_rgba.len() == MEK_BUCKET_SPRITE_BYTES
+    let pos: u64 = 8u64
+    let checked_idat: bool = false
+    while pos + 12u64 <= data.len() {
+        let clen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        let kind = data[pos + 4u64..pos + 8u64]
+        let body = data[pos + 8u64..pos + 8u64 + clen]
+        if std.bytes.eq(kind, "IDAT") {
+            let raw_len: u64 = 16u64 * 65u64
+            assert body.len() == raw_len + 11u64
+            assert body[0u64] == 0x78u8 && body[1u64] == 0x01u8 && body[2u64] == 0x01u8
+            let y: u64 = 0u64
+            while y < 16u64 {
+                let row_base: u64 = 7u64 + y * 65u64
+                assert body[row_base] == 0u8
+                assert std.bytes.eq(body[row_base + 1u64..row_base + 65u64], want_rgba[y * 64u64..(y + 1u64) * 64u64])
+                y += 1u64
+            }
+            checked_idat = true
+        }
+        pos += 12u64 + clen
+    }
+    assert checked_idat
+}
+
+priv fn mpb_t_assert_bucket_pixel(data: [u8], x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) {
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let clen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        let kind = data[pos + 4u64..pos + 8u64]
+        if std.bytes.eq(kind, "IDAT") {
+            let off: u64 = pos + 8u64 + 7u64 + y * 65u64 + 1u64 + x * 4u64
+            assert data[off] == r
+            assert data[off + 1u64] == g
+            assert data[off + 2u64] == b
+            assert data[off + 3u64] == a
+            return
+        }
+        pos += 12u64 + clen
+    }
+    assert false
+}
+
+test "build_mekanism_mcnt_clot emits distinct precolored bucket overlays and fallback models" {
+    let clot_a = build_mekanism_mcnt_clot()
+    let clot_b = build_mekanism_mcnt_clot()
+    let raw = clot_a.view_of()
+    assert std.bytes.eq(raw, clot_b.view_of())
+
+    let .Some(mask_png) = pack.lookup_asset(raw, MEK_BUCKET_DRIP_TEX_PATH) else { assert false; return }
+    let .Some(ox_png) = pack.lookup_asset(raw, "assets/mekanism/textures/item/oxygen_bucket_overlay.png") else { assert false; return }
+    let .Some(cl_png) = pack.lookup_asset(raw, "assets/mekanism/textures/item/chlorine_bucket_overlay.png") else { assert false; return }
+    let .Some(h2_png) = pack.lookup_asset(raw, "assets/mekanism/textures/item/hydrogen_bucket_overlay.png") else { assert false; return }
+    let .Some(bio_png) = pack.lookup_asset(raw, "assets/mekanismgenerators/textures/item/bioethanol_bucket_overlay.png") else { assert false; return }
+
+    // Non-white fluids diverge from each other and from the white base mask; hydrogen stays pure white.
+    assert !std.bytes.eq(ox_png, cl_png)
+    assert !std.bytes.eq(ox_png, mask_png)
+    assert !std.bytes.eq(cl_png, mask_png)
+    assert !std.bytes.eq(bio_png, mask_png)
+    assert std.bytes.eq(h2_png, mask_png)
+
+    // Peak meniscus pixel (7, 4) has shade 255 -> exact fluid RGB; corner (0, 0) stays transparent.
+    let .Some(ox_rgb) = mek_bucket_tint_rgb(FLUID_OXYGEN) else { assert false; return }
+    let .Some(cl_rgb) = mek_bucket_tint_rgb(FLUID_CHLORINE) else { assert false; return }
+    let .Some(bio_rgb) = mek_bucket_tint_rgb(FLUID_DEF_BIOETHANOL) else { assert false; return }
+    mpb_t_assert_bucket_pixel(ox_png, 7u64, 4u64, ((ox_rgb >> 16u32) & 0xFFu32).to_u8(), ((ox_rgb >> 8u32) & 0xFFu32).to_u8(), (ox_rgb & 0xFFu32).to_u8(), 255u8)
+    mpb_t_assert_bucket_pixel(ox_png, 0u64, 0u64, 0u8, 0u8, 0u8, 0u8)
+    mpb_t_assert_bucket_pixel(cl_png, 7u64, 4u64, ((cl_rgb >> 16u32) & 0xFFu32).to_u8(), ((cl_rgb >> 8u32) & 0xFFu32).to_u8(), (cl_rgb & 0xFFu32).to_u8(), 255u8)
+    mpb_t_assert_bucket_pixel(bio_png, 7u64, 4u64, ((bio_rgb >> 16u32) & 0xFFu32).to_u8(), ((bio_rgb >> 8u32) & 0xFFu32).to_u8(), (bio_rgb & 0xFFu32).to_u8(), 255u8)
+
+    // Primary and marrow_fallback models match identically for both namespaces; item defs stay untinted.
+    let want_ox_model = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/bucket\",\"layer1\":\"mekanism:item/oxygen_bucket_overlay\"}}"
+    mpb_t_assert_asset_str(raw, "assets/mekanism/models/item/oxygen_bucket.json", want_ox_model)
+    mpb_t_assert_asset_str(raw, "assets/mekanism/models/marrow_fallback/item/oxygen_bucket.json", want_ox_model)
+    mpb_t_assert_asset_str(raw, "assets/mekanism/items/oxygen_bucket.json", "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"mekanism:item/oxygen_bucket\"}}")
+
+    let want_bio_model = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/bucket\",\"layer1\":\"mekanismgenerators:item/bioethanol_bucket_overlay\"}}"
+    mpb_t_assert_asset_str(raw, "assets/mekanismgenerators/models/item/bioethanol_bucket.json", want_bio_model)
+    mpb_t_assert_asset_str(raw, "assets/mekanismgenerators/models/marrow_fallback/item/bioethanol_bucket.json", want_bio_model)
+    mpb_t_assert_asset_str(raw, "assets/mekanismgenerators/items/bioethanol_bucket.json", "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"mekanismgenerators:item/bioethanol_bucket\"}}")
+
+    // All 22 fluid bucket overlay PNGs are pairwise distinct.
+    let seen_hashes: Map<u64, bool> = Map.new()
+    let fid: u16 = 3u16
+    while fid <= FLUID_DEF_BIOETHANOL {
+        let .Some(pair) = fluid_registry_id(fid) else { assert false; return }
+        let ov_path = mpb_t_join3(mpb_t_join2("assets/", pair.0), "/textures/item/", mpb_t_join2(pair.1, "_bucket_overlay.png"))
+        let .Some(ov_png) = pack.lookup_asset(raw, ov_path) else { assert false; return }
+        let h = std.hash.xxh64(ov_png, 0u64)
+        assert !seen_hashes.contains(h)
+        seen_hashes.insert(h, true)
+        fid += 1u16
+    }
+    assert seen_hashes.len() == MEK_FLUID_DEF_COUNT.to_u64()
 }
