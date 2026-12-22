@@ -7,16 +7,20 @@
  * both full-frame normalized RGBA MAE (default 0.002) and exact cropped GUI or
  * 3D-model region MAE (default 0.001, plus changed-pixel percentage <= 0.5%).
  *
- * Uses `marrow diff-png` when a compiled CLI binary is available (writing
- * exact pure-TypeScript PNG crop pairs into a temporary folder deleted in
- * `finally`), and otherwise uses Marrow's pure-Bun PNG codec and 5x diff
- * comparator in `tests/e2e/snapshot.ts`.
+ * Delegates full-frame and cropped PNG MAE diffing directly to
+ * `marrow diff-png --crop x,y,w,h --max-mae <val> --diff-out <path> --json`
+ * (resolving `MARROW_BIN`, `MARROW_EXE`, repo-local binaries, `PATH`, and
+ * `~/.local/bin`) with zero JS PNG decoding or temporary crop files on the
+ * `marrow` engine path. Enforces `ALSOFT_DRIVERS=null` and muted `options.txt`
+ * (`soundCategory_master:0.0`, `narrator:0`, `tutorialStep:none`) on every
+ * capture session.
  *
  * Usage:
  *   bun tests/e2e/mod_parity.ts --list [--mod <name>] [--case <id>] [--ref-dir <dir>] [--json]
  *   bun tests/e2e/mod_parity.ts --compare <ref-dir> <marrow-dir> [options]
  *   bun tests/e2e/mod_parity.ts --crop-only <in.png> <x,y,w,h> <out.png> [--json]
  *   bun tests/e2e/mod_parity.ts --check-missing <ref-dir> [--mod <name>] [--case <id>] [--strict] [--json]
+ *   bun tests/e2e/mod_parity.ts --prepare-capture <game-dir> [--cases <file>] [--json]
  *   bun tests/e2e/mod_parity.ts --self-test [--json]
  */
 
@@ -50,6 +54,11 @@ import {
 
 export type CropRect = [number, number, number, number];
 export type ReferenceMode = "upstream_neoforge" | "golden";
+export type RefStatus =
+  | "jar_present"
+  | "missing_upstream_jar"
+  | "golden_present"
+  | "missing_golden";
 export type DiffEngineOption = "auto" | "marrow" | "ts";
 export type ResolvedDiffEngine = "marrow" | "ts";
 export type CaseStatus = "PASS" | "FAIL" | "MISSING_REF" | "MISSING_ACTUAL";
@@ -62,6 +71,11 @@ export interface ParityStep {
   save?: string;
   requires?: string;
 }
+
+export type ParityAssertion =
+  | { type: "state_eq"; field: string; value: string | number | boolean }
+  | { type: "tree_node"; id: string; role?: string; nonzero_bounds: boolean }
+  | { type: "pixel_bounds_nonzero"; region: "crop" | "full" };
 
 export interface ParityCamera {
   x: number;
@@ -80,6 +94,7 @@ export interface ParityDefaults {
   time: number;
   weather: string;
   env?: Record<string, string>;
+  options?: Record<string, string | number | boolean>;
   max_mae_full: number;
   max_mae_crop: number;
   max_changed_pixel_pct: number;
@@ -92,8 +107,13 @@ export interface ParityCase {
   title?: string;
   description?: string;
   reference_mode: ReferenceMode;
+  ref_status?: RefStatus;
   golden_path?: string;
   mc_version: string;
+  mc_versions?: string[];
+  seed?: string;
+  viewport?: [number, number];
+  gui_scale?: number;
   camera: ParityCamera;
   crop?: CropRect;
   max_mae_full: number;
@@ -101,6 +121,7 @@ export interface ParityCase {
   max_changed_pixel_pct: number;
   setup?: string;
   steps?: ParityStep[];
+  assertions?: ParityAssertion[];
 }
 
 export interface ParityManifest {
@@ -198,6 +219,113 @@ const TEMP_BASE = join(
 );
 export const DEFAULT_DIFF_DIR = join(TEMP_BASE, "marrow-parity-diffs");
 export const CANONICAL_SEED = 0x6d6172726f77;
+export const CANONICAL_SEED_HEX = "0x6D6172726F77";
+export const CANONICAL_VIEWPORT: readonly [number, number] = [1280, 720];
+export const CANONICAL_GUI_SCALE = 2;
+export const REQUIRED_MUTED_OPTIONS: Readonly<Record<string, string>> = Object.freeze({
+  soundCategory_master: "0.0",
+  narrator: "0",
+  tutorialStep: "none",
+});
+export const VALID_REF_STATUSES: ReadonlySet<RefStatus> = new Set<RefStatus>([
+  "jar_present",
+  "missing_upstream_jar",
+  "golden_present",
+  "missing_golden",
+]);
+export const VALID_AGENT_GET_ROUTES: ReadonlySet<string> = new Set([
+  "/state",
+  "/tree",
+  "/screenshot",
+  "/bench",
+  "/logs",
+  "/events",
+  "/record/status",
+  "/trace/last",
+  "/trace/export",
+]);
+export const VALID_AGENT_POST_ROUTES: ReadonlySet<string> = new Set([
+  "/act",
+  "/wait",
+  "/config",
+  "/record/start",
+  "/record/stop",
+  "/trace/start",
+  "/trace/stop",
+]);
+/** Core 12 POST /act verbs from parse_action_bytes in packages/agent/agent/lib.blood. */
+export const VALID_AGENT_CORE_ACT_VERBS: ReadonlySet<string> = new Set([
+  "key",
+  "click",
+  "slider",
+  "text",
+  "toggle",
+  "pack",
+  "knob",
+  "cmd",
+  "clock",
+  "mod_reload",
+  "mod_toggle",
+  "quit",
+]);
+/** Wave 6 POST /act verbs from handle_bot_media_action and dispatch_world_act in packages/agent/agent/bot_media.blood. */
+export const VALID_AGENT_BOT_ACT_VERBS: ReadonlySet<string> = new Set([
+  "move",
+  "look",
+  "goto",
+  "stop",
+  "dig",
+  "place",
+  "interact",
+  "use_item",
+  "attack",
+  "teleport",
+  "give",
+  "spawn_entity",
+  "fill_blocks",
+  "load_schematic",
+  "load_chunk",
+  "unload_chunk",
+  "save_world",
+  "reload_world",
+  "set_time",
+  "set_weather",
+  "chat",
+  "click_slot",
+  "select_hotbar",
+  "type_text",
+  "set_pack",
+  "set_knob",
+]);
+export const VALID_AGENT_ACT_VERBS: ReadonlySet<string> = new Set([
+  ...VALID_AGENT_CORE_ACT_VERBS,
+  ...VALID_AGENT_BOT_ACT_VERBS,
+]);
+/** Wait predicate keys from handle_wait_request in packages/agent/agent/lib.blood. */
+export const VALID_WAIT_PREDICATES: ReadonlySet<string> = new Set([
+  "frames",
+  "tree_has",
+  "state_eq",
+  "idle",
+  "splash_done",
+  "job_done",
+]);
+/** State field names from state_field_equals in packages/agent/agent/lib.blood. */
+export const VALID_STATE_FIELDS: ReadonlySet<string> = new Set([
+  "clock_mode",
+  "quit_requested",
+  "splash_done",
+  "recording",
+  "tracing",
+  "mc_version",
+  "active_pack",
+  "dim",
+  "mod_count",
+  "quarantined_count",
+  "trap_count",
+  "frame",
+  "active_job_id",
+]);
 const CASE_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const MOD_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
@@ -357,10 +485,109 @@ function assertSafeModName(mod: string): string {
   return mod;
 }
 
-function buildSubprocessEnv(): Record<string, string | undefined> {
-  return {
+export function buildCaptureEnv(
+  extra?: Record<string, string | undefined>
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {
     ...process.env,
-    ALSOFT_DRIVERS: "null",
+    ...extra,
+  };
+  // Always silence OpenAL Soft on every parity capture or subprocess.
+  delete env.ALSOFT_WAVE_OUT;
+  env.ALSOFT_DRIVERS = "null";
+  return env;
+}
+
+function buildSubprocessEnv(): Record<string, string | undefined> {
+  return buildCaptureEnv();
+}
+
+function formatOptionValue(key: string, val: string | number | boolean): string {
+  if (key in REQUIRED_MUTED_OPTIONS) {
+    return REQUIRED_MUTED_OPTIONS[key]!;
+  }
+  if (typeof val === "boolean") return val ? "true" : "false";
+  return String(val);
+}
+
+export function formatOptionsTxt(
+  defaults: ParityDefaults,
+  overrides?: Record<string, string | number | boolean>,
+  existingContent?: string
+): string {
+  const map = new Map<string, string>();
+  if (existingContent) {
+    for (const rawLine of existingContent.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const sep = line.indexOf(":");
+      if (sep <= 0) continue;
+      const k = line.slice(0, sep).trim();
+      const v = line.slice(sep + 1).trim();
+      if (k.length > 0) map.set(k, v);
+    }
+  }
+  if (defaults.options) {
+    for (const [k, v] of Object.entries(defaults.options)) {
+      map.set(k, formatOptionValue(k, v));
+    }
+  }
+  if (!map.has("guiScale")) map.set("guiScale", String(defaults.guiScale));
+  if (!map.has("overrideWidth")) map.set("overrideWidth", String(defaults.width));
+  if (!map.has("overrideHeight")) map.set("overrideHeight", String(defaults.height));
+  if (overrides) {
+    for (const [k, v] of Object.entries(overrides)) {
+      map.set(k, formatOptionValue(k, v));
+    }
+  }
+  for (const [k, v] of Object.entries(REQUIRED_MUTED_OPTIONS)) {
+    map.set(k, v);
+  }
+  const keys = [...map.keys()].sort();
+  return keys.map((k) => `${k}:${map.get(k)!}`).join("\n") + "\n";
+}
+
+export function verifyMutedOptionsTxt(content: string): string[] {
+  const map = new Map<string, string>();
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const sep = line.indexOf(":");
+    if (sep <= 0) continue;
+    map.set(line.slice(0, sep).trim(), line.slice(sep + 1).trim());
+  }
+  const errors: string[] = [];
+  for (const [k, expected] of Object.entries(REQUIRED_MUTED_OPTIONS)) {
+    const actual = map.get(k);
+    if (actual !== expected) {
+      errors.push(`options.txt must set ${k}:${expected} (got ${actual ?? "<missing>"})`);
+    }
+  }
+  return errors;
+}
+
+export function prepareCaptureSessionDir(
+  gameDir: string,
+  defaults: ParityDefaults,
+  overrides?: Record<string, string | number | boolean>
+): { gameDir: string; optionsPath: string; env: Record<string, string | undefined> } {
+  const safeDir = resolveSafeOutputDir(gameDir, "capture game directory");
+  mkdirSync(safeDir, { recursive: true });
+  const optionsPath = resolveSafeOutputFile("options.txt", "options.txt", safeDir);
+  let existing: string | undefined;
+  if (existsSync(optionsPath)) {
+    existing = readFileSync(optionsPath, "utf8");
+  }
+  const rendered = formatOptionsTxt(defaults, overrides, existing);
+  const errs = verifyMutedOptionsTxt(rendered);
+  if (errs.length > 0) {
+    throw new Error(`Refusing unmuted capture options.txt: ${errs.join("; ")}`);
+  }
+  writeFileSync(optionsPath, rendered, "utf8");
+  return {
+    gameDir: safeDir,
+    optionsPath,
+    env: buildCaptureEnv(),
   };
 }
 
@@ -465,9 +692,15 @@ function validateStep(raw: unknown, label: string): ParityStep {
   ) {
     throw new Error(`Invalid ${label}.path: expected agent route starting with '/'`);
   }
-  const route = stepPath.split("?", 1)[0]!;
+  const qIdx = stepPath.indexOf("?");
+  const route = qIdx === -1 ? stepPath : stepPath.slice(0, qIdx);
+  const query = qIdx === -1 ? "" : stepPath.slice(qIdx + 1);
   if (route.split("/").some((seg) => seg === "..")) {
     throw new Error(`Invalid ${label}.path: path traversal segment rejected`);
+  }
+  const allowedRoutes = method === "GET" ? VALID_AGENT_GET_ROUTES : VALID_AGENT_POST_ROUTES;
+  if (!allowedRoutes.has(route)) {
+    throw new Error(`Invalid ${label}: unsupported ${method} agent route '${route}'`);
   }
 
   let body: Record<string, unknown> | undefined;
@@ -488,6 +721,33 @@ function validateStep(raw: unknown, label: string): ParityStep {
     if (typeof body.type !== "string" || !ACT_TYPE_RE.test(body.type)) {
       throw new Error(`Invalid ${label}.body.type: expected lowercase action name`);
     }
+    if (!VALID_AGENT_ACT_VERBS.has(body.type)) {
+      throw new Error(
+        `Invalid ${label}.body.type: unknown agent action verb '${body.type}' (must match packages/agent/agent/lib.blood)`
+      );
+    }
+    if (body.type === "cmd" && (typeof body.text !== "string" || body.text.length === 0)) {
+      throw new Error(`Invalid ${label}.body.text: cmd requires non-empty string`);
+    }
+    if (
+      body.type === "select_hotbar" &&
+      (typeof body.slot !== "number" || !Number.isSafeInteger(body.slot) || body.slot < 0 || body.slot > 8)
+    ) {
+      throw new Error(`Invalid ${label}.body.slot: select_hotbar requires integer in [0, 8]`);
+    }
+    if (body.type === "key" && body.key === undefined && body.code === undefined) {
+      throw new Error(`Invalid ${label}.body: key requires 'key' or 'code'`);
+    }
+    if (body.type === "click" && (typeof body.id !== "string" || body.id.length === 0)) {
+      throw new Error(`Invalid ${label}.body.id: click requires non-empty string`);
+    }
+    if (
+      (body.type === "teleport" || body.type === "interact" || body.type === "place") &&
+      body.pos === undefined &&
+      body.x === undefined
+    ) {
+      throw new Error(`Invalid ${label}.body: ${body.type} requires 'pos' or 'x/y/z'`);
+    }
   } else if (route === "/wait") {
     if (method !== "POST" || !body) {
       throw new Error(`Invalid ${label}: /wait requires POST with a JSON body`);
@@ -496,11 +756,25 @@ function validateStep(raw: unknown, label: string): ParityStep {
     if (predicateKeys.length === 0) {
       throw new Error(`Invalid ${label}.body: /wait requires at least one predicate field`);
     }
+    for (const pk of predicateKeys) {
+      if (!VALID_WAIT_PREDICATES.has(pk)) {
+        throw new Error(`Invalid ${label}.body.${pk}: unknown /wait predicate`);
+      }
+    }
     if (
       body.frames !== undefined &&
       (typeof body.frames !== "number" || !Number.isSafeInteger(body.frames) || body.frames < 0)
     ) {
       throw new Error(`Invalid ${label}.body.frames: expected non-negative integer`);
+    }
+    if (
+      body.tree_has !== undefined &&
+      (typeof body.tree_has !== "string" || body.tree_has.length === 0)
+    ) {
+      throw new Error(`Invalid ${label}.body.tree_has: expected non-empty string`);
+    }
+    if (body.splash_done !== undefined && body.splash_done !== true) {
+      throw new Error(`Invalid ${label}.body.splash_done: expected true`);
     }
     if (
       body.timeout_ms !== undefined &&
@@ -519,10 +793,18 @@ function validateStep(raw: unknown, label: string): ParityStep {
       throw new Error(`Invalid ${label}.body.value: expected string`);
     }
   } else if (route === "/screenshot") {
-    if (method !== "GET") {
-      throw new Error(`Invalid ${label}: /screenshot requires GET`);
+    if (query.length > 0) {
+      for (const pair of query.split("&")) {
+        const [k, v = ""] = pair.split("=", 2);
+        if (k === "path") {
+          throw new Error(`Invalid ${label}.path: /screenshot must not pass disallowed 'path' query param`);
+        }
+        if (k === "stage" && v !== "final" && v !== "world" && v !== "ui") {
+          throw new Error(`Invalid ${label}.path: /screenshot stage must be final, world, or ui`);
+        }
+      }
     }
-  } else if (method === "POST" && !body) {
+  } else if (method === "POST" && !body && route !== "/record/stop" && route !== "/trace/stop") {
     throw new Error(`Invalid ${label}: POST step requires a JSON body`);
   }
 
@@ -558,6 +840,55 @@ function validateSteps(raw: unknown, label: string): ParityStep[] {
     throw new Error(`Invalid ${label}: expected non-empty array of steps`);
   }
   return raw.map((item, idx) => validateStep(item, `${label}[${idx}]`));
+}
+
+function validateAssertion(raw: unknown, label: string): ParityAssertion {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid ${label}: expected assertion object`);
+  }
+  const kind = raw.type;
+  if (kind === "state_eq") {
+    if (typeof raw.field !== "string" || !VALID_STATE_FIELDS.has(raw.field)) {
+      throw new Error(`Invalid ${label}.field: unknown state field '${String(raw.field)}'`);
+    }
+    const v = raw.value;
+    if (
+      typeof v !== "string" &&
+      typeof v !== "boolean" &&
+      !(typeof v === "number" && Number.isFinite(v))
+    ) {
+      throw new Error(`Invalid ${label}.value: expected string, boolean, or finite number`);
+    }
+    return { type: "state_eq", field: raw.field, value: v };
+  }
+  if (kind === "tree_node") {
+    if (typeof raw.id !== "string" || raw.id.trim().length === 0) {
+      throw new Error(`Invalid ${label}.id: expected non-empty string`);
+    }
+    if (typeof raw.nonzero_bounds !== "boolean") {
+      throw new Error(`Invalid ${label}.nonzero_bounds: expected boolean`);
+    }
+    if (raw.role !== undefined && (typeof raw.role !== "string" || raw.role.trim().length === 0)) {
+      throw new Error(`Invalid ${label}.role: expected non-empty string`);
+    }
+    return raw.role !== undefined
+      ? { type: "tree_node", id: raw.id, role: raw.role, nonzero_bounds: raw.nonzero_bounds }
+      : { type: "tree_node", id: raw.id, nonzero_bounds: raw.nonzero_bounds };
+  }
+  if (kind === "pixel_bounds_nonzero") {
+    if (raw.region !== "crop" && raw.region !== "full") {
+      throw new Error(`Invalid ${label}.region: expected 'crop' or 'full'`);
+    }
+    return { type: "pixel_bounds_nonzero", region: raw.region };
+  }
+  throw new Error(`Invalid ${label}.type: unknown assertion type '${String(kind)}'`);
+}
+
+function validateAssertions(raw: unknown, label: string): ParityAssertion[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`Invalid ${label}: expected non-empty array of assertions`);
+  }
+  return raw.map((item, idx) => validateAssertion(item, `${label}[${idx}]`));
 }
 
 export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
@@ -660,6 +991,70 @@ export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
       resolveSafeReadPath(raw.golden_path, `${id}.golden_path`, REPO_ROOT);
       goldenPath = raw.golden_path.trim();
     }
+    let refStatus: RefStatus | undefined;
+    if (raw.ref_status !== undefined && raw.ref_status !== null) {
+      if (typeof raw.ref_status !== "string" || !VALID_REF_STATUSES.has(raw.ref_status as RefStatus)) {
+        throw new Error(`Invalid ref_status on '${id}': ${String(raw.ref_status)}`);
+      }
+      refStatus = raw.ref_status as RefStatus;
+      if (refMode === "golden" && refStatus !== "golden_present" && refStatus !== "missing_golden") {
+        throw new Error(`Invalid ref_status '${refStatus}' on golden case '${id}'`);
+      }
+      if (
+        refMode === "upstream_neoforge" &&
+        refStatus !== "jar_present" &&
+        refStatus !== "missing_upstream_jar"
+      ) {
+        throw new Error(`Invalid ref_status '${refStatus}' on upstream_neoforge case '${id}'`);
+      }
+    }
+    let mcVersions: string[] | undefined;
+    if (raw.mc_versions !== undefined && raw.mc_versions !== null) {
+      if (
+        !Array.isArray(raw.mc_versions) ||
+        raw.mc_versions.length === 0 ||
+        raw.mc_versions.some((v) => typeof v !== "string" || v.trim().length === 0)
+      ) {
+        throw new Error(`Invalid mc_versions on '${id}': expected non-empty string array`);
+      }
+      mcVersions = raw.mc_versions as string[];
+      if (!mcVersions.includes(raw.mc_version)) {
+        throw new Error(`Invalid mc_versions on '${id}': must include mc_version '${raw.mc_version}'`);
+      }
+    }
+    let seedStr: string | undefined;
+    if (raw.seed !== undefined && raw.seed !== null) {
+      if (typeof raw.seed !== "string" || !/^0x[0-9a-fA-F]+$/.test(raw.seed)) {
+        throw new Error(`Invalid seed on '${id}': expected hex string like ${CANONICAL_SEED_HEX}`);
+      }
+      seedStr = raw.seed;
+    }
+    let viewport: [number, number] | undefined;
+    if (raw.viewport !== undefined && raw.viewport !== null) {
+      if (
+        !Array.isArray(raw.viewport) ||
+        raw.viewport.length !== 2 ||
+        !Number.isSafeInteger(raw.viewport[0]) ||
+        !Number.isSafeInteger(raw.viewport[1]) ||
+        raw.viewport[0] <= 0 ||
+        raw.viewport[1] <= 0
+      ) {
+        throw new Error(`Invalid viewport on '${id}': expected [width, height] positive integers`);
+      }
+      viewport = [raw.viewport[0] as number, raw.viewport[1] as number];
+    }
+    let guiScale: number | undefined;
+    if (raw.gui_scale !== undefined && raw.gui_scale !== null) {
+      if (
+        typeof raw.gui_scale !== "number" ||
+        !Number.isSafeInteger(raw.gui_scale) ||
+        raw.gui_scale < 1 ||
+        raw.gui_scale > 16
+      ) {
+        throw new Error(`Invalid gui_scale on '${id}': expected integer in [1, 16]`);
+      }
+      guiScale = raw.gui_scale;
+    }
     cases.push({
       id,
       mod,
@@ -667,8 +1062,13 @@ export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
       title: typeof raw.title === "string" ? raw.title : undefined,
       description: typeof raw.description === "string" ? raw.description : undefined,
       reference_mode: refMode,
+      ...(refStatus !== undefined ? { ref_status: refStatus } : {}),
       golden_path: goldenPath,
       mc_version: raw.mc_version,
+      ...(mcVersions !== undefined ? { mc_versions: mcVersions } : {}),
+      ...(seedStr !== undefined ? { seed: seedStr } : {}),
+      ...(viewport !== undefined ? { viewport } : {}),
+      ...(guiScale !== undefined ? { gui_scale: guiScale } : {}),
       camera: {
         x: cam.x as number,
         y: cam.y as number,
@@ -690,6 +1090,10 @@ export function loadManifest(manifestPath = DEFAULT_CASES_PATH): {
       steps:
         raw.steps !== undefined && raw.steps !== null
           ? validateSteps(raw.steps, `${id}.steps`)
+          : undefined,
+      assertions:
+        raw.assertions !== undefined && raw.assertions !== null
+          ? validateAssertions(raw.assertions, `${id}.assertions`)
           : undefined,
     });
   }
@@ -745,7 +1149,18 @@ function isExecutableFile(filePath: string): boolean {
 }
 
 export function findMarrowExe(explicit?: string | null): string | null {
-  const repoFound = findRepoMarrowExe(explicit);
+  const prioritized: Array<[string | undefined | null, string]> = [
+    [explicit, "marrow binary"],
+    [process.env.MARROW_BIN, "MARROW_BIN"],
+    [process.env.MARROW_EXE, "MARROW_EXE"],
+  ];
+  for (const [raw, label] of prioritized) {
+    if (!raw || raw.trim().length === 0) continue;
+    const cleaned = assertSafePathSyntax(raw, label);
+    const resolved = resolve(process.cwd(), cleaned);
+    if (isExecutableFile(resolved)) return resolved;
+  }
+  const repoFound = findRepoMarrowExe(null);
   if (repoFound && isExecutableFile(repoFound)) {
     return repoFound;
   }
@@ -790,11 +1205,12 @@ function resolveDiffEngine(
   if (requested === "ts") {
     return { engine: "ts", marrowExe: null };
   }
-  const envExe = process.env.MARROW_EXE ? assertSafePathSyntax(process.env.MARROW_EXE, "MARROW_EXE") : null;
-  const found = findMarrowExe(envExe);
+  const found = findMarrowExe(null);
   if (requested === "marrow") {
     if (!found) {
-      throw new Error("Requested --engine marrow, but marrow CLI binary was not found. Pass --marrow-exe <path> or use --engine auto.");
+      throw new Error(
+        "Requested --engine marrow, but marrow CLI binary was not found. Set MARROW_BIN, pass --marrow-exe <path>, or use --engine auto."
+      );
     }
     return { engine: "marrow", marrowExe: found };
   }
@@ -892,25 +1308,23 @@ function diffViaMarrow(
   maxMae: number,
   maxChangedPct: number,
   diffOutPath: string | null,
-  alwaysDiff: boolean
+  alwaysDiff: boolean,
+  crop: CropRect | null = null
 ): RegionDiffResult {
   if (diffOutPath !== null) {
     mkdirSync(dirname(diffOutPath), { recursive: true });
     rmSync(diffOutPath, { force: true });
   }
-  const args = [
-    marrowExe,
-    "diff-png",
-    actualPath,
-    refPath,
-    "--json",
-    "--threshold",
-    String(maxMae),
-  ];
+  const args = [marrowExe, "diff-png", actualPath, refPath];
+  if (crop !== null) {
+    args.push("--crop", `${crop[0]},${crop[1]},${crop[2]},${crop[3]}`);
+  }
+  args.push("--max-mae", String(maxMae));
   if (diffOutPath !== null) {
-    args.push("--out-diff", diffOutPath);
+    args.push("--diff-out", diffOutPath);
     if (alwaysDiff) args.push("--always-diff");
   }
+  args.push("--json");
   const proc = Bun.spawnSync(args, {
     env: buildSubprocessEnv(),
     stdout: "pipe",
@@ -932,19 +1346,44 @@ function diffViaMarrow(
     );
   }
   if (parsed.dimension_mismatch === true) {
-    const actualImg = decodePng(new Uint8Array(readFileSync(actualPath)));
-    const refImg = decodePng(new Uint8Array(readFileSync(refPath)));
-    return diffViaTs(actualImg, refImg, maxMae, maxChangedPct, diffOutPath, alwaysDiff);
+    return {
+      dimensionMismatch: true,
+      actualWidth: Number(parsed.width ?? 0),
+      actualHeight: Number(parsed.height ?? 0),
+      expectedWidth: Number(parsed.expected_width ?? 0),
+      expectedHeight: Number(parsed.expected_height ?? 0),
+      mae: 1,
+      changedPixels: 0,
+      totalPixels: 0,
+      changedPct: 100,
+      maxChannelDelta: 255,
+      maePassed: false,
+      changedPassed: false,
+      diffPath: null,
+    };
   }
   if (proc.exitCode !== 0 && proc.exitCode !== 1) {
     throw new Error(
       `marrow diff-png failed (exit ${proc.exitCode}): ${String(parsed.error ?? (stderr || stdout))}`
     );
   }
+  if (crop !== null && isPlainObject(parsed.crop)) {
+    const effW = Number(parsed.crop.w ?? 0);
+    const effH = Number(parsed.crop.h ?? 0);
+    if (effW !== crop[2] || effH !== crop[3]) {
+      throw new Error(
+        `crop [${crop.join(",")}] was clamped to [${crop[0]},${crop[1]},${effW},${effH}] (exceeds image bounds)`
+      );
+    }
+  }
   const changedPixels = Number(parsed.changed_pixels ?? 0);
-  const totalPixels = Number(parsed.total_pixels ?? 0);
+  const totalPixels = Number(parsed.total_pixels ?? parsed.pixels_compared ?? 0);
   const exactChangedPct = totalPixels > 0 ? (changedPixels / totalPixels) * 100 : 0;
-  const mae = Number(parsed.mae ?? 0);
+  // Reconstruct full-precision IEEE-754 MAE from exact integer sum_abs when emitted.
+  const mae =
+    typeof parsed.sum_abs === "number" && Number.isFinite(parsed.sum_abs) && totalPixels > 0
+      ? parsed.sum_abs / (totalPixels * 4 * 255)
+      : Number(parsed.mae ?? 0);
   const maePassed = parsed.passed === true;
   const changedPassed = exactChangedPct <= maxChangedPct;
   const failed = !maePassed || !changedPassed;
@@ -964,7 +1403,7 @@ function diffViaMarrow(
     changedPixels,
     totalPixels,
     changedPct: exactChangedPct,
-    maxChannelDelta: Number(parsed.max_channel_delta ?? 0),
+    maxChannelDelta: Number(parsed.max_channel_delta ?? parsed.max_channel_diff ?? 0),
     maePassed,
     changedPassed,
     diffPath: finalDiffPath,
@@ -1001,9 +1440,8 @@ export function compareCases(opts: CompareOptions): ParityReport {
   const { engine, marrowExe } = resolveDiffEngine(opts.engine ?? "auto", opts.marrowExe);
 
   const results: ParityCaseResult[] = [];
-  let tempCropDir: string | null = null;
 
-  try {
+  {
     for (const c of opts.cases) {
       const refPath = findReferencePng(refDir, c);
       const actualPath = findCasePng(marrowDir, c, "Marrow PNG");
@@ -1129,37 +1567,49 @@ export function compareCases(opts: CompareOptions): ParityReport {
         let cropRes: RegionDiffResult | null = null;
         let cropPassed: boolean | null = null;
         if (c.crop !== undefined) {
-          const { ref, actual } = loadDecoded();
-          const refBoundsErr = validateCropInBounds(ref.width, ref.height, c.crop);
-          const actualBoundsErr = validateCropInBounds(actual.width, actual.height, c.crop);
-          if (refBoundsErr !== null || actualBoundsErr !== null) {
-            cropPassed = false;
-            if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
-            if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
-          } else {
-            const refCrop = cropRgba(ref, c.crop);
-            const actualCrop = cropRgba(actual, c.crop);
-            if (engine === "marrow" && marrowExe !== null) {
-              if (tempCropDir === null) tempCropDir = makeTempDir("marrow-parity-crops");
-              const tmpRef = resolveSafeWritePath(`${c.id}-ref.png`, "temp ref crop", tempCropDir);
-              const tmpAct = resolveSafeWritePath(`${c.id}-actual.png`, "temp actual crop", tempCropDir);
-              try {
-                writePngFile(refCrop, tmpRef);
-                writePngFile(actualCrop, tmpAct);
+          if (engine === "marrow" && marrowExe !== null) {
+            if (fullRes.dimensionMismatch) {
+              cropPassed = false;
+              const refBoundsErr = validateCropInBounds(fullRes.expectedWidth, fullRes.expectedHeight, c.crop);
+              const actualBoundsErr = validateCropInBounds(fullRes.actualWidth, fullRes.actualHeight, c.crop);
+              if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
+              if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
+              if (refBoundsErr === null && actualBoundsErr === null) {
+                reasons.push("crop: skipped due to full-frame dimension mismatch");
+              }
+            } else {
+              const refBoundsErr = validateCropInBounds(fullRes.expectedWidth, fullRes.expectedHeight, c.crop);
+              const actualBoundsErr = validateCropInBounds(fullRes.actualWidth, fullRes.actualHeight, c.crop);
+              if (refBoundsErr !== null || actualBoundsErr !== null) {
+                cropPassed = false;
+                if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
+                if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
+              } else {
                 cropRes = diffViaMarrow(
                   marrowExe,
-                  tmpAct,
-                  tmpRef,
+                  actualPath,
+                  refPath,
                   c.max_mae_crop,
                   c.max_changed_pixel_pct,
                   cropDiffCandidate,
-                  alwaysDiff
+                  alwaysDiff,
+                  c.crop
                 );
-              } finally {
-                rmSync(tmpRef, { force: true });
-                rmSync(tmpAct, { force: true });
+                recordRegionFailures("crop", cropRes, c.max_mae_crop, c.max_changed_pixel_pct, reasons);
+                cropPassed = !cropRes.dimensionMismatch && cropRes.maePassed && cropRes.changedPassed;
               }
+            }
+          } else {
+            const { ref, actual } = loadDecoded();
+            const refBoundsErr = validateCropInBounds(ref.width, ref.height, c.crop);
+            const actualBoundsErr = validateCropInBounds(actual.width, actual.height, c.crop);
+            if (refBoundsErr !== null || actualBoundsErr !== null) {
+              cropPassed = false;
+              if (refBoundsErr !== null) reasons.push(`crop(ref): ${refBoundsErr}`);
+              if (actualBoundsErr !== null) reasons.push(`crop(actual): ${actualBoundsErr}`);
             } else {
+              const refCrop = cropRgba(ref, c.crop);
+              const actualCrop = cropRgba(actual, c.crop);
               cropRes = diffViaTs(
                 actualCrop,
                 refCrop,
@@ -1168,9 +1618,9 @@ export function compareCases(opts: CompareOptions): ParityReport {
                 cropDiffCandidate,
                 alwaysDiff
               );
+              recordRegionFailures("crop", cropRes, c.max_mae_crop, c.max_changed_pixel_pct, reasons);
+              cropPassed = !cropRes.dimensionMismatch && cropRes.maePassed && cropRes.changedPassed;
             }
-            recordRegionFailures("crop", cropRes, c.max_mae_crop, c.max_changed_pixel_pct, reasons);
-            cropPassed = !cropRes.dimensionMismatch && cropRes.maePassed && cropRes.changedPassed;
           }
         }
 
@@ -1218,10 +1668,6 @@ export function compareCases(opts: CompareOptions): ParityReport {
           failure_reasons: [err instanceof Error ? err.message : String(err)],
         });
       }
-    }
-  } finally {
-    if (tempCropDir !== null) {
-      rmSync(tempCropDir, { recursive: true, force: true });
     }
   }
 
@@ -1381,12 +1827,64 @@ export function runSelfTest(): {
   const loaded = loadManifest(DEFAULT_CASES_PATH);
   const rawManifestText = readFileSync(loaded.path, "utf8");
   assert(!rawManifestText.includes("\u2014"), "parity_cases.json must contain zero em dashes");
+  assert(!/\btodo\b|\bfixme\b|\bplaceholder\b/i.test(rawManifestText), "parity_cases.json must contain zero TODO/FIXME/placeholder markers");
+  assert(!/[A-Za-z]:[\\/]Users[\\/]/i.test(rawManifestText), "parity_cases.json must contain zero hardcoded user paths");
   assert(loaded.manifest.defaults.seed === CANONICAL_SEED, "manifest seed must be 0x6D6172726F77");
   assert(loaded.manifest.defaults.width === 1280 && loaded.manifest.defaults.height === 720, "manifest must be 1280x720");
   assert(loaded.manifest.defaults.guiScale === 2, "manifest guiScale must be 2");
   assert(loaded.manifest.defaults.time === 6000 && loaded.manifest.defaults.weather === "clear", "manifest time/weather mismatch");
   assert(loaded.manifest.defaults.env?.ALSOFT_DRIVERS === "null", "manifest must set ALSOFT_DRIVERS=null");
+  const defOpts = loaded.manifest.defaults.options;
+  assert(defOpts !== undefined, "manifest defaults.options must be defined");
+  assert(
+    defOpts!.soundCategory_master === 0 || defOpts!.soundCategory_master === "0.0",
+    "manifest defaults.options must set soundCategory_master:0.0"
+  );
+  assert(defOpts!.narrator === 0 || defOpts!.narrator === "0", "manifest defaults.options must set narrator:0");
+  assert(defOpts!.tutorialStep === "none", "manifest defaults.options must set tutorialStep:none");
+  assert(loaded.manifest.cases.length === 29, `manifest must contain exactly 29 cases, got ${loaded.manifest.cases.length}`);
+
+  // Cross-check action verbs and state_eq fields directly against packages/agent/agent/{lib,bot_media}.blood
+  const agentLibPath = join(REPO_ROOT, "packages", "agent", "agent", "lib.blood");
+  const botMediaPath = join(REPO_ROOT, "packages", "agent", "agent", "bot_media.blood");
+  if (existsSync(agentLibPath) && existsSync(botMediaPath)) {
+    const libSrc = readFileSync(agentLibPath, "utf8");
+    const bmSrc = readFileSync(botMediaPath, "utf8");
+    const paStart = libSrc.indexOf("fn parse_action_bytes");
+    const paEnd = libSrc.indexOf("fn apply_action");
+    assert(paStart >= 0 && paEnd > paStart, "failed to locate parse_action_bytes in packages/agent/agent/lib.blood");
+    const coreFromBlood = new Set(
+      [...libSrc.slice(paStart, paEnd).matchAll(/if kind == "([a-z0-9_]+)"/g)].map((m) => m[1]!)
+    );
+    const bmStart = bmSrc.indexOf("fn dispatch_world_act");
+    const bmEnd = bmSrc.indexOf("fn encode_events_json");
+    assert(bmStart >= 0 && bmEnd > bmStart, "failed to locate dispatch_world_act in packages/agent/agent/bot_media.blood");
+    const botFromBlood = new Set(
+      [...bmSrc.slice(bmStart, bmEnd).matchAll(/if kind == "([a-z0-9_]+)"/g)].map((m) => m[1]!)
+    );
+    const allFromBlood = new Set([...coreFromBlood, ...botFromBlood]);
+    assert(allFromBlood.size === VALID_AGENT_ACT_VERBS.size, `VALID_AGENT_ACT_VERBS count mismatch: ts=${VALID_AGENT_ACT_VERBS.size}, blood=${allFromBlood.size}`);
+    for (const v of VALID_AGENT_ACT_VERBS) {
+      assert(allFromBlood.has(v), `VALID_AGENT_ACT_VERBS contains '${v}' missing from packages/agent/agent/`);
+    }
+    const sfStart = libSrc.indexOf("fn state_field_equals");
+    const sfEnd = libSrc.indexOf("fn is_server_idle");
+    assert(sfStart >= 0 && sfEnd > sfStart, "failed to locate state_field_equals in packages/agent/agent/lib.blood");
+    const fieldsFromBlood = new Set(
+      [...libSrc.slice(sfStart, sfEnd).matchAll(/field == "([a-z0-9_]+)"/g)].map((m) => m[1]!)
+    );
+    assert(fieldsFromBlood.size === VALID_STATE_FIELDS.size, `VALID_STATE_FIELDS count mismatch: ts=${VALID_STATE_FIELDS.size}, blood=${fieldsFromBlood.size}`);
+    for (const f of VALID_STATE_FIELDS) {
+      assert(fieldsFromBlood.has(f), `VALID_STATE_FIELDS contains '${f}' missing from packages/agent/agent/lib.blood`);
+    }
+    checks += 4;
+  }
+
   const requiredIds = [
+    "vanilla_title_26_1_2",
+    "vanilla_title_1_21_1",
+    "vanilla_hud_26_1_2",
+    "vanilla_hud_1_21_1",
     "laser_node_3d",
     "laser_node_3d_angle2",
     "laser_connector_3d",
@@ -1414,12 +1912,22 @@ export function runSelfTest(): {
     "jei_recipe_lookup_gui",
   ];
   const manifestIds = new Set(loaded.manifest.cases.map((c) => c.id));
+  assert(manifestIds.size === 29, "manifest must have 29 unique case IDs");
   for (const id of requiredIds) {
     assert(manifestIds.has(id), `manifest missing required case '${id}'`);
   }
+  const modCounts = new Map<string, number>();
+  for (const c of loaded.manifest.cases) {
+    modCounts.set(c.mod, (modCounts.get(c.mod) ?? 0) + 1);
+  }
   assert(
-    loaded.manifest.cases.some((c) => c.mod === "vanilla"),
-    "manifest must include vanilla font/title/HUD cases"
+    modCounts.get("vanilla") === 4 &&
+      modCounts.get("laserio") === 7 &&
+      modCounts.get("enderio") === 6 &&
+      modCounts.get("refinedstorage") === 5 &&
+      modCounts.get("mekanism") === 5 &&
+      modCounts.get("jei") === 2,
+    `unexpected per-mod case counts: ${JSON.stringify(Object.fromEntries(modCounts))}`
   );
   assert(
     Array.isArray(loaded.manifest.preamble) && loaded.manifest.preamble.length > 0,
@@ -1441,16 +1949,91 @@ export function runSelfTest(): {
     assert(c.max_mae_full <= 0.002, `${c.id}: max_mae_full must be <= 0.002`);
     assert(c.max_mae_crop <= 0.001, `${c.id}: max_mae_crop must be <= 0.001`);
     assert(c.max_changed_pixel_pct <= 0.5, `${c.id}: max_changed_pixel_pct must be <= 0.5`);
-    if (c.mod === "laserio" || c.mod === "jei") {
-      assert(Array.isArray(c.steps) && c.steps.length > 0, `${c.id}: expected executable steps array`);
-      assert(c.setup === undefined, `${c.id}: prose setup must be replaced by steps`);
-      steppedCount++;
-    } else {
-      assert(typeof c.setup === "string" && c.setup.trim().length > 0, `${c.id}: expected setup string`);
-      setupCount++;
+    assert(
+      Array.isArray(c.mc_versions) && c.mc_versions.includes(c.mc_version),
+      `${c.id}: mc_versions must include mc_version '${c.mc_version}'`
+    );
+    assert(c.seed === CANONICAL_SEED_HEX, `${c.id}: seed must be ${CANONICAL_SEED_HEX}`);
+    assert(
+      Array.isArray(c.viewport) && c.viewport[0] === 1280 && c.viewport[1] === 720,
+      `${c.id}: viewport must be [1280, 720]`
+    );
+    assert(c.gui_scale === CANONICAL_GUI_SCALE, `${c.id}: gui_scale must be 2`);
+    assert(c.crop !== undefined, `${c.id}: crop must be defined`);
+    assert(
+      validateCropInBounds(1280, 720, c.crop!) === null,
+      `${c.id}: crop [${c.crop!.join(",")}] must fit within 1280x720`
+    );
+    const expectedRefStatus: RefStatus =
+      c.reference_mode === "golden"
+        ? c.golden_path
+          ? "golden_present"
+          : "missing_golden"
+        : c.mod === "refinedstorage"
+          ? "missing_upstream_jar"
+          : "jar_present";
+    assert(
+      c.ref_status === expectedRefStatus,
+      `${c.id}: expected ref_status '${expectedRefStatus}', got '${String(c.ref_status)}'`
+    );
+    assert(Array.isArray(c.steps) && c.steps.length > 0, `${c.id}: expected non-empty executable steps array`);
+    assert(c.setup === undefined, `${c.id}: prose setup must be replaced by executable steps`);
+    steppedCount++;
+    const shotIdx = c.steps!.findIndex(
+      (s) => s.method === "GET" && s.path.startsWith("/screenshot") && s.save === `${c.id}.png`
+    );
+    assert(shotIdx >= 0, `${c.id}: steps must include GET /screenshot saving '${c.id}.png'`);
+
+    // Verify all interact/place steps have a preceding teleport within 4.5-block reach
+    let curPos: [number, number, number] | null = null;
+    for (const s of c.steps!) {
+      if (s.path === "/act" && s.body?.type === "teleport" && Array.isArray(s.body.pos) && s.body.pos.length === 3) {
+        curPos = s.body.pos as [number, number, number];
+      } else if (
+        s.path === "/act" &&
+        (s.body?.type === "interact" || s.body?.type === "place") &&
+        Array.isArray(s.body.pos) &&
+        s.body.pos.length === 3
+      ) {
+        assert(curPos !== null, `${c.id}: ${String(s.body.type)} must follow a teleport`);
+        const [bx, by, bz] = s.body.pos as [number, number, number];
+        const dist = Math.hypot(bx + 0.5 - curPos![0], by + 0.5 - (curPos![1] + 1.62), bz + 0.5 - curPos![2]);
+        assert(dist < 4.5, `${c.id}: ${String(s.body.type)} reach ${dist.toFixed(2)} exceeds 4.5 blocks`);
+      }
     }
+
+    // Verify non-vanilla GUI cases wait for a /tree node and close with Escape after screenshot
+    if (c.kind === "gui" && c.mod !== "vanilla") {
+      assert(
+        c.steps!.some((s, idx) => idx < shotIdx && s.path === "/wait" && typeof s.body?.tree_has === "string"),
+        `${c.id}: GUI case must wait for tree_has node before screenshot`
+      );
+      assert(
+        c.steps!.some((s, idx) => idx > shotIdx && s.path === "/act" && s.body?.type === "key" && s.body.key === "Escape"),
+        `${c.id}: GUI case must press Escape after screenshot`
+      );
+    }
+
+    // Verify semantic assertions (traps == 0, pixel bounds, /tree node for mod GUIs)
+    assert(Array.isArray(c.assertions) && c.assertions.length > 0, `${c.id}: assertions must be non-empty`);
+    assert(
+      c.assertions!.some((a) => a.type === "state_eq" && a.field === "trap_count" && a.value === 0),
+      `${c.id}: assertions must check trap_count == 0`
+    );
+    assert(
+      c.assertions!.some((a) => a.type === "pixel_bounds_nonzero"),
+      `${c.id}: assertions must check pixel_bounds_nonzero`
+    );
+    if (c.kind === "gui" && c.mod !== "vanilla") {
+      assert(
+        c.assertions!.some((a) => a.type === "tree_node" && a.id.startsWith(`mod:${c.mod}/`) && a.nonzero_bounds),
+        `${c.id}: GUI case assertions must include mod:${c.mod}/* tree_node with nonzero_bounds`
+      );
+    }
+    if (c.setup !== undefined) setupCount++;
+    checks++;
   }
-  assert(steppedCount === 9 && setupCount === 20, `expected 9 stepped + 20 setup cases, got ${steppedCount} + ${setupCount}`);
+  assert(steppedCount === 29 && setupCount === 0, `expected 29/29 stepped cases and 0 setup cases, got ${steppedCount} + ${setupCount}`);
   const cmdTexts = (id: string): string[] =>
     (manifestById.get(id)?.steps ?? [])
       .filter((s) => s.path === "/act" && s.body?.type === "cmd" && typeof s.body.text === "string")
@@ -1493,7 +2076,46 @@ export function runSelfTest(): {
   assert(JSON.stringify(manifestById.get("laser_card_item_gui")!.crop) === "[414,178,402,364]", "laser_card_item_gui crop mismatch");
   assert(JSON.stringify(manifestById.get("jei_overlay_grid")!.crop) === "[916,8,356,704]", "jei_overlay_grid crop mismatch");
   assert(JSON.stringify(manifestById.get("jei_recipe_lookup_gui")!.crop) === "[398,48,440,646]", "jei_recipe_lookup_gui crop mismatch");
-  checks += 20;
+  // Wave 4B & vanilla specific step invariants
+  const cableSteps = manifestById.get("cable_6way_3d")!.steps!;
+  const cableShotIdx = cableSteps.findIndex((s) => s.method === "GET" && s.path.startsWith("/screenshot"));
+  const cablePlacements = cableSteps.filter(
+    (s, idx) => idx < cableShotIdx && s.body?.type === "cmd" && String(s.body.text).includes("refinedstorage:cable replace")
+  );
+  assert(cablePlacements.length === 7, `cable_6way_3d must place 7 cables, got ${cablePlacements.length}`);
+  const floorRestored = cableSteps.some(
+    (s, idx) =>
+      idx > cableShotIdx &&
+      s.body?.type === "cmd" &&
+      String(s.body.text).includes("/setblock 0 63 2 minecraft:grass_block replace")
+  );
+  assert(floorRestored, "cable_6way_3d must restore y=63 arena floor after screenshot");
+  const conduitCmds = cmdTexts("conduit_bundle_3d");
+  assert(
+    conduitCmds.some((t) => t.includes("minecraft:chest")) &&
+      conduitCmds.some((t) => t.includes("enderio:item_conduit")) &&
+      conduitCmds.some((t) => t.includes("enderio:energy_conduit")) &&
+      conduitCmds.some((t) => t.includes("enderio:fluid_conduit")) &&
+      conduitCmds.some((t) => t.includes("enderio:redstone_conduit")),
+    "conduit_bundle_3d must set up chest and all 4 conduit items"
+  );
+  for (const hudId of ["vanilla_hud_26_1_2", "vanilla_hud_1_21_1"]) {
+    const hSteps = manifestById.get(hudId)!.steps!;
+    const hShot = hSteps.findIndex((s) => s.method === "GET" && s.path.startsWith("/screenshot"));
+    assert(
+      hSteps.some((s, i) => i < hShot && s.body?.type === "cmd" && String(s.body.text).includes("/gamemode survival")),
+      `${hudId} must enter survival mode before screenshot`
+    );
+    assert(
+      hSteps.some((s, i) => i < hShot && s.body?.type === "cmd" && String(s.body.text).includes("/xp set @p 12 levels")),
+      `${hudId} must set XP level 12`
+    );
+    assert(
+      hSteps.some((s, i) => i > hShot && s.body?.type === "cmd" && String(s.body.text).includes("/gamemode creative")),
+      `${hudId} must restore creative mode after screenshot`
+    );
+  }
+  checks += 26;
 
   const workDir = makeTempDir("marrow-parity-selftest");
   let testedMarrowCli = false;
@@ -1804,6 +2426,15 @@ export function runSelfTest(): {
       ["save traversal", { steps: [{ method: "GET", path: "/screenshot", save: "../a.png" }] }, "traversal"],
       ["save slash", { steps: [{ method: "GET", path: "/screenshot", save: "sub/a.png" }] }, "plain filename"],
       ["non-string setup", { setup: 123 }, "non-empty string"],
+      ["unknown act verb", { steps: [{ method: "POST", path: "/act", body: { type: "bogus_verb" } }] }, "unknown agent action verb"],
+      ["unknown wait predicate", { steps: [{ method: "POST", path: "/wait", body: { bogus_pred: true } }] }, "unknown /wait predicate"],
+      ["invalid route", { steps: [{ method: "POST", path: "/nope", body: {} }] }, "unsupported POST agent route"],
+      ["invalid ref_status", { ref_status: "invalid_status" }, "Invalid ref_status"],
+      ["mismatched ref_status", { reference_mode: "golden", ref_status: "jar_present" }, "Invalid ref_status"],
+      ["invalid assertion type", { assertions: [{ type: "magic" }] }, "unknown assertion type"],
+      ["invalid assertion field", { assertions: [{ type: "state_eq", field: "nope", value: 0 }] }, "unknown state field"],
+      ["empty assertions", { assertions: [] }, "non-empty array"],
+      ["oob crop", { crop: [1200, 700, 200, 200] }, "exceeds image bounds"],
     ];
     for (let i = 0; i < badManifestCases.length; i++) {
       const [label, extra, needle] = badManifestCases[i]!;
@@ -1887,30 +2518,85 @@ export function runSelfTest(): {
       checks += 5;
     }
 
-    // findMarrowExe PATH and ~/.local/bin discovery (when no repo-local build shadows them)
-    if (!findRepoMarrowExe(null)) {
+    // Duplicate case ID rejection
+    const dupPath = writeTmpManifest("dup.json", {
+      version: 1,
+      defaults: loaded.manifest.defaults,
+      cases: [
+        { ...mkCase("dup_id", {}), steps: [{ method: "POST", path: "/wait", body: { frames: 1 } }] },
+        { ...mkCase("dup_id", {}), steps: [{ method: "POST", path: "/wait", body: { frames: 1 } }] },
+      ],
+    });
+    expectThrow(() => loadManifest(dupPath), "Duplicate parity case id", "manifest schema: duplicate id");
+
+    // Silent audio & muted options.txt enforcement for every capture session
+    const forcedEnv = buildCaptureEnv({ ALSOFT_DRIVERS: "wave", ALSOFT_WAVE_OUT: "loud.wav" });
+    assert(forcedEnv.ALSOFT_DRIVERS === "null", "buildCaptureEnv must force ALSOFT_DRIVERS=null");
+    assert(forcedEnv.ALSOFT_WAVE_OUT === undefined, "buildCaptureEnv must strip ALSOFT_WAVE_OUT");
+    const capDir = join(workDir, "cap-session");
+    mkdirSync(capDir, { recursive: true });
+    writeFileSync(
+      join(capDir, "options.txt"),
+      "soundCategory_master:1.0\nnarrator:2\ntutorialStep:movement\ncustomKey:keep\n",
+      "utf8"
+    );
+    const staged = prepareCaptureSessionDir(capDir, loaded.manifest.defaults, {
+      soundCategory_master: 0.9,
+      narrator: 1,
+      tutorialStep: "find_tree",
+    });
+    assert(staged.env.ALSOFT_DRIVERS === "null", "prepareCaptureSessionDir env must force ALSOFT_DRIVERS=null");
+    const stagedTxt = readFileSync(staged.optionsPath, "utf8");
+    assert(verifyMutedOptionsTxt(stagedTxt).length === 0, "staged options.txt must satisfy muted audio rules");
+    assert(stagedTxt.includes("soundCategory_master:0.0"), "staged options.txt must contain soundCategory_master:0.0");
+    assert(stagedTxt.includes("narrator:0"), "staged options.txt must contain narrator:0");
+    assert(stagedTxt.includes("tutorialStep:none"), "staged options.txt must contain tutorialStep:none");
+    assert(stagedTxt.includes("customKey:keep"), "staged options.txt must preserve unrelated keys");
+    assert(verifyMutedOptionsTxt("soundCategory_master:0.5\nnarrator:0\ntutorialStep:none\n").length === 1, "verifyMutedOptionsTxt must reject non-zero master volume");
+    checks += 9;
+
+    // findMarrowExe MARROW_BIN, PATH, and ~/.local/bin discovery
+    {
       const exeName = process.platform === "win32" ? "marrow.exe" : "marrow";
-      const fakePathDir = join(workDir, "fake-path");
-      const fakeHomeDir = join(workDir, "fake-home");
-      const fakeLocalBin = join(fakeHomeDir, ".local", "bin");
-      mkdirSync(fakePathDir, { recursive: true });
-      mkdirSync(fakeLocalBin, { recursive: true });
-      const fakePathBin = join(fakePathDir, exeName);
-      const fakeHomeBin = join(fakeLocalBin, exeName);
-      writeFileSync(fakePathBin, "", { mode: 0o755 });
-      writeFileSync(fakeHomeBin, "", { mode: 0o755 });
+      const fakeEnvDir = join(workDir, "fake-env-bin");
+      mkdirSync(fakeEnvDir, { recursive: true });
+      const fakeEnvBin = join(fakeEnvDir, exeName);
+      writeFileSync(fakeEnvBin, "", { mode: 0o755 });
+      const savedBin = process.env.MARROW_BIN;
+      const savedExe = process.env.MARROW_EXE;
       const savedPath = process.env.PATH;
       const savedHome = process.env.HOME;
       const savedProfile = process.env.USERPROFILE;
       try {
-        process.env.PATH = fakePathDir;
-        process.env.HOME = fakeHomeDir;
-        process.env.USERPROFILE = fakeHomeDir;
-        assert(findMarrowExe(null) === resolve(fakePathBin), "findMarrowExe must find binary on PATH");
-        process.env.PATH = "";
-        assert(findMarrowExe(null) === resolve(fakeHomeBin), "findMarrowExe must find binary in ~/.local/bin");
-        checks += 2;
+        process.env.MARROW_BIN = fakeEnvBin;
+        delete process.env.MARROW_EXE;
+        assert(findMarrowExe(null) === resolve(fakeEnvBin), "findMarrowExe must honor MARROW_BIN");
+        checks++;
+        if (!findRepoMarrowExe(null)) {
+          const fakePathDir = join(workDir, "fake-path");
+          const fakeHomeDir = join(workDir, "fake-home");
+          const fakeLocalBin = join(fakeHomeDir, ".local", "bin");
+          mkdirSync(fakePathDir, { recursive: true });
+          mkdirSync(fakeLocalBin, { recursive: true });
+          const fakePathBin = join(fakePathDir, exeName);
+          const fakeHomeBin = join(fakeLocalBin, exeName);
+          writeFileSync(fakePathBin, "", { mode: 0o755 });
+          writeFileSync(fakeHomeBin, "", { mode: 0o755 });
+          delete process.env.MARROW_BIN;
+          delete process.env.MARROW_EXE;
+          process.env.PATH = fakePathDir;
+          process.env.HOME = fakeHomeDir;
+          process.env.USERPROFILE = fakeHomeDir;
+          assert(findMarrowExe(null) === resolve(fakePathBin), "findMarrowExe must find binary on PATH");
+          process.env.PATH = "";
+          assert(findMarrowExe(null) === resolve(fakeHomeBin), "findMarrowExe must find binary in ~/.local/bin");
+          checks += 2;
+        }
       } finally {
+        if (savedBin === undefined) delete process.env.MARROW_BIN;
+        else process.env.MARROW_BIN = savedBin;
+        if (savedExe === undefined) delete process.env.MARROW_EXE;
+        else process.env.MARROW_EXE = savedExe;
         if (savedPath === undefined) delete process.env.PATH;
         else process.env.PATH = savedPath;
         if (savedHome === undefined) delete process.env.HOME;
@@ -1920,13 +2606,13 @@ export function runSelfTest(): {
       }
     }
 
-    // If marrow CLI binary is present, cross-check engine parity
-    const marrowExe = findMarrowExe(process.env.MARROW_EXE ?? null);
+    // If marrow CLI binary is present, cross-check direct --crop / --max-mae / --diff-out / --json parity across all 10 synthetic cases
+    const marrowExe = findMarrowExe(null);
     if (marrowExe) {
       const cliReport = compareCases({
         manifest: synthManifest,
         manifestPath: join(workDir, "manifest.json"),
-        cases: [mkCase("identical", {}), mkCase("gui_shift_5px", {})],
+        cases: synthCases,
         refDir,
         marrowDir: actDir,
         outDiffsDir: join(workDir, "diffs-cli"),
@@ -1935,10 +2621,24 @@ export function runSelfTest(): {
         marrowExe,
       });
       const cliById = new Map(cliReport.results.map((r) => [r.id, r]));
-      assert(cliById.get("identical")!.status === "PASS", "marrow diff-png identical must PASS");
-      assert(cliById.get("gui_shift_5px")!.status === "FAIL", "marrow diff-png shift must FAIL");
+      assert(cliById.get("identical")!.status === "PASS" && cliById.get("identical")!.crop_mae === 0, "marrow diff-png identical must PASS");
+      assert(cliById.get("px1_below")!.status === "PASS" && Math.abs(cliById.get("px1_below")!.crop_mae! - expectedBelowMae) < 1e-12, "marrow diff-png px1_below exact MAE mismatch");
+      const cliAbove = cliById.get("px1_above")!;
+      assert(cliAbove.status === "FAIL" && Math.abs(cliAbove.crop_mae! - expectedAboveMae) < 1e-12, "marrow diff-png px1_above must FAIL with exact MAE");
+      assert(cliAbove.crop_diff_path !== null && existsSync(cliAbove.crop_diff_path), "marrow diff-png px1_above must emit cropped diff PNG");
+      const cliAboveDec = decodePng(new Uint8Array(readFileSync(cliAbove.crop_diff_path!)));
+      assert(cliAboveDec.width === 2 && cliAboveDec.height === 2, "marrow diff-png px1_above crop diff must be 2x2");
+      const cliShift = cliById.get("gui_shift_5px")!;
+      assert(cliShift.status === "FAIL" && cliShift.crop_diff_path !== null && existsSync(cliShift.crop_diff_path), "marrow diff-png shift must FAIL and emit diff");
+      const cliShiftDec = decodePng(new Uint8Array(readFileSync(cliShift.crop_diff_path!)));
+      assert(cliShiftDec.width === 32 && cliShiftDec.height === 32, "marrow diff-png shift crop diff must be 32x32");
+      assert(cliById.get("outside_big")!.crop_mae === 0 && cliById.get("outside_big")!.status === "FAIL", "marrow diff-png outside_big mismatch");
+      assert(cliById.get("outside_small")!.crop_mae === 0 && cliById.get("outside_small")!.status === "PASS", "marrow diff-png outside_small mismatch");
+      assert(cliById.get("dim_mismatch")!.status === "FAIL" && cliById.get("dim_mismatch")!.full_mae === 1, "marrow diff-png dim_mismatch mismatch");
+      assert(cliById.get("crop_oob")!.status === "FAIL" && cliById.get("crop_oob")!.crop_passed === false, "marrow diff-png crop_oob must FAIL cleanly");
+      assert(cliById.get("missing_ref")!.status === "MISSING_REF" && cliById.get("missing_actual")!.status === "MISSING_ACTUAL", "marrow diff-png missing status mismatch");
       testedMarrowCli = true;
-      checks += 2;
+      checks += 12;
     }
 
     return { ok: true, checks, manifestCases: loaded.manifest.cases.length, testedMarrowCli };
@@ -1953,6 +2653,7 @@ const USAGE = [
   "  bun tests/e2e/mod_parity.ts --compare <ref-dir> <marrow-dir> [--out-report <json>] [--out-md <md>] [--out-diffs <dir>] [--strict] [--mod <name>] [--case <id>] [--all] [--engine auto|marrow|ts] [--marrow-exe <path>] [--always-diff] [--cases <file>] [--json]",
   "  bun tests/e2e/mod_parity.ts --crop-only <in.png> <x,y,w,h> <out.png> [--json]",
   "  bun tests/e2e/mod_parity.ts --check-missing <ref-dir> [--mod <name>] [--case <id>] [--all] [--strict] [--cases <file>] [--json]",
+  "  bun tests/e2e/mod_parity.ts --prepare-capture <game-dir> [--cases <file>] [--json]",
   "  bun tests/e2e/mod_parity.ts --self-test [--json]",
 ].join("\n");
 
@@ -1993,7 +2694,7 @@ if (import.meta.main) {
     process.exit(0);
   }
 
-  let mode: "list" | "compare" | "crop-only" | "check-missing" | "self-test" | null = null;
+  let mode: "list" | "compare" | "crop-only" | "check-missing" | "prepare-capture" | "self-test" | null = null;
   const setMode = (next: NonNullable<typeof mode>) => {
     if (mode !== null) {
       cliError(asJson, `conflicting modes: --${mode} and --${next}`);
@@ -2007,6 +2708,7 @@ if (import.meta.main) {
   let cropRectRaw: string | null = null;
   let cropOut: string | null = null;
   let checkMissingDir: string | null = null;
+  let prepareCaptureDir: string | null = null;
   let listRefDir: string | null = null;
   let outReport: string | null = null;
   let outMd: string | null = null;
@@ -2038,6 +2740,9 @@ if (import.meta.main) {
     } else if (a === "--check-missing") {
       setMode("check-missing");
       checkMissingDir = takeValue(args, ++i, "--check-missing <ref-dir>", asJson);
+    } else if (a === "--prepare-capture") {
+      setMode("prepare-capture");
+      prepareCaptureDir = takeValue(args, ++i, "--prepare-capture <game-dir>", asJson);
     } else if (a === "--case") {
       caseIds.push(...splitCsv(takeValue(args, ++i, "--case", asJson)));
     } else if (a === "--mod") {
@@ -2064,8 +2769,8 @@ if (import.meta.main) {
         cliError(asJson, `invalid --engine '${val}': expected auto, marrow, or ts`);
       }
       engine = val;
-    } else if (a === "--marrow-exe") {
-      marrowExe = takeValue(args, ++i, "--marrow-exe", asJson);
+    } else if (a === "--marrow-exe" || a === "--marrow-bin") {
+      marrowExe = takeValue(args, ++i, a, asJson);
     } else if (a === "--json") {
       continue;
     } else {
@@ -2074,7 +2779,7 @@ if (import.meta.main) {
   }
 
   if (mode === null) {
-    cliError(asJson, "one of --list, --compare, --crop-only, --check-missing, or --self-test is required");
+    cliError(asJson, "one of --list, --compare, --crop-only, --check-missing, --prepare-capture, or --self-test is required");
   }
 
   try {
@@ -2104,6 +2809,28 @@ if (import.meta.main) {
     }
 
     const loaded = loadManifest(casesPath);
+    if (mode === "prepare-capture") {
+      const staged = prepareCaptureSessionDir(prepareCaptureDir!, loaded.manifest.defaults);
+      if (asJson) {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              game_dir: staged.gameDir,
+              options_path: staged.optionsPath,
+              env: { ALSOFT_DRIVERS: staged.env.ALSOFT_DRIVERS },
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        console.log(
+          `[mod_parity] prepared silent capture session in ${staged.gameDir} (ALSOFT_DRIVERS=null, options=${staged.optionsPath})`
+        );
+      }
+      process.exit(0);
+    }
     const chosen = selectCases(loaded.manifest.cases, { caseIds, mods, all: selectAll });
 
     if (mode === "list") {
