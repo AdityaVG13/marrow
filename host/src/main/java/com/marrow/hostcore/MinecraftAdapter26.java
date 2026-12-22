@@ -553,6 +553,7 @@ public final class MinecraftAdapter26
     private volatile boolean registriesBootstrapped;
     private volatile boolean contentListenerFired;
     private volatile boolean renderLayersApplied;
+    private volatile boolean proxyCallbacksInstalled;
     private final Set<Integer> appliedRenderLayerDefs = new LinkedHashSet<Integer>();
     private final Map<Object, Integer> jeiMenuRevisions =
         Collections.synchronizedMap(new WeakHashMap<Object, Integer>());
@@ -560,10 +561,31 @@ public final class MinecraftAdapter26
         new HostCoreRuntime.JeiPayloadHandler() {
             @Override
             public boolean onJeiPayload(long senderPlayerId, String channel, byte[] payload, int off, int len) {
-                Object player = resolveJeiPlayer26(senderPlayerId, channel);
-                return handleJeiCustomPayload(player, channel, payload, off, len);
+                return handleJeiCustomPayloadWithSender(null, senderPlayerId, senderPlayerId != 0L, channel, payload, off, len);
             }
         };
+    private final HostCoreRuntime.JeiRecipeResolver defaultJeiRecipeResolver26 =
+        new HostCoreRuntime.JeiRecipeResolver() {
+            @Override
+            public HostCoreRuntime.ResolvedJeiRecipe resolveRecipe(
+                int recipeId, long categoryHash, VanillaJeiTransferBridge.VanillaMenuLayout layout
+            ) {
+                HostCoreRuntime.ResolvedJeiRecipe fromClot = runtime.resolveMrcpJeiRecipe(recipeId, categoryHash, layout);
+                if (fromClot != null) {
+                    return fromClot;
+                }
+                return resolveRecipeManagerRecipe26(recipeId, categoryHash, layout);
+            }
+        };
+    private final HostCoreRuntime.NetS2cSender defaultNetS2cSender26 =
+        new HostCoreRuntime.NetS2cSender() {
+            @Override
+            public boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len) {
+                return sendPlayerNetS2c26(playerEntityId, channel, payload, off, len);
+            }
+        };
+    private final Object jeiDefaultHandlesLock = new Object();
+    private volatile JeiDefaultHandles26 jeiDefaultHandles;
     private final VanillaJeiTransferBridge.ItemIdentityResolver jeiItemResolver26 =
         new VanillaJeiTransferBridge.ItemIdentityResolver() {
             @Override
@@ -665,6 +687,8 @@ public final class MinecraftAdapter26
         runtime.setServerCommandListener(this);
         runtime.setClientCommandListener(this);
         runtime.setJeiPayloadHandler(jeiPayloadHandler26);
+        runtime.installDefaultJeiRecipeResolver(defaultJeiRecipeResolver26);
+        runtime.installDefaultNetS2cSender(defaultNetS2cSender26);
         runtime.setShaderDisableListener(shadowDisableCallback);
         runtime.setSoundPlayer(soundPlayer);
         runtime.syncProxyFactories();
@@ -691,9 +715,6 @@ public final class MinecraftAdapter26
 
     /** Uninstalls this adapter, restoring the prior {@link MarrowBridge} dispatcher. */
     public synchronized void uninstall() {
-        if (!installed) {
-            return;
-        }
         installed = false;
         if (MarrowBridge.bridge26 == bridge26) {
             MarrowBridge.setBridge26(null);
@@ -721,11 +742,19 @@ public final class MinecraftAdapter26
         if (runtime.jeiPayloadHandler() == jeiPayloadHandler26) {
             runtime.setJeiPayloadHandler(null);
         }
+        runtime.clearDefaultJeiRecipeResolver(defaultJeiRecipeResolver26);
+        runtime.clearDefaultNetS2cSender(defaultNetS2cSender26);
         jeiMenuRevisions.clear();
+        jeiDefaultHandles = null;
         runtime.setShaderDisableListener(null);
         requestDestroyShadowResources(true);
         renderThread = null;
         runtime.setSoundPlayer(null);
+        if (proxyCallbacksInstalled) {
+            proxyCallbacksInstalled = false;
+            ProxyBlockFactory.setPosResolver(null);
+            ProxyBlockFactory.setStackCodec(null);
+        }
         runtime.setBlockDefIdResolver(null);
         runtime.portStore().setChangeListener(null);
         activeSoundVoices.clear();
@@ -2810,8 +2839,7 @@ public final class MinecraftAdapter26
             || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channelId)) {
             byte[] raw = extractPayloadBytes26(sh, payload);
             if (raw != null) {
-                Object targetPlayer = player != null ? player : resolveJeiPlayer26(0L, channelId);
-                handleJeiCustomPayload(targetPlayer, channelId, raw, 0, raw.length);
+                handleJeiCustomPayloadWithSender(player, 0L, player != null, channelId, raw, 0, raw.length);
             }
         }
         runtime.dispatchIfActive(HostAbi.HOOK_NET_C2S);
@@ -2841,15 +2869,22 @@ public final class MinecraftAdapter26
 
     /** Routes a decoded vanilla JEI custom payload for {@code player} on the server thread. */
     public boolean handleJeiCustomPayload(Object player, String channel, byte[] payload, int off, int len) {
+        return handleJeiCustomPayloadWithSender(player, 0L, player != null, channel, payload, off, len);
+    }
+
+    private boolean handleJeiCustomPayloadWithSender(
+        Object player, long senderPlayerId, boolean hasAuthoritativeSender,
+        String channel, byte[] payload, int off, int len
+    ) {
         if (payload == null) {
             return false;
         }
         if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channel)) {
-            handleJeiTransferPayload(player, payload, off, len);
+            handleJeiTransferWithSender(player, senderPlayerId, hasAuthoritativeSender, payload, off, len);
             return true;
         }
         if (VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
-            handleJeiUtilityPayload(player, payload, off, len);
+            handleJeiUtilityWithSender(player, senderPlayerId, hasAuthoritativeSender, payload, off, len);
             return true;
         }
         return false;
@@ -2859,11 +2894,34 @@ public final class MinecraftAdapter26
     public VanillaJeiTransferBridge.TransferResult handleJeiTransferPayload(
         final Object player, byte[] payload, int off, int len
     ) {
+        return handleJeiTransferWithSender(player, 0L, player != null, payload, off, len);
+    }
+
+    private VanillaJeiTransferBridge.TransferResult handleJeiTransferWithSender(
+        Object player, long senderPlayerId, boolean hasAuthoritativeSender, byte[] payload, int off, int len
+    ) {
         if (payload == null) {
             return null;
         }
+        final Object resolvedPlayer = player != null
+            ? player
+            : (hasAuthoritativeSender
+                ? resolveJeiPlayer26(senderPlayerId, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL)
+                : resolveLocalJeiPlayer26());
         Object srv = resolveActiveServer();
-        ServerHandles sh = ensureServerHandles(player != null ? player : srv);
+        ServerHandles sh = ensureServerHandles(resolvedPlayer != null ? resolvedPlayer : srv);
+        long capturedPid = senderPlayerId;
+        if (capturedPid == 0L && resolvedPlayer != null && sh != null) {
+            try {
+                capturedPid = readEntityId(sh, resolvedPlayer);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                reportHookError("handleJeiTransfer26.entityId", t);
+            }
+        }
+        final long authPid = capturedPid;
         if (srv != null && !isSameServerThread26(sh, srv) && srv instanceof Executor) {
             if (off < 0 || len < 0 || off > payload.length - len) {
                 return null;
@@ -2872,23 +2930,34 @@ public final class MinecraftAdapter26
             ((Executor) srv).execute(new Runnable() {
                 @Override
                 public void run() {
-                    executeJeiTransfer26(player, copy, 0, copy.length);
+                    executeJeiTransfer26(resolvedPlayer, authPid, copy, 0, copy.length);
                 }
             });
             return null;
         }
-        return executeJeiTransfer26(player, payload, off, len);
+        return executeJeiTransfer26(resolvedPlayer, authPid, payload, off, len);
     }
 
     /** Executes a {@code JUT1}/{@code JUP1} JEI utility payload on the server thread (defers if called off-thread). */
     public VanillaJeiTransferBridge.UtilityResult handleJeiUtilityPayload(
         final Object player, byte[] payload, int off, int len
     ) {
+        return handleJeiUtilityWithSender(player, 0L, player != null, payload, off, len);
+    }
+
+    private VanillaJeiTransferBridge.UtilityResult handleJeiUtilityWithSender(
+        Object player, long senderPlayerId, boolean hasAuthoritativeSender, byte[] payload, int off, int len
+    ) {
         if (payload == null) {
             return null;
         }
+        final Object resolvedPlayer = player != null
+            ? player
+            : (hasAuthoritativeSender
+                ? resolveJeiPlayer26(senderPlayerId, VanillaJeiTransferBridge.UTILITY_CHANNEL)
+                : resolveLocalJeiPlayer26());
         Object srv = resolveActiveServer();
-        ServerHandles sh = ensureServerHandles(player != null ? player : srv);
+        ServerHandles sh = ensureServerHandles(resolvedPlayer != null ? resolvedPlayer : srv);
         if (srv != null && !isSameServerThread26(sh, srv) && srv instanceof Executor) {
             if (off < 0 || len < 0 || off > payload.length - len) {
                 return null;
@@ -2897,17 +2966,17 @@ public final class MinecraftAdapter26
             ((Executor) srv).execute(new Runnable() {
                 @Override
                 public void run() {
-                    executeJeiUtility26(player, copy, 0, copy.length);
+                    executeJeiUtility26(resolvedPlayer, copy, 0, copy.length);
                 }
             });
             return null;
         }
-        return executeJeiUtility26(player, payload, off, len);
+        return executeJeiUtility26(resolvedPlayer, payload, off, len);
     }
 
     private boolean isSameServerThread26(ServerHandles sh, Object srv) {
         if (sh == null || srv == null || sh.loopIsSameThread == null) {
-            return true;
+            return false;
         }
         try {
             return (boolean) sh.loopIsSameThread.invokeExact(srv);
@@ -2917,45 +2986,46 @@ public final class MinecraftAdapter26
         }
     }
 
-    private VanillaJeiTransferBridge.TransferResult executeJeiTransfer26(Object player, byte[] payload, int off, int len) {
+    private VanillaJeiTransferBridge.TransferResult executeJeiTransfer26(
+        Object player, long capturedAuthPid, byte[] payload, int off, int len
+    ) {
         Object resolved = player;
-        if (resolved == null && off >= 0 && len >= VanillaJeiTransferBridge.SCREEN_PKT_HEADER_BYTES
-            && off <= payload.length - len) {
-            try {
-                VanillaJeiTransferBridge.JeiTransferC2sV2 pkt =
-                    VanillaJeiTransferBridge.JeiTransferC2sV2.decodeCompat(payload, off, len);
-                resolved = resolveJeiPlayer26(pkt.playerEntityId, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
-            } catch (IllegalArgumentException ignored) {
-                // dispatchJeiTransfer logs JEI_TRANSFER_BAD_PAYLOAD and returns INVALID_REQUEST.
-            }
-        }
         ClassLoader cl = resolved != null ? resolved.getClass().getClassLoader() : resolveGameClassLoader();
         Object srv = resolveActiveServer();
         ServerHandles sh = ensureServerHandles(resolved != null ? resolved : srv);
-        long authPid = 0L;
+        long livePid = 0L;
         Object invMenu = null;
         Object menu = null;
         boolean canReach = false;
         if (resolved != null && sh != null) {
             try {
-                authPid = readEntityId(sh, resolved);
-                invMenu = sh.playerInventoryMenu != null ? sh.playerInventoryMenu.invokeExact(resolved) : null;
-                Object open = sh.playerContainerMenu != null ? sh.playerContainerMenu.invokeExact(resolved) : null;
-                menu = open != null ? open : invMenu;
-                if (menu != null) {
-                    if (menu == invMenu) {
-                        canReach = true;
-                    } else if (sh.menuStillValid != null) {
-                        canReach = (boolean) sh.menuStillValid.invokeExact(menu, resolved);
-                    } else {
-                        logOnceInfo("AD26_JEI_STILL_VALID_UNMAPPED",
-                            "AbstractContainerMenu.stillValid unmapped; failing closed for JEI transfer");
+                livePid = readEntityId(sh, resolved);
+                if (capturedAuthPid != 0L && livePid != 0L && livePid != capturedAuthPid) {
+                    diag.warn(
+                        "AD26_JEI_SENDER_CHANGED",
+                        "Rejected deferred JEI transfer: sender ID changed from " + capturedAuthPid + " to " + livePid
+                    );
+                    resolved = null;
+                } else {
+                    invMenu = sh.playerInventoryMenu != null ? sh.playerInventoryMenu.invokeExact(resolved) : null;
+                    Object open = sh.playerContainerMenu != null ? sh.playerContainerMenu.invokeExact(resolved) : null;
+                    menu = open != null ? open : invMenu;
+                    if (menu != null) {
+                        if (menu == invMenu) {
+                            canReach = true;
+                        } else if (sh.menuStillValid != null) {
+                            canReach = (boolean) sh.menuStillValid.invokeExact(menu, resolved);
+                        } else {
+                            logOnceInfo("AD26_JEI_STILL_VALID_UNMAPPED",
+                                "AbstractContainerMenu.stillValid unmapped; failing closed for JEI transfer");
+                        }
                     }
                 }
             } catch (Throwable t) {
                 reportHookError("executeJeiTransfer26.menu", t);
             }
         }
+        long authPid = capturedAuthPid != 0L ? capturedAuthPid : livePid;
         Integer revObj = menu != null ? jeiMenuRevisions.get(menu) : null;
         int curRev = revObj != null ? revObj.intValue() : 0;
         VanillaJeiTransferBridge.TransferResult res = runtime.dispatchJeiTransfer(
@@ -2992,14 +3062,413 @@ public final class MinecraftAdapter26
         return runtime.dispatchJeiUtility(payload, off, len, player, menu, jeiItemResolver26, cl);
     }
 
+    private Object resolveLocalJeiPlayer26() {
+        if (runtime.isDedicatedServer()) {
+            return null;
+        }
+        OffHeapRegion frame = runtime.hostFrame();
+        long localPid = frame != null ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY) : 0L;
+        if (localPid != 0L) {
+            return serverPlayers.get(Long.valueOf(localPid));
+        }
+        if (serverPlayers.size() == 1) {
+            return serverPlayers.values().iterator().next();
+        }
+        return null;
+    }
+
+    private boolean isLocalPrimaryPlayer26(long playerEntityId) {
+        if (runtime.isDedicatedServer()) {
+            return false;
+        }
+        OffHeapRegion frame = runtime.hostFrame();
+        long localPid = frame != null ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY) : 0L;
+        return playerEntityId == 0L || localPid == 0L || playerEntityId == localPid;
+    }
+
+    private JeiDefaultHandles26 ensureJeiDefaultHandles26(ClassLoader cl) {
+        SymbolTable syms = runtime.symbolTable();
+        if (syms == null || cl == null) {
+            return null;
+        }
+        JeiDefaultHandles26 existing = this.jeiDefaultHandles;
+        if (existing != null && existing.symbols == syms && existing.loader == cl) {
+            return existing;
+        }
+        synchronized (jeiDefaultHandlesLock) {
+            existing = this.jeiDefaultHandles;
+            if (existing != null && existing.symbols == syms && existing.loader == cl) {
+                return existing;
+            }
+            JeiDefaultHandles26 created = new JeiDefaultHandles26(syms, cl, diag);
+            this.jeiDefaultHandles = created;
+            return created;
+        }
+    }
+
+    private boolean sendPlayerNetS2c26(long playerEntityId, String channel, byte[] payload, int off, int len) {
+        if (isLocalPrimaryPlayer26(playerEntityId)) {
+            return runtime.enqueueNetS2cLocal(playerEntityId, channel, payload, off, len);
+        }
+        Object player = serverPlayers.get(Long.valueOf(playerEntityId));
+        if (player == null) {
+            diag.warn("AD26_NET_S2C_NO_PLAYER", "Dropped S2C payload channel='" + channel + "': player " + playerEntityId + " not found");
+            return false;
+        }
+        JeiDefaultHandles26 jh = ensureJeiDefaultHandles26(player.getClass().getClassLoader());
+        if (jh == null || jh.spConnection == null || jh.connSend == null
+            || jh.idParse == null || jh.discardedPayloadCtor == null || jh.clientboundCustomPayloadCtor == null) {
+            diag.warn("AD26_NET_S2C_UNBOUND", "Dropped S2C payload channel='" + channel + "': server custom-payload handles unmapped");
+            return false;
+        }
+        try {
+            Object conn = jh.spConnection.invokeExact(player);
+            if (conn == null) {
+                diag.warn("AD26_NET_S2C_NO_CONN", "Dropped S2C payload channel='" + channel + "': player " + playerEntityId + " has null connection");
+                return false;
+            }
+            Object id = jh.idParse.invokeExact((Object) channel);
+            if (id == null) {
+                diag.warn("AD26_NET_S2C_BAD_CHANNEL", "Dropped S2C payload channel='" + channel + "': invalid Identifier");
+                return false;
+            }
+            byte[] copy = Arrays.copyOfRange(payload, off, off + len);
+            Object disc = jh.discardedPayloadCtor.invokeExact(id, (Object) copy);
+            Object pkt = jh.clientboundCustomPayloadCtor.invokeExact(disc);
+            jh.connSend.invokeExact(conn, pkt);
+            return true;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("AD26_NET_S2C_SEND_FAIL", "Failed sending S2C payload channel='" + channel + "' to player " + playerEntityId + ": " + t);
+            return false;
+        }
+    }
+
+    private HostCoreRuntime.ResolvedJeiRecipe resolveRecipeManagerRecipe26(
+        int recipeId, long categoryHash, VanillaJeiTransferBridge.VanillaMenuLayout layout
+    ) {
+        if (layout == null || (categoryHash != 0L && layout.defaultCategoryHash() != categoryHash)) {
+            return null;
+        }
+        Object srv = resolveActiveServer();
+        if (srv == null) {
+            return null;
+        }
+        ServerHandles sh = ensureServerHandles(srv);
+        JeiDefaultHandles26 jh = ensureJeiDefaultHandles26(srv.getClass().getClassLoader());
+        if (jh == null || jh.srvGetRecipeManager == null || jh.rmGetRecipes == null
+            || jh.holderId == null || jh.holderValue == null) {
+            return null;
+        }
+        try {
+            Object mgr = jh.srvGetRecipeManager.invokeExact(srv);
+            Object recsObj = mgr != null ? jh.rmGetRecipes.invokeExact(mgr) : null;
+            if (!(recsObj instanceof Iterable)) {
+                return null;
+            }
+            for (Object holder : (Iterable<?>) recsObj) {
+                if (holder == null) {
+                    continue;
+                }
+                Object idObj = jh.holderId.invokeExact(holder);
+                if (idObj != null && jh.clsResourceKey != null && jh.clsResourceKey.isInstance(idObj)
+                    && sh != null && sh.resourceKeyIdentifier != null) {
+                    idObj = sh.resourceKeyIdentifier.invokeExact(idObj);
+                }
+                String idStr = canonicalRegistryName(idObj != null ? idObj.toString() : null);
+                if (idStr == null || (int) Xxh64.hash(idStr) != recipeId) {
+                    continue;
+                }
+                Object rec = jh.holderValue.invokeExact(holder);
+                if (rec == null) {
+                    return null;
+                }
+                int mrcpType = jh.classifyRecipeType(rec);
+                if (!HostCoreRuntime.layoutMatchesMrcpType(layout, mrcpType)) {
+                    return null;
+                }
+                List<?> rawIngs = null;
+                if (jh.recipePlacementInfo != null && jh.placementIngredients != null) {
+                    Object pi = jh.recipePlacementInfo.invokeExact(rec);
+                    Object listObj = pi != null ? jh.placementIngredients.invokeExact(pi) : null;
+                    if (listObj instanceof List) {
+                        rawIngs = (List<?>) listObj;
+                    }
+                }
+                if (rawIngs == null && jh.recipeGetIngredients != null) {
+                    Object listObj = jh.recipeGetIngredients.invokeExact(rec);
+                    if (listObj instanceof List) {
+                        rawIngs = (List<?>) listObj;
+                    }
+                }
+                if (rawIngs == null || rawIngs.isEmpty() || rawIngs.size() > 64) {
+                    return null;
+                }
+                int gw = 0;
+                int gh = 0;
+                if (mrcpType == 0) {
+                    if (jh.shapedW == null || jh.shapedH == null) {
+                        return null;
+                    }
+                    gw = (int) jh.shapedW.invokeExact(rec);
+                    gh = (int) jh.shapedH.invokeExact(rec);
+                    if (gw < 1 || gw > 3 || gh < 1 || gh > 3 || rawIngs.size() < gw * gh) {
+                        return null;
+                    }
+                }
+                int count = mrcpType == 0 ? (gw * gh) : rawIngs.size();
+                VanillaJeiTransferBridge.RecipeSlot[] slots = new VanillaJeiTransferBridge.RecipeSlot[count];
+                for (int i = 0; i < count; i++) {
+                    Object ing = rawIngs.get(i);
+                    if (ing instanceof Optional) {
+                        Optional<?> opt = (Optional<?>) ing;
+                        ing = opt.isPresent() ? opt.get() : null;
+                    }
+                    if (ing == null) {
+                        slots[i] = VanillaJeiTransferBridge.RecipeSlot.empty(i);
+                        continue;
+                    }
+                    VanillaJeiTransferBridge.RecipeSlot rs = decodeIngredient26(sh, jh, ing, i);
+                    if (rs == null) {
+                        return null;
+                    }
+                    slots[i] = rs;
+                }
+                return new HostCoreRuntime.ResolvedJeiRecipe(slots, gw, gh);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("resolveRecipeManagerRecipe26", t);
+        }
+        return null;
+    }
+
+    private VanillaJeiTransferBridge.RecipeSlot decodeIngredient26(
+        ServerHandles sh, JeiDefaultHandles26 jh, Object ing, int localIdx
+    ) throws Throwable {
+        if (jh.ingredientItems != null && jh.holderVal != null && sh != null) {
+            Object streamObj = jh.ingredientItems.invokeExact(ing);
+            if (streamObj instanceof java.util.stream.Stream) {
+                Object[] holders;
+                try (java.util.stream.Stream<?> st = (java.util.stream.Stream<?>) streamObj) {
+                    holders = st.toArray();
+                }
+                if (holders.length == 0) {
+                    return VanillaJeiTransferBridge.RecipeSlot.empty(localIdx);
+                }
+                long[] tmp = new long[holders.length];
+                int valid = 0;
+                for (int k = 0; k < holders.length; k++) {
+                    Object hObj = holders[k];
+                    Object item = hObj != null ? jh.holderVal.invokeExact(hObj) : null;
+                    long ih = item != null ? resolveItemHash(sh, item) : 0L;
+                    if (ih != 0L) {
+                        tmp[valid++] = ih;
+                    }
+                }
+                if (valid == 0) {
+                    return null;
+                }
+                return valid == 1
+                    ? VanillaJeiTransferBridge.RecipeSlot.exact(localIdx, tmp[0], 1)
+                    : VanillaJeiTransferBridge.RecipeSlot.anyOf(localIdx, Arrays.copyOf(tmp, valid), 1);
+            }
+        }
+        if (jh.ingredientGetItems != null) {
+            Object itemsArr = jh.ingredientGetItems.invokeExact(ing);
+            if (itemsArr == null || !itemsArr.getClass().isArray()) {
+                return null;
+            }
+            int n = Array.getLength(itemsArr);
+            if (n == 0) {
+                return VanillaJeiTransferBridge.RecipeSlot.empty(localIdx);
+            }
+            long[] tmp = new long[n];
+            int valid = 0;
+            for (int k = 0; k < n; k++) {
+                long ih = jeiItemResolver26.itemHash(Array.get(itemsArr, k));
+                if (ih != 0L) {
+                    tmp[valid++] = ih;
+                }
+            }
+            if (valid == 0) {
+                return null;
+            }
+            return valid == 1
+                ? VanillaJeiTransferBridge.RecipeSlot.exact(localIdx, tmp[0], 1)
+                : VanillaJeiTransferBridge.RecipeSlot.anyOf(localIdx, Arrays.copyOf(tmp, valid), 1);
+        }
+        return null;
+    }
+
+    private static final class JeiDefaultHandles26 {
+        final SymbolTable symbols;
+        final ClassLoader loader;
+        final MethodHandle spConnection;
+        final MethodHandle connSend;
+        final MethodHandle idParse;
+        final MethodHandle discardedPayloadCtor;
+        final MethodHandle clientboundCustomPayloadCtor;
+        final MethodHandle srvGetRecipeManager;
+        final MethodHandle rmGetRecipes;
+        final MethodHandle holderId;
+        final MethodHandle holderValue;
+        final Class<?> clsResourceKey;
+        final Class<?> clsShaped;
+        final Class<?> clsShapeless;
+        final Class<?> clsSmelting;
+        final Class<?> clsBlasting;
+        final Class<?> clsSmoking;
+        final Class<?> clsStonecutter;
+        final MethodHandle shapedW;
+        final MethodHandle shapedH;
+        final MethodHandle recipePlacementInfo;
+        final MethodHandle placementIngredients;
+        final MethodHandle recipeGetIngredients;
+        final MethodHandle ingredientItems;
+        final MethodHandle ingredientGetItems;
+        final MethodHandle holderVal;
+
+        JeiDefaultHandles26(SymbolTable sym, ClassLoader cl, HostDiagRing diag) {
+            this.symbols = sym;
+            this.loader = cl;
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            String clsId = "net/minecraft/resources/Identifier";
+            String clsRk = "net/minecraft/resources/ResourceKey";
+            String clsSp = "net/minecraft/server/level/ServerPlayer";
+            String clsScpl = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
+            String clsPkt = "net/minecraft/network/protocol/Packet";
+            String clsCpp = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+            String clsDisc = "net/minecraft/network/protocol/common/custom/DiscardedPayload";
+            String clsCb = "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
+            String clsRm = "net/minecraft/world/item/crafting/RecipeManager";
+            String clsRh = "net/minecraft/world/item/crafting/RecipeHolder";
+            String clsRec = "net/minecraft/world/item/crafting/Recipe";
+            String clsPi = "net/minecraft/world/item/crafting/PlacementInfo";
+            String clsIng = "net/minecraft/world/item/crafting/Ingredient";
+            String clsSh = "net/minecraft/world/item/crafting/ShapedRecipe";
+            String clsStk = "net/minecraft/world/item/ItemStack";
+            this.spConnection = bindGetter(sym, cl, pub, diag, clsSp, "connection", false, MT_O_O, false);
+            this.connSend = bindMethod(sym, cl, pub, diag, clsScpl, "send", "(L" + clsPkt + ";)V", false, MT_V_OO, false);
+            MethodHandle idP = bindMethod(sym, cl, pub, diag, clsId, "tryParse",
+                "(Ljava/lang/String;)L" + clsId + ";", true, MT_O_O, false);
+            if (idP == null) {
+                idP = bindMethod(sym, cl, pub, diag, clsId, "parse",
+                    "(Ljava/lang/String;)L" + clsId + ";", true, MT_O_O, false);
+            }
+            this.idParse = idP;
+            MethodHandle discCtor = bindMethod(sym, cl, pub, diag, clsDisc, "<init>",
+                "(L" + clsId + ";[B)V", false, MT_O_OO, false);
+            if (discCtor == null) {
+                discCtor = bindCtorOpt(sym, cl, pub, diag, clsDisc, MT_O_OO, clsId, "[B");
+            }
+            this.discardedPayloadCtor = discCtor;
+            MethodHandle cbCtor = bindMethod(sym, cl, pub, diag, clsCb, "<init>",
+                "(L" + clsCpp + ";)V", false, MT_O_O, false);
+            if (cbCtor == null) {
+                cbCtor = bindCtorOpt(sym, cl, pub, diag, clsCb, MT_O_O, clsCpp);
+            }
+            this.clientboundCustomPayloadCtor = cbCtor;
+            this.srvGetRecipeManager = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_MINECRAFT_SERVER,
+                "getRecipeManager", "()L" + clsRm + ";", false, MT_O_O, false);
+            this.rmGetRecipes = bindMethod(sym, cl, pub, diag, clsRm, "getRecipes",
+                "()Ljava/util/Collection;", false, MT_O_O, false);
+            MethodHandle hId = bindMethod(sym, cl, pub, diag, clsRh, "id",
+                "()L" + clsRk + ";", false, MT_O_O, false);
+            if (hId == null) {
+                hId = bindMethod(sym, cl, pub, diag, clsRh, "id",
+                    "()L" + clsId + ";", false, MT_O_O, false);
+            }
+            this.holderId = hId;
+            this.holderValue = bindMethod(sym, cl, pub, diag, clsRh, "value",
+                "()L" + clsRec + ";", false, MT_O_O, false);
+            this.clsResourceKey = loadClassOpt(sym, cl, clsRk, diag);
+            this.clsShaped = loadClassOpt(sym, cl, clsSh, diag);
+            this.clsShapeless = loadClassOpt(sym, cl, "net/minecraft/world/item/crafting/ShapelessRecipe", diag);
+            this.clsSmelting = loadClassOpt(sym, cl, "net/minecraft/world/item/crafting/SmeltingRecipe", diag);
+            this.clsBlasting = loadClassOpt(sym, cl, "net/minecraft/world/item/crafting/BlastingRecipe", diag);
+            this.clsSmoking = loadClassOpt(sym, cl, "net/minecraft/world/item/crafting/SmokingRecipe", diag);
+            this.clsStonecutter = loadClassOpt(sym, cl, "net/minecraft/world/item/crafting/StonecutterRecipe", diag);
+            this.shapedW = bindMethod(sym, cl, pub, diag, clsSh, "getWidth", "()I", false, MT_I_O, false);
+            this.shapedH = bindMethod(sym, cl, pub, diag, clsSh, "getHeight", "()I", false, MT_I_O, false);
+            this.recipePlacementInfo = bindMethod(sym, cl, pub, diag, clsRec, "placementInfo",
+                "()L" + clsPi + ";", false, MT_O_O, false);
+            this.placementIngredients = bindMethod(sym, cl, pub, diag, clsPi, "ingredients",
+                "()Ljava/util/List;", false, MT_O_O, false);
+            MethodHandle ings = bindMethod(sym, cl, pub, diag, clsRec, "getIngredients",
+                "()Lnet/minecraft/core/NonNullList;", false, MT_O_O, false);
+            if (ings == null) {
+                ings = bindMethod(sym, cl, pub, diag, clsRec, "getIngredients",
+                    "()Ljava/util/List;", false, MT_O_O, false);
+            }
+            this.recipeGetIngredients = ings;
+            this.ingredientItems = bindMethod(sym, cl, pub, diag, clsIng, "items",
+                "()Ljava/util/stream/Stream;", false, MT_O_O, false);
+            this.ingredientGetItems = bindMethod(sym, cl, pub, diag, clsIng, "getItems",
+                "()[L" + clsStk + ";", false, MT_O_O, false);
+            this.holderVal = bindMethod(sym, cl, pub, diag, "net/minecraft/core/Holder", "value",
+                "()Ljava/lang/Object;", false, MT_O_O, false);
+        }
+
+        private static MethodHandle bindCtorOpt(
+            SymbolTable sym, ClassLoader cl, MethodHandles.Lookup pub, HostDiagRing diag,
+            String owner, MethodType adapted, String... paramSpecs
+        ) {
+            Class<?> ownerCls = loadClassOpt(sym, cl, owner, diag);
+            if (ownerCls == null) {
+                return null;
+            }
+            Class<?>[] params = new Class<?>[paramSpecs.length];
+            for (int i = 0; i < paramSpecs.length; i++) {
+                String spec = paramSpecs[i];
+                if ("[B".equals(spec)) {
+                    params[i] = byte[].class;
+                } else {
+                    Class<?> pc = loadClassOpt(sym, cl, spec, diag);
+                    if (pc == null) {
+                        return null;
+                    }
+                    params[i] = pc;
+                }
+            }
+            try {
+                return pub.findConstructor(ownerCls, MethodType.methodType(void.class, params)).asType(adapted);
+            } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError e) {
+                diag.info("AD26_BIND_MISS", "Optional constructor " + owner + ": " + e.getMessage());
+                return null;
+            }
+        }
+
+        int classifyRecipeType(Object rec) {
+            if (clsShaped != null && clsShaped.isInstance(rec)) {
+                return 0;
+            }
+            if (clsShapeless != null && clsShapeless.isInstance(rec)) {
+                return 1;
+            }
+            if (clsSmelting != null && clsSmelting.isInstance(rec)) {
+                return 2;
+            }
+            if (clsBlasting != null && clsBlasting.isInstance(rec)) {
+                return 3;
+            }
+            if (clsSmoking != null && clsSmoking.isInstance(rec)) {
+                return 4;
+            }
+            if (clsStonecutter != null && clsStonecutter.isInstance(rec)) {
+                return 6;
+            }
+            return -1;
+        }
+    }
+
     private Object resolveJeiPlayer26(long entityId, String channel) {
         if (entityId != 0L) {
             return serverPlayers.get(Long.valueOf(entityId));
-        }
-        if (VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel) && !runtime.isDedicatedServer()) {
-            if (serverPlayers.size() == 1) {
-                return serverPlayers.values().iterator().next();
-            }
         }
         return null;
     }
@@ -6128,10 +6597,7 @@ public final class MinecraftAdapter26
             return;
         }
         ServerHandles sh = ensureServerHandles(player);
-        long hash = syncHeldItem(sh, player, frame);
-        if (hash != 0L && frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH) == 0L) {
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, hash);
-        }
+        syncHeldItem(sh, player, frame);
     }
 
     private float readPartialTickFromMinecraft(Object mc) throws Throwable {
@@ -6303,7 +6769,7 @@ public final class MinecraftAdapter26
 
     private void pushServerEvent(int kind, int mods, int a, int b, int c) {
         HostCoreRuntime.encodeEventRecord(serverEventScratch, 0, kind, mods, a, b, c);
-        if (!runtime.rings().serverEvent.tryPush(serverEventScratch, 0, serverEventScratch.length)) {
+        if (!runtime.tryPushServerEvent(serverEventScratch, 0, serverEventScratch.length)) {
             diag.warn("AD26_SERVER_EVENT_FULL", "Dropped server event kind=" + kind);
         }
     }
@@ -7132,6 +7598,7 @@ public final class MinecraftAdapter26
                 return 0;
             }
         });
+        proxyCallbacksInstalled = true;
         ProxyBlockFactory.setPosResolver(new ProxyBlockFactory.PosResolver() {
             @Override
             public int[] resolve(Object level, Object posOrTile, int versionTag) {

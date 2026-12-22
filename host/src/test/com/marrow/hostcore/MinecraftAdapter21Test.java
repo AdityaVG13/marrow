@@ -100,6 +100,7 @@ public final class MinecraftAdapter21Test {
         testV11WorldActionsDirtyGateAndHideGui();
         testV13RenderLayersAndJeiTransfer();
         testV15GbufReloadF1HeldItemAndHideGuiRetry();
+        testV20JeiDefaultsOffhandScopeAndSenderDeferral();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -3970,8 +3971,10 @@ public final class MinecraftAdapter21Test {
     }
     public static final class V15Player21 {
         public V15Stack21 held;
+        public V15Stack21 offhand;
         public int getId() { return 42; }
         public V15Stack21 getMainHandItem() { return held; }
+        public V15Stack21 getOffhandItem() { return offhand; }
     }
     public static final class V15Level21 {
         public int sunCalls;
@@ -4022,6 +4025,7 @@ public final class MinecraftAdapter21Test {
             e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getSunAngle", "(F)F", "getSunAngle", "(F)F"));
             e.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
             e.add(rawMethod("net/minecraft/world/entity/LivingEntity", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", "getMainHandItem", "()" + ldesc(V15Stack21.class)));
+            e.add(rawMethod("net/minecraft/world/entity/LivingEntity", "getOffhandItem", "()Lnet/minecraft/world/item/ItemStack;", "getOffhandItem", "()" + ldesc(V15Stack21.class)));
             e.add(rawMethod("net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z"));
             e.add(rawMethod("net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + ldesc(V15Item21.class)));
             e.add(rawMethod("net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I"));
@@ -4060,14 +4064,40 @@ public final class MinecraftAdapter21Test {
                 ad.onFrameBegin(mc);
                 check(mc.level.sunCalls >= 1, "21 syncShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
 
-                // HOOK_ITEM_ACTION populates HF_HELD_ITEM_HASH and HF_COMBAT_LOOT_HASH from active held stack.
+                // HOOK_ITEM_ACTION writes HF_HELD_ITEM_HASH only (never sticks HF_COMBAT_LOOT_HASH) and scopes offhand.
                 long expectedHash = Xxh64.hash("ember:blade");
                 rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
                 rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
                 MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
                 checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "21 HOOK_ITEM_ACTION sets HF_HELD_ITEM_HASH");
-                checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "21 HOOK_ITEM_ACTION sets HF_COMBAT_LOOT_HASH");
+                checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "21 HOOK_ITEM_ACTION does not write HF_COMBAT_LOOT_HASH");
                 checkEq(1, rt.hostFrame().getInt(HostAbi.HF_HELD_ITEM_COUNT), "21 HOOK_ITEM_ACTION sets HF_HELD_ITEM_COUNT");
+
+                // Switching to a second item updates HF_HELD_ITEM_HASH cleanly.
+                long secondHash = Xxh64.hash("ember:staff");
+                mc.player.held = new V15Stack21(new V15Item21("ember:staff"), 1);
+                MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
+                checkEq(secondHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "21 HOOK_ITEM_ACTION updates to second item");
+                checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "21 HF_COMBAT_LOOT_HASH stays 0 on second item");
+
+                // Offhand override is visible during HOOK_ITEM_ACTION dispatch and restored to 0L afterward.
+                long offHash = Xxh64.hash("ember:shield");
+                mc.player.held = null;
+                mc.player.offhand = new V15Stack21(new V15Item21("ember:shield"), 1);
+                final long[] seenDuring = { -1L };
+                b.onDispatch = new MockBackend.DispatchCallback() {
+                    @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                        if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                            seenDuring[0] = frame.getLong(HostAbi.HF_HELD_ITEM_HASH);
+                        }
+                        return 0;
+                    }
+                };
+                MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
+                b.onDispatch = null;
+                checkEq(offHash, seenDuring[0], "21 offhand hash visible during HOOK_ITEM_ACTION dispatch");
+                checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "21 offhand override restored to 0L in finally");
+                checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "21 offhand does not write HF_COMBAT_LOOT_HASH");
 
                 // F1 (GLFW 290) synthetic key tap forwards to KeyboardHandler.keyPress edge-triggered.
                 int word = 290 >>> 6;
@@ -4090,6 +4120,167 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class V20Rl21 {
+        public final String s;
+        public V20Rl21(String s) { this.s = s; }
+        public static V20Rl21 tryParse(String s) { return new V20Rl21(s); }
+        @Override public String toString() { return s; }
+    }
+    public static final class V20Disc21 {
+        public final V20Rl21 id;
+        public final byte[] data;
+        public V20Disc21(V20Rl21 id, byte[] data) { this.id = id; this.data = data; }
+    }
+    public static final class V20CbPkt21 {
+        public final V20Disc21 payload;
+        public V20CbPkt21(Object payload) { this.payload = (V20Disc21) payload; }
+    }
+    public static final class V20Conn21 {
+        public final List<V20CbPkt21> sent = new ArrayList<V20CbPkt21>();
+        public void send(Object pkt) { sent.add((V20CbPkt21) pkt); }
+    }
+    public static final class V20Player21 {
+        public int id;
+        public V20Conn21 connection = new V20Conn21();
+        public V20Player21(int id) { this.id = id; }
+        public int getId() { return id; }
+    }
+    public static final class V20Ing21 {
+        private final V15Stack21[] items;
+        public V20Ing21(V15Stack21... items) { this.items = items; }
+        public V15Stack21[] getItems() { return items; }
+    }
+    public static final class V20Shaped21 {
+        private final List<V20Ing21> ings;
+        public V20Shaped21(List<V20Ing21> ings) { this.ings = ings; }
+        public int getWidth() { return 1; }
+        public int getHeight() { return 2; }
+        public List<V20Ing21> getIngredients() { return ings; }
+    }
+    public static final class V20Holder21 {
+        private final V20Rl21 id;
+        private final V20Shaped21 val;
+        public V20Holder21(String id, V20Shaped21 val) { this.id = new V20Rl21(id); this.val = val; }
+        public V20Rl21 id() { return id; }
+        public V20Shaped21 value() { return val; }
+    }
+    public static final class V20Rm21 {
+        public final List<V20Holder21> list = new ArrayList<V20Holder21>();
+        public java.util.Collection<V20Holder21> getRecipes() { return list; }
+    }
+    public static final class V20Srv21 {
+        public final V20Rm21 rm = new V20Rm21();
+        public V20Rm21 getRecipeManager() { return rm; }
+    }
+
+    private static void testV20JeiDefaultsOffhandScopeAndSenderDeferral() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-ad21-v20-");
+        try {
+            List<RawEntry> e = new ArrayList<RawEntry>();
+            e.add(rawClass("net/minecraft/resources/ResourceLocation", iname(V20Rl21.class)));
+            e.add(rawClass("net/minecraft/network/protocol/Packet", "java/lang/Object"));
+            e.add(rawClass("net/minecraft/network/protocol/common/custom/CustomPacketPayload", "java/lang/Object"));
+            e.add(rawClass("net/minecraft/network/protocol/common/custom/DiscardedPayload", iname(V20Disc21.class)));
+            e.add(rawClass("net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket", iname(V20CbPkt21.class)));
+            e.add(rawClass("net/minecraft/server/network/ServerCommonPacketListenerImpl", iname(V20Conn21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_PLAYER, iname(V20Player21.class)));
+            e.add(rawClass("net/minecraft/world/entity/Entity", iname(V20Player21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, iname(V20Srv21.class)));
+            e.add(rawClass("net/minecraft/world/item/crafting/RecipeManager", iname(V20Rm21.class)));
+            e.add(rawClass("net/minecraft/world/item/crafting/RecipeHolder", iname(V20Holder21.class)));
+            e.add(rawClass("net/minecraft/world/item/crafting/Recipe", iname(V20Shaped21.class)));
+            e.add(rawClass("net/minecraft/world/item/crafting/ShapedRecipe", iname(V20Shaped21.class)));
+            e.add(rawClass("net/minecraft/world/item/crafting/Ingredient", iname(V20Ing21.class)));
+            e.add(rawClass("net/minecraft/world/item/Item", iname(V15Item21.class)));
+            e.add(rawClass("net/minecraft/world/item/ItemStack", iname(V15Stack21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(V15Reg21.class)));
+            e.add(rawClass("net/minecraft/core/DefaultedRegistry", iname(V15Reg21.class)));
+            e.add(rawClass("net/minecraft/core/Registry", iname(V15Reg21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER, "connection", "connection", ldesc(V20Conn21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "ITEM", "ITEM", ldesc(V15Reg21.class)));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
+            e.add(rawMethod("net/minecraft/server/network/ServerCommonPacketListenerImpl", "send",
+                "(Lnet/minecraft/network/protocol/Packet;)V", "send", "(Ljava/lang/Object;)V"));
+            e.add(rawMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "tryParse", "(Ljava/lang/String;)" + ldesc(V20Rl21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getRecipeManager",
+                "()Lnet/minecraft/world/item/crafting/RecipeManager;", "getRecipeManager", "()" + ldesc(V20Rm21.class)));
+            e.add(rawMethod("net/minecraft/world/item/crafting/RecipeManager", "getRecipes",
+                "()Ljava/util/Collection;", "getRecipes", "()Ljava/util/Collection;"));
+            e.add(rawMethod("net/minecraft/world/item/crafting/RecipeHolder", "id",
+                "()Lnet/minecraft/resources/ResourceLocation;", "id", "()" + ldesc(V20Rl21.class)));
+            e.add(rawMethod("net/minecraft/world/item/crafting/RecipeHolder", "value",
+                "()Lnet/minecraft/world/item/crafting/Recipe;", "value", "()" + ldesc(V20Shaped21.class)));
+            e.add(rawMethod("net/minecraft/world/item/crafting/ShapedRecipe", "getWidth", "()I", "getWidth", "()I"));
+            e.add(rawMethod("net/minecraft/world/item/crafting/ShapedRecipe", "getHeight", "()I", "getHeight", "()I"));
+            e.add(rawMethod("net/minecraft/world/item/crafting/Recipe", "getIngredients",
+                "()Ljava/util/List;", "getIngredients", "()Ljava/util/List;"));
+            e.add(rawMethod("net/minecraft/world/item/crafting/Ingredient", "getItems",
+                "()[Lnet/minecraft/world/item/ItemStack;", "getItems", "()[" + ldesc(V15Stack21.class)));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z"));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "getItem",
+                "()Lnet/minecraft/world/item/Item;", "getItem", "()" + ldesc(V15Item21.class)));
+            e.add(rawMethod("net/minecraft/core/DefaultedRegistry", "getKey",
+                "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+            e.add(rawMethod("net/minecraft/core/Registry", "getKey",
+                "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+
+            byte[] mv = buildMvmap(HostAbi.MC_1_21_1, e);
+            HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("ded"), HostAbi.MC_1_21_1, true, false, true);
+            rt.loadMappings(mv);
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            try {
+                ad.install();
+                check(rt.jeiRecipeResolver() != null, "21 stock install registers default JEI resolver");
+                check(rt.netS2cSender() != null, "21 stock install registers default NetS2cSender");
+                check(rt.init(0L), "21 ded init");
+                V20Srv21 srv = new V20Srv21();
+                V15Stack21 plank = new V15Stack21(new V15Item21("minecraft:oak_planks"), 1);
+                srv.rm.list.add(new V20Holder21("minecraft:stick",
+                    new V20Shaped21(Arrays.asList(new V20Ing21(plank), new V20Ing21(plank)))));
+                ad.onServerTick(srv);
+                HostCoreRuntime.ResolvedJeiRecipe rec = rt.jeiRecipeResolver().resolveRecipe(
+                    (int) Xxh64.hash("minecraft:stick"), 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING);
+                check(rec != null && rec.width == 1 && rec.height == 2, "21 default resolver reads RecipeManager");
+                check(rt.jeiRecipeResolver().resolveRecipe(999, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) == null,
+                    "21 default resolver returns null for absent recipe");
+
+                V20Player21 p = new V20Player21(51);
+                ad.onPlayerJoin(p);
+                check(rt.sendNetS2c(51L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 9, 8 }),
+                    "21 dedicated sendNetS2c delivers ClientboundCustomPayloadPacket");
+                checkEq(1, p.connection.sent.size(), "21 connection received 1 packet");
+                check(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(p.connection.sent.get(0).payload.id.s),
+                    "21 DiscardedPayload channel matches");
+
+                byte[] spoof = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                    51L, 1, 0, (int) Xxh64.hash("minecraft:stick"), 0L,
+                    VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+                VanillaJeiTransferBridge.TransferResult res = ad.handleJeiTransferPayload(null, spoof, 0, spoof.length);
+                check(res != null && res.status == VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST,
+                    "21 dedicated server rejects null-sender transfer without resolving from payload");
+
+                // Uninstall clears defaults and ProxyBlockFactory.posResolver / stackCodec.
+                ad.uninstall();
+                check(rt.jeiRecipeResolver() == null, "21 uninstall clears default JEI resolver");
+                check(rt.netS2cSender() == null, "21 uninstall clears default NetS2cSender");
+                Field fPr = ProxyBlockFactory.class.getDeclaredField("posResolver");
+                fPr.setAccessible(true);
+                Field fSc = ProxyBlockFactory.class.getDeclaredField("stackCodec");
+                fSc.setAccessible(true);
+                check(fPr.get(null) == null && fSc.get(null) == null,
+                    "21 uninstall clears ProxyBlockFactory.posResolver and stackCodec");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
+            ProxyBlockFactory.resetRuntimeStateForTest();
+            VesselSuite.getInstance().resetForTest();
             deleteRecursive(tmp);
         }
     }

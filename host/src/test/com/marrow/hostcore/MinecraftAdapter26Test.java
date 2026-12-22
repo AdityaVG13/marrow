@@ -94,6 +94,7 @@ public final class MinecraftAdapter26Test {
             testV11WorldActionsDirtyGateAndHideGui(tmp);
             testV13RenderLayersAndJeiTransfer(tmp);
             testV15CloudsRetargetF1DropsAndHeldItem(tmp);
+            testV20JeiDefaultsUninstallAndSenderDeferral(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -2244,11 +2245,16 @@ public final class MinecraftAdapter26Test {
             rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
             MinecraftAdapter26.onStartUseItem(mc);
             checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "26 onStartUseItem sets HF_HELD_ITEM_HASH");
-            checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "26 onStartUseItem sets HF_COMBAT_LOOT_HASH");
+            checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "26 onStartUseItem does not write HF_COMBAT_LOOT_HASH");
+            long secondHash = Xxh64.hash("ember:staff");
+            V15Item26 staff = new V15Item26();
+            ad.registerItem("ember:staff", staff);
+            mc.player.held = new V15Stack26(staff, 1);
             rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
             rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
             MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
-            checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "26 onHook(HOOK_ITEM_ACTION) sets HF_HELD_ITEM_HASH");
+            checkEq(secondHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "26 onHook(HOOK_ITEM_ACTION) updates to second item");
+            checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "26 onHook(HOOK_ITEM_ACTION) does not write HF_COMBAT_LOOT_HASH");
 
             // F1 (GLFW 290) tap forwards edge-triggered PRESS + RELEASE.
             int word = 290 >>> 6;
@@ -2280,6 +2286,137 @@ public final class MinecraftAdapter26Test {
         } finally {
             ad.uninstall();
             rt.shutdown();
+        }
+    }
+
+    public static final class V20Id26 {
+        public final String s;
+        public V20Id26(String s) { this.s = s; }
+        public static V20Id26 tryParse(String s) { return new V20Id26(s); }
+        @Override public String toString() { return s; }
+    }
+    public static final class V20Disc26 {
+        public final V20Id26 id;
+        public final byte[] data;
+        public V20Disc26(V20Id26 id, byte[] data) { this.id = id; this.data = data; }
+    }
+    public static final class V20CbPkt26 {
+        public final V20Disc26 payload;
+        public V20CbPkt26(Object payload) { this.payload = (V20Disc26) payload; }
+    }
+    public static final class V20Conn26 {
+        public final List<V20CbPkt26> sent = new ArrayList<V20CbPkt26>();
+        public void send(Object pkt) { sent.add((V20CbPkt26) pkt); }
+    }
+    public static final class V20Player26 {
+        public int id;
+        public V20Conn26 connection = new V20Conn26();
+        public V20Player26(int id) { this.id = id; }
+        public int getId() { return id; }
+    }
+    public static final class V20ExecSrv26 implements java.util.concurrent.Executor {
+        public final List<Runnable> tasks = new ArrayList<Runnable>();
+        @Override public void execute(Runnable r) { tasks.add(r); }
+    }
+
+    private static void testV20JeiDefaultsUninstallAndSenderDeferral(Path tmp) throws Exception {
+        try {
+            String cId = V20Id26.class.getName().replace('.', '/');
+            String cDisc = V20Disc26.class.getName().replace('.', '/');
+            String cCb = V20CbPkt26.class.getName().replace('.', '/');
+            String cConn = V20Conn26.class.getName().replace('.', '/');
+            String cPl = V20Player26.class.getName().replace('.', '/');
+            byte[] mv = buildV13Mvmap26(
+                new String[][] {
+                    { "net/minecraft/resources/Identifier", cId },
+                    { "net/minecraft/network/protocol/Packet", "java/lang/Object" },
+                    { "net/minecraft/network/protocol/common/custom/CustomPacketPayload", "java/lang/Object" },
+                    { "net/minecraft/network/protocol/common/custom/DiscardedPayload", cDisc },
+                    { "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket", cCb },
+                    { "net/minecraft/server/network/ServerCommonPacketListenerImpl", cConn },
+                    { "net/minecraft/server/level/ServerPlayer", cPl },
+                    { "net/minecraft/world/entity/Entity", cPl },
+                },
+                new String[][] {
+                    { "net/minecraft/server/level/ServerPlayer", "connection", "connection", "L" + cConn + ";" },
+                },
+                new String[][] {
+                    { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+                    { "net/minecraft/server/network/ServerCommonPacketListenerImpl", "send",
+                        "(Lnet/minecraft/network/protocol/Packet;)V", "send", "(Ljava/lang/Object;)V" },
+                    { "net/minecraft/resources/Identifier", "tryParse",
+                        "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", "tryParse", "(Ljava/lang/String;)L" + cId + ";" },
+                }
+            );
+
+            // Stock integrated install/uninstall + single-push local S2C.
+            HostCoreRuntime rtInt = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-26-int"), HostAbi.MC_26_1_2, true, false, false);
+            MinecraftAdapter26 adInt = new MinecraftAdapter26(rtInt);
+            try {
+                adInt.install();
+                check(rtInt.jeiRecipeResolver() != null, "26 stock install registers default JEI resolver");
+                check(rtInt.netS2cSender() != null, "26 stock install registers default NetS2cSender");
+                check(rtInt.sendNetS2c(1L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 5, 6 }),
+                    "26 integrated sendNetS2c succeeds");
+                byte[] popped = rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+                check(popped != null && popped.length == 2, "26 integrated S2C popped once");
+                check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
+                    "26 integrated S2C does not double-push");
+
+                // Simulate partial install (installed=false while callbacks are registered): uninstall still cleans up!
+                Field fInst = MinecraftAdapter26.class.getDeclaredField("installed");
+                fInst.setAccessible(true);
+                fInst.setBoolean(adInt, false);
+                adInt.uninstall();
+                check(rtInt.jeiRecipeResolver() == null, "26 uninstall after partial install clears JEI resolver");
+                check(rtInt.netS2cSender() == null, "26 uninstall after partial install clears NetS2cSender");
+                check(MarrowBridge.dispatcher != adInt, "26 uninstall after partial install clears dispatcher");
+                Field fPr = ProxyBlockFactory.class.getDeclaredField("posResolver");
+                fPr.setAccessible(true);
+                Field fSc = ProxyBlockFactory.class.getDeclaredField("stackCodec");
+                fSc.setAccessible(true);
+                check(fPr.get(null) == null && fSc.get(null) == null,
+                    "26 uninstall clears ProxyBlockFactory.posResolver and stackCodec");
+            } finally {
+                adInt.uninstall();
+                rtInt.shutdown();
+            }
+
+            // Dedicated server: S2C delivery via bindCtorOpt + null-sender fail-closed + missing loopIsSameThread defers.
+            HostCoreRuntime rtDed = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-26-ded"), HostAbi.MC_26_1_2, true, false, true);
+            rtDed.loadMappings(mv);
+            MinecraftAdapter26 adDed = new MinecraftAdapter26(rtDed);
+            try {
+                adDed.install();
+                check(rtDed.init(0L), "26 ded init");
+                V20ExecSrv26 srv = new V20ExecSrv26();
+                adDed.attachServer(srv);
+                V20Player26 p = new V20Player26(61);
+                MinecraftAdapter26.onPlayerJoinHook(null, null, p, null);
+                check(rtDed.sendNetS2c(61L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 3, 4 }),
+                    "26 dedicated sendNetS2c delivers ClientboundCustomPayloadPacket");
+                checkEq(1L, p.connection.sent.size(), "26 connection received 1 packet");
+                check(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(p.connection.sent.get(0).payload.id.s),
+                    "26 DiscardedPayload channel matches");
+
+                byte[] spoof = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                    61L, 1, 0, 1, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+                VanillaJeiTransferBridge.TransferResult deferredRes = adDed.handleJeiTransferPayload(null, spoof, 0, spoof.length);
+                check(deferredRes == null && srv.tasks.size() == 1,
+                    "26 defers JEI transfer to Executor server when loopIsSameThread is unmapped");
+                p.connection.sent.clear();
+                srv.tasks.get(0).run();
+                checkEq(1L, p.connection.sent.size(), "26 deferred null-sender transfer replied INVALID_REQUEST");
+                check(VanillaJeiTransferBridge.JeiTransferResultS2c.decode(p.connection.sent.get(0).payload.data).status
+                    == VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST,
+                    "26 dedicated null-sender transfer returns INVALID_REQUEST");
+            } finally {
+                adDed.uninstall();
+                rtDed.shutdown();
+            }
+        } finally {
+            ProxyBlockFactory.resetRuntimeStateForTest();
+            VesselSuite.getInstance().resetForTest();
         }
     }
 

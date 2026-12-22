@@ -7,6 +7,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -60,6 +61,7 @@ public final class HostCoreRuntimeTest {
             testV13VesselSuiteGbufferHookFontsAndPacketArena(tmp);
             testV13MidFrameShaderDisableAndPreBindRingMigration(tmp);
             testV15GbufferInterceptPropsAndPacketArena(tmp);
+            testV20ProductionFixes(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1438,6 +1440,9 @@ public final class HostCoreRuntimeTest {
         volatile boolean bound = true;
         volatile byte[] shaderStateResponse;
         final AtomicInteger shaderStateQueries = new AtomicInteger();
+        volatile byte[] clotSectionResponse;
+        volatile String rejectConfigKey;
+        volatile int rejectConfigRc = -2;
 
         @Override public String backendName() { return "mock"; }
         @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
@@ -1472,6 +1477,10 @@ public final class HostCoreRuntimeTest {
         @Override public int setConfig(long flags, String key, String val) {
             setConfigCalls.incrementAndGet();
             configOrder.add(key);
+            String rk = rejectConfigKey;
+            if (rk != null && rk.equals(key)) {
+                return rejectConfigRc;
+            }
             configs.put(key, val);
             return 0;
         }
@@ -1482,6 +1491,17 @@ public final class HostCoreRuntimeTest {
                     dst.putLong(0L, HostAbi.ABI_SCHEMA_HASH);
                 }
                 return 8L;
+            }
+            if (kind == HostAbi.QUERY_CLOT_SECTION && arg == HostCoreRuntime.SECT_RECIPE_GRAPH) {
+                byte[] resp = clotSectionResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
             }
             if (kind == HostAbi.QUERY_SHADER_STATE) {
                 shaderStateQueries.incrementAndGet();
@@ -1699,13 +1719,11 @@ public final class HostCoreRuntimeTest {
                 rtNoHook.onShaderFrameEnd();
                 checkEq(0, countHook(bNoHook, HostAbi.HOOK_WORLD_GBUFFER), "inactive hook mask skips HOOK_WORLD_GBUFFER");
                 rtNoHook.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
-                // Re-init singleton state for main rt shutdown assertion below.
+                // Shutting down sibling rtNoHook releases only its own lease; rt keeps VesselSuite alive.
                 rtNoHook.shutdown();
-                suite.resetForTest();
-                suite.registerSubsystem("v13-probe-2", new VesselSuite.LifecycleListener() {
-                    @Override public void onShutdown() { shutdownEvents.incrementAndGet(); }
-                });
-                suite.initialize(HostAbi.MC_1_21_1, false);
+                check(suite.isInitialized(), "initialized sibling shutdown preserves VesselSuite while rt holds lease");
+                checkEq(1, suite.activeLeaseCount(), "activeLeaseCount decremented back to 1 after sibling shutdown");
+                checkEq(0, shutdownEvents.get(), "initialized sibling shutdown did not fire VesselSuite.onShutdown");
 
                 // 10d. Lazy VanillaJeiTransferBridge.ReflectiveHandles cache + rebind on loadMappings.
                 check(!rt.isJeiCheatEnabled(), "jei.cheat_mode defaults to false (fail-closed)");
@@ -2217,6 +2235,346 @@ public final class HostCoreRuntimeTest {
             MarrowBridge.gbufferInterceptActive = prevIntercept;
             MarrowBridge.suppressVanillaClouds = prevClouds;
             MarrowBridge.resetErrorsForTest();
+        }
+    }
+
+    private static byte[] buildSignedMrcpSingleShaped(int recipeId, long plankHash, long stickHash) {
+        int recOff = 128;
+        int outOff = 192;
+        int patOff = 256;
+        int total = 384;
+        byte[] buf = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x3243524D);
+        bb.putInt(4, 2);
+        bb.putInt(8, 1);
+        bb.putInt(12, 1);
+        bb.putLong(16, total);
+        bb.putInt(24, 0);
+        bb.putInt(28, 1);
+        bb.putInt(32, recOff);
+        bb.putInt(36, 0);
+        bb.putInt(40, outOff);
+        bb.putInt(44, patOff);
+        bb.putInt(48, 1);
+        bb.putInt(recOff, recipeId);
+        buf[recOff + 14] = 0; // shaped
+        bb.putShort(recOff + 38, (short) 1);
+        bb.putInt(recOff + 40, 0);
+        bb.putInt(recOff + 44, 0);
+        bb.putLong(outOff, stickHash);
+        bb.putLong(outOff + 8, 4L);
+        buf[patOff] = 1;
+        buf[patOff + 1] = 2;
+        bb.putLong(patOff + 8, plankHash);
+        bb.putLong(patOff + 16, plankHash);
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(buf, 0, 96);
+        h.update(buf, 128, total - 128);
+        System.arraycopy(h.digest(), 0, buf, 96, Blake3.DIGEST_LEN);
+        return buf;
+    }
+
+    private static byte[] buildCompactMrcpSingleShapeless(long idHash, long itemHash) {
+        // 64 hdr + 56 rec + 8 slot + 16 atom + 16 out + 0 shaped + 4 okOff + 4 ikOff = 168 bytes
+        int total = 168;
+        byte[] buf = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x3243524D);
+        bb.putInt(4, 2);
+        bb.putInt(8, 1); // rn
+        bb.putInt(12, 1); // sln
+        bb.putInt(16, 1); // an
+        bb.putInt(20, 1); // on
+        bb.putInt(24, 0); // shn
+        bb.putInt(56, 64); // recipesOff
+        bb.putInt(60, total); // payloadOff
+        int ro = 64;
+        bb.putLong(ro, idHash);
+        bb.putLong(ro + 8, Xxh64.hash("minecraft:crafting_shapeless"));
+        bb.putInt(ro + 16, 0); // inOff
+        bb.putInt(ro + 20, 0); // outOff
+        bb.putInt(ro + 24, 0xFFFFFFFF); // shapedIdx
+        buf[ro + 48] = 1; // shapeless
+        buf[ro + 49] = 1; // inLen
+        buf[ro + 50] = 1; // outLen
+        int so = ro + 56;
+        bb.putInt(so, 0); // atomOff
+        bb.putShort(so + 4, (short) 1); // atomLen
+        buf[so + 6] = 0; // slotIdx
+        int ao = so + 8;
+        bb.putLong(ao, itemHash);
+        buf[ao + 8] = 0; // item atom
+        bb.putInt(ao + 12, 2); // count
+        int oo = ao + 16;
+        bb.putLong(oo, itemHash);
+        bb.putInt(oo + 8, 1);
+        buf[oo + 14] = 0;
+        return buf;
+    }
+
+    private static void testV20ProductionFixes(Path tmp) throws Exception {
+        // 12a. VesselSuite.Lease sibling teardown (uninitialized + initialized siblings keep A and hooks alive).
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "balanced");
+        final AtomicInteger shutCount = new AtomicInteger();
+        try {
+            suite.registerSubsystem("v20-lease", new VesselSuite.LifecycleListener() {
+                @Override public void onShutdown() { shutCount.incrementAndGet(); }
+            });
+            HostCoreRuntime rtA = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-a"), HostAbi.MC_1_21_1, true, false, false);
+            HostCoreRuntime rtUninit = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-u"), HostAbi.MC_1_21_1, true, false, false);
+            HostCoreRuntime rtB = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-b"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                check(rtA.init(0L), "rtA init succeeded");
+                check(suite.isInitialized(), "VesselSuite initialized after rtA.init");
+                checkEq(1, suite.activeLeaseCount(), "activeLeaseCount == 1 after rtA");
+                check(VesselPatchHooks.ENABLED, "VesselPatchHooks.ENABLED true after rtA");
+
+                rtUninit.shutdown();
+                check(suite.isInitialized(), "uninitialized sibling shutdown preserves VesselSuite");
+                check(VesselPatchHooks.ENABLED, "uninitialized sibling shutdown preserves VesselPatchHooks");
+                checkEq(0, shutCount.get(), "uninitialized sibling does not fire onShutdown");
+
+                check(rtB.init(0L), "rtB init succeeded");
+                checkEq(2, suite.activeLeaseCount(), "activeLeaseCount == 2 after rtB");
+                rtB.shutdown();
+                check(suite.isInitialized(), "rtB shutdown preserves rtA VesselSuite");
+                checkEq(1, suite.activeLeaseCount(), "activeLeaseCount == 1 after rtB shutdown");
+                check(VesselPatchHooks.ENABLED, "rtB shutdown preserves VesselPatchHooks");
+                checkEq(0, shutCount.get(), "rtB shutdown does not fire onShutdown while rtA active");
+            } finally {
+                rtB.shutdown();
+                rtUninit.shutdown();
+                rtA.shutdown();
+            }
+            check(!suite.isInitialized(), "VesselSuite shut down after rtA shutdown");
+            checkEq(0, suite.activeLeaseCount(), "activeLeaseCount == 0 after rtA shutdown");
+            check(!VesselPatchHooks.ENABLED, "VesselPatchHooks disabled after rtA shutdown");
+            checkEq(1, shutCount.get(), "onShutdown fired once after last lease released");
+
+            // 12b. Font include/default.json reload re-resolve & hash update only after rc == 0.
+            String base = "com/marrow/hostcore/HostCoreRuntimeTest$";
+            byte[] fontMv = buildMvmap(
+                HostAbi.MC_26_1_2,
+                new String[][] {
+                    { "net/minecraft/resources/Identifier", base + "FakeFontId" },
+                    { "net/minecraft/server/packs/resources/Resource", base + "FakeFontResource" },
+                    { "net/minecraft/server/packs/resources/ResourceManager", base + "FakeFontResourceManager" }
+                },
+                new String[0][],
+                new String[0][]
+            );
+            MockBackend bf = new MockBackend();
+            HostCoreRuntime rtf = new HostCoreRuntime(bf, tmp.resolve("v20-font"), HostAbi.MC_26_1_2, true, false, false);
+            try {
+                rtf.loadMappings(fontMv);
+                rtf.init(0L);
+                FakeFontResourceManager rm = new FakeFontResourceManager();
+                byte[] refDef = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
+                    .getBytes(StandardCharsets.UTF_8);
+                rm.entries.put("minecraft:font/default.json", refDef);
+                rm.entries.put("minecraft:font/include/default.json",
+                    "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}}]}".getBytes(StandardCharsets.UTF_8));
+                rtf.setClientInstance(new FakeMcClient(rm));
+
+                // Change include/default.json while default.json is unchanged -> re-sends BOTH (include then default).
+                bf.configOrder.clear();
+                rm.entries.put("minecraft:font/include/default.json",
+                    "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":5}}]}".getBytes(StandardCharsets.UTF_8));
+                rtf.onResourceReloadComplete();
+                int idxInc = bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
+                int idxDef = bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX);
+                check(idxInc >= 0 && idxDef > idxInc,
+                    "include/default.json change re-sends unchanged default.json after include");
+
+                // Failed include write (rc=-2) does not advance hash and does not re-send default.json; retries next reload.
+                bf.configOrder.clear();
+                bf.rejectConfigKey = HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX;
+                byte[] incV3 = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":6}}]}".getBytes(StandardCharsets.UTF_8);
+                rm.entries.put("minecraft:font/include/default.json", incV3);
+                rtf.onResourceReloadComplete();
+                check(bf.configOrder.contains(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX),
+                    "attempted include v3 write");
+                check(!bf.configOrder.contains(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX),
+                    "skipped default.json re-send when include write failed");
+                bf.rejectConfigKey = null;
+                bf.configOrder.clear();
+                rtf.onResourceReloadComplete();
+                check(bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX) >= 0,
+                    "failed include v3 retried on next reload");
+                check(bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX)
+                    > bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX),
+                    "default.json re-sent after retried include succeeded");
+
+                // Failed default.json re-send after include v4 forces retry on next reload even when bytes are unchanged.
+                bf.configOrder.clear();
+                bf.rejectConfigKey = HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX;
+                rm.entries.put("minecraft:font/include/default.json",
+                    "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":7}}]}".getBytes(StandardCharsets.UTF_8));
+                rtf.onResourceReloadComplete();
+                bf.rejectConfigKey = null;
+                bf.configOrder.clear();
+                rtf.onResourceReloadComplete();
+                check(!bf.configOrder.contains(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX),
+                    "already-stored include v4 not re-sent");
+                check(bf.configOrder.contains(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX),
+                    "failed default.json re-resolve retried on next reload");
+
+                // Failed clear of removed include/default.json does not forget hash; retries on next reload.
+                bf.rejectConfigKey = HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX;
+                rm.entries.remove("minecraft:font/include/default.json");
+                bf.configOrder.clear();
+                rtf.onResourceReloadComplete();
+                check(!bf.configs.get(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX).isEmpty(),
+                    "failed include clear kept prior stored value");
+                bf.rejectConfigKey = null;
+                bf.configOrder.clear();
+                rtf.onResourceReloadComplete();
+                checkEq("", bf.configs.get(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX),
+                    "removed include clear retried and succeeded");
+                check(bf.configOrder.contains(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX),
+                    "default.json re-sent after include removal succeeded");
+            } finally {
+                rtf.shutdown();
+            }
+
+            // 12c. Pre-bind tryPushServerEvent + PacketArena migration + no double-counted drops in migrateRingRecords.
+            final boolean[] bound = { false };
+            final long[] next = { 0x60000000L };
+            NativeBackend deferred = new NativeBackend() {
+                @Override public String backendName() { return "deferred-v20"; }
+                @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
+                @Override public boolean bind(String absDllPath) { bound[0] = true; return true; }
+                @Override public boolean isBound() { return bound[0]; }
+                @Override public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+                    if (!bound[0]) {
+                        return new HeapRegion(0L, (int) bytes);
+                    }
+                    long rem = next[0] % align;
+                    if (rem != 0L) next[0] += (align - rem);
+                    long addr = next[0];
+                    next[0] += ((bytes + align - 1L) / align) * align;
+                    return new HeapRegion(addr, (int) bytes);
+                }
+                @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+                @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+                @Override public void shutdown() {}
+                @Override public int dispatch(long frameAddr, long hookBit) { return 0; }
+                @Override public int pollControl(long frameAddr) { return 0; }
+                @Override public void onResize(long frameAddr, int width, int height) {}
+                @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+                @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+                @Override public int setConfig(long flags, String key, String val) { return 0; }
+                @Override public long query(long kind, long arg, long outAddr, long outCap) { return -1L; }
+                @Override public int threadEnter() { return 0; }
+                @Override public void threadLeave() {}
+                @Override public int lastTrap() { return 0; }
+                @Override public void releaseFence() {}
+                @Override public void acquireFence() {}
+                @Override public long loadLongAcquire(long addr) { return 0L; }
+                @Override public void storeLongRelease(long addr, long value) {}
+            };
+            HostCoreRuntime rtMig = new HostCoreRuntime(deferred, tmp.resolve("v20-mig"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                byte[] ev = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
+                HostCoreRuntime.encodeEventRecord(ev, 0, HostAbi.EV_PLAYER_JOIN, 0, 555, 0, 0);
+                check(rtMig.tryPushServerEvent(ev, 0, ev.length), "pre-bind tryPushServerEvent accepted");
+                byte[] s2cPre = new byte[] { 7, 8, 9, 10 };
+                check(rtMig.sendNetS2c(5L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, s2cPre),
+                    "pre-bind sendNetS2c accepted");
+                OffHeapRegion oldArena = rtMig.packetArena();
+                check(deferred.bind("marrow.dll"), "bind deferred backend");
+                rtMig.ensureOffHeapAddressesBound();
+                check(rtMig.packetArena() != oldArena, "PacketArena replaced after rebind");
+                byte[] poppedEv = rtMig.rings().serverEvent.tryPop();
+                check(poppedEv != null && Xxh64.le32(poppedEv, 4) == 555,
+                    "pre-bind serverEvent migrated into rebound ring");
+                byte[] poppedS2c = rtMig.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+                check(poppedS2c != null && poppedS2c.length == 4 && poppedS2c[3] == 10,
+                    "pre-bind S2C packet migrated into rebound PacketArena");
+
+                // Verify migrateRingRecords does not double-count failed dst.tryPush calls.
+                DualSpscRing src = DualSpscRing.allocate(deferred, 256L);
+                DualSpscRing dst = DualSpscRing.allocate(deferred, 64L);
+                src.region().storeLongRelease(DualSpscRing.RING_OFF_DROPPED, 3L);
+                byte[] rec20 = new byte[20];
+                for (int i = 0; i < 4; i++) {
+                    check(src.tryPush(rec20), "push rec " + i + " to src");
+                }
+                Method migM = HostCoreRuntime.class.getDeclaredMethod("migrateRingRecords", DualSpscRing.class, DualSpscRing.class);
+                migM.setAccessible(true);
+                migM.invoke(rtMig, src, dst);
+                // 64-byte dst fits 2 records of (4 + 20) = 48 B; 2 fail. 3 pre-dropped + 2 failed == 5 (not 7).
+                checkEq(5L, dst.dropped(), "migrateRingRecords does not double-count failed pushes");
+            } finally {
+                rtMig.shutdown();
+            }
+
+            // 12d. EV_NEIGHBOR_CHANGED uses packNeighborPayload (redstone:4 | face:4 | defId:24).
+            MockBackend bNb = new MockBackend();
+            HostCoreRuntime rtNb = new HostCoreRuntime(bNb, tmp.resolve("v20-nb"), HostAbi.MC_26_1_2, true, false, false);
+            try {
+                rtNb.init(0L);
+                rtNb.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                    @Override public int resolveDefId(Object b) { return b instanceof Integer ? ((Integer) b).intValue() : 0; }
+                    @Override public int resolveStateMeta(Object b) { return 9; }
+                });
+                rtNb.onBlockEvent(false, true, HostAbi.EV_NEIGHBOR_CHANGED, 0L, 0, 10, 20, 30, 3, Integer.valueOf(42), 0, false, null);
+                byte[] nbRec = rtNb.rings().serverEvent.tryPop();
+                check(nbRec != null, "EV_NEIGHBOR_CHANGED emitted");
+                checkEq(WorldEventGate.packNeighborPayload(9, 3, 42), Xxh64.le32(nbRec, 12),
+                    "EV_NEIGHBOR_CHANGED packs redstone:4|face:4|defId:24");
+                rtNb.onBlockEvent(false, true, HostAbi.EV_NEIGHBOR_CHANGED, 0L, 0, 11, 20, 30, 2, Integer.valueOf(0), 0, false, null);
+                byte[] nbVan = rtNb.rings().serverEvent.tryPop();
+                check(nbVan != null, "vanilla EV_NEIGHBOR_CHANGED emitted");
+                checkEq(WorldEventGate.packNeighborPayload(9, 2, 0), Xxh64.le32(nbVan, 12),
+                    "vanilla EV_NEIGHBOR_CHANGED preserves redstone nibble");
+            } finally {
+                rtNb.shutdown();
+            }
+
+            // 12e. Dedicated server sendNetS2c without sender logs NET_S2C_NO_SENDER; MRCP2 signed + compact resolve.
+            MockBackend bDed = new MockBackend();
+            long plank = Xxh64.hash("minecraft:oak_planks");
+            long stick = Xxh64.hash("minecraft:stick");
+            bDed.clotSectionResponse = buildSignedMrcpSingleShaped(77, plank, stick);
+            HostCoreRuntime rtDed = new HostCoreRuntime(bDed, tmp.resolve("v20-ded"), HostAbi.MC_1_21_1, true, false, true);
+            try {
+                rtDed.init(0L);
+                check(!rtDed.sendNetS2c(1L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 1 }),
+                    "dedicated server sendNetS2c returns false without sender");
+                check(countDiag(rtDed.diagnostics(), "NET_S2C_NO_SENDER") >= 1,
+                    "dedicated server logs NET_S2C_NO_SENDER instead of silently dropping");
+                HostCoreRuntime.ResolvedJeiRecipe signed = rtDed.resolveMrcpJeiRecipe(
+                    77, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING);
+                check(signed != null && signed.width == 1 && signed.height == 2 && signed.slots.length == 2,
+                    "resolved signed 128 B MRCP2 shaped recipe");
+                check(rtDed.resolveMrcpJeiRecipe(77, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.FURNACE) == null,
+                    "MRCP2 rejects mismatched menu layout");
+                check(rtDed.resolveMrcpJeiRecipe(999, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) == null,
+                    "MRCP2 returns null for absent recipe");
+
+                long compactHash = Xxh64.hash("minecraft:torch");
+                bDed.clotSectionResponse = buildCompactMrcpSingleShapeless(compactHash, plank);
+                rtDed.invalidateJeiRecipeCache();
+                HostCoreRuntime.ResolvedJeiRecipe compact = rtDed.resolveMrcpJeiRecipe(
+                    (int) compactHash, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING);
+                check(compact != null && compact.slots.length == 1 && compact.slots[0].countPerCraft == 2,
+                    "resolved compact 64 B MRCP2 shapeless recipe by hash");
+                HostCoreRuntime.ResolvedJeiRecipe compactByIdx = rtDed.resolveMrcpJeiRecipe(
+                    0, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING);
+                check(compactByIdx != null && compactByIdx.slots[0].itemHash == plank,
+                    "resolved compact 64 B MRCP2 shapeless recipe by index");
+            } finally {
+                rtDed.shutdown();
+            }
+        } finally {
+            suite.resetForTest();
+            VesselPatchHooks.resetForTest();
+            VesselConfigBridge.applyConfig("vessel.profile", "off");
         }
     }
 

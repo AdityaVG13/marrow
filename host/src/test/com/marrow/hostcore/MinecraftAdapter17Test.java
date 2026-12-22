@@ -185,6 +185,7 @@ public final class MinecraftAdapter17Test {
             testTexturesAndCameraOverrideAndCommands(tmpRoot);
             testV13JeiTransferUtilityAndVesselUnload(tmpRoot);
             testV15CloudsF1LatchAndHideGuiRetry(tmpRoot);
+            testV20JeiDefaultsSenderDeferralAndServerRef(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -2629,6 +2630,207 @@ public final class MinecraftAdapter17Test {
         } finally {
             ad.uninstall();
             rt.shutdown();
+        }
+    }
+
+    public static final class V20S3fPkt17 {
+        public final String channel;
+        public final byte[] data;
+        public V20S3fPkt17(String channel, byte[] data) { this.channel = channel; this.data = data; }
+    }
+    public static final class V20NetHandler17 {
+        public final List<V20S3fPkt17> sent = new ArrayList<V20S3fPkt17>();
+        public void sendPacket(Object pkt) { sent.add((V20S3fPkt17) pkt); }
+    }
+    public static final class V20Player17 {
+        public int id;
+        public V20NetHandler17 playerNetServerHandler = new V20NetHandler17();
+        public V20Player17(int id) { this.id = id; }
+        public int getEntityId() { return id; }
+    }
+    public static final class V20Server17 {
+        public final File anvilFile;
+        public V20Server17(File anvilFile) { this.anvilFile = anvilFile; }
+    }
+    public static final class V20Shaped17 {
+        public final int recipeWidth;
+        public final int recipeHeight;
+        public final V13Stack17[] recipeItems;
+        public V20Shaped17(int w, int h, V13Stack17[] items) {
+            this.recipeWidth = w; this.recipeHeight = h; this.recipeItems = items;
+        }
+    }
+
+    private static void testV20JeiDefaultsSenderDeferralAndServerRef(Path tmp) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        FakeCraftingManager.reset();
+        String cPl = V20Player17.class.getName().replace('.', '/');
+        String cNh = V20NetHandler17.class.getName().replace('.', '/');
+        String cS3f = V20S3fPkt17.class.getName().replace('.', '/');
+        String cCm = FakeCraftingManager.class.getName().replace('.', '/');
+        String cSh = V20Shaped17.class.getName().replace('.', '/');
+        String cIt = V13Item17.class.getName().replace('.', '/');
+        String cStk = V13Stack17.class.getName().replace('.', '/');
+        String cSrv = V20Server17.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/entity/Entity", cPl },
+                { "net/minecraft/entity/player/EntityPlayerMP", cPl },
+                { "net/minecraft/network/NetHandlerPlayServer", cNh },
+                { "net/minecraft/network/Packet", "java/lang/Object" },
+                { "net/minecraft/network/play/server/S3FPacketCustomPayload", cS3f },
+                { "net/minecraft/item/crafting/CraftingManager", cCm },
+                { "net/minecraft/item/crafting/ShapedRecipes", cSh },
+                { "net/minecraft/item/Item", cIt },
+                { "net/minecraft/item/ItemStack", cStk },
+                { "net/minecraft/server/MinecraftServer", cSrv },
+            },
+            new String[][] {
+                { "net/minecraft/entity/player/EntityPlayerMP", "playerNetServerHandler", "playerNetServerHandler", "L" + cNh + ";" },
+                { "net/minecraft/item/crafting/ShapedRecipes", "recipeWidth", "recipeWidth", "I" },
+                { "net/minecraft/item/crafting/ShapedRecipes", "recipeHeight", "recipeHeight", "I" },
+                { "net/minecraft/item/crafting/ShapedRecipes", "recipeItems", "recipeItems", "[L" + cStk + ";" },
+                { "net/minecraft/server/MinecraftServer", "anvilFile", "anvilFile", "Ljava/io/File;" },
+            },
+            new String[][] {
+                { "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I" },
+                { "net/minecraft/network/NetHandlerPlayServer", "sendPacket", "(Lnet/minecraft/network/Packet;)V", "sendPacket", "(Ljava/lang/Object;)V" },
+                { "net/minecraft/network/play/server/S3FPacketCustomPayload", "<init>", "(Ljava/lang/String;[B)V", "<init>", "(Ljava/lang/String;[B)V" },
+                { "net/minecraft/item/crafting/CraftingManager", "getInstance", "()Lnet/minecraft/item/crafting/CraftingManager;", "a", "()L" + cCm + ";" },
+                { "net/minecraft/item/crafting/CraftingManager", "getRecipeList", "()Ljava/util/List;", "b", "()Ljava/util/List;" },
+                { "net/minecraft/item/ItemStack", "getItem", "()Lnet/minecraft/item/Item;", "getItem", "()L" + cIt + ";" },
+            }
+        );
+
+        // Stock integrated adapter installs non-null default JEI resolver & S2C sender, clears on uninstall.
+        HostCoreRuntime rtInt = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-17-int"), HostAbi.MC_1_7_10, true, false, false);
+        rtInt.loadMappings(mv);
+        MinecraftAdapter17 adInt = new MinecraftAdapter17(rtInt);
+        final V13Item17 plank = new V13Item17("minecraft:planks");
+        adInt.setItemIdLookup(new MinecraftAdapter17.ItemIdLookup() {
+            @Override public String idOf(Object item) { return item instanceof V13Item17 ? ((V13Item17) item).id : null; }
+        });
+        FakeCraftingManager.INSTANCE.b.add(new V20Shaped17(1, 2, new V13Stack17[] { new V13Stack17(plank, 1), new V13Stack17(plank, 1) }));
+        try {
+            check(rtInt.jeiRecipeResolver() == null, "1.7.10 resolver null before install");
+            check(rtInt.netS2cSender() == null, "1.7.10 netS2cSender null before install");
+            adInt.install();
+            adInt.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+            check(rtInt.jeiRecipeResolver() != null, "1.7.10 stock install registers default JEI resolver");
+            check(rtInt.netS2cSender() != null, "1.7.10 stock install registers default NetS2cSender");
+            check(rtInt.init(0L), "1.7.10 int init");
+
+            HostCoreRuntime.ResolvedJeiRecipe rec = rtInt.jeiRecipeResolver().resolveRecipe(
+                0, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING);
+            check(rec != null && rec.width == 1 && rec.height == 2 && rec.slots.length == 2,
+                "1.7.10 default resolver reads CraftingManager shaped recipe");
+            check(rtInt.jeiRecipeResolver().resolveRecipe(99, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) == null,
+                "1.7.10 default resolver returns null for absent recipe");
+
+            // Integrated local S2C routes once to PacketArena (no duplicate push).
+            byte[] payload = new byte[] { 10, 1, 2, 3 };
+            check(rtInt.sendNetS2c(11L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, payload),
+                "1.7.10 integrated sendNetS2c succeeds");
+            byte[] got = rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+            check(got != null && got.length == 4, "1.7.10 integrated S2C popped once");
+            check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
+                "1.7.10 integrated S2C does not double-push");
+
+            // onWorldBeforeChunksLoad clears pending drops on new server instance for same save, preserves on same server.
+            Path saves = tmp.resolve("v20-17-saves");
+            Files.createDirectories(saves.resolve("world"));
+            V20Server17 srv1 = new V20Server17(saves.toFile());
+            V20Server17 srv2 = new V20Server17(saves.toFile());
+            adInt.onWorldBeforeChunksLoad(srv1, "world");
+            long keyBits = HostWorldActions.packItemKey(Xxh64.hash("unknown:v20_drop"), 0);
+            byte[] drop = HostWorldActions.encodeDropItems(0, 0, 1, 64, 1, keyBits, 1L);
+            adInt.onServerCommand(HostAbi.CMD_DROP_ITEMS, 0, drop, 0, drop.length);
+            check(adInt.worldActions().pendingDropCount() >= 1, "1.7.10 drop queued on srv1");
+            adInt.onWorldBeforeChunksLoad(srv1, "world");
+            check(adInt.worldActions().pendingDropCount() >= 1, "1.7.10 same server preserves pending drops");
+            adInt.onWorldBeforeChunksLoad(srv2, "world");
+            checkEq(0L, adInt.worldActions().pendingDropCount(),
+                "1.7.10 new server instance clears pending drops for same save");
+
+            // Sender ID mutation between off-thread enqueue and server-tick execution is rejected.
+            adInt.onServerTick(srv2);
+            final V20Player17 mutP = new V20Player17(33);
+            final byte[] c2s = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                33L, 1, 0, 0, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+            Thread netty = new Thread(new Runnable() {
+                @Override public void run() {
+                    adInt.handleJeiTransferPayload(mutP, c2s, 0, c2s.length);
+                }
+            }, "v20-17-netty");
+            netty.start();
+            netty.join(5000L);
+            mutP.id = 44; // mutate before server tick
+            adInt.onServerTick(srv2);
+            byte[] s2cMut = rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+            check(s2cMut != null && VanillaJeiTransferBridge.JeiTransferResultS2c.decode(s2cMut).status
+                == VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST,
+                "1.7.10 rejects deferred JEI transfer when sender ID changes");
+
+            adInt.uninstall();
+            check(rtInt.jeiRecipeResolver() == null, "1.7.10 uninstall clears default JEI resolver");
+            check(rtInt.netS2cSender() == null, "1.7.10 uninstall clears default NetS2cSender");
+        } finally {
+            adInt.uninstall();
+            rtInt.shutdown();
+            FakeCraftingManager.reset();
+        }
+
+        // Dedicated server S2C routes via S3FPacketCustomPayload when bound, fails closed on null sender.
+        HostCoreRuntime rtDed = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-17-ded"), HostAbi.MC_1_7_10, true, false, true);
+        rtDed.loadMappings(mv);
+        MinecraftAdapter17 adDed = new MinecraftAdapter17(rtDed);
+        try {
+            adDed.install();
+            check(rtDed.init(0L), "1.7.10 ded init");
+            V20Player17 victim = new V20Player17(77);
+            adDed.onPlayerJoin(victim);
+            byte[] pkt = new byte[] { 1, 2, 3, 4 };
+            check(rtDed.sendNetS2c(77L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, pkt),
+                "1.7.10 dedicated sendNetS2c routes via NetHandlerPlayServer");
+            checkEq(1L, victim.playerNetServerHandler.sent.size(), "1.7.10 S3FPacketCustomPayload delivered");
+            check(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(victim.playerNetServerHandler.sent.get(0).channel),
+                "1.7.10 S3F channel matches");
+
+            byte[] spoof = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                77L, 1, 0, 0, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+            VanillaJeiTransferBridge.TransferResult res = adDed.handleJeiTransferPayload(null, spoof, 0, spoof.length);
+            check(res != null && res.status == VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST,
+                "1.7.10 dedicated server rejects null-sender transfer without resolving from payload");
+        } finally {
+            adDed.uninstall();
+            rtDed.shutdown();
+        }
+
+        // Dedicated server with unmapped S3F handles logs MC17_NET_S2C_UNBOUND and returns false.
+        HostCoreRuntime rtUn = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-17-un"), HostAbi.MC_1_7_10, true, false, true);
+        byte[] mvMin = buildV13Mvmap17(
+            new String[][] { { "net/minecraft/entity/Entity", cPl } },
+            new String[0][],
+            new String[][] { { "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I" } }
+        );
+        rtUn.loadMappings(mvMin);
+        MinecraftAdapter17 adUn = new MinecraftAdapter17(rtUn);
+        try {
+            adUn.install();
+            check(rtUn.init(0L), "1.7.10 un init");
+            adUn.onPlayerJoin(new V20Player17(88));
+            check(!rtUn.sendNetS2c(88L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 1 }),
+                "1.7.10 dedicated sendNetS2c returns false when unmapped");
+            boolean sawUnbound = false;
+            for (HostDiagRing.Entry e : rtUn.diagnostics().snapshot()) {
+                if ("MC17_NET_S2C_UNBOUND".equals(e.code())) { sawUnbound = true; break; }
+            }
+            check(sawUnbound, "1.7.10 logs MC17_NET_S2C_UNBOUND instead of silently dropping");
+        } finally {
+            adUn.uninstall();
+            rtUn.shutdown();
+            suite.resetForTest();
         }
     }
 

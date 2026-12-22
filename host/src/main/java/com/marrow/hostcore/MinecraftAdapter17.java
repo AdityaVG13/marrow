@@ -197,6 +197,8 @@ public final class MinecraftAdapter17 implements
     private static final String MC_IIWM = Mc17PatchPlan.MC_ITEM_IN_WORLD_MANAGER;
     private static final String MC_GAME_TYPE = "net/minecraft/world/WorldSettings$GameType";
     private static final String MC_NET_HANDLER = Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER;
+    private static final String MC_PACKET = "net/minecraft/network/Packet";
+    private static final String MC_S3F_CUSTOM_PAYLOAD = "net/minecraft/network/play/server/S3FPacketCustomPayload";
     private static final String MC_ENTITY = "net/minecraft/entity/Entity";
     private static final String MC_ENTITY_LIVING = "net/minecraft/entity/EntityLivingBase";
     private static final String MC_ENTITY_PLAYER = "net/minecraft/entity/player/EntityPlayer";
@@ -407,8 +409,27 @@ public final class MinecraftAdapter17 implements
         new HostCoreRuntime.JeiPayloadHandler() {
             @Override
             public boolean onJeiPayload(long senderPlayerId, String channel, byte[] payload, int off, int len) {
-                Object player = resolveJeiPlayer17(senderPlayerId, channel);
-                return handleJeiCustomPayload(player, channel, payload, off, len);
+                return handleJeiCustomPayloadWithSender(null, senderPlayerId, senderPlayerId != 0L, channel, payload, off, len);
+            }
+        };
+    private final HostCoreRuntime.JeiRecipeResolver defaultJeiRecipeResolver17 =
+        new HostCoreRuntime.JeiRecipeResolver() {
+            @Override
+            public HostCoreRuntime.ResolvedJeiRecipe resolveRecipe(
+                int recipeId, long categoryHash, VanillaJeiTransferBridge.VanillaMenuLayout layout
+            ) {
+                HostCoreRuntime.ResolvedJeiRecipe fromClot = rt.resolveMrcpJeiRecipe(recipeId, categoryHash, layout);
+                if (fromClot != null) {
+                    return fromClot;
+                }
+                return resolveCraftingManagerRecipe17(recipeId, categoryHash, layout);
+            }
+        };
+    private final HostCoreRuntime.NetS2cSender defaultNetS2cSender17 =
+        new HostCoreRuntime.NetS2cSender() {
+            @Override
+            public boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len) {
+                return sendPlayerNetS2c17(playerEntityId, channel, payload, off, len);
             }
         };
     private final VanillaJeiTransferBridge.ItemIdentityResolver jeiItemResolver17 =
@@ -879,6 +900,8 @@ public final class MinecraftAdapter17 implements
         rt.setServerCommandListener(this);
         rt.setClientCommandListener(this);
         rt.setJeiPayloadHandler(jeiPayloadHandler17);
+        rt.installDefaultJeiRecipeResolver(defaultJeiRecipeResolver17);
+        rt.installDefaultNetS2cSender(defaultNetS2cSender17);
         rt.setShaderDisableListener(shadowDisableCallback);
         rt.installIntoBridge();
         installProxyCallbacks17();
@@ -946,6 +969,8 @@ public final class MinecraftAdapter17 implements
         if (rt.jeiPayloadHandler() == jeiPayloadHandler17) {
             rt.setJeiPayloadHandler(null);
         }
+        rt.clearDefaultJeiRecipeResolver(defaultJeiRecipeResolver17);
+        rt.clearDefaultNetS2cSender(defaultNetS2cSender17);
         serverThread = null;
         jeiMenuRevisions.clear();
         rt.uninstallFromBridge();
@@ -3754,8 +3779,7 @@ public final class MinecraftAdapter17 implements
                 Object dataObj = invokeObj0(sh.c17GetData, packet);
                 byte[] data = HostCoreRuntime.extractRawPayloadBytes(dataObj);
                 if (data != null) {
-                    Object player = resolveJeiPlayer17(0L, channel);
-                    handleJeiCustomPayload(player, channel, data, 0, data.length);
+                    handleJeiCustomPayloadWithSender(null, 0L, false, channel, data, 0, data.length);
                 }
             }
         }
@@ -3766,15 +3790,22 @@ public final class MinecraftAdapter17 implements
 
     /** Routes a decoded vanilla JEI custom payload for {@code player} on the server thread. */
     public boolean handleJeiCustomPayload(Object player, String channel, byte[] payload, int off, int len) {
+        return handleJeiCustomPayloadWithSender(player, 0L, player != null, channel, payload, off, len);
+    }
+
+    private boolean handleJeiCustomPayloadWithSender(
+        Object player, long senderPlayerId, boolean hasAuthoritativeSender,
+        String channel, byte[] payload, int off, int len
+    ) {
         if (payload == null) {
             return false;
         }
         if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channel)) {
-            handleJeiTransferPayload(player, payload, off, len);
+            handleJeiTransferWithSender(player, senderPlayerId, hasAuthoritativeSender, payload, off, len);
             return true;
         }
         if (VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
-            handleJeiUtilityPayload(player, payload, off, len);
+            handleJeiUtilityWithSender(player, senderPlayerId, hasAuthoritativeSender, payload, off, len);
             return true;
         }
         return false;
@@ -3784,9 +3815,26 @@ public final class MinecraftAdapter17 implements
     public VanillaJeiTransferBridge.TransferResult handleJeiTransferPayload(
         final Object player, byte[] payload, int off, int len
     ) {
+        return handleJeiTransferWithSender(player, 0L, player != null, payload, off, len);
+    }
+
+    private VanillaJeiTransferBridge.TransferResult handleJeiTransferWithSender(
+        Object player, long senderPlayerId, boolean hasAuthoritativeSender, byte[] payload, int off, int len
+    ) {
         if (payload == null) {
             return null;
         }
+        final Object resolvedPlayer = player != null
+            ? player
+            : (hasAuthoritativeSender
+                ? resolveJeiPlayer17(senderPlayerId, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL)
+                : resolveLocalJeiPlayer17(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL));
+        long capturedPid = senderPlayerId;
+        if (capturedPid == 0L && resolvedPlayer != null) {
+            ensureHandles(resolvedPlayer.getClass().getClassLoader());
+            capturedPid = readEntityId(resolvedPlayer);
+        }
+        final long authPid = capturedPid;
         Thread srvThread = this.serverThread;
         if (srvThread != null && srvThread != Thread.currentThread()) {
             if (off < 0 || len < 0 || off > payload.length - len) {
@@ -3796,21 +3844,32 @@ public final class MinecraftAdapter17 implements
             serverTasks.add(new ServerTask() {
                 @Override
                 public void run(Object server) {
-                    executeJeiTransfer17(player, copy, 0, copy.length);
+                    executeJeiTransfer17(resolvedPlayer, authPid, copy, 0, copy.length);
                 }
             });
             return null;
         }
-        return executeJeiTransfer17(player, payload, off, len);
+        return executeJeiTransfer17(resolvedPlayer, authPid, payload, off, len);
     }
 
     /** Executes a {@code JUT1}/{@code JUP1} JEI utility payload on the server thread (defers if called off-thread). */
     public VanillaJeiTransferBridge.UtilityResult handleJeiUtilityPayload(
         final Object player, byte[] payload, int off, int len
     ) {
+        return handleJeiUtilityWithSender(player, 0L, player != null, payload, off, len);
+    }
+
+    private VanillaJeiTransferBridge.UtilityResult handleJeiUtilityWithSender(
+        Object player, long senderPlayerId, boolean hasAuthoritativeSender, byte[] payload, int off, int len
+    ) {
         if (payload == null) {
             return null;
         }
+        final Object resolvedPlayer = player != null
+            ? player
+            : (hasAuthoritativeSender
+                ? resolveJeiPlayer17(senderPlayerId, VanillaJeiTransferBridge.UTILITY_CHANNEL)
+                : resolveLocalJeiPlayer17(VanillaJeiTransferBridge.UTILITY_CHANNEL));
         Thread srvThread = this.serverThread;
         if (srvThread != null && srvThread != Thread.currentThread()) {
             if (off < 0 || len < 0 || off > payload.length - len) {
@@ -3820,29 +3879,29 @@ public final class MinecraftAdapter17 implements
             serverTasks.add(new ServerTask() {
                 @Override
                 public void run(Object server) {
-                    executeJeiUtility17(player, copy, 0, copy.length);
+                    executeJeiUtility17(resolvedPlayer, copy, 0, copy.length);
                 }
             });
             return null;
         }
-        return executeJeiUtility17(player, payload, off, len);
+        return executeJeiUtility17(resolvedPlayer, payload, off, len);
     }
 
-    private VanillaJeiTransferBridge.TransferResult executeJeiTransfer17(Object player, byte[] payload, int off, int len) {
+    private VanillaJeiTransferBridge.TransferResult executeJeiTransfer17(
+        Object player, long capturedAuthPid, byte[] payload, int off, int len
+    ) {
         Object resolved = player;
-        if (resolved == null && off >= 0 && len >= VanillaJeiTransferBridge.SCREEN_PKT_HEADER_BYTES
-            && off <= payload.length - len) {
-            try {
-                VanillaJeiTransferBridge.JeiTransferC2sV2 pkt =
-                    VanillaJeiTransferBridge.JeiTransferC2sV2.decodeCompat(payload, off, len);
-                resolved = resolveJeiPlayer17(pkt.playerEntityId, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
-            } catch (IllegalArgumentException ignored) {
-                // dispatchJeiTransfer logs JEI_TRANSFER_BAD_PAYLOAD and returns INVALID_REQUEST.
-            }
-        }
         ClassLoader cl = resolved != null ? resolved.getClass().getClassLoader() : this.loader;
         SymHandles sh = cl != null ? ensureHandles(cl) : this.h;
-        long authPid = resolved != null ? readEntityId(resolved) : 0L;
+        long livePid = resolved != null ? readEntityId(resolved) : 0L;
+        if (resolved != null && capturedAuthPid != 0L && livePid != 0L && livePid != capturedAuthPid) {
+            diag.warn(
+                "MC17_JEI_SENDER_CHANGED",
+                "Rejected deferred JEI transfer: sender ID changed from " + capturedAuthPid + " to " + livePid
+            );
+            resolved = null;
+        }
+        long authPid = capturedAuthPid != 0L ? capturedAuthPid : livePid;
         Object invMenu = (resolved != null && sh != null && sh.playerInvContainer != null)
             ? readObjField(sh.playerInvContainer, resolved) : null;
         Object openMenu = (resolved != null && sh != null && sh.playerOpenContainer != null)
@@ -3883,6 +3942,160 @@ public final class MinecraftAdapter17 implements
         return rt.dispatchJeiUtility(payload, off, len, player, menu, jeiItemResolver17, cl);
     }
 
+    private Object resolveLocalJeiPlayer17(String channel) {
+        if (rt.isDedicatedServer()) {
+            return null;
+        }
+        long localPid = readLocalPlayerEntityId17();
+        if (localPid != 0L) {
+            return resolveJeiPlayer17(localPid, channel);
+        }
+        if (trackedPlayers.size() == 1) {
+            return trackedPlayers.values().iterator().next();
+        }
+        return null;
+    }
+
+    private long readLocalPlayerEntityId17() {
+        long localPid = this.localPlayerEntityId;
+        if (localPid == 0L) {
+            OffHeapRegion frame = rt.hostFrame();
+            if (frame != null) {
+                localPid = frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY);
+            }
+        }
+        return localPid;
+    }
+
+    private boolean isLocalPrimaryPlayer17(long playerEntityId) {
+        if (rt.isDedicatedServer()) {
+            return false;
+        }
+        long localPid = readLocalPlayerEntityId17();
+        return playerEntityId == 0L || localPid == 0L || playerEntityId == localPid;
+    }
+
+    private boolean sendPlayerNetS2c17(long playerEntityId, String channel, byte[] payload, int off, int len) {
+        if (isLocalPrimaryPlayer17(playerEntityId)) {
+            return rt.enqueueNetS2cLocal(playerEntityId, channel, payload, off, len);
+        }
+        Object player = resolveJeiPlayer17(playerEntityId, channel);
+        if (player == null) {
+            diag.warn("MC17_NET_S2C_NO_PLAYER", "Dropped S2C payload channel='" + channel + "': player " + playerEntityId + " not found");
+            return false;
+        }
+        SymHandles sh = ensureHandles(player.getClass().getClassLoader());
+        if (sh == null || sh.mpNetHandler == null || sh.netSendPacket == null || sh.s3fCustomPayloadCtor == null) {
+            diag.warn("MC17_NET_S2C_UNBOUND", "Dropped S2C payload channel='" + channel + "': NetHandlerPlayServer/S3FPacketCustomPayload handles unmapped");
+            return false;
+        }
+        try {
+            Object handler = sh.mpNetHandler.invoke(player);
+            if (handler == null) {
+                diag.warn("MC17_NET_S2C_NO_CONN", "Dropped S2C payload channel='" + channel + "': player " + playerEntityId + " has null net handler");
+                return false;
+            }
+            byte[] copy = Arrays.copyOfRange(payload, off, off + len);
+            Object pkt = sh.s3fCustomPayloadCtor.invoke(channel, copy);
+            sh.netSendPacket.invoke(handler, pkt);
+            return true;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("MC17_NET_S2C_SEND_FAIL", "Failed sending S2C payload channel='" + channel + "' to player " + playerEntityId + ": " + t);
+            return false;
+        }
+    }
+
+    private HostCoreRuntime.ResolvedJeiRecipe resolveCraftingManagerRecipe17(
+        int recipeId, long categoryHash, VanillaJeiTransferBridge.VanillaMenuLayout layout
+    ) {
+        if (recipeId < 0 || !HostCoreRuntime.layoutMatchesMrcpType(layout, MRCP_TYPE_SHAPED)) {
+            return null;
+        }
+        if (categoryHash != 0L && layout != null && layout.defaultCategoryHash() != categoryHash) {
+            return null;
+        }
+        ClassLoader cl = this.loader;
+        SymHandles sh = cl != null ? ensureHandles(cl) : this.h;
+        if (sh == null || sh.craftGetInstance == null || sh.craftGetRecipeList == null) {
+            return null;
+        }
+        try {
+            Object mgr = sh.craftGetInstance.invoke();
+            Object listObj = mgr != null ? sh.craftGetRecipeList.invoke(mgr) : null;
+            if (!(listObj instanceof List)) {
+                return null;
+            }
+            List<?> list = (List<?>) listObj;
+            if (recipeId >= list.size()) {
+                return null;
+            }
+            Object rec = list.get(recipeId);
+            if (rec == null) {
+                return null;
+            }
+            if (sh.clsShapedRecipes != null && sh.clsShapedRecipes.isInstance(rec)
+                && sh.shapedRecipeWidth != null && sh.shapedRecipeHeight != null && sh.shapedRecipeItems != null) {
+                int gw = ((Number) sh.shapedRecipeWidth.invoke(rec)).intValue();
+                int gh = ((Number) sh.shapedRecipeHeight.invoke(rec)).intValue();
+                Object itemsArr = sh.shapedRecipeItems.invoke(rec);
+                if (gw < 1 || gw > 3 || gh < 1 || gh > 3 || itemsArr == null || !itemsArr.getClass().isArray()) {
+                    return null;
+                }
+                int cells = gw * gh;
+                if (Array.getLength(itemsArr) < cells) {
+                    return null;
+                }
+                VanillaJeiTransferBridge.RecipeSlot[] slots = new VanillaJeiTransferBridge.RecipeSlot[cells];
+                for (int c = 0; c < cells; c++) {
+                    Object stack = Array.get(itemsArr, c);
+                    if (stack == null) {
+                        slots[c] = VanillaJeiTransferBridge.RecipeSlot.empty(c);
+                    } else {
+                        long ih = jeiItemResolver17.itemHash(stack);
+                        if (ih == 0L) {
+                            return null;
+                        }
+                        slots[c] = VanillaJeiTransferBridge.RecipeSlot.exact(c, ih, 1);
+                    }
+                }
+                return new HostCoreRuntime.ResolvedJeiRecipe(slots, gw, gh);
+            }
+            if (sh.clsShapelessRecipes != null && sh.clsShapelessRecipes.isInstance(rec)
+                && sh.shapelessRecipeItems != null) {
+                Object itemsObj = sh.shapelessRecipeItems.invoke(rec);
+                if (!(itemsObj instanceof List)) {
+                    return null;
+                }
+                List<?> items = (List<?>) itemsObj;
+                if (items.isEmpty() || items.size() > 64) {
+                    return null;
+                }
+                VanillaJeiTransferBridge.RecipeSlot[] slots = new VanillaJeiTransferBridge.RecipeSlot[items.size()];
+                for (int i = 0; i < items.size(); i++) {
+                    Object stack = items.get(i);
+                    if (stack == null) {
+                        return null;
+                    }
+                    long ih = jeiItemResolver17.itemHash(stack);
+                    if (ih == 0L) {
+                        return null;
+                    }
+                    slots[i] = VanillaJeiTransferBridge.RecipeSlot.exact(i, ih, 1);
+                }
+                return new HostCoreRuntime.ResolvedJeiRecipe(slots, 0, 0);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportInvokeErrorOnce("resolveCraftingManagerRecipe17", t);
+        }
+        return null;
+    }
+
     private Object resolveJeiPlayer17(long entityId, String channel) {
         if (entityId != 0L) {
             Object p = trackedPlayers.get(Long.valueOf(entityId));
@@ -3893,11 +4106,6 @@ public final class MinecraftAdapter17 implements
                 }
             }
             return p;
-        }
-        if (VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel) && !rt.isDedicatedServer()) {
-            if (trackedPlayers.size() == 1) {
-                return trackedPlayers.values().iterator().next();
-            }
         }
         return null;
     }
@@ -4295,7 +4503,6 @@ public final class MinecraftAdapter17 implements
                 }
             } else {
                 srv = serverOrDir;
-                this.serverRef = srv;
                 ensureDedicatedServerInitialized(srv);
                 if (folderName != null && !folderName.isEmpty() && h.srvAnvilFile != null) {
                     Object base = readObjField(h.srvAnvilFile, srv);
@@ -7790,7 +7997,7 @@ public final class MinecraftAdapter17 implements
     private void pushServerEvent(int kind, int mods, int a, int b, int c) {
         synchronized (serverEventLock) {
             HostCoreRuntime.encodeEventRecord(serverEventScratch, 0, kind, mods, a, b, c);
-            if (!rt.rings().serverEvent.tryPush(serverEventScratch, 0, serverEventScratch.length)) {
+            if (!rt.tryPushServerEvent(serverEventScratch, 0, serverEventScratch.length)) {
                 diag.warn("MC17_SERVER_EVENT_FULL", "Dropped server event kind=" + kind);
             }
         }
@@ -8346,14 +8553,16 @@ public final class MinecraftAdapter17 implements
         MethodHandle c17GetChannel, c17GetData;
         MethodHandle profileGetId, profileGetName;
         MethodHandle mpNetHandler, mpSetPosAndUpdate, mpItemInWorldManager, mpSendContainer, mpUpdateHeldItem;
-        MethodHandle iiwmGetGameType, gameTypeGetId, netSetPlayerLoc;
+        MethodHandle iiwmGetGameType, gameTypeGetId, netSetPlayerLoc, netSendPacket, s3fCustomPayloadCtor;
         MethodHandle clientPlayerSendChat, playerSpAddChat, chatTextCtor, foodGetLevel;
         MethodHandle invMain, invArmor, invCurrentItem, invCurrentItemSet, invCarried, invCarriedSet, invGetCurrentItem;
         MethodHandle invChangedSet;
         MethodHandle capIsFlyingSet, capAllowFlyingSet, capSetFlySpeed, guiSetClipboard;
 
         MethodHandle nbtWriteDataOut, nbtReadDataIn, nbtTrackerCtor, nbtTrackerInfinite;
+        Class<?> clsShapedRecipes, clsShapelessRecipes;
         MethodHandle craftGetInstance, craftGetRecipeList, shapedRecipeCtor, shapelessRecipeCtor;
+        MethodHandle shapedRecipeWidth, shapedRecipeHeight, shapedRecipeItems, shapelessRecipeItems;
         MethodHandle furnaceSmelting, furnaceAddSmelting;
         MethodHandle glGetFloat, glClearColor;
 
@@ -8712,6 +8921,8 @@ public final class MinecraftAdapter17 implements
             iiwmGetGameType = method(cl, MC_IIWM, "getGameType", "()L" + MC_GAME_TYPE + ";", false);
             gameTypeGetId = method(cl, MC_GAME_TYPE, "getID", "()I", false);
             netSetPlayerLoc = method(cl, MC_NET_HANDLER, "setPlayerLocation", "(DDDFF)V", false);
+            netSendPacket = method(cl, MC_NET_HANDLER, "sendPacket", "(L" + MC_PACKET + ";)V", false);
+            s3fCustomPayloadCtor = ctor(cl, MC_S3F_CUSTOM_PAYLOAD, "(Ljava/lang/String;[B)V");
 
             clientPlayerSendChat = method(cl, MC_ENTITY_CLIENT_PLAYER_MP, "sendChatMessage", "(Ljava/lang/String;)V", false);
             playerSpAddChat = method(cl, MC_ENTITY_PLAYER_SP, "addChatComponentMessage", "(L" + MC_ICHAT + ";)V", false);
@@ -8786,10 +8997,16 @@ public final class MinecraftAdapter17 implements
                 }
             }
 
+            clsShapedRecipes = loadMappedClass(cl, MC_SHAPED_RECIPES, false);
+            clsShapelessRecipes = loadMappedClass(cl, MC_SHAPELESS_RECIPES, false);
             craftGetInstance = method(cl, MC_CRAFTING_MANAGER, "getInstance", "()L" + MC_CRAFTING_MANAGER + ";", true);
             craftGetRecipeList = method(cl, MC_CRAFTING_MANAGER, "getRecipeList", "()Ljava/util/List;", false);
             shapedRecipeCtor = ctor(cl, MC_SHAPED_RECIPES, "(II[L" + MC_ITEM_STACK + ";L" + MC_ITEM_STACK + ";)V");
             shapelessRecipeCtor = ctor(cl, MC_SHAPELESS_RECIPES, "(L" + MC_ITEM_STACK + ";Ljava/util/List;)V");
+            shapedRecipeWidth = fieldGet(cl, MC_SHAPED_RECIPES, "recipeWidth", false);
+            shapedRecipeHeight = fieldGet(cl, MC_SHAPED_RECIPES, "recipeHeight", false);
+            shapedRecipeItems = fieldGet(cl, MC_SHAPED_RECIPES, "recipeItems", false);
+            shapelessRecipeItems = fieldGet(cl, MC_SHAPELESS_RECIPES, "recipeItems", false);
             furnaceSmelting = method(cl, MC_FURNACE_RECIPES, "smelting", "()L" + MC_FURNACE_RECIPES + ";", true);
             furnaceAddSmelting = firstNonNull(
                 method(cl, MC_FURNACE_RECIPES, "addSmelting", "(L" + MC_ITEM_STACK + ";L" + MC_ITEM_STACK + ";F)V", false),

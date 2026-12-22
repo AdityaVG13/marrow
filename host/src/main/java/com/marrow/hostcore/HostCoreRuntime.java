@@ -127,6 +127,9 @@ public final class HostCoreRuntime {
     /** {@code .clot} section index for declarative content definitions ({@code MCNT}/{@code MTAG}). */
     public static final int SECT_CONTENT_DEFS = 10;
 
+    /** {@code .clot} section index for compiled recipe graphs ({@code MRCP} v2 / {@code MRC2}). */
+    public static final int SECT_RECIPE_GRAPH = 11;
+
     /** Little-endian FourCC for embedded {@code MVMAP} v1 symbol table ({@code "MMAP"}). */
     public static final int FOURCC_MMAP = 0x50414D4D;
 
@@ -363,7 +366,7 @@ public final class HostCoreRuntime {
     private volatile boolean schemaHashVerified;
     private volatile boolean vesselReloadActive;
     private volatile boolean vesselSysPropsApplied;
-    private volatile boolean vesselSuiteOwned;
+    private volatile VesselSuite.Lease vesselSuiteLease;
     private volatile boolean bridgeInstalled;
     private volatile long clientTickCount;
     private volatile long serverTickCount;
@@ -408,7 +411,13 @@ public final class HostCoreRuntime {
     private volatile JeiRecipeResolver jeiRecipeResolver;
     private volatile JeiPayloadHandler jeiPayloadHandler;
     private volatile NetS2cSender netS2cSender;
+    private volatile NetS2cSender adapterDefaultNetS2cSender;
     private volatile boolean jeiCheatEnabled;
+    private final Object jeiRecipeCacheLock = new Object();
+    private volatile boolean jeiRecipeCacheDirty = true;
+    private String cachedMrcpSourceKey;
+    private byte[] cachedMrcpDigest;
+    private MrcpJeiIndex cachedMrcpIndex;
 
     private volatile int activeScreenPlayer;
     private volatile int activeScreenId;
@@ -448,7 +457,9 @@ public final class HostCoreRuntime {
             int mods = WorldEventGate.packInteractMods(face, handOrdinal, sneaking);
             int lo = (int) blockPos64;
             int hi = (int) (blockPos64 >>> 32);
-            int payload = WorldEventGate.packStatePayload(defId, stateMeta);
+            int payload = eventKind == HostAbi.EV_NEIGHBOR_CHANGED
+                ? WorldEventGate.packNeighborPayload(stateMeta & 0x0F, face, defId)
+                : WorldEventGate.packStatePayload(defId, stateMeta);
             encodeEventRecord(serverEventScratch, 0, eventKind, mods, lo, hi, payload);
             if (!tryPushEventRing(false, serverEventScratch, 0, serverEventScratch.length)) {
                 diagRing.warn(
@@ -682,7 +693,9 @@ public final class HostCoreRuntime {
 
     /** Sets the server-authoritative recipe resolver for vanilla JEI transfers. */
     public void setJeiRecipeResolver(JeiRecipeResolver resolver) {
-        this.jeiRecipeResolver = resolver;
+        synchronized (jeiHandlesLock) {
+            this.jeiRecipeResolver = resolver;
+        }
     }
 
     /** Returns the installed vanilla JEI recipe resolver, or {@code null} when unset. */
@@ -690,9 +703,33 @@ public final class HostCoreRuntime {
         return jeiRecipeResolver;
     }
 
+    void installDefaultJeiRecipeResolver(JeiRecipeResolver resolver) {
+        if (resolver == null) {
+            return;
+        }
+        synchronized (jeiHandlesLock) {
+            if (this.jeiRecipeResolver == null) {
+                this.jeiRecipeResolver = resolver;
+            }
+        }
+    }
+
+    void clearDefaultJeiRecipeResolver(JeiRecipeResolver resolver) {
+        if (resolver == null) {
+            return;
+        }
+        synchronized (jeiHandlesLock) {
+            if (this.jeiRecipeResolver == resolver) {
+                this.jeiRecipeResolver = null;
+            }
+        }
+    }
+
     /** Sets the server-thread handler invoked for inbound JEI payloads in {@code PacketArena}. */
     public void setJeiPayloadHandler(JeiPayloadHandler handler) {
-        this.jeiPayloadHandler = handler;
+        synchronized (jeiHandlesLock) {
+            this.jeiPayloadHandler = handler;
+        }
     }
 
     /** Returns the installed JEI payload handler, or {@code null} when unset. */
@@ -702,7 +739,35 @@ public final class HostCoreRuntime {
 
     /** Sets the host-side S2C transport for custom-payload responses (for example 48 B JEI results). */
     public void setNetS2cSender(NetS2cSender sender) {
-        this.netS2cSender = sender;
+        synchronized (jeiHandlesLock) {
+            this.netS2cSender = sender;
+        }
+    }
+
+    void installDefaultNetS2cSender(NetS2cSender sender) {
+        if (sender == null) {
+            return;
+        }
+        synchronized (jeiHandlesLock) {
+            this.adapterDefaultNetS2cSender = sender;
+            if (this.netS2cSender == null) {
+                this.netS2cSender = sender;
+            }
+        }
+    }
+
+    void clearDefaultNetS2cSender(NetS2cSender sender) {
+        if (sender == null) {
+            return;
+        }
+        synchronized (jeiHandlesLock) {
+            if (this.adapterDefaultNetS2cSender == sender) {
+                this.adapterDefaultNetS2cSender = null;
+            }
+            if (this.netS2cSender == sender) {
+                this.netS2cSender = null;
+            }
+        }
     }
 
     /** Returns the installed host-side S2C transport, or {@code null} when unset. */
@@ -855,22 +920,24 @@ public final class HostCoreRuntime {
             }
         }
 
-        synchronized (packetArenaLock) {
-            OffHeapRegion curArena = this.packetArena;
-            if (curArena != null && curArena.address() == 0L) {
-                OffHeapRegion freshArena = backend.allocAligned(HostAbi.PACKET_ARENA_BYTES, HostAbi.ALIGNMENT);
-                if (freshArena.address() != 0L) {
-                    byte[] copy = new byte[(int) HostAbi.PACKET_ARENA_BYTES];
-                    curArena.getBytes(0L, copy, 0, copy.length);
-                    freshArena.putBytes(0L, copy, 0, copy.length);
-                    this.packetArena = freshArena;
-                    reboundAny = true;
-                } else {
-                    allNonZero = false;
+        synchronized (ringRebindLock) {
+            synchronized (packetArenaLock) {
+                OffHeapRegion curArena = this.packetArena;
+                if (curArena != null && curArena.address() == 0L) {
+                    OffHeapRegion freshArena = backend.allocAligned(HostAbi.PACKET_ARENA_BYTES, HostAbi.ALIGNMENT);
+                    if (freshArena.address() != 0L) {
+                        byte[] copy = new byte[(int) HostAbi.PACKET_ARENA_BYTES];
+                        curArena.getBytes(0L, copy, 0, copy.length);
+                        freshArena.putBytes(0L, copy, 0, copy.length);
+                        this.packetArena = freshArena;
+                        reboundAny = true;
+                    } else {
+                        allNonZero = false;
+                    }
                 }
-            }
-            if (reboundAny) {
-                curFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, packetArenaAddress());
+                if (reboundAny) {
+                    curFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, packetArenaAddress());
+                }
             }
         }
 
@@ -932,9 +999,8 @@ public final class HostCoreRuntime {
                 }
                 if (dst.tryPush(scratch, 0, len)) {
                     migrated++;
-                } else {
-                    srcDropped++;
                 }
+                // DualSpscRing.tryPush already increments dst.dropped() when returning false.
             }
         } catch (IllegalStateException e) {
             diagRing.warn("RING_MIGRATE_CORRUPT", "Stopped migrating pre-bind ring after corrupt record: " + e.getMessage());
@@ -947,15 +1013,19 @@ public final class HostCoreRuntime {
         }
     }
 
+    boolean tryPushServerEvent(byte[] buf, int off, int len) {
+        return tryPushEventRing(false, buf, off, len);
+    }
+
     private boolean tryPushEventRing(boolean client, byte[] buf, int off, int len) {
-        if (offHeapAddressesReady || offHeapRebindFailed) {
-            DualSpscRing.DualDomainRings cur = this.rings;
-            return (client ? cur.clientEvent : cur.serverEvent).tryPush(buf, off, len);
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                DualSpscRing.DualDomainRings cur = this.rings;
+                return (client ? cur.clientEvent : cur.serverEvent).tryPush(buf, off, len);
+            }
         }
-        synchronized (ringRebindLock) {
-            DualSpscRing.DualDomainRings cur = this.rings;
-            return (client ? cur.clientEvent : cur.serverEvent).tryPush(buf, off, len);
-        }
+        DualSpscRing.DualDomainRings cur = this.rings;
+        return (client ? cur.clientEvent : cur.serverEvent).tryPush(buf, off, len);
     }
 
     public void verifyNativeAbi() {
@@ -1108,17 +1178,16 @@ public final class HostCoreRuntime {
             boolean suiteInitialized = false;
             try {
                 VesselSuite suite = VesselSuite.getInstance();
-                if (suite != null && !suite.isInitialized()) {
-                    suiteInitialized = suite.initialize(mcVersion, false);
-                    if (suiteInitialized) {
-                        vesselSuiteOwned = true;
-                    }
+                if (suite != null && vesselSuiteLease == null) {
+                    VesselSuite.Lease lease = suite.acquire(mcVersion, false);
+                    vesselSuiteLease = lease;
+                    suiteInitialized = lease != null && lease.didInitialize();
                 }
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
                 }
-                diagRing.warn("VESSEL_SUITE_INIT_FAIL", "VesselSuite.initialize failed: " + t);
+                diagRing.warn("VESSEL_SUITE_INIT_FAIL", "VesselSuite.acquire failed: " + t);
             }
             if (!suiteInitialized) {
                 VesselConfigBridge.applySystemProperties();
@@ -1546,6 +1615,7 @@ public final class HostCoreRuntime {
                 loader, resourceManager, resolvedJar, FONT_DEFAULT_JSON_REL_PATH, MAX_FONT_JSON_BYTES
             );
             if (defJson != null) {
+                boolean includeChanged = false;
                 if (referencesIncludeDefaultOrSpace(defJson)) {
                     byte[] incJson = readMinecraftAsset(
                         loader, resourceManager, resolvedJar, FONT_INCLUDE_DEFAULT_JSON_REL_PATH, MAX_FONT_JSON_BYTES
@@ -1557,6 +1627,7 @@ public final class HostCoreRuntime {
                             if (rc == 0) {
                                 lastIncludeDefaultFontJsonHash = ih;
                                 hasIncludeDefaultFontJsonHash = true;
+                                includeChanged = true;
                             } else if (rc < 0) {
                                 diagRing.warn(
                                     "MC_FONT_CONFIG_REJECTED",
@@ -1565,42 +1636,49 @@ public final class HostCoreRuntime {
                                 );
                             }
                         }
-                    } else if (hasIncludeDefaultFontJsonHash) {
+                    } else if (hasIncludeDefaultFontJsonHash
+                        && clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX)) {
                         hasIncludeDefaultFontJsonHash = false;
                         lastIncludeDefaultFontJsonHash = 0L;
-                        clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
+                        includeChanged = true;
                     }
-                } else if (hasIncludeDefaultFontJsonHash) {
+                } else if (hasIncludeDefaultFontJsonHash
+                    && clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX)) {
                     hasIncludeDefaultFontJsonHash = false;
                     lastIncludeDefaultFontJsonHash = 0L;
-                    clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
+                    includeChanged = true;
                 }
                 long h = Xxh64.hash(defJson, 0, defJson.length, 0L);
-                if (!hasDefaultFontJsonHash || h != lastDefaultFontJsonHash) {
+                if (!hasDefaultFontJsonHash || h != lastDefaultFontJsonHash || includeChanged) {
                     int rc = backend.setConfig(0L, CFG_MC_FONT_DEFAULT_JSON_HEX, toLowerHex(defJson));
                     if (rc == 0) {
                         lastDefaultFontJsonHash = h;
                         hasDefaultFontJsonHash = true;
                         sent++;
-                    } else if (rc < 0) {
-                        diagRing.warn(
-                            "MC_FONT_CONFIG_REJECTED",
-                            "setConfig rejected key='" + CFG_MC_FONT_DEFAULT_JSON_HEX + "' len=" + defJson.length + " rc=" + rc
-                        );
+                    } else {
+                        if (rc < 0) {
+                            diagRing.warn(
+                                "MC_FONT_CONFIG_REJECTED",
+                                "setConfig rejected key='" + CFG_MC_FONT_DEFAULT_JSON_HEX + "' len=" + defJson.length + " rc=" + rc
+                            );
+                        }
+                        if (includeChanged) {
+                            // Force retry of default.json provider re-resolution on the next reload.
+                            hasDefaultFontJsonHash = false;
+                            lastDefaultFontJsonHash = 0L;
+                        }
                     }
                 }
             } else {
-                if (hasIncludeDefaultFontJsonHash) {
+                if (hasIncludeDefaultFontJsonHash
+                    && clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX)) {
                     hasIncludeDefaultFontJsonHash = false;
                     lastIncludeDefaultFontJsonHash = 0L;
-                    clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
                 }
-                if (hasDefaultFontJsonHash) {
+                if (hasDefaultFontJsonHash && clearFontConfigKey(CFG_MC_FONT_DEFAULT_JSON_HEX)) {
                     hasDefaultFontJsonHash = false;
                     lastDefaultFontJsonHash = 0L;
-                    if (clearFontConfigKey(CFG_MC_FONT_DEFAULT_JSON_HEX)) {
-                        sent++;
-                    }
+                    sent++;
                     diagRing.warn(
                         "MC_FONT_MISSING",
                         "Previously loaded assets/minecraft/" + FONT_DEFAULT_JSON_REL_PATH
@@ -2140,6 +2218,7 @@ public final class HostCoreRuntime {
         discoveredClotCount = 0;
         contentLoaded = false;
         hasContentDefs = false;
+        invalidateJeiRecipeCache();
         virtualPack.clear();
         if (paths == null || paths.isEmpty()) {
             return 0;
@@ -3130,6 +3209,7 @@ public final class HostCoreRuntime {
             dispatcher.indexVirtualPack(virtualPack);
             dispatcher.refreshMinecraftSoundIndex();
         }
+        invalidateJeiRecipeCache();
         if (!dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
             Object mc = this.lastClientInstance;
             streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
@@ -3192,25 +3272,17 @@ public final class HostCoreRuntime {
             vesselReloadActive = false;
             BridgeAdapter.endVesselReload();
         }
-        boolean suiteShutDown = false;
-        boolean ownsSuite = this.vesselSuiteOwned;
-        this.vesselSuiteOwned = false;
-        if (ownsSuite || initialized) {
+        VesselSuite.Lease lease = this.vesselSuiteLease;
+        this.vesselSuiteLease = null;
+        if (lease != null) {
             try {
-                VesselSuite suite = VesselSuite.getInstance();
-                if (suite != null && suite.isInitialized()) {
-                    suite.shutdown();
-                    suiteShutDown = true;
-                }
+                lease.release(VesselSuite.DEFAULT_SHUTDOWN_TIMEOUT_MS);
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
                 }
-                diagRing.warn("VESSEL_SUITE_SHUTDOWN_FAIL", "VesselSuite.shutdown failed: " + t);
+                diagRing.warn("VESSEL_SUITE_SHUTDOWN_FAIL", "VesselSuite.Lease.release failed: " + t);
             }
-        }
-        if (!suiteShutDown) {
-            VesselPatchHooks.onShutdown();
         }
         virtualPack.clear();
         synchronized (packetArenaLock) {
@@ -3276,6 +3348,12 @@ public final class HostCoreRuntime {
             jeiTransferHandles = null;
             jeiHandlesBoundSymbols = null;
             jeiHandlesBoundLoader = null;
+        }
+        synchronized (jeiRecipeCacheLock) {
+            jeiRecipeCacheDirty = true;
+            cachedMrcpSourceKey = null;
+            cachedMrcpDigest = null;
+            cachedMrcpIndex = null;
         }
         SoundCommandQueue.MinecraftSoundDispatcher extraOwned;
         synchronized (soundPlayerLock) {
@@ -4650,31 +4728,104 @@ public final class HostCoreRuntime {
         if (shutdownDone) {
             return null;
         }
+        if (offHeapAddressesReady || offHeapRebindFailed) {
+            OffHeapRegion existing = this.packetArena;
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (packetArenaLock) {
+                return ensurePacketArenaLocked();
+            }
+        }
+        synchronized (ringRebindLock) {
+            synchronized (packetArenaLock) {
+                return ensurePacketArenaLocked();
+            }
+        }
+    }
+
+    private OffHeapRegion ensurePacketArenaLocked() {
+        if (shutdownDone) {
+            return null;
+        }
         OffHeapRegion existing = this.packetArena;
         if (existing != null) {
             return existing;
         }
+        OffHeapRegion created = backend.allocAligned(HostAbi.PACKET_ARENA_BYTES, HostAbi.ALIGNMENT);
+        created.fillZero(HostAbi.PACKET_C2S_OFF, HostAbi.RING_DATA_OFF);
+        created.fillZero(HostAbi.PACKET_S2C_OFF, HostAbi.RING_DATA_OFF);
+        this.packetArena = created;
+        OffHeapRegion frame = this.hostFrame;
+        if (frame != null) {
+            frame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, created.address());
+        }
+        if (bridgeInstalled) {
+            publishBridgeAddresses();
+        }
+        return created;
+    }
+
+    private boolean pushPacketArenaGuarded(
+        long halfOff, long chanHash, int senderId, byte[] payload, int off, int len
+    ) {
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                return pushPacketArenaLocked(halfOff, chanHash, senderId, payload, off, len);
+            }
+        }
+        return pushPacketArenaLocked(halfOff, chanHash, senderId, payload, off, len);
+    }
+
+    private boolean pushPacketArenaLocked(
+        long halfOff, long chanHash, int senderId, byte[] payload, int off, int len
+    ) {
         synchronized (packetArenaLock) {
-            if (shutdownDone) {
+            OffHeapRegion cur = ensurePacketArenaLocked();
+            if (cur == null) {
+                return false;
+            }
+            return tryPushPacketArena(cur, halfOff, chanHash, senderId, payload, off, len);
+        }
+    }
+
+    private byte[] popPacketArenaGuarded(long halfOff, long wantChanHash, long[] metaOut) {
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                return popPacketArenaLocked(halfOff, wantChanHash, metaOut);
+            }
+        }
+        if (this.packetArena == null) {
+            return null;
+        }
+        return popPacketArenaLocked(halfOff, wantChanHash, metaOut);
+    }
+
+    private byte[] popPacketArenaLocked(long halfOff, long wantChanHash, long[] metaOut) {
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            if (cur == null) {
                 return null;
             }
-            existing = this.packetArena;
-            if (existing != null) {
-                return existing;
-            }
-            OffHeapRegion created = backend.allocAligned(HostAbi.PACKET_ARENA_BYTES, HostAbi.ALIGNMENT);
-            created.fillZero(HostAbi.PACKET_C2S_OFF, HostAbi.RING_DATA_OFF);
-            created.fillZero(HostAbi.PACKET_S2C_OFF, HostAbi.RING_DATA_OFF);
-            this.packetArena = created;
-            OffHeapRegion frame = this.hostFrame;
-            if (frame != null) {
-                frame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, created.address());
-            }
-            if (bridgeInstalled) {
-                publishBridgeAddresses();
-            }
-            return created;
+            return tryPopPacketArena(cur, halfOff, wantChanHash, metaOut);
         }
+    }
+
+    boolean enqueueNetS2cLocal(long playerEntityId, String channel, byte[] payload, int off, int len) {
+        if (shutdownDone || dedicatedServer || channel == null || channel.isEmpty() || payload == null) {
+            return false;
+        }
+        if (off < 0 || len < 0 || off > payload.length - len || (long) len > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+            diagRing.warn("NET_S2C_BAD_SLICE", "Rejected S2C slice channel='" + channel + "' len=" + len);
+            return false;
+        }
+        long chanHash = Xxh64.hash(channel);
+        if (pushPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, chanHash, (int) playerEntityId, payload, off, len)) {
+            this.pendingS2cNotify = true;
+            return true;
+        }
+        diagRing.warn("NET_S2C_RING_FULL", "Dropped S2C packet channel='" + channel + "' len=" + len);
+        return false;
     }
 
     /** Delivers a server-to-client custom payload over the installed {@link NetS2cSender} and S2C {@code PacketArena}. */
@@ -4696,6 +4847,7 @@ public final class HostCoreRuntime {
         }
         boolean delivered = false;
         NetS2cSender sender = this.netS2cSender;
+        boolean isAdapterDefault = (sender != null && sender == this.adapterDefaultNetS2cSender);
         if (sender != null) {
             try {
                 delivered = sender.sendS2c(playerEntityId, channel, payload, off, len);
@@ -4705,22 +4857,16 @@ public final class HostCoreRuntime {
                 }
                 diagRing.warn("NET_S2C_SENDER_FAIL", "NetS2cSender threw for channel='" + channel + "': " + t);
             }
+        } else if (dedicatedServer) {
+            diagRing.warn(
+                "NET_S2C_NO_SENDER",
+                "Dropped S2C packet on dedicated server (no NetS2cSender) channel='" + channel
+                    + "' player=" + playerEntityId + " len=" + len
+            );
         }
-        if (!dedicatedServer) {
-            OffHeapRegion arena = ensurePacketArena();
-            if (arena != null) {
-                long chanHash = Xxh64.hash(channel);
-                boolean pushed;
-                synchronized (packetArenaLock) {
-                    pushed = tryPushPacketArena(
-                        arena, HostAbi.PACKET_S2C_OFF, chanHash, (int) playerEntityId, payload, off, len);
-                }
-                if (pushed) {
-                    this.pendingS2cNotify = true;
-                    delivered = true;
-                } else {
-                    diagRing.warn("NET_S2C_RING_FULL", "Dropped S2C packet channel='" + channel + "' len=" + len);
-                }
+        if (!dedicatedServer && !isAdapterDefault) {
+            if (enqueueNetS2cLocal(playerEntityId, channel, payload, off, len)) {
+                delivered = true;
             }
         }
         return delivered;
@@ -4734,14 +4880,8 @@ public final class HostCoreRuntime {
         if (off < 0 || len < 0 || off > payload.length - len || (long) len > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
             return false;
         }
-        OffHeapRegion arena = ensurePacketArena();
-        if (arena == null) {
-            return false;
-        }
         long chanHash = Xxh64.hash(channel);
-        synchronized (packetArenaLock) {
-            return tryPushPacketArena(arena, HostAbi.PACKET_C2S_OFF, chanHash, (int) senderPlayerId, payload, off, len);
-        }
+        return pushPacketArenaGuarded(HostAbi.PACKET_C2S_OFF, chanHash, (int) senderPlayerId, payload, off, len);
     }
 
     /** Pops the head S2C {@code PacketArena} record when its channel matches {@code channel}, or returns {@code null}. */
@@ -4749,13 +4889,25 @@ public final class HostCoreRuntime {
         if (channel == null || channel.isEmpty()) {
             return null;
         }
-        OffHeapRegion arena = this.packetArena;
-        if (arena == null) {
-            return null;
-        }
         long wantHash = Xxh64.hash(channel);
+        return popPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, wantHash, null);
+    }
+
+    private byte[] popNextJeiC2sLocked(long[] metaOut) {
         synchronized (packetArenaLock) {
-            return tryPopPacketArena(arena, HostAbi.PACKET_S2C_OFF, wantHash, null);
+            OffHeapRegion cur = this.packetArena;
+            if (cur == null) {
+                return null;
+            }
+            long headChan = peekPacketArenaChannel(cur, HostAbi.PACKET_C2S_OFF);
+            if (headChan == CHANNEL_HASH_RECIPE_TRANSFER || headChan == CHANNEL_HASH_JEI_UTILITY) {
+                byte[] payload = tryPopPacketArena(cur, HostAbi.PACKET_C2S_OFF, headChan, metaOut);
+                if (payload != null) {
+                    metaOut[2] = headChan;
+                }
+                return payload;
+            }
+            return null;
         }
     }
 
@@ -4765,43 +4917,39 @@ public final class HostCoreRuntime {
      * Leaves unrelated channels untouched at the head of the queue.
      */
     public int drainJeiC2sPackets() {
-        OffHeapRegion arena = this.packetArena;
         JeiPayloadHandler handler = this.jeiPayloadHandler;
-        if (arena == null || handler == null || shutdownDone) {
+        if (handler == null || shutdownDone) {
             return 0;
         }
-        long r = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
-        long w = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
-        if (r == w) {
-            return 0;
+        if (offHeapAddressesReady || offHeapRebindFailed) {
+            OffHeapRegion arena = this.packetArena;
+            if (arena == null) {
+                return 0;
+            }
+            long r = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
+            long w = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
+            if (r == w) {
+                return 0;
+            }
         }
         int drained = 0;
-        long[] meta = new long[2];
+        long[] meta = new long[3];
         while (drained < MAX_DRAIN_PER_CALL && !shutdownDone) {
-            byte[] payload = null;
-            String channel = null;
-            long senderId = 0L;
-            synchronized (packetArenaLock) {
-                OffHeapRegion cur = this.packetArena;
-                if (cur == null) {
-                    break;
+            final byte[] payload;
+            if (!offHeapAddressesReady && !offHeapRebindFailed) {
+                synchronized (ringRebindLock) {
+                    payload = popNextJeiC2sLocked(meta);
                 }
-                long headChan = peekPacketArenaChannel(cur, HostAbi.PACKET_C2S_OFF);
-                if (headChan == CHANNEL_HASH_RECIPE_TRANSFER) {
-                    payload = tryPopPacketArena(cur, HostAbi.PACKET_C2S_OFF, CHANNEL_HASH_RECIPE_TRANSFER, meta);
-                    channel = VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL;
-                    senderId = Integer.toUnsignedLong((int) meta[0]);
-                } else if (headChan == CHANNEL_HASH_JEI_UTILITY) {
-                    payload = tryPopPacketArena(cur, HostAbi.PACKET_C2S_OFF, CHANNEL_HASH_JEI_UTILITY, meta);
-                    channel = VanillaJeiTransferBridge.UTILITY_CHANNEL;
-                    senderId = Integer.toUnsignedLong((int) meta[0]);
-                } else {
-                    break;
-                }
+            } else {
+                payload = popNextJeiC2sLocked(meta);
             }
             if (payload == null) {
                 break;
             }
+            long senderId = Integer.toUnsignedLong((int) meta[0]);
+            String channel = meta[2] == CHANNEL_HASH_RECIPE_TRANSFER
+                ? VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL
+                : VanillaJeiTransferBridge.UTILITY_CHANNEL;
             drained++;
             try {
                 handler.onJeiPayload(senderId, channel, payload, 0, payload.length);
@@ -5014,6 +5162,525 @@ public final class HostCoreRuntime {
         byte[] s2c = res.toPacket(targetPid, pkt.screenId, pkt.recipeId).encode();
         sendNetS2c(targetPid, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, s2c, 0, s2c.length);
         return res;
+    }
+
+    void invalidateJeiRecipeCache() {
+        synchronized (jeiRecipeCacheLock) {
+            jeiRecipeCacheDirty = true;
+            cachedMrcpSourceKey = null;
+            cachedMrcpDigest = null;
+            cachedMrcpIndex = null;
+        }
+    }
+
+    ResolvedJeiRecipe resolveMrcpJeiRecipe(
+        int recipeId,
+        long categoryHash,
+        VanillaJeiTransferBridge.VanillaMenuLayout layout
+    ) {
+        MrcpJeiIndex index = loadMrcpJeiIndex();
+        if (index == null) {
+            return null;
+        }
+        return index.resolve(recipeId, categoryHash, layout);
+    }
+
+    static boolean layoutMatchesMrcpType(VanillaJeiTransferBridge.VanillaMenuLayout layout, int mrcpType) {
+        if (layout == null) {
+            return false;
+        }
+        switch (mrcpType) {
+            case 0: // SHAPED
+            case 1: // SHAPELESS
+                return layout == VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING
+                    || layout == VanillaJeiTransferBridge.VanillaMenuLayout.INVENTORY;
+            case 2: // SMELTING
+                return layout == VanillaJeiTransferBridge.VanillaMenuLayout.FURNACE;
+            case 3: // BLASTING
+                return layout == VanillaJeiTransferBridge.VanillaMenuLayout.BLAST_FURNACE;
+            case 4: // SMOKING
+                return layout == VanillaJeiTransferBridge.VanillaMenuLayout.SMOKER;
+            case 6: // STONECUTTING
+                return layout == VanillaJeiTransferBridge.VanillaMenuLayout.STONECUTTER;
+            case 7: // SMITHING
+                return layout == VanillaJeiTransferBridge.VanillaMenuLayout.SMITHING;
+            case 8: // BREWING
+                return layout == VanillaJeiTransferBridge.VanillaMenuLayout.BREWING_STAND
+                    || layout == VanillaJeiTransferBridge.VanillaMenuLayout.BREWING_STAND_17;
+            default:
+                return false;
+        }
+    }
+
+    private MrcpJeiIndex loadMrcpJeiIndex() {
+        byte[] queried = backend.isBound() ? queryBytes(HostAbi.QUERY_CLOT_SECTION, SECT_RECIPE_GRAPH) : null;
+        if (queried != null && queried.length >= 4 && Xxh64.le32(queried, 0) == MRCP2_MAGIC) {
+            Blake3.Hasher hasher = new Blake3.Hasher();
+            hasher.update(queried, 0, queried.length);
+            byte[] digest = hasher.digest();
+            synchronized (jeiRecipeCacheLock) {
+                if (!jeiRecipeCacheDirty && "query".equals(cachedMrcpSourceKey)
+                    && cachedMrcpDigest != null && cachedMrcpIndex != null
+                    && Blake3.constantTimeEquals(cachedMrcpDigest, 0, digest, 0, Blake3.DIGEST_LEN)) {
+                    return cachedMrcpIndex;
+                }
+            }
+            MrcpJeiIndex parsed = MrcpJeiIndex.parseAll(Collections.singletonList(queried), diagRing);
+            synchronized (jeiRecipeCacheLock) {
+                cachedMrcpSourceKey = "query";
+                cachedMrcpDigest = digest;
+                cachedMrcpIndex = parsed;
+                jeiRecipeCacheDirty = false;
+            }
+            return parsed;
+        }
+        List<Path> clots = activeClotPaths();
+        if (clots.isEmpty()) {
+            return null;
+        }
+        StringBuilder keySb = new StringBuilder("files:");
+        for (int i = 0; i < clots.size(); i++) {
+            Path clot = clots.get(i);
+            keySb.append(clot.toString()).append(':');
+            try {
+                keySb.append(Files.size(clot)).append(':').append(Files.getLastModifiedTime(clot).toMillis());
+            } catch (IOException e) {
+                keySb.append("missing");
+            }
+            keySb.append(';');
+        }
+        String sourceKey = keySb.toString();
+        synchronized (jeiRecipeCacheLock) {
+            if (!jeiRecipeCacheDirty && sourceKey.equals(cachedMrcpSourceKey)) {
+                return cachedMrcpIndex;
+            }
+        }
+        List<byte[]> sections = new ArrayList<byte[]>(clots.size());
+        for (int i = 0; i < clots.size(); i++) {
+            Path clot = clots.get(i);
+            try {
+                byte[] sec = ClotReader.readSection(clot, SECT_RECIPE_GRAPH);
+                if (sec != null && sec.length >= 4 && Xxh64.le32(sec, 0) == MRCP2_MAGIC) {
+                    sections.add(sec);
+                }
+            } catch (IOException | IllegalArgumentException e) {
+                diagRing.warn(
+                    "JEI_MRCP_READ_FAIL",
+                    "Failed reading SECT_RECIPE_GRAPH from " + clot + ": " + e.getMessage()
+                );
+            }
+        }
+        MrcpJeiIndex parsed = sections.isEmpty() ? null : MrcpJeiIndex.parseAll(sections, diagRing);
+        synchronized (jeiRecipeCacheLock) {
+            cachedMrcpSourceKey = sourceKey;
+            cachedMrcpDigest = null;
+            cachedMrcpIndex = parsed;
+            jeiRecipeCacheDirty = false;
+        }
+        return parsed;
+    }
+
+    private static final int MRCP2_MAGIC = 0x3243524D;
+    private static final int MRCP2_VERSION = 2;
+    private static final int MRCP2_SIGNED_HDR = 128;
+    private static final int MRCP2_ALIGN = 64;
+    private static final int MRCP2_DIGEST_OFF = 96;
+    private static final int MRCP2_FLAG_BLAKE3 = 1;
+    private static final int MRCP2_REC_STRIDE = 64;
+    private static final int MRCP2_ING_STRIDE = 32;
+    private static final int MRCP2_OUT_STRIDE = 24;
+    private static final int MRCP2_PAT_STRIDE = 80;
+    private static final int MRCP2_NO_PATTERN = 0xFFFFFFFF;
+    private static final int MRCP2_ING_FLAG_IS_TAG = 1;
+    private static final int MRCP2_SLOT_ANY = 0xFF;
+    private static final int MRCP2_COMPACT_HDR = 64;
+    private static final int MRCP2_COMPACT_MIN = 72;
+    private static final int MRCP2_COMPACT_REC_STRIDE = 56;
+    private static final int MRCP2_COMPACT_SLOT_STRIDE = 8;
+    private static final int MRCP2_COMPACT_ATOM_STRIDE = 16;
+    private static final int MRCP2_COMPACT_OUT_STRIDE = 16;
+    private static final int MRCP2_COMPACT_SHAPED_STRIDE = 40;
+    private static final int MRCP2_COMPACT_ATOM_ITEM = 0;
+
+    private static final class MrcpJeiEntry {
+        final int mrcpType;
+        final long categoryHash;
+        final ResolvedJeiRecipe recipe;
+
+        MrcpJeiEntry(int mrcpType, long categoryHash, ResolvedJeiRecipe recipe) {
+            this.mrcpType = mrcpType;
+            this.categoryHash = categoryHash;
+            this.recipe = recipe;
+        }
+
+        boolean matches(long reqCategoryHash, VanillaJeiTransferBridge.VanillaMenuLayout layout) {
+            if (!layoutMatchesMrcpType(layout, mrcpType)) {
+                return false;
+            }
+            if (reqCategoryHash == 0L) {
+                return true;
+            }
+            if (categoryHash != 0L && categoryHash == reqCategoryHash) {
+                return true;
+            }
+            return layout != null && layout.defaultCategoryHash() == reqCategoryHash;
+        }
+    }
+
+    private static final class MrcpJeiIndex {
+        private final Map<Integer, MrcpJeiEntry> byId = new HashMap<Integer, MrcpJeiEntry>();
+        private final List<MrcpJeiEntry> byIndex = new ArrayList<MrcpJeiEntry>();
+
+        ResolvedJeiRecipe resolve(
+            int recipeId,
+            long categoryHash,
+            VanillaJeiTransferBridge.VanillaMenuLayout layout
+        ) {
+            MrcpJeiEntry hit = byId.get(Integer.valueOf(recipeId));
+            if (hit != null && hit.matches(categoryHash, layout)) {
+                return hit.recipe;
+            }
+            if (recipeId >= 0 && recipeId < byIndex.size()) {
+                MrcpJeiEntry idxHit = byIndex.get(recipeId);
+                if (idxHit != null && idxHit.matches(categoryHash, layout)) {
+                    return idxHit.recipe;
+                }
+            }
+            return null;
+        }
+
+        static MrcpJeiIndex parseAll(List<byte[]> blobs, HostDiagRing diag) {
+            MrcpJeiIndex index = new MrcpJeiIndex();
+            boolean any = false;
+            for (int i = 0; i < blobs.size(); i++) {
+                byte[] raw = blobs.get(i);
+                if (raw == null || raw.length < 8) {
+                    continue;
+                }
+                try {
+                    if (Xxh64.le32(raw, 0) != MRCP2_MAGIC || Xxh64.le32(raw, 4) != MRCP2_VERSION) {
+                        continue;
+                    }
+                    if (index.parseSigned(raw)) {
+                        any = true;
+                    } else if (index.parseCompact(raw)) {
+                        any = true;
+                    }
+                } catch (IllegalArgumentException e) {
+                    diag.warn("JEI_MRCP_INVALID", "Ignored invalid MRCP2 recipe graph: " + e.getMessage());
+                }
+            }
+            return any ? index : null;
+        }
+
+        private boolean parseSigned(byte[] raw) {
+            if (raw.length < MRCP2_SIGNED_HDR) {
+                return false;
+            }
+            int flags = Xxh64.le32(raw, 12);
+            long total = Xxh64.le64(raw, 16);
+            if (flags != MRCP2_FLAG_BLAKE3 || total != raw.length
+                || (total & (MRCP2_ALIGN - 1L)) != 0L
+                || Xxh64.le32(raw, 84) != 0 || Xxh64.le64(raw, 88) != 0L) {
+                return false;
+            }
+            Blake3.Hasher hasher = new Blake3.Hasher();
+            hasher.update(raw, 0, MRCP2_DIGEST_OFF);
+            if (raw.length > MRCP2_SIGNED_HDR) {
+                hasher.update(raw, MRCP2_SIGNED_HDR, raw.length - MRCP2_SIGNED_HDR);
+            }
+            byte[] digest = hasher.digest();
+            if (!Blake3.constantTimeEquals(digest, 0, raw, MRCP2_DIGEST_OFF, Blake3.DIGEST_LEN)) {
+                throw new IllegalArgumentException("signed MRCP2 BLAKE3 digest mismatch");
+            }
+            long recCnt = Integer.toUnsignedLong(Xxh64.le32(raw, 8));
+            long ingCnt = Integer.toUnsignedLong(Xxh64.le32(raw, 24));
+            long outCnt = Integer.toUnsignedLong(Xxh64.le32(raw, 28));
+            long recOff = Integer.toUnsignedLong(Xxh64.le32(raw, 32));
+            long ingOff = Integer.toUnsignedLong(Xxh64.le32(raw, 36));
+            long outOff = Integer.toUnsignedLong(Xxh64.le32(raw, 40));
+            long patOff = Integer.toUnsignedLong(Xxh64.le32(raw, 44));
+            long patCnt = Integer.toUnsignedLong(Xxh64.le32(raw, 48));
+            checkSpan(recOff, recCnt, MRCP2_REC_STRIDE, total);
+            checkSpan(ingOff, ingCnt, MRCP2_ING_STRIDE, total);
+            checkSpan(outOff, outCnt, MRCP2_OUT_STRIDE, total);
+            checkSpan(patOff, patCnt, MRCP2_PAT_STRIDE, total);
+
+            for (int i = 0; i < (int) recCnt; i++) {
+                int ro = (int) recOff + i * MRCP2_REC_STRIDE;
+                int rid = Xxh64.le32(raw, ro);
+                int rtype = raw[ro + 14] & 0xFF;
+                long catHash = Xxh64.le64(raw, ro + 24);
+                long inOff = Integer.toUnsignedLong(Xxh64.le32(raw, ro + 32));
+                int inLen = (raw[ro + 36] & 0xFF) | ((raw[ro + 37] & 0xFF) << 8);
+                int outLen = (raw[ro + 38] & 0xFF) | ((raw[ro + 39] & 0xFF) << 8);
+                long oOff = Integer.toUnsignedLong(Xxh64.le32(raw, ro + 40));
+                int patIdx = Xxh64.le32(raw, ro + 44);
+                if (inOff > ingCnt || inLen > ingCnt - inOff || oOff > outCnt || outLen > outCnt - oOff) {
+                    throw new IllegalArgumentException("signed MRCP2 recipe span out of bounds");
+                }
+                ResolvedJeiRecipe resolved = decodeSignedRecipe(
+                    raw, rtype, ingOff, inOff, inLen, patOff, patCnt, patIdx
+                );
+                if (resolved != null) {
+                    Integer key = Integer.valueOf(rid);
+                    if (!byId.containsKey(key)) {
+                        byId.put(key, new MrcpJeiEntry(rtype, catHash, resolved));
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static ResolvedJeiRecipe decodeSignedRecipe(
+            byte[] raw, int rtype, long ingOff, long inOff, int inLen, long patOff, long patCnt, int patIdx
+        ) {
+            if (rtype == 0) {
+                long patIdxU = Integer.toUnsignedLong(patIdx);
+                if (patIdx == MRCP2_NO_PATTERN || patIdxU >= patCnt) {
+                    return null;
+                }
+                int po = (int) (patOff + patIdxU * MRCP2_PAT_STRIDE);
+                int gw = raw[po] & 0xFF;
+                int gh = raw[po + 1] & 0xFF;
+                int tagMask = (raw[po + 4] & 0xFF) | ((raw[po + 5] & 0xFF) << 8);
+                if (gw < 1 || gw > 3 || gh < 1 || gh > 3) {
+                    return null;
+                }
+                int n = gw * gh;
+                VanillaJeiTransferBridge.RecipeSlot[] slots = new VanillaJeiTransferBridge.RecipeSlot[n];
+                for (int c = 0; c < n; c++) {
+                    if ((tagMask & (1 << c)) != 0) {
+                        return null;
+                    }
+                    long key = Xxh64.le64(raw, po + 8 + c * 8);
+                    slots[c] = key == 0L
+                        ? VanillaJeiTransferBridge.RecipeSlot.empty(c)
+                        : VanillaJeiTransferBridge.RecipeSlot.exact(c, key, 1);
+                }
+                return new ResolvedJeiRecipe(slots, gw, gh);
+            }
+            if (inLen <= 0 || inLen > 64) {
+                return null;
+            }
+            VanillaJeiTransferBridge.RecipeSlot[] slots = new VanillaJeiTransferBridge.RecipeSlot[inLen];
+            for (int k = 0; k < inLen; k++) {
+                int io = (int) (ingOff + (inOff + k) * MRCP2_ING_STRIDE);
+                long key = Xxh64.le64(raw, io);
+                long countL = Xxh64.le64(raw, io + 8);
+                int iflags = raw[io + 16] & 0xFF;
+                int slotIdx = raw[io + 17] & 0xFF;
+                if ((iflags & MRCP2_ING_FLAG_IS_TAG) != 0 || key == 0L || countL <= 0L) {
+                    return null;
+                }
+                int count = (int) Math.min((long) VanillaJeiTransferBridge.DEFAULT_MAX_STACK, countL);
+                int localIdx = (slotIdx != MRCP2_SLOT_ANY && slotIdx < 64) ? slotIdx : k;
+                slots[k] = VanillaJeiTransferBridge.RecipeSlot.exact(localIdx, key, count);
+            }
+            return new ResolvedJeiRecipe(slots, 0, 0);
+        }
+
+        private boolean parseCompact(byte[] raw) {
+            long n = raw.length;
+            if (n < MRCP2_COMPACT_MIN || Xxh64.le32(raw, 56) != MRCP2_COMPACT_HDR) {
+                return false;
+            }
+            long rn = Integer.toUnsignedLong(Xxh64.le32(raw, 8));
+            long sln = Integer.toUnsignedLong(Xxh64.le32(raw, 12));
+            long an = Integer.toUnsignedLong(Xxh64.le32(raw, 16));
+            long on = Integer.toUnsignedLong(Xxh64.le32(raw, 20));
+            long shn = Integer.toUnsignedLong(Xxh64.le32(raw, 24));
+            long okn = Integer.toUnsignedLong(Xxh64.le32(raw, 28));
+            long oen = Integer.toUnsignedLong(Xxh64.le32(raw, 32));
+            long ikn = Integer.toUnsignedLong(Xxh64.le32(raw, 36));
+            long ien = Integer.toUnsignedLong(Xxh64.le32(raw, 40));
+            long pln = Integer.toUnsignedLong(Xxh64.le32(raw, 44));
+            long cur = MRCP2_COMPACT_HDR;
+            if (rn > 1_000_000L || rn > (n - cur) / MRCP2_COMPACT_REC_STRIDE) {
+                throw new IllegalArgumentException("compact MRCP2 recipes span out of bounds");
+            }
+            long slotsOff = cur + rn * MRCP2_COMPACT_REC_STRIDE;
+            if (sln > (n - slotsOff) / MRCP2_COMPACT_SLOT_STRIDE) {
+                throw new IllegalArgumentException("compact MRCP2 slots span out of bounds");
+            }
+            long atomsOff = slotsOff + sln * MRCP2_COMPACT_SLOT_STRIDE;
+            if (an > (n - atomsOff) / MRCP2_COMPACT_ATOM_STRIDE) {
+                throw new IllegalArgumentException("compact MRCP2 atoms span out of bounds");
+            }
+            long outsOff = atomsOff + an * MRCP2_COMPACT_ATOM_STRIDE;
+            if (on > (n - outsOff) / MRCP2_COMPACT_OUT_STRIDE) {
+                throw new IllegalArgumentException("compact MRCP2 outputs span out of bounds");
+            }
+            long shapedOff = outsOff + on * MRCP2_COMPACT_OUT_STRIDE;
+            if (shn > (n - shapedOff) / MRCP2_COMPACT_SHAPED_STRIDE) {
+                throw new IllegalArgumentException("compact MRCP2 shaped span out of bounds");
+            }
+            long okKeysOff = shapedOff + shn * MRCP2_COMPACT_SHAPED_STRIDE;
+            if (okn > (n - okKeysOff) / 8L) {
+                throw new IllegalArgumentException("compact MRCP2 output CSR keys out of bounds");
+            }
+            long okOffsOff = okKeysOff + okn * 8L;
+            if (okn + 1L > (n - okOffsOff) / 4L) {
+                throw new IllegalArgumentException("compact MRCP2 output CSR offsets out of bounds");
+            }
+            long okEdgesOff = okOffsOff + (okn + 1L) * 4L;
+            if (oen > (n - okEdgesOff) / 4L) {
+                throw new IllegalArgumentException("compact MRCP2 output CSR edges out of bounds");
+            }
+            long ikKeysOff = okEdgesOff + oen * 4L;
+            if (ikn > (n - ikKeysOff) / 8L) {
+                throw new IllegalArgumentException("compact MRCP2 input CSR keys out of bounds");
+            }
+            long ikOffsOff = ikKeysOff + ikn * 8L;
+            if (ikn + 1L > (n - ikOffsOff) / 4L) {
+                throw new IllegalArgumentException("compact MRCP2 input CSR offsets out of bounds");
+            }
+            long ikEdgesOff = ikOffsOff + (ikn + 1L) * 4L;
+            if (ien > (n - ikEdgesOff) / 4L) {
+                throw new IllegalArgumentException("compact MRCP2 input CSR edges out of bounds");
+            }
+            long payloadOff = ikEdgesOff + ien * 4L;
+            long declaredPayloadOff = Integer.toUnsignedLong(Xxh64.le32(raw, 60));
+            if (declaredPayloadOff != payloadOff || pln != n - payloadOff) {
+                throw new IllegalArgumentException("compact MRCP2 payload offset mismatch");
+            }
+            for (int i = 0; i < (int) rn; i++) {
+                int ro = (int) (MRCP2_COMPACT_HDR + (long) i * MRCP2_COMPACT_REC_STRIDE);
+                long idHash = Xxh64.le64(raw, ro);
+                long typeHash = Xxh64.le64(raw, ro + 8);
+                long inOff = Integer.toUnsignedLong(Xxh64.le32(raw, ro + 16));
+                int shapedIdx = Xxh64.le32(raw, ro + 24);
+                int kind = raw[ro + 48] & 0xFF;
+                int inLen = raw[ro + 49] & 0xFF;
+                if (inOff > sln || inLen > sln - inOff) {
+                    throw new IllegalArgumentException("compact MRCP2 recipe input span out of bounds");
+                }
+                int mrcpType = kind == 8 ? 7 : (kind == 9 ? 10 : kind);
+                ResolvedJeiRecipe resolved = decodeCompactRecipe(
+                    raw, mrcpType, slotsOff, sln, atomsOff, an, shapedOff, shn, inOff, inLen, shapedIdx
+                );
+                MrcpJeiEntry entry = resolved != null ? new MrcpJeiEntry(mrcpType, typeHash, resolved) : null;
+                byIndex.add(entry);
+                if (entry != null) {
+                    Integer key = Integer.valueOf((int) idHash);
+                    if (!byId.containsKey(key)) {
+                        byId.put(key, entry);
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static ResolvedJeiRecipe decodeCompactRecipe(
+            byte[] raw,
+            int mrcpType,
+            long slotsOff,
+            long sln,
+            long atomsOff,
+            long an,
+            long shapedOff,
+            long shn,
+            long inOff,
+            int inLen,
+            int shapedIdx
+        ) {
+            if (mrcpType == 0) {
+                long shIdxU = Integer.toUnsignedLong(shapedIdx);
+                if (shapedIdx == MRCP2_NO_PATTERN || shIdxU >= shn) {
+                    return null;
+                }
+                int po = (int) (shapedOff + shIdxU * MRCP2_COMPACT_SHAPED_STRIDE);
+                int gw = raw[po] & 0xFF;
+                int gh = raw[po + 1] & 0xFF;
+                if (gw < 1 || gw > 3 || gh < 1 || gh > 3) {
+                    return null;
+                }
+                int cells = gw * gh;
+                VanillaJeiTransferBridge.RecipeSlot[] slots = new VanillaJeiTransferBridge.RecipeSlot[cells];
+                for (int c = 0; c < cells; c++) {
+                    int localSlot = Xxh64.le32(raw, po + 4 + c * 4);
+                    if (localSlot == MRCP2_NO_PATTERN) {
+                        slots[c] = VanillaJeiTransferBridge.RecipeSlot.empty(c);
+                    } else if (localSlot < 0 || localSlot >= inLen) {
+                        return null;
+                    } else {
+                        VanillaJeiTransferBridge.RecipeSlot rs = decodeCompactSlot(
+                            raw, slotsOff, sln, atomsOff, an, inOff + localSlot, c
+                        );
+                        if (rs == null) {
+                            return null;
+                        }
+                        slots[c] = rs;
+                    }
+                }
+                return new ResolvedJeiRecipe(slots, gw, gh);
+            }
+            if (inLen <= 0 || inLen > 64) {
+                return null;
+            }
+            VanillaJeiTransferBridge.RecipeSlot[] slots = new VanillaJeiTransferBridge.RecipeSlot[inLen];
+            for (int k = 0; k < inLen; k++) {
+                int so = (int) (slotsOff + (inOff + k) * MRCP2_COMPACT_SLOT_STRIDE);
+                int slotIdx = raw[so + 6] & 0xFF;
+                int localIdx = slotIdx < 64 ? slotIdx : k;
+                VanillaJeiTransferBridge.RecipeSlot rs = decodeCompactSlot(
+                    raw, slotsOff, sln, atomsOff, an, inOff + k, localIdx
+                );
+                if (rs == null) {
+                    return null;
+                }
+                slots[k] = rs;
+            }
+            return new ResolvedJeiRecipe(slots, 0, 0);
+        }
+
+        private static VanillaJeiTransferBridge.RecipeSlot decodeCompactSlot(
+            byte[] raw, long slotsOff, long sln, long atomsOff, long an, long globalSlot, int localIdx
+        ) {
+            if (globalSlot < 0L || globalSlot >= sln) {
+                return null;
+            }
+            int so = (int) (slotsOff + globalSlot * MRCP2_COMPACT_SLOT_STRIDE);
+            long atomOff = Integer.toUnsignedLong(Xxh64.le32(raw, so));
+            int atomLen = (raw[so + 4] & 0xFF) | ((raw[so + 5] & 0xFF) << 8);
+            if (atomLen <= 0 || atomOff > an || atomLen > an - atomOff) {
+                return null;
+            }
+            long[] hashes = new long[atomLen];
+            int count = 1;
+            for (int i = 0; i < atomLen; i++) {
+                int ao = (int) (atomsOff + (atomOff + i) * MRCP2_COMPACT_ATOM_STRIDE);
+                long idHash = Xxh64.le64(raw, ao);
+                int akind = raw[ao + 8] & 0xFF;
+                long acount = Integer.toUnsignedLong(Xxh64.le32(raw, ao + 12));
+                if (akind != MRCP2_COMPACT_ATOM_ITEM || idHash == 0L) {
+                    return null;
+                }
+                hashes[i] = idHash;
+                if (i == 0 && acount > 0L) {
+                    count = (int) Math.min((long) VanillaJeiTransferBridge.DEFAULT_MAX_STACK, acount);
+                }
+            }
+            return atomLen == 1
+                ? VanillaJeiTransferBridge.RecipeSlot.exact(localIdx, hashes[0], count)
+                : VanillaJeiTransferBridge.RecipeSlot.anyOf(localIdx, hashes, count);
+        }
+
+        private static void checkSpan(long off, long count, int stride, long total) {
+            if (count == 0L) {
+                if (off != 0L && (off < MRCP2_SIGNED_HDR || (off & (MRCP2_ALIGN - 1L)) != 0L || off > total)) {
+                    throw new IllegalArgumentException("signed MRCP2 empty table offset invalid");
+                }
+                return;
+            }
+            if (count > 1_000_000L || off < MRCP2_SIGNED_HDR || (off & (MRCP2_ALIGN - 1L)) != 0L) {
+                throw new IllegalArgumentException("signed MRCP2 table misaligned or too large");
+            }
+            long bytes = count * (long) stride;
+            if (off > total || bytes > total - off) {
+                throw new IllegalArgumentException("signed MRCP2 table span out of bounds");
+            }
+        }
     }
 
     /**
