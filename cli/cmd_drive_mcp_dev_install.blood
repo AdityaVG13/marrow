@@ -888,10 +888,48 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
 // ---------------------------------------------------------------------------
 
 priv const PRISM_AGENT_CORE_JAR: str = "marrow-agent-core.jar"
+priv const PRISM_BRIDGE_CORE_JAR: str = "marrow-bridge-core.jar"
 priv const PRISM_AGENT_LEGACY_JAR: str = "marrow-agent.jar"
+priv const PRISM_BRIDGE_LEGACY_JAR: str = "marrow-bridge.jar"
 priv const PRISM_AGENT17_LEGACY_JAR: str = "marrow-agent17.jar"
-priv const PRISM_AGENT_CORE_DEFAULT_REL: str = "libraries/com.marrow/marrow-agent-core.jar"
+priv const PRISM_BRIDGE17_LEGACY_JAR: str = "marrow-bridge17.jar"
 priv const PRISM_AGENT17_LEGACY_REL: str = "libraries/com.marrow/marrow-agent17.jar"
+
+priv struct StagedAgent {
+    priv path: str,
+    priv src_dir: str,
+}
+
+priv struct PrismStageCtx {
+    priv inst_dir: str,
+    priv marrow_dir: str,
+    priv agent_src_dir: str,
+}
+
+priv struct PrismLaunchSpec {
+    priv mc_ver: str,
+    priv agent_jar: str,
+    priv dll_path: str,
+    priv clot_path: str,
+    priv mvmap_path: str,
+    priv game_dir: str,
+}
+
+priv struct MergedPrismCfg {
+    priv text: str,
+    priv jvm_args: Vec<str>,
+}
+
+priv struct PrismInstallReport {
+    priv instance: str,
+    priv mc: str,
+    priv game_dir: str,
+    priv agent_jar: str,
+    priv runtime_lib: str,
+    priv pack_clot: str,
+    priv shaderpacks_copied: u64,
+    priv jvm_args: Vec<str>,
+}
 
 priv fn default_prism_dir() -> str needs { std.sys.Env } {
     if is_win() {
@@ -998,13 +1036,93 @@ priv fn prism_to_abs_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
+priv fn prism_runtime_lib_name() -> str {
+    let os: u8 = std.os.target_os()
+    if os == 2u8 {
+        "marrow.dll"
+    } else if os == 1u8 {
+        "libmarrow.dylib"
+    } else {
+        "libmarrow.so"
+    }
+}
+
+priv fn prism_bridge_jar_name(mc_ver: str, legacy_agent: bool) -> str {
+    if legacy_agent {
+        if launcher.is_mc_1_7_10(mc_ver) { PRISM_BRIDGE17_LEGACY_JAR } else { PRISM_BRIDGE_LEGACY_JAR }
+    } else {
+        PRISM_BRIDGE_CORE_JAR
+    }
+}
+
+priv fn prism_fwd_slashes(p: str) -> str {
+    if !p.contains("\\") {
+        return p.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c: u8 = p.byte(i)
+        b.push_byte(if c == '\\' { '/' } else { c })
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn prism_copy_file_if_diff(
+    src: str,
+    dst: str,
+    label: str,
+    dry_run: bool,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+    let src_abs: str = prism_to_abs_path(src)
+    let dst_abs: str = prism_to_abs_path(dst)
+    if src_abs == dst_abs {
+        return .Ok(false)
+    }
+    if dry_run {
+        if !fs_exists(src) || fs_is_dir(src) {
+            return .Err("failed to read ${label} ${src}")
+        }
+        return .Ok(true)
+    }
+    let bytes: Vec<u8> = match fs_read_bytes(src) {
+        .Some(v) => move v,
+        .None => return .Err("failed to read ${label} ${src}"),
+    }
+    if !fs_write_bytes(dst, bytes.view_of()) {
+        return .Err("failed to copy ${label} to ${dst}")
+    }
+    .Ok(true)
+}
+
+priv fn prism_push_user_artifact_cands(mut cands: Vec<str>, filename: str) needs { std.sys.Env } {
+    match std.sys.home_dir() {
+        .Some(home) => {
+            if home.len() > 0u64 {
+                cands.push(pjoin(pjoin(home, ".local/share/marrow"), filename))
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(la) => {
+            if la.len() > 0u64 {
+                cands.push(pjoin_os(pjoin_os(la, "marrow"), filename))
+            }
+        },
+        .None => (),
+    }
+}
+
 priv fn resolve_and_stage_prism_agent_jar(
     mc_ver: str,
     explicit_jar: str,
     legacy_agent: bool,
     inst_dir: str,
+    marrow_dir: str,
     dry_run: bool,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+) -> Result<StagedAgent, str> needs { std.sys.Fs, std.sys.Env } {
     let is_1710: bool = launcher.is_mc_1_7_10(mc_ver)
     let default_jar_name: str = if legacy_agent {
         if is_1710 { PRISM_AGENT17_LEGACY_JAR } else { PRISM_AGENT_LEGACY_JAR }
@@ -1013,7 +1131,7 @@ priv fn resolve_and_stage_prism_agent_jar(
     }
     let jar_name: str = if explicit_jar.len() > 0u64 {
         let base: str = pbase(explicit_jar)
-        if base.ends_with(".jar") && base.len() > 4u64 && !base.contains("/") && !base.contains("\\") {
+        if prim.has_ext_ci(base, ".jar") && !base.contains("/") && !base.contains("\\") {
             base
         } else {
             default_jar_name
@@ -1021,77 +1139,244 @@ priv fn resolve_and_stage_prism_agent_jar(
     } else {
         default_jar_name
     }
-    let dest_jar: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), jar_name)
+    let marrow_dest: str = pjoin_os(marrow_dir, jar_name)
+    let lib_dest: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), jar_name)
 
     if explicit_jar.len() > 0u64 {
         if fs_exists(explicit_jar) && !fs_is_dir(explicit_jar) {
-            let src_abs: str = prism_to_abs_path(explicit_jar)
-            let dest_abs: str = prism_to_abs_path(dest_jar)
-            if !dry_run && src_abs != dest_abs {
-                let bytes: Vec<u8> = match fs_read_bytes(explicit_jar) {
-                    .Some(v) => move v,
-                    .None => return .Err("failed to read agent JAR ${explicit_jar}"),
-                }
-                if !fs_write_bytes(dest_jar, bytes.view_of()) {
-                    return .Err("failed to copy agent JAR to ${dest_jar}")
-                }
-                return .Ok(prism_to_abs_path(dest_jar))
+            let src_dir: str = pparent(prism_to_abs_path(explicit_jar))
+            match prism_copy_file_if_diff(explicit_jar, marrow_dest, "agent JAR", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
             }
-            return .Ok(move dest_abs)
+            match prism_copy_file_if_diff(explicit_jar, lib_dest, "agent JAR", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            return .Ok(StagedAgent { path: prism_to_abs_path(marrow_dest), src_dir: move src_dir })
         }
-        return .Ok(prism_to_abs_path(explicit_jar))
+        return .Ok(StagedAgent { path: prism_to_abs_path(explicit_jar), src_dir: "" })
     }
 
     if legacy_agent && is_1710 {
-        return .Ok(PRISM_AGENT17_LEGACY_REL)
+        return .Ok(StagedAgent { path: PRISM_AGENT17_LEGACY_REL, src_dir: "" })
     }
 
     let cands: Vec<str> = Vec.new<str>()
     cands.push("host/build/${default_jar_name}")
+    cands.push("dist/${default_jar_name}")
+    cands.push("artifacts/${default_jar_name}")
     cands.push(default_jar_name.clone())
-    match std.sys.home_dir() {
-        .Some(home) => {
-            if home.len() > 0u64 {
-                cands.push(pjoin(pjoin(home, ".local/share/marrow"), default_jar_name))
-            }
-        },
-        .None => (),
-    }
-    match std.sys.Env.var("LOCALAPPDATA") {
-        .Some(la) => {
-            if la.len() > 0u64 {
-                cands.push(pjoin_os(pjoin_os(la, "marrow"), default_jar_name))
-            }
-        },
-        .None => (),
-    }
-    cands.push(dest_jar.clone())
+    prism_push_user_artifact_cands(mut cands, default_jar_name)
+    cands.push(marrow_dest.clone())
+    cands.push(lib_dest.clone())
 
-    let i: u64 = 0u64
-    while i < cands.len() {
-        let c: str = cands[i].clone()
-        if fs_exists(c) && !fs_is_dir(c) {
-            let src_abs: str = prism_to_abs_path(c)
-            let dest_abs: str = prism_to_abs_path(dest_jar)
-            if !dry_run && src_abs != dest_abs {
-                let bytes: Vec<u8> = match fs_read_bytes(c) {
-                    .Some(v) => move v,
-                    .None => return .Err("failed to read agent JAR ${c}"),
-                }
-                if !fs_write_bytes(dest_jar, bytes.view_of()) {
-                    return .Err("failed to copy agent JAR to ${dest_jar}")
-                }
-                return .Ok(prism_to_abs_path(dest_jar))
+    match find_first_existing(cands) {
+        .Some(c) => {
+            let src_dir: str = pparent(prism_to_abs_path(c))
+            match prism_copy_file_if_diff(c, marrow_dest, "agent JAR", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
             }
-            return .Ok(move dest_abs)
+            match prism_copy_file_if_diff(c, lib_dest, "agent JAR", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            .Ok(StagedAgent { path: prism_to_abs_path(marrow_dest), src_dir: move src_dir })
+        },
+        .None => .Ok(StagedAgent { path: prism_to_abs_path(marrow_dest), src_dir: "" }),
+    }
+}
+
+priv fn stage_prism_bridge_jar(
+    mc_ver: str,
+    explicit_bridge: str,
+    legacy_agent: bool,
+    agent_src_dir: str,
+    inst_dir: str,
+    marrow_dir: str,
+    dry_run: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let bridge_name: str = prism_bridge_jar_name(mc_ver, legacy_agent)
+    let marrow_dest: str = pjoin_os(marrow_dir, bridge_name)
+    let lib_dest: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), bridge_name)
+    let src_opt: Option<str> = if explicit_bridge.len() > 0u64 {
+        .Some(explicit_bridge.clone())
+    } else {
+        let cands: Vec<str> = Vec.new<str>()
+        if agent_src_dir.len() > 0u64 {
+            cands.push(pjoin_os(agent_src_dir, bridge_name))
+        }
+        cands.push("host/build/${bridge_name}")
+        cands.push("dist/${bridge_name}")
+        cands.push("artifacts/${bridge_name}")
+        cands.push(bridge_name.clone())
+        prism_push_user_artifact_cands(mut cands, bridge_name)
+        cands.push(marrow_dest.clone())
+        cands.push(lib_dest.clone())
+        find_first_existing(cands)
+    }
+    match src_opt {
+        .Some(src) => {
+            match prism_copy_file_if_diff(src, marrow_dest, "bridge JAR", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            match prism_copy_file_if_diff(src, lib_dest, "bridge JAR", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            .Ok(prism_to_abs_path(marrow_dest))
+        },
+        .None => .Ok(""),
+    }
+}
+
+priv fn resolve_and_stage_prism_runtime_lib(
+    explicit_dll: str,
+    agent_src_dir: str,
+    marrow_dir: str,
+    dry_run: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let default_name: str = prism_runtime_lib_name()
+    if explicit_dll.len() > 0u64 {
+        if fs_exists(explicit_dll) && !fs_is_dir(explicit_dll) {
+            let base: str = pbase(explicit_dll)
+            let dest_name: str = if (prim.has_ext_ci(base, ".dll") || prim.has_ext_ci(base, ".dylib") || prim.has_ext_ci(base, ".so"))
+                && !base.contains("/")
+                && !base.contains("\\")
+            {
+                base
+            } else {
+                default_name
+            }
+            let dest: str = pjoin_os(marrow_dir, dest_name)
+            match prism_copy_file_if_diff(explicit_dll, dest, "runtime library", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            return .Ok(prism_to_abs_path(dest))
+        }
+        return .Ok(prism_to_abs_path(explicit_dll))
+    }
+    let cands: Vec<str> = Vec.new<str>()
+    if agent_src_dir.len() > 0u64 {
+        cands.push(pjoin_os(agent_src_dir, default_name))
+    }
+    cands.push("dist/${default_name}")
+    cands.push("artifacts/${default_name}")
+    cands.push("packages/runtime/build/${default_name}")
+    cands.push("packages/runtime/${default_name}")
+    cands.push("host/build/${default_name}")
+    cands.push("build/${default_name}")
+    cands.push(default_name.clone())
+    prism_push_user_artifact_cands(mut cands, default_name)
+    let dest: str = pjoin_os(marrow_dir, default_name)
+    cands.push(dest.clone())
+    match find_first_existing(cands) {
+        .Some(src) => {
+            match prism_copy_file_if_diff(src, dest, "runtime library", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            .Ok(prism_to_abs_path(dest))
+        },
+        .None => .Ok(""),
+    }
+}
+
+priv fn resolve_and_stage_prism_mvmap(
+    mc_ver: str,
+    explicit_mvmap: str,
+    ctx: PrismStageCtx,
+    dry_run: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let fname: str = "${mc_ver}.mvmap"
+    let dest: str = pjoin_os(ctx.marrow_dir, fname)
+    let src_opt: Option<str> = if explicit_mvmap.len() > 0u64 {
+        .Some(explicit_mvmap.clone())
+    } else {
+        let cands: Vec<str> = Vec.new<str>()
+        if ctx.agent_src_dir.len() > 0u64 {
+            cands.push(pjoin_os(ctx.agent_src_dir, fname))
+        }
+        cands.push("dist/${fname}")
+        cands.push("artifacts/${fname}")
+        cands.push(fname.clone())
+        prism_push_user_artifact_cands(mut cands, fname)
+        cands.push(dest.clone())
+        find_first_existing(cands)
+    }
+    match src_opt {
+        .Some(src) => {
+            match prism_copy_file_if_diff(src, dest, "mvmap", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            .Ok(prism_to_abs_path(dest))
+        },
+        .None => .Ok(""),
+    }
+}
+
+priv fn copy_prism_shaderpacks(
+    src_dir: str,
+    game_dir: str,
+    force: bool,
+    dry_run: bool,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env } {
+    let names: Vec<str> = fs_list_sorted_names(src_dir)
+    let dst_dir: str = pjoin_os(game_dir, "shaderpacks")
+    let copied: u64 = 0u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name: str = names[i].clone()
+        i += 1u64
+        if !is_safe_instance_name(name) || is_windows_reserved_device_name(name) {
+            continue
+        }
+        if !prim.has_ext_ci(name, ".zip") {
+            continue
+        }
+        let src: str = pjoin_os(src_dir, name)
+        if fs_is_dir(src) {
+            continue
+        }
+        let dst: str = pjoin_os(dst_dir, name)
+        if fs_exists(dst) && !force {
+            continue
+        }
+        match prism_copy_file_if_diff(src, dst, "shaderpack", dry_run) {
+            .Ok { value } => {
+                if value {
+                    copied += 1u64
+                }
+            },
+            .Err { error } => return .Err(move error),
+        }
+    }
+    .Ok(copied)
+}
+
+priv fn prism_is_safe_clot_list(clot_arg: str) -> bool needs { std.sys.Env } {
+    if !is_safe_cfg_value(clot_arg) || clot_arg.len() == 0u64 {
+        return false
+    }
+    let sep: u8 = if is_win() { ';' } else { ':' }
+    let n: u64 = clot_arg.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || clot_arg.byte(i) == sep {
+            let seg: str = clot_arg[start..i].clone()
+            if !is_safe_cli_file_path(seg) {
+                return false
+            }
+            start = i + 1u64
         }
         i += 1u64
     }
-
-    if is_1710 {
-        return .Ok(PRISM_AGENT_CORE_DEFAULT_REL)
-    }
-    .Ok(prism_to_abs_path(dest_jar))
+    true
 }
 
 priv fn is_safe_cfg_value(v: str) -> bool {
@@ -1106,6 +1391,33 @@ priv fn is_safe_cfg_value(v: str) -> bool {
     true
 }
 
+// HostCoreAgent.premain calls Instrumentation.appendToBootstrapClassLoaderSearch for
+// marrow-bridge-core.jar (and its manifest sets Boot-Class-Path), so -Xbootclasspath/a:
+// is unnecessary when staging marrow-bridge-core.jar beside marrow-agent-core.jar.
+// HostCoreAgent reads marrow.dll, marrow.mc, marrow.clot, marrow.mvmap, and marrow.gamedir.
+priv fn prism_jvm_args_full(spec: PrismLaunchSpec) -> Vec<str> {
+    let is_1710: bool = launcher.is_mc_1_7_10(spec.mc_ver)
+    let out: Vec<str> = Vec.with_capacity<str>(7u64)
+    if !is_1710 {
+        out.push("--enable-native-access=ALL-UNNAMED")
+    }
+    out.push("-javaagent:${spec.agent_jar}")
+    if spec.dll_path.len() > 0u64 {
+        out.push("-Dmarrow.dll=${spec.dll_path}")
+    }
+    out.push("-Dmarrow.mc=${spec.mc_ver}")
+    if spec.clot_path.len() > 0u64 {
+        out.push("-Dmarrow.clot=${spec.clot_path}")
+    }
+    if spec.mvmap_path.len() > 0u64 {
+        out.push("-Dmarrow.mvmap=${spec.mvmap_path}")
+    }
+    if spec.game_dir.len() > 0u64 {
+        out.push("-Dmarrow.gamedir=${spec.game_dir}")
+    }
+    out
+}
+
 priv fn prism_jvm_args(
     mc_ver: str,
     agent_jar: str,
@@ -1113,23 +1425,370 @@ priv fn prism_jvm_args(
     clot_path: str,
     game_dir: str,
 ) -> Vec<str> {
-    let is_1710: bool = launcher.is_mc_1_7_10(mc_ver)
-    let out: Vec<str> = Vec.with_capacity<str>(6u64)
-    if !is_1710 {
-        out.push("--enable-native-access=ALL-UNNAMED")
+    prism_jvm_args_full(PrismLaunchSpec {
+        mc_ver: mc_ver.clone(),
+        agent_jar: agent_jar.clone(),
+        dll_path: dll_path.clone(),
+        clot_path: clot_path.clone(),
+        mvmap_path: "",
+        game_dir: game_dir.clone(),
+    })
+}
+
+priv fn prism_unescape_ini_value(raw: str) -> str {
+    let t: str = raw.trim().clone()
+    let n: u64 = t.len()
+    if n < 2u64 || t.byte(0u64) != '"' || t.byte(n - 1u64) != '"' {
+        return t
     }
-    out.push("-javaagent:${agent_jar}")
-    if dll_path.len() > 0u64 {
-        out.push("-Dmarrow.dll=${dll_path}")
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 2u64)
+    let i: u64 = 1u64
+    let end: u64 = n - 1u64
+    while i < end {
+        let c: u8 = t.byte(i)
+        if c == '\\' && i + 1u64 < end {
+            let nx: u8 = t.byte(i + 1u64)
+            if nx == '"' || nx == '\\' {
+                b.push_byte(nx)
+                i += 2u64
+                continue
+            }
+        }
+        b.push_byte(c)
+        i += 1u64
     }
-    out.push("-Dmarrow.mc=${mc_ver}")
-    if clot_path.len() > 0u64 {
-        out.push("-Dmarrow.clot=${clot_path}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn prism_escape_ini_value(val: str) -> str {
+    let needs_quote: bool = false
+    let i: u64 = 0u64
+    while i < val.len() {
+        let c: u8 = val.byte(i)
+        if c == ' ' || c == '\t' || c == '"' || c == '\\' || c == ';' || c == '#' {
+            needs_quote = true
+            break
+        }
+        i += 1u64
     }
-    if game_dir.len() > 0u64 {
-        out.push("-Dmarrow.gamedir=${game_dir}")
+    if !needs_quote {
+        return val.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(val.len() + 4u64)
+    b.push_byte('"')
+    let j: u64 = 0u64
+    while j < val.len() {
+        let c: u8 = val.byte(j)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else {
+            b.push_byte(c)
+        }
+        j += 1u64
+    }
+    b.push_byte('"')
+    bytes_to_str_lossy(b)
+}
+
+priv fn prism_split_jvm_args(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+        let quote: u8 = 0u8
+        while i < n {
+            let c: u8 = s.byte(i)
+            if quote == 0u8 {
+                if c == ' ' || c == '\t' {
+                    break
+                } else if c == '"' || c == '\'' {
+                    quote = c
+                    i += 1u64
+                } else {
+                    cur.push_byte(c)
+                    i += 1u64
+                }
+            } else if c == quote {
+                quote = 0u8
+                i += 1u64
+            } else if quote == '"' && c == '\\' && i + 1u64 < n {
+                let nx: u8 = s.byte(i + 1u64)
+                if nx == '"' || nx == '\\' {
+                    cur.push_byte(nx)
+                    i += 2u64
+                } else {
+                    cur.push_byte(c)
+                    i += 1u64
+                }
+            } else {
+                cur.push_byte(c)
+                i += 1u64
+            }
+        }
+        out.push(bytes_to_str_lossy(cur))
     }
     out
+}
+
+priv fn prism_encode_jvm_args_str(args: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 {
+            b.push_byte(' ')
+        }
+        let tok: str = args[i].clone()
+        let needs_quote: bool = tok.contains(" ") || tok.contains("\t") || tok.contains("\"") || tok.contains("'")
+        if needs_quote {
+            b.push_byte('"')
+            let j: u64 = 0u64
+            while j < tok.len() {
+                let c: u8 = tok.byte(j)
+                if c == '"' {
+                    b.push_str("\\\"")
+                } else if c == '\\' {
+                    b.push_str("\\\\")
+                } else {
+                    b.push_byte(c)
+                }
+                j += 1u64
+            }
+            b.push_byte('"')
+        } else {
+            b.push_str(tok)
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn prism_is_managed_marrow_prop(tok: str) -> bool {
+    if !tok.starts_with("-Dmarrow.") {
+        return false
+    }
+    let rest: str = tok[9u64..tok.len()].clone()
+    let key_end: u64 = try {
+        rest.find("=")?
+    } catch {
+        std.NotFound { .. } => rest.len(),
+    }
+    let key: str = rest[0u64..key_end].clone()
+    key == "dll"
+        || key == "runtime"
+        || key == "native"
+        || key == "mc"
+        || key == "clot"
+        || key == "pack"
+        || key == "mvmap"
+        || key == "gamedir"
+}
+
+priv fn prism_is_managed_jvm_arg(tok: str, new_agent_jar: str) -> bool {
+    if tok == "--enable-native-access=ALL-UNNAMED" {
+        return true
+    }
+    if tok.starts_with("-javaagent:") {
+        let val: str = tok[11u64..tok.len()].clone()
+        if val == new_agent_jar {
+            return true
+        }
+        let low: str = prim.ascii_to_lower(prism_fwd_slashes(val))
+        let new_low: str = prim.ascii_to_lower(prism_fwd_slashes(new_agent_jar))
+        if new_low.len() > 0u64 && low == new_low {
+            return true
+        }
+        return low.contains("marrow-agent")
+            || low.contains("com.marrow")
+            || low.contains("/marrow/")
+            || low.starts_with("marrow/")
+    }
+    prism_is_managed_marrow_prop(tok)
+}
+
+priv fn prism_push_missing_cfg_keys(
+    mut out: std.bytes.Bytes,
+    mc_ver: str,
+    inst_name: str,
+    has_inst_type: bool,
+    has_name: bool,
+    has_ignore_java: bool,
+    wrote_override: bool,
+    wrote_jvm: bool,
+    jvm_line: str,
+) {
+    if !has_inst_type {
+        out.push_str("InstanceType=OneSix\n")
+    }
+    if !has_name {
+        out.push_str("name=")
+        out.push_str(inst_name)
+        out.push_byte('\n')
+    }
+    if launcher.is_mc_1_7_10(mc_ver) && !has_ignore_java {
+        out.push_str("IgnoreJavaCompatibility=false\n")
+    }
+    if !wrote_override {
+        out.push_str("OverrideJavaArgs=true\n")
+    }
+    if !wrote_jvm {
+        out.push_str(jvm_line)
+        out.push_byte('\n')
+    }
+}
+
+priv fn prism_merge_instance_cfg(
+    existing_raw: str,
+    inst_name: str,
+    cfg_spec: PrismLaunchSpec,
+    managed_args: Vec<str>,
+) -> MergedPrismCfg {
+    let mc_ver: str = cfg_spec.mc_ver.clone()
+    let lines: Vec<str> = doc_split_lines(existing_raw)
+    let has_general_section: bool = false
+    let gi: u64 = 0u64
+    while gi < lines.len() {
+        if lines[gi].trim() == "[General]" {
+            has_general_section = true
+            break
+        }
+        gi += 1u64
+    }
+    let preserved: Vec<str> = Vec.new<str>()
+    let in_general: bool = !has_general_section
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let trimmed: str = lines[li].trim().clone()
+        li += 1u64
+        if trimmed.len() >= 2u64 && trimmed.byte(0u64) == '[' && trimmed.byte(trimmed.len() - 1u64) == ']' {
+            in_general = trimmed == "[General]"
+            continue
+        }
+        if !in_general || trimmed.len() == 0u64 || trimmed.byte(0u64) == '#' || trimmed.byte(0u64) == ';' {
+            continue
+        }
+        let eq: u64 = try {
+            trimmed.find("=")?
+        } catch {
+            std.NotFound { .. } => continue,
+        }
+        let key: str = trimmed[0u64..eq].trim().clone()
+        if key == "JvmArgs" {
+            let val_raw: str = trimmed[eq + 1u64..trimmed.len()].clone()
+            let toks: Vec<str> = prism_split_jvm_args(prism_unescape_ini_value(val_raw))
+            let ti: u64 = 0u64
+            while ti < toks.len() {
+                let tok: str = toks[ti].clone()
+                ti += 1u64
+                if tok.len() > 0u64 && !prism_is_managed_jvm_arg(tok, cfg_spec.agent_jar) {
+                    preserved.push(move tok)
+                }
+            }
+        }
+    }
+
+    let merged: Vec<str> = Vec.with_capacity<str>(preserved.len() + managed_args.len())
+    let pi: u64 = 0u64
+    while pi < preserved.len() {
+        merged.push(preserved[pi].clone())
+        pi += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < managed_args.len() {
+        merged.push(managed_args[mi].clone())
+        mi += 1u64
+    }
+    let jvm_encoded: str = prism_escape_ini_value(prism_encode_jvm_args_str(merged))
+    let jvm_line: str = "JvmArgs=${jvm_encoded}"
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(existing_raw.len() + jvm_line.len() + 128u64)
+    let has_inst_type: bool = false
+    let has_name: bool = false
+    let has_ignore_java: bool = false
+    let wrote_override: bool = false
+    let wrote_jvm: bool = false
+    let flushed_missing: bool = false
+    let cur_general: bool = !has_general_section
+
+    let wi: u64 = 0u64
+    while wi < lines.len() {
+        let line: str = lines[wi].clone()
+        let trimmed: str = line.trim().clone()
+        wi += 1u64
+        if trimmed.len() >= 2u64 && trimmed.byte(0u64) == '[' && trimmed.byte(trimmed.len() - 1u64) == ']' {
+            let next_general: bool = trimmed == "[General]"
+            if cur_general && !next_general && !flushed_missing {
+                prism_push_missing_cfg_keys(
+                    mut out, mc_ver, inst_name,
+                    has_inst_type, has_name, has_ignore_java,
+                    wrote_override, wrote_jvm, jvm_line,
+                )
+                flushed_missing = true
+            }
+            cur_general = next_general
+            out.push_str(line)
+            out.push_byte('\n')
+            continue
+        }
+        if !cur_general || trimmed.len() == 0u64 || trimmed.byte(0u64) == '#' || trimmed.byte(0u64) == ';' {
+            out.push_str(line)
+            out.push_byte('\n')
+            continue
+        }
+        let eq: u64 = try {
+            trimmed.find("=")?
+        } catch {
+            std.NotFound { .. } => {
+                out.push_str(line)
+                out.push_byte('\n')
+                continue
+            },
+        }
+        let key: str = trimmed[0u64..eq].trim().clone()
+        if key == "InstanceType" {
+            has_inst_type = true
+            out.push_str(line)
+            out.push_byte('\n')
+        } else if key == "name" {
+            has_name = true
+            out.push_str(line)
+            out.push_byte('\n')
+        } else if key == "IgnoreJavaCompatibility" {
+            has_ignore_java = true
+            out.push_str(line)
+            out.push_byte('\n')
+        } else if key == "OverrideJavaArgs" {
+            if !wrote_override {
+                out.push_str("OverrideJavaArgs=true\n")
+                wrote_override = true
+            }
+        } else if key == "JvmArgs" {
+            if !wrote_jvm {
+                out.push_str(jvm_line)
+                out.push_byte('\n')
+                wrote_jvm = true
+            }
+        } else {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    if !flushed_missing {
+        prism_push_missing_cfg_keys(
+            mut out, mc_ver, inst_name,
+            has_inst_type, has_name, has_ignore_java,
+            wrote_override, wrote_jvm, jvm_line,
+        )
+    }
+    MergedPrismCfg { text: bytes_to_str_lossy(out), jvm_args: move merged }
 }
 
 priv fn prism_instance_cfg(
@@ -1187,17 +1846,8 @@ priv fn prism_instance_cfg(
     bytes_to_str_lossy(b)
 }
 
-/// Builds the PrismLauncher custom component patch JSON (`patches/com.marrow.agent.json`,
-/// or `patches/com.marrow.host17.json` for standalone Minecraft `1.7.10`) including optional
-/// `-Dmarrow.clot=` and `-Dmarrow.gamedir=` properties.
-pub fn gen_prism_patch_json_with_opts(
-    mc_ver: str,
-    agent_jar: str,
-    dll_path: str,
-    clot_path: str,
-    game_dir: str,
-) -> str {
-    let uid: str = prism_patch_uid(mc_ver)
+priv fn gen_prism_patch_json_full(spec: PrismLaunchSpec) -> str {
+    let uid: str = prism_patch_uid(spec.mc_ver)
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\n")
     b.push_str("    \"formatVersion\": 1,\n")
@@ -1211,13 +1861,13 @@ pub fn gen_prism_patch_json_with_opts(
     b.push_str("    \"requires\": [\n")
     b.push_str("        {\n")
     b.push_str("            \"equals\": ")
-    json_push_str(mut b, mc_ver)
+    json_push_str(mut b, spec.mc_ver)
     b.push_str(",\n")
     b.push_str("            \"uid\": \"net.minecraft\"\n")
     b.push_str("        }\n")
     b.push_str("    ],\n")
     b.push_str("    \"+jvmArgs\": [\n")
-    let jvm_args: Vec<str> = prism_jvm_args(mc_ver, agent_jar, dll_path, clot_path, game_dir)
+    let jvm_args: Vec<str> = prism_jvm_args_full(spec)
     let ai: u64 = 0u64
     while ai < jvm_args.len() {
         if ai > 0u64 {
@@ -1229,6 +1879,130 @@ pub fn gen_prism_patch_json_with_opts(
     }
     b.push_str("\n    ]\n")
     b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
+/// Builds the PrismLauncher custom component patch JSON (`patches/com.marrow.agent.json`,
+/// or `patches/com.marrow.host17.json` for standalone Minecraft `1.7.10`) including optional
+/// `-Dmarrow.clot=` and `-Dmarrow.gamedir=` properties.
+pub fn gen_prism_patch_json_with_opts(
+    mc_ver: str,
+    agent_jar: str,
+    dll_path: str,
+    clot_path: str,
+    game_dir: str,
+) -> str {
+    gen_prism_patch_json_full(PrismLaunchSpec {
+        mc_ver: mc_ver.clone(),
+        agent_jar: agent_jar.clone(),
+        dll_path: dll_path.clone(),
+        clot_path: clot_path.clone(),
+        mvmap_path: "",
+        game_dir: game_dir.clone(),
+    })
+}
+
+priv fn prism_classify_loader_component(uid: str, cached_name: str) -> Option<str> {
+    let low_u: str = prim.ascii_to_lower(uid)
+    let low_n: str = prim.ascii_to_lower(cached_name)
+    if low_u.starts_with("com.marrow.") || low_u == "net.minecraft" || low_u == "org.lwjgl" || low_u == "org.lwjgl3" {
+        return .None
+    }
+    let tag: str = if uid.len() > 0u64 { uid.clone() } else { cached_name.clone() }
+    if low_u == "net.neoforged" || low_u.starts_with("net.neoforged.") || low_u.contains("neoforge") || low_n.contains("neoforge") {
+        .Some("NeoForge (${tag})")
+    } else if low_u == "net.minecraftforge" || low_u.starts_with("net.minecraftforge.") || low_u.contains("minecraftforge") || low_u == "forge" || low_n == "forge" || low_n.contains("minecraftforge") || low_n.contains("minecraft forge") {
+        .Some("Forge (${tag})")
+    } else if low_u == "net.fabricmc.fabric-loader" || low_u.starts_with("net.fabricmc.") || low_u.contains("fabric-loader") || low_n == "fabric" || low_n.contains("fabric loader") {
+        .Some("Fabric (${tag})")
+    } else if low_u == "org.quiltmc.quilt-loader" || low_u.starts_with("org.quiltmc.") || low_u.contains("quilt-loader") || low_n == "quilt" || low_n.contains("quilt loader") {
+        .Some("Quilt (${tag})")
+    } else if low_u.contains("lwjgl3ify") || low_n.contains("lwjgl3ify") {
+        .Some("LWJGL3ify (${tag})")
+    } else {
+        .None
+    }
+}
+
+priv fn find_third_party_loader_in_mmc_pack(raw: str) -> Option<str> {
+    if raw.trim().len() == 0u64 {
+        return .None
+    }
+    let bytes: [u8] = raw
+    let parsed_ok: bool = false
+    let found: Option<str> = .None
+    let _ = try {
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let comps: std.json.Cursor = root.field("components")?
+        if comps.kind()? == .Array {
+            parsed_ok = true
+            let it: std.json.Cursor = comps
+            while true {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => {
+                        let uid: str = match el.opt_field("uid")? {
+                            .Some(uf) => if uf.kind()? == .Str { uf.as_str()? } else { "" },
+                            .None => "",
+                        }
+                        let cname: str = match el.opt_field("cachedName")? {
+                            .Some(cf) => if cf.kind()? == .Str { cf.as_str()? } else { "" },
+                            .None => "",
+                        }
+                        match prism_classify_loader_component(uid, cname) {
+                            .Some(desc) => {
+                                found = .Some(move desc)
+                                break
+                            },
+                            .None => (),
+                        }
+                    },
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if found is .Some(_) {
+        return found
+    }
+    if !parsed_ok {
+        if contains_ci(bytes, "neoforged") { return .Some("NeoForge") }
+        if contains_ci(bytes, "minecraftforge") { return .Some("Forge") }
+        if contains_ci(bytes, "fabricmc") { return .Some("Fabric") }
+        if contains_ci(bytes, "quiltmc") { return .Some("Quilt") }
+        if contains_ci(bytes, "lwjgl3ify") { return .Some("LWJGL3ify") }
+    }
+    .None
+}
+
+priv fn format_prism_install_json(rep: PrismInstallReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"instance\":")
+    json_push_str(mut b, rep.instance)
+    b.push_str(",\"mc\":")
+    json_push_str(mut b, rep.mc)
+    b.push_str(",\"game_dir\":")
+    json_push_str(mut b, rep.game_dir)
+    b.push_str(",\"agent_jar\":")
+    json_push_str(mut b, rep.agent_jar)
+    b.push_str(",\"runtime_lib\":")
+    json_push_str(mut b, rep.runtime_lib)
+    b.push_str(",\"pack_clot\":")
+    json_push_str(mut b, rep.pack_clot)
+    b.push_str(",\"shaderpacks_copied\":")
+    b.push_str(fmt_u64(rep.shaderpacks_copied))
+    b.push_str(",\"jvm_args\":[")
+    let i: u64 = 0u64
+    while i < rep.jvm_args.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        json_push_str(mut b, rep.jvm_args[i])
+        i += 1u64
+    }
+    b.push_str("]}")
     bytes_to_str_lossy(b)
 }
 
@@ -1448,11 +2222,17 @@ priv fn is_safe_instance_name(name: str) -> bool {
 }
 
 priv fn prism_default_game_subdir(inst_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    if fs_is_dir(pjoin_os(inst_dir, ".minecraft")) {
+    if is_win() || is_macos() {
+        if fs_is_dir(pjoin_os(inst_dir, "minecraft")) {
+            "minecraft"
+        } else if fs_is_dir(pjoin_os(inst_dir, ".minecraft")) {
+            ".minecraft"
+        } else {
+            "minecraft"
+        }
+    } else if fs_is_dir(pjoin_os(inst_dir, ".minecraft")) {
         ".minecraft"
     } else if fs_is_dir(pjoin_os(inst_dir, "minecraft")) {
-        "minecraft"
-    } else if is_win() || is_macos() {
         "minecraft"
     } else {
         ".minecraft"
@@ -1463,12 +2243,20 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let use_prism: bool = false
     let mc_ver: str = ""
     let prism_dir: str = ""
+    let has_prism_dir: bool = false
     let inst_name: str = ""
     let agent_jar: str = ""
+    let bridge_jar: str = ""
     let legacy_agent: bool = false
     let dll_path: str = ""
+    let mvmap_arg: str = ""
+    let pack_src: str = ""
     let clot_path: str = ""
+    let shaderpacks_dir: str = ""
     let game_dir: str = ""
+    let has_game_dir: bool = false
+    let force: bool = false
+    let json_out: bool = false
     let dry_run: bool = false
 
     let i: u64 = 1u64
@@ -1497,20 +2285,58 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
                 return 2u8
             }
             mc_ver = move v
-        } else if a == "--prism-dir" && i + 1u64 < args.len() {
+        } else if a == "--prism-dir" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --prism-dir")
+                return 2u8
+            }
             i += 1u64
             prism_dir = args[i].clone()
-        } else if a == "--name" && i + 1u64 < args.len() {
+            has_prism_dir = true
+        } else if a == "--name" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --name")
+                return 2u8
+            }
             i += 1u64
             inst_name = args[i].clone()
-        } else if a == "--agent-jar" && i + 1u64 < args.len() {
+        } else if a == "--agent-jar" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --agent-jar")
+                return 2u8
+            }
             i += 1u64
             agent_jar = args[i].clone()
+        } else if a == "--bridge-jar" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --bridge-jar")
+                return 2u8
+            }
+            i += 1u64
+            bridge_jar = args[i].clone()
         } else if a == "--legacy-agent" {
             legacy_agent = true
-        } else if a == "--dll" && i + 1u64 < args.len() {
+        } else if a == "--dll" || a == "--runtime" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for ${a}")
+                return 2u8
+            }
             i += 1u64
             dll_path = args[i].clone()
+        } else if a == "--mvmap" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --mvmap")
+                return 2u8
+            }
+            i += 1u64
+            mvmap_arg = args[i].clone()
+        } else if a == "--pack" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --pack")
+                return 2u8
+            }
+            i += 1u64
+            pack_src = args[i].clone()
         } else if a == "--clot" {
             if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
                 err_line("error: missing value for --clot")
@@ -1518,6 +2344,13 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             }
             i += 1u64
             clot_path = args[i].clone()
+        } else if a == "--shaderpacks" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --shaderpacks")
+                return 2u8
+            }
+            i += 1u64
+            shaderpacks_dir = args[i].clone()
         } else if a == "--gamedir" || a == "--game-dir" {
             if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
                 err_line("error: missing value for ${a}")
@@ -1525,6 +2358,11 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             }
             i += 1u64
             game_dir = args[i].clone()
+            has_game_dir = true
+        } else if a == "--force" {
+            force = true
+        } else if a == "--json" {
+            json_out = true
         } else if a == "--dry-run" {
             dry_run = true
         } else {
@@ -1534,12 +2372,60 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         i += 1u64
     }
     if !use_prism || (!launcher.is_mc_1_7_10(mc_ver) && mc_ver != "1.21.1" && mc_ver != "26.1.2") {
-        err_line("usage: marrow install --prism <1.7.10|1.21.1|26.1.2> [--mc <ver>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--legacy-agent] [--dll <path>] [--clot <path>] [--gamedir <dir>] [--dry-run]")
+        err_line("usage: marrow install --prism <1.7.10|1.21.1|26.1.2> [--mc <ver>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--legacy-agent] [--dll <path>] [--mvmap <path>] [--pack <path.clot>] [--clot <path>] [--shaderpacks <dir>] [--gamedir <dir>] [--force] [--json] [--dry-run]")
         err_line("note: attaches directly to unmodified vanilla Minecraft (standalone host, zero third-party loaders)")
         return 2u8
     }
-    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) || !is_safe_cfg_value(clot_path) || !is_safe_cfg_value(game_dir) {
-        err_line("error: --agent-jar, --dll, --clot, and --gamedir cannot contain NUL or newline characters")
+    if pack_src.len() > 0u64 && clot_path.len() > 0u64 {
+        err_line("error: specify either --pack or --clot, not both")
+        return 2u8
+    }
+    if !is_safe_cfg_value(agent_jar)
+        || !is_safe_cfg_value(bridge_jar)
+        || !is_safe_cfg_value(dll_path)
+        || !is_safe_cfg_value(mvmap_arg)
+        || !is_safe_cfg_value(pack_src)
+        || !is_safe_cfg_value(clot_path)
+        || !is_safe_cfg_value(shaderpacks_dir)
+        || !is_safe_cfg_value(game_dir)
+    {
+        err_line("error: install path arguments cannot contain NUL or newline characters")
+        return 2u8
+    }
+    if has_prism_dir && !is_safe_cli_dir_path(prism_dir) {
+        err_line("error: unsafe --prism-dir path '${prism_dir}'")
+        return 2u8
+    }
+    if agent_jar.len() > 0u64 && !is_safe_cli_file_path(agent_jar) {
+        err_line("error: unsafe --agent-jar path '${agent_jar}'")
+        return 2u8
+    }
+    if bridge_jar.len() > 0u64 && !is_safe_cli_file_path(bridge_jar) {
+        err_line("error: unsafe --bridge-jar path '${bridge_jar}'")
+        return 2u8
+    }
+    if dll_path.len() > 0u64 && !is_safe_cli_file_path(dll_path) {
+        err_line("error: unsafe --dll path '${dll_path}'")
+        return 2u8
+    }
+    if mvmap_arg.len() > 0u64 && !is_safe_cli_file_path(mvmap_arg) {
+        err_line("error: unsafe --mvmap path '${mvmap_arg}'")
+        return 2u8
+    }
+    if pack_src.len() > 0u64 && !is_safe_cli_file_path(pack_src) {
+        err_line("error: unsafe --pack path '${pack_src}'")
+        return 2u8
+    }
+    if clot_path.len() > 0u64 && !prism_is_safe_clot_list(clot_path) {
+        err_line("error: unsafe --clot path '${clot_path}'")
+        return 2u8
+    }
+    if shaderpacks_dir.len() > 0u64 && !is_safe_cli_dir_path(shaderpacks_dir) {
+        err_line("error: unsafe --shaderpacks path '${shaderpacks_dir}'")
+        return 2u8
+    }
+    if has_game_dir && !is_safe_cli_dir_path(game_dir) {
+        err_line("error: unsafe --gamedir path '${game_dir}'")
         return 2u8
     }
     if prism_dir.len() == 0u64 {
@@ -1548,54 +2434,205 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     if inst_name.len() == 0u64 {
         inst_name = "Marrow ${mc_ver}"
     }
-    if !is_safe_instance_name(inst_name) {
+    if !is_safe_instance_name(inst_name) || is_windows_reserved_device_name(inst_name) {
         err_line("error: invalid instance name '${inst_name}'")
         return 2u8
     }
     let inst_dir: str = pjoin_os(pjoin_os(prism_dir, "instances"), inst_name)
-    agent_jar = match resolve_and_stage_prism_agent_jar(mc_ver, agent_jar, legacy_agent, inst_dir, dry_run) {
+    let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
+    let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
+    let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
+
+    let existing_pack: str = fs_read_text(pack_path) ?? ""
+    match find_third_party_loader_in_mmc_pack(existing_pack) {
+        .Some(loader_desc) => {
+            if !force {
+                err_line("error: refusing to install into ${inst_dir}: mmc-pack.json contains third-party loader ${loader_desc}")
+                err_line("Marrow runs on unmodified vanilla Minecraft only. Create a fresh vanilla instance, or pass --force to override.")
+                return 1u8
+            }
+            err_line("warning: ${inst_dir} mmc-pack.json contains third-party loader ${loader_desc}; Marrow runs on unmodified vanilla Minecraft only (continuing because --force was passed)")
+        },
+        .None => (),
+    }
+
+    if bridge_jar.len() > 0u64 && (!fs_exists(bridge_jar) || fs_is_dir(bridge_jar)) {
+        err_line("error: bridge JAR not found: ${bridge_jar}")
+        return 1u8
+    }
+    if mvmap_arg.len() > 0u64 && (!fs_exists(mvmap_arg) || fs_is_dir(mvmap_arg)) {
+        err_line("error: mvmap file not found: ${mvmap_arg}")
+        return 1u8
+    }
+    if shaderpacks_dir.len() > 0u64 && !fs_is_dir(shaderpacks_dir) {
+        err_line("error: shaderpacks directory not found: ${shaderpacks_dir}")
+        return 1u8
+    }
+
+    let verified_pack_bytes: Vec<u8> = Vec.new<u8>()
+    if pack_src.len() > 0u64 {
+        if !fs_exists(pack_src) || fs_is_dir(pack_src) {
+            err_line("error: pack file not found: ${pack_src}")
+            return 1u8
+        }
+        let raw_pack: Vec<u8> = match fs_read_bytes(pack_src) {
+            .Some(v) => move v,
+            .None => {
+                err_line("error: failed to read pack file ${pack_src}")
+                return 1u8
+            },
+        }
+        match pack.verify_header(raw_pack.view_of()) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                err_line("error: invalid .clot pack ${pack_src}: ${format_clot_err(error)}")
+                return 1u8
+            },
+        }
+        verified_pack_bytes = move raw_pack
+    }
+
+    let resolved_game_dir: str = if has_game_dir {
+        prism_to_abs_path(game_dir)
+    } else {
+        prism_to_abs_path(pjoin_os(inst_dir, prism_default_game_subdir(inst_dir)))
+    }
+    let marrow_dir: str = pjoin_os(resolved_game_dir, "marrow")
+    if !dry_run && !fs_mkdir_all(marrow_dir) {
+        err_line("error: failed to create ${marrow_dir}")
+        return 1u8
+    }
+
+    let staged_agent: StagedAgent = match resolve_and_stage_prism_agent_jar(
+        mc_ver, agent_jar, legacy_agent, inst_dir, marrow_dir, dry_run,
+    ) {
         .Ok { value } => move value,
         .Err { error } => {
             err_line("error: ${error}")
             return 1u8
         },
     }
-    if dll_path.len() > 0u64 && !prism_is_abs_path(dll_path) {
-        dll_path = prism_to_abs_path(dll_path)
+    agent_jar = staged_agent.path.clone()
+    let agent_src_dir: str = staged_agent.src_dir.clone()
+
+    match stage_prism_bridge_jar(mc_ver, bridge_jar, legacy_agent, agent_src_dir, inst_dir, marrow_dir, dry_run) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
     }
-    if clot_path.len() > 0u64 && !clot_path.contains(";") && (is_win() || !clot_path.contains(":")) && !prism_is_abs_path(clot_path) {
-        clot_path = prism_to_abs_path(clot_path)
+
+    dll_path = match resolve_and_stage_prism_runtime_lib(dll_path, agent_src_dir, marrow_dir, dry_run) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
     }
-    if game_dir.len() == 0u64 && launcher.is_mc_1_7_10(mc_ver) {
-        game_dir = prism_to_abs_path(pjoin_os(inst_dir, prism_default_game_subdir(inst_dir)))
-    } else if game_dir.len() > 0u64 && !prism_is_abs_path(game_dir) {
-        game_dir = prism_to_abs_path(game_dir)
+
+    let stage_ctx: PrismStageCtx = PrismStageCtx {
+        inst_dir: inst_dir.clone(),
+        marrow_dir: marrow_dir.clone(),
+        agent_src_dir: agent_src_dir.clone(),
     }
-    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) || !is_safe_cfg_value(clot_path) || !is_safe_cfg_value(game_dir) {
+    let mvmap_path: str = match resolve_and_stage_prism_mvmap(mc_ver, mvmap_arg, stage_ctx, dry_run) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+
+    let default_pack_dst: str = pjoin_os(marrow_dir, "pack.clot")
+    if pack_src.len() > 0u64 {
+        let src_abs: str = prism_to_abs_path(pack_src)
+        let dst_abs: str = prism_to_abs_path(default_pack_dst)
+        if !dry_run && src_abs != dst_abs {
+            if !fs_write_bytes(default_pack_dst, verified_pack_bytes.view_of()) {
+                err_line("error: failed to copy pack to ${default_pack_dst}")
+                return 1u8
+            }
+        }
+        clot_path = prism_to_abs_path(default_pack_dst)
+    } else if clot_path.len() > 0u64 {
+        if !clot_path.contains(";") && (is_win() || !clot_path.contains(":")) && !prism_is_abs_path(clot_path) {
+            clot_path = prism_to_abs_path(clot_path)
+        }
+    } else if fs_exists(default_pack_dst) && !fs_is_dir(default_pack_dst) {
+        clot_path = prism_to_abs_path(default_pack_dst)
+    }
+
+    let shaderpacks_copied: u64 = 0u64
+    if shaderpacks_dir.len() > 0u64 {
+        shaderpacks_copied = match copy_prism_shaderpacks(shaderpacks_dir, resolved_game_dir, force, dry_run) {
+            .Ok { value } => value,
+            .Err { error } => {
+                err_line("error: ${error}")
+                return 1u8
+            },
+        }
+    }
+
+    if !is_safe_cfg_value(agent_jar)
+        || !is_safe_cfg_value(dll_path)
+        || !is_safe_cfg_value(clot_path)
+        || !is_safe_cfg_value(mvmap_path)
+        || !is_safe_cfg_value(resolved_game_dir)
+    {
         err_line("error: resolved install path contains invalid characters")
         return 2u8
     }
-    let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
-    let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
-    let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
 
-    let patch_json: str = gen_prism_patch_json_with_opts(mc_ver, agent_jar, dll_path, clot_path, game_dir)
-    let existing_pack: str = match fs_read_text(pack_path) {
-        .Some(t) => t,
-        .None => "",
+    let patch_json: str = if mvmap_path.len() == 0u64 {
+        gen_prism_patch_json_with_opts(mc_ver, agent_jar, dll_path, clot_path, resolved_game_dir)
+    } else {
+        gen_prism_patch_json_full(PrismLaunchSpec {
+            mc_ver: mc_ver.clone(),
+            agent_jar: agent_jar.clone(),
+            dll_path: dll_path.clone(),
+            clot_path: clot_path.clone(),
+            mvmap_path: mvmap_path.clone(),
+            game_dir: resolved_game_dir.clone(),
+        })
     }
     let new_pack_json: str = merge_mmc_pack_json(existing_pack, mc_ver)
-    let cfg_text: str = prism_instance_cfg(mc_ver, inst_name, agent_jar, dll_path, clot_path, game_dir)
+    let existing_cfg: str = fs_read_text(cfg_path) ?? ""
+    let cfg_spec: PrismLaunchSpec = PrismLaunchSpec {
+        mc_ver: mc_ver.clone(),
+        agent_jar: prism_fwd_slashes(agent_jar),
+        dll_path: prism_fwd_slashes(dll_path),
+        clot_path: prism_fwd_slashes(clot_path),
+        mvmap_path: prism_fwd_slashes(mvmap_path),
+        game_dir: prism_fwd_slashes(resolved_game_dir),
+    }
+    let managed_cfg_args: Vec<str> = prism_jvm_args_full(cfg_spec)
+    let merged_cfg: MergedPrismCfg = prism_merge_instance_cfg(
+        existing_cfg, inst_name, cfg_spec, managed_cfg_args,
+    )
+
+    let report: PrismInstallReport = PrismInstallReport {
+        instance: prism_to_abs_path(inst_dir),
+        mc: mc_ver.clone(),
+        game_dir: resolved_game_dir.clone(),
+        agent_jar: agent_jar.clone(),
+        runtime_lib: dll_path.clone(),
+        pack_clot: clot_path.clone(),
+        shaderpacks_copied: shaderpacks_copied,
+        jvm_args: merged_cfg.jvm_args,
+    }
 
     if dry_run {
-        out_line("[dry-run] instance: ${inst_dir}")
-        out_line("[dry-run] write ${patch_path}:")
-        out_str(patch_json)
-        out_line("[dry-run] write ${pack_path}:")
-        out_str(new_pack_json)
-        if !fs_exists(cfg_path) {
-            out_line("[dry-run] create ${cfg_path}:")
-            out_str(cfg_text)
+        if json_out {
+            out_line(format_prism_install_json(report))
+        } else {
+            out_line("[dry-run] instance: ${inst_dir}")
+            out_line("[dry-run] write ${patch_path}:")
+            out_str(patch_json)
+            out_line("[dry-run] write ${pack_path}:")
+            out_str(new_pack_json)
+            out_line("[dry-run] write ${cfg_path}:")
+            out_str(merged_cfg.text)
         }
         return 0u8
     }
@@ -1608,16 +2645,18 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         err_line("error: failed to write ${pack_path}")
         return 1u8
     }
-    if !fs_exists(cfg_path) {
-        if !fs_write_text(cfg_path, cfg_text) {
-            err_line("error: failed to write ${cfg_path}")
-            return 1u8
-        }
+    if !fs_write_text(cfg_path, merged_cfg.text) {
+        err_line("error: failed to write ${cfg_path}")
+        return 1u8
     }
-    out_line("installed Marrow agent patch for MC ${mc_ver} into ${inst_dir}")
-    out_line("  patch: ${patch_path}")
-    out_line("  pack:  ${pack_path}")
-    out_line("  cfg:   ${cfg_path}")
+    if json_out {
+        out_line(format_prism_install_json(report))
+    } else {
+        out_line("installed Marrow agent patch for MC ${mc_ver} into ${inst_dir}")
+        out_line("  patch: ${patch_path}")
+        out_line("  pack:  ${pack_path}")
+        out_line("  cfg:   ${cfg_path}")
+    }
     0u8
 }
 
@@ -2064,9 +3103,16 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
         assert rc == 0u8
 
         let inst_dir: str = pjoin_os(pjoin_os(prism_root, "instances"), "Marrow 1.21.1 Test")
-        let copied_jar: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), "marrow-agent.jar")
+        let game_sub: str = prism_default_game_subdir(inst_dir)
+        let marrow_dir: str = pjoin_os(pjoin_os(inst_dir, game_sub), "marrow")
+        let copied_jar: str = pjoin_os(marrow_dir, "marrow-agent.jar")
+        let copied_lib_jar: str = pjoin_os(pjoin_os(pjoin_os(inst_dir, "libraries"), "com.marrow"), "marrow-agent.jar")
+        let copied_dll: str = pjoin_os(marrow_dir, "marrow.dll")
         assert fs_exists(copied_jar)
+        assert fs_exists(copied_lib_jar)
+        assert fs_exists(copied_dll)
         assert match fs_read_text(copied_jar) { .Some(t) => t == "PK-dummy-agent-jar", .None => false }
+        assert match fs_read_text(copied_dll) { .Some(t) => t == "MZ-dummy-dll", .None => false }
 
         let pack_disk: str = match fs_read_text(pjoin_os(inst_dir, "mmc-pack.json")) { .Some(t) => t, .None => "" }
         assert is_valid_json_text(pack_disk)
@@ -2089,6 +3135,11 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
         let cfg_disk: str = match fs_read_text(pjoin_os(inst_dir, "instance.cfg")) { .Some(t) => t, .None => "" }
         assert cfg_disk.contains("InstanceType=OneSix\n")
         assert cfg_disk.contains("name=Marrow 1.21.1 Test\n")
+        assert cfg_disk.contains("OverrideJavaArgs=true\n")
+        assert cfg_disk.contains("--enable-native-access=ALL-UNNAMED")
+        assert cfg_disk.contains("-javaagent:")
+        assert cfg_disk.contains("-Dmarrow.dll=")
+        assert cfg_disk.contains("-Dmarrow.mc=1.21.1")
     }
 }
 
@@ -2277,6 +3328,369 @@ test "cli_install_prism_defaults_to_core_jar_and_legacy_flag" {
             ]) == 0u8
             let cust26: str = pjoin_os(pjoin_os(prism_root, "instances"), "Cust26")
             assert fs_exists(pjoin_os(pjoin_os(pjoin_os(cust26, "libraries"), "com.marrow"), "custom-agent.jar"))
+            assert fs_exists(pjoin_os(pjoin_os(pjoin_os(cust26, prism_default_game_subdir(cust26)), "marrow"), "custom-agent.jar"))
+        }
+    }
+}
+
+priv layer InstallCaptureStdio(
+    out_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    err_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(out_buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(err_buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn eprintln(s: str) {
+        std.sync.Shared.with_mutex(err_buf) { mut b =>
+            b.push_str(s)
+            b.push_byte('\n')
+        }
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn install_capture_take(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>) -> str {
+    std.sync.Shared.with_mutex(buf) { mut b =>
+        let s: str = bytes_to_str_lossy(b)
+        b.clear()
+        s
+    }
+}
+
+priv fn assert_prism_layout_idempotent(
+    prism_root: str,
+    src_agent: str,
+    mc: str,
+    sub: str,
+    slot: u64,
+    out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let lib_name: str = prism_runtime_lib_name()
+    let name: str = "Inst ${mc} ${slot}"
+    let inst_dir: str = pjoin_os(pjoin_os(prism_root, "instances"), name)
+    let gdir: str = pjoin_os(inst_dir, sub)
+    assert fs_mkdir_all(gdir)
+    let seed_cfg: str = "InstanceType=OneSix\nname=${name}\nMaxMemAlloc=4096\niconKey=flame\nJvmArgs=\"-Xmx4G -XX:+UseG1GC -javaagent:old/marrow-agent17.jar -Dmarrow.runtime=old.dll -Dmarrow.mc=1.0.0 -Dmarrow.headless=true\"\n\n[Custom]\nkeep=yes\n"
+    let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
+    assert fs_write_text(cfg_path, seed_cfg)
+
+    let _ = install_capture_take(out_cap)
+    let _ = install_capture_take(err_cap)
+    assert cmd_install([
+        "install", "--prism", mc.clone(),
+        "--prism-dir", prism_root.clone(),
+        "--name", name.clone(),
+        "--agent-jar", src_agent.clone(),
+        "--json",
+    ]) == 0u8
+    let js1: str = install_capture_take(out_cap)
+    assert is_valid_json_text(js1)
+    assert js1.contains("\"instance\":")
+    assert js1.contains("\"mc\":\"${mc}\"")
+    assert js1.contains("\"game_dir\":")
+    assert js1.contains("\"agent_jar\":")
+    assert js1.contains("\"runtime_lib\":")
+    assert js1.contains("\"pack_clot\":\"\"")
+    assert js1.contains("\"shaderpacks_copied\":0")
+    assert js1.contains("\"jvm_args\":[")
+
+    let mdir: str = pjoin_os(gdir, "marrow")
+    assert (fs_read_text(pjoin_os(mdir, "marrow-agent-core.jar")) ?? "") == "PK-core-agent"
+    assert (fs_read_text(pjoin_os(mdir, "marrow-bridge-core.jar")) ?? "") == "PK-core-bridge"
+    assert (fs_read_text(pjoin_os(mdir, lib_name)) ?? "") == "NATIVE-core-runtime"
+    assert (fs_read_text(pjoin_os(mdir, "${mc}.mvmap")) ?? "") == "MVMAP-stub-${mc}"
+
+    let cfg1: str = fs_read_text(cfg_path) ?? ""
+    assert cfg1.contains("MaxMemAlloc=4096\n")
+    assert cfg1.contains("iconKey=flame\n")
+    assert cfg1.contains("[Custom]\nkeep=yes\n")
+    assert cfg1.contains("OverrideJavaArgs=true\n")
+    assert cfg1.contains("-Xmx4G")
+    assert cfg1.contains("-XX:+UseG1GC")
+    assert cfg1.contains("-Dmarrow.headless=true")
+    assert !cfg1.contains("old/marrow-agent17.jar")
+    assert !cfg1.contains("-Dmarrow.runtime=old.dll")
+    assert !cfg1.contains("-Dmarrow.mc=1.0.0")
+    assert !cfg1.contains("-Xbootclasspath/a:")
+    assert std.text.count(cfg1, "-javaagent:") == 1u64
+    assert std.text.count(cfg1, "-Dmarrow.dll=") == 1u64
+    assert std.text.count(cfg1, "-Dmarrow.mc=") == 1u64
+    assert std.text.count(cfg1, "-Dmarrow.mvmap=") == 1u64
+    assert std.text.count(cfg1, "-Dmarrow.gamedir=") == 1u64
+    assert cfg1.contains("-Dmarrow.mc=${mc}")
+    if mc == "1.7.10" {
+        assert !cfg1.contains("--enable-native-access")
+    } else {
+        assert std.text.count(cfg1, "--enable-native-access=ALL-UNNAMED") == 1u64
+    }
+
+    assert cmd_install([
+        "install", "--prism", "--mc", mc.clone(),
+        "--prism-dir", prism_root.clone(),
+        "--name", name,
+        "--agent-jar", src_agent.clone(),
+        "--json",
+    ]) == 0u8
+    assert (fs_read_text(cfg_path) ?? "") == cfg1
+}
+
+priv fn assert_prism_loader_rejected(
+    prism_root: str,
+    luid: str,
+    slot: u64,
+    err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let lname: str = "Modded${slot}"
+    let linst: str = pjoin_os(pjoin_os(prism_root, "instances"), lname)
+    let mmc_path: str = pjoin_os(linst, "mmc-pack.json")
+    let mmc_raw: str = "{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"1.21.1\"},{\"uid\":\"${luid}\",\"version\":\"1.0.0\"}],\"formatVersion\":1}\n"
+    assert fs_write_text(mmc_path, mmc_raw)
+    let _ = install_capture_take(err_cap)
+    assert cmd_install([
+        "install", "--prism", "1.21.1",
+        "--prism-dir", prism_root.clone(),
+        "--name", lname,
+    ]) == 1u8
+    let lerr: str = install_capture_take(err_cap)
+    assert lerr.contains("unmodified vanilla")
+    assert lerr.contains("--force")
+    assert !fs_exists(pjoin_os(linst, "instance.cfg"))
+    assert (fs_read_text(mmc_path) ?? "") == mmc_raw
+}
+
+test "cli_install_prism_idempotent_layouts_pack_shaders_loaders_and_traversal" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-install-w6-clip-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let prism_root: str = pjoin(base, "prism")
+        let fake_la: str = pjoin(base, "la")
+        let fake_home: str = pjoin(base, "home")
+        let src_dir: str = pjoin(base, "dist-src")
+        let src_agent: str = pjoin(src_dir, "marrow-agent-core.jar")
+        let src_bridge: str = pjoin(src_dir, "marrow-bridge-core.jar")
+        let lib_name: str = prism_runtime_lib_name()
+        let src_lib: str = pjoin(src_dir, lib_name)
+        assert fs_write_text(src_agent, "PK-core-agent")
+        assert fs_write_text(src_bridge, "PK-core-bridge")
+        assert fs_write_text(src_lib, "NATIVE-core-runtime")
+
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move out_cap)
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move err_cap)
+
+        provide {
+            ParityTestEnv(fake_la.clone(), fake_home.clone(), ""),
+            InstallCaptureStdio(out_cap, err_cap),
+        } {
+            // (a) Idempotent install across minecraft/ and .minecraft/ layouts for 1.7.10, 1.21.1, 26.1.2.
+            let versions: Vec<str> = ["1.7.10", "1.21.1", "26.1.2"]
+            let layouts: Vec<str> = ["minecraft", ".minecraft"]
+            let vi: u64 = 0u64
+            while vi < versions.len() {
+                let mc: str = versions[vi].clone()
+                assert fs_write_text(pjoin(src_dir, "${mc}.mvmap"), "MVMAP-stub-${mc}")
+                let li: u64 = 0u64
+                while li < layouts.len() {
+                    assert_prism_layout_idempotent(
+                        prism_root, src_agent, mc, layouts[li], li, out_cap, err_cap,
+                    )
+                    li += 1u64
+                }
+                vi += 1u64
+            }
+
+            // (b) --pack verifies header with pack.verify_header; --shaderpacks copies *.zip non-destructively.
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let valid_clot: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            assert pack.verify_header(valid_clot.view_of()).is_ok()
+            let good_pack: str = pjoin(base, "good.clot")
+            let bad_pack: str = pjoin(base, "bad.clot")
+            assert fs_write_bytes(good_pack, valid_clot.view_of())
+            assert fs_write_text(bad_pack, "NOT-A-CLOT")
+
+            let sp_src: str = pjoin(base, "shaders")
+            assert fs_write_text(pjoin(sp_src, "alpha.zip"), "ZIP-ALPHA")
+            assert fs_write_text(pjoin(sp_src, "beta.ZIP"), "ZIP-BETA-NEW")
+            assert fs_write_text(pjoin(sp_src, "readme.txt"), "ignore-me")
+            assert fs_mkdir_all(pjoin(sp_src, "folder.zip"))
+
+            let ps_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "PackShaders")
+            let ps_gdir: str = pjoin_os(ps_inst, ".minecraft")
+            let existing_beta: str = pjoin_os(pjoin_os(ps_gdir, "shaderpacks"), "beta.ZIP")
+            assert fs_write_text(existing_beta, "ZIP-BETA-OLD")
+
+            // Invalid .clot is rejected without creating instance.cfg.
+            let _ = install_capture_take(err_cap)
+            assert cmd_install([
+                "install", "--prism", "26.1.2",
+                "--prism-dir", prism_root.clone(),
+                "--name", "PackShaders",
+                "--pack", bad_pack,
+            ]) == 1u8
+            let bad_err: str = install_capture_take(err_cap)
+            assert bad_err.contains("invalid .clot pack")
+            assert !fs_exists(pjoin_os(ps_inst, "instance.cfg"))
+
+            // Valid .clot + shaderpacks without --force preserves existing beta.ZIP and copies only alpha.zip.
+            let _ = install_capture_take(out_cap)
+            assert cmd_install([
+                "install", "--prism", "26.1.2",
+                "--prism-dir", prism_root.clone(),
+                "--name", "PackShaders",
+                "--agent-jar", src_agent.clone(),
+                "--pack", good_pack.clone(),
+                "--shaderpacks", sp_src.clone(),
+                "--json",
+            ]) == 0u8
+            let ps_js: str = install_capture_take(out_cap)
+            assert is_valid_json_text(ps_js)
+            assert ps_js.contains("\"shaderpacks_copied\":1")
+            assert ps_js.contains("pack.clot")
+            let staged_pack: str = pjoin_os(pjoin_os(ps_gdir, "marrow"), "pack.clot")
+            assert fs_exists(staged_pack)
+            assert (fs_read_text(pjoin_os(pjoin_os(ps_gdir, "shaderpacks"), "alpha.zip")) ?? "") == "ZIP-ALPHA"
+            assert (fs_read_text(existing_beta) ?? "") == "ZIP-BETA-OLD"
+            assert !fs_exists(pjoin_os(pjoin_os(ps_gdir, "shaderpacks"), "readme.txt"))
+            assert !fs_exists(pjoin_os(pjoin_os(ps_gdir, "shaderpacks"), "folder.zip"))
+
+            // With --force, existing beta.ZIP is overwritten and instance.cfg stays identical.
+            let ps_cfg1: str = fs_read_text(pjoin_os(ps_inst, "instance.cfg")) ?? ""
+            assert ps_cfg1.contains("-Dmarrow.clot=")
+            let _ = install_capture_take(out_cap)
+            assert cmd_install([
+                "install", "--prism", "26.1.2",
+                "--prism-dir", prism_root.clone(),
+                "--name", "PackShaders",
+                "--agent-jar", src_agent.clone(),
+                "--pack", good_pack,
+                "--shaderpacks", sp_src,
+                "--force",
+                "--json",
+            ]) == 0u8
+            let ps_js2: str = install_capture_take(out_cap)
+            assert ps_js2.contains("\"shaderpacks_copied\":2")
+            assert (fs_read_text(existing_beta) ?? "") == "ZIP-BETA-NEW"
+            assert (fs_read_text(pjoin_os(ps_inst, "instance.cfg")) ?? "") == ps_cfg1
+
+            // (c) Reject mmc-pack.json containing third-party loaders unless --force is passed.
+            let loader_uids: Vec<str> = [
+                "net.neoforged",
+                "net.fabricmc.fabric-loader",
+                "net.minecraftforge",
+                "org.quiltmc.quilt-loader",
+                "com.gtnewhorizons.lwjgl3ify",
+            ]
+            let ui: u64 = 0u64
+            while ui < loader_uids.len() {
+                assert_prism_loader_rejected(prism_root, loader_uids[ui], ui, err_cap)
+                ui += 1u64
+            }
+            // Passing --force warns and proceeds cleanly on NeoForge instance.
+            let _ = install_capture_take(err_cap)
+            assert cmd_install([
+                "install", "--prism", "1.21.1",
+                "--prism-dir", prism_root.clone(),
+                "--name", "Modded0",
+                "--force",
+            ]) == 0u8
+            let ferr: str = install_capture_take(err_cap)
+            assert ferr.contains("warning:") && ferr.contains("NeoForge")
+            assert fs_exists(pjoin_os(pjoin_os(pjoin_os(prism_root, "instances"), "Modded0"), "instance.cfg"))
+
+            // (d) Path-traversal rejection (..).
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", "${prism_root}/../escape", "--name", "Ok"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "../escape"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Ok", "--agent-jar", "${src_dir}/../evil.jar"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Ok", "--pack", "${base}/../evil.clot"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Ok", "--shaderpacks", "${base}/../evil"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Ok", "--gamedir", "${base}/../evil"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Ok", "--mvmap", "${base}/../evil.mvmap"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "CON"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Ok", "--pack", "a.clot", "--clot", "b.clot"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Ok", "--clot", "${base}/../evil.clot"]) == 2u8
+
+            // (e) --dry-run --json writes nothing, emits valid JSON, and auto-discovers core jars over legacy jars.
+            let auto_dir: str = pjoin_os(fake_la, "marrow")
+            assert fs_write_text(pjoin_os(auto_dir, "marrow-agent-core.jar"), "PK-auto-core")
+            assert fs_write_text(pjoin_os(auto_dir, "marrow-bridge-core.jar"), "PK-auto-bridge")
+            assert fs_write_text(pjoin_os(auto_dir, "marrow-agent.jar"), "PK-auto-legacy")
+            assert fs_write_text(pjoin_os(auto_dir, lib_name), "NATIVE-auto")
+            assert fs_write_text(pjoin_os(auto_dir, "1.21.1.mvmap"), "MVMAP-auto")
+            let dry_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "DryAuto")
+            let _ = install_capture_take(out_cap)
+            assert cmd_install([
+                "install", "--prism", "1.21.1",
+                "--prism-dir", prism_root.clone(),
+                "--name", "DryAuto",
+                "--dry-run",
+                "--json",
+            ]) == 0u8
+            let dry_js: str = install_capture_take(out_cap)
+            assert is_valid_json_text(dry_js)
+            assert dry_js.contains("marrow-agent-core.jar")
+            assert !dry_js.contains("marrow-agent.jar")
+            assert !fs_exists(dry_inst)
+
+            assert cmd_install([
+                "install", "--prism", "1.21.1",
+                "--prism-dir", prism_root.clone(),
+                "--name", "DryAuto",
+            ]) == 0u8
+            let dry_mdir: str = pjoin_os(pjoin_os(dry_inst, prism_default_game_subdir(dry_inst)), "marrow")
+            assert (fs_read_text(pjoin_os(dry_mdir, "marrow-agent-core.jar")) ?? "") == "PK-auto-core"
+            assert (fs_read_text(pjoin_os(dry_mdir, "marrow-bridge-core.jar")) ?? "") == "PK-auto-bridge"
+            assert !fs_exists(pjoin_os(dry_mdir, "marrow-agent.jar"))
+
+            // Re-running without --pack keeps the staged pack.clot wired in instance.cfg.
+            assert cmd_install([
+                "install", "--prism", "26.1.2",
+                "--prism-dir", prism_root.clone(),
+                "--name", "PackShaders",
+                "--agent-jar", src_agent.clone(),
+            ]) == 0u8
+            assert (fs_read_text(pjoin_os(ps_inst, "instance.cfg")) ?? "") == ps_cfg1
+
+            // (f) [Other] before [General] in instance.cfg updates [General] without duplicating keys.
+            let sec_spec: PrismLaunchSpec = PrismLaunchSpec {
+                mc_ver: "1.21.1",
+                agent_jar: "marrow/marrow-agent-core.jar",
+                dll_path: "",
+                clot_path: "",
+                mvmap_path: "",
+                game_dir: "",
+            }
+            let sec_merged: MergedPrismCfg = prism_merge_instance_cfg(
+                "[Other]\nfoo=1\n\n[General]\nInstanceType=OneSix\nname=Sec\nOverrideJavaArgs=false\n",
+                "Sec",
+                sec_spec,
+                ["--enable-native-access=ALL-UNNAMED", "-javaagent:marrow/marrow-agent-core.jar", "-Dmarrow.mc=1.21.1"],
+            )
+            assert sec_merged.text.starts_with("[Other]\nfoo=1\n\n[General]\n")
+            assert std.text.count(sec_merged.text, "InstanceType=") == 1u64
+            assert std.text.count(sec_merged.text, "OverrideJavaArgs=true") == 1u64
+            assert std.text.count(sec_merged.text, "JvmArgs=") == 1u64
         }
     }
 }

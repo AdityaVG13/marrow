@@ -294,17 +294,245 @@ pub fn list_bin_subtables(raw: [u8]) -> Vec<BinSubtableInfo> {
     out
 }
 
+/// Decoded section record counts and native payload size extracted from a `.clot` image.
+@derive(Copy, Eq)
+pub struct ClotSectionMetrics {
+    /// Indexed entries stored in `SECT_ASSET_VFS` (slot 4).
+    pub assets: u64
+    /// Compiled tags stored in `MTAG` (slot 10 or `SECT_BIN_TABLES` `MTAG` subtable).
+    pub mtag: u64
+    /// Compiled recipes stored in `MRC2` (`SECT_RECIPE_GRAPH`, slot 11).
+    pub mrcp2: u64
+    /// Compiled models plus blockstates stored in `MMDL` (`SECT_MODELS_PACK`, slot 12).
+    pub mmdl: u64
+    /// Translation entries (or locale count when all locales are empty) in `SECT_LOCALIZATION` (slot 13).
+    pub mloc2: u64
+    /// Total content definitions across all 16 tables in `MCNT` (slot 10 or `SECT_BIN_TABLES` `MCNT` subtable).
+    pub mcnt: u64
+    /// Byte length of the `BWIN` subtable in `SECT_BIN_TABLES`, or `BMOD` when `BWIN` is absent.
+    pub bwin_bytes: u64
+}
+
+priv fn empty_clot_metrics() -> ClotSectionMetrics {
+    ClotSectionMetrics {
+        assets: 0u64
+        mtag: 0u64
+        mrcp2: 0u64
+        mmdl: 0u64
+        mloc2: 0u64
+        mcnt: 0u64
+        bwin_bytes: 0u64
+    }
+}
+
+priv fn fuse_mcnt_total_records(raw: [u8]) -> u64 {
+    if raw.len() < 4u64 || std.bytes.load_u32_le(raw, 0u64) != content.CONTENT_MAGIC {
+        return 0u64
+    }
+    match content.ContentPackView.open(raw) {
+        .Ok { value } => {
+            let total: u64 = 0u64
+            let t: u64 = 0u64
+            while t < content.TABLE_COUNT {
+                total += value.count(t).to_u64()
+                t += 1u64
+            }
+            total
+        },
+        .Err { .. } => 0u64,
+    }
+}
+
+/// Inspects a verified or raw `.clot` image and returns decoded counts for `SECT_ASSET_VFS`,
+/// `MTAG`, `MRC2`, `MMDL`, `MLOC`/`MLC2`, `MCNT`, and the native `BWIN`/`BMOD` payload size.
+pub fn inspect_clot_metrics(raw: [u8]) -> ClotSectionMetrics {
+    let min_hdr: u64 = pack.HEADER_BYTES + pack.DIR_BYTES
+    if raw.len() < min_hdr {
+        return empty_clot_metrics()
+    }
+    if pack.verify_header(raw) is .Err { .. } {
+        return empty_clot_metrics()
+    }
+    let assets: u64 = pack.asset_count(raw).to_u64()
+    let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+    let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+
+    let mcnt: u64 = fuse_mcnt_total_records(s10)
+    if mcnt == 0u64 {
+        if lookup_bin_subtable(s5, content.CONTENT_MAGIC) is .Some((off, len)) {
+            mcnt = fuse_mcnt_total_records(s5[off..off + len])
+        }
+    }
+
+    let mtag: u64 = if datapack.verify_mtag(s10) {
+        datapack.mtag_tag_count(s10).to_u64()
+    } else if lookup_bin_subtable(s5, datapack.MTAG_MAGIC) is .Some((off, len)) {
+        let sub: [u8] = s5[off..off + len]
+        if datapack.verify_mtag(sub) { datapack.mtag_tag_count(sub).to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+
+    let mrcp2: u64 = if datapack.verify_mrcp2(s11) {
+        datapack.mrcp2_recipe_count(s11).to_u64()
+    } else if lookup_bin_subtable(s5, datapack.MRCP2_MAGIC) is .Some((off, len)) {
+        let sub: [u8] = s5[off..off + len]
+        if datapack.verify_mrcp2(sub) { datapack.mrcp2_recipe_count(sub).to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+
+    let mmdl: u64 = if datapack.verify_mmdl(s12) {
+        datapack.mmdl_model_count(s12).to_u64() + datapack.mmdl_blockstate_count(s12).to_u64()
+    } else if s12.len() >= 16u64
+        && std.bytes.load_u32_le(s12, 0u64) == datapack.MMDL_MAGIC
+        && std.bytes.load_u32_le(s12, 4u64) == datapack.MMDL_VERSION
+    {
+        std.bytes.load_u32_le(s12, 8u64).to_u64()
+    } else {
+        0u64
+    }
+
+    let mloc2: u64 = if datapack.verify_mloc2(s13) {
+        let lcnt: u16 = datapack.mloc2_locale_count(s13)
+        let sum: u64 = 0u64
+        let li: u16 = 0u16
+        while li < lcnt {
+            if datapack.mloc2_locale_slice_at(s13, li) is .Some(blob) {
+                sum += text.locale_count(blob).to_u64()
+            }
+            li += 1u16
+        }
+        if sum > 0u64 { sum } else { lcnt.to_u64() }
+    } else if text.verify_mloc2(s13) {
+        match text.Mloc2Reader.open(s13) {
+            .Some(rd) => {
+                let ec: u64 = rd.entry_count().to_u64()
+                if ec > 0u64 { ec } else { rd.locale_count().to_u64() }
+            },
+            .None => 0u64,
+        }
+    } else if text.verify_mloc(s13) {
+        text.locale_count(s13).to_u64()
+    } else {
+        0u64
+    }
+
+    let bwin_bytes: u64 = match lookup_bin_subtable(s5, FOURCC_BWIN) {
+        .Some((_, len)) => len,
+        .None => match lookup_bin_subtable(s5, FOURCC_BMOD) {
+            .Some((_, len)) => len,
+            .None => 0u64,
+        },
+    }
+
+    ClotSectionMetrics {
+        assets: assets
+        mtag: mtag
+        mrcp2: mrcp2
+        mmdl: mmdl
+        mloc2: mloc2
+        mcnt: mcnt
+        bwin_bytes: bwin_bytes
+    }
+}
+
+priv struct FuseExtraOptions {
+    /// Repeatable `--merge-clot <path>` inputs in precedence order (first wins).
+    pub merge_clots: Vec<str>
+    /// Repeatable `--assets-dir <dir>` inputs (merges `*.clot` plus optional `assets/` and `data/`).
+    pub assets_dirs: Vec<str>
+    /// Repeatable `--assets-from` / `--include-upstream <dir>` inputs holding upstream JAR/ZIP archives.
+    pub upstream_dirs: Vec<str>
+}
+
+priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
+    FuseExtraOptions {
+        merge_clots: Vec.new<str>()
+        assets_dirs: Vec.new<str>()
+        upstream_dirs: Vec.new<str>()
+    }
+}
+
+priv fn fuse_extra_opts_is_empty(extra: FuseExtraOptions) -> bool {
+    extra.merge_clots.len() == 0u64
+        && extra.assets_dirs.len() == 0u64
+        && extra.upstream_dirs.len() == 0u64
+}
+
+priv fn fuse_has_control_chars(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_fuse_extra_opts(extra: FuseExtraOptions) -> Result<(), str> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < extra.merge_clots.len() {
+        let p: str = extra.merge_clots[i]
+        if p.len() == 0u64 || fuse_has_control_chars(p) {
+            return .Err("invalid --merge-clot path")
+        }
+        if !fs_exists(p) || fs_is_dir(p) {
+            return .Err("--merge-clot file not found: ${p}")
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < extra.assets_dirs.len() {
+        let d: str = extra.assets_dirs[i]
+        if d.len() == 0u64 || fuse_has_control_chars(d) {
+            return .Err("invalid --assets-dir path")
+        }
+        if !fs_is_dir(d) {
+            return .Err("--assets-dir directory not found: ${d}")
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < extra.upstream_dirs.len() {
+        let d: str = extra.upstream_dirs[i]
+        if d.len() == 0u64 || fuse_has_control_chars(d) {
+            return .Err("invalid --assets-from path")
+        }
+        if !fs_is_dir(d) {
+            return .Err("upstream assets directory not found: ${d}")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
 priv struct FuseRunResult {
     /// Fused pack summary and encoded `.clot` image.
     pub summary: FusedPackSummary
     /// Number of embedded conventional `c:*` tag entries (`0` or `datapack.C_TAG_COUNT`).
     pub c_tag_count: u64
+    /// Number of external `.clot` images merged via `--merge-clot`, `--assets-dir`, or upstream import.
+    pub merged_clot_count: u64
+    /// Human-readable descriptions of upstream archives imported via `import.bcfg`.
+    pub upstream_imported: Vec<str>
+    /// Mod identifiers whose `import.bcfg` had no matching archive in `--assets-from`.
+    pub upstream_skipped: Vec<str>
 }
 
 priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
     FuseRunResult {
         summary: empty_fuse_err(msg)
         c_tag_count: 0u64
+        merged_clot_count: 0u64
+        upstream_imported: Vec.new<str>()
+        upstream_skipped: Vec.new<str>()
     }
 }
 
@@ -551,8 +779,27 @@ priv fn fuse_mods_from_dir_with_sdk(
     allow_host_caps: bool,
     include_c_tags: bool,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
+    fuse_mods_from_dir_with_opts(mods_dir, sdk_root, "1.21.1", allow_host_caps, include_c_tags, fuse_extra_opts_empty())
+}
+
+priv fn fuse_mods_from_dir_with_opts(
+    mods_dir: str,
+    sdk_root: str,
+    mc_ver: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    extra: FuseExtraOptions,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
     if !fs_is_dir(mods_dir) {
         return empty_fuse_run_err("mods directory not found: ${mods_dir}")
+    }
+    match validate_fuse_extra_opts(extra) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
+    }
+    let mc_code: u32 = match fuse_mc_code(mc_ver) {
+        .Some(c) => c,
+        .None => return empty_fuse_run_err("unsupported --mc version '${mc_ver}' (expected 1.7.10, 1.21.1, or 26.1.2)"),
     }
     let t_start: u64 = std.sys.Clock.now()
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
@@ -622,38 +869,30 @@ priv fn fuse_mods_from_dir_with_sdk(
         hbit += 1u32
     }
 
-    let asset_count: u64 = 0u64
-    let asset_hashes: Vec<u64> = Vec.new<u64>()
+    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, order.view_of(), extra.upstream_dirs)
+    let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
+
     let ai: u64 = 0u64
-    while ai < mod_dirs.len() {
-        let adir: str = pjoin(mod_dirs[ai], "assets")
-        if fs_is_dir(adir) {
-            let rels: Vec<str> = Vec.new<str>()
-            collect_files_rec(adir, "", mut rels)
-            let ri: u64 = 0u64
-            while ri < rels.len() {
-                let full: str = pjoin(adir, rels[ri])
-                match fs_read_bytes(full) {
-                    .Some(data) => {
-                        let ns_path: str = make_asset_ns_path(mods[ai].id, rels[ri])
-                        let h: u64 = std.hash.xxh64(ns_path, 0u64)
-                        cb.add_asset(ns_path, data.view_of())
-                        asset_hashes.push(h)
-                        asset_count += 1u64
-                    },
-                    .None => return empty_fuse_run_err("cannot read asset ${full}"),
-                }
-                ri += 1u64
-            }
+    while ai < order.len() {
+        let orig_idx: u64 = order[ai].to_u64()
+        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx]) {
+            .Ok { .. } => (),
+            .Err { error } => return empty_fuse_run_err(error),
         }
         ai += 1u64
+    }
+    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, order.view_of(), extra, mc_ver) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
     }
 
     let c_tag_count: u64 = 0u64
     if include_c_tags {
-        c_tag_count = add_datapack_c_tags(mut cb)
-        asset_count += c_tag_count
+        c_tag_count = fuse_stage_add_c_tags_vfs(mut stage, mut cb)
     }
+
+    let loaded_mods: Vec<u64> = fuse_collect_loaded_mods(mods, order.view_of(), stage.extra_loaded_mods.view_of())
+    let fin: FuseStageFinal = fuse_stage_finalize_sections(move stage, mut cb, loaded_mods.view_of(), mc_code, false)
 
     let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
     let build_ns: u64 = std.sys.Clock.now() - t_build0
@@ -671,7 +910,7 @@ priv fn fuse_mods_from_dir_with_sdk(
     FuseRunResult {
         summary: FusedPackSummary {
             mod_count: m_len
-            asset_count: asset_count
+            asset_count: fin.asset_count
             clot_bytes: img_len
             union_hooks: union_hooks
             union_caps: union_caps
@@ -684,10 +923,13 @@ priv fn fuse_mods_from_dir_with_sdk(
             image: move image
             lock_text: move lock_text
             dispatch_text: move dispatch_text
-            asset_hashes: move asset_hashes
+            asset_hashes: move fin.asset_hashes
             err: ""
         }
         c_tag_count: c_tag_count
+        merged_clot_count: fin.merged_clot_count
+        upstream_imported: move fin.upstream_imported
+        upstream_skipped: move fin.upstream_skipped
     }
 }
 
@@ -724,27 +966,21 @@ priv fn build_c_tags_only_clot() -> FuseRunResult needs { std.sys.Clock } {
             err: ""
         }
         c_tag_count: c_tag_count
+        merged_clot_count: 0u64
+        upstream_imported: Vec.new<str>()
+        upstream_skipped: Vec.new<str>()
     }
 }
+
+priv const FUSE_ASSET_STRIDE_BYTES: u64 = 32u64
+priv const FUSE_MLOC1_ENTRY_BYTES: u64 = 24u64
+priv const FUSE_MTAG_CUSTOM_KIND: u8 = 5u8
 
 priv struct StagedRecipe {
     /// Canonical namespaced recipe identifier (for example `"demo:ingot"`).
     pub recipe_id: str
-    /// Raw recipe JSON bytes read from the mod directory.
+    /// Raw recipe JSON bytes read from disk or an ingested `.clot` VFS entry.
     pub raw: Vec<u8>
-}
-
-priv struct CompiledDatapackSections {
-    /// Compiled `MTAG` CSR tag table bytes (section slot 10).
-    pub mtag: Vec<u8>
-    /// Compiled `MRC2` recipe graph bytes (section slot 11).
-    pub mrcp: Vec<u8>
-    /// Compiled `MMDL` model and blockstate table bytes (section slot 12).
-    pub mmdl: Vec<u8>
-    /// Compiled `MLOC2` multi-locale string table bytes (section slot 13).
-    pub mloc: Vec<u8>
-    /// Non-fatal diagnostics collected while compiling datapack entries.
-    pub warnings: Vec<str>
 }
 
 priv fn validate_fused_bmod_header(pack_id: str, union_hooks: u64, union_caps: u64) -> Result<(), str> {
@@ -780,113 +1016,2318 @@ priv fn build_vessel_mcpt1() -> Result<Vec<u8>, str> {
     .Ok(move bytes)
 }
 
-priv fn compile_datapack_from_dirs(
-    mod_dirs: Vec<str>,
-    order: [u32],
-    mods: Vec<manifest.ModManifest>,
-    mc_code: u32,
-    include_c_tags: bool,
-) -> CompiledDatapackSections needs { std.sys.Fs } {
-    let warnings: Vec<str> = Vec.new<str>()
-    let tc: datapack.TagCompiler = datapack.TagCompiler.new()
-    tc.set_oredict_aliases(true)
-    if include_c_tags {
-        let _seeded: u64 = datapack.seed_conventional_c_tags(mut tc)
+priv fn fuse_clone_slice(raw: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        b.push_bytes(raw)
     }
-    let staged_recipes: Vec<StagedRecipe> = Vec.new<StagedRecipe>()
-    let mc: datapack.ModelCompiler = datapack.ModelCompiler.new()
-    let lc: datapack.LocaleCompiler = datapack.LocaleCompiler.new()
+    std.bytes.Bytes.into_vec(move b)
+}
 
-    let oi: u64 = 0u64
-    while oi < order.len() {
-        let idx: u64 = order[oi].to_u64()
-        let mdir: str = mod_dirs[idx].clone()
+priv fn fuse_ends_with_ci(s: str, lower_suffix: str) -> bool {
+    let raw: [u8] = s
+    let suf: [u8] = lower_suffix
+    if suf.len() > raw.len() {
+        return false
+    }
+    prim.ascii_eq_ignore_case(raw[raw.len() - suf.len()..raw.len()], suf)
+}
 
-        let ddir: str = pjoin(mdir, "data")
-        if fs_is_dir(ddir) {
-            let drels: Vec<str> = Vec.new<str>()
-            collect_files_rec(ddir, "", mut drels)
-            let di: u64 = 0u64
-            while di < drels.len() {
-                let pack_path: str = pjoin("data", drels[di])
-                let full: str = pjoin(ddir, drels[di])
-                if datapack.parse_tag_path(pack_path) is .Some((kind, tag_id)) {
-                    if fs_read_bytes(full) is .Some(raw) {
-                        let _ = tc.add_json(kind, tag_id, raw.view_of(), mut warnings)
-                    }
-                } else if datapack.parse_recipe_path(pack_path) is .Some(recipe_id) {
-                    if fs_read_bytes(full) is .Some(raw) {
-                        staged_recipes.push(StagedRecipe {
-                            recipe_id: move recipe_id
-                            raw: move raw
-                        })
-                    }
-                }
-                di += 1u64
-            }
-        }
+priv fn fuse_try_utf8_str(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
 
-        let adir: str = pjoin(mdir, "assets")
-        if fs_is_dir(adir) {
-            let arels: Vec<str> = Vec.new<str>()
-            collect_files_rec(adir, "", mut arels)
-            let ai: u64 = 0u64
-            while ai < arels.len() {
-                let pack_path: str = pjoin("assets", arels[ai])
-                let full: str = pjoin(adir, arels[ai])
-                if datapack.parse_model_path(pack_path) is .Some(model_id) {
-                    if fs_read_bytes(full) is .Some(raw) {
-                        let _ = mc.add_model_json(model_id, raw.view_of(), mut warnings)
+priv fn fuse_align_up_8(n: u64) -> u64 {
+    let rem: u64 = n & 7u64
+    if rem == 0u64 { n } else { n + (8u64 - rem) }
+}
+
+priv fn fuse_split_content_id(raw_id: [u8]) -> Option<(str, str)> {
+    let n: u64 = raw_id.len()
+    if n < 3u64 {
+        return .None
+    }
+    let colon: u64 = 0u64
+    while colon < n && raw_id[colon] != ':' {
+        colon += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return .None
+    }
+    .Some((slice_to_str_lossy(raw_id[0u64..colon]), slice_to_str_lossy(raw_id[colon + 1u64..n])))
+}
+
+priv struct FuseMcntSeen {
+    /// Seen `TBL_BLOCK` `id_hash` values.
+    pub blocks: Map<u64, bool>
+    /// Seen `TBL_ITEM` `id_hash` values.
+    pub items: Map<u64, bool>
+    /// Seen `TBL_FLUID` `id_hash` values.
+    pub fluids: Map<u64, bool>
+    /// Seen `TBL_CHEMICAL` `id_hash` values.
+    pub chemicals: Map<u64, bool>
+    /// Seen `TBL_ENTITY` `id_hash` values.
+    pub entities: Map<u64, bool>
+    /// Seen `TBL_ENCHANTMENT` `id_hash` values.
+    pub enchantments: Map<u64, bool>
+    /// Seen `TBL_EFFECT` `id_hash` values.
+    pub effects: Map<u64, bool>
+    /// Seen `TBL_DAMAGE_TYPE` `id_hash` values.
+    pub damage_types: Map<u64, bool>
+    /// Seen `TBL_SOUND` `id_hash` values.
+    pub sounds: Map<u64, bool>
+    /// Seen `TBL_PARTICLE` `id_hash` values.
+    pub particles: Map<u64, bool>
+    /// Seen `TBL_BIOME` `id_hash` values.
+    pub biomes: Map<u64, bool>
+    /// Seen `TBL_DIMENSION` `id_hash` values.
+    pub dimensions: Map<u64, bool>
+    /// Seen `TBL_CREATIVE_TAB` `id_hash` values.
+    pub creative_tabs: Map<u64, bool>
+    /// Seen `TBL_KEYBIND` `id_hash` values.
+    pub keybinds: Map<u64, bool>
+    /// Seen `TBL_ADVANCEMENT` `id_hash` values.
+    pub advancements: Map<u64, bool>
+    /// Seen `TBL_STATE_PROP` `id_hash` values.
+    pub state_props: Map<u64, bool>
+}
+
+priv fn fuse_mcnt_seen_new() -> FuseMcntSeen {
+    FuseMcntSeen {
+        blocks: Map.new<u64, bool>()
+        items: Map.new<u64, bool>()
+        fluids: Map.new<u64, bool>()
+        chemicals: Map.new<u64, bool>()
+        entities: Map.new<u64, bool>()
+        enchantments: Map.new<u64, bool>()
+        effects: Map.new<u64, bool>()
+        damage_types: Map.new<u64, bool>()
+        sounds: Map.new<u64, bool>()
+        particles: Map.new<u64, bool>()
+        biomes: Map.new<u64, bool>()
+        dimensions: Map.new<u64, bool>()
+        creative_tabs: Map.new<u64, bool>()
+        keybinds: Map.new<u64, bool>()
+        advancements: Map.new<u64, bool>()
+        state_props: Map.new<u64, bool>()
+    }
+}
+
+priv fn fuse_merge_mcnt_one(
+    raw: [u8],
+    view: content.ContentPackView,
+    mut b: content.ContentPackBuilder,
+    mut seen: FuseMcntSeen,
+) {
+    let has_shapes: bool = content.block_shape_count(raw) > 0u32
+    let has_props: bool = content.block_state_prop_count(raw) > 0u32
+    let accepted_block_idx: Map<u32, u64> = Map.new<u32, u64>()
+    let accepted_ns: Vec<str> = Vec.new<str>()
+    let accepted_path: Vec<str> = Vec.new<str>()
+
+    let bn: u32 = view.count(content.TBL_BLOCK)
+    let bi: u32 = 0u32
+    while bi < bn {
+        if content.block_at(raw, bi) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.blocks.contains(key) {
+                    seen.blocks.insert(key, true)
+                    if has_shapes {
+                        b.add_block_with_shape(ns, path, d, content.block_shape_at(raw, bi))
+                    } else {
+                        b.add_block(ns, path, d)
                     }
-                } else if datapack.parse_blockstate_path(pack_path) is .Some(block_id) {
-                    if fs_read_bytes(full) is .Some(raw) {
-                        let _ = mc.add_blockstate_json(block_id, raw.view_of(), mut warnings)
-                    }
-                } else if datapack.parse_lang_path(pack_path) is .Some((locale_code, is_json)) {
-                    if fs_read_bytes(full) is .Some(raw) {
-                        if is_json {
-                            let _ = lc.add_json(locale_code, raw.view_of(), mut warnings)
-                        } else {
-                            let _ = lc.add_lang_17(locale_code, raw.view_of(), mut warnings)
+                    if has_props {
+                        if content.read_block_state_props(raw, bi) is .Some(span) && span.prop_count > 0u8 {
+                            let hashes: Vec<u64> = Vec.with_capacity<u64>(span.prop_count.to_u64())
+                            let pi: u8 = 0u8
+                            while pi < span.prop_count {
+                                if content.block_state_prop_at(raw, bi, pi) is .Some(sp) {
+                                    let dup: bool = false
+                                    let hi: u64 = 0u64
+                                    while hi < hashes.len() {
+                                        if hashes[hi] == sp.id_hash {
+                                            dup = true
+                                            break
+                                        }
+                                        hi += 1u64
+                                    }
+                                    if !dup {
+                                        hashes.push(sp.id_hash)
+                                    }
+                                }
+                                pi += 1u8
+                            }
+                            if hashes.len() > 0u64 {
+                                let _ok: bool = b.set_block_state_props(ns, path, hashes.view_of())
+                            }
                         }
                     }
+                    let slot_pos: u64 = accepted_ns.len()
+                    accepted_block_idx.insert(bi, slot_pos)
+                    accepted_ns.push(move ns)
+                    accepted_path.push(move path)
                 }
-                ai += 1u64
+            }
+        }
+        bi += 1u32
+    }
+
+    let msh2: [u8] = content.mcnt_msh2_slice(raw)
+    if msh2.len() >= content.MSH2_HEADER_BYTES && content.msh2_verify(msh2) && accepted_ns.len() > 0u64 {
+        let ec: u32 = content.msh2_entry_count(msh2)
+        let pool_off: u64 = content.MSH2_HEADER_BYTES + ec.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
+        let ei: u32 = 0u32
+        while ei < ec {
+            let off: u64 = content.MSH2_HEADER_BYTES + ei.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
+            let blk_i: u32 = std.bytes.load_u32_le(msh2, off)
+            if accepted_block_idx.lookup(blk_i) is .Some(pos) {
+                let state_key: u16 = std.bytes.load_u16_le(msh2, off + 4u64)
+                let channel: u8 = msh2[off + 6u64]
+                let first_box: u32 = std.bytes.load_u32_le(msh2, off + 8u64)
+                let box_count: u32 = std.bytes.load_u32_le(msh2, off + 12u64)
+                let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(box_count.to_u64())
+                let byte_off: u64 = pool_off + first_box.to_u64() * content.MSH2_BOX_BYTES
+                let qi: u32 = 0u32
+                while qi < box_count {
+                    if content.msh2_read_box(msh2, byte_off, qi) is .Some(qb) {
+                        boxes.push(qb)
+                    }
+                    qi += 1u32
+                }
+                let _ok: bool = b.set_block_shape_msh2_channel(
+                    accepted_ns[pos],
+                    accepted_path[pos],
+                    state_key,
+                    channel,
+                    boxes.view_of(),
+                )
+            }
+            ei += 1u32
+        }
+    }
+
+    let i: u32 = 0u32
+    let n: u32 = view.count(content.TBL_ITEM)
+    while i < n {
+        if content.item_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.items.contains(key) {
+                    seen.items.insert(key, true)
+                    b.add_item(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_FLUID)
+    while i < n {
+        if content.fluid_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.fluids.contains(key) {
+                    seen.fluids.insert(key, true)
+                    b.add_fluid(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_CHEMICAL)
+    while i < n {
+        if content.chemical_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.chemicals.contains(key) {
+                    seen.chemicals.insert(key, true)
+                    b.add_chemical(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_ENTITY)
+    while i < n {
+        if content.entity_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.entities.contains(key) {
+                    seen.entities.insert(key, true)
+                    b.add_entity(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_ENCHANTMENT)
+    while i < n {
+        if content.enchantment_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.enchantments.contains(key) {
+                    seen.enchantments.insert(key, true)
+                    b.add_enchantment(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_EFFECT)
+    while i < n {
+        if content.effect_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.effects.contains(key) {
+                    seen.effects.insert(key, true)
+                    b.add_effect(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_DAMAGE_TYPE)
+    while i < n {
+        if content.damage_type_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.damage_types.contains(key) {
+                    seen.damage_types.insert(key, true)
+                    b.add_damage_type(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_SOUND)
+    while i < n {
+        if content.sound_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.sounds.contains(key) {
+                    seen.sounds.insert(key, true)
+                    let subtitle: str = slice_to_str_lossy(view.read_str(raw, d.subtitle_off, d.subtitle_len))
+                    b.add_sound(ns, path, subtitle, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_PARTICLE)
+    while i < n {
+        if content.particle_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.particles.contains(key) {
+                    seen.particles.insert(key, true)
+                    b.add_particle(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_BIOME)
+    while i < n {
+        if content.biome_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.biomes.contains(key) {
+                    seen.biomes.insert(key, true)
+                    b.add_biome(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_DIMENSION)
+    while i < n {
+        if content.dimension_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.dimensions.contains(key) {
+                    seen.dimensions.insert(key, true)
+                    b.add_dimension(ns, path, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_CREATIVE_TAB)
+    while i < n {
+        if content.creative_tab_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.creative_tabs.contains(key) {
+                    seen.creative_tabs.insert(key, true)
+                    let title: str = slice_to_str_lossy(view.read_str(raw, d.title_off, d.title_len))
+                    b.add_creative_tab(ns, path, title, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_KEYBIND)
+    while i < n {
+        if content.keybind_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.keybinds.contains(key) {
+                    seen.keybinds.insert(key, true)
+                    let category: str = slice_to_str_lossy(view.read_str(raw, d.category_off, d.category_len))
+                    b.add_keybind(ns, path, category, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_ADVANCEMENT)
+    while i < n {
+        if content.advancement_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.advancements.contains(key) {
+                    seen.advancements.insert(key, true)
+                    let title: str = slice_to_str_lossy(view.read_str(raw, d.title_off, d.title_len))
+                    let desc: str = slice_to_str_lossy(view.read_str(raw, d.desc_off, d.desc_len))
+                    b.add_advancement(ns, path, title, desc, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+    i = 0u32
+    n = view.count(content.TBL_STATE_PROP)
+    while i < n {
+        if content.state_prop_at(raw, i) is .Some(d) {
+            if fuse_split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                let key: u64 = content.id_hash(ns, path)
+                if !seen.state_props.contains(key) {
+                    seen.state_props.insert(key, true)
+                    let values: str = slice_to_str_lossy(view.read_str(raw, d.values_off, d.values_len))
+                    b.add_state_prop(ns, path, values, d)
+                }
+            }
+        }
+        i += 1u32
+    }
+}
+
+priv fn fuse_merge_mcnt(inputs: Vec<Vec<u8>>) -> Vec<u8> {
+    if inputs.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    if inputs.len() == 1u64 {
+        return fuse_clone_slice(inputs[0u64].view_of())
+    }
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let seen: FuseMcntSeen = fuse_mcnt_seen_new()
+    let valid_n: u64 = 0u64
+    let first_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let raw: [u8] = inputs[i].view_of()
+        if content.ContentPackView.open(raw) is .Ok { value } {
+            if valid_n == 0u64 {
+                first_idx = i
+            }
+            fuse_merge_mcnt_one(raw, value, mut b, mut seen)
+            valid_n += 1u64
+        }
+        i += 1u64
+    }
+    if valid_n == 0u64 {
+        Vec.new<u8>()
+    } else if valid_n == 1u64 {
+        fuse_clone_slice(inputs[first_idx].view_of())
+    } else {
+        content.ContentPackBuilder.finish(move b)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct FuseMtagKey {
+    /// Registry kind wire code (`0..=4` standard, `5` custom).
+    pub kind: u8
+    /// Stored tag hash (or combined custom registry+tag hash when `kind == 5`).
+    pub tag_hash: u64
+}
+
+@derive(Copy, Eq)
+priv struct FuseMtagPair {
+    /// Registry kind wire code (`0..=4` standard, `5` custom).
+    pub kind: u8
+    /// Stored tag hash.
+    pub tag_hash: u64
+    /// Flattened `xxh64(entry_id, 0)` member hash.
+    pub member: u64
+}
+
+priv fn fuse_mtag_key_cmp(a: FuseMtagKey, b: FuseMtagKey) -> Ordering {
+    if a.kind < b.kind { Ordering.Less }
+    else if a.kind > b.kind { Ordering.Greater }
+    else if a.tag_hash < b.tag_hash { Ordering.Less }
+    else if a.tag_hash > b.tag_hash { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+priv fn fuse_mtag_pair_cmp(a: FuseMtagPair, b: FuseMtagPair) -> Ordering {
+    if a.kind < b.kind { Ordering.Less }
+    else if a.kind > b.kind { Ordering.Greater }
+    else if a.tag_hash < b.tag_hash { Ordering.Less }
+    else if a.tag_hash > b.tag_hash { Ordering.Greater }
+    else if a.member < b.member { Ordering.Less }
+    else if a.member > b.member { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+priv fn fuse_mtag_push_range(
+    raw: [u8],
+    kind: u8,
+    start: u64,
+    end: u64,
+    mem_base: u64,
+    mut keys: Vec<FuseMtagKey>,
+    mut pairs: Vec<FuseMtagPair>,
+) {
+    let i: u64 = start
+    while i < end {
+        let off: u64 = datapack.MTAG_HEADER_BYTES + i * datapack.MTAG_DEF_BYTES
+        let th: u64 = std.bytes.load_u64_le(raw, off)
+        let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        keys.push(FuseMtagKey { kind: kind, tag_hash: th })
+        let j: u64 = 0u64
+        while j < m_len {
+            let mv: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + j) * 8u64)
+            pairs.push(FuseMtagPair { kind: kind, tag_hash: th, member: mv })
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn fuse_merge_mtag(inputs: Vec<Vec<u8>>) -> Vec<u8> {
+    let keys: Vec<FuseMtagKey> = Vec.new<FuseMtagKey>()
+    let pairs: Vec<FuseMtagPair> = Vec.new<FuseMtagPair>()
+    let flags: u32 = 0u32
+    let nonempty_n: u64 = 0u64
+    let first_nonempty: u64 = 0u64
+    let any_valid: bool = false
+    let first_valid: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < inputs.len() {
+        let raw: [u8] = inputs[idx].view_of()
+        if datapack.verify_mtag(raw) {
+            if !any_valid {
+                any_valid = true
+                first_valid = idx
+            }
+            let tag_n: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+            let rflags: u32 = std.bytes.load_u32_le(raw, 40u64)
+            flags = flags | rflags
+            if tag_n > 0u64 {
+                if nonempty_n == 0u64 {
+                    first_nonempty = idx
+                }
+                nonempty_n += 1u64
+                let mem_base: u64 = datapack.MTAG_HEADER_BYTES + tag_n * datapack.MTAG_DEF_BYTES
+                let k: u64 = 0u64
+                while k < datapack.MTAG_KIND_COUNT {
+                    let ks: u64 = std.bytes.load_u32_le(raw, 16u64 + k * 4u64).to_u64()
+                    let ke: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
+                    fuse_mtag_push_range(raw, k.to_u8(), ks, ke, mem_base, mut keys, mut pairs)
+                    k += 1u64
+                }
+                if (rflags & datapack.MTAG_FLAG_CUSTOM) != 0u32 {
+                    let cs: u64 = std.bytes.load_u32_le(raw, 36u64).to_u64()
+                    let ce: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+                    fuse_mtag_push_range(raw, FUSE_MTAG_CUSTOM_KIND, cs, ce, mem_base, mut keys, mut pairs)
+                }
+            }
+        }
+        idx += 1u64
+    }
+    if !any_valid {
+        return Vec.new<u8>()
+    }
+    if nonempty_n == 0u64 {
+        return fuse_clone_slice(inputs[first_valid].view_of())
+    }
+    if nonempty_n == 1u64 {
+        return fuse_clone_slice(inputs[first_nonempty].view_of())
+    }
+
+    if keys.len() > 1u64 {
+        let ks = keys.view_of_mut()
+        std.slice.sort_by(mut ks, |a: FuseMtagKey, b: FuseMtagKey| -> Ordering { fuse_mtag_key_cmp(a, b) })
+    }
+    if pairs.len() > 1u64 {
+        let ps = pairs.view_of_mut()
+        std.slice.sort_by(mut ps, |a: FuseMtagPair, b: FuseMtagPair| -> Ordering { fuse_mtag_pair_cmp(a, b) })
+    }
+
+    let uniq_keys: Vec<FuseMtagKey> = Vec.with_capacity<FuseMtagKey>(keys.len())
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        if ki == 0u64 || keys[ki] != keys[ki - 1u64] {
+            uniq_keys.push(keys[ki])
+        }
+        ki += 1u64
+    }
+
+    let uniq_pairs: Vec<FuseMtagPair> = Vec.with_capacity<FuseMtagPair>(pairs.len())
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        if pi == 0u64 || pairs[pi] != pairs[pi - 1u64] {
+            uniq_pairs.push(pairs[pi])
+        }
+        pi += 1u64
+    }
+
+    let tag_n: u64 = uniq_keys.len()
+    let mem_n: u64 = uniq_pairs.len()
+    let kind_counts: [u32; 6] = [0u32; 6]
+    ki = 0u64
+    while ki < tag_n {
+        let kc: u64 = uniq_keys[ki].kind.to_u64()
+        if kc < 6u64 {
+            kind_counts[kc] += 1u32
+        }
+        ki += 1u64
+    }
+    let kind_offs: [u32; 6] = [0u32; 6]
+    let acc: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        kind_offs[ci] = acc
+        acc += kind_counts[ci]
+        ci += 1u64
+    }
+    kind_offs[5u64] = acc
+    let has_custom: bool = kind_counts[5u64] > 0u32
+    let out_flags: u32 = if has_custom {
+        flags | datapack.MTAG_FLAG_CUSTOM
+    } else {
+        flags & (0xFFFF_FFFFu32 ^ datapack.MTAG_FLAG_CUSTOM)
+    }
+    let custom_end: u32 = if has_custom { tag_n.to_u32() } else { 0u32 }
+
+    let total: u64 = datapack.MTAG_HEADER_BYTES + tag_n * datapack.MTAG_DEF_BYTES + mem_n * 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(datapack.MTAG_MAGIC)
+    out.push_u32_le(datapack.MTAG_VERSION)
+    out.push_u32_le(tag_n.to_u32())
+    out.push_u32_le(mem_n.to_u32())
+    ci = 0u64
+    while ci < 6u64 {
+        out.push_u32_le(kind_offs[ci])
+        ci += 1u64
+    }
+    out.push_u32_le(out_flags)
+    out.push_u32_le(custom_end)
+
+    let pcur: u64 = 0u64
+    ki = 0u64
+    while ki < tag_n {
+        let uk: FuseMtagKey = uniq_keys[ki]
+        let start_p: u64 = pcur
+        while pcur < mem_n && uniq_pairs[pcur].kind == uk.kind && uniq_pairs[pcur].tag_hash == uk.tag_hash {
+            pcur += 1u64
+        }
+        out.push_u64_le(uk.tag_hash)
+        out.push_u32_le(start_p.to_u32())
+        out.push_u32_le((pcur - start_p).to_u32())
+        ki += 1u64
+    }
+    pi = 0u64
+    while pi < mem_n {
+        out.push_u64_le(uniq_pairs[pi].member)
+        pi += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq)
+priv struct FuseCsrPair {
+    /// Lookup key hash (`u64`).
+    pub k: u64
+    /// Target recipe index (`u32`).
+    pub v: u32
+}
+
+priv fn fuse_build_csr(mut pairs: Vec<FuseCsrPair>) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
+    let n: u64 = pairs.len()
+    if n > 1u64 {
+        let ps = pairs.view_of_mut()
+        std.slice.sort_by(mut ps, |a: FuseCsrPair, b: FuseCsrPair| -> Ordering {
+            if a.k < b.k { Ordering.Less }
+            else if a.k > b.k { Ordering.Greater }
+            else if a.v < b.v { Ordering.Less }
+            else if a.v > b.v { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+    }
+    let keys: Vec<u64> = Vec.new<u64>()
+    let offs: Vec<u32> = Vec.new<u32>()
+    let edges: Vec<u32> = Vec.new<u32>()
+    offs.push(0u32)
+    let i: u64 = 0u64
+    while i < n {
+        let cur_k: u64 = pairs[i].k
+        keys.push(cur_k)
+        let prev_v: u32 = 0u32
+        let have_v: bool = false
+        while i < n && pairs[i].k == cur_k {
+            let v: u32 = pairs[i].v
+            if !have_v || v != prev_v {
+                edges.push(v)
+                prev_v = v
+                have_v = true
+            }
+            i += 1u64
+        }
+        offs.push(edges.len().to_u32())
+    }
+    (move keys, move offs, move edges)
+}
+
+@derive(Copy, Eq)
+priv struct FuseMrcpRef {
+    /// Recipe identifier hash for sorting strictly ascending.
+    pub recipe_id_hash: u64
+    /// Source buffer index inside `inputs`.
+    pub src_idx: u64
+    /// Recipe index inside `inputs[src_idx]`.
+    pub rec_idx: u32
+}
+
+priv fn fuse_merge_mrcp2(inputs: Vec<Vec<u8>>, mtag: [u8], mc_code: u32) -> Vec<u8> {
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let refs: Vec<FuseMrcpRef> = Vec.new<FuseMrcpRef>()
+    let nonempty_n: u64 = 0u64
+    let first_nonempty: u64 = 0u64
+    let any_valid: bool = false
+    let first_valid: u64 = 0u64
+
+    let si: u64 = 0u64
+    while si < inputs.len() {
+        let raw: [u8] = inputs[si].view_of()
+        if datapack.verify_mrcp2(raw) {
+            if !any_valid {
+                any_valid = true
+                first_valid = si
+            }
+            let rn: u32 = datapack.mrcp2_recipe_count(raw)
+            if rn > 0u32 {
+                if nonempty_n == 0u64 {
+                    first_nonempty = si
+                }
+                nonempty_n += 1u64
+                let ri: u32 = 0u32
+                while ri < rn {
+                    if datapack.mrcp2_recipe_at(raw, ri) is .Some(rec) {
+                        if !seen.contains(rec.recipe_id_hash) {
+                            seen.insert(rec.recipe_id_hash, true)
+                            refs.push(FuseMrcpRef {
+                                recipe_id_hash: rec.recipe_id_hash
+                                src_idx: si
+                                rec_idx: ri
+                            })
+                        }
+                    }
+                    ri += 1u32
+                }
+            }
+        }
+        si += 1u64
+    }
+    if !any_valid {
+        return Vec.new<u8>()
+    }
+    if nonempty_n == 0u64 {
+        return fuse_clone_slice(inputs[first_valid].view_of())
+    }
+    if nonempty_n == 1u64 && datapack.mtag_tag_count(mtag) == 0u32 {
+        return fuse_clone_slice(inputs[first_nonempty].view_of())
+    }
+    if refs.len() > 1u64 {
+        let rs = refs.view_of_mut()
+        std.slice.sort_by(mut rs, |a: FuseMrcpRef, b: FuseMrcpRef| -> Ordering {
+            if a.recipe_id_hash < b.recipe_id_hash { Ordering.Less }
+            else if a.recipe_id_hash > b.recipe_id_hash { Ordering.Greater }
+            else { Ordering.Equal }
+        })
+    }
+
+    let recs: Vec<datapack.RecipeRecord> = Vec.with_capacity<datapack.RecipeRecord>(refs.len())
+    let out_slots: Vec<datapack.RecipeIngredientSlot> = Vec.new<datapack.RecipeIngredientSlot>()
+    let out_atoms: Vec<datapack.IngredientAtom> = Vec.new<datapack.IngredientAtom>()
+    let out_outputs: Vec<datapack.RecipeOutput> = Vec.new<datapack.RecipeOutput>()
+    let out_shaped: Vec<datapack.ShapedPattern> = Vec.new<datapack.ShapedPattern>()
+    let out_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_pairs: Vec<FuseCsrPair> = Vec.new<FuseCsrPair>()
+    let in_pairs: Vec<FuseCsrPair> = Vec.new<FuseCsrPair>()
+    let hflags: u32 = 0u32
+    let has_mtag: bool = datapack.mtag_tag_count(mtag) > 0u32
+    let tag_kind_code: u8 = datapack.atom_kind_code(.Tag)
+
+    let i: u64 = 0u64
+    while i < refs.len() {
+        let rf: FuseMrcpRef = refs[i]
+        let raw: [u8] = inputs[rf.src_idx].view_of()
+        if datapack.mrcp2_recipe_at(raw, rf.rec_idx) is .Some(rec) {
+            let ridx: u32 = recs.len().to_u32()
+            let new_io: u32 = out_slots.len().to_u32()
+            let s_cur: u32 = 0u32
+            while s_cur < rec.in_len.to_u32() {
+                if datapack.mrcp2_slot_at(raw, rec.in_off + s_cur) is .Some(sl) {
+                    let new_ao: u32 = out_atoms.len().to_u32()
+                    let a_cur: u32 = 0u32
+                    while a_cur < sl.atom_len.to_u32() {
+                        if datapack.mrcp2_atom_at(raw, sl.atom_off + a_cur) is .Some(at) {
+                            out_atoms.push(at)
+                            in_pairs.push(FuseCsrPair { k: at.id_hash, v: ridx })
+                            if at.kind == tag_kind_code && has_mtag {
+                                let im_n: u32 = datapack.tag_member_count(mtag, .Item, at.id_hash)
+                                if im_n > 0u32 {
+                                    hflags = hflags | datapack.MRCP2_FLAG_TAG_EXPANDED
+                                    let mi: u32 = 0u32
+                                    while mi < im_n {
+                                        if datapack.tag_member_at(mtag, .Item, at.id_hash, mi) is .Some(mh) {
+                                            in_pairs.push(FuseCsrPair { k: mh, v: ridx })
+                                        }
+                                        mi += 1u32
+                                    }
+                                }
+                                let fm_n: u32 = datapack.tag_member_count(mtag, .Fluid, at.id_hash)
+                                if fm_n > 0u32 {
+                                    hflags = hflags | datapack.MRCP2_FLAG_TAG_EXPANDED
+                                    let fi: u32 = 0u32
+                                    while fi < fm_n {
+                                        if datapack.tag_member_at(mtag, .Fluid, at.id_hash, fi) is .Some(mh) {
+                                            in_pairs.push(FuseCsrPair { k: mh, v: ridx })
+                                        }
+                                        fi += 1u32
+                                    }
+                                }
+                            }
+                        }
+                        a_cur += 1u32
+                    }
+                    sl.atom_off = new_ao
+                    out_slots.push(sl)
+                }
+                s_cur += 1u32
+            }
+            let new_oo: u32 = out_outputs.len().to_u32()
+            let o_cur: u32 = 0u32
+            while o_cur < rec.out_len.to_u32() {
+                if datapack.mrcp2_output_at(raw, rec.out_off + o_cur) is .Some(ov) {
+                    out_outputs.push(ov)
+                    out_pairs.push(FuseCsrPair { k: ov.id_hash, v: ridx })
+                }
+                o_cur += 1u32
+            }
+            let new_sh: u32 = if rec.shaped_idx != datapack.NO_SHAPED_PATTERN {
+                match datapack.mrcp2_shaped_at(raw, rec.shaped_idx) {
+                    .Some(pat) => {
+                        let sh_id: u32 = out_shaped.len().to_u32()
+                        out_shaped.push(pat)
+                        sh_id
+                    },
+                    .None => datapack.NO_SHAPED_PATTERN,
+                }
+            } else {
+                datapack.NO_SHAPED_PATTERN
+            }
+            let new_po: u32 = 0u32
+            let new_pl: u32 = 0u32
+            if rec.payload_len > 0u32 {
+                if datapack.mrcp2_payload(raw, rec) is .Some(pslice) {
+                    if pslice.len() > 0u64 {
+                        new_po = out_payload.len().to_u32()
+                        new_pl = pslice.len().to_u32()
+                        out_payload.push_bytes(pslice)
+                        hflags = hflags | datapack.MRCP2_FLAG_HAS_PAYLOADS
+                    }
+                }
+            }
+            rec.in_off = new_io
+            rec.out_off = new_oo
+            rec.shaped_idx = new_sh
+            rec.payload_off = new_po
+            rec.payload_len = new_pl
+            recs.push(rec)
+        }
+        i += 1u64
+    }
+
+    let (ok_keys, ok_offs, ok_edges): (Vec<u64>, Vec<u32>, Vec<u32>) = fuse_build_csr(mut out_pairs)
+    let (ik_keys, ik_offs, ik_edges): (Vec<u64>, Vec<u32>, Vec<u32>) = fuse_build_csr(mut in_pairs)
+
+    let rn: u64 = recs.len()
+    let sln: u64 = out_slots.len()
+    let an: u64 = out_atoms.len()
+    let on: u64 = out_outputs.len()
+    let shn: u64 = out_shaped.len()
+    let okn: u64 = ok_keys.len()
+    let oen: u64 = ok_edges.len()
+    let ikn: u64 = ik_keys.len()
+    let ien: u64 = ik_edges.len()
+    let pln: u64 = out_payload.len()
+
+    let payload_off: u64 = datapack.MRCP2_HEADER_BYTES
+        + rn * datapack.MRCP2_RECIPE_BYTES
+        + sln * datapack.MRCP2_SLOT_BYTES
+        + an * datapack.MRCP2_ATOM_BYTES
+        + on * datapack.MRCP2_OUTPUT_BYTES
+        + shn * datapack.MRCP2_SHAPED_BYTES
+        + okn * 8u64
+        + (okn + 1u64) * 4u64
+        + oen * 4u64
+        + ikn * 8u64
+        + (ikn + 1u64) * 4u64
+        + ien * 4u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_off + pln)
+    out.push_u32_le(datapack.MRCP2_MAGIC)
+    out.push_u32_le(datapack.MRCP2_VERSION)
+    out.push_u32_le(rn.to_u32())
+    out.push_u32_le(sln.to_u32())
+    out.push_u32_le(an.to_u32())
+    out.push_u32_le(on.to_u32())
+    out.push_u32_le(shn.to_u32())
+    out.push_u32_le(okn.to_u32())
+    out.push_u32_le(oen.to_u32())
+    out.push_u32_le(ikn.to_u32())
+    out.push_u32_le(ien.to_u32())
+    out.push_u32_le(pln.to_u32())
+    out.push_u32_le(hflags)
+    out.push_u32_le(mc_code)
+    out.push_u32_le(datapack.MRCP2_HEADER_BYTES.to_u32())
+    out.push_u32_le(payload_off.to_u32())
+
+    i = 0u64
+    while i < rn {
+        let r: datapack.RecipeRecord = recs[i]
+        out.push_u64_le(r.recipe_id_hash)
+        out.push_u64_le(r.type_hash)
+        out.push_u32_le(r.in_off)
+        out.push_u32_le(r.out_off)
+        out.push_u32_le(r.shaped_idx)
+        out.push_u32_le(r.duration_ticks)
+        out.push_u32_le(r.energy_cost)
+        out.push_u32_le(r.exp_bits)
+        out.push_u32_le(r.payload_off)
+        out.push_u32_le(r.payload_len)
+        out.push_byte(r.kind)
+        out.push_byte(r.in_len)
+        out.push_byte(r.out_len)
+        out.push_byte(r.flags)
+        out.push_u32_le(r.group_hash_lo)
+        i += 1u64
+    }
+    i = 0u64
+    while i < sln {
+        let s: datapack.RecipeIngredientSlot = out_slots[i]
+        out.push_u32_le(s.atom_off)
+        out.push_u16_le(s.atom_len)
+        out.push_byte(s.slot_index)
+        out.push_byte(s.flags)
+        i += 1u64
+    }
+    i = 0u64
+    while i < an {
+        let a: datapack.IngredientAtom = out_atoms[i]
+        out.push_u64_le(a.id_hash)
+        out.push_byte(a.kind)
+        out.push_byte(a.flags)
+        out.push_u16_le(a.pad)
+        out.push_u32_le(a.count)
+        i += 1u64
+    }
+    i = 0u64
+    while i < on {
+        let o: datapack.RecipeOutput = out_outputs[i]
+        out.push_u64_le(o.id_hash)
+        out.push_u32_le(o.count)
+        out.push_u16_le(o.chance_q16)
+        out.push_byte(o.kind)
+        out.push_byte(o.flags)
+        i += 1u64
+    }
+    i = 0u64
+    while i < shn {
+        let p: datapack.ShapedPattern = out_shaped[i]
+        out.push_byte(p.grid_w)
+        out.push_byte(p.grid_h)
+        out.push_u16_le(0u16)
+        let k: u64 = 0u64
+        while k < 9u64 {
+            out.push_u32_le(p.slots[k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < okn { out.push_u64_le(ok_keys[i]); i += 1u64 }
+    i = 0u64
+    while i <= okn { out.push_u32_le(ok_offs[i]); i += 1u64 }
+    i = 0u64
+    while i < oen { out.push_u32_le(ok_edges[i]); i += 1u64 }
+    i = 0u64
+    while i < ikn { out.push_u64_le(ik_keys[i]); i += 1u64 }
+    i = 0u64
+    while i <= ikn { out.push_u32_le(ik_offs[i]); i += 1u64 }
+    i = 0u64
+    while i < ien { out.push_u32_le(ik_edges[i]); i += 1u64 }
+    if pln > 0u64 {
+        out.push_bytes(out_payload.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq)
+priv struct FuseMmdlRef {
+    /// Model or block hash for strictly ascending ordering.
+    pub id_hash: u64
+    /// Source buffer index inside `inputs`.
+    pub src_idx: u64
+    /// Record index inside `inputs[src_idx]`.
+    pub rec_idx: u64
+}
+
+priv fn fuse_mmdl_ref_cmp(a: FuseMmdlRef, b: FuseMmdlRef) -> Ordering {
+    if a.id_hash < b.id_hash { Ordering.Less }
+    else if a.id_hash > b.id_hash { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+priv fn fuse_merge_mmdl(inputs: Vec<Vec<u8>>) -> Vec<u8> {
+    let seen_m: Map<u64, bool> = Map.new<u64, bool>()
+    let seen_b: Map<u64, bool> = Map.new<u64, bool>()
+    let m_refs: Vec<FuseMmdlRef> = Vec.new<FuseMmdlRef>()
+    let b_refs: Vec<FuseMmdlRef> = Vec.new<FuseMmdlRef>()
+    let nonempty_n: u64 = 0u64
+    let first_nonempty: u64 = 0u64
+    let any_valid: bool = false
+    let first_valid: u64 = 0u64
+
+    let si: u64 = 0u64
+    while si < inputs.len() {
+        let raw: [u8] = inputs[si].view_of()
+        if datapack.verify_mmdl(raw) {
+            if !any_valid {
+                any_valid = true
+                first_valid = si
+            }
+            let mc: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+            let bc: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+            let bs_off: u64 = std.bytes.load_u32_le(raw, 32u64).to_u64()
+            if mc + bc > 0u64 {
+                if nonempty_n == 0u64 {
+                    first_nonempty = si
+                }
+                nonempty_n += 1u64
+                let mi: u64 = 0u64
+                while mi < mc {
+                    let mh: u64 = std.bytes.load_u64_le(raw, datapack.MMDL_HEADER_BYTES + mi * datapack.MMDL_MODEL_BYTES)
+                    if !seen_m.contains(mh) {
+                        seen_m.insert(mh, true)
+                        m_refs.push(FuseMmdlRef { id_hash: mh, src_idx: si, rec_idx: mi })
+                    }
+                    mi += 1u64
+                }
+                let bi: u64 = 0u64
+                while bi < bc {
+                    let bh: u64 = std.bytes.load_u64_le(raw, bs_off + bi * datapack.MMDL_BLOCKSTATE_BYTES)
+                    if !seen_b.contains(bh) {
+                        seen_b.insert(bh, true)
+                        b_refs.push(FuseMmdlRef { id_hash: bh, src_idx: si, rec_idx: bi })
+                    }
+                    bi += 1u64
+                }
+            }
+        }
+        si += 1u64
+    }
+    if !any_valid {
+        return Vec.new<u8>()
+    }
+    if nonempty_n == 0u64 {
+        return fuse_clone_slice(inputs[first_valid].view_of())
+    }
+    if nonempty_n == 1u64 {
+        return fuse_clone_slice(inputs[first_nonempty].view_of())
+    }
+    if m_refs.len() > 1u64 {
+        let ms = m_refs.view_of_mut()
+        std.slice.sort_by(mut ms, |a: FuseMmdlRef, b: FuseMmdlRef| -> Ordering { fuse_mmdl_ref_cmp(a, b) })
+    }
+    if b_refs.len() > 1u64 {
+        let bs = b_refs.view_of_mut()
+        std.slice.sort_by(mut bs, |a: FuseMmdlRef, b: FuseMmdlRef| -> Ordering { fuse_mmdl_ref_cmp(a, b) })
+    }
+
+    let mod_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m_refs.len() * datapack.MMDL_MODEL_BYTES)
+    let bs_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b_refs.len() * datapack.MMDL_BLOCKSTATE_BYTES)
+    let tex_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let disp_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let var_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tc: u64 = 0u64
+    let dc: u64 = 0u64
+    let vc: u64 = 0u64
+
+    let mi: u64 = 0u64
+    while mi < m_refs.len() {
+        let rf: FuseMmdlRef = m_refs[mi]
+        let raw: [u8] = inputs[rf.src_idx].view_of()
+        let src_tex_off: u64 = std.bytes.load_u32_le(raw, 36u64).to_u64()
+        let src_disp_off: u64 = std.bytes.load_u32_le(raw, 40u64).to_u64()
+        let off: u64 = datapack.MMDL_HEADER_BYTES + rf.rec_idx * datapack.MMDL_MODEL_BYTES
+        let old_to: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let old_do: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        let tl: u64 = std.bytes.load_u16_le(raw, off + 24u64).to_u64()
+        let dl: u64 = std.bytes.load_u16_le(raw, off + 26u64).to_u64()
+
+        mod_buf.push_bytes(raw[off..off + 16u64])
+        mod_buf.push_u32_le(tc.to_u32())
+        mod_buf.push_u32_le(dc.to_u32())
+        mod_buf.push_bytes(raw[off + 24u64..off + datapack.MMDL_MODEL_BYTES])
+        if tl > 0u64 {
+            let ts: u64 = src_tex_off + old_to * datapack.MMDL_TEXTURE_BYTES
+            tex_buf.push_bytes(raw[ts..ts + tl * datapack.MMDL_TEXTURE_BYTES])
+            tc += tl
+        }
+        if dl > 0u64 {
+            let ds: u64 = src_disp_off + old_do * datapack.MMDL_DISPLAY_BYTES
+            disp_buf.push_bytes(raw[ds..ds + dl * datapack.MMDL_DISPLAY_BYTES])
+            dc += dl
+        }
+        mi += 1u64
+    }
+
+    let bi: u64 = 0u64
+    while bi < b_refs.len() {
+        let rf: FuseMmdlRef = b_refs[bi]
+        let raw: [u8] = inputs[rf.src_idx].view_of()
+        let src_bs_off: u64 = std.bytes.load_u32_le(raw, 32u64).to_u64()
+        let src_var_off: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+        let off: u64 = src_bs_off + rf.rec_idx * datapack.MMDL_BLOCKSTATE_BYTES
+        let bh: u64 = std.bytes.load_u64_le(raw, off)
+        let old_vo: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let vl: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        let old_mo: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let ml: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+
+        let new_vo: u32 = vc.to_u32()
+        if vl > 0u64 {
+            let vs: u64 = src_var_off + old_vo * datapack.MMDL_VARIANT_BYTES
+            var_buf.push_bytes(raw[vs..vs + vl * datapack.MMDL_VARIANT_BYTES])
+            vc += vl
+        }
+        let new_mo: u32 = vc.to_u32()
+        if ml > 0u64 {
+            let ms: u64 = src_var_off + old_mo * datapack.MMDL_VARIANT_BYTES
+            var_buf.push_bytes(raw[ms..ms + ml * datapack.MMDL_VARIANT_BYTES])
+            vc += ml
+        }
+        bs_buf.push_u64_le(bh)
+        bs_buf.push_u32_le(new_vo)
+        bs_buf.push_u32_le(vl.to_u32())
+        bs_buf.push_u32_le(new_mo)
+        bs_buf.push_u32_le(ml.to_u32())
+        bi += 1u64
+    }
+
+    let mc: u64 = m_refs.len()
+    let bc: u64 = b_refs.len()
+    let out_bs_off: u64 = datapack.MMDL_HEADER_BYTES + mc * datapack.MMDL_MODEL_BYTES
+    let out_tex_off: u64 = out_bs_off + bc * datapack.MMDL_BLOCKSTATE_BYTES
+    let out_disp_off: u64 = out_tex_off + tc * datapack.MMDL_TEXTURE_BYTES
+    let out_var_off: u64 = out_disp_off + dc * datapack.MMDL_DISPLAY_BYTES
+    let total: u64 = out_var_off + vc * datapack.MMDL_VARIANT_BYTES
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(datapack.MMDL_MAGIC)
+    out.push_u32_le(datapack.MMDL_VERSION)
+    out.push_u32_le(mc.to_u32())
+    out.push_u32_le(bc.to_u32())
+    out.push_u32_le(tc.to_u32())
+    out.push_u32_le(dc.to_u32())
+    out.push_u32_le(vc.to_u32())
+    out.push_u32_le(datapack.MMDL_FLAG_METADATA)
+    out.push_u32_le(out_bs_off.to_u32())
+    out.push_u32_le(out_tex_off.to_u32())
+    out.push_u32_le(out_disp_off.to_u32())
+    out.push_u32_le(out_var_off.to_u32())
+    if mod_buf.len() > 0u64 { out.push_bytes(mod_buf.view_of()) }
+    if bs_buf.len() > 0u64 { out.push_bytes(bs_buf.view_of()) }
+    if tex_buf.len() > 0u64 { out.push_bytes(tex_buf.view_of()) }
+    if disp_buf.len() > 0u64 { out.push_bytes(disp_buf.view_of()) }
+    if var_buf.len() > 0u64 { out.push_bytes(var_buf.view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct FuseLocChunk {
+    /// Index into `FuseLocaleMerger.tags`.
+    pub locale_idx: u32
+    /// Valid `text.MLOC` v1 payload bytes in precedence order.
+    pub mloc1: Vec<u8>
+}
+
+priv struct FuseLocaleMerger {
+    /// Lowercase ASCII locale tags (length `1..=16`).
+    pub tags: Vec<str>
+    /// Map from lowercase locale tag to index in `tags`.
+    pub tag_idx: Map<str, u32>
+    /// Queued `MLOC` v1 chunks in precedence order (first-wins when finishing).
+    pub chunks: Vec<FuseLocChunk>
+}
+
+priv fn fuse_loc_new() -> FuseLocaleMerger {
+    FuseLocaleMerger {
+        tags: Vec.new<str>()
+        tag_idx: Map.new<str, u32>()
+        chunks: Vec.new<FuseLocChunk>()
+    }
+}
+
+priv fn fuse_loc_intern(mut m: FuseLocaleMerger, raw_tag: str) -> Option<u32> {
+    let low: str = prim.ascii_to_lower(raw_tag.trim())
+    if low.len() == 0u64 || low.len() > datapack.MLOC2_TAG_BYTES {
+        return .None
+    }
+    let b: [u8] = low
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 0u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    if m.tag_idx.lookup(low) is .Some(existing) {
+        return .Some(existing)
+    }
+    let idx: u32 = m.tags.len().to_u32()
+    m.tag_idx.insert(low.clone(), idx)
+    m.tags.push(move low)
+    .Some(idx)
+}
+
+priv fn fuse_loc_add_mloc1(mut m: FuseLocaleMerger, locale: str, raw: [u8]) {
+    if !text.verify_mloc(raw) {
+        return
+    }
+    if text.locale_count(raw) == 0u32 {
+        return
+    }
+    if fuse_loc_intern(mut m, locale) is .Some(idx) {
+        m.chunks.push(FuseLocChunk {
+            locale_idx: idx
+            mloc1: fuse_clone_slice(raw)
+        })
+    }
+}
+
+priv fn fuse_loc_add_mloc2(mut m: FuseLocaleMerger, raw: [u8]) {
+    if !datapack.verify_mloc2(raw) {
+        return
+    }
+    let lcnt: u16 = datapack.mloc2_locale_count(raw)
+    let li: u16 = 0u16
+    while li < lcnt {
+        if datapack.mloc2_locale_tag_at(raw, li) is .Some(tag_bytes) {
+            if fuse_try_utf8_str(tag_bytes) is .Some(tag_str) {
+                if datapack.mloc2_locale_slice_at(raw, li) is .Some(blob) {
+                    fuse_loc_add_mloc1(mut m, tag_str, blob)
+                }
+            }
+        }
+        li += 1u16
+    }
+}
+
+priv fn fuse_loc_add_lang_file(mut m: FuseLocaleMerger, locale: str, is_json: bool, raw: [u8]) {
+    let body: [u8] = if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        raw[3u64..raw.len()]
+    } else {
+        raw
+    }
+    let .Some(src) = fuse_try_utf8_str(body) else {
+        return
+    }
+    let blob: Vec<u8> = if is_json {
+        text.parse_mc_lang_json(src).finish()
+    } else {
+        text.parse_mc_lang_17(src).finish()
+    }
+    fuse_loc_add_mloc1(mut m, locale, blob.view_of())
+}
+
+priv fn fuse_loc_stream_mloc1_first_wins(raw: [u8], mut b: text.LocaleBuilder, mut seen: Map<str, bool>) {
+    if raw.len() < text.LOCALE_HEADER_BYTES {
+        return
+    }
+    let count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let pool_len: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let pool_start: u64 = text.LOCALE_HEADER_BYTES + count * FUSE_MLOC1_ENTRY_BYTES
+    if pool_start > raw.len() || pool_len > raw.len() - pool_start {
+        return
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = text.LOCALE_HEADER_BYTES + i * FUSE_MLOC1_ENTRY_BYTES
+        let ko: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let kl: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        let vo: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let vl: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        if ko <= pool_len && kl <= pool_len - ko && vo <= pool_len && vl <= pool_len - vo {
+            let ks: str = slice_to_str_lossy(raw[pool_start + ko..pool_start + ko + kl])
+            if !seen.contains(ks) {
+                let vs: str = slice_to_str_lossy(raw[pool_start + vo..pool_start + vo + vl])
+                seen.insert(ks.clone(), true)
+                b.add(ks, vs)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn fuse_loc_finish_mloc2(m: FuseLocaleMerger) -> Vec<u8> {
+    let loc_n: u64 = m.tags.len()
+    let order: Vec<u32> = Vec.with_capacity<u32>(loc_n)
+    let i: u64 = 0u64
+    while i < loc_n {
+        order.push(i.to_u32())
+        i += 1u64
+    }
+    if loc_n > 1u64 {
+        let os = order.view_of_mut()
+        std.slice.sort_by(mut os, |a: u32, b: u32| -> Ordering {
+            std.bytes.cmp(m.tags[a.to_u64()], m.tags[b.to_u64()])
+        })
+    }
+
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(loc_n)
+    let blob_offs: Vec<u32> = Vec.with_capacity<u32>(loc_n)
+    let default_idx: u16 = datapack.MLOC2_NO_DEFAULT
+    let data_base: u64 = fuse_align_up_8(datapack.MLOC2_HEADER_BYTES + loc_n * datapack.MLOC2_DIR_BYTES)
+    let cur_off: u64 = data_base
+
+    i = 0u64
+    while i < loc_n {
+        let orig_idx: u32 = order[i]
+        if std.bytes.eq(m.tags[orig_idx.to_u64()], "en_us") {
+            default_idx = i.to_u16()
+        }
+        let lb: text.LocaleBuilder = text.LocaleBuilder.new()
+        let seen: Map<str, bool> = Map.new<str, bool>()
+        let ci: u64 = 0u64
+        while ci < m.chunks.len() {
+            if m.chunks[ci].locale_idx == orig_idx {
+                fuse_loc_stream_mloc1_first_wins(m.chunks[ci].mloc1.view_of(), mut lb, mut seen)
+            }
+            ci += 1u64
+        }
+        let blob: Vec<u8> = text.LocaleBuilder.finish(move lb)
+        let blen: u64 = blob.len()
+        blob_offs.push(cur_off.to_u32())
+        cur_off = fuse_align_up_8(cur_off + blen)
+        blobs.push(move blob)
+        i += 1u64
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cur_off)
+    out.push_u32_le(datapack.MLOC2_MAGIC)
+    out.push_u32_le(datapack.MLOC2_VERSION)
+    out.push_u16_le(loc_n.to_u16())
+    out.push_u16_le(default_idx)
+    out.push_u32_le(0u32)
+
+    i = 0u64
+    while i < loc_n {
+        let orig_idx: u32 = order[i]
+        let tag_bytes: [u8] = m.tags[orig_idx.to_u64()]
+        let ti: u64 = 0u64
+        while ti < datapack.MLOC2_TAG_BYTES {
+            if ti < tag_bytes.len() {
+                out.push_byte(tag_bytes[ti])
+            } else {
+                out.push_byte(0u8)
+            }
+            ti += 1u64
+        }
+        out.push_u32_le(blob_offs[i])
+        out.push_u32_le(blobs[i].len().to_u32())
+        i += 1u64
+    }
+    while out.len() < data_base {
+        out.push_byte(0u8)
+    }
+    i = 0u64
+    while i < loc_n {
+        let target: u64 = blob_offs[i].to_u64()
+        while out.len() < target {
+            out.push_byte(0u8)
+        }
+        out.push_bytes(blobs[i].view_of())
+        i += 1u64
+    }
+    while out.len() < cur_off {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fuse_merge_text_mlc2(inputs: Vec<Vec<u8>>) -> Vec<u8> {
+    if inputs.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    if inputs.len() == 1u64 {
+        return fuse_clone_slice(inputs[0u64].view_of())
+    }
+    let mb: text.Mloc2Builder = text.Mloc2Builder.new()
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let si: u64 = 0u64
+    while si < inputs.len() {
+        let raw: [u8] = inputs[si].view_of()
+        if text.verify_mloc2(raw) {
+            if text.Mloc2Reader.open(raw) is .Some(rd) {
+                let loc_n: u32 = rd.locale_count()
+                let total_e: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+                let pool_len: u64 = std.bytes.load_u32_le(raw, 20u64).to_u64()
+                let entries_off: u64 = text.MLOC2_HEADER_BYTES + loc_n.to_u64() * text.MLOC2_LOCALE_BYTES
+                let pool_off: u64 = entries_off + total_e * text.MLOC2_ENTRY_BYTES
+                let li: u32 = 0u32
+                while li < loc_n {
+                    if rd.locale_tag(li) is .Some(tag_bytes) {
+                        let tag_str: str = slice_to_str_lossy(tag_bytes)
+                        let tag_h: u64 = std.hash.xxh64(tag_str, 0u64)
+                        let doff: u64 = text.MLOC2_HEADER_BYTES + li.to_u64() * text.MLOC2_LOCALE_BYTES
+                        let first_e: u64 = std.bytes.load_u32_le(raw, doff + 16u64).to_u64()
+                        let cnt_e: u64 = std.bytes.load_u32_le(raw, doff + 20u64).to_u64()
+                        let ei: u64 = 0u64
+                        while ei < cnt_e {
+                            let eoff: u64 = entries_off + (first_e + ei) * text.MLOC2_ENTRY_BYTES
+                            let kh: u64 = std.bytes.load_u64_le(raw, eoff)
+                            let vo: u64 = std.bytes.load_u32_le(raw, eoff + 8u64).to_u64()
+                            let vl: u64 = std.bytes.load_u32_le(raw, eoff + 12u64).to_u64()
+                            let ck: u64 = tag_h ^ ((kh << 17u64) | (kh >> 47u64))
+                            if !seen.contains(ck) && vo <= pool_len && vl <= pool_len - vo {
+                                seen.insert(ck, true)
+                                let val_s: str = slice_to_str_lossy(raw[pool_off + vo..pool_off + vo + vl])
+                                mb.add_hash(tag_str, kh, val_s)
+                            }
+                            ei += 1u64
+                        }
+                    }
+                    li += 1u32
+                }
+            }
+        }
+        si += 1u64
+    }
+    text.Mloc2Builder.finish(move mb)
+}
+
+priv struct FuseAssetStage {
+    /// Total unique asset entries written to `SECT_ASSET_VFS`.
+    pub asset_count: u64
+    /// `xxh64(path, 0)` hashes for accepted `SECT_ASSET_VFS` entries.
+    pub asset_hashes: Vec<u64>
+    /// Deduplication set of accepted `xxh64(path, 0)` hashes (first-wins).
+    pub seen_assets: Map<u64, bool>
+    /// Tag compiler accumulating `data/*/tags/**` JSON payloads.
+    pub tc: datapack.TagCompiler
+    /// `true` once at least one tag JSON file was staged.
+    pub has_dp_tags: bool
+    /// Raw recipes staged for compilation once the merged `MTAG` is ready.
+    pub staged_recipes: Vec<StagedRecipe>
+    /// Deduplication set of claimed `recipe_id_hash` values (first-wins).
+    pub seen_recipes: Map<u64, bool>
+    /// Model and blockstate compiler accumulating `assets/*/models|blockstates/**`.
+    pub mc: datapack.ModelCompiler
+    /// `true` once at least one model or blockstate JSON file was staged.
+    pub has_dp_models: bool
+    /// Deduplication set of claimed `model_hash` values (first-wins).
+    pub seen_models: Map<u64, bool>
+    /// Deduplication set of claimed `block_hash` values (first-wins).
+    pub seen_blockstates: Map<u64, bool>
+    /// Localization merger normalizing `lang` files, `MLOC` v1, and `MLOC` v2 into `datapack.MLOC2`.
+    pub loc: FuseLocaleMerger
+    /// Pre-compiled `text.MLC2` blobs retained only when no `MLOC` v1/v2 or `lang` entries exist.
+    pub mlc2s: Vec<Vec<u8>>
+    /// Pre-compiled `MCNT` blobs (including trailing `MSHP`, `MSH2`, `MBSP`).
+    pub mcnts: Vec<Vec<u8>>
+    /// Pre-compiled `MTAG` blobs with non-zero tag count.
+    pub mtags: Vec<Vec<u8>>
+    /// Pre-compiled `MRC2` blobs with non-zero recipe count.
+    pub mrcps: Vec<Vec<u8>>
+    /// Pre-compiled `MMDL` blobs with non-zero model or blockstate count.
+    pub mmdls: Vec<Vec<u8>>
+    /// Whether any merged `.clot` carried a valid `MTAG` section or subtable.
+    pub saw_mtag: bool
+    /// Whether any merged `.clot` carried a valid `MRC2` section.
+    pub saw_mrcp: bool
+    /// Whether any merged `.clot` carried a valid `MMDL` metadata section.
+    pub saw_mmdl: bool
+    /// Whether any merged `.clot` carried a localization section.
+    pub saw_mloc: bool
+    /// First opaque non-`MRC2` `SECT_RECIPE_GRAPH` payload seen (preserved when no `MRC2` exists).
+    pub raw_mrcp_fallback: Vec<u8>
+    /// First opaque non-metadata `SECT_MODELS_PACK` payload seen (preserved when no `MMDL` metadata exists).
+    pub raw_mmdl_fallback: Vec<u8>
+    /// First opaque non-`MLOC` `SECT_LOCALIZATION` payload seen (preserved when no `MLOC` exists).
+    pub raw_mloc_fallback: Vec<u8>
+    /// `SECT_BIN_TABLES` FourCC tags in precedence order.
+    pub bin_tags: Vec<u32>
+    /// `SECT_BIN_TABLES` payloads corresponding to `bin_tags`.
+    pub bin_payloads: Vec<Vec<u8>>
+    /// Optional index into `bin_tags` aliased by `FOURCC_BMOD` (`-1` when absent).
+    pub bmod_alias_idx: i64
+    /// Extra loaded mod ID hashes unlocked by imported companion addon JARs (such as `mekanismgenerators`).
+    pub extra_loaded_mods: Vec<u64>
+    /// Count of external `.clot` images ingested.
+    pub merged_clot_count: u64
+    /// Summary labels for upstream archives imported via `import.bcfg`.
+    pub upstream_imported: Vec<str>
+    /// Mod identifiers whose `import.bcfg` had no matching archive.
+    pub upstream_skipped: Vec<str>
+    /// Non-fatal diagnostics gathered during datapack compilation.
+    pub warnings: Vec<str>
+}
+
+priv struct FuseStageFinal {
+    /// Final `SECT_ASSET_VFS` entry count.
+    pub asset_count: u64
+    /// Final accepted `xxh64(path, 0)` hashes.
+    pub asset_hashes: Vec<u64>
+    /// Count of external `.clot` images ingested.
+    pub merged_clot_count: u64
+    /// Summary labels for imported upstream archives.
+    pub upstream_imported: Vec<str>
+    /// Skipped upstream mod identifiers.
+    pub upstream_skipped: Vec<str>
+}
+
+priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
+    let tc: datapack.TagCompiler = datapack.TagCompiler.new()
+    tc.set_oredict_aliases(true)
+    if seed_c_tags {
+        let _seeded: u64 = datapack.seed_conventional_c_tags(mut tc)
+    }
+    FuseAssetStage {
+        asset_count: 0u64
+        asset_hashes: Vec.new<u64>()
+        seen_assets: Map.new<u64, bool>()
+        tc: move tc
+        has_dp_tags: false
+        staged_recipes: Vec.new<StagedRecipe>()
+        seen_recipes: Map.new<u64, bool>()
+        mc: datapack.ModelCompiler.new()
+        has_dp_models: false
+        seen_models: Map.new<u64, bool>()
+        seen_blockstates: Map.new<u64, bool>()
+        loc: fuse_loc_new()
+        mlc2s: Vec.new<Vec<u8>>()
+        mcnts: Vec.new<Vec<u8>>()
+        mtags: Vec.new<Vec<u8>>()
+        mrcps: Vec.new<Vec<u8>>()
+        mmdls: Vec.new<Vec<u8>>()
+        saw_mtag: false
+        saw_mrcp: false
+        saw_mmdl: false
+        saw_mloc: false
+        raw_mrcp_fallback: Vec.new<u8>()
+        raw_mmdl_fallback: Vec.new<u8>()
+        raw_mloc_fallback: Vec.new<u8>()
+        bin_tags: Vec.new<u32>()
+        bin_payloads: Vec.new<Vec<u8>>()
+        bmod_alias_idx: -1i64
+        extra_loaded_mods: Vec.new<u64>()
+        merged_clot_count: 0u64
+        upstream_imported: Vec.new<str>()
+        upstream_skipped: Vec.new<str>()
+        warnings: Vec.new<str>()
+    }
+}
+
+priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_path: str, data: [u8]) -> bool {
+    let h: u64 = std.hash.xxh64(ns_path, 0u64)
+    if st.seen_assets.contains(h) {
+        return false
+    }
+    st.seen_assets.insert(h, true)
+    cb.add_asset(ns_path, data)
+    st.asset_hashes.push(h)
+    st.asset_count += 1u64
+    true
+}
+
+priv fn fuse_stage_add_c_tags_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder) -> u64 {
+    let entries: Vec<datapack.CTagEntry> = datapack.build_conventional_c_tags()
+    let added: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries.get_view(i) is .Some(entry) {
+            if fuse_stage_add_vfs(mut st, mut cb, entry.path, entry.json) {
+                added += 1u64
+            }
+        }
+        i += 1u64
+    }
+    added
+}
+
+priv fn fuse_stage_datapack_file(mut st: FuseAssetStage, pack_path: str, raw: [u8]) {
+    if pack_path.starts_with("data/") {
+        if datapack.parse_tag_path(pack_path) is .Some((kind, tag_id)) {
+            if st.tc.add_json(kind, tag_id, raw, mut st.warnings) {
+                st.has_dp_tags = true
+            }
+        } else if datapack.parse_recipe_path(pack_path) is .Some(recipe_id) {
+            let rh: u64 = datapack.id_hash(recipe_id)
+            if !st.seen_recipes.contains(rh) {
+                st.seen_recipes.insert(rh, true)
+                st.staged_recipes.push(StagedRecipe {
+                    recipe_id: move recipe_id
+                    raw: fuse_clone_slice(raw)
+                })
+            }
+        }
+    } else if pack_path.starts_with("assets/") {
+        if datapack.parse_model_path(pack_path) is .Some(model_id) {
+            let mh: u64 = datapack.id_hash(model_id)
+            if !st.seen_models.contains(mh) {
+                st.seen_models.insert(mh, true)
+                if st.mc.add_model_json(model_id, raw, mut st.warnings) {
+                    st.has_dp_models = true
+                }
+            }
+        } else if datapack.parse_blockstate_path(pack_path) is .Some(block_id) {
+            let bh: u64 = datapack.id_hash(block_id)
+            if !st.seen_blockstates.contains(bh) {
+                st.seen_blockstates.insert(bh, true)
+                if st.mc.add_blockstate_json(block_id, raw, mut st.warnings) {
+                    st.has_dp_models = true
+                }
+            }
+        } else if datapack.parse_lang_path(pack_path) is .Some((locale_code, is_json)) {
+            fuse_loc_add_lang_file(mut st.loc, locale_code, is_json, raw)
+        }
+    }
+}
+
+priv fn fuse_stage_has_bin_tag(st: FuseAssetStage, fourcc: u32) -> bool {
+    if fourcc == FOURCC_BMOD && st.bmod_alias_idx >= 0i64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < st.bin_tags.len() {
+        if st.bin_tags[i] == fourcc {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fuse_stage_add_bin_subtable(mut st: FuseAssetStage, fourcc: u32, data: [u8]) -> i64 {
+    if fuse_stage_has_bin_tag(st, fourcc) {
+        return -1i64
+    }
+    let idx: i64 = st.bin_tags.len().to_i64()
+    st.bin_tags.push(fourcc)
+    st.bin_payloads.push(fuse_clone_slice(data))
+    idx
+}
+
+priv fn fuse_stage_ingest_clot_bytes(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    label: str,
+    raw: [u8],
+    skip_license: bool,
+) -> Result<(), str> {
+    match pack.verify_header(raw) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err("${label}: invalid .clot header: ${format_clot_err(error)}"),
+    }
+    match pack.verify_digest(raw) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err("${label}: invalid .clot digest: ${format_clot_err(error)}"),
+    }
+
+    // Slot 4: SECT_ASSET_VFS (deduplicated by xxh64(path), first-mod precedence).
+    let n: u64 = pack.asset_count(raw).to_u64()
+    let vfs_sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    if n > 0u64 {
+        if n * FUSE_ASSET_STRIDE_BYTES != vfs_sec.len() {
+            return .Err("${label}: malformed SECT_ASSET_VFS stride")
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let stored_h: u64 = std.bytes.load_u64_le(vfs_sec, i * 8u64)
+            let p_off: u64 = std.bytes.load_u32_le(vfs_sec, 8u64 * n + i * 4u64).to_u64()
+            let p_len: u64 = std.bytes.load_u32_le(vfs_sec, 12u64 * n + i * 4u64).to_u64()
+            let d_off: u64 = std.bytes.load_u64_le(vfs_sec, 16u64 * n + i * 8u64)
+            let d_len: u64 = std.bytes.load_u32_le(vfs_sec, 24u64 * n + i * 4u64).to_u64()
+            if p_off > arena.len() || p_len > arena.len() - p_off || d_off > arena.len() || d_len > arena.len() - d_off {
+                return .Err("${label}: SECT_ASSET_VFS entry ${i} out of DATA_ARENA bounds")
+            }
+            let p_bytes: [u8] = arena[p_off..p_off + p_len]
+            let d_bytes: [u8] = arena[d_off..d_off + d_len]
+            if fuse_try_utf8_str(p_bytes) is .Some(p_str) {
+                if std.hash.xxh64(p_str, 0u64) != stored_h {
+                    return .Err("${label}: SECT_ASSET_VFS hash mismatch for '${p_str}'")
+                }
+                if !(skip_license && p_str == importer.LICENSE_ASSET_PATH) {
+                    let _added: bool = fuse_stage_add_vfs(mut st, mut cb, p_str, d_bytes)
+                    if p_str.starts_with("data/") || p_str.starts_with("assets/") {
+                        fuse_stage_datapack_file(mut st, p_str, d_bytes)
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    // Slot 10: SECT_CONTENT_DEFS (`MCNT` with optional `MSH2`/`MBSP`) or `MTAG`.
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    if s10.len() >= 4u64 {
+        let magic: u32 = std.bytes.load_u32_le(s10, 0u64)
+        if magic == content.CONTENT_MAGIC {
+            match content.ContentPackView.open(s10) {
+                .Ok { .. } => st.mcnts.push(fuse_clone_slice(s10)),
+                .Err { .. } => return .Err("${label}: corrupt MCNT payload in SECT_CONTENT_DEFS"),
+            }
+        } else if magic == datapack.MTAG_MAGIC {
+            if !datapack.verify_mtag(s10) {
+                return .Err("${label}: corrupt MTAG payload in SECT_CONTENT_DEFS")
+            }
+            st.saw_mtag = true
+            if datapack.mtag_tag_count(s10) > 0u32 {
+                st.mtags.push(fuse_clone_slice(s10))
+            }
+        }
+    }
+
+    // Slot 11: SECT_RECIPE_GRAPH (`MRC2`).
+    let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    if s11.len() > 0u64 {
+        if datapack.verify_mrcp2(s11) {
+            st.saw_mrcp = true
+            let rn: u32 = datapack.mrcp2_recipe_count(s11)
+            if rn > 0u32 {
+                let ri: u32 = 0u32
+                while ri < rn {
+                    if datapack.mrcp2_recipe_at(s11, ri) is .Some(rec) {
+                        if !st.seen_recipes.contains(rec.recipe_id_hash) {
+                            st.seen_recipes.insert(rec.recipe_id_hash, true)
+                        }
+                    }
+                    ri += 1u32
+                }
+                st.mrcps.push(fuse_clone_slice(s11))
+            }
+        } else if st.raw_mrcp_fallback.len() == 0u64 {
+            st.raw_mrcp_fallback = fuse_clone_slice(s11)
+        }
+    }
+
+    // Slot 12: SECT_MODELS_PACK (`MMDL`).
+    let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+    if s12.len() > 0u64 {
+        if datapack.verify_mmdl(s12) {
+            st.saw_mmdl = true
+            let mc: u64 = std.bytes.load_u32_le(s12, 8u64).to_u64()
+            let bc: u64 = std.bytes.load_u32_le(s12, 12u64).to_u64()
+            if mc + bc > 0u64 {
+                let bs_off: u64 = std.bytes.load_u32_le(s12, 32u64).to_u64()
+                let mi: u64 = 0u64
+                while mi < mc {
+                    let mh: u64 = std.bytes.load_u64_le(s12, datapack.MMDL_HEADER_BYTES + mi * datapack.MMDL_MODEL_BYTES)
+                    if !st.seen_models.contains(mh) {
+                        st.seen_models.insert(mh, true)
+                    }
+                    mi += 1u64
+                }
+                let bi: u64 = 0u64
+                while bi < bc {
+                    let bh: u64 = std.bytes.load_u64_le(s12, bs_off + bi * datapack.MMDL_BLOCKSTATE_BYTES)
+                    if !st.seen_blockstates.contains(bh) {
+                        st.seen_blockstates.insert(bh, true)
+                    }
+                    bi += 1u64
+                }
+                st.mmdls.push(fuse_clone_slice(s12))
+            }
+        } else if st.raw_mmdl_fallback.len() == 0u64 {
+            st.raw_mmdl_fallback = fuse_clone_slice(s12)
+        }
+    }
+
+    // Slot 13: SECT_LOCALIZATION (`MLOC` v1, `datapack.MLOC` v2, or `text.MLC2`).
+    let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+    if s13.len() >= 4u64 {
+        if datapack.verify_mloc2(s13) {
+            st.saw_mloc = true
+            fuse_loc_add_mloc2(mut st.loc, s13)
+        } else if text.verify_mloc(s13) {
+            st.saw_mloc = true
+            fuse_loc_add_mloc1(mut st.loc, "en_us", s13)
+        } else if text.verify_mloc2(s13) {
+            st.saw_mloc = true
+            st.mlc2s.push(fuse_clone_slice(s13))
+        } else if st.raw_mloc_fallback.len() == 0u64 {
+            st.raw_mloc_fallback = fuse_clone_slice(s13)
+        }
+    }
+
+    // Slot 5: SECT_BIN_TABLES (extract `MTAG`/`MCNT` for structured merging; keep other FourCC subtables).
+    let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    let subs: Vec<BinSubtableInfo> = list_bin_subtables(s5)
+    let local_offs: Vec<u64> = Vec.new<u64>()
+    let local_lens: Vec<u64> = Vec.new<u64>()
+    let local_dst: Vec<i64> = Vec.new<i64>()
+    let deferred_bmod: Option<BinSubtableInfo> = .None
+    let bi: u64 = 0u64
+    while bi < subs.len() {
+        let sub: BinSubtableInfo = subs[bi]
+        let payload: [u8] = s5[sub.offset..sub.offset + sub.bytes]
+        if sub.fourcc == datapack.MTAG_MAGIC {
+            if datapack.verify_mtag(payload) {
+                st.saw_mtag = true
+                if datapack.mtag_tag_count(payload) > 0u32 {
+                    st.mtags.push(fuse_clone_slice(payload))
+                }
+            }
+        } else if sub.fourcc == content.CONTENT_MAGIC {
+            if content.ContentPackView.open(payload) is .Ok { .. } {
+                st.mcnts.push(fuse_clone_slice(payload))
+            }
+        } else if sub.fourcc == FOURCC_BMOD {
+            if deferred_bmod is .None {
+                deferred_bmod = .Some(sub)
+            }
+        } else {
+            let dst_idx: i64 = fuse_stage_add_bin_subtable(mut st, sub.fourcc, payload)
+            if dst_idx >= 0i64 {
+                local_offs.push(sub.offset)
+                local_lens.push(sub.bytes)
+                local_dst.push(dst_idx)
+            }
+        }
+        bi += 1u64
+    }
+    if deferred_bmod is .Some(bsub) {
+        if !fuse_stage_has_bin_tag(st, FOURCC_BMOD) {
+            let aliased: bool = false
+            let li: u64 = 0u64
+            while li < local_offs.len() {
+                if local_offs[li] == bsub.offset && local_lens[li] == bsub.bytes && st.bmod_alias_idx < 0i64 {
+                    st.bmod_alias_idx = local_dst[li]
+                    aliased = true
+                    break
+                }
+                li += 1u64
+            }
+            if !aliased {
+                let _ = fuse_stage_add_bin_subtable(mut st, FOURCC_BMOD, s5[bsub.offset..bsub.offset + bsub.bytes])
+            }
+        }
+    }
+
+    st.merged_clot_count += 1u64
+    .Ok(())
+}
+
+priv fn fuse_stage_ingest_clot_file(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    path: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match fs_read_bytes(path) {
+        .Some(bytes) => fuse_stage_ingest_clot_bytes(mut st, mut cb, path, bytes.view_of(), false),
+        .None => .Err("cannot read --merge-clot file: ${path}"),
+    }
+}
+
+priv fn fuse_stage_ingest_mod_dir(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    mod_id: str,
+    mod_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let adir: str = pjoin(mod_dir, "assets")
+    if fs_is_dir(adir) {
+        let rels: Vec<str> = Vec.new<str>()
+        collect_files_rec(adir, "", mut rels)
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            let full: str = pjoin(adir, rels[ri])
+            match fs_read_bytes(full) {
+                .Some(data) => {
+                    let ns_path: str = make_asset_ns_path(mod_id, rels[ri])
+                    let _ = fuse_stage_add_vfs(mut st, mut cb, ns_path, data.view_of())
+                    let pack_path: str = pjoin("assets", rels[ri])
+                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                },
+                .None => return .Err("cannot read asset ${full}"),
+            }
+            ri += 1u64
+        }
+    }
+    let ddir: str = pjoin(mod_dir, "data")
+    if fs_is_dir(ddir) {
+        let drels: Vec<str> = Vec.new<str>()
+        collect_files_rec(ddir, "", mut drels)
+        let di: u64 = 0u64
+        while di < drels.len() {
+            let full: str = pjoin(ddir, drels[di])
+            match fs_read_bytes(full) {
+                .Some(data) => {
+                    let pack_path: str = pjoin("data", drels[di])
+                    let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                },
+                .None => return .Err("cannot read data file ${full}"),
+            }
+            di += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn fuse_stage_ingest_assets_dir(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let names: Vec<str> = fs_list_sorted_names(dir)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i]
+        let full: str = pjoin(dir, nm)
+        if !fs_is_dir(full) && fuse_ends_with_ci(nm, ".clot") {
+            match fuse_stage_ingest_clot_file(mut st, mut cb, full) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+        }
+        i += 1u64
+    }
+    let adir: str = pjoin(dir, "assets")
+    if fs_is_dir(adir) {
+        let rels: Vec<str> = Vec.new<str>()
+        collect_files_rec(adir, "", mut rels)
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            let full: str = pjoin(adir, rels[ri])
+            match fs_read_bytes(full) {
+                .Some(data) => {
+                    let pack_path: str = pjoin("assets", rels[ri])
+                    let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                },
+                .None => return .Err("cannot read asset ${full}"),
+            }
+            ri += 1u64
+        }
+    }
+    let ddir: str = pjoin(dir, "data")
+    if fs_is_dir(ddir) {
+        let drels: Vec<str> = Vec.new<str>()
+        collect_files_rec(ddir, "", mut drels)
+        let di: u64 = 0u64
+        while di < drels.len() {
+            let full: str = pjoin(ddir, drels[di])
+            match fs_read_bytes(full) {
+                .Some(data) => {
+                    let pack_path: str = pjoin("data", drels[di])
+                    let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                },
+                .None => return .Err("cannot read data file ${full}"),
+            }
+            di += 1u64
+        }
+    }
+    let meta_path: str = pjoin(dir, "pack.mcmeta")
+    if fs_exists(meta_path) && !fs_is_dir(meta_path) {
+        if fs_read_bytes(meta_path) is .Some(data) {
+            let _ = fuse_stage_add_vfs(mut st, mut cb, "pack.mcmeta", data.view_of())
+        }
+    }
+    .Ok(())
+}
+
+priv fn fuse_jar_stem_matches_token(stem_lower: str, raw_tok: str) -> bool {
+    let tok: str = prim.ascii_to_lower(raw_tok)
+    if tok.len() == 0u64 {
+        return false
+    }
+    if stem_lower == tok {
+        return true
+    }
+    if stem_lower.len() > tok.len() && stem_lower.starts_with(tok) {
+        let sep: u8 = stem_lower.byte(tok.len())
+        return sep == '-' || sep == '_' || sep == '.'
+    }
+    false
+}
+
+priv fn fuse_any_mod_policy_wants_c_tags(
+    mod_dirs: Vec<str>,
+    order: [u32],
+    upstream_dirs: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    if upstream_dirs.len() == 0u64 {
+        return false
+    }
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let bcfg_path: str = pjoin(mod_dirs[order[oi].to_u64()], "import.bcfg")
+        if fs_exists(bcfg_path) && !fs_is_dir(bcfg_path) {
+            if fs_read_text(bcfg_path) is .Some(raw) {
+                if importer.parse_import_policy_bcfg(raw) is .Ok { value } {
+                    if value.include_c_tags {
+                        return true
+                    }
+                }
             }
         }
         oi += 1u64
     }
+    false
+}
 
-    let mtag: Vec<u8> = tc.finish(mut warnings)
-    let loaded_mods: Vec<u64> = Vec.with_capacity<u64>(order.len() + 1u64)
-    loaded_mods.push(datapack.id_hash("minecraft"))
-    oi = 0u64
+priv fn fuse_stage_ingest_upstream(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    mod_dirs: Vec<str>,
+    order: [u32],
+    upstream_dirs: Vec<str>,
+    mc_ver: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if upstream_dirs.len() == 0u64 {
+        return .Ok(())
+    }
+    let jar_paths: Vec<str> = Vec.new<str>()
+    let jar_stems: Vec<str> = Vec.new<str>()
+    let ui: u64 = 0u64
+    while ui < upstream_dirs.len() {
+        let udir: str = upstream_dirs[ui]
+        let names: Vec<str> = fs_list_sorted_names(udir)
+        let ni: u64 = 0u64
+        while ni < names.len() {
+            let nm: str = names[ni]
+            let full: str = pjoin(udir, nm)
+            if !fs_is_dir(full) && (fuse_ends_with_ci(nm, ".jar") || fuse_ends_with_ci(nm, ".zip")) {
+                let stem_raw: str = if nm.len() > 4u64 { nm[0u64..nm.len() - 4u64].clone() } else { nm.clone() }
+                jar_paths.push(move full)
+                jar_stems.push(prim.ascii_to_lower(stem_raw))
+            }
+            ni += 1u64
+        }
+        ui += 1u64
+    }
+
+    let imported_jars: Map<str, bool> = Map.new<str, bool>()
+    let combined_license: std.bytes.Bytes = std.bytes.Bytes.new()
+    let oi: u64 = 0u64
     while oi < order.len() {
-        loaded_mods.push(datapack.id_hash(mods[order[oi].to_u64()].id))
+        let mdir: str = mod_dirs[order[oi].to_u64()]
+        let bcfg_path: str = pjoin(mdir, "import.bcfg")
+        if fs_exists(bcfg_path) && !fs_is_dir(bcfg_path) {
+            let .Some(bcfg_raw) = fs_read_text(bcfg_path) else {
+                return .Err("cannot read ${bcfg_path}")
+            }
+            let policy: importer.ImportPolicy = match importer.parse_import_policy_bcfg(bcfg_raw) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err("${bcfg_path}: ${error}"),
+            }
+            if !importer.is_permissive_license(policy.license) {
+                return .Err("${bcfg_path}: rejected non-permissive license '${policy.license}'")
+            }
+
+            let matched: Vec<str> = Vec.new<str>()
+            let matched_ns: Vec<str> = Vec.new<str>()
+            // Primary matches on policy.mod_id first, then companion namespaces in allowed_asset_ns.
+            let ji: u64 = 0u64
+            while ji < jar_paths.len() {
+                if fuse_jar_stem_matches_token(jar_stems[ji], policy.mod_id) {
+                    matched.push(jar_paths[ji].clone())
+                    matched_ns.push(policy.mod_id.clone())
+                }
+                ji += 1u64
+            }
+            ji = 0u64
+            while ji < jar_paths.len() {
+                if !fuse_jar_stem_matches_token(jar_stems[ji], policy.mod_id) {
+                    let ai: u64 = 0u64
+                    while ai < policy.allowed_asset_ns.len() {
+                        let ns: str = policy.allowed_asset_ns[ai]
+                        if ns != policy.mod_id && ns != "minecraft" && fuse_jar_stem_matches_token(jar_stems[ji], ns) {
+                            matched.push(jar_paths[ji].clone())
+                            matched_ns.push(ns.clone())
+                            break
+                        }
+                        ai += 1u64
+                    }
+                }
+                ji += 1u64
+            }
+
+            if matched.len() == 0u64 {
+                st.upstream_skipped.push(policy.mod_id.clone())
+            } else {
+                let mi: u64 = 0u64
+                while mi < matched.len() {
+                    let jp: str = matched[mi].clone()
+                    if !imported_jars.contains(jp) {
+                        imported_jars.insert(jp.clone(), true)
+                        let .Some(zip_raw) = fs_read_bytes(jp) else {
+                            return .Err("cannot read upstream archive: ${jp}")
+                        }
+                        let out_opt: Option<importer.ImportOutput> = try {
+                            .Some(importer.compile_archive_with_policy(
+                                policy,
+                                mc_ver,
+                                zip_raw.view_of(),
+                                IMPORT_MAX_ATLAS_DIM,
+                                IMPORT_MAX_ENTRIES,
+                                IMPORT_MAX_TOTAL_UNCOMP,
+                            )?)
+                        } catch {
+                            e => return .Err("${jp}: ${format_zip_err(e)}"),
+                        }
+                        let .Some(imp_out) = out_opt else {
+                            return .Err("${jp}: upstream import failed")
+                        }
+                        match fuse_stage_ingest_clot_bytes(mut st, mut cb, jp, imp_out.clot_bytes.view_of(), true) {
+                            .Ok { .. } => (),
+                            .Err { error } => return .Err(move error),
+                        }
+                        if imp_out.license_md.len() > 0u64 {
+                            if combined_license.len() > 0u64 {
+                                combined_license.push_str("\n---\n\n")
+                            }
+                            combined_license.push_str(imp_out.license_md)
+                        }
+                        st.extra_loaded_mods.push(datapack.id_hash(matched_ns[mi]))
+                        let jbase: str = pbase(jp)
+                        st.upstream_imported.push("${policy.mod_id} <- ${jbase}")
+                    }
+                    mi += 1u64
+                }
+            }
+        }
         oi += 1u64
     }
-    let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(mc_code)
-    let ri: u64 = 0u64
-    while ri < staged_recipes.len() {
-        let _ = rc.add_json(
-            staged_recipes[ri].recipe_id,
-            staged_recipes[ri].raw.view_of(),
-            loaded_mods.view_of(),
-            mtag.view_of(),
-            mut warnings,
-        )
-        ri += 1u64
+    if combined_license.len() > 0u64 {
+        let _ = fuse_stage_add_vfs(mut st, mut cb, importer.LICENSE_ASSET_PATH, combined_license.view_of())
     }
-    let mrcp: Vec<u8> = rc.finish_with_tags(mtag.view_of())
-    let mmdl: Vec<u8> = mc.finish()
-    let mloc: Vec<u8> = lc.finish()
+    .Ok(())
+}
 
-    CompiledDatapackSections {
-        mtag: move mtag
-        mrcp: move mrcp
-        mmdl: move mmdl
-        mloc: move mloc
-        warnings: move warnings
+priv fn fuse_stage_ingest_extra(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    mod_dirs: Vec<str>,
+    order: [u32],
+    extra: FuseExtraOptions,
+    mc_ver: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < extra.merge_clots.len() {
+        match fuse_stage_ingest_clot_file(mut st, mut cb, extra.merge_clots[i]) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < extra.assets_dirs.len() {
+        match fuse_stage_ingest_assets_dir(mut st, mut cb, extra.assets_dirs[i]) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+        i += 1u64
+    }
+    fuse_stage_ingest_upstream(mut st, mut cb, mod_dirs, order, extra.upstream_dirs, mc_ver)
+}
+
+priv fn fuse_collect_loaded_mods(
+    mods: Vec<manifest.ModManifest>,
+    order: [u32],
+    extra: [u64],
+) -> Vec<u64> {
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let out: Vec<u64> = Vec.with_capacity<u64>(order.len() + extra.len() + 1u64)
+    let mc_h: u64 = datapack.id_hash("minecraft")
+    seen.insert(mc_h, true)
+    out.push(mc_h)
+    let i: u64 = 0u64
+    while i < order.len() {
+        let h: u64 = datapack.id_hash(mods[order[i].to_u64()].id)
+        if !seen.contains(h) {
+            seen.insert(h, true)
+            out.push(h)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < extra.len() {
+        if !seen.contains(extra[i]) {
+            seen.insert(extra[i], true)
+            out.push(extra[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fuse_stage_finalize_sections(
+    move st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    loaded_mods: [u64],
+    mc_code: u32,
+    emit_empty_dp: bool,
+) -> FuseStageFinal {
+    let warnings: Vec<str> = move st.warnings
+
+    // 1. MTAG (slot 10 when no MCNT is present, or SECT_BIN_TABLES subtable when MCNT occupies slot 10).
+    let want_mtag: bool = emit_empty_dp || st.has_dp_tags || st.saw_mtag || st.mtags.len() > 0u64
+    let mtag_bytes: Vec<u8> = if want_mtag {
+        let dp_mtag: Vec<u8> = st.tc.finish(mut warnings)
+        let mtag_inputs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(st.mtags.len() + 1u64)
+        mtag_inputs.push(move dp_mtag)
+        let ti: u64 = 0u64
+        while ti < st.mtags.len() {
+            mtag_inputs.push(fuse_clone_slice(st.mtags[ti].view_of()))
+            ti += 1u64
+        }
+        fuse_merge_mtag(mtag_inputs)
+    } else {
+        Vec.new<u8>()
+    }
+
+    // 2. MRC2 (slot 11).
+    let want_mrcp: bool = emit_empty_dp || st.staged_recipes.len() > 0u64 || st.saw_mrcp || st.mrcps.len() > 0u64
+    if want_mrcp {
+        let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(mc_code)
+        let ri: u64 = 0u64
+        while ri < st.staged_recipes.len() {
+            let _ = rc.add_json(
+                st.staged_recipes[ri].recipe_id,
+                st.staged_recipes[ri].raw.view_of(),
+                loaded_mods,
+                mtag_bytes.view_of(),
+                mut warnings,
+            )
+            ri += 1u64
+        }
+        let dp_mrcp: Vec<u8> = rc.finish_with_tags(mtag_bytes.view_of())
+        let mrcp_inputs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(st.mrcps.len() + 1u64)
+        mrcp_inputs.push(move dp_mrcp)
+        let mi: u64 = 0u64
+        while mi < st.mrcps.len() {
+            mrcp_inputs.push(fuse_clone_slice(st.mrcps[mi].view_of()))
+            mi += 1u64
+        }
+        let mrcp_bytes: Vec<u8> = fuse_merge_mrcp2(mrcp_inputs, mtag_bytes.view_of(), mc_code)
+        let mrcp_cnt: u32 = nonzero_u32(datapack.mrcp2_recipe_count(mrcp_bytes.view_of()))
+        cb.set_section_bytes(pack.SECT_RECIPE_GRAPH, mrcp_cnt, mrcp_bytes.view_of())
+    } else if st.raw_mrcp_fallback.len() > 0u64 {
+        cb.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, st.raw_mrcp_fallback.view_of())
+    }
+
+    // 3. MMDL (slot 12).
+    let want_mmdl: bool = emit_empty_dp || st.has_dp_models || st.saw_mmdl || st.mmdls.len() > 0u64
+    if want_mmdl {
+        let dp_mmdl: Vec<u8> = st.mc.finish()
+        let mmdl_inputs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(st.mmdls.len() + 1u64)
+        mmdl_inputs.push(move dp_mmdl)
+        let mi: u64 = 0u64
+        while mi < st.mmdls.len() {
+            mmdl_inputs.push(fuse_clone_slice(st.mmdls[mi].view_of()))
+            mi += 1u64
+        }
+        let mmdl_bytes: Vec<u8> = fuse_merge_mmdl(mmdl_inputs)
+        let mmdl_cnt: u32 = nonzero_u32(
+            datapack.mmdl_model_count(mmdl_bytes.view_of()) + datapack.mmdl_blockstate_count(mmdl_bytes.view_of())
+        )
+        cb.set_section_bytes(pack.SECT_MODELS_PACK, mmdl_cnt, mmdl_bytes.view_of())
+    } else if st.raw_mmdl_fallback.len() > 0u64 {
+        cb.set_section_bytes(pack.SECT_MODELS_PACK, 1u32, st.raw_mmdl_fallback.view_of())
+    }
+
+    // 4. MLOC2 / MLC2 (slot 13).
+    let has_loc_chunks: bool = st.loc.chunks.len() > 0u64
+    if has_loc_chunks || (emit_empty_dp && st.mlc2s.len() == 0u64) || (st.saw_mloc && st.mlc2s.len() == 0u64) {
+        let mloc_bytes: Vec<u8> = fuse_loc_finish_mloc2(st.loc)
+        let mloc_cnt: u32 = nonzero_u32(datapack.mloc2_locale_count(mloc_bytes.view_of()).to_u32())
+        cb.set_section_bytes(pack.SECT_LOCALIZATION, mloc_cnt, mloc_bytes.view_of())
+    } else if st.mlc2s.len() > 0u64 {
+        let mlc2_bytes: Vec<u8> = fuse_merge_text_mlc2(st.mlc2s)
+        let mlc2_cnt: u32 = nonzero_u32(text.mloc2_locale_count(mlc2_bytes.view_of()))
+        cb.set_section_bytes(pack.SECT_LOCALIZATION, mlc2_cnt, mlc2_bytes.view_of())
+    } else if st.raw_mloc_fallback.len() > 0u64 {
+        cb.set_section_bytes(pack.SECT_LOCALIZATION, 1u32, st.raw_mloc_fallback.view_of())
+    }
+
+    // 5. Slot 10 (`MCNT` takes precedence over `MTAG`; `MTAG` goes into `SECT_BIN_TABLES` when both exist).
+    let bin_tags: Vec<u32> = move st.bin_tags
+    let bin_payloads: Vec<Vec<u8>> = move st.bin_payloads
+    let bmod_alias_idx: i64 = st.bmod_alias_idx
+    if st.mcnts.len() > 0u64 {
+        let mcnt_bytes: Vec<u8> = fuse_merge_mcnt(st.mcnts)
+        let mcnt_cnt: u32 = nonzero_u32(fuse_mcnt_total_records(mcnt_bytes.view_of()).to_u32())
+        cb.set_section_bytes(pack.SECT_CONTENT_DEFS, mcnt_cnt, mcnt_bytes.view_of())
+        if mtag_bytes.len() > 0u64 && datapack.mtag_tag_count(mtag_bytes.view_of()) > 0u32 {
+            bin_tags.push(datapack.MTAG_MAGIC)
+            bin_payloads.push(move mtag_bytes)
+        }
+    } else if mtag_bytes.len() > 0u64 {
+        let mtag_cnt: u32 = nonzero_u32(datapack.mtag_tag_count(mtag_bytes.view_of()))
+        cb.set_section_bytes(pack.SECT_CONTENT_DEFS, mtag_cnt, mtag_bytes.view_of())
+    }
+
+    // 6. Slot 5 (`SECT_BIN_TABLES`).
+    if bin_tags.len() > 0u64 {
+        let alias_cc: u32 = if bmod_alias_idx >= 0i64 { FOURCC_BMOD } else { 0u32 }
+        let bin_dir: Vec<u8> = encode_bin_tables_dir(bin_tags.view_of(), bin_payloads, alias_cc, bmod_alias_idx)
+        cb.set_bin_tables(bin_dir.view_of())
+    }
+
+    let _ = warnings
+    FuseStageFinal {
+        asset_count: st.asset_count
+        asset_hashes: move st.asset_hashes
+        merged_clot_count: st.merged_clot_count
+        upstream_imported: move st.upstream_imported
+        upstream_skipped: move st.upstream_skipped
     }
 }
 
@@ -1073,11 +3514,27 @@ priv fn assemble_compiled_clot_with_sdk(
     include_c_tags: bool,
     bmod_bytes: [u8],
 ) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    assemble_compiled_clot_with_opts(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes, fuse_extra_opts_empty())
+}
+
+priv fn assemble_compiled_clot_with_opts(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_root: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    bmod_bytes: [u8],
+    extra: FuseExtraOptions,
+) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(mc_code) = fuse_mc_code(mc_ver) else {
         return .Err("unsupported --mc version '${mc_ver}' (expected 1.7.10, 1.21.1, or 26.1.2)")
     }
     if !fs_is_dir(mods_dir) {
         return .Err("mods directory not found: ${mods_dir}")
+    }
+    match validate_fuse_extra_opts(extra) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
     }
     let t_start: u64 = std.sys.Clock.now()
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
@@ -1161,76 +3618,43 @@ priv fn assemble_compiled_clot_with_sdk(
         hbit += 1u32
     }
 
-    let asset_count: u64 = 0u64
-    let asset_hashes: Vec<u64> = Vec.new<u64>()
+    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra.upstream_dirs)
+    let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
+
+    // Seed SECT_BIN_TABLES (5) first so freshly compiled MMAP + host .bmod (+ BMOD alias)
+    // always take precedence over any native payload inside merged .clot files.
+    let _mmap_idx: i64 = fuse_stage_add_bin_subtable(mut stage, FOURCC_MMAP, mvmap_bytes.view_of())
+    if bmod_bytes.len() > 0u64 {
+        let bmod_idx: i64 = fuse_stage_add_bin_subtable(mut stage, host_bmod_fourcc(), bmod_bytes)
+        stage.bmod_alias_idx = bmod_idx
+    }
+
     let ai: u64 = 0u64
     while ai < resolved_n {
         let orig_idx: u64 = solved.order[ai].to_u64()
-        let adir: str = pjoin(mod_dirs[orig_idx], "assets")
-        if fs_is_dir(adir) {
-            let rels: Vec<str> = Vec.new<str>()
-            collect_files_rec(adir, "", mut rels)
-            let ri: u64 = 0u64
-            while ri < rels.len() {
-                let full: str = pjoin(adir, rels[ri])
-                match fs_read_bytes(full) {
-                    .Some(data) => {
-                        let ns_path: str = make_asset_ns_path(mods[orig_idx].id, rels[ri])
-                        let h: u64 = std.hash.xxh64(ns_path, 0u64)
-                        cb.add_asset(ns_path, data.view_of())
-                        asset_hashes.push(h)
-                        asset_count += 1u64
-                    },
-                    .None => return .Err("cannot read asset ${full}"),
-                }
-                ri += 1u64
-            }
+        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx]) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
         }
         ai += 1u64
+    }
+    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
     }
 
     let c_tag_count: u64 = 0u64
     if include_c_tags {
-        c_tag_count = add_datapack_c_tags(mut cb)
-        asset_count += c_tag_count
+        c_tag_count = fuse_stage_add_c_tags_vfs(mut stage, mut cb)
     }
-
-    // SECT_BIN_TABLES (5): MMAP + host .bmod payload (+ BMOD alias pointing to same bytes).
-    let bin_tags: Vec<u32> = Vec.new<u32>()
-    let bin_payloads: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
-    bin_tags.push(FOURCC_MMAP)
-    bin_payloads.push(move mvmap_bytes)
-    let alias_idx: i64 = -1i64
-    if bmod_bytes.len() > 0u64 {
-        let bmod_copy: Vec<u8> = Vec.with_capacity<u8>(bmod_bytes.len())
-        let bi: u64 = 0u64
-        while bi < bmod_bytes.len() {
-            bmod_copy.push(bmod_bytes[bi])
-            bi += 1u64
-        }
-        bin_tags.push(host_bmod_fourcc())
-        bin_payloads.push(move bmod_copy)
-        alias_idx = 1i64
-    }
-    let bin_dir: Vec<u8> = encode_bin_tables_dir(bin_tags.view_of(), bin_payloads, FOURCC_BMOD, alias_idx)
-    cb.set_bin_tables(bin_dir.view_of())
 
     // SECT_CLASS_PATCHES (6): Vessel MCPT1 AOT patch table.
     let mcpt_hash: u64 = std.hash.xxh64(mcpt_bytes.view_of(), 0u64)
     cb.add_class_patch(MCPT1_PATCH_ENTRY_NAME, mcpt_hash, mcpt_bytes.view_of())
 
-    // Slots 10..=13: compiled datapack MTAG / MRC2 / MMDL / MLOC2 binary tables.
-    let dp: CompiledDatapackSections = compile_datapack_from_dirs(mod_dirs, solved.order.view_of(), mods, mc_code, include_c_tags)
-    let mtag_cnt: u32 = nonzero_u32(datapack.mtag_tag_count(dp.mtag.view_of()))
-    let mrcp_cnt: u32 = nonzero_u32(datapack.mrcp2_recipe_count(dp.mrcp.view_of()))
-    let mmdl_cnt: u32 = nonzero_u32(
-        datapack.mmdl_model_count(dp.mmdl.view_of()) + datapack.mmdl_blockstate_count(dp.mmdl.view_of())
-    )
-    let mloc_cnt: u32 = nonzero_u32(datapack.mloc2_locale_count(dp.mloc.view_of()).to_u32())
-    cb.set_section_bytes(pack.SECT_CONTENT_DEFS, mtag_cnt, dp.mtag.view_of())
-    cb.set_section_bytes(pack.SECT_RECIPE_GRAPH, mrcp_cnt, dp.mrcp.view_of())
-    cb.set_section_bytes(pack.SECT_MODELS_PACK, mmdl_cnt, dp.mmdl.view_of())
-    cb.set_section_bytes(pack.SECT_LOCALIZATION, mloc_cnt, dp.mloc.view_of())
+    // Slots 5 & 10..=13: merged MCNT / MTAG / MRC2 / MMDL / MLOC2 binary tables.
+    let loaded_mods: Vec<u64> = fuse_collect_loaded_mods(mods, solved.order.view_of(), stage.extra_loaded_mods.view_of())
+    let fin: FuseStageFinal = fuse_stage_finalize_sections(move stage, mut cb, loaded_mods.view_of(), mc_code, true)
 
     let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
     let img_len: u64 = image.len()
@@ -1256,7 +3680,7 @@ priv fn assemble_compiled_clot_with_sdk(
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
             mod_count: resolved_n
-            asset_count: asset_count
+            asset_count: fin.asset_count
             clot_bytes: img_len
             union_hooks: solved.union_hooks_mask
             union_caps: solved.union_caps_mask
@@ -1269,10 +3693,13 @@ priv fn assemble_compiled_clot_with_sdk(
             image: move image
             lock_text: move lock_text_v2
             dispatch_text: move dispatch_text
-            asset_hashes: move asset_hashes
+            asset_hashes: move fin.asset_hashes
             err: ""
         }
         c_tag_count: c_tag_count
+        merged_clot_count: fin.merged_clot_count
+        upstream_imported: move fin.upstream_imported
+        upstream_skipped: move fin.upstream_skipped
     })
 }
 
@@ -1284,12 +3711,28 @@ priv fn fuse_compile_mods_dir(
     include_c_tags: bool,
     release: bool,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    fuse_compile_mods_dir_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, include_c_tags, release, fuse_extra_opts_empty())
+}
+
+priv fn fuse_compile_mods_dir_opts(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_dir: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    release: bool,
+    extra: FuseExtraOptions,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let t_fuse0: u64 = std.sys.Clock.now()
     if fuse_mc_code(mc_ver) is .None {
         return empty_fuse_run_err("unsupported --mc version '${mc_ver}' (expected 1.7.10, 1.21.1, or 26.1.2)")
     }
     if !fs_is_dir(mods_dir) {
         return empty_fuse_run_err("mods directory not found: ${mods_dir}")
+    }
+    match validate_fuse_extra_opts(extra) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
     }
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
     let mod_dirs: Vec<str> = Vec.new<str>()
@@ -1356,7 +3799,7 @@ priv fn fuse_compile_mods_dir(
         .Err { error } => return empty_fuse_run_err(error),
     }
     let compile_ns: u64 = std.sys.Clock.now() - t_compile0
-    match assemble_compiled_clot_with_sdk(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes.view_of()) {
+    match assemble_compiled_clot_with_opts(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes.view_of(), extra) {
         .Ok { value } => {
             let out_res: FuseRunResult = move value
             out_res.summary.build_ns += compile_ns
@@ -1390,12 +3833,26 @@ priv fn format_fuse_json(
             json_push_str(mut jb, dispatch_path)
         }
     }
+    let metrics: ClotSectionMetrics = inspect_clot_metrics(res.image.view_of())
+    let assets_out: u64 = if res.image.len() >= pack.HEADER_BYTES + pack.DIR_BYTES { metrics.assets } else { res.asset_count }
     jb.push_str(",\"mods\":")
     jb.push_u64(res.mod_count)
     jb.push_str(",\"assets\":")
-    jb.push_u64(res.asset_count)
+    jb.push_u64(assets_out)
     jb.push_str(",\"c_tags\":")
     jb.push_u64(c_tag_count)
+    jb.push_str(",\"mtag\":")
+    jb.push_u64(metrics.mtag)
+    jb.push_str(",\"mrcp2\":")
+    jb.push_u64(metrics.mrcp2)
+    jb.push_str(",\"mmdl\":")
+    jb.push_u64(metrics.mmdl)
+    jb.push_str(",\"mloc2\":")
+    jb.push_u64(metrics.mloc2)
+    jb.push_str(",\"mcnt\":")
+    jb.push_u64(metrics.mcnt)
+    jb.push_str(",\"bwin_bytes\":")
+    jb.push_u64(metrics.bwin_bytes)
     jb.push_str(",\"bytes\":")
     jb.push_u64(res.clot_bytes)
     jb.push_str(",\"blake3\":")
@@ -1412,9 +3869,34 @@ priv fn format_fuse_json(
     bytes_to_str_lossy(jb)
 }
 
+priv fn fuse_join_csv(items: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(items[i])
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str, str> {
+    if i + 1u64 >= args.len() {
+        return .Err("${flag} requires a value")
+    }
+    i += 1u64
+    let v: str = args[i].clone()
+    if v.len() == 0u64 || fuse_has_control_chars(v) {
+        return .Err("${flag} received an invalid path")
+    }
+    .Ok(move v)
+}
+
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if args.len() < 2u64 {
-        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
+        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
         return 2u8
     }
     let mods_dir: str = ""
@@ -1423,6 +3905,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let dispatch_path: str = ""
     let mc_ver: str = "1.21.1"
     let sdk_dir: str = ""
+    let extra: FuseExtraOptions = fuse_extra_opts_empty()
     let compile_mode: bool = false
     let release_mode: bool = false
     let allow_host: bool = false
@@ -1434,7 +3917,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json]")
+            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--dev|--release] [--allow-host-caps] [--include-c-tags] [--json]")
             return 0u8
         } else if a == "-o" && i + 1u64 < args.len() {
             i += 1u64
@@ -1457,6 +3940,66 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             sdk_dir = args[i].clone()
         } else if a.starts_with("--sdk=") {
             sdk_dir = a[6u64..a.len()].clone()
+        } else if a == "--merge-clot" {
+            match fuse_take_flag_val(args, mut i, "--merge-clot") {
+                .Ok { value } => extra.merge_clots.push(move value),
+                .Err { error } => {
+                    err_line("error: ${error}")
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--merge-clot=") {
+            let v: str = a[13u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --merge-clot received an invalid path")
+                return 2u8
+            }
+            extra.merge_clots.push(move v)
+        } else if a == "--assets-dir" {
+            match fuse_take_flag_val(args, mut i, "--assets-dir") {
+                .Ok { value } => extra.assets_dirs.push(move value),
+                .Err { error } => {
+                    err_line("error: ${error}")
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--assets-dir=") {
+            let v: str = a[13u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --assets-dir received an invalid path")
+                return 2u8
+            }
+            extra.assets_dirs.push(move v)
+        } else if a == "--assets-from" {
+            match fuse_take_flag_val(args, mut i, "--assets-from") {
+                .Ok { value } => extra.upstream_dirs.push(move value),
+                .Err { error } => {
+                    err_line("error: ${error}")
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--assets-from=") {
+            let v: str = a[14u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --assets-from received an invalid path")
+                return 2u8
+            }
+            extra.upstream_dirs.push(move v)
+        } else if a == "--include-upstream" {
+            match fuse_take_flag_val(args, mut i, "--include-upstream") {
+                .Ok { value } => extra.upstream_dirs.push(move value),
+                .Err { error } => {
+                    err_line("error: ${error}")
+                    return 2u8
+                },
+            }
+        } else if a.starts_with("--include-upstream=") {
+            let v: str = a[19u64..a.len()].clone()
+            if v.len() == 0u64 || fuse_has_control_chars(v) {
+                err_line("error: --include-upstream received an invalid path")
+                return 2u8
+            }
+            extra.upstream_dirs.push(move v)
         } else if a == "--compile" {
             compile_mode = true
         } else if a == "--release" {
@@ -1482,6 +4025,10 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     if c_tags_only {
         if compile_mode {
             err_line("error: --c-tags-only cannot be combined with --compile")
+            return 2u8
+        }
+        if !fuse_extra_opts_is_empty(extra) {
+            err_line("error: --c-tags-only cannot be combined with --merge-clot, --assets-dir, --assets-from, or --include-upstream")
             return 2u8
         }
         if out_clot.len() == 0u64 {
@@ -1520,7 +4067,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let run: FuseRunResult = if c_tags_only {
         build_c_tags_only_clot()
     } else if compile_mode {
-        fuse_compile_mods_dir(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode)
+        fuse_compile_mods_dir_opts(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode, extra)
     } else {
         let opt_sdk: str = if sdk_dir.len() > 0u64 {
             match resolve_sdk_root(sdk_dir, mods_dir) {
@@ -1536,10 +4083,13 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 .Err { .. } => "",
             }
         }
-        fuse_mods_from_dir_with_sdk(mods_dir, opt_sdk, allow_host, include_c_tags)
+        fuse_mods_from_dir_with_opts(mods_dir, opt_sdk, mc_ver, allow_host, include_c_tags, extra)
     }
     let res: FusedPackSummary = move run.summary
     let c_tag_count: u64 = run.c_tag_count
+    let merged_clot_count: u64 = run.merged_clot_count
+    let upstream_imported: Vec<str> = move run.upstream_imported
+    let upstream_skipped: Vec<str> = move run.upstream_skipped
     if res.err.len() > 0u64 {
         err_line("error: ${res.err}")
         return 1u8
@@ -1570,23 +4120,41 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         out_line(format_fuse_json(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms))
     } else {
         let short_b3: str = if res.blake3_hex.len() >= 16u64 { res.blake3_hex[0u64..16u64].clone() } else { res.blake3_hex.clone() }
+        let metrics: ClotSectionMetrics = inspect_clot_metrics(res.image.view_of())
+        let has_section_counts: bool = compile_mode
+            || metrics.mcnt > 0u64
+            || metrics.mtag > 0u64
+            || metrics.mrcp2 > 0u64
+            || metrics.mmdl > 0u64
+            || metrics.mloc2 > 0u64
+            || metrics.bwin_bytes > 0u64
         if c_tags_only {
             out_line("fused ${res.mod_count} mod (${C_TAGS_MOD_ID}), ${res.asset_count} assets (${c_tag_count} c:* tags, pack.mcmeta) -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
             out_line("  time:     ${fmt_f64_3(total_ms)} ms (${fmt_f64_2(total_us)} us)")
             out_line("  c_tags:   ${c_tag_count}")
-        } else if c_tag_count > 0u64 {
-            out_line("fused ${res.mod_count} mods, ${res.asset_count} assets (${c_tag_count} c:* tags) -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
-            out_line("  time:     ${fmt_f64_3(total_ms)} ms (${fmt_f64_2(total_us)} us)")
-            out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
-            out_line("  c_tags:   ${c_tag_count}")
-            out_line("  lock:     ${lock_path}")
-            if dispatch_path.len() > 0u64 {
-                out_line("  dispatch: ${dispatch_path}")
-            }
         } else {
-            out_line("fused ${res.mod_count} mods, ${res.asset_count} assets -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
+            if c_tag_count > 0u64 {
+                out_line("fused ${res.mod_count} mods, ${res.asset_count} assets (${c_tag_count} c:* tags) -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
+            } else {
+                out_line("fused ${res.mod_count} mods, ${res.asset_count} assets -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
+            }
             out_line("  time:     ${fmt_f64_3(total_ms)} ms (${fmt_f64_2(total_us)} us)")
             out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
+            if c_tag_count > 0u64 {
+                out_line("  c_tags:   ${c_tag_count}")
+            }
+            if has_section_counts {
+                out_line("  sections: mcnt=${metrics.mcnt} mtag=${metrics.mtag} mrcp2=${metrics.mrcp2} mmdl=${metrics.mmdl} mloc2=${metrics.mloc2} bwin_bytes=${metrics.bwin_bytes}")
+            }
+            if merged_clot_count > 0u64 {
+                out_line("  merged:   ${merged_clot_count} .clot image(s)")
+            }
+            if upstream_imported.len() > 0u64 {
+                out_line("  upstream imported: ${fuse_join_csv(upstream_imported)}")
+            }
+            if upstream_skipped.len() > 0u64 {
+                out_line("  upstream skipped:  ${fuse_join_csv(upstream_skipped)} (no matching JAR)")
+            }
             out_line("  lock:     ${lock_path}")
             if dispatch_path.len() > 0u64 {
                 out_line("  dispatch: ${dispatch_path}")
@@ -1618,6 +4186,132 @@ priv fn inspect_mod_iter_count(raw: [u8], header_count: u32) -> u32 {
 priv fn inspect_status_line(path: str, digest_ok: bool, digest_err: str) -> str {
     let status: str = if digest_ok { "ok (BLAKE3-256 verified)" } else { "FAILED (${digest_err})" }
     "clot: ${path} - ${status}"
+}
+
+priv fn format_inspect_json(
+    path: str,
+    raw: [u8],
+    digest_ok: bool,
+    mmap_us: f64,
+    verify_us: f64,
+    metrics: ClotSectionMetrics,
+) -> str {
+    let total: u64 = pack.total_bytes(raw)
+    let mcount: u32 = pack.mod_count(raw)
+    let shown_mods: u32 = inspect_mod_iter_count(raw, mcount)
+    let b3_hex: str = fmt_hex_bytes(raw[32u64..64u64])
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":")
+    jb.push_str(if digest_ok { "true" } else { "false" })
+    jb.push_str(",\"path\":")
+    json_push_str(mut jb, path)
+    jb.push_str(",\"mmap_us\":")
+    json_push_f64(mut jb, mmap_us, 2u8)
+    jb.push_str(",\"verify_blake3_us\":")
+    json_push_f64(mut jb, verify_us, 2u8)
+    jb.push_str(",\"digest_ok\":")
+    jb.push_str(if digest_ok { "true" } else { "false" })
+    jb.push_str(",\"blake3\":")
+    json_push_str(mut jb, b3_hex)
+    jb.push_str(",\"total_bytes\":")
+    jb.push_u64(total)
+    jb.push_str(",\"mod_count\":")
+    jb.push_u64(mcount.to_u64())
+    jb.push_str(",\"assets\":")
+    jb.push_u64(metrics.assets)
+    jb.push_str(",\"mtag\":")
+    jb.push_u64(metrics.mtag)
+    jb.push_str(",\"mrcp2\":")
+    jb.push_u64(metrics.mrcp2)
+    jb.push_str(",\"mmdl\":")
+    jb.push_u64(metrics.mmdl)
+    jb.push_str(",\"mloc2\":")
+    jb.push_u64(metrics.mloc2)
+    jb.push_str(",\"mcnt\":")
+    jb.push_u64(metrics.mcnt)
+    jb.push_str(",\"bwin_bytes\":")
+    jb.push_u64(metrics.bwin_bytes)
+    jb.push_str(",\"sections\":[")
+    let s: u64 = 0u64
+    while s < pack.MAX_SECTIONS {
+        if s > 0u64 { jb.push_byte(',') }
+        let base: u64 = 64u64 + s * 16u64
+        let off: u64 = std.bytes.load_u32_le(raw, base).to_u64() << 6u64
+        let elems: u32 = std.bytes.load_u32_le(raw, base + 4u64)
+        let blen: u64 = std.bytes.load_u64_le(raw, base + 8u64)
+        jb.push_str("{\"index\":")
+        jb.push_u64(s)
+        jb.push_str(",\"name\":")
+        json_push_str(mut jb, inspect_section_name(s))
+        jb.push_str(",\"offset\":")
+        jb.push_u64(off)
+        jb.push_str(",\"elems\":")
+        jb.push_u64(elems.to_u64())
+        jb.push_str(",\"bytes\":")
+        jb.push_u64(blen)
+        jb.push_byte('}')
+        s += 1u64
+    }
+    jb.push_str("],\"bin_tables\":[")
+    let bin_subs: Vec<BinSubtableInfo> = list_bin_subtables(pack.section_slice(raw, pack.SECT_BIN_TABLES))
+    let bi: u64 = 0u64
+    while bi < bin_subs.len() {
+        if bi > 0u64 { jb.push_byte(',') }
+        jb.push_str("{\"fourcc\":")
+        json_push_str(mut jb, fourcc_to_str(bin_subs[bi].fourcc))
+        jb.push_str(",\"offset\":")
+        jb.push_u64(bin_subs[bi].offset)
+        jb.push_str(",\"bytes\":")
+        jb.push_u64(bin_subs[bi].bytes)
+        jb.push_byte('}')
+        bi += 1u64
+    }
+    jb.push_str("],\"class_patches\":[")
+    if pack.lookup_class_patch_hash(raw, std.hash.xxh64(MCPT1_PATCH_ENTRY_NAME, 0u64)) is .Some(mcpt) {
+        let tag_s: str = if patch.mcpt_verify(mcpt) {
+            "MCPT"
+        } else if mcpt.len() >= 4u64 {
+            fourcc_to_str(std.bytes.load_u32_le(mcpt, 0u64))
+        } else {
+            ""
+        }
+        let cnt: u32 = if patch.mcpt_verify(mcpt) { patch.mcpt_count(mcpt) } else { 0u32 }
+        jb.push_str("{\"name\":")
+        json_push_str(mut jb, MCPT1_PATCH_ENTRY_NAME)
+        jb.push_str(",\"fourcc\":")
+        json_push_str(mut jb, tag_s)
+        jb.push_str(",\"count\":")
+        jb.push_u64(cnt.to_u64())
+        jb.push_str(",\"bytes\":")
+        jb.push_u64(mcpt.len())
+        jb.push_byte('}')
+    }
+    jb.push_str("],\"mods\":[")
+    let m: u32 = 0u32
+    while m < shown_mods {
+        if m > 0u32 { jb.push_byte(',') }
+        let ev: pack.ModEntryView = pack.mod_entry(raw, m)
+        let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
+        let mver: str = slice_to_str_lossy(pack.mod_ver_slice(raw, m))
+        jb.push_str("{\"id\":")
+        json_push_str(mut jb, mid)
+        jb.push_str(",\"version\":")
+        json_push_str(mut jb, mver)
+        jb.push_str(",\"side\":")
+        json_push_str(mut jb, side_u8_name(ev.side))
+        jb.push_str(",\"caps_mask\":")
+        jb.push_u64(ev.caps_mask)
+        jb.push_str(",\"caps\":")
+        json_push_str(mut jb, manifest.format_caps(ev.caps_mask))
+        jb.push_str(",\"hooks_mask\":")
+        jb.push_u64(ev.hooks_mask)
+        jb.push_str(",\"hooks\":")
+        json_push_str(mut jb, manifest.format_hooks(ev.hooks_mask))
+        jb.push_byte('}')
+        m += 1u32
+    }
+    jb.push_str("]}")
+    bytes_to_str_lossy(jb)
 }
 
 priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, sys.SysC } {
@@ -1693,109 +4387,14 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, 
     let b3_hex: str = fmt_hex_bytes(raw[32u64..64u64])
     let mmap_us: f64 = mmap_ns.to_f64() / 1000.0f64
     let verify_us: f64 = verify_ns.to_f64() / 1000.0f64
+    let metrics: ClotSectionMetrics = inspect_clot_metrics(raw)
 
     if as_json {
-        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-        jb.push_str("{\"ok\":")
-        jb.push_str(if digest_ok { "true" } else { "false" })
-        jb.push_str(",\"path\":")
-        json_push_str(mut jb, path)
-        jb.push_str(",\"mmap_us\":")
-        json_push_f64(mut jb, mmap_us, 2u8)
-        jb.push_str(",\"verify_blake3_us\":")
-        json_push_f64(mut jb, verify_us, 2u8)
-        jb.push_str(",\"digest_ok\":")
-        jb.push_str(if digest_ok { "true" } else { "false" })
-        jb.push_str(",\"blake3\":")
-        json_push_str(mut jb, b3_hex)
-        jb.push_str(",\"total_bytes\":")
-        jb.push_u64(total)
-        jb.push_str(",\"mod_count\":")
-        jb.push_u64(mcount.to_u64())
-        jb.push_str(",\"sections\":[")
-        let s: u64 = 0u64
-        while s < pack.MAX_SECTIONS {
-            if s > 0u64 { jb.push_byte(',') }
-            let base: u64 = 64u64 + s * 16u64
-            let off: u64 = std.bytes.load_u32_le(raw, base).to_u64() << 6u64
-            let elems: u32 = std.bytes.load_u32_le(raw, base + 4u64)
-            let blen: u64 = std.bytes.load_u64_le(raw, base + 8u64)
-            jb.push_str("{\"index\":")
-            jb.push_u64(s)
-            jb.push_str(",\"name\":")
-            json_push_str(mut jb, inspect_section_name(s))
-            jb.push_str(",\"offset\":")
-            jb.push_u64(off)
-            jb.push_str(",\"elems\":")
-            jb.push_u64(elems.to_u64())
-            jb.push_str(",\"bytes\":")
-            jb.push_u64(blen)
-            jb.push_byte('}')
-            s += 1u64
-        }
-        jb.push_str("],\"bin_tables\":[")
-        let bin_subs: Vec<BinSubtableInfo> = list_bin_subtables(pack.section_slice(raw, pack.SECT_BIN_TABLES))
-        let bi: u64 = 0u64
-        while bi < bin_subs.len() {
-            if bi > 0u64 { jb.push_byte(',') }
-            jb.push_str("{\"fourcc\":")
-            json_push_str(mut jb, fourcc_to_str(bin_subs[bi].fourcc))
-            jb.push_str(",\"offset\":")
-            jb.push_u64(bin_subs[bi].offset)
-            jb.push_str(",\"bytes\":")
-            jb.push_u64(bin_subs[bi].bytes)
-            jb.push_byte('}')
-            bi += 1u64
-        }
-        jb.push_str("],\"class_patches\":[")
-        if pack.lookup_class_patch_hash(raw, std.hash.xxh64(MCPT1_PATCH_ENTRY_NAME, 0u64)) is .Some(mcpt) {
-            let tag_s: str = if patch.mcpt_verify(mcpt) {
-                "MCPT"
-            } else if mcpt.len() >= 4u64 {
-                fourcc_to_str(std.bytes.load_u32_le(mcpt, 0u64))
-            } else {
-                ""
-            }
-            let cnt: u32 = if patch.mcpt_verify(mcpt) { patch.mcpt_count(mcpt) } else { 0u32 }
-            jb.push_str("{\"name\":")
-            json_push_str(mut jb, MCPT1_PATCH_ENTRY_NAME)
-            jb.push_str(",\"fourcc\":")
-            json_push_str(mut jb, tag_s)
-            jb.push_str(",\"count\":")
-            jb.push_u64(cnt.to_u64())
-            jb.push_str(",\"bytes\":")
-            jb.push_u64(mcpt.len())
-            jb.push_byte('}')
-        }
-        jb.push_str("],\"mods\":[")
-        let m: u32 = 0u32
-        while m < shown_mods {
-            if m > 0u32 { jb.push_byte(',') }
-            let ev: pack.ModEntryView = pack.mod_entry(raw, m)
-            let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
-            let mver: str = slice_to_str_lossy(pack.mod_ver_slice(raw, m))
-            jb.push_str("{\"id\":")
-            json_push_str(mut jb, mid)
-            jb.push_str(",\"version\":")
-            json_push_str(mut jb, mver)
-            jb.push_str(",\"side\":")
-            json_push_str(mut jb, side_u8_name(ev.side))
-            jb.push_str(",\"caps_mask\":")
-            jb.push_u64(ev.caps_mask)
-            jb.push_str(",\"caps\":")
-            json_push_str(mut jb, manifest.format_caps(ev.caps_mask))
-            jb.push_str(",\"hooks_mask\":")
-            jb.push_u64(ev.hooks_mask)
-            jb.push_str(",\"hooks\":")
-            json_push_str(mut jb, manifest.format_hooks(ev.hooks_mask))
-            jb.push_byte('}')
-            m += 1u32
-        }
-        jb.push_str("]}")
-        out_line(bytes_to_str_lossy(jb))
+        out_line(format_inspect_json(path, raw, digest_ok, mmap_us, verify_us, metrics))
     } else {
         out_line(inspect_status_line(path, digest_ok, digest_err))
         out_line("  mmap_us: ${fmt_f64_2(mmap_us)}  verify_us: ${fmt_f64_2(verify_us)}  bytes: ${total}  mods: ${mcount}")
+        out_line("  counts:  assets=${metrics.assets}  mcnt=${metrics.mcnt}  mtag=${metrics.mtag}  mrcp2=${metrics.mrcp2}  mmdl=${metrics.mmdl}  mloc2=${metrics.mloc2}  bwin_bytes=${metrics.bwin_bytes}")
         out_line("  blake3:  ${b3_hex}")
         out_line("sections:")
         let s: u64 = 0u64
@@ -2422,5 +5021,580 @@ test "cli_fuse_resolves_bare_sibling_manifest_ids_and_provides" {
 
         // Bare ids outside mods/*, examples/*, and kits/* are not auto-resolved.
         assert assemble_compiled_clot_with_sdk(internal_user_dir, "1.21.1", ws, false, false, fake_bmod) is .Err { .. }
+    }
+}
+
+priv fn fuse_test_block_def() -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 1.5f32
+        blast_res: 6.0f32
+        light_level: 0u8
+        min_tool_tier: 1u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_SOLID
+        flags: content.BLK_OPAQUE | content.BLK_TICKLESS
+        state_bits: 0u16
+        model_id: 0u32
+        loot_table_id: 0u32
+        map_color: 0xFF808080u32
+    }
+}
+
+priv fn fuse_test_item_def(max_stack: u16) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: max_stack
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: 0u32
+    }
+}
+
+priv fn assert_vfs_hashes_strictly_sorted(raw: [u8]) {
+    let n: u64 = pack.asset_count(raw).to_u64()
+    let sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    assert n * FUSE_ASSET_STRIDE_BYTES == sec.len()
+    let i: u64 = 1u64
+    while i < n {
+        let prev: u64 = std.bytes.load_u64_le(sec, (i - 1u64) * 8u64)
+        let cur: u64 = std.bytes.load_u64_le(sec, i * 8u64)
+        assert prev < cur
+        i += 1u64
+    }
+}
+
+test "cli_fuse_merge_clot_vfs_loc_bwin_and_precedence" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-merge-clot-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "mods/app")
+        assert fs_mkdir_all(pjoin(mod_dir, "assets/app/lang"))
+        assert fs_mkdir_all(pjoin(mod_dir, "data/app/tags/item"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"app\"\n    name: \"App\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(mod_dir, "assets/app/shared.txt"), "from-mod")
+        assert fs_write_text(pjoin(mod_dir, "assets/app/lang/en_us.json"), "{\"item.app.x\":\"App X\"}")
+        assert fs_write_text(pjoin(mod_dir, "data/app/tags/item/custom.json"), "{\"replace\":false,\"values\":[\"app:x\"]}")
+
+        // Build clot_a with VFS, MLOC v1, MCNT (+ MSHP + MSH2 + MBSP), MRC2, MMDL, and BWIN (+ BMOD alias).
+        let cpa: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        let tier_prop: content.StatePropSpec = content.StatePropSpec {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            values_off: 0u32
+            values_len: 0u32
+            kind: content.PROP_ENUM
+            bit_width: 2u8
+            value_count: 2u16
+            min_val: 0i16
+            default_val: 0u16
+        }
+        cpa.add_state_prop("moda", "tier", "basic,advanced", tier_prop)
+        cpa.add_block_with_shape("moda", "ore", fuse_test_block_def(), content.BlockShapeBox.new(1u8, 0u8, 1u8, 15u8, 14u8, 15u8))
+        let qboxes: [content.QuarterBox; 1] = [content.QuarterBox.from_pixels(2i16, 0i16, 2i16, 14i16, 12i16, 14i16)]
+        assert cpa.set_block_shape_msh2_channel("moda", "ore", content.MSH2_STATE_DEFAULT, content.MSH2_CH_COLLISION, qboxes)
+        let prop_hashes: [u64; 1] = [content.id_hash("moda", "tier")]
+        assert cpa.set_block_state_props("moda", "ore", prop_hashes)
+        cpa.add_item("moda", "ingot", fuse_test_item_def(64u16))
+        let mcnt_a: Vec<u8> = content.ContentPackBuilder.finish(move cpa)
+
+        let lba: text.LocaleBuilder = text.LocaleBuilder.new()
+        lba.add("item.a.one", "One")
+        lba.add("item.shared.k", "From A")
+        let mloc_a: Vec<u8> = text.LocaleBuilder.finish(move lba)
+
+        let rwarns: Vec<str> = Vec.new<str>()
+        let rc_a: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_1_21_1)
+        let loaded_a: [u64; 2] = [datapack.id_hash("minecraft"), datapack.id_hash("moda")]
+        let empty_mtag: [u8; 0] = []
+        let _ = rc_a.add_json(
+            "moda:r1",
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"moda:ingot\",\"count\":1}}",
+            loaded_a,
+            empty_mtag,
+            mut rwarns,
+        )
+        let mrcp_a: Vec<u8> = rc_a.finish_with_tags(empty_mtag)
+
+        let mc_a: datapack.ModelCompiler = datapack.ModelCompiler.new()
+        let _ = mc_a.add_model_json("moda:item/ingot", "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"moda:item/ingot\"}}", mut rwarns)
+        let mmdl_a: Vec<u8> = mc_a.finish()
+
+        let cba: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cba.add_mod("moda", "1.0.0", 2u8, 0u64, 0u64)
+        cba.add_asset("assets/app/a.txt", "A")
+        cba.add_asset("assets/shared/dup.txt", "first-a")
+        cba.add_asset("app:shared.txt", "from-clot-a")
+        let bwin_a: Vec<u8> = [0x4Du8, 0x5Au8, 1u8, 2u8, 3u8, 4u8]
+        let mmap_a: Vec<u8> = [0x4Du8, 0x56u8, 0x31u8]
+        let btags_a: [u32; 2] = [FOURCC_MMAP, FOURCC_BWIN]
+        let bpay_a: Vec<Vec<u8>> = [move mmap_a, move bwin_a]
+        let bdir_a: Vec<u8> = encode_bin_tables_dir(btags_a, bpay_a, FOURCC_BMOD, 1i64)
+        cba.set_bin_tables(bdir_a.view_of())
+        cba.set_section_bytes(pack.SECT_CONTENT_DEFS, 3u32, mcnt_a.view_of())
+        cba.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, mrcp_a.view_of())
+        cba.set_section_bytes(pack.SECT_MODELS_PACK, 1u32, mmdl_a.view_of())
+        cba.set_section_bytes(pack.SECT_LOCALIZATION, 2u32, mloc_a.view_of())
+        let clot_a_path: str = pjoin(base, "clot_a.clot")
+        assert fs_write_bytes(clot_a_path, pack.ClotBuilder.finish(move cba).view_of())
+
+        // Build clot_b with overlapping VFS/MCNT/MLOC2/BWIN plus MTAG subtable in SECT_BIN_TABLES.
+        let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cpb.add_block("modb", "pipe", fuse_test_block_def())
+        cpb.add_item("moda", "ingot", fuse_test_item_def(16u16))
+        cpb.add_item("modb", "dust", fuse_test_item_def(64u16))
+        let mcnt_b: Vec<u8> = content.ContentPackBuilder.finish(move cpb)
+
+        let lcb: datapack.LocaleCompiler = datapack.LocaleCompiler.new()
+        let _ = lcb.add_json("en_us", "{\"item.b.two\":\"Two\",\"item.shared.k\":\"From B\"}", mut rwarns)
+        let _ = lcb.add_json("de_de", "{\"item.b.two\":\"Zwei\"}", mut rwarns)
+        let mloc_b: Vec<u8> = lcb.finish()
+
+        let tcb: datapack.TagCompiler = datapack.TagCompiler.new()
+        tcb.add_member(.Item, "modb:dusts", "modb:dust", true)
+        let mtag_b: Vec<u8> = tcb.finish(mut rwarns)
+
+        let cbb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cbb.add_mod("modb", "1.0.0", 2u8, 0u64, 0u64)
+        cbb.add_asset("assets/shared/dup.txt", "second-b")
+        cbb.add_asset("assets/b/b.txt", "B")
+        let bwin_b: Vec<u8> = [0x99u8, 0x88u8]
+        let btags_b: [u32; 2] = [FOURCC_BWIN, datapack.MTAG_MAGIC]
+        let bpay_b: Vec<Vec<u8>> = [move bwin_b, move mtag_b]
+        let bdir_b: Vec<u8> = encode_bin_tables_dir(btags_b, bpay_b, 0u32, -1i64)
+        cbb.set_bin_tables(bdir_b.view_of())
+        cbb.set_section_bytes(pack.SECT_CONTENT_DEFS, 3u32, mcnt_b.view_of())
+        cbb.set_section_bytes(pack.SECT_LOCALIZATION, 2u32, mloc_b.view_of())
+        let clot_b_path: str = pjoin(base, "clot_b.clot")
+        assert fs_write_bytes(clot_b_path, pack.ClotBuilder.finish(move cbb).view_of())
+
+        // 1. CLI cmd_fuse merging clot_a and clot_b (first-mod precedence).
+        let out_path: str = pjoin(base, "out/merged.clot")
+        assert cmd_fuse([
+            "fuse",
+            mod_dir.clone(),
+            "-o",
+            out_path.clone(),
+            "--merge-clot",
+            clot_a_path.clone(),
+            "--merge-clot",
+            clot_b_path.clone(),
+            "--include-c-tags",
+        ]) == 0u8
+
+        let .Some(out_bytes) = fs_read_bytes(out_path) else {
+            assert false
+            return
+        }
+        let raw: [u8] = out_bytes.view_of()
+        assert pack.verify_header(raw) is .Ok { .. }
+        assert pack.verify_digest(raw) is .Ok { .. }
+        assert_vfs_hashes_strictly_sorted(raw)
+
+        // VFS first-mod precedence + mod data/ inclusion.
+        assert pack.lookup_asset(raw, "app:shared.txt") is .Some(v) && std.bytes.eq(v, "from-mod")
+        assert pack.lookup_asset(raw, "assets/shared/dup.txt") is .Some(v) && std.bytes.eq(v, "first-a")
+        assert pack.lookup_asset(raw, "assets/app/a.txt") is .Some(v) && std.bytes.eq(v, "A")
+        assert pack.lookup_asset(raw, "assets/b/b.txt") is .Some(v) && std.bytes.eq(v, "B")
+        assert pack.lookup_asset(raw, "data/app/tags/item/custom.json").is_some()
+
+        // Slot 10 preserves merged MCNT (with MSHP, MSH2, MBSP) and is NOT overwritten by MTAG.
+        let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+        assert s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == content.CONTENT_MAGIC
+        assert content.verify_digest(s10) is .Ok { .. }
+        assert content.count_of(s10, content.TBL_BLOCK) == 2u32
+        assert content.count_of(s10, content.TBL_ITEM) == 2u32
+        assert content.count_of(s10, content.TBL_STATE_PROP) == 1u32
+        let ore_h: u64 = content.id_hash("moda", "ore")
+        assert content.find_block_shape_msh2_by_hash(s10, ore_h, content.MSH2_STATE_DEFAULT, content.MSH2_CH_COLLISION).is_some()
+        assert content.find_block_state_props(s10, ore_h) is .Some(sp) && sp.prop_count == 1u8
+        assert content.find_item(s10, content.id_hash("moda", "ingot")) is .Some(it) && it.max_stack == 64u16
+
+        // Slot 5 preserves BWIN (from clot_a, 6 B) + BMOD alias + MTAG subtable (app + modb + c:*).
+        let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+        match lookup_bin_subtable(s5, FOURCC_BWIN) {
+            .Some((off, len)) => {
+                assert len == 6u64 && s5[off] == 0x4Du8 && s5[off + 5u64] == 4u8
+                assert lookup_bin_subtable(s5, FOURCC_BMOD) == .Some((off, len))
+            },
+            .None => assert false,
+        }
+        match lookup_bin_subtable(s5, datapack.MTAG_MAGIC) {
+            .Some((toff, tlen)) => {
+                let mt: [u8] = s5[toff..toff + tlen]
+                assert datapack.verify_mtag(mt)
+                assert datapack.tag_has(mt, .Item, datapack.id_hash("app:custom"), datapack.id_hash("app:x"))
+                assert datapack.tag_has(mt, .Item, datapack.id_hash("modb:dusts"), datapack.id_hash("modb:dust"))
+            },
+            .None => assert false,
+        }
+
+        // Slots 11, 12, 13.
+        let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+        assert datapack.verify_mrcp2(s11) && datapack.mrcp2_recipe_count(s11) == 1u32
+        let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+        assert datapack.verify_mmdl(s12) && datapack.mmdl_model_count(s12) == 1u32
+        let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+        assert datapack.verify_mloc2(s13)
+        assert datapack.mloc2_get(s13, "en_us", "item.app.x") is .Some(v) && std.bytes.eq(v, "App X")
+        assert datapack.mloc2_get(s13, "en_us", "item.a.one") is .Some(v) && std.bytes.eq(v, "One")
+        assert datapack.mloc2_get(s13, "en_us", "item.b.two") is .Some(v) && std.bytes.eq(v, "Two")
+        assert datapack.mloc2_get(s13, "en_us", "item.shared.k") is .Some(v) && std.bytes.eq(v, "From A")
+        assert datapack.mloc2_get(s13, "de_de", "item.b.two") is .Some(v) && std.bytes.eq(v, "Zwei")
+
+        // Metrics + inspect JSON + live cmd_inspect.
+        let metrics: ClotSectionMetrics = inspect_clot_metrics(raw)
+        assert metrics.assets > 0u64
+        assert metrics.mtag > 0u64
+        assert metrics.mrcp2 == 1u64
+        assert metrics.mmdl == 1u64
+        assert metrics.mloc2 == 5u64
+        assert metrics.mcnt == 5u64
+        assert metrics.bwin_bytes == 6u64
+        let ijson: str = format_inspect_json(out_path, raw, true, 1.0f64, 2.0f64, metrics)
+        assert_valid_json_str(ijson)
+        assert ijson.contains("\"digest_ok\":true")
+        assert ijson.contains("\"mrcp2\":1")
+        assert ijson.contains("\"mmdl\":1")
+        assert ijson.contains("\"mloc2\":5")
+        assert ijson.contains("\"mcnt\":5")
+        assert ijson.contains("\"bwin_bytes\":6")
+        assert cmd_inspect(["inspect", out_path.clone(), "--json"]) == 0u8
+
+        // 2. Compiled assembly path: fresh host .bmod wins over clot_a's BWIN while keeping all merged sections.
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [clot_a_path, clot_b_path]
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: Vec.new<str>()
+        }
+        let fresh_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0xAAu8, 0xBBu8]
+        match assemble_compiled_clot_with_opts(mod_dir, "1.21.1", "", false, true, fresh_bmod, extra) {
+            .Ok { value } => {
+                let craw: [u8] = value.summary.image.view_of()
+                assert pack.verify_header(craw) is .Ok { .. }
+                assert pack.verify_digest(craw) is .Ok { .. }
+                assert value.merged_clot_count == 2u64
+                let cm: ClotSectionMetrics = inspect_clot_metrics(craw)
+                assert cm.assets > 0u64 && cm.mtag > 0u64 && cm.mrcp2 == 1u64 && cm.mmdl == 1u64 && cm.mloc2 == 5u64 && cm.mcnt == 5u64
+                assert cm.bwin_bytes == 4u64
+                let cs5: [u8] = pack.section_slice(craw, pack.SECT_BIN_TABLES)
+                assert lookup_bin_subtable(cs5, host_bmod_fourcc()) is .Some((off, len)) && len == 4u64 && cs5[off + 3u64] == 0xBBu8
+                let fjson: str = format_fuse_json("compiled.clot", "marrow.lock", "dispatch.blood", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64)
+                assert_valid_json_str(fjson)
+                assert fjson.contains("\"bwin_bytes\":4")
+                assert fjson.contains("\"mcnt\":5")
+                assert fjson.contains("\"mloc2\":5")
+                assert fjson.contains("\"mrcp2\":1")
+                assert fjson.contains("\"mmdl\":1")
+            },
+            .Err { error } => {
+                let _e: str = error
+                assert false
+            },
+        }
+    }
+}
+
+test "cli_fuse_assets_dir_and_upstream_bcfg" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-upstream-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let pack_dir: str = pjoin(base, "pack")
+        let alpha_dir: str = pjoin(pack_dir, "alpha")
+        let beta_dir: str = pjoin(pack_dir, "beta")
+        assert fs_mkdir_all(alpha_dir)
+        assert fs_mkdir_all(beta_dir)
+        assert fs_write_text(
+            pjoin(alpha_dir, "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    name: \"Alpha\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(alpha_dir, "import.bcfg"),
+            "mod_id = alpha\ndisplay_name = Alpha\nlicense = MIT\nupstream_repo = example/alpha\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = alpha\nallowed_data_ns = alpha\ndenied_prefixes =\ndenied_exts = .class\ninclude_c_tags = false\nnormalize_recipes_26 = false\nsynthesize_26_items = false\n",
+        )
+        assert fs_write_text(
+            pjoin(beta_dir, "marrow.blood"),
+            "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(beta_dir, "import.bcfg"),
+            "mod_id = beta\ndisplay_name = Beta\nlicense = MIT\nupstream_repo = example/beta\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = beta\nallowed_data_ns = beta\n",
+        )
+
+        // Synthetic upstream JAR for Alpha only (Beta intentionally absent -> graceful skip).
+        let jars_dir: str = pjoin(base, "jars")
+        assert fs_mkdir_all(jars_dir)
+        let zw: zip.ZipWriter = zip.ZipWriter.new()
+        let zip_ok: bool = try {
+            zw.add_file("assets/alpha/lang/en_us.json", "{\"item.alpha.gear\":\"Alpha Gear\"}", false)?
+            zw.add_file("assets/alpha/models/item/gear.json", "{\"parent\":\"minecraft:item/generated\"}", false)?
+            zw.add_file("data/alpha/tags/item/gears.json", "{\"replace\":false,\"values\":[\"alpha:gear\"]}", false)?
+            zw.add_file(
+                "data/alpha/recipe/gear.json",
+                "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"alpha:gear\",\"count\":1}}",
+                false,
+            )?
+            zw.add_file("com/alpha/Secret.class", "CAFEBABE", false)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert zip_ok
+        let jar_bytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+        assert fs_write_bytes(pjoin(jars_dir, "Alpha-1.21.1-1.0.jar"), jar_bytes.view_of())
+
+        // --assets-dir with both an embedded .clot and raw assets/ + data/ trees.
+        let adir: str = pjoin(base, "extra_assets")
+        assert fs_mkdir_all(pjoin(adir, "assets/extra"))
+        assert fs_mkdir_all(pjoin(adir, "data/extra/tags/item"))
+        assert fs_write_text(pjoin(adir, "assets/extra/note.txt"), "hello-extra")
+        assert fs_write_text(pjoin(adir, "data/extra/tags/item/notes.json"), "{\"replace\":false,\"values\":[\"extra:note\"]}")
+        let ecb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = ecb.add_mod("extra_pre", "0.1.0", 2u8, 0u64, 0u64)
+        ecb.add_asset("assets/extra/from_clot.txt", "pre-packed")
+        assert fs_write_bytes(pjoin(adir, "extra.clot"), pack.ClotBuilder.finish(move ecb).view_of())
+
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: [adir.clone()]
+            upstream_dirs: [jars_dir.clone()]
+        }
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x11u8, 0x22u8]
+        match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
+            .Ok { value } => {
+                let raw: [u8] = value.summary.image.view_of()
+                assert pack.verify_header(raw) is .Ok { .. }
+                assert pack.verify_digest(raw) is .Ok { .. }
+                assert value.upstream_imported.len() == 1u64
+                assert value.upstream_imported[0u64].contains("alpha")
+                assert value.upstream_skipped.len() == 1u64
+                assert value.upstream_skipped[0u64] == "beta"
+                assert pack.lookup_asset(raw, "com/alpha/Secret.class") is .None
+                assert pack.lookup_asset(raw, importer.LICENSE_ASSET_PATH).is_some()
+                assert pack.lookup_asset(raw, "assets/alpha/lang/en_us.json").is_some()
+                assert pack.lookup_asset(raw, "assets/extra/note.txt").is_some()
+                assert pack.lookup_asset(raw, "assets/extra/from_clot.txt").is_some()
+                assert pack.lookup_asset(raw, "data/extra/tags/item/notes.json").is_some()
+
+                // No MCNT present -> MTAG resides in slot 10 with both alpha and extra tags.
+                let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+                assert datapack.verify_mtag(s10)
+                assert datapack.tag_has(s10, .Item, datapack.id_hash("alpha:gears"), datapack.id_hash("alpha:gear"))
+                assert datapack.tag_has(s10, .Item, datapack.id_hash("extra:notes"), datapack.id_hash("extra:note"))
+                let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+                assert datapack.verify_mrcp2(s11) && datapack.mrcp2_recipe_count(s11) == 1u32
+                let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+                assert datapack.verify_mmdl(s12) && datapack.mmdl_model_count(s12) == 1u32
+                let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+                assert datapack.verify_mloc2(s13)
+                assert datapack.mloc2_get(s13, "en_us", "item.alpha.gear") is .Some(v) && std.bytes.eq(v, "Alpha Gear")
+            },
+            .Err { error } => {
+                let _e: str = error
+                assert false
+            },
+        }
+
+        // CLI flag validation: --c-tags-only rejects merge/assets flags; missing value exits 2; missing file exits 1.
+        let tmp_out: str = pjoin(base, "bad.clot")
+        assert cmd_fuse(["fuse", "--c-tags-only", "-o", tmp_out.clone(), "--assets-dir", adir]) == 2u8
+        assert cmd_fuse(["fuse", pack_dir.clone(), "-o", tmp_out.clone(), "--merge-clot"]) == 2u8
+        assert cmd_fuse(["fuse", pack_dir, "-o", tmp_out, "--merge-clot", pjoin(base, "nope.clot")]) == 1u8
+
+        // Non-permissive import.bcfg is rejected.
+        let gpl_dir: str = pjoin(base, "gpl_mod")
+        assert fs_mkdir_all(gpl_dir)
+        assert fs_write_text(
+            pjoin(gpl_dir, "marrow.blood"),
+            "Mod {\n    id: \"gplmod\"\n    name: \"GPL\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(gpl_dir, "import.bcfg"),
+            "mod_id = gplmod\nlicense = GPL-3.0-only\nallowed_asset_ns = gplmod\n",
+        )
+        let gpl_extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: [jars_dir]
+        }
+        assert assemble_compiled_clot_with_opts(gpl_dir, "1.21.1", "", false, false, fake_bmod, gpl_extra) is .Err { .. }
+    }
+}
+
+test "cli_fuse_merge_multi_mrcp2_mmdl_mtag_only_and_mlc2" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-multi-merge-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "mod")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"hub\"\n    name: \"Hub\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+
+        let warns: Vec<str> = Vec.new<str>()
+        let loaded: [u64; 3] = [datapack.id_hash("minecraft"), datapack.id_hash("hub"), datapack.id_hash("modx")]
+        let empty_mt: [u8; 0] = []
+
+        // Two MTAG-only clots (no MCNT) sharing a tag id to test additive member union into slot 10.
+        let tc1: datapack.TagCompiler = datapack.TagCompiler.new()
+        tc1.add_member(.Item, "c:ingots/tin", "modx:tin_ingot", true)
+        let mt1: Vec<u8> = tc1.finish(mut warns)
+
+        let tc2: datapack.TagCompiler = datapack.TagCompiler.new()
+        tc2.add_member(.Item, "c:ingots/tin", "hub:tin_ingot", true)
+        tc2.add_member(.Item, "c:ingots/tin", "modx:tin_ingot", true)
+        let mt2: Vec<u8> = tc2.finish(mut warns)
+
+        // Two MRC2 clots with overlapping recipe id (first wins) + tag-based ingredient (expanded against merged MTAG).
+        let rc1: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_1_21_1)
+        let _ = rc1.add_json(
+            "hub:shared",
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"tag\":\"c:ingots/tin\"}],\"result\":{\"id\":\"hub:plate_a\",\"count\":2}}",
+            loaded,
+            empty_mt,
+            mut warns,
+        )
+        let mr1: Vec<u8> = rc1.finish_with_tags(empty_mt)
+
+        let rc2: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_1_21_1)
+        let _ = rc2.add_json(
+            "hub:shared",
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"hub:plate_b\",\"count\":1}}",
+            loaded,
+            empty_mt,
+            mut warns,
+        )
+        let _ = rc2.add_json(
+            "modx:second",
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:gold_ingot\"}],\"result\":{\"id\":\"modx:coin\",\"count\":4}}",
+            loaded,
+            empty_mt,
+            mut warns,
+        )
+        let mr2: Vec<u8> = rc2.finish_with_tags(empty_mt)
+
+        // Two MMDL clots with distinct models + blockstates and overlapping model id (first wins).
+        let mc1: datapack.ModelCompiler = datapack.ModelCompiler.new()
+        let _ = mc1.add_model_json("hub:item/m1", "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"hub:item/a\"}}", mut warns)
+        let _ = mc1.add_blockstate_json("hub:blk1", "{\"variants\":{\"\":{\"model\":\"hub:block/blk1\"}}}", mut warns)
+        let mm1: Vec<u8> = mc1.finish()
+
+        let mc2: datapack.ModelCompiler = datapack.ModelCompiler.new()
+        let _ = mc2.add_model_json("hub:item/m1", "{\"parent\":\"minecraft:item/handheld\",\"textures\":{\"layer0\":\"hub:item/b\"}}", mut warns)
+        let _ = mc2.add_model_json("modx:item/m2", "{\"parent\":\"minecraft:item/generated\"}", mut warns)
+        let _ = mc2.add_blockstate_json("modx:blk2", "{\"variants\":{\"\":{\"model\":\"modx:block/blk2\"}}}", mut warns)
+        let mm2: Vec<u8> = mc2.finish()
+
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb1.add_mod("p1", "1.0.0", 2u8, 0u64, 0u64)
+        cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mt1.view_of())
+        cb1.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, mr1.view_of())
+        cb1.set_section_bytes(pack.SECT_MODELS_PACK, 2u32, mm1.view_of())
+        let p1_path: str = pjoin(base, "p1.clot")
+        assert fs_write_bytes(p1_path, pack.ClotBuilder.finish(move cb1).view_of())
+
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb2.add_mod("p2", "1.0.0", 2u8, 0u64, 0u64)
+        cb2.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mt2.view_of())
+        cb2.set_section_bytes(pack.SECT_RECIPE_GRAPH, 2u32, mr2.view_of())
+        cb2.set_section_bytes(pack.SECT_MODELS_PACK, 3u32, mm2.view_of())
+        let p2_path: str = pjoin(base, "p2.clot")
+        assert fs_write_bytes(p2_path, pack.ClotBuilder.finish(move cb2).view_of())
+
+        let out_path: str = pjoin(base, "out/m.clot")
+        assert cmd_fuse([
+            "fuse",
+            mod_dir.clone(),
+            "-o",
+            out_path.clone(),
+            "--merge-clot=${p1_path}",
+            "--merge-clot=${p2_path}",
+        ]) == 0u8
+        let .Some(out_bytes) = fs_read_bytes(out_path) else {
+            assert false
+            return
+        }
+        let raw: [u8] = out_bytes.view_of()
+        assert pack.verify_header(raw) is .Ok { .. }
+        assert pack.verify_digest(raw) is .Ok { .. }
+
+        let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+        assert datapack.verify_mtag(s10)
+        assert datapack.tag_member_count(s10, .Item, datapack.id_hash("c:ingots/tin")) == 2u32
+
+        let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+        assert datapack.verify_mrcp2(s11)
+        assert datapack.mrcp2_recipe_count(s11) == 2u32
+        assert datapack.mrcp2_recipes_for_output_count(s11, datapack.id_hash("hub:plate_a")) == 1u32
+        assert datapack.mrcp2_recipes_for_output_count(s11, datapack.id_hash("hub:plate_b")) == 0u32
+        assert datapack.mrcp2_recipes_for_output_count(s11, datapack.id_hash("modx:coin")) == 1u32
+        // Tag expansion includes both tin ingot members from merged MTAG.
+        assert datapack.mrcp2_recipes_for_input_count(s11, datapack.id_hash("hub:tin_ingot")) == 1u32
+        assert datapack.mrcp2_recipes_for_input_count(s11, datapack.id_hash("modx:tin_ingot")) == 1u32
+
+        let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+        assert datapack.verify_mmdl(s12)
+        assert datapack.mmdl_model_count(s12) == 2u32
+        assert datapack.mmdl_blockstate_count(s12) == 2u32
+
+        // text.MLC2 merge (first-wins) when no MLOC v1/v2 or lang files exist.
+        let mb1: text.Mloc2Builder = text.Mloc2Builder.new()
+        mb1.add("en_us", "k.dup", "v1")
+        mb1.add("en_us", "k.one", "1")
+        let mlc1: Vec<u8> = text.Mloc2Builder.finish(move mb1)
+        let mb2: text.Mloc2Builder = text.Mloc2Builder.new()
+        mb2.add("en_us", "k.dup", "v2")
+        mb2.add("fr_fr", "k.two", "deux")
+        let mlc2: Vec<u8> = text.Mloc2Builder.finish(move mb2)
+        let merged_mlc: Vec<u8> = fuse_merge_text_mlc2([move mlc1, move mlc2])
+        assert text.verify_mloc2(merged_mlc.view_of())
+        assert text.mloc2_get(merged_mlc.view_of(), "en_us", "k.dup") is .Some(v) && std.bytes.eq(v, "v1")
+        assert text.mloc2_get(merged_mlc.view_of(), "en_us", "k.one") is .Some(v) && std.bytes.eq(v, "1")
+        assert text.mloc2_get(merged_mlc.view_of(), "fr_fr", "k.two") is .Some(v) && std.bytes.eq(v, "deux")
+
+        // Corrupt digest in --merge-clot is rejected cleanly.
+        let bad_bytes: Vec<u8> = fs_read_bytes(p1_path).unwrap_or(Vec.new<u8>())
+        if bad_bytes.len() > 40u64 {
+            bad_bytes[32u64] = bad_bytes[32u64] ^ 0xFFu8
+            let bad_path: str = pjoin(base, "bad_digest.clot")
+            assert fs_write_bytes(bad_path, bad_bytes.view_of())
+            assert cmd_fuse(["fuse", mod_dir, "-o", pjoin(base, "out/bad.clot"), "--merge-clot", bad_path]) == 1u8
+        }
+
+        // Token matcher handles primary mod_id and companion addon namespaces without spurious prefix matches.
+        assert fuse_jar_stem_matches_token("mekanism-1.21.1-10.7.19.85", "mekanism")
+        assert fuse_jar_stem_matches_token("mekanismgenerators-1.21.1-10.7.19.85", "mekanismgenerators")
+        assert !fuse_jar_stem_matches_token("jeitweaker-1.0.0", "jei")
     }
 }
