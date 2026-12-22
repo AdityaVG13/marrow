@@ -889,3 +889,165 @@ test "p1g_screens_ext_sheet_paths_valid_and_zero_alloc" {
     let rng: u64 = 0x1234_5678_9ABC_DEF0u64
     assert p1g_zero_alloc_hot_paths(sword, anchors, mut rng) > 0u64
 }
+
+priv fn p1g_decode_world_err(raw: [u8]) -> Option<save.SaveError> {
+    let res: Result<EnderIoWorld, save.SaveError> = try decode_world_blob(raw)
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn p1g_unwrap_payload(blob: [u8]) -> Option<Vec<u8>> {
+    let res: Result<save.DecodedBlob, save.SaveError> = try save.decode_blob(blob, SAVE_MAX_RAW_BYTES)
+    match res {
+        .Ok(d) => .Some(d.payload),
+        .Err(_) => .None,
+    }
+}
+
+priv fn p1g_set_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+test "p1g_world_blob_roundtrips_bank_members_ports_and_multi_loot_cap" {
+    let mp: MachinePool = MachinePool.new(1u64)
+    let custom: LootCapacitor = LootCapacitor {
+        base: 1.8f32,
+        mod_count: 3u8,
+        mods: [
+            LootCapModifier { kind: .EnergyCapacity, level: 3.7f32 },
+            LootCapModifier { kind: .EnergyUse, level: 2.2f32 },
+            LootCapModifier { kind: .FuelEfficiency, level: 3.1f32 },
+        ],
+    }
+    let slot: CapacitorSlot = CapacitorSlot.from_loot_capacitor(custom)
+    let m0: u64 = MachinePool.add(mut mp, .AlloySmelter, slot, 10i32, 64i32, -4i32, 0i32)
+
+    let bp: CapacitorBankPool = CapacitorBankPool.new(4u64)
+    let p_basic: world_pool.DimPos = world_pool.DimPos.new(-1i32, 3i32, 70i32, -9i32)
+    let p_vib_a: world_pool.DimPos = world_pool.DimPos.new(0i32, 20i32, 64i32, 5i32)
+    let p_vib_b: world_pool.DimPos = world_pool.DimPos.new(0i32, 21i32, 64i32, 5i32)
+    assert CapacitorBankPool.place_at(mut bp, p_basic, .Basic, 100i64).is_some()
+    // Insert higher coordinate first so root recomputation must pick p_vib_a.
+    assert CapacitorBankPool.place_at(mut bp, p_vib_b, .Vibrant, 5_000i64).is_some()
+    assert CapacitorBankPool.place_at(mut bp, p_vib_a, .Vibrant, 5_000i64).is_some()
+
+    // Customize per-face port settings on p_vib_b.
+    assert CapacitorBankPool.set_member_face_io(mut bp, p_vib_b, FACE_UP, .Push)
+    assert CapacitorBankPool.set_member_wrench_disabled(mut bp, p_vib_b, FACE_NORTH, true)
+    assert CapacitorBankPool.set_member_redstone_mode(mut bp, p_vib_b, FACE_EAST, world_pool.REDSTONE_HIGH)
+    let .Some(hb_before) = world_pool.WorldPool.get_at(bp.spatial, p_vib_b) else { assert false; return }
+    let .Some(db_before) = world_pool.WorldPool.dense_of(bp.spatial, hb_before) else { assert false; return }
+    assert world_pool.SidePortTable.set_channel(mut bp.ports, db_before, FACE_UP, 7u8)
+
+    let raw_v2: Vec<u8> = encode_world_blob(mp, bp, false)
+    let cmp_v2: Vec<u8> = encode_world_blob(mp, bp, true)
+    let .Ok(w) = try decode_world_blob(cmp_v2.view_of()) else { assert false; return }
+
+    // All three loot capacitor modifiers survive round-trip.
+    let dec_slot: CapacitorSlot = w.machines.cap_slot[m0]
+    assert p1g_approx_f32(CapacitorSlot.level_for(dec_slot, .EnergyCapacity), 3.7f32, 1.0e-5f32)
+    assert p1g_approx_f32(CapacitorSlot.level_for(dec_slot, .EnergyUse), 2.2f32, 1.0e-5f32)
+    assert p1g_approx_f32(CapacitorSlot.level_for(dec_slot, .BurnRate), 3.1f32, 1.0e-5f32)
+    assert p1g_approx_f32(CapacitorSlot.level_for(dec_slot, .General), 1.8f32, 1.0e-5f32)
+
+    // Bank members, spatial lookup, roots, and port settings survive round-trip.
+    assert CapacitorBankPool.member_count(w.banks) == 3u32
+    assert CapacitorBankPool.cluster_id_at(w.banks, p_vib_a) == CapacitorBankPool.cluster_id_at(w.banks, p_vib_b)
+    let .Some(ha) = world_pool.WorldPool.get_at(w.banks.spatial, p_vib_a) else { assert false; return }
+    let .Some(hb) = world_pool.WorldPool.get_at(w.banks.spatial, p_vib_b) else { assert false; return }
+    assert world_pool.WorldPool.multiblock_root(w.banks.spatial, ha) == ha
+    assert world_pool.WorldPool.multiblock_root(w.banks.spatial, hb) == ha
+    let .Some(db) = world_pool.WorldPool.dense_of(w.banks.spatial, hb) else { assert false; return }
+    assert world_pool.SidePortTable.get_mode(w.banks.ports, db, FACE_UP) == .Output
+    assert world_pool.SidePortTable.get_channel(w.banks.ports, db, FACE_UP) == 7u8
+    assert CapacitorBankPool.is_member_wrench_disabled(w.banks, p_vib_b, FACE_NORTH)
+    assert CapacitorBankPool.get_member_redstone_mode(w.banks, p_vib_b, FACE_EAST) == world_pool.REDSTONE_HIGH
+    assert CapacitorBankPool.extract_energy_face(mut w.banks, p_vib_b, FACE_NORTH, 10i64, .High, true) == 0i64
+    assert CapacitorBankPool.extract_energy_face(mut w.banks, p_vib_b, FACE_EAST, 10i64, .Low, true) == 0i64
+    assert CapacitorBankPool.extract_energy_face(mut w.banks, p_vib_b, FACE_EAST, 10i64, .High, true) == 10i64
+
+    // Re-encoding decoded world produces identical uncompressed bytes.
+    let re_v2: Vec<u8> = encode_world_blob(w.machines, w.banks, false)
+    assert std.bytes.eq(raw_v2.view_of(), re_v2.view_of())
+
+    // Extracting 1 FE at the Basic bank position succeeds and leaves 99 FE.
+    assert CapacitorBankPool.extract_energy_at(mut w.banks, p_basic, 1i64, false) == 1i64
+    let .Some(bcidx) = CapacitorBankPool.cluster_index_at(w.banks, p_basic) else { assert false; return }
+    assert w.banks.clusters[bcidx].energy == 99i64
+
+    // Legacy v1 payload (1-specialty machine record, no member table) decodes cleanly.
+    let .Some(p2) = p1g_unwrap_payload(raw_v2.view_of()) else { assert false; return }
+    let mem_section_bytes: u64 = 4u64 + 3u64 * 51u64
+    let v2_end_without_members: u64 = p2.len() - mem_section_bytes
+    let v1_payload: Vec<u8> = Vec.with_capacity<u8>(v2_end_without_members - 10u64)
+    let k: u64 = 0u64
+    while k < v2_end_without_members {
+        if k < 15u64 || k >= 25u64 {
+            v1_payload.push(p2[k])
+        }
+        k += 1u64
+    }
+    let v1_blob: Vec<u8> = save.encode_blob(SAVE_SCHEMA_HASH, 1u32, v1_payload.view_of(), false)
+    let .Ok(w1) = try decode_world_blob(v1_blob.view_of()) else { assert false; return }
+    let s1: CapacitorSlot = w1.machines.cap_slot[0u64]
+    assert p1g_approx_f32(CapacitorSlot.level_for(s1, .EnergyCapacity), 3.7f32, 1.0e-5f32)
+    assert p1g_approx_f32(CapacitorSlot.level_for(s1, .EnergyUse), 1.8f32, 1.0e-5f32)
+    assert p1g_approx_f32(CapacitorSlot.level_for(s1, .BurnRate), 1.8f32, 1.0e-5f32)
+    assert s1.spec2_key == .General && s1.spec3_key == .General
+    assert CapacitorBankPool.len(w1.banks) == 2u64
+    assert CapacitorBankPool.member_count(w1.banks) == 0u32
+
+    // Unsupported schema versions are rejected.
+    let v0_blob: Vec<u8> = save.encode_blob(SAVE_SCHEMA_HASH, 0u32, p2.view_of(), false)
+    let v3_blob: Vec<u8> = save.encode_blob(SAVE_SCHEMA_HASH, 3u32, p2.view_of(), false)
+    assert p1g_decode_world_err(v0_blob.view_of()) == .Some(.UnsupportedVersion)
+    assert p1g_decode_world_err(v3_blob.view_of()) == .Some(.UnsupportedVersion)
+
+    // Invalid spec2 key in v2 is rejected.
+    let bad_key: Vec<u8> = p2.clone()
+    bad_key[15u64] = 99u8
+    let bad_key_blob: Vec<u8> = save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, bad_key.view_of(), false)
+    assert p1g_decode_world_err(bad_key_blob.view_of()) == .Some(.BadHeader)
+
+    // Corrupt member records: unknown cluster, tier mismatch, duplicate pos, invalid port channel.
+    let mem0_off: u64 = v2_end_without_members + 4u64
+    let bad_cid: Vec<u8> = p2.clone()
+    p1g_set_u32_le(mut bad_cid, mem0_off + 16u64, 9999u32)
+    assert p1g_decode_world_err(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, bad_cid.view_of(), false).view_of()) == .Some(.BadHeader)
+
+    let bad_tier: Vec<u8> = p2.clone()
+    bad_tier[mem0_off + 20u64] = bank_tier_to_u8(.Vibrant)
+    assert p1g_decode_world_err(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, bad_tier.view_of(), false).view_of()) == .Some(.BadHeader)
+
+    let bad_dup: Vec<u8> = p2.clone()
+    let mem2_off: u64 = mem0_off + 2u64 * 51u64
+    let mem1_off: u64 = mem0_off + 51u64
+    let b: u64 = 0u64
+    while b < 16u64 {
+        bad_dup[mem2_off + b] = bad_dup[mem1_off + b]
+        b += 1u64
+    }
+    assert p1g_decode_world_err(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, bad_dup.view_of(), false).view_of()) == .Some(.DuplicateKey)
+
+    let bad_ch: Vec<u8> = p2.clone()
+    bad_ch[mem0_off + 21u64 + 2u64] = 99u8
+    assert p1g_decode_world_err(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, bad_ch.view_of(), false).view_of()) == .Some(.BadHeader)
+
+    // Truncated v2 machine record (173 bytes instead of 183) is rejected.
+    let short_mach: Vec<u8> = Vec.with_capacity<u8>(177u64)
+    short_mach.push(1u8)
+    short_mach.push(0u8)
+    short_mach.push(0u8)
+    short_mach.push(0u8)
+    let sm: u64 = 0u64
+    while sm < 173u64 {
+        short_mach.push(0u8)
+        sm += 1u64
+    }
+    assert p1g_decode_world_err(save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, short_mach.view_of(), false).view_of()) == .Some(.Truncated)
+}

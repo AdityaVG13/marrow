@@ -38,6 +38,9 @@ pub const QIO_SCHEMA_HASH: u64 = 0x4D45_4B51_494F_3031u64
 /// Schema version stored inside persisted `QioManager` blobs.
 pub const QIO_SCHEMA_VERSION: u32 = 1u32
 
+/// Sentinel returned by `QioManager.mount_drive` when a drive UUID is invalid or already mounted.
+pub const QIO_MOUNT_SEQ_INVALID: u32 = 0xFFFF_FFFFu32
+
 priv const QIO_BLOB_MAGIC: u32 = 0x314F_4951u32
 priv const QIO_BLOB_HEADER_BYTES: u64 = 12u64
 priv const QIO_FREQ_RECORD_BYTES: u64 = 32u64
@@ -174,6 +177,40 @@ priv fn qio_mgr_has_uuid(mgr: QioManager, uuid_hi: u64, uuid_lo: u64) -> bool {
     let n: u64 = mgr.networks.len()
     while i < n {
         if qio_net_has_uuid(mgr.networks[i], uuid_hi, uuid_lo) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn qio_mgr_has_uuid_outside_owner(
+    mgr: QioManager,
+    uuid_hi: u64,
+    uuid_lo: u64,
+    skip_old: Option<u64>,
+) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = mgr.networks.len()
+    while i < n {
+        let is_skip: bool = match skip_old {
+            .Some(si) => si == i,
+            .None => false,
+        }
+        if is_skip {
+            let cnt: u64 = 0u64
+            let d: u64 = 0u64
+            let dn: u64 = mgr.networks[i].disks.len()
+            while d < dn {
+                if mgr.networks[i].disks[d].uuid_hi == uuid_hi && mgr.networks[i].disks[d].uuid_lo == uuid_lo {
+                    cnt += 1u64
+                    if cnt > 1u64 {
+                        return true
+                    }
+                }
+                d += 1u64
+            }
+        } else if qio_net_has_uuid(mgr.networks[i], uuid_hi, uuid_lo) {
             return true
         }
         i += 1u64
@@ -760,12 +797,17 @@ pub fn QioManager.remove_freq(mut mgr: QioManager, key: QioFreqKey) -> bool {
 
 /// Mounts `disk` directly onto `key`'s `StorageNetwork`, creating the frequency if needed.
 ///
-/// Returns the monotonic `mount_seq` assigned by `storage.StorageNetwork.mount_disk`.
+/// Returns the monotonic `mount_seq` assigned by `storage.StorageNetwork.mount_disk`,
+/// or `QIO_MOUNT_SEQ_INVALID` without modifying `mgr` when the drive UUID is zero or
+/// already mounted on any frequency in `mgr`.
 pub fn QioManager.mount_drive(
     mut mgr: QioManager,
     key: QioFreqKey,
     move disk: storage.StorageDisk,
 ) -> u32 {
+    if !qio_uuid_is_valid(disk.uuid_hi, disk.uuid_lo) || qio_mgr_has_uuid(mgr, disk.uuid_hi, disk.uuid_lo) {
+        return QIO_MOUNT_SEQ_INVALID
+    }
     let idx: u64 = QioManager.get_or_create_freq(mut mgr, key)
     storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk)
 }
@@ -837,7 +879,9 @@ pub fn QioManager.unbind_drive_array(mut mgr: QioManager, mut arr: QioDriveArray
 /// Binds `arr` to `freq`, transferring all occupied offline drives into `freq`'s network.
 ///
 /// If `arr` is already bound to a different frequency, it is unbound first. Returns `false`
-/// without moving drives if any offline drive UUID collides with a drive already mounted on `freq`.
+/// without modifying `mgr` or `arr` if any occupied drive UUID is zero, duplicated within `arr`,
+/// or collides with another drive already mounted anywhere in `mgr` (excluding `arr`'s own drives
+/// on its previous frequency when rebinding).
 pub fn QioManager.bind_drive_array(
     mut mgr: QioManager,
     mut arr: QioDriveArray,
@@ -847,16 +891,30 @@ pub fn QioManager.bind_drive_array(
     if arr.freq is .Some(cur) && QioFreqKey.matches(cur, ck) {
         return true
     }
-    if QioManager.find_freq(mgr, ck) is .Some(existing_idx) {
-        let s: u64 = 0u64
-        while s < QIO_DRIVE_SLOTS {
-            if arr.slot_occupied[s]
-                && qio_net_has_uuid(mgr.networks[existing_idx], arr.slot_uuid_hi[s], arr.slot_uuid_lo[s])
-            {
+    let skip_old: Option<u64> = match arr.freq {
+        .Some(old_f) => QioManager.find_freq(mgr, old_f),
+        .None => .None,
+    }
+    let s_chk: u64 = 0u64
+    while s_chk < QIO_DRIVE_SLOTS {
+        if arr.slot_occupied[s_chk] {
+            let hi: u64 = arr.slot_uuid_hi[s_chk]
+            let lo: u64 = arr.slot_uuid_lo[s_chk]
+            if !qio_uuid_is_valid(hi, lo) {
                 return false
             }
-            s += 1u64
+            let prev: u64 = 0u64
+            while prev < s_chk {
+                if arr.slot_occupied[prev] && arr.slot_uuid_hi[prev] == hi && arr.slot_uuid_lo[prev] == lo {
+                    return false
+                }
+                prev += 1u64
+            }
+            if qio_mgr_has_uuid_outside_owner(mgr, hi, lo, skip_old) {
+                return false
+            }
         }
+        s_chk += 1u64
     }
     if arr.freq.is_some() {
         QioManager.unbind_drive_array(mut mgr, mut arr)
@@ -887,6 +945,9 @@ pub fn QioManager.bind_drive_array(
 }
 
 /// Inserts `disk` into `slot` of `arr`, mounting it immediately if `arr` is bound to a frequency.
+///
+/// Returns `false` if `slot` is invalid or occupied, the drive UUID is zero, or the UUID is
+/// already present in `arr` or mounted on any frequency in `mgr`.
 pub fn QioManager.array_insert_drive(
     mut mgr: QioManager,
     mut arr: QioDriveArray,
@@ -902,10 +963,10 @@ pub fn QioManager.array_insert_drive(
     if !QioDriveArray.can_insert(arr, slot, hi, lo) {
         return false
     }
-    let idx: u64 = QioManager.get_or_create_freq(mut mgr, fk)
-    if qio_net_has_uuid(mgr.networks[idx], hi, lo) {
+    if qio_mgr_has_uuid(mgr, hi, lo) {
         return false
     }
+    let idx: u64 = QioManager.get_or_create_freq(mut mgr, fk)
     disk.priority = arr.priority
     let _: u32 = storage.StorageNetwork.mount_disk(mut mgr.networks[idx], move disk)
     arr.slot_occupied[slot] = true
@@ -1779,21 +1840,148 @@ pub fn QioDashboardGrids.new() -> QioDashboardGrids {
     QioDashboardGrids { grids: [[storage.SlotStack.empty(); 9]; 3] }
 }
 
-/// Crafts one output from `g.grids[grid_idx]` against `recipes` and refills consumed slots from `mgr` (`freq`).
-pub fn QioDashboardGrids.craft_once_from_qio(
-    mut g: QioDashboardGrids,
-    grid_idx: u64,
-    mut mgr: QioManager,
-    freq: QioFreqKey,
+priv const QIO_CRAFT_MAX_DISTINCT_INGS: u64 = 16u64
+
+priv fn mek_grid_consume_mask(
+    keys: [u64; 9],
+    rec: craft.RecipeDef,
     recipes: craft.RecipeIndex,
-) -> Option<storage.SlotStack> {
-    if grid_idx >= QIO_DASHBOARD_GRID_COUNT {
+) -> Option<[bool; 9]> {
+    let off: u64 = rec.in_off.to_u64()
+    let len: u64 = rec.in_len.to_u64()
+    if off > recipes.ingredients.len() || len > recipes.ingredients.len() - off {
         return .None
     }
+    let consume: [bool; 9] = [false; 9]
+    if rec.kind == .Shaped && len == 9u64 {
+        let i: u64 = 0u64
+        while i < 9u64 {
+            let ing: craft.Ingredient = recipes.ingredients[off + i]
+            if ing.is_tag {
+                return .None
+            }
+            let expected: u64 = if ing.count > 0i64 { ing.key_or_tag } else { 0u64 }
+            if keys[i] != expected {
+                return .None
+            }
+            if expected != 0u64 {
+                if ing.count != 1i64 {
+                    return .None
+                }
+                consume[i] = !ing.reusable
+            }
+            i += 1u64
+        }
+        return .Some(consume)
+    }
+
+    let ukeys: [u64; 16] = [0u64; 16]
+    let reused: [i64; 16] = [0i64; 16]
+    let needed: [i64; 16] = [0i64; 16]
+    let n_keys: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let ing: craft.Ingredient = recipes.ingredients[off + i]
+        if ing.is_tag {
+            return .None
+        }
+        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let found: u64 = QIO_CRAFT_MAX_DISTINCT_INGS
+            let k: u64 = 0u64
+            while k < n_keys {
+                if ukeys[k] == ing.key_or_tag {
+                    found = k
+                    break
+                }
+                k += 1u64
+            }
+            if found == QIO_CRAFT_MAX_DISTINCT_INGS {
+                if n_keys >= QIO_CRAFT_MAX_DISTINCT_INGS {
+                    return .None
+                }
+                found = n_keys
+                ukeys[found] = ing.key_or_tag
+                n_keys += 1u64
+            }
+            if ing.reusable {
+                let .Some(next_r) = prim.checked_add_i64(reused[found], ing.count) else {
+                    return .None
+                }
+                reused[found] = next_r
+            } else {
+                let .Some(next_c) = prim.checked_add_i64(needed[found], ing.count) else {
+                    return .None
+                }
+                needed[found] = next_c
+            }
+        }
+        i += 1u64
+    }
+    if n_keys == 0u64 {
+        return .None
+    }
+    let total_expected: i64 = 0i64
+    let k: u64 = 0u64
+    while k < n_keys {
+        let .Some(want) = prim.checked_add_i64(reused[k], needed[k]) else {
+            return .None
+        }
+        let have: i64 = 0i64
+        let c: u64 = 0u64
+        while c < 9u64 {
+            if keys[c] == ukeys[k] {
+                have += 1i64
+            }
+            c += 1u64
+        }
+        if have != want {
+            return .None
+        }
+        let r_left: i64 = reused[k]
+        let c_left: i64 = needed[k]
+        c = 0u64
+        while c < 9u64 {
+            if keys[c] == ukeys[k] {
+                if r_left > 0i64 {
+                    r_left -= 1i64
+                } else if c_left > 0i64 {
+                    c_left -= 1i64
+                    consume[c] = true
+                }
+            }
+            c += 1u64
+        }
+        if r_left != 0i64 || c_left != 0i64 {
+            return .None
+        }
+        let .Some(next_tot) = prim.checked_add_i64(total_expected, want) else {
+            return .None
+        }
+        total_expected = next_tot
+        k += 1u64
+    }
+    let total_grid: i64 = 0i64
+    i = 0u64
+    while i < 9u64 {
+        if keys[i] != 0u64 {
+            total_grid += 1i64
+        }
+        i += 1u64
+    }
+    if total_grid != total_expected {
+        return .None
+    }
+    .Some(consume)
+}
+
+priv fn mek_grid_craft_plan(
+    grid: [storage.SlotStack; 9],
+    recipes: craft.RecipeIndex,
+) -> Option<(storage.SlotStack, [bool; 9])> {
     let keys: [u64; 9] = [0u64; 9]
     let i: u64 = 0u64
     while i < 9u64 {
-        let st: storage.SlotStack = g.grids[grid_idx][i]
+        let st: storage.SlotStack = grid[i]
         keys[i] = if storage.SlotStack.is_empty(st) { 0u64 } else { st.item_hash }
         i += 1u64
     }
@@ -1805,13 +1993,34 @@ pub fn QioDashboardGrids.craft_once_from_qio(
         return .None
     }
     let rec: craft.RecipeDef = recipes.recipes[ridx.to_u64()]
-    if rec.out_len == 0u16 {
+    if rec.out_len == 0u16 || rec.out_off.to_u64() >= recipes.outputs.len() {
+        return .None
+    }
+    let .Some(consume) = mek_grid_consume_mask(keys, rec, recipes) else {
         return .None
     }
     let out: craft.Output = recipes.outputs[rec.out_off.to_u64()]
-    i = 0u64
+    .Some((storage.SlotStack.new(out.key, out.count.to_i32(), 64i32, 0u32), consume))
+}
+
+/// Crafts one output from `g.grids[grid_idx]` against `recipes` and refills consumed slots from `mgr` (`freq`).
+/// Reusable catalyst cells are retained and neither decremented nor refilled.
+pub fn QioDashboardGrids.craft_once_from_qio(
+    mut g: QioDashboardGrids,
+    grid_idx: u64,
+    mut mgr: QioManager,
+    freq: QioFreqKey,
+    recipes: craft.RecipeIndex,
+) -> Option<storage.SlotStack> {
+    if grid_idx >= QIO_DASHBOARD_GRID_COUNT {
+        return .None
+    }
+    let .Some((produced, consume)) = mek_grid_craft_plan(g.grids[grid_idx], recipes) else {
+        return .None
+    }
+    let i: u64 = 0u64
     while i < 9u64 {
-        if !storage.SlotStack.is_empty(g.grids[grid_idx][i]) {
+        if consume[i] && !storage.SlotStack.is_empty(g.grids[grid_idx][i]) {
             let want_key: u64 = g.grids[grid_idx][i].item_hash
             g.grids[grid_idx][i].count -= 1i32
             if g.grids[grid_idx][i].count <= 0i32 {
@@ -1826,7 +2035,7 @@ pub fn QioDashboardGrids.craft_once_from_qio(
         }
         i += 1u64
     }
-    .Some(storage.SlotStack.new(out.key, out.count.to_i32(), 64i32, 0u32))
+    .Some(produced)
 }
 
 /// Handheld `mekanism:portable_qio_dashboard` bound to an optional QIO frequency.

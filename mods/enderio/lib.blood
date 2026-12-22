@@ -11,7 +11,9 @@ namespace enderio
 pub const ENDERIO_VERSION: u32 = 1u32
 
 /// Schema version embedded in `save.BlobFrame` headers for Ender IO world state.
-pub const SAVE_SCHEMA_VERSION: u32 = 1u32
+pub const SAVE_SCHEMA_VERSION: u32 = 2u32
+
+priv const SAVE_SCHEMA_VERSION_V1: u32 = 1u32
 
 /// 64-bit schema fingerprint embedded in `save.BlobFrame` headers (`"EIO_MACH"`).
 pub const SAVE_SCHEMA_HASH: u64 = 0x4549_4F5F_4D41_4348u64
@@ -20,8 +22,10 @@ pub const SAVE_SCHEMA_HASH: u64 = 0x4549_4F5F_4D41_4348u64
 pub const SAVE_MAX_RAW_BYTES: u32 = 67_108_864u32
 
 priv const SAVE_MAX_ENTRIES: u64 = 4_194_304u64
-priv const SAVE_MACHINE_REC_BYTES: u64 = 173u64
+priv const SAVE_MACHINE_REC_BYTES_V1: u64 = 173u64
+priv const SAVE_MACHINE_REC_BYTES: u64 = 183u64
 priv const SAVE_CLUSTER_REC_BYTES: u64 = 377u64
+priv const SAVE_MEMBER_REC_BYTES: u64 = 51u64
 priv const F64_INV_2POW53: f64 = 1.0f64 / 9007199254740992.0f64
 
 /// Advances a SplitMix64 state in place and returns the next mixed 64-bit word.
@@ -299,7 +303,15 @@ pub fn encode_world_blob(
 ) -> Vec<u8> {
     let mcount: u64 = machines.kind.len()
     let bcount: u64 = banks.clusters.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + mcount * 160u64 + bcount * 400u64)
+    let mem_count: u64 = banks.member_cluster_id.len()
+    let init_cap: u64 = prim.sat_add_u64(
+        256u64,
+        prim.sat_add_u64(
+            mcount * SAVE_MACHINE_REC_BYTES,
+            prim.sat_add_u64(bcount * SAVE_CLUSTER_REC_BYTES, mem_count * SAVE_MEMBER_REC_BYTES),
+        ),
+    )
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
 
     out.push_u32_le(mcount.to_u32())
     let i: u64 = 0u64
@@ -310,6 +322,10 @@ pub fn encode_world_blob(
         push_f32_le(mut out, cs.loot_base)
         out.push_byte(cap_key_to_u8(cs.spec_key))
         push_f32_le(mut out, cs.loot_spec)
+        out.push_byte(cap_key_to_u8(cs.spec2_key))
+        push_f32_le(mut out, cs.loot_spec2)
+        out.push_byte(cap_key_to_u8(cs.spec3_key))
+        push_f32_le(mut out, cs.loot_spec3)
         out.push_u32_le(machines.io_config[i])
         out.push_byte(redstone_mode_to_u8(machines.redstone_mode[i]))
         push_bool(mut out, machines.redstone_powered[i])
@@ -395,6 +411,30 @@ pub fn encode_world_blob(
         i += 1u64
     }
 
+    // Capacitor bank coordinate-backed members and per-face port settings.
+    out.push_u32_le(mem_count.to_u32())
+    i = 0u64
+    while i < mem_count {
+        let dp: world_pool.DimPos = banks.spatial.dense_pos[i]
+        out.push_u32_le(dp.dim.to_u32())
+        out.push_u32_le(dp.x.to_u32())
+        out.push_u32_le(dp.y.to_u32())
+        out.push_u32_le(dp.z.to_u32())
+        out.push_u32_le(banks.member_cluster_id[i])
+        out.push_byte(banks.member_tier[i])
+        let md: u32 = i.to_u32()
+        let pf: u8 = 0u8
+        while pf < FACE_COUNT {
+            out.push_byte(world_pool.PortMode.to_u8(world_pool.SidePortTable.get_mode(banks.ports, md, pf)))
+            out.push_byte(world_pool.SidePortTable.get_kind_mask(banks.ports, md, pf))
+            out.push_byte(world_pool.SidePortTable.get_channel(banks.ports, md, pf))
+            push_bool(mut out, world_pool.SidePortTable.is_wrench_disabled(banks.ports, md, pf))
+            out.push_byte(world_pool.SidePortTable.get_redstone_mode(banks.ports, md, pf))
+            pf += 1u8
+        }
+        i += 1u64
+    }
+
     let payload: Vec<u8> = std.bytes.Bytes.into_vec(move out)
     save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, payload.view_of(), compress)
 }
@@ -406,9 +446,11 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
     if decoded.schema_hash != SAVE_SCHEMA_HASH {
         fail save.SaveError.BadMagic
     }
-    if decoded.schema_version != SAVE_SCHEMA_VERSION {
+    if decoded.schema_version != SAVE_SCHEMA_VERSION_V1 && decoded.schema_version != SAVE_SCHEMA_VERSION {
         fail save.SaveError.UnsupportedVersion
     }
+    let is_v2: bool = decoded.schema_version >= SAVE_SCHEMA_VERSION
+    let mach_rec_bytes: u64 = if is_v2 { SAVE_MACHINE_REC_BYTES } else { SAVE_MACHINE_REC_BYTES_V1 }
     let buf: [u8] = decoded.payload.view_of()
     let pos: u64 = 0u64
 
@@ -418,7 +460,7 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
     if mcount > SAVE_MAX_ENTRIES {
         fail save.SaveError.TooLarge
     }
-    if mcount > (buf.len() - pos) / SAVE_MACHINE_REC_BYTES {
+    if mcount > (buf.len() - pos) / mach_rec_bytes {
         fail save.SaveError.Truncated
     }
     let mp: MachinePool = MachinePool.new(mcount)
@@ -438,8 +480,39 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
             .None => fail save.SaveError.BadHeader,
         }
         let loot_spec: f32 = read_f32_le(buf, mut pos)?
+        let sk2: CapKey = .General
+        let loot_spec2: f32 = 0.0f32
+        let sk3: CapKey = .General
+        let loot_spec3: f32 = 0.0f32
+        if is_v2 {
+            sk2 = match cap_key_from_u8(read_u8(buf, mut pos)?) {
+                .Some(k) => k,
+                .None => fail save.SaveError.BadHeader,
+            }
+            loot_spec2 = read_f32_le(buf, mut pos)?
+            sk3 = match cap_key_from_u8(read_u8(buf, mut pos)?) {
+                .Some(k) => k,
+                .None => fail save.SaveError.BadHeader,
+            }
+            loot_spec3 = read_f32_le(buf, mut pos)?
+        }
         let cs: CapacitorSlot = match ck {
-            .Loot => CapacitorSlot.loot(loot_base, sk, loot_spec),
+            .Loot => {
+                let s: CapacitorSlot = CapacitorSlot.loot(loot_base, sk, loot_spec)
+                if is_v2 {
+                    s.spec2_key = sk2
+                    s.loot_spec2 = match sk2 {
+                        .General => s.loot_base,
+                        _ => clamp_loot_level(loot_spec2),
+                    }
+                    s.spec3_key = sk3
+                    s.loot_spec3 = match sk3 {
+                        .General => s.loot_base,
+                        _ => clamp_loot_level(loot_spec3),
+                    }
+                }
+                s
+            },
             _ => CapacitorSlot.from_kind(ck),
         }
         let .Some(io_cfg) = prim.read_u32_le(buf, pos) else { fail save.SaveError.Truncated }
@@ -725,18 +798,105 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         i += 1u64
     }
 
+    let mem_count: u64 = 0u64
+    if is_v2 {
+        let .Some(mem_count_u32) = prim.read_u32_le(buf, pos) else { fail save.SaveError.Truncated }
+        pos += 4u64
+        mem_count = mem_count_u32.to_u64()
+        if mem_count > SAVE_MAX_ENTRIES {
+            fail save.SaveError.TooLarge
+        }
+        if mem_count > (buf.len() - pos) / SAVE_MEMBER_REC_BYTES {
+            fail save.SaveError.Truncated
+        }
+        let max_pm: u8 = world_pool.PortMode.to_u8(.Energy)
+        let all_km: u8 = resource.kind_mask_all()
+        i = 0u64
+        while i < mem_count {
+            let dm: i32 = read_i32_le(buf, mut pos)?
+            let mx: i32 = read_i32_le(buf, mut pos)?
+            let my: i32 = read_i32_le(buf, mut pos)?
+            let mz: i32 = read_i32_le(buf, mut pos)?
+            let .Some(cid) = prim.read_u32_le(buf, pos) else { fail save.SaveError.Truncated }
+            pos += 4u64
+            let tier: BankTier = match bank_tier_from_u8(read_u8(buf, mut pos)?) {
+                .Some(t) => t,
+                .None => fail save.SaveError.BadHeader,
+            }
+            let p_mode: [u8; 6] = [0u8; 6]
+            let p_km: [u8; 6] = [0u8; 6]
+            let p_ch: [u8; 6] = [0u8; 6]
+            let p_wd: [bool; 6] = [false; 6]
+            let p_rs: [u8; 6] = [world_pool.REDSTONE_IGNORE; 6]
+            let pf: u8 = 0u8
+            while pf < FACE_COUNT {
+                let pm_u8: u8 = read_u8(buf, mut pos)?
+                let km_u8: u8 = read_u8(buf, mut pos)?
+                let ch_u8: u8 = read_u8(buf, mut pos)?
+                let wd: bool = read_bool(buf, mut pos)?
+                let rs_u8: u8 = read_u8(buf, mut pos)?
+                if pm_u8 > max_pm
+                    || (km_u8 & all_km) != km_u8
+                    || ch_u8.to_u32() >= graph.CHANNEL_COUNT
+                    || rs_u8 > world_pool.REDSTONE_NEVER
+                {
+                    fail save.SaveError.BadHeader
+                }
+                let fu: u64 = pf.to_u64()
+                p_mode[fu] = pm_u8
+                p_km[fu] = km_u8
+                p_ch[fu] = ch_u8
+                p_wd[fu] = wd
+                p_rs[fu] = rs_u8
+                pf += 1u8
+            }
+            if cid == 0u32 {
+                fail save.SaveError.BadHeader
+            }
+            let .Some(cidx) = CapacitorBankPool.find_cluster(bp, cid) else {
+                fail save.SaveError.BadHeader
+            }
+            if bp.clusters[cidx].tier != tier {
+                fail save.SaveError.BadHeader
+            }
+            let .Some(mh) = CapacitorBankPool.restore_member(mut bp, world_pool.DimPos.new(dm, mx, my, mz), cid, tier) else {
+                fail save.SaveError.DuplicateKey
+            }
+            if world_pool.WorldPool.dense_of(bp.spatial, mh) is .Some(md) {
+                pf = 0u8
+                while pf < FACE_COUNT {
+                    let fu: u64 = pf.to_u64()
+                    let _: bool = world_pool.SidePortTable.set_mode(
+                        mut bp.ports,
+                        md,
+                        pf,
+                        p_km[fu],
+                        world_pool.PortMode.from_u8(p_mode[fu]),
+                    )
+                    let _: bool = world_pool.SidePortTable.set_channel(mut bp.ports, md, pf, p_ch[fu])
+                    let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut bp.ports, md, pf, p_wd[fu])
+                    let _: bool = world_pool.SidePortTable.set_redstone_mode(mut bp.ports, md, pf, p_rs[fu])
+                    pf += 1u8
+                }
+            }
+            i += 1u64
+        }
+        CapacitorBankPool.recompute_all_roots(mut bp)
+    }
+
     if pos != buf.len() {
         fail save.SaveError.BadHeader
     }
     if max_cid > 0u32 && bp.next_id <= max_cid {
         bp.next_id = if max_cid == 0xFFFF_FFFFu32 { 1u32 } else { max_cid + 1u32 }
     }
+    let spatial_cap: u64 = prim.sat_add_u64(mcount, if mem_count > bcount { mem_count } else { bcount })
     let w: EnderIoWorld = EnderIoWorld {
         machines: move mp,
         banks: move bp,
-        spatial: world_pool.WorldPool.with_capacity(mcount + bcount),
-        ports: world_pool.SidePortTable.with_capacity(mcount + bcount),
-        spatial_sub_idx: Vec.with_capacity<u32>(mcount + bcount),
+        spatial: world_pool.WorldPool.with_capacity(spatial_cap),
+        ports: world_pool.SidePortTable.with_capacity(spatial_cap),
+        spatial_sub_idx: Vec.with_capacity<u32>(spatial_cap),
     }
     let mi: u64 = 0u64
     while mi < w.machines.kind.len() {
@@ -750,6 +910,13 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
             fail save.SaveError.DuplicateKey
         }
         mi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < w.banks.member_cluster_id.len() {
+        let dp: world_pool.DimPos = w.banks.spatial.dense_pos[bi]
+        let cid: u32 = w.banks.member_cluster_id[bi]
+        let _ = EnderIoWorld.register_spatial(mut w, dp, EIO_SPATIAL_CAPBANK, cid)
+        bi += 1u64
     }
     w
 }

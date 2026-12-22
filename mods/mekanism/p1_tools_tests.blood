@@ -885,3 +885,192 @@ test "p1_mcp1_component_intern_roundtrips_and_quarantine" {
     bad.energy = -5i64
     assert mek_encode_item_mcp1(bad).is_none()
 }
+
+priv fn p1t_grid_count_item(grid: [storage.SlotStack; 9], key: u64) -> (u64, i32) {
+    let cells: u64 = 0u64
+    let total: i32 = 0i32
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if !storage.SlotStack.is_empty(grid[i]) && grid[i].item_hash == key {
+            cells += 1u64
+            total += grid[i].count
+        }
+        i += 1u64
+    }
+    (cells, total)
+}
+
+test "p1t_qio_rejects_duplicate_drive_uuid_across_frequencies" {
+    let mgr: QioManager = QioManager.new()
+    let freq_a: QioFreqKey = QioFreqKey.public(qio_hash_name("freq-a"))
+    let freq_b: QioFreqKey = QioFreqKey.public(qio_hash_name("freq-b"))
+    let freq_c: QioFreqKey = QioFreqKey.public(qio_hash_name("freq-c"))
+
+    let arr1: QioDriveArray = QioDriveArray.new(1u32, 0i32, 64i32, 0i32, 0i32)
+    let arr2: QioDriveArray = QioDriveArray.new(2u32, 1i32, 64i32, 0i32, 0i32)
+    assert QioManager.bind_drive_array(mut mgr, mut arr1, freq_a)
+    assert QioManager.bind_drive_array(mut mgr, mut arr2, freq_b)
+
+    assert QioManager.array_insert_drive(mut mgr, mut arr1, 0u64, .Base, qio_new_drive(.Base, 7u64, 9u64))
+    assert !QioManager.array_insert_drive(mut mgr, mut arr2, 0u64, .Base, qio_new_drive(.Base, 7u64, 9u64))
+    assert !arr2.slot_occupied[0u64]
+    let .Some(ib) = QioManager.find_freq(mgr, freq_b) else { assert false; return }
+    assert mgr.networks[ib].disks.len() == 0u64
+
+    // Direct mount_drive rejects duplicate and zero UUIDs without creating a new frequency.
+    assert QioManager.mount_drive(mut mgr, freq_c, qio_new_drive(.Base, 7u64, 9u64)) == QIO_MOUNT_SEQ_INVALID
+    assert QioManager.mount_drive(mut mgr, freq_c, qio_new_drive(.Base, 0u64, 0u64)) == QIO_MOUNT_SEQ_INVALID
+    assert QioManager.find_freq(mgr, freq_c).is_none()
+
+    // Offline array carrying a colliding UUID fails to bind without losing its offline disk or creating freq_c.
+    let arr3: QioDriveArray = QioDriveArray.new(3u32, 2i32, 64i32, 0i32, 0i32)
+    assert QioDriveArray.insert_drive(mut arr3, 0u64, .Base, qio_new_drive(.Base, 7u64, 9u64))
+    assert !QioManager.bind_drive_array(mut mgr, mut arr3, freq_c)
+    assert arr3.freq.is_none() && arr3.offline_disks.len() == 1u64
+    assert QioManager.find_freq(mgr, freq_c).is_none()
+
+    // Rebinding arr1 to freq_c excludes its own mounted drive and moves it cleanly.
+    assert QioManager.bind_drive_array(mut mgr, mut arr1, freq_c)
+    let .Some(ia) = QioManager.find_freq(mgr, freq_a) else { assert false; return }
+    let .Some(ic) = QioManager.find_freq(mgr, freq_c) else { assert false; return }
+    assert mgr.networks[ia].disks.len() == 0u64
+    assert mgr.networks[ic].disks.len() == 1u64
+
+    // Snapshot encodes and decodes cleanly without DuplicateKey.
+    let .Ok(blob) = try QioManager.encode_blob(mgr) else { assert false; return }
+    let .Ok(dec) = try QioManager.decode_blob(blob.view_of(), 1_048_576u32) else { assert false; return }
+    let .Some(ic_dec) = QioManager.find_freq(dec, freq_c) else { assert false; return }
+    assert dec.networks[ic_dec].disks.len() == 1u64
+
+    // Once arr1 removes the drive, the same UUID can be mounted on another frequency.
+    let .Some(removed) = QioManager.array_remove_drive(mut mgr, mut arr1, 0u64) else { assert false; return }
+    assert QioManager.array_insert_drive(mut mgr, mut arr2, 0u64, .Base, move removed)
+}
+
+test "p1t_dashboard_and_robit_retain_reusable_ingredients" {
+    let bucket: u64 = item_key(701u32).bits
+    let wheat: u64 = item_key(702u32).bits
+    let dual_out: u64 = item_key(703u32).bits
+    let dough_out: u64 = item_key(704u32).bits
+    let shaped_out: u64 = item_key(705u32).bits
+    let stone: u64 = item_key(706u32).bits
+    let rev_out: u64 = item_key(707u32).bits
+    let rev_key: u64 = item_key(708u32).bits
+
+    let empty_ing: craft.Ingredient = craft.Ingredient.item(0u64, 0i64)
+    let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    let _: u32 = craft.RecipeIndex.add_simple(
+        mut idx,
+        1u32,
+        .Shapeless,
+        [craft.Ingredient.catalyst(bucket, 1i64), craft.Ingredient.item(bucket, 1i64)],
+        [craft.Output.guaranteed(dual_out, 1i64)],
+        "dual_bucket",
+    )
+    let _: u32 = craft.RecipeIndex.add_simple(
+        mut idx,
+        2u32,
+        .Shapeless,
+        [craft.Ingredient.item(wheat, 2i64), craft.Ingredient.catalyst(bucket, 1i64)],
+        [craft.Output.guaranteed(dough_out, 1i64)],
+        "dough",
+    )
+    let _: u32 = craft.RecipeIndex.add_simple(
+        mut idx,
+        3u32,
+        .Shaped,
+        [
+            craft.Ingredient.item(bucket, 1i64),
+            craft.Ingredient.catalyst(bucket, 1i64),
+            craft.Ingredient.item(stone, 1i64),
+            empty_ing, empty_ing, empty_ing,
+            empty_ing, empty_ing, empty_ing,
+        ],
+        [craft.Output.guaranteed(shaped_out, 1i64)],
+        "shaped_cat",
+    )
+    let _: u32 = craft.RecipeIndex.add_simple(
+        mut idx,
+        4u32,
+        .Shapeless,
+        [craft.Ingredient.item(rev_key, 1i64), craft.Ingredient.catalyst(rev_key, 1i64)],
+        [craft.Output.guaranteed(rev_out, 1i64)],
+        "rev_dual",
+    )
+    craft.RecipeIndex.build(mut idx)
+
+    let mgr: QioManager = QioManager.new()
+    let freq: QioFreqKey = QioFreqKey.public(qio_hash_name("craft-cat"))
+    assert QioManager.mount_drive(mut mgr, freq, qio_new_drive(.Base, 11u64, 12u64)) != QIO_MOUNT_SEQ_INVALID
+
+    // QIO Dashboard: dual_bucket with no QIO stock consumes 1 bucket and retains 1 catalyst.
+    let grids: QioDashboardGrids = QioDashboardGrids.new()
+    grids.grids[0u64][0u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    grids.grids[0u64][1u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    let .Some(out1) = QioDashboardGrids.craft_once_from_qio(mut grids, 0u64, mut mgr, freq, idx) else { assert false; return }
+    assert out1.item_hash == dual_out && out1.count == 1i32
+    let (bc1, bt1): (u64, i32) = p1t_grid_count_item(grids.grids[0u64], bucket)
+    assert bc1 == 1u64 && bt1 == 1i32
+    assert QioDashboardGrids.craft_once_from_qio(mut grids, 0u64, mut mgr, freq, idx).is_none()
+    let (bc1b, bt1b): (u64, i32) = p1t_grid_count_item(grids.grids[0u64], bucket)
+    assert bc1b == 1u64 && bt1b == 1i32
+
+    // QIO Dashboard: with stock, refills only the 1 consumed bucket (not the catalyst).
+    assert QioManager.insert(mut mgr, freq, resource.key_from_bits(bucket), 3i64, false) == 3i64
+    grids.grids[0u64][0u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    grids.grids[0u64][1u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    assert QioDashboardGrids.craft_once_from_qio(mut grids, 0u64, mut mgr, freq, idx).is_some()
+    let (bc2, bt2): (u64, i32) = p1t_grid_count_item(grids.grids[0u64], bucket)
+    assert bc2 == 2u64 && bt2 == 2i32
+    assert QioManager.count_of(mgr, freq, resource.key_from_bits(bucket)) == 2i64
+    assert QioManager.extract(mut mgr, freq, resource.key_from_bits(bucket), 2i64, false) == 2i64
+
+    // QIO Dashboard: dough consumes 2 wheat cells and retains the bucket catalyst.
+    grids.grids[1u64][0u64] = storage.SlotStack.new(wheat, 1i32, 64i32, 0u32)
+    grids.grids[1u64][1u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    grids.grids[1u64][2u64] = storage.SlotStack.new(wheat, 1i32, 64i32, 0u32)
+    let .Some(out_d) = QioDashboardGrids.craft_once_from_qio(mut grids, 1u64, mut mgr, freq, idx) else { assert false; return }
+    assert out_d.item_hash == dough_out
+    assert storage.SlotStack.is_empty(grids.grids[1u64][0u64])
+    assert grids.grids[1u64][1u64].item_hash == bucket && grids.grids[1u64][1u64].count == 1i32
+    assert storage.SlotStack.is_empty(grids.grids[1u64][2u64])
+
+    // QIO Dashboard: 3x3 shaped recipe retains exact catalyst position (cell 1) and consumes cell 0 and cell 2.
+    grids.grids[2u64][0u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    grids.grids[2u64][1u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    grids.grids[2u64][2u64] = storage.SlotStack.new(stone, 1i32, 64i32, 0u32)
+    let .Some(out_s) = QioDashboardGrids.craft_once_from_qio(mut grids, 2u64, mut mgr, freq, idx) else { assert false; return }
+    assert out_s.item_hash == shaped_out
+    assert storage.SlotStack.is_empty(grids.grids[2u64][0u64])
+    assert grids.grids[2u64][1u64].item_hash == bucket && grids.grids[2u64][1u64].count == 1i32
+    assert storage.SlotStack.is_empty(grids.grids[2u64][2u64])
+
+    // Robit: dual_bucket consumes 1 bucket and retains 1 catalyst, clearing preview afterward.
+    let aux: RobitAuxState = RobitAuxState.new(0i32)
+    aux.craft_grid[0u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    aux.craft_grid[4u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    let r_out: storage.SlotStack = robit_take_craft_output(mut aux, idx)
+    assert r_out.item_hash == dual_out && r_out.count == 1i32
+    let (rbc, rbt): (u64, i32) = p1t_grid_count_item(aux.craft_grid, bucket)
+    assert rbc == 1u64 && rbt == 1i32
+    assert storage.SlotStack.is_empty(aux.craft_output)
+    assert storage.SlotStack.is_empty(robit_take_craft_output(mut aux, idx))
+
+    // Robit: reversed shapeless order still consumes 1 and retains 1.
+    let aux2: RobitAuxState = RobitAuxState.new(0i32)
+    aux2.craft_grid[0u64] = storage.SlotStack.new(rev_key, 1i32, 16i32, 0u32)
+    aux2.craft_grid[1u64] = storage.SlotStack.new(rev_key, 1i32, 16i32, 0u32)
+    assert robit_take_craft_output(mut aux2, idx).item_hash == rev_out
+    let (rrc, rrt): (u64, i32) = p1t_grid_count_item(aux2.craft_grid, rev_key)
+    assert rrc == 1u64 && rrt == 1i32
+
+    // Robit: 3x3 shaped recipe retains exact catalyst position (cell 1).
+    let aux3: RobitAuxState = RobitAuxState.new(0i32)
+    aux3.craft_grid[0u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    aux3.craft_grid[1u64] = storage.SlotStack.new(bucket, 1i32, 16i32, 0u32)
+    aux3.craft_grid[2u64] = storage.SlotStack.new(stone, 1i32, 64i32, 0u32)
+    assert robit_take_craft_output(mut aux3, idx).item_hash == shaped_out
+    assert storage.SlotStack.is_empty(aux3.craft_grid[0u64])
+    assert aux3.craft_grid[1u64].item_hash == bucket && aux3.craft_grid[1u64].count == 1i32
+    assert storage.SlotStack.is_empty(aux3.craft_grid[2u64])
+}

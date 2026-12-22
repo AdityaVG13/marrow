@@ -845,6 +845,7 @@ pub fn BoilerWrap.inject_heat_j(mut b: BoilerWrap, joules: i64) {
 }
 
 /// Exchanges heat with `grid` node `node_idx` (stability-clamped, zero-NaN).
+/// Accounts for pending `grid.delta_j` and caps each debit at the node's remaining heat.
 /// Returns signed Joules pulled from `grid` into `b`.
 pub fn BoilerWrap.exchange_with_heat_grid(
     mut b: BoilerWrap,
@@ -859,20 +860,60 @@ pub fn BoilerWrap.exchange_with_heat_grid(
     {
         return 0i64
     }
-    if grid.temp_mk[i] <= b.inner.temp_mk {
-        return 0i64
-    }
-    let dt: i64 = thermo.sat_sub_i64(grid.temp_mk[i], b.inner.temp_mk)
     let c_node: i64 = grid.capacity_j_per_k[i]
     if c_node <= 0i64 {
         return 0i64
     }
+    let cap_u: u64 = c_node.to_u64()
+    let cur_t: i64 = thermo.clamp_temp_mk(grid.temp_mk[i])
+    let stored_mj: prim.U128 = prim.U128.mul_u64(cur_t.to_u64(), cap_u)
+    let dj: i64 = grid.delta_j[i]
+    let eff_mj: prim.U128 = if dj >= 0i64 {
+        let credit_mj: prim.U128 = prim.U128.mul_u64(dj.to_u64(), 1_000u64)
+        match prim.U128.add(stored_mj, credit_mj) {
+            .Some(v) => v,
+            .None => prim.U128.new(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64),
+        }
+    } else {
+        let debt_u: u64 = if dj == thermo.I64_MIN { 0x8000_0000_0000_0000u64 } else { (-dj).to_u64() }
+        let debt_mj: prim.U128 = prim.U128.mul_u64(debt_u, 1_000u64)
+        let .Some(rem_mj) = prim.U128.sub(stored_mj, debt_mj) else {
+            return 0i64
+        }
+        rem_mj
+    }
+    let .Some((eff_t_u128, _)) = prim.U128.div_rem_u64(eff_mj, cap_u) else {
+        return 0i64
+    }
+    let eff_t: i64 = if eff_t_u128.hi != 0u64 || eff_t_u128.lo >= thermo.TEMP_MAX_MK.to_u64() {
+        thermo.TEMP_MAX_MK
+    } else {
+        eff_t_u128.lo.to_i64()
+    }
+    let boiler_t: i64 = thermo.clamp_temp_mk(b.inner.temp_mk)
+    if eff_t <= boiler_t {
+        return 0i64
+    }
+    let .Some((avail_u128, _)) = prim.U128.div_rem_u64(eff_mj, 1_000u64) else {
+        return 0i64
+    }
+    let avail_j: i64 = if avail_u128.hi != 0u64 || avail_u128.lo >= thermo.I64_MAX.to_u64() {
+        thermo.I64_MAX
+    } else {
+        avail_u128.lo.to_i64()
+    }
+    let max_sub: i64 = if dj >= 0i64 { thermo.I64_MAX } else { dj - thermo.I64_MIN }
+    let avail_cap: i64 = mb_min_i64(avail_j, max_sub)
+    if avail_cap <= 0i64 {
+        return 0i64
+    }
+    let dt: i64 = thermo.sat_sub_i64(eff_t, boiler_t)
     let c_boil: i64 = mb_max_i64(1i64, b.inner.heat_capacity)
     let c_sum: i64 = thermo.sat_add_i64(c_node, c_boil)
     let c_eff: i64 = thermo.mul_div_i64(c_node, c_boil, c_sum)
     let eq_j: i64 = thermo.mul_div_i64(dt, c_eff, 1_000i64)
     let headroom: i64 = thermo.sat_sub_i64(std.i64.MAX, mb_max_i64(0i64, b.inner.stored_heat_j))
-    let flow: i64 = mb_min_i64(eq_j / 2i64, headroom)
+    let flow: i64 = mb_min_i64(mb_min_i64(eq_j / 2i64, headroom), avail_cap)
     if flow <= 0i64 {
         return 0i64
     }
