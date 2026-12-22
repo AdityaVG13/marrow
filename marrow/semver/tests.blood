@@ -1,0 +1,727 @@
+namespace semver
+
+priv fn ver_err(s: str) -> Option<SemverError> {
+    try {
+        let _v: Version = parse_version(s)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn req_err(s: str) -> Option<SemverError> {
+    try {
+        let _r: VersionReq = parse_req(s)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn strict_err(roots: Vec<DepEdge>, catalog: Vec<PkgRelease>, max_steps: u32) -> Option<SemverError> {
+    try {
+        let _s: Vec<PkgRelease> = resolve_strict(roots, catalog, max_steps)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn req_dep(name: str, req_str: str) -> DepEdge fails { SemverError } {
+    DepEdge {
+        pkg_name: name.clone()
+        req: parse_req(req_str)?
+        optional: false
+        breaks: false
+    }
+}
+
+priv fn opt_dep(name: str, req_str: str) -> DepEdge fails { SemverError } {
+    DepEdge {
+        pkg_name: name.clone()
+        req: parse_req(req_str)?
+        optional: true
+        breaks: false
+    }
+}
+
+priv fn brk_dep(name: str, req_str: str) -> DepEdge fails { SemverError } {
+    DepEdge {
+        pkg_name: name.clone()
+        req: parse_req(req_str)?
+        optional: false
+        breaks: true
+    }
+}
+
+priv fn make_rel(name: str, ver_str: str, kind: PkgKind, move deps: Vec<DepEdge>) -> PkgRelease fails { SemverError } {
+    PkgRelease {
+        name: name.clone()
+        version: parse_version(ver_str)?
+        kind: kind
+        caps_mask: 0u64
+        deps: move deps
+        blake3_hex: "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+}
+
+priv fn find_selected(res: ResolveResult, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < res.selected.len() {
+        if res.selected[i].name == name {
+            return .Some(format_version(res.selected[i].version))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_selected_idx(res: ResolveResult, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < res.selected.len() {
+        if res.selected[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compare_and_match_zero_alloc(a: Version, b: Version, r: VersionReq) -> i32 {
+    let c: i32 = compare(a, b)
+    let m1: bool = matches(r, a)
+    let m2: bool = matches(r, b)
+    if m1 && m2 {
+        c
+    } else if m1 {
+        c + 10i32
+    } else {
+        c - 10i32
+    }
+}
+
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 7u32)
+    x = x ^ (x << 17u32)
+    state = x
+    x
+}
+
+priv fn gen_random_version(mut seed: u64) -> Version {
+    let maj: u32 = (xorshift64(mut seed) % 3u64).to_u32()
+    let min: u32 = (xorshift64(mut seed) % 3u64).to_u32()
+    let pat: u32 = (xorshift64(mut seed) % 3u64).to_u32()
+    let pre_kind: u64 = xorshift64(mut seed) % 10u64
+    let pre: str = match pre_kind {
+        0u64 => "",
+        1u64 => "",
+        2u64 => "0",
+        3u64 => "1",
+        4u64 => "2",
+        5u64 => "10",
+        6u64 => "alpha",
+        7u64 => "alpha.1",
+        8u64 => "alpha.beta",
+        _ => "rc.1-x",
+    }
+    let b_kind: u64 = xorshift64(mut seed) % 3u64
+    let build: str = match b_kind {
+        0u64 => "",
+        1u64 => "001",
+        _ => "exp.sha.5114f85",
+    }
+    Version {
+        major: maj
+        minor: min
+        patch: pat
+        pre: pre.clone()
+        build: build.clone()
+    }
+}
+
+test "semver 2.0.0 parse format and precedence chain" {
+    let chain: [str; 8] = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let vi: Version = parse_version(chain[i])?
+        assert format_version(vi) == chain[i]
+        assert compare(vi, vi) == 0i32
+        let j: u64 = i + 1u64
+        while j < 8u64 {
+            let vj: Version = parse_version(chain[j])?
+            assert compare(vi, vj) == -1i32
+            assert compare(vj, vi) == 1i32
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // Build metadata is preserved in formatting but ignored for precedence.
+    let b1: Version = parse_version("1.0.0+20130313144700")?
+    let b2: Version = parse_version("1.0.0+001")?
+    let b3: Version = parse_version("1.0.0")?
+    assert compare(b1, b2) == 0i32
+    assert equal_precedence(b1, b3)
+    assert !version_eq(b1, b2)
+    assert format_version(b1) == "1.0.0+20130313144700"
+    assert format_version(b2) == "1.0.0+001"
+
+    let bp1: Version = parse_version("1.0.0-beta+exp.sha.5114f85")?
+    let bp2: Version = parse_version("1.0.0-beta+21AF26D3----117B344092BD")?
+    assert bp1.pre == "beta"
+    assert bp1.build == "exp.sha.5114f85"
+    assert is_prerelease(bp1)
+    assert !is_prerelease(b3)
+    assert compare(bp1, bp2) == 0i32
+
+    // Alphanumeric prerelease starting with zero and huge numeric prerelease.
+    let az: Version = parse_version("1.0.0-01a")?
+    let num_zero: Version = parse_version("1.0.0-0")?
+    let huge1: Version = parse_version("1.0.0-99999999999999999999999998")?
+    let huge2: Version = parse_version("1.0.0-99999999999999999999999999")?
+    assert compare(num_zero, huge1) == -1i32
+    assert compare(huge1, huge2) == -1i32
+    assert compare(huge2, az) == -1i32
+    assert compare(parse_version("1.0.0--")?, parse_version("1.0.0-0")?) == 1i32
+
+    // u32::MAX core version is valid.
+    let max_v: Version = parse_version("4294967295.4294967295.4294967295")?
+    assert max_v.major == 4_294_967_295u32
+    assert format_version(max_v) == "4294967295.4294967295.4294967295"
+}
+
+test "semver 2.0.0 rejects invalid versions and overflow" {
+    assert ver_err("") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("01.0.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.01.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.00") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-01") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-00") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-alpha..1") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-.alpha") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-alpha.") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-alpha_1") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0+") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-alpha+") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0+a..b") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0+a.") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0+.a") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0+a_b") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0+a+b") == .Some(SemverError.InvalidVersion)
+    assert ver_err("v1.0.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err(" 1.0.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0 ") == .Some(SemverError.InvalidVersion)
+    assert ver_err("099999999999999999.0.0") == .Some(SemverError.InvalidVersion)
+
+    assert ver_err("4294967296.0.0") == .Some(SemverError.Overflow)
+    assert ver_err("1.4294967296.0") == .Some(SemverError.Overflow)
+    assert ver_err("1.0.99999999999999999999999") == .Some(SemverError.Overflow)
+}
+
+test "version_req caret tilde wildcard exact comparison and OR" {
+    let c003: VersionReq = parse_req("^0.0.3")?
+    assert !matches(c003, parse_version("0.0.2")?)
+    assert matches(c003, parse_version("0.0.3")?)
+    assert !matches(c003, parse_version("0.0.4")?)
+    assert !matches(c003, parse_version("0.1.0")?)
+
+    let c023: VersionReq = parse_req("^0.2.3")?
+    assert !matches(c023, parse_version("0.2.2")?)
+    assert matches(c023, parse_version("0.2.3")?)
+    assert matches(c023, parse_version("0.2.9")?)
+    assert !matches(c023, parse_version("0.3.0")?)
+    assert !matches(c023, parse_version("1.0.0")?)
+
+    let c123: VersionReq = parse_req("^1.2.3")?
+    assert !matches(c123, parse_version("1.2.2")?)
+    assert matches(c123, parse_version("1.2.3")?)
+    assert matches(c123, parse_version("1.9.9")?)
+    assert !matches(c123, parse_version("2.0.0")?)
+
+    // Bare version follows Cargo caret default; `=` is exact.
+    let bare: VersionReq = parse_req("1.2.3")?
+    assert matches(bare, parse_version("1.2.3")?)
+    assert matches(bare, parse_version("1.5.0")?)
+    assert !matches(bare, parse_version("2.0.0")?)
+
+    let eq: VersionReq = parse_req("=1.2.3")?
+    assert matches(eq, parse_version("1.2.3")?)
+    assert matches(eq, parse_version("1.2.3+build.9")?)
+    assert !matches(eq, parse_version("1.2.4")?)
+    assert matches(parse_req("=1.2.3+ignored")?, parse_version("1.2.3")?)
+
+    // Partial carets.
+    assert matches(parse_req("^0.0")?, parse_version("0.0.9")?)
+    assert !matches(parse_req("^0.0")?, parse_version("0.1.0")?)
+    assert matches(parse_req("^0")?, parse_version("0.9.9")?)
+    assert !matches(parse_req("^0")?, parse_version("1.0.0")?)
+    assert matches(parse_req("^1.2")?, parse_version("1.8.0")?)
+    assert !matches(parse_req("^1.2")?, parse_version("1.1.9")?)
+
+    // Tilde ranges.
+    let t123: VersionReq = parse_req("~1.2.3")?
+    assert !matches(t123, parse_version("1.2.2")?)
+    assert matches(t123, parse_version("1.2.3")?)
+    assert matches(t123, parse_version("1.2.99")?)
+    assert !matches(t123, parse_version("1.3.0")?)
+
+    let t12: VersionReq = parse_req("~1.2")?
+    assert !matches(t12, parse_version("1.1.9")?)
+    assert matches(t12, parse_version("1.2.0")?)
+    assert matches(t12, parse_version("1.2.5")?)
+    assert !matches(t12, parse_version("1.3.0")?)
+
+    let t1: VersionReq = parse_req("~1")?
+    assert !matches(t1, parse_version("0.9.9")?)
+    assert matches(t1, parse_version("1.0.0")?)
+    assert matches(t1, parse_version("1.9.9")?)
+    assert !matches(t1, parse_version("2.0.0")?)
+
+    // Ordering comparators and OR alternatives.
+    let or_req: VersionReq = parse_req(">=1.0, <2.0 || ^3.0")?
+    assert format_req(or_req) == ">=1.0, <2.0 || ^3.0"
+    assert !matches(or_req, parse_version("0.9.9")?)
+    assert matches(or_req, parse_version("1.0.0")?)
+    assert matches(or_req, parse_version("1.9.9")?)
+    assert !matches(or_req, parse_version("2.0.0")?)
+    assert !matches(or_req, parse_version("2.5.0")?)
+    assert matches(or_req, parse_version("3.0.0")?)
+    assert matches(or_req, parse_version("3.7.2")?)
+    assert !matches(or_req, parse_version("4.0.0")?)
+
+    assert !matches(parse_req(">1.2")?, parse_version("1.2.9")?)
+    assert matches(parse_req(">1.2")?, parse_version("1.3.0")?)
+    assert matches(parse_req("<= 1.2")?, parse_version("1.2.9")?)
+    assert !matches(parse_req("<= 1.2")?, parse_version("1.3.0")?)
+    assert !matches(parse_req(">1.2.3")?, parse_version("1.2.3")?)
+    assert matches(parse_req(">1.2.3")?, parse_version("1.2.4")?)
+    assert matches(parse_req("<=1.2.3")?, parse_version("1.2.3")?)
+    assert !matches(parse_req("<=1.2.3")?, parse_version("1.2.4")?)
+
+    // Wildcards.
+    let any_r: VersionReq = parse_req("*")?
+    assert format_req(any_r) == "*"
+    assert matches(any_r, parse_version("0.0.0")?)
+    assert matches(any_r, parse_version("99.1.2")?)
+    assert matches(parse_req("1.*")?, parse_version("1.4.2")?)
+    assert !matches(parse_req("1.*")?, parse_version("2.0.0")?)
+    assert matches(parse_req("1.2.x")?, parse_version("1.2.9")?)
+    assert !matches(parse_req("1.2.x")?, parse_version("1.3.0")?)
+    assert format_req(parse_req("1.2.x")?) == "1.2.*"
+
+    // Prerelease gating (Cargo semantics).
+    assert !matches(any_r, parse_version("1.0.0-alpha.1")?)
+    assert !matches(parse_req("^1.0.0")?, parse_version("1.2.3-alpha.1")?)
+    assert !matches(parse_req(">=1.0.0, <2.0.0")?, parse_version("1.5.0-rc.1")?)
+    assert !matches(parse_req(">=1.0.0, <2.0.0")?, parse_version("2.0.0-alpha.1")?)
+
+    let pre_r: VersionReq = parse_req("^1.2.3-alpha.2")?
+    assert !matches(pre_r, parse_version("1.2.3-alpha.1")?)
+    assert matches(pre_r, parse_version("1.2.3-alpha.2")?)
+    assert matches(pre_r, parse_version("1.2.3-alpha.10")?)
+    assert matches(pre_r, parse_version("1.2.3-beta.1")?)
+    assert matches(pre_r, parse_version("1.2.3")?)
+    assert matches(pre_r, parse_version("1.2.4")?)
+    assert !matches(pre_r, parse_version("1.2.4-alpha.1")?)
+
+    let pre_range: VersionReq = parse_req(">=1.2.3-alpha.1, <1.2.3-beta.1")?
+    assert matches(pre_range, parse_version("1.2.3-alpha.5")?)
+    assert !matches(pre_range, parse_version("1.2.3-beta.1")?)
+    assert !matches(pre_range, parse_version("1.2.3")?)
+
+    // Invalid requirements & overflow.
+    assert req_err("") == .Some(SemverError.InvalidReq)
+    assert req_err("   ") == .Some(SemverError.InvalidReq)
+    assert req_err("^") == .Some(SemverError.InvalidReq)
+    assert req_err("^1.0,") == .Some(SemverError.InvalidReq)
+    assert req_err(",^1.0") == .Some(SemverError.InvalidReq)
+    assert req_err("^1.0 ||") == .Some(SemverError.InvalidReq)
+    assert req_err("|| ^1.0") == .Some(SemverError.InvalidReq)
+    assert req_err("^1.0 | ^2.0") == .Some(SemverError.InvalidReq)
+    assert req_err("==1.0.0") == .Some(SemverError.InvalidReq)
+    assert req_err("^01.0.0") == .Some(SemverError.InvalidReq)
+    assert req_err("^1.0.0-01") == .Some(SemverError.InvalidReq)
+    assert req_err("^1.0.0+") == .Some(SemverError.InvalidReq)
+    assert req_err("^1.2-alpha") == .Some(SemverError.InvalidReq)
+    assert req_err("1.*-alpha") == .Some(SemverError.InvalidReq)
+    assert req_err(">=*") == .Some(SemverError.InvalidReq)
+    assert req_err("1.2.3.*") == .Some(SemverError.InvalidReq)
+    assert req_err("1.0.0 2.0.0") == .Some(SemverError.InvalidReq)
+    assert req_err("^4294967296.0.0") == .Some(SemverError.Overflow)
+}
+
+test "compare and matches run with zero heap allocations" {
+    let a: Version = parse_version("1.2.3-alpha.2+b1")?
+    let b: Version = parse_version("1.2.3-alpha.11+b2")?
+    let r: VersionReq = parse_req(">=1.2.3-alpha.1, <2.0.0 || ^3.0.0")?
+    assert compare_and_match_zero_alloc(a, b, r) == -1i32
+}
+
+test "resolver diamond shared upgrade and topological order" {
+    let a_deps: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let b_deps: Vec<DepEdge> = [req_dep("K", "^1.2")?]
+    let catalog: Vec<PkgRelease> = [
+        make_rel("K", "1.0.0", PkgKind.Library, [])?,
+        make_rel("K", "1.5.0", PkgKind.Library, [])?,
+        make_rel("K", "1.2.0", PkgKind.Library, [])?,
+        make_rel("K", "2.0.0", PkgKind.Library, [])?,
+        make_rel("B", "1.0.0", PkgKind.Mod, move b_deps)?,
+        make_rel("A", "1.0.0", PkgKind.Mod, move a_deps)?,
+    ]
+    let roots: Vec<DepEdge> = [req_dep("B", "^1.0")?, req_dep("A", "^1.0")?]
+    let res: ResolveResult = resolve(roots, catalog, DEFAULT_MAX_STEPS)
+    assert res.ok
+    assert res.explanation == ""
+    assert res.selected.len() == 3u64
+    assert find_selected(res, "K") == .Some("1.5.0")
+    assert find_selected(res, "A") == .Some("1.0.0")
+    assert find_selected(res, "B") == .Some("1.0.0")
+
+    // K must appear before both A and B; A before B lexicographically.
+    assert find_selected_idx(res, "K") == .Some(0u64)
+    assert find_selected_idx(res, "A") == .Some(1u64)
+    assert find_selected_idx(res, "B") == .Some(2u64)
+}
+
+test "resolver backtracks across direct and transitive conflicts" {
+    // Direct backtrack on K: A -> K ^1.0, Z -> K >=1.0, <1.3; K has 1.4 and 1.2.
+    // Because 'K' < 'Z', K is tried at 1.4 first, Z rejects 1.4, and resolver backtracks K to 1.2.
+    let a_deps: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let z_deps: Vec<DepEdge> = [req_dep("K", ">=1.0, <1.3")?]
+    let catalog1: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move a_deps)?,
+        make_rel("Z", "1.0.0", PkgKind.Mod, move z_deps)?,
+        make_rel("K", "1.4.0", PkgKind.Library, [])?,
+        make_rel("K", "1.2.0", PkgKind.Library, [])?,
+    ]
+    let roots1: Vec<DepEdge> = [req_dep("A", "^1.0")?, req_dep("Z", "^1.0")?]
+    let r1: ResolveResult = resolve(roots1, catalog1, DEFAULT_MAX_STEPS)
+    assert r1.ok
+    assert find_selected(r1, "K") == .Some("1.2.0")
+
+    // Also verify with caller named B (< K).
+    let a2_deps: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let b2_deps: Vec<DepEdge> = [req_dep("K", ">=1.0, <1.3")?]
+    let catalog2: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move a2_deps)?,
+        make_rel("B", "1.0.0", PkgKind.Mod, move b2_deps)?,
+        make_rel("K", "1.4.0", PkgKind.Library, [])?,
+        make_rel("K", "1.2.0", PkgKind.Library, [])?,
+    ]
+    let roots2: Vec<DepEdge> = [req_dep("A", "^1.0")?, req_dep("B", "^1.0")?]
+    let r2: ResolveResult = resolve(roots2, catalog2, DEFAULT_MAX_STEPS)
+    assert r2.ok
+    assert find_selected(r2, "K") == .Some("1.2.0")
+
+    // Transitive backtrack on A: A 2.0 -> K ^2.0, A 1.0 -> K ^1.0, B 1.0 -> K ^1.0.
+    let a_hi: Vec<DepEdge> = [req_dep("K", "^2.0")?]
+    let a_lo: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let b_d: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let catalog3: Vec<PkgRelease> = [
+        make_rel("A", "2.0.0", PkgKind.Kit, move a_hi)?,
+        make_rel("A", "1.0.0", PkgKind.Kit, move a_lo)?,
+        make_rel("B", "1.0.0", PkgKind.Pack, move b_d)?,
+        make_rel("K", "2.0.0", PkgKind.Library, [])?,
+        make_rel("K", "1.3.0", PkgKind.Library, [])?,
+    ]
+    let roots3: Vec<DepEdge> = [req_dep("A", "*")?, req_dep("B", "^1.0")?]
+    let r3: ResolveResult = resolve(roots3, catalog3, DEFAULT_MAX_STEPS)
+    assert r3.ok
+    assert find_selected(r3, "A") == .Some("1.0.0")
+    assert find_selected(r3, "K") == .Some("1.3.0")
+}
+
+test "resolver unsatisfiable diamond names both callers and ranges" {
+    let a_deps: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let b_deps: Vec<DepEdge> = [req_dep("K", "^2.0")?]
+    let catalog: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move a_deps)?,
+        make_rel("B", "1.0.0", PkgKind.Mod, move b_deps)?,
+        make_rel("K", "1.4.0", PkgKind.Library, [])?,
+        make_rel("K", "2.1.0", PkgKind.Library, [])?,
+    ]
+    let roots: Vec<DepEdge> = [req_dep("A", "^1.0")?, req_dep("B", "^1.0")?]
+    let res: ResolveResult = resolve(roots, catalog, DEFAULT_MAX_STEPS)
+    assert !res.ok
+    assert res.selected.len() == 0u64
+    assert res.explanation.contains("A 1.0.0")
+    assert res.explanation.contains("B 1.0.0")
+    assert res.explanation.contains("^1.0")
+    assert res.explanation.contains("^2.0")
+    assert res.explanation.contains("K")
+    assert strict_err(roots, catalog, DEFAULT_MAX_STEPS) == .Some(SemverError.NoSolution)
+
+    // Also when the second caller sorts after K (A < K < Z).
+    let a2: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let z2: Vec<DepEdge> = [req_dep("K", "^2.0")?]
+    let cat2: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move a2)?,
+        make_rel("Z", "1.0.0", PkgKind.Mod, move z2)?,
+        make_rel("K", "1.4.0", PkgKind.Library, [])?,
+    ]
+    let roots2: Vec<DepEdge> = [req_dep("A", "^1.0")?, req_dep("Z", "^1.0")?]
+    let res2: ResolveResult = resolve(roots2, cat2, DEFAULT_MAX_STEPS)
+    assert !res2.ok
+    assert res2.explanation.contains("A 1.0.0")
+    assert res2.explanation.contains("Z 1.0.0")
+    assert res2.explanation.contains("^1.0")
+    assert res2.explanation.contains("^2.0")
+}
+
+test "resolver breaks conflict cycle rejection optional drop and limits" {
+    // `breaks` conflict.
+    let a_brk: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let b_brk: Vec<DepEdge> = [brk_dep("K", ">=1.0")?]
+    let cat_brk: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move a_brk)?,
+        make_rel("B", "1.0.0", PkgKind.Mod, move b_brk)?,
+        make_rel("K", "1.2.0", PkgKind.Library, [])?,
+    ]
+    let roots_brk: Vec<DepEdge> = [req_dep("A", "^1.0")?, req_dep("B", "^1.0")?]
+    let res_brk: ResolveResult = resolve(roots_brk, cat_brk, DEFAULT_MAX_STEPS)
+    assert !res_brk.ok
+    assert res_brk.explanation.contains("breaks")
+    assert res_brk.explanation.contains("B 1.0.0")
+    assert res_brk.explanation.contains("K")
+
+    // `breaks` triggers downgrade to a non-broken version.
+    let a_brk2: Vec<DepEdge> = [req_dep("K", "^1.0")?]
+    let b_brk2: Vec<DepEdge> = [brk_dep("K", ">=1.5")?]
+    let cat_brk2: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move a_brk2)?,
+        make_rel("B", "1.0.0", PkgKind.Mod, move b_brk2)?,
+        make_rel("K", "1.6.0", PkgKind.Library, [])?,
+        make_rel("K", "1.4.0", PkgKind.Library, [])?,
+    ]
+    let r_brk2: ResolveResult = resolve([req_dep("A", "^1.0")?, req_dep("B", "^1.0")?], cat_brk2, DEFAULT_MAX_STEPS)
+    assert r_brk2.ok
+    assert find_selected(r_brk2, "K") == .Some("1.4.0")
+
+    // Unavoidable cycle rejection.
+    let ca: Vec<DepEdge> = [req_dep("B", "^1.0")?]
+    let cb: Vec<DepEdge> = [req_dep("A", "^1.0")?]
+    let cat_cyc: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move ca)?,
+        make_rel("B", "1.0.0", PkgKind.Mod, move cb)?,
+    ]
+    let roots_cyc: Vec<DepEdge> = [req_dep("A", "^1.0")?]
+    let res_cyc: ResolveResult = resolve(roots_cyc, cat_cyc, DEFAULT_MAX_STEPS)
+    assert !res_cyc.ok
+    assert res_cyc.explanation.contains("cycle")
+    assert res_cyc.explanation.contains("A 1.0.0")
+    assert res_cyc.explanation.contains("B 1.0.0")
+    assert strict_err(roots_cyc, cat_cyc, DEFAULT_MAX_STEPS) == .Some(SemverError.Cycle)
+
+    // Self-cycle rejection.
+    let cs: Vec<DepEdge> = [req_dep("Self", "^1.0")?]
+    let cat_self: Vec<PkgRelease> = [make_rel("Self", "1.0.0", PkgKind.Mod, move cs)?]
+    assert strict_err([req_dep("Self", "^1.0")?], cat_self, DEFAULT_MAX_STEPS) == .Some(SemverError.Cycle)
+
+    // Optional dep included when resolvable and dropped gracefully when not.
+    let a_opt: Vec<DepEdge> = [
+        opt_dep("OptGood", "^1.0")?,
+        opt_dep("OptMissing", "^1.0")?,
+        opt_dep("OptBroken", "^1.0")?,
+    ]
+    let opt_bad_deps: Vec<DepEdge> = [req_dep("NoSuchDep", "^1.0")?]
+    let cat_opt: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, move a_opt)?,
+        make_rel("OptGood", "1.3.0", PkgKind.Library, [])?,
+        make_rel("OptBroken", "1.0.0", PkgKind.Library, move opt_bad_deps)?,
+    ]
+    let res_opt: ResolveResult = resolve([req_dep("A", "^1.0")?], cat_opt, DEFAULT_MAX_STEPS)
+    assert res_opt.ok
+    assert res_opt.selected.len() == 2u64
+    assert find_selected(res_opt, "A") == .Some("1.0.0")
+    assert find_selected(res_opt, "OptGood") == .Some("1.3.0")
+    assert find_selected(res_opt, "OptMissing").is_none()
+    assert find_selected(res_opt, "OptBroken").is_none()
+
+    // Duplicate (name, version) in catalog.
+    let cat_dup: Vec<PkgRelease> = [
+        make_rel("Dup", "1.0.0+a", PkgKind.Mod, [])?,
+        make_rel("Dup", "1.0.0+b", PkgKind.Mod, [])?,
+    ]
+    assert strict_err([req_dep("Dup", "^1.0")?], cat_dup, DEFAULT_MAX_STEPS) == .Some(SemverError.DuplicatePkg)
+
+    // Step limit enforced strictly.
+    let cat_step: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("B", "^1.0")?])?,
+        make_rel("B", "1.0.0", PkgKind.Mod, [])?,
+    ]
+    let res_step: ResolveResult = resolve([req_dep("A", "^1.0")?], cat_step, 1u32)
+    assert !res_step.ok
+    assert res_step.explanation.contains("step limit")
+    assert strict_err([req_dep("A", "^1.0")?], cat_step, 1u32) == .Some(SemverError.StepLimit)
+
+    // PkgKind labels.
+    assert pkg_kind_name(PkgKind.Mod) == "Mod"
+    assert pkg_kind_name(PkgKind.Library) == "Library"
+    assert pkg_kind_name(PkgKind.Kit) == "Kit"
+    assert pkg_kind_name(PkgKind.Pack) == "Pack"
+}
+
+test "resolver extra edge cases empty optional cycle and cycle backtrack" {
+    // Empty roots resolves to empty selection.
+    let empty_res: ResolveResult = resolve([], [], 0u32)
+    assert empty_res.ok
+    assert empty_res.selected.len() == 0u64
+
+    // Zero step limit aborts non-empty required resolution.
+    let cat0: Vec<PkgRelease> = [make_rel("A", "1.0.0", PkgKind.Mod, [])?]
+    assert strict_err([req_dep("A", "^1.0")?], cat0, 0u32) == .Some(SemverError.StepLimit)
+
+    // Backtrack past a cyclic release (B 1.1 -> A) to an acyclic release (B 1.0).
+    let cat_cb: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("B", "^1.0")?])?,
+        make_rel("B", "1.1.0", PkgKind.Library, [req_dep("A", "^1.0")?])?,
+        make_rel("B", "1.0.0", PkgKind.Library, [])?,
+    ]
+    let res_cb: ResolveResult = resolve([req_dep("A", "^1.0")?], cat_cb, DEFAULT_MAX_STEPS)
+    assert res_cb.ok
+    assert find_selected(res_cb, "B") == .Some("1.0.0")
+    assert find_selected_idx(res_cb, "B") == .Some(0u64)
+    assert find_selected_idx(res_cb, "A") == .Some(1u64)
+
+    // Optional edge forming a cycle or breaking a selected package is dropped cleanly.
+    let cat_oc: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("B", "^1.0")?, opt_dep("OptBrk", "^1.0")?])?,
+        make_rel("B", "1.0.0", PkgKind.Library, [opt_dep("A", "^1.0")?])?,
+        make_rel("OptBrk", "1.0.0", PkgKind.Mod, [brk_dep("A", "^1.0")?])?,
+    ]
+    let res_oc: ResolveResult = resolve([req_dep("A", "^1.0")?], cat_oc, DEFAULT_MAX_STEPS)
+    assert res_oc.ok
+    assert res_oc.selected.len() == 2u64
+    assert find_selected(res_oc, "OptBrk").is_none()
+
+    // Transitive optional dependency is pulled in when resolvable.
+    let cat_to: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, [opt_dep("O1", "^1.0")?])?,
+        make_rel("O1", "1.0.0", PkgKind.Library, [req_dep("O2", "^1.0")?])?,
+        make_rel("O2", "1.2.0", PkgKind.Library, [])?,
+    ]
+    let res_to: ResolveResult = resolve([req_dep("A", "^1.0")?], cat_to, DEFAULT_MAX_STEPS)
+    assert res_to.ok
+    assert res_to.selected.len() == 3u64
+    assert find_selected(res_to, "O1") == .Some("1.0.0")
+    assert find_selected(res_to, "O2") == .Some("1.2.0")
+
+    // Outgoing mismatch ignores non-conflicting root wildcard and blames A and Z.
+    let cat_wm: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("K", "^1.0")?])?,
+        make_rel("Z", "1.0.0", PkgKind.Mod, [req_dep("K", "^2.0")?])?,
+        make_rel("K", "1.4.0", PkgKind.Library, [])?,
+    ]
+    let roots_wm: Vec<DepEdge> = [req_dep("K", "*")?, req_dep("A", "^1.0")?, req_dep("Z", "^1.0")?]
+    let res_wm: ResolveResult = resolve(roots_wm, cat_wm, DEFAULT_MAX_STEPS)
+    assert !res_wm.ok
+    assert res_wm.explanation.contains("A 1.0.0")
+    assert res_wm.explanation.contains("Z 1.0.0")
+    assert res_wm.explanation.contains("^1.0")
+    assert res_wm.explanation.contains("^2.0")
+
+    // Same with both K 1.4.0 and K 2.1.0 present in catalog.
+    let cat_wm2: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("K", "^1.0")?])?,
+        make_rel("Z", "1.0.0", PkgKind.Mod, [req_dep("K", "^2.0")?])?,
+        make_rel("K", "1.4.0", PkgKind.Library, [])?,
+        make_rel("K", "2.1.0", PkgKind.Library, [])?,
+    ]
+    let res_wm2: ResolveResult = resolve([req_dep("K", "*")?, req_dep("A", "^1.0")?, req_dep("Z", "^1.0")?], cat_wm2, DEFAULT_MAX_STEPS)
+    assert !res_wm2.ok
+    assert res_wm2.explanation.contains("A 1.0.0")
+    assert res_wm2.explanation.contains("Z 1.0.0")
+
+    // Wide catalog hits step limit per candidate attempt.
+    let cat_wide: Vec<PkgRelease> = [
+        make_rel("K", "1.0.0", PkgKind.Library, [])?,
+        make_rel("K", "1.1.0", PkgKind.Library, [])?,
+        make_rel("K", "1.2.0", PkgKind.Library, [])?,
+        make_rel("K", "1.3.0", PkgKind.Library, [])?,
+    ]
+    assert strict_err([req_dep("K", "^9.0")?], cat_wide, 2u32) == .Some(SemverError.StepLimit)
+
+    // Extra version/req edge cases.
+    assert ver_err("1.0.0-0.01") == .Some(SemverError.InvalidVersion)
+    let hyphen_pre: Version = parse_version("1.0.0-0-0")?
+    assert hyphen_pre.pre == "0-0"
+    let eq_pre: VersionReq = parse_req("=1.2.3-alpha")?
+    assert matches(eq_pre, parse_version("1.2.3-alpha")?)
+    assert !matches(eq_pre, parse_version("1.2.3-beta")?)
+    assert !matches(eq_pre, parse_version("1.2.3")?)
+    let c003_pre: VersionReq = parse_req("^0.0.3-alpha")?
+    assert !matches(c003_pre, parse_version("0.0.3-0")?)
+    assert matches(c003_pre, parse_version("0.0.3-alpha")?)
+    assert matches(c003_pre, parse_version("0.0.3-beta")?)
+    assert matches(c003_pre, parse_version("0.0.3")?)
+    assert !matches(c003_pre, parse_version("0.0.4")?)
+}
+
+test "property compare is reflexive antisymmetric and transitive over 200 cases" {
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let i: u32 = 0u32
+    let ordered_chains: u32 = 0u32
+    while i < 200u32 {
+        let a: Version = gen_random_version(mut seed)
+        let b: Version = gen_random_version(mut seed)
+        let c: Version = gen_random_version(mut seed)
+
+        // Reflexivity.
+        assert compare(a, a) == 0i32
+        assert compare(b, b) == 0i32
+        assert compare(c, c) == 0i32
+
+        // Antisymmetry (skew-symmetry of -1/0/1 comparator).
+        let ab: i32 = compare(a, b)
+        let ba: i32 = compare(b, a)
+        let bc: i32 = compare(b, c)
+        let cb: i32 = compare(c, b)
+        let ac: i32 = compare(a, c)
+        let ca: i32 = compare(c, a)
+        assert ab == -ba
+        assert bc == -cb
+        assert ac == -ca
+
+        // Transitivity.
+        if ab <= 0i32 && bc <= 0i32 {
+            ordered_chains += 1u32
+            assert ac <= 0i32
+            if ab < 0i32 || bc < 0i32 {
+                assert ac < 0i32
+            }
+        }
+        if ab >= 0i32 && bc >= 0i32 {
+            assert ac >= 0i32
+            if ab > 0i32 || bc > 0i32 {
+                assert ac > 0i32
+            }
+        }
+        if ab == 0i32 && bc == 0i32 {
+            assert ac == 0i32
+        }
+
+        // Round-trip format -> parse preserves precedence.
+        let pa: Version = parse_version(format_version(a))?
+        assert compare(a, pa) == 0i32
+
+        i += 1u32
+    }
+    assert i == 200u32
+    assert ordered_chains > 0u32
+}

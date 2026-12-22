@@ -1,0 +1,1247 @@
+namespace semver
+
+/// Default search-step budget recommended for `resolve`.
+pub const DEFAULT_MAX_STEPS: u32 = 10_000u32
+
+/// Distribution artifact category for a Marrow package release.
+@derive(Copy, Eq)
+pub enum PkgKind {
+    /// Standalone playable Marrow mod (`.Mod`).
+    Mod
+    /// Reusable shared Blood library (`.Library`).
+    Library
+    /// Curated capability/feature kit (`.Kit`).
+    Kit
+    /// Fused bundle or shader/mod pack (`.Pack`).
+    Pack
+}
+
+/// Directed dependency or incompatibility constraint declared by a root or release.
+pub struct DepEdge {
+    /// Target package name.
+    pub pkg_name: str
+    /// Version requirement matched against the target package.
+    pub req: VersionReq
+    /// When `true`, include the target only if it can be resolved without conflict.
+    pub optional: bool
+    /// When `true`, forbids selecting any version of the target matching `req`.
+    pub breaks: bool
+}
+
+/// A single versioned release available in a package catalog.
+pub struct PkgRelease {
+    /// Canonical package name.
+    pub name: str
+    /// SemVer 2.0.0 version of this release.
+    pub version: Version
+    /// Distribution kind of this package.
+    pub kind: PkgKind
+    /// Declared engine/host capability bitmask.
+    pub caps_mask: u64
+    /// Outgoing dependency and `breaks` constraints declared by this release.
+    pub deps: Vec<DepEdge>
+    /// Hex-encoded BLAKE3 content digest of the release artifact.
+    pub blake3_hex: str
+}
+
+/// Outcome returned by `resolve`.
+pub struct ResolveResult {
+    /// `true` when a valid, acyclic, conflict-free selection was found.
+    pub ok: bool
+    /// Selected releases in deterministic topological order (dependencies first).
+    pub selected: Vec<PkgRelease>
+    /// Empty on success; human-readable explanation of the conflict or failure otherwise.
+    pub explanation: str
+}
+
+/// Returns the canonical dot-free name of a `PkgKind`.
+pub fn pkg_kind_name(kind: PkgKind) -> str {
+    match kind {
+        PkgKind.Mod => "Mod",
+        PkgKind.Library => "Library",
+        PkgKind.Kit => "Kit",
+        PkgKind.Pack => "Pack",
+    }
+}
+
+/// Returns an independent copy of a `DepEdge`.
+pub fn clone_dep_edge(edge: DepEdge) -> DepEdge {
+    DepEdge {
+        pkg_name: edge.pkg_name.clone()
+        req: clone_req(edge.req)
+        optional: edge.optional
+        breaks: edge.breaks
+    }
+}
+
+/// Returns an independent copy of a `PkgRelease`.
+pub fn clone_pkg_release(rel: PkgRelease) -> PkgRelease {
+    let deps: Vec<DepEdge> = Vec.with_capacity<DepEdge>(rel.deps.len())
+    let i: u64 = 0u64
+    while i < rel.deps.len() {
+        deps.push(clone_dep_edge(rel.deps[i]))
+        i += 1u64
+    }
+    PkgRelease {
+        name: rel.name.clone()
+        version: clone_version(rel.version)
+        kind: rel.kind
+        caps_mask: rel.caps_mask
+        deps: move deps
+        blake3_hex: rel.blake3_hex.clone()
+    }
+}
+
+priv const PRI_NONE: u8 = 0u8
+priv const PRI_GENERIC: u8 = 1u8
+priv const PRI_MISSING: u8 = 2u8
+priv const PRI_CONFLICT: u8 = 3u8
+priv const PRI_CYCLE: u8 = 4u8
+
+// Active edge stored on the solver backtrack stack.
+// `caller_pkg`: -1 for root, otherwise package id in `0..num_pkgs`.
+// `caller_cat`: -1 for root, otherwise catalog index of the chosen caller release.
+// `req_src`: 0 when `req` lives in `roots[edge_idx]`, 1 when in `catalog[caller_cat].deps[edge_idx]`.
+@derive(Copy, Eq)
+priv struct ActiveEdge {
+    pub caller_pkg: i32
+    pub caller_cat: i32
+    pub target_pkg: u32
+    pub req_src: u8
+    pub edge_idx: u32
+}
+
+priv struct SolverState {
+    pub pkg_names: Vec<str>
+    pub candidates: Vec<Vec<u32>>
+    pub root_targets: Vec<u32>
+    pub cat_targets: Vec<Vec<u32>>
+    pub chosen: Vec<i32>
+    pub has_req_count: Vec<u32>
+    pub active_reqs: Vec<ActiveEdge>
+    pub active_breaks: Vec<ActiveEdge>
+    pub steps: u32
+    pub max_steps: u32
+    pub hit_step_limit: bool
+    pub best_pri: u8
+    pub best_depth: u32
+    pub best_err: SemverError
+    pub best_msg: str
+}
+
+priv struct SolveOutcome {
+    pub result: ResolveResult
+    pub err: Option<SemverError>
+}
+
+/// Resolves `roots` against `catalog` using deterministic highest-compatible-version
+/// selection with backtracking and a strict `max_steps` cap.
+///
+/// Honors `breaks` constraints, rejects dependency cycles, and includes `optional`
+/// dependencies only when they can be resolved cleanly alongside the selected required
+/// graph. On failure, `ok` is `false` and `explanation` describes the failure
+/// (naming both conflicting callers and their required ranges when unsatisfiable).
+pub fn resolve(roots: Vec<DepEdge>, catalog: Vec<PkgRelease>, max_steps: u32) -> ResolveResult {
+    let outcome: SolveOutcome = resolve_internal(roots, catalog, max_steps)
+    outcome.result
+}
+
+/// Same as `resolve`, returning the selected releases directly or failing with the
+/// matching `SemverError` (`DuplicatePkg`, `StepLimit`, `Cycle`, or `NoSolution`).
+pub fn resolve_strict(roots: Vec<DepEdge>, catalog: Vec<PkgRelease>, max_steps: u32) -> Vec<PkgRelease> fails { SemverError } {
+    let outcome: SolveOutcome = resolve_internal(roots, catalog, max_steps)
+    if outcome.err is .Some(e) {
+        fail e
+    }
+    outcome.result.selected
+}
+
+priv fn make_fail(err: SemverError, msg: str) -> SolveOutcome {
+    SolveOutcome {
+        result: ResolveResult {
+            ok: false
+            selected: []
+            explanation: msg.clone()
+        }
+        err: .Some(err)
+    }
+}
+
+priv fn resolve_internal(roots: Vec<DepEdge>, catalog: Vec<PkgRelease>, max_steps: u32) -> SolveOutcome {
+    let cat_len: u64 = catalog.len()
+    let i: u64 = 0u64
+    while i < cat_len {
+        if catalog[i].name.len() == 0u64 {
+            return make_fail(SemverError.NoSolution, "catalog contains a release with an empty package name")
+        }
+        let j: u64 = i + 1u64
+        while j < cat_len {
+            if catalog[i].name == catalog[j].name && compare(catalog[i].version, catalog[j].version) == 0i32 {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_str("duplicate package release in catalog: ")
+                b.push_str(catalog[i].name)
+                b.push_byte(' ')
+                b.push_str(format_version(catalog[i].version))
+                return make_fail(SemverError.DuplicatePkg, finish_utf8(b))
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let r_check: u64 = 0u64
+    while r_check < roots.len() {
+        if roots[r_check].pkg_name.len() == 0u64 {
+            return make_fail(SemverError.NoSolution, "root dependency has an empty package name")
+        }
+        r_check += 1u64
+    }
+
+    if roots.len() == 0u64 {
+        return SolveOutcome {
+            result: ResolveResult {
+                ok: true
+                selected: []
+                explanation: ""
+            }
+            err: .None
+        }
+    }
+
+    // Collect every distinct referenced package name and sort lexicographically.
+    let seen: Map<str, u32> = Map.new<str, u32>()
+    let pkg_names: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < cat_len {
+        add_unique_name(mut seen, mut pkg_names, catalog[ci].name)
+        let di: u64 = 0u64
+        while di < catalog[ci].deps.len() {
+            add_unique_name(mut seen, mut pkg_names, catalog[ci].deps[di].pkg_name)
+            di += 1u64
+        }
+        ci += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        add_unique_name(mut seen, mut pkg_names, roots[ri].pkg_name)
+        ri += 1u64
+    }
+    sort_names_asc(mut pkg_names)
+
+    let num_pkgs: u64 = pkg_names.len()
+    let name_to_id: Map<str, u32> = Map.new<str, u32>()
+    let ni: u64 = 0u64
+    while ni < num_pkgs {
+        name_to_id.insert(pkg_names[ni].clone(), ni.to_u32())
+        ni += 1u64
+    }
+
+    // Group catalog releases by package id, sorted descending by SemVer precedence.
+    let candidates: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(num_pkgs)
+    let gi: u64 = 0u64
+    while gi < num_pkgs {
+        candidates.push(Vec.new<u32>())
+        gi += 1u64
+    }
+    let cj: u64 = 0u64
+    while cj < cat_len {
+        let pid: u32 = lookup_id(name_to_id, catalog[cj].name)
+        candidates[pid.to_u64()].push(cj.to_u32())
+        cj += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < num_pkgs {
+        sort_candidates_desc(mut candidates[pi], catalog)
+        pi += 1u64
+    }
+
+    // Pre-resolve dependency target ids.
+    let root_targets: Vec<u32> = Vec.with_capacity<u32>(roots.len())
+    let rt: u64 = 0u64
+    while rt < roots.len() {
+        root_targets.push(lookup_id(name_to_id, roots[rt].pkg_name))
+        rt += 1u64
+    }
+    let cat_targets: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(cat_len)
+    let ct: u64 = 0u64
+    while ct < cat_len {
+        let dlen: u64 = catalog[ct].deps.len()
+        let row: Vec<u32> = Vec.with_capacity<u32>(dlen)
+        let di: u64 = 0u64
+        while di < dlen {
+            row.push(lookup_id(name_to_id, catalog[ct].deps[di].pkg_name))
+            di += 1u64
+        }
+        cat_targets.push(move row)
+        ct += 1u64
+    }
+
+    let chosen: Vec<i32> = Vec.filled<i32>(num_pkgs, -1i32)
+    let has_req_count: Vec<u32> = Vec.filled<u32>(num_pkgs, 0u32)
+    let st: SolverState = SolverState {
+        pkg_names: move pkg_names
+        candidates: move candidates
+        root_targets: move root_targets
+        cat_targets: move cat_targets
+        chosen: move chosen
+        has_req_count: move has_req_count
+        active_reqs: []
+        active_breaks: []
+        steps: 0u32
+        max_steps: max_steps
+        hit_step_limit: false
+        best_pri: PRI_NONE
+        best_depth: 0u32
+        best_err: SemverError.NoSolution
+        best_msg: ""
+    }
+
+    // Seed root required and breaks edges.
+    let r_seed: u64 = 0u64
+    while r_seed < roots.len() {
+        let target: u32 = st.root_targets[r_seed]
+        let ae: ActiveEdge = ActiveEdge {
+            caller_pkg: -1i32
+            caller_cat: -1i32
+            target_pkg: target
+            req_src: 0u8
+            edge_idx: r_seed.to_u32()
+        }
+        if roots[r_seed].breaks {
+            st.active_breaks.push(ae)
+        } else if !roots[r_seed].optional {
+            push_active_req(mut st, ae)
+        }
+        r_seed += 1u64
+    }
+
+    // Phase 1: solve all required dependencies with backtracking.
+    let solved: bool = solve_required(mut st, roots, catalog, 0u32)
+    if st.hit_step_limit {
+        return make_fail(SemverError.StepLimit, format_step_limit(max_steps))
+    }
+    if !solved {
+        let err: SemverError = if st.best_pri > PRI_NONE { st.best_err } else { SemverError.NoSolution }
+        let msg: str = if st.best_msg.len() > 0u64 {
+            st.best_msg.clone()
+        } else {
+            "no compatible set of package versions satisfies all requirements"
+        }
+        return make_fail(err, msg)
+    }
+
+    // Phase 2: try activating optional dependencies in deterministic order.
+    let opt_queue: Vec<ActiveEdge> = []
+    let opt_added: Vec<u8> = Vec.filled<u8>(num_pkgs, 0u8)
+    let r_opt: u64 = 0u64
+    while r_opt < roots.len() {
+        if roots[r_opt].optional && !roots[r_opt].breaks {
+            opt_queue.push(ActiveEdge {
+                caller_pkg: -1i32
+                caller_cat: -1i32
+                target_pkg: st.root_targets[r_opt]
+                req_src: 0u8
+                edge_idx: r_opt.to_u32()
+            })
+        }
+        r_opt += 1u64
+    }
+    sort_active_edges_slice(mut opt_queue, 0u64, opt_queue.len())
+
+    let q: u64 = 0u64
+    loop {
+        let p: u64 = 0u64
+        while p < num_pkgs {
+            if st.chosen[p] >= 0i32 && opt_added[p] == 0u8 {
+                opt_added[p] = 1u8
+                let cat_idx: u64 = st.chosen[p].to_u64()
+                let q_start: u64 = opt_queue.len()
+                let d: u64 = 0u64
+                while d < catalog[cat_idx].deps.len() {
+                    let dep: DepEdge = catalog[cat_idx].deps[d]
+                    if dep.optional && !dep.breaks {
+                        opt_queue.push(ActiveEdge {
+                            caller_pkg: p.to_i32()
+                            caller_cat: cat_idx.to_i32()
+                            target_pkg: st.cat_targets[cat_idx][d]
+                            req_src: 1u8
+                            edge_idx: d.to_u32()
+                        })
+                    }
+                    d += 1u64
+                }
+                sort_active_edges_slice(mut opt_queue, q_start, opt_queue.len())
+            }
+            p += 1u64
+        }
+
+        if q >= opt_queue.len() {
+            break
+        }
+        let edge: ActiveEdge = opt_queue[q]
+        q += 1u64
+
+        try_activate_optional(mut st, roots, catalog, edge)
+        if st.hit_step_limit {
+            return make_fail(SemverError.StepLimit, format_step_limit(max_steps))
+        }
+    }
+
+    let selected: Vec<PkgRelease> = build_topo_selection(st, catalog)
+    SolveOutcome {
+        result: ResolveResult {
+            ok: true
+            selected: move selected
+            explanation: ""
+        }
+        err: .None
+    }
+}
+
+priv fn add_unique_name(mut seen: Map<str, u32>, mut names: Vec<str>, name: str) {
+    if seen.lookup(name).is_none() {
+        seen.insert(name.clone(), 1u32)
+        names.push(name.clone())
+    }
+}
+
+priv fn lookup_id(map: Map<str, u32>, name: str) -> u32 {
+    if map.lookup(name) is .Some(id) { id } else { 0u32 }
+}
+
+priv fn sort_names_asc(mut names: Vec<str>) {
+    let n: u64 = names.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && str_lt(names[j], names[j - 1u64]) {
+            let tmp: str = names[j].clone()
+            names[j] = names[j - 1u64].clone()
+            names[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sort_candidates_desc(mut cands: Vec<u32>, catalog: Vec<PkgRelease>) {
+    let n: u64 = cands.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let cur: u64 = cands[j].to_u64()
+            let prev: u64 = cands[j - 1u64].to_u64()
+            if compare(catalog[cur].version, catalog[prev].version) > 0i32 {
+                let tmp: u32 = cands[j]
+                cands[j] = cands[j - 1u64]
+                cands[j - 1u64] = tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sort_active_edges_slice(mut edges: Vec<ActiveEdge>, start: u64, end: u64) {
+    let i: u64 = start + 1u64
+    while i < end {
+        let j: u64 = i
+        while j > start {
+            let a: ActiveEdge = edges[j]
+            let b: ActiveEdge = edges[j - 1u64]
+            let swap: bool = if a.target_pkg != b.target_pkg {
+                a.target_pkg < b.target_pkg
+            } else {
+                a.edge_idx < b.edge_idx
+            }
+            if swap {
+                edges[j] = b
+                edges[j - 1u64] = a
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_active_req(mut st: SolverState, edge: ActiveEdge) {
+    let t: u64 = edge.target_pkg.to_u64()
+    st.has_req_count[t] = st.has_req_count[t] + 1u32
+    st.active_reqs.push(edge)
+}
+
+priv fn pop_active_reqs_to(mut st: SolverState, saved_len: u64) {
+    while st.active_reqs.len() > saved_len {
+        let popped: ActiveEdge = try {
+            st.active_reqs.pop()?
+        } catch {
+            std.NotFound { .. } => return,
+        }
+        let t: u64 = popped.target_pkg.to_u64()
+        st.has_req_count[t] = st.has_req_count[t] - 1u32
+    }
+}
+
+priv fn pop_active_breaks_to(mut st: SolverState, saved_len: u64) {
+    while st.active_breaks.len() > saved_len {
+        let _p: ActiveEdge = try {
+            st.active_breaks.pop()?
+        } catch {
+            std.NotFound { .. } => return,
+        }
+    }
+}
+
+priv fn edge_matches(edge: ActiveEdge, roots: Vec<DepEdge>, catalog: Vec<PkgRelease>, v: Version) -> bool {
+    if edge.req_src == 0u8 {
+        matches(roots[edge.edge_idx.to_u64()].req, v)
+    } else {
+        matches(catalog[edge.caller_cat.to_u64()].deps[edge.edge_idx.to_u64()].req, v)
+    }
+}
+
+priv fn edge_req_str(edge: ActiveEdge, roots: Vec<DepEdge>, catalog: Vec<PkgRelease>) -> str {
+    if edge.req_src == 0u8 {
+        format_req(roots[edge.edge_idx.to_u64()].req)
+    } else {
+        format_req(catalog[edge.caller_cat.to_u64()].deps[edge.edge_idx.to_u64()].req)
+    }
+}
+
+priv fn format_caller(edge: ActiveEdge, catalog: Vec<PkgRelease>) -> str {
+    if edge.caller_cat < 0i32 {
+        "root"
+    } else {
+        let rel: PkgRelease = catalog[edge.caller_cat.to_u64()]
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str(rel.name)
+        b.push_byte(' ')
+        b.push_str(format_version(rel.version))
+        finish_utf8(b)
+    }
+}
+
+priv fn format_release_label(rel: PkgRelease) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(rel.name)
+    b.push_byte(' ')
+    b.push_str(format_version(rel.version))
+    finish_utf8(b)
+}
+
+priv fn format_step_limit(max_steps: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("resolution aborted: exceeded step limit of ")
+    push_dec_u64(mut b, max_steps.to_u64())
+    finish_utf8(b)
+}
+
+priv fn push_available_versions(mut b: std.bytes.Bytes, st: SolverState, pkg: u64, catalog: Vec<PkgRelease>) {
+    let cands: Vec<u32> = st.candidates[pkg]
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(format_version(catalog[cands[i].to_u64()].version))
+        i += 1u64
+    }
+}
+
+priv fn record_conflict(mut st: SolverState, pri: u8, depth: u32, err: SemverError, msg: str) {
+    if pri > st.best_pri || (pri == st.best_pri && depth > st.best_depth) {
+        st.best_pri = pri
+        st.best_depth = depth
+        st.best_err = err
+        st.best_msg = msg.clone()
+    }
+}
+
+priv fn first_req_for(st: SolverState, target: u32) -> Option<ActiveEdge> {
+    let fallback: Option<ActiveEdge> = .None
+    let i: u64 = 0u64
+    while i < st.active_reqs.len() {
+        let ae: ActiveEdge = st.active_reqs[i]
+        if ae.target_pkg == target {
+            if ae.caller_cat >= 0i32 {
+                return .Some(ae)
+            }
+            if fallback.is_none() {
+                fallback = .Some(ae)
+            }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+priv fn pick_next_pkg(st: SolverState) -> i32 {
+    let n: u64 = st.pkg_names.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.chosen[i] == -1i32 && st.has_req_count[i] > 0u32 {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+priv fn check_step(mut st: SolverState) -> bool {
+    if st.steps >= st.max_steps {
+        st.hit_step_limit = true
+        return false
+    }
+    st.steps += 1u32
+    true
+}
+
+priv fn solve_required(mut st: SolverState, roots: Vec<DepEdge>, catalog: Vec<PkgRelease>, depth: u32) -> bool {
+    let next_i32: i32 = pick_next_pkg(st)
+    if next_i32 < 0i32 {
+        return true
+    }
+
+    let pkg: u64 = next_i32.to_u64()
+    let pkg_u32: u32 = next_i32.to_u32()
+    let cand_len: u64 = st.candidates[pkg].len()
+
+    if cand_len == 0u64 {
+        if !check_step(mut st) {
+            return false
+        }
+        let msg: str = describe_no_candidate(st, pkg, pkg_u32, roots, catalog)
+        record_conflict(mut st, PRI_MISSING, depth, SemverError.NoSolution, msg)
+        return false
+    }
+
+    let any_passed_local: bool = false
+    let any_passed_reqs: bool = false
+    let any_blocked_by_break: bool = false
+
+    let ci: u64 = 0u64
+    while ci < cand_len {
+        if !check_step(mut st) {
+            return false
+        }
+        let cat_idx_u32: u32 = st.candidates[pkg][ci]
+        let cat_idx: u64 = cat_idx_u32.to_u64()
+        let ver: Version = catalog[cat_idx].version
+        ci += 1u64
+
+        // Check incoming active required constraints.
+        let req_ok: bool = true
+        let ri: u64 = 0u64
+        while ri < st.active_reqs.len() {
+            let ae: ActiveEdge = st.active_reqs[ri]
+            if ae.target_pkg == pkg_u32 && !edge_matches(ae, roots, catalog, ver) {
+                req_ok = false
+                break
+            }
+            ri += 1u64
+        }
+        if !req_ok {
+            continue
+        }
+        any_passed_reqs = true
+
+        // Check incoming active breaks constraints.
+        let brk_ok: bool = true
+        let bi: u64 = 0u64
+        while bi < st.active_breaks.len() {
+            let be: ActiveEdge = st.active_breaks[bi]
+            if be.target_pkg == pkg_u32 && edge_matches(be, roots, catalog, ver) {
+                brk_ok = false
+                let msg: str = describe_breaks_conflict(
+                    st,
+                    pkg_u32,
+                    format_version(ver),
+                    format_caller(be, catalog),
+                    edge_req_str(be, roots, catalog),
+                    roots,
+                    catalog,
+                )
+                record_conflict(mut st, PRI_CONFLICT, depth, SemverError.NoSolution, msg)
+                break
+            }
+            bi += 1u64
+        }
+        if !brk_ok {
+            any_blocked_by_break = true
+            continue
+        }
+
+        // Check outgoing constraints of this candidate against already-chosen packages (and itself).
+        let out_conflict: Option<(u8, SemverError, str)> = check_outgoing_edges(st, pkg_u32, cat_idx, roots, catalog)
+        if out_conflict is .Some(cf) {
+            record_conflict(mut st, cf.0, depth, cf.1, cf.2)
+            continue
+        }
+
+        any_passed_local = true
+        st.chosen[pkg] = cat_idx_u32.to_i32()
+        let saved_reqs: u64 = st.active_reqs.len()
+        let saved_breaks: u64 = st.active_breaks.len()
+
+        let d: u64 = 0u64
+        while d < catalog[cat_idx].deps.len() {
+            let dep: DepEdge = catalog[cat_idx].deps[d]
+            let target: u32 = st.cat_targets[cat_idx][d]
+            let ae: ActiveEdge = ActiveEdge {
+                caller_pkg: pkg_u32.to_i32()
+                caller_cat: cat_idx_u32.to_i32()
+                target_pkg: target
+                req_src: 1u8
+                edge_idx: d.to_u32()
+            }
+            if dep.breaks {
+                st.active_breaks.push(ae)
+            } else if !dep.optional {
+                push_active_req(mut st, ae)
+            }
+            d += 1u64
+        }
+
+        // Reject cycles immediately.
+        let cycle_opt: Option<str> = find_cycle_from(st, pkg_u32, catalog)
+        if cycle_opt is .Some(cycle_msg) {
+            record_conflict(mut st, PRI_CYCLE, depth, SemverError.Cycle, cycle_msg)
+            pop_active_reqs_to(mut st, saved_reqs)
+            pop_active_breaks_to(mut st, saved_breaks)
+            st.chosen[pkg] = -1i32
+            continue
+        }
+
+        if solve_required(mut st, roots, catalog, depth + 1u32) {
+            return true
+        }
+
+        pop_active_reqs_to(mut st, saved_reqs)
+        pop_active_breaks_to(mut st, saved_breaks)
+        st.chosen[pkg] = -1i32
+
+        if st.hit_step_limit {
+            return false
+        }
+    }
+
+    if !any_passed_reqs {
+        let info: (u8, str) = describe_req_failure(st, pkg, pkg_u32, roots, catalog)
+        record_conflict(mut st, info.0, depth, SemverError.NoSolution, info.1)
+    } else if !any_passed_local && !any_blocked_by_break {
+        // Outgoing check already recorded the specific conflict.
+        let _noop: u8 = 0u8
+    }
+
+    false
+}
+
+priv fn check_outgoing_edges(
+    st: SolverState,
+    pkg_u32: u32,
+    cat_idx: u64,
+    roots: Vec<DepEdge>,
+    catalog: Vec<PkgRelease>,
+) -> Option<(u8, SemverError, str)> {
+    let rel: PkgRelease = catalog[cat_idx]
+    let d: u64 = 0u64
+    while d < rel.deps.len() {
+        let dep: DepEdge = rel.deps[d]
+        let target: u32 = st.cat_targets[cat_idx][d]
+        let target_u64: u64 = target.to_u64()
+        let chosen_cat: i32 = if target == pkg_u32 { cat_idx.to_i32() } else { st.chosen[target_u64] }
+        if chosen_cat >= 0i32 {
+            let t_rel: PkgRelease = catalog[chosen_cat.to_u64()]
+            if dep.breaks {
+                if matches(dep.req, t_rel.version) {
+                    let msg: str = describe_breaks_conflict(
+                        st,
+                        target,
+                        format_version(t_rel.version),
+                        format_release_label(rel),
+                        format_req(dep.req),
+                        roots,
+                        catalog,
+                    )
+                    return .Some((PRI_CONFLICT, SemverError.NoSolution, move msg))
+                }
+            } else if !dep.optional {
+                if target == pkg_u32 {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let lbl: str = format_release_label(rel)
+                    b.push_str("dependency cycle detected: ")
+                    b.push_str(lbl)
+                    b.push_str(" -> ")
+                    b.push_str(lbl)
+                    return .Some((PRI_CYCLE, SemverError.Cycle, finish_utf8(b)))
+                }
+                if !matches(dep.req, t_rel.version) {
+                    let msg: str = describe_outgoing_mismatch(st, rel, dep, target, t_rel, roots, catalog)
+                    return .Some((PRI_CONFLICT, SemverError.NoSolution, move msg))
+                }
+            }
+        }
+        d += 1u64
+    }
+    .None
+}
+
+priv fn try_activate_optional(mut st: SolverState, roots: Vec<DepEdge>, catalog: Vec<PkgRelease>, edge: ActiveEdge) {
+    let target: u32 = edge.target_pkg
+    let target_u64: u64 = target.to_u64()
+    if st.chosen[target_u64] >= 0i32 {
+        let ver: Version = catalog[st.chosen[target_u64].to_u64()].version
+        if !edge_matches(edge, roots, catalog, ver) {
+            return
+        }
+        if edge.caller_pkg >= 0i32 && edge.caller_pkg.to_u32() == target {
+            return
+        }
+        let saved_reqs: u64 = st.active_reqs.len()
+        push_active_req(mut st, edge)
+        if edge.caller_pkg >= 0i32 {
+            let cyc: Option<str> = find_cycle_from(st, edge.caller_pkg.to_u32(), catalog)
+            if cyc.is_some() {
+                pop_active_reqs_to(mut st, saved_reqs)
+            }
+        }
+        return
+    }
+
+    // Snapshot mutable state before attempting to pull in the optional target.
+    let saved_chosen: Vec<i32> = Vec.with_capacity<i32>(st.chosen.len())
+    let i: u64 = 0u64
+    while i < st.chosen.len() {
+        saved_chosen.push(st.chosen[i])
+        i += 1u64
+    }
+    let saved_reqs: u64 = st.active_reqs.len()
+    let saved_breaks: u64 = st.active_breaks.len()
+
+    push_active_req(mut st, edge)
+    let ok: bool = solve_required(mut st, roots, catalog, 0u32)
+    if !ok {
+        pop_active_reqs_to(mut st, saved_reqs)
+        pop_active_breaks_to(mut st, saved_breaks)
+        let k: u64 = 0u64
+        while k < saved_chosen.len() {
+            st.chosen[k] = saved_chosen[k]
+            k += 1u64
+        }
+    }
+}
+
+priv fn find_cycle_from(st: SolverState, start: u32, catalog: Vec<PkgRelease>) -> Option<str> {
+    let n: u64 = st.pkg_names.len()
+    // 0 = unvisited, 1 = visiting/visited (searching for a directed path back to `start`).
+    let visited: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let path: Vec<u32> = [start]
+    if dfs_reach_target(st, start, start, mut visited, mut path) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("dependency cycle detected: ")
+        let i: u64 = 0u64
+        while i < path.len() {
+            if i > 0u64 {
+                b.push_str(" -> ")
+            }
+            let pid: u64 = path[i].to_u64()
+            let cidx: i32 = st.chosen[pid]
+            if cidx >= 0i32 {
+                b.push_str(format_release_label(catalog[cidx.to_u64()]))
+            } else {
+                b.push_str(st.pkg_names[pid])
+            }
+            i += 1u64
+        }
+        return .Some(finish_utf8(b))
+    }
+    .None
+}
+
+priv fn dfs_reach_target(st: SolverState, cur: u32, goal: u32, mut visited: Vec<u8>, mut path: Vec<u32>) -> bool {
+    let cur_i32: i32 = cur.to_i32()
+    let i: u64 = 0u64
+    while i < st.active_reqs.len() {
+        let ae: ActiveEdge = st.active_reqs[i]
+        if ae.caller_pkg == cur_i32 {
+            let nxt: u32 = ae.target_pkg
+            let nxt_u64: u64 = nxt.to_u64()
+            if nxt == goal {
+                path.push(goal)
+                return true
+            }
+            if st.chosen[nxt_u64] >= 0i32 && visited[nxt_u64] == 0u8 {
+                visited[nxt_u64] = 1u8
+                path.push(nxt)
+                if dfs_reach_target(st, nxt, goal, mut visited, mut path) {
+                    return true
+                }
+                let _p: u32 = try {
+                    path.pop()?
+                } catch {
+                    std.NotFound { .. } => 0u32,
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn describe_no_candidate(
+    st: SolverState,
+    pkg: u64,
+    pkg_u32: u32,
+    roots: Vec<DepEdge>,
+    catalog: Vec<PkgRelease>,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("missing package '")
+    b.push_str(st.pkg_names[pkg])
+    b.push_str("' required by ")
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < st.active_reqs.len() {
+        let ae: ActiveEdge = st.active_reqs[i]
+        if ae.target_pkg == pkg_u32 {
+            if !first {
+                b.push_str(", ")
+            }
+            b.push_str(format_caller(ae, catalog))
+            b.push_str(" (")
+            b.push_str(edge_req_str(ae, roots, catalog))
+            b.push_byte(')')
+            first = false
+        }
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+priv fn describe_req_failure(
+    st: SolverState,
+    pkg: u64,
+    pkg_u32: u32,
+    roots: Vec<DepEdge>,
+    catalog: Vec<PkgRelease>,
+) -> (u8, str) {
+    let reqs: Vec<ActiveEdge> = []
+    let i: u64 = 0u64
+    while i < st.active_reqs.len() {
+        if st.active_reqs[i].target_pkg == pkg_u32 {
+            reqs.push(st.active_reqs[i])
+        }
+        i += 1u64
+    }
+    let cands: Vec<u32> = st.candidates[pkg]
+
+    // Prefer a pair of callers (ideally both non-root packages) that each match at
+    // least one candidate individually yet share no candidate in common.
+    let pair_a: i32 = -1i32
+    let pair_b: i32 = -1i32
+    let pair_score: u8 = 0u8
+    let a: u64 = 0u64
+    while a < reqs.len() {
+        let b_idx: u64 = a + 1u64
+        while b_idx < reqs.len() {
+            let ea: ActiveEdge = reqs[a]
+            let eb: ActiveEdge = reqs[b_idx]
+            let a_any: bool = false
+            let b_any: bool = false
+            let both: bool = false
+            let k: u64 = 0u64
+            while k < cands.len() {
+                let v: Version = catalog[cands[k].to_u64()].version
+                let ma: bool = edge_matches(ea, roots, catalog, v)
+                let mb: bool = edge_matches(eb, roots, catalog, v)
+                if ma {
+                    a_any = true
+                }
+                if mb {
+                    b_any = true
+                }
+                if ma && mb {
+                    both = true
+                    break
+                }
+                k += 1u64
+            }
+            if !both {
+                let both_pkg: u8 = if ea.caller_cat >= 0i32 && eb.caller_cat >= 0i32 { 1u8 } else { 0u8 }
+                let score: u8 = if a_any && b_any {
+                    3u8 + both_pkg
+                } else if ea.caller_cat != eb.caller_cat {
+                    1u8 + both_pkg
+                } else {
+                    0u8
+                }
+                if score > pair_score {
+                    pair_score = score
+                    pair_a = a.to_i32()
+                    pair_b = b_idx.to_i32()
+                }
+            }
+            b_idx += 1u64
+        }
+        a += 1u64
+    }
+
+    if pair_a >= 0i32 {
+        return (PRI_CONFLICT, format_pair_conflict(st, pkg, reqs[pair_a.to_u64()], reqs[pair_b.to_u64()], roots, catalog))
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("no matching version for package '")
+    buf.push_str(st.pkg_names[pkg])
+    buf.push_str("': ")
+    let m: u64 = 0u64
+    while m < reqs.len() {
+        if m > 0u64 {
+            buf.push_str("; ")
+        }
+        buf.push_str(format_caller(reqs[m], catalog))
+        buf.push_str(" requires ")
+        buf.push_str(st.pkg_names[pkg])
+        buf.push_byte(' ')
+        buf.push_str(edge_req_str(reqs[m], roots, catalog))
+        m += 1u64
+    }
+    buf.push_str(" (available: ")
+    push_available_versions(mut buf, st, pkg, catalog)
+    buf.push_byte(')')
+    (PRI_MISSING, finish_utf8(buf))
+}
+
+priv fn format_pair_conflict(
+    st: SolverState,
+    pkg: u64,
+    ea: ActiveEdge,
+    eb: ActiveEdge,
+    roots: Vec<DepEdge>,
+    catalog: Vec<PkgRelease>,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("version conflict for package '")
+    b.push_str(st.pkg_names[pkg])
+    b.push_str("': ")
+    b.push_str(format_caller(ea, catalog))
+    b.push_str(" requires ")
+    b.push_str(st.pkg_names[pkg])
+    b.push_byte(' ')
+    b.push_str(edge_req_str(ea, roots, catalog))
+    b.push_str(", while ")
+    b.push_str(format_caller(eb, catalog))
+    b.push_str(" requires ")
+    b.push_str(st.pkg_names[pkg])
+    b.push_byte(' ')
+    b.push_str(edge_req_str(eb, roots, catalog))
+    b.push_str(" (available: ")
+    push_available_versions(mut b, st, pkg, catalog)
+    b.push_byte(')')
+    finish_utf8(b)
+}
+
+priv fn first_conflicting_req_for(
+    st: SolverState,
+    target: u32,
+    new_req: VersionReq,
+    roots: Vec<DepEdge>,
+    catalog: Vec<PkgRelease>,
+) -> Option<ActiveEdge> {
+    let cands: Vec<u32> = st.candidates[target.to_u64()]
+    let best: Option<ActiveEdge> = .None
+    let best_score: u8 = 0u8
+    let i: u64 = 0u64
+    while i < st.active_reqs.len() {
+        let ae: ActiveEdge = st.active_reqs[i]
+        if ae.target_pkg == target {
+            let a_any: bool = false
+            let b_any: bool = false
+            let any_shared: bool = false
+            let k: u64 = 0u64
+            while k < cands.len() {
+                let v: Version = catalog[cands[k].to_u64()].version
+                let ma: bool = edge_matches(ae, roots, catalog, v)
+                let mb: bool = matches(new_req, v)
+                if ma {
+                    a_any = true
+                }
+                if mb {
+                    b_any = true
+                }
+                if ma && mb {
+                    any_shared = true
+                    break
+                }
+                k += 1u64
+            }
+            let non_root: u8 = if ae.caller_cat >= 0i32 { 1u8 } else { 0u8 }
+            let score: u8 = if !any_shared && a_any && b_any {
+                5u8 + non_root
+            } else if !any_shared {
+                3u8 + non_root
+            } else {
+                1u8 + non_root
+            }
+            if score > best_score {
+                best_score = score
+                best = .Some(ae)
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn describe_outgoing_mismatch(
+    st: SolverState,
+    caller_rel: PkgRelease,
+    dep: DepEdge,
+    target: u32,
+    t_rel: PkgRelease,
+    roots: Vec<DepEdge>,
+    catalog: Vec<PkgRelease>,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("version conflict for package '")
+    b.push_str(t_rel.name)
+    b.push_str("': ")
+    let existing_opt: Option<ActiveEdge> = first_conflicting_req_for(st, target, dep.req, roots, catalog)
+    if existing_opt is .Some(ex) {
+        b.push_str(format_caller(ex, catalog))
+        b.push_str(" requires ")
+        b.push_str(t_rel.name)
+        b.push_byte(' ')
+        b.push_str(edge_req_str(ex, roots, catalog))
+        b.push_str(" (selected ")
+        b.push_str(format_version(t_rel.version))
+        b.push_str("), while ")
+    }
+    b.push_str(format_release_label(caller_rel))
+    b.push_str(" requires ")
+    b.push_str(t_rel.name)
+    b.push_byte(' ')
+    b.push_str(format_req(dep.req))
+    b.push_str(" (available: ")
+    push_available_versions(mut b, st, target.to_u64(), catalog)
+    b.push_byte(')')
+    finish_utf8(b)
+}
+
+priv fn describe_breaks_conflict(
+    st: SolverState,
+    target: u32,
+    target_ver: str,
+    breaker_label: str,
+    break_req_str: str,
+    roots: Vec<DepEdge>,
+    catalog: Vec<PkgRelease>,
+) -> str {
+    let t_name: str = st.pkg_names[target.to_u64()]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("breaks conflict for package '")
+    b.push_str(t_name)
+    b.push_str("': ")
+    let req_opt: Option<ActiveEdge> = first_req_for(st, target)
+    if req_opt is .Some(re) {
+        b.push_str(format_caller(re, catalog))
+        b.push_str(" requires ")
+        b.push_str(t_name)
+        b.push_byte(' ')
+        b.push_str(edge_req_str(re, roots, catalog))
+        b.push_str(", but ")
+    }
+    b.push_str(breaker_label)
+    b.push_str(" breaks ")
+    b.push_str(t_name)
+    b.push_byte(' ')
+    b.push_str(break_req_str)
+    b.push_str(" (excludes ")
+    b.push_str(t_name)
+    b.push_byte(' ')
+    b.push_str(target_ver)
+    b.push_byte(')')
+    finish_utf8(b)
+}
+
+// Emits selected releases in deterministic Kahn topological order (dependencies
+// before dependents, ties broken by ascending package name).
+priv fn build_topo_selection(st: SolverState, catalog: Vec<PkgRelease>) -> Vec<PkgRelease> {
+    let n: u64 = st.pkg_names.len()
+    let in_deg: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let dependents: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        dependents.push(Vec.new<u32>())
+        i += 1u64
+    }
+
+    let sel_count: u64 = 0u64
+    let p: u64 = 0u64
+    while p < n {
+        if st.chosen[p] >= 0i32 {
+            sel_count += 1u64
+        }
+        p += 1u64
+    }
+
+    let e: u64 = 0u64
+    while e < st.active_reqs.len() {
+        let ae: ActiveEdge = st.active_reqs[e]
+        if ae.caller_pkg >= 0i32 {
+            let caller: u64 = ae.caller_pkg.to_u64()
+            let target: u64 = ae.target_pkg.to_u64()
+            if st.chosen[caller] >= 0i32 && st.chosen[target] >= 0i32 {
+                dependents[target].push(caller.to_u32())
+                in_deg[caller] = in_deg[caller] + 1u32
+            }
+        }
+        e += 1u64
+    }
+
+    let emitted: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let out: Vec<PkgRelease> = Vec.with_capacity<PkgRelease>(sel_count)
+    while out.len() < sel_count {
+        let picked: i32 = -1i32
+        let k: u64 = 0u64
+        while k < n {
+            if st.chosen[k] >= 0i32 && emitted[k] == 0u8 && in_deg[k] == 0u32 {
+                picked = k.to_i32()
+                break
+            }
+            k += 1u64
+        }
+        if picked < 0i32 {
+            // Fallback (unreachable when cycle checks hold).
+            let f: u64 = 0u64
+            while f < n {
+                if st.chosen[f] >= 0i32 && emitted[f] == 0u8 {
+                    picked = f.to_i32()
+                    break
+                }
+                f += 1u64
+            }
+        }
+        if picked < 0i32 {
+            break
+        }
+        let pid: u64 = picked.to_u64()
+        emitted[pid] = 1u8
+        out.push(clone_pkg_release(catalog[st.chosen[pid].to_u64()]))
+        let adj: Vec<u32> = dependents[pid]
+        let a: u64 = 0u64
+        while a < adj.len() {
+            let nxt: u64 = adj[a].to_u64()
+            if in_deg[nxt] > 0u32 {
+                in_deg[nxt] = in_deg[nxt] - 1u32
+            }
+            a += 1u64
+        }
+    }
+    out
+}

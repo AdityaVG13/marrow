@@ -1,0 +1,399 @@
+namespace net
+
+/// Little-endian magic word (`"MNET"`) prefixed to encoded login hello frames.
+pub const HELLO_MAGIC: u32 = 0x54454E4Du32
+/// Current login hello binary framing version.
+pub const HELLO_VERSION: u16 = 1u16
+/// Maximum number of mods permitted in a single login hello frame (guards against OOM).
+pub const HELLO_MAX_MODS: u32 = 4096u32
+/// Fixed header size in bytes (`magic: u32`, `version: u16`, `mod_count: u32`).
+pub const HELLO_HEADER_BYTES: u64 = 10u64
+/// Fixed encoded record size in bytes per `HandshakeMod` (`8 + 2 + 2 + 2 + 1`).
+pub const HELLO_MOD_BYTES: u64 = 15u64
+
+/// Single mod entry exchanged during the multiplayer login handshake.
+@derive(Copy, Eq)
+pub struct HandshakeMod {
+    /// Canonical 64-bit `xxh64` hash of the mod identifier.
+    pub id_hash: u64
+    /// Semantic version major component.
+    pub ver_major: u16
+    /// Semantic version minor component.
+    pub ver_minor: u16
+    /// Semantic version patch component.
+    pub ver_patch: u16
+    /// When `true`, absence of this mod on the remote peer does not block joining.
+    pub optional: bool
+}
+
+/// Version mismatch between a server mod and the corresponding client mod.
+@derive(Copy, Eq)
+pub struct ModVersionMismatch {
+    /// Mod entry advertised by the server.
+    pub server: HandshakeMod
+    /// Mod entry advertised by the client.
+    pub client: HandshakeMod
+}
+
+/// Exact compatibility diff returned by `diff_hello`.
+pub struct HelloDiff {
+    /// Required server mods absent from the client's hello list.
+    pub missing_on_client: Vec<HandshakeMod>
+    /// Required client mods absent from the server's hello list.
+    pub extra_on_client: Vec<HandshakeMod>
+    /// Mods present on both sides with incompatible versions (where at least one side is required).
+    pub version_mismatch: Vec<ModVersionMismatch>
+}
+
+/// Returns `true` when the handshake diff has no missing, extra, or mismatched required mods.
+pub fn HelloDiff.is_compatible(diff: HelloDiff) -> bool {
+    diff.missing_on_client.len() == 0u64
+        && diff.extra_on_client.len() == 0u64
+        && diff.version_mismatch.len() == 0u64
+}
+
+/// Encodes `mods` into a canonical little-endian login hello frame using `wire` helpers.
+/// Fails with `NetError.TooLong` if `mods.len() > HELLO_MAX_MODS`.
+pub fn encode_hello(mods: [HandshakeMod]) -> Vec<u8> fails { NetError } {
+    let n: u64 = mods.len()
+    if n > HELLO_MAX_MODS.to_u64() {
+        fail NetError.TooLong
+    }
+    let total: u64 = HELLO_HEADER_BYTES + n * HELLO_MOD_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let out: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut out, 0u64, HELLO_MAGIC)
+    wire.put_u16_le(mut out, 4u64, HELLO_VERSION)
+    wire.put_u32_le(mut out, 6u64, n.to_u32())
+
+    let i: u64 = 0u64
+    while i < n {
+        let m: HandshakeMod = mods[i]
+        let off: u64 = HELLO_HEADER_BYTES + i * HELLO_MOD_BYTES
+        wire.put_u64_le(mut out, off, m.id_hash)
+        wire.put_u16_le(mut out, off + 8u64, m.ver_major)
+        wire.put_u16_le(mut out, off + 10u64, m.ver_minor)
+        wire.put_u16_le(mut out, off + 12u64, m.ver_patch)
+        out[off + 14u64] = if m.optional { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+    buf
+}
+
+/// Decodes a login hello frame produced by `encode_hello`.
+///
+/// Fails with `NetError.Eof` if truncated, `NetError.BadMagic` on magic/version/flag mismatch,
+/// or `NetError.TooLong` if `mod_count > HELLO_MAX_MODS` or trailing bytes are present.
+pub fn decode_hello(raw: [u8]) -> Vec<HandshakeMod> fails { NetError } {
+    if raw.len() < HELLO_HEADER_BYTES {
+        fail NetError.Eof
+    }
+    if wire.get_u32_le(raw, 0u64) != HELLO_MAGIC || wire.get_u16_le(raw, 4u64) != HELLO_VERSION {
+        fail NetError.BadMagic
+    }
+    let count: u64 = wire.get_u32_le(raw, 6u64).to_u64()
+    if count > HELLO_MAX_MODS.to_u64() {
+        fail NetError.TooLong
+    }
+    let expected: u64 = HELLO_HEADER_BYTES + count * HELLO_MOD_BYTES
+    if raw.len() < expected {
+        fail NetError.Eof
+    }
+    if raw.len() > expected {
+        fail NetError.TooLong
+    }
+    let mods: Vec<HandshakeMod> = Vec.with_capacity<HandshakeMod>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = HELLO_HEADER_BYTES + i * HELLO_MOD_BYTES
+        let flags: u8 = raw[off + 14u64]
+        if (flags & 0xFEu8) != 0u8 {
+            fail NetError.BadMagic
+        }
+        mods.push(HandshakeMod {
+            id_hash: wire.get_u64_le(raw, off),
+            ver_major: wire.get_u16_le(raw, off + 8u64),
+            ver_minor: wire.get_u16_le(raw, off + 10u64),
+            ver_patch: wire.get_u16_le(raw, off + 12u64),
+            optional: (flags & 1u8) != 0u8,
+        })
+        i += 1u64
+    }
+    mods
+}
+
+priv fn same_version(a: HandshakeMod, b: HandshakeMod) -> bool {
+    a.ver_major == b.ver_major && a.ver_minor == b.ver_minor && a.ver_patch == b.ver_patch
+}
+
+/// Computes the exact required-mod compatibility diff between `server` and `client`.
+///
+/// Optional mods absent from the other peer are ignored. Mods present on both sides with differing
+/// versions are reported in `version_mismatch` whenever at least one side marks the mod required.
+pub fn diff_hello(server: [HandshakeMod], client: [HandshakeMod]) -> HelloDiff {
+    let client_idx: Map<u64, u64> = Map.with_capacity<u64, u64>(client.len())
+    let ci: u64 = 0u64
+    while ci < client.len() {
+        let id: u64 = client[ci].id_hash
+        if !client_idx.contains(id) {
+            client_idx.insert(id, ci)
+        }
+        ci += 1u64
+    }
+
+    let server_idx: Map<u64, u64> = Map.with_capacity<u64, u64>(server.len())
+    let missing: Vec<HandshakeMod> = Vec.new<HandshakeMod>()
+    let mismatch: Vec<ModVersionMismatch> = Vec.new<ModVersionMismatch>()
+
+    let si: u64 = 0u64
+    while si < server.len() {
+        let sm: HandshakeMod = server[si]
+        if !server_idx.contains(sm.id_hash) {
+            server_idx.insert(sm.id_hash, si)
+            match client_idx.lookup(sm.id_hash) {
+                .Some(idx) => {
+                    let cm: HandshakeMod = client[idx]
+                    if (!sm.optional || !cm.optional) && !same_version(sm, cm) {
+                        mismatch.push(ModVersionMismatch { server: sm, client: cm })
+                    }
+                }
+                .None => {
+                    if !sm.optional {
+                        missing.push(sm)
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+
+    let extra: Vec<HandshakeMod> = Vec.new<HandshakeMod>()
+    let seen_client: Map<u64, bool> = Map.with_capacity<u64, bool>(client.len())
+    let ei: u64 = 0u64
+    while ei < client.len() {
+        let cm: HandshakeMod = client[ei]
+        if !seen_client.contains(cm.id_hash) {
+            seen_client.insert(cm.id_hash, true)
+            if !cm.optional && !server_idx.contains(cm.id_hash) {
+                extra.push(cm)
+            }
+        }
+        ei += 1u64
+    }
+
+    HelloDiff {
+        missing_on_client: move missing,
+        extra_on_client: move extra,
+        version_mismatch: move mismatch,
+    }
+}
+
+/// Server-authoritative state for one player's currently bound container screen.
+@derive(Copy)
+pub struct ScreenSession {
+    /// Registered screen type identifier.
+    pub screen_id: u32
+    /// Per-open container instance identifier synced to the client.
+    pub container_id: u32
+    /// Dimension containing the backing container block.
+    pub dim: i32
+    /// Backing block X coordinate (reach is measured to block center `bx + 0.5`).
+    pub bx: i32
+    /// Backing block Y coordinate (reach is measured to block center `by + 0.5`).
+    pub by: i32
+    /// Backing block Z coordinate (reach is measured to block center `bz + 0.5`).
+    pub bz: i32
+    /// Maximum allowed squared Euclidean distance in blocks from player position to block center.
+    pub max_dist_sq: f64
+    /// Total valid clickable slot count (`0..slot_count`).
+    pub slot_count: u32
+    /// Whether the container screen is currently open on the server.
+    pub open: bool
+    /// Monotonically incremented revision bumped on every open, close, or server-side mutation.
+    pub revision: u32
+}
+
+/// Server-authoritative table mapping `player_id` to their active anti-dupe `ScreenSession`.
+pub struct ScreenTable {
+    priv sessions: Map<u32, ScreenSession>
+}
+
+/// Creates an empty `ScreenTable`.
+pub fn ScreenTable.new() -> ScreenTable {
+    ScreenTable {
+        sessions: Map.new<u32, ScreenSession>(),
+    }
+}
+
+@overflow(wrap)
+priv fn next_revision(prev: u32) -> u32 {
+    let r: u32 = prev + 1u32
+    if r == 0u32 { 1u32 } else { r }
+}
+
+/// Stores `session` verbatim for `player_id`.
+pub fn ScreenTable.set(mut table: ScreenTable, player_id: u32, session: ScreenSession) {
+    table.sessions.insert(player_id, session)
+}
+
+/// Opens a new container screen for `player_id`, advancing `revision` past any prior session so
+/// stale in-flight clicks cannot replay across reopens. Returns the assigned `revision`.
+pub fn ScreenTable.open_screen(
+    mut table: ScreenTable,
+    player_id: u32,
+    screen_id: u32,
+    container_id: u32,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    max_dist_sq: f64,
+    slot_count: u32
+) -> u32 {
+    let prev_rev: u32 = match table.sessions.get_view(player_id) {
+        .Some(s) => s.revision,
+        .None => 0u32,
+    }
+    let rev: u32 = next_revision(prev_rev)
+    table.sessions.insert(
+        player_id,
+        ScreenSession {
+            screen_id: screen_id,
+            container_id: container_id,
+            dim: dim,
+            bx: bx,
+            by: by,
+            bz: bz,
+            max_dist_sq: max_dist_sq,
+            slot_count: slot_count,
+            open: true,
+            revision: rev,
+        }
+    )
+    rev
+}
+
+/// Closes `player_id`'s active screen and bumps its revision. Returns `true` if a session existed.
+pub fn ScreenTable.close(mut table: ScreenTable, player_id: u32) -> bool {
+    match table.sessions.index_of_opt(player_id) {
+        .Some(idx) => {
+            table.sessions.with_value_mut(idx, |mut s: ScreenSession| {
+                s.open = false
+                s.revision = next_revision(s.revision)
+            })
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Increments `player_id`'s container revision after a server-side inventory change.
+/// Returns the new revision, or `.None` if `player_id` has no recorded session.
+pub fn ScreenTable.bump_revision(mut table: ScreenTable, player_id: u32) -> Option<u32> {
+    let idx: u64 = table.sessions.index_of_opt(player_id)?
+    table.sessions.with_value_mut(idx, |mut s: ScreenSession| {
+        s.revision = next_revision(s.revision)
+    })
+    match table.sessions.get_view(player_id) {
+        .Some(s) => .Some(s.revision),
+        .None => .None,
+    }
+}
+
+/// Removes `player_id`'s session entry (for example on disconnect).
+pub fn ScreenTable.remove_player(mut table: ScreenTable, player_id: u32) -> bool {
+    table.sessions.remove(player_id) is .Some(_)
+}
+
+/// Returns a copy of `player_id`'s recorded `ScreenSession`, if present.
+pub fn ScreenTable.get(table: ScreenTable, player_id: u32) -> Option<ScreenSession> {
+    match table.sessions.get_view(player_id) {
+        .Some(s) => .Some(ScreenSession {
+            screen_id: s.screen_id,
+            container_id: s.container_id,
+            dim: s.dim,
+            bx: s.bx,
+            by: s.by,
+            bz: s.bz,
+            max_dist_sq: s.max_dist_sq,
+            slot_count: s.slot_count,
+            open: s.open,
+            revision: s.revision,
+        }),
+        .None => .None,
+    }
+}
+
+/// Returns the number of player entries currently stored in `table`.
+pub fn ScreenTable.len(table: ScreenTable) -> u64 {
+    table.sessions.len()
+}
+
+/// Validates a client container click against the server-authoritative `ScreenTable`.
+///
+/// Rejects (`false`) when:
+/// 1. `player_id` has no session,
+/// 2. the session is closed,
+/// 3. `container_id` does not match,
+/// 4. `revision` is stale,
+/// 5. `pdim` does not match the container's dimension,
+/// 6. `slot_idx >= slot_count`, or
+/// 7. any coordinate/limit is non-finite, `max_dist_sq < 0`, or squared distance from
+///    `(px, py, pz)` to block center `(bx + 0.5, by + 0.5, bz + 0.5)` exceeds `max_dist_sq`.
+///
+/// Performs zero heap allocations.
+pub fn validate_click(
+    table: ScreenTable,
+    player_id: u32,
+    container_id: u32,
+    slot_idx: u32,
+    revision: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    pdim: i32
+) -> bool {
+    let s: ScreenSession = match table.sessions.get_view(player_id) {
+        .Some(sv) => ScreenSession {
+            screen_id: sv.screen_id,
+            container_id: sv.container_id,
+            dim: sv.dim,
+            bx: sv.bx,
+            by: sv.by,
+            bz: sv.bz,
+            max_dist_sq: sv.max_dist_sq,
+            slot_count: sv.slot_count,
+            open: sv.open,
+            revision: sv.revision,
+        },
+        .None => return false,
+    }
+    if !s.open {
+        return false
+    }
+    if s.container_id != container_id {
+        return false
+    }
+    if s.revision != revision {
+        return false
+    }
+    if s.dim != pdim {
+        return false
+    }
+    if slot_idx >= s.slot_count {
+        return false
+    }
+    if !std.f64.is_finite(px)
+        || !std.f64.is_finite(py)
+        || !std.f64.is_finite(pz)
+        || !std.f64.is_finite(s.max_dist_sq)
+        || s.max_dist_sq < 0.0f64
+    {
+        return false
+    }
+    let dx: f64 = (s.bx.to_f64() + 0.5f64) - px
+    let dy: f64 = (s.by.to_f64() + 0.5f64) - py
+    let dz: f64 = (s.bz.to_f64() + 0.5f64) - pz
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    std.f64.is_finite(dist_sq) && dist_sq <= s.max_dist_sq
+}

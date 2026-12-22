@@ -1,0 +1,176 @@
+namespace noise
+
+/// 64-bit golden ratio constant used by `SplitMix64` and Minecraft 1.18+ seed expansion.
+pub const GOLDEN_RATIO_64: u64 = 0x9E3779B97F4A7C15u64
+
+/// 64-bit silver ratio constant (`sqrt(2) - 1` scaled, Minecraft `RandomSupport.SILVER_RATIO_64`).
+pub const SILVER_RATIO_64: u64 = 0x6A09E667F3BCC909u64
+
+priv const STAFFORD_13_MUL1: u64 = 0xBF58476D1CE4E5B9u64
+priv const STAFFORD_13_MUL2: u64 = 0x94D049BB133111EBu64
+priv const DOUBLE_UNIT: f64 = 1.1102230246251565e-16f64
+priv const FLOAT_UNIT: f32 = 5.9604645e-8f32
+priv const POS_SALT_Z: u64 = 0x165667B19E3779F9u64
+
+/// Applies Stafford's variant 13 finalizer (used by `SplitMix64` and Minecraft seed expansion).
+@overflow(wrap)
+pub fn mix_stafford_13(z: u64) -> u64 {
+    let a: u64 = (z ^ (z >> 30u64)) * STAFFORD_13_MUL1
+    let b: u64 = (a ^ (a >> 27u64)) * STAFFORD_13_MUL2
+    b ^ (b >> 31u64)
+}
+
+/// Expands a 64-bit world seed into a 128-bit `(lo, hi)` state pair matching
+/// Minecraft 1.18+'s `RandomSupport.upgradeSeedTo128bit`.
+@overflow(wrap)
+pub fn upgrade_seed_128(seed: u64) -> (u64, u64) {
+    let raw_lo: u64 = seed ^ SILVER_RATIO_64
+    let raw_hi: u64 = raw_lo + GOLDEN_RATIO_64
+    (mix_stafford_13(raw_lo), mix_stafford_13(raw_hi))
+}
+
+/// Computes a deterministic 64-bit coordinate mix for integer block coordinates `(x, y, z)`.
+@overflow(wrap)
+pub fn hash_block_pos(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = x.to_i64().to_u64()
+    let uy: u64 = y.to_i64().to_u64()
+    let uz: u64 = z.to_i64().to_u64()
+    let h0: u64 = mix_stafford_13(ux + SILVER_RATIO_64)
+    let h1: u64 = mix_stafford_13((h0 ^ uy) + GOLDEN_RATIO_64)
+    mix_stafford_13((h1 ^ uz) + POS_SALT_Z)
+}
+
+/// Deterministic 64-bit `SplitMix64` pseudo-random number generator.
+@derive(Copy, Eq)
+pub struct SplitMix64 {
+    /// Internal 64-bit generator state.
+    pub state: u64
+}
+
+/// Creates a `SplitMix64` generator initialized with `seed`.
+pub fn SplitMix64.from_seed(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+/// Advances the generator and returns the next uniformly distributed `u64`.
+@overflow(wrap)
+pub fn SplitMix64.next_u64(mut s: SplitMix64) -> u64 {
+    s.state = s.state + GOLDEN_RATIO_64
+    mix_stafford_13(s.state)
+}
+
+/// Deterministic `xoroshiro128++` generator seeded via Minecraft 1.18+ `SplitMix64` expansion.
+@derive(Copy, Eq)
+pub struct Xoroshiro128pp {
+    /// Low 64-bit state lane.
+    pub lo: u64
+    /// High 64-bit state lane.
+    pub hi: u64
+}
+
+/// Constructs a `Xoroshiro128pp` from raw `(lo, hi)` state words.
+/// Replaces the degenerate `(0, 0)` state with `(GOLDEN_RATIO_64, SILVER_RATIO_64)`.
+pub fn Xoroshiro128pp.from_state(lo: u64, hi: u64) -> Xoroshiro128pp {
+    if (lo | hi) == 0u64 {
+        Xoroshiro128pp { lo: GOLDEN_RATIO_64, hi: SILVER_RATIO_64 }
+    } else {
+        Xoroshiro128pp { lo: lo, hi: hi }
+    }
+}
+
+/// Creates a `Xoroshiro128pp` seeded from a 64-bit `seed` via `upgrade_seed_128`.
+pub fn Xoroshiro128pp.from_seed(seed: u64) -> Xoroshiro128pp {
+    let (lo, hi): (u64, u64) = upgrade_seed_128(seed)
+    Xoroshiro128pp.from_state(lo, hi)
+}
+
+/// Advances the state and returns the next 64-bit pseudo-random word.
+@overflow(wrap)
+pub fn Xoroshiro128pp.next_u64(mut r: Xoroshiro128pp) -> u64 {
+    let s0: u64 = r.lo
+    let s1: u64 = r.hi
+    let result: u64 = (s0 + s1).rotate_left(17u64) + s0
+    let t: u64 = s1 ^ s0
+    r.lo = s0.rotate_left(49u64) ^ t ^ (t << 21u64)
+    r.hi = t.rotate_left(28u64)
+    result
+}
+
+/// Returns the low 32 bits of the next 64-bit word (matching Minecraft's `XoroshiroRandomSource`).
+pub fn Xoroshiro128pp.next_u32(mut r: Xoroshiro128pp) -> u32 {
+    (r.next_u64() & 0xFFFFFFFFu64).to_u32()
+}
+
+/// Returns `bits` high-order random bits in `[0, 2^bits)`. Returns `0` when `bits == 0`.
+pub fn Xoroshiro128pp.next_bits(mut r: Xoroshiro128pp, bits: u32) -> u64 {
+    if bits == 0u32 {
+        return 0u64
+    }
+    let w: u64 = r.next_u64()
+    if bits >= 64u32 {
+        w
+    } else {
+        w >> (64u64 - bits.to_u64())
+    }
+}
+
+/// Returns a uniformly distributed `bool` from the lowest bit of the next word.
+pub fn Xoroshiro128pp.next_bool(mut r: Xoroshiro128pp) -> bool {
+    (r.next_u64() & 1u64) != 0u64
+}
+
+/// Returns an unbiased integer in `[0, bound)` using Lemire's rejection sampling.
+/// Returns `0` when `bound <= 1`.
+pub fn Xoroshiro128pp.next_i32_bound(mut r: Xoroshiro128pp, bound: i32) -> i32 {
+    if bound <= 1i32 {
+        return 0i32
+    }
+    let ub: u64 = bound.to_u64()
+    let l: u64 = r.next_u32().to_u64()
+    let m: u64 = l * ub
+    let low: u64 = m & 0xFFFFFFFFu64
+    if low < ub {
+        let thresh: u64 = (0x100000000u64 - ub) % ub
+        while low < thresh {
+            let l2: u64 = r.next_u32().to_u64()
+            m = l2 * ub
+            low = m & 0xFFFFFFFFu64
+        }
+    }
+    (m >> 32u64).to_i32()
+}
+
+/// Returns a uniformly distributed `f64` in `[0.0, 1.0)` with 53 bits of precision.
+pub fn Xoroshiro128pp.next_f64(mut r: Xoroshiro128pp) -> f64 {
+    r.next_bits(53u32).to_f64() * DOUBLE_UNIT
+}
+
+/// Returns a uniformly distributed `f32` in `[0.0, 1.0)` with 24 bits of precision.
+pub fn Xoroshiro128pp.next_f32(mut r: Xoroshiro128pp) -> f32 {
+    r.next_bits(24u32).to_f32() * FLOAT_UNIT
+}
+
+/// Draws a new independent generator from `r`, advancing `r` by two words.
+pub fn Xoroshiro128pp.fork(mut r: Xoroshiro128pp) -> Xoroshiro128pp {
+    let lo: u64 = r.next_u64()
+    let hi: u64 = r.next_u64()
+    Xoroshiro128pp.from_state(lo, hi)
+}
+
+/// Derives an order-independent child generator for integer block position `(x, y, z)`.
+/// Does not mutate `r`.
+@overflow(wrap)
+pub fn Xoroshiro128pp.fork_pos(r: Xoroshiro128pp, x: i32, y: i32, z: i32) -> Xoroshiro128pp {
+    let h0: u64 = hash_block_pos(x, y, z)
+    let h1: u64 = mix_stafford_13(h0 + GOLDEN_RATIO_64)
+    Xoroshiro128pp.from_state(r.lo ^ h0, r.hi ^ h1)
+}
+
+/// Derives an order-independent child generator from an arbitrary 64-bit hash `h`.
+/// Does not mutate `r`.
+@overflow(wrap)
+pub fn Xoroshiro128pp.fork_hash(r: Xoroshiro128pp, h: u64) -> Xoroshiro128pp {
+    let h0: u64 = mix_stafford_13(h ^ SILVER_RATIO_64)
+    let h1: u64 = mix_stafford_13(h + GOLDEN_RATIO_64)
+    Xoroshiro128pp.from_state(r.lo ^ h0, r.hi ^ h1)
+}

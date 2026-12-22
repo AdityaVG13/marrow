@@ -1,0 +1,426 @@
+namespace noise
+
+/// Fixed-point quantization factor (`x 10000`) matching Minecraft's `Climate.quantizeCoord`.
+pub const CLIMATE_SCALE: f64 = 10000.0f64
+
+priv const SQRT_I64_MAX: i64 = 3037000499i64
+priv const CLIMATE_QUANT_LIMIT: f64 = 200000.0f64
+
+/// Quantizes a floating-point climate coordinate to `x 10000` fixed point,
+/// clamping safely to `[-200000, 200000]` (and mapping `NaN` to `0`).
+pub fn quantize_climate(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let c: f64 = math.clamp_f64(v, -CLIMATE_QUANT_LIMIT, CLIMATE_QUANT_LIMIT)
+    (c * CLIMATE_SCALE).to_i32()
+}
+
+priv fn sat_square_i64(d: i64) -> i64 {
+    let ad: i64 = if d < 0i64 { -d } else { d }
+    if ad >= SQRT_I64_MAX {
+        std.i64.MAX
+    } else {
+        ad * ad
+    }
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > std.i64.MAX - a {
+        std.i64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// 6D climate point plus offset in `x 10000` fixed point, matching Minecraft's `Climate.ParameterPoint`.
+@derive(Copy, Eq)
+pub struct ClimatePoint {
+    /// Temperature axis (`x 10000`).
+    pub temp: i32
+    /// Humidity axis (`x 10000`).
+    pub humid: i32
+    /// Continentalness axis (`x 10000`).
+    pub cont: i32
+    /// Erosion axis (`x 10000`).
+    pub erosion: i32
+    /// Depth axis (`x 10000`).
+    pub depth: i32
+    /// Weirdness axis (`x 10000`).
+    pub weird: i32
+    /// Offset penalty (`x 10000`).
+    pub offset: i32
+}
+
+/// Constructs a `ClimatePoint` by quantizing floating-point coordinates (`x 10000`).
+pub fn ClimatePoint.from_f64(
+    temp: f64,
+    humid: f64,
+    cont: f64,
+    erosion: f64,
+    depth: f64,
+    weird: f64,
+    offset: f64,
+) -> ClimatePoint {
+    ClimatePoint {
+        temp: quantize_climate(temp),
+        humid: quantize_climate(humid),
+        cont: quantize_climate(cont),
+        erosion: quantize_climate(erosion),
+        depth: quantize_climate(depth),
+        weird: quantize_climate(weird),
+        offset: quantize_climate(offset),
+    }
+}
+
+/// Computes the exact overflow-free squared Euclidean distance between two `ClimatePoint`s in `i64`.
+/// Saturates at `std.i64.MAX` only when the sum exceeds `i64` range.
+pub fn ClimatePoint.squared_distance(a: ClimatePoint, b: ClimatePoint) -> i64 {
+    let acc: i64 = sat_square_i64(a.temp.to_i64() - b.temp.to_i64())
+    acc = sat_add_i64(acc, sat_square_i64(a.humid.to_i64() - b.humid.to_i64()))
+    acc = sat_add_i64(acc, sat_square_i64(a.cont.to_i64() - b.cont.to_i64()))
+    acc = sat_add_i64(acc, sat_square_i64(a.erosion.to_i64() - b.erosion.to_i64()))
+    acc = sat_add_i64(acc, sat_square_i64(a.depth.to_i64() - b.depth.to_i64()))
+    acc = sat_add_i64(acc, sat_square_i64(a.weird.to_i64() - b.weird.to_i64()))
+    sat_add_i64(acc, sat_square_i64(a.offset.to_i64() - b.offset.to_i64()))
+}
+
+/// Closed fixed-point interval `[min, max]` (`x 10000`) on a single climate axis.
+@derive(Copy, Eq)
+pub struct ClimateSpan {
+    /// Inclusive lower bound (`x 10000`).
+    pub min: i32
+    /// Inclusive upper bound (`x 10000`).
+    pub max: i32
+}
+
+/// Constructs a normalized `ClimateSpan` with `min <= max`.
+pub fn ClimateSpan.new(a: i32, b: i32) -> ClimateSpan {
+    if a <= b {
+        ClimateSpan { min: a, max: b }
+    } else {
+        ClimateSpan { min: b, max: a }
+    }
+}
+
+/// Constructs a degenerate single-point `ClimateSpan` `[v, v]`.
+pub fn ClimateSpan.point(v: i32) -> ClimateSpan {
+    ClimateSpan { min: v, max: v }
+}
+
+/// Constructs a normalized `ClimateSpan` from floating-point endpoints (`x 10000`).
+pub fn ClimateSpan.from_f64(a: f64, b: f64) -> ClimateSpan {
+    ClimateSpan.new(quantize_climate(a), quantize_climate(b))
+}
+
+/// Returns the non-negative distance from `v` to the interval `[min, max]` (`0` when inside).
+pub fn ClimateSpan.distance(s: ClimateSpan, v: i32) -> i64 {
+    let v64: i64 = v.to_i64()
+    let lo: i64 = s.min.to_i64()
+    let hi: i64 = s.max.to_i64()
+    if v64 > hi {
+        v64 - hi
+    } else if v64 < lo {
+        lo - v64
+    } else {
+        0i64
+    }
+}
+
+/// 6D target hyper-rectangle plus scalar offset matching Minecraft's `Climate.ParameterPoint`.
+@derive(Copy, Eq)
+pub struct ClimateRange {
+    /// Temperature interval.
+    pub temp: ClimateSpan
+    /// Humidity interval.
+    pub humid: ClimateSpan
+    /// Continentalness interval.
+    pub cont: ClimateSpan
+    /// Erosion interval.
+    pub erosion: ClimateSpan
+    /// Depth interval.
+    pub depth: ClimateSpan
+    /// Weirdness interval.
+    pub weird: ClimateSpan
+    /// Offset penalty (`x 10000`).
+    pub offset: i32
+}
+
+/// Computes the exact overflow-free squared distance from `point` to `range` in `i64`.
+/// Returns `0` when `point` lies inside all six intervals and shares the same `offset`.
+/// Saturates at `std.i64.MAX` only when the sum exceeds `i64` range.
+pub fn ClimateRange.squared_distance(range: ClimateRange, point: ClimatePoint) -> i64 {
+    let acc: i64 = sat_square_i64(range.temp.distance(point.temp))
+    acc = sat_add_i64(acc, sat_square_i64(range.humid.distance(point.humid)))
+    acc = sat_add_i64(acc, sat_square_i64(range.cont.distance(point.cont)))
+    acc = sat_add_i64(acc, sat_square_i64(range.erosion.distance(point.erosion)))
+    acc = sat_add_i64(acc, sat_square_i64(range.depth.distance(point.depth)))
+    acc = sat_add_i64(acc, sat_square_i64(range.weird.distance(point.weird)))
+    sat_add_i64(acc, sat_square_i64(range.offset.to_i64() - point.offset.to_i64()))
+}
+
+/// Single biome entry pairing a 6D `ClimateRange` with its `biome_id`.
+@derive(Copy, Eq)
+pub struct BiomeTarget {
+    /// Target 6D climate box and offset.
+    pub range: ClimateRange
+    /// Biome identifier returned on match.
+    pub biome_id: u16
+}
+
+/// Nearest-neighbor lookup index over `N` 6D multi-noise biome targets.
+/// Evaluated via a cache-local zero-allocation flat scan with deterministic first-match tie-breaking.
+pub struct BiomeIndex {
+    /// Registered biome targets.
+    pub targets: Vec<BiomeTarget>
+    /// Fallback biome ID returned when `targets` is empty.
+    pub default_biome: u16
+}
+
+/// Creates an empty `BiomeIndex` returning `default_biome` until targets are added.
+pub fn BiomeIndex.new(default_biome: u16) -> BiomeIndex {
+    BiomeIndex { targets: Vec.new(), default_biome: default_biome }
+}
+
+/// Registers a biome target region with its `biome_id`.
+pub fn BiomeIndex.add(mut idx: BiomeIndex, range: ClimateRange, biome_id: u16) {
+    idx.targets.push(BiomeTarget { range: range, biome_id: biome_id })
+}
+
+/// Returns the number of registered biome targets.
+pub fn BiomeIndex.len(idx: BiomeIndex) -> u64 {
+    idx.targets.len()
+}
+
+/// Finds the nearest biome to `point`, returning `(biome_id, squared_distance)`.
+/// Returns `(default_biome, std.i64.MAX)` when empty. Zero heap allocations.
+pub fn BiomeIndex.find_with_dist(idx: BiomeIndex, point: ClimatePoint) -> (u16, i64) {
+    let n: u64 = idx.targets.len()
+    if n == 0u64 {
+        return (idx.default_biome, std.i64.MAX)
+    }
+    let best_id: u16 = idx.targets[0u64].biome_id
+    let best_dist: i64 = idx.targets[0u64].range.squared_distance(point)
+    if best_dist == 0i64 {
+        return (best_id, 0i64)
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let t: BiomeTarget = idx.targets[i]
+        let d: i64 = t.range.squared_distance(point)
+        if d < best_dist {
+            best_dist = d
+            best_id = t.biome_id
+            if d == 0i64 {
+                return (best_id, 0i64)
+            }
+        }
+        i += 1u64
+    }
+    (best_id, best_dist)
+}
+
+/// Finds the nearest `biome_id` for `point` across all registered targets. Zero heap allocations.
+pub fn BiomeIndex.find(idx: BiomeIndex, point: ClimatePoint) -> u16 {
+    let (id, _): (u16, i64) = idx.find_with_dist(point)
+    id
+}
+
+/// Reference anchor for `SurfaceRule.AboveY` and `SurfaceRule.BelowY` thresholds.
+@derive(Copy, Eq)
+pub enum YAnchor {
+    /// Absolute world Y coordinate.
+    Absolute
+    /// Offset relative to the column's `surface_y`.
+    Surface
+    /// Offset relative to the column's `water_y`.
+    Water
+}
+
+/// Single condition or block-state emitter inside a flat `SurfaceRuleSet`.
+@derive(Copy)
+pub enum SurfaceRule {
+    /// Matches when `y >= anchor_base + offset`, then evaluates `then_rule`.
+    AboveY { offset: i32, anchor: YAnchor, then_rule: u32 }
+    /// Matches when `y < anchor_base + offset`, then evaluates `then_rule`.
+    BelowY { offset: i32, anchor: YAnchor, then_rule: u32 }
+    /// Matches when `biome == biome_id`, then evaluates `then_rule`.
+    BiomeIs { biome_id: u16, then_rule: u32 }
+    /// Matches when `depth_above <= max_depth` (or `depth_below <= max_depth` when `below` is true).
+    StoneDepth { max_depth: i32, below: bool, then_rule: u32 }
+    /// Matches when `min <= noise && noise <= max`, then evaluates `then_rule`.
+    NoiseThreshold { min: f64, max: f64, then_rule: u32 }
+    /// Emits block state ID `state_id`.
+    State(u32)
+}
+
+/// Column evaluation context passed to `SurfaceRuleSet`.
+@derive(Copy)
+pub struct SurfaceColumn {
+    /// Current block Y coordinate.
+    pub y: i32
+    /// Topmost solid surface Y coordinate in this column.
+    pub surface_y: i32
+    /// Solid stone depth counted downward from the surface above `y` (`0` at the top block).
+    pub depth_above: i32
+    /// Solid stone depth counted upward from the ceiling below `y` (`0` at the underside).
+    pub depth_below: i32
+    /// Biome identifier at `(x, y, z)`.
+    pub biome: u16
+    /// Water level Y coordinate for this column.
+    pub water_y: i32
+    /// Pre-sampled surface noise value evaluated by `NoiseThreshold`.
+    pub noise: f64
+}
+
+/// Ordered list of surface rule chains evaluated iteratively without recursion.
+pub struct SurfaceRuleSet {
+    /// Flat rule table indexed by `then_rule` and `roots`.
+    pub rules: Vec<SurfaceRule>
+    /// Root rule indices tried in order; the first matching `State` wins.
+    pub roots: Vec<u32>
+}
+
+/// Creates an empty `SurfaceRuleSet`.
+pub fn SurfaceRuleSet.new() -> SurfaceRuleSet {
+    SurfaceRuleSet { rules: Vec.new(), roots: Vec.new() }
+}
+
+/// Appends a `SurfaceRule` to the rule table and returns its index.
+pub fn SurfaceRuleSet.add(mut set: SurfaceRuleSet, rule: SurfaceRule) -> u32 {
+    let id: u32 = set.rules.len().to_u32()
+    set.rules.push(rule)
+    id
+}
+
+/// Appends a root rule index to the evaluation sequence.
+pub fn SurfaceRuleSet.push_root(mut set: SurfaceRuleSet, rule_id: u32) {
+    set.roots.push(rule_id)
+}
+
+/// Adds a terminal `State(state_id)` rule.
+pub fn SurfaceRuleSet.state(mut set: SurfaceRuleSet, state_id: u32) -> u32 {
+    set.add(.State(state_id))
+}
+
+/// Adds an `AboveY` rule anchored to `anchor`.
+pub fn SurfaceRuleSet.above_y(mut set: SurfaceRuleSet, offset: i32, anchor: YAnchor, then_rule: u32) -> u32 {
+    set.add(.AboveY { offset: offset, anchor: anchor, then_rule: then_rule })
+}
+
+/// Adds a `BelowY` rule anchored to `anchor`.
+pub fn SurfaceRuleSet.below_y(mut set: SurfaceRuleSet, offset: i32, anchor: YAnchor, then_rule: u32) -> u32 {
+    set.add(.BelowY { offset: offset, anchor: anchor, then_rule: then_rule })
+}
+
+/// Adds a `BiomeIs` rule matching `biome_id`.
+pub fn SurfaceRuleSet.biome_is(mut set: SurfaceRuleSet, biome_id: u16, then_rule: u32) -> u32 {
+    set.add(.BiomeIs { biome_id: biome_id, then_rule: then_rule })
+}
+
+/// Adds a `StoneDepth` rule matching depth `<= max_depth` from above (`below = false`) or below (`below = true`).
+pub fn SurfaceRuleSet.stone_depth(mut set: SurfaceRuleSet, max_depth: i32, below: bool, then_rule: u32) -> u32 {
+    set.add(.StoneDepth { max_depth: max_depth, below: below, then_rule: then_rule })
+}
+
+/// Adds a `NoiseThreshold` rule matching `min <= noise <= max`.
+pub fn SurfaceRuleSet.noise_threshold(mut set: SurfaceRuleSet, min: f64, max: f64, then_rule: u32) -> u32 {
+    set.add(.NoiseThreshold { min: min, max: max, then_rule: then_rule })
+}
+
+priv fn anchor_base(anchor: YAnchor, col: SurfaceColumn) -> i64 {
+    match anchor {
+        .Absolute => 0i64,
+        .Surface => col.surface_y.to_i64(),
+        .Water => col.water_y.to_i64(),
+    }
+}
+
+/// Evaluates a single rule chain starting at `root` against `col` without recursion.
+/// Caps traversal at `rules.len()` steps so cyclic indices safely yield `.None`.
+pub fn eval_surface_rule(rules: [SurfaceRule], root: u32, col: SurfaceColumn) -> Option<u32> {
+    let n: u64 = rules.len()
+    let cur: u64 = root.to_u64()
+    let steps: u64 = 0u64
+    let y64: i64 = col.y.to_i64()
+    while cur < n && steps < n {
+        steps += 1u64
+        match rules[cur] {
+            .State(state_id) => return .Some(state_id),
+            .AboveY { offset, anchor, then_rule } => {
+                if y64 >= anchor_base(anchor, col) + offset.to_i64() {
+                    cur = then_rule.to_u64()
+                } else {
+                    return .None
+                }
+            },
+            .BelowY { offset, anchor, then_rule } => {
+                if y64 < anchor_base(anchor, col) + offset.to_i64() {
+                    cur = then_rule.to_u64()
+                } else {
+                    return .None
+                }
+            },
+            .BiomeIs { biome_id, then_rule } => {
+                if col.biome == biome_id {
+                    cur = then_rule.to_u64()
+                } else {
+                    return .None
+                }
+            },
+            .StoneDepth { max_depth, below, then_rule } => {
+                let d: i32 = if below { col.depth_below } else { col.depth_above }
+                if d >= 0i32 && d <= max_depth {
+                    cur = then_rule.to_u64()
+                } else {
+                    return .None
+                }
+            },
+            .NoiseThreshold { min, max, then_rule } => {
+                if col.noise >= min && col.noise <= max {
+                    cur = then_rule.to_u64()
+                } else {
+                    return .None
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Evaluates all root chains in `set` in order and returns the first emitted block state ID.
+/// Zero heap allocations.
+pub fn SurfaceRuleSet.eval(set: SurfaceRuleSet, col: SurfaceColumn) -> Option<u32> {
+    let i: u64 = 0u64
+    let n: u64 = set.roots.len()
+    while i < n {
+        if eval_surface_rule(set.rules, set.roots[i], col) is .Some(st) {
+            return .Some(st)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Convenience wrapper evaluating `set` over explicit column fields.
+pub fn SurfaceRuleSet.eval_column(
+    set: SurfaceRuleSet,
+    y: i32,
+    surface_y: i32,
+    depth_above: i32,
+    depth_below: i32,
+    biome: u16,
+    water_y: i32,
+    noise_val: f64,
+) -> Option<u32> {
+    let col: SurfaceColumn = SurfaceColumn {
+        y: y,
+        surface_y: surface_y,
+        depth_above: depth_above,
+        depth_below: depth_below,
+        biome: biome,
+        water_y: water_y,
+        noise: noise_val,
+    }
+    set.eval(col)
+}

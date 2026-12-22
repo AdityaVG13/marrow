@@ -1,0 +1,590 @@
+namespace noise
+
+/// Maximum number of octaves stored in an `OctaveNoise` instance.
+pub const MAX_OCTAVES: u64 = 16u64
+
+/// Second-octave coordinate scaling factor in Minecraft's `NormalNoise` (`337 / 331`).
+pub const NORMAL_NOISE_FACTOR: f64 = 1.0181268882175227f64
+
+priv const WRAP_PERIOD: f64 = 33554432.0f64
+priv const SIMPLEX_F2: f64 = 0.3660254037844386f64
+priv const SIMPLEX_G2: f64 = 0.21132486540518713f64
+priv const WORLEY_UNIT: f64 = 1.0f64 / 4294967296.0f64
+
+priv fn fade_f64(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0f64 - 15.0f64) + 10.0f64)
+}
+
+priv fn grad_dot2(hash: u8, x: f64, z: f64) -> f64 {
+    let g: u8 = hash & 7u8
+    if g == 0u8 { x + z }
+    else if g == 1u8 { -x + z }
+    else if g == 2u8 { x - z }
+    else if g == 3u8 { -x - z }
+    else if g == 4u8 { x }
+    else if g == 5u8 { -x }
+    else if g == 6u8 { z }
+    else { -z }
+}
+
+priv fn grad_dot3(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+    let g: u8 = hash & 15u8
+    if g == 0u8 { x + y }
+    else if g == 1u8 { -x + y }
+    else if g == 2u8 { x - y }
+    else if g == 3u8 { -x - y }
+    else if g == 4u8 { x + z }
+    else if g == 5u8 { -x + z }
+    else if g == 6u8 { x - z }
+    else if g == 7u8 { -x - z }
+    else if g == 8u8 { y + z }
+    else if g == 9u8 { -y + z }
+    else if g == 10u8 { y - z }
+    else if g == 11u8 { -y - z }
+    else if g == 12u8 { x + y }
+    else if g == 13u8 { -x + y }
+    else if g == 14u8 { -y + z }
+    else { -y - z }
+}
+
+priv fn grad_simplex2(hash: u8, x: f64, z: f64) -> f64 {
+    let g: u8 = hash % 12u8
+    if g == 0u8 { x + z }
+    else if g == 1u8 { -x + z }
+    else if g == 2u8 { x - z }
+    else if g == 3u8 { -x - z }
+    else if g == 4u8 { x }
+    else if g == 5u8 { -x }
+    else if g == 6u8 { z }
+    else if g == 7u8 { -z }
+    else if g == 8u8 { x + z }
+    else if g == 9u8 { -x + z }
+    else if g == 10u8 { x - z }
+    else { -x - z }
+}
+
+priv fn build_perm(mut rng: Xoroshiro128pp) -> [u8; 256] {
+    let perm: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        perm[i] = i.to_u8()
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < 256u64 {
+        let j: u64 = rng.next_i32_bound((256u64 - k).to_i32()).to_u64()
+        let tmp: u8 = perm[k]
+        perm[k] = perm[k + j]
+        perm[k + j] = tmp
+        k += 1u64
+    }
+    perm
+}
+
+/// Wraps a coordinate to `[-16777216, 16777216]` preserving 256-unit Perlin periodicity
+/// and floating-point precision across large worlds (matches Minecraft's `PerlinNoise.wrap`).
+pub fn wrap_noise_coord(v: f64) -> f64 {
+    v - std.f64.floor(v / WRAP_PERIOD + 0.5f64) * WRAP_PERIOD
+}
+
+priv fn pow_int_f64(base: f64, exp: i32) -> f64 {
+    if exp == 0i32 {
+        return 1.0f64
+    }
+    let neg: bool = exp < 0i32
+    let e64: i64 = exp.to_i64()
+    let mag: u64 = if neg { (-e64).to_u64() } else { e64.to_u64() }
+    let capped: u64 = if mag > 64u64 { 64u64 } else { mag }
+    let acc: f64 = 1.0f64
+    let i: u64 = 0u64
+    while i < capped {
+        acc = if neg { acc / base } else { acc * base }
+        i += 1u64
+    }
+    acc
+}
+
+/// Improved 256-entry gradient Perlin noise seeded from `Xoroshiro128pp` with random origin offsets.
+pub struct PerlinNoise {
+    /// Shuffled 256-entry permutation table.
+    pub perm: [u8; 256]
+    /// Random X origin offset in `[0, 256)`.
+    pub xo: f64
+    /// Random Y origin offset in `[0, 256)`.
+    pub yo: f64
+    /// Random Z origin offset in `[0, 256)`.
+    pub zo: f64
+}
+
+/// Constructs a `PerlinNoise` instance seeded from `rng`.
+pub fn PerlinNoise.new(mut rng: Xoroshiro128pp) -> PerlinNoise {
+    let xo: f64 = rng.next_f64() * 256.0f64
+    let yo: f64 = rng.next_f64() * 256.0f64
+    let zo: f64 = rng.next_f64() * 256.0f64
+    let perm: [u8; 256] = build_perm(mut rng)
+    PerlinNoise { perm: perm, xo: xo, yo: yo, zo: zo }
+}
+
+/// Constructs a `PerlinNoise` instance directly from a 64-bit `seed`.
+pub fn PerlinNoise.from_seed(seed: u64) -> PerlinNoise {
+    let rng: Xoroshiro128pp = Xoroshiro128pp.from_seed(seed)
+    PerlinNoise.new(mut rng)
+}
+
+/// Samples 2D improved Perlin noise at `(x, z)` in `[-1.0, 1.0]`.
+/// Returns `0.0` for non-finite coordinates.
+pub fn PerlinNoise.sample2(p: PerlinNoise, x: f64, z: f64) -> f64 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(z) {
+        return 0.0f64
+    }
+    let dx: f64 = x + p.xo
+    let dz: f64 = z + p.zo
+    let fx: f64 = std.f64.floor(dx)
+    let fz: f64 = std.f64.floor(dz)
+    let xi0: u64 = (fx.to_i64() & 255i64).to_u64()
+    let zi0: u64 = (fz.to_i64() & 255i64).to_u64()
+    let xi1: u64 = (xi0 + 1u64) & 255u64
+    let zi1: u64 = (zi0 + 1u64) & 255u64
+    let rx: f64 = dx - fx
+    let rz: f64 = dz - fz
+    let u: f64 = fade_f64(rx)
+    let w: f64 = fade_f64(rz)
+
+    let a: u64 = p.perm[xi0].to_u64()
+    let b: u64 = p.perm[xi1].to_u64()
+    let aa: u8 = p.perm[(a + zi0) & 255u64]
+    let ab: u8 = p.perm[(a + zi1) & 255u64]
+    let ba: u8 = p.perm[(b + zi0) & 255u64]
+    let bb: u8 = p.perm[(b + zi1) & 255u64]
+
+    let x0: f64 = math.lerp_f64(grad_dot2(aa, rx, rz), grad_dot2(ba, rx - 1.0f64, rz), u)
+    let x1: f64 = math.lerp_f64(grad_dot2(ab, rx, rz - 1.0f64), grad_dot2(bb, rx - 1.0f64, rz - 1.0f64), u)
+    math.lerp_f64(x0, x1, w)
+}
+
+/// Samples 3D improved Perlin noise at `(x, y, z)` in `[-1.0, 1.0]`.
+/// Returns `0.0` for non-finite coordinates.
+pub fn PerlinNoise.sample3(p: PerlinNoise, x: f64, y: f64, z: f64) -> f64 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return 0.0f64
+    }
+    let dx: f64 = x + p.xo
+    let dy: f64 = y + p.yo
+    let dz: f64 = z + p.zo
+    let fx: f64 = std.f64.floor(dx)
+    let fy: f64 = std.f64.floor(dy)
+    let fz: f64 = std.f64.floor(dz)
+    let xi0: u64 = (fx.to_i64() & 255i64).to_u64()
+    let yi0: u64 = (fy.to_i64() & 255i64).to_u64()
+    let zi0: u64 = (fz.to_i64() & 255i64).to_u64()
+    let xi1: u64 = (xi0 + 1u64) & 255u64
+    let yi1: u64 = (yi0 + 1u64) & 255u64
+    let zi1: u64 = (zi0 + 1u64) & 255u64
+    let rx: f64 = dx - fx
+    let ry: f64 = dy - fy
+    let rz: f64 = dz - fz
+    let u: f64 = fade_f64(rx)
+    let v: f64 = fade_f64(ry)
+    let w: f64 = fade_f64(rz)
+
+    let a: u64 = p.perm[xi0].to_u64()
+    let b: u64 = p.perm[xi1].to_u64()
+    let aa: u64 = p.perm[(a + yi0) & 255u64].to_u64()
+    let ab: u64 = p.perm[(a + yi1) & 255u64].to_u64()
+    let ba: u64 = p.perm[(b + yi0) & 255u64].to_u64()
+    let bb: u64 = p.perm[(b + yi1) & 255u64].to_u64()
+
+    let g000: f64 = grad_dot3(p.perm[(aa + zi0) & 255u64], rx, ry, rz)
+    let g100: f64 = grad_dot3(p.perm[(ba + zi0) & 255u64], rx - 1.0f64, ry, rz)
+    let g010: f64 = grad_dot3(p.perm[(ab + zi0) & 255u64], rx, ry - 1.0f64, rz)
+    let g110: f64 = grad_dot3(p.perm[(bb + zi0) & 255u64], rx - 1.0f64, ry - 1.0f64, rz)
+    let g001: f64 = grad_dot3(p.perm[(aa + zi1) & 255u64], rx, ry, rz - 1.0f64)
+    let g101: f64 = grad_dot3(p.perm[(ba + zi1) & 255u64], rx - 1.0f64, ry, rz - 1.0f64)
+    let g011: f64 = grad_dot3(p.perm[(ab + zi1) & 255u64], rx, ry - 1.0f64, rz - 1.0f64)
+    let g111: f64 = grad_dot3(p.perm[(bb + zi1) & 255u64], rx - 1.0f64, ry - 1.0f64, rz - 1.0f64)
+
+    let l00: f64 = math.lerp_f64(g000, g100, u)
+    let l10: f64 = math.lerp_f64(g010, g110, u)
+    let l01: f64 = math.lerp_f64(g001, g101, u)
+    let l11: f64 = math.lerp_f64(g011, g111, u)
+    let l0: f64 = math.lerp_f64(l00, l10, v)
+    let l1: f64 = math.lerp_f64(l01, l11, v)
+    math.lerp_f64(l0, l1, w)
+}
+
+/// 2D Simplex gradient noise with a 256-entry permutation table and origin offsets.
+pub struct Simplex2D {
+    /// Shuffled 256-entry permutation table.
+    pub perm: [u8; 256]
+    /// Random X origin offset in `[0, 256)`.
+    pub xo: f64
+    /// Random Z origin offset in `[0, 256)`.
+    pub zo: f64
+}
+
+/// Constructs a `Simplex2D` generator seeded from `rng`.
+pub fn Simplex2D.new(mut rng: Xoroshiro128pp) -> Simplex2D {
+    let xo: f64 = rng.next_f64() * 256.0f64
+    let zo: f64 = rng.next_f64() * 256.0f64
+    let perm: [u8; 256] = build_perm(mut rng)
+    Simplex2D { perm: perm, xo: xo, zo: zo }
+}
+
+/// Constructs a `Simplex2D` generator directly from a 64-bit `seed`.
+pub fn Simplex2D.from_seed(seed: u64) -> Simplex2D {
+    let rng: Xoroshiro128pp = Xoroshiro128pp.from_seed(seed)
+    Simplex2D.new(mut rng)
+}
+
+/// Samples 2D Simplex noise at `(x, z)` clamped to `[-1.0, 1.0]`.
+/// Returns `0.0` for non-finite coordinates.
+pub fn Simplex2D.sample2(s: Simplex2D, x: f64, z: f64) -> f64 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(z) {
+        return 0.0f64
+    }
+    let px: f64 = x + s.xo
+    let pz: f64 = z + s.zo
+    let skew: f64 = (px + pz) * SIMPLEX_F2
+    let fi: f64 = std.f64.floor(px + skew)
+    let fj: f64 = std.f64.floor(pz + skew)
+    let i: i64 = fi.to_i64()
+    let j: i64 = fj.to_i64()
+    let unskew: f64 = (fi + fj) * SIMPLEX_G2
+    let x0: f64 = px - (fi - unskew)
+    let z0: f64 = pz - (fj - unskew)
+
+    let i1: u64 = if x0 > z0 { 1u64 } else { 0u64 }
+    let j1: u64 = if x0 > z0 { 0u64 } else { 1u64 }
+    let x1: f64 = x0 - i1.to_f64() + SIMPLEX_G2
+    let z1: f64 = z0 - j1.to_f64() + SIMPLEX_G2
+    let x2: f64 = x0 - 1.0f64 + 2.0f64 * SIMPLEX_G2
+    let z2: f64 = z0 - 1.0f64 + 2.0f64 * SIMPLEX_G2
+
+    let ii: u64 = (i & 255i64).to_u64()
+    let jj: u64 = (j & 255i64).to_u64()
+
+    let t0: f64 = 0.5f64 - x0 * x0 - z0 * z0
+    let n0: f64 = if t0 <= 0.0f64 {
+        0.0f64
+    } else {
+        let g0: u8 = s.perm[(ii + s.perm[jj].to_u64()) & 255u64]
+        let t02: f64 = t0 * t0
+        t02 * t02 * grad_simplex2(g0, x0, z0)
+    }
+
+    let t1: f64 = 0.5f64 - x1 * x1 - z1 * z1
+    let n1: f64 = if t1 <= 0.0f64 {
+        0.0f64
+    } else {
+        let g1: u8 = s.perm[(ii + i1 + s.perm[(jj + j1) & 255u64].to_u64()) & 255u64]
+        let t12: f64 = t1 * t1
+        t12 * t12 * grad_simplex2(g1, x1, z1)
+    }
+
+    let t2: f64 = 0.5f64 - x2 * x2 - z2 * z2
+    let n2: f64 = if t2 <= 0.0f64 {
+        0.0f64
+    } else {
+        let g2: u8 = s.perm[(ii + 1u64 + s.perm[(jj + 1u64) & 255u64].to_u64()) & 255u64]
+        let t22: f64 = t2 * t2
+        t22 * t22 * grad_simplex2(g2, x2, z2)
+    }
+
+    math.clamp_f64(70.0f64 * (n0 + n1 + n2), -1.0f64, 1.0f64)
+}
+
+@overflow(wrap)
+priv fn worley_cell_hash(seed: u64, cx: i64, cz: i64) -> u64 {
+    let h0: u64 = mix_stafford_13((seed ^ cx.to_u64()) + SILVER_RATIO_64)
+    mix_stafford_13((h0 ^ cz.to_u64()) + GOLDEN_RATIO_64)
+}
+
+/// 2D Worley (cellular/Voronoi) distance field returning nearest distance `F1` and ridge `F2 - F1`.
+@derive(Copy)
+pub struct Worley2D {
+    /// Deterministic seed controlling per-cell feature point placement.
+    pub seed: u64
+    /// Feature point jitter in `[0.0, 1.0]` (`0.0` is a regular grid, `1.0` is full cell jitter).
+    pub jitter: f64
+}
+
+/// Constructs a `Worley2D` field with full jitter (`1.0`).
+pub fn Worley2D.new(seed: u64) -> Worley2D {
+    Worley2D { seed: seed, jitter: 1.0f64 }
+}
+
+/// Constructs a `Worley2D` field with `jitter` clamped to `[0.0, 1.0]`.
+pub fn Worley2D.with_jitter(seed: u64, jitter: f64) -> Worley2D {
+    Worley2D { seed: seed, jitter: math.clamp_f64(jitter, 0.0f64, 1.0f64) }
+}
+
+/// Samples `(F1, F2 - F1)` Euclidean cellular distances at `(x, z)`.
+/// `F1` lies in `[0, sqrt(2)]` and `F2 - F1` lies in `[0, sqrt(2.5)]`.
+/// Returns `(0.0, 0.0)` for non-finite coordinates.
+@overflow(wrap)
+pub fn Worley2D.sample2(w: Worley2D, x: f64, z: f64) -> (f64, f64) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(z) {
+        return (0.0f64, 0.0f64)
+    }
+    let fx: f64 = std.f64.floor(x)
+    let fz: f64 = std.f64.floor(z)
+    let cx: i64 = fx.to_i64()
+    let cz: i64 = fz.to_i64()
+    let lx: f64 = x - fx
+    let lz: f64 = z - fz
+    let pad: f64 = 0.5f64 - 0.5f64 * w.jitter
+
+    let min1: f64 = 1.0e9f64
+    let min2: f64 = 1.0e9f64
+    let dz: i64 = -1i64
+    while dz <= 1i64 {
+        let dx: i64 = -1i64
+        while dx <= 1i64 {
+            let h: u64 = worley_cell_hash(w.seed, cx + dx, cz + dz)
+            let ox: f64 = (h & 0xFFFFFFFFu64).to_f64() * WORLEY_UNIT
+            let oz: f64 = (h >> 32u64).to_f64() * WORLEY_UNIT
+            let px: f64 = dx.to_f64() + pad + ox * w.jitter
+            let pz: f64 = dz.to_f64() + pad + oz * w.jitter
+            let vx: f64 = px - lx
+            let vz: f64 = pz - lz
+            let d2: f64 = vx * vx + vz * vz
+            if d2 < min1 {
+                min2 = min1
+                min1 = d2
+            } else if d2 < min2 {
+                min2 = d2
+            }
+            dx += 1i64
+        }
+        dz += 1i64
+    }
+    let f1: f64 = std.f64.sqrt(min1)
+    let f2: f64 = std.f64.sqrt(min2)
+    (f1, f2 - f1)
+}
+
+/// Samples the nearest-feature distance `F1` at `(x, z)` in `[0, sqrt(2)]`.
+pub fn Worley2D.sample_f1(w: Worley2D, x: f64, z: f64) -> f64 {
+    let (f1, _): (f64, f64) = w.sample2(x, z)
+    f1
+}
+
+/// Samples the cell-border ridge distance `F2 - F1` at `(x, z)` (zero on Voronoi edges).
+pub fn Worley2D.sample_edge(w: Worley2D, x: f64, z: f64) -> f64 {
+    let (_, edge): (f64, f64) = w.sample2(x, z)
+    edge
+}
+
+/// Multi-octave Perlin noise supporting up to 16 weighted octaves.
+pub struct OctaveNoise {
+    /// Exponent of the lowest-frequency octave (e.g. `-7` gives frequency `lacunarity^-7`).
+    pub first_octave: i32
+    /// Per-octave weights (only indices `< count` are active).
+    pub amplitudes: [f64; 16]
+    /// Frequency multiplier between successive octaves (defaults to `2.0`).
+    pub lacunarity: f64
+    /// Amplitude decay multiplier between successive octaves (defaults to `0.5`).
+    pub persistence: f64
+    /// Number of active octaves in `0..=MAX_OCTAVES`.
+    pub count: u64
+    /// Starting frequency `lacunarity^first_octave`.
+    pub lowest_freq_input_factor: f64
+    /// Normalization factor applied to the lowest-frequency octave.
+    pub lowest_freq_value_factor: f64
+    /// Strict upper bound on `|sample2|` and `|sample3|`.
+    pub max_value: f64
+    /// Individual per-octave `PerlinNoise` samplers (heap-allocated once on construction).
+    pub octaves: Vec<PerlinNoise>
+}
+
+/// Constructs an `OctaveNoise` with custom `lacunarity` and `persistence`.
+/// Excess amplitudes beyond `MAX_OCTAVES` are ignored; invalid `lacunarity` or
+/// `persistence` fall back to `2.0` and `0.5` respectively.
+pub fn OctaveNoise.with_params(
+    mut rng: Xoroshiro128pp,
+    first_octave: i32,
+    amplitudes: [f64],
+    lacunarity: f64,
+    persistence: f64,
+) -> OctaveNoise {
+    let count: u64 = if amplitudes.len() > MAX_OCTAVES { MAX_OCTAVES } else { amplitudes.len() }
+    let lac: f64 = if lacunarity > 0.0f64 && std.f64.is_finite(lacunarity) { lacunarity } else { 2.0f64 }
+    let pers: f64 = if persistence > 0.0f64 && std.f64.is_finite(persistence) { persistence } else { 0.5f64 }
+    let amps: [f64; 16] = [0.0f64; 16]
+    let octaves: Vec<PerlinNoise> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let a: f64 = amplitudes[i]
+        amps[i] = if std.f64.is_finite(a) { a } else { 0.0f64 }
+        octaves.push(PerlinNoise.new(mut rng))
+        i += 1u64
+    }
+    let input_factor: f64 = pow_int_f64(lac, first_octave)
+    let value_factor: f64 = 0.0f64
+    let max_val: f64 = 0.0f64
+    if count > 0u64 {
+        let geom_sum: f64 = 0.0f64
+        let p: f64 = 1.0f64
+        let k: u64 = 0u64
+        while k < count {
+            geom_sum += p
+            p *= pers
+            k += 1u64
+        }
+        if geom_sum > 0.0f64 && std.f64.is_finite(geom_sum) {
+            value_factor = 1.0f64 / geom_sum
+        }
+        let vf: f64 = value_factor
+        let m: u64 = 0u64
+        while m < count {
+            max_val += std.f64.abs(amps[m]) * vf
+            vf *= pers
+            m += 1u64
+        }
+    }
+    OctaveNoise {
+        first_octave: first_octave,
+        amplitudes: amps,
+        lacunarity: lac,
+        persistence: pers,
+        count: count,
+        lowest_freq_input_factor: input_factor,
+        lowest_freq_value_factor: value_factor,
+        max_value: max_val,
+        octaves: octaves,
+    }
+}
+
+/// Constructs an `OctaveNoise` using standard Minecraft parameters (`lacunarity = 2.0`, `persistence = 0.5`).
+pub fn OctaveNoise.new(mut rng: Xoroshiro128pp, first_octave: i32, amplitudes: [f64]) -> OctaveNoise {
+    OctaveNoise.with_params(mut rng, first_octave, amplitudes, 2.0f64, 0.5f64)
+}
+
+/// Constructs an `OctaveNoise` directly from a 64-bit `seed`.
+pub fn OctaveNoise.from_seed(seed: u64, first_octave: i32, amplitudes: [f64]) -> OctaveNoise {
+    let rng: Xoroshiro128pp = Xoroshiro128pp.from_seed(seed)
+    OctaveNoise.new(mut rng, first_octave, amplitudes)
+}
+
+/// Samples 2D multi-octave Perlin noise at `(x, z)` in `[-max_value, max_value]`.
+/// Returns `0.0` for non-finite coordinates.
+pub fn OctaveNoise.sample2(o: OctaveNoise, x: f64, z: f64) -> f64 {
+    if o.count == 0u64 || !std.f64.is_finite(x) || !std.f64.is_finite(z) {
+        return 0.0f64
+    }
+    let total: f64 = 0.0f64
+    let freq: f64 = o.lowest_freq_input_factor
+    let amp: f64 = o.lowest_freq_value_factor
+    let i: u64 = 0u64
+    while i < o.count {
+        let w: f64 = o.amplitudes[i]
+        if w != 0.0f64 {
+            let sx: f64 = wrap_noise_coord(x * freq)
+            let sz: f64 = wrap_noise_coord(z * freq)
+            total += w * o.octaves[i].sample2(sx, sz) * amp
+        }
+        freq *= o.lacunarity
+        amp *= o.persistence
+        i += 1u64
+    }
+    total
+}
+
+/// Samples 3D multi-octave Perlin noise at `(x, y, z)` in `[-max_value, max_value]`.
+/// Returns `0.0` for non-finite coordinates.
+pub fn OctaveNoise.sample3(o: OctaveNoise, x: f64, y: f64, z: f64) -> f64 {
+    if o.count == 0u64 || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return 0.0f64
+    }
+    let total: f64 = 0.0f64
+    let freq: f64 = o.lowest_freq_input_factor
+    let amp: f64 = o.lowest_freq_value_factor
+    let i: u64 = 0u64
+    while i < o.count {
+        let w: f64 = o.amplitudes[i]
+        if w != 0.0f64 {
+            let sx: f64 = wrap_noise_coord(x * freq)
+            let sy: f64 = wrap_noise_coord(y * freq)
+            let sz: f64 = wrap_noise_coord(z * freq)
+            total += w * o.octaves[i].sample3(sx, sy, sz) * amp
+        }
+        freq *= o.lacunarity
+        amp *= o.persistence
+        i += 1u64
+    }
+    total
+}
+
+/// Double-Perlin noise blending two independent `OctaveNoise` fields scaled by
+/// `NORMAL_NOISE_FACTOR` (`1.0181268882175227`), matching Minecraft's `NormalNoise`.
+pub struct NormalNoise {
+    /// Output normalization factor derived from the active octave span.
+    pub value_factor: f64
+    /// Strict upper bound on `|sample2|` and `|sample3|`.
+    pub max_value: f64
+    /// Primary octave noise sampler.
+    pub first: OctaveNoise
+    /// Secondary frequency-shifted octave noise sampler.
+    pub second: OctaveNoise
+}
+
+/// Constructs a `NormalNoise` seeded from `rng`.
+pub fn NormalNoise.new(mut rng: Xoroshiro128pp, first_octave: i32, amplitudes: [f64]) -> NormalNoise {
+    let first: OctaveNoise = OctaveNoise.new(mut rng, first_octave, amplitudes)
+    let second: OctaveNoise = OctaveNoise.new(mut rng, first_octave, amplitudes)
+    let has_any: bool = false
+    let min_idx: u64 = 0u64
+    let max_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < first.count {
+        if first.amplitudes[i] != 0.0f64 {
+            if !has_any {
+                min_idx = i
+                has_any = true
+            }
+            max_idx = i
+        }
+        i += 1u64
+    }
+    let vf: f64 = if has_any {
+        let span: f64 = (max_idx - min_idx).to_f64()
+        let expected_dev: f64 = 0.1f64 * (1.0f64 + 1.0f64 / (span + 1.0f64))
+        (1.0f64 / 6.0f64) / expected_dev
+    } else {
+        0.0f64
+    }
+    let max_val: f64 = (first.max_value + second.max_value) * vf
+    NormalNoise {
+        value_factor: vf,
+        max_value: max_val,
+        first: first,
+        second: second,
+    }
+}
+
+/// Constructs a `NormalNoise` directly from a 64-bit `seed`.
+pub fn NormalNoise.from_seed(seed: u64, first_octave: i32, amplitudes: [f64]) -> NormalNoise {
+    let rng: Xoroshiro128pp = Xoroshiro128pp.from_seed(seed)
+    NormalNoise.new(mut rng, first_octave, amplitudes)
+}
+
+/// Samples 2D double-Perlin `NormalNoise` at `(x, z)` in `[-max_value, max_value]`.
+pub fn NormalNoise.sample2(n: NormalNoise, x: f64, z: f64) -> f64 {
+    if n.value_factor == 0.0f64 {
+        return 0.0f64
+    }
+    let sx: f64 = x * NORMAL_NOISE_FACTOR
+    let sz: f64 = z * NORMAL_NOISE_FACTOR
+    (n.first.sample2(x, z) + n.second.sample2(sx, sz)) * n.value_factor
+}
+
+/// Samples 3D double-Perlin `NormalNoise` at `(x, y, z)` in `[-max_value, max_value]`.
+pub fn NormalNoise.sample3(n: NormalNoise, x: f64, y: f64, z: f64) -> f64 {
+    if n.value_factor == 0.0f64 {
+        return 0.0f64
+    }
+    let sx: f64 = x * NORMAL_NOISE_FACTOR
+    let sy: f64 = y * NORMAL_NOISE_FACTOR
+    let sz: f64 = z * NORMAL_NOISE_FACTOR
+    (n.first.sample3(x, y, z) + n.second.sample3(sx, sy, sz)) * n.value_factor
+}

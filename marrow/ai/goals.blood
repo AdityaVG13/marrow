@@ -1,0 +1,180 @@
+namespace ai
+
+/// Maximum number of goal slots evaluated by `update_goals` and `GoalRunner`.
+pub const MAX_GOALS: u64 = 16u64
+
+/// Mutex flag reserving locomotion / movement control.
+pub const GOAL_MOVE: u8 = 1u8
+/// Mutex flag reserving head / look orientation control.
+pub const GOAL_LOOK: u8 = 2u8
+/// Mutex flag reserving jump control.
+pub const GOAL_JUMP: u8 = 4u8
+/// Mutex flag reserving target-selection control.
+pub const GOAL_TARGET: u8 = 8u8
+
+/// Single AI behavior slot tracked by `update_goals` and `GoalRunner`.
+///
+/// Lower numeric `priority` indicates higher precedence (`0` is highest, `255` is lowest),
+/// matching Minecraft's `GoalSelector`.
+@derive(Copy, Eq)
+pub struct GoalSlot {
+    /// Caller-assigned goal identifier.
+    pub id: u16
+    /// Execution priority (`0` = highest precedence, `255` = lowest).
+    pub priority: u8
+    /// Bitmask of `GOAL_*` mutex flags exclusively claimed while active.
+    pub mutex_mask: u8
+    /// `true` while the goal is currently running.
+    pub active: bool
+    /// Remaining ticks before an inactive goal may start (`0` = ready).
+    pub cooldown: u16
+}
+
+/// Constructs an inactive `GoalSlot` with zero cooldown.
+pub fn goal_slot(id: u16, priority: u8, mutex_mask: u8) -> GoalSlot {
+    GoalSlot {
+        id: id
+        priority: priority
+        mutex_mask: mutex_mask
+        active: false
+        cooldown: 0u16
+    }
+}
+
+/// Fixed-capacity, zero-allocation container for up to 16 prioritized AI goals.
+@derive(Eq)
+pub struct GoalRunner {
+    /// Inline array of goal slots (`0..count` are active entries).
+    pub slots: [GoalSlot; 16]
+    /// Number of registered goal slots (`0..=16`).
+    pub count: u8
+}
+
+/// Returns an empty `GoalRunner`.
+pub fn GoalRunner.new() -> GoalRunner {
+    let empty: GoalSlot = goal_slot(0u16, 255u8, 0u8)
+    GoalRunner { slots: [empty; 16], count: 0u8 }
+}
+
+/// Appends `slot` to `r` and returns its slot index (`0..15`), or `.None` when full.
+pub fn GoalRunner.add(mut r: GoalRunner, slot: GoalSlot) -> Option<u8> {
+    let idx: u8 = r.count
+    if idx.to_u64() >= MAX_GOALS {
+        return .None
+    }
+    r.slots[idx.to_u64()] = slot
+    r.count = idx + 1u8
+    .Some(idx)
+}
+
+/// Advances all registered goals in `r` via `update_goals` and returns the active bitmask.
+pub fn GoalRunner.update(mut r: GoalRunner, can_start_mask: u16, can_continue_mask: u16) -> u16 {
+    let n: u64 = r.count.to_u64()
+    update_goals_n(mut r.slots, n, can_start_mask, can_continue_mask)
+}
+
+/// Updates up to 16 prioritized AI goal slots in place and returns the resulting active bitmask.
+///
+/// Bit `i` of `can_start_mask` / `can_continue_mask` corresponds to `slots[i]`.
+/// 1. Active goals whose `can_continue_mask` bit is cleared are stopped.
+/// 2. Inactive goals with `cooldown > 0` decrement their cooldown by `1` and cannot start this tick.
+/// 3. Remaining eligible inactive goals are evaluated in ascending `priority` order (tie-break by
+///    ascending slot index). A candidate starts only when every conflicting active goal (sharing a
+///    `mutex_mask` bit) has strictly lower precedence (`other.priority > candidate.priority`),
+///    interrupting all such conflicting goals atomically.
+///
+/// Strictly zero heap allocation.
+pub fn update_goals(mut slots: [GoalSlot], can_start_mask: u16, can_continue_mask: u16) -> u16 {
+    update_goals_n(mut slots, slots.len(), can_start_mask, can_continue_mask)
+}
+
+priv fn update_goals_n(mut slots: [GoalSlot], count: u64, can_start_mask: u16, can_continue_mask: u16) -> u16 {
+    let limit: u64 = if count < slots.len() { count } else { slots.len() }
+    let n: u64 = if limit > MAX_GOALS { MAX_GOALS } else { limit }
+    if n == 0u64 {
+        return 0u16
+    }
+
+    let cooling_mask: u16 = 0u16
+    let order: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < n {
+        let bit: u16 = 1u16 << i.to_u16()
+        if slots[i].active {
+            if (can_continue_mask & bit) == 0u16 {
+                slots[i].active = false
+            }
+        } else if slots[i].cooldown > 0u16 {
+            cooling_mask = cooling_mask | bit
+            slots[i].cooldown -= 1u16
+        }
+        order[i] = i.to_u8()
+        i += 1u64
+    }
+
+    // Stable insertion sort by ascending priority (tie-break by ascending slot index).
+    let a: u64 = 1u64
+    while a < n {
+        let key_idx: u8 = order[a]
+        let key_prio: u8 = slots[key_idx.to_u64()].priority
+        let b: u64 = a
+        while b > 0u64 {
+            let prev_idx: u8 = order[b - 1u64]
+            let prev_prio: u8 = slots[prev_idx.to_u64()].priority
+            if prev_prio > key_prio {
+                order[b] = prev_idx
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+        order[b] = key_idx
+        a += 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < n {
+        let ci: u64 = order[k].to_u64()
+        let bit: u16 = 1u16 << ci.to_u16()
+        if !slots[ci].active && (cooling_mask & bit) == 0u16 && (can_start_mask & bit) != 0u16 {
+            let c_prio: u8 = slots[ci].priority
+            let c_mask: u8 = slots[ci].mutex_mask
+            let blocked: bool = false
+            if c_mask != 0u8 {
+                let j: u64 = 0u64
+                while j < n {
+                    if slots[j].active && (slots[j].mutex_mask & c_mask) != 0u8 {
+                        if slots[j].priority <= c_prio {
+                            blocked = true
+                            break
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+            if !blocked {
+                if c_mask != 0u8 {
+                    let j: u64 = 0u64
+                    while j < n {
+                        if slots[j].active && (slots[j].mutex_mask & c_mask) != 0u8 {
+                            slots[j].active = false
+                        }
+                        j += 1u64
+                    }
+                }
+                slots[ci].active = true
+            }
+        }
+        k += 1u64
+    }
+
+    let active_mask: u16 = 0u16
+    let m: u64 = 0u64
+    while m < n {
+        if slots[m].active {
+            active_mask = active_mask | (1u16 << m.to_u16())
+        }
+        m += 1u64
+    }
+    active_mask
+}

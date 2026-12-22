@@ -1,0 +1,345 @@
+namespace ai
+
+/// Null sentinel handle (`gen == 0`). Never refers to a live entity.
+pub const ENTITY_NULL: EntityId = EntityId { bits: 0u64 }
+
+/// Dirty-flag bit set when an entity's position changes.
+pub const DIRTY_POS: u8 = 1u8
+/// Dirty-flag bit set when an entity's velocity changes.
+pub const DIRTY_VEL: u8 = 2u8
+/// Dirty-flag bit set when an entity's health changes.
+pub const DIRTY_HP: u8 = 4u8
+/// Dirty-flag bitmask covering all tracked fields (set on spawn).
+pub const DIRTY_ALL: u8 = 0xFFu8
+
+priv const MAX_ENTITY_SLOTS: u64 = 0xFFFF_FFFFu64
+
+/// Generational 64-bit entity handle packed as `index: 32 | (gen: 32 << 32)`.
+///
+/// A handle with `gen == 0` is always the null handle (`ENTITY_NULL`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct EntityId {
+    /// Packed `index` in bits `0..31` and `gen` in bits `32..63`.
+    pub bits: u64
+}
+
+/// Returns the null `EntityId` (`bits == 0`).
+pub fn EntityId.null() -> EntityId {
+    ENTITY_NULL
+}
+
+/// Packs a slot `index` and non-zero generation `gen` into an `EntityId`.
+/// Returns `ENTITY_NULL` when `gen == 0`.
+pub fn EntityId.from_parts(index: u32, gen: u32) -> EntityId {
+    if gen == 0u32 {
+        return ENTITY_NULL
+    }
+    EntityId { bits: index.to_u64() | (gen.to_u64() << 32u64) }
+}
+
+/// Extracts the zero-based slot index (low 32 bits) from `id`.
+pub fn EntityId.index(id: EntityId) -> u32 {
+    (id.bits & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Extracts the generation counter (high 32 bits) from `id`.
+pub fn EntityId.gen(id: EntityId) -> u32 {
+    (id.bits >> 32u64).to_u32()
+}
+
+/// Returns `true` when `id` is the null sentinel (`gen == 0`).
+pub fn EntityId.is_null(id: EntityId) -> bool {
+    EntityId.gen(id) == 0u32
+}
+
+@overflow(wrap)
+priv fn next_gen(cur: u32) -> u32 {
+    let n: u32 = cur + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn non_neg_f32(v: f32) -> f32 {
+    if v > 0.0f32 && std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+/// Contiguous Structure-of-Arrays (SoA) entity pool with generational slot reuse.
+///
+/// Each entity is anchored at feet-center `(px, py, pz)` with axis-aligned bounds
+/// `[px - half_w, px + half_w] x [py, py + height] x [pz - half_w, pz + half_w]`.
+pub struct EntityWorld {
+    /// Current generation counter per slot (always `>= 1` once allocated).
+    pub gen: Vec<u32>
+    /// Liveness byte per slot (`1` = alive, `0` = despawned/free).
+    pub alive: Vec<u8>
+    /// Entity definition / archetype ID per slot.
+    pub def_id: Vec<u32>
+    /// Dimension identifier per slot (matches `HostFrame.dimension_id`).
+    pub dim: Vec<i32>
+    /// World feet-center X coordinate per slot.
+    pub px: Vec<f64>
+    /// World feet Y coordinate per slot.
+    pub py: Vec<f64>
+    /// World feet-center Z coordinate per slot.
+    pub pz: Vec<f64>
+    /// Velocity X component (blocks per tick) per slot.
+    pub vx: Vec<f32>
+    /// Velocity Y component (blocks per tick) per slot.
+    pub vy: Vec<f32>
+    /// Velocity Z component (blocks per tick) per slot.
+    pub vz: Vec<f32>
+    /// Facing yaw angle (degrees or radians, caller-defined) per slot.
+    pub yaw: Vec<f32>
+    /// Facing pitch angle (degrees or radians, caller-defined) per slot.
+    pub pitch: Vec<f32>
+    /// Horizontal bounding-box half-width per slot (non-negative).
+    pub half_w: Vec<f32>
+    /// Vertical bounding-box height per slot (non-negative).
+    pub height: Vec<f32>
+    /// Current health per slot, clamped to `[0, max_hp]`.
+    pub hp: Vec<f32>
+    /// Maximum health per slot (non-negative).
+    pub max_hp: Vec<f32>
+    /// Caller-defined 32-bit state bitmask per slot.
+    pub flags: Vec<u32>
+    /// Dirty-field bitmask (`DIRTY_*`) per slot, cleared via `clear_dirty`.
+    pub dirty: Vec<u8>
+    /// LIFO stack of despawned slot indices available for immediate reuse.
+    pub free_list: Vec<u32>
+    /// Cached count of currently alive entities.
+    pub live_count: u32
+}
+
+/// Allocates an empty `EntityWorld` with capacity pre-reserved for `cap` entities.
+pub fn EntityWorld.new(cap: u64) -> EntityWorld {
+    EntityWorld {
+        gen: Vec.with_capacity<u32>(cap)
+        alive: Vec.with_capacity<u8>(cap)
+        def_id: Vec.with_capacity<u32>(cap)
+        dim: Vec.with_capacity<i32>(cap)
+        px: Vec.with_capacity<f64>(cap)
+        py: Vec.with_capacity<f64>(cap)
+        pz: Vec.with_capacity<f64>(cap)
+        vx: Vec.with_capacity<f32>(cap)
+        vy: Vec.with_capacity<f32>(cap)
+        vz: Vec.with_capacity<f32>(cap)
+        yaw: Vec.with_capacity<f32>(cap)
+        pitch: Vec.with_capacity<f32>(cap)
+        half_w: Vec.with_capacity<f32>(cap)
+        height: Vec.with_capacity<f32>(cap)
+        hp: Vec.with_capacity<f32>(cap)
+        max_hp: Vec.with_capacity<f32>(cap)
+        flags: Vec.with_capacity<u32>(cap)
+        dirty: Vec.with_capacity<u8>(cap)
+        free_list: Vec.new<u32>()
+        live_count: 0u32
+    }
+}
+
+/// Spawns a new entity into `w`, reusing a freed slot when available, and returns its handle.
+///
+/// Negative or non-finite `half_w`, `height`, and `max_hp` are clamped to `0.0`.
+/// Returns `ENTITY_NULL` only if the `u32` slot table is completely exhausted.
+pub fn EntityWorld.spawn(
+    mut w: EntityWorld,
+    def_id: u32,
+    dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    half_w: f32,
+    height: f32,
+    max_hp: f32,
+) -> EntityId {
+    let hw: f32 = non_neg_f32(half_w)
+    let ht: f32 = non_neg_f32(height)
+    let mhp: f32 = non_neg_f32(max_hp)
+
+    let reused: Option<u32> = try {
+        .Some(w.free_list.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+
+    match reused {
+        .Some(idx) => {
+            let i: u64 = idx.to_u64()
+            let g: u32 = if w.gen[i] == 0u32 { 1u32 } else { w.gen[i] }
+            w.gen[i] = g
+            w.alive[i] = 1u8
+            w.def_id[i] = def_id
+            w.dim[i] = dim
+            w.px[i] = px
+            w.py[i] = py
+            w.pz[i] = pz
+            w.vx[i] = 0.0f32
+            w.vy[i] = 0.0f32
+            w.vz[i] = 0.0f32
+            w.yaw[i] = 0.0f32
+            w.pitch[i] = 0.0f32
+            w.half_w[i] = hw
+            w.height[i] = ht
+            w.hp[i] = mhp
+            w.max_hp[i] = mhp
+            w.flags[i] = 0u32
+            w.dirty[i] = DIRTY_ALL
+            w.live_count += 1u32
+            EntityId.from_parts(idx, g)
+        }
+        .None => {
+            let len: u64 = w.gen.len()
+            if len >= MAX_ENTITY_SLOTS {
+                return ENTITY_NULL
+            }
+            let idx: u32 = len.to_u32()
+            w.gen.push(1u32)
+            w.alive.push(1u8)
+            w.def_id.push(def_id)
+            w.dim.push(dim)
+            w.px.push(px)
+            w.py.push(py)
+            w.pz.push(pz)
+            w.vx.push(0.0f32)
+            w.vy.push(0.0f32)
+            w.vz.push(0.0f32)
+            w.yaw.push(0.0f32)
+            w.pitch.push(0.0f32)
+            w.half_w.push(hw)
+            w.height.push(ht)
+            w.hp.push(mhp)
+            w.max_hp.push(mhp)
+            w.flags.push(0u32)
+            w.dirty.push(DIRTY_ALL)
+            w.live_count += 1u32
+            EntityId.from_parts(idx, 1u32)
+        }
+    }
+}
+
+/// Returns `true` when `id` refers to a currently alive entity in `w`.
+pub fn EntityWorld.is_alive(w: EntityWorld, id: EntityId) -> bool {
+    let g: u32 = EntityId.gen(id)
+    if g == 0u32 {
+        return false
+    }
+    let idx: u64 = EntityId.index(id).to_u64()
+    idx < w.gen.len() && w.alive[idx] != 0u8 && w.gen[idx] == g
+}
+
+/// Returns the dense slot index of `id` when alive, or `.None` for null/stale handles.
+pub fn EntityWorld.index_of(w: EntityWorld, id: EntityId) -> Option<u32> {
+    if EntityWorld.is_alive(w, id) {
+        .Some(EntityId.index(id))
+    } else {
+        .None
+    }
+}
+
+/// Returns the current handle for slot `idx` when that slot is alive, or `.None`.
+pub fn EntityWorld.id_at(w: EntityWorld, idx: u32) -> Option<EntityId> {
+    let i: u64 = idx.to_u64()
+    if i < w.gen.len() && w.alive[i] != 0u8 && w.gen[i] != 0u32 {
+        .Some(EntityId.from_parts(idx, w.gen[i]))
+    } else {
+        .None
+    }
+}
+
+/// Despawns `id`, increments the slot's generation (skipping `0`), and pushes it to `free_list`.
+/// Returns `false` if `id` is null or already dead.
+pub fn EntityWorld.despawn(mut w: EntityWorld, id: EntityId) -> bool {
+    let .Some(idx) = EntityWorld.index_of(w, id) else {
+        return false
+    }
+    let i: u64 = idx.to_u64()
+    w.alive[i] = 0u8
+    w.dirty[i] = 0u8
+    w.gen[i] = next_gen(w.gen[i])
+    w.free_list.push(idx)
+    w.live_count -= 1u32
+    true
+}
+
+/// Returns the number of currently alive entities in `w`.
+pub fn EntityWorld.count(w: EntityWorld) -> u32 {
+    w.live_count
+}
+
+/// Updates the world position of `id` and sets `DIRTY_POS`.
+/// Returns `false` if `id` is not alive.
+pub fn EntityWorld.set_pos(mut w: EntityWorld, id: EntityId, px: f64, py: f64, pz: f64) -> bool {
+    let .Some(idx) = EntityWorld.index_of(w, id) else {
+        return false
+    }
+    let i: u64 = idx.to_u64()
+    w.px[i] = px
+    w.py[i] = py
+    w.pz[i] = pz
+    w.dirty[i] = w.dirty[i] | DIRTY_POS
+    true
+}
+
+/// Updates the velocity of `id` and sets `DIRTY_VEL`.
+/// Returns `false` if `id` is not alive.
+pub fn EntityWorld.set_vel(mut w: EntityWorld, id: EntityId, vx: f32, vy: f32, vz: f32) -> bool {
+    let .Some(idx) = EntityWorld.index_of(w, id) else {
+        return false
+    }
+    let i: u64 = idx.to_u64()
+    w.vx[i] = vx
+    w.vy[i] = vy
+    w.vz[i] = vz
+    w.dirty[i] = w.dirty[i] | DIRTY_VEL
+    true
+}
+
+/// Subtracts positive `amount` from `id`'s health (clamped to `[0, max_hp]`) and marks `DIRTY_HP`
+/// when health changes. Returns the remaining health, or `0.0` if `id` is not alive.
+pub fn EntityWorld.damage(mut w: EntityWorld, id: EntityId, amount: f32) -> f32 {
+    let .Some(idx) = EntityWorld.index_of(w, id) else {
+        return 0.0f32
+    }
+    let i: u64 = idx.to_u64()
+    let cur: f32 = w.hp[i]
+    if !(amount > 0.0f32) {
+        return cur
+    }
+    let raw: f32 = if std.f32.is_finite(amount) { cur - amount } else { 0.0f32 }
+    let next: f32 = math.clamp_f32(raw, 0.0f32, w.max_hp[i])
+    if next != cur {
+        w.hp[i] = next
+        w.dirty[i] = w.dirty[i] | DIRTY_HP
+    }
+    next
+}
+
+/// Adds positive `amount` to `id`'s health (clamped to `[0, max_hp]`) and marks `DIRTY_HP`
+/// when health changes. Returns the resulting health, or `0.0` if `id` is not alive.
+pub fn EntityWorld.heal(mut w: EntityWorld, id: EntityId, amount: f32) -> f32 {
+    let .Some(idx) = EntityWorld.index_of(w, id) else {
+        return 0.0f32
+    }
+    let i: u64 = idx.to_u64()
+    let cur: f32 = w.hp[i]
+    let mhp: f32 = w.max_hp[i]
+    if !(amount > 0.0f32) {
+        return cur
+    }
+    let raw: f32 = if std.f32.is_finite(amount) { cur + amount } else { mhp }
+    let next: f32 = math.clamp_f32(raw, 0.0f32, mhp)
+    if next != cur {
+        w.hp[i] = next
+        w.dirty[i] = w.dirty[i] | DIRTY_HP
+    }
+    next
+}
+
+/// Clears the `dirty` bitmask of every slot in `w` without changing allocation capacity.
+pub fn EntityWorld.clear_dirty(mut w: EntityWorld) {
+    let n: u64 = w.dirty.len()
+    let i: u64 = 0u64
+    while i < n {
+        w.dirty[i] = 0u8
+        i += 1u64
+    }
+}

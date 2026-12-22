@@ -1,0 +1,580 @@
+namespace ai
+
+/// Default spatial hash cell edge length in world blocks.
+pub const DEFAULT_CELL_SIZE: f64 = 8.0f64
+
+priv const MIN_BUCKETS: u64 = 64u64
+priv const CELL_COORD_LIMIT: f64 = 2147483640.0f64
+
+/// Reusable, cell-hashed flat CSR 3D spatial grid for zero-allocation box and sphere queries.
+///
+/// Each live entity with finite coordinates is stored once at its feet-center cell
+/// `(floor(px / cell_size), floor(py / cell_size), floor(pz / cell_size))`. Queries expand
+/// their visited cell range by the cached maximum entity half-width and height, filter exact
+/// `(dim, cx, cy, cz)` keys to eliminate hash-collision duplicates, and test each entity's
+/// full axis-aligned bounding box `[px - half_w, px + half_w] x [py, py + height] x
+/// [pz - half_w, pz + half_w]`. Large queries whose cell span exceeds `entry_count` fall back
+/// to a single linear pass over the packed CSR arrays so queries always stay `O(N)` worst case.
+pub struct SpatialGrid3D {
+    /// Edge length of a single cubic cell in world blocks (strictly positive).
+    pub cell_size: f64
+    /// Precomputed reciprocal `1.0 / cell_size`.
+    pub inv_cell_size: f64
+    /// Power-of-two bucket mask (`num_buckets - 1`).
+    pub bucket_mask: u64
+    /// Number of packed live entries indexed by the last `rebuild`.
+    pub entry_count: u32
+    /// Largest `half_w` among indexed entities (used to expand query cell ranges).
+    pub max_half_w: f64
+    /// Largest `height` among indexed entities (used to expand query cell ranges).
+    pub max_height: f64
+    /// CSR bucket offsets of length `num_buckets + 1`.
+    pub offsets: Vec<u32>
+    /// Reusable per-bucket counts and scatter cursors of length `num_buckets`.
+    pub counts: Vec<u32>
+    /// Scratch bucket index per collected live entity (reused across rebuilds).
+    pub tmp_bucket: Vec<u32>
+    /// Scratch cell X per collected live entity.
+    pub tmp_cx: Vec<i32>
+    /// Scratch cell Y per collected live entity.
+    pub tmp_cy: Vec<i32>
+    /// Scratch cell Z per collected live entity.
+    pub tmp_cz: Vec<i32>
+    /// Scratch `EntityWorld` slot index per collected live entity.
+    pub tmp_slot: Vec<u32>
+    /// Packed `EntityId` per CSR entry.
+    pub ids: Vec<EntityId>
+    /// Packed dimension ID per CSR entry.
+    pub dims: Vec<i32>
+    /// Packed cell X key per CSR entry.
+    pub cx: Vec<i32>
+    /// Packed cell Y key per CSR entry.
+    pub cy: Vec<i32>
+    /// Packed cell Z key per CSR entry.
+    pub cz: Vec<i32>
+    /// Packed feet-center X coordinate per CSR entry.
+    pub px: Vec<f64>
+    /// Packed feet Y coordinate per CSR entry.
+    pub py: Vec<f64>
+    /// Packed feet-center Z coordinate per CSR entry.
+    pub pz: Vec<f64>
+    /// Packed bounding-box half-width per CSR entry.
+    pub half_w: Vec<f64>
+    /// Packed bounding-box height per CSR entry.
+    pub height: Vec<f64>
+}
+
+priv fn cell_coord(v: f64, inv_cell: f64) -> i32 {
+    let scaled: f64 = std.f64.floor(v * inv_cell)
+    let clamped: f64 = math.clamp_f64(scaled, -CELL_COORD_LIMIT, CELL_COORD_LIMIT)
+    clamped.to_i32()
+}
+
+priv fn expand_eps(v: f64) -> f64 {
+    std.f64.abs(v) * 1.0e-12f64 + 1.0e-9f64
+}
+
+@overflow(wrap)
+priv fn hash_cell(dim: i32, cx: i32, cy: i32, cz: i32) -> u64 {
+    let ud: u64 = dim.to_i64().to_u64()
+    let ux: u64 = cx.to_i64().to_u64()
+    let uy: u64 = cy.to_i64().to_u64()
+    let uz: u64 = cz.to_i64().to_u64()
+    let h: u64 = (ux * 0x9E37_79B1_85EB_CA87u64)
+        ^ (uy * 0xC2B2_AE3D_27D4_EB4Fu64)
+        ^ (uz * 0x1656_67B1_9E37_79F9u64)
+        ^ (ud * 0x94D0_49BB_1331_11EBu64)
+    let z: u64 = h + 0x9E37_79B9_7F4A_7C15u64
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+priv fn next_pow2(min_val: u64) -> u64 {
+    let p: u64 = MIN_BUCKETS
+    while p < min_val && p < (1u64 << 28u64) {
+        p = p << 1u64
+    }
+    p
+}
+
+priv fn zero_u32_vec(mut v: Vec<u32>, n: u64) {
+    if v.len() == n {
+        let i: u64 = 0u64
+        while i < n {
+            v[i] = 0u32
+            i += 1u64
+        }
+        return
+    }
+    v.clear()
+    if n > 0u64 {
+        v.reserve(n)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0u32)
+        i += 1u64
+    }
+}
+
+priv fn resize_ids(mut v: Vec<EntityId>, n: u64) {
+    let cur: u64 = v.len()
+    if cur == n {
+        return
+    }
+    if cur < n {
+        v.reserve(n - cur)
+        let i: u64 = cur
+        while i < n {
+            v.push(ENTITY_NULL)
+            i += 1u64
+        }
+    } else {
+        v.clear()
+        let i: u64 = 0u64
+        while i < n {
+            v.push(ENTITY_NULL)
+            i += 1u64
+        }
+    }
+}
+
+priv fn resize_i32(mut v: Vec<i32>, n: u64) {
+    let cur: u64 = v.len()
+    if cur == n {
+        return
+    }
+    if cur < n {
+        v.reserve(n - cur)
+        let i: u64 = cur
+        while i < n {
+            v.push(0i32)
+            i += 1u64
+        }
+    } else {
+        v.clear()
+        let i: u64 = 0u64
+        while i < n {
+            v.push(0i32)
+            i += 1u64
+        }
+    }
+}
+
+priv fn resize_f64(mut v: Vec<f64>, n: u64) {
+    let cur: u64 = v.len()
+    if cur == n {
+        return
+    }
+    if cur < n {
+        v.reserve(n - cur)
+        let i: u64 = cur
+        while i < n {
+            v.push(0.0f64)
+            i += 1u64
+        }
+    } else {
+        v.clear()
+        let i: u64 = 0u64
+        while i < n {
+            v.push(0.0f64)
+            i += 1u64
+        }
+    }
+}
+
+priv fn entry_overlaps_box(
+    g: SpatialGrid3D,
+    idx: u64,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> bool {
+    let ex: f64 = g.px[idx]
+    let ey: f64 = g.py[idx]
+    let ez: f64 = g.pz[idx]
+    let hw: f64 = g.half_w[idx]
+    let ht: f64 = g.height[idx]
+    ex + hw >= min_x
+        && ex - hw <= max_x
+        && ey + ht >= min_y
+        && ey <= max_y
+        && ez + hw >= min_z
+        && ez - hw <= max_z
+}
+
+priv fn entry_intersects_sphere(
+    g: SpatialGrid3D,
+    idx: u64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    r2: f64,
+) -> bool {
+    let ex: f64 = g.px[idx]
+    let ey: f64 = g.py[idx]
+    let ez: f64 = g.pz[idx]
+    let hw: f64 = g.half_w[idx]
+    let ht: f64 = g.height[idx]
+    let qx: f64 = math.clamp_f64(sx, ex - hw, ex + hw)
+    let qy: f64 = math.clamp_f64(sy, ey, ey + ht)
+    let qz: f64 = math.clamp_f64(sz, ez - hw, ez + hw)
+    let dx: f64 = sx - qx
+    let dy: f64 = sy - qy
+    let dz: f64 = sz - qz
+    dx * dx + dy * dy + dz * dz <= r2
+}
+
+priv fn cell_span_exceeds(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, limit: u64) -> bool {
+    let dx: u64 = (x1.to_i64() - x0.to_i64() + 1i64).to_u64()
+    if dx > limit {
+        return true
+    }
+    let dy: u64 = (y1.to_i64() - y0.to_i64() + 1i64).to_u64()
+    if dy > limit || dx > limit / dy {
+        return true
+    }
+    let xy: u64 = dx * dy
+    let dz: u64 = (z1.to_i64() - z0.to_i64() + 1i64).to_u64()
+    dz > limit || xy > limit / dz
+}
+
+/// Allocates an empty `SpatialGrid3D` with cubic cell edge length `cell_size`.
+///
+/// Falls back to `DEFAULT_CELL_SIZE` (`8.0`) when `cell_size` is non-positive or non-finite.
+pub fn SpatialGrid3D.new(cell_size: f64) -> SpatialGrid3D {
+    let cs: f64 = if cell_size > 0.0f64 && std.f64.is_finite(cell_size) {
+        cell_size
+    } else {
+        DEFAULT_CELL_SIZE
+    }
+    SpatialGrid3D {
+        cell_size: cs
+        inv_cell_size: 1.0f64 / cs
+        bucket_mask: MIN_BUCKETS - 1u64
+        entry_count: 0u32
+        max_half_w: 0.0f64
+        max_height: 0.0f64
+        offsets: Vec.filled<u32>(MIN_BUCKETS + 1u64, 0u32)
+        counts: Vec.filled<u32>(MIN_BUCKETS, 0u32)
+        tmp_bucket: Vec.new<u32>()
+        tmp_cx: Vec.new<i32>()
+        tmp_cy: Vec.new<i32>()
+        tmp_cz: Vec.new<i32>()
+        tmp_slot: Vec.new<u32>()
+        ids: Vec.new<EntityId>()
+        dims: Vec.new<i32>()
+        cx: Vec.new<i32>()
+        cy: Vec.new<i32>()
+        cz: Vec.new<i32>()
+        px: Vec.new<f64>()
+        py: Vec.new<f64>()
+        pz: Vec.new<f64>()
+        half_w: Vec.new<f64>()
+        height: Vec.new<f64>()
+    }
+}
+
+/// Returns the number of entities indexed in `g`.
+pub fn SpatialGrid3D.len(g: SpatialGrid3D) -> u32 {
+    g.entry_count
+}
+
+/// Rebuilds the flat CSR spatial index from all live finite-position entities in `w`.
+///
+/// Reuses existing bucket and scratch vector capacities across ticks; once steady-state
+/// capacity is reached, subsequent rebuilds perform zero heap allocations.
+pub fn SpatialGrid3D.rebuild(mut g: SpatialGrid3D, w: EntityWorld) {
+    let cur_buckets: u64 = g.counts.len()
+    let desired: u64 = w.live_count.to_u64() * 2u64
+    let num_buckets: u64 = if cur_buckets < MIN_BUCKETS || desired > cur_buckets {
+        next_pow2(desired)
+    } else {
+        cur_buckets
+    }
+    let mask: u64 = num_buckets - 1u64
+    g.bucket_mask = mask
+
+    zero_u32_vec(mut g.counts, num_buckets)
+    zero_u32_vec(mut g.offsets, num_buckets + 1u64)
+
+    g.tmp_bucket.clear()
+    g.tmp_cx.clear()
+    g.tmp_cy.clear()
+    g.tmp_cz.clear()
+    g.tmp_slot.clear()
+
+    let max_hw: f64 = 0.0f64
+    let max_ht: f64 = 0.0f64
+    let inv: f64 = g.inv_cell_size
+    let slots: u64 = w.gen.len()
+    let i: u64 = 0u64
+    while i < slots {
+        if w.alive[i] != 0u8 {
+            let ex: f64 = w.px[i]
+            let ey: f64 = w.py[i]
+            let ez: f64 = w.pz[i]
+            if std.f64.is_finite(ex) && std.f64.is_finite(ey) && std.f64.is_finite(ez) {
+                let cxi: i32 = cell_coord(ex, inv)
+                let cyi: i32 = cell_coord(ey, inv)
+                let czi: i32 = cell_coord(ez, inv)
+                let b: u64 = hash_cell(w.dim[i], cxi, cyi, czi) & mask
+                g.counts[b] += 1u32
+                g.tmp_bucket.push(b.to_u32())
+                g.tmp_cx.push(cxi)
+                g.tmp_cy.push(cyi)
+                g.tmp_cz.push(czi)
+                g.tmp_slot.push(i.to_u32())
+                let hw: f64 = w.half_w[i].to_f64()
+                let ht: f64 = w.height[i].to_f64()
+                if hw > max_hw {
+                    max_hw = hw
+                }
+                if ht > max_ht {
+                    max_ht = ht
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let n: u64 = g.tmp_slot.len()
+    g.entry_count = n.to_u32()
+    g.max_half_w = max_hw
+    g.max_height = max_ht
+
+    let sum: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < num_buckets {
+        let c: u32 = g.counts[bi]
+        g.offsets[bi] = sum
+        g.counts[bi] = sum
+        sum += c
+        bi += 1u64
+    }
+    g.offsets[num_buckets] = sum
+
+    resize_ids(mut g.ids, n)
+    resize_i32(mut g.dims, n)
+    resize_i32(mut g.cx, n)
+    resize_i32(mut g.cy, n)
+    resize_i32(mut g.cz, n)
+    resize_f64(mut g.px, n)
+    resize_f64(mut g.py, n)
+    resize_f64(mut g.pz, n)
+    resize_f64(mut g.half_w, n)
+    resize_f64(mut g.height, n)
+
+    let k: u64 = 0u64
+    while k < n {
+        let b: u64 = g.tmp_bucket[k].to_u64()
+        let dst: u64 = g.counts[b].to_u64()
+        g.counts[b] += 1u32
+        let slot: u32 = g.tmp_slot[k]
+        let si: u64 = slot.to_u64()
+        g.ids[dst] = EntityId.from_parts(slot, w.gen[si])
+        g.dims[dst] = w.dim[si]
+        g.cx[dst] = g.tmp_cx[k]
+        g.cy[dst] = g.tmp_cy[k]
+        g.cz[dst] = g.tmp_cz[k]
+        g.px[dst] = w.px[si]
+        g.py[dst] = w.py[si]
+        g.pz[dst] = w.pz[si]
+        g.half_w[dst] = w.half_w[si].to_f64()
+        g.height[dst] = w.height[si].to_f64()
+        k += 1u64
+    }
+}
+
+/// Writes unique handles of indexed entities in `dim` whose AABB overlaps the closed box
+/// `[min_x, max_x] x [min_y, max_y] x [min_z, max_z]` into `out`, returning the count written.
+///
+/// Strictly zero heap allocation. Stops when `out` is full. Returns `0` for empty or `NaN` boxes.
+pub fn SpatialGrid3D.query_box(
+    g: SpatialGrid3D,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    dim: i32,
+    mut out: [EntityId],
+) -> u32 {
+    let n: u64 = g.entry_count.to_u64()
+    let cap: u64 = out.len()
+    if n == 0u64 || cap == 0u64 {
+        return 0u32
+    }
+    if !(min_x <= max_x && min_y <= max_y && min_z <= max_z) {
+        return 0u32
+    }
+
+    let inv: f64 = g.inv_cell_size
+    let hw: f64 = g.max_half_w
+    let ht: f64 = g.max_height
+    let x0: i32 = cell_coord(min_x - hw - expand_eps(min_x), inv)
+    let y0: i32 = cell_coord(min_y - ht - expand_eps(min_y), inv)
+    let z0: i32 = cell_coord(min_z - hw - expand_eps(min_z), inv)
+    let x1: i32 = cell_coord(max_x + hw + expand_eps(max_x), inv)
+    let y1: i32 = cell_coord(max_y + expand_eps(max_y), inv)
+    let z1: i32 = cell_coord(max_z + hw + expand_eps(max_z), inv)
+
+    let written: u64 = 0u64
+    if cell_span_exceeds(x0, y0, z0, x1, y1, z1, n) {
+        let i: u64 = 0u64
+        while i < n {
+            if g.dims[i] == dim && entry_overlaps_box(g, i, min_x, min_y, min_z, max_x, max_y, max_z) {
+                out[written] = g.ids[i]
+                written += 1u64
+                if written == cap {
+                    return written.to_u32()
+                }
+            }
+            i += 1u64
+        }
+        return written.to_u32()
+    }
+
+    let mask: u64 = g.bucket_mask
+    let cy_i: i64 = y0.to_i64()
+    let cy_end: i64 = y1.to_i64()
+    while cy_i <= cy_end {
+        let cyv: i32 = cy_i.to_i32()
+        let cz_i: i64 = z0.to_i64()
+        let cz_end: i64 = z1.to_i64()
+        while cz_i <= cz_end {
+            let czv: i32 = cz_i.to_i32()
+            let cx_i: i64 = x0.to_i64()
+            let cx_end: i64 = x1.to_i64()
+            while cx_i <= cx_end {
+                let cxv: i32 = cx_i.to_i32()
+                let b: u64 = hash_cell(dim, cxv, cyv, czv) & mask
+                let start: u64 = g.offsets[b].to_u64()
+                let end: u64 = g.offsets[b + 1u64].to_u64()
+                let i: u64 = start
+                while i < end {
+                    if g.dims[i] == dim
+                        && g.cx[i] == cxv
+                        && g.cy[i] == cyv
+                        && g.cz[i] == czv
+                        && entry_overlaps_box(g, i, min_x, min_y, min_z, max_x, max_y, max_z)
+                    {
+                        out[written] = g.ids[i]
+                        written += 1u64
+                        if written == cap {
+                            return written.to_u32()
+                        }
+                    }
+                    i += 1u64
+                }
+                cx_i += 1i64
+            }
+            cz_i += 1i64
+        }
+        cy_i += 1i64
+    }
+    written.to_u32()
+}
+
+/// Writes unique handles of indexed entities in `dim` whose AABB intersects the closed sphere
+/// centered at `(cx, cy, cz)` with `radius` into `out`, returning the count written.
+///
+/// Strictly zero heap allocation. Stops when `out` is full. Returns `0` for negative `radius`
+/// or `NaN` inputs.
+pub fn SpatialGrid3D.query_sphere(
+    g: SpatialGrid3D,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    radius: f64,
+    dim: i32,
+    mut out: [EntityId],
+) -> u32 {
+    let n: u64 = g.entry_count.to_u64()
+    let cap: u64 = out.len()
+    if n == 0u64 || cap == 0u64 {
+        return 0u32
+    }
+    if !(radius >= 0.0f64 && cx == cx && cy == cy && cz == cz) {
+        return 0u32
+    }
+
+    let r2: f64 = radius * radius
+    let min_x: f64 = cx - radius
+    let min_y: f64 = cy - radius
+    let min_z: f64 = cz - radius
+    let max_x: f64 = cx + radius
+    let max_y: f64 = cy + radius
+    let max_z: f64 = cz + radius
+
+    let inv: f64 = g.inv_cell_size
+    let hw: f64 = g.max_half_w
+    let ht: f64 = g.max_height
+    let x0: i32 = cell_coord(min_x - hw - expand_eps(min_x), inv)
+    let y0: i32 = cell_coord(min_y - ht - expand_eps(min_y), inv)
+    let z0: i32 = cell_coord(min_z - hw - expand_eps(min_z), inv)
+    let x1: i32 = cell_coord(max_x + hw + expand_eps(max_x), inv)
+    let y1: i32 = cell_coord(max_y + expand_eps(max_y), inv)
+    let z1: i32 = cell_coord(max_z + hw + expand_eps(max_z), inv)
+
+    let written: u64 = 0u64
+    if cell_span_exceeds(x0, y0, z0, x1, y1, z1, n) {
+        let i: u64 = 0u64
+        while i < n {
+            if g.dims[i] == dim && entry_intersects_sphere(g, i, cx, cy, cz, r2) {
+                out[written] = g.ids[i]
+                written += 1u64
+                if written == cap {
+                    return written.to_u32()
+                }
+            }
+            i += 1u64
+        }
+        return written.to_u32()
+    }
+
+    let mask: u64 = g.bucket_mask
+    let cy_i: i64 = y0.to_i64()
+    let cy_end: i64 = y1.to_i64()
+    while cy_i <= cy_end {
+        let cyv: i32 = cy_i.to_i32()
+        let cz_i: i64 = z0.to_i64()
+        let cz_end: i64 = z1.to_i64()
+        while cz_i <= cz_end {
+            let czv: i32 = cz_i.to_i32()
+            let cx_i: i64 = x0.to_i64()
+            let cx_end: i64 = x1.to_i64()
+            while cx_i <= cx_end {
+                let cxv: i32 = cx_i.to_i32()
+                let b: u64 = hash_cell(dim, cxv, cyv, czv) & mask
+                let start: u64 = g.offsets[b].to_u64()
+                let end: u64 = g.offsets[b + 1u64].to_u64()
+                let i: u64 = start
+                while i < end {
+                    if g.dims[i] == dim
+                        && g.cx[i] == cxv
+                        && g.cy[i] == cyv
+                        && g.cz[i] == czv
+                        && entry_intersects_sphere(g, i, cx, cy, cz, r2)
+                    {
+                        out[written] = g.ids[i]
+                        written += 1u64
+                        if written == cap {
+                            return written.to_u32()
+                        }
+                    }
+                    i += 1u64
+                }
+                cx_i += 1i64
+            }
+            cz_i += 1i64
+        }
+        cy_i += 1i64
+    }
+    written.to_u32()
+}

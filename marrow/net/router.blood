@@ -1,0 +1,230 @@
+namespace net
+
+/// Direction bit allowing packets sent from client to server.
+pub const DIR_C2S: u8 = 1u8
+/// Direction bit allowing packets sent from server to client.
+pub const DIR_S2C: u8 = 2u8
+/// Direction mask allowing packets in both client-to-server and server-to-client directions.
+pub const DIR_BOTH: u8 = 3u8
+
+/// Default sustained inbound byte budget refilled per server tick (16 KiB/tick).
+pub const DEFAULT_BYTES_PER_TICK: i64 = 16384i64
+/// Default maximum inbound byte burst capacity (128 KiB).
+pub const DEFAULT_BURST_BYTES: i64 = 131072i64
+/// Default sustained inbound packet count refilled per server tick.
+pub const DEFAULT_PKTS_PER_TICK: i32 = 32i32
+/// Default maximum inbound packet burst capacity.
+pub const DEFAULT_BURST_PKTS: i32 = 128i32
+
+/// Registered packet channel routing metadata.
+@derive(Copy, Eq)
+pub struct ChannelEntry {
+    /// Canonical 64-bit channel identifier hash.
+    pub hash: u64
+    /// Allowed direction bitmask (`DIR_C2S`, `DIR_S2C`, or `DIR_BOTH`).
+    pub dir_mask: u8
+    /// Maximum accepted payload size in bytes for this channel.
+    pub max_bytes: u32
+    /// Opaque caller-defined handler dispatch identifier returned by `validate_inbound`.
+    pub handler_id: u32
+}
+
+/// Per-player dual token bucket (bytes and packet count) guarding against flood exploits.
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Remaining inbound byte tokens available at `last_tick`.
+    pub tokens_bytes: i64
+    /// Remaining inbound packet tokens available at `last_tick`.
+    pub tokens_pkts: i32
+    /// Monotonic tick at which this bucket was last refilled.
+    pub last_tick: u64
+}
+
+/// Constructs a `RateBucket` initialized with full burst tokens at `start_tick`.
+pub fn RateBucket.new(burst_bytes: i64, burst_pkts: i32, start_tick: u64) -> RateBucket {
+    RateBucket {
+        tokens_bytes: burst_bytes,
+        tokens_pkts: burst_pkts,
+        last_tick: start_tick,
+    }
+}
+
+/// Inbound packet validation table enforcing channel registration, side, size, and rate limits.
+pub struct PacketRouter {
+    priv channels: Map<u64, ChannelEntry>
+    /// Byte tokens added per elapsed tick up to `burst_bytes`.
+    pub bytes_per_tick: i64
+    /// Maximum byte tokens held by a `RateBucket`.
+    pub burst_bytes: i64
+    /// Packet tokens added per elapsed tick up to `burst_pkts`.
+    pub pkts_per_tick: i32
+    /// Maximum packet tokens held by a `RateBucket`.
+    pub burst_pkts: i32
+    /// Hard global payload ceiling shared across all channels (`MAX_PACKET_BYTES` by default).
+    pub global_max_bytes: u32
+}
+
+/// Creates an empty `PacketRouter` with default token-bucket limits and `MAX_PACKET_BYTES` cap.
+pub fn PacketRouter.new() -> PacketRouter {
+    PacketRouter {
+        channels: Map.new<u64, ChannelEntry>(),
+        bytes_per_tick: DEFAULT_BYTES_PER_TICK,
+        burst_bytes: DEFAULT_BURST_BYTES,
+        pkts_per_tick: DEFAULT_PKTS_PER_TICK,
+        burst_pkts: DEFAULT_BURST_PKTS,
+        global_max_bytes: MAX_PACKET_BYTES,
+    }
+}
+
+/// Creates an empty `PacketRouter` with explicit per-tick refill rates and burst caps.
+/// Negative rate or burst arguments are clamped to `0`.
+pub fn PacketRouter.with_limits(
+    bytes_per_tick: i64,
+    burst_bytes: i64,
+    pkts_per_tick: i32,
+    burst_pkts: i32
+) -> PacketRouter {
+    PacketRouter {
+        channels: Map.new<u64, ChannelEntry>(),
+        bytes_per_tick: if bytes_per_tick < 0i64 { 0i64 } else { bytes_per_tick },
+        burst_bytes: if burst_bytes < 0i64 { 0i64 } else { burst_bytes },
+        pkts_per_tick: if pkts_per_tick < 0i32 { 0i32 } else { pkts_per_tick },
+        burst_pkts: if burst_pkts < 0i32 { 0i32 } else { burst_pkts },
+        global_max_bytes: MAX_PACKET_BYTES,
+    }
+}
+
+/// Registers a new channel on `router`.
+/// Returns `false` if `dir_mask` has neither `DIR_C2S` nor `DIR_S2C` set, or if `hash` is already
+/// registered. Unknown high bits in `dir_mask` are stripped.
+pub fn PacketRouter.register(
+    mut router: PacketRouter,
+    hash: u64,
+    dir_mask: u8,
+    max_bytes: u32,
+    handler_id: u32
+) -> bool {
+    let clean_dir: u8 = dir_mask & DIR_BOTH
+    if clean_dir == 0u8 || router.channels.contains(hash) {
+        return false
+    }
+    router.channels.insert(
+        hash,
+        ChannelEntry {
+            hash: hash,
+            dir_mask: clean_dir,
+            max_bytes: max_bytes,
+            handler_id: handler_id,
+        }
+    )
+    true
+}
+
+/// Removes a registered channel by `hash`. Returns `true` if the channel existed.
+pub fn PacketRouter.unregister(mut router: PacketRouter, hash: u64) -> bool {
+    router.channels.remove(hash) is .Some(_)
+}
+
+/// Looks up a registered channel by `hash` without modifying the router.
+pub fn PacketRouter.lookup(router: PacketRouter, hash: u64) -> Option<ChannelEntry> {
+    router.channels.lookup(hash)
+}
+
+/// Returns the number of currently registered channels.
+pub fn PacketRouter.channel_count(router: PacketRouter) -> u64 {
+    router.channels.len()
+}
+
+/// Creates a fresh `RateBucket` filled to `router`'s configured burst caps at `start_tick`.
+pub fn PacketRouter.new_bucket(router: PacketRouter, start_tick: u64) -> RateBucket {
+    RateBucket.new(router.burst_bytes, router.burst_pkts, start_tick)
+}
+
+@overflow(wrap)
+priv fn i64_diff_u64(hi: i64, lo: i64) -> u64 {
+    hi.to_u64() - lo.to_u64()
+}
+
+@overflow(wrap)
+priv fn i64_add_u64(base: i64, delta: u64) -> i64 {
+    (base.to_u64() + delta).to_i64()
+}
+
+priv fn refill_i64_saturating(cur: i64, cap: i64, per_tick: i64, elapsed: u64) -> i64 {
+    if cur >= cap {
+        return cap
+    }
+    if per_tick <= 0i64 || elapsed == 0u64 {
+        return cur
+    }
+    let deficit: u64 = i64_diff_u64(cap, cur)
+    let rate: u64 = per_tick.to_u64()
+    let ticks_to_full: u64 = (deficit - 1u64) / rate + 1u64
+    if elapsed >= ticks_to_full {
+        cap
+    } else {
+        i64_add_u64(cur, elapsed * rate)
+    }
+}
+
+priv fn refill_bucket(router: PacketRouter, mut bucket: RateBucket, tick: u64) {
+    if tick <= bucket.last_tick {
+        return
+    }
+    let elapsed: u64 = tick - bucket.last_tick
+    bucket.last_tick = tick
+    let cap_bytes: i64 = if router.burst_bytes < 0i64 { 0i64 } else { router.burst_bytes }
+    let cap_pkts: i64 = if router.burst_pkts < 0i32 { 0i64 } else { router.burst_pkts.to_i64() }
+    bucket.tokens_bytes = refill_i64_saturating(
+        bucket.tokens_bytes,
+        cap_bytes,
+        router.bytes_per_tick,
+        elapsed
+    )
+    bucket.tokens_pkts = refill_i64_saturating(
+        bucket.tokens_pkts.to_i64(),
+        cap_pkts,
+        router.pkts_per_tick.to_i64(),
+        elapsed
+    ).to_i32()
+}
+
+/// Validates an inbound packet against `router` and consumes tokens from `bucket` on success.
+///
+/// Refills `bucket` monotonically up to `tick` (capped at burst limits with no integer overflow),
+/// then checks registration (`UnknownChannel`), direction (`WrongSide`), payload ceiling
+/// (`PacketTooLarge`), and byte/packet token availability (`RateLimited`). On failure, tokens are
+/// not consumed. Returns the registered `handler_id` on success. Zero heap allocations.
+pub fn validate_inbound(
+    router: PacketRouter,
+    mut bucket: RateBucket,
+    tick: u64,
+    is_from_client: bool,
+    channel: u64,
+    byte_len: u32
+) -> u32 fails { NetError } {
+    refill_bucket(router, mut bucket, tick)
+    let entry: ChannelEntry = match router.channels.get_view(channel) {
+        .Some(ev) => ChannelEntry {
+            hash: ev.hash,
+            dir_mask: ev.dir_mask,
+            max_bytes: ev.max_bytes,
+            handler_id: ev.handler_id,
+        },
+        .None => fail NetError.UnknownChannel,
+    }
+    let req_dir: u8 = if is_from_client { DIR_C2S } else { DIR_S2C }
+    if (entry.dir_mask & req_dir) == 0u8 {
+        fail NetError.WrongSide
+    }
+    if byte_len > entry.max_bytes || byte_len > router.global_max_bytes {
+        fail NetError.PacketTooLarge
+    }
+    let cost_bytes: i64 = byte_len.to_i64()
+    if bucket.tokens_pkts < 1i32 || bucket.tokens_bytes < cost_bytes {
+        fail NetError.RateLimited
+    }
+    bucket.tokens_pkts -= 1i32
+    bucket.tokens_bytes -= cost_bytes
+    entry.handler_id
+}

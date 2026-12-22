@@ -1,0 +1,625 @@
+namespace noise
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "xoroshiro128pp_seed_derivation_and_determinism" {
+    // Verify SplitMix64 matches mix_stafford_13 sequence.
+    let sm: SplitMix64 = SplitMix64.from_seed(12345u64)
+    let s1: u64 = sm.next_u64()
+    assert s1 == mix_stafford_13(12345u64 + GOLDEN_RATIO_64)
+
+    // Verify zero-state protection.
+    let z: Xoroshiro128pp = Xoroshiro128pp.from_state(0u64, 0u64)
+    assert z.lo == GOLDEN_RATIO_64 && z.hi == SILVER_RATIO_64
+
+    // Verify exact seed expansion and repeatable streams.
+    let a: Xoroshiro128pp = Xoroshiro128pp.from_seed(42u64)
+    let b: Xoroshiro128pp = Xoroshiro128pp.from_seed(42u64)
+    let c: Xoroshiro128pp = Xoroshiro128pp.from_seed(43u64)
+    let (zlo, zhi): (u64, u64) = upgrade_seed_128(0u64)
+    assert zlo == 0x3564B439CD1E1F16u64 && zhi == 0x63CFC62A2B097592u64
+    let (elo, ehi): (u64, u64) = upgrade_seed_128(42u64)
+    assert elo == 0x5D4520BED6C96DB9u64 && ehi == 0xD86E1008EAC15BC5u64
+    assert a.lo == elo && a.hi == ehi
+    assert a.next_u64() == 0xBED4A3D469C5D91Fu64
+    assert b.next_u64() == 0xBED4A3D469C5D91Fu64
+    assert a.next_u64() == 0x65E301CB50E8F4ABu64
+    assert b.next_u64() == 0x65E301CB50E8F4ABu64
+    assert a.next_u64() == 0x9752D3D4DB9A2ABDu64
+    assert b.next_u64() == 0x9752D3D4DB9A2ABDu64
+    assert a.next_u64() == 0x43D8D3137B6E0186u64
+    assert b.next_u64() == 0x43D8D3137B6E0186u64
+    let diff_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let va: u64 = a.next_u64()
+        let vb: u64 = b.next_u64()
+        let vc: u64 = c.next_u64()
+        assert va == vb
+        if va != vc {
+            diff_count += 1u64
+        }
+        i += 1u64
+    }
+    assert diff_count > 1000u64
+
+    // Verify float bounds.
+    let f: Xoroshiro128pp = Xoroshiro128pp.from_seed(999u64)
+    let k: u64 = 0u64
+    while k < 2000u64 {
+        let d: f64 = f.next_f64()
+        let s: f32 = f.next_f32()
+        assert std.f64.is_finite(d) && d >= 0.0f64 && d < 1.0f64
+        assert std.f32.is_finite(s) && s >= 0.0f32 && s < 1.0f32
+        k += 1u64
+    }
+}
+
+test "xoroshiro128pp_fork_pos_and_hash_distinctness" {
+    let base: Xoroshiro128pp = Xoroshiro128pp.from_seed(77777u64)
+    let orig_lo: u64 = base.lo
+    let orig_hi: u64 = base.hi
+
+    // Collect first output across 10 x 10 x 10 = 1000 distinct block positions.
+    let seen: Set<u64> = Set.new()
+    let z: i32 = -5i32
+    while z < 5i32 {
+        let y: i32 = -5i32
+        while y < 5i32 {
+            let x: i32 = -5i32
+            while x < 5i32 {
+                let child: Xoroshiro128pp = base.fork_pos(x, y, z)
+                let v: u64 = child.next_u64()
+                assert seen.insert(v)
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    assert seen.len() == 1000u64
+    // fork_pos is non-mutating and order-independent.
+    assert base.lo == orig_lo && base.hi == orig_hi
+    let p1: Xoroshiro128pp = base.fork_pos(3i32, -2i32, 4i32)
+    let p2: Xoroshiro128pp = base.fork_pos(3i32, -2i32, 4i32)
+    assert p1.next_u64() == p2.next_u64()
+
+    // fork_hash produces distinct streams for distinct hashes.
+    let hseen: Set<u64> = Set.new()
+    let h: u64 = 0u64
+    while h < 256u64 {
+        let hc: Xoroshiro128pp = base.fork_hash(h)
+        assert hseen.insert(hc.next_u64())
+        h += 1u64
+    }
+    assert hseen.len() == 256u64
+}
+
+test "xoroshiro128pp_next_i32_bound_range_and_distribution" {
+    let rng: Xoroshiro128pp = Xoroshiro128pp.from_seed(314159u64)
+    assert rng.next_i32_bound(-5i32) == 0i32
+    assert rng.next_i32_bound(0i32) == 0i32
+    assert rng.next_i32_bound(1i32) == 0i32
+
+    // Non-power-of-two bound exercises Lemire rejection path.
+    let buckets: [u64; 10] = [0u64; 10]
+    let i: u64 = 0u64
+    while i < 10000u64 {
+        let v: i32 = rng.next_i32_bound(10i32)
+        assert v >= 0i32 && v < 10i32
+        buckets[v.to_u64()] += 1u64
+        i += 1u64
+    }
+    // Expected 1000 per bucket (stddev ~30); wide guard [820, 1180] is >5 sigma.
+    let b: u64 = 0u64
+    while b < 10u64 {
+        assert buckets[b] >= 820u64 && buckets[b] <= 1180u64
+        b += 1u64
+    }
+}
+
+test "noise_fields_finiteness_determinism_and_bounds" {
+    let p1: PerlinNoise = PerlinNoise.from_seed(101u64)
+    let p2: PerlinNoise = PerlinNoise.from_seed(101u64)
+    let s1: Simplex2D = Simplex2D.from_seed(202u64)
+    let s2: Simplex2D = Simplex2D.from_seed(202u64)
+    let w1: Worley2D = Worley2D.new(303u64)
+    let w2: Worley2D = Worley2D.new(303u64)
+    let amps: [f64; 4] = [1.0f64, 1.0f64, 2.0f64, 0.5f64]
+    let o1: OctaveNoise = OctaveNoise.from_seed(404u64, -5i32, amps)
+    let n1: NormalNoise = NormalNoise.from_seed(505u64, -6i32, amps)
+    let n2: NormalNoise = NormalNoise.from_seed(505u64, -6i32, amps)
+    assert o1.max_value > 0.0f64
+    assert n1.max_value > 0.0f64
+
+    let sqrt2: f64 = 1.4142135623730952f64
+    let max_edge: f64 = 1.58113883008419f64
+    let p_min: f64 = 10.0f64
+    let p_max: f64 = -10.0f64
+    let n_min: f64 = 10.0f64
+    let n_max: f64 = -10.0f64
+    let rng: Xoroshiro128pp = Xoroshiro128pp.from_seed(8080u64)
+
+    let i: u64 = 0u64
+    while i < 5000u64 {
+        let x: f64 = (rng.next_f64() - 0.5f64) * 2000.0f64
+        let y: f64 = (rng.next_f64() - 0.5f64) * 512.0f64
+        let z: f64 = (rng.next_f64() - 0.5f64) * 2000.0f64
+
+        let pv2: f64 = p1.sample2(x, z)
+        let pv3: f64 = p1.sample3(x, y, z)
+        assert pv2 == p2.sample2(x, z)
+        assert pv3 == p2.sample3(x, y, z)
+        assert std.f64.is_finite(pv2) && pv2 >= -1.0f64 && pv2 <= 1.0f64
+        assert std.f64.is_finite(pv3) && pv3 >= -1.0f64 && pv3 <= 1.0f64
+        if pv3 < p_min { p_min = pv3 }
+        if pv3 > p_max { p_max = pv3 }
+
+        let sv: f64 = s1.sample2(x, z)
+        assert sv == s2.sample2(x, z)
+        assert std.f64.is_finite(sv) && sv >= -1.0f64 && sv <= 1.0f64
+
+        let (wf1, wedge): (f64, f64) = w1.sample2(x, z)
+        let (wf1b, wedgeb): (f64, f64) = w2.sample2(x, z)
+        assert wf1 == wf1b && wedge == wedgeb
+        assert std.f64.is_finite(wf1) && wf1 >= 0.0f64 && wf1 <= sqrt2
+        assert std.f64.is_finite(wedge) && wedge >= 0.0f64 && wedge <= max_edge
+
+        let ov: f64 = o1.sample3(x, y, z)
+        assert std.f64.is_finite(ov) && ov >= -o1.max_value - 1.0e-12f64 && ov <= o1.max_value + 1.0e-12f64
+
+        let nv2: f64 = n1.sample2(x, z)
+        let nv3: f64 = n1.sample3(x, y, z)
+        assert nv2 == n2.sample2(x, z)
+        assert nv3 == n2.sample3(x, y, z)
+        assert std.f64.is_finite(nv2) && nv2 >= -n1.max_value - 1.0e-12f64 && nv2 <= n1.max_value + 1.0e-12f64
+        assert std.f64.is_finite(nv3) && nv3 >= -n1.max_value - 1.0e-12f64 && nv3 <= n1.max_value + 1.0e-12f64
+        if nv3 < n_min { n_min = nv3 }
+        if nv3 > n_max { n_max = nv3 }
+
+        i += 1u64
+    }
+    // Non-degenerate variation (not stuck at 0).
+    assert p_min < -0.3f64 && p_max > 0.3f64
+    assert n_min < -0.3f64 && n_max > 0.3f64
+
+    // Non-finite inputs return finite 0.0.
+    let nan: f64 = std.f64.from_bits(0x7FF8000000000000u64)
+    assert p1.sample3(nan, 0.0f64, 0.0f64) == 0.0f64
+    assert s1.sample2(nan, 0.0f64) == 0.0f64
+    assert w1.sample_f1(nan, 0.0f64) == 0.0f64
+    assert n1.sample3(nan, 0.0f64, 0.0f64) == 0.0f64
+
+    // Worley hash must not suffer (-x, -z) reflection symmetry.
+    let (wf_pos, _): (f64, f64) = w1.sample2(1.25f64, 1.25f64)
+    let (wf_neg, _): (f64, f64) = w1.sample2(-1.25f64, -1.25f64)
+    assert wf_pos != wf_neg
+
+    // NormalNoise expected value_factor for 4 active octaves (span = 3 -> 4/3).
+    assert approx_f64(n1.value_factor, 4.0f64 / 3.0f64, 1.0e-12f64)
+
+    // Empty / all-zero / >16 octave edge cases.
+    let empty_amps: [f64; 0] = []
+    let o_empty: OctaveNoise = OctaveNoise.from_seed(1u64, 0i32, empty_amps)
+    assert o_empty.count == 0u64 && o_empty.sample3(1.0f64, 2.0f64, 3.0f64) == 0.0f64
+    let zero_amps: [f64; 2] = [0.0f64, 0.0f64]
+    let n_zero: NormalNoise = NormalNoise.from_seed(1u64, -2i32, zero_amps)
+    assert n_zero.value_factor == 0.0f64 && n_zero.sample3(1.0f64, 2.0f64, 3.0f64) == 0.0f64
+    let many_amps: [f64; 20] = [1.0f64; 20]
+    let rng_m: Xoroshiro128pp = Xoroshiro128pp.from_seed(9u64)
+    let o_many: OctaveNoise = OctaveNoise.with_params(mut rng_m, -4i32, many_amps, 2.1f64, 0.45f64)
+    assert o_many.count == MAX_OCTAVES
+    assert std.f64.is_finite(o_many.sample3(12.3f64, -4.5f64, 67.8f64))
+}
+
+test "cubic_spline_interpolation_and_clamping" {
+    let sp: CubicSpline = CubicSpline.new()
+    assert sp.eval(0.0f64) == 0.0f64
+
+    // Insert out of order to verify sorting.
+    sp.add_knot(1.0f64, 2.0f64, 0.0f64)
+    sp.add_knot(-1.0f64, -0.5f64, 0.0f64)
+    sp.add_knot(0.0f64, 0.25f64, 1.5f64)
+
+    // Constant clamping outside endpoints.
+    assert approx_f64(sp.eval(-100.0f64), -0.5f64, 1.0e-12f64)
+    assert approx_f64(sp.eval(-1.0f64), -0.5f64, 1.0e-12f64)
+    assert approx_f64(sp.eval(1.0f64), 2.0f64, 1.0e-12f64)
+    assert approx_f64(sp.eval(100.0f64), 2.0f64, 1.0e-12f64)
+
+    // Exact interpolation at interior knot.
+    assert approx_f64(sp.eval(0.0f64), 0.25f64, 1.0e-12f64)
+
+    // Numerical derivative check at interior knot (0.0 -> deriv 1.5).
+    let eps: f64 = 1.0e-6f64
+    let slope: f64 = (sp.eval(eps) - sp.eval(-eps)) / (2.0f64 * eps)
+    assert approx_f64(slope, 1.5f64, 1.0e-5f64)
+
+    // Exact linear segment when derivatives match chord slope.
+    let lin: CubicSpline = CubicSpline.new()
+    lin.add_knot(2.0f64, 4.0f64, 3.0f64)
+    lin.add_knot(6.0f64, 16.0f64, 3.0f64)
+    assert approx_f64(lin.eval(3.5f64), 8.5f64, 1.0e-12f64)
+}
+
+test "density_graph_overworld_terrain_slice" {
+    let g: DensityGraph = DensityGraph.new()
+    let cont_amps: [f64; 3] = [1.0f64, 1.0f64, 0.5f64]
+    let cave_amps: [f64; 3] = [1.0f64, 0.5f64, 0.25f64]
+    let cont_id: u32 = g.add_noise(NormalNoise.from_seed(11u64, -7i32, cont_amps))
+    let eros_id: u32 = g.add_noise(NormalNoise.from_seed(22u64, -6i32, cont_amps))
+    let shift_id: u32 = g.add_noise(NormalNoise.from_seed(33u64, -4i32, cave_amps))
+    let cave_id: u32 = g.add_noise(NormalNoise.from_seed(44u64, -5i32, cave_amps))
+
+    let sp: CubicSpline = CubicSpline.new()
+    sp.add_knot(-1.0f64, -0.45f64, 0.0f64)
+    sp.add_knot(-0.15f64, -0.05f64, 0.8f64)
+    sp.add_knot(0.2f64, 0.20f64, 0.6f64)
+    sp.add_knot(1.0f64, 0.65f64, 0.2f64)
+    let sp_id: u32 = g.add_spline(move sp)
+
+    let sx: u32 = g.op_shift_a(shift_id)
+    let sz: u32 = g.op_shift_b(shift_id)
+    let cont: u32 = g.op_noise2d_shifted(cont_id, 0.25f64, sx, sz)
+    let cont_offset: u32 = g.op_spline(sp_id, cont)
+    let eros: u32 = g.op_noise2d(eros_id, 0.25f64)
+    let eros_abs: u32 = g.op_abs(eros)
+    let eros_w: u32 = g.op_const(-0.15f64)
+    let eros_term: u32 = g.op_mul(eros_abs, eros_w)
+    let ygrad: u32 = g.op_y_grad(0.0f64, 63.0f64, 1.0f64, -1.0f64)
+    let terrain0: u32 = g.op_add(ygrad, cont_offset)
+    let terrain1: u32 = g.op_add(terrain0, eros_term)
+    let terrain2: u32 = g.op_quarter_neg(terrain1)
+    let terrain3: u32 = g.op_squeeze(terrain2)
+
+    // Cheese cave carving blended via min.
+    let cave: u32 = g.op_noise3d(cave_id, 1.0f64, 1.5f64)
+    let cave_bias: u32 = g.op_const(0.25f64)
+    let cave_d: u32 = g.op_add(cave, cave_bias)
+    let cave_clamped: u32 = g.op_clamp(cave_d, -1.0f64, 1.0f64)
+    let carved: u32 = g.op_min(terrain3, cave_clamped)
+    let _final: u32 = g.op_interpolate(carved, terrain3, NO_NODE)
+    assert g.validate()
+
+    let scratch: [f64; 32] = [0.0f64; 32]
+    let solid_bottom: u64 = 0u64
+    let air_top: u64 = 0u64
+    let z: i32 = 0i32
+    while z < 16i32 {
+        let x: i32 = 0i32
+        while x < 16i32 {
+            let y: i32 = 0i32
+            while y < 64i32 {
+                let d: f64 = g.eval_point(x.to_f64(), y.to_f64(), z.to_f64(), mut scratch)
+                assert std.f64.is_finite(d) && d >= -1.0f64 && d <= 1.0f64
+                if y == 0i32 && d > 0.0f64 { solid_bottom += 1u64 }
+                if y == 63i32 && d < 0.0f64 { air_top += 1u64 }
+                y += 1i32
+            }
+            x += 1i32
+        }
+        z += 1i32
+    }
+    assert solid_bottom > 150u64
+    assert air_top > 200u64
+}
+
+test "density_graph_unary_and_binary_ops" {
+    let g: DensityGraph = DensityGraph.new()
+    let a: u32 = g.op_const(-2.0f64)
+    let b: u32 = g.op_const(3.0f64)
+    let sq: u32 = g.op_square(a)
+    let cu: u32 = g.op_cube(a)
+    let hn: u32 = g.op_half_neg(a)
+    let qn: u32 = g.op_quarter_neg(a)
+    let mx: u32 = g.op_max(sq, b)
+    let t: u32 = g.op_const(0.25f64)
+    let ip: u32 = g.op_interpolate(sq, cu, t)
+    let scratch: [f64; 16] = [0.0f64; 16]
+
+    let _ = g.eval_point(0.0f64, 0.0f64, 0.0f64, mut scratch)
+    assert approx_f64(scratch[sq.to_u64()], 4.0f64, 1.0e-12f64)
+    assert approx_f64(scratch[cu.to_u64()], -8.0f64, 1.0e-12f64)
+    assert approx_f64(scratch[hn.to_u64()], -1.0f64, 1.0e-12f64)
+    assert approx_f64(scratch[qn.to_u64()], -0.5f64, 1.0e-12f64)
+    assert approx_f64(scratch[mx.to_u64()], 4.0f64, 1.0e-12f64)
+    assert approx_f64(scratch[ip.to_u64()], 1.0f64, 1.0e-12f64)
+
+    // Undersized scratch returns 0.0 safely.
+    let tiny: [f64; 2] = [0.0f64; 2]
+    assert g.eval_point(0.0f64, 0.0f64, 0.0f64, mut tiny) == 0.0f64
+}
+
+test "multi_noise_biome_100_biomes_and_overflow_safety" {
+    let idx: BiomeIndex = BiomeIndex.new(999u16)
+    assert idx.find(ClimatePoint { temp: 0i32, humid: 0i32, cont: 0i32, erosion: 0i32, depth: 0i32, weird: 0i32, offset: 0i32 }) == 999u16
+
+    // Populate 10 x 10 grid of 100 biome cells spaced by 2000 along temp and humid.
+    let r: i32 = 0i32
+    while r < 10i32 {
+        let c: i32 = 0i32
+        while c < 10i32 {
+            let t0: i32 = r * 2000i32 - 9500i32
+            let h0: i32 = c * 2000i32 - 9500i32
+            let range: ClimateRange = ClimateRange {
+                temp: ClimateSpan.new(t0, t0 + 1000i32),
+                humid: ClimateSpan.new(h0, h0 + 1000i32),
+                cont: ClimateSpan.new(-5000i32, 5000i32),
+                erosion: ClimateSpan.new(-5000i32, 5000i32),
+                depth: ClimateSpan.new(-1000i32, 1000i32),
+                weird: ClimateSpan.new(-10000i32, 10000i32),
+                offset: 0i32,
+            }
+            idx.add(range, (r * 10i32 + c).to_u16())
+            c += 1i32
+        }
+        r += 1i32
+    }
+    assert idx.len() == 100u64
+
+    // Exact match inside cell (7, 4) -> biome 74.
+    let inside: ClimatePoint = ClimatePoint {
+        temp: 7i32 * 2000i32 - 9000i32,
+        humid: 4i32 * 2000i32 - 9000i32,
+        cont: 0i32,
+        erosion: 0i32,
+        depth: 0i32,
+        weird: 0i32,
+        offset: 0i32,
+    }
+    let (bid, bdist): (u16, i64) = idx.find_with_dist(inside)
+    assert bid == 74u16 && bdist == 0i64
+
+    // Gap between cell (2, 3) [max t=-4500] and cell (3, 3) [min t=-3500], 200 past cell (2, 3).
+    let near: ClimatePoint = ClimatePoint {
+        temp: -4300i32,
+        humid: 3i32 * 2000i32 - 9000i32,
+        cont: 0i32,
+        erosion: 0i32,
+        depth: 0i32,
+        weird: 0i32,
+        offset: 0i32,
+    }
+    let (nid, ndist): (u16, i64) = idx.find_with_dist(near)
+    assert nid == 23u16 && ndist == 40000i64
+
+    // Extreme i32 bounds never trap on overflow.
+    let extreme_lo: ClimatePoint = ClimatePoint {
+        temp: std.i32.MIN,
+        humid: std.i32.MIN,
+        cont: std.i32.MIN,
+        erosion: std.i32.MIN,
+        depth: std.i32.MIN,
+        weird: std.i32.MIN,
+        offset: std.i32.MIN,
+    }
+    let extreme_hi: ClimatePoint = ClimatePoint {
+        temp: std.i32.MAX,
+        humid: std.i32.MAX,
+        cont: std.i32.MAX,
+        erosion: std.i32.MAX,
+        depth: std.i32.MAX,
+        weird: std.i32.MAX,
+        offset: std.i32.MAX,
+    }
+    assert extreme_lo.squared_distance(extreme_hi) == std.i64.MAX
+}
+
+test "surface_rules_column_evaluation" {
+    let grass: u32 = 1u32
+    let dirt: u32 = 2u32
+    let sand: u32 = 3u32
+    let gravel: u32 = 4u32
+    let bedrock: u32 = 5u32
+    let desert: u16 = 10u16
+    let plains: u16 = 1u16
+
+    let rules: SurfaceRuleSet = SurfaceRuleSet.new()
+    let s_grass: u32 = rules.state(grass)
+    let s_dirt: u32 = rules.state(dirt)
+    let s_sand: u32 = rules.state(sand)
+    let s_gravel: u32 = rules.state(gravel)
+    let s_bedrock: u32 = rules.state(bedrock)
+
+    let r_bed: u32 = rules.below_y(1i32, .Absolute, s_bedrock)
+    let r_desert_depth: u32 = rules.stone_depth(2i32, false, s_sand)
+    let r_desert: u32 = rules.biome_is(desert, r_desert_depth)
+    let r_top_grass: u32 = rules.above_y(0i32, .Water, s_grass)
+    let r_plains_top: u32 = rules.stone_depth(0i32, false, r_top_grass)
+    let r_plains_dirt: u32 = rules.stone_depth(3i32, false, s_dirt)
+    let r_gravel_band: u32 = rules.noise_threshold(0.4f64, 1.0f64, s_gravel)
+
+    rules.push_root(r_bed)
+    rules.push_root(r_desert)
+    rules.push_root(r_plains_top)
+    rules.push_root(r_plains_dirt)
+    rules.push_root(r_gravel_band)
+
+    assert rules.eval_column(0i32, 68i32, 68i32, 0i32, plains, 62i32, 0.0f64) == .Some(bedrock)
+    assert rules.eval_column(70i32, 70i32, 0i32, 10i32, desert, 62i32, 0.0f64) == .Some(sand)
+    assert rules.eval_column(68i32, 68i32, 0i32, 10i32, plains, 62i32, 0.0f64) == .Some(grass)
+    assert rules.eval_column(58i32, 58i32, 0i32, 10i32, plains, 62i32, 0.0f64) == .Some(dirt)
+    assert rules.eval_column(40i32, 68i32, 28i32, 10i32, plains, 62i32, 0.6f64) == .Some(gravel)
+    assert rules.eval_column(40i32, 68i32, 28i32, 10i32, plains, 62i32, 0.0f64) == .None
+
+    // Ceiling depth rule (below = true) and Surface-anchored AboveY.
+    let ceil_rules: SurfaceRuleSet = SurfaceRuleSet.new()
+    let s_sandstone: u32 = ceil_rules.state(99u32)
+    let r_ceil: u32 = ceil_rules.stone_depth(1i32, true, s_sandstone)
+    let r_surf: u32 = ceil_rules.above_y(-2i32, .Surface, r_ceil)
+    ceil_rules.push_root(r_surf)
+    assert ceil_rules.eval_column(66i32, 68i32, 2i32, 1i32, desert, 62i32, 0.0f64) == .Some(99u32)
+    assert ceil_rules.eval_column(60i32, 68i32, 8i32, 1i32, desert, 62i32, 0.0f64) == .None
+
+    // Cyclic rule table terminates safely with .None.
+    let cyc: SurfaceRuleSet = SurfaceRuleSet.new()
+    let _ = cyc.above_y(0i32, .Absolute, 1u32)
+    let _ = cyc.above_y(0i32, .Absolute, 0u32)
+    cyc.push_root(0u32)
+    assert cyc.eval_column(10i32, 10i32, 0i32, 0i32, plains, 62i32, 0.0f64) == .None
+}
+
+test "structure_template_rotations_mirrors_and_jigsaw" {
+    let sx: i16 = 5i16
+    let sy: i16 = 4i16
+    let sz: i16 = 9i16
+
+    // All 4 rotations x 2 mirrors stay strictly in bounds, and 4x 90-degree rotation is identity.
+    let y: i16 = 0i16
+    while y < sy {
+        let z: i16 = 0i16
+        while z < sz {
+            let x: i16 = 0i16
+            while x < sx {
+                let m: u8 = 0u8
+                while m < 2u8 {
+                    let mirror: bool = m == 1u8
+                    let rot: u8 = 0u8
+                    while rot < 4u8 {
+                        let (rsx, rsz): (i16, i16) = rotated_size(sx, sz, rot)
+                        let (tx, ty, tz): (i16, i16, i16) = transform_pos(x, y, z, sx, sz, rot, mirror)
+                        assert ty == y
+                        assert tx >= 0i16 && tx < rsx
+                        assert tz >= 0i16 && tz < rsz
+                        rot += 1u8
+                    }
+                    m += 1u8
+                }
+                // Apply 90-degree rotation 4 times -> exact identity even for non-square sx != sz.
+                let (x1, y1, z1): (i16, i16, i16) = transform_pos(x, y, z, sx, sz, 1u8, false)
+                let (x2, y2, z2): (i16, i16, i16) = transform_pos(x1, y1, z1, sz, sx, 1u8, false)
+                let (x3, y3, z3): (i16, i16, i16) = transform_pos(x2, y2, z2, sx, sz, 1u8, false)
+                let (x4, y4, z4): (i16, i16, i16) = transform_pos(x3, y3, z3, sz, sx, 1u8, false)
+                assert x4 == x && y4 == y && z4 == z
+                x += 1i16
+            }
+            z += 1i16
+        }
+        y += 1i16
+    }
+
+    // Face rotation 4x is identity; mirror_x swaps East/West only.
+    assert transform_face(FACE_EAST, 0u8, true) == FACE_WEST
+    assert transform_face(FACE_NORTH, 0u8, true) == FACE_NORTH
+    let f: u8 = FACE_NORTH
+    assert transform_face(transform_face(transform_face(transform_face(f, 1u8, false), 1u8, false), 1u8, false), 1u8, false) == FACE_NORTH
+
+    // Jigsaw alignment connects every horizontal face pair cleanly.
+    let parent_pos: (i32, i32, i32) = (100i32, 64i32, -20i32)
+    let child_local: (i16, i16, i16) = (2i16, 1i16, 7i16)
+    let pf: u8 = FACE_NORTH
+    while pf <= FACE_EAST {
+        let cf: u8 = FACE_NORTH
+        while cf <= FACE_EAST {
+            let (ox, oy, oz, rot): (i32, i32, i32, u8) = align_jigsaw(parent_pos, pf, child_local, cf)
+            let (rx, ry, rz): (i32, i32, i32) = rotate_pos_origin(child_local.0, child_local.1, child_local.2, rot)
+            let (nx, ny, nz): (i32, i32, i32) = face_normal(pf)
+            assert ox + rx == parent_pos.0 + nx
+            assert oy + ry == parent_pos.1 + ny
+            assert oz + rz == parent_pos.2 + nz
+            assert transform_face(cf, rot, false) == face_opposite(pf)
+
+            let (bx, by, bz, brot): (i32, i32, i32, u8) = align_jigsaw_in_box(parent_pos, pf, child_local, cf, sx, sz)
+            let (tx, ty, tz): (i16, i16, i16) = transform_pos(child_local.0, child_local.1, child_local.2, sx, sz, brot, false)
+            assert bx + tx.to_i32() == parent_pos.0 + nx
+            assert by + ty.to_i32() == parent_pos.1 + ny
+            assert bz + tz.to_i32() == parent_pos.2 + nz
+            cf += 1u8
+        }
+        pf += 1u8
+    }
+
+    // Every (rot, mirror) is a bijection over the sx * sz footprint.
+    let bm: u8 = 0u8
+    while bm < 2u8 {
+        let brot: u8 = 0u8
+        while brot < 4u8 {
+            let (rsx, rsz): (i16, i16) = rotated_size(sx, sz, brot)
+            let hit: Set<i32> = Set.new()
+            let bz: i16 = 0i16
+            while bz < sz {
+                let bx: i16 = 0i16
+                while bx < sx {
+                    let (tx, _, tz): (i16, i16, i16) = transform_pos(bx, 0i16, bz, sx, sz, brot, bm == 1u8)
+                    assert hit.insert(tz.to_i32() * rsx.to_i32() + tx.to_i32())
+                    bx += 1i16
+                }
+                bz += 1i16
+            }
+            assert hit.len() == (rsx.to_i32() * rsz.to_i32()).to_u64()
+            brot += 1u8
+        }
+        bm += 1u8
+    }
+
+    // Template transformation preserves block count and flips extents on 90-degree turn.
+    let tpl: StructureTemplate = StructureTemplate.new(sx, sy, sz)
+    tpl.add_block(StructBlock { x: 1i16, y: 2i16, z: 3i16, state_id: 77u32, jigsaw_tag: 0u16, face: FACE_EAST })
+    let rtpl: StructureTemplate = tpl.transformed(1u8, false)
+    assert rtpl.sx == sz && rtpl.sy == sy && rtpl.sz == sx
+    assert rtpl.blocks.len() == 1u64
+    assert rtpl.blocks[0u64].face == FACE_SOUTH
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_noise_hot_path(
+    graph: DensityGraph,
+    perlin: PerlinNoise,
+    biomes: BiomeIndex,
+    mut scratch: [f64],
+) -> f64 {
+    let acc: f64 = 0.0f64
+    let i: i32 = 0i32
+    while i < 64i32 {
+        let x: f64 = i.to_f64() * 1.5f64
+        let y: f64 = (i % 32i32).to_f64()
+        let z: f64 = -i.to_f64() * 0.75f64
+        let p: f64 = perlin.sample3(x * 0.05f64, y * 0.05f64, z * 0.05f64)
+        let d: f64 = graph.eval_point(x, y, z, mut scratch)
+        let pt: ClimatePoint = ClimatePoint.from_f64(p, d, 0.1f64, -0.1f64, 0.0f64, 0.0f64, 0.0f64)
+        let bid: u16 = biomes.find(pt)
+        acc += p + d + bid.to_f64() * 1.0e-3f64
+        i += 1i32
+    }
+    acc
+}
+
+test "zero_heap_allocations_hot_path" {
+    let perlin: PerlinNoise = PerlinNoise.from_seed(1234u64)
+    let g: DensityGraph = DensityGraph.new()
+    let amps: [f64; 2] = [1.0f64, 0.5f64]
+    let nid: u32 = g.add_noise(NormalNoise.from_seed(5678u64, -4i32, amps))
+    let sp: CubicSpline = CubicSpline.new()
+    sp.add_knot(-1.0f64, -1.0f64, 1.0f64)
+    sp.add_knot(1.0f64, 1.0f64, 1.0f64)
+    let sid: u32 = g.add_spline(move sp)
+    let n: u32 = g.op_noise3d(nid, 0.5f64, 0.5f64)
+    let sn: u32 = g.op_spline(sid, n)
+    let yg: u32 = g.op_y_grad(0.0f64, 32.0f64, 1.0f64, -1.0f64)
+    let _ = g.op_add(sn, yg)
+
+    let biomes: BiomeIndex = BiomeIndex.new(0u16)
+    let k: i32 = 0i32
+    while k < 16i32 {
+        let t: i32 = k * 1000i32 - 8000i32
+        biomes.add(
+            ClimateRange {
+                temp: ClimateSpan.new(t, t + 1000i32),
+                humid: ClimateSpan.new(-10000i32, 10000i32),
+                cont: ClimateSpan.new(-10000i32, 10000i32),
+                erosion: ClimateSpan.new(-10000i32, 10000i32),
+                depth: ClimateSpan.new(-10000i32, 10000i32),
+                weird: ClimateSpan.new(-10000i32, 10000i32),
+                offset: 0i32,
+            },
+            k.to_u16(),
+        )
+        k += 1i32
+    }
+
+    let scratch: [f64; 8] = [0.0f64; 8]
+    let sum: f64 = zero_alloc_noise_hot_path(g, perlin, biomes, mut scratch)
+    assert std.f64.is_finite(sum)
+}

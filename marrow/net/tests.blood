@@ -1,0 +1,883 @@
+namespace net
+
+// ---------------------------------------------------------------------------
+// Deterministic SplitMix64 PRNG and test helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Rng {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+priv fn rng_new(seed: u64) -> Rng {
+    let r: Rng = Rng { state: seed ^ 0xA076_1D64_78BD_642Fu64 }
+    let _warm: u64 = rng_next(mut r)
+    r
+}
+
+priv fn rng_range(mut r: Rng, lo: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= lo {
+        return lo
+    }
+    lo + (rng_next(mut r) % (hi_excl - lo))
+}
+
+priv fn rng_str(mut r: Rng, max_len: u64) -> str fails { std.Malformed } {
+    let n: u64 = rng_range(mut r, 0u64, max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        let pick: u64 = rng_range(mut r, 0u64, 10u64)
+        let rem: u64 = n - b.len()
+        if pick == 0u64 && rem >= 2u64 {
+            // U+00E9 'e' with acute
+            b.push_byte(0xC3u8)
+            b.push_byte(0xA9u8)
+        } else if pick == 1u64 && rem >= 3u64 {
+            // U+2603 snowman
+            b.push_byte(0xE2u8)
+            b.push_byte(0x98u8)
+            b.push_byte(0x83u8)
+        } else if pick == 2u64 && rem >= 4u64 {
+            // U+1F525 fire
+            b.push_byte(0xF0u8)
+            b.push_byte(0x9Fu8)
+            b.push_byte(0x94u8)
+            b.push_byte(0xA5u8)
+        } else {
+            let ch: u8 = (32u64 + rng_range(mut r, 0u64, 95u64)).to_u8()
+            b.push_byte(ch)
+        }
+    }
+    b.to_str()?
+}
+
+priv fn catch_net_err_u64(res: Result<u64, NetError>) -> Option<NetError> {
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv enum BitOp {
+    Bit(bool),
+    Bits { val: u64, width: u8 },
+    VarU32(u32),
+    VarU64(u64),
+    VarI32(i32),
+    VarI64(i64),
+    Quant { v: f32, lo: f32, hi: f32, bits: u8 },
+    Text(str),
+    Align,
+}
+
+priv fn pick_edge_u32(mut r: Rng) -> u32 {
+    let k: u64 = rng_range(mut r, 0u64, 12u64)
+    if k == 0u64 { 0u32 }
+    else if k == 1u64 { 1u32 }
+    else if k == 2u64 { 127u32 }
+    else if k == 3u64 { 128u32 }
+    else if k == 4u64 { 16383u32 }
+    else if k == 5u64 { 16384u32 }
+    else if k == 6u64 { std.u32.MAX }
+    else { rng_next(mut r).to_u32() }
+}
+
+priv fn pick_edge_u64(mut r: Rng) -> u64 {
+    let k: u64 = rng_range(mut r, 0u64, 10u64)
+    if k == 0u64 { 0u64 }
+    else if k == 1u64 { 127u64 }
+    else if k == 2u64 { 128u64 }
+    else if k == 3u64 { std.u32.MAX.to_u64() }
+    else if k == 4u64 { std.u64.MAX }
+    else { rng_next(mut r) }
+}
+
+priv fn pick_edge_i32(mut r: Rng) -> i32 {
+    let k: u64 = rng_range(mut r, 0u64, 10u64)
+    if k == 0u64 { 0i32 }
+    else if k == 1u64 { -1i32 }
+    else if k == 2u64 { 1i32 }
+    else if k == 3u64 { std.i32.MIN }
+    else if k == 4u64 { std.i32.MAX }
+    else { rng_next(mut r).to_i32() }
+}
+
+priv fn pick_edge_i64(mut r: Rng) -> i64 {
+    let k: u64 = rng_range(mut r, 0u64, 10u64)
+    if k == 0u64 { 0i64 }
+    else if k == 1u64 { -1i64 }
+    else if k == 2u64 { 1i64 }
+    else if k == 3u64 { std.i64.MIN }
+    else if k == 4u64 { std.i64.MAX }
+    else { rng_next(mut r).to_i64() }
+}
+
+priv fn replay_ops(ops: Vec<BitOp>, data: [u8]) fails { NetError } {
+    let reader: BitReader = BitReader.new(data)
+    let i: u64 = 0u64
+    while i < ops.len() {
+        match ops[i] {
+            .Bit(_) => {
+                let _b: bool = reader.read_bit()?
+            }
+            .Bits { width, .. } => {
+                let _v: u64 = reader.read_bits(width)?
+            }
+            .VarU32(_) => {
+                let _v: u32 = reader.read_var_u32()?
+            }
+            .VarU64(_) => {
+                let _v: u64 = reader.read_var_u64()?
+            }
+            .VarI32(_) => {
+                let _v: i32 = reader.read_var_i32()?
+            }
+            .VarI64(_) => {
+                let _v: i64 = reader.read_var_i64()?
+            }
+            .Quant { lo, hi, bits, .. } => {
+                let _v: f32 = reader.read_quant_f32(lo, hi, bits)?
+            }
+            .Text(_) => {
+                let _s: str = reader.read_str(256u32)?
+            }
+            .Align => {
+                reader.align_byte()
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn replay_err(ops: Vec<BitOp>, data: [u8]) -> Option<NetError> {
+    let res: Result<(), NetError> = try {
+        replay_ops(ops, data)?
+    }
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn decode_hello_err(raw: [u8]) -> Option<NetError> {
+    let res: Result<Vec<HandshakeMod>, NetError> = try {
+        decode_hello(raw)?
+    }
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn read_str_err(mut r: BitReader, max_bytes: u32) -> Option<NetError> {
+    let res: Result<str, NetError> = try {
+        r.read_str(max_bytes)?
+    }
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. BitWriter / BitReader unit & 300-case property tests
+// ---------------------------------------------------------------------------
+
+test "net_bits_zigzag_and_varint_extremes" {
+    assert zigzag_encode_i32(0i32) == 0u32
+    assert zigzag_encode_i32(-1i32) == 1u32
+    assert zigzag_encode_i32(1i32) == 2u32
+    assert zigzag_encode_i32(-2i32) == 3u32
+    assert zigzag_encode_i32(std.i32.MAX) == std.u32.MAX - 1u32
+    assert zigzag_encode_i32(std.i32.MIN) == std.u32.MAX
+
+    assert zigzag_decode_i32(0u32) == 0i32
+    assert zigzag_decode_i32(1u32) == -1i32
+    assert zigzag_decode_i32(2u32) == 1i32
+    assert zigzag_decode_i32(std.u32.MAX - 1u32) == std.i32.MAX
+    assert zigzag_decode_i32(std.u32.MAX) == std.i32.MIN
+
+    assert zigzag_encode_i64(0i64) == 0u64
+    assert zigzag_encode_i64(-1i64) == 1u64
+    assert zigzag_encode_i64(1i64) == 2u64
+    assert zigzag_encode_i64(std.i64.MAX) == std.u64.MAX - 1u64
+    assert zigzag_encode_i64(std.i64.MIN) == std.u64.MAX
+    assert zigzag_decode_i64(std.u64.MAX - 1u64) == std.i64.MAX
+    assert zigzag_decode_i64(std.u64.MAX) == std.i64.MIN
+
+    let w: BitWriter = BitWriter.new()
+    w.write_var_u32(0u32)
+    w.write_var_u32(std.u32.MAX)
+    w.write_var_u64(0u64)
+    w.write_var_u64(std.u64.MAX)
+    w.write_var_i32(std.i32.MIN)
+    w.write_var_i32(std.i32.MAX)
+    w.write_var_i64(std.i64.MIN)
+    w.write_var_i64(std.i64.MAX)
+    let raw: Vec<u8> = w.finish()
+    let r: BitReader = BitReader.new(raw)
+    assert r.read_var_u32()? == 0u32
+    assert r.read_var_u32()? == std.u32.MAX
+    assert r.read_var_u64()? == 0u64
+    assert r.read_var_u64()? == std.u64.MAX
+    assert r.read_var_i32()? == std.i32.MIN
+    assert r.read_var_i32()? == std.i32.MAX
+    assert r.read_var_i64()? == std.i64.MIN
+    assert r.read_var_i64()? == std.i64.MAX
+    assert r.is_eof()
+}
+
+test "net_bits_error_paths_and_edges" {
+    // VarInt u32 overflow: 5th byte 0x10 and 0x80.
+    let ov32_a: [u8; 5] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8]
+    let r1: BitReader = BitReader.new(ov32_a)
+    assert catch_net_err_u64(try { r1.read_var_u32()?.to_u64() }) == .Some(NetError.Overflow)
+
+    let ov32_b: [u8; 6] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8]
+    let r2: BitReader = BitReader.new(ov32_b)
+    assert catch_net_err_u64(try { r2.read_var_u32()?.to_u64() }) == .Some(NetError.Overflow)
+
+    // VarInt u64 overflow: 10th byte 0x02.
+    let ov64: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8]
+    let r3: BitReader = BitReader.new(ov64)
+    assert catch_net_err_u64(try { r3.read_var_u64()? }) == .Some(NetError.Overflow)
+
+    // Invalid bit widths 0 and 65.
+    let w: BitWriter = BitWriter.new()
+    assert catch_net_err_u64(try { w.write_bits(1u64, 0u8)?; 0u64 }) == .Some(NetError.Overflow)
+    assert catch_net_err_u64(try { w.write_bits(1u64, 65u8)?; 0u64 }) == .Some(NetError.Overflow)
+    let one: [u8; 1] = [0xAAu8]
+    let r4: BitReader = BitReader.new(one)
+    assert catch_net_err_u64(try { r4.read_bits(0u8)? }) == .Some(NetError.Overflow)
+    assert catch_net_err_u64(try { r4.read_bits(65u8)? }) == .Some(NetError.Overflow)
+    assert r4.bit_pos() == 0u64
+
+    // Failed read_bits leaves cursor unchanged.
+    assert r4.read_bits(3u8)? == 2u64
+    assert catch_net_err_u64(try { r4.read_bits(6u8)? }) == .Some(NetError.Eof)
+    assert r4.bit_pos() == 3u64
+    assert r4.read_bits(5u8)? == (0xAAu64 >> 3u64)
+
+    // String max_bytes guard on write and read.
+    let ws: BitWriter = BitWriter.new()
+    assert catch_net_err_u64(try { ws.write_str("hello", 4u32)?; 0u64 }) == .Some(NetError.TooLong)
+    ws.write_str("hello", 5u32)?
+    let sb: Vec<u8> = ws.finish()
+    let rs: BitReader = BitReader.new(sb)
+    assert read_str_err(mut rs, 4u32) == .Some(NetError.TooLong)
+
+    // Bad UTF-8 rejected both aligned and unaligned.
+    let bad_utf8: [u8; 3] = [2u8, 0xFFu8, 0xFEu8]
+    let ru1: BitReader = BitReader.new(bad_utf8)
+    assert read_str_err(mut ru1, 8u32) == .Some(NetError.BadUtf8)
+
+    let wu: BitWriter = BitWriter.new()
+    wu.write_bits(0b101u64, 3u8)?
+    wu.write_bytes(bad_utf8)
+    let bad_u_vec: Vec<u8> = wu.finish()
+    let ru2: BitReader = BitReader.new(bad_u_vec)
+    assert ru2.read_bits(3u8)? == 0b101u64
+    assert read_str_err(mut ru2, 8u32) == .Some(NetError.BadUtf8)
+
+    // Quantized float edge cases: degenerate lo==hi, NaN, +/-Inf, invalid args, 1-bit & 32-bit.
+    let nan32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pinf32: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let ninf32: f32 = std.f32.from_bits(0xFF80_0000u32)
+    let wq: BitWriter = BitWriter.new()
+    assert catch_net_err_u64(try { wq.write_quant_f32(0.0f32, 0.0f32, 1.0f32, 0u8)?; 0u64 }) == .Some(NetError.Overflow)
+    assert catch_net_err_u64(try { wq.write_quant_f32(0.0f32, 0.0f32, 1.0f32, 33u8)?; 0u64 }) == .Some(NetError.Overflow)
+    assert catch_net_err_u64(try { wq.write_quant_f32(0.0f32, 2.0f32, 1.0f32, 8u8)?; 0u64 }) == .Some(NetError.Overflow)
+    assert catch_net_err_u64(try { wq.write_quant_f32(0.0f32, nan32, 1.0f32, 8u8)?; 0u64 }) == .Some(NetError.Overflow)
+    wq.write_quant_f32(42.0f32, 5.0f32, 5.0f32, 4u8)?
+    wq.write_quant_f32(nan32, -10.0f32, 10.0f32, 8u8)?
+    wq.write_quant_f32(ninf32, -10.0f32, 10.0f32, 8u8)?
+    wq.write_quant_f32(pinf32, -10.0f32, 10.0f32, 8u8)?
+    wq.write_quant_f32(0.9f32, 0.0f32, 1.0f32, 1u8)?
+    wq.write_quant_f32(-180.0f32, -180.0f32, 180.0f32, 32u8)?
+    wq.write_quant_f32(180.0f32, -180.0f32, 180.0f32, 32u8)?
+    let qb: Vec<u8> = wq.finish()
+    let rq: BitReader = BitReader.new(qb)
+    assert rq.read_quant_f32(5.0f32, 5.0f32, 4u8)? == 5.0f32
+    assert rq.read_quant_f32(-10.0f32, 10.0f32, 8u8)? == -10.0f32
+    assert rq.read_quant_f32(-10.0f32, 10.0f32, 8u8)? == -10.0f32
+    assert rq.read_quant_f32(-10.0f32, 10.0f32, 8u8)? == 10.0f32
+    assert rq.read_quant_f32(0.0f32, 1.0f32, 1u8)? == 1.0f32
+    assert rq.read_quant_f32(-180.0f32, 180.0f32, 32u8)? == -180.0f32
+    assert rq.read_quant_f32(-180.0f32, 180.0f32, 32u8)? == 180.0f32
+    assert rq.bit_pos() == 93u64
+    assert rq.remaining_bits() == 3u64
+    assert rq.remaining_bytes() == 0u64
+    rq.align_byte()
+    assert rq.byte_pos() == 12u64
+    assert rq.is_eof()
+
+    // Reusable BitWriter via with_capacity, flush_view, and clear.
+    let rw: BitWriter = BitWriter.with_capacity(16u64)
+    rw.write_bits(0b10110u64, 5u8)?
+    assert rw.flush_view().len() == 1u64
+    rw.clear()
+    assert rw.bit_len() == 0u64 && rw.byte_len() == 0u64
+}
+
+test "net_bits_property_300_cases_roundtrip_and_truncation" {
+    let rng: Rng = rng_new(0x5EED_2026_1222u64)
+    let case_idx: u64 = 0u64
+    while case_idx < 300u64 {
+        let op_count: u64 = rng_range(mut rng, 1u64, 18u64)
+        let ops: Vec<BitOp> = Vec.with_capacity<BitOp>(op_count)
+        let w: BitWriter = BitWriter.new()
+
+        let oi: u64 = 0u64
+        while oi < op_count {
+            let kind: u64 = rng_range(mut rng, 0u64, 9u64)
+            if kind == 0u64 {
+                let b: bool = (rng_next(mut rng) & 1u64) != 0u64
+                w.write_bit(b)
+                ops.push(BitOp.Bit(b))
+            } else if kind == 1u64 {
+                let width: u8 = rng_range(mut rng, 1u64, 65u64).to_u8()
+                let raw_v: u64 = rng_next(mut rng)
+                let val: u64 = if width == 64u8 {
+                    raw_v
+                } else {
+                    raw_v & ((1u64 << width.to_u64()) - 1u64)
+                }
+                w.write_bits(raw_v, width)?
+                ops.push(BitOp.Bits { val: val, width: width })
+            } else if kind == 2u64 {
+                let v: u32 = pick_edge_u32(mut rng)
+                w.write_var_u32(v)
+                ops.push(BitOp.VarU32(v))
+            } else if kind == 3u64 {
+                let v: u64 = pick_edge_u64(mut rng)
+                w.write_var_u64(v)
+                ops.push(BitOp.VarU64(v))
+            } else if kind == 4u64 {
+                let v: i32 = pick_edge_i32(mut rng)
+                w.write_var_i32(v)
+                ops.push(BitOp.VarI32(v))
+            } else if kind == 5u64 {
+                let v: i64 = pick_edge_i64(mut rng)
+                w.write_var_i64(v)
+                ops.push(BitOp.VarI64(v))
+            } else if kind == 6u64 {
+                let lo: f32 = (rng_range(mut rng, 0u64, 2000u64).to_i64() - 1000i64).to_f32() * 0.25f32
+                let span: f32 = (rng_range(mut rng, 1u64, 1000u64)).to_f32() * 0.5f32
+                let hi: f32 = lo + span
+                let unit: f32 = (rng_next(mut rng) & 0x00FF_FFFFu64).to_f32() / 16777215.0f32
+                let v: f32 = lo + span * unit
+                let bits: u8 = rng_range(mut rng, 1u64, 33u64).to_u8()
+                w.write_quant_f32(v, lo, hi, bits)?
+                ops.push(BitOp.Quant { v: v, lo: lo, hi: hi, bits: bits })
+            } else if kind == 7u64 {
+                let s: str = rng_str(mut rng, 20u64)?
+                w.write_str(s, 256u32)?
+                ops.push(BitOp.Text(s.clone()))
+            } else {
+                w.align_byte()
+                ops.push(BitOp.Align)
+            }
+            oi += 1u64
+        }
+
+        let encoded_bits: u64 = w.bit_len()
+        let encoded_bytes: u64 = w.byte_len()
+        let buf: Vec<u8> = w.finish()
+        assert buf.len() == encoded_bytes
+
+        // Exact round-trip decode.
+        let r: BitReader = BitReader.new(buf)
+        let di: u64 = 0u64
+        while di < ops.len() {
+            match ops[di] {
+                .Bit(exp) => assert r.read_bit()? == exp,
+                .Bits { val, width } => assert r.read_bits(width)? == val,
+                .VarU32(exp) => assert r.read_var_u32()? == exp,
+                .VarU64(exp) => assert r.read_var_u64()? == exp,
+                .VarI32(exp) => assert r.read_var_i32()? == exp,
+                .VarI64(exp) => assert r.read_var_i64()? == exp,
+                .Quant { v, lo, hi, bits } => {
+                    let got: f32 = r.read_quant_f32(lo, hi, bits)?
+                    let max_q: f64 = ((1u64 << bits.to_u64()) - 1u64).to_f64()
+                    let step: f64 = (hi.to_f64() - lo.to_f64()) / max_q
+                    let err: f64 = std.f64.abs(got.to_f64() - v.to_f64())
+                    assert err <= step * 0.5f64 + 1.0e-3f64
+                }
+                .Text(exp) => {
+                    let got: str = r.read_str(256u32)?
+                    assert got == exp
+                }
+                .Align => r.align_byte(),
+            }
+            di += 1u64
+        }
+        assert r.bit_pos() == encoded_bits
+
+        // Every strict byte truncation must fail with Eof.
+        let t: u64 = 0u64
+        while t < buf.len() {
+            let err: Option<NetError> = replay_err(ops, buf[0u64..t])
+            assert err == .Some(NetError.Eof)
+            t += 1u64
+        }
+
+        case_idx += 1u64
+    }
+    assert case_idx == 300u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. PacketRouter & RateBucket tests
+// ---------------------------------------------------------------------------
+
+priv fn validate_err(
+    router: PacketRouter,
+    mut bucket: RateBucket,
+    tick: u64,
+    from_client: bool,
+    ch: u64,
+    len: u32
+) -> Result<u32, NetError> {
+    try {
+        validate_inbound(router, mut bucket, tick, from_client, ch, len)?
+    }
+}
+
+test "net_router_side_size_and_rate_limit" {
+    let router: PacketRouter = PacketRouter.with_limits(100i64, 250i64, 2i32, 3i32)
+    let ch_c2s: u64 = channel_hash("siphon:click")
+    let ch_s2c: u64 = channel_hash("siphon:sync")
+    let ch_both: u64 = channel_hash("siphon:ping")
+    let ch_huge: u64 = channel_hash("siphon:huge")
+
+    assert !router.register(ch_c2s, 0u8, 64u32, 1u32)
+    assert router.register(ch_c2s, DIR_C2S, 128u32, 10u32)
+    assert !router.register(ch_c2s, DIR_C2S, 128u32, 10u32)
+    assert router.register(ch_s2c, DIR_S2C, 200u32, 20u32)
+    assert router.register(ch_both, DIR_BOTH, 64u32, 30u32)
+    assert router.register(ch_huge, DIR_C2S, std.u32.MAX, 40u32)
+    assert router.channel_count() == 4u64
+
+    let bucket: RateBucket = router.new_bucket(100u64)
+
+    // Unknown channel & wrong side do not consume tokens.
+    assert validate_err(router, mut bucket, 100u64, true, 999u64, 8u32) is .Err(NetError.UnknownChannel)
+    assert validate_err(router, mut bucket, 100u64, false, ch_c2s, 8u32) is .Err(NetError.WrongSide)
+    assert validate_err(router, mut bucket, 100u64, true, ch_s2c, 8u32) is .Err(NetError.WrongSide)
+    assert bucket.tokens_bytes == 250i64 && bucket.tokens_pkts == 3i32
+
+    // Channel max_bytes and global MAX_PACKET_BYTES checks.
+    assert validate_err(router, mut bucket, 100u64, true, ch_c2s, 129u32) is .Err(NetError.PacketTooLarge)
+    assert validate_err(router, mut bucket, 100u64, true, ch_huge, MAX_PACKET_BYTES + 1u32) is .Err(NetError.PacketTooLarge)
+    assert bucket.tokens_bytes == 250i64 && bucket.tokens_pkts == 3i32
+
+    // Valid C2S, S2C, BOTH packets drain packet burst (3).
+    assert validate_inbound(router, mut bucket, 100u64, true, ch_c2s, 10u32)? == 10u32
+    assert validate_inbound(router, mut bucket, 100u64, false, ch_s2c, 10u32)? == 20u32
+    assert validate_inbound(router, mut bucket, 100u64, true, ch_both, 10u32)? == 30u32
+    assert bucket.tokens_pkts == 0i32 && bucket.tokens_bytes == 220i64
+
+    // Packet bucket tripped; tick rollback must NOT refill.
+    assert validate_err(router, mut bucket, 100u64, true, ch_both, 1u32) is .Err(NetError.RateLimited)
+    assert validate_err(router, mut bucket, 50u64, true, ch_both, 1u32) is .Err(NetError.RateLimited)
+    assert bucket.last_tick == 100u64
+
+    // 1 tick refills 2 pkts and caps bytes at 250.
+    assert validate_inbound(router, mut bucket, 101u64, false, ch_both, 64u32)? == 30u32
+    assert bucket.tokens_pkts == 1i32 && bucket.tokens_bytes == 186i64
+
+    // 1 more tick -> bytes capped at 250, pkts capped at 3. Drain byte bucket.
+    assert validate_inbound(router, mut bucket, 102u64, false, ch_s2c, 200u32)? == 20u32
+    assert bucket.tokens_bytes == 50i64 && bucket.tokens_pkts == 2i32
+    assert validate_err(router, mut bucket, 102u64, true, ch_both, 51u32) is .Err(NetError.RateLimited)
+    assert bucket.tokens_bytes == 50i64
+
+    // Advance 1 tick -> 150 bytes available -> 128-byte packet succeeds.
+    assert validate_inbound(router, mut bucket, 103u64, true, ch_c2s, 128u32)? == 10u32
+    assert bucket.tokens_bytes == 22i64
+
+    // Extreme tick jump to u64.MAX refills without overflow and stays capped at burst.
+    assert validate_inbound(router, mut bucket, std.u64.MAX, true, ch_both, 10u32)? == 30u32
+    assert bucket.tokens_bytes == 240i64 && bucket.tokens_pkts == 2i32
+
+    // Lookup, default constructor, negative-limit clamping, and negative-deficit refill.
+    assert router.lookup(ch_c2s) == .Some(ChannelEntry { hash: ch_c2s, dir_mask: DIR_C2S, max_bytes: 128u32, handler_id: 10u32 })
+    assert router.lookup(999u64) is .None
+    let def_router: PacketRouter = PacketRouter.new()
+    assert def_router.global_max_bytes == MAX_PACKET_BYTES
+    let clamped: PacketRouter = PacketRouter.with_limits(-5i64, -10i64, -1i32, -2i32)
+    assert clamped.bytes_per_tick == 0i64 && clamped.burst_bytes == 0i64 && clamped.pkts_per_tick == 0i32 && clamped.burst_pkts == 0i32
+    let debt: RateBucket = RateBucket.new(std.i64.MIN, -5i32, 0u64)
+    assert validate_err(router, mut debt, 1u64, true, ch_both, 1u32) is .Err(NetError.RateLimited)
+    assert debt.tokens_pkts == -3i32
+    assert validate_inbound(router, mut debt, std.u64.MAX, true, ch_both, 1u32)? == 30u32
+
+    // Unregister removes channel.
+    assert router.unregister(ch_both)
+    assert !router.unregister(ch_both)
+    assert validate_err(router, mut bucket, std.u64.MAX, true, ch_both, 1u32) is .Err(NetError.UnknownChannel)
+}
+
+// ---------------------------------------------------------------------------
+// 3. ChunkTracker & DirtyFields tests
+// ---------------------------------------------------------------------------
+
+test "net_tracking_diffs_overlap_and_disconnect" {
+    let t: ChunkTracker = ChunkTracker.new()
+    let entered: Vec<ChunkPos> = Vec.new<ChunkPos>()
+    let left: Vec<ChunkPos> = Vec.new<ChunkPos>()
+    let viewers: Vec<u32> = Vec.new<u32>()
+
+    // Player 1 enters 2 chunks (with duplicate input).
+    let p1_init: [ChunkCoord; 3] = [
+        ChunkCoord { cx: 1i32, cz: 0i32 },
+        ChunkCoord { cx: 0i32, cz: 0i32 },
+        ChunkCoord { cx: 1i32, cz: 0i32 },
+    ]
+    t.update_player_chunks(1u32, 0i32, p1_init, mut entered, mut left)
+    assert entered.len() == 2u64 && left.len() == 0u64
+    assert entered[0u64] == ChunkPos { dim: 0i32, cx: 0i32, cz: 0i32 }
+    assert entered[1u64] == ChunkPos { dim: 0i32, cx: 1i32, cz: 0i32 }
+    assert t.tracked_chunk_count() == 2u64
+    assert t.player_chunk_count(1u32) == 2u64
+    assert t.is_watching(1u32, 0i32, 0i32, 0i32)
+
+    // Player 2 overlaps on (1, 0) and watches (2, 0).
+    let p2_init: [ChunkCoord; 2] = [
+        ChunkCoord { cx: 1i32, cz: 0i32 },
+        ChunkCoord { cx: 2i32, cz: 0i32 },
+    ]
+    t.update_player_chunks(2u32, 0i32, p2_init, mut entered, mut left)
+    assert entered.len() == 2u64 && left.len() == 0u64
+    assert t.tracked_chunk_count() == 3u64
+    assert t.tracked_player_count() == 2u64
+
+    assert t.viewers_of_chunk(0i32, 1i32, 0i32, mut viewers) == 2u32
+    viewers.sort()
+    assert viewers[0u64] == 1u32 && viewers[1u64] == 2u32
+
+    // Player 1 shifts east: leaves (0, 0), keeps (1, 0), enters (2, 0).
+    let p1_move: [ChunkCoord; 2] = [
+        ChunkCoord { cx: 2i32, cz: 0i32 },
+        ChunkCoord { cx: 1i32, cz: 0i32 },
+    ]
+    t.update_player_chunks(1u32, 0i32, p1_move, mut entered, mut left)
+    assert left.len() == 1u64 && left[0u64] == ChunkPos { dim: 0i32, cx: 0i32, cz: 0i32 }
+    assert entered.len() == 1u64 && entered[0u64] == ChunkPos { dim: 0i32, cx: 2i32, cz: 0i32 }
+    assert t.viewers_of_chunk(0i32, 0i32, 0i32, mut viewers) == 0u32
+    assert t.tracked_chunk_count() == 2u64
+    assert !t.is_watching(1u32, 0i32, 0i32, 0i32)
+
+    // Player 1 teleports to Nether (dim -1): leaves both overworld chunks.
+    let p1_nether: [ChunkCoord; 1] = [ChunkCoord { cx: 0i32, cz: 0i32 }]
+    t.update_player_chunks(1u32, -1i32, p1_nether, mut entered, mut left)
+    assert left.len() == 2u64
+    assert left[0u64].dim == 0i32 && left[1u64].dim == 0i32
+    assert entered.len() == 1u64 && entered[0u64] == ChunkPos { dim: -1i32, cx: 0i32, cz: 0i32 }
+    assert t.viewers_of_chunk(0i32, 1i32, 0i32, mut viewers) == 1u32 && viewers[0u64] == 2u32
+
+    // Player 2 disconnects: overworld chunks pruned, Player 1's nether chunk untouched.
+    t.remove_player(2u32, mut left)
+    assert left.len() == 2u64
+    assert t.player_chunk_count(2u32) == 0u64
+    assert t.tracked_player_count() == 1u64
+    assert t.tracked_chunk_count() == 1u64
+    assert t.viewers_of_chunk(0i32, 2i32, 0i32, mut viewers) == 0u32
+    assert t.viewers_of_chunk(-1i32, 0i32, 0i32, mut viewers) == 1u32 && viewers[0u64] == 1u32
+
+    // Updating Player 1 with an empty slice clears their entry and prunes the chunk.
+    let no_chunks: Vec<ChunkCoord> = Vec.new<ChunkCoord>()
+    t.update_player_chunks(1u32, -1i32, no_chunks, mut entered, mut left)
+    assert entered.len() == 0u64 && left.len() == 1u64
+    assert t.tracked_player_count() == 0u64 && t.tracked_chunk_count() == 0u64
+
+    // Disconnecting unknown player yields empty left.
+    t.remove_player(999u32, mut left)
+    assert left.len() == 0u64
+}
+
+test "net_dirty_fields_256" {
+    let m: DirtyFields = DirtyFields.new()
+    assert !m.any()
+    assert m.count() == 0u32
+
+    let edges: [u8; 8] = [0u8, 1u8, 63u8, 64u8, 127u8, 128u8, 191u8, 255u8]
+    let i: u64 = 0u64
+    while i < edges.len() {
+        m.mark(edges[i])
+        i += 1u64
+    }
+    assert m.any()
+    assert m.count() == 8u32
+    assert m.is_dirty(0u8) && m.is_dirty(63u8) && m.is_dirty(64u8) && m.is_dirty(255u8)
+    assert !m.is_dirty(2u8) && !m.is_dirty(254u8)
+
+    m.unmark(64u8)
+    assert !m.is_dirty(64u8) && m.count() == 7u32
+
+    let other: DirtyFields = DirtyFields.new()
+    other.mark(10u8)
+    other.mark(255u8)
+    m.merge(other)
+    assert m.is_dirty(10u8) && m.count() == 8u32
+
+    m.clear()
+    assert !m.any() && m.count() == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 4. Handshake & Anti-Dupe ScreenTable tests
+// ---------------------------------------------------------------------------
+
+test "net_handshake_codec_and_diff" {
+    let empty: Vec<HandshakeMod> = Vec.new<HandshakeMod>()
+    let enc_empty: Vec<u8> = encode_hello(empty)?
+    assert decode_hello(enc_empty)?.len() == 0u64
+
+    let m_core: HandshakeMod = HandshakeMod { id_hash: channel_hash("marrow"), ver_major: 1u16, ver_minor: 2u16, ver_patch: 3u16, optional: false }
+    let m_opt_srv: HandshakeMod = HandshakeMod { id_hash: channel_hash("srv_opt"), ver_major: 0u16, ver_minor: 1u16, ver_patch: 0u16, optional: true }
+    let m_opt_cli: HandshakeMod = HandshakeMod { id_hash: channel_hash("vitals"), ver_major: 0u16, ver_minor: 1u16, ver_patch: 0u16, optional: true }
+    let m_req_srv: HandshakeMod = HandshakeMod { id_hash: channel_hash("siphon"), ver_major: 2u16, ver_minor: 0u16, ver_patch: 0u16, optional: false }
+    let m_req_cli: HandshakeMod = HandshakeMod { id_hash: channel_hash("extra_req"), ver_major: 1u16, ver_minor: 0u16, ver_patch: 0u16, optional: false }
+    let m_ver_srv: HandshakeMod = HandshakeMod { id_hash: channel_hash("compat"), ver_major: 1u16, ver_minor: 4u16, ver_patch: 0u16, optional: false }
+    let m_ver_cli: HandshakeMod = HandshakeMod { id_hash: channel_hash("compat"), ver_major: 1u16, ver_minor: 3u16, ver_patch: 9u16, optional: false }
+    let m_opt_both_a: HandshakeMod = HandshakeMod { id_hash: channel_hash("optic"), ver_major: 1u16, ver_minor: 0u16, ver_patch: 0u16, optional: true }
+    let m_opt_both_b: HandshakeMod = HandshakeMod { id_hash: channel_hash("optic"), ver_major: 2u16, ver_minor: 0u16, ver_patch: 0u16, optional: true }
+
+    let server: [HandshakeMod; 5] = [m_core, m_opt_srv, m_req_srv, m_ver_srv, m_opt_both_a]
+    let encoded: Vec<u8> = encode_hello(server)?
+    let decoded: Vec<HandshakeMod> = decode_hello(encoded)?
+    assert decoded.len() == 5u64
+    assert decoded[0u64] == m_core && decoded[1u64] == m_opt_srv && decoded[4u64] == m_opt_both_a
+
+    // Every strict truncation fails with Eof.
+    let t: u64 = 0u64
+    while t < encoded.len() {
+        assert decode_hello_err(encoded[0u64..t]) == .Some(NetError.Eof)
+        t += 1u64
+    }
+
+    // Bad magic, bad version, reserved flag, trailing byte, and huge mod count.
+    let bad_magic: Vec<u8> = encoded.clone()
+    bad_magic[0u64] = bad_magic[0u64] ^ 0xFFu8
+    assert decode_hello_err(bad_magic) == .Some(NetError.BadMagic)
+
+    let bad_ver: Vec<u8> = encoded.clone()
+    bad_ver[4u64] = 99u8
+    assert decode_hello_err(bad_ver) == .Some(NetError.BadMagic)
+
+    let bad_flag: Vec<u8> = encoded.clone()
+    bad_flag[HELLO_HEADER_BYTES + 14u64] = 0x02u8
+    assert decode_hello_err(bad_flag) == .Some(NetError.BadMagic)
+
+    let trailing: Vec<u8> = encoded.clone()
+    trailing.push(0u8)
+    assert decode_hello_err(trailing) == .Some(NetError.TooLong)
+
+    let huge_hdr: [u8; 10] = [0u8; 10]
+    wire.put_u32_le(mut huge_hdr, 0u64, HELLO_MAGIC)
+    wire.put_u16_le(mut huge_hdr, 4u64, HELLO_VERSION)
+    wire.put_u32_le(mut huge_hdr, 6u64, HELLO_MAX_MODS + 1u32)
+    assert decode_hello_err(huge_hdr) == .Some(NetError.TooLong)
+
+    // Exact match + optional mods ignored.
+    let srv_ok: [HandshakeMod; 3] = [m_core, m_opt_srv, m_opt_both_a]
+    let cli_ok: [HandshakeMod; 3] = [m_core, m_opt_cli, m_opt_both_b]
+    let d_ok: HelloDiff = diff_hello(srv_ok, cli_ok)
+    assert d_ok.is_compatible()
+
+    // Missing, extra, and version mismatch reported accurately.
+    let client: [HandshakeMod; 5] = [m_core, m_opt_cli, m_req_cli, m_ver_cli, m_opt_both_b]
+    let d: HelloDiff = diff_hello(server, client)
+    assert !d.is_compatible()
+    assert d.missing_on_client.len() == 1u64 && d.missing_on_client[0u64] == m_req_srv
+    assert d.extra_on_client.len() == 1u64 && d.extra_on_client[0u64] == m_req_cli
+    assert d.version_mismatch.len() == 1u64
+    assert d.version_mismatch[0u64].server == m_ver_srv
+    assert d.version_mismatch[0u64].client == m_ver_cli
+
+    // One-side-required mismatch must still be reported; duplicate id_hash entries deduplicate.
+    let m_srv_opt_v1: HandshakeMod = HandshakeMod { id_hash: channel_hash("mix"), ver_major: 1u16, ver_minor: 0u16, ver_patch: 0u16, optional: true }
+    let m_cli_req_v2: HandshakeMod = HandshakeMod { id_hash: channel_hash("mix"), ver_major: 2u16, ver_minor: 0u16, ver_patch: 0u16, optional: false }
+    let d_mix: HelloDiff = diff_hello([m_srv_opt_v1, m_srv_opt_v1], [m_cli_req_v2, m_cli_req_v2])
+    assert !d_mix.is_compatible() && d_mix.version_mismatch.len() == 1u64
+
+    // Encoding more than HELLO_MAX_MODS fails with TooLong.
+    let too_many: Vec<HandshakeMod> = Vec.filled<HandshakeMod>(HELLO_MAX_MODS.to_u64() + 1u64, m_core)
+    let enc_res: Result<Vec<u8>, NetError> = try { encode_hello(too_many)? }
+    assert enc_res is .Err(NetError.TooLong)
+}
+
+test "net_screen_table_all_spoof_rejections" {
+    let table: ScreenTable = ScreenTable.new()
+
+    // 1. Unknown player (no session).
+    assert !validate_click(table, 7u32, 1u32, 0u32, 1u32, 10.5f64, 64.5f64, -5.5f64, 0i32)
+
+    let rev1: u32 = table.open_screen(7u32, 100u32, 42u32, 0i32, 10i32, 64i32, -6i32, 64.0f64, 27u32)
+    assert rev1 == 1u32
+    assert table.len() == 1u64
+
+    // Valid click at exact reach boundary (8 blocks along X from block center 10.5) & last slot.
+    assert validate_click(table, 7u32, 42u32, 26u32, rev1, 18.5f64, 64.5f64, -5.5f64, 0i32)
+
+    // 2. Wrong container_id.
+    assert !validate_click(table, 7u32, 43u32, 0u32, rev1, 10.5f64, 64.5f64, -5.5f64, 0i32)
+
+    // 3. Stale revision.
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev1 + 1u32, 10.5f64, 64.5f64, -5.5f64, 0i32)
+    let rev2: u32 = match table.bump_revision(7u32) {
+        .Some(r) => r,
+        .None => 0u32,
+    }
+    assert rev2 == 2u32
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev1, 10.5f64, 64.5f64, -5.5f64, 0i32)
+    assert validate_click(table, 7u32, 42u32, 0u32, rev2, 10.5f64, 64.5f64, -5.5f64, 0i32)
+
+    // 4. Wrong dimension.
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev2, 10.5f64, 64.5f64, -5.5f64, -1i32)
+
+    // 5. Out-of-bounds slot index.
+    assert !validate_click(table, 7u32, 42u32, 27u32, rev2, 10.5f64, 64.5f64, -5.5f64, 0i32)
+    assert !validate_click(table, 7u32, 42u32, std.u32.MAX, rev2, 10.5f64, 64.5f64, -5.5f64, 0i32)
+
+    // 6. Out-of-range position and non-finite coordinates.
+    let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let inf64: f64 = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev2, 18.501f64, 64.5f64, -5.5f64, 0i32)
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev2, nan64, 64.5f64, -5.5f64, 0i32)
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev2, inf64, 64.5f64, -5.5f64, 0i32)
+
+    // 7. Closed screen (and reopen bumps revision so old rev2 stays invalid).
+    assert table.close(7u32)
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev2, 10.5f64, 64.5f64, -5.5f64, 0i32)
+    let rev_closed: u32 = match table.get(7u32) {
+        .Some(s) => s.revision,
+        .None => 0u32,
+    }
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev_closed, 10.5f64, 64.5f64, -5.5f64, 0i32)
+    let rev3: u32 = table.open_screen(7u32, 100u32, 42u32, 0i32, 10i32, 64i32, -6i32, 64.0f64, 27u32)
+    assert rev3 > rev_closed
+    assert !validate_click(table, 7u32, 42u32, 0u32, rev2, 10.5f64, 64.5f64, -5.5f64, 0i32)
+    assert validate_click(table, 7u32, 42u32, 0u32, rev3, 10.5f64, 64.5f64, -5.5f64, 0i32)
+
+    // Negative max_dist_sq and extreme i32 block coordinates without overflow.
+    table.set(8u32, ScreenSession {
+        screen_id: 1u32,
+        container_id: 1u32,
+        dim: 0i32,
+        bx: std.i32.MAX,
+        by: std.i32.MIN,
+        bz: 0i32,
+        max_dist_sq: -1.0f64,
+        slot_count: 1u32,
+        open: true,
+        revision: 1u32,
+    })
+    assert !validate_click(table, 8u32, 1u32, 0u32, 1u32, std.i32.MAX.to_f64() + 0.5f64, std.i32.MIN.to_f64() + 0.5f64, 0.5f64, 0i32)
+    assert !table.close(999u32)
+    assert table.bump_revision(999u32) is .None
+
+    assert table.remove_player(7u32)
+    assert table.remove_player(8u32)
+    assert table.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-allocation hot-path verification
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(
+    router: PacketRouter,
+    mut bucket: RateBucket,
+    ch: u64,
+    table: ScreenTable,
+    rev: u32,
+    bits_raw: [u8],
+    tracker: ChunkTracker,
+    mut viewers_out: Vec<u32>
+) -> bool {
+    // 1. validate_inbound (success + refill + failure).
+    let r_ok: Result<u32, NetError> = try {
+        validate_inbound(router, mut bucket, 11u64, true, ch, 32u32)?
+    }
+    if !(r_ok is .Ok(77u32)) {
+        return false
+    }
+    let r_rej: Result<u32, NetError> = try {
+        validate_inbound(router, mut bucket, 11u64, true, ch, 9999u32)?
+    }
+    if !(r_rej is .Err(NetError.PacketTooLarge)) {
+        return false
+    }
+
+    // 2. validate_click (accept + reject).
+    if !validate_click(table, 1u32, 5u32, 3u32, rev, 1.5f64, 64.5f64, 2.5f64, 0i32) {
+        return false
+    }
+    if validate_click(table, 1u32, 5u32, 99u32, rev, 1.5f64, 64.5f64, 2.5f64, 0i32) {
+        return false
+    }
+
+    // 3. BitReader.read_bits (and varint/bit/quant).
+    let r: BitReader = BitReader.new(bits_raw)
+    let r_bits: Result<bool, NetError> = try {
+        let a: bool = r.read_bit()?
+        let b: u64 = r.read_bits(13u8)?
+        let c: u64 = r.read_bits(64u8)?
+        let d: i64 = r.read_var_i64()?
+        let q: f32 = r.read_quant_f32(-1.0f32, 1.0f32, 12u8)?
+        a && b == 0x15A3u64 && c == 0xDEAD_BEEF_CAFE_BABEu64 && d == std.i64.MIN && std.f32.is_finite(q)
+    }
+    if !(r_bits is .Ok(true)) {
+        return false
+    }
+
+    // 4. DirtyFields & viewers_of_chunk into pre-allocated buffer.
+    let df: DirtyFields = DirtyFields.new()
+    df.mark(200u8)
+    if !df.is_dirty(200u8) || !df.any() {
+        return false
+    }
+    df.clear()
+    let vc: u32 = tracker.viewers_of_chunk(0i32, 0i32, 0i32, mut viewers_out)
+    vc == 1u32 && !df.any()
+}
+
+test "net_hot_paths_zero_alloc" {
+    let router: PacketRouter = PacketRouter.with_limits(1024i64, 2048i64, 8i32, 16i32)
+    let ch: u64 = channel_hash("test:hot")
+    assert router.register(ch, DIR_C2S, 512u32, 77u32)
+    let bucket: RateBucket = router.new_bucket(10u64)
+
+    let table: ScreenTable = ScreenTable.new()
+    let rev: u32 = table.open_screen(1u32, 1u32, 5u32, 0i32, 1i32, 64i32, 2i32, 64.0f64, 9u32)
+
+    let w: BitWriter = BitWriter.new()
+    w.write_bit(true)
+    w.write_bits(0x15A3u64, 13u8)?
+    w.write_bits(0xDEAD_BEEF_CAFE_BABEu64, 64u8)?
+    w.write_var_i64(std.i64.MIN)
+    w.write_quant_f32(0.25f32, -1.0f32, 1.0f32, 12u8)?
+    let bits_raw: Vec<u8> = w.finish()
+
+    let tracker: ChunkTracker = ChunkTracker.new()
+    let entered: Vec<ChunkPos> = Vec.new<ChunkPos>()
+    let left: Vec<ChunkPos> = Vec.new<ChunkPos>()
+    let c0: [ChunkCoord; 1] = [ChunkCoord { cx: 0i32, cz: 0i32 }]
+    tracker.update_player_chunks(1u32, 0i32, c0, mut entered, mut left)
+    let viewers_out: Vec<u32> = Vec.with_capacity<u32>(4u64)
+
+    assert zero_alloc_hot_paths(router, mut bucket, ch, table, rev, bits_raw, tracker, mut viewers_out)
+}

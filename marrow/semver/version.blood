@@ -1,0 +1,403 @@
+namespace semver
+
+/// Errors returned while parsing SemVer versions, version requirements, or
+/// resolving package dependency graphs.
+@derive(Copy, Eq)
+pub enum SemverError {
+    /// Input string is not a valid SemVer 2.0.0 version.
+    InvalidVersion
+    /// Input string is not a valid SemVer version requirement expression.
+    InvalidReq
+    /// Numeric version component exceeds the `u32` maximum (`4294967295`).
+    Overflow
+    /// No combination of available package releases satisfies all constraints.
+    NoSolution
+    /// Dependency graph contains an unavoidable directed cycle.
+    Cycle
+    /// Catalog contains duplicate releases sharing a `(name, version)` precedence identity.
+    DuplicatePkg
+    /// Backtracking resolver reached its configured `max_steps` search budget.
+    StepLimit
+}
+
+/// Parsed Semantic Versioning 2.0.0 version (`major.minor.patch[-pre][+build]`).
+pub struct Version {
+    /// Major version incremented on incompatible API changes.
+    pub major: u32
+    /// Minor version incremented on backwards-compatible functionality additions.
+    pub minor: u32
+    /// Patch version incremented on backwards-compatible bug fixes.
+    pub patch: u32
+    /// Dot-separated prerelease identifier without leading `-`, or `""` for releases.
+    pub pre: str
+    /// Dot-separated build metadata without leading `+`, or `""` when absent.
+    pub build: str
+}
+
+/// Returns an independent copy of `v`.
+pub fn clone_version(v: Version) -> Version {
+    Version {
+        major: v.major
+        minor: v.minor
+        patch: v.patch
+        pre: v.pre.clone()
+        build: v.build.clone()
+    }
+}
+
+/// Returns `true` when `v` carries a non-empty prerelease tag.
+pub fn is_prerelease(v: Version) -> bool {
+    v.pre.len() > 0u64
+}
+
+/// Returns `true` when `a` and `b` are equal across all fields, including `+build`.
+pub fn version_eq(a: Version, b: Version) -> bool {
+    a.major == b.major && a.minor == b.minor && a.patch == b.patch && a.pre == b.pre && a.build == b.build
+}
+
+/// Returns `true` when `a` and `b` have identical SemVer 2.0.0 precedence (ignoring `+build`).
+pub fn equal_precedence(a: Version, b: Version) -> bool {
+    compare(a, b) == 0i32
+}
+
+/// Parses a strict SemVer 2.0.0 version string (`major.minor.patch[-pre][+build]`).
+///
+/// Rejects whitespace, leading `v`, missing core fields, leading zeroes on numeric
+/// core or prerelease identifiers, empty dot-separated segments, and bytes outside
+/// `[0-9A-Za-z-]`. Fails with `SemverError.Overflow` if `major`, `minor`, or `patch`
+/// exceeds `u32` range.
+pub fn parse_version(s: str) -> Version fails { SemverError } {
+    let n: u64 = s.len()
+    let pos: u64 = 0u64
+
+    let d1: u64 = scan_to_delim(s, pos, n)
+    if d1 >= n || s.byte(d1) != '.' {
+        fail SemverError.InvalidVersion
+    }
+    let major: u32 = parse_u32_segment(s, pos, d1, SemverError.InvalidVersion)?
+    pos = d1 + 1u64
+
+    let d2: u64 = scan_to_delim(s, pos, n)
+    if d2 >= n || s.byte(d2) != '.' {
+        fail SemverError.InvalidVersion
+    }
+    let minor: u32 = parse_u32_segment(s, pos, d2, SemverError.InvalidVersion)?
+    pos = d2 + 1u64
+
+    let d3: u64 = scan_to_delim(s, pos, n)
+    let patch: u32 = parse_u32_segment(s, pos, d3, SemverError.InvalidVersion)?
+    pos = d3
+
+    let pre: str = ""
+    if pos < n && s.byte(pos) == '-' {
+        let pre_start: u64 = pos + 1u64
+        let pre_end: u64 = pre_start
+        while pre_end < n && s.byte(pre_end) != '+' {
+            pre_end += 1u64
+        }
+        validate_dot_idents(s, pre_start, pre_end, 1u8, SemverError.InvalidVersion)?
+        pre = s[pre_start..pre_end].clone()
+        pos = pre_end
+    }
+
+    let build: str = ""
+    if pos < n && s.byte(pos) == '+' {
+        let build_start: u64 = pos + 1u64
+        validate_dot_idents(s, build_start, n, 0u8, SemverError.InvalidVersion)?
+        build = s[build_start..n].clone()
+        pos = n
+    }
+
+    if pos != n {
+        fail SemverError.InvalidVersion
+    }
+
+    Version {
+        major: major
+        minor: minor
+        patch: patch
+        pre: move pre
+        build: move build
+    }
+}
+
+/// Compares `a` and `b` according to SemVer 2.0.0 precedence, returning `-1`, `0`, or `1`.
+///
+/// Build metadata (`+build`) is ignored. Releases sort strictly above prereleases
+/// with the same `major.minor.patch`. Within prerelease identifiers, all-digit
+/// identifiers sort below alphanumeric identifiers and are compared numerically
+/// without integer overflow; alphanumeric identifiers are compared in ASCII order.
+pub fn compare(a: Version, b: Version) -> i32 {
+    if a.major != b.major {
+        return if a.major < b.major { -1i32 } else { 1i32 }
+    }
+    if a.minor != b.minor {
+        return if a.minor < b.minor { -1i32 } else { 1i32 }
+    }
+    if a.patch != b.patch {
+        return if a.patch < b.patch { -1i32 } else { 1i32 }
+    }
+    cmp_prerelease(a.pre, b.pre)
+}
+
+/// Formats `v` into its canonical SemVer 2.0.0 string (`major.minor.patch[-pre][+build]`).
+pub fn format_version(v: Version) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_dec_u64(mut b, v.major.to_u64())
+    b.push_byte('.')
+    push_dec_u64(mut b, v.minor.to_u64())
+    b.push_byte('.')
+    push_dec_u64(mut b, v.patch.to_u64())
+    if v.pre.len() > 0u64 {
+        b.push_byte('-')
+        b.push_str(v.pre)
+    }
+    if v.build.len() > 0u64 {
+        b.push_byte('+')
+        b.push_str(v.build)
+    }
+    finish_utf8(b)
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-'
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn scan_to_delim(s: str, start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end {
+        let c: u8 = s.byte(i)
+        if c == '.' || c == '-' || c == '+' {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn parse_u32_segment(s: str, start: u64, end: u64, invalid_err: SemverError) -> u32 fails { SemverError } {
+    if start >= end {
+        fail invalid_err
+    }
+    let i: u64 = start
+    while i < end {
+        if !is_ascii_digit(s.byte(i)) {
+            fail invalid_err
+        }
+        i += 1u64
+    }
+    if (end - start) > 1u64 && s.byte(start) == '0' {
+        fail invalid_err
+    }
+    let val: u64 = 0u64
+    let j: u64 = start
+    while j < end {
+        let d: u64 = (s.byte(j) - '0').to_u64()
+        if val > 429_496_729u64 || (val == 429_496_729u64 && d > 5u64) {
+            fail SemverError.Overflow
+        }
+        val = val * 10u64 + d
+        j += 1u64
+    }
+    val.to_u32()
+}
+
+// `forbid_leading_zero`: 1 for prerelease identifiers, 0 for build metadata.
+priv fn validate_dot_idents(
+    s: str,
+    start: u64,
+    end: u64,
+    forbid_leading_zero: u8,
+    invalid_err: SemverError,
+) fails { SemverError } {
+    if start >= end {
+        fail invalid_err
+    }
+    let pos: u64 = start
+    loop {
+        let seg_start: u64 = pos
+        let all_digits: bool = true
+        while pos < end && s.byte(pos) != '.' {
+            let c: u8 = s.byte(pos)
+            if !is_ident_char(c) {
+                fail invalid_err
+            }
+            if !is_ascii_digit(c) {
+                all_digits = false
+            }
+            pos += 1u64
+        }
+        let seg_len: u64 = pos - seg_start
+        if seg_len == 0u64 {
+            fail invalid_err
+        }
+        if forbid_leading_zero != 0u8 && all_digits && seg_len > 1u64 && s.byte(seg_start) == '0' {
+            fail invalid_err
+        }
+        if pos >= end {
+            return
+        }
+        // Advance past '.' and require another non-empty identifier.
+        pos += 1u64
+        if pos >= end {
+            fail invalid_err
+        }
+    }
+}
+
+priv fn range_all_digits(s: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cmp_numeric_range(a: str, a_start: u64, a_end: u64, b: str, b_start: u64, b_end: u64) -> i32 {
+    let ai: u64 = a_start
+    while ai + 1u64 < a_end && a.byte(ai) == '0' {
+        ai += 1u64
+    }
+    let bi: u64 = b_start
+    while bi + 1u64 < b_end && b.byte(bi) == '0' {
+        bi += 1u64
+    }
+    let alen: u64 = a_end - ai
+    let blen: u64 = b_end - bi
+    if alen != blen {
+        return if alen < blen { -1i32 } else { 1i32 }
+    }
+    let k: u64 = 0u64
+    while k < alen {
+        let ca: u8 = a.byte(ai + k)
+        let cb: u8 = b.byte(bi + k)
+        if ca != cb {
+            return if ca < cb { -1i32 } else { 1i32 }
+        }
+        k += 1u64
+    }
+    0i32
+}
+
+priv fn cmp_ascii_range(a: str, a_start: u64, a_end: u64, b: str, b_start: u64, b_end: u64) -> i32 {
+    let alen: u64 = a_end - a_start
+    let blen: u64 = b_end - b_start
+    let limit: u64 = if alen < blen { alen } else { blen }
+    let k: u64 = 0u64
+    while k < limit {
+        let ca: u8 = a.byte(a_start + k)
+        let cb: u8 = b.byte(b_start + k)
+        if ca != cb {
+            return if ca < cb { -1i32 } else { 1i32 }
+        }
+        k += 1u64
+    }
+    if alen == blen {
+        0i32
+    } else if alen < blen {
+        -1i32
+    } else {
+        1i32
+    }
+}
+
+priv fn next_dot(s: str, start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end && s.byte(i) != '.' {
+        i += 1u64
+    }
+    i
+}
+
+priv fn cmp_prerelease(a: str, b: str) -> i32 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    if alen == 0u64 && blen == 0u64 {
+        return 0i32
+    }
+    if alen == 0u64 {
+        return 1i32
+    }
+    if blen == 0u64 {
+        return -1i32
+    }
+
+    let apos: u64 = 0u64
+    let bpos: u64 = 0u64
+    loop {
+        let aend: u64 = next_dot(a, apos, alen)
+        let bend: u64 = next_dot(b, bpos, blen)
+        let anum: bool = range_all_digits(a, apos, aend)
+        let bnum: bool = range_all_digits(b, bpos, bend)
+        let ord: i32 = if anum && bnum {
+            cmp_numeric_range(a, apos, aend, b, bpos, bend)
+        } else if anum {
+            -1i32
+        } else if bnum {
+            1i32
+        } else {
+            cmp_ascii_range(a, apos, aend, b, bpos, bend)
+        }
+        if ord != 0i32 {
+            return ord
+        }
+        let a_more: bool = aend < alen
+        let b_more: bool = bend < blen
+        if !a_more && !b_more {
+            return 0i32
+        }
+        if !a_more {
+            return -1i32
+        }
+        if !b_more {
+            return 1i32
+        }
+        apos = aend + 1u64
+        bpos = bend + 1u64
+    }
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    cmp_ascii_range(a, 0u64, a.len(), b, 0u64, b.len()) < 0i32
+}
+
+priv fn push_dec_u64(mut b: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        b.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let count: u64 = 0u64
+    let v: u64 = val
+    while v > 0u64 {
+        digits[count] = '0' + (v % 10u64).to_u8()
+        v = v / 10u64
+        count += 1u64
+    }
+    while count > 0u64 {
+        count -= 1u64
+        b.push_byte(digits[count])
+    }
+}
+
+priv fn finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}

@@ -1,0 +1,545 @@
+namespace net
+
+/// Errors returned by `net` codecs, channel routing, rate limiting, and handshakes.
+@derive(Copy, Eq)
+pub enum NetError {
+    /// Input ended before the requested bits, bytes, or fields could be read.
+    Eof
+    /// Bit width, quantization parameter, or VarInt exceeded its valid numeric range.
+    Overflow
+    /// A string, list, or frame exceeded its declared length limit or had trailing bytes.
+    TooLong
+    /// Decoded string bytes were not valid UTF-8.
+    BadUtf8
+    /// Frame magic number, protocol version, or reserved flag bits were unrecognized.
+    BadMagic
+    /// Inbound packet exhausted the sender's per-player byte or packet token bucket.
+    RateLimited
+    /// Packet arrived on a channel not permitted for the sender's direction.
+    WrongSide
+    /// Packet targeted a channel hash that is not registered on the router.
+    UnknownChannel
+    /// Packet payload exceeded the channel or global maximum byte limit.
+    PacketTooLarge
+}
+
+/// LSB-first growable bit-packed encoder backed by `std.bytes.Bytes`.
+pub struct BitWriter {
+    priv buf: std.bytes.Bytes
+    priv cur_byte: u8
+    priv bit_count: u8
+}
+
+/// Creates an empty `BitWriter` with no initial heap allocation.
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter {
+        buf: std.bytes.Bytes.new(),
+        cur_byte: 0u8,
+        bit_count: 0u8,
+    }
+}
+
+/// Creates an empty `BitWriter` pre-reserved for at least `cap_bytes` bytes.
+pub fn BitWriter.with_capacity(cap_bytes: u64) -> BitWriter {
+    BitWriter {
+        buf: std.bytes.Bytes.with_capacity(cap_bytes),
+        cur_byte: 0u8,
+        bit_count: 0u8,
+    }
+}
+
+/// Resets `w` to empty while retaining its allocated byte capacity.
+pub fn BitWriter.clear(mut w: BitWriter) {
+    w.buf.clear()
+    w.cur_byte = 0u8
+    w.bit_count = 0u8
+}
+
+/// Returns the total number of bits written so far, excluding unaligned trailing padding.
+pub fn BitWriter.bit_len(w: BitWriter) -> u64 {
+    w.buf.len() * 8u64 + w.bit_count.to_u64()
+}
+
+/// Returns the number of bytes required to hold all bits written so far (rounded up).
+pub fn BitWriter.byte_len(w: BitWriter) -> u64 {
+    if w.bit_count > 0u8 {
+        w.buf.len() + 1u64
+    } else {
+        w.buf.len()
+    }
+}
+
+/// Pads the current partial byte with zero bits to advance to the next byte boundary.
+pub fn BitWriter.align_byte(mut w: BitWriter) {
+    if w.bit_count > 0u8 {
+        w.buf.push_byte(w.cur_byte)
+        w.cur_byte = 0u8
+        w.bit_count = 0u8
+    }
+}
+
+/// Writes a single boolean bit (`true` = `1`, `false` = `0`).
+pub fn BitWriter.write_bit(mut w: BitWriter, bit: bool) {
+    if bit {
+        w.cur_byte = w.cur_byte | (1u8 << w.bit_count)
+    }
+    w.bit_count += 1u8
+    if w.bit_count == 8u8 {
+        w.buf.push_byte(w.cur_byte)
+        w.cur_byte = 0u8
+        w.bit_count = 0u8
+    }
+}
+
+priv fn push_raw_byte(mut w: BitWriter, b: u8) {
+    if w.bit_count == 0u8 {
+        w.buf.push_byte(b)
+        return
+    }
+    let shift: u8 = w.bit_count
+    let inv: u8 = 8u8 - shift
+    w.buf.push_byte(w.cur_byte | (b << shift))
+    w.cur_byte = b >> inv
+}
+
+/// Writes the lowest `n` bits of `val` in LSB-first order (`1 <= n <= 64`).
+/// Fails with `NetError.Overflow` if `n == 0` or `n > 64`.
+pub fn BitWriter.write_bits(mut w: BitWriter, val: u64, n: u8) fails { NetError } {
+    if n == 0u8 || n > 64u8 {
+        fail NetError.Overflow
+    }
+    let rem_val: u64 = if n == 64u8 {
+        val
+    } else {
+        val & ((1u64 << n.to_u64()) - 1u64)
+    }
+    let rem_bits: u8 = n
+    while rem_bits > 0u8 {
+        let space: u8 = 8u8 - w.bit_count
+        let take: u8 = if rem_bits < space { rem_bits } else { space }
+        if take == 8u8 {
+            w.buf.push_byte((rem_val & 0xFFu64).to_u8())
+        } else {
+            let chunk_mask: u64 = (1u64 << take.to_u64()) - 1u64
+            let chunk: u8 = (rem_val & chunk_mask).to_u8()
+            w.cur_byte = w.cur_byte | (chunk << w.bit_count)
+            w.bit_count += take
+            if w.bit_count == 8u8 {
+                w.buf.push_byte(w.cur_byte)
+                w.cur_byte = 0u8
+                w.bit_count = 0u8
+            }
+        }
+        rem_val = rem_val >> take.to_u64()
+        rem_bits -= take
+    }
+}
+
+/// Writes all bytes of `src` sequentially without altering bit alignment.
+pub fn BitWriter.write_bytes(mut w: BitWriter, src: [u8]) {
+    if w.bit_count == 0u8 {
+        w.buf.push_bytes(src)
+        return
+    }
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        push_raw_byte(mut w, src[i])
+        i += 1u64
+    }
+}
+
+/// Encodes `val` as an unsigned LEB128 `u32` (1 to 5 bytes).
+pub fn BitWriter.write_var_u32(mut w: BitWriter, val: u32) {
+    let v: u32 = val
+    while v >= 0x80u32 {
+        push_raw_byte(mut w, ((v & 0x7Fu32) | 0x80u32).to_u8())
+        v = v >> 7u32
+    }
+    push_raw_byte(mut w, v.to_u8())
+}
+
+/// Encodes `val` as an unsigned LEB128 `u64` (1 to 10 bytes).
+pub fn BitWriter.write_var_u64(mut w: BitWriter, val: u64) {
+    let v: u64 = val
+    while v >= 0x80u64 {
+        push_raw_byte(mut w, ((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    push_raw_byte(mut w, v.to_u8())
+}
+
+/// Maps a signed `i32` onto `u32` via ZigZag encoding (small magnitudes stay small).
+pub fn zigzag_encode_i32(v: i32) -> u32 {
+    let sign: u32 = if v < 0i32 { std.u32.MAX } else { 0u32 }
+    (v.to_u32() << 1u32) ^ sign
+}
+
+/// Reverses `zigzag_encode_i32` back to the original signed `i32`.
+pub fn zigzag_decode_i32(z: u32) -> i32 {
+    let mask: u32 = if (z & 1u32) != 0u32 { std.u32.MAX } else { 0u32 }
+    ((z >> 1u32) ^ mask).to_i32()
+}
+
+/// Maps a signed `i64` onto `u64` via ZigZag encoding (small magnitudes stay small).
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    let sign: u64 = if v < 0i64 { std.u64.MAX } else { 0u64 }
+    (v.to_u64() << 1u64) ^ sign
+}
+
+/// Reverses `zigzag_encode_i64` back to the original signed `i64`.
+pub fn zigzag_decode_i64(z: u64) -> i64 {
+    let mask: u64 = if (z & 1u64) != 0u64 { std.u64.MAX } else { 0u64 }
+    ((z >> 1u64) ^ mask).to_i64()
+}
+
+/// Encodes `val` as a ZigZag-mapped unsigned LEB128 `i32` (1 to 5 bytes).
+pub fn BitWriter.write_var_i32(mut w: BitWriter, val: i32) {
+    w.write_var_u32(zigzag_encode_i32(val))
+}
+
+/// Encodes `val` as a ZigZag-mapped unsigned LEB128 `i64` (1 to 10 bytes).
+pub fn BitWriter.write_var_i64(mut w: BitWriter, val: i64) {
+    w.write_var_u64(zigzag_encode_i64(val))
+}
+
+/// Quantizes `v` uniformly into `[lo, hi]` using `bits` bits (`1 <= bits <= 32`) with rounding.
+/// Non-finite inputs clamp safely (`+Inf` -> `hi`, `-Inf` and `NaN` -> `lo`).
+/// Fails with `NetError.Overflow` if `bits` is outside `1..=32`, bounds are non-finite, or `hi < lo`.
+pub fn BitWriter.write_quant_f32(
+    mut w: BitWriter,
+    v: f32,
+    lo: f32,
+    hi: f32,
+    bits: u8
+) fails { NetError } {
+    if bits == 0u8 || bits > 32u8 || !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || hi < lo {
+        fail NetError.Overflow
+    }
+    if hi == lo {
+        w.write_bits(0u64, bits)?
+        return
+    }
+    let lo64: f64 = lo.to_f64()
+    let hi64: f64 = hi.to_f64()
+    let clamped: f64 = if !std.f32.is_finite(v) {
+        if v > 0.0f32 { hi64 } else { lo64 }
+    } else {
+        std.num.clamp<f64>(v.to_f64(), lo64, hi64)
+    }
+    let max_q: u64 = (1u64 << bits.to_u64()) - 1u64
+    let norm: f64 = (clamped - lo64) / (hi64 - lo64)
+    let q_f: f64 = std.f64.round(norm * max_q.to_f64())
+    let q: u64 = std.num.clamp<u64>(q_f.to_u64(), 0u64, max_q)
+    w.write_bits(q, bits)?
+}
+
+/// Writes `s` prefixed by its VarInt UTF-8 byte length.
+/// Fails with `NetError.TooLong` if `s.len() > max_bytes`.
+pub fn BitWriter.write_str(mut w: BitWriter, s: str, max_bytes: u32) fails { NetError } {
+    let raw: [u8] = s
+    if raw.len() > max_bytes.to_u64() {
+        fail NetError.TooLong
+    }
+    w.write_var_u32(raw.len().to_u32())
+    w.write_bytes(raw)
+}
+
+/// Flushes any trailing partial byte and borrows the completed backing byte slice.
+/// Callers can reuse the writer across frames via `clear` without re-allocating.
+pub fn BitWriter.flush_view(mut w: BitWriter) -> [u8] {
+    w.align_byte()
+    w.buf.view_of()
+}
+
+/// Flushes any trailing partial byte and returns the owned encoded `Vec<u8>`.
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    let out: std.bytes.Bytes = move w.buf
+    if w.bit_count > 0u8 {
+        out.push_byte(w.cur_byte)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Zero-allocation, `Copy`, LSB-first bit cursor over a borrowed `[u8]` slice.
+///
+/// Invariant: `byte_pos <= data.len()`, `bit_off < 8`, and `byte_pos == data.len() => bit_off == 0`.
+/// Copy a `BitReader` value to bookmark and restore its position without mutating the source slice.
+@derive(Copy)
+pub struct BitReader {
+    priv data: [u8]
+    priv byte_pos: u64
+    priv bit_off: u8
+}
+
+/// Creates a `BitReader` positioned at bit `0` of `data`.
+pub fn BitReader.new(data: [u8]) -> BitReader {
+    BitReader {
+        data: data,
+        byte_pos: 0u64,
+        bit_off: 0u8,
+    }
+}
+
+/// Returns the current cursor byte index (whole bytes already consumed).
+pub fn BitReader.byte_pos(r: BitReader) -> u64 {
+    r.byte_pos
+}
+
+/// Returns the current cursor position in bits from the start of the buffer.
+pub fn BitReader.bit_pos(r: BitReader) -> u64 {
+    r.byte_pos * 8u64 + r.bit_off.to_u64()
+}
+
+/// Returns `true` when zero unread bits remain in `r`.
+pub fn BitReader.is_eof(r: BitReader) -> bool {
+    r.byte_pos >= r.data.len()
+}
+
+/// Returns the number of full unread 8-bit bytes remaining from the current bit cursor.
+pub fn BitReader.remaining_bytes(r: BitReader) -> u64 {
+    let rem: u64 = r.data.len() - r.byte_pos
+    if r.bit_off == 0u8 {
+        rem
+    } else if rem == 0u64 {
+        0u64
+    } else {
+        rem - 1u64
+    }
+}
+
+/// Returns the exact number of unread bits remaining in `r`.
+pub fn BitReader.remaining_bits(r: BitReader) -> u64 {
+    let rem: u64 = r.data.len() - r.byte_pos
+    if rem == 0u64 {
+        0u64
+    } else {
+        rem * 8u64 - r.bit_off.to_u64()
+    }
+}
+
+priv fn reader_has_bits_small(r: BitReader, n: u8) -> bool {
+    let rem: u64 = r.data.len() - r.byte_pos
+    if rem == 0u64 {
+        return false
+    }
+    if rem >= 9u64 {
+        return true
+    }
+    n.to_u64() <= rem * 8u64 - r.bit_off.to_u64()
+}
+
+/// Discards any remaining bits in the current partial byte to align to the next byte boundary.
+pub fn BitReader.align_byte(mut r: BitReader) {
+    if r.bit_off > 0u8 {
+        r.byte_pos += 1u64
+        r.bit_off = 0u8
+    }
+}
+
+/// Reads a single boolean bit. Leaves `r` unchanged on `NetError.Eof`.
+pub fn BitReader.read_bit(mut r: BitReader) -> bool fails { NetError } {
+    if r.byte_pos >= r.data.len() {
+        fail NetError.Eof
+    }
+    let bit: bool = ((r.data[r.byte_pos] >> r.bit_off) & 1u8) != 0u8
+    r.bit_off += 1u8
+    if r.bit_off == 8u8 {
+        r.byte_pos += 1u64
+        r.bit_off = 0u8
+    }
+    bit
+}
+
+priv fn read_raw_byte(mut r: BitReader) -> u8 fails { NetError } {
+    if r.bit_off == 0u8 {
+        if r.byte_pos >= r.data.len() {
+            fail NetError.Eof
+        }
+        let b: u8 = r.data[r.byte_pos]
+        r.byte_pos += 1u64
+        return b
+    }
+    if r.data.len() - r.byte_pos < 2u64 {
+        fail NetError.Eof
+    }
+    let shift: u8 = r.bit_off
+    let inv: u8 = 8u8 - shift
+    let lo: u8 = r.data[r.byte_pos] >> shift
+    let hi: u8 = r.data[r.byte_pos + 1u64] << inv
+    r.byte_pos += 1u64
+    lo | hi
+}
+
+/// Reads `n` LSB-first bits into the lowest `n` bits of a `u64` (`1 <= n <= 64`).
+/// Fails with `NetError.Overflow` if `n == 0` or `n > 64`, or `NetError.Eof` if fewer than `n`
+/// bits remain. On failure `r` is left unchanged.
+pub fn BitReader.read_bits(mut r: BitReader, n: u8) -> u64 fails { NetError } {
+    if n == 0u8 || n > 64u8 {
+        fail NetError.Overflow
+    }
+    if !reader_has_bits_small(r, n) {
+        fail NetError.Eof
+    }
+    let out: u64 = 0u64
+    let written: u8 = 0u8
+    let rem: u8 = n
+    while rem > 0u8 {
+        let avail: u8 = 8u8 - r.bit_off
+        let take: u8 = if rem < avail { rem } else { avail }
+        let chunk: u64 = if take == 8u8 {
+            r.data[r.byte_pos].to_u64()
+        } else {
+            let mask: u64 = (1u64 << take.to_u64()) - 1u64
+            (r.data[r.byte_pos] >> r.bit_off).to_u64() & mask
+        }
+        out = out | (chunk << written.to_u64())
+        written += take
+        rem -= take
+        r.bit_off += take
+        if r.bit_off == 8u8 {
+            r.byte_pos += 1u64
+            r.bit_off = 0u8
+        }
+    }
+    out
+}
+
+/// Reads `dst.len()` sequential bytes without altering bit alignment.
+/// Leaves `r` unchanged on `NetError.Eof`.
+pub fn BitReader.read_bytes_into(mut r: BitReader, mut dst: [u8]) fails { NetError } {
+    let n: u64 = dst.len()
+    if n > r.remaining_bytes() {
+        fail NetError.Eof
+    }
+    if n == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    if r.bit_off == 0u8 {
+        let base: u64 = r.byte_pos
+        while i < n {
+            dst[i] = r.data[base + i]
+            i += 1u64
+        }
+        r.byte_pos = base + n
+        return
+    }
+    let shift: u8 = r.bit_off
+    let inv: u8 = 8u8 - shift
+    let base: u64 = r.byte_pos
+    while i < n {
+        let lo: u8 = r.data[base + i] >> shift
+        let hi: u8 = r.data[base + i + 1u64] << inv
+        dst[i] = lo | hi
+        i += 1u64
+    }
+    r.byte_pos = base + n
+}
+
+/// Decodes an unsigned LEB128 `u32` (at most 5 bytes).
+/// Fails with `NetError.Eof` on truncation or `NetError.Overflow` on a 5th byte `>= 0x10`.
+pub fn BitReader.read_var_u32(mut r: BitReader) -> u32 fails { NetError } {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    let count: u8 = 0u8
+    while count < 5u8 {
+        let b: u8 = read_raw_byte(mut r)?
+        if count == 4u8 && b >= 0x10u8 {
+            fail NetError.Overflow
+        }
+        result = result | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u32
+        count += 1u8
+    }
+    fail NetError.Overflow
+}
+
+/// Decodes an unsigned LEB128 `u64` (at most 10 bytes).
+/// Fails with `NetError.Eof` on truncation or `NetError.Overflow` on a 10th byte `>= 0x02`.
+pub fn BitReader.read_var_u64(mut r: BitReader) -> u64 fails { NetError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let count: u8 = 0u8
+    while count < 10u8 {
+        let b: u8 = read_raw_byte(mut r)?
+        if count == 9u8 && b >= 0x02u8 {
+            fail NetError.Overflow
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+        count += 1u8
+    }
+    fail NetError.Overflow
+}
+
+/// Decodes a ZigZag-mapped signed LEB128 `i32`.
+pub fn BitReader.read_var_i32(mut r: BitReader) -> i32 fails { NetError } {
+    zigzag_decode_i32(r.read_var_u32()?)
+}
+
+/// Decodes a ZigZag-mapped signed LEB128 `i64`.
+pub fn BitReader.read_var_i64(mut r: BitReader) -> i64 fails { NetError } {
+    zigzag_decode_i64(r.read_var_u64()?)
+}
+
+/// Decodes a `bits`-bit quantized `f32` (`1 <= bits <= 32`) mapped back into `[lo, hi]`.
+/// Fails with `NetError.Overflow` for invalid `bits` or bounds, or `NetError.Eof` on truncation.
+pub fn BitReader.read_quant_f32(
+    mut r: BitReader,
+    lo: f32,
+    hi: f32,
+    bits: u8
+) -> f32 fails { NetError } {
+    if bits == 0u8 || bits > 32u8 || !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || hi < lo {
+        fail NetError.Overflow
+    }
+    let q: u64 = r.read_bits(bits)?
+    if hi == lo {
+        return lo
+    }
+    let max_q: u64 = (1u64 << bits.to_u64()) - 1u64
+    let lo64: f64 = lo.to_f64()
+    let hi64: f64 = hi.to_f64()
+    let t: f64 = q.to_f64() / max_q.to_f64()
+    (lo64 + t * (hi64 - lo64)).to_f32()
+}
+
+/// Reads a VarInt-length-prefixed UTF-8 string capped at `max_bytes`.
+/// Checks `max_bytes` before allocating and validates remaining bytes before decoding UTF-8.
+/// Fails with `NetError.TooLong`, `NetError.Eof`, `NetError.Overflow`, or `NetError.BadUtf8`.
+pub fn BitReader.read_str(mut r: BitReader, max_bytes: u32) -> str fails { NetError } {
+    let byte_len: u64 = r.read_var_u32()?.to_u64()
+    if byte_len > max_bytes.to_u64() {
+        fail NetError.TooLong
+    }
+    if byte_len > r.remaining_bytes() {
+        fail NetError.Eof
+    }
+    if byte_len == 0u64 {
+        return ""
+    }
+    if r.bit_off == 0u8 {
+        let start: u64 = r.byte_pos
+        let end: u64 = start + byte_len
+        r.byte_pos = end
+        return try {
+            std.text.from_utf8_slice(r.data[start..end])?
+        } catch {
+            std.Malformed { .. } => fail NetError.BadUtf8,
+        }
+    }
+    let tmp: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    r.read_bytes_into(mut tmp.view_of_mut())?
+    try {
+        std.text.from_utf8_slice(tmp.view_of())?
+    } catch {
+        std.Malformed { .. } => fail NetError.BadUtf8,
+    }
+}

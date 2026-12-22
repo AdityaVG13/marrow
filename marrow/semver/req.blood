@@ -1,0 +1,580 @@
+namespace semver
+
+/// Comparison operator for a single SemVer comparator clause.
+@derive(Copy, Eq)
+pub enum Op {
+    /// Exact version match (`=`).
+    Exact
+    /// Strictly greater than (`>`).
+    Greater
+    /// Greater than or equal to (`>=`).
+    GreaterEq
+    /// Strictly less than (`<`).
+    Less
+    /// Less than or equal to (`<=`).
+    LessEq
+    /// Tilde requirement allowing patch updates when minor is set (`~`).
+    Tilde
+    /// Caret requirement allowing SemVer-compatible updates (`^` or bare version).
+    Caret
+    /// Wildcard requirement (`*`, `1.*`, `1.2.*`, `x`, `X`).
+    Wildcard
+}
+
+/// A single parsed comparator predicate such as `^1.2.3`, `>=1.0`, `~1`, or `*`.
+pub struct Comparator {
+    /// Comparison operator applied to the version fields.
+    pub op: Op
+    /// Major version, or `.None` for the unrestricted wildcard `*`.
+    pub major: Option<u32>
+    /// Optional minor version component.
+    pub minor: Option<u32>
+    /// Optional patch version component.
+    pub patch: Option<u32>
+    /// Optional prerelease tag without leading `-`, or `""` when absent.
+    pub pre: str
+}
+
+/// A comma-separated conjunction (logical AND) of comparators.
+pub struct ComparatorSet {
+    /// Non-empty list of comparators that must all hold simultaneously.
+    pub comparators: Vec<Comparator>
+}
+
+/// A `||`-separated disjunction (logical OR) of comma-separated comparator sets.
+pub struct VersionReq {
+    /// Non-empty list of alternative comparator sets.
+    pub sets: Vec<ComparatorSet>
+}
+
+/// Returns an independent copy of a `Comparator`.
+pub fn clone_comparator(c: Comparator) -> Comparator {
+    Comparator {
+        op: c.op
+        major: c.major
+        minor: c.minor
+        patch: c.patch
+        pre: c.pre.clone()
+    }
+}
+
+/// Returns an independent copy of a `VersionReq`.
+pub fn clone_req(req: VersionReq) -> VersionReq {
+    let sets: Vec<ComparatorSet> = Vec.with_capacity<ComparatorSet>(req.sets.len())
+    let i: u64 = 0u64
+    while i < req.sets.len() {
+        let src: Vec<Comparator> = req.sets[i].comparators
+        let cmps: Vec<Comparator> = Vec.with_capacity<Comparator>(src.len())
+        let j: u64 = 0u64
+        while j < src.len() {
+            cmps.push(clone_comparator(src[j]))
+            j += 1u64
+        }
+        sets.push(ComparatorSet { comparators: move cmps })
+        i += 1u64
+    }
+    VersionReq { sets: move sets }
+}
+
+/// Parses a SemVer version requirement expression into a `VersionReq`.
+///
+/// Supports `*` (and `1.*`, `1.2.*`, `x`, `X`), bare versions (following Cargo
+/// semantics where `1.2.3` is equivalent to `^1.2.3`), `=`, `^` (including exact
+/// zero-major bounds `^0.2.3` and `^0.0.3`), `~` (`~1.2.3`, `~1.2`, `~1`),
+/// `>=`, `<=`, `>`, `<`, comma-separated AND clauses, and `||`-separated OR
+/// alternatives (`,` binds tighter than `||`).
+pub fn parse_req(s: str) -> VersionReq fails { SemverError } {
+    let n: u64 = s.len()
+    let sets: Vec<ComparatorSet> = []
+    let pos: u64 = 0u64
+    loop {
+        let alt_end: u64 = find_or_delim(s, pos, n)?
+        let set: ComparatorSet = parse_comparator_set(s, pos, alt_end)?
+        sets.push(move set)
+        if alt_end >= n {
+            break
+        }
+        pos = alt_end + 2u64
+    }
+    if sets.len() == 0u64 {
+        fail SemverError.InvalidReq
+    }
+    VersionReq { sets: move sets }
+}
+
+/// Returns `true` if `v` satisfies at least one `||`-separated alternative in `req`.
+///
+/// Matches Cargo prerelease gating: when `v` has a prerelease tag, an alternative
+/// only matches if every comparator in that alternative holds AND at least one
+/// comparator in that alternative specifies a prerelease tag with the exact same
+/// `major.minor.patch` tuple.
+pub fn matches(req: VersionReq, v: Version) -> bool {
+    let i: u64 = 0u64
+    while i < req.sets.len() {
+        if matches_set(req.sets[i], v) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Formats `req` into its canonical string representation.
+pub fn format_req(req: VersionReq) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < req.sets.len() {
+        if i > 0u64 {
+            b.push_str(" || ")
+        }
+        let cmps: Vec<Comparator> = req.sets[i].comparators
+        let j: u64 = 0u64
+        while j < cmps.len() {
+            if j > 0u64 {
+                b.push_str(", ")
+            }
+            push_comparator(mut b, cmps[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+priv fn push_comparator(mut b: std.bytes.Bytes, c: Comparator) {
+    match c.op {
+        Op.Wildcard => {
+            if c.major is .Some(maj) {
+                push_dec_u64(mut b, maj.to_u64())
+                b.push_byte('.')
+                if c.minor is .Some(min) {
+                    push_dec_u64(mut b, min.to_u64())
+                    b.push_byte('.')
+                }
+            }
+            b.push_byte('*')
+            return
+        },
+        Op.Exact => b.push_byte('='),
+        Op.Greater => b.push_byte('>'),
+        Op.GreaterEq => b.push_str(">="),
+        Op.Less => b.push_byte('<'),
+        Op.LessEq => b.push_str("<="),
+        Op.Tilde => b.push_byte('~'),
+        Op.Caret => b.push_byte('^'),
+    }
+    if c.major is .Some(maj) {
+        push_dec_u64(mut b, maj.to_u64())
+    }
+    if c.minor is .Some(min) {
+        b.push_byte('.')
+        push_dec_u64(mut b, min.to_u64())
+    }
+    if c.patch is .Some(pat) {
+        b.push_byte('.')
+        push_dec_u64(mut b, pat.to_u64())
+    }
+    if c.pre.len() > 0u64 {
+        b.push_byte('-')
+        b.push_str(c.pre)
+    }
+}
+
+priv fn find_or_delim(s: str, start: u64, end: u64) -> u64 fails { SemverError } {
+    let i: u64 = start
+    while i < end {
+        if s.byte(i) == '|' {
+            if i + 1u64 < end && s.byte(i + 1u64) == '|' {
+                return i
+            }
+            fail SemverError.InvalidReq
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn trim_range(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && is_ascii_ws(s.byte(lo)) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn parse_comparator_set(s: str, start: u64, end: u64) -> ComparatorSet fails { SemverError } {
+    let bounds: (u64, u64) = trim_range(s, start, end)
+    if bounds.0 >= bounds.1 {
+        fail SemverError.InvalidReq
+    }
+    let cmps: Vec<Comparator> = []
+    let pos: u64 = bounds.0
+    let limit: u64 = bounds.1
+    loop {
+        let comma: u64 = pos
+        while comma < limit && s.byte(comma) != ',' {
+            comma += 1u64
+        }
+        let cmp: Comparator = parse_comparator(s, pos, comma)?
+        cmps.push(move cmp)
+        if comma >= limit {
+            break
+        }
+        pos = comma + 1u64
+    }
+    ComparatorSet { comparators: move cmps }
+}
+
+priv fn is_wild_byte(c: u8) -> bool {
+    c == '*' || c == 'x' || c == 'X'
+}
+
+priv fn parse_comparator(s: str, raw_start: u64, raw_end: u64) -> Comparator fails { SemverError } {
+    let bounds: (u64, u64) = trim_range(s, raw_start, raw_end)
+    let pos: u64 = bounds.0
+    let end: u64 = bounds.1
+    if pos >= end {
+        fail SemverError.InvalidReq
+    }
+
+    let explicit_op: bool = false
+    let op: Op = Op.Caret
+    let first: u8 = s.byte(pos)
+    if first == '=' {
+        explicit_op = true
+        op = Op.Exact
+        pos += 1u64
+    } else if first == '>' {
+        explicit_op = true
+        if pos + 1u64 < end && s.byte(pos + 1u64) == '=' {
+            op = Op.GreaterEq
+            pos += 2u64
+        } else {
+            op = Op.Greater
+            pos += 1u64
+        }
+    } else if first == '<' {
+        explicit_op = true
+        if pos + 1u64 < end && s.byte(pos + 1u64) == '=' {
+            op = Op.LessEq
+            pos += 2u64
+        } else {
+            op = Op.Less
+            pos += 1u64
+        }
+    } else if first == '~' {
+        explicit_op = true
+        op = Op.Tilde
+        pos += 1u64
+    } else if first == '^' {
+        explicit_op = true
+        op = Op.Caret
+        pos += 1u64
+    }
+
+    if explicit_op {
+        while pos < end && (s.byte(pos) == ' ' || s.byte(pos) == '\t') {
+            pos += 1u64
+        }
+    }
+    if pos >= end {
+        fail SemverError.InvalidReq
+    }
+
+    // Unrestricted wildcard (`*`, `x`, `X`) — only permitted without an explicit operator.
+    if (end - pos) == 1u64 && is_wild_byte(s.byte(pos)) {
+        if explicit_op {
+            fail SemverError.InvalidReq
+        }
+        return Comparator {
+            op: Op.Wildcard
+            major: .None
+            minor: .None
+            patch: .None
+            pre: ""
+        }
+    }
+
+    let d1: u64 = scan_to_delim(s, pos, end)
+    let major: u32 = parse_u32_segment(s, pos, d1, SemverError.InvalidReq)?
+    pos = d1
+
+    let minor: Option<u32> = .None
+    let patch: Option<u32> = .None
+    let pre: str = ""
+
+    if pos < end && s.byte(pos) == '.' {
+        pos += 1u64
+        let d2: u64 = scan_to_delim(s, pos, end)
+        if (d2 - pos) == 1u64 && is_wild_byte(s.byte(pos)) {
+            if explicit_op || d2 != end {
+                fail SemverError.InvalidReq
+            }
+            return Comparator {
+                op: Op.Wildcard
+                major: .Some(major)
+                minor: .None
+                patch: .None
+                pre: ""
+            }
+        }
+        let min_val: u32 = parse_u32_segment(s, pos, d2, SemverError.InvalidReq)?
+        minor = .Some(min_val)
+        pos = d2
+
+        if pos < end && s.byte(pos) == '.' {
+            pos += 1u64
+            let d3: u64 = scan_to_delim(s, pos, end)
+            if (d3 - pos) == 1u64 && is_wild_byte(s.byte(pos)) {
+                if explicit_op || d3 != end {
+                    fail SemverError.InvalidReq
+                }
+                return Comparator {
+                    op: Op.Wildcard
+                    major: .Some(major)
+                    minor: minor
+                    patch: .None
+                    pre: ""
+                }
+            }
+            let pat_val: u32 = parse_u32_segment(s, pos, d3, SemverError.InvalidReq)?
+            patch = .Some(pat_val)
+            pos = d3
+        }
+    }
+
+    if pos < end && s.byte(pos) == '-' {
+        if patch.is_none() {
+            fail SemverError.InvalidReq
+        }
+        let pre_start: u64 = pos + 1u64
+        let pre_end: u64 = pre_start
+        while pre_end < end && s.byte(pre_end) != '+' {
+            pre_end += 1u64
+        }
+        validate_dot_idents(s, pre_start, pre_end, 1u8, SemverError.InvalidReq)?
+        pre = s[pre_start..pre_end].clone()
+        pos = pre_end
+    }
+
+    if pos < end && s.byte(pos) == '+' {
+        if patch.is_none() {
+            fail SemverError.InvalidReq
+        }
+        validate_dot_idents(s, pos + 1u64, end, 0u8, SemverError.InvalidReq)?
+        pos = end
+    }
+
+    if pos != end {
+        fail SemverError.InvalidReq
+    }
+
+    Comparator {
+        op: op
+        major: .Some(major)
+        minor: minor
+        patch: patch
+        pre: move pre
+    }
+}
+
+priv fn matches_set(set: ComparatorSet, v: Version) -> bool {
+    let n: u64 = set.comparators.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !matches_comparator(set.comparators[i], v) {
+            return false
+        }
+        i += 1u64
+    }
+    if v.pre.len() == 0u64 {
+        return true
+    }
+    let j: u64 = 0u64
+    while j < n {
+        let c: Comparator = set.comparators[j]
+        if c.pre.len() > 0u64
+            && c.major == .Some(v.major)
+            && c.minor == .Some(v.minor)
+            && c.patch == .Some(v.patch)
+        {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn matches_comparator(c: Comparator, v: Version) -> bool {
+    match c.op {
+        Op.Wildcard => matches_wildcard(c, v),
+        Op.Exact => matches_exact(c, v),
+        Op.Greater => matches_greater(c, v),
+        Op.GreaterEq => matches_greater_eq(c, v),
+        Op.Less => matches_less(c, v),
+        Op.LessEq => matches_less_eq(c, v),
+        Op.Tilde => matches_tilde(c, v),
+        Op.Caret => matches_caret(c, v),
+    }
+}
+
+priv fn matches_wildcard(c: Comparator, v: Version) -> bool {
+    if c.major is .Some(maj) {
+        if v.major != maj {
+            return false
+        }
+    } else {
+        return true
+    }
+    if c.minor is .Some(min) {
+        if v.minor != min {
+            return false
+        }
+    }
+    if c.patch is .Some(pat) {
+        return v.patch == pat
+    }
+    true
+}
+
+priv fn matches_exact(c: Comparator, v: Version) -> bool {
+    let maj: u32 = if c.major is .Some(x) { x } else { return false }
+    if v.major != maj {
+        return false
+    }
+    if c.minor is .Some(min) {
+        if v.minor != min {
+            return false
+        }
+    } else {
+        return true
+    }
+    if c.patch is .Some(pat) {
+        if v.patch != pat {
+            return false
+        }
+        return cmp_prerelease(v.pre, c.pre) == 0i32
+    }
+    true
+}
+
+priv fn matches_greater(c: Comparator, v: Version) -> bool {
+    let maj: u32 = if c.major is .Some(x) { x } else { return false }
+    if v.major != maj {
+        return v.major > maj
+    }
+    let min: u32 = if c.minor is .Some(x) { x } else { return false }
+    if v.minor != min {
+        return v.minor > min
+    }
+    let pat: u32 = if c.patch is .Some(x) { x } else { return false }
+    if v.patch != pat {
+        return v.patch > pat
+    }
+    cmp_prerelease(v.pre, c.pre) > 0i32
+}
+
+priv fn matches_greater_eq(c: Comparator, v: Version) -> bool {
+    let maj: u32 = if c.major is .Some(x) { x } else { return false }
+    if v.major != maj {
+        return v.major > maj
+    }
+    let min: u32 = if c.minor is .Some(x) { x } else { return true }
+    if v.minor != min {
+        return v.minor > min
+    }
+    let pat: u32 = if c.patch is .Some(x) { x } else { return true }
+    if v.patch != pat {
+        return v.patch > pat
+    }
+    cmp_prerelease(v.pre, c.pre) >= 0i32
+}
+
+priv fn matches_less(c: Comparator, v: Version) -> bool {
+    let maj: u32 = if c.major is .Some(x) { x } else { return false }
+    if v.major != maj {
+        return v.major < maj
+    }
+    let min: u32 = if c.minor is .Some(x) { x } else { return false }
+    if v.minor != min {
+        return v.minor < min
+    }
+    let pat: u32 = if c.patch is .Some(x) { x } else { return false }
+    if v.patch != pat {
+        return v.patch < pat
+    }
+    cmp_prerelease(v.pre, c.pre) < 0i32
+}
+
+priv fn matches_less_eq(c: Comparator, v: Version) -> bool {
+    let maj: u32 = if c.major is .Some(x) { x } else { return false }
+    if v.major != maj {
+        return v.major < maj
+    }
+    let min: u32 = if c.minor is .Some(x) { x } else { return true }
+    if v.minor != min {
+        return v.minor < min
+    }
+    let pat: u32 = if c.patch is .Some(x) { x } else { return true }
+    if v.patch != pat {
+        return v.patch < pat
+    }
+    cmp_prerelease(v.pre, c.pre) <= 0i32
+}
+
+priv fn matches_tilde(c: Comparator, v: Version) -> bool {
+    let maj: u32 = if c.major is .Some(x) { x } else { return false }
+    if v.major != maj {
+        return false
+    }
+    let min: u32 = if c.minor is .Some(x) { x } else { return true }
+    if v.minor != min {
+        return false
+    }
+    let pat: u32 = if c.patch is .Some(x) { x } else { return true }
+    if v.patch != pat {
+        return v.patch > pat
+    }
+    cmp_prerelease(v.pre, c.pre) >= 0i32
+}
+
+priv fn matches_caret(c: Comparator, v: Version) -> bool {
+    let maj: u32 = if c.major is .Some(x) { x } else { return false }
+    if v.major != maj {
+        return false
+    }
+    let min: u32 = if c.minor is .Some(x) { x } else { return true }
+    if c.patch is .Some(pat) {
+        if maj > 0u32 {
+            if v.minor != min {
+                return v.minor > min
+            }
+            if v.patch != pat {
+                return v.patch > pat
+            }
+            return cmp_prerelease(v.pre, c.pre) >= 0i32
+        } else if min > 0u32 {
+            if v.minor != min {
+                return false
+            }
+            if v.patch != pat {
+                return v.patch > pat
+            }
+            return cmp_prerelease(v.pre, c.pre) >= 0i32
+        } else {
+            if v.minor != 0u32 || v.patch != pat {
+                return false
+            }
+            return cmp_prerelease(v.pre, c.pre) >= 0i32
+        }
+    }
+    if maj > 0u32 {
+        v.minor >= min
+    } else {
+        v.minor == min
+    }
+}

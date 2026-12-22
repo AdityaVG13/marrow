@@ -1,0 +1,576 @@
+namespace ai
+
+priv const NO_PARENT: u32 = 0xFFFF_FFFFu32
+priv const MAX_GRID_CELLS: u64 = 0x7FFF_FFFFu64
+priv const COST_FLAT: f32 = 1.0f32
+priv const COST_STEP_UP: f32 = 1.5f32
+
+/// Integer world block coordinate used by `AStar3D`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct BlockPos {
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `BlockPos` from `(x, y, z)`.
+pub fn block_pos(x: i32, y: i32, z: i32) -> BlockPos {
+    BlockPos { x: x, y: y, z: z }
+}
+
+/// Summary returned by `AStar3D.find_path` and `AStar3D.find_path_fly`.
+@derive(Copy, Eq)
+pub struct PathResult {
+    /// `true` when the exact `goal` voxel was reached.
+    pub reached: bool
+    /// `true` when the search stopped because `max_expansions` was reached.
+    pub exhausted: bool
+    /// Number of `BlockPos` waypoints written to `out_path` (from `start` to goal or best node).
+    pub len: u32
+    /// Number of unique grid nodes expanded (always `<= max_expansions`).
+    pub expansions: u32
+}
+
+/// Reusable, generation-stamped, bounded-budget 3D A* pathfinder.
+///
+/// Operates on a caller-supplied flattened voxel passability grid in YZX order:
+/// `idx = ((ly * sz) + lz) * sx + lx` where `solid[idx] == 0` is passable and non-zero is solid.
+/// Generation stamps avoid clearing the entire node array between searches, and capacities are
+/// reused across calls.
+pub struct AStar3D {
+    /// Active search stamp (`>= 1`); entries with `seen[i] == stamp` belong to the current search.
+    pub stamp: u32
+    /// Per-cell open/discovered stamp.
+    pub seen: Vec<u32>
+    /// Per-cell closed/expanded stamp.
+    pub closed: Vec<u32>
+    /// Best known path cost `g` per cell for the active stamp.
+    pub g_score: Vec<f32>
+    /// Predecessor flat cell index per cell (`0xFFFF_FFFF` for `start`).
+    pub parent: Vec<u32>
+    /// Binary min-heap storage for queued flat cell indices.
+    pub heap_node: Vec<u32>
+    /// Binary min-heap priority keys (`f = g + h`), parallel to `heap_node`.
+    pub heap_f: Vec<f32>
+}
+
+/// Computes the flattened YZX array index for local voxel `(lx, ly, lz)` in a grid of `(sx, sz)`.
+pub fn voxel_index(lx: u32, ly: u32, lz: u32, sx: u32, sz: u32) -> u64 {
+    ((ly.to_u64() * sz.to_u64()) + lz.to_u64()) * sx.to_u64() + lx.to_u64()
+}
+
+/// Allocates a new `AStar3D` solver with scratch arrays pre-sized for `initial_cells` voxels.
+pub fn AStar3D.new(initial_cells: u64) -> AStar3D {
+    AStar3D {
+        stamp: 0u32
+        seen: Vec.filled<u32>(initial_cells, 0u32)
+        closed: Vec.filled<u32>(initial_cells, 0u32)
+        g_score: Vec.filled<f32>(initial_cells, 0.0f32)
+        parent: Vec.filled<u32>(initial_cells, NO_PARENT)
+        heap_node: Vec.with_capacity<u32>(256u64)
+        heap_f: Vec.with_capacity<f32>(256u64)
+    }
+}
+
+@overflow(wrap)
+priv fn advance_stamp(mut s: AStar3D, total: u64) -> u32 {
+    if s.seen.len() < total {
+        let add: u64 = total - s.seen.len()
+        s.seen.reserve(add)
+        s.closed.reserve(add)
+        s.g_score.reserve(add)
+        s.parent.reserve(add)
+        let k: u64 = 0u64
+        while k < add {
+            s.seen.push(0u32)
+            s.closed.push(0u32)
+            s.g_score.push(0.0f32)
+            s.parent.push(NO_PARENT)
+            k += 1u64
+        }
+    }
+    let next: u32 = s.stamp + 1u32
+    if next == 0u32 {
+        let n: u64 = s.seen.len()
+        let i: u64 = 0u64
+        while i < n {
+            s.seen[i] = 0u32
+            s.closed[i] = 0u32
+            i += 1u64
+        }
+        s.stamp = 1u32
+        1u32
+    } else {
+        s.stamp = next
+        next
+    }
+}
+
+priv fn heap_push(mut nodes: Vec<u32>, mut keys: Vec<f32>, node: u32, f: f32) {
+    let idx: u64 = nodes.len()
+    nodes.push(node)
+    keys.push(f)
+    while idx > 0u64 {
+        let p: u64 = (idx - 1u64) / 2u64
+        if keys[idx] < keys[p] || (keys[idx] == keys[p] && nodes[idx] < nodes[p]) {
+            let tn: u32 = nodes[p]
+            let tf: f32 = keys[p]
+            nodes[p] = nodes[idx]
+            keys[p] = keys[idx]
+            nodes[idx] = tn
+            keys[idx] = tf
+            idx = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut nodes: Vec<u32>, mut keys: Vec<f32>) -> Option<u32> {
+    if nodes.len() == 0u64 {
+        return .None
+    }
+    let top: u32 = nodes[0u64]
+    let last_n: u32 = try { nodes.pop()? } catch { std.NotFound { .. } => return .None }
+    let last_f: f32 = try { keys.pop()? } catch { std.NotFound { .. } => return .None }
+    let rem: u64 = nodes.len()
+    if rem > 0u64 {
+        nodes[0u64] = last_n
+        keys[0u64] = last_f
+        let idx: u64 = 0u64
+        loop {
+            let left: u64 = idx * 2u64 + 1u64
+            let right: u64 = left + 1u64
+            let best: u64 = idx
+            if left < rem
+                && (keys[left] < keys[best] || (keys[left] == keys[best] && nodes[left] < nodes[best]))
+            {
+                best = left
+            }
+            if right < rem
+                && (keys[right] < keys[best] || (keys[right] == keys[best] && nodes[right] < nodes[best]))
+            {
+                best = right
+            }
+            if best == idx {
+                break
+            }
+            let tn: u32 = nodes[idx]
+            let tf: f32 = keys[idx]
+            nodes[idx] = nodes[best]
+            keys[idx] = keys[best]
+            nodes[best] = tn
+            keys[best] = tf
+            idx = best
+        }
+    }
+    .Some(top)
+}
+
+priv fn is_solid(solid: [u8], lx: i32, ly: i32, lz: i32, sx: u32, sz: u32) -> bool {
+    solid[voxel_index(lx.to_u32(), ly.to_u32(), lz.to_u32(), sx, sz)] != 0u8
+}
+
+priv fn heuristic(ax: i32, ay: i32, az: i32, bx: i64, by: i64, bz: i64) -> f32 {
+    let dx: f32 = (ax.to_i64() - bx).to_f32()
+    let dy: f32 = (ay.to_i64() - by).to_f32()
+    let dz: f32 = (az.to_i64() - bz).to_f32()
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn reconstruct(
+    parent: Vec<u32>,
+    end_idx: u32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    sx: u32,
+    sz: u32,
+    max_len: u64,
+    mut out_path: Vec<BlockPos>,
+) -> u32 {
+    out_path.clear()
+    let sx64: u64 = sx.to_u64()
+    let sz64: u64 = sz.to_u64()
+    let cur: u32 = end_idx
+    let steps: u64 = 0u64
+    while cur != NO_PARENT && steps < max_len {
+        let c64: u64 = cur.to_u64()
+        let lx: i32 = (c64 % sx64).to_i32()
+        let yz: u64 = c64 / sx64
+        let lz: i32 = (yz % sz64).to_i32()
+        let ly: i32 = (yz / sz64).to_i32()
+        out_path.push(BlockPos { x: ox + lx, y: oy + ly, z: oz + lz })
+        cur = parent[c64]
+        steps += 1u64
+    }
+    let len: u64 = out_path.len()
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo + 1u64 < hi {
+        hi -= 1u64
+        let tmp: BlockPos = out_path[lo]
+        out_path[lo] = out_path[hi]
+        out_path[hi] = tmp
+        lo += 1u64
+    }
+    len.to_u32()
+}
+
+priv fn grid_total(sx: u32, sy: u32, sz: u32, solid_len: u64) -> Option<u64> {
+    if sx == 0u32 || sy == 0u32 || sz == 0u32 {
+        return .None
+    }
+    let x64: u64 = sx.to_u64()
+    let y64: u64 = sy.to_u64()
+    let z64: u64 = sz.to_u64()
+    if x64 > MAX_GRID_CELLS / y64 {
+        return .None
+    }
+    let xy: u64 = x64 * y64
+    if xy > MAX_GRID_CELLS / z64 {
+        return .None
+    }
+    let total: u64 = xy * z64
+    if solid_len < total {
+        return .None
+    }
+    .Some(total)
+}
+
+priv fn in_local(v: i64, size: u32) -> bool {
+    v >= 0i64 && v < size.to_i64()
+}
+
+priv fn relax(
+    mut s: AStar3D,
+    stamp: u32,
+    u: u32,
+    v: u32,
+    cand_g: f32,
+    vx: i32,
+    vy: i32,
+    vz: i32,
+    gx: i64,
+    gy: i64,
+    gz: i64,
+    mut best_node: u32,
+    mut best_h: f32,
+    mut best_g: f32,
+) {
+    let vi: u64 = v.to_u64()
+    if s.closed[vi] == stamp {
+        return
+    }
+    if s.seen[vi] != stamp || cand_g < s.g_score[vi] {
+        s.seen[vi] = stamp
+        s.g_score[vi] = cand_g
+        s.parent[vi] = u
+        let h: f32 = heuristic(vx, vy, vz, gx, gy, gz)
+        heap_push(mut s.heap_node, mut s.heap_f, v, cand_g + h)
+        if h < best_h || (h == best_h && cand_g < best_g) {
+            best_node = v
+            best_h = h
+            best_g = cand_g
+        }
+    }
+}
+
+priv fn empty_result() -> PathResult {
+    PathResult { reached: false, exhausted: false, len: 0u32, expansions: 0u32 }
+}
+
+/// Finds a grounded path from `start` to `goal` over the local voxel grid `(ox, oy, oz, sx, sy, sz)`.
+///
+/// Supports 4 cardinal horizontal steps, 1-block step-ups (requiring passable headroom above
+/// `start` of the step), and safe drops up to `max_drop` blocks onto solid ground. Uses an
+/// admissible Euclidean heuristic and stops strictly at `max_expansions`, writing the full path
+/// or the closest reachable partial path into `out_path` (from `start` to endpoint).
+pub fn AStar3D.find_path(
+    mut solver: AStar3D,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    solid: [u8],
+    start: BlockPos,
+    goal: BlockPos,
+    max_drop: u32,
+    max_expansions: u32,
+    mut out_path: Vec<BlockPos>,
+) -> PathResult {
+    out_path.clear()
+    let .Some(total) = grid_total(sx, sy, sz, solid.len()) else {
+        return empty_result()
+    }
+    let stx64: i64 = start.x.to_i64() - ox.to_i64()
+    let sty64: i64 = start.y.to_i64() - oy.to_i64()
+    let stz64: i64 = start.z.to_i64() - oz.to_i64()
+    let gx: i64 = goal.x.to_i64() - ox.to_i64()
+    let gy: i64 = goal.y.to_i64() - oy.to_i64()
+    let gz: i64 = goal.z.to_i64() - oz.to_i64()
+    if !in_local(stx64, sx) || !in_local(sty64, sy) || !in_local(stz64, sz) {
+        return empty_result()
+    }
+    let stx: i32 = stx64.to_i32()
+    let sty: i32 = sty64.to_i32()
+    let stz: i32 = stz64.to_i32()
+    if is_solid(solid, stx, sty, stz, sx, sz) {
+        return empty_result()
+    }
+    if stx64 == gx && sty64 == gy && stz64 == gz {
+        out_path.push(start)
+        return PathResult { reached: true, exhausted: false, len: 1u32, expansions: 0u32 }
+    }
+    if max_expansions == 0u32 {
+        out_path.push(start)
+        return PathResult { reached: false, exhausted: true, len: 1u32, expansions: 0u32 }
+    }
+
+    let stamp: u32 = advance_stamp(mut solver, total)
+    solver.heap_node.clear()
+    solver.heap_f.clear()
+
+    let start_idx: u32 = voxel_index(stx.to_u32(), sty.to_u32(), stz.to_u32(), sx, sz).to_u32()
+    let goal_in_bounds: bool = in_local(gx, sx) && in_local(gy, sy) && in_local(gz, sz)
+    let goal_idx: u32 = if goal_in_bounds {
+        voxel_index(gx.to_u32(), gy.to_u32(), gz.to_u32(), sx, sz).to_u32()
+    } else {
+        NO_PARENT
+    }
+
+    let start_h: f32 = heuristic(stx, sty, stz, gx, gy, gz)
+    solver.seen[start_idx.to_u64()] = stamp
+    solver.g_score[start_idx.to_u64()] = 0.0f32
+    solver.parent[start_idx.to_u64()] = NO_PARENT
+    heap_push(mut solver.heap_node, mut solver.heap_f, start_idx, start_h)
+
+    let best_node: u32 = start_idx
+    let best_h: f32 = start_h
+    let best_g: f32 = 0.0f32
+    let expansions: u32 = 0u32
+    let exhausted: bool = false
+    let reached: bool = false
+
+    let sx64: u64 = sx.to_u64()
+    let sz64: u64 = sz.to_u64()
+    let sxi: i32 = sx.to_i32()
+    let syi: i32 = sy.to_i32()
+    let szi: i32 = sz.to_i32()
+    let drop_lim: i32 = if max_drop > sy { syi } else { max_drop.to_i32() }
+    let dxs: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
+    let dzs: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
+
+    loop {
+        let .Some(u) = heap_pop(mut solver.heap_node, mut solver.heap_f) else {
+            break
+        }
+        let ui: u64 = u.to_u64()
+        if solver.closed[ui] == stamp {
+            continue
+        }
+        if goal_in_bounds && u == goal_idx {
+            best_node = u
+            reached = true
+            break
+        }
+        if expansions >= max_expansions {
+            exhausted = true
+            break
+        }
+        solver.closed[ui] = stamp
+        expansions += 1u32
+
+        let ux: i32 = (ui % sx64).to_i32()
+        let uyz: u64 = ui / sx64
+        let uz: i32 = (uyz % sz64).to_i32()
+        let uy: i32 = (uyz / sz64).to_i32()
+        let ug: f32 = solver.g_score[ui]
+        let head_clear: bool = uy + 1i32 < syi && !is_solid(solid, ux, uy + 1i32, uz, sx, sz)
+
+        // If starting or currently airborne, allow dropping straight down onto solid support.
+        if uy > 0i32 && !is_solid(solid, ux, uy - 1i32, uz, sx, sz) {
+            let d: i32 = 1i32
+            while d <= drop_lim {
+                let ny: i32 = uy - d
+                if ny < 0i32 || is_solid(solid, ux, ny, uz, sx, sz) {
+                    break
+                }
+                if ny > 0i32 && is_solid(solid, ux, ny - 1i32, uz, sx, sz) {
+                    let v: u32 = voxel_index(ux.to_u32(), ny.to_u32(), uz.to_u32(), sx, sz).to_u32()
+                    relax(mut solver, stamp, u, v, ug + d.to_f32(), ux, ny, uz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                    break
+                }
+                d += 1i32
+            }
+        }
+
+        let dir: u64 = 0u64
+        while dir < 4u64 {
+            let nx: i32 = ux + dxs[dir]
+            let nz: i32 = uz + dzs[dir]
+            if nx >= 0i32 && nx < sxi && nz >= 0i32 && nz < szi {
+                if !is_solid(solid, nx, uy, nz, sx, sz) {
+                    // Flat walk if supported, otherwise safe drop up to max_drop.
+                    if uy > 0i32 && is_solid(solid, nx, uy - 1i32, nz, sx, sz) {
+                        let v: u32 = voxel_index(nx.to_u32(), uy.to_u32(), nz.to_u32(), sx, sz).to_u32()
+                        relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, uy, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                    } else if uy > 0i32 {
+                        let d: i32 = 1i32
+                        while d <= drop_lim {
+                            let ny: i32 = uy - d
+                            if ny < 0i32 || is_solid(solid, nx, ny, nz, sx, sz) {
+                                break
+                            }
+                            if ny > 0i32 && is_solid(solid, nx, ny - 1i32, nz, sx, sz) {
+                                let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
+                                relax(mut solver, stamp, u, v, ug + COST_FLAT + d.to_f32(), nx, ny, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                                break
+                            }
+                            d += 1i32
+                        }
+                    }
+                } else if head_clear && !is_solid(solid, nx, uy + 1i32, nz, sx, sz) {
+                    // 1-block step-up onto solid neighbor at (nx, uy, nz).
+                    let ny: i32 = uy + 1i32
+                    let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
+                    relax(mut solver, stamp, u, v, ug + COST_STEP_UP, nx, ny, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                }
+            }
+            dir += 1u64
+        }
+    }
+
+    let plen: u32 = reconstruct(solver.parent, best_node, ox, oy, oz, sx, sz, total, mut out_path)
+    PathResult { reached: reached, exhausted: exhausted, len: plen, expansions: expansions }
+}
+
+/// Finds a free 6-neighbor 3D path (for flying or swimming entities) from `start` to `goal`.
+///
+/// Honors the same `max_expansions` cap and returns the closest partial path when exhausted.
+pub fn AStar3D.find_path_fly(
+    mut solver: AStar3D,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    solid: [u8],
+    start: BlockPos,
+    goal: BlockPos,
+    max_expansions: u32,
+    mut out_path: Vec<BlockPos>,
+) -> PathResult {
+    out_path.clear()
+    let .Some(total) = grid_total(sx, sy, sz, solid.len()) else {
+        return empty_result()
+    }
+    let stx64: i64 = start.x.to_i64() - ox.to_i64()
+    let sty64: i64 = start.y.to_i64() - oy.to_i64()
+    let stz64: i64 = start.z.to_i64() - oz.to_i64()
+    let gx: i64 = goal.x.to_i64() - ox.to_i64()
+    let gy: i64 = goal.y.to_i64() - oy.to_i64()
+    let gz: i64 = goal.z.to_i64() - oz.to_i64()
+    if !in_local(stx64, sx) || !in_local(sty64, sy) || !in_local(stz64, sz) {
+        return empty_result()
+    }
+    let stx: i32 = stx64.to_i32()
+    let sty: i32 = sty64.to_i32()
+    let stz: i32 = stz64.to_i32()
+    if is_solid(solid, stx, sty, stz, sx, sz) {
+        return empty_result()
+    }
+    if stx64 == gx && sty64 == gy && stz64 == gz {
+        out_path.push(start)
+        return PathResult { reached: true, exhausted: false, len: 1u32, expansions: 0u32 }
+    }
+    if max_expansions == 0u32 {
+        out_path.push(start)
+        return PathResult { reached: false, exhausted: true, len: 1u32, expansions: 0u32 }
+    }
+
+    let stamp: u32 = advance_stamp(mut solver, total)
+    solver.heap_node.clear()
+    solver.heap_f.clear()
+
+    let start_idx: u32 = voxel_index(stx.to_u32(), sty.to_u32(), stz.to_u32(), sx, sz).to_u32()
+    let goal_in_bounds: bool = in_local(gx, sx) && in_local(gy, sy) && in_local(gz, sz)
+    let goal_idx: u32 = if goal_in_bounds {
+        voxel_index(gx.to_u32(), gy.to_u32(), gz.to_u32(), sx, sz).to_u32()
+    } else {
+        NO_PARENT
+    }
+
+    let start_h: f32 = heuristic(stx, sty, stz, gx, gy, gz)
+    solver.seen[start_idx.to_u64()] = stamp
+    solver.g_score[start_idx.to_u64()] = 0.0f32
+    solver.parent[start_idx.to_u64()] = NO_PARENT
+    heap_push(mut solver.heap_node, mut solver.heap_f, start_idx, start_h)
+
+    let best_node: u32 = start_idx
+    let best_h: f32 = start_h
+    let best_g: f32 = 0.0f32
+    let expansions: u32 = 0u32
+    let exhausted: bool = false
+    let reached: bool = false
+
+    let sx64: u64 = sx.to_u64()
+    let sz64: u64 = sz.to_u64()
+    let sxi: i32 = sx.to_i32()
+    let syi: i32 = sy.to_i32()
+    let szi: i32 = sz.to_i32()
+    let dxs: [i32; 6] = [1i32, -1i32, 0i32, 0i32, 0i32, 0i32]
+    let dys: [i32; 6] = [0i32, 0i32, 1i32, -1i32, 0i32, 0i32]
+    let dzs: [i32; 6] = [0i32, 0i32, 0i32, 0i32, 1i32, -1i32]
+
+    loop {
+        let .Some(u) = heap_pop(mut solver.heap_node, mut solver.heap_f) else {
+            break
+        }
+        let ui: u64 = u.to_u64()
+        if solver.closed[ui] == stamp {
+            continue
+        }
+        if goal_in_bounds && u == goal_idx {
+            best_node = u
+            reached = true
+            break
+        }
+        if expansions >= max_expansions {
+            exhausted = true
+            break
+        }
+        solver.closed[ui] = stamp
+        expansions += 1u32
+
+        let ux: i32 = (ui % sx64).to_i32()
+        let uyz: u64 = ui / sx64
+        let uz: i32 = (uyz % sz64).to_i32()
+        let uy: i32 = (uyz / sz64).to_i32()
+        let ug: f32 = solver.g_score[ui]
+
+        let dir: u64 = 0u64
+        while dir < 6u64 {
+            let nx: i32 = ux + dxs[dir]
+            let ny: i32 = uy + dys[dir]
+            let nz: i32 = uz + dzs[dir]
+            if nx >= 0i32 && nx < sxi && ny >= 0i32 && ny < syi && nz >= 0i32 && nz < szi {
+                if !is_solid(solid, nx, ny, nz, sx, sz) {
+                    let v: u32 = voxel_index(nx.to_u32(), ny.to_u32(), nz.to_u32(), sx, sz).to_u32()
+                    relax(mut solver, stamp, u, v, ug + COST_FLAT, nx, ny, nz, gx, gy, gz, mut best_node, mut best_h, mut best_g)
+                }
+            }
+            dir += 1u64
+        }
+    }
+
+    let plen: u32 = reconstruct(solver.parent, best_node, ox, oy, oz, sx, sz, total, mut out_path)
+    PathResult { reached: reached, exhausted: exhausted, len: plen, expansions: expansions }
+}

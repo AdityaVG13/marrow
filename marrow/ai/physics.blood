@@ -1,0 +1,488 @@
+namespace ai
+
+/// Hit face normal `-Y` (bottom of collider).
+pub const FACE_DOWN: u8 = 0u8
+/// Hit face normal `+Y` (top of collider).
+pub const FACE_UP: u8 = 1u8
+/// Hit face normal `-Z` (north face of collider).
+pub const FACE_NORTH: u8 = 2u8
+/// Hit face normal `+Z` (south face of collider).
+pub const FACE_SOUTH: u8 = 3u8
+/// Hit face normal `-X` (west face of collider).
+pub const FACE_WEST: u8 = 4u8
+/// Hit face normal `+X` (east face of collider).
+pub const FACE_EAST: u8 = 5u8
+/// Sentinel indicating no face was hit (miss, or projectile started inside a collider).
+pub const FACE_NONE: u8 = 0xFFu8
+
+priv const SWEEP_EPS: f64 = 1.0e-7f64
+priv const GROUND_PROBE: f64 = 1.0e-6f64
+
+/// Double-precision axis-aligned bounding box for swept physics and projectile raycasts.
+@repr(C)
+@derive(Copy)
+pub struct ColliderBox {
+    /// Minimum X corner.
+    pub min_x: f64
+    /// Minimum Y corner.
+    pub min_y: f64
+    /// Minimum Z corner.
+    pub min_z: f64
+    /// Maximum X corner.
+    pub max_x: f64
+    /// Maximum Y corner.
+    pub max_y: f64
+    /// Maximum Z corner.
+    pub max_z: f64
+}
+
+/// Constructs a `ColliderBox` from explicit min and max corners.
+pub fn collider_box(
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> ColliderBox {
+    ColliderBox {
+        min_x: min_x
+        min_y: min_y
+        min_z: min_z
+        max_x: max_x
+        max_y: max_y
+        max_z: max_z
+    }
+}
+
+/// Constructs a `ColliderBox` from an entity's feet-center `(px, py, pz)`, `half_w`, and `height`.
+pub fn collider_from_entity(px: f64, py: f64, pz: f64, half_w: f64, height: f64) -> ColliderBox {
+    let hw: f64 = if half_w > 0.0f64 { half_w } else { 0.0f64 }
+    let ht: f64 = if height > 0.0f64 { height } else { 0.0f64 }
+    ColliderBox {
+        min_x: px - hw
+        min_y: py
+        min_z: pz - hw
+        max_x: px + hw
+        max_y: py + ht
+        max_z: pz + hw
+    }
+}
+
+/// Contact flags returned by `move_and_collide`.
+@derive(Copy, Eq)
+pub struct MoveResult {
+    /// `true` when the body landed on or rests directly on top of a collider.
+    pub on_ground: bool
+    /// `true` when the X-axis displacement was blocked.
+    pub hit_x: bool
+    /// `true` when the Y-axis displacement was blocked.
+    pub hit_y: bool
+    /// `true` when the Z-axis displacement was blocked.
+    pub hit_z: bool
+    /// `true` when automatic step-up succeeded and replaced the flat move.
+    pub stepped: bool
+}
+
+/// Result of a single continuous projectile/laser step via `step_projectile`.
+@derive(Copy)
+pub struct ProjStep {
+    /// Resulting X position (impact point on hit, or `px + vx` on miss).
+    pub nx: f64
+    /// Resulting Y position (impact point on hit, or `py + vy` on miss).
+    pub ny: f64
+    /// Resulting Z position (impact point on hit, or `pz + vz` on miss).
+    pub nz: f64
+    /// Resulting X velocity (`0` on hit, or `vx * drag` on miss).
+    pub nvx: f32
+    /// Resulting Y velocity (`0` on hit, or `vy * drag - gravity` on miss).
+    pub nvy: f32
+    /// Resulting Z velocity (`0` on hit, or `vz * drag` on miss).
+    pub nvz: f32
+    /// `true` when the segment intersected a collider in `t in [0, 1]`.
+    pub hit: bool
+    /// Earliest parametric impact time in `[0.0, 1.0]` (`1.0` on miss).
+    pub hit_t: f32
+    /// Outward `FACE_*` constant of the impacted collider face (`FACE_NONE` on miss or inside start).
+    pub hit_face: u8
+}
+
+priv fn finite_or_zero(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0f64 }
+}
+
+priv fn is_valid_box(b: ColliderBox) -> bool {
+    b.min_x < b.max_x && b.min_y < b.max_y && b.min_z < b.max_z
+}
+
+priv fn shift_box(b: ColliderBox, dx: f64, dy: f64, dz: f64) -> ColliderBox {
+    ColliderBox {
+        min_x: b.min_x + dx
+        min_y: b.min_y + dy
+        min_z: b.min_z + dz
+        max_x: b.max_x + dx
+        max_y: b.max_y + dy
+        max_z: b.max_z + dz
+    }
+}
+
+priv fn clip_y(body: ColliderBox, c: ColliderBox, dy: f64) -> f64 {
+    if body.max_x <= c.min_x + SWEEP_EPS || body.min_x >= c.max_x - SWEEP_EPS {
+        return dy
+    }
+    if body.max_z <= c.min_z + SWEEP_EPS || body.min_z >= c.max_z - SWEEP_EPS {
+        return dy
+    }
+    if dy > 0.0f64 && body.max_y <= c.min_y + SWEEP_EPS {
+        let gap: f64 = c.min_y - body.max_y
+        let clamped: f64 = if gap < 0.0f64 { 0.0f64 } else { gap }
+        if clamped < dy {
+            return clamped
+        }
+    } else if dy < 0.0f64 && body.min_y >= c.max_y - SWEEP_EPS {
+        let gap: f64 = c.max_y - body.min_y
+        let clamped: f64 = if gap > 0.0f64 { 0.0f64 } else { gap }
+        if clamped > dy {
+            return clamped
+        }
+    }
+    dy
+}
+
+priv fn clip_x(body: ColliderBox, c: ColliderBox, dx: f64) -> f64 {
+    if body.max_y <= c.min_y + SWEEP_EPS || body.min_y >= c.max_y - SWEEP_EPS {
+        return dx
+    }
+    if body.max_z <= c.min_z + SWEEP_EPS || body.min_z >= c.max_z - SWEEP_EPS {
+        return dx
+    }
+    if dx > 0.0f64 && body.max_x <= c.min_x + SWEEP_EPS {
+        let gap: f64 = c.min_x - body.max_x
+        let clamped: f64 = if gap < 0.0f64 { 0.0f64 } else { gap }
+        if clamped < dx {
+            return clamped
+        }
+    } else if dx < 0.0f64 && body.min_x >= c.max_x - SWEEP_EPS {
+        let gap: f64 = c.max_x - body.min_x
+        let clamped: f64 = if gap > 0.0f64 { 0.0f64 } else { gap }
+        if clamped > dx {
+            return clamped
+        }
+    }
+    dx
+}
+
+priv fn clip_z(body: ColliderBox, c: ColliderBox, dz: f64) -> f64 {
+    if body.max_x <= c.min_x + SWEEP_EPS || body.min_x >= c.max_x - SWEEP_EPS {
+        return dz
+    }
+    if body.max_y <= c.min_y + SWEEP_EPS || body.min_y >= c.max_y - SWEEP_EPS {
+        return dz
+    }
+    if dz > 0.0f64 && body.max_z <= c.min_z + SWEEP_EPS {
+        let gap: f64 = c.min_z - body.max_z
+        let clamped: f64 = if gap < 0.0f64 { 0.0f64 } else { gap }
+        if clamped < dz {
+            return clamped
+        }
+    } else if dz < 0.0f64 && body.min_z >= c.max_z - SWEEP_EPS {
+        let gap: f64 = c.max_z - body.min_z
+        let clamped: f64 = if gap > 0.0f64 { 0.0f64 } else { gap }
+        if clamped > dz {
+            return clamped
+        }
+    }
+    dz
+}
+
+priv fn clip_all_y(body: ColliderBox, dy: f64, colliders: [ColliderBox]) -> f64 {
+    let cur: f64 = dy
+    if cur == 0.0f64 {
+        return 0.0f64
+    }
+    let n: u64 = colliders.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: ColliderBox = colliders[i]
+        if is_valid_box(c) {
+            cur = clip_y(body, c, cur)
+            if cur == 0.0f64 {
+                return 0.0f64
+            }
+        }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn clip_all_x(body: ColliderBox, dx: f64, colliders: [ColliderBox]) -> f64 {
+    let cur: f64 = dx
+    if cur == 0.0f64 {
+        return 0.0f64
+    }
+    let n: u64 = colliders.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: ColliderBox = colliders[i]
+        if is_valid_box(c) {
+            cur = clip_x(body, c, cur)
+            if cur == 0.0f64 {
+                return 0.0f64
+            }
+        }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn clip_all_z(body: ColliderBox, dz: f64, colliders: [ColliderBox]) -> f64 {
+    let cur: f64 = dz
+    if cur == 0.0f64 {
+        return 0.0f64
+    }
+    let n: u64 = colliders.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: ColliderBox = colliders[i]
+        if is_valid_box(c) {
+            cur = clip_z(body, c, cur)
+            if cur == 0.0f64 {
+                return 0.0f64
+            }
+        }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn is_supported(body: ColliderBox, colliders: [ColliderBox]) -> bool {
+    clip_all_y(body, -GROUND_PROBE, colliders) == 0.0f64
+}
+
+/// Sweeps `body` by `(dx, dy, dz)` against `colliders` in `Y -> X -> Z` order with no tunneling.
+///
+/// When grounded and horizontally blocked with `step_height > 0.0`, evaluates a step-up
+/// candidate (lift by up to `step_height`, sweep `X -> Z`, drop back by up to the lifted amount)
+/// and accepts it whenever it achieves strictly greater horizontal displacement squared.
+/// Strictly zero heap allocation.
+pub fn move_and_collide(
+    mut body: ColliderBox,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    step_height: f64,
+    colliders: [ColliderBox],
+) -> MoveResult {
+    let want_x: f64 = finite_or_zero(dx)
+    let want_y: f64 = finite_or_zero(dy)
+    let want_z: f64 = finite_or_zero(dz)
+    let step_h: f64 = finite_or_zero(step_height)
+
+    let orig: ColliderBox = body
+    let ry: f64 = clip_all_y(orig, want_y, colliders)
+    let after_y: ColliderBox = shift_box(orig, 0.0f64, ry, 0.0f64)
+    let rx: f64 = clip_all_x(after_y, want_x, colliders)
+    let after_yx: ColliderBox = shift_box(after_y, rx, 0.0f64, 0.0f64)
+    let rz: f64 = clip_all_z(after_yx, want_z, colliders)
+    let resolved: ColliderBox = shift_box(after_yx, 0.0f64, 0.0f64, rz)
+
+    let hit_x: bool = rx != want_x
+    let hit_y: bool = ry != want_y
+    let hit_z: bool = rz != want_z
+    let on_ground: bool = (want_y < 0.0f64 && ry > want_y)
+        || (want_y == 0.0f64 && is_supported(resolved, colliders))
+
+    if on_ground && step_h > 0.0f64 && (hit_x || hit_z) {
+        let su_y: f64 = clip_all_y(after_y, step_h, colliders)
+        if su_y > 0.0f64 {
+            let lifted: ColliderBox = shift_box(after_y, 0.0f64, su_y, 0.0f64)
+            let su_x: f64 = clip_all_x(lifted, want_x, colliders)
+            let s_x: ColliderBox = shift_box(lifted, su_x, 0.0f64, 0.0f64)
+            let su_z: f64 = clip_all_z(s_x, want_z, colliders)
+            let s_xz: ColliderBox = shift_box(s_x, 0.0f64, 0.0f64, su_z)
+            let norm_d2: f64 = rx * rx + rz * rz
+            let step_d2: f64 = su_x * su_x + su_z * su_z
+            if step_d2 > norm_d2 + 1.0e-12f64 {
+                let sd_y: f64 = clip_all_y(s_xz, -su_y, colliders)
+                let final_s: ColliderBox = shift_box(s_xz, 0.0f64, sd_y, 0.0f64)
+                body = final_s
+                let step_ground: bool = sd_y > -su_y || is_supported(final_s, colliders)
+                return MoveResult {
+                    on_ground: step_ground
+                    hit_x: su_x != want_x
+                    hit_y: hit_y || (su_y != step_h)
+                    hit_z: su_z != want_z
+                    stepped: true
+                }
+            }
+        }
+    }
+
+    body = resolved
+    MoveResult {
+        on_ground: on_ground
+        hit_x: hit_x
+        hit_y: hit_y
+        hit_z: hit_z
+        stepped: false
+    }
+}
+
+/// Steps a point projectile or laser from `(px, py, pz)` with velocity `(vx, vy, vz)` across
+/// one tick using continuous slab ray-AABB intersection (`t in [0, 1]`).
+///
+/// On impact, clamps position to the earliest hit point and zeroes velocity. On miss, advances
+/// to `(px + vx, py + vy, pz + vz)` and applies `v' = v * drag` with `-gravity` on Y.
+/// Strictly zero heap allocation.
+pub fn step_projectile(
+    px: f64,
+    py: f64,
+    pz: f64,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    gravity: f32,
+    drag: f32,
+    colliders: [ColliderBox],
+) -> ProjStep {
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz)
+        || !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz)
+    {
+        return ProjStep {
+            nx: px
+            ny: py
+            nz: pz
+            nvx: 0.0f32
+            nvy: 0.0f32
+            nvz: 0.0f32
+            hit: false
+            hit_t: 1.0f32
+            hit_face: FACE_NONE
+        }
+    }
+    let dx: f64 = vx.to_f64()
+    let dy: f64 = vy.to_f64()
+    let dz: f64 = vz.to_f64()
+
+    let any_hit: bool = false
+    let best_t: f64 = 1.0f64
+    let best_face: u8 = FACE_NONE
+
+    let n: u64 = colliders.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: ColliderBox = colliders[i]
+        if is_valid_box(c) {
+            let tmin: f64 = 0.0f64
+            let tmax: f64 = best_t
+            let face: u8 = FACE_NONE
+            let ok: bool = true
+
+            if dx == 0.0f64 {
+                if px < c.min_x || px > c.max_x {
+                    ok = false
+                }
+            } else {
+                let t1: f64 = (c.min_x - px) / dx
+                let t2: f64 = (c.max_x - px) / dx
+                let enter: f64 = if t1 <= t2 { t1 } else { t2 }
+                let exit: f64 = if t1 <= t2 { t2 } else { t1 }
+                let ef: u8 = if t1 <= t2 { FACE_WEST } else { FACE_EAST }
+                if enter > tmin {
+                    tmin = enter
+                    face = ef
+                }
+                if exit < tmax {
+                    tmax = exit
+                }
+                if tmin > tmax {
+                    ok = false
+                }
+            }
+
+            if ok {
+                if dy == 0.0f64 {
+                    if py < c.min_y || py > c.max_y {
+                        ok = false
+                    }
+                } else {
+                    let t1: f64 = (c.min_y - py) / dy
+                    let t2: f64 = (c.max_y - py) / dy
+                    let enter: f64 = if t1 <= t2 { t1 } else { t2 }
+                    let exit: f64 = if t1 <= t2 { t2 } else { t1 }
+                    let ef: u8 = if t1 <= t2 { FACE_DOWN } else { FACE_UP }
+                    if enter > tmin {
+                        tmin = enter
+                        face = ef
+                    }
+                    if exit < tmax {
+                        tmax = exit
+                    }
+                    if tmin > tmax {
+                        ok = false
+                    }
+                }
+            }
+
+            if ok {
+                if dz == 0.0f64 {
+                    if pz < c.min_z || pz > c.max_z {
+                        ok = false
+                    }
+                } else {
+                    let t1: f64 = (c.min_z - pz) / dz
+                    let t2: f64 = (c.max_z - pz) / dz
+                    let enter: f64 = if t1 <= t2 { t1 } else { t2 }
+                    let exit: f64 = if t1 <= t2 { t2 } else { t1 }
+                    let ef: u8 = if t1 <= t2 { FACE_NORTH } else { FACE_SOUTH }
+                    if enter > tmin {
+                        tmin = enter
+                        face = ef
+                    }
+                    if exit < tmax {
+                        tmax = exit
+                    }
+                    if tmin > tmax {
+                        ok = false
+                    }
+                }
+            }
+
+            if ok && (!any_hit || tmin < best_t) {
+                any_hit = true
+                best_t = tmin
+                best_face = face
+                if best_t == 0.0f64 {
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if any_hit {
+        ProjStep {
+            nx: px + dx * best_t
+            ny: py + dy * best_t
+            nz: pz + dz * best_t
+            nvx: 0.0f32
+            nvy: 0.0f32
+            nvz: 0.0f32
+            hit: true
+            hit_t: math.clamp01(best_t.to_f32())
+            hit_face: best_face
+        }
+    } else {
+        ProjStep {
+            nx: px + dx
+            ny: py + dy
+            nz: pz + dz
+            nvx: vx * drag
+            nvy: vy * drag - gravity
+            nvz: vz * drag
+            hit: false
+            hit_t: 1.0f32
+            hit_face: FACE_NONE
+        }
+    }
+}

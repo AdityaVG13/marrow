@@ -1,0 +1,515 @@
+namespace noise
+
+/// Sentinel node index indicating an unused child input in a `DensityNode`.
+pub const NO_NODE: u32 = 0xFFFFFFFFu32
+
+/// Single control point `(loc, val, deriv)` of a `CubicSpline`.
+@derive(Copy)
+pub struct SplineKnot {
+    /// Input domain location (knots are stored in ascending `loc` order).
+    pub loc: f64
+    /// Output value at `loc`.
+    pub val: f64
+    /// First derivative `d(val)/d(loc)` at `loc`.
+    pub deriv: f64
+}
+
+/// 1D piecewise Hermite cubic spline with constant clamping outside its endpoint knots.
+pub struct CubicSpline {
+    /// Knots maintained in ascending order of `loc`.
+    pub knots: Vec<SplineKnot>
+}
+
+/// Creates an empty `CubicSpline` (evaluates to `0.0`).
+pub fn CubicSpline.new() -> CubicSpline {
+    CubicSpline { knots: Vec.new() }
+}
+
+/// Inserts a knot `(loc, val, deriv)` while preserving ascending `loc` order.
+/// Replaces the existing knot when `loc` matches an entry exactly.
+pub fn CubicSpline.add_knot(mut s: CubicSpline, loc: f64, val: f64, deriv: f64) {
+    if !std.f64.is_finite(loc) || !std.f64.is_finite(val) || !std.f64.is_finite(deriv) {
+        return
+    }
+    let knot: SplineKnot = SplineKnot { loc: loc, val: val, deriv: deriv }
+    let n: u64 = s.knots.len()
+    if n == 0u64 || loc > s.knots[n - 1u64].loc {
+        s.knots.push(knot)
+        return
+    }
+    let pos: u64 = 0u64
+    while pos < n && s.knots[pos].loc < loc {
+        pos += 1u64
+    }
+    if pos < n && s.knots[pos].loc == loc {
+        s.knots[pos] = knot
+        return
+    }
+    s.knots.push(knot)
+    let j: u64 = n
+    while j > pos {
+        s.knots[j] = s.knots[j - 1u64]
+        j -= 1u64
+    }
+    s.knots[pos] = knot
+}
+
+/// Constructs a `CubicSpline` from a slice of knots, sorting them by ascending `loc`.
+pub fn CubicSpline.from_knots(knots: [SplineKnot]) -> CubicSpline {
+    let s: CubicSpline = CubicSpline { knots: Vec.with_capacity(knots.len()) }
+    let i: u64 = 0u64
+    while i < knots.len() {
+        let k: SplineKnot = knots[i]
+        s.add_knot(k.loc, k.val, k.deriv)
+        i += 1u64
+    }
+    s
+}
+
+/// Evaluates the Hermite cubic spline at `x`, clamping flatly to the endpoint knot values
+/// when `x` lies outside `[first.loc, last.loc]`. Zero heap allocations.
+pub fn CubicSpline.eval(s: CubicSpline, x: f64) -> f64 {
+    let n: u64 = s.knots.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    if n == 1u64 || !(x == x) {
+        return s.knots[0u64].val
+    }
+    let first: SplineKnot = s.knots[0u64]
+    if x <= first.loc {
+        return first.val
+    }
+    let last: SplineKnot = s.knots[n - 1u64]
+    if x >= last.loc {
+        return last.val
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while hi - lo > 1u64 {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if s.knots[mid].loc <= x {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let k0: SplineKnot = s.knots[lo]
+    let k1: SplineKnot = s.knots[lo + 1u64]
+    let dx: f64 = k1.loc - k0.loc
+    if dx <= 0.0f64 {
+        return k0.val
+    }
+    let t: f64 = (x - k0.loc) / dx
+    let dv: f64 = k1.val - k0.val
+    let p: f64 = k0.deriv * dx - dv
+    let q: f64 = -k1.deriv * dx + dv
+    math.lerp_f64(k0.val, k1.val, t) + t * (1.0f64 - t) * math.lerp_f64(p, q, t)
+}
+
+/// Operation tag for a node in a flat topologically ordered `DensityGraph`.
+@derive(Copy, Eq)
+pub enum DensityOp {
+    /// Emits constant `p0`.
+    Const
+    /// Computes `a + b`.
+    Add
+    /// Computes `a * b`.
+    Mul
+    /// Computes `min(a, b)`.
+    Min
+    /// Computes `max(a, b)`.
+    Max
+    /// Clamps `a` to `[p0, p1]`.
+    Clamp
+    /// Computes `|a|`.
+    Abs
+    /// Minecraft squeeze: clamps `a` to `[-1, 1]` and returns `c / 2 - c^3 / 24`.
+    Squeeze
+    /// Computes `a * a`.
+    Square
+    /// Computes `a * a * a`.
+    Cube
+    /// Returns `a` when `a > 0`, otherwise `a * 0.5`.
+    HalfNeg
+    /// Returns `a` when `a > 0`, otherwise `a * 0.25`.
+    QuarterNeg
+    /// Linear Y-gradient mapping `y` from `[p0, p1]` to `[p2, p3]` with clamping.
+    YGrad
+    /// Samples `noises[aux]` in 2D at `((x + shift_x) * p0, (z + shift_z) * p1)`.
+    Noise2D
+    /// Samples `noises[aux]` in 3D at `((x + shift_x) * p0, (y + shift_y) * p1, (z + shift_z) * p2)`.
+    Noise3D
+    /// Domain-warp shift matching Minecraft's `ShiftA`: `noise(x * 0.25, 0, z * 0.25) * 4.0`.
+    ShiftA
+    /// Domain-warp shift matching Minecraft's `ShiftB`: `noise(z * 0.25, x * 0.25, 0) * 4.0`.
+    ShiftB
+    /// Evaluates `splines[aux]` at input value `a`.
+    Spline
+    /// Interpolates between `a` and `b` using `c` (or `p0` if `c == NO_NODE`), clamped to `[0, 1]`.
+    /// Acts as an identity marker returning `a` when `b == NO_NODE`.
+    Interpolate
+}
+
+/// Single flat instruction inside a `DensityGraph`.
+@derive(Copy)
+pub struct DensityNode {
+    /// Operation executed by this node.
+    pub op: DensityOp
+    /// First child node index (strictly `< own index`, or `NO_NODE`).
+    pub a: u32
+    /// Second child node index (strictly `< own index`, or `NO_NODE`).
+    pub b: u32
+    /// Third child node index (strictly `< own index`, or `NO_NODE`).
+    pub c: u32
+    /// Auxiliary table index (`noises` or `splines`).
+    pub aux: u32
+    /// First scalar parameter.
+    pub p0: f64
+    /// Second scalar parameter.
+    pub p1: f64
+    /// Third scalar parameter.
+    pub p2: f64
+    /// Fourth scalar parameter.
+    pub p3: f64
+}
+
+/// Flat topologically ordered density function AST evaluated without recursion,
+/// heap allocation, or virtual dispatch.
+pub struct DensityGraph {
+    /// Instructions in topological order (every referenced child index is `< its consumer`).
+    pub nodes: Vec<DensityNode>
+    /// Noise fields referenced by `Noise2D`, `Noise3D`, `ShiftA`, and `ShiftB` nodes.
+    pub noises: Vec<NormalNoise>
+    /// Cubic splines referenced by `Spline` nodes.
+    pub splines: Vec<CubicSpline>
+    /// Index of the output root node.
+    pub root: u32
+}
+
+priv fn make_node(
+    op: DensityOp,
+    a: u32,
+    b: u32,
+    c: u32,
+    aux: u32,
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+) -> DensityNode {
+    DensityNode { op: op, a: a, b: b, c: c, aux: aux, p0: p0, p1: p1, p2: p2, p3: p3 }
+}
+
+/// Creates an empty `DensityGraph`.
+pub fn DensityGraph.new() -> DensityGraph {
+    DensityGraph {
+        nodes: Vec.new(),
+        noises: Vec.new(),
+        splines: Vec.new(),
+        root: NO_NODE,
+    }
+}
+
+/// Returns the number of nodes in the graph (minimum required `scratch` length for `eval_point`).
+pub fn DensityGraph.node_count(g: DensityGraph) -> u64 {
+    g.nodes.len()
+}
+
+/// Sets the output root node index returned by `eval_point`.
+pub fn DensityGraph.set_root(mut g: DensityGraph, id: u32) {
+    g.root = id
+}
+
+/// Registers a `NormalNoise` sampler and returns its table index.
+pub fn DensityGraph.add_noise(mut g: DensityGraph, move field: NormalNoise) -> u32 {
+    let id: u32 = g.noises.len().to_u32()
+    g.noises.push(move field)
+    id
+}
+
+/// Registers a `CubicSpline` and returns its table index.
+pub fn DensityGraph.add_spline(mut g: DensityGraph, move spline: CubicSpline) -> u32 {
+    let id: u32 = g.splines.len().to_u32()
+    g.splines.push(move spline)
+    id
+}
+
+/// Appends a raw `DensityNode`, updates `root` to its index, and returns the index.
+pub fn DensityGraph.push_node(mut g: DensityGraph, node: DensityNode) -> u32 {
+    let id: u32 = g.nodes.len().to_u32()
+    g.nodes.push(node)
+    g.root = id
+    id
+}
+
+/// Appends a `Const` node emitting `value`.
+pub fn DensityGraph.op_const(mut g: DensityGraph, value: f64) -> u32 {
+    g.push_node(make_node(.Const, NO_NODE, NO_NODE, NO_NODE, 0u32, value, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends an `Add` node computing `a + b`.
+pub fn DensityGraph.op_add(mut g: DensityGraph, a: u32, b: u32) -> u32 {
+    g.push_node(make_node(.Add, a, b, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Mul` node computing `a * b`.
+pub fn DensityGraph.op_mul(mut g: DensityGraph, a: u32, b: u32) -> u32 {
+    g.push_node(make_node(.Mul, a, b, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Min` node computing `min(a, b)`.
+pub fn DensityGraph.op_min(mut g: DensityGraph, a: u32, b: u32) -> u32 {
+    g.push_node(make_node(.Min, a, b, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Max` node computing `max(a, b)`.
+pub fn DensityGraph.op_max(mut g: DensityGraph, a: u32, b: u32) -> u32 {
+    g.push_node(make_node(.Max, a, b, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Clamp` node clamping `a` to `[lo, hi]`.
+pub fn DensityGraph.op_clamp(mut g: DensityGraph, a: u32, lo: f64, hi: f64) -> u32 {
+    g.push_node(make_node(.Clamp, a, NO_NODE, NO_NODE, 0u32, lo, hi, 0.0f64, 0.0f64))
+}
+
+/// Appends an `Abs` node computing `|a|`.
+pub fn DensityGraph.op_abs(mut g: DensityGraph, a: u32) -> u32 {
+    g.push_node(make_node(.Abs, a, NO_NODE, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Squeeze` node.
+pub fn DensityGraph.op_squeeze(mut g: DensityGraph, a: u32) -> u32 {
+    g.push_node(make_node(.Squeeze, a, NO_NODE, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Square` node computing `a * a`.
+pub fn DensityGraph.op_square(mut g: DensityGraph, a: u32) -> u32 {
+    g.push_node(make_node(.Square, a, NO_NODE, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Cube` node computing `a * a * a`.
+pub fn DensityGraph.op_cube(mut g: DensityGraph, a: u32) -> u32 {
+    g.push_node(make_node(.Cube, a, NO_NODE, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `HalfNeg` node halving negative inputs.
+pub fn DensityGraph.op_half_neg(mut g: DensityGraph, a: u32) -> u32 {
+    g.push_node(make_node(.HalfNeg, a, NO_NODE, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `QuarterNeg` node multiplying negative inputs by `0.25`.
+pub fn DensityGraph.op_quarter_neg(mut g: DensityGraph, a: u32) -> u32 {
+    g.push_node(make_node(.QuarterNeg, a, NO_NODE, NO_NODE, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `YGrad` node mapping `y` linearly from `[from_y, to_y]` to `[from_val, to_val]`.
+pub fn DensityGraph.op_y_grad(
+    mut g: DensityGraph,
+    from_y: f64,
+    to_y: f64,
+    from_val: f64,
+    to_val: f64,
+) -> u32 {
+    g.push_node(make_node(.YGrad, NO_NODE, NO_NODE, NO_NODE, 0u32, from_y, to_y, from_val, to_val))
+}
+
+/// Appends a `Noise2D` node sampling `noises[noise_id]` at `(x * xz_scale, z * xz_scale)`.
+pub fn DensityGraph.op_noise2d(mut g: DensityGraph, noise_id: u32, xz_scale: f64) -> u32 {
+    g.push_node(make_node(.Noise2D, NO_NODE, NO_NODE, NO_NODE, noise_id, xz_scale, xz_scale, 0.0f64, 0.0f64))
+}
+
+/// Appends a shifted `Noise2D` node sampling `noises[noise_id]` at `((x + shift_x) * xz_scale, (z + shift_z) * xz_scale)`.
+pub fn DensityGraph.op_noise2d_shifted(
+    mut g: DensityGraph,
+    noise_id: u32,
+    xz_scale: f64,
+    shift_x: u32,
+    shift_z: u32,
+) -> u32 {
+    g.push_node(make_node(.Noise2D, shift_x, shift_z, NO_NODE, noise_id, xz_scale, xz_scale, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Noise3D` node sampling `noises[noise_id]` at `(x * xz_scale, y * y_scale, z * xz_scale)`.
+pub fn DensityGraph.op_noise3d(mut g: DensityGraph, noise_id: u32, xz_scale: f64, y_scale: f64) -> u32 {
+    g.push_node(make_node(.Noise3D, NO_NODE, NO_NODE, NO_NODE, noise_id, xz_scale, y_scale, xz_scale, 0.0f64))
+}
+
+/// Appends a `ShiftA` domain-warp node for `noises[noise_id]`.
+pub fn DensityGraph.op_shift_a(mut g: DensityGraph, noise_id: u32) -> u32 {
+    g.push_node(make_node(.ShiftA, NO_NODE, NO_NODE, NO_NODE, noise_id, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `ShiftB` domain-warp node for `noises[noise_id]`.
+pub fn DensityGraph.op_shift_b(mut g: DensityGraph, noise_id: u32) -> u32 {
+    g.push_node(make_node(.ShiftB, NO_NODE, NO_NODE, NO_NODE, noise_id, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends a `Spline` node evaluating `splines[spline_id]` at node `input`.
+pub fn DensityGraph.op_spline(mut g: DensityGraph, spline_id: u32, input: u32) -> u32 {
+    g.push_node(make_node(.Spline, input, NO_NODE, NO_NODE, spline_id, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Appends an `Interpolate` node blending `a` and `b` using weight node `t_node` (or pass-through when `b == NO_NODE`).
+pub fn DensityGraph.op_interpolate(mut g: DensityGraph, a: u32, b: u32, t_node: u32) -> u32 {
+    g.push_node(make_node(.Interpolate, a, b, t_node, 0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64))
+}
+
+/// Returns `true` when the graph is non-empty, topologically ordered, and all table references are in range.
+pub fn DensityGraph.validate(g: DensityGraph) -> bool {
+    let n: u64 = g.nodes.len()
+    if n == 0u64 || g.root.to_u64() >= n {
+        return false
+    }
+    let nn: u64 = g.noises.len()
+    let ns: u64 = g.splines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let nd: DensityNode = g.nodes[i]
+        if nd.a != NO_NODE && nd.a.to_u64() >= i { return false }
+        if nd.b != NO_NODE && nd.b.to_u64() >= i { return false }
+        if nd.c != NO_NODE && nd.c.to_u64() >= i { return false }
+        if nd.op is .Noise2D | .Noise3D | .ShiftA | .ShiftB {
+            if nd.aux.to_u64() >= nn { return false }
+        }
+        if nd.op is .Spline {
+            if nd.aux.to_u64() >= ns { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn read_scratch(scratch: [f64], idx: u32, limit: u64) -> f64 {
+    if idx == NO_NODE {
+        return 0.0f64
+    }
+    let u: u64 = idx.to_u64()
+    if u < limit { scratch[u] } else { 0.0f64 }
+}
+
+/// Evaluates `graph` iteratively at `(x, y, z)` using caller-provided `scratch` buffer
+/// (`scratch.len() >= graph.node_count()`). Performs zero recursion, zero heap allocations,
+/// and zero virtual dispatch. Returns `0.0` if the graph is empty or `scratch` is too small.
+pub fn DensityGraph.eval_point(
+    graph: DensityGraph,
+    x: f64,
+    y: f64,
+    z: f64,
+    mut scratch: [f64],
+) -> f64 {
+    let n: u64 = graph.nodes.len()
+    if n == 0u64 || scratch.len() < n {
+        return 0.0f64
+    }
+    let nn: u64 = graph.noises.len()
+    let ns: u64 = graph.splines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let nd: DensityNode = graph.nodes[i]
+        let out: f64 = match nd.op {
+            .Const => nd.p0,
+            .Add => read_scratch(scratch, nd.a, i) + read_scratch(scratch, nd.b, i),
+            .Mul => read_scratch(scratch, nd.a, i) * read_scratch(scratch, nd.b, i),
+            .Min => {
+                let va: f64 = read_scratch(scratch, nd.a, i)
+                let vb: f64 = read_scratch(scratch, nd.b, i)
+                if va < vb { va } else { vb }
+            },
+            .Max => {
+                let va: f64 = read_scratch(scratch, nd.a, i)
+                let vb: f64 = read_scratch(scratch, nd.b, i)
+                if va > vb { va } else { vb }
+            },
+            .Clamp => math.clamp_f64(read_scratch(scratch, nd.a, i), nd.p0, nd.p1),
+            .Abs => std.f64.abs(read_scratch(scratch, nd.a, i)),
+            .Squeeze => {
+                let c: f64 = math.clamp_f64(read_scratch(scratch, nd.a, i), -1.0f64, 1.0f64)
+                c * 0.5f64 - c * c * c / 24.0f64
+            },
+            .Square => {
+                let va: f64 = read_scratch(scratch, nd.a, i)
+                va * va
+            },
+            .Cube => {
+                let va: f64 = read_scratch(scratch, nd.a, i)
+                va * va * va
+            },
+            .HalfNeg => {
+                let va: f64 = read_scratch(scratch, nd.a, i)
+                if va > 0.0f64 { va } else { va * 0.5f64 }
+            },
+            .QuarterNeg => {
+                let va: f64 = read_scratch(scratch, nd.a, i)
+                if va > 0.0f64 { va } else { va * 0.25f64 }
+            },
+            .YGrad => {
+                if nd.p0 == nd.p1 {
+                    if y < nd.p0 { nd.p2 } else { nd.p3 }
+                } else {
+                    let t: f64 = math.clamp_f64((y - nd.p0) / (nd.p1 - nd.p0), 0.0f64, 1.0f64)
+                    math.lerp_f64(nd.p2, nd.p3, t)
+                }
+            },
+            .Noise2D => {
+                let aid: u64 = nd.aux.to_u64()
+                if aid < nn {
+                    let sx: f64 = x + read_scratch(scratch, nd.a, i)
+                    let sz: f64 = z + read_scratch(scratch, nd.b, i)
+                    graph.noises[aid].sample2(sx * nd.p0, sz * nd.p1)
+                } else {
+                    0.0f64
+                }
+            },
+            .Noise3D => {
+                let aid: u64 = nd.aux.to_u64()
+                if aid < nn {
+                    let sx: f64 = x + read_scratch(scratch, nd.a, i)
+                    let sy: f64 = y + read_scratch(scratch, nd.b, i)
+                    let sz: f64 = z + read_scratch(scratch, nd.c, i)
+                    graph.noises[aid].sample3(sx * nd.p0, sy * nd.p1, sz * nd.p2)
+                } else {
+                    0.0f64
+                }
+            },
+            .ShiftA => {
+                let aid: u64 = nd.aux.to_u64()
+                if aid < nn {
+                    graph.noises[aid].sample3(x * 0.25f64, 0.0f64, z * 0.25f64) * 4.0f64
+                } else {
+                    0.0f64
+                }
+            },
+            .ShiftB => {
+                let aid: u64 = nd.aux.to_u64()
+                if aid < nn {
+                    graph.noises[aid].sample3(z * 0.25f64, x * 0.25f64, 0.0f64) * 4.0f64
+                } else {
+                    0.0f64
+                }
+            },
+            .Spline => {
+                let aid: u64 = nd.aux.to_u64()
+                if aid < ns {
+                    graph.splines[aid].eval(read_scratch(scratch, nd.a, i))
+                } else {
+                    0.0f64
+                }
+            },
+            .Interpolate => {
+                let va: f64 = read_scratch(scratch, nd.a, i)
+                if nd.b == NO_NODE {
+                    va
+                } else {
+                    let vb: f64 = read_scratch(scratch, nd.b, i)
+                    let raw_t: f64 = if nd.c != NO_NODE { read_scratch(scratch, nd.c, i) } else { nd.p0 }
+                    math.lerp_f64(va, vb, math.clamp_f64(raw_t, 0.0f64, 1.0f64))
+                }
+            },
+        }
+        scratch[i] = out
+        i += 1u64
+    }
+    let root_u: u64 = graph.root.to_u64()
+    if root_u < n { scratch[root_u] } else { scratch[n - 1u64] }
+}

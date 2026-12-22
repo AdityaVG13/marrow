@@ -1,0 +1,326 @@
+namespace net
+
+/// Total number of fields tracked by a single `DirtyFields` 256-bit mask.
+pub const DIRTY_FIELD_COUNT: u32 = 256u32
+
+/// Dimensionless 2D chunk coordinate `(cx, cz)`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ChunkCoord {
+    /// Chunk X coordinate (`block_x >> 4`).
+    pub cx: i32
+    /// Chunk Z coordinate (`block_z >> 4`).
+    pub cz: i32
+}
+
+/// Dimension-qualified chunk coordinate `(dim, cx, cz)`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ChunkPos {
+    /// Dimension identifier (for example `0` overworld, `-1` nether, `1` end).
+    pub dim: i32
+    /// Chunk X coordinate (`block_x >> 4`).
+    pub cx: i32
+    /// Chunk Z coordinate (`block_z >> 4`).
+    pub cz: i32
+}
+
+/// Compact 256-bit dirty-field bitmask (`[u64; 4]`) for delta-compressed entity and machine sync.
+@derive(Copy, Eq)
+pub struct DirtyFields {
+    /// Four 64-bit little-endian-indexed bitmask words covering field indices `0..=255`.
+    pub words: [u64; 4]
+}
+
+/// Creates a clean `DirtyFields` mask with all 256 bits cleared.
+pub fn DirtyFields.new() -> DirtyFields {
+    DirtyFields { words: [0u64, 0u64, 0u64, 0u64] }
+}
+
+/// Marks `field` (`0..=255`) as dirty.
+pub fn DirtyFields.mark(mut m: DirtyFields, field: u8) {
+    let word: u64 = (field >> 6u8).to_u64()
+    let bit: u64 = (field & 63u8).to_u64()
+    m.words[word] = m.words[word] | (1u64 << bit)
+}
+
+/// Clears the dirty bit for `field` (`0..=255`).
+pub fn DirtyFields.unmark(mut m: DirtyFields, field: u8) {
+    let word: u64 = (field >> 6u8).to_u64()
+    let bit: u64 = (field & 63u8).to_u64()
+    m.words[word] = m.words[word] & ~(1u64 << bit)
+}
+
+/// Returns `true` if `field` (`0..=255`) is currently marked dirty.
+pub fn DirtyFields.is_dirty(m: DirtyFields, field: u8) -> bool {
+    let word: u64 = (field >> 6u8).to_u64()
+    let bit: u64 = (field & 63u8).to_u64()
+    (m.words[word] & (1u64 << bit)) != 0u64
+}
+
+/// Returns `true` if at least one of the 256 field bits is set.
+pub fn DirtyFields.any(m: DirtyFields) -> bool {
+    (m.words[0u64] | m.words[1u64] | m.words[2u64] | m.words[3u64]) != 0u64
+}
+
+/// Clears all 256 dirty bits to zero.
+pub fn DirtyFields.clear(mut m: DirtyFields) {
+    m.words[0u64] = 0u64
+    m.words[1u64] = 0u64
+    m.words[2u64] = 0u64
+    m.words[3u64] = 0u64
+}
+
+/// Merges all dirty bits from `other` into `m` using bitwise OR.
+pub fn DirtyFields.merge(mut m: DirtyFields, other: DirtyFields) {
+    m.words[0u64] = m.words[0u64] | other.words[0u64]
+    m.words[1u64] = m.words[1u64] | other.words[1u64]
+    m.words[2u64] = m.words[2u64] | other.words[2u64]
+    m.words[3u64] = m.words[3u64] | other.words[3u64]
+}
+
+/// Returns the number of dirty bits currently set (`0..=256`).
+pub fn DirtyFields.count(m: DirtyFields) -> u32 {
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let w: u64 = m.words[i]
+        while w != 0u64 {
+            w = w & (w - 1u64)
+            total += 1u32
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Bidirectional index tracking which `(dim, cx, cz)` chunks each player is currently watching.
+///
+/// Each player's chunk list is kept sorted and deduplicated so `update_player_chunks` computes
+/// exact enter/leave diffs via an `O(N + M)` merge scan, and empty chunk viewer entries are
+/// pruned immediately when their last viewer leaves or disconnects.
+pub struct ChunkTracker {
+    priv player_chunks: Map<u32, Vec<ChunkPos>>
+    priv chunk_viewers: Map<ChunkPos, Vec<u32>>
+}
+
+/// Creates an empty `ChunkTracker`.
+pub fn ChunkTracker.new() -> ChunkTracker {
+    ChunkTracker {
+        player_chunks: Map.new<u32, Vec<ChunkPos>>(),
+        chunk_viewers: Map.new<ChunkPos, Vec<u32>>(),
+    }
+}
+
+priv fn add_chunk_viewer(mut viewers_map: Map<ChunkPos, Vec<u32>>, pos: ChunkPos, player_id: u32) {
+    match viewers_map.index_of_opt(pos) {
+        .Some(idx) => {
+            viewers_map.with_value_mut(idx, |mut list: Vec<u32>| {
+                let i: u64 = 0u64
+                while i < list.len() {
+                    if list[i] == player_id {
+                        return
+                    }
+                    i += 1u64
+                }
+                list.push(player_id)
+            })
+        }
+        .None => {
+            let list: Vec<u32> = Vec.with_capacity<u32>(4u64)
+            list.push(player_id)
+            viewers_map.insert(pos, move list)
+        }
+    }
+}
+
+priv fn remove_chunk_viewer(mut viewers_map: Map<ChunkPos, Vec<u32>>, pos: ChunkPos, player_id: u32) {
+    let idx: u64 = match viewers_map.index_of_opt(pos) {
+        .Some(i) => i,
+        .None => return,
+    }
+    viewers_map.with_value_mut(idx, |mut list: Vec<u32>| {
+        let i: u64 = 0u64
+        while i < list.len() {
+            if list[i] == player_id {
+                let last_idx: u64 = list.len() - 1u64
+                if i != last_idx {
+                    list[i] = list[last_idx]
+                }
+                let _popped: u32 = try {
+                    list.pop()?
+                } catch {
+                    std.NotFound { .. } => 0u32,
+                }
+                return
+            }
+            i += 1u64
+        }
+    })
+    let became_empty: bool = match viewers_map.get_view(pos) {
+        .Some(list) => list.len() == 0u64,
+        .None => false,
+    }
+    if became_empty {
+        let _removed: Option<Vec<u32>> = viewers_map.remove(pos)
+    }
+}
+
+/// Replaces `player_id`'s watched chunk set with the deduplicated `new_chunks` in `dim`.
+///
+/// Clears `entered` and `left`, then appends newly watched chunks into `entered` and no-longer-
+/// watched chunks (including any from a previous dimension) into `left` in deterministic sorted
+/// `(dim, cx, cz)` order. Updates the reverse viewer index accordingly.
+pub fn ChunkTracker.update_player_chunks(
+    mut tracker: ChunkTracker,
+    player_id: u32,
+    dim: i32,
+    new_chunks: [ChunkCoord],
+    mut entered: Vec<ChunkPos>,
+    mut left: Vec<ChunkPos>
+) {
+    entered.clear()
+    left.clear()
+
+    let next: Vec<ChunkPos> = Vec.with_capacity<ChunkPos>(new_chunks.len())
+    let k: u64 = 0u64
+    while k < new_chunks.len() {
+        let c: ChunkCoord = new_chunks[k]
+        next.push(ChunkPos { dim: dim, cx: c.cx, cz: c.cz })
+        k += 1u64
+    }
+    next.sort()
+    next.dedup()
+
+    let old: Vec<ChunkPos> = match tracker.player_chunks.remove(player_id) {
+        .Some(v) => v,
+        .None => Vec.new<ChunkPos>(),
+    }
+
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let old_len: u64 = old.len()
+    let next_len: u64 = next.len()
+    while i < old_len && j < next_len {
+        let a: ChunkPos = old[i]
+        let b: ChunkPos = next[j]
+        if a == b {
+            i += 1u64
+            j += 1u64
+        } else if a < b {
+            left.push(a)
+            i += 1u64
+        } else {
+            entered.push(b)
+            j += 1u64
+        }
+    }
+    while i < old_len {
+        left.push(old[i])
+        i += 1u64
+    }
+    while j < next_len {
+        entered.push(next[j])
+        j += 1u64
+    }
+
+    let li: u64 = 0u64
+    while li < left.len() {
+        remove_chunk_viewer(mut tracker.chunk_viewers, left[li], player_id)
+        li += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < entered.len() {
+        add_chunk_viewer(mut tracker.chunk_viewers, entered[ei], player_id)
+        ei += 1u64
+    }
+
+    if next.len() > 0u64 {
+        tracker.player_chunks.insert(player_id, move next)
+    }
+}
+
+/// Removes `player_id` on disconnect, pruning them from every watched chunk's viewer list.
+///
+/// Clears `left` and appends every chunk that `player_id` had been watching in sorted order.
+pub fn ChunkTracker.remove_player(
+    mut tracker: ChunkTracker,
+    player_id: u32,
+    mut left: Vec<ChunkPos>
+) {
+    left.clear()
+    let old: Vec<ChunkPos> = match tracker.player_chunks.remove(player_id) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let i: u64 = 0u64
+    while i < old.len() {
+        let pos: ChunkPos = old[i]
+        remove_chunk_viewer(mut tracker.chunk_viewers, pos, player_id)
+        left.push(pos)
+        i += 1u64
+    }
+}
+
+/// Copies all `player_id`s currently watching `(dim, cx, cz)` into `out_players` (clearing it
+/// first) and returns the viewer count. Zero heap allocations when `out_players` has capacity.
+pub fn ChunkTracker.viewers_of_chunk(
+    tracker: ChunkTracker,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut out_players: Vec<u32>
+) -> u32 {
+    out_players.clear()
+    let pos: ChunkPos = ChunkPos { dim: dim, cx: cx, cz: cz }
+    match tracker.chunk_viewers.get_view(pos) {
+        .Some(list) => {
+            let i: u64 = 0u64
+            let n: u64 = list.len()
+            while i < n {
+                out_players.push(list[i])
+                i += 1u64
+            }
+            n.to_u32()
+        }
+        .None => 0u32,
+    }
+}
+
+/// Returns `true` if `player_id` is currently watching `(dim, cx, cz)`.
+pub fn ChunkTracker.is_watching(
+    tracker: ChunkTracker,
+    player_id: u32,
+    dim: i32,
+    cx: i32,
+    cz: i32
+) -> bool {
+    let pos: ChunkPos = ChunkPos { dim: dim, cx: cx, cz: cz }
+    match tracker.player_chunks.get_view(player_id) {
+        .Some(list) => {
+            try {
+                let _idx: u64 = list.binary_search(pos)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        }
+        .None => false,
+    }
+}
+
+/// Returns the number of chunks currently watched by `player_id`.
+pub fn ChunkTracker.player_chunk_count(tracker: ChunkTracker, player_id: u32) -> u64 {
+    match tracker.player_chunks.get_view(player_id) {
+        .Some(list) => list.len(),
+        .None => 0u64,
+    }
+}
+
+/// Returns the number of distinct chunks currently watched by at least one player.
+pub fn ChunkTracker.tracked_chunk_count(tracker: ChunkTracker) -> u64 {
+    tracker.chunk_viewers.len()
+}
+
+/// Returns the number of players currently watching at least one chunk.
+pub fn ChunkTracker.tracked_player_count(tracker: ChunkTracker) -> u64 {
+    tracker.player_chunks.len()
+}
