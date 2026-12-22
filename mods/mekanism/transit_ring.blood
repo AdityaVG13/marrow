@@ -48,6 +48,8 @@ priv const TR_MAX_HOPS_PER_TICK: u32 = 64u32
 priv const TR_HEADER_BYTES: u64 = 16u64
 priv const TR_RECORD_BYTES: u64 = 52u64
 priv const TR_MAX_BLOB_BYTES: u32 = 67_108_864u32
+// Matches floor((TR_MAX_BLOB_BYTES - TR_HEADER_BYTES) / TR_RECORD_BYTES).
+priv const TR_MAX_CAPACITY: u32 = 1_290_554u32
 priv const TR_FLAG_RETURNING: u8 = 1u8 << 0u8
 // Weighted Dijkstra uses TRANSIT_EDGE_COST_NORMAL (1) and TRANSIT_EDGE_COST_RESTRICTIVE (1001).
 
@@ -440,6 +442,9 @@ priv fn tr_insert_slot(
         return .None
     }
     if color > TRANSIT_COLOR_MAX || cur_node == TRANSIT_NODE_NONE || dst_node == TRANSIT_NODE_NONE {
+        return .None
+    }
+    if origin_node == TRANSIT_NODE_NONE || dst_face >= graph.DIR_COUNT || origin_face >= graph.DIR_COUNT {
         return .None
     }
     if ring.free_head == TRANSIT_NODE_NONE {
@@ -1148,7 +1153,7 @@ pub fn decode_transit_ring(raw: [u8]) -> TransitRing fails { save.SaveError } {
     let capacity: u32 = wire.get_u32_le(data, 0u64)
     let count: u32 = wire.get_u32_le(data, 4u64)
     let next_id: u64 = wire.get_u64_le(data, 8u64)
-    if count > capacity {
+    if capacity > TR_MAX_CAPACITY || count > capacity {
         fail save.SaveError.BadHeader
     }
     let expected: u64 = TR_HEADER_BYTES + count.to_u64() * TR_RECORD_BYTES
@@ -1157,8 +1162,9 @@ pub fn decode_transit_ring(raw: [u8]) -> TransitRing fails { save.SaveError } {
     }
     let ring: TransitRing = TransitRing.new(capacity)
     ring.next_id = if next_id == 0u64 { 1u64 } else { next_id }
-    let i: u64 = 0u64
     let cu: u64 = count.to_u64()
+    let seen_ids: Vec<u64> = Vec.with_capacity<u64>(cu)
+    let i: u64 = 0u64
     while i < cu {
         let base: u64 = TR_HEADER_BYTES + i * TR_RECORD_BYTES
         let id: u64 = wire.get_u64_le(data, base)
@@ -1174,7 +1180,7 @@ pub fn decode_transit_ring(raw: [u8]) -> TransitRing fails { save.SaveError } {
         let origin_face: u8 = data[base + 46u64]
         let flags: u8 = data[base + 47u64]
         let reserved: u32 = wire.get_u32_le(data, base + 48u64)
-        if reserved != 0u32 || (flags & (~TR_FLAG_RETURNING)) != 0u8 || prog >= TRANSIT_Q16_ONE {
+        if id == 0u64 || reserved != 0u32 || (flags & (~TR_FLAG_RETURNING)) != 0u8 || prog >= TRANSIT_Q16_ONE {
             fail save.SaveError.BadHeader
         }
         let ret_flag: u8 = if (flags & TR_FLAG_RETURNING) != 0u8 { 1u8 } else { 0u8 }
@@ -1194,8 +1200,27 @@ pub fn decode_transit_ring(raw: [u8]) -> TransitRing fails { save.SaveError } {
         ) else {
             fail save.SaveError.BadHeader
         }
+        seen_ids.push(id)
         ring.progress_q16[slot.to_u64()] = prog
         i += 1u64
+    }
+    if cu > 0u64 {
+        seen_ids.sort()
+        let next_collides: bool = false
+        let si: u64 = 0u64
+        while si < cu {
+            let cur_id: u64 = seen_ids[si]
+            if si > 0u64 && cur_id == seen_ids[si - 1u64] {
+                fail save.SaveError.DuplicateKey
+            }
+            if cur_id == ring.next_id {
+                next_collides = true
+            }
+            si += 1u64
+        }
+        if next_collides {
+            fail save.SaveError.BadHeader
+        }
     }
     ring
 }

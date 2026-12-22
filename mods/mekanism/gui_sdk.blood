@@ -708,7 +708,7 @@ priv fn mgs_fmt_deci(deci: i64) -> str {
 priv fn mgs_fmt_temp(temp_mk: i64, celsius: bool) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
     if celsius {
-        let c_val: i64 = (temp_mk - MGS_FREEZE_MK) / 1_000i64
+        let c_val: i64 = (mgs_nonneg(temp_mk) - MGS_FREEZE_MK) / 1_000i64
         mgs_push_i64(mut b, c_val)
         b.push_bytes(" C")
     } else {
@@ -1027,6 +1027,18 @@ priv fn mgs_upgrade_set(mut u: UpgradeCounts, idx: u8, val: u8) -> UpgradeCounts
         _ => { u.stone_gen = clamped },
     }
     u
+}
+
+priv fn mgs_upgrade_item_key(idx: u8) -> u64 {
+    match idx % MEK_GUI_SDK_UPGRADE_COUNT {
+        0u8 => recipe_mek_key("upgrade_speed"),
+        1u8 => recipe_mek_key("upgrade_energy"),
+        2u8 => recipe_mek_key("upgrade_filter"),
+        3u8 => recipe_mek_key("upgrade_muffling"),
+        4u8 => recipe_mek_key("upgrade_chemical"),
+        5u8 => recipe_mek_key("upgrade_anchor"),
+        _ => recipe_mek_key("upgrade_stone_generator"),
+    }
 }
 
 priv fn mgs_oredict_prefix(idx: u8) -> str {
@@ -1485,6 +1497,18 @@ priv fn mgs_read_upgrades(st: MekModState, target: MgsTargetKind, idx: u64) -> U
     }
 }
 
+priv fn mgs_has_upgrade_target(st: MekModState, target: MgsTargetKind, idx: u64) -> bool {
+    if idx == MGS_INDEX_NONE {
+        return false
+    }
+    match target {
+        .Machine => idx < st.machines.upgrades.len(),
+        .Miner => idx < st.miners.len(),
+        .Assemblicator => idx < st.assemblicators.len(),
+        _ => false,
+    }
+}
+
 priv fn mgs_write_upgrades(mut st: MekModState, target: MgsTargetKind, idx: u64, u: UpgradeCounts) {
     if idx == MGS_INDEX_NONE {
         return
@@ -1675,10 +1699,12 @@ priv fn mgs_render_chrome(
         let sec: u8 = spec.security_mode % MEK_SECURITY_MODE_COUNT
         let stag: str = if sec == MEK_SECURITY_PUBLIC { "PUB" } else if sec == MEK_SECURITY_PRIVATE { "PRV" } else { "TRS" }
         if kit_vanilla.mc_tab_side_sdk(th, "mgs.tab.security", stag, sec != MEK_SECURITY_PUBLIC, marrow.rect(rx, ry, MGS_TAB_W, MGS_TAB_H)) {
-            let next_sec: u8 = mek_gui_next_security_mode(sec)
-            let a: MekGuiSdkAction = mgs_act(.CycleSecurity)
-            a.value_u8 = next_sec
-            act = mgs_pick(act, a)
+            if mgs_can_cycle_security(st) {
+                let next_sec: u8 = mek_gui_next_security_mode(sec)
+                let a: MekGuiSdkAction = mgs_act(.CycleSecurity)
+                a.value_u8 = next_sec
+                act = mgs_pick(act, a)
+            }
         }
         ry += MGS_TAB_STEP
     }
@@ -1740,13 +1766,26 @@ priv fn mgs_render_chrome(
             a.aux_u8 = sdk.side_domain
             act = mgs_pick(act, a)
         }
-        let dom_u: u64 = (sdk.side_domain % MEK_GUI_SDK_DOMAIN_COUNT).to_u64()
-        let cur_ae: bool = sdk.side_auto_eject[dom_u]
+        let dom_b: u8 = sdk.side_domain % MEK_GUI_SDK_DOMAIN_COUNT
+        let dom_u: u64 = dom_b.to_u64()
+        let is_entangle: bool = spec.target == .Entangloporter
+            && spec.target_idx != MGS_INDEX_NONE
+            && spec.target_idx < st.entangle_nodes.len()
+        let cur_ae: bool = if is_entangle {
+            st.entangle_nodes[spec.target_idx].auto_eject[dom_u]
+        } else {
+            sdk.side_auto_eject[dom_u]
+        }
         let next_ae: bool = kit_vanilla.mc_toggle_sdk(th, "mgs.sc.auto_eject", "Auto-Eject", cur_ae, marrow.rect(dx + 8.0f32, dy + 114.0f32, 140.0f32, 14.0f32))
         if next_ae != cur_ae {
             sdk.side_auto_eject[dom_u] = next_ae
+            if is_entangle {
+                let node: EntangloporterNode = st.entangle_nodes[spec.target_idx]
+                let _: bool = EntangloporterNode.set_auto_eject(mut node, dom_b, next_ae)
+                st.entangle_nodes[spec.target_idx] = node
+            }
             let a: MekGuiSdkAction = mgs_act(.ToggleAutoEject)
-            a.index = sdk.side_domain
+            a.index = dom_b
             a.flag = next_ae
             act = mgs_pick(act, a)
         }
@@ -1811,7 +1850,7 @@ priv fn mgs_render_chrome(
         }
         let def_lbl: str = mgs_cat2("Default: ", mgs_transit_color_name(sdk.transporter_default_color))
         if kit_vanilla.mc_button_sdk(th, "mgs.tc.default_col", def_lbl, true, marrow.rect(dx + 46.0f32, dy + 86.0f32, 102.0f32, 14.0f32)) {
-            sdk.transporter_default_color = (sdk.transporter_default_color + 1u8) % TRANSIT_COLOR_COUNT
+            sdk.transporter_default_color = ((sdk.transporter_default_color % TRANSIT_COLOR_COUNT) + 1u8) % TRANSIT_COLOR_COUNT
             let a: MekGuiSdkAction = mgs_act(.SetTransporterDefaultColor)
             a.value_u8 = sdk.transporter_default_color
             act = mgs_pick(act, a)
@@ -1874,21 +1913,32 @@ priv fn mgs_render_chrome(
         let sel: u8 = sdk.selected_upgrade % MEK_GUI_SDK_UPGRADE_COUNT
         let cur_c: u8 = mgs_upgrade_get(upg, sel)
         let max_c: u8 = mgs_upgrade_max(sel)
-        if kit_vanilla.mc_button_sdk(th, "mgs.upg.install", "+ Install", cur_c < max_c, marrow.rect(dx + 6.0f32, dy + 126.0f32, 80.0f32, 16.0f32)) {
-            let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, sel, cur_c + 1u8)
-            mgs_write_upgrades(mut st, spec.target, spec.target_idx, next_u)
-            let a: MekGuiSdkAction = mgs_act(.InstallUpgrade)
-            a.index = sel
-            a.value_u8 = cur_c + 1u8
-            act = mgs_pick(act, a)
+        let upg_key: u64 = mgs_upgrade_item_key(sel)
+        let has_tgt: bool = mgs_has_upgrade_target(st, spec.target, spec.target_idx)
+        let can_install: bool = has_tgt && cur_c < max_c && upg_key != 0u64 && sdk.upgrade_install_key == upg_key
+        if kit_vanilla.mc_button_sdk(th, "mgs.upg.install", "+ Install", can_install, marrow.rect(dx + 6.0f32, dy + 126.0f32, 80.0f32, 16.0f32)) {
+            if can_install {
+                sdk.upgrade_install_key = 0u64
+                let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, sel, cur_c + 1u8)
+                mgs_write_upgrades(mut st, spec.target, spec.target_idx, next_u)
+                let a: MekGuiSdkAction = mgs_act(.InstallUpgrade)
+                a.index = sel
+                a.value_u8 = cur_c + 1u8
+                act = mgs_pick(act, a)
+            }
         }
-        if kit_vanilla.mc_button_sdk(th, "mgs.upg.extract", "- Extract", cur_c > 0u8, marrow.rect(dx + 92.0f32, dy + 126.0f32, 80.0f32, 16.0f32)) {
-            let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, sel, cur_c - 1u8)
-            mgs_write_upgrades(mut st, spec.target, spec.target_idx, next_u)
-            let a: MekGuiSdkAction = mgs_act(.ExtractUpgrade)
-            a.index = sel
-            a.value_u8 = cur_c - 1u8
-            act = mgs_pick(act, a)
+        let cur_c_ext: u8 = mgs_upgrade_get(upg, sel)
+        let can_extract: bool = has_tgt && cur_c_ext > 0u8 && upg_key != 0u64 && sdk.upgrade_extract_key == 0u64
+        if kit_vanilla.mc_button_sdk(th, "mgs.upg.extract", "- Extract", can_extract, marrow.rect(dx + 92.0f32, dy + 126.0f32, 80.0f32, 16.0f32)) {
+            if can_extract {
+                sdk.upgrade_extract_key = upg_key
+                let next_u: UpgradeCounts = mgs_upgrade_set(mut upg, sel, cur_c_ext - 1u8)
+                mgs_write_upgrades(mut st, spec.target, spec.target_idx, next_u)
+                let a: MekGuiSdkAction = mgs_act(.ExtractUpgrade)
+                a.index = sel
+                a.value_u8 = cur_c_ext - 1u8
+                act = mgs_pick(act, a)
+            }
         }
         marrow.UiV2.pop_layer()
     }
@@ -1904,13 +1954,65 @@ priv fn mgs_render_chrome(
         mgs_digital_screen(marrow.rect(dx + 6.0f32, dy + 17.0f32, dw - 12.0f32, 42.0f32))
         mgs_label_dark("mgs.ei.rate", mgs_cat2("Rate: ", mgs_fmt_fe_rate(spec.energy_rate)), dx + 10.0f32, dy + 21.0f32, MGS_COL_SCREEN_FG)
         mgs_label_dark("mgs.ei.stored", mgs_cat2("Has: ", text.format_energy_fe(mgs_nonneg(spec.energy))), dx + 10.0f32, dy + 33.0f32, MGS_COL_SCREEN_FG)
-        let need: i64 = if spec.energy_cap > spec.energy { spec.energy_cap - spec.energy } else { 0i64 }
+        let cap_nn: i64 = mgs_nonneg(spec.energy_cap)
+        let en_nn: i64 = mgs_nonneg(spec.energy)
+        let need: i64 = if cap_nn > en_nn { cap_nn - en_nn } else { 0i64 }
         mgs_label_dark("mgs.ei.need", mgs_cat2("Need: ", text.format_energy_fe(need)), dx + 10.0f32, dy + 45.0f32, MGS_COL_SCREEN_DIM)
         kit_vanilla.mc_progress_bar_sdk(th, "mgs.ei.bar", mgs_ratio01(spec.energy, spec.energy_cap), MGS_COL_ENERGY, false, marrow.rect(dx + 6.0f32, dy + 63.0f32, dw - 12.0f32, 8.0f32))
         marrow.UiV2.pop_layer()
     }
 
     act
+}
+
+priv fn mgs_selected_owner_id(st: MekModState) -> u64 {
+    if !world_pool.WorldHandle.is_valid(st.selected_handle) {
+        return 0u64
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(st.world_pool, st.selected_handle) else {
+        return 0u64
+    }
+    let du: u64 = dense.to_u64()
+    if du >= st.world_pool.dense_kind.len() || du >= st.world_payload.len() {
+        return 0u64
+    }
+    let pu: u64 = st.world_payload[du].to_u64()
+    let .Some(bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[du]) else {
+        return 0u64
+    }
+    match bk {
+        .ModificationStation
+        | .Oredictionificator
+        | .DimensionalStabilizer
+        | .SeismicVibrator
+        | .SecurityDesk
+        | .IndustrialAlarm => if pu < st.utilities.len() { st.utilities[pu].owner_id } else { 0u64 },
+        .PersonalChest | .PersonalBarrel => if pu < st.personal_storages.len() { st.personal_storages[pu].owner_id } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn mgs_can_cycle_security(st: MekModState) -> bool {
+    let pid: u64 = st.ui.active_player_id
+    if pid == 0u64 {
+        return false
+    }
+    let owner: u64 = mgs_selected_owner_id(st)
+    owner == 0u64 || owner == pid
+}
+
+priv fn mgs_qio_can_cycle_security(st: MekModState, fidx: u64) -> bool {
+    if !mgs_can_cycle_security(st) {
+        return false
+    }
+    let sel: u64 = st.ui.qio_selected_freq.to_u64()
+    if sel < st.qio.keys.len() && !QioFreqKey.can_access(st.qio.keys[sel], 0u64, st.ui.active_player_id) {
+        return false
+    }
+    if fidx != MGS_INDEX_NONE && fidx < st.qio.keys.len() {
+        return QioFreqKey.can_access(st.qio.keys[fidx], 0u64, st.ui.active_player_id)
+    }
+    true
 }
 
 priv fn mgs_apply_common_chrome_act(act: MekGuiSdkAction, mut st: MekModState, target: MgsTargetKind, idx: u64) {
@@ -1935,7 +2037,9 @@ priv fn mgs_apply_common_chrome_act(act: MekGuiSdkAction, mut st: MekModState, t
             _ => { st.ui.machine_redstone_mode = act.value_u8 },
         }
     } else if act.kind == .CycleSecurity {
-        st.ui.machine_security_mode = act.value_u8
+        if mgs_can_cycle_security(st) {
+            st.ui.machine_security_mode = act.value_u8 % MEK_SECURITY_MODE_COUNT
+        }
     }
 }
 
@@ -1964,6 +2068,46 @@ priv fn mgs_chrome_default(ox: f32, oy: f32, w: f32, h: f32) -> MgsChromeSpec {
 // ---------------------------------------------------------------------------
 // QIO helper utilities (mirrors `mod_hooks` without touching it)
 // ---------------------------------------------------------------------------
+
+priv fn mgs_qio_select_visible(st: MekModState) -> u64 {
+    let n: u64 = st.qio.keys.len()
+    let limit: u64 = if n < st.qio.networks.len() { n } else { st.qio.networks.len() }
+    if limit == 0u64 {
+        return MGS_INDEX_NONE
+    }
+    let pid: u64 = st.ui.active_player_id
+    let sel: u64 = st.ui.qio_selected_freq.to_u64()
+    if sel < limit && QioFreqKey.can_access(st.qio.keys[sel], 0u64, pid) {
+        return sel
+    }
+    let i: u64 = 0u64
+    while i < limit {
+        if QioFreqKey.can_access(st.qio.keys[i], 0u64, pid) {
+            return i
+        }
+        i += 1u64
+    }
+    MGS_INDEX_NONE
+}
+
+priv fn mgs_qio_next_visible(st: MekModState, cur: u64) -> u64 {
+    let n: u64 = st.qio.keys.len()
+    let limit: u64 = if n < st.qio.networks.len() { n } else { st.qio.networks.len() }
+    if limit == 0u64 {
+        return MGS_INDEX_NONE
+    }
+    let pid: u64 = st.ui.active_player_id
+    let start: u64 = if cur < limit { (cur + 1u64) % limit } else { 0u64 }
+    let step: u64 = 0u64
+    while step < limit {
+        let i: u64 = (start + step) % limit
+        if QioFreqKey.can_access(st.qio.keys[i], 0u64, pid) {
+            return i
+        }
+        step += 1u64
+    }
+    MGS_INDEX_NONE
+}
 
 priv fn mgs_qio_fill_entries(ledger: resource.StorageLedger, query: str, mut out: Vec<MekQioEntry>) {
     out.clear()
@@ -2460,7 +2604,10 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", snap.progress01, rcat, ox + 56.0f32, oy + 32.0f32))
             mgs_tank_gauge(th, "mgs.diss.out", mgs_resource_label(snap.ch_out_key, "Dirty Slurry"), snap.ch_out_mb, snap.ch_out_cap, sc, false, marrow.rect(ox + 92.0f32, oy + 17.0f32, 16.0f32, 54.0f32))
             if kit_vanilla.mc_button_sdk(th, "mgs.diss.dump", "Dump", true, marrow.rect(ox + 112.0f32, oy + 58.0f32, 34.0f32, 12.0f32)) {
-                if idx != MGS_INDEX_NONE { st.machines.chem_out_mb[idx] = 0i64 }
+                if idx != MGS_INDEX_NONE {
+                    st.machines.chem_out_mb[idx] = 0i64
+                    st.machines.chem_out_key[idx] = 0u64
+                }
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 1u8
                 a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2479,7 +2626,10 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.wash.bucket", snap.in_key, snap.in_amt, .Input, 0u16, marrow.rect(ox + 114.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 135.0f32, oy + 20.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if kit_vanilla.mc_button_sdk(th, "mgs.wash.dump", "Dump", true, marrow.rect(ox + 114.0f32, oy + 56.0f32, 34.0f32, 12.0f32)) {
-                if idx != MGS_INDEX_NONE { st.machines.chem_out_mb[idx] = 0i64 }
+                if idx != MGS_INDEX_NONE {
+                    st.machines.chem_out_mb[idx] = 0i64
+                    st.machines.chem_out_key[idx] = 0u64
+                }
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 1u8
                 a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2495,7 +2645,10 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if kit_vanilla.mc_button_sdk(th, "mgs.cryst.dump", "Dump", true, marrow.rect(ox + 28.0f32, oy + 56.0f32, 34.0f32, 12.0f32)) {
-                if idx != MGS_INDEX_NONE { st.machines.chem_in_mb[idx] = 0i64 }
+                if idx != MGS_INDEX_NONE {
+                    st.machines.chem_in_mb[idx] = 0i64
+                    st.machines.chem_in_key[idx] = 0u64
+                }
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 0u8
                 a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2514,6 +2667,15 @@ priv fn mgs_render_machine_core(
             mgs_tank_gauge(th, "mgs.ox.out", olbl, om, ocap, mgs_resource_color(ok, fb), is_fl, marrow.rect(ox + 96.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 132.0f32, oy + 26.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if kit_vanilla.mc_button_sdk(th, "mgs.ox.dump", "Dump", true, marrow.rect(ox + 118.0f32, oy + 58.0f32, 34.0f32, 12.0f32)) {
+                if idx != MGS_INDEX_NONE {
+                    if is_fl {
+                        st.machines.fluid_out_mb[idx] = 0i64
+                        st.machines.fluid_out_key[idx] = 0u64
+                    } else {
+                        st.machines.chem_out_mb[idx] = 0i64
+                        st.machines.chem_out_key[idx] = 0u64
+                    }
+                }
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 0u8
                 a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2531,7 +2693,10 @@ priv fn mgs_render_machine_core(
             mgs_tank_gauge(th, "mgs.sna.out", mgs_resource_label(snap.ch_out_key, "Polonium"), snap.ch_out_mb, snap.ch_out_cap, oc, false, marrow.rect(ox + 114.0f32, oy + 17.0f32, 18.0f32, 54.0f32))
             act = mgs_pick(act, mgs_slot(th, "mgs.sna.out_s", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if kit_vanilla.mc_button_sdk(th, "mgs.sna.dump", "Dump", true, marrow.rect(ox + 62.0f32, oy + 58.0f32, 38.0f32, 12.0f32)) {
-                if idx != MGS_INDEX_NONE { st.machines.chem_out_mb[idx] = 0i64 }
+                if idx != MGS_INDEX_NONE {
+                    st.machines.chem_out_mb[idx] = 0i64
+                    st.machines.chem_out_key[idx] = 0u64
+                }
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 0u8
                 a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2548,7 +2713,10 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.iso.out_s", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 124.0f32, oy + 24.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 124.0f32, oy + 48.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if kit_vanilla.mc_button_sdk(th, "mgs.iso.dump", "Dump", true, marrow.rect(ox + 58.0f32, oy + 58.0f32, 36.0f32, 12.0f32)) {
-                if idx != MGS_INDEX_NONE { st.machines.chem_out_mb[idx] = 0i64 }
+                if idx != MGS_INDEX_NONE {
+                    st.machines.chem_out_mb[idx] = 0i64
+                    st.machines.chem_out_key[idx] = 0u64
+                }
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 0u8
                 a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2591,7 +2759,10 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 114.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_slot(th, "mgs.mach.power", 0u64, 0i64, .Power, 3u16, marrow.rect(ox + 136.0f32, oy + 35.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             if kit_vanilla.mc_button_sdk(th, "mgs.adv.dump", "Dump", true, marrow.rect(ox + 12.0f32, oy + 54.0f32, 34.0f32, 14.0f32)) {
-                if idx != MGS_INDEX_NONE { st.machines.chem_in_mb[idx] = 0i64 }
+                if idx != MGS_INDEX_NONE {
+                    st.machines.chem_in_mb[idx] = 0i64
+                    st.machines.chem_in_key[idx] = 0u64
+                }
                 let a: MekGuiSdkAction = mgs_act(.DumpTank)
                 a.index = 0u8
                 a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2622,7 +2793,7 @@ priv fn mgs_render_machine_core(
                 a.value_i64 = sdk.heater_target_fe
                 act = mgs_pick(act, a)
             }
-            let est_mk: i64 = 300_000i64 + thermo.sat_mul_i64(sdk.heater_target_fe, 40i64)
+            let est_mk: i64 = thermo.sat_add_i64(300_000i64, thermo.sat_mul_i64(mgs_nonneg(sdk.heater_target_fe), 40i64))
             mgs_label(th, "mgs.heater.temp", mgs_cat2("Temp: ", mgs_fmt_temp(est_mk, st.temp_celsius)), ox + 40.0f32, oy + 50.0f32)
             kit_vanilla.mc_progress_bar_sdk(th, "mgs.heater.bar", mgs_ratio01(est_mk, 2_000_000i64), MGS_COL_HEAT, false, marrow.rect(ox + 40.0f32, oy + 62.0f32, 108.0f32, 8.0f32))
         },
@@ -2681,7 +2852,7 @@ priv fn mgs_render_machine_core(
             act = mgs_pick(act, mgs_slot(th, "mgs.ored.out", snap.out_key, snap.out_amt, .Output, 2u16, marrow.rect(ox + 10.0f32, oy + 58.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             let pfx: str = mgs_oredict_prefix(sdk.oredict_prefix_idx)
             if kit_vanilla.mc_button_sdk(th, "mgs.ored.prefix", pfx, true, marrow.rect(ox + 36.0f32, oy + 18.0f32, 84.0f32, 14.0f32)) {
-                sdk.oredict_prefix_idx = (sdk.oredict_prefix_idx + 1u8) % MEK_GUI_SDK_OREDICT_PREFIX_COUNT
+                sdk.oredict_prefix_idx = ((sdk.oredict_prefix_idx % MEK_GUI_SDK_OREDICT_PREFIX_COUNT) + 1u8) % MEK_GUI_SDK_OREDICT_PREFIX_COUNT
                 let a: MekGuiSdkAction = mgs_act(.OredictionificatorAction)
                 a.index = 0u8
                 a.value_u8 = sdk.oredict_prefix_idx
@@ -2709,21 +2880,22 @@ priv fn mgs_render_machine_core(
             }
         },
         .QioImporter | .QioExporter | .QioRedstoneAdapter => {
-            let fidx: u64 = mgs_select_idx(st.qio.keys.len(), st.ui.qio_selected_freq)
+            let fidx: u64 = mgs_qio_select_visible(st)
             let fnm: str = if fidx != MGS_INDEX_NONE && fidx < st.ui.qio_freq_names.len() { st.ui.qio_freq_names[fidx] } else { "None" }
             if kit_vanilla.mc_button_sdk(th, "mgs.qio_p.freq", mgs_cat2("Freq: ", fnm), true, marrow.rect(ox + 10.0f32, oy + 19.0f32, 156.0f32, 14.0f32)) {
-                if st.qio.keys.len() > 0u64 {
-                    st.ui.qio_selected_freq = ((fidx + 1u64) % st.qio.keys.len()).to_u32()
+                let next_fi: u64 = mgs_qio_next_visible(st, fidx)
+                if next_fi != MGS_INDEX_NONE {
+                    st.ui.qio_selected_freq = next_fi.to_u32()
+                    let a: MekGuiSdkAction = mgs_act(.SelectFrequency)
+                    a.value_i32 = next_fi.to_i32()
+                    act = mgs_pick(act, a)
                 }
-                let a: MekGuiSdkAction = mgs_act(.SelectFrequency)
-                a.value_i32 = st.ui.qio_selected_freq.to_i32()
-                act = mgs_pick(act, a)
             }
             if v == .QioRedstoneAdapter {
                 act = mgs_pick(act, mgs_slot(th, "mgs.qio_ra.target", snap.in_key, if snap.in_key != 0u64 { 1i64 } else { 0i64 }, .GhostDrop, 0u16, marrow.rect(ox + 10.0f32, oy + 42.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
                 mgs_label(th, "mgs.qio_ra.lbl", mgs_cat2("Threshold: ", mgs_fmt_i64(sdk.qio_adapter_threshold)), ox + 36.0f32, oy + 38.0f32)
                 if kit_vanilla.mc_button_sdk(th, "mgs.qio_ra.dec", "-16", true, marrow.rect(ox + 36.0f32, oy + 50.0f32, 36.0f32, 14.0f32)) {
-                    sdk.qio_adapter_threshold = mgs_nonneg(sdk.qio_adapter_threshold - 16i64)
+                    sdk.qio_adapter_threshold = mgs_nonneg(thermo.sat_sub_i64(sdk.qio_adapter_threshold, 16i64))
                     let a: MekGuiSdkAction = mgs_act(.QioSetThreshold)
                     a.value_i64 = sdk.qio_adapter_threshold
                     act = mgs_pick(act, a)
@@ -2745,16 +2917,21 @@ priv fn mgs_render_machine_core(
             }
         },
         .SecurityDesk => {
+            let owner_id: u64 = mgs_selected_owner_id(st)
+            let can_sec: bool = mgs_can_cycle_security(st)
+            let owner_lbl: str = if owner_id != 0u64 { mgs_cat2("Owner: #", mgs_fmt_u64(owner_id)) } else { "Owner: Unassigned" }
             mgs_digital_screen(marrow.rect(ox + 10.0f32, oy + 19.0f32, 156.0f32, 30.0f32))
-            mgs_label_dark("mgs.sec.owner", "Owner: Player", ox + 14.0f32, oy + 24.0f32, MGS_COL_SCREEN_FG)
+            mgs_label_dark("mgs.sec.owner", owner_lbl, ox + 14.0f32, oy + 24.0f32, MGS_COL_SCREEN_FG)
             mgs_label_dark("mgs.sec.mode", mgs_cat2("Mode: ", mek_gui_security_mode_name(st.ui.machine_security_mode)), ox + 14.0f32, oy + 35.0f32, MGS_COL_SCREEN_DIM)
             act = mgs_pick(act, mgs_slot(th, "mgs.sec.lock", 0u64, 0i64, .Extra, 0u16, marrow.rect(ox + 10.0f32, oy + 54.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
             act = mgs_pick(act, mgs_slot(th, "mgs.sec.unlock", 0u64, 0i64, .Output, 1u16, marrow.rect(ox + 34.0f32, oy + 54.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
-            if kit_vanilla.mc_button_sdk(th, "mgs.sec.cycle", "Cycle Mode", true, marrow.rect(ox + 60.0f32, oy + 56.0f32, 106.0f32, 14.0f32)) {
-                st.ui.machine_security_mode = mek_gui_next_security_mode(st.ui.machine_security_mode)
-                let a: MekGuiSdkAction = mgs_act(.CycleSecurity)
-                a.value_u8 = st.ui.machine_security_mode
-                act = mgs_pick(act, a)
+            if kit_vanilla.mc_button_sdk(th, "mgs.sec.cycle", "Cycle Mode", can_sec, marrow.rect(ox + 60.0f32, oy + 56.0f32, 106.0f32, 14.0f32)) {
+                if can_sec {
+                    st.ui.machine_security_mode = mek_gui_next_security_mode(st.ui.machine_security_mode)
+                    let a: MekGuiSdkAction = mgs_act(.CycleSecurity)
+                    a.value_u8 = st.ui.machine_security_mode
+                    act = mgs_pick(act, a)
+                }
             }
         },
         _ => {
@@ -2769,18 +2946,29 @@ priv fn mgs_render_machine_core(
     let inv_x: f32 = ox + kit_vanilla.snap_px((w - 162.0f32) * 0.5f32)
     act = mgs_pick(act, mgs_player_inventory(th, st, inv_x, oy + 73.0f32))
 
+    let is_non_machine: bool = v == .SecurityDesk
+        || v == .Oredictionificator
+        || v == .QioImporter
+        || v == .QioExporter
+        || v == .QioRedstoneAdapter
+        || v == .ResistiveHeater
+        || v == .FuelwoodHeater
+    let chrome_target: MgsTargetKind = if is_non_machine { .None } else { .Machine }
+    let chrome_idx: u64 = if is_non_machine { MGS_INDEX_NONE } else { idx }
     let chrome: MgsChromeSpec = mgs_chrome_default(ox, oy, w, h)
     chrome.energy = snap.energy
     chrome.energy_cap = snap.energy_cap
     chrome.energy_rate = snap.energy_rate
-    chrome.target = .Machine
-    chrome.target_idx = idx
+    chrome.target = chrome_target
+    chrome.target_idx = chrome_idx
     chrome.redstone_mode = st.ui.machine_redstone_mode
     chrome.security_mode = st.ui.machine_security_mode
     chrome.has_energy_info = show_energy
-    chrome.has_upgrades = v != .SecurityDesk && v != .Oredictionificator
+    chrome.has_side_cfg = !is_non_machine
+    chrome.has_transporter = !is_non_machine
+    chrome.has_upgrades = !is_non_machine
     let ca: MekGuiSdkAction = mgs_render_chrome(th, chrome, mut st, mut sdk)
-    mgs_apply_common_chrome_act(ca, mut st, .Machine, idx)
+    mgs_apply_common_chrome_act(ca, mut st, chrome_target, chrome_idx)
     let kid: u16 = if v == .SecurityDesk {
         MEK_GUI_SDK_KIND_SECURITY_DESK
     } else if v == .Oredictionificator {
@@ -2858,7 +3046,10 @@ priv fn mgs_render_factory(
         mgs_tank_gauge(th, "mgs.factory.sec_gauge", mgs_resource_label(ck, "Extra"), cm, cc, ccol, false, marrow.rect(ox + 7.0f32, oy + 20.0f32, 8.0f32, 56.0f32))
         act = mgs_pick(act, mgs_slot(th, "mgs.factory.extra", 0u64, 0i64, .Extra, 30u16, marrow.rect(ox + 7.0f32, oy + 78.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         if kit_vanilla.mc_button_sdk(th, "mgs.factory.dump", "D", true, marrow.rect(ox + 17.0f32, oy + 62.0f32, 10.0f32, 14.0f32)) {
-            if idx != MGS_INDEX_NONE { st.machines.chem_in_mb[idx] = 0i64 }
+            if idx != MGS_INDEX_NONE {
+                st.machines.chem_in_mb[idx] = 0i64
+                st.machines.chem_in_key[idx] = 0u64
+            }
             let a: MekGuiSdkAction = mgs_act(.DumpTank)
             a.index = 0u8
             a.value_u8 = MEK_GUI_VENT_DUMPING
@@ -2894,7 +3085,9 @@ priv fn mgs_render_factory(
     if ca.kind == .CycleRedstone {
         st.ui.factory_redstone_mode = ca.value_u8
     } else if ca.kind == .CycleSecurity {
-        st.ui.machine_security_mode = ca.value_u8
+        if mgs_can_cycle_security(st) {
+            st.ui.machine_security_mode = ca.value_u8 % MEK_SECURITY_MODE_COUNT
+        }
     }
     mgs_with_kind(mgs_pick(act, ca), 1u16 + mek_screen_id_to_u16(.Factory))
 }
@@ -3099,10 +3292,15 @@ priv fn mgs_render_fission(
     let hot_col: u32 = if is_na { mgs_chem_color(CHEM_SUPERHEATED_SODIUM, MGS_COL_ORANGE) } else { mgs_chem_color(CHEM_STEAM, MGS_COL_STEAM) }
     let fuel_col: u32 = mgs_chem_color(CHEM_FISSILE_FUEL, 0x2E5C_3AFFu32)
     let waste_col: u32 = mgs_chem_color(CHEM_NUCLEAR_WASTE, 0x4F44_28FFu32)
-    let dmg_pct: i64 = (mgs_nonneg(fis.inner.damage_bps) * 100i64) / DAMAGE_MAX_BPS
+    let dmg_bps: i64 = mgs_nonneg(fis.inner.damage_bps)
+    let dmg_clamped: i64 = if dmg_bps > DAMAGE_MAX_BPS { DAMAGE_MAX_BPS } else { dmg_bps }
+    let dmg_pct: i64 = (dmg_clamped * 100i64) / DAMAGE_MAX_BPS
     let cur_deci: i64 = FissionWrap.burn_rate_deci_mb(fis)
-    let max_drop: i64 = FissionWrap.max_burn_rate(fis)
-    let max_deci: i64 = (max_drop * 10i64) / MGS_DROPLETS_PER_MB
+    let max_drop: i64 = mgs_nonneg(FissionWrap.max_burn_rate(fis))
+    let max_deci: i64 = match prim.U128.mul_div_u64(max_drop.to_u64(), 10u64, MGS_DROPLETS_PER_MB.to_u64()) {
+        .Some(v) => mgs_u64_to_i64_sat(v),
+        .None => 0i64,
+    }
 
     if sdk.fission_tab == 0u8 {
         mgs_tank_gauge(th, "mgs.fission.coolant", if is_na { "Sodium" } else { "Water" }, mgs_droplets_to_mb(fis.inner.coolant), mgs_droplets_to_mb(fis.inner.coolant_cap), cool_col, !is_na, marrow.rect(ox + 8.0f32, oy + 20.0f32, 18.0f32, 62.0f32))
@@ -3589,7 +3787,7 @@ priv fn mgs_render_qio_dashboard(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.UiV2 } {
-    let fidx: u64 = mgs_select_idx(st.qio.keys.len(), st.ui.qio_selected_freq)
+    let fidx: u64 = mgs_qio_select_visible(st)
     let fnm: str = "None"
     let fpub: bool = false
     let icnt: i64 = 0i64
@@ -3638,7 +3836,7 @@ priv fn mgs_render_qio_dashboard(
         _ => "Reg",
     }
     if kit_vanilla.mc_button_sdk(th, "mgs.qio.sort", mgs_cat2("S:", slbl), true, marrow.rect(ox + 110.0f32, oy + 18.0f32, 42.0f32, 13.0f32)) {
-        st.ui.qio_sort_mode = (st.ui.qio_sort_mode + 1u8) % MEK_GUI_SORT_MODE_COUNT
+        st.ui.qio_sort_mode = ((st.ui.qio_sort_mode % MEK_GUI_SORT_MODE_COUNT) + 1u8) % MEK_GUI_SORT_MODE_COUNT
         let a: MekGuiSdkAction = mgs_act(.QioSortChanged)
         a.value_u8 = st.ui.qio_sort_mode
         a.flag = st.ui.qio_sort_desc
@@ -3677,7 +3875,10 @@ priv fn mgs_render_qio_dashboard(
         } else {
             (0u64, 0i64)
         }
-        act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.qio.slot.", gi), ek, ea, .Normal, (100u64 + gi).to_u16(), marrow.rect(grid_r.x + col.to_f32() * MGS_SLOT_SZ, grid_r.y + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+        let sa: MekGuiSdkAction = mgs_slot(th, mgs_fmt_id_idx("mgs.qio.slot.", gi), ek, ea, .Normal, (100u64 + gi).to_u16(), marrow.rect(grid_r.x + col.to_f32() * MGS_SLOT_SZ, grid_r.y + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ))
+        if !st.ui.qio_freq_dropdown_open {
+            act = mgs_pick(act, sa)
+        }
         gi += 1u64
     }
 
@@ -3709,19 +3910,30 @@ priv fn mgs_render_qio_dashboard(
 
     if st.ui.qio_freq_dropdown_open {
         marrow.UiV2.push_layer(marrow.UiLayer.Popover)
-        let n_opts: u64 = if st.ui.qio_freq_names.len() < 6u64 { st.ui.qio_freq_names.len() } else { 6u64 }
+        let vis: [u64; 6] = [0u64; 6]
+        let n_opts: u64 = 0u64
+        let ki: u64 = 0u64
+        while ki < st.qio.keys.len() && ki < st.qio.networks.len() && n_opts < 6u64 {
+            if QioFreqKey.can_access(st.qio.keys[ki], 0u64, st.ui.active_player_id) {
+                vis[n_opts] = ki
+                n_opts += 1u64
+            }
+            ki += 1u64
+        }
         let dh: f32 = if n_opts == 0u64 { 18.0f32 } else { 6.0f32 + n_opts.to_f32() * 14.0f32 }
         mgs_bevel_box(th, marrow.rect(ox + 8.0f32, oy + 46.0f32, 96.0f32, dh))
-        let fi: u64 = 0u64
-        while fi < n_opts {
-            if kit_vanilla.mc_list_row_sdk(th, mgs_fmt_id_idx("mgs.qio.freq.opt.", fi), st.ui.qio_freq_names[fi], st.ui.qio_selected_freq == fi.to_u32(), marrow.rect(ox + 11.0f32, oy + 49.0f32 + fi.to_f32() * 14.0f32, 90.0f32, 13.0f32)) {
+        let row_i: u64 = 0u64
+        while row_i < n_opts {
+            let fi: u64 = vis[row_i]
+            let opt_lbl: str = if fi < st.ui.qio_freq_names.len() { st.ui.qio_freq_names[fi].clone() } else { "Freq" }
+            if kit_vanilla.mc_list_row_sdk(th, mgs_fmt_id_idx("mgs.qio.freq.opt.", row_i), opt_lbl, fidx == fi, marrow.rect(ox + 11.0f32, oy + 49.0f32 + row_i.to_f32() * 14.0f32, 90.0f32, 13.0f32)) {
                 st.ui.qio_selected_freq = fi.to_u32()
                 st.ui.qio_freq_dropdown_open = false
                 let a: MekGuiSdkAction = mgs_act(.SelectFrequency)
                 a.value_i32 = fi.to_i32()
-                act = mgs_pick(act, a)
+                act = a
             }
-            fi += 1u64
+            row_i += 1u64
         }
         marrow.UiV2.pop_layer()
     }
@@ -3735,7 +3947,11 @@ priv fn mgs_render_qio_dashboard(
     chrome.security_mode = st.ui.qio_drive_security_mode
     let ca: MekGuiSdkAction = mgs_render_chrome(th, chrome, mut st, mut sdk)
     if ca.kind == .CycleSecurity {
-        st.ui.qio_drive_security_mode = ca.value_u8
+        if mgs_qio_can_cycle_security(st, fidx) {
+            st.ui.qio_drive_security_mode = ca.value_u8 % MEK_SECURITY_MODE_COUNT
+        } else {
+            ca = MekGuiSdkAction.none()
+        }
     }
     mgs_with_kind(mgs_pick(act, ca), 1u16 + mek_screen_id_to_u16(.QioDashboard))
 }
@@ -3745,7 +3961,7 @@ priv fn mgs_render_qio_drive_array(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.UiV2 } {
-    let fidx: u64 = mgs_select_idx(st.qio.keys.len(), st.ui.qio_selected_freq)
+    let fidx: u64 = mgs_qio_select_visible(st)
     let fnm: str = if fidx != MGS_INDEX_NONE && fidx < st.ui.qio_freq_names.len() { st.ui.qio_freq_names[fidx].clone() } else { "None" }
     let (icnt, icap, tcnt, tcap): (i64, i64, i64, i64) = if fidx != MGS_INDEX_NONE {
         let (ic, tc): (i64, i64) = mgs_qio_caps(st.qio.networks[fidx])
@@ -3762,12 +3978,13 @@ priv fn mgs_render_qio_drive_array(
 
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
     if kit_vanilla.mc_button_sdk(th, "mgs.qio_arr.freq", mgs_cat2("Frequency: ", fnm), true, marrow.rect(ox + 8.0f32, oy + 18.0f32, 160.0f32, 13.0f32)) {
-        if st.qio.keys.len() > 0u64 {
-            st.ui.qio_selected_freq = ((fidx + 1u64) % st.qio.keys.len()).to_u32()
+        let next_fi: u64 = mgs_qio_next_visible(st, fidx)
+        if next_fi != MGS_INDEX_NONE {
+            st.ui.qio_selected_freq = next_fi.to_u32()
+            let a: MekGuiSdkAction = mgs_act(.SelectFrequency)
+            a.value_i32 = next_fi.to_i32()
+            act = mgs_pick(act, a)
         }
-        let a: MekGuiSdkAction = mgs_act(.SelectFrequency)
-        a.value_i32 = st.ui.qio_selected_freq.to_i32()
-        act = mgs_pick(act, a)
     }
     // 12 drive slots (6x2).
     let di: u64 = 0u64
@@ -3791,7 +4008,11 @@ priv fn mgs_render_qio_drive_array(
     chrome.security_mode = st.ui.qio_drive_security_mode
     let ca: MekGuiSdkAction = mgs_render_chrome(th, chrome, mut st, mut sdk)
     if ca.kind == .CycleSecurity {
-        st.ui.qio_drive_security_mode = ca.value_u8
+        if mgs_qio_can_cycle_security(st, fidx) {
+            st.ui.qio_drive_security_mode = ca.value_u8 % MEK_SECURITY_MODE_COUNT
+        } else {
+            ca = MekGuiSdkAction.none()
+        }
     }
     mgs_with_kind(mgs_pick(act, ca), 1u16 + mek_screen_id_to_u16(.QioDriveArray))
 }
@@ -3969,7 +4190,9 @@ priv fn mgs_render_sps(
     mgs_panel(th, "mgs.sps.panel", "Supercritical Phase Shifter", marrow.rect(ox, oy, w, h))
 
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
-    let pct: i64 = (mgs_nonneg(sps.progress_pol_mb) * 100i64) / 1_000i64
+    let prog_raw: i64 = mgs_nonneg(sps.progress_pol_mb)
+    let prog_clamped: i64 = if prog_raw > 1_000i64 { 1_000i64 } else { prog_raw }
+    let pct: i64 = (prog_clamped * 100i64) / 1_000i64
     let rate_fe: i64 = thermo.sat_mul_i64(sps.coils.to_i64(), 400_000i64)
     mgs_tank_gauge(th, "mgs.sps.pol", "Polonium", mgs_droplets_to_mb(sps.polonium), mgs_droplets_to_mb(sps.polonium_cap), mgs_chem_color(CHEM_POLONIUM, MGS_COL_GREEN), false, marrow.rect(ox + 8.0f32, oy + 18.0f32, 18.0f32, 52.0f32))
     mgs_digital_screen(marrow.rect(ox + 30.0f32, oy + 18.0f32, 92.0f32, 34.0f32))
@@ -4032,11 +4255,7 @@ priv fn mgs_render_assemblicator(
         let a: MekGuiSdkAction = mgs_act(.AssemblicatorAction); a.index = 0u8; act = mgs_pick(act, a)
     }
     if kit_vanilla.mc_button_sdk(th, "mgs.asm.fill", "Fill", true, marrow.rect(ox + 86.0f32, oy + 33.0f32, 34.0f32, 12.0f32)) {
-        if has {
-            let gk: [u64; 9] = [0u64; 9]
-            let gc: [i32; 9] = [0i32; 9]
-            let _: u32 = FormulaicAssemblicator.fill_empty_grid(mut st.assemblicators[idx], mut gk, mut gc)
-        }
+        // Defer grid fill/empty to the authoritative container handler so stock is not voided.
         let a: MekGuiSdkAction = mgs_act(.AssemblicatorAction); a.index = 1u8; act = mgs_pick(act, a)
     }
     if kit_vanilla.mc_button_sdk(th, "mgs.asm.craft_single", "Craft 1", true, marrow.rect(ox + 86.0f32, oy + 47.0f32, 34.0f32, 12.0f32)) {
@@ -4380,13 +4599,17 @@ priv fn mgs_render_sorter(
     if kit_vanilla.mc_button_sdk(th, "mgs.sort.del", "X", has_sel, marrow.rect(ox + 156.0f32, oy + 76.0f32, 14.0f32, 13.0f32)) {
         let _: bool = LogisticalSorterState.remove_filter(mut st.sorters[sidx], st.ui.sorter_selected_idx.to_u64())
         st.ui.sorter_selected_idx = -1i32
+        has_sel = false
         let a: MekGuiSdkAction = mgs_act(.SorterAction); a.index = 7u8; act = mgs_pick(act, a)
     }
     if kit_vanilla.mc_button_sdk(th, "mgs.sort.col", "C", has_sel, marrow.rect(ox + 172.0f32, oy + 76.0f32, 16.0f32, 13.0f32)) {
-        let fi: u64 = st.ui.sorter_selected_idx.to_u64()
-        let nc: u8 = (st.sorters[sidx].filters[fi].color + 1u8) % TRANSIT_COLOR_COUNT
-        let _: bool = LogisticalSorterState.set_filter_color(mut st.sorters[sidx], fi, nc)
-        let a: MekGuiSdkAction = mgs_act(.SorterAction); a.index = 10u8; a.value_u8 = nc; act = mgs_pick(act, a)
+        if has && st.ui.sorter_selected_idx >= 0i32 && st.ui.sorter_selected_idx.to_u64() < st.sorters[sidx].filters.len() {
+            let fi: u64 = st.ui.sorter_selected_idx.to_u64()
+            let cur_c: u8 = st.sorters[sidx].filters[fi].color % TRANSIT_COLOR_COUNT
+            let nc: u8 = (cur_c + 1u8) % TRANSIT_COLOR_COUNT
+            let _: bool = LogisticalSorterState.set_filter_color(mut st.sorters[sidx], fi, nc)
+            let a: MekGuiSdkAction = mgs_act(.SorterAction); a.index = 10u8; a.value_u8 = nc; act = mgs_pick(act, a)
+        }
     }
 
     act = mgs_pick(act, mgs_player_inventory(th, st, ox + 17.0f32, oy + 102.0f32))
@@ -4593,13 +4816,16 @@ priv fn mgs_render_robit(
         mgs_label(th, "mgs.robit.rp_xp", mgs_cat2("XP Cost: ", mgs_fmt_i64(r_xp.to_i64())), ox + 34.0f32, oy + 62.0f32)
     } else if cur_tab == .Security {
         let cur_sec: u8 = st.ui.machine_security_mode % MEK_SECURITY_MODE_COUNT
+        let can_sec: bool = mgs_can_cycle_security(st)
         mgs_digital_screen(marrow.rect(ox + 16.0f32, oy + 20.0f32, 164.0f32, 32.0f32))
-        mgs_label_dark("mgs.robit.sec_owner", "Owner: Player", ox + 22.0f32, oy + 26.0f32, MGS_COL_SCREEN_FG)
+        mgs_label_dark("mgs.robit.sec_owner", "Owner: Unassigned", ox + 22.0f32, oy + 26.0f32, MGS_COL_SCREEN_FG)
         mgs_label_dark("mgs.robit.sec_mode", mgs_cat2("Mode: ", mek_gui_security_mode_name(cur_sec)), ox + 22.0f32, oy + 38.0f32, MGS_COL_SCREEN_DIM)
-        if kit_vanilla.mc_button_sdk(th, "mgs.robit.sec_cycle", "Cycle Mode", true, marrow.rect(ox + 16.0f32, oy + 58.0f32, 164.0f32, 16.0f32)) {
-            let next_sec: u8 = mek_gui_next_security_mode(cur_sec)
-            st.ui.machine_security_mode = next_sec
-            let a: MekGuiSdkAction = mgs_act(.RobitAction); a.index = 7u8; a.value_u8 = next_sec; act = mgs_pick(act, a)
+        if kit_vanilla.mc_button_sdk(th, "mgs.robit.sec_cycle", "Cycle Mode", can_sec, marrow.rect(ox + 16.0f32, oy + 58.0f32, 164.0f32, 16.0f32)) {
+            if can_sec {
+                let next_sec: u8 = mek_gui_next_security_mode(cur_sec)
+                st.ui.machine_security_mode = next_sec
+                let a: MekGuiSdkAction = mgs_act(.RobitAction); a.index = 7u8; a.value_u8 = next_sec; act = mgs_pick(act, a)
+            }
         }
     } else if cur_tab == .Rename {
         mgs_label(th, "mgs.robit.name_hdr", "Rename Robit:", ox + 16.0f32, oy + 22.0f32)
@@ -4610,15 +4836,16 @@ priv fn mgs_render_robit(
             let a: MekGuiSdkAction = mgs_act(.RobitAction); a.index = 6u8; a.value_u32 = sdk.robit_name_draft.len().to_u32(); act = mgs_pick(act, a)
         }
     } else {
+        let safe_skin: u8 = if ROBIT_SKIN_COUNT > 0u8 { r_skin % ROBIT_SKIN_COUNT } else { 0u8 }
         mgs_digital_screen(marrow.rect(ox + 16.0f32, oy + 20.0f32, 164.0f32, 32.0f32))
         mgs_label_dark("mgs.robit.skin_lbl", mgs_cat2("Skin: ", robit_skin_name(r_skin)), ox + 22.0f32, oy + 26.0f32, MGS_COL_SCREEN_FG)
-        mgs_label_dark("mgs.robit.skin_idx", mgs_fmt_count_ratio(r_skin + 1u8, ROBIT_SKIN_COUNT), ox + 22.0f32, oy + 38.0f32, MGS_COL_SCREEN_DIM)
+        mgs_label_dark("mgs.robit.skin_idx", mgs_fmt_count_ratio(safe_skin + 1u8, ROBIT_SKIN_COUNT), ox + 22.0f32, oy + 38.0f32, MGS_COL_SCREEN_DIM)
         if kit_vanilla.mc_button_sdk(th, "mgs.robit.skin_prev", "< Prev", true, marrow.rect(ox + 16.0f32, oy + 58.0f32, 78.0f32, 16.0f32)) {
-            let ns: u8 = if has_r { robit_cycle_skin(mut st.robits[ridx], -1i32) } else { (r_skin + ROBIT_SKIN_COUNT - 1u8) % ROBIT_SKIN_COUNT }
+            let ns: u8 = if has_r { robit_cycle_skin(mut st.robits[ridx], -1i32) } else { (safe_skin + ROBIT_SKIN_COUNT - 1u8) % ROBIT_SKIN_COUNT }
             let a: MekGuiSdkAction = mgs_act(.RobitAction); a.index = 5u8; a.value_u8 = ns; act = mgs_pick(act, a)
         }
         if kit_vanilla.mc_button_sdk(th, "mgs.robit.skin_next", "Next >", true, marrow.rect(ox + 102.0f32, oy + 58.0f32, 78.0f32, 16.0f32)) {
-            let ns: u8 = if has_r { robit_cycle_skin(mut st.robits[ridx], 1i32) } else { (r_skin + 1u8) % ROBIT_SKIN_COUNT }
+            let ns: u8 = if has_r { robit_cycle_skin(mut st.robits[ridx], 1i32) } else { (safe_skin + 1u8) % ROBIT_SKIN_COUNT }
             let a: MekGuiSdkAction = mgs_act(.RobitAction); a.index = 5u8; a.value_u8 = ns; act = mgs_pick(act, a)
         }
     }

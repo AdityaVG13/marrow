@@ -78,7 +78,15 @@ priv const MSN_SAVE_SUB_MAX_BYTES: u32 = 33_554_432u32
 priv const MSN_SAVE_DISK_MAX_BYTES: u32 = 4_194_304u32
 priv const MSN_MAX_LABEL_BYTES: u32 = 4_096u32
 priv const MSN_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const MSN_I64_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 priv const MSN_INDEX_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+// 4-byte length prefix + save.BLOB_HEADER_BYTES (72).
+priv const MSN_BLOB_ENTRY_MIN_BYTES: u64 = 76u64
+// 24-byte header + has_freq (1) + 12 slot flags + offline count (4).
+priv const MSN_QIO_ARRAY_MIN_BYTES: u64 = 41u64
+priv const MSN_LABEL_MIN_BYTES: u64 = 4u64
+priv const MSN_PORT_MODE_MAX: u8 = 5u8
+priv const MSN_SLOT_MAX_STACK: i32 = 64i32
 
 priv const MSN_SF_TEMP_CELSIUS: u8 = 1u8 << 0u8
 priv const MSN_SF_DARK: u8 = 1u8 << 1u8
@@ -638,6 +646,145 @@ priv fn msn_read_count(buf: [u8], mut pos: u64, max_count: u32) -> Result<u32, s
     .Ok(n)
 }
 
+priv fn msn_charge_blob_budget(raw: [u8], per_blob_cap: u32, mut budget: u64) -> Result<u32, str> {
+    let hdr_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(raw)
+    let raw_len: u64 = match hdr_res {
+        .Ok { value } => value.raw_len.to_u64(),
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+    let cap_u64: u64 = per_blob_cap.to_u64()
+    let allowed: u64 = if budget < cap_u64 { budget } else { cap_u64 }
+    if raw_len > allowed {
+        return .Err("blob too large")
+    }
+    budget -= raw_len
+    .Ok(allowed.to_u32())
+}
+
+priv fn msn_uuid_key(hi: u64, lo: u64) -> world_pool.DimPos {
+    world_pool.DimPos.new(
+        (hi & 0xFFFF_FFFFu64).to_u32().to_i32(),
+        (hi >> 32u64).to_u32().to_i32(),
+        (lo & 0xFFFF_FFFFu64).to_u32().to_i32(),
+        (lo >> 32u64).to_u32().to_i32(),
+    )
+}
+
+priv fn msn_dim_u64_key(dim: i32, corner: u64) -> world_pool.DimPos {
+    world_pool.DimPos.new(
+        dim,
+        (corner & 0xFFFF_FFFFu64).to_u32().to_i32(),
+        (corner >> 32u64).to_u32().to_i32(),
+        0i32,
+    )
+}
+
+priv fn msn_track_pos(mut seen: Map<world_pool.DimPos, u64>, key: world_pool.DimPos) -> bool {
+    if seen.lookup(key).is_some() {
+        return false
+    }
+    seen.insert(key, 1u64)
+    true
+}
+
+priv fn msn_validate_qio_unique(qio: QioManager, arrays: [QioDriveArray]) -> Result<(), str> {
+    let mounted: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let ni: u64 = 0u64
+    let nn: u64 = qio.networks.len()
+    while ni < nn {
+        let di: u64 = 0u64
+        let dn: u64 = qio.networks[ni].disks.len()
+        while di < dn {
+            let hi: u64 = qio.networks[ni].disks[di].uuid_hi
+            let lo: u64 = qio.networks[ni].disks[di].uuid_lo
+            if hi == 0u64 && lo == 0u64 {
+                return .Err("zero drive uuid")
+            }
+            let uk: world_pool.DimPos = msn_uuid_key(hi, lo)
+            if mounted.lookup(uk).is_some() {
+                return .Err("duplicate drive uuid")
+            }
+            mounted.insert(uk, ni)
+            di += 1u64
+        }
+        ni += 1u64
+    }
+    let seen_ids: Set<u32> = Set.new<u32>()
+    let seen_pos: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_uuids: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let ai: u64 = 0u64
+    let an: u64 = arrays.len()
+    while ai < an {
+        let aid: u32 = arrays[ai].array_id
+        if seen_ids.contains(aid) {
+            return .Err("duplicate qio array id")
+        }
+        let _: bool = seen_ids.insert(aid)
+        let ap: world_pool.DimPos = world_pool.DimPos.new(arrays[ai].dim, arrays[ai].x, arrays[ai].y, arrays[ai].z)
+        if !msn_track_pos(mut seen_pos, ap) {
+            return .Err("duplicate qio array pos")
+        }
+        let s: u64 = 0u64
+        while s < QIO_DRIVE_SLOTS {
+            if arrays[ai].slot_occupied[s] {
+                let uk: world_pool.DimPos = msn_uuid_key(arrays[ai].slot_uuid_hi[s], arrays[ai].slot_uuid_lo[s])
+                if !msn_track_pos(mut seen_uuids, uk) {
+                    return .Err("duplicate drive uuid")
+                }
+                if mounted.lookup(uk) is .Some(mni) {
+                    if arrays[ai].freq is .Some(fk) {
+                        if QioManager.find_freq(qio, fk) != .Some(mni) {
+                            return .Err("drive uuid freq mismatch")
+                        }
+                    } else {
+                        return .Err("duplicate drive uuid")
+                    }
+                }
+            }
+            s += 1u64
+        }
+        ai += 1u64
+    }
+    .Ok(())
+}
+
+priv fn msn_is_known_top_tag(tag: u16) -> bool {
+    (tag >= 1u16 && tag <= 6u16)
+        || (tag >= 10u16 && tag <= 22u16)
+        || (tag >= 30u16 && tag <= 36u16)
+        || (tag >= 40u16 && tag <= 54u16)
+}
+
+priv fn msn_all_le_6(a: [u8; 6], max_v: u8) -> bool {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if a[i] > max_v {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn msn_all_masked_6(a: [u8; 6], valid_mask: u8) -> bool {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if (a[i] & (~valid_mask)) != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn msn_claim_payload(mut seen: Vec<bool>, pu: u64) -> bool {
+    if seen[pu] {
+        return false
+    }
+    seen[pu] = true
+    true
+}
+
 priv fn msn_select_idx(len: u64, selected_id: u32) -> u64 {
     if len == 0u64 {
         return MSN_INDEX_NONE
@@ -686,9 +833,19 @@ priv fn msn_distribute_proportional(
         return
     }
     if total_amount >= total_cap {
+        let rem: i64 = total_amount
         let i: u64 = 0u64
         while i < n {
-            shares.push(caps[i])
+            let c: i64 = caps[i]
+            let s: i64 = if c <= 0i64 || rem <= 0i64 {
+                0i64
+            } else if c > rem {
+                rem
+            } else {
+                c
+            }
+            shares.push(s)
+            rem -= s
             i += 1u64
         }
         return
@@ -696,7 +853,20 @@ priv fn msn_distribute_proportional(
     let distributed: i64 = 0i64
     let i: u64 = 0u64
     while i < n {
-        let s: i64 = thermo.mul_div_i64(total_amount, caps[i], total_cap)
+        let c: i64 = caps[i]
+        let s: i64 = if c > 0i64 && distributed < total_amount {
+            let raw_s: i64 = thermo.mul_div_i64(total_amount, c, total_cap)
+            let rem: i64 = total_amount - distributed
+            if raw_s <= 0i64 {
+                0i64
+            } else if raw_s > rem {
+                rem
+            } else {
+                raw_s
+            }
+        } else {
+            0i64
+        }
         shares.push(s)
         distributed += s
         i += 1u64
@@ -704,8 +874,8 @@ priv fn msn_distribute_proportional(
     let leftover: i64 = total_amount - distributed
     let k: u64 = 0u64
     while k < n && leftover > 0i64 {
-        let room: i64 = caps[k] - shares[k]
-        if room > 0i64 {
+        if caps[k] > shares[k] {
+            let room: i64 = caps[k] - shares[k]
             let add: i64 = if leftover < room { leftover } else { room }
             shares[k] += add
             leftover -= add
@@ -812,7 +982,7 @@ priv fn msn_encode_transmitters_ro(grid: TransmitterGrid) -> Vec<u8> {
             buf.push_byte(grid.node_flags[ni])
             buf.push_byte(grid.node_color[ni])
             buf.push_u16_le(grid.node_face_modes[ni])
-            buf.push_u16_le(0u16)
+            buf.push_u16_le(grid.node_diversion_modes[ni])
             buf.push_u64_le(node_out_key[ni])
             buf.push_u64_le(node_out_amt[ni].to_u64())
         }
@@ -868,7 +1038,7 @@ priv fn msn_encode_qio_array(mut out: std.bytes.Bytes, arr: QioDriveArray) {
     }
 }
 
-priv fn msn_decode_qio_array(buf: [u8], mut pos: u64) -> Result<QioDriveArray, str> {
+priv fn msn_decode_qio_array(buf: [u8], mut pos: u64, mut budget: u64) -> Result<QioDriveArray, str> {
     let array_id: u32 = match msn_read_u32(buf, mut pos) {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
@@ -925,6 +1095,7 @@ priv fn msn_decode_qio_array(buf: [u8], mut pos: u64) -> Result<QioDriveArray, s
             .Some(QioFreqKey.private(nh, oh, ol))
         }
     }
+    let occ_count: u32 = 0u32
     let s: u64 = 0u64
     while s < QIO_DRIVE_SLOTS {
         let occ: bool = match msn_read_bool(buf, mut pos) {
@@ -947,10 +1118,21 @@ priv fn msn_decode_qio_array(buf: [u8], mut pos: u64) -> Result<QioDriveArray, s
                 .Ok { value } => value,
                 .Err { error } => return .Err(error),
             }
+            if uhi == 0u64 && ulo == 0u64 {
+                return .Err("zero drive uuid")
+            }
+            let prev: u64 = 0u64
+            while prev < s {
+                if arr.slot_occupied[prev] && arr.slot_uuid_hi[prev] == uhi && arr.slot_uuid_lo[prev] == ulo {
+                    return .Err("duplicate drive uuid")
+                }
+                prev += 1u64
+            }
             arr.slot_occupied[s] = true
             arr.slot_tier[s] = tier
             arr.slot_uuid_hi[s] = uhi
             arr.slot_uuid_lo[s] = ulo
+            occ_count += 1u32
         }
         s += 1u64
     }
@@ -961,18 +1143,50 @@ priv fn msn_decode_qio_array(buf: [u8], mut pos: u64) -> Result<QioDriveArray, s
     if has_freq && off_n > 0u32 {
         return .Err("bound offline disks")
     }
+    if !has_freq && off_n != occ_count {
+        return .Err("offline disk count mismatch")
+    }
+    let matched_slot: [bool; 12] = [false; 12]
     let di: u32 = 0u32
     while di < off_n {
         let (ds, de): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_DISK_MAX_BYTES) {
             .Ok { value } => value,
             .Err { error } => return .Err(error),
         }
+        let disk_max: u32 = match msn_charge_blob_budget(buf[ds..de], MSN_SAVE_DISK_MAX_BYTES, mut budget) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
         let disk_res: Result<storage.StorageDisk, save.SaveError> =
-            try qio_decode_drive(buf[ds..de], MSN_SAVE_DISK_MAX_BYTES)
+            try qio_decode_drive(buf[ds..de], disk_max)
         let disk: storage.StorageDisk = match disk_res {
             .Ok { value } => move value,
             .Err { error } => return .Err(msn_save_err_str(error)),
         }
+        if disk.uuid_hi == 0u64 && disk.uuid_lo == 0u64 {
+            return .Err("zero drive uuid")
+        }
+        let found: u64 = QIO_DRIVE_SLOTS
+        let ms: u64 = 0u64
+        while ms < QIO_DRIVE_SLOTS {
+            if arr.slot_occupied[ms]
+                && !matched_slot[ms]
+                && arr.slot_uuid_hi[ms] == disk.uuid_hi
+                && arr.slot_uuid_lo[ms] == disk.uuid_lo
+            {
+                found = ms
+                break
+            }
+            ms += 1u64
+        }
+        if found >= QIO_DRIVE_SLOTS {
+            return .Err("unmatched offline disk")
+        }
+        let stier: QioDriveTier = arr.slot_tier[found]
+        if disk.capacity != QioDriveTier.max_count(stier) || disk.max_types != QioDriveTier.max_types(stier) {
+            return .Err("offline disk tier mismatch")
+        }
+        matched_slot[found] = true
         arr.offline_disks.push(move disk)
         di += 1u32
     }
@@ -1007,6 +1221,9 @@ priv fn msn_decode_labels(buf: [u8], mut pos: u64) -> Result<Vec<str>, str> {
     let n: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
+    }
+    if n.to_u64() > (buf.len() - pos) / MSN_LABEL_MIN_BYTES {
+        return .Err("truncated payload")
     }
     let out: Vec<str> = Vec.with_capacity<str>(n.to_u64())
     let i: u32 = 0u32
@@ -1206,6 +1423,9 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
     let tick: u64 = wire.get_u64_le(buf, 16u64)
     let dim_min_y: i32 = wire.get_i32_le(buf, 24u64)
     let dim_max_y: i32 = wire.get_i32_le(buf, 28u64)
+    if dim_min_y > dim_max_y {
+        return .Err("invalid env y bounds")
+    }
     let world_tick: u64 = wire.get_u64_le(buf, 32u64)
     let m_rs: u8 = buf[40u64]
     let f_rs: u8 = buf[41u64]
@@ -1229,20 +1449,33 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
     }
     let qio_selected_freq: u32 = wire.get_u32_le(buf, 48u64)
 
+    let max_budget: u64 = MEK_SAVE_MAX_RAW_BYTES.to_u64()
+    if buf.len() > max_budget {
+        return .Err("blob too large")
+    }
+    let budget: u64 = max_budget - buf.len()
     let pos: u64 = MSN_SAVE_HEADER_BYTES
 
     let (ms0, ms1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    let mach_max: u32 = match msn_charge_blob_budget(buf[ms0..ms1], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
     let mach_res: Result<MekMachinePool, save.SaveError> =
-        try decode_machine_pool_blob(buf[ms0..ms1], MSN_SAVE_SUB_MAX_BYTES)
+        try decode_machine_pool_blob(buf[ms0..ms1], mach_max)
     let machines: MekMachinePool = match mach_res {
         .Ok { value } => move value,
         .Err { error } => return .Err(msn_save_err_str(error)),
     }
 
     let (tx0, tx1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let _: u32 = match msn_charge_blob_budget(buf[tx0..tx1], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
@@ -1256,6 +1489,10 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    let _: u32 = match msn_charge_blob_budget(buf[tr0..tr1], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
     let tr_res: Result<TransitRing, save.SaveError> = try decode_transit_ring(buf[tr0..tr1])
     let transit: TransitRing = match tr_res {
         .Ok { value } => move value,
@@ -1266,8 +1503,12 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    let mb_max: u32 = match msn_charge_blob_budget(buf[mb0..mb1], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
     let mb_res: Result<MultiblockSnapshot, save.SaveError> =
-        try decode_all_multiblocks(buf[mb0..mb1], MSN_SAVE_SUB_MAX_BYTES)
+        try decode_all_multiblocks(buf[mb0..mb1], mb_max)
     let multiblocks: MultiblockSnapshot = match mb_res {
         .Ok { value } => move value,
         .Err { error } => return .Err(msn_save_err_str(error)),
@@ -1277,8 +1518,12 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    let qio_max: u32 = match msn_charge_blob_budget(buf[q0..q1], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
     let qio_res: Result<QioManager, save.SaveError> =
-        try QioManager.decode_blob(buf[q0..q1], MSN_SAVE_SUB_MAX_BYTES)
+        try QioManager.decode_blob(buf[q0..q1], qio_max)
     let qio: QioManager = match qio_res {
         .Ok { value } => move value,
         .Err { error } => return .Err(msn_save_err_str(error)),
@@ -1288,8 +1533,12 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    let tp_max: u32 = match msn_charge_blob_budget(buf[tp0..tp1], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
     let tp_res: Result<TeleporterRegistry, save.SaveError> =
-        try TeleporterRegistry.decode_blob(buf[tp0..tp1], MSN_SAVE_SUB_MAX_BYTES)
+        try TeleporterRegistry.decode_blob(buf[tp0..tp1], tp_max)
     let teleporters: TeleporterRegistry = match tp_res {
         .Ok { value } => move value,
         .Err { error } => return .Err(msn_save_err_str(error)),
@@ -1299,6 +1548,9 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    if miner_n.to_u64() > (buf.len() - pos) / MSN_BLOB_ENTRY_MIN_BYTES {
+        return .Err("truncated payload")
+    }
     let miners: Vec<MinerState> = Vec.with_capacity<MinerState>(miner_n.to_u64())
     let mi: u32 = 0u32
     while mi < miner_n {
@@ -1306,8 +1558,12 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
             .Ok { value } => value,
             .Err { error } => return .Err(error),
         }
+        let m_max: u32 = match msn_charge_blob_budget(buf[a..b], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
         let mr: Result<MinerState, save.SaveError> =
-            try decode_miner_blob(buf[a..b], MSN_SAVE_SUB_MAX_BYTES)
+            try decode_miner_blob(buf[a..b], m_max)
         let m: MinerState = match mr {
             .Ok { value } => move value,
             .Err { error } => return .Err(msn_save_err_str(error)),
@@ -1320,6 +1576,9 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    if asm_n.to_u64() > (buf.len() - pos) / MSN_BLOB_ENTRY_MIN_BYTES {
+        return .Err("truncated payload")
+    }
     let assemblicators: Vec<FormulaicAssemblicator> =
         Vec.with_capacity<FormulaicAssemblicator>(asm_n.to_u64())
     let ai: u32 = 0u32
@@ -1328,8 +1587,12 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
             .Ok { value } => value,
             .Err { error } => return .Err(error),
         }
+        let a_max: u32 = match msn_charge_blob_budget(buf[a..b], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
         let ar: Result<FormulaicAssemblicator, save.SaveError> =
-            try FormulaicAssemblicator.decode_blob(buf[a..b], MSN_SAVE_SUB_MAX_BYTES)
+            try FormulaicAssemblicator.decode_blob(buf[a..b], a_max)
         let asm: FormulaicAssemblicator = match ar {
             .Ok { value } => move value,
             .Err { error } => return .Err(msn_save_err_str(error)),
@@ -1342,18 +1605,33 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    if rob_n.to_u64() > (buf.len() - pos) / MSN_BLOB_ENTRY_MIN_BYTES {
+        return .Err("truncated payload")
+    }
     let robits: Vec<RobitState> = Vec.with_capacity<RobitState>(rob_n.to_u64())
+    let seen_robits: Set<u64> = Set.new<u64>()
     let ri: u32 = 0u32
     while ri < rob_n {
         let (a, b): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
             .Ok { value } => value,
             .Err { error } => return .Err(error),
         }
+        let r_max: u32 = match msn_charge_blob_budget(buf[a..b], MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
         let rr: Result<RobitState, save.SaveError> =
-            try RobitState.decode_blob(buf[a..b], MSN_SAVE_SUB_MAX_BYTES)
+            try RobitState.decode_blob(buf[a..b], r_max)
         let rob: RobitState = match rr {
             .Ok { value } => move value,
             .Err { error } => return .Err(msn_save_err_str(error)),
+        }
+        let eb: u64 = rob.entity_id.bits
+        if eb != 0u64 {
+            if seen_robits.contains(eb) {
+                return .Err("duplicate robit entity")
+            }
+            let _: bool = seen_robits.insert(eb)
         }
         robits.push(move rob)
         ri += 1u32
@@ -1363,15 +1641,22 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    if qa_n.to_u64() > (buf.len() - pos) / MSN_QIO_ARRAY_MIN_BYTES {
+        return .Err("truncated payload")
+    }
     let qio_arrays: Vec<QioDriveArray> = Vec.with_capacity<QioDriveArray>(qa_n.to_u64())
     let qi: u32 = 0u32
     while qi < qa_n {
-        let arr: QioDriveArray = match msn_decode_qio_array(buf, mut pos) {
+        let arr: QioDriveArray = match msn_decode_qio_array(buf, mut pos, mut budget) {
             .Ok { value } => move value,
             .Err { error } => return .Err(error),
         }
         qio_arrays.push(move arr)
         qi += 1u32
+    }
+    match msn_validate_qio_unique(qio, qio_arrays.view_of()) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(error),
     }
 
     let rcn: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
@@ -1379,6 +1664,7 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Err { error } => return .Err(error),
     }
     let radiation: thermo.RadiationField = thermo.RadiationField.new()
+    let seen_rad_chunks: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
     let rci: u32 = 0u32
     while rci < rcn {
         let dim: i32 = match msn_read_i32(buf, mut pos) {
@@ -1400,6 +1686,9 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         if rate < 0i64 {
             return .Err("negative radiation")
         }
+        if !msn_track_pos(mut seen_rad_chunks, world_pool.DimPos.new(dim, cx, 0i32, cz)) {
+            return .Err("duplicate rad chunk")
+        }
         radiation.dim.push(dim)
         radiation.cx.push(cx)
         radiation.cz.push(cz)
@@ -1410,6 +1699,7 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         .Ok { value } => value,
         .Err { error } => return .Err(error),
     }
+    let seen_rad_ents: Set<u64> = Set.new<u64>()
     let rei: u32 = 0u32
     while rei < ren {
         let eid: u64 = match msn_read_u64(buf, mut pos) {
@@ -1423,6 +1713,10 @@ priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
         if dose < 0i64 {
             return .Err("negative dose")
         }
+        if seen_rad_ents.contains(eid) {
+            return .Err("duplicate rad entity")
+        }
+        let _: bool = seen_rad_ents.insert(eid)
         radiation.entity_id.push(eid)
         radiation.entity_dose_nsv.push(dose)
         rei += 1u32
@@ -1529,53 +1823,65 @@ pub fn load_mek_mod_save(raw: [u8], mut st: MekModState) -> Result<MekSaveSummar
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
     }
+    let max_pad_id: u64 = 0u64
+    let rpi: u64 = 0u64
+    while rpi < dec.teleporters.pads.len() {
+        let pid: u64 = dec.teleporters.pads[rpi].id
+        if pid == 0u64 || pid == std.u64.MAX {
+            return .Err("invalid tp pad_id")
+        }
+        if pid > max_pad_id {
+            max_pad_id = pid
+        }
+        rpi += 1u64
+    }
     let summary: MekSaveSummary = move dec.summary
-    st.machines = move dec.machines
-    st.env = summary.env
-    st.transmitters = move dec.transmitters
-    st.transit = move dec.transit
-    st.transit_arrivals.clear()
-    st.mb_pool = MekMbPool.new()
-    st.multiblocks = move dec.multiblocks
-    st.radiation = move dec.radiation
-    st.miners = move dec.miners
-    st.qio = move dec.qio
-    st.qio_arrays = move dec.qio_arrays
-    st.assemblicators = move dec.assemblicators
-    st.robits = move dec.robits
-    st.teleporters = move dec.teleporters
-    st.active_screen = summary.active_screen
-    st.selected_id = summary.selected_id
-    st.temp_celsius = summary.temp_celsius
-    st.dark = summary.dark
-    st.tick = summary.tick
-    st.ui.machine_side_config_open = dec.machine_side_config_open
-    st.ui.machine_upgrades_open = dec.machine_upgrades_open
-    st.ui.machine_redstone_mode = summary.machine_redstone_mode
-    st.ui.factory_redstone_mode = summary.factory_redstone_mode
-    st.ui.turbine_vent_mode = summary.turbine_vent_mode
-    st.ui.miner_redstone_mode = summary.miner_redstone_mode
-    st.ui.miner_filter_scroll_y = 0.0f32
-    st.ui.miner_selected_filter = -1i32
-    st.ui.miner_filter_labels = move dec.miner_filter_labels
-    st.ui.qio_freq_names = move dec.qio_freq_names
-    st.ui.qio_selected_freq = summary.qio_selected_freq
-    st.ui.qio_search_query = ""
-    st.ui.qio_scroll_y = 0.0f32
-    st.ui.qio_sort_mode = summary.qio_sort_mode
-    st.ui.qio_sort_desc = summary.qio_sort_desc
-    st.ui.qio_freq_dropdown_open = false
-    st.ui.qio_entry_scratch.clear()
-    st.world_pool = world_pool.WorldPool.new()
-    st.ports = world_pool.SidePortTable.new()
-    st.world_payload.clear()
-    st.energy_cubes = EnergyCubePool.new()
-    st.qio_nodes = QioNodePool.new()
-    st.sessions = net.ScreenSessionTable.new()
-    st.selected_handle = world_pool.WORLD_HANDLE_INVALID
-    st.mb_tank_reserves.clear()
-    st.mb_matrix_reserves.clear()
-    st.eject_pairs.clear()
+    let tmp: MekModState = MekModState.new()
+    tmp.machines = move dec.machines
+    tmp.env = summary.env
+    tmp.transmitters = move dec.transmitters
+    tmp.transit = move dec.transit
+    tmp.multiblocks = move dec.multiblocks
+    tmp.radiation = move dec.radiation
+    tmp.miners = move dec.miners
+    tmp.qio = move dec.qio
+    tmp.qio_arrays = move dec.qio_arrays
+    tmp.assemblicators = move dec.assemblicators
+    tmp.robits = move dec.robits
+    tmp.teleporters = move dec.teleporters
+    if max_pad_id >= tmp.next_tp_pad_id {
+        tmp.next_tp_pad_id = max_pad_id + 1u64
+    }
+    tmp.active_screen = summary.active_screen
+    tmp.selected_id = summary.selected_id
+    tmp.temp_celsius = summary.temp_celsius
+    tmp.dark = summary.dark
+    tmp.tick = summary.tick
+    tmp.ui.machine_side_config_open = dec.machine_side_config_open
+    tmp.ui.machine_upgrades_open = dec.machine_upgrades_open
+    tmp.ui.machine_redstone_mode = summary.machine_redstone_mode
+    tmp.ui.factory_redstone_mode = summary.factory_redstone_mode
+    tmp.ui.turbine_vent_mode = summary.turbine_vent_mode
+    tmp.ui.miner_redstone_mode = summary.miner_redstone_mode
+    tmp.ui.miner_filter_scroll_y = 0.0f32
+    tmp.ui.miner_selected_filter = -1i32
+    tmp.ui.miner_filter_labels = move dec.miner_filter_labels
+    tmp.ui.qio_freq_names = move dec.qio_freq_names
+    tmp.ui.qio_selected_freq = summary.qio_selected_freq
+    tmp.ui.qio_search_query = ""
+    tmp.ui.qio_scroll_y = 0.0f32
+    tmp.ui.qio_sort_mode = summary.qio_sort_mode
+    tmp.ui.qio_sort_desc = summary.qio_sort_desc
+    tmp.ui.qio_freq_dropdown_open = false
+    let kept_recipes: craft.RecipeIndex = std.mem.replace(mut st.recipes, craft.RecipeIndex.new())
+    let kept_ridx: MekRecipeIndex = std.mem.replace(mut st.recipe_index, MekRecipeIndex.new())
+    let kept_has_clot: bool = st.recipe_index_has_clot
+    let kept_pending_clot: Vec<u8> = std.mem.replace(mut st.pending_recipe_clot, Vec.new<u8>())
+    tmp.recipes = move kept_recipes
+    tmp.recipe_index = move kept_ridx
+    tmp.recipe_index_has_clot = kept_has_clot
+    tmp.pending_recipe_clot = move kept_pending_clot
+    st = move tmp
     .Ok(move summary)
 }
 
@@ -2181,13 +2487,30 @@ priv fn msn_push_slot_stack(mut out: std.bytes.Bytes, s: storage.SlotStack) {
     out.push_u32_le(s.meta_id)
 }
 
-priv fn msn_read_slot_stack(raw: [u8], off: u64) -> storage.SlotStack {
-    storage.SlotStack {
-        item_hash: wire.get_u64_le(raw, off),
-        count: wire.get_u32_le(raw, off + 8u64).to_i32(),
-        max_stack: wire.get_u32_le(raw, off + 12u64).to_i32(),
-        meta_id: wire.get_u32_le(raw, off + 16u64),
+priv fn msn_read_slot_stack(raw: [u8], off: u64) -> Option<storage.SlotStack> {
+    let item_hash: u64 = wire.get_u64_le(raw, off)
+    let count: i32 = wire.get_u32_le(raw, off + 8u64).to_i32()
+    let max_stack: i32 = wire.get_u32_le(raw, off + 12u64).to_i32()
+    let meta_id: u32 = wire.get_u32_le(raw, off + 16u64)
+    if count < 0i32 || max_stack < 0i32 || max_stack > MSN_SLOT_MAX_STACK {
+        return .None
     }
+    if (item_hash == 0u64) != (count == 0i32) {
+        return .None
+    }
+    if count == 0i32 {
+        return .Some(storage.SlotStack.empty())
+    }
+    let eff_max: i32 = if max_stack > 0i32 { max_stack } else { MSN_SLOT_MAX_STACK }
+    if count > eff_max {
+        return .None
+    }
+    .Some(storage.SlotStack {
+        item_hash: item_hash,
+        count: count,
+        max_stack: eff_max,
+        meta_id: meta_id,
+    })
 }
 
 priv fn msn_encode_robit_aux_slots(aux: RobitAuxState) -> std.bytes.Bytes {
@@ -2211,18 +2534,27 @@ priv fn msn_apply_robit_aux_slots(mut aux: RobitAuxState, raw: [u8]) -> bool {
     if raw.len() != MSN_ROBIT_AUX_SLOTS_BYTES {
         return false
     }
-    aux.smelt_input = msn_read_slot_stack(raw, 0u64)
-    aux.smelt_fuel = msn_read_slot_stack(raw, 20u64)
-    aux.smelt_output = msn_read_slot_stack(raw, 40u64)
+    let slots: [storage.SlotStack; 16] = [storage.SlotStack.empty(); 16]
+    let si: u64 = 0u64
+    while si < MSN_ROBIT_AUX_SLOT_COUNT {
+        let .Some(ss) = msn_read_slot_stack(raw, si * MSN_SLOT_STACK_BYTES) else {
+            return false
+        }
+        slots[si] = ss
+        si += 1u64
+    }
+    aux.smelt_input = slots[0u64]
+    aux.smelt_fuel = slots[1u64]
+    aux.smelt_output = slots[2u64]
     let gi: u64 = 0u64
     while gi < 9u64 {
-        aux.craft_grid[gi] = msn_read_slot_stack(raw, 60u64 + gi * MSN_SLOT_STACK_BYTES)
+        aux.craft_grid[gi] = slots[3u64 + gi]
         gi += 1u64
     }
-    aux.craft_output = msn_read_slot_stack(raw, 240u64)
-    aux.repair_left = msn_read_slot_stack(raw, 260u64)
-    aux.repair_right = msn_read_slot_stack(raw, 280u64)
-    aux.repair_output = msn_read_slot_stack(raw, 300u64)
+    aux.craft_output = slots[12u64]
+    aux.repair_left = slots[13u64]
+    aux.repair_right = slots[14u64]
+    aux.repair_output = slots[15u64]
     true
 }
 
@@ -2517,7 +2849,7 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
     while i < st.entangle_nodes.len() {
         save.SaveWriter.begin_nested(mut w, 1u16)
         save.SaveWriter.put_bool(mut w, 1u16, st.entangle_nodes[i].has_freq)
-        let fk: TeleporterFreqKey = st.entangle_nodes[i].freq
+        let fk: TeleporterFreqKey = TeleporterFreqKey.canonical(st.entangle_nodes[i].freq)
         save.SaveWriter.put_u64(mut w, 2u16, fk.name_hash)
         save.SaveWriter.put_u64(mut w, 3u16, fk.owner_hi)
         save.SaveWriter.put_u64(mut w, 4u16, fk.owner_lo)
@@ -2592,10 +2924,11 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
     save.SaveWriter.begin_nested(mut w, MSN_TLV_PORTABLE_TP)
     save.SaveWriter.put_i64(mut w, 1u16, st.portable_teleporter.energy)
     save.SaveWriter.put_i64(mut w, 2u16, st.portable_teleporter.energy_cap)
-    save.SaveWriter.put_u64(mut w, 3u16, st.portable_teleporter.freq.name_hash)
-    save.SaveWriter.put_u64(mut w, 4u16, st.portable_teleporter.freq.owner_hi)
-    save.SaveWriter.put_u64(mut w, 5u16, st.portable_teleporter.freq.owner_lo)
-    save.SaveWriter.put_bool(mut w, 6u16, st.portable_teleporter.freq.is_public)
+    let pfk: TeleporterFreqKey = TeleporterFreqKey.canonical(st.portable_teleporter.freq)
+    save.SaveWriter.put_u64(mut w, 3u16, pfk.name_hash)
+    save.SaveWriter.put_u64(mut w, 4u16, pfk.owner_hi)
+    save.SaveWriter.put_u64(mut w, 5u16, pfk.owner_lo)
+    save.SaveWriter.put_bool(mut w, 6u16, pfk.is_public)
     save.SaveWriter.put_u64(mut w, 7u16, st.portable_teleporter.owner_hi)
     save.SaveWriter.put_u64(mut w, 8u16, st.portable_teleporter.owner_lo)
     save.SaveWriter.end_nested(mut w)
@@ -2717,31 +3050,146 @@ priv fn msn_build_summary(st: MekModState, schema_version: u32, blake3: [u8; 32]
     }
 }
 
-priv fn msn_relink_handles(mut tmp: MekModState) {
+priv fn msn_relink_handles(mut tmp: MekModState) -> Result<(), str> {
+    let seen_mach: Vec<bool> = Vec.filled<bool>(tmp.machines.handles.len(), false)
+    let seen_cubes: Vec<bool> = Vec.filled<bool>(tmp.energy_cubes.handles.len(), false)
+    let seen_qnodes: Vec<bool> = Vec.filled<bool>(tmp.qio_nodes.handles.len(), false)
+    let seen_qarr: Vec<bool> = Vec.filled<bool>(tmp.qio_arrays.len(), false)
+    let seen_miners: Vec<bool> = Vec.filled<bool>(tmp.miners.len(), false)
+    let seen_asms: Vec<bool> = Vec.filled<bool>(tmp.assemblicators.len(), false)
+    let seen_barrels: Vec<bool> = Vec.filled<bool>(tmp.multiblocks.barrels.len(), false)
+    let tx_alive_len: u64 = tmp.transmitters.gm.node_alive.len()
+    let tx_kind_len: u64 = tmp.transmitters.node_kind.len()
+    let tx_cap: u64 = if tx_alive_len < tx_kind_len { tx_alive_len } else { tx_kind_len }
+    let seen_tx: Vec<bool> = Vec.filled<bool>(tx_cap, false)
+    let seen_cp: Vec<bool> = Vec.filled<bool>(tmp.chargepads.len(), false)
+    let seen_sorters: Vec<bool> = Vec.filled<bool>(tmp.sorters.len(), false)
+    let seen_ent: Vec<bool> = Vec.filled<bool>(tmp.entangle_nodes.len(), false)
+    let seen_tp: Vec<bool> = Vec.filled<bool>(tmp.tp_blocks.len(), false)
+    let seen_tanks: Vec<bool> = Vec.filled<bool>(tmp.standalone_tanks.len(), false)
+    let none_u64: u64 = MEK_WORLD_PAYLOAD_NONE.to_u64()
     let wn: u64 = tmp.world_pool.dense_pos.len()
     let i: u64 = 0u64
     while i < wn {
         if world_pool.WorldPool.handle_of_dense(tmp.world_pool, i.to_u32()) is .Some(h) {
             if i < tmp.world_payload.len() {
                 let pu: u64 = tmp.world_payload[i].to_u64()
-                if mek_block_kind_from_u16(tmp.world_pool.dense_kind[i]) is .Some(bk) {
-                    if bk == .Machine && pu < tmp.machines.handles.len() {
-                        tmp.machines.handles[pu] = h
-                    } else if bk == .EnergyCube && pu < tmp.energy_cubes.handles.len() {
-                        tmp.energy_cubes.handles[pu] = h
-                    } else if (bk == .QioDashboard || bk == .QioImporter || bk == .QioExporter || bk == .QioRedstoneAdapter)
-                        && pu < tmp.qio_nodes.handles.len()
-                    {
-                        tmp.qio_nodes.handles[pu] = h
-                    } else if bk == .Chargepad && pu >= tmp.chargepads.len() {
-                        tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
-                    } else if bk == .LogisticalSorter && pu >= tmp.sorters.len() {
-                        tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
-                    } else if bk == .QuantumEntangloporter && pu >= tmp.entangle_nodes.len() {
-                        tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
-                    } else if bk == .Teleporter && pu >= tmp.tp_blocks.len() {
-                        tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
-                    } else if (bk == .FluidTank || bk == .ChemicalTank) && pu >= tmp.standalone_tanks.len() {
+                if pu != none_u64 {
+                    if mek_block_kind_from_u16(tmp.world_pool.dense_kind[i]) is .Some(bk) {
+                        if bk == .Machine {
+                            if pu < tmp.machines.handles.len() {
+                                if !msn_claim_payload(mut seen_mach, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                                tmp.machines.handles[pu] = h
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .EnergyCube {
+                            if pu < tmp.energy_cubes.handles.len() {
+                                if !msn_claim_payload(mut seen_cubes, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                                tmp.energy_cubes.handles[pu] = h
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .QioDashboard || bk == .QioImporter || bk == .QioExporter || bk == .QioRedstoneAdapter {
+                            if pu < tmp.qio_nodes.handles.len() {
+                                if !msn_claim_payload(mut seen_qnodes, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                                tmp.qio_nodes.handles[pu] = h
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .QioDriveArray {
+                            if pu < tmp.qio_arrays.len() {
+                                if !msn_claim_payload(mut seen_qarr, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .DigitalMiner {
+                            if pu < tmp.miners.len() {
+                                if !msn_claim_payload(mut seen_miners, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .FormulaicAssemblicator {
+                            if pu < tmp.assemblicators.len() {
+                                if !msn_claim_payload(mut seen_asms, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .RadioactiveWasteBarrel {
+                            if pu < tmp.multiblocks.barrels.len() {
+                                if !msn_claim_payload(mut seen_barrels, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .Transmitter {
+                            if pu < tx_cap && tmp.transmitters.gm.node_alive[pu] != 0u8 {
+                                if !msn_claim_payload(mut seen_tx, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .Chargepad {
+                            if pu < tmp.chargepads.len() {
+                                if !msn_claim_payload(mut seen_cp, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .LogisticalSorter {
+                            if pu < tmp.sorters.len() {
+                                if !msn_claim_payload(mut seen_sorters, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .QuantumEntangloporter {
+                            if pu < tmp.entangle_nodes.len() {
+                                if !msn_claim_payload(mut seen_ent, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .Teleporter {
+                            if pu < tmp.tp_blocks.len() {
+                                if !msn_claim_payload(mut seen_tp, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .FluidTank || bk == .ChemicalTank {
+                            if pu < tmp.standalone_tanks.len() {
+                                if (bk == .ChemicalTank) != tmp.standalone_tanks[pu].is_chemical {
+                                    return .Err("mismatched tank kind")
+                                }
+                                if !msn_claim_payload(mut seen_tanks, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else {
+                            tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                        }
+                    } else {
                         tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
                     }
                 }
@@ -2749,12 +3197,17 @@ priv fn msn_relink_handles(mut tmp: MekModState) {
         }
         i += 1u64
     }
+    .Ok(())
 }
 
-/// Atomically decodes a raw tagged `MTLV` v1 stream produced by `encode_mek_mtlv` into `st`
-/// via `save.SaveReader`. Unknown tags are skipped cleanly for forward compatibility.
-/// Leaves `st` untouched and returns `.Err(...)` on CRC mismatch, truncation, or bad data.
-pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary, str> {
+priv fn msn_decode_mek_mtlv(
+    raw: [u8],
+    mut st: MekModState,
+    mut budget: u64,
+) -> Result<MekSaveSummary, str> {
+    if raw.len() > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
+        return .Err("blob too large")
+    }
     let .Some(r) = save.SaveReader.open(raw) else {
         return .Err("bad mtlv checksum or header")
     }
@@ -2763,16 +3216,35 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
         return .Err("unsupported mtlv schema version")
     }
     let tmp: MekModState = MekModState.new()
+    let seen_tags: u64 = 0u64
     let flags: u8 = 0u8
     let dims: Vec<i32> = Vec.new<i32>()
+    let has_dims: bool = false
     let mach_rs: Vec<u8> = Vec.new<u8>()
+    let has_mach_rs: bool = false
+    let seen_robits: Set<u64> = Set.new<u64>()
+    let seen_rad_chunks: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_rad_ents: Set<u64> = Set.new<u64>()
+    let seen_cubes: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_qnodes: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_tank_res: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_mat_res: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_cp: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_tp_pos: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_tp_ids: Set<u64> = Set.new<u64>()
+    let seen_cb: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let max_list: u64 = MEK_SAVE_MAX_LIST_LEN.to_u64()
+    let max_chan: u8 = (graph.CHANNEL_COUNT - 1u32).to_u8()
+    let kind_mask_all: u8 = resource.kind_mask_all()
 
-    while !save.SaveReader.is_eof(r) {
-        let .Some(f) = save.SaveReader.next_field(mut r) else {
-            return .Err("truncated mtlv field")
-        }
-        if f.wire_type == .End {
-            break
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else { break }
+        if msn_is_known_top_tag(f.tag) {
+            let bit: u64 = 1u64 << f.tag.to_u64()
+            if (seen_tags & bit) != 0u64 {
+                return .Err("duplicate mtlv tag")
+            }
+            seen_tags = seen_tags | bit
         }
         if f.tag == MSN_TLV_TICK {
             let .Some(v) = save.SaveReader.read_u64(r, f) else { return .Err("bad tick") }
@@ -2786,63 +3258,123 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             tmp.selected_id = v
         } else if f.tag == MSN_TLV_FLAGS {
             let .Some(v) = save.SaveReader.read_u8(r, f) else { return .Err("bad flags") }
+            if (v & (~MSN_SF_VALID_MASK)) != 0u8 { return .Err("invalid header flags") }
             flags = v
         } else if f.tag == MSN_TLV_ENV {
             let .Some(er) = save.SaveReader.read_nested(r, f) else { return .Err("bad env") }
-            if save.SaveReader.get_optional_u8(er, 1u16) is .Some(rp) {
-                if rp > 100u8 { return .Err("invalid rain pct") }
-                tmp.env.rain_pct = rp
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut er) else { break }
+                if rf.tag == 1u16 {
+                    let .Some(rp) = save.SaveReader.read_u8(er, rf) else { return .Err("invalid rain pct") }
+                    if rp > 100u8 { return .Err("invalid rain pct") }
+                    tmp.env.rain_pct = rp
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(er, rf) else { return .Err("bad dim_min_y") }
+                    let .Some(d) = msn_i64_to_i32_checked(v) else { return .Err("bad dim_min_y") }
+                    tmp.env.dim_min_y = d
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(er, rf) else { return .Err("bad dim_max_y") }
+                    let .Some(d) = msn_i64_to_i32_checked(v) else { return .Err("bad dim_max_y") }
+                    tmp.env.dim_max_y = d
+                } else if rf.tag == 4u16 {
+                    let .Some(wt) = save.SaveReader.read_u64(er, rf) else { return .Err("bad world_tick") }
+                    tmp.env.world_tick = wt
+                } else {
+                    save.SaveReader.skip_field(mut er, rf)
+                }
             }
-            if save.SaveReader.get_optional_i64(er, 2u16) is .Some(v) {
-                let .Some(d) = msn_i64_to_i32_checked(v) else { return .Err("bad dim_min_y") }
-                tmp.env.dim_min_y = d
-            }
-            if save.SaveReader.get_optional_i64(er, 3u16) is .Some(v) {
-                let .Some(d) = msn_i64_to_i32_checked(v) else { return .Err("bad dim_max_y") }
-                tmp.env.dim_max_y = d
-            }
-            if save.SaveReader.get_optional_u64(er, 4u16) is .Some(wt) {
-                tmp.env.world_tick = wt
-            }
+            if tmp.env.dim_min_y > tmp.env.dim_max_y { return .Err("invalid env y bounds") }
         } else if f.tag == MSN_TLV_UI_MODES {
             let .Some(ur) = save.SaveReader.read_nested(r, f) else { return .Err("bad ui_modes") }
-            if save.SaveReader.get_optional_u8(ur, 1u16) is .Some(v) { tmp.ui.machine_redstone_mode = v }
-            if save.SaveReader.get_optional_u8(ur, 2u16) is .Some(v) { tmp.ui.factory_redstone_mode = v }
-            if save.SaveReader.get_optional_u8(ur, 3u16) is .Some(v) { tmp.ui.turbine_vent_mode = v }
-            if save.SaveReader.get_optional_u8(ur, 4u16) is .Some(v) { tmp.ui.miner_redstone_mode = v }
-            if save.SaveReader.get_optional_u8(ur, 5u16) is .Some(v) { tmp.ui.qio_sort_mode = v }
-            if save.SaveReader.get_optional_u32(ur, 6u16) is .Some(v) { tmp.ui.qio_selected_freq = v }
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ur) else { break }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ur, rf) else { return .Err("invalid ui mode") }
+                    if v >= kit_vanilla.REDSTONE_MODE_COUNT { return .Err("invalid ui mode") }
+                    tmp.ui.machine_redstone_mode = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ur, rf) else { return .Err("invalid ui mode") }
+                    if v >= kit_vanilla.REDSTONE_MODE_COUNT { return .Err("invalid ui mode") }
+                    tmp.ui.factory_redstone_mode = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ur, rf) else { return .Err("invalid ui mode") }
+                    if v >= MEK_GUI_VENT_MODE_COUNT { return .Err("invalid ui mode") }
+                    tmp.ui.turbine_vent_mode = v
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ur, rf) else { return .Err("invalid ui mode") }
+                    if v >= kit_vanilla.REDSTONE_MODE_COUNT { return .Err("invalid ui mode") }
+                    tmp.ui.miner_redstone_mode = v
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ur, rf) else { return .Err("invalid ui mode") }
+                    if v >= MEK_GUI_SORT_MODE_COUNT { return .Err("invalid ui mode") }
+                    tmp.ui.qio_sort_mode = v
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_u32(ur, rf) else { return .Err("invalid ui mode") }
+                    tmp.ui.qio_selected_freq = v
+                } else {
+                    save.SaveReader.skip_field(mut ur, rf)
+                }
+            }
         } else if f.tag == MSN_TLV_MACHINES {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad machines") }
-            let dec: Result<MekMachinePool, save.SaveError> = try decode_machine_pool_blob(b, MSN_SAVE_SUB_MAX_BYTES)
+            let max_b: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            let dec: Result<MekMachinePool, save.SaveError> = try decode_machine_pool_blob(b, max_b)
             tmp.machines = match dec { .Ok { value } => move value, .Err { error } => return .Err(msn_save_err_str(error)) }
         } else if f.tag == MSN_TLV_TRANSMITTERS {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad transmitters") }
+            let _: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
             let dec: Result<TransmitterGrid, save.SaveError> = try decode_transmitters(b)
             tmp.transmitters = match dec { .Ok { value } => move value, .Err { error } => return .Err(msn_save_err_str(error)) }
         } else if f.tag == MSN_TLV_TRANSIT {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad transit") }
+            let _: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
             let dec: Result<TransitRing, save.SaveError> = try decode_transit_ring(b)
             tmp.transit = match dec { .Ok { value } => move value, .Err { error } => return .Err(msn_save_err_str(error)) }
         } else if f.tag == MSN_TLV_MULTIBLOCKS {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad multiblocks") }
-            let dec: Result<MultiblockSnapshot, save.SaveError> = try decode_all_multiblocks(b, MSN_SAVE_SUB_MAX_BYTES)
+            let max_b: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            let dec: Result<MultiblockSnapshot, save.SaveError> = try decode_all_multiblocks(b, max_b)
             tmp.multiblocks = match dec { .Ok { value } => move value, .Err { error } => return .Err(msn_save_err_str(error)) }
         } else if f.tag == MSN_TLV_QIO {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad qio") }
-            let dec: Result<QioManager, save.SaveError> = try QioManager.decode_blob(b, MSN_SAVE_SUB_MAX_BYTES)
+            let max_b: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            let dec: Result<QioManager, save.SaveError> = try QioManager.decode_blob(b, max_b)
             tmp.qio = match dec { .Ok { value } => move value, .Err { error } => return .Err(msn_save_err_str(error)) }
         } else if f.tag == MSN_TLV_TELEPORTERS {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad teleporters") }
-            let dec: Result<TeleporterRegistry, save.SaveError> = try TeleporterRegistry.decode_blob(b, MSN_SAVE_SUB_MAX_BYTES)
+            let max_b: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            let dec: Result<TeleporterRegistry, save.SaveError> = try TeleporterRegistry.decode_blob(b, max_b)
             tmp.teleporters = match dec { .Ok { value } => move value, .Err { error } => return .Err(msn_save_err_str(error)) }
         } else if f.tag == MSN_TLV_MINERS {
             let .Some(mr) = save.SaveReader.read_nested(r, f) else { return .Err("bad miners") }
-            while !save.SaveReader.is_eof(mr) {
-                let .Some(ef) = save.SaveReader.next_field(mut mr) else { return .Err("bad miner item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut mr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.miners.len() >= max_list { return .Err("too many miners") }
                     let .Some(b) = save.SaveReader.read_bytes(mr, ef) else { return .Err("bad miner bytes") }
-                    let dec: Result<MinerState, save.SaveError> = try decode_miner_blob(b, MSN_SAVE_SUB_MAX_BYTES)
+                    let max_b: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                        .Ok { value } => value,
+                        .Err { error } => return .Err(error),
+                    }
+                    let dec: Result<MinerState, save.SaveError> = try decode_miner_blob(b, max_b)
                     match dec { .Ok { value } => tmp.miners.push(move value), .Err { error } => return .Err(msn_save_err_str(error)) }
                 } else {
                     save.SaveReader.skip_field(mut mr, ef)
@@ -2850,11 +3382,16 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_ASSEMBLICATORS {
             let .Some(ar) = save.SaveReader.read_nested(r, f) else { return .Err("bad assemblicators") }
-            while !save.SaveReader.is_eof(ar) {
-                let .Some(ef) = save.SaveReader.next_field(mut ar) else { return .Err("bad assemblicator item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut ar) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.assemblicators.len() >= max_list { return .Err("too many assemblicators") }
                     let .Some(b) = save.SaveReader.read_bytes(ar, ef) else { return .Err("bad assemblicator bytes") }
-                    let dec: Result<FormulaicAssemblicator, save.SaveError> = try FormulaicAssemblicator.decode_blob(b, MSN_SAVE_SUB_MAX_BYTES)
+                    let max_b: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                        .Ok { value } => value,
+                        .Err { error } => return .Err(error),
+                    }
+                    let dec: Result<FormulaicAssemblicator, save.SaveError> = try FormulaicAssemblicator.decode_blob(b, max_b)
                     match dec { .Ok { value } => tmp.assemblicators.push(move value), .Err { error } => return .Err(msn_save_err_str(error)) }
                 } else {
                     save.SaveReader.skip_field(mut ar, ef)
@@ -2862,24 +3399,36 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_ROBITS {
             let .Some(rr) = save.SaveReader.read_nested(r, f) else { return .Err("bad robits") }
-            while !save.SaveReader.is_eof(rr) {
-                let .Some(ef) = save.SaveReader.next_field(mut rr) else { return .Err("bad robit item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut rr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.robits.len() >= max_list { return .Err("too many robits") }
                     let .Some(b) = save.SaveReader.read_bytes(rr, ef) else { return .Err("bad robit bytes") }
-                    let dec: Result<RobitState, save.SaveError> = try RobitState.decode_blob(b, MSN_SAVE_SUB_MAX_BYTES)
-                    match dec { .Ok { value } => tmp.robits.push(move value), .Err { error } => return .Err(msn_save_err_str(error)) }
+                    let max_b: u32 = match msn_charge_blob_budget(b, MSN_SAVE_SUB_MAX_BYTES, mut budget) {
+                        .Ok { value } => value,
+                        .Err { error } => return .Err(error),
+                    }
+                    let dec: Result<RobitState, save.SaveError> = try RobitState.decode_blob(b, max_b)
+                    let rob: RobitState = match dec { .Ok { value } => move value, .Err { error } => return .Err(msn_save_err_str(error)) }
+                    let eb: u64 = rob.entity_id.bits
+                    if eb != 0u64 {
+                        if seen_robits.contains(eb) { return .Err("duplicate robit entity") }
+                        let _: bool = seen_robits.insert(eb)
+                    }
+                    tmp.robits.push(move rob)
                 } else {
                     save.SaveReader.skip_field(mut rr, ef)
                 }
             }
         } else if f.tag == MSN_TLV_QIO_ARRAYS {
             let .Some(qr) = save.SaveReader.read_nested(r, f) else { return .Err("bad qio_arrays") }
-            while !save.SaveReader.is_eof(qr) {
-                let .Some(ef) = save.SaveReader.next_field(mut qr) else { return .Err("bad qio_array item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut qr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.qio_arrays.len() >= max_list { return .Err("too many qio arrays") }
                     let .Some(b) = save.SaveReader.read_bytes(qr, ef) else { return .Err("bad qio_array bytes") }
                     let qp: u64 = 0u64
-                    match msn_decode_qio_array(b, mut qp) {
+                    match msn_decode_qio_array(b, mut qp, mut budget) {
                         .Ok { value } => tmp.qio_arrays.push(move value),
                         .Err { error } => return .Err(error),
                     }
@@ -2890,25 +3439,78 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_RADIATION {
             let .Some(rr) = save.SaveReader.read_nested(r, f) else { return .Err("bad radiation") }
-            while !save.SaveReader.is_eof(rr) {
-                let .Some(ef) = save.SaveReader.next_field(mut rr) else { return .Err("bad rad item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut rr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.radiation.dim.len() >= max_list { return .Err("too many rad chunks") }
                     let .Some(cr) = save.SaveReader.read_nested(rr, ef) else { return .Err("bad rad chunk") }
-                    let .Some(dv) = save.SaveReader.get_optional_i64(cr, 1u16) else { return .Err("bad rad dim") }
-                    let .Some(xv) = save.SaveReader.get_optional_i64(cr, 2u16) else { return .Err("bad rad cx") }
-                    let .Some(zv) = save.SaveReader.get_optional_i64(cr, 3u16) else { return .Err("bad rad cz") }
-                    let .Some(rv) = save.SaveReader.get_optional_u64(cr, 4u16) else { return .Err("bad rad rate") }
-                    let .Some(di) = msn_i64_to_i32_checked(dv) else { return .Err("bad rad dim") }
-                    let .Some(xi) = msn_i64_to_i32_checked(xv) else { return .Err("bad rad cx") }
-                    let .Some(zi) = msn_i64_to_i32_checked(zv) else { return .Err("bad rad cz") }
+                    let has_d: bool = false
+                    let has_x: bool = false
+                    let has_z: bool = false
+                    let has_r: bool = false
+                    let di: i32 = 0i32
+                    let xi: i32 = 0i32
+                    let zi: i32 = 0i32
+                    let rv: u64 = 0u64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut cr) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(dv) = save.SaveReader.read_i64(cr, rf) else { return .Err("bad rad dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(dv) else { return .Err("bad rad dim") }
+                            di = cv
+                            has_d = true
+                        } else if rf.tag == 2u16 {
+                            let .Some(xv) = save.SaveReader.read_i64(cr, rf) else { return .Err("bad rad cx") }
+                            let .Some(cv) = msn_i64_to_i32_checked(xv) else { return .Err("bad rad cx") }
+                            xi = cv
+                            has_x = true
+                        } else if rf.tag == 3u16 {
+                            let .Some(zv) = save.SaveReader.read_i64(cr, rf) else { return .Err("bad rad cz") }
+                            let .Some(cv) = msn_i64_to_i32_checked(zv) else { return .Err("bad rad cz") }
+                            zi = cv
+                            has_z = true
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_u64(cr, rf) else { return .Err("bad rad rate") }
+                            rv = v
+                            has_r = true
+                        } else {
+                            save.SaveReader.skip_field(mut cr, rf)
+                        }
+                    }
+                    if !has_d || !has_x || !has_z || !has_r { return .Err("bad rad chunk") }
+                    if rv > MSN_I64_MAX_U64 { return .Err("negative radiation") }
+                    if !msn_track_pos(mut seen_rad_chunks, world_pool.DimPos.new(di, xi, 0i32, zi)) {
+                        return .Err("duplicate rad chunk")
+                    }
                     tmp.radiation.dim.push(di)
                     tmp.radiation.cx.push(xi)
                     tmp.radiation.cz.push(zi)
                     tmp.radiation.micro_sv_per_hr.push(rv.to_i64())
                 } else if ef.tag == 2u16 {
+                    if tmp.radiation.entity_id.len() >= max_list { return .Err("too many rad entities") }
                     let .Some(er) = save.SaveReader.read_nested(rr, ef) else { return .Err("bad rad entity") }
-                    let .Some(eid) = save.SaveReader.get_optional_u64(er, 1u16) else { return .Err("bad rad eid") }
-                    let .Some(dv) = save.SaveReader.get_optional_u64(er, 2u16) else { return .Err("bad rad dose") }
+                    let has_eid: bool = false
+                    let has_dose: bool = false
+                    let eid: u64 = 0u64
+                    let dv: u64 = 0u64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut er) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_u64(er, rf) else { return .Err("bad rad eid") }
+                            eid = v
+                            has_eid = true
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_u64(er, rf) else { return .Err("bad rad dose") }
+                            dv = v
+                            has_dose = true
+                        } else {
+                            save.SaveReader.skip_field(mut er, rf)
+                        }
+                    }
+                    if !has_eid || !has_dose { return .Err("bad rad entity") }
+                    if dv > MSN_I64_MAX_U64 { return .Err("negative dose") }
+                    if seen_rad_ents.contains(eid) { return .Err("duplicate rad entity") }
+                    let _: bool = seen_rad_ents.insert(eid)
                     tmp.radiation.entity_id.push(eid)
                     tmp.radiation.entity_dose_nsv.push(dv.to_i64())
                 } else {
@@ -2922,6 +3524,7 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
                 .Ok { value } => tmp.ui.miner_filter_labels = move value,
                 .Err { error } => return .Err(error),
             }
+            if lp != b.len() { return .Err("trailing label bytes") }
         } else if f.tag == MSN_TLV_QIO_NAMES {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad qio names") }
             let lp: u64 = 0u64
@@ -2929,11 +3532,14 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
                 .Ok { value } => tmp.ui.qio_freq_names = move value,
                 .Err { error } => return .Err(error),
             }
+            if lp != b.len() { return .Err("trailing label bytes") }
         } else if f.tag == MSN_TLV_MACHINE_DIMS {
+            has_dims = true
             let .Some(dr) = save.SaveReader.read_nested(r, f) else { return .Err("bad machine dims") }
-            while !save.SaveReader.is_eof(dr) {
-                let .Some(ef) = save.SaveReader.next_field(mut dr) else { return .Err("bad dim item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut dr) else { break }
                 if ef.tag == 1u16 {
+                    if dims.len() >= max_list { return .Err("too many machine dims") }
                     let .Some(dv) = save.SaveReader.read_i64(dr, ef) else { return .Err("bad dim val") }
                     let .Some(di) = msn_i64_to_i32_checked(dv) else { return .Err("bad dim val") }
                     dims.push(di)
@@ -2942,29 +3548,88 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
                 }
             }
         } else if f.tag == MSN_TLV_MACHINE_RS {
+            has_mach_rs = true
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad machine rs") }
+            if b.len() > max_list { return .Err("too many machine rs") }
             let ri: u64 = 0u64
             while ri < b.len() {
-                mach_rs.push(b[ri])
+                let rv: u8 = b[ri]
+                if rv > world_pool.REDSTONE_NEVER { return .Err("bad machine rs") }
+                mach_rs.push(rv)
                 ri += 1u64
             }
         } else if f.tag == MSN_TLV_ENERGY_CUBES {
             let .Some(cr) = save.SaveReader.read_nested(r, f) else { return .Err("bad energy cubes") }
-            while !save.SaveReader.is_eof(cr) {
-                let .Some(ef) = save.SaveReader.next_field(mut cr) else { return .Err("bad cube item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut cr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.energy_cubes.cubes.len() >= max_list { return .Err("too many energy cubes") }
                     let .Some(ir) = save.SaveReader.read_nested(cr, ef) else { return .Err("bad cube record") }
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 1u16) ?? 0i64) else { return .Err("bad cube dim") }
-                    let .Some(xi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 2u16) ?? 0i64) else { return .Err("bad cube x") }
-                    let .Some(yi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 3u16) ?? 0i64) else { return .Err("bad cube y") }
-                    let .Some(zi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64) else { return .Err("bad cube z") }
-                    let tr: u8 = save.SaveReader.get_optional_u8(ir, 5u16) ?? 0u8
-                    let .Some(tier) = tier_from_u8(tr) else { return .Err("bad cube tier") }
-                    let en: i64 = save.SaveReader.get_optional_i64(ir, 6u16) ?? 0i64
-                    let cap: i64 = save.SaveReader.get_optional_i64(ir, 7u16) ?? energy_cube_cap(tier)
-                    if en < 0i64 || cap < 0i64 { return .Err("bad cube energy") }
-                    let scfg: u32 = (save.SaveReader.get_optional_u32(ir, 8u16) ?? 0u32) & 0x00FF_FFFFu32
-                    let rs: u8 = save.SaveReader.get_optional_u8(ir, 9u16) ?? world_pool.REDSTONE_IGNORE
+                    let di: i32 = 0i32
+                    let xi: i32 = 0i32
+                    let yi: i32 = 0i32
+                    let zi: i32 = 0i32
+                    let tier_raw: u8 = 0u8
+                    let en: i64 = 0i64
+                    let has_cap: bool = false
+                    let cap_in: i64 = 0i64
+                    let scfg: u32 = 0u32
+                    let rs: u8 = world_pool.REDSTONE_IGNORE
+                    let has_inv: bool = false
+                    let inv_val: resource.Inventory = resource.Inventory.new(0u64, 64i64)
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cube dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cube dim") }
+                            di = cv
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cube x") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cube x") }
+                            xi = cv
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cube y") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cube y") }
+                            yi = cv
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cube z") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cube z") }
+                            zi = cv
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad cube tier") }
+                            tier_raw = v
+                        } else if rf.tag == 6u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cube energy") }
+                            en = v
+                        } else if rf.tag == 7u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cube energy") }
+                            cap_in = v
+                            has_cap = true
+                        } else if rf.tag == 8u16 {
+                            let .Some(v) = save.SaveReader.read_u32(ir, rf) else { return .Err("bad cube side_cfg") }
+                            scfg = v & 0x00FF_FFFFu32
+                        } else if rf.tag == 9u16 {
+                            let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad cube rs") }
+                            if v > world_pool.REDSTONE_NEVER { return .Err("bad cube rs") }
+                            rs = v
+                        } else if rf.tag == 10u16 {
+                            let .Some(ib) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad cube inv") }
+                            let .Some(inv) = resource.Inventory.deserialize_bin(ib) else { return .Err("bad cube inv") }
+                            if inv.keys.len() != ENERGY_CUBE_INV_SLOTS { return .Err("bad cube inv slots") }
+                            inv_val = move inv
+                            has_inv = true
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
+                    }
+                    let .Some(tier) = tier_from_u8(tier_raw) else { return .Err("bad cube tier") }
+                    let max_cap: i64 = energy_cube_cap(tier)
+                    let raw_cap: i64 = if has_cap { cap_in } else { max_cap }
+                    if en < 0i64 || raw_cap < 0i64 { return .Err("bad cube energy") }
+                    let cap: i64 = if raw_cap > max_cap { max_cap } else { raw_cap }
+                    if !msn_track_pos(mut seen_cubes, world_pool.DimPos.new(di, xi, yi, zi)) {
+                        return .Err("duplicate energy cube pos")
+                    }
                     let ci: u64 = EnergyCubePool.add(mut tmp.energy_cubes, world_pool.WORLD_HANDLE_INVALID, di, xi, yi, zi, tier)
                     tmp.energy_cubes.cubes[ci] = EnergyCube {
                         tier: tier,
@@ -2974,10 +3639,8 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
                     }
                     tmp.energy_cubes.side_cfg[ci] = scfg
                     tmp.energy_cubes.redstone_mode[ci] = rs
-                    if save.SaveReader.get_optional_bytes(ir, 10u16) is .Some(ib) {
-                        let .Some(inv) = resource.Inventory.deserialize_bin(ib) else { return .Err("bad cube inv") }
-                        if inv.keys.len() != ENERGY_CUBE_INV_SLOTS { return .Err("bad cube inv slots") }
-                        tmp.energy_cubes.charge_inv[ci] = move inv
+                    if has_inv {
+                        tmp.energy_cubes.charge_inv[ci] = move inv_val
                     }
                 } else {
                     save.SaveReader.skip_field(mut cr, ef)
@@ -2985,21 +3648,76 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_QIO_NODES {
             let .Some(nr) = save.SaveReader.read_nested(r, f) else { return .Err("bad qio nodes") }
-            while !save.SaveReader.is_eof(nr) {
-                let .Some(ef) = save.SaveReader.next_field(mut nr) else { return .Err("bad qio node item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut nr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.qio_nodes.kinds.len() >= max_list { return .Err("too many qio nodes") }
                     let .Some(ir) = save.SaveReader.read_nested(nr, ef) else { return .Err("bad qio node rec") }
-                    let .Some(kind) = qio_node_kind_from_u8(save.SaveReader.get_optional_u8(ir, 1u16) ?? 255u8) else { return .Err("bad qio node kind") }
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 2u16) ?? 0i64) else { return .Err("bad qio node dim") }
-                    let .Some(xi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 3u16) ?? 0i64) else { return .Err("bad qio node x") }
-                    let .Some(yi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64) else { return .Err("bad qio node y") }
-                    let .Some(zi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 5u16) ?? 0i64) else { return .Err("bad qio node z") }
+                    let kind_raw: u8 = 255u8
+                    let di: i32 = 0i32
+                    let xi: i32 = 0i32
+                    let yi: i32 = 0i32
+                    let zi: i32 = 0i32
+                    let has_freq: bool = false
+                    let nh: u64 = 0u64
+                    let oh: u64 = 0u64
+                    let ol: u64 = 0u64
+                    let ip: bool = false
+                    let tkey: u64 = 0u64
+                    let rate: i64 = 0i64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad qio node kind") }
+                            kind_raw = v
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad qio node dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad qio node dim") }
+                            di = cv
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad qio node x") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad qio node x") }
+                            xi = cv
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad qio node y") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad qio node y") }
+                            yi = cv
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad qio node z") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad qio node z") }
+                            zi = cv
+                        } else if rf.tag == 6u16 {
+                            let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad qio node freq") }
+                            has_freq = v
+                        } else if rf.tag == 7u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad qio node freq") }
+                            nh = v
+                        } else if rf.tag == 8u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad qio node freq") }
+                            oh = v
+                        } else if rf.tag == 9u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad qio node freq") }
+                            ol = v
+                        } else if rf.tag == 10u16 {
+                            let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad qio node freq") }
+                            ip = v
+                        } else if rf.tag == 11u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad qio node target") }
+                            tkey = v
+                        } else if rf.tag == 12u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad qio node rate") }
+                            rate = v
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
+                    }
+                    let .Some(kind) = qio_node_kind_from_u8(kind_raw) else { return .Err("bad qio node kind") }
+                    if rate < 0i64 { return .Err("bad qio node rate") }
+                    if !msn_track_pos(mut seen_qnodes, world_pool.DimPos.new(di, xi, yi, zi)) {
+                        return .Err("duplicate qio node pos")
+                    }
                     let ni: u64 = QioNodePool.add(mut tmp.qio_nodes, world_pool.WORLD_HANDLE_INVALID, kind, di, xi, yi, zi)
-                    if save.SaveReader.get_optional_bool(ir, 6u16) ?? false {
-                        let nh: u64 = save.SaveReader.get_optional_u64(ir, 7u16) ?? 0u64
-                        let oh: u64 = save.SaveReader.get_optional_u64(ir, 8u16) ?? 0u64
-                        let ol: u64 = save.SaveReader.get_optional_u64(ir, 9u16) ?? 0u64
-                        let ip: bool = save.SaveReader.get_optional_bool(ir, 10u16) ?? true
+                    if has_freq {
                         tmp.qio_nodes.freq[ni] = .Some(QioFreqKey.canonical(QioFreqKey {
                             name_hash: nh,
                             owner_hi: oh,
@@ -3007,109 +3725,238 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
                             is_public: ip,
                         }))
                     }
-                    tmp.qio_nodes.target_key[ni] = save.SaveReader.get_optional_u64(ir, 11u16) ?? 0u64
-                    tmp.qio_nodes.rate_or_threshold[ni] = save.SaveReader.get_optional_i64(ir, 12u16) ?? 0i64
+                    tmp.qio_nodes.target_key[ni] = tkey
+                    tmp.qio_nodes.rate_or_threshold[ni] = rate
                 } else {
                     save.SaveReader.skip_field(mut nr, ef)
                 }
             }
         } else if f.tag == MSN_TLV_WORLD_BLOCKS {
             let .Some(wr) = save.SaveReader.read_nested(r, f) else { return .Err("bad world blocks") }
-            while !save.SaveReader.is_eof(wr) {
-                let .Some(ef) = save.SaveReader.next_field(mut wr) else { return .Err("bad world block item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut wr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.world_pool.dense_pos.len() >= max_list { return .Err("too many world blocks") }
                     let .Some(ir) = save.SaveReader.read_nested(wr, ef) else { return .Err("bad world block rec") }
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 1u16) ?? 0i64) else { return .Err("bad wb dim") }
-                    let .Some(xi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 2u16) ?? 0i64) else { return .Err("bad wb x") }
-                    let .Some(yi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 3u16) ?? 0i64) else { return .Err("bad wb y") }
-                    let .Some(zi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64) else { return .Err("bad wb z") }
-                    let kraw: u16 = save.SaveReader.get_optional_u16(ir, 5u16) ?? 0u16
+                    let di: i32 = 0i32
+                    let xi: i32 = 0i32
+                    let yi: i32 = 0i32
+                    let zi: i32 = 0i32
+                    let kraw: u16 = 0u16
+                    let bflags: u16 = 0u16
+                    let payload: u32 = MEK_WORLD_PAYLOAD_NONE
+                    let has_pm: bool = false
+                    let p_modes: [u8; 6] = [0u8; 6]
+                    let has_pk: bool = false
+                    let p_masks: [u8; 6] = [0u8; 6]
+                    let has_pc: bool = false
+                    let p_chans: [u8; 6] = [0u8; 6]
+                    let has_pw: bool = false
+                    let p_wrench: [u8; 6] = [0u8; 6]
+                    let has_pr: bool = false
+                    let p_rs: [u8; 6] = [0u8; 6]
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad wb dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad wb dim") }
+                            di = cv
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad wb x") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad wb x") }
+                            xi = cv
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad wb y") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad wb y") }
+                            yi = cv
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad wb z") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad wb z") }
+                            zi = cv
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_u16(ir, rf) else { return .Err("bad wb kind") }
+                            kraw = v
+                        } else if rf.tag == 6u16 {
+                            let .Some(v) = save.SaveReader.read_u16(ir, rf) else { return .Err("bad wb flags") }
+                            bflags = v
+                        } else if rf.tag == 7u16 {
+                            let .Some(v) = save.SaveReader.read_u32(ir, rf) else { return .Err("bad wb payload") }
+                            payload = v
+                        } else if rf.tag == 8u16 {
+                            let .Some(mb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad port modes") }
+                            let .Some(arr) = msn_copy_6(mb) else { return .Err("bad port modes") }
+                            if !msn_all_le_6(arr, MSN_PORT_MODE_MAX) { return .Err("bad port modes") }
+                            p_modes = arr
+                            has_pm = true
+                        } else if rf.tag == 9u16 {
+                            let .Some(kb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad port masks") }
+                            let .Some(arr) = msn_copy_6(kb) else { return .Err("bad port masks") }
+                            if !msn_all_masked_6(arr, kind_mask_all) { return .Err("bad port masks") }
+                            p_masks = arr
+                            has_pk = true
+                        } else if rf.tag == 10u16 {
+                            let .Some(cb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad port channels") }
+                            let .Some(arr) = msn_copy_6(cb) else { return .Err("bad port channels") }
+                            if !msn_all_le_6(arr, max_chan) { return .Err("bad port channels") }
+                            p_chans = arr
+                            has_pc = true
+                        } else if rf.tag == 11u16 {
+                            let .Some(wb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad port wrench") }
+                            let .Some(arr) = msn_copy_6(wb) else { return .Err("bad port wrench") }
+                            if !msn_all_le_6(arr, 1u8) { return .Err("bad port wrench") }
+                            p_wrench = arr
+                            has_pw = true
+                        } else if rf.tag == 12u16 {
+                            let .Some(rb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad port rs") }
+                            let .Some(arr) = msn_copy_6(rb) else { return .Err("bad port rs") }
+                            if !msn_all_le_6(arr, world_pool.REDSTONE_NEVER) { return .Err("bad port rs") }
+                            p_rs = arr
+                            has_pr = true
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
+                    }
                     if mek_block_kind_from_u16(kraw).is_none() { return .Err("bad wb kind") }
-                    let bflags: u16 = save.SaveReader.get_optional_u16(ir, 6u16) ?? 0u16
-                    let payload: u32 = save.SaveReader.get_optional_u32(ir, 7u16) ?? MEK_WORLD_PAYLOAD_NONE
                     let .Some((_, dense)) = world_pool.WorldPool.insert(mut tmp.world_pool, world_pool.DimPos.new(di, xi, yi, zi), kraw, bflags) else {
                         return .Err("duplicate world block")
                     }
                     world_pool.SidePortTable.on_insert(mut tmp.ports)
                     tmp.world_payload.push(payload)
                     let du: u64 = dense.to_u64()
-                    if save.SaveReader.get_optional_bytes(ir, 8u16) is .Some(mb) {
-                        let .Some(arr) = msn_copy_6(mb) else { return .Err("bad port modes") }
-                        tmp.ports.modes[du] = arr
-                    }
-                    if save.SaveReader.get_optional_bytes(ir, 9u16) is .Some(kb) {
-                        let .Some(arr) = msn_copy_6(kb) else { return .Err("bad port masks") }
-                        tmp.ports.kind_masks[du] = arr
-                    }
-                    if save.SaveReader.get_optional_bytes(ir, 10u16) is .Some(cb) {
-                        let .Some(arr) = msn_copy_6(cb) else { return .Err("bad port channels") }
-                        tmp.ports.channels[du] = arr
-                    }
-                    if save.SaveReader.get_optional_bytes(ir, 11u16) is .Some(wb) {
-                        let .Some(arr) = msn_copy_6(wb) else { return .Err("bad port wrench") }
-                        tmp.ports.wrench_disabled[du] = arr
-                    }
-                    if save.SaveReader.get_optional_bytes(ir, 12u16) is .Some(rb) {
-                        let .Some(arr) = msn_copy_6(rb) else { return .Err("bad port rs") }
-                        tmp.ports.redstone_modes[du] = arr
-                    }
+                    if has_pm { tmp.ports.modes[du] = p_modes }
+                    if has_pk { tmp.ports.kind_masks[du] = p_masks }
+                    if has_pc { tmp.ports.channels[du] = p_chans }
+                    if has_pw { tmp.ports.wrench_disabled[du] = p_wrench }
+                    if has_pr { tmp.ports.redstone_modes[du] = p_rs }
                 } else {
                     save.SaveReader.skip_field(mut wr, ef)
                 }
             }
         } else if f.tag == MSN_TLV_TANK_RESERVES {
             let .Some(tr) = save.SaveReader.read_nested(r, f) else { return .Err("bad tank reserves") }
-            while !save.SaveReader.is_eof(tr) {
-                let .Some(ef) = save.SaveReader.next_field(mut tr) else { return .Err("bad tank reserve item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut tr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.mb_tank_reserves.len() >= max_list { return .Err("too many tank reserves") }
                     let .Some(ir) = save.SaveReader.read_nested(tr, ef) else { return .Err("bad tank reserve rec") }
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 1u16) ?? 0i64) else { return .Err("bad tr dim") }
-                    let mc: u64 = save.SaveReader.get_optional_u64(ir, 2u16) ?? 0u64
-                    let ck: u8 = save.SaveReader.get_optional_u8(ir, 3u16) ?? 0u8
-                    let cid: u16 = save.SaveReader.get_optional_u16(ir, 4u16) ?? 0u16
-                    let amt: i64 = save.SaveReader.get_optional_i64(ir, 5u16) ?? 0i64
-                    if amt >= 0i64 {
-                        tmp.mb_tank_reserves.push(MekTankReserve { dim: di, min_corner: mc, content_kind: ck, content_id: cid, amount: amt })
+                    let di: i32 = 0i32
+                    let mc: u64 = 0u64
+                    let ck: u8 = 0u8
+                    let cid: u16 = 0u16
+                    let amt: i64 = 0i64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tr dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad tr dim") }
+                            di = cv
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad tr corner") }
+                            mc = v
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad tr kind") }
+                            ck = v
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_u16(ir, rf) else { return .Err("bad tr id") }
+                            cid = v
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tr amount") }
+                            amt = v
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
                     }
+                    if amt < 0i64 { return .Err("negative tank reserve") }
+                    if !msn_track_pos(mut seen_tank_res, msn_dim_u64_key(di, mc)) {
+                        return .Err("duplicate tank reserve")
+                    }
+                    tmp.mb_tank_reserves.push(MekTankReserve { dim: di, min_corner: mc, content_kind: ck, content_id: cid, amount: amt })
                 } else {
                     save.SaveReader.skip_field(mut tr, ef)
                 }
             }
         } else if f.tag == MSN_TLV_MATRIX_RESERVES {
             let .Some(mr) = save.SaveReader.read_nested(r, f) else { return .Err("bad matrix reserves") }
-            while !save.SaveReader.is_eof(mr) {
-                let .Some(ef) = save.SaveReader.next_field(mut mr) else { return .Err("bad matrix reserve item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut mr) else { break }
                 if ef.tag == 1u16 {
+                    if tmp.mb_matrix_reserves.len() >= max_list { return .Err("too many matrix reserves") }
                     let .Some(ir) = save.SaveReader.read_nested(mr, ef) else { return .Err("bad matrix reserve rec") }
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 1u16) ?? 0i64) else { return .Err("bad mr dim") }
-                    let mc: u64 = save.SaveReader.get_optional_u64(ir, 2u16) ?? 0u64
-                    let en: i64 = save.SaveReader.get_optional_i64(ir, 3u16) ?? 0i64
-                    if en >= 0i64 {
-                        tmp.mb_matrix_reserves.push(MekMatrixReserve { dim: di, min_corner: mc, energy: en })
+                    let di: i32 = 0i32
+                    let mc: u64 = 0u64
+                    let en: i64 = 0i64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad mr dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad mr dim") }
+                            di = cv
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad mr corner") }
+                            mc = v
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad mr energy") }
+                            en = v
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
                     }
+                    if en < 0i64 { return .Err("negative matrix reserve") }
+                    if !msn_track_pos(mut seen_mat_res, msn_dim_u64_key(di, mc)) {
+                        return .Err("duplicate matrix reserve")
+                    }
+                    tmp.mb_matrix_reserves.push(MekMatrixReserve { dim: di, min_corner: mc, energy: en })
                 } else {
                     save.SaveReader.skip_field(mut mr, ef)
                 }
             }
         } else if f.tag == MSN_TLV_STANDALONE_TANKS {
             let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad standalone tanks") }
-            while !save.SaveReader.is_eof(sr) {
-                let .Some(ef) = save.SaveReader.next_field(mut sr) else { return .Err("bad standalone tank item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
                 if ef.tag == 1u16 {
-                    if tmp.standalone_tanks.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() { return .Err("too many standalone tanks") }
+                    if tmp.standalone_tanks.len() >= max_list { return .Err("too many standalone tanks") }
                     let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad standalone tank rec") }
-                    let is_chem: bool = save.SaveReader.get_optional_bool(ir, 1u16) ?? false
-                    let tier: u8 = save.SaveReader.get_optional_u8(ir, 2u16) ?? 0u8
+                    let is_chem: bool = false
+                    let tier: u8 = 0u8
+                    let ckey: u64 = 0u64
+                    let amt: i64 = 0i64
+                    let has_cap: bool = false
+                    let cap_in: i64 = 0i64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad standalone tank kind") }
+                            is_chem = v
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad standalone tank tier") }
+                            tier = v
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad standalone tank key") }
+                            ckey = v
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad standalone tank amount") }
+                            amt = v
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad standalone tank amount") }
+                            cap_in = v
+                            has_cap = true
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
+                    }
                     if tier > 4u8 { return .Err("bad standalone tank tier") }
-                    let ckey: u64 = save.SaveReader.get_optional_u64(ir, 3u16) ?? 0u64
-                    let amt: i64 = save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64
-                    let cap: i64 = save.SaveReader.get_optional_i64(ir, 5u16) ?? 0i64
-                    if amt < 0i64 || cap < 0i64 { return .Err("bad standalone tank amount") }
+                    let raw_cap: i64 = if has_cap { cap_in } else { 0i64 }
+                    if amt < 0i64 || raw_cap < 0i64 { return .Err("bad standalone tank amount") }
+                    let max_cap: i64 = mmh_standalone_tank_cap(is_chem, tier)
+                    let cap: i64 = if raw_cap > max_cap { max_cap } else { raw_cap }
+                    let clamped_amt: i64 = if amt > cap { cap } else { amt }
+                    if clamped_amt > 0i64 && ckey == 0u64 { return .Err("bad standalone tank key") }
                     tmp.standalone_tanks.push(MekStandaloneTank {
                         is_chemical: is_chem,
                         tier: tier,
-                        content_key: if amt == 0i64 { 0u64 } else { ckey },
-                        amount_mb: if amt > cap { cap } else { amt },
+                        content_key: if clamped_amt == 0i64 { 0u64 } else { ckey },
+                        amount_mb: clamped_amt,
                         capacity_mb: cap,
                     })
                 } else {
@@ -3118,10 +3965,10 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_SORTERS {
             let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad sorters") }
-            while !save.SaveReader.is_eof(sr) {
-                let .Some(ef) = save.SaveReader.next_field(mut sr) else { return .Err("bad sorter item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
                 if ef.tag == 1u16 {
-                    if tmp.sorters.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() { return .Err("too many sorters") }
+                    if tmp.sorters.len() >= max_list { return .Err("too many sorters") }
                     let .Some(b) = save.SaveReader.read_bytes(sr, ef) else { return .Err("bad sorter bytes") }
                     let .Some(dec) = LogisticalSorterState.decode_mtlv(b) else { return .Err("corrupt sorter") }
                     tmp.sorters.push(move dec)
@@ -3131,38 +3978,73 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_ENTANGLE_NODES {
             let .Some(er) = save.SaveReader.read_nested(r, f) else { return .Err("bad entangle nodes") }
-            while !save.SaveReader.is_eof(er) {
-                let .Some(ef) = save.SaveReader.next_field(mut er) else { return .Err("bad entangle node item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut er) else { break }
                 if ef.tag == 1u16 {
-                    if tmp.entangle_nodes.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() { return .Err("too many entangle nodes") }
+                    if tmp.entangle_nodes.len() >= max_list { return .Err("too many entangle nodes") }
                     let .Some(ir) = save.SaveReader.read_nested(er, ef) else { return .Err("bad entangle node rec") }
                     let node: EntangloporterNode = EntangloporterNode.new()
-                    node.has_freq = save.SaveReader.get_optional_bool(ir, 1u16) ?? false
-                    node.freq = TeleporterFreqKey {
-                        name_hash: save.SaveReader.get_optional_u64(ir, 2u16) ?? 0u64,
-                        owner_hi: save.SaveReader.get_optional_u64(ir, 3u16) ?? 0u64,
-                        owner_lo: save.SaveReader.get_optional_u64(ir, 4u16) ?? 0u64,
-                        is_public: save.SaveReader.get_optional_bool(ir, 5u16) ?? true,
-                    }
-                    if save.SaveReader.get_optional_bytes(ir, 6u16) is .Some(fmb) {
-                        if fmb.len() != 30u64 { return .Err("bad entangle face modes") }
-                        let dm: u64 = 0u64
-                        while dm < 5u64 {
-                            let fc: u64 = 0u64
-                            while fc < 6u64 {
-                                node.face_modes[dm][fc] = fmb[dm * 6u64 + fc]
-                                fc += 1u64
+                    let nh: u64 = 0u64
+                    let oh: u64 = 0u64
+                    let ol: u64 = 0u64
+                    let ip: bool = false
+                    let ae: u8 = 0u8
+                    let rs: u8 = world_pool.REDSTONE_IGNORE
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad entangle freq") }
+                            node.has_freq = v
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad entangle freq") }
+                            nh = v
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad entangle freq") }
+                            oh = v
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad entangle freq") }
+                            ol = v
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad entangle freq") }
+                            ip = v
+                        } else if rf.tag == 6u16 {
+                            let .Some(fmb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad entangle face modes") }
+                            if fmb.len() != 30u64 { return .Err("bad entangle face modes") }
+                            let dm: u64 = 0u64
+                            while dm < 5u64 {
+                                let fc: u64 = 0u64
+                                while fc < 6u64 {
+                                    let mv: u8 = fmb[dm * 6u64 + fc]
+                                    if mv >= kit_vanilla.SIDE_MODE_COUNT { return .Err("bad entangle face modes") }
+                                    node.face_modes[dm][fc] = mv
+                                    fc += 1u64
+                                }
+                                dm += 1u64
                             }
-                            dm += 1u64
+                        } else if rf.tag == 7u16 {
+                            let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad entangle auto eject") }
+                            if (v & (~0x1Fu8)) != 0u8 { return .Err("bad entangle auto eject") }
+                            ae = v
+                        } else if rf.tag == 8u16 {
+                            let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad entangle rs") }
+                            if v > world_pool.REDSTONE_NEVER { return .Err("bad entangle rs") }
+                            rs = v
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
                         }
                     }
-                    let ae: u8 = save.SaveReader.get_optional_u8(ir, 7u16) ?? 0u8
+                    node.freq = TeleporterFreqKey.canonical(TeleporterFreqKey {
+                        name_hash: nh,
+                        owner_hi: oh,
+                        owner_lo: ol,
+                        is_public: ip,
+                    })
                     let dm2: u64 = 0u64
                     while dm2 < 5u64 {
                         node.auto_eject[dm2] = (ae & (1u8 << dm2.to_u8())) != 0u8
                         dm2 += 1u64
                     }
-                    node.redstone_mode = save.SaveReader.get_optional_u8(ir, 8u16) ?? world_pool.REDSTONE_IGNORE
+                    node.redstone_mode = rs
                     tmp.entangle_nodes.push(move node)
                 } else {
                     save.SaveReader.skip_field(mut er, ef)
@@ -3174,19 +4056,73 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             tmp.entangle_net = move dec
         } else if f.tag == MSN_TLV_CHARGEPADS {
             let .Some(cr) = save.SaveReader.read_nested(r, f) else { return .Err("bad chargepads") }
-            while !save.SaveReader.is_eof(cr) {
-                let .Some(ef) = save.SaveReader.next_field(mut cr) else { return .Err("bad chargepad item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut cr) else { break }
                 if ef.tag == 1u16 {
-                    if tmp.chargepads.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() { return .Err("too many chargepads") }
+                    if tmp.chargepads.len() >= max_list { return .Err("too many chargepads") }
                     let .Some(ir) = save.SaveReader.read_nested(cr, ef) else { return .Err("bad chargepad rec") }
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 1u16) ?? 0i64) else { return .Err("bad cp dim") }
-                    let .Some(xi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 2u16) ?? 0i64) else { return .Err("bad cp x") }
-                    let .Some(yi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 3u16) ?? 0i64) else { return .Err("bad cp y") }
-                    let .Some(zi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64) else { return .Err("bad cp z") }
-                    let en: i64 = save.SaveReader.get_optional_i64(ir, 5u16) ?? 0i64
-                    let cap: i64 = save.SaveReader.get_optional_i64(ir, 6u16) ?? CHARGEPAD_ENERGY_CAP
-                    let rate: i64 = save.SaveReader.get_optional_i64(ir, 7u16) ?? CHARGEPAD_CHARGE_RATE
-                    if en < 0i64 || cap < 0i64 || rate < 0i64 { return .Err("bad cp energy") }
+                    let di: i32 = 0i32
+                    let xi: i32 = 0i32
+                    let yi: i32 = 0i32
+                    let zi: i32 = 0i32
+                    let en: i64 = 0i64
+                    let has_cap: bool = false
+                    let cap_in: i64 = 0i64
+                    let has_rate: bool = false
+                    let rate_in: i64 = 0i64
+                    let active: bool = false
+                    let has_robit: bool = false
+                    let docked: u64 = 0u64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cp dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cp dim") }
+                            di = cv
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cp x") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cp x") }
+                            xi = cv
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cp y") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cp y") }
+                            yi = cv
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cp z") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cp z") }
+                            zi = cv
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cp energy") }
+                            en = v
+                        } else if rf.tag == 6u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cp energy") }
+                            cap_in = v
+                            has_cap = true
+                        } else if rf.tag == 7u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cp energy") }
+                            rate_in = v
+                            has_rate = true
+                        } else if rf.tag == 8u16 {
+                            let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad cp active") }
+                            active = v
+                        } else if rf.tag == 9u16 {
+                            let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad cp robit") }
+                            has_robit = v
+                        } else if rf.tag == 10u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad cp docked") }
+                            docked = v
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
+                    }
+                    let raw_cap: i64 = if has_cap { cap_in } else { CHARGEPAD_ENERGY_CAP }
+                    let raw_rate: i64 = if has_rate { rate_in } else { CHARGEPAD_CHARGE_RATE }
+                    if en < 0i64 || raw_cap < 0i64 || raw_rate < 0i64 { return .Err("bad cp energy") }
+                    let cap: i64 = if raw_cap > CHARGEPAD_ENERGY_CAP { CHARGEPAD_ENERGY_CAP } else { raw_cap }
+                    let rate: i64 = if raw_rate > CHARGEPAD_CHARGE_RATE { CHARGEPAD_CHARGE_RATE } else { raw_rate }
+                    if !msn_track_pos(mut seen_cp, world_pool.DimPos.new(di, xi, yi, zi)) {
+                        return .Err("duplicate chargepad pos")
+                    }
                     tmp.chargepads.push(ChargepadState {
                         dim: di,
                         x: xi,
@@ -3195,9 +4131,9 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
                         energy: if en > cap { cap } else { en },
                         energy_cap: cap,
                         charge_rate: rate,
-                        active: save.SaveReader.get_optional_bool(ir, 8u16) ?? false,
-                        has_robit: save.SaveReader.get_optional_bool(ir, 9u16) ?? false,
-                        docked_entity_bits: save.SaveReader.get_optional_u64(ir, 10u16) ?? 0u64,
+                        active: active,
+                        has_robit: has_robit,
+                        docked_entity_bits: docked,
                     })
                 } else {
                     save.SaveReader.skip_field(mut cr, ef)
@@ -3205,19 +4141,60 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_TP_BLOCKS {
             let .Some(tr) = save.SaveReader.read_nested(r, f) else { return .Err("bad tp blocks") }
-            while !save.SaveReader.is_eof(tr) {
-                let .Some(ef) = save.SaveReader.next_field(mut tr) else { return .Err("bad tp block item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut tr) else { break }
                 if ef.tag == 1u16 {
-                    if tmp.tp_blocks.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() { return .Err("too many tp blocks") }
+                    if tmp.tp_blocks.len() >= max_list { return .Err("too many tp blocks") }
                     let .Some(ir) = save.SaveReader.read_nested(tr, ef) else { return .Err("bad tp block rec") }
-                    let pid: u64 = save.SaveReader.get_optional_u64(ir, 1u16) ?? 0u64
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 2u16) ?? 0i64) else { return .Err("bad tp dim") }
-                    let .Some(xi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 3u16) ?? 0i64) else { return .Err("bad tp x") }
-                    let .Some(yi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64) else { return .Err("bad tp y") }
-                    let .Some(zi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 5u16) ?? 0i64) else { return .Err("bad tp z") }
-                    let en: i64 = save.SaveReader.get_optional_i64(ir, 6u16) ?? 0i64
-                    let cap: i64 = save.SaveReader.get_optional_i64(ir, 7u16) ?? 0i64
-                    if en < 0i64 || cap < 0i64 { return .Err("bad tp energy") }
+                    let pid: u64 = 0u64
+                    let di: i32 = 0i32
+                    let xi: i32 = 0i32
+                    let yi: i32 = 0i32
+                    let zi: i32 = 0i32
+                    let en: i64 = 0i64
+                    let has_cap: bool = false
+                    let cap_in: i64 = 0i64
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("invalid tp pad_id") }
+                            pid = v
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tp dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad tp dim") }
+                            di = cv
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tp x") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad tp x") }
+                            xi = cv
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tp y") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad tp y") }
+                            yi = cv
+                        } else if rf.tag == 5u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tp z") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad tp z") }
+                            zi = cv
+                        } else if rf.tag == 6u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tp energy") }
+                            en = v
+                        } else if rf.tag == 7u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tp energy") }
+                            cap_in = v
+                            has_cap = true
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
+                    }
+                    if pid == 0u64 { return .Err("invalid tp pad_id") }
+                    if seen_tp_ids.contains(pid) { return .Err("duplicate tp pad_id") }
+                    let raw_cap: i64 = if has_cap { cap_in } else { 0i64 }
+                    if en < 0i64 || raw_cap < 0i64 { return .Err("bad tp energy") }
+                    let cap: i64 = if raw_cap > MMH_TP_BLOCK_ENERGY_CAP { MMH_TP_BLOCK_ENERGY_CAP } else { raw_cap }
+                    if !msn_track_pos(mut seen_tp_pos, world_pool.DimPos.new(di, xi, yi, zi)) {
+                        return .Err("duplicate tp block pos")
+                    }
+                    let _: bool = seen_tp_ids.insert(pid)
                     tmp.tp_blocks.push(MekTeleporterBlock {
                         pad_id: pid,
                         dim: di,
@@ -3233,7 +4210,7 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_NEXT_TP_PAD_ID {
             let .Some(v) = save.SaveReader.read_u64(r, f) else { return .Err("bad next_tp_pad_id") }
-            if v == 0u64 { return .Err("invalid next_tp_pad_id") }
+            if v == 0u64 || v == std.u64.MAX { return .Err("invalid next_tp_pad_id") }
             tmp.next_tp_pad_id = v
         } else if f.tag == MSN_TLV_TP_FREQ_BOOK {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad tp freq book") }
@@ -3241,37 +4218,101 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             tmp.tp_freq_book = move dec
         } else if f.tag == MSN_TLV_PORTABLE_TP {
             let .Some(pr) = save.SaveReader.read_nested(r, f) else { return .Err("bad portable tp") }
-            let en: i64 = save.SaveReader.get_optional_i64(pr, 1u16) ?? 0i64
-            let cap: i64 = save.SaveReader.get_optional_i64(pr, 2u16) ?? PORTABLE_TELEPORTER_CAP
-            if en < 0i64 || cap < 0i64 { return .Err("bad portable tp energy") }
+            let en: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let nh: u64 = 0u64
+            let oh: u64 = 0u64
+            let ol: u64 = 0u64
+            let ip: bool = false
+            let owner_hi: u64 = 0u64
+            let owner_lo: u64 = 0u64
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut pr) else { break }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_i64(pr, rf) else { return .Err("bad portable tp energy") }
+                    en = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(pr, rf) else { return .Err("bad portable tp energy") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_u64(pr, rf) else { return .Err("bad portable tp freq") }
+                    nh = v
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_u64(pr, rf) else { return .Err("bad portable tp freq") }
+                    oh = v
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u64(pr, rf) else { return .Err("bad portable tp freq") }
+                    ol = v
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_bool(pr, rf) else { return .Err("bad portable tp freq") }
+                    ip = v
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_u64(pr, rf) else { return .Err("bad portable tp owner") }
+                    owner_hi = v
+                } else if rf.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_u64(pr, rf) else { return .Err("bad portable tp owner") }
+                    owner_lo = v
+                } else {
+                    save.SaveReader.skip_field(mut pr, rf)
+                }
+            }
+            let raw_cap: i64 = if has_cap { cap_in } else { PORTABLE_TELEPORTER_CAP }
+            if en < 0i64 || raw_cap < 0i64 { return .Err("bad portable tp energy") }
+            let cap: i64 = if raw_cap > PORTABLE_TELEPORTER_CAP { PORTABLE_TELEPORTER_CAP } else { raw_cap }
             tmp.portable_teleporter = PortableTeleporter {
                 energy: if en > cap { cap } else { en },
                 energy_cap: cap,
-                freq: TeleporterFreqKey {
-                    name_hash: save.SaveReader.get_optional_u64(pr, 3u16) ?? 0u64,
-                    owner_hi: save.SaveReader.get_optional_u64(pr, 4u16) ?? 0u64,
-                    owner_lo: save.SaveReader.get_optional_u64(pr, 5u16) ?? 0u64,
-                    is_public: save.SaveReader.get_optional_bool(pr, 6u16) ?? true,
-                },
-                owner_hi: save.SaveReader.get_optional_u64(pr, 7u16) ?? 0u64,
-                owner_lo: save.SaveReader.get_optional_u64(pr, 8u16) ?? 0u64,
+                freq: TeleporterFreqKey.canonical(TeleporterFreqKey {
+                    name_hash: nh,
+                    owner_hi: oh,
+                    owner_lo: ol,
+                    is_public: ip,
+                }),
+                owner_hi: owner_hi,
+                owner_lo: owner_lo,
             }
         } else if f.tag == MSN_TLV_CARDBOARD_BOXES {
             let .Some(br) = save.SaveReader.read_nested(r, f) else { return .Err("bad cardboard boxes") }
-            while !save.SaveReader.is_eof(br) {
-                let .Some(ef) = save.SaveReader.next_field(mut br) else { return .Err("bad cardboard box item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut br) else { break }
                 if ef.tag == 1u16 {
-                    if tmp.cardboard_boxes.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() { return .Err("too many cardboard boxes") }
+                    if tmp.cardboard_boxes.len() >= max_list { return .Err("too many cardboard boxes") }
                     let .Some(ir) = save.SaveReader.read_nested(br, ef) else { return .Err("bad cardboard box rec") }
-                    let .Some(di) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 1u16) ?? 0i64) else { return .Err("bad cb dim") }
-                    let .Some(xi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 2u16) ?? 0i64) else { return .Err("bad cb x") }
-                    let .Some(yi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 3u16) ?? 0i64) else { return .Err("bad cb y") }
-                    let .Some(zi) = msn_i64_to_i32_checked(save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64) else { return .Err("bad cb z") }
-                    let payload_vec: Vec<u8> = if save.SaveReader.get_optional_bytes(ir, 5u16) is .Some(pb) {
-                        if pb.len() > MSN_SAVE_SUB_MAX_BYTES.to_u64() { return .Err("cardboard box too large") }
-                        msn_copy_vec(pb)
-                    } else {
-                        Vec.new<u8>()
+                    let di: i32 = 0i32
+                    let xi: i32 = 0i32
+                    let yi: i32 = 0i32
+                    let zi: i32 = 0i32
+                    let payload_vec: Vec<u8> = Vec.new<u8>()
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cb dim") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cb dim") }
+                            di = cv
+                        } else if rf.tag == 2u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cb x") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cb x") }
+                            xi = cv
+                        } else if rf.tag == 3u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cb y") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cb y") }
+                            yi = cv
+                        } else if rf.tag == 4u16 {
+                            let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad cb z") }
+                            let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad cb z") }
+                            zi = cv
+                        } else if rf.tag == 5u16 {
+                            let .Some(pb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad cb payload") }
+                            if pb.len() > MSN_SAVE_SUB_MAX_BYTES.to_u64() { return .Err("cardboard box too large") }
+                            payload_vec = msn_copy_vec(pb)
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
+                    }
+                    if !msn_track_pos(mut seen_cb, world_pool.DimPos.new(di, xi, yi, zi)) {
+                        return .Err("duplicate cardboard box pos")
                     }
                     tmp.cardboard_boxes.push(MekCardboardEntry {
                         dim: di,
@@ -3286,31 +4327,54 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_ROBIT_AUX {
             let .Some(rr) = save.SaveReader.read_nested(r, f) else { return .Err("bad robit aux") }
-            while !save.SaveReader.is_eof(rr) {
-                let .Some(ef) = save.SaveReader.next_field(mut rr) else { return .Err("bad robit aux item") }
+            loop {
+                let .Some(ef) = save.SaveReader.next_field(mut rr) else { break }
                 if ef.tag == 1u16 {
-                    if tmp.robit_aux.len() >= MEK_SAVE_MAX_LIST_LEN.to_u64() { return .Err("too many robit aux") }
+                    if tmp.robit_aux.len() >= max_list { return .Err("too many robit aux") }
                     let .Some(ir) = save.SaveReader.read_nested(rr, ef) else { return .Err("bad robit aux rec") }
-                    let .Some(ab) = save.SaveReader.get_optional_bytes(ir, 1u16) else { return .Err("missing robit aux core") }
-                    let .Some(aux) = RobitAuxState.decode_mtlv(ab) else { return .Err("corrupt robit aux") }
-                    if save.SaveReader.get_optional_bytes(ir, 2u16) is .Some(sb) {
-                        if !msn_apply_robit_aux_slots(mut aux, sb) { return .Err("bad robit aux slots") }
+                    let has_aux: bool = false
+                    let aux_val: RobitAuxState = RobitAuxState.new(0i32)
+                    let has_slots: bool = false
+                    let slots_vec: Vec<u8> = Vec.new<u8>()
+                    loop {
+                        let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                        if rf.tag == 1u16 {
+                            let .Some(ab) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad robit aux core") }
+                            let .Some(aux) = RobitAuxState.decode_mtlv(ab) else { return .Err("corrupt robit aux") }
+                            aux_val = move aux
+                            has_aux = true
+                        } else if rf.tag == 2u16 {
+                            let .Some(sb) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad robit aux slots") }
+                            if sb.len() != MSN_ROBIT_AUX_SLOTS_BYTES { return .Err("bad robit aux slots") }
+                            slots_vec = msn_copy_vec(sb)
+                            has_slots = true
+                        } else {
+                            save.SaveReader.skip_field(mut ir, rf)
+                        }
                     }
-                    tmp.robit_aux.push(move aux)
+                    if !has_aux { return .Err("missing robit aux core") }
+                    if has_slots {
+                        if !msn_apply_robit_aux_slots(mut aux_val, slots_vec.view_of()) { return .Err("bad robit aux slots") }
+                    }
+                    tmp.robit_aux.push(move aux_val)
                 } else {
                     save.SaveReader.skip_field(mut rr, ef)
                 }
             }
         } else if f.tag == MSN_TLV_PLAYER_SUIT {
             let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad player suit") }
-            tmp.player_suit.equipped_mask = (save.SaveReader.get_optional_u8(sr, 1u16) ?? 0u8) & 0x0Fu8
-            let pi: u64 = 0u64
-            while pi < 4u64 {
-                if save.SaveReader.get_optional_bytes(sr, (2u64 + pi).to_u16()) is .Some(pb) {
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut sr) else { break }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u8(sr, rf) else { return .Err("bad player suit") }
+                    tmp.player_suit.equipped_mask = v & 0x0Fu8
+                } else if rf.tag >= 2u16 && rf.tag <= 5u16 {
+                    let .Some(pb) = save.SaveReader.read_bytes(sr, rf) else { return .Err("bad suit piece") }
                     let .Some(piece) = MekaSuitPiece.decode_mtlv(pb) else { return .Err("corrupt suit piece") }
-                    tmp.player_suit.pieces[pi] = move piece
+                    tmp.player_suit.pieces[(rf.tag - 2u16).to_u64()] = move piece
+                } else {
+                    save.SaveReader.skip_field(mut sr, rf)
                 }
-                pi += 1u64
             }
         } else if f.tag == MSN_TLV_PLAYER_TOOL {
             let .Some(b) = save.SaveReader.read_bytes(r, f) else { return .Err("bad player tool") }
@@ -3318,10 +4382,30 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             tmp.player_tool = move dec
         } else if f.tag == MSN_TLV_PLAYER_CONFIGURATOR {
             let .Some(cr) = save.SaveReader.read_nested(r, f) else { return .Err("bad player configurator") }
-            let .Some(mode) = ConfiguratorMode.from_u8(save.SaveReader.get_optional_u8(cr, 1u16) ?? 0u8) else { return .Err("bad configurator mode") }
-            let en: i64 = save.SaveReader.get_optional_i64(cr, 2u16) ?? 0i64
-            let cap: i64 = save.SaveReader.get_optional_i64(cr, 3u16) ?? CONFIGURATOR_ENERGY_CAP
-            if en < 0i64 || cap < 0i64 { return .Err("bad configurator energy") }
+            let mode_raw: u8 = 0u8
+            let en: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut cr) else { break }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u8(cr, rf) else { return .Err("bad configurator mode") }
+                    mode_raw = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(cr, rf) else { return .Err("bad configurator energy") }
+                    en = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(cr, rf) else { return .Err("bad configurator energy") }
+                    cap_in = v
+                    has_cap = true
+                } else {
+                    save.SaveReader.skip_field(mut cr, rf)
+                }
+            }
+            let .Some(mode) = ConfiguratorMode.from_u8(mode_raw) else { return .Err("bad configurator mode") }
+            let raw_cap: i64 = if has_cap { cap_in } else { CONFIGURATOR_ENERGY_CAP }
+            if en < 0i64 || raw_cap < 0i64 { return .Err("bad configurator energy") }
+            let cap: i64 = if raw_cap > CONFIGURATOR_ENERGY_CAP { CONFIGURATOR_ENERGY_CAP } else { raw_cap }
             tmp.player_configurator = ConfiguratorState {
                 mode: mode,
                 energy: if en > cap { cap } else { en },
@@ -3329,15 +4413,40 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
             }
         } else if f.tag == MSN_TLV_PLAYER_DROPPER {
             let .Some(dr) = save.SaveReader.read_nested(r, f) else { return .Err("bad player dropper") }
-            let .Some(dk) = msn_dropper_kind_from_u8(save.SaveReader.get_optional_u8(dr, 1u16) ?? 0u8) else { return .Err("bad dropper kind") }
-            let key: u64 = save.SaveReader.get_optional_u64(dr, 2u16) ?? 0u64
-            let amt: i64 = save.SaveReader.get_optional_i64(dr, 3u16) ?? 0i64
-            let cap: i64 = save.SaveReader.get_optional_i64(dr, 4u16) ?? GAUGE_DROPPER_CAP_MB
-            if amt < 0i64 || cap < 0i64 { return .Err("bad dropper amount") }
+            let dk_raw: u8 = 0u8
+            let key: u64 = 0u64
+            let amt: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut dr) else { break }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u8(dr, rf) else { return .Err("bad dropper kind") }
+                    dk_raw = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_u64(dr, rf) else { return .Err("bad dropper key") }
+                    key = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(dr, rf) else { return .Err("bad dropper amount") }
+                    amt = v
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(dr, rf) else { return .Err("bad dropper amount") }
+                    cap_in = v
+                    has_cap = true
+                } else {
+                    save.SaveReader.skip_field(mut dr, rf)
+                }
+            }
+            let .Some(dk) = msn_dropper_kind_from_u8(dk_raw) else { return .Err("bad dropper kind") }
+            let raw_cap: i64 = if has_cap { cap_in } else { GAUGE_DROPPER_CAP_MB }
+            if amt < 0i64 || raw_cap < 0i64 { return .Err("bad dropper amount") }
+            let cap: i64 = if raw_cap > GAUGE_DROPPER_CAP_MB { GAUGE_DROPPER_CAP_MB } else { raw_cap }
+            let clamped_amt: i64 = if amt > cap { cap } else { amt }
+            if clamped_amt > 0i64 && (dk == .Empty || key == 0u64) { return .Err("bad dropper content") }
             tmp.player_dropper = GaugeDropperState {
-                content_kind: dk,
-                key: key,
-                amount_mb: if amt > cap { cap } else { amt },
+                content_kind: if clamped_amt == 0i64 { .Empty } else { dk },
+                key: if clamped_amt == 0i64 { 0u64 } else { key },
+                amount_mb: clamped_amt,
                 capacity_mb: cap,
             }
         } else {
@@ -3353,6 +4462,12 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
     tmp.env.is_day = (flags & MSN_SF_ENV_DAY) != 0u8
     tmp.env.sky_visible = (flags & MSN_SF_ENV_SKY) != 0u8
 
+    if has_dims && dims.len() != tmp.machines.dim.len() {
+        return .Err("machine dims length mismatch")
+    }
+    if has_mach_rs && mach_rs.len() != tmp.machines.redstone_mode.len() {
+        return .Err("machine rs length mismatch")
+    }
     let di_i: u64 = 0u64
     while di_i < dims.len() && di_i < tmp.machines.dim.len() {
         tmp.machines.dim[di_i] = dims[di_i]
@@ -3364,7 +4479,70 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
         ri_i += 1u64
     }
 
-    msn_relink_handles(mut tmp)
+    let seen_mach_pos: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let mi_i: u64 = 0u64
+    let mn: u64 = tmp.machines.kind.len()
+    while mi_i < mn {
+        let mp: world_pool.DimPos = world_pool.DimPos.new(
+            tmp.machines.dim[mi_i],
+            tmp.machines.pos_x[mi_i],
+            tmp.machines.pos_y[mi_i],
+            tmp.machines.pos_z[mi_i],
+        )
+        if !msn_track_pos(mut seen_mach_pos, mp) {
+            return .Err("duplicate machine pos")
+        }
+        mi_i += 1u64
+    }
+
+    match msn_validate_qio_unique(tmp.qio, tmp.qio_arrays.view_of()) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(error),
+    }
+
+    match msn_relink_handles(mut tmp) {
+        .Ok { .. } => {},
+        .Err { error } => return .Err(error),
+    }
+
+    let max_pad_id: u64 = 0u64
+    let tpi: u64 = 0u64
+    while tpi < tmp.tp_blocks.len() {
+        if tmp.tp_blocks[tpi].pad_id > max_pad_id {
+            max_pad_id = tmp.tp_blocks[tpi].pad_id
+        }
+        tpi += 1u64
+    }
+    let rpi: u64 = 0u64
+    while rpi < tmp.teleporters.pads.len() {
+        let rpid: u64 = tmp.teleporters.pads[rpi].id
+        if rpid == 0u64 {
+            return .Err("invalid tp pad_id")
+        }
+        if rpid > max_pad_id {
+            max_pad_id = rpid
+        }
+        rpi += 1u64
+    }
+    let oob_tp: u64 = 0u64
+    let wpi: u64 = 0u64
+    while wpi < tmp.world_pool.dense_kind.len() && wpi < tmp.world_payload.len() {
+        if tmp.world_payload[wpi] == MEK_WORLD_PAYLOAD_NONE
+            && mek_block_kind_from_u16(tmp.world_pool.dense_kind[wpi]) == .Some(.Teleporter)
+        {
+            oob_tp += 1u64
+        }
+        wpi += 1u64
+    }
+    if max_pad_id == std.u64.MAX
+        || tmp.next_tp_pad_id == 0u64
+        || tmp.next_tp_pad_id <= max_pad_id
+        || oob_tp >= std.u64.MAX
+        || tmp.next_tp_pad_id >= std.u64.MAX - oob_tp
+    {
+        return .Err("invalid next_tp_pad_id")
+    }
+
     mek_rebuild_mb_pool_and_roots(mut tmp)
 
     let digest: [u8; 32] = std.hash.blake3(raw)
@@ -3374,6 +4552,18 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
     tmp.recipes = move kept_recipes
     st = move tmp
     .Ok(move summary)
+}
+
+/// Atomically decodes a raw tagged `MTLV` v1 stream produced by `encode_mek_mtlv` into `st`
+/// via `save.SaveReader`. Unknown tags are skipped cleanly for forward compatibility.
+/// Leaves `st` untouched and returns `.Err(...)` on CRC mismatch, truncation, or bad data.
+pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary, str> {
+    let max_budget: u64 = MEK_SAVE_MAX_RAW_BYTES.to_u64()
+    if raw.len() > max_budget {
+        return .Err("blob too large")
+    }
+    let budget: u64 = max_budget - raw.len()
+    msn_decode_mek_mtlv(raw, mut st, mut budget)
 }
 
 /// Encodes `st` as an authenticated `save.WorldSaveEnvelope` wrapping `encode_mek_mtlv(st)`.
@@ -3398,5 +4588,17 @@ pub fn decode_mek_mtlv_envelope(raw: [u8], mut st: MekModState) -> Result<MekSav
     if env.schema_version == 0u32 || env.schema_version > MEK_MTLV_ENVELOPE_VERSION {
         return .Err("unsupported envelope version")
     }
-    decode_mek_mtlv(env.payload.view_of(), mut st)
+    let max_budget: u64 = MEK_SAVE_MAX_RAW_BYTES.to_u64()
+    let hdr_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(raw)
+    let outer_raw_len: u64 = match hdr_res {
+        .Ok { value } => value.raw_len.to_u64(),
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+    let payload: [u8] = env.payload.view_of()
+    if payload.len() > max_budget {
+        return .Err("blob too large")
+    }
+    let used: u64 = if outer_raw_len > payload.len() { outer_raw_len } else { payload.len() }
+    let budget: u64 = if used >= max_budget { 0u64 } else { max_budget - used }
+    msn_decode_mek_mtlv(payload, mut st, mut budget)
 }

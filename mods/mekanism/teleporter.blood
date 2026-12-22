@@ -93,9 +93,13 @@ pub fn TeleporterFreqKey.matches(a: TeleporterFreqKey, b: TeleporterFreqKey) -> 
     TeleporterFreqKey.canonical(a) == TeleporterFreqKey.canonical(b)
 }
 
+priv fn tp_uuid_is_valid(owner_hi: u64, owner_lo: u64) -> bool {
+    owner_hi != 0u64 || owner_lo != 0u64
+}
+
 /// Returns `true` when `(viewer_hi, viewer_lo)` may teleport using `key`.
 pub fn TeleporterFreqKey.can_access(key: TeleporterFreqKey, viewer_hi: u64, viewer_lo: u64) -> bool {
-    key.is_public || (key.owner_hi == viewer_hi && key.owner_lo == viewer_lo)
+    key.is_public || (tp_uuid_is_valid(key.owner_hi, key.owner_lo) && key.owner_hi == viewer_hi && key.owner_lo == viewer_lo)
 }
 
 /// Computes the overflow-safe teleport energy cost in FE.
@@ -468,7 +472,10 @@ pub fn TeleporterRegistry.decode_blob(
             fail save.SaveError.BadHeader
         }
         let is_public: bool = pub_b == 1u8
-        if is_public && (owner_hi != 0u64 || owner_lo != 0u64) {
+        if is_public && tp_uuid_is_valid(owner_hi, owner_lo) {
+            fail save.SaveError.BadHeader
+        }
+        if !is_public && !tp_uuid_is_valid(owner_hi, owner_lo) {
             fail save.SaveError.BadHeader
         }
         let fk: TeleporterFreqKey = TeleporterFreqKey {
@@ -802,6 +809,18 @@ priv fn tp_sample_world_cell(st: MekModState, dim: i32, x: i32, y: i32, z: i32) 
 }
 
 priv fn tp_check_oriented_frame(st: MekModState, dim: i32, ox: i32, oy: i32, oz: i32, along_x: bool) -> bool {
+    if prim.checked_add_i32(oy, 3i32).is_none() {
+        return false
+    }
+    if along_x {
+        if prim.checked_add_i32(ox, 3i32).is_none() {
+            return false
+        }
+    } else {
+        if prim.checked_add_i32(oz, 3i32).is_none() {
+            return false
+        }
+    }
     let cells: [u8; 16] = [0u8; 16]
     let y: u64 = 0u64
     while y < 4u64 {
@@ -823,10 +842,19 @@ pub fn scan_teleporter_frame_world(st: MekModState, dim: i32, x: i32, y: i32, z:
     if tp_sample_world_cell(st, dim, x, y, z) != TP_CELL_CORE {
         return false
     }
-    tp_check_oriented_frame(st, dim, x - 1i32, y, z, true)
-        || tp_check_oriented_frame(st, dim, x - 2i32, y, z, true)
-        || tp_check_oriented_frame(st, dim, x, y, z - 1i32, false)
-        || tp_check_oriented_frame(st, dim, x, y, z - 2i32, false)
+    if prim.checked_sub_i32(x, 1i32) is .Some(ox1) && tp_check_oriented_frame(st, dim, ox1, y, z, true) {
+        return true
+    }
+    if prim.checked_sub_i32(x, 2i32) is .Some(ox2) && tp_check_oriented_frame(st, dim, ox2, y, z, true) {
+        return true
+    }
+    if prim.checked_sub_i32(z, 1i32) is .Some(oz1) && tp_check_oriented_frame(st, dim, x, y, oz1, false) {
+        return true
+    }
+    if prim.checked_sub_i32(z, 2i32) is .Some(oz2) && tp_check_oriented_frame(st, dim, x, y, oz2, false) {
+        return true
+    }
+    false
 }
 
 /// Named frequency entry shared by Teleporter, Portable Teleporter, and Quantum Entangloporter UIs.
@@ -850,8 +878,20 @@ pub fn TeleporterFreqBook.new() -> TeleporterFreqBook {
 
 priv fn tp_clamp_name(name: str) -> str {
     let raw: [u8] = name.trim()
-    let n: u64 = if raw.len() > TP_FREQ_NAME_MAX_BYTES { TP_FREQ_NAME_MAX_BYTES } else { raw.len() }
+    let n: u64 = prim.utf8_clamp_boundary(raw, TP_FREQ_NAME_MAX_BYTES)
     std.text.from_utf8_lossy(raw[0u64..n])
+}
+
+priv fn tp_book_has_key(book: TeleporterFreqBook, key: TeleporterFreqKey) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = book.entries.len()
+    while i < n {
+        if book.entries[i].key == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Adds a named public or private frequency to `book`, returning its key or `.None` if blank/duplicate.
@@ -870,6 +910,9 @@ pub fn TeleporterFreqBook.add(
     let fk: TeleporterFreqKey = if is_public {
         TeleporterFreqKey.public(h)
     } else {
+        if !tp_uuid_is_valid(owner_hi, owner_lo) {
+            return .None
+        }
         TeleporterFreqKey.private(h, owner_hi, owner_lo)
     }
     let i: u64 = 0u64
@@ -969,6 +1012,9 @@ pub fn TeleporterFreqBook.decode_mtlv(raw: [u8]) -> Option<TeleporterFreqBook> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != TP_FREQ_BOOK_MTLV_VER {
+        return .None
+    }
     let book: TeleporterFreqBook = TeleporterFreqBook.new()
     let done: bool = false
     while !done {
@@ -976,22 +1022,71 @@ pub fn TeleporterFreqBook.decode_mtlv(raw: [u8]) -> Option<TeleporterFreqBook> {
             .None => done = true,
             .Some(field) => {
                 if field.tag == 1u16 {
-                    if save.SaveReader.read_nested(r, field) is .Some(nr) {
-                        let nh: u64 = save.SaveReader.get_optional_u64(nr, 1u16) ?? 0u64
-                        let ohi: u64 = save.SaveReader.get_optional_u64(nr, 2u16) ?? 0u64
-                        let olo: u64 = save.SaveReader.get_optional_u64(nr, 3u16) ?? 0u64
-                        let is_pub: bool = save.SaveReader.get_optional_bool(nr, 4u16) ?? true
-                        let nm: str = (save.SaveReader.get_optional_str(nr, 5u16) ?? "").clone()
-                        if nm.len() > 0u64 {
-                            let fk: TeleporterFreqKey = TeleporterFreqKey.canonical(TeleporterFreqKey {
-                                name_hash: nh
-                                owner_hi: ohi
-                                owner_lo: olo
-                                is_public: is_pub
-                            })
-                            book.entries.push(TeleporterFreqEntry { key: fk, name: move nm })
+                    let .Some(nr) = save.SaveReader.read_nested(r, field) else {
+                        return .None
+                    }
+                    let seen: u32 = 0u32
+                    let nh: u64 = 0u64
+                    let ohi: u64 = 0u64
+                    let olo: u64 = 0u64
+                    let is_pub: bool = false
+                    let nm: str = ""
+                    let ndone: bool = false
+                    while !ndone {
+                        match save.SaveReader.next_field(mut nr) {
+                            .None => ndone = true,
+                            .Some(nf) => {
+                                if nf.tag >= 1u16 && nf.tag <= 5u16 {
+                                    let bit: u32 = 1u32 << nf.tag.to_u32()
+                                    if (seen & bit) != 0u32 {
+                                        return .None
+                                    }
+                                    seen = seen | bit
+                                }
+                                if nf.tag == 1u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    nh = v
+                                } else if nf.tag == 2u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    ohi = v
+                                } else if nf.tag == 3u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    olo = v
+                                } else if nf.tag == 4u16 {
+                                    let .Some(v) = save.SaveReader.read_bool(nr, nf) else { return .None }
+                                    is_pub = v
+                                } else if nf.tag == 5u16 {
+                                    let .Some(v) = save.SaveReader.read_str(nr, nf) else { return .None }
+                                    nm = move v
+                                } else {
+                                    save.SaveReader.skip_field(mut nr, nf)
+                                }
+                            },
                         }
                     }
+                    if (seen & (1u32 << 4u32)) == 0u32 || (seen & (1u32 << 1u32)) == 0u32 {
+                        return .None
+                    }
+                    if is_pub && tp_uuid_is_valid(ohi, olo) {
+                        return .None
+                    }
+                    if !is_pub && !tp_uuid_is_valid(ohi, olo) {
+                        return .None
+                    }
+                    let clean: str = tp_clamp_name(nm)
+                    if clean.len() == 0u64 || nh != tp_hash_name(clean) {
+                        return .None
+                    }
+                    let fk: TeleporterFreqKey = TeleporterFreqKey {
+                        name_hash: nh
+                        owner_hi: ohi
+                        owner_lo: olo
+                        is_public: is_pub
+                    }
+                    if tp_book_has_key(book, fk) {
+                        return .None
+                    }
+                    book.entries.push(TeleporterFreqEntry { key: fk, name: move clean })
                 } else {
                     save.SaveReader.skip_field(mut r, field)
                 }
@@ -1116,7 +1211,7 @@ pub fn entangloporter_apply_face_to_world(
     let d: u8 = 0u8
     while d < 5u8 {
         let m: u8 = node.face_modes[d.to_u64()][face.to_u64()]
-        if m != kit_vanilla.SIDE_NONE {
+        if m != kit_vanilla.SIDE_NONE && m < kit_vanilla.SIDE_MODE_COUNT {
             mask = mask | entangloporter_domain_mask(d)
             if m == kit_vanilla.SIDE_IN || m == kit_vanilla.SIDE_BOTH || m == kit_vanilla.SIDE_ENERGY {
                 can_in = true
@@ -1239,7 +1334,7 @@ pub fn EntangloporterNetwork.insert_fluid(
     let idx: u64 = EntangloporterNetwork.get_or_create(mut net_q, key)
     let cur_k: u64 = net_q.channels[idx].fluid_key
     let cur_v: i64 = net_q.channels[idx].fluid_mb
-    if cur_v > 0i64 && cur_k != fluid_key {
+    if cur_v < 0i64 || cur_v >= ENTANGLE_FLUID_CAP_MB || (cur_v > 0i64 && cur_k != fluid_key) {
         return 0i64
     }
     let take: i64 = tp_min_i64(amount_mb, ENTANGLE_FLUID_CAP_MB - cur_v)
@@ -1288,7 +1383,7 @@ pub fn EntangloporterNetwork.insert_chemical(
     let idx: u64 = EntangloporterNetwork.get_or_create(mut net_q, key)
     let cur_k: u64 = net_q.channels[idx].chem_key
     let cur_v: i64 = net_q.channels[idx].chem_mb
-    if cur_v > 0i64 && cur_k != chem_key {
+    if cur_v < 0i64 || cur_v >= ENTANGLE_CHEM_CAP_MB || (cur_v > 0i64 && cur_k != chem_key) {
         return 0i64
     }
     let take: i64 = tp_min_i64(amount_mb, ENTANGLE_CHEM_CAP_MB - cur_v)
@@ -1335,6 +1430,9 @@ pub fn EntangloporterNetwork.insert_energy(
     }
     let idx: u64 = EntangloporterNetwork.get_or_create(mut net_q, key)
     let cur: i64 = net_q.channels[idx].energy
+    if cur < 0i64 || cur >= ENTANGLE_ENERGY_CAP_FE {
+        return 0i64
+    }
     let take: i64 = tp_min_i64(amount_fe, ENTANGLE_ENERGY_CAP_FE - cur)
     if take > 0i64 {
         net_q.channels[idx].energy = cur + take
@@ -1355,6 +1453,9 @@ pub fn EntangloporterNetwork.extract_energy(
         return 0i64
     }
     let cur: i64 = net_q.channels[idx].energy
+    if cur <= 0i64 {
+        return 0i64
+    }
     let take: i64 = tp_min_i64(amount_fe, cur)
     net_q.channels[idx].energy = cur - take
     take
@@ -1389,6 +1490,9 @@ pub fn EntangloporterNetwork.decode_mtlv(raw: [u8]) -> Option<EntangloporterNetw
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != ENTANGLE_MTLV_VER {
+        return .None
+    }
     let out: EntangloporterNetwork = EntangloporterNetwork.new()
     let done: bool = false
     while !done {
@@ -1396,40 +1500,124 @@ pub fn EntangloporterNetwork.decode_mtlv(raw: [u8]) -> Option<EntangloporterNetw
             .None => done = true,
             .Some(field) => {
                 if field.tag == 1u16 {
-                    if save.SaveReader.read_nested(r, field) is .Some(nr) {
-                        let fk: TeleporterFreqKey = TeleporterFreqKey.canonical(TeleporterFreqKey {
-                            name_hash: save.SaveReader.get_optional_u64(nr, 1u16) ?? 0u64
-                            owner_hi: save.SaveReader.get_optional_u64(nr, 2u16) ?? 0u64
-                            owner_lo: save.SaveReader.get_optional_u64(nr, 3u16) ?? 0u64
-                            is_public: save.SaveReader.get_optional_bool(nr, 4u16) ?? true
-                        })
-                        let ik: u64 = save.SaveReader.get_optional_u64(nr, 5u16) ?? 0u64
-                        let ia: i64 = save.SaveReader.get_optional_i64(nr, 6u16) ?? 0i64
-                        let flk: u64 = save.SaveReader.get_optional_u64(nr, 7u16) ?? 0u64
-                        let flv: i64 = save.SaveReader.get_optional_i64(nr, 8u16) ?? 0i64
-                        let chk: u64 = save.SaveReader.get_optional_u64(nr, 9u16) ?? 0u64
-                        let chv: i64 = save.SaveReader.get_optional_i64(nr, 10u16) ?? 0i64
-                        let en: i64 = save.SaveReader.get_optional_i64(nr, 11u16) ?? 0i64
-                        let ht: i64 = save.SaveReader.get_optional_i64(nr, 12u16) ?? thermo.TEMP_AMBIENT_MK
-                        let clamped_en: i64 = if en < 0i64 { 0i64 } else if en > ENTANGLE_ENERGY_CAP_FE { ENTANGLE_ENERGY_CAP_FE } else { en }
-                        let clamped_fl: i64 = if flv < 0i64 { 0i64 } else if flv > ENTANGLE_FLUID_CAP_MB { ENTANGLE_FLUID_CAP_MB } else { flv }
-                        let clamped_ch: i64 = if chv < 0i64 { 0i64 } else if chv > ENTANGLE_CHEM_CAP_MB { ENTANGLE_CHEM_CAP_MB } else { chv }
-                        let clamped_ia: i64 = if ia < 0i64 { 0i64 } else if ia > ENTANGLE_ITEM_CAP { ENTANGLE_ITEM_CAP } else { ia }
-                        out.channels.push(EntangloporterChannel {
-                            key: fk
-                            item: if ik != 0u64 && clamped_ia > 0i64 {
-                                resource.ResourceStack { key: resource.key_from_bits(ik), amount: clamped_ia }
-                            } else {
-                                resource.stack_empty()
-                            }
-                            fluid_key: if clamped_fl > 0i64 { flk } else { 0u64 }
-                            fluid_mb: clamped_fl
-                            chem_key: if clamped_ch > 0i64 { chk } else { 0u64 }
-                            chem_mb: clamped_ch
-                            energy: clamped_en
-                            heat_mk: thermo.clamp_temp_mk(ht)
-                        })
+                    let .Some(nr) = save.SaveReader.read_nested(r, field) else {
+                        return .None
                     }
+                    let seen: u32 = 0u32
+                    let nh: u64 = 0u64
+                    let ohi: u64 = 0u64
+                    let olo: u64 = 0u64
+                    let is_pub: bool = false
+                    let ik: u64 = 0u64
+                    let ia: i64 = 0i64
+                    let flk: u64 = 0u64
+                    let flv: i64 = 0i64
+                    let chk: u64 = 0u64
+                    let chv: i64 = 0i64
+                    let en: i64 = 0i64
+                    let ht: i64 = thermo.TEMP_AMBIENT_MK
+                    let ndone: bool = false
+                    while !ndone {
+                        match save.SaveReader.next_field(mut nr) {
+                            .None => ndone = true,
+                            .Some(nf) => {
+                                if nf.tag >= 1u16 && nf.tag <= 12u16 {
+                                    let bit: u32 = 1u32 << nf.tag.to_u32()
+                                    if (seen & bit) != 0u32 {
+                                        return .None
+                                    }
+                                    seen = seen | bit
+                                }
+                                if nf.tag == 1u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    nh = v
+                                } else if nf.tag == 2u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    ohi = v
+                                } else if nf.tag == 3u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    olo = v
+                                } else if nf.tag == 4u16 {
+                                    let .Some(v) = save.SaveReader.read_bool(nr, nf) else { return .None }
+                                    is_pub = v
+                                } else if nf.tag == 5u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    ik = v
+                                } else if nf.tag == 6u16 {
+                                    let .Some(v) = save.SaveReader.read_i64(nr, nf) else { return .None }
+                                    ia = v
+                                } else if nf.tag == 7u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    flk = v
+                                } else if nf.tag == 8u16 {
+                                    let .Some(v) = save.SaveReader.read_i64(nr, nf) else { return .None }
+                                    flv = v
+                                } else if nf.tag == 9u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    chk = v
+                                } else if nf.tag == 10u16 {
+                                    let .Some(v) = save.SaveReader.read_i64(nr, nf) else { return .None }
+                                    chv = v
+                                } else if nf.tag == 11u16 {
+                                    let .Some(v) = save.SaveReader.read_i64(nr, nf) else { return .None }
+                                    en = v
+                                } else if nf.tag == 12u16 {
+                                    let .Some(v) = save.SaveReader.read_i64(nr, nf) else { return .None }
+                                    ht = v
+                                } else {
+                                    save.SaveReader.skip_field(mut nr, nf)
+                                }
+                            },
+                        }
+                    }
+                    if (seen & (1u32 << 4u32)) == 0u32 {
+                        return .None
+                    }
+                    if is_pub && tp_uuid_is_valid(ohi, olo) {
+                        return .None
+                    }
+                    if !is_pub && !tp_uuid_is_valid(ohi, olo) {
+                        return .None
+                    }
+                    let fk: TeleporterFreqKey = TeleporterFreqKey {
+                        name_hash: nh
+                        owner_hi: ohi
+                        owner_lo: olo
+                        is_public: is_pub
+                    }
+                    if EntangloporterNetwork.find(out, fk).is_some() {
+                        return .None
+                    }
+                    let clamped_en: i64 = if en < 0i64 { 0i64 } else if en > ENTANGLE_ENERGY_CAP_FE { ENTANGLE_ENERGY_CAP_FE } else { en }
+                    let clamped_fl: i64 = if flv < 0i64 { 0i64 } else if flv > ENTANGLE_FLUID_CAP_MB { ENTANGLE_FLUID_CAP_MB } else { flv }
+                    let clamped_ch: i64 = if chv < 0i64 { 0i64 } else if chv > ENTANGLE_CHEM_CAP_MB { ENTANGLE_CHEM_CAP_MB } else { chv }
+                    let clamped_ia: i64 = if ia < 0i64 { 0i64 } else if ia > ENTANGLE_ITEM_CAP { ENTANGLE_ITEM_CAP } else { ia }
+                    if ik != 0u64 && !resource.key_is_valid(resource.key_from_bits(ik)) {
+                        return .None
+                    }
+                    if ik == 0u64 && clamped_ia > 0i64 {
+                        return .None
+                    }
+                    if flk == 0u64 && clamped_fl > 0i64 {
+                        return .None
+                    }
+                    if chk == 0u64 && clamped_ch > 0i64 {
+                        return .None
+                    }
+                    out.channels.push(EntangloporterChannel {
+                        key: fk
+                        item: if clamped_ia > 0i64 {
+                            resource.ResourceStack { key: resource.key_from_bits(ik), amount: clamped_ia }
+                        } else {
+                            resource.stack_empty()
+                        }
+                        fluid_key: if clamped_fl > 0i64 { flk } else { 0u64 }
+                        fluid_mb: clamped_fl
+                        chem_key: if clamped_ch > 0i64 { chk } else { 0u64 }
+                        chem_mb: clamped_ch
+                        energy: clamped_en
+                        heat_mk: thermo.clamp_temp_mk(ht)
+                    })
                 } else {
                     save.SaveReader.skip_field(mut r, field)
                 }
@@ -1462,6 +1650,19 @@ pub fn calc_teleport_cost_fe(same_dim: bool, dist: i64) -> i64 {
     calc_teleport_cost(same_dim, dist)
 }
 
+priv fn tp_sanitize_angles(yaw: f32, pitch: f32) -> (f32, f32) {
+    let syaw: f32 = if std.f32.is_finite(yaw) { yaw } else { 0.0f32 }
+    let spitch_raw: f32 = if std.f32.is_finite(pitch) { pitch } else { 0.0f32 }
+    let spitch: f32 = if spitch_raw < -90.0f32 {
+        -90.0f32
+    } else if spitch_raw > 90.0f32 {
+        90.0f32
+    } else {
+        spitch_raw
+    }
+    (syaw, spitch)
+}
+
 /// Teleports `player_id` live using `PortableTeleporter.teleport` and `marrow.World.player_teleport`.
 /// Refunds `pt.energy` atomically if the host rejects `player_teleport`.
 pub fn PortableTeleporter.teleport_player(
@@ -1484,7 +1685,8 @@ pub fn PortableTeleporter.teleport_player(
         y: dst.y.to_f64() + 1.0f64,
         z: dst.z.to_f64() + 0.5f64,
     }
-    if !marrow.World.player_teleport(player_id, dst.dim, pos, yaw, pitch) {
+    let (syaw, spitch): (f32, f32) = tp_sanitize_angles(yaw, pitch)
+    if !marrow.World.player_teleport(player_id, dst.dim, pos, syaw, spitch) {
         pt.energy = before_e
         return .None
     }
@@ -1531,7 +1733,8 @@ pub fn trigger_teleporter_player(
         y: dst.y.to_f64() + 1.0f64,
         z: dst.z.to_f64() + 0.5f64,
     }
-    if !marrow.World.player_teleport(player_id, dst.dim, pos, yaw, pitch) {
+    let (syaw, spitch): (f32, f32) = tp_sanitize_angles(yaw, pitch)
+    if !marrow.World.player_teleport(player_id, dst.dim, pos, syaw, spitch) {
         energy = before_e
         return (.NoLink, .None)
     }
@@ -1557,23 +1760,81 @@ pub fn PortableTeleporter.decode_mtlv(raw: [u8]) -> Option<PortableTeleporter> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
-    let ohi: u64 = save.SaveReader.get_optional_u64(r, 1u16) ?? 0u64
-    let olo: u64 = save.SaveReader.get_optional_u64(r, 2u16) ?? 0u64
-    let cap: i64 = save.SaveReader.get_optional_i64(r, 4u16) ?? PORTABLE_TELEPORTER_CAP
-    if cap <= 0i64 {
+    if save.SaveReader.schema_ver(r) != TP_FREQ_BOOK_MTLV_VER {
         return .None
     }
-    let en_raw: i64 = save.SaveReader.get_optional_i64(r, 3u16) ?? 0i64
+    let seen: u32 = 0u32
+    let ohi: u64 = 0u64
+    let olo: u64 = 0u64
+    let en_raw: i64 = 0i64
+    let cap: i64 = PORTABLE_TELEPORTER_CAP
+    let f_nh: u64 = 0u64
+    let f_ohi: u64 = 0u64
+    let f_olo: u64 = 0u64
+    let is_pub: bool = false
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut r) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag >= 1u16 && field.tag <= 8u16 {
+                    let bit: u32 = 1u32 << field.tag.to_u32()
+                    if (seen & bit) != 0u32 {
+                        return .None
+                    }
+                    seen = seen | bit
+                }
+                if field.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    ohi = v
+                } else if field.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    olo = v
+                } else if field.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(r, field) else { return .None }
+                    en_raw = v
+                } else if field.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(r, field) else { return .None }
+                    cap = v
+                } else if field.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_nh = v
+                } else if field.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_ohi = v
+                } else if field.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_olo = v
+                } else if field.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    is_pub = v
+                } else {
+                    save.SaveReader.skip_field(mut r, field)
+                }
+            },
+        }
+    }
+    if cap <= 0i64 || cap > PORTABLE_TELEPORTER_CAP {
+        return .None
+    }
+    if (seen & (1u32 << 8u32)) == 0u32 {
+        return .None
+    }
+    if is_pub && tp_uuid_is_valid(f_ohi, f_olo) {
+        return .None
+    }
+    if !is_pub && f_nh != 0u64 && !tp_uuid_is_valid(f_ohi, f_olo) {
+        return .None
+    }
     let pt: PortableTeleporter = PortableTeleporter.new(ohi, olo)
     pt.energy_cap = cap
     pt.energy = if en_raw < 0i64 { 0i64 } else if en_raw > cap { cap } else { en_raw }
-    let fk: TeleporterFreqKey = TeleporterFreqKey.canonical(TeleporterFreqKey {
-        name_hash: save.SaveReader.get_optional_u64(r, 5u16) ?? 0u64
-        owner_hi: save.SaveReader.get_optional_u64(r, 6u16) ?? 0u64
-        owner_lo: save.SaveReader.get_optional_u64(r, 7u16) ?? 0u64
-        is_public: save.SaveReader.get_optional_bool(r, 8u16) ?? true
-    })
-    pt.freq = fk
+    pt.freq = TeleporterFreqKey {
+        name_hash: f_nh
+        owner_hi: f_ohi
+        owner_lo: f_olo
+        is_public: is_pub
+    }
     .Some(pt)
 }
 
@@ -1652,34 +1913,100 @@ pub fn EntangloporterNode.decode_mtlv(raw: [u8]) -> Option<EntangloporterNode> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != ENTANGLE_MTLV_VER {
+        return .None
+    }
     let out: EntangloporterNode = EntangloporterNode.new()
-    out.has_freq = save.SaveReader.get_optional_bool(r, 1u16) ?? false
-    out.freq = TeleporterFreqKey.canonical(TeleporterFreqKey {
-        name_hash: save.SaveReader.get_optional_u64(r, 2u16) ?? 0u64
-        owner_hi: save.SaveReader.get_optional_u64(r, 3u16) ?? 0u64
-        owner_lo: save.SaveReader.get_optional_u64(r, 4u16) ?? 0u64
-        is_public: save.SaveReader.get_optional_bool(r, 5u16) ?? true
-    })
-    out.redstone_mode = save.SaveReader.get_optional_u8(r, 6u16) ?? world_pool.REDSTONE_IGNORE
-    let ae_mask: u8 = save.SaveReader.get_optional_u8(r, 7u16) ?? 0u8
+    let seen: u32 = 0u32
+    let has_freq: bool = false
+    let f_nh: u64 = 0u64
+    let f_ohi: u64 = 0u64
+    let f_olo: u64 = 0u64
+    let is_pub: bool = false
+    let ae_mask: u8 = 0u8
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut r) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag >= 1u16 && field.tag <= 8u16 {
+                    let bit: u32 = 1u32 << field.tag.to_u32()
+                    if (seen & bit) != 0u32 {
+                        return .None
+                    }
+                    seen = seen | bit
+                }
+                if field.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    has_freq = v
+                } else if field.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_nh = v
+                } else if field.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_ohi = v
+                } else if field.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_olo = v
+                } else if field.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    is_pub = v
+                } else if field.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_u8(r, field) else { return .None }
+                    if v > world_pool.REDSTONE_NEVER {
+                        return .None
+                    }
+                    out.redstone_mode = v
+                } else if field.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_u8(r, field) else { return .None }
+                    if (v & 0xE0u8) != 0u8 {
+                        return .None
+                    }
+                    ae_mask = v
+                } else if field.tag == 8u16 {
+                    let .Some(fm) = save.SaveReader.read_bytes(r, field) else { return .None }
+                    if fm.len() != 30u64 {
+                        return .None
+                    }
+                    let dm: u64 = 0u64
+                    while dm < ENTANGLE_DOMAIN_COUNT {
+                        let fi: u64 = 0u64
+                        while fi < 6u64 {
+                            let mv: u8 = fm[dm * 6u64 + fi]
+                            if mv >= kit_vanilla.SIDE_MODE_COUNT {
+                                return .None
+                            }
+                            out.face_modes[dm][fi] = mv
+                            fi += 1u64
+                        }
+                        dm += 1u64
+                    }
+                } else {
+                    save.SaveReader.skip_field(mut r, field)
+                }
+            },
+        }
+    }
+    if (seen & (1u32 << 5u32)) == 0u32 {
+        return .None
+    }
+    if is_pub && tp_uuid_is_valid(f_ohi, f_olo) {
+        return .None
+    }
+    if !is_pub && has_freq && !tp_uuid_is_valid(f_ohi, f_olo) {
+        return .None
+    }
+    out.has_freq = has_freq
+    out.freq = TeleporterFreqKey {
+        name_hash: f_nh
+        owner_hi: f_ohi
+        owner_lo: f_olo
+        is_public: is_pub
+    }
     let d: u64 = 0u64
     while d < ENTANGLE_DOMAIN_COUNT {
         out.auto_eject[d] = ((ae_mask >> d.to_u8()) & 1u8) != 0u8
         d += 1u64
-    }
-    if save.SaveReader.get_optional_bytes(r, 8u16) is .Some(fm) {
-        if fm.len() != 30u64 {
-            return .None
-        }
-        d = 0u64
-        while d < ENTANGLE_DOMAIN_COUNT {
-            let f: u64 = 0u64
-            while f < 6u64 {
-                out.face_modes[d][f] = fm[d * 6u64 + f]
-                f += 1u64
-            }
-            d += 1u64
-        }
     }
     .Some(out)
 }

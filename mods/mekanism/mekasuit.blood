@@ -506,10 +506,28 @@ pub fn MekaSuitPiece.max_energy(p: MekaSuitPiece) -> i64 {
     mekasuit_piece_cap(p.modules[MEKASUIT_MOD_ENERGY.to_u64()])
 }
 
+priv fn ms_eff_installed(p: MekaSuitPiece, mod_id: u8) -> u8 {
+    let cap: u8 = mekasuit_module_max_installed(mod_id)
+    if cap == 0u8 {
+        return 0u8
+    }
+    let cur: u8 = p.modules[mod_id.to_u64()]
+    if cur > cap { cap } else { cur }
+}
+
+priv fn ms_eff_mode_val(p: MekaSuitPiece, mod_id: u8) -> u8 {
+    let inst: u8 = ms_eff_installed(p, mod_id)
+    if inst == 0u8 {
+        return 0u8
+    }
+    let mv: u8 = p.mode_vals[mod_id.to_u64()]
+    if mv > inst { inst } else { mv }
+}
+
 /// Adds up to `amount` FE into `p`, returning accepted FE.
 pub fn MekaSuitPiece.charge(mut p: MekaSuitPiece, amount: i64) -> i64 {
     let cap: i64 = MekaSuitPiece.max_energy(p)
-    if amount <= 0i64 || p.energy >= cap {
+    if amount <= 0i64 || p.energy < 0i64 || p.energy >= cap {
         return 0i64
     }
     let room: i64 = cap - p.energy
@@ -529,7 +547,7 @@ pub fn MekaSuitPiece.consume_energy(mut p: MekaSuitPiece, amount: i64) -> bool {
 
 /// Adds up to `amount_mb` hydrogen to `p`'s jetpack tank, returning accepted mB.
 pub fn MekaSuitPiece.fill_hydrogen(mut p: MekaSuitPiece, amount_mb: i64) -> i64 {
-    if amount_mb <= 0i64 || p.hydrogen_mb >= MEKASUIT_JETPACK_HYDROGEN_CAP_MB {
+    if amount_mb <= 0i64 || p.hydrogen_mb < 0i64 || p.hydrogen_mb >= MEKASUIT_JETPACK_HYDROGEN_CAP_MB {
         return 0i64
     }
     let room: i64 = MEKASUIT_JETPACK_HYDROGEN_CAP_MB - p.hydrogen_mb
@@ -540,7 +558,7 @@ pub fn MekaSuitPiece.fill_hydrogen(mut p: MekaSuitPiece, amount_mb: i64) -> i64 
 
 /// Adds up to `amount_mb` nutritional paste to `p`'s helmet tank, returning accepted mB.
 pub fn MekaSuitPiece.fill_paste(mut p: MekaSuitPiece, amount_mb: i64) -> i64 {
-    if amount_mb <= 0i64 || p.nutritional_paste_mb >= MEKASUIT_PASTE_CAP_MB {
+    if amount_mb <= 0i64 || p.nutritional_paste_mb < 0i64 || p.nutritional_paste_mb >= MEKASUIT_PASTE_CAP_MB {
         return 0i64
     }
     let room: i64 = MEKASUIT_PASTE_CAP_MB - p.nutritional_paste_mb
@@ -568,7 +586,7 @@ pub fn MekaSuitPiece.install_module(mut p: MekaSuitPiece, mod_id: u8, count: u8)
         return 0u8
     }
     let idx: u64 = mod_id.to_u64()
-    let cur: u8 = if p.modules[idx] > cap { cap } else { p.modules[idx] }
+    let cur: u8 = ms_eff_installed(p, mod_id)
     let room: u8 = cap - cur
     let add: u8 = if count < room { count } else { room }
     if add == 0u8 {
@@ -581,6 +599,9 @@ pub fn MekaSuitPiece.install_module(mut p: MekaSuitPiece, mod_id: u8, count: u8)
             p.mode_vals[idx] = p.modules[idx]
         }
     }
+    if p.mode_vals[idx] > p.modules[idx] {
+        p.mode_vals[idx] = p.modules[idx]
+    }
     add
 }
 
@@ -591,7 +612,7 @@ pub fn MekaSuitPiece.remove_module(mut p: MekaSuitPiece, mod_id: u8, count: u8) 
         return 0u8
     }
     let idx: u64 = mod_id.to_u64()
-    let cur: u8 = p.modules[idx]
+    let cur: u8 = ms_eff_installed(p, mod_id)
     let rem: u8 = if count < cur { count } else { cur }
     if rem == 0u8 {
         return 0u8
@@ -633,7 +654,7 @@ pub fn MekaSuitPiece.set_mode_val(mut p: MekaSuitPiece, mod_id: u8, val: u8) -> 
         return 0u8
     }
     let idx: u64 = mod_id.to_u64()
-    let inst: u8 = p.modules[idx]
+    let inst: u8 = ms_eff_installed(p, mod_id)
     let clamped: u8 = if val > inst { inst } else { val }
     p.mode_vals[idx] = clamped
     clamped
@@ -661,7 +682,12 @@ pub fn MekaSuitPiece.decode_mtlv(raw: [u8]) -> Option<MekaSuitPiece> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
-    let slot: u8 = save.SaveReader.get_optional_u8(r, 1u16) ?? 0u8
+    if save.SaveReader.schema_ver(r) != MEKASUIT_MTLV_VER {
+        return .None
+    }
+    let .Some(slot) = save.SaveReader.get_optional_u8(r, 1u16) else {
+        return .None
+    }
     if slot >= 4u8 {
         return .None
     }
@@ -689,14 +715,35 @@ pub fn MekaSuitPiece.decode_mtlv(raw: [u8]) -> Option<MekaSuitPiece> {
     let en: i64 = save.SaveReader.get_optional_i64(r, 2u16) ?? 0i64
     p.energy = if en < 0i64 { 0i64 } else if en > cap { cap } else { en }
     let hy: i64 = save.SaveReader.get_optional_i64(r, 3u16) ?? 0i64
-    p.hydrogen_mb = if hy < 0i64 { 0i64 } else if hy > MEKASUIT_JETPACK_HYDROGEN_CAP_MB { MEKASUIT_JETPACK_HYDROGEN_CAP_MB } else { hy }
-    p.enabled_mask = save.SaveReader.get_optional_u32(r, 4u16) ?? 0u32
+    p.hydrogen_mb = if slot.to_u64() != MEKASUIT_CHEST || hy < 0i64 {
+        0i64
+    } else if hy > MEKASUIT_JETPACK_HYDROGEN_CAP_MB {
+        MEKASUIT_JETPACK_HYDROGEN_CAP_MB
+    } else {
+        hy
+    }
+    let raw_mask: u32 = save.SaveReader.get_optional_u32(r, 4u16) ?? 0u32
+    let valid_mask: u32 = 0u32
+    let mi: u64 = 0u64
+    while mi < MEKASUIT_MOD_COUNT.to_u64() {
+        if p.modules[mi] > 0u8 {
+            valid_mask = valid_mask | (1u32 << mi.to_u32())
+        }
+        mi += 1u64
+    }
+    p.enabled_mask = raw_mask & valid_mask
     if save.SaveReader.get_optional_u8(r, 5u16) is .Some(jm) {
         if JetpackMode.from_u8(jm) is .Some(mode) { p.jetpack_mode = mode }
     }
     p.tint_rgba = save.SaveReader.get_optional_u32(r, 6u16) ?? 0xFFFF_FFFFu32
     let paste: i64 = save.SaveReader.get_optional_i64(r, 9u16) ?? 0i64
-    p.nutritional_paste_mb = if paste < 0i64 { 0i64 } else if paste > MEKASUIT_PASTE_CAP_MB { MEKASUIT_PASTE_CAP_MB } else { paste }
+    p.nutritional_paste_mb = if slot.to_u64() != MEKASUIT_HELMET || paste < 0i64 {
+        0i64
+    } else if paste > MEKASUIT_PASTE_CAP_MB {
+        MEKASUIT_PASTE_CAP_MB
+    } else {
+        paste
+    }
     .Some(p)
 }
 
@@ -754,7 +801,7 @@ pub fn MekaSuitRig.to_suit_state(rig: MekaSuitRig) -> MekSuitState {
                 rad_mask = rad_mask | (1u8 << i.to_u8())
             }
             if MekaSuitPiece.is_enabled(rig.pieces[i], MEKASUIT_MOD_LASER_DISSIPATION) {
-                laser[i] = rig.pieces[i].modules[MEKASUIT_MOD_LASER_DISSIPATION.to_u64()]
+                laser[i] = ms_eff_installed(rig.pieces[i], MEKASUIT_MOD_LASER_DISSIPATION)
             }
         }
         i += 1u64
@@ -878,7 +925,7 @@ pub fn step_mekasuit_rig(mut rig: MekaSuitRig, inp: MekaSuitTickInput) -> MekaSu
     // Helmet modules.
     if MekaSuitRig.is_equipped(rig, MEKASUIT_HELMET) {
         if inp.is_day && inp.sees_sky && MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_SOLAR_RECHARGING) {
-            let u: i64 = rig.pieces[MEKASUIT_HELMET].modules[MEKASUIT_MOD_SOLAR_RECHARGING.to_u64()].to_i64()
+            let u: i64 = ms_eff_installed(rig.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_SOLAR_RECHARGING).to_i64()
             generated += MekaSuitPiece.charge(mut rig.pieces[MEKASUIT_HELMET], u * MEKASUIT_SOLAR_FE_PER_UNIT)
         }
         if MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_VISION_ENHANCEMENT) {
@@ -900,7 +947,7 @@ pub fn step_mekasuit_rig(mut rig: MekaSuitRig, inp: MekaSuitTickInput) -> MekaSu
     // Bodyarmor modules.
     if MekaSuitRig.is_equipped(rig, MEKASUIT_CHEST) {
         if inp.in_lava && MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_CHEST], MEKASUIT_MOD_GEOTHERMAL_GENERATOR) {
-            let u: i64 = rig.pieces[MEKASUIT_CHEST].modules[MEKASUIT_MOD_GEOTHERMAL_GENERATOR.to_u64()].to_i64()
+            let u: i64 = ms_eff_installed(rig.pieces[MEKASUIT_CHEST], MEKASUIT_MOD_GEOTHERMAL_GENERATOR).to_i64()
             generated += MekaSuitPiece.charge(mut rig.pieces[MEKASUIT_CHEST], u * MEKASUIT_GEO_FE_PER_UNIT)
         }
         if MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_CHEST], MEKASUIT_MOD_GRAVITATIONAL_MODULATING) {
@@ -951,17 +998,19 @@ pub fn step_mekasuit_rig(mut rig: MekaSuitRig, inp: MekaSuitTickInput) -> MekaSu
             let cnt: i64 = 0i64
             let i: u64 = 0u64
             while i < 4u64 {
-                if MekaSuitRig.is_equipped(rig, i) {
+                if MekaSuitRig.is_equipped(rig, i) && rig.pieces[i].energy >= 0i64 {
                     total_e = resource.sat_add_i64(total_e, rig.pieces[i].energy)
                     cnt += 1i64
                 }
                 i += 1u64
             }
-            if cnt > 1i64 {
+            if cnt > 1i64 && rig.pieces[MEKASUIT_CHEST].energy >= 0i64 {
                 let target: i64 = total_e / cnt
                 let j: u64 = 0u64
                 while j < 4u64 {
-                    if j != MEKASUIT_CHEST && MekaSuitRig.is_equipped(rig, j) && rig.pieces[j].energy < target {
+                    if j != MEKASUIT_CHEST && MekaSuitRig.is_equipped(rig, j)
+                        && rig.pieces[j].energy >= 0i64 && rig.pieces[j].energy < target
+                    {
                         let need: i64 = target - rig.pieces[j].energy
                         let give: i64 = if rig.pieces[MEKASUIT_CHEST].energy > target {
                             let surplus: i64 = rig.pieces[MEKASUIT_CHEST].energy - target
@@ -983,14 +1032,14 @@ pub fn step_mekasuit_rig(mut rig: MekaSuitRig, inp: MekaSuitTickInput) -> MekaSu
     // Pants modules.
     if MekaSuitRig.is_equipped(rig, MEKASUIT_LEGS) {
         if inp.sprint_held && MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_LOCOMOTIVE_BOOSTING) {
-            let lvl: u8 = rig.pieces[MEKASUIT_LEGS].mode_vals[MEKASUIT_MOD_LOCOMOTIVE_BOOSTING.to_u64()]
+            let lvl: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_LOCOMOTIVE_BOOSTING)
             if lvl > 0u8 && MekaSuitPiece.consume_energy(mut rig.pieces[MEKASUIT_LEGS], lvl.to_i64() * 25i64) {
                 walk_mult = 1.0f32 + lvl.to_f32() * 0.25f32
                 drawn += lvl.to_i64() * 25i64
             }
         }
         if MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_MOTORIZED_SERVO) {
-            let lvl: u8 = rig.pieces[MEKASUIT_LEGS].mode_vals[MEKASUIT_MOD_MOTORIZED_SERVO.to_u64()]
+            let lvl: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_MOTORIZED_SERVO)
             if lvl > 0u8 {
                 step_h = 0.6f32 + lvl.to_f32() * 0.25f32
             }
@@ -1000,27 +1049,34 @@ pub fn step_mekasuit_rig(mut rig: MekaSuitRig, inp: MekaSuitTickInput) -> MekaSu
     // Boots modules.
     if MekaSuitRig.is_equipped(rig, MEKASUIT_BOOTS) {
         if MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_HYDRAULIC_PROPULSION) {
-            let lvl: u8 = rig.pieces[MEKASUIT_BOOTS].mode_vals[MEKASUIT_MOD_HYDRAULIC_PROPULSION.to_u64()]
+            let lvl: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_HYDRAULIC_PROPULSION)
             if lvl > 0u8 {
                 jump_mult = 1.0f32 + lvl.to_f32() * 0.35f32
             }
         }
         if MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_MAGNETIC_ATTRACTION) {
-            let lvl: u8 = rig.pieces[MEKASUIT_BOOTS].mode_vals[MEKASUIT_MOD_MAGNETIC_ATTRACTION.to_u64()]
+            let lvl: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_MAGNETIC_ATTRACTION)
             if lvl > 0u8 {
                 magnet_range = 2.0f32 + lvl.to_f32() * 2.0f32
             }
         }
         if MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_FROST_WALKER) {
-            frost_radius = rig.pieces[MEKASUIT_BOOTS].mode_vals[MEKASUIT_MOD_FROST_WALKER.to_u64()]
+            frost_radius = ms_eff_mode_val(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_FROST_WALKER)
         }
     }
 
-    // Radiation shielding attenuation.
-    let res_frac: f32 = mekasuit_radiation_resistance(MekaSuitRig.to_suit_state(rig))
-    let clean_rad: i64 = if inp.ambient_rad_usv_hr > 0i64 { inp.ambient_rad_usv_hr } else { 0i64 }
-    let keep: f64 = 1.0f64 - res_frac.to_f64()
-    let residual: i64 = if keep <= 0.0f64 { 0i64 } else { (clean_rad.to_f64() * keep).to_i64() }
+    // Radiation shielding attenuation (exact integer bps via hazmat_attenuate_radiation).
+    let rad_mask: u8 = 0u8
+    let ri: u64 = 0u64
+    while ri < 4u64 {
+        if MekaSuitRig.is_equipped(rig, ri)
+            && MekaSuitPiece.is_enabled(rig.pieces[ri], MEKASUIT_MOD_RADIATION_SHIELDING)
+        {
+            rad_mask = rad_mask | (1u8 << ri.to_u8())
+        }
+        ri += 1u64
+    }
+    let residual: i64 = hazmat_attenuate_radiation(rad_mask, inp.ambient_rad_usv_hr)
 
     MekaSuitTickResult {
         move_flags: move_flags
@@ -1220,7 +1276,7 @@ pub fn step_mekasuit_rig_ex(mut rig: MekaSuitRig, inp: MekaSuitTickInputEx) -> M
     // Helmet extended modules.
     if MekaSuitRig.is_equipped(rig, MEKASUIT_HELMET) {
         if base_res.breathing_ok {
-            let units: u8 = rig.pieces[MEKASUIT_HELMET].modules[MEKASUIT_MOD_ELECTROLYTIC_BREATHING.to_u64()]
+            let units: u8 = ms_eff_installed(rig.pieces[MEKASUIT_HELMET], MEKASUIT_MOD_ELECTROLYTIC_BREATHING)
             let restore_cap: i32 = units.to_i32() * 15i32
             if inp.air_missing > 0i32 {
                 air_restored = if inp.air_missing < restore_cap { inp.air_missing } else { restore_cap }
@@ -1276,7 +1332,7 @@ pub fn step_mekasuit_rig_ex(mut rig: MekaSuitRig, inp: MekaSuitTickInputEx) -> M
         if inp.base.in_water
             && MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_HYDROSTATIC_REPULSOR)
         {
-            let lvl: u8 = rig.pieces[MEKASUIT_LEGS].mode_vals[MEKASUIT_MOD_HYDROSTATIC_REPULSOR.to_u64()]
+            let lvl: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_LEGS], MEKASUIT_MOD_HYDROSTATIC_REPULSOR)
             if lvl > 0u8 {
                 let cost: i64 = lvl.to_i64() * MEKASUIT_HYDROSTATIC_FE_TICK
                 if MekaSuitPiece.consume_energy(mut rig.pieces[MEKASUIT_LEGS], cost) {
@@ -1293,7 +1349,7 @@ pub fn step_mekasuit_rig_ex(mut rig: MekaSuitRig, inp: MekaSuitTickInputEx) -> M
             && inp.base.on_ground
             && MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_SOUL_SURFER)
         {
-            let lvl: u8 = rig.pieces[MEKASUIT_BOOTS].mode_vals[MEKASUIT_MOD_SOUL_SURFER.to_u64()]
+            let lvl: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_SOUL_SURFER)
             if lvl > 0u8 {
                 let cost: i64 = lvl.to_i64() * MEKASUIT_SOUL_SURFER_FE_TICK
                 if MekaSuitPiece.consume_energy(mut rig.pieces[MEKASUIT_BOOTS], cost) {
@@ -1332,10 +1388,12 @@ pub fn mekasuit_apply_frost_walker(
     if !MekaSuitRig.is_equipped(rig, MEKASUIT_BOOTS)
         || !MekaSuitPiece.is_enabled(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_FROST_WALKER)
         || water_state == 0u32
+        || water_state == frosted_ice_state
+        || py == std.i32.MIN
     {
         return 0u32
     }
-    let r_u8: u8 = rig.pieces[MEKASUIT_BOOTS].mode_vals[MEKASUIT_MOD_FROST_WALKER.to_u64()]
+    let r_u8: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_FROST_WALKER)
     if r_u8 == 0u8 {
         return 0u32
     }
@@ -1347,22 +1405,28 @@ pub fn mekasuit_apply_frost_walker(
         let dx: i32 = -r
         while dx <= r {
             if dx * dx + dz * dz <= r * r + 1i32 {
-                let bx: i32 = px + dx
-                let bz: i32 = pz + dz
-                if marrow.WorldRead.get_block(dim, bx, fy, bz) == water_state
-                    && marrow.WorldRead.get_block(dim, bx, py, bz) == 0u32
+                let bx_i64: i64 = px.to_i64() + dx.to_i64()
+                let bz_i64: i64 = pz.to_i64() + dz.to_i64()
+                if bx_i64 >= std.i32.MIN.to_i64() && bx_i64 <= std.i32.MAX.to_i64()
+                    && bz_i64 >= std.i32.MIN.to_i64() && bz_i64 <= std.i32.MAX.to_i64()
                 {
-                    if MekaSuitPiece.consume_energy(mut rig.pieces[MEKASUIT_BOOTS], MEKASUIT_FROST_FE_PER_BLOCK) {
-                        marrow.WorldWrite.set_block(dim, bx, fy, bz, frosted_ice_state)
-                        marrow.WorldWrite.mark_section_dirty(
-                            dim,
-                            prim.floor_div_i32(bx, 16i32),
-                            prim.floor_div_i32(fy, 16i32),
-                            prim.floor_div_i32(bz, 16i32),
-                        )
-                        frozen += 1u32
-                    } else {
-                        return frozen
+                    let bx: i32 = bx_i64.to_i32()
+                    let bz: i32 = bz_i64.to_i32()
+                    if marrow.WorldRead.get_block(dim, bx, fy, bz) == water_state
+                        && marrow.WorldRead.get_block(dim, bx, py, bz) == 0u32
+                    {
+                        if MekaSuitPiece.consume_energy(mut rig.pieces[MEKASUIT_BOOTS], MEKASUIT_FROST_FE_PER_BLOCK) {
+                            marrow.WorldWrite.set_block(dim, bx, fy, bz, frosted_ice_state)
+                            marrow.WorldWrite.mark_section_dirty(
+                                dim,
+                                prim.floor_div_i32(bx, 16i32),
+                                prim.floor_div_i32(fy, 16i32),
+                                prim.floor_div_i32(bz, 16i32),
+                            )
+                            frozen += 1u32
+                        } else {
+                            return frozen
+                        }
                     }
                 }
             }
@@ -1389,7 +1453,7 @@ pub fn mekasuit_apply_magnetic_attraction(
     {
         return 0u32
     }
-    let lvl: u8 = rig.pieces[MEKASUIT_BOOTS].mode_vals[MEKASUIT_MOD_MAGNETIC_ATTRACTION.to_u64()]
+    let lvl: u8 = ms_eff_mode_val(rig.pieces[MEKASUIT_BOOTS], MEKASUIT_MOD_MAGNETIC_ATTRACTION)
     if lvl == 0u8 {
         return 0u32
     }
@@ -1524,7 +1588,7 @@ pub fn FreeRunnersState.new(armored: bool) -> FreeRunnersState {
 
 /// Charges `fr` by up to `amount` FE, returning accepted FE.
 pub fn FreeRunnersState.charge(mut fr: FreeRunnersState, amount: i64) -> i64 {
-    if amount <= 0i64 || fr.energy >= FREE_RUNNERS_CAP_FE {
+    if amount <= 0i64 || fr.energy < 0i64 || fr.energy >= FREE_RUNNERS_CAP_FE {
         return 0i64
     }
     let room: i64 = FREE_RUNNERS_CAP_FE - fr.energy
@@ -1592,7 +1656,7 @@ pub fn StandaloneJetpackState.new(armored: bool) -> StandaloneJetpackState {
 
 /// Adds up to `amount_mb` hydrogen to `jp`, returning accepted millibuckets.
 pub fn StandaloneJetpackState.fill(mut jp: StandaloneJetpackState, amount_mb: i64) -> i64 {
-    if amount_mb <= 0i64 || jp.hydrogen_mb >= JETPACK_HYDROGEN_CAP_MB {
+    if amount_mb <= 0i64 || jp.hydrogen_mb < 0i64 || jp.hydrogen_mb >= JETPACK_HYDROGEN_CAP_MB {
         return 0i64
     }
     let room: i64 = JETPACK_HYDROGEN_CAP_MB - jp.hydrogen_mb
@@ -1654,7 +1718,7 @@ pub fn ScubaTankState.new() -> ScubaTankState {
 
 /// Adds up to `amount_mb` oxygen to `tank`, returning accepted millibuckets.
 pub fn ScubaTankState.fill(mut tank: ScubaTankState, amount_mb: i64) -> i64 {
-    if amount_mb <= 0i64 || tank.oxygen_mb >= SCUBA_OXYGEN_CAP_MB {
+    if amount_mb <= 0i64 || tank.oxygen_mb < 0i64 || tank.oxygen_mb >= SCUBA_OXYGEN_CAP_MB {
         return 0i64
     }
     let room: i64 = SCUBA_OXYGEN_CAP_MB - tank.oxygen_mb
@@ -1705,7 +1769,7 @@ pub fn HdpeElytraState.new() -> HdpeElytraState {
 
 /// Returns `true` when `e` is intact enough to glide (`damage + 1 < max_damage`).
 pub fn HdpeElytraState.can_glide(e: HdpeElytraState) -> bool {
-    e.damage + 1i32 < HDPE_ELYTRA_MAX_DAMAGE
+    e.damage >= 0i32 && e.damage < HDPE_ELYTRA_MAX_DAMAGE - 1i32
 }
 
 /// Consumes 1 durability point on a glide-wear interval if intact, returning `true` if gliding continues.

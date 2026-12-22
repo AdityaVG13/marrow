@@ -265,7 +265,9 @@ pub fn scan_section_palette(
     }
 
     st.sections_scanned_this_tick = st.sections_scanned_this_tick + 1u8
-    st.scanned_sections = st.scanned_sections + 1u32
+    if st.scanned_sections < std.u32.MAX {
+        st.scanned_sections = st.scanned_sections + 1u32
+    }
 
     if !any_match {
         return ScanResult {
@@ -276,7 +278,25 @@ pub fn scan_section_palette(
     }
 
     let lo_y: i32 = st.config.min_y.to_i32()
-    let hi_y: i32 = if st.config.max_y.to_i32() < lo_y { lo_y } else { st.config.max_y.to_i32() }
+    let hi_y: i32 = st.config.max_y.to_i32()
+    let eff_lo_y: i64 = if lo_y < prim.BLOCK_POS_Y_MIN { prim.BLOCK_POS_Y_MIN.to_i64() } else { lo_y.to_i64() }
+    let eff_hi_y: i64 = if hi_y > prim.BLOCK_POS_Y_MAX { prim.BLOCK_POS_Y_MAX.to_i64() } else { hi_y.to_i64() }
+    let xz_min: i64 = prim.BLOCK_POS_XZ_MIN.to_i64()
+    let xz_max: i64 = prim.BLOCK_POS_XZ_MAX.to_i64()
+    let bx: i64 = base_x.to_i64()
+    let by: i64 = base_y.to_i64()
+    let bz: i64 = base_z.to_i64()
+    if eff_hi_y < eff_lo_y
+        || by + 15i64 < eff_lo_y || by > eff_hi_y
+        || bx + 15i64 < xz_min || bx > xz_max
+        || bz + 15i64 < xz_min || bz > xz_max
+    {
+        return ScanResult {
+            executed: true,
+            skipped_by_palette: false,
+            queued: 0u32,
+        }
+    }
     let vox_n: u64 = if section_voxels.len() < SECTION_VOXEL_COUNT {
         section_voxels.len()
     } else {
@@ -288,12 +308,11 @@ pub fn scan_section_palette(
         let pidx: u64 = section_voxels[v].to_u64()
         if pidx < pal_n {
             if (match_bits[pidx >> 6u64] & (1u64 << (pidx & 63u64))) != 0u64 {
-                let lx: i32 = (v & 15u64).to_i32()
-                let lz: i32 = ((v >> 4u64) & 15u64).to_i32()
-                let ly: i32 = ((v >> 8u64) & 15u64).to_i32()
-                let wy: i32 = base_y + ly
-                if wy >= lo_y && wy <= hi_y {
-                    st.found_queue.push(pack_block_pos(base_x + lx, wy, base_z + lz))
+                let wx: i64 = bx + (v & 15u64).to_i64()
+                let wz: i64 = bz + ((v >> 4u64) & 15u64).to_i64()
+                let wy: i64 = by + ((v >> 8u64) & 15u64).to_i64()
+                if wy >= eff_lo_y && wy <= eff_hi_y && wx >= xz_min && wx <= xz_max && wz >= xz_min && wz <= xz_max {
+                    st.found_queue.push(pack_block_pos(wx.to_i32(), wy.to_i32(), wz.to_i32()))
                     queued += 1u32
                 }
             }
@@ -341,14 +360,16 @@ pub fn step_mine(
         return .None
     }
     let delay: u32 = miner_ticks_per_block(st.upgrades)
-    st.tick_acc = st.tick_acc + 1u32
+    if st.tick_acc < std.u32.MAX {
+        st.tick_acc = st.tick_acc + 1u32
+    }
     if st.tick_acc < delay {
         return .None
     }
     let popped: u64 = try { st.found_queue.pop()? } catch { std.NotFound { .. } => 0u64 }
     let _ins: i64 = resource.Inventory.insert(mut out_inv, rk, 1i64, false)
     st.energy = st.energy - cost
-    st.mined_count = st.mined_count + 1u64
+    st.mined_count = prim.sat_add_u64(st.mined_count, 1u64)
     st.tick_acc = 0u32
     .Some(popped)
 }
@@ -471,12 +492,17 @@ pub fn decode_miner_blob(raw: [u8], max_raw_len: u32) -> MinerState fails { save
     let max_y: i16 = wire.get_u16_le(buf, 20u64).to_i16()
     let rep_state: u32 = wire.get_u32_le(buf, 22u64)
     let scanned_sec: u32 = wire.get_u32_le(buf, 26u64)
-    let total_sec: u32 = wire.get_u32_le(buf, 30u64)
     let tick_acc: u32 = wire.get_u32_le(buf, 34u64)
     let mined_count: u64 = wire.get_u64_le(buf, 38u64)
     let energy: i64 = wire.get_i64_le(buf, 46u64)
     let energy_cap: i64 = wire.get_i64_le(buf, 54u64)
-    if energy < 0i64 || energy_cap < 0i64 {
+    let delay: u32 = miner_ticks_per_block(u)
+    if energy < 0i64 || energy_cap < 0i64 || energy > energy_cap
+        || scanned_tick > MINER_MAX_SECTIONS_PER_TICK
+        || radius < MINER_MIN_RADIUS || radius > MINER_MAX_RADIUS
+        || min_y > max_y
+        || tick_acc >= delay
+    {
         fail save.SaveError.BadHeader
     }
     let fn_len: u32 = wire.get_u32_le(buf, 62u64)
@@ -487,11 +513,31 @@ pub fn decode_miner_blob(raw: [u8], max_raw_len: u32) -> MinerState fails { save
     let f_bytes: u64 = fn_len.to_u64() * 4u64
     need_bytes(buf, pos, f_bytes + 4u64)?
     let filters: Vec<u32> = Vec.with_capacity<u32>(fn_len.to_u64())
+    let sorted: Vec<u32> = if fn_len > 1u32 {
+        Vec.with_capacity<u32>(fn_len.to_u64())
+    } else {
+        Vec.new<u32>()
+    }
     let i: u32 = 0u32
     while i < fn_len {
-        filters.push(wire.get_u32_le(buf, pos))
+        let sid: u32 = wire.get_u32_le(buf, pos)
+        filters.push(sid)
+        if fn_len > 1u32 {
+            sorted.push(sid)
+        }
         pos += 4u64
         i += 1u32
+    }
+    if fn_len > 1u32 {
+        prim.sort_u32(mut sorted.view_of_mut())
+        let k: u64 = 1u64
+        let sn: u64 = sorted.len()
+        while k < sn {
+            if sorted[k] == sorted[k - 1u64] {
+                fail save.SaveError.DuplicateKey
+            }
+            k += 1u64
+        }
     }
     let q_len: u32 = wire.get_u32_le(buf, pos)
     pos += 4u64
@@ -521,6 +567,7 @@ pub fn decode_miner_blob(raw: [u8], max_raw_len: u32) -> MinerState fails { save
         replace_state: rep_state,
         filter_states: move filters,
     }
+    let total_sec: u32 = MinerConfig.total_sections(cfg)
     MinerState {
         running: running,
         scanned_sections: scanned_sec,
@@ -675,7 +722,7 @@ priv fn ls_clamp_color(c: u8) -> u8 {
 
 priv fn ls_clamp_label(label: str) -> str {
     let raw: [u8] = label
-    let n: u64 = if raw.len() > SORTER_LABEL_MAX_BYTES { SORTER_LABEL_MAX_BYTES } else { raw.len() }
+    let n: u64 = prim.utf8_clamp_boundary(raw, SORTER_LABEL_MAX_BYTES)
     std.text.from_utf8_lossy(raw[0u64..n])
 }
 
@@ -738,7 +785,8 @@ pub fn LogisticalSorterState.move_filter_up(mut s: LogisticalSorterState, idx: u
 
 /// Moves the filter at `idx` one position later in `s.filters`. Returns `true` if moved.
 pub fn LogisticalSorterState.move_filter_down(mut s: LogisticalSorterState, idx: u64) -> bool {
-    if idx + 1u64 >= s.filters.len() {
+    let n: u64 = s.filters.len()
+    if n < 2u64 || idx >= n - 1u64 {
         return false
     }
     let next: SorterFilter = SorterFilter.clone_filter(s.filters[idx + 1u64])
@@ -789,7 +837,7 @@ pub fn LogisticalSorterState.set_filter_allow_default(mut s: LogisticalSorterSta
 pub fn LogisticalSorterState.cycle_default_color(mut s: LogisticalSorterState, delta: i32) -> u8 {
     let m: i32 = TRANSIT_COLOR_COUNT.to_i32()
     let cur: i32 = ls_clamp_color(s.default_color).to_i32()
-    let rem: i32 = (cur + delta) % m
+    let rem: i32 = (cur + (delta % m)) % m
     s.default_color = (if rem < 0i32 { rem + m } else { rem }).to_u8()
     s.default_color
 }
@@ -895,45 +943,121 @@ pub fn LogisticalSorterState.decode_mtlv(raw: [u8]) -> Option<LogisticalSorterSt
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != SORTER_MTLV_VER {
+        return .None
+    }
     let out: LogisticalSorterState = LogisticalSorterState.new()
-    if save.SaveReader.get_optional_bool(r, 1u16) is .Some(v) { out.single_item = v }
-    if save.SaveReader.get_optional_bool(r, 2u16) is .Some(v) { out.round_robin = v }
-    if save.SaveReader.get_optional_bool(r, 3u16) is .Some(v) { out.auto_eject = v }
-    if save.SaveReader.get_optional_u8(r, 4u16) is .Some(v) { out.default_color = ls_clamp_color(v) }
-    if save.SaveReader.get_optional_u32(r, 5u16) is .Some(v) { out.rr_index = v }
-    if save.SaveReader.get_optional_u8(r, 6u16) is .Some(v) { out.redstone_mode = v }
-    save.SaveReader.rewind(mut r)
+    let seen: u32 = 0u32
     let done: bool = false
     while !done {
         match save.SaveReader.next_field(mut r) {
             .None => done = true,
             .Some(field) => {
-                if field.tag == 10u16 && out.filters.len() < SORTER_MAX_FILTERS {
-                    if save.SaveReader.read_nested(r, field) is .Some(nr) {
-                        let kr: u8 = save.SaveReader.get_optional_u8(nr, 1u16) ?? 0u8
-                        let kind: SorterFilterKind = SorterFilterKind.from_u8(kr) ?? .ItemStack
-                        let kh: u64 = save.SaveReader.get_optional_u64(nr, 2u16) ?? 0u64
-                        let lbl: str = ls_clamp_label((save.SaveReader.get_optional_str(nr, 3u16) ?? "").clone())
-                        let col: u8 = ls_clamp_color(save.SaveReader.get_optional_u8(nr, 4u16) ?? 0u8)
-                        let sm: bool = save.SaveReader.get_optional_bool(nr, 5u16) ?? false
-                        let lo: u8 = ls_clamp_count(save.SaveReader.get_optional_u8(nr, 6u16) ?? 1u8)
-                        let hi_r: u8 = ls_clamp_count(save.SaveReader.get_optional_u8(nr, 7u16) ?? 64u8)
-                        let hi: u8 = if hi_r < lo { lo } else { hi_r }
-                        let ad: bool = save.SaveReader.get_optional_bool(nr, 8u16) ?? false
-                        let en: bool = save.SaveReader.get_optional_bool(nr, 9u16) ?? true
-                        if kh != 0u64 {
-                            out.filters.push(SorterFilter {
-                                kind: kind
-                                key_hash: kh
-                                label: move lbl
-                                color: col
-                                size_mode: sm
-                                min_count: lo
-                                max_count: hi
-                                allow_default: ad
-                                enabled: en
-                            })
+                if field.tag >= 1u16 && field.tag <= 6u16 {
+                    let bit: u32 = 1u32 << field.tag.to_u32()
+                    if (seen & bit) != 0u32 {
+                        return .None
+                    }
+                    seen = seen | bit
+                }
+                if field.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    out.single_item = v
+                } else if field.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    out.round_robin = v
+                } else if field.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    out.auto_eject = v
+                } else if field.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_u8(r, field) else { return .None }
+                    out.default_color = ls_clamp_color(v)
+                } else if field.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u32(r, field) else { return .None }
+                    out.rr_index = v
+                } else if field.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_u8(r, field) else { return .None }
+                    if v > world_pool.REDSTONE_NEVER {
+                        return .None
+                    }
+                    out.redstone_mode = v
+                } else if field.tag == 10u16 {
+                    if out.filters.len() >= SORTER_MAX_FILTERS {
+                        return .None
+                    }
+                    let .Some(nr) = save.SaveReader.read_nested(r, field) else {
+                        return .None
+                    }
+                    let fseen: u32 = 0u32
+                    let kind: SorterFilterKind = .ItemStack
+                    let kh: u64 = 0u64
+                    let lbl_raw: str = ""
+                    let col: u8 = 0u8
+                    let sm: bool = false
+                    let lo: u8 = 1u8
+                    let hi_r: u8 = 64u8
+                    let ad: bool = false
+                    let en: bool = true
+                    let ndone: bool = false
+                    while !ndone {
+                        match save.SaveReader.next_field(mut nr) {
+                            .None => ndone = true,
+                            .Some(nf) => {
+                                if nf.tag >= 1u16 && nf.tag <= 9u16 {
+                                    let fbit: u32 = 1u32 << nf.tag.to_u32()
+                                    if (fseen & fbit) != 0u32 {
+                                        return .None
+                                    }
+                                    fseen = fseen | fbit
+                                }
+                                if nf.tag == 1u16 {
+                                    let .Some(kr) = save.SaveReader.read_u8(nr, nf) else { return .None }
+                                    let .Some(kv) = SorterFilterKind.from_u8(kr) else { return .None }
+                                    kind = kv
+                                } else if nf.tag == 2u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    kh = v
+                                } else if nf.tag == 3u16 {
+                                    let .Some(v) = save.SaveReader.read_str(nr, nf) else { return .None }
+                                    lbl_raw = move v
+                                } else if nf.tag == 4u16 {
+                                    let .Some(v) = save.SaveReader.read_u8(nr, nf) else { return .None }
+                                    col = ls_clamp_color(v)
+                                } else if nf.tag == 5u16 {
+                                    let .Some(v) = save.SaveReader.read_bool(nr, nf) else { return .None }
+                                    sm = v
+                                } else if nf.tag == 6u16 {
+                                    let .Some(v) = save.SaveReader.read_u8(nr, nf) else { return .None }
+                                    lo = ls_clamp_count(v)
+                                } else if nf.tag == 7u16 {
+                                    let .Some(v) = save.SaveReader.read_u8(nr, nf) else { return .None }
+                                    hi_r = ls_clamp_count(v)
+                                } else if nf.tag == 8u16 {
+                                    let .Some(v) = save.SaveReader.read_bool(nr, nf) else { return .None }
+                                    ad = v
+                                } else if nf.tag == 9u16 {
+                                    let .Some(v) = save.SaveReader.read_bool(nr, nf) else { return .None }
+                                    en = v
+                                } else {
+                                    save.SaveReader.skip_field(mut nr, nf)
+                                }
+                            },
                         }
+                    }
+                    let hi: u8 = if hi_r < lo { lo } else { hi_r }
+                    if kh != 0u64 {
+                        let lbl: str = ls_clamp_label(lbl_raw)
+                        out.filters.push(SorterFilter {
+                            kind: kind
+                            key_hash: kh
+                            label: move lbl
+                            color: col
+                            size_mode: sm
+                            min_count: lo
+                            max_count: hi
+                            allow_default: ad
+                            enabled: en
+                        })
                     }
                 } else {
                     save.SaveReader.skip_field(mut r, field)
@@ -1105,7 +1229,9 @@ pub fn scan_section_with_filters(
         return ScanResult { executed: false, skipped_by_palette: false, queued: 0u32 }
     }
     st.sections_scanned_this_tick += 1u8
-    st.scanned_sections += 1u32
+    if st.scanned_sections < std.u32.MAX {
+        st.scanned_sections += 1u32
+    }
     let p_len: u64 = section_palette.len()
     let match_flags: Vec<u8> = Vec.filled<u8>(p_len, 0u8)
     let any_match: bool = false
@@ -1126,21 +1252,31 @@ pub fn scan_section_with_filters(
     }
     let lo_y: i32 = st.config.min_y.to_i32()
     let hi_y: i32 = st.config.max_y.to_i32()
-    let base_x: i32 = sec_x * 16i32
-    let base_y: i32 = sec_y * 16i32
-    let base_z: i32 = sec_z * 16i32
+    let eff_lo_y: i64 = if lo_y < prim.BLOCK_POS_Y_MIN { prim.BLOCK_POS_Y_MIN.to_i64() } else { lo_y.to_i64() }
+    let eff_hi_y: i64 = if hi_y > prim.BLOCK_POS_Y_MAX { prim.BLOCK_POS_Y_MAX.to_i64() } else { hi_y.to_i64() }
+    let xz_min: i64 = prim.BLOCK_POS_XZ_MIN.to_i64()
+    let xz_max: i64 = prim.BLOCK_POS_XZ_MAX.to_i64()
+    let bx: i64 = sec_x.to_i64() * 16i64
+    let by: i64 = sec_y.to_i64() * 16i64
+    let bz: i64 = sec_z.to_i64() * 16i64
+    if eff_hi_y < eff_lo_y
+        || by + 15i64 < eff_lo_y || by > eff_hi_y
+        || bx + 15i64 < xz_min || bx > xz_max
+        || bz + 15i64 < xz_min || bz > xz_max
+    {
+        return ScanResult { executed: true, skipped_by_palette: false, queued: 0u32 }
+    }
     let v_len: u64 = if section_voxels.len() < SECTION_VOXEL_COUNT { section_voxels.len() } else { SECTION_VOXEL_COUNT }
     let queued: u32 = 0u32
     let vi: u64 = 0u64
     while vi < v_len {
         let p_idx: u64 = section_voxels[vi].to_u64()
         if p_idx < p_len && match_flags[p_idx] != 0u8 {
-            let lx: i32 = (vi & 15u64).to_i32()
-            let lz: i32 = ((vi >> 4u64) & 15u64).to_i32()
-            let ly: i32 = ((vi >> 8u64) & 15u64).to_i32()
-            let wy: i32 = base_y + ly
-            if wy >= lo_y && wy <= hi_y {
-                st.found_queue.push(pack_block_pos(base_x + lx, wy, base_z + lz))
+            let wx: i64 = bx + (vi & 15u64).to_i64()
+            let wz: i64 = bz + ((vi >> 4u64) & 15u64).to_i64()
+            let wy: i64 = by + ((vi >> 8u64) & 15u64).to_i64()
+            if wy >= eff_lo_y && wy <= eff_hi_y && wx >= xz_min && wx <= xz_max && wz >= xz_min && wz <= xz_max {
+                st.found_queue.push(pack_block_pos(wx.to_i32(), wy.to_i32(), wz.to_i32()))
                 queued += 1u32
             }
         }

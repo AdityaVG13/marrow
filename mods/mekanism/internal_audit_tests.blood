@@ -1,0 +1,810 @@
+namespace mekanism
+
+// Targeted regression tests for the deep internal audit across `mods/mekanism/`.
+// Covers overflow/negative energy, mass conservation, 81 u/mB fluid units, NaN/Inf
+// guards, UTF-8 boundary truncation, fail-closed frequency security, GPU handle
+// lifecycle, `hud.hidden` (F1) suppression, shared decompression budgets, MTLV
+// validation, trailing-byte rejection on `GhostSetC2s`, and `@budget(max_heap_allocs: 0)` probes.
+//
+// All private helpers use the `miat_` prefix. Zero em dashes.
+
+priv fn miat_mb_res(
+    valid: bool,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    valves: u32,
+) -> graph.MbResult {
+    let vol: u32 = if valid { sx * sy * sz } else { 0u32 }
+    let ivol: u32 = if valid && sx >= 2u32 && sy >= 2u32 && sz >= 2u32 {
+        (sx - 2u32) * (sy - 2u32) * (sz - 2u32)
+    } else {
+        0u32
+    }
+    graph.MbResult {
+        valid: valid,
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: if valid { min_x + (sx - 1u32).to_i32() } else { min_x },
+        max_y: if valid { min_y + (sy - 1u32).to_i32() } else { min_y },
+        max_z: if valid { min_z + (sz - 1u32).to_i32() } else { min_z },
+        volume: vol,
+        interior_vol: ivol,
+        valve_count: valves,
+        err_code: if valid { graph.MB_OK } else { 1u32 },
+        err_x: 0i32,
+        err_y: 0i32,
+        err_z: 0i32,
+    }
+}
+
+priv fn miat_has_replacement_char(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < b.len() {
+        if b[i] == 0xEFu8 && b[i + 1u64] == 0xBFu8 && b[i + 2u64] == 0xBDu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn miat_make_e_acute_str(count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 2u64)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(0xC3u8)
+        b.push_byte(0xA9u8)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn miat_make_mb_cube(
+    mut st: MekModState,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    frame_id: str,
+    wall_id: str,
+    valve_id: str,
+) {
+    let dy: i32 = 0i32
+    while dy < sy {
+        let dz: i32 = 0i32
+        while dz < sz {
+            let dx: i32 = 0i32
+            while dx < sx {
+                let bx: i32 = if dx == 0i32 || dx == sx - 1i32 { 1i32 } else { 0i32 }
+                let by: i32 = if dy == 0i32 || dy == sy - 1i32 { 1i32 } else { 0i32 }
+                let bz: i32 = if dz == 0i32 || dz == sz - 1i32 { 1i32 } else { 0i32 }
+                let edges: i32 = bx + by + bz
+                if edges >= 2i32 {
+                    assert mek_on_block_place(mut st, frame_id, 0i32, x0 + dx, y0 + dy, z0 + dz)
+                } else if edges == 1i32 {
+                    let is_v: bool = dy == 1i32 && dz == 0i32 && dx == 1i32 && valve_id.len() > 0u64
+                    assert mek_on_block_place(mut st, if is_v { valve_id } else { wall_id }, 0i32, x0 + dx, y0 + dy, z0 + dz)
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+}
+
+priv fn miat_payload_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> u32 {
+    let i: u64 = 0u64
+    while i < st.world_pool.dense_pos.len() {
+        let p: world_pool.DimPos = st.world_pool.dense_pos[i]
+        if p.dim == dim && p.x == x && p.y == y && p.z == z {
+            return st.world_payload[i]
+        }
+        i += 1u64
+    }
+    assert false
+    0u32
+}
+
+priv fn miat_sim_surface_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.surfaces.len()
+    })
+}
+
+priv fn miat_sim_upload_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.mesh_uploads.len()
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn miat_budget_energy_cube_ops(mut cube: EnergyCube) -> i64 {
+    let a: i64 = EnergyCube.insert(mut cube, -500i64, false)
+    let b: i64 = EnergyCube.extract(mut cube, -500i64, false)
+    let c: i64 = EnergyCube.insert(mut cube, resource.I64_MAX, false)
+    let d: i64 = EnergyCube.extract(mut cube, resource.I64_MAX, false)
+    a + b + c + d
+}
+
+@budget(max_heap_allocs: 0)
+priv fn miat_budget_port_transfers(mut st: MekModState) {
+    mek_step_port_transfers(mut st)
+}
+
+priv layer MiatNoopGpu(next_id: std.sync.Shared<std.sync.Mutex<u32>>): marrow.GpuV2 {
+    fn mesh_register(_asset_hash: u64) -> u32 { 0u32 }
+    fn mesh_draw_instanced(mesh_id: u32, _instances: [marrow.MeshInstance]) { assert mesh_id != 0u32 }
+    fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
+    fn particles_draw(_blend: u8, _instances_32b: [u8]) -> bool { false }
+    fn set_camera(_active: bool, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) {}
+    fn set_fov(_scale: f32) {}
+    fn tex_destroy(_tex_id: u32) -> bool { false }
+    fn line_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn beam_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 {
+        std.sync.Shared.with_mutex<u32, u32>(next_id, |mut n: u32| -> u32 {
+            n += 1u32
+            n
+        })
+    }
+    fn mesh_unregister(mesh_id: u32) -> bool { mesh_id != 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn miat_budget_render_warm(mut cache: MekRenderCache, st: MekModState, t_sec: f32) -> u32 needs { marrow.GpuV2 } {
+    let rs: MekRenderStats = mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+    rs.meshes_registered
+}
+
+@budget(max_heap_allocs: 0)
+priv fn miat_budget_hud_hidden() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    on_hud_2d()
+}
+
+test "miat_factory_energy_cube_overflow_and_secondary_conservation" {
+    // Negative max_rate and negative amounts never fabricate FE or trap.
+    let cube: EnergyCube = EnergyCube.new(.Basic)
+    cube.max_rate = -100i64
+    assert EnergyCube.insert(mut cube, 500i64, false) == 0i64
+    assert EnergyCube.extract(mut cube, 500i64, false) == 0i64
+    assert cube.energy == 0i64
+    cube.max_rate = energy_cube_rate(.Basic)
+    cube.energy = -9_223_372_036_854_775_807i64 - 1i64
+    let _ = EnergyCube.insert(mut cube, 10i64, false)
+    assert cube.energy >= 0i64
+
+    // upgrade_exp_f64 clamps before adding bias (no i32 overflow trap at i32.MAX).
+    let hi_f: f64 = upgrade_exp_f64(std.i32.MAX)
+    assert std.f64.is_finite(hi_f) && hi_f > 0.0f64
+    let lo_f: f64 = upgrade_exp_f64(-2_147_483_647i32 - 1i32)
+    assert std.f64.is_finite(lo_f) && lo_f > 0.0f64
+
+    // Secondary output emission does not duplicate on partial slot insertion (C1).
+    let pool: MekMachinePool = MekMachinePool.new()
+    let m: u64 = MekMachinePool.add_machine(mut pool, .EnrichmentChamber, .Basic, false, 0i32, 64i32, 0i32)
+    pool.energy[m] = 100_000i64
+    let in_k: resource.ResourceKey = item_key(7001u32)
+    let pri_k: resource.ResourceKey = item_key(7002u32)
+    let sec_k: resource.ResourceKey = item_key(7003u32)
+    assert resource.Inventory.insert_at(mut pool.input_inv[m], 0u64, in_k, 1i64, false) == 1i64
+    // Ensure output_inv has 3 slots: slot 0 empty, slot 1 has 62/64 sec_k, slot 2 empty.
+    pool.output_inv[m] = resource.Inventory.new(3u64, 64i64)
+    assert resource.Inventory.insert_at(mut pool.output_inv[m], 1u64, sec_k, 62i64, false) == 62i64
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    let ins: [craft.Ingredient; 1] = [craft.Ingredient.item(in_k.bits, 1i64)]
+    let outs: [craft.Output; 2] = [
+        craft.Output.guaranteed(pri_k.bits, 1i64),
+        craft.Output.guaranteed(sec_k.bits, 4i64),
+    ]
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes,
+        1u32,
+        .Processing,
+        machine_kind_to_u32(.EnrichmentChamber),
+        1u32,
+        100i64,
+        0i16,
+        ins,
+        outs,
+        "miat:sec_out",
+    )
+    craft.RecipeIndex.build(mut recipes)
+    let empty_tags: craft.TagStore = craft.TagStore.new()
+    step_all_with_tags(mut pool, recipes, empty_tags, MekEnv.default())
+    assert resource.Inventory.count_of(pool.output_inv[m], pri_k, false) == 1i64
+    // Exact 62 + 4 = 66 (previously 68 due to inserting 2 into slot 1 and 4 into slot 2).
+    assert resource.Inventory.count_of(pool.output_inv[m], sec_k, false) == 66i64
+
+    // decode_machine_pool_blob rejects invalid lane active_recipe / progress / empty-key tank.
+    let p_bad: MekMachinePool = MekMachinePool.new()
+    let mb: u64 = MekMachinePool.add_machine(mut p_bad, .Crusher, .Basic, false, 0i32, 64i32, 0i32)
+    p_bad.lanes[mb].active_recipe[0u64] = -2i32
+    let raw_bad_lane: Vec<u8> = encode_machine_pool_blob(p_bad, false)
+    assert (try decode_machine_pool_blob(raw_bad_lane.view_of(), 65_536u32)) is .Err(_)
+
+    let p_bad_prog: MekMachinePool = MekMachinePool.new()
+    let mp: u64 = MekMachinePool.add_machine(mut p_bad_prog, .Crusher, .Basic, false, 0i32, 64i32, 0i32)
+    p_bad_prog.lanes[mp].progress[0u64] = 500i32
+    p_bad_prog.lanes[mp].duration[0u64] = 200i32
+    let raw_bad_prog: Vec<u8> = encode_machine_pool_blob(p_bad_prog, false)
+    assert (try decode_machine_pool_blob(raw_bad_prog.view_of(), 65_536u32)) is .Err(_)
+
+    let p_bad_tank: MekMachinePool = MekMachinePool.new()
+    let mt: u64 = MekMachinePool.add_machine(mut p_bad_tank, .Crusher, .Basic, false, 0i32, 64i32, 0i32)
+    p_bad_tank.fluid_in_key[mt] = 0u64
+    p_bad_tank.fluid_in_mb[mt] = 100i64
+    let raw_bad_tank: Vec<u8> = encode_machine_pool_blob(p_bad_tank, false)
+    assert (try decode_machine_pool_blob(raw_bad_tank.view_of(), 65_536u32)) is .Err(_)
+
+    // Zero-alloc budget probe on EnergyCube insert/extract.
+    let zc: EnergyCube = EnergyCube.new(.Ultimate)
+    let _ = miat_budget_energy_cube_ops(mut zc)
+}
+
+test "miat_multiblock_reform_bounds_and_port_bridge" {
+    // InductionMatrix.reform rejects res.valid == false and preserves stored energy (H10).
+    let mat: InductionMatrix = InductionMatrix.new(0i32, miat_mb_res(true, 0i32, 64i32, 0i32, 4u32, 4u32, 4u32, 2u32))
+    assert InductionMatrix.set_components(mut mat, [1u32, 0u32, 0u32, 0u32], [1u32, 0u32, 0u32, 0u32])
+    mat.energy = 1_000_000i64
+    let bad_res: graph.MbResult = miat_mb_res(false, 0i32, 0i32, 0i32, 0u32, 0u32, 0u32, 0u32)
+    assert !InductionMatrix.reform(mut mat, 0i32, bad_res, [0u32; 4], [0u32; 4])
+    assert mat.energy == 1_000_000i64
+
+    // Boiler.inject_heat_j updates temp_mk immediately (M19).
+    let b: Boiler = Boiler.new(2u32)
+    let t0: i64 = b.temp_mk
+    Boiler.inject_heat_j(mut b, 50_000_000i64)
+    assert b.temp_mk > t0
+
+    // DynamicTank.decode_blob rejects unknown flag bit 0x80 and huge i32.MAX bounds (H7).
+    let tk: DynamicTank = DynamicTank.new(0i32, miat_mb_res(true, 0i32, 64i32, 0i32, 3u32, 3u32, 3u32, 1u32))
+    tk.record.flags = tk.record.flags | 0x80u8
+    let raw_flag: Vec<u8> = DynamicTank.encode_blob(tk, false)
+    assert (try DynamicTank.decode_blob(raw_flag.view_of(), 4_096u32)) is .Err(_)
+
+    let tk2: DynamicTank = DynamicTank.new(0i32, miat_mb_res(true, 0i32, 64i32, 0i32, 3u32, 3u32, 3u32, 1u32))
+    tk2.record.max_x = std.i32.MAX
+    let raw_span: Vec<u8> = DynamicTank.encode_blob(tk2, false)
+    assert (try DynamicTank.decode_blob(raw_span.view_of(), 4_096u32)) is .Err(_)
+
+    // Non-canonical Energy key in UniversalCable does not duplicate into EnergyCube (H11).
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 1i32, 64i32, 0i32)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    let c_node: u32 = miat_payload_at(st, 0i32, 0i32, 64i32, 0i32)
+    let bogus_e: resource.ResourceKey = resource.key_new(.Energy, 2u32, 0u32)
+    assert TransmitterGrid.insert(mut st.transmitters, c_node, bogus_e, 1_000i64, false) == 1_000i64
+    mek_step_port_transfers(mut st)
+    assert st.energy_cubes.cubes[0u64].energy == 0i64
+
+    // Repeated mek_step_port_transfers clears st.transit_arrivals (no duplicate delivery, M27).
+    let st2: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st2, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st2, "mekanism:basic_logistical_transporter", 0i32, 1i32, 64i32, 0i32)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut st2.transmitters)
+    let tn: u32 = miat_payload_at(st2, 0i32, 1i32, 64i32, 0i32)
+    let ik: resource.ResourceKey = item_key(777u32)
+    let _ = TransitRing.spawn_packet(mut st2.transit, ik, 5i64, TRANSIT_COLOR_NONE, tn, tn, world_pool.FACE_WEST, TRANSIT_Q16_ONE)
+    TransitRing.step_all_colored(mut st2.transit, TRANSIT_Q16_ONE, st2.transmitters.node_color.view_of(), mut st2.transit_arrivals, st2.transmitters.gm)
+    mek_step_port_transfers(mut st2)
+    assert st2.transit_arrivals.len() == 0u64
+    let after1: i64 = resource.Inventory.count_of(st2.machines.input_inv[0u64], ik, false)
+    mek_step_port_transfers(mut st2)
+    assert resource.Inventory.count_of(st2.machines.input_inv[0u64], ik, false) == after1
+
+    // Zero-alloc budget probe on clean mek_step_port_transfers.
+    miat_budget_port_transfers(mut st2)
+}
+
+test "miat_logistics_oom_rad_conservation_and_diversion_save" {
+    // decode_transit_ring rejects huge capacity = u32.MAX OOM header (H15).
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    hdr.push_u32_le(std.u32.MAX)
+    hdr.push_u32_le(0u32)
+    hdr.push_u64_le(1u64)
+    let oom_blob: Vec<u8> = save.encode_blob(TRANSIT_SCHEMA_HASH, 1u32, hdr.view_of(), false)
+    assert (try decode_transit_ring(oom_blob.view_of())) is .Err(_)
+
+    // remove_transmitter_with_rad deducts emitted share_units from remaining cluster (H16).
+    let pg: TransmitterGrid = TransmitterGrid.new(4u64)
+    let .Some(n0) = TransmitterGrid.place_transmitter(mut pg, 0i32, graph.pack_pos(0i32, 64i32, 0i32), .PressurizedTube, .Basic) else { assert false; return }
+    let .Some(n1) = TransmitterGrid.place_transmitter(mut pg, 0i32, graph.pack_pos(1i32, 64i32, 0i32), .PressurizedTube, .Basic) else { assert false; return }
+    let _ = TransmitterGrid.rebuild_if_dirty(mut pg)
+    let total_drop: i64 = 100i64 * TX_UNITS_PER_MB
+    assert TransmitterGrid.insert(mut pg, n0, chemical_key(CHEM_PLUTONIUM), total_drop, false) == total_drop
+    let rad: thermo.RadiationField = thermo.RadiationField.new()
+    let (ok0, e0): (bool, i64) = TransmitterGrid.remove_transmitter_with_rad(mut pg, n0, mut rad)
+    assert ok0 && e0 > 0i64
+    let _ = TransmitterGrid.rebuild_if_dirty(mut pg)
+    let rem: i64 = TransmitterGrid.extract(mut pg, n1, chemical_key(CHEM_PLUTONIUM), total_drop, true)
+    assert rem == total_drop / 2i64
+
+    // set_tier downgrade on unloaded transmitter clamps node_parked_stored and round-trips (H17).
+    let cg: TransmitterGrid = TransmitterGrid.new(2u64)
+    let .Some(cn) = TransmitterGrid.place_transmitter(mut cg, 0i32, graph.pack_pos(0i32, 64i32, 0i32), .UniversalCable, .Advanced) else { assert false; return }
+    let _ = TransmitterGrid.rebuild_if_dirty(mut cg)
+    let adv_cap: i64 = tx_capacity(.UniversalCable, .Advanced)
+    let bas_cap: i64 = tx_capacity(.UniversalCable, .Basic)
+    assert TransmitterGrid.insert(mut cg, cn, tx_energy_key(), adv_cap, false) == adv_cap
+    TransmitterGrid.set_chunk_loaded(mut cg, 0i32, 0i32, 0i32, false)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut cg)
+    assert TransmitterGrid.set_tier(mut cg, cn, .Basic)
+    let enc_cg: Vec<u8> = encode_transmitters(mut cg)
+    let .Ok(dec_cg) = try decode_transmitters(enc_cg.view_of()) else { assert false; return }
+    assert TransmitterGrid.node_count(dec_cg) == 1u32
+    let spilled: Vec<resource.ResourceStack> = Vec.new<resource.ResourceStack>()
+    let sp_n: u32 = TransmitterGrid.drain_spilled(mut cg, mut spilled)
+    assert sp_n == 1u32 && spilled[0u64].amount == adv_cap - bas_cap
+
+    // DiversionTransporter modes survive encode_mek_mtlv / decode_mek_mtlv (H54).
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:diversion_transporter", 0i32, 2i32, 64i32, 2i32)
+    let dn: u32 = miat_payload_at(st, 0i32, 2i32, 64i32, 2i32)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    assert TransmitterGrid.set_diversion_face_mode(mut st.transmitters, dn, world_pool.FACE_NORTH, TX_DIVERSION_HIGH)
+    let raw_mtlv: Vec<u8> = encode_mek_mtlv(st)
+    let st_dec: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_mtlv.view_of(), mut st_dec) is .Ok(_)
+    let dn2: u32 = miat_payload_at(st_dec, 0i32, 2i32, 64i32, 2i32)
+    assert TransmitterGrid.diversion_face_mode(st_dec.transmitters, dn2, world_pool.FACE_NORTH) == TX_DIVERSION_HIGH
+}
+
+test "miat_qio_miner_robit_teleporter_security_overflow_utf8" {
+    // Ownerless (0, 0) private frequencies fail closed even to (0, 0) viewer (H19, H32).
+    assert !QioFreqKey.can_access(QioFreqKey.private(123u64, 0u64, 0u64), 0u64, 0u64)
+    assert !TeleporterFreqKey.can_access(TeleporterFreqKey.private(123u64, 0u64, 0u64), 0u64, 0u64)
+
+    // Omitted is_public in QioFreqBook / PortableQioDashboard / TeleporterFreqBook / EntangloporterNetwork / PortableTeleporter fails closed.
+    let w_qfb: save.SaveWriter = save.SaveWriter.new(1u16)
+    save.SaveWriter.begin_nested(mut w_qfb, 1u16)
+    save.SaveWriter.put_u64(mut w_qfb, 1u16, 42u64)
+    save.SaveWriter.put_u64(mut w_qfb, 2u16, 7u64)
+    save.SaveWriter.put_u64(mut w_qfb, 3u16, 8u64)
+    save.SaveWriter.put_str(mut w_qfb, 5u16, "Secret")
+    save.SaveWriter.end_nested(mut w_qfb)
+    let raw_qfb: Vec<u8> = save.SaveWriter.finish(move w_qfb)
+    match QioFreqBook.decode_mtlv(raw_qfb.view_of()) {
+        .None => {},
+        .Some(b) => {
+            if b.entries.len() > 0u64 {
+                assert !b.entries[0u64].key.is_public
+            }
+        },
+    }
+
+    let w_tfb: save.SaveWriter = save.SaveWriter.new(1u16)
+    save.SaveWriter.begin_nested(mut w_tfb, 1u16)
+    save.SaveWriter.put_u64(mut w_tfb, 1u16, tp_hash_name("Secret"))
+    save.SaveWriter.put_u64(mut w_tfb, 2u16, 7u64)
+    save.SaveWriter.put_u64(mut w_tfb, 3u16, 8u64)
+    save.SaveWriter.put_str(mut w_tfb, 5u16, "Secret")
+    save.SaveWriter.end_nested(mut w_tfb)
+    let raw_tfb: Vec<u8> = save.SaveWriter.finish(move w_tfb)
+    match TeleporterFreqBook.decode_mtlv(raw_tfb.view_of()) {
+        .None => {},
+        .Some(b) => {
+            if b.entries.len() > 0u64 {
+                assert !b.entries[0u64].key.is_public
+            }
+        },
+    }
+
+    let w_en: save.SaveWriter = save.SaveWriter.new(1u16)
+    save.SaveWriter.begin_nested(mut w_en, 1u16)
+    save.SaveWriter.put_u64(mut w_en, 1u16, 99u64)
+    save.SaveWriter.put_u64(mut w_en, 2u16, 7u64)
+    save.SaveWriter.put_u64(mut w_en, 3u16, 8u64)
+    save.SaveWriter.put_i64(mut w_en, 11u16, 1_000i64)
+    save.SaveWriter.end_nested(mut w_en)
+    let raw_en: Vec<u8> = save.SaveWriter.finish(move w_en)
+    match EntangloporterNetwork.decode_mtlv(raw_en.view_of()) {
+        .None => {},
+        .Some(net_q) => {
+            if net_q.channels.len() > 0u64 {
+                assert !net_q.channels[0u64].key.is_public
+            }
+        },
+    }
+
+    // Miner / Sorter / Robit integer overflow guards (H23, H24, H28, H29).
+    let ls: LogisticalSorterState = LogisticalSorterState.new()
+    assert !LogisticalSorterState.move_filter_down(mut ls, std.u64.MAX)
+    ls.default_color = 1u8
+    let _ = LogisticalSorterState.cycle_default_color(mut ls, std.i32.MAX)
+    assert ls.default_color <= TRANSIT_COLOR_MAX
+
+    let rob: RobitState = RobitState.new(ai.EntityId.from_parts(1u32, 1u32), robit_pos(0.0f64, 64.0f64, 0.0f64))
+    rob.skin_id = 1u8
+    let _ = robit_cycle_skin(mut rob, std.i32.MAX)
+    assert rob.skin_id < ROBIT_SKIN_COUNT
+    let pick: storage.SlotStack = storage.SlotStack.new(item_key(55u32).bits, 1i32, 1i32, 0u32)
+    let (_, new_dmg, _): (storage.SlotStack, u32, i32) = robit_compute_repair(pick, pick, 1u32, 0u32, 3_000_000_000u32, false)
+    assert new_dmg == 0u32
+
+    // UTF-8 boundary truncation never splits multi-byte codepoints or exceeds cap (M43, M49, M50).
+    let utf8_long: str = "a"
+    utf8_long.push(miat_make_e_acute_str(40u64))
+    let raux: RobitAuxState = RobitAuxState.new(0i32)
+    robit_rename(mut raux, utf8_long)
+    let rb_bytes: [u8] = raux.name
+    assert rb_bytes.len() <= ROBIT_NAME_MAX_BYTES && !miat_has_replacement_char(raux.name)
+
+    let .Some(fidx) = LogisticalSorterState.add_filter(mut ls, .ItemStack, item_key(1u32).bits, utf8_long, 0u8) else {
+        assert false
+        return
+    }
+    let fl_bytes: [u8] = ls.filters[fidx].label
+    assert fl_bytes.len() <= SORTER_LABEL_MAX_BYTES && !miat_has_replacement_char(ls.filters[fidx].label)
+
+    let tbook: TeleporterFreqBook = TeleporterFreqBook.new()
+    assert TeleporterFreqBook.add(mut tbook, utf8_long, true, 0u64, 0u64).is_some()
+    let tf_bytes: [u8] = tbook.entries[0u64].name
+    assert tf_bytes.len() <= TP_FREQ_NAME_MAX_BYTES && !miat_has_replacement_char(tbook.entries[0u64].name)
+}
+
+test "miat_gear_mcp1_cardboard_and_assemblicator" {
+    // mek_decode_energy_cube_mcp1 preserves full capacity (not capped to max_rate, C2).
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let cube: EnergyCube = EnergyCube.new(.Basic)
+    cube.energy = cube.capacity
+    let .Some(mid) = mek_encode_energy_cube_mcp1(cube, mut tbl) else { assert false; return }
+    let .Some(dec_cube) = mek_decode_energy_cube_mcp1(tbl, mid) else { assert false; return }
+    assert dec_cube.energy == cube.capacity && dec_cube.energy == 1_600_000i64
+
+    // cardboard_unwrap rejects mismatched CB_TAG_KIND vs CB_TAG_BLOCK_ID (C3).
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    st.machines.energy[0u64] = 77_777i64
+    let w_cb: save.SaveWriter = save.SaveWriter.new(1u16)
+    save.SaveWriter.put_str(mut w_cb, 1u16, "mekanism:basic_energy_cube")
+    save.SaveWriter.put_u16(mut w_cb, 2u16, mek_block_kind_to_u16(.Machine))
+    let raw_cb: Vec<u8> = save.SaveWriter.finish(move w_cb)
+    assert !cardboard_unwrap(mut st, 0i32, 5i32, 64i32, 5i32, raw_cb.view_of())
+    assert st.machines.energy[0u64] == 77_777i64
+
+    // step_mekasuit_rig does not trap on ambient_rad_usv_hr = I64_MAX (H43).
+    let rig: MekaSuitRig = MekaSuitRig.empty()
+    let inp: MekaSuitTickInput = MekaSuitTickInput {
+        jump_held: false,
+        sneak_held: false,
+        sprint_held: false,
+        flying: false,
+        on_ground: true,
+        in_water: false,
+        in_lava: false,
+        is_day: true,
+        sees_sky: true,
+        ambient_rad_usv_hr: resource.I64_MAX,
+    }
+    let res: MekaSuitTickResult = step_mekasuit_rig(mut rig, inp)
+    assert res.residual_rad_usv_hr == resource.I64_MAX
+
+    // MekaToolState.install_module clears stale enabled_mask bit (H42).
+    let mt: MekaToolState = MekaToolState.new()
+    assert MekaToolState.install_module(mut mt, FORTUNE, 1u8) == 1u8
+    mt.enabled_mask = mt.enabled_mask | (1u16 << SILK_TOUCH.to_u16())
+    assert MekaToolState.install_module(mut mt, SILK_TOUCH, 1u8) == 1u8
+    assert !(MekaToolState.is_enabled(mt, FORTUNE) && MekaToolState.is_enabled(mt, SILK_TOUCH))
+
+    // ConfiguratorMode.cycle does not trap at i32.MAX (M53).
+    let _ = ConfiguratorMode.cycle(.Wrench, std.i32.MAX)
+
+    // assemblicator_apply_jei_transfer rejects mismatched player_entity_id (H46).
+    let a: FormulaicAssemblicator = FormulaicAssemblicator.new()
+    let sess: storage.ContainerSession = mek_ext_build_session(.FormulaicAssemblicator, 42u64, 9u32, 0i32, 0i32, 64i32, 0i32)
+    let pkt: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+        player_entity_id: 999u64,
+        screen_id: 9u32,
+        screen_rev: sess.screen_rev,
+        recipe_id: 1u32,
+        category_hash: 0u64,
+        mode: .CraftStack,
+        allow_partial_ghost: true,
+    }
+    let bw: net.BitWriter = net.BitWriter.with_capacity(64u64)
+    net.encode_jei_transfer_c2s_v2(pkt, mut bw)
+    let empty_tags: craft.TagStore = craft.TagStore.new()
+    let .Some(jres) = assemblicator_handle_jei_transfer_packet(mut a, mut sess, net.BitWriter.flush_view(mut bw), craft.RecipeIndex.new(), empty_tags) else {
+        assert false
+        return
+    }
+    assert jres.status == .InvalidTarget
+}
+
+test "miat_save_mtlv_validation_end_sentinel_and_budget" {
+    // End-terminated MTLV frame is accepted (M72).
+    let w_end: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u64(mut w_end, 1u16, 123u64)
+    save.SaveWriter.put_end(mut w_end)
+    let raw_end: Vec<u8> = save.SaveWriter.finish(move w_end)
+    let st_end: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_end.view_of(), mut st_end) is .Ok(_)
+    assert st_end.tick == 123u64
+
+    // Duplicate top-level tag rejected (H51).
+    let w_dup: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u64(mut w_dup, 1u16, 1u64)
+    save.SaveWriter.put_u64(mut w_dup, 1u16, 2u64)
+    let raw_dup: Vec<u8> = save.SaveWriter.finish(move w_dup)
+    let st_dup: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_dup.view_of(), mut st_dup) is .Err(_)
+
+    // Radiation u64 > i64.MAX rejected (no negative wrap, H50).
+    let w_rad: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_rad, 20u16)
+    save.SaveWriter.begin_nested(mut w_rad, 1u16)
+    save.SaveWriter.put_i64(mut w_rad, 1u16, 0i64)
+    save.SaveWriter.put_i64(mut w_rad, 2u16, 0i64)
+    save.SaveWriter.put_i64(mut w_rad, 3u16, 0i64)
+    save.SaveWriter.put_u64(mut w_rad, 4u16, 0x8000_0000_0000_0000u64)
+    save.SaveWriter.end_nested(mut w_rad)
+    save.SaveWriter.end_nested(mut w_rad)
+    let raw_rad: Vec<u8> = save.SaveWriter.finish(move w_rad)
+    let st_rad: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_rad.view_of(), mut st_rad) is .Err(_)
+
+    // Inverted dim_min_y > dim_max_y rejected (M74).
+    let w_env: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_env, 5u16)
+    save.SaveWriter.put_i64(mut w_env, 2u16, 100i64)
+    save.SaveWriter.put_i64(mut w_env, 3u16, 10i64)
+    save.SaveWriter.end_nested(mut w_env)
+    let raw_env: Vec<u8> = save.SaveWriter.finish(move w_env)
+    let st_env: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_env.view_of(), mut st_env) is .Err(_)
+
+    // next_tp_pad_id == u64.MAX rejected (H53).
+    let w_tp: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u64(mut w_tp, 46u16, std.u64.MAX)
+    let raw_tp: Vec<u8> = save.SaveWriter.finish(move w_tp)
+    let st_tp: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_tp.view_of(), mut st_tp) is .Err(_)
+
+    // load_mek_mod_save clears extended fields across world loads (H56).
+    let empty_st: MekModState = MekModState.new()
+    let raw_mksv1: Vec<u8> = encode_mek_mod_save(empty_st)
+    let dirty_st: MekModState = MekModState.new()
+    dirty_st.player_suit.equipped_mask = 0x0Fu8
+    let _ = EntangloporterNetwork.insert_energy(mut dirty_st.entangle_net, TeleporterFreqKey.public(1u64), 500i64)
+    assert load_mek_mod_save(raw_mksv1.view_of(), mut dirty_st) is .Ok(_)
+    assert dirty_st.player_suit.equipped_mask == 0u8
+    assert dirty_st.entangle_net.channels.len() == 0u64
+
+    // Shared cumulative decompression budget rejects nested MSAV1 bomb (C4).
+    // Build one highly compressible 24 MiB zero-filled blob with MEK_MINER_SCHEMA_HASH (3 * 24 MiB = 72 MiB > 64 MiB).
+    let zeros: Vec<u8> = Vec.filled<u8>(25_165_824u64, 0u8)
+    let big_sub: Vec<u8> = save.encode_blob(MEK_MINER_SCHEMA_HASH, 1u32, zeros.view_of(), true)
+    let w_bomb: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_bomb, 16u16)
+    save.SaveWriter.put_bytes(mut w_bomb, 1u16, big_sub.view_of())
+    save.SaveWriter.put_bytes(mut w_bomb, 1u16, big_sub.view_of())
+    save.SaveWriter.put_bytes(mut w_bomb, 1u16, big_sub.view_of())
+    save.SaveWriter.end_nested(mut w_bomb)
+    let raw_bomb: Vec<u8> = save.SaveWriter.finish(move w_bomb)
+    let st_bomb: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_bomb.view_of(), mut st_bomb) is .Err(_)
+}
+
+test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+
+    // NaN/Inf camera decode rejected; rotor angles remain finite at huge f32.
+    let nan32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let nan64: f64 = nan32.to_f64()
+    let cam_buf: [u8; 32] = [0u8; 32]
+    assert mek_encode_render_camera(MekRenderCamera { dim: 0i32, x: nan64, y: 0.0f64, z: 0.0f64 }, mut cam_buf)
+    assert mek_decode_render_camera(cam_buf).is_none()
+    assert std.f32.is_finite(mek_wind_rotor_angle(1.0e38f32, 2.0f32))
+    assert std.f32.is_finite(mek_turbine_rotor_angle(1.0e38f32, 10_000i64))
+
+    // MekRenderCache.invalidate queues handles and release_gpu_handles drains them (H57).
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    st.energy_cubes.cubes[0u64].energy = 10_000i64
+    // Extreme i32.MAX Digital Miner and multiblock bounds do not trap (H58, H59).
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, std.i32.MAX, 64i32, 0i32)
+    let tk_far: DynamicTank = DynamicTank.new(0i32, miat_mb_res(true, 0i32, 64i32, 0i32, 3u32, 3u32, 3u32, 1u32))
+    tk_far.record.max_x = std.i32.MAX
+    tk_far.amount = 81i64
+    tk_far.content_kind = TANK_CONTENT_FLUID
+    tk_far.content_id = FLUID_WATER
+    st.multiblocks.tanks.push(tk_far)
+
+    let cache: MekRenderCache = MekRenderCache.new()
+    provide { marrow.SimHostV2(sim) } {
+        let s0: MekRenderStats = mek_submit_world_render(mut cache, st, 1.0e38f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+        assert s0.meshes_registered > 0u32
+        // Extreme miner in range with i32.MAX does not trap.
+        let _ = mek_submit_world_render(mut cache, st, 0.0f32, 2_147_483_648.0f32, 64.0f32, 0.0f32, 128.0f32)
+        // NaN camera produces zero calls.
+        let snan: MekRenderStats = mek_submit_world_render(mut cache, st, 0.0f32, nan32, 64.0f32, 0.0f32, 64.0f32)
+        assert snan.draw_calls == 0u32
+        // Verify invalidate -> release_gpu_handles frees all uploaded meshes (0 leaked).
+        assert miat_sim_upload_count(sim) > 0u64
+        MekRenderCache.invalidate(mut cache)
+        MekRenderCache.release_gpu_handles(mut cache)
+        assert miat_sim_upload_count(sim) == 0u64
+    }
+    // Warm cache hit under @budget(max_heap_allocs: 0) using zero-alloc GpuV2 stub (SimHostV2 copies draw slices).
+    let next_id = std.sync.Shared.new_mutex<u32>(0u32)
+    defer std.sync.Shared.release_mutex(move next_id)
+    let wcache: MekRenderCache = MekRenderCache.new()
+    provide { MiatNoopGpu(next_id) } {
+        let _ = mek_submit_world_render(mut wcache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+        assert miat_budget_render_warm(mut wcache, st, 1.0e38f32) == 0u32
+    }
+
+    // Verify no emitted MeshInstance contains NaN/Inf.
+    let all_finite: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.mesh_draws.len() {
+            let j: u64 = 0u64
+            while j < s.mesh_draws[i].instances.len() {
+                let inst: marrow.MeshInstance = s.mesh_draws[i].instances[j]
+                if !std.f32.is_finite(inst.rel_pos_sx[0]) || !std.f32.is_finite(inst.rel_pos_sx[1])
+                    || !std.f32.is_finite(inst.rel_pos_sx[2]) || !std.f32.is_finite(inst.rel_pos_sx[3])
+                    || !std.f32.is_finite(inst.scale_yz[0]) || !std.f32.is_finite(inst.scale_yz[1])
+                {
+                    return false
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        true
+    })
+    assert all_finite
+
+    // insert_block_fluid aligns to 81 droplets (no sub-mB dupe when free space < 81, H71).
+    let st_fl: MekModState = MekModState.new()
+    miat_make_mb_cube(mut st_fl, 0i32, 64i32, 0i32, 3i32, 3i32, 3i32, "mekanism:dynamic_tank", "mekanism:dynamic_tank", "mekanism:dynamic_valve")
+    mek_try_form_multiblock_at(mut st_fl, 0i32, 0i32, 64i32, 0i32, .DynamicTank)
+    assert st_fl.multiblocks.tanks.len() == 1u64
+    let cap: i64 = st_fl.multiblocks.tanks[0u64].capacity
+    st_fl.multiblocks.tanks[0u64].content_kind = TANK_CONTENT_FLUID
+    st_fl.multiblocks.tanks[0u64].content_id = FLUID_WATER
+    st_fl.multiblocks.tanks[0u64].amount = cap - 50i64
+    assert insert_block_fluid(mut st_fl, 0i32, 1i32, 65i32, 0i32, FLUID_WATER, 1i64) == 0i64
+    assert st_fl.multiblocks.tanks[0u64].amount == cap - 50i64
+
+    // open_robit_screen rejects NaN coordinates (H66).
+    let st_rb: MekModState = MekModState.new()
+    let _ = mek_on_block_place(mut st_rb, "mekanism:chargepad", 0i32, 0i32, 64i32, 0i32)
+    assert mek_spawn_robit_pure(mut st_rb, 0i32, 0i32, 64i32, 0i32, ai.EntityId.from_parts(2u32, 1u32), 10_000i64).is_some()
+    assert open_robit_screen(mut st_rb, 1u64, 0u64, 0i32, nan64, 64.0f64, 0.0f64).is_none()
+
+    // mgs.upg.install does not fabricate upgrades when install slot is empty (C10); skin_id=255 does not trap (H78).
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+    st_rb.robits[0u64].skin_id = 255u8
+    sdk.robit_tab = MEK_GUI_SDK_ROBIT_SKIN
+    provide { marrow.SimHostV2(sim) } {
+        let _ = mek_gui_sdk_render_screen(.Ext(.Robit), mut st_rb, mut sdk)
+    }
+    let st_upg: MekModState = MekModState.with_demo()
+    st_upg.ui.machine_upgrades_open = true
+    let before_spd: u8 = st_upg.machines.upgrades[0u64].speed
+    sdk.upgrade_install_key = 0u64
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "mgs.upg.install")
+    provide { marrow.SimHostV2(sim) } {
+        let _ = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st_upg, mut sdk)
+    }
+    assert st_upg.machines.upgrades[0u64].speed == before_spd
+
+    // hud.hidden (F1) suppresses radiation HUD in on_hud_2d with 0 heap allocs (M80).
+    let hsim = marrow.sim_new()
+    defer marrow.sim_close(move hsim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(hsim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.active_mod_slot = 1u16
+    })
+    provide { marrow.SimHostV2(hsim) } {
+        on_init()
+        let h_raw: str = marrow.Save.cfg_get("mekanism.__live_state_handle", "")
+        let h_val: u64 = try { std.num.parse_u64_radix(h_raw, 16u8)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        assert h_val != 0u64
+        if std.hot.try_box_claim<MekLiveState>(h_val) is .Claimed { value } {
+            let live: MekLiveState = move value
+            live.state.ui.show_rad_hud = true
+            let _ = std.hot.try_box_put<MekLiveState>(h_val, move live)
+        }
+        on_hud_2d()
+        assert miat_sim_surface_count(hsim) > 0u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(hsim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "1")
+        })
+        marrow.sim_advance_frame(hsim)
+        miat_budget_hud_hidden()
+        assert miat_sim_surface_count(hsim) == 0u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(hsim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "0")
+        })
+        marrow.sim_advance_frame(hsim)
+        on_hud_2d()
+        assert miat_sim_surface_count(hsim) > 0u64
+        on_shutdown()
+    }
+
+    // GhostSetC2s with trailing byte is rejected by MekLiveState.net_c2s (bonus is_eof check).
+    let live_g: MekLiveState = MekLiveState.new()
+    assert mek_on_block_place(mut live_g.state, "mekanism:formulaic_assemblicator", 0i32, 0i32, 64i32, 0i32)
+    live_g.state.ui.active_player_id = 1u64
+    live_g.state.active_screen = .Assemblicator
+    live_g.state.ui.has_active_session = true
+    live_g.state.ui.active_session = mek_ext_build_session(.FormulaicAssemblicator, 1u64, 7u32, 0i32, 0i32, 64i32, 0i32)
+    let gpkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 1u64,
+        screen_id: 7u32,
+        screen_rev: live_g.state.ui.active_session.screen_rev,
+        slot_id: ASM_SLOT_GRID_START,
+        item_hash: item_key(99u32).bits,
+        count: 1i32,
+        meta_id: 0u32,
+    }
+    let gw: net.BitWriter = net.BitWriter.with_capacity(64u64)
+    let _ = try net.encode_ghost_set_c2s(gpkt, mut gw)
+    let gbytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    gbytes.push_bytes(net.BitWriter.flush_view(mut gw))
+    gbytes.push_byte(0xAAu8)
+    marrow.sim_push_packet(sim, marrow.channel_hash(MEK_JEI_GHOST_SET_CHANNEL), 1u32, gbytes.view_of())
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.net_c2s(mut live_g) == 0u32
+    }
+    assert live_g.state.assemblicators[0u64].formula_grid[0u64] == 0u64
+
+    // PortBus DynamicTank with valve_rate=250 does not duplicate into INSERT-only neighbor (C6).
+    let psim = marrow.sim_new()
+    defer marrow.sim_close(move psim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(psim, |mut s: marrow.SimState| {
+        s.active_mod_slot = 8u16
+    })
+    let plive: MekLiveState = MekLiveState.new()
+    miat_make_mb_cube(mut plive.state, 0i32, 64i32, 0i32, 3i32, 3i32, 3i32, "mekanism:dynamic_tank", "mekanism:dynamic_tank", "mekanism:dynamic_valve")
+    mek_try_form_multiblock_at(mut plive.state, 0i32, 0i32, 64i32, 0i32, .DynamicTank)
+    assert plive.state.multiblocks.tanks.len() == 1u64
+    plive.state.multiblocks.tanks[0u64].valve_rate = 250i64
+    plive.state.multiblocks.tanks[0u64].content_kind = TANK_CONTENT_FLUID
+    plive.state.multiblocks.tanks[0u64].content_id = FLUID_WATER
+    plive.state.multiblocks.tanks[0u64].amount = 10_000i64
+    let water_h: u64 = content.id_hash("minecraft", "water")
+    assert marrow.sim_port_register_full(
+        psim,
+        marrow.port_endpoint_key(0i32, 1i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID),
+        9u16,
+        marrow.PORT_ACCESS_INSERT,
+        water_h,
+        0u32,
+        0i64,
+        100_000i64,
+        0u32,
+    )
+    provide { marrow.SimHostV2(psim) } {
+        let _ = MekLiveState.sync_port_bus(mut plive)
+        let _ = MekLiveState.step_port_bus(mut plive)
+    }
+    let nb_amt: i64 = match marrow.sim_port_get(psim, marrow.port_endpoint_key(0i32, 1i32, 65i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_FLUID)) {
+        .Some(v) => v.amount,
+        .None => 0i64,
+    }
+    assert plive.state.multiblocks.tanks[0u64].amount + nb_amt == 10_000i64
+    assert nb_amt <= 250i64
+}

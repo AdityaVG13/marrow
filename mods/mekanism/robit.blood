@@ -427,7 +427,7 @@ pub fn step_robit(
                         false,
                     )
                     if added > 0i64 {
-                        picked += added
+                        picked = prim.sat_add_i64(picked, added)
                         dropped_items[i].stack.amount -= added
                         if dropped_items[i].stack.amount <= 0i64 {
                             dropped_items[i].stack.amount = 0i64
@@ -550,7 +550,10 @@ pub fn RobitState.decode_blob(raw: [u8], max_bytes: u32) -> RobitState fails { s
     if std.bytes.load_u32_le(p, 92u64) != 0u32 {
         fail save.SaveError.BadHeader
     }
-    if energy < 0i64 || energy_cap < 0i64 || energy > energy_cap || smelt < 0i32 || smelt >= ROBIT_SMELT_TICKS {
+    if energy < 0i64 || energy_cap < 0i64 || energy > energy_cap
+        || smelt < 0i32 || smelt >= ROBIT_SMELT_TICKS
+        || active_goal > ROBIT_GOAL_ROAM || skin_id >= ROBIT_SKIN_COUNT
+    {
         fail save.SaveError.BadHeader
     }
     if !std.f64.is_finite(home_x) || !std.f64.is_finite(home_y) || !std.f64.is_finite(home_z)
@@ -563,6 +566,9 @@ pub fn RobitState.decode_blob(raw: [u8], max_bytes: u32) -> RobitState fails { s
     }
     let .Some(inv) = resource.Inventory.deserialize_bin(p[ROBIT_BLOB_HEADER_BYTES..plen]) else {
         fail save.SaveError.CorruptStream
+    }
+    if !robit_inv_is_valid(inv) {
+        fail save.SaveError.BadHeader
     }
     RobitState {
         entity_id: ai.EntityId { bits: entity_bits }
@@ -828,7 +834,7 @@ pub fn robit_spawn_on_chargepad_pure(
     entity_id: ai.EntityId,
     initial_energy: i64,
 ) -> Option<u64> {
-    if pad.has_robit || !robit_has_chargepad_at(st, pad.dim, pad.x, pad.y, pad.z) {
+    if entity_id.bits == 0u64 || pad.has_robit || !robit_has_chargepad_at(st, pad.dim, pad.x, pad.y, pad.z) {
         return .None
     }
     let home: RobitPos = robit_pos(
@@ -875,6 +881,9 @@ pub fn robit_spawn_on_chargepad(
         ROBIT_ENTITY_HEIGHT,
         ROBIT_ENTITY_MAX_HP,
     )
+    if ai.EntityId.is_null(eid) {
+        return .None
+    }
     let .Some(idx) = robit_spawn_on_chargepad_pure(mut st, mut pad, eid, initial_energy) else {
         return .None
     }
@@ -967,7 +976,7 @@ pub fn robit_set_drop_pickup(mut r: RobitState, mut aux: RobitAuxState, enabled:
 /// Renames `aux.name` (trimmed and clamped to `ROBIT_NAME_MAX_BYTES`).
 pub fn robit_rename(mut aux: RobitAuxState, name: str) {
     let raw: [u8] = name.trim()
-    let n: u64 = if raw.len() > ROBIT_NAME_MAX_BYTES { ROBIT_NAME_MAX_BYTES } else { raw.len() }
+    let n: u64 = prim.utf8_clamp_boundary(raw, ROBIT_NAME_MAX_BYTES)
     if n == 0u64 {
         aux.name = "Robit"
     } else {
@@ -979,7 +988,7 @@ pub fn robit_rename(mut aux: RobitAuxState, name: str) {
 pub fn robit_cycle_skin(mut r: RobitState, delta: i32) -> u8 {
     let m: i32 = ROBIT_SKIN_COUNT.to_i32()
     let cur: i32 = (r.skin_id % ROBIT_SKIN_COUNT).to_i32()
-    let rem: i32 = (cur + delta) % m
+    let rem: i32 = (cur + (delta % m)) % m
     let next: i32 = if rem < 0i32 { rem + m } else { rem }
     r.skin_id = next.to_u8()
     r.skin_id
@@ -1015,7 +1024,7 @@ priv fn robit_find_smelt_output(input_key: u64, recipes: craft.RecipeIndex) -> O
             let ing: craft.Ingredient = recipes.ingredients[rec.in_off.to_u64()]
             if !ing.is_tag && ing.key_or_tag == input_key && ing.count > 0i64 {
                 let out: craft.Output = recipes.outputs[rec.out_off.to_u64()]
-                if out.key != 0u64 && out.count > 0i64 {
+                if out.key != 0u64 && out.count > 0i64 && out.count <= 64i64 {
                     return .Some((out.key, out.count.to_i32()))
                 }
             }
@@ -1111,8 +1120,9 @@ pub fn robit_compute_repair(
     let rem_l: u32 = if left_damage >= max_damage { 0u32 } else { max_damage - left_damage }
     let rem_r: u32 = if right_damage >= max_damage { 0u32 } else { max_damage - right_damage }
     let bonus: u32 = (max_damage.to_u64() * 12u64 / 100u64).to_u32()
-    let combined: u32 = rem_l + rem_r + bonus
-    let new_dmg: u32 = if combined >= max_damage { 0u32 } else { max_damage - combined }
+    let max_u64: u64 = max_damage.to_u64()
+    let combined: u64 = rem_l.to_u64() + rem_r.to_u64() + bonus.to_u64()
+    let new_dmg: u32 = if combined >= max_u64 { 0u32 } else { (max_u64 - combined).to_u32() }
     let xp: i32 = 2i32 + if rename_changed { 1i32 } else { 0i32 }
     (storage.SlotStack.new(left.item_hash, 1i32, 1i32, left.meta_id), new_dmg, xp)
 }
@@ -1248,10 +1258,14 @@ pub fn robit_step_furnace_fe_only(
         return false
     }
     let fits: bool = if storage.SlotStack.is_empty(aux.smelt_output) {
-        out_cnt <= 64i32
+        out_cnt > 0i32 && out_cnt <= 64i32
     } else {
+        let eff_max: i32 = storage.SlotStack.effective_max(aux.smelt_output)
         aux.smelt_output.item_hash == out_key
-            && aux.smelt_output.count + out_cnt <= storage.SlotStack.effective_max(aux.smelt_output)
+            && aux.smelt_output.meta_id == 0u32
+            && out_cnt > 0i32
+            && aux.smelt_output.count <= eff_max
+            && out_cnt <= eff_max - aux.smelt_output.count
     }
     if !fits || r.energy < ROBIT_SMELT_ENERGY_PER_TICK {
         r.smelting_progress = 0i32
@@ -1287,21 +1301,50 @@ priv fn robit_put_slot(mut w: save.SaveWriter, tag: u16, st: storage.SlotStack) 
     save.SaveWriter.put_bytes(mut w, tag, buf)
 }
 
-priv fn robit_get_slot(r: save.SaveReader, tag: u16) -> storage.SlotStack {
-    let .Some(b) = save.SaveReader.get_optional_bytes(r, tag) else {
-        return storage.SlotStack.empty()
+priv fn robit_inv_is_valid(inv: resource.Inventory) -> bool {
+    if resource.Inventory.slot_count(inv) != ROBIT_INV_SLOTS || inv.default_limit > 64i64 {
+        return false
     }
+    let i: u64 = 0u64
+    while i < ROBIT_INV_SLOTS {
+        if inv.limits[i] > 64i64 || inv.amounts[i] > inv.limits[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn robit_i64_to_i32_checked(v: i64) -> Option<i32> {
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(v.to_i32())
+    }
+}
+
+priv fn robit_decode_slot_bytes(b: [u8]) -> Option<storage.SlotStack> {
     if b.len() != 20u64 {
-        return storage.SlotStack.empty()
+        return .None
     }
     let ih: u64 = wire.get_u64_le(b, 0u64)
     let cnt: i32 = wire.get_i32_le(b, 8u64)
     let ms: i32 = wire.get_i32_le(b, 12u64)
     let mid: u32 = wire.get_u32_le(b, 16u64)
-    if ih == 0u64 || cnt <= 0i32 {
-        return storage.SlotStack.empty()
+    if ih == 0u64 {
+        if cnt != 0i32 || mid != 0u32 {
+            return .None
+        }
+        return .Some(storage.SlotStack.empty())
     }
-    storage.SlotStack.new(ih, cnt, if ms <= 0i32 { 64i32 } else { ms }, mid)
+    if cnt <= 0i32 || ms < 0i32 || ms > 64i32 {
+        return .None
+    }
+    let eff_ms: i32 = if ms == 0i32 { 64i32 } else { ms }
+    if cnt > eff_ms {
+        return .None
+    }
+    .Some(storage.SlotStack.new(ih, cnt, eff_ms, mid))
 }
 
 /// Encodes a picked-up Robit's persistent item state (energy, cap, skin, mode, 27-slot inventory,
@@ -1325,41 +1368,68 @@ pub fn robit_decode_item_mtlv(raw: [u8]) -> Option<(RobitState, RobitAuxState)> 
     let .Some(rd) = save.SaveReader.open(raw) else {
         return .None
     }
-    let cap_raw: i64 = save.SaveReader.get_optional_i64(rd, 2u16) ?? ROBIT_DEFAULT_ENERGY_CAP
-    if cap_raw <= 0i64 {
+    if save.SaveReader.schema_ver(rd) != ROBIT_AUX_MTLV_VER {
         return .None
     }
-    let en_raw: i64 = save.SaveReader.get_optional_i64(rd, 1u16) ?? 0i64
-    let en: i64 = if en_raw < 0i64 { 0i64 } else if en_raw > cap_raw { cap_raw } else { en_raw }
     let r: RobitState = RobitState.new(ai.EntityId { bits: 0u64 }, robit_pos(0.0f64, 0.0f64, 0.0f64))
+    let aux: RobitAuxState = RobitAuxState.new(0i32)
+    let seen: u32 = 0u32
+    let en_raw: i64 = 0i64
+    let cap_raw: i64 = ROBIT_DEFAULT_ENERGY_CAP
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut rd) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag >= 1u16 && field.tag <= 7u16 {
+                    let bit: u32 = 1u32 << field.tag.to_u32()
+                    if (seen & bit) != 0u32 {
+                        return .None
+                    }
+                    seen = seen | bit
+                }
+                if field.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_i64(rd, field) else { return .None }
+                    en_raw = v
+                } else if field.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(rd, field) else { return .None }
+                    cap_raw = v
+                } else if field.tag == 3u16 {
+                    let .Some(sk) = save.SaveReader.read_u8(rd, field) else { return .None }
+                    if sk >= ROBIT_SKIN_COUNT {
+                        return .None
+                    }
+                    r.skin_id = sk
+                } else if field.tag == 4u16 {
+                    let .Some(mr) = save.SaveReader.read_u8(rd, field) else { return .None }
+                    let .Some(m) = RobitMode.from_u8(mr) else { return .None }
+                    r.mode = m
+                } else if field.tag == 5u16 {
+                    let .Some(sp) = save.SaveReader.read_i64(rd, field) else { return .None }
+                    r.smelting_progress = if sp < 0i64 { 0i32 } else if sp >= ROBIT_SMELT_TICKS.to_i64() { ROBIT_SMELT_TICKS - 1i32 } else { sp.to_i32() }
+                } else if field.tag == 6u16 {
+                    let .Some(ib) = save.SaveReader.read_bytes(rd, field) else { return .None }
+                    let .Some(inv) = resource.Inventory.deserialize_bin(ib) else { return .None }
+                    if !robit_inv_is_valid(inv) {
+                        return .None
+                    }
+                    r.inv = move inv
+                } else if field.tag == 7u16 {
+                    let .Some(ab) = save.SaveReader.read_bytes(rd, field) else { return .None }
+                    let .Some(dec_aux) = RobitAuxState.decode_mtlv(ab) else { return .None }
+                    aux = move dec_aux
+                } else {
+                    save.SaveReader.skip_field(mut rd, field)
+                }
+            },
+        }
+    }
+    if cap_raw <= 0i64 || cap_raw > ROBIT_DEFAULT_ENERGY_CAP {
+        return .None
+    }
+    let en: i64 = if en_raw < 0i64 { 0i64 } else if en_raw > cap_raw { cap_raw } else { en_raw }
     r.energy_cap = cap_raw
     r.energy = en
-    if save.SaveReader.get_optional_u8(rd, 3u16) is .Some(sk) {
-        r.skin_id = sk % ROBIT_SKIN_COUNT
-    }
-    if save.SaveReader.get_optional_u8(rd, 4u16) is .Some(mr) {
-        if RobitMode.from_u8(mr) is .Some(m) { r.mode = m }
-    }
-    if save.SaveReader.get_optional_i64(rd, 5u16) is .Some(sp) {
-        r.smelting_progress = if sp < 0i64 { 0i32 } else if sp >= ROBIT_SMELT_TICKS.to_i64() { ROBIT_SMELT_TICKS - 1i32 } else { sp.to_i32() }
-    }
-    if save.SaveReader.get_optional_bytes(rd, 6u16) is .Some(ib) {
-        let .Some(inv) = resource.Inventory.deserialize_bin(ib) else {
-            return .None
-        }
-        if resource.Inventory.slot_count(inv) != ROBIT_INV_SLOTS {
-            return .None
-        }
-        r.inv = move inv
-    }
-    let aux: RobitAuxState = if save.SaveReader.get_optional_bytes(rd, 7u16) is .Some(ab) {
-        let .Some(dec_aux) = RobitAuxState.decode_mtlv(ab) else {
-            return .None
-        }
-        move dec_aux
-    } else {
-        RobitAuxState.new(0i32)
-    }
     .Some((move r, move aux))
 }
 
@@ -1398,32 +1468,85 @@ pub fn RobitAuxState.decode_mtlv(raw: [u8]) -> Option<RobitAuxState> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != ROBIT_AUX_MTLV_VER {
+        return .None
+    }
     let out: RobitAuxState = RobitAuxState.new(0i32)
-    if save.SaveReader.get_optional_str(r, 1u16) is .Some(nm) {
-        robit_rename(mut out, nm.clone())
+    let seen: u32 = 0u32
+    let i32_max: i64 = std.i32.MAX.to_i64()
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut r) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag >= 1u16 && field.tag <= 26u16 {
+                    let bit: u32 = 1u32 << field.tag.to_u32()
+                    if (seen & bit) != 0u32 {
+                        return .None
+                    }
+                    seen = seen | bit
+                }
+                if field.tag == 1u16 {
+                    let .Some(nm) = save.SaveReader.read_str(r, field) else { return .None }
+                    robit_rename(mut out, nm)
+                } else if field.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(r, field) else { return .None }
+                    let .Some(d) = robit_i64_to_i32_checked(v) else { return .None }
+                    out.home_dim = d
+                } else if field.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(r, field) else { return .None }
+                    let .Some(d) = robit_i64_to_i32_checked(v) else { return .None }
+                    out.cur_dim = d
+                } else if field.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    out.follow_enabled = v
+                } else if field.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    out.drop_pickup_enabled = v
+                } else if field.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    out.docked = v
+                } else if field.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_u8(r, field) else { return .None }
+                    let .Some(t) = RobitTab.from_u8(v) else { return .None }
+                    out.active_tab = t
+                } else if field.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_i64(r, field) else { return .None }
+                    if v < 0i64 || v > i32_max { return .None }
+                    out.burn_time = v.to_i32()
+                } else if field.tag == 9u16 {
+                    let .Some(v) = save.SaveReader.read_i64(r, field) else { return .None }
+                    if v < 0i64 || v > i32_max { return .None }
+                    out.burn_time_total = v.to_i32()
+                } else if field.tag == 10u16 {
+                    let .Some(v) = save.SaveReader.read_i64(r, field) else { return .None }
+                    if v < 0i64 || v > i32_max { return .None }
+                    out.repair_xp_cost = v.to_i32()
+                } else if field.tag >= 11u16 && field.tag <= 26u16 {
+                    let .Some(b) = save.SaveReader.read_bytes(r, field) else { return .None }
+                    let .Some(stk) = robit_decode_slot_bytes(b) else { return .None }
+                    if field.tag == 11u16 {
+                        out.smelt_input = stk
+                    } else if field.tag == 12u16 {
+                        out.smelt_fuel = stk
+                    } else if field.tag == 13u16 {
+                        out.smelt_output = stk
+                    } else if field.tag <= 22u16 {
+                        out.craft_grid[(field.tag - 14u16).to_u64()] = stk
+                    } else if field.tag == 23u16 {
+                        out.craft_output = stk
+                    } else if field.tag == 24u16 {
+                        out.repair_left = stk
+                    } else if field.tag == 25u16 {
+                        out.repair_right = stk
+                    } else {
+                        out.repair_output = stk
+                    }
+                } else {
+                    save.SaveReader.skip_field(mut r, field)
+                }
+            },
+        }
     }
-    if save.SaveReader.get_optional_i64(r, 2u16) is .Some(v) { out.home_dim = v.to_i32() }
-    if save.SaveReader.get_optional_i64(r, 3u16) is .Some(v) { out.cur_dim = v.to_i32() }
-    if save.SaveReader.get_optional_bool(r, 4u16) is .Some(v) { out.follow_enabled = v }
-    if save.SaveReader.get_optional_bool(r, 5u16) is .Some(v) { out.drop_pickup_enabled = v }
-    if save.SaveReader.get_optional_bool(r, 6u16) is .Some(v) { out.docked = v }
-    if save.SaveReader.get_optional_u8(r, 7u16) is .Some(v) {
-        if RobitTab.from_u8(v) is .Some(t) { out.active_tab = t }
-    }
-    if save.SaveReader.get_optional_i64(r, 8u16) is .Some(v) { out.burn_time = if v < 0i64 { 0i32 } else { v.to_i32() } }
-    if save.SaveReader.get_optional_i64(r, 9u16) is .Some(v) { out.burn_time_total = if v < 0i64 { 0i32 } else { v.to_i32() } }
-    if save.SaveReader.get_optional_i64(r, 10u16) is .Some(v) { out.repair_xp_cost = if v < 0i64 { 0i32 } else { v.to_i32() } }
-    out.smelt_input = robit_get_slot(r, 11u16)
-    out.smelt_fuel = robit_get_slot(r, 12u16)
-    out.smelt_output = robit_get_slot(r, 13u16)
-    let gi: u64 = 0u64
-    while gi < 9u64 {
-        out.craft_grid[gi] = robit_get_slot(r, 14u16 + gi.to_u16())
-        gi += 1u64
-    }
-    out.craft_output = robit_get_slot(r, 23u16)
-    out.repair_left = robit_get_slot(r, 24u16)
-    out.repair_right = robit_get_slot(r, 25u16)
-    out.repair_output = robit_get_slot(r, 26u16)
     .Some(out)
 }

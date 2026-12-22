@@ -90,6 +90,28 @@ priv fn mt_both_drop_mods_enabled(t: MekaToolState) -> bool {
     silk && fort
 }
 
+priv fn mt_allowed_enabled_mask(mods: [u8; 16]) -> u16 {
+    let mask: u16 = 0u16
+    let i: u64 = 0u64
+    while i <= MEKATOOL_MAX_MODULE_ID.to_u64() {
+        if mods[i] > 0u8 {
+            mask = mask | mt_mod_bit(i.to_u8())
+        }
+        i += 1u64
+    }
+    if mods[VEIN_MINING.to_u64()] > 0u8 {
+        mask = mask | MEKATOOL_FLAG_EXTENDED_VEIN
+    }
+    mask
+}
+
+priv fn mt_offset_pos(x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32) -> Option<(i32, i32, i32)> {
+    let .Some(nx) = prim.checked_add_i32(x, dx) else { return .None }
+    let .Some(ny) = prim.checked_add_i32(y, dy) else { return .None }
+    let .Some(nz) = prim.checked_add_i32(z, dz) else { return .None }
+    .Some((nx, ny, nz))
+}
+
 /// Returns the maximum installable unit count for `mod_id` (`0` for unknown/reserved IDs).
 pub fn mekatool_module_max_installed(mod_id: u8) -> u8 {
     if mod_id == ENERGY_UNIT {
@@ -152,7 +174,7 @@ pub fn MekaToolState.max_energy(t: MekaToolState) -> i64 {
 /// Adds up to `amount` Joules to `t`, returning the Joules actually accepted.
 pub fn MekaToolState.charge(mut t: MekaToolState, amount: i64) -> i64 {
     let cap: i64 = MekaToolState.max_energy(t)
-    if amount <= 0i64 || t.energy >= cap {
+    if amount <= 0i64 || t.energy < 0i64 || t.energy >= cap {
         return 0i64
     }
     let room: i64 = cap - t.energy
@@ -224,8 +246,12 @@ pub fn MekaToolState.install_module(mut t: MekaToolState, mod_id: u8, count: u8)
         return 0u8
     }
     t.modules[idx] = cur + add
-    if cur == 0u8 && can_silk_vs_fortune(t, mod_id) {
-        t.enabled_mask = t.enabled_mask | mt_mod_bit(mod_id)
+    if cur == 0u8 {
+        if can_silk_vs_fortune(t, mod_id) {
+            t.enabled_mask = t.enabled_mask | mt_mod_bit(mod_id)
+        } else {
+            t.enabled_mask = t.enabled_mask & (~mt_mod_bit(mod_id))
+        }
     }
     if mod_id == EXCAVATION_ESCALATION && t.mode_excavation > t.modules[idx] {
         t.mode_excavation = t.modules[idx]
@@ -498,6 +524,9 @@ pub fn MekaToolState.decode_blob(raw: [u8]) -> MekaToolState fails { save.SaveEr
         i += 1u64
     }
     let enabled_mask: u16 = std.bytes.load_u16_le(p, 32u64)
+    if (enabled_mask & (~mt_allowed_enabled_mask(mods))) != 0u16 {
+        fail save.SaveError.BadHeader
+    }
     let mode_exc: u8 = p[34u64]
     let mode_atk: u8 = p[35u64]
     if std.bytes.load_u32_le(p, 36u64) != 0u32 {
@@ -706,15 +735,14 @@ pub fn mekatool_collect_vein(
                 let dx: i32 = -1i32
                 while dx <= 1i32 && out.len() < cap {
                     if !(dx == 0i32 && dy == 0i32 && dz == 0i32) {
-                        let nx: i32 = cx + dx
-                        let ny: i32 = cy + dy
-                        let nz: i32 = cz + dz
-                        let nk: u64 = prim.BlockPos.new(nx, ny, nz).pack_u64()
-                        if !mt_vec_contains_u64(visited.view_of(), nk)
-                            && marrow.WorldRead.get_block(dim, nx, ny, nz) == target_state
-                        {
-                            visited.push(nk)
-                            out.push((nx, ny, nz))
+                        if mt_offset_pos(cx, cy, cz, dx, dy, dz) is .Some((nx, ny, nz)) {
+                            let nk: u64 = prim.BlockPos.new(nx, ny, nz).pack_u64()
+                            if !mt_vec_contains_u64(visited.view_of(), nk)
+                                && marrow.WorldRead.get_block(dim, nx, ny, nz) == target_state
+                            {
+                                visited.push(nk)
+                                out.push((nx, ny, nz))
+                            }
                         }
                     }
                     dx += 1i32
@@ -885,11 +913,21 @@ pub fn mekatool_raycast_teleport(
     let .Some(hit) = marrow.WorldRead.raycast(dim, origin, dir, MEKATOOL_TELEPORT_MAX_RANGE) else {
         return fail_res
     }
-    let lx: i32 = hit.x + graph.dir_dx(hit.face)
-    let ly: i32 = hit.y + graph.dir_dy(hit.face)
-    let lz: i32 = hit.z + graph.dir_dz(hit.face)
+    let .Some((lx, ly, lz)) = mt_offset_pos(
+        hit.x,
+        hit.y,
+        hit.z,
+        graph.dir_dx(hit.face),
+        graph.dir_dy(hit.face),
+        graph.dir_dz(hit.face),
+    ) else {
+        return fail_res
+    }
+    let .Some(ly_up) = prim.checked_add_i32(ly, 1i32) else {
+        return fail_res
+    }
     if marrow.WorldRead.get_block(dim, lx, ly, lz) != 0u32
-        || marrow.WorldRead.get_block(dim, lx, ly + 1i32, lz) != 0u32
+        || marrow.WorldRead.get_block(dim, lx, ly_up, lz) != 0u32
     {
         return fail_res
     }
@@ -920,6 +958,9 @@ pub fn MekaToolState.decode_mtlv(raw: [u8]) -> Option<MekaToolState> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != MEKATOOL_MTLV_VER {
+        return .None
+    }
     let t: MekaToolState = MekaToolState.new()
     if save.SaveReader.get_optional_bytes(r, 5u16) is .Some(mb) {
         let i: u64 = 0u64
@@ -932,7 +973,7 @@ pub fn MekaToolState.decode_mtlv(raw: [u8]) -> Option<MekaToolState> {
     let cap: i64 = MekaToolState.max_energy(t)
     let en: i64 = save.SaveReader.get_optional_i64(r, 1u16) ?? 0i64
     t.energy = if en < 0i64 { 0i64 } else if en > cap { cap } else { en }
-    t.enabled_mask = save.SaveReader.get_optional_u16(r, 2u16) ?? 0u16
+    t.enabled_mask = (save.SaveReader.get_optional_u16(r, 2u16) ?? 0u16) & mt_allowed_enabled_mask(t.modules)
     if mt_both_drop_mods_enabled(t) {
         t.enabled_mask = t.enabled_mask & (~mt_mod_bit(FORTUNE))
     }
@@ -957,6 +998,9 @@ priv const CB_TAG_PORTS_CHANS: u16 = 12u16
 priv const CB_TAG_PORTS_WRENCH: u16 = 13u16
 priv const CB_TAG_PORTS_RS: u16 = 14u16
 priv const CB_TAG_PAYLOAD: u16 = 20u16
+priv const CB_TAG_MINER_OUT_INV: u16 = 21u16
+priv const CB_TAG_MINER_DROP_KEY: u16 = 22u16
+priv const MT_MINER_INV_SLOTS: u64 = 27u64
 
 /// Captured `MTLV` tile snapshot produced by `cardboard_capture_tile_mtlv` or `Configurator` wrench.
 pub struct CardboardSnapshot {
@@ -1139,6 +1183,41 @@ pub fn cardboard_is_blacklisted(kind: MekBlockKind, is_formed_multiblock: bool) 
         .SpsCasing => true,
         .SpsPort => true,
         .SuperchargedCoil => true,
+        // Stateful blocks without dedicated Cardboard Box payload codecs (prevent silent content voiding).
+        .Transmitter => true,
+        .FluidTank => true,
+        .ChemicalTank => true,
+        .Bin => true,
+        .PersonalChest => true,
+        .PersonalBarrel => true,
+        .QioDriveArray => true,
+        .QioDashboard => true,
+        .QioImporter => true,
+        .QioExporter => true,
+        .QioRedstoneAdapter => true,
+        .Chargepad => true,
+        .LogisticalSorter => true,
+        .QuantumEntangloporter => true,
+        .Teleporter => true,
+        .AdvancedSolarGenerator => true,
+        .Laser => true,
+        .LaserAmplifier => true,
+        .LaserTractorBeam => true,
+        .ResistiveHeater => true,
+        .FuelwoodHeater => true,
+        .ElectricPump => true,
+        .FluidicPlenisher => true,
+        .PigmentExtractor => true,
+        .PigmentMixer => true,
+        .PaintingMachine => true,
+        .NutritionalLiquifier => true,
+        .AntiprotonicNucleosynthesizer => true,
+        .ModificationStation => true,
+        .Oredictionificator => true,
+        .DimensionalStabilizer => true,
+        .SeismicVibrator => true,
+        .SecurityDesk => true,
+        .IndustrialAlarm => true,
         _ => false,
     }
 }
@@ -1173,6 +1252,22 @@ priv fn mt_encode_machine_payload(pool: MekMachinePool, idx: u64, mut w: save.Sa
     save.SaveWriter.end_nested(mut w)
 }
 
+priv fn mt_norm_tank_pair(key: u64, amt: i64, cap: i64) -> (u64, i64) {
+    let eff_cap: i64 = if cap > 0i64 { cap } else { 0i64 }
+    let clean_a: i64 = if amt <= 0i64 {
+        0i64
+    } else if amt > eff_cap {
+        eff_cap
+    } else {
+        amt
+    }
+    if key == 0u64 || clean_a == 0i64 {
+        (0u64, 0i64)
+    } else {
+        (key, clean_a)
+    }
+}
+
 priv fn mt_decode_machine_payload(pr: save.SaveReader, mut pool: MekMachinePool, idx: u64) {
     if save.SaveReader.get_optional_bool(pr, 1u16) is .Some(v) { pool.auto_sort[idx] = v }
     if save.SaveReader.get_optional_bytes(pr, 2u16) is .Some(ub) {
@@ -1193,21 +1288,74 @@ priv fn mt_decode_machine_payload(pr: save.SaveReader, mut pool: MekMachinePool,
         let cap: i64 = pool.energy_cap[idx]
         pool.energy[idx] = if v < 0i64 { 0i64 } else if v > cap { cap } else { v }
     }
-    if save.SaveReader.get_optional_u64(pr, 5u16) is .Some(k) { pool.fluid_in_key[idx] = k }
-    if save.SaveReader.get_optional_i64(pr, 6u16) is .Some(v) { pool.fluid_in_mb[idx] = if v < 0i64 { 0i64 } else { v } }
-    if save.SaveReader.get_optional_u64(pr, 7u16) is .Some(k) { pool.fluid_out_key[idx] = k }
-    if save.SaveReader.get_optional_i64(pr, 8u16) is .Some(v) { pool.fluid_out_mb[idx] = if v < 0i64 { 0i64 } else { v } }
-    if save.SaveReader.get_optional_u64(pr, 9u16) is .Some(k) { pool.chem_in_key[idx] = k }
-    if save.SaveReader.get_optional_i64(pr, 10u16) is .Some(v) { pool.chem_in_mb[idx] = if v < 0i64 { 0i64 } else { v } }
-    if save.SaveReader.get_optional_u64(pr, 11u16) is .Some(k) { pool.chem_in2_key[idx] = k }
-    if save.SaveReader.get_optional_i64(pr, 12u16) is .Some(v) { pool.chem_in2_mb[idx] = if v < 0i64 { 0i64 } else { v } }
-    if save.SaveReader.get_optional_u64(pr, 13u16) is .Some(k) { pool.chem_out_key[idx] = k }
-    if save.SaveReader.get_optional_i64(pr, 14u16) is .Some(v) { pool.chem_out_mb[idx] = if v < 0i64 { 0i64 } else { v } }
-    if save.SaveReader.get_optional_u64(pr, 15u16) is .Some(k) { pool.chem_out2_key[idx] = k }
-    if save.SaveReader.get_optional_i64(pr, 16u16) is .Some(v) { pool.chem_out2_mb[idx] = if v < 0i64 { 0i64 } else { v } }
-    if save.SaveReader.get_optional_i64(pr, 17u16) is .Some(v) { pool.fuel_ticks_rem[idx] = if v < 0i64 { 0i32 } else { v.to_i32() } }
-    if save.SaveReader.get_optional_i64(pr, 18u16) is .Some(v) { pool.fuel_fe_per_tick[idx] = if v < 0i64 { 0i64 } else { v } }
-    if save.SaveReader.get_optional_u8(pr, 19u16) is .Some(v) { pool.redstone_mode[idx] = v }
+    let (fi_k, fi_v): (u64, i64) = mt_norm_tank_pair(
+        save.SaveReader.get_optional_u64(pr, 5u16) ?? 0u64,
+        save.SaveReader.get_optional_i64(pr, 6u16) ?? 0i64,
+        pool.fluid_in_cap[idx],
+    )
+    pool.fluid_in_key[idx] = fi_k
+    pool.fluid_in_mb[idx] = fi_v
+    let (fo_k, fo_v): (u64, i64) = mt_norm_tank_pair(
+        save.SaveReader.get_optional_u64(pr, 7u16) ?? 0u64,
+        save.SaveReader.get_optional_i64(pr, 8u16) ?? 0i64,
+        pool.fluid_out_cap[idx],
+    )
+    pool.fluid_out_key[idx] = fo_k
+    pool.fluid_out_mb[idx] = fo_v
+    let (ci_k, ci_v): (u64, i64) = mt_norm_tank_pair(
+        save.SaveReader.get_optional_u64(pr, 9u16) ?? 0u64,
+        save.SaveReader.get_optional_i64(pr, 10u16) ?? 0i64,
+        pool.chem_in_cap[idx],
+    )
+    pool.chem_in_key[idx] = ci_k
+    pool.chem_in_mb[idx] = ci_v
+    let (ci2_k, ci2_v): (u64, i64) = mt_norm_tank_pair(
+        save.SaveReader.get_optional_u64(pr, 11u16) ?? 0u64,
+        save.SaveReader.get_optional_i64(pr, 12u16) ?? 0i64,
+        pool.chem_in2_cap[idx],
+    )
+    pool.chem_in2_key[idx] = ci2_k
+    pool.chem_in2_mb[idx] = ci2_v
+    let (co_k, co_v): (u64, i64) = mt_norm_tank_pair(
+        save.SaveReader.get_optional_u64(pr, 13u16) ?? 0u64,
+        save.SaveReader.get_optional_i64(pr, 14u16) ?? 0i64,
+        pool.chem_out_cap[idx],
+    )
+    pool.chem_out_key[idx] = co_k
+    pool.chem_out_mb[idx] = co_v
+    let (co2_k, co2_v): (u64, i64) = mt_norm_tank_pair(
+        save.SaveReader.get_optional_u64(pr, 15u16) ?? 0u64,
+        save.SaveReader.get_optional_i64(pr, 16u16) ?? 0i64,
+        pool.chem_out2_cap[idx],
+    )
+    pool.chem_out2_key[idx] = co2_k
+    pool.chem_out2_mb[idx] = co2_v
+    if save.SaveReader.get_optional_i64(pr, 17u16) is .Some(v) {
+        pool.fuel_ticks_rem[idx] = if v <= 0i64 {
+            0i32
+        } else if v > std.i32.MAX.to_i64() {
+            std.i32.MAX
+        } else {
+            v.to_i32()
+        }
+    }
+    if save.SaveReader.get_optional_i64(pr, 18u16) is .Some(v) {
+        let max_fft: i64 = if pool.kind[idx] == .GasBurningGen && pool.fuel_ticks_rem[idx] > 0i32 && pool.energy_cap[idx] > 0i64 {
+            pool.energy_cap[idx]
+        } else {
+            0i64
+        }
+        pool.fuel_fe_per_tick[idx] = if v <= 0i64 {
+            0i64
+        } else if v > max_fft {
+            max_fft
+        } else {
+            v
+        }
+    }
+    if save.SaveReader.get_optional_u8(pr, 19u16) is .Some(v) {
+        pool.redstone_mode[idx] = if v <= world_pool.REDSTONE_NEVER { v } else { world_pool.REDSTONE_IGNORE }
+    }
     if save.SaveReader.get_optional_bytes(pr, 20u16) is .Some(ib) {
         if resource.Inventory.deserialize_bin(ib) is .Some(inv) {
             if resource.Inventory.slot_count(inv) == resource.Inventory.slot_count(pool.input_inv[idx]) {
@@ -1285,6 +1433,13 @@ pub fn cardboard_capture_tile_mtlv(
     } else if bk == .DigitalMiner && pu < st.miners.len() {
         let mb: Vec<u8> = encode_miner_blob(st.miners[pu], false)
         save.SaveWriter.put_bytes(mut w, CB_TAG_PAYLOAD, mb.view_of())
+        if pu < st.miner_out_invs.len() {
+            let mib: Vec<u8> = resource.Inventory.serialize_bin(st.miner_out_invs[pu])
+            save.SaveWriter.put_bytes(mut w, CB_TAG_MINER_OUT_INV, mib.view_of())
+        }
+        if pu < st.miner_drop_keys.len() {
+            save.SaveWriter.put_u64(mut w, CB_TAG_MINER_DROP_KEY, st.miner_drop_keys[pu])
+        }
     }
     .Some(CardboardSnapshot {
         block_id: block_id
@@ -1319,6 +1474,22 @@ priv fn mt_decode_miner_res(raw: [u8]) -> Result<MinerState, save.SaveError> {
     }
 }
 
+priv fn mt_spec_block_kind(spec: MekBlockSpec) -> MekBlockKind {
+    match spec {
+        .Machine { .. } => .Machine,
+        .EnergyCube { .. } => .EnergyCube,
+        .Transmitter { .. } => .Transmitter,
+        .QioDriveArray => .QioDriveArray,
+        .QioNode { kind } => match kind {
+            .Dashboard => .QioDashboard,
+            .Importer => .QioImporter,
+            .Exporter => .QioExporter,
+            .RedstoneAdapter => .QioRedstoneAdapter,
+        },
+        .Block { kind, .. } => kind,
+    }
+}
+
 /// Restores a block from `mtlv_bytes` (produced by `cardboard_capture_tile_mtlv`, `cardboard_wrap`,
 /// or `Configurator` wrench) onto `(dim, x, y, z)`. If a `CardboardBox` currently occupies that
 /// position it is removed first; returns `false` if occupied by another block or snapshot invalid.
@@ -1333,21 +1504,90 @@ pub fn cardboard_unwrap(
     let .Some(r) = save.SaveReader.open(mtlv_bytes) else {
         return false
     }
+    if save.SaveReader.schema_ver(r) != CARDBOARD_MTLV_SCHEMA_VER {
+        return false
+    }
     let block_id: str = (save.SaveReader.get_optional_str(r, CB_TAG_BLOCK_ID) ?? "").clone()
-    let kind_raw: u16 = save.SaveReader.get_optional_u16(r, CB_TAG_KIND) ?? 0u16
-    if block_id.len() == 0u64 || mek_parse_block(block_id).is_none() {
+    if block_id.len() == 0u64 {
+        return false
+    }
+    let .Some(spec) = mek_parse_block(block_id) else {
+        return false
+    }
+    let .Some(kind_raw) = save.SaveReader.get_optional_u16(r, CB_TAG_KIND) else {
         return false
     }
     let .Some(bk) = mek_block_kind_from_u16(kind_raw) else {
         return false
     }
+    if bk != mt_spec_block_kind(spec) || cardboard_is_blacklisted(bk, false) {
+        return false
+    }
+    let had_box: bool = false
     if find_block_at(st, dim, x, y, z) is .Some((existing_bk, _)) {
         if existing_bk != .CardboardBox {
             return false
         }
+        had_box = true
+    }
+    // Pre-decode fallible payloads before breaking the existing CardboardBox or placing the block.
+    let pre_asm: Option<FormulaicAssemblicator> = if bk == .FormulaicAssemblicator {
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PAYLOAD) is .Some(ab) {
+            match mt_decode_asm_res(ab) {
+                .Ok(asm) => .Some(move asm),
+                .Err(_e) => return false,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let pre_miner: Option<MinerState> = if bk == .DigitalMiner {
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PAYLOAD) is .Some(mb) {
+            match mt_decode_miner_res(mb) {
+                .Ok(miner) => .Some(move miner),
+                .Err(_e) => return false,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let pre_miner_inv: Option<resource.Inventory> = if bk == .DigitalMiner {
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_MINER_OUT_INV) is .Some(mib) {
+            let .Some(inv) = resource.Inventory.deserialize_bin(mib) else {
+                return false
+            }
+            if resource.Inventory.slot_count(inv) != MT_MINER_INV_SLOTS {
+                return false
+            }
+            .Some(move inv)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let has_miner_dk: bool = false
+    let pre_miner_dk: u64 = 0u64
+    if bk == .DigitalMiner {
+        if save.SaveReader.get_optional_u64(r, CB_TAG_MINER_DROP_KEY) is .Some(dk) {
+            if dk != 0u64 && !resource.key_is_valid(resource.key_from_bits(dk)) {
+                return false
+            }
+            pre_miner_dk = dk
+            has_miner_dk = true
+        }
+    }
+    if had_box {
         let _: Vec<(u64, i64)> = mek_on_block_break(mut st, dim, x, y, z)
     }
     if !mek_on_block_place(mut st, block_id, dim, x, y, z) {
+        if had_box {
+            let _: bool = mek_on_block_place(mut st, "mekanism:cardboard_box", dim, x, y, z)
+        }
         return false
     }
     let .Some(h) = world_pool.WorldPool.get_at(st.world_pool, world_pool.DimPos.new(dim, x, y, z)) else {
@@ -1357,6 +1597,12 @@ pub fn cardboard_unwrap(
         return false
     }
     let du: u64 = dense.to_u64()
+    if du >= st.world_pool.dense_kind.len() || du >= st.world_payload.len() {
+        return false
+    }
+    if mek_block_kind_from_u16(st.world_pool.dense_kind[du]) != .Some(bk) {
+        return false
+    }
     if du < st.ports.modes.len() {
         if save.SaveReader.get_optional_bytes(r, CB_TAG_PORTS_MODES) is .Some(b) {
             st.ports.modes[du] = mt_restore_ports_6(mut st.ports.modes[du], b)
@@ -1389,7 +1635,7 @@ pub fn cardboard_unwrap(
                 st.energy_cubes.side_cfg[pu] = sc
             }
             if save.SaveReader.get_optional_u8(pr, 3u16) is .Some(rs) {
-                st.energy_cubes.redstone_mode[pu] = rs
+                st.energy_cubes.redstone_mode[pu] = if rs <= world_pool.REDSTONE_NEVER { rs } else { world_pool.REDSTONE_IGNORE }
             }
             if save.SaveReader.get_optional_bytes(pr, 4u16) is .Some(cb) {
                 if resource.Inventory.deserialize_bin(cb) is .Some(inv) {
@@ -1400,18 +1646,20 @@ pub fn cardboard_unwrap(
             }
         }
     } else if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
-        if save.SaveReader.get_optional_bytes(r, CB_TAG_PAYLOAD) is .Some(ab) {
-            match mt_decode_asm_res(ab) {
-                .Ok(asm) => st.assemblicators[pu] = move asm,
-                .Err(_e) => return false,
-            }
+        if pre_asm is .Some(asm) {
+            st.assemblicators[pu] = move asm
         }
     } else if bk == .DigitalMiner && pu < st.miners.len() {
-        if save.SaveReader.get_optional_bytes(r, CB_TAG_PAYLOAD) is .Some(mb) {
-            match mt_decode_miner_res(mb) {
-                .Ok(miner) => st.miners[pu] = move miner,
-                .Err(_e) => return false,
+        if pre_miner is .Some(miner) {
+            st.miners[pu] = move miner
+        }
+        if pre_miner_inv is .Some(inv) {
+            if pu < st.miner_out_invs.len() && resource.Inventory.slot_count(inv) == resource.Inventory.slot_count(st.miner_out_invs[pu]) {
+                st.miner_out_invs[pu] = move inv
             }
+        }
+        if has_miner_dk && pu < st.miner_drop_keys.len() {
+            st.miner_drop_keys[pu] = pre_miner_dk
         }
     }
     true
@@ -1505,7 +1753,7 @@ pub fn ConfiguratorMode.from_u8(raw: u8) -> Option<ConfiguratorMode> {
 pub fn ConfiguratorMode.cycle(mode: ConfiguratorMode, delta: i32) -> ConfiguratorMode {
     let m: i32 = CONFIGURATOR_MODE_COUNT.to_i32()
     let cur: i32 = ConfiguratorMode.to_u8(mode).to_i32()
-    let rem: i32 = (cur + delta) % m
+    let rem: i32 = (cur + (delta % m)) % m
     let next: u8 = (if rem < 0i32 { rem + m } else { rem }).to_u8()
     ConfiguratorMode.from_u8(next) ?? .ConfigItems
 }
@@ -1765,14 +2013,14 @@ pub fn configurator_use_on_block(
             let next_c: u8 = if paint_color <= TRANSIT_COLOR_MAX {
                 paint_color
             } else {
-                (st.transmitters.node_color[pu] + 1u8) % TRANSIT_COLOR_COUNT
+                ((st.transmitters.node_color[pu].to_u16() + 1u16) % TRANSIT_COLOR_COUNT.to_u16()).to_u8()
             }
             let _: bool = TransmitterGrid.set_color(mut st.transmitters, payload, next_c)
             res.new_color = next_c
             res.new_face_mode = TransmitterGrid.face_mode(st.transmitters, payload, face)
         } else {
             let cur_m: u8 = TransmitterGrid.face_mode(st.transmitters, payload, face)
-            let next_m: u8 = (cur_m + 1u8) % 4u8
+            let next_m: u8 = ((cur_m.to_u16() + 1u16) % 4u16).to_u8()
             let _: bool = TransmitterGrid.set_face_mode(mut st.transmitters, payload, face, next_m)
             let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut st.ports, dense, face, next_m == TX_FACE_NONE)
             res.new_face_mode = next_m
@@ -1910,7 +2158,7 @@ pub struct GaugeDropperResult {
 
 /// Voids all contents inside `dropper` and returns the dumped millibuckets.
 pub fn gauge_dropper_dump(mut dropper: GaugeDropperState) -> i64 {
-    let prev: i64 = dropper.amount_mb
+    let prev: i64 = if dropper.amount_mb > 0i64 { dropper.amount_mb } else { 0i64 }
     dropper.content_kind = .Empty
     dropper.key = 0u64
     dropper.amount_mb = 0i64
@@ -1927,13 +2175,14 @@ pub fn gauge_dropper_interact_tank(
     action: GaugeDropperAction,
 ) -> GaugeDropperResult {
     if action is .Dump {
+        let dirty: bool = dropper.amount_mb != 0i64 || dropper.key != 0u64 || !(dropper.content_kind is .Empty)
         let dumped: i64 = gauge_dropper_dump(mut dropper)
-        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: dumped, changed: dumped > 0i64 }
+        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: dumped, changed: dirty }
     }
     let want_kind: DropperContentKind = if is_chemical { .Chemical } else { .Fluid }
     let try_insert: bool = (action is .TransferOrExtract) && dropper.amount_mb > 0i64
     if try_insert {
-        if !(dropper.content_kind == want_kind) || dropper.key == 0u64 {
+        if !(dropper.content_kind == want_kind) || dropper.key == 0u64 || tank_mb < 0i64 || tank_cap <= 0i64 {
             return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
         }
         if tank_mb > 0i64 && tank_key != dropper.key {
@@ -1954,7 +2203,7 @@ pub fn gauge_dropper_interact_tank(
         return GaugeDropperResult { moved_mb: take, dumped_mb: 0i64, changed: true }
     }
     // Extract from tank into dropper.
-    if tank_mb <= 0i64 || tank_key == 0u64 {
+    if tank_mb <= 0i64 || tank_key == 0u64 || dropper.amount_mb < 0i64 || dropper.capacity_mb <= 0i64 {
         return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
     }
     if dropper.amount_mb > 0i64 && (!(dropper.content_kind == want_kind) || dropper.key != tank_key) {
@@ -2119,19 +2368,19 @@ pub fn mekatool_collect_extended_vein(
                 let dx: i32 = -1i32
                 while dx <= 1i32 && out.len() < cap {
                     if !(dx == 0i32 && dy == 0i32 && dz == 0i32) {
-                        let nx: i32 = cx + dx
-                        let ny: i32 = cy + dy
-                        let nz: i32 = cz + dz
-                        let adx: i32 = if nx >= origin_x { nx - origin_x } else { origin_x - nx }
-                        let ady: i32 = if ny >= origin_y { ny - origin_y } else { origin_y - ny }
-                        let adz: i32 = if nz >= origin_z { nz - origin_z } else { origin_z - nz }
-                        if adx <= max_radius && ady <= max_radius && adz <= max_radius {
-                            let nk: u64 = prim.BlockPos.new(nx, ny, nz).pack_u64()
-                            if !mt_vec_contains_u64(visited.view_of(), nk)
-                                && marrow.WorldRead.get_block(dim, nx, ny, nz) != 0u32
-                            {
-                                visited.push(nk)
-                                out.push((nx, ny, nz))
+                        if mt_offset_pos(cx, cy, cz, dx, dy, dz) is .Some((nx, ny, nz)) {
+                            let adx: i64 = if nx >= origin_x { nx.to_i64() - origin_x.to_i64() } else { origin_x.to_i64() - nx.to_i64() }
+                            let ady: i64 = if ny >= origin_y { ny.to_i64() - origin_y.to_i64() } else { origin_y.to_i64() - ny.to_i64() }
+                            let adz: i64 = if nz >= origin_z { nz.to_i64() - origin_z.to_i64() } else { origin_z.to_i64() - nz.to_i64() }
+                            let mr: i64 = max_radius.to_i64()
+                            if adx <= mr && ady <= mr && adz <= mr {
+                                let nk: u64 = prim.BlockPos.new(nx, ny, nz).pack_u64()
+                                if !mt_vec_contains_u64(visited.view_of(), nk)
+                                    && marrow.WorldRead.get_block(dim, nx, ny, nz) != 0u32
+                                {
+                                    visited.push(nk)
+                                    out.push((nx, ny, nz))
+                                }
                             }
                         }
                     }
@@ -2165,15 +2414,17 @@ pub fn mekatool_collect_blast_plane(
     while a <= r {
         let b: i32 = -r
         while b <= r {
-            let (bx, by, bz): (i32, i32, i32) = if face == world_pool.FACE_DOWN || face == world_pool.FACE_UP {
-                (origin_x + a, origin_y, origin_z + b)
+            let (odx, ody, odz): (i32, i32, i32) = if face == world_pool.FACE_DOWN || face == world_pool.FACE_UP {
+                (a, 0i32, b)
             } else if face == world_pool.FACE_NORTH || face == world_pool.FACE_SOUTH {
-                (origin_x + a, origin_y + b, origin_z)
+                (a, b, 0i32)
             } else {
-                (origin_x, origin_y + b, origin_z + a)
+                (0i32, b, a)
             }
-            if marrow.WorldRead.get_block(dim, bx, by, bz) != 0u32 {
-                out.push((bx, by, bz))
+            if mt_offset_pos(origin_x, origin_y, origin_z, odx, ody, odz) is .Some((bx, by, bz)) {
+                if marrow.WorldRead.get_block(dim, bx, by, bz) != 0u32 {
+                    out.push((bx, by, bz))
+                }
             }
             b += 1i32
         }
@@ -2261,21 +2512,21 @@ pub fn mekatool_execute_farming(
     while dz <= r {
         let dx: i32 = -r
         while dx <= r {
-            let bx: i32 = ox + dx
-            let bz: i32 = oz + dz
-            if marrow.WorldRead.get_block(dim, bx, oy, bz) == target_state {
-                if MekaToolState.consume_energy(mut t, MEKATOOL_FARMING_COST_PER_BLOCK) {
-                    marrow.WorldWrite.set_block(dim, bx, oy, bz, replacement_state)
-                    marrow.WorldWrite.mark_section_dirty(
-                        dim,
-                        prim.floor_div_i32(bx, 16i32),
-                        prim.floor_div_i32(oy, 16i32),
-                        prim.floor_div_i32(bz, 16i32),
-                    )
-                    changed += 1u32
-                    used += MEKATOOL_FARMING_COST_PER_BLOCK
-                } else {
-                    return (changed, used)
+            if mt_offset_pos(ox, oy, oz, dx, 0i32, dz) is .Some((bx, _, bz)) {
+                if marrow.WorldRead.get_block(dim, bx, oy, bz) == target_state {
+                    if MekaToolState.consume_energy(mut t, MEKATOOL_FARMING_COST_PER_BLOCK) {
+                        marrow.WorldWrite.set_block(dim, bx, oy, bz, replacement_state)
+                        marrow.WorldWrite.mark_section_dirty(
+                            dim,
+                            prim.floor_div_i32(bx, 16i32),
+                            prim.floor_div_i32(oy, 16i32),
+                            prim.floor_div_i32(bz, 16i32),
+                        )
+                        changed += 1u32
+                        used += MEKATOOL_FARMING_COST_PER_BLOCK
+                    } else {
+                        return (changed, used)
+                    }
                 }
             }
             dx += 1i32
@@ -2336,7 +2587,7 @@ pub fn mekatool_execute_shearing(
 
 /// Charges `cfg` by up to `amount` FE, returning accepted FE.
 pub fn ConfiguratorState.charge(mut cfg: ConfiguratorState, amount: i64) -> i64 {
-    if amount <= 0i64 || cfg.energy >= cfg.energy_cap {
+    if amount <= 0i64 || cfg.energy < 0i64 || cfg.energy >= cfg.energy_cap {
         return 0i64
     }
     let room: i64 = cfg.energy_cap - cfg.energy
@@ -2536,7 +2787,7 @@ pub fn AtomicDisassemblerState.new() -> AtomicDisassemblerState {
 
 /// Charges `d` by up to `amount` FE, returning accepted FE.
 pub fn AtomicDisassemblerState.charge(mut d: AtomicDisassemblerState, amount: i64) -> i64 {
-    if amount <= 0i64 || d.energy >= ATOMIC_DISASSEMBLER_CAP_FE {
+    if amount <= 0i64 || d.energy < 0i64 || d.energy >= ATOMIC_DISASSEMBLER_CAP_FE {
         return 0i64
     }
     let room: i64 = ATOMIC_DISASSEMBLER_CAP_FE - d.energy
@@ -2552,10 +2803,10 @@ pub fn AtomicDisassemblerState.mine_blocks(
     hardness: f32,
     block_count: u32,
 ) -> (u32, i64) {
-    if (d.mode is .Off) || block_count == 0u32 {
+    if (d.mode is .Off) || block_count == 0u32 || !std.f32.is_finite(hardness) || hardness < 0.0f32 {
         return (0u32, 0i64)
     }
-    let h: f64 = if !std.f32.is_finite(hardness) || hardness < 0.0f32 { 0.0f64 } else { hardness.to_f64() }
+    let h: f64 = hardness.to_f64()
     let spd_mult: i64 = match d.mode {
         .Slow => 1i64,
         .Normal => 2i64,
@@ -2652,7 +2903,7 @@ pub fn FlamethrowerState.new() -> FlamethrowerState {
 
 /// Adds up to `amount_mb` hydrogen into `ft`, returning accepted millibuckets.
 pub fn FlamethrowerState.fill(mut ft: FlamethrowerState, amount_mb: i64) -> i64 {
-    if amount_mb <= 0i64 || ft.hydrogen_mb >= FLAMETHROWER_HYDROGEN_CAP_MB {
+    if amount_mb <= 0i64 || ft.hydrogen_mb < 0i64 || ft.hydrogen_mb >= FLAMETHROWER_HYDROGEN_CAP_MB {
         return 0i64
     }
     let room: i64 = FLAMETHROWER_HYDROGEN_CAP_MB - ft.hydrogen_mb
@@ -2697,7 +2948,7 @@ pub fn ElectricBowState.new() -> ElectricBowState {
 
 /// Charges `bow` by up to `amount` FE, returning accepted FE.
 pub fn ElectricBowState.charge(mut bow: ElectricBowState, amount: i64) -> i64 {
-    if amount <= 0i64 || bow.energy >= ELECTRIC_BOW_CAP_FE {
+    if amount <= 0i64 || bow.energy < 0i64 || bow.energy >= ELECTRIC_BOW_CAP_FE {
         return 0i64
     }
     let room: i64 = ELECTRIC_BOW_CAP_FE - bow.energy
@@ -2743,7 +2994,7 @@ pub fn CanteenState.new() -> CanteenState {
 
 /// Fills `c` with up to `amount_mb` nutritional paste, returning accepted millibuckets.
 pub fn CanteenState.fill(mut c: CanteenState, amount_mb: i64) -> i64 {
-    if amount_mb <= 0i64 || c.paste_mb >= CANTEEN_CAP_MB {
+    if amount_mb <= 0i64 || c.paste_mb < 0i64 || c.paste_mb >= CANTEEN_CAP_MB {
         return 0i64
     }
     let room: i64 = CANTEEN_CAP_MB - c.paste_mb
@@ -2757,8 +3008,10 @@ pub fn CanteenState.drink(mut c: CanteenState, hunger_missing: i32) -> (i32, i64
     if hunger_missing <= 0i32 || c.paste_mb < CANTEEN_MB_PER_HALF_SHANK {
         return (0i32, 0i64)
     }
-    let afford: i32 = (c.paste_mb / CANTEEN_MB_PER_HALF_SHANK).to_i32()
-    let take_shanks: i32 = if hunger_missing < afford { hunger_missing } else { afford }
+    let afford: i64 = c.paste_mb / CANTEEN_MB_PER_HALF_SHANK
+    let want: i64 = hunger_missing.to_i64()
+    let take: i64 = if want < afford { want } else { afford }
+    let take_shanks: i32 = take.to_i32()
     let used: i64 = take_shanks.to_i64() * CANTEEN_MB_PER_HALF_SHANK
     c.paste_mb -= used
     (take_shanks, used)
@@ -2781,7 +3034,7 @@ pub fn EnergyTabletState.new() -> EnergyTabletState {
 
 /// Charges `tab` by up to `amount` FE, returning accepted FE.
 pub fn EnergyTabletState.charge(mut tab: EnergyTabletState, amount: i64) -> i64 {
-    if amount <= 0i64 || tab.energy >= ENERGY_TABLET_CAP_FE {
+    if amount <= 0i64 || tab.energy < 0i64 || tab.energy >= ENERGY_TABLET_CAP_FE {
         return 0i64
     }
     let room: i64 = ENERGY_TABLET_CAP_FE - tab.energy
@@ -2926,13 +3179,20 @@ pub fn SeismicReaderState.scan_column(
     }
     sr.energy -= SEISMIC_READER_USE_COST_FE
     let out: Vec<(i32, u32)> = Vec.new<(i32, u32)>()
-    let y: i32 = min_y
-    while y <= max_y {
-        let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
-        if sid != 0u32 {
-            out.push((y, sid))
+    let lo_y: i32 = if min_y < prim.BLOCK_POS_Y_MIN { prim.BLOCK_POS_Y_MIN } else { min_y }
+    let hi_y: i32 = if max_y > prim.BLOCK_POS_Y_MAX { prim.BLOCK_POS_Y_MAX } else { max_y }
+    if lo_y <= hi_y {
+        let y: i32 = lo_y
+        while y <= hi_y {
+            let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+            if sid != 0u32 {
+                out.push((y, sid))
+            }
+            if y == hi_y {
+                break
+            }
+            y += 1i32
         }
-        y += 1i32
     }
     .Some(move out)
 }
@@ -2980,9 +3240,11 @@ pub fn ConfigurationCardData.clear(mut card: ConfigurationCardData) {
     card.extra_mtlv.clear()
 }
 
+priv const CONFIG_CARD_MTLV_VER: u16 = 1u16
+
 /// Encodes `card` into tagged `MTLV` bytes.
 pub fn ConfigurationCardData.encode_mtlv(card: ConfigurationCardData) -> Vec<u8> {
-    let w: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 64u64 + card.extra_mtlv.len())
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(CONFIG_CARD_MTLV_VER, 64u64 + card.extra_mtlv.len())
     save.SaveWriter.put_bool(mut w, 1u16, card.has_data)
     save.SaveWriter.put_u16(mut w, 2u16, card.kind_tag)
     save.SaveWriter.put_u32(mut w, 3u16, card.side_cfg)
@@ -2998,6 +3260,9 @@ pub fn ConfigurationCardData.encode_mtlv(card: ConfigurationCardData) -> Vec<u8>
 /// Decodes a `ConfigurationCardData` from tagged `MTLV` bytes.
 pub fn ConfigurationCardData.decode_mtlv(raw: [u8]) -> Option<ConfigurationCardData> {
     let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    if save.SaveReader.schema_ver(r) != CONFIG_CARD_MTLV_VER {
         return .None
     }
     let out: ConfigurationCardData = ConfigurationCardData.empty()
@@ -3299,7 +3564,7 @@ pub fn mek_decode_item_mcp1(raw: [u8]) -> Option<MekItemMcpData> {
         }
         let fk: u64 = wire.get_u64_le(fb, 0u64)
         let fv: i64 = wire.get_i64_le(fb, 8u64)
-        if fv < 0i64 {
+        if fv < 0i64 || (fk == 0u64 && fv > 0i64) {
             return .None
         }
         out.fluid_key = fk
@@ -3311,7 +3576,7 @@ pub fn mek_decode_item_mcp1(raw: [u8]) -> Option<MekItemMcpData> {
         }
         let ck: u64 = wire.get_u64_le(cb, 0u64)
         let cv: i64 = wire.get_i64_le(cb, 8u64)
-        if cv < 0i64 {
+        if cv < 0i64 || (ck == 0u64 && cv > 0i64) {
             return .None
         }
         out.chem_key = ck
@@ -3484,8 +3749,8 @@ pub fn mek_decode_energy_cube_mcp1(
         return .None
     }
     let cube: EnergyCube = EnergyCube.new(tier)
-    if d.energy > 0i64 {
-        let _: i64 = EnergyCube.insert(mut cube, d.energy, false)
+    if cube.tier != .Creative && d.energy > 0i64 {
+        cube.energy = if d.energy > cube.capacity { cube.capacity } else { d.energy }
     }
     .Some(cube)
 }
@@ -3516,6 +3781,9 @@ pub fn mek_decode_jetpack_mcp1(
         return .None
     }
     if !(d.kind is .Jetpack) {
+        return .None
+    }
+    if d.chem_mb > 0i64 && d.chem_key != chemical_key(CHEM_HYDROGEN).bits {
         return .None
     }
     let jp: StandaloneJetpackState = StandaloneJetpackState.new((d.flags & 1u8) != 0u8)
@@ -3586,6 +3854,9 @@ pub fn mek_decode_gauge_dropper_mcp1(
         return .None
     }
     if !(d.kind is .GaugeDropper) {
+        return .None
+    }
+    if d.fluid_mb > 0i64 && d.chem_mb > 0i64 {
         return .None
     }
     let gd: GaugeDropperState = GaugeDropperState.new()
@@ -3690,13 +3961,18 @@ pub fn cardboard_wrap_to_mcp1(
     z: i32,
     mut table: component.ComponentInternTable,
 ) -> Option<u32> {
-    let .Some(snap_mtlv) = cardboard_wrap(mut st, dim, x, y, z) else {
+    let .Some(snap) = cardboard_capture_tile_mtlv(st, dim, x, y, z) else {
         return .None
     }
     let d: MekItemMcpData = MekItemMcpData.empty()
     d.kind = .CardboardBox
-    d.block_data = move snap_mtlv
-    mek_intern_item_mcp1(mut table, d)
+    d.block_data = move snap.mtlv_bytes
+    let .Some(mid) = mek_intern_item_mcp1(mut table, d) else {
+        return .None
+    }
+    let _: Vec<(u64, i64)> = mek_on_block_break(mut st, dim, x, y, z)
+    let _: bool = mek_on_block_place(mut st, "mekanism:cardboard_box", dim, x, y, z)
+    .Some(mid)
 }
 
 /// Unwraps a `CardboardBox` stored under `meta_id` in `table` back onto `(dim, x, y, z)` in `st`.
@@ -3776,11 +4052,20 @@ pub fn cardboard_unwrap_world_block(
     let .Some(r) = save.SaveReader.open(d.block_data.view_of()) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != CARDBOARD_MTLV_SCHEMA_VER {
+        return .None
+    }
     let .Some(bid_ref) = save.SaveReader.get_optional_str(r, 100u16) else {
         return .None
     }
     let bid: str = bid_ref.clone()
+    if bid.len() == 0u64 {
+        return .None
+    }
     let .Some(bstate) = save.SaveReader.get_optional_u32(r, 101u16) else {
+        return .None
+    }
+    if bstate == 0u32 {
         return .None
     }
     let payload: Vec<u8> = match save.SaveReader.get_optional_bytes(r, 102u16) {

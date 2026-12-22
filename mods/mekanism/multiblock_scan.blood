@@ -68,6 +68,109 @@ priv fn mbs_valve_port_spec(kind: MbKind) -> (world_pool.PortMode, u8) {
     }
 }
 
+priv fn mbs_find_existing_root(
+    st: MekModState,
+    kind: MbKind,
+    dim: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+) -> world_pool.WorldHandle {
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return world_pool.WORLD_HANDLE_INVALID
+    }
+    let min_x_i: i64 = min_x.to_i64()
+    let min_y_i: i64 = min_y.to_i64()
+    let min_z_i: i64 = min_z.to_i64()
+    let max_x_i: i64 = max_x.to_i64()
+    let max_y_i: i64 = max_y.to_i64()
+    let max_z_i: i64 = max_z.to_i64()
+    let y: i64 = min_y_i
+    while y <= max_y_i {
+        let z: i64 = min_z_i
+        while z <= max_z_i {
+            let x: i64 = min_x_i
+            while x <= max_x_i {
+                let ignored: bool = mbs_is_chamfer_ignored(
+                    kind,
+                    (x - min_x_i).to_u32(),
+                    (y - min_y_i).to_u32(),
+                    (z - min_z_i).to_u32(),
+                )
+                if !ignored {
+                    if mbs_kind_at(st, dim, x.to_i32(), y.to_i32(), z.to_i32()) is .Some((h, bk, _)) {
+                        if mek_block_mb_role(kind, bk) != graph.ROLE_EMPTY || (kind == .EvapTower && bk == .AdvancedSolarGenerator) {
+                            let r: world_pool.WorldHandle = world_pool.WorldPool.multiblock_root(st.world_pool, h)
+                            if world_pool.WorldHandle.is_valid(r) {
+                                return r
+                            }
+                        }
+                    }
+                }
+                x += 1i64
+            }
+            z += 1i64
+        }
+        y += 1i64
+    }
+    world_pool.WORLD_HANDLE_INVALID
+}
+
+priv fn mbs_is_region_chamfered(
+    st: MekModState,
+    kind: MbKind,
+    dim: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+) -> bool {
+    let side: i64 = if kind == .FusionReactor {
+        5i64
+    } else if kind == .Sps {
+        7i64
+    } else {
+        return false
+    }
+    if max_x.to_i64() - min_x.to_i64() + 1i64 != side
+        || max_y.to_i64() - min_y.to_i64() + 1i64 != side
+        || max_z.to_i64() - min_z.to_i64() + 1i64 != side
+    {
+        return false
+    }
+    let min_x_i: i64 = min_x.to_i64()
+    let min_y_i: i64 = min_y.to_i64()
+    let min_z_i: i64 = min_z.to_i64()
+    let dy: i64 = 0i64
+    while dy < side {
+        let dz: i64 = 0i64
+        while dz < side {
+            let dx: i64 = 0i64
+            while dx < side {
+                if mbs_is_chamfer_ignored(kind, dx.to_u32(), dy.to_u32(), dz.to_u32()) {
+                    let is_frame: bool = if mbs_kind_at(st, dim, (min_x_i + dx).to_i32(), (min_y_i + dy).to_i32(), (min_z_i + dz).to_i32()) is .Some((_, bk, _)) {
+                        mek_block_mb_role(kind, bk) == graph.ROLE_FRAME
+                    } else {
+                        false
+                    }
+                    if !is_frame {
+                        return true
+                    }
+                }
+                dx += 1i64
+            }
+            dz += 1i64
+        }
+        dy += 1i64
+    }
+    false
+}
+
 priv fn mbs_set_region_roots_and_ports(
     mut st: MekModState,
     kind: MbKind,
@@ -80,44 +183,69 @@ priv fn mbs_set_region_roots_and_ports(
     max_z: i32,
     root: world_pool.WorldHandle,
     bind_ports: bool,
+    skip_chamfer: bool,
+    match_root: world_pool.WorldHandle,
 ) {
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return
+    }
+    if !bind_ports && !world_pool.WorldHandle.is_valid(match_root) {
+        return
+    }
     let (pmode, pmask): (world_pool.PortMode, u8) = mbs_valve_port_spec(kind)
-    let y: i32 = min_y
-    while y <= max_y {
-        let z: i32 = min_z
-        while z <= max_z {
-            let x: i32 = min_x
-            while x <= max_x {
-                let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
-                if world_pool.WorldPool.get_at(st.world_pool, pos) is .Some(h) {
-                    let kraw: u16 = match world_pool.WorldPool.kind_of(st.world_pool, h) {
-                        .Some(k) => k,
-                        .None => 0u16,
-                    }
-                    if mek_block_kind_from_u16(kraw) is .Some(bk) {
-                        if mek_block_mb_role(kind, bk) != graph.ROLE_EMPTY || (kind == .EvapTower && bk == .AdvancedSolarGenerator) {
-                            let _ok: bool = world_pool.WorldPool.set_multiblock_root(mut st.world_pool, h, root)
-                            if mek_block_is_mb_port(bk) {
-                                if world_pool.WorldPool.dense_of(st.world_pool, h) is .Some(d) {
-                                    let f: u8 = 0u8
-                                    while f < world_pool.FACE_COUNT {
-                                        if bind_ports {
-                                            let _p: bool = world_pool.SidePortTable.set_mode(mut st.ports, d, f, pmask, pmode)
-                                        } else {
-                                            let _p: bool = world_pool.SidePortTable.set_mode(mut st.ports, d, f, 0u8, .Disabled)
+    let min_x_i: i64 = min_x.to_i64()
+    let min_y_i: i64 = min_y.to_i64()
+    let min_z_i: i64 = min_z.to_i64()
+    let max_x_i: i64 = max_x.to_i64()
+    let max_y_i: i64 = max_y.to_i64()
+    let max_z_i: i64 = max_z.to_i64()
+    let y: i64 = min_y_i
+    while y <= max_y_i {
+        let z: i64 = min_z_i
+        while z <= max_z_i {
+            let x: i64 = min_x_i
+            while x <= max_x_i {
+                let skip: bool = skip_chamfer && bind_ports && mbs_is_chamfer_ignored(
+                    kind,
+                    (x - min_x_i).to_u32(),
+                    (y - min_y_i).to_u32(),
+                    (z - min_z_i).to_u32(),
+                )
+                if !skip {
+                    let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x.to_i32(), y.to_i32(), z.to_i32())
+                    if world_pool.WorldPool.get_at(st.world_pool, pos) is .Some(h) {
+                        let owned_match: bool = bind_ports || world_pool.WorldPool.multiblock_root(st.world_pool, h) == match_root
+                        if owned_match {
+                            let kraw: u16 = match world_pool.WorldPool.kind_of(st.world_pool, h) {
+                                .Some(k) => k,
+                                .None => 0u16,
+                            }
+                            if mek_block_kind_from_u16(kraw) is .Some(bk) {
+                                if mek_block_mb_role(kind, bk) != graph.ROLE_EMPTY || (kind == .EvapTower && bk == .AdvancedSolarGenerator) {
+                                    let _ok: bool = world_pool.WorldPool.set_multiblock_root(mut st.world_pool, h, root)
+                                    if mek_block_is_mb_port(bk) {
+                                        if world_pool.WorldPool.dense_of(st.world_pool, h) is .Some(d) {
+                                            let f: u8 = 0u8
+                                            while f < world_pool.FACE_COUNT {
+                                                if bind_ports {
+                                                    let _p: bool = world_pool.SidePortTable.set_mode(mut st.ports, d, f, pmask, pmode)
+                                                } else {
+                                                    let _p: bool = world_pool.SidePortTable.set_mode(mut st.ports, d, f, 0u8, .Disabled)
+                                                }
+                                                f += 1u8
+                                            }
                                         }
-                                        f += 1u8
                                     }
                                 }
                             }
                         }
                     }
                 }
-                x += 1i32
+                x += 1i64
             }
-            z += 1i32
+            z += 1i64
         }
-        y += 1i32
+        y += 1i64
     }
 }
 
@@ -174,23 +302,29 @@ priv fn mbs_collect_bounds(
     let span_lim_x: i64 = if spec.max_x < MBS_MAX_SPAN { spec.max_x.to_i64() } else { MBS_MAX_SPAN.to_i64() }
     let span_lim_y: i64 = if spec.max_y < MBS_MAX_SPAN { spec.max_y.to_i64() } else { MBS_MAX_SPAN.to_i64() }
     let span_lim_z: i64 = if spec.max_z < MBS_MAX_SPAN { spec.max_z.to_i64() } else { MBS_MAX_SPAN.to_i64() }
-    // Use an exact window of `spec.max_* * 2` as a flat cap via `st.mb_bfs_scratch` + visited bitset in `mb_role_scratch`.
-    let win_rx: i32 = spec.max_x.to_i32()
-    let win_ry: i32 = spec.max_y.to_i32()
-    let win_rz: i32 = spec.max_z.to_i32()
-    let ox: i32 = start_x - win_rx
-    let oy: i32 = start_y - win_ry
-    let oz: i32 = start_z - win_rz
-    let wsx: u32 = spec.max_x * 2u32 + 1u32
-    let wsy: u32 = spec.max_y * 2u32 + 1u32
-    let wsz: u32 = spec.max_z * 2u32 + 1u32
-    // Guard against integer wrap near extreme i32 coordinates.
-    if start_x.to_i64() - win_rx.to_i64() < prim.BLOCK_POS_XZ_MIN.to_i64() - 64i64
-        || start_y.to_i64() - win_ry.to_i64() < prim.BLOCK_POS_Y_MIN.to_i64() - 64i64
-        || start_z.to_i64() - win_rz.to_i64() < prim.BLOCK_POS_XZ_MIN.to_i64() - 64i64
+    // Guard against integer underflow/overflow near extreme coordinates before subtracting.
+    let sx_i64: i64 = start_x.to_i64()
+    let sy_i64: i64 = start_y.to_i64()
+    let sz_i64: i64 = start_z.to_i64()
+    if sx_i64 - span_lim_x < prim.BLOCK_POS_XZ_MIN.to_i64() - 64i64
+        || sy_i64 - span_lim_y < prim.BLOCK_POS_Y_MIN.to_i64() - 64i64
+        || sz_i64 - span_lim_z < prim.BLOCK_POS_XZ_MIN.to_i64() - 64i64
+        || sx_i64 + span_lim_x > prim.BLOCK_POS_XZ_MAX.to_i64() + 64i64
+        || sy_i64 + span_lim_y > prim.BLOCK_POS_Y_MAX.to_i64() + 64i64
+        || sz_i64 + span_lim_z > prim.BLOCK_POS_XZ_MAX.to_i64() + 64i64
     {
         return .None
     }
+    // Use an exact window of `span_lim_* * 2 + 1` as a flat cap via `st.mb_bfs_scratch` + visited array in `mb_role_scratch`.
+    let win_rx: i32 = span_lim_x.to_i32()
+    let win_ry: i32 = span_lim_y.to_i32()
+    let win_rz: i32 = span_lim_z.to_i32()
+    let ox: i32 = start_x - win_rx
+    let oy: i32 = start_y - win_ry
+    let oz: i32 = start_z - win_rz
+    let wsx: u32 = (span_lim_x * 2i64 + 1i64).to_u32()
+    let wsy: u32 = (span_lim_y * 2i64 + 1i64).to_u32()
+    let wsz: u32 = (span_lim_z * 2i64 + 1i64).to_u32()
 
     // Fast path: check immediate neighborhood via `st.world_pool.count()`.
     if world_pool.WorldPool.count(st.world_pool).to_u64() < MBS_MIN_BLOCKS {
@@ -349,28 +483,48 @@ priv fn mbs_find_root_handle(
     max_x: i32,
     max_y: i32,
     max_z: i32,
+    skip_chamfer: bool,
 ) -> Option<world_pool.WorldHandle> {
-    if mbs_kind_at(st, dim, min_x, min_y, min_z) is .Some((h0, bk0, _)) {
-        if mek_block_mb_role(kind, bk0) != graph.ROLE_EMPTY {
-            return .Some(h0)
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return .None
+    }
+    if !(skip_chamfer && mbs_is_chamfer_ignored(kind, 0u32, 0u32, 0u32)) {
+        if mbs_kind_at(st, dim, min_x, min_y, min_z) is .Some((h0, bk0, _)) {
+            if mek_block_mb_role(kind, bk0) != graph.ROLE_EMPTY {
+                return .Some(h0)
+            }
         }
     }
-    let y: i32 = min_y
-    while y <= max_y {
-        let z: i32 = min_z
-        while z <= max_z {
-            let x: i32 = min_x
-            while x <= max_x {
-                if mbs_kind_at(st, dim, x, y, z) is .Some((h, bk, _)) {
-                    if mek_block_mb_role(kind, bk) != graph.ROLE_EMPTY {
-                        return .Some(h)
+    let min_x_i: i64 = min_x.to_i64()
+    let min_y_i: i64 = min_y.to_i64()
+    let min_z_i: i64 = min_z.to_i64()
+    let max_x_i: i64 = max_x.to_i64()
+    let max_y_i: i64 = max_y.to_i64()
+    let max_z_i: i64 = max_z.to_i64()
+    let y: i64 = min_y_i
+    while y <= max_y_i {
+        let z: i64 = min_z_i
+        while z <= max_z_i {
+            let x: i64 = min_x_i
+            while x <= max_x_i {
+                let skip: bool = skip_chamfer && mbs_is_chamfer_ignored(
+                    kind,
+                    (x - min_x_i).to_u32(),
+                    (y - min_y_i).to_u32(),
+                    (z - min_z_i).to_u32(),
+                )
+                if !skip {
+                    if mbs_kind_at(st, dim, x.to_i32(), y.to_i32(), z.to_i32()) is .Some((h, bk, _)) {
+                        if mek_block_mb_role(kind, bk) != graph.ROLE_EMPTY {
+                            return .Some(h)
+                        }
                     }
                 }
-                x += 1i32
+                x += 1i64
             }
-            z += 1i32
+            z += 1i64
         }
-        y += 1i32
+        y += 1i64
     }
     .None
 }
@@ -387,23 +541,33 @@ priv fn mbs_is_chamfer_ignored(kind: MbKind, dx: u32, dy: u32, dz: u32) -> bool 
 
 /// Counts placed `RotationalComplex` blocks inside the interior of a validated `Turbine` region.
 pub fn mek_count_turbine_rotational_complex(st: MekModState, dim: i32, res: graph.MbResult) -> u32 {
+    if res.max_x.to_i64() - res.min_x.to_i64() < 2i64
+        || res.max_y.to_i64() - res.min_y.to_i64() < 2i64
+        || res.max_z.to_i64() - res.min_z.to_i64() < 2i64
+        || world_pool.WorldPool.count(st.world_pool) == 0u32
+    {
+        return 0u32
+    }
     let count: u32 = 0u32
-    let y: i32 = res.min_y + 1i32
-    while y < res.max_y {
-        let z: i32 = res.min_z + 1i32
-        while z < res.max_z {
-            let x: i32 = res.min_x + 1i32
-            while x < res.max_x {
-                if mbs_kind_at(st, dim, x, y, z) is .Some((_, bk, _)) {
+    let y: i64 = res.min_y.to_i64() + 1i64
+    let y_end: i64 = res.max_y.to_i64()
+    while y < y_end {
+        let z: i64 = res.min_z.to_i64() + 1i64
+        let z_end: i64 = res.max_z.to_i64()
+        while z < z_end {
+            let x: i64 = res.min_x.to_i64() + 1i64
+            let x_end: i64 = res.max_x.to_i64()
+            while x < x_end {
+                if mbs_kind_at(st, dim, x.to_i32(), y.to_i32(), z.to_i32()) is .Some((_, bk, _)) {
                     if bk == .RotationalComplex {
                         count += 1u32
                     }
                 }
-                x += 1i32
+                x += 1i64
             }
-            z += 1i32
+            z += 1i64
         }
-        y += 1i32
+        y += 1i64
     }
     count
 }
@@ -411,41 +575,58 @@ pub fn mek_count_turbine_rotational_complex(st: MekModState, dim: i32, res: grap
 /// Returns `true` when a validated `Turbine` region meets upstream odd-square footprint rules
 /// (`width == depth`, `width % 2 == 1`, `5..=17`) and contains at least one `RotationalComplex`.
 pub fn mek_validate_turbine_upstream(st: MekModState, dim: i32, res: graph.MbResult) -> bool {
-    if !res.valid {
+    if !res.valid || res.max_x < res.min_x || res.max_y < res.min_y || res.max_z < res.min_z {
         return false
     }
-    let rx: u32 = (res.max_x - res.min_x + 1i32).to_u32()
-    let ry: u32 = (res.max_y - res.min_y + 1i32).to_u32()
-    let rz: u32 = (res.max_z - res.min_z + 1i32).to_u32()
-    if rx != rz || (rx % 2u32) == 0u32 || rx < 5u32 || rx > 17u32 || ry < 5u32 || ry > 18u32 {
+    let rx: i64 = res.max_x.to_i64() - res.min_x.to_i64() + 1i64
+    let ry: i64 = res.max_y.to_i64() - res.min_y.to_i64() + 1i64
+    let rz: i64 = res.max_z.to_i64() - res.min_z.to_i64() + 1i64
+    if rx != rz || (rx % 2i64) == 0i64 || rx < 5i64 || rx > 17i64 || ry < 5i64 || ry > 18i64 {
         return false
     }
     mek_count_turbine_rotational_complex(st, dim, res) >= 1u32
 }
 
-priv fn mbs_count_controllers(st: MekModState, kind: MbKind, dim: i32, res: graph.MbResult) -> u32 {
+priv fn mbs_count_controllers(st: MekModState, kind: MbKind, dim: i32, res: graph.MbResult, skip_chamfer: bool) -> u32 {
     let target: MekBlockKind = match kind {
         .EvapTower => .ThermalEvaporationController,
         .FusionReactor => .FusionReactorController,
         _ => return 0u32,
     }
+    if res.min_x > res.max_x || res.min_y > res.max_y || res.min_z > res.max_z {
+        return 0u32
+    }
     let count: u32 = 0u32
-    let y: i32 = res.min_y
-    while y <= res.max_y {
-        let z: i32 = res.min_z
-        while z <= res.max_z {
-            let x: i32 = res.min_x
-            while x <= res.max_x {
-                if mbs_kind_at(st, dim, x, y, z) is .Some((_, bk, _)) {
-                    if bk == target {
-                        count += 1u32
+    let min_x_i: i64 = res.min_x.to_i64()
+    let min_y_i: i64 = res.min_y.to_i64()
+    let min_z_i: i64 = res.min_z.to_i64()
+    let max_x_i: i64 = res.max_x.to_i64()
+    let max_y_i: i64 = res.max_y.to_i64()
+    let max_z_i: i64 = res.max_z.to_i64()
+    let y: i64 = min_y_i
+    while y <= max_y_i {
+        let z: i64 = min_z_i
+        while z <= max_z_i {
+            let x: i64 = min_x_i
+            while x <= max_x_i {
+                let skip: bool = skip_chamfer && mbs_is_chamfer_ignored(
+                    kind,
+                    (x - min_x_i).to_u32(),
+                    (y - min_y_i).to_u32(),
+                    (z - min_z_i).to_u32(),
+                )
+                if !skip {
+                    if mbs_kind_at(st, dim, x.to_i32(), y.to_i32(), z.to_i32()) is .Some((_, bk, _)) {
+                        if bk == target {
+                            count += 1u32
+                        }
                     }
                 }
-                x += 1i32
+                x += 1i64
             }
-            z += 1i32
+            z += 1i64
         }
-        y += 1i32
+        y += 1i64
     }
     count
 }
@@ -535,13 +716,19 @@ priv fn mbs_scan_turbine(st: MekModState, dim: i32, res: graph.MbResult) -> (u32
     let vents: u32 = 0u32
     let condensers: u32 = 0u32
     let coils: u32 = 0u32
-    let y: i32 = res.min_y
-    while y <= res.max_y {
-        let z: i32 = res.min_z
-        while z <= res.max_z {
-            let x: i32 = res.min_x
-            while x <= res.max_x {
-                if mbs_kind_at(st, dim, x, y, z) is .Some((_, bk, _)) {
+    if res.min_x > res.max_x || res.min_y > res.max_y || res.min_z > res.max_z {
+        return (0u32, 0u32, 0u32, 0u32, 0u32)
+    }
+    let y: i64 = res.min_y.to_i64()
+    let y_end: i64 = res.max_y.to_i64()
+    while y <= y_end {
+        let z: i64 = res.min_z.to_i64()
+        let z_end: i64 = res.max_z.to_i64()
+        while z <= z_end {
+            let x: i64 = res.min_x.to_i64()
+            let x_end: i64 = res.max_x.to_i64()
+            while x <= x_end {
+                if mbs_kind_at(st, dim, x.to_i32(), y.to_i32(), z.to_i32()) is .Some((_, bk, _)) {
                     match bk {
                         .TurbineRotor => rotors += 1u32,
                         .PressureDisperser => dispersers += 1u32,
@@ -551,11 +738,11 @@ priv fn mbs_scan_turbine(st: MekModState, dim: i32, res: graph.MbResult) -> (u32
                         _ => {},
                     }
                 }
-                x += 1i32
+                x += 1i64
             }
-            z += 1i32
+            z += 1i64
         }
-        y += 1i32
+        y += 1i64
     }
     (rotors * 2u32, dispersers, vents, condensers, coils)
 }
@@ -669,6 +856,12 @@ priv fn mbs_scan_and_form_impl(
     let .Some((min_x, min_y, min_z, max_x, max_y, max_z)) = mbs_collect_bounds(mut st, kind, spec, dim, x, y, z) else {
         return .None
     }
+    if min_x < prim.BLOCK_POS_XZ_MIN || max_x > prim.BLOCK_POS_XZ_MAX
+        || min_y < prim.BLOCK_POS_Y_MIN || max_y > prim.BLOCK_POS_Y_MAX
+        || min_z < prim.BLOCK_POS_XZ_MIN || max_z > prim.BLOCK_POS_XZ_MAX
+    {
+        return .None
+    }
 
     let ox: i32 = min_x - 1i32
     let oy: i32 = min_y - 1i32
@@ -742,8 +935,51 @@ priv fn mbs_scan_and_form_impl(
         }
     }
 
-    let res: graph.MbResult = if strict && (kind == .FusionReactor || kind == .Sps) {
-        mb_validate_chamfered(kind, ox, oy, oz, sx, sy, sz, st.mb_role_scratch.view_of(), min_x, min_y, min_z, false)
+    let is_chamfered: bool = false
+    let res: graph.MbResult = if kind == .FusionReactor || kind == .Sps {
+        if strict {
+            is_chamfered = true
+            mb_validate_chamfered(kind, ox, oy, oz, sx, sy, sz, st.mb_role_scratch.view_of(), min_x, min_y, min_z, false)
+        } else {
+            let solid_res: graph.MbResult = graph.MultiblockSolver.validate(
+                mut st.mb_pool.solver,
+                spec,
+                ox,
+                oy,
+                oz,
+                sx,
+                sy,
+                sz,
+                st.mb_role_scratch.view_of(),
+                x,
+                y,
+                z,
+            )
+            if solid_res.valid {
+                solid_res
+            } else if solid_res.err_code == graph.MB_ERR_BAD_FRAME || solid_res.err_code == graph.MB_ERR_BAD_WALL {
+                let want: i64 = if kind == .FusionReactor { 5i64 } else { 7i64 }
+                if solid_res.max_x.to_i64() - solid_res.min_x.to_i64() + 1i64 == want
+                    && solid_res.max_y.to_i64() - solid_res.min_y.to_i64() + 1i64 == want
+                    && solid_res.max_z.to_i64() - solid_res.min_z.to_i64() + 1i64 == want
+                {
+                    let ch: graph.MbResult = mb_validate_chamfered(
+                        kind, ox, oy, oz, sx, sy, sz, st.mb_role_scratch.view_of(),
+                        solid_res.min_x, solid_res.min_y, solid_res.min_z, false,
+                    )
+                    if ch.valid {
+                        is_chamfered = true
+                        ch
+                    } else {
+                        solid_res
+                    }
+                } else {
+                    solid_res
+                }
+            } else {
+                solid_res
+            }
+        }
     } else {
         MekMbPool.validate(
             mut st.mb_pool,
@@ -760,12 +996,12 @@ priv fn mbs_scan_and_form_impl(
             z,
         )
     }
-    if !res.valid {
+    if !res.valid || res.max_x < res.min_x || res.max_y < res.min_y || res.max_z < res.min_z {
         return .None
     }
-    let rx: u32 = (res.max_x - res.min_x + 1i32).to_u32()
-    let ry: u32 = (res.max_y - res.min_y + 1i32).to_u32()
-    let rz: u32 = (res.max_z - res.min_z + 1i32).to_u32()
+    let rx: u32 = (res.max_x.to_i64() - res.min_x.to_i64() + 1i64).to_u32()
+    let ry: u32 = (res.max_y.to_i64() - res.min_y.to_i64() + 1i64).to_u32()
+    let rz: u32 = (res.max_z.to_i64() - res.min_z.to_i64() + 1i64).to_u32()
     if rx < 3u32 || ry < 3u32 || rz < 3u32 {
         return .None
     }
@@ -782,7 +1018,7 @@ priv fn mbs_scan_and_form_impl(
 
     // Require an exact single controller on Evaporation Towers and Fusion Reactors.
     if kind == .EvapTower || kind == .FusionReactor {
-        if mbs_count_controllers(st, kind, dim, res) != 1u32 {
+        if mbs_count_controllers(st, kind, dim, res, is_chamfered) != 1u32 {
             return .None
         }
     }
@@ -799,33 +1035,39 @@ priv fn mbs_scan_and_form_impl(
     }
 
     // Reject if any stray unrelated placed block sits inside the bounding box.
-    let cy: i32 = res.min_y
-    while cy <= res.max_y {
-        let cz: i32 = res.min_z
-        while cz <= res.max_z {
-            let cx: i32 = res.min_x
-            while cx <= res.max_x {
-                if mbs_kind_at(st, dim, cx, cy, cz) is .Some((h, bk, _)) {
-                    let allowed_solar: bool = kind == .EvapTower && bk == .AdvancedSolarGenerator && cy == res.max_y
-                        && (cx == res.min_x || cx == res.max_x) && (cz == res.min_z || cz == res.max_z)
-                    let allowed_chamfer: bool = mbs_is_chamfer_ignored(
+    let rmin_x_i: i64 = res.min_x.to_i64()
+    let rmin_y_i: i64 = res.min_y.to_i64()
+    let rmin_z_i: i64 = res.min_z.to_i64()
+    let rmax_x_i: i64 = res.max_x.to_i64()
+    let rmax_y_i: i64 = res.max_y.to_i64()
+    let rmax_z_i: i64 = res.max_z.to_i64()
+    let cy: i64 = rmin_y_i
+    while cy <= rmax_y_i {
+        let cz: i64 = rmin_z_i
+        while cz <= rmax_z_i {
+            let cx: i64 = rmin_x_i
+            while cx <= rmax_x_i {
+                if mbs_kind_at(st, dim, cx.to_i32(), cy.to_i32(), cz.to_i32()) is .Some((h, bk, _)) {
+                    let allowed_solar: bool = kind == .EvapTower && bk == .AdvancedSolarGenerator && cy == rmax_y_i
+                        && (cx == rmin_x_i || cx == rmax_x_i) && (cz == rmin_z_i || cz == rmax_z_i)
+                    let allowed_chamfer: bool = is_chamfered && mbs_is_chamfer_ignored(
                         kind,
-                        (cx - res.min_x).to_u32(),
-                        (cy - res.min_y).to_u32(),
-                        (cz - res.min_z).to_u32(),
+                        (cx - rmin_x_i).to_u32(),
+                        (cy - rmin_y_i).to_u32(),
+                        (cz - rmin_z_i).to_u32(),
                     )
                     if !allowed_chamfer && (mbs_is_owned(st, h) || (mek_block_mb_role(kind, bk) == graph.ROLE_EMPTY && !allowed_solar)) {
                         return .None
                     }
                 }
-                cx += 1i32
+                cx += 1i64
             }
-            cz += 1i32
+            cz += 1i64
         }
-        cy += 1i32
+        cy += 1i64
     }
 
-    let .Some(root_h) = mbs_find_root_handle(st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z) else {
+    let .Some(root_h) = mbs_find_root_handle(st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, is_chamfered) else {
         return .None
     }
     let min_corner: u64 = graph.pack_pos(res.min_x, res.min_y, res.min_z)
@@ -858,7 +1100,7 @@ priv fn mbs_scan_and_form_impl(
             }
             tank.record.payload_idx = pidx
             st.multiblocks.tanks.push(tank)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
         .FissionReactor => {
@@ -875,7 +1117,7 @@ priv fn mbs_scan_and_form_impl(
             }
             fis.record.payload_idx = pidx
             st.multiblocks.fissions.push(fis)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
         .Turbine => {
@@ -890,7 +1132,7 @@ priv fn mbs_scan_and_form_impl(
             }
             tur.record.payload_idx = pidx
             st.multiblocks.turbines.push(tur)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
         .Boiler => {
@@ -907,7 +1149,7 @@ priv fn mbs_scan_and_form_impl(
             }
             b.record.payload_idx = pidx
             st.multiblocks.boilers.push(b)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
         .EvapTower => {
@@ -923,7 +1165,7 @@ priv fn mbs_scan_and_form_impl(
             }
             ev.record.payload_idx = pidx
             st.multiblocks.evaps.push(ev)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
         .InductionMatrix => {
@@ -943,7 +1185,7 @@ priv fn mbs_scan_and_form_impl(
             }
             mat.record.payload_idx = pidx
             st.multiblocks.matrices.push(mat)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
         .FusionReactor => {
@@ -957,7 +1199,7 @@ priv fn mbs_scan_and_form_impl(
             }
             fus.record.payload_idx = pidx
             st.multiblocks.fusions.push(fus)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
         .Sps => {
@@ -972,7 +1214,7 @@ priv fn mbs_scan_and_form_impl(
             }
             sps.record.payload_idx = pidx
             st.multiblocks.sps_list.push(sps)
-            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true)
+            mbs_set_region_roots_and_ports(mut st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z, root_h, true, is_chamfered, world_pool.WORLD_HANDLE_INVALID)
             .Some(rec_id)
         },
     }
@@ -981,10 +1223,46 @@ priv fn mbs_scan_and_form_impl(
 /// Attempts to form any candidate multiblock containing the newly placed `bkind` at `(dim, x, y, z)`.
 /// Also refreshes `EvapTower` solar panel counts when an `AdvancedSolarGenerator` is placed on top.
 pub fn mek_try_form_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, bkind: MekBlockKind) {
+    // Handle placement inside an already-formed multiblock's bounding box first.
+    if MekMbPool.lookup_block(st.mb_pool, dim, x, y, z) is .Some(in_id) {
+        if MekMbPool.get(st.mb_pool, in_id) is .Some(rec) {
+            if rec.kind == .EvapTower && y == rec.max_y {
+                let is_corner: bool = (x == rec.min_x || x == rec.max_x) && (z == rec.min_z || z == rec.max_z)
+                if is_corner && (bkind == .ThermalEvaporationBlock || bkind == .AdvancedSolarGenerator) {
+                    if mbs_find_root_handle(st, .EvapTower, dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z, false) is .Some(rh) {
+                        if world_pool.WorldPool.get_at(st.world_pool, world_pool.DimPos.new(dim, x, y, z)) is .Some(nh) {
+                            let _ok: bool = world_pool.WorldPool.set_multiblock_root(mut st.world_pool, nh, rh)
+                        }
+                    }
+                    if bkind == .AdvancedSolarGenerator && rec.payload_idx.to_u64() < st.multiblocks.evaps.len() {
+                        let res: graph.MbResult = mbs_rec_to_res(rec)
+                        let solars: u8 = mbs_count_evap_solars(st, dim, res)
+                        let ev: EvapWrap = st.multiblocks.evaps[rec.payload_idx.to_u64()]
+                        EvapWrap.set_solar_panels(mut ev, solars)
+                        st.multiblocks.evaps[rec.payload_idx.to_u64()] = ev
+                    }
+                    return
+                } else if is_corner || (x > rec.min_x && x < rec.max_x && z > rec.min_z && z < rec.max_z) {
+                    mek_unform_multiblock_at(mut st, dim, x, y, z)
+                    return
+                }
+            }
+            let strict_interior: bool = x > rec.min_x && x < rec.max_x
+                && y > rec.min_y && y < rec.max_y
+                && z > rec.min_z && z < rec.max_z
+            let hollow_only: bool = rec.kind == .DynamicTank || rec.kind == .EvapTower || rec.kind == .FusionReactor
+            if strict_interior && (hollow_only || bkind == .AdvancedSolarGenerator) {
+                mek_unform_multiblock_at(mut st, dim, x, y, z)
+                return
+            }
+        }
+    }
     if bkind == .AdvancedSolarGenerator && y > prim.BLOCK_POS_Y_MIN {
         if MekMbPool.lookup_block(st.mb_pool, dim, x, y - 1i32, z) is .Some(rec_id) {
             if MekMbPool.get(st.mb_pool, rec_id) is .Some(rec) {
-                if rec.kind == .EvapTower && rec.payload_idx.to_u64() < st.multiblocks.evaps.len() {
+                if rec.kind == .EvapTower && y.to_i64() == rec.max_y.to_i64() + 1i64
+                    && rec.payload_idx.to_u64() < st.multiblocks.evaps.len()
+                {
                     let res: graph.MbResult = mbs_rec_to_res(rec)
                     let solars: u8 = mbs_count_evap_solars(st, dim, res)
                     let ev: EvapWrap = st.multiblocks.evaps[rec.payload_idx.to_u64()]
@@ -997,34 +1275,13 @@ pub fn mek_try_form_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32,
         let _: Option<u32> = mek_scan_and_form_multiblock(mut st, dim, x, y - 1i32, z, .EvapTower)
         return
     }
-    // EvapTower dynamic expansion and roof-blocking handling: placing a block on top of a
-    // formed tower (y == max_y + 1) unforms it so the taller ring can form; placing inside the
-    // open inner 2x2 roof unforms it cleanly; capping a previously open top corner binds it.
-    if mek_block_mb_role(.EvapTower, bkind) != graph.ROLE_EMPTY {
-        if MekMbPool.lookup_block(st.mb_pool, dim, x, y, z) is .Some(in_id) {
-            if MekMbPool.get(st.mb_pool, in_id) is .Some(rec) {
-                if rec.kind == .EvapTower && y == rec.max_y {
-                    let is_corner: bool = (x == rec.min_x || x == rec.max_x) && (z == rec.min_z || z == rec.max_z)
-                    if is_corner && bkind == .ThermalEvaporationBlock {
-                        if mbs_find_root_handle(st, .EvapTower, dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z) is .Some(rh) {
-                            if world_pool.WorldPool.get_at(st.world_pool, world_pool.DimPos.new(dim, x, y, z)) is .Some(nh) {
-                                let _ok: bool = world_pool.WorldPool.set_multiblock_root(mut st.world_pool, nh, rh)
-                            }
-                        }
-                        return
-                    } else if x > rec.min_x && x < rec.max_x && z > rec.min_z && z < rec.max_z {
-                        mek_unform_multiblock_at(mut st, dim, x, y, z)
-                        return
-                    }
-                }
-            }
-        }
-        if y > prim.BLOCK_POS_Y_MIN {
-            if MekMbPool.lookup_block(st.mb_pool, dim, x, y - 1i32, z) is .Some(bid) {
-                if MekMbPool.get(st.mb_pool, bid) is .Some(brec) {
-                    if brec.kind == .EvapTower && y == brec.max_y + 1i32 {
-                        mek_unform_multiblock_at(mut st, dim, x, y - 1i32, z)
-                    }
+    // EvapTower dynamic expansion: placing an evap part on top of a formed tower (y == max_y + 1)
+    // unforms it so the taller ring can form.
+    if mek_block_mb_role(.EvapTower, bkind) != graph.ROLE_EMPTY && y > prim.BLOCK_POS_Y_MIN {
+        if MekMbPool.lookup_block(st.mb_pool, dim, x, y - 1i32, z) is .Some(bid) {
+            if MekMbPool.get(st.mb_pool, bid) is .Some(brec) {
+                if brec.kind == .EvapTower && y.to_i64() == brec.max_y.to_i64() + 1i64 {
+                    mek_unform_multiblock_at(mut st, dim, x, y - 1i32, z)
                 }
             }
         }
@@ -1043,10 +1300,26 @@ pub fn mek_try_form_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32,
     }
 }
 
-priv fn mbs_update_pool_payload(mut pool: MekMbPool, dim: i32, x: i32, y: i32, z: i32, payload_idx: u32) {
-    if MekMbPool.lookup_block(pool, dim, x, y, z) is .Some(rec_id) {
-        let ru: u64 = rec_id.to_u64()
-        if ru < pool.records.len() {
+priv fn mbs_update_pool_payload(mut pool: MekMbPool, moved: MbRecord, payload_idx: u32) {
+    if moved.pool_id == MB_POOL_NONE {
+        return
+    }
+    let pu: u64 = moved.pool_id.to_u64()
+    if pu >= pool.pool_to_rec.len() {
+        return
+    }
+    let rec_id: u32 = pool.pool_to_rec[pu]
+    if rec_id == MB_POOL_NONE {
+        return
+    }
+    let ru: u64 = rec_id.to_u64()
+    if ru < pool.alive.len() && ru < pool.records.len() && pool.alive[ru] != 0u8 {
+        let cur: MbRecord = pool.records[ru]
+        if cur.pool_id == moved.pool_id
+            && cur.kind == moved.kind
+            && cur.dim == moved.dim
+            && cur.min_corner == moved.min_corner
+        {
             pool.records[ru].payload_idx = payload_idx
         }
     }
@@ -1091,6 +1364,17 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
     let .Some(rec) = MekMbPool.get(st.mb_pool, rec_id) else {
         return
     }
+    let old_root: world_pool.WorldHandle = mbs_find_existing_root(
+        st,
+        rec.kind,
+        rec.dim,
+        rec.min_x,
+        rec.min_y,
+        rec.min_z,
+        rec.max_x,
+        rec.max_y,
+        rec.max_z,
+    )
     let _: Option<u32> = MekMbPool.on_block_broken(mut st.mb_pool, dim, x, y, z)
     mbs_set_region_roots_and_ports(
         mut st,
@@ -1104,6 +1388,8 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
         rec.max_z,
         world_pool.WORLD_HANDLE_INVALID,
         false,
+        false,
+        old_root,
     )
     let pidx: u64 = rec.payload_idx.to_u64()
     match rec.kind {
@@ -1116,7 +1402,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: DynamicTank = st.multiblocks.tanks[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.tanks[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .DynamicTank, pidx, last)
             }
@@ -1124,13 +1410,10 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
         .FissionReactor => {
             if pidx < st.multiblocks.fissions.len() {
                 let fis: FissionWrap = st.multiblocks.fissions[pidx]
-                let rad_drop: i64 = thermo.sat_add_i64(
-                    if fis.inner.fuel > 0i64 { fis.inner.fuel } else { 0i64 },
-                    if fis.inner.waste > 0i64 { fis.inner.waste } else { 0i64 },
-                )
-                if rad_drop > 0i64 {
-                    let dose: i64 = rad_drop / 81i64
-                    let emit: i64 = if dose > 0i64 { dose } else { 1i64 }
+                let fuel_rad: i64 = mb_chem_rad_usv(CHEM_FISSILE_FUEL, fis.inner.fuel)
+                let waste_rad: i64 = mb_chem_rad_usv(CHEM_NUCLEAR_WASTE, fis.inner.waste)
+                let emit: i64 = thermo.sat_add_i64(fuel_rad, waste_rad)
+                if emit > 0i64 {
                     thermo.RadiationField.emit(mut st.radiation, dim, graph.block_to_chunk(x), graph.block_to_chunk(z), emit)
                 }
                 let last: u64 = st.multiblocks.fissions.len() - 1u64
@@ -1139,7 +1422,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: FissionWrap = st.multiblocks.fissions[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.fissions[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .Fission, pidx, last)
             }
@@ -1152,7 +1435,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: TurbineWrap = st.multiblocks.turbines[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.turbines[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .Turbine, pidx, last)
             }
@@ -1165,7 +1448,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: BoilerWrap = st.multiblocks.boilers[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.boilers[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .Boiler, pidx, last)
             }
@@ -1178,7 +1461,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: EvapWrap = st.multiblocks.evaps[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.evaps[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .EvapTower, pidx, last)
             }
@@ -1192,7 +1475,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: InductionMatrix = st.multiblocks.matrices[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.matrices[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .InductionMatrix, pidx, last)
             }
@@ -1205,7 +1488,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: FusionReactor = st.multiblocks.fusions[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.fusions[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .Fusion, pidx, last)
             }
@@ -1218,7 +1501,7 @@ pub fn mek_unform_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32, z
                     let mv: Sps = st.multiblocks.sps_list[pidx]
                     mv.record.payload_idx = pidx.to_u32()
                     st.multiblocks.sps_list[pidx] = mv
-                    mbs_update_pool_payload(mut st.mb_pool, mv.record.dim, mv.record.min_x, mv.record.min_y, mv.record.min_z, pidx.to_u32())
+                    mbs_update_pool_payload(mut st.mb_pool, mv.record, pidx.to_u32())
                 }
                 mbs_adjust_mb_screen(mut st, .Sps, pidx, last)
             }
@@ -1246,22 +1529,48 @@ priv fn mbs_rec_to_res(rec: MbRecord) -> graph.MbResult {
 }
 
 priv fn mbs_rebind_record(mut st: MekModState, kind: MbKind, rec: MbRecord, pidx: u32) -> u32 {
-    let sx: i64 = rec.max_x.to_i64() - rec.min_x.to_i64() + 1i64
-    let sy: i64 = rec.max_y.to_i64() - rec.min_y.to_i64() + 1i64
-    let sz: i64 = rec.max_z.to_i64() - rec.min_z.to_i64() + 1i64
-    if !MbRecord.is_formed(rec) || sx < 3i64 || sy < 3i64 || sz < 3i64 {
+    if !MbRecord.is_formed(rec)
+        || rec.kind != kind
+        || !mb_record_bounds_valid(kind, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z, true)
+    {
         return MB_POOL_NONE
     }
     let res: graph.MbResult = mbs_rec_to_res(rec)
-    let .Some(rec_id) = MekMbPool.register(mut st.mb_pool, kind, rec.dim, res, pidx) else {
+    let mark_loaded: bool = !MbRecord.is_frozen(rec)
+    let .Some(rec_id) = mb_pool_register_with_load(mut st.mb_pool, kind, rec.dim, res, pidx, mark_loaded, rec.flags) else {
         return MB_POOL_NONE
     }
-    if mbs_find_root_handle(st, kind, rec.dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z) is .Some(root_h) {
-        mbs_set_region_roots_and_ports(mut st, kind, rec.dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z, root_h, true)
+    let skip_chamfer: bool = mbs_is_region_chamfered(st, kind, rec.dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z)
+    if mbs_find_root_handle(st, kind, rec.dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z, skip_chamfer) is .Some(root_h) {
+        mbs_set_region_roots_and_ports(
+            mut st,
+            kind,
+            rec.dim,
+            rec.min_x,
+            rec.min_y,
+            rec.min_z,
+            rec.max_x,
+            rec.max_y,
+            rec.max_z,
+            root_h,
+            true,
+            skip_chamfer,
+            world_pool.WORLD_HANDLE_INVALID,
+        )
     }
     match MekMbPool.get(st.mb_pool, rec_id) {
         .Some(reg) => reg.pool_id,
         .None => MB_POOL_NONE,
+    }
+}
+
+priv fn mbs_rebind_apply(mut st: MekModState, kind: MbKind, mut rec: MbRecord, pidx: u32) {
+    let pid: u32 = mbs_rebind_record(mut st, kind, rec, pidx)
+    rec.pool_id = pid
+    rec.payload_idx = pidx
+    if pid == MB_POOL_NONE {
+        rec.flags = mb_set_flag(rec.flags, MB_FLAG_FORMED, false)
+        rec.flags = mb_set_flag(rec.flags, MB_FLAG_ACTIVE, false)
     }
 }
 
@@ -1272,64 +1581,56 @@ pub fn mek_rebuild_mb_pool_and_roots(mut st: MekModState) {
     let i: u64 = 0u64
     while i < st.multiblocks.tanks.len() {
         let t: DynamicTank = st.multiblocks.tanks[i]
-        t.record.pool_id = mbs_rebind_record(mut st, .DynamicTank, t.record, i.to_u32())
-        t.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .DynamicTank, mut t.record, i.to_u32())
         st.multiblocks.tanks[i] = t
         i += 1u64
     }
     i = 0u64
     while i < st.multiblocks.fissions.len() {
         let f: FissionWrap = st.multiblocks.fissions[i]
-        f.record.pool_id = mbs_rebind_record(mut st, .FissionReactor, f.record, i.to_u32())
-        f.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .FissionReactor, mut f.record, i.to_u32())
         st.multiblocks.fissions[i] = f
         i += 1u64
     }
     i = 0u64
     while i < st.multiblocks.turbines.len() {
         let tu: TurbineWrap = st.multiblocks.turbines[i]
-        tu.record.pool_id = mbs_rebind_record(mut st, .Turbine, tu.record, i.to_u32())
-        tu.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .Turbine, mut tu.record, i.to_u32())
         st.multiblocks.turbines[i] = tu
         i += 1u64
     }
     i = 0u64
     while i < st.multiblocks.boilers.len() {
         let b: BoilerWrap = st.multiblocks.boilers[i]
-        b.record.pool_id = mbs_rebind_record(mut st, .Boiler, b.record, i.to_u32())
-        b.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .Boiler, mut b.record, i.to_u32())
         st.multiblocks.boilers[i] = b
         i += 1u64
     }
     i = 0u64
     while i < st.multiblocks.evaps.len() {
         let ev: EvapWrap = st.multiblocks.evaps[i]
-        ev.record.pool_id = mbs_rebind_record(mut st, .EvapTower, ev.record, i.to_u32())
-        ev.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .EvapTower, mut ev.record, i.to_u32())
         st.multiblocks.evaps[i] = ev
         i += 1u64
     }
     i = 0u64
     while i < st.multiblocks.matrices.len() {
         let m: InductionMatrix = st.multiblocks.matrices[i]
-        m.record.pool_id = mbs_rebind_record(mut st, .InductionMatrix, m.record, i.to_u32())
-        m.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .InductionMatrix, mut m.record, i.to_u32())
         st.multiblocks.matrices[i] = m
         i += 1u64
     }
     i = 0u64
     while i < st.multiblocks.fusions.len() {
         let fu: FusionReactor = st.multiblocks.fusions[i]
-        fu.record.pool_id = mbs_rebind_record(mut st, .FusionReactor, fu.record, i.to_u32())
-        fu.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .FusionReactor, mut fu.record, i.to_u32())
         st.multiblocks.fusions[i] = fu
         i += 1u64
     }
     i = 0u64
     while i < st.multiblocks.sps_list.len() {
         let s: Sps = st.multiblocks.sps_list[i]
-        s.record.pool_id = mbs_rebind_record(mut st, .Sps, s.record, i.to_u32())
-        s.record.payload_idx = i.to_u32()
+        mbs_rebind_apply(mut st, .Sps, mut s.record, i.to_u32())
         st.multiblocks.sps_list[i] = s
         i += 1u64
     }

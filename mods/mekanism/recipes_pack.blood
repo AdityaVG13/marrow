@@ -2088,6 +2088,7 @@ pub struct MekRecipeIndex {
     pub custom_tags_loaded: u32,
     /// Cached `xxh64("mekanism:chemical", 0)` registry hash for zero-alloc chemical tag queries.
     pub chemical_reg_hash: u64,
+    priv recipe_id_exhausted: bool,
 }
 
 /// Creates an empty `MekRecipeIndex` ready for `load_mtag`, `load_mrcp`, or `load_clot`.
@@ -2121,6 +2122,7 @@ pub fn MekRecipeIndex.new() -> MekRecipeIndex {
         standard_tags_loaded: 0u32,
         custom_tags_loaded: 0u32,
         chemical_reg_hash: chem_reg,
+        recipe_id_exhausted: false,
     }
 }
 
@@ -2234,6 +2236,10 @@ priv fn mrp_l_copy_mtag_range(
     }
 }
 
+priv fn mrp_sat_add_u32(a: u32, b: u32) -> u32 {
+    if std.u32.MAX - a < b { std.u32.MAX } else { a + b }
+}
+
 /// Validates `mtag_raw` via `datapack.verify_mtag` and loads all five standard registry
 /// buckets plus all `datapack.TagRegistryKind.Custom(u64)` entries into `idx`.
 ///
@@ -2282,10 +2288,10 @@ pub fn MekRecipeIndex.load_mtag(mut idx: MekRecipeIndex, mtag_raw: [u8]) -> Opti
     }
 
     let tag_u32: u32 = tag_n.to_u32()
-    idx.total_tags_loaded += tag_u32
-    idx.custom_tags_loaded += custom_n
+    idx.total_tags_loaded = mrp_sat_add_u32(idx.total_tags_loaded, tag_u32)
+    idx.custom_tags_loaded = mrp_sat_add_u32(idx.custom_tags_loaded, custom_n)
     if tag_u32 >= custom_n {
-        idx.standard_tags_loaded += tag_u32 - custom_n
+        idx.standard_tags_loaded = mrp_sat_add_u32(idx.standard_tags_loaded, tag_u32 - custom_n)
     }
     .Some(tag_u32)
 }
@@ -2435,11 +2441,17 @@ priv fn mrp_l_atom_matches(
     res_kind: u8,
     entry_hash: u64,
 ) -> bool {
-    if atom.id_hash == 0u64 || entry_hash == 0u64 || atom.res_kind != res_kind {
+    if entry_hash == 0u64 || atom.res_kind != res_kind {
         return false
     }
     if !atom.is_tag {
-        return atom.id_hash == entry_hash
+        if atom.id_hash != 0u64 {
+            return atom.id_hash == entry_hash
+        }
+        return atom.key_bits != 0u64 && atom.key_bits == mrp_l_hash_to_bits(res_kind, entry_hash)
+    }
+    if atom.id_hash == 0u64 {
+        return false
     }
     let tk: datapack.TagRegistryKind = mrp_l_res_kind_to_tag_kind(atom.res_kind, idx.chemical_reg_hash)
     MekRecipeIndex.tag_has(idx, tk, atom.id_hash, entry_hash)
@@ -2512,6 +2524,7 @@ pub fn MekRecipeIndex.expr_matches(
     }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn mrp_l_hash_to_bits(res_kind: u8, id_hash: u64) -> u64 {
     if id_hash == 0u64 {
         return 0u64
@@ -2696,91 +2709,174 @@ priv fn mrp_l_push_atom(
     true
 }
 
+priv const MRP_ATOM_EMPTY: u8 = 0u8
+priv const MRP_ATOM_OK: u8 = 1u8
+priv const MRP_ATOM_BAD: u8 = 2u8
+
+priv fn mrp_l_bool_atom_st(ok: bool) -> u8 {
+    if ok { MRP_ATOM_OK } else { MRP_ATOM_EMPTY }
+}
+
+priv fn mrp_l_obj_combinator(c: std.json.Cursor) -> Option<MekIngredientOp> {
+    let ty_opt: Option<str> = match mrp_l_json_opt_str(c, "type") {
+        .Some(s) => .Some(s),
+        .None => match mrp_l_json_opt_str(c, "neoforge:ingredient_type") {
+            .Some(s) => .Some(s),
+            .None => mrp_l_json_opt_str(c, "fabric:type"),
+        },
+    }
+    if ty_opt is .Some(ty_s) {
+        let tyb: [u8] = ty_s
+        if mrp_l_is_type_suffix(tyb, "difference") {
+            return .Some(.Difference)
+        }
+        if mrp_l_is_type_suffix(tyb, "intersection") {
+            return .Some(.Intersection)
+        }
+        if mrp_l_is_type_suffix(tyb, "compound") {
+            return .Some(.Compound)
+        }
+    }
+    if mrp_l_json_opt_field(c, "children") is .Some(_) {
+        return .Some(.Compound)
+    }
+    if mrp_l_json_opt_field(c, "subtracted") is .Some(_) {
+        return .Some(.Difference)
+    }
+    if ty_opt.is_none() && mrp_l_json_opt_field(c, "base") is .Some(_) {
+        return .Some(.Difference)
+    }
+    .None
+}
+
+priv fn mrp_l_collect_array(
+    c: std.json.Cursor,
+    default_res_kind: u8,
+    negated: bool,
+    elem_allow_or: bool,
+    require_all: bool,
+    depth: u64,
+    mut atoms: Vec<MekIngredientAtom>,
+) -> u8 {
+    if depth >= MRP_IDX_MAX_JSON_DEPTH {
+        return MRP_ATOM_BAD
+    }
+    let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return MRP_ATOM_BAD }
+    if !(k is .Array) {
+        return MRP_ATOM_BAD
+    }
+    let it: std.json.Cursor = c
+    let any: bool = false
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return MRP_ATOM_BAD }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                let st: u8 = mrp_l_collect_atoms(el, default_res_kind, negated, elem_allow_or, require_all, depth + 1u64, mut atoms)
+                if st == MRP_ATOM_BAD {
+                    return MRP_ATOM_BAD
+                }
+                if st == MRP_ATOM_OK {
+                    any = true
+                } else if require_all {
+                    return MRP_ATOM_BAD
+                }
+            },
+        }
+    }
+    if any { MRP_ATOM_OK } else { MRP_ATOM_EMPTY }
+}
+
 priv fn mrp_l_collect_atoms(
     c: std.json.Cursor,
     default_res_kind: u8,
     negated: bool,
+    allow_or: bool,
+    require_all: bool,
     depth: u64,
     mut atoms: Vec<MekIngredientAtom>,
-) -> bool {
+) -> u8 {
     if depth >= MRP_IDX_MAX_JSON_DEPTH {
-        return false
+        return MRP_ATOM_BAD
     }
-    let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return false }
+    let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return MRP_ATOM_BAD }
     if k is .Str {
-        let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return false }
+        let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return MRP_ATOM_BAD }
         let b: [u8] = s
         if b.len() > 1u64 && b[0u64] == '#' {
-            return mrp_l_push_atom(mut atoms, default_res_kind, true, negated, mrp_l_parse_tag_hash(s))
+            return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, default_res_kind, true, negated, mrp_l_parse_tag_hash(s)))
         }
-        return mrp_l_push_atom(mut atoms, default_res_kind, false, negated, content.canonical_parse_hash(s))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, default_res_kind, false, negated, content.canonical_parse_hash(s)))
     }
     if k is .Array {
-        let it: std.json.Cursor = c
-        let any: bool = false
-        loop {
-            let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
-            match el_opt {
-                .None => break,
-                .Some(el) => {
-                    if mrp_l_collect_atoms(el, default_res_kind, negated, depth + 1u64, mut atoms) {
-                        any = true
-                    }
-                },
-            }
+        if !allow_or {
+            return MRP_ATOM_BAD
         }
-        return any
+        return mrp_l_collect_array(c, default_res_kind, negated, true, require_all, depth, mut atoms)
     }
     if !(k is .Object) {
-        return false
+        return MRP_ATOM_EMPTY
     }
-    if mrp_l_json_opt_field(c, "children") is .Some(ch) {
-        return mrp_l_collect_atoms(ch, default_res_kind, negated, depth + 1u64, mut atoms)
-    }
-    if mrp_l_json_opt_field(c, "base") is .Some(base_c) {
-        let ok_b: bool = mrp_l_collect_atoms(base_c, default_res_kind, negated, depth + 1u64, mut atoms)
-        if mrp_l_json_opt_field(c, "subtracted") is .Some(sub_c) {
-            let _: bool = mrp_l_collect_atoms(sub_c, default_res_kind, !negated, depth + 1u64, mut atoms)
+    if mrp_l_obj_combinator(c) is .Some(comb) {
+        match comb {
+            .Compound => {
+                if !allow_or {
+                    return MRP_ATOM_BAD
+                }
+                let .Some(ch) = mrp_l_json_opt_field(c, "children") else {
+                    return MRP_ATOM_BAD
+                }
+                return mrp_l_collect_array(ch, default_res_kind, negated, true, require_all, depth + 1u64, mut atoms)
+            },
+            .Intersection => {
+                if allow_or || negated {
+                    return MRP_ATOM_BAD
+                }
+                let .Some(ch) = mrp_l_json_opt_field(c, "children") else {
+                    return MRP_ATOM_BAD
+                }
+                return mrp_l_collect_array(ch, default_res_kind, false, false, true, depth + 1u64, mut atoms)
+            },
+            _ => return MRP_ATOM_BAD,
         }
-        return ok_b
     }
     if mrp_l_json_opt_field(c, "ingredient") is .Some(inner) {
-        return mrp_l_collect_atoms(inner, default_res_kind, negated, depth + 1u64, mut atoms)
+        return mrp_l_collect_atoms(inner, default_res_kind, negated, allow_or, require_all, depth + 1u64, mut atoms)
     }
     if mrp_l_json_opt_str(c, "tag") is .Some(ts) {
-        return mrp_l_push_atom(mut atoms, default_res_kind, true, negated, mrp_l_parse_tag_hash(ts))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, default_res_kind, true, negated, mrp_l_parse_tag_hash(ts)))
     }
     if mrp_l_json_opt_str(c, "fluidTag") is .Some(ft) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_FLUID, true, negated, mrp_l_parse_tag_hash(ft))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_FLUID, true, negated, mrp_l_parse_tag_hash(ft)))
     }
     if mrp_l_json_opt_str(c, "item") is .Some(is_s) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_ITEM, false, negated, content.canonical_parse_hash(is_s))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_ITEM, false, negated, content.canonical_parse_hash(is_s)))
     }
     if mrp_l_json_opt_str(c, "chemical") is .Some(cs) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(cs))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(cs)))
     }
     if mrp_l_json_opt_str(c, "gas") is .Some(gs) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(gs))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(gs)))
     }
     if mrp_l_json_opt_str(c, "infuse_type") is .Some(it_s) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(it_s))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(it_s)))
     }
     if mrp_l_json_opt_str(c, "infuseType") is .Some(it_s) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(it_s))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(it_s)))
     }
     if mrp_l_json_opt_str(c, "pigment") is .Some(ps) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(ps))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(ps)))
     }
     if mrp_l_json_opt_str(c, "slurry") is .Some(ss) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(ss))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_CHEMICAL, false, negated, content.canonical_parse_hash(ss)))
     }
     if mrp_l_json_opt_str(c, "fluid") is .Some(fs) {
-        return mrp_l_push_atom(mut atoms, content.RES_KIND_FLUID, false, negated, content.canonical_parse_hash(fs))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, content.RES_KIND_FLUID, false, negated, content.canonical_parse_hash(fs)))
     }
     if mrp_l_json_opt_str(c, "id") is .Some(ids) {
-        return mrp_l_push_atom(mut atoms, default_res_kind, false, negated, content.canonical_parse_hash(ids))
+        return mrp_l_bool_atom_st(mrp_l_push_atom(mut atoms, default_res_kind, false, negated, content.canonical_parse_hash(ids)))
     }
-    false
+    MRP_ATOM_EMPTY
 }
 
 priv fn mrp_l_parse_expr(
@@ -2790,52 +2886,79 @@ priv fn mrp_l_parse_expr(
     default_amount: i64,
     mult_amount: i64,
 ) -> Option<(u32, craft.Ingredient, u64)> {
-    let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    let cur: std.json.Cursor = c
     let amount: i64 = default_amount
+    let has_amt: bool = false
+    let unwrap_depth: u64 = 0u64
+    loop {
+        let ck: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+        if !(ck is .Object) {
+            break
+        }
+        if !has_amt {
+            let a: i64 = mrp_l_read_amount(cur, -1i64)
+            if a > 0i64 {
+                amount = a
+                has_amt = true
+            }
+        }
+        if mrp_l_obj_combinator(cur).is_some() {
+            break
+        }
+        if mrp_l_json_opt_field(cur, "ingredient") is .Some(inner) {
+            if unwrap_depth >= MRP_IDX_MAX_JSON_DEPTH {
+                return .None
+            }
+            cur = inner
+            unwrap_depth += 1u64
+        } else {
+            break
+        }
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
     let op: MekIngredientOp = .Single
     let atom_start: u64 = idx.ing_atoms.len()
     let ok: bool = false
 
     if k is .Array {
         op = .Compound
-        ok = mrp_l_collect_atoms(c, default_res_kind, false, 0u64, mut idx.ing_atoms)
+        ok = mrp_l_collect_array(cur, default_res_kind, false, true, false, unwrap_depth, mut idx.ing_atoms) == MRP_ATOM_OK
     } else if k is .Object {
-        amount = mrp_l_read_amount(c, default_amount)
-        let ty_opt: Option<str> = match mrp_l_json_opt_str(c, "type") {
-            .Some(s) => .Some(s),
-            .None => match mrp_l_json_opt_str(c, "neoforge:ingredient_type") {
-                .Some(s) => .Some(s),
-                .None => mrp_l_json_opt_str(c, "fabric:type"),
-            },
-        }
-        if ty_opt is .Some(ty_s) {
-            let tyb: [u8] = ty_s
-            if mrp_l_is_type_suffix(tyb, "difference") {
-                op = .Difference
-            } else if mrp_l_is_type_suffix(tyb, "intersection") {
-                op = .Intersection
-            } else if mrp_l_is_type_suffix(tyb, "compound") {
-                op = .Compound
+        if mrp_l_obj_combinator(cur) is .Some(comb) {
+            op = comb
+            match comb {
+                .Difference => {
+                    if mrp_l_json_opt_field(cur, "base") is .Some(base_c) {
+                        if mrp_l_json_opt_field(cur, "subtracted") is .Some(sub_c) {
+                            let sb: u8 = mrp_l_collect_atoms(base_c, default_res_kind, false, true, false, unwrap_depth + 1u64, mut idx.ing_atoms)
+                            if sb == MRP_ATOM_OK {
+                                let ss: u8 = mrp_l_collect_atoms(sub_c, default_res_kind, true, true, true, unwrap_depth + 1u64, mut idx.ing_atoms)
+                                ok = ss == MRP_ATOM_OK
+                            }
+                        }
+                    }
+                },
+                .Intersection => {
+                    if mrp_l_json_opt_field(cur, "children") is .Some(ch) {
+                        ok = mrp_l_collect_array(ch, default_res_kind, false, false, true, unwrap_depth + 1u64, mut idx.ing_atoms) == MRP_ATOM_OK
+                    }
+                },
+                .Compound => {
+                    if mrp_l_json_opt_field(cur, "children") is .Some(ch) {
+                        ok = mrp_l_collect_array(ch, default_res_kind, false, true, false, unwrap_depth + 1u64, mut idx.ing_atoms) == MRP_ATOM_OK
+                    }
+                },
+                .Single => {},
             }
-        } else if mrp_l_json_opt_field(c, "children") is .Some(_) {
-            op = .Compound
-        } else if mrp_l_json_opt_field(c, "base") is .Some(_)
-            && mrp_l_json_opt_field(c, "subtracted") is .Some(_)
-        {
-            op = .Difference
-        } else if mrp_l_json_opt_field(c, "ingredient") is .Some(inner) {
-            let ik: std.json.Kind = try { inner.kind()? } catch { std.json.Bad { .. } => .Null }
-            if ik is .Array {
-                op = .Compound
-            }
+        } else {
+            ok = mrp_l_collect_atoms(cur, default_res_kind, false, true, false, unwrap_depth, mut idx.ing_atoms) == MRP_ATOM_OK
         }
-        ok = mrp_l_collect_atoms(c, default_res_kind, false, 0u64, mut idx.ing_atoms)
     } else if k is .Str {
-        ok = mrp_l_collect_atoms(c, default_res_kind, false, 0u64, mut idx.ing_atoms)
+        ok = mrp_l_collect_atoms(cur, default_res_kind, false, true, false, unwrap_depth, mut idx.ing_atoms) == MRP_ATOM_OK
     }
 
     let atom_len: u64 = idx.ing_atoms.len() - atom_start
-    if !ok || atom_len == 0u64 {
+    if !ok || atom_len == 0u64 || atom_len > 65_535u64 {
         while idx.ing_atoms.len() > atom_start {
             let _ = try { idx.ing_atoms.pop()? } catch { std.NotFound { .. } => break }
         }
@@ -2851,7 +2974,7 @@ priv fn mrp_l_parse_expr(
         op: op,
         res_kind: primary.res_kind,
         atom_off: atom_start.to_u32(),
-        atom_len: if atom_len > 65_535u64 { 65_535u16 } else { atom_len.to_u16() },
+        atom_len: atom_len.to_u16(),
         amount: total_amt,
     })
     let ing: craft.Ingredient = craft.Ingredient {
@@ -3276,12 +3399,18 @@ priv fn mrp_l_copy_view_slots(
             } else {
                 content.RES_KIND_ITEM
             }
-            let cnt: i64 = if ming.count <= 0i64 { 1i64 } else { ming.count }
+            let cnt: i64 = if raw_h == 0u64 && ming.count <= 0i64 {
+                0i64
+            } else if ming.count <= 0i64 {
+                1i64
+            } else {
+                ming.count
+            }
             let ao: u32 = idx.ing_atoms.len().to_u32()
             let added_multi: u16 = 0u16
             if fold_hashes {
                 if datapack.mrcp2_slot_at(raw, slot_idx) is .Some(dslot) {
-                    if dslot.atom_len > 1u16 {
+                    if dslot.atom_len >= 1u16 {
                         let ai: u32 = 0u32
                         while ai < dslot.atom_len.to_u32() {
                             if datapack.mrcp2_atom_at(raw, dslot.atom_off + ai) is .Some(da) {
@@ -3306,20 +3435,18 @@ priv fn mrp_l_copy_view_slots(
                     }
                 }
             }
-            if added_multi > 1u16 {
+            let ins_key: u64 = key_bits
+            let ins_is_tag: bool = ming.is_tag
+            if added_multi >= 1u16 {
+                let first_atom: MekIngredientAtom = idx.ing_atoms[ao.to_u64()]
+                let expr_rk: u8 = first_atom.res_kind
+                ins_key = first_atom.key_bits
+                ins_is_tag = first_atom.is_tag
                 idx.ing_exprs.push(MekIngredientExpr {
-                    op: .Compound,
-                    res_kind: rk,
+                    op: if added_multi > 1u16 { .Compound } else { .Single },
+                    res_kind: expr_rk,
                     atom_off: ao,
                     atom_len: added_multi,
-                    amount: cnt,
-                })
-            } else if added_multi == 1u16 {
-                idx.ing_exprs.push(MekIngredientExpr {
-                    op: .Single,
-                    res_kind: rk,
-                    atom_off: ao,
-                    atom_len: 1u16,
                     amount: cnt,
                 })
             } else {
@@ -3327,7 +3454,7 @@ priv fn mrp_l_copy_view_slots(
                     res_kind: rk,
                     is_tag: ming.is_tag,
                     negated: false,
-                    id_hash: raw_h,
+                    id_hash: if !fold_hashes && !ming.is_tag { 0u64 } else { raw_h },
                     key_bits: key_bits,
                 })
                 idx.ing_exprs.push(MekIngredientExpr {
@@ -3339,8 +3466,8 @@ priv fn mrp_l_copy_view_slots(
                 })
             }
             ins.push(craft.Ingredient {
-                key_or_tag: key_bits,
-                is_tag: ming.is_tag,
+                key_or_tag: ins_key,
+                is_tag: ins_is_tag,
                 match_meta: ming.match_meta,
                 reusable: ming.reusable,
                 count: cnt,
@@ -3366,7 +3493,7 @@ priv fn mrp_l_copy_view_slots(
             let cnt: i64 = if o.count <= 0i64 { 1i64 } else { o.count }
             idx.typed_outputs.push(MekResourceStack {
                 res_kind: rk,
-                id_hash: raw_h,
+                id_hash: if !fold_hashes { 0u64 } else { raw_h },
                 key_bits: key_bits,
                 amount: cnt,
                 chance_bps: o.chance_bps,
@@ -3399,7 +3526,7 @@ priv fn mrp_l_decode_custom_payload(
     let energy_out: i64 = 0i64
     let mult_x1000: u32 = MRP_IDX_DEFAULT_MULT_X1000
     let dur: u32 = rec.duration_ticks
-    let energy_cost: i64 = rec.energy_cost
+    let energy_cost: i64 = if rec.energy_cost < 0i64 { 0i64 } else { rec.energy_cost }
     let pat_idx: u32 = MEK_NO_INDEX
     let rot_idx: u32 = MEK_NO_INDEX
     let ok: bool = false
@@ -3528,8 +3655,14 @@ priv fn mrp_l_decode_custom_payload(
                 } else {
                     mrp_l_json_opt_f64(root, "energyMultiplier", 1.0f64)
                 }
-                if em > 0.0f64 && em < 4_000_000.0f64 {
-                    mult_x1000 = (em * 1_000.0f64 + 0.5f64).to_u32()
+                if em > 0.0f64 {
+                    let s_f: f64 = em * 1_000.0f64 + 0.5f64
+                    if s_f >= 4_294_967_295.0f64 {
+                        mult_x1000 = std.u32.MAX
+                    } else {
+                        let scaled: u32 = s_f.to_u32()
+                        mult_x1000 = if scaled == 0u32 { 1u32 } else { scaled }
+                    }
                 }
                 ok = i0.is_some() && o0.is_some() && o1.is_some()
             },
@@ -3539,27 +3672,63 @@ priv fn mrp_l_decode_custom_payload(
                 ok = i0.is_some() && o0.is_some()
             },
             .Rotary => {
-                let ci: Option<u32> = mrp_l_push_expr_opt(mut idx, mrp_l_json_opt_field2(root, "chemical_input", "gasInput"), content.RES_KIND_CHEMICAL, mut ins)
-                let fi: Option<u32> = mrp_l_push_expr_opt(mut idx, mrp_l_json_opt_field2(root, "fluid_input", "fluidInput"), content.RES_KIND_FLUID, mut ins)
-                let fo_idx: u32 = if mrp_l_push_stack_opt(mut idx, mrp_l_json_opt_field2(root, "fluid_output", "fluidOutput"), content.RES_KIND_FLUID, craft.CHANCE_FULL_BPS, mut outs).is_some() {
-                    (idx.typed_outputs.len() - 1u64).to_u32()
+                let cond_expr_m: u64 = idx.ing_exprs.len()
+                let cond_atom_m: u64 = idx.ing_atoms.len()
+                let cond_out_m: u64 = idx.typed_outputs.len()
+                let cond_ins_m: u64 = ins.len()
+                let cond_outs_m: u64 = outs.len()
+                let ci_opt: Option<u32> = mrp_l_push_expr_opt(mut idx, mrp_l_json_opt_field2(root, "chemical_input", "gasInput"), content.RES_KIND_CHEMICAL, mut ins)
+                let fo_ok: bool = ci_opt.is_some()
+                    && mrp_l_push_stack_opt(mut idx, mrp_l_json_opt_field2(root, "fluid_output", "fluidOutput"), content.RES_KIND_FLUID, craft.CHANCE_FULL_BPS, mut outs).is_some()
+                let ci_idx: u32 = MEK_NO_INDEX
+                let fo_idx: u32 = MEK_NO_INDEX
+                if fo_ok {
+                    if ci_opt is .Some(v) {
+                        ci_idx = v
+                        fo_idx = (idx.typed_outputs.len() - 1u64).to_u32()
+                    }
                 } else {
-                    MEK_NO_INDEX
+                    mrp_l_rollback_recipe(mut idx, cond_expr_m, cond_atom_m, cond_out_m, pat_mark, rot_mark)
+                    while ins.len() > cond_ins_m {
+                        let _ = try { ins.pop()? } catch { std.NotFound { .. } => break }
+                    }
+                    while outs.len() > cond_outs_m {
+                        let _ = try { outs.pop()? } catch { std.NotFound { .. } => break }
+                    }
                 }
-                let co_idx: u32 = if mrp_l_push_stack_opt(mut idx, mrp_l_json_opt_field2(root, "chemical_output", "gasOutput"), content.RES_KIND_CHEMICAL, craft.CHANCE_FULL_BPS, mut outs).is_some() {
-                    (idx.typed_outputs.len() - 1u64).to_u32()
+
+                let dec_expr_m: u64 = idx.ing_exprs.len()
+                let dec_atom_m: u64 = idx.ing_atoms.len()
+                let dec_out_m: u64 = idx.typed_outputs.len()
+                let dec_ins_m: u64 = ins.len()
+                let dec_outs_m: u64 = outs.len()
+                let fi_opt: Option<u32> = mrp_l_push_expr_opt(mut idx, mrp_l_json_opt_field2(root, "fluid_input", "fluidInput"), content.RES_KIND_FLUID, mut ins)
+                let co_ok: bool = fi_opt.is_some()
+                    && mrp_l_push_stack_opt(mut idx, mrp_l_json_opt_field2(root, "chemical_output", "gasOutput"), content.RES_KIND_CHEMICAL, craft.CHANCE_FULL_BPS, mut outs).is_some()
+                let fi_idx: u32 = MEK_NO_INDEX
+                let co_idx: u32 = MEK_NO_INDEX
+                if co_ok {
+                    if fi_opt is .Some(v) {
+                        fi_idx = v
+                        co_idx = (idx.typed_outputs.len() - 1u64).to_u32()
+                    }
                 } else {
-                    MEK_NO_INDEX
+                    mrp_l_rollback_recipe(mut idx, dec_expr_m, dec_atom_m, dec_out_m, pat_mark, rot_mark)
+                    while ins.len() > dec_ins_m {
+                        let _ = try { ins.pop()? } catch { std.NotFound { .. } => break }
+                    }
+                    while outs.len() > dec_outs_m {
+                        let _ = try { outs.pop()? } catch { std.NotFound { .. } => break }
+                    }
                 }
-                let has_cond: bool = ci.is_some() && fo_idx != MEK_NO_INDEX
-                let has_decond: bool = fi.is_some() && co_idx != MEK_NO_INDEX
-                if has_cond || has_decond {
+
+                if ci_idx != MEK_NO_INDEX || fi_idx != MEK_NO_INDEX {
                     rot_idx = idx.rotary.len().to_u32()
                     idx.rotary.push(MekRotaryRecipe {
                         recipe_id: rid,
-                        chem_in: match ci { .Some(v) => v, .None => MEK_NO_INDEX },
+                        chem_in: ci_idx,
                         fluid_out: fo_idx,
-                        fluid_in: match fi { .Some(v) => v, .None => MEK_NO_INDEX },
+                        fluid_in: fi_idx,
                         chem_out: co_idx,
                     })
                     ok = true
@@ -3681,6 +3850,66 @@ priv fn mrp_l_decode_custom_payload(
     .Some(kind)
 }
 
+priv fn mrp_l_validate_mrcp_names(view: craft.MrcpView, raw: [u8]) -> bool {
+    let is_compact: bool = craft.MrcpView.is_compact(view)
+    let cnt: u32 = craft.MrcpView.recipe_count(view)
+    let i: u32 = 0u32
+    while i < cnt {
+        if craft.MrcpView.recipe_at(view, raw, i) is .Some(rec) {
+            if !(is_compact && rec.recipe_type == craft.MRCP_TYPE_CUSTOM) {
+                let nb: [u8] = craft.MrcpView.recipe_name_bytes(view, raw, i)
+                if nb.len() > 0u64 && !std.bytes.is_valid_utf8(nb) {
+                    return false
+                }
+            }
+        }
+        i += 1u32
+    }
+    true
+}
+
+priv fn mrp_l_has_recipe_id(idx: MekRecipeIndex, rid: u32, max_id: u32, has_any: bool) -> bool {
+    if !has_any || rid > max_id {
+        return false
+    }
+    if craft.RecipeIndex.find_by_id(idx.index, rid).is_some() {
+        return true
+    }
+    let i: u64 = 0u64
+    let n: u64 = idx.index.recipes.len()
+    while i < n {
+        if idx.index.recipes[i].id == rid {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mrp_l_peek_compact_id(idx: MekRecipeIndex, max_id: u32, has_any: bool) -> Option<u32> {
+    if idx.recipe_id_exhausted {
+        return .None
+    }
+    let cand: u32 = idx.next_recipe_id
+    if !mrp_l_has_recipe_id(idx, cand, max_id, has_any) {
+        return .Some(cand)
+    }
+    if max_id < std.u32.MAX {
+        .Some(max_id + 1u32)
+    } else {
+        .None
+    }
+}
+
+priv fn mrp_l_advance_next_id(mut idx: MekRecipeIndex, rid: u32) {
+    if rid == std.u32.MAX {
+        idx.next_recipe_id = std.u32.MAX
+        idx.recipe_id_exhausted = true
+    } else if rid >= idx.next_recipe_id {
+        idx.next_recipe_id = rid + 1u32
+    }
+}
+
 /// Validates and opens `raw` via `craft.MrcpView.open_any` (accepting both 128-byte
 /// BLAKE3-signed `MRCP` v2 and 64-byte compact `datapack.RecipeCompiler` `MRC2` blobs),
 /// decodes every recipe (including preserved custom JSON payloads via
@@ -3695,6 +3924,9 @@ pub fn MekRecipeIndex.load_mrcp(
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
+    if !mrp_l_validate_mrcp_names(view, raw) {
+        return .Err(craft.MrcpError.InvalidUtf8)
+    }
     let is_compact: bool = craft.MrcpView.is_compact(view)
     let cnt: u32 = craft.MrcpView.recipe_count(view)
     let report: MekLoadReport = MekLoadReport {
@@ -3703,6 +3935,18 @@ pub fn MekRecipeIndex.load_mrcp(
         dropped_recipes: 0u32,
         unknown_recipes: 0u32,
         is_compact: is_compact,
+    }
+    let max_id: u32 = 0u32
+    let has_any: bool = false
+    let ei: u64 = 0u64
+    let en: u64 = idx.index.recipes.len()
+    while ei < en {
+        let eid: u32 = idx.index.recipes[ei].id
+        if !has_any || eid > max_id {
+            max_id = eid
+            has_any = true
+        }
+        ei += 1u64
     }
     let ins_buf: Vec<craft.Ingredient> = Vec.with_capacity<craft.Ingredient>(16u64)
     let outs_buf: Vec<craft.Output> = Vec.with_capacity<craft.Output>(8u64)
@@ -3713,61 +3957,58 @@ pub fn MekRecipeIndex.load_mrcp(
         outs_buf.clear()
         let .Some(rec) = craft.MrcpView.recipe_at(view, raw, ri) else {
             report.dropped_recipes += 1u32
-            idx.total_dropped += 1u32
+            idx.total_dropped = mrp_sat_add_u32(idx.total_dropped, 1u32)
             ri += 1u32
             continue
         }
         if is_compact && rec.recipe_type == craft.MRCP_TYPE_CUSTOM {
-            let rid: u32 = idx.next_recipe_id
-            if idx.next_recipe_id < std.u32.MAX {
-                idx.next_recipe_id += 1u32
+            let .Some(rid) = mrp_l_peek_compact_id(idx, max_id, has_any) else {
+                idx.recipe_id_exhausted = true
+                report.dropped_recipes += 1u32
+                idx.total_dropped = mrp_sat_add_u32(idx.total_dropped, 1u32)
+                ri += 1u32
+                continue
             }
             let pay: [u8] = craft.MrcpView.recipe_payload_bytes(view, raw, ri)
             match mrp_l_decode_custom_payload(view, raw, rec, rid, pay, mut idx, mut ins_buf, mut outs_buf) {
                 .Some(kind) => {
+                    mrp_l_advance_next_id(mut idx, rid)
+                    if !has_any || rid > max_id {
+                        max_id = rid
+                        has_any = true
+                    }
                     let ku: u64 = mek_recipe_kind_to_u8(kind).to_u64()
-                    idx.kind_counts[ku] += 1u32
+                    idx.kind_counts[ku] = mrp_sat_add_u32(idx.kind_counts[ku], 1u32)
                     if kind == .UnknownCustom {
                         report.unknown_recipes += 1u32
                     }
                     report.loaded_recipes += 1u32
-                    idx.total_loaded += 1u32
+                    idx.total_loaded = mrp_sat_add_u32(idx.total_loaded, 1u32)
                 },
                 .None => {
                     report.dropped_recipes += 1u32
-                    idx.total_dropped += 1u32
+                    idx.total_dropped = mrp_sat_add_u32(idx.total_dropped, 1u32)
                 },
             }
         } else {
-            let expr_mark: u64 = idx.ing_exprs.len()
-            let out_mark: u64 = idx.typed_outputs.len()
-            mrp_l_copy_view_slots(view, raw, rec, is_compact, mut idx, mut ins_buf, mut outs_buf)
-            let pat_idx: u32 = MEK_NO_INDEX
-            if craft.MrcpView.recipe_pattern(view, raw, ri) is .Some(pat) {
-                pat_idx = idx.patterns.len().to_u32()
-                idx.patterns.push(pat)
-            }
-            let kind: MekRecipeKind = if is_compact {
-                mrp_l_kind_from_compact_vanilla(rec.recipe_type)
-            } else {
-                mrp_l_kind_from_signed(rec)
-            }
-            let mtype: u32 = if is_compact {
-                mek_recipe_kind_machine_type(kind)
-            } else {
-                rec.machine_type
-            }
-            let rid: u32 = if is_compact {
-                let assigned: u32 = idx.next_recipe_id
-                if idx.next_recipe_id < std.u32.MAX {
-                    idx.next_recipe_id += 1u32
+            let rid: u32 = 0u32
+            if is_compact {
+                let .Some(assigned) = mrp_l_peek_compact_id(idx, max_id, has_any) else {
+                    idx.recipe_id_exhausted = true
+                    report.dropped_recipes += 1u32
+                    idx.total_dropped = mrp_sat_add_u32(idx.total_dropped, 1u32)
+                    ri += 1u32
+                    continue
                 }
-                assigned
+                rid = assigned
             } else {
-                if rec.id >= idx.next_recipe_id && rec.id < std.u32.MAX {
-                    idx.next_recipe_id = rec.id + 1u32
+                if mrp_l_has_recipe_id(idx, rec.id, max_id, has_any) {
+                    report.dropped_recipes += 1u32
+                    idx.total_dropped = mrp_sat_add_u32(idx.total_dropped, 1u32)
+                    ri += 1u32
+                    continue
                 }
-                rec.id
+                rid = rec.id
             }
             let name_bytes: [u8] = craft.MrcpView.recipe_name_bytes(view, raw, ri)
             let name_ok: bool = true
@@ -3786,13 +4027,32 @@ pub fn MekRecipeIndex.load_mrcp(
             if !name_ok {
                 return .Err(craft.MrcpError.InvalidUtf8)
             }
+            let expr_mark: u64 = idx.ing_exprs.len()
+            let out_mark: u64 = idx.typed_outputs.len()
+            mrp_l_copy_view_slots(view, raw, rec, is_compact, mut idx, mut ins_buf, mut outs_buf)
+            let pat_idx: u32 = MEK_NO_INDEX
+            if craft.MrcpView.recipe_pattern(view, raw, ri) is .Some(pat) {
+                pat_idx = idx.patterns.len().to_u32()
+                idx.patterns.push(pat)
+            }
+            let kind: MekRecipeKind = if is_compact {
+                mrp_l_kind_from_compact_vanilla(rec.recipe_type)
+            } else {
+                mrp_l_kind_from_signed(rec)
+            }
+            let mtype: u32 = if is_compact {
+                mek_recipe_kind_machine_type(kind)
+            } else {
+                rec.machine_type
+            }
+            let energy_cost: i64 = if rec.energy_cost < 0i64 { 0i64 } else { rec.energy_cost }
             let _: u32 = craft.RecipeIndex.add_recipe(
                 mut idx.index,
                 rid,
                 rec.kind,
                 mtype,
                 rec.duration_ticks,
-                rec.energy_cost,
+                energy_cost,
                 rec.priority,
                 ins_buf.view_of(),
                 outs_buf.view_of(),
@@ -3817,13 +4077,18 @@ pub fn MekRecipeIndex.load_mrcp(
                 pattern_idx: pat_idx,
                 rotary_idx: MEK_NO_INDEX,
             })
+            mrp_l_advance_next_id(mut idx, rid)
+            if !has_any || rid > max_id {
+                max_id = rid
+                has_any = true
+            }
             let ku: u64 = mek_recipe_kind_to_u8(kind).to_u64()
-            idx.kind_counts[ku] += 1u32
+            idx.kind_counts[ku] = mrp_sat_add_u32(idx.kind_counts[ku], 1u32)
             if kind == .UnknownCustom {
                 report.unknown_recipes += 1u32
             }
             report.loaded_recipes += 1u32
-            idx.total_loaded += 1u32
+            idx.total_loaded = mrp_sat_add_u32(idx.total_loaded, 1u32)
         }
         ri += 1u32
     }
@@ -3852,18 +4117,35 @@ pub fn MekRecipeIndex.load_clot(
         return .None
     }
     let s10: [u8] = pack.section_slice(clot_raw, pack.SECT_CONTENT_DEFS)
-    if s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == datapack.MTAG_MAGIC {
+    let has_s10: bool = s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == datapack.MTAG_MAGIC
+    if has_s10 && !datapack.verify_mtag(s10) {
+        return .None
+    }
+    let s5: [u8] = pack.section_slice(clot_raw, pack.SECT_BIN_TABLES)
+    let has_s5: bool = s5.len() >= 4u64 && std.bytes.load_u32_le(s5, 0u64) == datapack.MTAG_MAGIC
+    if has_s5 && !datapack.verify_mtag(s5) {
+        return .None
+    }
+    let s11: [u8] = pack.section_slice(clot_raw, pack.SECT_RECIPE_GRAPH)
+    if s11.len() > 0u64 {
+        let v11: craft.MrcpView = match craft.MrcpView.open_any(s11) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if !mrp_l_validate_mrcp_names(v11, s11) {
+            return .None
+        }
+    }
+    if has_s10 {
         if MekRecipeIndex.load_mtag(mut idx, s10).is_none() {
             return .None
         }
     }
-    let s5: [u8] = pack.section_slice(clot_raw, pack.SECT_BIN_TABLES)
-    if s5.len() >= 4u64 && std.bytes.load_u32_le(s5, 0u64) == datapack.MTAG_MAGIC {
+    if has_s5 {
         if MekRecipeIndex.load_mtag(mut idx, s5).is_none() {
             return .None
         }
     }
-    let s11: [u8] = pack.section_slice(clot_raw, pack.SECT_RECIPE_GRAPH)
     let report: MekLoadReport = if s11.len() > 0u64 {
         match MekRecipeIndex.load_mrcp(mut idx, s11) {
             .Ok(r) => r,

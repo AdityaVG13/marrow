@@ -1861,7 +1861,18 @@ priv fn mg_try_sprite_tile(
 ) -> bool {
     let key: u64 = mek_gui_sprite_key(sheet_path)
     let sr: marrow.Rect = kit_vanilla.snap_rect(dst)
-    if key == 0u64 || !(tw > 0.0f32) || !(th_px > 0.0f32) || !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+    if key == 0u64
+        || !std.f32.is_finite(sr.x)
+        || !std.f32.is_finite(sr.y)
+        || !std.f32.is_finite(sr.w)
+        || !std.f32.is_finite(sr.h)
+        || !std.f32.is_finite(tw)
+        || !std.f32.is_finite(th_px)
+        || !(tw > 0.0f32)
+        || !(th_px > 0.0f32)
+        || !(sr.w > 0.0f32)
+        || !(sr.h > 0.0f32)
+    {
         return false
     }
     let cols: f32 = std.f32.ceil(sr.w / tw)
@@ -1869,23 +1880,31 @@ priv fn mg_try_sprite_tile(
     if !std.f32.is_finite(cols) || !std.f32.is_finite(rows) || cols * rows > 256.0f32 {
         return ui.draw_sprite_subrect(mut ctx, key, sx, sy, tw, th_px, sr, tint_rgba)
     }
+    let cols_u: u32 = cols.to_u32()
+    let rows_u: u32 = rows.to_u32()
     let emitted: bool = false
-    let y: f32 = sr.y
-    let y_end: f32 = sr.y + sr.h
-    while y < y_end {
-        let ch: f32 = mg_min_f32(th_px, y_end - y)
-        let x: f32 = sr.x
-        let x_end: f32 = sr.x + sr.w
-        while x < x_end {
-            let cw: f32 = mg_min_f32(tw, x_end - x)
-            let ok: bool = ui.draw_sprite_subrect(mut ctx, key, sx, sy, cw, ch, marrow.rect(x, y, cw, ch), tint_rgba)
-            if !emitted && !ok {
-                return false
+    let r: u32 = 0u32
+    while r < rows_u {
+        let off_y: f32 = r.to_f32() * th_px
+        let ch: f32 = mg_min_f32(th_px, sr.h - off_y)
+        if ch > 0.0f32 {
+            let y: f32 = sr.y + off_y
+            let c: u32 = 0u32
+            while c < cols_u {
+                let off_x: f32 = c.to_f32() * tw
+                let cw: f32 = mg_min_f32(tw, sr.w - off_x)
+                if cw > 0.0f32 {
+                    let x: f32 = sr.x + off_x
+                    let ok: bool = ui.draw_sprite_subrect(mut ctx, key, sx, sy, cw, ch, marrow.rect(x, y, cw, ch), tint_rgba)
+                    if !emitted && !ok {
+                        return false
+                    }
+                    emitted = true
+                }
+                c += 1u32
             }
-            emitted = true
-            x += tw
         }
-        y += th_px
+        r += 1u32
     }
     emitted
 }
@@ -2748,10 +2767,11 @@ priv struct mg_ClickTrack {
     priv last_click: Option<storage.ClickResult>,
     priv can_reach: bool,
     priv is_creative: bool,
+    priv block_clicks: bool,
 }
 
 priv fn mg_click_track(can_reach: bool, is_creative: bool) -> mg_ClickTrack {
-    mg_ClickTrack { clicked_slot: -1i32, last_click: .None, can_reach: can_reach, is_creative: is_creative }
+    mg_ClickTrack { clicked_slot: -1i32, last_click: .None, can_reach: can_reach, is_creative: is_creative, block_clicks: false }
 }
 
 priv fn mg_session_slot(
@@ -2770,10 +2790,12 @@ priv fn mg_session_slot(
     let ik: u64 = if storage.SlotStack.is_empty(st) { 0u64 } else { st.item_hash }
     let ia: i64 = if storage.SlotStack.is_empty(st) { 0i64 } else { st.count.to_i64() }
     let ev: ui.SlotEvent = mg_slot(mut ctx, th, node_id, kind, frame_sprite, overlay_sprite, ik, ia, r)
-    let acc: MekSessionAccess = MekSessionAccess { can_reach: track.can_reach, is_creative: track.is_creative }
-    if mek_apply_slot_event(mut session, slot_id, ev, acc) is .Some(res) {
-        track.clicked_slot = slot_id.to_i32()
-        track.last_click = .Some(res)
+    if !track.block_clicks {
+        let acc: MekSessionAccess = MekSessionAccess { can_reach: track.can_reach, is_creative: track.is_creative }
+        if mek_apply_slot_event(mut session, slot_id, ev, acc) is .Some(res) {
+            track.clicked_slot = slot_id.to_i32()
+            track.last_click = .Some(res)
+        }
     }
     ev
 }
@@ -3370,9 +3392,10 @@ priv fn mg_machine_drawers_ex(
             let spd_s: i32 = storage.ContainerSession.get_slot(session, ub).count
             let eng_s: i32 = storage.ContainerSession.get_slot(session, ub + 1u16).count
             let muf_s: i32 = storage.ContainerSession.get_slot(session, ub + 2u16).count
-            let spd: u8 = mg_clamp_u8(if spd_s > 0i32 { spd_s.to_u8() } else { speed_upgrades }, MEK_GUI_MAX_UPGRADES)
-            let eng: u8 = mg_clamp_u8(if eng_s > 0i32 { eng_s.to_u8() } else { energy_upgrades }, MEK_GUI_MAX_UPGRADES)
-            let muf: u8 = mg_clamp_u8(if muf_s > 0i32 { muf_s.to_u8() } else { muffling_upgrades }, MEK_GUI_MAX_UPGRADES)
+            let max_upg_i: i32 = MEK_GUI_MAX_UPGRADES.to_i32()
+            let spd: u8 = if spd_s >= max_upg_i { MEK_GUI_MAX_UPGRADES } else if spd_s > 0i32 { spd_s.to_u8() } else { mg_clamp_u8(speed_upgrades, MEK_GUI_MAX_UPGRADES) }
+            let eng: u8 = if eng_s >= max_upg_i { MEK_GUI_MAX_UPGRADES } else if eng_s > 0i32 { eng_s.to_u8() } else { mg_clamp_u8(energy_upgrades, MEK_GUI_MAX_UPGRADES) }
+            let muf: u8 = if muf_s >= max_upg_i { MEK_GUI_MAX_UPGRADES } else if muf_s > 0i32 { muf_s.to_u8() } else { mg_clamp_u8(muffling_upgrades, MEK_GUI_MAX_UPGRADES) }
             let spd_lbl: str = mg_fmt_pair("Spd: ", mg_fmt_u64(spd.to_u64()), "/8")
             let eng_lbl: str = mg_fmt_pair("Eng: ", mg_fmt_u64(eng.to_u64()), "/8")
             let muf_lbl: str = mg_fmt_pair("Muf: ", mg_fmt_u64(muf.to_u64()), "/8")
@@ -3504,7 +3527,7 @@ pub fn render_machine_session_gui(
     mut session: storage.ContainerSession,
     access: MekSessionAccess,
 ) -> MekMachineSessionAction {
-    let sid: MekScreenId = mg_resolve_machine_screen(screen, view.title)
+    let sid: MekScreenId = screen
     let at: mg_ScreenAtlas = mg_load_atlas(sid)
     let blits: [MekSpriteBlit] = at.blits.view_of()
     let slots: [MekSlotCoord] = at.slots.view_of()
@@ -4746,11 +4769,13 @@ pub fn render_qio_session_gui(
             }
             let slot_id: str = mg_fmt_indexed("mek_qio_slot_", idx.to_u64())
             let ev: ui.SlotEvent = mg_slot(mut ctx, th, slot_id, .VirtualGrid, MEK_SPRITE_SLOT_NORMAL, "", ikey, iamt, marrow.rect(cell.x, kit_vanilla.snap_px(cell.y), pitch, pitch))
-            if ev.clicked && !view.freq_dropdown_open {
-                clicked_entry = idx.to_i32()
-            }
-            if ev.right_clicked && !view.freq_dropdown_open {
-                rclicked_entry = idx.to_i32()
+            if idx <= std.i32.MAX.to_u32() && !view.freq_dropdown_open {
+                if ev.clicked {
+                    clicked_entry = idx.to_i32()
+                }
+                if ev.right_clicked {
+                    rclicked_entry = idx.to_i32()
+                }
             }
             idx += 1u32
         }
@@ -4968,6 +4993,21 @@ pub fn render_qio_drive_array_gui(
     if mg_find_blit_in(blits, "slot_holder") is .Some(shb) {
         mg_element_holder(mut ctx, th, mg_blit_rect(shb, pr))
     }
+    let drop_open: bool = view.freq_dropdown_open && frequencies.len() > 0u64
+    let shown_n: u64 = if drop_open {
+        if frequencies.len() > 5u64 { 5u64 } else { frequencies.len() }
+    } else {
+        0u64
+    }
+    let pop_r: marrow.Rect = marrow.rect(freq_btn_r.x, freq_btn_r.y + freq_btn_r.h, freq_btn_r.w, shown_n.to_f32() * 14.0f32 + 2.0f32)
+    track.block_clicks = drop_open
+        && std.f32.is_finite(ctx.mouse_x)
+        && std.f32.is_finite(ctx.mouse_y)
+        && ctx.mouse_x >= pop_r.x
+        && ctx.mouse_x < pop_r.x + pop_r.w
+        && ctx.mouse_y >= pop_r.y
+        && ctx.mouse_y < pop_r.y + pop_r.h
+
     let di: u64 = 0u64
     while di < QIO_DRIVE_SLOTS && di < slots.len() {
         let sc: MekSlotCoord = slots[di].clone()
@@ -4981,10 +5021,7 @@ pub fn render_qio_drive_array_gui(
     }
 
     let selected_freq: i32 = -1i32
-    if view.freq_dropdown_open && frequencies.len() > 0u64 {
-        let shown_n: u64 = if frequencies.len() > 5u64 { 5u64 } else { frequencies.len() }
-        let pop_h: f32 = shown_n.to_f32() * 14.0f32 + 2.0f32
-        let pop_r: marrow.Rect = marrow.rect(freq_btn_r.x, freq_btn_r.y + freq_btn_r.h, freq_btn_r.w, pop_h)
+    if drop_open {
         ui.push_layer(mut ctx, ui.LAYER_POPOVER)
         let pop_bg: u32 = if mg_is_dark(th) { mg_col_popover_bg_dark } else { mg_col_popover_bg_light }
         ui.rect_fill(mut ctx, pop_r, pop_bg, 0u8)

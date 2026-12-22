@@ -161,52 +161,94 @@ priv fn asm_recipe_matches_grid(grid: [u64; 9], r: craft.RecipeDef, recipes: cra
     total_grid == total_expected
 }
 
-priv fn asm_outputs_fit(outputs: resource.Inventory, r: craft.RecipeDef, recipes: craft.RecipeIndex) -> bool {
-    let sim_k: [u64; 6] = [0u64; 6]
-    let sim_a: [i64; 6] = [0i64; 6]
-    let sim_l: [i64; 6] = [0i64; 6]
+priv fn asm_sim_insert_slots(mut keys: [u64], mut amts: [i64], limits: [i64], key: u64, amount: i64) -> i64 {
+    if !resource.key_is_valid(resource.key_from_bits(key)) || amount <= 0i64 {
+        return amount
+    }
+    let n: u64 = keys.len()
+    let rem: i64 = amount
+    // Pass 1: merge into matching stacks.
     let s: u64 = 0u64
-    while s < ASM_OUTPUT_SLOTS {
-        sim_k[s] = outputs.keys[s]
-        sim_a[s] = outputs.amounts[s]
-        sim_l[s] = outputs.limits[s]
+    while s < n && rem > 0i64 {
+        if keys[s] == key && amts[s] >= 0i64 && amts[s] < limits[s] {
+            let take: i64 = asm_min_i64(rem, limits[s] - amts[s])
+            amts[s] = amts[s] + take
+            rem -= take
+        }
         s += 1u64
     }
+    // Pass 2: fill empty slots.
+    s = 0u64
+    while s < n && rem > 0i64 {
+        if keys[s] == 0u64 && limits[s] > 0i64 {
+            let take: i64 = asm_min_i64(rem, limits[s])
+            keys[s] = key
+            amts[s] = take
+            rem -= take
+        }
+        s += 1u64
+    }
+    rem
+}
+
+priv fn asm_outputs_fit_into(
+    mut sim_k: [u64; 6],
+    mut sim_a: [i64; 6],
+    sim_l: [i64; 6],
+    r: craft.RecipeDef,
+    recipes: craft.RecipeIndex,
+) -> bool {
     let off: u64 = r.out_off.to_u64()
     let len: u64 = r.out_len.to_u64()
     let oi: u64 = 0u64
     while oi < len {
         let o: craft.Output = recipes.outputs[off + oi]
         if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
-            let rem: i64 = o.count
-            // Pass 1: merge into matching stacks.
-            s = 0u64
-            while s < ASM_OUTPUT_SLOTS && rem > 0i64 {
-                if sim_k[s] == o.key && sim_a[s] < sim_l[s] {
-                    let take: i64 = asm_min_i64(rem, sim_l[s] - sim_a[s])
-                    sim_a[s] = sim_a[s] + take
-                    rem -= take
-                }
-                s += 1u64
+            if !resource.key_is_valid(resource.key_from_bits(o.key)) {
+                return false
             }
-            // Pass 2: fill empty slots.
-            s = 0u64
-            while s < ASM_OUTPUT_SLOTS && rem > 0i64 {
-                if sim_k[s] == 0u64 && sim_l[s] > 0i64 {
-                    let take: i64 = asm_min_i64(rem, sim_l[s])
-                    sim_k[s] = o.key
-                    sim_a[s] = take
-                    rem -= take
-                }
-                s += 1u64
-            }
-            if rem > 0i64 {
+            if asm_sim_insert_slots(mut sim_k, mut sim_a, sim_l, o.key, o.count) > 0i64 {
                 return false
             }
         }
         oi += 1u64
     }
     true
+}
+
+priv fn asm_outputs_fit(outputs: resource.Inventory, r: craft.RecipeDef, recipes: craft.RecipeIndex) -> bool {
+    let sim_k: [u64; 6] = [0u64; 6]
+    let sim_a: [i64; 6] = [0i64; 6]
+    let sim_l: [i64; 6] = [0i64; 6]
+    let s: u64 = 0u64
+    while s < ASM_OUTPUT_SLOTS && s < outputs.keys.len() {
+        sim_k[s] = outputs.keys[s]
+        sim_a[s] = outputs.amounts[s]
+        sim_l[s] = outputs.limits[s]
+        s += 1u64
+    }
+    asm_outputs_fit_into(mut sim_k, mut sim_a, sim_l, r, recipes)
+}
+
+@overflow(wrap)
+priv fn asm_chance_roll(recipe_id: u32, crafts_completed: u64, out_idx: u64, key: u64) -> u16 {
+    let x: u64 = (recipe_id.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (crafts_completed * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (out_idx * 0x94D0_49BB_1331_11EBu64)
+        ^ key
+    let z: u64 = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2: u64 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    ((z2 ^ (z2 >> 31u64)) % 10_000u64).to_u16()
+}
+
+priv fn asm_output_should_grant(o: craft.Output, recipe_id: u32, crafts_completed: u64, out_idx: u64) -> bool {
+    if o.key == 0u64 || o.count <= 0i64 || o.chance_bps == 0u16 {
+        return false
+    }
+    if o.chance_bps >= craft.CHANCE_FULL_BPS {
+        return true
+    }
+    asm_chance_roll(recipe_id, crafts_completed, out_idx, o.key) < o.chance_bps
 }
 
 priv fn asm_inputs_satisfy(inputs: resource.Inventory, r: craft.RecipeDef, recipes: craft.RecipeIndex) -> bool {
@@ -243,14 +285,19 @@ priv fn asm_inputs_satisfy(inputs: resource.Inventory, r: craft.RecipeDef, recip
             if ing.reusable {
                 reused[found] = asm_max_i64(reused[found], ing.count)
             } else {
-                consumed[found] = thermo.sat_add_i64(consumed[found], ing.count)
+                let .Some(next_c) = prim.checked_add_i64(consumed[found], ing.count) else {
+                    return false
+                }
+                consumed[found] = next_c
             }
         }
         i += 1u64
     }
     let k: u64 = 0u64
     while k < n_keys {
-        let need: i64 = thermo.sat_add_i64(consumed[k], reused[k])
+        let .Some(need) = prim.checked_add_i64(consumed[k], reused[k]) else {
+            return false
+        }
         let have: i64 = resource.Inventory.count_of(inputs, resource.key_from_bits(keys[k]), false)
         if have < need {
             return false
@@ -425,10 +472,10 @@ pub fn FormulaicAssemblicator.extract_output(
 
 /// Inserts up to `amount` `E` into the assemblicator's energy buffer.
 pub fn FormulaicAssemblicator.insert_energy(mut a: FormulaicAssemblicator, amount: i64) -> i64 {
-    if amount <= 0i64 {
+    if amount <= 0i64 || a.energy < 0i64 || a.energy >= a.energy_cap {
         return 0i64
     }
-    let space: i64 = asm_max_i64(0i64, a.energy_cap - a.energy)
+    let space: i64 = a.energy_cap - a.energy
     let moved: i64 = asm_min_i64(amount, space)
     a.energy += moved
     moved
@@ -460,19 +507,36 @@ pub fn FormulaicAssemblicator.craft_once(mut a: FormulaicAssemblicator, recipes:
     if !asm_inputs_satisfy(a.inputs, r, recipes) || !asm_outputs_fit(a.outputs, r, recipes) {
         return false
     }
+    let save_k: [u64; 18] = [0u64; 18]
+    let save_a: [i64; 18] = [0i64; 18]
+    let s: u64 = 0u64
+    while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() {
+        save_k[s] = a.inputs.keys[s]
+        save_a[s] = a.inputs.amounts[s]
+        s += 1u64
+    }
     let in_off: u64 = r.in_off.to_u64()
     let in_len: u64 = r.in_len.to_u64()
     let i: u64 = 0u64
     while i < in_len {
         let ing: craft.Ingredient = recipes.ingredients[in_off + i]
         if !ing.reusable && ing.key_or_tag != 0u64 && ing.count > 0i64 {
-            let _: i64 = resource.Inventory.extract(
+            let got: i64 = resource.Inventory.extract(
                 mut a.inputs,
                 resource.key_from_bits(ing.key_or_tag),
                 ing.count,
                 false,
                 false,
             )
+            if got != ing.count {
+                s = 0u64
+                while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() {
+                    a.inputs.keys[s] = save_k[s]
+                    a.inputs.amounts[s] = save_a[s]
+                    s += 1u64
+                }
+                return false
+            }
         }
         i += 1u64
     }
@@ -481,7 +545,7 @@ pub fn FormulaicAssemblicator.craft_once(mut a: FormulaicAssemblicator, recipes:
     let oi: u64 = 0u64
     while oi < out_len {
         let o: craft.Output = recipes.outputs[out_off + oi]
-        if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
+        if asm_output_should_grant(o, r.id, a.crafts_completed, oi) {
             let _: i64 = resource.Inventory.insert(
                 mut a.outputs,
                 resource.key_from_bits(o.key),
@@ -491,7 +555,7 @@ pub fn FormulaicAssemblicator.craft_once(mut a: FormulaicAssemblicator, recipes:
         }
         oi += 1u64
     }
-    a.crafts_completed += 1u64
+    a.crafts_completed = prim.sat_add_u64(a.crafts_completed, 1u64)
     true
 }
 
@@ -506,12 +570,15 @@ pub fn FormulaicAssemblicator.step(mut a: FormulaicAssemblicator, recipes: craft
         a.progress = 0u32
         return false
     }
-    if a.energy < a.energy_per_tick {
+    let cost: i64 = if a.energy_per_tick > 0i64 { a.energy_per_tick } else { 0i64 }
+    if a.energy < cost {
         return false
     }
-    a.energy -= a.energy_per_tick
-    a.progress += 1u32
+    a.energy -= cost
     let need_ticks: u32 = if a.ticks_per_craft == 0u32 { 1u32 } else { a.ticks_per_craft }
+    if a.progress < need_ticks {
+        a.progress += 1u32
+    }
     if a.progress >= need_ticks {
         a.progress = 0u32
         return FormulaicAssemblicator.craft_once(mut a, recipes)
@@ -623,6 +690,8 @@ pub fn FormulaicAssemblicator.decode_blob(raw: [u8], max_raw_len: u32) -> Formul
     if resource.Inventory.slot_count(inputs) != ASM_INPUT_SLOTS || resource.Inventory.slot_count(outputs) != ASM_OUTPUT_SLOTS {
         fail save.SaveError.BadHeader
     }
+    let eff_tpc: u32 = if tpc == 0u32 { 1u32 } else { tpc }
+    let clean_progress: u32 = if progress >= eff_tpc { eff_tpc - 1u32 } else { progress }
     FormulaicAssemblicator {
         inputs: move inputs,
         outputs: move outputs,
@@ -634,8 +703,8 @@ pub fn FormulaicAssemblicator.decode_blob(raw: [u8], max_raw_len: u32) -> Formul
         energy: energy,
         energy_cap: energy_cap,
         energy_per_tick: ept,
-        progress: progress,
-        ticks_per_craft: if tpc == 0u32 { 1u32 } else { tpc },
+        progress: clean_progress,
+        ticks_per_craft: eff_tpc,
         upgrades: upg,
         crafts_completed: crafts,
     }
@@ -708,6 +777,9 @@ pub fn CraftingFormula.decode_mtlv(raw: [u8]) -> Option<CraftingFormula> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != ASM_FORMULA_MTLV_VER {
+        return .None
+    }
     let out: CraftingFormula = CraftingFormula.empty()
     let done: bool = false
     while !done {
@@ -715,27 +787,40 @@ pub fn CraftingFormula.decode_mtlv(raw: [u8]) -> Option<CraftingFormula> {
             .None => done = true,
             .Some(field) => {
                 if field.tag == ASM_TLV_ENCODED {
-                    if save.SaveReader.read_bool(r, field) is .Some(v) {
-                        out.encoded = v
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else {
+                        return .None
                     }
+                    out.encoded = v
                 } else if field.tag == ASM_TLV_INVALID {
-                    if save.SaveReader.read_bool(r, field) is .Some(v) {
-                        out.invalid = v
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else {
+                        return .None
                     }
+                    out.invalid = v
                 } else if field.tag == ASM_TLV_RECIPE_ID {
-                    if save.SaveReader.read_u32(r, field) is .Some(v) {
-                        out.recipe_id = v
+                    let .Some(v) = save.SaveReader.read_u32(r, field) else {
+                        return .None
                     }
+                    out.recipe_id = v
                 } else if field.tag >= ASM_TLV_GRID_BASE && field.tag < ASM_TLV_GRID_BASE + 9u16 {
                     let idx: u64 = (field.tag - ASM_TLV_GRID_BASE).to_u64()
-                    if save.SaveReader.read_u64(r, field) is .Some(v) {
-                        out.grid[idx] = v
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else {
+                        return .None
                     }
+                    out.grid[idx] = v
                 } else {
                     save.SaveReader.skip_field(mut r, field)
                 }
             },
         }
+    }
+    if out.encoded && out.invalid {
+        return .None
+    }
+    if out.encoded && (!asm_grid_has_non_empty(out.grid) || out.recipe_id == ASM_NO_RECIPE) {
+        return .None
+    }
+    if !out.encoded && out.recipe_id != ASM_NO_RECIPE {
+        return .None
     }
     .Some(out)
 }
@@ -814,7 +899,8 @@ pub fn FormulaicAssemblicator.empty_grid(
             let inserted: i64 = FormulaicAssemblicator.insert_input(mut a, rk, grid_counts[i].to_i64(), false)
             if inserted > 0i64 {
                 grid_counts[i] = grid_counts[i] - inserted.to_i32()
-                moved_total += inserted.to_u32()
+                let add_u: u32 = inserted.to_u32()
+                moved_total = if std.u32.MAX - moved_total < add_u { std.u32.MAX } else { moved_total + add_u }
                 if grid_counts[i] <= 0i32 {
                     grid_keys[i] = 0u64
                     grid_counts[i] = 0i32
@@ -947,40 +1033,87 @@ priv fn asm_recipe_matches_grid_tags(
         }
         return true
     }
-    // Greedy bipartite match for shapeless / compact shaped recipes with tag support.
-    let used: [bool; 9] = [false; 9]
-    let i: u64 = 0u64
-    while i < len {
-        let ing: craft.Ingredient = recipes.ingredients[off + i]
-        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
-            let rem: i64 = ing.count
-            while rem > 0i64 {
-                let found: u64 = ASM_GRID_SLOTS
-                let g: u64 = 0u64
-                while g < ASM_GRID_SLOTS {
-                    if !used[g] && asm_ing_matches_with_tags(ing, grid[g], tags) {
-                        found = g
-                        break
-                    }
-                    g += 1u64
-                }
-                if found == ASM_GRID_SLOTS {
-                    return false
-                }
-                used[found] = true
-                rem -= 1i64
-            }
-        }
-        i += 1u64
-    }
+    // Exact bipartite matching for shapeless / compact shaped recipes with tag support.
+    let non_empty: u64 = 0u64
     let g: u64 = 0u64
     while g < ASM_GRID_SLOTS {
-        if !used[g] && grid[g] != 0u64 {
-            return false
+        if grid[g] != 0u64 {
+            non_empty += 1u64
         }
         g += 1u64
     }
+    let adj: [u16; 9] = [0u16; 9]
+    let n_units: u64 = 0u64
+    let pass: u8 = 0u8
+    while pass < 2u8 {
+        let want_tag: bool = pass == 1u8
+        let i: u64 = 0u64
+        while i < len {
+            let ing: craft.Ingredient = recipes.ingredients[off + i]
+            if ing.key_or_tag != 0u64 && ing.count > 0i64 && ing.is_tag == want_tag {
+                if ing.count > ASM_GRID_SLOTS.to_i64() {
+                    return false
+                }
+                let mask: u16 = 0u16
+                g = 0u64
+                while g < ASM_GRID_SLOTS {
+                    if grid[g] != 0u64 && asm_ing_matches_with_tags(ing, grid[g], tags) {
+                        mask = mask | (1u16 << g.to_u16())
+                    }
+                    g += 1u64
+                }
+                if mask == 0u16 {
+                    return false
+                }
+                let rem: i64 = ing.count
+                while rem > 0i64 {
+                    if n_units >= non_empty {
+                        return false
+                    }
+                    adj[n_units] = mask
+                    n_units += 1u64
+                    rem -= 1i64
+                }
+            }
+            i += 1u64
+        }
+        pass += 1u8
+    }
+    if n_units != non_empty || n_units == 0u64 {
+        return false
+    }
+    let match_grid: [i32; 9] = [-1i32; 9]
+    let u: u64 = 0u64
+    while u < n_units {
+        let seen: [bool; 9] = [false; 9]
+        if !asm_bipartite_augment(u, adj, mut match_grid, mut seen) {
+            return false
+        }
+        u += 1u64
+    }
     true
+}
+
+priv fn asm_bipartite_augment(
+    u: u64,
+    adj: [u16; 9],
+    mut match_grid: [i32; 9],
+    mut seen: [bool; 9],
+) -> bool {
+    let mask: u16 = adj[u]
+    let g: u64 = 0u64
+    while g < ASM_GRID_SLOTS {
+        if ((mask >> g.to_u16()) & 1u16) != 0u16 && !seen[g] {
+            seen[g] = true
+            let prev: i32 = match_grid[g]
+            if prev < 0i32 || asm_bipartite_augment(prev.to_u64(), adj, mut match_grid, mut seen) {
+                match_grid[g] = u.to_i32()
+                return true
+            }
+        }
+        g += 1u64
+    }
+    false
 }
 
 /// Encodes a 3x3 crafting `grid` supporting `craft.TagStore` tag ingredients.
@@ -1040,52 +1173,216 @@ pub fn FormulaicAssemblicator.craft_once_with_tags(
     if !asm_outputs_fit(a.outputs, r, recipes) {
         return false
     }
-    // Simulate extraction from a snapshot of the 18 input slot amounts.
+    // Snapshot the 18 input slot amounts.
+    let orig_a: [i64; 18] = [0i64; 18]
     let sim_a: [i64; 18] = [0i64; 18]
     let s: u64 = 0u64
-    while s < ASM_INPUT_SLOTS {
-        sim_a[s] = a.inputs.amounts[s]
+    while s < ASM_INPUT_SLOTS && s < a.inputs.amounts.len() {
+        let cur: i64 = a.inputs.amounts[s]
+        orig_a[s] = if cur > 0i64 { cur } else { 0i64 }
+        sim_a[s] = orig_a[s]
         s += 1u64
     }
-    let plan_slot: Vec<u64> = Vec.new<u64>()
-    let plan_amt: Vec<i64> = Vec.new<i64>()
-    let plan_rem: Vec<u64> = Vec.new<u64>()
     let in_off: u64 = r.in_off.to_u64()
     let in_len: u64 = r.in_len.to_u64()
+    // Pass 1: exact non-reusable ingredients first so tag ingredients cannot steal exact items.
+    let tag_ings: Vec<u64> = Vec.new<u64>()
     let i: u64 = 0u64
     while i < in_len {
         let ing: craft.Ingredient = recipes.ingredients[in_off + i]
-        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
-            let rem_need: i64 = ing.count
-            s = 0u64
-            while s < ASM_INPUT_SLOTS && rem_need > 0i64 {
-                let k: u64 = a.inputs.keys[s]
-                if sim_a[s] > 0i64 && asm_ing_matches_with_tags(ing, k, tags) {
-                    let take: i64 = asm_min_i64(sim_a[s], rem_need)
-                    if !ing.reusable {
+        if !ing.reusable && ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            if ing.is_tag {
+                if tag_ings.len() >= 256u64 {
+                    return false
+                }
+                tag_ings.push(in_off + i)
+            } else {
+                let rem_need: i64 = ing.count
+                s = 0u64
+                while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() && rem_need > 0i64 {
+                    if sim_a[s] > 0i64 && a.inputs.keys[s] == ing.key_or_tag {
+                        let take: i64 = asm_min_i64(sim_a[s], rem_need)
                         sim_a[s] -= take
-                        plan_slot.push(s)
-                        plan_amt.push(take)
-                        let rk_out: u64 = asm_find_remainder(k, remainders)
-                        if rk_out != 0u64 {
-                            plan_rem.push(rk_out)
+                        rem_need -= take
+                    }
+                    s += 1u64
+                }
+                if rem_need > 0i64 {
+                    return false
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Pass 2: tag non-reusable ingredients via augmenting-path flow (tag -> slot).
+    let nt: u64 = tag_ings.len()
+    if nt > 0u64 {
+        let flow: Vec<i64> = Vec.filled<i64>(nt * ASM_INPUT_SLOTS, 0i64)
+        let ti: u64 = 0u64
+        while ti < nt {
+            let t_ing: craft.Ingredient = recipes.ingredients[tag_ings[ti]]
+            let need: i64 = t_ing.count
+            while need > 0i64 {
+                let vis_t: Vec<u8> = Vec.filled<u8>(nt, 0u8)
+                let vis_s: [u8; 18] = [0u8; 18]
+                let par_t_from_s: Vec<i32> = Vec.filled<i32>(nt, -1i32)
+                let par_s_from_t: [i32; 18] = [-1i32; 18]
+                let cap_t: Vec<i64> = Vec.filled<i64>(nt, 0i64)
+                let cap_s: [i64; 18] = [0i64; 18]
+                let q: Vec<u64> = Vec.new<u64>()
+                vis_t[ti] = 1u8
+                cap_t[ti] = need
+                q.push(ti)
+                let head: u64 = 0u64
+                let sink_slot: i32 = -1i32
+                while head < q.len() && sink_slot < 0i32 {
+                    let node: u64 = q[head]
+                    head += 1u64
+                    if node < nt {
+                        let u_ing: craft.Ingredient = recipes.ingredients[tag_ings[node]]
+                        let u_cap: i64 = cap_t[node]
+                        let sl: u64 = 0u64
+                        while sl < ASM_INPUT_SLOTS && sl < a.inputs.keys.len() {
+                            if vis_s[sl] == 0u8 && orig_a[sl] > 0i64
+                                && asm_ing_matches_with_tags(u_ing, a.inputs.keys[sl], tags)
+                            {
+                                vis_s[sl] = 1u8
+                                par_s_from_t[sl] = node.to_i32()
+                                cap_s[sl] = u_cap
+                                if sim_a[sl] > 0i64 {
+                                    sink_slot = sl.to_i32()
+                                    break
+                                }
+                                q.push(nt + sl)
+                            }
+                            sl += 1u64
+                        }
+                    } else {
+                        let sl: u64 = node - nt
+                        let s_cap: i64 = cap_s[sl]
+                        let v: u64 = 0u64
+                        while v < nt {
+                            let f_vs: i64 = flow[v * ASM_INPUT_SLOTS + sl]
+                            if vis_t[v] == 0u8 && f_vs > 0i64 {
+                                vis_t[v] = 1u8
+                                par_t_from_s[v] = sl.to_i32()
+                                cap_t[v] = asm_min_i64(s_cap, f_vs)
+                                q.push(v)
+                            }
+                            v += 1u64
                         }
                     }
-                    rem_need -= take
+                }
+                if sink_slot < 0i32 {
+                    return false
+                }
+                let cur_s: u64 = sink_slot.to_u64()
+                let push: i64 = asm_min_i64(cap_s[cur_s], sim_a[cur_s])
+                sim_a[cur_s] -= push
+                loop {
+                    let pt: u64 = par_s_from_t[cur_s].to_u64()
+                    flow[pt * ASM_INPUT_SLOTS + cur_s] = flow[pt * ASM_INPUT_SLOTS + cur_s] + push
+                    if pt == ti {
+                        break
+                    }
+                    let ps_prev: u64 = par_t_from_s[pt].to_u64()
+                    flow[pt * ASM_INPUT_SLOTS + ps_prev] = flow[pt * ASM_INPUT_SLOTS + ps_prev] - push
+                    cur_s = ps_prev
+                }
+                need -= push
+            }
+            ti += 1u64
+        }
+    }
+    // Pass 3: verify reusable ingredients against remaining unconsumed sim_a.
+    i = 0u64
+    while i < in_len {
+        let ing: craft.Ingredient = recipes.ingredients[in_off + i]
+        if ing.reusable && ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let avail: i64 = 0i64
+            s = 0u64
+            while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() && avail < ing.count {
+                if sim_a[s] > 0i64 && asm_ing_matches_with_tags(ing, a.inputs.keys[s], tags) {
+                    avail = prim.sat_add_i64(avail, sim_a[s])
                 }
                 s += 1u64
             }
-            if rem_need > 0i64 {
+            if avail < ing.count {
                 return false
             }
         }
         i += 1u64
     }
+    // Collect exact remainder quantities per consumed slot and verify post-extraction space.
+    let rem_keys: [u64; 18] = [0u64; 18]
+    let rem_amts: [i64; 18] = [0i64; 18]
+    let n_rem: u64 = 0u64
+    s = 0u64
+    while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() {
+        let take_s: i64 = orig_a[s] - sim_a[s]
+        if take_s > 0i64 {
+            let rk_out: u64 = asm_find_remainder(a.inputs.keys[s], remainders)
+            if rk_out != 0u64 {
+                if !resource.key_is_valid(resource.key_from_bits(rk_out)) {
+                    return false
+                }
+                rem_keys[n_rem] = rk_out
+                rem_amts[n_rem] = take_s
+                n_rem += 1u64
+            }
+        }
+        s += 1u64
+    }
+    if n_rem > 0u64 {
+        let out_k: [u64; 6] = [0u64; 6]
+        let out_a: [i64; 6] = [0i64; 6]
+        let out_l: [i64; 6] = [0i64; 6]
+        s = 0u64
+        while s < ASM_OUTPUT_SLOTS && s < a.outputs.keys.len() {
+            out_k[s] = a.outputs.keys[s]
+            out_a[s] = a.outputs.amounts[s]
+            out_l[s] = a.outputs.limits[s]
+            s += 1u64
+        }
+        if !asm_outputs_fit_into(mut out_k, mut out_a, out_l, r, recipes) {
+            return false
+        }
+        let in_k: [u64; 18] = [0u64; 18]
+        let in_a: [i64; 18] = [0i64; 18]
+        let in_l: [i64; 18] = [0i64; 18]
+        s = 0u64
+        while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() {
+            let take_s: i64 = orig_a[s] - sim_a[s]
+            if take_s > 0i64 && sim_a[s] == 0i64 {
+                in_k[s] = 0u64
+                in_a[s] = 0i64
+            } else {
+                in_k[s] = a.inputs.keys[s]
+                in_a[s] = if take_s > 0i64 { sim_a[s] } else { a.inputs.amounts[s] }
+            }
+            in_l[s] = a.inputs.limits[s]
+            s += 1u64
+        }
+        let ri: u64 = 0u64
+        while ri < n_rem {
+            let left: i64 = asm_sim_insert_slots(mut out_k, mut out_a, out_l, rem_keys[ri], rem_amts[ri])
+            if left > 0i64 {
+                let left2: i64 = asm_sim_insert_slots(mut in_k, mut in_a, in_l, rem_keys[ri], left)
+                if left2 > 0i64 {
+                    return false
+                }
+            }
+            ri += 1u64
+        }
+    }
     // Commit consumptions.
-    let pi: u64 = 0u64
-    while pi < plan_slot.len() {
-        let _: resource.ResourceStack = resource.Inventory.extract_at(mut a.inputs, plan_slot[pi], plan_amt[pi], false)
-        pi += 1u64
+    s = 0u64
+    while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() {
+        let take_s: i64 = orig_a[s] - sim_a[s]
+        if take_s > 0i64 {
+            let _: resource.ResourceStack = resource.Inventory.extract_at(mut a.inputs, s, take_s, false)
+        }
+        s += 1u64
     }
     // Deposit recipe outputs.
     let out_off: u64 = r.out_off.to_u64()
@@ -1093,22 +1390,23 @@ pub fn FormulaicAssemblicator.craft_once_with_tags(
     let oi: u64 = 0u64
     while oi < out_len {
         let o: craft.Output = recipes.outputs[out_off + oi]
-        if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
+        if asm_output_should_grant(o, r.id, a.crafts_completed, oi) {
             let _: i64 = resource.Inventory.insert(mut a.outputs, resource.key_from_bits(o.key), o.count, false)
         }
         oi += 1u64
     }
     // Return remainder containers (e.g. empty buckets).
     let ri: u64 = 0u64
-    while ri < plan_rem.len() {
-        let rk: resource.ResourceKey = resource.key_from_bits(plan_rem[ri])
-        let placed: i64 = resource.Inventory.insert(mut a.outputs, rk, 1i64, false)
-        if placed == 0i64 {
-            let _: i64 = resource.Inventory.insert(mut a.inputs, rk, 1i64, false)
+    while ri < n_rem {
+        let rk: resource.ResourceKey = resource.key_from_bits(rem_keys[ri])
+        let amt: i64 = rem_amts[ri]
+        let placed: i64 = resource.Inventory.insert(mut a.outputs, rk, amt, false)
+        if placed < amt {
+            let _: i64 = resource.Inventory.insert(mut a.inputs, rk, amt - placed, false)
         }
         ri += 1u64
     }
-    a.crafts_completed += 1u64
+    a.crafts_completed = prim.sat_add_u64(a.crafts_completed, 1u64)
     true
 }
 
@@ -1195,7 +1493,7 @@ priv fn asm_pick_ingredient_key(
     let ps: u16 = 0u16
     while ps < ASM_PLAYER_SLOTS {
         let stk: storage.SlotStack = storage.ContainerSession.get_slot(sess, ASM_SLOT_PLAYER_START + ps)
-        if !storage.SlotStack.is_empty(stk) && craft.TagStore.has(tags, ing.key_or_tag, stk.item_hash) {
+        if !storage.SlotStack.is_empty(stk) && stk.meta_id == 0u32 && craft.TagStore.has(tags, ing.key_or_tag, stk.item_hash) {
             return stk.item_hash
         }
         ps += 1u16
@@ -1207,6 +1505,96 @@ priv fn asm_pick_ingredient_key(
     } else {
         0u64
     }
+}
+
+@overflow(wrap)
+priv fn asm_wrap_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+priv fn asm_clamp_i64_to_pos_i32(v: i64) -> i32 {
+    if v <= 0i64 {
+        0i32
+    } else if v > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn asm_set_slot_dirty(mut sess: storage.ContainerSession, slot_id: u16, stk: storage.SlotStack) -> bool {
+    if !storage.ContainerSession.set_slot(mut sess, slot_id, stk) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < sess.dirty_slots.len() {
+        if sess.dirty_slots[i] == slot_id {
+            return true
+        }
+        i += 1u64
+    }
+    sess.dirty_slots.push(slot_id)
+    true
+}
+
+priv fn asm_sim_insert_input_18(
+    mut sim_k: [u64; 18],
+    mut sim_a: [i64; 18],
+    mut chk_res: [i64; 18],
+    sim_l: [i64; 18],
+    grid: [u64; 9],
+    stock_control: bool,
+    key: u64,
+    amount: i64,
+) -> i64 {
+    if !resource.key_is_valid(resource.key_from_bits(key)) || amount <= 0i64 {
+        return 0i64
+    }
+    let rem: i64 = amount
+    if stock_control {
+        let s: u64 = 0u64
+        while s < ASM_INPUT_SLOTS && rem > 0i64 {
+            if grid[s % ASM_GRID_SLOTS] == key {
+                let ck: u64 = sim_k[s]
+                if ck == 0u64 || ck == key {
+                    let ca: i64 = if ck == 0u64 { 0i64 } else { sim_a[s] }
+                    if ca >= 0i64 && ca < sim_l[s] {
+                        let take: i64 = asm_min_i64(rem, sim_l[s] - ca)
+                        sim_k[s] = key
+                        sim_a[s] = ca + take
+                        chk_res[s] = chk_res[s] + take
+                        rem -= take
+                    }
+                }
+            }
+            s += 1u64
+        }
+        return amount - rem
+    }
+    // Pass 1: merge into matching stacks.
+    let s: u64 = 0u64
+    while s < ASM_INPUT_SLOTS && rem > 0i64 {
+        if sim_k[s] == key && sim_a[s] >= 0i64 && sim_a[s] < sim_l[s] {
+            let take: i64 = asm_min_i64(rem, sim_l[s] - sim_a[s])
+            sim_a[s] = sim_a[s] + take
+            chk_res[s] = chk_res[s] + take
+            rem -= take
+        }
+        s += 1u64
+    }
+    // Pass 2: fill empty slots.
+    s = 0u64
+    while s < ASM_INPUT_SLOTS && rem > 0i64 {
+        if sim_k[s] == 0u64 && sim_l[s] > 0i64 {
+            let take: i64 = asm_min_i64(rem, sim_l[s])
+            sim_k[s] = key
+            sim_a[s] = take
+            chk_res[s] = chk_res[s] + take
+            rem -= take
+        }
+        s += 1u64
+    }
+    amount - rem
 }
 
 /// Applies a decoded JEI `[+]` recipe-transfer request (`net.JeiTransferC2sV2`) to a
@@ -1222,7 +1610,7 @@ pub fn assemblicator_apply_jei_transfer(
     recipes: craft.RecipeIndex,
     tags: craft.TagStore,
 ) -> net.JeiTransferResultS2c {
-    if sess.screen_id != pkt.screen_id {
+    if sess.screen_id != pkt.screen_id || sess.player_entity_id != pkt.player_entity_id {
         return asm_jei_result(pkt, sess.screen_rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u64, 0u8)
     }
     if sess.screen_rev != pkt.screen_rev {
@@ -1240,23 +1628,106 @@ pub fn assemblicator_apply_jei_transfer(
         return asm_jei_result(pkt, sess.screen_rev, .TooLargeForGrid, false, 0u32, 0u32, 0u64, 0u64, 0u8)
     }
 
-    // Build concrete 3x3 ghost formula grid.
+    // Build concrete 3x3 ghost formula grid and preserve per-slot ingredient counts.
     let grid: [u64; 9] = [0u64; 9]
+    let grid_need: [i64; 9] = [0i64; 9]
     let ghost_mask: u64 = 0u64
+    let empty_tag_mask: u64 = 0u64
+    let empty_tag_cnt: u8 = 0u8
     let off: u64 = r.in_off.to_u64()
     let len: u64 = r.in_len.to_u64()
     let i: u64 = 0u64
     while i < len {
         let ing: craft.Ingredient = recipes.ingredients[off + i]
-        let picked: u64 = asm_pick_ingredient_key(ing, a, sess, tags)
-        grid[i] = picked
-        if picked != 0u64 {
-            ghost_mask = ghost_mask | (1u64 << i)
+        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let picked: u64 = asm_pick_ingredient_key(ing, a, sess, tags)
+            if picked != 0u64 {
+                grid[i] = picked
+                grid_need[i] = ing.count
+                ghost_mask = ghost_mask | (1u64 << i)
+            } else {
+                empty_tag_mask = empty_tag_mask | (1u64 << i)
+                empty_tag_cnt += 1u8
+            }
         }
         i += 1u64
     }
+    if empty_tag_cnt > 0u8 {
+        return asm_jei_result(pkt, sess.screen_rev, .MissingIngredients, false, 0u32, 0u32, empty_tag_mask, 0u64, empty_tag_cnt)
+    }
     if !asm_grid_has_non_empty(grid) {
         return asm_jei_result(pkt, sess.screen_rev, .MissingIngredients, false, 0u32, 0u32, 1u64, 0u64, 1u8)
+    }
+
+    // Determine target batch count (`CraftOne` = 1, `CraftStack` = 64, `CraftAll` = 256).
+    let target_batches: u32 = match pkt.mode {
+        .CraftOne => 1u32,
+        .CraftStack => 64u32,
+        .CraftAll => 256u32,
+        .FillGhostPattern => 0u32,
+    }
+
+    // When partial ghost is disabled, verify one full batch is available and fits in a.inputs
+    // BEFORE mutating formula_grid, progress, ghost slots, or player inventory.
+    if !(pkt.mode is .FillGhostPattern) && !pkt.allow_partial_ghost && target_batches > 0u32 {
+        let sim_k: [u64; 18] = [0u64; 18]
+        let sim_a: [i64; 18] = [0i64; 18]
+        let sim_l: [i64; 18] = [0i64; 18]
+        let s0: u64 = 0u64
+        while s0 < ASM_INPUT_SLOTS && s0 < a.inputs.keys.len() {
+            sim_k[s0] = a.inputs.keys[s0]
+            sim_a[s0] = a.inputs.amounts[s0]
+            sim_l[s0] = a.inputs.limits[s0]
+            s0 += 1u64
+        }
+        let chk_res: [i64; 18] = [0i64; 18]
+        let chk_player: [i32; 36] = [0i32; 36]
+        let pre_missing_mask: u64 = 0u64
+        let pre_missing_cnt: u8 = 0u8
+        let c: u64 = 0u64
+        while c < ASM_GRID_SLOTS {
+            let wk: u64 = grid[c]
+            let need: i64 = grid_need[c]
+            if wk != 0u64 && need > 0i64 {
+                s0 = 0u64
+                while s0 < ASM_INPUT_SLOTS && need > 0i64 {
+                    if sim_k[s0] == wk && sim_a[s0] > chk_res[s0] {
+                        let take: i64 = asm_min_i64(need, sim_a[s0] - chk_res[s0])
+                        chk_res[s0] = chk_res[s0] + take
+                        need -= take
+                    }
+                    s0 += 1u64
+                }
+                if need > 0i64 {
+                    let ps0: u16 = 0u16
+                    while ps0 < ASM_PLAYER_SLOTS && need > 0i64 {
+                        let pstk: storage.SlotStack = storage.ContainerSession.get_slot(sess, ASM_SLOT_PLAYER_START + ps0)
+                        let used_p: i32 = chk_player[ps0.to_u64()]
+                        if !storage.SlotStack.is_empty(pstk) && pstk.meta_id == 0u32 && pstk.item_hash == wk && pstk.count > used_p {
+                            let avail: i64 = (pstk.count - used_p).to_i64()
+                            let want_take: i64 = asm_min_i64(need, avail)
+                            let ins: i64 = asm_sim_insert_input_18(mut sim_k, mut sim_a, mut chk_res, sim_l, grid, a.stock_control, wk, want_take)
+                            if ins > 0i64 {
+                                chk_player[ps0.to_u64()] = used_p + ins.to_i32()
+                                need -= ins
+                            }
+                            if ins < want_take {
+                                break
+                            }
+                        }
+                        ps0 += 1u16
+                    }
+                }
+                if need > 0i64 {
+                    pre_missing_mask = pre_missing_mask | (1u64 << c)
+                    pre_missing_cnt += 1u8
+                }
+            }
+            c += 1u64
+        }
+        if pre_missing_cnt > 0u8 {
+            return asm_jei_result(pkt, sess.screen_rev, .MissingIngredients, false, 0u32, 0u32, pre_missing_mask, 0u64, pre_missing_cnt)
+        }
     }
 
     // Bind formula and sync ghost slots 1..=9 in session.
@@ -1268,76 +1739,25 @@ pub fn assemblicator_apply_jei_transfer(
     let g: u64 = 0u64
     while g < ASM_GRID_SLOTS {
         let stk: storage.SlotStack = if grid[g] != 0u64 {
-            storage.SlotStack.new(grid[g], 1i32, 64i32, 0u32)
+            let gc: i32 = if grid_need[g] > 64i64 { 64i32 } else if grid_need[g] < 1i64 { 1i32 } else { grid_need[g].to_i32() }
+            storage.SlotStack.new(grid[g], gc, 64i32, 0u32)
         } else {
             storage.SlotStack.empty()
         }
-        if storage.ContainerSession.set_slot(mut sess, ASM_SLOT_GRID_START + g.to_u16(), stk) {
+        if asm_set_slot_dirty(mut sess, ASM_SLOT_GRID_START + g.to_u16(), stk) {
             dirty += 1u32
         }
         g += 1u64
     }
 
     if pkt.mode is .FillGhostPattern {
-        sess.screen_rev += 1u32
+        sess.screen_rev = asm_wrap_inc_u32(sess.screen_rev)
         return asm_jei_result(pkt, sess.screen_rev, .Ok, true, 0u32, dirty, 0u64, ghost_mask, 0u8)
     }
 
-    // Determine target batch count (`CraftOne` = 1, `CraftStack` = 64, `CraftAll` = 64 * 18).
-    let target_batches: u32 = match pkt.mode {
-        .CraftOne => 1u32,
-        .CraftStack => 64u32,
-        .CraftAll => 256u32,
-        .FillGhostPattern => 0u32,
-    }
     let satisfied_batches: u32 = 0u32
     let missing_mask: u64 = 0u64
     let missing_count: u8 = 0u8
-
-    // When partial ghost is disabled, verify one full batch is available before moving player items.
-    if !pkt.allow_partial_ghost && target_batches > 0u32 {
-        let chk_stock: [i64; 18] = [0i64; 18]
-        let chk_player: [i32; 36] = [0i32; 36]
-        let pre_missing_mask: u64 = 0u64
-        let pre_missing_cnt: u8 = 0u8
-        let c: u64 = 0u64
-        while c < ASM_GRID_SLOTS {
-            let wk: u64 = grid[c]
-            if wk != 0u64 {
-                let ok_c: bool = false
-                let s0: u64 = 0u64
-                while s0 < ASM_INPUT_SLOTS {
-                    if a.inputs.keys[s0] == wk && a.inputs.amounts[s0] > chk_stock[s0] {
-                        chk_stock[s0] += 1i64
-                        ok_c = true
-                        break
-                    }
-                    s0 += 1u64
-                }
-                if !ok_c {
-                    let ps0: u16 = 0u16
-                    while ps0 < ASM_PLAYER_SLOTS {
-                        let pstk: storage.SlotStack = storage.ContainerSession.get_slot(sess, ASM_SLOT_PLAYER_START + ps0)
-                        if !storage.SlotStack.is_empty(pstk) && pstk.item_hash == wk && pstk.count > chk_player[ps0.to_u64()] {
-                            chk_player[ps0.to_u64()] += 1i32
-                            ok_c = true
-                            break
-                        }
-                        ps0 += 1u16
-                    }
-                }
-                if !ok_c {
-                    pre_missing_mask = pre_missing_mask | (1u64 << c)
-                    pre_missing_cnt += 1u8
-                }
-            }
-            c += 1u64
-        }
-        if pre_missing_cnt > 0u8 {
-            sess.screen_rev += 1u32
-            return asm_jei_result(pkt, sess.screen_rev, .MissingIngredients, true, 0u32, dirty, pre_missing_mask, 0u64, pre_missing_cnt)
-        }
-    }
 
     // Pull ingredients from player inventory (34..=69) into 18-slot stock buffer as needed.
     // We satisfy batch-by-batch; for batch 0 we check whether `a.inputs` already covers it.
@@ -1348,55 +1768,59 @@ pub fn assemblicator_apply_jei_transfer(
         let cell: u64 = 0u64
         while cell < ASM_GRID_SLOTS {
             let want_k: u64 = grid[cell]
-            if want_k != 0u64 {
+            let need: i64 = grid_need[cell]
+            if want_k != 0u64 && need > 0i64 {
                 // First try already-present unreserved stock in `a.inputs`.
-                let found_in_stock: bool = false
                 let s: u64 = 0u64
-                while s < ASM_INPUT_SLOTS {
+                while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() && need > 0i64 {
                     if a.inputs.keys[s] == want_k && a.inputs.amounts[s] > reserved_stock[s] {
-                        reserved_stock[s] += 1i64
-                        found_in_stock = true
-                        break
+                        let take: i64 = asm_min_i64(need, a.inputs.amounts[s] - reserved_stock[s])
+                        reserved_stock[s] = reserved_stock[s] + take
+                        need -= take
                     }
                     s += 1u64
                 }
-                if !found_in_stock {
-                    // Pull 1 unit from player inventory slots (34..=69) into `a.inputs`.
-                    let pulled: bool = false
+                if need > 0i64 {
+                    // Pull remaining units from player inventory slots (34..=69) into `a.inputs`.
                     let rk: resource.ResourceKey = resource.key_from_bits(want_k)
-                    if FormulaicAssemblicator.insert_input(mut a, rk, 1i64, true) == 1i64 {
-                        let ps: u16 = 0u16
-                        while ps < ASM_PLAYER_SLOTS {
-                            let sid: u16 = ASM_SLOT_PLAYER_START + ps
-                            let pstk: storage.SlotStack = storage.ContainerSession.get_slot(sess, sid)
-                            if !storage.SlotStack.is_empty(pstk) && pstk.item_hash == want_k {
-                                let ins: i64 = FormulaicAssemblicator.insert_input(mut a, rk, 1i64, false)
-                                if ins == 1i64 {
-                                    let next_cnt: i32 = pstk.count - 1i32
-                                    let next_stk: storage.SlotStack = if next_cnt > 0i32 {
-                                        storage.SlotStack.new(pstk.item_hash, next_cnt, pstk.max_stack, pstk.meta_id)
-                                    } else {
-                                        storage.SlotStack.empty()
-                                    }
-                                    let _: bool = storage.ContainerSession.set_slot(mut sess, sid, next_stk)
-                                    dirty += 1u32
-                                    // Reserve the newly inserted unit.
-                                    let rs: u64 = 0u64
-                                    while rs < ASM_INPUT_SLOTS {
-                                        if a.inputs.keys[rs] == want_k && a.inputs.amounts[rs] > reserved_stock[rs] {
-                                            reserved_stock[rs] += 1i64
-                                            break
-                                        }
-                                        rs += 1u64
-                                    }
-                                    pulled = true
-                                    break
+                    let ps: u16 = 0u16
+                    while ps < ASM_PLAYER_SLOTS && need > 0i64 {
+                        let sid: u16 = ASM_SLOT_PLAYER_START + ps
+                        let pstk: storage.SlotStack = storage.ContainerSession.get_slot(sess, sid)
+                        if !storage.SlotStack.is_empty(pstk) && pstk.meta_id == 0u32 && pstk.item_hash == want_k {
+                            let avail: i64 = pstk.count.to_i64()
+                            let want_take: i64 = asm_min_i64(need, avail)
+                            let ins: i64 = FormulaicAssemblicator.insert_input(mut a, rk, want_take, false)
+                            if ins > 0i64 {
+                                let next_cnt: i32 = pstk.count - ins.to_i32()
+                                let next_stk: storage.SlotStack = if next_cnt > 0i32 {
+                                    storage.SlotStack.new(pstk.item_hash, next_cnt, pstk.max_stack, pstk.meta_id)
+                                } else {
+                                    storage.SlotStack.empty()
                                 }
+                                if asm_set_slot_dirty(mut sess, sid, next_stk) {
+                                    dirty += 1u32
+                                }
+                                // Reserve the newly inserted units.
+                                let rem_res: i64 = ins
+                                let rs: u64 = 0u64
+                                while rs < ASM_INPUT_SLOTS && rs < a.inputs.keys.len() && rem_res > 0i64 {
+                                    if a.inputs.keys[rs] == want_k && a.inputs.amounts[rs] > reserved_stock[rs] {
+                                        let rtake: i64 = asm_min_i64(rem_res, a.inputs.amounts[rs] - reserved_stock[rs])
+                                        reserved_stock[rs] = reserved_stock[rs] + rtake
+                                        rem_res -= rtake
+                                    }
+                                    rs += 1u64
+                                }
+                                need -= ins
                             }
-                            ps += 1u16
+                            if ins < want_take {
+                                break
+                            }
                         }
+                        ps += 1u16
                     }
-                    if !pulled {
+                    if need > 0i64 {
                         batch_ok = false
                         if batch == 0u32 && (missing_mask & (1u64 << cell)) == 0u64 {
                             missing_mask = missing_mask | (1u64 << cell)
@@ -1416,19 +1840,24 @@ pub fn assemblicator_apply_jei_transfer(
 
     // Mirror updated 18-slot stock buffer back to session slots 10..=27.
     let s: u64 = 0u64
-    while s < ASM_INPUT_SLOTS {
+    while s < ASM_INPUT_SLOTS && s < a.inputs.keys.len() {
         let stk: storage.SlotStack = if a.inputs.keys[s] != 0u64 && a.inputs.amounts[s] > 0i64 {
-            storage.SlotStack.new(a.inputs.keys[s], a.inputs.amounts[s].to_i32(), a.inputs.limits[s].to_i32(), 0u32)
+            storage.SlotStack.new(
+                a.inputs.keys[s],
+                asm_clamp_i64_to_pos_i32(a.inputs.amounts[s]),
+                asm_clamp_i64_to_pos_i32(a.inputs.limits[s]),
+                0u32,
+            )
         } else {
             storage.SlotStack.empty()
         }
-        if storage.ContainerSession.set_slot(mut sess, ASM_SLOT_STOCK_START + s.to_u16(), stk) {
+        if asm_set_slot_dirty(mut sess, ASM_SLOT_STOCK_START + s.to_u16(), stk) {
             dirty += 1u32
         }
         s += 1u64
     }
 
-    sess.screen_rev += 1u32
+    sess.screen_rev = asm_wrap_inc_u32(sess.screen_rev)
     if satisfied_batches > 0u32 {
         asm_jei_result(pkt, sess.screen_rev, .Ok, true, satisfied_batches, dirty, 0u64, ghost_mask, 0u8)
     } else if pkt.allow_partial_ghost {

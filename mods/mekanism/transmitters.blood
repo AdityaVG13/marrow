@@ -85,7 +85,10 @@ priv const TX_FLAGS_VALID_MASK: u8 = TX_FLAG_RESTRICTIVE | TX_FLAG_DIVERSION | T
 priv const TX_FACE_MODES_MASK: u16 = 0x0FFFu16
 priv const TX_HEADER_BYTES: u64 = 16u64
 priv const TX_CHUNK_REC_BYTES: u64 = 12u64
+priv const TX_SCHEMA_VERSION_V2: u32 = 2u32
 priv const TX_NODE_REC_BYTES: u64 = 36u64
+priv const TX_NODE_REC_BYTES_V2: u64 = 40u64
+priv const TX_LINK_MASK_VALID: u8 = 0x3Fu8
 priv const TX_MAX_BLOB_BYTES: u32 = 268_435_456u32
 priv const TX_LOW32_MASK: u64 = 0xFFFF_FFFFu64
 
@@ -523,6 +526,25 @@ priv fn tx_edge_flags_for(flags_a: u8, flags_b: u8) -> u16 {
     out
 }
 
+priv fn tx_diversion_face_blocked(flags: u8, blocked_mask: u8, dir: u8) -> bool {
+    ((flags & TX_FLAG_DIVERSION) != 0u8) && ((blocked_mask & graph.dir_bit(dir)) != 0u8)
+}
+
+priv fn tx_diversion_default_blocked(flags: u8, diversion_modes: u16) -> u8 {
+    if (flags & TX_FLAG_DIVERSION) == 0u8 {
+        return 0u8
+    }
+    let mask: u8 = 0u8
+    let d: u8 = 0u8
+    while d < graph.DIR_COUNT {
+        if tx_face_mode_get(diversion_modes, d) == TX_DIVERSION_HIGH {
+            mask = mask | graph.dir_bit(d)
+        }
+        d += 1u8
+    }
+    mask
+}
+
 priv fn tx_resize_fill_u32(mut v: Vec<u32>, len: u64, fill: u32) {
     v.clear()
     let i: u64 = 0u64
@@ -801,8 +823,8 @@ priv fn tx_try_link_node_neighbors(mut grid: TransmitterGrid, node: u32, initial
                 let compat: bool = cur_key == 0u64 || nb_key == 0u64 || cur_key == nb_key
                 if compat {
                     let ef: u16 = tx_edge_flags_for(flags, grid.node_flags[nbu])
-                    if ((grid.node_diversion_blocked[nu] & bit_d) != 0u8)
-                        || ((grid.node_diversion_blocked[nbu] & graph.dir_bit(opp)) != 0u8)
+                    if tx_diversion_face_blocked(flags, grid.node_diversion_blocked[nu], d)
+                        || tx_diversion_face_blocked(grid.node_flags[nbu], grid.node_diversion_blocked[nbu], opp)
                     {
                         ef = ef | TX_EDGE_BLOCKED
                     }
@@ -834,8 +856,7 @@ pub fn TransmitterGrid.place_transmitter(
     TransmitterGrid.place_transmitter_ex(mut grid, dim, pos, kind, tier, 0u8, TRANSIT_COLOR_NONE, 0u16)
 }
 
-/// Places a new transmitter at `(dim, pos)` with explicit `flags`, dye `color`, and packed 6-face modes.
-pub fn TransmitterGrid.place_transmitter_ex(
+priv fn tx_insert_node_unlinked(
     mut grid: TransmitterGrid,
     dim: i32,
     pos: u64,
@@ -867,8 +888,25 @@ pub fn TransmitterGrid.place_transmitter_ex(
     grid.node_prev_comp[nu] = graph.COMP_NONE
     grid.node_parked_stored[nu] = 0i64
     grid.node_parked_key[nu] = 0u64
-    tx_try_link_node_neighbors(mut grid, node, 0u64)
     grid.dirty = true
+    .Some(node)
+}
+
+/// Places a new transmitter at `(dim, pos)` with explicit `flags`, dye `color`, and packed 6-face modes.
+pub fn TransmitterGrid.place_transmitter_ex(
+    mut grid: TransmitterGrid,
+    dim: i32,
+    pos: u64,
+    kind: TxKind,
+    tier: TxTier,
+    flags: u8,
+    color: u8,
+    face_modes: u16,
+) -> Option<u32> {
+    let .Some(node) = tx_insert_node_unlinked(mut grid, dim, pos, kind, tier, flags, color, face_modes) else {
+        return .None
+    }
+    tx_try_link_node_neighbors(mut grid, node, 0u64)
     .Some(node)
 }
 
@@ -939,9 +977,21 @@ pub fn TransmitterGrid.set_tier(mut grid: TransmitterGrid, node: u32, tier: TxTi
     let .Some(kind) = tx_kind_from_u8(grid.node_kind[nu]) else {
         return false
     }
+    let new_cap: i64 = tx_capacity(kind, tier)
     grid.node_tier[nu] = raw_t
-    grid.node_cap[nu] = tx_capacity(kind, tier)
+    grid.node_cap[nu] = new_cap
     grid.node_pull[nu] = tx_pull_rate(kind, tier)
+    let parked: i64 = grid.node_parked_stored[nu]
+    if parked > new_cap {
+        grid.pending_spilled.push(resource.stack_new(
+            resource.key_from_bits(grid.node_parked_key[nu]),
+            parked - new_cap,
+        ))
+        grid.node_parked_stored[nu] = new_cap
+        if new_cap == 0i64 {
+            grid.node_parked_key[nu] = 0u64
+        }
+    }
     let _: bool = graph.GridManager.set_node_data(mut grid.gm, node, tx_pack_node_data(kind, tier))
     grid.dirty = true
     true
@@ -963,10 +1013,16 @@ pub fn TransmitterGrid.set_flags(mut grid: TransmitterGrid, node: u32, flags: u8
     }
     let nu: u64 = node.to_u64()
     let clean: u8 = flags & TX_FLAGS_VALID_MASK
-    if grid.node_flags[nu] == clean {
+    let prev_flags: u8 = grid.node_flags[nu]
+    if prev_flags == clean {
         return true
     }
     grid.node_flags[nu] = clean
+    if (clean & TX_FLAG_DIVERSION) == 0u8 {
+        grid.node_diversion_blocked[nu] = 0u8
+    } else if (prev_flags & TX_FLAG_DIVERSION) == 0u8 {
+        grid.node_diversion_blocked[nu] = tx_diversion_default_blocked(clean, grid.node_diversion_modes[nu])
+    }
     let ei: u64 = 0u64
     let m: u64 = grid.gm.edge_a.len()
     let updated: bool = false
@@ -1091,8 +1147,8 @@ priv fn tx_relink_compatible(mut grid: TransmitterGrid) {
                         let nb_key: u64 = grid.scratch_eff_key[nbu]
                         if cur_key == 0u64 || nb_key == 0u64 || cur_key == nb_key {
                             let ef: u16 = tx_edge_flags_for(flags, grid.node_flags[nbu])
-                            if ((grid.node_diversion_blocked[uu] & bit_d) != 0u8)
-                                || ((grid.node_diversion_blocked[nbu] & graph.dir_bit(opp)) != 0u8)
+                            if tx_diversion_face_blocked(flags, grid.node_diversion_blocked[uu], d)
+                                || tx_diversion_face_blocked(grid.node_flags[nbu], grid.node_diversion_blocked[nbu], opp)
                             {
                                 ef = ef | TX_EDGE_BLOCKED
                             }
@@ -1660,7 +1716,7 @@ pub fn encode_transmitters(mut grid: TransmitterGrid) -> Vec<u8> {
 
     let unloaded_cnt: u64 = grid.gm.unloaded_count.to_u64()
     let alive_cnt: u64 = grid.gm.alive_count.to_u64()
-    let payload_len: u64 = TX_HEADER_BYTES + unloaded_cnt * TX_CHUNK_REC_BYTES + alive_cnt * TX_NODE_REC_BYTES
+    let payload_len: u64 = TX_HEADER_BYTES + unloaded_cnt * TX_CHUNK_REC_BYTES + alive_cnt * TX_NODE_REC_BYTES_V2
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
     buf.push_u32_le(alive_cnt.to_u32())
     buf.push_u32_le(unloaded_cnt.to_u32())
@@ -1689,12 +1745,16 @@ pub fn encode_transmitters(mut grid: TransmitterGrid) -> Vec<u8> {
             buf.push_u16_le(grid.node_diversion_modes[ni])
             buf.push_u64_le(node_out_key[ni])
             buf.push_u64_le(node_out_amt[ni].to_u64())
+            buf.push_byte(grid.node_link_mask[ni] & TX_LINK_MASK_VALID)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
+            buf.push_byte(0u8)
         }
         ni += 1u64
     }
 
     let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
-    save.encode_blob(TX_SCHEMA_HASH, TX_SCHEMA_VERSION, raw.view_of(), true)
+    save.encode_blob(TX_SCHEMA_HASH, TX_SCHEMA_VERSION_V2, raw.view_of(), true)
 }
 
 /// Decodes and verifies an `MSAV1` `TransmitterGrid` blob produced by `encode_transmitters`.
@@ -1703,7 +1763,8 @@ pub fn decode_transmitters(raw: [u8]) -> TransmitterGrid fails { save.SaveError 
     if dec.schema_hash != TX_SCHEMA_HASH {
         fail save.SaveError.BadHeader
     }
-    if dec.schema_version != TX_SCHEMA_VERSION {
+    let is_v2: bool = dec.schema_version == TX_SCHEMA_VERSION_V2
+    if dec.schema_version != TX_SCHEMA_VERSION && !is_v2 {
         fail save.SaveError.UnsupportedVersion
     }
     let data: [u8] = dec.payload.view_of()
@@ -1715,14 +1776,16 @@ pub fn decode_transmitters(raw: [u8]) -> TransmitterGrid fails { save.SaveError 
     if wire.get_u64_le(data, 8u64) != 0u64 {
         fail save.SaveError.BadHeader
     }
+    let node_rec_bytes: u64 = if is_v2 { TX_NODE_REC_BYTES_V2 } else { TX_NODE_REC_BYTES }
     let chunks_bytes: u64 = unloaded_cnt * TX_CHUNK_REC_BYTES
-    let nodes_bytes: u64 = alive_cnt * TX_NODE_REC_BYTES
+    let nodes_bytes: u64 = alive_cnt * node_rec_bytes
     let expected: u64 = TX_HEADER_BYTES + chunks_bytes + nodes_bytes
     if data.len() != expected {
         fail save.SaveError.BadHeader
     }
 
     let grid: TransmitterGrid = TransmitterGrid.new(alive_cnt)
+    let saved_links: Vec<u8> = Vec.with_capacity<u8>(if is_v2 { alive_cnt } else { 0u64 })
     let off: u64 = TX_HEADER_BYTES
     let ui: u64 = 0u64
     while ui < unloaded_cnt {
@@ -1771,24 +1834,100 @@ pub fn decode_transmitters(raw: [u8]) -> TransmitterGrid fails { save.SaveError 
                 fail save.SaveError.BadHeader
             }
         }
-        let .Some(node) = TransmitterGrid.place_transmitter_ex(
-            mut grid,
-            dim,
-            pos,
-            kind,
-            tier,
-            flags,
-            color,
-            face_modes,
-        ) else {
+        let link_mask: u8 = 0u8
+        if is_v2 {
+            link_mask = data[off + 36u64]
+            if (link_mask & (~TX_LINK_MASK_VALID)) != 0u8
+                || data[off + 37u64] != 0u8
+                || data[off + 38u64] != 0u8
+                || data[off + 39u64] != 0u8
+            {
+                fail save.SaveError.BadHeader
+            }
+        }
+        let node_opt: Option<u32> = if is_v2 {
+            tx_insert_node_unlinked(mut grid, dim, pos, kind, tier, flags, color, face_modes)
+        } else {
+            TransmitterGrid.place_transmitter_ex(mut grid, dim, pos, kind, tier, flags, color, face_modes)
+        }
+        let .Some(node) = node_opt else {
             fail save.SaveError.DuplicateKey
         }
         let nu: u64 = node.to_u64()
         grid.node_diversion_modes[nu] = reserved
         grid.node_parked_stored[nu] = amt
         grid.node_parked_key[nu] = key_bits
-        off += TX_NODE_REC_BYTES
+        if is_v2 {
+            grid.node_diversion_blocked[nu] = tx_diversion_default_blocked(flags, reserved)
+            while saved_links.len() <= nu {
+                saved_links.push(0u8)
+            }
+            saved_links[nu] = link_mask
+        } else {
+            let zero_pwr: [u8; 6] = [0u8; 6]
+            let _: bool = TransmitterGrid.update_diversion_redstone(mut grid, node, zero_pwr)
+        }
+        off += node_rec_bytes
         ni += 1u64
+    }
+
+    if is_v2 {
+        let slots: u64 = grid.gm.node_alive.len()
+        let u: u32 = 0u32
+        while u.to_u64() < slots {
+            let uu: u64 = u.to_u64()
+            let dim: i32 = grid.gm.node_dim[uu]
+            let pos: u64 = grid.gm.node_pos[uu]
+            let kind: u8 = grid.node_kind[uu]
+            let flags: u8 = grid.node_flags[uu]
+            let fmodes: u16 = grid.node_face_modes[uu]
+            let found: [u64; 6] = [0u64; 6]
+            let cnt: u32 = graph.ChunkSpatialIndex.each_neighbor_6(grid.gm.spatial, dim, pos, mut found)
+            let fi: u32 = 0u32
+            while fi < cnt {
+                let packed: u64 = found[fi.to_u64()]
+                let d: u8 = graph.dir_slot_dir(packed)
+                let nb: u32 = graph.dir_slot_val(packed)
+                let nbu: u64 = nb.to_u64()
+                if nb > u && grid.node_kind[nbu] == kind {
+                    let opp: u8 = graph.dir_opposite(d)
+                    let m_self: u8 = tx_face_mode_get(fmodes, d)
+                    let m_nb: u8 = tx_face_mode_get(grid.node_face_modes[nbu], opp)
+                    if m_self != TX_FACE_NONE && m_nb != TX_FACE_NONE {
+                        let bit_d: u8 = graph.dir_bit(d)
+                        let bit_opp: u8 = graph.dir_bit(opp)
+                        let want_u: bool = (saved_links[uu] & bit_d) != 0u8
+                        let want_nb: bool = (saved_links[nbu] & bit_opp) != 0u8
+                        if want_u != want_nb {
+                            fail save.SaveError.BadHeader
+                        }
+                        if want_u {
+                            let ef: u16 = tx_edge_flags_for(flags, grid.node_flags[nbu])
+                            if tx_diversion_face_blocked(flags, grid.node_diversion_blocked[uu], d)
+                                || tx_diversion_face_blocked(grid.node_flags[nbu], grid.node_diversion_blocked[nbu], opp)
+                            {
+                                ef = ef | TX_EDGE_BLOCKED
+                            }
+                            if graph.GridManager.add_edge(mut grid.gm, u, nb, 1u32, ef) {
+                                grid.node_link_mask[uu] = grid.node_link_mask[uu] | bit_d
+                                grid.node_link_mask[nbu] = grid.node_link_mask[nbu] | bit_opp
+                            }
+                        } else {
+                            grid.has_blocked_compat = true
+                        }
+                    }
+                }
+                fi += 1u32
+            }
+            u += 1u32
+        }
+        let vi: u64 = 0u64
+        while vi < slots {
+            if grid.node_link_mask[vi] != saved_links[vi] {
+                fail save.SaveError.BadHeader
+            }
+            vi += 1u64
+        }
     }
 
     let _: bool = TransmitterGrid.rebuild_if_dirty(mut grid)
@@ -1824,8 +1963,8 @@ priv fn tx_sync_node_edge_flags(mut grid: TransmitterGrid, node: u32) {
                 let nbu: u64 = nb.to_u64()
                 let opp: u8 = graph.dir_opposite(d)
                 let ef: u16 = tx_edge_flags_for(f_self, grid.node_flags[nbu])
-                if ((b_self & graph.dir_bit(d)) != 0u8)
-                    || ((grid.node_diversion_blocked[nbu] & graph.dir_bit(opp)) != 0u8)
+                if tx_diversion_face_blocked(f_self, b_self, d)
+                    || tx_diversion_face_blocked(grid.node_flags[nbu], grid.node_diversion_blocked[nbu], opp)
                 {
                     ef = ef | TX_EDGE_BLOCKED
                 }
@@ -1865,8 +2004,11 @@ pub fn TransmitterGrid.set_diversion_face_mode(
     }
     let nu: u64 = node.to_u64()
     grid.node_diversion_modes[nu] = tx_face_mode_set(grid.node_diversion_modes[nu], dir, mode)
-    if mode == TX_DIVERSION_DISABLED {
-        grid.node_diversion_blocked[nu] = grid.node_diversion_blocked[nu] & (~graph.dir_bit(dir))
+    let bit: u8 = graph.dir_bit(dir)
+    if (grid.node_flags[nu] & TX_FLAG_DIVERSION) != 0u8 && mode == TX_DIVERSION_HIGH {
+        grid.node_diversion_blocked[nu] = grid.node_diversion_blocked[nu] | bit
+    } else {
+        grid.node_diversion_blocked[nu] = grid.node_diversion_blocked[nu] & (~bit)
     }
     tx_sync_node_edge_flags(mut grid, node)
     true
@@ -1973,8 +2115,11 @@ pub fn TransmitterGrid.upgrade_connected_alloy(
         return 0u32
     }
     let want_kind: u8 = grid.node_kind[su]
-    let limit: u32 = if max_count == 0u32 { 8u32 } else { max_count }
-    let queue: Vec<u32> = Vec.with_capacity<u32>(limit.to_u64())
+    let raw_limit: u32 = if max_count == 0u32 { 8u32 } else { max_count }
+    let alive: u32 = grid.gm.alive_count
+    let limit: u32 = if raw_limit > alive { alive } else { raw_limit }
+    let init_cap: u64 = if limit < 64u32 { limit.to_u64() } else { 64u64 }
+    let queue: Vec<u32> = Vec.with_capacity<u32>(init_cap)
     queue.push(start_node)
     let upgraded: u32 = 0u32
     let head: u64 = 0u64
@@ -2066,15 +2211,16 @@ pub fn TransmitterGrid.remove_transmitter_with_rad(
         let cid: u32 = TransmitterGrid.cluster_id_of(grid, node)
         let share_units: i64 = 0i64
         let key_bits: u64 = 0u64
+        let from_cluster: bool = false
         if cid != graph.COMP_NONE && cid.to_u64() < grid.clusters.len() {
             let cb: ClusterBuffer = grid.clusters[cid.to_u64()]
             if cb.stored > 0i64 && cb.total_cap > 0i64 {
-                share_units = tx_mul_div_floor_u64(
-                    cb.stored.to_u64(),
-                    grid.node_cap[nu].to_u64(),
-                    cb.total_cap.to_u64(),
-                ).to_i64()
+                share_units = tx_mul_div_floor_i64(cb.stored, grid.node_cap[nu], cb.total_cap)
+                if share_units > cb.stored {
+                    share_units = cb.stored
+                }
                 key_bits = cb.stored_key.bits
+                from_cluster = true
             }
         } else if grid.node_parked_stored[nu] > 0i64 {
             share_units = grid.node_parked_stored[nu]
@@ -2082,33 +2228,51 @@ pub fn TransmitterGrid.remove_transmitter_with_rad(
         }
         if share_units > 0i64 && key_bits != 0u64 {
             let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
-            let chem_id: u16 = resource.key_id(rk).to_u16()
-            if lookup_chemical(chem_id) is .Some(meta) {
-                if ChemicalMeta.is_radioactive(meta) && meta.rad_usv_h > 0u32 {
-                    let dose_u64: u64 = tx_mul_div_floor_u64(
-                        share_units.to_u64(),
-                        meta.rad_usv_h.to_u64(),
-                        TX_UNITS_PER_MB.to_u64(),
-                    )
-                    let max_u: u64 = resource.I64_MAX.to_u64()
-                    let dose: i64 = if dose_u64 > max_u {
-                        resource.I64_MAX
-                    } else if dose_u64 == 0u64 {
-                        1i64
-                    } else {
-                        dose_u64.to_i64()
-                    }
-                    if dose > 0i64 {
-                        let dim: i32 = grid.gm.node_dim[nu]
-                        let (bx, _, bz): (i32, i32, i32) = graph.unpack_pos(grid.gm.node_pos[nu])
-                        thermo.RadiationField.emit(
-                            mut rad,
-                            dim,
-                            prim.floor_div_i32(bx, 16i32),
-                            prim.floor_div_i32(bz, 16i32),
-                            dose,
+            let raw_id: u32 = resource.key_id(rk)
+            if raw_id <= 65_535u32 {
+                let chem_id: u16 = raw_id.to_u16()
+                if lookup_chemical(chem_id) is .Some(meta) {
+                    if ChemicalMeta.is_radioactive(meta) && meta.rad_usv_h > 0u32 {
+                        let dose_u64: u64 = tx_mul_div_floor_u64(
+                            share_units.to_u64(),
+                            meta.rad_usv_h.to_u64(),
+                            TX_UNITS_PER_MB.to_u64(),
                         )
-                        emitted = dose
+                        let max_u: u64 = resource.I64_MAX.to_u64()
+                        let dose: i64 = if dose_u64 > max_u {
+                            resource.I64_MAX
+                        } else if dose_u64 == 0u64 {
+                            1i64
+                        } else {
+                            dose_u64.to_i64()
+                        }
+                        if dose > 0i64 {
+                            let dim: i32 = grid.gm.node_dim[nu]
+                            let (bx, _, bz): (i32, i32, i32) = graph.unpack_pos(grid.gm.node_pos[nu])
+                            thermo.RadiationField.emit(
+                                mut rad,
+                                dim,
+                                prim.floor_div_i32(bx, 16i32),
+                                prim.floor_div_i32(bz, 16i32),
+                                dose,
+                            )
+                            emitted = dose
+                            if from_cluster {
+                                let cidu: u64 = cid.to_u64()
+                                let cur_stored: i64 = grid.clusters[cidu].stored
+                                let deduct: i64 = if share_units > cur_stored { cur_stored } else { share_units }
+                                grid.clusters[cidu].stored = cur_stored - deduct
+                                if grid.clusters[cidu].stored == 0i64 {
+                                    grid.clusters[cidu].stored_key = resource.key_empty()
+                                    if grid.has_blocked_compat {
+                                        grid.needs_relink = true
+                                    }
+                                }
+                            } else {
+                                grid.node_parked_stored[nu] = 0i64
+                                grid.node_parked_key[nu] = 0u64
+                            }
+                        }
                     }
                 }
             }

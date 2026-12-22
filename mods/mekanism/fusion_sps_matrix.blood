@@ -354,6 +354,8 @@ pub fn FusionReactor.step(mut f: FusionReactor) -> i64 {
     if !MbRecord.can_tick(f.record) {
         return 0i64
     }
+    f.plasma_temp_mk = fsm_clamp_fusion_temp(f.plasma_temp_mk)
+    f.case_temp_mk = fsm_clamp_fusion_temp(f.case_temp_mk)
     f.last_energy_gen = 0i64
     f.last_steam_gen = 0i64
     f.last_fuel_burned = 0i64
@@ -408,14 +410,14 @@ pub fn FusionReactor.step(mut f: FusionReactor) -> i64 {
         }
         f.plasma_temp_mk = fsm_max_i64(FUSION_IGNITION_TEMP_MK, fsm_clamp_fusion_temp(next_plasma))
 
-        let case_target: i64 = thermo.TEMP_AMBIENT_MK + (f.plasma_temp_mk - thermo.TEMP_AMBIENT_MK) / 10i64
+        let case_target: i64 = thermo.TEMP_AMBIENT_MK + thermo.sat_sub_i64(f.plasma_temp_mk, thermo.TEMP_AMBIENT_MK) / 10i64
         if f.case_temp_mk < case_target {
             f.case_temp_mk = fsm_clamp_fusion_temp(
-                f.case_temp_mk + fsm_max_i64(1i64, (case_target - f.case_temp_mk) / 20i64),
+                thermo.sat_add_i64(f.case_temp_mk, fsm_max_i64(1i64, thermo.sat_sub_i64(case_target, f.case_temp_mk) / 20i64)),
             )
         } else if f.case_temp_mk > case_target {
             f.case_temp_mk = fsm_clamp_fusion_temp(
-                f.case_temp_mk - fsm_max_i64(1i64, (f.case_temp_mk - case_target) / 50i64),
+                thermo.sat_sub_i64(f.case_temp_mk, fsm_max_i64(1i64, thermo.sat_sub_i64(f.case_temp_mk, case_target) / 50i64)),
             )
         }
 
@@ -431,16 +433,16 @@ pub fn FusionReactor.step(mut f: FusionReactor) -> i64 {
         } else {
             let gen_e: i64 = thermo.mul_div_i64(burn, FUSION_ENERGY_PER_MB_DT, FSM_DROPLETS_PER_MB)
             f.last_energy_gen = gen_e
-            f.energy = fsm_min_i64(f.energy_cap, thermo.sat_add_i64(f.energy, gen_e))
+            f.energy = fsm_min_i64(fsm_max_i64(0i64, f.energy_cap), thermo.sat_add_i64(fsm_max_i64(0i64, f.energy), gen_e))
         }
     } else {
         // Without fuel, plasma decays by 2% per tick until dropping below ignition threshold.
-        let excess: i64 = fsm_max_i64(0i64, f.plasma_temp_mk - thermo.TEMP_AMBIENT_MK)
+        let excess: i64 = fsm_max_i64(0i64, thermo.sat_sub_i64(f.plasma_temp_mk, thermo.TEMP_AMBIENT_MK))
         let drop: i64 = fsm_max_i64(1i64, excess / 50i64)
-        f.plasma_temp_mk = fsm_max_i64(thermo.TEMP_AMBIENT_MK, f.plasma_temp_mk - drop)
-        let c_excess: i64 = fsm_max_i64(0i64, f.case_temp_mk - thermo.TEMP_AMBIENT_MK)
+        f.plasma_temp_mk = fsm_max_i64(thermo.TEMP_AMBIENT_MK, thermo.sat_sub_i64(f.plasma_temp_mk, drop))
+        let c_excess: i64 = fsm_max_i64(0i64, thermo.sat_sub_i64(f.case_temp_mk, thermo.TEMP_AMBIENT_MK))
         if c_excess > 0i64 {
-            f.case_temp_mk = fsm_max_i64(thermo.TEMP_AMBIENT_MK, f.case_temp_mk - fsm_max_i64(1i64, c_excess / 50i64))
+            f.case_temp_mk = fsm_max_i64(thermo.TEMP_AMBIENT_MK, thermo.sat_sub_i64(f.case_temp_mk, fsm_max_i64(1i64, c_excess / 50i64)))
         }
         if f.plasma_temp_mk < FUSION_IGNITION_TEMP_MK {
             f.ignited = false
@@ -505,10 +507,20 @@ priv fn fsm_read_fusion(raw: [u8], pos: u64) -> FusionReactor fails { save.SaveE
     let last_b: i64 = mb_read_i64_le(raw, pos + 174u64)
     if laser < 0i64 || deut < 0i64 || trit < 0i64 || dt < 0i64 || water < 0i64 || steam < 0i64
         || energy < 0i64 || ecap < 0i64 || fcap < 0i64 || wcap < 0i64 || scap < 0i64
+        || deut > fcap || trit > fcap || dt > fcap || water > wcap || steam > scap
+        || energy > ecap
+        || last_e < 0i64 || last_s < 0i64 || last_b < 0i64
     {
         fail save.SaveError.BadHeader
     }
     if inj > FUSION_MAX_INJECTION_RATE || (inj & 1u8) != 0u8 {
+        fail save.SaveError.BadHeader
+    }
+    let clean_ptemp: i64 = fsm_clamp_fusion_temp(ptemp)
+    let clean_ctemp: i64 = fsm_clamp_fusion_temp(ctemp)
+    let flag_ignited: bool = (rec.flags & MB_FLAG_IGNITED) != 0u8
+    let flag_wcool: bool = (rec.flags & MB_FLAG_WATER_COOLED) != 0u8
+    if (ignited && clean_ptemp < FUSION_IGNITION_TEMP_MK) || flag_ignited != ignited || flag_wcool != wcool {
         fail save.SaveError.BadHeader
     }
     FusionReactor {
@@ -521,14 +533,14 @@ priv fn fsm_read_fusion(raw: [u8], pos: u64) -> FusionReactor fails { save.SaveE
         tritium: trit,
         dt_fuel: dt,
         fuel_cap: fcap,
-        plasma_temp_mk: fsm_clamp_fusion_temp(ptemp),
-        case_temp_mk: fsm_clamp_fusion_temp(ctemp),
+        plasma_temp_mk: clean_ptemp,
+        case_temp_mk: clean_ctemp,
         water_cooled: wcool,
         water: water,
         water_cap: wcap,
         steam: steam,
         steam_cap: scap,
-        energy: fsm_min_i64(energy, ecap),
+        energy: energy,
         energy_cap: ecap,
         last_energy_gen: last_e,
         last_steam_gen: last_s,
@@ -546,13 +558,19 @@ pub fn FusionReactor.encode_blob(f: FusionReactor, compress: bool) -> Vec<u8> {
 
 /// Decodes and validates a standalone `FusionReactor` from a `save.BlobFrame`.
 pub fn FusionReactor.decode_blob(raw: [u8], max_raw_len: u32) -> FusionReactor fails { save.SaveError } {
-    let dec: save.DecodedBlob = save.decode_blob(raw, max_raw_len)?
-    if dec.schema_hash != MEK_FUSION_SCHEMA_HASH {
+    let expected: u32 = (4u64 + FSM_FUSION_BODY_BYTES).to_u32()
+    let hdr: save.BlobFrame = save.inspect_blob(raw)?
+    if hdr.schema_hash != MEK_FUSION_SCHEMA_HASH {
         fail save.SaveError.BadMagic
     }
-    if dec.schema_version != MEK_FUSION_SCHEMA_VERSION {
+    if hdr.schema_version != MEK_FUSION_SCHEMA_VERSION {
         fail save.SaveError.UnsupportedVersion
     }
+    if hdr.raw_len != expected {
+        fail save.SaveError.BadHeader
+    }
+    let limit: u32 = mb_min_u32(max_raw_len, expected)
+    let dec: save.DecodedBlob = save.decode_blob(raw, limit)?
     let buf: [u8] = dec.payload.view_of()
     if buf.len() != 4u64 + FSM_FUSION_BODY_BYTES {
         fail save.SaveError.BadHeader
@@ -750,7 +768,10 @@ priv fn fsm_read_sps(raw: [u8], pos: u64) -> Sps fails { save.SaveError } {
     let tot_pol: i64 = mb_read_i64_le(raw, pos + 118u64)
     let tot_am: i64 = mb_read_i64_le(raw, pos + 126u64)
     if pol < 0i64 || am < 0i64 || energy < 0i64 || pol_cap < 0i64 || am_cap < 0i64 || ecap < 0i64
+        || pol > pol_cap || am > am_cap || energy > ecap
         || prog < 0i64 || prog >= SPS_POLONIUM_PER_ANTIMATTER_MB
+        || last_am < 0i64 || tot_pol < 0i64 || tot_am < 0i64
+        || ((MbRecord.is_formed(rec) || rec.interior_vol > 0u32) && coils > rec.interior_vol)
     {
         fail save.SaveError.BadHeader
     }
@@ -933,6 +954,10 @@ pub fn InductionMatrix.reform(
     cells: [u32; 4],
     providers: [u32; 4],
 ) -> bool {
+    if !res.valid {
+        m.record.flags = mb_set_flag(m.record.flags, MB_FLAG_FORMED, false)
+        return false
+    }
     let total: u64 = fsm_sum_u32_4(cells) + fsm_sum_u32_4(providers)
     if total > res.interior_vol.to_u64() {
         return false
@@ -1027,7 +1052,16 @@ priv fn fsm_read_matrix(raw: [u8], pos: u64) -> InductionMatrix fails { save.Sav
     let _saved_rate: i64 = mb_read_i64_le(raw, pos + 98u64)
     let last_in: i64 = mb_read_i64_le(raw, pos + 106u64)
     let last_out: i64 = mb_read_i64_le(raw, pos + 114u64)
-    if energy < 0i64 || last_in < 0i64 || last_out < 0i64
+    let sx: i64 = rec.max_x.to_i64() - rec.min_x.to_i64() + 1i64
+    let sy: i64 = rec.max_y.to_i64() - rec.min_y.to_i64() + 1i64
+    let sz: i64 = rec.max_z.to_i64() - rec.min_z.to_i64() + 1i64
+    let max_interior: u64 = if sx >= 3i64 && sy >= 3i64 && sz >= 3i64 {
+        ((sx - 2i64) * (sy - 2i64) * (sz - 2i64)).to_u64()
+    } else {
+        0u64
+    }
+    if rec.interior_vol.to_u64() > max_interior
+        || energy < 0i64 || last_in < 0i64 || last_out < 0i64
         || fsm_sum_u32_4(cells) + fsm_sum_u32_4(providers) > rec.interior_vol.to_u64()
     {
         fail save.SaveError.BadHeader
@@ -1160,13 +1194,20 @@ priv fn fsm_check_count(c: u32) -> u64 fails { save.SaveError } {
 
 /// Decodes and validates a `MultiblockSnapshot` stored inside a `save.BlobFrame`.
 pub fn decode_all_multiblocks(raw: [u8], max_raw_len: u32) -> MultiblockSnapshot fails { save.SaveError } {
-    let dec: save.DecodedBlob = save.decode_blob(raw, max_raw_len)?
-    if dec.schema_hash != MEK_MB_SCHEMA_HASH {
+    let hdr: save.BlobFrame = save.inspect_blob(raw)?
+    if hdr.schema_hash != MEK_MB_SCHEMA_HASH {
         fail save.SaveError.BadMagic
     }
-    if dec.schema_version != MEK_MB_SCHEMA_VERSION {
+    if hdr.schema_version != MEK_MB_SCHEMA_VERSION {
         fail save.SaveError.UnsupportedVersion
     }
+    if hdr.raw_len < 40u32 {
+        fail save.SaveError.Truncated
+    }
+    if hdr.raw_len > max_raw_len {
+        fail save.SaveError.TooLarge
+    }
+    let dec: save.DecodedBlob = save.decode_blob(raw, max_raw_len)?
     let buf: [u8] = dec.payload.view_of()
     mb_need_bytes(buf, 0u64, 40u64)?
     if wire.get_u32_le(buf, 0u64) != FSM_ALL_MAGIC_U32 {

@@ -169,6 +169,18 @@ priv fn qio_uuid_is_valid(uuid_hi: u64, uuid_lo: u64) -> bool {
     uuid_hi != 0u64 || uuid_lo != 0u64
 }
 
+priv fn qio_mgr_has_uuid(mgr: QioManager, uuid_hi: u64, uuid_lo: u64) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = mgr.networks.len()
+    while i < n {
+        if qio_net_has_uuid(mgr.networks[i], uuid_hi, uuid_lo) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Capacity tier for a QIO storage drive.
 @derive(Copy, Eq)
 pub enum QioDriveTier {
@@ -310,7 +322,7 @@ pub fn QioFreqKey.matches(a: QioFreqKey, b: QioFreqKey) -> bool {
 
 /// Returns `true` when the player `(viewer_hi, viewer_lo)` is permitted to access `key`.
 pub fn QioFreqKey.can_access(key: QioFreqKey, viewer_hi: u64, viewer_lo: u64) -> bool {
-    key.is_public || (key.owner_hi == viewer_hi && key.owner_lo == viewer_lo)
+    key.is_public || (qio_uuid_is_valid(key.owner_hi, key.owner_lo) && key.owner_hi == viewer_hi && key.owner_lo == viewer_lo)
 }
 
 /// Twelve-slot QIO Drive Array block that mounts its drives onto one QIO frequency.
@@ -1114,6 +1126,7 @@ pub fn QioManager.decode_blob(raw: [u8], max_bytes: u32) -> QioManager fails { s
         fail save.SaveError.Truncated
     }
     let mgr: QioManager = QioManager.new()
+    let remaining: u64 = max_bytes.to_u64()
     let off: u64 = QIO_BLOB_HEADER_BYTES
     let fi: u64 = 0u64
     while fi < freq_count {
@@ -1128,7 +1141,10 @@ pub fn QioManager.decode_blob(raw: [u8], max_bytes: u32) -> QioManager fails { s
             fail save.SaveError.BadHeader
         }
         let is_public: bool = pub_byte == 1u8
-        if is_public && (owner_hi != 0u64 || owner_lo != 0u64) {
+        if is_public && qio_uuid_is_valid(owner_hi, owner_lo) {
+            fail save.SaveError.BadHeader
+        }
+        if !is_public && !qio_uuid_is_valid(owner_hi, owner_lo) {
             fail save.SaveError.BadHeader
         }
         let disk_count: u64 = std.bytes.load_u32_le(p, off + 28u64).to_u64()
@@ -1153,8 +1169,20 @@ pub fn QioManager.decode_blob(raw: [u8], max_bytes: u32) -> QioManager fails { s
             if plen - off < dlen {
                 fail save.SaveError.Truncated
             }
-            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(p[off..off + dlen], max_bytes)?
+            let disk_slice: [u8] = p[off..off + dlen]
+            let hdr: save.BlobFrame = save.inspect_blob(disk_slice)?
+            if hdr.raw_len.to_u64() > remaining {
+                fail save.SaveError.TooLarge
+            }
+            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(disk_slice, hdr.raw_len)?
+            remaining -= hdr.raw_len.to_u64()
             off += dlen
+            if !qio_uuid_is_valid(disk.uuid_hi, disk.uuid_lo) {
+                fail save.SaveError.BadHeader
+            }
+            if qio_mgr_has_uuid(mgr, disk.uuid_hi, disk.uuid_lo) {
+                fail save.SaveError.DuplicateKey
+            }
             let _: u32 = storage.StorageNetwork.mount_disk(mut mgr.networks[net_idx], move disk)
             di += 1u64
         }
@@ -1352,9 +1380,9 @@ pub fn qio_matches_filters(
         if f.enabled {
             any_enabled = true
             let hit: bool = match f.kind {
-                .ItemStack => f.key_hash == item_key,
-                .Tag => craft.TagStore.has(tags, f.key_hash, item_key),
-                .ModId => f.key_hash == mod_hash,
+                .ItemStack => f.key_hash != 0u64 && f.key_hash == item_key,
+                .Tag => f.key_hash != 0u64 && craft.TagStore.has(tags, f.key_hash, item_key),
+                .ModId => f.key_hash != 0u64 && f.key_hash == mod_hash,
             }
             if hit {
                 return true
@@ -1386,8 +1414,11 @@ pub fn qio_io_rate_for_upgrades(u: UpgradeCounts) -> i64 {
     }
 }
 
-/// Steps `imp` with multi-entry `filters` (`ItemStack`/`Tag`/`ModId`), optional blacklist mode,
+/// Steps `imp` with multi-entry `filters` (`ItemStack`/`Tag`), optional blacklist mode,
 /// and `max_rate` (e.g. from `qio_io_rate_for_upgrades`). Preserves exact item conservation.
+/// Passes `mod_hash = 0` because `resource.Inventory` does not store per-slot mod hashes;
+/// `.ModId` entries never match through this helper (call `qio_matches_filters` with a resolved
+/// non-zero `mod_hash` when evaluating mod-ID filters).
 pub fn QioImporter.step_filtered(
     imp: QioImporter,
     mut mgr: QioManager,
@@ -1551,6 +1582,12 @@ pub fn QioFreqBook.new() -> QioFreqBook {
     QioFreqBook { entries: Vec.new<QioFreqEntry>() }
 }
 
+priv fn qio_clamp_name(name: str) -> str {
+    let raw: [u8] = name
+    let n: u64 = prim.utf8_clamp_boundary(raw, QIO_FREQ_NAME_MAX_BYTES)
+    std.text.from_utf8_lossy(raw[0u64..n])
+}
+
 /// Inserts or updates a named frequency entry in `book` and returns its index.
 pub fn QioFreqBook.add(mut book: QioFreqBook, key: QioFreqKey, name: str, color: u8) -> u64 {
     let ck: QioFreqKey = QioFreqKey.canonical(key)
@@ -1558,14 +1595,14 @@ pub fn QioFreqBook.add(mut book: QioFreqBook, key: QioFreqKey, name: str, color:
     let i: u64 = 0u64
     while i < book.entries.len() {
         if book.entries[i].key == ck {
-            book.entries[i].name = name.clone()
+            book.entries[i].name = qio_clamp_name(name)
             book.entries[i].color = col
             return i
         }
         i += 1u64
     }
     let idx: u64 = book.entries.len()
-    book.entries.push(QioFreqEntry { key: ck, name: name.clone(), color: col })
+    book.entries.push(QioFreqEntry { key: ck, name: qio_clamp_name(name), color: col })
     idx
 }
 
@@ -1647,6 +1684,9 @@ pub fn QioFreqBook.decode_mtlv(raw: [u8]) -> Option<QioFreqBook> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
+    if save.SaveReader.schema_ver(r) != QIO_AUX_MTLV_VER {
+        return .None
+    }
     let out: QioFreqBook = QioFreqBook.new()
     let done: bool = false
     while !done {
@@ -1654,20 +1694,71 @@ pub fn QioFreqBook.decode_mtlv(raw: [u8]) -> Option<QioFreqBook> {
             .None => done = true,
             .Some(field) => {
                 if field.tag == 1u16 {
-                    if save.SaveReader.read_nested(r, field) is .Some(nr) {
-                        let fk: QioFreqKey = QioFreqKey.canonical(QioFreqKey {
-                            name_hash: save.SaveReader.get_optional_u64(nr, 1u16) ?? 0u64
-                            owner_hi: save.SaveReader.get_optional_u64(nr, 2u16) ?? 0u64
-                            owner_lo: save.SaveReader.get_optional_u64(nr, 3u16) ?? 0u64
-                            is_public: save.SaveReader.get_optional_bool(nr, 4u16) ?? true
-                        })
-                        let nm: str = match save.SaveReader.get_optional_str(nr, 5u16) {
-                            .Some(s) => s.clone(),
-                            .None => "",
-                        }
-                        let col: u8 = save.SaveReader.get_optional_u8(nr, 6u16) ?? TRANSIT_COLOR_NONE
-                        let _: u64 = QioFreqBook.add(mut out, fk, nm, col)
+                    let .Some(nr) = save.SaveReader.read_nested(r, field) else {
+                        return .None
                     }
+                    let seen: u32 = 0u32
+                    let name_hash: u64 = 0u64
+                    let owner_hi: u64 = 0u64
+                    let owner_lo: u64 = 0u64
+                    let is_public: bool = false
+                    let nm: str = ""
+                    let col: u8 = TRANSIT_COLOR_NONE
+                    let ndone: bool = false
+                    while !ndone {
+                        match save.SaveReader.next_field(mut nr) {
+                            .None => ndone = true,
+                            .Some(nf) => {
+                                if nf.tag >= 1u16 && nf.tag <= 6u16 {
+                                    let bit: u32 = 1u32 << nf.tag.to_u32()
+                                    if (seen & bit) != 0u32 {
+                                        return .None
+                                    }
+                                    seen = seen | bit
+                                }
+                                if nf.tag == 1u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    name_hash = v
+                                } else if nf.tag == 2u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    owner_hi = v
+                                } else if nf.tag == 3u16 {
+                                    let .Some(v) = save.SaveReader.read_u64(nr, nf) else { return .None }
+                                    owner_lo = v
+                                } else if nf.tag == 4u16 {
+                                    let .Some(v) = save.SaveReader.read_bool(nr, nf) else { return .None }
+                                    is_public = v
+                                } else if nf.tag == 5u16 {
+                                    let .Some(v) = save.SaveReader.read_str(nr, nf) else { return .None }
+                                    nm = move v
+                                } else if nf.tag == 6u16 {
+                                    let .Some(v) = save.SaveReader.read_u8(nr, nf) else { return .None }
+                                    col = v
+                                } else {
+                                    save.SaveReader.skip_field(mut nr, nf)
+                                }
+                            },
+                        }
+                    }
+                    if (seen & (1u32 << 4u32)) == 0u32 {
+                        return .None
+                    }
+                    if is_public && qio_uuid_is_valid(owner_hi, owner_lo) {
+                        return .None
+                    }
+                    if !is_public && !qio_uuid_is_valid(owner_hi, owner_lo) {
+                        return .None
+                    }
+                    let fk: QioFreqKey = QioFreqKey {
+                        name_hash: name_hash
+                        owner_hi: owner_hi
+                        owner_lo: owner_lo
+                        is_public: is_public
+                    }
+                    if QioFreqBook.find(out, fk).is_some() {
+                        return .None
+                    }
+                    let _: u64 = QioFreqBook.add(mut out, fk, nm, col)
                 } else {
                     save.SaveReader.skip_field(mut r, field)
                 }
@@ -1832,17 +1923,73 @@ pub fn PortableQioDashboard.decode_mtlv(raw: [u8]) -> Option<PortableQioDashboar
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
     }
-    let pd: PortableQioDashboard = PortableQioDashboard.new(
-        save.SaveReader.get_optional_u64(r, 1u16) ?? 0u64,
-        save.SaveReader.get_optional_u64(r, 2u16) ?? 0u64,
-    )
-    pd.has_freq = save.SaveReader.get_optional_bool(r, 3u16) ?? false
-    pd.freq = QioFreqKey.canonical(QioFreqKey {
-        name_hash: save.SaveReader.get_optional_u64(r, 4u16) ?? 0u64
-        owner_hi: save.SaveReader.get_optional_u64(r, 5u16) ?? 0u64
-        owner_lo: save.SaveReader.get_optional_u64(r, 6u16) ?? 0u64
-        is_public: save.SaveReader.get_optional_bool(r, 7u16) ?? true
-    })
+    if save.SaveReader.schema_ver(r) != QIO_AUX_MTLV_VER {
+        return .None
+    }
+    let seen: u32 = 0u32
+    let owner_hi: u64 = 0u64
+    let owner_lo: u64 = 0u64
+    let has_freq: bool = false
+    let f_nh: u64 = 0u64
+    let f_ohi: u64 = 0u64
+    let f_olo: u64 = 0u64
+    let is_public: bool = false
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut r) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag >= 1u16 && field.tag <= 7u16 {
+                    let bit: u32 = 1u32 << field.tag.to_u32()
+                    if (seen & bit) != 0u32 {
+                        return .None
+                    }
+                    seen = seen | bit
+                }
+                if field.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    owner_hi = v
+                } else if field.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    owner_lo = v
+                } else if field.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    has_freq = v
+                } else if field.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_nh = v
+                } else if field.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_ohi = v
+                } else if field.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_u64(r, field) else { return .None }
+                    f_olo = v
+                } else if field.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_bool(r, field) else { return .None }
+                    is_public = v
+                } else {
+                    save.SaveReader.skip_field(mut r, field)
+                }
+            },
+        }
+    }
+    if (seen & (1u32 << 7u32)) == 0u32 {
+        return .None
+    }
+    if is_public && qio_uuid_is_valid(f_ohi, f_olo) {
+        return .None
+    }
+    if !is_public && has_freq && !qio_uuid_is_valid(f_ohi, f_olo) {
+        return .None
+    }
+    let pd: PortableQioDashboard = PortableQioDashboard.new(owner_hi, owner_lo)
+    pd.has_freq = has_freq
+    pd.freq = QioFreqKey {
+        name_hash: f_nh
+        owner_hi: f_ohi
+        owner_lo: f_olo
+        is_public: is_public
+    }
     .Some(pd)
 }
 
