@@ -1523,6 +1523,43 @@ priv const TOAST_COL_TASK: u32 = 0xFFFF55FFu32
 priv const TOAST_COL_GOAL: u32 = 0x55FFFFFFu32
 priv const TOAST_COL_CHALLENGE: u32 = 0xD955FFFFu32
 
+priv const EHK_PENDING_RETURNS_MAX: u64 = 256u64
+priv const EHK_DROP_ATTEMPTS_MAX: u32 = 64u32
+
+priv fn ehk_forge_fuel_hash() -> u64 {
+    content.id_hash("minecraft", "coal")
+}
+
+priv fn ehk_is_forge_fuel(stack: storage.SlotStack) -> bool {
+    !storage.SlotStack.is_empty(stack)
+        && stack.meta_id == 0u32
+        && stack.item_hash == ehk_forge_fuel_hash()
+}
+
+/// Uncommitted item stack retained outside an active `storage.ContainerSession` or tracked
+/// in a session-local player slot while awaiting return to its owning player or a retryable
+/// world drop.
+@derive(Copy, Eq)
+pub struct EmberPendingReturn {
+    /// Owning player entity identifier (`storage.ContainerSession.player_entity_id`).
+    pub owner_id: u64
+    /// Target dimension used when dropping overflow into the world.
+    pub dim: i32
+    /// Target block X coordinate used when dropping overflow into the world.
+    pub bx: i32
+    /// Target block Y coordinate used when dropping overflow into the world.
+    pub by: i32
+    /// Target block Z coordinate used when dropping overflow into the world.
+    pub bz: i32
+    /// Session player slot index (`>= FORGE_GUI_SLOT_INV_START`) when parked inside
+    /// `EmberForgeScreen.session`, or `-1` when queued off-session in `pending_returns`.
+    pub slot_id: i32
+    /// Retained stack preserving `item_hash`, `count`, `max_stack`, and `meta_id`.
+    pub stack: storage.SlotStack
+    /// `true` when this entry holds overflow awaiting a retry of `marrow.WorldWrite.drop_item`.
+    pub retry_drop: bool
+}
+
 /// Per-frame player permissions passed to `render_forge_gui_v2` for `storage.apply_click`.
 @derive(Copy, Eq)
 pub struct ForgeGuiOptions {
@@ -1554,6 +1591,12 @@ pub struct EmberForgeScreen {
     pub last_click_status: storage.ClickStatus
     /// Slot index from which the current carried stack was picked up, or `-1` when unknown.
     pub carried_source_slot: i32 = -1i32
+    /// Uncommitted returned stacks currently mirrored in `session` player inventory slots
+    /// (`FORGE_GUI_SLOT_INV_START..FORGE_GUI_TOTAL_SLOTS`), salvaged before session replacement.
+    pub session_returns: Vec<EmberPendingReturn> = []
+    /// Off-session per-player pending returns and retryable overflow drops preserved across
+    /// session replacement and rejected `marrow.WorldWrite.drop_item` calls.
+    pub pending_returns: Vec<EmberPendingReturn> = []
 }
 
 /// Builds a fresh 39-slot `storage.ContainerSession` for an `ember:forge` block
@@ -1575,7 +1618,7 @@ pub fn new_forge_container_session(
         bz,
     )
     let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineInput, FORGE_GRP_INPUT, 56i16, 17i16, 0i32, 0u64)
-    let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineFuel, FORGE_GRP_FUEL, 56i16, 53i16, 0i32, 0u64)
+    let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineFuel, FORGE_GRP_FUEL, 56i16, 53i16, 0i32, ehk_forge_fuel_hash())
     let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineOutput, FORGE_GRP_OUTPUT, 116i16, 34i16, 0i32, 0u64)
 
     let row: i16 = 0i16
@@ -1637,6 +1680,8 @@ pub fn EmberForgeScreen.new() -> EmberForgeScreen {
         last_clicked_slot: -1i32
         last_click_status: .Applied
         carried_source_slot: -1i32
+        session_returns: Vec.new<EmberPendingReturn>()
+        pending_returns: Vec.new<EmberPendingReturn>()
     }
 }
 
@@ -1671,7 +1716,7 @@ priv fn v2_slot_stack_to_item_view(ss: storage.SlotStack) -> marrow.ItemView {
         "ember:blade"
     } else if ss.item_hash == ember_core_id() {
         "ember:ember_core"
-    } else if ss.item_hash == content.id_hash("minecraft", "coal") {
+    } else if ss.item_hash == ehk_forge_fuel_hash() {
         "minecraft:coal"
     } else {
         "ember:item_${ss.item_hash}"
@@ -1746,6 +1791,11 @@ pub fn sync_session_to_forge(session: storage.ContainerSession, mut forge: Ember
     resource.Inventory.set(mut forge.inv, SLOT_OUTPUT, v2_slot_stack_to_res(out_ss))
 }
 
+priv fn ehk_sync_session_input_to_forge(session: storage.ContainerSession, mut forge: EmberForge) {
+    let in_ss: storage.SlotStack = storage.ContainerSession.get_slot(session, FORGE_GUI_SLOT_INPUT)
+    resource.Inventory.set(mut forge.inv, SLOT_INPUT, v2_slot_stack_to_res(in_ss))
+}
+
 /// Maps a `marrow.SlotAction` emitted by `kit_vanilla.mc_slot_sdk` into a
 /// `(storage.SlotAction, param)` pair ready for `storage.apply_click`.
 pub fn map_forge_slot_action(act: marrow.SlotAction) -> Option<(storage.SlotAction, i32)> {
@@ -1777,7 +1827,20 @@ pub fn open_ember_forge_screen(
     by: i32,
     bz: i32,
 ) -> bool needs { marrow.WorldWrite } {
+    if screen.pending_returns.len() > 0u64 {
+        let _: u32 = ehk_flush_pending_drops(mut screen, false)
+    }
     if !marrow.WorldWrite.open_screen(player_id, EMBER_FORGE_SCREEN_ID, dim, bx, by, bz) {
+        return false
+    }
+    let same_player: bool = ehk_session_is_forge_layout(screen.session)
+        && screen.session.player_entity_id == player_id.to_u64()
+        && screen.session.dim == dim
+        && screen.session.bx == bx
+        && screen.session.by == by
+        && screen.session.bz == bz
+    if !same_player && !ehk_finalize_replace_session_items(mut screen, player_id.to_u64()) {
+        screen.open = false
         return false
     }
     ehk_finish_open_forge_screen(mut screen, forge, player_id, dim, bx, by, bz)
@@ -1850,11 +1913,452 @@ priv fn ehk_return_stack_to_slot(
     }
 }
 
-// Returns carried cursor items into writable slots, keeping any unplaceable
-// remainder on `session.carried` rather than discarding it. Reports `true`
-// when `FORGE_GUI_SLOT_INPUT` was modified.
+priv fn ehk_try_drop_stack(dim: i32, bx: i32, by: i32, bz: i32, stack: storage.SlotStack) -> bool needs { marrow.WorldWrite } {
+    if storage.SlotStack.is_empty(stack) {
+        return true
+    }
+    let drop_res: resource.ResourceStack = v2_slot_stack_to_res(stack)
+    if drop_res.amount <= 0i64 || drop_res.key.bits == 0u64 {
+        return false
+    }
+    let pos: marrow.Vec3d = marrow.Vec3d {
+        x: bx.to_f64() + 0.5f64
+        y: by.to_f64() + 1.0f64
+        z: bz.to_f64() + 0.5f64
+    }
+    let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, drop_res)
+    !ai.EntityId.is_null(eid)
+}
+
+priv fn ehk_decrement_session_slot(mut session: storage.ContainerSession, slot_id: u16, amount: i32) {
+    if amount <= 0i32 {
+        return
+    }
+    let cur: storage.SlotStack = storage.ContainerSession.get_slot(session, slot_id)
+    if storage.SlotStack.is_empty(cur) {
+        return
+    }
+    if cur.count <= amount {
+        let _: bool = storage.ContainerSession.set_slot(mut session, slot_id, storage.SlotStack.empty())
+    } else {
+        let next: storage.SlotStack = storage.SlotStack.new(cur.item_hash, cur.count - amount, cur.max_stack, cur.meta_id)
+        let _: bool = storage.ContainerSession.set_slot(mut session, slot_id, next)
+    }
+}
+
+priv fn ehk_push_pending_entry(mut dst: Vec<EmberPendingReturn>, entry: EmberPendingReturn, cap: u64) -> bool {
+    if storage.SlotStack.is_empty(entry.stack) {
+        return true
+    }
+    let eff_max: i32 = storage.SlotStack.effective_max(entry.stack)
+    let lim: i32 = if eff_max > 0i32 { eff_max } else { 64i32 }
+    let room: i64 = 0i64
+    let i: u64 = 0u64
+    while i < dst.len() {
+        let cur: EmberPendingReturn = dst[i]
+        if cur.owner_id == entry.owner_id
+            && cur.dim == entry.dim
+            && cur.bx == entry.bx
+            && cur.by == entry.by
+            && cur.bz == entry.bz
+            && cur.slot_id == entry.slot_id
+            && cur.retry_drop == entry.retry_drop
+            && storage.SlotStack.can_merge(cur.stack, entry.stack)
+            && cur.stack.count < lim
+        {
+            room += (lim - cur.stack.count).to_i64()
+        }
+        i += 1u64
+    }
+    let need: i64 = entry.stack.count.to_i64()
+    if room < need {
+        let rem_need: i64 = need - room
+        let extra: u64 = ((rem_need - 1i64) / lim.to_i64() + 1i64).to_u64()
+        if dst.len() + extra > cap {
+            return false
+        }
+    }
+    let left: i32 = entry.stack.count
+    let mi: u64 = 0u64
+    while mi < dst.len() && left > 0i32 {
+        let cur: EmberPendingReturn = dst[mi]
+        if cur.owner_id == entry.owner_id
+            && cur.dim == entry.dim
+            && cur.bx == entry.bx
+            && cur.by == entry.by
+            && cur.bz == entry.bz
+            && cur.slot_id == entry.slot_id
+            && cur.retry_drop == entry.retry_drop
+            && storage.SlotStack.can_merge(cur.stack, entry.stack)
+            && cur.stack.count < lim
+        {
+            let free: i32 = lim - cur.stack.count
+            let add: i32 = if left < free { left } else { free }
+            let merged: storage.SlotStack = storage.SlotStack.new(
+                cur.stack.item_hash,
+                cur.stack.count + add,
+                cur.stack.max_stack,
+                cur.stack.meta_id,
+            )
+            dst[mi] = EmberPendingReturn {
+                owner_id: cur.owner_id
+                dim: cur.dim
+                bx: cur.bx
+                by: cur.by
+                bz: cur.bz
+                slot_id: cur.slot_id
+                stack: merged
+                retry_drop: cur.retry_drop
+            }
+            left -= add
+        }
+        mi += 1u64
+    }
+    while left > 0i32 {
+        let chunk: i32 = if left < lim { left } else { lim }
+        let part: storage.SlotStack = storage.SlotStack.new(
+            entry.stack.item_hash,
+            chunk,
+            entry.stack.max_stack,
+            entry.stack.meta_id,
+        )
+        dst.push(EmberPendingReturn {
+            owner_id: entry.owner_id
+            dim: entry.dim
+            bx: entry.bx
+            by: entry.by
+            bz: entry.bz
+            slot_id: entry.slot_id
+            stack: part
+            retry_drop: entry.retry_drop
+        })
+        left -= chunk
+    }
+    true
+}
+
+priv fn ehk_record_session_return(
+    session: storage.ContainerSession,
+    mut session_returns: Vec<EmberPendingReturn>,
+    slot_id: u16,
+    stack: storage.SlotStack,
+) {
+    if storage.SlotStack.is_empty(stack) {
+        return
+    }
+    let _: bool = ehk_push_pending_entry(
+        mut session_returns,
+        EmberPendingReturn {
+            owner_id: session.player_entity_id
+            dim: session.dim
+            bx: session.bx
+            by: session.by
+            bz: session.bz
+            slot_id: slot_id.to_i32()
+            stack: stack
+            retry_drop: false
+        },
+        EHK_PENDING_RETURNS_MAX,
+    )
+}
+
+priv fn ehk_reconcile_session_returns(
+    session: storage.ContainerSession,
+    mut session_returns: Vec<EmberPendingReturn>,
+) {
+    if session_returns.len() == 0u64 {
+        return
+    }
+    let used: [i32; 36] = [0i32; 36]
+    let inv_start: i32 = FORGE_GUI_SLOT_INV_START.to_i32()
+    let inv_end: i32 = FORGE_GUI_TOTAL_SLOTS.to_i32()
+    let wi: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < session_returns.len() {
+        let e: EmberPendingReturn = session_returns[ri]
+        if e.owner_id == session.player_entity_id
+            && e.dim == session.dim
+            && e.bx == session.bx
+            && e.by == session.by
+            && e.bz == session.bz
+            && e.slot_id >= inv_start
+            && e.slot_id < inv_end
+            && !storage.SlotStack.is_empty(e.stack)
+        {
+            let rel: u64 = (e.slot_id - inv_start).to_u64()
+            let cur: storage.SlotStack = storage.ContainerSession.get_slot(session, e.slot_id.to_u16())
+            if !storage.SlotStack.is_empty(cur) && storage.SlotStack.can_merge(cur, e.stack) && used[rel] < cur.count {
+                let avail: i32 = cur.count - used[rel]
+                let keep: i32 = if e.stack.count < avail { e.stack.count } else { avail }
+                if keep > 0i32 {
+                    used[rel] += keep
+                    e.stack = storage.SlotStack.new(e.stack.item_hash, keep, e.stack.max_stack, e.stack.meta_id)
+                    session_returns[wi] = e
+                    wi += 1u64
+                }
+            }
+        }
+        ri += 1u64
+    }
+    session_returns.truncate(wi)
+}
+
+priv fn ehk_reconcile_session_returns_after_click(
+    session: storage.ContainerSession,
+    mut session_returns: Vec<EmberPendingReturn>,
+    before_inv: [storage.SlotStack; 36],
+) {
+    if session_returns.len() == 0u64 {
+        return
+    }
+    let inv_start: i32 = FORGE_GUI_SLOT_INV_START.to_i32()
+    let inv_end: i32 = FORGE_GUI_TOTAL_SLOTS.to_i32()
+    let i: u64 = 0u64
+    while i < session_returns.len() {
+        let e: EmberPendingReturn = session_returns[i]
+        if e.slot_id >= inv_start && e.slot_id < inv_end && !storage.SlotStack.is_empty(e.stack) {
+            let rel: u64 = (e.slot_id - inv_start).to_u64()
+            let b: storage.SlotStack = before_inv[rel]
+            let a: storage.SlotStack = storage.ContainerSession.get_slot(session, e.slot_id.to_u16())
+            if storage.SlotStack.is_empty(a) || !storage.SlotStack.can_merge(a, e.stack) {
+                e.stack = storage.SlotStack.empty()
+            } else if !storage.SlotStack.is_empty(b) && storage.SlotStack.can_merge(b, e.stack) && a.count < b.count {
+                let removed: i32 = b.count - a.count
+                let next_cnt: i32 = if e.stack.count > removed { e.stack.count - removed } else { 0i32 }
+                e.stack = if next_cnt > 0i32 {
+                    storage.SlotStack.new(e.stack.item_hash, next_cnt, e.stack.max_stack, e.stack.meta_id)
+                } else {
+                    storage.SlotStack.empty()
+                }
+            }
+            session_returns[i] = e
+        }
+        i += 1u64
+    }
+    ehk_reconcile_session_returns(session, mut session_returns)
+}
+
+priv fn ehk_stash_session_returns(mut screen: EmberForgeScreen) -> bool {
+    ehk_reconcile_session_returns(screen.session, mut screen.session_returns)
+    if screen.session_returns.len() == 0u64 {
+        return true
+    }
+    let wi: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < screen.session_returns.len() {
+        let e: EmberPendingReturn = screen.session_returns[ri]
+        if !storage.SlotStack.is_empty(e.stack) {
+            let queued: EmberPendingReturn = EmberPendingReturn {
+                owner_id: e.owner_id
+                dim: e.dim
+                bx: e.bx
+                by: e.by
+                bz: e.bz
+                slot_id: -1i32
+                stack: e.stack
+                retry_drop: false
+            }
+            if ehk_push_pending_entry(mut screen.pending_returns, queued, EHK_PENDING_RETURNS_MAX) {
+                ehk_decrement_session_slot(mut screen.session, e.slot_id.to_u16(), e.stack.count)
+            } else {
+                screen.session_returns[wi] = e
+                wi += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    screen.session_returns.truncate(wi)
+    wi == 0u64
+}
+
+priv fn ehk_flush_pending_drops(mut screen: EmberForgeScreen, include_returns: bool) -> u32 needs { marrow.WorldWrite } {
+    let n: u64 = screen.pending_returns.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    let dropped: u32 = 0u32
+    let attempts: u32 = 0u32
+    let wi: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < n {
+        let entry: EmberPendingReturn = screen.pending_returns[ri]
+        if !storage.SlotStack.is_empty(entry.stack) {
+            if (entry.retry_drop || include_returns) && (include_returns || attempts < EHK_DROP_ATTEMPTS_MAX) {
+                attempts += 1u32
+                if ehk_try_drop_stack(entry.dim, entry.bx, entry.by, entry.bz, entry.stack) {
+                    dropped += 1u32
+                } else {
+                    if include_returns {
+                        entry.retry_drop = true
+                    }
+                    screen.pending_returns[wi] = entry
+                    wi += 1u64
+                }
+            } else {
+                screen.pending_returns[wi] = entry
+                wi += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    screen.pending_returns.truncate(wi)
+    dropped
+}
+
+priv fn ehk_restore_pending_returns_for_player(mut screen: EmberForgeScreen, player_id: u64) {
+    if screen.pending_returns.len() == 0u64 || !ehk_session_is_forge_layout(screen.session) {
+        return
+    }
+    let wi: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < screen.pending_returns.len() {
+        let entry: EmberPendingReturn = screen.pending_returns[ri]
+        if !storage.SlotStack.is_empty(entry.stack) {
+            if entry.owner_id != player_id {
+                screen.pending_returns[wi] = entry
+                wi += 1u64
+            } else {
+                let rem: storage.SlotStack = entry.stack
+                let pass: u8 = 0u8
+                while pass < 2u8 && !storage.SlotStack.is_empty(rem) {
+                    let allow_empty: bool = pass == 1u8
+                    let sid: u16 = FORGE_GUI_SLOT_INV_START
+                    while sid < FORGE_GUI_TOTAL_SLOTS && !storage.SlotStack.is_empty(rem) {
+                        let prev_cnt: i32 = rem.count
+                        let (next, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, sid, rem, allow_empty)
+                        if moved {
+                            let moved_cnt: i32 = prev_cnt - next.count
+                            if moved_cnt > 0i32 {
+                                ehk_record_session_return(
+                                    screen.session,
+                                    mut screen.session_returns,
+                                    sid,
+                                    storage.SlotStack.new(rem.item_hash, moved_cnt, rem.max_stack, rem.meta_id),
+                                )
+                            }
+                        }
+                        rem = next
+                        sid += 1u16
+                    }
+                    pass += 1u8
+                }
+                if !storage.SlotStack.is_empty(rem) {
+                    let cur_c: storage.SlotStack = screen.session.carried
+                    let eff: i32 = storage.SlotStack.effective_max(rem)
+                    if eff > 0i32 {
+                        if storage.SlotStack.is_empty(cur_c) {
+                            let put: i32 = if rem.count < eff { rem.count } else { eff }
+                            screen.session.carried = storage.SlotStack.new(rem.item_hash, put, rem.max_stack, rem.meta_id)
+                            screen.carried_source_slot = -1i32
+                            rem = if rem.count > put {
+                                storage.SlotStack.new(rem.item_hash, rem.count - put, rem.max_stack, rem.meta_id)
+                            } else {
+                                storage.SlotStack.empty()
+                            }
+                        } else if storage.SlotStack.can_merge(cur_c, rem) {
+                            let c_eff: i32 = storage.SlotStack.effective_max(cur_c)
+                            let lim: i32 = if c_eff < eff { c_eff } else { eff }
+                            if cur_c.count < lim {
+                                let room: i32 = lim - cur_c.count
+                                let put: i32 = if rem.count < room { rem.count } else { room }
+                                screen.session.carried = storage.SlotStack.new(
+                                    cur_c.item_hash,
+                                    cur_c.count + put,
+                                    cur_c.max_stack,
+                                    cur_c.meta_id,
+                                )
+                                rem = if rem.count > put {
+                                    storage.SlotStack.new(rem.item_hash, rem.count - put, rem.max_stack, rem.meta_id)
+                                } else {
+                                    storage.SlotStack.empty()
+                                }
+                            }
+                        }
+                    }
+                }
+                if !storage.SlotStack.is_empty(rem) {
+                    entry.stack = rem
+                    screen.pending_returns[wi] = entry
+                    wi += 1u64
+                }
+            }
+        }
+        ri += 1u64
+    }
+    screen.pending_returns.truncate(wi)
+}
+
+priv fn ehk_flush_screen_items_on_shutdown(mut screen: EmberForgeScreen) -> bool needs { marrow.WorldWrite } {
+    storage.ContainerSession.reset_drag(mut screen.session)
+    screen.open = false
+    let _: u32 = ehk_flush_pending_drops(mut screen, true)
+    if !storage.SlotStack.is_empty(screen.session.carried) {
+        let carried: storage.SlotStack = screen.session.carried
+        if ehk_try_drop_stack(screen.session.dim, screen.session.bx, screen.session.by, screen.session.bz, carried) {
+            screen.session.carried = storage.SlotStack.empty()
+            screen.carried_source_slot = -1i32
+        } else {
+            let queued: EmberPendingReturn = EmberPendingReturn {
+                owner_id: screen.session.player_entity_id
+                dim: screen.session.dim
+                bx: screen.session.bx
+                by: screen.session.by
+                bz: screen.session.bz
+                slot_id: -1i32
+                stack: carried
+                retry_drop: true
+            }
+            if ehk_push_pending_entry(mut screen.pending_returns, queued, EHK_PENDING_RETURNS_MAX) {
+                screen.session.carried = storage.SlotStack.empty()
+                screen.carried_source_slot = -1i32
+            }
+        }
+    } else {
+        screen.session.carried = storage.SlotStack.empty()
+        screen.carried_source_slot = -1i32
+    }
+    ehk_reconcile_session_returns(screen.session, mut screen.session_returns)
+    let wi: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < screen.session_returns.len() {
+        let e: EmberPendingReturn = screen.session_returns[ri]
+        if !storage.SlotStack.is_empty(e.stack) {
+            if ehk_try_drop_stack(e.dim, e.bx, e.by, e.bz, e.stack) {
+                ehk_decrement_session_slot(mut screen.session, e.slot_id.to_u16(), e.stack.count)
+            } else {
+                let queued: EmberPendingReturn = EmberPendingReturn {
+                    owner_id: e.owner_id
+                    dim: e.dim
+                    bx: e.bx
+                    by: e.by
+                    bz: e.bz
+                    slot_id: -1i32
+                    stack: e.stack
+                    retry_drop: true
+                }
+                if ehk_push_pending_entry(mut screen.pending_returns, queued, EHK_PENDING_RETURNS_MAX) {
+                    ehk_decrement_session_slot(mut screen.session, e.slot_id.to_u16(), e.stack.count)
+                } else {
+                    screen.session_returns[wi] = e
+                    wi += 1u64
+                }
+            }
+        }
+        ri += 1u64
+    }
+    screen.session_returns.truncate(wi)
+    storage.SlotStack.is_empty(screen.session.carried)
+        && screen.session_returns.len() == 0u64
+        && screen.pending_returns.len() == 0u64
+}
+
+// Returns carried cursor items into eligible writable slots, keeping any unplaceable
+// remainder on `session.carried` rather than discarding it or placing non-fuel items
+// into `FORGE_GUI_SLOT_FUEL`. Records every unit parked in a player session slot in
+// `session_returns` and reports `true` when `FORGE_GUI_SLOT_INPUT` was modified.
 priv fn ehk_return_carried_to_session(
     mut session: storage.ContainerSession,
+    mut session_returns: Vec<EmberPendingReturn>,
     preferred_slot: i32,
     allow_input: bool,
 ) -> bool {
@@ -1866,34 +2370,61 @@ priv fn ehk_return_carried_to_session(
     let rem: storage.SlotStack = session.carried
     let input_changed: bool = false
     let can_input: bool = allow_input && rem.meta_id == 0u32
+    let can_fuel: bool = ehk_is_forge_fuel(rem)
     let in_i32: i32 = FORGE_GUI_SLOT_INPUT.to_i32()
     let fuel_i32: i32 = FORGE_GUI_SLOT_FUEL.to_i32()
+    let inv_start_i32: i32 = FORGE_GUI_SLOT_INV_START.to_i32()
     let first_slot: i32 = if preferred_slot == in_i32 && can_input {
         in_i32
-    } else if preferred_slot == fuel_i32 {
+    } else if preferred_slot == fuel_i32 && can_fuel {
         fuel_i32
-    } else if preferred_slot >= FORGE_GUI_SLOT_INV_START.to_i32() && preferred_slot < FORGE_GUI_TOTAL_SLOTS.to_i32() {
+    } else if preferred_slot >= inv_start_i32 && preferred_slot < FORGE_GUI_TOTAL_SLOTS.to_i32() {
         preferred_slot
     } else if preferred_slot < 0i32 && can_input && rem.item_hash == emberite_ore_key().bits {
         in_i32
-    } else if preferred_slot < 0i32 && rem.item_hash == content.id_hash("minecraft", "coal") {
+    } else if preferred_slot < 0i32 && can_fuel {
         fuel_i32
     } else {
         -1i32
     }
     if first_slot >= 0i32 {
+        let prev_cnt: i32 = rem.count
         let (next, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, first_slot.to_u16(), rem, true)
-        rem = next
-        if moved && first_slot == in_i32 {
-            input_changed = true
+        if moved {
+            if first_slot == in_i32 {
+                input_changed = true
+            } else if first_slot >= inv_start_i32 {
+                let moved_cnt: i32 = prev_cnt - next.count
+                if moved_cnt > 0i32 {
+                    ehk_record_session_return(
+                        session,
+                        mut session_returns,
+                        first_slot.to_u16(),
+                        storage.SlotStack.new(rem.item_hash, moved_cnt, rem.max_stack, rem.meta_id),
+                    )
+                }
+            }
         }
+        rem = next
     }
     let pass: u8 = 0u8
     while pass < 2u8 && !storage.SlotStack.is_empty(rem) {
         let allow_empty: bool = pass == 1u8
         let sid: u16 = FORGE_GUI_SLOT_INV_START
         while sid < FORGE_GUI_TOTAL_SLOTS && !storage.SlotStack.is_empty(rem) {
-            let (next, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, sid, rem, allow_empty)
+            let prev_cnt: i32 = rem.count
+            let (next, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, sid, rem, allow_empty)
+            if moved {
+                let moved_cnt: i32 = prev_cnt - next.count
+                if moved_cnt > 0i32 {
+                    ehk_record_session_return(
+                        session,
+                        mut session_returns,
+                        sid,
+                        storage.SlotStack.new(rem.item_hash, moved_cnt, rem.max_stack, rem.meta_id),
+                    )
+                }
+            }
             rem = next
             sid += 1u16
         }
@@ -1906,7 +2437,7 @@ priv fn ehk_return_carried_to_session(
             input_changed = true
         }
     }
-    if !storage.SlotStack.is_empty(rem) && first_slot != fuel_i32 {
+    if !storage.SlotStack.is_empty(rem) && can_fuel && first_slot != fuel_i32 {
         let (next, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, FORGE_GUI_SLOT_FUEL, rem, true)
         rem = next
     }
@@ -1914,66 +2445,110 @@ priv fn ehk_return_carried_to_session(
     input_changed
 }
 
-// Returns carried cursor items directly to forge machine slots before replacing
-// a session owned by a different player or coordinate, dropping any overflow so
-// items are never discarded into an overwritten session.
-priv fn ehk_reclaim_carried_before_replace(
-    mut screen: EmberForgeScreen,
-    mut forge: EmberForge,
-    allow_machine: bool,
-) needs { marrow.WorldWrite } {
+// Moves as much of `screen.session.carried` as fits into eligible forge machine slots
+// after refreshing machine slots from `forge`, writing back only `SLOT_INPUT` so
+// freshly reclaimed output ingots or pulled ore are never overwritten.
+priv fn ehk_reclaim_carried_into_machine(mut screen: EmberForgeScreen, mut forge: EmberForge) {
     storage.ContainerSession.reset_drag(mut screen.session)
-    if storage.SlotStack.is_empty(screen.session.carried) {
-        screen.session.carried = storage.SlotStack.empty()
-        screen.carried_source_slot = -1i32
+    if storage.SlotStack.is_empty(screen.session.carried) || !ehk_session_is_forge_layout(screen.session) {
         return
     }
+    sync_forge_to_session(forge, mut screen.session)
     let rem: storage.SlotStack = screen.session.carried
     let input_changed: bool = false
-    if allow_machine {
-        let can_input: bool = rem.meta_id == 0u32
-        let prefer_fuel: bool = screen.carried_source_slot == FORGE_GUI_SLOT_FUEL.to_i32()
-            || (screen.carried_source_slot < 0i32 && rem.item_hash == content.id_hash("minecraft", "coal"))
-        if prefer_fuel {
-            let (n1, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_FUEL, rem, true)
+    let can_input: bool = rem.meta_id == 0u32
+    let can_fuel: bool = ehk_is_forge_fuel(rem)
+    let prefer_fuel: bool = can_fuel
+        && (screen.carried_source_slot == FORGE_GUI_SLOT_FUEL.to_i32()
+            || screen.carried_source_slot < 0i32)
+    if prefer_fuel {
+        let (n1, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_FUEL, rem, true)
+        rem = n1
+        if !storage.SlotStack.is_empty(rem) && can_input {
+            let (n2, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_INPUT, rem, true)
+            rem = n2
+            if moved {
+                input_changed = true
+            }
+        }
+    } else {
+        if can_input {
+            let (n1, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_INPUT, rem, true)
             rem = n1
-            if !storage.SlotStack.is_empty(rem) && can_input {
-                let (n2, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_INPUT, rem, true)
-                rem = n2
-                if moved {
-                    input_changed = true
-                }
+            if moved {
+                input_changed = true
             }
-        } else {
-            if can_input {
-                let (n1, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_INPUT, rem, true)
-                rem = n1
-                if moved {
-                    input_changed = true
-                }
-            }
-            if !storage.SlotStack.is_empty(rem) {
-                let (n2, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_FUEL, rem, true)
-                rem = n2
-            }
+        }
+        if !storage.SlotStack.is_empty(rem) && can_fuel {
+            let (n2, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_FUEL, rem, true)
+            rem = n2
         }
     }
     if input_changed {
-        sync_session_to_forge(screen.session, mut forge)
+        ehk_sync_session_input_to_forge(screen.session, mut forge)
     }
-    if !storage.SlotStack.is_empty(rem) {
-        let drop_res: resource.ResourceStack = v2_slot_stack_to_res(rem)
-        if drop_res.amount > 0i64 && drop_res.key.bits != 0u64 {
-            let pos: marrow.Vec3d = marrow.Vec3d {
-                x: screen.session.bx.to_f64() + 0.5f64
-                y: screen.session.by.to_f64() + 1.0f64
-                z: screen.session.bz.to_f64() + 0.5f64
+    screen.session.carried = rem
+    if storage.SlotStack.is_empty(rem) {
+        screen.carried_source_slot = -1i32
+    }
+}
+
+// Preserves uncommitted session-local returns and any remaining carried stack under the
+// departing session owner before replacing `screen.session`. Returns `false` (leaving
+// unsaved items intact) if the bounded pending-return queue cannot accept them.
+priv fn ehk_finalize_replace_session_items(
+    mut screen: EmberForgeScreen,
+    next_player_id: u64,
+) -> bool needs { marrow.WorldWrite } {
+    storage.ContainerSession.reset_drag(mut screen.session)
+    if !ehk_stash_session_returns(mut screen) {
+        return false
+    }
+    if storage.SlotStack.is_empty(screen.session.carried) {
+        screen.session.carried = storage.SlotStack.empty()
+        screen.carried_source_slot = -1i32
+        return true
+    }
+    let rem: storage.SlotStack = screen.session.carried
+    let prev_owner: u64 = screen.session.player_entity_id
+    let prev_dim: i32 = screen.session.dim
+    let prev_bx: i32 = screen.session.bx
+    let prev_by: i32 = screen.session.by
+    let prev_bz: i32 = screen.session.bz
+    if prev_owner == next_player_id {
+        let queued: EmberPendingReturn = EmberPendingReturn {
+            owner_id: prev_owner
+            dim: prev_dim
+            bx: prev_bx
+            by: prev_by
+            bz: prev_bz
+            slot_id: -1i32
+            stack: rem
+            retry_drop: false
+        }
+        if !ehk_push_pending_entry(mut screen.pending_returns, queued, EHK_PENDING_RETURNS_MAX) {
+            if !ehk_try_drop_stack(prev_dim, prev_bx, prev_by, prev_bz, rem) {
+                return false
             }
-            let _ = marrow.WorldWrite.drop_item(screen.session.dim, pos, drop_res)
+        }
+    } else if !ehk_try_drop_stack(prev_dim, prev_bx, prev_by, prev_bz, rem) {
+        let queued: EmberPendingReturn = EmberPendingReturn {
+            owner_id: prev_owner
+            dim: prev_dim
+            bx: prev_bx
+            by: prev_by
+            bz: prev_bz
+            slot_id: -1i32
+            stack: rem
+            retry_drop: true
+        }
+        if !ehk_push_pending_entry(mut screen.pending_returns, queued, EHK_PENDING_RETURNS_MAX) {
+            return false
         }
     }
     screen.session.carried = storage.SlotStack.empty()
     screen.carried_source_slot = -1i32
+    true
 }
 
 priv fn ehk_finish_open_forge_screen(
@@ -1994,6 +2569,7 @@ priv fn ehk_finish_open_forge_screen(
     if same_player {
         storage.ContainerSession.reset_drag(mut screen.session)
         sync_forge_to_session(forge, mut screen.session)
+        ehk_reconcile_session_returns(screen.session, mut screen.session_returns)
     } else {
         let prev_fuel: storage.SlotStack = if same_forge {
             storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL)
@@ -2007,7 +2583,9 @@ priv fn ehk_finish_open_forge_screen(
         }
         screen.session = move session
         screen.carried_source_slot = -1i32
+        screen.session_returns.clear()
     }
+    ehk_restore_pending_returns_for_player(mut screen, player_id.to_u64())
     screen.open = true
     screen.last_clicked_slot = -1i32
     screen.last_click_status = .Applied
@@ -2035,16 +2613,32 @@ pub fn open_ember_forge_at_block(
 /// fuel or player session slots (leaving `FORGE_GUI_SLOT_INPUT` synchronized with an
 /// external `EmberForge`) so subsequent `render_forge_gui_v2` calls emit no UI primitives.
 pub fn close_ember_forge_screen(mut screen: EmberForgeScreen) {
-    let _: bool = ehk_return_carried_to_session(mut screen.session, screen.carried_source_slot, false)
+    ehk_reconcile_session_returns(screen.session, mut screen.session_returns)
+    let _: bool = ehk_return_carried_to_session(
+        mut screen.session,
+        mut screen.session_returns,
+        screen.carried_source_slot,
+        false,
+    )
     if storage.SlotStack.is_empty(screen.session.carried) {
         screen.carried_source_slot = -1i32
     }
     screen.open = false
 }
 
-priv fn ehk_close_forge_screen_with_forge(mut screen: EmberForgeScreen, mut forge: EmberForge) {
-    if ehk_return_carried_to_session(mut screen.session, screen.carried_source_slot, true) {
-        sync_session_to_forge(screen.session, mut forge)
+priv fn ehk_close_forge_screen_with_forge(mut screen: EmberForgeScreen, mut forge: EmberForge, allow_input: bool) {
+    ehk_reconcile_session_returns(screen.session, mut screen.session_returns)
+    let can_sync_in: bool = allow_input && ehk_session_is_forge_layout(screen.session)
+    if can_sync_in && !storage.SlotStack.is_empty(screen.session.carried) {
+        sync_forge_to_session(forge, mut screen.session)
+    }
+    if ehk_return_carried_to_session(
+        mut screen.session,
+        mut screen.session_returns,
+        screen.carried_source_slot,
+        can_sync_in,
+    ) {
+        ehk_sync_session_input_to_forge(screen.session, mut forge)
     }
     if storage.SlotStack.is_empty(screen.session.carried) {
         screen.carried_source_slot = -1i32
@@ -2052,15 +2646,15 @@ priv fn ehk_close_forge_screen_with_forge(mut screen: EmberForgeScreen, mut forg
     screen.open = false
 }
 
-/// Advances fuel combustion by one tick for `screen`, igniting one item from
-/// `FORGE_GUI_SLOT_FUEL` when `fuel_burn == 0`, an input stack is waiting, and
-/// `forge` has room for `FORGE_ENERGY_PER_TICK`. Feeds `FORGE_ENERGY_PER_TICK`
-/// into `forge` while burning and returns `true` when burning.
+/// Advances fuel combustion by one tick for `screen`, igniting one eligible fuel item
+/// (`minecraft:coal` with `meta_id == 0`) from `FORGE_GUI_SLOT_FUEL` when `fuel_burn == 0`,
+/// an input stack is waiting, and `forge` has room for `FORGE_ENERGY_PER_TICK`. Feeds
+/// `FORGE_ENERGY_PER_TICK` into `forge` while burning and returns `true` when burning.
 pub fn consume_forge_fuel_tick(mut screen: EmberForgeScreen, mut forge: EmberForge) -> bool {
     if screen.fuel_burn == 0u32 {
         let fuel: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL)
         let input: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INPUT)
-        if !storage.SlotStack.is_empty(fuel)
+        if ehk_is_forge_fuel(fuel)
             && !storage.SlotStack.is_empty(input)
             && EmberForge.energy_stored(forge) + FORGE_ENERGY_PER_TICK <= FORGE_ENERGY_CAP
         {
@@ -2215,6 +2809,15 @@ pub fn render_forge_gui_v2(
 
     if hit_slot >= 0i32 {
         if map_forge_slot_action(hit_act) is .Some((st_act, param)) {
+            let track_returns: bool = screen.session_returns.len() > 0u64
+            let before_inv: [storage.SlotStack; 36] = [storage.SlotStack.empty(); 36]
+            if track_returns {
+                let bi: u64 = 0u64
+                while bi < 36u64 {
+                    before_inv[bi] = storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INV_START + bi.to_u16())
+                    bi += 1u64
+                }
+            }
             let prev_carried: storage.SlotStack = screen.session.carried
             let rev: u32 = screen.session.screen_rev
             let res: storage.ClickResult = storage.apply_click(
@@ -2238,6 +2841,9 @@ pub fn render_forge_gui_v2(
                 screen.carried_source_slot = hit_slot
             }
             if res.changed {
+                if track_returns {
+                    ehk_reconcile_session_returns_after_click(screen.session, mut screen.session_returns, before_inv)
+                }
                 sync_session_to_forge(screen.session, mut forge)
             }
         }
@@ -2781,12 +3387,22 @@ priv fn ehk_try_close_host_forge_screen(mut box_val: EmberLiveBox) needs { marro
     box_val.pending_host_close_screen = !marrow.WorldWrite.close_screen() && ehk_host_owns_forge_screen()
 }
 
+priv fn ehk_session_matches_forge(session: storage.ContainerSession, live: EmberLiveState) -> bool {
+    live.forge_placed
+        && ehk_session_is_forge_layout(session)
+        && session.dim == live.forge_dim
+        && session.bx == live.forge_x
+        && session.by == live.forge_y
+        && session.bz == live.forge_z
+}
+
 priv fn ehk_poll_escape_close(mut box_val: EmberLiveBox) -> bool needs { marrow.Input } {
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
     let esc_tapped: bool = esc_down && !box_val.prev_esc
     box_val.prev_esc = esc_down
     if esc_tapped && box_val.state.screen.open {
-        ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge)
+        let allow_in: bool = ehk_session_matches_forge(box_val.state.screen.session, box_val.state)
+        ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge, allow_in)
         box_val.pending_host_close_screen = true
         return true
     }
@@ -3263,6 +3879,7 @@ pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite, marrow
 /// `PortBus` endpoints and uploaded `GpuV2.mesh_upload_v32` handles, then drops the
 /// resident `std.hot` box and clears `marrow.Core.state_handle_set(0)`.
 pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldWrite } {
+    let keep_box: bool = false
     match ehk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
             let box_val: EmberLiveBox = move slot
@@ -3285,13 +3902,21 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldWrite } {
                 box_val.state.pedestal_mesh_id = 0u32
             }
             ehk_release_scene_mesh(mut box_val)
-            ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge)
+            keep_box = persisted && !ehk_flush_screen_items_on_shutdown(mut box_val.state.screen)
+            if keep_box {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "ember: shutdown retained undropped forge items because drop_item was rejected",
+                )
+            }
             ehk_release_live_box(handle, persisted, move box_val)
         }
         .Busy => return,
         .Missing => {},
     }
-    reset_live_state()
+    if !keep_box {
+        reset_live_state()
+    }
 }
 
 priv fn ehk_register_forge_at(mut box_val: EmberLiveBox, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldWrite } {
@@ -3403,7 +4028,10 @@ pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
                 let _: u64 = ember_forge_unregister_ports(ev.dim, ev.x, ev.y, ev.z)
                 box_val.forge_ports_mask = 0u8
                 box_val.state.forge_placed = false
-                ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge)
+                ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge, false)
+                if box_val.state.screen.pending_returns.len() > 0u64 {
+                    let _: u32 = ehk_flush_pending_drops(mut box_val.state.screen, false)
+                }
                 box_val.state.blocks_broken += 1u64
                 box_val.state.last_event_hook = ev.hook_id
                 box_val.state.last_player_id = ev.player_id
@@ -3444,6 +4072,9 @@ priv fn ehk_interact_box(
         && box_val.state.forge_y == ev.y
         && box_val.state.forge_z == ev.z
     if forge_match || is_forge {
+        if box_val.state.screen.pending_returns.len() > 0u64 {
+            let _: u32 = ehk_flush_pending_drops(mut box_val.state.screen, false)
+        }
         if !forge_match
             && box_val.state.forge_placed
             && ehk_forge_ports_have_buffered(
@@ -3479,7 +4110,14 @@ priv fn ehk_interact_box(
                 && box_val.state.screen.session.bx == ev.x
                 && box_val.state.screen.session.by == ev.y
                 && box_val.state.screen.session.bz == ev.z
-            ehk_reclaim_carried_before_replace(mut box_val.state.screen, mut box_val.state.forge, prev_same_forge)
+            if prev_same_forge {
+                ehk_reclaim_carried_into_machine(mut box_val.state.screen, mut box_val.state.forge)
+            }
+            if !ehk_finalize_replace_session_items(mut box_val.state.screen, ev.player_id.to_u64()) {
+                box_val.state.screen.open = false
+                ehk_try_close_host_forge_screen(mut box_val)
+                return false
+            }
         }
         ehk_finish_open_forge_screen(
             mut box_val.state.screen,
@@ -4070,6 +4708,9 @@ pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.
             defer ehk_release_live_box(handle, persisted, move box_val)
             server_tick_v2(mut box_val.state.state)
             ehk_apply_forge_smelt_ticks(mut box_val.state)
+            if box_val.state.screen.pending_returns.len() > 0u64 {
+                let _: u32 = ehk_flush_pending_drops(mut box_val.state.screen, false)
+            }
             if box_val.state.forge_placed {
                 let (_, _, _): (i64, i64, i64) = ember_forge_sync_ports(
                     box_val.state.forge_dim,
