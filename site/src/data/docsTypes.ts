@@ -46,7 +46,7 @@ export interface DocStep {
 
 export interface DemoPane {
   label: string;
-  /** Real media URL (for example `/media/docs/first-weapon-crimson.mp4`). */
+  /** Real media URL (for example `/media/docs/first-weapon-crimson.webm`). */
   src?: string;
   /** Optional convenience aliases mapped cleanly to `src`. */
   videoSrc?: string;

@@ -3,7 +3,6 @@ import { AGENT_UI_TREE_NODES, SHOWCASE_DIFF_RECEIPT, type AgentUiTreeNode } from
 import { highlightCode } from "../lib/highlight";
 import { CopyButton } from "./Primitives";
 import { SplitCompare, type SplitMedia } from "./SplitCompare";
-import { StatusTag } from "./StatusTag";
 
 type AgentMode = "tree" | "diff";
 
@@ -105,9 +104,9 @@ export function AgentTreeBeat() {
 
         <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           {isTree ? (
-            <StatusTag tone="ok">7 MCP tools · {AGENT_UI_TREE_NODES.length} nodes</StatusTag>
+            <span className="stage-meta-quiet">7 MCP tools · {AGENT_UI_TREE_NODES.length} nodes</span>
           ) : (
-            <StatusTag tone="measured">MAE {SHOWCASE_DIFF_RECEIPT.maePct.toFixed(5)}%</StatusTag>
+            <span className="stage-meta-quiet">MAE {SHOWCASE_DIFF_RECEIPT.maePct.toFixed(5)}%</span>
           )}
         </div>
       </div>

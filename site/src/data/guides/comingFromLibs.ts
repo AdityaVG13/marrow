@@ -27,7 +27,7 @@ export const COMING_FROM_LIBS: DocPage[] = [
         type: "callout",
         tone: "status",
         title: "What ships today vs. actively finishing",
-        text: "**Recommended long-term API:** build on `layout` (including `packages/engine/layout/constraint.blood` with `Constraint`, `solve_constraint`, `FlexSpec`, `GridSpec`, `ScrollState`, `DraggablePanel`, and `PagedState`), `ui` (`Drawable`, `DragPayload`, `ghost_drop_target`, `emit_debug_bounds_overlay`, `draw_sprite_subrect`, `draw_nine_slice`, `draw_tiled_rect`, `item_slot`, `begin_tooltip`, single instanced draw call over `40 B` `UiInstance` records, `5` Z-layers, `uClips[32]` scissor table, and automatic `UiNode` tree), and `kits/vanilla` (`kit_vanilla`) over `needs { marrow.Ui }`. Typed sync (`net.SyncSchema`, `SyncState`, `SyncBool`, `SyncI64`, `SyncF32`, `SyncStr`, `SyncStack`, `SyncAccess.ServerOnly` / `ClientWritable`), JSON theme inheritance (`theme.ThemeRegistry`), container routing (`storage.SlotGroupRule`, `apply_container_click`), and `expr` are all implemented in Blood with unit tests. Note: `packages/engine/mui` is being consolidated into `layout` and `kits/vanilla`, so target `layout` + `kit_vanilla` on `needs { marrow.Ui }` for new mods. **Actively finishing:** compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse`, full live `marrow.World` host mirroring, and live `/marrow reload themes` wiring.",
+        text: "**Recommended long-term API:** build on `layout` (including `packages/engine/layout/constraint.blood` with `Constraint`, `solve_constraint`, `FlexSpec`, `GridSpec`, `ScrollState`, `DraggablePanel`, and `PagedState`), `ui` (`Drawable`, `DragPayload`, `ghost_drop_target`, `emit_debug_bounds_overlay`, `draw_sprite_subrect`, `draw_nine_slice`, `draw_tiled_rect`, `item_slot`, `begin_tooltip`, single instanced draw call over `40 B` `UiInstance` records, `5` Z-layers, `uClips[32]` scissor table, and automatic `UiNode` tree), and `kits/vanilla` (`kit_vanilla`) over `needs { marrow.UiV2 }` (part of the **11-service capability-split mod SDK v2**). Typed sync (`net.SyncSchema`, `SyncState`, `SyncBool`, `SyncI64`, `SyncF32`, `SyncStr`, `SyncStack`, `SyncAccess.ServerOnly` / `ClientWritable`), JSON theme inheritance (`theme.ThemeRegistry`), container routing (`storage.SlotGroupRule`, `apply_container_click`), `expr`, and `marrow fuse --compile` (with `marrow sdk install` for out-of-tree `.bmod` builds) all work today. The former temporary `mui` package has been consolidated into `layout` and `kits/vanilla`. **Actively finishing:** full live `marrow.World` host mirroring and live `/marrow reload themes` wiring.",
       },
       { type: "h2", id: "mui-map", text: "1. Concept and API map" },
       {
@@ -36,7 +36,7 @@ export const COMING_FROM_LIBS: DocPage[] = [
         rows: [
           [
             "ModularPanel / SecondaryPanel",
-            "`kit_vanilla.container_panel`, `marrow.Ui.panel`, `layout.DraggablePanel`, `layout.PagedState`",
+            "`kit_vanilla.container_panel`, `layout.DraggablePanel`, `layout.PagedState` (over `marrow.UiV2`)",
             "No mutable `CLOSED`/`WAIT_DISPOSING`/`DISPOSED` enum or `dispose()` double-free. Panels snap to the integer pixel grid.",
           ],
           [
@@ -56,7 +56,7 @@ export const COMING_FROM_LIBS: DocPage[] = [
           ],
           [
             "ScrollData",
-            "`layout.ScrollState`, `kit_vanilla.mc_scrollbar`, `layout.Spring`, `marrow.Ui.push_clip`",
+            "`layout.ScrollState`, `kit_vanilla.mc_scrollbar`, `layout.Spring`, `marrow.UiV2.push_clip`",
             "Clipping uses a `uClips[32]` shader table instead of clearing `GL_STENCIL_BUFFER_BIT`.",
           ],
           [
@@ -81,7 +81,7 @@ export const COMING_FROM_LIBS: DocPage[] = [
           ],
           [
             "RecipeViewerGhostIngredientSlot",
-            "`marrow.Ui.hovered_ingredient()`, `ui.register_exclusion`, `ui.DragPayload`, `ui.ghost_drop_target`",
+            "`marrow.UiV2.hovered_ingredient()`, `ui.register_exclusion`, `ui.DragPayload`, `ui.ghost_drop_target`",
             "Panels register exclusion rects so JEI carves around them. `ghost_drop_target` inspects `DragPayload` without mutating real inventory.",
           ],
           [
@@ -283,9 +283,9 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
         items: [
           "**One instanced draw call:** Every 9-slice panel, glyph, item icon, tiled fluid, and tooltip packs into `40 B` `UiInstance` records sorted across `5` Z-layers. `uClips[32]` replaces `GL_STENCIL_BUFFER_BIT` clears.",
           "**Zero CRTP or GC churn:** No `IWidget` -> `AbstractWidget` -> `Widget<W extends Widget<W>>` chain, no unchecked `getThis()` casts, and no `ArrayList` or `PacketBuffer` allocation per frame or update.",
-          "**Zero Mixins or ASM:** Marrow attaches directly on vanilla `1.21.1` and `26.1.2` (vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress). The same Blood UI code runs across every version.",
+          "**Zero Mixins or ASM:** Marrow attaches directly on vanilla `1.21.1` and `26.1.2`, and `1.7.10` is wired into unified `host-core` with standalone live capture verified (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge; full mod parity continues expanding). The same Blood UI code runs across every version.",
           "**Native Minecraft look:** Keep `GL_NEAREST` pixel snapping, stepped 9-slice bevels, recessed inset wells, and hard `1px` drop shadows. Reserve rounded web cards for `marrowmc.com`, not inside the game.",
-          "**Built-in automation:** `UiNode` emission powers `GET /tree`, `POST /act`, `marrow drive`, `marrow mcp`, and fast `< 10 ms` in-memory `SimHost` tests via `marrow test`.",
+          "**Built-in automation:** `UiNode` emission powers `GET /tree`, `POST /act`, `marrow drive`, `marrow mcp`, and fast `< 10 ms` in-memory `SimHostV2` tests via `marrow test`.",
         ],
       },
       { type: "h2", id: "mui-steps", text: "6. Migration steps" },
@@ -305,7 +305,7 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
             text: "Define typed fields with `net.SyncSchema` and `net.SyncState` (default `SyncAccess.ServerOnly`, opting into `SyncAccess.ClientWritable` per field), encode deltas with `net.encode_s2c_delta`, and validate client clicks with `net.ScreenTable` (`bump_revision` + `validate_click`).",
           },
           {
-            title: "Verify with SimHost and marrow drive",
+            title: "Verify with SimHostV2 and marrow drive",
             text: "Assert `UiNode` IDs and bounds in `marrow test`, then capture a real frame headlessly with `marrow drive shot` instead of squinting at debug overlays.",
           },
         ],
@@ -345,7 +345,7 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
           ],
           [
             "GeoModel (*.geo.json)",
-            "Packed `32 B` `gpu.MeshVertex` + `gpu.MeshRenderer.upload_mesh` (or `marrow.Gpu.mesh_register`)",
+            "Packed `32 B` `gpu.MeshVertex` + `gpu.MeshRenderer.upload_mesh` (or `marrow.GpuV2.mesh_register`)",
             "Oct-encoded normals/tangents (`[i16; 4]`), normalized UVs (`[u16; 2]`), `4` bone joints (`[u8; 4]`), and `4` weights (`[u8; 4]`).",
           ],
           [
@@ -597,7 +597,7 @@ pub fn draw_relic_batch(
           ],
           [
             "IGuiContainerHandler (exclusion areas)",
-            "`marrow.Ui.r#region(id, r, true)` + `layout.ExclusionSet`",
+            "`marrow.UiV2.r#region(id, r, true)` + `layout.ExclusionSet`",
             "Zero-alloc fixed set of `64` rects. `layout.carve_right_panel` and `carve_left_panel` resize JEI around your open screen.",
           ],
           [
@@ -680,7 +680,7 @@ pub fn build_recipes(ore: u64, blade: u64, dust: u64) -> craft.RecipeIndex {
       { type: "h2", id: "jei-exclusions", text: "3. GUI exclusion areas" },
       {
         type: "p",
-        text: "Call `marrow.Ui.r#region(id, r, true)` for any screen or side tab you want JEI to avoid (`r#region` uses a raw identifier because `region` is a keyword in Blood). `kit_vanilla.container_panel` calls `ui.register_exclusion` for you automatically.",
+        text: "Call `marrow.UiV2.r#region(id, r, true)` for any screen or side tab you want JEI to avoid (`r#region` uses a raw identifier because `region` is a keyword in Blood). `kit_vanilla.container_panel` calls `ui.register_exclusion` for you automatically.",
       },
       {
         kind: "code-compare",
@@ -702,9 +702,9 @@ pub fn build_recipes(ore: u64, blade: u64, dust: u64) -> craft.RecipeIndex {
           code: `namespace my_mod
 
 /// Registers a side-tab strip so JEI carves its ingredient list around it.
-pub fn mark_side_tabs(left: f32, top: f32) needs { marrow.Ui } {
+pub fn mark_side_tabs(left: f32, top: f32) needs { marrow.UiV2 } {
     let tab_strip: marrow.Rect = marrow.rect(left + 176.0f32, top + 8.0f32, 28.0f32, 84.0f32)
-    marrow.Ui.r#region("crusher.side_tabs", tab_strip, true)
+    marrow.UiV2.r#region("crusher.side_tabs", tab_strip, true)
 }`,
         },
       },
@@ -797,7 +797,7 @@ pub fn search_and_save_profile(
           },
           {
             title: "Tag custom UI panels with r#region",
-            text: "Pass `exclude_hud: true` to `marrow.Ui.r#region` for extra side bars or popups. `kit_vanilla.container_panel` already registers itself.",
+            text: "Pass `exclude_hud: true` to `marrow.UiV2.r#region` for extra side bars or popups. `kit_vanilla.container_panel` already registers itself.",
           },
           {
             title: "Reuse plan_and_apply_recipe_transfer",
@@ -830,13 +830,13 @@ pub fn search_and_save_profile(
       },
       {
         type: "p",
-        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, with a clean-room OptiFine/Iris `.zip` GLSL compiler in active build).",
+        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, paired with `packages/core/glsl` which compiles `416/416` real OptiFine/Iris `.zip` stages to GLSL `330`/`410` Core with `0` truncated MRT passes on `BSL_v10.1.1` and `Complementary Reimagined/Unbound`; live multi-pass OpenGL execution hookup is in active build).",
       },
       {
         type: "callout",
         tone: "status",
         title: "Honest current status",
-        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** ships `30` built-in native grading presets today (plus `Off`); its clean-room OptiFine/Iris `.zip` GLSL compiler is in active build. Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
+        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** ships `30` built-in native grading presets today (plus `Off`); `packages/core/glsl` already compiles `416/416` real `.zip` stages to GLSL `330`/`410` Core (`0` truncated MRT passes on `BSL_v10.1.1` and `Complementary Reimagined/Unbound`), while live multi-pass OpenGL execution hookup is in active build. Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
       },
       { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
       {
@@ -902,7 +902,7 @@ pub fn search_and_save_profile(
       { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
       {
         type: "p",
-        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. A clean-room OptiFine/Iris `.zip` GLSL compiler is in active build.",
+        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. `packages/core/glsl` already compiles `416/416` real OptiFine/Iris `.zip` stages to GLSL `330`/`410` Core (`0` truncated MRT passes on `BSL_v10.1.1` and `Complementary Reimagined/Unbound`); live multi-pass OpenGL execution hookup is in active build.",
       },
       {
         type: "table",
@@ -926,7 +926,7 @@ pub fn search_and_save_profile(
           [
             "Custom external shaderpacks",
             "Loads arbitrary OptiFine/Iris `.zip` packs with custom `.fsh`/`.vsh` programs.",
-            "Ships `30` built-in native grading presets (`PackParams`) over the shared pass graph today; a clean-room OptiFine/Iris `.zip` GLSL compiler is in active build.",
+            "Ships `30` built-in native grading presets (`PackParams`) today; `packages/core/glsl` compiles `416/416` real `.zip` stages to GLSL `330`/`410` Core (`0` truncated MRT passes), with live multi-pass OpenGL execution hookup in active build.",
           ],
         ],
       },
@@ -1034,7 +1034,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
           },
           {
             title: "Keep third-party shader expectations clear",
-            text: "Bloodstream ships `30` built-in native grading presets (plus `Off`) today. If your pack relies on external OptiFine/Iris `.zip` files with bespoke `.fsh`/`.vsh` shaders, the clean-room OptiFine/Iris `.zip` GLSL compiler is in active build.",
+            text: "Bloodstream ships `30` built-in native grading presets (plus `Off`) today. If your pack relies on external OptiFine/Iris `.zip` files with bespoke `.fsh`/`.vsh` shaders, `packages/core/glsl` compiles them to GLSL `330`/`410` Core today, while live multi-pass OpenGL execution hookup is still in active build.",
           },
         ],
       },
@@ -1093,13 +1093,13 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
           ],
           [
             "ConfigBuilder / Mod Menu",
-            "`kit_studio` (`drawer`, `checkbox`, `bevel_button`, `search_field`) or `kit_vanilla` + `marrow.Ui`",
+            "`kit_studio` (`drawer`, `checkbox`, `bevel_button`, `search_field`) or `kit_vanilla` + `marrow.UiV2`",
             "Pixel-native settings panels in the same UI stack as the rest of your mod. No extra Mod Menu shim.",
           ],
           [
             "Host runtime lookup",
-            "`marrow.Host.cfg`, `set_cfg`, `marrow.cfg_bool`, `marrow.cfg_f32`",
-            "Read and store string or typed config values directly against the host runtime.",
+            "`marrow.Save.cfg_get`, `marrow.Save.cfg_set` (SDK v2)",
+            "Read and store string config values directly through `marrow.Save` without requesting `.Fs` (parse typed values via `content.CfgStore` or `bcfg`).",
           ],
           [
             "Live edit / reload",

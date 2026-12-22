@@ -4,7 +4,7 @@ const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood packages, `SimHostV2` tests, `marrow fuse --compile` (single mod or parent mods folder, out-of-tree via `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), and standalone `1.21.1` / `26.1.2` host bridge work today. Full live `marrow.World` host mirroring continues expanding.",
+  text: "The Blood packages, `SimHostV2` tests, `marrow fuse --compile` (single mod or parent mods folder, out-of-tree via `marrow sdk install` / `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), and standalone `1.21.1` / `26.1.2` host bridge work today. Full live `marrow.World` host mirroring continues expanding. Across the docs, **22/60** media files were recaptured live on standalone `26.1.2` (`Mojangles`), while **38/60** await remaining live runtime primitives.",
 };
 
 export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
@@ -640,12 +640,12 @@ pub fn EmberSettings.new() -> EmberSettings {
 }
 
 /// Reloads \`.bcfg\` settings and keybinds from host storage at runtime.
-pub fn reload_settings(mut cfg: EmberSettings) needs { marrow.Host } {
-    let raw_cfg: str = marrow.Host.cfg(EMBER_CFG_KEY, "")
+pub fn reload_settings(mut cfg: EmberSettings) needs { marrow.Save } {
+    let raw_cfg: str = marrow.Save.cfg_get(EMBER_CFG_KEY, "")
     if raw_cfg.len() > 0u64 {
         let _: u32 = content.decode_bcfg(mut cfg.store, cfg.schema, raw_cfg)
     }
-    let raw_keys: str = marrow.Host.cfg(EMBER_KEYS_KEY, "")
+    let raw_keys: str = marrow.Save.cfg_get(EMBER_KEYS_KEY, "")
     if raw_keys.len() > 0u64 {
         let _: u32 = input.decode_bcfg(mut cfg.keys, raw_keys)
     }

@@ -16,7 +16,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
       { type: "h2", id: "host", text: "Unified multi-release host-core" },
       {
         type: "p",
-        text: "Marrow attaches straight to unmodified vanilla Minecraft with zero other mod loaders and zero legacy fallback shims. The unified `host-core` agent (`host/src/build-core.ps1` and `.sh`) packages `marrow-bridge-core.jar` (`--release 8`, `java.base` only) and `marrow-agent-core.jar` (`Multi-Release: true`) with a `--release 8` base and a `META-INF/versions/25` FFM overlay backed by `Arena.global()`. All host-core sources compile with `-Werror` and no artificial LOC cap. On startup, `HostCoreRuntime` checks the deterministic XXH64 ABI schema hash `0xDDF946659267068C` (`HostAbi.ABI_SCHEMA_HASH`, `QUERY_ABI_SCHEMA_HASH = 13`) against the native library. All 8 `host-core` suites (`4,153+` checks) pass on JDK 25 (default FFM plus forced `-Dmarrow.backend=jni` checks) and JRE 8, and ARM64 Apple Silicon builds are verified (`14/14` JNI and `10/10` `marrow_*` exports). Compiled Blood mods never name a Minecraft class directly.",
+        text: "Marrow attaches straight to unmodified vanilla Minecraft with zero other mod loaders and zero legacy fallback shims. The unified `host-core` agent (`host/src/build-core.ps1` and `.sh`) packages `marrow-bridge-core.jar` (`--release 8`, `java.base` only) and `marrow-agent-core.jar` (`Multi-Release: true`) with a `--release 8` base and a `META-INF/versions/25` FFM overlay backed by `Arena.global()`. All host-core sources compile with `-Werror` and no artificial LOC cap. On startup, `HostCoreRuntime` checks the deterministic XXH64 ABI schema hash `0xDDF946659267068C` (`HostAbi.ABI_SCHEMA_HASH`, `QUERY_ABI_SCHEMA_HASH = 13`) against the native library. All **16/16** `host-core` suites pass across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`) on JDK 25 (default FFM plus forced `-Dmarrow.backend=jni` checks) and JRE 8, `CrossLangWireTest` passes **342/342** byte-exact checks across FFM and JNI, and ARM64 Apple Silicon builds are verified (`14/14` JNI and `10/10` `marrow_*` exports). Compiled Blood mods never name a Minecraft class directly.",
       },
       {
         type: "table",
@@ -24,7 +24,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
         rows: [
           ["MC 26.1.2 (Java 25)", "Verified standalone vanilla client bridge (`META-INF/versions/25` FFM overlay, zero fallbacks)."],
           ["MC 1.21.1 (Java 25)", "Verified standalone vanilla client bridge (Java 25 + official LWJGL 3.4.1)."],
-          ["MC 1.7.10 (Java 8)", "Standalone live capture verified (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge) on the `--release 8` JNI base; full mod parity continues expanding."],
+          ["MC 1.7.10 (Java 8)", "Wired into unified `host-core` on the `--release 8` JNI base; standalone live capture verified (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge); full mod parity continues expanding."],
           ["ARM64 Apple Silicon", "Verified macOS `arm64` `libmarrow.dylib` exports (`14/14` JNI + `10/10` `marrow_*`) and GL 4.1 Core `strip_layout_binding` shader path."],
           ["Dedicated Server", "Headless tick, player lifecycle, and binary mod messaging channel."],
         ],
@@ -43,13 +43,13 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
           ["2", "`SECT_HOOK_TABLES`", "64-slot lifecycle and frame dispatch tables."],
           ["3", "`SECT_CAP_BITMAP`", "Resolved deny-by-default capability masks."],
           ["4", "`SECT_ASSET_VFS`", "Sorted `xxh64` asset index (`12.26 ns` lookup)."],
-          ["5", "`SECT_BIN_TABLES`", "Subtables indexed by FourCC: `MMAP` (`MVMAP` v1 symbol table) and `BWIN`/`BMAC`/`BLNX` plus `BMOD` alias."],
+          ["5", "`SECT_BIN_TABLES`", "Subtables indexed by FourCC: `MMAP` (`MVMAP` v1 symbol table, **1,905** `javap`-verified entries: `478` `1.7.10` + `715` `1.21.1` + `712` `26.1.2`) and `BWIN`/`BMAC`/`BLNX` plus `BMOD` alias."],
           ["6", "`SECT_CLASS_PATCHES`", "Declarative `MCPT1` AOT bytecode patch table (`marrow/mcpt1`, `15` built-in Vessel targets)."],
           ["7", "`SECT_TEX_ATLAS`", "Packed texture atlas pages and UV coordinates."],
           ["8", "`SECT_SHADER_CACHE`", "Pre-validated shader program cache."],
           ["9", "`SECT_DATA_ARENA`", "Shared UTF-8 strings and packed raw payloads."],
           ["10", "`SECT_CONTENT_DEFS`", "`MCNT` 16 fixed-stride registry tables plus `MTAG` CSR tags, trailing `MSH2` multi-box shapes, and `MBSP` `TBL_STATE_PROP` index pool."],
-          ["11", "`SECT_RECIPE_GRAPH`", "`MRCP` v2 (`MRC2`) compiled recipe graph with reverse-CSR lookup."],
+          ["11", "`SECT_RECIPE_GRAPH`", "`MRCP` v2 (`MRC2`) compiled recipe graph with reverse-CSR lookup (**2,805/2,805** real vanilla `1.21.1` + `26.1.2` recipes compiled, `0` dropped)."],
           ["12", "`SECT_MODELS_PACK`", "`MMDL` v1 compact blockstate and model descriptors."],
           ["13", "`SECT_LOCALIZATION`", "`MLOC` v2 hash-indexed multi-locale strings."],
           ["14", "`SECT_ENTITIES_COMBAT`", "Entity stats, loot, and combat tables."],
@@ -82,8 +82,10 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
       {
         type: "list",
         items: [
-          "All **84** workspace packages (**375** edges, **0** cycles, **0** upward deps at `9df8320`) obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies. See [Multi-tier packages](/docs/multi-tier-packages).",
+          "All **84** workspace packages (**398** edges, **0** cycles, **0** upward deps, **0** refused tests, **0** Blood strict-wiring violations at `66e2d33`) obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies. See [Multi-tier packages](/docs/multi-tier-packages).",
           "Custom machines, cables, and chests use `BLK_TICKLESS`, so zero Java `BlockEntity` objects tick on the JVM heap. Simulation runs in flat SoA and CSR arrays inside Blood. See [Vessel & AOT patching](/docs/vessel-and-aot-patching) for the `15` `MCPT1` AOT bytecode targets.",
+          "The **11-service capability-split mod SDK v2** (`Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`) is paired with **31 CLI commands** (including `marrow sdk install`, `marrow parity`, `marrow snapshot`, `marrow audit-mods`, and `marrow gen-200-mods`).",
+          "Verified engine and asset receipts (`66e2d33`): **98** `GlDispatch` GL 3.3/4.1 Core ops (`packages/engine/gl_api`), **0** truncated MRT passes on `BSL_v10.1.1` and `Complementary Reimagined/Unbound`, **1,905** `javap`-verified `MVMAP` entries (`478` `1.7.10` + `715` `1.21.1` + `712` `26.1.2`), **2,805/2,805** real vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped), and **17/17** real font JSONs plus **8,279/8,279** real `.ogg`s.",
           "On Windows x64, a 10,000-node flat-array tick ran in **35.56 µs** (`0 B` allocated, 7,500 edges, **5.10x** faster than OpenJDK 25 `HashMap<Long, BlockEntity>` at **181.44 µs** / `180.0 KB/tick`, and **2.25x** faster than cached direct-ref OOP at **80.03 µs**), all with the same 7,500-edge topology and bit-exact checksum `62670352`.",
         ],
       },

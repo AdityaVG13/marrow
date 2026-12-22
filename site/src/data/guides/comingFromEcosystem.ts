@@ -25,13 +25,13 @@ export const COMING_FROM_ECOSYSTEM: DocPage[] = [
       },
       {
         type: "p",
-        text: "In Marrow, you write **one** Blood implementation targeting `1.21.1` and `26.1.2` (vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress). Extra accessory slots live in a flat `storage.MirrorSlot` slice indexed right after the 41 vanilla player slots in `storage.PlayerInvMirror`. Shift-click routing is a plain `storage.SlotGroupRule` slice, passive stats live in `combat.AttributeMap` and `combat.EffectMap`, and saves serialize into a single authenticated `save.WorldSaveEnvelope`.",
+        text: "In Marrow, you write **one** Blood implementation targeting `1.7.10`, `1.21.1`, and `26.1.2` (`1.7.10` is wired into unified `host-core` with standalone live capture verified at `10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge; full mod parity continues expanding). Extra accessory slots live in a flat `storage.MirrorSlot` slice indexed right after the 41 vanilla player slots in `storage.PlayerInvMirror`. Shift-click routing is a plain `storage.SlotGroupRule` slice, passive stats live in `combat.AttributeMap` and `combat.EffectMap`, and saves serialize into a single authenticated `save.WorldSaveEnvelope`.",
       },
       {
         type: "callout",
         tone: "info",
         title: "One API across 1.7.10, 1.21.1, and 26.1.2",
-        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.21.1` and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer (vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress). Declare target versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`) and branch on `marrow.Host.mc_version()` (`10710`, `12101`, or `260102`). Note: compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` and full live `marrow.World` host mirroring are actively finishing.",
+        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.7.10`, `1.21.1`, and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer (`1.7.10` standalone live capture verified `10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge; full mod parity continues expanding). Declare target versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`) and branch on `marrow.Core.mc_code()` (`10710`, `12101`, or `260102`) in the 11-service capability-split mod SDK v2. `marrow fuse --compile` embeds compiled `.bmod` payloads today (use `marrow sdk install` or `--sdk` / `MARROW_SDK` out-of-tree); full live `marrow.World` host mirroring continues expanding.",
       },
       { type: "h2", id: "curios-map", text: "At a glance" },
       {
@@ -75,7 +75,7 @@ export const COMING_FROM_ECOSYSTEM: DocPage[] = [
           ],
           [
             "Capability NBT + sync packets",
-            "`save.WorldSaveEnvelope` + `World.save_blob` + `Host.send_to`",
+            "`save.WorldSaveEnvelope` + `marrow.Save.save_blob` + `marrow.Net.send_player`",
             "Authenticated `data/marrow/<mod_id>.msav` with `.msav.tmp` and `.msav.bak` recovery.",
           ],
           [
@@ -335,7 +335,7 @@ pub fn sync_player_passives(
       { type: "h2", id: "curios-save", text: "4. Persistence with WorldSaveEnvelope" },
       {
         type: "p",
-        text: "Curios stores accessory stacks inside the player's NBT tree via an attachment or capability and leaves schema drift to `DataFixerUpper`. Marrow wraps your serialized accessory bytes in `save.WorldSaveEnvelope`, stored under `data/marrow/<mod_id>.msav` with atomic `.msav.tmp` writes and automatic `.msav.bak` fallback on corruption. Your mod calls `marrow.World.save_blob` and `marrow.World.load_blob` without requesting `.Fs`.",
+        text: "Curios stores accessory stacks inside the player's NBT tree via an attachment or capability and leaves schema drift to `DataFixerUpper`. Marrow wraps your serialized accessory bytes in `save.WorldSaveEnvelope`, stored under `data/marrow/<mod_id>.msav` with atomic `.msav.tmp` writes and automatic `.msav.bak` fallback on corruption. Your mod calls `marrow.Save.save_blob` and `marrow.Save.load_blob` without requesting `.Fs`.",
       },
       {
         kind: "code-compare",
@@ -373,7 +373,7 @@ pub const MAX_SAVE_BYTES: u64 = 1_048_576u64
 pub const BLOB_KEY_PRIMARY: u64 = 0x4348_524D_0000_0001u64
 
 /// Encodes accessory bytes inside an authenticated WorldSaveEnvelope.
-pub fn save_accessories(world_tick: u64, payload: [u8]) -> bool needs { marrow.World } fails { save.SaveError } {
+pub fn save_accessories(world_tick: u64, payload: [u8]) -> bool needs { marrow.Save } fails { save.SaveError } {
     let encoded: Vec<u8> = save.encode_world_save_envelope(
         MOD_ID,
         SAVE_SCHEMA_VERSION,
@@ -381,7 +381,7 @@ pub fn save_accessories(world_tick: u64, payload: [u8]) -> bool needs { marrow.W
         payload,
         true,
     )
-    marrow.World.save_blob(BLOB_KEY_PRIMARY, encoded)
+    marrow.Save.save_blob(BLOB_KEY_PRIMARY, encoded)
 }
 
 /// Decodes primary save bytes, falling back to backup bytes on corruption.
@@ -408,7 +408,7 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
           },
           {
             title: "Persist with WorldSaveEnvelope and track dirty players",
-            text: "Pair `save.DirtySaveTracker` with `save.encode_world_save_envelope` and `save.decode_world_save_with_fallback`, and broadcast visual changes with `marrow.Host.send_tracking`.",
+            text: "Pair `save.DirtySaveTracker` with `save.encode_world_save_envelope` and `save.decode_world_save_with_fallback`, and broadcast visual changes with `marrow.Net.send_tracking`.",
           },
         ],
       },
@@ -425,7 +425,7 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
     short: "Coming from Patchouli",
     readTime: "6 min",
     summary:
-      "Move from Patchouli book.json, entry JSON, and formatting macros to ui.draw_rich_text, layout.PagedState, layout.ScrollState, kit_vanilla.mc_tooltip, marrow.World multiblock checks, MLOC localization, and fast native reload via marrow dev.",
+      "Move from Patchouli book.json, entry JSON, and formatting macros to ui.draw_rich_text, layout.PagedState, layout.ScrollState, kit_vanilla.mc_tooltip, marrow.WorldRead multiblock checks, MLOC localization, and fast native reload via marrow dev.",
     blocks: [
       {
         type: "p",
@@ -437,7 +437,7 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
       },
       {
         type: "p",
-        text: "In Marrow, your guidebook is a normal pixel-native screen built from `ui.draw_rich_text`, `layout.PagedState`, `layout.ScrollState`, and `kit_vanilla.mc_tooltip`. Prose lives in standard `lang/en_us.json` compiled into `.clot` `MLOC` tables, multiblock validation runs against the **exact same** `marrow.World` + `graph.MultiblockSolver` code your machine uses, and `marrow docs` keeps your external API reference generated from `///` comments. Best of all, `marrow dev` reloads your edits quickly on save (fast native reload via `marrow dev`; live E2E timing benchmark in progress) instead of forcing a full client restart.",
+        text: "In Marrow, your guidebook is a normal pixel-native screen built from `ui.draw_rich_text`, `layout.PagedState`, `layout.ScrollState`, and `kit_vanilla.mc_tooltip`. Prose lives in standard `lang/en_us.json` compiled into `.clot` `MLOC` tables, multiblock validation runs against the **exact same** `marrow.WorldRead` + `graph.MultiblockSolver` code your machine uses, and `marrow docs` keeps your external API reference generated from `///` comments. Best of all, `marrow dev` reloads your edits quickly on save (fast native reload via `marrow dev`; live E2E timing benchmark in progress) instead of forcing a full client restart.",
       },
       {
         type: "callout",
@@ -482,13 +482,13 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
           ],
           [
             "multiblock pattern JSON (mapping + pattern)",
-            "`marrow.World` + `graph.MultiblockSolver`",
+            "`marrow.WorldRead` + `graph.MultiblockSolver`",
             "One validator drives both the live machine and the guide check.",
           ],
           [
             "Localized book copies + external wiki",
             "`.clot` `MLOC` (section 13) + `marrow docs --json`",
-            "Sorted binary locale table (`Data.localize`) plus extracted `///` docs.",
+            "Sorted binary locale table (`marrow.Assets.localize`) plus extracted `///` docs.",
           ],
           [
             "/reload or full client restart",
@@ -607,9 +607,9 @@ pub fn draw_guide_page(
     heading: str,
     body_rich: str,
     hover_kiln: bool,
-) needs { marrow.Host } {
+) needs { marrow.Input } {
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
-    let wheel_delta: f32 = marrow.Host.scroll()
+    let wheel_delta: f32 = marrow.Input.scroll_delta()
     if wheel_delta != 0.0f32 {
         layout.ScrollState.wheel(mut st.scroll, -wheel_delta)
     }
@@ -643,7 +643,7 @@ pub fn draw_guide_page(
       { type: "h2", id: "patchouli-multiblock", text: "3. Multiblock validation without duplicated JSON" },
       {
         type: "p",
-        text: "A Patchouli `multiblock` page stores an ASCII pattern array that only exists inside the book. When you change a machine's valid frame or valve rule in Java, the book quietly shows the wrong diagram until someone edits the JSON by hand. In Marrow, call the same `graph.MbSpec` and `graph.MultiblockSolver` backed by `marrow.World.get_block`. When a block is missing or misplaced, `graph.MbResult` returns the exact `err_code` and `(err_x, err_y, err_z)` coordinates to display right inside your guide or highlight in-world.",
+        text: "A Patchouli `multiblock` page stores an ASCII pattern array that only exists inside the book. When you change a machine's valid frame or valve rule in Java, the book quietly shows the wrong diagram until someone edits the JSON by hand. In Marrow, call the same `graph.MbSpec` and `graph.MultiblockSolver` backed by `marrow.WorldRead.get_block`. When a block is missing or misplaced, `graph.MbResult` returns the exact `err_code` and `(err_x, err_y, err_z)` coordinates to display right inside your guide or highlight in-world.",
       },
       {
         kind: "code-compare",
@@ -681,7 +681,7 @@ pub fn check_kiln_in_world(
     oz: i32,
     brick_id: u32,
     controller_id: u32,
-) -> graph.MbResult needs { marrow.World } {
+) -> graph.MbResult needs { marrow.WorldRead } {
     let roles: [u8; 27] = [graph.ROLE_EMPTY; 27]
     let ly: u32 = 0u32
     while ly < 3u32 {
@@ -689,7 +689,7 @@ pub fn check_kiln_in_world(
         while lz < 3u32 {
             let lx: u32 = 0u32
             while lx < 3u32 {
-                let state_id: u32 = marrow.World.get_block(
+                let state_id: u32 = marrow.WorldRead.get_block(
                     dim,
                     ox + lx.to_i32(),
                     oy + ly.to_i32(),
@@ -724,7 +724,7 @@ pub fn check_kiln_in_world(
       { type: "h2", id: "patchouli-l10n-reload", text: "4. MLOC localization, marrow docs, and live reload" },
       {
         type: "p",
-        text: "Use `text.parse_mc_lang_json` (for `en_us.json`) and `text.parse_mc_lang_17` (for `1.7.10` `en_US.lang`) with `pack.ClotBuilder` to compile translations into a deterministic, sorted binary `MLOC` table in `.clot` section 13 (today `marrow fuse` copies raw `assets/` into section 4; automated `MLOC` emission during `marrow fuse` is in progress). At runtime, read entries with `marrow.Data.localize(key_hash, mut out)` or inspect raw `MLOC` blobs with `text.locale_get` and `text.format_template`. For external API docs, run `marrow docs` to extract `///` comments straight into plain text or JSON. While editing your guide UI or copy, keep `marrow dev` running for fast native reload on save (live E2E timing benchmark in progress).",
+        text: "Use `text.parse_mc_lang_json` (for `en_us.json`) and `text.parse_mc_lang_17` (for `1.7.10` `en_US.lang`) with `pack.ClotBuilder` to compile translations into a deterministic, sorted binary `MLOC` table in `.clot` section 13 (today `marrow fuse` copies raw `assets/` into section 4; automated `MLOC` emission during `marrow fuse` is in progress). At runtime, read entries with `marrow.Assets.localize(key_hash, mut out)` or inspect raw `MLOC` blobs with `text.locale_get` and `text.format_template`. For external API docs, run `marrow docs` to extract `///` comments straight into plain text or JSON. While editing your guide UI or copy, keep `marrow dev` running for fast native reload on save (live E2E timing benchmark in progress).",
       },
       {
         type: "code",
@@ -751,7 +751,7 @@ marrow docs --root packages --symbol layout.PagedState`,
           },
           {
             title: "Delete duplicated multiblock JSON patterns",
-            text: "Share one `graph.MbSpec` and `graph.MultiblockSolver` between your machine and your guide, reading live blocks with `marrow.World.get_block`.",
+            text: "Share one `graph.MbSpec` and `graph.MultiblockSolver` between your machine and your guide, reading live blocks with `marrow.WorldRead.get_block`.",
           },
           {
             title: "Iterate live with marrow dev and generate web docs",
@@ -784,7 +784,7 @@ marrow docs --root packages --symbol layout.PagedState`,
       },
       {
         type: "p",
-        text: "Marrow replaces all of them with **one** 16-byte value type: `resource.ResourceStack` (an 8-byte `ResourceKey` plus an exact `i64` `amount`). Every mod simulates in the same integer base units, calls one `marrow.World.storage_transfer` entry point for any face, runs cable topology on flat `graph.CsrGraph` arrays, solves heat in integer milli-Kelvin (`thermo.HeatGrid`), and reserves multi-resource recipes atomically with `resource.StorageLedger.reserve_all`.",
+        text: "Marrow replaces all of them with **one** 16-byte value type: `resource.ResourceStack` (an 8-byte `ResourceKey` plus an exact `i64` `amount`). Every mod simulates in the same integer base units, calls one `marrow.WorldWrite.storage_transfer` entry point for any face, runs cable topology on flat `graph.CsrGraph` arrays, solves heat in integer milli-Kelvin (`thermo.HeatGrid`), and reserves multi-resource recipes atomically with `resource.StorageLedger.reserve_all`.",
       },
       { type: "h2", id: "tech-map", text: "At a glance" },
       {
@@ -890,15 +890,15 @@ if (fluid != null) {
           code: `namespace conduit
 
 /// Pushes 1,000 E (2,500 J display) and 1 bucket of water through the same API.
-pub fn push_utilities(dim: i32, x: i32, y: i32, z: i32) -> (i64, i64) needs { marrow.World } {
+pub fn push_utilities(dim: i32, x: i32, y: i32, z: i32) -> (i64, i64) needs { marrow.WorldWrite } {
     let energy_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Energy, 1u32, 0u32)
     let water_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Fluid, 1u32, 0u32)
 
     // Positive signed_delta inserts; negative extracts; last arg is simulate.
-    let e_res: marrow.TransferResult = marrow.World.storage_transfer(
+    let e_res: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
         dim, x, y, z, mesh.FACE_UP, energy_key, 1_000i64, false,
     )
-    let w_res: marrow.TransferResult = marrow.World.storage_transfer(
+    let w_res: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
         dim, x, y, z, mesh.FACE_UP, water_key, resource.FLUID_UNITS_PER_BUCKET, false,
     )
     (e_res.moved, w_res.moved)
@@ -1055,7 +1055,7 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
         steps: [
           {
             title: "Delete per-domain capability wrappers",
-            text: "Route items, fluids, chemicals, energy, and heat through `resource.ResourceStack` and `marrow.World.storage_transfer`.",
+            text: "Route items, fluids, chemicals, energy, and heat through `resource.ResourceStack` and `marrow.WorldWrite.storage_transfer`.",
           },
           {
             title: "Convert stored Joules and millibuckets to base units",
@@ -1137,11 +1137,11 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
           [
             "InventoryHolder + InventoryClickEvent",
             "`storage.PlayerInvMirror` + `apply_container_click`",
-            "Exact `doClick` solver emitting `InvDelta` (or native `World.open_screen` UI on `.Both`).",
+            "Exact `doClick` solver emitting `InvDelta` (or native `marrow.WorldWrite.open_screen` UI on `.Both`).",
           ],
           [
             "PersistentDataContainer (PDC)",
-            "`save.WorldSaveEnvelope` + `World.save_blob`",
+            "`save.WorldSaveEnvelope` + `marrow.Save.save_blob`",
             "Authenticated binary `data/marrow/<mod_id>.msav` with `.msav.bak` fallback; no `.Fs`.",
           ],
           [
@@ -1239,18 +1239,18 @@ pub struct WaystoneState {
 pub const REQUIRED_HOOKS: u64 = wire.HOOK_SERVER_TICK | wire.HOOK_BLOCK_INTERACT | wire.HOOK_COMMAND_EXEC
 
 /// Called on every server tick (20 Hz). Replaces BukkitScheduler.runTaskTimer.
-pub fn on_server_tick(mut st: WaystoneState) needs { marrow.Host } {
+pub fn on_server_tick(mut st: WaystoneState) needs { marrow.Core } {
     st.ticks += 1u64
     if st.ticks % 20u64 == 0u64 {
         // Runs once per second with zero scheduler allocations.
-        let _now: i64 = marrow.Host.world_time()
+        let _now: u64 = marrow.Core.tick()
     }
 }
 
 /// Called on HOOK_BLOCK_INTERACT with a compact 16-byte WorldEvent.
-pub fn on_block_interact(mut st: WaystoneState, _ev: marrow.WorldEvent) needs { marrow.Host } {
+pub fn on_block_interact(mut st: WaystoneState, _ev: marrow.WorldEvent) needs { marrow.Core } {
     st.interacts += 1u64
-    marrow.Host.log(marrow.LogLevel.Info, "Waystone clicked")
+    marrow.Core.log(marrow.LogLevel.Info, "Waystone clicked")
 }`,
         },
       },
@@ -1326,7 +1326,7 @@ pub fn dispatch_command(tree: cmd.CmdTree, input: str, perm_level: u8) -> cmd.Pa
       { type: "h2", id: "bukkit-menus", text: "4. Inventories and GUIs without chest-menu hacks" },
       {
         type: "p",
-        text: "On Bukkit and Paper, building a menu means opening a fake 54-slot chest via `InventoryHolder` and defensively cancelling `InventoryClickEvent` (plus `InventoryDragEvent`, shift-clicks, and hotbar number keys) so players cannot steal button items. In Marrow, `storage.PlayerInvMirror` and `storage.apply_container_click` implement the complete `AbstractContainerMenu.doClick` matrix (`PickupLeft`, `PickupRight`, `QuickMoveShift`, `SwapHotbar`, `ThrowOne`, `ThrowAll`, `PickupAllDouble`, `CloneCreative`, `DragEndEven`, `DragEndOne`) with zero heap allocations and mass-conserving `InvDelta` output. On `side: .Both`, skip chest menus entirely for non-inventory screens and open a real `kit_vanilla` UI with `marrow.World.open_screen`.",
+        text: "On Bukkit and Paper, building a menu means opening a fake 54-slot chest via `InventoryHolder` and defensively cancelling `InventoryClickEvent` (plus `InventoryDragEvent`, shift-clicks, and hotbar number keys) so players cannot steal button items. In Marrow, `storage.PlayerInvMirror` and `storage.apply_container_click` implement the complete `AbstractContainerMenu.doClick` matrix (`PickupLeft`, `PickupRight`, `QuickMoveShift`, `SwapHotbar`, `ThrowOne`, `ThrowAll`, `PickupAllDouble`, `CloneCreative`, `DragEndEven`, `DragEndOne`) with zero heap allocations and mass-conserving `InvDelta` output. On `side: .Both`, skip chest menus entirely for non-inventory screens and open a real `kit_vanilla` UI with `marrow.WorldWrite.open_screen`.",
       },
       {
         kind: "code-compare",
@@ -1374,15 +1374,15 @@ pub fn handle_vault_click(
 }
 
 /// On side: .Both, open a native screen instead of a fake chest inventory.
-pub fn open_warp_screen(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.World } {
-    marrow.World.open_screen(player_id, 1u16, dim, x, y, z)
+pub fn open_warp_screen(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.open_screen(player_id, 1u16, dim, x, y, z)
 }`,
         },
       },
       { type: "h2", id: "bukkit-pdc", text: "5. Persistence: PersistentDataContainer to WorldSaveEnvelope" },
       {
         type: "p",
-        text: "Paper's `PersistentDataContainer` attaches string-keyed tags onto individual chunks, items, or entities, which works for tiny flags but scatters global server state across chunk files. Marrow gives every mod an authenticated `save.WorldSaveEnvelope` stored under `data/marrow/<mod_id>.msav` with atomic `.msav.tmp` writes, automatic `.msav.bak` recovery on corruption, and explicit `schema_version` upgrades via `save.SchemaMigrator`. Track dirty mods with `save.DirtySaveTracker` and persist through `marrow.World.save_blob` without needing `.Fs`.",
+        text: "Paper's `PersistentDataContainer` attaches string-keyed tags onto individual chunks, items, or entities, which works for tiny flags but scatters global server state across chunk files. Marrow gives every mod an authenticated `save.WorldSaveEnvelope` stored under `data/marrow/<mod_id>.msav` with atomic `.msav.tmp` writes, automatic `.msav.bak` recovery on corruption, and explicit `schema_version` upgrades via `save.SchemaMigrator`. Track dirty mods with `save.DirtySaveTracker` and persist through `marrow.Save.save_blob` without needing `.Fs`.",
       },
       {
         kind: "code-compare",
@@ -1405,8 +1405,8 @@ byte[] loaded = pdc.get(key, PersistentDataType.BYTE_ARRAY);`,
 /// World-save blob identifier for the warp table.
 pub const WARP_BLOB_KEY: u64 = 0x5741_5953_0000_0001u64
 
-/// Wraps encoded warp bytes in a WorldSaveEnvelope and saves via the World service.
-pub fn save_warps(world_tick: u64, payload: [u8]) -> bool needs { marrow.World } fails { save.SaveError } {
+/// Wraps encoded warp bytes in a WorldSaveEnvelope and saves via the Save service.
+pub fn save_warps(world_tick: u64, payload: [u8]) -> bool needs { marrow.Save } fails { save.SaveError } {
     let envelope_bytes: Vec<u8> = save.encode_world_save_envelope(
         "waystones",
         1u32,
@@ -1414,7 +1414,7 @@ pub fn save_warps(world_tick: u64, payload: [u8]) -> bool needs { marrow.World }
         payload,
         true,
     )
-    marrow.World.save_blob(WARP_BLOB_KEY, envelope_bytes)
+    marrow.Save.save_blob(WARP_BLOB_KEY, envelope_bytes)
 }
 
 /// Loads the primary warp envelope and recovers automatically from backup bytes if damaged.
@@ -1441,7 +1441,7 @@ pub fn load_warps(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult {
           },
           {
             title: "Replace chest-GUI hacks and PDC blobs",
-            text: "Use `storage.PlayerInvMirror` + `storage.apply_container_click` for real container slots (or `World.open_screen` for native screens), and `save.WorldSaveEnvelope` for crash-safe persistence.",
+            text: "Use `storage.PlayerInvMirror` + `storage.apply_container_click` for real container slots (or `marrow.WorldWrite.open_screen` for native screens), and `save.WorldSaveEnvelope` for crash-safe persistence.",
           },
         ],
       },
