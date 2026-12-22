@@ -8138,6 +8138,17 @@ priv fn bab_sample_process_rss_mb(pid: u64) -> Option<f64> needs { std.sys.Env, 
     }
 }
 
+/// Interprets a POSIX `ps -o stat=` probe after `kill(pid, 0)` succeeded.
+/// Any non-zero exit (including `127` when `ps` is unavailable) treats the
+/// process as alive so shutdown loops stay bounded by their deadline.
+priv fn bab_posix_ps_probe_is_alive(code: u8, stdout: str) -> bool {
+    if code != 0u8 {
+        return true
+    }
+    let st: str = stdout.trim().clone()
+    st.len() > 0u64 && !st.starts_with("Z")
+}
+
 priv fn bab_pid_is_alive(pid: u64) -> bool needs { std.sys.Env, std.sys.Process } {
     if pid == 0u64 {
         return false
@@ -8159,11 +8170,7 @@ priv fn bab_pid_is_alive(pid: u64) -> bool needs { std.sys.Env, std.sys.Process 
         r.stdout.contains("\"${pid}\"")
     } else {
         let r: CmdResult = run_cmd_capture("ps", ["-o", "stat=", "-p", fmt_u64(pid)], "")
-        if r.code != 0u8 {
-            return false
-        }
-        let st: str = r.stdout.trim().clone()
-        st.len() > 0u64 && !st.starts_with("Z")
+        bab_posix_ps_probe_is_alive(r.code, r.stdout)
     }
 }
 
@@ -8409,18 +8416,58 @@ priv fn bab_scale_hint(plan: BenchAbLaunchPlan) -> str {
 }
 
 priv const BAB_HIDE_HUD_WAIT_ATTEMPTS: u32 = 20u32
+priv const BAB_HIDE_HUD_WAIT_TIMEOUT_MS: u32 = 15000u32
+priv const BAB_HIDE_HUD_REQ_TIMEOUT_MS: u32 = 20000u32
+priv const BAB_HIDE_HUD_STATE_TIMEOUT_MS: u32 = 15000u32
 priv const BAB_HIDE_HUD_ACT_BODY: str = "{\"type\":\"key\",\"key\":\"F1\",\"action\":\"tap\"}"
 priv const BAB_HIDE_HUD_CFG_BODY: str = "{\"key\":\"hud.hidden\",\"value\":\"1\"}"
 priv const BAB_HIDE_HUD_WAIT_BODY: str = "{\"frames\":2,\"timeout_ms\":15000}"
+
+priv fn bab_cap_timeout_to_deadline(requested_ms: u32, now_ns: u64, deadline_ns: u64) -> Option<u32> {
+    if now_ns >= deadline_ns {
+        return .None
+    }
+    let rem_ms: u64 = (deadline_ns - now_ns) / 1_000_000u64
+    if rem_ms == 0u64 {
+        return .None
+    }
+    let cap_u64: u64 = if rem_ms < requested_ms.to_u64() { rem_ms } else { requested_ms.to_u64() }
+    .Some(cap_u64.to_u32())
+}
+
+priv fn bab_hide_hud_wait_body(timeout_ms: u32) -> str {
+    let server_ms: u32 = if timeout_ms < BAB_HIDE_HUD_WAIT_TIMEOUT_MS {
+        timeout_ms
+    } else {
+        BAB_HIDE_HUD_WAIT_TIMEOUT_MS
+    }
+    if server_ms == BAB_HIDE_HUD_WAIT_TIMEOUT_MS {
+        BAB_HIDE_HUD_WAIT_BODY
+    } else {
+        "{\"frames\":2,\"timeout_ms\":${server_ms}}"
+    }
+}
 
 priv service BabAgentHttp {
     fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str>
 }
 
-priv layer BabLiveAgentHttp(port: u32, token: str): BabAgentHttp needs { sys.SysC } {
+priv layer BabLiveAgentHttp(port: u32, token: str, deadline_ns: u64): BabAgentHttp needs { sys.SysC, std.sys.Clock } {
     fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
+        let .Some(eff_ms) = bab_cap_timeout_to_deadline(timeout_ms, std.sys.Clock.now(), deadline_ns) else {
+            return .Err("trial deadline exceeded before ${method} ${path}")
+        }
         let ctrl: ControlInfo = ControlInfo { port: port, token: token.clone() }
-        bab_agent_http(ctrl, method, path, body, timeout_ms)
+        match bab_agent_http(ctrl, method, path, body, eff_ms) {
+            .Ok(resp) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    .Err("trial deadline exceeded during ${method} ${path}")
+                } else {
+                    .Ok(move resp)
+                }
+            },
+            .Err(e) => .Err(move e),
+        }
     }
 }
 
@@ -8429,21 +8476,46 @@ priv fn bab_marrow_expect_http_ok(
     path: str,
     body: str,
     timeout_ms: u32,
-) -> Result<HttpResp, str> needs { BabAgentHttp } {
-    match BabAgentHttp.request(method, path, body, timeout_ms) {
+    deadline_ns: u64,
+) -> Result<HttpResp, str> needs { BabAgentHttp, std.sys.Clock } {
+    let .Some(eff_ms) = bab_cap_timeout_to_deadline(timeout_ms, std.sys.Clock.now(), deadline_ns) else {
+        return .Err("hide-hud setup failed at ${method} ${path}: trial deadline exceeded")
+    }
+    match BabAgentHttp.request(method, path, body, eff_ms) {
         .Ok(resp) => {
-            if resp.status == 200u32 {
-                .Ok(move resp)
-            } else {
+            if resp.status != 200u32 {
                 .Err("hide-hud setup failed at ${method} ${path}: HTTP ${resp.status}")
+            } else if std.sys.Clock.now() >= deadline_ns {
+                .Err("hide-hud setup failed at ${method} ${path}: trial deadline exceeded")
+            } else {
+                .Ok(move resp)
             }
         },
         .Err(e) => .Err("hide-hud setup failed at ${method} ${path}: ${e}"),
     }
 }
 
-priv fn bab_marrow_read_hud_hidden(stage: str) -> Result<bool, str> needs { BabAgentHttp } {
-    let resp: HttpResp = match bab_marrow_expect_http_ok("GET", "/state", "", 15000u32) {
+priv fn bab_marrow_wait_hud_frames(deadline_ns: u64) -> Result<(), str> needs { BabAgentHttp, std.sys.Clock } {
+    let .Some(eff_ms) = bab_cap_timeout_to_deadline(BAB_HIDE_HUD_REQ_TIMEOUT_MS, std.sys.Clock.now(), deadline_ns) else {
+        return .Err("hide-hud setup failed at POST /wait: trial deadline exceeded")
+    }
+    let body: str = bab_hide_hud_wait_body(eff_ms)
+    match BabAgentHttp.request("POST", "/wait", body, eff_ms) {
+        .Ok(resp) => {
+            if resp.status != 200u32 {
+                .Err("hide-hud setup failed at POST /wait: HTTP ${resp.status}")
+            } else if std.sys.Clock.now() >= deadline_ns {
+                .Err("hide-hud setup failed at POST /wait: trial deadline exceeded")
+            } else {
+                .Ok(())
+            }
+        },
+        .Err(e) => .Err("hide-hud setup failed at POST /wait: ${e}"),
+    }
+}
+
+priv fn bab_marrow_read_hud_hidden(stage: str, deadline_ns: u64) -> Result<bool, str> needs { BabAgentHttp, std.sys.Clock } {
+    let resp: HttpResp = match bab_marrow_expect_http_ok("GET", "/state", "", BAB_HIDE_HUD_STATE_TIMEOUT_MS, deadline_ns) {
         .Ok(r) => move r,
         .Err(e) => return .Err(move e),
     }
@@ -8455,17 +8527,21 @@ priv fn bab_marrow_read_hud_hidden(stage: str) -> Result<bool, str> needs { BabA
 }
 
 /// Checks live HUD visibility before tapping `F1`, verifies `hud_hidden` turns `true`
-/// before writing `hud.hidden=1`, and fails closed on any transport or HTTP error.
-priv fn bab_marrow_apply_hide_hud(hide_hud: bool, max_wait_polls: u32) -> Result<bool, str> needs { BabAgentHttp } {
+/// before writing `hud.hidden=1`, enforces `deadline_ns`, and fails closed on any error.
+priv fn bab_marrow_apply_hide_hud(
+    hide_hud: bool,
+    max_wait_polls: u32,
+    deadline_ns: u64,
+) -> Result<bool, str> needs { BabAgentHttp, std.sys.Clock } {
     if !hide_hud {
         return .Ok(false)
     }
-    let initial_hidden: bool = match bab_marrow_read_hud_hidden("before hide-hud") {
+    let initial_hidden: bool = match bab_marrow_read_hud_hidden("before hide-hud", deadline_ns) {
         .Ok(v) => v,
         .Err(e) => return .Err(move e),
     }
     if !initial_hidden {
-        match bab_marrow_expect_http_ok("POST", "/act", BAB_HIDE_HUD_ACT_BODY, 20000u32) {
+        match bab_marrow_expect_http_ok("POST", "/act", BAB_HIDE_HUD_ACT_BODY, BAB_HIDE_HUD_REQ_TIMEOUT_MS, deadline_ns) {
             .Ok(_) => (),
             .Err(e) => return .Err(move e),
         }
@@ -8473,11 +8549,11 @@ priv fn bab_marrow_apply_hide_hud(hide_hud: bool, max_wait_polls: u32) -> Result
         let pi: u32 = 0u32
         let verified: bool = false
         while pi < polls {
-            match bab_marrow_expect_http_ok("POST", "/wait", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+            match bab_marrow_wait_hud_frames(deadline_ns) {
                 .Ok(_) => (),
                 .Err(e) => return .Err(move e),
             }
-            let now_hidden: bool = match bab_marrow_read_hud_hidden("after F1 tap") {
+            let now_hidden: bool = match bab_marrow_read_hud_hidden("after F1 tap", deadline_ns) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(move e),
             }
@@ -8491,15 +8567,15 @@ priv fn bab_marrow_apply_hide_hud(hide_hud: bool, max_wait_polls: u32) -> Result
             return .Err("hide-hud setup failed: GET /state reported hud_hidden=false after POST /act F1 tap")
         }
     }
-    match bab_marrow_expect_http_ok("POST", "/config", BAB_HIDE_HUD_CFG_BODY, 20000u32) {
+    match bab_marrow_expect_http_ok("POST", "/config", BAB_HIDE_HUD_CFG_BODY, BAB_HIDE_HUD_REQ_TIMEOUT_MS, deadline_ns) {
         .Ok(_) => (),
         .Err(e) => return .Err(move e),
     }
-    match bab_marrow_expect_http_ok("POST", "/wait", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+    match bab_marrow_wait_hud_frames(deadline_ns) {
         .Ok(_) => (),
         .Err(e) => return .Err(move e),
     }
-    let final_hidden: bool = match bab_marrow_read_hud_hidden("after hud.hidden config") {
+    let final_hidden: bool = match bab_marrow_read_hud_hidden("after hud.hidden config", deadline_ns) {
         .Ok(v) => v,
         .Err(e) => return .Err(move e),
     }
@@ -8650,8 +8726,8 @@ priv fn bab_run_marrow_session(
     }
 
     if opts.hide_hud {
-        let hide_res: Result<bool, str> = provide { BabLiveAgentHttp(ctrl.port, ctrl.token.clone()) } {
-            bab_marrow_apply_hide_hud(true, BAB_HIDE_HUD_WAIT_ATTEMPTS)
+        let hide_res: Result<bool, str> = provide { BabLiveAgentHttp(ctrl.port, ctrl.token.clone(), deadline_ns) } {
+            bab_marrow_apply_hide_hud(true, BAB_HIDE_HUD_WAIT_ATTEMPTS, deadline_ns)
         }
         match hide_res {
             .Ok(hidden) => { out.hud_hidden = .Some(hidden) },

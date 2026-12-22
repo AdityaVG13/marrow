@@ -3443,12 +3443,15 @@ priv struct BabMockReq {
     pub method: str
     pub path: str
     pub body: str
+    pub timeout_ms: u32
 }
 
 priv struct BabMockHttpState {
     pub reqs: Vec<BabMockReq>
     pub replies: Vec<Result<HttpResp, str>>
+    pub delays_ms: Vec<u64>
     pub next_idx: u64
+    pub now_ns: u64
 }
 
 priv fn bab_mock_resp_ok(status: u32, body: str) -> Result<HttpResp, str> {
@@ -3466,7 +3469,23 @@ priv fn bab_mock_http_new(move replies: Vec<Result<HttpResp, str>>) -> std.sync.
     std.sync.Shared.new_mutex<BabMockHttpState>(BabMockHttpState {
         reqs: Vec.new<BabMockReq>()
         replies: move replies
+        delays_ms: Vec.new<u64>()
         next_idx: 0u64
+        now_ns: 0u64
+    })
+}
+
+priv fn bab_mock_http_timed_new(
+    start_ms: u64,
+    move replies: Vec<Result<HttpResp, str>>,
+    move delays_ms: Vec<u64>,
+) -> std.sync.Shared<std.sync.Mutex<BabMockHttpState>> {
+    std.sync.Shared.new_mutex<BabMockHttpState>(BabMockHttpState {
+        reqs: Vec.new<BabMockReq>()
+        replies: move replies
+        delays_ms: move delays_ms
+        next_idx: 0u64
+        now_ns: start_ms * 1_000_000u64
     })
 }
 
@@ -3479,6 +3498,7 @@ priv fn bab_mock_http_reqs(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>
                 method: s.reqs[i].method.clone()
                 path: s.reqs[i].path.clone()
                 body: s.reqs[i].body.clone()
+                timeout_ms: s.reqs[i].timeout_ms
             })
             i += 1u64
         }
@@ -3486,19 +3506,40 @@ priv fn bab_mock_http_reqs(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>
     }
 }
 
+priv layer BabMockHttpClock(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>): std.sys.Clock {
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s => s.now_ns }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if d.ns > 0i64 {
+                s.now_ns = std.u64.saturating_add(s.now_ns, d.ns.to_u64())
+            }
+        }
+    }
+}
+
 priv layer BabMockAgentHttp(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>): BabAgentHttp {
-    fn request(method: str, path: str, body: str, _timeout_ms: u32) -> Result<HttpResp, str> {
+    fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
         std.sync.Shared.with_mutex(st) { mut s =>
             s.reqs.push(BabMockReq {
                 method: method.clone()
                 path: path.clone()
                 body: body.clone()
+                timeout_ms: timeout_ms
             })
             if s.next_idx >= s.replies.len() {
                 return .Err("unexpected extra request")
             }
             let idx: u64 = s.next_idx
             s.next_idx += 1u64
+            if idx < s.delays_ms.len() {
+                s.now_ns = std.u64.saturating_add(s.now_ns, s.delays_ms[idx] * 1_000_000u64)
+            }
             match s.replies[idx] {
                 .Ok(r) => {
                     let b: Vec<u8> = Vec.with_capacity<u8>(r.body.len())
@@ -3515,12 +3556,14 @@ priv layer BabMockAgentHttp(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>
     }
 }
 
+priv const BAB_MOCK_FAR_DEADLINE_NS: u64 = 1_000_000_000_000u64
+
 test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     // 1. Disabled: sends zero HTTP requests.
     let s_off = bab_mock_http_new(Vec.new<Result<HttpResp, str>>())
     defer std.sync.Shared.release_mutex(move s_off)
-    provide { BabMockAgentHttp(s_off) } {
-        assert bab_marrow_apply_hide_hud(false, 4u32) == .Ok(false)
+    provide { BabMockAgentHttp(s_off), BabMockHttpClock(s_off) } {
+        assert bab_marrow_apply_hide_hud(false, 4u32, BAB_MOCK_FAR_DEADLINE_NS) == .Ok(false)
     }
     assert bab_mock_http_reqs(s_off).len() == 0u64
 
@@ -3536,8 +3579,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_vis = bab_mock_http_new(move r_vis)
     defer std.sync.Shared.release_mutex(move s_vis)
-    provide { BabMockAgentHttp(s_vis) } {
-        assert bab_marrow_apply_hide_hud(true, 4u32) == .Ok(true)
+    provide { BabMockAgentHttp(s_vis), BabMockHttpClock(s_vis) } {
+        assert bab_marrow_apply_hide_hud(true, 4u32, BAB_MOCK_FAR_DEADLINE_NS) == .Ok(true)
     }
     let q_vis: Vec<BabMockReq> = bab_mock_http_reqs(s_vis)
     assert q_vis.len() == 7u64
@@ -3563,8 +3606,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_delay = bab_mock_http_new(move r_delay)
     defer std.sync.Shared.release_mutex(move s_delay)
-    provide { BabMockAgentHttp(s_delay) } {
-        assert bab_marrow_apply_hide_hud(true, 4u32) == .Ok(true)
+    provide { BabMockAgentHttp(s_delay), BabMockHttpClock(s_delay) } {
+        assert bab_marrow_apply_hide_hud(true, 4u32, BAB_MOCK_FAR_DEADLINE_NS) == .Ok(true)
     }
     let q_delay: Vec<BabMockReq> = bab_mock_http_reqs(s_delay)
     assert q_delay.len() == 9u64
@@ -3587,8 +3630,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_hid = bab_mock_http_new(move r_hid)
     defer std.sync.Shared.release_mutex(move s_hid)
-    provide { BabMockAgentHttp(s_hid) } {
-        assert bab_marrow_apply_hide_hud(true, 4u32) == .Ok(true)
+    provide { BabMockAgentHttp(s_hid), BabMockHttpClock(s_hid) } {
+        assert bab_marrow_apply_hide_hud(true, 4u32, BAB_MOCK_FAR_DEADLINE_NS) == .Ok(true)
     }
     let q_hid: Vec<BabMockReq> = bab_mock_http_reqs(s_hid)
     assert q_hid.len() == 4u64
@@ -3605,8 +3648,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_act_err = bab_mock_http_new(move r_act_err)
     defer std.sync.Shared.release_mutex(move s_act_err)
-    provide { BabMockAgentHttp(s_act_err) } {
-        match bab_marrow_apply_hide_hud(true, 4u32) {
+    provide { BabMockAgentHttp(s_act_err), BabMockHttpClock(s_act_err) } {
+        match bab_marrow_apply_hide_hud(true, 4u32, BAB_MOCK_FAR_DEADLINE_NS) {
             .Ok(_) => assert false,
             .Err(e) => {
                 assert e.contains("POST /act")
@@ -3625,8 +3668,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_w408 = bab_mock_http_new(move r_w408)
     defer std.sync.Shared.release_mutex(move s_w408)
-    provide { BabMockAgentHttp(s_w408) } {
-        match bab_marrow_apply_hide_hud(true, 4u32) {
+    provide { BabMockAgentHttp(s_w408), BabMockHttpClock(s_w408) } {
+        match bab_marrow_apply_hide_hud(true, 4u32, BAB_MOCK_FAR_DEADLINE_NS) {
             .Ok(_) => assert false,
             .Err(e) => {
                 assert e.contains("POST /wait")
@@ -3644,8 +3687,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_cfg500 = bab_mock_http_new(move r_cfg500)
     defer std.sync.Shared.release_mutex(move s_cfg500)
-    provide { BabMockAgentHttp(s_cfg500) } {
-        match bab_marrow_apply_hide_hud(true, 4u32) {
+    provide { BabMockAgentHttp(s_cfg500), BabMockHttpClock(s_cfg500) } {
+        match bab_marrow_apply_hide_hud(true, 4u32, BAB_MOCK_FAR_DEADLINE_NS) {
             .Ok(_) => assert false,
             .Err(e) => {
                 assert e.contains("POST /config")
@@ -3661,8 +3704,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_miss = bab_mock_http_new(move r_miss)
     defer std.sync.Shared.release_mutex(move s_miss)
-    provide { BabMockAgentHttp(s_miss) } {
-        match bab_marrow_apply_hide_hud(true, 4u32) {
+    provide { BabMockAgentHttp(s_miss), BabMockHttpClock(s_miss) } {
+        match bab_marrow_apply_hide_hud(true, 4u32, BAB_MOCK_FAR_DEADLINE_NS) {
             .Ok(_) => assert false,
             .Err(e) => assert e.contains("GET /state") && e.contains("hud_hidden"),
         }
@@ -3680,8 +3723,8 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_stuck = bab_mock_http_new(move r_stuck)
     defer std.sync.Shared.release_mutex(move s_stuck)
-    provide { BabMockAgentHttp(s_stuck) } {
-        match bab_marrow_apply_hide_hud(true, 2u32) {
+    provide { BabMockAgentHttp(s_stuck), BabMockHttpClock(s_stuck) } {
+        match bab_marrow_apply_hide_hud(true, 2u32, BAB_MOCK_FAR_DEADLINE_NS) {
             .Ok(_) => assert false,
             .Err(e) => assert e.contains("GET /state") && e.contains("hud_hidden=false"),
         }
@@ -3703,11 +3746,113 @@ test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
     ]
     let s_flip = bab_mock_http_new(move r_flip)
     defer std.sync.Shared.release_mutex(move s_flip)
-    provide { BabMockAgentHttp(s_flip) } {
-        match bab_marrow_apply_hide_hud(true, 2u32) {
+    provide { BabMockAgentHttp(s_flip), BabMockHttpClock(s_flip) } {
+        match bab_marrow_apply_hide_hud(true, 2u32, BAB_MOCK_FAR_DEADLINE_NS) {
             .Ok(_) => assert false,
             .Err(e) => assert e.contains("GET /state") && e.contains("POST /config"),
         }
     }
     assert bab_mock_http_reqs(s_flip).len() == 4u64
+}
+
+test "bench_ab_marrow_hide_hud_enforces_trial_deadline" {
+    // 1. Timeout helper clamps strictly to remaining whole milliseconds.
+    assert bab_cap_timeout_to_deadline(20000u32, 1000u64, 1000u64) is .None
+    assert bab_cap_timeout_to_deadline(20000u32, 1001u64, 1000u64) is .None
+    assert bab_cap_timeout_to_deadline(20000u32, 0u64, 999_999u64) is .None
+    assert bab_cap_timeout_to_deadline(20000u32, 0u64, 1_000_000u64) == .Some(1u32)
+    assert bab_cap_timeout_to_deadline(20000u32, 10_000_000_000u64, 11_000_000_000u64) == .Some(1000u32)
+    assert bab_cap_timeout_to_deadline(15000u32, 0u64, 60_000_000_000u64) == .Some(15000u32)
+
+    // 2. Disabled hide-hud skips all requests even after the deadline.
+    let s_off = bab_mock_http_timed_new(20_000u64, Vec.new<Result<HttpResp, str>>(), Vec.new<u64>())
+    defer std.sync.Shared.release_mutex(move s_off)
+    provide { BabMockAgentHttp(s_off), BabMockHttpClock(s_off) } {
+        assert bab_marrow_apply_hide_hud(false, 20u32, 10_000_000_000u64) == .Ok(false)
+    }
+    assert bab_mock_http_reqs(s_off).len() == 0u64
+
+    // 3. Entering with zero time remaining fails immediately naming GET /state with zero requests.
+    let s_exp = bab_mock_http_timed_new(
+        11_000u64,
+        [bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}")],
+        [0u64],
+    )
+    defer std.sync.Shared.release_mutex(move s_exp)
+    provide { BabMockAgentHttp(s_exp), BabMockHttpClock(s_exp) } {
+        match bab_marrow_apply_hide_hud(true, 20u32, 11_000_000_000u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("GET /state") && e.contains("deadline"),
+        }
+    }
+    assert bab_mock_http_reqs(s_exp).len() == 0u64
+
+    // 4. One second left with a two-second HTTP 200 /wait stops on the first poll and names POST /wait.
+    let r_slow_wait: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+    ]
+    let d_slow_wait: Vec<u64> = [0u64, 0u64, 2000u64, 0u64, 2000u64]
+    let s_slow_wait = bab_mock_http_timed_new(10_000u64, move r_slow_wait, move d_slow_wait)
+    defer std.sync.Shared.release_mutex(move s_slow_wait)
+    provide { BabMockAgentHttp(s_slow_wait), BabMockHttpClock(s_slow_wait) } {
+        match bab_marrow_apply_hide_hud(true, 20u32, 11_000_000_000u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("POST /wait") && e.contains("deadline"),
+        }
+    }
+    let q_sw: Vec<BabMockReq> = bab_mock_http_reqs(s_slow_wait)
+    assert q_sw.len() == 3u64
+    assert q_sw[0u64].method == "GET" && q_sw[0u64].path == "/state" && q_sw[0u64].timeout_ms == 1000u32
+    assert q_sw[1u64].method == "POST" && q_sw[1u64].path == "/act" && q_sw[1u64].timeout_ms == 1000u32
+    assert q_sw[2u64].method == "POST" && q_sw[2u64].path == "/wait" && q_sw[2u64].timeout_ms == 1000u32
+    assert q_sw[2u64].body == "{\"frames\":2,\"timeout_ms\":1000}"
+
+    // 5. Remaining budget shrinks across requests and fails naming GET /state when /state crosses deadline.
+    let r_mid: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+    ]
+    let d_mid: Vec<u64> = [0u64, 200u64, 400u64, 500u64, 0u64]
+    let s_mid = bab_mock_http_timed_new(10_000u64, move r_mid, move d_mid)
+    defer std.sync.Shared.release_mutex(move s_mid)
+    provide { BabMockAgentHttp(s_mid), BabMockHttpClock(s_mid) } {
+        match bab_marrow_apply_hide_hud(true, 20u32, 11_000_000_000u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("GET /state") && e.contains("deadline"),
+        }
+    }
+    let q_mid: Vec<BabMockReq> = bab_mock_http_reqs(s_mid)
+    assert q_mid.len() == 4u64
+    assert q_mid[2u64].timeout_ms == 800u32
+    assert q_mid[2u64].body == "{\"frames\":2,\"timeout_ms\":800}"
+    assert q_mid[3u64].timeout_ms == 400u32
+
+    // 6. BabLiveAgentHttp rejects expired deadlines directly with method and path.
+    let s_live_clk = bab_mock_http_timed_new(15_000u64, Vec.new<Result<HttpResp, str>>(), Vec.new<u64>())
+    defer std.sync.Shared.release_mutex(move s_live_clk)
+    provide { sys.SysC, BabMockHttpClock(s_live_clk) } {
+        provide { BabLiveAgentHttp(0u32, "tok", 11_000_000_000u64) } {
+            match BabAgentHttp.request("POST", "/wait", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("POST /wait") && e.contains("deadline"),
+            }
+        }
+    }
+}
+
+test "bench_ab_posix_ps_probe_treats_exec_failure_as_alive" {
+    assert bab_posix_ps_probe_is_alive(127u8, "")
+    assert bab_posix_ps_probe_is_alive(126u8, "")
+    assert bab_posix_ps_probe_is_alive(1u8, "")
+    assert bab_posix_ps_probe_is_alive(0u8, "Sl\n")
+    assert !bab_posix_ps_probe_is_alive(0u8, "Z+\n")
+    assert !bab_posix_ps_probe_is_alive(0u8, "  Z \n")
+    assert !bab_posix_ps_probe_is_alive(0u8, "  \n")
 }
