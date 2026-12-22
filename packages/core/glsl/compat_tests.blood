@@ -1,0 +1,442 @@
+namespace glsl
+
+// Unit and edge-case tests for the GLSL Core-profile compatibility upgrader (`compat.blood`).
+
+/// Wraps `inner` in a C-style GLSL block comment using byte values so no forbidden
+/// two-byte comment delimiter appears literally in Blood source.
+priv fn tc_blk(inner: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 6u64)
+    b.push_byte(47u8)
+    b.push_byte(42u8)
+    b.push_byte(32u8)
+    b.push_str(inner)
+    b.push_byte(32u8)
+    b.push_byte(42u8)
+    b.push_byte(47u8)
+    bytes_buf_to_str(b)
+}
+
+/// Returns the first byte offset of `needle` in `hay`, or `hay.len()` when absent.
+priv fn tc_find(hay: str, needle: str) -> u64 {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn: u64 = hb.len()
+    let nn: u64 = nb.len()
+    if nn == 0u64 {
+        return 0u64
+    }
+    if nn > hn {
+        return hn
+    }
+    let i: u64 = 0u64
+    while i <= hn - nn {
+        if starts_at(hb, i, needle) {
+            return i
+        }
+        i += 1u64
+    }
+    hn
+}
+
+/// Returns `UpgradeOpts` targeting `ver` with all draw buffers disabled (`-1`),
+/// `strip_layout_binding` equal to `strip`, and `is_fullscreen_pass` equal to `fs`.
+priv fn tc_opts(ver: u16, strip: bool, fs: bool) -> UpgradeOpts {
+    UpgradeOpts {
+        target_version: ver,
+        draw_buffers: [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8],
+        strip_layout_binding: strip,
+        is_fullscreen_pass: fs,
+    }
+}
+
+/// Returns `true` when `bindings` contains `(name, slot)`.
+priv fn tc_has_binding(bindings: Vec<(str, u32)>, name: str, slot: u32) -> bool {
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        if bindings[i].0 == name && bindings[i].1 == slot {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when any warning in `warnings` contains `needle`.
+priv fn tc_has_warning(warnings: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < warnings.len() {
+        if warnings[i].contains(needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "compat version rewrite and missing version prepend" {
+    let r120: UpgradeResult = upgrade_to_core("#version 120\nvoid main() {}\n", .Vertex, tc_opts(330u16, true, false))
+    assert r120.changed
+    assert r120.source == "#version 330 core\nvoid main() {}\n"
+    assert r120.warnings.len() == 0u64
+
+    let r130: UpgradeResult = upgrade_to_core("#version 130\nvoid main() {}\n", .Fragment, tc_opts(410u16, true, false))
+    assert r130.changed
+    assert r130.source.starts_with("#version 410 core\n")
+
+    let r150: UpgradeResult = upgrade_to_core("#version 150 compatibility\nvoid main() {}\n", .Vertex, tc_opts(330u16, false, false))
+    assert r150.changed
+    assert r150.source.starts_with("#version 330 core\n")
+
+    let r400: UpgradeResult = upgrade_to_core("#version 400 compatibility // tail\nvoid main() {}\n", .Fragment, tc_opts(410u16, true, false))
+    assert r400.changed
+    assert r400.source.starts_with("#version 410 core // tail\n")
+
+    let r330_same: UpgradeResult = upgrade_to_core("#version 330 core\nvoid main() {}\n", .Fragment, tc_opts(330u16, true, false))
+    assert !r330_same.changed
+    assert r330_same.source == "#version 330 core\nvoid main() {}\n"
+
+    let r_missing: UpgradeResult = upgrade_to_core("void main() {}\n", .Vertex, tc_opts(410u16, true, false))
+    assert r_missing.changed
+    assert r_missing.source == "#version 410 core\nvoid main() {}\n"
+
+    let r_down: UpgradeResult = upgrade_to_core("#version 430 core\nvoid main() {}\n", .Fragment, tc_opts(410u16, true, false))
+    assert r_down.changed
+    assert r_down.source.starts_with("#version 410 core\n")
+    assert tc_has_warning(r_down.warnings, "downgraded")
+
+    let r_dup: UpgradeResult = upgrade_to_core("#version 120\n#version 130\nvoid main() {}\n", .Vertex, tc_opts(330u16, true, false))
+    assert r_dup.source.contains("// marrow-compat: duplicate #version 130")
+    assert tc_has_warning(r_dup.warnings, "duplicate")
+}
+
+test "compat extension filtering and derivative control note" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 120\n")
+    b.push_str("#extension GL_ARB_shader_texture_lod : enable\n")
+    b.push_str("#extension GL_ARB_explicit_attrib_location : require\n")
+    b.push_str("#extension GL_EXT_gpu_shader4 : enable\n")
+    b.push_str("#extension GL_ARB_derivative_control : enable\n")
+    b.push_str("#extension GL_ARB_gpu_shader5 : enable\n")
+    b.push_str("void main() { gl_FragColor = vec4(1.0); }\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Fragment, tc_opts(410u16, true, false))
+
+    assert res.changed
+    assert res.source.contains("// marrow-compat: stripped #extension GL_ARB_shader_texture_lod : enable")
+    assert res.source.contains("// marrow-compat: stripped #extension GL_ARB_explicit_attrib_location : require")
+    assert res.source.contains("// marrow-compat: stripped #extension GL_EXT_gpu_shader4 : enable")
+    assert !res.source.contains("\n#extension GL_ARB_shader_texture_lod")
+    assert !res.source.contains("\n#extension GL_ARB_explicit_attrib_location")
+    assert !res.source.contains("\n#extension GL_EXT_gpu_shader4")
+    assert res.source.contains("\n#extension GL_ARB_derivative_control : enable // note:")
+    assert res.source.contains("\n#extension GL_ARB_gpu_shader5 : enable\n")
+    assert tc_has_warning(res.warnings, "GL_ARB_shader_texture_lod")
+    assert tc_has_warning(res.warnings, "GL_ARB_explicit_attrib_location")
+    assert tc_has_warning(res.warnings, "GL_EXT_gpu_shader4")
+    assert tc_has_warning(res.warnings, "GL_ARB_derivative_control")
+
+    // Synthesized output declaration must follow all leading `#extension` lines.
+    let ext_pos: u64 = tc_find(res.source, "#extension GL_ARB_gpu_shader5")
+    let decl_pos: u64 = tc_find(res.source, "layout(location = 0) out vec4 marrow_frag0;")
+    assert ext_pos < res.source.len()
+    assert decl_pos < res.source.len()
+    assert decl_pos > ext_pos
+}
+
+test "compat strip layout binding on samplers and ubos" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 410 core\n")
+    b.push_str("layout(binding=4) uniform sampler2D colortex0;\n")
+    b.push_str("layout(binding = 5) uniform highp sampler2DShadow shadowtex0;\n")
+    b.push_str("layout(std140, binding = 6) uniform RegionOrigins { vec4 uOrigin[4]; };\n")
+    b.push_str("layout(binding = 2, std140) uniform CameraBlock { mat4 view; } cam;\n")
+    b.push_str("layout(location = 0) out vec4 outColor;\n")
+    b.push_str("uniform layout(binding = 7) samplerCube envMap;\n")
+    b.push_str("void main() { outColor = vec4(1.0); }\n")
+    let src: str = bytes_buf_to_str(b)
+
+    let stripped: UpgradeResult = upgrade_to_core(src, .Fragment, tc_opts(410u16, true, false))
+    assert stripped.changed
+    assert stripped.source.contains("\nuniform sampler2D colortex0;\n")
+    assert stripped.source.contains("\nuniform highp sampler2DShadow shadowtex0;\n")
+    assert stripped.source.contains("\nlayout(std140) uniform RegionOrigins {")
+    assert stripped.source.contains("\nlayout(std140) uniform CameraBlock {")
+    assert stripped.source.contains("\nlayout(location = 0) out vec4 outColor;\n")
+    assert stripped.source.contains("\nuniform samplerCube envMap;\n")
+    assert !stripped.source.contains("binding")
+    assert stripped.bindings.len() == 5u64
+    assert tc_has_binding(stripped.bindings, "colortex0", 4u32)
+    assert tc_has_binding(stripped.bindings, "shadowtex0", 5u32)
+    assert tc_has_binding(stripped.bindings, "RegionOrigins", 6u32)
+    assert tc_has_binding(stripped.bindings, "CameraBlock", 2u32)
+    assert tc_has_binding(stripped.bindings, "envMap", 7u32)
+
+    let kept: UpgradeResult = upgrade_to_core(src, .Fragment, tc_opts(410u16, false, false))
+    assert !kept.changed
+    assert kept.bindings.len() == 0u64
+    assert kept.source == src
+}
+
+test "compat vertex builtins and conditional declarations" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 120\n")
+    b.push_str("attribute vec4 mc_Entity;\n")
+    b.push_str("varying vec2 vUv;\n")
+    b.push_str("varying vec2 vLm;\n")
+    b.push_str("varying vec4 vCol;\n")
+    b.push_str("varying vec3 vNrm;\n")
+    b.push_str("void main() {\n")
+    b.push_str("    vUv = gl_MultiTexCoord0.xy;\n")
+    b.push_str("    vLm = gl_MultiTexCoord1.xy;\n")
+    b.push_str("    vCol = gl_Color;\n")
+    b.push_str("    vNrm = gl_Normal + mc_Entity.xyz;\n")
+    b.push_str("    vec4 p = gl_ModelViewProjectionMatrix * gl_Vertex;\n")
+    b.push_str("    gl_Position = ftransform() + p * 0.0;\n")
+    b.push_str("}\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Vertex, tc_opts(330u16, true, false))
+
+    assert res.changed
+    assert res.source.contains("in vec4 mc_Entity;")
+    assert res.source.contains("out vec2 vUv;")
+    assert !res.source.contains("attribute ")
+    assert !res.source.contains("varying ")
+    assert res.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert res.source.contains("layout(location = 1) in vec2 aUv;")
+    assert res.source.contains("layout(location = 2) in vec2 aLightmap;")
+    assert res.source.contains("layout(location = 3) in vec4 aColor;")
+    assert res.source.contains("layout(location = 4) in vec3 aNormal;")
+    assert res.source.contains("uniform mat4 marrow_mvp;")
+    assert res.source.contains("vUv = vec4(aUv, 0.0, 1.0).xy;")
+    assert res.source.contains("vLm = vec4(aLightmap, 0.0, 1.0).xy;")
+    assert res.source.contains("vCol = aColor;")
+    assert res.source.contains("vNrm = aNormal + mc_Entity.xyz;")
+    assert res.source.contains("vec4 p = marrow_mvp * vec4(aPosition, 1.0);")
+    assert res.source.contains("gl_Position = (marrow_mvp * vec4(aPosition, 1.0)) + p * 0.0;")
+    assert !res.source.contains("marrow_QuadPos")
+
+    // Only emit declarations that are actually referenced.
+    let minimal: UpgradeResult = upgrade_to_core(
+        "#version 120\nvoid main() { gl_Position = gl_Vertex; }\n",
+        .Vertex,
+        tc_opts(330u16, true, false),
+    )
+    assert minimal.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert !minimal.source.contains("aUv")
+    assert !minimal.source.contains("aLightmap")
+    assert !minimal.source.contains("aColor")
+    assert !minimal.source.contains("aNormal")
+    assert !minimal.source.contains("marrow_mvp")
+}
+
+test "compat vertex fullscreen pass bridge" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 120\n")
+    b.push_str("varying vec2 texcoord;\n")
+    b.push_str("varying vec4 tint;\n")
+    b.push_str("void main() {\n")
+    b.push_str("    texcoord = gl_MultiTexCoord0.xy;\n")
+    b.push_str("    tint = gl_Color;\n")
+    b.push_str("    gl_Position = ftransform();\n")
+    b.push_str("}\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Vertex, tc_opts(410u16, true, true))
+
+    assert res.changed
+    assert res.source.contains("layout(location = 0) in vec2 marrow_QuadPos;")
+    assert res.source.contains("uniform mat4 marrow_mvp;")
+    assert res.source.contains("texcoord = vec4(marrow_QuadPos, 0.0, 1.0).xy;")
+    assert res.source.contains("tint = vec4(1.0);")
+    assert res.source.contains("gl_Position = (marrow_mvp * vec4(marrow_QuadPos, 0.0, 1.0));")
+    assert !res.source.contains("aPosition")
+    assert !res.source.contains("aUv")
+    assert !res.source.contains("aColor")
+}
+
+test "compat fragment textures shadow2d and fragdata" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 120\n")
+    b.push_str("varying vec2 uv;\n")
+    b.push_str("uniform sampler2D tex2d;\n")
+    b.push_str("uniform sampler3D tex3d;\n")
+    b.push_str("uniform samplerCube texcube;\n")
+    b.push_str("uniform sampler2DShadow sh;\n")
+    b.push_str("void main() {\n")
+    b.push_str("    vec4 a = texture2D(tex2d, uv) + texture2DLod(tex2d, uv, 1.0);\n")
+    b.push_str("    vec4 c = texture3D(tex3d, vec3(uv, 0.5)) + textureCube(texcube, vec3(uv, 1.0));\n")
+    b.push_str("    float s1 = shadow2D(sh, vec3(texture2D(tex2d, uv).rg, 0.5)).r;\n")
+    b.push_str("    float s2 = shadow2DLod(sh, vec3(uv, 0.25), 0.0).r;\n")
+    b.push_str("    gl_FragData[0] = a * s1;\n")
+    b.push_str("    gl_FragData[1] = c * s2;\n")
+    b.push_str("    gl_FragData[2] = vec4(uv, 0.0, 1.0);\n")
+    b.push_str("    gl_FragData[3] = vec4(s1, s2, 0.0, 1.0);\n")
+    b.push_str("}\n")
+
+    let opts: UpgradeOpts = UpgradeOpts {
+        target_version: 330u16,
+        draw_buffers: [0i8, 3i8, 6i8, 7i8, -1i8, -1i8, -1i8, -1i8],
+        strip_layout_binding: true,
+        is_fullscreen_pass: false,
+    }
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Fragment, opts)
+
+    assert res.changed
+    assert res.warnings.len() == 0u64
+    assert res.source.contains("in vec2 uv;")
+    assert res.source.contains("texture(tex2d, uv) + textureLod(tex2d, uv, 1.0)")
+    assert res.source.contains("texture(tex3d, vec3(uv, 0.5)) + texture(texcube, vec3(uv, 1.0))")
+    assert res.source.contains("vec4(texture(sh, vec3(texture(tex2d, uv).rg, 0.5))).r")
+    assert res.source.contains("vec4(textureLod(sh, vec3(uv, 0.25), 0.0)).r")
+    assert res.source.contains("layout(location = 0) out vec4 marrow_frag0;\n")
+    assert res.source.contains("layout(location = 1) out vec4 marrow_frag1;\n")
+    assert res.source.contains("layout(location = 2) out vec4 marrow_frag2;\n")
+    assert res.source.contains("layout(location = 3) out vec4 marrow_frag3;\n")
+    assert !res.source.contains("marrow_frag4")
+    assert res.source.contains("marrow_frag0 = a * s1;")
+    assert res.source.contains("marrow_frag3 = vec4(s1, s2, 0.0, 1.0);")
+}
+
+test "compat fragdata warns once on disabled draw buffer slot" {
+    let opts: UpgradeOpts = UpgradeOpts {
+        target_version: 330u16,
+        draw_buffers: [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8],
+        strip_layout_binding: true,
+        is_fullscreen_pass: false,
+    }
+    let src: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); gl_FragData[1] = vec4(0.0); gl_FragData[1] = vec4(1.0); }\n"
+    let res: UpgradeResult = upgrade_to_core(src, .Fragment, opts)
+    assert res.source.contains("layout(location = 0) out vec4 marrow_frag0;")
+    assert res.source.contains("layout(location = 1) out vec4 marrow_frag1;")
+    assert res.warnings.len() == 1u64
+    assert tc_has_warning(res.warnings, "gl_FragData[1]")
+}
+
+test "compat legacy texture uniform collision rename" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 120\n")
+    b.push_str("varying vec2 uv;\n")
+    b.push_str("layout(binding = 0) uniform sampler2D texture;\n")
+    b.push_str("void main() { gl_FragColor = texture2D(texture, uv); }\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Fragment, tc_opts(410u16, true, false))
+
+    assert res.changed
+    assert res.source.contains("uniform sampler2D gtexture;")
+    assert res.source.contains("marrow_frag0 = texture(gtexture, uv);")
+    assert tc_has_binding(res.bindings, "gtexture", 0u32)
+
+    // When `gtexture` is already declared, fall back to `marrow_texture`.
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_str("#version 120\n")
+    b2.push_str("uniform sampler2D gtexture;\n")
+    b2.push_str("uniform sampler2D texture;\n")
+    b2.push_str("void main() { gl_FragColor = texture2D(texture, vec2(0.0)) + texture2D(gtexture, vec2(0.0)); }\n")
+    let res2: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b2), .Fragment, tc_opts(330u16, true, false))
+    assert res2.source.contains("uniform sampler2D marrow_texture;")
+    assert res2.source.contains("texture(marrow_texture, vec2(0.0))")
+}
+
+test "compat token boundaries comments strings and line directives" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 120\n")
+    b.push_str("#line 1 1 // shaders/lib/helper.glsl texture2D gl_FragColor\n")
+    b.push_str("// line comment: varying gl_FragColor texture2D(a, b) shadow2D(s, c)\n")
+    b.push_str(tc_blk("block comment:\n#version 110\nvarying gl_FragData[2] texture2D(a, b)"))
+    b.push_str("\n")
+    b.push_str("uniform sampler2D my_texture2D_helper;\n")
+    b.push_str("vec4 texture2D_custom(sampler2D s, vec2 uv) { return texture2D(s, uv); }\n")
+    b.push_str("void main() {\n")
+    b.push_str("    #line 42 1 // keep comment intact\n")
+    b.push_str("    const char_msg = \"texture2D gl_FragColor varying shadow2D(a, b)\";\n")
+    b.push_str("    gl_FragColor = texture2D_custom(my_texture2D_helper, vec2(0.5));\n")
+    b.push_str("}\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Fragment, tc_opts(330u16, true, false))
+
+    assert res.changed
+    assert res.source.contains("#line 1 1 // shaders/lib/helper.glsl texture2D gl_FragColor\n")
+    assert res.source.contains("#line 42 1 // keep comment intact\n")
+    assert res.source.contains("// line comment: varying gl_FragColor texture2D(a, b) shadow2D(s, c)\n")
+    assert res.source.contains("#version 110\nvarying gl_FragData[2] texture2D(a, b)")
+    assert res.source.contains("uniform sampler2D my_texture2D_helper;\n")
+    assert res.source.contains("vec4 texture2D_custom(sampler2D s, vec2 uv) { return texture(s, uv); }\n")
+    assert res.source.contains("\"texture2D gl_FragColor varying shadow2D(a, b)\"")
+    assert res.source.contains("marrow_frag0 = texture2D_custom(my_texture2D_helper, vec2(0.5));")
+    assert !res.source.contains("my_texture_helper")
+    assert !res.source.contains("marrow_frag2")
+}
+
+test "compat define macro body rewrite and geometry varying" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 120\n")
+    b.push_str("#define SAMPLE_SH(s, c) \\\n")
+    b.push_str("    shadow2D(s, c).r\n")
+    b.push_str("uniform sampler2DShadow sh;\n")
+    b.push_str("void main() { gl_FragColor = vec4(SAMPLE_SH(sh, vec3(0.5))); }\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Fragment, tc_opts(330u16, true, false))
+    assert res.source.contains("vec4(texture(s, c)).r")
+
+    let g: UpgradeResult = upgrade_to_core(
+        "#version 150 compatibility\nvarying in vec2 vUv[];\nvarying out vec2 gUv;\nvoid main() {}\n",
+        .Geometry,
+        tc_opts(330u16, true, false),
+    )
+    assert g.source.contains("\nin vec2 vUv[];\n")
+    assert g.source.contains("\nout vec2 gUv;\n")
+}
+
+test "compat multiline layout and unterminated comment resilience" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 410 core\n")
+    b.push_str("layout(\n    std140,\n    binding = 3\n)\nuniform Shared {\n    vec4 v;\n};\n")
+    b.push_str("void main() {}\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Vertex, tc_opts(410u16, true, false))
+    assert res.source.contains("layout(std140)\nuniform Shared")
+    assert tc_has_binding(res.bindings, "Shared", 3u32)
+
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_str("#version 120\n")
+    bad.push_byte(47u8)
+    bad.push_byte(42u8)
+    bad.push_str(" unclosed comment gl_FragColor")
+    let r_bad: UpgradeResult = upgrade_to_core(bytes_buf_to_str(bad), .Fragment, tc_opts(330u16, true, false))
+    assert r_bad.source.contains("gl_FragColor")
+    assert !r_bad.source.contains("marrow_frag0")
+    assert tc_has_warning(r_bad.warnings, "unterminated")
+}
+
+test "compat ifdef extension guard and nonconst layout binding" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 400 compatibility\n")
+    b.push_str("#ifdef GL_ARB_gpu_shader5\n")
+    b.push_str("#extension GL_ARB_gpu_shader5 : enable\n")
+    b.push_str("#endif\n")
+    b.push_str("#line 10 0 // shaders/final.fsh\n")
+    b.push_str("void main() { gl_FragColor = vec4(1.0); }\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Fragment, tc_opts(410u16, true, false))
+    let endif_pos: u64 = tc_find(res.source, "#endif")
+    let decl_pos: u64 = tc_find(res.source, "layout(location = 0) out vec4 marrow_frag0;")
+    let line_pos: u64 = tc_find(res.source, "#line 10 0")
+    assert decl_pos > endif_pos
+    assert decl_pos < line_pos
+
+    let nc: UpgradeResult = upgrade_to_core(
+        "#version 410 core\nlayout(binding = MY_SLOT) uniform sampler2D s;\nvoid main() {}\n",
+        .Fragment,
+        tc_opts(410u16, true, false),
+    )
+    assert nc.source.contains("layout(binding = MY_SLOT)")
+    assert nc.bindings.len() == 0u64
+    assert tc_has_warning(nc.warnings, "non-constant")
+}
+
+test "compat avoids illegal line continuations below glsl 420" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("#version 130\n")
+    b.push_str(tc_blk("ascii art \\\nnext line"))
+    b.push_str("\n")
+    b.push_str("// trailing slash \\\n")
+    b.push_str("#define ADD_ONE(x) \\\n    ((x) + 1.0)\n")
+    b.push_str("void main() { gl_FragColor = vec4(ADD_ONE(0.0)); }\n")
+    let res: UpgradeResult = upgrade_to_core(bytes_buf_to_str(b), .Fragment, tc_opts(410u16, true, false))
+    assert !res.source.contains("\\\n")
+    assert res.source.contains("ascii art \\ \nnext line")
+    assert res.source.contains("// trailing slash \\ \n")
+    assert res.source.contains("#define ADD_ONE(x)")
+    assert res.source.contains("((x) + 1.0)")
+}

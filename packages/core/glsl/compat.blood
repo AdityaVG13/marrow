@@ -1,0 +1,1730 @@
+namespace glsl
+
+// Clean-room OpenGL 3.3 / 4.1 Core profile GLSL upgrader (including macOS GL 4.1 Core).
+// Translates legacy `#version 120/130/150/330/400/410 [compatibility]` shaders to
+// `#version 330 core` or `#version 410 core` in a single comment-, string-, and
+// token-boundary-aware pass with zero external I/O (`caps: []`).
+
+/// ASCII double quote byte (`'"'`).
+priv const CC_DQUOTE: u8 = 34u8
+/// ASCII hash byte (`'#'`).
+priv const CC_HASH: u8 = 35u8
+/// ASCII single quote byte (`'\''`).
+priv const CC_SQUOTE: u8 = 39u8
+/// ASCII left parenthesis byte (`'('`).
+priv const CC_LPAREN: u8 = 40u8
+/// ASCII right parenthesis byte (`')'`).
+priv const CC_RPAREN: u8 = 41u8
+/// ASCII comma byte (`','`).
+priv const CC_COMMA: u8 = 44u8
+/// ASCII period byte (`'.'`).
+priv const CC_DOT: u8 = 46u8
+/// ASCII colon byte (`':'`).
+priv const CC_COLON: u8 = 58u8
+/// ASCII semicolon byte (`';'`).
+priv const CC_SEMI: u8 = 59u8
+/// ASCII equals byte (`'='`).
+priv const CC_EQ: u8 = 61u8
+/// ASCII left bracket byte (`'['`).
+priv const CC_LBRACK: u8 = 91u8
+/// ASCII right bracket byte (`']'`).
+priv const CC_RBRACK: u8 = 93u8
+/// ASCII left brace byte (`'{'`).
+priv const CC_LBRACE: u8 = 123u8
+/// ASCII right brace byte (`'}'`).
+priv const CC_RBRACE: u8 = 125u8
+/// ASCII carriage return byte (`'\r'`).
+priv const CC_CR: u8 = 13u8
+/// ASCII line feed byte (`'\n'`).
+priv const CC_LF: u8 = 10u8
+/// Maximum value representable in an unsigned 32-bit binding index.
+priv const CC_MAX_U32: u64 = 4_294_967_295u64
+/// Maximum number of `gl_FragData[k]` slots tracked in the 16-bit usage mask.
+priv const CC_MAX_FRAG_SLOTS: u64 = 16u64
+/// Standard OpenGL MRT draw-buffer slot count (`draw_buffers` array length).
+priv const CC_DRAW_BUFFER_SLOTS: u64 = 8u64
+
+/// Programmable GLSL shader stage passed to `upgrade_to_core`.
+@derive(Copy, Eq)
+pub enum GlslStage {
+    /// Vertex shader stage (`.vsh`).
+    Vertex,
+    /// Fragment shader stage (`.fsh`).
+    Fragment,
+    /// Geometry shader stage (`.gsh`).
+    Geometry,
+}
+
+/// Options controlling GLSL Core-profile translation in `upgrade_to_core`.
+@derive(Copy, Eq)
+pub struct UpgradeOpts {
+    /// Target GLSL Core version (`330` or `410`; values below `330` clamp to `330`).
+    pub target_version: u16,
+    /// Logical `colortex` target per MRT draw-buffer slot (`0..=15`), or `-1` when unused.
+    pub draw_buffers: [i8; 8],
+    /// Strip `binding = N` layout qualifiers on samplers and UBOs, recording `(name, N)` in `bindings`.
+    pub strip_layout_binding: bool,
+    /// When `true` in `GlslStage.Vertex`, bridge `gl_Vertex` and `gl_MultiTexCoord0` from a `[0, 1]^2` quad.
+    pub is_fullscreen_pass: bool,
+}
+
+/// Creates default `UpgradeOpts` targeting `target_version` with all draw-buffer slots
+/// unset (`-1`), `strip_layout_binding` enabled when `target_version <= 410`, and
+/// `is_fullscreen_pass` disabled.
+pub fn UpgradeOpts.new(target_version: u16) -> UpgradeOpts {
+    UpgradeOpts {
+        target_version: target_version,
+        draw_buffers: [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8],
+        strip_layout_binding: target_version <= 410u16,
+        is_fullscreen_pass: false,
+    }
+}
+
+/// Result produced by `upgrade_to_core`.
+pub struct UpgradeResult {
+    /// Upgraded GLSL source targeting `#version <target_version> core`.
+    pub source: str,
+    /// Stripped `(uniform_name, binding)` pairs emitted in source order for `glUniform1i` / `glUniformBlockBinding`.
+    pub bindings: Vec<(str, u32)>,
+    /// `true` when `source` differs byte-for-byte from the input shader text.
+    pub changed: bool,
+    /// Non-fatal diagnostics recorded while upgrading the shader.
+    pub warnings: Vec<str>,
+}
+
+/// Parsed classification of a single comma-separated item inside `layout(...)`.
+@derive(Copy)
+priv struct CompatLayoutItem {
+    /// `0` = other qualifier, `1` = constant `binding = N`, `2` = non-constant or invalid `binding`.
+    priv kind: u8,
+    /// Parsed `u32` binding index when `kind == 1`.
+    priv value: u32,
+}
+
+/// Mutable scanner and rewrite state for a single `upgrade_to_core` invocation.
+priv struct CompatState {
+    priv stage: GlslStage,
+    priv target_version: u16,
+    priv draw_buffers: [i8; 8],
+    priv has_any_draw_buf: bool,
+    priv strip_layout_binding: bool,
+    priv is_fullscreen_pass: bool,
+    priv rename_texture_to: str,
+    priv in_block_comment: bool,
+    priv saw_version: bool,
+    priv saw_code: bool,
+    priv pp_depth: u32,
+    priv top_if_has_ext: bool,
+    priv top_if_has_code: bool,
+    priv insert_at: u64,
+    priv paren_depth: u32,
+    priv wrap_close_depths: Vec<u32>,
+    priv prev_was_dot: bool,
+    priv in_uniform_decl: bool,
+    priv need_pos: bool,
+    priv need_quad_pos: bool,
+    priv need_uv: bool,
+    priv need_lightmap: bool,
+    priv need_color: bool,
+    priv need_normal: bool,
+    priv need_mvp: bool,
+    priv need_mvp_inv: bool,
+    priv need_mv: bool,
+    priv need_proj: bool,
+    priv need_mv_inv: bool,
+    priv need_proj_inv: bool,
+    priv need_normal_mat: bool,
+    priv need_tex_mat: bool,
+    priv need_fog: bool,
+    priv need_fog_frag_coord: bool,
+    priv used_frag_mask: u16,
+    priv warned_frag_mask: u16,
+    priv warned_nonconst_frag: bool,
+    priv body: std.bytes.Bytes,
+    priv bindings: Vec<(str, u32)>,
+    priv warnings: Vec<str>,
+}
+
+/// Returns `true` when `b` is an ASCII decimal digit (`'0'..='9'`).
+priv fn compat_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Returns `true` when byte slice `raw` equals UTF-8 string `lit` exactly.
+priv fn compat_bytes_eq(raw: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    raw.len() == lb.len() && starts_at(raw, 0u64, lit)
+}
+
+/// Returns `true` when byte slices `a` and `b` have identical length and contents.
+priv fn compat_slices_eq(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.cmp(a, b) is .Equal
+}
+
+/// Returns `true` when at least one slot in `bufs` is non-negative.
+priv fn compat_has_any_draw_buf(bufs: [i8; 8]) -> bool {
+    let i: u64 = 0u64
+    while i < CC_DRAW_BUFFER_SLOTS {
+        if bufs[i] >= 0i8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Normalizes `requested` target GLSL Core version into a supported range (`330..=460`).
+priv fn compat_resolve_target(requested: u16, mut warnings: Vec<str>) -> u16 {
+    if requested < 330u16 {
+        warnings.push(concat3(
+            "target_version ",
+            concat_str_u64("", requested.to_u64()),
+            " is below 330; clamped to 330",
+        ))
+        330u16
+    } else if requested > 460u16 {
+        warnings.push(concat3(
+            "target_version ",
+            concat_str_u64("", requested.to_u64()),
+            " is above 460; clamped to 410",
+        ))
+        410u16
+    } else {
+        requested
+    }
+}
+
+/// Returns `true` when `id` names a GLSL `sampler*`, `isampler*`, or `usampler*` type.
+priv fn compat_is_sampler_type(id: [u8]) -> bool {
+    (starts_at(id, 0u64, "sampler") && id.len() > 7u64)
+        || (starts_at(id, 0u64, "isampler") && id.len() > 8u64)
+        || (starts_at(id, 0u64, "usampler") && id.len() > 8u64)
+}
+
+/// Returns `true` when `id` names a GLSL `image*`, `iimage*`, or `uimage*` type.
+priv fn compat_is_image_type(id: [u8]) -> bool {
+    let off: u64 = if starts_at(id, 0u64, "image") {
+        5u64
+    } else if starts_at(id, 0u64, "iimage") || starts_at(id, 0u64, "uimage") {
+        6u64
+    } else {
+        return false
+    }
+    let tail: [u8] = id[off..id.len()]
+    starts_at(tail, 0u64, "1D")
+        || starts_at(tail, 0u64, "2D")
+        || starts_at(tail, 0u64, "3D")
+        || starts_at(tail, 0u64, "Cube")
+        || starts_at(tail, 0u64, "Buffer")
+}
+
+/// Returns `true` when `id` is a GLSL storage, memory, or precision qualifier
+/// allowed between `layout(...)` and a uniform type or block name.
+priv fn compat_is_decl_qualifier(id: [u8]) -> bool {
+    compat_bytes_eq(id, "readonly")
+        || compat_bytes_eq(id, "writeonly")
+        || compat_bytes_eq(id, "coherent")
+        || compat_bytes_eq(id, "volatile")
+        || compat_bytes_eq(id, "restrict")
+        || compat_bytes_eq(id, "invariant")
+        || compat_bytes_eq(id, "precise")
+        || compat_bytes_eq(id, "highp")
+        || compat_bytes_eq(id, "mediump")
+        || compat_bytes_eq(id, "lowp")
+        || compat_bytes_eq(id, "const")
+}
+
+/// Advances past a quoted literal starting at `pos` inside `raw[0..end]`, handling backslash escapes.
+priv fn compat_skip_string(raw: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return end
+    }
+    let quote: u8 = raw[pos]
+    let p: u64 = pos + 1u64
+    while p < end {
+        let c: u8 = raw[p]
+        if c == CH_BSLASH && p + 1u64 < end {
+            p += 2u64
+        } else if c == quote {
+            return p + 1u64
+        } else if c == CC_LF {
+            return p
+        } else {
+            p += 1u64
+        }
+    }
+    end
+}
+
+/// Advances past a C-style block comment opening at `pos` inside `raw[0..end]`.
+priv fn compat_skip_block_comment(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos + 2u64
+    while p < end {
+        if is_block_close_at(raw, p, end) {
+            return p + 2u64
+        }
+        p += 1u64
+    }
+    end
+}
+
+/// Advances past a `//` line comment starting at `pos` up to (not including) `\r` or `\n`.
+priv fn compat_skip_line_comment(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos + 2u64
+    while p < end && raw[p] != CC_LF && raw[p] != CC_CR {
+        p += 1u64
+    }
+    p
+}
+
+/// Advances `pos` past ASCII whitespace, `//` line comments, and C-style block comments.
+priv fn compat_skip_ws_comments(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    while p < end {
+        if is_ws(raw[p]) {
+            p += 1u64
+        } else if is_line_comment_at(raw, p, end) {
+            p = compat_skip_line_comment(raw, p, end)
+        } else if is_block_open_at(raw, p, end) {
+            p = compat_skip_block_comment(raw, p, end)
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Advances `pos` past a GLSL preprocessor line-continuation sequence (`\` + `\n` or `\` + `\r\n`).
+priv fn compat_skip_line_splice(raw: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end || raw[pos] != CH_BSLASH {
+        return pos
+    }
+    if pos + 1u64 < end && raw[pos + 1u64] == CC_LF {
+        pos + 2u64
+    } else if pos + 2u64 < end && raw[pos + 1u64] == CC_CR && raw[pos + 2u64] == CC_LF {
+        pos + 3u64
+    } else {
+        pos
+    }
+}
+
+/// Appends comment bytes `raw[start..end]` to `out`. When `escape_eol_bslash` is `true`
+/// (GLSL Core versions below `420`, where line continuation is not enabled), inserts a
+/// single space after any `\\` immediately followed by `\r` or `\n` so strict compilers
+/// do not reject trailing backslashes inside ASCII-art or line comments.
+priv fn compat_push_comment_slice(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    full_end: u64,
+    escape_eol_bslash: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if !escape_eol_bslash {
+        out.push_bytes(raw[start..end])
+        return
+    }
+    let chunk: u64 = start
+    let p: u64 = start
+    while p < end {
+        if raw[p] == CH_BSLASH && compat_skip_line_splice(raw, p, full_end) > p {
+            out.push_bytes(raw[chunk..p + 1u64])
+            out.push_byte(32u8)
+            chunk = p + 1u64
+        }
+        p += 1u64
+    }
+    if chunk < end {
+        out.push_bytes(raw[chunk..end])
+    }
+}
+
+/// Appends `raw[start..end]` to `out`, flattening `\\` + newline continuations into a
+/// single space when `flatten_splice` is `true` (GLSL Core versions below `420`).
+priv fn compat_push_spliced_slice(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    flatten_splice: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if !flatten_splice {
+        out.push_bytes(raw[start..end])
+        return
+    }
+    let chunk: u64 = start
+    let p: u64 = start
+    while p < end {
+        let after: u64 = compat_skip_line_splice(raw, p, end)
+        if after > p {
+            if chunk < p {
+                out.push_bytes(raw[chunk..p])
+            }
+            out.push_byte(32u8)
+            p = after
+            chunk = after
+        } else {
+            p += 1u64
+        }
+    }
+    if chunk < end {
+        out.push_bytes(raw[chunk..end])
+    }
+}
+
+/// Finds the end offset (excluding trailing `\r`/`\n`) of the physical line starting at `pos`.
+priv fn compat_find_line_content_end(raw: [u8], pos: u64, end: u64) -> u64 {
+    let p: u64 = pos
+    while p < end && raw[p] != CC_LF && raw[p] != CC_CR {
+        p += 1u64
+    }
+    p
+}
+
+/// Returns the offset immediately after the newline terminating `content_end` (handling CRLF/LF/CR).
+priv fn compat_after_newline(raw: [u8], content_end: u64, end: u64) -> u64 {
+    if content_end >= end {
+        end
+    } else if raw[content_end] == CC_CR {
+        if content_end + 1u64 < end && raw[content_end + 1u64] == CC_LF {
+            content_end + 2u64
+        } else {
+            content_end + 1u64
+        }
+    } else if raw[content_end] == CC_LF {
+        content_end + 1u64
+    } else {
+        content_end
+    }
+}
+
+/// Returns `true` when `raw[start..content_end]` ends with a preprocessor line-continuation backslash.
+priv fn compat_ends_with_backslash(raw: [u8], start: u64, content_end: u64) -> bool {
+    content_end > start && raw[content_end - 1u64] == CH_BSLASH
+}
+
+/// Scans `raw[start..end]` to return the updated `in_block_comment` flag after traversing it.
+priv fn compat_scan_block_comment_state(raw: [u8], start: u64, end: u64, initial: bool) -> bool {
+    let in_blk: bool = initial
+    let p: u64 = start
+    while p < end {
+        if in_blk {
+            if is_block_close_at(raw, p, end) {
+                in_blk = false
+                p += 2u64
+            } else {
+                p += 1u64
+            }
+        } else if is_line_comment_at(raw, p, end) {
+            p = compat_skip_line_comment(raw, p, end)
+        } else if is_block_open_at(raw, p, end) {
+            in_blk = true
+            p += 2u64
+        } else if raw[p] == CC_DQUOTE || raw[p] == CC_SQUOTE {
+            p = compat_skip_string(raw, p, end)
+        } else {
+            p += 1u64
+        }
+    }
+    in_blk
+}
+
+/// Pre-scans `raw` (ignoring comments, strings, and `#` directive lines) for a legacy
+/// `uniform sampler* texture;` declaration that would shadow built-in `texture(...)` in
+/// GLSL 330/410 Core. Returns `"gtexture"` (or `"marrow_texture"` if `gtexture` already
+/// appears), or `""` when no renaming is needed.
+priv fn compat_detect_texture_rename(raw: [u8]) -> str {
+    let n: u64 = raw.len()
+    let p: u64 = 0u64
+    let at_line_start: bool = true
+    let in_blk: bool = false
+    let paren_depth: u32 = 0u32
+    let seen_uniform: bool = false
+    let seen_sampler: bool = false
+    let has_texture_uni: bool = false
+    let has_gtexture: bool = false
+
+    while p < n {
+        if in_blk {
+            if is_block_close_at(raw, p, n) {
+                in_blk = false
+                p += 2u64
+            } else {
+                if raw[p] == CC_LF {
+                    at_line_start = true
+                }
+                p += 1u64
+            }
+        } else if at_line_start && is_hspace(raw[p]) {
+            p += 1u64
+        } else if at_line_start && raw[p] == CC_HASH {
+            let ce: u64 = compat_find_line_content_end(raw, p, n)
+            p = compat_after_newline(raw, ce, n)
+            while compat_ends_with_backslash(raw, 0u64, ce) && p < n {
+                ce = compat_find_line_content_end(raw, p, n)
+                p = compat_after_newline(raw, ce, n)
+            }
+            at_line_start = true
+        } else if is_line_comment_at(raw, p, n) {
+            p = compat_skip_line_comment(raw, p, n)
+            at_line_start = false
+        } else if is_block_open_at(raw, p, n) {
+            in_blk = true
+            p += 2u64
+            at_line_start = false
+        } else if raw[p] == CC_DQUOTE || raw[p] == CC_SQUOTE {
+            p = compat_skip_string(raw, p, n)
+            at_line_start = false
+        } else if raw[p] == CC_LF {
+            p += 1u64
+            at_line_start = true
+        } else if is_ws(raw[p]) {
+            p += 1u64
+        } else if is_ident_start(raw[p]) {
+            let ie: u64 = scan_ident_end(raw, p, n)
+            let id: [u8] = raw[p..ie]
+            if compat_bytes_eq(id, "gtexture") {
+                has_gtexture = true
+            }
+            if paren_depth == 0u32 {
+                if compat_bytes_eq(id, "uniform") {
+                    seen_uniform = true
+                    seen_sampler = false
+                } else if seen_uniform && !seen_sampler {
+                    if compat_is_sampler_type(id) {
+                        seen_sampler = true
+                    } else if !compat_is_decl_qualifier(id) && !compat_bytes_eq(id, "layout") {
+                        seen_uniform = false
+                    }
+                } else if seen_uniform && seen_sampler {
+                    if compat_bytes_eq(id, "texture") {
+                        has_texture_uni = true
+                    }
+                }
+            }
+            p = ie
+            at_line_start = false
+        } else if compat_is_digit(raw[p]) {
+            while p < n && (is_ident_cont(raw[p]) || raw[p] == CC_DOT) {
+                p += 1u64
+            }
+            at_line_start = false
+        } else {
+            let c: u8 = raw[p]
+            if c == CC_LPAREN {
+                paren_depth += 1u32
+            } else if c == CC_RPAREN && paren_depth > 0u32 {
+                paren_depth -= 1u32
+            } else if c == CC_SEMI || c == CC_LBRACE || c == CC_RBRACE {
+                seen_uniform = false
+                seen_sampler = false
+            }
+            p += 1u64
+            at_line_start = false
+        }
+    }
+
+    if !has_texture_uni {
+        ""
+    } else if has_gtexture {
+        "marrow_texture"
+    } else {
+        "gtexture"
+    }
+}
+
+/// Parses an unsigned decimal integer (allowing a trailing `u` or `U` suffix) from `raw`.
+priv fn compat_parse_glsl_uint(raw: [u8]) -> Option<u32> {
+    let end: u64 = raw.len()
+    if end > 0u64 && (raw[end - 1u64] == 'u' || raw[end - 1u64] == 'U') {
+        end -= 1u64
+    }
+    let v: u64 = parse_u64_strict(raw[0u64..end])?
+    if v > CC_MAX_U32 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Appends `#version <target> core` to `out`.
+priv fn compat_push_version_header(mut out: std.bytes.Bytes, target: u16) {
+    out.push_str("#version ")
+    out.push_u64(target.to_u64())
+    out.push_str(" core")
+}
+
+/// Marks that non-preprocessor GLSL code has started in `st`.
+priv fn compat_mark_code(mut st: CompatState) {
+    if !st.saw_code {
+        st.saw_code = true
+    }
+    if st.pp_depth > 0u32 {
+        st.top_if_has_code = true
+    }
+}
+
+/// Processes a `#version` directive line spanning `raw[line_start..after_nl]`.
+priv fn compat_process_version(
+    raw: [u8],
+    line_start: u64,
+    dir_end: u64,
+    content_end: u64,
+    after_nl: u64,
+    mut st: CompatState,
+) {
+    if st.saw_version {
+        st.warnings.push("commented out duplicate #version directive")
+        st.body.push_str("// marrow-compat: duplicate ")
+        let trimmed: u64 = skip_hspace(raw, line_start, content_end)
+        let opens_blk: bool = compat_scan_block_comment_state(raw, trimmed, content_end, false)
+        st.body.push_bytes(raw[trimmed..after_nl])
+        if opens_blk {
+            st.in_block_comment = false
+        }
+        return
+    }
+    st.saw_version = true
+
+    let p: u64 = skip_hspace(raw, dir_end, content_end)
+    let num_start: u64 = p
+    while p < content_end && compat_is_digit(raw[p]) {
+        p += 1u64
+    }
+    let parsed_ver_opt: Option<u64> = parse_u64_strict(raw[num_start..p])
+
+    let p2: u64 = skip_hspace(raw, p, content_end)
+    let prof_start: u64 = p2
+    let prof_end: u64 = scan_ident_end(raw, prof_start, content_end)
+    let prof: [u8] = raw[prof_start..prof_end]
+    let is_known_prof: bool = compat_bytes_eq(prof, "core")
+        || compat_bytes_eq(prof, "compatibility")
+        || compat_bytes_eq(prof, "es")
+    let trail_start: u64 = if is_known_prof { prof_end } else { p }
+
+    if parsed_ver_opt is .Some(v) {
+        if compat_bytes_eq(prof, "es") {
+            st.warnings.push(concat3(
+                "rewrote #version es profile to ",
+                concat_str_u64("", st.target_version.to_u64()),
+                " core",
+            ))
+        } else if v > st.target_version.to_u64() {
+            st.warnings.push(concat3(
+                concat_str_u64("downgraded #version ", v),
+                concat_str_u64(" to ", st.target_version.to_u64()),
+                " core",
+            ))
+        }
+        if v == st.target_version.to_u64() && compat_bytes_eq(prof, "core") {
+            st.body.push_bytes(raw[line_start..after_nl])
+            st.in_block_comment = compat_scan_block_comment_state(raw, trail_start, content_end, false)
+            if !st.saw_code && st.pp_depth == 0u32 {
+                st.insert_at = st.body.len()
+            }
+            return
+        }
+    }
+
+    compat_push_version_header(mut st.body, st.target_version)
+    st.body.push_bytes(raw[trail_start..after_nl])
+    st.in_block_comment = compat_scan_block_comment_state(raw, trail_start, content_end, false)
+    if !st.saw_code && st.pp_depth == 0u32 {
+        st.insert_at = st.body.len()
+    }
+}
+
+/// Returns `true` when `name` is an obsolete legacy GLSL extension stripped for Core profile.
+priv fn compat_is_obsolete_extension(name: [u8]) -> bool {
+    compat_bytes_eq(name, "GL_ARB_shader_texture_lod")
+        || compat_bytes_eq(name, "GL_ARB_explicit_attrib_location")
+        || compat_bytes_eq(name, "GL_EXT_gpu_shader4")
+}
+
+/// Returns the byte offset of the first block-comment opener (`0x2F 0x2A`) that remains
+/// unclosed at `end` inside `raw[start..end]`, or `end` when none remains open.
+priv fn compat_find_unclosed_block_open(raw: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    while p < end {
+        if is_line_comment_at(raw, p, end) {
+            return end
+        } else if is_block_open_at(raw, p, end) {
+            let after: u64 = compat_skip_block_comment(raw, p, end)
+            if after >= end && !(end >= p + 4u64 && is_block_close_at(raw, end - 2u64, end)) {
+                return p
+            }
+            p = after
+        } else {
+            p += 1u64
+        }
+    }
+    end
+}
+
+/// Processes an `#extension` directive line spanning `raw[line_start..after_nl]`.
+priv fn compat_process_extension(
+    raw: [u8],
+    line_start: u64,
+    dir_end: u64,
+    content_end: u64,
+    after_nl: u64,
+    mut st: CompatState,
+) {
+    let p: u64 = skip_hspace(raw, dir_end, content_end)
+    let name_end: u64 = scan_ident_end(raw, p, content_end)
+    let name: [u8] = raw[p..name_end]
+
+    let p2: u64 = skip_hspace(raw, name_end, content_end)
+    let beh_start: u64 = p2
+    let beh_end: u64 = p2
+    if p2 < content_end && raw[p2] == CC_COLON {
+        beh_start = skip_hspace(raw, p2 + 1u64, content_end)
+        beh_end = scan_ident_end(raw, beh_start, content_end)
+    }
+    let behavior: [u8] = raw[beh_start..beh_end]
+
+    if compat_is_obsolete_extension(name) {
+        let name_str: str = raw_to_str(name)
+        st.warnings.push(concat3("stripped obsolete extension ", name_str, ""))
+        let trimmed: u64 = skip_hspace(raw, line_start, content_end)
+        let unclosed: u64 = compat_find_unclosed_block_open(raw, beh_end, content_end)
+        st.body.push_str("// marrow-compat: stripped ")
+        if unclosed < content_end {
+            st.body.push_bytes(raw[trimmed..unclosed])
+            st.body.push_byte(CC_LF)
+            st.body.push_bytes(raw[unclosed..after_nl])
+            st.in_block_comment = true
+        } else {
+            st.body.push_bytes(raw[trimmed..after_nl])
+        }
+    } else if compat_bytes_eq(name, "GL_ARB_derivative_control")
+        && st.target_version < 450u16
+        && !compat_bytes_eq(behavior, "disable")
+    {
+        st.warnings.push(concat3(
+            "kept extension GL_ARB_derivative_control (not core in GLSL ",
+            concat_str_u64("", st.target_version.to_u64()),
+            ")",
+        ))
+        let trail: u64 = skip_hspace(raw, beh_end, content_end)
+        let has_line_note: bool = is_line_comment_at(raw, trail, content_end)
+        let unclosed: u64 = compat_find_unclosed_block_open(raw, trail, content_end)
+        if !has_line_note && unclosed >= content_end {
+            st.body.push_bytes(raw[line_start..content_end])
+            st.body.push_str(" // note: core in GLSL 450; requires GL_ARB_derivative_control")
+            st.body.push_bytes(raw[content_end..after_nl])
+        } else {
+            st.body.push_bytes(raw[line_start..after_nl])
+            st.in_block_comment = compat_scan_block_comment_state(raw, trail, content_end, false)
+        }
+    } else {
+        st.body.push_bytes(raw[line_start..after_nl])
+        st.in_block_comment = compat_scan_block_comment_state(raw, beh_end, content_end, false)
+    }
+
+    if !st.saw_code {
+        if st.pp_depth == 0u32 {
+            st.insert_at = st.body.len()
+        } else {
+            st.top_if_has_ext = true
+        }
+    }
+}
+
+/// Processes a `#define` directive (including trailing `\` line continuations), preserving
+/// the macro name and parameter list verbatim while rewriting legacy identifiers inside the body.
+priv fn compat_process_define(
+    raw: [u8],
+    line_start: u64,
+    dir_end: u64,
+    n: u64,
+    mut st: CompatState,
+) -> u64 {
+    let ce: u64 = compat_find_line_content_end(raw, line_start, n)
+    let after_nl: u64 = compat_after_newline(raw, ce, n)
+    while compat_ends_with_backslash(raw, line_start, ce) && after_nl < n {
+        ce = compat_find_line_content_end(raw, after_nl, n)
+        after_nl = compat_after_newline(raw, ce, n)
+    }
+
+    let p: u64 = skip_hspace(raw, dir_end, ce)
+    let name_end: u64 = scan_ident_end(raw, p, ce)
+    let body_start: u64 = name_end
+    // Function-like macro parameter lists have no whitespace between name and `(`.
+    if body_start < ce && raw[body_start] == CC_LPAREN {
+        let q: u64 = body_start + 1u64
+        while q < ce && raw[q] != CC_RPAREN {
+            q += 1u64
+        }
+        if q < ce {
+            body_start = q + 1u64
+        } else {
+            body_start = ce
+        }
+    }
+
+    compat_push_spliced_slice(raw, line_start, body_start, st.target_version < 420u16, mut st.body)
+
+    let saved_paren: u32 = st.paren_depth
+    let saved_wrap_len: u64 = st.wrap_close_depths.len()
+    let saved_saw_code: bool = st.saw_code
+    let saved_prev_dot: bool = st.prev_was_dot
+    let saved_in_uni: bool = st.in_uniform_decl
+
+    st.paren_depth = 0u32
+    st.prev_was_dot = false
+    st.in_uniform_decl = false
+
+    compat_emit_tokens(raw, body_start, ce, ce, false, true, mut st)
+
+    while st.wrap_close_depths.len() > saved_wrap_len {
+        let _: u32 = st.wrap_close_depths.pop() catch { NotFound => 0u32 }
+    }
+    st.paren_depth = saved_paren
+    st.saw_code = saved_saw_code
+    st.prev_was_dot = saved_prev_dot
+    st.in_uniform_decl = saved_in_uni
+
+    st.body.push_bytes(raw[ce..after_nl])
+    after_nl
+}
+
+/// Processes a single preprocessor directive line starting at `line_start` (with `#` at `hash_pos`).
+/// Returns the byte offset immediately after the directive (including newline).
+priv fn compat_process_directive(
+    raw: [u8],
+    line_start: u64,
+    hash_pos: u64,
+    n: u64,
+    mut st: CompatState,
+) -> u64 {
+    let ce: u64 = compat_find_line_content_end(raw, line_start, n)
+    let after_nl: u64 = compat_after_newline(raw, ce, n)
+    let ds: u64 = skip_hspace(raw, hash_pos + 1u64, ce)
+    let de: u64 = scan_ident_end(raw, ds, ce)
+    let dir: [u8] = raw[ds..de]
+
+    if compat_bytes_eq(dir, "version") {
+        compat_process_version(raw, line_start, de, ce, after_nl, mut st)
+        return after_nl
+    }
+    if compat_bytes_eq(dir, "extension") {
+        compat_process_extension(raw, line_start, de, ce, after_nl, mut st)
+        return after_nl
+    }
+    if compat_bytes_eq(dir, "define") {
+        return compat_process_define(raw, line_start, de, n, mut st)
+    }
+
+    // Track conditional nesting so declarations injected after leading `#extension`
+    // blocks never land inside an active `#if` branch.
+    if compat_bytes_eq(dir, "if")
+        || compat_bytes_eq(dir, "ifdef")
+        || compat_bytes_eq(dir, "ifndef")
+    {
+        if st.pp_depth == 0u32 {
+            st.top_if_has_ext = false
+            st.top_if_has_code = false
+        }
+        st.pp_depth += 1u32
+    } else if compat_bytes_eq(dir, "endif") {
+        if st.pp_depth > 0u32 {
+            st.pp_depth -= 1u32
+        }
+    }
+
+    // Preserve `#line`, `#if*`, `#else`, `#elif`, `#endif`, `#undef`, `#pragma`, `#error`, etc. verbatim.
+    let end_ce: u64 = ce
+    let end_nl: u64 = after_nl
+    while compat_ends_with_backslash(raw, line_start, end_ce) && end_nl < n {
+        end_ce = compat_find_line_content_end(raw, end_nl, n)
+        end_nl = compat_after_newline(raw, end_ce, n)
+    }
+    compat_push_spliced_slice(raw, line_start, end_nl, st.target_version < 420u16, mut st.body)
+    st.in_block_comment = compat_scan_block_comment_state(raw, de, end_ce, false)
+
+    if compat_bytes_eq(dir, "endif")
+        && !st.saw_code
+        && st.pp_depth == 0u32
+        && st.top_if_has_ext
+        && !st.top_if_has_code
+    {
+        st.insert_at = st.body.len()
+    }
+    end_nl
+}
+
+/// Classifies a single trimmed comma-separated item `raw[a..b]` inside `layout(...)`.
+priv fn compat_classify_layout_item(raw: [u8], a: u64, b: u64) -> CompatLayoutItem {
+    let p: u64 = compat_skip_ws_comments(raw, a, b)
+    let ie: u64 = scan_ident_end(raw, p, b)
+    if !compat_bytes_eq(raw[p..ie], "binding") {
+        return CompatLayoutItem { kind: 0u8, value: 0u32 }
+    }
+    let p2: u64 = compat_skip_ws_comments(raw, ie, b)
+    if p2 >= b || raw[p2] != CC_EQ {
+        return CompatLayoutItem { kind: 0u8, value: 0u32 }
+    }
+    let p3: u64 = compat_skip_ws_comments(raw, p2 + 1u64, b)
+    let ve: u64 = p3
+    while ve < b && is_ident_cont(raw[ve]) {
+        ve += 1u64
+    }
+    let trail: u64 = compat_skip_ws_comments(raw, ve, b)
+    if trail < b {
+        return CompatLayoutItem { kind: 2u8, value: 0u32 }
+    }
+    if compat_parse_glsl_uint(raw[p3..ve]) is .Some(v) {
+        CompatLayoutItem { kind: 1u8, value: v }
+    } else {
+        CompatLayoutItem { kind: 2u8, value: 0u32 }
+    }
+}
+
+/// Finds the byte offset of the `)` matching `raw[open_paren] == '('` within `raw[open_paren..end]`.
+priv fn compat_find_matching_rparen(raw: [u8], open_paren: u64, end: u64) -> Option<u64> {
+    if open_paren >= end || raw[open_paren] != CC_LPAREN {
+        return .None
+    }
+    let depth: u32 = 1u32
+    let p: u64 = open_paren + 1u64
+    while p < end {
+        if is_line_comment_at(raw, p, end) {
+            p = compat_skip_line_comment(raw, p, end)
+        } else if is_block_open_at(raw, p, end) {
+            p = compat_skip_block_comment(raw, p, end)
+        } else if raw[p] == CC_DQUOTE || raw[p] == CC_SQUOTE {
+            p = compat_skip_string(raw, p, end)
+        } else if raw[p] == CC_LPAREN {
+            depth += 1u32
+            p += 1u64
+        } else if raw[p] == CC_RPAREN {
+            depth -= 1u32
+            if depth == 0u32 {
+                return .Some(p)
+            }
+            p += 1u64
+        } else {
+            p += 1u64
+        }
+    }
+    .None
+}
+
+/// Attempts to strip `binding = N` from a `layout(...)` qualifier starting right after
+/// `layout` (`ident_end`) when it annotates a sampler, image, or UBO `uniform` declaration.
+/// Returns the next byte offset when rewritten, or `.None` to leave `layout` intact.
+priv fn compat_try_strip_layout(
+    raw: [u8],
+    ident_end: u64,
+    full_end: u64,
+    mut st: CompatState,
+) -> Option<u64> {
+    let lp: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+    if lp >= full_end || raw[lp] != CC_LPAREN {
+        return .None
+    }
+    let rp: u64 = compat_find_matching_rparen(raw, lp, full_end)?
+
+    let kept: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let found_binding: bool = false
+    let binding_val: u32 = 0u32
+    let item_start: u64 = lp + 1u64
+    let depth: u32 = 0u32
+    let p: u64 = lp + 1u64
+
+    while p <= rp {
+        let is_sep: bool = p == rp || (depth == 0u32 && raw[p] == CC_COMMA)
+        if is_sep {
+            let ta: u64 = item_start
+            while ta < p && is_ws(raw[ta]) {
+                ta += 1u64
+            }
+            let tb: u64 = p
+            while tb > ta && is_ws(raw[tb - 1u64]) {
+                tb -= 1u64
+            }
+            if ta < tb {
+                let cls: CompatLayoutItem = compat_classify_layout_item(raw, ta, tb)
+                if cls.kind == 1u8 {
+                    found_binding = true
+                    binding_val = cls.value
+                } else if cls.kind == 2u8 {
+                    st.warnings.push("non-constant layout binding qualifier left unchanged")
+                    return .None
+                } else {
+                    kept.push((ta, tb))
+                }
+            }
+            item_start = p + 1u64
+            p += 1u64
+        } else if is_line_comment_at(raw, p, rp) {
+            p = compat_skip_line_comment(raw, p, rp)
+        } else if is_block_open_at(raw, p, rp) {
+            p = compat_skip_block_comment(raw, p, rp)
+        } else if raw[p] == CC_DQUOTE || raw[p] == CC_SQUOTE {
+            p = compat_skip_string(raw, p, rp)
+        } else if raw[p] == CC_LPAREN {
+            depth += 1u32
+            p += 1u64
+        } else if raw[p] == CC_RPAREN && depth > 0u32 {
+            depth -= 1u32
+            p += 1u64
+        } else {
+            p += 1u64
+        }
+    }
+
+    if !found_binding {
+        return .None
+    }
+
+    // Confirm this layout qualifier applies to a sampler, image, or UBO `uniform` declaration.
+    let saw_uniform: bool = st.in_uniform_decl
+    let q: u64 = compat_skip_ws_comments(raw, rp + 1u64, full_end)
+    while q < full_end {
+        let qe: u64 = scan_ident_end(raw, q, full_end)
+        if qe == q {
+            break
+        }
+        let qid: [u8] = raw[q..qe]
+        if compat_bytes_eq(qid, "uniform") {
+            saw_uniform = true
+            q = compat_skip_ws_comments(raw, qe, full_end)
+        } else if compat_is_decl_qualifier(qid) {
+            q = compat_skip_ws_comments(raw, qe, full_end)
+        } else {
+            break
+        }
+    }
+    if !saw_uniform {
+        return .None
+    }
+
+    let first_end: u64 = scan_ident_end(raw, q, full_end)
+    if first_end == q {
+        return .None
+    }
+    let first_id: [u8] = raw[q..first_end]
+    let after_first: u64 = compat_skip_ws_comments(raw, first_end, full_end)
+
+    let bound_name: str = ""
+    if after_first < full_end && raw[after_first] == CC_LBRACE {
+        // Uniform block (UBO): record the interface block name for `glUniformBlockBinding`.
+        bound_name = raw_to_str(first_id)
+    } else if compat_is_sampler_type(first_id) || compat_is_image_type(first_id) {
+        let var_end: u64 = scan_ident_end(raw, after_first, full_end)
+        if var_end == after_first {
+            return .None
+        }
+        let var_id: [u8] = raw[after_first..var_end]
+        if st.rename_texture_to.len() > 0u64 && compat_bytes_eq(var_id, "texture") {
+            bound_name = st.rename_texture_to.clone()
+        } else {
+            bound_name = raw_to_str(var_id)
+        }
+    } else {
+        return .None
+    }
+
+    let next_pos: u64 = rp + 1u64
+    if kept.len() == 0u64 {
+        next_pos = skip_hspace(raw, next_pos, full_end)
+    } else {
+        st.body.push_str("layout(")
+        let ki: u64 = 0u64
+        while ki < kept.len() {
+            if ki > 0u64 {
+                st.body.push_str(", ")
+            }
+            let span: (u64, u64) = kept[ki]
+            st.body.push_bytes(raw[span.0..span.1])
+            ki += 1u64
+        }
+        st.body.push_byte(CC_RPAREN)
+    }
+    st.bindings.push((move bound_name, binding_val))
+    .Some(next_pos)
+}
+
+/// Attempts to rewrite `gl_FragData[k]` starting right after `gl_FragData` (`ident_end`).
+priv fn compat_try_rewrite_frag_data(
+    raw: [u8],
+    ident_end: u64,
+    full_end: u64,
+    mut st: CompatState,
+) -> Option<u64> {
+    let lb: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+    if lb >= full_end || raw[lb] != CC_LBRACK {
+        return .None
+    }
+    let idx_start: u64 = compat_skip_ws_comments(raw, lb + 1u64, full_end)
+    let idx_end: u64 = idx_start
+    while idx_end < full_end && is_ident_cont(raw[idx_end]) {
+        idx_end += 1u64
+    }
+    let rb: u64 = compat_skip_ws_comments(raw, idx_end, full_end)
+    if rb >= full_end || raw[rb] != CC_RBRACK {
+        if !st.warned_nonconst_frag {
+            st.warned_nonconst_frag = true
+            st.warnings.push("non-constant gl_FragData index left unchanged")
+        }
+        return .None
+    }
+    let k_u32: u32 = match compat_parse_glsl_uint(raw[idx_start..idx_end]) {
+        .Some(v) => v,
+        .None => {
+            if !st.warned_nonconst_frag {
+                st.warned_nonconst_frag = true
+                st.warnings.push("non-constant gl_FragData index left unchanged")
+            }
+            return .None
+        },
+    }
+    let k: u64 = k_u32.to_u64()
+    if k >= CC_MAX_FRAG_SLOTS {
+        if !st.warned_nonconst_frag {
+            st.warned_nonconst_frag = true
+            st.warnings.push(concat3(
+                "gl_FragData[",
+                concat_str_u64("", k),
+                "] index exceeds maximum supported slot 15",
+            ))
+        }
+        return .None
+    }
+
+    let bit: u16 = 1u16 << k.to_u16()
+    st.used_frag_mask = st.used_frag_mask | bit
+    if (st.warned_frag_mask & bit) == 0u16 {
+        if k >= CC_DRAW_BUFFER_SLOTS {
+            st.warned_frag_mask = st.warned_frag_mask | bit
+            st.warnings.push(concat3(
+                "gl_FragData[",
+                concat_str_u64("", k),
+                "] exceeds standard 8 MRT draw buffers",
+            ))
+        } else if st.has_any_draw_buf && st.draw_buffers[k] < 0i8 {
+            st.warned_frag_mask = st.warned_frag_mask | bit
+            st.warnings.push(concat3(
+                "gl_FragData[",
+                concat_str_u64("", k),
+                "] targets disabled draw_buffers slot",
+            ))
+        }
+    }
+
+    st.body.push_str("marrow_frag")
+    st.body.push_u64(k)
+    .Some(rb + 1u64)
+}
+
+/// Attempts to rewrite `ftransform()` starting right after `ftransform` (`ident_end`).
+priv fn compat_try_rewrite_ftransform(
+    raw: [u8],
+    ident_end: u64,
+    full_end: u64,
+    mut st: CompatState,
+) -> Option<u64> {
+    let lp: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+    if lp >= full_end || raw[lp] != CC_LPAREN {
+        return .None
+    }
+    let rp: u64 = compat_skip_ws_comments(raw, lp + 1u64, full_end)
+    if rp >= full_end || raw[rp] != CC_RPAREN {
+        return .None
+    }
+    st.need_mvp = true
+    if st.is_fullscreen_pass {
+        st.need_quad_pos = true
+        st.body.push_str("(marrow_mvp * vec4(marrow_QuadPos, 0.0, 1.0))")
+    } else {
+        st.need_pos = true
+        st.body.push_str("(marrow_mvp * vec4(aPosition, 1.0))")
+    }
+    .Some(rp + 1u64)
+}
+
+/// Returns the GLSL 330+ replacement name for a legacy texture sampling function, or `""`.
+priv fn compat_legacy_tex_fn(id: [u8]) -> str {
+    if compat_bytes_eq(id, "texture2D")
+        || compat_bytes_eq(id, "texture3D")
+        || compat_bytes_eq(id, "textureCube")
+        || compat_bytes_eq(id, "texture1D")
+        || compat_bytes_eq(id, "texture2DRect")
+    {
+        "texture"
+    } else if compat_bytes_eq(id, "texture2DLod")
+        || compat_bytes_eq(id, "texture2DLodARB")
+        || compat_bytes_eq(id, "texture2DLodEXT")
+        || compat_bytes_eq(id, "texture3DLod")
+        || compat_bytes_eq(id, "textureCubeLod")
+        || compat_bytes_eq(id, "texture1DLod")
+    {
+        "textureLod"
+    } else if compat_bytes_eq(id, "texture2DGradARB")
+        || compat_bytes_eq(id, "texture2DGradEXT")
+        || compat_bytes_eq(id, "texture2DGrad")
+        || compat_bytes_eq(id, "textureCubeGradARB")
+    {
+        "textureGrad"
+    } else if compat_bytes_eq(id, "texture2DProj")
+        || compat_bytes_eq(id, "texture2DProjARB")
+        || compat_bytes_eq(id, "texture3DProj")
+        || compat_bytes_eq(id, "texture1DProj")
+        || compat_bytes_eq(id, "texture2DRectProj")
+    {
+        "textureProj"
+    } else if compat_bytes_eq(id, "texture2DProjLod")
+        || compat_bytes_eq(id, "texture2DProjLodARB")
+    {
+        "textureProjLod"
+    } else if compat_bytes_eq(id, "texture2DProjGradARB") {
+        "textureProjGrad"
+    } else {
+        ""
+    }
+}
+
+/// Returns the `vec4(<core_fn>` opening prefix for a legacy `shadow*` function whose return
+/// type narrowed from `vec4` to `float` in GLSL 1.50+ Core, or `""`.
+priv fn compat_legacy_shadow_fn(id: [u8]) -> str {
+    if compat_bytes_eq(id, "shadow2D")
+        || compat_bytes_eq(id, "shadow1D")
+        || compat_bytes_eq(id, "shadow2DRect")
+    {
+        "vec4(texture"
+    } else if compat_bytes_eq(id, "shadow2DLod")
+        || compat_bytes_eq(id, "shadow2DLodARB")
+        || compat_bytes_eq(id, "shadow1DLod")
+    {
+        "vec4(textureLod"
+    } else if compat_bytes_eq(id, "shadow2DProj")
+        || compat_bytes_eq(id, "shadow1DProj")
+        || compat_bytes_eq(id, "shadow2DRectProj")
+    {
+        "vec4(textureProj"
+    } else if compat_bytes_eq(id, "shadow2DProjLod")
+        || compat_bytes_eq(id, "shadow2DProjLodARB")
+    {
+        "vec4(textureProjLod"
+    } else {
+        ""
+    }
+}
+
+/// Rewrites a legacy fixed-function GLSL matrix or fog uniform identifier if `id` matches.
+/// Returns `true` when emitted into `st.body`.
+priv fn compat_try_rewrite_builtin_uniform(id: [u8], mut st: CompatState) -> bool {
+    if compat_bytes_eq(id, "gl_ModelViewProjectionMatrix") {
+        st.need_mvp = true
+        st.body.push_str("marrow_mvp")
+        true
+    } else if compat_bytes_eq(id, "gl_ModelViewProjectionMatrixInverse") {
+        st.need_mvp_inv = true
+        st.body.push_str("marrow_mvp_inv")
+        true
+    } else if compat_bytes_eq(id, "gl_ModelViewMatrix") {
+        st.need_mv = true
+        st.body.push_str("marrow_ModelViewMatrix")
+        true
+    } else if compat_bytes_eq(id, "gl_ProjectionMatrix") {
+        st.need_proj = true
+        st.body.push_str("marrow_ProjectionMatrix")
+        true
+    } else if compat_bytes_eq(id, "gl_ModelViewMatrixInverse") {
+        st.need_mv_inv = true
+        st.body.push_str("marrow_ModelViewMatrixInverse")
+        true
+    } else if compat_bytes_eq(id, "gl_ProjectionMatrixInverse") {
+        st.need_proj_inv = true
+        st.body.push_str("marrow_ProjectionMatrixInverse")
+        true
+    } else if compat_bytes_eq(id, "gl_NormalMatrix") {
+        st.need_normal_mat = true
+        st.body.push_str("marrow_NormalMatrix")
+        true
+    } else if compat_bytes_eq(id, "gl_TextureMatrix") {
+        st.need_tex_mat = true
+        st.body.push_str("marrow_TextureMatrix")
+        true
+    } else if compat_bytes_eq(id, "gl_Fog") {
+        st.need_fog = true
+        st.body.push_str("marrow_Fog")
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when the next non-whitespace, non-comment byte at or after `pos` is `'('`.
+priv fn compat_next_is_lparen(raw: [u8], pos: u64, end: u64) -> bool {
+    let p: u64 = compat_skip_ws_comments(raw, pos, end)
+    p < end && raw[p] == CC_LPAREN
+}
+
+/// Rewrites a single identifier token `raw[start..ident_end]` and returns the next byte offset.
+priv fn compat_rewrite_ident(
+    raw: [u8],
+    start: u64,
+    ident_end: u64,
+    full_end: u64,
+    allow_layout: bool,
+    mut st: CompatState,
+) -> u64 {
+    let id: [u8] = raw[start..ident_end]
+
+    if st.prev_was_dot {
+        st.body.push_bytes(id)
+        return ident_end
+    }
+
+    if allow_layout && compat_bytes_eq(id, "uniform") {
+        st.in_uniform_decl = true
+        st.body.push_bytes(id)
+        return ident_end
+    }
+
+    if allow_layout && st.strip_layout_binding && compat_bytes_eq(id, "layout") {
+        if compat_try_strip_layout(raw, ident_end, full_end, mut st) is .Some(next_p) {
+            return next_p
+        }
+        st.body.push_bytes(id)
+        return ident_end
+    }
+
+    // Legacy `uniform sampler* texture;` renaming (only when not invoked as `texture(...)`).
+    if st.rename_texture_to.len() > 0u64
+        && compat_bytes_eq(id, "texture")
+        && !compat_next_is_lparen(raw, ident_end, full_end)
+    {
+        st.body.push_str(st.rename_texture_to)
+        return ident_end
+    }
+
+    // Legacy texture and shadow sampling calls (rewritten across all stages when followed by `(`).
+    let tex_repl: str = compat_legacy_tex_fn(id)
+    if tex_repl.len() > 0u64 && compat_next_is_lparen(raw, ident_end, full_end) {
+        st.body.push_str(tex_repl)
+        return ident_end
+    }
+
+    let sh_repl: str = compat_legacy_shadow_fn(id)
+    if sh_repl.len() > 0u64 {
+        let lp: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+        if lp < full_end && raw[lp] == CC_LPAREN {
+            // In `#define` bodies (`!allow_layout`), only wrap when a matching `)` exists.
+            let can_wrap: bool = if allow_layout {
+                true
+            } else {
+                compat_find_matching_rparen(raw, lp, full_end) is .Some(_)
+            }
+            if can_wrap {
+                st.wrap_close_depths.push(st.paren_depth)
+                st.paren_depth += 1u32
+                st.body.push_str(sh_repl)
+                st.body.push_bytes(raw[ident_end..lp + 1u64])
+                return lp + 1u64
+            }
+        }
+    }
+
+    // Legacy fixed-function matrix and fog uniforms.
+    if compat_try_rewrite_builtin_uniform(id, mut st) {
+        return ident_end
+    }
+
+    // Stage-specific storage qualifiers and built-in variables.
+    match st.stage {
+        .Vertex => {
+            if compat_bytes_eq(id, "attribute") {
+                st.body.push_str("in")
+                return ident_end
+            }
+            if compat_bytes_eq(id, "varying") {
+                st.body.push_str("out")
+                return ident_end
+            }
+            if compat_bytes_eq(id, "gl_Vertex") {
+                if st.is_fullscreen_pass {
+                    st.need_quad_pos = true
+                    st.body.push_str("vec4(marrow_QuadPos, 0.0, 1.0)")
+                } else {
+                    st.need_pos = true
+                    st.body.push_str("vec4(aPosition, 1.0)")
+                }
+                return ident_end
+            }
+            if compat_bytes_eq(id, "gl_MultiTexCoord0") {
+                if st.is_fullscreen_pass {
+                    st.need_quad_pos = true
+                    st.body.push_str("vec4(marrow_QuadPos, 0.0, 1.0)")
+                } else {
+                    st.need_uv = true
+                    st.body.push_str("vec4(aUv, 0.0, 1.0)")
+                }
+                return ident_end
+            }
+            if compat_bytes_eq(id, "gl_MultiTexCoord1") {
+                st.need_lightmap = true
+                st.body.push_str("vec4(aLightmap, 0.0, 1.0)")
+                return ident_end
+            }
+            if compat_bytes_eq(id, "gl_Color") {
+                if st.is_fullscreen_pass {
+                    st.body.push_str("vec4(1.0)")
+                } else {
+                    st.need_color = true
+                    st.body.push_str("aColor")
+                }
+                return ident_end
+            }
+            if compat_bytes_eq(id, "gl_Normal") {
+                st.need_normal = true
+                st.body.push_str("aNormal")
+                return ident_end
+            }
+            if compat_bytes_eq(id, "ftransform") {
+                if compat_try_rewrite_ftransform(raw, ident_end, full_end, mut st) is .Some(np) {
+                    return np
+                }
+            }
+            if compat_bytes_eq(id, "gl_FogFragCoord") {
+                st.need_fog_frag_coord = true
+                st.body.push_str("marrow_FogFragCoord")
+                return ident_end
+            }
+        },
+        .Fragment => {
+            if compat_bytes_eq(id, "varying") {
+                st.body.push_str("in")
+                return ident_end
+            }
+            if compat_bytes_eq(id, "gl_FragColor") {
+                st.used_frag_mask = st.used_frag_mask | 1u16
+                st.body.push_str("marrow_frag0")
+                return ident_end
+            }
+            if compat_bytes_eq(id, "gl_FragData") {
+                if compat_try_rewrite_frag_data(raw, ident_end, full_end, mut st) is .Some(np) {
+                    return np
+                }
+            }
+            if compat_bytes_eq(id, "gl_FogFragCoord") {
+                st.need_fog_frag_coord = true
+                st.body.push_str("marrow_FogFragCoord")
+                return ident_end
+            }
+        },
+        .Geometry => {
+            if compat_bytes_eq(id, "varying") {
+                let np: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+                let ne: u64 = scan_ident_end(raw, np, full_end)
+                if compat_bytes_eq(raw[np..ne], "in") || compat_bytes_eq(raw[np..ne], "out") {
+                    return skip_hspace(raw, ident_end, full_end)
+                }
+                st.body.push_str("out")
+                return ident_end
+            }
+        },
+    }
+
+    st.body.push_bytes(id)
+    ident_end
+}
+
+/// Scans and rewrites tokens inside `raw[start..limit]`, using `full_end` as the lookahead
+/// bound for multi-line constructs. When `in_define` is `true`, preprocessor `#` lines are
+/// not dispatched as standalone directives and line splices are copied verbatim.
+priv fn compat_emit_tokens(
+    raw: [u8],
+    start: u64,
+    limit: u64,
+    full_end: u64,
+    allow_layout: bool,
+    in_define: bool,
+    mut st: CompatState,
+) {
+    let p: u64 = start
+    let at_line_start: bool = !in_define
+
+    while p < limit {
+        if st.in_block_comment {
+            let chunk_start: u64 = p
+            while p < limit && !is_block_close_at(raw, p, limit) {
+                p += 1u64
+            }
+            if p < limit && is_block_close_at(raw, p, limit) {
+                p += 2u64
+                st.in_block_comment = false
+                at_line_start = false
+            }
+            compat_push_comment_slice(raw, chunk_start, p, full_end, st.target_version < 420u16, mut st.body)
+        } else if !in_define && at_line_start && (is_hspace(raw[p]) || raw[p] == CC_HASH) {
+            let hp: u64 = skip_hspace(raw, p, limit)
+            if hp < limit && raw[hp] == CC_HASH {
+                p = compat_process_directive(raw, p, hp, full_end, mut st)
+                st.prev_was_dot = false
+                at_line_start = true
+            } else {
+                st.body.push_bytes(raw[p..hp])
+                p = hp
+                at_line_start = true
+            }
+        } else if is_line_comment_at(raw, p, limit) {
+            let end_c: u64 = compat_skip_line_comment(raw, p, limit)
+            compat_push_comment_slice(raw, p, end_c, full_end, st.target_version < 420u16, mut st.body)
+            p = end_c
+            at_line_start = false
+        } else if is_block_open_at(raw, p, limit) {
+            st.body.push_bytes(raw[p..p + 2u64])
+            p += 2u64
+            st.in_block_comment = true
+            at_line_start = false
+        } else if raw[p] == CC_DQUOTE || raw[p] == CC_SQUOTE {
+            let end_s: u64 = compat_skip_string(raw, p, limit)
+            st.body.push_bytes(raw[p..end_s])
+            p = end_s
+            st.prev_was_dot = false
+            at_line_start = false
+        } else if raw[p] == CH_BSLASH && compat_skip_line_splice(raw, p, limit) > p {
+            let after_sp: u64 = compat_skip_line_splice(raw, p, limit)
+            if st.target_version < 420u16 {
+                st.body.push_byte(32u8)
+            } else {
+                st.body.push_bytes(raw[p..after_sp])
+            }
+            p = after_sp
+        } else if raw[p] == CC_LF {
+            st.body.push_byte(CC_LF)
+            p += 1u64
+            if !in_define {
+                at_line_start = true
+            }
+        } else if raw[p] == CC_CR || is_hspace(raw[p]) {
+            st.body.push_byte(raw[p])
+            p += 1u64
+        } else if is_ident_start(raw[p]) {
+            compat_mark_code(mut st)
+            let ie: u64 = scan_ident_end(raw, p, limit)
+            p = compat_rewrite_ident(raw, p, ie, full_end, allow_layout, mut st)
+            st.prev_was_dot = false
+            at_line_start = false
+        } else if compat_is_digit(raw[p]) {
+            compat_mark_code(mut st)
+            let ns: u64 = p
+            while p < limit && (is_ident_cont(raw[p]) || raw[p] == CC_DOT) {
+                p += 1u64
+            }
+            st.body.push_bytes(raw[ns..p])
+            st.prev_was_dot = false
+            at_line_start = false
+        } else {
+            let c: u8 = raw[p]
+            compat_mark_code(mut st)
+            st.body.push_byte(c)
+            if c == CC_LPAREN {
+                st.paren_depth += 1u32
+            } else if c == CC_RPAREN && st.paren_depth > 0u32 {
+                st.paren_depth -= 1u32
+                while st.wrap_close_depths.len() > 0u64 {
+                    let top_idx: u64 = st.wrap_close_depths.len() - 1u64
+                    if st.wrap_close_depths[top_idx] == st.paren_depth {
+                        let _: u32 = st.wrap_close_depths.pop() catch { NotFound => 0u32 }
+                        st.body.push_byte(CC_RPAREN)
+                    } else {
+                        break
+                    }
+                }
+            } else if c == CC_SEMI || c == CC_LBRACE || c == CC_RBRACE {
+                st.in_uniform_decl = false
+            }
+            st.prev_was_dot = c == CC_DOT
+            p += 1u64
+            at_line_start = false
+        }
+    }
+}
+
+/// Builds the synthesized GLSL Core compatibility declarations for identifiers actually
+/// referenced during the rewrite pass.
+priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if st.stage is .Vertex {
+        if st.need_quad_pos {
+            d.push_str("layout(location = 0) in vec2 marrow_QuadPos;\n")
+        }
+        if st.need_pos {
+            d.push_str("layout(location = 0) in vec3 aPosition;\n")
+        }
+        if st.need_uv {
+            d.push_str("layout(location = 1) in vec2 aUv;\n")
+        }
+        if st.need_lightmap {
+            d.push_str("layout(location = 2) in vec2 aLightmap;\n")
+        }
+        if st.need_color {
+            d.push_str("layout(location = 3) in vec4 aColor;\n")
+        }
+        if st.need_normal {
+            d.push_str("layout(location = 4) in vec3 aNormal;\n")
+        }
+    }
+
+    if st.need_mvp {
+        d.push_str("uniform mat4 marrow_mvp;\n")
+    }
+    if st.need_mvp_inv {
+        d.push_str("uniform mat4 marrow_mvp_inv;\n")
+    }
+    if st.need_mv {
+        d.push_str("uniform mat4 marrow_ModelViewMatrix;\n")
+    }
+    if st.need_proj {
+        d.push_str("uniform mat4 marrow_ProjectionMatrix;\n")
+    }
+    if st.need_mv_inv {
+        d.push_str("uniform mat4 marrow_ModelViewMatrixInverse;\n")
+    }
+    if st.need_proj_inv {
+        d.push_str("uniform mat4 marrow_ProjectionMatrixInverse;\n")
+    }
+    if st.need_normal_mat {
+        d.push_str("uniform mat3 marrow_NormalMatrix;\n")
+    }
+    if st.need_tex_mat {
+        d.push_str("uniform mat4 marrow_TextureMatrix[8];\n")
+    }
+    if st.need_fog {
+        d.push_str("struct MarrowFogParams { vec4 color; float density; float start; float end; float scale; };\n")
+        d.push_str("uniform MarrowFogParams marrow_Fog;\n")
+    }
+    if st.need_fog_frag_coord {
+        if st.stage is .Vertex {
+            d.push_str("out float marrow_FogFragCoord;\n")
+        } else if st.stage is .Fragment {
+            d.push_str("in float marrow_FogFragCoord;\n")
+        }
+    }
+
+    if st.stage is .Fragment && st.used_frag_mask != 0u16 {
+        let k: u64 = 0u64
+        while k < CC_MAX_FRAG_SLOTS {
+            let bit: u16 = 1u16 << k.to_u16()
+            if (st.used_frag_mask & bit) != 0u16 {
+                d.push_str("layout(location = ")
+                d.push_u64(k)
+                d.push_str(") out vec4 marrow_frag")
+                d.push_u64(k)
+                d.push_str(";\n")
+            }
+            k += 1u64
+        }
+    }
+
+    d
+}
+
+/// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile (`330` or `410`).
+///
+/// Rewrites legacy `#version` headers (prepending one when missing), strips obsolete Core-profile
+/// `#extension` directives (`GL_ARB_shader_texture_lod`, `GL_ARB_explicit_attrib_location`,
+/// `GL_EXT_gpu_shader4`) while keeping `GL_ARB_derivative_control` with a note when needed,
+/// optionally strips `layout(binding = N)` qualifiers on samplers and UBOs into `bindings`,
+/// lowers legacy `attribute`/`varying` qualifiers and fixed-function built-ins (including the
+/// `[0, 1]^2` fullscreen quad bridge when `opts.is_fullscreen_pass` is `true`), wraps
+/// `shadow2D*` calls in `vec4(...)`, rewrites `gl_FragColor`/`gl_FragData[k]` to
+/// `layout(location = k) out vec4 marrow_frag<k>;`, and renames legacy `uniform sampler* texture;`
+/// declarations so they do not shadow `texture(...)`. Comments, string literals, `#line`
+/// directives, and unrelated identifiers sharing a substring are preserved untouched.
+pub fn upgrade_to_core(src: str, stage: GlslStage, opts: UpgradeOpts) -> UpgradeResult {
+    let orig_raw: [u8] = src
+    let raw: [u8] = strip_bom(orig_raw)
+    let warnings: Vec<str> = Vec.new<str>()
+    let target: u16 = compat_resolve_target(opts.target_version, mut warnings)
+    let rename_tex: str = compat_detect_texture_rename(raw)
+
+    let st: CompatState = CompatState {
+        stage: stage,
+        target_version: target,
+        draw_buffers: opts.draw_buffers,
+        has_any_draw_buf: compat_has_any_draw_buf(opts.draw_buffers),
+        strip_layout_binding: opts.strip_layout_binding,
+        is_fullscreen_pass: opts.is_fullscreen_pass,
+        rename_texture_to: move rename_tex,
+        in_block_comment: false,
+        saw_version: false,
+        saw_code: false,
+        pp_depth: 0u32,
+        top_if_has_ext: false,
+        top_if_has_code: false,
+        insert_at: 0u64,
+        paren_depth: 0u32,
+        wrap_close_depths: Vec.new<u32>(),
+        prev_was_dot: false,
+        in_uniform_decl: false,
+        need_pos: false,
+        need_quad_pos: false,
+        need_uv: false,
+        need_lightmap: false,
+        need_color: false,
+        need_normal: false,
+        need_mvp: false,
+        need_mvp_inv: false,
+        need_mv: false,
+        need_proj: false,
+        need_mv_inv: false,
+        need_proj_inv: false,
+        need_normal_mat: false,
+        need_tex_mat: false,
+        need_fog: false,
+        need_fog_frag_coord: false,
+        used_frag_mask: 0u16,
+        warned_frag_mask: 0u16,
+        warned_nonconst_frag: false,
+        body: std.bytes.Bytes.with_capacity(raw.len() + 64u64),
+        bindings: Vec.new<(str, u32)>(),
+        warnings: move warnings,
+    }
+
+    compat_emit_tokens(raw, 0u64, raw.len(), raw.len(), true, false, mut st)
+
+    if st.wrap_close_depths.len() > 0u64 {
+        st.warnings.push("unclosed parenthesis in rewritten shadow sampling call")
+    }
+    if st.in_block_comment {
+        st.warnings.push("unterminated block comment at end of shader")
+    }
+
+    let decls: std.bytes.Bytes = compat_build_decls(st)
+    let body_view: [u8] = st.body.view_of()
+    let decl_view: [u8] = decls.view_of()
+    let ins: u64 = if st.insert_at <= body_view.len() {
+        st.insert_at
+    } else {
+        body_view.len()
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_view.len() + decl_view.len() + 24u64)
+    if !st.saw_version {
+        compat_push_version_header(mut out, st.target_version)
+        out.push_byte(CC_LF)
+    }
+    out.push_bytes(body_view[0u64..ins])
+    if decl_view.len() > 0u64 {
+        if out.len() > 0u64 && out.byte(out.len() - 1u64) != CC_LF {
+            out.push_byte(CC_LF)
+        }
+        out.push_bytes(decl_view)
+    }
+    out.push_bytes(body_view[ins..body_view.len()])
+
+    let changed: bool = !compat_slices_eq(out.view_of(), orig_raw)
+    let source: str = bytes_buf_to_str(out)
+    UpgradeResult {
+        source: move source,
+        bindings: move st.bindings,
+        changed: changed,
+        warnings: move st.warnings,
+    }
+}
