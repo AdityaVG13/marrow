@@ -4,8 +4,10 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
@@ -452,60 +454,107 @@ public final class JavaBlockEntityBench {
         return false;
     }
 
+    private static final int MAX_SYMLINK_DEPTH = 40;
+
+    private static Path canonicalRoot(Path root) {
+        if (root == null) return Path.of("");
+        try {
+            return root.toRealPath();
+        } catch (IOException ignored) {
+            return root;
+        }
+    }
+
+    // Resolve components left-to-right so symlinks expand before collapsing `..`,
+    // matching OS path traversal for both existing and dangling destinations.
     private static Path resolveDestination(Path path) {
-        Path current = path.toAbsolutePath().normalize();
-        for (int depth = 0; depth < 40; depth++) {
-            if (Files.exists(current)) {
-                try {
-                    return current.toRealPath();
-                } catch (IOException ignored) {
-                    return current;
-                }
+        Path abs = path.toAbsolutePath();
+        Path resolved = canonicalRoot(abs.getRoot());
+        ArrayDeque<Path> pending = new ArrayDeque<>();
+        for (Path part : abs) {
+            pending.addLast(part);
+        }
+        int symlinkDepth = 0;
+        boolean missingTail = false;
+        while (!pending.isEmpty()) {
+            Path part = pending.removeFirst();
+            String name = part.toString();
+            if (name.isEmpty() || ".".equals(name)) {
+                continue;
             }
-            if (Files.isSymbolicLink(current)) {
-                try {
-                    Path target = Files.readSymbolicLink(current);
-                    Path parent = current.getParent();
-                    current = (parent != null ? parent.resolve(target) : target).toAbsolutePath().normalize();
-                    continue;
-                } catch (IOException ignored) {
-                    return current;
-                }
-            }
-            Path ancestor = current.getParent();
-            Path suffix = current.getFileName();
-            boolean redirected = false;
-            while (ancestor != null && !Files.exists(ancestor)) {
-                if (Files.isSymbolicLink(ancestor)) {
-                    try {
-                        Path target = Files.readSymbolicLink(ancestor);
-                        Path gp = ancestor.getParent();
-                        Path resolved = (gp != null ? gp.resolve(target) : target).toAbsolutePath().normalize();
-                        current = suffix != null ? resolved.resolve(suffix).normalize() : resolved;
-                        redirected = true;
-                        break;
-                    } catch (IOException ignored) {
-                        return current;
+            if ("..".equals(name)) {
+                Path parent = resolved.getParent();
+                if (parent != null) {
+                    resolved = parent;
+                    if (missingTail) {
+                        missingTail = !Files.exists(resolved, LinkOption.NOFOLLOW_LINKS);
                     }
                 }
-                Path name = ancestor.getFileName();
-                if (name != null) {
-                    suffix = suffix != null ? name.resolve(suffix) : name;
-                }
-                ancestor = ancestor.getParent();
+                continue;
             }
-            if (redirected) continue;
-            if (ancestor != null) {
-                try {
-                    Path realAncestor = ancestor.toRealPath();
-                    return suffix != null ? realAncestor.resolve(suffix).normalize() : realAncestor;
-                } catch (IOException ignored) {
-                    return current;
+            Path candidate = resolved.resolve(part);
+            if (!missingTail) {
+                if (Files.isSymbolicLink(candidate)) {
+                    if (symlinkDepth >= MAX_SYMLINK_DEPTH) {
+                        missingTail = true;
+                        resolved = candidate;
+                        continue;
+                    }
+                    symlinkDepth++;
+                    try {
+                        Path target = Files.readSymbolicLink(candidate);
+                        if (target.isAbsolute()) {
+                            resolved = canonicalRoot(target.getRoot());
+                        }
+                        for (int i = target.getNameCount() - 1; i >= 0; i--) {
+                            pending.addFirst(target.getName(i));
+                        }
+                        continue;
+                    } catch (IOException ignored) {
+                        if (Files.exists(candidate)) {
+                            try {
+                                resolved = candidate.toRealPath();
+                                continue;
+                            } catch (IOException ignoredReal) {
+                                // Fall through to lexical append.
+                            }
+                        }
+                        missingTail = true;
+                        resolved = candidate;
+                        continue;
+                    }
+                }
+                if (Files.exists(candidate)) {
+                    try {
+                        resolved = candidate.toRealPath();
+                        continue;
+                    } catch (IOException ignored) {
+                        // Fall through to lexical append.
+                    }
+                } else {
+                    missingTail = true;
                 }
             }
-            return current;
+            resolved = candidate;
         }
-        return current;
+        return resolved.normalize();
+    }
+
+    private static boolean matchesReservedCandidate(Path outPath, Path resolvedOut, Path candidate) {
+        Path resolvedCandidate = resolveDestination(candidate);
+        return isSamePath(outPath, candidate)
+                || isSamePath(resolvedOut, candidate)
+                || isSamePath(outPath, resolvedCandidate)
+                || isSamePath(resolvedOut, resolvedCandidate);
+    }
+
+    private static boolean matchesReservedInAncestors(Path outPath, Path resolvedOut, Path startDir) {
+        for (Path dir = startDir; dir != null; dir = dir.getParent()) {
+            if (matchesReservedCandidate(outPath, resolvedOut, dir.resolve(DEFAULT_STANDARD_OUT))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isReservedStandardOut(Path outPath) {
@@ -514,17 +563,15 @@ public final class JavaBlockEntityBench {
         if (abs.endsWith(DEFAULT_STANDARD_OUT) || resolved.endsWith(DEFAULT_STANDARD_OUT)) {
             return true;
         }
-        if (isSamePath(outPath, DEFAULT_STANDARD_OUT) || isSamePath(resolved, DEFAULT_STANDARD_OUT)) {
+        if (matchesReservedCandidate(outPath, resolved, DEFAULT_STANDARD_OUT)) {
             return true;
         }
         Path cwd = Path.of("").toAbsolutePath().normalize();
-        for (Path dir = cwd.getParent(); dir != null; dir = dir.getParent()) {
-            Path candidate = dir.resolve(DEFAULT_STANDARD_OUT);
-            if (isSamePath(outPath, candidate) || isSamePath(resolved, candidate)) {
-                return true;
-            }
+        if (matchesReservedInAncestors(outPath, resolved, cwd.getParent())) {
+            return true;
         }
-        return false;
+        Path realCwd = resolveDestination(Path.of(""));
+        return !realCwd.equals(cwd) && matchesReservedInAncestors(outPath, resolved, realCwd);
     }
 
     static String statsToJson(RunStats s, String indent) {

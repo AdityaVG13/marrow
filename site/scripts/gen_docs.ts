@@ -793,10 +793,10 @@ async function main() {
       : null,
     java10k: j10k
       ? {
-          avgUs: numOrNull(j10k.avg_us_per_tick),
-          p95Us: numOrNull(j10k.p95_us),
-          directRefAvgUs: numOrNull(j10k.modes?.direct_ref_oop?.avg_us_per_tick),
-          bytesAllocatedPerTick: numOrNull(j10k.modes?.hashmap_blockentity?.bytes_allocated_per_tick),
+          avgUs: numOrNull(j10kHashMap?.avg_us_per_tick),
+          p95Us: numOrNull(j10kHashMap?.p95_us),
+          directRefAvgUs: numOrNull(j10kDirect?.avg_us_per_tick),
+          bytesAllocatedPerTick: numOrNull(j10kHashMap?.bytes_allocated_per_tick),
         }
       : null,
     siphon10k: siphon

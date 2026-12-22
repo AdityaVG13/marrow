@@ -307,13 +307,30 @@ public final class NativeE2eTest {
         }
     }
 
+    private static final Set<String> JVM_OPTION_ENV_VARS = Set.of(
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        "IBM_JAVA_OPTIONS",
+        "OPENJ9_JAVA_OPTIONS"
+    );
+
+    // Strip JVM option env vars after copying filtered effective JVM arguments so
+    // the worker does not reload filtered flags such as JDWP server bindings.
+    private static void clearJvmOptionEnv(Map<String, String> env) {
+        env.keySet().removeIf(name -> JVM_OPTION_ENV_VARS.contains(name.toUpperCase(Locale.ROOT)));
+    }
+
     private static int runInWindowsWorker(String[] args, Path workRoot) throws Exception {
         Path workDir = createRunDir(workRoot);
         Process child = null;
         Thread shutdownHook = null;
+        boolean interrupted = false;
         try {
             List<String> cmd = buildWorkerCommand(args, workDir);
-            child = new ProcessBuilder(cmd).inheritIO().start();
+            ProcessBuilder pb = new ProcessBuilder(cmd).inheritIO();
+            clearJvmOptionEnv(pb.environment());
+            child = pb.start();
             Process started = child;
             shutdownHook = new Thread(() -> {
                 if (started.isAlive()) {
@@ -324,20 +341,26 @@ public final class NativeE2eTest {
             Runtime.getRuntime().addShutdownHook(shutdownHook);
             return child.waitFor();
         } catch (InterruptedException ie) {
-            if (child != null && child.isAlive()) {
-                terminateAndReap(child);
-            }
-            Thread.currentThread().interrupt();
+            interrupted = true;
             return 130;
         } finally {
-            if (child != null && child.isAlive()) {
-                terminateAndReap(child);
-            }
-            deleteTreeWithRetry(workDir);
-            if (shutdownHook != null) {
-                try {
-                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
-                } catch (IllegalStateException ignored) {
+            try {
+                if (child != null && child.isAlive()) {
+                    terminateAndReap(child);
+                }
+                // Clear any interrupt status before retry sleep, then restore after cleanup.
+                interrupted |= Thread.interrupted();
+                deleteTreeWithRetry(workDir);
+                interrupted |= Thread.interrupted();
+                if (shutdownHook != null) {
+                    try {
+                        Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                    } catch (IllegalStateException ignored) {
+                    }
+                }
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
             }
         }
