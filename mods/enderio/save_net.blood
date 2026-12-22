@@ -1259,6 +1259,7 @@ priv const ESN_MC_ENDPOINT: u16 = 3u16
 priv const ESN_MC_FILTER: u16 = 4u16
 priv const ESN_MC_USE_8212: u16 = 5u16
 priv const ESN_MC_CONDUIT_FILTER: u16 = 6u16
+priv const ESN_MC_HAS_CFILTER_TABLE: u16 = 7u16
 
 // Packed boolean flag bits for serialized `ConduitFilter` payloads.
 priv const ESN_CF_FLAG_BLACKLIST: u8 = 1u8 << 0u8
@@ -2066,10 +2067,15 @@ priv fn esn_mtlv_write_conduits(
     if cw.use_8212_rates {
         w.put_bool(ESN_MC_USE_8212, true)
     }
+    w.put_bool(ESN_MC_HAS_CFILTER_TABLE, true)
     w.end_nested()
 }
 
-priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.WorldPool) -> ConduitWorld fails { save.SaveError } {
+priv fn esn_mtlv_decode_conduits(
+    mut r: save.SaveReader,
+    machines: world_pool.WorldPool,
+    mut cleared_legacy_ext_cf: u32,
+) -> ConduitWorld fails { save.SaveError } {
     let cw: ConduitWorld = ConduitWorld.new(0u64)
     let saved_port_b: Vec<u32> = Vec.new<u32>()
     let saved_port_f: Vec<u8> = Vec.new<u8>()
@@ -2077,6 +2083,7 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
     let saved_port_wd: Vec<u8> = Vec.new<u8>()
     let saved_port_rs: Vec<u8> = Vec.new<u8>()
     let bc: u64 = 0u64
+    let cfilter_table_aware: bool = false
 
     while r.next_field() is .Some(f) {
         if f.tag == ESN_MC_UNLOADED {
@@ -2229,6 +2236,7 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
                 } else if ef.tag == 13u16 {
                     let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
                     ins_cf = v
+                    cfilter_table_aware = true
                 } else {
                     er.skip_field(ef)
                 }
@@ -2290,9 +2298,15 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
             let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
             let flt: ConduitFilter = esn_decode_conduit_filter(b)?
             let _: u32 = ConduitWorld.add_conduit_filter(mut cw, move flt)
+            cfilter_table_aware = true
         } else if f.tag == ESN_MC_USE_8212 {
             let .Some(v) = r.read_bool(f) else { fail save.SaveError.BadHeader }
             cw.use_8212_rates = v
+        } else if f.tag == ESN_MC_HAS_CFILTER_TABLE {
+            let .Some(v) = r.read_bool(f) else { fail save.SaveError.BadHeader }
+            if v {
+                cfilter_table_aware = true
+            }
         } else {
             r.skip_field(f)
         }
@@ -2314,7 +2328,13 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
                 fail save.SaveError.BadHeader
             }
             if vf_i < cw.endpoint_extract_cfilter.len() && cw.endpoint_extract_cfilter[vf_i].to_u64() > cflt_n {
-                fail save.SaveError.BadHeader
+                if cfilter_table_aware {
+                    fail save.SaveError.BadHeader
+                }
+                cw.endpoint_extract_cfilter[vf_i] = 0u32
+                if cleared_legacy_ext_cf < std.u32.MAX {
+                    cleared_legacy_ext_cf += 1u32
+                }
             }
         }
         vf_i += 1u64
@@ -3436,6 +3456,17 @@ pub fn decode_eio_mtlv_with_components(
 pub fn decode_eio_mtlv_with_extras(
     raw: [u8],
 ) -> (EnderIoModState, component.ComponentInternTable, EioWorldExtras) fails { save.SaveError } {
+    let warns: Vec<str> = Vec.new<str>()
+    decode_eio_mtlv_with_extras_warnings(raw, mut warns)?
+}
+
+/// Decodes a tagged `MTLV` payload into `(EnderIoModState, ComponentInternTable, EioWorldExtras)`,
+/// appending any non-fatal migration warnings (such as cleared unrecoverable legacy extract
+/// conduit filter references from older saves without a conduit filter table) to `warnings`.
+pub fn decode_eio_mtlv_with_extras_warnings(
+    raw: [u8],
+    mut warnings: Vec<str>,
+) -> (EnderIoModState, component.ComponentInternTable, EioWorldExtras) fails { save.SaveError } {
     let components: component.ComponentInternTable = component.ComponentInternTable.new()
     let extras: EioWorldExtras = EioWorldExtras.new()
     let hp_idx: Vec<u32> = Vec.new<u32>()
@@ -3659,7 +3690,13 @@ pub fn decode_eio_mtlv_with_extras(
 
     if cond_field is .Some(cf) {
         let .Some(cr) = r.read_nested(cf) else { fail save.SaveError.BadHeader }
-        st.conduits = esn_mtlv_decode_conduits(mut cr, st.world.machines.spatial)?
+        let cleared_legacy_ext_cf: u32 = 0u32
+        st.conduits = esn_mtlv_decode_conduits(mut cr, st.world.machines.spatial, mut cleared_legacy_ext_cf)?
+        if cleared_legacy_ext_cf > 0u32 {
+            warnings.push(
+                "enderio: cleared ${cleared_legacy_ext_cf} unrecoverable legacy extract conduit filter reference(s) from save without a conduit filter table",
+            )
+        }
     }
 
     let hi: u64 = 0u64
@@ -3768,6 +3805,24 @@ pub fn decode_eio_world_save_with_extras(
         fail save.SaveError.UnsupportedVersion
     }
     decode_eio_mtlv_with_extras(env.payload.view_of())?
+}
+
+/// Decodes a `WorldSaveEnvelope` back into
+/// `(EnderIoModState, ComponentInternTable, EioWorldExtras)`, appending non-fatal migration
+/// warnings to `warnings`.
+pub fn decode_eio_world_save_with_extras_warnings(
+    raw: [u8],
+    mut warnings: Vec<str>,
+) -> (EnderIoModState, component.ComponentInternTable, EioWorldExtras) fails { save.SaveError } {
+    let env: save.WorldSaveEnvelope = save.decode_world_save_envelope(
+        raw,
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MOD_SAVE_MAX_BYTES.to_u64(),
+    )?
+    if env.schema_version != EIO_MTLV_ENVELOPE_VER {
+        fail save.SaveError.UnsupportedVersion
+    }
+    decode_eio_mtlv_with_extras_warnings(env.payload.view_of(), mut warnings)?
 }
 
 /// Decodes and authenticates a unified `EIOS1` `EnderIoModState` blob using `EIO_MOD_SAVE_MAX_BYTES`.

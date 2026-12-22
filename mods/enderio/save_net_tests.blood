@@ -1063,3 +1063,108 @@ test "eio mtlv rejects over-limit tx labels and round-trips conduit filters with
     let d_ef: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(raw_ef.view_of())
     assert d_ef is .Err { error: save.SaveError.BadHeader }
 }
+
+test "esn_legacy_conduit_extract_cfilter_without_table_loads_with_warning" {
+    // Build a legacy schema-2 conduit MTLV blob (no ESN_MC_CONDUIT_FILTER tag 6,
+    // no ESN_MC_HAS_CFILTER_TABLE tag 7, no endpoint tag 13) carrying endpoint tag 11 (ext_cf = 1).
+    let bw: save.SaveWriter = save.SaveWriter.with_capacity(EIO_MTLV_SCHEMA_VER, 256u64)
+    bw.put_u64(ESN_MTLV_TICK, 4242u64)
+    bw.begin_nested(ESN_MTLV_CONDUITS)
+
+    let bundle: ConduitBundle = bundle_empty(0i32, graph.pack_pos(3i32, 64i32, -2i32))
+    bundle.flags = BUNDLE_FLAG_ALIVE
+    bundle.type_mask = 1u8 << COND_ITEM
+    let raw_b: [u8; 64] = encode_bundle(bundle)
+    bw.begin_nested(ESN_MC_BUNDLE)
+    bw.put_bytes(1u16, raw_b)
+    bw.end_nested()
+
+    let ep: FaceConduitEndpoint = endpoint_new(0u32, FACE_NORTH, COND_ITEM, EP_MODE_BOTH, 2u8, 0i16, 0u8, 0u8, 0u32)
+    let raw_ep: [u8; 16] = encode_endpoint(ep)
+    bw.begin_nested(ESN_MC_ENDPOINT)
+    bw.put_bytes(1u16, raw_ep)
+    bw.put_u32(2u16, 0xFFFF_FFFFu32)
+    bw.put_u32(3u16, 0u32)
+    bw.put_u8(8u16, EP_DUAL_FLAG_SPLIT_CHANNEL | EP_DUAL_FLAG_SPLIT_CONDUIT_FILTER)
+    bw.put_u8(9u16, 5u8)
+    bw.put_u32(11u16, 1u32)
+    bw.end_nested()
+
+    bw.end_nested()
+    let legacy_raw: Vec<u8> = bw.finish()
+
+    let warns: Vec<str> = Vec.new<str>()
+    let .Ok((dec, _, _)) = try decode_eio_mtlv_with_extras_warnings(legacy_raw.view_of(), mut warns) else {
+        assert false
+        return
+    }
+    assert dec.tick == 4242u64
+    assert warns.len() == 1u64
+    let .Some(bidx) = ConduitWorld.bundle_index_at(dec.conduits, 0i32, graph.pack_pos(3i32, 64i32, -2i32)) else {
+        assert false
+        return
+    }
+    let .Some(dual) = ConduitWorld.get_endpoint_dual(dec.conduits, bidx, FACE_NORTH, COND_ITEM) else {
+        assert false
+        return
+    }
+    assert dual.extract_channel == 5u8
+    assert dual.extract_conduit_filter_id == 0u32
+
+    // Also verify the WorldSaveEnvelope wrapper surfaces the same migration warning.
+    let .Ok(env_raw) = try save.encode_world_save_envelope(
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MTLV_ENVELOPE_VER,
+        4242u64,
+        legacy_raw.view_of(),
+        false,
+    ) else {
+        assert false
+        return
+    }
+    let env_warns: Vec<str> = Vec.new<str>()
+    let .Ok((env_dec, _, _)) = try decode_eio_world_save_with_extras_warnings(env_raw.view_of(), mut env_warns) else {
+        assert false
+        return
+    }
+    assert env_dec.tick == 4242u64
+    assert env_warns.len() == 1u64
+
+    // Table-aware saves (written with tag 7 = true, tag 6, or endpoint tag 13) still reject invalid ext_cf.
+    let tw: save.SaveWriter = save.SaveWriter.with_capacity(EIO_MTLV_SCHEMA_VER, 256u64)
+    tw.begin_nested(ESN_MTLV_CONDUITS)
+    tw.begin_nested(ESN_MC_BUNDLE)
+    tw.put_bytes(1u16, raw_b)
+    tw.end_nested()
+    tw.begin_nested(ESN_MC_ENDPOINT)
+    tw.put_bytes(1u16, raw_ep)
+    tw.put_u32(2u16, 0xFFFF_FFFFu32)
+    tw.put_u32(3u16, 0u32)
+    tw.put_u8(8u16, EP_DUAL_FLAG_SPLIT_CONDUIT_FILTER)
+    tw.put_u32(11u16, 1u32)
+    tw.end_nested()
+    tw.put_bool(ESN_MC_HAS_CFILTER_TABLE, true)
+    tw.end_nested()
+    let strict_raw: Vec<u8> = tw.finish()
+    let strict_res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(strict_raw.view_of())
+    assert strict_res is .Err { error: save.SaveError.BadHeader }
+
+    // Legacy saves still strictly reject out-of-range legacy ResourceFilter IDs.
+    let lfw: save.SaveWriter = save.SaveWriter.with_capacity(EIO_MTLV_SCHEMA_VER, 256u64)
+    lfw.begin_nested(ESN_MTLV_CONDUITS)
+    lfw.begin_nested(ESN_MC_BUNDLE)
+    lfw.put_bytes(1u16, raw_b)
+    lfw.end_nested()
+    lfw.begin_nested(ESN_MC_ENDPOINT)
+    lfw.put_bytes(1u16, raw_ep)
+    lfw.put_u32(2u16, 0xFFFF_FFFFu32)
+    lfw.put_u32(3u16, 0u32)
+    lfw.put_u8(8u16, EP_DUAL_FLAG_SPLIT_FILTER | EP_DUAL_FLAG_SPLIT_CONDUIT_FILTER)
+    lfw.put_u32(10u16, 9u32)
+    lfw.put_u32(11u16, 1u32)
+    lfw.end_nested()
+    lfw.end_nested()
+    let bad_lf_raw: Vec<u8> = lfw.finish()
+    let bad_lf_res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(bad_lf_raw.view_of())
+    assert bad_lf_res is .Err { error: save.SaveError.BadHeader }
+}

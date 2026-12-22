@@ -46,12 +46,17 @@ pub const MEK_JEI_TRANSFER_RESULT_CHANNEL: str = "marrow:jei_transfer_result"
 
 priv const MHK_SAVE_KEY_PORT_BUFS: u64 = 0x4D45_4B48_5042_5546u64
 priv const MHK_SAVE_KEY_PENDING_MCP1: u64 = 0x4D45_4B48_504D_4331u64
+priv const MHK_SAVE_KEY_OVERFLOW_MCP1: u64 = 0x4D45_4B48_4F56_4D31u64
+priv const MHK_SAVE_KEY_INFLIGHT_MCP1: u64 = 0x4D45_4B48_4946_4D31u64
 priv const MHK_MCP_MTLV_VER: u16 = 1u16
 priv const MHK_PORT_BUF_MTLV_VER: u16 = 1u16
 priv const MHK_PORT_BUF_MAX_ENTRIES: u64 = 16_384u64
 priv const MHK_PENDING_MCP1_MTLV_VER: u16 = 1u16
+priv const MHK_INFLIGHT_MCP1_MTLV_VER: u16 = 1u16
 priv const MHK_PENDING_MCP1_MAX_ENTRIES: u64 = 4_096u64
 priv const MHK_PENDING_MCP1_MAX_BYTES: u64 = 16_777_216u64
+priv const MHK_INFLIGHT_MCP1_MAX_ENTRIES: u64 = 4_096u64
+priv const MHK_ACKED_DROP_OPS_MAX: u64 = 4_096u64
 priv const MHK_EV_FLAG_SNEAK: u32 = 1u32
 // Read only on HOOK_BLOCK_BREAK; matches RHK_EV_FLAG_CREATIVE and LHK_EV_FLAG_CREATIVE (4u32).
 priv const MHK_EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
@@ -416,6 +421,17 @@ priv struct MhkPortBufEntry {
 priv struct MhkPendingMcp1Drop {
     priv pos: world_pool.DimPos,
     priv drop_key: u64,
+    priv canon: Vec<u8>,
+    priv op_id: u64,
+}
+
+priv struct MhkInflightMcp1Drop {
+    priv op_id: u64,
+    priv transient_bits: u64,
+    priv pos: world_pool.DimPos,
+    priv drop_key: u64,
+    priv meta_id: u32,
+    priv wire_meta_id: u32,
     priv canon: Vec<u8>,
 }
 
@@ -2530,17 +2546,19 @@ priv fn mhk_insert_block_item(
         return 0i64
     }
     let pu: u64 = payload.to_u64()
-    if bk == .Machine && pu < st.machines.input_inv.len() {
+    if bk == .Machine && pu < st.machines.kind.len() && pu < st.machines.input_inv.len() {
         let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
-        if pm == .Extra {
+        let can_extra: bool = !st.machines.is_factory[pu]
+            && (st.machines.kind[pu] == .MetallurgicInfuser || st.machines.kind[pu] == .Combiner)
+        if pm == .Extra && can_extra {
             let p_extra: i64 = resource.Inventory.insert_at(mut st.machines.input_inv[pu], 1u64, rk, want, simulate)
             if uncapped && p_extra < want && !simulate {
-                let p_rest: i64 = resource.Inventory.insert(mut st.machines.input_inv[pu], rk, want - p_extra, false)
+                let p_rest: i64 = mmh_insert_machine_input(mut st, pu, rk, want - p_extra, false)
                 return p_extra + p_rest
             }
             return p_extra
         }
-        return resource.Inventory.insert(mut st.machines.input_inv[pu], rk, want, simulate)
+        return mmh_insert_machine_input(mut st, pu, rk, want, simulate)
     }
     if bk == .QioImporter && pu < st.qio_nodes.kinds.len() {
         let .Some(fk) = st.qio_nodes.freq[pu] else {
@@ -2689,24 +2707,23 @@ priv fn mhk_relay_transporter_item(
                                         if world_pool.WorldPool.dense_of(st.world_pool, h2) is .Some(d2) {
                                             let d2u: u64 = d2.to_u64()
                                             let opp2: u8 = graph.dir_opposite(f2)
+                                            let pm2: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d2, opp2)
                                             if d2u < st.world_payload.len()
                                                 && mek_block_kind_from_u16(st.world_pool.dense_kind[d2u]) == .Some(.Machine)
                                                 && !world_pool.SidePortTable.is_wrench_disabled(st.ports, d2, opp2)
                                                 && (world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
-                                                && world_pool.PortMode.can_input(world_pool.SidePortTable.get_mode(st.ports, d2, opp2))
+                                                && world_pool.PortMode.can_input(pm2)
                                             {
-                                                let m_idx: u64 = st.world_payload[d2u].to_u64()
-                                                if m_idx < st.machines.input_inv.len() {
-                                                    let can_fit: i64 = resource.Inventory.insert(mut st.machines.input_inv[m_idx], rk, want, true)
-                                                    if can_fit > 0i64 {
-                                                        let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, can_fit, false)
-                                                        if got > 0i64 {
-                                                            let put: i64 = resource.Inventory.insert(mut st.machines.input_inv[m_idx], rk, got, false)
-                                                            if put < got {
-                                                                let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, got - put, false)
-                                                            }
-                                                            return put > 0i64
+                                                let m_pay: u32 = st.world_payload[d2u]
+                                                let can_fit: i64 = mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, want, true, true)
+                                                if can_fit > 0i64 {
+                                                    let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, can_fit, false)
+                                                    if got > 0i64 {
+                                                        let put: i64 = mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, got, false, true)
+                                                        if put < got {
+                                                            let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, got - put, false)
                                                         }
+                                                        return put > 0i64
                                                     }
                                                 }
                                             }
@@ -2782,25 +2799,24 @@ priv fn mhk_relay_self_transporter_item(
                                     if world_pool.WorldPool.dense_of(st.world_pool, h2) is .Some(d2) {
                                         let d2u: u64 = d2.to_u64()
                                         let opp2: u8 = graph.dir_opposite(f2)
+                                        let pm2: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, d2, opp2)
                                         if d2u < st.world_payload.len()
                                             && mek_block_kind_from_u16(st.world_pool.dense_kind[d2u]) == .Some(.Machine)
                                             && !world_pool.SidePortTable.is_wrench_disabled(st.ports, d2, opp2)
                                             && (world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
-                                            && world_pool.PortMode.can_input(world_pool.SidePortTable.get_mode(st.ports, d2, opp2))
+                                            && world_pool.PortMode.can_input(pm2)
                                         {
-                                            let m_idx: u64 = st.world_payload[d2u].to_u64()
-                                            if m_idx < st.machines.input_inv.len() {
-                                                let can_fit: i64 = resource.Inventory.insert(mut st.machines.input_inv[m_idx], rk, want, true)
-                                                if can_fit > 0i64 {
-                                                    if !mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - can_fit) {
-                                                        return false
-                                                    }
-                                                    let put: i64 = resource.Inventory.insert(mut st.machines.input_inv[m_idx], rk, can_fit, false)
-                                                    if put < can_fit {
-                                                        let _: bool = mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - put)
-                                                    }
-                                                    return put > 0i64
+                                            let m_pay: u32 = st.world_payload[d2u]
+                                            let can_fit: i64 = mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, want, true, true)
+                                            if can_fit > 0i64 {
+                                                if !mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - can_fit) {
+                                                    return false
                                                 }
+                                                let put: i64 = mhk_insert_block_item(mut st, .Machine, m_pay, pm2, rk, can_fit, false, true)
+                                                if put < can_fit {
+                                                    let _: bool = mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - put)
+                                                }
+                                                return put > 0i64
                                             }
                                         }
                                     }
@@ -3576,16 +3592,26 @@ pub struct MekLiveState {
     priv port_sync_epoch: u64,
     priv port_saved_bufs: Vec<MhkPortBufEntry>,
     priv pending_uninterned_mcp1: Vec<MhkPendingMcp1Drop>,
+    priv overflow_uninterned_mcp1: Vec<MhkPendingMcp1Drop>,
+    priv inflight_mcp1_drops: Vec<MhkInflightMcp1Drop>,
+    priv acked_drop_ops_map: Map<u64, u8>,
+    priv acked_drop_ops_order: Vec<u64>,
+    priv next_drop_op_id: u64,
     priv mcp_live_refs: Map<u32, u32>,
     priv mcp_live_hash: Map<u32, u64>,
+    priv mcp_legacy_to_alias: Map<u32, u32>,
+    priv mcp_alias_to_legacy: Map<u32, u32>,
+    priv mcp_alias_hash: Map<u32, u64>,
     priv mcp_unowned_order: Vec<u32>,
     priv mcp_unowned_head: u64,
     priv mcp_unowned_queued: Map<u32, u8>,
     priv mcp_next_blood_id: u32,
     priv pending_mcp1_retry_enabled: bool,
     priv pending_mcp1_save_blocked: bool,
+    priv overflow_mcp1_retry_enabled: bool,
+    priv overflow_mcp1_save_blocked: bool,
+    priv inflight_mcp1_save_blocked: bool,
     priv world_save_blocked: bool,
-    priv host_mcp1_drop_unconfirmed: bool,
     priv pending_player_inv_flush: bool,
     priv pending_player_inv_pid: u32,
     priv pending_host_close_screen: bool,
@@ -3657,16 +3683,26 @@ pub fn MekLiveState.new() -> MekLiveState {
         port_sync_epoch: 0u64,
         port_saved_bufs: Vec.new<MhkPortBufEntry>(),
         pending_uninterned_mcp1: Vec.new<MhkPendingMcp1Drop>(),
+        overflow_uninterned_mcp1: Vec.new<MhkPendingMcp1Drop>(),
+        inflight_mcp1_drops: Vec.new<MhkInflightMcp1Drop>(),
+        acked_drop_ops_map: Map.new<u64, u8>(),
+        acked_drop_ops_order: Vec.new<u64>(),
+        next_drop_op_id: 1u64,
         mcp_live_refs: Map.new<u32, u32>(),
         mcp_live_hash: Map.new<u32, u64>(),
+        mcp_legacy_to_alias: Map.new<u32, u32>(),
+        mcp_alias_to_legacy: Map.new<u32, u32>(),
+        mcp_alias_hash: Map.new<u32, u64>(),
         mcp_unowned_order: Vec.new<u32>(),
         mcp_unowned_head: 0u64,
         mcp_unowned_queued: Map.new<u32, u8>(),
         mcp_next_blood_id: component.BLOOD_META_ID_MIN,
         pending_mcp1_retry_enabled: true,
         pending_mcp1_save_blocked: false,
+        overflow_mcp1_retry_enabled: true,
+        overflow_mcp1_save_blocked: false,
+        inflight_mcp1_save_blocked: false,
         world_save_blocked: false,
-        host_mcp1_drop_unconfirmed: false,
         pending_player_inv_flush: false,
         pending_player_inv_pid: 0u32,
         pending_host_close_screen: false,
@@ -3743,16 +3779,22 @@ priv fn mhk_emit_spilled_entry(
     let rem: i64 = entry.stack.amount
     let meta_id: u32 = resource.key_meta_hash(entry.stack.key)
     let has_local_mcp1: bool = meta_id != 0u32 && component.ComponentInternTable.contains(live.mcp_table, meta_id)
+    let wire_mid: u32 = meta_id
     let defer_only: bool = false
     if has_local_mcp1 {
-        if live.host_mcp1_drop_unconfirmed {
+        wire_mid = mhk_resolve_outbound_meta_id(mut live, meta_id)
+        if wire_mid == 0u32 {
             defer_only = true
-        } else if mhk_is_blood_meta_id(meta_id) {
-            if !mhk_mirror_table_mcp1_to_host(live.mcp_table, meta_id, mut ring_full) {
-                defer_only = true
-            }
+        } else if !mhk_mirror_table_mcp1_to_host(live.mcp_table, meta_id, wire_mid, mut ring_full) {
+            defer_only = true
         }
     }
+    let wire_key: resource.ResourceKey = if has_local_mcp1 {
+        resource.key_with_meta(entry.stack.key, wire_mid)
+    } else {
+        entry.stack.key
+    }
+    let base_drop_key: u64 = resource.key_with_meta(entry.stack.key, 0u32).bits
     let drop_pos: marrow.Vec3d = marrow.Vec3d {
         x: entry.pos.x.to_f64() + 0.5f64,
         y: entry.pos.y.to_f64() + 0.5f64,
@@ -3763,18 +3805,34 @@ priv fn mhk_emit_spilled_entry(
         let eid: ai.EntityId = marrow.WorldWrite.drop_item(
             entry.pos.dim,
             drop_pos,
-            resource.stack_new(entry.stack.key, chunk),
+            resource.stack_new(wire_key, chunk),
         )
         if ai.EntityId.is_null(eid) {
             ring_full = true
             break
         }
-        if has_local_mcp1 && mhk_drop_is_unconfirmed(eid) {
-            live.host_mcp1_drop_unconfirmed = true
-            break
-        }
         rem -= chunk
         spawned += 1u32
+        if has_local_mcp1 && mhk_drop_is_unconfirmed(eid) {
+            if rem > 0i64 {
+                mhk_retain_owned_mcp1(mut live, meta_id)
+            }
+            let canon_copy: Vec<u8> = match component.ComponentInternTable.lookup_by_id(live.mcp_table, meta_id) {
+                .Some(raw) => mhk_copy_vec_u8(raw),
+                .None => Vec.new<u8>(),
+            }
+            let op_id: u64 = mhk_alloc_drop_op_id(mut live)
+            mhk_record_inflight_drop(
+                mut live,
+                op_id,
+                eid.bits,
+                entry.pos,
+                base_drop_key,
+                meta_id,
+                wire_mid,
+                move canon_copy,
+            )
+        }
     }
     if rem > 0i64 {
         TransmitterGrid.push_spilled(
@@ -3877,7 +3935,9 @@ priv fn mhk_alloc_blood_meta_id(mut live: MekLiveState) -> u32 {
     }
     let tried: u64 = 0u64
     while tried < span {
-        if !component.ComponentInternTable.contains(live.mcp_table, cand) {
+        if !component.ComponentInternTable.contains(live.mcp_table, cand)
+            && (live.mcp_alias_to_legacy.lookup(cand) is .None)
+        {
             live.mcp_next_blood_id = mhk_advance_blood_meta_id(cand)
             return cand
         }
@@ -3887,36 +3947,95 @@ priv fn mhk_alloc_blood_meta_id(mut live: MekLiveState) -> u32 {
     0u32
 }
 
+priv fn mhk_resolve_outbound_meta_id(mut live: MekLiveState, mid: u32) -> u32 {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return mid
+    }
+    if mhk_is_blood_meta_id(mid) {
+        return mid
+    }
+    let .Some(cur_h) = component.ComponentInternTable.hash_for_id(live.mcp_table, mid) else {
+        return mid
+    }
+    if live.mcp_legacy_to_alias.lookup(mid) is .Some(existing) {
+        if mhk_is_blood_meta_id(existing)
+            && live.mcp_alias_to_legacy.lookup(existing) == .Some(mid)
+            && live.mcp_alias_hash.lookup(existing) == .Some(cur_h)
+            && !component.ComponentInternTable.contains(live.mcp_table, existing)
+        {
+            return existing
+        }
+        let _: Option<u32> = live.mcp_legacy_to_alias.remove(mid)
+        let _: Option<u32> = live.mcp_alias_to_legacy.remove(existing)
+        let _: Option<u64> = live.mcp_alias_hash.remove(existing)
+    }
+    let alias: u32 = mhk_alloc_blood_meta_id(mut live)
+    if alias == 0u32 {
+        return 0u32
+    }
+    live.mcp_legacy_to_alias.insert(mid, alias)
+    live.mcp_alias_to_legacy.insert(alias, mid)
+    live.mcp_alias_hash.insert(alias, cur_h)
+    alias
+}
+
+priv fn mhk_resolve_canonical_meta_id(live: MekLiveState, mid: u32) -> u32 {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return mid
+    }
+    if live.mcp_alias_to_legacy.lookup(mid) is .Some(legacy) {
+        if component.ComponentInternTable.hash_for_id(live.mcp_table, legacy) is .Some(cur_h) {
+            if live.mcp_alias_hash.lookup(mid) == .Some(cur_h) {
+                return legacy
+            }
+        }
+    }
+    mid
+}
+
+priv fn mhk_wire_mcp1_fits_ring(canon: [u8]) -> bool {
+    let .Some(wire_bytes) = mek_encode_host_safe_mcp1(canon) else {
+        return false
+    }
+    wire_bytes.len() > 0u64 && wire_bytes.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES
+}
+
 priv fn mhk_mirror_mcp1_to_host(meta_id: u32, canon: [u8]) -> bool needs { marrow.WorldWrite } {
     if meta_id == component.META_ID_EMPTY {
         return true
     }
-    if meta_id == MHK_DROP_META_ID_INVALID {
+    if meta_id == MHK_DROP_META_ID_INVALID || !mhk_is_blood_meta_id(meta_id) {
         return false
     }
-    if meta_id < component.BLOOD_META_ID_MIN {
-        // Legacy saved or JVM-range IDs (1..=0x7FFF_FFFF) stay outside the Blood range;
-        // WorldWrite.component_intern accepts only [0x8000_0000..=0xFFFF_FFFE].
-        return true
-    }
-    if !marrow.component_intern_args_valid(meta_id, canon.len()) {
+    let .Some(wire_bytes) = mek_encode_host_safe_mcp1(canon) else {
         return false
     }
-    marrow.WorldWrite.component_intern(meta_id, canon)
+    if !marrow.component_intern_args_valid(meta_id, wire_bytes.len()) {
+        return false
+    }
+    marrow.WorldWrite.component_intern(meta_id, wire_bytes.view_of())
 }
 
 priv fn mhk_mirror_table_mcp1_to_host(
     table: component.ComponentInternTable,
-    meta_id: u32,
+    canon_mid: u32,
+    wire_mid: u32,
     mut ring_full: bool,
 ) -> bool needs { marrow.WorldWrite } {
-    let .Some(raw) = component.ComponentInternTable.lookup_by_id(table, meta_id) else {
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(table, canon_mid) else {
         return true
     }
-    if !mhk_mirror_mcp1_to_host(meta_id, raw) {
-        if raw.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
-            ring_full = true
-        }
+    if !mhk_is_blood_meta_id(wire_mid) {
+        return false
+    }
+    let .Some(wire_bytes) = mek_encode_host_safe_mcp1(raw) else {
+        return false
+    }
+    if !marrow.component_intern_args_valid(wire_mid, wire_bytes.len()) {
+        return false
+    }
+    if !marrow.WorldWrite.component_intern(wire_mid, wire_bytes.view_of()) {
+        ring_full = true
         return false
     }
     true
@@ -3925,6 +4044,9 @@ priv fn mhk_mirror_table_mcp1_to_host(
 priv fn mhk_reset_mcp_tracking(mut live: MekLiveState) {
     live.mcp_live_refs.clear()
     live.mcp_live_hash.clear()
+    live.mcp_legacy_to_alias.clear()
+    live.mcp_alias_to_legacy.clear()
+    live.mcp_alias_hash.clear()
     live.mcp_unowned_order.clear()
     live.mcp_unowned_head = 0u64
     live.mcp_unowned_queued.clear()
@@ -4000,7 +4122,7 @@ priv fn mhk_evict_unowned_id(mut live: MekLiveState, mid: u32) -> bool {
 }
 
 priv fn mhk_should_evict_unowned_now(live: MekLiveState) -> bool {
-    if live.pending_uninterned_mcp1.len() > 0u64 {
+    if live.pending_uninterned_mcp1.len() > 0u64 || live.overflow_uninterned_mcp1.len() > 0u64 {
         return true
     }
     let len: u64 = component.ComponentInternTable.len(live.mcp_table)
@@ -4134,7 +4256,20 @@ priv fn mhk_release_owned_mcp1(mut live: MekLiveState, mid: u32) {
     }
 }
 
-priv fn mhk_consume_mcp1(mut live: MekLiveState, mid: u32) {
+priv fn mhk_retain_owned_mcp1(mut live: MekLiveState, mid: u32) {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return
+    }
+    let _: bool = component.ComponentInternTable.retain(mut live.mcp_table, mid)
+    if mhk_lookup_mcp_live_refs(live, mid) is .Some(cur) {
+        if cur < MHK_DROP_META_ID_INVALID {
+            live.mcp_live_refs.insert(mid, cur + 1u32)
+        }
+    }
+}
+
+priv fn mhk_consume_mcp1(mut live: MekLiveState, raw_mid: u32) {
+    let mid: u32 = mhk_resolve_canonical_meta_id(live, raw_mid)
     if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
         return
     }
@@ -4171,7 +4306,238 @@ priv fn mhk_empty_pending_mcp1_drop() -> MhkPendingMcp1Drop {
         pos: world_pool.DimPos { dim: 0i32, x: 0i32, y: 0i32, z: 0i32 },
         drop_key: 0u64,
         canon: Vec.new<u8>(),
+        op_id: 0u64,
     }
+}
+
+priv fn mhk_empty_inflight_mcp1_drop() -> MhkInflightMcp1Drop {
+    MhkInflightMcp1Drop {
+        op_id: 0u64,
+        transient_bits: 0u64,
+        pos: world_pool.DimPos { dim: 0i32, x: 0i32, y: 0i32, z: 0i32 },
+        drop_key: 0u64,
+        meta_id: 0u32,
+        wire_meta_id: 0u32,
+        canon: Vec.new<u8>(),
+    }
+}
+
+priv fn mhk_reset_drop_ops(mut live: MekLiveState) {
+    live.inflight_mcp1_drops.clear()
+    live.acked_drop_ops_map.clear()
+    live.acked_drop_ops_order.clear()
+    live.next_drop_op_id = 1u64
+}
+
+priv fn mhk_advance_next_drop_op_id(mut live: MekLiveState, seen: u64) {
+    if seen != 0u64 && seen < std.u64.MAX && seen + 1u64 > live.next_drop_op_id {
+        live.next_drop_op_id = seen + 1u64
+    }
+}
+
+priv fn mhk_is_drop_op_acked(live: MekLiveState, op_id: u64) -> bool {
+    op_id != 0u64 && live.acked_drop_ops_map.lookup(op_id).is_some()
+}
+
+priv fn mhk_find_inflight_op_idx(live: MekLiveState, op_id: u64) -> Option<u64> {
+    if op_id == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < live.inflight_mcp1_drops.len() {
+        if live.inflight_mcp1_drops[i].op_id == op_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mhk_has_queued_op_id(entries: [MhkPendingMcp1Drop], op_id: u64) -> bool {
+    if op_id == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].op_id == op_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mhk_alloc_drop_op_id(mut live: MekLiveState) -> u64 {
+    let cand: u64 = if live.next_drop_op_id == 0u64 { 1u64 } else { live.next_drop_op_id }
+    while mhk_is_drop_op_acked(live, cand)
+        || mhk_find_inflight_op_idx(live, cand).is_some()
+        || mhk_has_queued_op_id(live.pending_uninterned_mcp1.view_of(), cand)
+        || mhk_has_queued_op_id(live.overflow_uninterned_mcp1.view_of(), cand)
+    {
+        cand = if cand < std.u64.MAX { cand + 1u64 } else { 1u64 }
+    }
+    live.next_drop_op_id = if cand < std.u64.MAX { cand + 1u64 } else { 1u64 }
+    cand
+}
+
+priv fn mhk_mark_drop_op_acked(mut live: MekLiveState, op_id: u64) {
+    if op_id == 0u64 || live.acked_drop_ops_map.lookup(op_id).is_some() {
+        return
+    }
+    if live.acked_drop_ops_order.len() >= MHK_ACKED_DROP_OPS_MAX {
+        let oldest: u64 = live.acked_drop_ops_order[0u64]
+        let _: Option<u8> = live.acked_drop_ops_map.remove(oldest)
+        let n: u64 = live.acked_drop_ops_order.len()
+        let next: Vec<u64> = Vec.with_capacity<u64>(n)
+        let i: u64 = 1u64
+        while i < n {
+            next.push(live.acked_drop_ops_order[i])
+            i += 1u64
+        }
+        live.acked_drop_ops_order = move next
+    }
+    live.acked_drop_ops_map.insert(op_id, 1u8)
+    live.acked_drop_ops_order.push(op_id)
+    mhk_advance_next_drop_op_id(mut live, op_id)
+}
+
+priv fn mhk_inflight_total_bytes(entries: [MhkInflightMcp1Drop]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        total += entries[i].canon.len()
+        i += 1u64
+    }
+    total
+}
+
+priv fn mhk_remove_inflight_at(mut entries: Vec<MhkInflightMcp1Drop>, idx: u64) -> MhkInflightMcp1Drop {
+    let n: u64 = entries.len()
+    let taken: MhkInflightMcp1Drop = std.mem.replace<MhkInflightMcp1Drop>(
+        mut entries[idx],
+        mhk_empty_inflight_mcp1_drop(),
+    )
+    let i: u64 = idx
+    while i + 1u64 < n {
+        let next_e: MhkInflightMcp1Drop = std.mem.replace<MhkInflightMcp1Drop>(
+            mut entries[i + 1u64],
+            mhk_empty_inflight_mcp1_drop(),
+        )
+        entries[i] = move next_e
+        i += 1u64
+    }
+    let _: Option<MhkInflightMcp1Drop> = try { .Some(entries.pop()?) } catch { std.NotFound { .. } => .None }
+    move taken
+}
+
+priv fn mhk_record_inflight_drop(
+    mut live: MekLiveState,
+    op_id: u64,
+    transient_bits: u64,
+    pos: world_pool.DimPos,
+    drop_key: u64,
+    meta_id: u32,
+    wire_meta_id: u32,
+    move canon: Vec<u8>,
+) {
+    if op_id == 0u64
+        || mhk_is_drop_op_acked(live, op_id)
+        || mhk_find_inflight_op_idx(live, op_id).is_some()
+        || !mhk_is_valid_pending_mcp1_pos(pos)
+        || !mhk_is_valid_pending_mcp1_drop_key(drop_key)
+        || !mhk_is_valid_pending_mcp1_bytes(canon.view_of())
+    {
+        return
+    }
+    let need_bytes: u64 = canon.len()
+    if need_bytes > MHK_PENDING_MCP1_MAX_BYTES {
+        return
+    }
+    while live.inflight_mcp1_drops.len() >= MHK_INFLIGHT_MCP1_MAX_ENTRIES
+        || (live.inflight_mcp1_drops.len() > 0u64
+            && mhk_inflight_total_bytes(live.inflight_mcp1_drops.view_of()) > MHK_PENDING_MCP1_MAX_BYTES - need_bytes)
+    {
+        let _evicted: MhkInflightMcp1Drop = mhk_remove_inflight_at(mut live.inflight_mcp1_drops, 0u64)
+    }
+    live.inflight_mcp1_drops.push(MhkInflightMcp1Drop {
+        op_id: op_id,
+        transient_bits: transient_bits,
+        pos: pos,
+        drop_key: drop_key,
+        meta_id: meta_id,
+        wire_meta_id: wire_meta_id,
+        canon: move canon,
+    })
+    mhk_advance_next_drop_op_id(mut live, op_id)
+}
+
+/// Acknowledges that the host completed the submitted `MCP1` drop identified by `op_id`,
+/// removing it from the in-flight queue and recording `op_id` in the bounded deduplication log
+/// so duplicate acks or stale retries are ignored. Returns `true` when an in-flight entry matched.
+pub fn MekLiveState.ack_mcp1_drop(mut live: MekLiveState, op_id: u64) -> bool {
+    mhk_ack_mcp1_drop(mut live, op_id)
+}
+
+priv fn mhk_ack_mcp1_drop(mut live: MekLiveState, op_id: u64) -> bool {
+    if op_id == 0u64 || mhk_is_drop_op_acked(live, op_id) {
+        return false
+    }
+    let .Some(idx) = mhk_find_inflight_op_idx(live, op_id) else {
+        return false
+    }
+    let _done: MhkInflightMcp1Drop = mhk_remove_inflight_at(mut live.inflight_mcp1_drops, idx)
+    mhk_mark_drop_op_acked(mut live, op_id)
+    live.dirty = true
+    true
+}
+
+/// Marks the in-flight `MCP1` drop `op_id` as rejected by the host, moving its canonical payload
+/// back into the retry queue with the same `op_id` (and releasing its owned table reference so
+/// the next loaded tick re-interns and mirrors it cleanly). Ignores already-acknowledged or
+/// unknown IDs, and leaves the entry in-flight if both pending and overflow queues are disabled
+/// or full.
+pub fn MekLiveState.fail_mcp1_drop(mut live: MekLiveState, op_id: u64) -> bool {
+    mhk_fail_mcp1_drop(mut live, op_id)
+}
+
+priv fn mhk_fail_mcp1_drop(mut live: MekLiveState, op_id: u64) -> bool {
+    if op_id == 0u64 || mhk_is_drop_op_acked(live, op_id) {
+        return false
+    }
+    let .Some(idx) = mhk_find_inflight_op_idx(live, op_id) else {
+        return false
+    }
+    let use_pending: bool = mhk_can_stash_pending_mcp1(
+        live,
+        live.inflight_mcp1_drops[idx].pos,
+        live.inflight_mcp1_drops[idx].drop_key,
+        live.inflight_mcp1_drops[idx].canon.view_of(),
+    )
+    let use_overflow: bool = !use_pending
+        && mhk_can_stash_overflow_mcp1(
+            live,
+            live.inflight_mcp1_drops[idx].pos,
+            live.inflight_mcp1_drops[idx].drop_key,
+            live.inflight_mcp1_drops[idx].canon.view_of(),
+        )
+    if !use_pending && !use_overflow {
+        return false
+    }
+    let entry: MhkInflightMcp1Drop = mhk_remove_inflight_at(mut live.inflight_mcp1_drops, idx)
+    mhk_release_owned_mcp1(mut live, entry.meta_id)
+    let queued_entry: MhkPendingMcp1Drop = MhkPendingMcp1Drop {
+        pos: entry.pos,
+        drop_key: entry.drop_key,
+        canon: move entry.canon,
+        op_id: entry.op_id,
+    }
+    if use_pending {
+        live.pending_uninterned_mcp1.push(move queued_entry)
+    } else {
+        live.overflow_uninterned_mcp1.push(move queued_entry)
+    }
+    live.dirty = true
+    true
 }
 
 priv fn mhk_is_valid_pending_mcp1_pos(pos: world_pool.DimPos) -> bool {
@@ -4210,14 +4576,16 @@ priv fn mhk_pending_mcp1_total_bytes(entries: [MhkPendingMcp1Drop]) -> u64 {
     total
 }
 
-priv fn mhk_can_stash_pending_mcp1(
-    live: MekLiveState,
+priv fn mhk_can_stash_queue_mcp1(
+    entries: [MhkPendingMcp1Drop],
+    save_blocked: bool,
+    retry_enabled: bool,
     pos: world_pool.DimPos,
     drop_key: u64,
     canon: [u8],
 ) -> bool {
-    if live.pending_mcp1_save_blocked
-        || !live.pending_mcp1_retry_enabled
+    if save_blocked
+        || !retry_enabled
         || !mhk_is_valid_pending_mcp1_pos(pos)
         || !mhk_is_valid_pending_mcp1_drop_key(drop_key)
         || !mhk_is_valid_pending_mcp1_bytes(canon)
@@ -4228,17 +4596,58 @@ priv fn mhk_can_stash_pending_mcp1(
     if need_bytes > MHK_PENDING_MCP1_MAX_BYTES {
         return false
     }
-    let used_bytes: u64 = mhk_pending_mcp1_total_bytes(live.pending_uninterned_mcp1.view_of())
-    live.pending_uninterned_mcp1.len() < MHK_PENDING_MCP1_MAX_ENTRIES
+    let used_bytes: u64 = mhk_pending_mcp1_total_bytes(entries)
+    entries.len() < MHK_PENDING_MCP1_MAX_ENTRIES
         && used_bytes <= MHK_PENDING_MCP1_MAX_BYTES - need_bytes
 }
 
-priv fn mhk_stash_pending_mcp1(
+priv fn mhk_can_stash_pending_mcp1(
+    live: MekLiveState,
+    pos: world_pool.DimPos,
+    drop_key: u64,
+    canon: [u8],
+) -> bool {
+    mhk_can_stash_queue_mcp1(
+        live.pending_uninterned_mcp1.view_of(),
+        live.pending_mcp1_save_blocked,
+        live.pending_mcp1_retry_enabled,
+        pos,
+        drop_key,
+        canon,
+    )
+}
+
+priv fn mhk_can_stash_overflow_mcp1(
+    live: MekLiveState,
+    pos: world_pool.DimPos,
+    drop_key: u64,
+    canon: [u8],
+) -> bool {
+    !live.world_save_blocked
+        && mhk_can_stash_queue_mcp1(
+            live.overflow_uninterned_mcp1.view_of(),
+            live.overflow_mcp1_save_blocked,
+            live.overflow_mcp1_retry_enabled,
+            pos,
+            drop_key,
+            canon,
+        )
+}
+
+priv fn mhk_stash_pending_mcp1_with_op(
     mut live: MekLiveState,
     pos: world_pool.DimPos,
     drop_key: u64,
     move canon: Vec<u8>,
+    op_id_in: u64,
 ) -> bool needs { marrow.Core } {
+    if live.pending_mcp1_save_blocked || !live.pending_mcp1_retry_enabled {
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "MEKANISM_MCP1_TABLE_FULL: pending recovery queue disabled or blocked; could not stash drop at (${pos.dim}, ${pos.x}, ${pos.y}, ${pos.z})",
+        )
+        return false
+    }
     if !mhk_is_valid_pending_mcp1_pos(pos)
         || !mhk_is_valid_pending_mcp1_drop_key(drop_key)
         || !mhk_is_valid_pending_mcp1_bytes(canon.view_of())
@@ -4261,14 +4670,72 @@ priv fn mhk_stash_pending_mcp1(
         )
         return false
     }
+    let eff_op: u64 = if op_id_in != 0u64 {
+        mhk_advance_next_drop_op_id(mut live, op_id_in)
+        op_id_in
+    } else {
+        mhk_alloc_drop_op_id(mut live)
+    }
+    if mhk_is_drop_op_acked(live, eff_op)
+        || mhk_find_inflight_op_idx(live, eff_op).is_some()
+        || mhk_has_queued_op_id(live.pending_uninterned_mcp1.view_of(), eff_op)
+    {
+        return true
+    }
     live.pending_uninterned_mcp1.push(MhkPendingMcp1Drop {
         pos: pos,
         drop_key: drop_key,
         canon: move canon,
+        op_id: eff_op,
     })
     marrow.Core.log(
         marrow.LogLevel.Warn,
         "MEKANISM_MCP1_TABLE_FULL: retired committed block at (${pos.dim}, ${pos.x}, ${pos.y}, ${pos.z}); saved ${need_bytes} B MCP1 payload for recovery",
+    )
+    true
+}
+
+priv fn mhk_stash_pending_mcp1(
+    mut live: MekLiveState,
+    pos: world_pool.DimPos,
+    drop_key: u64,
+    move canon: Vec<u8>,
+) -> bool needs { marrow.Core } {
+    mhk_stash_pending_mcp1_with_op(mut live, pos, drop_key, move canon, 0u64)
+}
+
+priv fn mhk_stash_committed_overflow_mcp1(
+    mut live: MekLiveState,
+    pos: world_pool.DimPos,
+    drop_key: u64,
+    move canon: Vec<u8>,
+) -> bool needs { marrow.Core, marrow.Save } {
+    if !mhk_can_stash_overflow_mcp1(live, pos, drop_key, canon.view_of()) {
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "MEKANISM_MCP1_OVERFLOW_UNAVAILABLE: could not persist committed overflow drop at (${pos.dim}, ${pos.x}, ${pos.y}, ${pos.z})",
+        )
+        return false
+    }
+    let need_bytes: u64 = canon.len()
+    let eff_op: u64 = mhk_alloc_drop_op_id(mut live)
+    live.overflow_uninterned_mcp1.push(MhkPendingMcp1Drop {
+        pos: pos,
+        drop_key: drop_key,
+        canon: move canon,
+        op_id: eff_op,
+    })
+    if !mhk_save_pending_mcp1_to_key(MHK_SAVE_KEY_OVERFLOW_MCP1, live.overflow_uninterned_mcp1.view_of()) {
+        let _: Option<MhkPendingMcp1Drop> = try { .Some(live.overflow_uninterned_mcp1.pop()?) } catch { std.NotFound { .. } => .None }
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "MEKANISM_MCP1_OVERFLOW_SAVE_FAIL: host rejected persisting committed overflow drop at (${pos.dim}, ${pos.x}, ${pos.y}, ${pos.z})",
+        )
+        return false
+    }
+    marrow.Core.log(
+        marrow.LogLevel.Warn,
+        "MEKANISM_MCP1_OVERFLOW_SAVED: persisted ${need_bytes} B committed overflow drop at (${pos.dim}, ${pos.x}, ${pos.y}, ${pos.z})",
     )
     true
 }
@@ -4281,14 +4748,13 @@ priv fn mhk_retain_failed_mcp1_drop(
     meta_stack: resource.ResourceStack,
     move canon: Vec<u8>,
     allow_spilled_fallback: bool,
+    op_id: u64,
 ) -> bool needs { marrow.Core } {
     live.last_break_mcp1_meta_id = 0u32
     live.last_break_mcp1_bytes.clear()
-    if !live.pending_mcp1_save_blocked && live.pending_mcp1_retry_enabled {
-        if mhk_stash_pending_mcp1(mut live, bpos, drop_key, move canon) {
-            mhk_release_owned_mcp1(mut live, mid)
-            return true
-        }
+    if mhk_stash_pending_mcp1_with_op(mut live, bpos, drop_key, move canon, op_id) {
+        mhk_release_owned_mcp1(mut live, mid)
+        return true
     }
     if allow_spilled_fallback {
         TransmitterGrid.push_spilled(mut live.state.transmitters, meta_stack, bpos)
@@ -4298,9 +4764,11 @@ priv fn mhk_retain_failed_mcp1_drop(
     false
 }
 
-// Mirrors Blood-range canonical MCP1 bytes via WorldWrite.component_intern before dropping a
-// single MCP1-tagged item stack, and retains its payload on intern failure, null drop, or
-// transient host entity ID before releasing the local table ID.
+// Mirrors host-safe canonical MCP1 bytes under a Blood-range ID (using a persistent alias when
+// `mid` is a pinned legacy ID) via WorldWrite.component_intern strictly before dropping a single
+// MCP1-tagged item stack. Retains unsubmitted payloads on intern failure or null drop; tracks
+// accepted async transient drops by durable operation ID without blocking unrelated breaks or
+// replaying after reload.
 priv fn mhk_drop_mcp1_guarded(
     mut live: MekLiveState,
     bpos: world_pool.DimPos,
@@ -4310,10 +4778,13 @@ priv fn mhk_drop_mcp1_guarded(
     allow_spilled_fallback: bool,
 ) -> bool needs { marrow.Core, marrow.WorldWrite } {
     let base_k: resource.ResourceKey = resource.key_from_bits(drop_key)
-    let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, mid), 1i64)
-    if !mhk_mirror_mcp1_to_host(mid, canon.view_of()) {
-        return mhk_retain_failed_mcp1_drop(mut live, bpos, drop_key, mid, meta_stack, move canon, allow_spilled_fallback)
+    let canon_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, mid), 1i64)
+    let op_id: u64 = mhk_alloc_drop_op_id(mut live)
+    let wire_mid: u32 = mhk_resolve_outbound_meta_id(mut live, mid)
+    if wire_mid == 0u32 || !mhk_mirror_mcp1_to_host(wire_mid, canon.view_of()) {
+        return mhk_retain_failed_mcp1_drop(mut live, bpos, drop_key, mid, canon_stack, move canon, allow_spilled_fallback, op_id)
     }
+    let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, wire_mid), 1i64)
     let drop_pos: marrow.Vec3d = marrow.Vec3d {
         x: bpos.x.to_f64() + 0.5f64,
         y: bpos.y.to_f64() + 0.5f64,
@@ -4321,37 +4792,29 @@ priv fn mhk_drop_mcp1_guarded(
     }
     let eid: ai.EntityId = marrow.WorldWrite.drop_item(bpos.dim, drop_pos, meta_stack)
     if ai.EntityId.is_null(eid) {
-        return mhk_retain_failed_mcp1_drop(mut live, bpos, drop_key, mid, meta_stack, move canon, allow_spilled_fallback)
+        return mhk_retain_failed_mcp1_drop(mut live, bpos, drop_key, mid, canon_stack, move canon, allow_spilled_fallback, op_id)
     }
     if mhk_drop_is_unconfirmed(eid) {
-        live.host_mcp1_drop_unconfirmed = true
-        let stashed: bool = mhk_retain_failed_mcp1_drop(mut live, bpos, drop_key, mid, meta_stack, move canon, allow_spilled_fallback)
-        marrow.Core.log(
-            marrow.LogLevel.Warn,
-            "MEKANISM_MCP1_UNCONFIRMED: host returned transient drop id without component registration; kept MCP1 payload pending at (${bpos.dim}, ${bpos.x}, ${bpos.y}, ${bpos.z})",
-        )
-        return stashed
+        live.last_break_mcp1_meta_id = wire_mid
+        live.last_break_mcp1_bytes = mhk_copy_vec_u8(canon.view_of())
+        mhk_record_inflight_drop(mut live, op_id, eid.bits, bpos, drop_key, mid, wire_mid, move canon)
+        return true
     }
-    live.last_break_mcp1_meta_id = mid
+    mhk_mark_drop_op_acked(mut live, op_id)
+    live.last_break_mcp1_meta_id = wire_mid
     live.last_break_mcp1_bytes = move canon
     false
 }
 
-priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
-    if !live.pending_mcp1_retry_enabled
-        || live.host_mcp1_drop_unconfirmed
-        || live.pending_uninterned_mcp1.len() == 0u64
-    {
-        return (0u32, false)
-    }
-    let queued: Vec<MhkPendingMcp1Drop> = std.mem.replace<Vec<MhkPendingMcp1Drop>>(
-        mut live.pending_uninterned_mcp1,
-        Vec.new<MhkPendingMcp1Drop>(),
-    )
+priv fn mhk_flush_mcp1_queue_loaded(
+    mut live: MekLiveState,
+    move queued_in: Vec<MhkPendingMcp1Drop>,
+    mut spawned: u32,
+    mut ring_full: bool,
+) -> (Vec<MhkPendingMcp1Drop>, bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let queued: Vec<MhkPendingMcp1Drop> = move queued_in
     let kept: Vec<MhkPendingMcp1Drop> = Vec.new<MhkPendingMcp1Drop>()
-    let spawned: u32 = 0u32
-    let discarded: bool = false
-    let ring_full: bool = false
+    let changed: bool = false
     let i: u64 = 0u64
     while i < queued.len() {
         let entry: MhkPendingMcp1Drop = std.mem.replace<MhkPendingMcp1Drop>(
@@ -4362,7 +4825,12 @@ priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) nee
             || !mhk_is_valid_pending_mcp1_drop_key(entry.drop_key)
             || !mhk_is_valid_pending_mcp1_bytes(entry.canon.view_of())
         {
-            discarded = true
+            changed = true
+        } else if entry.op_id != 0u64
+            && (mhk_is_drop_op_acked(live, entry.op_id)
+                || mhk_find_inflight_op_idx(live, entry.op_id).is_some())
+        {
+            changed = true
         } else if ring_full || spawned >= MHK_SPILLED_DROPS_PER_TICK_MAX {
             kept.push(move entry)
         } else {
@@ -4371,47 +4839,95 @@ priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) nee
             if !marrow.WorldRead.is_loaded(entry.pos.dim, cx, cz) {
                 kept.push(move entry)
             } else {
+                let eff_op: u64 = if entry.op_id != 0u64 {
+                    entry.op_id
+                } else {
+                    mhk_alloc_drop_op_id(mut live)
+                }
+                entry.op_id = eff_op
                 let mid: u32 = mhk_intern_mcp1_for_drop(mut live, entry.canon.view_of())
                 if mid == 0u32 {
                     kept.push(move entry)
-                } else if !mhk_mirror_mcp1_to_host(mid, entry.canon.view_of()) {
-                    mhk_release_owned_mcp1(mut live, mid)
-                    if entry.canon.len() <= marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
-                        ring_full = true
-                    }
-                    kept.push(move entry)
                 } else {
-                    let drop_pos: marrow.Vec3d = marrow.Vec3d {
-                        x: entry.pos.x.to_f64() + 0.5f64,
-                        y: entry.pos.y.to_f64() + 0.5f64,
-                        z: entry.pos.z.to_f64() + 0.5f64,
-                    }
-                    let base_k: resource.ResourceKey = resource.key_from_bits(entry.drop_key)
-                    let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, mid), 1i64)
-                    let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.pos.dim, drop_pos, meta_stack)
-                    if ai.EntityId.is_null(eid) {
+                    let wire_mid: u32 = mhk_resolve_outbound_meta_id(mut live, mid)
+                    if wire_mid == 0u32 {
                         mhk_release_owned_mcp1(mut live, mid)
-                        ring_full = true
                         kept.push(move entry)
-                    } else if mhk_drop_is_unconfirmed(eid) {
+                    } else if !mhk_mirror_mcp1_to_host(wire_mid, entry.canon.view_of()) {
                         mhk_release_owned_mcp1(mut live, mid)
-                        live.host_mcp1_drop_unconfirmed = true
-                        ring_full = true
-                        marrow.Core.log(
-                            marrow.LogLevel.Warn,
-                            "MEKANISM_MCP1_UNCONFIRMED: host returned transient drop id during recovery; keeping MCP1 payload pending",
-                        )
+                        if mhk_wire_mcp1_fits_ring(entry.canon.view_of()) {
+                            ring_full = true
+                        }
                         kept.push(move entry)
                     } else {
-                        spawned += 1u32
+                        let drop_pos: marrow.Vec3d = marrow.Vec3d {
+                            x: entry.pos.x.to_f64() + 0.5f64,
+                            y: entry.pos.y.to_f64() + 0.5f64,
+                            z: entry.pos.z.to_f64() + 0.5f64,
+                        }
+                        let base_k: resource.ResourceKey = resource.key_from_bits(entry.drop_key)
+                        let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, wire_mid), 1i64)
+                        let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.pos.dim, drop_pos, meta_stack)
+                        if ai.EntityId.is_null(eid) {
+                            mhk_release_owned_mcp1(mut live, mid)
+                            ring_full = true
+                            kept.push(move entry)
+                        } else if mhk_drop_is_unconfirmed(eid) {
+                            mhk_record_inflight_drop(
+                                mut live,
+                                eff_op,
+                                eid.bits,
+                                entry.pos,
+                                entry.drop_key,
+                                mid,
+                                wire_mid,
+                                move entry.canon,
+                            )
+                            spawned += 1u32
+                            changed = true
+                        } else {
+                            mhk_mark_drop_op_acked(mut live, eff_op)
+                            spawned += 1u32
+                            changed = true
+                        }
                     }
                 }
             }
         }
         i += 1u64
     }
-    live.pending_uninterned_mcp1 = move kept
-    (spawned, spawned > 0u32 || discarded)
+    (move kept, changed)
+}
+
+priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let spawned: u32 = 0u32
+    let changed: bool = false
+    let ring_full: bool = false
+    if live.pending_mcp1_retry_enabled && live.pending_uninterned_mcp1.len() > 0u64 {
+        let queued: Vec<MhkPendingMcp1Drop> = std.mem.replace<Vec<MhkPendingMcp1Drop>>(
+            mut live.pending_uninterned_mcp1,
+            Vec.new<MhkPendingMcp1Drop>(),
+        )
+        let (kept, p_changed): (Vec<MhkPendingMcp1Drop>, bool) =
+            mhk_flush_mcp1_queue_loaded(mut live, move queued, mut spawned, mut ring_full)
+        live.pending_uninterned_mcp1 = move kept
+        if p_changed {
+            changed = true
+        }
+    }
+    if live.overflow_mcp1_retry_enabled && live.overflow_uninterned_mcp1.len() > 0u64 {
+        let queued_ov: Vec<MhkPendingMcp1Drop> = std.mem.replace<Vec<MhkPendingMcp1Drop>>(
+            mut live.overflow_uninterned_mcp1,
+            Vec.new<MhkPendingMcp1Drop>(),
+        )
+        let (kept_ov, o_changed): (Vec<MhkPendingMcp1Drop>, bool) =
+            mhk_flush_mcp1_queue_loaded(mut live, move queued_ov, mut spawned, mut ring_full)
+        live.overflow_uninterned_mcp1 = move kept_ov
+        if o_changed {
+            changed = true
+        }
+    }
+    (spawned, spawned > 0u32 || changed)
 }
 
 /// Drops queued spilled item stacks from `live.state.transmitters` into the world once at their
@@ -5139,6 +5655,8 @@ priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite
     live.mcp_table = mhk_new_mcp_table_with_limits(max_e, max_b)
     mhk_reset_mcp_tracking(mut live)
     live.pending_uninterned_mcp1.clear()
+    live.overflow_uninterned_mcp1.clear()
+    mhk_reset_drop_ops(mut live)
     live.port_saved_bufs.clear()
     live.dirty = false
     live.pending_player_inv_flush = false
@@ -5148,7 +5666,6 @@ priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite
     live.pending_host_open_screen_id = 0u16
     live.last_break_mcp1_meta_id = 0u32
     live.last_break_mcp1_bytes.clear()
-    live.host_mcp1_drop_unconfirmed = false
     mhk_reset_player_state(mut live)
 }
 
@@ -6081,6 +6598,16 @@ priv fn mhk_save_mcp_table(live: MekLiveState) -> bool needs { marrow.Save } {
                 save.SaveWriter.put_u32(mut w, 4u16, lr)
             }
             save.SaveWriter.end_nested(mut w)
+            if mid < component.BLOOD_META_ID_MIN {
+                if live.mcp_legacy_to_alias.lookup(mid) is .Some(alias) {
+                    if mhk_is_blood_meta_id(alias) && live.mcp_alias_to_legacy.lookup(alias) == .Some(mid) {
+                        save.SaveWriter.begin_nested(mut w, 2u16)
+                        save.SaveWriter.put_u32(mut w, 1u16, mid)
+                        save.SaveWriter.put_u32(mut w, 2u16, alias)
+                        save.SaveWriter.end_nested(mut w)
+                    }
+                }
+            }
         }
         i += 1u64
     }
@@ -6125,6 +6652,7 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
     let next_hash: Map<u32, u64> = Map.new<u32, u64>()
     let next_unowned: Vec<u32> = Vec.new<u32>()
     let next_queued: Map<u32, u8> = Map.new<u32, u8>()
+    let raw_aliases: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if f.tag == 1u16 {
@@ -6184,13 +6712,47 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
                     }
                 }
             }
+        } else if f.tag == 2u16 {
+            if save.SaveReader.read_nested(r, f) is .Some(ar) {
+                let leg: u32 = save.SaveReader.get_optional_u32(ar, 1u16) ?? 0u32
+                let ali: u32 = save.SaveReader.get_optional_u32(ar, 2u16) ?? 0u32
+                if leg != 0u32 && leg < component.BLOOD_META_ID_MIN && mhk_is_blood_meta_id(ali) {
+                    raw_aliases.push((leg, ali))
+                }
+            }
         }
         save.SaveReader.skip_field(mut r, f)
+    }
+    let next_l2a: Map<u32, u32> = Map.new<u32, u32>()
+    let next_a2l: Map<u32, u32> = Map.new<u32, u32>()
+    let next_ah: Map<u32, u64> = Map.new<u32, u64>()
+    let ai_k: u64 = 0u64
+    while ai_k < raw_aliases.len() {
+        let (leg, ali): (u32, u32) = raw_aliases[ai_k]
+        if !component.ComponentInternTable.contains(fresh, ali)
+            && (next_l2a.lookup(leg) is .None)
+            && (next_a2l.lookup(ali) is .None)
+        {
+            if component.ComponentInternTable.hash_for_id(fresh, leg) is .Some(lh) {
+                next_l2a.insert(leg, ali)
+                next_a2l.insert(ali, leg)
+                next_ah.insert(ali, lh)
+                if ali < component.BLOOD_META_ID_MAX && ali + 1u32 > next_blood_id {
+                    next_blood_id = ali + 1u32
+                } else if ali == component.BLOOD_META_ID_MAX && next_blood_id == component.BLOOD_META_ID_MAX {
+                    next_blood_id = component.BLOOD_META_ID_MIN
+                }
+            }
+        }
+        ai_k += 1u64
     }
     live.mcp_table = move fresh
     live.mcp_next_blood_id = next_blood_id
     live.mcp_live_refs = move next_refs
     live.mcp_live_hash = move next_hash
+    live.mcp_legacy_to_alias = move next_l2a
+    live.mcp_alias_to_legacy = move next_a2l
+    live.mcp_alias_hash = move next_ah
     live.mcp_unowned_order = move next_unowned
     live.mcp_unowned_head = 0u64
     live.mcp_unowned_queued = move next_queued
@@ -6286,7 +6848,7 @@ priv fn mhk_load_port_bufs(mut out: Vec<MhkPortBufEntry>) needs { marrow.Save } 
     }
 }
 
-priv fn mhk_save_pending_mcp1(entries: [MhkPendingMcp1Drop]) -> bool needs { marrow.Save } {
+priv fn mhk_save_pending_mcp1_to_key(save_key: u64, entries: [MhkPendingMcp1Drop]) -> bool needs { marrow.Save } {
     let w: save.SaveWriter = save.SaveWriter.with_capacity(MHK_PENDING_MCP1_MTLV_VER, 128u64)
     let count: u64 = 0u64
     let total_bytes: u64 = 0u64
@@ -6305,6 +6867,9 @@ priv fn mhk_save_pending_mcp1(entries: [MhkPendingMcp1Drop]) -> bool needs { mar
             save.SaveWriter.put_i64(mut w, 4u16, entries[i].pos.z.to_i64())
             save.SaveWriter.put_u64(mut w, 5u16, entries[i].drop_key)
             save.SaveWriter.put_bytes(mut w, 6u16, entries[i].canon.view_of())
+            if entries[i].op_id != 0u64 {
+                save.SaveWriter.put_u64(mut w, 7u16, entries[i].op_id)
+            }
             save.SaveWriter.end_nested(mut w)
             total_bytes += len
             count += 1u64
@@ -6312,7 +6877,7 @@ priv fn mhk_save_pending_mcp1(entries: [MhkPendingMcp1Drop]) -> bool needs { mar
         i += 1u64
     }
     if count == 0u64 {
-        mhk_clear_blob(MHK_SAVE_KEY_PENDING_MCP1)
+        mhk_clear_blob(save_key)
         return true
     }
     let .Some(blob) = save.SaveWriter.try_finish(move w) else {
@@ -6321,7 +6886,11 @@ priv fn mhk_save_pending_mcp1(entries: [MhkPendingMcp1Drop]) -> bool needs { mar
     if blob.len() > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
         return false
     }
-    marrow.Save.save_blob(MHK_SAVE_KEY_PENDING_MCP1, blob.view_of())
+    marrow.Save.save_blob(save_key, blob.view_of())
+}
+
+priv fn mhk_save_pending_mcp1(entries: [MhkPendingMcp1Drop]) -> bool needs { marrow.Save } {
+    mhk_save_pending_mcp1_to_key(MHK_SAVE_KEY_PENDING_MCP1, entries)
 }
 
 priv fn mhk_decode_pending_mcp1_entry(mut nr: save.SaveReader) -> Option<MhkPendingMcp1Drop> {
@@ -6331,6 +6900,8 @@ priv fn mhk_decode_pending_mcp1_entry(mut nr: save.SaveReader) -> Option<MhkPend
     let z_i: i64 = 0i64
     let drop_key: u64 = 0u64
     let canon: Vec<u8> = Vec.new<u8>()
+    let op_id: u64 = 0u64
+    let seen_op: bool = false
     let mask: u8 = 0u8
     loop {
         let .Some(f) = save.SaveReader.next_field(mut nr) else { break }
@@ -6367,6 +6938,12 @@ priv fn mhk_decode_pending_mcp1_entry(mut nr: save.SaveReader) -> Option<MhkPend
             }
             canon = mhk_copy_vec_u8(raw)
             mask = mask | 32u8
+        } else if f.tag == 7u16 {
+            if seen_op { return .None }
+            let .Some(v) = save.SaveReader.read_u64(nr, f) else { return .None }
+            if v == 0u64 { return .None }
+            op_id = v
+            seen_op = true
         } else {
             save.SaveReader.skip_field(mut nr, f)
         }
@@ -6397,13 +6974,14 @@ priv fn mhk_decode_pending_mcp1_entry(mut nr: save.SaveReader) -> Option<MhkPend
         },
         drop_key: drop_key,
         canon: move canon,
+        op_id: op_id,
     })
 }
 
-priv fn mhk_load_pending_mcp1(mut out: Vec<MhkPendingMcp1Drop>) -> bool needs { marrow.Save } {
+priv fn mhk_load_pending_mcp1_from_key(save_key: u64, mut out: Vec<MhkPendingMcp1Drop>) -> bool needs { marrow.Save } {
     out.clear()
     let buf: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
-    let total: i64 = marrow.Save.load_blob(MHK_SAVE_KEY_PENDING_MCP1, mut buf.view_of_mut())
+    let total: i64 = marrow.Save.load_blob(save_key, mut buf.view_of_mut())
     if total == 0i64 || total == -1i64 {
         return true
     }
@@ -6416,7 +6994,7 @@ priv fn mhk_load_pending_mcp1(mut out: Vec<MhkPendingMcp1Drop>) -> bool needs { 
     }
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
-        if marrow.Save.load_blob(MHK_SAVE_KEY_PENDING_MCP1, mut big.view_of_mut()) != total {
+        if marrow.Save.load_blob(save_key, mut big.view_of_mut()) != total {
             return false
         }
         buf = move big
@@ -6453,6 +7031,266 @@ priv fn mhk_load_pending_mcp1(mut out: Vec<MhkPendingMcp1Drop>) -> bool needs { 
     }
     out = move fresh
     true
+}
+
+priv fn mhk_load_pending_mcp1(mut out: Vec<MhkPendingMcp1Drop>) -> bool needs { marrow.Save } {
+    mhk_load_pending_mcp1_from_key(MHK_SAVE_KEY_PENDING_MCP1, mut out)
+}
+
+priv fn mhk_save_inflight_mcp1(live: MekLiveState) -> bool needs { marrow.Save } {
+    if live.inflight_mcp1_drops.len() == 0u64
+        && live.acked_drop_ops_order.len() == 0u64
+        && live.next_drop_op_id <= 1u64
+    {
+        mhk_clear_blob(MHK_SAVE_KEY_INFLIGHT_MCP1)
+        return true
+    }
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(MHK_INFLIGHT_MCP1_MTLV_VER, 128u64)
+    save.SaveWriter.put_u64(mut w, 2u16, live.next_drop_op_id)
+    let ai_i: u64 = 0u64
+    while ai_i < live.acked_drop_ops_order.len() && ai_i < MHK_ACKED_DROP_OPS_MAX {
+        save.SaveWriter.put_u64(mut w, 3u16, live.acked_drop_ops_order[ai_i])
+        ai_i += 1u64
+    }
+    let count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < live.inflight_mcp1_drops.len() && count < MHK_INFLIGHT_MCP1_MAX_ENTRIES {
+        let len: u64 = live.inflight_mcp1_drops[i].canon.len()
+        if live.inflight_mcp1_drops[i].op_id != 0u64
+            && mhk_is_valid_pending_mcp1_pos(live.inflight_mcp1_drops[i].pos)
+            && mhk_is_valid_pending_mcp1_drop_key(live.inflight_mcp1_drops[i].drop_key)
+            && mhk_is_valid_pending_mcp1_bytes(live.inflight_mcp1_drops[i].canon.view_of())
+            && total_bytes <= MHK_PENDING_MCP1_MAX_BYTES - len
+        {
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_u64(mut w, 1u16, live.inflight_mcp1_drops[i].op_id)
+            save.SaveWriter.put_i64(mut w, 2u16, live.inflight_mcp1_drops[i].pos.dim.to_i64())
+            save.SaveWriter.put_i64(mut w, 3u16, live.inflight_mcp1_drops[i].pos.x.to_i64())
+            save.SaveWriter.put_i64(mut w, 4u16, live.inflight_mcp1_drops[i].pos.y.to_i64())
+            save.SaveWriter.put_i64(mut w, 5u16, live.inflight_mcp1_drops[i].pos.z.to_i64())
+            save.SaveWriter.put_u64(mut w, 6u16, live.inflight_mcp1_drops[i].drop_key)
+            save.SaveWriter.put_u32(mut w, 7u16, live.inflight_mcp1_drops[i].meta_id)
+            save.SaveWriter.put_u32(mut w, 8u16, live.inflight_mcp1_drops[i].wire_meta_id)
+            save.SaveWriter.put_u64(mut w, 9u16, live.inflight_mcp1_drops[i].transient_bits)
+            save.SaveWriter.put_bytes(mut w, 10u16, live.inflight_mcp1_drops[i].canon.view_of())
+            save.SaveWriter.end_nested(mut w)
+            total_bytes += len
+            count += 1u64
+        }
+        i += 1u64
+    }
+    let .Some(blob) = save.SaveWriter.try_finish(move w) else {
+        return false
+    }
+    if blob.len() > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
+        return false
+    }
+    marrow.Save.save_blob(MHK_SAVE_KEY_INFLIGHT_MCP1, blob.view_of())
+}
+
+priv fn mhk_decode_inflight_mcp1_entry(mut nr: save.SaveReader) -> Option<MhkInflightMcp1Drop> {
+    let op_id: u64 = 0u64
+    let dim_i: i64 = 0i64
+    let x_i: i64 = 0i64
+    let y_i: i64 = 0i64
+    let z_i: i64 = 0i64
+    let drop_key: u64 = 0u64
+    let meta_id: u32 = 0u32
+    let wire_meta_id: u32 = 0u32
+    let transient_bits: u64 = 0u64
+    let canon: Vec<u8> = Vec.new<u8>()
+    let mask: u16 = 0u16
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut nr) else { break }
+        if f.tag == 1u16 {
+            if (mask & 1u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_u64(nr, f) else { return .None }
+            if v == 0u64 { return .None }
+            op_id = v
+            mask = mask | 1u16
+        } else if f.tag == 2u16 {
+            if (mask & 2u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { return .None }
+            dim_i = v
+            mask = mask | 2u16
+        } else if f.tag == 3u16 {
+            if (mask & 4u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { return .None }
+            x_i = v
+            mask = mask | 4u16
+        } else if f.tag == 4u16 {
+            if (mask & 8u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { return .None }
+            y_i = v
+            mask = mask | 8u16
+        } else if f.tag == 5u16 {
+            if (mask & 16u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { return .None }
+            z_i = v
+            mask = mask | 16u16
+        } else if f.tag == 6u16 {
+            if (mask & 32u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_u64(nr, f) else { return .None }
+            drop_key = v
+            mask = mask | 32u16
+        } else if f.tag == 7u16 {
+            if (mask & 64u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_u32(nr, f) else { return .None }
+            meta_id = v
+            mask = mask | 64u16
+        } else if f.tag == 8u16 {
+            if (mask & 128u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_u32(nr, f) else { return .None }
+            wire_meta_id = v
+            mask = mask | 128u16
+        } else if f.tag == 9u16 {
+            if (mask & 256u16) != 0u16 { return .None }
+            let .Some(v) = save.SaveReader.read_u64(nr, f) else { return .None }
+            transient_bits = v
+            mask = mask | 256u16
+        } else if f.tag == 10u16 {
+            if (mask & 512u16) != 0u16 { return .None }
+            let .Some(raw) = save.SaveReader.read_bytes(nr, f) else { return .None }
+            if !mhk_is_valid_pending_mcp1_bytes(raw) { return .None }
+            canon = mhk_copy_vec_u8(raw)
+            mask = mask | 512u16
+        } else {
+            save.SaveReader.skip_field(mut nr, f)
+        }
+    }
+    if mask != 0x03FFu16 {
+        return .None
+    }
+    if dim_i < MHK_DROP_DIM_MIN.to_i64()
+        || dim_i > MHK_DROP_DIM_MAX.to_i64()
+        || x_i < MHK_DROP_XZ_MIN.to_i64()
+        || x_i > MHK_DROP_XZ_MAX.to_i64()
+        || y_i < MHK_DROP_Y_MIN.to_i64()
+        || y_i > MHK_DROP_Y_MAX.to_i64()
+        || z_i < MHK_DROP_XZ_MIN.to_i64()
+        || z_i > MHK_DROP_XZ_MAX.to_i64()
+    {
+        return .None
+    }
+    if !mhk_is_valid_pending_mcp1_drop_key(drop_key) {
+        return .None
+    }
+    .Some(MhkInflightMcp1Drop {
+        op_id: op_id,
+        transient_bits: transient_bits,
+        pos: world_pool.DimPos {
+            dim: dim_i.to_i32(),
+            x: x_i.to_i32(),
+            y: y_i.to_i32(),
+            z: z_i.to_i32(),
+        },
+        drop_key: drop_key,
+        meta_id: meta_id,
+        wire_meta_id: wire_meta_id,
+        canon: move canon,
+    })
+}
+
+priv fn mhk_load_inflight_mcp1(mut live: MekLiveState) -> bool needs { marrow.Save } {
+    mhk_reset_drop_ops(mut live)
+    let buf: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
+    let total: i64 = marrow.Save.load_blob(MHK_SAVE_KEY_INFLIGHT_MCP1, mut buf.view_of_mut())
+    if total == 0i64 || total == -1i64 {
+        return true
+    }
+    if total < -1i64 {
+        return false
+    }
+    let need: u64 = total.to_u64()
+    if need > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
+        return false
+    }
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        if marrow.Save.load_blob(MHK_SAVE_KEY_INFLIGHT_MCP1, mut big.view_of_mut()) != total {
+            return false
+        }
+        buf = move big
+    }
+    let .Some(r) = save.SaveReader.open(buf.view_of()[0u64..need]) else {
+        return false
+    }
+    if save.SaveReader.schema_ver(r) != MHK_INFLIGHT_MCP1_MTLV_VER {
+        return false
+    }
+    let fresh_entries: Vec<MhkInflightMcp1Drop> = Vec.new<MhkInflightMcp1Drop>()
+    let fresh_acked: Vec<u64> = Vec.new<u64>()
+    let next_id: u64 = 1u64
+    let total_bytes: u64 = 0u64
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else { break }
+        if f.tag == 1u16 {
+            if fresh_entries.len() >= MHK_INFLIGHT_MCP1_MAX_ENTRIES {
+                return false
+            }
+            let .Some(nr) = save.SaveReader.read_nested(r, f) else { return false }
+            let .Some(entry) = mhk_decode_inflight_mcp1_entry(mut nr) else { return false }
+            let len: u64 = entry.canon.len()
+            if total_bytes > MHK_PENDING_MCP1_MAX_BYTES - len {
+                return false
+            }
+            total_bytes += len
+            fresh_entries.push(move entry)
+        } else if f.tag == 2u16 {
+            let .Some(v) = save.SaveReader.read_u64(r, f) else { return false }
+            if v > next_id {
+                next_id = v
+            }
+        } else if f.tag == 3u16 {
+            if fresh_acked.len() >= MHK_ACKED_DROP_OPS_MAX {
+                return false
+            }
+            let .Some(v) = save.SaveReader.read_u64(r, f) else { return false }
+            if v == 0u64 { return false }
+            fresh_acked.push(v)
+        } else {
+            save.SaveReader.skip_field(mut r, f)
+        }
+    }
+    live.next_drop_op_id = next_id
+    let ai_i: u64 = 0u64
+    while ai_i < fresh_acked.len() {
+        mhk_mark_drop_op_acked(mut live, fresh_acked[ai_i])
+        ai_i += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < fresh_entries.len() {
+        let e: MhkInflightMcp1Drop = std.mem.replace<MhkInflightMcp1Drop>(
+            mut fresh_entries[ei],
+            mhk_empty_inflight_mcp1_drop(),
+        )
+        mhk_record_inflight_drop(
+            mut live,
+            e.op_id,
+            e.transient_bits,
+            e.pos,
+            e.drop_key,
+            e.meta_id,
+            e.wire_meta_id,
+            move e.canon,
+        )
+        ei += 1u64
+    }
+    true
+}
+
+priv fn mhk_sync_next_drop_op_id_from_queues(mut live: MekLiveState) {
+    let i: u64 = 0u64
+    while i < live.pending_uninterned_mcp1.len() {
+        mhk_advance_next_drop_op_id(mut live, live.pending_uninterned_mcp1[i].op_id)
+        i += 1u64
+    }
+    i = 0u64
+    while i < live.overflow_uninterned_mcp1.len() {
+        mhk_advance_next_drop_op_id(mut live, live.overflow_uninterned_mcp1[i].op_id)
+        i += 1u64
+    }
 }
 
 priv fn mhk_encode_qio_array_payload(arr: QioDriveArray) -> Vec<u8> {
@@ -6503,11 +7341,8 @@ priv fn mhk_encode_personal_storage_payload(ps: MekPersonalStorageState) -> Vec<
 }
 
 priv fn mhk_intern_mcp1_for_drop(mut live: MekLiveState, canon: [u8]) -> u32 {
-    // Callers mirror Blood-range IDs via WorldWrite.component_intern strictly before drop_item;
-    // still refuse new drop interning once the host returns a transient unconfirmed entity ID.
-    if live.host_mcp1_drop_unconfirmed {
-        return 0u32
-    }
+    // Callers resolve pinned legacy IDs to Blood-range aliases and mirror host-safe bytes via
+    // WorldWrite.component_intern strictly before drop_item.
     mhk_intern_mcp1_canonical(mut live, canon)
 }
 
@@ -6631,7 +7466,8 @@ priv fn mhk_restore_place_mcp1(
     if meta_id == 0u32 || meta_id == component.META_ID_EMPTY {
         return false
     }
-    let .Some(d) = mek_lookup_item_mcp1(live.mcp_table, meta_id) else {
+    let canon_mid: u32 = mhk_resolve_canonical_meta_id(live, meta_id)
+    let .Some(d) = mek_lookup_item_mcp1(live.mcp_table, canon_mid) else {
         return false
     }
     let .Some((bk, h0)) = find_block_at(live.state, dim, x, y, z) else {
@@ -6738,7 +7574,7 @@ priv fn mhk_use_configurator_and_drop(
     z: i32,
     face: u8,
     sneaking: bool,
-) -> bool needs { marrow.Core, marrow.WorldWrite } {
+) -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let pre_energy: i64 = 0i64
     let pre_fk: u64 = 0u64
     let pre_fm: i64 = 0i64
@@ -6800,13 +7636,6 @@ priv fn mhk_use_configurator_and_drop(
                         return false
                     }
                     if !component.is_empty_canonical_patch(raw.view_of()) {
-                        if live.host_mcp1_drop_unconfirmed {
-                            marrow.Core.log(
-                                marrow.LogLevel.Warn,
-                                "MEKANISM_MCP1_UNCONFIRMED: host cannot confirm component drops; keeping block at (${dim}, ${x}, ${y}, ${z}) intact",
-                            )
-                            return false
-                        }
                         if !mhk_can_stash_pending_mcp1(live, bpos, pre_drop_key, raw.view_of()) {
                             marrow.Core.log(
                                 marrow.LogLevel.Warn,
@@ -6870,7 +7699,11 @@ priv fn mhk_use_configurator_and_drop(
             } else {
                 live.last_break_mcp1_meta_id = 0u32
                 live.last_break_mcp1_bytes.clear()
-                let _: bool = mhk_stash_pending_mcp1(mut live, bpos, res.drop_key, move raw)
+                if mhk_can_stash_pending_mcp1(live, bpos, res.drop_key, raw.view_of()) {
+                    let _: bool = mhk_stash_pending_mcp1(mut live, bpos, res.drop_key, move raw)
+                } else {
+                    let _: bool = mhk_stash_committed_overflow_mcp1(mut live, bpos, res.drop_key, move raw)
+                }
             }
         }
     } else {
@@ -7100,13 +7933,6 @@ priv fn mhk_drop_robit_with_mcp1(
             return false
         }
         if !component.is_empty_canonical_patch(raw.view_of()) {
-            if live.host_mcp1_drop_unconfirmed {
-                marrow.Core.log(
-                    marrow.LogLevel.Warn,
-                    "MEKANISM_MCP1_UNCONFIRMED: host cannot confirm component drops; keeping Robit at (${dim}, ${x}, ${y}, ${z}) intact",
-                )
-                return false
-            }
             if !mhk_can_stash_pending_mcp1(live, bpos, drop_key, raw.view_of()) {
                 marrow.Core.log(
                     marrow.LogLevel.Warn,
@@ -7418,7 +8244,8 @@ pub fn mek_live_lookup_mcp1(meta_id: u32) -> Option<MekItemMcpData> needs { marr
     }
     match std.hot.try_box_claim<MekLiveState>(h) {
         .Claimed { value } => {
-            let res: Option<MekItemMcpData> = mek_lookup_item_mcp1(value.mcp_table, meta_id)
+            let canon_mid: u32 = mhk_resolve_canonical_meta_id(value, meta_id)
+            let res: Option<MekItemMcpData> = mek_lookup_item_mcp1(value.mcp_table, canon_mid)
             let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move value)
             res
         },
@@ -7846,6 +8673,16 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow
                     {
                         let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
                     }
+                    if !live.overflow_mcp1_save_blocked
+                        && (saved || (!live.dirty && live.overflow_uninterned_mcp1.len() > 0u64))
+                    {
+                        let _: bool = mhk_save_pending_mcp1_to_key(MHK_SAVE_KEY_OVERFLOW_MCP1, live.overflow_uninterned_mcp1.view_of())
+                    }
+                    if !live.inflight_mcp1_save_blocked
+                        && (saved || (!live.dirty && (live.inflight_mcp1_drops.len() > 0u64 || live.acked_drop_ops_order.len() > 0u64)))
+                    {
+                        let _: bool = mhk_save_inflight_mcp1(live)
+                    }
                     if saved || (!live.dirty && live.port_saved_bufs.len() > 0u64) {
                         let _: bool = mhk_save_port_bufs(live.port_saved_bufs.view_of())
                     }
@@ -7855,10 +8692,11 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow
                         "mekanism: shutdown skipped world save after failed world load",
                     )
                 }
-                if live.pending_uninterned_mcp1.len() > 0u64 {
+                let undelivered: u64 = live.pending_uninterned_mcp1.len() + live.overflow_uninterned_mcp1.len()
+                if undelivered > 0u64 {
                     marrow.Core.log(
                         marrow.LogLevel.Warn,
-                        "MEKANISM_MCP1_TABLE_FULL: ${live.pending_uninterned_mcp1.len()} pending uninterned MCP1 drop(s) still undelivered at shutdown",
+                        "MEKANISM_MCP1_TABLE_FULL: ${undelivered} pending uninterned MCP1 drop(s) still undelivered at shutdown",
                     )
                 }
                 let _: u32 = MekLiveState.unregister_all_ports(mut live)
@@ -7925,7 +8763,17 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             let moved: u32 = MekLiveState.step_port_bus(mut live)
             let (dropped, spilled_changed): (u32, bool) = mhk_flush_pending_spilled_loaded(mut live)
+            let prev_ov: u64 = live.overflow_uninterned_mcp1.len()
             let (mcp_dropped, mcp_changed): (u32, bool) = mhk_flush_pending_mcp1_loaded(mut live)
+            if live.overflow_uninterned_mcp1.len() != prev_ov
+                && !live.world_save_blocked
+                && !live.overflow_mcp1_save_blocked
+            {
+                let _: bool = mhk_save_pending_mcp1_to_key(MHK_SAVE_KEY_OVERFLOW_MCP1, live.overflow_uninterned_mcp1.view_of())
+                if !live.inflight_mcp1_save_blocked {
+                    let _: bool = mhk_save_inflight_mcp1(live)
+                }
+            }
             if moved > 0u32
                 || dropped > 0u32
                 || spilled_changed
@@ -8230,18 +9078,6 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 live.last_break_mcp1_bytes.clear()
                 let (mcp_drop_key, mcp_canon): (u64, Vec<u8>) = mhk_encode_break_mcp1(live, ev.dim, ev.x, ev.y, ev.z)
                 if mcp_drop_key != 0u64 && !is_committed {
-                    if live.host_mcp1_drop_unconfirmed {
-                        if drained_ports {
-                            live.dirty = true
-                            marrow.Save.mark_dirty()
-                        }
-                        marrow.Core.log(
-                            marrow.LogLevel.Warn,
-                            "MEKANISM_MCP1_UNCONFIRMED: host cannot confirm component drops; keeping block at (${ev.dim}, ${ev.x}, ${ev.y}, ${ev.z}) intact",
-                        )
-                        marrow.Core.cancel_event()
-                        return
-                    }
                     if !mhk_can_stash_pending_mcp1(live, bpos, mcp_drop_key, mcp_canon.view_of()) {
                         if drained_ports {
                             live.dirty = true
@@ -8317,7 +9153,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                                     stashed_mcp1 = true
                                 } else {
                                     let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
-                                    if mhk_stash_pending_mcp1(mut live, bpos, mcp_drop_key, move payload) {
+                                    if mhk_stash_committed_overflow_mcp1(mut live, bpos, mcp_drop_key, move payload) {
                                         stashed_mcp1 = true
                                     }
                                 }
@@ -8414,7 +9250,8 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
             if use_live && ev.held == .CardboardBox && ev.sneaking && ctx_ev.meta_id != 0u32
                 && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_none()
             {
-                if cardboard_unwrap_from_mcp1(mut live.state, ev.dim, ev.x, ev.y, ev.z, ctx_ev.meta_id, live.mcp_table) {
+                let cb_canon: u32 = mhk_resolve_canonical_meta_id(live, ctx_ev.meta_id)
+                if cardboard_unwrap_from_mcp1(mut live.state, ev.dim, ev.x, ev.y, ev.z, cb_canon, live.mcp_table) {
                     if (ctx_ev.flags & MHK_EV_FLAG_CREATIVE) == 0u32 {
                         mhk_consume_mcp1(mut live, ctx_ev.meta_id)
                     }
@@ -8530,9 +9367,10 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
             live.gui_sdk = MekGuiSdkState.new()
             live.last_gui_handle = world_pool.WORLD_HANDLE_INVALID
             live.pending_uninterned_mcp1.clear()
+            live.overflow_uninterned_mcp1.clear()
+            mhk_reset_drop_ops(mut live)
             live.last_break_mcp1_meta_id = 0u32
             live.last_break_mcp1_bytes.clear()
-            live.host_mcp1_drop_unconfirmed = false
             match mhk_load_world_status(mut live) {
                 .Loaded => {
                     live.pending_player_inv_flush = false
@@ -8555,6 +9393,27 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
                             "MEKANISM_PENDING_MCP1_CORRUPT: rejected malformed pending MCP1 recovery blob",
                         )
                     }
+                    if mhk_load_pending_mcp1_from_key(MHK_SAVE_KEY_OVERFLOW_MCP1, mut live.overflow_uninterned_mcp1) {
+                        live.overflow_mcp1_retry_enabled = true
+                        live.overflow_mcp1_save_blocked = false
+                    } else {
+                        live.overflow_mcp1_retry_enabled = false
+                        live.overflow_mcp1_save_blocked = true
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_OVERFLOW_MCP1_CORRUPT: rejected malformed overflow MCP1 recovery blob",
+                        )
+                    }
+                    if mhk_load_inflight_mcp1(mut live) {
+                        live.inflight_mcp1_save_blocked = false
+                    } else {
+                        live.inflight_mcp1_save_blocked = true
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_INFLIGHT_MCP1_CORRUPT: rejected malformed in-flight MCP1 drop log",
+                        )
+                    }
+                    mhk_sync_next_drop_op_id_from_queues(mut live)
                     mhk_load_port_bufs(mut live.port_saved_bufs)
                     let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
                     let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
@@ -8578,6 +9437,27 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
                             "MEKANISM_PENDING_MCP1_CORRUPT: rejected malformed pending MCP1 recovery blob",
                         )
                     }
+                    if mhk_load_pending_mcp1_from_key(MHK_SAVE_KEY_OVERFLOW_MCP1, mut live.overflow_uninterned_mcp1) {
+                        live.overflow_mcp1_retry_enabled = true
+                        live.overflow_mcp1_save_blocked = false
+                    } else {
+                        live.overflow_mcp1_retry_enabled = false
+                        live.overflow_mcp1_save_blocked = true
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_OVERFLOW_MCP1_CORRUPT: rejected malformed overflow MCP1 recovery blob",
+                        )
+                    }
+                    if mhk_load_inflight_mcp1(mut live) {
+                        live.inflight_mcp1_save_blocked = false
+                    } else {
+                        live.inflight_mcp1_save_blocked = true
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_INFLIGHT_MCP1_CORRUPT: rejected malformed in-flight MCP1 drop log",
+                        )
+                    }
+                    mhk_sync_next_drop_op_id_from_queues(mut live)
                     false
                 },
                 .Failed => {
@@ -8585,6 +9465,9 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
                     live.world_save_blocked = true
                     live.pending_mcp1_retry_enabled = false
                     live.pending_mcp1_save_blocked = true
+                    live.overflow_mcp1_retry_enabled = false
+                    live.overflow_mcp1_save_blocked = true
+                    live.inflight_mcp1_save_blocked = true
                     marrow.Core.log(
                         marrow.LogLevel.Warn,
                         "mekanism: world load failed; detached previous state and blocked saves until retry succeeds",
@@ -8621,6 +9504,12 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
                 let _: bool = mhk_save_mcp_table(live)
                 if !live.pending_mcp1_save_blocked {
                     let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
+                }
+                if !live.overflow_mcp1_save_blocked {
+                    let _: bool = mhk_save_pending_mcp1_to_key(MHK_SAVE_KEY_OVERFLOW_MCP1, live.overflow_uninterned_mcp1.view_of())
+                }
+                if !live.inflight_mcp1_save_blocked {
+                    let _: bool = mhk_save_inflight_mcp1(live)
                 }
                 let _: bool = mhk_save_port_bufs(buf_snap.view_of())
             } else {
@@ -8780,7 +9669,8 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                         mutated = true
                     }
                 } else if ev.meta_id != 0u32 && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_none() {
-                    if cardboard_unwrap_from_mcp1(mut live.state, ev.dim, ev.x, ev.y, ev.z, ev.meta_id, live.mcp_table) {
+                    let cb_canon: u32 = mhk_resolve_canonical_meta_id(live, ev.meta_id)
+                    if cardboard_unwrap_from_mcp1(mut live.state, ev.dim, ev.x, ev.y, ev.z, cb_canon, live.mcp_table) {
                         if (ev.flags & MHK_EV_FLAG_CREATIVE) == 0u32 {
                             mhk_consume_mcp1(mut live, ev.meta_id)
                         }
@@ -8894,7 +9784,8 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                     mutated = mhk_drop_robit_with_mcp1(mut live, ridx, ev.dim, ev.x, ev.y, ev.z)
                 } else if MekLiveState.spawn_robit(mut live, ev.dim, ev.x, ev.y, ev.z, ROBIT_DEFAULT_ENERGY_CAP) is .Some((ridx, _)) {
                     if ev.meta_id != 0u32 {
-                        if mek_decode_robit_mcp1(live.mcp_table, ev.meta_id) is .Some((rst, raux)) {
+                        let rob_canon: u32 = mhk_resolve_canonical_meta_id(live, ev.meta_id)
+                        if mek_decode_robit_mcp1(live.mcp_table, rob_canon) is .Some((rst, raux)) {
                             if ridx < live.state.robits.len() {
                                 let cap: i64 = if rst.energy_cap > 0i64 && rst.energy_cap <= ROBIT_DEFAULT_ENERGY_CAP {
                                     rst.energy_cap

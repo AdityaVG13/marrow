@@ -440,3 +440,211 @@ test "mst_aux_machine_chance_outputs" {
     assert st_p.aux_machines[0u64].chem_out_key == out_k
     assert st_p.aux_machines[0u64].chem_out_mb == 256i64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mst_budget_insert_input_with_recipes(
+    mut pool: MekMachinePool,
+    idx: u64,
+    rk: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+    recipes: craft.RecipeIndex,
+) -> i64 {
+    fac_insert_machine_input_with_recipes(mut pool, idx, rk, amount, simulate, recipes)
+}
+
+test "mst_automated_infusion_routing_direct_and_transporter" {
+    let iron: resource.ResourceKey = resource.key_from_bits(recipe_mc_key("iron_ingot"))
+    let enr_red: resource.ResourceKey = resource.key_from_bits(recipe_mek_key("enriched_redstone"))
+    let red_chem: u64 = chemical_key(CHEM_REDSTONE).bits
+
+    // 1. Direct machine-to-machine transfer routes enriched redstone into slot 1 with iron in slot 0.
+    let st: MekModState = MekModState.new()
+    mmh_ensure_recipes(mut st)
+    assert mek_on_block_place(mut st, "enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "metallurgic_infuser", 0i32, 1i32, 64i32, 0i32)
+    assert set_block_port_mode(mut st, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ITEM, .Output)
+    assert set_block_port_mode(mut st, 0i32, 1i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+    let .Some(ei) = find_machine_at(st, 0i32, 64i32, 0i32) else { assert false; return }
+    let .Some(ii) = find_machine_at(st, 1i32, 64i32, 0i32) else { assert false; return }
+    assert resource.Inventory.insert_at(mut st.machines.input_inv[ii], 0u64, iron, 1i64, false) == 1i64
+    assert resource.Inventory.insert_at(mut st.machines.output_inv[ei], 0u64, enr_red, 1i64, false) == 1i64
+    mek_step_port_transfers(mut st)
+    assert resource.Inventory.get(st.machines.output_inv[ei], 0u64).amount == 0i64
+    assert resource.Inventory.get(st.machines.input_inv[ii], 0u64).key.bits == iron.bits
+    assert resource.Inventory.get(st.machines.input_inv[ii], 1u64).key.bits == enr_red.bits
+    assert resource.Inventory.get(st.machines.input_inv[ii], 1u64).amount == 1i64
+    mmh_step_live_machines_pre(mut st.machines, st.recipe_index.index)
+    assert resource.Inventory.get(st.machines.input_inv[ii], 1u64).amount == 0i64
+    assert st.machines.chem_in_key[ii] == red_chem
+    assert st.machines.chem_in_mb[ii] == 80i64
+
+    // 2. Transporter simulation + arrival delivery routes enriched redstone into slot 1.
+    assert mek_on_block_place(mut st, "enrichment_chamber", 0i32, 0i32, 64i32, 4i32)
+    assert mek_on_block_place(mut st, "basic_logistical_transporter", 0i32, 1i32, 64i32, 4i32)
+    assert mek_on_block_place(mut st, "metallurgic_infuser", 0i32, 2i32, 64i32, 4i32)
+    assert set_block_port_mode(mut st, 0i32, 0i32, 64i32, 4i32, world_pool.FACE_EAST, MEK_PORT_MASK_ITEM, .Output)
+    assert set_block_port_mode(mut st, 0i32, 1i32, 64i32, 4i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .InputOutput)
+    assert set_block_port_mode(mut st, 0i32, 1i32, 64i32, 4i32, world_pool.FACE_EAST, MEK_PORT_MASK_ITEM, .InputOutput)
+    assert set_block_port_mode(mut st, 0i32, 2i32, 64i32, 4i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    let .Some(ei2) = find_machine_at(st, 0i32, 64i32, 4i32) else { assert false; return }
+    let .Some(ii2) = find_machine_at(st, 2i32, 64i32, 4i32) else { assert false; return }
+    assert resource.Inventory.insert_at(mut st.machines.input_inv[ii2], 0u64, iron, 2i64, false) == 2i64
+    assert resource.Inventory.insert_at(mut st.machines.output_inv[ei2], 0u64, enr_red, 1i64, false) == 1i64
+    assert mst_budget_insert_input_with_recipes(mut st.machines, ii2, enr_red, 1i64, true, st.recipe_index.index) == 1i64
+    mek_step_port_transfers(mut st)
+    assert st.transit.active_count == 1u32
+    assert resource.Inventory.get(st.machines.output_inv[ei2], 0u64).amount == 0i64
+    TransitRing.step_all_colored(mut st.transit, TRANSIT_Q16_ONE * 4u32, st.transmitters.node_color.view_of(), mut st.transit_arrivals, st.transmitters.gm)
+    mek_step_port_transfers(mut st)
+    assert resource.Inventory.get(st.machines.input_inv[ii2], 1u64).amount == 1i64
+    assert resource.Inventory.get(st.machines.input_inv[ii2], 0u64).amount == 2i64
+
+    // 3. Full slot 1 rejects additional enriched redstone without spilling into an empty slot 0.
+    assert resource.Inventory.insert_at(mut st.machines.input_inv[ii], 1u64, enr_red, 64i64, false) == 64i64
+    let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.input_inv[ii], 0u64, 64i64, false)
+    assert mmh_insert_block_item_into(mut st, .Machine, ii, enr_red.bits, 1i64, TRANSIT_COLOR_NONE, world_pool.FACE_WEST) == 0i64
+    assert resource.Inventory.get(st.machines.input_inv[ii], 0u64).amount == 0i64
+}
+
+test "mst_machine_save_v1_migrates_legacy_rotary_vapor_and_preserves_steam" {
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    register_chemical_chain_recipes(mut recipes)
+    craft.RecipeIndex.build(mut recipes)
+    let legacy_wv: u64 = chemical_key(CHEM_WATER_VAPOR).bits
+    let modern_wv: u64 = chemical_key(CHEM_WATER_VAPOR_ID).bits
+    let water: u64 = fluid_key(FLUID_WATER).bits
+
+    let pool: MekMachinePool = MekMachinePool.new()
+    let rot: u64 = MekMachinePool.add_machine(mut pool, .RotaryCondensentrator, .Basic, false, 0i32, 64i32, 0i32)
+    let gen: u64 = MekMachinePool.add_machine(mut pool, .GasBurningGen, .Basic, false, 1i32, 64i32, 0i32)
+    assert MekMachinePool.insert_chem_in(mut pool, rot, legacy_wv, 10i64) == 10i64
+    pool.chem_out_key[rot] = legacy_wv
+    pool.chem_out_mb[rot] = 5i64
+    assert MekMachinePool.insert_chem_in(mut pool, gen, legacy_wv, 7i64) == 7i64
+
+    let v2_blob: Vec<u8> = encode_machine_pool_blob(pool, false)
+    let .Ok { value: hdr } = try save.inspect_blob(v2_blob.view_of()) else { assert false; return }
+    assert hdr.schema_version == 2u32
+    let .Ok { value: dec_frame } = try save.decode_blob(v2_blob.view_of(), 65_536u32) else { assert false; return }
+
+    // Re-wrap payload as schema v1 to simulate a pre-separation save.
+    let v1_blob: Vec<u8> = save.encode_blob(MEK_POOL_SCHEMA_HASH, 1u32, dec_frame.payload.view_of(), false)
+    let .Ok { value: mig } = try decode_machine_pool_blob(v1_blob.view_of(), 65_536u32) else { assert false; return }
+    assert mig.chem_in_key[rot] == modern_wv && mig.chem_in_mb[rot] == 10i64
+    assert mig.chem_out_key[rot] == modern_wv && mig.chem_out_mb[rot] == 5i64
+    assert mig.chem_in_key[gen] == legacy_wv && mig.chem_in_mb[gen] == 7i64
+
+    // Supply power and verify the migrated Rotary Condensentrator condenses all 10 mB into water.
+    let _e: i64 = MekMachinePool.insert_energy(mut mig, rot, 10_000i64)
+    let t: u32 = 0u32
+    while t < 20u32 {
+        step_all(mut mig, recipes, MekEnv.default())
+        t += 1u32
+    }
+    assert mig.chem_in_mb[rot] == 0i64
+    assert mig.fluid_out_key[rot] == water && mig.fluid_out_mb[rot] == 10i64
+
+    // v2 saves preserve explicit ID 3 unchanged (migration is strictly v1-gated).
+    let .Ok { value: v2_dec } = try decode_machine_pool_blob(v2_blob.view_of(), 65_536u32) else { assert false; return }
+    assert v2_dec.chem_in_key[rot] == legacy_wv
+
+    // Unsupported version fails cleanly.
+    let v99_blob: Vec<u8> = save.encode_blob(MEK_POOL_SCHEMA_HASH, 99u32, dec_frame.payload.view_of(), false)
+    let v99_res: Result<MekMachinePool, save.SaveError> = try decode_machine_pool_blob(v99_blob.view_of(), 65_536u32)
+    assert v99_res is .Err { error: save.SaveError.UnsupportedVersion }
+}
+
+test "mst_live_ports_and_relays_respect_biogen_slot_limit" {
+    let bio: resource.ResourceKey = resource.key_from_bits(recipe_mek_key("bio_fuel"))
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        let live: MekLiveState = MekLiveState.new()
+        assert MekLiveState.place_block(mut live, "bio_generator", 0i32, 0i32, 64i32, 0i32)
+        assert MekLiveState.place_block(mut live, "ultimate_logistical_transporter", 0i32, 4i32, 64i32, 0i32)
+        assert MekLiveState.place_block(mut live, "bio_generator", 0i32, 5i32, 64i32, 0i32)
+        assert set_block_port_mode(mut live.state, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+        assert set_block_port_mode(mut live.state, 0i32, 4i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .InputOutput)
+        assert set_block_port_mode(mut live.state, 0i32, 4i32, 64i32, 0i32, world_pool.FACE_EAST, MEK_PORT_MASK_ITEM, .InputOutput)
+        assert set_block_port_mode(mut live.state, 0i32, 5i32, 64i32, 0i32, world_pool.FACE_WEST, MEK_PORT_MASK_ITEM, .Input)
+        let _: bool = TransmitterGrid.rebuild_if_dirty(mut live.state.transmitters)
+        let .Some(g0) = find_machine_at(live.state, 0i32, 64i32, 0i32) else { assert false; return }
+        let .Some(g1) = find_machine_at(live.state, 5i32, 64i32, 0i32) else { assert false; return }
+        let .Some(tn) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(4i32, 64i32, 0i32)) else { assert false; return }
+        assert resource.Inventory.insert_at(mut live.state.machines.input_inv[g0], 0u64, bio, 60i64, false) == 60i64
+        assert resource.Inventory.insert_at(mut live.state.machines.input_inv[g1], 0u64, bio, 60i64, false) == 60i64
+
+        // 1. Direct live neighbor pull via external item port takes only 4 and leaves 6.
+        let (rh, mid): (u64, u32) = mhk_res_key_to_port(bio)
+        marrow.sim_set_active_mod_slot(sim, 2u16)
+        assert marrow.WorldWrite.port_register(0i32, -1i32, 64i32, 0i32, world_pool.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        assert marrow.WorldWrite.port_sync_state(0i32, -1i32, 64i32, 0i32, world_pool.FACE_EAST, marrow.PORT_DOMAIN_ITEM, rh, mid, 10i64)
+        assert marrow.WorldWrite.port_register(0i32, 3i32, 64i32, 0i32, world_pool.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        assert marrow.WorldWrite.port_sync_state(0i32, 3i32, 64i32, 0i32, world_pool.FACE_EAST, marrow.PORT_DOMAIN_ITEM, rh, mid, 10i64)
+        marrow.sim_set_active_mod_slot(sim, 9u16)
+
+        assert mhk_insert_block_item(mut live.state, .Machine, g0.to_u32(), .Input, bio, 10i64, true, false) == 4i64
+        assert mhk_insert_block_item(mut live.state, .Machine, g0.to_u32(), .Extra, bio, 10i64, true, false) == 4i64
+        let src_v0: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 0i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+        assert mhk_pull_nb_item(
+            mut live,
+            .Machine,
+            g0.to_u32(),
+            .Input,
+            world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32),
+            world_pool.FACE_WEST,
+            world_pool.DimPos.new(0i32, -1i32, 64i32, 0i32),
+            src_v0,
+        )
+        assert resource.Inventory.get(live.state.machines.input_inv[g0], 0u64).amount == 64i64
+        assert resource.Inventory.get(live.state.machines.input_inv[g0], 1u64).amount == 0i64
+        assert marrow.WorldRead.port_query_neighbor(0i32, 0i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 6i64
+
+        // 2. External transporter relay takes only 4 and leaves 6 at source.
+        let src_v1: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 4i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+        assert mhk_relay_transporter_item(
+            mut live.state,
+            tn,
+            world_pool.DimPos.new(0i32, 3i32, 64i32, 0i32),
+            src_v1,
+            64i64,
+        )
+        assert resource.Inventory.get(live.state.machines.input_inv[g1], 0u64).amount == 64i64
+        assert resource.Inventory.get(live.state.machines.input_inv[g1], 1u64).amount == 0i64
+        assert marrow.WorldRead.port_query_neighbor(0i32, 4i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 6i64
+
+        // 3. Self transporter relay takes only 4 and leaves 6 in the transporter's own port.
+        let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut live.state.machines.input_inv[g1], 0u64, 4i64, false)
+        assert resource.Inventory.get(live.state.machines.input_inv[g1], 0u64).amount == 60i64
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        assert marrow.WorldWrite.port_sync_state(0i32, 4i32, 64i32, 0i32, world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM, rh, mid, 10i64)
+        let self_v: marrow.PortView = mhk_query_self_port(world_pool.DimPos.new(0i32, 4i32, 64i32, 0i32), world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+        assert self_v.amount == 10i64
+        assert mhk_relay_self_transporter_item(
+            mut live.state,
+            tn,
+            world_pool.DimPos.new(0i32, 4i32, 64i32, 0i32),
+            world_pool.FACE_WEST,
+            self_v,
+            64i64,
+        )
+        assert resource.Inventory.get(live.state.machines.input_inv[g1], 0u64).amount == 64i64
+        assert resource.Inventory.get(live.state.machines.input_inv[g1], 1u64).amount == 0i64
+        assert mhk_query_self_port(world_pool.DimPos.new(0i32, 4i32, 64i32, 0i32), world_pool.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 6i64
+    }
+}
+
+test "mst_water_vapor_tank_gauge_label_and_color" {
+    let wv_key: u64 = chemical_key(CHEM_WATER_VAPOR_ID).bits
+    let fallback_col: u32 = 0x1234_5678u32
+    let expected_col: u32 = 0xE3E3_E3FFu32
+    assert mmh_chem_label(CHEM_WATER_VAPOR_ID) == "Water Vapor"
+    assert mgs_chem_name(CHEM_WATER_VAPOR_ID) == "Water Vapor"
+    assert mgs_resource_label(wv_key, "Gas") == "Water Vapor"
+    assert mmh_chem_color(CHEM_WATER_VAPOR_ID, fallback_col) == expected_col
+    assert mgs_chem_color(CHEM_WATER_VAPOR_ID, fallback_col) == expected_col
+    assert mgs_resource_color(wv_key, fallback_col) == expected_col
+}

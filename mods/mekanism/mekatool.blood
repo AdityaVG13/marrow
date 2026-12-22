@@ -3530,14 +3530,566 @@ pub fn mek_encode_item_mcp1(data: MekItemMcpData) -> Option<Vec<u8>> {
     component.encode_patch_checked(patch)
 }
 
-/// Decodes and validates `MekItemMcpData` from strictly canonical `MCP1` component patch bytes.
-/// Returns `.None` on corrupt magic, non-canonical ordering, invalid UTF-8, or malformed field sizes.
-pub fn mek_decode_item_mcp1(raw: [u8]) -> Option<MekItemMcpData> {
+/// `TAG_Byte_Array` field name inside `minecraft:custom_data` carrying Mekanism's canonical `MCP1`
+/// sub-patch across the host boundary on modern and legacy Minecraft versions.
+pub const MEK_CUSTOM_DATA_MCP1_KEY: str = "marrow_mek_mcp1"
+priv const MT_NBT_MAX_DEPTH: u32 = 32u32
+priv const MT_NBT_MAX_NODES: u32 = 4096u32
+priv const MT_I32_MAX_U64: u64 = 0x7FFF_FFFFu64
+
+priv fn mt_is_mek_component_key(key_id: str) -> bool {
+    key_id == MEK_COMP_KEY_ITEM_KIND
+        || key_id == MEK_COMP_KEY_CHEMICAL
+        || key_id == MEK_COMP_KEY_MODULES
+        || key_id == MEK_COMP_KEY_CONFIG_MODE
+        || key_id == MEK_COMP_KEY_TOOL_MODE
+        || key_id == MEK_COMP_KEY_FLAGS
+        || key_id == MEK_COMP_KEY_FORMULA
+        || key_id == MEK_COMP_KEY_ROBIT
+        || key_id == MEK_COMP_KEY_CONFIG_CARD
+        || key_id == MEK_COMP_KEY_PORTABLE
+}
+
+priv fn mt_be_u16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+priv fn mt_be_u32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn mt_cmp_bytes_lex(a: [u8], b: [u8]) -> i32 {
+    let lim: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if a.len() < b.len() {
+        -1i32
+    } else if a.len() > b.len() {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn mt_nbt_skip_payload(
+    raw: [u8],
+    tid: u8,
+    mut pos: u64,
+    depth: u32,
+    mut nodes: u32,
+) -> bool {
+    if nodes >= MT_NBT_MAX_NODES || depth > MT_NBT_MAX_DEPTH {
+        return false
+    }
+    nodes += 1u32
+    let rem: u64 = raw.len() - pos
+    if tid == 1u8 {
+        if rem < 1u64 { return false }
+        pos += 1u64
+        return true
+    }
+    if tid == 2u8 {
+        if rem < 2u64 { return false }
+        pos += 2u64
+        return true
+    }
+    if tid == 3u8 || tid == 5u8 {
+        if rem < 4u64 { return false }
+        pos += 4u64
+        return true
+    }
+    if tid == 4u8 || tid == 6u8 {
+        if rem < 8u64 { return false }
+        pos += 8u64
+        return true
+    }
+    if tid == 7u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = mt_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > rem - 4u64 { return false }
+        pos += 4u64 + cnt.to_u64()
+        return true
+    }
+    if tid == 8u8 {
+        if rem < 2u64 { return false }
+        let slen: u64 = mt_be_u16(raw, pos).to_u64()
+        if slen > rem - 2u64 { return false }
+        pos += 2u64 + slen
+        return true
+    }
+    if tid == 9u8 {
+        if rem < 5u64 || depth >= MT_NBT_MAX_DEPTH { return false }
+        let elem_tid: u8 = raw[pos]
+        let cnt: u32 = mt_be_u32(raw, pos + 1u64)
+        if cnt > 0x7FFF_FFFFu32 { return false }
+        if elem_tid == 0u8 && cnt > 0u32 { return false }
+        pos += 5u64
+        let i: u32 = 0u32
+        while i < cnt {
+            if !mt_nbt_skip_payload(raw, elem_tid, mut pos, depth + 1u32, mut nodes) {
+                return false
+            }
+            i += 1u32
+        }
+        return true
+    }
+    if tid == 10u8 {
+        if depth >= MT_NBT_MAX_DEPTH { return false }
+        loop {
+            if pos >= raw.len() { return false }
+            let ct: u8 = raw[pos]
+            pos += 1u64
+            if ct == 0u8 {
+                return true
+            }
+            if raw.len() - pos < 2u64 { return false }
+            let nlen: u64 = mt_be_u16(raw, pos).to_u64()
+            pos += 2u64
+            if nlen > raw.len() - pos { return false }
+            pos += nlen
+            if !mt_nbt_skip_payload(raw, ct, mut pos, depth + 1u32, mut nodes) {
+                return false
+            }
+        }
+    }
+    if tid == 11u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = mt_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > (rem - 4u64) / 4u64 { return false }
+        pos += 4u64 + cnt.to_u64() * 4u64
+        return true
+    }
+    if tid == 12u8 {
+        if rem < 4u64 { return false }
+        let cnt: u32 = mt_be_u32(raw, pos)
+        if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > (rem - 4u64) / 8u64 { return false }
+        pos += 4u64 + cnt.to_u64() * 8u64
+        return true
+    }
+    false
+}
+
+priv fn mt_nbt_inspect_named_compound(
+    raw: [u8],
+    mut has_key: bool,
+    mut is_byte_array: bool,
+    mut entry_start: u64,
+    mut entry_end: u64,
+    mut data_off: u64,
+    mut data_len: u64,
+    mut only_field: bool,
+    mut insert_pos: u64,
+) -> bool {
+    has_key = false
+    is_byte_array = false
+    entry_start = 0u64
+    entry_end = 0u64
+    data_off = 0u64
+    data_len = 0u64
+    only_field = false
+    insert_pos = 0u64
+    if raw.len() < 4u64 || raw[0u64] != 10u8 {
+        return false
+    }
+    let rlen: u64 = mt_be_u16(raw, 1u64).to_u64()
+    if rlen > raw.len() - 3u64 {
+        return false
+    }
+    let pos: u64 = 3u64 + rlen
+    let nodes: u32 = 1u32
+    let target: [u8] = MEK_CUSTOM_DATA_MCP1_KEY
+    let field_count: u64 = 0u64
+    let found_insert: bool = false
+    loop {
+        if pos >= raw.len() {
+            return false
+        }
+        let fstart: u64 = pos
+        let tid: u8 = raw[pos]
+        pos += 1u64
+        if tid == 0u8 {
+            if pos != raw.len() {
+                return false
+            }
+            if !found_insert {
+                insert_pos = fstart
+            }
+            break
+        }
+        if raw.len() - pos < 2u64 {
+            return false
+        }
+        let nlen: u64 = mt_be_u16(raw, pos).to_u64()
+        pos += 2u64
+        if nlen > raw.len() - pos {
+            return false
+        }
+        let name: [u8] = raw[pos..pos + nlen]
+        pos += nlen
+        field_count += 1u64
+        if !found_insert && mt_cmp_bytes_lex(name, target) > 0i32 {
+            insert_pos = fstart
+            found_insert = true
+        }
+        if std.bytes.eq(name, target) {
+            if has_key {
+                return false
+            }
+            has_key = true
+            if tid == 7u8 {
+                if raw.len() - pos < 4u64 {
+                    return false
+                }
+                let cnt: u32 = mt_be_u32(raw, pos)
+                if cnt > 0x7FFF_FFFFu32 || cnt.to_u64() > raw.len() - pos - 4u64 {
+                    return false
+                }
+                pos += 4u64
+                is_byte_array = true
+                entry_start = fstart
+                data_off = pos
+                data_len = cnt.to_u64()
+                pos += data_len
+                entry_end = pos
+            } else {
+                is_byte_array = false
+                if !mt_nbt_skip_payload(raw, tid, mut pos, 1u32, mut nodes) {
+                    return false
+                }
+            }
+        } else {
+            if !mt_nbt_skip_payload(raw, tid, mut pos, 1u32, mut nodes) {
+                return false
+            }
+        }
+    }
+    only_field = has_key && is_byte_array && field_count == 1u64 && rlen == 0u64
+    true
+}
+
+priv fn mt_nbt_is_valid_named_compound(raw: [u8]) -> bool {
+    let hk: bool = false
+    let iba: bool = false
+    let es: u64 = 0u64
+    let ee: u64 = 0u64
+    let doff: u64 = 0u64
+    let dlen: u64 = 0u64
+    let ofld: bool = false
+    let ipos: u64 = 0u64
+    mt_nbt_inspect_named_compound(raw, mut hk, mut iba, mut es, mut ee, mut doff, mut dlen, mut ofld, mut ipos)
+}
+
+priv fn mt_is_wrapped_entry(key_id: str, payload: [u8]) -> bool {
+    if mt_is_mek_component_key(key_id)
+        || key_id == component.KEY_ENERGY
+        || key_id == component.KEY_FLUID
+    {
+        return true
+    }
+    if key_id == component.KEY_BLOCK_ENTITY_DATA {
+        return !mt_nbt_is_valid_named_compound(payload)
+    }
+    false
+}
+
+priv fn mt_nbt_push_mek_field(mut buf: std.bytes.Bytes, inner: [u8]) {
+    let key_bytes: [u8] = MEK_CUSTOM_DATA_MCP1_KEY
+    let klen: u64 = key_bytes.len()
+    let hdr: [u8; 3] = [
+        7u8,
+        ((klen >> 8u64) & 0xFFu64).to_u8(),
+        (klen & 0xFFu64).to_u8(),
+    ]
+    buf.push_bytes(hdr)
+    buf.push_bytes(key_bytes)
+    let blen: u32 = inner.len().to_u32()
+    let len_be: [u8; 4] = [
+        ((blen >> 24u32) & 0xFFu32).to_u8(),
+        ((blen >> 16u32) & 0xFFu32).to_u8(),
+        ((blen >> 8u32) & 0xFFu32).to_u8(),
+        (blen & 0xFFu32).to_u8(),
+    ]
+    buf.push_bytes(len_be)
+    buf.push_bytes(inner)
+}
+
+priv fn mt_nbt_merge_mek_field(existing: Option<[u8]>, inner: [u8]) -> Option<Vec<u8>> {
+    let key_bytes: [u8] = MEK_CUSTOM_DATA_MCP1_KEY
+    let klen: u64 = key_bytes.len()
+    let n: u64 = inner.len()
+    let field_hdr: u64 = 1u64 + 2u64 + klen + 4u64
+    if n == 0u64 || klen > 0xFFFFu64 || n > MT_I32_MAX_U64 || n > component.MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    if field_hdr > component.MAX_PAYLOAD_BYTES - n {
+        return .None
+    }
+    let field_len: u64 = field_hdr + n
+    match existing {
+        .None => {
+            if field_len > component.MAX_PAYLOAD_BYTES - 4u64 {
+                return .None
+            }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + field_len)
+            let root: [u8; 3] = [10u8, 0u8, 0u8]
+            buf.push_bytes(root)
+            mt_nbt_push_mek_field(mut buf, inner)
+            let end_b: [u8; 1] = [0u8]
+            buf.push_bytes(end_b)
+            .Some(std.bytes.Bytes.into_vec(move buf))
+        },
+        .Some(cd_raw) => {
+            if cd_raw.len() > component.MAX_PAYLOAD_BYTES || field_len > component.MAX_PAYLOAD_BYTES - cd_raw.len() {
+                return .None
+            }
+            let has_key: bool = false
+            let iba: bool = false
+            let es: u64 = 0u64
+            let ee: u64 = 0u64
+            let doff: u64 = 0u64
+            let dlen: u64 = 0u64
+            let ofld: bool = false
+            let insert_pos: u64 = 0u64
+            if !mt_nbt_inspect_named_compound(
+                cd_raw,
+                mut has_key,
+                mut iba,
+                mut es,
+                mut ee,
+                mut doff,
+                mut dlen,
+                mut ofld,
+                mut insert_pos,
+            ) {
+                return .None
+            }
+            if has_key || insert_pos >= cd_raw.len() {
+                return .None
+            }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() + field_len)
+            buf.push_bytes(cd_raw[0u64..insert_pos])
+            mt_nbt_push_mek_field(mut buf, inner)
+            buf.push_bytes(cd_raw[insert_pos..cd_raw.len()])
+            .Some(std.bytes.Bytes.into_vec(move buf))
+        },
+    }
+}
+
+/// Converts a canonical `MCP1` patch containing Mekanism-owned or non-vanilla-typed entries
+/// (`mekanism:*`, `marrow:energy`, `marrow:fluid`, and raw non-NBT `minecraft:block_entity_data`)
+/// into a host-decodable canonical `MCP1` patch storing those bytes inside `minecraft:custom_data`
+/// under named-root NBT `TAG_Byte_Array` `MEK_CUSTOM_DATA_MCP1_KEY`, preserving all existing
+/// fields in `minecraft:custom_data` and all other components. Already-safe patches are returned
+/// unchanged.
+pub fn mek_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 || component.is_empty_canonical_patch(raw) {
+        return .Some(mt_copy_bytes_vec(raw))
+    }
     if !component.is_valid_canonical_patch(raw) {
         return .None
     }
     let .Some(patch) = component.decode_patch(raw) else {
         return .None
+    }
+    let has_wrap: bool = false
+    let all_wrap: bool = true
+    let cd_idx: Option<u64> = .None
+    let cd_removed: bool = false
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        let e_key: str = patch.entries[i].key_id
+        let is_w: bool = !patch.entries[i].removed
+            && mt_is_wrapped_entry(e_key, patch.entries[i].payload.view_of())
+        if is_w {
+            has_wrap = true
+        } else {
+            all_wrap = false
+        }
+        if e_key == component.KEY_CUSTOM_DATA {
+            cd_idx = .Some(i)
+            cd_removed = patch.entries[i].removed
+        }
+        i += 1u64
+    }
+    if !has_wrap {
+        return .Some(mt_copy_bytes_vec(raw))
+    }
+    if all_wrap {
+        let .Some(nbt) = mt_nbt_merge_mek_field(.None, raw) else {
+            return .None
+        }
+        let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+        component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
+        return component.encode_patch_checked(out_patch)
+    }
+    if cd_removed {
+        return .None
+    }
+    let mek_sub: component.ComponentPatch = component.ComponentPatch.new()
+    let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+    i = 0u64
+    while i < patch.entries.len() {
+        if cd_idx == .Some(i) {
+            i += 1u64
+            continue
+        }
+        let e: component.ComponentEntry = component.ComponentEntry.clone_entry(patch.entries[i])
+        if !e.removed && mt_is_wrapped_entry(e.key_id, e.payload.view_of()) {
+            mek_sub.entries.push(move e)
+        } else {
+            out_patch.entries.push(move e)
+        }
+        i += 1u64
+    }
+    let .Some(mek_bytes) = component.encode_patch_checked(mek_sub) else {
+        return .None
+    }
+    let nbt_opt: Option<Vec<u8>> = match cd_idx {
+        .Some(ci) => mt_nbt_merge_mek_field(.Some(patch.entries[ci].payload.view_of()), mek_bytes.view_of()),
+        .None => mt_nbt_merge_mek_field(.None, mek_bytes.view_of()),
+    }
+    let .Some(nbt) = nbt_opt else {
+        return .None
+    }
+    component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
+    component.encode_patch_checked(out_patch)
+}
+
+/// Unwraps a host-imported canonical `MCP1` patch carrying `MEK_CUSTOM_DATA_MCP1_KEY` inside
+/// `minecraft:custom_data` back into Mekanism's internal canonical `MCP1` patch, preserving any
+/// other fields inside `minecraft:custom_data` and all other components. Non-wrapped canonical
+/// patches are returned unchanged.
+pub fn mek_decode_host_mcp1(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 || component.is_empty_canonical_patch(raw) {
+        return .Some(mt_copy_bytes_vec(raw))
+    }
+    if !component.is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    let .Some(cd_idx) = component.ComponentPatch.find_key(patch, component.KEY_CUSTOM_DATA) else {
+        return .Some(mt_copy_bytes_vec(raw))
+    }
+    if patch.entries[cd_idx].removed {
+        return .Some(mt_copy_bytes_vec(raw))
+    }
+    let cd_raw: [u8] = patch.entries[cd_idx].payload.view_of()
+    let has_key: bool = false
+    let is_byte_array: bool = false
+    let fstart: u64 = 0u64
+    let fend: u64 = 0u64
+    let doff: u64 = 0u64
+    let dlen: u64 = 0u64
+    let only_field: bool = false
+    let _ipos: u64 = 0u64
+    if !mt_nbt_inspect_named_compound(
+        cd_raw,
+        mut has_key,
+        mut is_byte_array,
+        mut fstart,
+        mut fend,
+        mut doff,
+        mut dlen,
+        mut only_field,
+        mut _ipos,
+    ) {
+        return .Some(mt_copy_bytes_vec(raw))
+    }
+    if !has_key {
+        return .Some(mt_copy_bytes_vec(raw))
+    }
+    if !is_byte_array {
+        return .None
+    }
+    let inner_slice: [u8] = cd_raw[doff..doff + dlen]
+    if dlen == 0u64
+        || component.is_empty_canonical_patch(inner_slice)
+        || !component.is_valid_canonical_patch(inner_slice)
+    {
+        return .None
+    }
+    let .Some(inner_patch) = component.decode_patch(inner_slice) else {
+        return .None
+    }
+    if inner_patch.entries.len() == 0u64 {
+        return .None
+    }
+    let k: u64 = 0u64
+    while k < inner_patch.entries.len() {
+        if inner_patch.entries[k].removed
+            || !mt_is_wrapped_entry(inner_patch.entries[k].key_id, inner_patch.entries[k].payload.view_of())
+        {
+            return .None
+        }
+        k += 1u64
+    }
+    if only_field && patch.entries.len() == 1u64 {
+        return .Some(mt_copy_bytes_vec(inner_slice))
+    }
+    let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        if i == cd_idx {
+            if !only_field {
+                let rem_nbt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() - (fend - fstart))
+                rem_nbt.push_bytes(cd_raw[0u64..fstart])
+                rem_nbt.push_bytes(cd_raw[fend..cd_raw.len()])
+                component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, rem_nbt.view_of())
+            }
+        } else {
+            out_patch.entries.push(component.ComponentEntry.clone_entry(patch.entries[i]))
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < inner_patch.entries.len() {
+        if component.ComponentPatch.find_key(out_patch, inner_patch.entries[j].key_id).is_some() {
+            return .None
+        }
+        component.ComponentPatch.set_key(
+            mut out_patch,
+            inner_patch.entries[j].key_id,
+            inner_patch.entries[j].payload.view_of(),
+        )
+        j += 1u64
+    }
+    component.encode_patch_checked(out_patch)
+}
+
+/// Decodes and validates `MekItemMcpData` from strictly canonical `MCP1` component patch bytes.
+/// Transparently unwraps host-safe `minecraft:custom_data` wrappers produced by
+/// `mek_encode_host_safe_mcp1`. Returns `.None` on corrupt magic, non-canonical ordering, invalid
+/// UTF-8, or malformed field sizes.
+pub fn mek_decode_item_mcp1(raw: [u8]) -> Option<MekItemMcpData> {
+    if !component.is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let .Some(initial_patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    let patch: component.ComponentPatch = if component.ComponentPatch.find_key(initial_patch, component.KEY_CUSTOM_DATA).is_some() {
+        let .Some(unwrapped) = mek_decode_host_mcp1(raw) else {
+            return .None
+        }
+        let .Some(up) = component.decode_patch(unwrapped.view_of()) else {
+            return .None
+        }
+        move up
+    } else {
+        move initial_patch
     }
     let out: MekItemMcpData = MekItemMcpData.empty()
     if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_ITEM_KIND) is .Some(kb) {

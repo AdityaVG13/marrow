@@ -14,7 +14,8 @@ pub const NO_ACTIVE_RECIPE: i32 = -1i32
 pub const MEK_POOL_SCHEMA_HASH: u64 = 0x4D45_4B50_4F4F_4C31u64
 
 /// `save.BlobFrame` schema version for `MekMachinePool`.
-pub const MEK_POOL_SCHEMA_VERSION: u32 = 1u32
+pub const MEK_POOL_SCHEMA_VERSION: u32 = 2u32
+priv const MEK_POOL_SCHEMA_VERSION_V1: u32 = 1u32
 
 priv const DEFAULT_MACHINE_FLUID_CAP: i64 = 10_000i64
 priv const DEFAULT_MACHINE_CHEM_CAP: i64 = 10_000i64
@@ -1100,6 +1101,59 @@ priv fn fac_insert_machine_input(
     } else {
         added
     }
+}
+
+priv fn fac_insert_machine_input_with_recipes(
+    mut pool: MekMachinePool,
+    idx: u64,
+    rk: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+    recipes: craft.RecipeIndex,
+) -> i64 {
+    if idx >= pool.kind.len() || idx >= pool.input_inv.len() || amount <= 0i64 {
+        return 0i64
+    }
+    if !resource.key_is_valid(rk) || resource.key_kind_raw(rk) != 0u8 {
+        return 0i64
+    }
+    if !pool.is_factory[idx]
+        && pool.kind[idx] == .MetallurgicInfuser
+        && mmh_find_infusion_conversion(recipes, rk.bits).is_some()
+    {
+        return resource.Inventory.insert_at(mut pool.input_inv[idx], 1u64, rk, amount, simulate)
+    }
+    fac_insert_machine_input(mut pool, idx, rk, amount, simulate)
+}
+
+/// Transfers up to `max_items` from `src`'s output inventory into `dst`'s input inventory using
+/// `recipes` to route infusion-conversion items into a non-factory `MetallurgicInfuser`'s extra slot.
+pub fn transfer_items_out_to_in_with_recipes(
+    mut pool: MekMachinePool,
+    src: u64,
+    dst: u64,
+    max_items: i64,
+    recipes: craft.RecipeIndex,
+) -> i64 {
+    let n: u64 = pool.kind.len()
+    if src >= n || dst >= n || src == dst || max_items <= 0i64 {
+        return 0i64
+    }
+    let remaining: i64 = max_items
+    let s: u64 = 0u64
+    while s < MAX_FACTORY_LANES && remaining > 0i64 {
+        let st: resource.ResourceStack = resource.Inventory.get(pool.output_inv[src], s)
+        if !resource.stack_is_empty(st) {
+            let want: i64 = if st.amount < remaining { st.amount } else { remaining }
+            let accepted: i64 = fac_insert_machine_input_with_recipes(mut pool, dst, st.key, want, false, recipes)
+            if accepted > 0i64 {
+                let _taken: resource.ResourceStack = resource.Inventory.extract_at(mut pool.output_inv[src], s, accepted, false)
+                remaining -= accepted
+            }
+        }
+        s += 1u64
+    }
+    max_items - remaining
 }
 
 /// Transfers up to `max_items` from `src`'s output inventory into `dst`'s input inventory.
@@ -3853,9 +3907,12 @@ pub fn decode_machine_pool_blob(raw: [u8], max_raw_len: u32) -> MekMachinePool f
     if dec.schema_hash != MEK_POOL_SCHEMA_HASH {
         fail save.SaveError.BadMagic
     }
-    if dec.schema_version != MEK_POOL_SCHEMA_VERSION {
+    let is_v1: bool = dec.schema_version == MEK_POOL_SCHEMA_VERSION_V1
+    if !is_v1 && dec.schema_version != MEK_POOL_SCHEMA_VERSION {
         fail save.SaveError.UnsupportedVersion
     }
+    let legacy_wv: u64 = chemical_key(CHEM_WATER_VAPOR).bits
+    let modern_wv: u64 = chemical_key(CHEM_WATER_VAPOR_ID).bits
     let buf: [u8] = dec.payload.view_of()
     need_bytes(buf, 0u64, 8u64)?
     if wire.get_u32_le(buf, 0u64) != POOL_MAGIC_U32 {
@@ -3974,16 +4031,17 @@ pub fn decode_machine_pool_blob(raw: [u8], max_raw_len: u32) -> MekMachinePool f
         pool.fluid_out_key[idx] = fok
         pool.fluid_out_mb[idx] = foa
         pool.fluid_out_cap[idx] = foc
-        pool.chem_in_key[idx] = c1ik
+        let mig_rotary: bool = is_v1 && kind == .RotaryCondensentrator
+        pool.chem_in_key[idx] = if mig_rotary && c1ia > 0i64 && c1ik == legacy_wv { modern_wv } else { c1ik }
         pool.chem_in_mb[idx] = c1ia
         pool.chem_in_cap[idx] = c1ic
-        pool.chem_in2_key[idx] = c2ik
+        pool.chem_in2_key[idx] = if mig_rotary && c2ia > 0i64 && c2ik == legacy_wv { modern_wv } else { c2ik }
         pool.chem_in2_mb[idx] = c2ia
         pool.chem_in2_cap[idx] = c2ic
-        pool.chem_out_key[idx] = c1ok
+        pool.chem_out_key[idx] = if mig_rotary && c1oa > 0i64 && c1ok == legacy_wv { modern_wv } else { c1ok }
         pool.chem_out_mb[idx] = c1oa
         pool.chem_out_cap[idx] = c1oc
-        pool.chem_out2_key[idx] = c2ok
+        pool.chem_out2_key[idx] = if mig_rotary && c2oa > 0i64 && c2ok == legacy_wv { modern_wv } else { c2ok }
         pool.chem_out2_mb[idx] = c2oa
         pool.chem_out2_cap[idx] = c2oc
         pool.fuel_ticks_rem[idx] = ftr
