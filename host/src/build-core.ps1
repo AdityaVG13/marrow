@@ -205,7 +205,7 @@ try {
     & $Jar --validate --file $AgentJar
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    # 5. Compile all 32 hostcore test suites (--release 8).
+    # 5. Compile all 36 hostcore test suites (--release 8).
     $TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
     & $Javac --release 8 -Xlint:all,-options -Werror -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -227,6 +227,10 @@ try {
         "com.marrow.hostcore.VesselChunkIoTest",
         "com.marrow.hostcore.VesselStartupAccelTest",
         "com.marrow.hostcore.VesselCullBridgeTest",
+        "com.marrow.hostcore.VesselHudCacheBridgeTest",
+        "com.marrow.hostcore.VesselSimIoBridgeTest",
+        "com.marrow.hostcore.VesselMmdl2ExporterTest",
+        "com.marrow.hostcore.VesselChunkRenderDriverTest",
         "com.marrow.hostcore.VesselSuiteTest",
         "com.marrow.hostcore.VirtualPackV2Test",
         "com.marrow.hostcore.CreativeTabBridgeTest",
@@ -245,6 +249,25 @@ try {
         "com.marrow.hostcore.CrossLangWireTest"
     )
 
+    $Registered = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($suite in $Suites) { [void]$Registered.Add($suite) }
+    $Unregistered = New-Object System.Collections.Generic.List[string]
+    $HostcoreTestDir = Join-Path $SrcDir "test\com\marrow\hostcore"
+    if (Test-Path $HostcoreTestDir) {
+        Get-ChildItem -Path $HostcoreTestDir -File -Filter "*Test.java" | Sort-Object Name | ForEach-Object {
+            $raw = [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8)
+            if ($raw -match '\bpublic\s+static\s+void\s+main\s*\(') {
+                $cls = "com.marrow.hostcore." + $_.BaseName
+                if (-not $Registered.Contains($cls)) {
+                    $Unregistered.Add($_.Name)
+                }
+            }
+        }
+    }
+    if ($Unregistered.Count -gt 0) {
+        Write-Output ("[build-core] unregistered *Test.java: " + ($Unregistered -join ", "))
+    }
+
     $BloodExe = Find-BloodExe $RepoRoot
     $CrossArgs = @("--repo", $RepoRoot)
     if ($BloodExe) {
@@ -254,7 +277,7 @@ try {
         Write-Output "[build-core] Blood not found; CrossLangWireTest will skip Blood dump"
     }
 
-    # 6. Run all 32 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
+    # 6. Run all 36 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
     $TestCp = "$BridgeJar;$AgentJar;$TestClasses"
     foreach ($suite in $Suites) {
         if ($suite -eq "com.marrow.hostcore.CrossLangWireTest") {
@@ -273,7 +296,7 @@ try {
     & $Java --enable-native-access=ALL-UNNAMED -jar $AgentJar --self-test
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    # 7. Run all 32 test suites and --self-test on JRE 8 if available.
+    # 7. Run all 36 test suites and --self-test on JRE 8 if available.
     $Java8 = Find-Java8Exe
     if ($Java8) {
         Write-Output "[build-core] JRE 8: $Java8"
