@@ -855,19 +855,34 @@ priv enum RtVfsProbe {
     Deferred
 }
 
+priv const RT_FIFO_NONE: u32 = std.u32.MAX
+
+@derive(Copy, Eq)
+priv struct RtFifoNode {
+    pub key: u64
+    pub prev: u32
+    pub next: u32
+}
+
 /// Bounded O(1) FIFO-evicting set of non-zero `u64` icon keys (lazily allocated).
+/// Uses an intrusive doubly-linked list plus a free-slot stack so removed slots are
+/// reused without prematurely evicting older live entries or perturbing FIFO order.
 priv struct RtFifoKeySet {
-    pub ring: Vec<u64>
-    pub pos: Map<u64, u64>
-    pub head: u64
+    pub nodes: Vec<RtFifoNode>
+    pub free_slots: Vec<u32>
+    pub pos: Map<u64, u32>
+    pub head: u32
+    pub tail: u32
     pub cap: u64
 }
 
 priv fn RtFifoKeySet.new(cap: u64) -> RtFifoKeySet {
     RtFifoKeySet {
-        ring: Vec.new<u64>(),
-        pos: Map.new<u64, u64>(),
-        head: 0u64,
+        nodes: Vec.new<RtFifoNode>(),
+        free_slots: Vec.new<u32>(),
+        pos: Map.new<u64, u32>(),
+        head: RT_FIFO_NONE,
+        tail: RT_FIFO_NONE,
         cap: cap,
     }
 }
@@ -876,28 +891,63 @@ priv fn RtFifoKeySet.contains(s: RtFifoKeySet, key: u64) -> bool {
     key != 0u64 && s.pos.lookup(key) is .Some(_)
 }
 
+priv fn RtFifoKeySet.unlink(mut s: RtFifoKeySet, idx: u32) {
+    let n: RtFifoNode = s.nodes[idx.to_u64()]
+    if n.prev != RT_FIFO_NONE {
+        s.nodes[n.prev.to_u64()].next = n.next
+    } else {
+        s.head = n.next
+    }
+    if n.next != RT_FIFO_NONE {
+        s.nodes[n.next.to_u64()].prev = n.prev
+    } else {
+        s.tail = n.prev
+    }
+    s.nodes[idx.to_u64()] = RtFifoNode { key: 0u64, prev: RT_FIFO_NONE, next: RT_FIFO_NONE }
+}
+
+priv fn RtFifoKeySet.push_back(mut s: RtFifoKeySet, idx: u32, key: u64) {
+    let old_tail: u32 = s.tail
+    s.nodes[idx.to_u64()] = RtFifoNode { key: key, prev: old_tail, next: RT_FIFO_NONE }
+    if old_tail != RT_FIFO_NONE {
+        s.nodes[old_tail.to_u64()].next = idx
+    } else {
+        s.head = idx
+    }
+    s.tail = idx
+}
+
 priv fn RtFifoKeySet.insert_evicting(mut s: RtFifoKeySet, key: u64) -> Option<u64> {
     if key == 0u64 || s.cap == 0u64 || s.pos.lookup(key) is .Some(_) {
         return .None
     }
-    if s.ring.len() < s.cap {
-        let idx: u64 = s.ring.len()
-        s.ring.push(key)
+    while s.free_slots.len() > 0u64 {
+        let free_idx: u32 = try { s.free_slots.pop()? } catch { std.NotFound { .. } => RT_FIFO_NONE }
+        if free_idx != RT_FIFO_NONE && free_idx.to_u64() < s.nodes.len() {
+            RtFifoKeySet.push_back(mut s, free_idx, key)
+            s.pos.insert(key, free_idx)
+            return .None
+        }
+    }
+    if s.nodes.len() < s.cap && s.nodes.len() < RT_FIFO_NONE.to_u64() {
+        let idx: u32 = s.nodes.len().to_u32()
+        s.nodes.push(RtFifoNode { key: 0u64, prev: RT_FIFO_NONE, next: RT_FIFO_NONE })
+        RtFifoKeySet.push_back(mut s, idx, key)
         s.pos.insert(key, idx)
         return .None
     }
-    let idx: u64 = s.head % s.cap
-    let old_k: u64 = s.ring[idx]
-    let evicted: Option<u64> = if old_k != 0u64 {
-        let _: Option<u64> = s.pos.remove(old_k)
-        .Some(old_k)
-    } else {
-        .None
+    let victim_idx: u32 = s.head
+    if victim_idx == RT_FIFO_NONE {
+        return .None
     }
-    s.ring[idx] = key
-    s.pos.insert(key, idx)
-    s.head = (idx + 1u64) % s.cap
-    evicted
+    let old_k: u64 = s.nodes[victim_idx.to_u64()].key
+    if old_k != 0u64 {
+        let _: Option<u32> = s.pos.remove(old_k)
+    }
+    RtFifoKeySet.unlink(mut s, victim_idx)
+    RtFifoKeySet.push_back(mut s, victim_idx, key)
+    s.pos.insert(key, victim_idx)
+    if old_k != 0u64 { .Some(old_k) } else { .None }
 }
 
 priv fn RtFifoKeySet.remove(mut s: RtFifoKeySet, key: u64) -> bool {
@@ -906,12 +956,16 @@ priv fn RtFifoKeySet.remove(mut s: RtFifoKeySet, key: u64) -> bool {
     }
     match s.pos.remove(key) {
         .Some(idx) => {
-            if idx < s.ring.len() && s.ring[idx] == key {
-                s.ring[idx] = 0u64
-            }
-            if s.pos.len() == 0u64 {
-                s.ring.clear()
-                s.head = 0u64
+            if idx.to_u64() < s.nodes.len() && s.nodes[idx.to_u64()].key == key {
+                RtFifoKeySet.unlink(mut s, idx)
+                if s.pos.len() == 0u64 {
+                    s.nodes.clear()
+                    s.free_slots.clear()
+                    s.head = RT_FIFO_NONE
+                    s.tail = RT_FIFO_NONE
+                } else {
+                    s.free_slots.push(idx)
+                }
             }
             true
         }
@@ -920,33 +974,30 @@ priv fn RtFifoKeySet.remove(mut s: RtFifoKeySet, key: u64) -> bool {
 }
 
 priv fn RtFifoKeySet.pop_oldest(mut s: RtFifoKeySet) -> Option<u64> {
-    let n: u64 = s.ring.len()
-    if n == 0u64 || s.pos.len() == 0u64 {
+    let idx: u32 = s.head
+    if idx == RT_FIFO_NONE || s.pos.len() == 0u64 {
         return .None
     }
-    let scanned: u64 = 0u64
-    while scanned < n {
-        let idx: u64 = s.head % n
-        s.head = (idx + 1u64) % n
-        let k: u64 = s.ring[idx]
-        if k != 0u64 {
-            s.ring[idx] = 0u64
-            let _: Option<u64> = s.pos.remove(k)
-            if s.pos.len() == 0u64 {
-                s.ring.clear()
-                s.head = 0u64
-            }
-            return .Some(k)
-        }
-        scanned += 1u64
+    let k: u64 = s.nodes[idx.to_u64()].key
+    let _: Option<u32> = s.pos.remove(k)
+    RtFifoKeySet.unlink(mut s, idx)
+    if s.pos.len() == 0u64 {
+        s.nodes.clear()
+        s.free_slots.clear()
+        s.head = RT_FIFO_NONE
+        s.tail = RT_FIFO_NONE
+    } else {
+        s.free_slots.push(idx)
     }
-    .None
+    if k != 0u64 { .Some(k) } else { .None }
 }
 
 priv fn RtFifoKeySet.clear(mut s: RtFifoKeySet) {
-    s.ring.clear()
+    s.nodes.clear()
+    s.free_slots.clear()
     s.pos.clear()
-    s.head = 0u64
+    s.head = RT_FIFO_NONE
+    s.tail = RT_FIFO_NONE
 }
 
 priv struct RtIconTexCache {
@@ -1010,6 +1061,8 @@ priv struct RtGlAux {
     pub deferred_evict_bakes: Vec<gpu.IconBakeRequest>
     /// Bounded queue of icon bake requests deferred while the configured vanilla JAR is unavailable.
     pub deferred_jar_bakes: Vec<RtDeferredJarBake>
+    /// Keys released from `deferred_jar_bakes` into `icon_baker` awaiting drain.
+    pub queued_jar_keys: Vec<u64>
     /// Bounded list of `(alias_key, target_vanilla_key)` pairs waiting for the vanilla target to load.
     pub pending_vanilla_aliases: Vec<(u64, u64)>
     /// FIFO insertion order for negative-cached keys written to `icon_baker` so capacity evicts oldest first.
@@ -1051,6 +1104,8 @@ priv struct RtGlAux {
     pub builtin_shadowed_mask: u8
     /// Maps 1-based `HostBridge` `GpuV2.mesh_upload_v32` handles to `batch3d` mesh slot IDs.
     pub batch3d_mesh_map: Map<u32, u32>
+    /// Maps 1-based `HostBridge` custom RGBA8 texture handles to `batch3d` texture slot IDs.
+    pub batch3d_tex_map: Map<u32, u32>
     /// Reusable scratch buffer for packing `u32` triangle indices into little-endian bytes.
     pub batch3d_idx_scratch: Vec<u8>
     /// `true` when the runtime last published non-zero G-buffer/shadow handles into `HostFrame`.
@@ -1108,6 +1163,7 @@ priv fn RtGlAux.new() -> RtGlAux {
         icon_evicted_slots: Vec.new<u16>(),
         deferred_evict_bakes: Vec.new<gpu.IconBakeRequest>(),
         deferred_jar_bakes: Vec.new<RtDeferredJarBake>(),
+        queued_jar_keys: Vec.new<u64>(),
         pending_vanilla_aliases: Vec.new<(u64, u64)>(),
         icon_missing_order: RtFifoKeySet.new(gpu.ICON_MISSING_CACHE_MAX.to_u64()),
         icon_missing_overflow: RtFifoKeySet.new(RT_ICON_MISSING_OVERFLOW_MAX),
@@ -1142,6 +1198,7 @@ priv fn RtGlAux.new() -> RtGlAux {
         agent_key_mirror_active: false,
         builtin_shadowed_mask: 0u8,
         batch3d_mesh_map: Map.new<u32, u32>(),
+        batch3d_tex_map: Map.new<u32, u32>(),
         batch3d_idx_scratch: Vec.new<u8>(),
         shader_frame_published: false,
         agent_mouse: RtAgentMouse.new(),
@@ -1248,7 +1305,7 @@ priv fn rt_gl_aux_mark_missing(mut aux: RtGlAux, key: u64) {
     }
     gpu.IconBaker.mark_missing(mut aux.icon_baker, key)
     if gpu.IconBaker.is_missing_cached(aux.icon_baker, key) {
-        let _: Option<u64> = RtFifoKeySet.insert_evicting(mut aux.icon_missing_order, key)
+        rt_gl_aux_record_missing_order(mut aux, key)
         return
     }
     while gpu.IconBaker.missing_cached_count(aux.icon_baker) >= gpu.ICON_MISSING_CACHE_MAX {
@@ -1262,16 +1319,22 @@ priv fn rt_gl_aux_mark_missing(mut aux: RtGlAux, key: u64) {
     if gpu.IconBaker.missing_cached_count(aux.icon_baker) < gpu.ICON_MISSING_CACHE_MAX {
         gpu.IconBaker.mark_missing(mut aux.icon_baker, key)
         if gpu.IconBaker.is_missing_cached(aux.icon_baker, key) {
-            let _: Option<u64> = RtFifoKeySet.insert_evicting(mut aux.icon_missing_order, key)
+            rt_gl_aux_record_missing_order(mut aux, key)
             return
         }
     }
     let _: Option<u64> = RtFifoKeySet.insert_evicting(mut aux.icon_missing_overflow, key)
 }
 
+priv fn rt_gl_aux_record_missing_order(mut aux: RtGlAux, key: u64) {
+    if RtFifoKeySet.insert_evicting(mut aux.icon_missing_order, key) is .Some(evicted) && evicted != key {
+        let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, evicted)
+    }
+}
+
 priv fn rt_gl_aux_note_baker_missing(mut aux: RtGlAux, key: u64) {
     if key != 0u64 && gpu.IconBaker.is_missing_cached(aux.icon_baker, key) {
-        let _: Option<u64> = RtFifoKeySet.insert_evicting(mut aux.icon_missing_order, key)
+        rt_gl_aux_record_missing_order(mut aux, key)
     }
 }
 
@@ -1317,6 +1380,7 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     rt_gl_aux_clear_pending_migrate(mut aux)
     aux.deferred_evict_bakes.clear()
     aux.deferred_jar_bakes.clear()
+    aux.queued_jar_keys.clear()
     aux.pending_vanilla_aliases.clear()
     rt_gl_aux_clear_mc_jar_cache(mut aux)
     gpu.HudFbo.invalidate(mut aux.hud_fbo)
@@ -1344,6 +1408,7 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.agent_key_mirror_active = false
     aux.builtin_shadowed_mask = 0u8
     aux.batch3d_mesh_map.clear()
+    aux.batch3d_tex_map.clear()
     aux.batch3d_idx_scratch.clear()
     aux.shader_frame_published = false
     RtAgentMouse.clear(mut aux.agent_mouse)
@@ -1393,6 +1458,7 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     rt_gl_aux_clear_pending_migrate(mut aux)
     aux.deferred_evict_bakes.clear()
     aux.deferred_jar_bakes.clear()
+    aux.queued_jar_keys.clear()
     aux.pending_vanilla_aliases.clear()
     rt_gl_aux_clear_mc_jar_cache(mut aux)
     rt_gl_aux_clear_missing_cache(mut aux)
@@ -1536,6 +1602,7 @@ priv fn rt_gl_aux_ensure_batch3d_gpu() -> bool needs { gl_api.GlDispatch, RtC } 
         return false
     }
     aux.batch3d = move init_b
+    aux.batch3d_tex_map.clear()
     true
 }
 
@@ -1627,7 +1694,130 @@ priv fn rt_gl_aux_ensure_batch3d_ready(mut aux: RtGlAux) -> bool needs { gl_api.
     init_b.culling_enabled = saved_cull
     init_b.frustum = saved_frustum
     aux.batch3d = move init_b
+    aux.batch3d_tex_map.clear()
     true
+}
+
+priv fn rt_gl_aux_rgba8_dims_ok(width: u32, height: u32, byte_len: u64) -> bool {
+    if width == 0u32
+        || height == 0u32
+        || width > gpu.BATCH3D_TEX_MAX_DIM
+        || height > gpu.BATCH3D_TEX_MAX_DIM
+    {
+        return false
+    }
+    byte_len == width.to_u64() * height.to_u64() * 4u64
+}
+
+/// Uploads or updates a custom `GL_RGBA8` 2D texture in `RtGlAux.batch3d` for a
+/// 1-based `HostBridge` handle `host_tex_id`. Lazily initializes `batch3d` when
+/// `gl_api.GlDispatch` is ready, updates in place when `host_tex_id` is already
+/// mapped to a live slot, and records newly allocated IDs in `batch3d_tex_map`.
+/// Returns `false` without mutating existing mappings when `host_tex_id == 0`,
+/// dimensions or byte length are invalid, GL is not ready, or allocation fails.
+pub fn rt_gl_aux_batch3d_texture_upload_rgba8(
+    host_tex_id: u32,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    flags: u32,
+) -> bool needs { gl_api.GlDispatch, RtC } {
+    if host_tex_id == 0u32 || !rt_gl_aux_rgba8_dims_ok(width, height, rgba.len()) {
+        return false
+    }
+    if !gl_api.GlDispatch.ready() {
+        return false
+    }
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if !rt_gl_aux_ensure_batch3d_ready(mut aux) {
+        return false
+    }
+    if aux.batch3d_tex_map.lookup(host_tex_id) is .Some(b3d_tex_id) {
+        if b3d_tex_id != 0u32 && gpu.Batch3D.texture_info(aux.batch3d, b3d_tex_id).is_some() {
+            return gpu.Batch3D.texture_update_rgba8(
+                mut aux.batch3d,
+                b3d_tex_id,
+                width,
+                height,
+                rgba,
+                flags,
+            )
+        }
+        let _stale: Option<u32> = aux.batch3d_tex_map.remove(host_tex_id)
+    }
+    let b3d_tex_id: u32 = gpu.Batch3D.texture_upload_rgba8(
+        mut aux.batch3d,
+        width,
+        height,
+        rgba,
+        flags,
+    )
+    if b3d_tex_id == 0u32 {
+        return false
+    }
+    aux.batch3d_tex_map.insert(host_tex_id, b3d_tex_id)
+    true
+}
+
+/// Removes `host_tex_id` from `RtGlAux.batch3d_tex_map` and deletes its backing
+/// texture in `RtGlAux.batch3d`, detaching any meshes bound to it back to `0`.
+/// Returns `false` when `host_tex_id` is `0`, unmapped, or already deleted.
+pub fn rt_gl_aux_batch3d_texture_delete(host_tex_id: u32) -> bool needs { gl_api.GlDispatch, RtC } {
+    if host_tex_id == 0u32 {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    match aux.batch3d_tex_map.remove(host_tex_id) {
+        .Some(b3d_tex_id) => {
+            if b3d_tex_id == 0u32 {
+                return false
+            }
+            gpu.Batch3D.texture_delete(mut aux.batch3d, b3d_tex_id)
+        },
+        .None => false,
+    }
+}
+
+/// Binds a mapped `host_tex_id` (or `0` to restore the default atlas) to a mapped
+/// `host_mesh_id` in `RtGlAux.batch3d`. Fails safe to `false` without altering the
+/// current binding when `host_mesh_id` or a non-zero `host_tex_id` is unknown.
+pub fn rt_gl_aux_batch3d_mesh_set_texture(host_mesh_id: u32, host_tex_id: u32) -> bool needs { RtC } {
+    if host_mesh_id == 0u32 {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let .Some(b3d_mesh_id) = aux.batch3d_mesh_map.lookup(host_mesh_id) else {
+        return false
+    }
+    if b3d_mesh_id == 0u32 {
+        return false
+    }
+    let b3d_tex_id: u32 = if host_tex_id == 0u32 {
+        0u32
+    } else {
+        match aux.batch3d_tex_map.lookup(host_tex_id) {
+            .Some(tid) => {
+                if tid == 0u32 {
+                    return false
+                }
+                tid
+            },
+            .None => return false,
+        }
+    }
+    gpu.Batch3D.mesh_set_texture(mut aux.batch3d, b3d_mesh_id, b3d_tex_id)
 }
 
 priv fn rt_gl_aux_push_beam_calls(mut b3d: gpu.Batch3D, calls: Vec<marrow.BeamDrawCall>) {
@@ -2921,6 +3111,68 @@ priv fn rt_gl_aux_deferred_jar_contains(aux: RtGlAux, key: u64) -> bool {
     false
 }
 
+priv fn rt_gl_aux_swap_remove_u64(mut v: Vec<u64>, idx: u64) {
+    let _: Option<u64> = try { .Some(v.swap_remove(idx)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn rt_gl_aux_note_queued_jar_key(mut aux: RtGlAux, key: u64) {
+    if key == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < aux.queued_jar_keys.len() {
+        if aux.queued_jar_keys[i] == key {
+            return
+        }
+        i += 1u64
+    }
+    if aux.queued_jar_keys.len() >= RT_MAX_DEFERRED_JAR_BAKES {
+        let pi: u64 = 0u64
+        while pi < aux.queued_jar_keys.len() {
+            if !gpu.IconBaker.queue_contains(aux.icon_baker, aux.queued_jar_keys[pi]) {
+                rt_gl_aux_swap_remove_u64(mut aux.queued_jar_keys, pi)
+            } else {
+                pi += 1u64
+            }
+        }
+    }
+    if aux.queued_jar_keys.len() < RT_MAX_DEFERRED_JAR_BAKES {
+        aux.queued_jar_keys.push(key)
+    }
+}
+
+priv fn rt_gl_aux_remove_queued_jar_key(mut aux: RtGlAux, key: u64) {
+    if key == 0u64 || aux.queued_jar_keys.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < aux.queued_jar_keys.len() {
+        if aux.queued_jar_keys[i] == key {
+            rt_gl_aux_swap_remove_u64(mut aux.queued_jar_keys, i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn rt_gl_aux_is_queued_jar_retry(mut aux: RtGlAux, key: u64) -> bool {
+    if key == 0u64 || aux.queued_jar_keys.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < aux.queued_jar_keys.len() {
+        if aux.queued_jar_keys[i] == key {
+            if gpu.IconBaker.queue_contains(aux.icon_baker, key) {
+                return true
+            }
+            rt_gl_aux_swap_remove_u64(mut aux.queued_jar_keys, i)
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn rt_gl_aux_mc_jar_backoff_frames(fail_count: u32) -> u64 {
     if fail_count <= 1u32 {
         1u64
@@ -2999,6 +3251,7 @@ priv fn rt_gl_aux_defer_jar_bake(
     if key == 0u64 {
         return false
     }
+    rt_gl_aux_remove_queued_jar_key(mut aux, key)
     let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     if frame_idx != 0u64 && aux.mc_jar_last_demand_frame == 0u64 {
         aux.mc_jar_last_demand_frame = frame_idx
@@ -3071,9 +3324,9 @@ priv fn rt_gl_aux_release_deferred_jar_bakes(mut aux: RtGlAux, core: RuntimeCore
             continue
         }
         rt_gl_aux_requeue_bake_req(mut aux, req)
-        if !gpu.IconBaker.queue_contains(aux.icon_baker, req.key)
-            && !rt_gl_aux_is_missing_cached(aux, req.key)
-        {
+        if gpu.IconBaker.queue_contains(aux.icon_baker, req.key) {
+            rt_gl_aux_note_queued_jar_key(mut aux, req.key)
+        } else if !rt_gl_aux_is_missing_cached(aux, req.key) {
             keep.push(RtDeferredJarBake {
                 req: move req,
                 defer_frame: d_frame,
@@ -5217,6 +5470,7 @@ priv fn rt_gl_aux_sync_icon_invalidation(mut aux: RtGlAux, core: RuntimeCore, sr
     if !rt_gl_aux_slots_match(aux, core) {
         aux.mmdl_dirty = true
         aux.deferred_jar_bakes.clear()
+        aux.queued_jar_keys.clear()
         aux.pending_vanilla_aliases.clear()
         rt_gl_aux_reset_mc_jar_retry(mut aux)
         rt_gl_aux_clear_missing_cache(mut aux)
@@ -5687,7 +5941,9 @@ priv fn rt_gl_aux_enqueue_missing(mut aux: RtGlAux, core: RuntimeCore, mut ctx: 
     while mi < missing.len() {
         let key: u64 = missing[mi]
         if key != 0u64 {
-            if rt_gl_aux_deferred_jar_contains(aux, key) {
+            if rt_gl_aux_deferred_jar_contains(aux, key)
+                || rt_gl_aux_is_queued_jar_retry(mut aux, key)
+            {
                 saw_deferred_jar = true
             } else if ui.lookup_item_icon_uv_layer(ctx, key) is .None
                 && ctx.icon_slots.lookup(key) is .None
@@ -5911,6 +6167,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
         popped_total += 1u32
         let req_key: u64 = req_buf[0u64].key
+        rt_gl_aux_remove_queued_jar_key(mut aux, req_key)
         let req_job: gpu.IconBakeJob = rt_gl_aux_copy_bake_job(req_buf[0u64].job)
         let req_vis: bool = req_buf[0u64].visible
         let is_empty_job: bool = gpu.IconBakeJob.is_empty_uv(req_job)

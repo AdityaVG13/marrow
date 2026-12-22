@@ -2640,3 +2640,523 @@ test "v51_icon_jar_retry_backoff_budget_and_reset" {
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+priv fn ivt_count_gl_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    want: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == want {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
+    })
+}
+
+priv fn ivt_make_palette_8x1(seed: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let base: u64 = i * 4u64
+        let v: u8 = seed.wrapping_add(i.to_u8().wrapping_mul(19u8))
+        out[base] = v
+        out[base + 1u64] = v.wrapping_add(40u8)
+        out[base + 2u64] = v.wrapping_add(90u8)
+        out[base + 3u64] = 255u8
+        i += 1u64
+    }
+    out
+}
+
+priv fn ivt_make_tri_verts() -> [u8; 96] {
+    let out: [u8; 96] = [0u8; 96]
+    let pts: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let v: gpu.MeshVertex = gpu.MeshVertex {
+            pos: pts[i],
+            oct_norm_tan: [0i16, 0i16, 0i16, 0i16],
+            uv: [0u16, 0u16],
+            joints: [0u8, 0u8, 0u8, 0u8],
+            weights: [255u8, 0u8, 0u8, 0u8],
+        }
+        gpu.write_mesh_vertex_le(mut out, i * gpu.MESH_VERTEX_BYTES, v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn ivt_make_tri_indices() -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut out, 0u64, 0u32)
+    wire.put_u32_le(mut out, 4u64, 1u32)
+    wire.put_u32_le(mut out, 8u64, 2u32)
+    out
+}
+
+test "v63_rt_gl_aux_batch3d_texture_upload_update_and_validation" {
+    let pal_a: [u8; 32] = ivt_make_palette_8x1(10u8)
+    let pal_b: [u8; 32] = ivt_make_palette_8x1(120u8)
+    let pal_short: [u8; 31] = [1u8; 31]
+    let pal_long: [u8; 33] = [1u8; 33]
+    let px_1x1: [u8; 4] = [255u8, 128u8, 32u8, 255u8]
+    let px_4x4: [u8; 64] = [200u8; 64]
+    let empty_px: [u8; 0] = []
+
+    // Unready GL rejects uploads cleanly without mutating the map or issuing GL calls.
+    let off_gl: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    defer gl_api.mock_gl_close(move off_gl)
+    provide { RtC } {
+        rt_gl_aux_reset_offline()
+        provide { gl_api.MockGlDispatch(off_gl) } {
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 8u32, 1u32, pal_a, 0u32)
+            assert !rt_gl_aux_batch3d_texture_delete(10u32)
+        }
+    }
+    assert gl_api.mock_gl_is_clean(off_gl)
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            aux0.batch3d.cam_pos = [3.0f64, 4.0f64, 5.0f64]
+            assert !aux0.batch3d.ready
+            std.hot.box_put<RtGlAux>(ah, move aux0)
+
+            // Reject invalid handle, dimensions, overflow, truncated, and oversized RGBA buffers
+            // before initializing Batch3D or allocating any GL texture.
+            let over_dim: u32 = gpu.BATCH3D_TEX_MAX_DIM + 1u32
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(0u32, 8u32, 1u32, pal_a, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 0u32, 1u32, empty_px, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 8u32, 0u32, empty_px, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 0u32, 0u32, empty_px, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, over_dim, 1u32, px_1x1, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 1u32, over_dim, px_1x1, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, px_1x1, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 8u32, 1u32, pal_short, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 8u32, 1u32, pal_long, 0u32)
+            assert ivt_count_gl_tag(mock, .CreateTex2d) == 0u64
+            let aux_chk: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert !aux_chk.batch3d.ready
+            assert aux_chk.batch3d_tex_map.len() == 0u64
+            std.hot.box_put<RtGlAux>(ah, move aux_chk)
+
+            // Valid 8x1 palette atlas upload lazily initializes Batch3D (preserving cam_pos).
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 8u32, 1u32, pal_a, 0u32)
+            let aux1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert aux1.batch3d.ready
+            assert aux1.batch3d.cam_pos[0] == 3.0f64 && aux1.batch3d.cam_pos[1] == 4.0f64 && aux1.batch3d.cam_pos[2] == 5.0f64
+            assert aux1.batch3d_tex_map.len() == 1u64
+            let b3d_t10: u32 = match aux1.batch3d_tex_map.lookup(10u32) {
+                .Some(id) => id,
+                .None => 0u32,
+            }
+            assert b3d_t10 != 0u32
+            assert gpu.Batch3D.live_texture_count(aux1.batch3d) == 1u32
+            let gl_t10: u32 = match gpu.Batch3D.texture_info(aux1.batch3d, b3d_t10) {
+                .Some(info) => {
+                    assert info.alive && info.gl_tex != 0u32 && info.width == 8u32 && info.height == 1u32 && info.flags == 0u32
+                    info.gl_tex
+                },
+                .None => 0u32,
+            }
+            assert gl_t10 != 0u32
+            std.hot.box_put<RtGlAux>(ah, move aux1)
+
+            // Update in place (same 8x1 dims and flags) reuses the exact GL texture handle.
+            let creates_before: u64 = ivt_count_gl_tag(mock, .CreateTex2d)
+            let deletes_before: u64 = ivt_count_gl_tag(mock, .DeleteTex2d)
+            let uploads_before: u64 = ivt_count_gl_tag(mock, .UploadTex2d)
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 8u32, 1u32, pal_b, 0u32)
+            assert ivt_count_gl_tag(mock, .CreateTex2d) == creates_before
+            assert ivt_count_gl_tag(mock, .DeleteTex2d) == deletes_before
+            assert ivt_count_gl_tag(mock, .UploadTex2d) == uploads_before + 1u64
+            let aux2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert aux2.batch3d_tex_map.lookup(10u32) == .Some(b3d_t10)
+            if gpu.Batch3D.texture_info(aux2.batch3d, b3d_t10) is .Some(info2) {
+                assert info2.gl_tex == gl_t10 && info2.width == 8u32 && info2.height == 1u32
+            } else {
+                assert false
+            }
+            std.hot.box_put<RtGlAux>(ah, move aux2)
+
+            // Invalid update on an existing handle leaves the prior texture untouched.
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 8u32, 1u32, pal_short, 0u32)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 0u32, 1u32, empty_px, 0u32)
+            assert ivt_count_gl_tag(mock, .UploadTex2d) == uploads_before + 1u64
+
+            // Resize/flag update preserves the prior handle on allocation failure, then replaces on retry.
+            let lin_rep: u32 = gpu.BATCH3D_TEX_FLAG_LINEAR | gpu.BATCH3D_TEX_FLAG_REPEAT
+            gl_api.mock_gl_fail_next_alloc(mock)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 4u32, 4u32, px_4x4, lin_rep)
+            let aux_fail: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert aux_fail.batch3d_tex_map.lookup(10u32) == .Some(b3d_t10)
+            if gpu.Batch3D.texture_info(aux_fail.batch3d, b3d_t10) is .Some(info_f) {
+                assert info_f.gl_tex == gl_t10 && info_f.width == 8u32 && info_f.height == 1u32 && info_f.flags == 0u32
+            } else {
+                assert false
+            }
+            std.hot.box_put<RtGlAux>(ah, move aux_fail)
+
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(10u32, 4u32, 4u32, px_4x4, lin_rep)
+            let aux3: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert aux3.batch3d_tex_map.lookup(10u32) == .Some(b3d_t10)
+            assert gpu.Batch3D.live_texture_count(aux3.batch3d) == 1u32
+            if gpu.Batch3D.texture_info(aux3.batch3d, b3d_t10) is .Some(info3) {
+                assert info3.alive && info3.gl_tex != 0u32 && info3.gl_tex != gl_t10
+                assert info3.width == 4u32 && info3.height == 4u32 && info3.flags == lin_rep
+            } else {
+                assert false
+            }
+            std.hot.box_put<RtGlAux>(ah, move aux3)
+
+            // Allocation failure on a brand-new host handle inserts nothing into batch3d_tex_map.
+            gl_api.mock_gl_fail_next_alloc(mock)
+            assert !rt_gl_aux_batch3d_texture_upload_rgba8(99u32, 1u32, 1u32, px_1x1, 0u32)
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(25u32, 1u32, 1u32, px_1x1, 0u32)
+            let aux4: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert aux4.batch3d_tex_map.lookup(99u32) is .None
+            assert aux4.batch3d_tex_map.len() == 2u64
+            assert gpu.Batch3D.live_texture_count(aux4.batch3d) == 2u32
+            std.hot.box_put<RtGlAux>(ah, move aux4)
+
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v63_rt_gl_aux_batch3d_mesh_set_texture_delete_and_reset" {
+    let pal: [u8; 32] = ivt_make_palette_8x1(55u8)
+    let px_1x1: [u8; 4] = [80u8, 220u8, 240u8, 255u8]
+    let verts: [u8; 96] = ivt_make_tri_verts()
+    let idxs: [u8; 12] = ivt_make_tri_indices()
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_gl_aux_reset_offline()
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(3u32, 8u32, 1u32, pal, 0u32)
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(5u32, 1u32, 1u32, px_1x1, 0u32)
+
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let b3d_t3: u32 = match aux.batch3d_tex_map.lookup(3u32) { .Some(id) => id, .None => 0u32 }
+            let b3d_t5: u32 = match aux.batch3d_tex_map.lookup(5u32) { .Some(id) => id, .None => 0u32 }
+            assert b3d_t3 != 0u32 && b3d_t5 != 0u32 && b3d_t3 != b3d_t5
+            let b3d_m7: u32 = gpu.Batch3D.mesh_register(mut aux.batch3d, 0u16, 0x7001u64, verts, idxs)
+            let b3d_m8: u32 = gpu.Batch3D.mesh_register(mut aux.batch3d, 0u16, 0x8002u64, verts, idxs)
+            assert b3d_m7 != 0u32 && b3d_m8 != 0u32
+            aux.batch3d_mesh_map.insert(7u32, b3d_m7)
+            aux.batch3d_mesh_map.insert(8u32, b3d_m8)
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            // Unknown or zero IDs fail safe without altering bindings.
+            assert !rt_gl_aux_batch3d_mesh_set_texture(0u32, 3u32)
+            assert !rt_gl_aux_batch3d_mesh_set_texture(999u32, 3u32)
+            assert !rt_gl_aux_batch3d_mesh_set_texture(999u32, 0u32)
+            assert !rt_gl_aux_batch3d_mesh_set_texture(7u32, 999u32)
+
+            // Valid binds, failed unknown rebind preservation, rebind, and detach to 0.
+            assert rt_gl_aux_batch3d_mesh_set_texture(7u32, 3u32)
+            assert rt_gl_aux_batch3d_mesh_set_texture(8u32, 3u32)
+            assert !rt_gl_aux_batch3d_mesh_set_texture(7u32, 999u32)
+            assert rt_gl_aux_batch3d_mesh_set_texture(8u32, 5u32)
+
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.Batch3D.mesh_texture(aux.batch3d, b3d_m7) == b3d_t3
+            assert gpu.Batch3D.mesh_texture(aux.batch3d, b3d_m8) == b3d_t5
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            assert rt_gl_aux_batch3d_mesh_set_texture(8u32, 0u32)
+            assert rt_gl_aux_batch3d_mesh_set_texture(8u32, 0u32)
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.Batch3D.mesh_texture(aux.batch3d, b3d_m8) == 0u32
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            // Delete rejects unknown/zero IDs, removes the map entry, and detaches bound meshes.
+            assert !rt_gl_aux_batch3d_texture_delete(0u32)
+            assert !rt_gl_aux_batch3d_texture_delete(999u32)
+            assert rt_gl_aux_batch3d_texture_delete(3u32)
+            let del_after: u64 = ivt_count_gl_tag(mock, .DeleteTex2d)
+            assert !rt_gl_aux_batch3d_texture_delete(3u32)
+            assert ivt_count_gl_tag(mock, .DeleteTex2d) == del_after
+            assert !rt_gl_aux_batch3d_mesh_set_texture(7u32, 3u32)
+
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert aux.batch3d_tex_map.lookup(3u32) is .None
+            assert aux.batch3d_tex_map.len() == 1u64
+            assert gpu.Batch3D.live_texture_count(aux.batch3d) == 1u32
+            assert gpu.Batch3D.mesh_texture(aux.batch3d, b3d_m7) == 0u32
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            // Unregistering a bound mesh clears its binding before the slot is recycled.
+            assert rt_gl_aux_batch3d_mesh_set_texture(7u32, 5u32)
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert aux.batch3d_mesh_map.remove(7u32) == .Some(b3d_m7)
+            assert gpu.Batch3D.mesh_unregister(mut aux.batch3d, b3d_m7)
+            let b3d_m7_new: u32 = gpu.Batch3D.mesh_register(mut aux.batch3d, 0u16, 0x7009u64, verts, idxs)
+            assert b3d_m7_new == b3d_m7
+            assert gpu.Batch3D.mesh_texture(aux.batch3d, b3d_m7_new) == 0u32
+            aux.batch3d_mesh_map.insert(7u32, b3d_m7_new)
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            // Destroy releases GL textures, clears maps, and allows clean re-upload.
+            rt_gl_aux_destroy_gpu()
+            assert gl_api.mock_gl_live_count(mock) == 0u64
+            assert !rt_gl_aux_batch3d_texture_delete(5u32)
+            assert !rt_gl_aux_batch3d_mesh_set_texture(7u32, 0u32)
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert !aux.batch3d.ready
+            assert aux.batch3d_tex_map.len() == 0u64
+            assert aux.batch3d_mesh_map.len() == 0u64
+            assert gpu.Batch3D.live_texture_count(aux.batch3d) == 0u32
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            // Offline reset also clears both maps cleanly.
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(5u32, 8u32, 1u32, pal, 0u32)
+            rt_gl_aux_reset_offline()
+            assert !rt_gl_aux_batch3d_texture_delete(5u32)
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert aux.batch3d_tex_map.len() == 0u64
+            assert aux.batch3d_mesh_map.len() == 0u64
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v63_icon_jar_retry_bounded_under_live_stage_draw_prepare_drain" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let fst: std.sync.Shared<std.sync.Mutex<IvtCountFsState>> = std.sync.Shared.new_mutex<IvtCountFsState>(
+        IvtCountFsState { target: "", enabled: false, hits: 0u64 },
+    )
+    defer std.sync.Shared.release_mutex(move fst)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("v63-icon-jar-stage-drain")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        assert (try std.sys.Fs.make_dir_all(dir)) is .Ok
+
+        let bad_jar: str = path_join(dir, "bad.jar")
+        let dot_png: Vec<u8> = ivt_make_center_dot_png(40u8, 190u8, 250u8)
+        let zw: zip.ZipWriter = zip.ZipWriter.new()
+        assert (try zw.add_file("assets/minecraft/textures/item/stick.png", dot_png.view_of(), true)) is .Ok
+        let valid_jar_bytes: Vec<u8> = zw.finish()
+        let malformed_bytes: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+        assert (try std.sys.Fs.write_atomic(bad_jar, malformed_bytes)) is .Ok
+
+        provide { IvtCountFs(fst), gl_api.MockGlDispatch(mock) } {
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb.add_asset(
+                "assets/tmod/models/item/jar_only.json",
+                r##"{"parent":"item/generated","textures":{"layer0":"minecraft:item/stick"}}"##,
+            )
+            let img: Vec<u8> = cb.finish()
+            let addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(addr)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            core.mc_jar_path = bad_jar.clone()
+            core.clot_addrs[0u64] = addr
+            core.clot_lens[0u64] = img.len()
+            wire.put_u32_le(mut core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX, 7u32)
+
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, aux.icon_atlas.generation)
+            aux.icon_atlas_bound = true
+            aux.icon_sheet_gen = aux.icon_atlas.generation
+            aux.last_terrain_atlas_tex = 7u32
+            rt_gl_aux_sync_mmdl(mut aux, core)
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            let k_only: u64 = content.id_hash_full("tmod:jar_only")
+            ivt_count_fs_set(fst, bad_jar, true)
+
+            // Exercise the full live HUD sequence (stage -> begin -> draw -> prepare -> drain)
+            // across frames 50..=70 so stage releases on backoff expiry without opening a false gap.
+            let cf: u64 = 50u64
+            while cf <= 70u64 {
+                wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, cf)
+                let before: u64 = ivt_count_fs_hits(fst)
+                rt_gl_aux_stage_missing_icons(core, mut ctx)
+                if cf == 51u64 || cf == 53u64 || cf == 57u64 {
+                    aux = std.hot.box_take<RtGlAux>(ah)
+                    assert aux.queued_jar_keys.len() == 1u64 && aux.queued_jar_keys[0u64] == k_only
+                    std.hot.box_put<RtGlAux>(ah, move aux)
+                }
+                ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+                assert !ui.draw_item_icon_uv_layer(mut ctx, k_only, 0xFFFFFFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+                assert rt_gl_aux_prepare_icon_work(core, mut ctx)
+                assert rt_gl_aux_drain_icons(core, mut ctx) == 0u32
+                if cf == 50u64 || cf == 51u64 || cf == 53u64 || cf == 57u64 {
+                    assert ivt_count_fs_hits(fst) == before + 1u64
+                } else {
+                    assert ivt_count_fs_hits(fst) == before
+                }
+                cf += 1u64
+            }
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert aux.mc_jar_retry_exhausted
+            assert aux.mc_jar_fail_count == RT_MC_JAR_MAX_RETRY_ATTEMPTS
+            assert aux.mc_jar_last_demand_frame == 70u64
+            assert aux.queued_jar_keys.len() == 0u64
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            // Replace bad_jar while idle on frame 71: stays suspended until a real gap before frame 72.
+            ivt_count_fs_set(fst, bad_jar, false)
+            assert (try std.sys.Fs.write_atomic(bad_jar, valid_jar_bytes.view_of())) is .Ok
+            ivt_count_fs_set(fst, bad_jar, true)
+            let h_idle: u64 = ivt_count_fs_hits(fst)
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 71u64)
+            rt_gl_aux_stage_missing_icons(core, mut ctx)
+            ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert !rt_gl_aux_prepare_icon_work(core, mut ctx)
+            assert ivt_count_fs_hits(fst) == h_idle
+
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 72u64)
+            rt_gl_aux_stage_missing_icons(core, mut ctx)
+            ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert !ui.draw_item_icon_uv_layer(mut ctx, k_only, 0xFFFFFFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert rt_gl_aux_prepare_icon_work(core, mut ctx)
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 1u32
+            assert ui.lookup_item_icon_uv_layer(ctx, k_only) is .Some(_)
+
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v63_icon_missing_fifo_evicts_every_oldest_and_reuses_holes" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let cap: u64 = gpu.ICON_MISSING_CACHE_MAX.to_u64()
+
+            // 1. Hole reuse and strict FIFO order across middle/head/tail/cap=1 removals.
+            let si: u64 = 0u64
+            while si < cap {
+                gpu.IconBaker.mark_missing(mut aux.icon_baker, 0x9000_0000u64 + si)
+                si += 1u64
+            }
+            aux.icon_missing_overflow.cap = 1u64
+            rt_gl_aux_mark_missing(mut aux, 11u64)
+            rt_gl_aux_mark_missing(mut aux, 22u64)
+            assert !rt_gl_aux_is_missing_cached(aux, 11u64) && rt_gl_aux_is_missing_cached(aux, 22u64)
+            assert rt_gl_aux_clear_missing_key(mut aux, 22u64)
+            assert aux.icon_missing_overflow.pos.len() == 0u64 && aux.icon_missing_overflow.nodes.len() == 0u64
+
+            aux.icon_missing_overflow.cap = 4u64
+            rt_gl_aux_mark_missing(mut aux, 1u64)
+            rt_gl_aux_mark_missing(mut aux, 2u64)
+            rt_gl_aux_mark_missing(mut aux, 3u64)
+            rt_gl_aux_mark_missing(mut aux, 4u64)
+            assert rt_gl_aux_clear_missing_key(mut aux, 2u64)
+            // Inserting into a hole must not evict live key 1 and keeps 5 behind 4.
+            rt_gl_aux_mark_missing(mut aux, 5u64)
+            assert aux.icon_missing_overflow.pos.len() == 4u64 && aux.icon_missing_overflow.nodes.len() == 4u64
+            assert rt_gl_aux_is_missing_cached(aux, 1u64) && !rt_gl_aux_is_missing_cached(aux, 2u64) && rt_gl_aux_is_missing_cached(aux, 5u64)
+            rt_gl_aux_mark_missing(mut aux, 6u64)
+            assert !rt_gl_aux_is_missing_cached(aux, 1u64) && rt_gl_aux_is_missing_cached(aux, 3u64)
+            rt_gl_aux_mark_missing(mut aux, 7u64)
+            assert !rt_gl_aux_is_missing_cached(aux, 3u64) && rt_gl_aux_is_missing_cached(aux, 4u64)
+            rt_gl_aux_mark_missing(mut aux, 8u64)
+            assert !rt_gl_aux_is_missing_cached(aux, 4u64) && rt_gl_aux_is_missing_cached(aux, 5u64)
+            rt_gl_aux_mark_missing(mut aux, 9u64)
+            assert !rt_gl_aux_is_missing_cached(aux, 5u64) && rt_gl_aux_is_missing_cached(aux, 6u64)
+            assert rt_gl_aux_clear_missing_key(mut aux, 6u64)
+            assert rt_gl_aux_clear_missing_key(mut aux, 9u64)
+            assert rt_gl_aux_clear_missing_key(mut aux, 7u64)
+            assert rt_gl_aux_clear_missing_key(mut aux, 8u64)
+            assert aux.icon_missing_overflow.pos.len() == 0u64
+                && aux.icon_missing_overflow.nodes.len() == 0u64
+                && aux.icon_missing_overflow.free_slots.len() == 0u64
+            rt_gl_aux_mark_missing(mut aux, 42u64)
+            assert rt_gl_aux_is_missing_cached(aux, 42u64)
+            aux.icon_missing_overflow.cap = RT_ICON_MISSING_OVERFLOW_MAX
+            rt_gl_aux_clear_missing_cache(mut aux)
+
+            // 2. Saturated rt_gl_aux_mark_missing evicts 1, 2, 3, 4 consecutively without skipping.
+            let i: u64 = 1u64
+            while i <= cap {
+                rt_gl_aux_mark_missing(mut aux, i)
+                i += 1u64
+            }
+            assert gpu.IconBaker.missing_cached_count(aux.icon_baker) == gpu.ICON_MISSING_CACHE_MAX
+            assert aux.icon_missing_order.pos.len() == cap
+
+            rt_gl_aux_mark_missing(mut aux, cap + 1u64)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, 1u64)
+            assert gpu.IconBaker.is_missing_cached(aux.icon_baker, 2u64)
+            assert gpu.IconBaker.is_missing_cached(aux.icon_baker, cap + 1u64)
+            assert aux.icon_missing_order.pos.len() == cap
+
+            rt_gl_aux_mark_missing(mut aux, cap + 2u64)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, 2u64)
+            assert gpu.IconBaker.is_missing_cached(aux.icon_baker, 3u64)
+            assert gpu.IconBaker.is_missing_cached(aux.icon_baker, cap + 2u64)
+            assert aux.icon_missing_order.pos.len() == cap
+
+            rt_gl_aux_mark_missing(mut aux, cap + 3u64)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, 3u64)
+            assert gpu.IconBaker.is_missing_cached(aux.icon_baker, 4u64)
+            rt_gl_aux_mark_missing(mut aux, cap + 4u64)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, 4u64)
+            assert gpu.IconBaker.is_missing_cached(aux.icon_baker, 5u64)
+            assert aux.icon_missing_order.pos.len() == cap
+            assert aux.icon_missing_order.nodes.len() == cap
+
+            // 3. Removing a hole in a saturated overflow set reuses the slot without evicting the oldest key.
+            rt_gl_aux_clear_missing_cache(mut aux)
+            let ei: u64 = 0u64
+            while ei < cap {
+                gpu.IconBaker.mark_missing(mut aux.icon_baker, 0xA000_0000u64 + ei)
+                ei += 1u64
+            }
+            let ov_base: u64 = 0xB000_0000u64
+            let oi: u64 = 0u64
+            while oi < RT_ICON_MISSING_OVERFLOW_MAX {
+                rt_gl_aux_mark_missing(mut aux, ov_base + oi)
+                oi += 1u64
+            }
+            assert aux.icon_missing_overflow.pos.len() == RT_ICON_MISSING_OVERFLOW_MAX
+            assert rt_gl_aux_clear_missing_key(mut aux, ov_base + 100u64)
+            rt_gl_aux_mark_missing(mut aux, ov_base + RT_ICON_MISSING_OVERFLOW_MAX)
+            assert rt_gl_aux_is_missing_cached(aux, ov_base)
+            assert !rt_gl_aux_is_missing_cached(aux, ov_base + 100u64)
+            assert rt_gl_aux_is_missing_cached(aux, ov_base + RT_ICON_MISSING_OVERFLOW_MAX)
+            assert aux.icon_missing_overflow.pos.len() == RT_ICON_MISSING_OVERFLOW_MAX
+
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
