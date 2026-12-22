@@ -1741,3 +1741,129 @@ test "erw_capbank_enchanter_and_facade_split_and_invalidate_by_texture" {
         assert marrow.sim_live_custom_tex_count(sim) == 0u32
     }
 }
+
+
+priv fn erw_t_stage_sim_bytes(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    path: str,
+    raw: [u8],
+) {
+    let vec: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        vec.push(raw[i])
+        i += 1u64
+    }
+    let h: u64 = marrow.channel_hash(path)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.assets.insert(h, move vec)
+    })
+}
+
+test "erw_conduit_subrect_uvs_and_live_atlas_texture_upload_lifecycle" {
+    let manifest: str = "{\"width\":64,\"height\":64,\"asset\":\"marrow/eio_page0.png\",\"pages\":[{\"index\":0,\"asset\":\"marrow/eio_page0.png\",\"width\":64,\"height\":64},{\"index\":1,\"asset\":\"marrow/eio_bad.png\",\"width\":64,\"height\":64},{\"index\":2,\"asset\":\"marrow/eio_missing.png\",\"width\":64,\"height\":64}],\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"page\":0,\"x\":0,\"y\":0,\"w\":64,\"h\":64},{\"path\":\"assets/enderio/textures/block/conduit/fluid.png\",\"page\":1,\"x\":0,\"y\":0,\"w\":64,\"h\":64},{\"path\":\"assets/enderio/textures/block/conduit_connector.png\",\"page\":2,\"x\":0,\"y\":0,\"w\":64,\"h\":64}],\"standalone\":[{\"path\":\"assets/enderio/textures/block/conduit/item.png\",\"asset\":\"assets/enderio/textures/block/conduit/item.png\",\"width\":64,\"height\":1280},{\"path\":\"assets/enderio/textures/gui/screen/alloy_smelter_auto.png\",\"asset\":\"assets/enderio/textures/gui/screen/alloy_smelter_auto.png\",\"width\":256,\"height\":256}]}"
+    let .Some(atlas) = EioRenderAtlas.from_manifest_json(manifest, mesh.SpriteUv.full()) else {
+        assert false
+        return
+    }
+    // Single energy conduit hub samples [10/16..1, 10/16..1] (core tile), not blank center [5.5..10.5].
+    let b_e: ConduitBundle = bundle_empty(0i32, 0u64)
+    b_e.type_mask = 1u8 << COND_ENERGY
+    let vb: Vec<u8> = Vec.new<u8>()
+    let ib: Vec<u32> = Vec.new<u32>()
+    let q_e: u32 = eio_emit_bundle_mesh(b_e, false, atlas.conduits, mesh.FaceUvs.uniform(mesh.SpriteUv.full()), mut vb, mut ib)
+    assert q_e == 6u32
+    let v32_e: mesh.Vertex32Builder = mesh.Vertex32Builder { verts: move vb, indices: move ib }
+    let (eu0, ev0, eu1, ev1): (u16, u16, u16, u16) = erw_t_uv_bounds(v32_e)
+    assert eu0 >= 40950u16 && eu1 == 65535u16
+    assert ev0 >= 40950u16 && ev1 == 65535u16
+
+    // Single item conduit (64x1280 standalone strip -> frame 0 v in [0, 0.05]) samples core inside frame 0.
+    let b_i: ConduitBundle = bundle_empty(0i32, 0u64)
+    b_i.type_mask = 1u8 << COND_ITEM
+    let vbi: Vec<u8> = Vec.new<u8>()
+    let ibi: Vec<u32> = Vec.new<u32>()
+    let q_i: u32 = eio_emit_bundle_mesh(b_i, false, atlas.conduits, mesh.FaceUvs.uniform(mesh.SpriteUv.full()), mut vbi, mut ibi)
+    assert q_i == 6u32
+    let v32_i: mesh.Vertex32Builder = mesh.Vertex32Builder { verts: move vbi, indices: move ibi }
+    let (iu0, iv0, iu1, iv1): (u16, u16, u16, u16) = erw_t_uv_bounds(v32_i)
+    assert iu0 >= 40950u16 && iu1 == 65535u16
+    assert iv0 >= 2000u16 && iv1 <= 3300u16
+
+    // on_world_render_instanced syncs manifest, uploads only valid 3D PNGs (skipping corrupt,
+    // missing, and GUI-only standalone PNGs), does not re-upload on warm frames, and releases
+    // owned textures on on_world_load (deferred drain) and on_shutdown (immediate).
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rgba: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+    ]
+    let valid_png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, rgba, false)
+    let bad_png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0u8, 0u8, 0u8, 0u8]
+    erw_t_stage_sim_asset(sim, EIO_MOD_ATLAS_MANIFEST_PATH, manifest)
+    erw_t_stage_sim_bytes(sim, "marrow/eio_page0.png", valid_png.view_of())
+    erw_t_stage_sim_bytes(sim, "marrow/eio_bad.png", bad_png)
+    erw_t_stage_sim_bytes(sim, "assets/enderio/textures/block/conduit/item.png", valid_png.view_of())
+    erw_t_stage_sim_bytes(sim, "assets/enderio/textures/gui/screen/alloy_smelter_auto.png", valid_png.view_of())
+
+    let ev_buf: [u8; 80] = [0u8; 80]
+    let place_c: EioBlockEvent = EioBlockEvent {
+        op: EIO_BLOCK_OP_PLACE
+        player_id: 1u64
+        block_hash: content.id_hash_full("enderio:conduit")
+        held_item_hash: content.id_hash_full("enderio:energy_conduit")
+        dim: 0i32
+        x: 3i32
+        y: 64i32
+        z: 3i32
+        player_dim: 0i32
+        clicked_face: FACE_UP
+        sneaking: false
+        px: 3.5f64
+        py: 65.0f64
+        pz: 5.0f64
+    }
+    assert eio_encode_block_event(place_c, mut ev_buf)
+    let cam_buf: [u8; 32] = [0u8; 32]
+    assert eio_encode_render_camera(EioRenderCamera { dim: 0i32, x: 3.5f64, y: 65.5f64, z: 7.0f64 }, mut cam_buf)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st_m: marrow.SimState| {
+        let ev_v: Vec<u8> = Vec.new<u8>()
+        let i: u64 = 0u64
+        while i < 80u64 { ev_v.push(ev_buf[i]); i += 1u64 }
+        st_m.save_blobs.insert(EIO_SAVE_KEY_BLOCK_EVENT, move ev_v)
+        let cv: Vec<u8> = Vec.new<u8>()
+        let j: u64 = 0u64
+        while j < 32u64 { cv.push(cam_buf[j]); j += 1u64 }
+        st_m.save_blobs.insert(EIO_SAVE_KEY_RENDER_CAM, move cv)
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_block_place()
+        let d1: u32 = on_world_render_instanced()
+        assert d1 > 0u32
+        assert marrow.sim_live_custom_tex_count(sim) == 2u32
+        let d2: u32 = on_world_render_instanced()
+        assert d2 == d1
+        assert marrow.sim_live_custom_tex_count(sim) == 2u32
+        let _: bool = on_world_load()
+        assert on_world_render_instanced() == 0u32
+        assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st_m: marrow.SimState| {
+        let ev_v: Vec<u8> = Vec.new<u8>()
+        let i: u64 = 0u64
+        while i < 80u64 { ev_v.push(ev_buf[i]); i += 1u64 }
+        st_m.save_blobs.insert(EIO_SAVE_KEY_BLOCK_EVENT, move ev_v)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place()
+        assert on_world_render_instanced() > 0u32
+        assert marrow.sim_live_custom_tex_count(sim) == 2u32
+        on_shutdown()
+        assert marrow.sim_live_custom_tex_count(sim) == 0u32
+    }
+}

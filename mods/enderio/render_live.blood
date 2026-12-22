@@ -135,6 +135,7 @@ priv const ERW_MANIFEST_SRC_SHARED: u64 = 2u64
 
 priv const ERW_TWO_PI: f64 = 6.283185307179586f64
 priv const ERW_MAX_ATLAS_MANIFEST_BYTES: u64 = 4_194_304u64
+priv const ERW_MAX_ATLAS_TEXTURE_BYTES: u64 = 16_777_216u64
 priv const ERW_MAX_ATLAS_PAGES: u64 = 64u64
 priv const ERW_MAX_ATLAS_SPRITES: u64 = 16_384u64
 priv const ERW_MAX_ATLAS_PATH_BYTES: u64 = 512u64
@@ -1363,6 +1364,175 @@ pub fn eio_sync_render_atlas_from_assets(
         return true
     }
     false
+}
+
+priv fn erw_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn erw_bytes_ends_with_ci(hay: [u8], needle_lower: [u8]) -> bool {
+    if hay.len() < needle_lower.len() {
+        return false
+    }
+    let off: u64 = hay.len() - needle_lower.len()
+    let i: u64 = 0u64
+    while i < needle_lower.len() {
+        if erw_ascii_lower_byte(hay[off + i]) != needle_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn erw_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let limit: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn erw_resolved_tex_contains(rt: ErwResolvedTextures, tex: EioSpriteTexture) -> bool {
+    if rt.redstone == tex
+        || rt.redstone_active == tex
+        || rt.connector == tex
+        || rt.io_pull == tex
+        || rt.io_push == tex
+        || rt.io_both == tex
+        || rt.io_disabled == tex
+        || rt.facade_standard == tex
+        || rt.facade_hardened == tex
+        || rt.facade_transparent == tex
+        || rt.facade_transparent_hardened == tex
+        || rt.capbank_basic_ctm == tex
+        || rt.capbank_activated_ctm == tex
+        || rt.capbank_vibrant_ctm == tex
+        || rt.capbank_bar == tex
+        || rt.enchanter_page == tex
+        || rt.enchanter_cover == tex
+        || rt.fluid_default == tex
+        || rt.obelisk_head == tex
+    {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if rt.energy[i] == tex || rt.fluid[i] == tex || rt.item[i] == tex {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn erw_cache_has_gpu_handles(cache: EioRenderCache) -> bool {
+    let pi: u64 = 0u64
+    while pi < cache.pending_unregister.len() {
+        if cache.pending_unregister[pi] != 0u32 {
+            return true
+        }
+        pi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < cache.pending_tex_delete.len() {
+        if cache.pending_tex_delete[ti] != 0u32 {
+            return true
+        }
+        ti += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < cache.owned_textures.len() {
+        if cache.owned_textures[oi] != 0u32 {
+            return true
+        }
+        oi += 1u64
+    }
+    let vals: [u32] = cache.mesh_handles.values_view()
+    let vi: u64 = 0u64
+    while vi < vals.len() {
+        if vals[vi] != 0u32 {
+            return true
+        }
+        vi += 1u64
+    }
+    false
+}
+
+/// Decodes and uploads every unbound 3D-referenced PNG backing texture declared by `atlas`
+/// from `marrow.Assets` via `image.decode_png_rgba8` and `EioRenderCache.upload_texture_rgba8`.
+///
+/// Fails closed on missing, unreadable, malformed, oversized (`> GPU_TEX_MAX_DIM`), or rejected
+/// textures without modifying existing bindings. Skips GUI-only and item-only standalone PNGs
+/// unless directly referenced by `atlas.resolved_tex`. Returns the number of newly uploaded
+/// textures. Callers should run this once per atlas reload so warm frames perform zero allocations.
+pub fn eio_upload_atlas_textures_from_assets(
+    atlas: EioRenderAtlas,
+    mut cache: EioRenderCache,
+) -> u32 needs { marrow.Assets, marrow.GpuV2 } {
+    let uploaded: u32 = 0u32
+    let count: u64 = EioRenderAtlas.texture_count(atlas)
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(tex) = EioRenderAtlas.texture_at(atlas, i) else {
+            break
+        }
+        if !EioSpriteTexture.is_default(tex) && EioRenderCache.texture_binding(cache, tex) == 0u32 {
+            if EioRenderAtlas.texture_asset_path(atlas, tex) is .Some(asset_path) {
+                let pb: [u8] = asset_path
+                let is_png: bool = erw_bytes_ends_with_ci(pb, ".png")
+                let direct: bool = erw_resolved_tex_contains(atlas.resolved_tex, tex)
+                let skip_non_world: bool = !direct
+                    && tex.kind == .Standalone
+                    && (erw_bytes_contains(pb, "/textures/gui/") || erw_bytes_contains(pb, "/textures/item/"))
+                if is_png && !skip_non_world {
+                    if erw_read_asset_bounded(asset_path, ERW_MAX_ATLAS_TEXTURE_BYTES) is .Found { bytes, len } {
+                        let raw: [u8] = bytes.view_of()[0u64..len]
+                        let decoded: Option<image.RgbaImage> = try {
+                            .Some(image.decode_png_rgba8(raw)?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                        }
+                        if decoded is .Some(img) {
+                            let w: u32 = img.width
+                            let h: u32 = img.height
+                            let want_bytes: u64 = w.to_u64() * h.to_u64() * 4u64
+                            if w > 0u32
+                                && h > 0u32
+                                && w <= marrow.GPU_TEX_MAX_DIM
+                                && h <= marrow.GPU_TEX_MAX_DIM
+                                && img.pixels.len() == want_bytes
+                            {
+                                let tid: u32 = EioRenderCache.upload_texture_rgba8(
+                                    mut cache,
+                                    tex,
+                                    w,
+                                    h,
+                                    img.pixels.view_of(),
+                                    marrow.TEX_FLAG_NEAREST,
+                                )
+                                if tid != 0u32 {
+                                    uploaded += 1u32
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    uploaded
 }
 
 /// Cached packed `32 B` `mesh.Vertex32` mesh paired with its content hash and `GpuV2` handle.
@@ -2979,6 +3149,11 @@ priv fn erw_bundle_emit_shape_mask(
                     mat_id: EIO_CONDUIT_MAT_HUB,
                     face_mask: mesh.FACE_MASK_ALL,
                 }
+                let part_uv: mesh.SpriteUv = if shape_tag_face(part.tag).is_none() {
+                    mesh.SpriteUv.sub_px(suv, 10.0f32, 10.0f32, 16.0f32, 16.0f32)
+                } else {
+                    mesh.SpriteUv.sub_px(suv, 0.0f32, 0.0f32, 4.0f32, 13.0f32)
+                }
                 let _: u32 = erw_bundle_emit_conduit_box(
                     mut entry,
                     mut primary_set,
@@ -2986,8 +3161,8 @@ priv fn erw_bundle_emit_shape_mask(
                     bucket,
                     stex,
                     cbox,
-                    mesh.FaceUvs.uniform(suv),
-                    true,
+                    mesh.FaceUvs.uniform(part_uv),
+                    false,
                 )
             }
         }
@@ -3161,9 +3336,10 @@ priv fn erw_rebuild_bundle_entry(
                 while ci < cnt {
                     let bx: EioConduitBox = scratch[ci.to_u64()]
                     if bx.mat_id == EIO_CONDUIT_MAT_COLLAR {
+                        let conn_uv: mesh.SpriteUv = mesh.SpriteUv.sub_px(uvs.connector, 0.0f32, 0.0f32, 5.5f32, 5.5f32)
                         let _: u32 = erw_bundle_emit_conduit_box(
                             mut cache.bundles[eidx], mut primary_set, mut active_extra,
-                            EIO_RENDER_BUCKET_OPAQUE, atlas.resolved_tex.connector, bx, mesh.FaceUvs.uniform(uvs.connector), false,
+                            EIO_RENDER_BUCKET_OPAQUE, atlas.resolved_tex.connector, bx, mesh.FaceUvs.uniform(conn_uv), false,
                         )
                     } else if bx.mat_id == EIO_CONDUIT_MAT_IO_PULL {
                         let _: u32 = erw_bundle_emit_conduit_box(

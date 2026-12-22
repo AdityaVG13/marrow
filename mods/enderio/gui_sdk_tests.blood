@@ -124,7 +124,10 @@ test "egs_all_26_screens_render_crisp_non_blank_with_slots" {
             assert rendered
             assert act == .None
             let (surf_n, slot_n, glyph_n): (u64, u64, u64) = egst_assert_crisp_frame(s)
-            assert surf_n >= 9u64
+            let sprite_n: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut sim_st: marrow.SimState| -> u64 {
+                sim_st.sprite_draws.len()
+            })
+            assert surf_n >= 9u64 || sprite_n > 0u64
             assert slot_n >= 36u64
             assert glyph_n > 0u64
             checked_count += 1u32
@@ -1066,4 +1069,256 @@ test "egs_transceiver_scope_change_clears_selection_and_blocks_hidden_delete" {
     assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: false })
     assert !egst_tx_node_has_channel(st.transceivers.nodes[0u64].send_channels.view_of(), priv_s5)
     assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].send_channels.view_of(), pub_s5)
+}
+
+priv fn egst_find_node_bounds(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    id: str,
+) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(s, |mut st: marrow.SimState| -> Option<marrow.Rect> {
+        let i: u64 = 0u64
+        while i < st.tree.len() {
+            if st.tree[i].id == id {
+                return .Some(st.tree[i].bounds)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+priv fn egst_has_sprite_key(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.sprite_draws.len() {
+            if st.sprite_draws[i].sprite_key == key {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+priv fn egst_count_sprite_key(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        let cnt: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.sprite_draws.len() {
+            if st.sprite_draws[i].sprite_key == key {
+                cnt += 1u64
+            }
+            i += 1u64
+        }
+        cnt
+    })
+}
+
+test "egs_backdrop_sheet_first_no_frame_io_popup_and_dark_button_ink" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+
+    // 1. Alloy Smelter with active upstream sheet: backdrop gradient, no opaque procedural panel,
+    //    no procedural slot frames, and upstream icons instead of text fallback labels.
+    let .Some(midx) = eio_place_machine_at(mut st, 0i32, 0i32, 64i32, 0i32, content.id_hash_full("enderio:alloy_smelter"), CapacitorSlot.from_kind(.None)) else {
+        assert false
+        return
+    }
+    st.world.machines.progress[midx] = 100i32
+    st.world.machines.progress_max[midx] = 200i32
+    st.world.machines.energy[midx] = 50_000i64
+    st.world.machines.energy_cap[midx] = 100_000i64
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_ALLOY_SMELTER, 0i32, 0i32, 64i32, 0i32)
+    marrow.sim_advance_frame(s)
+    let (r_alloy, _): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert r_alloy
+    let (surf_n, _, _): (u64, u64, u64) = egst_assert_crisp_frame(s)
+    // Only the single full-screen vertical backdrop surface is emitted (no 9-rect opaque bevel hiding notches).
+    assert surf_n == 1u64
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut sim_st: marrow.SimState| {
+        let (_, br, bstyle): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = sim_st.surfaces[0u64]
+        assert br.x == 0.0f32 && br.y == 0.0f32 && br.w == 1280.0f32 && br.h == 720.0f32
+        assert bstyle.rgba0 == 0x1010_10C0u32 && bstyle.rgba1 == 0x1010_10D0u32
+        let found_excl: bool = false
+        let ei: u64 = 0u64
+        while ei < sim_st.exclusions.len() {
+            let (eid, _): (str, marrow.Rect) = sim_st.exclusions[ei]
+            if eid == "eio.alloy.panel.excl" { found_excl = true }
+            ei += 1u64
+        }
+        assert found_excl
+        // Only the 3 icon buttons (mode, rs, io) draw 9-slice frames; 41 baked slots use SLOT_FLAG_NO_FRAME.
+        assert sim_st.nine_slice_draws.len() == 3u64
+        let gi: u64 = 0u64
+        while gi < sim_st.glyphs.len() {
+            let gc: str = sim_st.glyphs[gi].content
+            assert gc != "All" && gc != "ON" && gc != "IO"
+            gi += 1u64
+        }
+    })
+    assert egst_has_node_id(s, "eio.alloy.panel")
+    assert egst_has_sprite_key(s, content.id_hash_full(EIO_SHEET_ALLOY_AUTO))
+    assert egst_has_sprite_key(s, content.id_hash_full(EIO_SPR_ENERGY_FILL))
+    assert egst_has_sprite_key(s, content.id_hash_full(EIO_SPR_EMPTY_CAPACITOR))
+    assert egst_has_sprite_key(s, content.id_hash_full(EIO_SPR_IO_CONFIG))
+    assert egst_has_sprite_key(s, content.id_hash_full(eio_redstone_icon(0u8)))
+    assert egst_has_sprite_key(s, content.id_hash_full(eio_alloy_mode_icon(EIO_GUI_ALLOY_ALL)))
+    // Exactly 2 flames (left and right), never a 3rd center flame over the pipes.
+    assert egst_count_sprite_key(s, content.id_hash_full(EIO_SPR_ALLOY_FLAME)) == 2u64
+
+    // 2. Stirling Generator with sheet omits overlapping "Inventory" label, and IO Sides popup
+    //    encloses all 6 cube face buttons (70x52px) strictly to the left of the IO button.
+    let _ = eio_place_machine_at(mut st, 0i32, 1i32, 64i32, 0i32, content.id_hash_full("enderio:stirling_generator"), CapacitorSlot.from_kind(.None))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_STIRLING_GENERATOR, 0i32, 1i32, 64i32, 0i32)
+    EioGuiSdkState.reset_for_screen(mut ui_st)
+    ui_st.io_open = true
+    marrow.sim_advance_frame(s)
+    let (r_sg, _): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert r_sg
+    let (_, _, _): (u64, u64, u64) = egst_assert_crisp_frame(s)
+    let .Some(io_btn_r) = egst_find_node_bounds(s, "eio.stirling.io_btn") else { assert false; return }
+    let .Some(panel_r) = egst_find_node_bounds(s, "eio.stirling.panel") else { assert false; return }
+    let .Some(title_r) = egst_find_node_bounds(s, "eio.stirling.io_title") else { assert false; return }
+    let face_ids: [str; 6] = [
+        "eio.stirling.io_top",
+        "eio.stirling.io_bottom",
+        "eio.stirling.io_front",
+        "eio.stirling.io_back",
+        "eio.stirling.io_left",
+        "eio.stirling.io_right",
+    ]
+    let min_fx: f32 = 1_000_000.0f32
+    let max_fx: f32 = 0.0f32
+    let fi: u64 = 0u64
+    while fi < 6u64 {
+        let .Some(fr) = egst_find_node_bounds(s, face_ids[fi]) else { assert false; return }
+        if fr.x < min_fx { min_fx = fr.x }
+        if fr.x + fr.w > max_fx { max_fx = fr.x + fr.w }
+        fi += 1u64
+    }
+    let plate_x0: f32 = io_btn_r.x - 86.0f32
+    let plate_x1: f32 = plate_x0 + 82.0f32
+    assert plate_x0 >= panel_r.x
+    assert plate_x1 <= io_btn_r.x
+    assert min_fx >= plate_x0 + 6.0f32
+    assert max_fx <= plate_x1 - 6.0f32
+    assert title_r.x >= plate_x0 && title_r.x + title_r.w <= plate_x1
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut sim_st: marrow.SimState| {
+        let gi: u64 = 0u64
+        while gi < sim_st.glyphs.len() {
+            assert sim_st.glyphs[gi].content != "Inventory"
+            gi += 1u64
+        }
+    })
+
+    // 3. Fallback Stirling capacitor slot shift clears both the 14..50 energy bar and "Inventory" at y=73.
+    marrow.sim_advance_frame(s)
+    let sg_ox: f32 = 100.0f32
+    let sg_oy: f32 = 100.0f32
+    let _: EioGuiSdkAction = provide { marrow.SimHostV2(s) } {
+        egs_render_session_slots_ex(
+            egs_theme(false),
+            host.base.container,
+            sg_ox,
+            sg_oy,
+            "stirling_fb",
+            0u16,
+            0u16,
+            false,
+            EIO_SLOT_GRP_CAPACITOR,
+            false,
+            false,
+            -6.0f32,
+        )
+    }
+    let .Some(cap_fb) = egst_find_node_bounds(s, "eio.stirling_fb.slot_0") else { assert false; return }
+    assert cap_fb.y >= sg_oy + 14.0f32 + 36.0f32 + 2.0f32
+    assert cap_fb.y + cap_fb.h <= sg_oy + 73.0f32 - 2.0f32
+
+    // 4. Light-mode procedural buttons (Stoneworks Factory + Conduit Bundle face/filter buttons)
+    //    render flat dark #404040 ink with zero drop shadow; dark-mode buttons stay white with shadow.
+    marrow.sim_advance_frame(s)
+    let sw: StoneworksFactory = StoneworksFactory.new()
+    let empty_inv: [storage.SlotStack; 36] = [storage.SlotStack.empty(); 36]
+    let _: EioGuiSdkAction = provide { marrow.SimHostV2(s) } {
+        render_stoneworks_factory_screen_sdk(false, sw, empty_inv, 100.0f32, 100.0f32)
+    }
+    let (_, _, _): (u64, u64, u64) = egst_assert_crisp_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut sim_st: marrow.SimState| {
+        let (_, br, bstyle): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = sim_st.surfaces[0u64]
+        assert br.w == 1280.0f32 && br.h == 720.0f32 && bstyle.rgba0 == 0x1010_10C0u32
+        let saw_pass: bool = false
+        let saw_spd: bool = false
+        let gi: u64 = 0u64
+        while gi < sim_st.glyphs.len() {
+            let g: marrow.GlyphDraw = sim_st.glyphs[gi]
+            if g.content == "PASS" {
+                saw_pass = true
+                assert g.rgba == 0x4040_40FFu32
+                assert (g.flags & marrow.GLYPH_FLAG_SHADOW) == 0u8
+            } else if g.content == "SPD 0" {
+                saw_spd = true
+                assert g.rgba == 0x4040_40FFu32
+                assert (g.flags & marrow.GLYPH_FLAG_SHADOW) == 0u8
+            }
+            gi += 1u64
+        }
+        assert saw_pass && saw_spd
+    })
+
+    marrow.sim_advance_frame(s)
+    st.dark = false
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_CONDUIT, 0i32, 2i32, 64i32, 0i32)
+    let (r_cb, _): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert r_cb
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut sim_st: marrow.SimState| {
+        let checked_btn: u32 = 0u32
+        let gi: u64 = 0u64
+        while gi < sim_st.glyphs.len() {
+            let g: marrow.GlyphDraw = sim_st.glyphs[gi]
+            if g.content == "D" || g.content == "N" || g.content == "Bas" || g.content == "Lim" {
+                checked_btn += 1u32
+                assert g.rgba == 0x4040_40FFu32
+                assert (g.flags & marrow.GLYPH_FLAG_SHADOW) == 0u8
+            }
+            gi += 1u64
+        }
+        assert checked_btn == 4u32
+    })
+
+    marrow.sim_advance_frame(s)
+    let _: bool = provide { marrow.SimHostV2(s) } {
+        egs_button(egs_theme(true), "eio.test.dark_btn", "Dark", true, marrow.rect(10.0f32, 10.0f32, 40.0f32, 16.0f32))
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut sim_st: marrow.SimState| {
+        let saw_dark: bool = false
+        let gi: u64 = 0u64
+        while gi < sim_st.glyphs.len() {
+            let g: marrow.GlyphDraw = sim_st.glyphs[gi]
+            if g.content == "Dark" {
+                saw_dark = true
+                assert g.rgba == 0xFFFF_FFFFu32
+                assert (g.flags & marrow.GLYPH_FLAG_SHADOW) != 0u8
+            }
+            gi += 1u64
+        }
+        assert saw_dark
+    })
 }

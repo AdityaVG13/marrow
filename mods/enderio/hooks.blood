@@ -1465,6 +1465,12 @@ priv struct EhkLiveBox {
     pub render_cache: EioRenderCache
     /// Resolved atlas sprite table paired with `render_cache`.
     pub render_atlas: EioRenderAtlas
+    /// Hash key of the last successfully applied atlas manifest (`0` when unset).
+    pub render_atlas_hash: u64
+    /// `true` once an existing atlas manifest has been probed/synced for this box.
+    pub render_atlas_synced: bool
+    /// `true` once unbound backing PNG textures for `render_atlas` have been uploaded.
+    pub render_textures_synced: bool
     /// Tracked `PortBus` endpoints registered by this instance (avoids redundant calls).
     pub port_eps: Vec<EhkPortEntry>
     /// Parallel per-endpoint staging and echo-guard runtime state (lockstep with `port_eps`).
@@ -1551,6 +1557,9 @@ priv fn ehk_fresh_box(gen: u64) -> EhkLiveBox {
         gui_sdk: EioGuiSdkState.new()
         render_cache: EioRenderCache.new()
         render_atlas: EioRenderAtlas.full()
+        render_atlas_hash: 0u64
+        render_atlas_synced: false
+        render_textures_synced: false
         port_eps: Vec.new<EhkPortEntry>()
         port_rt: Vec.new<EhkPortRuntime>()
         port_buckets: Vec.new<u32>()
@@ -8609,7 +8618,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
 /// Reclaims staged `PortBus` buffers, flushes dirty cached `EioLiveState` (including `MCP1`
 /// components, `CreativePowerPool`, and `StoneworksFactory`) to `marrow.Save`, unregisters all
 /// `PortBus` endpoints, and drops the cached shared box cleanly.
-pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     ehk_clear_active_session()
     let had_world: bool = false
@@ -8690,6 +8699,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, m
                         }
                     }
                     box_val.pending_reclaim.clear()
+                    EioRenderCache.release_gpu_handles(mut box_val.render_cache)
                 }
                 let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h, move box_val)
                 reset_eio_live_state()
@@ -8918,22 +8928,7 @@ priv fn ehk_cfg_is_truthy(raw: str) -> bool {
 }
 
 priv fn ehk_render_cache_has_handles(cache: EioRenderCache) -> bool {
-    let pi: u64 = 0u64
-    while pi < cache.pending_unregister.len() {
-        if cache.pending_unregister[pi] != 0u32 {
-            return true
-        }
-        pi += 1u64
-    }
-    let vals: [u32] = cache.mesh_handles.values_view()
-    let vi: u64 = 0u64
-    while vi < vals.len() {
-        if vals[vi] != 0u32 {
-            return true
-        }
-        vi += 1u64
-    }
-    false
+    erw_cache_has_gpu_handles(cache)
 }
 
 priv fn ehk_capbank_tier_for_hash(block_hash: u64) -> Option<BankTier> {
@@ -10295,10 +10290,37 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
     }
 }
 
+priv fn ehk_ensure_render_atlas_and_textures(mut box_val: EhkLiveBox) needs { marrow.Assets, marrow.GpuV2 } {
+    if !box_val.render_atlas_synced {
+        let has_mod: bool = marrow.Assets.asset_exists(marrow.channel_hash(EIO_MOD_ATLAS_MANIFEST_PATH))
+        let has_shared: bool = !has_mod && marrow.Assets.asset_exists(marrow.channel_hash(EIO_ATLAS_MANIFEST_PATH))
+        if !has_mod && !has_shared {
+            return
+        }
+        box_val.render_atlas_synced = true
+        if eio_sync_render_atlas_from_assets(
+            mut box_val.render_atlas,
+            mut box_val.render_cache,
+            mut box_val.render_atlas_hash,
+            mesh.SpriteUv.full(),
+        ) {
+            EioRenderCache.clear_texture_bindings(mut box_val.render_cache)
+            box_val.render_textures_synced = false
+        }
+    }
+    if !box_val.render_textures_synced && box_val.render_atlas_hash != 0u64 {
+        box_val.render_textures_synced = true
+        let _: u32 = eio_upload_atlas_textures_from_assets(box_val.render_atlas, mut box_val.render_cache)
+    }
+}
+
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
-/// Uses `EIO_SAVE_KEY_RENDER_CAM` when staged, otherwise live `marrow.Core.camera_pose()`
-/// (falling back to `WorldRead.player_pos()` / `player_dim()` only when non-finite).
-pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.Save } {
+/// Lazily syncs `marrow/enderio/atlas_manifest.json` (or `marrow/atlas_manifest.json`) via
+/// `marrow.Assets` and uploads referenced PNG backing textures once per loaded world (zero
+/// allocations on warm frames). Uses `EIO_SAVE_KEY_RENDER_CAM` when staged, otherwise live
+/// `marrow.Core.camera_pose()` (falling back to `WorldRead.player_pos()` / `player_dim()` only
+/// when non-finite).
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.Assets, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match ehk_acquire_live_box() {
         .Busy => 0u32,
@@ -10311,6 +10333,7 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
                 return 0u32
             }
             ehk_ensure_input_loaded(mut box_val)
+            ehk_ensure_render_atlas_and_textures(mut box_val)
             let cam_raw: [u8; 32] = [0u8; 32]
             let cam: EioRenderCamera = if marrow.Save.load_blob(EIO_SAVE_KEY_RENDER_CAM, mut cam_raw)
                 >= EIO_RENDER_CAM_BYTES.to_i64()
