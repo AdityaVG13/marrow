@@ -1549,6 +1549,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         )
         assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_nc)
         assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert on_world_save()
         let loaded_nc: RsLiveState = RsLiveState.new()
         assert rs_hooks_world_load(mut loaded_nc)
         assert loaded_nc.handheld.network_card.bound
@@ -1575,6 +1576,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         )
         assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_cc_ps)
         assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert on_world_save()
         let loaded_cc: RsLiveState = RsLiveState.new()
         assert rs_hooks_world_load(mut loaded_cc)
         if rs_find_node_at(loaded_cc.world.nodes, 0i32, 11i32, 64i32, 0i32) is .Some(imp2) {
@@ -1593,6 +1595,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         )
         assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_wg)
         assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert on_world_save()
         let loaded_wg: RsLiveState = RsLiveState.new()
         assert rs_hooks_world_load(mut loaded_wg)
         assert loaded_wg.active_screen == RsActiveScreen.Grid
@@ -1612,6 +1615,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         )
         assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_wm)
         assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert on_world_save()
         let loaded_wm: RsLiveState = RsLiveState.new()
         assert rs_hooks_world_load(mut loaded_wm)
         assert loaded_wm.active_screen == RsActiveScreen.Monitor
@@ -1624,6 +1628,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         )
         assert marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, f_pg)
         assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert on_world_save()
         let loaded_pg: RsLiveState = RsLiveState.new()
         assert rs_hooks_world_load(mut loaded_pg)
         assert loaded_pg.active_screen == RsActiveScreen.PortableGrid
@@ -1645,6 +1650,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         assert rs_encode_block_event(iev, mut ib)
         assert marrow.Save.save_blob(RS_SAVE_KEY_BLOCK_EVENT, ib)
         assert on_block_interact()
+        assert on_world_save()
         let loaded_io: RsLiveState = RsLiveState.new()
         assert rs_hooks_world_load(mut loaded_io)
         assert loaded_io.active_screen == RsActiveScreen.Io
@@ -1717,4 +1723,74 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         (s.surfaces.len() + s.glyphs.len() + s.tree.len()) > 0u64 && s.screens.len() >= 4u64
     })
     assert all_sharp
+}
+
+test "rs_hot_box_caches_ram_and_flushes_on_save_and_shutdown" {
+    let sim_a: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim_a)
+    let sim_b: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim_b)
+
+    provide { marrow.SimHostV2(sim_a) } {
+        assert !rs_live_state_snapshot().present
+        on_init()
+        let s0: RsLiveSnapshot = rs_live_state_snapshot()
+        assert s0.present && !s0.dirty && !s0.has_world
+        assert on_world_save()
+        assert !rs_live_state_snapshot().dirty
+
+        // 5 ticks mutate cached RAM state without flushing MTLV to marrow.Save.
+        let i: u32 = 0u32
+        while i < 5u32 {
+            assert on_server_tick() == (i + 1u32).to_u64()
+            i += 1u32
+        }
+        let s5: RsLiveSnapshot = rs_live_state_snapshot()
+        assert s5.present && s5.dirty && s5.world_tick == 5u64
+        let disk_probe: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut disk_probe)
+        assert disk_probe.world.tick == 0u64
+
+        // on_world_load invalidates unsaved RAM ticks and reloads persisted tick 0.
+        assert on_world_load()
+        let s_re: RsLiveSnapshot = rs_live_state_snapshot()
+        assert s_re.present && !s_re.dirty && s_re.world_tick == 0u64 && s_re.generation > s5.generation
+
+        // Advance to tick 3, confirm sim_b stays completely isolated.
+        assert on_server_tick() == 1u64
+        assert on_server_tick() == 2u64
+        assert on_server_tick() == 3u64
+    }
+
+    provide { marrow.SimHostV2(sim_b) } {
+        assert !rs_live_state_snapshot().present
+        on_init()
+        assert on_world_save()
+        assert on_server_tick() == 1u64
+        assert rs_live_state_snapshot().world_tick == 1u64
+        on_shutdown()
+        assert !rs_live_state_snapshot().present
+    }
+
+    provide { marrow.SimHostV2(sim_a) } {
+        assert rs_live_state_snapshot().world_tick == 3u64
+        // on_shutdown flushes dirty tick 3 and drops the shared box.
+        on_shutdown()
+        assert !rs_live_state_snapshot().present
+        assert on_world_load()
+        assert rs_live_state_snapshot().world_tick == 3u64
+
+        // reset_rs_live_state drops the box without erasing persisted MTLV.
+        reset_rs_live_state()
+        assert !rs_live_state_snapshot().present
+        assert on_server_tick() == 4u64
+        assert rs_live_state_snapshot().world_tick == 4u64
+
+        // Clearing Save blobs and calling on_world_load invalidates stale box cleanly.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_a, |mut s: marrow.SimState| {
+            s.save_blobs.clear()
+        })
+        assert !on_world_load()
+        assert !rs_live_state_snapshot().present
+    }
 }

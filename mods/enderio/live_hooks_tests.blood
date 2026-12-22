@@ -1747,15 +1747,81 @@ test "elh_sdk_v2_all_17_hooks_stateful_roundtrip" {
     })
     assert dropped_n > 0u64
 
-    // 14-17. on_world_load, on_world_save, and on_shutdown round-trip cleanly.
+    // 14-17. on_world_save, on_world_load, and on_shutdown round-trip cleanly.
     provide { marrow.SimHostV2(s) } {
-        assert on_world_load()
         assert on_world_save()
+        assert on_world_load()
         on_shutdown()
+        assert !eio_live_state_snapshot().present
         let verify_live: EioLiveState = EioLiveState.new()
         assert EioLiveState.load_world_state(mut verify_live)
         assert verify_live.state.tick == 2u64
         assert eio_machine_index_at(verify_live.state, 0i32, 3i32, 64i32, 3i32) is .None
         assert verify_live.state.conduits.alive_bundles == 1u32
+    }
+}
+
+test "elh_hot_box_caches_ram_and_flushes_on_save_and_shutdown" {
+    let sa: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sa)
+    let sb: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sb)
+
+    provide { marrow.SimHostV2(sa) } {
+        assert !eio_live_state_snapshot().present
+        on_init()
+        assert eio_live_state_snapshot().present
+        assert !eio_live_state_snapshot().dirty
+        assert on_world_save()
+        assert !eio_live_state_snapshot().dirty
+
+        // Ticking advances RAM state without writing MTLV to marrow.Save.
+        let i: u32 = 0u32
+        while i < 4u32 {
+            assert on_server_tick() == (i + 1u32).to_u64()
+            i += 1u32
+        }
+        let s4: EioLiveSnapshot = eio_live_state_snapshot()
+        assert s4.present && s4.dirty && s4.world_tick == 4u64
+        let disk_probe: EioLiveState = EioLiveState.new()
+        assert EioLiveState.load_world_state(mut disk_probe)
+        assert disk_probe.state.tick == 0u64
+
+        // on_world_load reloads persisted tick 0 and bumps generation.
+        assert on_world_load()
+        let sre: EioLiveSnapshot = eio_live_state_snapshot()
+        assert sre.present && !sre.dirty && sre.world_tick == 0u64 && sre.generation > s4.generation
+
+        assert on_server_tick() == 1u64
+        assert on_server_tick() == 2u64
+    }
+
+    provide { marrow.SimHostV2(sb) } {
+        assert !eio_live_state_snapshot().present
+        on_init()
+        assert on_world_save()
+        assert on_server_tick() == 1u64
+        assert eio_live_state_snapshot().world_tick == 1u64
+        on_shutdown()
+        assert !eio_live_state_snapshot().present
+    }
+
+    provide { marrow.SimHostV2(sa) } {
+        assert eio_live_state_snapshot().world_tick == 2u64
+        on_shutdown()
+        assert !eio_live_state_snapshot().present
+        assert on_world_load()
+        assert eio_live_state_snapshot().world_tick == 2u64
+
+        reset_eio_live_state()
+        assert !eio_live_state_snapshot().present
+        assert on_server_tick() == 3u64
+        assert eio_live_state_snapshot().world_tick == 3u64
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sa, |mut st: marrow.SimState| {
+            st.save_blobs.clear()
+        })
+        assert !on_world_load()
+        assert !eio_live_state_snapshot().present
     }
 }

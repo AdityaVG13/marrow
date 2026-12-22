@@ -5,11 +5,14 @@ namespace enderio
 //
 // Keeps `caps: []` in `package.blood` and zero global mutable state. Blood 0.0.12
 // forbids module-scoped mutable globals or runtime-initialized `std.sync` statics, so
-// persistent state across 0-argument `bmod_entry` calls is stored through `marrow.Save`
-// (world envelope, active screen session, client input edge state, and Dark Steel
-// toggles), matching `mods/refinedstorage/hooks.blood`. All 17 subscribed hooks expose
-// exact canonical snake_case names (`on_init` .. `on_item_action`) and request only the
-// SDK v2 services granted by `mods/enderio/marrow.blood` `caps`.
+// the live `EioLiveState` is cached inside a generation- and type-tagged `std.hot`
+// shared box anchored per host context by a 16-hex-digit handle in `marrow.Save`
+// (with read-back verification so stub hosts do not leak). Per-tick and per-frame hooks
+// run in O(1) RAM without re-encoding or re-decoding `MTLV`, flushing the world
+// envelope strictly on `on_world_save`, `on_world_load`, and `on_shutdown`. All 17
+// subscribed hooks expose exact canonical snake_case names (`on_init` ..
+// `on_item_action`) and request only the SDK v2 services granted by
+// `mods/enderio/marrow.blood` `caps`.
 //
 // The 3 legacy stateful callbacks owned by `mod_hooks.blood` live under
 // `eio_step_server_tick(mut st)`, `eio_step_client_tick(mut st)`, and
@@ -157,6 +160,8 @@ priv const EHK_MAGIC_DS: u32 = 0x3144_4F45u32
 priv const EHK_KEY_BIT_ESC: u8 = 1u8 << 0u8
 priv const EHK_KEY_BIT_YETA: u8 = 1u8 << 1u8
 priv const EHK_KEY_BIT_LMB: u8 = 1u8 << 2u8
+priv const EHK_LIVE_HANDLE_CFG_KEY: str = "enderio.__live_state_handle"
+priv const EHK_LIVE_BOX_TAG: u64 = 0x4549_4F4C_4956_3031u64
 
 /// Returns the deterministic `marrow.channel_hash` for `EIO_CHANNEL_S2C` (`"enderio:s2c"`).
 pub fn eio_s2c_channel_hash() -> u64 {
@@ -667,8 +672,83 @@ pub fn EioLiveState.apply_darksteel_movement(
     )
 }
 
-/// Persists `live.state` as a compressed `WorldSaveEnvelope` via `marrow.Save.save_blob`.
-pub fn EioLiveState.save_world_state(mut live: EioLiveState) -> bool needs { marrow.Save } {
+/// Read-only scalar snapshot of the cached `EioLiveState` shared box.
+@derive(Copy, Eq)
+pub struct EioLiveSnapshot {
+    /// `true` when a live state box is currently anchored for this host context.
+    pub present: bool
+    /// `true` when the cached state represents a loaded or active world.
+    pub has_world: bool
+    /// `true` when the cached world state has unsaved changes since the last `MTLV` flush.
+    pub dirty: bool
+    /// Monotonic reload/replacement generation counter for this box instance.
+    pub generation: u64
+    /// Current `live.state.tick` counter.
+    pub world_tick: u64
+    /// Number of alive conduit bundles in `live.state.conduits`.
+    pub alive_bundles: u32
+    /// Cached Yeta Wrench conduit-layer mask (`0..=255`).
+    pub yeta_mask: u8
+}
+
+priv struct EhkLiveBox {
+    /// Static type-integrity tag (`EHK_LIVE_BOX_TAG`).
+    pub tag: u64
+    /// Monotonic generation counter incremented on each reload or replacement.
+    pub generation: u64
+    /// Authoritative in-memory Ender IO runtime state.
+    pub live: EioLiveState
+    /// `true` once a world has been loaded, saved, or mutated into `live`.
+    pub has_world: bool
+    /// `true` after this box has checked `marrow.Save` for an initial persisted blob.
+    pub world_checked: bool
+    /// `true` when `live.host`'s active screen matches `EIO_SAVE_KEY_ACTIVE_SESSION`.
+    pub sess_synced: bool
+    /// Cached previous-tick key/mouse edge bitmask (`EHK_KEY_BIT_*`).
+    pub prev_keys: u8
+    /// Cached Yeta Wrench conduit-layer display mask (`0..=255`).
+    pub yeta_mask: u8
+    /// `true` after `prev_keys` and `yeta_mask` have been initialized from `marrow.Save`.
+    pub input_loaded: bool
+}
+
+priv enum EhkLiveClaim {
+    Ready { handle: u64, persisted: bool, slot: EhkLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn ehk_empty_snapshot() -> EioLiveSnapshot {
+    EioLiveSnapshot {
+        present: false
+        has_world: false
+        dirty: false
+        generation: 0u64
+        world_tick: 0u64
+        alive_bundles: 0u32
+        yeta_mask: YETA_MASK_ALL
+    }
+}
+
+priv fn ehk_fresh_box(gen: u64) -> EhkLiveBox {
+    EhkLiveBox {
+        tag: EHK_LIVE_BOX_TAG
+        generation: gen
+        live: EioLiveState.new()
+        has_world: false
+        world_checked: false
+        sess_synced: false
+        prev_keys: 0u8
+        yeta_mask: YETA_MASK_ALL
+        input_loaded: false
+    }
+}
+
+priv fn ehk_next_gen(cur: u64) -> u64 {
+    if cur == 0xFFFF_FFFF_FFFF_FFFFu64 { 1u64 } else { cur + 1u64 }
+}
+
+priv fn ehk_save_world_blob(mut live: EioLiveState) -> bool needs { marrow.Save } {
     let blob: Vec<u8> = match try { encode_eio_world_save(live.state, true)? } {
         .Ok(b) => move b,
         .Err(_) => return false,
@@ -684,9 +764,7 @@ pub fn EioLiveState.save_world_state(mut live: EioLiveState) -> bool needs { mar
     ok
 }
 
-/// Loads `live.state` from `marrow.Save.load_blob`, rebuilding spatial indices and clearing
-/// stale open screen sessions on success.
-pub fn EioLiveState.load_world_state(mut live: EioLiveState) -> bool needs { marrow.Save } {
+priv fn ehk_load_world_blob(mut live: EioLiveState) -> bool needs { marrow.Save } {
     let key: u64 = save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
     let buf: Vec<u8> = Vec.filled<u8>(EHK_INITIAL_LOAD_BUF_BYTES, 0u8)
     let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
@@ -718,6 +796,55 @@ pub fn EioLiveState.load_world_state(mut live: EioLiveState) -> bool needs { mar
     }
 }
 
+/// Persists `live.state` as a compressed `WorldSaveEnvelope` via `marrow.Save.save_blob` and
+/// invalidates any cached live box so subsequent 0-argument hooks reload the new snapshot.
+pub fn EioLiveState.save_world_state(mut live: EioLiveState) -> bool needs { marrow.Save } {
+    let ok: bool = ehk_save_world_blob(mut live)
+    if ok {
+        reset_eio_live_state()
+    }
+    ok
+}
+
+/// Loads `live.state` from `marrow.Save.load_blob`, rebuilding spatial indices and clearing
+/// stale open screen sessions on success.
+pub fn EioLiveState.load_world_state(mut live: EioLiveState) -> bool needs { marrow.Save } {
+    ehk_load_world_blob(mut live)
+}
+
+/// Drops any active module-scoped `EioLiveState` shared box and clears its stored handle
+/// without erasing persisted `MTLV` world save blobs. Safe to call when already reset.
+pub fn reset_eio_live_state() needs { marrow.Save } {
+    let h: u64 = ehk_load_handle()
+    if h != 0u64 {
+        let _: bool = std.hot.try_box_drop<EhkLiveBox>(h)
+        marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "")
+    }
+}
+
+/// Returns a read-only `EioLiveSnapshot` of the active cached `EioLiveState`, or an empty
+/// snapshot (`present == false`) when uninitialized or currently claimed elsewhere.
+pub fn eio_live_state_snapshot() -> EioLiveSnapshot needs { marrow.Save } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            let snap: EioLiveSnapshot = EioLiveSnapshot {
+                present: true
+                has_world: box_val.has_world
+                dirty: box_val.live.dirty
+                generation: box_val.generation
+                world_tick: box_val.live.state.tick
+                alive_bundles: box_val.live.state.conduits.alive_bundles
+                yeta_mask: box_val.yeta_mask
+            }
+            ehk_release_live_box(handle, persisted, move box_val)
+            snap
+        }
+        .Busy => ehk_empty_snapshot(),
+        .Missing => ehk_empty_snapshot(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Private `marrow.Save` Mailbox & State Persistence Helpers (`ehk_`-prefixed)
 // ---------------------------------------------------------------------------
@@ -736,12 +863,140 @@ priv fn ehk_clear_blob(key: u64) needs { marrow.Save } {
     let _: bool = marrow.Save.save_blob(key, zero)
 }
 
-priv fn ehk_load_or_new_live() -> EioLiveState needs { marrow.Save } {
-    let live: EioLiveState = EioLiveState.new()
-    if ehk_world_blob_exists() {
-        let _: bool = EioLiveState.load_world_state(mut live)
+priv fn ehk_load_handle() -> u64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "")
+    if raw.len() == 0u64 || raw.len() > 16u64 {
+        return 0u64
     }
-    live
+    try {
+        std.num.parse_u64_radix(raw, 16u8)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn ehk_try_claim_existing() -> EhkLiveClaim needs { marrow.Save } {
+    let h: u64 = ehk_load_handle()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == EHK_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, slot: move value }
+            } else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<EhkLiveBox>(h)
+                marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "")
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "")
+            .Missing
+        }
+    }
+}
+
+priv fn ehk_acquire_live_box() -> EhkLiveClaim needs { marrow.Save } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => return .Ready { handle, persisted, slot: move slot },
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<EhkLiveBox>(ehk_fresh_box(1u64)) {
+        .Ok(val) => val,
+        .Err(err_box) => return .Ready { handle: 0u64, persisted: false, slot: move err_box },
+    }
+    let hex: str = std.text.fmt_hex_u64(new_h, 16u64)
+    marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, hex)
+    if ehk_load_handle() != new_h {
+        let fallback: EhkLiveBox = std.hot.try_box_into_inner<EhkLiveBox>(new_h) ?? ehk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, slot: move fallback }
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, slot: ehk_fresh_box(1u64) },
+    }
+}
+
+priv fn ehk_release_live_box(handle: u64, persisted: bool, move slot: EhkLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(handle, move slot)
+    }
+}
+
+priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u64 needs { marrow.Save } {
+    let h: u64 = ehk_load_handle()
+    if h != 0u64 {
+        match std.hot.try_box_claim<EhkLiveBox>(h) {
+            .Claimed { value } => {
+                let valid: bool = value.tag == EHK_LIVE_BOX_TAG
+                let next_gen: u64 = if valid { ehk_next_gen(value.generation) } else { 1u64 }
+                let updated: EhkLiveBox = EhkLiveBox {
+                    tag: EHK_LIVE_BOX_TAG
+                    generation: next_gen
+                    live: move next_live
+                    has_world: has_world
+                    world_checked: true
+                    sess_synced: false
+                    prev_keys: if valid { value.prev_keys } else { 0u8 }
+                    yeta_mask: if valid { value.yeta_mask } else { YETA_MASK_ALL }
+                    input_loaded: if valid { value.input_loaded } else { false }
+                }
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h, move updated)
+                return next_gen
+            }
+            .Busy => return 0u64,
+            .Invalid => {},
+        }
+    }
+    let fresh: EhkLiveBox = EhkLiveBox {
+        tag: EHK_LIVE_BOX_TAG
+        generation: 1u64
+        live: move next_live
+        has_world: has_world
+        world_checked: true
+        sess_synced: false
+        prev_keys: 0u8
+        yeta_mask: YETA_MASK_ALL
+        input_loaded: false
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<EhkLiveBox>(move fresh) {
+        .Ok(val) => val,
+        .Err(_) => return 0u64,
+    }
+    let hex: str = std.text.fmt_hex_u64(new_h, 16u64)
+    marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, hex)
+    if ehk_load_handle() != new_h {
+        let _: Option<EhkLiveBox> = std.hot.try_box_into_inner<EhkLiveBox>(new_h)
+        return 0u64
+    }
+    1u64
+}
+
+priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) needs { marrow.Save } {
+    if box_val.has_world || box_val.world_checked {
+        return
+    }
+    box_val.world_checked = true
+    if ehk_world_blob_exists() && ehk_load_world_blob(mut box_val.live) {
+        box_val.has_world = true
+        box_val.sess_synced = false
+    }
+}
+
+priv fn ehk_ensure_input_loaded(mut box_val: EhkLiveBox) needs { marrow.Save } {
+    if box_val.input_loaded {
+        return
+    }
+    let (pk, ym): (u8, u8) = ehk_read_client_input()
+    box_val.prev_keys = pk
+    box_val.yeta_mask = ym
+    box_val.input_loaded = true
 }
 
 priv fn ehk_parse_u32_dec(s: str) -> Option<u32> {
@@ -918,16 +1173,22 @@ priv fn ehk_handle_chunk_event(expected_op: u32, loaded: bool) -> bool needs { m
     }
     ehk_clear_blob(EIO_SAVE_KEY_CHUNK_EVENT)
     let _host_loaded: bool = marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz)
-    if !ehk_world_blob_exists() {
-        return false
+    match ehk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return false
+            }
+            EioLiveState.set_chunk_loaded(mut box_val.live, ev.dim, ev.cx, ev.cz, loaded)
+            box_val.live.dirty = true
+            marrow.Save.mark_dirty()
+            true
+        }
     }
-    let live: EioLiveState = EioLiveState.new()
-    if !EioLiveState.load_world_state(mut live) {
-        return false
-    }
-    EioLiveState.set_chunk_loaded(mut live, ev.dim, ev.cx, ev.cz, loaded)
-    let _: bool = EioLiveState.save_world_state(mut live)
-    true
 }
 
 // ---------------------------------------------------------------------------
@@ -936,7 +1197,8 @@ priv fn ehk_handle_chunk_event(expected_op: u32, loaded: bool) -> bool needs { m
 
 /// Canonical 0-argument entrypoint for `HOOK_INIT`.
 /// Initializes default Ender IO config keys, reads `marrow.DataV2.recipe_count()`,
-/// and restores `EIO_SAVE_KEY_CLIENT_INPUT` without overwriting existing saved state.
+/// anchors the cached `EioLiveState` shared box, and restores `EIO_SAVE_KEY_CLIENT_INPUT`
+/// without overwriting existing saved state.
 pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
     let recipes: u32 = marrow.DataV2.recipe_count()
     let dark_cfg: str = marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "")
@@ -950,127 +1212,197 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
     let (prev_keys, yeta_mask): (u8, u8) = ehk_read_client_input()
     ehk_write_client_input(prev_keys, yeta_mask)
     marrow.Save.cfg_set(EIO_CFG_YETA_MASK, "${yeta_mask}")
+    match ehk_acquire_live_box() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            box_val.prev_keys = prev_keys
+            box_val.yeta_mask = yeta_mask
+            box_val.input_loaded = true
+            ehk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => {}
+        .Missing => {}
+    }
     marrow.Core.log(marrow.LogLevel.Info, "enderio: SDK v2 init (26 screens, ${recipes} compiled recipes)")
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_SHUTDOWN`.
-/// Clears the ephemeral active screen session and marks the persisted world save dirty
-/// when a world blob is present so the host flushes live state cleanly.
+/// Clears the ephemeral active screen session, flushes dirty cached `EioLiveState` and client
+/// input state to `marrow.Save`, and drops the cached shared box cleanly.
 pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     ehk_clear_active_session()
-    if ehk_world_blob_exists() {
+    let had_world: bool = false
+    let h: u64 = ehk_load_handle()
+    if h != 0u64 {
+        match std.hot.try_box_claim<EhkLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: EhkLiveBox = move value
+                if box_val.tag == EHK_LIVE_BOX_TAG {
+                    if box_val.input_loaded {
+                        ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
+                    }
+                    if box_val.live.dirty {
+                        let _: bool = ehk_save_world_blob(mut box_val.live)
+                        had_world = true
+                    } else if box_val.has_world {
+                        had_world = true
+                    }
+                }
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h, move box_val)
+                reset_eio_live_state()
+            }
+            .Busy => {}
+            .Invalid => {
+                marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "")
+            }
+        }
+    }
+    if had_world || ehk_world_blob_exists() {
         marrow.Save.mark_dirty()
     }
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_CLIENT_TICK`.
 /// Edge-detects `KEY_ESCAPE` (closing any open screen) and `YETA_TOGGLE_KEY` (cycling
-/// the persisted Yeta Wrench display mask via `eio_step_yeta_mask`, reversed by `Shift`).
+/// the Yeta Wrench display mask via `eio_step_yeta_mask`, reversed by `Shift`) using
+/// the RAM-cached client input state inside the shared box.
 /// Returns `true` when client state changed or `YETA_TOGGLE_KEY` was pressed.
 pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let (prev_keys, yeta_mask): (u8, u8) = ehk_read_client_input()
-    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-    let yeta_down: bool = marrow.Input.key_down(YETA_TOGGLE_KEY)
-    let esc_rose: bool = esc_down && (prev_keys & EHK_KEY_BIT_ESC) == 0u8
-    let yeta_rose: bool = yeta_down && (prev_keys & EHK_KEY_BIT_YETA) == 0u8
+    match ehk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_input_loaded(mut box_val)
+            let prev_keys: u8 = box_val.prev_keys
+            let yeta_mask: u8 = box_val.yeta_mask
+            let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+            let yeta_down: bool = marrow.Input.key_down(YETA_TOGGLE_KEY)
+            let esc_rose: bool = esc_down && (prev_keys & EHK_KEY_BIT_ESC) == 0u8
+            let yeta_rose: bool = yeta_down && (prev_keys & EHK_KEY_BIT_YETA) == 0u8
 
-    let next_keys: u8 = prev_keys & EHK_KEY_BIT_LMB
-    if esc_down {
-        next_keys = next_keys | EHK_KEY_BIT_ESC
-    }
-    if yeta_down {
-        next_keys = next_keys | EHK_KEY_BIT_YETA
-    }
+            let next_keys: u8 = prev_keys & EHK_KEY_BIT_LMB
+            if esc_down {
+                next_keys = next_keys | EHK_KEY_BIT_ESC
+            }
+            if yeta_down {
+                next_keys = next_keys | EHK_KEY_BIT_YETA
+            }
 
-    let active_cfg: str = marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "0")
-    let screen_open: bool = ehk_read_active_session().is_some()
-        || (active_cfg != "0" && active_cfg.len() > 0u64)
-    let changed: bool = false
-    if screen_open && esc_rose {
-        ehk_clear_active_session()
-        changed = true
-    } else if !screen_open && yeta_rose {
-        let reverse: bool = (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
-        yeta_mask = eio_step_yeta_mask(yeta_mask, reverse)
-        marrow.Save.cfg_set(EIO_CFG_YETA_MASK, "${yeta_mask}")
-        changed = true
+            let active_cfg: str = marrow.Save.cfg_get(EIO_CFG_ACTIVE_SCREEN, "0")
+            let screen_open: bool = ehk_read_active_session().is_some()
+                || (active_cfg != "0" && active_cfg.len() > 0u64)
+            let changed: bool = false
+            if screen_open && esc_rose {
+                ehk_clear_active_session()
+                box_val.sess_synced = false
+                changed = true
+            } else if !screen_open && yeta_rose {
+                let reverse: bool = (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
+                yeta_mask = eio_step_yeta_mask(yeta_mask, reverse)
+                marrow.Save.cfg_set(EIO_CFG_YETA_MASK, "${yeta_mask}")
+                changed = true
+            }
+            box_val.prev_keys = next_keys
+            box_val.yeta_mask = yeta_mask
+            changed || yeta_down
+        }
     }
-    ehk_write_client_input(next_keys, yeta_mask)
-    changed || yeta_down
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_SERVER_TICK`.
-/// Loads the persisted `EioLiveState` when present, advances it one deterministic tick via
-/// `EioLiveState.tick_server` (`eio_step_server_tick`), and saves it back.
-/// Returns `live.state.tick` (or `marrow.Core.tick()` when no world blob exists yet).
+/// Advances the RAM-cached `EioLiveState` one deterministic tick via
+/// `EioLiveState.tick_server` (`eio_step_server_tick`) without serializing `MTLV`.
+/// Returns `live.state.tick` (or `marrow.Core.tick()` when no world state exists yet).
 pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
     let host_tick: u64 = marrow.Core.tick()
-    if !ehk_world_blob_exists() {
-        return host_tick
+    match ehk_acquire_live_box() {
+        .Busy => host_tick,
+        .Missing => host_tick,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return host_tick
+            }
+            EioLiveState.tick_server(mut box_val.live)
+            box_val.live.state.tick
+        }
     }
-    let live: EioLiveState = EioLiveState.new()
-    if !EioLiveState.load_world_state(mut live) {
-        return host_tick
-    }
-    EioLiveState.tick_server(mut live)
-    let next_tick: u64 = live.state.tick
-    let _: bool = EioLiveState.save_world_state(mut live)
-    next_tick
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_HUD_2D`.
-/// Reads the viewport size from `marrow.UiV2`, restores the active screen session from
-/// `EIO_SAVE_KEY_ACTIVE_SESSION` when open, renders it through `EioLiveState.render_hud`,
-/// and persists updated state back to `marrow.Save`. Returns the `(width, height)` viewport.
+/// Reads the viewport size from `marrow.UiV2`, synchronizes the active screen session from
+/// `EIO_SAVE_KEY_ACTIVE_SESSION` when open, and renders it through `EioLiveState.render_hud`
+/// using the RAM-cached `EioLiveState`. Returns the `(width, height)` viewport.
 pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let (vp_w, vp_h): (f32, f32) = marrow.UiV2.viewport()
     let .Some(sess) = ehk_read_active_session() else {
         return (vp_w, vp_h)
     }
-    let live: EioLiveState = ehk_load_or_new_live()
-    live.state.dark = marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "0") == "1"
-    if !eio_live_open_screen(
-        mut live.host,
-        mut live.state,
-        sess.player_id,
-        sess.screen_id,
-        sess.dim,
-        sess.x,
-        sess.y,
-        sess.z,
-    ) {
-        ehk_clear_active_session()
-        return (vp_w, vp_h)
-    }
+    match ehk_acquire_live_box() {
+        .Busy => (vp_w, vp_h),
+        .Missing => (vp_w, vp_h),
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            ehk_ensure_input_loaded(mut box_val)
+            box_val.live.state.dark = marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "0") == "1"
+            let need_open: bool = !box_val.sess_synced
+                || eio_live_active_screen_id(box_val.live.host) != .Some(sess.screen_id)
+            if need_open {
+                if !eio_live_open_screen(
+                    mut box_val.live.host,
+                    mut box_val.live.state,
+                    sess.player_id,
+                    sess.screen_id,
+                    sess.dim,
+                    sess.x,
+                    sess.y,
+                    sess.z,
+                ) {
+                    ehk_clear_active_session()
+                    box_val.sess_synced = false
+                    return (vp_w, vp_h)
+                }
+                box_val.sess_synced = true
+            }
 
-    let (prev_keys, yeta_mask): (u8, u8) = ehk_read_client_input()
-    let lmb_down: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
-    let lmb_clicked: bool = lmb_down && (prev_keys & EHK_KEY_BIT_LMB) == 0u8
-    let next_keys: u8 = if lmb_down {
-        prev_keys | EHK_KEY_BIT_LMB
-    } else {
-        prev_keys & (EHK_KEY_BIT_ESC | EHK_KEY_BIT_YETA)
-    }
-    ehk_write_client_input(next_keys, yeta_mask)
+            let prev_keys: u8 = box_val.prev_keys
+            let lmb_down: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
+            let lmb_clicked: bool = lmb_down && (prev_keys & EHK_KEY_BIT_LMB) == 0u8
+            let next_keys: u8 = if lmb_down {
+                prev_keys | EHK_KEY_BIT_LMB
+            } else {
+                prev_keys & (EHK_KEY_BIT_ESC | EHK_KEY_BIT_YETA)
+            }
+            box_val.prev_keys = next_keys
 
-    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
-    let scroll: f32 = marrow.Input.scroll_delta()
-    let iw: i32 = if vp_w > 0.0f32 && std.f32.is_finite(vp_w) { vp_w.to_i32() } else { 0i32 }
-    let ih: i32 = if vp_h > 0.0f32 && std.f32.is_finite(vp_h) { vp_h.to_i32() } else { 0i32 }
-    let ctx: ui.UiContext = ui.UiContext.new()
-    ui.begin_frame(mut ctx, iw, ih, 1.0f32, mx, my, lmb_down, lmb_clicked, scroll)
-    let rendered: bool = EioLiveState.render_hud(mut live, mut ctx, iw, ih)
-    ui.assemble_layers(mut ctx)
-    if rendered {
-        if live.host.last_ext_event.close_requested {
-            ehk_clear_active_session()
+            let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+            let scroll: f32 = marrow.Input.scroll_delta()
+            let iw: i32 = if vp_w > 0.0f32 && std.f32.is_finite(vp_w) { vp_w.to_i32() } else { 0i32 }
+            let ih: i32 = if vp_h > 0.0f32 && std.f32.is_finite(vp_h) { vp_h.to_i32() } else { 0i32 }
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut ctx, iw, ih, 1.0f32, mx, my, lmb_down, lmb_clicked, scroll)
+            let rendered: bool = EioLiveState.render_hud(mut box_val.live, mut ctx, iw, ih)
+            ui.assemble_layers(mut ctx)
+            if rendered {
+                if box_val.live.host.last_ext_event.close_requested {
+                    ehk_clear_active_session()
+                    box_val.sess_synced = false
+                }
+                box_val.live.dirty = true
+                marrow.Save.mark_dirty()
+            }
+            (vp_w, vp_h)
         }
-        let _: bool = EioLiveState.save_world_state(mut live)
     }
-    (vp_w, vp_h)
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_PLAYER_LEAVE`.
@@ -1093,6 +1425,16 @@ pub fn on_player_leave() -> bool needs { marrow.Core, marrow.Save } {
     }
     if sess.player_id == ev.player_id || ev.player_id == 0u64 {
         ehk_clear_active_session()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EhkLiveBox = move slot
+                let _: bool = EioLiveState.evict_player(mut box_val.live, sess.player_id)
+                box_val.sess_synced = false
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            .Busy => {}
+            .Missing => {}
+        }
         return true
     }
     false
@@ -1100,8 +1442,8 @@ pub fn on_player_leave() -> bool needs { marrow.Core, marrow.Save } {
 
 /// Canonical 0-argument entrypoint for `HOOK_NET_C2S`.
 /// Drains queued packets on `EIO_CHANNEL_C2S`, validates and applies each via
-/// `decode_eio_c2s` and `apply_eio_c2s`, updates the persisted screen revision,
-/// and saves modified world state back to `marrow.Save`.
+/// `decode_eio_c2s` and `apply_eio_c2s` against the RAM-cached `EioLiveState`, and updates
+/// the persisted screen revision.
 pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.Net, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let ch: u64 = eio_c2s_channel_hash()
@@ -1109,53 +1451,59 @@ pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.Net, marrow.Save } {
     let .Some((first_sender, first_len)) = marrow.Net.recv(ch, mut buf) else {
         return 0u32
     }
-    if !ehk_world_blob_exists() {
-        return 0u32
-    }
-    let live: EioLiveState = EioLiveState.new()
-    if !EioLiveState.load_world_state(mut live) {
-        return 0u32
-    }
-    let accepted: u32 = 0u32
-    let any_changed: bool = false
-    let cur_sender: u32 = first_sender
-    let cur_len: u32 = first_len
-    loop {
-        if cur_len > 0u32 && cur_len.to_u64() <= EIO_C2S_MAX_BYTES {
-            let dec: Result<EioC2sPacket, EioNetError> = try decode_eio_c2s(buf[0u64..cur_len.to_u64()])
-            if dec is .Ok(pkt) {
-                let (sender_ctx, rev): (EioSenderContext, u32) = ehk_read_sender_ctx(cur_sender, 1u32)
-                let app: Result<EioC2sOutcome, EioNetError> = try apply_eio_c2s(
-                    mut live.state,
-                    pkt,
-                    sender_ctx,
-                    mut rev,
-                )
-                if app is .Ok(outcome) {
-                    accepted += 1u32
-                    if outcome.changed {
-                        any_changed = true
-                    }
-                    if ehk_read_active_session() is .Some(sess) {
-                        let updated: EioActiveSessionRecord = sess
-                        updated.screen_rev = outcome.new_screen_rev
-                        ehk_write_active_session(updated)
+    match ehk_acquire_live_box() {
+        .Busy => 0u32,
+        .Missing => 0u32,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return 0u32
+            }
+            let accepted: u32 = 0u32
+            let any_changed: bool = false
+            let cur_sender: u32 = first_sender
+            let cur_len: u32 = first_len
+            loop {
+                if cur_len > 0u32 && cur_len.to_u64() <= EIO_C2S_MAX_BYTES {
+                    let dec: Result<EioC2sPacket, EioNetError> = try decode_eio_c2s(buf[0u64..cur_len.to_u64()])
+                    if dec is .Ok(pkt) {
+                        let (sender_ctx, rev): (EioSenderContext, u32) = ehk_read_sender_ctx(cur_sender, 1u32)
+                        let app: Result<EioC2sOutcome, EioNetError> = try apply_eio_c2s(
+                            mut box_val.live.state,
+                            pkt,
+                            sender_ctx,
+                            mut rev,
+                        )
+                        if app is .Ok(outcome) {
+                            accepted += 1u32
+                            if outcome.changed {
+                                any_changed = true
+                            }
+                            if ehk_read_active_session() is .Some(sess) {
+                                let updated: EioActiveSessionRecord = sess
+                                updated.screen_rev = outcome.new_screen_rev
+                                ehk_write_active_session(updated)
+                            }
+                        }
                     }
                 }
+                match marrow.Net.recv(ch, mut buf) {
+                    .Some((next_sender, next_len)) => {
+                        cur_sender = next_sender
+                        cur_len = next_len
+                    },
+                    .None => break,
+                }
             }
-        }
-        match marrow.Net.recv(ch, mut buf) {
-            .Some((next_sender, next_len)) => {
-                cur_sender = next_sender
-                cur_len = next_len
-            },
-            .None => break,
+            if any_changed {
+                box_val.live.dirty = true
+                marrow.Save.mark_dirty()
+            }
+            accepted
         }
     }
-    if any_changed {
-        let _: bool = EioLiveState.save_world_state(mut live)
-    }
-    accepted
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_NET_S2C`.
@@ -1196,243 +1544,306 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_PLACE`.
 /// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_PLACE`), delegates to
-/// `EioLiveState.place_block`, and persists updated state to `marrow.Save`.
+/// `EioLiveState.place_block` on the RAM-cached state, and marks the save dirty.
 pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_PLACE) else {
         return false
     }
     ehk_clear_blob(EIO_SAVE_KEY_BLOCK_EVENT)
-    let live: EioLiveState = ehk_load_or_new_live()
-    let ok: bool = EioLiveState.place_block(mut live, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
-    if !ok && eio_conduit_from_item_hash(ev.block_hash).is_some() {
-        let cout: EioInteractOutcome = eio_place_conduit_at(mut live.state, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
-        if cout.dirty_bundle || cout.handled {
-            live.dirty = true
-            ok = true
+    match ehk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            let ok: bool = EioLiveState.place_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+            if !ok && eio_conduit_from_item_hash(ev.block_hash).is_some() {
+                let cout: EioInteractOutcome = eio_place_conduit_at(mut box_val.live.state, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+                if cout.dirty_bundle || cout.handled {
+                    box_val.live.dirty = true
+                    ok = true
+                }
+            }
+            if ok {
+                box_val.has_world = true
+                box_val.live.dirty = true
+                marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
+                marrow.Save.mark_dirty()
+            }
+            ok
         }
     }
-    if ok {
-        marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
-        let _: bool = EioLiveState.save_world_state(mut live)
-    }
-    ok
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_BREAK`.
 /// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_BREAK`), delegates to
-/// `EioLiveState.break_block`, spawns lossless drops via `marrow.WorldWrite.drop_item`,
-/// clears any evicted active screen session, and persists updated state.
+/// `EioLiveState.break_block` on the RAM-cached state, spawns lossless drops via
+/// `marrow.WorldWrite.drop_item`, and clears any evicted active screen session.
 pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_BREAK) else {
         return false
     }
     ehk_clear_blob(EIO_SAVE_KEY_BLOCK_EVENT)
-    if !ehk_world_blob_exists() {
-        return false
-    }
-    let live: EioLiveState = EioLiveState.new()
-    if !EioLiveState.load_world_state(mut live) {
-        return false
-    }
-    let (drops, evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut live, ev.dim, ev.x, ev.y, ev.z)
-    let pos: marrow.Vec3d = marrow.Vec3d {
-        x: ev.x.to_f64() + 0.5f64,
-        y: ev.y.to_f64() + 0.5f64,
-        z: ev.z.to_f64() + 0.5f64,
-    }
-    let di: u64 = 0u64
-    while di < drops.len() {
-        let (kbits, cnt): (u64, i32) = drops[di]
-        if kbits != 0u64 && cnt > 0i32 {
-            let stack: resource.ResourceStack = resource.ResourceStack {
-                key: resource.key_from_bits(kbits),
-                amount: cnt.to_i64(),
+    match ehk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return false
             }
-            let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, stack)
+            let (drops, evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
+            let pos: marrow.Vec3d = marrow.Vec3d {
+                x: ev.x.to_f64() + 0.5f64,
+                y: ev.y.to_f64() + 0.5f64,
+                z: ev.z.to_f64() + 0.5f64,
+            }
+            let di: u64 = 0u64
+            while di < drops.len() {
+                let (kbits, cnt): (u64, i32) = drops[di]
+                if kbits != 0u64 && cnt > 0i32 {
+                    let stack: resource.ResourceStack = resource.ResourceStack {
+                        key: resource.key_from_bits(kbits),
+                        amount: cnt.to_i64(),
+                    }
+                    let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, stack)
+                }
+                di += 1u64
+            }
+            if ehk_read_active_session() is .Some(sess) {
+                if sess.dim == ev.dim && sess.x == ev.x && sess.y == ev.y && sess.z == ev.z {
+                    ehk_clear_active_session()
+                    box_val.sess_synced = false
+                }
+            }
+            if evicted > 0u32 {
+                ehk_clear_active_session()
+                box_val.sess_synced = false
+            }
+            let broke: bool = drops.len() > 0u64 || evicted > 0u32
+            if broke {
+                box_val.live.dirty = true
+                marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
+                marrow.Save.mark_dirty()
+            }
+            broke
         }
-        di += 1u64
     }
-    if ehk_read_active_session() is .Some(sess) {
-        if sess.dim == ev.dim && sess.x == ev.x && sess.y == ev.y && sess.z == ev.z {
-            ehk_clear_active_session()
-        }
-    }
-    if evicted > 0u32 {
-        ehk_clear_active_session()
-    }
-    let broke: bool = drops.len() > 0u64 || evicted > 0u32 || live.dirty
-    if broke {
-        marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
-        let _: bool = EioLiveState.save_world_state(mut live)
-    }
-    broke
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_INTERACT`.
 /// Consumes a staged `EioBlockEvent` (`EIO_BLOCK_OP_INTERACT`), delegates to
-/// `EioLiveState.interact_block`, emits refunds via `marrow.WorldWrite.drop_item`,
-/// notifies `marrow.WorldWrite.open_screen` and persists the active screen session when
-/// opened, and saves modified world state.
+/// `EioLiveState.interact_block` on the RAM-cached state, emits refunds via
+/// `marrow.WorldWrite.drop_item`, and notifies `marrow.WorldWrite.open_screen` when opened.
 pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let .Some(ev) = ehk_read_block_event(EIO_BLOCK_OP_INTERACT) else {
         return false
     }
     ehk_clear_blob(EIO_SAVE_KEY_BLOCK_EVENT)
-    let live: EioLiveState = ehk_load_or_new_live()
-    let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { 1u64 }
-    let (out, opened): (EioInteractOutcome, Option<u8>) = EioLiveState.interact_block(
-        mut live,
-        pid,
-        ev.player_dim,
-        ev.px,
-        ev.py,
-        ev.pz,
-        ev.dim,
-        ev.x,
-        ev.y,
-        ev.z,
-        ev.block_hash,
-        ev.held_item_hash,
-        ev.clicked_face,
-        ev.sneaking,
-    )
-    if out.drop_item_key != 0u64 && out.drop_count > 0i32 {
-        let pos: marrow.Vec3d = marrow.Vec3d {
-            x: ev.x.to_f64() + 0.5f64,
-            y: ev.y.to_f64() + 0.5f64,
-            z: ev.z.to_f64() + 0.5f64,
+    match ehk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { 1u64 }
+            let (out, opened): (EioInteractOutcome, Option<u8>) = EioLiveState.interact_block(
+                mut box_val.live,
+                pid,
+                ev.player_dim,
+                ev.px,
+                ev.py,
+                ev.pz,
+                ev.dim,
+                ev.x,
+                ev.y,
+                ev.z,
+                ev.block_hash,
+                ev.held_item_hash,
+                ev.clicked_face,
+                ev.sneaking,
+            )
+            if out.drop_item_key != 0u64 && out.drop_count > 0i32 {
+                let pos: marrow.Vec3d = marrow.Vec3d {
+                    x: ev.x.to_f64() + 0.5f64,
+                    y: ev.y.to_f64() + 0.5f64,
+                    z: ev.z.to_f64() + 0.5f64,
+                }
+                let stack: resource.ResourceStack = resource.ResourceStack {
+                    key: resource.key_from_bits(out.drop_item_key),
+                    amount: out.drop_count.to_i64(),
+                }
+                let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, stack)
+            }
+            if opened is .Some(sid) {
+                let next_rev: u32 = match ehk_read_active_session() {
+                    .Some(prev) => eio_next_screen_rev(prev.screen_rev),
+                    .None => 1u32,
+                }
+                ehk_write_active_session(EioActiveSessionRecord {
+                    player_id: pid,
+                    dim: ev.dim,
+                    x: ev.x,
+                    y: ev.y,
+                    z: ev.z,
+                    screen_rev: next_rev,
+                    screen_id: sid,
+                    active: true,
+                })
+                box_val.sess_synced = true
+                let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid.to_u16(), ev.dim, ev.x, ev.y, ev.z)
+            }
+            if out.dirty_bundle {
+                marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
+            }
+            if out.dirty_bundle || out.handled || opened.is_some() {
+                box_val.has_world = true
+                box_val.live.dirty = true
+                marrow.Save.mark_dirty()
+            }
+            out.handled || opened.is_some()
         }
-        let stack: resource.ResourceStack = resource.ResourceStack {
-            key: resource.key_from_bits(out.drop_item_key),
-            amount: out.drop_count.to_i64(),
-        }
-        let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, stack)
     }
-    if opened is .Some(sid) {
-        let next_rev: u32 = match ehk_read_active_session() {
-            .Some(prev) => eio_next_screen_rev(prev.screen_rev),
-            .None => 1u32,
-        }
-        ehk_write_active_session(EioActiveSessionRecord {
-            player_id: pid,
-            dim: ev.dim,
-            x: ev.x,
-            y: ev.y,
-            z: ev.z,
-            screen_rev: next_rev,
-            screen_id: sid,
-            active: true,
-        })
-        let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid.to_u16(), ev.dim, ev.x, ev.y, ev.z)
-    }
-    if out.dirty_bundle {
-        marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
-    }
-    if live.dirty || out.handled {
-        let _: bool = EioLiveState.save_world_state(mut live)
-    }
-    out.handled || opened.is_some()
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_CHUNK_LOAD`.
-/// Marks the staged chunk loaded inside `live.state.conduits` and saves state back.
+/// Marks the staged chunk loaded inside the cached `live.state.conduits`.
 pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     ehk_handle_chunk_event(EIO_CHUNK_OP_LOAD, true)
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_CHUNK_UNLOAD`.
-/// Marks the staged chunk unloaded inside `live.state.conduits` and saves state back.
+/// Marks the staged chunk unloaded inside the cached `live.state.conduits`.
 pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     ehk_handle_chunk_event(EIO_CHUNK_OP_UNLOAD, false)
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_LOAD`.
-/// Validates the stored `WorldSaveEnvelope` via `EioLiveState.load_world_state` and clears
-/// any stale active screen session.
+/// Reloads the stored `WorldSaveEnvelope` into the cached `EioLiveState` shared box
+/// (invalidating any stale box when absent or invalid) and clears any stale screen session.
 pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     ehk_clear_active_session()
-    let live: EioLiveState = EioLiveState.new()
-    EioLiveState.load_world_state(mut live)
+    let next_live: EioLiveState = EioLiveState.new()
+    if !ehk_load_world_blob(mut next_live) {
+        reset_eio_live_state()
+        return false
+    }
+    let _gen: u64 = ehk_replace_live_box(move next_live, true)
+    true
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_SAVE`.
-/// Marks an existing world save blob dirty, or persists an initial `EioLiveState` when
-/// no blob exists yet.
+/// Flushes the cached `EioLiveState` `MTLV` blob and client input edge state when dirty or
+/// absent, or marks an already-current world save blob dirty.
 pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    if ehk_world_blob_exists() {
-        marrow.Save.mark_dirty()
-        return true
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if box_val.input_loaded {
+                ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
+            }
+            if !box_val.live.dirty && ehk_world_blob_exists() {
+                marrow.Save.mark_dirty()
+                return true
+            }
+            let ok: bool = ehk_save_world_blob(mut box_val.live)
+            if ok {
+                box_val.has_world = true
+                box_val.world_checked = true
+                marrow.Save.mark_dirty()
+            }
+            ok
+        }
+        .Busy => false,
+        .Missing => {
+            if ehk_world_blob_exists() {
+                marrow.Save.mark_dirty()
+                return true
+            }
+            let live: EioLiveState = EioLiveState.new()
+            let ok: bool = ehk_save_world_blob(mut live)
+            if ok {
+                let _gen: u64 = ehk_replace_live_box(move live, true)
+            }
+            ok
+        }
     }
-    let live: EioLiveState = EioLiveState.new()
-    EioLiveState.save_world_state(mut live)
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
 /// Emits camera-relative `marrow.MeshInstance` records for loaded conduit bundles using
-/// `emit_conduit_bundle_instances` and submits them to `marrow.GpuV2.mesh_draw_instanced`.
-/// Returns the number of submitted instances.
+/// `emit_conduit_bundle_instances` from the RAM-cached `EioLiveState` and submits them to
+/// `marrow.GpuV2.mesh_draw_instanced`. Returns the number of submitted instances.
 pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    if !ehk_world_blob_exists() {
-        return 0u32
-    }
-    let live: EioLiveState = EioLiveState.new()
-    if !EioLiveState.load_world_state(mut live) {
-        return 0u32
-    }
-    if live.state.conduits.alive_bundles == 0u32 {
-        return 0u32
-    }
-    let cam_raw: [u8; 32] = [0u8; 32]
-    let cam: EioRenderCamera = if marrow.Save.load_blob(EIO_SAVE_KEY_RENDER_CAM, mut cam_raw)
-        >= EIO_RENDER_CAM_BYTES.to_i64()
-    {
-        match eio_decode_render_camera(cam_raw) {
-            .Some(c) => c,
-            .None => EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+    match ehk_acquire_live_box() {
+        .Busy => 0u32,
+        .Missing => 0u32,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EhkLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            ehk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world || box_val.live.state.conduits.alive_bundles == 0u32 {
+                return 0u32
+            }
+            ehk_ensure_input_loaded(mut box_val)
+            let cam_raw: [u8; 32] = [0u8; 32]
+            let cam: EioRenderCamera = if marrow.Save.load_blob(EIO_SAVE_KEY_RENDER_CAM, mut cam_raw)
+                >= EIO_RENDER_CAM_BYTES.to_i64()
+            {
+                match eio_decode_render_camera(cam_raw) {
+                    .Some(c) => c,
+                    .None => EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+                }
+            } else {
+                EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+            }
+            let yeta_mask: u8 = box_val.yeta_mask
+            let raw_buf: Vec<u8> = Vec.filled<u8>(EHK_MAX_RENDER_INSTANCES * BUNDLE_INSTANCE_BYTES, 0u8)
+            let written: u32 = emit_conduit_bundle_instances(
+                mut raw_buf.view_of_mut(),
+                box_val.live.state.conduits,
+                cam.dim,
+                cam.x,
+                cam.y,
+                cam.z,
+                yeta_mask,
+                yeta_mask != YETA_MASK_ALL,
+            )
+            if written == 0u32 {
+                return 0u32
+            }
+            let insts: Vec<marrow.MeshInstance> = Vec.with_capacity<marrow.MeshInstance>(written.to_u64())
+            let i: u32 = 0u32
+            while i < written {
+                if read_bundle_mesh_instance_le(raw_buf.view_of(), i.to_u64() * BUNDLE_INSTANCE_BYTES)
+                    is .Some(mi)
+                {
+                    insts.push(mi)
+                }
+                i += 1u32
+            }
+            if insts.len() == 0u64 {
+                return 0u32
+            }
+            let mesh_id: u32 = marrow.GpuV2.mesh_register(content.id_hash_full("enderio:block/conduit_bundle"))
+            if mesh_id == 0u32 {
+                return 0u32
+            }
+            marrow.GpuV2.mesh_draw_instanced(mesh_id, insts.view_of())
+            insts.len().to_u32()
         }
-    } else {
-        EioRenderCamera { dim: 0i32, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
     }
-    let (_, yeta_mask): (u8, u8) = ehk_read_client_input()
-    let raw_buf: Vec<u8> = Vec.filled<u8>(EHK_MAX_RENDER_INSTANCES * BUNDLE_INSTANCE_BYTES, 0u8)
-    let written: u32 = emit_conduit_bundle_instances(
-        mut raw_buf.view_of_mut(),
-        live.state.conduits,
-        cam.dim,
-        cam.x,
-        cam.y,
-        cam.z,
-        yeta_mask,
-        yeta_mask != YETA_MASK_ALL,
-    )
-    if written == 0u32 {
-        return 0u32
-    }
-    let insts: Vec<marrow.MeshInstance> = Vec.with_capacity<marrow.MeshInstance>(written.to_u64())
-    let i: u32 = 0u32
-    while i < written {
-        if read_bundle_mesh_instance_le(raw_buf.view_of(), i.to_u64() * BUNDLE_INSTANCE_BYTES)
-            is .Some(mi)
-        {
-            insts.push(mi)
-        }
-        i += 1u32
-    }
-    if insts.len() == 0u64 {
-        return 0u32
-    }
-    let mesh_id: u32 = marrow.GpuV2.mesh_register(content.id_hash_full("enderio:block/conduit_bundle"))
-    if mesh_id == 0u32 {
-        return 0u32
-    }
-    marrow.GpuV2.mesh_draw_instanced(mesh_id, insts.view_of())
-    insts.len().to_u32()
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_ITEM_ACTION`.

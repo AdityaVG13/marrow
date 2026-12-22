@@ -14,9 +14,12 @@ namespace refinedstorage
 // All 13 subscribed hooks are exposed under their canonical 0-argument `on_<hook>()`
 // names for `manifest.emit_fused_bmod_shim` and `manifest.emit_bmod_entry_shim`. Because
 // Blood 0.0.12/0.0.13 has no module-level mutable globals and `caps: []` forbids C FFI
-// static state, these entrypoints hold `RsLiveState` through `marrow.Save` rather than
-// empty stubs. Legacy stateful `RsModState` helpers live in `lib.blood` as `rs_step_*`,
-// `rs_render_hud_2d`, and `rs_handle_net_*`.
+// static state, these entrypoints cache the live `RsLiveState` inside a generation- and
+// type-tagged `std.hot` shared box anchored per host context by a 16-hex-digit handle in
+// `marrow.Save` (with read-back verification so stub hosts do not leak). Per-tick hooks
+// run in O(1) RAM without re-encoding or re-decoding `MTLV`, flushing strictly on
+// `on_world_save`, `on_world_load`, and `on_shutdown`. Legacy stateful `RsModState`
+// helpers live in `lib.blood` as `rs_step_*`, `rs_render_hud_2d`, and `rs_handle_net_*`.
 //
 // All private items use the `rhk_` / `RHK_` prefix.
 
@@ -76,6 +79,8 @@ priv const RHK_INITIAL_LOAD_BUF: u64 = 65_536u64
 priv const RHK_HANDHELD_BUF_MAX: u64 = 4_096u64
 priv const RHK_ITEM_FRAME_BUF: u64 = 1_600u64
 priv const RHK_HANDHELD_SCHEMA_VER: u16 = 1u16
+priv const RHK_LIVE_HANDLE_CFG_KEY: str = "refinedstorage.__live_state_handle"
+priv const RHK_LIVE_BOX_TAG: u64 = 0x5253_4C49_5645_3031u64
 
 /// Returns the 13 hook callback names in ascending `wire.HOOK_*` bit order for
 /// `manifest.emit_bmod_entry_shim("refinedstorage", RS_BMOD_HOOKS_MASK, RS_BMOD_CAPS_MASK, ...)`.
@@ -322,8 +327,246 @@ pub fn rs_decode_handheld_state(raw: [u8]) -> Option<RsHandheldActionState> {
     .Some(move out)
 }
 
+/// Read-only scalar snapshot of the cached `RsLiveState` shared box.
+@derive(Copy, Eq)
+pub struct RsLiveSnapshot {
+    /// `true` when a live state box is currently anchored for this host context.
+    pub present: bool
+    /// `true` when the cached state represents a loaded or active world.
+    pub has_world: bool
+    /// `true` when the cached state has unsaved changes since the last `MTLV` flush.
+    pub dirty: bool
+    /// Monotonic reload/replacement generation counter for this box instance.
+    pub generation: u64
+    /// Current `st.world.tick` counter.
+    pub world_tick: u64
+    /// Active numeric screen ID (`0` when closed).
+    pub active_screen_id: u16
+    /// Number of alive Refined Storage nodes in `st.world.nodes`.
+    pub node_count: u32
+    /// Current monotonic screen revision.
+    pub screen_rev: u32
+}
+
+priv struct RhkLiveBox {
+    /// Static type-integrity tag (`RHK_LIVE_BOX_TAG`).
+    pub tag: u64
+    /// Monotonic generation counter incremented on each reload or replacement.
+    pub generation: u64
+    /// Authoritative in-memory Refined Storage runtime state.
+    pub state: RsLiveState
+    /// `true` once a world has been loaded, saved, or mutated into `state`.
+    pub has_world: bool
+    /// `true` after this box has checked `marrow.Save` for an initial persisted blob.
+    pub world_checked: bool
+    /// `true` when `state` or `state.handheld` changed since the last `MTLV` flush.
+    pub dirty: bool
+}
+
+priv enum RhkLiveClaim {
+    Ready { handle: u64, persisted: bool, slot: RhkLiveBox },
+    Busy,
+    Missing,
+}
+
+priv fn rhk_empty_snapshot() -> RsLiveSnapshot {
+    RsLiveSnapshot {
+        present: false
+        has_world: false
+        dirty: false
+        generation: 0u64
+        world_tick: 0u64
+        active_screen_id: 0u16
+        node_count: 0u32
+        screen_rev: 0u32
+    }
+}
+
+priv fn rhk_fresh_box(gen: u64) -> RhkLiveBox {
+    RhkLiveBox {
+        tag: RHK_LIVE_BOX_TAG
+        generation: gen
+        state: RsLiveState.new()
+        has_world: false
+        world_checked: false
+        dirty: false
+    }
+}
+
+priv fn rhk_next_gen(cur: u64) -> u64 {
+    if cur == 0xFFFF_FFFF_FFFF_FFFFu64 { 1u64 } else { cur + 1u64 }
+}
+
+priv fn rhk_alive_node_count(st: RsLiveState) -> u32 {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.world.nodes.alive.len() {
+        if st.world.nodes.alive[i] {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
 priv fn rhk_world_blob_key() -> u64 {
     save.world_save_schema_hash(RS_MOD_ID)
+}
+
+priv fn rhk_world_blob_exists() -> bool needs { marrow.Save } {
+    let probe: [u8; 4] = [0u8; 4]
+    marrow.Save.load_blob(rhk_world_blob_key(), mut probe) > 0i64
+}
+
+priv fn rhk_sync_active_screen_cfg(st: RsLiveState) needs { marrow.Save } {
+    let sid: u16 = rs_active_screen_id(st)
+    marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
+}
+
+priv fn rhk_load_handle() -> u64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(RHK_LIVE_HANDLE_CFG_KEY, "")
+    if raw.len() == 0u64 || raw.len() > 16u64 {
+        return 0u64
+    }
+    try {
+        std.num.parse_u64_radix(raw, 16u8)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn rhk_try_claim_existing() -> RhkLiveClaim needs { marrow.Save } {
+    let h: u64 = rhk_load_handle()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<RhkLiveBox>(h) {
+        .Claimed { value } => {
+            if value.tag == RHK_LIVE_BOX_TAG {
+                .Ready { handle: h, persisted: true, slot: move value }
+            } else {
+                let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<RhkLiveBox>(h)
+                marrow.Save.cfg_set(RHK_LIVE_HANDLE_CFG_KEY, "")
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Save.cfg_set(RHK_LIVE_HANDLE_CFG_KEY, "")
+            .Missing
+        }
+    }
+}
+
+priv fn rhk_acquire_live_box() -> RhkLiveClaim needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => return .Ready { handle, persisted, slot: move slot },
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<RhkLiveBox>(rhk_fresh_box(1u64)) {
+        .Ok(val) => val,
+        .Err(err_box) => return .Ready { handle: 0u64, persisted: false, slot: move err_box },
+    }
+    let hex: str = std.text.fmt_hex_u64(new_h, 16u64)
+    marrow.Save.cfg_set(RHK_LIVE_HANDLE_CFG_KEY, hex)
+    if rhk_load_handle() != new_h {
+        let fallback: RhkLiveBox = std.hot.try_box_into_inner<RhkLiveBox>(new_h) ?? rhk_fresh_box(1u64)
+        return .Ready { handle: 0u64, persisted: false, slot: move fallback }
+    }
+    match std.hot.try_box_claim<RhkLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => .Ready { handle: 0u64, persisted: false, slot: rhk_fresh_box(1u64) },
+    }
+}
+
+priv fn rhk_release_live_box(handle: u64, persisted: bool, move slot: RhkLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(handle, move slot)
+    }
+}
+
+priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirty: bool) -> u64 needs { marrow.Save } {
+    let h: u64 = rhk_load_handle()
+    if h != 0u64 {
+        match std.hot.try_box_claim<RhkLiveBox>(h) {
+            .Claimed { value } => {
+                let next_gen: u64 = if value.tag == RHK_LIVE_BOX_TAG {
+                    rhk_next_gen(value.generation)
+                } else {
+                    1u64
+                }
+                let updated: RhkLiveBox = RhkLiveBox {
+                    tag: RHK_LIVE_BOX_TAG
+                    generation: next_gen
+                    state: move next_state
+                    has_world: has_world
+                    world_checked: true
+                    dirty: dirty
+                }
+                let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(h, move updated)
+                return next_gen
+            }
+            .Busy => return 0u64,
+            .Invalid => {},
+        }
+    }
+    let fresh: RhkLiveBox = RhkLiveBox {
+        tag: RHK_LIVE_BOX_TAG
+        generation: 1u64
+        state: move next_state
+        has_world: has_world
+        world_checked: true
+        dirty: dirty
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<RhkLiveBox>(move fresh) {
+        .Ok(val) => val,
+        .Err(_) => return 0u64,
+    }
+    let hex: str = std.text.fmt_hex_u64(new_h, 16u64)
+    marrow.Save.cfg_set(RHK_LIVE_HANDLE_CFG_KEY, hex)
+    if rhk_load_handle() != new_h {
+        let _: Option<RhkLiveBox> = std.hot.try_box_into_inner<RhkLiveBox>(new_h)
+        return 0u64
+    }
+    1u64
+}
+
+/// Drops any active module-scoped `RsLiveState` shared box and clears its stored handle
+/// without erasing persisted `MTLV` world save blobs. Safe to call when already reset.
+pub fn reset_rs_live_state() needs { marrow.Save } {
+    let h: u64 = rhk_load_handle()
+    if h != 0u64 {
+        let _: bool = std.hot.try_box_drop<RhkLiveBox>(h)
+        marrow.Save.cfg_set(RHK_LIVE_HANDLE_CFG_KEY, "")
+    }
+}
+
+/// Returns a read-only `RsLiveSnapshot` of the active cached `RsLiveState`, or an empty
+/// snapshot (`present == false`) when uninitialized or currently claimed elsewhere.
+pub fn rs_live_state_snapshot() -> RsLiveSnapshot needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            let snap: RsLiveSnapshot = RsLiveSnapshot {
+                present: true
+                has_world: box_val.has_world
+                dirty: box_val.dirty
+                generation: box_val.generation
+                world_tick: box_val.state.world.tick
+                active_screen_id: rs_active_screen_id(box_val.state)
+                node_count: rhk_alive_node_count(box_val.state)
+                screen_rev: box_val.state.screen_rev
+            }
+            rhk_release_live_box(handle, persisted, move box_val)
+            snap
+        }
+        .Busy => rhk_empty_snapshot(),
+        .Missing => rhk_empty_snapshot(),
+    }
 }
 
 priv fn rhk_chunk_coord(block: i32) -> i32 {
@@ -363,30 +606,20 @@ priv fn rhk_load_handheld() -> RsHandheldActionState needs { marrow.Save } {
     rs_decode_handheld_state(buf.view_of()[0u64..got.to_u64()]) ?? rs_default_handheld_state()
 }
 
-// ---------------------------------------------------------------------------
-// Stateful SDK v2 Hook Dispatchers
-// ---------------------------------------------------------------------------
-
-/// Persists `st` via `encode_rs_live_save` into `marrow.Save` under the canonical world-save key
-/// for `refinedstorage` and updates `RS_CFG_ACTIVE_SCREEN`. Returns `true` on success.
-pub fn rs_hooks_world_save(st: RsLiveState) -> bool needs { marrow.Save } {
+priv fn rhk_save_world_blob(st: RsLiveState) -> bool needs { marrow.Save } {
     let blob: Vec<u8> = encode_rs_live_save(st)
     if blob.len() == 0u64 {
         return false
     }
     let ok: bool = marrow.Save.save_blob(rhk_world_blob_key(), blob.view_of())
     if ok {
-        let sid: u16 = rs_active_screen_id(st)
-        marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
+        rhk_sync_active_screen_cfg(st)
         rhk_save_handheld(st.handheld)
     }
     ok
 }
 
-/// Loads `st` from `marrow.Save` using `decode_rs_live_save`, resizes the read buffer when the
-/// stored blob exceeds `64 KiB` (capped at `RS_LIVE_SAVE_DEFAULT_MAX_BYTES`), restores the
-/// active screen's `ContainerSession` + `SyncSchema` binding, and returns `true` on success.
-pub fn rs_hooks_world_load(mut st: RsLiveState) -> bool needs { marrow.Save } {
+priv fn rhk_load_world_blob(mut st: RsLiveState) -> bool needs { marrow.Save } {
     let key: u64 = rhk_world_blob_key()
     let buf: Vec<u8> = Vec.filled<u8>(RHK_INITIAL_LOAD_BUF, 0u8)
     let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
@@ -418,6 +651,41 @@ pub fn rs_hooks_world_load(mut st: RsLiveState) -> bool needs { marrow.Save } {
         },
         .Err(_) => false,
     }
+}
+
+priv fn rhk_ensure_world_hydrated(mut box_val: RhkLiveBox) needs { marrow.Save } {
+    if box_val.has_world || box_val.world_checked {
+        return
+    }
+    box_val.world_checked = true
+    if rhk_world_blob_exists() && rhk_load_world_blob(mut box_val.state) {
+        box_val.has_world = true
+        box_val.dirty = false
+        return
+    }
+    box_val.state.handheld = rhk_load_handheld()
+}
+
+// ---------------------------------------------------------------------------
+// Stateful SDK v2 Hook Dispatchers
+// ---------------------------------------------------------------------------
+
+/// Persists `st` via `encode_rs_live_save` into `marrow.Save` under the canonical world-save key
+/// for `refinedstorage`, updates `RS_CFG_ACTIVE_SCREEN`, and invalidates any cached live box so
+/// subsequent 0-argument hooks reload the newly saved snapshot. Returns `true` on success.
+pub fn rs_hooks_world_save(st: RsLiveState) -> bool needs { marrow.Save } {
+    let ok: bool = rhk_save_world_blob(st)
+    if ok {
+        reset_rs_live_state()
+    }
+    ok
+}
+
+/// Loads `st` from `marrow.Save` using `decode_rs_live_save`, resizes the read buffer when the
+/// stored blob exceeds `64 KiB` (capped at `RS_LIVE_SAVE_DEFAULT_MAX_BYTES`), restores the
+/// active screen's `ContainerSession` + `SyncSchema` binding, and returns `true` on success.
+pub fn rs_hooks_world_load(mut st: RsLiveState) -> bool needs { marrow.Save } {
+    rhk_load_world_blob(mut st)
 }
 
 /// Advances `st` by one server tick, marks persistence dirty, and broadcasts a 24-byte
@@ -651,65 +919,110 @@ pub fn rs_hooks_net_s2c(mut st: RsLiveState) -> bool needs { marrow.Net } {
 /// Hook entrypoint for `HOOK_INIT` invoked by `manifest.emit_bmod_entry_shim`.
 pub fn on_init() needs { marrow.Core, marrow.Save } {
     marrow.Core.log(marrow.LogLevel.Info, "refinedstorage: SDK v2 init (20 screens)")
-    let probe: [u8; 4] = [0u8; 4]
-    let existing: i64 = marrow.Save.load_blob(rhk_world_blob_key(), mut probe)
-    if existing <= 0i64 {
-        marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "0")
+    match rhk_acquire_live_box() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            if !box_val.has_world && marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "").len() == 0u64 {
+                marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "0")
+            }
+            rhk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => {}
+        .Missing => {}
     }
 }
 
 /// Hook entrypoint for `HOOK_SHUTDOWN` invoked by `manifest.emit_bmod_entry_shim`.
+/// Flushes dirty `RsLiveState` `MTLV` state to `marrow.Save` and drops the cached shared box.
 pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
+    let h: u64 = rhk_load_handle()
+    if h != 0u64 {
+        match std.hot.try_box_claim<RhkLiveBox>(h) {
+            .Claimed { value } => {
+                let box_val: RhkLiveBox = move value
+                if box_val.tag == RHK_LIVE_BOX_TAG && box_val.dirty {
+                    let _: bool = rhk_save_world_blob(box_val.state)
+                }
+                let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(h, move box_val)
+                reset_rs_live_state()
+            }
+            .Busy => {}
+            .Invalid => {
+                marrow.Save.cfg_set(RHK_LIVE_HANDLE_CFG_KEY, "")
+            }
+        }
+    }
     marrow.Save.mark_dirty()
 }
 
+priv fn rhk_update_cached_sync(msg: RsSyncMsg) needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            box_val.state.last_sync = msg
+            rhk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => {}
+        .Missing => {}
+    }
+}
+
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_CLIENT_TICK`.
-/// Drains `RS_CHANNEL_SYNC` and caches the newest 24-byte `RsSyncMsg` under `RS_SAVE_KEY_CLIENT_SYNC`.
+/// Drains `RS_CHANNEL_SYNC`, updates the cached `RsLiveState.last_sync` when present, and caches
+/// the newest 24-byte `RsSyncMsg` under `RS_SAVE_KEY_CLIENT_SYNC`.
 pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Net, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let _mods: u8 = marrow.Input.mods_mask()
     let ch: u64 = marrow.channel_hash(RS_CHANNEL_SYNC)
     let buf: [u8; 24] = [0u8; 24]
     let latest: [u8; 24] = [0u8; 24]
-    let got_any: bool = false
+    let latest_msg: Option<RsSyncMsg> = .None
     loop {
         match marrow.Net.recv(ch, mut buf) {
             .Some((_sender, plen)) => {
-                if plen.to_u64() == RS_SYNC_MSG_BYTES && decode_sync_msg(buf).is_some() {
-                    let i: u64 = 0u64
-                    while i < RS_SYNC_MSG_BYTES {
-                        latest[i] = buf[i]
-                        i += 1u64
+                if plen.to_u64() == RS_SYNC_MSG_BYTES {
+                    if decode_sync_msg(buf) is .Some(msg) {
+                        let i: u64 = 0u64
+                        while i < RS_SYNC_MSG_BYTES {
+                            latest[i] = buf[i]
+                            i += 1u64
+                        }
+                        latest_msg = .Some(msg)
                     }
-                    got_any = true
                 }
             },
             .None => break,
         }
     }
-    if got_any {
+    if latest_msg is .Some(msg) {
+        rhk_update_cached_sync(msg)
         let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_CLIENT_SYNC, latest)
+        return true
     }
-    got_any
+    false
 }
 
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_SERVER_TICK`.
-/// Loads the persisted `RsLiveState` when present, ticks it via `rs_hooks_server_tick`, and saves
-/// it back. Returns `st.world.tick` (or `marrow.Core.tick()` when no world blob exists yet).
+/// Steps the RAM-cached `RsLiveState` via `rs_hooks_server_tick` without serializing `MTLV`.
+/// Returns `st.world.tick` (or `marrow.Core.tick()` when no world state exists yet).
 pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Net, marrow.Save } {
     let host_tick: u64 = marrow.Core.tick()
-    let probe: [u8; 4] = [0u8; 4]
-    if marrow.Save.load_blob(rhk_world_blob_key(), mut probe) <= 0i64 {
-        return host_tick
+    match rhk_acquire_live_box() {
+        .Busy => host_tick,
+        .Missing => host_tick,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return host_tick
+            }
+            let next_tick: u64 = rs_hooks_server_tick(mut box_val.state)
+            box_val.dirty = true
+            next_tick
+        }
     }
-    let st: RsLiveState = RsLiveState.new()
-    if !rs_hooks_world_load(mut st) {
-        return host_tick
-    }
-    let next_tick: u64 = rs_hooks_server_tick(mut st)
-    let _: bool = rs_hooks_world_save(st)
-    next_tick
 }
 
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_HUD_2D`.
@@ -722,59 +1035,83 @@ pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.UiV2, marrow.Input, marro
     if cfg.len() == 0u64 || cfg == "0" {
         return false
     }
-    let st: RsLiveState = RsLiveState.new()
-    if !rs_hooks_world_load(mut st) {
-        return false
+    match rhk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return false
+            }
+            let res: RsActiveSdkRenderResult = rs_hooks_hud_2d(mut box_val.state)
+            if res.changed || res.applied_clicks > 0u32 {
+                box_val.dirty = true
+                marrow.Save.mark_dirty()
+                rhk_sync_active_screen_cfg(box_val.state)
+            }
+            res.rendered
+        }
     }
-    let res: RsActiveSdkRenderResult = rs_hooks_hud_2d(mut st)
-    if res.changed || res.applied_clicks > 0u32 {
-        let _: bool = rs_hooks_world_save(st)
-    }
-    res.rendered
 }
 
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_NET_C2S`.
-/// Drains and validates queued `RS_CHANNEL_ACTION` click packets against persisted `RsLiveState`.
+/// Drains and validates queued `RS_CHANNEL_ACTION` click packets against the cached `RsLiveState`.
 pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.Net, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let st: RsLiveState = RsLiveState.new()
     let ch: u64 = marrow.channel_hash(RS_CHANNEL_ACTION)
     let buf: [u8; 40] = [0u8; 40]
     let .Some((first_sender, first_len)) = marrow.Net.recv(ch, mut buf) else {
         return 0u32
     }
-    if !rs_hooks_world_load(mut st) {
-        return 0u32
-    }
-    let accepted: u32 = 0u32
-    if first_len.to_u64() == RS_CLICK_MSG_BYTES {
-        let sid: u16 = wire.get_u32_le(buf, 0u64).to_u16()
-        let raw_slot: u32 = wire.get_u32_le(buf, 4u64)
-        let rev: u32 = wire.get_u32_le(buf, 8u64)
-        let pdim: i32 = wire.get_i32_le(buf, 12u64)
-        let px: f64 = wire.get_f64_le(buf, 16u64)
-        let py: f64 = wire.get_f64_le(buf, 24u64)
-        let pz: f64 = wire.get_f64_le(buf, 32u64)
-        if handle_rs_screen_click_from(mut st, first_sender.to_u64(), sid, rev, (raw_slot & 0xFFFFu32).to_u16(), (raw_slot & 0x8000_0000u32) != 0u32, pdim, px, py, pz) {
-            accepted += 1u32
+    match rhk_acquire_live_box() {
+        .Busy => 0u32,
+        .Missing => 0u32,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return 0u32
+            }
+            let accepted: u32 = 0u32
+            if first_len.to_u64() == RS_CLICK_MSG_BYTES {
+                let sid: u16 = wire.get_u32_le(buf, 0u64).to_u16()
+                let raw_slot: u32 = wire.get_u32_le(buf, 4u64)
+                let rev: u32 = wire.get_u32_le(buf, 8u64)
+                let pdim: i32 = wire.get_i32_le(buf, 12u64)
+                let px: f64 = wire.get_f64_le(buf, 16u64)
+                let py: f64 = wire.get_f64_le(buf, 24u64)
+                let pz: f64 = wire.get_f64_le(buf, 32u64)
+                if handle_rs_screen_click_from(mut box_val.state, first_sender.to_u64(), sid, rev, (raw_slot & 0xFFFFu32).to_u16(), (raw_slot & 0x8000_0000u32) != 0u32, pdim, px, py, pz) {
+                    accepted += 1u32
+                }
+            }
+            accepted += rs_hooks_net_c2s(mut box_val.state)
+            if accepted > 0u32 {
+                box_val.dirty = true
+                marrow.Save.mark_dirty()
+                rhk_sync_active_screen_cfg(box_val.state)
+            }
+            accepted
         }
     }
-    accepted += rs_hooks_net_c2s(mut st)
-    if accepted > 0u32 {
-        let _: bool = rs_hooks_world_save(st)
-    }
-    accepted
 }
 
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_NET_S2C`.
-/// Reads one `RsSyncMsg` from `RS_CHANNEL_SYNC` and caches it under `RS_SAVE_KEY_CLIENT_SYNC`.
+/// Reads one `RsSyncMsg` from `RS_CHANNEL_SYNC`, updates the cached `RsLiveState.last_sync`
+/// when present, and caches it under `RS_SAVE_KEY_CLIENT_SYNC`.
 pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let buf: [u8; 24] = [0u8; 24]
     match marrow.Net.recv(marrow.channel_hash(RS_CHANNEL_SYNC), mut buf) {
         .Some((_sender, plen)) => {
-            if plen.to_u64() == RS_SYNC_MSG_BYTES && decode_sync_msg(buf).is_some() {
-                return marrow.Save.save_blob(RS_SAVE_KEY_CLIENT_SYNC, buf)
+            if plen.to_u64() == RS_SYNC_MSG_BYTES {
+                if decode_sync_msg(buf) is .Some(msg) {
+                    rhk_update_cached_sync(msg)
+                    return marrow.Save.save_blob(RS_SAVE_KEY_CLIENT_SYNC, buf)
+                }
             }
             false
         },
@@ -804,13 +1141,22 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
     let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_PLACE) else {
         return false
     }
-    let st: RsLiveState = RsLiveState.new()
-    let _: bool = rs_hooks_world_load(mut st)
-    let ok: bool = rs_hooks_block_place(mut st, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
-    if ok {
-        let _: bool = rs_hooks_world_save(st)
+    match rhk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            let ok: bool = rs_hooks_block_place(mut box_val.state, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+            if ok {
+                box_val.has_world = true
+                box_val.dirty = true
+                rhk_sync_active_screen_cfg(box_val.state)
+            }
+            ok
+        }
     }
-    ok
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_BREAK`.
@@ -820,13 +1166,22 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
     let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_BREAK) else {
         return false
     }
-    let st: RsLiveState = RsLiveState.new()
-    let _: bool = rs_hooks_world_load(mut st)
-    let res: RsBlockBreakResult = rs_hooks_block_break(mut st, ev.dim, ev.x, ev.y, ev.z)
-    if res.broken {
-        let _: bool = rs_hooks_world_save(st)
+    match rhk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            let res: RsBlockBreakResult = rs_hooks_block_break(mut box_val.state, ev.dim, ev.x, ev.y, ev.z)
+            if res.broken {
+                box_val.has_world = true
+                box_val.dirty = true
+                rhk_sync_active_screen_cfg(box_val.state)
+            }
+            res.broken
+        }
     }
-    res.broken
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_BLOCK_INTERACT`.
@@ -836,55 +1191,96 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
     let .Some(ev) = rhk_read_staged_block_event(RS_BLOCK_OP_INTERACT) else {
         return false
     }
-    let st: RsLiveState = RsLiveState.new()
-    if !rs_hooks_world_load(mut st) {
-        return false
+    match rhk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world {
+                return false
+            }
+            let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { box_val.state.local_session_player_id }
+            let opened: Option<(RsActiveScreen, u32)> = rs_hooks_block_interact(
+                mut box_val.state,
+                pid,
+                ev.dim,
+                ev.x,
+                ev.y,
+                ev.z,
+                ev.player_dim,
+                ev.px,
+                ev.py,
+                ev.pz,
+            )
+            if opened.is_some() {
+                box_val.dirty = true
+                marrow.Save.mark_dirty()
+                rhk_sync_active_screen_cfg(box_val.state)
+                return true
+            }
+            false
+        }
     }
-    let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { st.local_session_player_id }
-    let opened: Option<(RsActiveScreen, u32)> = rs_hooks_block_interact(
-        mut st,
-        pid,
-        ev.dim,
-        ev.x,
-        ev.y,
-        ev.z,
-        ev.player_dim,
-        ev.px,
-        ev.py,
-        ev.pz,
-    )
-    if opened.is_some() {
-        let _: bool = rs_hooks_world_save(st)
-        return true
-    }
-    false
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_LOAD`.
-/// Validates the stored world save envelope and synchronizes `RS_CFG_ACTIVE_SCREEN`.
+/// Reloads the stored world save envelope into the cached `RsLiveState` box (invalidating any
+/// stale box when absent or invalid) and synchronizes `RS_CFG_ACTIVE_SCREEN`.
 pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let st: RsLiveState = RsLiveState.new()
-    rs_hooks_world_load(mut st)
+    let next_state: RsLiveState = RsLiveState.new()
+    if !rhk_load_world_blob(mut next_state) {
+        reset_rs_live_state()
+        return false
+    }
+    let _gen: u64 = rhk_replace_live_box(move next_state, true, false)
+    true
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_SAVE`.
-/// Persists a fresh empty `RsLiveState` when no blob exists yet, or marks the existing blob dirty.
+/// Flushes the cached `RsLiveState` `MTLV` blob (and handheld state) when dirty or absent, or
+/// marks an already-current blob dirty.
 pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
-    let probe: [u8; 4] = [0u8; 4]
-    if marrow.Save.load_blob(rhk_world_blob_key(), mut probe) > 0i64 {
-        marrow.Save.mark_dirty()
-        return true
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            if !box_val.dirty && rhk_world_blob_exists() {
+                marrow.Save.mark_dirty()
+                return true
+            }
+            let ok: bool = rhk_save_world_blob(box_val.state)
+            if ok {
+                box_val.has_world = true
+                box_val.world_checked = true
+                box_val.dirty = false
+                marrow.Save.mark_dirty()
+            }
+            ok
+        }
+        .Busy => false,
+        .Missing => {
+            if rhk_world_blob_exists() {
+                marrow.Save.mark_dirty()
+                return true
+            }
+            let empty: RsLiveState = RsLiveState.new()
+            let ok: bool = rhk_save_world_blob(empty)
+            if ok {
+                let _gen: u64 = rhk_replace_live_box(move empty, true, false)
+            }
+            ok
+        }
     }
-    let empty: RsLiveState = RsLiveState.new()
-    rs_hooks_world_save(empty)
 }
 
 /// Canonical 0-argument entrypoint for `HOOK_ITEM_ACTION`.
 /// Reads the staged `HostFrame` mailbox under `RS_SAVE_KEY_ITEM_ACTION`, dispatches through
 /// `rs_hooks_item_action` (which calls `rs_handle_hook_item_action` and handles `PortableGrid`),
-/// writes the updated mailbox result back, and persists state when handled.
+/// and writes the updated mailbox result back while keeping `RsLiveState` cached in RAM.
 /// Returns the resulting `RS_ACTION_RES_*` discriminant (`RS_ACTION_RES_PASS` when idle).
 pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
@@ -895,13 +1291,22 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldWrite, marrow.Sa
         return RS_ACTION_RES_PASS
     }
     let used: u64 = if got.to_u64() < RHK_ITEM_FRAME_BUF { got.to_u64() } else { RHK_ITEM_FRAME_BUF }
-    let st: RsLiveState = RsLiveState.new()
-    let _: bool = rs_hooks_world_load(mut st)
-    st.handheld = rhk_load_handheld()
-    let res: RsHookItemActionResult = rs_hooks_item_action(mut st, mut frame[0u64..used])
-    if res.handled {
-        let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, frame[0u64..used])
-        let _: bool = rs_hooks_world_save(st)
+    match rhk_acquire_live_box() {
+        .Busy => RS_ACTION_RES_PASS,
+        .Missing => RS_ACTION_RES_PASS,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            let res: RsHookItemActionResult = rs_hooks_item_action(mut box_val.state, mut frame[0u64..used])
+            if res.handled {
+                let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, frame[0u64..used])
+                box_val.has_world = true
+                box_val.dirty = true
+                marrow.Save.mark_dirty()
+                rhk_sync_active_screen_cfg(box_val.state)
+            }
+            res.action_res
+        }
     }
-    res.action_res
 }
