@@ -776,3 +776,196 @@ test "mrcp_v2_tamper_truncation_and_structural_rejection" {
     mrcp_t_resign(mut ublob)
     assert MrcpView.open(ublob.view_of()) is .Err(MrcpError.InvalidUtf8)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compact_mrcp_probe(raw: [u8], out_h: u64, in_h: u64) -> (u32, u32, u32, u32) {
+    let .Ok(v) = MrcpView.open_compact(raw) else {
+        return (0xFFFFu32, 0u32, 0u32, 0u32)
+    }
+    let .Ok(va) = MrcpView.open_any(raw) else {
+        return (0xFFFEu32, 0u32, 0u32, 0u32)
+    }
+    let ro: MrcpRange = MrcpView.recipes_for_output(v, raw, out_h)
+    let ri: MrcpRange = MrcpView.uses_for_input(va, raw, in_h)
+    let pw: u32 = match MrcpView.recipe_pattern(v, raw, 0u32) {
+        .Some(pat) => pat.grid_w.to_u32()
+        .None => 0u32
+    }
+    let pl: u32 = MrcpView.recipe_payload_bytes(v, raw, 0u32).len().to_u32()
+    (ro.count, ri.count, pw, pl)
+}
+
+priv fn mrcp_t_build_compact_sample(payload: [u8]) -> Vec<u8> {
+    let planks_tag: u64 = mrcp_t_hash("minecraft:planks")
+    let oak: u64 = mrcp_t_hash("minecraft:oak_planks")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let rid: u64 = mrcp_t_hash("minecraft:stick")
+    let ty: u64 = mrcp_t_hash("minecraft:crafting_shaped")
+    // Ensure sorted input keys: oak vs planks_tag.
+    let k0: u64 = if oak < planks_tag { oak } else { planks_tag }
+    let k1: u64 = if oak < planks_tag { planks_tag } else { oak }
+    let pln: u64 = payload.len()
+    let payload_off: u64 = 64u64 + 56u64 + 8u64 + 16u64 + 16u64 + 40u64 + 8u64 + 8u64 + 4u64 + 16u64 + 12u64 + 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_off + pln)
+    out.push_u32_le(MRCP_MAGIC)
+    out.push_u32_le(MRCP_VERSION)
+    out.push_u32_le(1u32) // rn
+    out.push_u32_le(1u32) // sln
+    out.push_u32_le(1u32) // an
+    out.push_u32_le(1u32) // on
+    out.push_u32_le(1u32) // shn
+    out.push_u32_le(1u32) // okn
+    out.push_u32_le(1u32) // oen
+    out.push_u32_le(2u32) // ikn
+    out.push_u32_le(2u32) // ien
+    out.push_u32_le(pln.to_u32())
+    out.push_u32_le(3u32) // flags
+    out.push_u32_le(260102u32) // mc_code
+    out.push_u32_le(64u32)
+    out.push_u32_le(payload_off.to_u32())
+    // RecipeRecord (56 B)
+    out.push_u64_le(rid)
+    out.push_u64_le(ty)
+    out.push_u32_le(0u32) // in_off
+    out.push_u32_le(0u32) // out_off
+    out.push_u32_le(0u32) // shaped_idx
+    out.push_u32_le(0u32) // duration
+    out.push_u32_le(0u32) // energy
+    out.push_u32_le(std.f32.to_bits(0.5f32)) // exp_bits
+    out.push_u32_le(0u32) // payload_off
+    out.push_u32_le(pln.to_u32()) // payload_len
+    out.push_byte(0u8) // kind: CraftingShaped
+    out.push_byte(1u8) // in_len
+    out.push_byte(1u8) // out_len
+    out.push_byte(if pln > 0u64 { 3u8 } else { 2u8 }) // flags
+    out.push_u32_le(0u32) // group_hash_lo
+    // Slot (8 B)
+    out.push_u32_le(0u32) // atom_off
+    out.push_u16_le(1u16) // atom_len
+    out.push_byte(0u8) // slot_index
+    out.push_byte(0u8) // flags
+    // Atom (16 B): tag planks
+    out.push_u64_le(planks_tag)
+    out.push_byte(1u8) // kind: Tag
+    out.push_byte(0u8) // flags
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    // Output (16 B): stick x4, 50% chance (32768)
+    out.push_u64_le(stick)
+    out.push_u32_le(4u32)
+    out.push_u16_le(32768u16)
+    out.push_byte(0u8) // kind: Item
+    out.push_byte(0u8)
+    // Shaped (40 B): 1x2 of local slot 0
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    let k: u64 = 2u64
+    while k < 9u64 {
+        out.push_u32_le(MRCP_NO_PATTERN)
+        k += 1u64
+    }
+    // Output CSR: stick -> [0]
+    out.push_u64_le(stick)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    // Input CSR: k0 -> [0], k1 -> [0]
+    out.push_u64_le(k0)
+    out.push_u64_le(k1)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    if pln > 0u64 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "mrcp_v2_compact_datapack_open_any_load_and_zero_alloc" {
+    let payload: str = "{\"type\":\"minecraft:crafting_shaped\"}"
+    let blob: Vec<u8> = mrcp_t_build_compact_sample(payload)
+    let raw: [u8] = blob.view_of()
+    let oak: u64 = mrcp_t_hash("minecraft:oak_planks")
+    let planks: u64 = mrcp_t_hash("minecraft:planks")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+
+    // Strict signed `MrcpView.open` rejects unsigned compact blobs (preserving BLAKE3 contract).
+    assert MrcpView.open(raw).is_err()
+
+    let .Ok(view) = MrcpView.open_compact(raw) else {
+        assert false
+        return
+    }
+    assert MrcpView.is_compact(view)
+    assert MrcpView.recipe_count(view) == 1u32
+    assert MrcpView.ingredient_count(view) == 1u32
+    assert MrcpView.output_count(view) == 1u32
+    assert MrcpView.pattern_count(view) == 1u32
+
+    let .Some(rec) = MrcpView.recipe_at(view, raw, 0u32) else { assert false; return }
+    assert rec.kind == RecipeKind.Shaped && rec.recipe_type == MRCP_TYPE_SHAPED
+    assert rec.experience_x1000 == 500u32 && rec.in_len == 1u16 && rec.out_len == 1u16
+    assert MrcpView.recipe_name_bytes(view, raw, 0u32).len() == 0u64
+    assert std.bytes.eq(MrcpView.recipe_payload_bytes(view, raw, 0u32), payload)
+
+    let .Some(ing) = MrcpView.ingredient_at(view, raw, 0u32) else { assert false; return }
+    assert ing.key_or_tag == planks && ing.is_tag && ing.count == 1i64
+    let .Some(out_rec) = MrcpView.output_at(view, raw, 0u32) else { assert false; return }
+    assert out_rec.key == stick && out_rec.count == 4i64 && out_rec.chance_bps == 5000u16
+
+    let .Some(pat) = MrcpView.recipe_pattern(view, raw, 0u32) else { assert false; return }
+    assert pat.grid_w == 1u8 && pat.grid_h == 2u8 && pat.allow_mirror
+    assert pat.cells[0u64] == planks && pat.cells[1u64] == planks && pat.is_tag_mask == 3u16
+    assert MrcpView.pattern_at(view, raw, 0u32) == .Some(pat)
+
+    let .Ok(csr) = MrcpView.to_csr_view(view, raw) else { assert false; return }
+    assert MrcpCsrView.recipes_for_output(csr, stick).len() == 1u64
+    assert MrcpCsrView.uses_for_input(csr, oak).len() == 1u64
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let .Ok(lv) = mrcp_load_any_into(raw, mut idx) else { assert false; return }
+    assert MrcpView.is_compact(lv) && RecipeIndex.recipe_count(idx) == 1u32
+
+    // Zero-allocation open_compact + open_any + lookup + pattern + payload.
+    let (co, ci, pw, pl) = zero_alloc_compact_mrcp_probe(raw, stick, oak)
+    assert co == 1u32 && ci == 1u32 && pw == 1u32 && pl == payload.len().to_u32()
+
+    // Empty compact blob (72 bytes: 64B header + two 4B zero CSR offsets).
+    let emp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64)
+    emp.push_u32_le(MRCP_MAGIC)
+    emp.push_u32_le(MRCP_VERSION)
+    let zi: u64 = 0u64
+    while zi < 12u64 { emp.push_u32_le(0u32); zi += 1u64 }
+    emp.push_u32_le(64u32)
+    emp.push_u32_le(72u32)
+    emp.push_u32_le(0u32)
+    emp.push_u32_le(0u32)
+    let emp_vec: Vec<u8> = std.bytes.Bytes.into_vec(move emp)
+    let .Ok(ev) = MrcpView.open_compact(emp_vec.view_of()) else { assert false; return }
+    assert MrcpView.recipe_count(ev) == 0u32
+
+    // Rejection cases: truncation, trailing byte, invalid UTF-8 payload, bad atom kind, bad pattern slot, tampered signed blob.
+    assert MrcpView.open_compact(raw[0u64..raw.len() - 1u64]) is .Err(MrcpError.Truncated)
+    let trail: Vec<u8> = blob.clone()
+    trail.push(0u8)
+    assert MrcpView.open_compact(trail.view_of()) is .Err(MrcpError.TrailingBytes)
+    let bad_utf: Vec<u8> = blob.clone()
+    bad_utf[bad_utf.len() - 1u64] = 0xFFu8
+    assert MrcpView.open_compact(bad_utf.view_of()) is .Err(MrcpError.InvalidUtf8)
+    let bad_ak: Vec<u8> = blob.clone()
+    bad_ak[64u64 + 56u64 + 8u64 + 8u64] = 4u8
+    assert MrcpView.open_compact(bad_ak.view_of()) is .Err(MrcpError.InvalidRecord)
+    let bad_ps: Vec<u8> = blob.clone()
+    mrcp_t_put_u32(mut bad_ps, 64u64 + 56u64 + 8u64 + 16u64 + 16u64 + 4u64, 9u32)
+    assert MrcpView.open_compact(bad_ps.view_of()) is .Err(MrcpError.InvalidPattern)
+    let signed: Vec<u8> = MrcpBuilder.finish(MrcpBuilder.new())
+    assert MrcpView.open_any(signed.view_of()).is_ok()
+    let tam_signed: Vec<u8> = signed.clone()
+    tam_signed[100u64] = tam_signed[100u64] ^ 0x01u8
+    assert MrcpView.open_any(tam_signed.view_of()) is .Err(MrcpError.DigestMismatch)
+}

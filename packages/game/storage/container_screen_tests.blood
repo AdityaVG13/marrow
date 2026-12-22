@@ -973,3 +973,61 @@ test "cs_zero_heap_allocs_hot_helpers" {
     let score: u64 = cst_zero_alloc_hot_helpers(s)
     assert score == 16u64 * 31u64
 }
+test "cs_audit_regressions_max_stack_cap_not_creative_drag_and_overflow" {
+    let s: ContainerSession = ContainerSession.new(7u64, 3u32, 0i32, 0i32, 0i32, 0i32)
+    let _ = ContainerSession.add_slot(mut s, .PlayerMain, 1u8, 0i16, 0i16, 0i32, 0u64)
+    let _ = ContainerSession.add_slot(mut s, .PlayerHotbar, 2u8, 18i16, 0i16, 0i32, 0u64)
+    let _ = ContainerSession.add_slot(mut s, .GhostFilter, 3u8, 36i16, 0i16, 0i32, 0u64)
+    ContainerSession.add_rule(mut s, 1u8, 2u8, 0u8, false)
+
+    // QuickMove merging into a destination with smaller max_stack (4 < 16) must not exceed dst.max_stack.
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.new(CST_ITEM_INGOT, 10i32, 16i32, 5u32))
+    assert ContainerSession.set_slot(mut s, 1u16, SlotStack.new(CST_ITEM_INGOT, 2i32, 4i32, 5u32))
+    let mass0: Vec<(u64, u32, i64)> = compute_total_mass(s)
+    let r_qm: ClickResult = apply_click(mut s, 0u32, 0i32, .QuickMove, 0i32, false, true)
+    assert r_qm.status == .Applied
+    let dst: SlotStack = ContainerSession.get_slot(s, 1u16)
+    let src: SlotStack = ContainerSession.get_slot(s, 0u16)
+    assert dst.count == 4i32 && dst.max_stack == 4i32 && dst.meta_id == 5u32
+    assert src.count == 8i32 && src.max_stack == 16i32 && src.meta_id == 5u32
+    assert mass_totals_equal(compute_total_mass(s).view_of(), mass0.view_of())
+
+    // Rejected NotCreative clicks (regular slot, GhostFilter slot, QuickCraft clone) must NOT clear active drag.
+    s.carried = SlotStack.new(CST_ITEM_STONE, 4i32, 64i32, 0u32)
+    assert ContainerSession.set_slot(mut s, 2u16, SlotStack.new(CST_ITEM_STONE, 1i32, 64i32, 0u32))
+    let _ = apply_click(mut s, 1u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _ = apply_click(mut s, 1u32, 0i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    assert s.drag_state.active
+    assert apply_click(mut s, 1u32, 0i32, .CloneCreative, 0i32, false, true).status == .NotCreative
+    assert s.drag_state.active && s.screen_rev == 1u32
+    assert apply_click(mut s, 1u32, 2i32, .CloneCreative, 0i32, false, true).status == .NotCreative
+    assert s.drag_state.active && s.screen_rev == 1u32
+    assert apply_click(mut s, 1u32, 0i32, .QuickCraft, QUICK_CRAFT_ADD_CLONE, false, true).status == .NotCreative
+    assert s.drag_state.active && s.screen_rev == 1u32
+    assert apply_click(mut s, 1u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_CLONE, false, true).status == .NotCreative
+    assert s.drag_state.active && s.screen_rev == 1u32
+
+    // Overflow safety on i32::MAX stacks and GhostFilter scroll with i32::MIN / i32::MAX.
+    let s2: ContainerSession = ContainerSession.new(8u64, 4u32, 0i32, 0i32, 0i32, 0i32)
+    let _ = ContainerSession.add_slot(mut s2, .PlayerMain, 1u8, 0i16, 0i16, 0i32, 0u64)
+    let _ = ContainerSession.add_slot(mut s2, .GhostFilter, 2u8, 18i16, 0i16, 64i32, 0u64)
+    let max_i32: i32 = 0x7FFF_FFFFi32
+    let min_i32: i32 = -2147483647i32 - 1i32
+    assert ContainerSession.set_slot(mut s2, 0u16, SlotStack.new(CST_ITEM_STONE, max_i32, max_i32, 0u32))
+    s2.carried = SlotStack.new(CST_ITEM_STONE, 10i32, max_i32, 0u32)
+    let m2: Vec<(u64, u32, i64)> = compute_total_mass(s2)
+    assert apply_click(mut s2, 0u32, 0i32, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert mass_totals_equal(compute_total_mass(s2).view_of(), m2.view_of())
+    assert ContainerSession.set_slot(mut s2, 1u16, SlotStack.new(CST_ITEM_STONE, 10i32, 64i32, 0u32))
+    assert apply_click(mut s2, 0u32, 1i32, .Scroll, max_i32, false, true).status == .Applied
+    assert ContainerSession.get_slot(s2, 1u16).count == 64i32
+    assert apply_click(mut s2, 1u32, 1i32, .Scroll, min_i32, false, true).status == .Applied
+    assert ContainerSession.get_slot(s2, 1u16).count == 1i32
+    assert mass_totals_equal(compute_total_mass(s2).view_of(), m2.view_of())
+
+    // Reach check rejects NaN coordinates.
+    let nan: f64 = 0.0f64 / 0.0f64
+    assert !is_within_reach(nan, 0.5f64, 0.5f64, 0i32, 0i32, 0i32)
+    assert is_within_reach(8.5f64, 0.5f64, 0.5f64, 0i32, 0i32, 0i32)
+    assert !is_within_reach(8.5001f64, 0.5f64, 0.5f64, 0i32, 0i32, 0i32)
+}

@@ -48,6 +48,9 @@ pub const MODEL_FLAG_HAS_PARENT: u8 = 1u8 << 3u8
 /// `ModelTexture.flags` bit set when the texture value was a `#reference` alias rather than a sprite ID.
 pub const TEX_FLAG_REF: u8 = 1u8 << 0u8
 
+/// `ModelTexture.flags` bit set when a `26.1+` object texture set `force_translucent: true`.
+pub const TEX_FLAG_FORCE_TRANSLUCENT: u8 = 1u8 << 1u8
+
 /// `BlockstateVariant.flags` bit set when `uvlock` is `true`.
 pub const VAR_FLAG_UVLOCK: u16 = 1u16 << 0u16
 
@@ -164,7 +167,7 @@ pub struct ModelTexture {
     pub key_hash: u64,
     /// `xxh64("ns:sprite", 0)` when `TEX_FLAG_REF` is clear, or `xxh64(ref_key, 0)` when set.
     pub sprite_hash: u64,
-    /// Bitmask flags (`TEX_FLAG_REF`).
+    /// Bitmask flags (`TEX_FLAG_REF`, `TEX_FLAG_FORCE_TRANSLUCENT`).
     pub flags: u8,
 }
 
@@ -372,6 +375,10 @@ priv fn md_read_vec3(cur: std.json.Cursor, def: f32) -> (bool, f32, f32, f32) {
             .None => break,
             .Some(el) => {
                 if cnt < 3u64 {
+                    let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return (false, def, def, def) }
+                    if !(ek is .Number) {
+                        return (false, def, def, def)
+                    }
                     vals[cnt] = dp_cursor_as_f32_finite(el, def)
                 }
                 cnt += 1u64
@@ -513,31 +520,67 @@ pub fn ModelCompiler.add_model_json(
                             match tf_opt {
                                 .None => break,
                                 .Some(tf) => {
+                                    let tk: str = try { tf.key_str()? } catch { std.json.Bad { .. } => continue }
+                                    let tkb: [u8] = tk
+                                    let kclean: [u8] = if tkb.len() > 0u64 && tkb[0u64] == '#' {
+                                        tkb[1u64..tkb.len()]
+                                    } else {
+                                        tkb
+                                    }
+                                    if kclean.len() == 0u64 {
+                                        warnings.push(dp_concat("skipped empty texture key in ", model_id))
+                                        continue
+                                    }
                                     let tvk: std.json.Kind = try { tf.value.kind()? } catch { std.json.Bad { .. } => continue }
+                                    let tv: str = ""
+                                    let has_tv: bool = false
+                                    let force_translucent: bool = false
                                     if tvk is .Str {
-                                        let tk: str = try { tf.key_str()? } catch { std.json.Bad { .. } => continue }
-                                        let tv: str = try { tf.value.as_str()? } catch { std.json.Bad { .. } => continue }
-                                        let tkb: [u8] = tk
-                                        let kclean: [u8] = if tkb.len() > 0u64 && tkb[0u64] == '#' {
-                                            tkb[1u64..tkb.len()]
-                                        } else {
-                                            tkb
-                                        }
-                                        let tvb: [u8] = tv
-                                        if kclean.len() > 0u64 && tvb.len() > 0u64 {
-                                            let is_ref: bool = tvb[0u64] == '#'
-                                            let vhash: u64 = if is_ref {
-                                                std.hash.xxh64(tvb[1u64..tvb.len()], 0u64)
-                                            } else {
-                                                dp_hash_norm_id(tvb)
+                                        tv = try { tf.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                                        has_tv = true
+                                    } else if tvk is .Object {
+                                        // Minecraft 26.1+ texture object: `{"sprite":"ns:path","force_translucent":true}`.
+                                        let oit: std.json.Cursor = tf.value
+                                        loop {
+                                            let of_opt: Option<std.json.Field> = try { oit.next_field()? } catch { std.json.Bad { .. } => break }
+                                            match of_opt {
+                                                .None => break,
+                                                .Some(of) => {
+                                                    if of.key_eq("sprite") {
+                                                        let sk: std.json.Kind = try { of.value.kind()? } catch { std.json.Bad { .. } => continue }
+                                                        if sk is .Str {
+                                                            tv = try { of.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                                                            has_tv = true
+                                                        }
+                                                    } else if of.key_eq("force_translucent") {
+                                                        let fk: std.json.Kind = try { of.value.kind()? } catch { std.json.Bad { .. } => continue }
+                                                        if fk is .Bool {
+                                                            force_translucent = try { of.value.as_bool()? } catch { std.json.Bad { .. } => false }
+                                                        }
+                                                    }
+                                                },
                                             }
-                                            local_tex.push((tex_seq, ModelTexture {
-                                                key_hash: std.hash.xxh64(kclean, 0u64),
-                                                sprite_hash: vhash,
-                                                flags: if is_ref { TEX_FLAG_REF } else { 0u8 },
-                                            }))
-                                            tex_seq += 1u64
                                         }
+                                    }
+                                    let tvb: [u8] = tv
+                                    let is_ref: bool = has_tv && tvb.len() > 0u64 && tvb[0u64] == '#'
+                                    let valid_tv: bool = has_tv && ((is_ref && tvb.len() > 1u64) || (!is_ref && tvb.len() > 0u64))
+                                    if valid_tv {
+                                        let vhash: u64 = if is_ref {
+                                            std.hash.xxh64(tvb[1u64..tvb.len()], 0u64)
+                                        } else {
+                                            dp_hash_norm_id(tvb)
+                                        }
+                                        let tflags: u8 = (if is_ref { TEX_FLAG_REF } else { 0u8 })
+                                            | (if force_translucent { TEX_FLAG_FORCE_TRANSLUCENT } else { 0u8 })
+                                        local_tex.push((tex_seq, ModelTexture {
+                                            key_hash: std.hash.xxh64(kclean, 0u64),
+                                            sprite_hash: vhash,
+                                            flags: tflags,
+                                        }))
+                                        tex_seq += 1u64
+                                    } else {
+                                        warnings.push(dp_concat("skipped invalid texture value in ", model_id))
                                     }
                                 },
                             }
@@ -725,7 +768,7 @@ pub fn ModelCompiler.add_model_json(
     c.models.push(MdModelStage {
         seq: seq,
         rec: ModelRecord {
-            model_hash: id_hash(model_id),
+            model_hash: dp_hash_norm_id(model_id),
             parent_hash: parent_hash,
             tex_off: tex_off,
             display_off: disp_off,
@@ -971,7 +1014,7 @@ pub fn ModelCompiler.add_blockstate_json(
     c.bstates.push(MdBstateStage {
         seq: seq,
         rec: BlockstateRecord {
-            block_hash: id_hash(block_id),
+            block_hash: dp_hash_norm_id(block_id),
             variant_off: var_off,
             variant_len: var_len,
             multipart_off: mp_off,

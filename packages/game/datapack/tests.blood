@@ -1156,3 +1156,127 @@ test "classify_recipe_route_conditions_and_fabric_load_conditions" {
 priv fn empty_var() -> BlockstateVariant {
     BlockstateVariant { state_key_hash: 0u64, model_hash: 0u64, when_hash: 0u64, rot_x: 0u16, rot_y: 0u16, weight: 0u16, flags: 0u16 }
 }
+test "audit_regressions_26_1_textures_deprecated_lang_tags_and_recipes" {
+    // 1. 26.1+ object-form texture values, force_translucent flag, bare IDs, invalid values.
+    let mwarns: Vec<str> = Vec.new<str>()
+    let mc: ModelCompiler = ModelCompiler.new()
+    let m_dot: str = "{\"parent\":\"block/cube_all\",\"textures\":{\"line\":{\"sprite\":\"block/redstone_dust_dot\",\"force_translucent\":true},\"overlay\":{\"sprite\":\"#line\",\"force_translucent\":false},\"bad_ref\":\"#\",\"bad_obj\":{},\"\":\"x\"},\"elements\":[{\"from\":[0,\"bad\",0],\"to\":[16,16,16]},{\"from\":[1,2,3],\"to\":[4,5,6]}]}"
+    assert mc.add_model_json("block/redstone_dust_dot", m_dot, mut mwarns)
+    assert mwarns.len() == 3u64
+    let m_parent: str = "{\"textures\":{\"all\":\"#line\"}}"
+    assert mc.add_model_json("minecraft:block/cube_all", m_parent, mut mwarns)
+    assert mc.add_blockstate_json("redstone_wire", "{\"multipart\":[{\"apply\":{\"model\":\"block/redstone_dust_dot\",\"uvlock\":true,\"y\":90},\"when\":{\"OR\":[{\"east\":\"none\"},{\"west\":\"side|up\"}]}},{\"apply\":{\"model\":\"block/redstone_dust_dot\"},\"when\":{\"AND\":[{\"north\":\"up\"},{\"south\":\"none\"}]}}]}", mut mwarns)
+    let mmdl: Vec<u8> = mc.finish()
+    let mv: [u8] = mmdl.view_of()
+    assert verify_mmdl(mv)
+    let di: u32 = match mmdl_find_model(mv, id_hash("minecraft:block/redstone_dust_dot")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let drec: ModelRecord = match mmdl_model_at(mv, di) { .Some(v) => v, .None => { assert false; unreachable_model() } }
+    assert drec.tex_len == 2u16
+    assert (drec.flags & MODEL_FLAG_HAS_BOUNDS) != 0u8
+    assert drec.min_x == 1.0f32 && drec.max_z == 6.0f32
+    match mmdl_find_texture(mv, di, id_hash("line")) {
+        .Some(t) => {
+            assert t.sprite_hash == id_hash("minecraft:block/redstone_dust_dot")
+            assert (t.flags & TEX_FLAG_REF) == 0u8
+            assert (t.flags & TEX_FLAG_FORCE_TRANSLUCENT) != 0u8
+        },
+        .None => assert false,
+    }
+    assert mmdl_resolve_texture(mv, di, id_hash("overlay")) == .Some(id_hash("minecraft:block/redstone_dust_dot"))
+    assert mmdl_resolve_texture(mv, di, id_hash("all")) == .Some(id_hash("minecraft:block/redstone_dust_dot"))
+    let bsi: u32 = match mmdl_find_blockstate(mv, id_hash("minecraft:redstone_wire")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let bsr: BlockstateRecord = match mmdl_blockstate_at(mv, bsi) { .Some(v) => v, .None => { assert false; unreachable_bs() } }
+    assert bsr.multipart_len == 2u32
+    match mmdl_variant_at(mv, bsr.multipart_off) {
+        .Some(mp0) => assert (mp0.flags & (VAR_FLAG_MULTIPART | VAR_FLAG_HAS_WHEN | VAR_FLAG_UVLOCK)) == (VAR_FLAG_MULTIPART | VAR_FLAG_HAS_WHEN | VAR_FLAG_UVLOCK) && mp0.rot_y == 90u16,
+        .None => assert false,
+    }
+    match mmdl_variant_at(mv, bsr.multipart_off + 1u32) {
+        .Some(mp1) => assert mp1.when_hash == id_hash("{\"AND\":[{\"north\":\"up\"},{\"south\":\"none\"}]}"),
+        .None => assert false,
+    }
+
+    // 2. Non-locale `deprecated.json` is skipped by `parse_lang_path`.
+    assert parse_lang_path("assets/minecraft/lang/deprecated.json") is .None
+    assert parse_lang_path("assets/demo/lang/DEPRECATED.json") is .None
+    assert parse_lang_path("assets/minecraft/lang/en_us.json") is .Some(_)
+
+    // 3. Empty `""` and `"#"` tag entries emit warnings instead of silent drops.
+    let tw: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.new()
+    tc.set_oredict_aliases(false)
+    assert tc.add_json(.Item, "minecraft:dyes", "{\"values\":[\"minecraft:black_dye\",\"\",\"#\"]}", mut tw)
+    assert tw.len() == 2u64
+    let mtag: Vec<u8> = tc.finish(mut tw)
+    assert verify_mtag(mtag.view_of())
+    assert tag_member_count(mtag.view_of(), .Item, id_hash("minecraft:dyes")) == 1u32
+
+    // 4. 26.1+ vanilla recipe types, special recipe input extraction, material_count,
+    //    ingredient field isolation, duplicate shaped key, and verifier strictness.
+    assert is_vanilla_recipe_type("minecraft:crafting_dye")
+    assert is_vanilla_recipe_type("minecraft:crafting_imbue")
+    assert is_vanilla_recipe_type("minecraft:crafting_transmute")
+    let loaded: [u64; 1] = [id_hash("minecraft")]
+    let rw: Vec<str> = Vec.new<str>()
+    let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_26_1_2)
+    assert rc.add_json("black_bundle", "{\"type\":\"minecraft:crafting_transmute\",\"input\":\"minecraft:bundle\",\"material\":\"minecraft:black_dye\",\"material_count\":{\"min\":2,\"max\":8},\"result\":{\"id\":\"minecraft:black_bundle\"}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("minecraft:leather_boots_dyed", "{\"type\":\"minecraft:crafting_dye\",\"target\":\"minecraft:leather_boots\",\"dye\":\"#minecraft:dyes\",\"result\":{\"id\":\"minecraft:leather_boots\"}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("minecraft:tipped_arrow", "{\"type\":\"minecraft:crafting_imbue\",\"source\":\"minecraft:lingering_potion\",\"material\":\"minecraft:arrow\",\"result\":{\"id\":\"minecraft:tipped_arrow\",\"count\":8}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("minecraft:firework_star", "{\"type\":\"minecraft:crafting_special_firework_star\",\"fuel\":\"minecraft:gunpowder\",\"dye\":\"#minecraft:dyes\",\"shapes\":{\"burst\":\"minecraft:feather\",\"star\":\"minecraft:gold_nugget\"},\"trail\":\"minecraft:diamond\",\"twinkle\":\"minecraft:glowstone_dust\",\"result\":{\"id\":\"minecraft:firework_star\"}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("minecraft:dup_key", "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"X\"],\"key\":{\"X\":\"minecraft:dirt\",\"X\":\"minecraft:stone\"},\"result\":{\"id\":\"minecraft:cobblestone\"}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rc.add_json("minecraft:both_item_tag", "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\",\"tag\":\"minecraft:planks\"}],\"result\":{\"id\":\"minecraft:gold_ingot\"}}", loaded[0u64..1u64], mtag.view_of(), mut rw)
+    assert rw.len() == 0u64
+
+    let mrcp: Vec<u8> = rc.finish_with_tags(mtag.view_of())
+    let rv: [u8] = mrcp.view_of()
+    assert verify_mrcp2(rv)
+
+    // black_bundle normalized bare id, has 2 inputs, material count = 2.
+    let bbi: u32 = match mrcp2_find_recipe(rv, id_hash("minecraft:black_bundle")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let bbr: RecipeRecord = match mrcp2_recipe_at(rv, bbi) { .Some(v) => v, .None => { assert false; unreachable_rec() } }
+    assert bbr.in_len == 2u8 && bbr.out_len == 1u8
+    let bbs1: RecipeIngredientSlot = match mrcp2_slot_at(rv, bbr.in_off + 1u32) { .Some(v) => v, .None => { assert false; unreachable_slot() } }
+    let bba1: IngredientAtom = match mrcp2_atom_at(rv, bbs1.atom_off) { .Some(v) => v, .None => { assert false; unreachable_atom() } }
+    assert bba1.id_hash == id_hash("minecraft:black_dye") && bba1.count == 2u32
+
+    // black_dye appears in black_bundle (direct), leather_boots_dyed (#dyes), firework_star (#dyes).
+    assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:black_dye")) == 3u32
+    assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:feather")) == 1u32
+    assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:gold_nugget")) == 1u32
+    assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:lingering_potion")) == 1u32
+    assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:arrow")) == 1u32
+
+    // Duplicate shaped key did not leave a dead slot.
+    let dki: u32 = match mrcp2_find_recipe(rv, id_hash("minecraft:dup_key")) { .Some(v) => v, .None => { assert false; 0u32 } }
+    let dkr: RecipeRecord = match mrcp2_recipe_at(rv, dki) { .Some(v) => v, .None => { assert false; unreachable_rec() } }
+    assert dkr.in_len == 1u8
+    let dk_sl: RecipeIngredientSlot = match mrcp2_slot_at(rv, dkr.in_off) { .Some(v) => v, .None => { assert false; unreachable_slot() } }
+    let dk_at: IngredientAtom = match mrcp2_atom_at(rv, dk_sl.atom_off) { .Some(v) => v, .None => { assert false; unreachable_atom() } }
+    assert dk_at.id_hash == id_hash("minecraft:stone")
+
+    // Item + tag in one object kept `item` without clobbering with `tag`.
+    assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:iron_ingot")) == 1u32
+    assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:planks")) == 0u32
+
+    // verify_mrcp2 rejects invalid atom kind, output kind, and out-of-range shaped local slot.
+    let rn: u64 = std.bytes.load_u32_le(rv, 8u64).to_u64()
+    let sln: u64 = std.bytes.load_u32_le(rv, 12u64).to_u64()
+    let an: u64 = std.bytes.load_u32_le(rv, 16u64).to_u64()
+    let on: u64 = std.bytes.load_u32_le(rv, 20u64).to_u64()
+    let atoms_off: u64 = MRCP2_HEADER_BYTES + rn * MRCP2_RECIPE_BYTES + sln * MRCP2_SLOT_BYTES
+    let outs_off: u64 = atoms_off + an * MRCP2_ATOM_BYTES
+    let shaped_off: u64 = outs_off + on * MRCP2_OUTPUT_BYTES
+
+    let bad_ak: Vec<u8> = dp_clone_vec_u8(rv)
+    bad_ak[atoms_off + 8u64] = 9u8
+    assert !verify_mrcp2(bad_ak.view_of())
+
+    let bad_ok: Vec<u8> = dp_clone_vec_u8(rv)
+    bad_ok[outs_off + 14u64] = 7u8
+    assert !verify_mrcp2(bad_ok.view_of())
+
+    let bad_sh: Vec<u8> = dp_clone_vec_u8(rv)
+    let sh_sl = bad_sh.view_of_mut()
+    let _ = prim.write_u32_le(mut sh_sl, shaped_off + dkr.shaped_idx.to_u64() * MRCP2_SHAPED_BYTES + 4u64, 5u32)
+    assert !verify_mrcp2(bad_sh.view_of())
+}

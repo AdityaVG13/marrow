@@ -115,6 +115,17 @@ priv const MRCP_U32_MAX: u64 = 0xFFFF_FFFFu64
 priv const MRCP_ING_FLAGS_ALL: u8 = 7u8
 priv const MRCP_SPAN_COUNT: u64 = 7u64
 
+// Constants describing `datapack.RecipeCompiler`'s 64-byte compact `MRC2` payload-arena layout.
+priv const DP_MRCP_HEADER_BYTES: u64 = 64u64
+priv const DP_MRCP_RECIPE_STRIDE: u64 = 56u64
+priv const DP_MRCP_SLOT_STRIDE: u64 = 8u64
+priv const DP_MRCP_ATOM_STRIDE: u64 = 16u64
+priv const DP_MRCP_OUTPUT_STRIDE: u64 = 16u64
+priv const DP_MRCP_SHAPED_STRIDE: u64 = 40u64
+priv const DP_ATOM_TAG: u8 = 1u8
+priv const DP_ATOM_FLAG_CATALYST: u8 = 1u8
+priv const DP_ATOM_FLAG_HAS_EXTRA: u8 = 2u8
+
 /// Validation and decoding errors returned when opening or loading an `MRCP` v2 blob.
 @derive(Copy, Eq)
 pub enum MrcpError {
@@ -361,6 +372,9 @@ pub struct MrcpView {
     priv in_csr_keys: u32
     priv in_csr_vals: u32
     priv in_csr_off: u32
+    priv is_dp_compact: bool
+    priv atoms_off: u32
+    priv atoms_cnt: u32
 }
 
 /// Lightweight owned CSR lookup index extracted from an `MRCP` v2 blob for zero-allocation
@@ -803,6 +817,9 @@ priv fn parse_and_validate_mrcp(raw: [u8], check_digest: bool) -> Result<MrcpVie
         in_csr_keys: in_csr_keys
         in_csr_vals: in_csr_vals
         in_csr_off: in_csr_off
+        is_dp_compact: false
+        atoms_off: 0u32
+        atoms_cnt: 0u32
     }
     match validate_mrcp_records(raw, view) {
         .Err(e) => .Err(e)
@@ -810,15 +827,278 @@ priv fn parse_and_validate_mrcp(raw: [u8], check_digest: bool) -> Result<MrcpVie
     }
 }
 
-/// Validates and opens an `MRCP` v2 blob including BLAKE3-256 verification. Zero heap allocation.
+priv fn dp_kind_to_mrcp_type(kind: u8) -> Option<u8> {
+    if kind <= 6u8 {
+        .Some(kind)
+    } else if kind == 7u8 || kind == 8u8 {
+        .Some(MRCP_TYPE_SMITHING)
+    } else if kind == 9u8 {
+        .Some(MRCP_TYPE_CUSTOM)
+    } else {
+        .None
+    }
+}
+
+priv fn dp_validate_compact_csr(
+    raw: [u8],
+    keys_off: u64,
+    offs_off: u64,
+    edges_off: u64,
+    kn: u64,
+    en: u64,
+    rn: u32,
+) -> bool {
+    if std.bytes.load_u32_le(raw, offs_off) != 0u32 {
+        return false
+    }
+    if kn == 0u64 {
+        return en == 0u64
+    }
+    if std.bytes.load_u32_le(raw, offs_off + kn * 4u64).to_u64() != en {
+        return false
+    }
+    let prev_k: u64 = 0u64
+    let i: u64 = 0u64
+    while i < kn {
+        let k: u64 = std.bytes.load_u64_le(raw, keys_off + i * 8u64)
+        if i > 0u64 && k <= prev_k {
+            return false
+        }
+        prev_k = k
+        let lo: u64 = std.bytes.load_u32_le(raw, offs_off + i * 4u64).to_u64()
+        let hi: u64 = std.bytes.load_u32_le(raw, offs_off + (i + 1u64) * 4u64).to_u64()
+        if lo >= hi || hi > en {
+            return false
+        }
+        let j: u64 = lo
+        let prev_e: u32 = 0u32
+        while j < hi {
+            let e: u32 = std.bytes.load_u32_le(raw, edges_off + j * 4u64)
+            if e >= rn || (j > lo && e <= prev_e) {
+                return false
+            }
+            prev_e = e
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dp_parse_and_validate_mrcp(raw: [u8]) -> Result<MrcpView, MrcpError> {
+    let n: u64 = raw.len()
+    if n < 4u64 {
+        return .Err(MrcpError.Truncated)
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != MRCP_MAGIC {
+        return .Err(MrcpError.BadMagic)
+    }
+    if n < 8u64 {
+        return .Err(MrcpError.Truncated)
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != MRCP_VERSION {
+        return .Err(MrcpError.BadVersion)
+    }
+    if n < DP_MRCP_HEADER_BYTES {
+        return .Err(MrcpError.Truncated)
+    }
+    if std.bytes.load_u32_le(raw, 56u64).to_u64() != DP_MRCP_HEADER_BYTES {
+        return .Err(MrcpError.MalformedHeader)
+    }
+    let rn: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let sln: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
+    let an: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let on: u64 = std.bytes.load_u32_le(raw, 20u64).to_u64()
+    let shn: u64 = std.bytes.load_u32_le(raw, 24u64).to_u64()
+    let okn: u64 = std.bytes.load_u32_le(raw, 28u64).to_u64()
+    let oen: u64 = std.bytes.load_u32_le(raw, 32u64).to_u64()
+    let ikn: u64 = std.bytes.load_u32_le(raw, 36u64).to_u64()
+    let ien: u64 = std.bytes.load_u32_le(raw, 40u64).to_u64()
+    let pln: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+
+    let cur: u64 = DP_MRCP_HEADER_BYTES
+    if rn > (n - cur) / DP_MRCP_RECIPE_STRIDE { return .Err(MrcpError.TableOutOfBounds) }
+    let slots_off: u64 = cur + rn * DP_MRCP_RECIPE_STRIDE
+    if sln > (n - slots_off) / DP_MRCP_SLOT_STRIDE { return .Err(MrcpError.TableOutOfBounds) }
+    let atoms_off: u64 = slots_off + sln * DP_MRCP_SLOT_STRIDE
+    if an > (n - atoms_off) / DP_MRCP_ATOM_STRIDE { return .Err(MrcpError.TableOutOfBounds) }
+    let outputs_off: u64 = atoms_off + an * DP_MRCP_ATOM_STRIDE
+    if on > (n - outputs_off) / DP_MRCP_OUTPUT_STRIDE { return .Err(MrcpError.TableOutOfBounds) }
+    let shaped_off: u64 = outputs_off + on * DP_MRCP_OUTPUT_STRIDE
+    if shn > (n - shaped_off) / DP_MRCP_SHAPED_STRIDE { return .Err(MrcpError.TableOutOfBounds) }
+    let ok_keys_off: u64 = shaped_off + shn * DP_MRCP_SHAPED_STRIDE
+    if okn > (n - ok_keys_off) / 8u64 { return .Err(MrcpError.TableOutOfBounds) }
+    let ok_offs_off: u64 = ok_keys_off + okn * 8u64
+    if okn + 1u64 > (n - ok_offs_off) / 4u64 { return .Err(MrcpError.TableOutOfBounds) }
+    let ok_edges_off: u64 = ok_offs_off + (okn + 1u64) * 4u64
+    if oen > (n - ok_edges_off) / 4u64 { return .Err(MrcpError.TableOutOfBounds) }
+    let ik_keys_off: u64 = ok_edges_off + oen * 4u64
+    if ikn > (n - ik_keys_off) / 8u64 { return .Err(MrcpError.TableOutOfBounds) }
+    let ik_offs_off: u64 = ik_keys_off + ikn * 8u64
+    if ikn + 1u64 > (n - ik_offs_off) / 4u64 { return .Err(MrcpError.TableOutOfBounds) }
+    let ik_edges_off: u64 = ik_offs_off + (ikn + 1u64) * 4u64
+    if ien > (n - ik_edges_off) / 4u64 { return .Err(MrcpError.TableOutOfBounds) }
+    let payload_off: u64 = ik_edges_off + ien * 4u64
+    if std.bytes.load_u32_le(raw, 60u64).to_u64() != payload_off {
+        return .Err(MrcpError.MalformedHeader)
+    }
+    let rem: u64 = n - payload_off
+    if rem < pln { return .Err(MrcpError.Truncated) }
+    if rem > pln { return .Err(MrcpError.TrailingBytes) }
+    if payload_off > MRCP_U32_MAX || ok_keys_off > MRCP_U32_MAX || ik_keys_off > MRCP_U32_MAX {
+        return .Err(MrcpError.TableOutOfBounds)
+    }
+
+    let prev_id: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rn {
+        let off: u64 = DP_MRCP_HEADER_BYTES + i * DP_MRCP_RECIPE_STRIDE
+        let rid: u64 = std.bytes.load_u64_le(raw, off)
+        if i > 0u64 && rid <= prev_id {
+            return .Err(MrcpError.InvalidRecord)
+        }
+        prev_id = rid
+        let io: u64 = std.bytes.load_u32_le(raw, off + 16u64).to_u64()
+        let oo: u64 = std.bytes.load_u32_le(raw, off + 20u64).to_u64()
+        let sh: u32 = std.bytes.load_u32_le(raw, off + 24u64)
+        let po: u64 = std.bytes.load_u32_le(raw, off + 40u64).to_u64()
+        let pl: u64 = std.bytes.load_u32_le(raw, off + 44u64).to_u64()
+        let rk: u8 = raw[off + 48u64]
+        let il: u64 = raw[off + 49u64].to_u64()
+        let ol: u64 = raw[off + 50u64].to_u64()
+        if dp_kind_to_mrcp_type(rk).is_none() || io > sln || il > sln - io || oo > on || ol > on - oo {
+            return .Err(MrcpError.InvalidRecord)
+        }
+        if sh != MRCP_NO_PATTERN {
+            if sh.to_u64() >= shn {
+                return .Err(MrcpError.InvalidPattern)
+            }
+            let soff: u64 = shaped_off + sh.to_u64() * DP_MRCP_SHAPED_STRIDE
+            let gw: u8 = raw[soff]
+            let gh: u8 = raw[soff + 1u64]
+            if gw == 0u8 || gw > SHAPED_MAX_DIM || gh == 0u8 || gh > SHAPED_MAX_DIM {
+                return .Err(MrcpError.InvalidPattern)
+            }
+            let cells: u64 = gw.to_u64() * gh.to_u64()
+            let ci: u64 = 0u64
+            while ci < cells {
+                let lslot: u32 = std.bytes.load_u32_le(raw, soff + 4u64 + ci * 4u64)
+                if lslot != MRCP_NO_PATTERN && lslot.to_u64() >= il {
+                    return .Err(MrcpError.InvalidPattern)
+                }
+                ci += 1u64
+            }
+        }
+        if po > pln || pl > pln - po {
+            return .Err(MrcpError.InvalidRecord)
+        }
+        if pl > 0u64 && !std.bytes.is_valid_utf8(raw[payload_off + po..payload_off + po + pl]) {
+            return .Err(MrcpError.InvalidUtf8)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < sln {
+        let off: u64 = slots_off + i * DP_MRCP_SLOT_STRIDE
+        let ao: u64 = std.bytes.load_u32_le(raw, off).to_u64()
+        let al: u64 = std.bytes.load_u16_le(raw, off + 4u64).to_u64()
+        if al == 0u64 || ao > an || al > an - ao {
+            return .Err(MrcpError.InvalidRecord)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < an {
+        if raw[atoms_off + i * DP_MRCP_ATOM_STRIDE + 8u64] > 3u8 {
+            return .Err(MrcpError.InvalidRecord)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < on {
+        if raw[outputs_off + i * DP_MRCP_OUTPUT_STRIDE + 14u64] > 3u8 {
+            return .Err(MrcpError.InvalidRecord)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < shn {
+        let off: u64 = shaped_off + i * DP_MRCP_SHAPED_STRIDE
+        let gw: u8 = raw[off]
+        let gh: u8 = raw[off + 1u64]
+        if gw == 0u8 || gw > SHAPED_MAX_DIM || gh == 0u8 || gh > SHAPED_MAX_DIM {
+            return .Err(MrcpError.InvalidPattern)
+        }
+        i += 1u64
+    }
+    let rn_u32: u32 = rn.to_u32()
+    if !dp_validate_compact_csr(raw, ok_keys_off, ok_offs_off, ok_edges_off, okn, oen, rn_u32) {
+        return .Err(MrcpError.InvalidCsr)
+    }
+    if !dp_validate_compact_csr(raw, ik_keys_off, ik_offs_off, ik_edges_off, ikn, ien, rn_u32) {
+        return .Err(MrcpError.InvalidCsr)
+    }
+    .Ok(MrcpView {
+        total: n
+        recipes_cnt: rn_u32
+        ings_cnt: sln.to_u32()
+        outs_cnt: on.to_u32()
+        patterns_cnt: shn.to_u32()
+        recipes_off: DP_MRCP_HEADER_BYTES.to_u32()
+        ings_off: slots_off.to_u32()
+        outs_off: outputs_off.to_u32()
+        patterns_off: shaped_off.to_u32()
+        names_off: payload_off.to_u32()
+        names_len: pln.to_u32()
+        out_csr_keys: okn.to_u32()
+        out_csr_vals: oen.to_u32()
+        out_csr_off: if okn > 0u64 { ok_keys_off.to_u32() } else { 0u32 }
+        in_csr_keys: ikn.to_u32()
+        in_csr_vals: ien.to_u32()
+        in_csr_off: if ikn > 0u64 { ik_keys_off.to_u32() } else { 0u32 }
+        is_dp_compact: true
+        atoms_off: atoms_off.to_u32()
+        atoms_cnt: an.to_u32()
+    })
+}
+
+/// Validates and opens an `MRCP` v2 blob (128-byte signed layout) including BLAKE3-256 verification. Zero heap allocation.
 pub fn MrcpView.open(raw: [u8]) -> Result<MrcpView, MrcpError> {
     parse_and_validate_mrcp(raw, true)
+}
+
+/// Validates and opens a 64-byte compact `MRC2` blob emitted by `datapack.RecipeCompiler`
+/// (for blobs already authenticated by an enclosing `.clot` digest). Zero heap allocation.
+pub fn MrcpView.open_compact(raw: [u8]) -> Result<MrcpView, MrcpError> {
+    dp_parse_and_validate_mrcp(raw)
+}
+
+/// Validates and opens either a 128-byte BLAKE3-signed `MRCP` v2 blob or a 64-byte compact
+/// `datapack.RecipeCompiler` `MRC2` blob. Zero heap allocation.
+pub fn MrcpView.open_any(raw: [u8]) -> Result<MrcpView, MrcpError> {
+    match parse_and_validate_mrcp(raw, true) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => {
+            if e == .BadMagic || e == .BadVersion || e == .DigestMismatch {
+                return .Err(e)
+            }
+            match dp_parse_and_validate_mrcp(raw) {
+                .Ok(cv) => .Ok(cv)
+                .Err(_) => .Err(e)
+            }
+        }
+    }
 }
 
 /// Validates header, alignment, disjoint bounds, UTF-8 names, records, patterns, and CSR
 /// ordering without recomputing BLAKE3-256 (for blobs already verified via `.clot`). Zero heap allocation.
 pub fn MrcpView.open_fast(raw: [u8]) -> Result<MrcpView, MrcpError> {
     parse_and_validate_mrcp(raw, false)
+}
+
+/// Returns `true` when `view` backs a 64-byte compact `datapack.RecipeCompiler` `MRC2` blob.
+pub fn MrcpView.is_compact(view: MrcpView) -> bool {
+    view.is_dp_compact
 }
 
 /// Validates an `MRCP` v2 blob in full, including its BLAKE3-256 digest. Zero heap allocation.
@@ -936,10 +1216,93 @@ pub fn MrcpView.uses_for_input_into(view: MrcpView, raw: [u8], item_hash: u64, m
     MrcpRange.copy_into(MrcpView.uses_for_input(view, raw, item_hash), raw, mut out)
 }
 
+priv fn dp_exp_bits_to_x1000(bits: u32) -> u32 {
+    let f: f32 = std.f32.from_bits(bits)
+    if f != f || f <= 0.0f32 {
+        0u32
+    } else if f >= 4294967.0f32 {
+        0xFFFF_FFFFu32
+    } else {
+        (f * 1000.0f32 + 0.5f32).to_u32()
+    }
+}
+
+priv fn dp_decode_pattern(
+    view: MrcpView,
+    raw: [u8],
+    pat_index: u32,
+    rec_in_off: u32,
+    rec_in_len: u16,
+) -> Option<ShapedPattern> {
+    if pat_index >= view.patterns_cnt || raw.len() != view.total {
+        return .None
+    }
+    let off: u64 = view.patterns_off.to_u64() + pat_index.to_u64() * DP_MRCP_SHAPED_STRIDE
+    let gw: u8 = raw[off]
+    let gh: u8 = raw[off + 1u64]
+    if gw == 0u8 || gw > SHAPED_MAX_DIM || gh == 0u8 || gh > SHAPED_MAX_DIM {
+        return .None
+    }
+    let cells: [u64; 9] = [0u64; 9]
+    let tag_mask: u16 = 0u16
+    let active: u64 = gw.to_u64() * gh.to_u64()
+    let c: u64 = 0u64
+    while c < active {
+        let lslot: u32 = std.bytes.load_u32_le(raw, off + 4u64 + c * 4u64)
+        if lslot != MRCP_NO_PATTERN {
+            if lslot >= rec_in_len.to_u32() {
+                return .None
+            }
+            let .Some(ing) = MrcpView.ingredient_at(view, raw, rec_in_off + lslot) else {
+                return .None
+            }
+            cells[c] = ing.key_or_tag
+            if ing.is_tag && ing.key_or_tag != SHAPED_EMPTY_CELL {
+                tag_mask = tag_mask | (1u16 << c.to_u16())
+            }
+        }
+        c += 1u64
+    }
+    .Some(ShapedPattern {
+        grid_w: gw
+        grid_h: gh
+        allow_mirror: true
+        is_tag_mask: tag_mask
+        cells: cells
+    })
+}
+
 /// Decodes recipe record `index` directly from `raw`, or `.None` if out of bounds. Zero heap allocation.
 pub fn MrcpView.recipe_at(view: MrcpView, raw: [u8], index: u32) -> Option<MrcpRecipe> {
     if index >= view.recipes_cnt || raw.len() != view.total {
         return .None
+    }
+    if view.is_dp_compact {
+        let off: u64 = view.recipes_off.to_u64() + index.to_u64() * DP_MRCP_RECIPE_STRIDE
+        let .Some(rtype) = dp_kind_to_mrcp_type(raw[off + 48u64]) else {
+            return .None
+        }
+        let .Some(kind) = mrcp_type_to_recipe_kind(rtype) else {
+            return .None
+        }
+        return .Some(MrcpRecipe {
+            id: index
+            recipe_type: rtype
+            kind: kind
+            machine_type: mrcp_default_machine_type(rtype)
+            duration_ticks: std.bytes.load_u32_le(raw, off + 28u64)
+            energy_cost: std.bytes.load_u32_le(raw, off + 32u64).to_i64()
+            cat_hash: std.bytes.load_u64_le(raw, off + 8u64)
+            priority: 0i16
+            in_off: std.bytes.load_u32_le(raw, off + 16u64)
+            in_len: raw[off + 49u64].to_u16()
+            out_off: std.bytes.load_u32_le(raw, off + 20u64)
+            out_len: raw[off + 50u64].to_u16()
+            pattern_idx: std.bytes.load_u32_le(raw, off + 24u64)
+            name_off: 0u32
+            name_len: 0u32
+            experience_x1000: dp_exp_bits_to_x1000(std.bytes.load_u32_le(raw, off + 36u64))
+        })
     }
     let off: u64 = view.recipes_off.to_u64() + index.to_u64() * MRCP_RECIPE_STRIDE
     let rtype: u8 = raw[off + 14u64]
@@ -971,6 +1334,27 @@ pub fn MrcpView.ingredient_at(view: MrcpView, raw: [u8], index: u32) -> Option<M
     if index >= view.ings_cnt || raw.len() != view.total {
         return .None
     }
+    if view.is_dp_compact {
+        let soff: u64 = view.ings_off.to_u64() + index.to_u64() * DP_MRCP_SLOT_STRIDE
+        let atom_off: u32 = std.bytes.load_u32_le(raw, soff)
+        let atom_len: u16 = std.bytes.load_u16_le(raw, soff + 4u64)
+        let slot_idx: u8 = raw[soff + 6u64]
+        if atom_len == 0u16 || atom_off >= view.atoms_cnt {
+            return .None
+        }
+        let aoff: u64 = view.atoms_off.to_u64() + atom_off.to_u64() * DP_MRCP_ATOM_STRIDE
+        let akind: u8 = raw[aoff + 8u64]
+        let aflags: u8 = raw[aoff + 9u64]
+        return .Some(MrcpIngredient {
+            key_or_tag: std.bytes.load_u64_le(raw, aoff)
+            count: std.bytes.load_u32_le(raw, aoff + 12u64).to_i64()
+            is_tag: akind == DP_ATOM_TAG
+            match_meta: (aflags & DP_ATOM_FLAG_HAS_EXTRA) != 0u8
+            reusable: (aflags & DP_ATOM_FLAG_CATALYST) != 0u8
+            slot_idx: slot_idx
+            remaining_item: 0u64
+        })
+    }
     let off: u64 = view.ings_off.to_u64() + index.to_u64() * MRCP_INGREDIENT_STRIDE
     let iflags: u8 = raw[off + 16u64]
     .Some(MrcpIngredient {
@@ -989,6 +1373,20 @@ pub fn MrcpView.output_at(view: MrcpView, raw: [u8], index: u32) -> Option<Outpu
     if index >= view.outs_cnt || raw.len() != view.total {
         return .None
     }
+    if view.is_dp_compact {
+        let off: u64 = view.outs_off.to_u64() + index.to_u64() * DP_MRCP_OUTPUT_STRIDE
+        let q16: u16 = std.bytes.load_u16_le(raw, off + 12u64)
+        let bps: u16 = if q16 == 65535u16 {
+            CHANCE_FULL_BPS
+        } else {
+            ((q16.to_u64() * 10000u64 + 32767u64) / 65535u64).to_u16()
+        }
+        return .Some(Output {
+            key: std.bytes.load_u64_le(raw, off)
+            count: std.bytes.load_u32_le(raw, off + 8u64).to_i64()
+            chance_bps: bps
+        })
+    }
     let off: u64 = view.outs_off.to_u64() + index.to_u64() * MRCP_OUTPUT_STRIDE
     .Some(Output {
         key: std.bytes.load_u64_le(raw, off)
@@ -1000,6 +1398,19 @@ pub fn MrcpView.output_at(view: MrcpView, raw: [u8], index: u32) -> Option<Outpu
 /// Decodes `ShapedPattern` record `pat_index` directly from `raw`, or `.None` if out of bounds.
 pub fn MrcpView.pattern_at(view: MrcpView, raw: [u8], pat_index: u32) -> Option<ShapedPattern> {
     if pat_index >= view.patterns_cnt || raw.len() != view.total {
+        return .None
+    }
+    if view.is_dp_compact {
+        let ri: u32 = 0u32
+        while ri < view.recipes_cnt {
+            let roff: u64 = view.recipes_off.to_u64() + ri.to_u64() * DP_MRCP_RECIPE_STRIDE
+            if std.bytes.load_u32_le(raw, roff + 24u64) == pat_index {
+                let in_off: u32 = std.bytes.load_u32_le(raw, roff + 16u64)
+                let in_len: u16 = raw[roff + 49u64].to_u16()
+                return dp_decode_pattern(view, raw, pat_index, in_off, in_len)
+            }
+            ri += 1u32
+        }
         return .None
     }
     let off: u64 = view.patterns_off.to_u64() + pat_index.to_u64() * MRCP_PATTERN_STRIDE
@@ -1026,12 +1437,32 @@ pub fn MrcpView.recipe_pattern(view: MrcpView, raw: [u8], recipe_index: u32) -> 
     if rec.pattern_idx == MRCP_NO_PATTERN {
         return .None
     }
+    if view.is_dp_compact {
+        return dp_decode_pattern(view, raw, rec.pattern_idx, rec.in_off, rec.in_len)
+    }
     MrcpView.pattern_at(view, raw, rec.pattern_idx)
+}
+
+/// Returns a zero-copy UTF-8 byte slice of `recipe_index`'s preserved compact JSON payload
+/// for compact `datapack.RecipeCompiler` blobs, or empty when absent or on signed 128-byte blobs.
+pub fn MrcpView.recipe_payload_bytes(view: MrcpView, raw: [u8], recipe_index: u32) -> [u8] from { raw } {
+    if !view.is_dp_compact || recipe_index >= view.recipes_cnt || raw.len() != view.total {
+        return raw[0u64..0u64]
+    }
+    let off: u64 = view.recipes_off.to_u64() + recipe_index.to_u64() * DP_MRCP_RECIPE_STRIDE
+    let po: u64 = std.bytes.load_u32_le(raw, off + 40u64).to_u64()
+    let pl: u64 = std.bytes.load_u32_le(raw, off + 44u64).to_u64()
+    let pool_len: u64 = view.names_len.to_u64()
+    if pl == 0u64 || po > pool_len || pl > pool_len - po {
+        return raw[0u64..0u64]
+    }
+    let start: u64 = view.names_off.to_u64() + po
+    raw[start..start + pl]
 }
 
 /// Returns a zero-copy UTF-8 byte slice of `recipe_index`'s display name, or empty if out of bounds.
 pub fn MrcpView.recipe_name_bytes(view: MrcpView, raw: [u8], recipe_index: u32) -> [u8] from { raw } {
-    if recipe_index >= view.recipes_cnt || raw.len() != view.total {
+    if view.is_dp_compact || recipe_index >= view.recipes_cnt || raw.len() != view.total {
         return raw[0u64..0u64]
     }
     let off: u64 = view.recipes_off.to_u64() + recipe_index.to_u64() * MRCP_RECIPE_STRIDE
@@ -1092,7 +1523,7 @@ pub fn MrcpView.to_csr_view(view: MrcpView, raw: [u8]) -> Result<MrcpCsrView, Mr
         view.out_csr_vals.to_u64(),
         view.recipes_cnt,
         view.recipes_off.to_u64(),
-        true,
+        !view.is_dp_compact,
     ) || !validate_csr(
         raw,
         view.in_csr_off.to_u64(),
@@ -1161,9 +1592,16 @@ pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Re
     if raw.len() != view.total {
         return .Err(MrcpError.Truncated)
     }
-    let verified: MrcpView = match MrcpView.open_fast(raw) {
-        .Err(e) => return .Err(e)
-        .Ok(v) => v
+    let verified: MrcpView = if view.is_dp_compact {
+        match MrcpView.open_compact(raw) {
+            .Err(e) => return .Err(e)
+            .Ok(v) => v
+        }
+    } else {
+        match MrcpView.open_fast(raw) {
+            .Err(e) => return .Err(e)
+            .Ok(v) => v
+        }
     }
     if verified != view {
         return .Err(MrcpError.MalformedHeader)
@@ -1235,6 +1673,19 @@ pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Re
 /// and returns the validated `MrcpView` for zero-copy CSR and pattern access.
 pub fn mrcp_load_into(raw: [u8], mut idx: RecipeIndex) -> Result<MrcpView, MrcpError> {
     let view: MrcpView = match MrcpView.open(raw) {
+        .Err(e) => return .Err(e)
+        .Ok(v) => v
+    }
+    match MrcpView.load_into(view, raw, mut idx) {
+        .Err(e) => .Err(e)
+        .Ok(_) => .Ok(view)
+    }
+}
+
+/// Validates `raw` (either 128-byte BLAKE3-signed or 64-byte compact `datapack` `MRC2`),
+/// loads all recipes into `idx`, rebuilds `idx`, and returns the validated `MrcpView`.
+pub fn mrcp_load_any_into(raw: [u8], mut idx: RecipeIndex) -> Result<MrcpView, MrcpError> {
+    let view: MrcpView = match MrcpView.open_any(raw) {
         .Err(e) => return .Err(e)
         .Ok(v) => v
     }
