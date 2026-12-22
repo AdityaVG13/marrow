@@ -8028,26 +8028,16 @@ test "w9_rt_query_shader_state_layout_and_stages" {
             defer RtC.mrt_free(short_ptr)
             assert rt_query(QUERY_SHADER_STATE, 0u64, short_ptr, 16u64) == 124i64
 
-            // Verify unsigned u16 shadow_res LE, handle endianness, and > I32_MAX clamp to 0.
+            // Out-of-bounds active_zip_pack (empty zip_packs) fails closed with 124 zero bytes.
             let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
-            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            m0.bloodstream.active_zip_pack = .Some(0u32)
-            m0.bloodstream.pass_rt.ready = true
-            m0.bloodstream.pass_rt.pool.shadow_res = 40960u32
-            m0.bloodstream.pass_rt.pool.colortex0_fbo = 0x0102_0304u32
-            m0.bloodstream.pass_rt.pool.shadow_fbo = 0x0506_0708u32
-            m0.bloodstream.pass_rt.pool.depthtex[1] = 0x8000_0001u32
-            std.hot.box_put<BuiltinMods>(mh, move m0)
+            let m_oob: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_oob.bloodstream.active_zip_pack = .Some(0u32)
+            m_oob.bloodstream.pass_rt.ready = true
+            std.hot.box_put<BuiltinMods>(mh, move m_oob)
+            let q_oob: Vec<u8> = test_bytes_query(wire.QUERY_SHADER_STATE, 0u64)
+            assert q_oob.len() == 124u64 && q_oob[0u64] == 0u8
 
-            let q1: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
-            assert q1.len() == 124u64
-            assert q1[0u64] == 1u8 && q1[1u64] == 0u8
-            assert q1[2u64] == 0x00u8 && q1[3u64] == 0xA0u8
-            assert q1[4u64] == 0x04u8 && q1[5u64] == 0x03u8 && q1[6u64] == 0x02u8 && q1[7u64] == 0x01u8
-            assert q1[8u64] == 0x08u8 && q1[9u64] == 0x07u8 && q1[10u64] == 0x06u8 && q1[11u64] == 0x05u8
-            assert wire.get_i32_le(q1.view_of(), 12u64) == 0i32
-
-            // Reset synthetic handles, then activate a real multi-stage shaderpack and verify stage_programs[0..26].
+            // Activate a real multi-stage shaderpack and verify stage_programs[0..26] match bs_export_shader_state_wire.
             let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
             m_clr.bloodstream.active_zip_pack = .None
             m_clr.bloodstream.pass_rt = bloodstream.PassGraphRuntime.new()
@@ -8068,11 +8058,17 @@ test "w9_rt_query_shader_state_layout_and_stages" {
             let p_terrain: u32 = bloodstream.PassGraphRuntime.find_pass_program(m_clr.bloodstream.pass_rt, "gbuffers_terrain")
             let p_water: u32 = bloodstream.PassGraphRuntime.find_pass_program(m_clr.bloodstream.pass_rt, "gbuffers_water")
             let p_tex_lit: u32 = bloodstream.PassGraphRuntime.find_pass_program(m_clr.bloodstream.pass_rt, "gbuffers_textured_lit")
+            let expected_wire: [u8; 124] = bloodstream.bs_export_shader_state_wire(m_clr.bloodstream)
             assert p_shadow > 0u32 && p_shadow_solid > 0u32 && p_terrain > 0u32 && p_water > 0u32 && p_tex_lit > 0u32
             std.hot.box_put<BuiltinMods>(mh, move m_clr)
 
-            let q2: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            let q2: Vec<u8> = test_bytes_query(wire.QUERY_SHADER_STATE, 0u64)
             assert q2.len() == 124u64 && q2[0u64] == 1u8 && q2[1u64] == 0u8
+            let pi: u64 = 0u64
+            while pi < 124u64 {
+                assert q2[pi] == expected_wire[pi]
+                pi += 1u64
+            }
             assert wire.get_i32_le(q2.view_of(), 16u64 + 0u64 * 4u64) == 0i32
             assert wire.get_i32_le(q2.view_of(), 16u64 + 1u64 * 4u64) == p_shadow.to_i32()
             assert wire.get_i32_le(q2.view_of(), 16u64 + 2u64 * 4u64) == p_shadow_solid.to_i32()
@@ -8084,8 +8080,42 @@ test "w9_rt_query_shader_state_layout_and_stages" {
             assert wire.get_i32_le(q2.view_of(), 16u64 + 23u64 * 4u64) == p_water.to_i32()
             assert wire.get_i32_le(q2.view_of(), 16u64 + 26u64 * 4u64) == p_tex_lit.to_i32()
 
+            // Verify unsigned u16 shadow_res LE, handle endianness, and > I32_MAX clamp to 0 with populated zip_packs.
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            bloodstream.PassGraphRuntime.destroy(mut m0.bloodstream.pass_rt)
+            m0.bloodstream.pass_rt = bloodstream.PassGraphRuntime.new()
+            m0.bloodstream.active_zip_pack = .Some(0u32)
+            m0.bloodstream.pass_rt.ready = true
+            m0.bloodstream.pass_rt.pool.shadow_res = 40960u32
+            m0.bloodstream.pass_rt.pool.colortex0_fbo = 0x0102_0304u32
+            m0.bloodstream.pass_rt.pool.shadow_fbo = 0x0506_0708u32
+            m0.bloodstream.pass_rt.pool.depthtex[1] = 0x8000_0001u32
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+
+            let q1: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q1.len() == 124u64
+            assert q1[0u64] == 1u8 && q1[1u64] == 0u8
+            assert q1[2u64] == 0x00u8 && q1[3u64] == 0xA0u8
+            assert q1[4u64] == 0x04u8 && q1[5u64] == 0x03u8 && q1[6u64] == 0x02u8 && q1[7u64] == 0x01u8
+            assert q1[8u64] == 0x08u8 && q1[9u64] == 0x07u8 && q1[10u64] == 0x06u8 && q1[11u64] == 0x05u8
+            assert wire.get_i32_le(q1.view_of(), 12u64) == 0i32
+
+            // Verify gbuffers_enabled + gbuffer_ready overlays gbuffer_flags, handles, and stage_programs.
+            let m_gb: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_gb.bloodstream.pass_rt.gbuffers_enabled = true
+            m_gb.bloodstream.pass_rt.gbuffer_ready = true
+            m_gb.bloodstream.pass_rt.gbuffer_flags = wire.SHADER_STATE_FLAG_GBUFFERS
+            m_gb.bloodstream.pass_rt.gbuffer_fbo = 77u32
+            m_gb.bloodstream.pass_rt.stage_programs[14u64] = 333u32
+            std.hot.box_put<BuiltinMods>(mh, move m_gb)
+            let q_gb: Vec<u8> = test_bytes_query(wire.QUERY_SHADER_STATE, 0u64)
+            assert q_gb.len() == 124u64
+            assert (q_gb[wire.SHADER_STATE_OFF_FLAGS] & wire.SHADER_STATE_FLAG_GBUFFERS) != 0u8
+            assert wire.get_i32_le(q_gb.view_of(), wire.SHADER_STATE_OFF_GBUFFER_FBO) == 77i32
+            assert wire.get_i32_le(q_gb.view_of(), wire.SHADER_STATE_OFF_STAGE_PROGRAMS + 14u64 * 4u64) == 333i32
+
             let m_end: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            bloodstream.PassGraphRuntime.destroy(mut m_end.bloodstream.pass_rt)
+            m_end.bloodstream.pass_rt = bloodstream.PassGraphRuntime.new()
             m_end.bloodstream.active_zip_pack = .None
             m_end.bloodstream.committed_zip_pack = .None
             m_end.bloodstream.zip_packs.clear()
@@ -8336,6 +8366,531 @@ test "w9_rt_mcnt_merge_validates_magic_before_budget" {
                 assert content.ContentPackView.count(view, content.TBL_BLOCK) == 1u32
             },
             _ => assert false,
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_w9_int1_steady_telemetry_zero_alloc(
+    mut core: RuntimeCore,
+    bs: bloodstream.BloodstreamState,
+) needs { sys.SysC, RtC } {
+    rt_sync_agent_state_telemetry(mut core, bs)
+}
+
+test "w9_int1_fused_sibling_slots_rt_init_and_post_init" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("w9-int1-fsl")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(dir)?
+
+            let spec1: [FusedSiblingEntry; 3] = [
+                FusedSiblingEntry { id: "alpha", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_INIT },
+                FusedSiblingEntry { id: "beta", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: wire.HOOK_INIT },
+                FusedSiblingEntry { id: "gamma", caps_mask: manifest.CAP_WORLD_WRITE | manifest.CAP_INPUT, hooks_mask: wire.HOOK_INIT },
+            ]
+            let pack1_path: str = path_join(dir, "pack1.clot")
+            std.sys.Fs.write_atomic(pack1_path, lt_build_fused_mod_clot(spec1, true).view_of())?
+
+            let spec2: [FusedSiblingEntry; 3] = [
+                FusedSiblingEntry { id: "delta", caps_mask: manifest.CAP_HUD, hooks_mask: wire.HOOK_INIT },
+                FusedSiblingEntry { id: "epsilon", caps_mask: manifest.CAP_INPUT, hooks_mask: wire.HOOK_INIT },
+                FusedSiblingEntry { id: "zeta", caps_mask: manifest.CAP_NET, hooks_mask: wire.HOOK_INIT },
+            ]
+            let pack2_path: str = path_join(dir, "pack2.clot")
+            std.sys.Fs.write_atomic(pack2_path, lt_build_fused_mod_clot(spec2, true).view_of())?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            ensure_slots()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, "clot_path", pack1_path) == 0i32
+
+            let union_caps: u64 = manifest.caps_to_svc_mask(
+                manifest.CAP_HUD | manifest.CAP_WORLD_WRITE | manifest.CAP_INPUT | manifest.CAP_NET,
+            )
+            let mst: std.sync.Shared<std.sync.Mutex<MockFusedState>> = std.sync.Shared.new_mutex<MockFusedState>(MockFusedState {
+                hdr_hooks: wire.HOOK_INIT,
+                hdr_caps: union_caps,
+                mode: 2u32,
+                fail_init: false,
+                loaded_slots: Vec.new<u32>(),
+                retired_slots: Vec.new<u32>(),
+                init_calls: 0u32,
+                init_ok: false,
+                ui_owner_seen: "",
+                ui_owner_restored: false,
+                init_sibling_denied_rc: 0i32,
+            })
+            defer std.sync.Shared.release_mutex<MockFusedState>(move mst)
+
+            let uh_pre: u64 = ui_handle()
+            let ctx_pre: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_pre)
+            ui.begin_frame_logical(mut ctx_pre, 320i32, 240i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+            ui.set_owner_mod(mut ctx_pre, "fused_pack")
+            std.hot.box_put<ui.UiContext>(uh_pre, move ctx_pre)
+            let bh_pre: u64 = bridge_handle()
+            let b_pre: HostBridge = std.hot.box_take<HostBridge>(bh_pre)
+            b_pre.world_borrowed = true
+            b_pre.is_headless_sim = false
+            std.hot.box_put<HostBridge>(bh_pre, move b_pre)
+
+            let init_rc: i32 = provide { MockFusedDyn(mst) } {
+                rt_init_with_loader_dyn(f_addr, 0u64)
+            }
+            assert init_rc == 0i32
+            defer rt_shutdown()
+
+            let (init_ok, ui_seen): (bool, str) = std.sync.Shared.with_mutex<MockFusedState, (bool, str)>(
+                mst,
+                |mut s: MockFusedState| -> (bool, str) { (s.init_ok, s.ui_owner_seen.clone()) },
+            )
+            assert init_ok
+            assert ui_seen == "alpha"
+
+            let base1: u32 = BUILTIN_MOD_COUNT
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert c0.loader.sibling_count[base1.to_u64()] == 3u16
+            assert loader_slot_parent(c0.loader, base1 + 1u32) == .Some(base1)
+            assert loader_slot_parent(c0.loader, base1 + 2u32) == .Some(base1)
+            assert rt_slot_mod_id_get(b0, base1) == "alpha"
+            assert rt_slot_mod_id_get(b0, base1 + 1u32) == "beta"
+            assert rt_slot_mod_id_get(b0, base1 + 2u32) == "gamma"
+            assert b0.mods[base1.to_u64()].id == "alpha"
+            assert b0.mods[(base1 + 1u32).to_u64()].id == "beta"
+            assert b0.mods[(base1 + 2u32).to_u64()].id == "gamma"
+            assert c0.agent.mod_ids[base1.to_u64()] == "alpha"
+            assert c0.agent.mod_ids[(base1 + 1u32).to_u64()] == "beta"
+            assert c0.agent.mod_ids[(base1 + 2u32).to_u64()] == "gamma"
+            assert RtC.mrt_slot_flags_get(base1) == BMOD_SLOT_FLAG_ACTIVE
+            assert RtC.mrt_slot_flags_get(base1 + 1u32) == BMOD_SLOT_FLAG_ACTIVE
+            assert RtC.mrt_slot_flags_get(base1 + 2u32) == BMOD_SLOT_FLAG_ACTIVE
+            assert RtC.mrt_slot_caps_get(base1) == (abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+            assert RtC.mrt_slot_caps_get(base1 + 1u32) == manifest.caps_to_svc_mask(manifest.CAP_WORLD_WRITE)
+
+            // Leave a 1-slot gap at base1 + 3 and occupy base1 + 4; post-init load must skip the gap to base1 + 5..7.
+            let gap_slot: u32 = base1 + 3u32
+            let pin_slot: u32 = base1 + 4u32
+            let base2: u32 = base1 + 5u32
+            c0.loader.slots[pin_slot.to_u64()].active = true
+            c0.loader.slots[pin_slot.to_u64()].enabled = true
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            assert find_free_clot_bmod_base_slot(c0, 0u32) == base2
+            let p2_bytes: [u8] = pack2_path
+            assert mount_clot_inner(mut c0, 1u32, p2_bytes) > 0i64
+            std.sync.Shared.with_mutex<MockFusedState, ()>(mst, |mut s: MockFusedState| {
+                s.mode = 0u32
+            })
+            provide { MockFusedDyn(mst) } {
+                try_load_clot_bmod_post_init_with_dyn(mut c0, 1u32)
+            }
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rt_slot_mod_id_get(b1, base2) == "delta"
+            assert rt_slot_mod_id_get(b1, base2 + 1u32) == "epsilon"
+            assert rt_slot_mod_id_get(b1, base2 + 2u32) == "zeta"
+            assert b1.mods[gap_slot.to_u64()].id == "mod_${gap_slot}"
+            assert b1.mods[base2.to_u64()].id == "delta"
+            assert b1.mods[(base2 + 1u32).to_u64()].id == "epsilon"
+            assert b1.mods[(base2 + 2u32).to_u64()].id == "zeta"
+            // Idempotent re-sync keeps base + 0..N-1 aligned without overwriting bridge.mod_ids.
+            sync_clot_mod_tables(mut c0, mut b1)
+            assert rt_slot_mod_id_get(b1, base2 + 1u32) == "epsilon"
+            assert b1.mods[(base2 + 2u32).to_u64()].id == "zeta"
+            assert c0.mod_count == base2 + 3u32
+            c0.loader.slots[pin_slot.to_u64()].active = false
+            std.hot.box_put<HostBridge>(bh, move b1)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+        }
+    }
+}
+
+test "w9_int1_synth_mouse_emission_and_panel_gate" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let cc: u64 = test_glue_alloc_dual_ring(1024u64)
+            let sc: u64 = test_glue_alloc_dual_ring(1024u64)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_7_10, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let bh: u64 = bridge_handle()
+            let scratch: [u8; 64] = [0u8; 64]
+
+            // 1. HF_MC_SCREEN_OPEN == 0: latches virtual mouse, emits 0 CMD_SYNTH_MOUSE.
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 100.0f32, y: 50.0f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            assert drain_agent_actions(mut c0, mut m0)
+            assert dual_ring_cmd_pop(cc, mut scratch) is .None
+            assert dual_ring_cmd_pop(sc, mut scratch) is .None
+
+            // 2. HF_MC_SCREEN_OPEN == 1 with no Marrow panel open: emits exact 16 B CMD_SYNTH_MOUSE on client_cmd only.
+            wire.put_u32_le(mut c0.frame.bytes, wire.HF_MC_SCREEN_OPEN, 1u32)
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 240.5f32, y: 180.25f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 240.5f32, y: 180.25f32, button: 0u8, action: agent.MOUSE_ACTION_UP })
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 300.0f32, y: 120.0f32, button: 1u8, action: agent.MOUSE_ACTION_MOVE })
+            assert drain_agent_actions(mut c0, mut m0)
+            let .Some((op1, fl1, l1)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op1 == wire.CMD_SYNTH_MOUSE && fl1 == 0u16 && l1 == wire.CMD_SYNTH_MOUSE_BYTES.to_u32()
+            let .Some(d1) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert d1.x == 240.5f32 && d1.y == 180.25f32 && d1.button == 0u8 && d1.action == wire.SYNTH_MOUSE_ACTION_DOWN
+            assert d1.flags == wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER
+            let .Some((op2, _fl2, l2)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op2 == wire.CMD_SYNTH_MOUSE && l2 == 16u32
+            let .Some(d2) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert d2.action == wire.SYNTH_MOUSE_ACTION_UP
+            let .Some((op3, _fl3, l3)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op3 == wire.CMD_SYNTH_MOUSE && l3 == 16u32
+            let .Some(d3) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert d3.x == 300.0f32 && d3.y == 120.0f32 && d3.button == 1u8 && d3.action == wire.SYNTH_MOUSE_ACTION_MOVE
+            assert dual_ring_cmd_pop(sc, mut scratch) is .None
+
+            // 3. Open Bloodstream drawer or active Marrow screen suppresses CMD_SYNTH_MOUSE.
+            m0.bloodstream.drawer_open = true
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: 10.0f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            assert drain_agent_actions(mut c0, mut m0)
+            assert dual_ring_cmd_pop(cc, mut scratch) is .None
+            m0.bloodstream.drawer_open = false
+
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b0.active_screen_id = 42u32
+            std.hot.box_put<HostBridge>(bh, move b0)
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 15.0f32, y: 15.0f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            assert drain_agent_actions(mut c0, mut m0)
+            assert dual_ring_cmd_pop(cc, mut scratch) is .None
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b1.active_screen_id = 0u32
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            // 4. Full client ring records drop and returns false.
+            let tiny: u64 = test_glue_alloc_dual_ring(16u64)
+            defer RtC.mrt_free(tiny)
+            wire.put_u64_le(mut c0.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, tiny)
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 1.0f32, y: 2.0f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            assert !drain_agent_actions(mut c0, mut m0)
+            assert c0.cmd_ring_dropped == 1u64
+
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+        }
+    }
+}
+
+test "w9_int1_msfu_bloodstream_and_world_post_forwarding" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 320u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 240u32)
+
+            rt_shutdown()
+            ensure_slots()
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m_init: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_init.bloodstream = bloodstream.BloodstreamState.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_init)
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            assert QUERY_SHADER_STATE == wire.QUERY_SHADER_STATE
+            assert QUERY_SHADER_STATE == 14u64
+            let hex1: str = test_w9_build_msfu_hex(12000i32, -1i32, 4i32, 512.25f64)
+            let k_ptr: u64 = test_alloc_copy(CFG_SHADER_MSFU_HEX)
+            defer RtC.mrt_free(k_ptr)
+            let v1_ptr: u64 = test_alloc_copy(hex1)
+            defer RtC.mrt_free(v1_ptr)
+
+            assert rt_set_config(0u64, k_ptr, 15u64, v1_ptr, RT_MSFU_HEX_BYTES) == 0i32
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert bloodstream.bs_has_pending_msfu(m1.bloodstream)
+            let raw1: [u8; 992] = bloodstream.bs_pending_msfu_bytes(m1.bloodstream)
+            assert wire.get_i32_le(raw1, gpu.MSFU_OFF_EXT_DIMENSION_ID) == -1i32
+            assert wire.get_i32_le(raw1, gpu.MSFU_OFF_EXT_MOON_PHASE) == 4i32
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+
+            // Duplicate remains zero-alloc.
+            assert test_w9_msfu_dup_zero_alloc(k_ptr, v1_ptr) == 0i32
+
+            // apply_config_inner updates pending MSFU bytes for Bloodstream.
+            let hex2: str = test_w9_build_msfu_hex(20000i32, 1i32, 7i32, -64.5f64)
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert apply_config_inner(mut c2, mut m2, 0u64, CFG_SHADER_MSFU_HEX.clone(), hex2) == 0i32
+            assert bloodstream.bs_has_pending_msfu(m2.bloodstream)
+            let raw2: [u8; 992] = bloodstream.bs_pending_msfu_bytes(m2.bloodstream)
+            assert wire.get_i32_le(raw2, gpu.MSFU_OFF_EXT_DIMENSION_ID) == 1i32
+            c2.gl_ready = true
+            m2.bloodstream.pass_rt.ready = true
+            std.hot.box_put<BuiltinMods>(mh, move m2)
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+
+            // HOOK_WORLD_POST forwards bs_pending_msfu_bytes via bloodstream.on_world_post without crashing.
+            let _wp: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+            let m_end: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_end.bloodstream.pass_rt = bloodstream.PassGraphRuntime.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_end)
+            let c_end: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_end.gl_ready = false
+            std.hot.box_put<RuntimeCore>(ch, move c_end)
+        }
+    }
+}
+
+test "w9_int1_state_telemetry_events_and_icon_resolver" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("w9-int1-tel")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sh_dir: str = path_join(dir, "shaders")
+            std.sys.Fs.make_dir_all(sh_dir)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.vsh"), "#version 330 core\nvoid main() {}\n")?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.fsh"), "#version 330 core\nvoid main() {}\n")?
+
+            let ce: u64 = test_glue_alloc_dual_ring(256u64)
+            defer RtC.mrt_free(ce)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let uh: u64 = ui_handle()
+            let bh: u64 = bridge_handle()
+            let tok: str = "tok-w9-int1-state"
+            let port: u32 = 43227u32
+
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.agent.token = tok.clone()
+            c0.agent.port = port
+            c0.cmd_ring_dropped = 3u64
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let _fb0: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            // Steady-frame telemetry sync must perform zero heap allocations.
+            test_w9_int1_steady_telemetry_zero_alloc(mut c1, m1.bloodstream)
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let st_req: Vec<u8> = test_http_req("GET", "/state", tok, port, "")
+            let .Some(r0) = dispatch_agent_http(mut c1, mut ctx1, 1i32, st_req.view_of()) else { assert false; return }
+            let (_h0, b0): (str, str) = test_w6_split_http(r0.view_of())
+            assert b0.contains("\"mc_screen_open\":false")
+            assert b0.contains("\"dropped_commands\":3")
+            assert b0.contains("\"ring_corruption\":0")
+            assert b0.contains("\"active_pack\":0")
+
+            // Corrupt client_event ring header + open MC screen + activate real ZIP pack -> active_pack == 1000.
+            let act_res = bloodstream.activate_shaderpack_path_gpu(
+                mut m1.bloodstream,
+                "tel-pack",
+                dir,
+                0i32,
+                bloodstream.ShaderPackOptions.new(),
+                bloodstream.CoreUpgradeConfig.default_330(),
+                128u32,
+                128u32,
+            )
+            assert act_res is .Ok(_)
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            raw_write_u64(ce + wire.RING_OFF_CAP, 3u64)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+            let _fb1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            assert raw_read_u32(f_addr + wire.HF_ACTIVE_PACK_IDX) == 1000u32
+
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let ctx2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            sys.SysC.msys_mem_copy(f_addr, mut c2.frame.bytes)
+            let .Some(r1) = dispatch_agent_http(mut c2, mut ctx2, 2i32, st_req.view_of()) else { assert false; return }
+            let (_h1, b1): (str, str) = test_w6_split_http(r1.view_of())
+            let ok1: bool = try {
+                let cur: std.json.Cursor = std.json.Cursor.new(b1)
+                cur.field("mc_screen_open")?.as_bool()?
+                    && cur.field("ring_counters")?.field("ring_corruption")?.as_u64()? >= 1u64
+                    && cur.field("active_pack")?.as_u64()? == 1000u64
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            assert ok1
+
+            // Block events are only pushed when core.agent.ready is true.
+            c2.pending_server_events.push(wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 0u16, a: 1i32, b: 2i32, c: 7u32 })
+            std.hot.box_put<ui.UiContext>(uh, move ctx2)
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+            let _st0: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+            let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c3.agent.custom_events.len() == 0u64
+            c3.agent.ready = true
+            c3.pending_server_events.push(wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 0u16, a: 0i32, b: 0i32, c: 11u32 })
+            c3.pending_server_events.push(wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 0u16, a: 0i32, b: 0i32, c: 12u32 })
+            std.hot.box_put<RuntimeCore>(ch, move c3)
+            let _st1: u32 = rt_dispatch(f_addr, wire.HOOK_SERVER_TICK)
+
+            // Verify external .clot mods stay out of the 256-slot owned atlas while IconVfsIndex resolves
+            // direct PNGs, model chains, MCNT fluid/chemical tints, and vanilla JAR scan loads extra items.
+            let px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 220u8)
+            let png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 16u32, px.view_of(), false)
+            let jar_path: str = path_join(dir, "extra-vanilla.jar")
+            let zw: zip.ZipWriter = zip.ZipWriter.new()
+            let za = try zw.add_file("assets/minecraft/textures/item/apple.png", png.view_of(), true)
+            assert za is .Ok { .. }
+            std.sys.Fs.write_atomic(jar_path, zw.finish().view_of())?
+
+            let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            cpb.add_fluid("mekanism", "brine", content.FluidDef {
+                id_hash: content.id_hash_full("mekanism:brine"),
+                name_off: 0u32,
+                name_len: 0u32,
+                color_rgba: 0xFFEE_99FFu32,
+                density: 1200i32,
+                viscosity: 1000u32,
+                temp_mk: 300_000u32,
+                luminosity: 0u8,
+                is_gas: false,
+                flags: 0u32,
+                block_id: 0u32,
+                bucket_id: 0u32,
+                tex_still_id: 0u32,
+                tex_flow_id: 0u32,
+            })
+            cpb.add_chemical("mekanism", "hydrogen", content.ChemicalDef {
+                id_hash: content.id_hash_full("mekanism:hydrogen"),
+                name_off: 0u32,
+                name_len: 0u32,
+                color_rgba: 0xCCEE_FFFFu32,
+                kind: content.CHEM_GAS,
+                radioactivity_usv: 0.0f32,
+                fuel_burn_ticks: 0u32,
+                energy_per_mb: 0u64,
+                coolant_heat_cap: 0.0f32,
+                flags: 0u32,
+            })
+            let mcnt: Vec<u8> = cpb.finish()
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb.add_asset("assets/refinedstorage/textures/item/cable.png", png.view_of())
+            cb.add_asset("assets/enderio/textures/item/conduit_binder.png", png.view_of())
+            cb.add_asset("assets/mekanism/textures/item/ingot_osmium.png", png.view_of())
+            cb.add_asset("assets/mekanism/textures/liquid/liquid.png", png.view_of())
+            cb.add_asset("assets/refinedstorage/models/item/pink_widget.json", "{\"parent\":\"refinedstorage:block/pink_widget_base\"}")
+            cb.add_asset("assets/refinedstorage/models/block/pink_widget_base.json", "{\"parent\":\"block/cube_all\",\"textures\":{\"all\":\"refinedstorage:block/pink_tex\"}}")
+            cb.add_asset("assets/refinedstorage/textures/block/pink_tex.png", png.view_of())
+            cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 2u32, mcnt.view_of())
+            let clot_img: Vec<u8> = cb.finish()
+            let clot_addr: u64 = test_alloc_copy(clot_img.view_of())
+            defer RtC.mrt_free(clot_addr)
+
+            let c_ic: RuntimeCore = RuntimeCore.new()
+            c_ic.clot_addrs[0u64] = clot_addr
+            c_ic.clot_lens[0u64] = clot_img.len()
+            c_ic.mc_jar_path = jar_path
+            c_ic.ui_icons_dirty = true
+            let ctx_ic: ui.UiContext = ui.UiContext.new()
+            preload_ui_icons(mut c_ic, mut ctx_ic)
+            assert ctx_ic.icon_slots.lookup(content.id_hash_full("minecraft:apple")) is .Some(_)
+            assert ctx_ic.icon_slots.lookup(content.id_hash_full("refinedstorage:cable")) is .None
+
+            let ah_ic: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah_ic)
+            rt_gl_aux_sync_mmdl(mut aux, c_ic)
+            let ok_brine: bool = match gpu.IconVfsIndex.lookup_id(aux.icon_vfs, content.id_hash_full("mekanism:brine")) {
+                .Some(e) => e.tint_rgba == 0xFFEE_99FFu32,
+                .None => false,
+            }
+            let ok_chem: bool = match gpu.IconVfsIndex.lookup_id(aux.icon_vfs, content.id_hash_full("mekanism:hydrogen")) {
+                .Some(e) => e.tint_rgba == 0xCCEE_FFFFu32,
+                .None => false,
+            }
+            let pink_key: u64 = content.id_hash_full("refinedstorage:pink_widget")
+            let cable_key: u64 = content.id_hash_full("refinedstorage:cable")
+            let ok_pink: bool = rt_gl_aux_try_bake_vfs_icon(mut aux, c_ic, pink_key) is .Some(_)
+            let ok_cable: bool = rt_gl_aux_try_bake_vfs_icon(mut aux, c_ic, cable_key) is .Some(_)
+            let used1: u16 = aux.icon_atlas.used
+            let miss_key: u64 = content.id_hash_full("refinedstorage:does_not_exist")
+            let ok_miss: bool = rt_gl_aux_try_bake_vfs_icon(mut aux, c_ic, miss_key) is .None
+            let used2: u16 = aux.icon_atlas.used
+            let ok_rem1: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, pink_key)
+            let ok_rem2: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, cable_key)
+            let used3: u16 = aux.icon_atlas.used
+            std.hot.box_put<RtGlAux>(ah_ic, move aux)
+            assert ok_brine && ok_chem && ok_pink && ok_cable && ok_miss
+            assert used1 == 2u16
+            assert ok_miss
+            assert used2 == 2u16
+            assert ok_rem1 && ok_rem2
+            assert used3 == 0u16
+
+            // Cleanup active shaderpack before rt_shutdown, then confirm process_exit event was recorded.
+            let m_end: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            bloodstream.PassGraphRuntime.destroy(mut m_end.bloodstream.pass_rt)
+            m_end.bloodstream.active_zip_pack = .None
+            m_end.bloodstream.committed_zip_pack = .None
+            m_end.bloodstream.zip_packs.clear()
+            std.hot.box_put<BuiltinMods>(mh, move m_end)
+
+            // active_screen_id != 0 also flips mc_screen_open back to true.
+            let b_scr: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_scr.active_screen_id = 7u32
+            std.hot.box_put<HostBridge>(bh, move b_scr)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, 0u64)
+            let _fb2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let c4: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let ctx4: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let .Some(r2) = dispatch_agent_http(mut c4, mut ctx4, 3i32, st_req.view_of()) else { assert false; return }
+            let (_h2, b2): (str, str) = test_w6_split_http(r2.view_of())
+            assert b2.contains("\"mc_screen_open\":true")
+            std.hot.box_put<ui.UiContext>(uh, move ctx4)
+            std.hot.box_put<RuntimeCore>(ch, move c4)
+
+            rt_shutdown()
+            let c_after: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c_after.agent.custom_events.len() == 3u64
+            assert c_after.agent.custom_events[0u64].kind == "block_update"
+            assert c_after.agent.custom_events[0u64].payload_json.contains("\"place\"")
+            assert c_after.agent.custom_events[1u64].kind == "block_update"
+            assert c_after.agent.custom_events[1u64].payload_json.contains("\"break\"")
+            assert c_after.agent.custom_events[2u64].kind == "process_exit"
+            std.hot.box_put<RuntimeCore>(ch, move c_after)
+            assert gl_api.mock_gl_is_clean(mock)
         }
     }
 }
