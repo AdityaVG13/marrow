@@ -1,6 +1,8 @@
 package com.marrow.hostcore;
 
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -129,6 +131,28 @@ public final class NativeShaderBridge {
     private static final long TICKS_PER_DAY = 24000L;
     private static final double FRAME_TIME_COUNTER_WRAP_SEC = 3600.0d;
     private static final int MAX_EYE_LIGHT = 240;
+    private static final int INITIAL_AUTO_POPULATED_CAPACITY = 4;
+
+    private static final class AutoPopulatedEntry extends WeakReference<ShaderFrameUniforms> {
+        final float[] modelView = new float[16];
+        final float[] projection = new float[16];
+        final int identityHash;
+
+        AutoPopulatedEntry(ShaderFrameUniforms uniforms, ReferenceQueue<ShaderFrameUniforms> queue) {
+            super(uniforms, queue);
+            this.identityHash = System.identityHashCode(uniforms);
+        }
+
+        void snapshot(ShaderFrameUniforms uniforms) {
+            System.arraycopy(uniforms.gbufferModelView, 0, modelView, 0, 16);
+            System.arraycopy(uniforms.gbufferProjection, 0, projection, 0, 16);
+        }
+
+        boolean matches(ShaderFrameUniforms uniforms) {
+            return Arrays.equals(uniforms.gbufferModelView, modelView)
+                    && Arrays.equals(uniforms.gbufferProjection, projection);
+        }
+    }
 
     private static final char[] HEX_LOWER = new char[] {
         '0', '1', '2', '3', '4', '5', '6', '7',
@@ -455,9 +479,10 @@ public final class NativeShaderBridge {
     private OffHeapRegion offHeapQuery;
 
     private final HostFrameScratch hostFrameScratch = new HostFrameScratch();
-    private final float[] lastAutoPopulatedMv = new float[16];
-    private final float[] lastAutoPopulatedProj = new float[16];
-    private WeakReference<ShaderFrameUniforms> lastAutoPopulatedUniforms;
+    private final ReferenceQueue<ShaderFrameUniforms> autoPopulatedQueue =
+            new ReferenceQueue<ShaderFrameUniforms>();
+    private AutoPopulatedEntry[] autoPopulatedTable;
+    private int autoPopulatedCount;
 
     private String configKey = CFG_SHADER_MSFU_HEX;
     private long queryKind = QUERY_SHADER_STATE;
@@ -466,7 +491,8 @@ public final class NativeShaderBridge {
     private MsfuSink msfuSink;
 
     private boolean hasLastSentMsfu;
-    private boolean hasLastAutoPopulated;
+    private WeakReference<Object> lastSentDestination;
+    private boolean lastSentViaSink;
     private boolean warnedInvalidMatrix;
     private boolean warnedIdentityProjection;
     private boolean warnedAutoPopulateFailed;
@@ -492,7 +518,12 @@ public final class NativeShaderBridge {
         if (configKey == null || configKey.isEmpty()) {
             throw new IllegalArgumentException("configKey must not be null or empty");
         }
-        this.configKey = configKey;
+        if (!this.configKey.equals(configKey)) {
+            this.configKey = configKey;
+            if (!this.lastSentViaSink) {
+                this.lastSentDestination = null;
+            }
+        }
     }
 
     public String configKey() {
@@ -540,17 +571,23 @@ public final class NativeShaderBridge {
 
     /** Installs an optional zero-copy {@link MsfuSink}, or {@code null} to use {@code setConfig} hex. */
     public void setMsfuSink(MsfuSink msfuSink) {
-        this.msfuSink = msfuSink;
+        if (this.msfuSink != msfuSink) {
+            this.msfuSink = msfuSink;
+            this.lastSentDestination = null;
+            this.lastSentViaSink = false;
+        }
     }
 
     /**
      * Forces the next enabled {@link #pushUniforms} call to transmit even if bytes are unchanged.
-     * Retains the last auto-populated matrix tracking for the same {@link ShaderFrameUniforms}
-     * instance so disable/re-enable or cache invalidation continues refreshing from
-     * {@code HostFrame} until the caller modifies the matrices or calls {@link #reset()}.
+     * Retains per-{@link ShaderFrameUniforms} auto-populated matrix tracking so disable/re-enable
+     * or cache invalidation continues refreshing from {@code HostFrame} until the caller modifies
+     * that instance's matrices or calls {@link #reset()}.
      */
     public void invalidateUniformCache() {
         this.hasLastSentMsfu = false;
+        this.lastSentDestination = null;
+        this.lastSentViaSink = false;
         this.warnedInvalidMatrix = false;
         this.warnedIdentityProjection = false;
         this.warnedAutoPopulateFailed = false;
@@ -638,46 +675,172 @@ public final class NativeShaderBridge {
         return pushUniforms(bridge, backend);
     }
 
-    private void recordLastAutoPopulated(ShaderFrameUniforms uniforms) {
-        if (lastAutoPopulatedUniforms == null || lastAutoPopulatedUniforms.get() != uniforms) {
-            lastAutoPopulatedUniforms = new WeakReference<ShaderFrameUniforms>(uniforms);
+    private static int mixIdentityHash(int h) {
+        int x = h * 0x9E3779B9;
+        return x ^ (x >>> 16);
+    }
+
+    private void pruneAutoPopulated() {
+        Reference<? extends ShaderFrameUniforms> ref;
+        while ((ref = this.autoPopulatedQueue.poll()) != null) {
+            AutoPopulatedEntry target = (AutoPopulatedEntry) ref;
+            AutoPopulatedEntry[] table = this.autoPopulatedTable;
+            if (table == null || this.autoPopulatedCount == 0) {
+                continue;
+            }
+            int mask = table.length - 1;
+            int pos = mixIdentityHash(target.identityHash) & mask;
+            while (true) {
+                AutoPopulatedEntry cur = table[pos];
+                if (cur == null) {
+                    break;
+                }
+                if (cur == target) {
+                    removeAutoPopulatedSlot(pos);
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
         }
-        System.arraycopy(uniforms.gbufferModelView, 0, lastAutoPopulatedMv, 0, 16);
-        System.arraycopy(uniforms.gbufferProjection, 0, lastAutoPopulatedProj, 0, 16);
-        hasLastAutoPopulated = true;
+    }
+
+    private int findAutoPopulatedSlot(ShaderFrameUniforms uniforms) {
+        AutoPopulatedEntry[] table = this.autoPopulatedTable;
+        if (table == null || this.autoPopulatedCount == 0) {
+            return -1;
+        }
+        int mask = table.length - 1;
+        int pos = mixIdentityHash(System.identityHashCode(uniforms)) & mask;
+        while (true) {
+            AutoPopulatedEntry cur = table[pos];
+            if (cur == null) {
+                return -1;
+            }
+            ShaderFrameUniforms owner = cur.get();
+            if (owner == null) {
+                removeAutoPopulatedSlot(pos);
+                continue;
+            }
+            if (owner == uniforms) {
+                return pos;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    private void removeAutoPopulatedSlot(int slot) {
+        AutoPopulatedEntry[] table = this.autoPopulatedTable;
+        int mask = table.length - 1;
+        int hole = slot;
+        int next = (hole + 1) & mask;
+        while (table[next] != null) {
+            AutoPopulatedEntry candidate = table[next];
+            int natural = mixIdentityHash(candidate.identityHash) & mask;
+            if (((next - natural) & mask) >= ((next - hole) & mask)) {
+                table[hole] = candidate;
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        table[hole] = null;
+        this.autoPopulatedCount--;
+    }
+
+    private void rehashAutoPopulated(int newCapacity) {
+        AutoPopulatedEntry[] oldTable = this.autoPopulatedTable;
+        AutoPopulatedEntry[] nextTable = new AutoPopulatedEntry[newCapacity];
+        int mask = newCapacity - 1;
+        int kept = 0;
+        if (oldTable != null) {
+            for (int i = 0; i < oldTable.length; i++) {
+                AutoPopulatedEntry entry = oldTable[i];
+                if (entry == null || entry.get() == null) {
+                    continue;
+                }
+                int pos = mixIdentityHash(entry.identityHash) & mask;
+                while (nextTable[pos] != null) {
+                    pos = (pos + 1) & mask;
+                }
+                nextTable[pos] = entry;
+                kept++;
+            }
+        }
+        this.autoPopulatedTable = nextTable;
+        this.autoPopulatedCount = kept;
+    }
+
+    private void recordLastAutoPopulated(ShaderFrameUniforms uniforms) {
+        pruneAutoPopulated();
+        int existing = findAutoPopulatedSlot(uniforms);
+        if (existing >= 0) {
+            this.autoPopulatedTable[existing].snapshot(uniforms);
+            return;
+        }
+        if (this.autoPopulatedTable == null) {
+            this.autoPopulatedTable = new AutoPopulatedEntry[INITIAL_AUTO_POPULATED_CAPACITY];
+        } else if ((this.autoPopulatedCount + 1) * 2 > this.autoPopulatedTable.length) {
+            int nextCap = this.autoPopulatedTable.length << 1;
+            if (nextCap <= 0) {
+                throw new IllegalStateException("Auto-populated uniform table overflow");
+            }
+            rehashAutoPopulated(nextCap);
+        }
+        AutoPopulatedEntry entry = new AutoPopulatedEntry(uniforms, this.autoPopulatedQueue);
+        entry.snapshot(uniforms);
+        AutoPopulatedEntry[] table = this.autoPopulatedTable;
+        int mask = table.length - 1;
+        int pos = mixIdentityHash(entry.identityHash) & mask;
+        while (table[pos] != null) {
+            pos = (pos + 1) & mask;
+        }
+        table[pos] = entry;
+        this.autoPopulatedCount++;
     }
 
     private void clearLastAutoPopulated() {
-        this.hasLastAutoPopulated = false;
-        this.lastAutoPopulatedUniforms = null;
+        AutoPopulatedEntry[] table = this.autoPopulatedTable;
+        if (table != null) {
+            for (int i = 0; i < table.length; i++) {
+                AutoPopulatedEntry entry = table[i];
+                if (entry != null) {
+                    entry.clear();
+                    table[i] = null;
+                }
+            }
+            if (table.length > INITIAL_AUTO_POPULATED_CAPACITY) {
+                this.autoPopulatedTable = null;
+            }
+            this.autoPopulatedCount = 0;
+        }
+        while (this.autoPopulatedQueue.poll() != null) {
+            // Drain stale references enqueued before reset.
+        }
+    }
+
+    int autoPopulatedCountForTest() {
+        pruneAutoPopulated();
+        return this.autoPopulatedCount;
     }
 
     private boolean shouldAutoPopulateFromHostFrame(ShaderFrameUniforms uniforms) {
         if (uniforms == null) {
             return false;
         }
+        pruneAutoPopulated();
         if (!hasPopulatedProjection(uniforms)) {
             return true;
         }
-        if (hasLastAutoPopulated) {
-            ShaderFrameUniforms owner = lastAutoPopulatedUniforms != null
-                    ? lastAutoPopulatedUniforms.get()
-                    : null;
-            if (owner == null) {
-                clearLastAutoPopulated();
-                return false;
-            }
-            if (owner != uniforms) {
-                // Unrelated explicit uniform object; keep the tracked owner intact.
-                return false;
-            }
-            if (Arrays.equals(uniforms.gbufferModelView, lastAutoPopulatedMv)
-                    && Arrays.equals(uniforms.gbufferProjection, lastAutoPopulatedProj)) {
-                return true;
-            }
-            // Tracked owner's matrices were explicitly updated; stop overriding from HostFrame.
-            clearLastAutoPopulated();
+        int slot = findAutoPopulatedSlot(uniforms);
+        if (slot < 0) {
+            return false;
         }
+        AutoPopulatedEntry entry = this.autoPopulatedTable[slot];
+        if (entry.matches(uniforms)) {
+            return true;
+        }
+        // Tracked entry's matrices were explicitly updated; stop overriding from HostFrame.
+        entry.clear();
+        removeAutoPopulatedSlot(slot);
         return false;
     }
 
@@ -688,9 +851,10 @@ public final class NativeShaderBridge {
      * <p>Immediately returns {@code false} without serializing when {@code bridge == null} or
      * {@code !bridge.isEnabled()}. Rejects all-zero or non-finite G-buffer matrices, and skips
      * identity {@code gbufferProjection} when {@link #isRequirePopulatedProjection()} is
-     * {@code true}. When {@link #isDeduplicateUniforms()} is {@code true} and the packed bytes
-     * match the previous successfully transmitted packet, skips transmission with zero heap
-     * allocation and returns {@code false}.
+     * {@code true}. When {@link #isDeduplicateUniforms()} is {@code true} and both the packed
+     * bytes and the destination (active {@link MsfuSink} or bound {@link NativeBackend} by
+     * identity) match the previous successfully transmitted packet, skips transmission with zero
+     * heap allocation and returns {@code false}.
      *
      * @return {@code true} when a packet was transmitted and accepted.
      */
@@ -729,7 +893,19 @@ public final class NativeShaderBridge {
 
         uniforms.serializeToLittleEndian(scratchMsfu, 0);
         sanitizeSerializedCameraCoords(scratchMsfu, uniforms);
-        if (deduplicateUniforms && hasLastSentMsfu && Arrays.equals(scratchMsfu, lastSentMsfu)) {
+        final boolean viaSink = sink != null;
+        final Object destination;
+        if (viaSink) {
+            destination = sink;
+        } else {
+            destination = backend;
+        }
+        if (deduplicateUniforms
+                && hasLastSentMsfu
+                && lastSentViaSink == viaSink
+                && lastSentDestination != null
+                && lastSentDestination.get() == destination
+                && Arrays.equals(scratchMsfu, lastSentMsfu)) {
             uniformSkipCount++;
             return false;
         }
@@ -775,6 +951,10 @@ public final class NativeShaderBridge {
         if (accepted) {
             System.arraycopy(scratchMsfu, 0, lastSentMsfu, 0, MSFU_BYTES);
             hasLastSentMsfu = true;
+            if (lastSentDestination == null || lastSentDestination.get() != destination) {
+                lastSentDestination = new WeakReference<Object>(destination);
+            }
+            lastSentViaSink = viaSink;
             uniformPushCount++;
         } else {
             uniformFailCount++;

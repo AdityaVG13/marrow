@@ -19,6 +19,8 @@ import com.marrow.hostcore.ShaderShadowPassDriver.ShadowGl;
 import com.marrow.hostcore.ShaderShadowPassDriver.ShadowTarget;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -74,6 +76,7 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgePopulateUniformsFromHostFrame();
         testNativeShaderBridgePushUniformsGuardsAndAutoPopulate();
         testNativeShaderBridgeReview8236Regressions();
+        testNativeShaderBridgeMultiRuntimeAutoPopulateAndDestinationDedup();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
 
@@ -2588,6 +2591,260 @@ public final class ShaderShadowPassDriverTest {
             Files.deleteIfExists(tmp1);
             Files.deleteIfExists(tmp2);
         }
+    }
+
+    private static WeakReference<ShaderFrameUniforms> pushEphemeralAutoPopulatedRuntime(
+            NativeShaderBridge nsb,
+            float[] proj,
+            float[] mv,
+            ReferenceQueue<ShaderFrameUniforms> queue) throws IOException {
+        Path tmp = Files.createTempDirectory("marrow-nsb-ephem");
+        HostCoreRuntime rt = null;
+        try {
+            MockBackend b = new MockBackend();
+            rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            rt.gbufferBridge().setEnabled(true);
+            writeMat4(rt.hostFrame(), HostAbi.HF_GBUFFER_PROJ, proj);
+            writeMat4(rt.hostFrame(), HostAbi.HF_GBUFFER_MV, mv);
+            check(nsb.pushUniforms(rt), "ephemeral auto-populated runtime pushed");
+            return new WeakReference<ShaderFrameUniforms>(rt.gbufferBridge().getUniforms(), queue);
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static void testNativeShaderBridgeMultiRuntimeAutoPopulateAndDestinationDedup()
+            throws IOException, InterruptedException {
+        float[] projA = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        float[] projB = makePerspective(60.0f, 4.0f / 3.0f, 0.1f, 256.0f);
+        float[] projC = makePerspective(85.0f, 1.5f, 0.05f, 384.0f);
+        float[] customProj = makePerspective(45.0f, 1.0f, 0.2f, 128.0f);
+        float[] mvA = makeYawRotation(20.0f);
+        float[] mvB = makeYawRotation(110.0f);
+        float[] mvC = makeYawRotation(200.0f);
+        ShaderFrameUniforms dec = new ShaderFrameUniforms();
+
+        // 1. Multiple automatic runtimes keep independent matrix snapshots without displacing each other.
+        Path tmpA = Files.createTempDirectory("marrow-nsb-auto-a");
+        Path tmpB = Files.createTempDirectory("marrow-nsb-auto-b");
+        HostCoreRuntime rtA = null;
+        HostCoreRuntime rtB = null;
+        List<HostCoreRuntime> extraRuntimes = new ArrayList<HostCoreRuntime>();
+        List<Path> extraDirs = new ArrayList<Path>();
+        try {
+            MockBackend bA = new MockBackend();
+            MockBackend bB = new MockBackend();
+            rtA = new HostCoreRuntime(bA, tmpA, HostAbi.MC_1_21_1, true, false, false);
+            rtA.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            rtA.gbufferBridge().setEnabled(true);
+            rtB = new HostCoreRuntime(bB, tmpB, HostAbi.MC_1_21_1, true, false, false);
+            rtB.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            rtB.gbufferBridge().setEnabled(true);
+
+            NativeShaderBridge nsb = new NativeShaderBridge();
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projA);
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_MV, mvA);
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_MV, mvB);
+
+            check(nsb.pushUniforms(rtA), "push automatic runtime A");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bA.lastConfigVal), 0);
+            check(Arrays.equals(projA, dec.gbufferProjection), "runtime A received projA");
+
+            check(nsb.pushUniforms(rtB), "push automatic runtime B");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bB.lastConfigVal), 0);
+            check(Arrays.equals(projB, dec.gbufferProjection), "runtime B received projB");
+            checkEq(2, nsb.autoPopulatedCountForTest(), "both A and B tracked simultaneously");
+
+            // Change only A's HostFrame and push A again: A must refresh (not displaced by B).
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projC);
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_MV, mvC);
+            check(nsb.pushUniforms(rtA), "runtime A refreshes after runtime B push");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bA.lastConfigVal), 0);
+            check(Arrays.equals(projC, dec.gbufferProjection), "runtime A proj refreshed to projC");
+            check(Arrays.equals(mvC, dec.gbufferModelView), "runtime A mv refreshed to mvC");
+
+            // Change B's HostFrame: B also still refreshes.
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projA);
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_MV, mvA);
+            check(nsb.pushUniforms(rtB), "runtime B refreshes after runtime A refresh");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bB.lastConfigVal), 0);
+            check(Arrays.equals(projA, dec.gbufferProjection), "runtime B proj refreshed to projA");
+
+            // Explicit edit on A clears only A's entry; B remains auto-populated.
+            ShaderFrameUniforms uA = rtA.gbufferBridge().getUniforms();
+            uA.setGbufferProjection(customProj);
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projB);
+            check(nsb.pushUniforms(rtA), "runtime A pushes explicit customProj");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bA.lastConfigVal), 0);
+            check(Arrays.equals(customProj, dec.gbufferProjection), "runtime A explicit edit preserved");
+            checkEq(1, nsb.autoPopulatedCountForTest(), "explicit edit removed only A");
+
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projC);
+            check(nsb.pushUniforms(rtB), "runtime B still refreshes after A became explicit");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bB.lastConfigVal), 0);
+            check(Arrays.equals(projC, dec.gbufferProjection), "runtime B proj refreshed to projC");
+
+            // Re-arm A, then exercise growth/rehash past initial capacity (4) with 6 total tracked runtimes.
+            Arrays.fill(uA.gbufferProjection, 0.0f);
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projA);
+            check(nsb.pushUniforms(rtA), "runtime A re-armed for auto-populate");
+            for (int i = 0; i < 4; i++) {
+                Path d = Files.createTempDirectory("marrow-nsb-extra-" + i);
+                extraDirs.add(d);
+                MockBackend eb = new MockBackend();
+                HostCoreRuntime ert = new HostCoreRuntime(eb, d, HostAbi.MC_1_21_1, true, false, false);
+                ert.setGbufferGlCallbacksForTest(new FakeShadowGl());
+                ert.gbufferBridge().setEnabled(true);
+                extraRuntimes.add(ert);
+                writeMat4(ert.hostFrame(), HostAbi.HF_GBUFFER_PROJ, makePerspective(50.0f + i * 5.0f, 1.5f, 0.1f, 200.0f));
+                writeMat4(ert.hostFrame(), HostAbi.HF_GBUFFER_MV, mvA);
+                check(nsb.pushUniforms(ert), "extra automatic runtime pushed idx=" + i);
+            }
+            checkEq(6, nsb.autoPopulatedCountForTest(), "all 6 automatic runtimes tracked after growth");
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projB);
+            check(nsb.pushUniforms(rtA), "runtime A still refreshes after table growth");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bA.lastConfigVal), 0);
+            check(Arrays.equals(projB, dec.gbufferProjection), "runtime A proj refreshed to projB after growth");
+
+            // reset() clears all tracked entries so neither A nor B refreshes from HostFrame.
+            nsb.reset();
+            checkEq(0, nsb.autoPopulatedCountForTest(), "reset clears all tracked auto-populate entries");
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projC);
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projA);
+            check(nsb.pushUniforms(rtA), "runtime A sends existing projB after reset");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bA.lastConfigVal), 0);
+            check(Arrays.equals(projB, dec.gbufferProjection), "runtime A kept projB after reset");
+            check(nsb.pushUniforms(rtB), "runtime B sends existing projC after reset");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bB.lastConfigVal), 0);
+            check(Arrays.equals(projC, dec.gbufferProjection), "runtime B kept projC after reset");
+
+            // Weak ReferenceQueue pruning drops collected uniform snapshots without leaking.
+            Arrays.fill(uA.gbufferProjection, 0.0f);
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projA);
+            check(nsb.pushUniforms(rtA), "runtime A tracked before weak-pruning check");
+            ReferenceQueue<ShaderFrameUniforms> probeQueue = new ReferenceQueue<ShaderFrameUniforms>();
+            WeakReference<ShaderFrameUniforms> ephemRef =
+                    pushEphemeralAutoPopulatedRuntime(nsb, projB, mvB, probeQueue);
+            int countAfterEphem = nsb.autoPopulatedCountForTest();
+            check(countAfterEphem == 2 || ephemRef.get() == null, "ephemeral runtime tracked alongside A");
+            boolean cleared = false;
+            for (int attempt = 0; attempt < 60; attempt++) {
+                System.gc();
+                if (probeQueue.remove(20L) != null || ephemRef.get() == null) {
+                    if (nsb.autoPopulatedCountForTest() == 1) {
+                        cleared = true;
+                        break;
+                    }
+                    Thread.yield();
+                }
+            }
+            check(cleared, "collected ephemeral auto-populate entry pruned via ReferenceQueue");
+        } finally {
+            if (rtA != null) {
+                rtA.shutdown();
+            }
+            if (rtB != null) {
+                rtB.shutdown();
+            }
+            for (int i = 0; i < extraRuntimes.size(); i++) {
+                extraRuntimes.get(i).shutdown();
+            }
+            Files.deleteIfExists(tmpA);
+            Files.deleteIfExists(tmpB);
+            for (int i = 0; i < extraDirs.size(); i++) {
+                Files.deleteIfExists(extraDirs.get(i));
+            }
+        }
+
+        // 2. Deduplication requires matching both serialized bytes and last successful destination.
+        ShaderGbufferBridge gb = new ShaderGbufferBridge(new FakeShadowGl());
+        gb.setEnabled(true);
+        ShaderFrameUniforms u = gb.getUniforms();
+        u.setGbufferProjection(projA);
+        u.setGbufferModelView(mvA);
+        u.worldTime = 1234;
+
+        MockBackend backend1 = new MockBackend();
+        MockBackend backend2 = new MockBackend();
+        NativeShaderBridge nsb = new NativeShaderBridge();
+        check(nsb.isDeduplicateUniforms(), "deduplication enabled by default");
+
+        check(nsb.pushUniforms(gb, backend1), "first push to backend1 succeeds");
+        checkEq(1, backend1.setConfigCalls, "backend1 received 1 packet");
+        check(!nsb.pushUniforms(gb, backend1), "identical repeat push to backend1 deduplicated");
+        checkEq(1, backend1.setConfigCalls, "backend1 still has 1 packet");
+
+        check(nsb.pushUniforms(gb, backend2), "identical push to distinct backend2 succeeds");
+        checkEq(1, backend2.setConfigCalls, "backend2 received 1 packet");
+        checkEq(backend1.lastConfigVal, backend2.lastConfigVal, "both backends received identical payload");
+        check(!nsb.pushUniforms(gb, backend2), "identical repeat push to backend2 deduplicated");
+        checkEq(1, backend2.setConfigCalls, "backend2 still has 1 packet");
+
+        // Switching back to backend1 delivers because backend2 was the last successful destination.
+        check(nsb.pushUniforms(gb, backend1), "identical push back to backend1 succeeds");
+        checkEq(2, backend1.setConfigCalls, "backend1 received 2nd packet");
+
+        // A rejected push to backend2 must not replace backend1 as the last successful destination.
+        backend2.setConfigRc = -1;
+        check(!nsb.pushUniforms(gb, backend2), "rejected push to backend2 returns false");
+        check(!nsb.pushUniforms(gb, backend1), "backend1 remains deduplicated after failed push to backend2");
+        backend2.setConfigRc = 0;
+        check(nsb.pushUniforms(gb, backend2), "retry to backend2 delivers once accepted");
+        checkEq(3, backend2.setConfigCalls, "backend2 saw rejected call plus successful retry");
+
+        // Changing MsfuSink invalidates the cached destination.
+        final AtomicInteger sink1Calls = new AtomicInteger();
+        final AtomicInteger sink2Calls = new AtomicInteger();
+        MsfuSink sink1 = new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                sink1Calls.incrementAndGet();
+                return true;
+            }
+        };
+        MsfuSink sink2 = new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                sink2Calls.incrementAndGet();
+                return true;
+            }
+        };
+        nsb.setMsfuSink(sink1);
+        check(nsb.pushUniforms(gb, backend2), "identical push delivers after switching to sink1");
+        checkEq(1, sink1Calls.get(), "sink1 called once");
+        check(!nsb.pushUniforms(gb, backend2), "repeat push to same sink1 deduplicated");
+        nsb.setMsfuSink(sink1);
+        check(!nsb.pushUniforms(gb, backend2), "re-setting identical sink1 preserves dedup");
+
+        nsb.setMsfuSink(sink2);
+        check(nsb.pushUniforms(gb, backend2), "identical push delivers after switching to sink2");
+        checkEq(1, sink2Calls.get(), "sink2 called once");
+
+        // Toggling sink away and back invalidates cached destination.
+        nsb.setMsfuSink(sink1);
+        nsb.setMsfuSink(sink2);
+        check(nsb.pushUniforms(gb, backend2), "identical push delivers after toggling sink reference");
+        checkEq(2, sink2Calls.get(), "sink2 called twice");
+
+        // Clearing sink delivers to backend2 again.
+        nsb.setMsfuSink(null);
+        check(nsb.pushUniforms(gb, backend2), "identical push delivers after clearing sink");
+        checkEq(4, backend2.setConfigCalls, "backend2 received packet after sink cleared");
+
+        // Changing configKey invalidates backend destination dedup; reset() also invalidates.
+        nsb.setConfigKey("shader.msfu_hex.alt");
+        check(nsb.pushUniforms(gb, backend2), "identical push delivers after changing configKey");
+        checkEq(5, backend2.setConfigCalls, "backend2 received packet under alt configKey");
+        check(!nsb.pushUniforms(gb, backend2), "repeat push under alt configKey deduplicated");
+
+        nsb.reset();
+        check(nsb.pushUniforms(gb, backend2), "identical push delivers after reset");
+        checkEq(6, backend2.setConfigCalls, "backend2 received packet after reset");
     }
 
     // -----------------------------------------------------------------------
