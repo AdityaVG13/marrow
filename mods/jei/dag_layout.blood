@@ -801,10 +801,10 @@ priv fn dl_item_label(catalog: JeiCatalog, key: u64) -> str {
     "item:${hex}"
 }
 
-priv fn dl_find_key_node(keys: [u64], key: u64) -> Option<u32> {
+priv fn dl_find_typed_node(keys: [u64], stock_leaf: [u8], key: u64, want_leaf: u8) -> Option<u32> {
     let i: u64 = 0u64
-    while i < keys.len() {
-        if keys[i] == key {
+    while i < keys.len() && i < stock_leaf.len() {
+        if keys[i] == key && stock_leaf[i] == want_leaf {
             return .Some(i.to_u32())
         }
         i += 1u64
@@ -812,8 +812,53 @@ priv fn dl_find_key_node(keys: [u64], key: u64) -> Option<u32> {
     .None
 }
 
+priv fn dl_has_edge(edges: [(u32, u32)], src: u32, dst: u32) -> bool {
+    let i: u64 = 0u64
+    while i < edges.len() {
+        if edges[i].0 == src && edges[i].1 == dst {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dl_stock_avail(rem: Map<u64, i64>, key: u64) -> i64 {
+    if key == 0u64 || rem.len() == 0u64 {
+        return 0i64
+    }
+    match rem.get_cloned(key) {
+        .Some(v) => v
+        .None => 0i64
+    }
+}
+
+priv fn dl_build_stock_map(stock: [(u64, i64)]) -> Map<u64, i64> {
+    let m: Map<u64, i64> = Map.new<u64, i64>()
+    let i: u64 = 0u64
+    while i < stock.len() {
+        let (k, amt): (u64, i64) = stock[i]
+        if k != 0u64 && amt > 0i64 {
+            let cur: i64 = dl_stock_avail(m, k)
+            m.insert(k, resource.sat_add_i64(cur, amt))
+        }
+        i += 1u64
+    }
+    m
+}
+
+priv fn dl_stock_deduct(mut rem: Map<u64, i64>, key: u64, amount: i64) {
+    if key == 0u64 || amount <= 0i64 || rem.len() == 0u64 {
+        return
+    }
+    let cur: i64 = dl_stock_avail(rem, key)
+    let next: i64 = resource.sat_sub_i64(cur, amount)
+    rem.insert(key, next)
+}
+
 priv fn dl_pick_producer(
     recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
     favorites: FavoriteRecipes,
     key: u64,
     forced_id: u32,
@@ -843,6 +888,16 @@ priv fn dl_pick_producer(
             }
             j += 1u32
         }
+    }
+    // Prefer a producer that does not directly consume `key` (e.g. skip NBT-reset/repair self-loops
+    // when a real crafting recipe exists).
+    let k: u32 = lo
+    while k < hi && k.to_u64() < out_rc {
+        let ri: u32 = recipes.out_recipes[k.to_u64()]
+        if ri.to_u64() < rec_n && !cc_recipe_consumes_key(recipes, tags, ri, key) {
+            return .Some(ri)
+        }
+        k += 1u32
     }
     let first: u32 = recipes.out_recipes[lo.to_u64()]
     if first.to_u64() < rec_n { .Some(first) } else { .None }
@@ -966,22 +1021,26 @@ pub fn build_dag_modal_from_calc(
 ) -> DagModalData {
     let keys: Vec<u64> = Vec.new<u64>()
     let runs: Vec<i64> = Vec.new<i64>()
+    let is_stock_leaf: Vec<u8> = Vec.new<u8>()
     let edges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let rem_stock: Map<u64, i64> = dl_build_stock_map(calc.in_stock.view_of())
     if root_key != 0u64 {
         keys.push(root_key)
         runs.push(0i64)
+        is_stock_leaf.push(0u8)
     }
     let sn: u64 = calc.plan.steps.len()
     let si: u64 = 0u64
     while si < sn {
         let step: craft.CraftStep = calc.plan.steps[si]
         if step.output_key != 0u64 {
-            let dst_idx: u32 = match dl_find_key_node(keys.view_of(), step.output_key) {
+            let dst_idx: u32 = match dl_find_typed_node(keys.view_of(), is_stock_leaf.view_of(), step.output_key, 0u8) {
                 .Some(id) => id
                 .None => {
                     let nid: u32 = keys.len().to_u32()
                     keys.push(step.output_key)
                     runs.push(0i64)
+                    is_stock_leaf.push(0u8)
                     nid
                 }
             }
@@ -994,16 +1053,40 @@ pub fn build_dag_modal_from_calc(
             while ii < ihi && ii < calc.plan.step_inputs.len() {
                 let (ik, ic): (u64, i64) = calc.plan.step_inputs[ii]
                 if ik != 0u64 && ic > 0i64 {
-                    let in_idx: u32 = match dl_find_key_node(keys.view_of(), ik) {
-                        .Some(id) => id
-                        .None => {
-                            let nid: u32 = keys.len().to_u32()
-                            keys.push(ik)
-                            runs.push(0i64)
-                            nid
+                    let avail: i64 = dl_stock_avail(rem_stock, ik)
+                    if avail >= ic {
+                        dl_stock_deduct(mut rem_stock, ik, ic)
+                        match dl_find_typed_node(keys.view_of(), is_stock_leaf.view_of(), ik, 1u8) {
+                            .Some(leaf_id) => {
+                                runs[leaf_id.to_u64()] = resource.sat_add_i64(runs[leaf_id.to_u64()], ic)
+                                if !dl_has_edge(edges.view_of(), dst_idx, leaf_id) {
+                                    edges.push((dst_idx, leaf_id))
+                                }
+                            }
+                            .None => {
+                                let nid: u32 = keys.len().to_u32()
+                                keys.push(ik)
+                                runs.push(ic)
+                                is_stock_leaf.push(1u8)
+                                edges.push((dst_idx, nid))
+                            }
                         }
+                    } else {
+                        if avail > 0i64 {
+                            dl_stock_deduct(mut rem_stock, ik, avail)
+                        }
+                        let in_idx: u32 = match dl_find_typed_node(keys.view_of(), is_stock_leaf.view_of(), ik, 0u8) {
+                            .Some(id) => id
+                            .None => {
+                                let nid: u32 = keys.len().to_u32()
+                                keys.push(ik)
+                                runs.push(0i64)
+                                is_stock_leaf.push(0u8)
+                                nid
+                            }
+                        }
+                        edges.push((dst_idx, in_idx))
                     }
-                    edges.push((dst_idx, in_idx))
                 }
                 ii += 1u64
             }
@@ -1020,7 +1103,11 @@ pub fn build_dag_modal_from_calc(
         if runs[i] <= 0i64 {
             runs[i] = 1i64
         }
-        missing.push(CalcResult.missing_of(calc, keys[i]))
+        if is_stock_leaf[i] != 0u8 {
+            missing.push(0i64)
+        } else {
+            missing.push(CalcResult.missing_of(calc, keys[i]))
+        }
         i += 1u64
     }
     let rlabel: str = if root_key != 0u64 { dl_item_label(catalog, root_key) } else { dl_item_label(catalog, keys[0u64]) }
@@ -1112,12 +1199,15 @@ priv fn dl_build_recipe_dag_modal_with_stock(
     let keys: Vec<u64> = Vec.new<u64>()
     let runs: Vec<i64> = Vec.new<i64>()
     let expanded: Vec<u8> = Vec.new<u8>()
+    let is_stock_leaf: Vec<u8> = Vec.new<u8>()
     let edges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
     let queue: Vec<u32> = Vec.new<u32>()
+    let rem_stock: Map<u64, i64> = dl_build_stock_map(stock)
 
     keys.push(root_key)
     runs.push(mul)
     expanded.push(0u8)
+    is_stock_leaf.push(0u8)
     queue.push(0u32)
 
     let bfs_cycle: bool = false
@@ -1133,7 +1223,7 @@ priv fn dl_build_recipe_dag_modal_with_stock(
         }
         expanded[cu] = 1u8
         let forced: u32 = if cur_id == 0u32 { root_recipe_id } else { 0u32 }
-        if dl_pick_producer(recipes, favorites, keys[cu], forced) is .Some(ridx) {
+        if dl_pick_producer(recipes, tags, favorites, keys[cu], forced) is .Some(ridx) {
             let def: craft.RecipeDef = recipes.recipes[ridx.to_u64()]
             step_count += 1u32
             if def.energy_cost > 0i64 {
@@ -1145,33 +1235,83 @@ priv fn dl_build_recipe_dag_modal_with_stock(
             while ii < ihi && ii < recipes.ingredients.len() {
                 let ing: craft.Ingredient = recipes.ingredients[ii]
                 if ing.count > 0i64 && ing.key_or_tag != 0u64 {
+                    let req_amt: i64 = if ing.reusable { ing.count } else { plan_batch_multiplier(ing.count, runs[cu]) }
                     let ik: u64 = if ing.is_tag {
                         let (tlo, thi): (u32, u32) = craft.TagStore.members_range(tags, ing.key_or_tag)
-                        if tlo < thi { craft.TagStore.member_at(tags, tlo) } else { ing.key_or_tag }
+                        if tlo < thi {
+                            let chosen: u64 = craft.TagStore.member_at(tags, tlo)
+                            if rem_stock.len() > 0u64 {
+                                let ti: u32 = tlo
+                                while ti < thi {
+                                    let cand: u64 = craft.TagStore.member_at(tags, ti)
+                                    if dl_stock_avail(rem_stock, cand) >= req_amt {
+                                        chosen = cand
+                                        break
+                                    }
+                                    ti += 1u32
+                                }
+                            }
+                            chosen
+                        } else {
+                            ing.key_or_tag
+                        }
                     } else {
                         ing.key_or_tag
                     }
-                    let req_amt: i64 = if ing.reusable { ing.count } else { plan_batch_multiplier(ing.count, runs[cu]) }
-                    match dl_find_key_node(keys.view_of(), ik) {
-                        .Some(existing_id) => {
-                            if existing_id == cur_id {
-                                bfs_cycle = true
+                    let avail: i64 = dl_stock_avail(rem_stock, ik)
+                    if avail >= req_amt {
+                        if !ing.reusable {
+                            dl_stock_deduct(mut rem_stock, ik, req_amt)
+                        }
+                        match dl_find_typed_node(keys.view_of(), is_stock_leaf.view_of(), ik, 1u8) {
+                            .Some(leaf_id) => {
+                                runs[leaf_id.to_u64()] = resource.sat_add_i64(runs[leaf_id.to_u64()], req_amt)
+                                if edges.len() < edge_cap && !dl_has_edge(edges.view_of(), cur_id, leaf_id) {
+                                    edges.push((cur_id, leaf_id))
+                                }
                             }
-                            if expanded[existing_id.to_u64()] == 0u8 {
-                                runs[existing_id.to_u64()] = resource.sat_add_i64(runs[existing_id.to_u64()], req_amt)
-                            }
-                            if edges.len() < edge_cap {
-                                edges.push((cur_id, existing_id))
+                            .None => {
+                                if keys.len() < cap_u64 && edges.len() < edge_cap {
+                                    let nid: u32 = keys.len().to_u32()
+                                    keys.push(ik)
+                                    runs.push(req_amt)
+                                    expanded.push(1u8)
+                                    is_stock_leaf.push(1u8)
+                                    edges.push((cur_id, nid))
+                                }
                             }
                         }
-                        .None => {
-                            if keys.len() < cap_u64 && edges.len() < edge_cap {
-                                let nid: u32 = keys.len().to_u32()
-                                keys.push(ik)
-                                runs.push(req_amt)
-                                expanded.push(0u8)
-                                queue.push(nid)
-                                edges.push((cur_id, nid))
+                    } else {
+                        let need_amt: i64 = if avail > 0i64 {
+                            if !ing.reusable {
+                                dl_stock_deduct(mut rem_stock, ik, avail)
+                            }
+                            req_amt - avail
+                        } else {
+                            req_amt
+                        }
+                        match dl_find_typed_node(keys.view_of(), is_stock_leaf.view_of(), ik, 0u8) {
+                            .Some(existing_id) => {
+                                if existing_id == cur_id {
+                                    bfs_cycle = true
+                                }
+                                if expanded[existing_id.to_u64()] == 0u8 {
+                                    runs[existing_id.to_u64()] = resource.sat_add_i64(runs[existing_id.to_u64()], need_amt)
+                                }
+                                if edges.len() < edge_cap {
+                                    edges.push((cur_id, existing_id))
+                                }
+                            }
+                            .None => {
+                                if keys.len() < cap_u64 && edges.len() < edge_cap {
+                                    let nid: u32 = keys.len().to_u32()
+                                    keys.push(ik)
+                                    runs.push(need_amt)
+                                    expanded.push(0u8)
+                                    is_stock_leaf.push(0u8)
+                                    queue.push(nid)
+                                    edges.push((cur_id, nid))
+                                }
                             }
                         }
                     }
@@ -1185,7 +1325,11 @@ priv fn dl_build_recipe_dag_modal_with_stock(
     let missing: Vec<i64> = Vec.with_capacity<i64>(n)
     let i: u64 = 0u64
     while i < n {
-        missing.push(CalcResult.missing_of(calc, keys[i]))
+        if is_stock_leaf[i] != 0u8 {
+            missing.push(0i64)
+        } else {
+            missing.push(CalcResult.missing_of(calc, keys[i]))
+        }
         i += 1u64
     }
     let eff_energy: i64 = if calc.plan.ok

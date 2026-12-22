@@ -672,10 +672,23 @@ pub fn JeiCatalog.entry_has_tag(cat: JeiCatalog, idx: u32, needle: str) -> bool 
     false
 }
 
-priv fn entry_matches_term(cat: JeiCatalog, idx: u32, term: storage.QueryTerm) -> bool {
+priv fn entry_matches_term(
+    cat: JeiCatalog,
+    idx: u32,
+    term: storage.QueryTerm,
+    resource_id_mode: SearchPrefixMode,
+) -> bool {
     let iu: u64 = idx.to_u64()
     let hit: bool = match term.kind {
-        .Name => contains_ascii_ci(cat.entries[iu].name, term.text),
+        .Name => {
+            if contains_ascii_ci(cat.entries[iu].name, term.text) {
+                true
+            } else if resource_id_mode == .Enabled && iu < cat.resource_ids.len() {
+                contains_ascii_ci(cat.resource_ids[iu], term.text)
+            } else {
+                false
+            }
+        },
         .Mod => {
             let mname: str = if iu < cat.mod_names.len() { cat.mod_names[iu] } else { "" }
             contains_ascii_ci(cat.entries[iu].mod_id, term.text)
@@ -694,18 +707,27 @@ priv fn entry_matches_term(cat: JeiCatalog, idx: u32, term: storage.QueryTerm) -
             contains_ascii_ci(col, term.text)
         },
         .ResourceId => {
-            let rid: str = if iu < cat.resource_ids.len() { cat.resource_ids[iu] } else { "" }
-            contains_ascii_ci(rid, term.text)
+            if resource_id_mode == .Disabled {
+                false
+            } else {
+                let rid: str = if iu < cat.resource_ids.len() { cat.resource_ids[iu] } else { "" }
+                contains_ascii_ci(rid, term.text)
+            }
         },
     }
     if term.negated { !hit } else { hit }
 }
 
-priv fn entry_matches_clause(cat: JeiCatalog, idx: u32, clause: storage.QueryClause) -> bool {
+priv fn entry_matches_clause(
+    cat: JeiCatalog,
+    idx: u32,
+    clause: storage.QueryClause,
+    resource_id_mode: SearchPrefixMode,
+) -> bool {
     let tn: u64 = clause.terms.len()
     let i: u64 = 0u64
     while i < tn {
-        if !entry_matches_term(cat, idx, clause.terms[i]) {
+        if !entry_matches_term(cat, idx, clause.terms[i], resource_id_mode) {
             return false
         }
         i += 1u64
@@ -713,16 +735,14 @@ priv fn entry_matches_clause(cat: JeiCatalog, idx: u32, clause: storage.QueryCla
     true
 }
 
-/// Evaluates a `storage` query (`@mod`, `#tag`, `$tooltip`, `%creative_tab`, `^color`,
-/// `&resource_id`, `-negate`, `|`, and bare terms)
-/// against `cat`, using `cat.name_index` (`text.TrigramIndex`) for positive name predicates.
-///
-/// Clears `out` before writing sorted, deduplicated catalog indices. Call `JeiCatalog.build`
-/// after mutating `cat` so positive name terms resolve through the trigram index.
-pub fn JeiCatalog.search_into(
+/// Evaluates a `storage` query against `cat` with `resource_id_mode` applied to bare and
+/// `&resource_id` terms. Bypasses `cat.name_index` when `resource_id_mode == .Enabled` so
+/// bare queries can match `cat.resource_ids`.
+pub fn JeiCatalog.search_into_with_resource_id_mode(
     cat: JeiCatalog,
     query_str: str,
     include_hidden: bool,
+    resource_id_mode: SearchPrefixMode,
     mut out: Vec<u32>,
 ) {
     out.clear()
@@ -743,7 +763,9 @@ pub fn JeiCatalog.search_into(
         return
     }
 
-    let can_trigram: bool = cat.built && cat.name_index.entry_count.to_u64() == n
+    let can_trigram: bool = resource_id_mode != .Enabled
+        && cat.built
+        && cat.name_index.entry_count.to_u64() == n
     let words: u64 = (n + 63u64) >> 6u64
     let seen: Vec<u64> = Vec.filled<u64>(words, 0u64)
     let cand: Vec<u32> = Vec.new<u32>()
@@ -798,7 +820,7 @@ pub fn JeiCatalog.search_into(
                 let iu: u64 = id.to_u64()
                 if iu < n
                     && (include_hidden || !cat.entries[iu].hidden)
-                    && entry_matches_clause(cat, id, query.clauses[ci])
+                    && entry_matches_clause(cat, id, query.clauses[ci], resource_id_mode)
                 {
                     mark_seen_and_push(mut seen, mut out, id)
                 }
@@ -808,7 +830,7 @@ pub fn JeiCatalog.search_into(
             let ei: u64 = 0u64
             while ei < n {
                 if (include_hidden || !cat.entries[ei].hidden)
-                    && entry_matches_clause(cat, ei.to_u32(), query.clauses[ci])
+                    && entry_matches_clause(cat, ei.to_u32(), query.clauses[ci], resource_id_mode)
                 {
                     mark_seen_and_push(mut seen, mut out, ei.to_u32())
                 }
@@ -820,6 +842,18 @@ pub fn JeiCatalog.search_into(
     if cn > 1u64 {
         out.sort()
     }
+}
+
+/// Evaluates a `storage` query (`@mod`, `#tag`, `$tooltip`, `%creative_tab`, `^color`,
+/// `&resource_id`, `-negate`, `|`, and bare terms) against `cat` using
+/// `SearchPrefixMode.RequirePrefix`.
+pub fn JeiCatalog.search_into(
+    cat: JeiCatalog,
+    query_str: str,
+    include_hidden: bool,
+    mut out: Vec<u32>,
+) {
+    JeiCatalog.search_into_with_resource_id_mode(cat, query_str, include_hidden, .RequirePrefix, mut out)
 }
 
 // ---------------------------------------------------------------------------
